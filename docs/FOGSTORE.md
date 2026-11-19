@@ -95,6 +95,19 @@ Martin 2026-11-18, his words:
   - Still to build: finding any holder on the mesh, not only linked arcades. This comes with holder announcements,
     build step 3.
 
+- **Use the existing audits** (Martin 2026-11-18: "We already have data auditing for share allocation. Can't we use
+  that same process to audit all of the on chain data?"):
+  - Copy floors count only registered, audited replicas (registry holders_of; 3 missed audits drop a replica).
+  - Holder announcements are only for finding holders.
+  - Temporary data gets its own sealed, audited blob family, which expires.
+  - Keep-by-choice works by whole segment. Viewer copies are a bonus that doesn't count toward the floor.
+  - When a keeper goes down it misses its audits and drops out of the count. The segment is then below its floor,
+    and arcades with keep room take it over.
+- **Single blobs up to 100 MB, after fog of war** (Martin 2026-11-18): once blocks carry fingerprints only, one blob can
+  be up to 100 MB (today 4 MB per blob and per block; bigger files use a manifest of 4 MB parts, up to 1 GB). Needs:
+  streaming to and from disk (no whole-blob memory), range fetches proven against the root (127-byte leaves),
+  seal/audit across segments, and pricing by the copy floors.
+
 Open questions for Martin:
 - K: settled as a floor of 3, more for higher-cost classes (exact numbers per class to confirm).
 - N (days until unviewed data fades)?
