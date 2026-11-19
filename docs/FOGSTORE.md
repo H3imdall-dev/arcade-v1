@@ -50,6 +50,28 @@ Martin 2026-11-18, his words:
 7. **Earning** covers what an arcade actually holds and proves (sealing and audits of its held blobs), not
    everything.
 
+### Martin's rules, 2026-11-18 (later the same day)
+
+- **Permanent data is kept only by arcades that choose to keep it.** It's sealed, and they're paid to store it. No
+  arcade has to keep it.
+- **No arcade has to store all of the chain's data.** It must stay redundant across the network, but each operator
+  picks what they hold, in one of two ways:
+  1. **By demand** (fog of war): what was viewed through this arcade, as above.
+  2. **By choice**: backing up a portion, for example some range of the chain, and earning for it.
+  Portions can be split among the arcades, so together they cover everything with enough copies. (Martin wrote
+  "couldn't be split up"; read as "could". Check with him.)
+- How this fits what's built: sealed **segments** (10,000-block ranges, about 16 MB per segment, per family) are the
+  natural "portions". Today every arcade seals every ARCADE segment (arcseg.rs auto_seal, "always for the ARCADE
+  chain itself"). Instead: an operator picks segments to keep (Options: "Keep a share of the chain", by size or
+  range), seals and earns for those, and the mesh shows which segments are short of keepers so new keepers pick
+  those first. Registry weight is already B/n per copy, so a scarce segment pays its few keepers more, which pulls
+  keepers toward gaps by itself.
+- Pricing (Martin): each VPS should be paid for twice a month at 1 ARCADE = $0.01. First figures (to confirm with
+  Martin's bills): Ashburn about $7 a month, the txtok.app Contabo about $8, so about 3,000 ARCADE a month to the two.
+  That works out to about 47 ARCADE per GB per copy per month (set by Ashburn's 30 GB disk). Note: 150 s blocks × 50
+  ARCADE = about 864,000 ARCADE a month of new coins ($8,640 at a cent), which dwarfs storage fees. Either issuance or
+  the price target has to give.
+
 Open questions for Martin:
 - K (copies that count as "somewhat redundant")?
 - N (days until unviewed data fades)?
