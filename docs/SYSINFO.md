@@ -11,7 +11,9 @@ mesh, 15 storage holders, and 12.2 GB sealed (346 replicas, 117 segments). The h
   - `sysinfo.status` shows whether sharing is on and the exact record this arcade would send, so the operator sees
     every field before it leaves.
 - **Off by default** on every arcade, and kept in the arcade's settings across restarts and updates.
-- **Desktop app:** a "Share system info" switch in Settings, showing the same preview.
+- **Desktop app:** a "Share system info" switch on the **Options tab** (`data-tab="options"`), default off. Right below
+  the switch, the exact record that would be shared (the `sysinfo.status` preview, field by field), so people see it
+  before they turn it on.
 - **Martin's own machines** (GX10, JB20B, ThinkPad): ON or OFF by default is his choice (open question 1). An operator
   always turns it on by hand; no release turns it on.
 
@@ -66,7 +68,23 @@ mesh, 15 storage holders, and 12.2 GB sealed (346 replicas, 117 segments). The h
 - **Explorer read `arc_machines`:** the same data, for apps. The Storage app shows it beside each holder's proven
   sealed bytes.
 
-## 5. Storage app: Machines
+## 5. Home tab: ping and machine per arcade
+
+Martin: "before we used to have the ping listed with each arcade on the home tab; that would be nice if we could have
+the ping and system info next to each node on the home tab."
+
+- **Ping is back:** the round-trip time over the mesh link, in ms, beside each arcade in the Home tab's mesh list
+  (`mesh.overview` / `meshview.rs`). It is taken from the link's own measured RTT (TCP link keepalive or UDP path RTT,
+  `mesh.udp`). Check git history for when and why it was dropped from the Home tab, and don't bring back whatever
+  caused that.
+  - An arcade reached through a relay shows its relayed time, marked "relayed".
+  - An arcade heard of but not linked shows "—".
+- **Machine:** beside the ping, when that arcade shares, a short line from its record. For example: "8 cores · 32 GB ·
+  RTX 4090 · 2.1 TB free · seals 0.9 core-h/GiB · reported".
+  - An arcade with sharing off shows nothing there.
+  - `mesh.overview` carries both as `ping_ms` (plus `ping_via: "link" | "relay"`) and `machine`.
+
+## 6. Storage app: Machines
 
 - **Network totals line:** "14 arcades, 9 sharing: N cores, N GB RAM, N TB disk (N TB free), N GPUs", with
   "reported" beside every figure except seal speed.
@@ -74,27 +92,27 @@ mesh, 15 storage holders, and 12.2 GB sealed (346 replicas, 117 segments). The h
   proven 1.1 GB sealed".
 - **No dollar values** anywhere (open question 2).
 
-## 6. Trust
+## 7. Trust
 
 - Self-reported values are labeled **reported** wherever they appear. Only the seal speed is labeled **measured**.
 - A record proves only that the arcade holding that mesh key said it. One machine running many arcades reports many
   times. Totals say "reported by N arcades", never "the network has".
 - The data stays out of weights and pay for good, so lying about it gains nothing.
 
-## 7. Privacy
+## 8. Privacy
 
 - Opt-in, rounded, and nothing that identifies a person or a place.
 - The mesh is public, and a detailed hardware list could help someone pick a machine to attack. That's why values are
   rounded, model names are cleaned, and an arcade's record stops spreading as soon as it switches off.
 - The preview in `sysinfo.status` shows exactly what goes out.
 
-## 8. Build and tests
+## 9. Build and tests
 
 - **Code:**
   - `sysinfo.rs`: gathering and rounding the values, plus the record.
   - The gossip kind added to the mesh announce path.
   - The commands above, the `mesh.overview` field and `arc_machines`.
-  - The Settings switch in the desktop app.
+  - The Options-tab switch with its preview, and the Home tab's ping and machine line, in the desktop app.
   - The Storage app's Machines view, released as a separate app update.
 - **Unit tests:**
   - rounding;
@@ -108,9 +126,10 @@ mesh, 15 storage holders, and 12.2 GB sealed (346 replicas, 117 segments). The h
   - A shares and C doesn't.
   - B's `mesh.sysinfo` shows A's machine and counts 1 of 2 sharing.
   - A switches off, and B drops A at once.
+  - B's `mesh.overview` has a `ping_ms` for A (linked) and a `machine` only while A shares.
 - **Release:** ordinary, at the next release after it's merged. All arcades stay OFF until their operators switch on.
 
-## 9. Open questions for Martin
+## 10. Open questions for Martin
 
 1. Should the switch be ON by default on your own machines (GX10, JB20B, ThinkPad)? Each is still one command, and no
    release turns it on.
