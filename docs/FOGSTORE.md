@@ -85,6 +85,16 @@ Martin 2026-11-18, his words:
   ARCADE = about 864,000 ARCADE a month of new coins ($8,640 at a cent), which dwarfs storage fees. Either issuance or
   the price target has to give.
 
+- **Fetch from whoever has it** (Martin 2026-11-18: "If one arcade doesn't have a blob, it should be able to access it
+  directly through the mesh api from an arcade that has the blob. Then they would both have the blob to serve."):
+  - Any arcade, installed or borrowing, that lacks a blob asks the mesh. It checks the bytes against the fingerprint,
+    keeps them, and from then on serves them too.
+  - Today an installed arcade does this with its linked arcades (arcblob.rs view, "bq" frames).
+  - PR #292 adds fetching for borrowing arcades. The follow-up (in progress) gives them a blob folder and makes them
+    answer other arcades' requests.
+  - Still to build: finding any holder on the mesh, not only linked arcades. This comes with holder announcements,
+    build step 3.
+
 Open questions for Martin:
 - K: settled as a floor of 3, more for higher-cost classes (exact numbers per class to confirm).
 - N (days until unviewed data fades)?
