@@ -136,5 +136,5 @@ A new **Mine** tab in the app:
 
 ## 9. Open questions for Martin
 
-1. **Pinned single blobs** count against the keep share but don't earn (proposed). OK?
-2. **The Permanent copy floor while the network is small:** 7 or 3?
+1. Pinned single blobs: decided 2026-11-19, they use the keep share and earn nothing.
+2. Permanent floor: decided 2026-11-19, 3 now and raised later (rules v6, docs/FOGSTORE.md).

@@ -139,3 +139,16 @@ keeps the chain. Audit 2026-11-18 (every command in commands.rs), batches in ord
 
 Not possible borrowed, by nature: mining, staking, earning and sealing, lending and serving copies, the chain's own
 indexes and admin.
+
+### Martin's decisions, 2026-11-19 (rules v6)
+
+- **Permanent copy floor: 3 now, raised later.** While the network has about 14 arcades, a Permanent blob counts as
+  safe with 3 audited copies. Raise it toward 7 as the network grows. Prices stay as in v5.
+- **Upgrade a Temporary blob to Permanent:**
+  - **Anyone may do it** (the publisher or anyone who values it); the blob stays the publisher's.
+  - **It costs the difference:** the Permanent price minus the Temporary price already paid, today
+    394,800 − 42,300 = 352,500 base units per kB.
+  - After the upgrade, the blob follows the Permanent floor and class from the block the upgrade is in.
+- **A single pinned blob** (Storage app, "Pin just this blob") uses the keep share and earns nothing. Pay stays tied
+  to whole counted segments.
+- **Both rule changes need rules version 6,** activated at a set height like v4 (block 1000) and v5 (block 2150).
