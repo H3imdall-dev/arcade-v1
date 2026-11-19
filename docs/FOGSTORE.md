@@ -58,8 +58,21 @@ Martin 2026-11-18, his words:
   picks what they hold, in one of two ways:
   1. **By demand** (fog of war): what was viewed through this arcade, as above.
   2. **By choice**: backing up a portion, for example some range of the chain, and earning for it.
-  Portions can be split among the arcades, so together they cover everything with enough copies. (Martin wrote
-  "couldn't be split up"; read as "could". Check with him.)
+  Portions are split among the arcades, so together they cover everything with enough copies (Martin confirmed:
+  "should be split").
+- **Copy floors by cost** (Martin, 2026-11-18: "a min of three copies for lower level blobs and more copies for higher
+  cost blobs"):
+  - Every blob has at least 3 copies on the network.
+  - Blobs that pay more get more copies.
+  - Proposed mapping, not yet confirmed:
+    - Temporary: 3 copies.
+    - Release: 5 copies.
+    - Permanent: 7 copies.
+    - Boost: adds copies for as long as it pays (each boost buys, say, +2 copies for 90 days).
+  - The price per kB scales with the copy count (a Permanent blob pays about 7/3 of a Temporary one per month kept),
+    so each keeper is paid the same per GB-month whatever the class.
+  - An arcade never drops a blob whose known copies are at or below its floor. The mesh lists blobs and segments
+    under their floor, so keepers fill those first.
 - How this fits what's built: sealed **segments** (10,000-block ranges, about 16 MB per segment, per family) are the
   natural "portions". Today every arcade seals every ARCADE segment (arcseg.rs auto_seal, "always for the ARCADE
   chain itself"). Instead: an operator picks segments to keep (Options: "Keep a share of the chain", by size or
@@ -73,7 +86,7 @@ Martin 2026-11-18, his words:
   the price target has to give.
 
 Open questions for Martin:
-- K (copies that count as "somewhat redundant")?
+- K: settled as a floor of 3, more for higher-cost classes (exact numbers per class to confirm).
 - N (days until unviewed data fades)?
 - A short grace window where new data sits on more than the publisher (guards against the publisher vanishing
   before anyone views it)?
