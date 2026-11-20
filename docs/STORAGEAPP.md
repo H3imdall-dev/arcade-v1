@@ -138,3 +138,15 @@ A new **Mine** tab in the app:
 
 1. Pinned single blobs: decided 2026-11-19, they use the keep share and earn nothing.
 2. Permanent floor: decided 2026-11-19, 3 now and raised later (rules v6, docs/FOGSTORE.md).
+
+## 10. Settings move to the app (Martin, 2026-11-19)
+
+- **"All of the options should go into the arcade storage app and be removed from the Options tab."**
+  - Keep ARCADE data (the keep share presets and the disk line) and the blob cache leave the desktop Options tab.
+  - The Home keep prompt opens the app.
+  - Every change goes through a V1 approval card.
+- **Options keeps one line** linking to the app.
+- **Chains & Coins keeps the disk line** as information.
+- **"Share system info" stays in Options:** it's about the machine, not storage.
+- **Later (keeper lane, docs/KEEPERLANE.md decision 5):** what a keeper chooses to keep (tags it follows, classes, a size
+  limit, blocked tags) lives in the same app settings.
