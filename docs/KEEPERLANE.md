@@ -1,0 +1,79 @@
+# Keeper lane: blobs whose bytes skip the blocks (plan, not built)
+
+Status: **proposal, nothing built, no rule change approved.** From Martin's conversation on 2026-11-19 about putting
+large AI models on ARCADE (notes: `@maya_mesh/inference-labs`, PR #6 from `@claude_bugs/inference-labs`). Decisions
+are Martin's. Checked against main at aca4cd7 (v0.1.139) and the rules v6 work in progress (`claude/rules-v6`).
+
+## The problem
+
+Martin: "It's gonna take months to put up a model like Qwen 3.8 Next Flash? We're probably going to have to raise blob
+size."
+
+- Qwen3.8-Flash-Next NVFP4 is 132.6 GB (measured on the GX10). CSM-1B is 7.14 GB.
+- A block takes at most 4,000,000 bytes of new blob bytes, every 150 seconds: about 27 kB/s, about 2.3 GB a day for
+  the whole chain. Qwen would take about 33,150 blocks, about **58 days**, with nothing else stored. CSM about 74 hours.
+- Large blobs (v0.1.136) let one file be 100 MB, but its parts still go one per block.
+
+## How blobs travel today (checked)
+
+The **transaction references the blob**: it carries a blob record (`blob::Record`: root, len, class, encoding, kind;
+`len` at most 4,000,000, checked when the record is parsed). The blob id is `id_of(root, len)`. A block's header
+commits to the ids of the new blobs its transactions bring (`blob_root`). The chain keeps only the ids
+(`arcaded/src/arcblob.rs`), and since rules v5 a block is valid without any blob bytes (`Chain::accept`).
+
+But the **bytes still travel with the transaction and the block**, through every node:
+
+- A transaction enters the pool only with its blobs' bytes held in memory beside it (`arcblob.rs`, waiting blobs, at
+  most `MAX_WAITING` = 64 MB). Relaying arcades send the bytes ahead of the transaction ("bl" frames).
+- A new block is handed on with its new blobs' bytes (`arcblob::attach`); `Block::check` refuses more than
+  `MAX_BLOB_BYTES` of carried blob bytes (`block.rs`).
+- The block writer picks transactions so their new blob bytes fit `MAX_BLOB_BYTES` (`Pool::pick_with`).
+- Every arcade keeps every new blob for 7 days (`fogstore::grace_secs`).
+
+So the 4 MB is a limit on what every node must move and hold, not on what the chain stores.
+
+## Why not just raise the 4 MB
+
+At 40 MB per block Qwen takes about 6 days, but every node then takes in about 2 Mbit/s of blobs around the clock, sends
+that again to each peer it relays to, and needs about 160 GB of disk for the 7-day grace. Every node pays to carry a model only a few want: the opposite of fog of war.
+
+## Proposal: a keeper lane
+
+A blob sent on the keeper lane is **referenced by its transaction as today, but its bytes don't travel with the
+transaction or the block.** They go over the mesh straight to keepers that offer room for them.
+
+1. The publisher announces the blob (id, length, class) and keepers with room in their keep share claim it, ranked as
+   fog storage already ranks short segments.
+2. The publisher sends the bytes directly to those keepers (mesh, relay or UDP, as large transfers already go). Keepers
+   check the bytes against the id and seal them.
+3. The transaction with the record goes into the pool **without the bytes**. Relays carry only the record.
+4. Blocks bring the record; the writer doesn't count keeper-lane bytes against its 4 MB.
+5. No 7-day grace copy on every arcade for these blobs. Arcades that view them still cache them (fog of war).
+
+Publishing speed is then the publisher's upload, not block space: 132.6 GB at 100 Mbit/s is about 3 hours per copy, and
+less once keepers re-share among themselves. The chain side is small: about 33,150 records for Qwen (one per 4 MB part),
+written as fast as the chain takes small transactions, plus large-blob manifests.
+
+## Decisions for Martin
+
+1. **Which blobs may use the lane:** any class, a new Weights class, or only blobs above a size?
+2. **When a record counts:** at once, or only after enough keepers prove (first audit) they hold the bytes? Without a
+   proof the chain can point at bytes nobody has.
+3. **Price and floor:** the v5 fee is about 523,500 ARCADE for Qwen as Permanent (about 56,100 as Temporary, then the
+   v6 upgrade at the difference). Does the lane pay the same, or more (keepers take all the load), or less (no node
+   moves the bytes but the keepers)?
+4. **A per-block limit on declared bytes.** Today nothing appears to cap the total `len` the records in one block
+   declare, only the bytes a block carries; that is harmless while bytes always travel with the transaction. The lane
+   needs an explicit cap on declared keeper-lane bytes per block (or per day). **To confirm in the code.**
+5. **Abuse:** with block space no longer the limit, the fee or a deposit has to stop someone claiming keeper space
+   cheaply.
+
+## Fits with
+
+- Rules v5 fog storage (`docs/FOGSTORE.md`): blocks already valid without bytes; keepers, floors, audits.
+- Rules v6 (in progress): Permanent floor 3; Temporary-to-Permanent upgrade (publish cheap, upgrade if worth keeping).
+- Martin's one-copy rule (Inference Labs notes): a PC holds each byte once, sealed or plain; the runtime reads through a
+  FUSE view of the blob store, unsealing on read.
+- 100 MB large blobs: their manifests stay normal blobs; the parts would go on the lane.
+
+Not part of rules v6. A rules version after it, if Martin approves.
