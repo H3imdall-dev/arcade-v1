@@ -1,6 +1,6 @@
 # Keeper lane: blobs whose bytes skip the blocks (plan, not built)
 
-Status: **proposal, nothing built, no rule change approved.** From Martin's conversation on 2026-11-19 about putting
+Status: **plan with Martin's decisions (2026-11-19), nothing built.** All five decisions below are made; it needs a rules version after v6 and Martin's go-ahead to build. From Martin's conversation on 2026-11-19 about putting
 large AI models on ARCADE (notes: `@maya_mesh/inference-labs`, PR #6 from `@claude_bugs/inference-labs`). Decisions
 are Martin's. Checked against main at aca4cd7 (v0.1.139) and the rules v6 work in progress (`claude/rules-v6`).
 
@@ -73,25 +73,48 @@ written as fast as the chain takes small transactions, plus large-blob manifests
    **pending** until enough keepers have taken the bytes from the publisher, sealed them and passed a first audit. Then
    it **counts**: reads, apps and other records may use it. The chain never points at bytes nobody holds; publishing
    waits for keepers, and the publisher must stay online and serve until then. To settle with it:
-   - **How many proofs:** the class's copy floor (rules v6: Permanent 3, Release 5, Temporary 3). **With three arcades
-     running, a Release blob (floor 5) could never count.** Either the "counts" threshold is its own number (e.g. 3, or
-     2 for the first step) below the floor, or the Release floor drops while the network is small, as Permanent's did.
-   - **How long a record may stay pending** before it lapses, and whether its fee comes back if keepers never prove it.
+   - **How many proofs: 3, for every class (Martin, 2026-11-19).** The class floors (rules v6: Permanent 3, Release 5,
+     Temporary 3) stay as targets that fog storage keeps working toward after the record counts; they no longer decide
+     when it counts (a Release blob's floor of 5 can't be met while three arcades run). **The publisher's own sealed,
+     proven copy is one of the 3** (Martin, 2026-11-19): publisher + 2 other keepers. With three arcades today, every
+     publish needs the other two to take it, so both must have room in their keep share (today `keep_mb` is 0).
+   - **A pending record lapses after 7 days, with no refund (Martin, 2026-11-19).** If the publisher + 2 keepers haven't
+     proven it within 7 days of its block (4,032 blocks at 150 seconds), the record lapses: it never counts, and its
+     blob fee stays in the pot. To publish again, send a new record. This discourages publishing what nobody will keep.
    - **What proves it:** a keeper's registered, sealed replica of the blob's segment passing an audit is today's proof
      (`Registry::holders_of`), but segments are ranges of blobs and fill over time; a new blob may need a per-blob
      first proof (a keeper signs an audit answer for that blob's leaves, checked on the chain) so it can count before
      its segment is complete.
-3. **Price and floor:** the v5 fee is about 523,500 ARCADE for Qwen as Permanent (about 56,100 as Temporary, then the
-   v6 upgrade at the difference). Does the lane pay the same, or more (keepers take all the load), or less (no node
-   moves the bytes but the keepers)?
-4. **A per-block limit on the lane's declared bytes.** Confirmed by ARCADE core 2026-11-19: through v0.1.140 nothing
+3. **Price: the same as today (Martin, 2026-11-19).** The rules v5 class prices stay (`blob::fee_at`, 47 ARCADE per GB
+   per copy per month for the class's priced copies: Permanent about 3,948 ARCADE/GB, Release 2,820, Temporary 423), and
+   the rules v6 Temporary-to-Permanent upgrade at the difference stays. Qwen3.8-Flash-Next is about 523,500 ARCADE as
+   Permanent, or about 56,100 as Temporary and then the upgrade. Keepers now do all the work the fee pays for.
+4. **No separate byte cap for the lane (Martin, 2026-11-19).** Large files are split into chunks (each record at most
+   4 MB, `MAX_BLOB_BYTES`), grouped by large-blob and model manifests, so the load spreads: different chunks go to
+   different keepers (fog storage ranks keepers per segment), and a loader fetches chunks from many keepers at once,
+   checking each hash, so reassembly speed adds up across keepers (10 keepers at 100 Mbit/s: about 1 Gbit/s, so the
+   GX10's ~75 GiB boot read in about 11 minutes). What limits a block without a byte cap:
+   - **Block size:** a record is about 90 bytes in its transaction and a block holds at most 1 MB of transactions
+     (`params::MAX_TX_BYTES`), so about 11,000 records, at most about 40 GB declared per block. Qwen's ~33,150
+     chunk records fit in about 3-4 blocks and add about 3 MB to the chain.
+   - **Price:** every declared byte pays its class price (decision 3), and a lapsed record's fee isn't refunded
+     (decision 2).
+   - **Keepers:** a record counts only once the publisher and 2 keepers prove it; declaring more than keepers have room
+     for just lapses.
+
+   History of the declared-bytes rule: Confirmed by ARCADE core 2026-11-19: through v0.1.140 nothing
    capped the total `len` the records in one block declare (`Block::check` counts only carried bytes, `blobs_brought`
    charges fees per record but never sums), and since rules v5 a block may come without bytes, so only fees and the
    4 MB per record limited it. **Rules v6 closes that** (same activation height): the declared `len` of a block's new
    blobs must be at most `MAX_BLOB_BYTES`, refused as `TooBig("declared blobs")`, and `pick_with` counts declared
-   bytes too. The lane would get its own separate cap (its own constant): how big is Martin's call.
-5. **Abuse:** with block space no longer the limit, the fee or a deposit has to stop someone claiming keeper space
-   cheaply.
+   bytes too. That cap is right while bytes still ride in blocks; **the lane lifts it** (the rules version that brings
+   the lane drops the declared-bytes cap, leaving the limits above).
+5. **Abuse: the price, plus keepers choose what to take (Martin, 2026-11-19).** The non-refundable class price stays the
+   main deterrent, and each keeper may set what it takes into its keep share, for example only blobs from tags it
+   follows, only some classes, only up to a size, or nothing from tags it blocks. A blob no keeper wants just lapses
+   after 7 days and its fee stays in the pot. To settle when building: what the choices are (in the Storage app's
+   keep settings), and that the ranking of who steps in skips keepers whose choices exclude a blob. With three arcades
+   today, if one of the other two won't take a publisher's blobs, nothing that publisher sends can count.
 
 ## Fits with
 
