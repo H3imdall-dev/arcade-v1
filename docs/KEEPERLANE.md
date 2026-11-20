@@ -69,8 +69,18 @@ written as fast as the chain takes small transactions, plus large-blob manifests
      cap (rules v6) becomes the chain's only blob rate limit, to be re-sized for the lane (decision 4).
    - **Validation doesn't need bytes**, as rules v5 already allows, so nothing in block validity changes.
    - **Existing blobs** already on the chain keep their copies; only new blobs follow the lane.
-2. **When a record counts:** at once, or only after enough keepers prove (first audit) they hold the bytes? Without a
-   proof the chain can point at bytes nobody has.
+2. **A record counts only after keepers prove it (Martin, 2026-11-19).** A new blob's record sits on the chain as
+   **pending** until enough keepers have taken the bytes from the publisher, sealed them and passed a first audit. Then
+   it **counts**: reads, apps and other records may use it. The chain never points at bytes nobody holds; publishing
+   waits for keepers, and the publisher must stay online and serve until then. To settle with it:
+   - **How many proofs:** the class's copy floor (rules v6: Permanent 3, Release 5, Temporary 3). **With three arcades
+     running, a Release blob (floor 5) could never count.** Either the "counts" threshold is its own number (e.g. 3, or
+     2 for the first step) below the floor, or the Release floor drops while the network is small, as Permanent's did.
+   - **How long a record may stay pending** before it lapses, and whether its fee comes back if keepers never prove it.
+   - **What proves it:** a keeper's registered, sealed replica of the blob's segment passing an audit is today's proof
+     (`Registry::holders_of`), but segments are ranges of blobs and fill over time; a new blob may need a per-blob
+     first proof (a keeper signs an audit answer for that blob's leaves, checked on the chain) so it can count before
+     its segment is complete.
 3. **Price and floor:** the v5 fee is about 523,500 ARCADE for Qwen as Permanent (about 56,100 as Temporary, then the
    v6 upgrade at the difference). Does the lane pay the same, or more (keepers take all the load), or less (no node
    moves the bytes but the keepers)?
