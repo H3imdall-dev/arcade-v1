@@ -40,6 +40,12 @@ to user. Fills: **partial, like an exchange** (Martin chose it).
     whole tokens. An inscription is never split.
   - Each piece is a whole swap with two locks, so a fill too small to pay its network fees is refused (a per-chain
     minimum shown on the order form).
+- **Operators directly** (Martin, 2026-11-20: "operators should be able to swap directly with each other without a
+  third-party involved"): this already works. An operator's order from its arcade's own wallet (`swap.place`, no key)
+  is seen by linked arcades (`swap.book`), and another operator takes it with `swap.take`. The two arcades talk over
+  their mesh link, with no website in between, and each signs only its own side. Matching applies to these orders too:
+  an operator's new wallet order that crosses a resting order fills it with this arcade's wallet as the taker, and
+  partial fills split the same way.
 - **Across arcades:** orders from other arcades in `swap.book` are filled the same way. The site's V1 takes them as an
   outside taker for the order's key (swap.quote / swap.told, as the website's taker does today).
 - **One taker at a time:** a resting order held for one fill (swap.quote's hold) isn't offered to another until that
