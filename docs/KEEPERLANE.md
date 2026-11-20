@@ -62,9 +62,12 @@ written as fast as the chain takes small transactions, plus large-blob manifests
 3. **Price and floor:** the v5 fee is about 523,500 ARCADE for Qwen as Permanent (about 56,100 as Temporary, then the
    v6 upgrade at the difference). Does the lane pay the same, or more (keepers take all the load), or less (no node
    moves the bytes but the keepers)?
-4. **A per-block limit on declared bytes.** Today nothing appears to cap the total `len` the records in one block
-   declare, only the bytes a block carries; that is harmless while bytes always travel with the transaction. The lane
-   needs an explicit cap on declared keeper-lane bytes per block (or per day). **To confirm in the code.**
+4. **A per-block limit on the lane's declared bytes.** Confirmed by ARCADE core 2026-11-19: through v0.1.140 nothing
+   capped the total `len` the records in one block declare (`Block::check` counts only carried bytes, `blobs_brought`
+   charges fees per record but never sums), and since rules v5 a block may come without bytes, so only fees and the
+   4 MB per record limited it. **Rules v6 closes that** (same activation height): the declared `len` of a block's new
+   blobs must be at most `MAX_BLOB_BYTES`, refused as `TooBig("declared blobs")`, and `pick_with` counts declared
+   bytes too. The lane would get its own separate cap (its own constant): how big is Martin's call.
 5. **Abuse:** with block space no longer the limit, the fee or a deposit has to stop someone claiming keeper space
    cheaply.
 
