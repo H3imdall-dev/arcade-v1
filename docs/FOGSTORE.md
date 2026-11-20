@@ -1,7 +1,39 @@
 # Fog-of-war storage and borrowed = installed (plan, 2026-11-18)
 
-Status: plan. Part 2's batch 1 is being built (PR to come). Nothing in part 1 is built or decided beyond what's
-marked. A PDF explaining today's storage vs. this design was given to Martin on 2026-11-18.
+## Status (2026-11-20)
+
+**Part 1 (fog of war) is built and live.** Rules v5 started at block 2150 (v0.1.133) and rules v6 at block 2725
+(v0.1.141). The whitepaper's section 7 (draft of 2026-11-20) describes it as built.
+
+- **Live:**
+  - Fingerprint-only blocks.
+  - Publisher pins.
+  - A 7-day grace window.
+  - View = keep, fading after 30 days unused.
+  - Keep-by-choice segments, sealed, audited and paid.
+  - Copy floors counting only audited replicas.
+  - Short segments filled by rank.
+  - Lost-keeper replacement.
+  - Fetching from any holder.
+  - A Temporary blob family that expires.
+  - 100 MB large blobs (v0.1.136).
+- **Rules v6:**
+  - Permanent floor 3.
+  - Upgrades by anyone for the difference.
+  - A 4 MB cap on declared new-blob bytes per block.
+- **Keep, forget, undo and pin:** fog.keep, fog.forget, fog.undo and fog.mine, through the approval card (v0.1.141).
+- **Live state at block 2819:**
+  - 6.7 MB of blob data in two open segments (blocks 0–9999).
+  - Two arcades announce keeping both.
+  - Nothing counts toward the floor until that segment completes at block 10,000 and can be registered and audited.
+- **Still open:**
+  - Release floor 5, +2 per boost, 30-day fade and 7-day grace: built as proposed, not yet confirmed by Martin.
+  - The issuance-vs-storage-pay question.
+  - The #327 bug: the approval card can overwrite the stored fog result.
+  - The Storage app settings move (#328) and the app update.
+  - The keeper lane (KEEPERLANE.md), needing a rules version after v6.
+
+**Part 2 (borrowed = installed):** batches 1–6 live (v0.1.137). Batch 7 (swaps) isn't built.
 
 ## Part 1: data spreads by demand ("fog of war")
 
