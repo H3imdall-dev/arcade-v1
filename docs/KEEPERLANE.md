@@ -56,7 +56,19 @@ written as fast as the chain takes small transactions, plus large-blob manifests
 
 ## Decisions for Martin
 
-1. **Which blobs may use the lane:** any class, a new Weights class, or only blobs above a size?
+1. **Which blobs use the lane: ALL of them (Martin, 2026-11-19).** "All blobs should be separate, no blobs should have
+   instant spread. All blobs should have to be requested." So there is no second path: no blob's bytes travel with a
+   transaction or a block, and no arcade gets bytes just because a block brought them. The 7-day grace copy on every
+   arcade goes away. Every arcade gets a blob's bytes only by asking: to view it (fog-of-war cache) or to keep it
+   (keepers claiming room). What follows from that, to settle in the later decisions:
+   - **The publisher and the first keepers are the only copies at first.** If the publisher goes offline before
+     keepers have the bytes, the blob is gone. This makes decision 2 (when a record counts) the key one.
+   - **First views are fetches.** Apps, posts, repos and avatars open after a fetch from a holder instead of from the
+     local store. The holder announcements (bloom filters, "sh hold") are how an arcade finds one.
+   - **Carried blob bytes in blocks go to zero.** The 4 MB carried-bytes check stays harmless, and the declared-bytes
+     cap (rules v6) becomes the chain's only blob rate limit, to be re-sized for the lane (decision 4).
+   - **Validation doesn't need bytes**, as rules v5 already allows, so nothing in block validity changes.
+   - **Existing blobs** already on the chain keep their copies; only new blobs follow the lane.
 2. **When a record counts:** at once, or only after enough keepers prove (first audit) they hold the bytes? Without a
    proof the chain can point at bytes nobody has.
 3. **Price and floor:** the v5 fee is about 523,500 ARCADE for Qwen as Permanent (about 56,100 as Temporary, then the
