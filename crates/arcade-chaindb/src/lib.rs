@@ -7,6 +7,7 @@ pub mod coreimport;
 pub mod copyout;
 pub mod db;
 pub mod indexer;
+pub mod initsync;
 pub mod journal;
 pub mod rules;
 pub mod proven;
@@ -24,3 +25,5 @@ pub use indexer::{BlockCtx, Indexer, Prevout};
 mod tests;
 #[cfg(test)]
 mod coreimport_tests;
+#[cfg(test)]
+mod initsync_tests;
