@@ -50,7 +50,7 @@ pub const GROUPS: u64 = 64;
 pub enum Dialect {
     Pepecoin,
     Dogecoin,
-    /// Bitcoin-kind ord (Litecoin, ord-litecoin): envelopes in Taproot witnesses (ordwit.rs).
+    /// Bitcoin-kind ord (Bitcoin's ord; Litecoin's ord-litecoin): envelopes in Taproot witnesses (ordwit.rs).
     Ord,
 }
 
@@ -72,32 +72,42 @@ pub fn ord_start(p: &ChainParams) -> Option<u32> {
         // ord-litecoin's first inscription heights (src/chain.rs).
         "ltc" => 2_424_429,
         "ltctest" => 2_669_127,
-        // Tests (ord-litecoin's regtest; a DigiByte-shaped chain read from its genesis).
-        "ltcreg" | "dgbreg" => 0,
+        // Bitcoin: ord's own first inscription height (src/chain.rs `first_inscription_height`, mainnet), the block of
+        // inscription #0 (6fb976ab…i0).
+        "btc" => 767_430,
+        // Tests (ord-litecoin's and ord's regtests; a DigiByte-shaped chain read from its genesis).
+        "ltcreg" | "btcreg" | "dgbreg" => 0,
         _ => return None,
     })
 }
 
-/// Where ord-litecoin stops cursing inscriptions (src/chain.rs `jubilee_height`).
+/// Where ord (and ord-litecoin) stop cursing inscriptions (src/chain.rs `jubilee_height`).
 pub fn jubilee(p: &ChainParams) -> u32 {
     match p.net {
         "ltc" => 2_608_704,
         "ltctest" => 3_096_576,
-        "ltcreg" => 110,
+        "btc" => 824_544,
+        "ltcreg" | "btcreg" => 110,
         _ => u32::MAX,
     }
 }
 
-/// Litecoin's block subsidy: 50 LTC, halved every 840,000 blocks (what a block's coinbase may claim before fees).
-fn ltc_subsidy(height: u32) -> u64 {
-    let halvings = height / 840_000;
+/// A Bitcoin-kind chain's block subsidy (what a block's coinbase may claim before fees): 50 coins, halved every
+/// 840,000 blocks on Litecoin, every 210,000 on Bitcoin (150 on Bitcoin's regtest, as ord's tests run it).
+fn subsidy(p: &ChainParams, height: u32) -> u64 {
+    let every = match p.net {
+        "btc" => 210_000,
+        "btcreg" => 150,
+        _ => 840_000,
+    };
+    let halvings = height / every;
     if halvings >= 64 { 0 } else { (50 * 100_000_000u64) >> halvings }
 }
 
 pub fn dialect(p: &ChainParams) -> Dialect {
     match p.net {
         "main" | "test" => Dialect::Pepecoin,
-        "ltc" | "ltctest" | "ltcreg" => Dialect::Ord,
+        "ltc" | "ltctest" | "ltcreg" | "btc" | "btcreg" => Dialect::Ord,
         _ => Dialect::Dogecoin,
     }
 }
@@ -551,7 +561,7 @@ struct NewIns {
 }
 
 impl OrdIndexer {
-    /// A block of a Bitcoin-kind ord chain (Litecoin), as ord-litecoin's inscription updater reads it
+    /// A block of a Bitcoin-kind ord chain (Bitcoin, Litecoin), as ord's (and ord-litecoin's) inscription updater reads it
     /// (src/index/updater/inscription_updater.rs): every envelope of every input is an inscription, `<txid>i<n>`; it
     /// sits at the first unit of its input's value, or at its pointer when that is inside the outputs; inscriptions
     /// that go to the fee go to the block's coinbase, which ord reads last, so they are numbered last. Before the
@@ -568,7 +578,7 @@ impl OrdIndexer {
         let mut moves = String::new();
         // The coinbase's own value space: the subsidy first, then each transaction's fee in turn; inscriptions that
         // go to a fee wait here (ord's `self.flotsam`) for the coinbase, read after every other transaction.
-        let mut reward = ltc_subsidy(height);
+        let mut reward = subsidy(p, height);
         let mut to_coinbase: Vec<Flot> = Vec::new();
         for (pos, tx) in block_txs.iter().enumerate() {
             if tx.is_coinbase() {
