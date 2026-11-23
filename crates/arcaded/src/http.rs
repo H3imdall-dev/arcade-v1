@@ -551,11 +551,13 @@ pub fn ui_origin_ok(o: &str) -> bool {
 }
 
 /// Who may frame an app page: this arcade's own pages, the desktop app's windows, and the
-/// entrances the operator named.
+/// entrances the operator named. The desktop app's windows are tauri://localhost on macOS and
+/// Linux, but http://tauri.localhost on Windows (WebView2 serves Tauri's pages there; https:// with
+/// useHttpsScheme): without those an app window on Windows stays blank (Models 1.1, v0.1.169).
 fn frame_ancestors(node: &Node) -> String {
     let [a, b, c] = own_origins(node);
     let extra: String = UI_ORIGINS.get().map(|v| v.iter().map(|o| format!(" {o}")).collect()).unwrap_or_default();
-    format!("frame-ancestors {a} {b} {c} tauri:{extra}")
+    format!("frame-ancestors {a} {b} {c} tauri: http://tauri.localhost https://tauri.localhost{extra}")
 }
 
 /// Query string to request fields (numbers and true/false as such).
@@ -2077,6 +2079,24 @@ pub(crate) mod tests {
         assert!(a.contains("<p>home app</p>"), "{a}");
         assert_eq!(status(&c), "200", "{c}");
         assert!(c.contains("<p>home app</p>"), "{c}");
+    }
+
+    #[test]
+    fn the_desktop_apps_windows_may_frame_an_app_page() {
+        let (_one, t) = node();
+        let doge = crate::chains::find("doge").unwrap();
+        let tx = "e9".repeat(32);
+        crate::pagechain::keep_for_test(doge, &tx, "text/html", b"<!doctype html><p>app</p>");
+        let a = ask(&t.node, &conf(), &get(&format!("/app/doge/{tx}"), ""));
+        assert_eq!(status(&a), "200", "{a}");
+        let fa = a.lines().find_map(|l| l.strip_prefix("Content-Security-Policy: ")).and_then(|c| c.split("; ").find(|d| d.starts_with("frame-ancestors "))).expect("frame-ancestors");
+        let srcs: Vec<&str> = fa.split(' ').skip(1).collect();
+        // macOS and Linux (tauri://localhost), and Windows (WebView2: http://tauri.localhost, or https:// with useHttpsScheme).
+        for o in ["tauri:", "http://tauri.localhost", "https://tauri.localhost"] {
+            assert!(srcs.contains(&o), "{o}: {fa}");
+        }
+        // Not every page on any .localhost name, nor any website.
+        assert!(!srcs.iter().any(|s| s.contains('*') || *s == "http:" || *s == "https:"), "{fa}");
     }
 
     #[test]
