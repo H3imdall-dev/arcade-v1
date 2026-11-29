@@ -1336,8 +1336,14 @@ mod tests {
             assert!(check(m, "full").unwrap_err().contains("MWEB"), "{}", m.key);
         }
         // No checkpoint checked against two sources: refused.
-        assert!(check(&DIGIBYTE_MAIN, "full").unwrap_err().contains("no init checkpoint"));
         assert!(check(&DIGIBYTE_TEST, "full").unwrap_err().contains("no init checkpoint"));
+        // DigiByte mainnet has one (block 24,500,000, 2026-11-29), and so do Wojakcoin and Shibacoin (2026-11-29).
+        use arcade_chain::params::{BELLSCOIN_MAIN, SHIBACOIN_MAIN, WOJAKCOIN_MAIN};
+        for p in [&DIGIBYTE_MAIN, &WOJAKCOIN_MAIN, &SHIBACOIN_MAIN] {
+            assert!(check(p, "full").is_ok(), "{}", p.key);
+        }
+        // Bells: two explorers agree, but no chain data of ours: still refused.
+        assert!(check(&BELLSCOIN_MAIN, "full").unwrap_err().contains("no init checkpoint"));
         // Every chain init allows has a checkpoint, and a minimum chain work that parses where set.
         for p in ALL_CHAINS.iter().filter(|p| check(p, "full").is_ok()) {
             assert!(p.init_floor().is_some(), "{}", p.key);
@@ -1361,7 +1367,10 @@ mod tests {
         // Not said: init on a new chain that allows it, plain (with the reason) on one that doesn't.
         assert_eq!(choose(None, true, check(&BITCOIN_MAIN, "full"), true), Ok((true, None)));
         assert_eq!(choose(None, true, check(&DOGECOIN_MAIN, "full"), true), Ok((true, None)));
-        for p in [&DIGIBYTE_MAIN, &KOTIA_MAIN, &LITECOIN_MAIN] {
+        for p in [&DIGIBYTE_MAIN, &arcade_chain::params::WOJAKCOIN_MAIN, &arcade_chain::params::SHIBACOIN_MAIN] {
+            assert_eq!(choose(None, true, check(p, "full"), true), Ok((true, None)), "{}", p.key);
+        }
+        for p in [&KOTIA_MAIN, &LITECOIN_MAIN] {
             let (init, why) = choose(None, true, check(p, "full"), true).unwrap();
             assert!(!init && why.is_some(), "{}", p.key);
         }
