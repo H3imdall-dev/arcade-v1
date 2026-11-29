@@ -779,6 +779,10 @@ fn main() {
     }
     {
         let n = node.clone();
+        std::thread::Builder::new().name("mweb roots".into()).spawn(move || mwebsvc::roots_run(n)).unwrap();
+    }
+    {
+        let n = node.clone();
         std::thread::Builder::new().name("ord types".into()).spawn(move || ordtypes::run(n)).unwrap();
     }
     {

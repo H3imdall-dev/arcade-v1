@@ -25,6 +25,7 @@ pub mod proven;
 pub mod schema;
 pub mod split;
 pub mod stake;
+pub mod mwebpass;
 pub mod sync;
 pub mod txruns;
 pub mod undo;
@@ -39,5 +40,7 @@ mod tests;
 mod coreimport_tests;
 #[cfg(test)]
 mod stake_tests;
+#[cfg(test)]
+mod mwebpass_tests;
 #[cfg(test)]
 mod initsync_tests;

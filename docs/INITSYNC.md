@@ -85,7 +85,7 @@ on this arcade's own drive would be an init install (`init_install`, with `init_
 drive is decided for that drive when it is added.
 
 **Which chains:** those with an **init checkpoint** in the release (`ChainParams::init_checkpoint`),
-no proof of stake and no MWEB. `chains.add` with init refuses the others with the reason (by default they install plain):
+no proof of stake. `chains.add` with init refuses the others with the reason (by default they install plain):
 
 | Chain | Init | Checkpoint (height) | Sources | `min_chain_work` |
 |---|---|---|---|---|
@@ -97,7 +97,9 @@ no proof of stake and no MWEB. `chains.add` with init refuses the others with th
 | flop | yes | 930,000 | flopcoind on node 3; explorer.flopcoin.net | Flopcoin Core (111,006) |
 | dgb | yes | 24,500,000 | an ARCADE network arcade's DigiByte block; chainz.cryptoid.info, digiexplorer.info (2026-11-29) | Core has none (0): the checkpoint is the floor (below) |
 | dgbtest | no | — | only node 2's arcade; no public explorer or Core checkpoint for testnet26 | Core has none |
-| ltc, ltctest, jkc | no | — | MWEB: the extension block can't be checked yet (below) | |
+| ltc | yes | 3,200,000 | litecoind on node 2; litecoinspace.org; the ARCADE network's block (2026-11-29) | |
+| ltctest | yes | 5,000,000 | litecoind testnet's block files on node 2; litecoinspace.org/testnet (2026-11-29) | |
+| jkc | yes | 1,220,000 | the ARCADE network's block (borrowed on node 2); explorer.junk-coin.com, jkc-explorer.dedoo.xyz (2026-11-29) | |
 | kot | no | — | proof of stake after 1,000,000 (below) | |
 | wjk | yes | 240,000 | an ARCADE network arcade's block (borrowed on node 2); explorer.wojakcoin.cash, explorer.wojakcoin2017.xyz (2026-11-29) | |
 | shic | yes | 950,000 | an ARCADE network arcade's block (borrowed on node 2); explorer.shibacoinshic.org (2026-11-29) | |
@@ -117,10 +119,11 @@ coin's Core has an `nMinimumChainWork`, it is set too.
 A proof-of-stake chain (Kotia after block 1,000,000) stays refused: its stake (kernel hash,
 coin age, block signature) is checked only when a block is connected, which an init install never
 does for the blocks it builds, and those checks are not small enough to add to the stored-block
-checks. MWEB chains (Litecoin, its testnet, Junkcoin) stay refused: the bytes after a block's
-transactions are stored and served as part of the block, but nothing checks them. Their header
-could be checked against the HogEx output, but not their body: its roots are MMR roots over every
-MWEB output and kernel ever made, which needs the whole MWEB state.
+checks. MWEB chains (Litecoin, its testnet, Junkcoin) take init since 2026-11-29: each stored
+block's extension block is tied to its header through the HogEx and its kernels checked against the
+kernel root, and a pass over the stored chain (`arcade_chaindb::mwebpass`, docs/MWEB.md) checks the
+outputs and the unspent set of every MWEB block, from MWEB's first, against the output and leafset
+roots. The install's "MWEB roots" row shows it; the install isn't done until it reaches the tip.
 
 **AuxPoW chains** (doge, pep, peptest, flop, shic, bel, lky, jkc): the parent's proof of work is
 hashed with the chain's own algorithm from its params (`params::auxpow_parent_algo`), in one
