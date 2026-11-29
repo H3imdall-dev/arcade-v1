@@ -210,7 +210,14 @@ pub fn decode_coin(txid: Hash256, vout: u32, v: &[u8]) -> Result<CoreCoin> {
     let mut p = 0;
     let code = read_varint(v, &mut p)?;
     let (value, script) = read_txout(v, &mut p)?;
-    Ok(CoreCoin { txid, vout, value, height: (code >> 1) as u32, coinbase: code & 1 != 0, script })
+    Ok(CoreCoin { txid, vout, value, height: coin_height(code), coinbase: code & 1 != 0, script })
+}
+
+/// The height in a per-output record's code. Litecoin Core (MWEB) sets bit 31 on a coin that
+/// is a peg-out from a HogEx (code = height * 2 + coinbase + (pegout << 31)), so the bit is
+/// masked; no chain's height reaches 2^30, so this is the same for every other chain.
+fn coin_height(code: u64) -> u32 {
+    ((code & 0x7fff_ffff) >> 1) as u32
 }
 
 /// The coin set of a chainstate folder, in txid order.
@@ -434,6 +441,19 @@ mod tests {
         assert_eq!(compress_amount(100_000_000), 0x9);
         assert_eq!(compress_amount(50 * 100_000_000), 0x32);
         assert_eq!(compress_amount(21_000_000 * 100_000_000), 0x1406f40);
+    }
+
+    #[test]
+    fn litecoin_pegout_coin_keeps_its_height() {
+        // A Litecoin testnet4 peg-out coin at height 2,636,330: code = h * 2 + (1 << 31).
+        let h = 2_636_330u64;
+        let mut v = Vec::new();
+        write_varint(&mut v, h * 2 + (1 << 31));
+        v.extend(txout(1234, &[0x51]));
+        let c = decode_coin(Hash256([7; 32]), 1, &v).unwrap();
+        assert_eq!((c.height, c.coinbase, c.value, c.script), (2_636_330, false, 1234, vec![0x51]));
+        assert_eq!(coin_height(h * 2 + 1 + (1 << 31)), 2_636_330);
+        assert_eq!(coin_height(5_000_000 * 2 + 1), 5_000_000);
     }
 
     #[test]
