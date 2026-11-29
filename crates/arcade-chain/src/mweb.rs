@@ -71,6 +71,19 @@ pub struct Output {
     pub view_tag: Option<u8>,
     /// The output's id (what an input names): libmw's hash with the message and range proof hashed first.
     pub id: [u8; 32],
+    /// The standard fields a wallet rewinds the output with (features bit 0x01), else None.
+    pub stealth: Option<Stealth>,
+}
+
+/// An output message's standard fields (libmw OutputMessage): what a receiver's scan key reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stealth {
+    /// Key exchange pubkey Ke.
+    pub key_exchange: [u8; PUBKEY],
+    /// The value, XORed with the value mask (8 bytes, little-endian).
+    pub masked_value: [u8; 8],
+    /// The nonce, XORed with the nonce mask.
+    pub masked_nonce: [u8; 16],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,11 +232,13 @@ fn read_output(r: &mut Reader) -> Result<Output, DecodeError> {
     let keys_end = r.pos();
     let features = r.u8()?;
     let mut view_tag = None;
+    let mut stealth = None;
     if features & 0x01 != 0 {
-        r.bytes(PUBKEY)?; // key exchange pubkey
+        let key_exchange = r.array()?;
         view_tag = Some(r.u8()?);
-        r.bytes(8)?; // masked value
-        r.bytes(16)?; // masked nonce
+        let masked_value = r.array()?;
+        let masked_nonce = r.array()?;
+        stealth = Some(Stealth { key_exchange, masked_value, masked_nonce });
     }
     if features & 0x02 != 0 {
         r.var_bytes()?;
@@ -240,7 +255,7 @@ fn read_output(r: &mut Reader) -> Result<Output, DecodeError> {
     v.extend_from_slice(&blake3(&proof));
     v.extend_from_slice(&signature);
     let id = blake3(&v);
-    Ok(Output { commitment, receiver_pubkey, features, view_tag, id })
+    Ok(Output { commitment, receiver_pubkey, features, view_tag, id, stealth })
 }
 
 fn read_kernel(r: &mut Reader) -> Result<Kernel, DecodeError> {
@@ -859,7 +874,7 @@ mod roots_tests {
         Kernel { features: 0, fee: None, pegin: None, pegouts: vec![], lock_height: None, excess: [n; COMMITMENT], id: [n; 32], raw: vec![n, n, n] }
     }
     fn output(n: u8) -> Output {
-        Output { commitment: [n; COMMITMENT], receiver_pubkey: [n; PUBKEY], features: 0, view_tag: None, id: [n; 32] }
+        Output { commitment: [n; COMMITMENT], receiver_pubkey: [n; PUBKEY], features: 0, view_tag: None, id: [n; 32], stealth: None }
     }
     fn input(n: u8) -> Input {
         Input { features: 0, output_id: [n; 32], commitment: [n; COMMITMENT] }

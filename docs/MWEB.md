@@ -60,19 +60,42 @@ A new notice version turns the switch off until it is accepted again. While on, 
 the MWEB pool of each installed Litecoin chain. Wallet code must call `mwebsvc::is_on()` before
 it offers any MWEB feature.
 
-## Wallet plan (not built)
+## Wallet: view only (steps 1 and 2 built; 3 and 4 not)
 
-MWEB wallets need cryptography the arcade does not have yet. In order:
+Behind the switch above. Every UI change ships to both the desktop app and the browser `/ui/`
+(one dist, built by build-all.sh): Wallet → **MWEB**, a tab shown on Litecoin chains.
 
-1. **Keys and addresses.** Scan and spend keys from the wallet seed on Litecoin Core's path
-   (`m/0'/100'/0'` scan, `m/0'/100'/1'` spend), stealth addresses `ltcmweb1...` (a scan and a
-   spend pubkey per sub-address). Plain secp256k1 and tagged BLAKE3; no zkp needed.
-2. **Receiving (view only).** For each extension-block output with standard fields, as libmw's
-   `Keychain::RewindOutput`: shared secret `Ke * a`, view tag (first byte of a tagged hash),
-   `B_i = Ko / H(OUT_KEY, t)` looked up among our sub-addresses, then the masked amount and nonce
-   unmasked and the commitment re-made (Pedersen with a switch commitment: point math, no range
-   proofs). Needs only the extension blocks we already store, scanned from the wallet birthday;
-   spends are found by output id in later blocks' inputs. Gives MWEB balances.
+1. **Keys and addresses** (`arcade_wallet::mweb`). The scan secret `a` and spend key `B` come from
+   the account's 12 words at **`m/1000'/0'` (scan) and `m/1000'/1'` (spend)**, the layout of the
+   wallets that derive MWEB keys from BIP39 words (Cake Wallet, mwebd), so the same words show
+   the same MWEB addresses and coins there. Litecoin Core's own path (`m/0'/100'/0'` and `/1'`)
+   belongs to a legacy wallet's HD seed, not to BIP39 words; `Keychain::from_core_seed` keeps it
+   for Core's test vectors. Subaddress `i` is libmw's: `m_i = H('A', LE32(i) ‖ a)`,
+   `B_i = B + m_i·G`, `A_i = a·B_i`; index 0 is change, 1 peg-in, receive addresses from 2.
+   An address is classic bech32 (not bech32m) of version 0 and `A_i ‖ B_i`: `ltcmweb1…`
+   (121 characters) on mainnet, `tmweb1…` on testnet and regtest.
+2. **Receiving** (`arcaded/src/mwebwallet.rs`, thread "mweb wallet"). libmw's
+   `Keychain::RewindOutput` on every extension-block output with standard fields: `S = a·Ke`,
+   the view tag, `t`, `B_i = H('O', t)⁻¹·Ko` looked up among the first 1,002 subaddresses, the
+   value and nonce unmasked, then both of Core's integrity checks: the switch commitment re-made
+   (`x' = x + SHA-256(commit(x, v) ‖ x·J)`, generators H and J hard-coded, the 0x08/0x09
+   quadratic-residue byte) must equal the output's, and `H('S', A_i ‖ B_i ‖ v ‖ n)·B_i` must equal
+   `Ke`. A coin is spent when a later block's input names its output id. The scan walks each kept
+   Litecoin chain from MWEB's first block, then each new block; a reorganization takes it back.
+   Kept per account and chain (META `mweb_wallet/<key id>/<chain>`): each coin's output id,
+   value, subaddress and heights. The keys are derived from the words at each pass and never stored.
+   Commands: `mweb.wallet` (address, balance, coins, scan progress), `mweb.address` (another
+   subaddress), `mweb.rescan`. Not shown yet: MWEB coins still in the mempool.
+
+   Tests: Core's StealthAddresses vectors (keys and the addresses at 0, 1, 2); outputs made by
+   libmw's send formulas (ours, another wallet's, past the lookahead, a wrong value, bad points);
+   and outputs Litecoin Core 0.21.5.8 made itself on regtest: its wallet sent 1.23456789 and
+   0.5 LTC to two `tmweb1` addresses of a test phrase; `examples/mweb_rewind.rs` found both at
+   the right subaddresses with the right values, its output ids equal Core's, and another phrase
+   finds neither.
+
+### Not built: sending (steps 3 and 4)
+
 3. **Peg-in** (canonical LTC into MWEB): a transaction with a witness v9 output naming the
    kernel id, plus the MWEB part (an output to ourselves, a kernel with the peg-in amount and
    the stealth excess). Needs Pedersen commitments, a Bulletproof range proof (675 bytes,
@@ -80,12 +103,9 @@ MWEB wallets need cryptography the arcade does not have yet. In order:
    transaction with an MWEB part (today `Tx::decode_with` refuses one: it must learn to carry
    the MWEB part for the mempool and relay).
 4. **MWEB to MWEB sends and peg-outs** (kernel with peg-out coins; the coins mature 6 blocks
-   after the HogEx pays them).
+   after the HogEx pays them). The spend key of coin i is `(b + m_i)·H('O', t)`.
 
 Options for steps 3-4: bind secp256k1-zkp (the Grin/Litecoin C library; `cc` build, like
 `bitcoinconsensus` in `vendor/`), or let an operator's own Litecoin Core 0.21.2+ wallet hold the
-MWEB coins (the arcade only shows and asks). Steps 1-2 are a few hundred lines and safe (no
-spending). Steps 3-4 move money and need an outside review before release.
-
-All MWEB wallet features stay behind the switch above, and every UI change ships to both the
-desktop app and the browser `/ui/` (one dist, built by build-all.sh).
+MWEB coins (the arcade only shows and asks). Steps 3-4 move money and need an outside review
+before release.

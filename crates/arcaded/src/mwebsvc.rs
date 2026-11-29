@@ -100,7 +100,7 @@ pub fn status(node: &Node) -> Value {
         "notice_version": NOTICE_VERSION,
         "accepted_at": acc.filter(|(n, _)| *n == NOTICE_VERSION).map(|(_, at)| at),
         "always": "Extension blocks are read and checked on every Litecoin chain whatever this says: they are part of the chain.",
-        "covers": ["MWEB pool figures here", "MWEB addresses, balances, peg-ins and peg-outs in the wallet (not built yet)"],
+        "covers": ["MWEB pool figures here", "MWEB addresses and coins received in the wallet (view only; sending, peg-ins and peg-outs are not built yet)"],
         "pools": pools,
     })
 }
