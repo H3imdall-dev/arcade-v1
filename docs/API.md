@@ -91,6 +91,8 @@ Files are `{"name": "...", "type": "image/png", "data": "<base64>"}`. Amounts ar
 | `ord.inscribe` | `/api/v1/ord/inscribe` | wallet | chain, data, encoding?, contenttype?, to?, client_ref? | An ord inscription of any size (up to 400 kB) the Doginals way, on Dogecoin, Pepecoin, DigiByte, Flopcoin, Wojakcoin or Shibacoin: a commit, then reveals of 240-byte pieces each spending the one before, all signed and written down first; those past the 25-in-a-row limit go out as blocks take the earlier ones. Lands on the last reveal's coin, to `to` (default this wallet); id = first reveal's txid + `i0`. |
 | `ord.inscribe_status` | `/api/v1/ord/inscribe_status` | read | id? | One ord inscription being sent from here (id or any txid), or every unfinished one. |
 | `ord.inscribe_resume` | `/api/v1/ord/inscribe_resume` | wallet | id? | Send more of an ord inscription now; nothing is signed again. |
+| `ord.inscribe_list` | `/api/v1/ord/inscribe_list` | read | limit? | Every ord inscription made from here, newest first, with its state (waiting, sent, confirmed, stopped). |
+| `ord.inscribe_cancel` | `/api/v1/ord/inscribe_cancel` | wallet | id | Stop an ord inscription that isn't all out; its last lock's coins are swept back to this wallet. |
 | `follow` | `/api/v1/follow` | post | who, on?, client_ref? | Follow an account (on: false unfollows): a feed act from this wallet (on ARCADE, or Pepecoin testnet while ARCADE is stalled); the newest between two accounts counts. |
 
 ### Mesh

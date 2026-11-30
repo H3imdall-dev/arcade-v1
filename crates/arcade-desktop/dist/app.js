@@ -858,6 +858,7 @@ async function refreshOnce() {
     const tab = document.querySelector(".tab.on").id;
     if (tab === "wallet") await refreshWallet();
     if (tab === "mine") await refreshMine();
+    if (tab === "inscribe") await refreshInscribe();
     if (tab === "activity") await refreshActivity();
     if (tab === "options") { await refreshOptions(); refreshWebUi(); drawAccounts($("o-accs"), $("o-acc-msg"), false); }
   } catch (e) {

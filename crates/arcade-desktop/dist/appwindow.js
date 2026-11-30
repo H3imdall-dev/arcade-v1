@@ -83,7 +83,7 @@
     if (est.rounds > 1) lines.push(`They go out 25 at a time, so it takes about ${est.rounds} blocks; this arcade sends the rest on its own, after a restart too.`);
     const yes = await oneCard(() => card("Inscribe this?", lines, "Inscribe"));
     if (!yes) throw new Error("Cancelled.");
-    const r = await api("ord.inscribe", { chain, data, encoding, contenttype: ctype, to: to || undefined });
+    const r = await api("ord.inscribe", { chain, data, encoding, contenttype: ctype, to: to || undefined, name: m.name ? String(m.name).slice(0, 120) : undefined });
     return { id: r.id, txids: r.txids, sent: r.sent, total: r.total, state: r.state, note: r.note };
   }
 

@@ -20,6 +20,10 @@ scriptSig: Dogecoin, Pepecoin (and its testnet), DigiByte, Flopcoin, Wojakcoin a
 - **The id** is the first reveal's txid + `i0`, as the ord index (`ord.rs` `start` / `more`) and every Doginals
   explorer show it.
 
+## Stop
+
+`ord.inscribe_cancel` stops an inscription that isn't all out. Nothing more is sent and the unsent transactions are forgotten. The coin the last sent transaction locked (the rest of the fees and the postage) is swept back to the wallet. The sweep's scriptSig is nine-byte dummy pushes, the signature and the redeem script, which no ord reader takes as a piece. What is already out still confirms, and the inscription stays unfinished.
+
 ## Fees
 
 - **Each reveal** pays its own size at the chain's rate (`coinsend::fee_policy`). On the Dogecoin family that's per
@@ -40,6 +44,21 @@ scriptSig: Dogecoin, Pepecoin (and its testnet), DigiByte, Flopcoin, Wojakcoin a
   `client_ref` works as on every signing command.
 - A refused transaction stops the inscription with the reason (`ord.inscribe_status`), and `ord.inscribe_resume`
   tries again.
+
+## The Inscribe tab
+
+The window (desktop app and `/ui/`) has an **Inscribe** tab (`dist/inscribe.js`) with three views:
+
+- **Inscribe:** drop or pick files; they're numbered in number order when every name has a number (1, 2, 10), otherwise in the order added.
+  - Pick the chain (only Doginals chains installed or borrowed here) and, optionally, another address to send to.
+  - **Review** shows files, data and pieces, transactions, fees, postage, the total and what the wallet holds, with a shortfall warning.
+  - A second click confirms ("Yes, inscribe 2 files for 0.412 PEPtest").
+  - Files go one after another: the next starts once a block holds the previous one's commit, so no row of waiting transactions grows past 25. Files not started yet wait for the window; a started one finishes in the arcade on its own.
+- **Jobs:** inscriptions going out or not all in blocks yet, with a two-part bar (in blocks, sent) and **Stop** (click twice).
+- **My inscriptions:** everything inscribed from here, with its state, ID and Copy.
+  - Pictures come from the Explorer once a block holds them, or from the tab's own copy of what it sent. On a borrowed chain without an @handle, the mesh doesn't share index data.
+
+`ord.inscribe` answers after the commit and the first reveal; the background pass sends the rest, five at a time. Over a borrowed chain's lenders, sending all 25 at once held the answer for minutes.
 
 ## For apps
 

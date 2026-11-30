@@ -320,6 +320,34 @@ pub fn doginal(p: &ChainParams, key: &SecretKey, coins: &[Utxo], ctype: &str, bo
     Ok(Doginal { commit, reveals, txids, fees })
 }
 
+/// A dummy push for [`sweep_lock`]: nine bytes, which no ord reader takes as a countdown number
+/// (arcade_ledger::ord::push_number reads at most eight), so a sweep is never read as a piece.
+const SWEEP_PUSH: [u8; 9] = [0; 9];
+
+/// Spend a Doginal's lock back to `to`: a stopped inscription's last lock (`prev`, worth `value`), under its redeem
+/// script `r` (which drops `pushes` items), paying `value - fee`. The scriptSig is `pushes` nine-byte dummies, the
+/// signature and the redeem script: never an "ord" start, and no countdown, so no index reads a piece in it.
+pub fn sweep_lock(p: &ChainParams, key: &SecretKey, prev: OutPoint, value: u64, r: &[u8], pushes: usize, to: &[u8], fee_per_kb: u64, time: u32) -> Result<(Vec<u8>, u64), String> {
+    let dummies: Vec<Vec<u8>> = (0..pushes).map(|_| SWEEP_PUSH.to_vec()).collect();
+    let draft = sign_partial(p, key, prev, &dummies, r, vec![(value, to.to_vec())], time)?;
+    let fee = crate::tx::fee_for_size(p, draft.len() as u64 + 2, fee_per_kb);
+    let back = value.checked_sub(fee).filter(|v| *v > 0).ok_or("the lock holds less than the fee to sweep it")?;
+    Ok((sign_partial(p, key, prev, &dummies, r, vec![(back, to.to_vec())], time)?, fee))
+}
+
+/// The redeem script and the number of items it drops, from a signed reveal (its scriptSig's last push).
+pub fn redeem_of(p: &ChainParams, reveal: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let tx = Tx::parse_with(reveal, &p.format).ok()?;
+    let pushes = arcade_ledger::ord::push_datas(&tx.inputs.first()?.script_sig, arcade_ledger::ord::Dialect::Pepecoin)?;
+    let r = pushes.last()?.clone();
+    // <33-byte key> OP_CHECKSIGVERIFY, then OP_2DROP / OP_DROP, then OP_TRUE.
+    if r.len() < 36 || r[0] != 33 || r[34] != 0xad || *r.last()? != 0x51 {
+        return None;
+    }
+    let drops: usize = r[35..r.len() - 1].iter().map(|op| match op { 0x6d => 2, 0x75 => 1, _ => 0 }).sum();
+    Some((r, drops))
+}
+
 #[cfg(test)]
 mod doginal_tests {
     use super::*;
@@ -412,6 +440,35 @@ mod doginal_tests {
             let got = arcade_ledger::ord::push_datas(&s, Dialect::Dogecoin).unwrap();
             assert_eq!(arcade_ledger::ord::push_number(&got[0]), Some(n), "{n}");
         }
+    }
+
+    /// A stopped Doginal's lock sweeps back: the redeem script comes from the next (unsent) reveal, the sweep is
+    /// signed under it, and no ord reader takes the sweep as a piece of the inscription it stops.
+    #[test]
+    fn a_stopped_lock_sweeps_back() {
+        let p = &arcade_chain::params::DOGECOIN_MAIN;
+        let key = SecretKey::from_slice(&[11; 32]).unwrap();
+        let (own, coins) = coins_of(p, &key, 100_000_000_000);
+        let body = vec![0x33u8; 6_000];
+        let g = doginal(p, &key, &coins, "image/png", &body, &own, 100_000, 1_000_000, 1_000_000, 0).unwrap();
+        // Two reveals out; the third (index 2) never went: sweep what reveal 1 locked.
+        let sent = Tx::parse_with(&g.reveals[1], &p.format).unwrap();
+        let (r, drops) = redeem_of(p, &g.reveals[2]).unwrap();
+        let (raw, fee) = sweep_lock(p, &key, OutPoint { txid: g.txids[1], vout: 0 }, sent.outputs[0].value, &r, drops, &own, 1_000_000, 0).unwrap();
+        let tx = Tx::parse_with(&raw, &p.format).unwrap();
+        assert_eq!(tx.inputs[0].prevout, OutPoint { txid: g.txids[1], vout: 0 });
+        assert_eq!(tx.outputs[0].value, sent.outputs[0].value - fee);
+        assert_eq!(tx.outputs[0].script_pubkey, own);
+        // The lock it spends is the one reveal 1 paid: hash160 of the redeem script.
+        assert_eq!(sent.outputs[0].script_pubkey, arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(&r)));
+        for d in [Dialect::Dogecoin, Dialect::Pepecoin] {
+            assert!(start(&tx.inputs[0].script_sig, d).is_none());
+            for left in 1..40 {
+                assert!(more(&tx.inputs[0].script_sig, left, d).is_none(), "read as piece {left}");
+            }
+        }
+        // The commit's lock too (nothing revealed yet): its redeem from reveal 0.
+        assert!(redeem_of(p, &g.reveals[0]).is_some());
     }
 
     /// A body of one piece is a one-reveal Doginal; a content type the readers would misread is refused.

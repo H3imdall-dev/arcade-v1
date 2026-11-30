@@ -19,6 +19,10 @@ use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
 const JOURNAL: &str = "dogij:";
+/// What `ord.inscribe` sends before it answers: the commit (which has to go at once, its coins still look free until
+/// then) and the first reveal. The rest goes from the background pass ([`run`]), as a borrowed chain's lender is a
+/// round trip per transaction (25 of them held the answer for minutes).
+const FIRST: usize = 2;
 const RAWS: &str = "dogiraw:";
 /// The largest body inscribed here: about 280 reveals, 12 rounds of 25 on Dogecoin.
 pub const MAX_BYTES: usize = 400_000;
@@ -143,7 +147,8 @@ fn journal_key(sha: &str, chain: &str, ctype: &str, to: &str) -> String {
 }
 
 /// Inscribe `body` (`ctype`) on `chain_key`, to `to` (an address of that chain; none: this wallet's own).
-pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Option<&str>) -> Result<Value, String> {
+/// `name`: the file's name, kept here for the Inscribe tab's list only (never on chain).
+pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Option<&str>, name: Option<&str>) -> Result<Value, String> {
     let p = chain(node, chain_key)?;
     if body.len() > MAX_BYTES {
         return Err(format!("at most {MAX_BYTES} bytes are inscribed at once here (this is {})", body.len()));
@@ -160,7 +165,7 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         let sha = hex::encode(Sha256::digest(body));
         let key = journal_key(&sha, p.key, ctype, &to_text);
         if let Some(mut j) = journal(node, &key) {
-            return advance(node, &mut j);
+            return advance(node, &mut j, FIRST);
         }
         let (per_kb, dust) = rates(p);
         let coins = crate::swaps::coins(node, p, &pk);
@@ -181,10 +186,10 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
             "key": key, "chain": p.key, "content_type": ctype, "sha256": sha, "bytes": body.len(), "to": to_text,
             "id": format!("{}i0", g.txids[0].to_hex()), "txids": txids, "total": raws.len(), "sent": 0, "waiting": 0,
             "fee": commit_fee + g.fees.iter().sum::<u64>(), "postage": crate::swaps::POSTAGE, "done": false, "error": Value::Null,
-            "at": arcade_app::now(),
+            "at": arcade_app::now(), "name": name.map(|n| n.chars().take(120).collect::<String>()),
         });
         save(node, &j)?;
-        advance(node, &mut j)
+        advance(node, &mut j, FIRST)
     })
 }
 
@@ -192,8 +197,8 @@ fn known(node: &Node, p: &'static ChainParams, tx: &Tx) -> bool {
     crate::ownwait::where_is(node, p, tx) != crate::ownwait::Where::Neither
 }
 
-/// Send what fits, in order, from the first not yet out.
-fn advance(node: &Node, j: &mut Value) -> Result<Value, String> {
+/// Send what fits, in order, from the first not yet out: at most `max` this call (the rest by [`run`]).
+fn advance(node: &Node, j: &mut Value, max: usize) -> Result<Value, String> {
     if j["done"] == true {
         let mut v = view(node, j);
         v["note"] = json!("already inscribed: nothing was sent again");
@@ -204,7 +209,7 @@ fn advance(node: &Node, j: &mut Value) -> Result<Value, String> {
     let raws = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).ok_or("the inscription's signed transactions are no longer kept")?;
     let mut sent = j["sent"].as_u64().unwrap_or(0) as usize;
     let before = sent;
-    while sent < raws.len() {
+    while sent < raws.len() && sent - before < max {
         let tx = Tx::parse_with(&raws[sent], &p.format).map_err(|e| format!("a saved transaction doesn't parse ({e})"))?;
         // Already out (a restart between a send and its journal line): asked only for the first one this pass, as
         // asking a borrowed chain's lenders is a round trip each; a later one's send says so if it is.
@@ -251,7 +256,9 @@ fn view(node: &Node, j: &Value) -> Value {
     let unit = crate::chains::find(j["chain"].as_str().unwrap_or("")).map(|p| crate::explorer::unit(p).to_string()).unwrap_or_default();
     let _ = node;
     let mined = j["mined"].as_u64().unwrap_or(0);
-    let note = if j["confirmed"] == true {
+    let note = if j["stopped"] == true {
+        format!("Stopped after {total} transactions: not inscribed.")
+    } else if j["confirmed"] == true {
         format!("Inscribed: all {total} transactions are in blocks.")
     } else if done && mined > 0 {
         format!("All sent; {mined} of {total} in blocks so far.")
@@ -263,9 +270,9 @@ fn view(node: &Node, j: &Value) -> Value {
         crate::chainlimit::note(sent, total, j["waiting"].as_u64().unwrap_or(0) as usize)
     };
     json!({
-        "id": j["id"], "key": j["key"], "chain": j["chain"], "unit": unit, "content_type": j["content_type"], "bytes": j["bytes"],
+        "id": j["id"], "key": j["key"], "chain": j["chain"], "name": j["name"], "at": j["at"], "unit": unit, "content_type": j["content_type"], "bytes": j["bytes"],
         "to": j["to"], "txids": j["txids"], "sent": sent, "total": total, "transactions": total, "fee": j["fee"], "postage": j["postage"],
-        "state": if j["confirmed"] == true { "confirmed" } else if done { "sent" } else if j["error"].is_null() { "waiting" } else { "stopped" }, "note": note, "format": "doginals",
+        "state": if j["stopped"] == true { "stopped" } else if j["confirmed"] == true { "confirmed" } else if done { "sent" } else if j["error"].is_null() { "waiting" } else { "stopped" }, "note": note, "format": "doginals",
         "in_blocks": j["mined"].as_u64().unwrap_or(0),
     })
 }
@@ -282,14 +289,84 @@ pub fn status(node: &Node, id: Option<&str>) -> Result<Value, String> {
     }
 }
 
+/// Every inscription made here, newest first (at most `limit`): the Inscribe tab's list.
+pub fn list(node: &Node, limit: Option<u64>) -> Value {
+    let mut all = journals(node);
+    all.reverse();
+    let n = limit.unwrap_or(100).clamp(1, 500) as usize;
+    json!({"inscriptions": all.iter().take(n).map(|j| view(node, j)).collect::<Vec<_>>(), "total": all.len()})
+}
+
+/// Stop an inscription that isn't all out: nothing more of it is sent, the unsent transactions are forgotten, and
+/// the coin its last sent transaction locked (the rest of its fees and the postage) is swept back to this wallet.
+/// What is already out still confirms; the inscription stays unfinished (no index shows it).
+pub fn cancel(node: &Node, id: &str) -> Result<Value, String> {
+    locked(|| {
+        let mut j = find(node, id).ok_or("no such inscription is being sent from here")?;
+        // A stop whose sweep the network didn't take yet: send that sweep again.
+        if let Some(hx) = j["sweep"].as_str().map(str::to_string) {
+            let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
+            let tx = Tx::parse_with(&hex::decode(&hx).map_err(|e| e.to_string())?, &p.format).map_err(|e| e.to_string())?;
+            crate::msgsvc::relay_tx(node, p, &tx)?;
+            j["sweep"] = Value::Null;
+            save(node, &j)?;
+            return Ok(json!({"id": j["id"], "swept": {"txid": tx.txid.to_hex(), "back": tx.outputs[0].value}, "note": "The locked coins are on their way back to your wallet."}));
+        }
+        if j["done"] == true {
+            return Err("every transaction of it is already out: it can't be stopped now".into());
+        }
+        let key = j["key"].as_str().unwrap_or("").to_string();
+        let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
+        let raws = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).ok_or("the inscription's signed transactions are no longer kept")?;
+        let sent = j["sent"].as_u64().unwrap_or(0) as usize;
+        let mut v = json!({"id": j["id"], "chain": p.key, "sent": sent, "total": raws.len()});
+        if sent > 0 && sent < raws.len() {
+            // The lock the last sent transaction paid, and its redeem script (in the next, unsent reveal).
+            let last = Tx::parse_with(&raws[sent - 1], &p.format).map_err(|e| e.to_string())?;
+            let (r, drops) = arcade_wallet::ordwrite::redeem_of(p, &raws[sent]).ok_or("the next reveal's redeem script can't be read")?;
+            let lock = arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(&r));
+            let vout = last.outputs.iter().position(|o| o.script_pubkey == lock).ok_or("the last sent transaction doesn't pay that lock")?;
+            let (sk, pk) = crate::swaps::wallet_key(node, p)?;
+            let (per_kb, _) = rates(p);
+            let prev = arcade_chain::OutPoint { txid: last.txid, vout: vout as u32 };
+            let (raw, fee) = arcade_wallet::ordwrite::sweep_lock(p, &sk, prev, last.outputs[vout].value, &r, drops, &crate::swaps::p2pkh_of(&pk), per_kb, arcade_app::now() as u32)?;
+            let tx = Tx::parse_with(&raw, &p.format).map_err(|e| e.to_string())?;
+            match crate::msgsvc::relay_tx(node, p, &tx) {
+                Ok(_) => {
+                    v["swept"] = json!({"txid": tx.txid.to_hex(), "back": tx.outputs[0].value, "fee": fee});
+                }
+                Err(e) => {
+                    // Kept: the sweep can be sent again (ord.inscribe_cancel) once the network takes it.
+                    j["sweep"] = json!(hex::encode(&raw));
+                    v["sweep_waits"] = json!(e);
+                }
+            }
+        }
+        put(node, &format!("{RAWS}{key}"), &pack(&raws[..sent]))?;
+        j["total"] = json!(sent);
+        j["done"] = json!(true);
+        j["stopped"] = json!(true);
+        j["waiting"] = json!(0);
+        j["error"] = Value::Null;
+        save(node, &j)?;
+        let _ = node.app.event("wallet", &format!("inscription {} on {} stopped after {sent} transactions", j["id"].as_str().unwrap_or(""), p.name));
+        v["note"] = json!(match (&v["swept"], &v["sweep_waits"]) {
+            (Value::Object(_), _) => "Stopped. What's already out still confirms; its locked coins come back to your wallet.".to_string(),
+            (_, Value::String(e)) => format!("Stopped. The locked coins couldn't be sent back yet ({e})."),
+            _ => "Stopped before anything went out.".to_string(),
+        });
+        Ok(v)
+    })
+}
+
 /// Send what fits of one inscription, or of every unfinished one.
 pub fn resume(node: &Node, id: Option<&str>) -> Result<Value, String> {
     locked(|| match id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => advance(node, &mut find(node, id).ok_or("no such inscription is being sent from here")?),
+        Some(id) => advance(node, &mut find(node, id).ok_or("no such inscription is being sent from here")?, usize::MAX),
         None => {
             let mut jobs = Vec::new();
             for mut j in journals(node).into_iter().filter(|j| j["done"] != true) {
-                jobs.push(advance(node, &mut j).unwrap_or_else(|e| json!({"id": j["id"], "state": "stopped", "note": e})));
+                jobs.push(advance(node, &mut j, usize::MAX).unwrap_or_else(|e| json!({"id": j["id"], "state": "stopped", "note": e})));
             }
             Ok(json!({"jobs": jobs}))
         }
@@ -362,11 +439,12 @@ pub fn run(node: Arc<Node>) {
         }
         let _ = locked(|| {
             for mut j in journals(&node).into_iter().filter(|j| j["done"] != true && j["error"].is_null()) {
-                let _ = advance(&node, &mut j);
+                // A few at a time, so an ord.inscribe or a Stop waits for one short turn of the lock at most.
+                let _ = advance(&node, &mut j, 5);
             }
             // Sent, not all in blocks: every 2 minutes (a lender round trip per transaction counted).
             if tick % 8 == 0 {
-                for mut j in journals(&node).into_iter().filter(|j| j["done"] == true && j["confirmed"] != true) {
+                for mut j in journals(&node).into_iter().filter(|j| j["done"] == true && j["confirmed"] != true && j["stopped"] != true) {
                     let _ = heal(&node, &mut j);
                 }
             }
