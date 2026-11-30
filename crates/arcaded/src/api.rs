@@ -866,6 +866,20 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             }
         }
         "inscribe.status" => crate::inscqueue::status(node, s("id").as_deref()),
+        "ord.inscribe" | "ord.inscribe_estimate" => {
+            use base64::Engine;
+            let data = req["data"].as_str().unwrap_or("");
+            let bytes = if req["encoding"] == "base64" { base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("data: {e}"))? } else { data.as_bytes().to_vec() };
+            let ctype = s("contenttype").filter(|c| !c.is_empty()).unwrap_or_else(|| "text/plain;charset=utf-8".into());
+            let chain = s("chain").filter(|c| !c.is_empty()).ok_or("chain required (doge, pep, peptest, dgb, flop, wjk, shic)")?;
+            if req["cmd"] == "ord.inscribe_estimate" {
+                crate::doginals::estimate(node, &chain, &ctype, &bytes)
+            } else {
+                crate::doginals::inscribe(node, &chain, &ctype, &bytes, s("to").as_deref())
+            }
+        }
+        "ord.inscribe_status" => crate::doginals::status(node, s("id").as_deref()),
+        "ord.inscribe_resume" => crate::doginals::resume(node, s("id").as_deref()),
         "inscribe.resume" => crate::inscqueue::resume_req(node, req),
         "wallet.requests" => Ok(crate::walletsvc::requests(node, s("page").as_deref())),
         "wallet.preview" => crate::walletsvc::preview(node, &s("id").ok_or("id required")?),

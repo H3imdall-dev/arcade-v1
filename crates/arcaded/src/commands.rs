@@ -528,6 +528,10 @@ cmds! {
     "ring.get" Local "id, page" "The ring an app was opened from (arcade.realtime.ringed), for that app only: from, tag, link, line, at.";
     "inscribe" Wallet "data, encoding?, contenttype?, json?, chain?, client_ref?" "Inscribe content as this wallet's (arcade INSC; data as text or base64 with encoding: base64). chain: where it is written (default the chain sends use now). A long inscription is sent in batches that stay inside the mempool limit of 25 unconfirmed transactions in a row, counting ones the wallet already has waiting; what was sent is kept and the rest goes out on its own as earlier ones confirm (inscribe.resume, or the same call again). A piece already broadcast is never signed again.";
     "inscribe.estimate" Public "data, encoding?, contenttype?, json?, chain?" "What inscribing that would cost on chain (default the chain sends use now): transactions, fee, value kept in its data outputs, and that chain's unit. Another chain is another quote.";
+    "ord.inscribe" Wallet "chain, data, encoding?, contenttype?, to?, client_ref?" "An ord inscription of any size (up to 400 kB) the Doginals way, on a chain the ord index reads by scriptSig (Dogecoin, Pepecoin, DigiByte, Flopcoin, Wojakcoin, Shibacoin; installed or borrowed): a commit from this wallet's coins (never one holding an inscription), then reveals of 240-byte pieces, each spending the one before; every transaction is signed and written down first, and those past the 25-in-a-row mempool limit go out as blocks take the earlier ones. The inscription lands on the last reveal's coin, to `to` (default this wallet's address); its id is the first reveal's txid + \"i0\". Asked again with the same bytes, type, chain and address, it finishes that inscription and never pays twice.";
+    "ord.inscribe_estimate" Public "chain, data, encoding?, contenttype?" "What an ord.inscribe would cost: pieces, reveals, transactions, fee, postage (the inscription's coin), total, and rounds of 25 it goes out in.";
+    "ord.inscribe_status" Read "id?" "An ord inscription being sent from here (its id <txid>i0, or any of its txids), or every unfinished one: transactions out, of how many, and why it waits or stopped.";
+    "ord.inscribe_resume" Wallet "id?" "Send more of an ord inscription now (one, or every unfinished one); nothing is signed again.";
     "inscribe.status" Read "id?" "An inscription being sent from here (id from inscribe, or one of its txids), or every unfinished one: how many transactions are sent, how many are waiting in a row, and that the rest continues on its own.";
     "inscribe.resume" Wallet "id?" "Send more of an inscription that stopped because too many transactions were waiting in a row. With no id, every unfinished one. Pieces already broadcast are not signed again.";
     "wallet.requests" Read "page?" "Requests from pages to send, waiting for your answer.";
@@ -893,6 +897,8 @@ pub const PARAM_RULES: &[(&str, &str, &str, &str, u64)] = &[
     ("apps.rows", "limit", "", "100", 500),
     ("apps.rows", "offset", "", "0", 0),
     ("inscribe.estimate", "encoding", "text,base64", "\"text\"", 0),
+    ("ord.inscribe", "encoding", "text,base64", "\"text\"", 0),
+    ("ord.inscribe_estimate", "encoding", "text,base64", "\"text\"", 0),
     ("explorer.arc_segments", "limit", "", "", 500),
     ("explorer.arc_holders", "limit", "", "", 500),
     ("explorer.arc_payouts", "blocks", "", "300", 1152),

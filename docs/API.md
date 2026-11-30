@@ -88,6 +88,9 @@ Files are `{"name": "...", "type": "image/png", "data": "<base64>"}`. Amounts ar
 | `token` | `/api/v1/token` | public | tick?, chain? | A token, or how many there are. |
 | `tokens` | `/api/v1/tokens` | public | owner, chain? | Token balances of an address. |
 | `inscribe` | `/api/v1/inscribe` | wallet | data, encoding?, contenttype?, json?, client_ref? | Inscribe content as this wallet's (arcade INSC; data as text or base64 with encoding: base64). |
+| `ord.inscribe` | `/api/v1/ord/inscribe` | wallet | chain, data, encoding?, contenttype?, to?, client_ref? | An ord inscription of any size (up to 400 kB) the Doginals way, on Dogecoin, Pepecoin, DigiByte, Flopcoin, Wojakcoin or Shibacoin: a commit, then reveals of 240-byte pieces each spending the one before, all signed and written down first; those past the 25-in-a-row limit go out as blocks take the earlier ones. Lands on the last reveal's coin, to `to` (default this wallet); id = first reveal's txid + `i0`. |
+| `ord.inscribe_status` | `/api/v1/ord/inscribe_status` | read | id? | One ord inscription being sent from here (id or any txid), or every unfinished one. |
+| `ord.inscribe_resume` | `/api/v1/ord/inscribe_resume` | wallet | id? | Send more of an ord inscription now; nothing is signed again. |
 | `follow` | `/api/v1/follow` | post | who, on?, client_ref? | Follow an account (on: false unfollows): a feed act from this wallet (on ARCADE, or Pepecoin testnet while ARCADE is stalled); the newest between two accounts counts. |
 
 ### Mesh
@@ -468,6 +471,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 | method | route | needs | params | what |
 |---|---|---|---|---|
 | `inscribe.estimate` | `/api/v1/inscribe/estimate` | public | data, encoding?, contenttype?, json? | What inscribing that would cost: transactions, fee, value kept in its data outputs. |
+| `ord.inscribe_estimate` | `/api/v1/ord/inscribe_estimate` | public | chain, data, encoding?, contenttype? | What an ord.inscribe would cost: pieces, reveals, transactions, fee, postage, total, rounds of 25. |
 
 ### API keys
 
@@ -640,7 +644,7 @@ Part 2 (ARCADE Git #25):
   units, error codes, retries with `client_ref`, waiting and paging.
 - **Receipts at signing.** Every command that signs takes `client_ref`. This covers ledger.*, a.*, wallet.send,
   borrow.send, token.send, ord.send, msg.send, feed.post, feed.act, follow, tag.claim, arc.blob_publish*, arc.blob_upgrade,
-  dogefeed.post, dogefeed.act, inscribe and svc.pay (`sends: true` in rpc.help).
+  dogefeed.post, dogefeed.act, inscribe, ord.inscribe and svc.pay (`sends: true` in rpc.help).
   - The receipt is written the moment a transaction is signed, before any network step. `tx.status` answers
     `signed` even if the call timed out.
   - A retry with the same `client_ref` never signs again. It gets the first answer (`replayed: true`); while the

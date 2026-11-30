@@ -103,6 +103,7 @@ mod meshview;
 mod mempoolshare;
 mod chainlimit;
 mod inscqueue;
+mod doginals;
 mod msgsvc;
 mod namesites;
 mod ordtypes;
@@ -879,6 +880,11 @@ fn main() {
         // Inscriptions longer than a mempool chain: the rest goes out as earlier pieces confirm, including after a restart.
         let n = node.clone();
         std::thread::Builder::new().name("inscriptions".into()).spawn(move || inscqueue::run(n)).unwrap();
+    }
+    {
+        // Doginals (ord inscriptions in pieces): the reveals that didn't fit go out as blocks take the earlier ones.
+        let n = node.clone();
+        std::thread::Builder::new().name("doginals".into()).spawn(move || doginals::run(n)).unwrap();
     }
     {
         // "cb" Core-data copies: asking, fetching, taking in, re-checking.

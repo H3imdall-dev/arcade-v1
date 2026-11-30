@@ -150,6 +150,245 @@ pub fn chunked_reveal_size(ctype: &str, body: &[u8], outputs: &[(u64, Vec<u8>)])
     10 + 41 + 3 + script + outputs.iter().map(|(_, s)| 9 + s.len()).sum::<usize>()
 }
 
+// ---------------- Doginals: any size, in pieces ----------------
+
+/// A Doginal's body goes in pieces of this many bytes (doginals.js), each its own push.
+pub const PIECE: usize = 240;
+/// The pushes one reveal carries before its signature and redeem script (doginals.js `MAX_PAYLOAD_LEN`), so its
+/// scriptSig stays within [`MAX_SCRIPT_SIG`].
+pub const MAX_PARTIAL: usize = 1500;
+/// A content type is one push of at most 255 bytes: the Dogecoin readers misread a longer push (their PUSHDATA2
+/// quirk, arcade_ledger::ord::push_datas).
+pub const MAX_CTYPE: usize = 255;
+/// The Dogecoin family's soft dust: each output under 0.01 makes the transaction pay 0.01 more.
+pub const SOFT_DUST: u64 = 1_000_000;
+
+/// A countdown number as the readers take it (arcade_ledger::ord::push_number): 0 as OP_0, 1 to 16 as OP_N
+/// ([`push_item`]), more as its little-endian bytes, a zero byte added when the top bit is set.
+fn num(n: u64) -> Vec<u8> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut v = n.to_le_bytes().to_vec();
+    while v.last() == Some(&0) {
+        v.pop();
+    }
+    if v.last().is_some_and(|b| b & 0x80 != 0) {
+        v.push(0);
+    }
+    v
+}
+
+fn item_len(i: &[u8]) -> usize {
+    match i {
+        [] => 1,
+        [n] if (1..=16).contains(n) => 1,
+        _ if i.len() < 76 => 1 + i.len(),
+        _ if i.len() < 256 => 2 + i.len(),
+        _ => 3 + i.len(),
+    }
+}
+
+/// The pushes of each reveal of a Doginal (doginals.js `inscribe`): "ord", then (N, content type), then
+/// (N-1, piece 1), (N-2, piece 2) ... down to (0, the last piece), as many pairs to a reveal as fit in
+/// [`MAX_PARTIAL`] bytes; "ord" leads the first. The ord index (arcade_ledger::ord `start` / `more`) follows them
+/// reveal by reveal: each later reveal spends the one before.
+pub fn partials(ctype: &[u8], body: &[u8]) -> Result<Vec<Vec<Vec<u8>>>, String> {
+    if body.is_empty() {
+        return Err("nothing to inscribe".into());
+    }
+    if ctype.is_empty() || ctype.len() > MAX_CTYPE {
+        return Err(format!("a content type is 1 to {MAX_CTYPE} bytes"));
+    }
+    let pieces: Vec<&[u8]> = body.chunks(PIECE).collect();
+    let n = pieces.len() as u64;
+    let mut items: std::collections::VecDeque<Vec<u8>> = [b"ord".to_vec(), num(n), ctype.to_vec()].into_iter().collect();
+    for (i, pc) in pieces.iter().enumerate() {
+        items.push_back(num(n - 1 - i as u64));
+        items.push_back(pc.to_vec());
+    }
+    let mut out: Vec<Vec<Vec<u8>>> = Vec::new();
+    while let Some(first) = items.front().cloned() {
+        let mut part: Vec<Vec<u8>> = Vec::new();
+        if out.is_empty() {
+            part.push(first);
+            items.pop_front();
+        }
+        let mut len: usize = part.iter().map(|i| item_len(i)).sum();
+        while items.len() >= 2 && len + item_len(&items[0]) + item_len(&items[1]) <= MAX_PARTIAL {
+            len += item_len(&items[0]) + item_len(&items[1]);
+            part.push(items.pop_front().unwrap());
+            part.push(items.pop_front().unwrap());
+        }
+        if part.len() < 2 {
+            return Err("a piece doesn't fit in a reveal".into());
+        }
+        out.push(part);
+    }
+    Ok(out)
+}
+
+/// A reveal: `pushes`, the key's signature and the redeem script `r`, spending `prev`, paying `outputs`.
+fn sign_partial(p: &ChainParams, key: &SecretKey, prev: OutPoint, pushes: &[Vec<u8>], r: &[u8], outputs: Vec<(u64, Vec<u8>)>, time: u32) -> Result<Vec<u8>, String> {
+    let shape = Shape { version: 1, time: p.format.tx_time.then_some(time), inputs: vec![In { prevout: prev, sequence: 0xffff_ffff }], outputs, lock_time: 0 };
+    let d = legacy::sighash(&shape, 0, r, ALL)?;
+    let mut ss = Vec::new();
+    for item in pushes {
+        push_item(&mut ss, item);
+    }
+    push(&mut ss, &legacy::sign(key, &d, ALL));
+    push(&mut ss, r);
+    if ss.len() > MAX_SCRIPT_SIG {
+        return Err(format!("a reveal's script is too long ({} of {MAX_SCRIPT_SIG} bytes)", ss.len()));
+    }
+    Ok(legacy::serialize(&shape, &[ss]))
+}
+
+/// What each reveal of a Doginal pays, in order: its size at `fee_per_kb` (per started kB on the Dogecoin family),
+/// the last one 0.01 more there when the inscription's coin (`postage`) is soft dust.
+pub fn doginal_fees(p: &ChainParams, ctype: &str, body: &[u8], postage: u64, fee_per_kb: u64) -> Result<Vec<u64>, String> {
+    let parts = partials(ctype.as_bytes(), body)?;
+    let key = SecretKey::from_slice(&[1; 32]).expect("a fixed key");
+    let pk = PublicKey::from_secret_key(SECP256K1, &key);
+    // Every output is a P2SH (23 bytes) but the last, which may be a P2PKH (25) or longer: sized for the longest.
+    let out = |last: bool| if last { vec![0u8; 34] } else { vec![0u8; 23] };
+    let k = parts.len();
+    let mut fees = Vec::with_capacity(k);
+    for (i, part) in parts.iter().enumerate() {
+        let r = redeem(&pk, part.len());
+        let raw = sign_partial(p, &key, OutPoint { txid: arcade_chain::Hash256::ZERO, vout: 0 }, part, &r, vec![(postage, out(i + 1 == k))], 0)?;
+        // A signature is 71 to 73 bytes: 2 more covers the longest.
+        let mut f = crate::tx::fee_for_size(p, raw.len() as u64 + 2, fee_per_kb);
+        if i + 1 == k && crate::tx::per_started_kb(p) && postage < SOFT_DUST {
+            f += SOFT_DUST;
+        }
+        fees.push(f);
+    }
+    Ok(fees)
+}
+
+/// A Doginal, every transaction signed: the commit (from the wallet's coins) and the reveals, in the order they go out.
+pub struct Doginal {
+    pub commit: Tx,
+    pub reveals: Vec<Vec<u8>>,
+    /// The reveals' txids; the first is the inscription's genesis (its id is "<txid>i0").
+    pub txids: Vec<arcade_chain::Hash256>,
+    /// What each reveal pays.
+    pub fees: Vec<u64>,
+}
+
+/// Inscribe `body` of any size from `key`'s coins (already free of inscriptions: arcaded's ordsafe), as Doginals do:
+/// a commit pays the first reveal's P2SH lock everything the reveals will pay plus `postage`; each reveal spends
+/// the one before (its output 0), carries its pieces in its scriptSig and passes the rest on to the next one's lock;
+/// the last pays `postage` to `to`, where the inscription lands. Nothing comes back from the wallet in between, so
+/// the reveals spend no other coins and can all be signed now.
+#[allow(clippy::too_many_arguments)]
+pub fn doginal(p: &ChainParams, key: &SecretKey, coins: &[Utxo], ctype: &str, body: &[u8], to: &[u8], postage: u64, fee_per_kb: u64, dust: u64, time: u32) -> Result<Doginal, String> {
+    let parts = partials(ctype.as_bytes(), body)?;
+    let fees = doginal_fees(p, ctype, body, postage, fee_per_kb)?;
+    let pk = PublicKey::from_secret_key(SECP256K1, key);
+    let reds: Vec<Vec<u8>> = parts.iter().map(|x| redeem(&pk, x.len())).collect();
+    let locks: Vec<Vec<u8>> = reds.iter().map(|r| arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(r))).collect();
+    let total = postage + fees.iter().sum::<u64>();
+    let commit = crate::tx::build_send(p, &locks[0], total, key, coins, fee_per_kb, dust, time).map_err(|e| e.to_string())?;
+    let vout = commit.outputs.iter().position(|o| o.script_pubkey == locks[0]).ok_or("the commit doesn't pay the first lock")? as u32;
+    let mut prev = OutPoint { txid: commit.txid, vout };
+    let mut left = total;
+    let (mut reveals, mut txids) = (Vec::new(), Vec::new());
+    for (i, part) in parts.iter().enumerate() {
+        left -= fees[i];
+        let script = if i + 1 < parts.len() { locks[i + 1].clone() } else { to.to_vec() };
+        let raw = sign_partial(p, key, prev, part, &reds[i], vec![(left, script)], time)?;
+        let txid = Tx::parse_with(&raw, &p.format).map_err(|e| e.to_string())?.txid;
+        prev = OutPoint { txid, vout: 0 };
+        reveals.push(raw);
+        txids.push(txid);
+    }
+    debug_assert_eq!(left, postage);
+    Ok(Doginal { commit, reveals, txids, fees })
+}
+
+#[cfg(test)]
+mod doginal_tests {
+    use super::*;
+    use arcade_ledger::ord::{more, start, Dialect};
+
+    fn coins_of(p: &ChainParams, key: &SecretKey, value: u64) -> (Vec<u8>, Vec<Utxo>) {
+        let _ = p;
+        let pk = PublicKey::from_secret_key(SECP256K1, key);
+        let own = arcade_ledger::address::p2pkh_script(&arcade_ledger::address::hash160(&pk.serialize()));
+        (own.clone(), vec![Utxo { outpoint: OutPoint { txid: arcade_chain::Hash256([4; 32]), vout: 0 }, value, script: own }])
+    }
+
+    /// The readers' countdown numbers: OP_0, OP_N, then minimal little-endian with a sign byte.
+    #[test]
+    fn countdown_numbers_read_back() {
+        for n in [0u64, 1, 16, 17, 127, 128, 255, 256, 32_767, 32_768, 1_000_000] {
+            let v = num(n);
+            let mut s = Vec::new();
+            push_item(&mut s, &v);
+            let got = arcade_ledger::ord::push_datas(&s, Dialect::Dogecoin).unwrap();
+            assert_eq!(arcade_ledger::ord::push_number(&got[0]), Some(n), "{n}");
+        }
+    }
+
+    /// A 10 kB body on Dogecoin and on Pepecoin testnet: every reveal spends the one before, the ord index's own
+    /// reader follows the countdown to the end and gets the body back whole, each scriptSig fits, and the values add up.
+    #[test]
+    fn a_long_doginal_reads_back_whole() {
+        for (p, d) in [(&arcade_chain::params::DOGECOIN_MAIN, Dialect::Dogecoin), (&arcade_chain::params::PEPECOIN_TEST, Dialect::Pepecoin)] {
+            let key = SecretKey::from_slice(&[7; 32]).unwrap();
+            let (own, coins) = coins_of(p, &key, 100_000_000_000);
+            let body: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect();
+            let g = doginal(p, &key, &coins, "image/png", &body, &own, 100_000, 1_000_000, 1_000_000, 0).unwrap();
+            assert!(g.reveals.len() > 1, "a 10 kB body takes several reveals");
+            let first = Tx::parse_with(&g.reveals[0], &p.format).unwrap();
+            assert_eq!(first.inputs[0].prevout.txid, g.commit.txid);
+            let (n, ct, mut r) = start(&first.inputs[0].script_sig, d).unwrap();
+            assert_eq!((n as usize, ct.as_slice()), (body.len().div_ceil(PIECE), b"image/png".as_slice()));
+            let mut got = r.body.clone();
+            for (i, raw) in g.reveals.iter().enumerate().skip(1) {
+                let tx = Tx::parse_with(raw, &p.format).unwrap();
+                assert_eq!(tx.inputs[0].prevout, OutPoint { txid: g.txids[i - 1], vout: 0 }, "reveal {i} spends the one before");
+                assert!(tx.inputs[0].script_sig.len() <= MAX_SCRIPT_SIG);
+                r = more(&tx.inputs[0].script_sig, r.left, d).unwrap();
+                got.extend_from_slice(&r.body);
+            }
+            assert_eq!(r.left, 0, "the countdown ends on the last reveal");
+            assert_eq!(got, body);
+            let last = Tx::parse_with(g.reveals.last().unwrap(), &p.format).unwrap();
+            assert_eq!((last.outputs.len(), last.outputs[0].value, last.outputs[0].script_pubkey.as_slice()), (1, 100_000, own.as_slice()));
+            let lock_value = g.commit.outputs.iter().find(|o| o.script_pubkey != own).unwrap().value;
+            assert_eq!(lock_value, 100_000 + g.fees.iter().sum::<u64>());
+            // Every reveal pays at least its size's fee.
+            let mut v = lock_value;
+            for (i, raw) in g.reveals.iter().enumerate() {
+                let out = Tx::parse_with(raw, &p.format).unwrap().outputs[0].value;
+                assert_eq!(v - out, g.fees[i]);
+                assert!(g.fees[i] >= crate::tx::fee_for_size(p, raw.len() as u64, 1_000_000));
+                v = out;
+            }
+        }
+    }
+
+    /// A body of one piece is a one-reveal Doginal; a content type the readers would misread is refused.
+    #[test]
+    fn small_bodies_and_long_types() {
+        let p = &arcade_chain::params::DOGECOIN_MAIN;
+        let key = SecretKey::from_slice(&[8; 32]).unwrap();
+        let (own, coins) = coins_of(p, &key, 10_000_000_000);
+        let g = doginal(p, &key, &coins, "text/plain;charset=utf-8", b"hello", &own, 100_000, 1_000_000, 1_000_000, 0).unwrap();
+        assert_eq!(g.reveals.len(), 1);
+        let tx = Tx::parse_with(&g.reveals[0], &p.format).unwrap();
+        let (n, _, r) = start(&tx.inputs[0].script_sig, Dialect::Dogecoin).unwrap();
+        assert_eq!((n, r.left, r.body.as_slice()), (1, 0, b"hello".as_slice()));
+        // Soft dust: the last reveal pays 0.01 more for a 0.001 postage on Dogecoin.
+        assert!(g.fees[0] >= SOFT_DUST);
+        assert!(partials(&[b'x'; 256], b"a").is_err());
+        assert!(partials(b"text/plain", b"").is_err());
+    }
+}
+
 #[cfg(test)]
 mod chunked_tests {
     use super::*;
