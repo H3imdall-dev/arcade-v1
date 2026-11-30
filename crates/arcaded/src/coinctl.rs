@@ -192,7 +192,7 @@ pub fn coins(node: &Node, key: Option<&str>, from: Option<&str>, kind: Option<&s
                     continue;
                 }
                 if let Some(c) = node.chain.coin(p, &op).map_err(|e| e.to_string())? {
-                    if c.coinbase && c.height + p.coinbase_maturity > tip {
+                    if c.coinbase && c.height + p.coinbase_maturity > tip || crate::coinsend::young_pegout(node, p, &op, c.height, tip) {
                         continue;
                     }
                 }

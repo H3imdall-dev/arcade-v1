@@ -293,7 +293,7 @@ pub fn pegin(node: &Node, req: &Value) -> R {
                 continue;
             }
             if let Some(c) = node.chain.coin(p, &op).map_err(|e| e.to_string())? {
-                if c.coinbase && c.height + p.coinbase_maturity > tip {
+                if c.coinbase && c.height + p.coinbase_maturity > tip || crate::coinsend::young_pegout(node, p, &op, c.height, tip) {
                     continue;
                 }
             }
