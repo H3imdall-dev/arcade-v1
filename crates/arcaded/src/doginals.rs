@@ -309,7 +309,16 @@ fn heal(node: &Node, j: &mut Value) -> Result<(), String> {
     let start = mined;
     while mined < raws.len() && mined < start + crate::chainlimit::LIMIT {
         let tx = Tx::parse_with(&raws[mined], &p.format).map_err(|e| e.to_string())?;
-        if crate::ownwait::where_is(node, p, &tx) != crate::ownwait::Where::Block {
+        // A borrowed chain's own record of what was sent here (borrow::pool_txs) can outlast the block that took
+        // it: asked of the lenders' blocks directly.
+        // borrow::mined knows only the coins followed here (this wallet's), not the reveals' P2SH links: the
+        // Explorer's transaction lookup (a lender's, on a borrowed chain) says whether a block holds it.
+        let in_block = if crate::borrow::is_borrowed(p.key) {
+            crate::explorer::handle(node, "explorer.tx", &json!({"chain": p.key, "txid": tx.txid.to_hex()})).ok().is_some_and(|v| v["height"].as_u64().is_some_and(|h| h > 0))
+        } else {
+            crate::ownwait::where_is(node, p, &tx) == crate::ownwait::Where::Block
+        };
+        if !in_block {
             break;
         }
         mined += 1;
