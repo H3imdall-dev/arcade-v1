@@ -14,6 +14,9 @@ scriptSig: Dogecoin, Pepecoin (and its testnet), DigiByte, Flopcoin, Wojakcoin a
 - **A commit** from this wallet's coins pays the first reveal's P2SH lock. It pays everything the reveals will spend
   on fees, plus the inscription's coin (postage, 0.001).
   - The commit's coins pass through `ordsafe`, as every send's do, so a coin that holds an inscription is never spent.
+  - They are found as `wallet.send` finds them: every address kind of the wallet (Legacy, nested or native SegWit),
+    each signed by its own key, change to the wallet's preferred address. A DigiByte wallet receives to native SegWit,
+    so its coins are seldom Legacy ones. The reveals are Legacy-key scriptSigs on every chain.
 - **Each reveal spends the one before** (its output 0) and passes what's left on to the next one's lock. The last
   reveal pays the postage to the wallet's address, or to `to`. The inscription lands there.
 - Nothing comes back from the wallet in between, so every transaction is signed at once.

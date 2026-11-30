@@ -14,6 +14,7 @@
 use crate::node::Node;
 use arcade_chain::params::ChainParams;
 use arcade_chain::Tx;
+use arcade_wallet::tx::Utxo;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
@@ -168,8 +169,8 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
             return advance(node, &mut j, FIRST);
         }
         let (per_kb, dust) = rates(p);
-        let coins = crate::swaps::coins(node, p, &pk);
-        let g = arcade_wallet::ordwrite::doginal(p, &sk, &coins, ctype, body, &to_script, crate::swaps::POSTAGE, per_kb, dust, arcade_app::now() as u32)?;
+        let (keys, change, coins) = wallet_coins(node, p)?;
+        let g = arcade_wallet::ordwrite::doginal_from(p, &sk, &keys, &coins, &change, ctype, body, &to_script, crate::swaps::POSTAGE, per_kb, dust, arcade_app::now() as u32)?;
         // The commit goes first and must go now: until it is out, the coins it spends are still the wallet's.
         let row = crate::msgsvc::projected_row(node, p, &g.commit);
         if !crate::chainlimit::fits(row) {
@@ -191,6 +192,35 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         save(node, &j)?;
         advance(node, &mut j, FIRST)
     })
+}
+
+/// The commit's coins as wallet.send finds them (crate::coinsend::own_spend): every address kind of the wallet's key
+/// with the most to spend, each kind's own key, change to its preferred kind's address; coins carrying an inscription
+/// left out (crate::ordsafe). Borrowed chains from the lenders (crate::borrow::spendable), installed ones from here:
+/// not spent by a waiting transaction and not an immature coinbase.
+fn wallet_coins(node: &Node, p: &'static ChainParams) -> Result<(Vec<arcade_wallet::SecretKey>, Vec<u8>, Vec<Utxo>), String> {
+    let own = if crate::borrow::is_borrowed(p.key) && !crate::arcsvc::runs(p) {
+        crate::coinsend::own_spend(node, p, None, None, true, |sc| Ok(crate::borrow::spendable(node, p, sc)))?
+    } else {
+        let tip = node.chain.tip(p.chain_no).map_err(|e| e.to_string())?.map(|t| t.height).unwrap_or(0);
+        let arc = crate::arcsvc::runs(p);
+        crate::coinsend::own_spend(node, p, None, None, true, |sc: &[u8]| -> Result<Vec<Utxo>, String> {
+            let mut out = Vec::new();
+            for (op, value, _) in node.chain.coins_for_script(p, sc).map_err(|e| e.to_string())? {
+                let waiting = if arc { crate::arcsvc::spender(&op).is_some() || !crate::arcsvc::unspent(&op) } else { node.chain.mempool_spender(p.chain_no, &op).map_err(|e| e.to_string())?.is_some() };
+                if waiting || node.pending_spent.lock().unwrap().contains(&op) {
+                    continue;
+                }
+                if node.chain.coin(p, &op).map_err(|e| e.to_string())?.is_some_and(|c| c.coinbase && c.height + p.coinbase_maturity > tip) {
+                    continue;
+                }
+                out.push(Utxo { outpoint: op, value, script: sc.to_vec() });
+            }
+            Ok(out)
+        })?
+    };
+    let o = own.ok_or("this wallet has no address on that chain")?;
+    Ok((o.keys, o.change.1, crate::ordsafe::keep_free(node, p, o.coins)))
 }
 
 fn known(node: &Node, p: &'static ChainParams, tx: &Tx) -> bool {

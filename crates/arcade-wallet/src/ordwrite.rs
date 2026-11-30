@@ -296,13 +296,36 @@ pub struct Doginal {
 /// the reveals spend no other coins and can all be signed now.
 #[allow(clippy::too_many_arguments)]
 pub fn doginal(p: &ChainParams, key: &SecretKey, coins: &[Utxo], ctype: &str, body: &[u8], to: &[u8], postage: u64, fee_per_kb: u64, dust: u64, time: u32) -> Result<Doginal, String> {
+    let pk = PublicKey::from_secret_key(SECP256K1, key);
+    let change = arcade_ledger::address::p2pkh_script(&arcade_ledger::address::hash160(&pk.serialize()));
+    doginal_from(p, key, std::slice::from_ref(key), coins, &change, ctype, body, to, postage, fee_per_kb, dust, time)
+}
+
+/// As [`doginal`], the commit paid from coins of any of the wallet's address kinds (Legacy, nested or native SegWit,
+/// Taproot), each signed by whichever of `keys` it belongs to (crate::tx::sign_keys), change to `change`. A DigiByte
+/// wallet receives to native SegWit, so its coins are seldom Legacy ones. `key` locks and signs the reveals.
+#[allow(clippy::too_many_arguments)]
+pub fn doginal_from(
+    p: &ChainParams,
+    key: &SecretKey,
+    keys: &[SecretKey],
+    coins: &[Utxo],
+    change: &[u8],
+    ctype: &str,
+    body: &[u8],
+    to: &[u8],
+    postage: u64,
+    fee_per_kb: u64,
+    dust: u64,
+    time: u32,
+) -> Result<Doginal, String> {
     let parts = partials(ctype.as_bytes(), body)?;
     let fees = doginal_fees(p, ctype, body, postage, fee_per_kb)?;
     let pk = PublicKey::from_secret_key(SECP256K1, key);
     let reds: Vec<Vec<u8>> = parts.iter().map(|x| redeem(&pk, x.len())).collect();
     let locks: Vec<Vec<u8>> = reds.iter().map(|r| arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(r))).collect();
     let total = postage + fees.iter().sum::<u64>();
-    let commit = crate::tx::build_send(p, &locks[0], total, key, coins, fee_per_kb, dust, time).map_err(|e| e.to_string())?;
+    let commit = crate::tx::build_send_keys(p, &locks[0], total, keys, coins, change, fee_per_kb, dust, time)?;
     let vout = commit.outputs.iter().position(|o| o.script_pubkey == locks[0]).ok_or("the commit doesn't pay the first lock")? as u32;
     let mut prev = OutPoint { txid: commit.txid, vout };
     let mut left = total;
@@ -486,6 +509,29 @@ mod doginal_tests {
         assert!(g.fees[0] >= SOFT_DUST);
         assert!(partials(&[b'x'; 256], b"a").is_err());
         assert!(partials(b"text/plain", b"").is_err());
+    }
+
+    /// A DigiByte wallet's coins are native SegWit: the commit spends them with a witness, signed by that kind's key,
+    /// change to the given address; the reveals stay the Legacy key's scriptSig pieces and spend the commit's lock.
+    #[test]
+    fn the_commit_spends_segwit_coins() {
+        let p = &arcade_chain::params::DIGIBYTE_MAIN;
+        let (key, seg) = (SecretKey::from_slice(&[8; 32]).unwrap(), SecretKey::from_slice(&[9; 32]).unwrap());
+        let h = arcade_ledger::address::hash160(&PublicKey::from_secret_key(SECP256K1, &seg).serialize());
+        let wpkh = arcade_ledger::address::p2wpkh_script(&h);
+        let coins = vec![Utxo { outpoint: OutPoint { txid: arcade_chain::Hash256([4; 32]), vout: 0 }, value: 10_000_000, script: wpkh.clone() }];
+        let own = coins_of(p, &key, 0).0;
+        // Only Legacy coins: the old path finds none to spend.
+        assert!(doginal(p, &key, &coins, "text/plain;charset=utf-8", b"hello", &own, 100_000, 1_000_000, 1_000, 0).is_err());
+        let g = doginal_from(p, &key, &[key, seg], &coins, &wpkh, "text/plain;charset=utf-8", b"hello", &own, 100_000, 1_000_000, 1_000, 0).unwrap();
+        let c = Tx::parse_with(&g.commit.raw, &p.format).unwrap();
+        assert_eq!(c.txid, g.commit.txid);
+        assert!(c.inputs[0].script_sig.is_empty(), "a native SegWit spend signs in the witness");
+        assert_eq!(c.inputs[0].witness.len(), 2);
+        assert!(c.outputs.iter().any(|o| o.script_pubkey == wpkh), "change back to the SegWit address");
+        let r = Tx::parse_with(&g.reveals[0], &p.format).unwrap();
+        assert_eq!(r.inputs[0].prevout.txid, g.commit.txid);
+        assert_eq!(start(&r.inputs[0].script_sig, Dialect::Dogecoin).unwrap().2.body.as_slice(), b"hello".as_slice());
     }
 }
 
