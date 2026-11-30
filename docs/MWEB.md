@@ -118,7 +118,13 @@ Behind the switch above, per chain (Options → Chains; the tab is hidden where 
 4. **In the wallet** (`arcaded/src/mwebsend.rs`):
    - `mweb.send` goes from the account's MWEB coins to an MWEB address, or is a peg-out to a
      canonical address of the chain. The coin arrives in the block that carries the transaction
-     and can be spent 6 blocks later. Change goes back to subaddress 0.
+     and can be spent 6 blocks later. Change goes back to subaddress 0. `amount: "all"` (the
+     form's All button) spends the coins whole (up to 50) less the fee, with no change, so a
+     peg-out of everything has no MWEB output at all.
+   - The wallet waits for a peg-out coin to mature before spending it. Core refuses to spend one
+     before 6 blocks (bad-txns-premature-spend-of-pegout). So sends, coin control's list, peg-ins
+     and swaps leave a young HogEx output out (`coinsend::young_pegout`), as they leave out a
+     young coinbase.
    - `mweb.pegin` moves the wallet's own canonical LTC into subaddress 1. The MWEB part is built
      first, because the peg-in output (witness version 9) names its kernel. The canonical
      transaction is signed as any send, and Core's sighash doesn't cover the MWEB part.
@@ -139,7 +145,12 @@ Behind the switch above, per chain (Options → Chains; the tab is hidden where 
      wallet received it after 6 blocks.
    - A peg-in of 0.5 LTC from a P2WPKH coin: it arrived at subaddress 1, less the 2,100-litoshi
      MWEB fee.
+   - A peg-out of everything: three coins and no MWEB output, with a fee of 434 litoshis. Core's
+     wallet received 1.63448121 LTC.
+   - An MWEB send of everything: Core's wallet received 0.299958 LTC.
 
-   On testnet4 the wallet commands and the tab were checked without coins: the previews, the
+   The C library builds on Linux, macOS and Windows (MSVC); the release workflow's builds and the
+   Windows tests ran on a test branch. On testnet4 the wallet commands and the tab were checked
+   without coins: the previews, the
    refusals, and the "not enough" messages. Not done yet: a send with real testnet coins through
    the arcade's own peers, and an outside review before a release turns this on for anyone.

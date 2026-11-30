@@ -133,7 +133,8 @@ mod tests {
     fn no_name_of_the_library_is_left_unrenamed() {
         // Checked in the build: csrc/prefix.h renames each identifier of include/; this keeps the list whole.
         let headers = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/depend/secp256k1-zkp/include")).unwrap();
-        let prefix = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/csrc/prefix.h")).unwrap();
+        // Line ends as checked out (CRLF on Windows) don't matter.
+        let prefix = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/csrc/prefix.h")).unwrap().replace('\r', "");
         for h in headers {
             let text = std::fs::read_to_string(h.unwrap().path()).unwrap();
             for (i, _) in text.match_indices("secp256k1_") {
