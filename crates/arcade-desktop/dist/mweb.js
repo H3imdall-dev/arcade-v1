@@ -1,8 +1,18 @@
-/* Wallet → MWEB (Litecoin chains): the account's MWEB address and the MWEB coins sent to it, view only (arcaded
- * mwebwallet.rs, docs/MWEB.md). Needs Options → Litecoin MWEB on. Sending from MWEB, peg-ins and peg-outs come later. */
-const MW = { index: 2, timer: null };
+/* Wallet → MWEB (Litecoin chains): the account's MWEB address and the MWEB coins sent to it (arcaded mwebwallet.rs,
+ * docs/MWEB.md). The tab shows only on chains whose MWEB the operator turned on (Options → Chains). */
+const MW = { index: 2, timer: null, on: new Set() };
 
-const mwChain = (ch) => ch.key === "ltc" || ch.key === "ltctest";
+const mwChain = (ch) => (ch.key === "ltc" || ch.key === "ltctest") && MW.on.has(ch.key);
+
+// Which chains have MWEB on (mweb.status); the tab follows when that changed.
+async function mwRefreshOn() {
+  let st;
+  try { st = await api("mweb.status"); } catch { return; }
+  const on = new Set((st.chains || []).filter((c) => c.on).map((c) => c.chain));
+  const changed = on.size !== MW.on.size || [...on].some((k) => !MW.on.has(k));
+  MW.on = on;
+  if (changed && typeof drawPane === "function" && $("w-mweb")) drawPane(picked());
+}
 
 function mwCopy(text, btn) {
   navigator.clipboard.writeText(text).then(() => { btn.textContent = "Copied"; setTimeout(() => { btn.textContent = "Copy"; }, 1500); });
@@ -16,7 +26,7 @@ async function drawMweb(ch) {
   if (picked().key !== ch.key || W.tab !== "mweb") return;
   if (r.error) { box.replaceChildren(h("p", { class: "msg bad" }, r.error)); return; }
   if (!r.on) {
-    box.replaceChildren(h("p", { class: "wl-hint" }, "Litecoin MWEB is off on this arcade. Whoever runs it can turn it on in Options → Litecoin MWEB, after reading its notice."));
+    box.replaceChildren(h("p", { class: "wl-hint" }, "MWEB is off for this chain on this arcade. Whoever runs it can turn it on in Options → Chains."));
     return;
   }
   const c = r.chains[0];
@@ -59,3 +69,6 @@ async function drawMweb(ch) {
     } }, "Look through again")));
   if (!s.done) MW.timer = setTimeout(() => { if (picked().key === ch.key && W.tab === "mweb") drawMweb(ch); }, 5000);
 }
+
+mwRefreshOn();
+document.querySelector('nav button[data-tab="wallet"]')?.addEventListener("click", () => mwRefreshOn());

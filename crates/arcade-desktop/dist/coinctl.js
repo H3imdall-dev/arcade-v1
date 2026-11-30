@@ -1,4 +1,4 @@
-// Coin control (arcaded's coinctl): with Options → Wallet → Coin control on, the Wallet's Send panel lists the wallet's
+// Coin control (arcaded's coinctl): with Options → Chains → Coin control on for a chain, the Wallet's Send panel lists the wallet's
 // coins (wallet.coins): tick the ones a payment spends (wallet.send's coins) and freeze the ones to keep
 // (wallet.freeze). Tick nothing and the wallet picks, as always. Coins holding an inscription or token can't be ticked.
 // A how-to tip shows the first times until "Don't show this again"; the "?" brings it back. The setting and the tip's
@@ -9,11 +9,13 @@ const CC = { prefs: null, on: false, list: null, key: "", picked: new Set(), err
 async function ccPrefs(set) {
   try { CC.prefs = await api("wallet.coin_prefs", set || {}); }
   catch (e) { if (set) throw e; return CC.prefs; }
-  CC.on = !!CC.prefs.coin_control;
-  $("o-cc").checked = CC.on;
   $("o-cc-tip").checked = !!CC.prefs.tip;
   return CC.prefs;
 }
+
+// Whether coin control is on for a chain: its own setting, else every chain's.
+const ccOnFor = (key) => !!CC.prefs && (CC.prefs.chains && key in CC.prefs.chains ? !!CC.prefs.chains[key] : !!CC.prefs.coin_control);
+const ccOn = () => ccOnFor(picked().key);
 
 // What the list is read with: the same from / kind / all_kinds the payment is sent with, so it lists the coins that
 // payment could spend.
@@ -26,9 +28,9 @@ function ccArgs() {
 }
 
 // The coins picked for wallet.send (none: the wallet picks).
-const ccPicked = () => (CC.on && !$("w-cc").hidden && CC.picked.size ? [...CC.picked] : null);
+const ccPicked = () => (ccOn() && !$("w-cc").hidden && CC.picked.size ? [...CC.picked] : null);
 
-const ccApplies = () => CC.on && !$("w-send-panel").hidden && $("w-asset").value === picked().key && !!cur() && (cur().own || cur().spendable);
+const ccApplies = () => ccOn() && !$("w-send-panel").hidden && $("w-asset").value === picked().key && !!cur() && (cur().own || cur().spendable);
 
 async function ccRefresh(force) {
   if (!CC.prefs) await ccPrefs();
@@ -144,15 +146,15 @@ $("w-btn-send").addEventListener("click", async () => { await ccPrefs(); ccRefre
 for (const id of ["w-asset", "w-allkinds"]) $(id).addEventListener("change", () => ccRefresh());
 document.querySelector('nav button[data-tab="options"]')?.addEventListener("click", () => ccPrefs());
 
-// Options → Wallet.
-$("o-cc").addEventListener("change", async (e) => {
+// Options → Chains: one chain's coin control (the row's switch).
+async function ccSetChain(c, box) {
   try {
-    await ccPrefs({ coin_control: e.target.checked });
-    say("o-cc-msg", CC.on ? "Coin control on: Wallet → Send lists your coins to pick from." : "Coin control off: the wallet picks the coins of each payment.");
-    if (CC.on) CC.tipShown = false;
+    await ccPrefs({ chain: c.key, coin_control: box.checked });
+    say("o-cc-msg", box.checked ? `Coin control on for ${c.name}: Wallet → Send lists your coins to pick from.` : `Coin control off for ${c.name}: the wallet picks the coins of each payment.`);
+    if (box.checked) CC.tipShown = false;
     ccRefresh();
-  } catch (err) { e.target.checked = !e.target.checked; say("o-cc-msg", err.message, true); }
-});
+  } catch (err) { box.checked = !box.checked; say("o-cc-msg", err.message, true); }
+}
 $("o-cc-tip").addEventListener("change", async (e) => {
   try { await ccPrefs({ tip: e.target.checked }); if (e.target.checked) CC.tipShown = false; say("o-cc-msg", e.target.checked ? "The tip shows again the next time you send." : "The tip is off; the ? beside Coins to spend opens it."); }
   catch (err) { e.target.checked = !e.target.checked; say("o-cc-msg", err.message, true); }

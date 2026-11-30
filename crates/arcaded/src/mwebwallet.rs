@@ -3,8 +3,8 @@
 //! outputs with the scan key (arcade_wallet::mweb). Nothing here spends; peg-ins, MWEB sends and
 //! peg-outs (steps 3 and 4) are not built.
 //!
-//! Only while the operator's MWEB switch is on (crate::mwebsvc::is_on): off, `mweb.wallet` says
-//! so and the scan thread rests. The keys come from the account's 12 words each pass (Cake
+//! Only on the chains whose MWEB the operator turned on (crate::mwebsvc::is_on, Options →
+//! Chains): off, `mweb.wallet` says so for that chain and the scan leaves it alone. The keys come from the account's 12 words each pass (Cake
 //! Wallet's m/1000'/0' and /1', so the same words show the same MWEB coins there) and stay in
 //! memory: what is kept (META, per account and chain) is each coin's output id, value, subaddress
 //! index and heights, and how far the scan got.
@@ -66,12 +66,10 @@ fn save(node: &Node, key: &str, s: &ScanState) {
     let _ = node.app.store.write(|w| w.put(arcade_app::META, key.as_bytes(), &serde_json::to_vec(s).unwrap()));
 }
 
-/// The Litecoin chains with MWEB addresses whose blocks are kept here.
+/// The Litecoin chains with MWEB addresses whose blocks are kept here and whose MWEB is on.
 fn chains(node: &Node) -> Vec<&'static ChainParams> {
-    arcade_chain::params::ALL_CHAINS
-        .iter()
-        .copied()
-        .filter(|p| p.format.mweb && hrp_for(p.key).is_some() && arcade_chain::mweb::first_height(p.key).is_some())
+    crate::mwebsvc::mweb_chains()
+        .filter(|p| crate::mwebsvc::is_on(p.key) && arcade_chain::mweb::first_height(p.key).is_some())
         .filter(|p| {
             let keeps = |m: &str| matches!(m, "full" | "chain");
             let installed = if p.chain_no == node.params.chain_no { keeps(&node.home_mode) } else { node.extra.lock().unwrap().get(p.key).is_some_and(|r| keeps(&r.mode)) };
@@ -142,7 +140,7 @@ pub fn run(node: Arc<Node>) {
     let mut said: HashMap<String, String> = HashMap::new();
     let mut cached: Option<(String, Keychain, HashMap<[u8; 33], u32>)> = None;
     loop {
-        if !crate::mwebsvc::is_on() {
+        if !crate::mwebsvc::any_on() {
             std::thread::sleep(Duration::from_secs(15));
             continue;
         }
@@ -197,13 +195,20 @@ fn chain_view(node: &Node, p: &ChainParams, k: &Keychain) -> Value {
     })
 }
 
+fn off_note(chain: Option<&str>) -> String {
+    match chain.and_then(arcade_chain::params::by_key) {
+        Some(p) => format!("MWEB is off for {} on this arcade (Options → Chains).", p.name),
+        None => "Litecoin MWEB is off on this arcade (Options → Chains).".into(),
+    }
+}
+
 /// `mweb.wallet`: the account's MWEB receive address, balance and coins on each kept Litecoin chain.
 pub fn wallet(node: &Node, req: &Value) -> Result<Value, String> {
-    if !crate::mwebsvc::is_on() {
-        return Ok(json!({"on": false, "chains": [], "note": "Litecoin MWEB is off on this arcade (Options → Litecoin MWEB)."}));
+    let want = req.get("chain").and_then(|v| v.as_str());
+    if want.map_or(!crate::mwebsvc::any_on(), |w| !crate::mwebsvc::is_on(w)) {
+        return Ok(json!({"on": false, "chains": [], "note": off_note(want)}));
     }
     let k = keychain(node)?;
-    let want = req.get("chain").and_then(|v| v.as_str());
     let list: Vec<Value> = chains(node).into_iter().filter(|p| want.is_none_or(|w| w == p.key)).map(|p| chain_view(node, p, &k)).collect();
     if let Some(w) = want {
         if list.is_empty() {
@@ -219,10 +224,10 @@ pub fn wallet(node: &Node, req: &Value) -> Result<Value, String> {
 
 /// `mweb.address`: the account's MWEB address at subaddress `index` (2 and up: 0 is change, 1 peg-in).
 pub fn address(node: &Node, req: &Value) -> Result<Value, String> {
-    if !crate::mwebsvc::is_on() {
-        return Err("Litecoin MWEB is off on this arcade (Options → Litecoin MWEB)".into());
-    }
     let chain = req.get("chain").and_then(|v| v.as_str()).ok_or("chain is required")?;
+    if !crate::mwebsvc::is_on(chain) {
+        return Err(off_note(Some(chain)));
+    }
     let hrp = hrp_for(chain).ok_or_else(|| format!("{chain}: no MWEB addresses"))?;
     let index = req.get("index").and_then(|v| v.as_u64()).unwrap_or(FIRST_RECEIVE as u64);
     if !(FIRST_RECEIVE as u64..LOOKAHEAD as u64).contains(&index) {

@@ -463,10 +463,14 @@
     <div class="row"><button class="primary" id="o-add">Bring in this account</button></div>
     <p class="opt">The 12 words bring the whole account at once: its address on every chain (each chain's own, from the same words), its @handle and its coins, read back from the chains this arcade keeps. With no wallet here yet, they become this arcade's wallet (the same as Restore on Home). Otherwise the account is added beside the ones above and used from now on; <b>Use</b> switches back any time. Wallets imported one by one with their own key stay apart; signing in with an old arcade's @tag and password (Wallet → Accounts) brings those too.<span class="web-only" hidden> In a browser your words go to this arcade only: do it on a computer you trust, since browser extensions can read what a page shows.</span></p>
     <p class="msg" id="o-acc-msg"></p>
-    <h2 id="o-wallet">Wallet</h2>
-    <div class="row"><label class="sw"><input type="checkbox" id="o-cc"> Coin control: choose which coins each payment spends</label></div>
+    <h2 id="o-chains">Chains</h2>
+    <p class="opt">Settings for each chain installed or borrowed here.</p>
+    <table class="o-chains"><thead><tr><th>Chain</th><th>Coin control</th><th>MWEB</th></tr></thead><tbody id="o-ch-rows"></tbody></table>
     <div class="row"><label class="sw"><input type="checkbox" id="o-cc-tip"> Show the coin control tip</label></div>
-    <p class="opt">With coin control on, the Wallet's Send panel lists your coins (each payment you received is a coin of its own): tick the ones a payment spends, and freeze the ones you want to keep. Tick nothing and the wallet picks, as it does with coin control off. Coins that hold an inscription or token are never spent as plain money, either way. Kept for this account.</p>
+    <p class="opt"><b>Coin control:</b> the Wallet's Send panel lists your coins on that chain (each payment you received is a coin of its own): tick the ones a payment spends, and freeze the ones you want to keep. Tick nothing and the wallet picks, as it does with coin control off. Coins that hold an inscription or token are never spent as plain money, either way. Kept for this account.</p>
+    <p class="opt"><b>MWEB</b> (Litecoin's MimbleWimble Extension Blocks), for whoever runs this arcade: off unless you turn it on, for each Litecoin chain whose blocks are kept here. Litecoin chains read and check MWEB blocks either way: they are part of the chain. The switch is for the private side: the Wallet's MWEB tab (MWEB addresses and balance, sending from MWEB, moving LTC into MWEB and back) and the MWEB pool figures. Turning it on the first time asks you to accept this notice:</p>
+    <p class="warn" id="o-mw-notice"></p>
+    <table class="si-rec"><tbody id="o-mw-rows"></tbody></table>
     <p class="msg" id="o-cc-msg"></p>
     <h2 id="o-theme">Look</h2>
     <div class="row"><select id="o-look" title="How this window looks"><option value="">Default look</option></select>
@@ -577,13 +581,6 @@
     <table class="si-rec"><tbody id="o-si-rows"></tbody></table>
     <pre class="si-json" id="o-si-json" translate="no"></pre>
     <p class="msg" id="o-si-msg"></p>
-
-    <h2 id="o-mweb">Litecoin MWEB</h2>
-    <div class="row"><label class="sw"><input type="checkbox" id="o-mw-on"> Use MWEB (MimbleWimble Extension Blocks)</label></div>
-    <p class="opt">Off unless you turn it on. Litecoin chains here read and check MWEB blocks either way: they are part of the chain. This switch is for the private side: the MWEB pool figures below now, and later MWEB addresses, balances, peg-ins and peg-outs in the wallet. Turning it on asks you to accept this notice:</p>
-    <p class="warn" id="o-mw-notice"></p>
-    <table class="si-rec"><tbody id="o-mw-rows"></tbody></table>
-    <p class="msg" id="o-mw-msg"></p>
 
     <h2>Use this arcade from a browser</h2>
     <p class="opt">This same window, with every tab, opens in a web browser: on this computer, or on another one (a laptop) through an SSH tunnel. Nothing new is opened to the network: the arcade still answers only this computer, and the tunnel brings the other computer's browser here. <span class="web-only" hidden><b>You're using it in a browser now.</b></span></p>

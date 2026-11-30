@@ -628,7 +628,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         }
         "wallet.coins" => crate::coinctl::coins(node, s("chain").as_deref(), s("from").as_deref(), s("kind").as_deref(), req["all_kinds"] == true),
         "wallet.freeze" => crate::coinctl::freeze(node, &s("chain").ok_or("chain required")?, &crate::coinctl::parse_coins(&req["coins"])?, req["frozen"] != false),
-        "wallet.coin_prefs" => crate::coinctl::set_prefs(node, req["coin_control"].as_bool(), req["tip"].as_bool()),
+        "wallet.coin_prefs" => crate::coinctl::set_prefs(node, req["chain"].as_str().filter(|c| !c.is_empty()), req["coin_control"].as_bool(), req["tip"].as_bool()),
         "wallet.addr_kind" => {
             let cp = crate::chains::find(&s("chain").ok_or("chain required")?).ok_or("unknown chain")?;
             crate::coinsend::addr_kind(node, cp, s("kind").as_deref())
