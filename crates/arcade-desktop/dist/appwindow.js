@@ -25,7 +25,8 @@
   const appChain = frame.split("/")[4];
   let homeChain = null;
   const homeReady = api("chains.list").then((l) => { const h = (l.chains || l || []).find((c) => c.home); homeChain = h ? h.key : null; }).catch(() => {});
-  const WRITES = { inscribe: () => true, swap: (m) => m.op !== "items", seed: () => true, claim: () => true, owner: (m) => m.op === "send" };
+  // An ord inscription names its own chain on its card (format "ord"), so the app's own chain doesn't bind it; its status is a read.
+  const WRITES = { inscribe: (m) => m.op !== "status" && m.op !== "estimate" && m.format !== "ord", swap: (m) => m.op !== "items", seed: () => true, claim: () => true, owner: (m) => m.op === "send" };
   let appState = { state: "open", timeout: null, closesAt: null, inShell: false, card: null };
 
   const perms = async () => (id ? await api("apps.perms", { id }) : {});
@@ -286,6 +287,8 @@
     async inscribe(m) {
       // An ord inscription's progress (format "ord"): read only, no card.
       if (m.op === "status") return await api("ord.inscribe_status", { id: String(m.id || "") });
+      // An ord inscription's price before anything is signed: a read, no card.
+      if (m.op === "estimate") return await api("ord.inscribe_estimate", { chain: String(m.chain || ""), data: typeof m.data === "string" ? m.data : JSON.stringify(m.data), encoding: m.encoding === "base64" ? "base64" : "", contenttype: String(m.contenttype || "text/plain;charset=utf-8").slice(0, 255) });
       if (m.format === "ord") return await inscribeOrd(m);
       if (!(await walletGate("inscribe something as yours"))) throw new Error("Cancelled.");
       const encoding = m.encoding === "base64" ? "base64" : "";

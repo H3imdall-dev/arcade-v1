@@ -2411,7 +2411,14 @@ pub fn broadcast_tx(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<Val
             all.push(way);
         }
     }
-    for a in &all {
+    // Once a lender takes it, the rest hear it from a thread: each lender is a round trip (over a slow mesh link
+    // half a minute or more), and a long inscription's chain waited for every lender for every transaction.
+    let mut rest_from = all.len();
+    for (n, a) in all.iter().enumerate() {
+        if ok {
+            rest_from = n;
+            break;
+        }
         match call(node, a, p, json!([["sendrawtransaction", [hx]]])) {
             Ok(v) => match r(&v[0]) {
                 Ok(t) => {
@@ -2431,6 +2438,20 @@ pub fn broadcast_tx(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<Val
                 answers.push(json!({"lender": a, "error": x, "code": "unreachable"}));
             }
         }
+    }
+    if ok && rest_from < all.len() {
+        let (n, rest, hx, txid) = (node.self_arc(), all[rest_from..].to_vec(), hx.clone(), tx.txid.to_hex());
+        std::thread::spawn(move || {
+            for a in rest {
+                match call(&n, &a, p, json!([["sendrawtransaction", [hx]]])) {
+                    Ok(v) => match r(&v[0]) {
+                        Ok(_) => crate::receipts::outcome(&txid, &a, true, ""),
+                        Err(x) => crate::receipts::outcome(&txid, &a, x.to_string().to_ascii_lowercase().contains("already"), &x.to_string()),
+                    },
+                    Err(x) => crate::receipts::outcome(&txid, &a, false, &format!("unreachable: {x}")),
+                }
+            }
+        });
     }
     // The coin's own P2P peers, when other arcades told us some.
     let peers: Vec<String> = node.coin_peers.lock().unwrap().get(p.net).map(|s| s.iter().take(3).cloned().collect()).unwrap_or_default();

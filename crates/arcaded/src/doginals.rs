@@ -206,20 +206,22 @@ fn advance(node: &Node, j: &mut Value) -> Result<Value, String> {
     let before = sent;
     while sent < raws.len() {
         let tx = Tx::parse_with(&raws[sent], &p.format).map_err(|e| format!("a saved transaction doesn't parse ({e})"))?;
-        if known(node, p, &tx) {
+        // Already out (a restart between a send and its journal line): asked only for the first one this pass, as
+        // asking a borrowed chain's lenders is a round trip each; a later one's send says so if it is.
+        if sent == before && known(node, p, &tx) {
             sent += 1;
             continue;
         }
         let row = crate::msgsvc::projected_row(node, p, &tx);
         if !crate::chainlimit::fits(row) {
-            j["waiting"] = json!(raws.len() - sent);
+            j["waiting"] = json!(row.saturating_sub(1));
             break;
         }
         match crate::msgsvc::relay_tx(node, p, &tx) {
             Ok(_) => sent += 1,
             Err(e) if e.to_ascii_lowercase().contains("already") || known(node, p, &tx) => sent += 1,
             Err(e) if crate::chainlimit::is_refusal(&e) => {
-                j["waiting"] = json!(raws.len() - sent);
+                j["waiting"] = json!(crate::chainlimit::LIMIT);
                 break;
             }
             Err(e) => {
