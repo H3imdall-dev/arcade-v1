@@ -250,7 +250,12 @@ fn view(node: &Node, j: &Value) -> Value {
     let done = j["done"] == true;
     let unit = crate::chains::find(j["chain"].as_str().unwrap_or("")).map(|p| crate::explorer::unit(p).to_string()).unwrap_or_default();
     let _ = node;
-    let note = if done {
+    let mined = j["mined"].as_u64().unwrap_or(0);
+    let note = if j["confirmed"] == true {
+        format!("Inscribed: all {total} transactions are in blocks.")
+    } else if done && mined > 0 {
+        format!("All sent; {mined} of {total} in blocks so far.")
+    } else if done {
         "Inscribed. It shows once its transactions are in blocks.".to_string()
     } else if !j["error"].is_null() {
         j["error"].as_str().unwrap_or("").to_string()
@@ -260,7 +265,8 @@ fn view(node: &Node, j: &Value) -> Value {
     json!({
         "id": j["id"], "key": j["key"], "chain": j["chain"], "unit": unit, "content_type": j["content_type"], "bytes": j["bytes"],
         "to": j["to"], "txids": j["txids"], "sent": sent, "total": total, "transactions": total, "fee": j["fee"], "postage": j["postage"],
-        "state": if done { "sent" } else if j["error"].is_null() { "waiting" } else { "stopped" }, "note": note, "format": "doginals",
+        "state": if j["confirmed"] == true { "confirmed" } else if done { "sent" } else if j["error"].is_null() { "waiting" } else { "stopped" }, "note": note, "format": "doginals",
+        "in_blocks": j["mined"].as_u64().unwrap_or(0),
     })
 }
 
@@ -290,9 +296,52 @@ pub fn resume(node: &Node, id: Option<&str>) -> Result<Value, String> {
     })
 }
 
+/// After every transaction is out, until every one is in a block: count the ones a block holds, in order, and send
+/// the first that isn't (and the ones after it, in order) again when it has waited [`HEAL_AFTER`] seconds. A borrowed
+/// chain's lenders keep a transaction only in their own pools, and nothing here sent one twice before.
+const HEAL_AFTER: u64 = 600;
+
+fn heal(node: &Node, j: &mut Value) -> Result<(), String> {
+    let key = j["key"].as_str().unwrap_or("").to_string();
+    let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
+    let raws = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).ok_or("the inscription's signed transactions are no longer kept")?;
+    let mut mined = j["mined"].as_u64().unwrap_or(0) as usize;
+    let start = mined;
+    while mined < raws.len() && mined < start + crate::chainlimit::LIMIT {
+        let tx = Tx::parse_with(&raws[mined], &p.format).map_err(|e| e.to_string())?;
+        if crate::ownwait::where_is(node, p, &tx) != crate::ownwait::Where::Block {
+            break;
+        }
+        mined += 1;
+    }
+    let now = arcade_app::now();
+    if mined > start {
+        j["mined"] = json!(mined);
+        j["mined_at"] = json!(now);
+    }
+    if mined == raws.len() {
+        j["confirmed"] = json!(true);
+    } else if now.saturating_sub(j["mined_at"].as_u64().unwrap_or(j["at"].as_u64().unwrap_or(now))) >= HEAL_AFTER
+        && now.saturating_sub(j["healed_at"].as_u64().unwrap_or(0)) >= HEAL_AFTER
+    {
+        let mut again = 0;
+        for raw in raws.iter().skip(mined).take(crate::chainlimit::LIMIT) {
+            let tx = Tx::parse_with(raw, &p.format).map_err(|e| e.to_string())?;
+            if crate::msgsvc::relay_tx(node, p, &tx).is_ok() {
+                again += 1;
+            }
+        }
+        j["healed_at"] = json!(now);
+        let _ = node.app.event("wallet", &format!("inscription {} on {}: {} of {} in blocks; sent the next {again} again", j["id"].as_str().unwrap_or(""), p.name, mined, raws.len()));
+    }
+    save(node, j)
+}
+
 /// Every 15 seconds while the arcade runs: each unfinished inscription goes as far as the mempool chain allows.
 pub fn run(node: Arc<Node>) {
+    let mut tick: u64 = 0;
     loop {
+        tick += 1;
         for _ in 0..15 {
             if crate::STOP_ASKED.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
@@ -305,6 +354,12 @@ pub fn run(node: Arc<Node>) {
         let _ = locked(|| {
             for mut j in journals(&node).into_iter().filter(|j| j["done"] != true && j["error"].is_null()) {
                 let _ = advance(&node, &mut j);
+            }
+            // Sent, not all in blocks: every 2 minutes (a lender round trip per transaction counted).
+            if tick % 8 == 0 {
+                for mut j in journals(&node).into_iter().filter(|j| j["done"] == true && j["confirmed"] != true) {
+                    let _ = heal(&node, &mut j);
+                }
             }
             Ok(())
         });

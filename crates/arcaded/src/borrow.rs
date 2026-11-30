@@ -2440,18 +2440,7 @@ pub fn broadcast_tx(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<Val
         }
     }
     if ok && rest_from < all.len() {
-        let (n, rest, hx, txid) = (node.self_arc(), all[rest_from..].to_vec(), hx.clone(), tx.txid.to_hex());
-        std::thread::spawn(move || {
-            for a in rest {
-                match call(&n, &a, p, json!([["sendrawtransaction", [hx]]])) {
-                    Ok(v) => match r(&v[0]) {
-                        Ok(_) => crate::receipts::outcome(&txid, &a, true, ""),
-                        Err(x) => crate::receipts::outcome(&txid, &a, x.to_string().to_ascii_lowercase().contains("already"), &x.to_string()),
-                    },
-                    Err(x) => crate::receipts::outcome(&txid, &a, false, &format!("unreachable: {x}")),
-                }
-            }
-        });
+        later(node, p, all[rest_from..].to_vec(), hx.clone(), tx.txid.to_hex());
     }
     // The coin's own P2P peers, when other arcades told us some.
     let peers: Vec<String> = node.coin_peers.lock().unwrap().get(p.net).map(|s| s.iter().take(3).cloned().collect()).unwrap_or_default();
@@ -2472,6 +2461,35 @@ pub fn broadcast_tx(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<Val
     ST.pool.lock().unwrap().entry(p.key.to_string()).or_default().insert(tx.txid, (tx.raw.clone(), arcade_app::now()));
     crate::ownwait::note(node, p, tx);
     Ok(json!(answers))
+}
+
+/// The other lenders of a send one lender already took: one thread sends them all, in the order they were sent here,
+/// so a lender never hears a transaction before the one it spends (a chain of reveals sent one thread each raced,
+/// and a lender missing the parent refuses the child: 2026-11-29, 15 of 21 pieces never reached a block).
+fn later(node: &Node, p: &'static ChainParams, lenders: Vec<String>, hx: String, txid: String) {
+    type Job = (std::sync::Arc<Node>, &'static ChainParams, Vec<String>, String, String);
+    static Q: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    let q = Q.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("lender sends".into())
+            .spawn(move || {
+                for (n, p, lenders, hx, txid) in rx {
+                    for a in lenders {
+                        match call(&n, &a, p, json!([["sendrawtransaction", [hx]]])) {
+                            Ok(v) => match r(&v[0]) {
+                                Ok(_) => crate::receipts::outcome(&txid, &a, true, ""),
+                                Err(x) => crate::receipts::outcome(&txid, &a, x.to_string().to_ascii_lowercase().contains("already"), &x.to_string()),
+                            },
+                            Err(x) => crate::receipts::outcome(&txid, &a, false, &format!("unreachable: {x}")),
+                        }
+                    }
+                }
+            })
+            .expect("a thread");
+        std::sync::Mutex::new(tx)
+    });
+    let _ = q.lock().unwrap_or_else(|e| e.into_inner()).send((node.self_arc(), p, lenders, hx, txid));
 }
 
 /// Transactions of a borrowed chain, from a lender's Core in as few asks as the batch limit allows (each checked
