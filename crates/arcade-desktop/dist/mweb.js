@@ -49,7 +49,7 @@ function mwForm(ch, title, hint, fields, build) {
         try {
           const s = await api(req.cmd, { ...req.args, send: true });
           MW.review = null; confirm.hidden = true;
-          for (const f of fields) if (f.tagName === "INPUT") f.value = "";
+          for (const f of fields) for (const i of f.tagName === "INPUT" ? [f] : f.querySelectorAll("input")) i.value = "";
           note.textContent = `Sent: ${s.txid}. It shows below until a block carries it.`; note.className = "msg ok";
           setTimeout(() => drawMweb(ch), 1500);
         } catch (e) { send.disabled = false; note.textContent = mwSays(ch, e.message); note.className = "msg bad"; }
@@ -105,16 +105,18 @@ async function drawMweb(ch) {
   copy.onclick = () => mwCopy(addr, copy);
 
   const to = h("input", { placeholder: "an MWEB address, or a Litecoin address to move coins back", autocomplete: "off", spellcheck: "false" });
-  const amt = h("input", { placeholder: "amount, for example 0.5", inputmode: "decimal", autocomplete: "off" });
+  const amt = h("input", { placeholder: "amount, for example 0.5, or all", inputmode: "decimal", autocomplete: "off" });
+  const allBtn = h("button", { class: "small", onclick: () => { amt.value = "all"; } }, "All");
   const sendForm = mwForm(ch, "Send from MWEB",
     "To an MWEB address, the amount stays private. To an ordinary Litecoin address it leaves MWEB (a peg-out): it arrives in the block that carries it and can be spent 6 blocks later.",
-    [to, amt], () => {
-      const sats = toSats(amt.value), dest = to.value.trim();
+    [to, h("div", { class: "row" }, amt, allBtn)], () => {
+      const all = amt.value.trim().toLowerCase() === "all";
+      const sats = all ? "all" : toSats(amt.value), dest = to.value.trim();
       if (!dest) throw new Error("Enter where it goes.");
-      if (!sats) throw new Error("Enter an amount, for example 0.5");
+      if (!sats) throw new Error("Enter an amount, for example 0.5, or all");
       return { cmd: "mweb.send", args: { chain: ch.key, to: dest, amount: sats }, describe: (r) => [
         h("div", {}, `${r.kind === "pegout" ? "Move" : "Send"} ${coins(r.amount, ch.key)} to ${r.to}`),
-        h("div", { class: "s" }, `fee ${coins(r.fee, ch.key)} · spends ${r.inputs} MWEB coin${r.inputs === 1 ? "" : "s"} · ${coins(r.change, ch.key)} change back to MWEB`),
+        h("div", { class: "s" }, `fee ${coins(r.fee, ch.key)} · spends ${r.inputs} MWEB coin${r.inputs === 1 ? "" : "s"}${all ? " · everything, no change" : ` · ${coins(r.change, ch.key)} change back to MWEB`}`),
         r.note ? h("div", { class: "s" }, r.note) : null] };
     });
   const pin = h("input", { placeholder: "amount, for example 1", inputmode: "decimal", autocomplete: "off" });

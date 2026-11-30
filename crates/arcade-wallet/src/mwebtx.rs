@@ -344,6 +344,78 @@ pub fn build(inputs: &[Coin], recipients: &[Recipient], pegouts: &[PegOut], pegi
     Ok(Built { mweb, kernel_id: plain(&[&k]), fee, outputs: ids, spends: inputs.iter().map(|c| c.output_id).collect() })
 }
 
+/// Where a send goes: an MWEB address (A, B), or out of MWEB to a canonical script (a peg-out).
+#[derive(Clone, Debug)]
+pub enum Destination {
+    Mweb(PublicKey, PublicKey),
+    PegOut(Vec<u8>),
+}
+
+/// How much: an exact amount (change back to the wallet), or everything the coins hold less the fee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Amount {
+    Exact(u64),
+    All,
+}
+
+/// What a send spends and makes, ready for [`build`].
+pub struct Plan {
+    pub inputs: Vec<Coin>,
+    pub recipients: Vec<Recipient>,
+    pub pegouts: Vec<PegOut>,
+    pub amount: u64,
+    pub fee: u64,
+    pub change: u64,
+}
+
+/// Choose coins for a send from `have` (largest first, at most `most` of them) and lay out its
+/// outputs: an exact amount pays change back to the wallet's change subaddress (an output even
+/// when it is 0, so every such send has one of ours); `All` spends the coins taken whole, with no
+/// change (a peg-out of everything has no MWEB output at all).
+pub fn plan(sp: &Spender, mut have: Vec<Coin>, to: Destination, amount: Amount, per_kb: u64, most: usize) -> Result<Plan, String> {
+    have.sort_by_key(|c| std::cmp::Reverse(c.value));
+    let (mweb_to, script) = match to {
+        Destination::Mweb(a, b) => (Some((a, b)), None),
+        Destination::PegOut(s) => (None, Some(s)),
+    };
+    let pegouts_of = |v: u64| script.iter().map(|s| PegOut { value: v, script: s.clone() }).collect::<Vec<_>>();
+    match amount {
+        Amount::All => {
+            let inputs: Vec<Coin> = have.into_iter().take(most).collect();
+            let sum: u64 = inputs.iter().map(|c| c.value).sum();
+            let fee = fee(usize::from(mweb_to.is_some()), &pegouts_of(0), per_kb);
+            if sum <= fee {
+                return Err(format!("not enough MWEB coins: {sum} for 0 and a fee of {fee}"));
+            }
+            let amount = sum - fee;
+            let recipients = mweb_to.map(|(a, b)| Recipient { scan: a, spend: b, value: amount }).into_iter().collect();
+            Ok(Plan { inputs, recipients, pegouts: pegouts_of(amount), amount, fee, change: 0 })
+        }
+        Amount::Exact(amount) => {
+            if amount == 0 {
+                return Err("amount must be more than 0".into());
+            }
+            let fee = fee(usize::from(mweb_to.is_some()) + 1, &pegouts_of(amount), per_kb);
+            let need = amount.checked_add(fee).ok_or("too much")?;
+            let (mut inputs, mut sum) = (Vec::new(), 0u64);
+            for c in have {
+                if sum >= need || inputs.len() >= most {
+                    break;
+                }
+                sum += c.value;
+                inputs.push(c);
+            }
+            if sum < need {
+                return Err(format!("not enough MWEB coins: {sum} for {amount} and a fee of {fee}"));
+            }
+            let change = sum - need;
+            let mut recipients: Vec<Recipient> = mweb_to.map(|(a, b)| Recipient { scan: a, spend: b, value: amount }).into_iter().collect();
+            recipients.push(sp.own(crate::mweb::CHANGE_INDEX, change).ok_or("change address")?);
+            Ok(Plan { inputs, recipients, pegouts: pegouts_of(amount), amount, fee, change })
+        }
+    }
+}
+
 /// A canonical transaction carrying an MWEB part, as Core serializes it: version, marker 0,
 /// flags (0x08, with 0x01 when `signed` has witnesses), inputs, outputs, witnesses, the MWEB part
 /// (present: 1 then the bytes), lock time. `signed` is a signed canonical transaction in either
@@ -476,5 +548,39 @@ mod tests {
         let raw = with_mweb(None, &b.mweb);
         assert_eq!(&raw[..9], &[2, 0, 0, 0, 0, 0x08, 0, 0, 1]);
         assert_eq!(raw.len(), 4 + 5 + b.mweb.len() + 4);
+    }
+
+    #[test]
+    fn plans_exact_and_all() {
+        let me = spender(5);
+        let table = me.keychain().lookahead(5);
+        let mut coins = Vec::new();
+        for v in [70_000_000u64, 30_000_000] {
+            let f = fee(1, &[], 0);
+            let b = build(&[], &[me.own(1, v).unwrap()], &[], Some(v + f), f).unwrap();
+            let o = checked(&b).outputs[0].clone();
+            coins.push(me.coin(&o, &me.keychain().rewind(&o, &table).unwrap()).unwrap());
+        }
+        let them = spender(6).own(2, 0).unwrap();
+        let to = Destination::Mweb(them.scan, them.spend);
+        // Exact: the larger coin is enough; change comes back.
+        let p = plan(&me, coins.clone(), to.clone(), Amount::Exact(50_000_000), 0, 50).unwrap();
+        assert_eq!((p.inputs.len(), p.recipients.len(), p.fee), (1, 2, fee(2, &[], 0)));
+        assert_eq!(p.change, 70_000_000 - 50_000_000 - p.fee);
+        build(&p.inputs, &p.recipients, &p.pegouts, None, p.fee).unwrap();
+        // All to MWEB: both coins, one output, no change.
+        let p = plan(&me, coins.clone(), to, Amount::All, 0, 50).unwrap();
+        assert_eq!((p.inputs.len(), p.recipients.len(), p.change), (2, 1, 0));
+        assert_eq!(p.amount, 100_000_000 - fee(1, &[], 0));
+        build(&p.inputs, &p.recipients, &p.pegouts, None, p.fee).unwrap();
+        // All as a peg-out: no MWEB output at all.
+        let p = plan(&me, coins.clone(), Destination::PegOut(vec![0x51]), Amount::All, 1000, 50).unwrap();
+        assert!(p.recipients.is_empty());
+        assert_eq!(p.pegouts[0].value, 100_000_000 - p.fee);
+        let b = build(&p.inputs, &p.recipients, &p.pegouts, None, p.fee).unwrap();
+        assert!(checked(&b).outputs.is_empty());
+        // Too much, and at most `most` coins.
+        assert!(plan(&me, coins.clone(), Destination::PegOut(vec![0x51]), Amount::Exact(100_000_000), 0, 50).is_err());
+        assert_eq!(plan(&me, coins, Destination::PegOut(vec![0x51]), Amount::All, 0, 1).unwrap().inputs.len(), 1);
     }
 }

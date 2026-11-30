@@ -3,7 +3,7 @@
 //! line; the transaction goes out on stdout as hex for `sendrawtransaction`; notes go to stderr.
 //!
 //!   mweb_send coins <chain>                                  the wallet's unspent MWEB coins in those blocks
-//!   mweb_send send <chain> <to> <amount> [fee_per_kb]        to an MWEB address, or a peg-out to `script:<hex>`
+//!   mweb_send send <chain> <to> <amount|all> [fee_per_kb]    to an MWEB address, or a peg-out to `script:<hex>`
 //!   mweb_send pegin <chain> <amount> <txid:vout:value:script> <key hex> <change script hex> <fee_per_kb>
 //!   mweb_send canon <key hex>                                the P2WPKH script of a key (for the peg-in's coin)
 //!
@@ -13,7 +13,7 @@
 use arcade_chain::mweb::MwebBlock;
 use arcade_chain::params::ChainParams;
 use arcade_wallet::mweb::{hrp_for, LOOKAHEAD};
-use arcade_wallet::mwebtx::{self, Coin, PegOut, Spender};
+use arcade_wallet::mwebtx::{self, Coin, Spender};
 use arcade_wallet::tx::{TxOutSpec, Utxo};
 use std::io::Read;
 
@@ -75,32 +75,19 @@ fn main() {
         }
         "send" => {
             let (p, sp) = (params(&args[1]), spender(&args));
-            let (to, amount): (&str, u64) = (&args[2], args[3].parse().unwrap());
+            let to = &args[2];
+            let amount = if args[3] == "all" { mwebtx::Amount::All } else { mwebtx::Amount::Exact(args[3].parse().unwrap()) };
             let per_kb: u64 = args.get(4).filter(|a| !a.starts_with("--")).map_or(1000, |a| a.parse().unwrap());
-            let (recipient, pegouts) = match to.strip_prefix("script:") {
-                Some(h) => (None, vec![PegOut { value: amount, script: hex::decode(h).unwrap() }]),
+            let dest = match to.strip_prefix("script:") {
+                Some(h) => mwebtx::Destination::PegOut(hex::decode(h).unwrap()),
                 None => {
                     let (a, b) = arcade_wallet::mweb::decode(hrp_for(&args[1]).unwrap(), to).expect("an MWEB address of this chain");
-                    (Some(mwebtx::Recipient { scan: a, spend: b, value: amount }), vec![])
+                    mwebtx::Destination::Mweb(a, b)
                 }
             };
-            let mut have = coins(p, &sp);
-            have.sort_by_key(|c| std::cmp::Reverse(c.value));
-            let n_out = recipient.iter().count() + 1;
-            let fee = mwebtx::fee(n_out, &pegouts, per_kb);
-            let (mut picked, mut sum) = (Vec::new(), 0u64);
-            for c in have {
-                if sum >= amount + fee {
-                    break;
-                }
-                sum += c.value;
-                picked.push(c);
-            }
-            assert!(sum >= amount + fee, "not enough MWEB coins: {sum} for {amount} and a fee of {fee}");
-            let mut recipients: Vec<mwebtx::Recipient> = recipient.into_iter().collect();
-            recipients.push(sp.own(0, sum - amount - fee).unwrap());
-            let b = mwebtx::build(&picked, &recipients, &pegouts, None, fee).unwrap();
-            eprintln!("inputs {} fee {} change {} kernel (txid) {}", picked.len(), fee, sum - amount - fee, hex::encode(b.kernel_id));
+            let plan = mwebtx::plan(&sp, coins(p, &sp), dest, amount, per_kb, 50).unwrap();
+            let b = mwebtx::build(&plan.inputs, &plan.recipients, &plan.pegouts, None, plan.fee).unwrap();
+            eprintln!("inputs {} amount {} fee {} change {} outputs {} kernel (txid) {}", plan.inputs.len(), plan.amount, plan.fee, plan.change, b.outputs.len(), hex::encode(b.kernel_id));
             println!("{}", hex::encode(mwebtx::with_mweb(None, &b.mweb)));
         }
         "pegin" => {

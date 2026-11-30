@@ -16,7 +16,12 @@ fn main() {
         .define("ENABLE_MODULE_COMMITMENT", "1")
         .define("ENABLE_MODULE_BULLETPROOF", "1")
         .define("ENABLE_MODULE_AGGSIG", "1")
+        // Schnorr signatures read their keys with the extrakeys module (secp256k1_xonly_pubkey_load);
+        // without it GCC only warns, while clang and MSVC refuse.
+        .define("ENABLE_MODULE_EXTRAKEYS", "1")
         .define("ENABLE_MODULE_SCHNORRSIG", "1")
+        // Any undeclared function is an error everywhere, as clang already makes it.
+        .flag_if_supported("-Werror=implicit-function-declaration")
         .flag_if_supported("-Wno-unused-function")
         .flag_if_supported("-Wno-unused-parameter")
         .flag_if_supported("-Wno-sign-compare")

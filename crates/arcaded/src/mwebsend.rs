@@ -16,8 +16,8 @@ use crate::mwebwallet::{chains, load, state_key};
 use crate::node::Node;
 use arcade_chain::params::ChainParams;
 use arcade_chain::OutPoint;
-use arcade_wallet::mweb::{decode, hrp_for, CHANGE_INDEX, LOOKAHEAD, PEGIN_INDEX};
-use arcade_wallet::mwebtx::{self, Coin as MwCoin, PegOut, Recipient, Spender};
+use arcade_wallet::mweb::{decode, hrp_for, LOOKAHEAD, PEGIN_INDEX};
+use arcade_wallet::mwebtx::{self, Coin as MwCoin, Spender};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -199,46 +199,33 @@ fn shown_txid(kernel: &[u8; 32]) -> String {
 }
 
 /// `mweb.send {chain, to, amount, send?}`: from the account's MWEB coins to an MWEB address, or a
-/// peg-out to a canonical address of the chain (it arrives there 6 blocks after a block carries it).
-/// Change goes back to the change subaddress. Without send, built and shown with its fee only.
+/// peg-out to a canonical address of the chain (spendable there 6 blocks after a block carries it).
+/// amount in litoshis (change back to the change subaddress), or "all": every coin (up to
+/// MOST_INPUTS) less the fee, no change. Without send, built and shown with its fee only.
 pub fn send(node: &Node, req: &Value) -> R {
     let p = chain(node, req)?;
-    let amount = amount_of(req)?;
+    let all = req.get("amount").and_then(|v| v.as_str()) == Some("all");
+    let amount = if all { mwebtx::Amount::All } else { mwebtx::Amount::Exact(amount_of(req)?) };
     let to = req.get("to").and_then(|v| v.as_str()).map(str::trim).filter(|t| !t.is_empty()).ok_or("to (an MWEB or Litecoin address) is required")?;
     let hrp = hrp_for(p.key).ok_or("no MWEB addresses on this chain")?;
     let fp = crate::coinsend::fee_policy(p);
     let per_kb = fp.fallback_per_kb.max(fp.floor_per_kb);
-    let (recipient, pegouts, kind) = match decode(hrp, to) {
-        Some((a, b)) => (Some(Recipient { scan: a, spend: b, value: amount }), Vec::new(), "send"),
+    let (dest, kind) = match decode(hrp, to) {
+        Some((a, b)) => (mwebtx::Destination::Mweb(a, b), "send"),
         None => {
             let script = arcade_ledger::address::script_for_address(p, to).ok_or_else(|| format!("{to} is neither an MWEB address nor a {} address", p.name))?;
-            if amount < fp.dust {
-                return Err(format!("a peg-out of less than {} litoshis would be dust", fp.dust));
-            }
-            (None, vec![PegOut { value: amount, script }], "pegout")
+            (mwebtx::Destination::PegOut(script), "pegout")
         }
     };
     let sp = spender(node)?;
     let skey = state_key(sp.keychain(), p);
     let have = spendable(node, p, &sp, &skey)?;
-    let outputs = recipient.iter().count() + 1;
-    let fee = mwebtx::fee(outputs, &pegouts, per_kb);
-    let need = amount.checked_add(fee).ok_or("too much")?;
-    let (mut picked, mut sum) = (Vec::new(), 0u64);
-    for c in have {
-        if sum >= need || picked.len() >= MOST_INPUTS {
-            break;
-        }
-        sum += c.value;
-        picked.push(c);
+    let plan = mwebtx::plan(&sp, have, dest, amount, per_kb, MOST_INPUTS)?;
+    if kind == "pegout" && plan.amount < fp.dust {
+        return Err(format!("a peg-out of less than {} litoshis would be dust", fp.dust));
     }
-    if sum < need {
-        return Err(format!("not enough MWEB coins: {} for {} and a fee of {}", sum, amount, fee));
-    }
-    let change = sum - need;
-    let mut recipients: Vec<Recipient> = recipient.into_iter().collect();
-    // Change back to this account (also when it is 0, so every send has an output of ours).
-    recipients.push(sp.own(CHANGE_INDEX, change).ok_or("change address")?);
+    let (amount, fee, change) = (plan.amount, plan.fee, plan.change);
+    let (picked, recipients, pegouts) = (plan.inputs, plan.recipients, plan.pegouts);
     let b = mwebtx::build(&picked, &recipients, &pegouts, None, fee)?;
     let raw = mwebtx::with_mweb(None, &b.mweb);
     let txid = shown_txid(&b.kernel_id);
