@@ -524,6 +524,8 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "mweb.wallet" => crate::mwebwallet::wallet(node, &req),
         "mweb.address" => crate::mwebwallet::address(node, &req),
         "mweb.rescan" => crate::mwebwallet::rescan(node, &req),
+        "mweb.send" => crate::mwebsend::send(node, &req),
+        "mweb.pegin" => crate::mwebsend::pegin(node, &req),
         "mesh.relay" => Ok(crate::relaysvc::status(node)),
         "svc.offers" => crate::svcmesh::list_offers(node, req),
         "svc.services" => Ok(crate::svcmesh::services()),

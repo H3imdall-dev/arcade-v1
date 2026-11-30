@@ -1,0 +1,16 @@
+[package]
+name = "mweb-zkp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Litecoin Core's secp256k1-zkp (Bulletproofs, Schnorr, Pedersen) for MWEB transactions, renamed to link beside another libsecp256k1"
+build = "build.rs"
+
+[dependencies]
+getrandom = "0.2"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+secp256k1 = { version = "0.29", features = ["global-context"] }

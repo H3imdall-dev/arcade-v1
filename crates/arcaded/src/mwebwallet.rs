@@ -1,7 +1,7 @@
 //! Litecoin MWEB in the wallet, view side (docs/MWEB.md "Wallet", steps 1 and 2): the account's
 //! MWEB addresses and the MWEB coins sent to them, found by rewinding every extension block's
-//! outputs with the scan key (arcade_wallet::mweb). Nothing here spends; peg-ins, MWEB sends and
-//! peg-outs (steps 3 and 4) are not built.
+//! outputs with the scan key (arcade_wallet::mweb). Sending, peg-ins and peg-outs (steps 3 and
+//! 4) are crate::mwebsend; the scan tells it which of its transactions a block carried.
 //!
 //! Only on the chains whose MWEB the operator turned on (crate::mwebsvc::is_on, Options →
 //! Chains): off, `mweb.wallet` says so for that chain and the scan leaves it alone. The keys come from the account's 12 words each pass (Cake
@@ -27,20 +27,20 @@ use std::time::{Duration, Instant};
 const REWIND: u32 = 120;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-struct Coin {
-    id: String,
-    value: u64,
-    index: u32,
-    height: u32,
-    spent: Option<u32>,
+pub(crate) struct Coin {
+    pub id: String,
+    pub value: u64,
+    pub index: u32,
+    pub height: u32,
+    pub spent: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-struct ScanState {
+pub(crate) struct ScanState {
     /// The last block scanned and its hash.
-    at: Option<u32>,
-    at_hash: String,
-    coins: Vec<Coin>,
+    pub at: Option<u32>,
+    pub at_hash: String,
+    pub coins: Vec<Coin>,
 }
 
 /// The rescans asked for (mweb.rescan), by META key.
@@ -53,12 +53,12 @@ fn keychain(node: &Node) -> Result<Keychain, String> {
 }
 
 /// META key of an account's scan on a chain: by its MWEB spend key (not the account's name).
-fn state_key(k: &Keychain, p: &ChainParams) -> String {
+pub(crate) fn state_key(k: &Keychain, p: &ChainParams) -> String {
     let id = arcade_ledger::address::hash160(&k.spend_pubkey().serialize());
     format!("mweb_wallet/{}/{}", hex::encode(&id[..8]), p.key)
 }
 
-fn load(node: &Node, key: &str) -> ScanState {
+pub(crate) fn load(node: &Node, key: &str) -> ScanState {
     node.app.store.read(|r| r.get(arcade_app::META, key.as_bytes())).ok().flatten().and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default()
 }
 
@@ -67,7 +67,7 @@ fn save(node: &Node, key: &str, s: &ScanState) {
 }
 
 /// The Litecoin chains with MWEB addresses whose blocks are kept here and whose MWEB is on.
-fn chains(node: &Node) -> Vec<&'static ChainParams> {
+pub(crate) fn chains(node: &Node) -> Vec<&'static ChainParams> {
     crate::mwebsvc::mweb_chains()
         .filter(|p| crate::mwebsvc::is_on(p.key) && arcade_chain::mweb::first_height(p.key).is_some())
         .filter(|p| {
@@ -125,6 +125,8 @@ fn step(node: &Node, p: &ChainParams, k: &Keychain, table: &HashMap<[u8; 33], u3
                     x.spent = Some(h);
                 }
             }
+            let kernels: Vec<[u8; 32]> = mw.kernels.iter().map(|k| k.id).collect();
+            crate::mwebsend::seen_kernels(node, key, &kernels);
         }
         s.at = Some(h);
         s.at_hash = hash.to_hex();
@@ -155,8 +157,11 @@ pub fn run(node: Arc<Node>) {
         }
         let (_, k, table) = cached.as_ref().unwrap();
         let mut busy = false;
+        let now = arcade_app::now();
         for p in chains(&node) {
             let key = state_key(k, p);
+            crate::mwebsend::warm(&node, std::slice::from_ref(&key));
+            crate::mwebsend::resend(&node, p, &key, now);
             let began = Instant::now();
             match step(&node, p, k, table, &key, 5_000, Duration::from_millis(700)) {
                 Ok(done) => busy |= !done,
@@ -179,10 +184,14 @@ pub fn run(node: Arc<Node>) {
 
 fn chain_view(node: &Node, p: &ChainParams, k: &Keychain) -> Value {
     let hrp = hrp_for(p.key).unwrap();
-    let s = load(node, &state_key(k, p));
+    let key = state_key(k, p);
+    let s = load(node, &key);
+    let pending = crate::mwebsend::pending(node, &key);
+    let held: Vec<&String> = pending.iter().flat_map(|x| &x.spends).collect();
     let first = arcade_chain::mweb::first_height(p.key).unwrap();
     let tip = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height);
-    let unspent: Vec<&Coin> = s.coins.iter().filter(|x| x.spent.is_none()).collect();
+    // Coins a waiting send spends don't count; its change does once a block carries it.
+    let unspent: Vec<&Coin> = s.coins.iter().filter(|x| x.spent.is_none() && !held.contains(&&x.id)).collect();
     let done = matches!((s.at, tip), (Some(a), Some(t)) if a >= t);
     let span = tip.map_or(0, |t| t.saturating_sub(first) + 1) as f64;
     let pct = if done { 100.0 } else if span > 0.0 { (s.at.map_or(0, |a| a + 1 - first) as f64 * 100.0 / span).min(99.9) } else { 0.0 };
@@ -191,6 +200,8 @@ fn chain_view(node: &Node, p: &ChainParams, k: &Keychain) -> Value {
         "address": k.address(hrp, FIRST_RECEIVE),
         "balance": unspent.iter().map(|x| x.value).sum::<u64>(),
         "coins": s.coins,
+        "held": held,
+        "pending": pending.iter().map(|x| json!({"txid": x.txid, "kind": x.kind, "amount": x.amount, "fee": x.fee, "to": x.to, "at": x.at})).collect::<Vec<_>>(),
         "scan": {"from": first, "at": s.at, "tip": tip, "done": done, "pct": pct},
     })
 }
@@ -218,7 +229,7 @@ pub fn wallet(node: &Node, req: &Value) -> Result<Value, String> {
     Ok(json!({
         "on": true,
         "chains": list,
-        "view_only": "MWEB here is view only: addresses and coins received. Sending from MWEB, peg-ins and peg-outs are not built yet.",
+        "can_send": true,
     }))
 }
 

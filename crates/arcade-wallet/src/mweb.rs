@@ -1,7 +1,7 @@
 //! Litecoin MWEB, view side (docs/MWEB.md "Wallet"): the MWEB keys of a recovery phrase, its
 //! stealth addresses (`ltcmweb1…`, `tmweb1…` on the test chains), and rewinding an extension
 //! block's output with the scan key to see whether it is ours and what it holds. Nothing here
-//! spends: no spend secret leaves [`Keychain::from_seed`], no range proof or signature is made.
+//! spends: no spend secret leaves [`Keychain::from_seed`]; spending is [`crate::mwebtx`].
 //!
 //! The math is libmw's (Litecoin Core 0.21.5, `libmw/src/wallet/Keychain.cpp`,
 //! `libmw/include/mw/crypto/Hasher.h`, `secp256k1-zkp` switch commitments), byte for byte:
@@ -35,9 +35,9 @@ pub const FIRST_RECEIVE: u32 = 2;
 pub const LOOKAHEAD: u32 = 1002;
 
 /// The value generator H (secp256k1-zkp generator_h).
-const GEN_H: [u8; 33] = hex33("0250929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0");
+pub(crate) const GEN_H: [u8; 33] = hex33("0250929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0");
 /// The switch-commitment generator J (libmw secp256k1-zkp.h, GENERATOR_J_COMPR).
-const GEN_J: [u8; 33] = hex33("02b860f56795fc03f3c21685383d1b5a2f2954f49b7e398b8d2a0193933621155f");
+pub(crate) const GEN_J: [u8; 33] = hex33("02b860f56795fc03f3c21685383d1b5a2f2954f49b7e398b8d2a0193933621155f");
 
 const fn hex33(s: &str) -> [u8; 33] {
     let b = s.as_bytes();
@@ -59,7 +59,7 @@ const fn nib(c: u8) -> u8 {
 }
 
 /// libmw Hasher(tag): BLAKE3 of the tag byte then each part.
-fn hash(tag: u8, parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn hash(tag: u8, parts: &[&[u8]]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(&[tag]);
     for p in parts {
@@ -69,7 +69,7 @@ fn hash(tag: u8, parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// libmw SecretKey::FromHash: the hash itself when it is a valid scalar, else re-hashed with a counter.
-fn from_hash(h: [u8; 32]) -> SecretKey {
+pub(crate) fn from_hash(h: [u8; 32]) -> SecretKey {
     if let Ok(k) = SecretKey::from_slice(&h) {
         return k;
     }
@@ -103,7 +103,7 @@ fn invert(k: &SecretKey) -> SecretKey {
     SecretKey::from_slice(&o).expect("the inverse of a valid scalar is valid")
 }
 
-fn mul(p: &PublicKey, k: &SecretKey) -> Option<PublicKey> {
+pub(crate) fn mul(p: &PublicKey, k: &SecretKey) -> Option<PublicKey> {
     p.mul_tweak(SECP256K1, &Scalar::from(*k)).ok()
 }
 
@@ -115,7 +115,7 @@ fn value_scalar(v: u64) -> Option<Scalar> {
 
 /// x·G + v·H, serialized as a Pedersen commitment: 0x08 when y is a quadratic residue, else
 /// 0x09, then x (secp256k1-zkp commitment serialize; not SEC1's parity byte).
-fn commit(x: &SecretKey, v: u64) -> Option<[u8; 33]> {
+pub(crate) fn commit(x: &SecretKey, v: u64) -> Option<[u8; 33]> {
     let xg = PublicKey::from_secret_key(SECP256K1, x);
     let p = match value_scalar(v) {
         None => xg,
@@ -134,13 +134,18 @@ fn commit(x: &SecretKey, v: u64) -> Option<[u8; 33]> {
 /// libmw Commitment::Switch(blind, v): the commitment to v under the switch blind
 /// x' = x + SHA-256(commit(x, v) ‖ x·J).
 pub fn switch_commit(blind: &SecretKey, v: u64) -> Option<[u8; 33]> {
+    commit(&blind_switch(blind, v)?, v)
+}
+
+/// libmw Pedersen::BlindSwitch: the switch blind x' = x + SHA-256(commit(x, v) ‖ x·J).
+pub fn blind_switch(blind: &SecretKey, v: u64) -> Option<SecretKey> {
     let c0 = commit(blind, v)?;
     let xj = mul(&PublicKey::from_slice(&GEN_J).unwrap(), blind)?.serialize();
     let mut h = Sha256::new();
     h.update(c0);
     h.update(xj);
     let tweak = Scalar::from_be_bytes(h.finalize().into()).ok()?;
-    commit(&blind.add_tweak(&tweak).ok()?, v)
+    blind.add_tweak(&tweak).ok()
 }
 
 /// The view side of an MWEB wallet: the scan secret and the spend public key. It finds the
@@ -158,6 +163,9 @@ pub struct Owned {
     pub index: u32,
     pub value: u64,
     pub output_id: [u8; 32],
+    /// The shared secret t the sender made the output with: its blind is H('B', t), and with the
+    /// spend secret its key is (b + m_i)·H('O', t) ([`crate::mwebtx`]).
+    pub shared: [u8; 32],
 }
 
 impl Keychain {
@@ -245,7 +253,7 @@ impl Keychain {
         if mul(&b_i, &s)? != ke {
             return None;
         }
-        Some(Owned { index, value, output_id: out.id })
+        Some(Owned { index, value, output_id: out.id, shared: t })
     }
 }
 
@@ -421,7 +429,7 @@ mod tests {
         assert_eq!(hex::encode(out.commitment), "08ca6dd586ba3f156a9b3b597c2abc6395bb4c6ff6a4d00247af19845fda1df364");
         assert_eq!(hex::encode(out.receiver_pubkey), "024a882b48e994b332154ca8b71a6fd547f6df37085491298a040461623d06deb0");
         assert_eq!(out.view_tag, Some(0xaf));
-        assert_eq!(k.rewind(&out, &table), Some(Owned { index: 2, value: 123_456_789, output_id: [9; 32] }));
+        assert_eq!(k.rewind(&out, &table).map(|o| (o.index, o.value, o.output_id)), Some((2, 123_456_789, [9; 32])));
         // To index 700, and a zero value.
         let o2 = send(k.subaddress(700).unwrap(), 0, [2; 32]);
         assert_eq!(k.rewind(&o2, &table).map(|o| (o.index, o.value)), Some((700, 0)));

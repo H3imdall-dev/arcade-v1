@@ -300,7 +300,8 @@ pub fn send_picked(node: &Node, key: Option<&str>, to: &str, parts: &[u64], from
         if arc {
             return Ok(crate::arcsvc::spender(op).is_some() || !crate::arcsvc::unspent(op));
         }
-        Ok(node.chain.mempool_spender(p.chain_no, op).map_err(|e| e.to_string())?.is_some())
+        // A peg-in waiting for a block spends its coins too (this arcade's pool doesn't hold MWEB transactions).
+        Ok(node.chain.mempool_spender(p.chain_no, op).map_err(|e| e.to_string())?.is_some() || crate::mwebsend::holds(p.key, op))
     };
     if !crate::chains::kept(node, p) {
         return Err(format!("{} is neither installed nor borrowed here", p.name));

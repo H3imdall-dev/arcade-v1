@@ -53,16 +53,19 @@ tip, the install's "MWEB roots" row is under 100 %.
 
 ## The operator switch (`mweb.status`, `mweb.set`)
 
-Off by default. Turning it on needs `accept: <notice version>`: the Options tab shows the notice
-and asks the operator to accept it first. The notice says MWEB is a privacy feature, rules differ
-by country, the operator is responsible, and the developers give no legal advice and no warranty.
-A new notice version turns the switch off until it is accepted again. While on, Options shows
-the MWEB pool of each installed Litecoin chain. Wallet code must call `mwebsvc::is_on()` before
-it offers any MWEB feature.
+One switch per Litecoin chain (`mweb.set {chain, on}`; Options → Chains shows it in the chain's
+row, beside coin control), off by default. Turning MWEB on the first time needs
+`accept: <notice version>`: Options shows the notice and asks the operator to accept it. Once it
+is accepted, other chains turn on without asking again. The notice says MWEB is a privacy feature,
+rules differ by country, the operator is responsible, and the developers give no legal advice and
+no warranty. A new notice version turns every chain off until it is accepted again. An arcade that
+had the earlier single switch on keeps MWEB on for every Litecoin chain. Options shows the MWEB pool
+of each installed chain that has it on. Wallet code must call `mwebsvc::is_on(chain)` before it
+offers any MWEB feature on that chain.
 
-## Wallet: view only (steps 1 and 2 built; 3 and 4 not)
+## Wallet (steps 1 to 4 built)
 
-Behind the switch above. Every UI change ships to both the desktop app and the browser `/ui/`
+Behind the switch above, per chain (Options → Chains; the tab is hidden where it is off). Every UI change ships to both the desktop app and the browser `/ui/`
 (one dist, built by build-all.sh): Wallet → **MWEB**, a tab shown on Litecoin chains.
 
 1. **Keys and addresses** (`arcade_wallet::mweb`). The scan secret `a` and spend key `B` come from
@@ -94,18 +97,49 @@ Behind the switch above. Every UI change ships to both the desktop app and the b
    the right subaddresses with the right values, its output ids equal Core's, and another phrase
    finds neither.
 
-### Not built: sending (steps 3 and 4)
+### Sending (steps 3 and 4)
 
-3. **Peg-in** (canonical LTC into MWEB): a transaction with a witness v9 output naming the
-   kernel id, plus the MWEB part (an output to ourselves, a kernel with the peg-in amount and
-   the stealth excess). Needs Pedersen commitments, a Bulletproof range proof (675 bytes,
-   secp256k1-zkp's bulletproof), Schnorr kernel and owner signatures, and the relay of a
-   transaction with an MWEB part (today `Tx::decode_with` refuses one: it must learn to carry
-   the MWEB part for the mempool and relay).
-4. **MWEB to MWEB sends and peg-outs** (kernel with peg-out coins; the coins mature 6 blocks
-   after the HogEx pays them). The spend key of coin i is `(b + m_i)·H('O', t)`.
+3. **MWEB transactions** (`arcade_wallet::mwebtx`), made as libmw's `TxBuilder`, `Output::Create`,
+   `Input::Create` and `Kernel::Create` make them:
+   - each output gets fresh stealth keys, its switch blind, a 675-byte Bulletproof that commits to
+     the output message, and the sender's signature;
+   - each input is signed by `k_i + H(K_i ‖ K_o)·k_o`. The coin's key is `(b + m_i)·H('O', t)`,
+     made from the spend secret at m/1000'/1' and the shared secret the scan rewound;
+   - there is one kernel with the fee, the peg-in amount or the peg-outs, and a stealth excess,
+     signed by `x·H(X ‖ S) + s`;
+   - a random kernel offset and the stealth offset close the sums;
+   - inputs and outputs are sorted by output id, as Core requires.
 
-Options for steps 3-4: bind secp256k1-zkp (the Grin/Litecoin C library; `cc` build, like
-`bitcoinconsensus` in `vendor/`), or let an operator's own Litecoin Core 0.21.2+ wallet hold the
-MWEB coins (the arcade only shows and asks). Steps 3-4 move money and need an outside review
-before release.
+   The proofs and signatures come from Litecoin Core's own secp256k1-zkp
+   (`vendor/mweb-zkp`, see its ARCADE.md), renamed so it links beside bitcoinconsensus's libsecp256k1.
+   The fee is Core's wallet fee: 100 litoshis per unit of MWEB weight (output 18, kernel 3, a
+   peg-out's script 1 per 42 bytes), plus a peg-out's canonical bytes at the chain's rate. A
+   peg-in's canonical side also pays for the 41 bytes Core counts for the HogEx input.
+4. **In the wallet** (`arcaded/src/mwebsend.rs`):
+   - `mweb.send` goes from the account's MWEB coins to an MWEB address, or is a peg-out to a
+     canonical address of the chain. The coin arrives in the block that carries the transaction
+     and can be spent 6 blocks later. Change goes back to subaddress 0.
+   - `mweb.pegin` moves the wallet's own canonical LTC into subaddress 1. The MWEB part is built
+     first, because the peg-in output (witness version 9) names its kernel. The canonical
+     transaction is signed as any send, and Core's sighash doesn't cover the MWEB part.
+   - Both build and show the fee without `send`. With `send: true`, the transaction goes straight
+     to a few of the chain's own peers: Core reads the MWEB part of a `tx` message from any peer.
+     This arcade's pool doesn't hold MWEB transactions.
+   - While the transaction waits for a block, its MWEB coins (and a peg-in's canonical coins) are
+     held out of every other send. It goes to the peers again every 10 minutes. The scan drops it
+     when a block carries its kernel, and after a day it is let go.
+   - Core shows an MWEB-only transaction's txid as its kernel id, and a peg-in's as the canonical
+     txid.
+
+   Tested against Litecoin Core 0.21 on regtest (`examples/mweb_send.rs`). Each transaction went
+   through Core's `sendrawtransaction` and was mined:
+   - 0.4 LTC from the test phrase's MWEB coins to an MWEB address of Core's wallet: Core's wallet
+     shows it received, and the change came back at subaddress 0.
+   - A peg-out of 0.2 LTC to a legacy address of Core's wallet: the HogEx paid it, and Core's
+     wallet received it after 6 blocks.
+   - A peg-in of 0.5 LTC from a P2WPKH coin: it arrived at subaddress 1, less the 2,100-litoshi
+     MWEB fee.
+
+   On testnet4 the wallet commands and the tab were checked without coins: the previews, the
+   refusals, and the "not enough" messages. Not done yet: a send with real testnet coins through
+   the arcade's own peers, and an outside review before a release turns this on for anyone.

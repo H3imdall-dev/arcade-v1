@@ -187,7 +187,7 @@ pub fn coins(node: &Node, key: Option<&str>, from: Option<&str>, kind: Option<&s
         let mut coins_of = |sc: &[u8]| -> Result<Vec<Utxo>, String> {
             let mut out = Vec::new();
             for (op, value, h) in node.chain.coins_for_script(p, sc).map_err(|e| e.to_string())? {
-                let waiting = if arc { crate::arcsvc::spender(&op).is_some() || !crate::arcsvc::unspent(&op) } else { node.chain.mempool_spender(p.chain_no, &op).map_err(|e| e.to_string())?.is_some() };
+                let waiting = if arc { crate::arcsvc::spender(&op).is_some() || !crate::arcsvc::unspent(&op) } else { node.chain.mempool_spender(p.chain_no, &op).map_err(|e| e.to_string())?.is_some() || crate::mwebsend::holds(p.key, &op) };
                 if waiting {
                     continue;
                 }

@@ -139,6 +139,7 @@ mod sizes;
 mod screening;
 mod sysinfo;
 mod mwebsvc;
+mod mwebsend;
 mod mwebwallet;
 mod linkrtt;
 mod udpsvc;
