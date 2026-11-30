@@ -20,6 +20,14 @@ const REQUESTS: &[u8] = b"init_requests";
 /// Blocks the build leaves to the normal sync, which connects them with undo records (a reorg
 /// at the tip needs them; under this depth the init chain can't reorg, as after a copy).
 pub const TAIL: u32 = 288;
+/// At most this many times the tail ([`Env::tail`]) can the newest missing blocks be left to the
+/// normal sync when a headers round brought more than the tail ([`Lacking::tail_for`]).
+pub const TAIL_STRETCH: u32 = 8;
+
+/// The tail a build can start with now (see [`Lacking::tail_for`]).
+fn tail_now(l: &arcade_chaindb::initsync::Lacking, base: u32) -> u32 {
+    l.tail_for(base, base.saturating_mul(TAIL_STRETCH))
+}
 /// P2P peers asked in a headers round (besides the arcades offering the chain over bk).
 const HEADER_PEERS: usize = 8;
 
@@ -199,7 +207,7 @@ pub(crate) trait Env {
     /// Store `missing` (store only, any order) from every source.
     fn store(&mut self, round: u32, missing: &[arcade_chain::Hash256]) -> crate::psync::Round;
     /// The build; Ok(None): not started (waiting, e.g. for scratch space).
-    fn build(&mut self) -> arcade_store::Result<Option<arcade_chaindb::initsync::Built>>;
+    fn build(&mut self, tail: u32) -> arcade_store::Result<Option<arcade_chaindb::initsync::Built>>;
     /// Blocks the build leaves to the normal sync (the build's `tail`).
     fn tail(&self) -> u32 {
         TAIL
@@ -403,7 +411,7 @@ fn headers_step(db: &arcade_chaindb::ChainDb, p: &'static arcade_chain::params::
             // that came while the last round ran) are the normal sync's, after the build. No
             // more rounds chasing the newest blocks (on Dogecoin each round found the 1 to 5
             // that came during the one before, 30 rounds in a row).
-            let ready = lack.as_ref().is_ok_and(|l| l.ready(env.tail()));
+            let ready = lack.as_ref().is_ok_and(|l| l.ready(tail_now(l, env.tail())));
             let next = if ready { Phase::Build } else { Phase::Blocks };
             let left = if ready && missing > 0 {
                 format!(" (the newest {missing} blocks are left to the normal sync after the build)")
@@ -465,7 +473,7 @@ fn blocks_step(db: &arcade_chaindb::ChainDb, p: &'static arcade_chain::params::C
     let left = lack.as_ref().map(|l| l.upto(upto).len()).unwrap_or(missing.len());
     // Every block the build needs is stored (only the newest few are missing): a headers round
     // next, which goes on to the build (no round fetching those few again and again).
-    let ready = upto.is_none() && lack.as_ref().is_ok_and(|l| l.ready(env.tail()));
+    let ready = upto.is_none() && lack.as_ref().is_ok_and(|l| l.ready(tail_now(l, env.tail())));
     match r.error {
         None if left == 0 || ready => {
             env.event(format!("{}: init blocks round {round}: {} blocks stored; headers again", p.name, r.stored));
@@ -486,20 +494,20 @@ fn build_step(db: &arcade_chaindb::ChainDb, p: &'static arcade_chain::params::Ch
     // A block the build needs isn't stored (refused and dropped, or a restart before the
     // headers round's decision): back to blocks. Missing blocks above the build's height are
     // the normal sync's.
-    match db.init_lacking(c) {
-        Ok(l) if !l.ready(env.tail()) && db.init_built(c).is_empty() => {
+    let tail = match db.init_lacking(c) {
+        Ok(l) if !l.ready(tail_now(&l, env.tail())) && db.init_built(c).is_empty() => {
             let _ = db.set_init_phase(c, Phase::Blocks);
             return;
         }
+        Ok(l) => tail_now(&l, env.tail()),
         Err(e) => {
             env.status(format!("init · build: {e}"));
             env.rest(10);
             return;
         }
-        _ => {}
-    }
+    };
     let t0 = std::time::Instant::now();
-    match env.build() {
+    match env.build(tail) {
         Ok(None) => {}
         Ok(Some(b)) => {
             for line in &b.timing {
@@ -618,8 +626,8 @@ impl Env for NodeEnv<'_, '_> {
         };
         crate::psync::run_store(node, p, missing, min_h, &progress, &|| self.room(), &run.stop)
     }
-    fn build(&mut self) -> arcade_store::Result<Option<arcade_chaindb::initsync::Built>> {
-        build_here(self.node, self.run)
+    fn build(&mut self, tail: u32) -> arcade_store::Result<Option<arcade_chaindb::initsync::Built>> {
+        build_here(self.node, self.run, tail)
     }
 }
 
@@ -821,7 +829,7 @@ fn scratch_need(chain_bytes: u64, built: &[String], budget: usize, join: bool) -
 }
 
 /// The build here: its scratch beside the chain, room for it first (Ok(None) while waiting).
-fn build_here(node: &Arc<Node>, run: &ChainRun) -> arcade_store::Result<Option<arcade_chaindb::initsync::Built>> {
+fn build_here(node: &Arc<Node>, run: &ChainRun, tail: u32) -> arcade_store::Result<Option<arcade_chaindb::initsync::Built>> {
     let p = run.params;
     let c = p.chain_no;
     let tmp = scratch(node, c);
@@ -843,7 +851,7 @@ fn build_here(node: &Arc<Node>, run: &ChainRun) -> arcade_store::Result<Option<a
     }
     let threads = arcade_chaindb::rules::script_threads();
     set(run, "init · build: starting".into());
-    let r = node.chain.init_build(p, TAIL, threads, budget, &tmp, &run.stop, &mut |s| set(run, format!("init · {s}")));
+    let r = node.chain.init_build(p, tail, threads, budget, &tmp, &run.stop, &mut |s| set(run, format!("init · {s}")));
     if r.is_err() && !run.stop.load(Ordering::Relaxed) {
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1106,10 +1114,10 @@ mod tests {
             let src = Stopper::new(&self.blocks, after, &self.stop);
             crate::psync::store_round(self.db, self.p, missing, vec![("net 10.0.0.0/16".into(), Box::new(src) as Box<dyn BlockSource + Send>)], None, Duration::from_secs(2), &|_| {}, &|| self.room(), &self.stop)
         }
-        fn build(&mut self) -> arcade_store::Result<Option<arcade_chaindb::initsync::Built>> {
+        fn build(&mut self, tail: u32) -> arcade_store::Result<Option<arcade_chaindb::initsync::Built>> {
             let (stop, stop_here) = (self.stop.clone(), self.stop_in == Some("build"));
             self.db
-                .init_build(self.p, 5, 2, usize::MAX, &self.tmp, &self.stop, &mut |s| {
+                .init_build(self.p, tail, 2, usize::MAX, &self.tmp, &self.stop, &mut |s| {
                     if stop_here && s.contains("coin set") {
                         stop.store(true, Ordering::Relaxed);
                     }
@@ -1178,6 +1186,42 @@ mod tests {
         // The three newest are the normal sync's (above the tip, after the build).
         assert_eq!(db.init_missing(c).unwrap(), blocks[300..=302].iter().map(|b| b.hash()).collect::<Vec<_>>());
         assert!(env.events.borrow().iter().any(|e| e.contains("→ build (the newest 3 blocks are left to the normal sync")), "{:?}", env.events.borrow());
+    }
+
+    #[test]
+    fn a_fast_chain_builds_when_each_round_brings_more_than_the_tail() {
+        // 12 new blocks during each round, over a tail of 5 (DigiByte on a slow link: 360 and
+        // more a round over 288): the build starts after the second round all the same, the 12
+        // newest left to the normal sync, instead of headers, blocks, headers ... without end.
+        let (p, blocks) = test_chain(400);
+        let c = p.chain_no;
+        let d = tempfile::tempdir().unwrap();
+        let db = ChainDb::open(d.path().join("chain.mdbx")).unwrap();
+        db.init_start(c).unwrap();
+        let mut env = FakeEnv::new(&db, p, &blocks, &d.path().join("scratch"), None);
+        env.grow = Some((300, 12));
+        assert!(run_with(&db, p, &mut env));
+        assert_eq!(env.rounds, 2, "headers, blocks, headers, build: {:?}", env.events.borrow());
+        assert_eq!(db.init_phase(c).unwrap(), Some(Phase::Done));
+        // blocks[..312] known in round 2: the best header is at 311, the 12 above 299 missing.
+        assert_eq!(db.tip(c).unwrap().unwrap().height, 299);
+        assert_eq!(db.init_missing(c).unwrap(), blocks[300..=311].iter().map(|b| b.hash()).collect::<Vec<_>>());
+        assert!(env.events.borrow().iter().any(|e| e.contains("→ build (the newest 12 blocks are left to the normal sync")), "{:?}", env.events.borrow());
+    }
+
+    #[test]
+    fn more_than_the_stretched_tail_still_fetches_them_first() {
+        // 50 new a round over a tail of 5 (at most 40 left to the normal sync): blocks first.
+        let (p, blocks) = test_chain(400);
+        let c = p.chain_no;
+        let d = tempfile::tempdir().unwrap();
+        let db = ChainDb::open(d.path().join("chain.mdbx")).unwrap();
+        db.init_start(c).unwrap();
+        let mut env = FakeEnv::new(&db, p, &blocks, &d.path().join("scratch"), None);
+        env.grow = Some((200, 50));
+        assert!(run_with(&db, p, &mut env));
+        assert!(env.rounds > 2, "{:?}", env.events.borrow());
+        assert_eq!(db.init_phase(c).unwrap(), Some(Phase::Done));
     }
 
     #[test]
