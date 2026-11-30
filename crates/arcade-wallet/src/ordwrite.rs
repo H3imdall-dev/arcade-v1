@@ -350,6 +350,7 @@ const SWEEP_PUSH: [u8; 9] = [0; 9];
 /// Spend a Doginal's lock back to `to`: a stopped inscription's last lock (`prev`, worth `value`), under its redeem
 /// script `r` (which drops `pushes` items), paying `value - fee`. The scriptSig is `pushes` nine-byte dummies, the
 /// signature and the redeem script: never an "ord" start, and no countdown, so no index reads a piece in it.
+#[allow(clippy::too_many_arguments)]
 pub fn sweep_lock(p: &ChainParams, key: &SecretKey, prev: OutPoint, value: u64, r: &[u8], pushes: usize, to: &[u8], fee_per_kb: u64, time: u32) -> Result<(Vec<u8>, u64), String> {
     let dummies: Vec<Vec<u8>> = (0..pushes).map(|_| SWEEP_PUSH.to_vec()).collect();
     let draft = sign_partial(p, key, prev, &dummies, r, vec![(value, to.to_vec())], time)?;
