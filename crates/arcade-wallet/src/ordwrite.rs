@@ -200,7 +200,19 @@ pub fn partials(ctype: &[u8], body: &[u8]) -> Result<Vec<Vec<Vec<u8>>>, String> 
     if ctype.is_empty() || ctype.len() > MAX_CTYPE {
         return Err(format!("a content type is 1 to {MAX_CTYPE} bytes"));
     }
-    let pieces: Vec<&[u8]> = body.chunks(PIECE).collect();
+    let mut pieces: Vec<&[u8]> = body.chunks(PIECE).collect();
+    // A last piece of the single byte 0x81 could only be pushed as OP_1NEGATE (Dogecoin's MINIMALDATA relay rule),
+    // which no ord index reads: the piece before it ends a byte sooner, so the last is two bytes.
+    if pieces.last() == Some(&&[0x81u8][..]) {
+        if pieces.len() == 1 {
+            return Err("a body of the single byte 0x81 can't be inscribed (only OP_1NEGATE pushes it)".into());
+        }
+        let cut = body.len() - 2;
+        let start = (pieces.len() - 2) * PIECE;
+        pieces.truncate(pieces.len() - 2);
+        pieces.push(&body[start..cut]);
+        pieces.push(&body[cut..]);
+    }
     let n = pieces.len() as u64;
     let mut items: std::collections::VecDeque<Vec<u8>> = [b"ord".to_vec(), num(n), ctype.to_vec()].into_iter().collect();
     for (i, pc) in pieces.iter().enumerate() {
@@ -368,6 +380,37 @@ mod doginal_tests {
                 assert!(g.fees[i] >= crate::tx::fee_for_size(p, raw.len() as u64, 1_000_000));
                 v = out;
             }
+        }
+    }
+
+    /// A body whose last piece would be the single byte 0x81 (only OP_1NEGATE pushes it, MINIMALDATA): the piece
+    /// before it is a byte shorter, and the ord reader gets the body back whole. Countdowns read back up to 2^24.
+    #[test]
+    fn a_last_byte_of_0x81_and_big_countdowns() {
+        let p = &arcade_chain::params::DOGECOIN_MAIN;
+        let key = SecretKey::from_slice(&[9; 32]).unwrap();
+        let (own, coins) = coins_of(p, &key, 100_000_000_000);
+        let mut body = vec![0x42u8; PIECE * 3];
+        body.push(0x81);
+        let parts = partials(b"application/octet-stream", &body).unwrap();
+        let flat: Vec<&Vec<u8>> = parts.iter().flatten().collect();
+        assert!(!flat.iter().any(|i| i.as_slice() == [0x81]), "no lone 0x81 push");
+        let g = doginal(p, &key, &coins, "application/octet-stream", &body, &own, 100_000, 1_000_000, 1_000_000, 0).unwrap();
+        let first = Tx::parse_with(&g.reveals[0], &p.format).unwrap();
+        let (_, _, mut r) = start(&first.inputs[0].script_sig, Dialect::Dogecoin).unwrap();
+        let mut got = r.body.clone();
+        for raw in g.reveals.iter().skip(1) {
+            let tx = Tx::parse_with(raw, &p.format).unwrap();
+            r = more(&tx.inputs[0].script_sig, r.left, Dialect::Dogecoin).unwrap();
+            got.extend_from_slice(&r.body);
+        }
+        assert_eq!((r.left, got), (0, body));
+        assert!(partials(b"text/plain", &[0x81]).is_err());
+        for n in [1u64 << 15, (1 << 15) - 1, 1 << 23, (1 << 24) - 1, 1 << 24] {
+            let mut s = Vec::new();
+            push_item(&mut s, &num(n));
+            let got = arcade_ledger::ord::push_datas(&s, Dialect::Dogecoin).unwrap();
+            assert_eq!(arcade_ledger::ord::push_number(&got[0]), Some(n), "{n}");
         }
     }
 
