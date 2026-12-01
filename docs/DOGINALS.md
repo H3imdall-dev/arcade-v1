@@ -38,8 +38,9 @@ Litecoin ords live in a Taproot witness, as ord-litecoin reads them (`arcade_led
 - **Size:** Litecoin relays a transaction of at most 400,000 weight units. The whole body is witness data, so one
   reveal takes about 397,000 bytes (397,146 with a short content type). More is refused with the most it takes;
   `ord.inscribe_estimate` gives it as `max_bytes`.
-- **Fees:** by the reveal's vsize at the chain's rate (`coinsend::fee_policy`), never under 1 litoshi a vbyte. The
-  commit pays for its own size.
+- **Fees:** by the reveal's vsize, never under 1 litoshi a vbyte. Borrowed, at the lenders' estimate (`estimatesmartfee`,
+  as a send pays and as chikun.market takes the network's recommended rate); installed, at the chain's rate
+  (`coinsend::fee_policy`). The commit pays for its own size.
 - **Postage:** 3,000 litoshis, chikun.market's `INSCRIPTION_POSTAGE`. Fee and postage follow chikun.market and
   ord-litecoin.
 - **Metadata and metaprotocol:** `ord.inscribe` takes `metadata` (any JSON, written as CBOR, ord tag 5) and

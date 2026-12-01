@@ -120,6 +120,16 @@ fn rates(p: &ChainParams) -> (u64, u64) {
     (if taproot(p) { rate.max(arcade_wallet::ordtap::MIN_PER_KB) } else { rate }, fp.dust)
 }
 
+/// [`rates`], except that Litecoin borrowed here pays what its lenders estimate (as a send does, and as chikun.market
+/// takes the network's recommended rate), never under 1 litoshi a vbyte.
+fn rates_at(node: &Node, p: &ChainParams) -> (u64, u64) {
+    let (rate, dust) = rates(p);
+    if taproot(p) && crate::borrow::is_borrowed(p.key) {
+        return (crate::borrow::fee_rate(node, p).max(arcade_wallet::ordtap::MIN_PER_KB), dust);
+    }
+    (rate, dust)
+}
+
 /// An envelope's optional fields, Litecoin only: metadata (ord tag 5, CBOR) and a metaprotocol (tag 7).
 #[derive(Clone, Debug, Default)]
 pub struct Extra {
@@ -206,10 +216,14 @@ pub fn cbor(v: &Value) -> Vec<u8> {
 /// What inscribing `body` costs on `p`: reveals and transactions, every fee, the inscription's coin (postage) and
 /// the total; how many blocks the reveals wait for at most (25 go out at a time).
 pub fn quote(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra) -> Result<Value, String> {
+    quote_at(p, ctype, body, x, rates(p).0)
+}
+
+/// [`quote`] at fee rate `per_kb`.
+fn quote_at(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) -> Result<Value, String> {
     if body.len() > MAX_BYTES {
         return Err(format!("at most {MAX_BYTES} bytes are inscribed at once here (this is {})", body.len()));
     }
-    let (per_kb, _) = rates(p);
     if taproot(p) {
         return quote_tap(p, ctype, body, x, per_kb);
     }
@@ -272,9 +286,8 @@ fn quote_tap(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) 
 /// The quote for a request: {chain, data, encoding?, contenttype, metadata?, metaprotocol?}.
 pub fn estimate(node: &Node, chain_key: &str, ctype: &str, body: &[u8], x: &Extra) -> Result<Value, String> {
     let p = crate::chains::find(chain_key.trim()).ok_or_else(|| format!("unknown chain {chain_key}"))?;
-    let _ = node;
     writable(p)?;
-    quote(p, ctype, body, x)
+    quote_at(p, ctype, body, x, rates_at(node, p).0)
 }
 
 fn journal_key(sha: &str, chain: &str, ctype: &str, to: &str, x: &Extra) -> String {
@@ -311,7 +324,7 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         if let Some(mut j) = journal(node, &key) {
             return advance(node, &mut j, FIRST);
         }
-        let (per_kb, dust) = rates(p);
+        let (per_kb, dust) = rates_at(node, p);
         let (keys, change, coins) = wallet_coins(node, p)?;
         let now = arcade_app::now() as u32;
         // (commit, reveals, their txids, what the reveals pay, postage, format)
@@ -505,7 +518,7 @@ pub fn cancel(node: &Node, id: &str) -> Result<Value, String> {
         let mut v = json!({"id": j["id"], "chain": p.key, "sent": sent, "total": raws.len()});
         if sent > 0 && sent < raws.len() {
             let (sk, pk) = crate::swaps::wallet_key(node, p)?;
-            let (per_kb, _) = rates(p);
+            let (per_kb, _) = rates_at(node, p);
             let (raw, fee) = if j["format"] == "ord" {
                 // Litecoin: the commit is out, the reveal isn't; the commit's coin back by the key path.
                 arcade_wallet::ordtap::sweep(p, &sk, &raws[sent - 1], &raws[sent], &crate::swaps::p2pkh_of(&pk), per_kb)?
