@@ -446,6 +446,12 @@ each 500 or 1,000 blocks of the tx index, coin set and rules replay) call
 so an install never stops for good. Chain status shows `drive_pace` while it yields; the event
 log says when it starts and stops. `ARCADE_DRIVE_PACE=0` turns it off.
 
+Background reads that can wait go the other way: the rich list (crate::richlist, every address
+coin of a chain read at random) is not made for a chain while any chain on its drive installs or
+builds an index in bulk (`drivepace::bulk_on_drive`). On node 2 (2026-12-01) it started when
+Dogecoin's address build ended and, with the chain's index walks, held the ord pass on the same
+disk at 0.3 blocks/s. The list already kept stays shown.
+
 Those rules act only once a chain has already fallen behind, and on a badly starved disk that
 can take a long time to show. So the pacer also watches the disk itself (Linux only):
 

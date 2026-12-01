@@ -121,6 +121,11 @@ fn next(node: &Node) -> Option<&'static ChainParams> {
             if crate::chains::is_paused(node, p) && !s.wanted.contains(p.key) && (made.is_some() || s.lists.contains_key(p.key) || stored(node, p)) {
                 return None;
             }
+            // A chain on this one's drive installing or building an index in bulk goes first: the list
+            // reads every address coin at random (crate::drivepace::bulk_on_drive).
+            if crate::drivepace::bulk_on_drive(node, p.chain_no).is_some() {
+                return None;
+            }
             (made.is_none_or(|t| t.elapsed() >= refresh_of(p))).then_some((made, p))
         })
         .collect();

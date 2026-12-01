@@ -130,6 +130,24 @@ fn dev_of(_: &std::path::Path) -> Option<u64> {
     None
 }
 
+/// A chain on the same drive as chain `c` (itself included) that is installing or building an
+/// index in bulk: its key. Background reads that can wait (the rich list, which reads every
+/// address coin) wait for it: on a spinning disk two jobs reading at random share its seeks, and
+/// each runs slower than both one after the other (node 2, 2026-12-01: the rich list started
+/// when Dogecoin's address build ended and held the ord pass at 0.3 blocks/s). None with
+/// ARCADE_DRIVE_PACE=0.
+pub fn bulk_on_drive(node: &Node, c: u16) -> Option<&'static str> {
+    if !on() {
+        return None;
+    }
+    let dev = dev_of(&node.chain.own_dir(c))?;
+    let runs: Vec<_> = node.extra.lock().unwrap().values().cloned().collect();
+    runs.iter().map(|r| r.params).find(|q| {
+        let n = q.chain_no;
+        (node.chain.init_active(n) || crate::initsync::running(n) || crate::ixinitsvc::building(n) || crate::addrsvc::building(n)) && dev_of(&node.chain.own_dir(n)) == Some(dev)
+    }).map(|q| q.key)
+}
+
 /// How far a chain following its tip is behind: its best header less its tip. A peer's claimed
 /// height is not used: a peer can claim any height.
 pub fn lag_of(tip: u32, best_header: u32) -> u32 {
