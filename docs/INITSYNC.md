@@ -429,6 +429,26 @@ that build). Now: the body numbers are read in id order, the height rows written
 order, then the marks in id order (the index row alone). Same rows as before; a header marked
 main always has its height row already. Not timed on a real chain yet.
 
+## Block passes read ahead
+
+libmdbx turns the kernel's readahead off for the whole file (`MADV_RANDOM`) once chain.mdbx is
+bigger than the free memory: right for lookups, wrong for a pass over every stored block. Each
+page then comes in alone, 4 KiB per wait, and on a hard drive that wait is the platter: the
+Dogecoin build pass read 177 GB in 11.1 h (4.4 MB/s at 96% busy), and the rules check with the
+joined coins and the address/index extract were as slow. Now, while a pass over the stored
+blocks runs (the build's one pass, the rules check with the joined coins, the address build's
+and the index build's extract: `initpass`, `ixinit::read_blocks`), the parts of the map libmdbx
+set to random reads are set to sequential reads (`MADV_SEQUENTIAL`: the kernel reads ahead of
+each fault in large reads), and set back when the last pass on that file ends
+(`arcade_store::Streaming`). A file libmdbx reads ahead anyway is left alone. Only the kernel's
+hint changes; the rows are the same (tested both ways). Linux only. On unless
+`ARCADE_STREAM_READS=0`.
+
+Timed (2026-11-30, the mini's NVMe, a 448 MB test chain set to random reads as libmdbx sets a
+big file, cold page cache, 3 runs each, medians): the extract's read 0.76 s → 0.14 s, the build
+pass 0.84 s → 0.20 s. Not timed on a hard drive or a real chain yet; while a pass runs, other
+reads of the same file (lookups) also read ahead.
+
 ## Progress bars
 
 `chains.status` gives a row per step (`stages`) and one figure for the whole (`overall`). The
@@ -477,6 +497,8 @@ at 25 % for eleven hours and whose overall figure read 48 % with most of the wor
 - `crates/arcade-chaindb/src/rules.rs`: `replay` (spent coins read as one transaction each).
 - `crates/arcade-chaindb/src/initpass.rs`: the one pass; `crates/arcade-chaindb/src/initjoin.rs`:
   the sorted join past the coin set's budget (`ARCADE_INIT_JOIN=0`: the older lookups).
+- `crates/arcade-store/src/stream.rs`: block passes read ahead (`ARCADE_STREAM_READS=0`: off);
+  test `block_passes_read_ahead_and_give_the_same_rows`, timing `stream_reads_timing` (ignored).
 - `crates/arcaded/src/initsync.rs`: the phases in the chain thread (`with_early_blocks`: blocks
   stored during a headers round), status rows.
 - `crates/arcaded/src/psync.rs`: `run_store` (store-only, any order).

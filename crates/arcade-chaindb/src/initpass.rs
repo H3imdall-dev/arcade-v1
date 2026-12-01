@@ -216,6 +216,8 @@ impl ChainDb {
         let to = plan.to;
         std::fs::create_dir_all(tmp).map_err(|e| err(e.to_string()))?;
         let from = plan.from.max(1);
+        // Read ahead while the pass runs (arcade_store::Streaming).
+        let _streaming = self.streaming(c);
         let runs = Runs::new(tmp, &format!("txs-{c}"));
         let ready = Mutex::new(Ready { next: from, ..Default::default() });
         let cv = Condvar::new();

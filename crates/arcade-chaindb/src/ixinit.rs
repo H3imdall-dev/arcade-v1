@@ -160,6 +160,8 @@ pub(crate) fn read_blocks<S: Send>(
     if from > upto {
         return Ok(true);
     }
+    // Read ahead while the pass runs (arcade_store::Streaming).
+    let _streaming = db.streaming(c);
     let next = AtomicU32::new(from);
     let read = AtomicU64::new(0);
     let failed: Mutex<Option<StoreError>> = Mutex::new(None);

@@ -1696,4 +1696,170 @@ fn one_chain_busy_doesnt_stop_another() {
     assert!(!db.coins_settled(pa.chain_no), "busy counts as not settled, without waiting");
 }
 
+/// Every row the init build's one pass gives for a stored chain: its tx index rows and coin set.
+type PassRows = (Vec<(Vec<u8>, Vec<u8>)>, Vec<(Vec<u8>, Vec<u8>)>);
+fn pass_rows(db: &ChainDb, p: &ChainParams, tmp: &std::path::Path, note: &mut dyn FnMut(String)) -> PassRows {
+    let to = db.tip(p.chain_no).unwrap().unwrap().height;
+    let plan = crate::initpass::Plan { from: 1, to, txs_from: Some(1), rules_from: None, coins: true, budget: usize::MAX, threads: 2, all_scripts: false, join: None, feed: None };
+    let r = db.init_pass(p, &plan, tmp, &std::sync::atomic::AtomicBool::new(false), note).unwrap();
+    let mut txs = Vec::new();
+    let mut s = r.txs.unwrap();
+    while let Some(kv) = s.next_kv().unwrap() {
+        txs.push(kv);
+    }
+    let crate::initpass::Coins::Mem(coins) = r.coins else { panic!("the coin set in memory") };
+    (txs, coins)
+}
+
+/// Passes over the stored blocks read ahead on a file libmdbx reads at random (one bigger than
+/// memory), set it back after, and give the same rows either way (arcade_store::Streaming).
+#[test]
+fn block_passes_read_ahead_and_give_the_same_rows() {
+    let live = fixture();
+    let blocks = join_chain(&live.g);
+    live.db.connect_blocks(live.p, &blocks).unwrap();
+    let want = address_tables(&live.db);
+    let c = live.p.chain_no;
+    let linux = cfg!(target_os = "linux");
+    let mut first: Option<PassRows> = None;
+    for stream in [false, true] {
+        let f = fixture();
+        f.db.set_addresses_off(c).unwrap();
+        f.db.connect_blocks(f.p, &blocks).unwrap();
+        f.db.set_addresses_on(c).unwrap();
+        let s = f.db.store(c);
+        s.read_at_random_as_if_big();
+        assert_eq!(s.reads_at_random(), linux, "as on a big file");
+        f.db.set_stream_reads(stream);
+        let mut during = None;
+        let rows = pass_rows(&f.db, f.p, &f._dir.path().join("pass"), &mut |_| {
+            during.get_or_insert(s.reads_at_random());
+        });
+        assert_eq!(during, Some(linux && !stream), "stream {stream}: random reads during the pass only when off");
+        assert_eq!(s.reads_at_random(), linux, "stream {stream}: random reads again after the pass");
+        assert!(!rows.0.is_empty() && !rows.1.is_empty());
+        match &first {
+            None => first = Some(rows),
+            Some(r) => assert_eq!(&rows, r, "the pass's rows with and without reading ahead"),
+        }
+        build(&f);
+        assert_eq!(address_tables(&f.db), want, "stream {stream}: the address build's tables");
+        assert_eq!(s.reads_at_random(), linux, "stream {stream}: random reads again after the build");
+        // Passes at once: the last to end sets it back.
+        let (a, b) = (s.streaming(), s.streaming());
+        drop(a);
+        assert!(!s.reads_at_random(), "one pass still running");
+        drop(b);
+        assert_eq!(s.reads_at_random(), linux);
+    }
+}
+
+/// A chain of `n` blocks of `per` transactions of about 3 KB each (for timing reads).
+fn big_chain(g: &Block, n: u32, per: u32) -> Vec<Block> {
+    let mut prev = g.hash();
+    let mut out = Vec::new();
+    for h in 1..=n {
+        let cb = tx(&[], &[(1_000_000, p2pkh((h % 5) as u8))], h);
+        let mut src = (cb.txid, 1_000_000u64);
+        let mut txs = vec![cb];
+        for k in 0..per {
+            let mut pad = vec![0x6a, 0x4d, 0xb8, 0x0b];
+            pad.extend(std::iter::repeat_n((k as u8) ^ (h as u8), 3000));
+            let t = tx(&[(src.0, 0)], &[(src.1 - 1, p2pkh((k % 5) as u8)), (0, pad)], 0);
+            src = (t.txid, src.1 - 1);
+            txs.push(t);
+        }
+        let b = block(prev, txs, 100 + h);
+        prev = b.hash();
+        out.push(b);
+    }
+    out
+}
+
+/// Timing of the block passes (the init build's pass, the extracts' read) on a file read at random (as libmdbx reads one bigger than
+/// memory), with and without reading ahead, each from a cold page cache. Run by hand:
+/// `cargo test -p arcade-chaindb --release stream_reads_timing -- --ignored --nocapture`
+/// (ARCADE_BENCH_BLOCKS, under 1000 as the test blocks are version 1, and ARCADE_BENCH_TXS
+/// for the chain's size).
+#[test]
+#[ignore]
+fn stream_reads_timing() {
+    let n: u32 = std::env::var("ARCADE_BENCH_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(990);
+    let per: u32 = std::env::var("ARCADE_BENCH_TXS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let dir = tempfile::tempdir_in(std::env::var("ARCADE_BENCH_DIR").unwrap_or_else(|_| ".".into())).unwrap();
+    let path = dir.path().join("chain.mdbx");
+    let g = block(Hash256::ZERO, vec![tx(&[], &[(50, p2pkh(0))], 0)], 1);
+    let p = params_for(&g);
+    let c = p.chain_no;
+    {
+        let db = ChainDb::open(&path).unwrap();
+        db.connect_blocks(p, &[g.clone()]).unwrap();
+        db.set_addresses_off(c).unwrap();
+        for part in big_chain(&g, n, per).chunks(100) {
+            db.connect_blocks(p, part).unwrap();
+        }
+        db.set_addresses_on(c).unwrap();
+    }
+    // The chain's own file and the shared one.
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut dirs = vec![dir.path().to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x == "mdbx") {
+                files.push(p);
+            }
+        }
+    }
+    let size: u64 = files.iter().map(|f| std::fs::metadata(f).unwrap().len()).sum();
+    eprintln!("bench chain: {n} blocks x {per} txs, {} files {} MB", files.len(), size >> 20);
+    let cold = || {
+        use std::os::unix::io::AsRawFd;
+        for path in &files {
+            let f = std::fs::File::open(path).unwrap();
+            f.sync_all().unwrap();
+            let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            assert_eq!(rc, 0);
+        }
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut times: std::collections::BTreeMap<(&str, bool), Vec<f64>> = Default::default();
+    for rep in 0..3 {
+        let order = if rep % 2 == 0 { [false, true] } else { [true, false] };
+        for stream in order {
+            for what in ["init pass", "extract read"] {
+                cold();
+                let db = ChainDb::open(&path).unwrap();
+                db.store(c).read_at_random_as_if_big();
+                db.set_stream_reads(stream);
+                let tmp = dir.path().join("tmp");
+                let t = std::time::Instant::now();
+                if what == "init pass" {
+                    pass_rows(&db, p, &tmp, &mut |_| {});
+                } else {
+                    // The extract's read (its run files are cut small in a test build).
+                    let each = |n: &mut u64, _h: u32, _b: u32, txs: &[(u32, Vec<u8>)]| -> arcade_store::Result<()> {
+                        for (_, raw) in txs {
+                            *n += Tx::parse_with(raw, &p.format).unwrap().outputs.len() as u64;
+                        }
+                        Ok(())
+                    };
+                    assert!(crate::ixinit::read_blocks(&db, p, 1, n, &stop, &|_, _| {}, || 0u64, &each, &|_| Ok(())).unwrap());
+                }
+                let s = t.elapsed().as_secs_f64();
+                let _ = std::fs::remove_dir_all(&tmp);
+                eprintln!("rep {rep} {what} stream {stream}: {s:.2} s");
+                times.entry((what, stream)).or_default().push(s);
+            }
+        }
+    }
+    for ((what, stream), v) in &times {
+        let mut v = v.clone();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("{what} stream {stream}: median {:.2} s (runs {v:?})", v[v.len() / 2]);
+    }
+}
+
 mod ix;

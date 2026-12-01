@@ -601,6 +601,9 @@ pub struct ChainDb {
     /// Address builds from the first block join inputs to coins by sorted runs (crate::ixinit)
     /// instead of a lookup per input: on unless ARCADE_ADDR_JOIN=0, or set_addr_join.
     addr_join: std::sync::atomic::AtomicBool,
+    /// Passes over the stored blocks set the file's map to read ahead while they run
+    /// (arcade_store::Streaming): on unless ARCADE_STREAM_READS=0, or set_stream_reads.
+    stream_reads: std::sync::atomic::AtomicBool,
     /// The init build reads the stored blocks once for the tx index, the rules check and the
     /// coin set (crate::initpass) instead of once each: on unless ARCADE_INIT_ONE_PASS=0, or
     /// set_init_one_pass.
@@ -757,6 +760,7 @@ impl ChainDb {
             cache_bytes: std::sync::atomic::AtomicUsize::new(cache_budget()),
             addr_progress: Default::default(),
             addr_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_ADDR_JOIN").map(|v| v != "0").unwrap_or(true)),
+            stream_reads: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_STREAM_READS").map(|v| v != "0").unwrap_or(true)),
             init_one_pass: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_ONE_PASS").map(|v| v != "0").unwrap_or(true)),
             init_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_JOIN").map(|v| v != "0").unwrap_or(true)),
             sealed: Default::default(),
@@ -792,6 +796,7 @@ impl ChainDb {
             cache_bytes: std::sync::atomic::AtomicUsize::new(0),
             addr_progress: Default::default(),
             addr_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_ADDR_JOIN").map(|v| v != "0").unwrap_or(true)),
+            stream_reads: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_STREAM_READS").map(|v| v != "0").unwrap_or(true)),
             init_one_pass: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_ONE_PASS").map(|v| v != "0").unwrap_or(true)),
             init_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_JOIN").map(|v| v != "0").unwrap_or(true)),
             sealed: Default::default(),
@@ -1166,6 +1171,21 @@ impl ChainDb {
 
     pub(crate) fn addr_join_on(&self) -> bool {
         self.addr_join.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Passes over the stored blocks read ahead (true, the default) or leave the map as libmdbx
+    /// set it (false: page by page on a file bigger than memory).
+    pub fn set_stream_reads(&self, on: bool) {
+        self.stream_reads.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// For a pass over chain `c`'s stored blocks: its file reads ahead while this is held.
+    pub(crate) fn streaming(&self, c: u16) -> Option<(arcade_store::Streaming, std::sync::Arc<arcade_store::Store>)> {
+        if !self.stream_reads.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let s = self.store(c);
+        Some((s.streaming(), s))
     }
 
     /// The init build reads the stored blocks in one shared pass (true, the default) or once per
