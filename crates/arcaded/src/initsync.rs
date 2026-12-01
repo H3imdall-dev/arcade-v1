@@ -908,20 +908,30 @@ pub fn stages(node: &Node, c: u16, best: u64, peer: u64) -> Option<Vec<Value>> {
     let pct = |i: usize, live: f64| if now > i { 100.0 } else if now == i { live } else { 0.0 };
     let detail = |i: usize, live: String, done: &str, wait: &str| if now > i { done.to_string() } else if now == i { live } else { wait.to_string() };
     let hpct = if peer > 0 { (best as f64 * 100.0 / peer as f64).min(99.0) } else { 0.0 };
-    let bpct = if total > 0 { stored as f64 * 100.0 / total as f64 } else { 0.0 };
+    // Blocks stored while the headers come in count too, of every block there will be (the
+    // headers known so far are not the total yet).
+    let bpct = if now == 0 && peer > 0 { (stored as f64 * 100.0 / peer as f64).min(99.0) } else if total > 0 { stored as f64 * 100.0 / total as f64 } else { 0.0 };
     let steps = ["main", "txs", "coins", "rules"];
-    let upct = built.iter().filter(|s| steps.contains(&s.as_str())).count() as f64 * 100.0 / steps.len() as f64;
+    // The build: how far through the step it is in (crate::progress), by what the steps cost;
+    // without a count (the older build paths), the steps done of four.
+    let chain_bytes = if now == 2 { std::fs::metadata(node.chain.own_dir(c).join("chain.mdbx")).map(|m| m.len()).unwrap_or(0) } else { 0 };
+    let (upct, step) = match arcade_chaindb::initprog::get(c).filter(|_| now == 2) {
+        Some(at) => crate::progress::build(&at, !coins_in_memory(chain_bytes, coins_budget() as u64)),
+        None => (built.iter().filter(|s| steps.contains(&s.as_str())).count() as f64 * 100.0 / steps.len() as f64, serde_json::Value::Null),
+    };
+    let state = |i: usize, moving: bool| if now > i { "done" } else if now == i || moving { "running" } else { "waiting" };
     // Each phase's timing lines (blocks/s, rows/s ...), the newest last.
     let lines = node.chain.init_timing(c);
     let timing = |w: &str| lines.iter().filter(|l| l.starts_with(w)).cloned().collect::<Vec<_>>();
     Some(vec![
         serde_json::json!({"name": "Init · headers", "detail": detail(0, format!("round {} · {}", round + 1, if note.is_empty() { "asking several sources".into() } else { note.clone() }), "agreed by at least 3 independent sources, enough work", "waiting"),
-                           "pct": pct(0, hpct), "at": best, "of": peer, "timing": timing("headers")}),
+                           "pct": pct(0, hpct), "at": best, "of": peer, "timing": timing("headers"), "state": state(0, false)}),
         serde_json::json!({"name": "Init · blocks", "detail": detail(1, format!("round {round} · stored only, any order, checked against their headers{}", timing("blocks").last().map(|l| format!(" · last {l}")).unwrap_or_default()), "every block the build needs stored",
             &if stored > 0 { format!("{stored} stored meanwhile, as the headers come in (store only; nothing is built before the headers are agreed)") } else { "waiting for the headers".into() }),
-                           "pct": pct(1, bpct), "at": stored, "of": total, "timing": timing("blocks")}),
+                           "pct": if now <= 1 { bpct } else { 100.0 }, "at": stored, "of": if now == 0 { peer.max(total) } else { total }, "timing": timing("blocks"),
+                           "state": state(1, stored > 0), "waiting_for": "Init · headers"}),
         serde_json::json!({"name": "Init · build", "detail": detail(2, format!("{} · done: {}", note, if built.is_empty() { "nothing yet".into() } else { built.join(", ") }), "tx index, coin set and rules done; the normal sync carries on", "waiting for the blocks"),
-                           "pct": pct(2, upct), "at": null, "timing": timing("build")}),
+                           "pct": pct(2, upct), "at": null, "timing": timing("build"), "step": step, "state": state(2, false), "waiting_for": "Init · blocks"}),
     ])
 }
 

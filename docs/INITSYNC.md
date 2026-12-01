@@ -419,6 +419,45 @@ Then the address index builds in the background as after any catch-up.
 The HDD estimates are not measured. On a disk shared with a chain at its tip, the drive pacer
 (below) still makes the build wait whenever that chain falls behind.
 
+## Progress bars
+
+`chains.status` gives a row per step (`stages`) and one figure for the whole (`overall`). The
+rows are built in `chains::status`; `crates/arcaded/src/progress.rs` finishes them. Every field
+that was there stays; these were added (2026-11-30, after a Dogecoin install whose build bar sat
+at 25 % for eleven hours and whose overall figure read 48 % with most of the work done):
+
+- `state`: `waiting`, `running` or `done`, and `waiting_for` (a row's name) on a waiting row. A
+  waiting row is at 0 %: the ord index and its riders wait for `Index init · ord`, that for
+  `Index init · extract`, an address step for the step before it, an index that starts above
+  the tip for the blocks (`Init · build` during an init install).
+- `Init · build` moves inside each of its steps (`arcade_chaindb::initprog`: put the blocks in
+  order, read every block, write the transaction index, match spends to coins, check the rules,
+  write the coin set). `step` says which (`n` of `steps`, `name`, `at`/`of` in `unit`). The bar
+  weighs the steps by what they cost: with the coin set in sorted runs, the hours of the
+  Dogecoin install (1.30, 11.13, 0.29, 0.53, 6.06, 0.10; the last two scaled by the share of the
+  blocks left when the coin set passed its memory budget); with the coin set in memory, the
+  minutes of a Pepecoin install on a hard drive (29, 5, 2.4, 0.85). The older build paths give
+  no count: there the bar is the steps done of four, as before.
+- `Init · blocks` counts the blocks stored while the headers come in, of the chain's height.
+- An index that starts part way up the chain (messages, the ledger, profiles) has `from`, `done`
+  and `total`: its bar is `done` of `total` blocks since `from` (`at`/`of` stay heights).
+- An address step not begun has no `at`/`of` (it was 0 of 0).
+- `follows` rows (the plain Headers/Blocks/Coins, the per-block indexes) count as done within 12
+  blocks of the newest: a new block a minute no longer turns the current row back to Blocks.
+- `quiet` rows repeat another row (the plain Headers/Blocks/Coins during an init install, which
+  wait for `Init · build`): windows leave them out.
+- A bar does not step back when its total grows a little (new blocks, a higher peer height): it
+  holds. A step back of a point or more (a rebuild, a reorg) is shown.
+- `eta_secs`, on a running row and on the whole: only when the pace of the last quarter hour can
+  be trusted (two minutes of samples or more, moving, its two halves within 2x of each other).
+  Samples are taken when the status is read.
+- `current`: the first running row (else the first not done).
+- `overall`: the rows in groups, the groups by what they cost in hours: the init 27 (headers 7,
+  blocks 0.6, build 19.4), the catch-up after it 1.5 (27 on a plain sync, where it is the
+  work), the address build 8, the ord build 8, any other index 0.3. An init that is done keeps
+  counting as done work. The init and catch-up figures were measured on the Dogecoin install;
+  the address and ord builds had not finished when this was written, so 8 and 8 are estimates.
+
 ## Code
 
 - `crates/arcade-chaindb/src/initsync.rs`: phases, headers round and agreement, `init_store`,

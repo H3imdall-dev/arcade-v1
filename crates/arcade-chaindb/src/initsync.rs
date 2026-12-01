@@ -778,6 +778,7 @@ impl ChainDb {
     pub fn init_build(&self, params: &ChainParams, tail: u32, threads: usize, budget: usize, tmp: &Path, stop: &AtomicBool, note: Note) -> Result<Built> {
         let c = params.chain_no;
         self.flush_coins(c)?;
+        crate::initprog::clear(c);
         // Scratch an earlier run left is of no use: its sorts and the derivation start over.
         let _ = std::fs::remove_dir_all(tmp);
         let tip = self.tip(c)?.ok_or_else(|| err("connect genesis first"))?;
@@ -822,6 +823,7 @@ impl ChainDb {
                 }
             }
             let t = std::time::Instant::now();
+            crate::initprog::set(c, "main", 0, path.len() as u64, "blocks");
             self.join_main(params, &path, tip.height)?;
             self.init_timed(c, &mut out, format!("build main: {} heights joined in {}", path.len(), took(t.elapsed())))?;
             self.mark_built(c, "main")?;
@@ -863,6 +865,8 @@ impl ChainDb {
             self.init_timed(c, &mut out, format!("build pass: {to} blocks read once in {} · {} blocks/s", took(p.took), per_s(to as u64, p.took)))?;
             if let Some(sorted) = p.txs {
                 let t = std::time::Instant::now();
+                // (Rows: one per transaction; the total is not counted before they are written.)
+                crate::initprog::set(c, "txs", 0, 0, "rows");
                 out.txs = self.write_txs_rows(c, sorted, note)?;
                 let line = format!("build txs: {} tx index rows written in {} · {} rows/s", out.txs, took(t.elapsed()), per_s(out.txs, t.elapsed()));
                 self.init_timed(c, &mut out, line)?;
@@ -1070,6 +1074,11 @@ impl ChainDb {
         // 4. The coin set is written, now that the rules passed.
         if let Some(d) = derived {
             let t = std::time::Instant::now();
+            let n = match &d {
+                Derived::Mem(rows) => rows.len() as u64,
+                Derived::Disk(_, n) => *n,
+            };
+            crate::initprog::set(c, "coins", 0, n, "coins");
             let (n, on_disk) = self.init_coins_apply(params, d, &tmp.join("coins"), stop, note)?;
             self.init_timed(c, &mut out, format!("build coins written: {n} coins in {} · {} coins/s", took(t.elapsed()), per_s(n, t.elapsed())))?;
             out.coins = n;
@@ -1101,6 +1110,7 @@ impl ChainDb {
             Ok(())
         })?;
         let _ = std::fs::remove_dir_all(tmp);
+        crate::initprog::clear(c);
         Ok(out)
     }
 

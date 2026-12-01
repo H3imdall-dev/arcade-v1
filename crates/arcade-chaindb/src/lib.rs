@@ -14,6 +14,7 @@ pub mod ixdirect;
 pub mod ixfile;
 pub mod ixord;
 pub mod initpass;
+pub mod initprog;
 pub mod initjoin;
 pub mod ixbulk;
 pub mod ixinit;

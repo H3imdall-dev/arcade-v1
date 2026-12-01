@@ -220,10 +220,13 @@ fn row_in(name: &str, state: u8, at: u64, of: u64, running: &str, waiting: &str,
         _ => waiting.to_string(),
     };
     // A total of a block or two, not done: no at/of at all ("within two of the total" reads as done).
-    if state != 2 && of <= 2 {
-        return json!({"name": name, "detail": detail, "pct": pct, "overall_pct": pct, "at": null, "of": null, "unit": unit});
+    let state = ["waiting", "running", "done"][state.min(2) as usize];
+    // What a waiting phase waits for, where its name tells (the ord pass: the extract).
+    let waiting_for = if state == "waiting" && name == "Index init · ord" { json!("Index init · extract") } else { Value::Null };
+    if state != "done" && of <= 2 {
+        return json!({"name": name, "detail": detail, "pct": pct, "overall_pct": pct, "at": null, "of": null, "unit": unit, "state": state, "waiting_for": waiting_for});
     }
-    json!({"name": name, "detail": detail, "pct": pct, "overall_pct": pct, "at": at, "of": of, "unit": unit})
+    json!({"name": name, "detail": detail, "pct": pct, "overall_pct": pct, "at": at, "of": of, "unit": unit, "state": state, "waiting_for": waiting_for})
 }
 
 /// The status rows of index files being written during a build (arcade_chaindb::ixdirect): one

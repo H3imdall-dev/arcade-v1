@@ -1371,9 +1371,9 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
     let mut stages = vec![
         json!({"name": "Source", "detail": if src.is_empty() { "this arcade's own chain".to_string() } else { src.clone() },
                "pct": if src.starts_with("asking") { 0.0 } else { 100.0 }, "info": true}),
-        json!({"name": "Headers", "detail": "checked by proof of work", "pct": pct(best, peer), "at": best, "of": peer}),
-        json!({"name": "Blocks", "detail": "stored once, from the mesh or P2P", "pct": pct(tip, peer.max(1)), "at": tip, "of": peer}),
-        json!({"name": "Coins", "detail": "every unspent coin", "pct": pct(tip, peer.max(1)), "at": tip, "of": peer}),
+        json!({"name": "Headers", "detail": "checked by proof of work", "pct": pct(best, peer), "at": best, "of": peer, "follows": true}),
+        json!({"name": "Blocks", "detail": "stored once, from the mesh or P2P", "pct": pct(tip, peer.max(1)), "at": tip, "of": peer, "follows": true}),
+        json!({"name": "Coins", "detail": "every unspent coin", "pct": pct(tip, peer.max(1)), "at": tip, "of": peer, "follows": true}),
     ];
     // An init install (crate::initsync): a row per phase, after Source, while it runs.
     let init = node.chain.init_phase(c).ok().flatten();
@@ -1383,8 +1383,15 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
                 stages.insert(1 + i, r);
             }
         }
-        for st in stages.iter_mut().filter(|s| s["name"] == "Blocks" || s["name"] == "Coins") {
-            st["detail"] = json!("after the init build (blocks are stored first, then built in bulk)");
+        // The plain rows wait for the init (its own rows show the headers and blocks coming in):
+        // kept for what reads them, marked `quiet` so a window shows each step once.
+        for st in stages.iter_mut().filter(|s| s["follows"] == true) {
+            if st["name"] != "Headers" {
+                st["detail"] = json!("after the init build (blocks are stored first, then built in bulk)");
+            }
+            st["quiet"] = json!(true);
+            st["state"] = json!("waiting");
+            st["waiting_for"] = json!("Init · build");
         }
     }
     // A Core-data copy (crate::coreboot): its fetch and import, or the trust note.
@@ -1450,7 +1457,7 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
                 // Two steps: rows are taken from each block as it is stored (into a log), then
                 // the index is written in one sorted pass after the catch-up.
                 stages.push(json!({"name": "Addresses · collect", "detail": "taken from each block as it is stored (received coins, spends, history)",
-                                   "overall_pct": blocks_pct, "pct": blocks_pct, "at": tip, "of": peer}));
+                                   "overall_pct": blocks_pct, "pct": blocks_pct, "at": tip, "of": peer, "follows": true}));
                 // The build's six steps, each with its own bar and rate (docs/ADDRBUILD.md).
                 match node.chain.build_progress(c) {
                     Some(steps) => {
@@ -1466,21 +1473,34 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
                             };
                             // (The index's remove button on the first of the six rows only.)
                             let index = if i == 0 { json!(ix) } else { Value::Null };
-                            stages.push(json!({"name": name, "index": index, "detail": detail, "overall_pct": blocks_pct * 0.9,
-                                               "pct": pct, "at": st.done, "of": st.total, "rate": rate, "unit": unit}));
+                            // A step not begun has no count yet (never "0 of 0"): it waits for the one before.
+                            let (at, of) = if st.total == 0 && st.state != 2 { (Value::Null, Value::Null) } else { (json!(st.done), json!(st.total)) };
+                            let state = ["waiting", "running", "done"][st.state.min(2) as usize];
+                            let mut row = json!({"name": name, "index": index, "detail": detail, "overall_pct": blocks_pct * 0.9,
+                                                 "pct": pct, "at": at, "of": of, "rate": rate, "unit": unit, "state": state});
+                            if st.state == 0 {
+                                row["waiting_for"] = json!(if i == 0 { "Blocks".to_string() } else { format!("Addresses · step {i}") });
+                            }
+                            stages.push(row);
                         }
                     }
                     None => stages.push(json!({"name": "Addresses · build", "index": ix, "detail": detail, "overall_pct": blocks_pct * 0.9,
                                                "pct": p_, "at": 0, "of": peer})),
                 }
             } else {
-                stages.push(json!({"name": "Addresses", "index": ix, "detail": detail, "overall_pct": blocks_pct, "pct": p_, "at": tip, "of": peer}));
+                stages.push(json!({"name": "Addresses", "index": ix, "detail": detail, "overall_pct": blocks_pct, "pct": p_, "at": tip, "of": peer, "follows": true}));
             }
             continue;
         }
         if ix == "collections" {
             let (detail, _done, pct) = crate::collsvc::note(c);
-            stages.push(json!({"name": label(p, ix), "index": ix, "detail": detail, "pct": pct, "at": null}));
+            let mut row = json!({"name": label(p, ix), "index": ix, "detail": detail, "pct": pct, "at": null, "group": "ord"});
+            // It reads the ord index: nothing to read while that is being built.
+            if let Some(ord) = stages.iter().find(|s| s["index"] == "ord" && s["state"] == "waiting").filter(|_| pct == 0.0) {
+                row["state"] = json!("waiting");
+                row["waiting_for"] = ord["name"].clone();
+            }
+            stages.push(row);
             continue;
         }
         let name = indexer_name(ix);
@@ -1502,8 +1522,30 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
         // overall figure it counts at the pace of the blocks (it finishes with them).
         let blocks_pct = pct(tip, peer.max(1));
         let overall_pct = if tip < start { blocks_pct } else if !running { 0.0 } else { pct(at.saturating_sub(start) + 1, span) };
-        stages.push(json!({"name": label(p, ix), "index": ix, "detail": detail, "overall_pct": overall_pct,
-                           "pct": if at + 1 < start || !running { 0.0 } else { pct(at.saturating_sub(start) + 1, span) }, "at": at, "of": top}));
+        // `at`/`of` are heights; the bar is the blocks done since `from` (`done` of `total`).
+        let mut row = json!({"name": label(p, ix), "index": ix, "detail": detail, "overall_pct": overall_pct,
+                             "pct": if at + 1 < start || !running { 0.0 } else { pct(at.saturating_sub(start) + 1, span) }, "at": at, "of": top,
+                             "from": start, "done": (at + 1).saturating_sub(start), "total": span, "unit": "blocks", "follows": true});
+        let ord_family = name == crate::ixinitsvc::NAME || is_rider(ix);
+        if ord_family {
+            row["group"] = json!("ord");
+        }
+        // What it waits for, when it does: the bulk build (the Index init rows), or the blocks.
+        let bulk = stages.iter().find(|s| s["name"] == "Index init · ord" && s["pct"].as_f64().unwrap_or(0.0) < 100.0).filter(|_| ord_family);
+        let wait = if let Some(b) = bulk {
+            Some(b["name"].clone())
+        } else if put_off || tip + 1 < start {
+            Some(json!(if node.chain.init_active(c) { "Init · build" } else { "Blocks" }))
+        } else if !running {
+            Some(Value::Null)
+        } else {
+            None
+        };
+        if let Some(w) = wait {
+            row["state"] = json!("waiting");
+            row["waiting_for"] = w;
+        }
+        stages.push(row);
     }
     if mode == "shared" {
         let note = match &run { Some(r) => r.share_note.lock().unwrap().clone(), None => node.home_share_note.lock().unwrap().clone() };
@@ -1537,17 +1579,15 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
             st["detail"] = json!(if d.is_empty() { t } else { format!("{d} · {t}") });
         }
     }
-    // The step being worked on: the first one not done.
-    if let Some(cur) = stages.iter_mut().find(|s| s["pct"].as_f64().unwrap_or(0.0) < 100.0) {
-        cur["current"] = json!(true);
-    }
-    let mut overall = stages.iter().filter(|s| s["info"] != true).map(|s| s["overall_pct"].as_f64().or(s["pct"].as_f64()).unwrap_or(0.0)).sum::<f64>()
-        / stages.iter().filter(|s| s["info"] != true).count().max(1) as f64;
+    // Each row's state, the row being worked on, and the overall figure by what the steps cost
+    // (crate::progress; docs/INITSYNC.md "Progress bars").
+    let (mut overall, mut eta) = crate::progress::finish_live(&mut stages, key, node.chain.init_active(c), init == Some(arcade_chaindb::initsync::Phase::Done));
     // Headers only: done when the best header reaches the network's height.
     if mode == "light" {
         let hdr = node.chain.best_header(p.chain_no).ok().flatten().and_then(|b| node.chain.header(p.chain_no, &b).ok().flatten()).map_or(0, |r| r.height as u64);
         let top = run.as_ref().map_or(0, |r| r.peer_tip.load(Ordering::Relaxed) as u64).max(hdr);
         overall = if top == 0 { 0.0 } else { 100.0 * hdr as f64 / top as f64 };
+        eta = None;
     }
     let state = match &run {
         Some(r) => {
@@ -1565,7 +1605,7 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
     Ok(json!({"key": key, "name": p.name, "installed": true, "home": home, "mode": mode, "indexes": indexes, "init": init.map(|x| x.as_str()),
               "init_timing": if init.is_some() { json!(node.chain.init_timing(c)) } else { Value::Null },
               "drive_pace": if init.is_some() { crate::drivepace::note(c) } else { None },
-              "state": state, "overall": overall, "stages": stages, "tip": tip, "copy": copy, "borrowed": borrowed, "watch": crate::watchdog::status(key),
+              "state": state, "overall": overall, "eta_secs": eta, "stages": stages, "tip": tip, "copy": copy, "borrowed": borrowed, "watch": crate::watchdog::status(key),
               "borrow_state": if borrowed { crate::borrow::state_text(p.key) } else { None }}))
 }
 

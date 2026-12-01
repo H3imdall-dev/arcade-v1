@@ -349,6 +349,7 @@ impl ChainDb {
                         (None, None) => format!(" · {} coins", coins.len()),
                     };
                     note(format!("{what}: block {h} of {to}{held}{rules}"));
+                    crate::initprog::set(c, if plan.feed.is_some() { "rules" } else { "pass" }, u64::from(h + 1 - from), u64::from(to + 1 - from), "blocks");
                     last = Instant::now();
                 }
                 if let Some(e) = emit.as_mut() {
@@ -464,6 +465,7 @@ impl ChainDb {
                     if let (Some(dir), true) = (&plan.join, plan.coins) {
                         note(format!("the coin set is over its memory budget (ARCADE_INIT_COINS_MB) at block {h}: it goes on in sorted runs"));
                         emit = Some(spill(dir, c, h, std::mem::take(&mut live), std::mem::take(&mut coins))?);
+                        crate::initprog::spill(c, u64::from(to - h), u64::from(to + 1 - from));
                         continue;
                     }
                     live = HashMap::new();

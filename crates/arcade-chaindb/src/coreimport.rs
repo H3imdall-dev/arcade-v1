@@ -342,6 +342,7 @@ impl ChainDb {
             })?;
             n += batch.len() as u64;
             note(format!("transaction index: {n} rows written"));
+            crate::initprog::at(c, "txs", n);
         }
         Ok(n)
     }
@@ -618,6 +619,7 @@ impl ChainDb {
                 }
                 Ok(())
             })?;
+            crate::initprog::set(c, "main", ((i + 1) * 50_000).min(path.len()) as u64, path.len() as u64, "blocks");
         }
         Ok(())
     }
@@ -713,6 +715,7 @@ impl ChainDb {
                 })?;
             }
             note(format!("coin set: {} same, {} added, {} removed, {} changed", d.same, d.added, d.removed, d.changed));
+            crate::initprog::at(c, "coins", d.same + d.added + d.changed);
             if let Some(l) = last {
                 after = Some(l);
             }

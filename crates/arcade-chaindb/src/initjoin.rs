@@ -148,6 +148,7 @@ impl Emit {
                 crate::cpushare::pace();
                 crate::pace::wait(c);
                 note(format!("joining the spends to their coins in sorted runs: {rows} of {total} rows"));
+                crate::initprog::set(c, "join", rows, total, "rows");
             }
             if k.len() != 45 {
                 return Err(err("a join run row has the wrong size"));
