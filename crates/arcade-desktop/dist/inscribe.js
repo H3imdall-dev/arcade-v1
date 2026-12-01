@@ -26,9 +26,14 @@ const INSC = (() => {
   const unit = (k) => (typeof TICKERS !== "undefined" && TICKERS[k]) || k.toUpperCase();
   const coins = (v, k) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${unit(k)}`;
   const b64 = (bytes) => { let s = ""; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); };
-  const guess = (name) => ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", svg: "image/svg+xml",
-    txt: "text/plain;charset=utf-8", html: "text/html;charset=utf-8", htm: "text/html;charset=utf-8", json: "application/json", mp3: "audio/mpeg", wav: "audio/wav",
-    mp4: "video/mp4", webm: "video/webm", glb: "model/gltf-binary" })[(name.split(".").pop() || "").toLowerCase()] || "application/octet-stream";
+  // The content type by the file's ending, as ord names them; the browser's own word only for other endings (it
+  // varies by system: .js as application/x-javascript, .ogg as video/ogg, .md and .glb often none).
+  const TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif",
+    svg: "image/svg+xml", html: "text/html;charset=utf-8", htm: "text/html;charset=utf-8", js: "text/javascript", mjs: "text/javascript",
+    css: "text/css", json: "application/json", txt: "text/plain;charset=utf-8", md: "text/markdown;charset=utf-8",
+    mp3: "audio/mpeg", ogg: "audio/ogg", oga: "audio/ogg", wav: "audio/wav", mp4: "video/mp4", webm: "video/webm",
+    glb: "model/gltf-binary", gltf: "model/gltf+json", pdf: "application/pdf" };
+  const typeOf = (name, browser) => TYPES[(name.includes(".") ? name.split(".").pop() : "").toLowerCase()] || browser || "application/octet-stream";
   const num = (name) => { const m = name.match(/\d+/); return m ? Number(m[0]) : null; };
 
   // Number order when every name has a number (1, 2, 10), else the order they were added.
@@ -104,7 +109,7 @@ const INSC = (() => {
     for (const f of Array.from(list || [])) {
       if (f.size > MAX) { say("insc-msg", `${f.name} is ${f.size.toLocaleString()} bytes: at most ${MAX.toLocaleString()} a file.`, true); continue; }
       const bytes = new Uint8Array(await f.arrayBuffer());
-      const type = f.type || guess(f.name);
+      const type = typeOf(f.name, f.type);
       // Pictures as data: URLs (the window's CSP allows data:, not blob:).
       const pic = type.startsWith("image/") ? `data:${type};base64,${b64(bytes)}` : null;
       st.files.push({ name: f.name, type, bytes, data: b64(bytes), pic, added: performance.now() + Math.random() });

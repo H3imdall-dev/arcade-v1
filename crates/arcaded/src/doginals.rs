@@ -508,4 +508,19 @@ mod tests {
         assert!(quote(p, "image/webp", &vec![0; MAX_BYTES + 1]).is_err());
         assert_ne!(journal_key("ab", "peptest", "image/png", "nX"), journal_key("ab", "peptest", "image/png", "nY"));
     }
+
+    /// Every content type the Inscribe tab gives a file (inscribe.js TYPES) is taken as given.
+    #[test]
+    fn the_tabs_file_types_are_taken() {
+        let p = arcade_chain::params::by_key("doge").unwrap();
+        for ct in [
+            "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml", "text/html;charset=utf-8", "text/javascript", "text/css",
+            "application/json", "text/plain;charset=utf-8", "text/markdown;charset=utf-8", "audio/mpeg", "audio/ogg", "audio/wav", "video/mp4",
+            "video/webm", "model/gltf-binary", "model/gltf+json", "application/pdf", "application/octet-stream",
+        ] {
+            let q = quote(p, ct, &[1u8; 700]).unwrap_or_else(|e| panic!("{ct}: {e}"));
+            assert_eq!(q["content_type"], ct);
+            assert_eq!(q["pieces"], 3, "{ct}");
+        }
+    }
 }
