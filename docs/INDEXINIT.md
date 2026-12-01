@@ -500,6 +500,40 @@ recompute that differs resets the ord index (rows, journals, height) and it is w
 | W | merge position per table (rows are put, so writing a row twice changes nothing) | goes on from it |
 | fetch | pieces and have-bitmap | goes on; a holder silent for 15 min is let go |
 
+**Not built yet: the X row.** Today the address build's step 1 by the join
+(`ixinit::address_runs_by_join`) starts over after a restart: it deletes its scratch folder
+`join-<c>` at the start, and `Resume::bf` is only recorded once step 1 is whole (Dogecoin on a hard
+drive: 7+ h lost). Design for resuming it (2026-11-30; not built because it needs every writer
+below made consistent at one height, and a test across the ord stream's crate):
+
+1. **A height boundary.** `read_blocks` hands out spans from one counter, so threads finish
+   out of order. Every `CHECKPOINT` spans (Doge: ~250k heights, ~30-45 min of reading) the
+   readers stop taking spans, finish the one they hold, and wait at a barrier. Then every span
+   below the counter is done: the boundary `H` = counter − 1.
+2. **Each writer whole at `H`.** At the barrier each reader flushes its buffers: the `Buf`s of
+   T, M, S, H (history), xh, xt become run files, and the tap's `TapState` closes its span file
+   (`Tap::done`). Nothing in memory then holds a row of a height ≤ `H`, and nothing on disk holds
+   a row above it. The `xrows` count is read at the barrier.
+3. **One record, written last.** One write in STATE (`ixinit.x`): `H`, `upto`, the direct plan
+   (`fu`, `txs`) and the tap's `(name, from, to, slim)`, the run files per kind with their
+   counters (new files are named with a resume number so they never reuse a name), `xrows`.
+   The files are synced before the record is written; a file not in the record is scratch.
+4. **Resume.** At start, a record for the same `upto` and the same direct plan (else it is
+   deleted with its files): the `Runs` adopt the listed files, `xrows` is restored, the tap is
+   opened without clearing its folder (span files are named by first height, so the new spans
+   sit beside the old ones; its `meta` is written only at `finish`, as now), and the read goes on
+   from `H + 1`. The start-up cleanup (`addr_resume_files`) keeps the listed files, and the index
+   build's plan treats a recorded tap folder as in use (as `tapping` is today).
+5. **Test.** A chain with ord candidates (arcade-ledger's `ord_direct`/`ord_bulk` fixtures): a
+   build stopped after the first checkpoint (and once in the middle of the second span set),
+   the `ChainDb` dropped and reopened, the build run again; the address tables, the index files
+   and the ord tables equal those of an uncut build, and no scratch is left.
+
+The join's merges (T with S, then M with the result) also run inside step 1, before `Resume::bf`
+is recorded: with the record above at `H = upto`, a restart in the merges runs only the merges
+again (their inputs are the recorded run files, which `Sorted` must then keep until the merge
+ends instead of deleting them as it reads), not the read.
+
 Scratch from a build of another `S`, key or format is deleted. A failure a retry can't fix (a spend
 with no coin, a fetched unit failing a check twice from every source) stays in status with its
 reason; anything else is tried again after 10 minutes, as init.
