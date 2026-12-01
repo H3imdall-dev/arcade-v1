@@ -597,8 +597,12 @@ pub fn cancel(node: &Node, id: &str) -> Result<Value, String> {
         j["total"] = json!(sent);
         j["done"] = json!(true);
         j["stopped"] = json!(true);
+        if refused_reveal {
+            // Nothing was inscribed (the reveal never made a block): asking again writes it anew.
+            j["void"] = json!(true);
+        }
         j["waiting"] = json!(0);
-        j["error"] = Value::Null;
+        j["error"] = if refused_reveal { json!("Not inscribed: the network refused its reveal; the commit's coin is on its way back. Inscribe it again to write it anew.") } else { Value::Null };
         save(node, &j)?;
         let _ = node.app.event("wallet", &format!("inscription {} on {} stopped after {sent} transactions", j["id"].as_str().unwrap_or(""), p.name));
         v["note"] = json!(match (&v["swept"], &v["sweep_waits"]) {
