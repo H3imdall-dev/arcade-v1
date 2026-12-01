@@ -952,8 +952,21 @@ fn tx_index_runs_many_flushes_then_built() {
             Ok(())
         })
         .unwrap();
-    // Reopened, the filters come back from the rows.
+    // Opened again, the filters are read back as saved: no run row is read, and they are the
+    // filters the rows give (ARCADE_TXS_FILTERS=0 reads every row, as before).
+    let sid = f.db.store(c).id();
+    let live = crate::txruns::filters(sid, c);
+    let rows = f.db.store(c).read(|r| r.scan_prefix(TXS_RUNS, b"")).unwrap().len() as u64;
+    assert!(rows > 0 && !live.is_empty());
+    assert_eq!(f.db.store(c).read(|r| crate::txruns::load_how(r, sid, &[c], true)).unwrap(), 0, "no rows read");
+    assert_eq!(crate::txruns::filters(sid, c), live);
+    assert_eq!(f.db.store(c).read(|r| crate::txruns::load_how(r, sid, &[c], false)).unwrap(), rows, "every row read");
+    assert_eq!(crate::txruns::filters(sid, c), live);
+    // No filter is left of a run that was merged away, and none after the build.
+    let saved = |db: &ChainDb| db.store(c).read(|r| r.scan_prefix(STATE, &k_chain(c))).unwrap().into_iter().filter(|(k, _)| k[2..].starts_with(b"txs_filter:")).count();
+    assert_eq!(saved(&f.db), live.len());
     build(&f);
+    assert_eq!(saved(&f.db), 0);
     assert!(crate::txruns::of(f.db.store(c).id(), c).is_none(), "runs dropped after the build");
     assert!(f.db.store(c).read(|r| r.scan_prefix(TXS_RUNS, b"")).unwrap().is_empty());
     let mut want = coin_tables(&direct.db);

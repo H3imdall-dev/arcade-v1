@@ -10,7 +10,8 @@
 //! run on disk.
 //!
 //! The run list is STATE "txs_runs" (JSON), written in the same transaction as the rows.
-//! Filters are rebuilt from the rows when a database is opened.
+//! Each filter is saved with its run and read back when a database is opened (from the rows
+//! when it isn't there: ARCADE_TXS_FILTERS=0, or a run of an older release until its next flush).
 
 use crate::db::Rd;
 use crate::schema::*;
@@ -108,21 +109,78 @@ fn parse_list(v: &[u8]) -> Vec<(u32, u32, u64)> {
         .collect()
 }
 
-/// Load the runs of every chain from a database being opened (filters from the rows).
+/// A run's filter is saved with its rows (STATE "txs_filter:<run>:<part>", 1 MiB a part, in the
+/// flush's transaction), so opening a database reads the filters back instead of reading every
+/// row of every run to make them again. ARCADE_TXS_FILTERS=0: not saved, not read (as before).
+const FILTER_PART: usize = 1 << 20;
+
+fn filters_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("ARCADE_TXS_FILTERS").map(|v| v != "0").unwrap_or(true))
+}
+
+fn k_filter(c: u16, id: u32, part: usize) -> Vec<u8> {
+    k_state(c, &format!("txs_filter:{id}:{part:06}"))
+}
+
+fn save_filter(w: &WriteTxn, c: u16, run: &Run) -> Result<()> {
+    let bytes: Vec<u8> = run.bloom.iter().flat_map(|x| x.to_le_bytes()).collect();
+    for (i, part) in bytes.chunks(FILTER_PART).enumerate() {
+        w.put(STATE, &k_filter(c, run.id, i), part)?;
+    }
+    Ok(())
+}
+
+fn del_filter(w: &WriteTxn, c: u16, id: u32) -> Result<()> {
+    let mut i = 0;
+    while w.get(STATE, &k_filter(c, id, i))?.is_some() {
+        w.del(STATE, &k_filter(c, id, i))?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// The saved filter of a run, when it is there whole and of the run's size.
+fn read_filter<R: Rd + ?Sized>(r: &R, c: u16, run: &Run) -> Result<Option<Vec<u64>>> {
+    let want = run.bloom.len() * 8;
+    let mut bytes: Vec<u8> = Vec::with_capacity(want);
+    let mut i = 0;
+    while bytes.len() < want {
+        let Some(part) = r.get(STATE, &k_filter(c, run.id, i))? else { return Ok(None) };
+        bytes.extend_from_slice(&part);
+        i += 1;
+    }
+    Ok((bytes.len() == want).then(|| bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect()))
+}
+
+/// Load the runs of every chain from a database being opened: each filter as saved, else from
+/// the run's rows.
 pub fn load<R: Rd + ?Sized>(r: &R, store_id: usize, chains: &[u16]) -> Result<()> {
+    load_how(r, store_id, chains, filters_on()).map(|_| ())
+}
+
+/// [`load`]; returns the rows read to make filters that were not saved.
+pub(crate) fn load_how<R: Rd + ?Sized>(r: &R, store_id: usize, chains: &[u16], saved: bool) -> Result<u64> {
+    let mut read = 0u64;
     for &c in chains {
         let Some(v) = r.get(STATE, &k_state(c, STATE_RUNS))? else { continue };
         let mut runs = Runs::default();
         for (id, level, rows) in parse_list(&v) {
             let mut run = Run::new(id, level, rows);
-            for (k, _) in r.scan(TXS_RUNS, &k_run(c, id))? {
-                run.add(k[6..18].try_into().unwrap());
+            match if saved { read_filter(r, c, &run)? } else { None } {
+                Some(bloom) => run.bloom = bloom,
+                None => {
+                    for (k, _) in r.scan(TXS_RUNS, &k_run(c, id))? {
+                        run.add(k[6..18].try_into().unwrap());
+                        read += 1;
+                    }
+                }
             }
             runs.list.push(run);
         }
         set(store_id, c, Some(runs));
     }
-    Ok(())
+    Ok(read)
 }
 
 /// Candidates (b, p) for a txid prefix from the runs.
@@ -163,7 +221,16 @@ pub fn add_run(w: &WriteTxn, c: u16, rows: &[([u8; 12], [u8; 8])]) -> Result<()>
         }
     }
     let next = |runs: &Runs| runs.list.iter().map(|x| x.id).max().map(|m| m + 1).unwrap_or(1);
+    // A run whose filter is not saved yet (made before filters were saved): saved now, once.
+    if filters_on() {
+        for run in &runs.list {
+            if w.get(STATE, &k_filter(c, run.id, 0))?.is_none() {
+                save_filter(w, c, run)?;
+            }
+        }
+    }
     let id = next(&runs);
+    let mut fresh = vec![id];
     let mut run = Run::new(id, 0, rows.len() as u64);
     let pre = k_run(c, id);
     for (t12, bp) in rows {
@@ -185,6 +252,15 @@ pub fn add_run(w: &WriteTxn, c: u16, rows: &[([u8; 12], [u8; 8])]) -> Result<()>
         let merged = merge(w, c, &olds, id, level + 1, total)?;
         runs.list.retain(|x| !olds.contains(&x.id));
         runs.list.push(merged);
+        for o in &olds {
+            del_filter(w, c, *o)?;
+        }
+        fresh.push(id);
+    }
+    if filters_on() {
+        for run in runs.list.iter().filter(|x| fresh.contains(&x.id)) {
+            save_filter(w, c, run)?;
+        }
     }
     w.put(STATE, &k_state(c, STATE_RUNS), &list_json(&runs))?;
     set(sid, c, Some(runs));
@@ -262,7 +338,18 @@ pub fn drop_all(w: &WriteTxn, c: u16) -> Result<()> {
             w.del(TXS_RUNS, &k)?;
         }
     }
+    if let Some(v) = w.get(STATE, &k_state(c, STATE_RUNS))? {
+        for (id, ..) in parse_list(&v) {
+            del_filter(w, c, id)?;
+        }
+    }
     w.del(STATE, &k_state(c, STATE_RUNS))?;
     set(w.store_id(), c, None);
     Ok(())
+}
+
+/// The filters of a chain's runs, for comparing (tests).
+#[cfg(test)]
+pub(crate) fn filters(store_id: usize, c: u16) -> Vec<(u32, Vec<u64>)> {
+    of(store_id, c).map(|r| r.read().unwrap().list.iter().map(|x| (x.id, x.bloom.clone())).collect()).unwrap_or_default()
 }
