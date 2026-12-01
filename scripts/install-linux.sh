@@ -221,7 +221,7 @@ ExecStart=$BIN/arcaded --home $HOME_DIR --http-port $HTTP_PORT --mesh-port $MESH
 LimitNOFILE=8192
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=300
+TimeoutStopSec=360
 UMask=0077
 NoNewPrivileges=yes
 
