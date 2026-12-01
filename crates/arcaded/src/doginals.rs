@@ -324,6 +324,15 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         let sha = hex::encode(Sha256::digest(body));
         let key = journal_key(&sha, p.key, ctype, &to_text, x);
         if let Some(mut j) = journal(node, &key) {
+            // A commit that never went out (refused) whose coin is gone since: nothing of it is anywhere; void it.
+            if j["void"] != true && j["sent"].as_u64().unwrap_or(0) == 0 && !j["error"].is_null() {
+                let dead = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).and_then(|r| r.first().and_then(|c| Tx::parse_with(c, &p.format).ok())).is_some_and(|c| dead_commit(node, p, &c));
+                if dead {
+                    j["void"] = json!(true);
+                    j["stopped"] = json!(true);
+                    j["done"] = json!(true);
+                }
+            }
             if j["void"] != true {
                 return advance(node, &mut j, FIRST);
             }
@@ -401,7 +410,8 @@ fn wallet_coins(node: &Node, p: &'static ChainParams) -> Result<(Vec<arcade_wall
     // A borrowed chain's lenders can list a coin a block after it was spent: never one an inscription sent from here
     // already spends (its commit), or the new commit spends a coin that is gone and never confirms.
     let used = own_spent(node, p);
-    let coins = o.coins.into_iter().filter(|c| !used.contains(&c.outpoint)).collect();
+    let void = void_txids(node, p);
+    let coins = o.coins.into_iter().filter(|c| !used.contains(&c.outpoint) && !void.contains(&c.outpoint.txid)).collect();
     Ok((o.keys, o.change.1, crate::ordsafe::keep_free(node, p, coins)))
 }
 
@@ -416,6 +426,24 @@ fn own_spent(node: &Node, p: &ChainParams) -> std::collections::HashSet<arcade_c
         }
     }
     out
+}
+
+/// The transactions of this arcade's void inscriptions on `p`: never on the chain, so a pool that took one (a lender
+/// still installing, say) may list its outputs, which are no coins at all.
+fn void_txids(node: &Node, p: &ChainParams) -> std::collections::HashSet<arcade_chain::Hash256> {
+    journals(node)
+        .into_iter()
+        .filter(|j| j["chain"] == p.key && j["void"] == true)
+        .flat_map(|j| j["txids"].as_array().cloned().unwrap_or_default())
+        .filter_map(|t| t.as_str().and_then(|t| arcade_chain::Hash256::from_hex(t).ok()))
+        .collect()
+}
+
+/// Whether commit `tx` can never confirm: a coin it spends was spent by another transaction in a block, or is an
+/// output of a void inscription's transaction.
+fn dead_commit(node: &Node, p: &ChainParams, tx: &Tx) -> bool {
+    let void = void_txids(node, p);
+    tx.inputs.iter().any(|i| void.contains(&i.prevout.txid)) || spent_elsewhere(node, p, tx)
 }
 
 /// Whether a coin the commit `tx` spends is spent by another transaction in a block (the Explorer's lookup: a
@@ -664,7 +692,7 @@ fn heal(node: &Node, j: &mut Value) -> Result<(), String> {
         j["confirmed"] = json!(true);
     } else if mined == 0
         && now.saturating_sub(j["at"].as_u64().unwrap_or(now)) >= HEAL_AFTER
-        && Tx::parse_with(&raws[0], &p.format).ok().is_some_and(|c| spent_elsewhere(node, p, &c))
+        && Tx::parse_with(&raws[0], &p.format).ok().is_some_and(|c| dead_commit(node, p, &c))
     {
         // The commit spends a coin another transaction in a block spent first (a lender listed it after it was gone):
         // none of it can confirm. Nothing of it is on the chain; asking again signs it anew.
