@@ -851,6 +851,8 @@ fn build_here(node: &Arc<Node>, run: &ChainRun) -> arcade_store::Result<Option<a
     }
     let threads = arcade_chaindb::rules::script_threads();
     set(run, "init · build: starting".into());
+    // The address build's extract (and the ord stream) from the build's own read of the blocks.
+    crate::ixinitsvc::prepare_one_pass(node, p);
     let r = node.chain.init_build(p, TAIL, threads, budget, &tmp, &run.stop, &mut |s| set(run, format!("init · {s}")));
     if r.is_err() && !run.stop.load(Ordering::Relaxed) {
         let _ = std::fs::remove_dir_all(&tmp);

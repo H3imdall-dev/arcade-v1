@@ -435,12 +435,15 @@ impl ChainDb {
             res.files.append(&mut runs);
             // With them, in one write: the index files the join wrote answer for the settled
             // heights (crate::ixdirect), whose rows are in no run file.
+            // Step 1's own checkpoint record (crate::ixinit) goes in the same write.
             self.wstore(c)?.write(|w| {
                 if let Some(d) = &direct {
                     ChainDb::addr_direct_markers(w, c, d)?;
                 }
+                w.del(STATE, &k_state(c, crate::ixinit::X_STATE))?;
                 w.put(STATE, &k_state(c, RUNS_STATE), &res.encode())
             })?;
+            self.x_done(c, tmp);
             if direct.is_some() {
                 self.wstore(c)?.sync()?;
                 self.forget_ix(c);
@@ -562,6 +565,7 @@ impl ChainDb {
             .filter(|(k, _)| k.len() > 2 && &k[2..] == RUNS_STATE.as_bytes())
             .filter_map(|(_, v)| Resume::decode(&v))
             .flat_map(|r| r.files.into_iter().map(|(_, p)| p))
+            .chain(self.x_files())
             .collect()
     }
 
@@ -586,6 +590,8 @@ impl ChainDb {
                 None => Ok(false),
             };
         }
+        // Step 1's rows extracted for the join (crate::ixinit) are of no use to this path.
+        self.x_drop(c, tmp)?;
         struct Acc {
             bufs: [Vec<Vec<u8>>; 4],
             bytes: usize,

@@ -414,7 +414,10 @@ Rough estimates, not measured on mainnet yet:
 | **total to the tip** | **~8–14 h** | not measured (the older way was estimated at ~4–7 days) |
 | today (per-block connect + indexes) | days (the first Bitcoin sync) | weeks |
 
-Then the address index builds in the background as after any catch-up.
+Then the address index builds in the background as after any catch-up. When it will match
+inputs by the sorted join, the build's one pass has already written its extract (and the ord
+stream) from its own read, so the address build reads no block (INDEXINIT.md §5, "One pass";
+`ARCADE_IX_ONE_PASS=0` turns that off).
 
 The HDD estimates are not measured. On a disk shared with a chain at its tip, the drive pacer
 (below) still makes the build wait whenever that chain falls behind.

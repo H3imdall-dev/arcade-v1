@@ -787,8 +787,8 @@ fn address_join_build_matches_lookup_build() {
     }
 }
 
-/// Stopped in any part of the join, the build leaves nothing behind and the next start builds
-/// the same tables.
+/// Stopped in any part of the join, the build leaves nothing behind but what its last checkpoint
+/// recorded (with the checkpoints off, nothing), and the next start builds the same tables.
 #[test]
 fn address_join_stopped_then_run_again() {
     let live = fixture();
@@ -796,28 +796,44 @@ fn address_join_stopped_then_run_again() {
     live.db.connect_blocks(live.p, &blocks).unwrap();
     let want = address_tables(&live.db);
     let c = live.p.chain_no;
-    for stop_in in ["reading the stored blocks", "finding each spent coin", "matching spends"] {
-        let f = fixture();
-        f.db.set_addresses_off(c).unwrap();
-        f.db.connect_blocks(f.p, &blocks).unwrap();
-        f.db.set_addresses_on(c).unwrap();
-        let tmp = f._dir.path().join("tmp");
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let mut seen = false;
-        let r = f.db.build_addresses(f.p, &tmp, &stop, &mut |s| {
-            if s.contains(stop_in) {
-                seen = true;
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for resume in [false, true] {
+        for stop_in in ["reading the stored blocks", "finding each spent coin", "matching spends"] {
+            let f = fixture();
+            f.db.set_ix_resume(Some(resume));
+            f.db.set_addresses_off(c).unwrap();
+            f.db.connect_blocks(f.p, &blocks).unwrap();
+            f.db.set_addresses_on(c).unwrap();
+            let tmp = f._dir.path().join("tmp");
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let mut seen = false;
+            let r = f.db.build_addresses(f.p, &tmp, &stop, &mut |s| {
+                if s.contains(stop_in) {
+                    seen = true;
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            assert!(seen, "{stop_in}: reached");
+            assert!(!r.unwrap(), "{stop_in}: stopped");
+            let mut left: Vec<std::path::PathBuf> = Vec::new();
+            for e in std::fs::read_dir(&tmp).map(|d| d.flatten().collect::<Vec<_>>()).unwrap_or_default() {
+                match std::fs::read_dir(e.path()) {
+                    Ok(d) => left.extend(d.flatten().map(|e| e.path())),
+                    Err(_) => left.push(e.path()),
+                }
             }
-        });
-        assert!(seen, "{stop_in}: reached");
-        assert!(!r.unwrap(), "{stop_in}: stopped");
-        let left: Vec<_> = std::fs::read_dir(&tmp).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-        assert!(left.is_empty(), "{stop_in}: nothing left behind: {left:?}");
-        assert!(f.db.addresses_pending(c).unwrap(), "{stop_in}: still to build");
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        assert!(f.db.build_addresses(f.p, &tmp, &stop, &mut |_| {}).unwrap());
-        assert_eq!(address_tables(&f.db), want, "{stop_in}: built again = live");
+            if resume {
+                let kept = f.db.addr_resume_files();
+                assert!(left.iter().all(|p| kept.contains(p)), "{stop_in}: only what the record lists is left: {left:?}");
+            } else {
+                assert!(left.is_empty(), "{stop_in}: nothing left behind: {left:?}");
+            }
+            assert!(f.db.addresses_pending(c).unwrap(), "{stop_in}: still to build");
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            assert!(f.db.build_addresses(f.p, &tmp, &stop, &mut |_| {}).unwrap());
+            assert_eq!(address_tables(&f.db), want, "{stop_in}: built again = live");
+            let left: Vec<_> = std::fs::read_dir(&tmp).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+            assert!(left.is_empty(), "{stop_in}: no scratch left after: {left:?}");
+        }
     }
 }
 
@@ -1774,6 +1790,172 @@ fn big_chain(g: &Block, n: u32, per: u32) -> Vec<Block> {
         out.push(b);
     }
     out
+}
+
+/// Timing of the init build's one pass with the address build's extract in it (then step 1 goes
+/// on with its merges only) against the pass alone and step 1's own read (ARCADE_IX_ONE_PASS=0),
+/// on a file read at random, each from a cold page cache. Run by hand:
+/// `cargo test -p arcade-chaindb --release ix_one_pass_timing -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn ix_one_pass_timing() {
+    let n: u32 = std::env::var("ARCADE_BENCH_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(990);
+    let per: u32 = std::env::var("ARCADE_BENCH_TXS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let base = std::env::var("ARCADE_BENCH_DIR").unwrap_or_else(|_| ".".into());
+    let _ = std::fs::create_dir_all(&base);
+    let dir = tempfile::tempdir_in(base).unwrap();
+    let path = dir.path().join("chain.mdbx");
+    let g = block(Hash256::ZERO, vec![tx(&[], &[(50, p2pkh(0))], 0)], 1);
+    let p = params_for(&g);
+    let c = p.chain_no;
+    {
+        let db = ChainDb::open(&path).unwrap();
+        db.connect_blocks(p, &[g.clone()]).unwrap();
+        db.set_addresses_off(c).unwrap();
+        for part in big_chain(&g, n, per).chunks(100) {
+            db.connect_blocks(p, part).unwrap();
+        }
+        db.set_addresses_on(c).unwrap();
+    }
+    crate::ixinit::TEST_SPAN.store(16, std::sync::atomic::Ordering::Relaxed);
+    crate::ixinit::TEST_RUN_BYTES.store(1 << 20, std::sync::atomic::Ordering::Relaxed);
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut dirs = vec![dir.path().to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x == "mdbx") {
+                files.push(p);
+            }
+        }
+    }
+    let cold = || {
+        use std::os::unix::io::AsRawFd;
+        for path in &files {
+            let f = std::fs::File::open(path).unwrap();
+            f.sync_all().unwrap();
+            assert_eq!(unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+        }
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut times: std::collections::BTreeMap<(bool, &str), Vec<f64>> = Default::default();
+    for rep in 0..5 {
+        for on in if rep % 2 == 0 { [false, true] } else { [true, false] } {
+            cold();
+            let db = ChainDb::open(&path).unwrap();
+            db.store(c).read_at_random_as_if_big();
+            db.set_addr_join(true);
+            db.set_ix_checkpoint(n);
+            let tmp = dir.path().join("tmp");
+            std::fs::create_dir_all(&tmp).unwrap();
+            if on {
+                db.set_ix_one_pass(c, Some(tmp.clone()));
+            }
+            let t = std::time::Instant::now();
+            let (_, recorded) = db.ix_one_pass_read(p, &dir.path().join("pass")).unwrap();
+            assert_eq!(recorded, on);
+            let pass = t.elapsed().as_secs_f64();
+            // On a real chain the file is far bigger than memory: step 1's read starts cold.
+            cold();
+            let t = std::time::Instant::now();
+            let (runs, _) = db.address_runs_by_join(p, n, &tmp, &stop, &mut |_| {}).unwrap().unwrap();
+            let step1 = t.elapsed().as_secs_f64();
+            assert!(!runs.is_empty());
+            db.x_clear(c).unwrap();
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = std::fs::remove_dir_all(dir.path().join("pass"));
+            eprintln!("rep {rep} one pass {on}: pass {pass:.2} s + step 1 {step1:.2} s = {:.2} s", pass + step1);
+            for (what, v) in [("pass", pass), ("step 1", step1), ("both", pass + step1)] {
+                times.entry((on, what)).or_default().push(v);
+            }
+        }
+    }
+    for ((on, what), v) in &times {
+        let mut v = v.clone();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("one pass {on} {what}: median {:.2} s (runs {v:?})", v[v.len() / 2]);
+    }
+}
+
+/// Timing of the address build's step 1 by the join with its checkpoints (docs/INDEXINIT.md §5)
+/// and without (ARCADE_IX_RESUME=0), on a file read at random (as libmdbx reads one bigger than
+/// memory), each from a cold page cache. Spans of 16 heights and a checkpoint every quarter of
+/// the chain: each reader has ~2 whole spans a round (a Dogecoin round ~60), so the wait at
+/// each round's end weighs far more here than on a real chain. Run by hand:
+/// `cargo test -p arcade-chaindb --release ix_resume_timing -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn ix_resume_timing() {
+    let n: u32 = std::env::var("ARCADE_BENCH_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(990);
+    let per: u32 = std::env::var("ARCADE_BENCH_TXS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let rounds: u32 = std::env::var("ARCADE_BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let base = std::env::var("ARCADE_BENCH_DIR").unwrap_or_else(|_| ".".into());
+    let _ = std::fs::create_dir_all(&base);
+    let dir = tempfile::tempdir_in(base).unwrap();
+    let path = dir.path().join("chain.mdbx");
+    let g = block(Hash256::ZERO, vec![tx(&[], &[(50, p2pkh(0))], 0)], 1);
+    let p = params_for(&g);
+    let c = p.chain_no;
+    {
+        let db = ChainDb::open(&path).unwrap();
+        db.connect_blocks(p, &[g.clone()]).unwrap();
+        db.set_addresses_off(c).unwrap();
+        for part in big_chain(&g, n, per).chunks(100) {
+            db.connect_blocks(p, part).unwrap();
+        }
+        db.set_addresses_on(c).unwrap();
+    }
+    crate::ixinit::TEST_SPAN.store(std::env::var("ARCADE_BENCH_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(16), std::sync::atomic::Ordering::Relaxed);
+    crate::ixinit::TEST_RUN_BYTES.store(std::env::var("ARCADE_BENCH_RUN_KB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024) << 10, std::sync::atomic::Ordering::Relaxed);
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut dirs = vec![dir.path().to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x == "mdbx") {
+                files.push(p);
+            }
+        }
+    }
+    let cold = || {
+        use std::os::unix::io::AsRawFd;
+        for path in &files {
+            let f = std::fs::File::open(path).unwrap();
+            f.sync_all().unwrap();
+            assert_eq!(unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+        }
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut times: std::collections::BTreeMap<bool, Vec<f64>> = Default::default();
+    for rep in 0..5 {
+        for on in if rep % 2 == 0 { [false, true] } else { [true, false] } {
+            cold();
+            let db = ChainDb::open(&path).unwrap();
+            db.store(c).read_at_random_as_if_big();
+            db.set_addr_join(true);
+            db.set_ix_resume(Some(on));
+            db.set_ix_checkpoint(n.div_ceil(rounds));
+            let tmp = dir.path().join("tmp");
+            std::fs::create_dir_all(&tmp).unwrap();
+            let t = std::time::Instant::now();
+            let (runs, _) = db.address_runs_by_join(p, n, &tmp, &stop, &mut |_| {}).unwrap().unwrap();
+            let s = t.elapsed().as_secs_f64();
+            assert!(!runs.is_empty());
+            db.x_clear(c).unwrap();
+            let _ = std::fs::remove_dir_all(&tmp);
+            eprintln!("rep {rep} checkpoints {on}: {s:.2} s");
+            times.entry(on).or_default().push(s);
+        }
+    }
+    for (on, v) in &times {
+        let mut v = v.clone();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("checkpoints {on}: median {:.2} s (runs {v:?})", v[v.len() / 2]);
+    }
 }
 
 /// Timing of the block passes (the init build's pass, the extracts' read) on a file read at random (as libmdbx reads one bigger than

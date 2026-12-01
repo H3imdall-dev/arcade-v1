@@ -449,9 +449,39 @@ pub(crate) struct Shared {
     pub(crate) direct: Mutex<Option<crate::ixconv::Options>>,
     /// The direct write's progress: (chain, "addresses" | "ord") -> rows.
     pub(crate) direct_progress: Mutex<HashMap<(u16, &'static str), PhaseProgress>>,
+    /// The address build's step 1 keeps checkpoints to go on from after a restart
+    /// (crate::ixinit, docs/INDEXINIT.md §5): 0 by ARCADE_IX_RESUME, 1 no, 2 yes.
+    pub(crate) ix_resume: std::sync::atomic::AtomicU8,
+    /// Heights between those checkpoints when set otherwise (tests; 0: the default).
+    pub(crate) ix_checkpoint: AtomicU32,
+    /// Tests: after this many checkpoint records, read this many heights more and leave as a
+    /// crash would (records << 32 | heights; 0: never).
+    pub(crate) ix_cut: AtomicU64,
+    /// The init build's one pass also writes the address build's extract (crate::ixinit::OnePass):
+    /// 0 by ARCADE_IX_ONE_PASS, 1 no, 2 yes.
+    pub(crate) one_pass_on: std::sync::atomic::AtomicU8,
+    /// Chains whose address build will take the join, with the folder of its run files (the node
+    /// sets it before an init build).
+    pub(crate) one_pass_tmp: Mutex<HashMap<u16, PathBuf>>,
 }
 
 impl Shared {
+    pub(crate) fn one_pass(&self) -> bool {
+        match self.one_pass_on.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => std::env::var("ARCADE_IX_ONE_PASS").map(|v| v != "0").unwrap_or(true),
+        }
+    }
+
+    pub(crate) fn ix_resume(&self) -> bool {
+        match self.ix_resume.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => std::env::var("ARCADE_IX_RESUME").map(|v| v != "0").unwrap_or(true),
+        }
+    }
+
     pub(crate) fn reread(&self) -> bool {
         match self.reread.load(Ordering::Relaxed) {
             1 => false,
@@ -507,6 +537,19 @@ fn span_file(dir: &Path, first: u32) -> PathBuf {
     dir.join(format!("o-{first:010}.span"))
 }
 
+/// The span files in a stream's folder, by first height.
+fn span_files(dir: &Path) -> Result<Vec<(u32, PathBuf)>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).map_err(io)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(first) = name.strip_prefix("o-").and_then(|n| n.strip_suffix(".span")).and_then(|n| n.parse::<u32>().ok()) {
+            out.push((first, e.path()));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// Writes a stream from block readers (several threads, each with its own [`TapState`]).
 pub(crate) struct Tap<'p> {
     dir: PathBuf,
@@ -543,6 +586,33 @@ impl<'p> Tap<'p> {
         std::fs::create_dir_all(dir).map_err(io)?;
         let slim = !reread && ix.bulk().is_some_and(|b| b.slim(params));
         Ok(Tap { dir: dir.to_path_buf(), name: ix.name().to_string(), ix, params, slim, from, to })
+    }
+
+    /// A stream begun before a restart (docs/INDEXINIT.md §5): its span files of heights up to
+    /// `h` are kept, any later ones (a read cut short) go.
+    fn reopen(dir: &Path, ix: Arc<dyn Indexer>, params: &'p ChainParams, from: u32, to: u32, slim: bool, h: u32) -> Result<Tap<'p>> {
+        std::fs::create_dir_all(dir).map_err(io)?;
+        for (first, p) in span_files(dir)? {
+            if first > h {
+                std::fs::remove_file(p).map_err(io)?;
+            }
+        }
+        let _ = std::fs::remove_file(dir.join("meta.tmp"));
+        Ok(Tap { dir: dir.to_path_buf(), name: ix.name().to_string(), ix, params, slim, from, to })
+    }
+
+    /// (index name, from, to, slim): what a checkpoint records of the stream.
+    pub(crate) fn rec(&self) -> (&str, u32, u32, bool) {
+        (&self.name, self.from, self.to, self.slim)
+    }
+
+    /// The span files of heights up to `h` (all closed at a checkpoint at `h`).
+    pub(crate) fn span_files_upto(&self, h: u32) -> Result<Vec<PathBuf>> {
+        Ok(span_files(&self.dir)?.into_iter().filter(|(first, _)| *first <= h).map(|(_, p)| p).collect())
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     fn flush_block(&self, st: &mut TapState) -> Result<()> {
@@ -889,6 +959,41 @@ impl ChainDb {
         self.ixbulk.reread.store(match on { None => 0, Some(false) => 1, Some(true) => 2 }, Ordering::Relaxed);
     }
 
+    /// Whether the address build's step 1 keeps checkpoints to go on from after a restart:
+    /// None = on unless `ARCADE_IX_RESUME=0`.
+    pub fn set_ix_resume(&self, on: Option<bool>) {
+        self.ixbulk.ix_resume.store(match on { None => 0, Some(false) => 1, Some(true) => 2 }, Ordering::Relaxed);
+    }
+
+    /// The init build's one pass over the blocks also writes the address build's extract (when
+    /// that build will take the join: `set_ix_one_pass`). None = on unless `ARCADE_IX_ONE_PASS=0`.
+    pub fn set_ix_one_pass_on(&self, on: Option<bool>) {
+        self.ixbulk.one_pass_on.store(match on { None => 0, Some(false) => 1, Some(true) => 2 }, Ordering::Relaxed);
+    }
+
+    /// The address build of chain `c` will take the join, with its run files in `tmp` (None: it
+    /// will not, or not known): the init build's one pass writes its extract only then.
+    pub fn set_ix_one_pass(&self, c: u16, tmp: Option<PathBuf>) {
+        let mut m = self.ixbulk.one_pass_tmp.lock().unwrap();
+        match tmp {
+            Some(t) => m.insert(c, t),
+            None => m.remove(&c),
+        };
+    }
+
+    /// Tests: heights between the step-1 checkpoints (0: the default).
+    #[doc(hidden)]
+    pub fn set_ix_checkpoint(&self, heights: u32) {
+        self.ixbulk.ix_checkpoint.store(heights, Ordering::Relaxed);
+    }
+
+    /// Tests: after `records` checkpoint records, read `heights` more and leave as a crash
+    /// would (nothing cleaned up); 0 records: never.
+    #[doc(hidden)]
+    pub fn ix_cut_after(&self, records: u32, heights: u32) {
+        self.ixbulk.ix_cut.store(((records as u64) << 32) | heights as u64, Ordering::Relaxed);
+    }
+
     /// Transactions the passes read from their blocks again.
     pub fn index_init_reread_count(&self) -> u64 {
         self.ixbulk.reread_txs.load(Ordering::Relaxed)
@@ -1005,6 +1110,81 @@ impl ChainDb {
             return Some((tap, mark));
         }
         None
+    }
+
+    /// For the init build's one pass over heights 1..=upto (docs/INDEXINIT.md §5, one pass): the
+    /// stream it should write on the way, for an index waiting for a bulk build once the tip is at
+    /// `upto` (the tip has not moved there yet: the span is reckoned from `upto`).
+    pub(crate) fn index_init_tap_at<'p>(&self, params: &'p ChainParams, upto: u32) -> Option<(Tap<'p>, Mark<'_, u16>)> {
+        let c = params.chain_no;
+        if self.ixbulk.extracting.lock().unwrap().contains(&c) || upto < UNDO_DEPTH {
+            return None;
+        }
+        let dir = self.ixbulk.dirs.lock().unwrap().get(&c).cloned()?;
+        let names: Vec<&'static str> = self.indexers.read().unwrap().iter().filter(|(ch, i)| *ch == c && i.bulk().is_some()).map(|(_, i)| i.name()).collect();
+        for name in names {
+            if self.ixbulk.is_active(c, name) || self.ixbulk.gave_up.lock().unwrap().contains(&(c, name.to_string())) {
+                continue;
+            }
+            let Some(ix) = self.bulk_indexer(c, name) else { continue };
+            let next = match self.indexed_to(c, name).ok()? {
+                Some(h) => h + 1,
+                None => ix.start_height(params),
+            };
+            let to = upto - UNDO_DEPTH;
+            if to < next || to - next + 1 < self.index_init_min() {
+                continue;
+            }
+            let mark = Mark::set(&self.ixbulk.tapping, c)?;
+            let tap = Tap::new(&dir, ix, params, next, to, self.ixbulk.reread()).ok()?;
+            self.set_progress(c, |p| {
+                p.index = name.to_string();
+                p.extract = PhaseProgress { state: 1, at: 0, of: upto as u64, unit: "blocks", note: "read together with the init build (one read for all)".into() };
+                p.pass = PhaseProgress { state: 0, at: 0, of: (to - next + 1) as u64, unit: "blocks", note: String::new() };
+            });
+            return Some((tap, mark));
+        }
+        None
+    }
+
+    /// The stream a cut-short step 1 was writing (recorded at its checkpoint `h`), opened again
+    /// to go on from `h + 1`: only while the index still waits at the same height and no other
+    /// read writes its stream. None: the stream's folder goes, the index builds its own later.
+    pub(crate) fn index_init_tap_resume<'p>(&self, params: &'p ChainParams, name: &str, from: u32, to: u32, slim: bool, h: u32, upto: u32) -> Option<(Tap<'p>, Mark<'_, u16>)> {
+        let c = params.chain_no;
+        let drop_dir = || {
+            if let Some(dir) = self.ixbulk.dirs.lock().unwrap().get(&c) {
+                if read_meta(dir).is_none() && !self.ixbulk.tapping.lock().unwrap().contains(&c) && !self.ixbulk.extracting.lock().unwrap().contains(&c) {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        };
+        if self.ixbulk.extracting.lock().unwrap().contains(&c) || self.ixbulk.is_active(c, name) {
+            return None;
+        }
+        let Ok(Ok((ix, dir, next, _))) = self.bulk_span(params, name) else {
+            drop_dir();
+            return None;
+        };
+        if next != from || read_meta(&dir).is_some() {
+            drop_dir();
+            return None;
+        }
+        let mark = Mark::set(&self.ixbulk.tapping, c)?;
+        let tap = match Tap::reopen(&dir, ix, params, from, to, slim, h) {
+            Ok(t) => t,
+            Err(_) => {
+                drop(mark);
+                drop_dir();
+                return None;
+            }
+        };
+        self.set_progress(c, |p| {
+            p.index = name.to_string();
+            p.extract = PhaseProgress { state: 1, at: h as u64, of: upto as u64, unit: "blocks", note: "read together with the address build (one read for both)".into() };
+            p.pass = PhaseProgress { state: 0, at: 0, of: (to - from + 1) as u64, unit: "blocks", note: String::new() };
+        });
+        Some((tap, mark))
     }
 
     /// The tap's read moved on (the address build's step 1), or ended.

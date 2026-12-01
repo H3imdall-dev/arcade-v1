@@ -211,6 +211,12 @@ impl ChainDb {
     /// and the coin set (see the module notes). Nothing is written to the database. A stop
     /// returns `stopped` with the rules check's progress; a block not stored here is an error.
     pub(crate) fn init_pass(&self, params: &ChainParams, plan: &Plan, tmp: &Path, stop: &AtomicBool, note: &mut dyn FnMut(String)) -> Result<Passed> {
+        self.init_pass_with(params, plan, None, tmp, stop, note)
+    }
+
+    /// As [`ChainDb::init_pass`]; with `extract` its readers also write the address build's
+    /// step 1 rows of each block they read (crate::ixinit::OnePass), from the same parse.
+    pub(crate) fn init_pass_with(&self, params: &ChainParams, plan: &Plan, extract: Option<&crate::ixinit::OnePass<'_>>, tmp: &Path, stop: &AtomicBool, note: &mut dyn FnMut(String)) -> Result<Passed> {
         let c = params.chain_no;
         let t0 = Instant::now();
         let to = plan.to;
@@ -242,6 +248,7 @@ impl ChainDb {
         };
         let read = || -> Result<()> {
             let mut buf = Buf::new(&runs);
+            let mut xst = extract.map(|x| x.state());
             loop {
                 if halt.load(Ordering::Relaxed) {
                     break;
@@ -265,6 +272,9 @@ impl ChainDb {
                 })?;
                 for (h, hash, b, raw) in got {
                     let blk = Block::parse_with(&raw, &params.format).map_err(|e| err(format!("block {h} does not parse: {e}")))?;
+                    if let (Some(x), Some(st)) = (extract, xst.as_mut()) {
+                        x.block(st, h, b, &blk.txs)?;
+                    }
                     if plan.txs_from.is_some_and(|f| h >= f) {
                         for (p, tx) in blk.txs.iter().enumerate() {
                             let mut bp = b.to_be_bytes().to_vec();
@@ -287,6 +297,9 @@ impl ChainDb {
                     drop(q);
                     cv.notify_all();
                 }
+            }
+            if let (Some(x), Some(st)) = (extract, xst.take()) {
+                x.done(st)?;
             }
             buf.flush()
         };

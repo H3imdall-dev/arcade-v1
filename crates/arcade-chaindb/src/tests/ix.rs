@@ -782,6 +782,127 @@ fn the_address_build_writes_the_files_a_conversion_would() {
     same(&answers(&cut, &blocks), &want, "after a stop in the write");
 }
 
+/// The address build's step 1 cut short (docs/INDEXINIT.md §5) right after a checkpoint, part
+/// way into the next round, and after each merge; the ChainDb dropped and opened again, the
+/// build goes on from the record, and the tables and index files equal an uncut build's, with
+/// no scratch left. With the checkpoints off (ARCADE_IX_RESUME=0) the same, and no record.
+#[test]
+fn the_join_goes_on_after_a_restart() {
+    let g = fixture().g;
+    let blocks = ix_chain(&g, 1360);
+    let c = fixture().p.chain_no;
+    let tmp = |f: &Fixture| f._dir.path().join("tmp");
+    let scratch = |f: &Fixture| std::fs::read_dir(tmp(f)).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+    let tables = |f: &Fixture| {
+        let mut t = address_tables(&f.db);
+        t.push(f.db.scan_all(TXS).unwrap());
+        t
+    };
+    let record = |f: &Fixture| f.db.store(c).read(|r| r.get(STATE, &k_state(c, crate::ixinit::X_STATE))).unwrap();
+    // Uncut, with checkpoints and without.
+    let whole = stored_then_on(&blocks, true);
+    let mut records = 0u32;
+    assert!(whole.db.build_addresses(whole.p, &tmp(&whole), &AtomicBool::new(false), &mut |s| records += s.contains("checkpoint at block") as u32).unwrap());
+    let upto = 1360u32;
+    assert_eq!(records, upto.div_ceil(70), "a checkpoint every 70 heights");
+    assert!(record(&whole).is_none() && scratch(&whole).is_empty(), "{:?}", scratch(&whole));
+    let (want, want_files) = (tables(&whole), ixf(&whole));
+    assert_eq!(want_files.len(), 6);
+    let off = stored_then_on(&blocks, true);
+    off.db.set_ix_resume(Some(false));
+    let mut seen = 0;
+    assert!(off.db.build_addresses(off.p, &tmp(&off), &AtomicBool::new(false), &mut |s| seen += s.contains("checkpoint at block") as u32).unwrap());
+    assert_eq!(seen, 0);
+    assert!(tables(&off) == want && ixf(&off) == want_files, "checkpoints off: the same");
+    assert!(record(&off).is_none() && scratch(&off).is_empty());
+    // (records before the cut, heights read past it, where the next build goes on from)
+    let reads = records;
+    for (n, more, from) in [(1u32, 0u32, 71u32), (1, 40, 71), (3, 69, 211), (reads, 0, upto), (reads + 1, 0, upto), (reads + 2, 0, upto)] {
+        let f = stored_then_on(&blocks, true);
+        f.db.ix_cut_after(n, more);
+        assert!(!f.db.build_addresses(f.p, &tmp(&f), &AtomicBool::new(false), &mut |_| {}).unwrap(), "cut after record {n}");
+        assert!(record(&f).is_some(), "cut after record {n}: recorded");
+        assert_eq!(f.db.index_files_upto(c, Kind::Hist).unwrap(), None, "nothing switched on");
+        let Fixture { _dir, db, p, g } = f;
+        drop(db);
+        let db = ChainDb::open(_dir.path().join("chain.mdbx")).unwrap();
+        db.set_addr_join(true);
+        db.set_index_files_direct(Some(opts()));
+        let f = Fixture { _dir, db, p, g };
+        // What a start keeps: every file the record lists.
+        let kept = f.db.addr_resume_files();
+        assert!(!kept.is_empty() && kept.iter().all(|p| p.exists()), "cut after record {n}");
+        let mut went_on = None;
+        assert!(f.db.build_addresses(f.p, &tmp(&f), &AtomicBool::new(false), &mut |s| {
+            if let Some(x) = s.split("going on from block ").nth(1) {
+                went_on = x.split(' ').next().and_then(|h| h.parse::<u32>().ok());
+            }
+        }).unwrap());
+        assert_eq!(went_on, Some(from), "cut after record {n}, {more} heights more");
+        assert!(tables(&f) == want, "cut after record {n}: tables");
+        assert!(ixf(&f) == want_files, "cut after record {n}: index files");
+        assert!(record(&f).is_none() && scratch(&f).is_empty(), "cut after record {n}: {:?}", scratch(&f));
+    }
+}
+
+/// The init build's one pass writes the address build's extract from its own read (docs/
+/// INDEXINIT.md §5, one pass): the address build then goes on with its merges without reading
+/// the blocks again, and the tables and index files equal a build that read them; the pass's own
+/// rows are the same with and without it. Off (ARCADE_IX_ONE_PASS=0) or not asked for by the node
+/// (`set_ix_one_pass`), nothing is extracted and the address build reads the blocks as before.
+#[test]
+fn the_init_pass_extracts_for_the_address_build() {
+    let g = fixture().g;
+    let blocks = ix_chain(&g, 1360);
+    let c = fixture().p.chain_no;
+    let tmp = |f: &Fixture| f._dir.path().join("tmp");
+    let tables = |f: &Fixture| {
+        let mut t = address_tables(&f.db);
+        t.push(f.db.scan_all(TXS).unwrap());
+        t
+    };
+    let whole = stored_then_on(&blocks, true);
+    let (plain_rows, recorded) = whole.db.ix_one_pass_read(whole.p, &whole._dir.path().join("pass")).unwrap();
+    assert!(!recorded, "not asked for: nothing extracted");
+    build(&whole);
+    let (want, want_files) = (tables(&whole), ixf(&whole));
+    for (on, asked) in [(true, true), (false, true), (true, false)] {
+        let f = stored_then_on(&blocks, true);
+        f.db.set_ix_one_pass_on(Some(on));
+        if asked {
+            f.db.set_ix_one_pass(c, Some(tmp(&f)));
+        }
+        let (rows, recorded) = f.db.ix_one_pass_read(f.p, &f._dir.path().join("pass")).unwrap();
+        assert_eq!(recorded, on && asked);
+        assert!(rows == plain_rows, "the pass's tx index rows are the same");
+        let (mut went_on, mut read) = (None, false);
+        assert!(f.db.build_addresses(f.p, &tmp(&f), &AtomicBool::new(false), &mut |s| {
+            read |= s.contains("reading the stored blocks");
+            if let Some(x) = s.split("going on from block ").nth(1) {
+                went_on = x.split(' ').next().and_then(|h| h.parse::<u32>().ok());
+            }
+        }).unwrap());
+        if recorded {
+            assert!(went_on == Some(1360) && !read, "went on without reading: {went_on:?} {read}");
+        } else {
+            assert!(went_on.is_none() && read);
+        }
+        assert!(tables(&f) == want, "on {on}, asked {asked}: tables");
+        assert!(ixf(&f) == want_files, "on {on}, asked {asked}: index files");
+        let left: Vec<_> = std::fs::read_dir(tmp(&f)).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        assert!(left.is_empty(), "no scratch left: {left:?}");
+    }
+    // Extracted, but the build reads by lookups after all: the record and its files go.
+    let f = stored_then_on(&blocks, false);
+    f.db.set_ix_one_pass(c, Some(tmp(&f)));
+    assert!(f.db.ix_one_pass_read(f.p, &f._dir.path().join("pass")).unwrap().1);
+    f.db.set_addr_join(false);
+    build(&f);
+    assert!(f.db.addr_resume_files().is_empty());
+    let left: Vec<_> = std::fs::read_dir(tmp(&f)).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    assert!(left.is_empty(), "no scratch left: {left:?}");
+}
+
 /// A chain that answers from index files is moved to another folder with them.
 #[test]
 fn index_files_move_with_their_chain() {

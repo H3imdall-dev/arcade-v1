@@ -851,8 +851,29 @@ impl ChainDb {
                 join: self.init_join_on().then(|| tmp.join("join")),
                 feed: None,
             };
+            // The address build's extract from the same read, when it will be built from the
+            // first block by the join (docs/INDEXINIT.md §5, one pass); its readers' buffers
+            // count against the coin set's budget.
+            let fresh_addresses = tip.height == 0 && self.store(c).read(|r| Ok(r.get(STATE, &k_state(c, crate::addrbuild::OFF))?.is_none()))?;
+            let extract = if fresh_addresses { self.one_pass_extract(params, to)? } else { None };
+            let mut plan = plan;
+            if extract.is_some() {
+                plan.budget = plan.budget.saturating_sub(crate::ixinit::OnePass::mem());
+            }
             note("build: one pass over the blocks".into());
-            let p = self.init_pass(params, &plan, &tmp.join("txs"), stop, &mut |s: String| note(format!("build: {s}")))?;
+            let p = self.init_pass_with(params, &plan, extract.as_ref(), &tmp.join("txs"), stop, &mut |s: String| note(format!("build: {s}")));
+            let p = match (p, extract) {
+                (Ok(p), Some(x)) if !p.stopped => {
+                    x.finish()?;
+                    p
+                }
+                (p, x) => {
+                    if let Some(x) = x {
+                        x.discard();
+                    }
+                    p?
+                }
+            };
             if p.stopped {
                 if let Some(r) = &p.rules {
                     let done_to = p.deferred.first().map(|h| h - 1).unwrap_or(r.done_to).min(r.done_to);

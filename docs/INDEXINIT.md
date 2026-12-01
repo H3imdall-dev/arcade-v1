@@ -494,45 +494,105 @@ recompute that differs resets the ord index (rows, journals, height) and it is w
 
 | Phase | Kept | After a restart |
 |---|---|---|
-| X | run files per span, recorded in STATE `ixinit` (as `addr_runs`) | finished spans are kept, the rest read again |
+| X | run files and the tap's span files to a checkpoint every 250,000 heights, recorded in STATE `ixinit.x` | goes on from the checkpoint; the merges keep their inputs until the next record |
 | J | the merge position, saved every 50 M rows | goes on from it |
 | O | every 10,000 blocks (and on stop): the live set and pending to scratch, the tables and journals to that height, in one write with `ixinit.ord_to` | goes on from the next block |
 | W | merge position per table (rows are put, so writing a row twice changes nothing) | goes on from it |
 | fetch | pieces and have-bitmap | goes on; a holder silent for 15 min is let go |
 
-**Not built yet: the X row.** Today the address build's step 1 by the join
-(`ixinit::address_runs_by_join`) starts over after a restart: it deletes its scratch folder
-`join-<c>` at the start, and `Resume::bf` is only recorded once step 1 is whole (Dogecoin on a hard
-drive: 7+ h lost). Design for resuming it (2026-11-30; not built because it needs every writer
-below made consistent at one height, and a test across the ord stream's crate):
+**The X row (built 2026-11-30, `team/accurate-progress`).** The address build's step 1 by the
+join (`ixinit::address_runs_by_join`) keeps checkpoints and goes on from the last one after a
+restart. Off with `ARCADE_IX_RESUME=0` (then it starts over, as before: one read, no record).
 
-1. **A height boundary.** `read_blocks` hands out spans from one counter, so threads finish
-   out of order. Every `CHECKPOINT` spans (Doge: ~250k heights, ~30-45 min of reading) the
-   readers stop taking spans, finish the one they hold, and wait at a barrier. Then every span
-   below the counter is done: the boundary `H` = counter − 1.
-2. **Each writer whole at `H`.** At the barrier each reader flushes its buffers: the `Buf`s of
-   T, M, S, H (history), xh, xt become run files, and the tap's `TapState` closes its span file
-   (`Tap::done`). Nothing in memory then holds a row of a height ≤ `H`, and nothing on disk holds
-   a row above it. The `xrows` count is read at the barrier.
-3. **One record, written last.** One write in STATE (`ixinit.x`): `H`, `upto`, the direct plan
-   (`fu`, `txs`) and the tap's `(name, from, to, slim)`, the run files per kind with their
-   counters (new files are named with a resume number so they never reuse a name), `xrows`.
-   The files are synced before the record is written; a file not in the record is scratch.
-4. **Resume.** At start, a record for the same `upto` and the same direct plan (else it is
-   deleted with its files): the `Runs` adopt the listed files, `xrows` is restored, the tap is
-   opened without clearing its folder (span files are named by first height, so the new spans
-   sit beside the old ones; its `meta` is written only at `finish`, as now), and the read goes on
-   from `H + 1`. The start-up cleanup (`addr_resume_files`) keeps the listed files, and the index
-   build's plan treats a recorded tap folder as in use (as `tapping` is today).
-5. **Test.** A chain with ord candidates (arcade-ledger's `ord_direct`/`ord_bulk` fixtures): a
-   build stopped after the first checkpoint (and once in the middle of the second span set),
-   the `ChainDb` dropped and reopened, the build run again; the address tables, the index files
-   and the ord tables equal those of an uncut build, and no scratch is left.
+1. **A height boundary.** The read runs in rounds of `CHECKPOINT_HEIGHTS` (250,000 heights:
+   Dogecoin on a hard drive ~30-45 min each). Each round is one `read_blocks` over its heights;
+   it ends when every reader has finished its last span, so the round's end `H` is whole. Near a
+   round's end the spans shrink (down to a sixteenth, `read_blocks_tapered`) so the readers end
+   close together.
+2. **Each writer whole at `H`.** At a round's end each reader has written what it holds: the
+   `Buf`s of T, M, S, H (history), xh, xt as run files, and the tap's span file closed
+   (`Tap::done`). Nothing in memory holds a row of a height ≤ `H`; the next round's files hold
+   only rows above it (the tap's span files are named by first height: the next round's start
+   above `H`).
+3. **One record, written last.** Every new run file, the tap's span files and the folders are
+   synced, then STATE `ixinit.x` is written (and the store synced): `upto`, `H`, the stage, the
+   direct plan (`fu`, `txs`), the tap's `(index, from, to, slim)`, `xrows`, each kind's next file
+   number (new files never reuse a name) and its files. A file not in it is scratch.
+4. **Resume.** At start, a record for the same `upto` and direct plan whose files all exist is
+   taken (else it goes with its files): the `Runs` adopt the listed files, `xrows` is restored,
+   and the read goes on from `H + 1`. The tap is opened again (`index_init_tap_resume`) without
+   clearing its folder, its span files past `H` deleted, only while the index still waits at the
+   recorded first height and no other read writes its stream; else its folder goes and the index
+   reads for itself later. Scratch at start: the `join-<c>` folder and `addr-<c>-join-*` files
+   not in the record. The start-up cleanup (`addr_resume_files`) keeps the listed files; the
+   index build's plan already waits while the address build's read is pending (`join_read_ahead`).
+5. **The merges.** After the read (a record at `H = upto`) the merges keep their inputs until the
+   next record no longer lists them: stage 1 after T with S (T and S then deleted), stage 2
+   after M with the joined rows (M and J then deleted). A restart in a merge runs only that merge
+   again; in the index files' write, only that write. The address build's own record (`Resume`)
+   takes the run files in the write that deletes `ixinit.x`; the `join-<c>` folder goes after it.
+6. **Stops.** A stop or an error keeps what the last record lists and deletes the rest; before
+   the first record it deletes everything, as before.
 
-The join's merges (T with S, then M with the result) also run inside step 1, before `Resume::bf`
-is recorded: with the record above at `H = upto`, a restart in the merges runs only the merges
-again (their inputs are the recorded run files, which `Sorted` must then keep until the merge
-ends instead of deleting them as it reads), not the read.
+Tested (`the_join_goes_on_after_a_restart`, arcade-chaindb; `the_shared_read_goes_on_after_a_restart`,
+arcade-ledger): cut as a crash would (`ix_cut_after`) after the first checkpoint, part way into the
+second and fourth rounds, after the read's last record and after each merge; the `ChainDb`
+dropped and opened again; the build goes on from `H + 1` (or with the merges only), and the
+address tables, the tx index, the index files, and the ord tables and journals (the stream written
+by the resumed read) equal an uncut build's, with nothing left in the scratch folder. With the
+checkpoints off the tables and files are the same, and no record is written.
+
+Each record is written by a thread of its own while the next round (or the next merge) runs:
+what each kind holds and the stream's span files up to `H` are taken at the round's end, then
+synced and recorded; the next record (and any stop) waits for it, and files a record no longer
+lists are deleted only once it is written.
+
+Measured (2026-11-30, the mini with its NVMe held to 100 MB/s each way and the kernel's dirty
+limit at 64 MB, so run files go to the disk as on a chain bigger than memory; a test chain of 990
+blocks × 300 transactions, 16-height spans, the file read at random, cold cache, 5 runs each,
+medians; `ix_resume_timing`): step 1 by the join, checkpoints off / on: 1 checkpoint 12.72 s /
+12.57 s, 4 checkpoints 12.50 s / 12.57 s (+0.6%), 16 checkpoints 12.59 s / 12.50 s. Within the
+runs' spread. Written in line instead (the first build of this), the records cost 2-6% on the same
+bench (most of it the stage records' syncs), hence the thread. Not timed on a hard drive or a
+real chain.
+
+**One pass: the init build's read feeds the extract (built 2026-11-30, `team/accurate-progress`).**
+On a hard drive an install with every index read the stored blocks fully twice: the init build's
+one pass (Dogecoin on an 8 TB hard drive: 177 GB, 11.1 h) and, after the build, step 1's extract
+(the address runs and the ord stream; 130-290 blocks/s, ~18 blocks/s past block 4.6 M), besides
+the rules check's partial re-read. The one pass already parses every block once; now, when the
+node says the address build will take the join (`set_ix_one_pass`, from `prepare_one_pass` before
+the build: `ARCADE_ADDR_JOIN`, the ord build sharing the read, or a slow or unmeasured drive),
+its readers also write step 1's rows of each block they parse (`ixinit::OnePass`: the same
+`extract_tx` the join's read runs) and, for an index waiting for its bulk build once the tip is at
+the target (`index_init_tap_at`: the span reckoned from the target, as the tip has not moved yet),
+the index's stream. When the pass ends whole, the files are synced and an `ixinit.x` record is
+written at `H = upto` = the build's target (stage 0, the direct plan reckoned with the target as
+the base: `addr_direct_plan_at`). The address build then takes that record exactly as after a
+restart: no block is read, the stream is finished (`meta`), the merges run. Only from a first
+pass that starts at block 1 on a chain with no address rows yet (the tip at 0, Addresses not
+off). Its readers' buffers (readers × 6 kinds × 64 MB, ~3 GB with 8 readers) are taken from the
+coin set's memory budget (`ARCADE_INIT_COINS_MB`), so the build's memory stays the same; a coin
+set near its budget may go to the sorted runs a little earlier. A pass cut short keeps nothing
+(the next build starts the extract again). If the address build cannot use the record (another
+target, another direct plan, a file missing, the join not taken after all) it is deleted with its
+files and the blocks are read as before. Off with `ARCADE_IX_ONE_PASS=0`; it needs the records
+(`ARCADE_IX_RESUME` not 0).
+
+Tested (`the_init_pass_extracts_for_the_address_build`, arcade-chaindb;
+`the_init_pass_feeds_the_addresses_and_ord`, arcade-ledger): the pass's tx index rows the same with
+and without it; the address build reads no block and the address tables, the tx index, the index
+files and the ord tables and journals equal a build that read them; off or not asked for, nothing
+is extracted; extracted but built by lookups, the record and its files go; no scratch left.
+
+Measured (2026-11-30, same setup as the checkpoints above: 100 MB/s disk, 64 MB dirty limit,
+990 × 300 test chain, cold cache before the pass and again before step 1, 5 runs each, medians;
+`ix_one_pass_timing`): off, the pass 12.15 s + step 1 1.00 s = 13.15 s; on, the pass 12.37 s
+(+0.22 s for the extract's work) + step 1 0.37 s (merges only) = 12.72 s: 3.3% less in all, step 1
+63% less. The test chain is small and its blocks fast to read; on a real chain the read the pass
+saves is the long part (Dogecoin on a hard drive: hours), but that is not measured yet, nor the effect of
+the budget taken from the coin set, nor the ord stream written in the pass.
+
 
 Scratch from a build of another `S`, key or format is deleted. A failure a retry can't fix (a spend
 with no coin, a fetched unit failing a check twice from every source) stays in status with its
@@ -616,7 +676,8 @@ sorted runs, and the build joins them (crate::initjoin, the J phase of §2 for t
 rules: no lookup per input; INITSYNC.md "Speed" has the measurement: same digests as above with a
 400 MB budget, 245 s). With `ARCADE_INIT_JOIN=0` the pass reads on for the tx index only and the
 build does the rest the older way (rules from there, coin set on disk). `ARCADE_INIT_ONE_PASS=0`
-turns the pass off.
+turns the pass off. Since 2026-11-30 the pass also writes the address build's extract and the
+ord stream when the address build will take the join (§5, "One pass"; `ARCADE_IX_ONE_PASS=0`).
 
 ## 8. Build order (each a PR, after approval)
 
