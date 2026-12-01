@@ -76,6 +76,10 @@ Litecoin ords live in a Taproot witness, as ord-litecoin reads them (`arcade_led
   `client_ref` works as on every signing command.
 - A refused transaction stops the inscription with the reason (`ord.inscribe_status`), and `ord.inscribe_resume`
   tries again.
+- A borrowed chain's lenders can list a coin a block after it was spent. A commit never spends a coin an earlier
+  inscription's commit from here spends. One that waited 10 minutes with none of it in a block, whose coin another
+  transaction in a block spent first, is void: "not inscribed", and the same request asked again signs it anew (the
+  void one stays in the list).
 
 ## The Inscribe tab
 

@@ -322,7 +322,16 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         let sha = hex::encode(Sha256::digest(body));
         let key = journal_key(&sha, p.key, ctype, &to_text, x);
         if let Some(mut j) = journal(node, &key) {
-            return advance(node, &mut j, FIRST);
+            if j["void"] != true {
+                return advance(node, &mut j, FIRST);
+            }
+            // Never confirmed (its coin was spent first): kept in the list under its own key, and signed anew.
+            let old = format!("{key}~void~{}", j["at"].as_u64().unwrap_or(0));
+            if let Some(r) = get(node, &format!("{RAWS}{key}")) {
+                put(node, &format!("{RAWS}{old}"), &r)?;
+            }
+            j["key"] = json!(old);
+            save(node, &j)?;
         }
         let (per_kb, dust) = rates_at(node, p);
         let (keys, change, coins) = wallet_coins(node, p)?;
@@ -386,7 +395,36 @@ fn wallet_coins(node: &Node, p: &'static ChainParams) -> Result<(Vec<arcade_wall
         })?
     };
     let o = own.ok_or("this wallet has no address on that chain")?;
-    Ok((o.keys, o.change.1, crate::ordsafe::keep_free(node, p, o.coins)))
+    // A borrowed chain's lenders can list a coin a block after it was spent: never one an inscription sent from here
+    // already spends (its commit), or the new commit spends a coin that is gone and never confirms.
+    let used = own_spent(node, p);
+    let coins = o.coins.into_iter().filter(|c| !used.contains(&c.outpoint)).collect();
+    Ok((o.keys, o.change.1, crate::ordsafe::keep_free(node, p, coins)))
+}
+
+/// The coins the commits of this arcade's inscriptions on `p` spend, for every one that went out (void ones too: their
+/// coin was spent by another transaction).
+fn own_spent(node: &Node, p: &ChainParams) -> std::collections::HashSet<arcade_chain::OutPoint> {
+    let mut out = std::collections::HashSet::new();
+    for j in journals(node).into_iter().filter(|j| j["chain"] == p.key && (j["sent"].as_u64().unwrap_or(0) > 0 || j["void"] == true)) {
+        let Some(raws) = get(node, &format!("{RAWS}{}", j["key"].as_str().unwrap_or(""))).and_then(|b| unpack(&b)) else { continue };
+        if let Some(tx) = raws.first().and_then(|r| Tx::parse_with(r, &p.format).ok()) {
+            out.extend(tx.inputs.iter().map(|i| i.prevout));
+        }
+    }
+    out
+}
+
+/// Whether a coin the commit `tx` spends is spent by another transaction in a block (the Explorer's lookup: a
+/// lender's, on a borrowed chain). Such a commit never confirms.
+fn spent_elsewhere(node: &Node, p: &ChainParams, tx: &Tx) -> bool {
+    tx.inputs.iter().any(|i| {
+        crate::explorer::handle(node, "explorer.tx", &json!({"chain": p.key, "txid": i.prevout.txid.to_hex()})).ok().is_some_and(|v| {
+            v["outputs"].as_array().and_then(|o| o.iter().find(|o| o["vout"].as_u64() == Some(i.prevout.vout as u64))).is_some_and(|o| {
+                o["spent_by"]["txid"].as_str().is_some_and(|t| t != tx.txid.to_hex())
+            })
+        })
+    })
 }
 
 fn known(node: &Node, p: &'static ChainParams, tx: &Tx) -> bool {
@@ -452,7 +490,9 @@ fn view(node: &Node, j: &Value) -> Value {
     let unit = crate::chains::find(j["chain"].as_str().unwrap_or("")).map(|p| crate::explorer::unit(p).to_string()).unwrap_or_default();
     let _ = node;
     let mined = j["mined"].as_u64().unwrap_or(0);
-    let note = if j["stopped"] == true {
+    let note = if j["void"] == true {
+        j["error"].as_str().unwrap_or("Not inscribed.").to_string()
+    } else if j["stopped"] == true {
         format!("Stopped after {total} transactions: not inscribed.")
     } else if j["confirmed"] == true {
         format!("Inscribed: all {total} transactions are in blocks.")
@@ -608,6 +648,16 @@ fn heal(node: &Node, j: &mut Value) -> Result<(), String> {
     }
     if mined == raws.len() {
         j["confirmed"] = json!(true);
+    } else if mined == 0
+        && now.saturating_sub(j["at"].as_u64().unwrap_or(now)) >= HEAL_AFTER
+        && Tx::parse_with(&raws[0], &p.format).ok().is_some_and(|c| spent_elsewhere(node, p, &c))
+    {
+        // The commit spends a coin another transaction in a block spent first (a lender listed it after it was gone):
+        // none of it can confirm. Nothing of it is on the chain; asking again signs it anew.
+        j["void"] = json!(true);
+        j["stopped"] = json!(true);
+        j["error"] = json!("Not inscribed: the coin its first transaction spent was spent by another transaction first. Inscribe it again to write it anew.");
+        let _ = node.app.event("wallet", &format!("inscription {} on {}: its commit spends a coin already spent; not inscribed", j["id"].as_str().unwrap_or(""), p.name));
     } else if now.saturating_sub(j["mined_at"].as_u64().unwrap_or(j["at"].as_u64().unwrap_or(now))) >= HEAL_AFTER
         && now.saturating_sub(j["healed_at"].as_u64().unwrap_or(0)) >= HEAL_AFTER
     {
