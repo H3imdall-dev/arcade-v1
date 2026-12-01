@@ -985,6 +985,13 @@
   const hp = (location.hash || "").slice(1).split("/");
   if (hp[0] === "explorer") { if (hp[1]) { page = hp[1]; arg = hp.slice(2).join("/") || null; } render(); }
   // pickKey: another part of the window (the ArcadeCore Balances column) picks a chain as the selector does.
-  window.arcadeExplorer = { go, chain: () => chain, pickKey: (k) => { const c = chains.find((x) => x.key === k && (x.installed || x.borrowed)); if (c && c.key !== chain?.key) pick(c); } };
+  // open: another tab (the Inscribe tab's View on explorer) opens a page of a given chain, with Back to the page before.
+  async function openOn(k, p, a) {
+    if (!chains.length) await loadChains();
+    const c = chains.find((x) => x.key === k && (x.installed || x.borrowed));
+    if (c && c.key !== chain?.key) { remember(); chain = c; sum = SUMS[c.key]?.v || null; paintSelector(); announce(); go(p, a, false); }
+    else go(p, a);
+  }
+  window.arcadeExplorer = { go, open: openOn, chain: () => chain, pickKey: (k) => { const c = chains.find((x) => x.key === k && (x.installed || x.borrowed)); if (c && c.key !== chain?.key) pick(c); } };
   window.arcadeChain = () => chain;
 })();

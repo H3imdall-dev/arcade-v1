@@ -218,7 +218,7 @@ const INSC = (() => {
           h("div", { class: "insc-jhead" }, h("strong", {}, j.name || j.id.slice(0, 16) + "…"), h("span", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes`)),
           h("div", { class: "insc-bar" }, h("i", { class: "m", style: `width:${100 * mined / total}%` }), h("i", { class: "s", style: `width:${100 * Math.max(0, sent - mined) / total}%` })),
           h("div", { class: "insc-hint" }, `${mined} of ${total} in blocks · ${sent} sent · ${j.note || ""}`),
-          h("div", { class: "row" }, j.state === "waiting" ? stop : "", h("code", {}, j.id)));
+          h("div", { class: "row" }, j.state === "waiting" ? stop : "", revealed(j) ? viewOn(j) : "", h("code", {}, j.id)));
       }),
       h("p", { id: "insc-jmsg", class: "msg" }));
   }
@@ -234,14 +234,21 @@ const INSC = (() => {
       const pic = st.pics.get(j.id) || own[j.id];
       const img = pic ? h("img", { src: pic, alt: "" }) : h("span", { class: "insc-tile big" }, String(j.content_type || "").split("/")[1]?.slice(0, 5) || "file");
       if (!pic && j.state === "confirmed" && String(j.content_type || "").startsWith("image/")) loadPic(j);
-      return h("div", { class: "card insc-cardi click", onclick: () => j.state === "confirmed" && openExplorer("inscription", j.id) },
+      return h("div", { class: "card insc-cardi click", onclick: () => j.state === "confirmed" && openExplorer("inscription", j.id, j.chain) },
         img,
         h("div", {}, h("strong", {}, j.name || "inscription"), " ", h("span", { class: "pill" + (j.state === "confirmed" ? " ok" : j.state === "stopped" ? " bad" : "") }, badge[j.state] || j.state)),
         h("div", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes`),
         h("div", { class: "insc-id" }, h("code", {}, j.id.slice(0, 12) + "…" + j.id.slice(-6)),
-          h("button", { class: "insc-copy", onclick: (e) => { e.stopPropagation(); navigator.clipboard && navigator.clipboard.writeText(j.id); } }, "Copy")));
+          h("button", { class: "insc-copy", onclick: (e) => { e.stopPropagation(); navigator.clipboard && navigator.clipboard.writeText(j.id); } }, "Copy"),
+          revealed(j) ? viewOn(j) : ""));
     })));
   }
+
+  // The first reveal is out (the commit and it: two sent), so the inscription has its id on the chain.
+  const revealed = (j) => j.state === "confirmed" || Number(j.sent || 0) >= 2;
+  // View on explorer: the Explorer tab, on the inscription's chain, at its page (until a block holds the first reveal,
+  // the ord index may not know it yet).
+  const viewOn = (j) => h("button", { class: "insc-copy", title: "Open this inscription in the Explorer tab", onclick: (e) => { e.stopPropagation(); openExplorer("inscription", j.id, j.chain); } }, "View on explorer");
 
   async function loadPic(j) {
     st.pics.set(j.id, "");
