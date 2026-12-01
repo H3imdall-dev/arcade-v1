@@ -823,7 +823,7 @@ impl ChainDb {
                 }
             }
             let t = std::time::Instant::now();
-            crate::initprog::set(c, "main", 0, path.len() as u64, "blocks");
+            crate::initprog::set(c, "main", 0, 2 * path.len() as u64, "rows");
             self.join_main(params, &path, tip.height)?;
             self.init_timed(c, &mut out, format!("build main: {} heights joined in {}", path.len(), took(t.elapsed())))?;
             self.mark_built(c, "main")?;

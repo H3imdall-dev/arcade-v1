@@ -1224,3 +1224,37 @@ fn a_txid_made_twice_is_joined_as_documented() {
         assert_ne!(answer(&blocks, p, budget, false), in_memory, "the older way refuses it");
     }
 }
+
+/// Step 1 (join_main) writes each table in its own key order: afterwards every block of the
+/// path is marked main under its height, with the height row naming it and its body; a block
+/// not stored refuses the join before anything is written.
+#[test]
+fn joining_the_main_chain_marks_every_block_and_names_it_by_height() {
+    let blocks = chain(40);
+    let p = params(&blocks[0], |_| {});
+    let c = p.chain_no;
+    let d = tmpdir();
+    let db = open(d.path());
+    stored_all(&db, p, &blocks);
+    let path: Vec<Hash256> = blocks[1..].iter().map(|b| b.hash()).collect();
+    db.join_main(p, &path, 0).unwrap();
+    for (i, h) in path.iter().enumerate() {
+        let rec = db.header(c, h).unwrap().unwrap();
+        assert_eq!((rec.status, rec.height), (STATUS_MAIN, i as u32 + 1));
+        assert_ne!(rec.b, 0);
+        let row = db.store(c).read(|r| Ok(r.get(HEIGHT, &k_height(c, i as u32 + 1))?.map(|v| v.to_vec()))).unwrap().unwrap();
+        assert_eq!((&row[..32], u32::from_be_bytes(row[32..36].try_into().unwrap())), (&h.0[..], rec.b));
+    }
+    // A header whose block is not stored: nothing is written.
+    let d2 = tmpdir();
+    let db2 = open(d2.path());
+    stored_all(&db2, p, &blocks[..30]);
+    let mut all = Src::new(&blocks);
+    round(&db2, p, &mut [("a", &mut all)]);
+    let e = db2.join_main(p, &path, 0).unwrap_err().to_string();
+    assert!(e.contains("is not stored"), "{e}");
+    for (i, h) in path.iter().enumerate() {
+        assert_ne!(db2.header(c, h).unwrap().unwrap().status, STATUS_MAIN, "block {}", i + 1);
+        assert!(db2.store(c).read(|r| Ok(r.get(HEIGHT, &k_height(c, i as u32 + 1))?.is_none())).unwrap(), "height {}", i + 1);
+    }
+}

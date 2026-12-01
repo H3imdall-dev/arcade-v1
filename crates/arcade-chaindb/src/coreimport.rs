@@ -601,25 +601,70 @@ impl ChainDb {
 
     /// Heights base+1.. of `path` become the main chain (HEIGHT rows, header status).
     pub(crate) fn join_main(&self, params: &ChainParams, path: &[Hash256], base: u32) -> Result<()> {
+        const CHUNK: usize = 50_000;
         let c = params.chain_no;
-        for (i, chunk) in path.chunks(50_000).enumerate() {
+        let rows = 2 * path.len() as u64;
+        // Each table in its own key order. The headers' index is keyed by block id: marked in
+        // height order, every batch touched pages all over it (and read each header's data, of
+        // which only the index row changes); in id order a batch's rows lie side by side. The
+        // height rows are keyed by height: written first, in that order, so a header marked
+        // main always has its height row, whenever the join is cut short.
+        let mut order: Vec<u32> = (0..path.len() as u32).collect();
+        order.sort_unstable_by_key(|i| path[*i as usize].0);
+        // 1. Each block's body number (nothing written yet: a block not stored refuses it all).
+        let mut bs = vec![0u32; path.len()];
+        for chunk in order.chunks(CHUNK) {
+            let got = self.store(c).read(|r| {
+                let mut got = Vec::with_capacity(chunk.len());
+                for i in chunk {
+                    let h = &path[*i as usize];
+                    let ix = r.get(HEADERS, &k_header(c, &h.0))?.ok_or_else(|| err("header missing"))?;
+                    let b = be_u32(&ix, 4);
+                    if b == 0 {
+                        return Err(err(format!("block {h} at {} is not stored", base + 1 + *i)));
+                    }
+                    got.push(b);
+                }
+                Ok(got)
+            })?;
+            for (i, b) in chunk.iter().zip(got) {
+                bs[*i as usize] = b;
+            }
+        }
+        // 2. The height rows, in height order.
+        for (i, chunk) in path.chunks(CHUNK).enumerate() {
             self.wstore(c)?.write(|w| {
                 for (j, h) in chunk.iter().enumerate() {
-                    let height = base + 1 + (i * 50_000 + j) as u32;
-                    let mut rec = header_rec(w, c, h)?.ok_or_else(|| err("header missing"))?;
-                    if rec.b == 0 {
-                        return Err(err(format!("block {h} at {height} is not stored")));
-                    }
-                    rec.status = STATUS_MAIN;
-                    rec.height = height;
-                    w.put(HEADERS, &k_header(c, &h.0), &rec.index_value())?;
+                    let at = i * CHUNK + j;
                     let mut hv = h.0.to_vec();
-                    hv.extend_from_slice(&rec.b.to_be_bytes());
-                    w.put(HEIGHT, &k_height(c, height), &hv)?;
+                    hv.extend_from_slice(&bs[at].to_be_bytes());
+                    w.put(HEIGHT, &k_height(c, base + 1 + at as u32), &hv)?;
                 }
                 Ok(())
             })?;
-            crate::initprog::set(c, "main", ((i + 1) * 50_000).min(path.len()) as u64, path.len() as u64, "blocks");
+            crate::initprog::set(c, "main", ((i + 1) * CHUNK).min(path.len()) as u64, rows, "rows");
+        }
+        // 3. The main-chain marks, in id order.
+        for (n, chunk) in order.chunks(CHUNK).enumerate() {
+            self.wstore(c)?.write(|w| {
+                for i in chunk {
+                    let h = &path[*i as usize];
+                    let height = base + 1 + *i;
+                    let mut ix = w.get(HEADERS, &k_header(c, &h.0))?.ok_or_else(|| err("header missing"))?.to_vec();
+                    if ix.len() == 9 && be_u32(&ix, 0) == height {
+                        ix[8] = STATUS_MAIN;
+                        w.put(HEADERS, &k_header(c, &h.0), &ix)?;
+                        continue;
+                    }
+                    // (A header kept under another height: its whole record, as before.)
+                    let mut rec = header_rec(w, c, h)?.ok_or_else(|| err("header missing"))?;
+                    rec.status = STATUS_MAIN;
+                    rec.height = height;
+                    w.put(HEADERS, &k_header(c, &h.0), &rec.index_value())?;
+                }
+                Ok(())
+            })?;
+            crate::initprog::set(c, "main", (path.len() + ((n + 1) * CHUNK).min(path.len())) as u64, rows, "rows");
         }
         Ok(())
     }

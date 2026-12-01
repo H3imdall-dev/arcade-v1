@@ -419,6 +419,16 @@ Then the address index builds in the background as after any catch-up.
 The HDD estimates are not measured. On a disk shared with a chain at its tip, the drive pacer
 (below) still makes the build wait whenever that chain falls behind.
 
+## The build's first step writes each table in its own order
+
+Step 1 (the stored blocks join the main chain) marked each header and wrote its height row in
+height order, 50,000 a batch. The headers' index is keyed by block id, so every batch touched
+pages all over it, and each header's data was read though only its index row changes: 1 h 18 min
+for Dogecoin's 6,478,039 headers on a hard drive, 28 to 30 min for Pepecoin's 1.3 M (most of
+that build). Now: the body numbers are read in id order, the height rows written in height
+order, then the marks in id order (the index row alone). Same rows as before; a header marked
+main always has its height row already. Not timed on a real chain yet.
+
 ## Progress bars
 
 `chains.status` gives a row per step (`stages`) and one figure for the whole (`overall`). The
