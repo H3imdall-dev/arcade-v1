@@ -434,7 +434,12 @@ fn void_txids(node: &Node, p: &ChainParams) -> std::collections::HashSet<arcade_
     journals(node)
         .into_iter()
         .filter(|j| j["chain"] == p.key && j["void"] == true)
-        .flat_map(|j| j["txids"].as_array().cloned().unwrap_or_default())
+        // Those a block holds (`mined`, counted in order) are on the chain; a Litecoin stop after a refused reveal
+        // names its void ones (the reveal only).
+        .flat_map(|j| match j["void_txids"].as_array() {
+            Some(v) => v.clone(),
+            None => j["txids"].as_array().map(|t| t.iter().skip(j["mined"].as_u64().unwrap_or(0) as usize).cloned().collect()).unwrap_or_default(),
+        })
         .filter_map(|t| t.as_str().and_then(|t| arcade_chain::Hash256::from_hex(t).ok()))
         .collect()
 }
@@ -626,8 +631,10 @@ pub fn cancel(node: &Node, id: &str) -> Result<Value, String> {
         j["done"] = json!(true);
         j["stopped"] = json!(true);
         if refused_reveal {
-            // Nothing was inscribed (the reveal never made a block): asking again writes it anew.
+            // Nothing was inscribed (the reveal never made a block): asking again writes it anew. The commit is on the
+            // chain (its change is a coin); only the reveal is void.
             j["void"] = json!(true);
+            j["void_txids"] = json!(j["txids"].as_array().map(|t| t[sent..].to_vec()).unwrap_or_default());
         }
         j["waiting"] = json!(0);
         j["error"] = if refused_reveal { json!("Not inscribed: the network refused its reveal; the commit's coin is on its way back. Inscribe it again to write it anew.") } else { Value::Null };
