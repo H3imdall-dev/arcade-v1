@@ -1,5 +1,5 @@
-// Inscribe tab: ord inscriptions of any size (up to 400 kB a file) the Doginals way, from this arcade's wallet, on a
-// chain the ord index reads by scriptSig (docs/DOGINALS.md). Three views:
+// Inscribe tab: ord inscriptions of any size (up to 400 kB a file) from this arcade's wallet: the Doginals way on a
+// chain the ord index reads by scriptSig, the Taproot way on Litecoin (docs/DOGINALS.md). Three views:
 //   Inscribe          files (dropped or picked), the chain, where they go, the full cost, then a yes;
 //   Jobs              inscriptions still going out or not all in blocks yet, with Stop;
 //   My inscriptions   everything inscribed from here, with a picture once a block holds it.
@@ -8,7 +8,8 @@
 // finishes on its own in the arcade (after a restart too); the ones not started yet wait for this window.
 "use strict";
 const INSC = (() => {
-  const CHAINS = { doge: "Dogecoin", pep: "Pepecoin", peptest: "Pepecoin testnet", dgb: "DigiByte", flop: "Flopcoin", wjk: "Wojakcoin", shic: "Shibacoin" };
+  // Litecoin (and its testnet) is the Taproot ord kind: one commit, one reveal (docs/DOGINALS.md).
+  const CHAINS = { doge: "Dogecoin", pep: "Pepecoin", peptest: "Pepecoin testnet", dgb: "DigiByte", flop: "Flopcoin", wjk: "Wojakcoin", shic: "Shibacoin", ltc: "Litecoin", ltctest: "Litecoin testnet" };
   const MAX = 400000;
   const st = { mesh: false, view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map() };
   // Pictures inscribed from this window, kept here (small ones in this browser too): a borrowed chain's index may
@@ -49,7 +50,7 @@ const INSC = (() => {
     const root = $("inscribe");
     root.replaceChildren(
       h("h1", {}, "Inscribe"),
-      h("p", { class: "insc-sub" }, "Put files on chain for good as ordinals, the Doginals way, from this arcade's wallet. You see the full cost before anything is signed."),
+      h("p", { class: "insc-sub" }, "Put files on chain for good as ordinals from this arcade's wallet: the Doginals way, or on Litecoin the Taproot way. You see the full cost before anything is signed."),
       h("div", { class: "insc-views" },
         ...[["inscribe", "Inscribe"], ["jobs", "Jobs"], ["mine", "My inscriptions"]].map(([v, t]) =>
           h("button", { class: "insc-view" + (st.view === v ? " on" : ""), "data-v": v, onclick: () => show(v) }, t))),
@@ -92,7 +93,7 @@ const INSC = (() => {
     const toOn = h("input", { type: "checkbox", id: "insc-to-on", onchange: (e) => { $("insc-to").hidden = !e.target.checked; price(); } });
     const to = h("input", { type: "text", id: "insc-to", hidden: true, placeholder: "An address on the same chain", onchange: price });
     box.replaceChildren(
-      have.length ? "" : h("p", { class: "note warn" }, "No chain that takes Doginals is installed or borrowed here. Add Dogecoin, Pepecoin, DigiByte, Flopcoin, Wojakcoin or Shibacoin under Chains & Coins."),
+      have.length ? "" : h("p", { class: "note warn" }, "No chain that takes ord inscriptions from here is installed or borrowed. Add Dogecoin, Pepecoin, DigiByte, Flopcoin, Wojakcoin, Shibacoin or Litecoin under Chains & Coins."),
       h("div", { class: "card insc-pad" }, drop, fileIn, h("div", { id: "insc-files", class: "insc-files" })),
       h("div", { class: "card insc-pad" },
         h("div", { class: "insc-two" },

@@ -2,7 +2,8 @@
 
 `ord.inscribe` writes an ord inscription the way Doginals do. It works on every chain the ord index reads by
 scriptSig: Dogecoin, Pepecoin (and its testnet), DigiByte, Flopcoin, Wojakcoin and Shibacoin (`arcade_ledger::ord`
-`dialect`, not `Ord`). Litecoin and Bitcoin ords live in Taproot witnesses; they're a later writer.
+`dialect`, not `Ord`). On Litecoin (and its testnet) it writes the Taproot kind instead (see Litecoin below). Bitcoin
+ords are a later writer.
 
 ## How it's written
 
@@ -23,11 +24,38 @@ scriptSig: Dogecoin, Pepecoin (and its testnet), DigiByte, Flopcoin, Wojakcoin a
 - **The id** is the first reveal's txid + `i0`, as the ord index (`ord.rs` `start` / `more`) and every Doginals
   explorer show it.
 
+## Litecoin
+
+Litecoin ords live in a Taproot witness, as ord-litecoin reads them (`arcade_ledger::ordwit`). The writer is
+`arcade_wallet::ordtap`, and it writes them as ord-litecoin and chikun.market do.
+
+- **A commit** from this wallet's coins (every address kind, through `ordsafe`, as above) pays a P2TR output. Its one
+  leaf is `<x-only key> OP_CHECKSIG OP_FALSE OP_IF "ord" 1 <content type> [7 <metaprotocol>] [5 <metadata>…] 0 <body…>
+  OP_ENDIF`. Tags are plain one-byte pushes, never OP_1: a push number curses an inscription before the jubilee. The
+  body and the metadata go in pushes of up to 520 bytes.
+- **One reveal** spends it by that leaf (witness: the Schnorr signature, the leaf script, the control block) and pays
+  the postage to the wallet's address, or to `to`. The id is the reveal's txid + `i0`.
+- **Size:** Litecoin relays a transaction of at most 400,000 weight units. The whole body is witness data, so one
+  reveal takes about 397,000 bytes (397,146 with a short content type). More is refused with the most it takes;
+  `ord.inscribe_estimate` gives it as `max_bytes`.
+- **Fees:** by the reveal's vsize at the chain's rate (`coinsend::fee_policy`), never under 1 litoshi a vbyte. The
+  commit pays for its own size.
+- **Postage:** 3,000 litoshis, chikun.market's `INSCRIPTION_POSTAGE`. Fee and postage follow chikun.market and
+  ord-litecoin.
+- **Metadata and metaprotocol:** `ord.inscribe` takes `metadata` (any JSON, written as CBOR, ord tag 5) and
+  `metaprotocol` (text, tag 7), on Litecoin only. They change the inscription, so they're part of what makes a
+  request "the same" again. Metadata over 520 bytes takes several tag-5 pushes, which ord counts as a repeated
+  field: cursed before the jubilee, numbered as any other after it.
+- **Stop** before the reveal is out brings the commit's coin back by the key path: the leaf is never shown, so
+  nothing is inscribed.
+
 ## Stop
 
 `ord.inscribe_cancel` stops an inscription that isn't all out. Nothing more is sent and the unsent transactions are forgotten. The coin the last sent transaction locked (the rest of the fees and the postage) is swept back to the wallet. The sweep's scriptSig is nine-byte dummy pushes, the signature and the redeem script, which no ord reader takes as a piece. What is already out still confirms, and the inscription stays unfinished.
 
 ## Fees
+
+(Doginals; Litecoin's are above.)
 
 - **Each reveal** pays its own size at the chain's rate (`coinsend::fee_policy`). On the Dogecoin family that's per
   started kB, and the last reveal pays 0.01 more for its soft-dust postage.
@@ -53,7 +81,7 @@ scriptSig: Dogecoin, Pepecoin (and its testnet), DigiByte, Flopcoin, Wojakcoin a
 The window (desktop app and `/ui/`) has an **Inscribe** tab (`dist/inscribe.js`) with three views:
 
 - **Inscribe:** drop or pick files; they're numbered in number order when every name has a number (1, 2, 10), otherwise in the order added.
-  - Pick the chain (only Doginals chains installed or borrowed here) and, optionally, another address to send to.
+  - Pick the chain (only Doginals chains and Litecoin installed or borrowed here) and, optionally, another address to send to.
   - **Review** shows files, data and pieces, transactions, fees, postage, the total and what the wallet holds, with a shortfall warning.
   - A second click confirms ("Yes, inscribe 2 files for 0.412 PEPtest").
   - Files go one after another: the next starts once a block holds the previous one's commit, so no row of waiting transactions grows past 25. Files not started yet wait for the window; a started one finishes in the arcade on its own.
@@ -82,7 +110,7 @@ a borrowed chain, `/content` asks an arcade on the mesh for a part it doesn't ke
 
 ## For apps
 
-`arcade.inscribe({format: "ord", chain, data, encoding?, contenttype?, to?, note?})` shows the cost on a card
+`arcade.inscribe({format: "ord", chain, data, encoding?, contenttype?, to?, note?, metadata?, metaprotocol?})` shows the cost on a card
 (transactions, fees, postage, the rounds it takes) and inscribes on Yes, up to 400,000 bytes. It answers `{id, txids,
 sent, total, state, note}`. `arcade.inscribe({op: "status", id})` follows it, and `arcade.inscribe({op: "estimate", chain, data, encoding?, contenttype?})` gives the price first (no card). An ord inscription names its chain on the card, so it isn't held to the app's own chain.
 
@@ -91,4 +119,12 @@ sent, total, state, note}`. `arcade.inscribe({op: "status", id})` follows it, an
 - `ordwrite::doginal_tests`: countdown numbers read back. A 10 kB body on Dogecoin and on Pepecoin testnet is read
   back whole by the ord index's own `start` / `more`, each reveal spending the one before. Every scriptSig fits,
   and the values and fees add up. One-piece bodies work, and long content types are refused.
-- `doginals::tests`: the journal's packing, and that the quote follows the writer.
+- `doginals::tests`: the journal's packing, and that the quote follows the writer. Every file type the Inscribe tab
+  gives is taken. Litecoin's quote: two transactions, 3,000 postage, the reveal's fee by vsize, the size limit. JSON
+  metadata as CBOR (RFC 8949 examples).
+- `ordtap::tests`: a 5 kB body with metadata and a metaprotocol on Litecoin and its testnet is read back whole by the
+  ord index's own reader, uncursed; the signature checks against the script-path sighash; values and fees add up.
+  Libbitcoinconsensus passes the reveal and the key-path sweep, and refuses a reveal of another leaf. The largest
+  body fits in 400,000 weight units and one byte more is refused.
+- `taproot::tests`: the script-path sighash matches rust-bitcoin's `sighashes_with_script_path` vector; leaf hashes,
+  output keys and control blocks match BIP341's wallet vectors.

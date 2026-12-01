@@ -4,6 +4,7 @@ pub mod ddlock;
 pub mod descriptor;
 pub mod htlc;
 pub mod ordwrite;
+pub mod ordtap;
 pub mod keys;
 pub mod legacy;
 pub mod legs;

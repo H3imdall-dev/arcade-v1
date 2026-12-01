@@ -871,11 +871,13 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             let data = req["data"].as_str().unwrap_or("");
             let bytes = if req["encoding"] == "base64" { base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("data: {e}"))? } else { data.as_bytes().to_vec() };
             let ctype = s("contenttype").filter(|c| !c.is_empty()).unwrap_or_else(|| "text/plain;charset=utf-8".into());
-            let chain = s("chain").filter(|c| !c.is_empty()).ok_or("chain required (doge, pep, peptest, dgb, flop, wjk, shic)")?;
+            let chain = s("chain").filter(|c| !c.is_empty()).ok_or("chain required (doge, pep, peptest, dgb, flop, wjk, shic, ltc, ltctest)")?;
+            // Litecoin only: metadata (any JSON, written as CBOR) and a metaprotocol.
+            let x = crate::doginals::Extra::of(&req);
             if req["cmd"] == "ord.inscribe_estimate" {
-                crate::doginals::estimate(node, &chain, &ctype, &bytes)
+                crate::doginals::estimate(node, &chain, &ctype, &bytes, &x)
             } else {
-                crate::doginals::inscribe(node, &chain, &ctype, &bytes, s("to").as_deref(), s("name").as_deref())
+                crate::doginals::inscribe(node, &chain, &ctype, &bytes, s("to").as_deref(), s("name").as_deref(), &x)
             }
         }
         "ord.inscribe_status" => crate::doginals::status(node, s("id").as_deref()),
