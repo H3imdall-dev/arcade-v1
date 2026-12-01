@@ -1258,3 +1258,22 @@ fn joining_the_main_chain_marks_every_block_and_names_it_by_height() {
         assert!(db2.store(c).read(|r| Ok(r.get(HEIGHT, &k_height(c, i as u32 + 1))?.is_none())).unwrap(), "height {}", i + 1);
     }
 }
+
+/// The headers' time is split into asking, checking and writing (for the timing list), and
+/// taking it starts the sums again.
+#[test]
+fn the_time_of_fetching_headers_is_split_and_taken() {
+    let blocks = chain(20);
+    let p = params(&blocks[0], |x| x.chain_no = 61_077);
+    let d = tmpdir();
+    let db = open(d.path());
+    let mut a = Src::new(&blocks);
+    begin(&db, p, &mut a);
+    crate::sync::header_times_take(p.chain_no);
+    round(&db, p, &mut [("a", &mut a)]);
+    let t = crate::sync::header_times_take(p.chain_no);
+    assert_eq!(t.headers, 20);
+    assert!(t.batches >= 1 && t.check > std::time::Duration::ZERO && t.write > std::time::Duration::ZERO, "{t:?}");
+    assert!(t.text().starts_with("asking the sources "), "{}", t.text());
+    assert_eq!(crate::sync::header_times_take(p.chain_no), crate::sync::HeaderTimes::default());
+}

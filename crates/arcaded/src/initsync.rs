@@ -396,6 +396,8 @@ fn headers_step(db: &arcade_chaindb::ChainDb, p: &'static arcade_chain::params::
             let missing = lack.as_ref().map(|l| l.upto(upto).len()).unwrap_or(1);
             let _ = db.set_state_text(c, INIT_ROUND, Some(&round.to_string()));
             timing(db, p, env, format!("headers round {round}: {} new headers to {} in {} · {} headers/s", a.new_headers, a.height, took(t0.elapsed()), per_s(a.new_headers as u64, t0.elapsed())));
+            // Where the round's time went (network, checks, writes), for the next slow one.
+            timing(db, p, env, format!("headers time round {round}: {}", arcade_chaindb::sync::header_times_take(p.chain_no).text()));
             if upto.is_some() {
                 if missing == 0 {
                     // ARCADE_INIT_UPTO: held at the top of the loop, never built.
