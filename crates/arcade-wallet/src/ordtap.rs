@@ -21,8 +21,27 @@ pub const PUSH: usize = 520;
 pub const MAX_WEIGHT: u64 = 400_000;
 /// The longest content type taken (as the Doginals writer).
 pub const MAX_CTYPE: usize = 255;
-/// The inscription's coin on Litecoin: 3,000 litoshis, chikun.market's INSCRIPTION_POSTAGE (above Litecoin's dust).
+/// The inscription's coin on Litecoin: 3,000 litoshis, chikun.market's INSCRIPTION_POSTAGE, raised to Litecoin's dust
+/// limit for the output it pays ([`postage_for`]).
 pub const POSTAGE: u64 = 3_000;
+/// Litecoin Core's dust relay fee (policy.h DUST_RELAY_TX_FEE): 30,000 litoshis per 1,000 bytes.
+pub const DUST_RELAY_PER_KB: u64 = 30_000;
+
+/// The smallest output Litecoin relays to `script` (GetDustThreshold): the output's size and the input that would
+/// spend it (a witness program's at a quarter), at [`DUST_RELAY_PER_KB`]. A Legacy (P2PKH) address takes 5,460
+/// litoshis, Taproot 3,300, native SegWit 2,940; a reveal paying less is refused as dust.
+pub fn dust_of(script: &[u8]) -> u64 {
+    let n = script.len();
+    let witness = (4..=42).contains(&n) && (script[0] == 0 || (0x51..=0x60).contains(&script[0])) && script[1] as usize == n - 2;
+    let out = 8 + 1 + n as u64;
+    let spend = if witness { 32 + 4 + 1 + 107 / 4 + 4 } else { 32 + 4 + 1 + 107 + 4 };
+    (out + spend) * DUST_RELAY_PER_KB / 1000
+}
+
+/// The postage a reveal pays to `to`: [`POSTAGE`], or Litecoin's dust limit for that output when it is more.
+pub fn postage_for(to: &[u8]) -> u64 {
+    POSTAGE.max(dust_of(to))
+}
 /// The least fee rate a reveal is sized at: 1 litoshi a vbyte (chikun.market's lowest), per 1,000 vbytes.
 pub const MIN_PER_KB: u64 = 1_000;
 const VERSION: i32 = 2;
@@ -240,6 +259,17 @@ mod tests {
     use super::*;
     use arcade_chain::params::by_key;
     use secp256k1::PublicKey;
+
+    /// Litecoin's dust limits (GetDustThreshold at 30,000 litoshis/kB): a live reveal paying 3,000 to a Legacy address
+    /// was refused as dust (2026-12-01).
+    #[test]
+    fn postage_clears_litecoins_dust() {
+        let p2pkh = [&[0x76, 0xa9, 0x14][..], &[0; 20], &[0x88, 0xac]].concat();
+        let p2wpkh = [&[0x00, 0x14][..], &[0; 20]].concat();
+        let p2tr = [&[0x51, 0x20][..], &[0; 32]].concat();
+        assert_eq!((dust_of(&p2pkh), dust_of(&p2wpkh), dust_of(&p2tr)), (5_460, 2_940, 3_300));
+        assert_eq!((postage_for(&p2pkh), postage_for(&p2wpkh), postage_for(&p2tr)), (5_460, 3_000, 3_300));
+    }
 
     fn wallet(key: &SecretKey, value: u64) -> (Vec<u8>, Vec<Utxo>) {
         let pk = PublicKey::from_secret_key(SECP256K1, key);

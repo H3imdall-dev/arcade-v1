@@ -41,14 +41,16 @@ Litecoin ords live in a Taproot witness, as ord-litecoin reads them (`arcade_led
 - **Fees:** by the reveal's vsize, never under 1 litoshi a vbyte. Borrowed, at the lenders' estimate (`estimatesmartfee`,
   as a send pays and as chikun.market takes the network's recommended rate); installed, at the chain's rate
   (`coinsend::fee_policy`). The commit pays for its own size.
-- **Postage:** 3,000 litoshis, chikun.market's `INSCRIPTION_POSTAGE`. Fee and postage follow chikun.market and
-  ord-litecoin.
+- **Postage:** chikun.market's 3,000 litoshis (`INSCRIPTION_POSTAGE`), raised to Litecoin's dust limit for the
+  output it pays (30,000 litoshis/kB, GetDustThreshold): 5,460 to a Legacy address (this wallet's), 3,300 to Taproot.
+  A live reveal paying 3,000 to a Legacy address was refused as dust. Fees follow chikun.market and ord-litecoin.
 - **Metadata and metaprotocol:** `ord.inscribe` takes `metadata` (any JSON, written as CBOR, ord tag 5) and
   `metaprotocol` (text, tag 7), on Litecoin only. They change the inscription, so they're part of what makes a
   request "the same" again. Metadata over 520 bytes takes several tag-5 pushes, which ord counts as a repeated
   field: cursed before the jubilee, numbered as any other after it.
 - **Stop** before the reveal is out brings the commit's coin back by the key path: the leaf is never shown, so
   nothing is inscribed.
+  A reveal the network refused (still not in a block 10 minutes after it went out) can be stopped the same way.
 
 ## Stop
 

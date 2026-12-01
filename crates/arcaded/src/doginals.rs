@@ -262,6 +262,8 @@ fn quote_tap(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) 
     // The commit: two coins in (Legacy at their largest), the lock (P2TR) and the change out.
     let commit = arcade_wallet::tx::fee_for_size(p, 10 + 2 * 148 + 43 + 34, per_kb);
     let fee = commit + reveal;
+    // To this wallet's Legacy address unless asked otherwise: Litecoin's dust limit there, 5,460 litoshis.
+    let postage = ordtap::postage_for(&[0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac]);
     Ok(json!({
         "chain": p.key,
         "unit": crate::explorer::unit(p),
@@ -271,8 +273,8 @@ fn quote_tap(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) 
         "reveals": 1,
         "transactions": 2,
         "fee": fee,
-        "postage": ordtap::POSTAGE,
-        "total": fee + ordtap::POSTAGE,
+        "postage": postage,
+        "total": fee + postage,
         "fee_per_kb": per_kb,
         "fee_per_vbyte": per_kb as f64 / 1000.0,
         "weight": weight,
@@ -338,8 +340,9 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         let now = arcade_app::now() as u32;
         // (commit, reveals, their txids, what the reveals pay, postage, format)
         let (commit, reveals, rtxids, rfees, postage, format) = if taproot(p) {
-            let g = arcade_wallet::ordtap::inscribe(p, &sk, &keys, &coins, &change, &x.fields(ctype), body, &to_script, arcade_wallet::ordtap::POSTAGE, per_kb, dust, now)?;
-            (g.commit, vec![g.reveal], vec![g.txid], g.reveal_fee, arcade_wallet::ordtap::POSTAGE, "ord")
+            let postage = arcade_wallet::ordtap::postage_for(&to_script);
+            let g = arcade_wallet::ordtap::inscribe(p, &sk, &keys, &coins, &change, &x.fields(ctype), body, &to_script, postage, per_kb, dust, now)?;
+            (g.commit, vec![g.reveal], vec![g.txid], g.reveal_fee, postage, "ord")
         } else {
             let g = arcade_wallet::ordwrite::doginal_from(p, &sk, &keys, &coins, &change, ctype, body, &to_script, crate::swaps::POSTAGE, per_kb, dust, now)?;
             let fees = g.fees.iter().sum::<u64>();
@@ -548,13 +551,20 @@ pub fn cancel(node: &Node, id: &str) -> Result<Value, String> {
             save(node, &j)?;
             return Ok(json!({"id": j["id"], "swept": {"txid": tx.txid.to_hex(), "back": tx.outputs[0].value}, "note": "The locked coins are on their way back to your wallet."}));
         }
-        if j["done"] == true {
+        // Litecoin: a reveal the network refused (dust, a fee too low) leaves the commit's coin locked; one not in a
+        // block 10 minutes after it went out can still be stopped, its commit's coin swept back by the key path.
+        let refused_reveal = j["format"] == "ord"
+            && j["done"] == true
+            && j["confirmed"] != true
+            && j["stopped"] != true
+            && arcade_app::now().saturating_sub(j["at"].as_u64().unwrap_or(0)) >= HEAL_AFTER;
+        if j["done"] == true && !refused_reveal {
             return Err("every transaction of it is already out: it can't be stopped now".into());
         }
         let key = j["key"].as_str().unwrap_or("").to_string();
         let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
         let raws = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).ok_or("the inscription's signed transactions are no longer kept")?;
-        let sent = j["sent"].as_u64().unwrap_or(0) as usize;
+        let sent = if refused_reveal { 1 } else { j["sent"].as_u64().unwrap_or(0) as usize };
         let mut v = json!({"id": j["id"], "chain": p.key, "sent": sent, "total": raws.len()});
         if sent > 0 && sent < raws.len() {
             let (sk, pk) = crate::swaps::wallet_key(node, p)?;
@@ -734,7 +744,7 @@ mod tests {
         assert!(quote(p, "image/webp", &body, &meta).is_err(), "no tags beyond the content type on a Doginal");
     }
 
-    /// Litecoin's quote: one commit and one reveal, 3,000 litoshis postage, the reveal's fee by vsize at the chain's
+    /// Litecoin's quote: one commit and one reveal, postage at Litecoin's dust limit for a Legacy address (5,460), the reveal's fee by vsize at the chain's
     /// rate; a body over one reveal's 400,000 weight units is refused with the most it takes.
     #[test]
     fn the_litecoin_quote() {
@@ -744,13 +754,13 @@ mod tests {
             let body = vec![3u8; 50_000];
             let x = Extra::of(&json!({"metadata": {"name": "fox", "n": 1}, "metaprotocol": "brc-20"}));
             let q = quote(p, "image/png", &body, &x).unwrap();
-            assert_eq!((q["transactions"].as_u64(), q["reveals"].as_u64(), q["postage"].as_u64(), q["format"].as_str()), (Some(2), Some(1), Some(3_000), Some("ord")));
+            assert_eq!((q["transactions"].as_u64(), q["reveals"].as_u64(), q["postage"].as_u64(), q["format"].as_str()), (Some(2), Some(1), Some(5_460), Some("ord")));
             let (per_kb, _) = rates(p);
             assert!(per_kb >= 1_000);
             let (reveal, w) = arcade_wallet::ordtap::reveal_fee(p, &x.fields("image/png"), &body, 34, per_kb).unwrap();
             assert_eq!(q["weight"].as_u64(), Some(w));
             assert_eq!(q["fee"].as_u64().unwrap(), reveal + arcade_wallet::tx::fee_for_size(p, 10 + 2 * 148 + 43 + 34, per_kb));
-            assert_eq!(q["total"].as_u64().unwrap(), q["fee"].as_u64().unwrap() + 3_000);
+            assert_eq!(q["total"].as_u64().unwrap(), q["fee"].as_u64().unwrap() + 5_460);
             let most = q["max_bytes"].as_u64().unwrap() as usize;
             println!("{k}: one reveal takes at most {most} bytes with these fields");
             assert!(most > 390_000 && most < MAX_BYTES);
