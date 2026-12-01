@@ -87,6 +87,10 @@ derivation):
    (`core.v2.script_hist` / `H`). A made output no spend matched is an unspent coin: the address
    coins (`core.v2.by_script`). Those must equal the coin set the chain holds (count and total
    per script id): a free cross-check of init's coin set.
+   These rows are the coins unspent at the build's target; the live sync goes on meanwhile, so
+   the address build's step 4 keeps a row only while its coin is unspent. It looks up only the
+   rows a spend above the target may have made stale (`crate::coinwatch`, docs/ADDRBUILD.md,
+   "Step 4 without a lookup per row"), not every row's coin.
 
 **O, the ord pass**, in height order. State: the pending multi-piece inscriptions (by txid, small),
 the **live set** (`fp` of each coin carrying inscriptions → offset and number of each), counters

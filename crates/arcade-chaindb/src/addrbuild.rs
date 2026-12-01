@@ -9,7 +9,8 @@
 //!
 //! Safe to stop and run again: rows are put (not added), the log is deleted only after
 //! every table is written, and an address coin is written only while the coin is unspent
-//! (checked in the same write), so spends during the build are never undone by it.
+//! (checked in the same write), so spends during the build are never undone by it. Only the
+//! rows a spend since their as-of point may have made stale are looked up (crate::coinwatch).
 //!
 //! Disk (docs/ADDRBUILD.md, "Bitcoin"): address coins aren't logged; they come from the coin
 //! table after step 1 (only ~5% of the coins a catch-up makes are still unspent at the end).
@@ -111,6 +112,12 @@ struct Resume {
     coins_done: bool,
     /// The log rows up to `upto` were deleted after step 1 (LOG_CLEARED).
     log_cleared: bool,
+    /// Address-coin run files whose rows are the coins unspent at an as-of point (height, block
+    /// hash): step 4 looks up only the few a later spend may have made stale (crate::coinwatch).
+    /// A file not listed has every row looked up.
+    asof: Vec<(PathBuf, u32, [u8; 32])>,
+    /// The coin scan's as-of point while it runs (None: unknown, its files get none).
+    coins_asof: Option<crate::coinwatch::AsOf>,
 }
 
 impl Resume {
@@ -138,6 +145,15 @@ impl Resume {
         }
         for (k, p) in &self.files {
             o.push_str(&format!("file {} {}\n", *k as char, p.display()));
+        }
+        if let Some((a, h)) = &self.coins_asof {
+            o.push_str(&format!("coinsasof {a} {}\n", hex::encode(h)));
+        }
+        // Listed only while their file is (a later file may get the name of one gone).
+        for (p, a, h) in &self.asof {
+            if self.files.iter().any(|(_, f)| f == p) {
+                o.push_str(&format!("asof {a} {} {}\n", hex::encode(h), p.display()));
+            }
         }
         o.into_bytes()
     }
@@ -175,6 +191,15 @@ impl Resume {
                 "coinsat" => r.coins_after = Some(hex::decode(rest).ok()?),
                 "coins" => r.coins_done = rest == "1",
                 "logcleared" => r.log_cleared = rest == "1",
+                "coinsasof" => {
+                    let (a, h) = rest.split_once(' ')?;
+                    r.coins_asof = Some((a.parse().ok()?, hex::decode(h).ok()?.try_into().ok()?));
+                }
+                "asof" => {
+                    let mut it = rest.splitn(3, ' ');
+                    let (a, h, path) = (it.next()?, it.next()?, it.next()?);
+                    r.asof.push((PathBuf::from(path), a.parse().ok()?, hex::decode(h).ok()?.try_into().ok()?));
+                }
                 _ => {}
             }
         }
@@ -201,6 +226,20 @@ const AHEAD_SPAN: u32 = if cfg!(test) { 2 } else { 25 };
 const AHEAD_MAX: u32 = if cfg!(test) { 10 } else { 1_500 };
 /// Rows per write while building (short writes, so the syncer gets turns).
 const WRITE_ROWS: usize = if cfg!(test) { 37 } else { 20_000 };
+/// Tests (timing): rows per write instead of WRITE_ROWS when not 0.
+#[cfg(test)]
+pub(crate) static TEST_WRITE_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn write_rows() -> usize {
+    #[cfg(test)]
+    {
+        let n = TEST_WRITE_ROWS.load(Ordering::Relaxed);
+        if n > 0 {
+            return n;
+        }
+    }
+    WRITE_ROWS
+}
 /// Writes between saves of the merge position (so a restart in steps 2-5 goes on near where
 /// it was instead of merging the kind's runs from the start again).
 const SAVE_EVERY: u32 = if cfg!(test) { 1 } else { 25 };
@@ -417,7 +456,8 @@ impl ChainDb {
         let mut runs: Vec<(u8, PathBuf)> = Vec::new();
         if let Some(bf) = backfill.filter(|b| res.bf != Some((from, *b))) {
             let mut direct = None;
-            if !self.backfill_runs(params, from, bf, tmp, stop, note, &mut runs, &mut direct)? {
+            let mut coin_asof = None;
+            if !self.backfill_runs(params, from, bf, tmp, stop, note, &mut runs, &mut direct, &mut coin_asof)? {
                 for (_, p) in &runs {
                     let _ = std::fs::remove_file(p);
                 }
@@ -429,6 +469,9 @@ impl ChainDb {
                 if let Some(i) = KINDS.iter().position(|(kind, _)| kind == k) {
                     res.counts[i] += std::fs::metadata(p).map(|m| m.len() / 64).unwrap_or(0);
                 }
+            }
+            if let Some((a, h)) = coin_asof {
+                res.asof.extend(runs.iter().filter(|(k, _)| *k == COIN).map(|(_, p)| (p.clone(), a, h)));
             }
             // Recorded: a restart from here on keeps these files and goes on after step 1.
             res.bf = Some((from, bf));
@@ -495,15 +538,44 @@ impl ChainDb {
                     note(format!("building addresses: step {} of 6, going on after the last saved row ({} bytes of key)", i + 2, a.len()));
                 }
                 let recs_total = res.counts[i];
+                // Step 4: each file's as-of point, and the coins spent above them since
+                // (crate::coinwatch): only the rows those may have made stale are looked up.
+                let file_asof: Vec<Option<u32>> = files.iter().map(|p| res.asof.iter().find(|(f, ..)| f == *p).map(|(_, a, _)| *a)).collect();
+                let mut watch = if *kind == COIN && self.addr_coin_fast_on() {
+                    crate::coinwatch::Watch::new(self, params, res.asof.iter().filter(|(f, ..)| files.contains(&f)).map(|(_, a, h)| (*a, *h)).collect())
+                } else {
+                    None
+                };
+                if let Some(w) = &mut watch {
+                    note(format!("building addresses: step 4 of 6, finding the coins spent above block {}", w.from()));
+                    let t = std::time::Instant::now();
+                    w.refresh()?;
+                    note(format!(
+                        "building addresses: step 4 of 6, coins spent above block {}: {} blocks by their undo records, {} read, {} transactions found in the tx index ({:.2} s){}",
+                        w.from(), w.by_undo, w.by_read, w.found, t.elapsed().as_secs_f64(),
+                        w.broken.as_ref().map(|b| format!("; every row looked up: {b}")).unwrap_or_default()
+                    ));
+                }
+                let t_kind = std::time::Instant::now();
                 let mut saved = |key: &[u8]| -> Result<()> {
                     res.mergeat = Some((*kind, key.to_vec()));
                     let v = res.encode();
                     self.wstore(c)?.write(|w| w.put(STATE, &k_state(c, RUNS_STATE), &v))
                 };
                 let mut recs = 0u64;
-                if !self.merge_into(c, i + 1, recs_total, *kind, table, &files, after.as_deref(), &mut saved, &mut recs, stop, &mut |s| note(format!("building addresses: step {} of 6, {s}", i + 2)))? {
+                if !self.merge_into(c, i + 1, recs_total, *kind, table, &files, &file_asof, watch.as_mut(), after.as_deref(), &mut saved, &mut recs, stop, &mut |s| note(format!("building addresses: step {} of 6, {s}", i + 2)))? {
                     return Ok(false);
                 }
+                let secs = t_kind.elapsed().as_secs_f64();
+                let looked = match &watch {
+                    Some(w) => format!(
+                        "; {} of {} looked up in the coin table{}",
+                        w.checked, w.rows, w.broken.as_ref().map(|b| format!(" ({b})")).unwrap_or_default()
+                    ),
+                    None if *kind == COIN => "; every row looked up in the coin table".into(),
+                    None => String::new(),
+                };
+                note(format!("building addresses: step {} of 6, {} written: {recs} rows in {secs:.2} s ({:.0} rows/s){looked}", i + 2, STEP_NAMES[i + 1], recs as f64 / secs.max(1e-9)));
                 // Every row step 1 recorded was read (rows skipped after a restart count too).
                 if res.bf.is_none() && recs != res.counts[i] {
                     return Err(arcade_store::StoreError::Other(format!("address build: read {recs} {} rows from the run files, step 1 recorded {}", STEP_NAMES[i + 1], res.counts[i])));
@@ -573,7 +645,19 @@ impl ChainDb {
     /// from the stored blocks (several threads), as sorted run files; address coins from the
     /// coins still unspent.
     #[allow(clippy::too_many_arguments)]
-    fn backfill_runs(&self, params: &ChainParams, from_h: u32, upto: u32, tmp: &Path, stop: &AtomicBool, note: Note, runs: &mut Vec<(u8, PathBuf)>, direct: &mut Option<crate::ixdirect::AddrDirect>) -> Result<bool> {
+    #[allow(clippy::too_many_arguments)]
+    fn backfill_runs(
+        &self,
+        params: &ChainParams,
+        from_h: u32,
+        upto: u32,
+        tmp: &Path,
+        stop: &AtomicBool,
+        note: Note,
+        runs: &mut Vec<(u8, PathBuf)>,
+        direct: &mut Option<crate::ixdirect::AddrDirect>,
+        coin_asof: &mut Option<crate::coinwatch::AsOf>,
+    ) -> Result<bool> {
         use std::sync::Mutex;
         let c = params.chain_no;
         // From the first block: every input matched to its coin by sorted joins instead of a
@@ -584,6 +668,9 @@ impl ChainDb {
                 Some((files, d)) => {
                     runs.extend(files);
                     *direct = d;
+                    // Its address coins are those unspent at `upto` on the chain it read; below
+                    // the as-of point (crate::coinwatch::ASOF_DEPTH lower) that chain can't change.
+                    *coin_asof = self.store(c).read(|r| crate::coinwatch::asof_at(r, c, upto))?;
                     self.set_step(c, 0, upto as u64, upto as u64, "blocks", 2);
                     Ok(true)
                 }
@@ -719,12 +806,19 @@ impl ChainDb {
         let mut a = acc.into_inner().unwrap();
         let pre = k_chain(c);
         let mut after: Option<Vec<u8>> = None;
+        // The coins read are unspent at the as-of point when every page shows the main chain
+        // through it and the coin table complete at or above it (crate::coinwatch).
+        let mark = self.store(c).read(|r| crate::coinwatch::asof_at(r, c, upto))?;
+        let mut holds = mark.is_some();
         loop {
             if stop.load(Ordering::Relaxed) {
                 *runs = a.files;
                 return Ok(false);
             }
             let page = self.store(c).read(|r| {
+                if let Some(m) = &mark {
+                    holds &= crate::coinwatch::asof_holds(r, c, m)?;
+                }
                 let rows = r.scan_after(OUTPUTS, &pre, after.as_deref(), 50_000)?;
                 let mut out = Vec::new();
                 for (k, v) in &rows {
@@ -760,6 +854,7 @@ impl ChainDb {
         let Acc { mut bufs, mut files, .. } = a;
         flush_runs(c, "blocks", tmp, &mut bufs, &mut files)?;
         *runs = files;
+        *coin_asof = mark.filter(|_| holds);
         self.set_step(c, 0, span, span, "blocks", 2);
         Ok(true)
     }
@@ -1051,12 +1146,28 @@ impl ChainDb {
         let mut bufs: [Vec<Vec<u8>>; 4] = Default::default();
         let mut bytes = 0usize;
         let mut after = res.coins_after.clone();
+        // The coins read are unspent at the as-of point while every page shows the main chain
+        // through it and the coin table complete at or above it (crate::coinwatch). Taken at
+        // the scan's start, kept in the record; once a page fails, none for this scan.
+        if after.is_none() {
+            res.coins_asof = self.store(c).read(|r| crate::coinwatch::asof_at(r, c, hi))?;
+        }
         let mut seen = 0u64;
         loop {
             if stop.load(Ordering::Relaxed) {
                 return Ok(false);
             }
-            let page = self.store(c).read(|r| r.scan_after(OUTPUTS, &pre, after.as_deref(), LOG_PAGE))?;
+            let mark = res.coins_asof;
+            let (holds, page) = self.store(c).read(|r| {
+                let holds = match &mark {
+                    Some(m) => crate::coinwatch::asof_holds(r, c, m)?,
+                    None => false,
+                };
+                Ok((holds, r.scan_after(OUTPUTS, &pre, after.as_deref(), LOG_PAGE)?))
+            })?;
+            if !holds {
+                res.coins_asof = None;
+            }
             let Some((last, _)) = page.last() else { break };
             let last = last.clone();
             seen += page.len() as u64;
@@ -1105,6 +1216,16 @@ impl ChainDb {
             note(format!("building addresses: step 1 of 6, the unspent coins of the logged blocks ({seen} coins read, {} kept)", res.counts[2]));
         }
         flush_runs(c, "coins", tmp, &mut bufs, &mut res.files)?;
+        if let Some((a, h)) = res.coins_asof.take() {
+            let ours = format!("addr-{c}-coins-");
+            let mine: Vec<PathBuf> = res
+                .files
+                .iter()
+                .filter(|(k, p)| *k == COIN && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&ours)))
+                .map(|(_, p)| p.clone())
+                .collect();
+            res.asof.extend(mine.into_iter().map(|p| (p, a, h)));
+        }
         res.coins_after = None;
         res.coins_done = true;
         self.save_resume(c, res, false)?;
@@ -1123,6 +1244,8 @@ impl ChainDb {
         kind: u8,
         table: &str,
         files: &[&PathBuf],
+        file_asof: &[Option<u32>],
+        mut watch: Option<&mut crate::coinwatch::Watch>,
         after: Option<&[u8]>,
         saved: &mut dyn FnMut(&[u8]) -> Result<()>,
         recs_out: &mut u64,
@@ -1141,7 +1264,12 @@ impl ChainDb {
                 heap.push(std::cmp::Reverse((key_of(&rec).to_vec(), i, rec)));
             }
         }
-        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(WRITE_ROWS);
+        let write_rows = write_rows();
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(write_rows);
+        // Each row's as-of point (address coins: crate::coinwatch); a row from two files has none.
+        let mut batch_a: Vec<Option<u32>> = Vec::with_capacity(write_rows);
+        let asof_of = |i: usize| file_asof.get(i).copied().flatten();
+        let mut cur_a: Option<u32> = None;
         let mut cur: Option<Vec<u8>> = None;
         let mut written = 0u64;
         let mut writes = 0u32;
@@ -1165,23 +1293,32 @@ impl ChainDb {
                 }
             }
             cur = Some(match cur.take() {
-                Some(prev) if key_of(&prev) == key.as_slice() && kind != TXROW => combine(kind, &prev, &rec),
+                Some(prev) if key_of(&prev) == key.as_slice() && kind != TXROW => {
+                    cur_a = None;
+                    combine(kind, &prev, &rec)
+                }
                 Some(prev) => {
                     batch.push(prev);
+                    batch_a.push(cur_a);
+                    cur_a = asof_of(i);
                     rec
                 }
-                None => rec,
+                None => {
+                    cur_a = asof_of(i);
+                    rec
+                }
             });
-            if batch.len() >= WRITE_ROWS {
+            if batch.len() >= write_rows {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(false);
                 }
-                written += self.write_batch(c, kind, table, &batch)?;
+                written += self.write_batch(c, kind, table, &batch, &batch_a, watch.as_deref_mut())?;
                 writes += 1;
                 if writes.is_multiple_of(SAVE_EVERY) {
                     saved(key_of(batch.last().unwrap()))?;
                 }
                 batch.clear();
+                batch_a.clear();
                 let pct = if total > 0 { read_bytes * 100 / total } else { 100 };
                 self.set_step(c, step, recs_read.min(recs_total.max(recs_read)), recs_total.max(recs_read), "rows", 1);
                 note(format!("{} {pct}% ({written} rows)", match kind { HIST => "address history", SPEND => "spends", TXROW => "transaction index", _ => "address coins" }));
@@ -1190,51 +1327,90 @@ impl ChainDb {
         }
         if let Some(prev) = cur {
             batch.push(prev);
+            batch_a.push(cur_a);
         }
-        self.write_batch(c, kind, table, &batch)?;
+        self.write_batch(c, kind, table, &batch, &batch_a, watch)?;
         *recs_out = recs_read;
         Ok(true)
     }
 
-    fn write_batch(&self, c: u16, kind: u8, table: &str, batch: &[Vec<u8>]) -> Result<u64> {
+    /// Write one batch of a kind's rows. Address coins are kept only while the coin is unspent:
+    /// each row's coin is looked up in the coin table in the same write, except the rows the
+    /// watch vouches for (crate::coinwatch: their coins can't have been spent since their as-of
+    /// point); `batch_a` holds each row's as-of height.
+    fn write_batch(&self, c: u16, kind: u8, table: &str, batch: &[Vec<u8>], batch_a: &[Option<u32>], mut watch: Option<&mut crate::coinwatch::Watch>) -> Result<u64> {
         if batch.is_empty() {
             return Ok(0);
         }
-        // An address coin is kept only while the coin is unspent: C|SID(21)|B|P|vout -> C|B|P|vout.
+        // An address coin's coin: C|SID(21)|B|P|vout -> C|B|P|vout.
         let coin_key = |k: &[u8]| -> Vec<u8> {
             let mut o = k[..2].to_vec();
             o.extend_from_slice(&k[23..]);
             o
         };
+        // The rows to look up (None: every row).
+        let mut look: Option<Vec<bool>> = None;
         if kind == COIN {
-            // Fault the coins in from several threads first (the database may not fit in memory).
-            let threads = crate::cpushare::threads(crate::cpushare::all_cores().min(8));
-            let per = batch.len().div_ceil(threads);
-            std::thread::scope(|sc| {
-                for part in batch.chunks(per) {
-                    sc.spawn(move || {
-                        let _ = self.store(c).read(|r| {
-                            for rec in part {
-                                let _ = r.get(OUTPUTS, &coin_key(key_of(rec)));
-                            }
-                            Ok(())
-                        });
-                    });
+            if let Some(w) = watch.as_deref_mut() {
+                if w.refresh()? {
+                    look = Some(
+                        batch
+                            .iter()
+                            .enumerate()
+                            .map(|(i, rec)| {
+                                let height = val_of(rec).get(8..12).map(|h| u32::from_le_bytes(h.try_into().unwrap()));
+                                height.is_none_or(|h| w.needs_lookup(&coin_key(key_of(rec)), h, batch_a.get(i).copied().flatten()))
+                            })
+                            .collect(),
+                    );
                 }
-            });
+            }
+            // Fault those coins in from several threads first (the database may not fit in memory).
+            let todo: Vec<&Vec<u8>> = batch.iter().enumerate().filter(|(i, _)| look.as_ref().is_none_or(|l| l[*i])).map(|(_, r)| r).collect();
+            if !todo.is_empty() {
+                let threads = crate::cpushare::threads(crate::cpushare::all_cores().min(8));
+                let per = todo.len().div_ceil(threads);
+                std::thread::scope(|sc| {
+                    for part in todo.chunks(per) {
+                        sc.spawn(move || {
+                            let _ = self.store(c).read(|r| {
+                                for rec in part {
+                                    let _ = r.get(OUTPUTS, &coin_key(key_of(rec)));
+                                }
+                                Ok(())
+                            });
+                        });
+                    }
+                });
+            }
         }
-        self.wstore(c)?.write(|w| {
-            let mut n = 0;
-            for rec in batch {
+        let vouch_by = watch.as_deref();
+        let (n, checked) = self.wstore(c)?.write(|w| {
+            // Checked again in this write: a block connected since the refresh, or a reorg, and
+            // every row is looked up.
+            let vouch = match (&look, vouch_by) {
+                (Some(_), Some(wt)) => wt.vouches(w)?,
+                _ => false,
+            };
+            let (mut n, mut checked) = (0u64, 0u64);
+            for (i, rec) in batch.iter().enumerate() {
                 let k = key_of(rec);
-                if kind == COIN && w.get(OUTPUTS, &coin_key(k))?.is_none() {
-                    continue;
+                if kind == COIN && (!vouch || look.as_ref().is_some_and(|l| l[i])) {
+                    checked += 1;
+                    if w.get(OUTPUTS, &coin_key(k))?.is_none() {
+                        continue;
+                    }
                 }
                 w.put(table, k, val_of(rec))?;
                 n += 1;
             }
-            Ok(n)
-        })
+            Ok((n, checked))
+        })?;
+        if let Some(w) = watch {
+            w.rows += batch.len() as u64;
+            w.checked += checked;
+        }
+        Ok(n)
     }
 
     /// Delete the built log rows; the chain is done when none are left.

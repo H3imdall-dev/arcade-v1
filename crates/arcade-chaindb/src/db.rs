@@ -601,6 +601,9 @@ pub struct ChainDb {
     /// Address builds from the first block join inputs to coins by sorted runs (crate::ixinit)
     /// instead of a lookup per input: on unless ARCADE_ADDR_JOIN=0, or set_addr_join.
     addr_join: std::sync::atomic::AtomicBool,
+    /// Step 4 of the address build looks up only the rows a spend above the as-of point may
+    /// have made stale (crate::coinwatch): 0 env (ARCADE_ADDR_COIN_FAST, on unless 0), 1 off, 2 on.
+    pub(crate) addr_coin_fast: std::sync::atomic::AtomicU8,
     /// Passes over the stored blocks set the file's map to read ahead while they run
     /// (arcade_store::Streaming): on unless ARCADE_STREAM_READS=0, or set_stream_reads.
     stream_reads: std::sync::atomic::AtomicBool,
@@ -760,6 +763,7 @@ impl ChainDb {
             cache_bytes: std::sync::atomic::AtomicUsize::new(cache_budget()),
             addr_progress: Default::default(),
             addr_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_ADDR_JOIN").map(|v| v != "0").unwrap_or(true)),
+            addr_coin_fast: std::sync::atomic::AtomicU8::new(0),
             stream_reads: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_STREAM_READS").map(|v| v != "0").unwrap_or(true)),
             init_one_pass: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_ONE_PASS").map(|v| v != "0").unwrap_or(true)),
             init_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_JOIN").map(|v| v != "0").unwrap_or(true)),
@@ -796,6 +800,7 @@ impl ChainDb {
             cache_bytes: std::sync::atomic::AtomicUsize::new(0),
             addr_progress: Default::default(),
             addr_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_ADDR_JOIN").map(|v| v != "0").unwrap_or(true)),
+            addr_coin_fast: std::sync::atomic::AtomicU8::new(0),
             stream_reads: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_STREAM_READS").map(|v| v != "0").unwrap_or(true)),
             init_one_pass: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_ONE_PASS").map(|v| v != "0").unwrap_or(true)),
             init_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_JOIN").map(|v| v != "0").unwrap_or(true)),
