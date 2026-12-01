@@ -10,7 +10,7 @@
 const INSC = (() => {
   const CHAINS = { doge: "Dogecoin", pep: "Pepecoin", peptest: "Pepecoin testnet", dgb: "DigiByte", flop: "Flopcoin", wjk: "Wojakcoin", shic: "Shibacoin" };
   const MAX = 400000;
-  const st = { view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map() };
+  const st = { mesh: false, view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map() };
   // Pictures inscribed from this window, kept here (small ones in this browser too): a borrowed chain's index may
   // not be readable here, and the picture is the file that was sent.
   const OWN = "arcade.insc.pics";
@@ -228,7 +228,9 @@ const INSC = (() => {
     const all = (await api("ord.inscribe_list", { limit: 200 })).inscriptions || [];
     if (!all.length) { box.replaceChildren(h("p", { class: "insc-hint" }, "Nothing inscribed from here yet.")); return; }
     const badge = { confirmed: "inscribed", sent: "sent", waiting: "going out", stopped: "stopped" };
-    box.replaceChildren(h("div", { class: "insc-grid" }, ...all.map((j) => {
+    // A picture this arcade's own ord index doesn't hold yet (still being built, or not kept) came from an arcade keeping it.
+    const note = st.mesh ? h("p", { class: "insc-hint" }, "Some pictures here come from other arcades on the mesh: this arcade's own inscription index doesn't hold them yet (still being built, or not kept here).") : "";
+    box.replaceChildren(note, h("div", { class: "insc-grid" }, ...all.map((j) => {
       const pic = st.pics.get(j.id) || own[j.id];
       const img = pic ? h("img", { src: pic, alt: "" }) : h("span", { class: "insc-tile big" }, String(j.content_type || "").split("/")[1]?.slice(0, 5) || "file");
       if (!pic && j.state === "confirmed" && String(j.content_type || "").startsWith("image/")) loadPic(j);
@@ -245,8 +247,14 @@ const INSC = (() => {
     st.pics.set(j.id, "");
     try {
       const r = await api("explorer.inscription", { chain: j.chain, id: j.id });
-      const d = r && r.content && r.content.data;
-      if (d && d.startsWith("data:image/")) { st.pics.set(j.id, d); if (st.view === "mine") drawMine(); }
+      const c = (r && r.content) || {};
+      // Small pictures come inline; bigger ones (and any from another arcade over 96 KB) as this arcade's /content/ link.
+      const d = c.data && c.data.startsWith("data:image/") ? c.data : c.kind === "image" && c.src ? c.src : "";
+      if (d) {
+        st.pics.set(j.id, d);
+        if (r._mesh) st.mesh = true;
+        if (st.view === "mine") drawMine();
+      }
     } catch { /* not readable here yet */ }
   }
 

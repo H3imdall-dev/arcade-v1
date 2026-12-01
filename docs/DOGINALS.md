@@ -59,7 +59,7 @@ The window (desktop app and `/ui/`) has an **Inscribe** tab (`dist/inscribe.js`)
   - Files go one after another: the next starts once a block holds the previous one's commit, so no row of waiting transactions grows past 25. Files not started yet wait for the window; a started one finishes in the arcade on its own.
 - **Jobs:** inscriptions going out or not all in blocks yet, with a two-part bar (in blocks, sent) and **Stop** (click twice).
 - **My inscriptions:** everything inscribed from here, with its state, ID and Copy.
-  - Pictures come from the Explorer once a block holds them, or from the tab's own copy of what it sent. On a borrowed chain without an @handle, the mesh doesn't share index data.
+  - Pictures come from the Explorer once a block holds them, or from the tab's own copy of what it sent. When this arcade's ord index doesn't hold one yet (still being built, or not kept here), `explorer.inscription` asks an arcade keeping it, and the tab says some pictures came from the mesh. On a borrowed chain without an @handle, the mesh doesn't share index data.
 
 `ord.inscribe` answers after the commit and the first reveal; the background pass sends the rest, five at a time. Over a borrowed chain's lenders, sending all 25 at once held the answer for minutes.
 
