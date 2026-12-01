@@ -948,6 +948,7 @@ impl ChainDb {
         let reread = self.ixbulk.reread();
         let reread0 = self.index_init_reread_count();
         let misses0 = self.index_init_store_misses();
+        let runs0 = crate::ixdirect::RUN_READS.load(Ordering::Relaxed);
         let (mut flushes, mut flushed_rows, mut flush_secs) = (0u32, 0u64, 0f64);
         let mut last_flush = Instant::now();
         // Write the overlay: one write transaction, every table in key order, with the index's height.
@@ -1066,7 +1067,13 @@ impl ChainDb {
             self.ixbulk.store_misses.fetch_add(over.take_misses(), Ordering::Relaxed);
             self.set_progress(c, |p| {
                 p.pass.at = (h - first) as u64;
-                p.pass.note = format!("{} coins carry rows · {} blocks written, {} MB of rows in memory", live.len(), stored - from, over.bytes() >> 20);
+                p.pass.note = format!(
+                    "{} coins carry rows · {} blocks written, {} MB of rows in memory · {} run-file reads",
+                    live.len(),
+                    stored - from,
+                    over.bytes() >> 20,
+                    crate::ixdirect::RUN_READS.load(Ordering::Relaxed) - runs0
+                );
             });
             note(format!("index init · {name}: block {} of {to} ({} coins carry rows, {} MB of rows in memory)", h - 1, live.len(), over.bytes() >> 20));
             if h > to || over.bytes() >= over_max || last_flush.elapsed() >= CHECKPOINT {
@@ -1116,9 +1123,9 @@ impl ChainDb {
         let (ran1, values1) = self.index_init_counts();
         let secs = t0.elapsed().as_secs_f64();
         let line = format!(
-            "index init · {name} pass: blocks {from}..={to} ({span}) in {secs:.1}s ({:.0} blocks/s), {} transactions through the index ({matter_txs} that matter, {} read from their blocks again), {} spent values looked up, {} coins carry rows; {flushed_rows} rows written in {flushes} sorted write{} ({flush_secs:.1}s); {} store reads found nothing (key filters: {} MB)",
+            "index init · {name} pass: blocks {from}..={to} ({span}) in {secs:.1}s ({:.0} blocks/s), {} transactions through the index ({matter_txs} that matter, {} read from their blocks again), {} spent values looked up, {} coins carry rows; {flushed_rows} rows written in {flushes} sorted write{} ({flush_secs:.1}s); {} store reads found nothing (key filters: {} MB); {} run-file reads",
             span as f64 / secs.max(0.001), ran1 - ran0, self.index_init_reread_count() - reread0, values1 - values0, live.len(), if flushes == 1 { "" } else { "s" },
-            self.index_init_store_misses() - misses0, over.tracking_bytes() >> 20
+            self.index_init_store_misses() - misses0, over.tracking_bytes() >> 20, crate::ixdirect::RUN_READS.load(Ordering::Relaxed) - runs0
         );
         eprintln!("{} {line}", params.name);
         let _ = self.init_add_timing(c, &line);

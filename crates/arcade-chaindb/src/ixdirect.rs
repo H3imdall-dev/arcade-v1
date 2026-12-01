@@ -359,14 +359,23 @@ fn hash2(key: &[u8]) -> (u64, u64) {
     (mix(h), mix(h ^ 0x9E37_79B9_7F4A_7C15) | 1)
 }
 
+/// A run filter's bits per key and hashes per key: about 1 in 50,000 keys not in the run passes
+/// it. Most keys the pass asks the runs for are in none of them (a new inscription's id and
+/// number, read before they are written), and each one a filter lets through is a read of a
+/// run file at random. At 12 bits and 6 hashes (1 in 270 a run) with 25 runs, about one such
+/// key in 11 cost a read: on Dogecoin's spinning-disk build (node 2, 2026-12-01) ~120 reads a
+/// second, the drive's whole share of the pass.
+const BLOOM_BITS: u64 = 24;
+const BLOOM_HASHES: u64 = 12;
+
 impl Bloom {
     fn new(rows: u64) -> Bloom {
-        Bloom(vec![0u64; ((rows * 12).div_ceil(64) as usize).max(1)])
+        Bloom(vec![0u64; ((rows * BLOOM_BITS).div_ceil(64) as usize).max(1)])
     }
     fn bits(&self, key: &[u8]) -> impl Iterator<Item = u64> {
         let (a, b) = hash2(key);
         let n = self.0.len() as u64 * 64;
-        (0..6u64).map(move |i| a.wrapping_add(b.wrapping_mul(i)) % n)
+        (0..BLOOM_HASHES).map(move |i| a.wrapping_add(b.wrapping_mul(i)) % n)
     }
     fn add(&mut self, key: &[u8]) {
         for i in self.bits(key).collect::<Vec<_>>() {
@@ -383,6 +392,9 @@ impl Bloom {
 struct Run {
     path: PathBuf,
     sparse: Vec<(Vec<u8>, u64)>,
+    /// The last key (none in an empty run): a key above it is not looked for (a new
+    /// inscription's number is above every run's).
+    last: Option<Vec<u8>>,
     end: u64,
     bloom: Bloom,
     rows: u64,
@@ -393,6 +405,7 @@ struct RunWriter {
     path: PathBuf,
     f: BufWriter<std::fs::File>,
     sparse: Vec<(Vec<u8>, u64)>,
+    last: Option<Vec<u8>>,
     at: u64,
     bloom: Bloom,
     rows: u64,
@@ -401,7 +414,7 @@ struct RunWriter {
 impl RunWriter {
     /// `rows`: how many records will come at most (the filter's size).
     fn create(path: &Path, rows: u64) -> Result<RunWriter> {
-        Ok(RunWriter { path: path.to_path_buf(), f: BufWriter::with_capacity(1 << 20, std::fs::File::create(path).map_err(io)?), sparse: Vec::new(), at: 0, bloom: Bloom::new(rows), rows: 0 })
+        Ok(RunWriter { path: path.to_path_buf(), f: BufWriter::with_capacity(1 << 20, std::fs::File::create(path).map_err(io)?), sparse: Vec::new(), last: None, at: 0, bloom: Bloom::new(rows), rows: 0 })
     }
 
     fn push(&mut self, k: &[u8], v: &[u8]) -> Result<()> {
@@ -409,6 +422,7 @@ impl RunWriter {
             self.sparse.push((k.to_vec(), self.at));
         }
         self.bloom.add(k);
+        self.last = Some(k.to_vec());
         self.f.write_all(&((2 + k.len() + v.len()) as u32).to_be_bytes()).map_err(io)?;
         self.f.write_all(&(k.len() as u16).to_be_bytes()).map_err(io)?;
         self.f.write_all(k).map_err(io)?;
@@ -422,7 +436,7 @@ impl RunWriter {
         let file = self.f.into_inner().map_err(|e| io(e.into_error()))?;
         // On disk before the write that records it.
         file.sync_all().map_err(io)?;
-        Ok(Run { path: self.path, sparse: self.sparse, end: self.at, bloom: self.bloom, rows: self.rows })
+        Ok(Run { path: self.path, sparse: self.sparse, last: self.last, end: self.at, bloom: self.bloom, rows: self.rows })
     }
 }
 
@@ -463,13 +477,19 @@ impl Run {
         for k in &all {
             bloom.add(k);
         }
-        Ok(Run { path: path.to_path_buf(), sparse: keys, end, bloom, rows: n })
+        Ok(Run { path: path.to_path_buf(), sparse: keys, last: all.pop(), end, bloom, rows: n })
+    }
+
+    /// Whether `key` may be in this run (else it surely isn't, and nothing is read).
+    fn may_have(&self, key: &[u8]) -> bool {
+        self.last.as_deref().is_some_and(|l| key <= l) && self.sparse.first().is_some_and(|(f, _)| key >= f.as_slice()) && self.bloom.has(key)
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if !self.bloom.has(key) {
+        if !self.may_have(key) {
             return Ok(None);
         }
+        RUN_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let i = self.sparse.partition_point(|(k, _)| k.as_slice() <= key);
         if i == 0 {
             return Ok(None);
@@ -511,8 +531,12 @@ pub(crate) struct OrdRuns {
     found: RefCell<Found>,
 }
 
-/// (family, key) -> value.
-type Found = std::collections::HashMap<(u8, Vec<u8>), Vec<u8>>;
+/// (family, key) -> value, or None: no run holds it though a filter let it through (asked
+/// again, a new inscription's id is: is it indexed, then its two writes).
+type Found = std::collections::HashMap<(u8, Vec<u8>), Option<Vec<u8>>>;
+
+/// Reads of run files for a lookup, since the start (how much of the pass is random reads).
+pub(crate) static RUN_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Found rows remembered at most (then forgotten, all at once).
 const FOUND_MAX: usize = 200_000;
@@ -572,21 +596,27 @@ impl OrdRuns {
         if fams[fam].is_empty() {
             return Ok(None);
         }
+        // Most keys asked for are in no run, and no filter lets them through: nothing to remember.
+        if !fams[fam].iter().any(|r| r.may_have(key)) {
+            return Ok(None);
+        }
         let ck = (fam as u8, key.to_vec());
         if let Some(v) = self.found.borrow().get(&ck) {
-            return Ok(Some(v.clone()));
+            return Ok(v.clone());
         }
+        let mut v = None;
         for r in fams[fam].iter().rev() {
-            if let Some(v) = r.get(key)? {
-                let mut found = self.found.borrow_mut();
-                if found.len() >= FOUND_MAX {
-                    found.clear();
-                }
-                found.insert(ck, v.clone());
-                return Ok(Some(v));
+            if let Some(x) = r.get(key)? {
+                v = Some(x);
+                break;
             }
         }
-        Ok(None)
+        let mut found = self.found.borrow_mut();
+        if found.len() >= FOUND_MAX {
+            found.clear();
+        }
+        found.insert(ck, v.clone());
+        Ok(v)
     }
 
     /// Take the four tables' rows out of `over` into new runs (on disk when this returns), and
@@ -973,5 +1003,34 @@ impl ChainDb {
         let _ = self.init_add_timing(c, &line);
         self.set_direct_progress(c, "ord", None);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    /// A run answers every key it holds, and turns away nearly every key it doesn't without a
+    /// read: a key outside its first..last by the range, the rest by the filter (1 in 50,000 or
+    /// so get through). Read back after a restart, it turns away the same keys.
+    #[test]
+    fn a_run_reads_only_for_keys_it_may_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = |i: u64| (i * 2 + 1_000_000).to_be_bytes().to_vec();
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..100_000u64).map(|i| (key(i), i.to_le_bytes().to_vec())).collect();
+        let path = dir.path().join(run_name(b'N', 1));
+        let written = Run::write(&path, &rows).unwrap();
+        let opened = Run::open(&path).unwrap();
+        for run in [&written, &opened] {
+            assert_eq!(run.last.as_deref(), Some(key(99_999).as_slice()));
+            for i in (0..100_000u64).step_by(997) {
+                assert_eq!(run.get(&key(i)).unwrap(), Some(i.to_le_bytes().to_vec()));
+            }
+            // Above the last key and below the first: never a read (a new inscription's number).
+            assert!((0..10_000u64).all(|i| !run.may_have(&key(100_000 + i)) && !run.may_have(&(i * 2 + 1).to_be_bytes())));
+            // Odd keys inside the range are in no run: the filter lets almost none through.
+            let through = (0..99_999u64).filter(|i| run.may_have(&(i * 2 + 1_000_001).to_be_bytes())).count();
+            assert!(through < 20, "{through} of 99,999 absent keys passed the filter");
+        }
     }
 }
