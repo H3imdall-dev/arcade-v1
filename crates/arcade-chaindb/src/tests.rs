@@ -948,6 +948,67 @@ fn address_coins_without_a_lookup_each_match() {
     }
 }
 
+/// A build cut where step 4 begins, its record then made as an older build wrote it (no as-of
+/// lines), blocks spending old coins connected, the build run again: tables and notes.
+fn old_record_run(producer: char, fast: bool) -> (Vec<Vec<(Vec<u8>, Vec<u8>)>>, Vec<String>) {
+    let f = fixture();
+    let c = f.p.chain_no;
+    let ch = coin_fast_chain(&f.g, producer == 'G');
+    if producer == 'G' {
+        f.db.connect_blocks_with(f.p, &ch.base, true, true).unwrap();
+    } else {
+        f.db.set_addresses_off(c).unwrap();
+        f.db.connect_blocks(f.p, &ch.base).unwrap();
+        f.db.set_addresses_on(c).unwrap();
+        f.db.set_addr_join(producer == 'J');
+    }
+    f.db.connect_blocks(f.p, &ch.pre).unwrap();
+    f.db.set_addr_coin_fast(Some(fast));
+    let tmp = f._dir.path().join("tmp");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    assert!(!f.db.build_addresses(f.p, &tmp, &stop, &mut |s| {
+        if s.contains("spends written") {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }).unwrap());
+    let k = k_state(c, crate::addrbuild::RUNS_STATE);
+    let rec = f.db.store(c).read(|r| r.get(STATE, &k)).unwrap().unwrap();
+    let rec = String::from_utf8(rec).unwrap();
+    assert!(rec.contains("\nasof ") || producer != 'J', "a new record has as-of lines: {rec}");
+    let old: String = rec.lines().filter(|l| !l.starts_with("asof ") && !l.starts_with("coinsasof ")).map(|l| format!("{l}\n")).collect();
+    f.db.wstore(c).unwrap().write(|w| w.put(STATE, &k, old.as_bytes())).unwrap();
+    f.db.connect_blocks(f.p, &ch.during).unwrap();
+    stop.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut notes = Vec::new();
+    assert!(f.db.build_addresses(f.p, &tmp, &stop, &mut |s| notes.push(s)).unwrap());
+    let mut t = address_tables(&f.db);
+    t.push(f.db.scan_all(TXS).unwrap());
+    (t, notes)
+}
+
+/// A record written before the as-of points: the join's address coins get theirs from the
+/// record's target (the shortcut, the same tables); the coin scans' and the lookups' files don't
+/// (every row looked up).
+#[test]
+fn address_coins_of_an_older_record() {
+    for producer in ['J', 'L', 'G'] {
+        let (on, notes) = old_record_run(producer, true);
+        let (off, _) = old_record_run(producer, false);
+        assert_eq!(on, off, "{producer}: the same tables");
+        let line = notes.iter().rev().find(|s| s.contains("address coins written")).unwrap();
+        eprintln!("{producer} older record: {line}");
+        let derived = notes.iter().any(|s| s.contains("of the join from an older build"));
+        if producer == 'J' {
+            let t = line.split("; ").nth(1).unwrap();
+            let mut w = t.split(' ');
+            let (looked, of) = (w.next().unwrap().parse::<u64>().unwrap(), w.nth(1).unwrap().parse::<u64>().unwrap());
+            assert!(derived && looked < of, "{producer}: {line}");
+        } else {
+            assert!(!derived && line.contains("every row looked up"), "{producer}: {line}");
+        }
+    }
+}
+
 /// The address build from the stored blocks by sorted joins (crate::ixinit) writes exactly the
 /// tables the build that looks each input's coin up writes, and those of a live sync.
 #[test]

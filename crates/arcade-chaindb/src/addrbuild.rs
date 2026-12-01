@@ -452,6 +452,25 @@ impl ChainDb {
             }
             note(format!("building addresses: {} logged address-coin run files dropped (made from the coin table instead)", old.len()));
         }
+        // A record from before the as-of points (crate::coinwatch): the join's address coins
+        // (`addr-<c>-join-B-*`, only ever made with `bf` recorded, `upto` = the join's target) are
+        // the coins unspent at that target on the chain the join read; its as-of point is
+        // derived as a new record's is. The other kinds of files stay looked up row by row.
+        if let Some((_, target)) = res.bf {
+            let ours = format!("addr-{c}-join-B-");
+            let old: Vec<PathBuf> = res
+                .files
+                .iter()
+                .filter(|(k, p)| *k == COIN && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&ours)) && !res.asof.iter().any(|(f, ..)| f == p))
+                .map(|(_, p)| p.clone())
+                .collect();
+            if !old.is_empty() {
+                if let Some((a, h)) = self.store(c).read(|r| crate::coinwatch::asof_at(r, c, target))? {
+                    note(format!("building addresses: {} address-coin run files of the join from an older build: as of block {a}", old.len()));
+                    res.asof.extend(old.into_iter().map(|p| (p, a, h)));
+                }
+            }
+        }
         self.addr_progress.lock().unwrap().insert(c, Default::default());
         let mut runs: Vec<(u8, PathBuf)> = Vec::new();
         if let Some(bf) = backfill.filter(|b| res.bf != Some((from, *b))) {
