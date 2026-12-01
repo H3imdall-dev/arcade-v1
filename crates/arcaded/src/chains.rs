@@ -1464,7 +1464,7 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
                         for (i, st) in steps.iter().enumerate() {
                             let name = format!("Addresses · {} {}", i + 1, arcade_chaindb::addrbuild::STEP_NAMES[i]);
                             let pct = if st.state == 2 { 100.0 } else if st.total > 0 { st.done as f64 * 100.0 / st.total as f64 } else { 0.0 };
-                            let rate = if st.state == 1 { stage_rate(p.key, &name, st.done) } else { None };
+                            let rate = if st.state == 1 { stage_rate(p.key, &name, Some(st.done)) } else { None };
                             let unit = if st.unit.is_empty() { "rows" } else { st.unit };
                             let detail = match st.state {
                                 2 => "done".to_string(),
@@ -1496,7 +1496,8 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
             let (detail, _done, pct) = crate::collsvc::note(c);
             let mut row = json!({"name": label(p, ix), "index": ix, "detail": detail, "pct": pct, "at": null, "group": "ord"});
             // It reads the ord index: nothing to read while that is being built.
-            if let Some(ord) = stages.iter().find(|s| s["index"] == "ord" && s["state"] == "waiting").filter(|_| pct == 0.0) {
+            // (Its own figure, "read as far as the ord index", was 99.9 % of nearly nothing.)
+            if let Some(ord) = stages.iter().find(|s| s["index"] == "ord" && s["state"] == "waiting") {
                 row["state"] = json!("waiting");
                 row["waiting_for"] = ord["name"].clone();
             }
@@ -1560,28 +1561,37 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
         }
         stages.push(json!({"name": "Your share", "detail": d, "pct": 100.0, "at": 0, "of": 0, "info": true}));
     }
-    // Blocks per second for each stage that moves through heights.
-    for st in stages.iter_mut() {
-        if st["info"] == true || st["at"].is_null() {
-            continue;
-        }
-        let name = st["name"].as_str().unwrap_or("").to_string();
-        let at = st["at"].as_u64().unwrap_or(0);
-        if let Some(r) = stage_rate(key, &name, at) {
-            st["rate"] = json!((r * 10.0).round() / 10.0);
-        }
-    }
     // The watchdog's line (waiting on X for T, or a stall and what was done) on each bar.
     for st in stages.iter_mut() {
         let id = if st["name"] == "Blocks" { Some("blocks".to_string()) } else { st["index"].as_str().map(str::to_string) };
         if let Some(t) = id.and_then(|id| crate::watchdog::stage_text(key, &id)) {
             let d = st["detail"].as_str().unwrap_or("").to_string();
-            st["detail"] = json!(if d.is_empty() { t } else { format!("{d} · {t}") });
+            // (The watchdog's line may quote the detail: then it stands alone, not said twice.)
+            st["detail"] = json!(if d.is_empty() || t.contains(&d) { t } else { format!("{d} · {t}") });
         }
     }
     // Each row's state, the row being worked on, and the overall figure by what the steps cost
     // (crate::progress; docs/INITSYNC.md "Progress bars").
     let (mut overall, mut eta) = crate::progress::finish_live(&mut stages, key, node.chain.init_active(c), init == Some(arcade_chaindb::initsync::Phase::Done));
+    // Blocks per second for each running stage that moves through heights. A row that waits or
+    // is done has no speed, and forgets its samples: the jump when it starts (a bulk build
+    // going on from where it was) is not a speed either.
+    for st in stages.iter_mut() {
+        if st["info"] == true || st["at"].is_null() {
+            continue;
+        }
+        let name = st["name"].as_str().unwrap_or("").to_string();
+        if st["state"] != "running" {
+            stage_rate(key, &name, None);
+            if let Some(o) = st.as_object_mut() {
+                o.remove("rate");
+            }
+            continue;
+        }
+        if let Some(r) = stage_rate(key, &name, st["at"].as_u64()) {
+            st["rate"] = json!((r * 10.0).round() / 10.0);
+        }
+    }
     // Headers only: done when the best header reaches the network's height.
     if mode == "light" {
         let hdr = node.chain.best_header(p.chain_no).ok().flatten().and_then(|b| node.chain.header(p.chain_no, &b).ok().flatten()).map_or(0, |r| r.height as u64);
@@ -2368,12 +2378,17 @@ fn ahead_by(offers: &[(String, String, &'static str, u64)], ours: u64, gap: u64)
 }
 
 /// Blocks per second for one stage of one chain, over about the last two minutes of samples
-/// (taken whenever the status is read). None until there are 5 s of samples.
-fn stage_rate(chain: &str, stage: &str, at: u64) -> Option<f64> {
+/// (taken whenever the status is read). None until there are 5 s of samples. `at` None: the
+/// stage is not running; its samples are forgotten.
+fn stage_rate(chain: &str, stage: &str, at: Option<u64>) -> Option<f64> {
     use std::collections::{HashMap, VecDeque};
     use std::time::{Duration, Instant};
     static SAMPLES: std::sync::OnceLock<Mutex<HashMap<String, VecDeque<(Instant, u64)>>>> = std::sync::OnceLock::new();
     let mut all = SAMPLES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    let Some(at) = at else {
+        all.remove(&format!("{chain}/{stage}"));
+        return None;
+    };
     let q = all.entry(format!("{chain}/{stage}")).or_default();
     let now = Instant::now();
     // A height going back (a rebuild, a reorg) starts over.
@@ -2784,5 +2799,18 @@ mod blocked_by_tests {
         assert_eq!((v["reason"].as_str(), v["ahead"].as_u64()), (Some("queue"), Some(3)));
         assert!(blocked_by(None, None, 0, false)["why"].as_str().unwrap().contains("next"));
         assert_eq!(blocked_by(None, None, 3, true)["reason"], "queue_held");
+    }
+}
+
+#[cfg(test)]
+mod stage_rate_tests {
+    use super::stage_rate;
+
+    #[test]
+    fn a_stage_that_is_not_running_forgets_its_samples() {
+        // Waiting at 0, then going on from 153,642: no speed from the jump.
+        assert_eq!(stage_rate("ratetest", "Index init · ord", Some(0)), None);
+        assert_eq!(stage_rate("ratetest", "Index init · ord", None), None);
+        assert_eq!(stage_rate("ratetest", "Index init · ord", Some(153_642)), None, "its first sample again");
     }
 }
