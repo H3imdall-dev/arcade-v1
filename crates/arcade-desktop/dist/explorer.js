@@ -104,24 +104,39 @@
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") close(); });
 
   // ---------- pieces ----------
+  const bytes = (n) => n == null ? "" : n < 1024 ? `${fmt(n)} bytes` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} kB` : `${(n / 1048576).toFixed(1)} MB`;
+  const placeholder = (text, c) => h("div", { class: "x-ph" }, text, c && c.size != null ? h("div", { class: "faint" }, bytes(c.size)) : "");
   function preview(i, big) {
     const t = h("div", { class: big ? "x-big" : "x-thumb" });
     const c = i.content || {};
+    const type = (c.type || i.ct || "").split(";")[0];
     if (c.kind === "image") {
       const img = h("img", { src: c.src && httpBase ? httpBase + c.src : c.data, alt: `inscription ${i.n}`, loading: "lazy", decoding: "async" });
       img.onerror = () => img.replaceWith(h("div", { class: "x-ph" }, "image not available"));
       t.append(img);
     }
-    else if (c.kind === "html" && c.src && httpBase) {
+    else if ((c.kind === "html" || c.kind === "svg") && c.src && httpBase) {
       // Run sandboxed: an opaque origin, scripts only (no forms, popups or top navigation),
-      // loading only from this arcade (its CSP). An inscription's own page runs at once; a
+      // loading only this arcade's /content/ (its CSP). An SVG runs the same way: an <img>
+      // can't load the parts a recursive SVG names. An inscription's own page runs at once; a
       // thumbnail (drawn at 4x and scaled down, not taking clicks) waits for one of the
       // HTML_MAX places while it is on screen.
       if (big) t.append(htmlFrame(c.src, i.n, false));
-      else { t._src = c.src; t._n = i.n; t.append(htmlWaiting()); htmlObs.observe(t); }
+      else { t._src = c.src; t._n = i.n; t._kind = c.kind; t.append(htmlWaiting(c.kind)); htmlObs.observe(t); }
     }
-    else if (c.kind === "text" || c.kind === "html") t.append(h("pre", {}, (c.text || "").slice(0, big ? 20000 : 400)));
-    else t.append(h("div", { class: "x-ph" }, c.kind === "missing" ? "content not stored" : (c.type || "binary")));
+    else if ((c.kind === "video" || c.kind === "audio") && c.src && httpBase) {
+      // Plays from /content on the inscription's page; a list shows its type and size only (a video's
+      // bytes are rebuilt from many pieces, too slow for a page of them).
+      if (big) {
+        const m = h(c.kind, { class: "x-media " + c.kind, src: httpBase + c.src, controls: true, preload: "metadata", playsinline: true, title: `inscription ${i.n}` });
+        m.onerror = () => m.replaceWith(placeholder(`${type} · could not be played here`, c));
+        t.append(m);
+      } else t.append(placeholder(c.kind === "video" ? "▶ video" : "♪ audio", c));
+    }
+    else if (c.kind === "text" || c.kind === "html" || c.kind === "svg") t.append(h("pre", {}, (c.text || "").slice(0, big ? 20000 : 400)));
+    else if (c.kind === "missing") t.append(h("div", { class: "x-ph" }, "content not stored"));
+    // PDF, 3D models and other binaries: the type and size (↗ opens the content on its own).
+    else t.append(placeholder(type || "binary", c));
     if (!big) t.append(h("span", { class: "tag" }, (i.ct || "").split(";")[0] || "no type"));
     return t;
   }
@@ -137,14 +152,14 @@
   const HTML_MAX = 9;
   const htmlLive = new Set(), htmlWait = [];
   const htmlFrame = (src, n, mini) => h("iframe", { class: mini ? "x-html mini" : "x-html", src: httpBase + src, sandbox: "allow-scripts allow-pointer-lock", referrerpolicy: "no-referrer", title: `inscription ${n}` });
-  const htmlWaiting = () => h("div", { class: "x-ph x-wait" }, "HTML · waits its turn");
+  const htmlWaiting = (kind) => h("div", { class: "x-ph x-wait" }, `${kind === "svg" ? "SVG" : "HTML"} · waits its turn`);
   function htmlStart(t) {
     t.querySelector(".x-wait")?.replaceWith(htmlFrame(t._src, t._n, true));
     htmlLive.add(t);
   }
   function htmlStop(t) {
     if (!htmlLive.delete(t)) return;
-    t.querySelector("iframe.x-html")?.replaceWith(htmlWaiting());
+    t.querySelector("iframe.x-html")?.replaceWith(htmlWaiting(t._kind));
   }
   function htmlPump() {
     for (const t of [...htmlLive]) if (!t.isConnected) { htmlLive.delete(t); htmlObs.unobserve(t); }

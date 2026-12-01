@@ -650,7 +650,8 @@ fn blocks_page(node: &Node, req: &Value, img_links: bool) -> R {
 /// HTML page as its text and pictures over 96 KB as their type alone: those would show as raw
 /// HTML and as no picture. This computer's UI gets them as links to this arcade's
 /// /content/<id> instead, which fetches the inscription from the mesh when it isn't kept here
-/// (pictures up to 4 MB, whole pages up to 64 KB), as the previews it makes itself.
+/// (pictures up to 4 MB, whole pages up to 64 KB), as the previews it makes itself. SVG, video
+/// and audio load from there too (see [`media_kind`]).
 fn link_previews(v: &mut Value) {
     match v {
         Value::Array(a) => a.iter_mut().for_each(link_previews),
@@ -661,7 +662,13 @@ fn link_previews(v: &mut Value) {
                 let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
                 let kind = c.get("kind").and_then(|k| k.as_str()).unwrap_or("");
                 let size = c.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
-                if c.get("src").is_none() {
+                // SVG (a picture from an older arcade, or its type alone), video and audio: from /content too.
+                let media = media_kind(ct).filter(|_| size > 0 && (kind == "other" || kind == "image"));
+                if let Some(m) = media {
+                    c.insert("kind".into(), json!(m));
+                    c.insert("src".into(), json!(format!("/content/{id}")));
+                    c.remove("data");
+                } else if c.get("src").is_none() {
                     if kind == "html" {
                         c.insert("src".into(), json!(format!("/content/{id}")));
                     } else if kind == "other" && base.starts_with("image/") && size > 0 && size <= LINK_MAX {
@@ -999,7 +1006,8 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                 Some(v) => {
                     let mut v = v;
                     let id = v["id"].as_str().unwrap_or("").to_string();
-                    v["content"] = content(&x, &id, 4 << 20);
+                    // SVG, video and audio load from /content (no bytes in the answer).
+                    v["content"] = media_link(&x, &v, &id).unwrap_or_else(|| content(&x, &id, 4 << 20));
                     if x.img_links && v["content"]["kind"] == "html" {
                         v["content"]["src"] = json!(format!("/content/{id}"));
                     }
@@ -1419,7 +1427,7 @@ const LINK_MAX: u64 = 4 << 20;
 /// An image's or an HTML page's preview as a link to it on this arcade, from its record alone
 /// (no read of the chain), when the UI asked for links: images with their own body up to
 /// [`LINK_MAX`] (/ord/<chain>/<id>), HTML (/content/<id>, run in a sandboxed frame; Martin
-/// 2026-11-10).
+/// 2026-11-10), and SVG, video and audio ([`media_link`]).
 fn image_link(x: &Ctx, rec: &Value, id: &str) -> Option<Value> {
     if !x.img_links || !rec["delegate"].is_null() {
         return None;
@@ -1430,18 +1438,57 @@ fn image_link(x: &Ctx, rec: &Value, id: &str) -> Option<Value> {
     if base == "text/html" && size > 0 {
         return Some(json!({"type": ct, "kind": "html", "src": format!("/content/{id}"), "size": size}));
     }
+    if let Some(v) = media_link(x, rec, id) {
+        return Some(v);
+    }
     if !base.starts_with("image/") || size == 0 || size > LINK_MAX {
         return None;
     }
     Some(json!({"type": ct, "kind": "image", "src": format!("/ord/{}/{id}", x.p.key), "size": size}))
 }
 
-/// A list item with no preview (video, audio, models, ...): its type and size from the record,
+/// The kind of preview that loads from /content/<id> rather than from bytes in the answer: SVG
+/// runs in a sandboxed frame as HTML does (an <img> can't load the parts a recursive SVG names),
+/// video and audio play from there. None for every other type.
+pub fn media_kind(ct: &str) -> Option<&'static str> {
+    let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if base == "image/svg+xml" {
+        Some("svg")
+    } else if base.starts_with("video/") {
+        Some("video")
+    } else if base.starts_with("audio/") {
+        Some("audio")
+    } else {
+        None
+    }
+}
+
+/// An SVG, video or audio inscription's preview as a link to /content/<id> on this arcade, from
+/// its record alone, when the UI asked for links.
+fn media_link(x: &Ctx, rec: &Value, id: &str) -> Option<Value> {
+    if !x.img_links || !rec["delegate"].is_null() {
+        return None;
+    }
+    let ct = rec["ct"].as_str().unwrap_or("");
+    let size = rec["size"].as_u64().filter(|s| *s > 0)?;
+    let kind = media_kind(ct)?;
+    Some(json!({"type": ct, "kind": kind, "src": format!("/content/{id}"), "size": size}))
+}
+
+/// Types shown as text: text/*, JSON and JavaScript sent as application/*, and XML.
+pub fn is_text(ct: &str) -> bool {
+    let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    base.starts_with("text/")
+        || base.ends_with("+json")
+        || matches!(base.as_str(), "application/json" | "application/javascript" | "application/x-javascript" | "application/ecmascript" | "application/xml")
+}
+
+/// A list item with no preview (models, PDF, other binaries): its type and size from the record,
 /// without rebuilding its bytes from the chain (a video's many pieces took seconds each).
 fn no_preview(rec: &Value) -> Option<Value> {
     let ct = rec["ct"].as_str().unwrap_or("");
     let base = ct.split(';').next().unwrap_or("").trim().to_lowercase();
-    if !rec["delegate"].is_null() || base.is_empty() || base.starts_with("text/") || base == "application/json" || base.starts_with("image/") {
+    if !rec["delegate"].is_null() || base.is_empty() || is_text(ct) || base.starts_with("image/") {
         return None;
     }
     Some(json!({"type": ct, "kind": "other", "size": rec["size"]}))
@@ -1464,7 +1511,7 @@ fn content_of(x: &Ctx, id: &str, meta: Option<&Value>, cap: usize) -> Value {
     match got {
         Ok((ct, bytes)) => {
             let base = ct.split(';').next().unwrap_or("").trim().to_lowercase();
-            let text = base.starts_with("text/") || base == "application/json";
+            let text = is_text(&ct);
             let image = base.starts_with("image/");
             if text {
                 let t = String::from_utf8_lossy(&bytes[..bytes.len().min(cap.min(64 << 10))]).into_owned();
@@ -2336,6 +2383,9 @@ mod type_tests {
             {"id": id, "content": {"type": "image/webp", "kind": "other", "size": LINK_MAX + 1}},
             {"id": id, "content": {"type": "video/mp4", "kind": "other", "size": 10}},
             {"id": id, "content": {"type": "text/html", "kind": "html", "src": "/content/x", "size": 9}},
+            {"id": id, "content": {"type": "image/svg+xml", "kind": "image", "data": "data:image/svg+xml;base64,AA==", "size": 1}},
+            {"id": id, "content": {"type": "audio/mpeg", "kind": "other", "size": 10}},
+            {"id": id, "content": {"type": "application/pdf", "kind": "other", "size": 10}},
         ]});
         link_previews(&mut v);
         let it = &v["items"];
@@ -2345,8 +2395,15 @@ mod type_tests {
         assert_eq!(it[1]["content"]["src"], format!("/content/{id}"));
         assert!(it[2]["content"]["src"].is_null(), "pictures sent whole stay as they are");
         assert_eq!(it[3]["content"]["kind"], "other", "over the link limit: no picture");
-        assert_eq!(it[4]["content"]["kind"], "other");
+        assert_eq!(it[4]["content"]["kind"], "video", "video plays from /content");
+        assert_eq!(it[4]["content"]["src"], format!("/content/{id}"));
         assert_eq!(it[5]["content"]["src"], "/content/x", "a link already made stays");
+        assert_eq!(it[6]["content"]["kind"], "svg", "SVG runs in a frame, so its recursive parts load");
+        assert_eq!(it[6]["content"]["src"], format!("/content/{id}"));
+        assert!(it[6]["content"]["data"].is_null());
+        assert_eq!(it[7]["content"]["kind"], "audio");
+        assert_eq!(it[8]["content"]["kind"], "other", "PDF keeps the placeholder");
+        assert!(it[8]["content"]["src"].is_null());
         // A single inscription's page (explorer.inscription from another arcade).
         let mut one = json!({"id": id, "content": {"type": "text/html", "kind": "html", "text": "x", "size": 1}});
         link_previews(&mut one);
@@ -2360,6 +2417,20 @@ mod type_tests {
         assert!(type_matches("application/json", "json") && type_matches("application/ld+json", "json"));
         assert!(type_matches("model/gltf-binary", "model") && type_matches("application/pdf", "other") && type_matches("", "other"));
         assert!(type_matches("image/PNG", "image/png") && !type_matches("image/png", "image/webp"));
+    }
+
+    #[test]
+    fn text_and_media_kinds() {
+        use super::{is_text, media_kind};
+        for t in ["text/plain;charset=utf-8", "text/javascript", "text/css", "text/markdown", "application/json", "application/javascript", "application/ld+json"] {
+            assert!(is_text(t), "{t}");
+        }
+        assert!(!is_text("application/pdf") && !is_text("image/svg+xml") && !is_text("model/gltf-binary"));
+        assert_eq!(media_kind("image/svg+xml"), Some("svg"));
+        assert_eq!(media_kind("video/webm"), Some("video"));
+        assert_eq!(media_kind("audio/ogg"), Some("audio"));
+        assert_eq!(media_kind("image/png"), None);
+        assert_eq!(media_kind("application/pdf"), None);
     }
 }
 

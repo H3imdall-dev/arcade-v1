@@ -481,6 +481,8 @@ button.linkish { border: 0; background: none; padding: 0; font-size: 11px; color
 /* HTML inscriptions, run sandboxed in a frame; a thumbnail is drawn at 4x and scaled down. */
 .x-thumb iframe.x-html.mini { position: absolute; top: 0; left: 0; width: 400%; height: 400%; transform: scale(.25); transform-origin: 0 0; border: 0; pointer-events: none; background: #fff; }
 .x-big iframe.x-html { width: 100%; height: 100%; border: 0; background: #fff; }
+.x-big video.x-media { width: 100%; height: 100%; background: #000; }
+.x-big audio.x-media { width: 90%; }
 /* Open the content in a new window (cards and inscription pages). */
 .x-open { margin-left: auto; font: inherit; font-size: 12px; line-height: 1; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel-2); color: var(--muted); cursor: pointer; }
 .x-open:hover { border-color: var(--accent); color: var(--accent); }

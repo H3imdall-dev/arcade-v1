@@ -63,6 +63,22 @@ The window (desktop app and `/ui/`) has an **Inscribe** tab (`dist/inscribe.js`)
 
 `ord.inscribe` answers after the commit and the first reveal; the background pass sends the rest, five at a time. Over a borrowed chain's lenders, sending all 25 at once held the answer for minutes.
 
+## In the Explorer
+
+Every inscription shows by its own type, in the lists and on its page:
+
+- **Pictures** (PNG, JPEG, GIF, WebP, AVIF) as pictures.
+- **HTML and SVG** run in a sandboxed frame from `/content/<id>`: an opaque origin, scripts only, no forms, popups or
+  top navigation. An SVG runs this way too, since a picture (`<img>`) can't load the parts a recursive SVG names. In
+  a list they take turns, nine at a time.
+- **Video and audio** play from `/content/<id>` on the inscription's page; a list shows the type and size.
+- **Text** (plain, Markdown, JavaScript, CSS, JSON) as text, with its type.
+- **PDF, 3D models and other files** show their type and size; ↗ opens the content on its own.
+
+A recursive inscription loads its parts from `/content/<other id>`. That route sends an inscription with a CSP that
+lets it load only this arcade's `/content/` (by the name it was asked with, and 127.0.0.1), `data:` and `blob:`. On
+a borrowed chain, `/content` asks an arcade on the mesh for a part it doesn't keep (from this computer only).
+
 ## For apps
 
 `arcade.inscribe({format: "ord", chain, data, encoding?, contenttype?, to?, note?})` shows the cost on a card
