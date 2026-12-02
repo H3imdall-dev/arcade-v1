@@ -1553,6 +1553,15 @@ pub fn start(node: Arc<Node>) {
         .unwrap();
 }
 
+#[cfg(test)]
+pub(crate) fn mark_for_test(key: &str, borrowed: bool) {
+    if borrowed {
+        ST.runs.lock().unwrap().insert(key.to_string(), Arc::new(Run::default()));
+    } else {
+        ST.runs.lock().unwrap().remove(key);
+    }
+}
+
 pub fn is_borrowed(key: &str) -> bool {
     ST.runs.lock().unwrap().contains_key(key)
 }
