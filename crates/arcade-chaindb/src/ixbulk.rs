@@ -145,6 +145,15 @@ fn load_live(path: &Path, tag: &[u8]) -> Option<HashMap<u64, u32>> {
     (u64r(&mut r)? == sum).then_some(live)
 }
 
+/// This thread's major page faults so far (pages its reads had to fetch from disk); 0 where
+/// Linux's per-thread figures can't be read.
+fn thread_majflt() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/stat")
+        .ok()
+        .and_then(|s| s.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(9).and_then(|v| v.parse().ok())))
+        .unwrap_or(0)
+}
+
 /// The fingerprint of a coin (see the module notes on why 64 unkeyed bits are enough).
 pub fn fp(txid: &[u8], vout: u32) -> u64 {
     let a = u64::from_le_bytes(txid[..8].try_into().unwrap());
@@ -1036,6 +1045,8 @@ impl ChainDb {
         let runs0 = crate::ixdirect::RUN_READS.load(Ordering::Relaxed);
         let (mut flushes, mut flushed_rows) = (0u32, 0u64);
         // Time writing (and of it, cutting the index files' runs); cells: the note reads them between writes.
+        // The last write's figures (its line), for the note.
+        let last_write = std::cell::RefCell::new(String::new());
         let (flush_secs, cut_secs, pre_secs) = (std::cell::Cell::new(0f64), std::cell::Cell::new(0f64), std::cell::Cell::new(0f64));
         // Threads reading ahead the pages a write touches (crate::undo::prefetch); 0 or 1: none.
         let prefetch_threads: usize = std::env::var("ARCADE_INDEX_INIT_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFETCH_THREADS);
@@ -1064,6 +1075,8 @@ impl ChainDb {
                 pre_secs.set(pre_secs.get() + tp.elapsed().as_secs_f64());
                 note(format!("index init · {name}: writing blocks {}..={} to the tables in key order (about {} MB of rows)", *stored, next - 1, over.bytes() >> 20));
             }
+            let (ops0, faults0) = (ws.page_ops(), thread_majflt());
+            let tw = Instant::now();
             let rows = ws.write(|w| {
                 if let Some(s) = &dstate {
                     w.put(STATE, &dkey, s)?;
@@ -1075,6 +1088,23 @@ impl ChainDb {
                 }
                 over.flush(w)
             })?;
+            if let (Some(a), Some(b)) = (ops0, ws.page_ops()) {
+                let d = b.since(&a);
+                let line = format!(
+                    "index init · {name}: write of blocks {was}..={}: {rows} rows in {:.0}s; pages: {} new, {} copied, {} split, {} spilled, {} read back in, {} prefaulted; {} page faults read from disk",
+                    next - 1,
+                    tw.elapsed().as_secs_f64(),
+                    d.newly,
+                    d.cow,
+                    d.split,
+                    d.spill,
+                    d.unspill,
+                    d.prefault,
+                    thread_majflt().saturating_sub(faults0)
+                );
+                eprintln!("{} {line}", params.name);
+                *last_write.borrow_mut() = line;
+            }
             *stored = next;
             // What a later start takes back instead of reading every stored key again.
             if let Err(e) = save_live(&dir.join(LIVE_FILE), &resume_tag(name, next), live).and_then(|_| over.save_filters(&dir.join(FILTERS_FILE), &resume_tag(name, next))) {
@@ -1186,7 +1216,7 @@ impl ChainDb {
                 );
             });
             note(format!(
-                "index init · {name}: block {} of {to} ({} coins carry rows, {} MB of rows in memory) · since its start: {} store gets ({} found nothing), {} store scans, {} spent values looked up, {} run-file reads, {} read from their blocks again; {:.0}s waiting for the drive or CPU, {:.0}s writing ({:.0}s of it cutting index-file runs, {:.0}s reading ahead)",
+                "index init · {name}: block {} of {to} ({} coins carry rows, {} MB of rows in memory) · since its start: {} store gets ({} found nothing), {} store scans, {} spent values looked up, {} run-file reads, {} read from their blocks again; {:.0}s waiting for the drive or CPU, {:.0}s writing ({:.0}s of it cutting index-file runs, {:.0}s reading ahead){}",
                 h - 1,
                 live.len(),
                 over.bytes() >> 20,
@@ -1199,7 +1229,8 @@ impl ChainDb {
                 waited,
                 flush_secs.get(),
                 cut_secs.get(),
-                pre_secs.get()
+                pre_secs.get(),
+                last_write.borrow().split_once(": write of").map(|(_, w)| format!(" · last write of{w}")).unwrap_or_default()
             ));
             if h > to || over.bytes() >= over_max || last_flush.elapsed() >= CHECKPOINT {
                 flush(&over, &mut stored, h, note, &live)?;
