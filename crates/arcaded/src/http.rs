@@ -739,7 +739,16 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
     if let Some(rest) = path.strip_prefix("/ord/") {
         let (chain, id) = rest.split_once('/').unwrap_or(("", ""));
         let Some(cp) = crate::chains::find(chain) else { return respond(&mut s, "404 Not Found", "text/plain", &[], b"unknown chain\n") };
-        return match arcade_ledger::ord::content(&node.chain, cp, id) {
+        // Not here (a record in a group another arcade keeps on Shared storage): asked of the arcades that keep it,
+        // as /content does, from this computer only.
+        let got = arcade_ledger::ord::content(&node.chain, cp, id).or_else(|e| {
+            if is_local {
+                crate::namesites::content(node, id, true).map(|(ct, b, _)| (ct, b)).ok_or(e)
+            } else {
+                Err(e)
+            }
+        });
+        return match got {
             Ok((ct, bytes)) if ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase().starts_with("image/") => screened(
                 node,
                 &mut s,

@@ -266,6 +266,64 @@ pub fn holders(node: &Node, chain: &str, kind: &str, unit: u64) -> Vec<String> {
 
 // ---------------- what we hold ----------------
 
+/// The groups of `kind` ("ord", "tok") this arcade keeps of a chain on Shared storage; None when it keeps them all.
+pub fn own_groups(node: &Node, p: &ChainParams, kind: &str) -> Option<Vec<u8>> {
+    if node.mode_of(p.key).unwrap_or_default() != "shared" {
+        return None;
+    }
+    let share = node.share_of(p.key);
+    share[kind].as_array().map(|a| a.iter().filter_map(|g| g.as_u64().map(|g| g as u8)).collect())
+}
+
+/// A question asked of the arcades holding the groups of `kind` this arcade doesn't keep (Shared storage), each
+/// arcade once, until every such group is covered (as their announcements say) or `most` arcades were asked.
+/// (answer, arcade). Empty when this arcade keeps every group.
+pub fn ask_covering(node: &Node, p: &ChainParams, kind: &str, most: usize, q: Value) -> Vec<(Value, String)> {
+    let Some(mine) = own_groups(node, p, kind) else { return Vec::new() };
+    let mut missing: Vec<u8> = (0..arcade_ledger::ord::GROUPS as u8).filter(|g| !mine.contains(g)).collect();
+    let mut out = Vec::new();
+    let mut asked = std::collections::HashSet::new();
+    while let Some(&g) = missing.first() {
+        let mut answered = false;
+        for id in holders(node, p.net, kind, g as u64) {
+            if asked.len() >= most {
+                return out;
+            }
+            if !asked.insert(id.clone()) {
+                continue;
+            }
+            let Some(addr) = addr_of(node, &id) else { continue };
+            let Ok((r, _)) = ask(node, &addr, q.clone()) else { continue };
+            let held = node.holds.lock().unwrap().get(&id).map(|(_, c)| c[p.net].clone()).unwrap_or(Value::Null);
+            missing.retain(|x| !holds_unit(&held, kind, *x as u64));
+            out.push((r, id));
+            answered = true;
+            break;
+        }
+        if !answered {
+            missing.retain(|x| *x != g);
+        }
+    }
+    out
+}
+
+/// An owner's token balances in the tick groups this arcade doesn't keep (Shared storage): asked of the arcades
+/// holding them, at most `most` arcades. (tick, overall, transferable, from arcade).
+pub fn foreign_balances(node: &Node, p: &ChainParams, owner: &str, most: usize) -> Vec<(String, String, String, String)> {
+    let Some(mine) = own_groups(node, p, "tok") else { return Vec::new() };
+    let mut out: Vec<(String, String, String, String)> = Vec::new();
+    for (r, id) in ask_covering(node, p, "tok", most, json!({"net": p.net, "what": "bal", "arg": owner})) {
+        for t in r["tokens"].as_array().into_iter().flatten() {
+            let tick = t["tick"].as_str().unwrap_or("");
+            if mine.contains(&arcade_ledger::tokens::tick_group(tick)) || out.iter().any(|x| x.0 == tick) {
+                continue;
+            }
+            out.push((tick.to_string(), t["overall"].as_str().unwrap_or("0").to_string(), t["transferable"].as_str().unwrap_or("0").to_string(), id.clone()));
+        }
+    }
+    out
+}
+
 fn pruned_key(chain: &str) -> Vec<u8> {
     format!("pruned:{chain}").into_bytes()
 }
@@ -726,6 +784,12 @@ pub fn answer(node: &Node, link: &mut Link, h: &Value) -> Result<(), LinkError> 
                 Ok(v)
             }
             "tick" => crate::explorer::handle(node, "explorer.token", &json!({"chain": p.key, "tick": arg, "local": true, "offset": h["offset"], "n": h["n"]})),
+            // An owner's token balances, from the tick groups held here (an asker on Shared storage takes the
+            // groups it lacks).
+            "bal" => Ok(json!({
+                "tokens": arcade_ledger::tokens::balances(&node.chain, p.chain_no, arg).into_iter().map(|(t, o, tr)| json!({"tick": t, "overall": o, "transferable": tr})).collect::<Vec<_>>(),
+                "groups": own_groups(node, p, "tok").map(|g| json!(g)).unwrap_or(json!("all")),
+            })),
             // Another arcade's Explorer question (V1.0 mesh explorer): answered only from what
             // this arcade holds itself (never asked on), public explorer commands only.
             "x" => {
