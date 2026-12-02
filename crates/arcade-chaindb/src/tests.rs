@@ -2032,7 +2032,7 @@ fn pass_rows(db: &ChainDb, p: &ChainParams, tmp: &std::path::Path, note: &mut dy
         txs.push(kv);
     }
     let crate::initpass::Coins::Mem(coins) = r.coins else { panic!("the coin set in memory") };
-    (txs, coins)
+    (txs, coins.collect())
 }
 
 /// Passes over the stored blocks read ahead on a file libmdbx reads at random (one bigger than

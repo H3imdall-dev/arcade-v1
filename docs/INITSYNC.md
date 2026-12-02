@@ -369,6 +369,17 @@ pass's replay (one thread, in height order: the coin set in memory, or past its 
 the join's runs), the join's merge (one thread), the address build afterwards (its own sorted
 passes, ADDRBUILD.md).
 
+**The coin set in memory** (crate::coinset) is one record per transaction that still has coins,
+in a flat byte arena: its full txid, block number and position, and its coins (output number,
+value as varints; the script with P2PKH and P2SH packed to their 20 bytes, others as they are),
+under an open-addressing table of 8-byte slots. The coins' height comes from their block number.
+No allocation per coin; a spend rewrites the record in place and the freed bytes are taken back
+by compaction. The budget counts what the set holds (arena, table, gaps). On a synthetic
+Dogecoin-like set (20 M coins in 11.4 M transactions, skewed address reuse; `coin_set_bytes_timing`)
+it holds 87 bytes a coin (RSS) against 155 for the two hash maps it replaced, the replay's work
+per transaction is half, and the rows written at the end come from the set one at a time (peak
+1.65 GB against 5.2 GB: the older end built every row in memory first).
+
 **The build's reads are sequential.** The one pass (crate::initpass) reads the stored blocks once
 for the tx index, the rules check and the coin set while the coin set fits `ARCADE_INIT_COINS_MB`:
 no lookups at all. Past the budget, the older way looked up every input's coin in the tx index

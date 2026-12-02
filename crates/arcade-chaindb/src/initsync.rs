@@ -881,12 +881,13 @@ impl ChainDb {
             };
             // The address build's extract from the same read, when it will be built from the
             // first block by the join (docs/INDEXINIT.md §5, one pass); its readers' buffers
-            // count against the coin set's budget.
+            // have a budget of their own beside the coin set's while both fit in half the
+            // machine's memory, else they come out of the coin set's (crate::initpass).
             let fresh_addresses = tip.height == 0 && self.store(c).read(|r| Ok(r.get(STATE, &k_state(c, crate::addrbuild::OFF))?.is_none()))?;
             let extract = if fresh_addresses { self.one_pass_extract(params, to)? } else { None };
             let mut plan = plan;
             if extract.is_some() {
-                plan.budget = plan.budget.saturating_sub(crate::ixinit::OnePass::mem());
+                plan.budget = crate::initpass::beside_extract(plan.budget, crate::ixinit::OnePass::mem(), crate::initpass::mem_total());
             }
             note("build: one pass over the blocks".into());
             let p = self.init_pass_with(params, &plan, extract.as_ref(), &tmp.join("txs"), stop, &mut |s: String| note(format!("build: {s}")));
@@ -1266,7 +1267,7 @@ impl ChainDb {
             if mem.missing > 0 {
                 return Err(never_made(mem.missing));
             }
-            return Ok(Derived::Mem(mem.sorted(c)));
+            return Ok(Derived::Mem(crate::coinset::Rows::Sorted(mem.sorted(c).into_iter())));
         }
         drop(mem);
         note("the coin set is over its memory budget (ARCADE_INIT_COINS_MB): derived on disk".into());
@@ -1297,7 +1298,7 @@ impl ChainDb {
         match d {
             Derived::Mem(rows) => {
                 let n = rows.len() as u64;
-                let mut it = rows.into_iter();
+                let mut it = rows;
                 self.apply_coin_diff(params, &mut || Ok(it.next()), true, tmp, stop, note)?;
                 Ok((n, false))
             }
@@ -1315,7 +1316,7 @@ type PassResults = (Option<(Result<Derived>, std::time::Duration)>, Option<(crat
 
 /// A coin set derived and checked, not written yet: OUTPUTS rows in key order.
 enum Derived {
-    Mem(Vec<(Vec<u8>, Vec<u8>)>),
+    Mem(crate::coinset::Rows),
     Disk(Sorted, u64),
 }
 

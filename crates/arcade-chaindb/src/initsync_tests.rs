@@ -1127,6 +1127,86 @@ fn the_join_builds_what_the_older_way_builds() {
     }
 }
 
+type Tables = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
+
+/// Every table of a chain store, byte for byte, but for three STATE notes of how the build
+/// went: its timing lines, where its rules check had got to (kept while the build runs) and
+/// whether the coins were derived on disk.
+fn every_table(db: &ChainDb, c: u16) -> Tables {
+    let all = [HEADERS, HDR, HEIGHT, BLOCK_META, BLOCK_TX, TXS, OUTPUTS, SPENDS, BY_SCRIPT, SCRIPT_HIST, UNDO, STATE, MEMPOOL, MEMPOOL_SPENDS, ADDR_LOG, TXS_RUNS, JOURNAL, STAKE];
+    let (timing, rules_to, verified) = (k_state(c, INIT_TIMING), k_state(c, INIT_RULES_TO), k_state(c, "coins_verified"));
+    let how = |(k, v): (Vec<u8>, Vec<u8>)| {
+        if k == timing || k == rules_to {
+            return None;
+        }
+        let v = if k == verified { String::from_utf8(v).unwrap().replace("\"on_disk\":true", "\"on_disk\":false").into_bytes() } else { v };
+        Some((k, v))
+    };
+    all.iter().map(|t| (*t, table(db, t).into_iter().filter_map(|r| if *t == STATE { how(r) } else { Some(r) }).collect())).collect()
+}
+
+/// The coin set kept in memory to the end (crate::coinset) and the same chain over a small
+/// budget part way, carried on by the sorted join: every table byte for byte the same, with a
+/// txid made twice (its older copy kept) and blocks stored out of height order.
+#[test]
+fn the_coin_set_in_memory_and_spilled_part_way_write_the_same_tables() {
+    let g = mine(Hash256::ZERO, &[coinbase(0, None, false)], 0);
+    let cb7 = coinbase(7, None, false).txid;
+    let mut twice = vec![g.clone()];
+    let mut prev_spend: Option<Hash256> = None;
+    for h in 1..=30u32 {
+        let mut all = vec![if h == 2 || h == 4 { coinbase(7, None, false) } else { coinbase(h + 100, None, false) }];
+        if h == 6 {
+            all.push(spend_to(cb7, 0, 40));
+        }
+        if h > 6 {
+            // A chain of spends, each of the one before, and of an older coinbase.
+            let t = spend_to(prev_spend.unwrap_or(coinbase(h + 99, None, false).txid), 0, 40 - u64::from(h - 6));
+            prev_spend = Some(t.txid);
+            all.push(t);
+        }
+        let prev = twice.last().unwrap().hash();
+        twice.push(mine(prev, &all, h));
+    }
+    let base = chain(60);
+    let cases = [("coin-set chain", ruled(&base[0], |_, _| 1_000_000), base), ("a txid made twice", ruled(&g, |_, _| 50 * 100_000_000), twice)];
+    for (what, p, blocks) in cases {
+        let c = p.chain_no;
+        let to = blocks.len() as u32 - 1;
+        let run = |budget: usize| {
+            let d = tempfile::tempdir().unwrap();
+            let db = open(d.path());
+            stored_all(&db, p, &blocks);
+            let mut at: Option<u32> = None;
+            let built = db
+                .init_build(p, 0, 2, budget, &d.path().join("tmp"), &AtomicBool::new(false), &mut |s: String| {
+                    if let Some(x) = s.split("passed its memory budget at block ").nth(1) {
+                        at = x.split(';').next().and_then(|h| h.parse().ok());
+                    }
+                })
+                .unwrap();
+            assert_eq!((built.height, built.refetch, built.rules_checked), (to, 0, u64::from(to)), "{what}, budget {budget}");
+            (at, built.on_disk, built.coins, every_table(&db, c))
+        };
+        let (none, on_disk, coins, want) = run(usize::MAX);
+        assert_eq!((none, on_disk), (None, false), "{what}: in memory to the end");
+        assert!(want.iter().find(|(t, _)| *t == OUTPUTS).is_some_and(|(_, v)| v.len() as u64 == coins && coins > 0));
+        let mut part_way = 0;
+        for budget in [0, 600, 1200, 2400, 4800] {
+            let (at, on_disk, n, got) = run(budget);
+            assert!(on_disk == at.is_some() && n == coins, "{what}, budget {budget}: {at:?} {on_disk} {n}");
+            if at.is_some_and(|h| h > 1 && h < to) {
+                part_way += 1;
+            }
+            for ((t, a), (_, b)) in want.iter().zip(&got) {
+                let only = |x: &Vec<(Vec<u8>, Vec<u8>)>, y: &Vec<(Vec<u8>, Vec<u8>)>| x.iter().filter(|r| !y.contains(r)).map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), String::from_utf8_lossy(v).into_owned())).take(4).collect::<Vec<_>>();
+                assert!(a == b, "{what}, budget {budget} (spilled at {at:?}): table {t} differs: {:?} vs {:?}", only(a, b), only(b, a));
+            }
+        }
+        assert!(part_way >= 2, "{what}: spilled part way {part_way} times");
+    }
+}
+
 /// Stopped in the join (its merge, or its rules check): nothing is written, the rules checked
 /// so far are kept, and the next build checks the rest and ends as a normal sync.
 #[test]

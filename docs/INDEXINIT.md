@@ -575,9 +575,11 @@ written at `H = upto` = the build's target (stage 0, the direct plan reckoned wi
 the base: `addr_direct_plan_at`). The address build then takes that record exactly as after a
 restart: no block is read, the stream is finished (`meta`), the merges run. Only from a first
 pass that starts at block 1 on a chain with no address rows yet (the tip at 0, Addresses not
-off). Its readers' buffers (readers × 6 kinds × 64 MB, ~3 GB with 8 readers) are taken from the
-coin set's memory budget (`ARCADE_INIT_COINS_MB`), so the build's memory stays the same; a coin
-set near its budget may go to the sorted runs a little earlier. A pass cut short keeps nothing
+off). Its readers' buffers (readers × 6 kinds × 64 MB, ~3 GB with 8 readers) have a budget of
+their own beside the coin set's (`ARCADE_INIT_COINS_MB`) while both fit in half the machine's
+memory (MemTotal; `initpass::beside_extract`). Past that, or with the memory not known, they are
+taken from the coin set's budget, so the build's memory stays the same; a coin set near its
+budget may then go to the sorted runs a little earlier. A pass cut short keeps nothing
 (the next build starts the extract again). If the address build cannot use the record (another
 target, another direct plan, a file missing, the join not taken after all) it is deleted with its
 files and the blocks are read as before. Off with `ARCADE_IX_ONE_PASS=0`; it needs the records
