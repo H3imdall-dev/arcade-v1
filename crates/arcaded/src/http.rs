@@ -956,7 +956,7 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
     let seg: Vec<&str> = path.trim_start_matches('/').splitn(2, '/').collect();
     // /content/<id> asked by an app on another chain (its frame's address, the Referer): that
     // chain's inscription, from this arcade's ledger of it or from an arcade on the mesh.
-    if let (["content", id], Some(pc)) = (seg.as_slice(), r.headers.get("referer").and_then(|v| v.as_str()).and_then(crate::pagechain::of_referer).filter(|pc| pc.chain_no != node.params.chain_no)) {
+    if let (["content", id], Some(pc)) = (seg.as_slice(), r.headers.get("referer").and_then(|v| v.as_str()).and_then(crate::pagechain::of_referer).filter(|pc| pc.chain_no != node.params.chain_no || !crate::pagechain::keeps_ledger(node, pc))) {
         if !arcade_ledger::sites::is_inscription_id(&id.to_lowercase()) {
             return match crate::pagechain::content(node, pc, id) {
                 Ok(c) => screened(
@@ -1999,6 +1999,28 @@ pub(crate) mod tests {
         let a = ask(&t.node, &conf(), &get(&format!("/app/doge/{tx}?pass={key}"), ""));
         assert_eq!(status(&a), "200", "{a}");
         assert!(a.contains(&format!("'{pass}'")) && a.contains("<p>app</p>"), "{a}");
+    }
+
+    #[test]
+    fn an_app_on_a_borrowed_home_chain_comes_from_the_mesh() {
+        let (_one, t) = node();
+        // A fresh Kiko: its home chain is borrowed, so its own ledger of it is empty and its apps are a lender's.
+        let home = t.node.params;
+        let tx = "e9".repeat(32);
+        crate::pagechain::keep_for_test(home, &tx, "text/html", b"<!doctype html><p>home app</p>");
+        let refer = format!("Referer: http://127.0.0.1:8420/app/{}/{tx}\r\n", home.key);
+        // Installed (not borrowed): the home chain's own ledger, which hasn't got it.
+        crate::borrow::mark_for_test(home.key, false);
+        assert_eq!(status(&ask(&t.node, &conf(), &get(&format!("/app/{}/{tx}", home.key), ""))), "404");
+        // Borrowed: from the mesh, the frame and its /content/ parts alike.
+        crate::borrow::mark_for_test(home.key, true);
+        let a = ask(&t.node, &conf(), &get(&format!("/app/{}/{tx}", home.key), ""));
+        let c = ask(&t.node, &conf(), &get(&format!("/content/{tx}"), &refer));
+        crate::borrow::mark_for_test(home.key, false);
+        assert_eq!(status(&a), "200", "{a}");
+        assert!(a.contains("<p>home app</p>"), "{a}");
+        assert_eq!(status(&c), "200", "{c}");
+        assert!(c.contains("<p>home app</p>"), "{c}");
     }
 
     #[test]

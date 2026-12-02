@@ -42,7 +42,9 @@ pub fn of_referer(referer: &str) -> Option<&'static ChainParams> {
 /// Whether this arcade keeps chain `p`'s arcade ledger itself (else its reads come from the mesh).
 pub fn keeps_ledger(node: &Node, p: &ChainParams) -> bool {
     // (An installed ARCADE chain borrowed meanwhile, still catching up: from the mesh, as any borrowed chain.)
-    if p.chain_no == node.params.chain_no || crate::arcsvc::own(p) {
+    // The home chain is kept here only once installed: a home chain still borrowed (a fresh Kiko on Pepecoin testnet) has
+    // an empty ledger here, so its apps come from the mesh like any borrowed chain's (ASHVALE 404'd, 2026-12-01).
+    if (p.chain_no == node.params.chain_no && !crate::borrow::is_borrowed(p.key)) || crate::arcsvc::own(p) {
         return true;
     }
     node.extra.lock().unwrap().get(p.key).is_some_and(|r| r.indexes.iter().any(|i| i == "ledger")) && !crate::borrow::is_borrowed(p.key)
