@@ -585,7 +585,7 @@ files and the blocks are read as before. Off with `ARCADE_IX_ONE_PASS=0`; it nee
 
 With the extract on, the build's tx index (TXS, "build txs") is written from the extract's `t`
 runs (txid → block number | position, sorted by the whole txid) instead of runs of its own: the
-same rows, keyed by the txid's first 12 bytes, which sort as the txid does (`Sorted::as_txs_rows`;
+same rows, keyed by the txid's first 12 bytes, which sort as the txid does (`Sorted::into_txs_rows`;
 the order of one key's values may differ, which TXS, keeping every value of a key in value order,
 does not see). The files are read in place and stay for the join. On Dogecoin (420 M
 transactions) the pass no longer sorts and writes ~11.8 GB of `txs` runs (28 bytes a row) and

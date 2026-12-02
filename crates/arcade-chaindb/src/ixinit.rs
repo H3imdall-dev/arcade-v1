@@ -510,7 +510,7 @@ impl<'a> OnePass<'a> {
     /// The tx index rows from the `t` runs, in key order, once every reader is done. The files
     /// stay: the record [`OnePass::finish`] writes names them for the address build's join.
     pub(crate) fn txs_rows(&self) -> Result<Sorted> {
-        Ok(Sorted::keeping(self.runs[0].list())?.as_txs_rows(self.c))
+        Ok(Sorted::keeping(self.runs[0].list())?.into_txs_rows(self.c))
     }
 
     /// A reader is done.

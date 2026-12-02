@@ -161,7 +161,7 @@ pub struct Sorted {
     readers: Vec<BufReader<std::fs::File>>,
     heap: BinaryHeap<std::cmp::Reverse<(Vec<u8>, usize, Vec<u8>)>>,
     runs: Vec<PathBuf>,
-    /// Records keyed by a whole txid read as this chain's tx index rows ([`Sorted::as_txs_rows`]).
+    /// Records keyed by a whole txid read as this chain's tx index rows ([`Sorted::into_txs_rows`]).
     txs_of: Option<u16>,
 }
 
@@ -193,7 +193,7 @@ impl Sorted {
     /// sort as the txid does, so the rows still come in key order; rows of one key may come in
     /// another order than from runs of their own, which TXS (every value of a key kept, sorted
     /// by value) doesn't see.
-    pub(crate) fn as_txs_rows(mut self, c: u16) -> Sorted {
+    pub(crate) fn into_txs_rows(mut self, c: u16) -> Sorted {
         self.txs_of = Some(c);
         self
     }
