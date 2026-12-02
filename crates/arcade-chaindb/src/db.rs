@@ -613,6 +613,10 @@ pub struct ChainDb {
     /// chain's sealed copies, arcaded's arcseal): (chain, block hash) -> raw block. One copy on
     /// disk: a sealed block's plain body is pruned and read through this.
     sealed: std::sync::RwLock<Option<SealedReader>>,
+    /// Where a block whose body isn't here is fetched from (arcaded: other arcades, the coin's network).
+    fetcher: std::sync::RwLock<Option<SealedReader>>,
+    /// The last blocks read from a sealed copy or fetched (FETCHED_KEPT).
+    fetched: std::sync::Mutex<std::collections::VecDeque<(u16, Hash256, Arc<Vec<u8>>)>>,
     sealed_journal: std::sync::RwLock<Option<SealedJournalReader>>,
     /// Chains whose tip was wound back when the databases opened (a stop that left without
     /// writing the coin caches): chain -> (tip it had, height it was wound back to).
@@ -625,6 +629,10 @@ pub struct ChainDb {
 
 /// Reads a sealed block back: (chain number, block hash) -> its raw bytes.
 pub type SealedReader = Arc<dyn Fn(u16, &Hash256) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Blocks read from a sealed copy or fetched, kept for the next asks (one reader of a block's
+/// transactions asks once per transaction).
+const FETCHED_KEPT: usize = 16;
 /// Reads a pruned index journal record (chain, family, height) from this arcade's sealed copy.
 pub type SealedJournalReader = Arc<dyn Fn(u16, u8, u32) -> Option<Vec<u8>> + Send + Sync>;
 
@@ -752,6 +760,8 @@ impl ChainDb {
             init_one_pass: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_ONE_PASS").map(|v| v != "0").unwrap_or(true)),
             init_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_JOIN").map(|v| v != "0").unwrap_or(true)),
             sealed: Default::default(),
+            fetcher: Default::default(),
+            fetched: Default::default(),
             sealed_journal: Default::default(),
             recovered_at_start: Default::default(),
             ixsets: Default::default(),
@@ -785,6 +795,8 @@ impl ChainDb {
             init_one_pass: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_ONE_PASS").map(|v| v != "0").unwrap_or(true)),
             init_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_JOIN").map(|v| v != "0").unwrap_or(true)),
             sealed: Default::default(),
+            fetcher: Default::default(),
+            fetched: Default::default(),
             sealed_journal: Default::default(),
             recovered_at_start: Default::default(),
             ixsets: Default::default(),
@@ -1481,9 +1493,7 @@ impl ChainDb {
         let c = params.chain_no;
         let (pb, pp) = locate(w, params, &op.txid)?.ok_or_else(|| other("prevout tx not stored"))?;
         let praw = w.get(BLOCK_TX, &k_block_tx(c, pb, pp))?.ok_or_else(|| other("prevout tx missing"))?;
-        if is_pruned(&praw) {
-            return Err(other("an earlier block's body is held by other arcades (pruned here)"));
-        }
+        let praw = self.tx_body(params, pb, pp, praw)?;
         Ok(Tx::output_at(&praw, &params.format, op.vout).map_err(other)?.ok_or_else(|| other("bad prevout"))?.0)
     }
 
@@ -1624,6 +1634,15 @@ impl ChainDb {
     /// Set the reader of sealed blocks (arcaded does, at start).
     pub fn set_sealed_reader(&self, f: SealedReader) {
         *self.sealed.write().unwrap() = Some(f);
+        self.fetched.lock().unwrap().clear();
+    }
+
+    /// Set where a block whose body isn't here (pruned, no sealed copy) is fetched from:
+    /// arcaded asks the arcades that hold it, else the coin's network. What comes back is
+    /// checked against our own header before use ([`sealed_raw`](Self::sealed_raw)).
+    pub fn set_block_fetcher(&self, f: SealedReader) {
+        *self.fetcher.write().unwrap() = Some(f);
+        self.fetched.lock().unwrap().clear();
     }
 
     pub fn set_sealed_journal_reader(&self, f: SealedJournalReader) {
@@ -1667,13 +1686,54 @@ impl ChainDb {
     }
 
     /// A pruned block's bytes from this arcade's sealed copy, checked against its hash.
+    /// Else, from where the block fetcher finds it (other arcades, the coin's network). Either way the
+    /// bytes must hash to the block asked for; the last few are kept, since a reader of one block's
+    /// transactions asks for it once per transaction.
     pub(crate) fn sealed_raw(&self, c: u16, hash: &Hash256) -> Option<Vec<u8>> {
-        let f = self.sealed.read().unwrap().clone()?;
-        let raw = f(c, hash)?;
-        let h80: [u8; 80] = raw.get(..80)?.try_into().ok()?;
-        // A coin's header hashes to its id; the ARCADE chain's stand-in header carries its id.
-        let h = Header::parse(&h80);
-        (h.hash() == *hash || h.merkle_root == *hash).then_some(raw)
+        if let Some(raw) = self.fetched.lock().unwrap().iter().find(|(cc, h, _)| *cc == c && h == hash).map(|x| x.2.clone()) {
+            return Some(raw.as_ref().clone());
+        }
+        let ok = |raw: Vec<u8>| -> Option<Vec<u8>> {
+            let h80: [u8; 80] = raw.get(..80)?.try_into().ok()?;
+            // A coin's header hashes to its id; the ARCADE chain's stand-in header carries its id.
+            let h = Header::parse(&h80);
+            (h.hash() == *hash || h.merkle_root == *hash).then_some(raw)
+        };
+        let sealed = self.sealed.read().unwrap().clone();
+        let raw = sealed.and_then(|f| f(c, hash)).and_then(ok).or_else(|| {
+            let f = self.fetcher.read().unwrap().clone()?;
+            f(c, hash).and_then(ok)
+        })?;
+        let mut kept = self.fetched.lock().unwrap();
+        if kept.len() >= FETCHED_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back((c, *hash, std::sync::Arc::new(raw.clone())));
+        Some(raw)
+    }
+
+    /// Transaction `p` of block number `b`, whatever its row holds: the row itself, or for a pruned
+    /// stub the sealed copy or a fetched block ([`sealed_raw`](Self::sealed_raw)). An error when it
+    /// can be had from nowhere.
+    pub(crate) fn tx_body(&self, params: &ChainParams, b: u32, p: u32, row: Vec<u8>) -> Result<Vec<u8>> {
+        if !is_pruned(&row) {
+            return Ok(row);
+        }
+        self.sealed_tx(params, b, p).map(|t| t.raw).ok_or_else(|| other(format!("block number {b}'s body is not here, sealed or to be fetched")))
+    }
+
+    /// Every transaction of block number `b` as (position, raw), from its rows, or when any is a
+    /// pruned stub from its sealed copy or a fetched block.
+    pub(crate) fn block_bodies(&self, params: &ChainParams, b: u32, rows: Vec<(u32, Vec<u8>)>) -> Result<Vec<(u32, Vec<u8>)>> {
+        if !rows.iter().any(|(_, raw)| is_pruned(raw)) {
+            return Ok(rows);
+        }
+        let c = params.chain_no;
+        let m = self.store(c).read(|r| r.get(BLOCK_META, &k_block(c, b)))?.ok_or_else(|| other(format!("block number {b} has no header row")))?;
+        let h80: [u8; 80] = m.get(..80).and_then(|x| x.try_into().ok()).ok_or_else(|| other("short block row"))?;
+        let raw = self.sealed_raw(c, &Header::parse(&h80).hash()).ok_or_else(|| other(format!("block number {b}'s body is not here, sealed or to be fetched")))?;
+        let block = arcade_chain::Block::parse_with(&raw, &params.format).map_err(other)?;
+        Ok(block.txs.into_iter().enumerate().map(|(i, t)| (i as u32, t.raw)).collect())
     }
 
     /// A pruned block's transaction `p`, from the sealed copy (block number `b`).

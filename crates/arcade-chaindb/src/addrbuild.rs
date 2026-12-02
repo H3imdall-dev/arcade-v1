@@ -635,11 +635,9 @@ impl ChainDb {
                         let (mut n_tx, mut n_in, mut prev_bytes) = (0usize, 0usize, 0usize);
                         let Some(hv) = r.get(HEIGHT, &k_height(c, h))? else { continue };
                         let b = be_u32(&hv, 32);
-                        for (k, raw) in r.scan_prefix(BLOCK_TX, &k_block(c, b))? {
-                            if crate::db::is_pruned(&raw) {
-                                return Err(arcade_store::StoreError::Other(format!("block {h}'s transactions are not stored here (Shared storage)")));
-                            }
-                            let p = be_u32(&k, k.len() - 4);
+                        let rows: Vec<(u32, Vec<u8>)> = r.scan_prefix(BLOCK_TX, &k_block(c, b))?.into_iter().map(|(k, raw)| (be_u32(&k, k.len() - 4), raw)).collect();
+                        // A pruned block's from its sealed copy, or fetched and checked against our header.
+                        for (p, raw) in self.block_bodies(params, b, rows)? {
                             let tx = arcade_chain::Tx::parse_with(&raw, &params.format).map_err(|e| arcade_store::StoreError::Other(e.to_string()))?;
                             n_tx += 1;
                             n_in += tx.inputs.len();
@@ -655,9 +653,7 @@ impl ChainDb {
                                         return Err(arcade_store::StoreError::Other(format!("block {h}: a spent coin's transaction is missing")));
                                     };
                                     let fraw = r.get(BLOCK_TX, &k_block_tx(c, pb, pp))?.ok_or(arcade_store::StoreError::Other("a spent coin's transaction is missing".into()))?;
-                                    if crate::db::is_pruned(&fraw) {
-                                        return Err(arcade_store::StoreError::Other(format!("block {h}: a spent coin's transaction is not stored here (Shared storage)")));
-                                    }
+                                    let fraw = self.tx_body(params, pb, pp, fraw)?;
                                     prev_bytes += fraw.len();
                                     let Some((out_value, out_script)) = arcade_chain::Tx::output_at(&fraw, &params.format, inp.prevout.vout).map_err(|e| arcade_store::StoreError::Other(e.to_string()))? else { continue };
                                     let sid = script_id(out_script);

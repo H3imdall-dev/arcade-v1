@@ -391,14 +391,23 @@ pub fn may_hold_blocks(node: &Node, p: &ChainParams, id: &str, h: u32) -> bool {
 /// Blocks by hash for a chain: from arcades that hold them, else the coin's P2P network.
 /// Every block is checked against the header we already have.
 pub fn fetch_blocks(node: &Node, p: &'static ChainParams, hashes: &[Hash256]) -> Result<Vec<Block>, String> {
-    let check = |raws: Vec<Vec<u8>>| -> Result<Vec<Block>, String> {
+    Ok(fetch_checked(node, p, hashes)?.into_iter().map(|(_, b)| b).collect())
+}
+
+/// [`fetch_blocks`], each block's bytes as they came beside it (checked the same way).
+pub fn fetch_raw_blocks(node: &Node, p: &'static ChainParams, hashes: &[Hash256]) -> Result<Vec<Vec<u8>>, String> {
+    Ok(fetch_checked(node, p, hashes)?.into_iter().map(|(raw, _)| raw).collect())
+}
+
+fn fetch_checked(node: &Node, p: &'static ChainParams, hashes: &[Hash256]) -> Result<Vec<(Vec<u8>, Block)>, String> {
+    let check = |raws: Vec<Vec<u8>>| -> Result<Vec<(Vec<u8>, Block)>, String> {
         let mut out = Vec::new();
         for (raw, want) in raws.into_iter().zip(hashes) {
             let b = Block::parse_with(&raw, &p.format).map_err(|e| e.to_string())?;
             if b.id != *want || b.computed_merkle_root() != b.header.merkle_root {
                 return Err(format!("block {want} did not check out"));
             }
-            out.push(b);
+            out.push((raw, b));
         }
         if out.len() != hashes.len() {
             return Err("missing blocks".into());
