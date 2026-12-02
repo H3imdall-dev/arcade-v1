@@ -165,10 +165,17 @@ the index owns. Tests:
    (hold the rows, write them sorted) was built at once, for every table rather than three.
 2. **No separate J for ord, and W is part of the pass.** The address build keeps its own join
    and write steps (its `Addresses · 1–6` rows); ord's rows show as extract and ord.
-3. **Fingerprints are 64 bits and unkeyed, not 128 keyed.** The live set counts rows per
-   fingerprint, and the indexer's own code still looks rows up by the full outpoint, so two coins
-   sharing a fingerprint can only make a transaction be read that then changes nothing. A crafted
-   collision costs a read, never a row. Half the memory and half the stream.
+3. **Fingerprints are 40 bits and unkeyed, not 128 keyed** (64 bits until `ixstream3`). The
+   live set counts rows per fingerprint, and the indexer's own code still looks rows up by the
+   full outpoint, so two coins sharing a fingerprint can only make a transaction be read that
+   then changes nothing. A crafted collision costs a read, never a row. At about 28 million
+   live coins (Dogecoin) an input matches by chance about once in 40,000, some 33,000
+   transactions read for nothing over the whole chain. A fingerprint entry of the stream is 5
+   bytes an input, and the live set is a flat table of 6-byte slots (5 of fingerprint, 1 of
+   count; about 7 bytes a coin where a hash map took 34), so about four times the coins fit
+   the same memory before the pass hands over to the walk. A stream written before
+   (`ixstream2`, 8 bytes a fingerprint) is still read, its values cut to 40 bits; a live-set
+   resume file written before is not, and the start reads the live table once more.
 4. **`C` rows carry no envelope or body**, only the candidate flag: the pass reads a mattering
    transaction from its block by (block number, position). That is a second read of those
    transactions (in block order), which on Pepecoin, where most transactions are inscriptions, is
