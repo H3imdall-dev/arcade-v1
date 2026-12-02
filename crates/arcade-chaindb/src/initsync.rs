@@ -104,6 +104,13 @@ fn drop_body_in(w: &arcade_store::WriteTxn, params: &ChainParams, hash: &Hash256
         return Ok(());
     }
     let b = rec.b;
+    // Marked main when it was stored (write_stored_as) but never joined (no height row names
+    // it): the mark goes with the body. A joined block's mark stays until its join is undone
+    // (init_retarget), as before.
+    let joined = w.get(HEIGHT, &k_height(c, rec.height))?.is_some_and(|v| v[..32] == hash.0 && be_u32(&v, 32) == b);
+    if rec.status == STATUS_MAIN && !joined {
+        rec.status = STATUS_HEADER;
+    }
     for (k, raw) in w.scan_prefix(BLOCK_TX, &k_block(c, b))? {
         let p = be_u32(&k, k.len() - 4);
         if let Ok(txid) = row_txid(&raw, params) {
@@ -119,6 +126,27 @@ fn drop_body_in(w: &arcade_store::WriteTxn, params: &ChainParams, hash: &Hash256
     }
     rec.b = 0;
     w.put(HEADERS, &k_header(c, &hash.0), &rec.index_value())?;
+    Ok(())
+}
+
+/// The marks an init install set as it stored its blocks (write_stored_as) taken back from the
+/// blocks stored above the build's height `to`: they were never joined, and the normal sync
+/// marks those it connects. (Below `to` each height's slot holds the block the build joined:
+/// another block stored there lost its slot, and its mark, to it.) Few rows: the build's tail.
+pub(crate) fn init_unmark_above(w: &arcade_store::WriteTxn, params: &ChainParams, to: u32) -> Result<()> {
+    let c = params.chain_no;
+    let Some(base) = w.get(STATE, &k_state(c, INIT_B_BASE))?.map(|v| be_u32(&v, 0)) else { return Ok(()) };
+    let next = w.get(STATE, &k_state(c, "next_b"))?.map(|v| be_u32(&v, 0)).unwrap_or(1);
+    for b in base.saturating_add(to).saturating_add(1)..next {
+        let Some(meta) = w.get(BLOCK_META, &k_block(c, b))? else { continue };
+        let h80: [u8; 80] = meta.get(..80).and_then(|x| x.try_into().ok()).ok_or_else(|| err("short block meta"))?;
+        let id = params.block_id(&arcade_chain::Header::parse(&h80));
+        let Some(mut rec) = header_rec(w, c, &id)? else { continue };
+        if rec.b == b && rec.height > to && rec.status == STATUS_MAIN && !w.get(HEIGHT, &k_height(c, rec.height))?.is_some_and(|v| v[..32] == id.0) {
+            rec.status = STATUS_HEADER;
+            w.put(HEADERS, &k_header(c, &id.0), &rec.index_value())?;
+        }
+    }
     Ok(())
 }
 
@@ -824,8 +852,8 @@ impl ChainDb {
             }
             let t = std::time::Instant::now();
             crate::initprog::set(c, "main", 0, 2 * path.len() as u64, "rows");
-            self.join_main(params, &path, tip.height)?;
-            self.init_timed(c, &mut out, format!("build main: {} heights joined in {}", path.len(), took(t.elapsed())))?;
+            let marked = self.join_main(params, &path, tip.height)?;
+            self.init_timed(c, &mut out, format!("build main: {} heights joined in {} ({marked} header rows marked here, the rest marked as stored)", path.len(), took(t.elapsed())))?;
             self.mark_built(c, "main")?;
             done.insert("main".into());
         }
@@ -1126,6 +1154,7 @@ impl ChainDb {
             let v = format!("{{\"height\":{to},\"coins\":{},\"maker\":\"init\",\"on_disk\":{}}}", out.coins, out.on_disk);
             w.put(STATE, &k_state(c, VERIFIED), v.as_bytes())?;
             w.del(STATE, &k_state(c, TRUSTED))?;
+            init_unmark_above(w, params, to)?;
             w.put(STATE, &k_state(c, INIT), Phase::Done.as_str().as_bytes())?;
             w.put(STATE, &k_state(c, INIT_NOTE), format!("built to block {to}; the normal sync carries on").as_bytes())?;
             Ok(())

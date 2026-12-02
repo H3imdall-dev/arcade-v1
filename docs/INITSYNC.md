@@ -429,8 +429,24 @@ height order, 50,000 a batch. The headers' index is keyed by block id, so every 
 pages all over it, and each header's data was read though only its index row changes: 1 h 18 min
 for Dogecoin's 6,478,039 headers on a hard drive, 28 to 30 min for Pepecoin's 1.3 M (most of
 that build). Now: the body numbers are read in id order, the height rows written in height
-order, then the marks in id order (the index row alone). Same rows as before; a header marked
-main always has its height row already. Not timed on a real chain yet.
+order, then the marks in id order (the index row alone). Same rows as before; a header the join
+marks main always has its height row already. Not timed on a real chain yet.
+
+**Marked as stored.** Each block's index row was still written three times: by the headers phase,
+when its block was stored (its block number) and by this step (the mark). Now an init install's
+block is marked main in the write that stores it (`write_stored_as`, by height), and the join
+writes only the rows not marked yet: none on an install where the best chain kept still (the
+timing line says how many: `build main: ... (N header rows marked here, ...)`), so Dogecoin's
+6,478,039 index rows are written once less. The rows come out as before: a block that doesn't end
+on the main chain loses the mark with its body when its height's number goes to another block
+(`drop_body_in`, unless the join named it, whose undo, `init_retarget`, unmarks it as before), and
+the blocks stored above the build's height (the normal sync's) are unmarked when the build ends
+(`init_unmark_above`: the slots above base + target, a few rows). Until then a stored block
+carries the mark without its height row; only `init_retarget` reads the mark (no reader of
+headers looks at it but for `STATUS_INVALID`). Tested: the build's tables equal a normal sync's
+(`an_init_install_ends_as_a_normal_sync` also checks the join wrote no row and the tail is
+unmarked; `block_numbers_follow_heights_even_when_the_best_chain_moves`,
+`a_build_target_the_best_chain_left_is_given_up_and_its_join_undone`).
 
 ## Block passes read ahead
 

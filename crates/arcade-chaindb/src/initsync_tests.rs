@@ -275,6 +275,12 @@ fn an_init_install_ends_as_a_normal_sync() {
     db.set_init_phase(c, Phase::Build).unwrap();
     let built = build(&db, p, &d.path().join("tmp"), 5);
     assert_eq!(built.height, 35);
+    // Marked main as they were stored, so the build's join wrote no header row; the 5 above it
+    // (the normal sync's) unmarked when the build ended.
+    assert!(built.timing.iter().any(|l| l.starts_with("build main: 35 heights joined") && l.contains("(0 header rows marked here")), "{:?}", built.timing);
+    for (h, b) in blocks.iter().enumerate().skip(1) {
+        assert_eq!(db.header(c, &b.hash()).unwrap().unwrap().status == STATUS_MAIN, h <= 35, "block {h}");
+    }
     assert_eq!(db.init_phase(c).unwrap(), Some(Phase::Done));
     assert!(!db.init_active(c));
     assert_eq!(db.tip(c).unwrap().unwrap().height, 35);
@@ -1275,34 +1281,53 @@ fn a_txid_made_twice_is_joined_as_documented() {
 
 /// Step 1 (join_main) writes each table in its own key order: afterwards every block of the
 /// path is marked main under its height, with the height row naming it and its body; a block
-/// not stored refuses the join before anything is written.
+/// not stored refuses the join before anything is written. An init install's blocks come marked
+/// as they were stored, so the join writes none of their header rows again; blocks stored the
+/// normal way are marked by the join.
 #[test]
 fn joining_the_main_chain_marks_every_block_and_names_it_by_height() {
     let blocks = chain(40);
     let p = params(&blocks[0], |_| {});
     let c = p.chain_no;
+    let path: Vec<Hash256> = blocks[1..].iter().map(|b| b.hash()).collect();
+    let marks = |db: &ChainDb| -> Vec<(u8, u32)> { path.iter().map(|h| db.header(c, h).unwrap().unwrap()).map(|r| (r.status, r.height)).collect() };
+    let joined = |db: &ChainDb| {
+        for (i, h) in path.iter().enumerate() {
+            let rec = db.header(c, h).unwrap().unwrap();
+            assert_eq!((rec.status, rec.height), (STATUS_MAIN, i as u32 + 1));
+            assert_ne!(rec.b, 0);
+            let row = db.store(c).read(|r| Ok(r.get(HEIGHT, &k_height(c, i as u32 + 1))?.map(|v| v.to_vec()))).unwrap().unwrap();
+            assert_eq!((&row[..32], u32::from_be_bytes(row[32..36].try_into().unwrap())), (&h.0[..], rec.b));
+        }
+    };
     let d = tmpdir();
     let db = open(d.path());
     stored_all(&db, p, &blocks);
-    let path: Vec<Hash256> = blocks[1..].iter().map(|b| b.hash()).collect();
-    db.join_main(p, &path, 0).unwrap();
-    for (i, h) in path.iter().enumerate() {
-        let rec = db.header(c, h).unwrap().unwrap();
-        assert_eq!((rec.status, rec.height), (STATUS_MAIN, i as u32 + 1));
-        assert_ne!(rec.b, 0);
-        let row = db.store(c).read(|r| Ok(r.get(HEIGHT, &k_height(c, i as u32 + 1))?.map(|v| v.to_vec()))).unwrap().unwrap();
-        assert_eq!((&row[..32], u32::from_be_bytes(row[32..36].try_into().unwrap())), (&h.0[..], rec.b));
-    }
+    assert!(marks(&db).iter().all(|m| m.0 == STATUS_MAIN), "marked as stored");
+    assert_eq!(db.join_main(p, &path, 0).unwrap(), 0, "no header row written again");
+    joined(&db);
+    // Stored the normal way (not an init install's): the join marks each.
+    let d3 = tmpdir();
+    let db3 = open(d3.path());
+    let mut all = Src::new(&blocks);
+    begin(&db3, p, &mut all);
+    round(&db3, p, &mut [("a", &mut all)]);
+    db3.write_stored(p, &blocks[1..]).unwrap();
+    assert!(marks(&db3).iter().all(|m| m.0 == STATUS_HEADER));
+    assert_eq!(db3.join_main(p, &path, 0).unwrap(), path.len() as u64);
+    joined(&db3);
     // A header whose block is not stored: nothing is written.
     let d2 = tmpdir();
     let db2 = open(d2.path());
     stored_all(&db2, p, &blocks[..30]);
     let mut all = Src::new(&blocks);
     round(&db2, p, &mut [("a", &mut all)]);
+    let before = (table(&db2, HEADERS), table(&db2, HEIGHT));
     let e = db2.join_main(p, &path, 0).unwrap_err().to_string();
     assert!(e.contains("is not stored"), "{e}");
+    assert!((table(&db2, HEADERS), table(&db2, HEIGHT)) == before, "nothing written");
     for (i, h) in path.iter().enumerate() {
-        assert_ne!(db2.header(c, h).unwrap().unwrap().status, STATUS_MAIN, "block {}", i + 1);
+        assert_eq!(db2.header(c, h).unwrap().unwrap().status == STATUS_MAIN, i < 29, "block {}: marked only if stored", i + 1);
         assert!(db2.store(c).read(|r| Ok(r.get(HEIGHT, &k_height(c, i as u32 + 1))?.is_none())).unwrap(), "height {}", i + 1);
     }
 }
