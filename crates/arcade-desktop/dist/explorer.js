@@ -83,7 +83,14 @@
     const row = (c) => h("button", { class: c.key === chain?.key ? "on" : "", onclick: () => pick(c) }, coinEl(c), h("span", {}, c.name));
     m.replaceChildren(...chains.filter((c) => c.installed || c.borrowed).map(row));
   }
-  function pick(c) { remember(); chain = c; close(); paintSelector(); sum = SUMS[c.key]?.v || null; go("home", null, false); announce(); }
+  // A coin switch keeps the page you're on, shown for the new coin: a list stays that list (at the page you last had
+  // it on for that coin), a detail page (a block, a tx, an inscription...) goes up to its list, since that item is
+  // the old coin's. A page the new coin hasn't (its index is off) falls back to the overview in render().
+  function pick(c) {
+    remember(); chain = c; close(); paintSelector(); sum = SUMS[c.key]?.v || null;
+    const p = DETAIL_PARENT[page] || page;
+    go(p, LAST[`${c.key}|${p}`] ?? null, false); announce();
+  }
   // Every tab follows the picked chain.
   function announce() { window.dispatchEvent(new CustomEvent("arcade:chain", { detail: chain })); }
   function close() { $("cs-menu").hidden = true; $("cs-btn").setAttribute("aria-expanded", "false"); }
