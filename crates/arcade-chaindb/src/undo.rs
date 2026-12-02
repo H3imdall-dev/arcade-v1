@@ -33,6 +33,9 @@ pub struct Overlay {
     room: Cell<usize>,
     /// Store reads through the overlay that found nothing (filter false hits, rows deleted since).
     misses: Cell<u64>,
+    /// Store reads through the overlay: gets and prefix scans (for the bulk pass's figures).
+    gets: Cell<u64>,
+    scans: Cell<u64>,
     bytes: Cell<usize>,
 }
 
@@ -116,6 +119,52 @@ impl KeyFilter {
     /// Memory held (bytes).
     pub fn bytes(&self) -> usize {
         self.parts.iter().map(|p| p.blocks.len() * 32).sum()
+    }
+
+    /// The filter as bytes (for [`Overlay::save_filters`]).
+    fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        w.write_all(&[self.full as u8])?;
+        w.write_all(&(self.big as u64).to_le_bytes())?;
+        w.write_all(&(self.parts.len() as u64).to_le_bytes())?;
+        for p in &self.parts {
+            for v in [p.cap, p.n, p.blocks.len() as u64] {
+                w.write_all(&v.to_le_bytes())?;
+            }
+            let mut buf = Vec::with_capacity(p.blocks.len() * 32);
+            for b in &p.blocks {
+                for x in b {
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            w.write_all(&buf)?;
+        }
+        Ok(())
+    }
+
+    /// A filter written by [`write_to`](Self::write_to).
+    fn read_from(r: &mut impl std::io::Read) -> std::io::Result<KeyFilter> {
+        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad key filter");
+        let full = read_u8(r)? != 0;
+        let big = read_u64(r)? as usize;
+        let n = read_u64(r)?;
+        if n == 0 || n > 64 {
+            return Err(bad());
+        }
+        let mut parts = Vec::new();
+        for _ in 0..n {
+            let (cap, keys, len) = (read_u64(r)?, read_u64(r)?, read_u64(r)?);
+            if len as usize != FilterPart::bytes(cap) / 32 {
+                return Err(bad());
+            }
+            let mut buf = vec![0u8; len as usize * 32];
+            r.read_exact(&mut buf)?;
+            let blocks = buf.chunks_exact(32).map(|c| std::array::from_fn(|i| u32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap()))).collect();
+            parts.push(FilterPart { blocks, cap, n: keys });
+        }
+        if big >= parts.len() {
+            return Err(bad());
+        }
+        Ok(KeyFilter { parts, full, big })
     }
 
     pub fn insert(&mut self, h: u64, room: &Cell<usize>) {
@@ -203,6 +252,95 @@ impl Overlay {
 
     fn missed(&self) {
         self.misses.set(self.misses.get() + 1);
+    }
+
+    /// Write the tracking filters to `path` (through a file beside it, renamed over it once
+    /// whole and on disk), tagged with `tag`: what [`load_filters`](Self::load_filters) takes
+    /// back on a later start instead of reading every stored key again.
+    pub fn save_filters(&self, path: &std::path::Path, tag: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        let tmp = path.with_extension("tmp");
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+        w.write_all(FILTERS_MAGIC)?;
+        w.write_all(&Self::key_hash(FILTERS_MAGIC).to_le_bytes())?;
+        w.write_all(&(tag.len() as u64).to_le_bytes())?;
+        w.write_all(tag)?;
+        let present = self.present.borrow();
+        let mut names: Vec<&String> = present.keys().collect();
+        names.sort();
+        w.write_all(&(names.len() as u64).to_le_bytes())?;
+        for n in names {
+            write_str(&mut w, n)?;
+            present[n].write_to(&mut w)?;
+        }
+        let prefixes = self.prefixes.borrow();
+        let mut names: Vec<&String> = prefixes.keys().collect();
+        names.sort();
+        w.write_all(&(names.len() as u64).to_le_bytes())?;
+        for n in names {
+            write_str(&mut w, n)?;
+            w.write_all(&(prefixes[n].0 as u64).to_le_bytes())?;
+            prefixes[n].1.write_to(&mut w)?;
+        }
+        let f = w.into_inner().map_err(|e| e.into_error())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// The tracking filters [`save_filters`](Self::save_filters) wrote with this `tag`, in place
+    /// of any set up so far (their memory taken from the room). False when there is no such file,
+    /// it was written with another tag, or by a build whose key hash differs: then nothing changed.
+    pub fn load_filters(&self, path: &std::path::Path, tag: &[u8]) -> bool {
+        let read = || -> std::io::Result<Option<(HashMap<String, KeyFilter>, HashMap<String, (usize, KeyFilter)>)>> {
+            let mut r = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+            let mut magic = [0u8; 8];
+            std::io::Read::read_exact(&mut r, &mut magic)?;
+            if magic != *FILTERS_MAGIC || read_u64(&mut r)? != Self::key_hash(FILTERS_MAGIC) {
+                return Ok(None);
+            }
+            let n = read_u64(&mut r)? as usize;
+            if n > 1024 {
+                return Ok(None);
+            }
+            let mut t = vec![0u8; n];
+            std::io::Read::read_exact(&mut r, &mut t)?;
+            if t != tag {
+                return Ok(None);
+            }
+            let mut present = HashMap::new();
+            for _ in 0..read_u64(&mut r)? {
+                let name = read_str(&mut r)?;
+                present.insert(name, KeyFilter::read_from(&mut r)?);
+            }
+            let mut prefixes = HashMap::new();
+            for _ in 0..read_u64(&mut r)? {
+                let name = read_str(&mut r)?;
+                let len = read_u64(&mut r)? as usize;
+                prefixes.insert(name, (len, KeyFilter::read_from(&mut r)?));
+            }
+            Ok(Some((present, prefixes)))
+        };
+        let Ok(Some((present, prefixes))) = read() else { return false };
+        let had = self.tracking_bytes();
+        let got = present.values().map(|f| f.bytes()).sum::<usize>() + prefixes.values().map(|f| f.1.bytes()).sum::<usize>();
+        *self.present.borrow_mut() = present;
+        *self.prefixes.borrow_mut() = prefixes;
+        self.room.set((self.room.get() + had).saturating_sub(got));
+        true
+    }
+
+    /// Every key a [`flush`](Self::flush) would write or delete now, per table in key order: what
+    /// [`prefetch`] reads ahead of the write.
+    pub fn keys(&self) -> Vec<(String, Vec<Vec<u8>>)> {
+        let all = self.tables.borrow();
+        let mut v: Vec<(String, Vec<Vec<u8>>)> = all.iter().filter(|(_, t)| !t.is_empty()).map(|(n, t)| (n.clone(), t.keys().cloned().collect())).collect();
+        v.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// Store gets and prefix scans through the overlay, since the last call.
+    pub fn take_reads(&self) -> (u64, u64) {
+        (self.gets.replace(0), self.scans.replace(0))
     }
 
     /// Whether the store may have `key` (false: it certainly has not).
@@ -314,6 +452,62 @@ impl Overlay {
     }
 }
 
+const FILTERS_MAGIC: &[u8; 8] = b"ARCKF\x00\x01\x00";
+
+fn read_u8(r: &mut impl std::io::Read) -> std::io::Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+fn read_u64(r: &mut impl std::io::Read) -> std::io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn write_str(w: &mut impl std::io::Write, s: &str) -> std::io::Result<()> {
+    w.write_all(&(s.len() as u64).to_le_bytes())?;
+    w.write_all(s.as_bytes())
+}
+
+fn read_str(r: &mut impl std::io::Read) -> std::io::Result<String> {
+    let n = read_u64(r)? as usize;
+    if n > 4096 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad name"));
+    }
+    let mut b = vec![0u8; n];
+    r.read_exact(&mut b)?;
+    String::from_utf8(b).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad name"))
+}
+
+/// Read the database pages that writing `keys` (per table, in key order) will touch, from
+/// `threads` threads at once, each over its own run of the keys. A write of rows spread over a
+/// large table reads a page per row it puts (one at a time, from the one writing thread); on a
+/// spinning disk that is a seek each, at a queue depth of one. Read ahead from many threads, the
+/// disk serves the same pages several times faster (it orders the waiting reads by where they
+/// lie), and the write finds them in memory. Nothing is changed; an error only ends a thread's
+/// reading early.
+pub fn prefetch(store: &arcade_store::Store, keys: &[(String, Vec<Vec<u8>>)], threads: usize) {
+    let all: Vec<(&str, &[u8])> = keys.iter().flat_map(|(t, ks)| ks.iter().map(move |k| (t.as_str(), k.as_slice()))).collect();
+    if all.is_empty() || threads == 0 {
+        return;
+    }
+    let per = all.len().div_ceil(threads);
+    std::thread::scope(|sc| {
+        for part in all.chunks(per) {
+            sc.spawn(move || {
+                let _ = store.read(|r| {
+                    for (t, k) in part {
+                        r.get(t, k)?;
+                    }
+                    Ok(())
+                });
+            });
+        }
+    });
+}
+
 /// Rows an index's settled history holds outside its tables: in index files (crate::ixset, the
 /// tables trimmed of them), or in a direct build's run files (crate::ixdirect). A [`Logged`]
 /// with one asks it when the table (and the overlay) has no row, so an indexer reads a settled
@@ -367,6 +561,7 @@ impl<'a, 'db> Logged<'a, 'db> {
                 Some(v) => return Ok(v),
                 None if !o.in_store(table, key) => None,
                 None => {
+                    o.gets.set(o.gets.get() + 1);
                     let v = r.get(table, key)?;
                     if v.is_none() {
                         o.missed();
@@ -387,6 +582,9 @@ impl<'a, 'db> Logged<'a, 'db> {
             Under::Over(r, o) => {
                 let over = o.range(table, prefix);
                 let look = o.scan_store(table, prefix);
+                if look {
+                    o.scans.set(o.scans.get() + 1);
+                }
                 let stored = if look { r.scan_prefix(table, prefix)? } else { Vec::new() };
                 if look && stored.is_empty() {
                     o.missed();
@@ -565,6 +763,43 @@ mod tests {
         ];
         assert_eq!(decode(&encode(&ops)).unwrap(), ops);
         assert!(decode(&encode(&ops)[..10]).is_err());
+    }
+
+    /// The filters a pass saves come back as they were: every key known, the same false hits,
+    /// the room charged; another tag, or a file cut short, loads nothing.
+    #[test]
+    fn filters_save_and_load() {
+        let dir = std::env::temp_dir().join(format!("arcade-kf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f");
+        let a = Overlay::new();
+        a.set_track_room(64 << 20);
+        a.track("t.one", 200_000);
+        a.track_prefix("t.loc", 38, 1000);
+        for i in 0u32..300_000 {
+            a.add_stored("t.one", &i.to_be_bytes());
+        }
+        a.add_stored("t.loc", &[7u8; 50]);
+        a.save_filters(&path, b"ord@5").unwrap();
+        let b = Overlay::new();
+        b.set_track_room(64 << 20);
+        assert!(!b.load_filters(&path, b"ord@6"));
+        assert!(b.load_filters(&path, b"ord@5"));
+        assert_eq!(b.tracking_bytes(), a.tracking_bytes());
+        assert_eq!(b.room.get(), (64 << 20) - a.tracking_bytes());
+        for i in 0u32..300_000 {
+            assert!(b.in_store("t.one", &i.to_be_bytes()));
+        }
+        let probe = |o: &Overlay| (1_000_000u32..1_100_000).filter(|i| o.in_store("t.one", &i.to_be_bytes())).count();
+        assert_eq!(probe(&a), probe(&b));
+        assert!(b.scan_store("t.loc", &[7u8; 38]) && !b.scan_store("t.loc", &[8u8; 38]));
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 9]).unwrap();
+        let c = Overlay::new();
+        c.set_track_room(64 << 20);
+        assert!(!c.load_filters(&path, b"ord@5"));
+        assert_eq!(c.room.get(), 64 << 20);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The key filter never says a stored key is absent; its false hits stay low with room (a
