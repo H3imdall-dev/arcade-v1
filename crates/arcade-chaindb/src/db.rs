@@ -1610,6 +1610,71 @@ impl ChainDb {
         })
     }
 
+    /// [`backfill_for`](Self::backfill_for) for several indexes of a chain at once: each block read once (its body
+    /// and the coins it spends) and connected into every index that is due at that height. The walk starts at the
+    /// lowest of their next heights; an index further on joins when the walk reaches it, so indexes behind each
+    /// other walk the shared stretch together instead of each reading it again. Returns blocks walked (0: all
+    /// caught up). The caller falls back to one index at a time on an error.
+    pub fn backfill_group(&self, params: &ChainParams, names: &[&str], max: u32, budget: std::time::Duration) -> Result<u32> {
+        let c = params.chain_no;
+        let Some(tip) = self.tip(c)? else { return Ok(0) };
+        if self.store(c).read(|r| r.get(STATE, &k_state(c, crate::addrbuild::TXS_PENDING)))?.is_some() {
+            return Ok(0);
+        }
+        let mut ixs: Vec<(Arc<dyn Indexer>, u32)> = Vec::new();
+        for name in names {
+            if self.ixbulk.is_active(c, name) || self.ord_direct_pending(c, name)? {
+                continue;
+            }
+            let Some(ix) = self.indexers.read().unwrap().iter().find(|(ch, i)| *ch == c && i.name() == *name).map(|(_, i)| i.clone()) else { continue };
+            let next = match self.indexed_to(c, name)? {
+                Some(h) => h + 1,
+                None => ix.start_height(params),
+            };
+            if next <= tip.height {
+                ixs.push((ix, next));
+            }
+        }
+        let Some(start) = ixs.iter().map(|x| x.1).min() else { return Ok(0) };
+        let end = tip.height.min(start + max - 1);
+        let t0 = std::time::Instant::now();
+        let mut sealed_blocks: std::collections::HashMap<u32, Vec<Tx>> = std::collections::HashMap::new();
+        self.wstore(c)?.write(|w| {
+            let mut done = 0u32;
+            let below = self.ord_below(w, c)?;
+            for h in start..=end {
+                if done > 0 && t0.elapsed() >= budget {
+                    break;
+                }
+                // The indexes due at this height (one further on waits for the walk to reach it).
+                let due: Vec<&Arc<dyn Indexer>> = ixs.iter().filter(|(_, next)| *next <= h).map(|(ix, _)| ix).collect();
+                let hv = w.get(HEIGHT, &k_height(c, h))?.ok_or(StoreError::Corrupt { table: HEIGHT, why: "gap" })?;
+                let b = be_u32(&hv, 32);
+                let (blk, prevouts) = self.walk_block(w, params, &hv, &mut sealed_blocks)?;
+                let mut ops = Vec::new();
+                for ix in due {
+                    let l = Logged::new(w).with_below(below.as_ref().map(|b| b as &dyn undo::Below));
+                    ix.connect(&BlockCtx { l: &l, params, block: &blk, height: h, prevouts: &prevouts })?;
+                    for (family, tables) in ix.journals() {
+                        crate::journal::write(&l, c, family, &tables, h, 0)?;
+                    }
+                    l.put(STATE, &ix_key(c, ix.name()), &h.to_be_bytes())?;
+                    ops.extend(l.into_ops());
+                }
+                if h + UNDO_DEPTH > tip.height && h > 0 {
+                    let mut all = match w.get(UNDO, &k_block(c, b))? {
+                        Some(v) => undo::decode(&v)?,
+                        None => Vec::new(),
+                    };
+                    all.extend(ops);
+                    w.put(UNDO, &k_block(c, b), &undo::encode(&all))?;
+                }
+                done += 1;
+            }
+            Ok(done)
+        })
+    }
+
     // ---------- reads ----------
 
     pub fn header(&self, c: u16, hash: &Hash256) -> Result<Option<HeaderRec>> {

@@ -2003,6 +2003,52 @@ fn walk_indexes(node: &Node, run: &ChainRun, max_batches: usize) -> Option<bool>
     let mut names: Vec<&str> = run.indexes.iter().map(|i| indexer_name(i)).filter(|n| !n.is_empty()).collect();
     names.sort_unstable();
     names.dedup();
+    // The indexes walked by this thread read each block once between them (ChainDb::backfill_group): Messages,
+    // Ledger, Profiles, Tags and DogeFeed catching up over the same stretch used to read every block and the coins
+    // it spends once each. An error falls back to walking them one at a time below, where each says its own problem.
+    let group: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| !crate::ixinitsvc::holds(node, p, n))
+        .filter(|_n| {
+            #[cfg(feature = "oldimport")]
+            if crate::lxfetch::walk_waits(p.key, _n) {
+                return false;
+            }
+            true
+        })
+        .collect();
+    if group.len() > 1 && run.mode != "shared" {
+        let t0 = std::time::Instant::now();
+        crate::watchdog::busy(p.key, Some(group[0]));
+        let mut ok = true;
+        for _ in 0..max_batches {
+            if run.stop.load(Ordering::Relaxed) || run.paused.load(Ordering::Relaxed) || crate::coreboot::held(p.key) {
+                crate::watchdog::busy(p.key, None);
+                return None;
+            }
+            if t0.elapsed() >= WALK_SLICE {
+                left = true;
+                break;
+            }
+            match node.chain.backfill_group(p, &group, 500, crate::watchdog::budget(p.key)) {
+                Ok(0) => break,
+                Ok(_) => std::thread::sleep(Duration::from_millis(30)),
+                Err(e) => {
+                    eprintln!("{} indexes walked together: {e}; walking them one at a time", p.name);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        crate::watchdog::busy(p.key, None);
+        if ok {
+            for name in &group {
+                note(name, None);
+            }
+            names.retain(|n| !group.contains(n));
+        }
+    }
     for name in names {
         #[cfg(feature = "oldimport")]
         if crate::lxfetch::walk_waits(p.key, name) {

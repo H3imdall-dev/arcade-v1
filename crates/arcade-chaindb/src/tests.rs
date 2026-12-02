@@ -332,6 +332,66 @@ impl crate::Indexer for JournaledCount {
     }
 }
 
+/// A CountTx under another name and table, for walks of several indexes.
+struct NamedCount(&'static str, &'static str);
+impl crate::Indexer for NamedCount {
+    fn name(&self) -> &'static str { self.0 }
+    fn tables(&self) -> Vec<arcade_store::TableDef> { vec![arcade_store::TableDef::plain(self.1)] }
+    fn start_height(&self, _p: &ChainParams) -> u32 { 1 }
+    fn connect(&self, ctx: &crate::BlockCtx) -> arcade_store::Result<()> {
+        let spent: u64 = ctx.prevouts.iter().flatten().map(|p| p.value).sum();
+        let mut v = (ctx.block.txs.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(&spent.to_be_bytes());
+        ctx.l.put(self.1, &ctx.height.to_be_bytes(), &v)
+    }
+    fn journals(&self) -> Vec<(u8, Vec<&'static str>)> {
+        vec![(if self.0 == "one" { 7 } else { 8 }, vec![self.1])]
+    }
+}
+
+/// Indexes walked together (ChainDb::backfill_group) end where each walked alone ends: the same rows, journals and
+/// heights, with one of them already further on (it joins when the walk reaches it), and a reorg undoes both.
+#[test]
+fn indexes_walked_together_match_each_walked_alone() {
+    let a = fixture();
+    let c = a.p.chain_no;
+    let blocks = busy_chain(&a.g, 40);
+    a.db.connect_blocks(a.p, &blocks).unwrap();
+    a.db.add_indexer(c, std::sync::Arc::new(NamedCount("one", "addon.v1.one"))).unwrap();
+    a.db.add_indexer(c, std::sync::Arc::new(NamedCount("two", "addon.v1.two"))).unwrap();
+    while a.db.backfill_for(a.p, "one", 7, std::time::Duration::from_secs(60)).unwrap() > 0 {}
+    while a.db.backfill_for(a.p, "two", 7, std::time::Duration::from_secs(60)).unwrap() > 0 {}
+
+    let dir = tempfile::tempdir().unwrap();
+    let bdb = ChainDb::open(dir.path().join("c.mdbx")).unwrap();
+    let mut all = vec![a.g.clone()];
+    all.extend(blocks.iter().cloned());
+    bdb.connect_blocks(a.p, &all).unwrap();
+    bdb.add_indexer(c, std::sync::Arc::new(NamedCount("one", "addon.v1.one"))).unwrap();
+    bdb.add_indexer(c, std::sync::Arc::new(NamedCount("two", "addon.v1.two"))).unwrap();
+    // "two" is ahead: the group walks "one" alone up to it, then both.
+    bdb.backfill_for(a.p, "two", 15, std::time::Duration::from_secs(60)).unwrap();
+    let mut calls = 0;
+    while bdb.backfill_group(a.p, &["one", "two"], 7, std::time::Duration::from_secs(60)).unwrap() > 0 {
+        calls += 1;
+    }
+    assert!(calls >= 6, "{calls} walks of at most 7 blocks for 40");
+    for t in ["addon.v1.one", "addon.v1.two"] {
+        assert_eq!(bdb.scan_all(t).unwrap(), a.db.scan_all(t).unwrap(), "{t}");
+    }
+    for (name, fam) in [("one", 7u8), ("two", 8)] {
+        assert_eq!(bdb.indexed_to(c, name).unwrap(), a.db.indexed_to(c, name).unwrap(), "{name}");
+        for h in 1..=40 {
+            assert_eq!(bdb.journal(c, fam, h).unwrap(), a.db.journal(c, fam, h).unwrap(), "{name} block {h}");
+        }
+    }
+    // A reorg takes the tip block's rows of both back.
+    bdb.disconnect_tip(c).unwrap();
+    assert_eq!(bdb.indexed_to(c, "one").unwrap(), Some(39));
+    assert_eq!(bdb.indexed_to(c, "two").unwrap(), Some(39));
+    assert_eq!(bdb.scan_all("addon.v1.two").unwrap().len(), 39);
+}
+
 /// Settled journal rows move from the table to the journal files (crate::jfiles) a few at a
 /// time, and every height answers the same bytes before, between and after; a sealed range's
 /// files go with its rows.
