@@ -225,6 +225,10 @@ impl ChainDb {
         // Read ahead while the pass runs (arcade_store::Streaming).
         let _streaming = self.streaming(c);
         let runs = Runs::new(tmp, &format!("txs-{c}"));
+        // The tx index rows from the address build's extract when it reads the same blocks: its
+        // `t` runs hold them (txid -> block number | position, sorted by txid, which sorts as the
+        // tx index's 12-byte keys do), so they are not sorted and written a second time.
+        let txs_by_extract = extract.filter(|x| plan.txs_from.is_some_and(|f| f <= from) && x.covers(from, to));
         let ready = Mutex::new(Ready { next: from, ..Default::default() });
         let cv = Condvar::new();
         let next = AtomicU32::new(from);
@@ -275,7 +279,7 @@ impl ChainDb {
                     if let (Some(x), Some(st)) = (extract, xst.as_mut()) {
                         x.block(st, h, b, &blk.txs)?;
                     }
-                    if plan.txs_from.is_some_and(|f| h >= f) {
+                    if txs_by_extract.is_none() && plan.txs_from.is_some_and(|f| h >= f) {
                         for (p, tx) in blk.txs.iter().enumerate() {
                             let mut bp = b.to_be_bytes().to_vec();
                             bp.extend_from_slice(&(p as u32).to_be_bytes());
@@ -537,7 +541,11 @@ impl ChainDb {
             (None, _) => Coins::Off,
         };
         Ok(Passed {
-            txs: if plan.txs_from.is_some() && !stopped { Some(runs.sorted()?) } else { None },
+            txs: match txs_by_extract {
+                _ if plan.txs_from.is_none() || stopped => None,
+                Some(x) => Some(x.txs_rows()?),
+                None => Some(runs.sorted()?),
+            },
             coins,
             missing,
             rules: rules_from.map(|_| report),

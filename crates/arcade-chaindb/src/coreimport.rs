@@ -149,7 +149,7 @@ impl Sorter {
         for p in &self.runs {
             readers.push(BufReader::with_capacity(1 << 20, std::fs::File::open(p).map_err(io)?));
         }
-        let mut s = Sorted { readers, heap: BinaryHeap::new(), runs: std::mem::take(&mut self.runs) };
+        let mut s = Sorted { readers, heap: BinaryHeap::new(), runs: std::mem::take(&mut self.runs), txs_of: None };
         for i in 0..s.readers.len() {
             s.refill(i)?;
         }
@@ -161,6 +161,8 @@ pub struct Sorted {
     readers: Vec<BufReader<std::fs::File>>,
     heap: BinaryHeap<std::cmp::Reverse<(Vec<u8>, usize, Vec<u8>)>>,
     runs: Vec<PathBuf>,
+    /// Records keyed by a whole txid read as this chain's tx index rows ([`Sorted::as_txs_rows`]).
+    txs_of: Option<u16>,
 }
 
 impl Sorted {
@@ -171,7 +173,7 @@ impl Sorted {
         for p in &runs {
             readers.push(BufReader::with_capacity(1 << 20, std::fs::File::open(p).map_err(io)?));
         }
-        let mut s = Sorted { readers, heap: BinaryHeap::new(), runs };
+        let mut s = Sorted { readers, heap: BinaryHeap::new(), runs, txs_of: None };
         for i in 0..s.readers.len() {
             s.refill(i)?;
         }
@@ -183,6 +185,17 @@ impl Sorted {
         let mut s = Sorted::from_runs(runs)?;
         s.runs.clear();
         Ok(s)
+    }
+
+    /// Records keyed by a whole txid, valued block number | position (the address build's `t`
+    /// runs, crate::ixinit), read as chain `c`'s tx index rows: each key cut to the txid's first
+    /// 12 bytes under the chain's prefix (`k_txs`), the value as it is. A txid's first bytes
+    /// sort as the txid does, so the rows still come in key order; rows of one key may come in
+    /// another order than from runs of their own, which TXS (every value of a key kept, sorted
+    /// by value) doesn't see.
+    pub(crate) fn as_txs_rows(mut self, c: u16) -> Sorted {
+        self.txs_of = Some(c);
+        self
     }
 
     fn refill(&mut self, i: usize) -> Result<()> {
@@ -202,7 +215,13 @@ impl Sorted {
     pub fn next_kv(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let Some(std::cmp::Reverse((k, i, v))) = self.heap.pop() else { return Ok(None) };
         self.refill(i)?;
-        Ok(Some((k, v)))
+        match self.txs_of {
+            Some(c) => {
+                let t12: &[u8; 12] = k.get(..12).and_then(|x| x.try_into().ok()).ok_or_else(|| err("a txid shorter than 12 bytes in the runs"))?;
+                Ok(Some((k_txs(c, t12), v)))
+            }
+            None => Ok(Some((k, v))),
+        }
     }
 }
 

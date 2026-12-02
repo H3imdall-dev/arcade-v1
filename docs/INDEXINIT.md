@@ -583,7 +583,18 @@ target, another direct plan, a file missing, the join not taken after all) it is
 files and the blocks are read as before. Off with `ARCADE_IX_ONE_PASS=0`; it needs the records
 (`ARCADE_IX_RESUME` not 0).
 
-Tested (`the_init_pass_extracts_for_the_address_build`, arcade-chaindb;
+With the extract on, the build's tx index (TXS, "build txs") is written from the extract's `t`
+runs (txid → block number | position, sorted by the whole txid) instead of runs of its own: the
+same rows, keyed by the txid's first 12 bytes, which sort as the txid does (`Sorted::as_txs_rows`;
+the order of one key's values may differ, which TXS, keeping every value of a key in value order,
+does not see). The files are read in place and stay for the join. On Dogecoin (420 M
+transactions) the pass no longer sorts and writes ~11.8 GB of `txs` runs (28 bytes a row) and
+"build txs" reads the `t` runs (~19.3 GB, 46 bytes a row) instead of reading those back. The `xt`
+runs (the T index file: 8-byte prefix | height | position) can't come from the same stream:
+neither the height nor the order of txids sharing their first 8 bytes is in it, and the T file is
+written at the end of the address build, after the join's step 2 has used up the `t` runs.
+
+Tested (`the_init_pass_extracts_for_the_address_build`, `the_tx_index_from_the_address_extract_is_the_builds_own`, arcade-chaindb;
 `the_init_pass_feeds_the_addresses_and_ord`, arcade-ledger): the pass's tx index rows the same with
 and without it; the address build reads no block and the address tables, the tx index, the index
 files and the ord tables and journals equal a build that read them; off or not asked for, nothing

@@ -500,6 +500,19 @@ impl<'a> OnePass<'a> {
         Ok(())
     }
 
+    /// Whether its `t` runs hold the tx index rows of a pass over heights `from..=to` (every
+    /// block of them read and extracted): then they give the tx index too ([`OnePass::txs_rows`])
+    /// and the pass writes no runs of its own for it.
+    pub(crate) fn covers(&self, from: u32, to: u32) -> bool {
+        from >= 1 && to <= self.upto
+    }
+
+    /// The tx index rows from the `t` runs, in key order, once every reader is done. The files
+    /// stay: the record [`OnePass::finish`] writes names them for the address build's join.
+    pub(crate) fn txs_rows(&self) -> Result<Sorted> {
+        Ok(Sorted::keeping(self.runs[0].list())?.as_txs_rows(self.c))
+    }
+
     /// A reader is done.
     pub(crate) fn done(&self, st: St<'_>) -> Result<()> {
         finish_st(st, self.tap.as_ref())
@@ -682,6 +695,9 @@ impl ChainDb {
                 rows.push(kv);
             }
         }
+        // (The rows of one key in value order, as TXS holds them: from the extract's runs they
+        // may come in another order than from runs of their own.)
+        rows.sort();
         Ok((rows, recorded))
     }
 

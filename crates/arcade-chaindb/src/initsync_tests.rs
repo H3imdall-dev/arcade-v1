@@ -969,6 +969,54 @@ fn the_one_pass_builds_what_the_steps_one_by_one_build() {
     }
 }
 
+/// With the address build's extract asked for (the node's `set_ix_one_pass`), the one pass
+/// writes no tx index runs of its own: the tx index comes from the extract's txid runs. Every
+/// table is the build's without the extract (a txid made twice included: both of its rows), and
+/// the address build goes on from the extract without reading a block.
+#[test]
+fn the_tx_index_from_the_address_extract_is_the_builds_own() {
+    let g = mine(Hash256::ZERO, &[coinbase(0, None, false)], 0);
+    let p = ruled(&g, |_, _| 50 * 100_000_000);
+    let mut twice = vec![g.clone()];
+    for h in 1..=8u32 {
+        let mut all = vec![if h == 2 || h == 4 { coinbase(7, None, false) } else { coinbase(h + 100, None, false) }];
+        if h == 6 {
+            all.push(spend_to(coinbase(7, None, false).txid, 0, 40));
+        }
+        let prev = twice.last().unwrap().hash();
+        twice.push(mine(prev, &all, h));
+    }
+    let plain = chain(40);
+    let p2 = ruled(&plain[0], |_, _| 1_000_000);
+    for (blocks, p, tail) in [(&twice, p, 0u32), (&plain, p2, 5)] {
+        let c = p.chain_no;
+        let d = tempfile::tempdir().unwrap();
+        let mut got = Vec::new();
+        for extract in [false, true] {
+            let dir = d.path().join(format!("{extract}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = open(&dir);
+            let ixtmp = dir.join("ixtmp");
+            if extract {
+                db.set_ix_one_pass(c, Some(ixtmp.clone()));
+            }
+            stored_all(&db, p, blocks);
+            let built = build(&db, p, &dir.join("tmp"), tail);
+            assert_eq!(built.height, blocks.len() as u32 - 1 - tail);
+            got.push((built.txs, [OUTPUTS, TXS, HEIGHT, HEADERS].map(|t| table(&db, t))));
+            if extract {
+                let mut read = false;
+                assert!(db.build_addresses(p, &ixtmp, &AtomicBool::new(false), &mut |s| read |= s.contains("reading the stored blocks")).unwrap());
+                assert!(!read, "the address build went on from the extract");
+            }
+        }
+        assert!(got[0] == got[1], "the tx index from the extract differs");
+        if tail == 0 {
+            assert!(got[1].1[1].windows(2).any(|w| w[0].0 == w[1].0), "a txid made twice has two rows");
+        }
+    }
+}
+
 /// Stopped in the one pass: nothing is written, the rules checked so far are kept, and the next
 /// build checks the rest and ends as a normal sync.
 #[test]
