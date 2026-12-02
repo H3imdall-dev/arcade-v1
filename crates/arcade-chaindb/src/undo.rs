@@ -487,8 +487,8 @@ fn read_str(r: &mut impl std::io::Read) -> std::io::Result<String> {
 /// spinning disk that is a seek each, at a queue depth of one. Read ahead from many threads, the
 /// disk serves the same pages several times faster (it orders the waiting reads by where they
 /// lie), and the write finds them in memory. Nothing is changed; an error only ends a thread's
-/// reading early.
-pub fn prefetch(store: &arcade_store::Store, keys: &[(String, Vec<Vec<u8>>)], threads: usize) {
+/// reading early, and so does `done` once set (the write it ran beside has finished).
+pub fn prefetch(store: &arcade_store::Store, keys: &[(String, Vec<Vec<u8>>)], threads: usize, done: Option<&std::sync::atomic::AtomicBool>) {
     let all: Vec<(&str, &[u8])> = keys.iter().flat_map(|(t, ks)| ks.iter().map(move |k| (t.as_str(), k.as_slice()))).collect();
     if all.is_empty() || threads == 0 {
         return;
@@ -498,7 +498,10 @@ pub fn prefetch(store: &arcade_store::Store, keys: &[(String, Vec<Vec<u8>>)], th
         for part in all.chunks(per) {
             sc.spawn(move || {
                 let _ = store.read(|r| {
-                    for (t, k) in part {
+                    for (i, (t, k)) in part.iter().enumerate() {
+                        if i % 64 == 0 && done.is_some_and(|d| d.load(std::sync::atomic::Ordering::Relaxed)) {
+                            break;
+                        }
                         r.get(t, k)?;
                     }
                     Ok(())

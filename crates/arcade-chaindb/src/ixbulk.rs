@@ -1068,16 +1068,26 @@ impl ChainDb {
             };
             cut_secs.set(cut_secs.get() + tc.elapsed().as_secs_f64());
             let ws = self.wstore(c)?;
+            // The pages the write touches are read ahead from many threads while it runs (the
+            // write follows them in key order, the read-ahead runs ahead of it from 32 points at
+            // once); they only read the store as it was, and stop when the write is done.
+            let keys = if prefetch_threads > 1 { over.keys() } else { Vec::new() };
             if prefetch_threads > 1 {
-                let tp = Instant::now();
-                note(format!("index init · {name}: reading ahead the pages the write of blocks {}..={} touches ({prefetch_threads} threads)", *stored, next - 1));
-                crate::undo::prefetch(&ws, &over.keys(), prefetch_threads);
-                pre_secs.set(pre_secs.get() + tp.elapsed().as_secs_f64());
-                note(format!("index init · {name}: writing blocks {}..={} to the tables in key order (about {} MB of rows)", *stored, next - 1, over.bytes() >> 20));
+                note(format!("index init · {name}: writing blocks {}..={} to the tables in key order (about {} MB of rows), its pages read ahead by {prefetch_threads} threads", *stored, next - 1, over.bytes() >> 20));
             }
             let (ops0, faults0) = (ws.page_ops(), thread_majflt());
             let tw = Instant::now();
-            let rows = ws.write(|w| {
+            let ahead_done = std::sync::atomic::AtomicBool::new(false);
+            let (rows, ahead_secs) = std::thread::scope(|sc| {
+                let ahead = (prefetch_threads > 1).then(|| {
+                    let (ws, keys, done) = (&ws, &keys, &ahead_done);
+                    sc.spawn(move || {
+                        let tp = Instant::now();
+                        crate::undo::prefetch(ws, keys, prefetch_threads, Some(done));
+                        tp.elapsed().as_secs_f64()
+                    })
+                });
+                let rows = ws.write(|w| {
                 if let Some(s) = &dstate {
                     w.put(STATE, &dkey, s)?;
                 }
@@ -1087,7 +1097,12 @@ impl ChainDb {
                     return Err(err(format!("the {name} index moved while its bulk build ran (at {at:?}, expected to write block {was} next)")));
                 }
                 over.flush(w)
-            })?;
+                });
+                ahead_done.store(true, Ordering::Relaxed);
+                (rows, ahead.map(|h| h.join().unwrap_or(0.0)).unwrap_or(0.0))
+            });
+            let rows = rows?;
+            pre_secs.set(pre_secs.get() + ahead_secs);
             if let (Some(a), Some(b)) = (ops0, ws.page_ops()) {
                 let d = b.since(&a);
                 let line = format!(
@@ -1216,7 +1231,7 @@ impl ChainDb {
                 );
             });
             note(format!(
-                "index init · {name}: block {} of {to} ({} coins carry rows, {} MB of rows in memory) · since its start: {} store gets ({} found nothing), {} store scans, {} spent values looked up, {} run-file reads, {} read from their blocks again; {:.0}s waiting for the drive or CPU, {:.0}s writing ({:.0}s of it cutting index-file runs, {:.0}s reading ahead){}",
+                "index init · {name}: block {} of {to} ({} coins carry rows, {} MB of rows in memory) · since its start: {} store gets ({} found nothing), {} store scans, {} spent values looked up, {} run-file reads, {} read from their blocks again; {:.0}s waiting for the drive or CPU, {:.0}s writing ({:.0}s of it cutting index-file runs; pages read ahead for {:.0}s beside it){}",
                 h - 1,
                 live.len(),
                 over.bytes() >> 20,
