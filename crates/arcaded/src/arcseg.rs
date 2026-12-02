@@ -1314,6 +1314,12 @@ mod tests {
         Item::CatalogEntry(CatalogEntry { chain: "peptest".into(), family: 0, first, last: first + RANGE - 1, bytes: 9, manifest: [0; 32], root: [poster; 32], poster: [poster; 32], sig: [0; 64] })
     }
 
+    /// A journal file holds one segment range: a sealed segment covers whole files (prune_closed).
+    #[test]
+    fn journal_files_are_cut_as_segments_are() {
+        assert_eq!(arcade_chaindb::jfiles::RANGE as u64, params::RANGE);
+    }
+
     #[test]
     fn an_index_behind_its_tip_holds_sealing() {
         assert!(behind(Some(800_206), 1_312_661), "node 9's ord, 2026-11-28");

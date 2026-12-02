@@ -583,7 +583,7 @@ pub struct ChainDb {
     legacy: Arc<Store>,
     /// Where each chain's own file goes: `<dir>/chains/<key>/chain.mdbx` (docs/SPLITDB.md).
     dir: std::path::PathBuf,
-    readonly: bool,
+    pub(crate) readonly: bool,
     /// Chains whose file is decided: their own file, or the shared one (they have rows there).
     files: std::sync::RwLock<std::collections::HashMap<u16, Arc<Store>>>,
     /// Per open file: held while a batch of blocks is connected, and by the stop's last flush.
@@ -902,6 +902,15 @@ impl ChainDb {
                 drop(new);
                 let _ = std::fs::remove_dir_all(&staging);
                 return Err(other(format!("the index files could not be copied ({e}); nothing was moved")));
+            }
+        }
+        // Its journal files too (crate::jfiles): nothing else has those records.
+        let journals = from.join(crate::jfiles::DIR);
+        if journals.is_dir() {
+            if let Err(e) = copy_tree(&journals, &staging.join(crate::jfiles::DIR)) {
+                drop(new);
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(other(format!("the journal files could not be copied ({e}); nothing was moved")));
             }
         }
         // Switch. The new place is written down first, so a stop at any point leaves a whole
@@ -1631,9 +1640,13 @@ impl ChainDb {
     }
 
     /// Block `height`'s journal record of an index family (crate::journal): the stored row,
-    /// or once pruned, from the sealed copy. None when this arcade has no journal for it.
+    /// else from the journal files (crate::jfiles), or once pruned, from the sealed copy. None when this arcade has no journal for it.
     pub fn journal(&self, c: u16, family: u8, height: u32) -> Result<Option<Vec<u8>>> {
         if let Some(v) = self.store(c).read(|r| r.get(JOURNAL, &k_journal(c, family, height)))? {
+            return Ok(Some(v));
+        }
+        // Settled records moved out of the table (crate::jfiles), before a sealed copy is asked.
+        if let Some(v) = crate::jfiles::get(&self.journal_dir(c), family, height)? {
             return Ok(Some(v));
         }
         let f = self.sealed_journal.read().unwrap().clone();
@@ -1650,10 +1663,10 @@ impl ChainDb {
         self.store(c).read(|r| Ok(r.get(STATE, &crate::journal::from_key(c, family))?.map(|v| be_u32(&v, 0))))
     }
 
-    /// After a family's segment is sealed: its plain journal rows go (the sealed copy answers
-    /// for them). Bytes freed.
+    /// After a family's segment is sealed: its plain journal rows go, and the journal files
+    /// whose whole range it covers (the sealed copy answers for them). Bytes freed.
     pub fn prune_journals(&self, c: u16, family: u8, first: u32, last: u32) -> Result<u64> {
-        self.wstore(c)?.write(|w| {
+        let rows = self.wstore(c)?.write(|w| {
             let mut freed = 0u64;
             for h in first..=last {
                 let k = k_journal(c, family, h);
@@ -1663,7 +1676,8 @@ impl ChainDb {
                 }
             }
             Ok(freed)
-        })
+        })?;
+        Ok(rows + crate::jfiles::remove_ranges(&self.journal_dir(c), family, first, last)?)
     }
 
     /// A pruned block's bytes from this arcade's sealed copy, checked against its hash.

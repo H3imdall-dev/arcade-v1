@@ -332,6 +332,76 @@ impl crate::Indexer for JournaledCount {
     }
 }
 
+/// Settled journal rows move from the table to the journal files (crate::jfiles) a few at a
+/// time, and every height answers the same bytes before, between and after; a sealed range's
+/// files go with its rows.
+#[test]
+fn settled_journals_move_to_files_and_answer_the_same() {
+    let a = fixture();
+    let c = a.p.chain_no;
+    a.db.add_indexer(c, std::sync::Arc::new(JournaledCount)).unwrap();
+    let mut prev = a.g.hash();
+    let mut blocks = Vec::new();
+    for h in 1..=30u32 {
+        let b = block(prev, vec![tx(&[], &[(1000 + h as u64, p2pkh(h as u8))], h)], h + 1);
+        prev = b.hash();
+        blocks.push(b);
+    }
+    a.db.connect_blocks(a.p, &blocks).unwrap();
+    let all = |db: &ChainDb| -> Vec<Option<Vec<u8>>> { (0..=32).map(|h| db.journal(c, 7, h).unwrap()).collect() };
+    let rows = |db: &ChainDb| -> Vec<u32> { db.scan_all("core.v1.journal").unwrap().iter().map(|(k, _)| u32::from_be_bytes(k[3..7].try_into().unwrap())).collect() };
+    let want = all(&a.db);
+    assert!(want[1..=30].iter().all(|r| r.is_some()) && want[0].is_none() && want[31].is_none());
+    assert_eq!(rows(&a.db), (1..=30).collect::<Vec<_>>());
+    assert_eq!(a.db.journal_files_bytes(c), 0);
+    // A chain this short has nothing settled (1,000 blocks under the tip, down to a range start).
+    assert_eq!(a.db.move_settled_journals_all(a.p, 100).unwrap(), (0, 0));
+    assert_eq!(a.db.move_settled_journals(c, 5, 20, 100).unwrap(), (0, 0), "another family has no rows");
+
+    // A stop between the files and the table: both hold the records, the table answers, and the
+    // move does them again.
+    let two: Vec<(u32, Vec<u8>)> = (1..=2).map(|h| (h, want[h as usize].clone().unwrap())).collect();
+    crate::jfiles::append(&a.db.journal_dir(c), 7, two.iter().map(|(h, v)| (*h, v.as_slice()))).unwrap();
+    assert_eq!(all(&a.db), want);
+
+    let mut moved = (0u64, 0u64);
+    let mut calls = 0;
+    loop {
+        let (n, b) = a.db.move_settled_journals(c, 7, 20, 7).unwrap();
+        if n == 0 {
+            break;
+        }
+        assert!(n <= 7);
+        moved = (moved.0 + n, moved.1 + b);
+        calls += 1;
+        assert_eq!(all(&a.db), want, "after {calls} moves");
+        assert_eq!(rows(&a.db), (1 + moved.0 as u32..=30).collect::<Vec<_>>());
+    }
+    assert_eq!((moved.0, calls), (19, 3));
+    assert_eq!(moved.1, want[1..20].iter().map(|r| r.as_ref().unwrap().len() as u64).sum::<u64>());
+    assert!(a.db.journal_files_bytes(c) > 0);
+    for h in 1..20 {
+        assert_eq!(crate::jfiles::get(&a.db.journal_dir(c), 7, h).unwrap(), want[h as usize], "height {h} from the file");
+    }
+    // The rows left in the table are still a reorg's to take back.
+    a.db.disconnect_tip(c).unwrap();
+    assert_eq!(a.db.journal(c, 7, 30).unwrap(), None);
+    a.db.connect_blocks(a.p, &blocks[29..]).unwrap();
+    assert_eq!(all(&a.db), want);
+
+    // A segment that covers part of a range: its table rows go, the file stays.
+    let table: u64 = want[20..=25].iter().map(|r| r.as_ref().unwrap().len() as u64).sum();
+    assert_eq!(a.db.prune_journals(c, 7, 20, 25).unwrap(), table);
+    assert_eq!(a.db.journal(c, 7, 22).unwrap(), None);
+    assert_eq!(a.db.journal(c, 7, 19).unwrap(), want[19]);
+    // One that covers the whole range: the rest of the rows and the file.
+    let files = a.db.journal_files_bytes(c);
+    let table: u64 = want[26..=30].iter().map(|r| r.as_ref().unwrap().len() as u64).sum();
+    assert_eq!(a.db.prune_journals(c, 7, 0, crate::jfiles::RANGE - 1).unwrap(), table + files);
+    assert_eq!(a.db.journal_files_bytes(c), 0);
+    assert!(all(&a.db).iter().all(|r| r.is_none()));
+}
+
 #[test]
 fn an_index_journals_each_block_the_same_live_and_backfilled() {
     let a = fixture();

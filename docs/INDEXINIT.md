@@ -108,6 +108,10 @@ the **live set** (`fp` of each coin carrying inscriptions → offset and number 
   values after it) is written as the walk writes it, so the built index can be cut into the same
   segments, sealed, offered and earned as a walked one (ARCADECHAIN §14.13: "only when its journals
   run from the index's start").
+- Those records do not go into `core.v1.journal`: the pass writes them to the journal files
+  (`journals/f<family>/<range>.jrn` beside chain.mdbx, INDEXFILES §11), synced at each save
+  before its MDBX write. `ChainDb::journal` reads them from there. `ARCADE_JOURNAL_FILES=0`: the
+  table, as before.
 
 The live set is held in memory up to `ARCADE_INIT_INDEX_MB` (default a quarter of the machine's
 memory; ~40 bytes per carrying coin, so ~7 GB for 180 M on Dogecoin) and spills to a scratch

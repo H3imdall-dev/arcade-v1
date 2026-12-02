@@ -246,7 +246,7 @@ I and N are mostly the inscription id's txid (32 random bytes a row, 587 MB of e
 ### Not in this part
 
 - **Reclaim** of the converted ord rows (see Readers: the indexer, the types build and the copy fill pass read the tables only).
-- **Journals** (`core.v1.journal`, 12.9 GB on Pepecoin, more than the four converted tables together). Settled and never changed, so a J kind fits the format, but: they already have fixed-id units of their own (the ARCADE segments, after which `prune_journals` drops the rows and `ChainDb::journal` reads the sealed copy), so a J kind must agree with that path (files only where every height's row is still here, readers in the order table, files, sealed copy); and one block's record can be megabytes (every birth's rows of a mint wave), past `MAX_VALUE`, so J needs larger caps or records cut into parts. The token transfer history lives only here.
+- **Journals**: built since, as files of their own and not as a J kind of this format (§11).
 - **Names, maps** (`names.v1.*`, `maps.v1.map`: settled, but keyed by name and small: 155 MB) and the live state (`at`, `loc`, tokens).
 - A Doge-sized measurement (its ord tables are about 104 GB; only Pepecoin was measured).
 
@@ -302,3 +302,29 @@ A copy of §9's converted chain (tip 1,304,039, files to 1,299,999), its files s
 ### Tests
 
 Synthetic chains, the direct build against the same build into the tables followed by a conversion: every file byte-identical; every reader's answer alike (address history, counts, tx lookups, spenders, coins, balances; every ord reader of §9); no settled row in the trimmed tables; journals and live tables equal; after a reorg above the files; with the address build stopped while it writes the files; with the ord pass stopped after every 3 and 40 stretches of blocks, after a crash, with no memory at all (a run per block, runs merged), and cut short for good with the walk finishing it.
+
+## 11. Journal files
+
+Status: **built** (branch `team/accurate-progress`, 2026-12-01). Code: `crates/arcade-chaindb/src/jfiles.rs`, with hooks in `db.rs` (`ChainDb::journal`, `prune_journals`, `relocate`), `ixbulk.rs` (the ord pass) and arcaded's `chains.rs` (the move). Tests: `jfiles::tests`, `src/tests.rs` (`settled_journals_move_to_files_and_answer_the_same`), `arcade-ledger/tests/ord_bulk.rs` and `ord_direct.rs`.
+
+**Why.** The journal rows (`core.v1.journal`, one per block and index family) are deleted only after their segment is sealed, and sealing on mainnet starts 2027-01-01. Until then they pile up in chain.mdbx, which never gets smaller: 12.9 GB on Pepecoin (§9), 20 GB at 8 % of a Dogecoin ord build, and one Dogecoin install reached 1.37 TB. They must be kept: sealing a family needs every height's record from its start, and only a full rebuild of the index makes them again.
+
+**What.** Settled records live in files beside chain.mdbx, not in it:
+
+- **Where**: `<chain's folder>/journals/f<family>/<first height, 10 digits>.jrn`, one file per family and 10,000 heights (the segment range, so a sealed segment covers whole files). The folder moves with the chain (`relocate`) and goes when the chain is removed.
+- **Format**: a log that is only added to. Header: `ARCJRN`, 0, version 1 (8 bytes). Then records: height u32 LE, raw length u32 LE, compressed length u32 LE, the first 8 bytes of the raw record's sha256, the zstd bytes (level 3). The raw record is the table row's bytes, unchanged. No cap on a record's size but 1 GiB.
+- **A height written twice** (an append done again after a stop): the last record counts. They are the same bytes anyway.
+- **A record cut short at the end** (a stop in the middle of an append, or bytes that never reached the disk): not read, and cut off by the next append or truncate. Anything else that is no record, or a record that fails its hash, is an error, never "no record".
+- **Reading**: `ChainDb::journal` asks the table, then the files, then the sealed copy. A file's record offsets are read once and kept (80 KB a file, 64 files at most), and read on from the old end when the file has grown.
+
+**Who writes.**
+
+- **The ord bulk build** (INDEXINIT §2): its journal records never enter the table. They are taken out of the overlay after each stretch of blocks and synced at each save, before the MDBX write that moves the index's height. So the height never covers a record that is not on disk. At its start the build drops every record at or above the height it goes on from: those were written by a build that stopped before its save.
+- **The walk** still writes table rows, so a reorg can take them back. `ChainDb::move_settled_journals` moves them once they are settled: under the lower of the tip and the index's height by 1,000 blocks (`UNDO_DEPTH`), down to a range start. It adds them to the files, syncs, then deletes exactly those rows in one write. A stop in between leaves both copies; the table answers first and the next move writes the record again. arcaded calls it on the chain thread after the indexes walked: 500 rows or 16 MB a batch, every 5 seconds while rows are left, every 5 minutes once none are, never while an index of the chain is built in bulk. Each batch logs a line. The rows an older build left in the table go this way too, slowly.
+- The two never write the same file: the move stays below a range start under the index's height, the build writes from that height on.
+
+**Sealing.** `prune_journals` deletes the table rows of a sealed segment as before, and the files whose whole range the segment covers.
+
+**Switch.** `ARCADE_JOURNAL_FILES` (default on; `0`, `off`, `no`, `false`: every record stays a table row and nothing is moved). Files already written are read either way.
+
+**Not in this part.** The pages the moved rows free stay inside chain.mdbx for reuse; the file gets smaller only by a compacting copy. A copy of a chain taken from another arcade (INDEXBOOT) does not carry journal files. No measurement on a real chain yet.

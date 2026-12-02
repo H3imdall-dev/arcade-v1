@@ -300,14 +300,35 @@ fn ltc_chain() -> Chain {
 
 const RIDERS: &[&str] = &["names", "maps", "tokens"];
 
+/// Every journal record as `ChainDb::journal` answers it, family by family and height by height, keyed as the table
+/// keys them: the walk's are table rows, a bulk build's are in the journal files (arcade_chaindb::jfiles).
+fn journals(db: &ChainDb) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut chains: Vec<u16> = db.scan_all("core.v1.state").unwrap().iter().map(|(k, _)| u16::from_be_bytes([k[0], k[1]])).collect();
+    chains.dedup();
+    let mut out = Vec::new();
+    for c in chains {
+        let tip = db.tip(c).unwrap().map(|t| t.height).unwrap_or(0);
+        for f in 1..=12u8 {
+            for h in 0..=tip {
+                if let Some(v) = db.journal(c, f, h).unwrap() {
+                    let mut k = c.to_be_bytes().to_vec();
+                    k.push(f);
+                    k.extend_from_slice(&h.to_be_bytes());
+                    out.push((k, v));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Everything the index owns: its tables, its riders', the journals, and its state rows.
 fn index_rows(db: &ChainDb) -> Vec<(String, Vec<(Vec<u8>, Vec<u8>)>)> {
     let mut out = Vec::new();
-    let mut tables = OrdIndexer::new(RIDERS).tables_named();
-    tables.push("core.v1.journal".into());
-    for t in tables {
+    for t in OrdIndexer::new(RIDERS).tables_named() {
         out.push((t.clone(), db.scan_all(&t).unwrap()));
     }
+    out.push(("core.v1.journal".into(), journals(db)));
     let state: Vec<_> = db
         .scan_all("core.v1.state")
         .unwrap()
@@ -346,6 +367,7 @@ fn walked(ch: &Chain) -> Vec<(String, Vec<(Vec<u8>, Vec<u8>)>)> {
     ch.connect(&db, &ch.blocks);
     let rows = index_rows(&db);
     assert!(rows.iter().find(|(t, _)| t == arcade_ledger::ord::INSC).unwrap().1.len() >= 5, "the chain has inscriptions");
+    assert_eq!(rows.iter().find(|(t, _)| t == "core.v1.journal").unwrap().1, db.scan_all("core.v1.journal").unwrap(), "the walk's journal records are its table rows");
     rows
 }
 
@@ -382,7 +404,12 @@ fn build_equals_walk(ch: &Chain, what: &str) {
     let (ran, values) = db.index_init_counts();
     let all: usize = ch.blocks.iter().map(|b| b.txs.len() - 1).sum();
     eprintln!("{what}: {ran} of {all} transactions through the index, {values} spent values looked up");
+    // The build's journal records are in the journal files, none in the table; the walk's are table rows.
+    let c = ch.p.chain_no;
+    assert!(db.scan_all("core.v1.journal").unwrap().is_empty(), "{what}: the build wrote journal rows to the table");
+    assert!(db.journal_files_bytes(c) > 0 && db.journal(c, 1, settled).unwrap().is_some() && db.journal(c, 1, settled + 1).unwrap().is_none());
     walk_rest(&db, ch);
+    assert_eq!(db.scan_all("core.v1.journal").unwrap().iter().map(|(k, _)| u32::from_be_bytes(k[3..7].try_into().unwrap())).min(), Some(settled + 1));
     same(&index_rows(&db), &want, what);
     drop(db);
 
