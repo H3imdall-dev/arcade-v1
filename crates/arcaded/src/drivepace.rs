@@ -87,6 +87,8 @@ struct State {
     heat: HashMap<u64, Heat>,
     /// Device -> when its coming under pressure was last told in the event log.
     said: HashMap<u64, Instant>,
+    /// Device -> the chains following their tip on it (as the pressure rule counts them).
+    tips: HashMap<u64, Vec<u16>>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -336,14 +338,19 @@ pub fn step(h: &mut Heat, load: Option<&Load>) -> bool {
     h.on
 }
 
+/// Whether chain `c` counts as following its tip: at its tip within AT_TIP_WITHIN, not in init,
+/// not paused.
+fn following(c: u16, init: bool, paused: bool, at_tip: &HashMap<u16, Instant>, now: Instant) -> bool {
+    !init && !paused && at_tip.get(&c).is_some_and(|t| now.duration_since(*t) < AT_TIP_WITHIN)
+}
+
 /// The drives under pressure: those a chain following its tip lives on (at its tip within
 /// AT_TIP_WITHIN, not in init, not paused) whose readings stayed high (see `step`). `at_tip` is
 /// as starved_devs left it. Pure, for tests.
 pub fn pressed_devs(chains: &[Seen<'_>], at_tip: &HashMap<u16, Instant>, loads: &HashMap<u64, Load>, heat: &mut HashMap<u64, Heat>, now: Instant) -> HashMap<u64, String> {
     let mut tips: Vec<(u64, Vec<&str>)> = Vec::new();
     for &(c, key, dev, init, paused, _, _) in chains {
-        let following = !init && !paused && at_tip.get(&c).is_some_and(|t| now.duration_since(*t) < AT_TIP_WITHIN);
-        if let (true, Some(d)) = (following, dev) {
+        if let (true, Some(d)) = (following(c, init, paused, at_tip, now), dev) {
             match tips.iter_mut().find(|(e, _)| *e == d) {
                 Some((_, keys)) => keys.push(key),
                 None => tips.push((d, vec![key])),
@@ -449,8 +456,15 @@ fn look(node: &Node) {
             let _ = node.app.event("chains", &format!("installs on a saturated drive slow down: {why} (ARCADE_DRIVE_PACE_PSI; said at most every 30 min)"));
         }
     }
+    let mut tips: HashMap<u64, Vec<u16>> = HashMap::new();
+    for &(c, _, dev, init, paused, _, _) in &rows {
+        if let (true, Some(d)) = (following(c, init, paused, &st.at_tip, now), dev) {
+            tips.entry(d).or_default().push(c);
+        }
+    }
     st.starved = starved;
     st.pressed = pressed;
+    st.tips = tips;
     st.dev = devs;
 }
 
@@ -460,7 +474,7 @@ fn limit_of(st: &State, c: u16) -> Option<Duration> {
     let d = st.dev.get(&c)?;
     if st.starved.contains_key(d) {
         Some(MAX_WAIT)
-    } else if st.pressed.contains_key(d) {
+    } else if st.pressed.contains_key(d) && for_others(st, *d, c) {
         Some(PRESS_WAIT)
     } else {
         None
@@ -485,8 +499,16 @@ fn note_of(st: &State, c: u16) -> Option<String> {
     if let Some(w) = st.starved.get(d) {
         Some(format!("yielding the drive to {w}"))
     } else {
-        st.pressed.get(d).map(|w| format!("slowing down for the drive: {w}"))
+        st.pressed.get(d).filter(|_| for_others(st, *d, c)).map(|w| format!("slowing down for the drive: {w}"))
     }
+}
+
+/// Whether the pressure on drive `d` slows chain `c`'s bulk work: only for another chain following
+/// its tip there. The one following its tip being `c` itself (Dogecoin's ord build beside its own
+/// new blocks, node 2 2026-12-01: 44% of the pass spent waiting with Dogecoin at its tip), the
+/// build goes on; were `c` to fall behind, the starved rule makes it wait. Not known: it slows.
+fn for_others(st: &State, d: u64, c: u16) -> bool {
+    st.tips.get(&d).is_none_or(|cs| cs.iter().any(|x| *x != c))
 }
 
 /// For chain status: why installs on this chain's drive are waiting, if they are.
@@ -733,6 +755,14 @@ mod tests {
         assert_eq!(limit_of(&st, 1), Some(PRESS_WAIT));
         assert_eq!(note_of(&st, 1).unwrap(), "slowing down for the drive: drive 97% busy (9 in flight), I/O pressure 63% (btc following its tip)");
         assert_eq!(limit_of(&st, 2), None);
+        // The chain following its tip there is the one building: no wait, no note.
+        st.tips.insert(10, vec![1]);
+        assert_eq!(limit_of(&st, 1), None);
+        assert_eq!(note_of(&st, 1), None);
+        // Another one follows its tip there too: the wait again.
+        st.tips.insert(10, vec![1, 4]);
+        assert_eq!(limit_of(&st, 1), Some(PRESS_WAIT));
+        st.tips.insert(10, vec![1]);
         // Starved too: the full wait, and the note says the stronger reason.
         st.starved.insert(10, "btc 7 blocks behind".into());
         assert_eq!(limit_of(&st, 1), Some(MAX_WAIT));
