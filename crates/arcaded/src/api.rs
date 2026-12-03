@@ -1125,6 +1125,9 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             // Started either way; it mines only at the tip and says why it waits (mine.status).
             Ok(json!({"running": true, "threads": threads, "waiting": crate::miner::not_at_tip(node)}))
         }
+        "stamps.info" => Ok(crate::stamping::info(node, req["address"].as_str())),
+        "stamps.mine" => crate::stamping::mine(node, req),
+        "stamps.stratum" => crate::stamping::stratum(node, req),
         "mine.stop" => {
             node.miner.running.store(false, std::sync::atomic::Ordering::Relaxed);
             Ok(json!({"running": false}))

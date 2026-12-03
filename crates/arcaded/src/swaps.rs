@@ -1720,7 +1720,9 @@ mod arcade_op_size_tests {
         assert!(!sizes(arc, RULES_V7_HEIGHT - 1) && sizes(arc, RULES_V7_HEIGHT) && sizes(arc, RULES_V7_HEIGHT + 10_000));
         assert!(sizes(dgb, 0) && sizes(dgb, RULES_V7_HEIGHT - 1));
         let main = arcade_arc::store::chain_params(&arcade_arc::params::MAINNET, &Hash256::ZERO);
-        assert!(!sizes(main, u64::MAX), "mainnet has no version 7 scheduled");
+        // Mainnet has no version 7 of its own: it comes with version 8, ten years in (rules versions add up, §14.27).
+        let v8 = arcade_arc::params::MAINNET_V8_HEIGHT;
+        assert!(!sizes(main, v8 - 1) && sizes(main, v8), "mainnet sizes ARCADE legs only from version 8's height");
         // Before: refused, saying why; any other leg goes.
         let e = unsized_pair(sizes(arc, RULES_V7_HEIGHT - 1), &dd).unwrap_err();
         assert_eq!(e, "an ARCADE coin leg can't be swapped for DigiDollars yet");

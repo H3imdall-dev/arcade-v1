@@ -888,6 +888,7 @@ fn order_and_cap(mut items: Vec<arcade_arc::block::Item>, work: impl Fn(&arcade_
         4 => params::MAX_VERDICTS,
         5 => params::MAX_REGISTRATION_COMMITS,
         6 => params::MAX_CATALOG_ITEMS,
+        7 => params::MAX_STAMPS_PER_LANE * arcade_arc::stamps::LANES,
         _ => usize::MAX,
     };
     let (mut counts, mut bytes, mut out) = ([0usize; 16], 0usize, Vec::new());
@@ -1834,6 +1835,8 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
                 };
                 retry_waiting(&n, &s2);
                 crate::arcserve::forget_stale(&reg, tip);
+                // Work stamps no next block can take (rules 8, crate::stamping).
+                crate::stamping::forget_stale();
                 crate::arcserve::round(&n, &s2.net, &reg, tip);
                 // Storage audits (crate::arcaudit) and registration proofs: answered within their 20-block windows,
                 // which on a fast local test chain pass in seconds.
