@@ -67,6 +67,9 @@ const READ_BLOCKS: u32 = if cfg!(test) { 5 } else { 20_000 };
 /// (new blocks) wait while it is written.
 const FLUSH_MB: u64 = 4096;
 /// The pass writes what it holds in memory at least this often (a crash loses no more).
+/// Threads reading spent values ahead of the pass, and the window of blocks they read at a time.
+const VALUE_THREADS: usize = 32;
+const VALUE_WINDOW: u32 = if cfg!(test) { 7 } else { 5_000 };
 const CHECKPOINT: Duration = Duration::from_secs(15 * 60);
 /// Threads reading ahead the pages a write of the overlay touches (ARCADE_INDEX_INIT_PREFETCH):
 /// about a spinning disk's command queue (NCQ, 32).
@@ -1540,6 +1543,8 @@ impl ChainDb {
         let behind_wait = std::cell::Cell::new(0f64);
         // Since the last write: microseconds looking up spent values, and reading the stream (the per-table line).
         let (value_us, stream_us) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
+        // Spent values the pass found read ahead (below), since the last write.
+        let ahead_used = std::cell::Cell::new(0u64);
         // Threads reading ahead the pages a write touches (crate::undo::prefetch); 0 or 1: none.
         let prefetch_threads: usize = std::env::var("ARCADE_INDEX_INIT_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFETCH_THREADS);
         let mut last_flush = Instant::now();
@@ -1647,9 +1652,10 @@ impl ChainDb {
                     .map(|(t, n)| format!("{t} {}/{} gets {:.0}s, {}/{} scans {:.0}s, {} below {:.0}s", n[1], n[0], n[4] as f64 / 1e6, n[3], n[2], n[5] as f64 / 1e6, n[6], n[7] as f64 / 1e6))
                     .collect();
                 eprintln!(
-                    "{} index init · {name}: since the last write: spent values looked up in {:.0}s, the stream read in {:.0}s; store reads per table (found nothing/all): {}",
+                    "{} index init · {name}: since the last write: spent values looked up in {:.0}s ({} read ahead), the stream read in {:.0}s; store reads per table (found nothing/all): {}",
                     params.name,
                     value_us.replace(0) as f64 / 1e6,
+                    ahead_used.replace(0),
                     stream_us.replace(0) as f64 / 1e6,
                     reads.join("; ")
                 );
@@ -1670,8 +1676,20 @@ impl ChainDb {
         // of their own, read from there until they land; the next write waits for it. On a hard
         // drive the write is most of the time, and the pass beside it reads little.
         let behind = write_behind;
+        // Spent values read ahead (ARCADE_INDEX_INIT_VALUE_THREADS, default 32; 0 or 1: none): a second reader of the
+        // stream runs a window of blocks ahead of the pass and looks up, from many threads at once, the values of the
+        // coins the transactions that matter there spend (as the pass's live set has it when the window is read).
+        // On a hard drive each is two reads at random (the transaction's place, its body): one at a time they are most
+        // of the pass's time, many at once the drive serves several times as fast. A value not read ahead is looked
+        // up as before.
+        let value_threads: usize = std::env::var("ARCADE_INDEX_INIT_VALUE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(VALUE_THREADS);
+        let mut ahead_stream = if value_threads > 1 { Some(Stream::open(&dir)?) } else { None };
+        let vals: std::cell::RefCell<HashMap<arcade_chain::OutPoint, u64>> = Default::default();
+        // The heights read ahead so far (up to and with `ahead_to`); the window being read now starts at `ahead_from`.
+        let (mut ahead_to, mut ahead_from) = (from.saturating_sub(1), 0u32);
         let exit = std::thread::scope(|sc| -> Result<Exit> {
             let mut pending: Option<(WriteJob, std::thread::ScopedJoinHandle<'_, Result<WriteOut>>)> = None;
+            let mut reading: Option<std::thread::ScopedJoinHandle<'_, Vec<(arcade_chain::OutPoint, u64)>>> = None;
             // Take in the write behind the pass: waiting for it, or only once it has landed.
             macro_rules! land {
                 ($wait:expr) => {
@@ -1700,6 +1718,55 @@ impl ChainDb {
                         write_now!(h);
                     }
                     return Ok(Exit::Stopped);
+                }
+                // The window read ahead: taken in once read (waited for once the pass reaches it), the next one begun.
+                if reading.as_ref().is_some_and(|j| j.is_finished() || h >= ahead_from) {
+                    let tw = Instant::now();
+                    let got = reading.take().unwrap().join().unwrap_or_default();
+                    waited += tw.elapsed().as_secs_f64();
+                    let mut v = vals.borrow_mut();
+                    if v.len() > 4_000_000 {
+                        v.clear();
+                    }
+                    v.extend(got);
+                }
+                if let Some(ahead) = ahead_stream.as_mut().filter(|_| reading.is_none() && ahead_to < to && ahead_to < h + VALUE_WINDOW / 2) {
+                    let (a, b) = ((ahead_to + 1).max(h), to.min(h.max(ahead_to + 1) + VALUE_WINDOW - 1));
+                    let mut ops: Vec<arcade_chain::OutPoint> = Vec::new();
+                    for height in a..=b {
+                        let (_, sn, bytes) = ahead.block(height)?;
+                        let mut e = bytes.as_slice();
+                        for _ in 0..sn {
+                            let st = StreamTx::next(&mut e)?;
+                            if st.slim && (st.cand || st.fps().any(|f| live.contains(f))) {
+                                ops.extend(st.ins.chunks_exact(36).map(|x| arcade_chain::OutPoint { txid: Hash256(x[..32].try_into().unwrap()), vout: u32::from_le_bytes(x[32..36].try_into().unwrap()) }));
+                            }
+                        }
+                    }
+                    (ahead_from, ahead_to) = (a, b);
+                    let per = ops.len().div_ceil(value_threads).max(1);
+                    reading = Some(sc.spawn(move || {
+                        std::thread::scope(|s2| {
+                            let parts: Vec<_> = ops
+                                .chunks(per)
+                                .map(|part| {
+                                    s2.spawn(move || {
+                                        let mut out = Vec::with_capacity(part.len());
+                                        let _ = self.store(c).read(|r| {
+                                            for op in part {
+                                                if let Ok(v) = self.walk_value(r, params, op) {
+                                                    out.push((*op, v));
+                                                }
+                                            }
+                                            Ok(())
+                                        });
+                                        out
+                                    })
+                                })
+                                .collect();
+                            parts.into_iter().flat_map(|p| p.join().unwrap_or_default()).collect()
+                        })
+                    }));
                 }
                 let tw = Instant::now();
                 crate::cpushare::pace();
@@ -1750,6 +1817,10 @@ impl ChainDb {
                         let l = Logged::over(r, &over).with_below(direct.as_ref().map(|d| d as &dyn crate::undo::Below));
                         let value = |op: &arcade_chain::OutPoint| {
                             self.ixbulk.values.fetch_add(1, Ordering::Relaxed);
+                            if let Some(v) = vals.borrow_mut().remove(op) {
+                                ahead_used.set(ahead_used.get() + 1);
+                                return Ok(v);
+                            }
                             let tv = Instant::now();
                             let v = self.walk_value(r, params, op);
                             value_us.set(value_us.get() + tv.elapsed().as_micros() as u64);
