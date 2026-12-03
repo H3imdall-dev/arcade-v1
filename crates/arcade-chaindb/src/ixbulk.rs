@@ -1545,6 +1545,8 @@ impl ChainDb {
         let (value_us, stream_us) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
         // Spent values the pass found read ahead (below), since the last write.
         let ahead_used = std::cell::Cell::new(0u64);
+        // Live-table rows (and the rows they lead to) read ahead of the pass, since the last write.
+        let warmed = std::sync::atomic::AtomicU64::new(0);
         // Threads reading ahead the pages a write touches (crate::undo::prefetch); 0 or 1: none.
         let prefetch_threads: usize = std::env::var("ARCADE_INDEX_INIT_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFETCH_THREADS);
         let mut last_flush = Instant::now();
@@ -1652,10 +1654,11 @@ impl ChainDb {
                     .map(|(t, n)| format!("{t} {}/{} gets {:.0}s, {}/{} scans {:.0}s, {} below {:.0}s", n[1], n[0], n[4] as f64 / 1e6, n[3], n[2], n[5] as f64 / 1e6, n[6], n[7] as f64 / 1e6))
                     .collect();
                 eprintln!(
-                    "{} index init · {name}: since the last write: spent values looked up in {:.0}s ({} read ahead), the stream read in {:.0}s; store reads per table (found nothing/all): {}",
+                    "{} index init · {name}: since the last write: spent values looked up in {:.0}s ({} read ahead, {} rows warmed), the stream read in {:.0}s; store reads per table (found nothing/all): {}",
                     params.name,
                     value_us.replace(0) as f64 / 1e6,
                     ahead_used.replace(0),
+                    warmed.swap(0, Ordering::Relaxed),
                     stream_us.replace(0) as f64 / 1e6,
                     reads.join("; ")
                 );
@@ -1733,26 +1736,54 @@ impl ChainDb {
                 if let Some(ahead) = ahead_stream.as_mut().filter(|_| reading.is_none() && ahead_to < to && ahead_to < h + VALUE_WINDOW / 2) {
                     let (a, b) = ((ahead_to + 1).max(h), to.min(h.max(ahead_to + 1) + VALUE_WINDOW - 1));
                     let mut ops: Vec<arcade_chain::OutPoint> = Vec::new();
+                    // The live-table prefixes of the coins spent there that the live set holds: the pass scans
+                    // them in the store (and reads the rows a find leads to); read here first, the pass finds
+                    // their pages in memory.
+                    let mut warm: Vec<Vec<u8>> = Vec::new();
                     for height in a..=b {
                         let (_, sn, bytes) = ahead.block(height)?;
                         let mut e = bytes.as_slice();
                         for _ in 0..sn {
                             let st = StreamTx::next(&mut e)?;
                             if st.slim && (st.cand || st.fps().any(|f| live.contains(f))) {
-                                ops.extend(st.ins.chunks_exact(36).map(|x| arcade_chain::OutPoint { txid: Hash256(x[..32].try_into().unwrap()), vout: u32::from_le_bytes(x[32..36].try_into().unwrap()) }));
+                                for (x, f) in st.ins.chunks_exact(36).zip(st.fps()) {
+                                    let op = arcade_chain::OutPoint { txid: Hash256(x[..32].try_into().unwrap()), vout: u32::from_le_bytes(x[32..36].try_into().unwrap()) };
+                                    if live.contains(f) {
+                                        let mut k = c.to_be_bytes().to_vec();
+                                        k.extend_from_slice(&op.txid.0);
+                                        k.extend_from_slice(&op.vout.to_be_bytes());
+                                        warm.push(k);
+                                    }
+                                    ops.push(op);
+                                }
                             }
                         }
                     }
                     (ahead_from, ahead_to) = (a, b);
                     let per = ops.len().div_ceil(value_threads).max(1);
+                    let wper = warm.len().div_ceil(value_threads).max(1);
+                    let (warmed, live_table) = (&warmed, bulk.live_table());
                     reading = Some(sc.spawn(move || {
                         std::thread::scope(|s2| {
+                            let mut wparts = warm.chunks(wper);
                             let parts: Vec<_> = ops
                                 .chunks(per)
                                 .map(|part| {
+                                    let wpart = wparts.next().unwrap_or(&[]);
                                     s2.spawn(move || {
                                         let mut out = Vec::with_capacity(part.len());
                                         let _ = self.store(c).read(|r| {
+                                            let mut n = 0u64;
+                                            for prefix in wpart {
+                                                for (key, _) in r.scan_prefix(live_table, prefix).unwrap_or_default() {
+                                                    for (t, k) in bulk.warm_keys(c, &key) {
+                                                        let _ = r.get(t, &k);
+                                                        n += 1;
+                                                    }
+                                                    n += 1;
+                                                }
+                                            }
+                                            warmed.fetch_add(n, Ordering::Relaxed);
                                             for op in part {
                                                 if let Ok(v) = self.walk_value(r, params, op) {
                                                     out.push((*op, v));

@@ -82,4 +82,9 @@ pub trait Bulk: Send + Sync {
     }
     /// Fold one block in, given only the transactions that matter.
     fn connect_sparse(&self, ctx: &SparseCtx) -> Result<()>;
+    /// Rows the block code reads for a row of [`Bulk::live_table`] that a spend finds: the build
+    /// reads them ahead of the pass (and drops what it read) so the pass finds their pages in memory.
+    fn warm_keys(&self, _chain: u16, _live_key: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        Vec::new()
+    }
 }
