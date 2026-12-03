@@ -44,7 +44,7 @@
 //! leaves a walked-looking index at the height of the last write; the pass (or the walk) goes
 //! on from the next block. The live set is read back from the index's table at a start.
 
-use crate::db::{is_pruned, ChainDb, UNDO_DEPTH};
+use crate::db::{ChainDb, UNDO_DEPTH};
 use crate::indexer::{Indexer, SparseCtx};
 use crate::schema::*;
 use crate::undo::{Logged, Overlay};
@@ -1445,9 +1445,8 @@ impl ChainDb {
                             st.tx()?
                         } else {
                             let raw = r.get(BLOCK_TX, &k_block_tx(c, b, st.pos))?.ok_or_else(|| err(format!("block {height}: a transaction the index build read is gone")))?;
-                            if is_pruned(&raw) {
-                                return Err(err(format!("block {height}'s transactions are not stored here (Shared storage)")));
-                            }
+                            // A pruned block's from its sealed copy, or fetched and checked against our header.
+                            let raw = self.tx_body(params, b, st.pos, raw)?;
                             self.ixbulk.reread_txs.fetch_add(1, Ordering::Relaxed);
                             Tx::parse_with(&raw, &params.format).map_err(|e| err(e.to_string()))?
                         };

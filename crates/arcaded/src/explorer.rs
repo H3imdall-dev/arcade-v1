@@ -914,6 +914,25 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             let before = req["before"].as_u64().unwrap_or(total).min(total);
             match s("type").filter(|t| !t.is_empty() && t != "all") {
                 None => Ok(json!({"total": total, "items": latest(&x, before, n(24, 100))})),
+                // Shared storage keeping some groups: this arcade's records of the type and those of the arcades
+                // keeping the rest, newest first (paged by number: `before`).
+                Some(ty) if req["local"] != json!(true) && crate::shares::own_groups(x.node, x.p, "ord").is_some() => {
+                    let want = n(24, 100) as usize;
+                    let (mut items, _, scanned) = latest_typed(&x, before, want as u64, &ty);
+                    let q = json!({"cmd": "explorer.inscriptions", "req": {"type": ty, "before": before, "n": want}});
+                    for (r, from) in crate::shares::ask_covering(x.node, x.p, "ord", 4, json!({"net": x.p.net, "what": "x", "arg": q.to_string()})) {
+                        for mut i in r["items"].as_array().cloned().unwrap_or_default() {
+                            if !items.iter().any(|m| m["n"] == i["n"]) {
+                                i["from_arcade"] = json!(from);
+                                items.push(i);
+                            }
+                        }
+                    }
+                    items.sort_by_key(|i| std::cmp::Reverse(i["n"].as_i64().unwrap_or(i64::MIN)));
+                    items.truncate(want);
+                    let next = items.last().and_then(|i| i["n"].as_u64()).filter(|n| *n > 0);
+                    Ok(json!({"total": total, "type": ty, "items": items, "next_before": next, "scanned": scanned}))
+                }
                 // Paged like the full list: offset from the newest, with the group's total.
                 Some(ty) if req["offset"].is_u64() && crate::ordtypes::group_index(&ty).is_some() => {
                     let g = crate::ordtypes::group_index(&ty).unwrap();
@@ -1660,7 +1679,8 @@ fn block(x: &Ctx, id: &str) -> R {
 fn out_json(x: &Ctx, txid: &Hash256, vout: u32, value: u64, script: &[u8]) -> Value {
     let a = address::address_of(script, x.p);
     let op = OutPoint { txid: *txid, vout };
-    let spent = x.node.chain.spender(x.p, &op).ok().flatten().and_then(|(b, p, vin)| x.node.chain.tx_at(x.p, b, p).ok().flatten().map(|t| json!({"txid": t.txid.to_hex(), "vin": vin})));
+    // The spender's txid from its row (kept when its block's body is pruned): no block to unseal or fetch for it.
+    let spent = x.node.chain.spender(x.p, &op).ok().flatten().and_then(|(b, p, vin)| x.node.chain.txid_at(x.p, b, p).ok().flatten().map(|t| json!({"txid": t.to_hex(), "vin": vin})));
     let ins: Vec<String> = if x.has("ord") {
         let pre = KeyBuf::new().u16(x.c()).bytes(&txid.0).u32(vout).done();
         x.node.chain.store(x.c()).read(|r| r.scan_prefix_limit(ord::LOC, &pre, 50)).unwrap_or_default().iter().map(|(k, _)| ord::iid_str(&k[k.len() - 36..])).collect()
@@ -1836,8 +1856,23 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
     if x.has("ord") && want("inscriptions") {
         let held = ord::held_by(&x.node.chain, x.p, &script).map_err(e)?;
         let previews = want("content");
+        // Shared storage: a record in a group another arcade keeps is asked of it (a few a page, so a page of
+        // them doesn't wait on dozens of asks; the rest show on their own pages).
+        let asks = std::cell::Cell::new(0u32);
         v["inscriptions"] = json!(held.iter().take(60).filter_map(|id| {
-            let mut i = ord::inscription(&x.node.chain, x.p, id)?;
+            let mut i = match ord::inscription(&x.node.chain, x.p, id) {
+                Some(i) => i,
+                None => {
+                    if asks.get() >= 12 {
+                        return None;
+                    }
+                    asks.set(asks.get() + 1);
+                    let n = ord::number_of(&x.node.chain, c, &ord::parse_iid(id)?)?;
+                    let (mut v, from) = crate::shares::ask_holders(x.node, x.p, "ord", n % ord::GROUPS, "insc", id).ok()?;
+                    v["from_arcade"] = json!(from);
+                    v
+                }
+            };
             if previews {
                 i["content"] = content(x, id, 64 << 10);
             }
@@ -1854,10 +1889,15 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
         v["ord_start"] = json!(ord::ord_start(x.p));
     }
     if x.has("tokens") {
-        v["tokens"] = json!(tokens::balances(&x.node.chain, c, a).into_iter().map(|(t, o, tr)| {
+        let mut toks: Vec<Value> = tokens::balances(&x.node.chain, c, a).into_iter().map(|(t, o, tr)| {
             let dec = tokens::tick(&x.node.chain, c, &t).and_then(|i| i["dec"].as_u64()).unwrap_or(18);
             json!({"tick": t, "overall": o, "transferable": tr, "dec": dec})
-        }).collect::<Vec<_>>());
+        }).collect();
+        // Shared storage: the ticks in groups other arcades keep, from them (their decimals with them).
+        for (t, o, tr, from) in crate::shares::foreign_balances(x.node, x.p, a, 4) {
+            toks.push(json!({"tick": t, "overall": o, "transferable": tr, "from_arcade": from}));
+        }
+        v["tokens"] = json!(toks);
     }
     // The arcade ledger: the address's arcade tokens and arcade inscriptions.
     if x.has("ledger") {

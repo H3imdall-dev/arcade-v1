@@ -1089,9 +1089,13 @@ pub fn add_index(node: &Arc<Node>, key: &str, index: &str) -> Result<Value, Stri
         let _ = node.app.event("chains", &format!("adding the Addresses index on {}: building it from the stored blocks", p.name));
         return status(node, key);
     }
-    // Shared storage keeps only part of the blocks, and an index needs every block from its
-    // start: fetch the chain again with the new index built in (our share is dropped again after).
-    if let Some(r) = run.as_ref().filter(|r| r.mode == "shared" && !crate::shares::pruned(node, p.net).is_empty()) {
+    // Shared storage keeps only part of the blocks. Another index walks from its start as any does: the blocks it
+    // needs are fetched from the arcades holding them a batch at a time (shares::prepare_backfill) and dropped
+    // again, and any single one it reads is fetched too (ChainDb's block fetcher), so the chain stays. The
+    // Addresses index reads every block's spends from the first one on: a sync from the mesh with it built in
+    // fetches those in bulk, far faster than block by block, so for it the chain is fetched again (our share is
+    // dropped again after).
+    if let Some(r) = run.as_ref().filter(|r| index == "addresses" && r.mode == "shared" && !crate::shares::pruned(node, p.net).is_empty()) {
         r.stop.store(true, Ordering::Relaxed);
         node.extra.lock().unwrap().remove(key);
         for ix in node.chain.indexers_for(p.chain_no) {

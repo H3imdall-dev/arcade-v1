@@ -924,11 +924,9 @@ impl Replay {
                 for h in self.height + 1..=end {
                     let hv = r.get(HEIGHT, &k_height(c, h))?.ok_or_else(|| err(format!("height {h} is not on the main chain")))?;
                     let b = be_u32(&hv, 32);
-                    for (k, raw) in r.scan_prefix(BLOCK_TX, &k_block(c, b))? {
-                        if is_pruned(&raw) {
-                            return Err(err("a block's transactions are held by other arcades (Shared storage)"));
-                        }
-                        let p = be_u32(&k, k.len() - 4);
+                    let rows: Vec<(u32, Vec<u8>)> = r.scan_prefix(BLOCK_TX, &k_block(c, b))?.into_iter().map(|(k, raw)| (be_u32(&k, k.len() - 4), raw)).collect();
+                    // A pruned block's from its sealed copy, or fetched and checked against our header.
+                    for (p, raw) in db.block_bodies(params, b, rows)? {
                         let tx = Tx::parse_with(&raw, &params.format).map_err(err)?;
                         if !tx.is_coinbase() {
                             for i in &tx.inputs {
@@ -1015,11 +1013,9 @@ impl DiskReplay {
                 for h in self.height + 1..=end {
                     let hv = r.get(HEIGHT, &k_height(c, h))?.ok_or_else(|| err(format!("height {h} is not on the main chain")))?;
                     let b = be_u32(&hv, 32);
-                    for (k, raw) in r.scan_prefix(BLOCK_TX, &k_block(c, b))? {
-                        if is_pruned(&raw) {
-                            return Err(err("a block's transactions are held by other arcades (Shared storage)"));
-                        }
-                        let p = be_u32(&k, k.len() - 4);
+                    let rows: Vec<(u32, Vec<u8>)> = r.scan_prefix(BLOCK_TX, &k_block(c, b))?.into_iter().map(|(k, raw)| (be_u32(&k, k.len() - 4), raw)).collect();
+                    // A pruned block's from its sealed copy, or fetched and checked against our header.
+                    for (p, raw) in db.block_bodies(params, b, rows)? {
                         let tx = Tx::parse_with(&raw, &params.format).map_err(err)?;
                         if !tx.is_coinbase() {
                             for i in &tx.inputs {
