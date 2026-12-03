@@ -933,7 +933,14 @@ mod tests {
         arcade_mesh::canon::sign_json(&k, &mut h, &["sig"], b"");
         on_hold(&t.node, &"ab".repeat(32), &h);
         let e = crate::explorer::answered_here(&t.node, p, "ord").unwrap_err();
-        assert!(crate::explorer::names_missing_index(&e), "{e}");
+        assert!(crate::explorer::names_missing_index(&e) && crate::explorer::being_built(&e), "{e}");
+        // It can't answer (unreachable here): this arcade's own reading, as far as it goes.
+        assert!(crate::explorer::as_far_as_read(|| crate::explorer::answered_here(&t.node, p, "ord")).is_ok());
+        assert!(crate::explorer::answered_here(&t.node, p, "ord").is_err(), "only inside as_far_as_read");
+        let r = crate::explorer::handle(&t.node, "explorer.inscriptions", &json!({"chain": p.key}));
+        assert!(r.is_ok(), "the Explorer answers from the index as far as it has read: {r:?}");
+        let r = crate::api::dispatch(&t.node, &json!({"cmd": "ord", "chain": p.key}));
+        assert_eq!(r.map(|v| v["indexed_to"].clone()), Ok(json!(tip - 2)), "ord: answered here once the mesh could not");
         assert!(crate::explorer::answered_here(&t.node, p, "names").is_ok(), "names: no arcade keeps it whole");
         // Caught up: announced, answered here.
         t.node.chain.set_indexed_to(c, "ord.v1", Some(tip - 1)).unwrap();
