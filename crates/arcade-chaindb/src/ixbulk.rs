@@ -1503,6 +1503,10 @@ impl ChainDb {
         // Threads reading ahead the pages a write touches (crate::undo::prefetch); 0 or 1: none.
         let prefetch_threads: usize = std::env::var("ARCADE_INDEX_INIT_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFETCH_THREADS);
         let mut last_flush = Instant::now();
+        // How often a write is made whatever the memory holds (ARCADE_INDEX_INIT_CHECKPOINT_MIN, default 15): on a
+        // hard drive each write costs about one random page per row until a batch holds as many rows as the
+        // tables have pages, so fewer, larger writes cost far less a row.
+        let checkpoint = std::env::var("ARCADE_INDEX_INIT_CHECKPOINT_MIN").ok().and_then(|v| v.parse::<u64>().ok()).map(|m| Duration::from_secs(m.max(1) * 60)).unwrap_or(CHECKPOINT);
         // What the pass's time and reads go to (its note, so a running pass can be measured).
         let (mut waited, mut gets, mut scans) = (0f64, 0u64, 0u64);
         // Write the overlay: one write transaction, every table in key order, with the index's height.
@@ -1572,6 +1576,8 @@ impl ChainDb {
                     thread_majflt().saturating_sub(faults0)
                 );
                 eprintln!("{} {line}", params.name);
+                let reads: Vec<String> = over.take_table_reads().iter().map(|(t, n)| format!("{t} {}/{} gets, {}/{} scans", n[1], n[0], n[3], n[2])).collect();
+                eprintln!("{} index init · {name}: store reads since the last write, per table (found nothing/all): {}", params.name, reads.join("; "));
                 *last_write.borrow_mut() = line;
             }
             *stored = next;
@@ -1696,7 +1702,7 @@ impl ChainDb {
                 pre_secs.get(),
                 last_write.borrow().split_once(": write of").map(|(_, w)| format!(" · last write of{w}")).unwrap_or_default()
             ));
-            if h > to || over.bytes() >= over_max || last_flush.elapsed() >= CHECKPOINT {
+            if h > to || over.bytes() >= over_max || last_flush.elapsed() >= checkpoint {
                 flush(&over, &mut stored, h, note, &live)?;
                 last_flush = Instant::now();
                 if !filled && over.tracking_full() {

@@ -37,6 +37,9 @@ pub struct Overlay {
     gets: Cell<u64>,
     scans: Cell<u64>,
     bytes: Cell<usize>,
+    /// Per table: store gets, of them found nothing, store scans, of them found nothing (the bulk pass's
+    /// per-table figures, since the last take).
+    by_table: RefCell<HashMap<String, [u64; 4]>>,
 }
 
 /// The keys a table holds, as split-block bloom filters (8 bits in one 32-byte block per key, 16
@@ -339,6 +342,25 @@ impl Overlay {
     }
 
     /// Store gets and prefix scans through the overlay, since the last call.
+    /// Per-table store reads since the last call: (table, [gets, gets that found nothing, scans, scans that
+    /// found nothing]), most reads first.
+    pub fn take_table_reads(&self) -> Vec<(String, [u64; 4])> {
+        let mut v: Vec<(String, [u64; 4])> = self.by_table.borrow_mut().drain().collect();
+        v.sort_by_key(|(_, n)| std::cmp::Reverse(n[0] + n[2]));
+        v
+    }
+
+    fn count_read(&self, table: &str, slot: usize) {
+        let mut m = self.by_table.borrow_mut();
+        if let Some(n) = m.get_mut(table) {
+            n[slot] += 1;
+        } else {
+            let mut n = [0u64; 4];
+            n[slot] = 1;
+            m.insert(table.to_string(), n);
+        }
+    }
+
     pub fn take_reads(&self) -> (u64, u64) {
         (self.gets.replace(0), self.scans.replace(0))
     }
@@ -565,9 +587,11 @@ impl<'a, 'db> Logged<'a, 'db> {
                 None if !o.in_store(table, key) => None,
                 None => {
                     o.gets.set(o.gets.get() + 1);
+                    o.count_read(table, 0);
                     let v = r.get(table, key)?;
                     if v.is_none() {
                         o.missed();
+                        o.count_read(table, 1);
                     }
                     v
                 }
@@ -587,10 +611,12 @@ impl<'a, 'db> Logged<'a, 'db> {
                 let look = o.scan_store(table, prefix);
                 if look {
                     o.scans.set(o.scans.get() + 1);
+                    o.count_read(table, 2);
                 }
                 let stored = if look { r.scan_prefix(table, prefix)? } else { Vec::new() };
                 if look && stored.is_empty() {
                     o.missed();
+                    o.count_read(table, 3);
                 }
                 if stored.is_empty() {
                     return Ok(over.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect());
