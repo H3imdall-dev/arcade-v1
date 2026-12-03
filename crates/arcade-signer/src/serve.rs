@@ -143,7 +143,11 @@ fn unix_peer(conn: &arcade_local::UnixStream) -> Option<(String, Vec<String>)> {
         use std::os::unix::io::AsRawFd;
         return who::peer_from_fd(conn.as_raw_fd());
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        who::peer_of_stream(conn)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = conn;
         None
