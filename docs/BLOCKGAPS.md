@@ -1,6 +1,6 @@
 # Long gaps between ARCADE testnet blocks: plan
 
-Status: plan, 2026-12-03. Nothing is built yet. Owner: the Arcade v1 session (GX10). Coordinated with the Inference labs session (Kikos), which has nothing in these files; see "Coordination" below.
+Status: 2026-12-03, **A and E built** in GitHub PR #448 (branch claude/block-gaps, on v0.1.201's main). B, C and D not started. Owner: the Arcade v1 session (GX10). Coordinated with the Inference labs session (Kikos), which has nothing in these files; see "Coordination" below.
 
 ## What we see
 
@@ -84,6 +84,9 @@ Darrell measures and fixes the Windows build, then sends a PR. The fix must keep
 ## Order and release
 
 1. A and E, as one PR. They are small, they lift most of the tail, and no one needs to change anything to benefit.
+   **Built: PR #448.** Martin said yes to the defaults (90 s, 12×). One change from the plan: only *likely* draws count as heard, so a writer's late announcement doesn't silence the others' and the keeper still gets the lowest.
+   - The writers' prover speed is measured here and shown in `arc.keeper` `speed`, but not announced in `cand` yet.
+   - Closed-net test `tests/regtest/keepgaps.py` passes: one fast keeper and two writers proving 4× slower, every height unlucky. The keeper made 4 proofs, and the slow writers wrote 4 blocks with them. With the switch off, nothing changes from before.
 2. B, as a second PR, after A has run for a day.
 3. C, by asking the operators. That can start now and needs no code.
 4. D, on Darrell's own schedule (#443).
