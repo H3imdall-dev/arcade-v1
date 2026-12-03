@@ -40,6 +40,8 @@ const MAX_HEARD_DIALS: usize = 32;
 /// for a while and then let it through, so one bad minute must not lose an arcade.
 const HEARD_TRIES: u32 = 3;
 const HEARD_RETRY: u64 = 15 * 60;
+/// The same, for an address on our own network (a LAN dial costs nothing and the arcade is right here).
+const LAN_RETRY: u64 = 60;
 /// A heard name that doesn't resolve is tried less and less often: HEARD_RETRY, doubled each round it still fails to
 /// resolve, at most this long (ARCADE #12: dead trycloudflare names were looked up every 15 minutes for days).
 const NAME_RETRY_MAX: u64 = 86400;
@@ -149,7 +151,9 @@ fn park(addr: &str, src: &'static str, started: u64, at: u64, unresolved: bool) 
         return None;
     }
     let rounds = if unresolved { p.get(addr).map_or(0, |x| x.unresolved) + 1 } else { 0 };
-    let wait = name_retry(rounds);
+    // An address behind our own router is tried again every minute, not every 15 (2026-12-03: a Kiko on a weak Wi-Fi
+    // dropped her link to the GX10 and was parked for 15 minutes at a time, while only the GX10 could dial).
+    let wait = if src == LAN { LAN_RETRY } else { name_retry(rounds) };
     p.insert(addr.to_string(), Parked { src, since, next: at + wait, unresolved: rounds });
     while p.len() > MAX_PARKED {
         let oldest = p.iter().min_by_key(|(_, x)| x.since).map(|(a, _)| a.clone()).unwrap();

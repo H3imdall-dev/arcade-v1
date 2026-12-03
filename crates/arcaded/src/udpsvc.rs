@@ -188,6 +188,8 @@ struct G {
     pend: HashMap<String, Pend>,
     via: HashMap<String, (String, u64)>,
     fwd_rate: HashMap<String, Instant>,
+    /// Askers we dialed back lately (on_ui), so a "hi" repeated every few seconds dials at most once a minute.
+    dial_back: HashMap<String, Instant>,
     /// Per link: "ui" frames allowed (tokens, last refill).
     ui_in: HashMap<String, (f64, Instant)>,
     udp_links: BTreeSet<String>,
@@ -1237,6 +1239,19 @@ fn spraying(pend: &HashMap<String, Pend>) -> usize {
         .count()
 }
 
+/// At most one dial-back per asker per DIAL_BACK_EVERY (a "hi" can come again every few seconds).
+const DIAL_BACK_EVERY: Duration = Duration::from_secs(60);
+
+fn dial_back_due(st: &mut G, from: &str) -> bool {
+    let now = Instant::now();
+    st.dial_back.retain(|_, t| now.duration_since(*t) < DIAL_BACK_EVERY);
+    if st.dial_back.contains_key(from) || st.dial_back.len() >= MAX_VIA {
+        return false;
+    }
+    st.dial_back.insert(from.to_string(), now);
+    true
+}
+
 fn on_ui(node: &Node, from_link: &str, h: &Value) {
     // Every introduction frame that reaches us, before any check (they arrive rarely).
     if h["to"].as_str() == Some(me(node).as_str()) {
@@ -1273,6 +1288,19 @@ fn on_ui(node: &Node, from_link: &str, h: &Value) {
             queue(&mut st, &next, Frame::new(c));
         }
         return;
+    }
+    // Asked for by name: dial it back now at any address we know it by (its home address behind our router, where it
+    // last linked from, its public one), whatever comes of the knocking below. An arcade that can't be dialed (a
+    // firewall, a router that drops what comes in) still dials out, so the side that can make the link makes it
+    // (2026-12-03: a Kiko on the GX10's own network asked through another arcade for hours, and the GX10, which had
+    // dialed her before, waited out a 15-minute backoff).
+    if op == "hi" && !linked_st(&st, node, from) && dial_back_due(&mut st, from) {
+        drop(st);
+        let n = crate::meshsvc::dial_known(&node.self_arc(), from);
+        if n > 0 {
+            let _ = node.app.event("mesh", &format!("{} asked for a link: dialing it back at {n} address(es)", short(from)));
+        }
+        st = g().lock().unwrap();
     }
     if !enabled(node) || linked_st(&st, node, from) {
         return;
