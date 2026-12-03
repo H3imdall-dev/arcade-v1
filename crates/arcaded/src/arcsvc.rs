@@ -31,7 +31,7 @@
 //! and takes the fees.
 
 use crate::node::Node;
-use arcade_arc::block::{Block, Payout, TimeProof, TX_FORMAT};
+use arcade_arc::block::{Block, Key, Payout, TimeProof, TX_FORMAT};
 use arcade_arc::chain::{Accepted, Chain, ChainError, Entry, Genesis, Storage, Ticket};
 use arcade_arc::registry::Registry;
 use arcade_arc::light::Headers;
@@ -793,7 +793,7 @@ fn warm_seed(chain: &LocalChain, home: &std::path::Path) {
         crate::rulecheck::lowest_priority();
         let t0 = Instant::now();
         let wanted = || SEED.lock().unwrap().as_ref().is_some_and(|j| j.0 == task);
-        let proof = if most > 1 { prove_in_pieces_until(&dir, &task.0, task.1, most, POT_PIECE, &|| !wanted()) } else { Clock::Vdf.prove(&task.0, task.1) };
+        let proof = if most > 1 { prove_in_pieces_until(&dir, &task.0, task.1, most, POT_PIECE, &|| !wanted(), &|_, _| ()) } else { Clock::Vdf.prove(&task.0, task.1) };
         if proof.is_none() && !wanted() {
             eprintln!("arc: stopped a draw seed's proof of time ({} steps) the tip no longer wants, after {:.0} s", task.1, t0.elapsed().as_secs_f64());
             return;
@@ -1085,7 +1085,7 @@ fn prove_in_pieces(dir: &std::path::Path, challenge: &arcade_arc::merkle::Hash, 
 }
 
 fn prove_in_pieces_of(dir: &std::path::Path, challenge: &arcade_arc::merkle::Hash, steps: u64, most: usize, piece: u64) -> Option<TimeProof> {
-    prove_in_pieces_until(dir, challenge, steps, most, piece, &|| false)
+    prove_in_pieces_until(dir, challenge, steps, most, piece, &|| false, &|_, _| ())
 }
 
 /// Pieces a block's own proof of time is made in (the rules allow up to `pot_runs`, 8): between pieces it stops once
@@ -1099,7 +1099,9 @@ const BLOCK_POT_PIECES: u64 = 8;
 const PROOF_THREADS: usize = 2;
 
 /// `prove_in_pieces_of`, giving up (None) before a piece when `stop` says the proof is no longer wanted.
-fn prove_in_pieces_until(dir: &std::path::Path, challenge: &arcade_arc::merkle::Hash, steps: u64, most: usize, piece: u64, stop: &dyn Fn() -> bool) -> Option<TimeProof> {
+/// `on_piece` hears each piece made here (its steps and how long the VDF took), as `crate::arckeep::own_piece` counts a
+/// block's own proofs for this arcade's prover speed.
+fn prove_in_pieces_until(dir: &std::path::Path, challenge: &arcade_arc::merkle::Hash, steps: u64, most: usize, piece: u64, stop: &dyn Fn() -> bool, on_piece: &dyn Fn(u64, Duration)) -> Option<TimeProof> {
     use arcade_arc::time::{join, Segment, SEGMENT_BYTES};
     if most <= 1 || steps <= piece {
         return ChiaVdf.prove(challenge, steps);
@@ -1152,9 +1154,12 @@ fn prove_in_pieces_until(dir: &std::path::Path, challenge: &arcade_arc::merkle::
         let from = runs.last().map(|r| r.output.clone()).unwrap_or_else(|| ChiaVdf::start().to_vec());
         let began = Instant::now();
         runs.push(ChiaVdf.run(challenge, &from, n)?);
+        on_piece(n, began.elapsed());
         done += n;
-        // The CPU level's share (crate::cpu): a weak machine rests between pieces.
-        let rest = crate::cpu::rest_for(began.elapsed());
+        // The CPU level's share (crate::cpu): a weak machine rests between pieces. Tests only: ARCADE_ARC_TEST_SLOW_PROOF
+        // = n makes this arcade's own proofs n times slower (a slow prover beside a fast keeper, tests/regtest/keepgaps.py).
+        let slow = std::env::var("ARCADE_ARC_TEST_SLOW_PROOF").ok().and_then(|v| v.parse::<f64>().ok()).filter(|n| *n > 1.0);
+        let rest = crate::cpu::rest_for(began.elapsed()) + slow.map_or(Duration::ZERO, |n| began.elapsed().mul_f64(n - 1.0));
         if !rest.is_zero() && done < steps {
             std::thread::sleep(rest);
         }
@@ -1204,6 +1209,8 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
     // because ours has the lower score (§6.3): its proof of time goes on, and the block is sealed from its template.
     let mut race: Option<(Ticket, Option<TimeProof>, Template, Instant)> = None;
     let mut alone_said: Option<Instant> = None;
+    // The tip our draw was announced late on, or found not to need it (docs/BLOCKGAPS.md A).
+    let mut late_for: Option<Hash256> = None;
     let mut written: Option<Block> = None;
     // The VDF's proofs of time made in the background, by the parent they are for: None while running. Kept for the
     // tip and the parent raced on (if any).
@@ -1306,7 +1313,20 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
                     }
                 }
             }
-            let Some((t, seed, likely, _)) = &ticket else { continue };
+            let Some((t, seed, likely, since)) = &ticket else { continue };
+            // An unlucky height (docs/BLOCKGAPS.md A): no draw anyone thought likely has been heard late_cand (90 s) after the
+            // tip came, so no keeper is working and every writer proves alone at its own speed (block 10,158 waited
+            // 31 minutes so, 2026-12-02). Our draw is announced after all when it is within LATE_FACTOR of the best
+            // expected: keepers take such late draws and prove the lowest first. Once per tip.
+            if !*likely && late_for != Some(tip) && *st.chain.proofs() == Clock::Vdf && since.elapsed() >= crate::arckeep::late_cand() {
+                late_for = Some(tip);
+                if crate::arckeep::late_on() && !crate::arckeep::heard_for(&tip) && crate::arckeep::late_plausible(t.score, st.chain.storage().total_weight()) {
+                    let me = node.identity.verifying_key().to_bytes();
+                    let f = frame(&svc, "cand", json!({"prev": tip.to_hex(), "w": t.weight, "writer": hex::encode(me), "vrf": hex::encode(t.vrf_proof), "late": true}));
+                    crate::arckeep::announce_late(f, tip, me, t.vrf_proof, t.steps);
+                    eprintln!("arc: no likely draw heard for the block after {} in {} s: ours ({} steps) announced to the time keepers", &tip.to_hex()[..16], since.elapsed().as_secs(), t.steps);
+                }
+            }
             // Never far alone: while others hold weight, a branch only this arcade writes could outrun the reorg limit
             // and never join theirs (3-arcade test nets split so: first while their links came up under load, then
             // with links up but no blocks getting through). No block from anyone else in the last half of the limit
@@ -1391,7 +1411,7 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
                                     move || job.lock().unwrap().contains_key(&tip)
                                 };
                                 let piece = steps.div_ceil(BLOCK_POT_PIECES).max(1);
-                                let proof = prove_in_pieces_until(&pot_dir, &challenge, steps, most, piece, &|| !wanted());
+                                let proof = prove_in_pieces_until(&pot_dir, &challenge, steps, most, piece, &|| !wanted(), &crate::arckeep::own_piece);
                                 if proof.is_none() && !wanted() {
                                     eprintln!("arc: stopped a proof of time for a block whose tip moved on");
                                 }
@@ -2547,6 +2567,50 @@ pub fn new_link(peer: &str) {
 // ---------------------------------------------------------------------------------------
 // The local API
 
+/// The blocks `arc.status` measures gaps over (docs/BLOCKGAPS.md E).
+const GAP_BLOCKS: usize = 200;
+
+/// The gaps between the last `n` blocks (seconds, from each block's time to the next's): median, 95th and 99th
+/// percentiles, the longest, how many were over 10 minutes; and per writer its blocks, its longest gap, and the
+/// fastest its proofs looked (steps over the gap before its block: a floor of its speed, as a block's wait includes
+/// the time before its writer heard the parent).
+fn gap_stats(chain: &LocalChain, n: usize) -> Value {
+    let mut rows: Vec<(u64, u64, Key, u64)> = Vec::new(); // (height, gap, writer, steps)
+    let mut e = chain.tip();
+    while rows.len() < n {
+        let Some(p) = chain.entry(&e.prev).filter(|_| e.height > 0) else { break };
+        rows.push((e.height, e.time.saturating_sub(p.time), e.writer, e.steps));
+        e = p;
+    }
+    gap_summary(&rows)
+}
+
+fn gap_summary(rows: &[(u64, u64, Key, u64)]) -> Value {
+    if rows.is_empty() {
+        return json!({"blocks": 0});
+    }
+    let mut gaps: Vec<u64> = rows.iter().map(|r| r.1).collect();
+    gaps.sort_unstable();
+    let pct = |p: f64| gaps[(((gaps.len() - 1) as f64) * p).round() as usize];
+    let longest = rows.iter().max_by_key(|r| r.1).expect("not empty");
+    let mut by: HashMap<Key, (u64, u64, f64)> = HashMap::new(); // blocks, longest gap, best steps/s
+    for (_, gap, w, steps) in rows {
+        let x = by.entry(*w).or_default();
+        x.0 += 1;
+        x.1 = x.1.max(*gap);
+        x.2 = x.2.max(*steps as f64 / (*gap).max(1) as f64);
+    }
+    let mut writers: Vec<_> = by.into_iter().collect();
+    writers.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    json!({
+        "blocks": rows.len(), "from": rows.last().map(|r| r.0), "to": rows[0].0,
+        "median_s": pct(0.5), "p95_s": pct(0.95), "p99_s": pct(0.99),
+        "longest": {"s": longest.1, "height": longest.0, "writer": hex::encode(longest.2)},
+        "over_10_min": gaps.iter().filter(|g| **g > 600).count(),
+        "writers": writers.iter().map(|(w, (b, l, sp))| json!({"writer": hex::encode(w), "blocks": b, "longest_s": l, "steps_per_s_at_least": sp.round() as u64})).collect::<Vec<_>>(),
+    })
+}
+
 /// `arc.status`: where the chain is.
 pub fn status(node: &Node) -> Result<Value, String> {
     let Some(svc) = svc() else { return Ok(json!({"on": false})) };
@@ -2576,6 +2640,7 @@ pub fn status(node: &Node) -> Result<Value, String> {
         "stored": node.chain.tip(svc.params.chain_no).map_err(db_err)?.map(|s| s.height),
         "serving_checks": crate::arcserve::status(),
         "keeper": crate::arckeep::status(node),
+        "gaps": gap_stats(&st.chain, GAP_BLOCKS),
         "audits": crate::arcaudit::status(node, st.chain.storage()),
         // The rules (§14.21): the version now, what this arcade knows, and an update the mesh says is needed.
         "rules": {"now": svc.net.rules_at(t.height + 1), "known": params::RULES_KNOWN, "protocol": params::PROTOCOL,
@@ -3706,6 +3771,28 @@ pub fn pool(_req: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use arcade_arc::script;
+
+    /// arc.status's gaps (docs/BLOCKGAPS.md E): percentiles, the longest, over 10 minutes, per writer.
+    #[test]
+    fn gap_stats_sum_up_the_gaps_and_each_writer() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        // Newest first, as gap_stats walks back from the tip: (height, gap, writer, steps).
+        let rows: Vec<(u64, u64, Key, u64)> = (0..100u64).map(|i| (200 - i, if i == 7 { 1873 } else { 100 + i }, if i % 4 == 0 { b } else { a }, 27_000_000)).collect();
+        let v = gap_summary(&rows);
+        assert_eq!(v["blocks"], 100);
+        assert_eq!((v["from"].as_u64(), v["to"].as_u64()), (Some(101), Some(200)));
+        assert_eq!(v["longest"]["s"], 1873);
+        assert_eq!(v["longest"]["height"], 193);
+        assert_eq!(v["longest"]["writer"], hex::encode(a));
+        assert_eq!(v["over_10_min"], 1);
+        assert_eq!(v["median_s"], 151, "100..199 less 107, plus 1873: the 51st of 100 is 151");
+        assert!(v["p99_s"].as_u64().unwrap() >= 198);
+        let w = v["writers"].as_array().unwrap();
+        assert_eq!(w[0]["writer"], hex::encode(a), "the most blocks first");
+        assert_eq!((w[0]["blocks"].as_u64(), w[1]["blocks"].as_u64()), (Some(75), Some(25)));
+        assert_eq!(w[1]["steps_per_s_at_least"], 270_000, "27M steps over the shortest gap, 100 s");
+        assert_eq!(gap_summary(&[])["blocks"], 0);
+    }
     use arcade_arc::vrf;
     use arcade_chain::hash::hash160;
     use arcade_chain::{OutPoint, TxIn, TxOut};
@@ -4269,11 +4356,11 @@ mod tests {
         let piece = steps.div_ceil(BLOCK_POT_PIECES);
         let pieces = std::sync::atomic::AtomicUsize::new(0);
         // Wanted for the first piece only: the tip moved on while it ran.
-        let stopped = prove_in_pieces_until(dir.path(), &c, steps, most, piece, &|| pieces.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1);
+        let stopped = prove_in_pieces_until(dir.path(), &c, steps, most, piece, &|| pieces.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1, &|_, _| ());
         assert!(stopped.is_none(), "given up before the second piece");
         assert_eq!(pieces.load(std::sync::atomic::Ordering::SeqCst), 2, "asked before each piece it began");
         let other = tempfile::tempdir().unwrap();
-        let whole = prove_in_pieces_until(other.path(), &c, steps, most, piece, &|| false).unwrap();
+        let whole = prove_in_pieces_until(other.path(), &c, steps, most, piece, &|| false, &|_, _| ()).unwrap();
         assert_eq!(whole.output, ChiaVdf.prove(&c, steps).unwrap().output);
         assert!(ChiaVdf.verify_pot(&c, steps, &whole, most), "valid in {BLOCK_POT_PIECES} pieces under a cap of {most}");
         assert!(!ChiaVdf.verify_pot(&c, steps, &whole, 1), "it is more than one run");
