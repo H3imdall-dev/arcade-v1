@@ -1255,7 +1255,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                 let on = if cp.chain_no == p.chain_no { crate::chains::home_indexes(node) } else {
                     node.extra.lock().unwrap().get(cp.key).map(|r| r.indexes.clone()).unwrap_or_default()
                 };
-                if on.iter().any(|i| i == ix) { Ok(()) } else {
+                if on.iter().any(|i| i == ix) { crate::explorer::answered_here(node, cp, ix) } else {
                     Err(format!("the {ix} index is not on {}; add it with  arcade chain index add {} {ix}", cp.name, cp.key))
                 }
             };

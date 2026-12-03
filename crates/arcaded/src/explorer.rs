@@ -66,7 +66,7 @@ impl Ctx<'_> {
     }
     fn need(&self, ix: &str) -> Result<(), String> {
         if self.has(ix) {
-            Ok(())
+            answered_here(self.node, self.p, ix)
         } else {
             Err(format!("the {ix} index is not on {}; add it in Chains & Coins", self.p.name))
         }
@@ -289,6 +289,20 @@ fn needed_index(cmd: &str, req: &Value) -> Option<&'static str> {
         c if c.starts_with("explorer.ledger") || c.starts_with("explorer.arc_") => "ledger",
         _ => return None,
     })
+}
+
+/// An index added here answers here unless it is still being built (crate::chains::index_building) and an arcade on
+/// the mesh keeps it whole: then this error, which sends the question there (as for an index not added). With no such
+/// arcade, the index answers as far as it has read.
+pub fn answered_here(node: &Node, p: &ChainParams, ix: &str) -> Result<(), String> {
+    match crate::chains::index_building(node, p, ix) {
+        Some((at, tip)) if !crate::shares::index_holders(node, p.net, ix).is_empty() => Err(format!(
+            "the {ix} index is not on {} yet: it is being built here (at block {} of {tip}); an arcade keeping it answers",
+            p.name,
+            at.map_or_else(|| "none".to_string(), |a| a.to_string())
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Whether an error says an index is missing here ("the ord index is not on ...").
