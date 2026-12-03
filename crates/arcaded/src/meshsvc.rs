@@ -1085,8 +1085,11 @@ fn accept(node: Arc<Node>, l: std::net::TcpListener) {
                 return;
             };
             // A lane beside a mesh link we already have with that arcade: service frames only (svclane.rs).
+            if link.peer_lane.as_deref() == Some(crate::svclane::BULK_KIND) {
+                return crate::svclane::accept(crate::svclane::Class::Bulk, &node, &mut link, &peer_ip);
+            }
             if link.peer_lane.as_deref() == Some(crate::svclane::KIND) {
-                return crate::svclane::accept(&node, &mut link, &peer_ip);
+                return crate::svclane::accept(crate::svclane::Class::Sv, &node, &mut link, &peer_ip);
             }
             if link.peer_lane.is_some() {
                 return; // a kind of lane this version doesn't know
