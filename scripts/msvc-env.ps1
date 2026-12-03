@@ -1,7 +1,9 @@
 # Environment for building Arcade on Windows (MSVC).
 #
 # libmdbx's crate runs bindgen, which needs libclang and the MSVC headers. This script
-# finds both and exports LIBCLANG_PATH, BINDGEN_EXTRA_CLANG_ARGS and CFLAGS.
+# finds both and exports LIBCLANG_PATH, BINDGEN_EXTRA_CLANG_ARGS and CFLAGS. chiavdf (the proof
+# of time) builds through clang-cl and Ninja when both are there (CMAKE_GENERATOR,
+# CMAKE_TOOLCHAIN_FILE, ARCADE_CLANG_CL).
 #
 # Dot-source it (the variables have to land in this session):
 #
@@ -107,6 +109,19 @@ try {
         Publish-Env 'CFLAGS' ($env:CFLAGS + ' /utf-8')
     } elseif (-not $env:CFLAGS) {
         Publish-Env 'CFLAGS' '/utf-8'
+    }
+
+    # chiavdf (the ARCADE chain's proof of time) is the one part built with CMake. Built by clang-cl
+    # (LLVM, found above) with Ninja it proves about 13% faster than built by cl.exe (#443). See
+    # windows\clang-cl.cmake.
+    $clangCl = Join-Path $llvm 'clang-cl.exe'
+    $ninja = Get-Command ninja -ErrorAction SilentlyContinue
+    if ((Test-Path $clangCl) -and $ninja) {
+        Publish-Env 'ARCADE_CLANG_CL' $clangCl.Replace('\', '/')
+        Publish-Env 'CMAKE_GENERATOR' 'Ninja'
+        Publish-Env 'CMAKE_TOOLCHAIN_FILE' (Join-Path $PSScriptRoot 'windows\clang-cl.cmake').Replace('\', '/')
+    } else {
+        Write-Warning "clang-cl or Ninja was not found: the proof of time builds with cl.exe (about 13% slower). Install LLVM and the Visual Studio C++ CMake tools (they bring Ninja)."
     }
 
     if ($env:GITHUB_ENV) {

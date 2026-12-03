@@ -50,4 +50,15 @@ jobs:
 
       - name: Release build
         shell: pwsh
-        run: cargo build --release --locked -p arcaded -p arcade-cli -p arcade-signer -p arcade-desktop
+        run: |
+          # chiavdf's build runs a helper (compile_asm) that loads MPIR's DLLs.
+          $mpir = Get-ChildItem "$env:USERPROFILE\.cargo\registry\src" -Recurse -Directory -Filter mpir_gc_x64 | Select-Object -First 1
+          if ($mpir) { $env:PATH = "$($mpir.FullName);$env:PATH" }
+          cargo build --release --locked -p arcaded -p arcade-cli -p arcade-signer -p arcade-desktop
+
+      - name: Proof of time speed (steps a second; Linux x86_64 makes about 270,000 on one core)
+        shell: pwsh
+        run: |
+          $mpir = Get-ChildItem "$env:USERPROFILE\.cargo\registry\src" -Recurse -Directory -Filter mpir_gc_x64 | Select-Object -First 1
+          if ($mpir) { $env:PATH = "$($mpir.FullName);$env:PATH" }
+          cargo test --release --locked -p arcade-arc --features vdf -- --ignored --nocapture vdf_speed
