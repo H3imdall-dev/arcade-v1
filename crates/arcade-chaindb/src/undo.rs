@@ -39,7 +39,7 @@ pub struct Overlay {
     bytes: Cell<usize>,
     /// Per table: store gets, of them found nothing, store scans, of them found nothing (the bulk pass's
     /// per-table figures, since the last take).
-    by_table: RefCell<HashMap<String, [u64; 4]>>,
+    by_table: RefCell<HashMap<String, [u64; 8]>>,
     /// Rows handed to a write running behind the pass ([`freeze`](Self::freeze)): read as the
     /// overlay's own (under them) until that write has landed ([`thaw`](Self::thaw)).
     frozen: RefCell<Option<std::sync::Arc<Frozen>>>,
@@ -379,21 +379,25 @@ impl Overlay {
 
     /// Store gets and prefix scans through the overlay, since the last call.
     /// Per-table store reads since the last call: (table, [gets, gets that found nothing, scans, scans that
-    /// found nothing]), most reads first.
-    pub fn take_table_reads(&self) -> Vec<(String, [u64; 4])> {
-        let mut v: Vec<(String, [u64; 4])> = self.by_table.borrow_mut().drain().collect();
-        v.sort_by_key(|(_, n)| std::cmp::Reverse(n[0] + n[2]));
+    /// found nothing, microseconds in gets, in scans, reads below (index files), microseconds in them]), most time first.
+    pub fn take_table_reads(&self) -> Vec<(String, [u64; 8])> {
+        let mut v: Vec<(String, [u64; 8])> = self.by_table.borrow_mut().drain().collect();
+        v.sort_by_key(|(_, n)| std::cmp::Reverse(n[4] + n[5] + n[7]));
         v
     }
 
     fn count_read(&self, table: &str, slot: usize) {
+        self.add_read(table, slot, 1);
+    }
+
+    fn add_read(&self, table: &str, slot: usize, n: u64) {
         let mut m = self.by_table.borrow_mut();
-        if let Some(n) = m.get_mut(table) {
-            n[slot] += 1;
+        if let Some(x) = m.get_mut(table) {
+            x[slot] += n;
         } else {
-            let mut n = [0u64; 4];
-            n[slot] = 1;
-            m.insert(table.to_string(), n);
+            let mut x = [0u64; 8];
+            x[slot] = n;
+            m.insert(table.to_string(), x);
         }
     }
 
@@ -662,7 +666,9 @@ impl<'a, 'db> Logged<'a, 'db> {
                 None => {
                     o.gets.set(o.gets.get() + 1);
                     o.count_read(table, 0);
+                    let t = std::time::Instant::now();
                     let v = r.get(table, key)?;
+                    o.add_read(table, 4, t.elapsed().as_micros() as u64);
                     if v.is_none() {
                         o.missed();
                         o.count_read(table, 1);
@@ -672,7 +678,15 @@ impl<'a, 'db> Logged<'a, 'db> {
             },
         };
         match (v, self.below) {
-            (None, Some(b)) => b.get(table, key),
+            (None, Some(b)) => {
+                let t = std::time::Instant::now();
+                let v = b.get(table, key);
+                if let Under::Over(_, o) = self.under {
+                    o.add_read(table, 6, 1);
+                    o.add_read(table, 7, t.elapsed().as_micros() as u64);
+                }
+                v
+            }
             (v, _) => Ok(v),
         }
     }
@@ -687,7 +701,11 @@ impl<'a, 'db> Logged<'a, 'db> {
                     o.scans.set(o.scans.get() + 1);
                     o.count_read(table, 2);
                 }
+                let t = std::time::Instant::now();
                 let stored = if look { r.scan_prefix(table, prefix)? } else { Vec::new() };
+                if look {
+                    o.add_read(table, 5, t.elapsed().as_micros() as u64);
+                }
                 if look && stored.is_empty() {
                     o.missed();
                     o.count_read(table, 3);

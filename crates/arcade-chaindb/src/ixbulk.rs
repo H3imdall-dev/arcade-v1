@@ -1538,6 +1538,8 @@ impl ChainDb {
         let (flush_secs, cut_secs, pre_secs) = (std::cell::Cell::new(0f64), std::cell::Cell::new(0f64), std::cell::Cell::new(0f64));
         // Time the pass stood waiting for a write behind it to land.
         let behind_wait = std::cell::Cell::new(0f64);
+        // Since the last write: microseconds looking up spent values, and reading the stream (the per-table line).
+        let (value_us, stream_us) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
         // Threads reading ahead the pages a write touches (crate::undo::prefetch); 0 or 1: none.
         let prefetch_threads: usize = std::env::var("ARCADE_INDEX_INIT_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFETCH_THREADS);
         let mut last_flush = Instant::now();
@@ -1639,8 +1641,18 @@ impl ChainDb {
             pre_secs.set(pre_secs.get() + out.ahead_secs);
             if let Some(line) = out.line {
                 eprintln!("{} {line}", params.name);
-                let reads: Vec<String> = over.take_table_reads().iter().map(|(t, n)| format!("{t} {}/{} gets, {}/{} scans", n[1], n[0], n[3], n[2])).collect();
-                eprintln!("{} index init · {name}: store reads since the last write, per table (found nothing/all): {}", params.name, reads.join("; "));
+                let reads: Vec<String> = over
+                    .take_table_reads()
+                    .iter()
+                    .map(|(t, n)| format!("{t} {}/{} gets {:.0}s, {}/{} scans {:.0}s, {} below {:.0}s", n[1], n[0], n[4] as f64 / 1e6, n[3], n[2], n[5] as f64 / 1e6, n[6], n[7] as f64 / 1e6))
+                    .collect();
+                eprintln!(
+                    "{} index init · {name}: since the last write: spent values looked up in {:.0}s, the stream read in {:.0}s; store reads per table (found nothing/all): {}",
+                    params.name,
+                    value_us.replace(0) as f64 / 1e6,
+                    stream_us.replace(0) as f64 / 1e6,
+                    reads.join("; ")
+                );
                 *last_write.borrow_mut() = line;
             }
             *stored = job.next;
@@ -1703,7 +1715,9 @@ impl ChainDb {
                         let height = h + n;
                         let hv = r.get(HEIGHT, &k_height(c, height))?.ok_or(StoreError::Corrupt { table: HEIGHT, why: "gap" })?;
                         let b = be_u32(&hv, 32);
+                        let ts = Instant::now();
                         let (sb, sn, sbytes) = stream.block(height)?;
+                        stream_us.set(stream_us.get() + ts.elapsed().as_micros() as u64);
                         if sb != b {
                             return Err(err(format!("block {height} is not the block the index build read (the chain changed below the settled height)")));
                         }
@@ -1736,7 +1750,10 @@ impl ChainDb {
                         let l = Logged::over(r, &over).with_below(direct.as_ref().map(|d| d as &dyn crate::undo::Below));
                         let value = |op: &arcade_chain::OutPoint| {
                             self.ixbulk.values.fetch_add(1, Ordering::Relaxed);
-                            self.walk_value(r, params, op)
+                            let tv = Instant::now();
+                            let v = self.walk_value(r, params, op);
+                            value_us.set(value_us.get() + tv.elapsed().as_micros() as u64);
+                            v
                         };
                         let whole_block = || self.walk_block(r, params, &hv, &mut sealed.borrow_mut());
                         bulk.connect_sparse(&SparseCtx { l: &l, params, height, hash: Hash256(hv[..32].try_into().unwrap()), txs: &txs, value: &value, whole: &whole_block })?;
