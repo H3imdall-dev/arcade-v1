@@ -76,7 +76,7 @@ impl Tcp {
         Ok(Some(b))
     }
 
-    /// Write all of `b`; while the socket has no room, what the peer sends is read into `inbuf` (unix).
+    /// Write all of `b`; while the socket has no room, what the peer sends is read into `inbuf`.
     #[cfg(unix)]
     fn write_reading(&mut self, b: &[u8]) -> io::Result<()> {
         use std::os::unix::io::AsRawFd;
@@ -124,7 +124,70 @@ impl Tcp {
         Ok(())
     }
 
-    #[cfg(not(unix))]
+    /// Windows: the same, with the socket non-blocking while this write lasts (Winsock has no
+    /// MSG_DONTWAIT; its reads' timeout comes back with blocking mode) and WSAPoll to wait.
+    #[cfg(windows)]
+    fn write_reading(&mut self, b: &[u8]) -> io::Result<()> {
+        use std::os::windows::io::AsRawSocket;
+        #[repr(C)]
+        struct PollFd {
+            fd: usize,
+            events: i16,
+            revents: i16,
+        }
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn WSAPoll(fds: *mut PollFd, n: u32, timeout_ms: i32) -> i32;
+        }
+        const POLLERR: i16 = 0x0001;
+        const POLLHUP: i16 = 0x0002;
+        const POLLWRNORM: i16 = 0x0010;
+        const POLLRDNORM: i16 = 0x0100;
+        /// Blocking mode back, however the write ends.
+        struct Restore<'a>(&'a TcpStream);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.set_nonblocking(false);
+            }
+        }
+        let (mut s, inbuf) = (&self.stream, &mut self.inbuf);
+        s.set_nonblocking(true)?;
+        let _restore = Restore(s);
+        let mut off = 0usize;
+        let mut moved = std::time::Instant::now();
+        let mut chunk = [0u8; 16 * 1024];
+        while off < b.len() {
+            match s.write(&b[off..]) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "wrote nothing")),
+                Ok(n) => {
+                    off += n;
+                    moved = std::time::Instant::now();
+                    continue;
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e),
+            }
+            if moved.elapsed() >= SEND_STALL {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("send moved nothing for {} s", SEND_STALL.as_secs())));
+            }
+            let room = inbuf.len() < INBUF_MAX;
+            let mut pfd = PollFd { fd: s.as_raw_socket() as usize, events: POLLWRNORM | if room { POLLRDNORM } else { 0 }, revents: 0 };
+            // SAFETY: one PollFd we own, count 1.
+            if unsafe { WSAPoll(&mut pfd, 1, 200) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if room && pfd.revents & (POLLRDNORM | POLLHUP | POLLERR) != 0 {
+                match s.read(&mut chunk) {
+                    Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed while we were sending")),
+                    Ok(n) => inbuf.extend_from_slice(&chunk[..n]),
+                    Err(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn write_reading(&mut self, b: &[u8]) -> io::Result<()> {
         self.stream.write_all(b)
     }
@@ -664,12 +727,24 @@ mod tcp_tests {
             unsafe { libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, opt, &v as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
         }
     }
-    #[cfg(not(unix))]
-    fn small_buffers(_: &TcpStream) {}
+    #[cfg(windows)]
+    fn small_buffers(s: &TcpStream) {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn setsockopt(s: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
+        }
+        let v: i32 = 32 * 1024;
+        // SOL_SOCKET, SO_SNDBUF, SO_RCVBUF.
+        for opt in [0x1001, 0x1002] {
+            // SAFETY: setsockopt on our own socket with an int we own.
+            unsafe { setsockopt(s.as_raw_socket() as usize, 0xffff, opt, &v as *const i32 as *const u8, 4) };
+        }
+    }
 
     /// Both ends send a large backlog before reading anything: with blocking writes both stuck until the write
     /// timeout; now each takes the other's frames in while it waits, and both get everything, in order.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn both_ends_sending_at_once_do_not_block_each_other() {
         let (a, b) = pair();
