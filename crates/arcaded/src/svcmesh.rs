@@ -250,6 +250,10 @@ fn helper_out(service: &str, gen: u64, o: &Value) -> Result<(), String> {
                 head["t"] = json!("sv");
                 head["id"] = json!(*rid);
                 head["seq"] = json!(*seq);
+                // a bulk service's answer pieces go on the bulk lane (svclane)
+                if crate::svclane::bulk_service(service) {
+                    head["bulk"] = json!(true);
+                }
                 let mut f = Frame::new(head);
                 f.blob = p.to_vec();
                 if let Err(e) = send_wait(peer, f) {
@@ -444,7 +448,7 @@ pub fn on_frame(node: &Node, peer: &str, f: &Frame) {
     match f.head["op"].as_str().unwrap_or("") {
         "offer" => on_offer(node, &f.head),
         "q" => on_piece(node, peer, f),
-        "lane" => crate::svclane::peer_takes(peer, f.head["can"] != false, f.head["sh"] == true),
+        "lane" => crate::svclane::peer_takes(peer, f.head["can"] != false, f.head["sh"] == true, f.head["bulk"] == true),
         _ => {}
     }
 }
@@ -666,6 +670,9 @@ pub fn ask(node: &Node, to: &str, service: &str, body: Value, total: Duration, e
     let n = pieces.len();
     for (i, p) in pieces.into_iter().enumerate() {
         let mut f = Frame::new(json!({"t": "sv", "op": "q", "id": via.id, "seq": i, "end": i + 1 == n}));
+        if crate::svclane::bulk_service(service) {
+            f.head["bulk"] = json!(true);
+        }
         f.blob = p.to_vec();
         crate::crsource::Pipe::send(&mut via, &f)?;
     }
