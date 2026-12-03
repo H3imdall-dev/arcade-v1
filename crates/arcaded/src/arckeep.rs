@@ -52,9 +52,48 @@ struct State {
     /// For arc.status: proofs made here as a keeper, and taken from keepers for our own blocks.
     made: u64,
     used: u64,
+    /// Whether a likely draw ([`plausible`]) for the tip has been heard or announced here: a late one alone doesn't
+    /// count, so every writer still announces its late draw and the keepers get the lowest.
+    likely_heard: bool,
+    /// Late draws (docs/BLOCKGAPS.md A): ours announced, and others' taken in.
+    late_announced: u64,
+    late_heard: u64,
 }
 
 static ST: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+
+/// This arcade's VDF speed (steps per second) over its last pieces: its own blocks' proofs and its keeper's runs
+/// (docs/BLOCKGAPS.md E). The fastest of the recent ones counts: a proof for a tip that moved on runs at the lowest
+/// priority and would read slow.
+#[derive(Default)]
+struct Speeds {
+    own: VecDeque<f64>,
+    keeper: VecDeque<f64>,
+}
+
+static SPEEDS: LazyLock<Mutex<Speeds>> = LazyLock::new(Default::default);
+const SPEEDS_KEPT: usize = 16;
+
+fn note_speed(v: &mut VecDeque<f64>, steps: u64, took: Duration) {
+    // A piece of a second or two says more about starting than about speed.
+    if took >= Duration::from_secs(2) {
+        v.push_back(steps as f64 / took.as_secs_f64());
+        while v.len() > SPEEDS_KEPT {
+            v.pop_front();
+        }
+    }
+}
+
+/// A piece of one of this arcade's own block proofs: its steps and how long the VDF took.
+pub fn own_piece(steps: u64, took: Duration) {
+    note_speed(&mut SPEEDS.lock().unwrap().own, steps, took);
+}
+
+fn speeds() -> Value {
+    let s = SPEEDS.lock().unwrap();
+    let best = |v: &VecDeque<f64>| v.iter().copied().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x)))).map(|x| x.round() as u64);
+    json!({"own_steps_per_s": best(&s.own), "keeper_steps_per_s": best(&s.keeper), "own_pieces": s.own.len(), "keeper_runs": s.keeper.len()})
+}
 
 /// Candidates kept per height (the lowest), frames waiting to go out.
 const MAX_CANDS: usize = 64;
@@ -63,10 +102,33 @@ const MAX_OUT: usize = 256;
 /// The META key of the keeper switch.
 const SETTING: &[u8] = b"arc_keeper";
 
+/// Unlucky heights (docs/BLOCKGAPS.md A): when no draw that [`plausible`] passes has been heard [`late_cand`] (90 s)
+/// after the tip came, writers announce theirs anyway if [`late_plausible`] passes, and keepers take them. About 1 height in 20 has
+/// no plausible draw; on those every writer proved alone before, and a slow prover's draw set the gap (block 10,158
+/// waited 31 minutes, 10,159 16, on 2026-12-02, with a keeper idle).
+/// `ARCADE_ARC_LATE_SECS` sets it on local test chains, whose blocks come in seconds.
+pub fn late_cand() -> Duration {
+    Duration::from_secs(std::env::var("ARCADE_ARC_LATE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(LATE_CAND_SECS))
+}
+const LATE_CAND_SECS: u64 = 90;
+/// How far from the best expected a late draw may be (a plausible one is within 3).
+pub const LATE_FACTOR: f64 = 12.0;
+/// How far a plausible draw may be: 3, or `ARCADE_ARC_TEST_PLAUSIBLE` (tests only: a tiny one makes every height
+/// unlucky).
+fn plausible_factor() -> f64 {
+    std::env::var("ARCADE_ARC_TEST_PLAUSIBLE").ok().and_then(|v| v.parse().ok()).unwrap_or(3.0)
+}
+
+/// Late draws are announced and taken unless `ARCADE_ARC_LATE_CANDS=0` (tests show the gap they close).
+pub fn late_on() -> bool {
+    std::env::var("ARCADE_ARC_LATE_CANDS").map_or(true, |v| v != "0")
+}
+
 fn reset_for(st: &mut State, tip: Hash256) {
     if st.tip != Some(tip) {
         st.tip = Some(tip);
         st.cands.clear();
+        st.likely_heard = false;
         st.proofs.clear();
         st.seen.clear();
         st.out.clear();
@@ -86,8 +148,25 @@ fn push_out(st: &mut State, f: Frame) {
 /// about −ln(u)/total with u uniform, so under 3/total about 19 heights in 20. A score is −log2(u)·2^96/W (arcade-arc
 /// draw.rs), so the test is −log2(u)·ln 2·total/W < 3.
 pub fn plausible(score: u128, total: u128) -> bool {
+    within(score, total, plausible_factor())
+}
+
+/// A late draw worth a keeper's time ([`late_cand`]): within [`LATE_FACTOR`] of the best expected.
+pub fn late_plausible(score: u128, total: u128) -> bool {
+    within(score, total, LATE_FACTOR)
+}
+
+/// −log2(u)·ln 2·total/W < `factor`: the score is under `factor` times the best expected from `total`.
+fn within(score: u128, total: u128, factor: f64) -> bool {
     const TWO_96: f64 = 79_228_162_514_264_337_593_543_950_336.0;
-    total > 0 && (score as f64) * (total as f64) < 3.0 / std::f64::consts::LN_2 * TWO_96
+    total > 0 && (score as f64) * (total as f64) < factor / std::f64::consts::LN_2 * TWO_96
+}
+
+/// Whether a late draw counts at a keeper: the tip is at least `late` old by its own time, at `now`, less a third
+/// (the tip's time is its writer's clock, and the announcing writer counts from when the tip reached it).
+fn late_enough(tip_time: u64, now: u64, late: Duration) -> bool {
+    let late = late.as_secs();
+    now >= tip_time.saturating_add(late - late / 3)
 }
 
 #[cfg(test)]
@@ -105,6 +184,23 @@ mod tests {
         assert!(!plausible(score(8.0), total));
         assert!(!plausible(score(0.5), 0), "no weight anywhere: nothing to measure against");
     }
+
+    #[test]
+    fn a_late_draw_counts_within_twelve_times_and_only_once_the_tip_is_old() {
+        use super::{late_enough, late_plausible};
+        use std::time::Duration;
+        let (w, total) = (1u128 << 30, 3u128 << 30);
+        let score = |bits: f64| ((bits * 2f64.powi(32)) as u128) * (1u128 << 64) / w;
+        // 12/3 = 4, /ln 2 ≈ 5.77 bits.
+        assert!(late_plausible(score(1.45), total), "beyond plausible, within late");
+        assert!(late_plausible(score(5.7), total));
+        assert!(!late_plausible(score(5.8), total));
+        let (t, late) = (1_000_000, Duration::from_secs(90));
+        assert!(!late_enough(t, t, late), "not at once");
+        assert!(!late_enough(t, t + 59, late));
+        assert!(late_enough(t, t + 60, late), "90 s less 30 of slack for the writer's clock");
+        assert!(late_enough(t, t + 90, late));
+    }
 }
 
 /// The writer drew `ticket`-like values for the block after `tip`: announce it to the keepers (and to this arcade's own,
@@ -116,8 +212,27 @@ pub fn announce(f: Frame, tip: Hash256, me: Key, weight: u64, vrf: VrfProof, ste
     if st.seen.insert(key) {
         let _ = (weight, vrf);
         st.cands.push(Cand { steps });
+        st.likely_heard = true;
         push_out(&mut st, f);
     }
+}
+
+/// Our draw announced late ([`late_cand`]): kept and passed on as [`announce`] does, and counted.
+pub fn announce_late(f: Frame, tip: Hash256, me: Key, vrf: VrfProof, steps: u64) {
+    let mut st = ST.lock().unwrap();
+    reset_for(&mut st, tip);
+    let key = [&b"cand"[..], &me, &vrf[..]].concat();
+    if st.seen.insert(key) {
+        st.cands.push(Cand { steps });
+        st.late_announced += 1;
+        push_out(&mut st, f);
+    }
+}
+
+/// Whether a likely draw for the block after `tip` has been heard (or announced) here (late ones don't count).
+pub fn heard_for(tip: &Hash256) -> bool {
+    let st = ST.lock().unwrap();
+    st.tip == Some(*tip) && st.likely_heard
 }
 
 /// A keeper's proof for `steps` from the block after `tip`, if one came (already checked).
@@ -154,18 +269,20 @@ pub fn on_cand(f: &Frame) {
             return;
         }
     }
-    let Some((score, steps, total)) = svc.with_chain(|c| {
+    let Some((score, steps, total, tip_time)) = svc.with_chain(|c| {
         if c.tip().id != tip {
             return None;
         }
         let seed = arcsvc::seed_proof(c);
         let (score, steps) = c.candidate(&writer, weight, &vrf, seed.as_ref())?;
-        Some((score, steps, c.storage().total_weight()))
+        Some((score, steps, c.storage().total_weight(), c.tip().time))
     }) else {
         return;
     };
-    if !plausible(score, total) {
-        return; // a score that can't win isn't worth anyone's time
+    // A score that can't win isn't worth anyone's time; on an unlucky height a late one is ([`late_cand`]).
+    let late = !plausible(score, total);
+    if late && !(late_on() && late_plausible(score, total) && late_enough(tip_time, arcade_app::now(), late_cand())) {
+        return;
     }
     let mut st = ST.lock().unwrap();
     reset_for(&mut st, tip);
@@ -173,6 +290,11 @@ pub fn on_cand(f: &Frame) {
         return;
     }
     st.cands.push(Cand { steps });
+    if late {
+        st.late_heard += 1;
+    } else {
+        st.likely_heard = true;
+    }
     push_out(&mut st, f.clone());
 }
 
@@ -240,7 +362,8 @@ pub fn status(node: &crate::node::Node) -> Value {
     let st = ST.lock().unwrap();
     let mut steps: Vec<u64> = st.cands.iter().map(|c| c.steps).collect();
     steps.sort_unstable();
-    json!({"on": on(node), "candidates": steps, "proofs_here": st.proofs.len(), "made": st.made, "used_for_our_blocks": st.used})
+    json!({"on": on(node), "candidates": steps, "proofs_here": st.proofs.len(), "made": st.made, "used_for_our_blocks": st.used,
+        "late": {"on": late_on(), "announced": st.late_announced, "heard": st.late_heard}, "speed": speeds()})
 }
 
 /// The keeper: while it is on and the chain runs the real proof of time, one calculation per tip, cut at each
@@ -320,7 +443,11 @@ pub fn run(node: Arc<crate::node::Node>) {
         let _ = std::thread::Builder::new().name("arc time keeper".into()).spawn(move || {
             let me = crate::rulecheck::thread_id();
             running.lock().unwrap().push(me);
+            let began = std::time::Instant::now();
             let seg = ChiaVdf.run(&challenge, &from, n);
+            if seg.is_some() {
+                note_speed(&mut SPEEDS.lock().unwrap().keeper, n, began.elapsed());
+            }
             running.lock().unwrap().retain(|t| *t != me);
             let mut j = job.lock().unwrap();
             if j.as_ref().is_some_and(|x| x.0 == tip) {
