@@ -20,7 +20,8 @@
 //! - While a lane is up, `crvia::send` hands service requests and answers to it; with none they go over the mesh link
 //!   as before. A frame may so take either way during a change: both ends already put a request's and an answer's
 //!   pieces back in order by `seq` (svcmesh.rs).
-//! - A lane carries only `sv` `q` and `a` frames and pings. It ends with the mesh link (or when its own connection
+//! - A lane carries only `sv` `q` and `a` frames and pings, and Explorer questions and answers (`sh` `q`/`a`) between
+//!   arcades that both said `"sh": true` in their lane hello (older arcades ignore `sh` frames on a lane). It ends with the mesh link (or when its own connection
 //!   does); frames it had not sent go back to the mesh link.
 
 use crate::node::Node;
@@ -57,6 +58,8 @@ struct Peer {
     addr: Option<String>,
     /// It said it knows lanes.
     takes: bool,
+    /// It said its lanes also carry Explorer questions and their answers (`sh` `q`/`a`, shares.rs ask_linked).
+    sh: bool,
     /// Lanes up, oldest first: the first one sends, all of them read.
     lanes: Vec<u64>,
     out: VecDeque<Frame>,
@@ -86,7 +89,7 @@ pub fn init(node: Arc<Node>) {
 /// What a mesh link to `peer` says first about lanes: that this arcade knows them, and whether it has an address to
 /// dial one at (`can`).
 pub fn hello(peer: &str) -> Option<Frame> {
-    on().then(|| Frame::new(json!({"t": "sv", "op": "lane", "can": peers().get(peer).is_some_and(|p| p.addr.is_some())})))
+    on().then(|| Frame::new(json!({"t": "sv", "op": "lane", "can": peers().get(peer).is_some_and(|p| p.addr.is_some()), "sh": true})))
 }
 
 /// A lane can be dialed at a mesh link's address when it is plain `host:port` with a real port (an inbound link's
@@ -121,7 +124,7 @@ pub fn link_down(peer: &str) {
 /// went the slow way while the lane was dialed); the other one dials at once only when the first said it can't (an
 /// arcade that takes no inbound links has no address to give), and otherwise when it has a frame to send and still no
 /// lane.
-pub fn peer_takes(peer: &str, can: bool) {
+pub fn peer_takes(peer: &str, can: bool, sh: bool) {
     if !on() {
         return;
     }
@@ -130,6 +133,7 @@ pub fn peer_takes(peer: &str, can: bool) {
         let mut all = peers();
         let Some(p) = all.get_mut(peer) else { return };
         p.takes = true;
+        p.sh = sh;
         if first { may_dial(p) } else { None }
     };
     if let Some(addr) = dial {
@@ -162,6 +166,23 @@ fn start_dial(peer: &str, addr: String) {
 /// Whether a frame belongs on a lane: a service request's or answer's piece.
 fn rides(f: &Frame) -> bool {
     f.kind() == "sv" && matches!(f.head["op"].as_str(), Some("q") | Some("a"))
+}
+
+/// An Explorer question or answer (`sh` `q`/`a`) for `peer`'s lane, when it has one and said its lanes carry them:
+/// true when queued there. A handle check, a borrowed chain's read or a tag lookup then doesn't wait behind the mesh
+/// link's bulk traffic (2026-12-03: a new arcade's questions timed out after 30 s while blobs and code went over the
+/// same link, its "turns" taking 6-23 s).
+pub fn send_sh(peer: &str, f: &Frame) -> bool {
+    if !on() || f.kind() != "sh" || !matches!(f.head["op"].as_str(), Some("q") | Some("a")) {
+        return false;
+    }
+    let mut all = peers();
+    let Some(p) = all.get_mut(peer) else { return false };
+    if !p.sh || p.lanes.is_empty() || p.out.len() >= MAX_OUT {
+        return false;
+    }
+    p.out.push_back(f.clone());
+    true
 }
 
 pub enum Sent {
@@ -346,6 +367,15 @@ fn run(node: &Node, link: &mut Link, peer: &str, id: u64) -> Result<(), LinkErro
                 if !crate::crvia::on_answer(peer, &f) && f.head["op"] == "q" {
                     crate::svcmesh::on_frame(node, peer, &f);
                 }
+            }
+            // Explorer questions from an arcade whose lanes carry them (it said so), answered here on the lane
+            "sh" if f.head["op"] == "q" => {
+                busy = Instant::now();
+                crate::shares::answer(node, link, &f.head)?;
+            }
+            "sh" if f.head["op"] == "a" => {
+                busy = Instant::now();
+                crate::shares::on_answer(peer, &f);
             }
             _ => {}
         }

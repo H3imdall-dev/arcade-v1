@@ -1507,8 +1507,12 @@ pub(crate) fn ask_linked(peer: &str, q: Value) -> Result<Value, String> {
         q["t"] = json!("sh");
         q["op"] = json!("q");
         q["id"] = json!(id);
-        l.outq.entry(peer.to_string()).or_default().push(Frame::new(q));
         l.waiting.insert(id, (peer.to_string(), tx, 0, Vec::new()));
+        // on its lane when it has one that carries questions (not behind the mesh link's bulk traffic)
+        let f = Frame::new(q);
+        if !crate::svclane::send_sh(peer, &f) {
+            l.outq.entry(peer.to_string()).or_default().push(f);
+        }
         id
     };
     let r = rx.recv_timeout(Duration::from_secs(30)).map_err(|_| ask_linked_timeout_text());
