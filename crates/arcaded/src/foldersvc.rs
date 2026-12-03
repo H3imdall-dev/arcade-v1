@@ -438,13 +438,27 @@ pub fn op(node: &Node, id: &str, op: &str, args: &Value) -> Result<Value, String
 fn write_file(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NOFOLLOW);
+        o.write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW);
+    }
+    // Windows: FILE_FLAG_OPEN_REPARSE_POINT opens a link itself, not what it points to; one found
+    // is refused before anything is cut or written.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.write(true).create(true).truncate(false).custom_flags(0x0020_0000);
     }
     let mut f = o.open(p)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if f.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other("the file is a link"));
+        }
+        f.set_len(0)?;
+    }
     f.write_all(bytes)
 }
 
@@ -492,6 +506,25 @@ mod tests {
         std::fs::create_dir(root.join("in")).unwrap();
         std::os::unix::fs::symlink(root.join("in"), root.join("in2")).unwrap();
         assert!(resolve(&root, "in2/x").is_ok());
+    }
+
+    /// Windows: a link swapped in at the last part after resolve() looked is refused, and what it
+    /// points to is left alone. (Making a link needs Developer Mode or an administrator; without
+    /// either the test has nothing to check.)
+    #[cfg(windows)]
+    #[test]
+    fn a_write_does_not_follow_a_link_at_its_last_part() {
+        let (d, root) = tmp();
+        let outside = std::fs::canonicalize(d.path()).unwrap().join("secret");
+        std::fs::write(&outside, b"kept").unwrap();
+        if std::os::windows::fs::symlink_file(&outside, root.join("s")).is_err() {
+            return;
+        }
+        assert!(write_file(&root.join("s"), b"new").is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"kept");
+        write_file(&root.join("plain"), b"longer text").unwrap();
+        write_file(&root.join("plain"), b"short").unwrap();
+        assert_eq!(std::fs::read(root.join("plain")).unwrap(), b"short", "cut before writing");
     }
 
     #[test]
