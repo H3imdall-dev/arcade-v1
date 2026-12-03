@@ -606,6 +606,9 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                            k.tag.clone().or_else(|| crate::hometag::of_address(node, &scripts[0].0))
                        } else { None },
                        "balance": balance, "borrowed": !installed && crate::borrow::is_borrowed(cp.key),
+                       // The borrowed ARCADE copy behind its checked headers: {tip, headers, lent, lent_at}. With lent the
+                       // figures count a lender's checked reading of the coins above the tip; without it they are null.
+                       "behind": if installed { None } else { crate::borrow::behind(node, cp) },
                        "kinds": kinds, "kind": if multi { Some(pref.id()) } else { None }})
             }).collect::<Vec<_>>()))
         }
