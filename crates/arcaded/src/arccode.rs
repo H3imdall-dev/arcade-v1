@@ -32,6 +32,15 @@ use std::time::{Duration, Instant};
 /// is pinned in the original arcade's release.py). It signs code releases and nothing else. Closed test networks add
 /// one with `--code-key`.
 pub const RELEASE_KEYS: &[&str] = &["9c955cd5c945d72775f2fa8592b13f5098285d1205edd0be2cca11591b2a008a"];
+/// Post-quantum release keys (docs/PQHARDEN.md 1): ML-DSA-65 (FIPS 204) public keys, hex. Strawberry's, made
+/// 2026-12-03 (`scripts/code-publish.py --new-pq-key`). A release signed with it carries `pq_sig` beside `sig`.
+pub const RELEASE_PQ_KEYS: &[&str] = &[include_str!("release_pq_key.hex")];
+/// The ML-DSA context string of a release's post-quantum signature (scripts/code-publish.py PQ_CONTEXT).
+pub const PQ_CONTEXT: &[u8] = b"ARCADE code release ML-DSA-65";
+/// Whether a release must carry a post-quantum signature. Stage 1 (now): no, but one it carries must check, against a
+/// key pinned here. Stage 2, once every arcade has a build that checks them and releases have been signed so for a
+/// while: yes, so an ed25519 signature alone (forgeable by a quantum computer) installs nothing.
+pub const REQUIRE_PQ: bool = false;
 /// Releases whose programs are kept (the bundles and dependencies of every release are).
 pub const KEEP_PROGRAMS: usize = 5;
 /// Bytes of a file per answer (a mesh frame is 64 KiB at most, head and blob).
@@ -42,6 +51,10 @@ const WINDOW: usize = 16;
 const MAX_FILE: u64 = 1 << 30;
 
 static KEYS: OnceLock<Vec<VerifyingKey>> = OnceLock::new();
+static PQ_KEYS: OnceLock<Vec<PqKey>> = OnceLock::new();
+
+/// A post-quantum release key: ML-DSA-65.
+pub type PqKey = ml_dsa::VerifyingKey<ml_dsa::MlDsa65>;
 static HOME: OnceLock<PathBuf> = OnceLock::new();
 
 fn sha_hex(b: &[u8]) -> String {
@@ -60,6 +73,8 @@ pub struct Release {
     /// The record's bytes, as signed (canonical JSON from the publisher).
     pub record: String,
     pub sig: String,
+    /// The post-quantum signature (ML-DSA-65, hex), or empty when the release has none.
+    pub pq_sig: String,
     pub name: String,
     pub version: String,
     pub commit: String,
@@ -77,11 +92,39 @@ pub enum VerifyFail {
     WrongKey,
     /// The signature checks, and the record's fields do not.
     Record(String),
+    /// A post-quantum signature that no trusted post-quantum key accepts (or that isn't one).
+    PqWrongKey,
+    /// No post-quantum signature, where one is required ([`REQUIRE_PQ`]).
+    PqMissing,
 }
 
 fn decode_release_key(hex_key: &str) -> Option<VerifyingKey> {
     let b: [u8; 32] = hex::decode(hex_key.trim()).ok()?.try_into().ok()?;
     VerifyingKey::from_bytes(&b).ok()
+}
+
+fn decode_pq_key(hex_key: &str) -> Option<PqKey> {
+    let b = hex::decode(hex_key.trim()).ok()?;
+    let enc = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(&b[..]).ok()?;
+    Some(PqKey::decode(&enc))
+}
+
+/// The post-quantum release keys a check uses: the ones [`start`] pinned ([`RELEASE_PQ_KEYS`], plus `--code-pq-key` on
+/// a closed test network), or just the built-in ones before start.
+pub fn trusted_pq_keys() -> Vec<PqKey> {
+    if let Some(k) = PQ_KEYS.get() {
+        return k.clone();
+    }
+    RELEASE_PQ_KEYS.iter().filter_map(|k| decode_pq_key(k)).collect()
+}
+
+/// Whether `pq_sig` (hex) is an ML-DSA-65 signature of release `id` by one of `keys`.
+fn pq_signed(id: &str, pq_sig: &str, keys: &[PqKey]) -> bool {
+    let Ok(raw) = hex::decode(pq_sig) else { return false };
+    let Ok(enc) = ml_dsa::EncodedSignature::<ml_dsa::MlDsa65>::try_from(&raw[..]) else { return false };
+    let Some(s) = ml_dsa::Signature::<ml_dsa::MlDsa65>::decode(&enc) else { return false };
+    let msg = release_message(id);
+    keys.iter().any(|k| k.verify_with_context(&msg, PQ_CONTEXT, &s))
 }
 
 /// The release keys a check uses: the ones [`start`] pinned (the built-in keys, plus `--code-key` on a closed
@@ -94,15 +137,30 @@ pub fn trusted_keys() -> Vec<VerifyingKey> {
 }
 
 impl Release {
-    /// A record and its signature, checked against `keys`: the signature first, then the fields.
-    /// An empty `keys` refuses every record. Nothing here turns the signature check off.
-    pub fn verify(record: &str, sig: &str, keys: &[VerifyingKey]) -> Result<Release, VerifyFail> {
+    /// A record and its signatures, checked against `keys` and the trusted post-quantum keys: the ed25519 signature
+    /// first, then the post-quantum one, then the fields. An empty `keys` refuses every record. Nothing here turns the
+    /// signature check off.
+    pub fn verify(record: &str, sig: &str, pq_sig: &str, keys: &[VerifyingKey]) -> Result<Release, VerifyFail> {
+        Self::verify_with(record, sig, pq_sig, keys, &trusted_pq_keys(), REQUIRE_PQ)
+    }
+
+    /// [`Release::verify`] with the post-quantum keys and rule given. `pq_sig` empty: none. One given must check,
+    /// whether or not one is required.
+    pub fn verify_with(record: &str, sig: &str, pq_sig: &str, keys: &[VerifyingKey], pq_keys: &[PqKey], require_pq: bool) -> Result<Release, VerifyFail> {
         let sig = sig.trim().to_lowercase();
         let Ok(raw) = hex::decode(&sig) else { return Err(VerifyFail::Unsigned) };
         let Ok(s) = <[u8; 64]>::try_from(raw) else { return Err(VerifyFail::Unsigned) };
         let id = sha_hex(record.as_bytes());
         if !keys.iter().any(|k| k.verify(release_message(&id).as_slice(), &Signature::from_bytes(&s)).is_ok()) {
             return Err(VerifyFail::WrongKey);
+        }
+        let pq_sig = pq_sig.trim().to_lowercase();
+        if pq_sig.is_empty() {
+            if require_pq {
+                return Err(VerifyFail::PqMissing);
+            }
+        } else if !pq_signed(&id, &pq_sig, pq_keys) {
+            return Err(VerifyFail::PqWrongKey);
         }
         let v: Value = serde_json::from_str(record).map_err(|_| VerifyFail::Record("a release record must be JSON".into()))?;
         let txt = |k: &str| v[k].as_str().map(String::from).ok_or_else(|| VerifyFail::Record(format!("a release record needs {k}")));
@@ -119,16 +177,18 @@ impl Release {
         if commit.len() != 40 || hex::decode(&commit).is_err() {
             return Err(VerifyFail::Record("commit is a git commit id".into()));
         }
-        Ok(Release { id, record: record.to_string(), sig, name: txt("name")?, version: txt("version")?, commit, time: v["time"].as_u64().unwrap_or(0), files })
+        Ok(Release { id, record: record.to_string(), sig, pq_sig, name: txt("name")?, version: txt("version")?, commit, time: v["time"].as_u64().unwrap_or(0), files })
     }
 
-    /// A record and its signature, checked against the keys this arcade trusts.
-    pub fn check(record: &str, sig: &str) -> Result<Release, String> {
-        match Self::verify(record, sig, KEYS.get().map(Vec::as_slice).unwrap_or(&[])) {
+    /// A record and its signatures, checked against the keys this arcade trusts.
+    pub fn check(record: &str, sig: &str, pq_sig: &str) -> Result<Release, String> {
+        match Self::verify(record, sig, pq_sig, KEYS.get().map(Vec::as_slice).unwrap_or(&[])) {
             Ok(r) => Ok(r),
             Err(VerifyFail::Unsigned) => Err("a release signature is 64 bytes".into()),
             Err(VerifyFail::WrongKey) => Err("not signed by a release key this arcade trusts".into()),
             Err(VerifyFail::Record(e)) => Err(e),
+            Err(VerifyFail::PqWrongKey) => Err("its post-quantum signature isn't by a post-quantum release key this arcade trusts".into()),
+            Err(VerifyFail::PqMissing) => Err("a release needs a post-quantum signature (pq_sig)".into()),
         }
     }
 
@@ -367,16 +427,24 @@ fn prune_now() {
 }
 
 /// Take a release record in (checked, saved). Whether it was new.
-fn take_release(record: &str, sig: &str) -> Result<bool, String> {
-    let r = Release::check(record, sig)?;
+fn take_release(record: &str, sig: &str, pq_sig: &str) -> Result<bool, String> {
+    let r = Release::check(record, sig, pq_sig)?;
     let mut s = st();
-    if s.releases.contains_key(&r.id) {
+    // Known already: unless it came without its post-quantum signature (passed on by an arcade from before them, which
+    // drops pq_sig) and this copy has one, which then replaces it.
+    if s.releases.get(&r.id).is_some_and(|had| !had.pq_sig.is_empty() || r.pq_sig.is_empty()) {
         return Ok(false);
     }
     let d = dir().join("releases");
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-    std::fs::write(d.join(format!("{}.json", r.id)), json!({"record": r.record, "sig": r.sig}).to_string()).map_err(|e| e.to_string())?;
-    eprintln!("arc code: release {} {} (commit {}) known", r.name, r.version, &r.commit[..12]);
+    std::fs::write(d.join(format!("{}.json", r.id)), json!({"record": r.record, "sig": r.sig, "pq_sig": r.pq_sig}).to_string()).map_err(|e| e.to_string())?;
+    eprintln!("arc code: release {} {} (commit {}) known{}", r.name, r.version, &r.commit[..12], if r.pq_sig.is_empty() { "" } else { ", signed post-quantum too" });
+    // A copy that now has its pq_sig goes to every link again (they were told of it without).
+    if s.releases.contains_key(&r.id) {
+        for t in s.told.values_mut() {
+            t.remove(&r.id);
+        }
+    }
     s.releases.insert(r.id.clone(), r);
     Ok(true)
 }
@@ -407,7 +475,7 @@ fn keep_file(sha: &str, src: &Path) -> Result<(), String> {
 }
 
 /// Start: the trusted keys, the releases and files kept here, and the fetcher.
-pub fn start(node: &Arc<Node>, test_key: Option<String>) {
+pub fn start(node: &Arc<Node>, test_key: Option<String>, test_pq_key: Option<String>) {
     let mut keys = trusted_keys();
     if let Some(k) = test_key.as_deref().and_then(decode_release_key) {
         if !keys.iter().any(|h| h.as_bytes() == k.as_bytes()) {
@@ -415,11 +483,21 @@ pub fn start(node: &Arc<Node>, test_key: Option<String>) {
         }
     }
     let _ = KEYS.set(keys);
+    let mut pq = trusted_pq_keys();
+    match test_pq_key.as_deref().map(|k| decode_pq_key(k)) {
+        Some(Some(k)) => pq.push(k),
+        Some(None) => eprintln!("arc code: --code-pq-key isn't an ML-DSA-65 public key (hex): left out"),
+        None => {}
+    }
+    if pq.len() < RELEASE_PQ_KEYS.len() {
+        eprintln!("arc code: a built-in post-quantum release key doesn't decode");
+    }
+    let _ = PQ_KEYS.set(pq);
     let _ = HOME.set(node.home.clone());
     if let Ok(rd) = std::fs::read_dir(dir().join("releases")) {
         for e in rd.flatten() {
             if let Some(v) = std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
-                let _ = take_release(v["record"].as_str().unwrap_or(""), v["sig"].as_str().unwrap_or(""));
+                let _ = take_release(v["record"].as_str().unwrap_or(""), v["sig"].as_str().unwrap_or(""), v["pq_sig"].as_str().unwrap_or(""));
             }
         }
     }
@@ -547,9 +625,9 @@ pub fn tick(peer: &str, link: &mut Link) -> Result<(), LinkError> {
     let (records, have) = {
         let mut s = st();
         let told = s.told.entry(peer.to_string()).or_default().clone();
-        let new: Vec<(String, String, String)> = s.releases.values().filter(|r| !told.contains(&r.id)).map(|r| (r.id.clone(), r.record.clone(), r.sig.clone())).collect();
+        let new: Vec<(String, String, String, String)> = s.releases.values().filter(|r| !told.contains(&r.id)).map(|r| (r.id.clone(), r.record.clone(), r.sig.clone(), r.pq_sig.clone())).collect();
         let t = s.told.get_mut(peer).expect("made above");
-        for (id, _, _) in &new {
+        for (id, _, _, _) in &new {
             t.insert(id.clone());
         }
         let n = s.have_gen;
@@ -557,8 +635,13 @@ pub fn tick(peer: &str, link: &mut Link) -> Result<(), LinkError> {
         s.have_told.insert(peer.to_string(), n);
         (new, have)
     };
-    for (_, record, sig) in records {
-        link.send(&Frame::new(json!({"t": "co", "op": "r", "record": record, "sig": sig})))?;
+    for (_, record, sig, pq_sig) in records {
+        // pq_sig only when there is one: arcades before it read only record and sig.
+        let mut head = json!({"t": "co", "op": "r", "record": record, "sig": sig});
+        if !pq_sig.is_empty() {
+            head["pq_sig"] = json!(pq_sig);
+        }
+        link.send(&Frame::new(head))?;
     }
     if let Some(have) = have {
         link.send(&Frame::new(json!({"t": "co", "op": "h", "files": have})))?;
@@ -574,7 +657,7 @@ pub fn on_frame(link: &mut Link, f: &Frame) -> Result<(), LinkError> {
     match f.head["op"].as_str().unwrap_or("") {
         "r" => {
             if let (Some(record), Some(sig)) = (f.head["record"].as_str(), f.head["sig"].as_str()) {
-                let _ = take_release(record, sig);
+                let _ = take_release(record, sig, f.head["pq_sig"].as_str().unwrap_or(""));
             }
         }
         "h" => {
@@ -652,7 +735,7 @@ pub fn status() -> Value {
         .values()
         .map(|r| {
             let files: Vec<Value> = r.files.iter().map(|(n, (sha, b))| json!({"name": n, "sha256": sha, "bytes": b, "held": s.have.contains(sha), "kept": want.contains_key(sha)})).collect();
-            json!({"id": r.id, "name": r.name, "version": r.version, "commit": r.commit, "time": r.time, "files": files})
+            json!({"id": r.id, "name": r.name, "version": r.version, "commit": r.commit, "time": r.time, "pq_signed": !r.pq_sig.is_empty(), "files": files})
         })
         .collect();
     let missing: u64 = want.iter().filter(|(sha, _)| !s.have.contains(*sha)).map(|(_, b)| b).sum();
@@ -680,10 +763,11 @@ pub fn status() -> Value {
            "missing_files": missing_files, "newest": newest})
 }
 
-/// `code.add {record, sig, files: {name: path}}`: a release made here (scripts/code-publish.py), with its files.
+/// `code.add {record, sig, pq_sig?, files: {name: path}}`: a release made here (scripts/code-publish.py), with its files.
 pub fn add(req: &Value) -> Result<Value, String> {
     let (record, sig) = (req["record"].as_str().ok_or("record required")?, req["sig"].as_str().ok_or("sig required")?);
-    let r = Release::check(record, sig)?;
+    let pq_sig = req["pq_sig"].as_str().unwrap_or("");
+    let r = Release::check(record, sig, pq_sig)?;
     for (name, (sha, _)) in &r.files {
         if st().have.contains(sha) {
             continue;
@@ -691,7 +775,7 @@ pub fn add(req: &Value) -> Result<Value, String> {
         let path = req["files"][name].as_str().ok_or(format!("the file {name} is needed"))?;
         keep_file(sha, Path::new(path))?;
     }
-    let new = take_release(record, sig)?;
+    let new = take_release(record, sig, pq_sig)?;
     Ok(json!({"id": r.id, "new": new}))
 }
 
@@ -708,7 +792,7 @@ pub fn export(req: &Value) -> Result<Value, String> {
             written.push(name.clone());
         }
     }
-    std::fs::write(to.join("release.json"), json!({"record": r.record, "sig": r.sig}).to_string()).map_err(|e| e.to_string())?;
+    std::fs::write(to.join("release.json"), json!({"record": r.record, "sig": r.sig, "pq_sig": r.pq_sig}).to_string()).map_err(|e| e.to_string())?;
     Ok(json!({"id": r.id, "dir": to, "written": written, "commit": r.commit}))
 }
 
@@ -717,7 +801,7 @@ mod order_tests {
     use super::*;
 
     fn rel(version: &str, time: u64, id: &str) -> Release {
-        Release { id: id.into(), record: String::new(), sig: String::new(), name: ARCADE_V1.into(), version: version.into(), commit: String::new(), time, files: Default::default() }
+        Release { id: id.into(), record: String::new(), sig: String::new(), pq_sig: String::new(), name: ARCADE_V1.into(), version: version.into(), commit: String::new(), time, files: Default::default() }
     }
 
     /// The newest release is the highest version as numbers; one version signed again sorts by its later time; an
@@ -777,7 +861,7 @@ mod fetch_tests {
     /// A state wanting `files` (sha, bytes, the peers that hold it) in one release.
     fn state(files: &[(&str, u64, &[&str])]) -> State {
         let mut s = State::default();
-        let mut r = Release { id: "r".into(), record: String::new(), sig: String::new(), name: ARCADE_V1.into(), version: "v1.0.0".into(), commit: String::new(), time: 0, files: Default::default() };
+        let mut r = Release { id: "r".into(), record: String::new(), sig: String::new(), pq_sig: String::new(), name: ARCADE_V1.into(), version: "v1.0.0".into(), commit: String::new(), time: 0, files: Default::default() };
         for (i, (sha, bytes, holders)) in files.iter().enumerate() {
             r.files.insert(format!("f{i}"), (sha.to_string(), *bytes));
             for h in *holders {
@@ -941,5 +1025,58 @@ mod fetch_tests {
         assert!(!file_path(&sha).with_extension("part").exists());
         let _ = std::fs::remove_dir_all(dir());
         let _ = std::fs::remove_dir(dir().parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod pq_tests {
+    use super::*;
+
+    /// Post-quantum release signatures (docs/PQHARDEN.md 1), against a release signed by scripts/code-publish.py's
+    /// library (Python cryptography, OpenSSL's ML-DSA): an ed25519 key of seed [7; 32] and an ML-DSA-65 key of seed
+    /// 0..32, so the key made here from the same seed must be the one it signed with.
+    #[test]
+    fn a_release_signed_by_both_keys_checks_and_a_bad_or_missing_pq_signature_is_refused() {
+        use ml_dsa::signature::Keypair;
+        let v: Value = serde_json::from_str(include_str!("testdata/pq_release.json")).unwrap();
+        let (record, sig, pq_sig) = (v["record"].as_str().unwrap(), v["sig"].as_str().unwrap(), v["pq_sig"].as_str().unwrap());
+        let ed = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let seed: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let pq_key = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed.into()).verifying_key();
+        assert_eq!(hex::encode(pq_key.encode()), v["pq_pub"].as_str().unwrap(), "the same seed makes the same key here and in OpenSSL");
+        let pq = [pq_key];
+        // Both signatures, required or not.
+        for need in [false, true] {
+            let r = Release::verify_with(record, sig, pq_sig, &[ed], &pq, need).expect("signed by both");
+            assert_eq!((r.version.as_str(), r.pq_sig.as_str()), ("v0.2.0", pq_sig));
+        }
+        // No post-quantum signature: taken while none is required (stage 1), refused once one is (stage 2).
+        assert!(Release::verify_with(record, sig, "", &[ed], &pq, false).is_ok());
+        assert_eq!(Release::verify_with(record, sig, "", &[ed], &pq, true).err(), Some(VerifyFail::PqMissing));
+        // One given must check, even when none is required: a flipped bit, no trusted key, not hex, cut short, another key.
+        let mut bad = hex::decode(pq_sig).unwrap();
+        bad[100] ^= 1;
+        assert_eq!(Release::verify_with(record, sig, &hex::encode(&bad), &[ed], &pq, false).err(), Some(VerifyFail::PqWrongKey));
+        assert_eq!(Release::verify_with(record, sig, pq_sig, &[ed], &[], false).err(), Some(VerifyFail::PqWrongKey));
+        assert_eq!(Release::verify_with(record, sig, "zz", &[ed], &pq, false).err(), Some(VerifyFail::PqWrongKey));
+        assert_eq!(Release::verify_with(record, sig, &pq_sig[..200], &[ed], &pq, false).err(), Some(VerifyFail::PqWrongKey));
+        let other = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&[9u8; 32].into()).verifying_key();
+        assert_eq!(Release::verify_with(record, sig, pq_sig, &[ed], &[other], false).err(), Some(VerifyFail::PqWrongKey));
+        // The signature is over this release with this context: another context fails, the right one signed here passes.
+        let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed.into());
+        let id = sha_hex(record.as_bytes());
+        let wrong_ctx = hex::encode(sk.expanded_key().sign_deterministic(&release_message(&id), b"something else").unwrap().encode());
+        assert_eq!(Release::verify_with(record, sig, &wrong_ctx, &[ed], &pq, false).err(), Some(VerifyFail::PqWrongKey));
+        let right = hex::encode(sk.expanded_key().sign_deterministic(&release_message(&id), PQ_CONTEXT).unwrap().encode());
+        assert!(Release::verify_with(record, sig, &right, &[ed], &pq, true).is_ok(), "signed here the same way: taken");
+        // The ed25519 signature still comes first and still counts: a good pq_sig doesn't make up for a bad sig.
+        assert_eq!(Release::verify_with(record, &"00".repeat(64), pq_sig, &[ed], &pq, false).err(), Some(VerifyFail::WrongKey));
+    }
+
+    /// The built-in post-quantum release key decodes (a key that didn't would leave stage 2 refusing everything).
+    #[test]
+    fn the_built_in_post_quantum_release_key_decodes() {
+        assert_eq!(RELEASE_PQ_KEYS.iter().filter_map(|k| decode_pq_key(k)).count(), RELEASE_PQ_KEYS.len());
+        assert_eq!(RELEASE_PQ_KEYS[0].len(), 2 * 1952);
     }
 }
