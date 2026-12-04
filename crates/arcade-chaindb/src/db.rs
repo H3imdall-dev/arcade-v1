@@ -215,7 +215,7 @@ pub(crate) struct Meta {
     pub(crate) header80: [u8; 80],
     auxpow: Vec<u8>,
     sig: Option<Vec<u8>>,
-    extra: Vec<u8>,
+    pub(crate) extra: Vec<u8>,
     tx_count: u32,
 }
 

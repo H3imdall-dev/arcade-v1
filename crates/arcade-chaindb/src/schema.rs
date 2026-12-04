@@ -37,6 +37,12 @@ pub const JOURNAL: &str = "core.v1.journal";
 /// Staked chains (crate::stake): C|B -> stake modifier after the block (32) | mark u8. Added
 /// without a version bump: an older file gets the table when opened, an older build ignores it.
 pub const STAKE: &str = "core.v1.stake";
+/// Litecoin MWEB roots (crate::mwebpass), added the same way: the unspent MWEB outputs
+/// (C|output id 32 -> leaf u64 BE), the leafset in 4 KiB pieces (C|piece u32 -> bytes), and an
+/// undo row per checked height (C|height -> hash | parent | what it changed).
+pub const MWEB_UTXO: &str = "core.v1.mweb_utxo";
+pub const MWEB_LEAF: &str = "core.v1.mweb_leaf";
+pub const MWEB_UNDO: &str = "core.v1.mweb_undo";
 
 static TABLES: &[TableDef] = &[
     TableDef::plain(HEADERS),
@@ -57,6 +63,9 @@ static TABLES: &[TableDef] = &[
     TableDef::plain(TXS_RUNS),
     TableDef::plain(JOURNAL),
     TableDef::plain(STAKE),
+    TableDef::plain(MWEB_UTXO),
+    TableDef::plain(MWEB_LEAF),
+    TableDef::plain(MWEB_UNDO),
 ];
 
 fn add_addr_log(_w: &arcade_store::WriteTxn) -> arcade_store::Result<()> {

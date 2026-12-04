@@ -1399,6 +1399,10 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
         json!({"name": "Blocks", "detail": "stored once, from the mesh or P2P", "pct": pct(tip, peer.max(1)), "at": tip, "of": peer}),
         json!({"name": "Coins", "detail": "every unspent coin", "pct": pct(tip, peer.max(1)), "at": tip, "of": peer}),
     ];
+    // Litecoin MWEB: every extension block against its header's roots (crate::mwebsvc).
+    if let Some(row) = crate::mwebsvc::roots_stage(node, p, peer) {
+        stages.push(row);
+    }
     // An init install (crate::initsync): a row per phase, after Source, while it runs.
     let init = node.chain.init_phase(c).ok().flatten();
     if node.chain.init_active(c) {

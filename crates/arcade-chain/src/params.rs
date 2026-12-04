@@ -1276,7 +1276,9 @@ pub static LITECOIN_MAIN: ChainParams = ChainParams {
     coinbase_script_max: 100,
     index_start: 3_197_300,
     min_chain_work: "",
-    init_checkpoint: None,
+    // Block 3,200,000 (checked 2026-11-29): litecoind on node 2, litecoinspace.org, and the ARCADE
+    // network's Litecoin block.
+    init_checkpoint: Some((3_200_000, "b2c2ff3b394e816b66a919381307493de8fc8ab0b2ee45f22047f936480e46eb")),
 };
 
 pub static LITECOIN_TEST: ChainParams = ChainParams {
@@ -1314,7 +1316,9 @@ pub static LITECOIN_TEST: ChainParams = ChainParams {
     coinbase_script_max: 100,
     index_start: 4_926_300,
     min_chain_work: "",
-    init_checkpoint: None,
+    // Block 5,000,000 (checked 2026-11-29): the block files of litecoind testnet on node 2, and
+    // litecoinspace.org/testnet.
+    init_checkpoint: Some((5_000_000, "cc07c92362a12de7231c13903ac26c7d95048e2657bb643659bb91f497729298")),
 };
 
 /// Dogecoin: scrypt, merge-mined (AuxPoW chain id 0x62) from 371,337.
@@ -1676,7 +1680,9 @@ pub static JUNKCOIN_MAIN: ChainParams = ChainParams {
     coinbase_script_max: 110,
     index_start: 1_215_000,
     min_chain_work: "",
-    init_checkpoint: None,
+    // Block 1,220,000 (checked 2026-11-29): the ARCADE network's Junkcoin block, and the explorers
+    // explorer.junk-coin.com and jkc-explorer.dedoo.xyz.
+    init_checkpoint: Some((1_220_000, "9ff745e96addd69254422adfc3950621b2e74f0d0efab1b86988eaa76086355e")),
 };
 
 /// Pepecoin regtest, for the consensus harness (tests/regtest): V1 and a real Pepecoin Core in

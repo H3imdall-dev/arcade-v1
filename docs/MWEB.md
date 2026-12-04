@@ -16,9 +16,22 @@ transactions. Junkcoin (AUXPOW_MWEB format) uses the same layout.
 | **Read the extension block** (header, inputs, outputs, kernels; ids by BLAKE3) | `arcade-chain/src/mweb.rs` | **this branch** |
 | **Tie it to the block**: HogEx last and only there, HogAddr (witness v8) = BLAKE3 of the MWEB header, HogEx inputs = the block's peg-in outputs (witness v9) in order, kernel peg-ins and peg-outs match those outputs and the HogEx outputs | `mweb::check_block`, run by `check_block_body` on every MWEB chain | **this branch**; a failure is a damaged copy (another peer's copy may be fine), as Core marks most of these "mutated" |
 | **HogEx amounts**: MWEB header height, input 0 spends the HogEx before, HogEx fee = MWEB fees, HogAddr value = pool before + supply change | `mweb::check_hogex_amounts`, in `rules::check_info` | **this branch**; runs with Litecoin's other value rules (the replay; not at connect until Litecoin's rules are `enforced`) |
+| **Kernel root**: the kernels are the ones the MWEB header names (an MMR over the block's own kernels) | `mweb::check_kernel_root`, in `check_block` | **2026-11-29**; a context-free check like the ones above |
+| **Output and leafset roots**: every MWEB output ever made in order (output MMR), and which are unspent (leafset), as each header commits to them | `mweb::Roots::apply`, run by `arcade_chaindb::mwebpass` over the stored chain from MWEB's first block (the arcade's "mweb roots" thread, row "MWEB roots" in chain status) | **2026-11-29**; follows reorgs with undo rows; a block that doesn't match stops the pass under it, with the reason |
 
-Not checked (needs secp256k1-zkp and the MWEB UTXO set): range proofs, owner and kernel
-signatures, the kernel sum (excess balance), the stealth offset, MMR roots and the MWEB coin set.
+Not checked (needs secp256k1-zkp): range proofs, owner and kernel signatures, the kernel sum
+(excess balance) and the stealth offset. A body that matches its header's three roots is the one the
+header names, and the header is the one the proof of work names (through the HogEx), so those are
+the miners' and the network's checks, much as Core trusts scripts under its assume-valid block.
+
+The roots (libmw `mmr::`, `CoinsViewCache::ApplyBlock`): leaf hash = BLAKE3(position u64 LE, the
+leaf as a byte vector with its compact size); parent = BLAKE3(position, left, right); the root bags
+the peaks right to left with the node count as the position. Kernel leaves are the kernels' bytes;
+output leaves are the output ids (BLAKE3 of commitment, sender key, receiver key, BLAKE3(message),
+BLAKE3(range proof), signature: the id an input names); the leafset root is BLAKE3 of the leafset
+bits, most significant first. Checked on real blocks with `examples/mwebroots.rs`: every Litecoin
+testnet4 MWEB block, 2,215,584 to 5,060,951 (2,845,368 blocks, 7,860 outputs), 0 failures;
+Litecoin mainnet block 2,844,114's kernel root in the unit tests.
 Before this branch a peer could hand us cut or made-up extension bytes and we would store and
 serve them to other peers (Litecoin Core bans a peer that serves a mutated block); now such a
 copy fails its checks and is fetched again elsewhere.
@@ -31,15 +44,12 @@ and damage it in each way the checks must catch.
 
 ## Init installs (docs/INITSYNC.md)
 
-INITSYNC refuses init installs for ltc, ltctest and jkc because nothing checked the extension
-block. After this branch the stored-block checks (`check_block_body`) tie the MWEB **header** to
-the HogEx and the kernels' peg-ins and peg-outs to the canonical outputs, and `rules::replay`
-(the init build's step 3) checks the HogEx amounts block by block. Still unchecked: that the
-body's inputs, outputs and kernels are the ones the header's MMR roots commit to (needs the whole
-MWEB state: an MMR over every MWEB output and kernel ever made, plus the leafset). A normal
-(non-init) sync doesn't check that either, so the gap is the same both ways; whether that is
-enough to lift the refusal is a separate decision. Keeping the MMRs (kernel MMR: append-only,
-cheap; output MMR + leafset: about the size of the MWEB UTXO set) is the next step that closes it.
+Since 2026-11-29 ltc, ltctest and jkc take init installs (checkpoints 3,200,000, 5,000,000 and
+1,220,000). The stored-block checks tie every extension block to its header and its kernels to the
+kernel root; `rules::replay` (the init build's step 3) checks the HogEx amounts; the roots pass
+checks every MWEB block's outputs and unspent set against its header from MWEB's first block (the
+same pass checks a chain synced block by block, or synced before it existed). Until it reaches the
+tip, the install's "MWEB roots" row is under 100 %.
 
 ## The operator switch (`mweb.status`, `mweb.set`)
 
