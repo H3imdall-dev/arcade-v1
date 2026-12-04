@@ -363,12 +363,13 @@ pub fn hold_frame(node: &Node) -> Frame {
     all.extend(node.extra.lock().unwrap().values().map(|r| r.params));
     for p in all {
         let h = tip(p);
-        // The indexes this arcade answers Explorer questions from (V1.0 mesh explorer).
+        // The indexes this arcade answers Explorer questions from (V1.0 mesh explorer): not one still being built.
         let ix: Vec<String> = if p.chain_no == home.chain_no {
             crate::chains::home_indexes(node)
         } else {
             node.extra.lock().unwrap().get(p.key).map(|r| r.indexes.clone()).unwrap_or_default()
         };
+        let ix: Vec<String> = ix.into_iter().filter(|i| crate::chains::index_building(node, p, i).is_none()).collect();
         let mode = node.mode_of(p.key).unwrap_or_default();
         let v = if mode == "shared" {
             let gone = pruned(node, p.net);
@@ -980,6 +981,48 @@ mod tests {
     }
 
     use super::*;
+
+    /// An index still being built is not announced as kept here, and its questions go to an arcade keeping it whole;
+    /// once it follows the tip it is announced and answers here again.
+    #[test]
+    fn an_index_still_being_built_is_asked_elsewhere() {
+        let t = crate::sitesvc::tests::setup();
+        let (p, c, net) = (t.p, t.p.chain_no, t.p.net);
+        t.node.app.store.write(|w| w.put(arcade_app::META, b"home_indexes", br#"["addresses","ord","names"]"#)).unwrap();
+        t.node.chain.add_indexer(c, std::sync::Arc::new(arcade_ledger::ord::OrdIndexer::new(&[]))).unwrap();
+        let tip = t.node.chain.tip(c).unwrap().unwrap().height;
+        let ix = |n: &Node| hold_frame(n).head["chains"][net]["ix"].clone();
+        t.node.chain.set_indexed_to(c, "ord.v1", Some(tip - 2)).unwrap();
+        assert_eq!(crate::chains::index_building(&t.node, p, "names"), Some((Some(tip - 2), tip)));
+        assert_eq!(ix(&t.node), json!(["addresses"]), "ord and its riders, being built, are not announced");
+        // No arcade keeps it whole: it answers as far as it has read.
+        assert!(crate::explorer::answered_here(&t.node, p, "ord").is_ok());
+        // One does: asked there (the error an index not added gives).
+        let now = arcade_app::now();
+        let k = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let id = hex::encode(k.verifying_key().to_bytes());
+        t.node.offers.lock().unwrap().insert(id.clone(), crate::node::Offer { at: now, addr: "198.51.100.9:8421".into(), ..Default::default() });
+        let mut h = json!({"t": "sh", "op": "hold", "o": id, "at": now, "chains": {net: {"mode": "full", "h": tip, "blocks": "all", "ix": ["ord"]}}});
+        arcade_mesh::canon::sign_json(&k, &mut h, &["sig"], b"");
+        on_hold(&t.node, &"ab".repeat(32), &h);
+        let e = crate::explorer::answered_here(&t.node, p, "ord").unwrap_err();
+        assert!(crate::explorer::names_missing_index(&e) && crate::explorer::being_built(&e), "{e}");
+        // It can't answer (unreachable here): this arcade's own reading, as far as it goes.
+        assert!(crate::explorer::as_far_as_read(|| crate::explorer::answered_here(&t.node, p, "ord")).is_ok());
+        assert!(crate::explorer::answered_here(&t.node, p, "ord").is_err(), "only inside as_far_as_read");
+        let r = crate::explorer::handle(&t.node, "explorer.inscriptions", &json!({"chain": p.key}));
+        assert!(r.is_ok(), "the Explorer answers from the index as far as it has read: {r:?}");
+        let r = crate::api::dispatch(&t.node, &json!({"cmd": "ord", "chain": p.key}));
+        assert_eq!(r.map(|v| v["indexed_to"].clone()), Ok(json!(tip - 2)), "ord: answered here once the mesh could not");
+        assert!(crate::explorer::answered_here(&t.node, p, "names").is_ok(), "names: no arcade keeps it whole");
+        // Caught up: announced, answered here.
+        t.node.chain.set_indexed_to(c, "ord.v1", Some(tip - 1)).unwrap();
+        assert_eq!(crate::chains::index_building(&t.node, p, "ord"), None);
+        assert_eq!(ix(&t.node), json!(["addresses", "ord", "names"]));
+        assert!(crate::explorer::answered_here(&t.node, p, "ord").is_ok());
+        // An index with no height of its own is never held back.
+        assert_eq!(crate::chains::index_building(&t.node, p, "addresses"), None);
+    }
 
     #[test]
     fn a_hold_carries_its_measured_size_and_passes_it_on() {

@@ -59,6 +59,30 @@ pub fn indexer_name(index: &str) -> &'static str {
     }
 }
 
+/// How far an index may stand below its chain's tip and still answer for it here (one that follows the tip is a
+/// block or two behind). Past it the index is still being built: an arcade keeping it whole answers instead, and the
+/// mesh isn't told it is kept here ([`index_building`]).
+pub const INDEX_BEHIND: u32 = if cfg!(test) { 1 } else { 100 };
+
+/// An index added here that is still being built (its bulk pass or walk far below the tip): Some((its height, the
+/// chain's tip)). None once it follows the tip, and for an index with no height of its own.
+pub fn index_building(node: &Node, p: &ChainParams, ix: &str) -> Option<(Option<u32>, u32)> {
+    // (Collections are read from the ord index as far as it goes.)
+    let name = if ix == "collections" { "ord.v1" } else { indexer_name(ix) };
+    if name.is_empty() {
+        return None;
+    }
+    let tip = node.chain.tip(p.chain_no).ok().flatten()?.height;
+    let at = node.chain.indexed_to(p.chain_no, name).ok().flatten();
+    let from = match at {
+        Some(a) => a,
+        // Not begun: behind from its first block on (ord's first inscription; the others' block 0).
+        None if name == "ord.v1" => arcade_ledger::ord::ord_start(p)?.checked_sub(1)?,
+        None => 0,
+    };
+    (from + INDEX_BEHIND < tip).then_some((at, tip))
+}
+
 fn is_rider(ix: &str) -> bool {
     RIDERS.contains(&ix)
 }
