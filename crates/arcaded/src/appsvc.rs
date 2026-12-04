@@ -650,6 +650,9 @@ fn flags(node: &Node, apps: &[App]) -> BTreeMap<String, String> {
     // What a card can be mistaken for is an app the store still lists: not one its creator removed,
     // and not one the operator confirmed as a copy.
     let all = comparable(apps, |a| meta_get(node, &format!("cardwatch:{}:{}", a.chain.key, a.versions[0].txid)) == "confirmed");
+    // When a card's block was made, by its header here (0: not known, as on a borrowed chain whose headers aren't kept).
+    let nos: BTreeMap<&str, u16> = apps.iter().map(|a| (a.chain.key, a.chain.chain_no)).collect();
+    let when = |chain: &str, height: u64| nos.get(chain).map_or(0, |c| block_time(node, *c, height));
     let mut out = BTreeMap::new();
     for a in apps {
         let n = &a.versions[0];
@@ -663,7 +666,7 @@ fn flags(node: &Node, apps: &[App]) -> BTreeMap<String, String> {
         if trusted.contains(&n.creator) && n.checked {
             continue;
         }
-        if let Some(f) = lookalike(n, &a.root, &all) {
+        if let Some(f) = lookalike(n, a.chain.key, &a.root, &all, when) {
             out.insert(n.txid.clone(), f);
         }
     }
@@ -686,10 +689,21 @@ fn comparable<'a>(apps: &'a [App], confirmed: impl Fn(&App) -> bool) -> Vec<(&'a
     all
 }
 
-/// "flagged: looks like ..." when an earlier card by another creator in `all` looks like `n`.
+/// "flagged: looks like ..." when an earlier card by another creator in `all` looks like `n` (a card on `chain`).
 /// `root`: the app `n` is a version of; its own earlier versions (by an owner it was transferred from) are no copy.
-fn lookalike(n: &Ver, root: &str, all: &[(&Ver, &str, &str)]) -> Option<String> {
-    let earlier = all.iter().find(|(o, _, r)| *r != root && o.creator != n.creator && (o.height, o.position) < (n.height, n.position) && cards::looks_like(&n.card, &o.card));
+/// Another creator is another key: one key's addresses on two chains are one publisher (crate::hometag::same_key).
+/// Earlier, on `n`'s own chain, is by (height, position). Heights of two chains say nothing of each other, so a card
+/// on another chain is earlier when its block's time is (`when(chain, height)`, a header's time); a time not known
+/// here (0) makes no call either way.
+fn lookalike(n: &Ver, chain: &str, root: &str, all: &[(&Ver, &str, &str)], when: impl Fn(&str, u64) -> u64) -> Option<String> {
+    let before = |o: &Ver, ch: &str| {
+        if ch == chain {
+            return (o.height, o.position) < (n.height, n.position);
+        }
+        let (theirs, ours) = (when(ch, o.height), when(chain, n.height));
+        theirs != 0 && ours != 0 && theirs < ours
+    };
+    let earlier = all.iter().find(|(o, ch, r)| *r != root && !crate::hometag::same_key(&o.creator, &n.creator) && cards::looks_like(&n.card, &o.card) && before(o, ch));
     earlier.map(|(o, ch, _)| format!("flagged: looks like {} by {} on {ch}", o.card.name, o.creator))
 }
 
@@ -1806,7 +1820,7 @@ mod withdraw_tests {
         let y = || app(vec![ver(&t('7'), "Y", 60, F1)]).unwrap();
         let flagged = |x: App| {
             let apps = [x, y()];
-            lookalike(&apps[1].versions[0], &apps[1].root, &comparable(&apps, |_| false))
+            lookalike(&apps[1].versions[0], apps[1].chain.key, &apps[1].root, &comparable(&apps, |_| false), |_, _| 0)
         };
         // Without X's withdrawal, Y's later card looks like X's app: flagged.
         assert!(flagged(app(vec![ver(&t('1'), "X", 10, F1)]).unwrap()).is_some_and(|f| f.starts_with("flagged")));
@@ -1924,6 +1938,100 @@ mod page_rows_tests {
 }
 
 #[cfg(test)]
+mod copycat_tests {
+    use super::*;
+
+    static DOGE: &ChainParams = &arcade_chain::params::DOGECOIN_MAIN;
+    static PEP: &ChainParams = &arcade_chain::params::PEPECOIN_MAIN;
+    fn arc() -> &'static ChainParams {
+        arcade_arc::store::chain_params(&arcade_arc::params::MAINNET, &arcade_chain::Hash256::ZERO)
+    }
+    fn app_on(chain: &'static ChainParams, txid: char, creator: &str, h: u64) -> App {
+        let card = cards::parse(r#"{"app":{"name":"Frog Pond","version":"1","wallet":true}}"#).unwrap();
+        let v = Ver { txid: txid.to_string().repeat(64), number: 1, creator: creator.into(), height: h, position: 0, card,
+                      trust: crate::vouch::Level::Green, holders: 0, checked: true };
+        App { chain, root: creator.into(), owner: creator.into(), versions: vec![v], removed: false, withdrawn: None }
+    }
+    /// Each app's flag as `flags` works it out, with `times` = the block time of (chain, height); a block not in it
+    /// is one whose time isn't known here (0).
+    fn flags_with(apps: &[App], times: &[(&str, u64, u64)]) -> Vec<Option<String>> {
+        let all = comparable(apps, |_| false);
+        let when = |c: &str, h: u64| times.iter().find(|(tc, th, _)| *tc == c && *th == h).map_or(0, |t| t.2);
+        apps.iter().map(|a| lookalike(&a.versions[0], a.chain.key, &a.root, &all, when)).collect()
+    }
+    fn listed(apps: &[App], fl: &[Option<String>]) -> Vec<String> {
+        let fl: BTreeMap<String, String> = apps.iter().zip(fl).filter_map(|(a, f)| f.clone().map(|f| (a.versions[0].txid.clone(), f))).collect();
+        page_rows_of(apps, &fl, |_| None).iter().map(|r| r["creator"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// Heights of two chains say nothing of which card came first: the block times do.
+    #[test]
+    fn across_chains_the_earlier_card_is_the_one_with_the_earlier_block_time() {
+        for (other, name, h) in [(arc(), "ARCADE at height 40,000", 40_000), (PEP, "Pepecoin at height 900,000", 900_000)] {
+            // The original: on Dogecoin at height 5,900,000, a year ago. The copy: on a chain of lower heights, today.
+            let apps = [app_on(DOGE, '1', "DRealPublisher", 5_900_000), app_on(other, '2', "aCopyCat", h)];
+            let times = [(DOGE.key, 5_900_000, 1_770_000_000), (other.key, h, 1_800_000_000)];
+            let fl = flags_with(&apps, &times);
+            assert_eq!(fl[0], None, "the original is not held back by a copy on {name}");
+            assert_eq!(fl[1].as_deref(), Some(format!("flagged: looks like Frog Pond by DRealPublisher on {}", DOGE.key).as_str()), "{name}");
+            assert_eq!(listed(&apps, &fl), ["DRealPublisher"]);
+            // The other way round (the lower-height chain's card is the earlier one) is still caught.
+            let times = [(DOGE.key, 5_900_000, 1_800_000_000), (other.key, h, 1_770_000_000)];
+            let fl = flags_with(&apps, &times);
+            assert!(fl[0].as_deref().is_some_and(|f| f.starts_with("flagged: looks like Frog Pond by aCopyCat")) && fl[1].is_none(), "{name}: {fl:?}");
+        }
+    }
+
+    /// One key's addresses on two chains are one publisher: its app on a second chain is no copy of its own.
+    #[test]
+    fn the_same_key_on_another_chain_is_the_same_publisher() {
+        let doge = "DH5yaieqoZN36fDVciNyRueRGvGLR3mr7L";
+        let pep = crate::hometag::address_on(PEP, doge).unwrap();
+        assert_ne!(doge, pep, "another address string on the other chain");
+        let apps = [app_on(PEP, '3', &pep, 900_000), app_on(DOGE, '4', doge, 5_900_000)];
+        for times in [[(PEP.key, 900_000, 1_770_000_000), (DOGE.key, 5_900_000, 1_800_000_000)],
+                      [(PEP.key, 900_000, 1_800_000_000), (DOGE.key, 5_900_000, 1_770_000_000)]] {
+            let fl = flags_with(&apps, &times);
+            assert_eq!(fl, [None, None]);
+            assert_eq!(listed(&apps, &fl).len(), 2);
+        }
+        // Another key's card after them is a copy of the earliest.
+        let mut apps = Vec::from(apps);
+        apps.push(app_on(DOGE, '5', "DCopyCat", 5_950_000));
+        let fl = flags_with(&apps, &[(PEP.key, 900_000, 1_770_000_000), (DOGE.key, 5_900_000, 1_780_000_000), (DOGE.key, 5_950_000, 1_800_000_000)]);
+        assert!(fl[2].as_deref().is_some_and(|f| f.starts_with("flagged")), "{fl:?}");
+    }
+
+    /// On one chain nothing changed: (height, position) decides, whatever the headers say.
+    #[test]
+    fn on_one_chain_height_and_position_decide() {
+        let mut apps = [app_on(DOGE, '1', "DFirst", 100), app_on(DOGE, '2', "DSecond", 100)];
+        apps[1].versions[0].position = 7;
+        // Times that would say the opposite (a later block may carry an earlier time) are not asked.
+        let fl = flags_with(&apps, &[(DOGE.key, 100, 1_800_000_000)]);
+        assert!(fl[0].is_none() && fl[1].as_deref().is_some_and(|f| f.contains("by DFirst")), "{fl:?}");
+        let apps = [app_on(DOGE, '1', "DFirst", 100), app_on(DOGE, '2', "DSecond", 200)];
+        let fl = flags_with(&apps, &[(DOGE.key, 100, 1_800_000_000), (DOGE.key, 200, 1_700_000_000)]);
+        assert!(fl[0].is_none() && fl[1].is_some(), "{fl:?}");
+        assert!(flags_with(&apps, &[])[1].is_some(), "no block time needed on one chain");
+    }
+
+    /// A card whose block time isn't known here (a borrowed chain's header not kept) is neither the earliest nor
+    /// held back by a card on another chain: no call is made across chains.
+    #[test]
+    fn an_unknown_block_time_makes_no_call_across_chains() {
+        let apps = [app_on(DOGE, '1', "DRealPublisher", 5_900_000), app_on(arc(), '2', "aOther", 40_000)];
+        for times in [vec![], vec![(DOGE.key, 5_900_000, 1_770_000_000)], vec![(arc().key, 40_000, 1_800_000_000)]] {
+            let fl = flags_with(&apps, &times);
+            assert_eq!(fl, [None, None], "{times:?}");
+            assert_eq!(listed(&apps, &fl).len(), 2);
+        }
+        // Blocks of the same second: no call either.
+        assert_eq!(flags_with(&apps, &[(DOGE.key, 5_900_000, 1_800_000_000), (arc().key, 40_000, 1_800_000_000)]), [None, None]);
+    }
+}
+
+#[cfg(test)]
 mod transfer_tests {
     use super::*;
 
@@ -1975,10 +2083,10 @@ mod transfer_tests {
         }).collect();
         assert_eq!(apps.len(), 1);
         let all = comparable(&apps, |_| false);
-        assert!(lookalike(&apps[0].versions[0], &apps[0].root, &all).is_none(), "not flagged against its own earlier versions");
+        assert!(lookalike(&apps[0].versions[0], apps[0].chain.key, &apps[0].root, &all, |_, _| 0).is_none(), "not flagged against its own earlier versions");
         // Somebody else's same-name card later is still a copy.
         let z = ver(&t('5'), "Z", 50, A2);
-        assert!(lookalike(&z, "Z", &all).is_some());
+        assert!(lookalike(&z, chain().key, "Z", &all, |_, _| 0).is_some());
     }
 
     #[test]

@@ -46,6 +46,15 @@ base.html 332-770 and 1852, web/docs/games.md), 2026-11-08. V1.0 calls them **ap
   6/9→g 2→z + Cyrillic/Greek, keep [a-z0-9], collapse repeats; parts < 4 ignored; equal, containment
   (≥5), Levenshtein ≤1 (len<7) or ≤2, or the same cover); trusted publishers never flagged; an optional
   model decides. Flagged cards are hidden until the operator clears them.
+  - **V1.0 across chains.** "Earlier" on one chain is by (block height, position in the block). Heights of
+    two chains say nothing of each other (ARCADE starts at 0, Dogecoin is in the millions), so a card on
+    another chain is earlier when its block's time is earlier, by the headers this arcade holds; when
+    either block's time isn't known here (a borrowed chain whose header isn't kept), no call is made
+    between those two cards. Block times can be off by an hour or two, so two cards published within
+    hours of each other on two chains may be ordered either way. "Another creator" is another key: one
+    key's addresses on two chains are one publisher, so its own app on a second chain is no copy of
+    itself. A publisher who uses a different key on each chain is still flagged there until the operator
+    clears the card or trusts that address.
 - Shown per card: cover (or name tile), name, star, pills (multiplayer, genre, chain), "by @tag · when ·
   vX · N players · tipped N", description, Open, permission switches for what it claims, like/dislike/
   comment/tip, Remove (if mine), Details, last 3 comments, Discuss.
