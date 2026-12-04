@@ -432,11 +432,30 @@ impl<'a> Syncer<'a> {
                 if b.encode() != *raw {
                     return Err(SyncError::BadBlock { hash: b.hash(), why: "does not rebuild byte-identically".into() });
                 }
-                b.check().map_err(|e| match e.breaks_rules() {
+                // The chain's own body checks (its coinbase-script limit, Litecoin's MWEB block),
+                // as every other way a block is stored (coreimport::check_stored_block).
+                arcade_chain::params::check_block_body(params, &b).map_err(|e| match e.breaks_rules() {
                     // Marked by the writer thread, which owns the syncer.
                     true => SyncError::InvalidBlock { hash: b.hash(), why: e.to_string() },
                     false => SyncError::BadBlock { hash: b.hash(), why: e.to_string() },
                 })?;
+                // What follows is about the copy, not the block: a copy that fails is damaged
+                // (BadBlock, fetched again from another source), never marked invalid. Its bytes
+                // are stored once and never replaced, so a wrong copy kept here would stay.
+                // Bytes the merkle root doesn't cover: only Litecoin's MWEB block may follow.
+                if !b.extra.is_empty() && !format.mweb {
+                    return Err(SyncError::BadBlock { hash: b.hash(), why: format!("{} bytes after its transactions", b.extra.len()) });
+                }
+                // A SegWit block sent without its witnesses has the same id and merkle root and
+                // passes the checks above (no transaction carries a witness); its coinbase no
+                // longer matches its witness commitment. Checked wherever SegWit is on, whether
+                // or not the chain's block rules are enforced here.
+                if let Some(br) = params.block_rules {
+                    let height = db.header(params.chain_no, &b.hash()).ok().flatten().map(|r| r.height);
+                    if height.is_some_and(|h| (br.script_flags)(h) & arcade_chain::params::SCRIPT_WITNESS != 0) {
+                        b.check_witness_commitment().map_err(|e| SyncError::BadBlock { hash: b.hash(), why: format!("{e} (a copy without its witnesses?)") })?;
+                    }
+                }
                 Ok(b)
             };
             let threads = crate::cpushare::threads(crate::cpushare::all_cores().min(8));
@@ -990,5 +1009,227 @@ mod tests {
         assert!(matches!(&r, Err(SyncError::BadHeader { height: 6, why }) if why.contains("difficulty")), "{r:?}");
         let right = block(tip.hash(), 1, tip.header.time + 60, want, 51, sha);
         assert_eq!(s.sync_headers_once(&mut Src::new(&[&[right]])).unwrap(), 1);
+    }
+
+    /// A header whose id shares its first 4 bytes with the tip's (the HDR key) is kept beside
+    /// it, not over it: the tip's own bytes and work stay, and the chain goes on. On DigiByte a
+    /// header of an algorithm checked nowhere here needs no work, so such a match costs about
+    /// 2^32 hashes.
+    #[test]
+    fn a_header_sharing_the_tips_key_is_kept_beside_it() {
+        let g = genesis();
+        let p = params(&DIGIBYTE_MAIN, &g, |_| {});
+        let c = p.chain_no;
+        // A birthday match: honest sha256d candidates, then made-up groestl headers (no work).
+        let mut by_key: HashMap<[u8; 4], u32> = HashMap::new();
+        for tag in 0..150_000u32 {
+            let b = block(g.hash(), 0x0202, T0 + 60, EASY, tag, Some(PowAlgo::Sha256d));
+            by_key.insert(b.hash().0[..4].try_into().unwrap(), tag);
+        }
+        let mut forged = Header { version: 0x0402, prev: g.hash(), merkle_root: Hash256::ZERO, time: T0 + 61, bits: TINY, nonce: 0 };
+        let tag = loop {
+            if let Some(t) = by_key.get(&forged.hash().0[..4]) {
+                break *t;
+            }
+            forged.nonce += 1;
+        };
+        let a = block(g.hash(), 0x0202, T0 + 60, EASY, tag, Some(PowAlgo::Sha256d));
+        assert_eq!(a.hash().0[..4], forged.hash().0[..4]);
+        assert_ne!(a.hash(), forged.hash());
+
+        let (_d, db) = open();
+        let s = Syncer::new(&db, p);
+        sync(&s, &mut Src::new(&[&[g.clone()], &[a.clone()]])).unwrap();
+        let before = db.header(c, &a.hash()).unwrap().unwrap();
+        assert_eq!(s.sync_headers_once(&mut Src { headers: vec![forged], blocks: HashMap::new() }).unwrap(), 1);
+        // Both are there, each with its own bytes.
+        let after = db.header(c, &a.hash()).unwrap().unwrap();
+        assert_eq!(after.header, a.header);
+        assert_eq!(after.work, before.work);
+        assert_eq!(db.header(c, &forged.hash()).unwrap().unwrap().header, forged);
+        assert_eq!(db.tip(c).unwrap().unwrap().hash, a.hash());
+        // The tip's real child is taken, and the chain moves on.
+        let child = block(a.hash(), 0x0202, T0 + 120, EASY, 999_999, Some(PowAlgo::Sha256d));
+        sync(&s, &mut Src::new(&[&[g, a.clone(), child.clone()]])).unwrap();
+        assert_eq!(db.tip(c).unwrap().unwrap().hash, child.hash());
+        assert_eq!(db.header_hash_at(p, 1).unwrap(), Some(a.hash()));
+        // Stored again (a second round of the same headers), nothing changes.
+        db.put_headers(c, &[(forged.hash(), db.header(c, &forged.hash()).unwrap().unwrap())]).unwrap();
+        assert_eq!(db.header(c, &a.hash()).unwrap().unwrap().header, a.header);
+        assert_eq!(db.header(c, &forged.hash()).unwrap().unwrap().header, forged);
+    }
+
+    mod copies {
+        use super::*;
+        use arcade_chain::hash::{sha256, sha256d};
+        use arcade_chain::params::{SCRIPT_P2SH, SCRIPT_WITNESS};
+
+        const WS: &[u8] = &[0x00, 0x63, 0x0b, b'i', b'n', b's', b'c', b'r', b'i', b'p', b't', b'i', b'o', b'n', 0x68, 0x51];
+
+        fn mine(prev: Hash256, time: u32, txs: &[Vec<u8>], ids: &[Hash256]) -> Vec<u8> {
+            let mut header = Header { version: 1, prev, merkle_root: merkle_root(ids), time, bits: EASY, nonce: 0 };
+            while !meets_target(&try_pow_hash(PowAlgo::Scrypt, &header.encode()).unwrap(), EASY) {
+                header.nonce += 1;
+            }
+            let mut raw = header.encode().to_vec();
+            write_varint(&mut raw, txs.len() as u64);
+            for t in txs {
+                raw.extend_from_slice(t);
+            }
+            raw
+        }
+
+        /// (full, stripped) coinbase paying `script`, with a witness commitment if given.
+        fn coinbase(tag: u8, script: &[u8], commit: Option<[u8; 32]>) -> (Vec<u8>, Vec<u8>) {
+            let build = |wit: bool| {
+                let mut o = Vec::new();
+                o.extend_from_slice(&1i32.to_le_bytes());
+                if wit {
+                    o.extend_from_slice(&[0, 1]);
+                }
+                write_varint(&mut o, 1);
+                o.extend_from_slice(&[0; 32]);
+                o.extend_from_slice(&u32::MAX.to_le_bytes());
+                write_varint(&mut o, 2);
+                o.extend_from_slice(&[1, tag]);
+                o.extend_from_slice(&u32::MAX.to_le_bytes());
+                write_varint(&mut o, if commit.is_some() { 2 } else { 1 });
+                o.extend_from_slice(&50u64.to_le_bytes());
+                write_varint(&mut o, script.len() as u64);
+                o.extend_from_slice(script);
+                if let Some(c) = commit {
+                    o.extend_from_slice(&0u64.to_le_bytes());
+                    write_varint(&mut o, 38);
+                    o.extend_from_slice(&[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]);
+                    o.extend_from_slice(&c);
+                }
+                if wit {
+                    write_varint(&mut o, 1);
+                    write_varint(&mut o, 32);
+                    o.extend_from_slice(&[0; 32]);
+                }
+                o.extend_from_slice(&0u32.to_le_bytes());
+                o
+            };
+            (build(commit.is_some()), build(false))
+        }
+
+        /// (full, stripped) spend of `prev`:0 with WS (an inscription, say) in its witness.
+        fn spend(prev: Hash256) -> (Vec<u8>, Vec<u8>) {
+            let build = |wit: bool| {
+                let mut o = Vec::new();
+                o.extend_from_slice(&2i32.to_le_bytes());
+                if wit {
+                    o.extend_from_slice(&[0, 1]);
+                }
+                write_varint(&mut o, 1);
+                o.extend_from_slice(&prev.0);
+                o.extend_from_slice(&0u32.to_le_bytes());
+                write_varint(&mut o, 0);
+                o.extend_from_slice(&u32::MAX.to_le_bytes());
+                write_varint(&mut o, 1);
+                o.extend_from_slice(&1u64.to_le_bytes());
+                write_varint(&mut o, 1);
+                o.push(0x51);
+                if wit {
+                    write_varint(&mut o, 1);
+                    write_varint(&mut o, WS.len() as u64);
+                    o.extend_from_slice(WS);
+                }
+                o.extend_from_slice(&0u32.to_le_bytes());
+                o
+            };
+            (build(true), build(false))
+        }
+
+        fn src(raws: &[&Vec<u8>]) -> Src {
+            let bs: Vec<Block> = raws.iter().map(|r| Block::parse(r).unwrap()).collect();
+            Src { headers: bs.iter().map(|b| b.header).collect(), blocks: bs.iter().zip(raws).map(|(b, r)| (b.hash(), (*r).clone())).collect() }
+        }
+
+        /// A SegWit block sent without its witnesses is refused as a damaged copy, whether or
+        /// not the chain's block rules are enforced: never kept (its bytes would be stored for
+        /// good, the witness gone), never marked invalid (the real block would be refused for
+        /// good). The full copy from another source then connects.
+        fn stripped(enforced: bool) {
+            let g = genesis();
+            let p = params(&LITECOIN_MAIN, &g, |p| {
+                let mut br = p.block_rules.unwrap();
+                br.script_flags = |_| SCRIPT_P2SH | SCRIPT_WITNESS;
+                br.bip34_height = u32::MAX;
+                br.min_version = |_| 1;
+                br.version_rule = None;
+                br.enforced = enforced;
+                p.block_rules = Some(br);
+            });
+            let c = p.chain_no;
+            let mut spk = vec![0x00, 0x20];
+            spk.extend_from_slice(&sha256(WS));
+            let (cb1, _) = coinbase(1, &spk, None);
+            let cb1_id = Tx::parse(&cb1).unwrap().txid;
+            let b1 = mine(g.hash(), T0 + 60, &[cb1], &[cb1_id]);
+            let b1_hash = Block::parse(&b1).unwrap().hash();
+            let (sp_full, sp_bare) = spend(cb1_id);
+            let sp_id = Tx::parse(&sp_full).unwrap().txid;
+            let mut buf = merkle_root(&[Hash256::ZERO, sha256d(&sp_full)]).0.to_vec();
+            buf.extend_from_slice(&[0; 32]);
+            let (cb2_full, cb2_bare) = coinbase(2, &[0x51], Some(sha256d(&buf).0));
+            let cb2_id = Tx::parse(&cb2_full).unwrap().txid;
+            let full = mine(b1_hash, T0 + 120, &[cb2_full, sp_full], &[cb2_id, sp_id]);
+            let bare = mine(b1_hash, T0 + 120, &[cb2_bare, sp_bare], &[cb2_id, sp_id]);
+            let id = Block::parse(&full).unwrap().hash();
+            assert_eq!(Block::parse(&bare).unwrap().hash(), id, "same block id");
+            let graw = g.encode();
+
+            let (_d, db) = open();
+            let s = Syncer::new(&db, p);
+            let mut bad = src(&[&graw, &b1, &bare]);
+            s.ensure_genesis(&mut bad).unwrap();
+            while s.sync_headers_once(&mut bad).unwrap() > 0 {}
+            let r = s.sync_blocks(&mut bad, 100, 50);
+            assert!(matches!(&r, Err(SyncError::BadBlock { why, .. }) if why.contains("witnesses")), "enforced={enforced}: {r:?}");
+            assert_eq!(db.tip(c).unwrap().unwrap().hash, b1_hash, "connected up to the damaged copy");
+            assert_ne!(db.header(c, &id).unwrap().unwrap().status, crate::db::STATUS_INVALID);
+            assert_eq!(db.block_raw(c, &id).unwrap(), None, "nothing of the copy kept");
+
+            let mut ok = src(&[&graw, &b1, &full]);
+            s.sync_blocks(&mut ok, 100, 50).unwrap();
+            assert_eq!(db.tip(c).unwrap().unwrap().hash, id);
+            assert_eq!(db.block_raw(c, &id).unwrap().unwrap(), full, "the witness is kept");
+        }
+
+        #[test]
+        fn a_copy_without_witnesses_is_refused_rules_not_enforced() {
+            stripped(false);
+        }
+
+        #[test]
+        fn a_copy_without_witnesses_is_refused_rules_enforced() {
+            stripped(true);
+        }
+
+        /// Bytes after the transactions (not covered by the merkle root) on a chain without
+        /// MWEB: a damaged copy, not stored as part of the block.
+        #[test]
+        fn a_copy_with_bytes_after_its_transactions_is_refused() {
+            let g = genesis();
+            let p = params(&DIGIBYTE_MAIN, &g, |_| {});
+            let c = p.chain_no;
+            let a = block(g.hash(), 0x0202, T0 + 60, EASY, 1, Some(PowAlgo::Sha256d));
+            let mut padded = a.encode();
+            padded.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+            let graw = g.encode();
+            let (_d, db) = open();
+            let s = Syncer::new(&db, p);
+            let mut bad = src(&[&graw, &padded]);
+            s.ensure_genesis(&mut bad).unwrap();
+            while s.sync_headers_once(&mut bad).unwrap() > 0 {}
+            let r = s.sync_blocks(&mut bad, 100, 50);
+            assert!(matches!(&r, Err(SyncError::BadBlock { why, .. }) if why.contains("after its transactions")), "{r:?}");
+            assert_eq!(db.tip(c).unwrap().unwrap().hash, g.hash());
+            s.sync_blocks(&mut Src::new(&[&[g, a.clone()]]), 100, 50).unwrap();
+            assert_eq!(db.tip(c).unwrap().unwrap().hash, a.hash());
+            assert_eq!(db.block_raw(c, &a.hash()).unwrap().unwrap(), a.encode());
+        }
     }
 }

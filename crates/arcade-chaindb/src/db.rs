@@ -313,12 +313,43 @@ pub(crate) fn mtp_at<R: Rd>(r: &R, c: u16, height: u32) -> Result<Option<u32>> {
     Ok(Some(times[times.len() / 2]))
 }
 
+/// An HDR row: the 80 header bytes and the total work. A row one byte longer is the first of
+/// two headers whose ids share their first 4 bytes (see put_hdr).
+const HDR_LEN: usize = 112;
+
+/// Store a header's HDR row. Rows are keyed by height and the id's first 4 bytes, so two headers
+/// at one height can share a key (one header with no checked work, DigiByte's unchecked
+/// algorithms or a staked header, can be made to): the one already there keeps the key and is
+/// marked, and the new one goes under its full id. Neither replaces the other.
+pub(crate) fn put_hdr(w: &WriteTxn, c: u16, height: u32, hash: &Hash256, data: &[u8]) -> Result<()> {
+    let k = k_hdr(c, height, &hash.0);
+    match w.get(HDR, &k)? {
+        Some(d) if d[..80] != data[..80] => {
+            if d.len() == HDR_LEN {
+                let mut d = d;
+                d.push(1);
+                w.put(HDR, &k, &d)?;
+            }
+            w.put(HDR, &k_hdr_full(c, height, &hash.0), data)
+        }
+        Some(d) if d.len() > HDR_LEN => {
+            let mut v = data.to_vec();
+            v.push(1);
+            w.put(HDR, &k, &v)
+        }
+        _ => w.put(HDR, &k, data),
+    }
+}
+
 pub(crate) fn header_rec<R: Rd>(r: &R, c: u16, hash: &Hash256) -> Result<Option<HeaderRec>> {
     let Some(ix) = r.get(HEADERS, &k_header(c, &hash.0))? else { return Ok(None) };
     let (height, b, status) = (be_u32(&ix, 0), be_u32(&ix, 4), ix[8]);
     let d = r
         .get(HDR, &k_hdr(c, height, &hash.0))?
         .ok_or(StoreError::Corrupt { table: HDR, why: "header index without header data" })?;
+    // Another header with the same first 4 bytes is stored here (put_hdr): ours may be the one
+    // kept under the full id.
+    let d = if d.len() > HDR_LEN { r.get(HDR, &k_hdr_full(c, height, &hash.0))?.unwrap_or(d) } else { d };
     Ok(Some(HeaderRec {
         b,
         height,
@@ -2440,7 +2471,7 @@ impl ChainDb {
                     continue;
                 }
                 w.put(HEADERS, &k, &rec.index_value())?;
-                w.put(HDR, &k_hdr(c, rec.height, &hash.0), &rec.data_value())?;
+                put_hdr(w, c, rec.height, hash, &rec.data_value())?;
                 if best.map(|b| rec.work > b).unwrap_or(true) {
                     best = Some(rec.work);
                     best_hash = Some(*hash);
@@ -2827,7 +2858,7 @@ fn connect_one(
                 None => work_from_bits(blk.header.bits),
             };
             let r = HeaderRec { b: 0, height, status: STATUS_HEADER, work, header: blk.header, auxpow: Vec::new() };
-            w.put(HDR, &k_hdr(c, height, &hash.0), &r.data_value())?;
+            put_hdr(w, c, height, &hash, &r.data_value())?;
             r
         }
     };
