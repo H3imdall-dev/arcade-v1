@@ -1905,6 +1905,42 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
     }
 }
 
+/// Journal rows moved from the table to the journal files in one go (and at most 16 MB of
+/// them, arcade_chaindb::jfiles): one short write on the chain thread.
+const JOURNAL_MOVE_ROWS: u64 = 500;
+/// Between two moves on a chain while rows are left, and once none are.
+const JOURNAL_MOVE_EVERY: Duration = Duration::from_secs(5);
+const JOURNAL_MOVE_IDLE: Duration = Duration::from_secs(300);
+
+/// Move a few of the chain's settled index journal rows out of chain.mdbx into its journal
+/// files (docs/INDEXFILES.md §11), after its indexes walked: a small batch every few seconds,
+/// so the rows an older build left in the table go over time and the walk's new ones follow
+/// as they settle. Not while one of its indexes is built in bulk (that build writes the files).
+fn move_settled_journals(node: &Node, run: &ChainRun) {
+    static NEXT: Mutex<Option<std::collections::HashMap<u16, std::time::Instant>>> = Mutex::new(None);
+    let p = run.params;
+    let now = std::time::Instant::now();
+    if NEXT.lock().unwrap().as_ref().and_then(|m| m.get(&p.chain_no)).is_some_and(|t| now < *t) {
+        return;
+    }
+    let wait = if run.indexes.iter().map(|i| indexer_name(i)).any(|n| !n.is_empty() && crate::ixinitsvc::holds(node, p, n)) {
+        JOURNAL_MOVE_EVERY
+    } else {
+        match node.chain.move_settled_journals_all(p, JOURNAL_MOVE_ROWS) {
+            Ok((0, _)) => JOURNAL_MOVE_IDLE,
+            Ok((rows, bytes)) => {
+                eprintln!("{} journals: {rows} settled records ({} KB) moved from the chain file to the journal files in {:.1}s", p.name, bytes >> 10, now.elapsed().as_secs_f64());
+                JOURNAL_MOVE_EVERY
+            }
+            Err(e) => {
+                eprintln!("{} journals: settled records were not moved to the journal files: {e}", p.name);
+                JOURNAL_MOVE_IDLE
+            }
+        }
+    };
+    NEXT.lock().unwrap().get_or_insert_with(Default::default).insert(p.chain_no, now + wait);
+}
+
 /// How long one call walks one index before going on (the rest on the next call), so the chain
 /// thread gets back to new blocks and its state, and the other indexes get their turn.
 const WALK_SLICE: Duration = Duration::from_secs(30);
@@ -1985,6 +2021,7 @@ fn walk_indexes(node: &Node, run: &ChainRun, max_batches: usize) -> Option<bool>
         note(name, problem);
     }
     crate::watchdog::busy(p.key, None);
+    move_settled_journals(node, run);
     Some(left)
 }
 

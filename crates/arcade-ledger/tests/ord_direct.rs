@@ -49,6 +49,16 @@ fn walk_rest(a: &Arcade) {
     while a.db.backfill(a.p, "ord.v1", 500).unwrap() > 0 {}
 }
 
+/// Every journal record the arcade answers with (`ChainDb::journal`: the table's rows, and the
+/// journal files a bulk build wrote instead), by family and height.
+fn journals(a: &Arcade) -> Vec<(u8, u32, Vec<u8>)> {
+    let c = a.p.chain_no;
+    let tip = a.db.tip(c).unwrap().unwrap().height;
+    let v: Vec<_> = (1..=12u8).flat_map(|f| (0..=tip).map(move |h| (f, h))).filter_map(|(f, h)| a.db.journal(c, f, h).unwrap().map(|r| (f, h, r))).collect();
+    assert!(v.len() as u32 > tip, "journals for every height");
+    v
+}
+
 fn ord_files(a: &Arcade) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_dir(a.db.index_dir(a.p.chain_no))
         .map(|rd| {
@@ -115,7 +125,7 @@ fn the_ord_build_writes_the_files_a_conversion_would() {
     let [_, cids, _, crecs] = settled_rows(&conv, 399);
     assert!(cids > 390 && crecs == cids && recs < 60, "{recs} of {crecs} settled records in the table");
     same(&answers(&d, 1420), &want, "files written by the build");
-    assert_eq!(d.db.scan_all("core.v1.journal").unwrap(), conv.db.scan_all("core.v1.journal").unwrap(), "journals");
+    assert_eq!(journals(&d), journals(&conv), "journals");
     for t in [ord::AT, ord::LOC, "tok.v1.bal", "names.v1.win"] {
         assert_eq!(d.db.scan_all(t).unwrap(), conv.db.scan_all(t).unwrap(), "{t}");
     }
@@ -154,7 +164,7 @@ fn the_ord_build_writes_the_files_a_conversion_would() {
         assert!(!ord::inscription(&x.db, p, &id).unwrap().to_string().contains("burned"));
     }
     same(&answers(&d, 1430), &answers(&conv, 1430), "after a reorg");
-    assert_eq!(d.db.scan_all("core.v1.journal").unwrap(), conv.db.scan_all("core.v1.journal").unwrap(), "journals after the reorg");
+    assert_eq!(journals(&d), journals(&conv), "journals after the reorg");
 
     // Cut short after every few stretches of blocks, each time a fresh start; then a crash
     // (what was in memory is lost) and no memory at all: the same files, the same answers.
@@ -221,7 +231,7 @@ fn a_budget_of_nothing_writes_the_same_files() {
     same_files(&ord_files(&tiny), &ord_files(&normal), "a budget of nothing");
     walk_rest(&normal);
     walk_rest(&tiny);
-    assert_eq!(tiny.db.scan_all("core.v1.journal").unwrap(), normal.db.scan_all("core.v1.journal").unwrap(), "journals");
+    assert_eq!(journals(&tiny), journals(&normal), "journals");
     for t in [ord::AT, ord::LOC, "tok.v1.bal", "names.v1.win"] {
         assert_eq!(tiny.db.scan_all(t).unwrap(), normal.db.scan_all(t).unwrap(), "{t}");
     }

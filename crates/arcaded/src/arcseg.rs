@@ -1011,7 +1011,9 @@ fn seal_work(node: &Node, net: &Net, p: &ChainParams, family: u8) -> Option<(u64
     let open = crate::arcseal::opens(node, net).into_iter().find(|o| o.chain == p.key && o.family == family && o.first == closed);
     let next = open.and_then(|o| o.through).map(|t| t + 1).unwrap_or(closed);
     let tip = tip_of(node, p) as u64;
-    let mut settled = tip.checked_sub(SETTLED as u64)?;
+    // Sealed only below the undo window: closing a segment prunes its plain copies (blocks, journals), and a reorg
+    // as deep as the arcade undoes (UNDO_DEPTH, 1,000) would need them back. Measuring stays at SETTLED.
+    let mut settled = tip.checked_sub(SETTLED.max(arcade_chaindb::db::UNDO_DEPTH) as u64)?;
     // An index family no further than its index has journaled; blocks and the coins they spend (made from the blocks)
     // as far as the chain is settled.
     if !matches!(family, segment::FAMILY_BLOCKS | segment::FAMILY_COINS | segment::FAMILY_BLOBS | segment::FAMILY_BLOBS_TEMP) {
@@ -1117,6 +1119,8 @@ fn prune_closed(node: &Node, p: &'static ChainParams, family: u8, first: u64, la
 fn prune_sealed(node: &Node, p: &'static ChainParams, first: u64, last: u64) -> u64 {
     let c = p.chain_no;
     let mut freed = 0;
+    // Never a block a reorg may still undo (seal_work stays below the window too; this holds for every caller).
+    let last = last.min((tip_of(node, p) as u64).saturating_sub(arcade_chaindb::db::UNDO_DEPTH as u64));
     let bs: Vec<u32> = (first..=last).filter_map(|h| Some(node.chain.header(c, &node.chain.hash_at(c, h as u32).ok()??).ok()??.b)).filter(|b| *b != 0).collect();
     freed += prune_gently(node, p, &bs).0;
     freed
@@ -1302,6 +1306,12 @@ mod tests {
 
     fn entry(first: u64, poster: u8) -> Item {
         Item::CatalogEntry(CatalogEntry { chain: "peptest".into(), family: 0, first, last: first + RANGE - 1, bytes: 9, manifest: [0; 32], root: [poster; 32], poster: [poster; 32], sig: [0; 64] })
+    }
+
+    /// A journal file holds one segment range: a sealed segment covers whole files (prune_closed).
+    #[test]
+    fn journal_files_are_cut_as_segments_are() {
+        assert_eq!(arcade_chaindb::jfiles::RANGE as u64, params::RANGE);
     }
 
     #[test]

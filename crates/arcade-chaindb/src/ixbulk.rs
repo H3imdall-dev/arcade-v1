@@ -1229,6 +1229,34 @@ impl ChainDb {
         let over_max = ((budget_mb << 19).min(flush_mb << 20)) as usize;
         let mut stream = Stream::open(&dir)?;
         let journals = ix.journals();
+        // Journal files (crate::jfiles): what they hold from this height on was written by a
+        // build that stopped before its save, and goes; the build writes those heights again.
+        let jdir = self.journal_dir(c);
+        for (family, _) in &journals {
+            let n = crate::jfiles::truncate_from(&jdir, *family, from)?;
+            if n > 0 {
+                eprintln!("{} index init · {name}: dropped {n} journal records (family {family}) written after the last save", params.name);
+            }
+        }
+        // The journal records go to those files instead of `core.v1.journal`: taken out of the
+        // overlay after each stretch of blocks, on disk (synced) at each save before its MDBX
+        // write, so the index's height never covers a record that is not on disk.
+        let jfiles_on = crate::jfiles::on();
+        let jwriter = std::cell::RefCell::new(crate::jfiles::Writer::new(&jdir));
+        let drain_journals = |over: &Overlay| -> Result<()> {
+            if !jfiles_on {
+                return Ok(());
+            }
+            let mut jw = jwriter.borrow_mut();
+            for (k, v) in over.take_table(JOURNAL) {
+                let v = v.ok_or_else(|| err("a journal record deleted in a bulk build"))?;
+                if k.len() != 7 || k[..2] != c.to_be_bytes() {
+                    return Err(err("a journal row of another shape"));
+                }
+                jw.add(k[2], be_u32(&k, 3), &v)?;
+            }
+            Ok(())
+        };
         // Rows go to memory first and to the store in key order, many blocks at a time. What the
         // store already holds of the index's tables is tracked by a filter of its keys (nothing,
         // in a build from the index's first block), so a row that is not there is not looked for
@@ -1303,6 +1331,8 @@ impl ChainDb {
                 return Ok(());
             }
             let t = Instant::now();
+            drain_journals(over)?;
+            jwriter.borrow_mut().sync()?;
             note(format!("index init · {name}: writing blocks {}..={} to the tables in key order (about {} MB of rows)", *stored, next - 1, over.bytes() >> 20));
             let was = *stored;
             let tc = Instant::now();
@@ -1454,6 +1484,7 @@ impl ChainDb {
             })?;
             h += n;
             batches += 1;
+            drain_journals(&over)?;
             self.ixbulk.store_misses.fetch_add(over.take_misses(), Ordering::Relaxed);
             let (g, sc) = over.take_reads();
             gets += g;

@@ -19,6 +19,7 @@ pub mod ixbulk;
 pub mod ixinit;
 pub mod ixset;
 pub mod pace;
+pub mod jfiles;
 pub mod journal;
 pub mod rules;
 pub mod proven;
