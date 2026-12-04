@@ -563,18 +563,44 @@
     box.replaceChildren(head, why, tbl, pace);
   }
 
+  // "3 h 20 min", "12 min", "under a minute".
+  const timeLeft = (secs) => {
+    const m = Math.round(secs / 60);
+    if (m < 1) return "under a minute";
+    if (m < 60) return `${m} min`;
+    const h = Math.floor(m / 60);
+    return h < 48 ? `${h} h ${m % 60} min` : `${Math.round(h / 24)} days`;
+  };
+
+  // One bar's line: its state first (done / waiting for what / how far), then the count in the
+  // step's own units, the speed, the time left when the arcade trusts its pace, and the detail.
+  function stageText(s, state, p) {
+    const n = (x) => (x ?? 0).toLocaleString();
+    if (state === "done") return `done · ${s.detail}`;
+    if (state === "waiting") return `${s.waiting_for ? `waiting for ${s.waiting_for}` : "waiting"}${s.detail && !/^waiting/.test(s.detail) ? ` · ${s.detail}` : ""}`;
+    const parts = [`${p.toFixed(1)}%`];
+    const unit = s.unit || "blocks";
+    if (s.step) parts.push(`step ${s.step.n} of ${s.step.steps}: ${s.step.name}`, s.step.of ? `${n(s.step.at)} of ${n(s.step.of)} ${s.step.unit}` : `${n(s.step.at)} ${s.step.unit}`);
+    else if (s.total != null) parts.push(`${n(s.done)} of ${n(s.total)} blocks, from block ${n(s.from)}`);
+    else if (s.at) parts.push(`${n(s.at)} of ${n(s.of)} ${unit}`);
+    if (s.rate != null && s.rate > 0) parts.push(`${s.rate >= 10 ? Math.round(s.rate).toLocaleString() : s.rate.toFixed(1)} ${unit}/s`);
+    if (s.eta_secs != null) parts.push(`about ${timeLeft(s.eta_secs)} left`);
+    if (s.detail) parts.push(s.detail);
+    return parts.join(" · ");
+  }
+
   function showProgress(st) {
     $("c-progress").hidden = false;
-    $("c-title").textContent = st.arcade ? `${st.name} · ${st.state}` : `${st.name} · ${st.mode} · ${st.state}`;
-    $("c-stages").replaceChildren(...st.stages.map((s) => {
+    $("c-title").textContent = (st.arcade ? `${st.name} · ${st.state}` : `${st.name} · ${st.mode} · ${st.state}`) + (st.eta_secs != null && st.overall < 100 ? ` · about ${timeLeft(st.eta_secs)} left` : "");
+    // (Rows marked quiet repeat another row: the plain Headers/Blocks/Coins during an init install.)
+    $("c-stages").replaceChildren(...st.stages.filter((s) => !s.quiet).map((s) => {
       const li = document.createElement("li");
       const p = s.pct || 0;
-      li.className = (p >= 100 ? "done" : p > 0 ? "run" : "wait") + (s.current ? " now" : "") + (s.info ? " info" : "");
+      const state = s.state || (p >= 100 ? "done" : p > 0 ? "running" : "waiting");
+      li.className = (state === "done" ? "done" : state === "running" ? "run" : "wait") + (s.current ? " now" : "") + (s.info ? " info" : "");
       li.innerHTML = `<div class="sh"><span class="sn"></span><span class="sd"></span></div><div class="bar"><i></i></div>`;
       li.querySelector(".sn").textContent = s.name;
-      const per = s.unit === "rows" ? "rows/s" : "blocks/s";
-      const rate = s.at == null && s.rate == null ? "" : s.rate == null ? "measuring…" : `${s.rate >= 10 ? Math.round(s.rate).toLocaleString() : s.rate.toFixed(1)} ${per}`;
-      li.querySelector(".sd").textContent = s.info ? s.detail : p >= 100 ? `done · ${rate} · ${s.detail}` : `${p.toFixed(1)}% · ${rate}${s.at ? ` · ${s.at.toLocaleString()} of ${(s.of ?? 0).toLocaleString()}` : ""} · ${s.detail}`;
+      li.querySelector(".sd").textContent = s.info ? s.detail : stageText(s, state, p);
       if (s.current) li.querySelector(".sn").textContent = `${s.name} (now)`;
       li.querySelector(".bar > i").style.width = p + "%";
       // Remove-index buttons on index stages.

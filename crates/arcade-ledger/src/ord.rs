@@ -1165,6 +1165,13 @@ impl Bulk for OrdIndexer {
     fn live_table(&self) -> &'static str {
         LOC
     }
+    /// A spend that carries an inscription moves it: its place (`AT`) is rewritten.
+    fn warm_keys(&self, c: u16, live_key: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        match live_key.len().checked_sub(36) {
+            Some(n) => vec![(AT, k(c, &live_key[n..]))],
+            None => Vec::new(),
+        }
+    }
     /// scriptSig ord reads a transaction's id, the coins it spends, its outputs and input 0's script (`connect_tx`),
     /// and a transaction that is no candidate has no envelope piece there (`start`, `more` and `genesis_ctype` say no
     /// to an empty script as they do to its real one). Bitcoin-kind ord reads whole blocks with their prevouts.

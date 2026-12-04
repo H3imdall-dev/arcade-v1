@@ -275,6 +275,12 @@ fn an_init_install_ends_as_a_normal_sync() {
     db.set_init_phase(c, Phase::Build).unwrap();
     let built = build(&db, p, &d.path().join("tmp"), 5);
     assert_eq!(built.height, 35);
+    // Marked main as they were stored, so the build's join wrote no header row; the 5 above it
+    // (the normal sync's) unmarked when the build ended.
+    assert!(built.timing.iter().any(|l| l.starts_with("build main: 35 heights joined") && l.contains("(0 header rows marked here")), "{:?}", built.timing);
+    for (h, b) in blocks.iter().enumerate().skip(1) {
+        assert_eq!(db.header(c, &b.hash()).unwrap().unwrap().status == STATUS_MAIN, h <= 35, "block {h}");
+    }
     assert_eq!(db.init_phase(c).unwrap(), Some(Phase::Done));
     assert!(!db.init_active(c));
     assert_eq!(db.tip(c).unwrap().unwrap().height, 35);
@@ -969,6 +975,54 @@ fn the_one_pass_builds_what_the_steps_one_by_one_build() {
     }
 }
 
+/// With the address build's extract asked for (the node's `set_ix_one_pass`), the one pass
+/// writes no tx index runs of its own: the tx index comes from the extract's txid runs. Every
+/// table is the build's without the extract (a txid made twice included: both of its rows), and
+/// the address build goes on from the extract without reading a block.
+#[test]
+fn the_tx_index_from_the_address_extract_is_the_builds_own() {
+    let g = mine(Hash256::ZERO, &[coinbase(0, None, false)], 0);
+    let p = ruled(&g, |_, _| 50 * 100_000_000);
+    let mut twice = vec![g.clone()];
+    for h in 1..=8u32 {
+        let mut all = vec![if h == 2 || h == 4 { coinbase(7, None, false) } else { coinbase(h + 100, None, false) }];
+        if h == 6 {
+            all.push(spend_to(coinbase(7, None, false).txid, 0, 40));
+        }
+        let prev = twice.last().unwrap().hash();
+        twice.push(mine(prev, &all, h));
+    }
+    let plain = chain(40);
+    let p2 = ruled(&plain[0], |_, _| 1_000_000);
+    for (blocks, p, tail) in [(&twice, p, 0u32), (&plain, p2, 5)] {
+        let c = p.chain_no;
+        let d = tempfile::tempdir().unwrap();
+        let mut got = Vec::new();
+        for extract in [false, true] {
+            let dir = d.path().join(format!("{extract}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = open(&dir);
+            let ixtmp = dir.join("ixtmp");
+            if extract {
+                db.set_ix_one_pass(c, Some(ixtmp.clone()));
+            }
+            stored_all(&db, p, blocks);
+            let built = build(&db, p, &dir.join("tmp"), tail);
+            assert_eq!(built.height, blocks.len() as u32 - 1 - tail);
+            got.push((built.txs, [OUTPUTS, TXS, HEIGHT, HEADERS].map(|t| table(&db, t))));
+            if extract {
+                let mut read = false;
+                assert!(db.build_addresses(p, &ixtmp, &AtomicBool::new(false), &mut |s| read |= s.contains("reading the stored blocks")).unwrap());
+                assert!(!read, "the address build went on from the extract");
+            }
+        }
+        assert!(got[0] == got[1], "the tx index from the extract differs");
+        if tail == 0 {
+            assert!(got[1].1[1].windows(2).any(|w| w[0].0 == w[1].0), "a txid made twice has two rows");
+        }
+    }
+}
+
 /// Stopped in the one pass: nothing is written, the rules checked so far are kept, and the next
 /// build checks the rest and ends as a normal sync.
 #[test]
@@ -1070,6 +1124,86 @@ fn the_join_builds_what_the_older_way_builds() {
         assert!(got[0] == got[1], "budget {budget}: the join differs ({:?} vs {:?})", (got[0].0, got[0].1, got[0].2, &got[0].3), (got[1].0, got[1].1, got[1].2, &got[1].3));
         assert_eq!(got[1].2, 55, "every block checked once");
         assert_eq!(got[1].3.as_ref().map(|x| (x.0, x.2, x.3)), Some((1, 55, 55)));
+    }
+}
+
+type Tables = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
+
+/// Every table of a chain store, byte for byte, but for three STATE notes of how the build
+/// went: its timing lines, where its rules check had got to (kept while the build runs) and
+/// whether the coins were derived on disk.
+fn every_table(db: &ChainDb, c: u16) -> Tables {
+    let all = [HEADERS, HDR, HEIGHT, BLOCK_META, BLOCK_TX, TXS, OUTPUTS, SPENDS, BY_SCRIPT, SCRIPT_HIST, UNDO, STATE, MEMPOOL, MEMPOOL_SPENDS, ADDR_LOG, TXS_RUNS, JOURNAL, STAKE];
+    let (timing, rules_to, verified) = (k_state(c, INIT_TIMING), k_state(c, INIT_RULES_TO), k_state(c, "coins_verified"));
+    let how = |(k, v): (Vec<u8>, Vec<u8>)| {
+        if k == timing || k == rules_to {
+            return None;
+        }
+        let v = if k == verified { String::from_utf8(v).unwrap().replace("\"on_disk\":true", "\"on_disk\":false").into_bytes() } else { v };
+        Some((k, v))
+    };
+    all.iter().map(|t| (*t, table(db, t).into_iter().filter_map(|r| if *t == STATE { how(r) } else { Some(r) }).collect())).collect()
+}
+
+/// The coin set kept in memory to the end (crate::coinset) and the same chain over a small
+/// budget part way, carried on by the sorted join: every table byte for byte the same, with a
+/// txid made twice (its older copy kept) and blocks stored out of height order.
+#[test]
+fn the_coin_set_in_memory_and_spilled_part_way_write_the_same_tables() {
+    let g = mine(Hash256::ZERO, &[coinbase(0, None, false)], 0);
+    let cb7 = coinbase(7, None, false).txid;
+    let mut twice = vec![g.clone()];
+    let mut prev_spend: Option<Hash256> = None;
+    for h in 1..=30u32 {
+        let mut all = vec![if h == 2 || h == 4 { coinbase(7, None, false) } else { coinbase(h + 100, None, false) }];
+        if h == 6 {
+            all.push(spend_to(cb7, 0, 40));
+        }
+        if h > 6 {
+            // A chain of spends, each of the one before, and of an older coinbase.
+            let t = spend_to(prev_spend.unwrap_or(coinbase(h + 99, None, false).txid), 0, 40 - u64::from(h - 6));
+            prev_spend = Some(t.txid);
+            all.push(t);
+        }
+        let prev = twice.last().unwrap().hash();
+        twice.push(mine(prev, &all, h));
+    }
+    let base = chain(60);
+    let cases = [("coin-set chain", ruled(&base[0], |_, _| 1_000_000), base), ("a txid made twice", ruled(&g, |_, _| 50 * 100_000_000), twice)];
+    for (what, p, blocks) in cases {
+        let c = p.chain_no;
+        let to = blocks.len() as u32 - 1;
+        let run = |budget: usize| {
+            let d = tempfile::tempdir().unwrap();
+            let db = open(d.path());
+            stored_all(&db, p, &blocks);
+            let mut at: Option<u32> = None;
+            let built = db
+                .init_build(p, 0, 2, budget, &d.path().join("tmp"), &AtomicBool::new(false), &mut |s: String| {
+                    if let Some(x) = s.split("passed its memory budget at block ").nth(1) {
+                        at = x.split(';').next().and_then(|h| h.parse().ok());
+                    }
+                })
+                .unwrap();
+            assert_eq!((built.height, built.refetch, built.rules_checked), (to, 0, u64::from(to)), "{what}, budget {budget}");
+            (at, built.on_disk, built.coins, every_table(&db, c))
+        };
+        let (none, on_disk, coins, want) = run(usize::MAX);
+        assert_eq!((none, on_disk), (None, false), "{what}: in memory to the end");
+        assert!(want.iter().find(|(t, _)| *t == OUTPUTS).is_some_and(|(_, v)| v.len() as u64 == coins && coins > 0));
+        let mut part_way = 0;
+        for budget in [0, 600, 1200, 2400, 4800] {
+            let (at, on_disk, n, got) = run(budget);
+            assert!(on_disk == at.is_some() && n == coins, "{what}, budget {budget}: {at:?} {on_disk} {n}");
+            if at.is_some_and(|h| h > 1 && h < to) {
+                part_way += 1;
+            }
+            for ((t, a), (_, b)) in want.iter().zip(&got) {
+                let only = |x: &Vec<(Vec<u8>, Vec<u8>)>, y: &Vec<(Vec<u8>, Vec<u8>)>| x.iter().filter(|r| !y.contains(r)).map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), String::from_utf8_lossy(v).into_owned())).take(4).collect::<Vec<_>>();
+                assert!(a == b, "{what}, budget {budget} (spilled at {at:?}): table {t} differs: {:?} vs {:?}", only(a, b), only(b, a));
+            }
+        }
+        assert!(part_way >= 2, "{what}: spilled part way {part_way} times");
     }
 }
 
@@ -1223,4 +1357,76 @@ fn a_txid_made_twice_is_joined_as_documented() {
         assert_eq!(answer(&blocks, p, budget, true), in_memory, "budget {budget}");
         assert_ne!(answer(&blocks, p, budget, false), in_memory, "the older way refuses it");
     }
+}
+
+/// Step 1 (join_main) writes each table in its own key order: afterwards every block of the
+/// path is marked main under its height, with the height row naming it and its body; a block
+/// not stored refuses the join before anything is written. An init install's blocks come marked
+/// as they were stored, so the join writes none of their header rows again; blocks stored the
+/// normal way are marked by the join.
+#[test]
+fn joining_the_main_chain_marks_every_block_and_names_it_by_height() {
+    let blocks = chain(40);
+    let p = params(&blocks[0], |_| {});
+    let c = p.chain_no;
+    let path: Vec<Hash256> = blocks[1..].iter().map(|b| b.hash()).collect();
+    let marks = |db: &ChainDb| -> Vec<(u8, u32)> { path.iter().map(|h| db.header(c, h).unwrap().unwrap()).map(|r| (r.status, r.height)).collect() };
+    let joined = |db: &ChainDb| {
+        for (i, h) in path.iter().enumerate() {
+            let rec = db.header(c, h).unwrap().unwrap();
+            assert_eq!((rec.status, rec.height), (STATUS_MAIN, i as u32 + 1));
+            assert_ne!(rec.b, 0);
+            let row = db.store(c).read(|r| Ok(r.get(HEIGHT, &k_height(c, i as u32 + 1))?.map(|v| v.to_vec()))).unwrap().unwrap();
+            assert_eq!((&row[..32], u32::from_be_bytes(row[32..36].try_into().unwrap())), (&h.0[..], rec.b));
+        }
+    };
+    let d = tmpdir();
+    let db = open(d.path());
+    stored_all(&db, p, &blocks);
+    assert!(marks(&db).iter().all(|m| m.0 == STATUS_MAIN), "marked as stored");
+    assert_eq!(db.join_main(p, &path, 0).unwrap(), 0, "no header row written again");
+    joined(&db);
+    // Stored the normal way (not an init install's): the join marks each.
+    let d3 = tmpdir();
+    let db3 = open(d3.path());
+    let mut all = Src::new(&blocks);
+    begin(&db3, p, &mut all);
+    round(&db3, p, &mut [("a", &mut all)]);
+    db3.write_stored(p, &blocks[1..]).unwrap();
+    assert!(marks(&db3).iter().all(|m| m.0 == STATUS_HEADER));
+    assert_eq!(db3.join_main(p, &path, 0).unwrap(), path.len() as u64);
+    joined(&db3);
+    // A header whose block is not stored: nothing is written.
+    let d2 = tmpdir();
+    let db2 = open(d2.path());
+    stored_all(&db2, p, &blocks[..30]);
+    let mut all = Src::new(&blocks);
+    round(&db2, p, &mut [("a", &mut all)]);
+    let before = (table(&db2, HEADERS), table(&db2, HEIGHT));
+    let e = db2.join_main(p, &path, 0).unwrap_err().to_string();
+    assert!(e.contains("is not stored"), "{e}");
+    assert!((table(&db2, HEADERS), table(&db2, HEIGHT)) == before, "nothing written");
+    for (i, h) in path.iter().enumerate() {
+        assert_eq!(db2.header(c, h).unwrap().unwrap().status == STATUS_MAIN, i < 29, "block {}: marked only if stored", i + 1);
+        assert!(db2.store(c).read(|r| Ok(r.get(HEIGHT, &k_height(c, i as u32 + 1))?.is_none())).unwrap(), "height {}", i + 1);
+    }
+}
+
+/// The headers' time is split into asking, checking and writing (for the timing list), and
+/// taking it starts the sums again.
+#[test]
+fn the_time_of_fetching_headers_is_split_and_taken() {
+    let blocks = chain(20);
+    let p = params(&blocks[0], |x| x.chain_no = 61_077);
+    let d = tmpdir();
+    let db = open(d.path());
+    let mut a = Src::new(&blocks);
+    begin(&db, p, &mut a);
+    crate::sync::header_times_take(p.chain_no);
+    round(&db, p, &mut [("a", &mut a)]);
+    let t = crate::sync::header_times_take(p.chain_no);
+    assert_eq!(t.headers, 20);
+    assert!(t.batches >= 1 && t.check > std::time::Duration::ZERO && t.write > std::time::Duration::ZERO, "{t:?}");
+    assert!(t.text().starts_with("asking the sources "), "{}", t.text());
+    assert_eq!(crate::sync::header_times_take(p.chain_no), crate::sync::HeaderTimes::default());
 }

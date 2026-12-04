@@ -164,6 +164,23 @@ pub fn pick_join(node: &Node, p: &ChainParams) -> (bool, &'static str) {
     }
 }
 
+/// Before an init build: whether its one pass over the blocks also writes the address build's
+/// extract (arcade_chaindb::ixinit::OnePass), and the ord stream with it. Only when the address
+/// build will take the join as `pick_join` will decide it then: ARCADE_ADDR_JOIN when set; the
+/// ord build sharing the read; else a slow (or not yet measured) drive.
+pub fn prepare_one_pass(node: &Node, p: &ChainParams) {
+    let c = p.chain_no;
+    let join = match std::env::var("ARCADE_ADDR_JOIN") {
+        Ok(v) => v != "0",
+        Err(_) if applies(node, p) => {
+            node.chain.set_index_init_dir(c, Some(scratch(node, c)));
+            true
+        }
+        Err(_) => crate::diskprobe::cached(&node.chain.own_dir(c)).as_ref().and_then(crate::initauto::slow) != Some(false),
+    };
+    node.chain.set_ix_one_pass(c, join.then(|| node.home.join("tmp")));
+}
+
 /// `chains.index_init`: build an index of a chain in bulk now, however near the tip it is.
 pub fn by_hand(node: &Node, p: &'static ChainParams, index: &str) -> Result<Value, String> {
     let c = p.chain_no;
@@ -220,10 +237,13 @@ fn row_in(name: &str, state: u8, at: u64, of: u64, running: &str, waiting: &str,
         _ => waiting.to_string(),
     };
     // A total of a block or two, not done: no at/of at all ("within two of the total" reads as done).
-    if state != 2 && of <= 2 {
-        return json!({"name": name, "detail": detail, "pct": pct, "overall_pct": pct, "at": null, "of": null, "unit": unit});
+    let state = ["waiting", "running", "done"][state.min(2) as usize];
+    // What a waiting phase waits for, where its name tells (the ord pass: the extract).
+    let waiting_for = if state == "waiting" && name == "Index init · ord" { json!("Index init · extract") } else { Value::Null };
+    if state != "done" && of <= 2 {
+        return json!({"name": name, "detail": detail, "pct": pct, "overall_pct": pct, "at": null, "of": null, "unit": unit, "state": state, "waiting_for": waiting_for});
     }
-    json!({"name": name, "detail": detail, "pct": pct, "overall_pct": pct, "at": at, "of": of, "unit": unit})
+    json!({"name": name, "detail": detail, "pct": pct, "overall_pct": pct, "at": at, "of": of, "unit": unit, "state": state, "waiting_for": waiting_for})
 }
 
 /// The status rows of index files being written during a build (arcade_chaindb::ixdirect): one

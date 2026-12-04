@@ -332,6 +332,66 @@ impl crate::Indexer for JournaledCount {
     }
 }
 
+/// A CountTx under another name and table, for walks of several indexes.
+struct NamedCount(&'static str, &'static str);
+impl crate::Indexer for NamedCount {
+    fn name(&self) -> &'static str { self.0 }
+    fn tables(&self) -> Vec<arcade_store::TableDef> { vec![arcade_store::TableDef::plain(self.1)] }
+    fn start_height(&self, _p: &ChainParams) -> u32 { 1 }
+    fn connect(&self, ctx: &crate::BlockCtx) -> arcade_store::Result<()> {
+        let spent: u64 = ctx.prevouts.iter().flatten().map(|p| p.value).sum();
+        let mut v = (ctx.block.txs.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(&spent.to_be_bytes());
+        ctx.l.put(self.1, &ctx.height.to_be_bytes(), &v)
+    }
+    fn journals(&self) -> Vec<(u8, Vec<&'static str>)> {
+        vec![(if self.0 == "one" { 7 } else { 8 }, vec![self.1])]
+    }
+}
+
+/// Indexes walked together (ChainDb::backfill_group) end where each walked alone ends: the same rows, journals and
+/// heights, with one of them already further on (it joins when the walk reaches it), and a reorg undoes both.
+#[test]
+fn indexes_walked_together_match_each_walked_alone() {
+    let a = fixture();
+    let c = a.p.chain_no;
+    let blocks = busy_chain(&a.g, 40);
+    a.db.connect_blocks(a.p, &blocks).unwrap();
+    a.db.add_indexer(c, std::sync::Arc::new(NamedCount("one", "addon.v1.one"))).unwrap();
+    a.db.add_indexer(c, std::sync::Arc::new(NamedCount("two", "addon.v1.two"))).unwrap();
+    while a.db.backfill_for(a.p, "one", 7, std::time::Duration::from_secs(60)).unwrap() > 0 {}
+    while a.db.backfill_for(a.p, "two", 7, std::time::Duration::from_secs(60)).unwrap() > 0 {}
+
+    let dir = tempfile::tempdir().unwrap();
+    let bdb = ChainDb::open(dir.path().join("c.mdbx")).unwrap();
+    let mut all = vec![a.g.clone()];
+    all.extend(blocks.iter().cloned());
+    bdb.connect_blocks(a.p, &all).unwrap();
+    bdb.add_indexer(c, std::sync::Arc::new(NamedCount("one", "addon.v1.one"))).unwrap();
+    bdb.add_indexer(c, std::sync::Arc::new(NamedCount("two", "addon.v1.two"))).unwrap();
+    // "two" is ahead: the group walks "one" alone up to it, then both.
+    bdb.backfill_for(a.p, "two", 15, std::time::Duration::from_secs(60)).unwrap();
+    let mut calls = 0;
+    while bdb.backfill_group(a.p, &["one", "two"], 7, std::time::Duration::from_secs(60)).unwrap() > 0 {
+        calls += 1;
+    }
+    assert!(calls >= 6, "{calls} walks of at most 7 blocks for 40");
+    for t in ["addon.v1.one", "addon.v1.two"] {
+        assert_eq!(bdb.scan_all(t).unwrap(), a.db.scan_all(t).unwrap(), "{t}");
+    }
+    for (name, fam) in [("one", 7u8), ("two", 8)] {
+        assert_eq!(bdb.indexed_to(c, name).unwrap(), a.db.indexed_to(c, name).unwrap(), "{name}");
+        for h in 1..=40 {
+            assert_eq!(bdb.journal(c, fam, h).unwrap(), a.db.journal(c, fam, h).unwrap(), "{name} block {h}");
+        }
+    }
+    // A reorg takes the tip block's rows of both back.
+    bdb.disconnect_tip(c).unwrap();
+    assert_eq!(bdb.indexed_to(c, "one").unwrap(), Some(39));
+    assert_eq!(bdb.indexed_to(c, "two").unwrap(), Some(39));
+    assert_eq!(bdb.scan_all("addon.v1.two").unwrap().len(), 39);
+}
+
 /// Settled journal rows move from the table to the journal files (crate::jfiles) a few at a
 /// time, and every height answers the same bytes before, between and after; a sealed range's
 /// files go with its rows.
@@ -761,6 +821,254 @@ fn join_chain(g: &Block) -> Vec<Block> {
     blocks
 }
 
+/// Blocks on `prev` from height `h0`: a coinbase paying three outputs and three txs, each
+/// spending two coins of `pool` (the oldest first when `old`); the pool is kept up. `salt`
+/// makes branches differ.
+fn spend_blocks(prev: Hash256, h0: u32, n: u32, pool: &mut Vec<(Hash256, u32, u64)>, salt: u32, old: bool) -> Vec<Block> {
+    let mut seed = salt.wrapping_mul(2_654_435_761).wrapping_add(h0);
+    let mut rnd = || {
+        seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+        seed >> 8
+    };
+    let mut prev = prev;
+    let mut out = Vec::new();
+    for h in h0..h0 + n {
+        let cb = tx(&[], &[(3000, p2pkh((h % 5) as u8)), (2000, p2pkh(((h + salt) % 7) as u8)), (1000, p2pkh(3))], h + salt * 100_000);
+        let mut fresh: Vec<(Hash256, u32, u64)> = vec![(cb.txid, 0, 3000), (cb.txid, 1, 2000), (cb.txid, 2, 1000)];
+        let mut txs = vec![cb];
+        for _ in 0..3 {
+            if pool.len() < 2 {
+                break;
+            }
+            let a = pool.remove(if old { 0 } else { rnd() as usize % pool.len() });
+            let b = pool.remove(rnd() as usize % pool.len());
+            let (t1, t2) = ((rnd() % 6) as u8, (rnd() % 6) as u8);
+            let half = (a.2 + b.2) / 2;
+            let s = tx(&[(a.0, a.1), (b.0, b.1)], &[(half, p2pkh(t1)), (a.2 + b.2 - half - 1, p2pkh(t2))], 0);
+            fresh.push((s.txid, 0, half));
+            fresh.push((s.txid, 1, a.2 + b.2 - half - 1));
+            txs.push(s);
+        }
+        pool.extend(fresh);
+        let blk = block(prev, txs, 10 + h);
+        prev = blk.hash();
+        out.push(blk);
+    }
+    out
+}
+
+/// The chain for the step-4 shortcut tests (crate::coinwatch; as-of points 3 below the
+/// target in tests): stored to 30, 4 more live before the build, 3 more during it, a branch
+/// from 32 (a reorg above the as-of point) and one from below it (`cross_from`).
+struct CoinFastChain {
+    base: Vec<Block>,
+    pre: Vec<Block>,
+    during: Vec<Block>,
+    above: Vec<Block>,
+    cross: Vec<Block>,
+    cross_from: u32,
+}
+
+fn coin_fast_chain(g: &Block, log: bool) -> CoinFastChain {
+    let mut pool = Vec::new();
+    let mut base = spend_blocks(g.hash(), 1, 26, &mut pool, 0, false);
+    let pool26 = pool.clone();
+    base.extend(spend_blocks(base.last().unwrap().hash(), 27, 4, &mut pool, 0, false));
+    let pool30 = pool.clone();
+    let mut pre = spend_blocks(base.last().unwrap().hash(), 31, 2, &mut pool, 1, true);
+    let pool32 = pool.clone();
+    pre.extend(spend_blocks(pre.last().unwrap().hash(), 33, 2, &mut pool, 1, true));
+    let during = spend_blocks(pre.last().unwrap().hash(), 35, 3, &mut pool, 2, true);
+    let above = spend_blocks(pre[1].hash(), 33, 4, &mut pool32.clone(), 3, true);
+    // The as-of point: built from the blocks (target 30) at 27; from the log (target 34) at 31.
+    let (cross_from, cross) = if log {
+        (30, spend_blocks(base[29].hash(), 31, 6, &mut pool30.clone(), 4, true))
+    } else {
+        (26, spend_blocks(base[25].hash(), 27, 10, &mut pool26.clone(), 4, true))
+    };
+    CoinFastChain { base, pre, during, above, cross, cross_from }
+}
+
+/// One address build for the step-4 tests: `producer` J (the join), L (lookups) or G (the log
+/// and the coin scan); `event` at the first write of step 4: blocks spending old coins
+/// (`spends`), a stop then those blocks then the build again (`stop`), a reorg above the as-of
+/// point (`above`) or below it (`cross`). Returns the address tables and the build's notes.
+fn coin_fast_run(producer: char, event: &str, fast: bool, no_undo: bool) -> (Vec<Vec<(Vec<u8>, Vec<u8>)>>, Vec<String>) {
+    let f = fixture();
+    let c = f.p.chain_no;
+    let ch = coin_fast_chain(&f.g, producer == 'G');
+    if producer == 'G' {
+        f.db.connect_blocks_with(f.p, &ch.base, true, true).unwrap();
+    } else {
+        f.db.set_addresses_off(c).unwrap();
+        f.db.connect_blocks(f.p, &ch.base).unwrap();
+        f.db.set_addresses_on(c).unwrap();
+        f.db.set_addr_join(producer == 'J');
+    }
+    f.db.connect_blocks(f.p, &ch.pre).unwrap();
+    if no_undo {
+        // Every block's spends then come from reading it and the tx index.
+        f.db.wstore(c).unwrap().write(|w| {
+            for h in 1..=34u32 {
+                let b = arcade_store::key::be_u32(&w.get(HEIGHT, &k_height(c, h))?.unwrap(), 32);
+                w.del(UNDO, &k_block(c, b))?;
+            }
+            Ok(())
+        }).unwrap();
+    }
+    f.db.set_addr_coin_fast(Some(fast));
+    let ev = |db: &ChainDb| match event {
+        "spends" | "stop" => {
+            db.connect_blocks(f.p, &ch.during).unwrap();
+        }
+        "above" => {
+            db.disconnect_tip(c).unwrap();
+            db.disconnect_tip(c).unwrap();
+            db.connect_blocks(f.p, &ch.above).unwrap();
+        }
+        "cross" => {
+            while db.tip(c).unwrap().unwrap().height > ch.cross_from {
+                db.disconnect_tip(c).unwrap();
+            }
+            db.connect_blocks(f.p, &ch.cross).unwrap();
+        }
+        _ => unreachable!(),
+    };
+    let tmp = f._dir.path().join("tmp");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut notes = Vec::new();
+    let mut fired = false;
+    let r = f.db.build_addresses(f.p, &tmp, &stop, &mut |s| {
+        if !fired && s.contains("address coins ") && s.contains('%') {
+            fired = true;
+            if event == "stop" {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                ev(&f.db);
+            }
+        }
+        notes.push(s);
+    });
+    assert!(fired, "{producer} {event}: the event came in step 4");
+    if event == "stop" {
+        assert!(!r.unwrap(), "stopped");
+        ev(&f.db);
+        stop.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(f.db.build_addresses(f.p, &tmp, &stop, &mut |s| notes.push(s)).unwrap());
+    } else {
+        assert!(r.unwrap());
+    }
+    assert!(!f.db.addresses_pending(c).unwrap());
+    let mut t = address_tables(&f.db);
+    t.push(f.db.scan_all(TXS).unwrap());
+    (t, notes)
+}
+
+/// Step 4 looking up only the rows a spend above the as-of point may have made stale
+/// (crate::coinwatch) writes exactly the tables of a lookup per row, for each way address
+/// coins are made, with blocks spending old coins while it runs, a stop and restart, a reorg
+/// above the as-of point and one below it (every row looked up from then on), and with the
+/// spends found from the undo records or from the blocks; and the same as a live sync.
+#[test]
+fn address_coins_without_a_lookup_each_match() {
+    for producer in ['J', 'L', 'G'] {
+        for (event, no_undo) in [("spends", false), ("spends", true), ("stop", false), ("above", false), ("cross", false)] {
+            let what = format!("{producer} {event} no_undo {no_undo}");
+            let (on, notes_on) = coin_fast_run(producer, event, true, no_undo);
+            let (off, notes_off) = coin_fast_run(producer, event, false, no_undo);
+            assert_eq!(on, off, "{what}: the same tables");
+            assert!(on[1].len() > 40, "{what}: address coins over a write ({})", on[1].len());
+            let line = notes_on.iter().rev().find(|s| s.contains("address coins written")).unwrap_or_else(|| panic!("{what}: {notes_on:?}"));
+            let (looked, of) = {
+                let t = line.split("; ").nth(1).unwrap();
+                let mut w = t.split(' ');
+                (w.next().unwrap().parse::<u64>().unwrap(), w.nth(1).unwrap().parse::<u64>().unwrap())
+            };
+            assert!(notes_off.iter().any(|s| s.contains("address coins written") && s.contains("every row looked up")), "{what}");
+            eprintln!("{what}: {looked} of {of} looked up");
+            let found = notes_on.iter().find(|s| s.contains("by their undo records")).unwrap_or_else(|| panic!("{what}: {notes_on:?}"));
+            assert_eq!(found.contains(": 0 blocks by their undo records"), no_undo, "{what}: {found}");
+            if event != "cross" {
+                // (A small chain: the window above the as-of point is a third of it.)
+                assert!(looked < of, "{what}: rows not looked up: {line}");
+            }
+            // And the tables a live sync of the same chain writes. Not after a reorg during the
+            // build, with or without the shortcut: a coin spent by a block the reorg takes back
+            // gets no address-coin row when step 4 had already passed it (the spend found no row
+            // to delete, so its undo puts none back). Today's behaviour, kept (docs/ADDRBUILD.md).
+            if event == "spends" || event == "stop" {
+                let live = fixture();
+                let ch = coin_fast_chain(&live.g, producer == 'G');
+                for part in [&ch.base, &ch.pre, &ch.during] {
+                    live.db.connect_blocks(live.p, part).unwrap();
+                }
+                assert_eq!(on[..5], address_tables(&live.db)[..], "{what}: = live");
+            }
+        }
+    }
+}
+
+/// A build cut where step 4 begins, its record then made as an older build wrote it (no as-of
+/// lines), blocks spending old coins connected, the build run again: tables and notes.
+fn old_record_run(producer: char, fast: bool) -> (Vec<Vec<(Vec<u8>, Vec<u8>)>>, Vec<String>) {
+    let f = fixture();
+    let c = f.p.chain_no;
+    let ch = coin_fast_chain(&f.g, producer == 'G');
+    if producer == 'G' {
+        f.db.connect_blocks_with(f.p, &ch.base, true, true).unwrap();
+    } else {
+        f.db.set_addresses_off(c).unwrap();
+        f.db.connect_blocks(f.p, &ch.base).unwrap();
+        f.db.set_addresses_on(c).unwrap();
+        f.db.set_addr_join(producer == 'J');
+    }
+    f.db.connect_blocks(f.p, &ch.pre).unwrap();
+    f.db.set_addr_coin_fast(Some(fast));
+    let tmp = f._dir.path().join("tmp");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    assert!(!f.db.build_addresses(f.p, &tmp, &stop, &mut |s| {
+        if s.contains("spends written") {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }).unwrap());
+    let k = k_state(c, crate::addrbuild::RUNS_STATE);
+    let rec = f.db.store(c).read(|r| r.get(STATE, &k)).unwrap().unwrap();
+    let rec = String::from_utf8(rec).unwrap();
+    assert!(rec.contains("\nasof ") || producer != 'J', "a new record has as-of lines: {rec}");
+    let old: String = rec.lines().filter(|l| !l.starts_with("asof ") && !l.starts_with("coinsasof ")).map(|l| format!("{l}\n")).collect();
+    f.db.wstore(c).unwrap().write(|w| w.put(STATE, &k, old.as_bytes())).unwrap();
+    f.db.connect_blocks(f.p, &ch.during).unwrap();
+    stop.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut notes = Vec::new();
+    assert!(f.db.build_addresses(f.p, &tmp, &stop, &mut |s| notes.push(s)).unwrap());
+    let mut t = address_tables(&f.db);
+    t.push(f.db.scan_all(TXS).unwrap());
+    (t, notes)
+}
+
+/// A record written before the as-of points: the join's address coins get theirs from the
+/// record's target (the shortcut, the same tables); the coin scans' and the lookups' files don't
+/// (every row looked up).
+#[test]
+fn address_coins_of_an_older_record() {
+    for producer in ['J', 'L', 'G'] {
+        let (on, notes) = old_record_run(producer, true);
+        let (off, _) = old_record_run(producer, false);
+        assert_eq!(on, off, "{producer}: the same tables");
+        let line = notes.iter().rev().find(|s| s.contains("address coins written")).unwrap();
+        eprintln!("{producer} older record: {line}");
+        let derived = notes.iter().any(|s| s.contains("of the join from an older build"));
+        if producer == 'J' {
+            let t = line.split("; ").nth(1).unwrap();
+            let mut w = t.split(' ');
+            let (looked, of) = (w.next().unwrap().parse::<u64>().unwrap(), w.nth(1).unwrap().parse::<u64>().unwrap());
+            assert!(derived && looked < of, "{producer}: {line}");
+        } else {
+            assert!(!derived && line.contains("every row looked up"), "{producer}: {line}");
+        }
+    }
+}
+
 /// The address build from the stored blocks by sorted joins (crate::ixinit) writes exactly the
 /// tables the build that looks each input's coin up writes, and those of a live sync.
 #[test]
@@ -787,8 +1095,8 @@ fn address_join_build_matches_lookup_build() {
     }
 }
 
-/// Stopped in any part of the join, the build leaves nothing behind and the next start builds
-/// the same tables.
+/// Stopped in any part of the join, the build leaves nothing behind but what its last checkpoint
+/// recorded (with the checkpoints off, nothing), and the next start builds the same tables.
 #[test]
 fn address_join_stopped_then_run_again() {
     let live = fixture();
@@ -796,28 +1104,44 @@ fn address_join_stopped_then_run_again() {
     live.db.connect_blocks(live.p, &blocks).unwrap();
     let want = address_tables(&live.db);
     let c = live.p.chain_no;
-    for stop_in in ["reading the stored blocks", "finding each spent coin", "matching spends"] {
-        let f = fixture();
-        f.db.set_addresses_off(c).unwrap();
-        f.db.connect_blocks(f.p, &blocks).unwrap();
-        f.db.set_addresses_on(c).unwrap();
-        let tmp = f._dir.path().join("tmp");
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let mut seen = false;
-        let r = f.db.build_addresses(f.p, &tmp, &stop, &mut |s| {
-            if s.contains(stop_in) {
-                seen = true;
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for resume in [false, true] {
+        for stop_in in ["reading the stored blocks", "finding each spent coin", "matching spends"] {
+            let f = fixture();
+            f.db.set_ix_resume(Some(resume));
+            f.db.set_addresses_off(c).unwrap();
+            f.db.connect_blocks(f.p, &blocks).unwrap();
+            f.db.set_addresses_on(c).unwrap();
+            let tmp = f._dir.path().join("tmp");
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let mut seen = false;
+            let r = f.db.build_addresses(f.p, &tmp, &stop, &mut |s| {
+                if s.contains(stop_in) {
+                    seen = true;
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            assert!(seen, "{stop_in}: reached");
+            assert!(!r.unwrap(), "{stop_in}: stopped");
+            let mut left: Vec<std::path::PathBuf> = Vec::new();
+            for e in std::fs::read_dir(&tmp).map(|d| d.flatten().collect::<Vec<_>>()).unwrap_or_default() {
+                match std::fs::read_dir(e.path()) {
+                    Ok(d) => left.extend(d.flatten().map(|e| e.path())),
+                    Err(_) => left.push(e.path()),
+                }
             }
-        });
-        assert!(seen, "{stop_in}: reached");
-        assert!(!r.unwrap(), "{stop_in}: stopped");
-        let left: Vec<_> = std::fs::read_dir(&tmp).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-        assert!(left.is_empty(), "{stop_in}: nothing left behind: {left:?}");
-        assert!(f.db.addresses_pending(c).unwrap(), "{stop_in}: still to build");
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        assert!(f.db.build_addresses(f.p, &tmp, &stop, &mut |_| {}).unwrap());
-        assert_eq!(address_tables(&f.db), want, "{stop_in}: built again = live");
+            if resume {
+                let kept = f.db.addr_resume_files();
+                assert!(left.iter().all(|p| kept.contains(p)), "{stop_in}: only what the record lists is left: {left:?}");
+            } else {
+                assert!(left.is_empty(), "{stop_in}: nothing left behind: {left:?}");
+            }
+            assert!(f.db.addresses_pending(c).unwrap(), "{stop_in}: still to build");
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            assert!(f.db.build_addresses(f.p, &tmp, &stop, &mut |_| {}).unwrap());
+            assert_eq!(address_tables(&f.db), want, "{stop_in}: built again = live");
+            let left: Vec<_> = std::fs::read_dir(&tmp).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+            assert!(left.is_empty(), "{stop_in}: no scratch left after: {left:?}");
+        }
     }
 }
 
@@ -952,8 +1276,21 @@ fn tx_index_runs_many_flushes_then_built() {
             Ok(())
         })
         .unwrap();
-    // Reopened, the filters come back from the rows.
+    // Opened again, the filters are read back as saved: no run row is read, and they are the
+    // filters the rows give (ARCADE_TXS_FILTERS=0 reads every row, as before).
+    let sid = f.db.store(c).id();
+    let live = crate::txruns::filters(sid, c);
+    let rows = f.db.store(c).read(|r| r.scan_prefix(TXS_RUNS, b"")).unwrap().len() as u64;
+    assert!(rows > 0 && !live.is_empty());
+    assert_eq!(f.db.store(c).read(|r| crate::txruns::load_how(r, sid, &[c], true)).unwrap(), 0, "no rows read");
+    assert_eq!(crate::txruns::filters(sid, c), live);
+    assert_eq!(f.db.store(c).read(|r| crate::txruns::load_how(r, sid, &[c], false)).unwrap(), rows, "every row read");
+    assert_eq!(crate::txruns::filters(sid, c), live);
+    // No filter is left of a run that was merged away, and none after the build.
+    let saved = |db: &ChainDb| db.store(c).read(|r| r.scan_prefix(STATE, &k_chain(c))).unwrap().into_iter().filter(|(k, _)| k[2..].starts_with(b"txs_filter:")).count();
+    assert_eq!(saved(&f.db), live.len());
     build(&f);
+    assert_eq!(saved(&f.db), 0);
     assert!(crate::txruns::of(f.db.store(c).id(), c).is_none(), "runs dropped after the build");
     assert!(f.db.store(c).read(|r| r.scan_prefix(TXS_RUNS, b"")).unwrap().is_empty());
     let mut want = coin_tables(&direct.db);
@@ -1683,4 +2020,518 @@ fn one_chain_busy_doesnt_stop_another() {
     assert!(!db.coins_settled(pa.chain_no), "busy counts as not settled, without waiting");
 }
 
+/// Every row the init build's one pass gives for a stored chain: its tx index rows and coin set.
+type PassRows = (Vec<(Vec<u8>, Vec<u8>)>, Vec<(Vec<u8>, Vec<u8>)>);
+fn pass_rows(db: &ChainDb, p: &ChainParams, tmp: &std::path::Path, note: &mut dyn FnMut(String)) -> PassRows {
+    let to = db.tip(p.chain_no).unwrap().unwrap().height;
+    let plan = crate::initpass::Plan { from: 1, to, txs_from: Some(1), rules_from: None, coins: true, budget: usize::MAX, threads: 2, all_scripts: false, join: None, feed: None };
+    let r = db.init_pass(p, &plan, tmp, &std::sync::atomic::AtomicBool::new(false), note).unwrap();
+    let mut txs = Vec::new();
+    let mut s = r.txs.unwrap();
+    while let Some(kv) = s.next_kv().unwrap() {
+        txs.push(kv);
+    }
+    let crate::initpass::Coins::Mem(coins) = r.coins else { panic!("the coin set in memory") };
+    (txs, coins.collect())
+}
+
+/// Passes over the stored blocks read ahead on a file libmdbx reads at random (one bigger than
+/// memory), set it back after, and give the same rows either way (arcade_store::Streaming).
+#[test]
+fn block_passes_read_ahead_and_give_the_same_rows() {
+    let live = fixture();
+    let blocks = join_chain(&live.g);
+    live.db.connect_blocks(live.p, &blocks).unwrap();
+    let want = address_tables(&live.db);
+    let c = live.p.chain_no;
+    let linux = cfg!(target_os = "linux");
+    let mut first: Option<PassRows> = None;
+    for stream in [false, true] {
+        let f = fixture();
+        f.db.set_addresses_off(c).unwrap();
+        f.db.connect_blocks(f.p, &blocks).unwrap();
+        f.db.set_addresses_on(c).unwrap();
+        let s = f.db.store(c);
+        s.read_at_random_as_if_big();
+        assert_eq!(s.reads_at_random(), linux, "as on a big file");
+        f.db.set_stream_reads(stream);
+        let mut during = None;
+        let rows = pass_rows(&f.db, f.p, &f._dir.path().join("pass"), &mut |_| {
+            during.get_or_insert(s.reads_at_random());
+        });
+        assert_eq!(during, Some(linux && !stream), "stream {stream}: random reads during the pass only when off");
+        assert_eq!(s.reads_at_random(), linux, "stream {stream}: random reads again after the pass");
+        assert!(!rows.0.is_empty() && !rows.1.is_empty());
+        match &first {
+            None => first = Some(rows),
+            Some(r) => assert_eq!(&rows, r, "the pass's rows with and without reading ahead"),
+        }
+        build(&f);
+        assert_eq!(address_tables(&f.db), want, "stream {stream}: the address build's tables");
+        assert_eq!(s.reads_at_random(), linux, "stream {stream}: random reads again after the build");
+        // Passes at once: the last to end sets it back.
+        let (a, b) = (s.streaming(), s.streaming());
+        drop(a);
+        assert!(!s.reads_at_random(), "one pass still running");
+        drop(b);
+        assert_eq!(s.reads_at_random(), linux);
+    }
+}
+
+/// A chain of `n` blocks of `per` transactions of about 3 KB each (for timing reads).
+fn big_chain(g: &Block, n: u32, per: u32) -> Vec<Block> {
+    let mut prev = g.hash();
+    let mut out = Vec::new();
+    for h in 1..=n {
+        let cb = tx(&[], &[(1_000_000, p2pkh((h % 5) as u8))], h);
+        let mut src = (cb.txid, 1_000_000u64);
+        let mut txs = vec![cb];
+        for k in 0..per {
+            let mut pad = vec![0x6a, 0x4d, 0xb8, 0x0b];
+            pad.extend(std::iter::repeat_n((k as u8) ^ (h as u8), 3000));
+            let t = tx(&[(src.0, 0)], &[(src.1 - 1, p2pkh((k % 5) as u8)), (0, pad)], 0);
+            src = (t.txid, src.1 - 1);
+            txs.push(t);
+        }
+        let b = block(prev, txs, 100 + h);
+        prev = b.hash();
+        out.push(b);
+    }
+    out
+}
+
+/// Timing of the init build's one pass with the address build's extract in it (then step 1 goes
+/// on with its merges only) against the pass alone and step 1's own read (ARCADE_IX_ONE_PASS=0),
+/// on a file read at random, each from a cold page cache. Run by hand:
+/// `cargo test -p arcade-chaindb --release ix_one_pass_timing -- --ignored --nocapture`
+// Drops the page cache with posix_fadvise: Linux only (Windows and macOS have none).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn ix_one_pass_timing() {
+    let n: u32 = std::env::var("ARCADE_BENCH_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(990);
+    let per: u32 = std::env::var("ARCADE_BENCH_TXS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let base = std::env::var("ARCADE_BENCH_DIR").unwrap_or_else(|_| ".".into());
+    let _ = std::fs::create_dir_all(&base);
+    let dir = tempfile::tempdir_in(base).unwrap();
+    let path = dir.path().join("chain.mdbx");
+    let g = block(Hash256::ZERO, vec![tx(&[], &[(50, p2pkh(0))], 0)], 1);
+    let p = params_for(&g);
+    let c = p.chain_no;
+    {
+        let db = ChainDb::open(&path).unwrap();
+        db.connect_blocks(p, &[g.clone()]).unwrap();
+        db.set_addresses_off(c).unwrap();
+        for part in big_chain(&g, n, per).chunks(100) {
+            db.connect_blocks(p, part).unwrap();
+        }
+        db.set_addresses_on(c).unwrap();
+    }
+    crate::ixinit::TEST_SPAN.store(16, std::sync::atomic::Ordering::Relaxed);
+    crate::ixinit::TEST_RUN_BYTES.store(1 << 20, std::sync::atomic::Ordering::Relaxed);
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut dirs = vec![dir.path().to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x == "mdbx") {
+                files.push(p);
+            }
+        }
+    }
+    let cold = || {
+        use std::os::unix::io::AsRawFd;
+        for path in &files {
+            let f = std::fs::File::open(path).unwrap();
+            f.sync_all().unwrap();
+            assert_eq!(unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+        }
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut times: std::collections::BTreeMap<(bool, &str), Vec<f64>> = Default::default();
+    for rep in 0..5 {
+        for on in if rep % 2 == 0 { [false, true] } else { [true, false] } {
+            cold();
+            let db = ChainDb::open(&path).unwrap();
+            db.store(c).read_at_random_as_if_big();
+            db.set_addr_join(true);
+            db.set_ix_checkpoint(n);
+            let tmp = dir.path().join("tmp");
+            std::fs::create_dir_all(&tmp).unwrap();
+            if on {
+                db.set_ix_one_pass(c, Some(tmp.clone()));
+            }
+            let t = std::time::Instant::now();
+            let (_, recorded) = db.ix_one_pass_read(p, &dir.path().join("pass")).unwrap();
+            assert_eq!(recorded, on);
+            let pass = t.elapsed().as_secs_f64();
+            // On a real chain the file is far bigger than memory: step 1's read starts cold.
+            cold();
+            let t = std::time::Instant::now();
+            let (runs, _) = db.address_runs_by_join(p, n, &tmp, &stop, &mut |_| {}).unwrap().unwrap();
+            let step1 = t.elapsed().as_secs_f64();
+            assert!(!runs.is_empty());
+            db.x_clear(c).unwrap();
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = std::fs::remove_dir_all(dir.path().join("pass"));
+            eprintln!("rep {rep} one pass {on}: pass {pass:.2} s + step 1 {step1:.2} s = {:.2} s", pass + step1);
+            for (what, v) in [("pass", pass), ("step 1", step1), ("both", pass + step1)] {
+                times.entry((on, what)).or_default().push(v);
+            }
+        }
+    }
+    for ((on, what), v) in &times {
+        let mut v = v.clone();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("one pass {on} {what}: median {:.2} s (runs {v:?})", v[v.len() / 2]);
+    }
+}
+
+/// Timing of the address build's step 1 by the join with its checkpoints (docs/INDEXINIT.md §5)
+/// and without (ARCADE_IX_RESUME=0), on a file read at random (as libmdbx reads one bigger than
+/// memory), each from a cold page cache. Spans of 16 heights and a checkpoint every quarter of
+/// the chain: each reader has ~2 whole spans a round (a Dogecoin round ~60), so the wait at
+/// each round's end weighs far more here than on a real chain. Run by hand:
+/// `cargo test -p arcade-chaindb --release ix_resume_timing -- --ignored --nocapture`
+// Drops the page cache with posix_fadvise: Linux only (Windows and macOS have none).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn ix_resume_timing() {
+    let n: u32 = std::env::var("ARCADE_BENCH_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(990);
+    let per: u32 = std::env::var("ARCADE_BENCH_TXS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let rounds: u32 = std::env::var("ARCADE_BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let base = std::env::var("ARCADE_BENCH_DIR").unwrap_or_else(|_| ".".into());
+    let _ = std::fs::create_dir_all(&base);
+    let dir = tempfile::tempdir_in(base).unwrap();
+    let path = dir.path().join("chain.mdbx");
+    let g = block(Hash256::ZERO, vec![tx(&[], &[(50, p2pkh(0))], 0)], 1);
+    let p = params_for(&g);
+    let c = p.chain_no;
+    {
+        let db = ChainDb::open(&path).unwrap();
+        db.connect_blocks(p, &[g.clone()]).unwrap();
+        db.set_addresses_off(c).unwrap();
+        for part in big_chain(&g, n, per).chunks(100) {
+            db.connect_blocks(p, part).unwrap();
+        }
+        db.set_addresses_on(c).unwrap();
+    }
+    crate::ixinit::TEST_SPAN.store(std::env::var("ARCADE_BENCH_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(16), std::sync::atomic::Ordering::Relaxed);
+    crate::ixinit::TEST_RUN_BYTES.store(std::env::var("ARCADE_BENCH_RUN_KB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024) << 10, std::sync::atomic::Ordering::Relaxed);
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut dirs = vec![dir.path().to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x == "mdbx") {
+                files.push(p);
+            }
+        }
+    }
+    let cold = || {
+        use std::os::unix::io::AsRawFd;
+        for path in &files {
+            let f = std::fs::File::open(path).unwrap();
+            f.sync_all().unwrap();
+            assert_eq!(unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+        }
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut times: std::collections::BTreeMap<bool, Vec<f64>> = Default::default();
+    for rep in 0..5 {
+        for on in if rep % 2 == 0 { [false, true] } else { [true, false] } {
+            cold();
+            let db = ChainDb::open(&path).unwrap();
+            db.store(c).read_at_random_as_if_big();
+            db.set_addr_join(true);
+            db.set_ix_resume(Some(on));
+            db.set_ix_checkpoint(n.div_ceil(rounds));
+            let tmp = dir.path().join("tmp");
+            std::fs::create_dir_all(&tmp).unwrap();
+            let t = std::time::Instant::now();
+            let (runs, _) = db.address_runs_by_join(p, n, &tmp, &stop, &mut |_| {}).unwrap().unwrap();
+            let s = t.elapsed().as_secs_f64();
+            assert!(!runs.is_empty());
+            db.x_clear(c).unwrap();
+            let _ = std::fs::remove_dir_all(&tmp);
+            eprintln!("rep {rep} checkpoints {on}: {s:.2} s");
+            times.entry(on).or_default().push(s);
+        }
+    }
+    for (on, v) in &times {
+        let mut v = v.clone();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("checkpoints {on}: median {:.2} s (runs {v:?})", v[v.len() / 2]);
+    }
+}
+
+/// Timing of the block passes (the init build's pass, the extracts' read) on a file read at random (as libmdbx reads one bigger than
+/// memory), with and without reading ahead, each from a cold page cache. Run by hand:
+/// `cargo test -p arcade-chaindb --release stream_reads_timing -- --ignored --nocapture`
+/// (ARCADE_BENCH_BLOCKS, under 1000 as the test blocks are version 1, and ARCADE_BENCH_TXS
+/// for the chain's size).
+// Drops the page cache with posix_fadvise: Linux only (Windows and macOS have none).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn stream_reads_timing() {
+    let n: u32 = std::env::var("ARCADE_BENCH_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(990);
+    let per: u32 = std::env::var("ARCADE_BENCH_TXS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let dir = tempfile::tempdir_in(std::env::var("ARCADE_BENCH_DIR").unwrap_or_else(|_| ".".into())).unwrap();
+    let path = dir.path().join("chain.mdbx");
+    let g = block(Hash256::ZERO, vec![tx(&[], &[(50, p2pkh(0))], 0)], 1);
+    let p = params_for(&g);
+    let c = p.chain_no;
+    {
+        let db = ChainDb::open(&path).unwrap();
+        db.connect_blocks(p, &[g.clone()]).unwrap();
+        db.set_addresses_off(c).unwrap();
+        for part in big_chain(&g, n, per).chunks(100) {
+            db.connect_blocks(p, part).unwrap();
+        }
+        db.set_addresses_on(c).unwrap();
+    }
+    // The chain's own file and the shared one.
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut dirs = vec![dir.path().to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x == "mdbx") {
+                files.push(p);
+            }
+        }
+    }
+    let size: u64 = files.iter().map(|f| std::fs::metadata(f).unwrap().len()).sum();
+    eprintln!("bench chain: {n} blocks x {per} txs, {} files {} MB", files.len(), size >> 20);
+    let cold = || {
+        use std::os::unix::io::AsRawFd;
+        for path in &files {
+            let f = std::fs::File::open(path).unwrap();
+            f.sync_all().unwrap();
+            let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            assert_eq!(rc, 0);
+        }
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut times: std::collections::BTreeMap<(&str, bool), Vec<f64>> = Default::default();
+    for rep in 0..3 {
+        let order = if rep % 2 == 0 { [false, true] } else { [true, false] };
+        for stream in order {
+            for what in ["init pass", "extract read"] {
+                cold();
+                let db = ChainDb::open(&path).unwrap();
+                db.store(c).read_at_random_as_if_big();
+                db.set_stream_reads(stream);
+                let tmp = dir.path().join("tmp");
+                let t = std::time::Instant::now();
+                if what == "init pass" {
+                    pass_rows(&db, p, &tmp, &mut |_| {});
+                } else {
+                    // The extract's read (its run files are cut small in a test build).
+                    let each = |n: &mut u64, _h: u32, _b: u32, txs: &[(u32, Vec<u8>)]| -> arcade_store::Result<()> {
+                        for (_, raw) in txs {
+                            *n += Tx::parse_with(raw, &p.format).unwrap().outputs.len() as u64;
+                        }
+                        Ok(())
+                    };
+                    assert!(crate::ixinit::read_blocks(&db, p, 1, n, &stop, &|_, _| {}, || 0u64, &each, &|_| Ok(())).unwrap());
+                }
+                let s = t.elapsed().as_secs_f64();
+                let _ = std::fs::remove_dir_all(&tmp);
+                eprintln!("rep {rep} {what} stream {stream}: {s:.2} s");
+                times.entry((what, stream)).or_default().push(s);
+            }
+        }
+    }
+    for ((what, stream), v) in &times {
+        let mut v = v.clone();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("{what} stream {stream}: median {:.2} s (runs {v:?})", v[v.len() / 2]);
+    }
+}
+
 mod ix;
+
+/// Timing of step 4 (address coins) with the shortcut (crate::coinwatch) and with a lookup per
+/// row (ARCADE_ADDR_COIN_FAST=0), on a file read at random (as libmdbx reads one bigger than
+/// memory), each from a cold page cache. The chain: ARCADE_BENCH_BLOCKS blocks of
+/// ARCADE_BENCH_TXS txs, each paying ARCADE_BENCH_OUTS - 1 coins to scripts of their own (so
+/// address order is random in coin order) that stay unspent; then ARCADE_BENCH_ABOVE blocks
+/// spending the oldest coins, connected after the target. Run by hand:
+/// `cargo test -p arcade-chaindb --release addr_coins_timing -- --ignored --nocapture`
+// Drops the page cache with posix_fadvise: Linux only (Windows and macOS have none).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn addr_coins_timing() {
+    let env = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (n, per, outs, above) = (env("ARCADE_BENCH_BLOCKS", 400), env("ARCADE_BENCH_TXS", 50), env("ARCADE_BENCH_OUTS", 31), env("ARCADE_BENCH_ABOVE", 20));
+    let base = std::path::PathBuf::from(std::env::var("ARCADE_BENCH_DIR").unwrap_or_else(|_| ".".into()));
+    let root = tempfile::tempdir_in(&base).unwrap();
+    // The build's state just before step 4 is kept in `snap` and copied to `work` for each run
+    // (the record names its run files by path, so `work` is the same path every time).
+    let (work, snap) = (root.path().join("work"), root.path().join("snap"));
+    let (db_path, tmp) = (work.join("db").join("chain.mdbx"), work.join("tmp"));
+    std::fs::create_dir_all(work.join("db")).unwrap();
+    let g = block(Hash256::ZERO, vec![tx(&[], &[(50, p2pkh(0))], 0)], 1);
+    let p = params_for(&g);
+    let c = p.chain_no;
+    let script = |i: u32| {
+        let mut s = vec![0x76, 0xa9, 0x14];
+        s.extend_from_slice(&i.to_le_bytes());
+        s.extend_from_slice(&[7u8; 16]);
+        s.extend_from_slice(&[0x88, 0xac]);
+        s
+    };
+    let t = std::time::Instant::now();
+    let mut coins = 0u64;
+    {
+        let db = ChainDb::open(&db_path).unwrap();
+        db.connect_blocks(p, &[g.clone()]).unwrap();
+        db.set_addresses_off(c).unwrap();
+        let mut prev = g.hash();
+        let mut ctr = 0u32;
+        let mut old: std::collections::VecDeque<(Hash256, u32, u64)> = Default::default();
+        let mut chunk = Vec::new();
+        for h in 1..=n + above {
+            if h == n + 1 {
+                db.connect_blocks(p, &chunk).unwrap();
+                chunk.clear();
+                db.set_addresses_on(c).unwrap();
+            }
+            let cb = tx(&[], &[(1_000_000_000, p2pkh((h % 5) as u8))], h);
+            let mut src = (cb.txid, 0u32, 1_000_000_000u64);
+            let mut txs = vec![cb];
+            for _ in 0..per {
+                let mut ins = vec![(src.0, src.1)];
+                // Above the target: also spend the oldest coins (rows step 4 must drop).
+                if h > n {
+                    for _ in 0..outs {
+                        if let Some(o) = old.pop_front() {
+                            ins.push((o.0, o.1));
+                        }
+                    }
+                }
+                let mut o = vec![(src.2 - 1000, p2pkh(1))];
+                for _ in 1..outs {
+                    ctr += 1;
+                    o.push((1, script(ctr)));
+                }
+                let t = tx(&ins, &o, 0);
+                for v in 1..outs {
+                    old.push_back((t.txid, v, 1));
+                }
+                coins += outs as u64 - 1;
+                src = (t.txid, 0, src.2 - 1000);
+                txs.push(t);
+            }
+            let b = block(prev, txs, 100 + h);
+            prev = b.hash();
+            chunk.push(b);
+            if chunk.len() >= 50 {
+                db.connect_blocks(p, &chunk).unwrap();
+                chunk.clear();
+            }
+        }
+        db.connect_blocks(p, &chunk).unwrap();
+        // Steps 1-3, stopped where step 4 begins (run files of a size as in a real build).
+        crate::ixinit::TEST_SPAN.store(16, std::sync::atomic::Ordering::Relaxed);
+        crate::ixinit::TEST_RUN_BYTES.store(64 << 20, std::sync::atomic::Ordering::Relaxed);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        assert!(!db.build_addresses(p, &tmp, &stop, &mut |s| {
+            if s.contains("spends written") {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }).unwrap());
+    }
+    let cp = |from: &std::path::Path, to: &std::path::Path| {
+        let _ = std::fs::remove_dir_all(to);
+        assert!(std::process::Command::new("cp").arg("-a").arg(from).arg(to).status().unwrap().success());
+    };
+    cp(&work, &snap);
+    let du = std::process::Command::new("du").arg("-sm").arg(work.join("db")).output().unwrap();
+    let size: u64 = String::from_utf8_lossy(&du.stdout).split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0) << 20;
+    eprintln!("bench chain: {n} + {above} blocks x {per} txs x {outs} outputs, {coins} coins made, db {} MB, made in {:.0} s", size >> 20, t.elapsed().as_secs_f64());
+    crate::addrbuild::TEST_WRITE_ROWS.store(20_000, std::sync::atomic::Ordering::Relaxed);
+    let cold = |dir: &std::path::Path| {
+        use std::os::unix::io::AsRawFd;
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else {
+                    let f = std::fs::File::open(&p).unwrap();
+                    f.sync_all().unwrap();
+                    assert_eq!(unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+                }
+            }
+        }
+    };
+    let mut times: std::collections::BTreeMap<bool, Vec<(f64, f64, u64, String)>> = Default::default();
+    let mut tables: std::collections::BTreeMap<bool, (u64, u64)> = Default::default();
+    // The address coins as (rows, digest), read a page at a time.
+    let digest = |db: &ChainDb| {
+        let (mut n, mut h, mut after) = (0u64, 0xcbf2_9ce4_8422_2325u64, None::<Vec<u8>>);
+        loop {
+            let page = db.store(c).read(|r| r.scan_after(BY_SCRIPT, &k_chain(c), after.as_deref(), 50_000)).unwrap();
+            let Some((last, _)) = page.last() else { break };
+            after = Some(last.clone());
+            for (k, v) in &page {
+                n += 1;
+                for b in k.iter().chain(v.iter()) {
+                    h = (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+        }
+        (n, h)
+    };
+    for rep in 0..env("ARCADE_BENCH_REPS", 5) {
+        for fast in if rep % 2 == 0 { [false, true] } else { [true, false] } {
+            cp(&snap, &work);
+            cold(&work);
+            let db = ChainDb::open(&db_path).unwrap();
+            db.store(c).read_at_random_as_if_big();
+            db.set_addr_coin_fast(Some(fast));
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let (mut step4, mut watch, mut rows, mut line) = (0f64, 0f64, 0u64, String::new());
+            let t = std::time::Instant::now();
+            assert!(db.build_addresses(p, &tmp, &stop, &mut |s| {
+                if s.contains("coins spent above block") {
+                    watch = s.rsplit_once(" s)").and_then(|(a, _)| a.rsplit_once('(')).and_then(|(_, x)| x.parse().ok()).unwrap_or(0.0);
+                }
+                if s.contains("address coins written") {
+                    let w: Vec<&str> = s.split(' ').collect();
+                    let i = w.iter().position(|x| *x == "rows").unwrap();
+                    rows = w[i - 1].parse().unwrap();
+                    step4 = w[i + 2].parse().unwrap();
+                    line = s.clone();
+                }
+            }).unwrap());
+            let all = t.elapsed().as_secs_f64();
+            eprintln!("rep {rep} fast {fast}: step 4 {step4:.2} s + watch {watch:.2} s, whole call {all:.2} s, {rows} rows | {line}");
+            times.entry(fast).or_default().push((step4 + watch, all, rows, line));
+            let got = digest(&db);
+            if let Some(t) = tables.get(&fast) {
+                assert_eq!(t, &got);
+            }
+            tables.insert(fast, got);
+        }
+    }
+    assert!(tables[&true] == tables[&false], "the same address coins either way");
+    for (fast, v) in &times {
+        let mut s: Vec<f64> = v.iter().map(|x| x.0).collect();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = s[s.len() / 2];
+        eprintln!("fast {fast}: step 4 median {med:.2} s, {:.0} rows/s (runs {s:?}); {} address coins kept", v[0].2 as f64 / med, tables[fast].0);
+    }
+}

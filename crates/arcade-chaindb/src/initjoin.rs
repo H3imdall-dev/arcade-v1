@@ -10,7 +10,7 @@
 //!    passed): the coins in memory at that block, then every later output and every later
 //!    spend, go into one sorted run set keyed by the outpoint (txid, vout), then the place it
 //!    happens (height, position), spends before outputs at the same place. The memory is given
-//!    back as the coins are written out.
+//!    back once the coins are written out.
 //! 2. **join**: one merge over those runs. Per outpoint, in place order: an output becomes the
 //!    outpoint's coin (a copy made again, BIP30, takes over: the older copy, if unspent, stays in
 //!    the coin set and nothing spends it, as the one pass and the steps keep it); a spend takes
@@ -148,6 +148,7 @@ impl Emit {
                 crate::cpushare::pace();
                 crate::pace::wait(c);
                 note(format!("joining the spends to their coins in sorted runs: {rows} of {total} rows"));
+                crate::initprog::set(c, "join", rows, total, "rows");
             }
             if k.len() != 45 {
                 return Err(err("a join run row has the wrong size"));

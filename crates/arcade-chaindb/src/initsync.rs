@@ -104,6 +104,13 @@ fn drop_body_in(w: &arcade_store::WriteTxn, params: &ChainParams, hash: &Hash256
         return Ok(());
     }
     let b = rec.b;
+    // Marked main when it was stored (write_stored_as) but never joined (no height row names
+    // it): the mark goes with the body. A joined block's mark stays until its join is undone
+    // (init_retarget), as before.
+    let joined = w.get(HEIGHT, &k_height(c, rec.height))?.is_some_and(|v| v[..32] == hash.0 && be_u32(&v, 32) == b);
+    if rec.status == STATUS_MAIN && !joined {
+        rec.status = STATUS_HEADER;
+    }
     for (k, raw) in w.scan_prefix(BLOCK_TX, &k_block(c, b))? {
         let p = be_u32(&k, k.len() - 4);
         if let Ok(txid) = row_txid(&raw, params) {
@@ -119,6 +126,27 @@ fn drop_body_in(w: &arcade_store::WriteTxn, params: &ChainParams, hash: &Hash256
     }
     rec.b = 0;
     w.put(HEADERS, &k_header(c, &hash.0), &rec.index_value())?;
+    Ok(())
+}
+
+/// The marks an init install set as it stored its blocks (write_stored_as) taken back from the
+/// blocks stored above the build's height `to`: they were never joined, and the normal sync
+/// marks those it connects. (Below `to` each height's slot holds the block the build joined:
+/// another block stored there lost its slot, and its mark, to it.) Few rows: the build's tail.
+pub(crate) fn init_unmark_above(w: &arcade_store::WriteTxn, params: &ChainParams, to: u32) -> Result<()> {
+    let c = params.chain_no;
+    let Some(base) = w.get(STATE, &k_state(c, INIT_B_BASE))?.map(|v| be_u32(&v, 0)) else { return Ok(()) };
+    let next = w.get(STATE, &k_state(c, "next_b"))?.map(|v| be_u32(&v, 0)).unwrap_or(1);
+    for b in base.saturating_add(to).saturating_add(1)..next {
+        let Some(meta) = w.get(BLOCK_META, &k_block(c, b))? else { continue };
+        let h80: [u8; 80] = meta.get(..80).and_then(|x| x.try_into().ok()).ok_or_else(|| err("short block meta"))?;
+        let id = params.block_id(&arcade_chain::Header::parse(&h80));
+        let Some(mut rec) = header_rec(w, c, &id)? else { continue };
+        if rec.b == b && rec.height > to && rec.status == STATUS_MAIN && !w.get(HEIGHT, &k_height(c, rec.height))?.is_some_and(|v| v[..32] == id.0) {
+            rec.status = STATUS_HEADER;
+            w.put(HEADERS, &k_header(c, &id.0), &rec.index_value())?;
+        }
+    }
     Ok(())
 }
 
@@ -798,6 +826,7 @@ impl ChainDb {
     pub fn init_build(&self, params: &ChainParams, tail: u32, threads: usize, budget: usize, tmp: &Path, stop: &AtomicBool, note: Note) -> Result<Built> {
         let c = params.chain_no;
         self.flush_coins(c)?;
+        crate::initprog::clear(c);
         // Scratch an earlier run left is of no use: its sorts and the derivation start over.
         let _ = std::fs::remove_dir_all(tmp);
         let tip = self.tip(c)?.ok_or_else(|| err("connect genesis first"))?;
@@ -842,8 +871,9 @@ impl ChainDb {
                 }
             }
             let t = std::time::Instant::now();
-            self.join_main(params, &path, tip.height)?;
-            self.init_timed(c, &mut out, format!("build main: {} heights joined in {}", path.len(), took(t.elapsed())))?;
+            crate::initprog::set(c, "main", 0, 2 * path.len() as u64, "rows");
+            let marked = self.join_main(params, &path, tip.height)?;
+            self.init_timed(c, &mut out, format!("build main: {} heights joined in {} ({marked} header rows marked here, the rest marked as stored)", path.len(), took(t.elapsed())))?;
             self.mark_built(c, "main")?;
             done.insert("main".into());
         }
@@ -869,8 +899,30 @@ impl ChainDb {
                 join: self.init_join_on().then(|| tmp.join("join")),
                 feed: None,
             };
+            // The address build's extract from the same read, when it will be built from the
+            // first block by the join (docs/INDEXINIT.md §5, one pass); its readers' buffers
+            // have a budget of their own beside the coin set's while both fit in half the
+            // machine's memory, else they come out of the coin set's (crate::initpass).
+            let fresh_addresses = tip.height == 0 && self.store(c).read(|r| Ok(r.get(STATE, &k_state(c, crate::addrbuild::OFF))?.is_none()))?;
+            let extract = if fresh_addresses { self.one_pass_extract(params, to)? } else { None };
+            let mut plan = plan;
+            if extract.is_some() {
+                plan.budget = crate::initpass::beside_extract(plan.budget, crate::ixinit::OnePass::mem(), crate::initpass::mem_total());
+            }
             note("build: one pass over the blocks".into());
-            let p = self.init_pass(params, &plan, &tmp.join("txs"), stop, &mut |s: String| note(format!("build: {s}")))?;
+            let p = self.init_pass_with(params, &plan, extract.as_ref(), &tmp.join("txs"), stop, &mut |s: String| note(format!("build: {s}")));
+            let p = match (p, extract) {
+                (Ok(p), Some(x)) if !p.stopped => {
+                    x.finish()?;
+                    p
+                }
+                (p, x) => {
+                    if let Some(x) = x {
+                        x.discard();
+                    }
+                    p?
+                }
+            };
             if p.stopped {
                 if let Some(r) = &p.rules {
                     let done_to = p.deferred.first().map(|h| h - 1).unwrap_or(r.done_to).min(r.done_to);
@@ -883,6 +935,8 @@ impl ChainDb {
             self.init_timed(c, &mut out, format!("build pass: {to} blocks read once in {} · {} blocks/s", took(p.took), per_s(to as u64, p.took)))?;
             if let Some(sorted) = p.txs {
                 let t = std::time::Instant::now();
+                // (Rows: one per transaction; the total is not counted before they are written.)
+                crate::initprog::set(c, "txs", 0, 0, "rows");
                 out.txs = self.write_txs_rows(c, sorted, note)?;
                 let line = format!("build txs: {} tx index rows written in {} · {} rows/s", out.txs, took(t.elapsed()), per_s(out.txs, t.elapsed()));
                 self.init_timed(c, &mut out, line)?;
@@ -1090,6 +1144,11 @@ impl ChainDb {
         // 4. The coin set is written, now that the rules passed.
         if let Some(d) = derived {
             let t = std::time::Instant::now();
+            let n = match &d {
+                Derived::Mem(rows) => rows.len() as u64,
+                Derived::Disk(_, n) => *n,
+            };
+            crate::initprog::set(c, "coins", 0, n, "coins");
             let (n, on_disk) = self.init_coins_apply(params, d, &tmp.join("coins"), stop, note)?;
             self.init_timed(c, &mut out, format!("build coins written: {n} coins in {} · {} coins/s", took(t.elapsed()), per_s(n, t.elapsed())))?;
             out.coins = n;
@@ -1116,11 +1175,13 @@ impl ChainDb {
             let v = format!("{{\"height\":{to},\"coins\":{},\"maker\":\"init\",\"on_disk\":{}}}", out.coins, out.on_disk);
             w.put(STATE, &k_state(c, VERIFIED), v.as_bytes())?;
             w.del(STATE, &k_state(c, TRUSTED))?;
+            init_unmark_above(w, params, to)?;
             w.put(STATE, &k_state(c, INIT), Phase::Done.as_str().as_bytes())?;
             w.put(STATE, &k_state(c, INIT_NOTE), format!("built to block {to}; the normal sync carries on").as_bytes())?;
             Ok(())
         })?;
         let _ = std::fs::remove_dir_all(tmp);
+        crate::initprog::clear(c);
         Ok(out)
     }
 
@@ -1226,7 +1287,7 @@ impl ChainDb {
             if mem.missing > 0 {
                 return Err(never_made(mem.missing));
             }
-            return Ok(Derived::Mem(mem.sorted(c)));
+            return Ok(Derived::Mem(crate::coinset::Rows::Sorted(mem.sorted(c).into_iter())));
         }
         drop(mem);
         note("the coin set is over its memory budget (ARCADE_INIT_COINS_MB): derived on disk".into());
@@ -1257,7 +1318,7 @@ impl ChainDb {
         match d {
             Derived::Mem(rows) => {
                 let n = rows.len() as u64;
-                let mut it = rows.into_iter();
+                let mut it = rows;
                 self.apply_coin_diff(params, &mut || Ok(it.next()), true, tmp, stop, note)?;
                 Ok((n, false))
             }
@@ -1275,7 +1336,7 @@ type PassResults = (Option<(Result<Derived>, std::time::Duration)>, Option<(crat
 
 /// A coin set derived and checked, not written yet: OUTPUTS rows in key order.
 enum Derived {
-    Mem(Vec<(Vec<u8>, Vec<u8>)>),
+    Mem(crate::coinset::Rows),
     Disk(Sorted, u64),
 }
 

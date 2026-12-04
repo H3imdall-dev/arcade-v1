@@ -189,6 +189,12 @@ impl ChainDb {
     /// are on, the chain has no history or spends files and no rows in their tables (a new
     /// build), and a whole range is settled.
     pub(crate) fn addr_direct_plan(&self, params: &ChainParams, built: u32) -> Result<Option<AddrDirect>> {
+        self.addr_direct_plan_at(params, built, None)
+    }
+
+    /// As [`ChainDb::addr_direct_plan`], with the chain's tip (and its coins) taken at `base`
+    /// (the init build's target, before its tip moves there: docs/INDEXINIT.md §5, one pass).
+    pub(crate) fn addr_direct_plan_at(&self, params: &ChainParams, built: u32, base: Option<u32>) -> Result<Option<AddrDirect>> {
         let c = params.chain_no;
         let Some(cut) = self.direct_cut(params) else { return Ok(None) };
         let fresh = self.store(c).read(|r| {
@@ -197,7 +203,11 @@ impl ChainDb {
         if !fresh {
             return Ok(None);
         }
-        let Some(upto) = self.direct_upto(c, &cut, built)? else { return Ok(None) };
+        let upto = match base {
+            Some(base) => cut.layout.sealed(base.min(built.saturating_add(cut.layout.depth))),
+            None => self.direct_upto(c, &cut, built)?,
+        };
+        let Some(upto) = upto else { return Ok(None) };
         let txs = self.index_files_upto(c, Kind::Txs)?.is_none();
         Ok(Some(AddrDirect { cut, upto, txs }))
     }

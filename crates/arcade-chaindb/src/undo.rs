@@ -21,7 +21,7 @@ pub enum UndoOp {
 /// blocks at a time, dirties each database page once instead of once per block.
 #[derive(Default)]
 pub struct Overlay {
-    tables: RefCell<HashMap<String, BTreeMap<Vec<u8>, Option<Vec<u8>>>>>,
+    tables: RefCell<Frozen>,
     /// Per tracked table, a filter of every key the store has (or had since tracking began): a
     /// key the filter has not is not in the store, so it is never read there and deleting it
     /// needs no mark. Keys are only ever added, so a false hit costs a read, never a wrong answer.
@@ -37,7 +37,17 @@ pub struct Overlay {
     gets: Cell<u64>,
     scans: Cell<u64>,
     bytes: Cell<usize>,
+    /// Per table: store gets, of them found nothing, store scans, of them found nothing (the bulk pass's
+    /// per-table figures, since the last take).
+    by_table: RefCell<HashMap<String, [u64; 8]>>,
+    /// Rows handed to a write running behind the pass ([`freeze`](Self::freeze)): read as the
+    /// overlay's own (under them) until that write has landed ([`thaw`](Self::thaw)).
+    frozen: RefCell<Option<std::sync::Arc<Frozen>>>,
 }
+
+/// An overlay's rows, per table in key order (None: the row is gone), as [`Overlay::freeze`]
+/// hands them to a write of their own.
+pub type Frozen = HashMap<String, BTreeMap<Vec<u8>, Option<Vec<u8>>>>;
 
 /// The keys a table holds, as split-block bloom filters (8 bits in one 32-byte block per key, 16
 /// bits of filter a key: about 0.13 % false hits when full). Never a false "absent"; a false
@@ -332,13 +342,65 @@ impl Overlay {
     /// Every key a [`flush`](Self::flush) would write or delete now, per table in key order: what
     /// [`prefetch`] reads ahead of the write.
     pub fn keys(&self) -> Vec<(String, Vec<Vec<u8>>)> {
-        let all = self.tables.borrow();
-        let mut v: Vec<(String, Vec<Vec<u8>>)> = all.iter().filter(|(_, t)| !t.is_empty()).map(|(n, t)| (n.clone(), t.keys().cloned().collect())).collect();
-        v.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        v
+        frozen_keys(&self.tables.borrow())
+    }
+
+    /// Take every row out for a write of its own that runs while the pass goes on (the overlay
+    /// is empty after, its memory back to 0). Their keys count as stored from here (the write
+    /// puts them), and the rows are read under the overlay's own until [`thaw`](Self::thaw),
+    /// called once that write has landed. One at a time: the last must be thawed first.
+    pub fn freeze(&self) -> std::sync::Arc<Frozen> {
+        assert!(self.frozen.borrow().is_none(), "a frozen overlay's write has not landed");
+        let all = std::mem::take(&mut *self.tables.borrow_mut());
+        let (mut present, mut prefixes) = (self.present.borrow_mut(), self.prefixes.borrow_mut());
+        for (name, rows) in &all {
+            let (mut keys, mut pre) = (present.get_mut(name), prefixes.get_mut(name));
+            for (k, _) in rows.iter().filter(|(_, v)| v.is_some()) {
+                if let Some(s) = keys.as_mut() {
+                    s.insert(Self::key_hash(k), &self.room);
+                }
+                if let Some((len, s)) = pre.as_mut() {
+                    if k.len() >= *len {
+                        s.insert(Self::key_hash(&k[..*len]), &self.room);
+                    }
+                }
+            }
+        }
+        self.bytes.set(0);
+        let all = std::sync::Arc::new(all);
+        *self.frozen.borrow_mut() = Some(all.clone());
+        all
+    }
+
+    /// The frozen rows' write has landed: the store has them, they are no longer read here.
+    pub fn thaw(&self) {
+        self.frozen.borrow_mut().take();
     }
 
     /// Store gets and prefix scans through the overlay, since the last call.
+    /// Per-table store reads since the last call: (table, [gets, gets that found nothing, scans, scans that
+    /// found nothing, microseconds in gets, in scans, reads below (index files), microseconds in them]), most time first.
+    pub fn take_table_reads(&self) -> Vec<(String, [u64; 8])> {
+        let mut v: Vec<(String, [u64; 8])> = self.by_table.borrow_mut().drain().collect();
+        v.sort_by_key(|(_, n)| std::cmp::Reverse(n[4] + n[5] + n[7]));
+        v
+    }
+
+    fn count_read(&self, table: &str, slot: usize) {
+        self.add_read(table, slot, 1);
+    }
+
+    fn add_read(&self, table: &str, slot: usize, n: u64) {
+        let mut m = self.by_table.borrow_mut();
+        if let Some(x) = m.get_mut(table) {
+            x[slot] += n;
+        } else {
+            let mut x = [0u64; 8];
+            x[slot] = n;
+            m.insert(table.to_string(), x);
+        }
+    }
+
     pub fn take_reads(&self) -> (u64, u64) {
         (self.gets.replace(0), self.scans.replace(0))
     }
@@ -370,7 +432,10 @@ impl Overlay {
 
     /// The row as the overlay has it: Some(None) when it is gone, None when the store decides.
     fn get(&self, table: &str, key: &[u8]) -> Option<Option<Vec<u8>>> {
-        self.tables.borrow().get(table).and_then(|t| t.get(key).cloned())
+        if let Some(v) = self.tables.borrow().get(table).and_then(|t| t.get(key)) {
+            return Some(v.clone());
+        }
+        self.frozen.borrow().as_ref().and_then(|f| f.get(table)).and_then(|t| t.get(key).cloned())
     }
 
     fn set(&self, table: &str, key: &[u8], val: Option<&[u8]>) {
@@ -397,10 +462,18 @@ impl Overlay {
 
     /// The overlay's rows under `prefix`, in key order.
     fn range(&self, table: &str, prefix: &[u8]) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-        match self.tables.borrow().get(table) {
-            Some(t) => t.range(prefix.to_vec()..).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect(),
-            None => Vec::new(),
+        let under = |t: &BTreeMap<Vec<u8>, Option<Vec<u8>>>| -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+            t.range(prefix.to_vec()..).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let own = self.tables.borrow().get(table).map(under).unwrap_or_default();
+        let frozen = self.frozen.borrow().as_ref().and_then(|f| f.get(table)).map(under).unwrap_or_default();
+        if frozen.is_empty() {
+            return own;
         }
+        // The overlay's own rows are newer than the frozen ones.
+        let mut m: BTreeMap<Vec<u8>, Option<Vec<u8>>> = frozen.into_iter().collect();
+        m.extend(own);
+        m.into_iter().collect()
     }
 
     /// Take `table`'s rows out, in key order (a direct build writes them to its own files
@@ -450,6 +523,33 @@ impl Overlay {
         self.bytes.set(0);
         Ok(n)
     }
+}
+
+/// Every key of `rows`, per table in key order (tables sorted): what [`prefetch`] reads ahead of
+/// their write.
+pub fn frozen_keys(rows: &Frozen) -> Vec<(String, Vec<Vec<u8>>)> {
+    let mut v: Vec<(String, Vec<Vec<u8>>)> = rows.iter().filter(|(_, t)| !t.is_empty()).map(|(n, t)| (n.clone(), t.keys().cloned().collect())).collect();
+    v.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// Write [`Overlay::freeze`]'s rows to the store, each table in key order. Returns rows written.
+pub fn write_frozen(rows: &Frozen, w: &WriteTxn) -> Result<u64> {
+    let mut names: Vec<&String> = rows.keys().collect();
+    names.sort_unstable();
+    let mut n = 0u64;
+    for name in names {
+        for (k, v) in &rows[name] {
+            match v {
+                Some(v) => w.put(name, k, v)?,
+                None => {
+                    w.del(name, k)?;
+                }
+            }
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 const FILTERS_MAGIC: &[u8; 8] = b"ARCKF\x00\x01\x00";
@@ -565,16 +665,28 @@ impl<'a, 'db> Logged<'a, 'db> {
                 None if !o.in_store(table, key) => None,
                 None => {
                     o.gets.set(o.gets.get() + 1);
+                    o.count_read(table, 0);
+                    let t = std::time::Instant::now();
                     let v = r.get(table, key)?;
+                    o.add_read(table, 4, t.elapsed().as_micros() as u64);
                     if v.is_none() {
                         o.missed();
+                        o.count_read(table, 1);
                     }
                     v
                 }
             },
         };
         match (v, self.below) {
-            (None, Some(b)) => b.get(table, key),
+            (None, Some(b)) => {
+                let t = std::time::Instant::now();
+                let v = b.get(table, key);
+                if let Under::Over(_, o) = self.under {
+                    o.add_read(table, 6, 1);
+                    o.add_read(table, 7, t.elapsed().as_micros() as u64);
+                }
+                v
+            }
             (v, _) => Ok(v),
         }
     }
@@ -587,10 +699,16 @@ impl<'a, 'db> Logged<'a, 'db> {
                 let look = o.scan_store(table, prefix);
                 if look {
                     o.scans.set(o.scans.get() + 1);
+                    o.count_read(table, 2);
                 }
+                let t = std::time::Instant::now();
                 let stored = if look { r.scan_prefix(table, prefix)? } else { Vec::new() };
+                if look {
+                    o.add_read(table, 5, t.elapsed().as_micros() as u64);
+                }
                 if look && stored.is_empty() {
                     o.missed();
+                    o.count_read(table, 3);
                 }
                 if stored.is_empty() {
                     return Ok(over.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect());

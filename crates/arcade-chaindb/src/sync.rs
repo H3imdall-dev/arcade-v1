@@ -230,7 +230,9 @@ impl<'a> Syncer<'a> {
     /// One round of getheaders. Returns how many new headers were stored (0 = caught up).
     pub fn sync_headers_once(&self, peer: &mut dyn BlockSource) -> Result<u32> {
         let c = self.c();
+        let t0 = std::time::Instant::now();
         let entries = peer.get_headers(&self.locator()?).map_err(SyncError::Source)?;
+        let t1 = std::time::Instant::now();
         let mut batch: Vec<(Hash256, HeaderRec)> = Vec::with_capacity(entries.len());
         let mut pending: HashMap<Hash256, HeaderRec> = HashMap::new();
         // No fork may start below the highest checkpoint our best header has passed.
@@ -297,9 +299,11 @@ impl<'a> Syncer<'a> {
             below.1.truncate(MEDIAN_TIME_SPAN);
         }
         let n = batch.len() as u32;
+        let t2 = std::time::Instant::now();
         if n > 0 {
             self.db.put_headers(c, &batch)?;
         }
+        header_times_add(c, [t1 - t0, t2 - t1, t2.elapsed()], n);
         match refused {
             Some(e) => Err(e),
             None => Ok(n),
@@ -990,5 +994,42 @@ mod tests {
         assert!(matches!(&r, Err(SyncError::BadHeader { height: 6, why }) if why.contains("difficulty")), "{r:?}");
         let right = block(tip.hash(), 1, tip.header.time + 60, want, 51, sha);
         assert_eq!(s.sync_headers_once(&mut Src::new(&[&[right]])).unwrap(), 1);
+    }
+}
+
+/// Where the time of fetching headers went, a chain: asking a source and waiting for its
+/// answer (with our locator's lookups), checking the headers (proof of work, the rules, each
+/// one's lookups in the store), writing them. Summed since the last [`header_times_take`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HeaderTimes {
+    pub ask: std::time::Duration,
+    pub check: std::time::Duration,
+    pub write: std::time::Duration,
+    pub headers: u64,
+    pub batches: u64,
+}
+
+static HEADER_TIMES: std::sync::Mutex<Vec<(u16, HeaderTimes)>> = std::sync::Mutex::new(Vec::new());
+
+fn header_times_add(c: u16, d: [std::time::Duration; 3], n: u32) {
+    let mut g = HEADER_TIMES.lock().unwrap();
+    let i = g.iter().position(|x| x.0 == c).unwrap_or_else(|| {
+        g.push((c, HeaderTimes::default()));
+        g.len() - 1
+    });
+    let t = &mut g[i].1;
+    (t.ask, t.check, t.write, t.headers, t.batches) = (t.ask + d[0], t.check + d[1], t.write + d[2], t.headers + u64::from(n), t.batches + 1);
+}
+
+/// The times summed for chain `c` so far, and start again from zero.
+pub fn header_times_take(c: u16) -> HeaderTimes {
+    let mut g = HEADER_TIMES.lock().unwrap();
+    g.iter().position(|x| x.0 == c).map(|i| g.swap_remove(i).1).unwrap_or_default()
+}
+
+impl HeaderTimes {
+    /// "asking 12.0s, checking 3.4s, writing 0.6s over 5 batches": one line for the timing list.
+    pub fn text(&self) -> String {
+        format!("asking the sources {:.1}s, checking {:.1}s, writing {:.1}s over {} batches ({} headers)", self.ask.as_secs_f64(), self.check.as_secs_f64(), self.write.as_secs_f64(), self.batches, self.headers)
     }
 }

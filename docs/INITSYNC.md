@@ -374,6 +374,17 @@ pass's replay (one thread, in height order: the coin set in memory, or past its 
 the join's runs), the join's merge (one thread), the address build afterwards (its own sorted
 passes, ADDRBUILD.md).
 
+**The coin set in memory** (crate::coinset) is one record per transaction that still has coins,
+in a flat byte arena: its full txid, block number and position, and its coins (output number,
+value as varints; the script with P2PKH and P2SH packed to their 20 bytes, others as they are),
+under an open-addressing table of 8-byte slots. The coins' height comes from their block number.
+No allocation per coin; a spend rewrites the record in place and the freed bytes are taken back
+by compaction. The budget counts what the set holds (arena, table, gaps). On a synthetic
+Dogecoin-like set (20 M coins in 11.4 M transactions, skewed address reuse; `coin_set_bytes_timing`)
+it holds 87 bytes a coin (RSS) against 155 for the two hash maps it replaced, the replay's work
+per transaction is half, and the rows written at the end come from the set one at a time (peak
+1.65 GB against 5.2 GB: the older end built every row in memory first).
+
 **The build's reads are sequential.** The one pass (crate::initpass) reads the stored blocks once
 for the tx index, the rules check and the coin set while the coin set fits `ARCADE_INIT_COINS_MB`:
 no lookups at all. Past the budget, the older way looked up every input's coin in the tx index
@@ -419,10 +430,98 @@ Rough estimates, not measured on mainnet yet:
 | **total to the tip** | **~8–14 h** | not measured (the older way was estimated at ~4–7 days) |
 | today (per-block connect + indexes) | days (the first Bitcoin sync) | weeks |
 
-Then the address index builds in the background as after any catch-up.
+Then the address index builds in the background as after any catch-up. When it will match
+inputs by the sorted join, the build's one pass has already written its extract (and the ord
+stream) from its own read, so the address build reads no block (INDEXINIT.md §5, "One pass";
+`ARCADE_IX_ONE_PASS=0` turns that off).
 
 The HDD estimates are not measured. On a disk shared with a chain at its tip, the drive pacer
 (below) still makes the build wait whenever that chain falls behind.
+
+## The build's first step writes each table in its own order
+
+Step 1 (the stored blocks join the main chain) marked each header and wrote its height row in
+height order, 50,000 a batch. The headers' index is keyed by block id, so every batch touched
+pages all over it, and each header's data was read though only its index row changes: 1 h 18 min
+for Dogecoin's 6,478,039 headers on a hard drive, 28 to 30 min for Pepecoin's 1.3 M (most of
+that build). Now: the body numbers are read in id order, the height rows written in height
+order, then the marks in id order (the index row alone). Same rows as before; a header the join
+marks main always has its height row already. Not timed on a real chain yet.
+
+**Marked as stored.** Each block's index row was still written three times: by the headers phase,
+when its block was stored (its block number) and by this step (the mark). Now an init install's
+block is marked main in the write that stores it (`write_stored_as`, by height), and the join
+writes only the rows not marked yet: none on an install where the best chain kept still (the
+timing line says how many: `build main: ... (N header rows marked here, ...)`), so Dogecoin's
+6,478,039 index rows are written once less. The rows come out as before: a block that doesn't end
+on the main chain loses the mark with its body when its height's number goes to another block
+(`drop_body_in`, unless the join named it, whose undo, `init_retarget`, unmarks it as before), and
+the blocks stored above the build's height (the normal sync's) are unmarked when the build ends
+(`init_unmark_above`: the slots above base + target, a few rows). Until then a stored block
+carries the mark without its height row; only `init_retarget` reads the mark (no reader of
+headers looks at it but for `STATUS_INVALID`). Tested: the build's tables equal a normal sync's
+(`an_init_install_ends_as_a_normal_sync` also checks the join wrote no row and the tail is
+unmarked; `block_numbers_follow_heights_even_when_the_best_chain_moves`,
+`a_build_target_the_best_chain_left_is_given_up_and_its_join_undone`).
+
+## Block passes read ahead
+
+libmdbx turns the kernel's readahead off for the whole file (`MADV_RANDOM`) once chain.mdbx is
+bigger than the free memory: right for lookups, wrong for a pass over every stored block. Each
+page then comes in alone, 4 KiB per wait, and on a hard drive that wait is the platter: the
+Dogecoin build pass read 177 GB in 11.1 h (4.4 MB/s at 96% busy), and the rules check with the
+joined coins and the address/index extract were as slow. Now, while a pass over the stored
+blocks runs (the build's one pass, the rules check with the joined coins, the address build's
+and the index build's extract: `initpass`, `ixinit::read_blocks`), the parts of the map libmdbx
+set to random reads are set to sequential reads (`MADV_SEQUENTIAL`: the kernel reads ahead of
+each fault in large reads), and set back when the last pass on that file ends
+(`arcade_store::Streaming`). A file libmdbx reads ahead anyway is left alone. Only the kernel's
+hint changes; the rows are the same (tested both ways). Linux only. On unless
+`ARCADE_STREAM_READS=0`.
+
+Timed (2026-11-30, the mini's NVMe, a 448 MB test chain set to random reads as libmdbx sets a
+big file, cold page cache, 3 runs each, medians): the extract's read 0.76 s → 0.14 s, the build
+pass 0.84 s → 0.20 s. Not timed on a hard drive or a real chain yet; while a pass runs, other
+reads of the same file (lookups) also read ahead.
+
+## Progress bars
+
+`chains.status` gives a row per step (`stages`) and one figure for the whole (`overall`). The
+rows are built in `chains::status`; `crates/arcaded/src/progress.rs` finishes them. Every field
+that was there stays; these were added (2026-11-30, after a Dogecoin install whose build bar sat
+at 25 % for eleven hours and whose overall figure read 48 % with most of the work done):
+
+- `state`: `waiting`, `running` or `done`, and `waiting_for` (a row's name) on a waiting row. A
+  waiting row is at 0 %: the ord index and its riders wait for `Index init · ord`, that for
+  `Index init · extract`, an address step for the step before it, an index that starts above
+  the tip for the blocks (`Init · build` during an init install).
+- `Init · build` moves inside each of its steps (`arcade_chaindb::initprog`: put the blocks in
+  order, read every block, write the transaction index, match spends to coins, check the rules,
+  write the coin set). `step` says which (`n` of `steps`, `name`, `at`/`of` in `unit`). The bar
+  weighs the steps by what they cost: with the coin set in sorted runs, the hours of the
+  Dogecoin install (1.30, 11.13, 0.29, 0.53, 6.06, 0.10; the last two scaled by the share of the
+  blocks left when the coin set passed its memory budget); with the coin set in memory, the
+  minutes of a Pepecoin install on a hard drive (29, 5, 2.4, 0.85). The older build paths give
+  no count: there the bar is the steps done of four, as before.
+- `Init · blocks` counts the blocks stored while the headers come in, of the chain's height.
+- An index that starts part way up the chain (messages, the ledger, profiles) has `from`, `done`
+  and `total`: its bar is `done` of `total` blocks since `from` (`at`/`of` stay heights).
+- An address step not begun has no `at`/`of` (it was 0 of 0).
+- `follows` rows (the plain Headers/Blocks/Coins, the per-block indexes) count as done within 12
+  blocks of the newest: a new block a minute no longer turns the current row back to Blocks.
+- `quiet` rows repeat another row (the plain Headers/Blocks/Coins during an init install, which
+  wait for `Init · build`): windows leave them out.
+- A bar does not step back when its total grows a little (new blocks, a higher peer height): it
+  holds. A step back of a point or more (a rebuild, a reorg) is shown.
+- `eta_secs`, on a running row and on the whole: only when the pace of the last quarter hour can
+  be trusted (two minutes of samples or more, moving, its two halves within 2x of each other).
+  Samples are taken when the status is read.
+- `current`: the first running row (else the first not done).
+- `overall`: the rows in groups, the groups by what they cost in hours: the init 27 (headers 7,
+  blocks 0.6, build 19.4), the catch-up after it 1.5 (27 on a plain sync, where it is the
+  work), the address build 8, the ord build 8, any other index 0.3. An init that is done keeps
+  counting as done work. The init and catch-up figures were measured on the Dogecoin install;
+  the address and ord builds had not finished when this was written, so 8 and 8 are estimates.
 
 ## Code
 
@@ -433,6 +532,8 @@ The HDD estimates are not measured. On a disk shared with a chain at its tip, th
 - `crates/arcade-chaindb/src/rules.rs`: `replay` (spent coins read as one transaction each).
 - `crates/arcade-chaindb/src/initpass.rs`: the one pass; `crates/arcade-chaindb/src/initjoin.rs`:
   the sorted join past the coin set's budget (`ARCADE_INIT_JOIN=0`: the older lookups).
+- `crates/arcade-store/src/stream.rs`: block passes read ahead (`ARCADE_STREAM_READS=0`: off);
+  test `block_passes_read_ahead_and_give_the_same_rows`, timing `stream_reads_timing` (ignored).
 - `crates/arcaded/src/initsync.rs`: the phases in the chain thread (`with_early_blocks`: blocks
   stored during a headers round), status rows.
 - `crates/arcaded/src/psync.rs`: `run_store` (store-only, any order).

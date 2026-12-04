@@ -40,51 +40,76 @@ pub fn measure(node: &Node) -> Result<BTreeMap<String, Value>, String> {
 fn measure_as(node: &Node, yields: bool) -> Result<BTreeMap<String, Value>, String> {
     let mut chains: Vec<&'static arcade_chain::params::ChainParams> = vec![node.params];
     chains.extend(node.extra.lock().unwrap().values().map(|r| r.params));
-    let disk: BTreeMap<String, u64> = node.chain.table_sizes_all().map_err(|e| e.to_string())?.into_iter().map(|(n, _, b)| (n, b)).collect();
-    // logical[table][chain key] = key+value bytes
-    let mut logical: BTreeMap<String, BTreeMap<&'static str, u64>> = BTreeMap::new();
-    for table in disk.keys() {
-        if group_of(table).is_none() {
+    // The chains of each database file. A chain in a file of its own (chains/<key>/chain.mdbx) takes the file's
+    // table sizes as they are, from libmdbx's own counts: nothing read. Only a file several chains share has its
+    // tables' bytes split by each chain's share of the rows, and that needs its rows summed.
+    let mut files: Vec<(std::sync::Arc<arcade_store::Store>, Vec<&'static arcade_chain::params::ChainParams>)> = Vec::new();
+    for p in &chains {
+        let s = node.chain.store(p.chain_no);
+        match files.iter_mut().find(|(f, _)| f.id() == s.id()) {
+            Some((_, ps)) => ps.push(*p),
+            None => files.push((s, vec![*p])),
+        }
+    }
+    let mut out_groups: BTreeMap<&'static str, BTreeMap<&str, u64>> = BTreeMap::new();
+    for (store, ps) in &files {
+        let disk: BTreeMap<String, u64> = store.table_sizes().map_err(|e| e.to_string())?.into_iter().map(|(n, _, b)| (n, b)).collect();
+        if let [p] = ps.as_slice() {
+            let groups = out_groups.entry(p.net).or_default();
+            for (table, b) in &disk {
+                if let Some(g) = group_of(table) {
+                    *groups.entry(g).or_default() += *b;
+                }
+            }
             continue;
         }
-        for p in &chains {
-            let pre = p.chain_no.to_be_bytes().to_vec();
-            let store = node.chain.store(p.chain_no);
-            let mut after: Option<Vec<u8>> = None;
-            let mut total = 0u64;
-            let mut rows_read = 0u64;
-            loop {
-                // A table this chain's file doesn't have holds none of its rows.
-                let Ok((_, b, last)) = store.read(|r| r.sum_prefix(table, &pre, after.as_deref(), 200_000)) else { break };
-                total += b;
-                match last {
-                    Some(k) => after = Some(k),
-                    None => break,
-                }
-                std::thread::sleep(Duration::from_millis(5)); // stay out of the sync's way
-                // A catch-up or bulk build begun meanwhile goes first; the measure goes on after.
-                if yields && (rows_read / 200_000).is_multiple_of(50) {
-                    while catching_up(node) {
-                        std::thread::sleep(Duration::from_secs(60));
-                    }
-                }
-                rows_read += 200_000;
+        // logical[table][chain key] = key+value bytes
+        let mut logical: BTreeMap<String, BTreeMap<&'static str, u64>> = BTreeMap::new();
+        for table in disk.keys() {
+            if group_of(table).is_none() {
+                continue;
             }
-            logical.entry(table.clone()).or_default().insert(p.net, total);
+            for p in ps {
+                let pre = p.chain_no.to_be_bytes().to_vec();
+                let mut after: Option<Vec<u8>> = None;
+                let mut total = 0u64;
+                let mut rows_read = 0u64;
+                loop {
+                    // A table this file doesn't have holds none of its rows.
+                    let Ok((_, b, last)) = store.read(|r| r.sum_prefix(table, &pre, after.as_deref(), 200_000)) else { break };
+                    total += b;
+                    match last {
+                        Some(k) => after = Some(k),
+                        None => break,
+                    }
+                    std::thread::sleep(Duration::from_millis(5)); // stay out of the sync's way
+                    // A catch-up or bulk build begun meanwhile goes first; the measure goes on after.
+                    if yields && (rows_read / 200_000).is_multiple_of(50) {
+                        while catching_up(node) {
+                            std::thread::sleep(Duration::from_secs(60));
+                        }
+                    }
+                    rows_read += 200_000;
+                }
+                logical.entry(table.clone()).or_default().insert(p.net, total);
+            }
+        }
+        for p in ps {
+            let groups = out_groups.entry(p.net).or_default();
+            for (table, per) in &logical {
+                let all: u64 = per.values().sum();
+                let mine = per.get(p.net).copied().unwrap_or(0);
+                if all == 0 || mine == 0 {
+                    continue;
+                }
+                let share = (disk[table] as u128 * mine as u128 / all as u128) as u64;
+                *groups.entry(group_of(table).unwrap()).or_default() += share;
+            }
         }
     }
     let mut out = BTreeMap::new();
     for p in &chains {
-        let mut groups: BTreeMap<&str, u64> = BTreeMap::new();
-        for (table, per) in &logical {
-            let all: u64 = per.values().sum();
-            let mine = per.get(p.net).copied().unwrap_or(0);
-            if all == 0 || mine == 0 {
-                continue;
-            }
-            let share = (disk[table] as u128 * mine as u128 / all as u128) as u64;
-            *groups.entry(group_of(table).unwrap()).or_default() += share;
-        }
+        let groups = out_groups.remove(p.net).unwrap_or_default();
         let h = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height).unwrap_or(0);
         out.insert(p.net.to_string(), json!({"h": h, "at": arcade_app::now(), "groups": groups}));
     }

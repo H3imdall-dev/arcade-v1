@@ -10,6 +10,9 @@
 //! - All writes go through [`Store::write`], one transaction, committed or not at all.
 
 pub mod key;
+mod stream;
+
+pub use stream::Streaming;
 
 use libmdbx::{
     Database, DatabaseOptions, Mode, NoWriteMap, ReadWriteOptions, SyncMode, TableFlags,
@@ -117,6 +120,8 @@ pub struct Store {
     schema: &'static Schema,
     /// This open database's number in the process (for state kept beside it in memory).
     id: usize,
+    /// The file, as the process's memory map lists it (crate::stream).
+    path: std::path::PathBuf,
 }
 
 /// libmdbx's page-operation counters (see [`Store::page_ops`]).
@@ -154,6 +159,12 @@ static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// (a little growth). 262,144 pages = 1 GiB of 4 KB pages.
 const GC_SEARCH_PAGES: u64 = 262_144;
 
+/// Read transactions open at once, at most. libmdbx's default is 61; the index init's read-ahead
+/// (32 prefetch threads beside 32 spent-value threads, each holding a read for a whole save) plus
+/// the pass and the node's own readers (HTTP, explorer, sync) can pass that, and a reader past
+/// the limit gets MDBX_READERS_FULL.
+const MAX_READERS: u32 = 256;
+
 fn next_id() -> usize {
     NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -170,6 +181,7 @@ impl Store {
     pub fn open_sync(path: impl AsRef<Path>, schema: &'static Schema, durable: bool) -> Result<Store> {
         let opts = DatabaseOptions {
             max_tables: Some(schema.tables.len() as u64 + 1 + ADDON_TABLE_SLOTS),
+            max_readers: Some(MAX_READERS),
             no_sub_dir: true,
             rp_augment_limit: Some(GC_SEARCH_PAGES),
             mode: Mode::ReadWrite(ReadWriteOptions {
@@ -194,7 +206,7 @@ impl Store {
         if rc != 0 {
             return Err(StoreError::Other(format!("mdbx: setting page splits failed ({rc})")));
         }
-        let store = Store { db, schema, id: next_id() };
+        let store = Store { db, schema, id: next_id(), path: std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf()) };
         store.init()?;
         Ok(store)
     }
@@ -204,12 +216,13 @@ impl Store {
     pub fn open_readonly(path: impl AsRef<Path>, schema: &'static Schema) -> Result<Store> {
         let opts = DatabaseOptions {
             max_tables: Some(schema.tables.len() as u64 + 1 + ADDON_TABLE_SLOTS),
+            max_readers: Some(MAX_READERS),
             no_sub_dir: true,
             mode: Mode::ReadOnly,
             ..Default::default()
         };
         let db = Database::open_with_options(path.as_ref(), opts)?;
-        let store = Store { db, schema, id: next_id() };
+        let store = Store { db, schema, id: next_id(), path: std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf()) };
         let txn = store.db.begin_ro_txn()?;
         let meta = txn.open_table(Some(META))?;
         let name: Option<Vec<u8>> = txn.get(&meta, META_SCHEMA)?;

@@ -624,7 +624,7 @@ fn main() {
         if (a.first() == Some(&"chain") && matches!(a.get(1).copied(), Some("status") | Some("add") | Some("pause") | Some("resume"))) && v["result"]["stages"].is_array() {
             let r = &v["result"];
             println!("{} — {} · {} · {}", r["name"].as_str().unwrap_or(""), r["mode"].as_str().unwrap_or(""), r["state"].as_str().unwrap_or(""), r["indexes"].as_array().map(|x| x.iter().filter_map(|i| i.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default());
-            for st in r["stages"].as_array().unwrap() {
+            for st in r["stages"].as_array().unwrap().iter().filter(|s| s["quiet"] != true) {
                 let p = st["pct"].as_f64().unwrap_or(0.0);
                 let bar: String = "█".repeat((p / 5.0).round() as usize);
                 let per = if st["unit"] == "rows" { "rows/s" } else { "blk/s" };
@@ -633,6 +633,12 @@ fn main() {
                     Some(r) => format!("{r:.1} {per}"),
                     None if st["info"] == true => String::new(),
                     None => "measuring".into(),
+                };
+                let rate = match (st["state"].as_str(), st["waiting_for"].as_str()) {
+                    (Some("waiting"), Some(w)) => format!("waits: {w}"),
+                    (Some("waiting"), None) => "waiting".into(),
+                    (Some("done"), _) => "done".into(),
+                    _ => rate,
                 };
                 println!("  {:<34} {:<20} {:>5.1}% {:>13}  {}", st["name"].as_str().unwrap_or(""), format!("{bar:░<20}"), p, rate, st["detail"].as_str().unwrap_or(""));
             }

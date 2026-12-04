@@ -149,7 +149,7 @@ impl Sorter {
         for p in &self.runs {
             readers.push(BufReader::with_capacity(1 << 20, std::fs::File::open(p).map_err(io)?));
         }
-        let mut s = Sorted { readers, heap: BinaryHeap::new(), runs: std::mem::take(&mut self.runs) };
+        let mut s = Sorted { readers, heap: BinaryHeap::new(), runs: std::mem::take(&mut self.runs), txs_of: None };
         for i in 0..s.readers.len() {
             s.refill(i)?;
         }
@@ -161,6 +161,8 @@ pub struct Sorted {
     readers: Vec<BufReader<std::fs::File>>,
     heap: BinaryHeap<std::cmp::Reverse<(Vec<u8>, usize, Vec<u8>)>>,
     runs: Vec<PathBuf>,
+    /// Records keyed by a whole txid read as this chain's tx index rows ([`Sorted::into_txs_rows`]).
+    txs_of: Option<u16>,
 }
 
 impl Sorted {
@@ -171,7 +173,7 @@ impl Sorted {
         for p in &runs {
             readers.push(BufReader::with_capacity(1 << 20, std::fs::File::open(p).map_err(io)?));
         }
-        let mut s = Sorted { readers, heap: BinaryHeap::new(), runs };
+        let mut s = Sorted { readers, heap: BinaryHeap::new(), runs, txs_of: None };
         for i in 0..s.readers.len() {
             s.refill(i)?;
         }
@@ -183,6 +185,17 @@ impl Sorted {
         let mut s = Sorted::from_runs(runs)?;
         s.runs.clear();
         Ok(s)
+    }
+
+    /// Records keyed by a whole txid, valued block number | position (the address build's `t`
+    /// runs, crate::ixinit), read as chain `c`'s tx index rows: each key cut to the txid's first
+    /// 12 bytes under the chain's prefix (`k_txs`), the value as it is. A txid's first bytes
+    /// sort as the txid does, so the rows still come in key order; rows of one key may come in
+    /// another order than from runs of their own, which TXS (every value of a key kept, sorted
+    /// by value) doesn't see.
+    pub(crate) fn into_txs_rows(mut self, c: u16) -> Sorted {
+        self.txs_of = Some(c);
+        self
     }
 
     fn refill(&mut self, i: usize) -> Result<()> {
@@ -202,7 +215,13 @@ impl Sorted {
     pub fn next_kv(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let Some(std::cmp::Reverse((k, i, v))) = self.heap.pop() else { return Ok(None) };
         self.refill(i)?;
-        Ok(Some((k, v)))
+        match self.txs_of {
+            Some(c) => {
+                let t12: &[u8; 12] = k.get(..12).and_then(|x| x.try_into().ok()).ok_or_else(|| err("a txid shorter than 12 bytes in the runs"))?;
+                Ok(Some((k_txs(c, t12), v)))
+            }
+            None => Ok(Some((k, v))),
+        }
     }
 }
 
@@ -288,6 +307,15 @@ impl ChainDb {
                 let mut rec = header_rec(w, c, &hash)?.ok_or_else(|| err(format!("block {hash}: its header is not in our header chain")))?;
                 if rec.b == 0 {
                     rec.b = if by_height { crate::initsync::init_slot(w, params, rec.height)? } else { next_b(w, c)? };
+                    // An init install's block is marked main as it is stored, in the one write
+                    // of its index row that sets its number: the build's join (join_main) then
+                    // finds the rows of its main chain as it would leave them and writes none of
+                    // them again. A block that doesn't end on the main chain is unmarked when its
+                    // slot goes to another block (crate::initsync::drop_body_in) or, above the
+                    // build's height, when the build ends (crate::initsync::init_unmark_above).
+                    if by_height && rec.status == STATUS_HEADER {
+                        rec.status = STATUS_MAIN;
+                    }
                     w.put(BLOCK_META, &k_block(c, rec.b), &block_meta(blk))?;
                     for (p, tx) in blk.txs.iter().enumerate() {
                         w.put(BLOCK_TX, &k_block_tx(c, rec.b, p as u32), &tx.raw)?;
@@ -342,6 +370,7 @@ impl ChainDb {
             })?;
             n += batch.len() as u64;
             note(format!("transaction index: {n} rows written"));
+            crate::initprog::at(c, "txs", n);
         }
         Ok(n)
     }
@@ -598,28 +627,85 @@ impl ChainDb {
         Ok(rep)
     }
 
-    /// Heights base+1.. of `path` become the main chain (HEIGHT rows, header status).
-    pub(crate) fn join_main(&self, params: &ChainParams, path: &[Hash256], base: u32) -> Result<()> {
+    /// Heights base+1.. of `path` become the main chain (HEIGHT rows, header status). The number
+    /// of header index rows written: an index row already marked main at its height (an init
+    /// install marks its blocks as it stores them) is left as it is.
+    pub(crate) fn join_main(&self, params: &ChainParams, path: &[Hash256], base: u32) -> Result<u64> {
+        const CHUNK: usize = 50_000;
         let c = params.chain_no;
-        for (i, chunk) in path.chunks(50_000).enumerate() {
+        let rows = 2 * path.len() as u64;
+        // Each table in its own key order. The headers' index is keyed by block id: marked in
+        // height order, every batch touched pages all over it (and read each header's data, of
+        // which only the index row changes); in id order a batch's rows lie side by side. The
+        // height rows are keyed by height: written first, in that order, so a header the join
+        // marks main always has its height row, whenever the join is cut short. (An init
+        // install's blocks come marked as they were stored: their height rows come here.)
+        let mut order: Vec<u32> = (0..path.len() as u32).collect();
+        order.sort_unstable_by_key(|i| path[*i as usize].0);
+        // 1. Each block's body number (nothing written yet: a block not stored refuses it all),
+        // and whether its index row is marked main at its height already.
+        let mut bs = vec![0u32; path.len()];
+        let mut marked = vec![false; path.len()];
+        for chunk in order.chunks(CHUNK) {
+            let got = self.store(c).read(|r| {
+                let mut got = Vec::with_capacity(chunk.len());
+                for i in chunk {
+                    let h = &path[*i as usize];
+                    let ix = r.get(HEADERS, &k_header(c, &h.0))?.ok_or_else(|| err("header missing"))?;
+                    let b = be_u32(&ix, 4);
+                    if b == 0 {
+                        return Err(err(format!("block {h} at {} is not stored", base + 1 + *i)));
+                    }
+                    got.push((b, ix.len() == 9 && be_u32(&ix, 0) == base + 1 + *i && ix[8] == STATUS_MAIN));
+                }
+                Ok(got)
+            })?;
+            for (i, (b, m)) in chunk.iter().zip(got) {
+                bs[*i as usize] = b;
+                marked[*i as usize] = m;
+            }
+        }
+        // 2. The height rows, in height order.
+        for (i, chunk) in path.chunks(CHUNK).enumerate() {
             self.wstore(c)?.write(|w| {
                 for (j, h) in chunk.iter().enumerate() {
-                    let height = base + 1 + (i * 50_000 + j) as u32;
-                    let mut rec = header_rec(w, c, h)?.ok_or_else(|| err("header missing"))?;
-                    if rec.b == 0 {
-                        return Err(err(format!("block {h} at {height} is not stored")));
-                    }
-                    rec.status = STATUS_MAIN;
-                    rec.height = height;
-                    w.put(HEADERS, &k_header(c, &h.0), &rec.index_value())?;
+                    let at = i * CHUNK + j;
                     let mut hv = h.0.to_vec();
-                    hv.extend_from_slice(&rec.b.to_be_bytes());
-                    w.put(HEIGHT, &k_height(c, height), &hv)?;
+                    hv.extend_from_slice(&bs[at].to_be_bytes());
+                    w.put(HEIGHT, &k_height(c, base + 1 + at as u32), &hv)?;
                 }
                 Ok(())
             })?;
+            crate::initprog::set(c, "main", ((i + 1) * CHUNK).min(path.len()) as u64, rows, "rows");
         }
-        Ok(())
+        // 3. The main-chain marks, in id order (the rows not marked already).
+        let mut written = 0u64;
+        for (n, chunk) in order.chunks(CHUNK).enumerate() {
+            let chunk: Vec<u32> = chunk.iter().copied().filter(|i| !marked[*i as usize]).collect();
+            written += chunk.len() as u64;
+            if !chunk.is_empty() {
+                self.wstore(c)?.write(|w| {
+                    for i in &chunk {
+                        let h = &path[*i as usize];
+                        let height = base + 1 + *i;
+                        let mut ix = w.get(HEADERS, &k_header(c, &h.0))?.ok_or_else(|| err("header missing"))?.to_vec();
+                        if ix.len() == 9 && be_u32(&ix, 0) == height {
+                            ix[8] = STATUS_MAIN;
+                            w.put(HEADERS, &k_header(c, &h.0), &ix)?;
+                            continue;
+                        }
+                        // (A header kept under another height: its whole record, as before.)
+                        let mut rec = header_rec(w, c, h)?.ok_or_else(|| err("header missing"))?;
+                        rec.status = STATUS_MAIN;
+                        rec.height = height;
+                        w.put(HEADERS, &k_header(c, &h.0), &rec.index_value())?;
+                    }
+                    Ok(())
+                })?;
+            }
+            crate::initprog::set(c, "main", (path.len() + ((n + 1) * CHUNK).min(path.len())) as u64, rows, "rows");
+        }
+        Ok(written)
     }
 
     /// Compare a coin set (OUTPUTS keys and values, in key order) with the stored one; with
@@ -713,6 +799,7 @@ impl ChainDb {
                 })?;
             }
             note(format!("coin set: {} same, {} added, {} removed, {} changed", d.same, d.added, d.removed, d.changed));
+            crate::initprog::at(c, "coins", d.same + d.added + d.changed);
             if let Some(l) = last {
                 after = Some(l);
             }

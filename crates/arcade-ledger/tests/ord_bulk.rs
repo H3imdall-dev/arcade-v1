@@ -562,6 +562,100 @@ fn one_read_feeds_the_addresses_and_ord() {
     }
 }
 
+/// The shared read cut short (docs/INDEXINIT.md §5): after a checkpoint, part way into the next round, after the
+/// read's last one; the ChainDb dropped and opened again. The address build goes on from the record, the ord
+/// stream with it (its span files past the checkpoint gone), and the ord tables, journals and address rows equal
+/// an uncut build's, with no scratch left.
+#[test]
+fn the_shared_read_goes_on_after_a_restart() {
+    let ch = wonky_chain();
+    let want = walked(&ch);
+    let c = ch.p.chain_no;
+    let n = ch.blocks.len() as u32 - 1;
+    let settled = n - 1000;
+    let live = tempfile::tempdir().unwrap();
+    let ldb = ChainDb::open(live.path().join("chain.mdbx")).unwrap();
+    ch.connect(&ldb, &ch.blocks);
+    let ck = 150u32;
+    for (cut, more, from) in [(1u32, 0u32, ck + 1), (1, 60, ck + 1), (3, 100, 3 * ck + 1), (n.div_ceil(ck), 0, n), (n.div_ceil(ck) + 1, 0, n)] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+            db.set_addresses_off(c).unwrap();
+            ch.connect(&db, &ch.blocks);
+            db.set_addresses_on(c).unwrap();
+        }
+        let tmp = dir.path().join("tmp");
+        {
+            let db = open(dir.path(), &ch);
+            db.set_ix_checkpoint(ck);
+            db.ix_cut_after(cut, more);
+            assert!(!db.build_addresses(ch.p, &tmp, &AtomicBool::new(false), &mut |_| {}).unwrap(), "cut after record {cut}");
+        }
+        let db = open(dir.path(), &ch);
+        db.set_ix_checkpoint(ck);
+        if from < n {
+            assert!(matches!(db.index_init_plan(ch.p, "ord.v1", false, false).unwrap(), Plan::Wait { tap: true, .. }), "the stream waits for the read to go on");
+        }
+        let mut went_on = None;
+        assert!(db.build_addresses(ch.p, &tmp, &AtomicBool::new(false), &mut |s| {
+            if let Some(x) = s.split("going on from block ").nth(1) {
+                went_on = x.split(' ').next().and_then(|h| h.parse::<u32>().ok());
+            }
+        }).unwrap());
+        assert_eq!(went_on, Some(from), "cut after record {cut}, {more} heights more");
+        assert!(dir.path().join("indexinit").join("meta").exists(), "cut after record {cut}: the stream is whole");
+        assert_eq!(db.index_init_plan(ch.p, "ord.v1", false, false).unwrap(), Plan::Pass { from: 1, to: settled });
+        assert_eq!(run(&db, &ch, Duration::from_secs(5)), Ran::Done { blocks: settled as u64 });
+        walk_rest(&db, &ch);
+        same(&index_rows(&db), &want, &format!("cut after record {cut}, {more} heights more"));
+        for t in ["core.v2.script_hist", "core.v2.by_script", "core.v2.spends"] {
+            assert_eq!(db.scan_all(t).unwrap(), ldb.scan_all(t).unwrap(), "cut after record {cut}: {t}");
+        }
+        let left: Vec<String> = std::fs::read_dir(&tmp).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert!(left.is_empty(), "cut after record {cut}: scratch left {left:?}");
+    }
+}
+
+/// The init build's one pass writes the address build's extract and the ord stream from its own read: the
+/// address build goes on with its merges, finishes the stream, and the ord pass and address rows equal those of
+/// builds that read the blocks again.
+#[test]
+fn the_init_pass_feeds_the_addresses_and_ord() {
+    let ch = wonky_chain();
+    let want = walked(&ch);
+    let c = ch.p.chain_no;
+    let settled = ch.blocks.len() as u32 - 1 - 1000;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+        db.set_addresses_off(c).unwrap();
+        ch.connect(&db, &ch.blocks);
+        db.set_addresses_on(c).unwrap();
+    }
+    let tmp = dir.path().join("tmp");
+    let db = open(dir.path(), &ch);
+    db.set_ix_one_pass(c, Some(tmp.clone()));
+    assert!(db.ix_one_pass_read(ch.p, &dir.path().join("pass")).unwrap().1, "extracted");
+    assert!(matches!(db.index_init_plan(ch.p, "ord.v1", false, false).unwrap(), Plan::Wait { tap: true, .. }));
+    let mut read = false;
+    assert!(db.build_addresses(ch.p, &tmp, &AtomicBool::new(false), &mut |s| read |= s.contains("reading the stored blocks")).unwrap());
+    assert!(!read, "the address build read no block");
+    assert!(dir.path().join("indexinit").join("meta").exists(), "the stream is whole");
+    assert_eq!(db.index_init_plan(ch.p, "ord.v1", false, false).unwrap(), Plan::Pass { from: 1, to: settled });
+    assert_eq!(run(&db, &ch, Duration::from_secs(5)), Ran::Done { blocks: settled as u64 });
+    walk_rest(&db, &ch);
+    same(&index_rows(&db), &want, "stream from the init pass");
+    let live = tempfile::tempdir().unwrap();
+    let ldb = ChainDb::open(live.path().join("chain.mdbx")).unwrap();
+    ch.connect(&ldb, &ch.blocks);
+    for t in ["core.v2.script_hist", "core.v2.by_script", "core.v2.spends"] {
+        assert_eq!(db.scan_all(t).unwrap(), ldb.scan_all(t).unwrap(), "{t}");
+    }
+    let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().flatten().map(|e| e.path()).collect();
+    assert!(left.is_empty(), "scratch left {left:?}");
+}
+
 /// While a pass writes an index its walk stands still, and near the tip nothing is built in bulk.
 #[test]
 fn near_the_tip_the_index_is_walked() {

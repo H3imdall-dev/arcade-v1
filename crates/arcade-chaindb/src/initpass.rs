@@ -7,9 +7,9 @@
 //!
 //! - **readers** (several threads, a few heights at a time) read and parse each block, and write
 //!   its tx index rows into sorted run files;
-//! - **the replay** (one thread, in height order) keeps the coin set in memory, keyed the way
-//!   the stored coins are (block number, position, output), with the place of each transaction
-//!   that still has coins by its txid. Every input finds its coin there, with no lookup in the
+//! - **the replay** (one thread, in height order) keeps the coin set in memory (crate::coinset:
+//!   each transaction that still has coins by its full txid, with its place, block number and
+//!   position, and its coins packed in one flat arena; the budget counts what it holds). Every input finds its coin there, with no lookup in the
 //!   tx index, and the block goes on to the checkers with the coins it spends;
 //! - **checkers** (the rules check's threads) check the blocks against the chain's rules, each
 //!   with its spent coins, as `rules::replay` does.
@@ -33,7 +33,7 @@
 //! coins from the feed.
 
 use crate::coreimport::Sorted;
-use crate::db::{encode_coin, is_unspendable, raw_block_at, ChainDb};
+use crate::db::{is_unspendable, raw_block_at, ChainDb};
 use crate::ixinit::{rec, Buf, Runs};
 use crate::rules::{Report, Spent};
 use crate::schema::*;
@@ -41,7 +41,8 @@ use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256};
 use arcade_store::key::be_u32;
 use arcade_store::{Result, StoreError};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::coinset::CoinSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -51,9 +52,23 @@ use std::time::{Duration, Instant};
 const CHUNK: u32 = if cfg!(test) { 3 } else { 16 };
 /// Bytes of read blocks waiting for the replay before readers ahead of it wait.
 const WINDOW: usize = if cfg!(test) { 4000 } else { 512 << 20 };
-/// Memory a coin and a transaction with coins take in the replay (roughly, beyond the coin's bytes).
-const COIN_COST: usize = 80;
-const TX_COST: usize = 72;
+
+/// The coin set's budget beside the address build's extract (`extract` bytes, crate::ixinit::
+/// OnePass::mem, ~3 GB at 8 readers) on a machine with `mem` bytes of memory: its own when both
+/// fit in half of it, else the extract's bytes come out of it (as when the memory isn't known).
+pub(crate) fn beside_extract(budget: usize, extract: usize, mem: Option<u64>) -> usize {
+    match mem {
+        Some(m) if (budget as u64).saturating_add(extract as u64) <= m / 2 => budget,
+        _ => budget.saturating_sub(extract),
+    }
+}
+
+/// The machine's memory in bytes (/proc/meminfo MemTotal; None elsewhere).
+pub(crate) fn mem_total() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = s.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
+}
 
 fn err(s: impl Into<String>) -> StoreError {
     StoreError::Other(s.into())
@@ -87,8 +102,8 @@ pub(crate) struct Plan {
 pub(crate) enum Coins {
     /// Not asked for.
     Off,
-    /// The coin set as OUTPUTS rows, in key order.
-    Mem(Vec<(Vec<u8>, Vec<u8>)>),
+    /// The coin set as OUTPUTS rows, in key order (made as they are read).
+    Mem(crate::coinset::Rows),
     /// Over the memory budget at this height: built no further.
     Over(u32),
     /// Over the memory budget, carried on in sorted runs (crate::initjoin) from `Emit::at`.
@@ -106,14 +121,6 @@ pub(crate) struct Passed {
     pub deferred: Vec<u32>,
     pub stopped: bool,
     pub took: Duration,
-}
-
-/// A transaction that still has coins: where it is, how many are left, whether it is a HogEx.
-struct Live {
-    b: u32,
-    p: u32,
-    left: u32,
-    hogex: bool,
 }
 
 /// A read block on its way to the replay.
@@ -178,32 +185,11 @@ fn spent_of(v: &[u8], pegout: bool) -> Spent<'_> {
 
 /// The coin set in memory at block `at`, written to the join's runs (crate::initjoin): each
 /// transaction with coins left by its txid, an older copy of a txid made again straight into the
-/// coin set (nothing can spend it). The memory goes back as it is written.
-fn spill(dir: &Path, c: u16, at: u32, mut live: HashMap<[u8; 32], Live>, mut coins: HashMap<[u8; 12], Box<[u8]>>) -> Result<crate::initjoin::Emit> {
+/// coin set (nothing can spend it). The memory goes back once it is written.
+fn spill(dir: &Path, c: u16, at: u32, set: CoinSet) -> Result<crate::initjoin::Emit> {
     let mut e = crate::initjoin::Emit::new(dir, c, at)?;
-    for (txid, l) in live.drain() {
-        let (mut found, mut vout) = (0u32, 0u32);
-        while found < l.left {
-            if let Some(x) = coins.remove(&pos_key(l.b, l.p, vout)) {
-                let h = u32::from_le_bytes(x[8..12].try_into().unwrap());
-                e.output(&txid, vout, h, l.b, l.p, l.hogex, &x)?;
-                found += 1;
-            }
-            vout = vout.checked_add(1).ok_or_else(|| err("the coin set in memory lost track of a transaction's coins"))?;
-        }
-    }
-    for (k, x) in coins.drain() {
-        e.kept(be_u32(&k, 0), be_u32(&k, 4), be_u32(&k, 8), &x)?;
-    }
+    set.for_each(&mut |x| if x.kept { e.kept(x.b, x.p, x.vout, x.full) } else { e.output(x.txid, x.vout, x.height, x.b, x.p, x.hogex, x.full) })?;
     Ok(e)
-}
-
-fn pos_key(b: u32, p: u32, vout: u32) -> [u8; 12] {
-    let mut k = [0u8; 12];
-    k[..4].copy_from_slice(&b.to_be_bytes());
-    k[4..8].copy_from_slice(&p.to_be_bytes());
-    k[8..].copy_from_slice(&vout.to_be_bytes());
-    k
 }
 
 impl ChainDb {
@@ -211,12 +197,24 @@ impl ChainDb {
     /// and the coin set (see the module notes). Nothing is written to the database. A stop
     /// returns `stopped` with the rules check's progress; a block not stored here is an error.
     pub(crate) fn init_pass(&self, params: &ChainParams, plan: &Plan, tmp: &Path, stop: &AtomicBool, note: &mut dyn FnMut(String)) -> Result<Passed> {
+        self.init_pass_with(params, plan, None, tmp, stop, note)
+    }
+
+    /// As [`ChainDb::init_pass`]; with `extract` its readers also write the address build's
+    /// step 1 rows of each block they read (crate::ixinit::OnePass), from the same parse.
+    pub(crate) fn init_pass_with(&self, params: &ChainParams, plan: &Plan, extract: Option<&crate::ixinit::OnePass<'_>>, tmp: &Path, stop: &AtomicBool, note: &mut dyn FnMut(String)) -> Result<Passed> {
         let c = params.chain_no;
         let t0 = Instant::now();
         let to = plan.to;
         std::fs::create_dir_all(tmp).map_err(|e| err(e.to_string()))?;
         let from = plan.from.max(1);
+        // Read ahead while the pass runs (arcade_store::Streaming).
+        let _streaming = self.streaming(c);
         let runs = Runs::new(tmp, &format!("txs-{c}"));
+        // The tx index rows from the address build's extract when it reads the same blocks: its
+        // `t` runs hold them (txid -> block number | position, sorted by txid, which sorts as the
+        // tx index's 12-byte keys do), so they are not sorted and written a second time.
+        let txs_by_extract = extract.filter(|x| plan.txs_from.is_some_and(|f| f <= from) && x.covers(from, to));
         let ready = Mutex::new(Ready { next: from, ..Default::default() });
         let cv = Condvar::new();
         let next = AtomicU32::new(from);
@@ -240,6 +238,7 @@ impl ChainDb {
         };
         let read = || -> Result<()> {
             let mut buf = Buf::new(&runs);
+            let mut xst = extract.map(|x| x.state());
             loop {
                 if halt.load(Ordering::Relaxed) {
                     break;
@@ -263,7 +262,10 @@ impl ChainDb {
                 })?;
                 for (h, hash, b, raw) in got {
                     let blk = Block::parse_with(&raw, &params.format).map_err(|e| err(format!("block {h} does not parse: {e}")))?;
-                    if plan.txs_from.is_some_and(|f| h >= f) {
+                    if let (Some(x), Some(st)) = (extract, xst.as_mut()) {
+                        x.block(st, h, b, &blk.txs)?;
+                    }
+                    if txs_by_extract.is_none() && plan.txs_from.is_some_and(|f| h >= f) {
                         for (p, tx) in blk.txs.iter().enumerate() {
                             let mut bp = b.to_be_bytes().to_vec();
                             bp.extend_from_slice(&(p as u32).to_be_bytes());
@@ -285,6 +287,9 @@ impl ChainDb {
                     drop(q);
                     cv.notify_all();
                 }
+            }
+            if let (Some(x), Some(st)) = (extract, xst.take()) {
+                x.done(st)?;
             }
             buf.flush()
         };
@@ -308,9 +313,7 @@ impl ChainDb {
             }
         };
         // The replay, on this thread.
-        let mut live: HashMap<[u8; 32], Live> = HashMap::new();
-        let mut coins: HashMap<[u8; 12], Box<[u8]>> = HashMap::new();
-        let mut mem = 0usize;
+        let mut set = CoinSet::new();
         let mut missing = 0u64;
         let mut over: Option<u32> = None;
         let mut deferred: Vec<u32> = Vec::new();
@@ -346,9 +349,10 @@ impl ChainDb {
                         (Some(e), _) => format!(" · coin set in sorted runs from block {}", e.at),
                         (None, Some(_)) => String::new(),
                         (None, None) if plan.feed.is_some() => String::new(),
-                        (None, None) => format!(" · {} coins", coins.len()),
+                        (None, None) => format!(" · {} coins", set.len()),
                     };
                     note(format!("{what}: block {h} of {to}{held}{rules}"));
+                    crate::initprog::set(c, if plan.feed.is_some() { "rules" } else { "pass" }, u64::from(h + 1 - from), u64::from(to + 1 - from), "blocks");
                     last = Instant::now();
                 }
                 if let Some(e) = emit.as_mut() {
@@ -397,24 +401,14 @@ impl ChainDb {
                 }
                 let mut spent: Vec<Vec<(Box<[u8]>, bool)>> = Vec::with_capacity(if check_it { blk.txs.len() } else { 0 });
                 let mut lacks = false;
+                set.block(b, h);
                 for (p, tx) in blk.txs.iter().enumerate() {
                     let mut sv = Vec::new();
                     if !tx.is_coinbase() {
                         for i in &tx.inputs {
-                            let vout = i.prevout.vout;
-                            let coin = live.get_mut(&i.prevout.txid.0).and_then(|l| {
-                                let x = coins.remove(&pos_key(l.b, l.p, vout))?;
-                                l.left -= 1;
-                                Some((x, l.hogex && vout > 0, l.left == 0))
-                            });
-                            match coin {
-                                Some((x, pegout, last_one)) => {
-                                    mem = mem.saturating_sub(x.len() + COIN_COST);
-                                    if last_one {
-                                        live.remove(&i.prevout.txid.0);
-                                        mem = mem.saturating_sub(TX_COST);
-                                    }
-                                    if check_it {
+                            match set.spend(&i.prevout.txid.0, i.prevout.vout, check_it) {
+                                Some((x, pegout)) => {
+                                    if let Some(x) = x {
                                         sv.push((x, pegout));
                                     }
                                 }
@@ -428,23 +422,13 @@ impl ChainDb {
                     if check_it {
                         spent.push(sv);
                     }
-                    let coinbase = tx.is_coinbase() || tx.is_coinstake();
-                    let mut left = 0u32;
+                    // A txid made again (BIP30) takes over: the older copy's coins stay, unspendable.
                     for (vout, o) in tx.outputs.iter().enumerate() {
-                        if is_unspendable(o.value, &o.script_pubkey) {
-                            continue;
-                        }
-                        let x = full_coin(o.value, h, coinbase, &o.script_pubkey);
-                        mem += x.len() + COIN_COST;
-                        coins.insert(pos_key(b, p as u32, vout as u32), x);
-                        left += 1;
-                    }
-                    if left > 0 {
-                        // A txid made again (BIP30) takes over: the older copy's coins stay, unspendable.
-                        if live.insert(tx.txid.0, Live { b, p: p as u32, left, hogex: tx.hogex }).is_none() {
-                            mem += TX_COST;
+                        if !is_unspendable(o.value, &o.script_pubkey) {
+                            set.push_coin(vout as u32, o.value, &o.script_pubkey);
                         }
                     }
+                    set.finish_tx(&tx.txid.0, b, p as u32, tx.hogex, tx.is_coinbase() || tx.is_coinstake())?;
                 }
                 if check_it {
                     let mut k = checks.lock().unwrap();
@@ -459,15 +443,21 @@ impl ChainDb {
                         }
                     }
                 }
-                if mem > plan.budget {
+                set.tidy();
+                if set.bytes() > plan.budget && set.garbage() >= plan.budget / 16 {
+                    // What the gaps hold back first, when it is worth a compaction: close under
+                    // the budget the set would be compacted block after block.
+                    set.compact();
+                }
+                if set.bytes() > plan.budget || set.full() {
                     over = Some(h);
                     if let (Some(dir), true) = (&plan.join, plan.coins) {
                         note(format!("the coin set is over its memory budget (ARCADE_INIT_COINS_MB) at block {h}: it goes on in sorted runs"));
-                        emit = Some(spill(dir, c, h, std::mem::take(&mut live), std::mem::take(&mut coins))?);
+                        emit = Some(spill(dir, c, h, std::mem::take(&mut set))?);
+                        crate::initprog::spill(c, u64::from(to - h), u64::from(to + 1 - from));
                         continue;
                     }
-                    live = HashMap::new();
-                    coins = HashMap::new();
+                    set = CoinSet::new();
                     note(format!("the coin set is over its memory budget (ARCADE_INIT_COINS_MB) at block {h}: the pass goes on for the tx index only"));
                     if plan.txs_from.is_none() {
                         abort(None);
@@ -504,23 +494,15 @@ impl ChainDb {
         let coins = match (over, emit) {
             (Some(_), Some(e)) if !stopped => Coins::Join(Box::new(e)),
             (Some(h), _) => Coins::Over(h),
-            (None, _) if plan.coins && !stopped => {
-                let mut v: Vec<(Vec<u8>, Vec<u8>)> = coins
-                    .into_iter()
-                    .map(|(k, x)| {
-                        let mut key = c.to_be_bytes().to_vec();
-                        key.extend_from_slice(&k);
-                        let s = spent_of(&x, false);
-                        (key, encode_coin(s.value, s.height, s.coinbase, s.script))
-                    })
-                    .collect();
-                v.sort_unstable();
-                Coins::Mem(v)
-            }
+            (None, _) if plan.coins && !stopped => Coins::Mem(set.into_rows(c)),
             (None, _) => Coins::Off,
         };
         Ok(Passed {
-            txs: if plan.txs_from.is_some() && !stopped { Some(runs.sorted()?) } else { None },
+            txs: match txs_by_extract {
+                _ if plan.txs_from.is_none() || stopped => None,
+                Some(x) => Some(x.txs_rows()?),
+                None => Some(runs.sorted()?),
+            },
             coins,
             missing,
             rules: rules_from.map(|_| report),

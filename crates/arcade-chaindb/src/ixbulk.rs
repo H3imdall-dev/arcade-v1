@@ -47,7 +47,7 @@
 use crate::db::{ChainDb, UNDO_DEPTH};
 use crate::indexer::{Indexer, SparseCtx};
 use crate::schema::*;
-use crate::undo::{Logged, Overlay};
+use crate::undo::{Frozen, Logged, Overlay};
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Hash256, Tx};
 use arcade_store::key::be_u32;
@@ -67,6 +67,9 @@ const READ_BLOCKS: u32 = if cfg!(test) { 5 } else { 20_000 };
 /// (new blocks) wait while it is written.
 const FLUSH_MB: u64 = 4096;
 /// The pass writes what it holds in memory at least this often (a crash loses no more).
+/// Threads reading spent values ahead of the pass, and the window of blocks they read at a time.
+const VALUE_THREADS: usize = 32;
+const VALUE_WINDOW: u32 = if cfg!(test) { 7 } else { 5_000 };
 const CHECKPOINT: Duration = Duration::from_secs(15 * 60);
 /// Threads reading ahead the pages a write of the overlay touches (ARCADE_INDEX_INIT_PREFETCH):
 /// about a spinning disk's command queue (NCQ, 32).
@@ -91,6 +94,9 @@ fn io(e: std::io::Error) -> StoreError {
 /// A pass's resume files, in its stream's folder (gone with it): the live set and the key
 /// filters as of its last write, so a start after a stop reads neither from the store again.
 const LIVE_FILE: &str = "resume.live";
+/// The resume files as of a write still running: put in place of the two once it has landed.
+const LIVE_NEXT: &str = "resume.live.next";
+const FILTERS_NEXT: &str = "resume.filters.next";
 const FILTERS_FILE: &str = "resume.filters";
 /// Version 2: 40-bit fingerprints, 9 bytes a coin. A version 1 file (64-bit, a hash map's) is
 /// not read: the start then reads the live set from the index's table, as before there were files.
@@ -163,6 +169,36 @@ fn load_live(path: &Path, tag: &[u8], limit: u64) -> Option<Live> {
         live.add(f, c);
     }
     (u64r(&mut r)? == sum && live.len() == len).then_some(live)
+}
+
+/// A write of an overlay's rows ([`Overlay::freeze`]) the bulk pass has set going.
+struct WriteJob {
+    rows: std::sync::Arc<Frozen>,
+    /// The direct build's record, stored in the same write.
+    dstate: Option<Vec<u8>>,
+    /// Its blocks: `was`..`next`.
+    was: u32,
+    next: u32,
+    /// Time taken setting it going (journals, index-file runs, resume files).
+    prep_secs: f64,
+    /// Its resume files were written (beside the ones in use).
+    saved: bool,
+}
+
+/// A write's outcome: rows, seconds, read-ahead seconds and its figures line.
+struct WriteOut {
+    rows: u64,
+    secs: f64,
+    ahead_secs: f64,
+    line: Option<String>,
+}
+
+/// How the bulk pass's loop ended.
+enum Exit {
+    Done,
+    Stopped,
+    /// The live set outgrew its memory: the walk goes on from here.
+    GaveUp,
 }
 
 /// This thread's major page faults so far (pages its reads had to fetch from disk); 0 where
@@ -449,9 +485,39 @@ pub(crate) struct Shared {
     pub(crate) direct: Mutex<Option<crate::ixconv::Options>>,
     /// The direct write's progress: (chain, "addresses" | "ord") -> rows.
     pub(crate) direct_progress: Mutex<HashMap<(u16, &'static str), PhaseProgress>>,
+    /// The address build's step 1 keeps checkpoints to go on from after a restart
+    /// (crate::ixinit, docs/INDEXINIT.md §5): 0 by ARCADE_IX_RESUME, 1 no, 2 yes.
+    pub(crate) ix_resume: std::sync::atomic::AtomicU8,
+    /// Heights between those checkpoints when set otherwise (tests; 0: the default).
+    pub(crate) ix_checkpoint: AtomicU32,
+    /// Tests: after this many checkpoint records, read this many heights more and leave as a
+    /// crash would (records << 32 | heights; 0: never).
+    pub(crate) ix_cut: AtomicU64,
+    /// The init build's one pass also writes the address build's extract (crate::ixinit::OnePass):
+    /// 0 by ARCADE_IX_ONE_PASS, 1 no, 2 yes.
+    pub(crate) one_pass_on: std::sync::atomic::AtomicU8,
+    /// Chains whose address build will take the join, with the folder of its run files (the node
+    /// sets it before an init build).
+    pub(crate) one_pass_tmp: Mutex<HashMap<u16, PathBuf>>,
 }
 
 impl Shared {
+    pub(crate) fn one_pass(&self) -> bool {
+        match self.one_pass_on.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => std::env::var("ARCADE_IX_ONE_PASS").map(|v| v != "0").unwrap_or(true),
+        }
+    }
+
+    pub(crate) fn ix_resume(&self) -> bool {
+        match self.ix_resume.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => std::env::var("ARCADE_IX_RESUME").map(|v| v != "0").unwrap_or(true),
+        }
+    }
+
     pub(crate) fn reread(&self) -> bool {
         match self.reread.load(Ordering::Relaxed) {
             1 => false,
@@ -507,6 +573,19 @@ fn span_file(dir: &Path, first: u32) -> PathBuf {
     dir.join(format!("o-{first:010}.span"))
 }
 
+/// The span files in a stream's folder, by first height.
+fn span_files(dir: &Path) -> Result<Vec<(u32, PathBuf)>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).map_err(io)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(first) = name.strip_prefix("o-").and_then(|n| n.strip_suffix(".span")).and_then(|n| n.parse::<u32>().ok()) {
+            out.push((first, e.path()));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// Writes a stream from block readers (several threads, each with its own [`TapState`]).
 pub(crate) struct Tap<'p> {
     dir: PathBuf,
@@ -543,6 +622,33 @@ impl<'p> Tap<'p> {
         std::fs::create_dir_all(dir).map_err(io)?;
         let slim = !reread && ix.bulk().is_some_and(|b| b.slim(params));
         Ok(Tap { dir: dir.to_path_buf(), name: ix.name().to_string(), ix, params, slim, from, to })
+    }
+
+    /// A stream begun before a restart (docs/INDEXINIT.md §5): its span files of heights up to
+    /// `h` are kept, any later ones (a read cut short) go.
+    fn reopen(dir: &Path, ix: Arc<dyn Indexer>, params: &'p ChainParams, from: u32, to: u32, slim: bool, h: u32) -> Result<Tap<'p>> {
+        std::fs::create_dir_all(dir).map_err(io)?;
+        for (first, p) in span_files(dir)? {
+            if first > h {
+                std::fs::remove_file(p).map_err(io)?;
+            }
+        }
+        let _ = std::fs::remove_file(dir.join("meta.tmp"));
+        Ok(Tap { dir: dir.to_path_buf(), name: ix.name().to_string(), ix, params, slim, from, to })
+    }
+
+    /// (index name, from, to, slim): what a checkpoint records of the stream.
+    pub(crate) fn rec(&self) -> (&str, u32, u32, bool) {
+        (&self.name, self.from, self.to, self.slim)
+    }
+
+    /// The span files of heights up to `h` (all closed at a checkpoint at `h`).
+    pub(crate) fn span_files_upto(&self, h: u32) -> Result<Vec<PathBuf>> {
+        Ok(span_files(&self.dir)?.into_iter().filter(|(first, _)| *first <= h).map(|(_, p)| p).collect())
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     fn flush_block(&self, st: &mut TapState) -> Result<()> {
@@ -889,6 +995,41 @@ impl ChainDb {
         self.ixbulk.reread.store(match on { None => 0, Some(false) => 1, Some(true) => 2 }, Ordering::Relaxed);
     }
 
+    /// Whether the address build's step 1 keeps checkpoints to go on from after a restart:
+    /// None = on unless `ARCADE_IX_RESUME=0`.
+    pub fn set_ix_resume(&self, on: Option<bool>) {
+        self.ixbulk.ix_resume.store(match on { None => 0, Some(false) => 1, Some(true) => 2 }, Ordering::Relaxed);
+    }
+
+    /// The init build's one pass over the blocks also writes the address build's extract (when
+    /// that build will take the join: `set_ix_one_pass`). None = on unless `ARCADE_IX_ONE_PASS=0`.
+    pub fn set_ix_one_pass_on(&self, on: Option<bool>) {
+        self.ixbulk.one_pass_on.store(match on { None => 0, Some(false) => 1, Some(true) => 2 }, Ordering::Relaxed);
+    }
+
+    /// The address build of chain `c` will take the join, with its run files in `tmp` (None: it
+    /// will not, or not known): the init build's one pass writes its extract only then.
+    pub fn set_ix_one_pass(&self, c: u16, tmp: Option<PathBuf>) {
+        let mut m = self.ixbulk.one_pass_tmp.lock().unwrap();
+        match tmp {
+            Some(t) => m.insert(c, t),
+            None => m.remove(&c),
+        };
+    }
+
+    /// Tests: heights between the step-1 checkpoints (0: the default).
+    #[doc(hidden)]
+    pub fn set_ix_checkpoint(&self, heights: u32) {
+        self.ixbulk.ix_checkpoint.store(heights, Ordering::Relaxed);
+    }
+
+    /// Tests: after `records` checkpoint records, read `heights` more and leave as a crash
+    /// would (nothing cleaned up); 0 records: never.
+    #[doc(hidden)]
+    pub fn ix_cut_after(&self, records: u32, heights: u32) {
+        self.ixbulk.ix_cut.store(((records as u64) << 32) | heights as u64, Ordering::Relaxed);
+    }
+
     /// Transactions the passes read from their blocks again.
     pub fn index_init_reread_count(&self) -> u64 {
         self.ixbulk.reread_txs.load(Ordering::Relaxed)
@@ -1005,6 +1146,81 @@ impl ChainDb {
             return Some((tap, mark));
         }
         None
+    }
+
+    /// For the init build's one pass over heights 1..=upto (docs/INDEXINIT.md §5, one pass): the
+    /// stream it should write on the way, for an index waiting for a bulk build once the tip is at
+    /// `upto` (the tip has not moved there yet: the span is reckoned from `upto`).
+    pub(crate) fn index_init_tap_at<'p>(&self, params: &'p ChainParams, upto: u32) -> Option<(Tap<'p>, Mark<'_, u16>)> {
+        let c = params.chain_no;
+        if self.ixbulk.extracting.lock().unwrap().contains(&c) || upto < UNDO_DEPTH {
+            return None;
+        }
+        let dir = self.ixbulk.dirs.lock().unwrap().get(&c).cloned()?;
+        let names: Vec<&'static str> = self.indexers.read().unwrap().iter().filter(|(ch, i)| *ch == c && i.bulk().is_some()).map(|(_, i)| i.name()).collect();
+        for name in names {
+            if self.ixbulk.is_active(c, name) || self.ixbulk.gave_up.lock().unwrap().contains(&(c, name.to_string())) {
+                continue;
+            }
+            let Some(ix) = self.bulk_indexer(c, name) else { continue };
+            let next = match self.indexed_to(c, name).ok()? {
+                Some(h) => h + 1,
+                None => ix.start_height(params),
+            };
+            let to = upto - UNDO_DEPTH;
+            if to < next || to - next + 1 < self.index_init_min() {
+                continue;
+            }
+            let mark = Mark::set(&self.ixbulk.tapping, c)?;
+            let tap = Tap::new(&dir, ix, params, next, to, self.ixbulk.reread()).ok()?;
+            self.set_progress(c, |p| {
+                p.index = name.to_string();
+                p.extract = PhaseProgress { state: 1, at: 0, of: upto as u64, unit: "blocks", note: "read together with the init build (one read for all)".into() };
+                p.pass = PhaseProgress { state: 0, at: 0, of: (to - next + 1) as u64, unit: "blocks", note: String::new() };
+            });
+            return Some((tap, mark));
+        }
+        None
+    }
+
+    /// The stream a cut-short step 1 was writing (recorded at its checkpoint `h`), opened again
+    /// to go on from `h + 1`: only while the index still waits at the same height and no other
+    /// read writes its stream. None: the stream's folder goes, the index builds its own later.
+    pub(crate) fn index_init_tap_resume<'p>(&self, params: &'p ChainParams, name: &str, from: u32, to: u32, slim: bool, h: u32, upto: u32) -> Option<(Tap<'p>, Mark<'_, u16>)> {
+        let c = params.chain_no;
+        let drop_dir = || {
+            if let Some(dir) = self.ixbulk.dirs.lock().unwrap().get(&c) {
+                if read_meta(dir).is_none() && !self.ixbulk.tapping.lock().unwrap().contains(&c) && !self.ixbulk.extracting.lock().unwrap().contains(&c) {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        };
+        if self.ixbulk.extracting.lock().unwrap().contains(&c) || self.ixbulk.is_active(c, name) {
+            return None;
+        }
+        let Ok(Ok((ix, dir, next, _))) = self.bulk_span(params, name) else {
+            drop_dir();
+            return None;
+        };
+        if next != from || read_meta(&dir).is_some() {
+            drop_dir();
+            return None;
+        }
+        let mark = Mark::set(&self.ixbulk.tapping, c)?;
+        let tap = match Tap::reopen(&dir, ix, params, from, to, slim, h) {
+            Ok(t) => t,
+            Err(_) => {
+                drop(mark);
+                drop_dir();
+                return None;
+            }
+        };
+        self.set_progress(c, |p| {
+            p.index = name.to_string();
+            p.extract = PhaseProgress { state: 1, at: h as u64, of: upto as u64, unit: "blocks", note: "read together with the address build (one read for both)".into() };
+            p.pass = PhaseProgress { state: 0, at: 0, of: (to - from + 1) as u64, unit: "blocks", note: String::new() };
+        });
+        Some((tap, mark))
     }
 
     /// The tap's read moved on (the address build's step 1), or ended.
@@ -1226,7 +1442,10 @@ impl ChainDb {
         // One write holds the chain's writer for as long as it takes: at most FLUSH_MB of rows a write
         // (ARCADE_INDEX_INIT_FLUSH_MB), whatever the memory allows.
         let flush_mb: u64 = std::env::var("ARCADE_INDEX_INIT_FLUSH_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(FLUSH_MB);
-        let over_max = ((budget_mb << 19).min(flush_mb << 20)) as usize;
+        // With a write behind the pass two overlays are held at once (the one written, the one
+        // filling): each gets half the room one had.
+        let write_behind = std::env::var("ARCADE_INDEX_INIT_WRITE_BEHIND").map(|v| v != "0").unwrap_or(true);
+        let over_max = ((if write_behind { budget_mb << 18 } else { budget_mb << 19 }).min(flush_mb << 20)) as usize;
         let mut stream = Stream::open(&dir)?;
         let journals = ix.journals();
         // Journal files (crate::jfiles): what they hold from this height on was written by a
@@ -1315,44 +1534,71 @@ impl ChainDb {
         let reread0 = self.index_init_reread_count();
         let misses0 = self.index_init_store_misses();
         let runs0 = crate::ixdirect::RUN_READS.load(Ordering::Relaxed);
-        let (mut flushes, mut flushed_rows) = (0u32, 0u64);
+        let (flushes, flushed_rows) = (std::cell::Cell::new(0u32), std::cell::Cell::new(0u64));
         // Time writing (and of it, cutting the index files' runs); cells: the note reads them between writes.
         // The last write's figures (its line), for the note.
         let last_write = std::cell::RefCell::new(String::new());
         let (flush_secs, cut_secs, pre_secs) = (std::cell::Cell::new(0f64), std::cell::Cell::new(0f64), std::cell::Cell::new(0f64));
+        // Time the pass stood waiting for a write behind it to land.
+        let behind_wait = std::cell::Cell::new(0f64);
+        // Since the last write: microseconds looking up spent values, and reading the stream (the per-table line).
+        let (value_us, stream_us) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
+        // Spent values the pass found read ahead (below), since the last write.
+        let ahead_used = std::cell::Cell::new(0u64);
+        // Live-table rows (and the rows they lead to) read ahead of the pass, since the last write.
+        let warmed = std::sync::atomic::AtomicU64::new(0);
         // Threads reading ahead the pages a write touches (crate::undo::prefetch); 0 or 1: none.
         let prefetch_threads: usize = std::env::var("ARCADE_INDEX_INIT_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFETCH_THREADS);
         let mut last_flush = Instant::now();
+        // How often a write is made whatever the memory holds (ARCADE_INDEX_INIT_CHECKPOINT_MIN, default 15): on a
+        // hard drive each write costs about one random page per row until a batch holds as many rows as the
+        // tables have pages, so fewer, larger writes cost far less a row.
+        let checkpoint = std::env::var("ARCADE_INDEX_INIT_CHECKPOINT_MIN").ok().and_then(|v| v.parse::<u64>().ok()).map(|m| Duration::from_secs(m.max(1) * 60)).unwrap_or(CHECKPOINT);
         // What the pass's time and reads go to (its note, so a running pass can be measured).
         let (mut waited, mut gets, mut scans) = (0f64, 0u64, 0u64);
-        // Write the overlay: one write transaction, every table in key order, with the index's height.
-        let mut flush = |over: &Overlay, stored: &mut u32, next: u32, note: &mut dyn FnMut(String), live: &Live| -> Result<()> {
-            if next == *stored {
-                return Ok(());
+        let ws = self.wstore(c)?;
+        let start_h = ix.start_height(params);
+        // The first height the last write begun leaves unwritten (`stored` once it has landed).
+        let mut queued = from;
+        // Set a write going: the overlay's rows (blocks `queued`..`next`) taken out of it in
+        // key order (the settled tables' to the index files first), and the resume files as of
+        // `next` written beside the ones in use, put in their place once the write has landed.
+        let begin = |over: &Overlay, next: u32, note: &mut dyn FnMut(String), live: &Live, queued: &mut u32| -> Result<Option<WriteJob>> {
+            if next == *queued {
+                return Ok(None);
             }
             let t = Instant::now();
             drain_journals(over)?;
             jwriter.borrow_mut().sync()?;
-            note(format!("index init · {name}: writing blocks {}..={} to the tables in key order (about {} MB of rows)", *stored, next - 1, over.bytes() >> 20));
-            let was = *stored;
+            let was = *queued;
+            let ahead = if prefetch_threads > 1 { format!(", its pages read ahead by {prefetch_threads} threads") } else { String::new() };
+            note(format!("index init · {name}: writing blocks {was}..={} to the tables in key order (about {} MB of rows){ahead}", next - 1, over.bytes() >> 20));
             let tc = Instant::now();
             let dstate = match &direct {
                 Some(d) => Some(d.cut(over)?),
                 None => None,
             };
             cut_secs.set(cut_secs.get() + tc.elapsed().as_secs_f64());
-            let ws = self.wstore(c)?;
+            let rows = over.freeze();
+            let tag = resume_tag(name, next);
+            let saved = save_live(&dir.join(LIVE_NEXT), &tag, live).and_then(|_| over.save_filters(&dir.join(FILTERS_NEXT), &tag));
+            if let Err(e) = &saved {
+                eprintln!("{} index init · {name}: the resume files were not written: {e}", params.name);
+            }
+            *queued = next;
+            Ok(Some(WriteJob { rows, dstate, was, next, prep_secs: t.elapsed().as_secs_f64(), saved: saved.is_ok() }))
+        };
+        // The write itself: one write transaction, every table in key order, with the index's
+        // height. Runs here or in a thread of its own (it touches nothing of the pass's).
+        let run_write = |rows: &Frozen, dstate: Option<&[u8]>, was: u32, next: u32| -> Result<WriteOut> {
             // The pages the write touches are read ahead from many threads while it runs (the
             // write follows them in key order, the read-ahead runs ahead of it from 32 points at
             // once); they only read the store as it was, and stop when the write is done.
-            let keys = if prefetch_threads > 1 { over.keys() } else { Vec::new() };
-            if prefetch_threads > 1 {
-                note(format!("index init · {name}: writing blocks {}..={} to the tables in key order (about {} MB of rows), its pages read ahead by {prefetch_threads} threads", *stored, next - 1, over.bytes() >> 20));
-            }
+            let keys = if prefetch_threads > 1 { crate::undo::frozen_keys(rows) } else { Vec::new() };
             let (ops0, faults0) = (ws.page_ops(), thread_majflt());
             let tw = Instant::now();
             let ahead_done = std::sync::atomic::AtomicBool::new(false);
-            let (rows, ahead_secs) = std::thread::scope(|sc| {
+            let (n, ahead_secs) = std::thread::scope(|sc| {
                 let ahead = (prefetch_threads > 1).then(|| {
                     let (ws, keys, done) = (&ws, &keys, &ahead_done);
                     sc.spawn(move || {
@@ -1361,177 +1607,356 @@ impl ChainDb {
                         tp.elapsed().as_secs_f64()
                     })
                 });
-                let rows = ws.write(|w| {
-                if let Some(s) = &dstate {
-                    w.put(STATE, &dkey, s)?;
-                }
-                // The index is where this pass left it (nothing else may write it meanwhile).
-                let at = w.get(STATE, &key)?.map(|v| be_u32(&v, 0));
-                if at.map(|a| a + 1).unwrap_or(ix.start_height(params)) != was {
-                    return Err(err(format!("the {name} index moved while its bulk build ran (at {at:?}, expected to write block {was} next)")));
-                }
-                over.flush(w)
+                let n = ws.write(|w| {
+                    if let Some(s) = dstate {
+                        w.put(STATE, &dkey, s)?;
+                    }
+                    // The index is where this pass left it (nothing else may write it meanwhile).
+                    let at = w.get(STATE, &key)?.map(|v| be_u32(&v, 0));
+                    if at.map(|a| a + 1).unwrap_or(start_h) != was {
+                        return Err(err(format!("the {name} index moved while its bulk build ran (at {at:?}, expected to write block {was} next)")));
+                    }
+                    crate::undo::write_frozen(rows, w)
                 });
                 ahead_done.store(true, Ordering::Relaxed);
-                (rows, ahead.map(|h| h.join().unwrap_or(0.0)).unwrap_or(0.0))
+                (n, ahead.map(|h| h.join().unwrap_or(0.0)).unwrap_or(0.0))
             });
-            let rows = rows?;
-            pre_secs.set(pre_secs.get() + ahead_secs);
-            if let (Some(a), Some(b)) = (ops0, ws.page_ops()) {
-                let d = b.since(&a);
-                let line = format!(
-                    "index init · {name}: write of blocks {was}..={}: {rows} rows in {:.0}s; pages: {} new, {} copied, {} split, {} spilled, {} read back in, {} prefaulted; {} page faults read from disk",
-                    next - 1,
-                    tw.elapsed().as_secs_f64(),
-                    d.newly,
-                    d.cow,
-                    d.split,
-                    d.spill,
-                    d.unspill,
-                    d.prefault,
-                    thread_majflt().saturating_sub(faults0)
-                );
+            let n = n?;
+            let secs = tw.elapsed().as_secs_f64();
+            let line = match (ops0, ws.page_ops()) {
+                (Some(a), Some(b)) => {
+                    let d = b.since(&a);
+                    Some(format!(
+                        "index init · {name}: write of blocks {was}..={}: {n} rows in {secs:.0}s; pages: {} new, {} copied, {} split, {} spilled, {} read back in, {} prefaulted; {} page faults read from disk",
+                        next - 1,
+                        d.newly,
+                        d.cow,
+                        d.split,
+                        d.spill,
+                        d.unspill,
+                        d.prefault,
+                        thread_majflt().saturating_sub(faults0)
+                    ))
+                }
+                _ => None,
+            };
+            Ok(WriteOut { rows: n, secs, ahead_secs, line })
+        };
+        // A write has landed: the store has its rows, and a later start takes back its resume files.
+        let finish = |over: &Overlay, job: WriteJob, out: WriteOut, stored: &mut u32| {
+            over.thaw();
+            pre_secs.set(pre_secs.get() + out.ahead_secs);
+            if let Some(line) = out.line {
                 eprintln!("{} {line}", params.name);
+                let reads: Vec<String> = over
+                    .take_table_reads()
+                    .iter()
+                    .map(|(t, n)| format!("{t} {}/{} gets {:.0}s, {}/{} scans {:.0}s, {} below {:.0}s", n[1], n[0], n[4] as f64 / 1e6, n[3], n[2], n[5] as f64 / 1e6, n[6], n[7] as f64 / 1e6))
+                    .collect();
+                eprintln!(
+                    "{} index init · {name}: since the last write: spent values looked up in {:.0}s ({} read ahead, {} rows warmed), the stream read in {:.0}s; store reads per table (found nothing/all): {}",
+                    params.name,
+                    value_us.replace(0) as f64 / 1e6,
+                    ahead_used.replace(0),
+                    warmed.swap(0, Ordering::Relaxed),
+                    stream_us.replace(0) as f64 / 1e6,
+                    reads.join("; ")
+                );
                 *last_write.borrow_mut() = line;
             }
-            *stored = next;
-            // What a later start takes back instead of reading every stored key again.
-            if let Err(e) = save_live(&dir.join(LIVE_FILE), &resume_tag(name, next), live).and_then(|_| over.save_filters(&dir.join(FILTERS_FILE), &resume_tag(name, next))) {
-                eprintln!("{} index init · {name}: the resume files were not written: {e}", params.name);
-            }
-            flushes += 1;
-            flushed_rows += rows;
-            flush_secs.set(flush_secs.get() + t.elapsed().as_secs_f64());
-            Ok(())
-        };
-        while h <= to {
-            if stop.load(Ordering::Relaxed) {
-                if !self.ixbulk.crash_on_stop.load(Ordering::Relaxed) {
-                    flush(&over, &mut stored, h, note, &live)?;
+            *stored = job.next;
+            if job.saved {
+                if let Err(e) = std::fs::rename(dir.join(LIVE_NEXT), dir.join(LIVE_FILE)).and_then(|_| std::fs::rename(dir.join(FILTERS_NEXT), dir.join(FILTERS_FILE))) {
+                    eprintln!("{} index init · {name}: the resume files were not put in place: {e}", params.name);
                 }
-                return Ok(Ran::Stopped);
             }
-            let tw = Instant::now();
-            crate::cpushare::pace();
-            crate::pace::wait(c);
-            waited += tw.elapsed().as_secs_f64();
-            let t = Instant::now();
-            // A stretch of blocks under one read snapshot (kept short: a long-lived snapshot
-            // holds back the store's reuse of pages while the chain writes).
-            let n = self.store(c).read(|r| {
-                let sealed = std::cell::RefCell::new(HashMap::new());
-                let mut n = 0u32;
-                while h + n <= to && n < READ_BLOCKS && (n == 0 || t.elapsed() < budget) && (n == 0 || over.bytes() < over_max) {
-                    let height = h + n;
-                    let hv = r.get(HEIGHT, &k_height(c, height))?.ok_or(StoreError::Corrupt { table: HEIGHT, why: "gap" })?;
-                    let b = be_u32(&hv, 32);
-                    let (sb, sn, sbytes) = stream.block(height)?;
-                    if sb != b {
-                        return Err(err(format!("block {height} is not the block the index build read (the chain changed below the settled height)")));
+            flushes.set(flushes.get() + 1);
+            flushed_rows.set(flushed_rows.get() + out.rows);
+            flush_secs.set(flush_secs.get() + job.prep_secs + out.secs);
+        };
+        // A write runs behind the pass (ARCADE_INDEX_INIT_WRITE_BEHIND, on unless "0"): the pass
+        // reads on into the emptied overlay while the rows before go to the store from a thread
+        // of their own, read from there until they land; the next write waits for it. On a hard
+        // drive the write is most of the time, and the pass beside it reads little.
+        let behind = write_behind;
+        // Spent values read ahead (ARCADE_INDEX_INIT_VALUE_THREADS, default 32; 0 or 1: none): a second reader of the
+        // stream runs a window of blocks ahead of the pass and looks up, from many threads at once, the values of the
+        // coins the transactions that matter there spend (as the pass's live set has it when the window is read).
+        // On a hard drive each is two reads at random (the transaction's place, its body): one at a time they are most
+        // of the pass's time, many at once the drive serves several times as fast. A value not read ahead is looked
+        // up as before.
+        let value_threads: usize = std::env::var("ARCADE_INDEX_INIT_VALUE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(VALUE_THREADS);
+        let mut ahead_stream = if value_threads > 1 { Some(Stream::open(&dir)?) } else { None };
+        let vals: std::cell::RefCell<HashMap<arcade_chain::OutPoint, u64>> = Default::default();
+        // The heights read ahead so far (up to and with `ahead_to`); the window being read now starts at `ahead_from`.
+        let (mut ahead_to, mut ahead_from) = (from.saturating_sub(1), 0u32);
+        let exit = std::thread::scope(|sc| -> Result<Exit> {
+            let mut pending: Option<(WriteJob, std::thread::ScopedJoinHandle<'_, Result<WriteOut>>)> = None;
+            let mut reading: Option<std::thread::ScopedJoinHandle<'_, Vec<(arcade_chain::OutPoint, u64)>>> = None;
+            // Take in the write behind the pass: waiting for it, or only once it has landed.
+            macro_rules! land {
+                ($wait:expr) => {
+                    if pending.as_ref().is_some_and(|(_, j)| $wait || j.is_finished()) {
+                        let (job, j) = pending.take().unwrap();
+                        let tw = Instant::now();
+                        let out = j.join().map_err(|_| err("the index write behind the pass panicked"))??;
+                        behind_wait.set(behind_wait.get() + tw.elapsed().as_secs_f64());
+                        finish(&over, job, out, &mut stored);
                     }
-                    let mut txs: Vec<(u32, Tx)> = Vec::new();
-                    // Coins made by this block's own mattering transactions: one of them may get
-                    // rows the live set only learns of after the block (inscribed and sent on in
-                    // the same block), so a spend of any of them matters too.
-                    let mut made: HashSet<u64> = HashSet::new();
-                    let mut entries = sbytes.as_slice();
-                    for _ in 0..sn {
-                        let st = StreamTx::next(&mut entries)?;
-                        if !(st.cand || st.fps().any(|f| live.contains(f) || made.contains(&f))) {
-                            continue;
-                        }
-                        // From the stream, cut down to what the index reads; else from its block.
-                        let tx = if st.slim && !reread {
-                            st.tx()?
-                        } else {
-                            let raw = r.get(BLOCK_TX, &k_block_tx(c, b, st.pos))?.ok_or_else(|| err(format!("block {height}: a transaction the index build read is gone")))?;
-                            // A pruned block's from its sealed copy, or fetched and checked against our header.
-                            let raw = self.tx_body(params, b, st.pos, raw)?;
-                            self.ixbulk.reread_txs.fetch_add(1, Ordering::Relaxed);
-                            Tx::parse_with(&raw, &params.format).map_err(|e| err(e.to_string()))?
-                        };
-                        made.extend((0..tx.outputs.len() as u32).map(|v| fp(&tx.txid.0, v)));
-                        txs.push((st.pos, tx));
+                };
+            }
+            // Write everything up to `next`, here and now.
+            macro_rules! write_now {
+                ($next:expr) => {
+                    land!(true);
+                    if let Some(job) = begin(&over, $next, note, &live, &mut queued)? {
+                        let out = run_write(&job.rows, job.dstate.as_deref(), job.was, job.next)?;
+                        finish(&over, job, out, &mut stored);
                     }
-                    matter_txs += txs.len() as u64;
-                    self.ixbulk.ran.fetch_add(txs.len() as u64, Ordering::Relaxed);
-                    let l = Logged::over(r, &over).with_below(direct.as_ref().map(|d| d as &dyn crate::undo::Below));
-                    let value = |op: &arcade_chain::OutPoint| {
-                        self.ixbulk.values.fetch_add(1, Ordering::Relaxed);
-                        self.walk_value(r, params, op)
-                    };
-                    let whole_block = || self.walk_block(r, params, &hv, &mut sealed.borrow_mut());
-                    bulk.connect_sparse(&SparseCtx { l: &l, params, height, hash: Hash256(hv[..32].try_into().unwrap()), txs: &txs, value: &value, whole: &whole_block })?;
-                    for (family, tables) in &journals {
-                        crate::journal::write(&l, c, *family, tables, height, 0)?;
+                };
+            }
+            while h <= to {
+                if stop.load(Ordering::Relaxed) {
+                    if !self.ixbulk.crash_on_stop.load(Ordering::Relaxed) {
+                        write_now!(h);
                     }
-                    l.put(STATE, &key, &height.to_be_bytes())?;
-                    // The live set follows the rows this block added and took away.
-                    let table = bulk.live_table();
-                    l.each_since(0, |t, k, was| {
-                        if t == table && k.len() >= 38 {
-                            let f = fp(&k[2..34], be_u32(k, 34));
-                            if was {
-                                live.dec(f);
-                            } else {
-                                live.inc(f);
+                    return Ok(Exit::Stopped);
+                }
+                // The window read ahead: taken in once read (waited for once the pass reaches it), the next one begun.
+                if reading.as_ref().is_some_and(|j| j.is_finished() || h >= ahead_from) {
+                    let tw = Instant::now();
+                    let got = reading.take().unwrap().join().unwrap_or_default();
+                    waited += tw.elapsed().as_secs_f64();
+                    let mut v = vals.borrow_mut();
+                    if v.len() > 4_000_000 {
+                        v.clear();
+                    }
+                    v.extend(got);
+                }
+                if let Some(ahead) = ahead_stream.as_mut().filter(|_| reading.is_none() && ahead_to < to && ahead_to < h + VALUE_WINDOW / 2) {
+                    let (a, b) = ((ahead_to + 1).max(h), to.min(h.max(ahead_to + 1) + VALUE_WINDOW - 1));
+                    let mut ops: Vec<arcade_chain::OutPoint> = Vec::new();
+                    // The live-table prefixes of the coins spent there that the live set holds: the pass scans
+                    // them in the store (and reads the rows a find leads to); read here first, the pass finds
+                    // their pages in memory.
+                    let mut warm: Vec<Vec<u8>> = Vec::new();
+                    for height in a..=b {
+                        let (_, sn, bytes) = ahead.block(height)?;
+                        let mut e = bytes.as_slice();
+                        for _ in 0..sn {
+                            let st = StreamTx::next(&mut e)?;
+                            if st.slim && (st.cand || st.fps().any(|f| live.contains(f))) {
+                                for (x, f) in st.ins.chunks_exact(36).zip(st.fps()) {
+                                    let op = arcade_chain::OutPoint { txid: Hash256(x[..32].try_into().unwrap()), vout: u32::from_le_bytes(x[32..36].try_into().unwrap()) };
+                                    if live.contains(f) {
+                                        let mut k = c.to_be_bytes().to_vec();
+                                        k.extend_from_slice(&op.txid.0);
+                                        k.extend_from_slice(&op.vout.to_be_bytes());
+                                        warm.push(k);
+                                    }
+                                    ops.push(op);
+                                }
                             }
                         }
-                    });
-                    n += 1;
+                    }
+                    (ahead_from, ahead_to) = (a, b);
+                    let per = ops.len().div_ceil(value_threads).max(1);
+                    let wper = warm.len().div_ceil(value_threads).max(1);
+                    let (warmed, live_table) = (&warmed, bulk.live_table());
+                    reading = Some(sc.spawn(move || {
+                        std::thread::scope(|s2| {
+                            let mut wparts = warm.chunks(wper);
+                            let parts: Vec<_> = ops
+                                .chunks(per)
+                                .map(|part| {
+                                    let wpart = wparts.next().unwrap_or(&[]);
+                                    s2.spawn(move || {
+                                        let mut out = Vec::with_capacity(part.len());
+                                        let _ = self.store(c).read(|r| {
+                                            let mut n = 0u64;
+                                            for prefix in wpart {
+                                                for (key, _) in r.scan_prefix(live_table, prefix).unwrap_or_default() {
+                                                    for (t, k) in bulk.warm_keys(c, &key) {
+                                                        let _ = r.get(t, &k);
+                                                        n += 1;
+                                                    }
+                                                    n += 1;
+                                                }
+                                            }
+                                            warmed.fetch_add(n, Ordering::Relaxed);
+                                            for op in part {
+                                                if let Ok(v) = self.walk_value(r, params, op) {
+                                                    out.push((*op, v));
+                                                }
+                                            }
+                                            Ok(())
+                                        });
+                                        out
+                                    })
+                                })
+                                .collect();
+                            parts.into_iter().flat_map(|p| p.join().unwrap_or_default()).collect()
+                        })
+                    }));
                 }
-                Ok(n)
-            })?;
-            h += n;
-            batches += 1;
-            drain_journals(&over)?;
-            self.ixbulk.store_misses.fetch_add(over.take_misses(), Ordering::Relaxed);
-            let (g, sc) = over.take_reads();
-            gets += g;
-            scans += sc;
-            self.set_progress(c, |p| {
-                p.pass.at = (h - first) as u64;
-                p.pass.note = format!(
-                    "{} coins carry rows · {} blocks written, {} MB of rows in memory · {} run-file reads",
-                    live.len(),
-                    stored - from,
-                    over.bytes() >> 20,
-                    crate::ixdirect::RUN_READS.load(Ordering::Relaxed) - runs0
-                );
-            });
-            note(format!(
-                "index init · {name}: block {} of {to} ({} coins carry rows, {} MB of rows in memory) · since its start: {} store gets ({} found nothing), {} store scans, {} spent values looked up, {} run-file reads, {} read from their blocks again; {:.0}s waiting for the drive or CPU, {:.0}s writing ({:.0}s of it cutting index-file runs; pages read ahead for {:.0}s beside it){}",
-                h - 1,
-                live.len(),
-                over.bytes() >> 20,
-                gets,
-                self.index_init_store_misses() - misses0,
-                scans,
-                self.index_init_counts().1 - values0,
-                crate::ixdirect::RUN_READS.load(Ordering::Relaxed) - runs0,
-                self.index_init_reread_count() - reread0,
-                waited,
-                flush_secs.get(),
-                cut_secs.get(),
-                pre_secs.get(),
-                last_write.borrow().split_once(": write of").map(|(_, w)| format!(" · last write of{w}")).unwrap_or_default()
-            ));
-            if h > to || over.bytes() >= over_max || last_flush.elapsed() >= CHECKPOINT {
-                flush(&over, &mut stored, h, note, &live)?;
-                last_flush = Instant::now();
-                if !filled && over.tracking_full() {
-                    filled = true;
-                    let line = format!(
-                        "index init · {name}: from block {h} the key filters are full ({} MB, a quarter of ARCADE_INIT_INDEX_MB, {budget_mb}): their false hits, a store read each, grow from here",
-                        over.tracking_bytes() >> 20
+                let tw = Instant::now();
+                crate::cpushare::pace();
+                crate::pace::wait(c);
+                waited += tw.elapsed().as_secs_f64();
+                let t = Instant::now();
+                // A stretch of blocks under one read snapshot (kept short: a long-lived snapshot
+                // holds back the store's reuse of pages while the chain writes).
+                let n = self.store(c).read(|r| {
+                    let sealed = std::cell::RefCell::new(HashMap::new());
+                    let mut n = 0u32;
+                    while h + n <= to && n < READ_BLOCKS && (n == 0 || t.elapsed() < budget) && (n == 0 || over.bytes() < over_max) {
+                        let height = h + n;
+                        let hv = r.get(HEIGHT, &k_height(c, height))?.ok_or(StoreError::Corrupt { table: HEIGHT, why: "gap" })?;
+                        let b = be_u32(&hv, 32);
+                        let ts = Instant::now();
+                        let (sb, sn, sbytes) = stream.block(height)?;
+                        stream_us.set(stream_us.get() + ts.elapsed().as_micros() as u64);
+                        if sb != b {
+                            return Err(err(format!("block {height} is not the block the index build read (the chain changed below the settled height)")));
+                        }
+                        let mut txs: Vec<(u32, Tx)> = Vec::new();
+                        // Coins made by this block's own mattering transactions: one of them may get
+                        // rows the live set only learns of after the block (inscribed and sent on in
+                        // the same block), so a spend of any of them matters too.
+                        let mut made: HashSet<u64> = HashSet::new();
+                        let mut entries = sbytes.as_slice();
+                        for _ in 0..sn {
+                            let st = StreamTx::next(&mut entries)?;
+                            if !(st.cand || st.fps().any(|f| live.contains(f) || made.contains(&f))) {
+                                continue;
+                            }
+                            // From the stream, cut down to what the index reads; else from its block.
+                            let tx = if st.slim && !reread {
+                                st.tx()?
+                            } else {
+                                let raw = r.get(BLOCK_TX, &k_block_tx(c, b, st.pos))?.ok_or_else(|| err(format!("block {height}: a transaction the index build read is gone")))?;
+                                // A pruned block's from its sealed copy, or fetched and checked against our header.
+                                let raw = self.tx_body(params, b, st.pos, raw)?;
+                                self.ixbulk.reread_txs.fetch_add(1, Ordering::Relaxed);
+                                Tx::parse_with(&raw, &params.format).map_err(|e| err(e.to_string()))?
+                            };
+                            made.extend((0..tx.outputs.len() as u32).map(|v| fp(&tx.txid.0, v)));
+                            txs.push((st.pos, tx));
+                        }
+                        matter_txs += txs.len() as u64;
+                        self.ixbulk.ran.fetch_add(txs.len() as u64, Ordering::Relaxed);
+                        let l = Logged::over(r, &over).with_below(direct.as_ref().map(|d| d as &dyn crate::undo::Below));
+                        let value = |op: &arcade_chain::OutPoint| {
+                            self.ixbulk.values.fetch_add(1, Ordering::Relaxed);
+                            if let Some(v) = vals.borrow_mut().remove(op) {
+                                ahead_used.set(ahead_used.get() + 1);
+                                return Ok(v);
+                            }
+                            let tv = Instant::now();
+                            let v = self.walk_value(r, params, op);
+                            value_us.set(value_us.get() + tv.elapsed().as_micros() as u64);
+                            v
+                        };
+                        let whole_block = || self.walk_block(r, params, &hv, &mut sealed.borrow_mut());
+                        bulk.connect_sparse(&SparseCtx { l: &l, params, height, hash: Hash256(hv[..32].try_into().unwrap()), txs: &txs, value: &value, whole: &whole_block })?;
+                        for (family, tables) in &journals {
+                            crate::journal::write(&l, c, *family, tables, height, 0)?;
+                        }
+                        l.put(STATE, &key, &height.to_be_bytes())?;
+                        // The live set follows the rows this block added and took away.
+                        let table = bulk.live_table();
+                        l.each_since(0, |t, k, was| {
+                            if t == table && k.len() >= 38 {
+                                let f = fp(&k[2..34], be_u32(k, 34));
+                                if was {
+                                    live.dec(f);
+                                } else {
+                                    live.inc(f);
+                                }
+                            }
+                        });
+                        n += 1;
+                    }
+                    Ok(n)
+                })?;
+                h += n;
+                batches += 1;
+                drain_journals(&over)?;
+                land!(false);
+                self.ixbulk.store_misses.fetch_add(over.take_misses(), Ordering::Relaxed);
+                let (g, sc2) = over.take_reads();
+                gets += g;
+                scans += sc2;
+                self.set_progress(c, |p| {
+                    p.pass.at = (h - first) as u64;
+                    p.pass.note = format!(
+                        "{} coins carry rows · {} blocks written, {} MB of rows in memory · {} run-file reads",
+                        live.len(),
+                        stored - from,
+                        over.bytes() >> 20,
+                        crate::ixdirect::RUN_READS.load(Ordering::Relaxed) - runs0
                     );
-                    eprintln!("{} {line}", params.name);
-                    let _ = self.init_add_timing(c, &line);
+                });
+                note(format!(
+                    "index init · {name}: block {} of {to} ({} coins carry rows, {} MB of rows in memory{}) · since its start: {} store gets ({} found nothing), {} store scans, {} spent values looked up, {} run-file reads, {} read from their blocks again; {:.0}s waiting for the drive or CPU, {:.0}s writing ({:.0}s of it cutting index-file runs; pages read ahead for {:.0}s beside it; the pass waited {:.0}s for writes behind it){}",
+                    h - 1,
+                    live.len(),
+                    over.bytes() >> 20,
+                    if pending.is_some() { format!(", blocks {stored}..={} being written behind it", queued - 1) } else { String::new() },
+                    gets,
+                    self.index_init_store_misses() - misses0,
+                    scans,
+                    self.index_init_counts().1 - values0,
+                    crate::ixdirect::RUN_READS.load(Ordering::Relaxed) - runs0,
+                    self.index_init_reread_count() - reread0,
+                    waited,
+                    flush_secs.get(),
+                    cut_secs.get(),
+                    pre_secs.get(),
+                    behind_wait.get(),
+                    last_write.borrow().split_once(": write of").map(|(_, w)| format!(" · last write of{w}")).unwrap_or_default()
+                ));
+                if h > to || over.bytes() >= over_max || last_flush.elapsed() >= checkpoint {
+                    if behind && h <= to {
+                        land!(true);
+                        if let Some(job) = begin(&over, h, note, &live, &mut queued)? {
+                            let (rows, d, was, next) = (job.rows.clone(), job.dstate.clone(), job.was, job.next);
+                            let rw = &run_write;
+                            pending = Some((job, sc.spawn(move || rw(&rows, d.as_deref(), was, next))));
+                        }
+                    } else {
+                        write_now!(h);
+                    }
+                    last_flush = Instant::now();
+                    if !filled && over.tracking_full() {
+                        filled = true;
+                        let line = format!(
+                            "index init · {name}: from block {h} the key filters are full ({} MB, a quarter of ARCADE_INIT_INDEX_MB, {budget_mb}): their false hits, a store read each, grow from here",
+                            over.tracking_bytes() >> 20
+                        );
+                        eprintln!("{} {line}", params.name);
+                        let _ = self.init_add_timing(c, &line);
+                    }
+                }
+                if live.len() as u64 > live_max && h <= to {
+                    // The set no longer fits its memory: the walk takes over from here (it needs none).
+                    write_now!(h);
+                    return Ok(Exit::GaveUp);
+                }
+                let sa = self.ixbulk.stop_after_writes.load(Ordering::Relaxed);
+                if sa > 0 && batches >= sa && h <= to {
+                    if !self.ixbulk.crash_on_stop.load(Ordering::Relaxed) {
+                        write_now!(h);
+                    }
+                    return Ok(Exit::Stopped);
                 }
             }
-            if live.len() as u64 > live_max && h <= to {
-                // The set no longer fits its memory: the walk takes over from here (it needs none).
-                flush(&over, &mut stored, h, note, &live)?;
+            land!(true);
+            Ok(Exit::Done)
+        })?;
+        match exit {
+            Exit::Stopped => return Ok(Ran::Stopped),
+            Exit::GaveUp => {
                 self.ixbulk.gave_up.lock().unwrap().insert((c, name.to_string()));
                 let line = format!("index init · {name}: stopped at block {} of {to}: {} coins carry rows ({} MB), more than ARCADE_INIT_INDEX_MB ({budget_mb}) holds; the walk goes on from there", h - 1, live.len(), live.bytes() >> 20);
                 eprintln!("{} {line}", params.name);
@@ -1543,13 +1968,7 @@ impl ChainDb {
                 }
                 return Ok(Ran::Done { blocks: (h - from) as u64 });
             }
-            let sa = self.ixbulk.stop_after_writes.load(Ordering::Relaxed);
-            if sa > 0 && batches >= sa && h <= to {
-                if !self.ixbulk.crash_on_stop.load(Ordering::Relaxed) {
-                    flush(&over, &mut stored, h, note, &live)?;
-                }
-                return Ok(Ran::Stopped);
-            }
+            Exit::Done => {}
         }
         let _ = std::fs::remove_dir_all(&dir);
         drop(direct);
@@ -1563,8 +1982,8 @@ impl ChainDb {
         let (ran1, values1) = self.index_init_counts();
         let secs = t0.elapsed().as_secs_f64();
         let line = format!(
-            "index init · {name} pass: blocks {from}..={to} ({span}) in {secs:.1}s ({:.0} blocks/s), {} transactions through the index ({matter_txs} that matter, {} read from their blocks again), {} spent values looked up, {} coins carry rows; {flushed_rows} rows written in {flushes} sorted write{} ({:.1}s); {} store reads found nothing (key filters: {} MB); {} run-file reads",
-            span as f64 / secs.max(0.001), ran1 - ran0, self.index_init_reread_count() - reread0, values1 - values0, live.len(), if flushes == 1 { "" } else { "s" }, flush_secs.get(),
+            "index init · {name} pass: blocks {from}..={to} ({span}) in {secs:.1}s ({:.0} blocks/s), {} transactions through the index ({matter_txs} that matter, {} read from their blocks again), {} spent values looked up, {} coins carry rows; {} rows written in {} sorted write{} ({:.1}s); {} store reads found nothing (key filters: {} MB); {} run-file reads",
+            span as f64 / secs.max(0.001), ran1 - ran0, self.index_init_reread_count() - reread0, values1 - values0, live.len(), flushed_rows.get(), flushes.get(), if flushes.get() == 1 { "" } else { "s" }, flush_secs.get(),
             self.index_init_store_misses() - misses0, over.tracking_bytes() >> 20, crate::ixdirect::RUN_READS.load(Ordering::Relaxed) - runs0
         );
         eprintln!("{} {line}", params.name);

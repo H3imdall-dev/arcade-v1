@@ -120,6 +120,7 @@ mod ordmarket;
 mod ordsafe;
 mod ordsend;
 mod peerbook;
+mod progress;
 mod psync;
 mod initauto;
 mod ixinitsvc;
