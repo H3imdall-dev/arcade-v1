@@ -15,6 +15,8 @@
 # in files built without those target features, which cl.exe accepts and clang-cl refuses
 # (2026-12-04: main's Windows CI stopped in randomx-rs's build after #445 and #451 met).
 if(NOT CMAKE_SOURCE_DIR MATCHES "chiavdf")
+  # cl.exe, with the release C runtime in a Debug build too (msvc-rules.cmake).
+  set(CMAKE_USER_MAKE_RULES_OVERRIDE "${CMAKE_CURRENT_LIST_DIR}/msvc-rules.cmake")
   return()
 endif()
 set(_clang_cl "$ENV{ARCADE_CLANG_CL}")
