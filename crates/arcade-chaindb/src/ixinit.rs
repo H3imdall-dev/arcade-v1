@@ -741,13 +741,17 @@ impl ChainDb {
     fn x_write(&self, c: u16, x: &XRec, also: &[PathBuf], dirs: &[PathBuf], synced: &Mutex<std::collections::HashSet<PathBuf>>) -> Result<()> {
         for p in x.files.iter().map(|(_, p)| p).chain(also) {
             if !synced.lock().unwrap().contains(p) {
-                std::fs::File::open(p).and_then(|f| f.sync_all()).map_err(io)?;
+                sync_file(p).map_err(io)?;
                 synced.lock().unwrap().insert(p.clone());
             }
         }
+        // Windows can't open a folder as a file (and NTFS keeps a file's name with the file).
+        #[cfg(not(windows))]
         for d in dirs {
             std::fs::File::open(d).and_then(|f| f.sync_all()).map_err(io)?;
         }
+        #[cfg(windows)]
+        let _ = dirs;
         let s = self.wstore(c)?;
         s.write(|w| w.put(STATE, &k_state(c, X_STATE), &x.encode()))?;
         s.sync()
@@ -1251,4 +1255,10 @@ impl ChainDb {
         }
         runs.sorted()
     }
+}
+
+/// Write a file's data to the disk. Windows flushes only through a handle that may write
+/// (FlushFileBuffers on a read-only one is "Access is denied"); elsewhere a read-only open does.
+fn sync_file(p: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().read(true).write(cfg!(windows)).open(p)?.sync_all()
 }
