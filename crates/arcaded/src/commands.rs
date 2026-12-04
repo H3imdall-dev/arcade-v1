@@ -410,6 +410,9 @@ cmds! {
     "mine.start" Admin "threads?" "Mine Pepecoin testnet: only at the tip (synced with a coin peer, no higher height known); until then it waits and mine.status says why.";
     "mine.stop" Admin "" "Stop mining.";
     "mine.status" Read "" "Mining state and hash rate; waiting: why it is not mining now (not at the tip).";
+    "stamps.info" Read "address?" "ARCADE work stamps (rules version 8, about ten years after mainnet genesis): whether the next block takes them and from which height; per lane (scrypt, sha256d, randomx) its target, hashes a stamp takes, stratum difficulty, pot, stamps this epoch and waiting; this arcade's miner and stratum server; with address: what its stamps earned and wait to be paid (accrued), and the block that pays it next.";
+    "stamps.mine" Admin "on, lane?, threads?, address?, full?" "Mine work stamps on this computer's CPU: lane randomx (default; full: the 2 GB dataset, faster) or scrypt / sha256d (for tests), paid to address (default this wallet's ARCADE address). Kept across restarts; on: false stops it.";
+    "stamps.stratum" Admin "on, scrypt_port?, sha256d_port?" "A stratum (v1) server for Scrypt and SHA-256 ASICs on the network (default ports 3333 and 3334; 0 leaves a lane off). Miners log in with an ARCADE address as the user name (address.worker). Kept across restarts; on: false stops it.";
     "stake.status" Read "" "KOT staking: on or off, coins, self-check, blocks staked; modifier_at (how far the stake pass has worked the chain out) and checks_on (staked blocks checked as they connect, and counted as confirmations).";
     "stake.set" Admin "on" "Turn KOT staking on or off.";
     "stake.check" Read "" "Check our KOT stake rules against the newest blocks.";
@@ -796,6 +799,10 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("targets", "array", "Targets: [{chain, txid}] (up to 100)."),
     ("text", "string", "Text."),
     ("threads", "integer", "Threads to use."),
+    ("lane", "string", "A work stamp lane: scrypt, sha256d or randomx."),
+    ("full", "boolean", "RandomX with its full 2 GB dataset (faster) instead of the 256 MB cache."),
+    ("scrypt_port", "integer", "The stratum port for Scrypt miners (0: off)."),
+    ("sha256d_port", "integer", "The stratum port for SHA-256 miners (0: off)."),
     ("tick", "string", "A token tick."),
     ("timeout", "integer", "Seconds to wait at most."),
     ("tip_limit", "integer", "A key's daily tip limit (smallest units)."),

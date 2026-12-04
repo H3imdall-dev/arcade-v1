@@ -948,6 +948,70 @@ costs it. The draw is by storage weight, so the share falls to writers in the sa
 into many keys gains nothing. Tested on a local chain switching at block 5: 49 blocks, every coinbase from block 5 pays its
 writer exactly 1 ARCADE, none before, nothing refused.
 
+### 14.27 Work stamps: Scrypt, SHA-256 and CPU mining beside storage (rules version 8, proposed)
+
+**What it is.** From rules version 8 a block may carry **work stamps**: proof of work done on a recent block of the
+branch, in three lanes, each with its own pot minted **on top of** the 50 ARCADE of the block:
+
+| Lane | Hash | Who mines it |
+|---|---|---|
+| `scrypt` | Scrypt, N=1024 r=1 p=1 (Litecoin, Dogecoin) | Scrypt ASICs (L7, L9 and the like) over stratum |
+| `sha256d` | double SHA-256 (Bitcoin) | SHA-256 ASICs over stratum |
+| `randomx` | RandomX (Monero) | ordinary CPUs: the arcade's built-in miner |
+
+**What it doesn't change.** Storage still decides who writes each block and the proof of time when (§6): a stamp gives
+no draw weight, changes no score, no difficulty and no fork choice. This keeps "no CPU race" (§14.18): mining pays, it
+doesn't write. The storage pot, the writer's 1 ARCADE and every storage rule are as before.
+
+**When.** Mainnet: **block 2,103,800**, ten years of 150-second blocks after genesis (about 2037-01-01), a time capsule
+written into mainnet's schedule from block 0 (`params::MAINNET_V8_HEIGHT`) and told to the mesh with the rest of it.
+Rules versions add up, so mainnet's version 8 also brings versions 3 to 7 from that height if their own heights aren't
+set before genesis; mainnet keeps the 200-block draw wait (§6.3) whatever version it is on (`params::draw_weight_wait`).
+Testnet: when a release names its height. A local test chain: its settings' `rules`.
+
+**The stamp.** A Bitcoin-style 80-byte header, so stock miners mine it through stratum unchanged:
+`version | prev | merkle root | time | bits | nonce`.
+- `prev` is the id of one of the branch's last **6** blocks before the one that carries the stamp.
+- The merkle root is `sha256d(body)`, the body being what a stratum miner hashes as its coinbase:
+  `magic (8) | lane (1) | payout address (21) | extranonce (0 to 32)`. `magic` = the first 8 bytes of
+  `H("stamp")`, so a stamp is one network's. The payout address is any ARCADE address of the network.
+- Version, time and bits are the miner's (version rolling is fine); the rules read `prev`, the root and the work.
+- **The work:** the lane's hash of the 80 bytes, read as a little-endian number as Bitcoin reads it, at most the lane's
+  target. RandomX is keyed by the id of the first block of the previous epoch (`stamps::rx_key_height`; a fixed
+  `H("randomx key")` while that is block 0), so the key is known an epoch ahead and is 100 or more blocks deep.
+- Item tag `0x70` (group 7, after every other item). A stamp goes into a branch once; a block takes at most **8 of
+  each lane**.
+
+**Targets.** Each lane's target is reset at every epoch's end so that about **200 stamps a lane** go into an epoch's
+blocks (2 a block): scaled by 200 ÷ the epoch's count, by at most 4× either way; an epoch with none eases it 4×. A lane
+is never easier than where it starts: about 2^22 hashes a stamp for Scrypt, 2^32 for SHA-256, 2^13 for RandomX (2^10 for
+all on a local test chain). With 8 a block at most, a lane can at most quadruple its count, so a flood of hash power
+raises the target as fast as the clamp allows and mints nothing extra.
+
+**Pay.** Every block from version 8 mints **5/3 ARCADE into each lane's pot** (5 ARCADE a block for the three, the last
+unit of each third not minted; about 1.05 million a year on top of the 10.5 million). At each epoch's end each lane's
+pot is shared **equally among that lane's stamps of the epoch** (they all met the same target), in whole units; what
+doesn't divide, and a lane's pot in an epoch with no stamps, stays in that lane's pot. Lanes never share with each
+other, so ASIC farms can't drown the CPU lane. Shares accrue to the stamp's address as a new earner kind,
+`Earner::Work(address)`, paid at its turn (`H(earner) mod audit period`) in the coinbase as genesis holders are: no audit,
+the same 0.01 ARCADE minimum, the same 100-block maturity.
+
+**In the arcade** (`stamping.rs`, off until the operator switches it on, kept across restarts):
+- `stamps.mine {lane, threads, address, full}`: the CPU miner; RandomX by default (light 256 MB cache, or `full`: the
+  2 GB dataset, about eight times faster); Scrypt and SHA-256 on a CPU are for tests.
+- `stamps.stratum {scrypt_port, sha256d_port}`: a stratum v1 server (default ports 3333 and 3334). Miners log in with
+  an ARCADE address as the user name (`address.worker`); the job's coinbase 1 is the stamp body's head, the
+  extranonces (4 + 4 bytes) its end, the merkle branch empty. Share difficulty: Bitcoin's difficulty 1 for SHA-256,
+  Litecoin pools' (65,536 times easier) for Scrypt; raised per connection past the lane's when shares come faster than
+  one every 10 seconds, so an ASIC doesn't flood the arcade. `mining.configure` version rolling is taken.
+- `stamps.info`: whether the next block takes stamps, from which height, and per lane its target, the hashes a stamp
+  takes, the stratum difficulty, the pot, the epoch's count and what waits.
+- Found stamps wait with the other storage items (crate::arcseg) and travel the mesh in the same frames; an arcade
+  keeps a peer's stamp only if it is on its branch with the lane's work, and drops stamps no next block can take.
+
+**Not in this version (later, each its own change):** merge-mined stamps (AuxPoW from Dogecoin, Litecoin and Bitcoin
+pools); stamp work in fork choice, so a secret storage branch must also out-hash the miners; a window in the app.
+
 ## 15. The whole build, to mainnet (Martin 2026-11-14: "Build the whole entire thing don't skip anything. Make sure this time everything is working.")
 
 Every step is done only when its **pass test** passes: unit tests, then a closed local network (`unshare -Urn`, several

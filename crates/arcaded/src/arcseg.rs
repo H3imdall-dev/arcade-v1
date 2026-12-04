@@ -180,6 +180,8 @@ pub fn on_items(net: &Net, blob: &[u8]) -> usize {
             Item::TxAnswer(_) => true,
             Item::RevealDemand(d) => block::verify(&d.demander, &d.message(net), &d.sig),
             Item::RevealAnswer(_) => true,
+            // Its work, on a block of this arcade's branch (crate::stamping): a peer can't fill the pool with junk.
+            Item::Stamp(s) => crate::stamping::usable(s),
         };
         if signed && add(item) {
             n += 1;

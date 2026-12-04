@@ -137,6 +137,7 @@ mod rtcsvc;
 mod rpc;
 mod sizes;
 mod screening;
+mod stamping;
 mod sysinfo;
 mod mwebsvc;
 mod linkrtt;
@@ -852,6 +853,8 @@ fn main() {
         let n = node.clone();
         std::thread::Builder::new().name("screening".into()).spawn(move || screening::run(n)).unwrap();
     }
+    // Work stamps (rules version 8, stamping.rs): the CPU miner and the stratum server, when the operator switched them on.
+    stamping::start(&node);
     {
         // This arcade's own waiting transactions: put back after a restart, dropped ones shown (ownwait.rs).
         let n = node.clone();
