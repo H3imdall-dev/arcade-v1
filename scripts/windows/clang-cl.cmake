@@ -8,6 +8,15 @@
 #
 # Everything else (libmdbx, secp256k1, Bitcoin Core's consensus code) is built by the cc crate
 # and keeps cl.exe.
+#
+# The environment points every CMake build at this file, so it switches compilers for chiavdf's
+# source only. Any other CMake build keeps cl.exe (still through Ninja, with the MSVC tools on the
+# PATH from msvc-env.ps1): RandomX (randomx-rs, ARCADE work stamps) uses SSSE3 and AES intrinsics
+# in files built without those target features, which cl.exe accepts and clang-cl refuses
+# (2026-12-04: main's Windows CI stopped in randomx-rs's build after #445 and #451 met).
+if(NOT CMAKE_SOURCE_DIR MATCHES "chiavdf")
+  return()
+endif()
 set(_clang_cl "$ENV{ARCADE_CLANG_CL}")
 if(NOT _clang_cl)
   set(_clang_cl clang-cl)
