@@ -159,6 +159,12 @@ static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// (a little growth). 262,144 pages = 1 GiB of 4 KB pages.
 const GC_SEARCH_PAGES: u64 = 262_144;
 
+/// Read transactions open at once, at most. libmdbx's default is 61; the index init's read-ahead
+/// (32 prefetch threads beside 32 spent-value threads, each holding a read for a whole save) plus
+/// the pass and the node's own readers (HTTP, explorer, sync) can pass that, and a reader past
+/// the limit gets MDBX_READERS_FULL.
+const MAX_READERS: u32 = 256;
+
 fn next_id() -> usize {
     NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -175,6 +181,7 @@ impl Store {
     pub fn open_sync(path: impl AsRef<Path>, schema: &'static Schema, durable: bool) -> Result<Store> {
         let opts = DatabaseOptions {
             max_tables: Some(schema.tables.len() as u64 + 1 + ADDON_TABLE_SLOTS),
+            max_readers: Some(MAX_READERS),
             no_sub_dir: true,
             rp_augment_limit: Some(GC_SEARCH_PAGES),
             mode: Mode::ReadWrite(ReadWriteOptions {
@@ -209,6 +216,7 @@ impl Store {
     pub fn open_readonly(path: impl AsRef<Path>, schema: &'static Schema) -> Result<Store> {
         let opts = DatabaseOptions {
             max_tables: Some(schema.tables.len() as u64 + 1 + ADDON_TABLE_SLOTS),
+            max_readers: Some(MAX_READERS),
             no_sub_dir: true,
             mode: Mode::ReadOnly,
             ..Default::default()
