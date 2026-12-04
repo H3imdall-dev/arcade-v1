@@ -23,8 +23,11 @@ const KEY: &[u8] = b"mweb";
 
 /// The notice the operator accepts; its version rises when the words change in meaning, and an
 /// arcade that accepted an older one is off again until the operator accepts the new one.
-pub const NOTICE_VERSION: u32 = 1;
+// 2: the wallet sends, pegs in and pegs out (#435); 1 only showed the pool's figures, so an arcade that
+// accepted it is off again until the operator accepts what MWEB now does.
+pub const NOTICE_VERSION: u32 = 2;
 pub const NOTICE: &str = "MWEB is a privacy feature of Litecoin: it hides amounts and addresses on the chain. \
+With it on, this arcade's wallet can receive, send, peg in and peg out real coins through MWEB; that code is new. \
 Rules on privacy features differ by country, and some exchanges or services treat MWEB coins differently. \
 You are responsible for checking that using it is allowed where you live and for how you use it. \
 ARCADE's developers give no legal advice and no warranty; the software is provided as is.";
@@ -249,6 +252,9 @@ mod switch_tests {
         assert!(set(Value::Null).is_empty());
         assert!(set(json!({"chains": ["ltc"]})).is_empty());
         assert!(set(json!({"chains": ["ltc"], "accepted": {"notice": 0, "at": 1}})).is_empty());
+        // A setting accepted under notice 1 (pool figures only) stays off now the wallet sends.
+        assert!(set(json!({"on": true, "accepted": {"notice": 1, "at": 1}})).is_empty());
+        assert!(set(json!({"chains": ["ltc"], "accepted": {"notice": 1, "at": 1}})).is_empty());
         assert_eq!(set(json!({"chains": ["ltc"], "accepted": acc})), vec!["ltc"]);
         // The one switch from before: every MWEB chain. Unknown and non-MWEB keys are dropped.
         let all = set(json!({"on": true, "accepted": acc}));
