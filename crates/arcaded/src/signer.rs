@@ -126,7 +126,13 @@ fn listener_pid(home: &Path) -> Option<u32> {
         }
         None
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        // The socket itself names the process listening on it.
+        let s = arcade_local::UnixStream::connect(arcade_signer::socket_path(home)).ok()?;
+        arcade_local::peer_pid(&s)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = home;
         None

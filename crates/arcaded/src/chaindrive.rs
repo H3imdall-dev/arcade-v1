@@ -153,14 +153,14 @@ fn fix(dir: &Path) -> String {
 }
 
 #[cfg(unix)]
-fn dev_of(p: &Path) -> Option<u64> {
+pub(crate) fn dev_of(p: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(p).ok().map(|m| m.dev())
 }
 
 /// Windows: the serial number of the volume that holds `p` (std's volume_serial_number is unstable).
 #[cfg(windows)]
-fn dev_of(p: &Path) -> Option<u64> {
+pub(crate) fn dev_of(p: &Path) -> Option<u64> {
     std::fs::metadata(p).ok()?;
     let wide = win::wide(p);
     let mut root = [0u16; 512];

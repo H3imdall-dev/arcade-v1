@@ -11,7 +11,8 @@
 //! 4.5 h while Dogecoin's init build read the same disk). Bulk
 //! work on a starved drive (arcade_chaindb::pace::wait, between units of work) waits, up to
 //! MAX_WAIT at a time, so an install never stops for good (a chain may lag for other reasons:
-//! no peers, a stuck source). ARCADE_DRIVE_PACE=0 turns it off.
+//! no peers, a stuck source). ARCADE_DRIVE_PACE=0 turns it off. A drive is st_dev on Linux and
+//! macOS, the volume's serial number on Windows.
 //!
 //! Those two rules only act once a chain has already fallen behind. The pressure rule acts
 //! before: a drive that a chain following its tip lives on, and that is saturated (busy at least
@@ -20,8 +21,9 @@
 //! on LOOKS_ON looks in a row, is "under pressure" until both figures stay below the lower
 //! (_OFF) marks for LOOKS_OFF looks in a row. Bulk work there waits too, but only up to
 //! PRESS_WAIT per unit of work: the chain is not known to suffer yet, so the install slows down
-//! rather than stops. With no figures (not Linux, an old kernel, a container that hides them, a
-//! file system with no block device) the rule never fires. ARCADE_DRIVE_PACE_PSI=0 turns just
+//! rather than stops. With no figures (not Linux: Windows and macOS have no pressure figure, an
+//! old kernel, a container that hides them, a file system with no block device) the rule never
+//! fires; the two rules above still do. ARCADE_DRIVE_PACE_PSI=0 turns just
 //! this rule off.
 
 use crate::node::Node;
@@ -119,15 +121,9 @@ pub fn start(node: Arc<Node>) {
         .unwrap();
 }
 
-#[cfg(unix)]
+/// The device `p` is on (st_dev; on Windows the volume's serial number).
 fn dev_of(p: &std::path::Path) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(p).ok().map(|m| m.dev())
-}
-
-#[cfg(not(unix))]
-fn dev_of(_: &std::path::Path) -> Option<u64> {
-    None
+    crate::chaindrive::dev_of(p)
 }
 
 /// How far a chain following its tip is behind: its best header less its tip. A peer's claimed

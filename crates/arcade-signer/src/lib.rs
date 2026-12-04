@@ -19,6 +19,8 @@ mod who;
 pub use client::{socket_path, signer_dir, Client};
 pub use protocol::{Card, JobIn, JobOut, ShownOutput, SignJob, MAX_FRAME};
 pub use who::{grant_may_be_shown, process_file_name, running_under_arcaded};
+#[cfg(windows)]
+pub use who::exit_with_parent;
 
 #[cfg(feature = "server")]
 mod confirm;

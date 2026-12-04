@@ -309,6 +309,12 @@ function Build-Source([string]$Root) {
     $envScript = Join-Path $Root 'scripts\msvc-env.ps1'
     if (-not (Test-Path $envScript)) { throw "Missing $envScript" }
     . $envScript
+    # chiavdf's build runs a helper (compile_asm) that loads MPIR's DLLs.
+    Push-Location $Root
+    try { & cargo fetch --locked | Out-Null } finally { Pop-Location }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $mpir = Get-ChildItem (Join-Path $cargoHome 'registry\src') -Recurse -Directory -Filter mpir_gc_x64 -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($mpir) { $env:PATH = "$($mpir.FullName);$env:PATH" }
     $pkgs = @('build', '--release', '--locked') + $script:CargoTarget + @('-p', 'arcaded', '-p', 'arcade-cli', '-p', 'arcade-signer')
     $desktop = -not $NoDesktop
     Push-Location $Root
