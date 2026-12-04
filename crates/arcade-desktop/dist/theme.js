@@ -435,6 +435,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
    * the balance follows the mempool, "arriving" is the part not in a block yet). Kept in this browser per account so
    * a reload shows the last list at once (greyed until read again); read one chain at a time, so no two borrowed
    * chains are asked together, again every few minutes while the window is in view. A row opens that chain's wallet. */
+  const COIN_TABS = new Set(["wallet", "explorer", "activity", "mine"]);
   const BAL = "arcade.balances:", FRESH = 2 * 60 * 1000, EVERY = 5 * 60 * 1000;
   function balancesSide() {
     const box = el("aside"); box.id = "bal-side"; box.slot = "balances";
@@ -459,7 +460,14 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
           if (k.old) tr.title = "as read " + new Date(k.at).toLocaleTimeString() + "; reading again…";
         }
         tr.append(name, amt);
-        tr.onclick = () => { window.arcadeExplorer?.pickKey?.(c.key); go("wallet"); paint(); };
+        // Picks that chain and stays on a tab that follows the coin (Wallet, Explorer, Activity, Mine); from any
+        // other tab (Home, Options...) it opens that chain's wallet.
+        tr.onclick = () => {
+          window.arcadeExplorer?.pickKey?.(c.key);
+          const on = document.querySelector("nav button[data-tab].on")?.dataset.tab;
+          if (!COIN_TABS.has(on)) go("wallet");
+          paint();
+        };
         return tr;
       }));
       note.textContent = list.length ? "" : "No wallet is ready yet: add a chain in Chains & Coins.";
