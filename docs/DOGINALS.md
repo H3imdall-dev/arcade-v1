@@ -82,6 +82,12 @@ Litecoin ords live in a Taproot witness, as ord-litecoin reads them (`arcade_led
   inscription's commit from here spends. One that waited 10 minutes with none of it in a block, whose coin another
   transaction in a block spent first, is void: "not inscribed", and the same request asked again signs it anew (the
   void one stays in the list).
+- "Confirmed" is looked at again until its last transaction is 6 blocks deep (`settled` in the status). It spends
+  every piece before it, so it stands for them all. A reorg, or a lender on a short fork, can take a counted piece
+  back out: when two looks in a row (2 minutes apart) find the last transaction in no block and no pool, the
+  inscription is counted again from its first piece, and the missing ones go out again after 10 minutes from the
+  signed bytes kept here. A live Shibacoin GIF was found this way: its last piece had been counted and then left the
+  chain, while the job still said "confirmed".
 
 ## The Inscribe tab
 

@@ -545,7 +545,7 @@ fn view(node: &Node, j: &Value) -> Value {
         "id": j["id"], "key": j["key"], "chain": j["chain"], "name": j["name"], "at": j["at"], "unit": unit, "content_type": j["content_type"], "bytes": j["bytes"],
         "to": j["to"], "txids": j["txids"], "sent": sent, "total": total, "transactions": total, "fee": j["fee"], "postage": j["postage"],
         "state": if j["stopped"] == true { "stopped" } else if j["confirmed"] == true { "confirmed" } else if done { "sent" } else if j["error"].is_null() { "waiting" } else { "stopped" }, "note": note, "format": j["format"].as_str().unwrap_or("doginals"),
-        "in_blocks": j["mined"].as_u64().unwrap_or(0),
+        "in_blocks": j["mined"].as_u64().unwrap_or(0), "settled": j["settled"] == true,
     })
 }
 
@@ -697,6 +697,7 @@ fn heal(node: &Node, j: &mut Value) -> Result<(), String> {
     }
     if mined == raws.len() {
         j["confirmed"] = json!(true);
+        j["gone"] = Value::Null;
     } else if mined == 0
         && now.saturating_sub(j["at"].as_u64().unwrap_or(now)) >= HEAL_AFTER
         && Tx::parse_with(&raws[0], &p.format).ok().is_some_and(|c| dead_commit(node, p, &c))
@@ -723,6 +724,75 @@ fn heal(node: &Node, j: &mut Value) -> Result<(), String> {
     save(node, j)
 }
 
+/// How deep its last transaction must be before a confirmed inscription is settled. Until then it is looked at again:
+/// a reorg, or a lender on a short fork, can take a piece counted as in a block back out (a Shibacoin GIF's last
+/// piece was counted, then left the chain, and the job said "confirmed" for good).
+const SETTLE_DEPTH: u64 = 6;
+
+/// Where a transaction stands, by the Explorer's lookup (a lender's, on a borrowed chain).
+#[derive(Debug, PartialEq)]
+enum Seen {
+    /// In a block, this many deep (1 = in the tip).
+    Deep(u64),
+    /// Known, in no block: waiting in a pool.
+    Waiting,
+    /// In no block and no pool.
+    Gone,
+    /// The chain can't say now (no lender, not caught up).
+    Unknown,
+}
+
+fn seen_of(answer: Result<Value, String>) -> Seen {
+    match answer {
+        Ok(v) if v["height"].as_u64().is_some_and(|h| h > 0) => Seen::Deep(v["confirmations"].as_u64().unwrap_or(1).max(1)),
+        Ok(_) => Seen::Waiting,
+        Err(e) if e.starts_with("no transaction ") => Seen::Gone,
+        Err(_) => Seen::Unknown,
+    }
+}
+
+/// A confirmed inscription not settled yet: its last transaction is looked up again. It spends the one before it, and so
+/// on back to the commit, so it stands for them all. [`SETTLE_DEPTH`] deep: settled, and not looked at again. Gone on two
+/// looks in a row: counted again from the first, and [`heal`] sends the missing ones again from the signed bytes kept here.
+fn recheck(node: &Node, j: &mut Value) -> Result<(), String> {
+    let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
+    let Some(last) = j["txids"].as_array().and_then(|t| t.last()).and_then(Value::as_str).map(str::to_string) else {
+        return Ok(());
+    };
+    let seen = seen_of(crate::explorer::handle(node, "explorer.tx", &json!({"chain": p.key, "txid": last})));
+    if !back_out(j, &seen) {
+        return Ok(());
+    }
+    if j["confirmed"] != true {
+        let _ = node.app.event("wallet", &format!("inscription {} on {}: its last transaction left the chain; the missing ones are sent again", j["id"].as_str().unwrap_or(""), p.name));
+    }
+    save(node, j)
+}
+
+/// What one look at a confirmed inscription's last transaction changes in its journal; true when something did.
+fn back_out(j: &mut Value, seen: &Seen) -> bool {
+    match seen {
+        Seen::Deep(d) if *d >= SETTLE_DEPTH => {
+            j["settled"] = json!(true);
+            j["gone"] = Value::Null;
+            true
+        }
+        Seen::Deep(_) | Seen::Waiting => !std::mem::take(&mut j["gone"]).is_null(),
+        Seen::Unknown => false,
+        Seen::Gone if j["gone"].as_u64().unwrap_or(0) == 0 => {
+            j["gone"] = json!(1);
+            true
+        }
+        Seen::Gone => {
+            for k in ["confirmed", "gone", "mined_at", "healed_at"] {
+                j[k] = Value::Null;
+            }
+            j["mined"] = json!(0);
+            true
+        }
+    }
+}
+
 /// Every 15 seconds while the arcade runs: each unfinished inscription goes as far as the mempool chain allows.
 pub fn run(node: Arc<Node>) {
     let mut tick: u64 = 0;
@@ -747,6 +817,10 @@ pub fn run(node: Arc<Node>) {
                 for mut j in journals(&node).into_iter().filter(|j| j["done"] == true && j["confirmed"] != true && j["stopped"] != true) {
                     let _ = heal(&node, &mut j);
                 }
+                // Confirmed, not settled: ten a turn (one lookup each), so a wallet with many older ones settles them over a few turns.
+                for mut j in journals(&node).into_iter().filter(|j| j["confirmed"] == true && j["settled"] != true && j["stopped"] != true).take(10) {
+                    let _ = recheck(&node, &mut j);
+                }
             }
             Ok(())
         });
@@ -756,6 +830,36 @@ pub fn run(node: Arc<Node>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Explorer's answers as the re-check reads them: a lender's "no transaction" is gone, any other error unknown.
+    #[test]
+    fn the_explorers_answers() {
+        assert_eq!(seen_of(Ok(json!({"height": 979346, "confirmations": 4701}))), Seen::Deep(4701));
+        assert_eq!(seen_of(Ok(json!({"height": 984042}))), Seen::Deep(1));
+        assert_eq!(seen_of(Ok(json!({"height": null, "seen": 1796415673}))), Seen::Waiting);
+        assert_eq!(seen_of(Err("no transaction 1410… on Shibacoin (lender: [-5,\"No such mempool or blockchain transaction\"])".into())), Seen::Gone);
+        assert_eq!(seen_of(Err("Shibacoin is borrowed and no lender answers".into())), Seen::Unknown);
+    }
+
+    /// A confirmed inscription whose last piece left the chain: one look that can't find it only marks it, a second in a
+    /// row counts it again from the first (so healing sends the missing pieces again); one deep enough settles it.
+    #[test]
+    fn a_confirmed_inscription_backs_out_when_its_last_piece_leaves_the_chain() {
+        let mut j = json!({"confirmed": true, "mined": 3, "mined_at": 1, "healed_at": 2, "done": true});
+        assert!(!back_out(&mut j, &Seen::Unknown), "a lookup that can't answer changes nothing");
+        assert!(!back_out(&mut j, &Seen::Deep(2)), "in a block, not deep yet: nothing to change");
+        assert!(back_out(&mut j, &Seen::Gone));
+        assert_eq!((j["confirmed"].clone(), j["gone"].clone()), (json!(true), json!(1)), "one miss only marks it");
+        assert!(back_out(&mut j, &Seen::Waiting), "found again: the mark goes");
+        assert!(j["gone"].is_null() && j["confirmed"] == true);
+        assert!(back_out(&mut j, &Seen::Gone) && back_out(&mut j, &Seen::Gone));
+        assert!(j["confirmed"].is_null() && j["mined_at"].is_null() && j["healed_at"].is_null() && j["gone"].is_null());
+        assert_eq!((j["mined"].clone(), j["done"].clone()), (json!(0), json!(true)), "counted again by heal; still all sent");
+
+        let mut k = json!({"confirmed": true, "mined": 2, "gone": 1});
+        assert!(back_out(&mut k, &Seen::Deep(SETTLE_DEPTH)));
+        assert_eq!((k["settled"].clone(), k["gone"].clone(), k["confirmed"].clone()), (json!(true), Value::Null, json!(true)));
+    }
 
     #[test]
     fn raws_pack_and_unpack() {
