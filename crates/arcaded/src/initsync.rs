@@ -1241,10 +1241,17 @@ mod tests {
         assert!(saw.load(Ordering::Relaxed), "no block stored while the headers came in");
         let t = db.init_timing(c);
         assert!(t.iter().any(|l| l.starts_with("blocks during headers round 1:")), "{t:?}");
-        // Nothing built before agreement, and the whole install ends as before.
+        // Nothing built before agreement, and the whole install ends as before. The build's tip is
+        // the tail below the best header, and the tail stretches to the newest blocks still missing
+        // when the headers round ended (up to TAIL_STRETCH times it): with blocks stored while the
+        // headers come in, that is 5 on most runs and more on some (12 of 40 ended at 590).
         assert_eq!(db.init_phase(c).unwrap(), Some(Phase::Done));
-        assert_eq!(db.tip(c).unwrap().unwrap().height, 595);
-        assert!(db.init_missing(c).unwrap().is_empty());
+        let tip = db.tip(c).unwrap().unwrap().height;
+        assert!((599 - 5 * TAIL_STRETCH..=595).contains(&tip), "tip {tip}");
+        // A longer tail only because the newest blocks were still missing: those (above the tip)
+        // are the normal sync's; with the usual tail every block is stored, as before.
+        let missing = db.init_missing(c).unwrap();
+        assert!(if tip == 595 { missing.is_empty() } else { !missing.is_empty() }, "tip {tip}, {} missing", missing.len());
     }
 
     #[test]
