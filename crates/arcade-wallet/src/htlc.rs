@@ -184,13 +184,22 @@ pub fn refund(p: &ChainParams, lock: &Htlc, coins: &[(OutPoint, u64)], outputs: 
 
 /// The secret a claim revealed (htlc.secret_from_script_sig): any item its input script leaves whose SHA-256 is the
 /// lock's hash, the last item being the lock's own redeem script.
+///
+/// Read as pushes first (every push opcode, OP_PUSHDATA4 included: a claim may push its secret in any form consensus
+/// takes, minimal pushes being relay policy only). Should the script still not read, any 32 bytes in it whose SHA-256
+/// is the hash are the secret: a push is contiguous, so a 32-byte secret is always somewhere in the bytes, and a
+/// maker that found no secret would take the spend for its own refund and never claim the taker's lock (2026-12-03
+/// review, wallet-3).
 pub fn secret_from_script_sig(script_sig: &[u8], redeem: &[u8]) -> Option<Vec<u8>> {
     let lock = Htlc::parse(redeem)?;
-    let items = pushes(script_sig)?;
-    if items.last().map(Vec::as_slice) != Some(redeem) {
-        return None;
+    if let Some(items) = pushes(script_sig) {
+        if items.last().map(Vec::as_slice) == Some(redeem) {
+            if let Some(s) = items[..items.len() - 1].iter().find(|i| hash_of(i) == lock.hash) {
+                return Some(s.clone());
+            }
+        }
     }
-    items[..items.len() - 1].iter().find(|i| hash_of(i) == lock.hash).cloned()
+    script_sig.windows(32).find(|w| hash_of(w) == lock.hash).map(<[u8]>::to_vec)
 }
 
 /// The stack an input script leaves (pushes only).
@@ -224,9 +233,14 @@ fn pushes(s: &[u8]) -> Option<Vec<Vec<u8>>> {
                 i += 2;
                 n
             }
+            0x4e => {
+                let n = u32::from_le_bytes([*s.get(i)?, *s.get(i + 1)?, *s.get(i + 2)?, *s.get(i + 3)?]) as usize;
+                i += 4;
+                n
+            }
             _ => return None,
         };
-        out.push(s.get(i..i + n)?.to_vec());
+        out.push(s.get(i..i.checked_add(n)?)?.to_vec());
         i += n;
     }
     Some(out)
@@ -338,5 +352,51 @@ mod tests {
         push_item(&mut ss, &[1]);
         push_item(&mut ss, &b);
         assert_eq!(secret_from_script_sig(&ss, &b), Some(vec![5; 32]));
+    }
+
+    /// A claim may push its secret with any push opcode consensus takes: OP_PUSHDATA4 included (minimal pushes are
+    /// relay policy, and a miner can take a claim that breaks it). The maker reads the secret all the same; before,
+    /// such a claim read as no secret, the maker took it for its own refund and never claimed the taker's lock
+    /// (2026-12-03 review, wallet-3). A script that doesn't read as pushes at all still gives up a secret it holds.
+    #[test]
+    fn a_secret_pushed_any_way_is_read() {
+        let k = |b: u8| secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &SecretKey::from_slice(&[b; 32]).unwrap()).serialize().to_vec();
+        let secret = [6u8; 32];
+        for sized in [false, true] {
+            let lock = Htlc { hash: hash_of(&secret), claimer: k(1), refunder: k(2), time: 1_794_000_000, sized };
+            let redeem = lock.redeem();
+            let mut sig = vec![9u8; 71];
+            sig.push(1);
+            let mut honest = Vec::new();
+            push_item(&mut honest, &sig);
+            push_item(&mut honest, &secret);
+            push_item(&mut honest, &[1]);
+            push_item(&mut honest, &redeem);
+            // The same claim, its secret pushed with OP_PUSHDATA1, 2 and 4.
+            for (op, len) in [(0x4cu8, vec![32u8]), (0x4d, vec![32, 0]), (0x4e, vec![32, 0, 0, 0])] {
+                let mut ss = Vec::new();
+                push_item(&mut ss, &sig);
+                ss.push(op);
+                ss.extend_from_slice(&len);
+                ss.extend_from_slice(&secret);
+                push_item(&mut ss, &[1]);
+                push_item(&mut ss, &redeem);
+                assert_eq!(pushes(&ss).unwrap()[1], secret.to_vec(), "{op:#x}");
+                assert_eq!(secret_from_script_sig(&ss, &redeem), Some(secret.to_vec()), "{op:#x} sized={sized}");
+            }
+            // Not pushes at all (an opcode a scriptSig can't hold): the secret's bytes are still found.
+            let mut odd = vec![0x50];
+            odd.extend_from_slice(&honest);
+            assert_eq!(pushes(&odd), None);
+            assert_eq!(secret_from_script_sig(&odd, &redeem), Some(secret.to_vec()));
+            // A refund shows no secret.
+            let mut refund = Vec::new();
+            push_item(&mut refund, &sig);
+            refund.push(0);
+            push_item(&mut refund, &redeem);
+            assert_eq!(secret_from_script_sig(&refund, &redeem), None);
+        }
+        // A PUSHDATA4 length past the script's end is no push, and no overflow.
+        assert_eq!(pushes(&[0x4e, 0xff, 0xff, 0xff, 0xff, 1]), None);
     }
 }
