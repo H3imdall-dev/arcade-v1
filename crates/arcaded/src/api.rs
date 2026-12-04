@@ -1581,6 +1581,8 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "chains.unqueue" => crate::chains::unqueue(node, &s("key").ok_or("key required")?),
         "chains.queue_first" => crate::chains::queue_first(node, &s("key").ok_or("key required")?),
         "chains.start_now" => crate::chains::start_now(&node.self_arc(), &s("key").ok_or("key required")?),
+        "chains.default" => Ok(crate::chains::default_status(node)),
+        "chains.default_set" => crate::chains::default_set(node, req["key"].as_str().unwrap_or("")),
         "chains.hide" => crate::chains::hide(node, &s("key").ok_or("key required")?, req["hidden"].as_bool().unwrap_or(true)),
         "chains.plan" => {
             let keys: Vec<String> = req["keys"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();

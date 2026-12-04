@@ -787,6 +787,8 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
             "market" => Some(include_str!("shims/market.js")),
             "folder" => Some(include_str!("shims/folder.js")),
             "apps" => Some(include_str!("shims/apps.js")),
+            "theme" => Some(include_str!("shims/theme.js")),
+            "mine" => Some(include_str!("shims/mine.js")),
             _ => None,
         };
         return match body {
@@ -1958,6 +1960,10 @@ pub(crate) mod tests {
         // The shim is served.
         let a = ask(&t.node, &conf(), &get("/r/folder.js", ""));
         assert!(status(&a) == "200" && a.contains("arcade.folder"), "{}", &a[..a.len().min(300)]);
+        for (shim, api) in [("theme", "arcade.theme"), ("mine", "arcade.mine")] {
+            let a = ask(&t.node, &conf(), &get(&format!("/r/{shim}.js"), ""));
+            assert!(status(&a) == "200" && a.contains(api), "{shim}: {}", &a[..a.len().min(300)]);
+        }
     }
 
     #[test]

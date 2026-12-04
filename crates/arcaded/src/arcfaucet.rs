@@ -529,7 +529,7 @@ fn pay_node_gift(node: &Node, p: &ChainParams) -> bool {
     let now = arcade_app::now();
     let me = node.id_hex();
     let paid_today = read_list(node, &day_key("arc_node_paid_day", now)); // [[addr, node], ...]
-    if paid_today.len() >= NODE_DAILY_CAP {
+    if paid_today.len() >= welcome_day_cap(node) {
         return false;
     }
     let amount = welcome_amount(node);
@@ -600,6 +600,11 @@ pub fn welcome_amount(node: &Node) -> u64 {
     welcome_cfg(node)["amount"].as_u64().filter(|a| (WELCOME_MIN..=WELCOME_MAX).contains(a)).unwrap_or(NODE_GIFT)
 }
 
+/// How many new arcades this arcade welcomes by itself in a day (the operator's cap, NODE_DAILY_CAP unless set).
+pub fn welcome_day_cap(node: &Node) -> usize {
+    welcome_cfg(node)["day_cap"].as_u64().filter(|n| (1..=NODE_DAILY_CAP as u64).contains(n)).map(|n| n as usize).unwrap_or(NODE_DAILY_CAP)
+}
+
 /// A welcome amount as the API gives it (satoshis: an integer, or a string of one), or why it can't be one.
 fn amount_of(v: &Value) -> Result<u64, String> {
     let u = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).ok_or("amount: satoshis of ARCADE (100000000 is 1 ARCADE)")?;
@@ -618,10 +623,14 @@ pub fn welcome_set(node: &Node, req: &Value) -> Result<Value, String> {
     if let Some(a) = req.get("amount").filter(|v| !v.is_null()) {
         c["amount"] = json!(amount_of(a)?);
     }
+    if let Some(d) = req.get("day_cap").filter(|v| !v.is_null()) {
+        let n = d.as_u64().or_else(|| d.as_str().and_then(|s| s.trim().parse().ok())).filter(|n| (1..=NODE_DAILY_CAP as u64).contains(n));
+        c["day_cap"] = json!(n.ok_or(format!("day_cap: 1 to {NODE_DAILY_CAP} new arcades a day"))?);
+    }
     node.app.store.write(|w| w.put(arcade_app::META, b"arc_welcome", &serde_json::to_vec(&c).unwrap())).map_err(|e| e.to_string())?;
-    let (auto, amount) = (auto_on(node), welcome_amount(node));
-    let _ = node.app.event("faucet", &format!("welcomes: automatic {}, {} ARCADE each", if auto { "on" } else { "off" }, amount as f64 / 1e8));
-    Ok(json!({"auto": auto, "amount": amount}))
+    let (auto, amount, cap) = (auto_on(node), welcome_amount(node), welcome_day_cap(node));
+    let _ = node.app.event("faucet", &format!("welcomes: automatic {}, {} ARCADE each, at most {cap} a day", if auto { "on" } else { "off" }, amount as f64 / 1e8));
+    Ok(json!({"auto": auto, "amount": amount, "day_cap": cap}))
 }
 
 /// `faucet.welcome {node, amount?}` (Wallet): welcome a new arcade now, from this wallet ("Welcome to the arcade").
@@ -774,7 +783,7 @@ pub fn newcomers(node: &Node) -> Value {
     }
     open.sort_by(|a, b| b["at"].as_u64().cmp(&a["at"].as_u64()));
     let can = chain().is_ok() && crate::arcsvc::lends().is_some() && node.app.has_wallet().unwrap_or(false);
-    json!({"open": open, "auto": auto_on(node), "amount": welcome_amount(node), "head_start": HEAD_START_SECS,
+    json!({"open": open, "auto": auto_on(node), "amount": welcome_amount(node), "day_cap": welcome_day_cap(node), "day_cap_max": NODE_DAILY_CAP, "head_start": HEAD_START_SECS,
            "min": WELCOME_MIN, "max": WELCOME_MAX, "can_send": can, "scores": scores(node)})
 }
 
@@ -885,6 +894,13 @@ mod tests {
         assert_eq!(welcome_amount(&t.node), 2 * NODE_GIFT);
         assert!(welcome_set(&t.node, &json!({"amount": 500 * NODE_GIFT})).is_err());
         assert_eq!(welcome_amount(&t.node), 2 * NODE_GIFT, "a refused amount changes nothing");
+        assert_eq!(welcome_day_cap(&t.node), NODE_DAILY_CAP, "the cap is 100 a day unless set");
+        assert_eq!(welcome_set(&t.node, &json!({"day_cap": 5})).unwrap()["day_cap"], json!(5));
+        assert_eq!(welcome_day_cap(&t.node), 5);
+        for bad in [json!(0), json!(101), json!("many")] {
+            assert!(welcome_set(&t.node, &json!({"day_cap": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(welcome_day_cap(&t.node), 5, "a refused cap changes nothing");
         // A pass with automatic welcomes off pays nothing, whatever is open.
         if let Ok(p) = chain() {
             assert!(!pay_node_gift(&t.node, p));

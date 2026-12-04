@@ -167,6 +167,14 @@ const coinNum = (sats, locale) => (sats / 1e8).toLocaleString(locale, { maximumF
 // The home chain (chains.list, "home"): fees, tips and posts are paid in its coin. Until the
 // list is in, Pepecoin testnet (the default home).
 const HOME = { key: "peptest", name: "Pepecoin testnet", known: false };
+// The default coin (chains.default): the chain the window opens on, ARCADE ID answers with and Activity files this
+// arcade's own events under. ARCADE testnet unless the operator picked another (Options, or the startup chooser).
+const DEFAULT = { key: "arctest", name: "ARCADE testnet", known: false };
+async function loadDefault(again) {
+  if (DEFAULT.known && !again) return DEFAULT;
+  try { const d = await api("chains.default"); Object.assign(DEFAULT, { key: d.key, name: d.name, picked: d.picked, known: true }); } catch { /* an older arcade: ARCADE testnet */ }
+  return DEFAULT;
+}
 const homeTicker = () => TICKERS[HOME.key] || HOME.key;
 const homeCoins = (sats) => coinNum(sats) + " " + homeTicker();
 
@@ -283,4 +291,53 @@ function tagLabel(full) {
   if (i < 0) return "@" + s;
   const key = s.slice(i + 1);
   return `@${s.slice(0, i)} · ${TICKERS[key] || key}`;
+}
+
+// Notices in the corner (2026-11-28: "people should know if it was successfully broadcast"): seen on every tab,
+// unlike a line under a form. toast(text, {kind, actions, stay}) -> {set(text, kind), close()}; kind "", ok or bad.
+function toast(text, opt = {}) {
+  let stack = document.getElementById("toasts");
+  if (!stack) { stack = h("div", { id: "toasts", role: "status", "aria-live": "polite" }); document.body.append(stack); }
+  const words = h("span", { class: "t-text" }, text);
+  const x = h("button", { class: "t-x", type: "button", "aria-label": "Close", title: "Close" }, "×");
+  const row = h("div", { class: "t-acts" }, ...(opt.actions || []).map(([label, fn]) => h("button", { class: "small", type: "button", onclick: () => { fn(); close(); } }, label)));
+  const box = h("div", { class: "toast " + (opt.kind || "") }, words, row, x);
+  let timer = null;
+  const close = () => { clearTimeout(timer); box.remove(); };
+  const later = (ms) => { clearTimeout(timer); if (ms) timer = setTimeout(close, ms); };
+  x.onclick = close;
+  stack.append(box); later(opt.stay ? 0 : 8000);
+  return { set(t, kind, stay) { words.textContent = t; box.className = "toast " + (kind || ""); later(stay ? 0 : 10000); }, close };
+}
+// A transaction just sent, followed until it is in a block: signed, broadcast (and to how many arcades), in block N,
+// or refused, in one notice that updates (tx.status). `what` names it: "Your profile".
+function followTx(chain, txid, what) {
+  if (!chain || !txid) return;
+  const t = toast(`${what}: signed and sent. Checking that the network has it…`, { stay: true });
+  const until = Date.now() + 45 * 60 * 1000;
+  let shown = "";
+  const tick = async () => {
+    let s;
+    try { s = await api("tx.status", { chain, txid }); } catch (e) { if (Date.now() < until) setTimeout(tick, 8000); return; }
+    const b = s.broadcast || {};
+    if (s.state === "confirmed") { t.set(`${what}: in block ${(s.confirmed && s.confirmed.height) != null ? s.confirmed.height.toLocaleString() : ""} ✓ Every arcade shows it now.`, "ok"); return; }
+    if (s.state === "broadcast_failed" || s.state === "dropped") {
+      const why = (b.refusals && b.refusals[0] && (b.refusals[0].error || b.refusals[0].code)) || s.error || (s.state === "dropped" ? "it was dropped before reaching a block" : "the network refused it");
+      t.set(`${what}: not sent (${why}). Nothing was spent; try again.`, "bad", true); return;
+    }
+    const now = s.state === "accepted_local"
+      ? (b.peers_holding || b.peers_acked ? `${what}: broadcast ✓ ${b.peers_holding || b.peers_acked} arcade${(b.peers_holding || b.peers_acked) === 1 ? "" : "s"} have it. Waiting for a block…` : `${what}: in this arcade's pool, sending to the network…`)
+      : `${what}: signed, sending…`;
+    if (now !== shown) { shown = now; t.set(now, "", true); }
+    if (Date.now() < until) setTimeout(tick, 5000);
+  };
+  setTimeout(tick, 1500);
+}
+// A system notification as well, where the person allows them (used for what needs them: a signature to approve).
+function systemNote(text) {
+  try {
+    if (!("Notification" in window)) return;
+    if (Notification.permission === "granted") new Notification("Arcade", { body: text });
+    else if (Notification.permission !== "denied") Notification.requestPermission().then((p) => p === "granted" && new Notification("Arcade", { body: text }));
+  } catch { /* the notice in the window is enough */ }
 }

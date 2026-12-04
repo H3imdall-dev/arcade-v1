@@ -140,7 +140,7 @@ $("o-pay-set").addEventListener("click", async () => {
 });
 
 // Share system info (sysinfo.status / sysinfo.set): the switch, and the exact record it sends, field by field.
-const SI_FIELDS = [["cpu", "CPU"], ["cores", "Cores"], ["ram_gb", "RAM"], ["gpus", "GPUs"], ["disk_gb", "Disk (this arcade's data)"],
+const SI_FIELDS = [["cpu", "CPU"], ["cores", "Cores"], ["ram_gb", "RAM"], ["gpus", "GPUs"], ["disk_gb", "Disks (all this arcade can use)"],
   ["os", "System"], ["arch", "Architecture"], ["version", "Arcade version"], ["seal", "Seal speed"]];
 function siValue(k, v, st) {
   if (k === "cores") return [v.physical != null ? `${v.physical} physical` : null, v.logical != null ? `${v.logical} logical` : null].filter(Boolean).join(", ");
@@ -162,6 +162,10 @@ async function refreshSysinfo() {
     return h("tr", {}, h("td", {}, label), h("td", { translate: ["cpu", "version", "os", "arch"].includes(k) ? "no" : null }, val),
       h("td", { class: "muted" }, k === "seal" ? "measured" : "reported"));
   });
+  // Each disk the record's disk total sums (shown here only: their names are paths).
+  const disks = st.disks || [];
+  if (disks.length > 1) disks.forEach((d) => rows.push(h("tr", { class: "si-disk" }, h("td", {}, d.home ? "· this arcade's disk" : "· another disk"),
+    h("td", { translate: "no" }, `${d.label}: ${d.total_gb} GB, ${d.free_gb} GB free`), h("td", { class: "muted" }, "shown here only"))));
   $("o-si-rows").replaceChildren(...rows);
   const sig = JSON.stringify(st.record);
   if ($("o-si-json").dataset.sig !== sig) { $("o-si-json").dataset.sig = sig; $("o-si-json").textContent = JSON.stringify(st.record, null, 1); }
@@ -327,6 +331,7 @@ async function refreshWelcomeOpts() {
     const w = await api("faucet.newcomers");
     if (document.activeElement !== $("o-wel-auto")) $("o-wel-auto").checked = !!w.auto;
     if (document.activeElement !== $("o-wel-amount")) $("o-wel-amount").value = w.amount / 1e8;
+    if (document.activeElement !== $("o-wel-cap")) { $("o-wel-cap").value = w.day_cap || 100; $("o-wel-cap").max = w.day_cap_max || 100; }
   } catch (e) { /* not on this arcade */ }
 }
 $("o-wel-auto").addEventListener("change", async (e) => {
@@ -341,7 +346,31 @@ $("o-wel-set").addEventListener("click", async () => {
   refreshWelcomeOpts();
 });
 
+$("o-wel-cap-set").addEventListener("click", async () => {
+  try { const r = await api("faucet.welcome_set", { day_cap: Math.round(Number($("o-wel-cap").value)) }); say("o-wel-msg", r.day_cap ? `This arcade welcomes at most ${r.day_cap} new arcades a day by itself.` : "This arcade's version has no daily cap yet: it comes with the next update.", !r.day_cap); }
+  catch (e) { say("o-wel-msg", e.message, true); }
+  refreshWelcomeOpts();
+});
+
+// The default coin (chains.default / chains.default_set): ARCADE testnet unless picked.
+async function refreshDefaultCoin() {
+  const sel = $("o-def"); if (!sel || document.activeElement === sel) return;
+  let list = [];
+  try { list = ((await api("chains.list")) || []).filter((c) => c.installed || c.borrowed); } catch { return; }
+  const d = await loadDefault(true);
+  const sig = list.map((c) => c.key).join(",");
+  if (sel.dataset.sig !== sig) { sel.dataset.sig = sig; sel.replaceChildren(...list.map((c) => h("option", { value: c.key }, c.key === "arctest" ? `${c.name} (standard)` : c.name))); }
+  if (!list.some((c) => c.key === d.key)) sel.append(h("option", { value: d.key }, d.name));
+  sel.value = d.key;
+}
+$("o-def-set").addEventListener("click", async () => {
+  try { const r = await api("chains.default_set", { key: $("o-def").value }); await loadDefault(true); say("o-def-msg", `${r.name} is the default coin now.`); }
+  catch (e) { say("o-def-msg", e.message, true); }
+  refreshDefaultCoin();
+});
+
 async function refreshOptions() {
+  refreshDefaultCoin();
   refreshCpu();
   refreshScreening();
   refreshDisk();
@@ -405,6 +434,16 @@ const WEBUI = { link: null, shown: false };
 async function refreshWebUi() {
   try { WEBUI.link = await api("ui.link"); } catch (e) { say("o-web-msg", e.message, true); return; }
   const l = WEBUI.link;
+  // Already in a browser through another address (the home-network entrance, or a proxy): that browser needs
+  // neither the tunnel nor the link; they are for other computers (2026-11-28: the link "did not show up" there,
+  // since 127.0.0.1 in it means the computer the browser runs on).
+  const loop = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(location.hostname);
+  const app = !!window.__TAURI__ || location.protocol === "tauri:" || location.hostname === "tauri.localhost";
+  const here = $("o-web-here");
+  if (!app && !loop && /^https?:$/.test(location.protocol)) {
+    here.hidden = false;
+    here.textContent = `You're using this arcade from a browser right now, through ${location.host}. This browser needs nothing below. The tunnel and the link are for a computer without that entrance: the link starts with 127.0.0.1, which means "this computer", so it only works in a browser on the arcade's own computer (${l.host || l.ip || "this arcade"}) or at the far end of the tunnel.`;
+  } else here.hidden = true;
   $("o-tunnel").textContent = l.tunnel;
   $("o-plain").textContent = `http://127.0.0.1:${l.port}/ui/`;
   $("o-link").textContent = WEBUI.shown ? l.url : "hidden";

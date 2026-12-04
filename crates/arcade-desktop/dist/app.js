@@ -75,7 +75,7 @@ async function drawScreening() {
   $("h-screen-text").textContent = !st.chosen
     ? "Screening is off: choose whether this arcade checks pictures and text before showing them."
     : `Screening isn't working: ${st.why}.`;
-  $("h-screen-warn").textContent = "This arcade shows what anyone puts on the chains it reads: pictures and text can be sexual, violent or illegal, including child sexual abuse material. Screening checks each one with a model first: sensitive content is covered, illegal content is never served.";
+  $("h-screen-warn").textContent = "This arcade shows what anyone puts on the chains it reads: pictures and text can be sexual, violent or illegal. Screening checks each one with a model first: sensitive content is covered, illegal content is never served.";
   $("h-screen-how").textContent = cur
     ? `Borrowing ${cur.model} from ${cur.who}: about ${ARC(cur.per_text)} ARCADE a text, ${ARC(cur.per_picture)} a picture. The cheapest screening model that passes the test is used; it is tested again every 6 hours and replaced if it drops. Running your own model is best: the same verdicts every day.`
     : st.mode === "borrow" ? `Borrowing: ${st.why || "looking for a screening model on the mesh"}. Running your own model is best: the same verdicts every day.`
@@ -822,13 +822,16 @@ async function refreshStake() {
 async function refreshActivity() {
   const ch = picked();
   const all = await api("events", { n: 300 });
-  // This chain's events: those naming it; on the home chain also the wallet, tags, faucet, mining and mesh.
-  const names = ["Pepecoin testnet", "Pepecoin", "Dogecoin", "DigiByte", "Kotia", "Flopcoin", "Litecoin", "Bitcoin", "Wojak"];
-  const mentions = (t) => names.filter((n) => t.includes(n));
+  // This chain's events: those naming it; on the default coin (ARCADE testnet unless picked) also this arcade's own,
+  // naming no chain: the wallet, tags, faucet, welcomes and mesh (2026-11-28: they went to Pepecoin testnet, the old home).
+  await loadDefault();
+  const names = ["ARCADE testnet", "Pepecoin testnet", "Pepecoin", "Dogecoin", "DigiByte testnet", "DigiByte", "Kotia", "Flopcoin", "Litecoin testnet", "Litecoin", "Bitcoin", "Wojak", "Luckycoin", "Shibacoin", "Junkcoin"];
+  const mentions = (t) => { const m = names.filter((n) => t.includes(n)); return m.filter((n) => !m.some((o) => o !== n && o.startsWith(n))); };
+  const mine = (n) => n === ch.name || (ch.name.startsWith(n) && !names.some((o) => o !== n && o.startsWith(n) && ch.name.startsWith(o)));
   const ev = all.filter((e) => {
     const m = mentions(e.text);
-    if (ch.home) return m.length === 0 || m.includes("Pepecoin testnet");
-    return m.some((n) => n === ch.name || (ch.name.startsWith(n) && !m.includes("Pepecoin testnet")));
+    if (m.length === 0) return ch.key === DEFAULT.key;
+    return m.some(mine);
   }).slice(0, 60);
   if (!ev.length) { $("a-list").replaceChildren(Object.assign(document.createElement("li"), { textContent: `Nothing about ${ch.name} yet.` })); return; }
   $("a-list").replaceChildren(...ev.map((e) => {
@@ -859,7 +862,7 @@ async function refreshOnce() {
     if (tab === "wallet") await refreshWallet();
     if (tab === "mine") await refreshMine();
     if (tab === "activity") await refreshActivity();
-    if (tab === "options") { await refreshOptions(); refreshWebUi(); drawAccounts($("o-accs"), $("o-acc-msg"), false); }
+    if (tab === "options") { refreshWebUi(); await refreshOptions(); drawAccounts($("o-accs"), $("o-acc-msg"), false); }
   } catch (e) {
     $("conn").textContent = e && e.starting ? "starting the service…" : "service not running"; $("conn").className = "pill bad";
   }
@@ -1136,8 +1139,19 @@ async function aidPending() {
   const box = $("aid-pending");
   const ids = list.map((r) => r.id).join(",");
   if (box.dataset.ids !== ids) { box.dataset.ids = ids; box.replaceChildren(...list.map(aidCard)); }
-  // A new request opens the ARCADE ID panel by itself.
-  if (list.some((r) => !aidShown.has(r.id))) { list.forEach((r) => aidShown.add(r.id)); if ($("aid-modal").hidden && W.tab !== "functions") aidOpen(); }
+  // A new request opens the ARCADE ID panel by itself, on the Wallet tab (the panel lives there), with a notice in
+  // the corner and a system notification, so it's seen from any tab or window.
+  const fresh = list.filter((r) => !aidShown.has(r.id));
+  const wtab = document.querySelector('nav button[data-tab="wallet"]');
+  if (wtab) { let d = wtab.querySelector(".nav-dot"); if (list.length && !d) wtab.append(h("span", { class: "nav-dot", title: "A site asks you to sign" })); else if (!list.length && d) d.remove(); }
+  if (fresh.length) {
+    list.forEach((r) => aidShown.add(r.id));
+    const what = fresh.length === 1 ? `${fresh[0].site || "A site"} asks you to sign` : `${fresh.length} signatures wait for you`;
+    const review = () => { if (wtab && !wtab.classList.contains("on")) wtab.click(); if ($("aid-modal").hidden && W.tab !== "functions") aidOpen(); };
+    toast(`${what}. Nothing is signed until you approve it.`, { stay: true, actions: [["Review", review]] });
+    systemNote(`${what}: open the Arcade to approve or refuse.`);
+    if (wtab && wtab.classList.contains("on") && $("aid-modal").hidden && W.tab !== "functions") aidOpen();
+  }
 }
 async function aidSites() {
   let list = [];
@@ -1147,6 +1161,8 @@ async function aidSites() {
   box.replaceChildren(...list.map((s) => h("div", { class: "row" }, h("span", {}, `${s.host} · ${s.tag ? "@" + s.tag : s.address}`),
     h("button", { class: "small", onclick: async () => { await api("id.sign_forget", { id: s.id }).catch(() => {}); aidSites(); } }, "Unpair"))));
 }
+// ARCADE ID answers with the default coin's key first (ARCADE testnet unless picked), when it is one it can use.
+loadDefault().then((d) => { const sel = $("w-aid-chain"); if (sel && [...sel.options].some((o) => o.value === d.key)) sel.value = d.key; });
 function aidOpen() {
   $("aid-slot").append($("aid-panel"));
   $("aid-modal").hidden = false; aidSites();

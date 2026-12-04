@@ -25,10 +25,11 @@ const THEME = (() => {
   // is in every theme's menus, toolbar, desktop, start menu and dock at once. The list is the fallback for a page
   // without the nav.
   const TABS = (() => {
-    const nav = [...document.querySelectorAll("nav button[data-tab]")].map((b) => [b.dataset.tab, b.textContent.trim()]);
+    // A tab whose nav button is hidden (Mine: an app since 2026-11-28) isn't shown in a theme either.
+    const nav = [...document.querySelectorAll("nav button[data-tab]")].filter((b) => !b.hidden).map((b) => [b.dataset.tab, b.textContent.trim()]);
     return nav.length ? nav : [
       ["home", "Home"], ["wallet", "Wallet"], ["messages", "Messages"], ["feed", "Feed"], ["people", "People"], ["apps", "Apps"],
-      ["explorer", "Explorer"], ["chains", "Chains & Coins"], ["mine", "Mine"], ["activity", "Activity"],
+      ["explorer", "Explorer"], ["chains", "Chains & Coins"], ["activity", "Activity"],
       ["apitab", "API"], ["options", "Options"],
     ];
   })();

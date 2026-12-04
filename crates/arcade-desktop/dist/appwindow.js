@@ -590,6 +590,56 @@
       go("");
     });
   }
+  // arcade.theme (2026-11-28): the look the arcade window wears, for apps that wear it too (shims/theme.js sets it as
+  // CSS variables). A worn theme's checked manifest (theme.js keeps it in localStorage, this window's origin), or the
+  // default look; a switch in the main window reaches open apps through the storage event.
+  const LOOK_FONTS = {
+    system: 'system-ui, -apple-system, "Segoe UI", Ubuntu, sans-serif',
+    tahoma: 'Tahoma, "Microsoft Sans Serif", "MS Sans Serif", Geneva, Verdana, sans-serif',
+    ubuntu: 'Ubuntu, Cantarell, "Noto Sans", "DejaVu Sans", system-ui, sans-serif',
+    mac: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif',
+    serif: 'Georgia, "Times New Roman", serif',
+    mono: 'ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace',
+  };
+  const LOOK_DEFAULT = {
+    name: "", layout: "default", font: LOOK_FONTS.system, size: 14, radius: 10,
+    light: { bg: "#f6f7f5", panel: "#ffffff", "panel-2": "#eef2ed", ink: "#1d231f", muted: "#66706a", line: "#dfe4df", faint: "#8c978f",
+             accent: "#2e8b44", "accent-ink": "#ffffff", "accent-soft": "#e3efe6", "warn-bg": "#fff6e0", "warn-line": "#e8c56a", bad: "#b3261e" },
+    dark: { bg: "#121614", panel: "#1b201d", "panel-2": "#222924", ink: "#e7ece8", muted: "#9aa59e", line: "#2c342f", faint: "#6b766f",
+            accent: "#4fbf68", "accent-ink": "#0d1a10", "accent-soft": "#1f3325", "warn-bg": "#2a2412", "warn-line": "#7a6427", bad: "#ff8a80" },
+  };
+  function look() {
+    let m = null;
+    try { const ref = JSON.parse(localStorage.getItem("arcade.theme") || "null"); const c = JSON.parse(localStorage.getItem("arcade.theme.cache") || "null"); if (ref && c && c.manifest) m = c.manifest; } catch { m = null; }
+    if (!m || !m.light) return LOOK_DEFAULT;
+    const both = (k) => ({ ...LOOK_DEFAULT[k], ...(m[k] || {}) });
+    return { name: String(m.name || ""), layout: m.layout === "desktop" ? "desktop" : "window", single: !!m.single,
+             font: LOOK_FONTS[m.font] || LOOK_FONTS.system, size: m.size || 14, radius: m.radius ?? 10, light: both("light"), dark: m.single ? both("light") : both(m.dark ? "dark" : "light") };
+  }
+  doors.theme = async (m) => {
+    if (m.op !== "get") throw new Error("theme ops here: get");
+    return { theme: look() };
+  };
+  window.addEventListener("storage", (e) => {
+    if (e.key !== "arcade.theme" && e.key !== "arcade.theme.cache" && e.key !== null) return;
+    el.contentWindow?.postMessage({ arcade: "theme", event: true, theme: look() }, "*");
+  });
+  // arcade.mine (2026-11-28): the Mine tab as an app. Reading is free; starting, stopping and staking ask the person
+  // on a card each time.
+  doors.mine = async (m) => {
+    const ask = async (what) => { if (!(await oneCard(() => card(`${appName} wants to ${what}`, [`${appName} asks this arcade to ${what}. It uses this computer's processor while it runs; you can stop it any time.`], "Allow")))) throw new Error("declined"); };
+    switch (m.op) {
+      case "status": {
+        const [mining, staking] = await Promise.all([api("mine.status").catch((e) => ({ error: e.message })), api("stake.status").catch((e) => ({ error: e.message }))]);
+        return { result: { mining, staking } };
+      }
+      case "start": { await ask("start mining Pepecoin testnet"); const t = Number(m.threads); return { result: await api("mine.start", t > 0 ? { threads: Math.min(256, Math.floor(t)) } : {}) }; }
+      case "stop": { await ask("stop mining"); return { result: await api("mine.stop") }; }
+      case "stake": { await ask(m.on === false ? "stop staking Kotia" : "start staking Kotia"); return { result: await api("stake.set", { on: m.on !== false }) }; }
+      case "check": return { result: await api("stake.check") };
+      default: throw new Error("mine ops here: status, start, stop, stake, check");
+    }
+  };
   // arcade.apps (2026-11-22): the page lists the arcade's apps itself (GET /r/apps) and asks to open one here. The arcade
   // checks the app (one the App Store lists, not this one) and gives what its window needs; the person says yes on a card;
   // then it opens in its own window, as Apps opens it. The page never sees the other app's key.
