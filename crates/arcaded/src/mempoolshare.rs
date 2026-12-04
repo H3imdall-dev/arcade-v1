@@ -185,6 +185,46 @@ fn frame(net: &str, raw: &[u8]) -> Option<Value> {
     arcade_mesh::link::fits(&f).then_some(f.head)
 }
 
+/// `mp` frames waiting for the checker, at most: past it new ones are dropped (shared again by the
+/// other arcades holding them, and the coin's own peers relay them anyway).
+const QUEUED_FRAMES: usize = 512;
+
+/// An `mp` frame from a link, checked off the link's thread: the check reads the coins spent from
+/// the store, and on a hard drive busy with an index build that took minutes (2026-12-03, node 2's
+/// test arcade: "frame mp took 164.1 s"), so the answers to this arcade's own questions behind it on
+/// the link came too late.
+pub fn queue_frame(node: &Node, head: Value) {
+    use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+    use std::sync::{Mutex, OnceLock};
+    // One checker per node (tests run several in one process); it holds the node weakly and ends with it.
+    static Q: OnceLock<Mutex<HashMap<String, SyncSender<Value>>>> = OnceLock::new();
+    let id = node.id_hex();
+    let mut qs = Q.get_or_init(Default::default).lock().unwrap();
+    if let Some(tx) = qs.get(&id) {
+        match tx.try_send(head) {
+            Ok(()) | Err(TrySendError::Full(_)) => return,
+            Err(TrySendError::Disconnected(h)) => {
+                qs.remove(&id);
+                return on_frame(node, &h);
+            }
+        }
+    }
+    let (tx, rx) = sync_channel::<Value>(QUEUED_FRAMES);
+    let weak = std::sync::Arc::downgrade(&node.self_arc());
+    let spawned = std::thread::Builder::new().name("mempool frames".into()).spawn(move || {
+        for head in rx {
+            let Some(n) = weak.upgrade() else { return };
+            on_frame(&n, &head);
+        }
+    });
+    if spawned.is_err() {
+        drop(qs);
+        return on_frame(node, &head);
+    }
+    let _ = tx.try_send(head);
+    qs.insert(id, tx);
+}
+
 /// An `mp` frame from a link.
 pub fn on_frame(node: &Node, head: &Value) {
     // The home chain as this arcade runs it (its own parameters), any other by its network name.

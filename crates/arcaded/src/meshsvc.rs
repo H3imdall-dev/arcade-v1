@@ -1448,7 +1448,7 @@ fn serve_loop(
             "addrs" => on_addrs(node, &link.peer_id, &f.head),
             "pp" => on_coin_peers(node, &f.head),
             "sz" => crate::sizes::on_sz(node, &link.peer_id, &f.head),
-            "mp" => crate::mempoolshare::on_frame(node, &f.head),
+            "mp" => crate::mempoolshare::queue_frame(node, f.head.clone()),
             "sh" if f.head["op"] == "hold" => crate::shares::on_hold(node, &link.peer_id, &f.head),
             "sh" if f.head["op"] == "q" => crate::shares::answer(node, link, &f.head)?,
             "sh" if f.head["op"] == "a" => crate::shares::on_answer(&link.peer_id, &f),
