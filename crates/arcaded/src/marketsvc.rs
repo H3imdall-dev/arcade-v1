@@ -799,14 +799,17 @@ fn leg_words(l: &Value) -> String {
 }
 
 fn swap_terms(node: &Node, m: &Value) -> Result<(String, Option<String>), String> {
+    // Refused before a card is drawn: a leg on a chain where a lock's fixed fee is not the chain's own (swaps::fee_rule_ok).
+    let fees_ok = |o: &Value| [&o["give"], &o["get"]].into_iter().filter_map(|l| l["chain"].as_str().and_then(crate::chains::find)).try_for_each(crate::swaps::fee_rule_ok);
     match m["op"].as_str().unwrap_or("") {
-        "swap_place" => Ok((format!("a swap order: give {} for {}, locked by script on both chains when somebody takes it", leg_words(&m["give"]), leg_words(&m["get"])), None)),
+        "swap_place" => fees_ok(m).map(|_| (format!("a swap order: give {} for {}, locked by script on both chains when somebody takes it", leg_words(&m["give"]), leg_words(&m["get"])), None)),
         "swap_take" => {
             let o = crate::swaps::book(node).into_iter().find(|o| o["id"] == m["order"] && (m["node"].is_null() || o["node"] == m["node"])).ok_or("that swap order is not on the book now")?;
             // Filed: the legs shown are pinned into the request. At the Approve: still the same on the book.
             if m["give"].is_object() && !crate::swaps::same_terms(&o, m) {
                 return Err("that swap order's terms changed since the card was drawn".into());
             }
+            fees_ok(&o)?;
             Ok((format!("a swap: give {} for {}. Your side is locked first, for longer; each side gets its own back if the other stops", leg_words(&o["get"]), leg_words(&o["give"])), o["node"].as_str().map(String::from)))
         }
         "swap_cancel" => Ok(("a cancel of your swap order".into(), None)),
@@ -967,8 +970,16 @@ fn dd_terms(node: &Node, chain: &str, m: &Value) -> Result<(String, Option<Strin
 pub fn build_request(node: &Node, m: &Value, send: bool) -> Result<(String, u64, Vec<Value>), String> {
     if m["op"].as_str().is_some_and(|o| o.starts_with("swap_")) {
         terms(node, m)?;
+        // What the card says the swap costs this side beyond what it gives: its own lock's fee and the fee that lock
+        // holds for its claim or refund (2026-12-04: it said "Network fee: 0"). A maker locks what it gives, a taker
+        // what the order gets; a cancel locks nothing.
+        let fee = match m["op"].as_str().unwrap_or("") {
+            "swap_place" => crate::swaps::lock_cost(node, &m["give"]),
+            "swap_take" => crate::swaps::lock_cost(node, &m["get"]),
+            _ => 0,
+        };
         if !send {
-            return Ok((String::new(), 0, vec![]));
+            return Ok((String::new(), fee, vec![]));
         }
         let r = match m["op"].as_str().unwrap_or("") {
             "swap_place" => crate::swaps::place(node, &m["give"], &m["get"], &serde_json::Value::Null)?,
@@ -976,7 +987,7 @@ pub fn build_request(node: &Node, m: &Value, send: bool) -> Result<(String, u64,
             "swap_take" => crate::swaps::take(node, m["node"].as_str().unwrap_or(""), m["order"].as_str().unwrap_or(""), Some(m))?,
             _ => crate::swaps::cancel(node, m["order"].as_str().unwrap_or(""))?,
         };
-        return Ok((format!("swap:{}", r["id"].as_str().unwrap_or("")), 0, vec![]));
+        return Ok((format!("swap:{}", r["id"].as_str().unwrap_or("")), fee, vec![]));
     }
     if let Some(chain) = dd_network(m) {
         let p = crate::ddmarket::dd_chain(chain).ok_or("not a DigiDollar chain")?;

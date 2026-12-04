@@ -523,11 +523,10 @@ pub(crate) fn build_keys(node: &Node, p: &ChainParams, keys: &[arcade_wallet::Se
     // The Dogecoin family's soft dust: each output under 0.01 adds 0.01 to the fee a peer asks before it relays the
     // transaction (the node's own RPC doesn't ask, so a short fee looks fine there and is dropped on the network).
     let soft = if soft_dust(p) { outs.iter().filter(|o| o.value > 0 && o.value < SOFT_DUST).count() as u64 * SOFT_DUST } else { 0 };
-    // The 0.01 least fee is the Dogecoin family's too (what its peers relay). On Bitcoin and Litecoin, whose
-    // inscriptions sit on SegWit and Taproot addresses this can now send from, it would be 0.01 BTC or LTC a send:
-    // there the size and the chain's fee policy set the fee.
-    let least = if soft_dust(p) { STEP_FEE / 3 } else { 0 };
-    let fee = |n: usize| arcade_wallet::tx::fee_for_size(p, size(n), per_kb).max(least) + soft;
+    // The 0.01 least fee is the Dogecoin family's and the ARCADE chain's (what their peers relay). On Bitcoin and
+    // Litecoin, whose inscriptions sit on SegWit and Taproot addresses this can now send from, it would be 0.01 BTC
+    // or LTC a send: there the size and the chain's fee policy set the fee.
+    let fee = |n: usize| arcade_wallet::tx::fee_for_size(p, size(n), per_kb).max(fee_floor(p)) + soft;
     for c in sorted {
         if have >= need + fee(ins.len()) + dust {
             break;
@@ -549,6 +548,46 @@ pub(crate) fn build_keys(node: &Node, p: &ChainParams, keys: &[arcade_wallet::Se
         return Err("the transaction didn't verify".into());
     }
     Ok(tx)
+}
+
+/// The least [`build`] pays the network on `p`: 0.01 coin where that is the chain's own size of fee (the Dogecoin
+/// family's 0.01 per started kB, and the ARCADE chain's lock steps), nothing elsewhere: there the transaction pays
+/// for its size at the chain's own rate (crate::coinsend::fee_policy). Before 2026-12-04 it was 0.01 coin on every
+/// chain, so a swap lock or an inscription send on Bitcoin or Litecoin paid 1,000,000 sat where 4,480 was due.
+pub(crate) fn fee_floor(p: &ChainParams) -> u64 {
+    if soft_dust(p) || by_height(p) { STEP_FEE / 3 } else { 0 }
+}
+
+/// Whether a swap may lock on `p`. A lock holds htlc::SPEND_FEE (0.01 coin) for its claim or refund and both sides
+/// check that amount, so it can't be made smaller on one side alone. Where 0.01 coin is the chain's own rate for a
+/// kB or less (the Dogecoin family, Kotia, DigiByte) and on the ARCADE chain that is the right size; elsewhere
+/// (Bitcoin, Litecoin, Bells, Junkcoin, ...) it is far above the chain's fee, so no new swap starts there until an
+/// order carries its chain's own fee. Asked only where a swap starts (place, quote, take): a swap already locked
+/// still claims and refunds.
+pub(crate) fn fee_rule_ok(p: &ChainParams) -> Result<(), String> {
+    if by_height(p) || crate::coinsend::fee_policy(p).fallback_per_kb >= htlc::SPEND_FEE {
+        return Ok(());
+    }
+    Err(format!("swaps are not offered on {} yet: each lock would pay a fixed 0.01 {} to the network for its claim or refund, far above that chain's own fee. Nothing was locked", p.name, crate::explorer::unit(p)))
+}
+
+/// About what locking `leg` costs this side in the leg's own coin, beyond the leg itself (for the approval card):
+/// the lock transaction's fee, with one coin of the wallet's spent, and what the lock holds for its claim or refund.
+pub(crate) fn lock_cost(node: &Node, leg: &Value) -> u64 {
+    let Some(p) = leg["chain"].as_str().and_then(crate::chains::find) else { return 0 };
+    let per_kb = fee_kb(node, p).0;
+    let step = |ins: u64, outs: u64| arcade_wallet::tx::fee_for_size(p, 10 + 148 * ins + 32 * outs + 34, per_kb).max(fee_floor(p));
+    match leg["kind"].as_str().unwrap_or("") {
+        "coin" => step(1, 1) + htlc::SPEND_FEE,
+        // The inscription's coin and a fee coin in; the reserve is the claim's fee.
+        "ord" => step(2, 2) + RESERVE,
+        // The ledger lock's coin, less the receiver's output.
+        "token" => step(1, 2) + LEDGER_COIN - htlc::DUST,
+        // The transfer note, the funding step (its small note output pays the soft-dust 0.01), the reveal, the reserve.
+        "token20" => 2 * STEP_FEE + step(2, 2) + SOFT_DUST + RESERVE,
+        // A DigiDollar lock: its send, and the claim's fee out of the DGB reserve (the rest of it comes back).
+        _ => 2 * step(2, 3),
+    }
 }
 
 pub(crate) const SOFT_DUST: u64 = 1_000_000;
@@ -1028,6 +1067,8 @@ fn maker_form(node: &Node, give: &Value, get_leg: &Value, said: Option<bool>) ->
 pub fn place(node: &Node, give: &Value, get_leg: &Value, opts: &Value) -> Result<Value, String> {
     let gp = leg_ok(node, give)?;
     let wp = leg_ok(node, get_leg)?;
+    fee_rule_ok(gp)?;
+    fee_rule_ok(wp)?;
     pair_ok(node, give, get_leg)?;
     let id = arcade_mesh::random::hex(8);
     // The account placing it: its keys and coins run the order whichever account is active later.
@@ -1304,6 +1345,9 @@ pub fn answer(node: &Node, peer: &str, q: &Value) -> Result<Value, String> {
             // One taker at a time (Martin, 2026-11-11: an order must never be filled by two at once): the order is
             // held for the taker asking now, before anybody locks anything; another taker is told it is being taken.
             let mut o = get(node, "sorder", q["order"].as_str().unwrap_or("")).filter(|o| o["status"] == "open").ok_or("that order is not open")?;
+            // An order placed before swaps asked for the chain's fee rule: refused before anybody locks.
+            fee_rule_ok(leg_ok(node, &o["give"])?)?;
+            fee_rule_ok(leg_ok(node, &o["get"])?)?;
             hold(node, &mut o, peer, q["taker"].as_str().unwrap_or(""))?;
             put(node, "sorder", &o);
             pair_ok(node, &o["give"], &o["get"])?;
@@ -1440,8 +1484,9 @@ fn take_quoted(node: &Node, maker: &str, shown: Option<&Value>, quote: &Value) -
             return Err("that order's terms changed since you saw them: nothing was locked".into());
         }
     }
-    leg_ok(node, &o["give"])?;
-    leg_ok(node, &o["get"])?;
+    // An older maker's order on a chain where a lock's fixed 0.01 fee is not the chain's own: nothing is locked.
+    fee_rule_ok(leg_ok(node, &o["give"])?)?;
+    fee_rule_ok(leg_ok(node, &o["get"])?)?;
     confirmable(node, &o["give"])?;
     confirmable(node, &o["get"])?;
     // A maker's ARCADE lock that takes a 32-byte secret only is claimed from rules version 7 (OP_SIZE): before it, as
@@ -2085,5 +2130,77 @@ mod borrowed_tests {
         let e = leg_ok(&t.node, &json!({"chain": other.key, "kind": "coin", "amount": "1"})).unwrap_err();
         assert!(e.contains("neither installed nor borrowed"), "{e}");
         assert!(leg_ok(&t.node, &json!({"chain": t.p.key, "kind": "coin", "amount": "1"})).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod fee_tests {
+    use super::*;
+
+    fn lock_fee(node: &Node, key: &str) -> (u64, u64) {
+        let p = crate::chains::find(key).unwrap();
+        let sk = arcade_wallet::SecretKey::from_slice(&[7; 32]).unwrap();
+        let own = p2pkh_of(&PublicKey::from_secret_key(SECP256K1, &sk));
+        let coin = Utxo { outpoint: OutPoint { txid: Hash256([9; 32]), vout: 0 }, value: 100_000_000, script: own.clone() };
+        // What lock_step makes for a 100,000-unit coin leg: the amount and the claim's fee, to a P2SH script.
+        let mut lock = vec![0xa9, 0x14];
+        lock.extend_from_slice(&[3; 20]);
+        lock.push(0x87);
+        let tx = build(node, p, &sk, vec![], vec![coin], vec![TxOutSpec { value: 100_000 + htlc::SPEND_FEE, script: lock }], &own).unwrap();
+        let size = 10 + 148 + 9 + 23 + 34;
+        let f = crate::coinsend::fee_policy(p);
+        (100_000_000 - tx.outputs.iter().map(|o| o.value).sum::<u64>(), arcade_wallet::tx::fee_for_size(p, size, f.fallback_per_kb.max(f.floor_per_kb)))
+    }
+
+    /// A lock transaction (and an inscription or token send, which use the same `build`) pays the chain's own fee
+    /// for its size on Bitcoin and Litecoin, not a flat 0.01 coin; on the Dogecoin family 0.01 is the chain's fee.
+    #[test]
+    fn build_pays_the_chains_own_fee() {
+        let t = crate::sitesvc::tests::setup();
+        for key in ["btc", "ltc"] {
+            let (paid, policy) = lock_fee(&t.node, key);
+            assert_eq!(paid, policy, "{key}");
+            assert_eq!(paid, 4_480, "{key}");
+        }
+        assert_eq!(lock_fee(&t.node, "doge"), (1_000_000, 1_000_000));
+        let arc = arcade_arc::store::chain_params(&arcade_arc::params::TESTNET, &Hash256::ZERO);
+        assert_eq!(fee_floor(arc), 1_000_000);
+        assert!(fee_rule_ok(arc).is_ok());
+    }
+
+    /// No swap starts on a chain where a lock's fixed 0.01-coin claim fee is not the chain's own size of fee.
+    #[test]
+    fn a_swap_starts_only_where_the_lock_fee_is_the_chains_own() {
+        for key in ["doge", "pep", "peptest", "lky", "wjk", "flop", "shic", "kot", "dgb", "dgbtest"] {
+            assert!(fee_rule_ok(crate::chains::find(key).unwrap()).is_ok(), "{key}");
+        }
+        for key in ["btc", "ltc", "bel", "jkc"] {
+            let e = fee_rule_ok(crate::chains::find(key).unwrap()).unwrap_err();
+            assert!(e.contains("swaps are not offered on") && e.contains("Nothing was locked"), "{e}");
+        }
+        // Placing and taking (an older maker's order) are both refused, with the chain borrowed here.
+        let t = crate::sitesvc::tests::setup();
+        crate::borrow::mark_for_test("ltc", true);
+        let ltc = json!({"chain": "ltc", "kind": "coin", "asset": null, "amount": "100000"});
+        let home = json!({"chain": t.p.key, "kind": "coin", "asset": null, "amount": "100000000"});
+        let placed = place(&t.node, &ltc, &home, &Value::Null);
+        let quote = json!({"order": {"id": "aa", "give": home, "get": ltc}, "maker_keys": {}, "maker_secs": 3600});
+        let taken = take_quoted(&t.node, "maker", None, &quote);
+        crate::borrow::mark_for_test("ltc", false);
+        assert!(placed.unwrap_err().contains("swaps are not offered on Litecoin"));
+        assert!(taken.unwrap_err().contains("swaps are not offered on Litecoin"));
+        assert!(list(&t.node, "sorder").is_empty() && list(&t.node, "swap").is_empty());
+    }
+
+    /// The approval card's fee for a swap: the lock transaction's fee and what the lock holds for its claim.
+    #[test]
+    fn a_swap_card_shows_its_lock_and_claim_fees() {
+        let t = crate::sitesvc::tests::setup();
+        let leg = |chain: &str, kind: &str| json!({"chain": chain, "kind": kind, "asset": "x", "amount": "100000"});
+        assert_eq!(lock_cost(&t.node, &leg("doge", "coin")), 1_000_000 + htlc::SPEND_FEE);
+        assert_eq!(lock_cost(&t.node, &leg("doge", "ord")), 1_000_000 + RESERVE);
+        assert!(lock_cost(&t.node, &leg("dgb", "coin")) > htlc::SPEND_FEE);
+        let place = json!({"op": "swap_place", "give": leg("doge", "coin"), "get": leg(t.p.key, "coin")});
+        assert_eq!(crate::marketsvc::build_request(&t.node, &place, false).unwrap().1, 2_000_000);
     }
 }
