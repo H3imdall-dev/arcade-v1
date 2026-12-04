@@ -369,7 +369,8 @@ pub fn hold_frame(node: &Node) -> Frame {
         } else {
             node.extra.lock().unwrap().get(p.key).map(|r| r.indexes.clone()).unwrap_or_default()
         };
-        let ix: Vec<String> = ix.into_iter().filter(|i| crate::chains::index_building(node, p, i).is_none()).collect();
+        // A copy with no blocks yet keeps none (even the indexes with no height of their own).
+        let ix: Vec<String> = if h == 0 { Vec::new() } else { ix.into_iter().filter(|i| crate::chains::index_building(node, p, i).is_none()).collect() };
         let mode = node.mode_of(p.key).unwrap_or_default();
         let v = if mode == "shared" {
             let gone = pruned(node, p.net);
@@ -1022,6 +1023,30 @@ mod tests {
         assert!(crate::explorer::answered_here(&t.node, p, "ord").is_ok());
         // An index with no height of its own is never held back.
         assert_eq!(crate::chains::index_building(&t.node, p, "addresses"), None);
+    }
+
+    /// A copy with no blocks yet (just added, or paused before its first) doesn't tell the mesh it keeps indexes, and
+    /// its indexes with a height count as still being built (asked of an arcade keeping them whole).
+    #[test]
+    fn a_copy_with_no_blocks_keeps_no_indexes() {
+        let t = crate::sitesvc::tests::setup();
+        let (p, c, net) = (t.p, t.p.chain_no, t.p.net);
+        t.node.app.store.write(|w| w.put(arcade_app::META, b"home_indexes", br#"["addresses","ledger","ord"]"#)).unwrap();
+        let ix = |n: &Node| hold_frame(n).head["chains"][net]["ix"].clone();
+        let tip = t.node.chain.tip(c).unwrap().unwrap().height;
+        // Ord not begun on a copy below its first inscription: nothing to answer from yet.
+        assert_eq!(ix(&t.node), json!(["addresses"]));
+        assert_eq!(crate::chains::index_building(&t.node, p, "ord").map(|b| b.0), Some(None));
+        for name in ["ledger.v1", "ord.v1"] {
+            t.node.chain.set_indexed_to(c, name, Some(tip)).unwrap();
+        }
+        assert_eq!(ix(&t.node), json!(["addresses", "ledger", "ord"]), "followed to the tip: all kept");
+        while t.node.chain.tip(c).unwrap().unwrap().height > 0 {
+            t.node.chain.disconnect_tip(c).unwrap();
+        }
+        assert_eq!(ix(&t.node), json!([]), "only its first block: none kept");
+        assert_eq!(crate::chains::index_building(&t.node, p, "ledger"), Some((Some(tip), 0)));
+        assert_eq!(crate::chains::index_building(&t.node, p, "addresses"), None, "no height of its own");
     }
 
     #[test]
