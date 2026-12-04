@@ -49,6 +49,25 @@ pub fn fee_policy(p: &ChainParams) -> FeePolicy {
 /// Chains where the wallet receives at a native SegWit (bech32) address. DigiByte's "D..."
 /// addresses are the same strings as Dogecoin's (version byte 30, and V1.0 derives both from
 /// one key), so DigiByte receives at "dgb1..." instead; its "D..." address is still watched.
+/// Whether a coin is a Litecoin MWEB peg-out (a HogEx output after the first) the chain won't let
+/// be spent yet: a block may spend it only `pegout_maturity` blocks after the one that paid it
+/// (Core's bad-txns-premature-spend-of-pegout). Only young coins on MWEB chains are looked at:
+/// their block is read to see whether the coin's transaction is its HogEx (always the last one).
+pub fn young_pegout(node: &Node, p: &ChainParams, op: &arcade_chain::OutPoint, height: u32, tip: u32) -> bool {
+    let maturity = p.value_rules.as_ref().map_or(0, |v| v.pegout_maturity);
+    if !p.format.mweb || op.vout == 0 || !pegout_window(maturity, height, tip) {
+        return false;
+    }
+    let Ok(Some(hash)) = node.chain.hash_at(p.chain_no, height) else { return false };
+    let Ok(Some(raw)) = node.chain.block_raw(p.chain_no, &hash) else { return false };
+    arcade_chain::Block::parse_with(&raw, &p.format).is_ok_and(|b| b.txs.last().is_some_and(|t| t.hogex && t.txid == op.txid))
+}
+
+/// Whether a coin paid at `height` is still too young to spend in the next block (tip + 1).
+fn pegout_window(maturity: u32, height: u32, tip: u32) -> bool {
+    maturity > 0 && (tip + 1).saturating_sub(height) < maturity
+}
+
 pub fn segwit_receive(p: &ChainParams) -> bool {
     matches!(p.key, "dgb" | "dgbtest") && p.bech32_hrp.is_some() && p.format.segwit
 }
@@ -300,7 +319,8 @@ pub fn send_picked(node: &Node, key: Option<&str>, to: &str, parts: &[u64], from
         if arc {
             return Ok(crate::arcsvc::spender(op).is_some() || !crate::arcsvc::unspent(op));
         }
-        Ok(node.chain.mempool_spender(p.chain_no, op).map_err(|e| e.to_string())?.is_some())
+        // A peg-in waiting for a block spends its coins too (this arcade's pool doesn't hold MWEB transactions).
+        Ok(node.chain.mempool_spender(p.chain_no, op).map_err(|e| e.to_string())?.is_some() || crate::mwebsend::holds(p.key, op))
     };
     if !crate::chains::kept(node, p) {
         return Err(format!("{} is neither installed nor borrowed here", p.name));
@@ -321,7 +341,7 @@ pub fn send_picked(node: &Node, key: Option<&str>, to: &str, parts: &[u64], from
                 continue;
             }
             if let Some(c) = node.chain.coin(p, &op).map_err(|e| e.to_string())? {
-                if c.coinbase && c.height + p.coinbase_maturity > tip {
+                if c.coinbase && c.height + p.coinbase_maturity > tip || young_pegout(node, p, &op, c.height, tip) {
                     continue;
                 }
             }
@@ -589,6 +609,16 @@ pub fn upgrade_blob(node: &Node, id: &arcade_arc::merkle::Hash, send: bool) -> R
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_pegout_waits_its_maturity() {
+        // Paid at 100 with maturity 6: the next block may spend it from 106 on (tip 105).
+        assert!(pegout_window(6, 100, 100));
+        assert!(pegout_window(6, 100, 104));
+        assert!(!pegout_window(6, 100, 105));
+        assert!(!pegout_window(0, 100, 100));
+    }
+
     use super::*;
 
     /// On DigiByte (a chain with address types) Legacy is the D... key-hash address first, as the original arcade

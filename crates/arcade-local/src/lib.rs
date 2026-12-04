@@ -115,6 +115,33 @@ pub fn check_socket_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The process on the other end of a connected local socket (Windows: SIO_AF_UNIX_GETPEERPID, from
+/// Windows 10 1803, the same release that brought the sockets). Either end may ask: a server learns
+/// the client's process, a client the server's.
+#[cfg(windows)]
+pub fn peer_pid(s: &UnixStream) -> Option<u32> {
+    use std::os::windows::io::AsRawSocket;
+    // _WSAIOR(IOC_VENDOR, 256)
+    const SIO_AF_UNIX_GETPEERPID: u32 = 0x5800_0100;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAIoctl(
+            s: usize, code: u32, in_buf: *const std::ffi::c_void, in_len: u32, out_buf: *mut std::ffi::c_void, out_len: u32,
+            returned: *mut u32, overlapped: *mut std::ffi::c_void, done: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    let (mut pid, mut n) = (0u32, 0u32);
+    let rc = unsafe {
+        WSAIoctl(
+            s.as_raw_socket() as usize, SIO_AF_UNIX_GETPEERPID, std::ptr::null(), 0, &mut pid as *mut u32 as *mut std::ffi::c_void, 4,
+            &mut n, std::ptr::null_mut(), std::ptr::null_mut(),
+        )
+    };
+    // The bytes-returned count isn't always filled in for this control code: the pid is what counts.
+    let _ = n;
+    (rc == 0 && pid > 0).then_some(pid)
+}
+
 /// The longest Unix socket path macOS takes (sun_path is 104 bytes with its NUL).
 #[cfg(target_os = "macos")]
 const MACOS_SOCKET_MAX: usize = 103;
@@ -130,5 +157,21 @@ mod tests {
             return;
         }
         assert_eq!(default_home().file_name().and_then(|n| n.to_str()), Some("arcade"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn each_end_of_a_local_socket_names_the_other_process() {
+        let dir = std::env::temp_dir().join(format!("arcade-local-peer-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("t.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = UnixStream::connect(&path).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert_eq!(peer_pid(&server), Some(std::process::id()), "{}", std::io::Error::last_os_error());
+        assert_eq!(peer_pid(&client), Some(std::process::id()), "{}", std::io::Error::last_os_error());
+        drop((client, server, listener));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

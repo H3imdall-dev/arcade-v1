@@ -151,24 +151,33 @@ pub fn cancel(key: &str) -> Result<Value, String> {
     Ok(json!({"stopping": key}))
 }
 
-/// The calling thread at the lowest priority: nice 19, and idle disk class (Linux). Threads it
-/// starts afterwards inherit it.
+/// The calling thread at the lowest priority: nice 19, and idle disk class (Linux); idle priority
+/// and background mode, which lowers its disk and memory priority too (Windows). Threads it starts
+/// afterwards inherit it on Linux; on Windows a new thread starts at normal priority, so the
+/// workers chain code starts call arcade_chaindb::pace::worker_started, which lowers them too.
 pub(crate) fn lowest_priority() {
     lowest_priority_of(thread_id());
+    #[cfg(windows)]
+    arcade_chaindb::pace::mark_low(lowest_priority);
 }
 
-/// This thread's id (Linux; 0 elsewhere).
+/// This thread's id (Linux and Windows; 0 elsewhere).
 #[cfg(target_os = "linux")]
 pub(crate) fn thread_id() -> i64 {
     unsafe { libc::syscall(libc::SYS_gettid) as i64 }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub(crate) fn thread_id() -> i64 {
+    unsafe { win::GetCurrentThreadId() as i64 }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn thread_id() -> i64 {
     0
 }
 
-/// Thread `tid` of this process at the lowest priority (a no-op for 0 and off Linux).
+/// Thread `tid` of this process at the lowest priority (a no-op for 0, and off Linux and Windows).
 pub(crate) fn lowest_priority_of(tid: i64) {
     #[cfg(target_os = "linux")]
     if tid > 0 {
@@ -178,8 +187,40 @@ pub(crate) fn lowest_priority_of(tid: i64) {
             libc::syscall(libc::SYS_ioprio_set, 1, tid as libc::c_long, (3 << 13) as libc::c_long);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    if tid > 0 {
+        unsafe {
+            if tid == thread_id() {
+                // Background mode (disk and memory priority too) is for the calling thread only.
+                win::SetThreadPriority(win::GetCurrentThread(), win::THREAD_MODE_BACKGROUND_BEGIN);
+                win::SetThreadPriority(win::GetCurrentThread(), win::THREAD_PRIORITY_IDLE);
+            } else {
+                let h = win::OpenThread(win::THREAD_SET_LIMITED_INFORMATION, 0, tid as u32);
+                if !h.is_null() {
+                    win::SetThreadPriority(h, win::THREAD_PRIORITY_IDLE);
+                    win::CloseHandle(h);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = tid;
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    pub const THREAD_PRIORITY_IDLE: i32 = -15;
+    pub const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+    pub const THREAD_SET_LIMITED_INFORMATION: u32 = 0x0400;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentThreadId() -> u32;
+        pub fn GetCurrentThread() -> *mut c_void;
+        pub fn OpenThread(access: u32, inherit: i32, id: u32) -> *mut c_void;
+        pub fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+        pub fn CloseHandle(h: *mut c_void) -> i32;
+    }
 }
 
 /// Start checking `key`'s stored blocks `from..=to` (default: 1 to the tip) on `threads` threads

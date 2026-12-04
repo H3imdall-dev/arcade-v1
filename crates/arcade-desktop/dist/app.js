@@ -690,9 +690,13 @@ function assetChanged() {
 function drawPane(ch) {
   document.querySelectorAll(".wl-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.wt === W.tab));
   // Functions: ARCADE ID, accounts, sign-in and linked wallets (not a list of this wallet's rows).
-  const fn = W.tab === "functions", vt = W.tab === "vaults";
-  $("w-functions").hidden = !fn; $("w-vaults").hidden = !vt; $("w-pane").hidden = fn || vt;
+  // MWEB (mweb.js): a tab on Litecoin chains only.
+  document.querySelector('.wl-tabs button[data-wt="mweb"]').hidden = !mwChain(ch);
+  if (W.tab === "mweb" && !mwChain(ch)) W.tab = "activity";
+  const fn = W.tab === "functions", vt = W.tab === "vaults", mw = W.tab === "mweb";
+  $("w-functions").hidden = !fn; $("w-vaults").hidden = !vt; $("w-mweb").hidden = !mw; $("w-pane").hidden = fn || vt || mw;
   if (vt) { $("w-note").hidden = true; drawVaults(ch); return; }
+  if (mw) { $("w-note").hidden = true; drawMweb(ch); return; }
   if (fn) { $("w-note").hidden = true; drawAccounts(); drawLinks(ch); aidSites(); return; }
   const v = W.view, w = cur();
   const pane = $("w-pane");

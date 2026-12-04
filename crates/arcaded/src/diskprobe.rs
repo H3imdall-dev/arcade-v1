@@ -16,6 +16,9 @@
 //! files show an anonymous device) through its mount's source in /proc/self/mountinfo. On a
 //! virtual machine the flag says nothing (virtio disks often say "spinning" on SSD storage), so
 //! there it is left unknown and only the timed reads count.
+//!
+//! On Windows the reads bypass the cache with FILE_FLAG_NO_BUFFERING, and whether the disk spins is
+//! the disk's own "seek penalty" (IOCTL_STORAGE_QUERY_PROPERTY), read for the volume the folder is on.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -160,15 +163,9 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-#[cfg(unix)]
+/// The device `p` is on (st_dev; on Windows the volume's serial number).
 fn dev_of(p: &Path) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(p).ok().map(|m| m.dev())
-}
-
-#[cfg(not(unix))]
-fn dev_of(_: &Path) -> Option<u64> {
-    None
+    crate::chaindrive::dev_of(p)
 }
 
 /// One probe of the folder `dir` (which exists).
@@ -191,10 +188,18 @@ fn measure(dir: &Path) -> Probe {
             p.note = Some(e);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        p.disk = winvol::name(dir);
+        p.rotational = winvol::seek_penalty(dir);
+        if let Err(e) = timed(dir, &mut p) {
+            p.note = Some(e);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = dir;
-        p.note = Some("the disk probe runs on Linux only".into());
+        p.note = Some("the disk probe runs on Linux and Windows only".into());
     }
     p.took_ms = t0.elapsed().as_millis() as u64;
     p
@@ -239,11 +244,10 @@ fn aligned(v: &mut Vec<u8>, len: usize) -> &mut [u8] {
 }
 
 /// Write, sync and read back a temp file in `dir`: write MB/s, random reads/s, MB/s in a row.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn timed(dir: &Path, p: &mut Probe) -> Result<(), String> {
+    use pio::{forget, read_at, read_exact_at, sequential};
     use std::io::Write;
-    use std::os::unix::fs::{FileExt, OpenOptionsExt};
-    use std::os::unix::io::AsRawFd;
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let path = dir.join(format!(".arcade-probe-{}-{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let _gone = Remove(path.clone());
@@ -268,16 +272,12 @@ fn timed(dir: &Path, p: &mut Probe) -> Result<(), String> {
     p.file_mb = written >> 20;
     p.write_mb_s = Some(written as f64 / 1e6 / took);
     drop(f);
-    // Reads: O_DIRECT where the filesystem takes it, else the cached pages dropped first and
-    // read-ahead off. Either way the page cache can't answer.
+    // Reads: O_DIRECT (Windows: FILE_FLAG_NO_BUFFERING) where the filesystem takes it, else
+    // the cached pages dropped first and read-ahead off. Either way the page cache can't answer.
     let plain = || std::fs::File::open(&path).map_err(|e| format!("reading the test file: {e}"));
-    let (mut r, mut direct) = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(&path) {
+    let (mut r, mut direct) = match pio::open_direct(&path) {
         Ok(f) => (f, true),
         Err(_) => (plain()?, false),
-    };
-    let forget = |f: &std::fs::File| unsafe {
-        libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
-        libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
     };
     forget(&r);
     let mut store = Vec::new();
@@ -287,7 +287,7 @@ fn timed(dir: &Path, p: &mut Probe) -> Result<(), String> {
     while reads < MAX_READS && t.elapsed() < READ_FOR {
         let at = rng.next() % blocks * BLOCK as u64;
         let b = aligned(&mut store, BLOCK);
-        if let Err(e) = r.read_exact_at(b, at) {
+        if let Err(e) = read_exact_at(&r, b, at) {
             // Some filesystems open with O_DIRECT but refuse the read: once, without it.
             if direct && reads == 0 {
                 r = plain()?;
@@ -304,12 +304,12 @@ fn timed(dir: &Path, p: &mut Probe) -> Result<(), String> {
     // In a row, from the start, 1 MB at a time (the random reads touched few of these blocks).
     if !direct {
         forget(&r);
-        unsafe { libc::posix_fadvise(r.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+        sequential(&r);
     }
     let (mut got, t) = (0u64, Instant::now());
     while got < written && t.elapsed() < SEQ_FOR {
         let b = aligned(&mut store, CHUNK);
-        match r.read_at(b, got) {
+        match read_at(&r, b, got) {
             Ok(0) => break,
             Ok(n) => got += n as u64,
             Err(e) => return Err(format!("reading the test file in a row: {e}")),
@@ -317,6 +317,157 @@ fn timed(dir: &Path, p: &mut Probe) -> Result<(), String> {
     }
     p.seq_mb_s = (got > 0).then(|| got as f64 / 1e6 / t.elapsed().as_secs_f64().max(1e-6));
     Ok(())
+}
+
+/// Reads that bypass the page cache, and hints about it, per system.
+#[cfg(any(target_os = "linux", windows))]
+mod pio {
+    use std::fs::File;
+    use std::path::Path;
+
+    #[cfg(target_os = "linux")]
+    pub fn open_direct(p: &Path) -> std::io::Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(p)
+    }
+
+    /// FILE_FLAG_NO_BUFFERING: offsets, lengths and the buffer at sector boundaries, which BLOCK
+    /// and `aligned` give.
+    #[cfg(windows)]
+    pub fn open_direct(p: &Path) -> std::io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(0x2000_0000).open(p)
+    }
+
+    /// Drop the file's cached pages and turn read-ahead off (Linux; Windows has no such call for one
+    /// file, so a probe without FILE_FLAG_NO_BUFFERING may read from memory there).
+    pub fn forget(f: &File) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+        }
+        #[cfg(windows)]
+        let _ = f;
+    }
+
+    /// Read-ahead back on, for the read in a row.
+    pub fn sequential(f: &File) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
+        #[cfg(windows)]
+        let _ = f;
+    }
+
+    pub fn read_at(f: &File, b: &mut [u8], off: u64) -> std::io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            std::os::unix::fs::FileExt::read_at(f, b, off)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::FileExt::seek_read(f, b, off)
+        }
+    }
+
+    pub fn read_exact_at(f: &File, mut b: &mut [u8], mut off: u64) -> std::io::Result<()> {
+        while !b.is_empty() {
+            match read_at(f, b, off)? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                n => {
+                    b = &mut b[n..];
+                    off += n as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Windows: the volume a folder is on, and whether its disk pays for seeks.
+#[cfg(windows)]
+mod winvol {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumePathNameW(file: *const u16, volume: *mut u16, len: u32) -> i32;
+        fn GetVolumeNameForVolumeMountPointW(mount: *const u16, name: *mut u16, len: u32) -> i32;
+        fn CreateFileW(name: *const u16, access: u32, share: u32, security: *mut c_void, disposition: u32, flags: u32, template: *mut c_void) -> *mut c_void;
+        fn DeviceIoControl(h: *mut c_void, code: u32, in_buf: *const c_void, in_len: u32, out_buf: *mut c_void, out_len: u32, returned: *mut u32, overlapped: *mut c_void) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn text(buf: &[u16]) -> String {
+        String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())])
+    }
+
+    /// The volume's root: "C:\", or the folder a volume is mounted on.
+    fn root(p: &Path) -> Option<String> {
+        let mut buf = [0u16; 512];
+        let ok = unsafe { GetVolumePathNameW(wide(p.as_os_str()).as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        (ok != 0).then(|| text(&buf))
+    }
+
+    /// "C:" (or the mount folder): what the probe shows as the disk.
+    pub fn name(p: &Path) -> Option<String> {
+        root(p).map(|r| r.trim_start_matches(r"\\?\").trim_end_matches('\\').to_string())
+    }
+
+    /// Whether the disk under the volume incurs a seek penalty (a spinning disk):
+    /// IOCTL_STORAGE_QUERY_PROPERTY with StorageDeviceSeekPenaltyProperty. The volume is opened
+    /// with no access rights, which needs no administrator. None when the disk doesn't say (a
+    /// volume spanning disks, some USB bridges).
+    pub fn seek_penalty(p: &Path) -> Option<bool> {
+        let mut vol = [0u16; 64];
+        let ok = unsafe { GetVolumeNameForVolumeMountPointW(wide(root(p)?.as_ref()).as_ptr(), vol.as_mut_ptr(), vol.len() as u32) };
+        if ok == 0 {
+            return None;
+        }
+        // \\?\Volume{GUID}\ names the root folder; without the last backslash, the volume itself.
+        let device = text(&vol);
+        let device = device.trim_end_matches('\\');
+        let h = unsafe { CreateFileW(wide(device.as_ref()).as_ptr(), 0, 3, std::ptr::null_mut(), 3, 0, std::ptr::null_mut()) };
+        if h.is_null() || h as isize == -1 {
+            return None;
+        }
+        #[repr(C)]
+        struct Query {
+            property: u32,
+            kind: u32,
+            extra: [u8; 4],
+        }
+        #[repr(C)]
+        struct SeekPenalty {
+            version: u32,
+            size: u32,
+            incurs: u8,
+            pad: [u8; 3],
+        }
+        const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+        // StorageDeviceSeekPenaltyProperty, PropertyStandardQuery.
+        let q = Query { property: 7, kind: 0, extra: [0; 4] };
+        let mut out = SeekPenalty { version: 0, size: 0, incurs: 0, pad: [0; 3] };
+        let mut n = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                h, IOCTL_STORAGE_QUERY_PROPERTY, &q as *const Query as *const c_void, std::mem::size_of::<Query>() as u32,
+                &mut out as *mut SeekPenalty as *mut c_void, std::mem::size_of::<SeekPenalty>() as u32, &mut n, std::ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(h) };
+        (ok != 0 && n >= 9).then_some(out.incurs != 0)
+    }
 }
 
 /// Linux's sysfs and mount table, read from a root given (tests use a made-up one).
@@ -558,7 +709,7 @@ mod tests {
         let p = probe(&t.path().join("not/made/yet"), false);
         assert!(p.took_ms < 10_000, "{p:?}");
         assert!(std::fs::read_dir(t.path()).unwrap().next().is_none(), "the test file is removed");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             assert!(p.note.is_none(), "{p:?}");
             assert!(p.reads_per_s.unwrap() > 0.0 && p.write_mb_s.unwrap() > 0.0 && p.file_mb >= 8, "{p:?}");

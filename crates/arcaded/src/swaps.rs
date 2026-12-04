@@ -478,7 +478,10 @@ pub(crate) fn coins(node: &Node, p: &'static ChainParams, pk: &PublicKey) -> Vec
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|(op, _, _)| pool_spender(node, p, op).is_none())
-                .filter(|(op, _, _)| !node.chain.coin(p, op).ok().flatten().is_some_and(|c| c.coinbase && c.height + p.coinbase_maturity > tip_height(node, p)))
+                .filter(|(op, _, _)| {
+                    let tip = tip_height(node, p);
+                    !node.chain.coin(p, op).ok().flatten().is_some_and(|c| c.coinbase && c.height + p.coinbase_maturity > tip || crate::coinsend::young_pegout(node, p, op, c.height, tip))
+                })
                 .map(|(op, value, _)| Utxo { outpoint: op, value, script: script.clone() })
                 .collect()
         };
@@ -1720,7 +1723,9 @@ mod arcade_op_size_tests {
         assert!(!sizes(arc, RULES_V7_HEIGHT - 1) && sizes(arc, RULES_V7_HEIGHT) && sizes(arc, RULES_V7_HEIGHT + 10_000));
         assert!(sizes(dgb, 0) && sizes(dgb, RULES_V7_HEIGHT - 1));
         let main = arcade_arc::store::chain_params(&arcade_arc::params::MAINNET, &Hash256::ZERO);
-        assert!(!sizes(main, u64::MAX), "mainnet has no version 7 scheduled");
+        // Mainnet has no version 7 of its own: it comes with version 8, ten years in (rules versions add up, §14.27).
+        let v8 = arcade_arc::params::MAINNET_V8_HEIGHT;
+        assert!(!sizes(main, v8 - 1) && sizes(main, v8), "mainnet sizes ARCADE legs only from version 8's height");
         // Before: refused, saying why; any other leg goes.
         let e = unsized_pair(sizes(arc, RULES_V7_HEIGHT - 1), &dd).unwrap_err();
         assert_eq!(e, "an ARCADE coin leg can't be swapped for DigiDollars yet");

@@ -1113,7 +1113,9 @@ pub static DIGIBYTE_MAIN: ChainParams = ChainParams {
     coinbase_script_max: 100,
     index_start: 24_450_000,
     min_chain_work: "",
-    init_checkpoint: None,
+    // Block 24,500,000 (checked 2026-11-29): the ARCADE network's DigiByte block, and two explorers
+    // (chainz.cryptoid.info, digiexplorer.info).
+    init_checkpoint: Some((24_500_000, "2a73146e6f0557518534c09a76d21be144fb1aa27db51c91eed20bd1ddeefb51")),
 };
 
 /// DigiByte testnet26 ("DigiDollar Reset"): DigiDollar active from height 600.
@@ -1274,7 +1276,9 @@ pub static LITECOIN_MAIN: ChainParams = ChainParams {
     coinbase_script_max: 100,
     index_start: 3_197_300,
     min_chain_work: "",
-    init_checkpoint: None,
+    // Block 3,200,000 (checked 2026-11-29): litecoind on node 2, litecoinspace.org, and the ARCADE
+    // network's Litecoin block.
+    init_checkpoint: Some((3_200_000, "b2c2ff3b394e816b66a919381307493de8fc8ab0b2ee45f22047f936480e46eb")),
 };
 
 pub static LITECOIN_TEST: ChainParams = ChainParams {
@@ -1312,7 +1316,9 @@ pub static LITECOIN_TEST: ChainParams = ChainParams {
     coinbase_script_max: 100,
     index_start: 4_926_300,
     min_chain_work: "",
-    init_checkpoint: None,
+    // Block 5,000,000 (checked 2026-11-29): the block files of litecoind testnet on node 2, and
+    // litecoinspace.org/testnet.
+    init_checkpoint: Some((5_000_000, "cc07c92362a12de7231c13903ac26c7d95048e2657bb643659bb91f497729298")),
 };
 
 /// Dogecoin: scrypt, merge-mined (AuxPoW chain id 0x62) from 371,337.
@@ -1457,7 +1463,9 @@ pub static WOJAKCOIN_MAIN: ChainParams = ChainParams {
     coinbase_script_max: 100,
     index_start: 228_000,
     min_chain_work: "",
-    init_checkpoint: None,
+    // Block 240,000 (checked 2026-11-29): the ARCADE network's Wojakcoin block, and the explorers
+    // explorer.wojakcoin.cash and explorer.wojakcoin2017.xyz.
+    init_checkpoint: Some((240_000, "0000000000000042128b183fa385bde9207574ce87dba038dd1026c54fd3f53c")),
 };
 
 /// Shibacoin (SHIC): a Scrypt chain built from Dogecoin Core like Pepecoin, merge-mined with AuxPoW from block
@@ -1511,7 +1519,9 @@ pub static SHIBACOIN_MAIN: ChainParams = ChainParams {
     coinbase_script_max: 100,
     index_start: 0,
     min_chain_work: "",
-    init_checkpoint: None,
+    // Block 950,000 (checked 2026-11-29): the ARCADE network's Shibacoin block, and the explorer
+    // explorer.shibacoinshic.org.
+    init_checkpoint: Some((950_000, "e4f85fb78051db0c0e7288b275e77862f20cfa2f525d69a7fc97e44bacfedecd")),
 };
 
 /// Bellscoin (BEL), Bells 3: Scrypt, AuxPoW (chain id 16, strict) and SegWit both from block 144,000, bech32 "bel".
@@ -1670,7 +1680,9 @@ pub static JUNKCOIN_MAIN: ChainParams = ChainParams {
     coinbase_script_max: 110,
     index_start: 1_215_000,
     min_chain_work: "",
-    init_checkpoint: None,
+    // Block 1,220,000 (checked 2026-11-29): the ARCADE network's Junkcoin block, and the explorers
+    // explorer.junk-coin.com and jkc-explorer.dedoo.xyz.
+    init_checkpoint: Some((1_220_000, "9ff745e96addd69254422adfc3950621b2e74f0d0efab1b86988eaa76086355e")),
 };
 
 /// Pepecoin regtest, for the consensus harness (tests/regtest): V1 and a real Pepecoin Core in

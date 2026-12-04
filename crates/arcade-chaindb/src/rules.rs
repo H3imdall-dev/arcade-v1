@@ -632,9 +632,11 @@ pub fn replay(db: &crate::ChainDb, params: &ChainParams, from: u32, to: u32, thr
         })
     });
     let b_height = &b_height;
+    let started = crate::pace::worker_started();
     std::thread::scope(|sc| {
         for _ in 0..threads.max(1) {
             sc.spawn(|| {
+                started();
                 BLOCKS_IN_PARALLEL.set(threads > 1);
                 // Transactions read for the coins they made, by (block number, position): one
                 // row each, not their whole block (a big chain's spends reach all over its

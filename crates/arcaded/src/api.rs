@@ -521,6 +521,11 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "sysinfo.set" => crate::sysinfo::set(node, &req),
         "mweb.status" => Ok(crate::mwebsvc::status(node)),
         "mweb.set" => crate::mwebsvc::set(node, &req),
+        "mweb.wallet" => crate::mwebwallet::wallet(node, &req),
+        "mweb.address" => crate::mwebwallet::address(node, &req),
+        "mweb.rescan" => crate::mwebwallet::rescan(node, &req),
+        "mweb.send" => crate::mwebsend::send(node, &req),
+        "mweb.pegin" => crate::mwebsend::pegin(node, &req),
         "mesh.relay" => Ok(crate::relaysvc::status(node)),
         "svc.offers" => crate::svcmesh::list_offers(node, req),
         "svc.services" => Ok(crate::svcmesh::services()),
@@ -606,6 +611,9 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                            k.tag.clone().or_else(|| crate::hometag::of_address(node, &scripts[0].0))
                        } else { None },
                        "balance": balance, "borrowed": !installed && crate::borrow::is_borrowed(cp.key),
+                       // The borrowed ARCADE copy behind its checked headers: {tip, headers, lent, lent_at}. With lent the
+                       // figures count a lender's checked reading of the coins above the tip; without it they are null.
+                       "behind": if installed { None } else { crate::borrow::behind(node, cp) },
                        "kinds": kinds, "kind": if multi { Some(pref.id()) } else { None }})
             }).collect::<Vec<_>>()))
         }
@@ -625,7 +633,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         }
         "wallet.coins" => crate::coinctl::coins(node, s("chain").as_deref(), s("from").as_deref(), s("kind").as_deref(), req["all_kinds"] == true),
         "wallet.freeze" => crate::coinctl::freeze(node, &s("chain").ok_or("chain required")?, &crate::coinctl::parse_coins(&req["coins"])?, req["frozen"] != false),
-        "wallet.coin_prefs" => crate::coinctl::set_prefs(node, req["coin_control"].as_bool(), req["tip"].as_bool()),
+        "wallet.coin_prefs" => crate::coinctl::set_prefs(node, req["chain"].as_str().filter(|c| !c.is_empty()), req["coin_control"].as_bool(), req["tip"].as_bool()),
         "wallet.addr_kind" => {
             let cp = crate::chains::find(&s("chain").ok_or("chain required")?).ok_or("unknown chain")?;
             crate::coinsend::addr_kind(node, cp, s("kind").as_deref())
@@ -1125,6 +1133,9 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             // Started either way; it mines only at the tip and says why it waits (mine.status).
             Ok(json!({"running": true, "threads": threads, "waiting": crate::miner::not_at_tip(node)}))
         }
+        "stamps.info" => Ok(crate::stamping::info(node, req["address"].as_str())),
+        "stamps.mine" => crate::stamping::mine(node, req),
+        "stamps.stratum" => crate::stamping::stratum(node, req),
         "mine.stop" => {
             node.miner.running.store(false, std::sync::atomic::Ordering::Relaxed);
             Ok(json!({"running": false}))
@@ -1255,13 +1266,13 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                 let on = if cp.chain_no == p.chain_no { crate::chains::home_indexes(node) } else {
                     node.extra.lock().unwrap().get(cp.key).map(|r| r.indexes.clone()).unwrap_or_default()
                 };
-                if on.iter().any(|i| i == ix) { Ok(()) } else {
+                if on.iter().any(|i| i == ix) { crate::explorer::answered_here(node, cp, ix) } else {
                     Err(format!("the {ix} index is not on {}; add it with  arcade chain index add {} {ix}", cp.name, cp.key))
                 }
             };
             use arcade_ledger::{maps, names, ord, tokens};
             let cmd = req["cmd"].as_str().unwrap();
-            let local = (|| match cmd {
+            let run = || match cmd {
                 "ord" => {
                     need("ord")?;
                     match s("id") {
@@ -1306,13 +1317,17 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                     let a = s("owner").ok_or("give an address")?;
                     Ok(json!(tokens::balances(&node.chain, cc, &a).into_iter().map(|(t, o, tr)| json!({"tick": t, "overall": o, "transferable": tr})).collect::<Vec<_>>()))
                 }
-            })();
+            };
+            let local = run();
             // Borrowed = installed (batch 5): the index not added here, or the chain only borrowed here (where a claim
             // newer than our copy isn't found yet): read from an arcade keeping the index. (ord.chunks are this
             // arcade's own fingerprints, never asked elsewhere.)
             match local {
                 Err(e) if cmd != "ord.chunks" && (crate::explorer::names_missing_index(&e) || crate::borrow::is_borrowed(cp.key)) => {
-                    crate::explorer::index_read_elsewhere(node, cmd, cp, &req).map_err(|why| format!("{e} (asked the mesh too: {why})"))
+                    crate::explorer::index_read_elsewhere(node, cmd, cp, &req).or_else(|why| {
+                        // An index still being built here answers as far as it has read when the mesh can't.
+                        if crate::explorer::being_built(&e) { crate::explorer::as_far_as_read(run) } else { Err(format!("{e} (asked the mesh too: {why})")) }
+                    })
                 }
                 r => r,
             }

@@ -180,6 +180,8 @@ pub fn on_items(net: &Net, blob: &[u8]) -> usize {
             Item::TxAnswer(_) => true,
             Item::RevealDemand(d) => block::verify(&d.demander, &d.message(net), &d.sig),
             Item::RevealAnswer(_) => true,
+            // Its work, on a block of this arcade's branch (crate::stamping): a peer can't fill the pool with junk.
+            Item::Stamp(s) => crate::stamping::usable(s),
         };
         if signed && add(item) {
             n += 1;
@@ -791,19 +793,9 @@ pub fn round(node: &Node, net: &Net, catalog: &Catalog, weight: u64, height: u64
     STATE.lock().unwrap().measuring = measuring;
 }
 
-/// Bytes free on the disk holding `path` (unknown on Windows: sealing doesn't wait for space there yet).
-#[cfg(not(unix))]
-fn free_bytes(_path: &std::path::Path) -> Option<u64> {
-    None
-}
-
-/// Bytes free on the disk holding `path`.
-#[cfg(unix)]
+/// Bytes free on the disk holding `path` (Linux, macOS and Windows alike).
 fn free_bytes(path: &std::path::Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    crate::diskfree::space(path).map(|(_, free)| free)
 }
 
 

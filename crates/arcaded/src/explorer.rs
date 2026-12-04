@@ -66,7 +66,7 @@ impl Ctx<'_> {
     }
     fn need(&self, ix: &str) -> Result<(), String> {
         if self.has(ix) {
-            Ok(())
+            answered_here(self.node, self.p, ix)
         } else {
             Err(format!("the {ix} index is not on {}; add it in Chains & Coins", self.p.name))
         }
@@ -289,6 +289,43 @@ fn needed_index(cmd: &str, req: &Value) -> Option<&'static str> {
         c if c.starts_with("explorer.ledger") || c.starts_with("explorer.arc_") => "ledger",
         _ => return None,
     })
+}
+
+/// An index added here answers here unless it is still being built (crate::chains::index_building) and an arcade on
+/// the mesh keeps it whole: then this error, which sends the question there (as for an index not added). With no such
+/// arcade, the index answers as far as it has read.
+pub fn answered_here(node: &Node, p: &ChainParams, ix: &str) -> Result<(), String> {
+    if AS_FAR_AS_READ.get() {
+        return Ok(());
+    }
+    match crate::chains::index_building(node, p, ix) {
+        Some((at, tip)) if !crate::shares::index_holders(node, p.net, ix).is_empty() => Err(format!(
+            "the {ix} index is not on {} yet: {BEING_BUILT} (at block {} of {tip}); an arcade keeping it answers",
+            p.name,
+            at.map_or_else(|| "none".to_string(), |a| a.to_string())
+        )),
+        _ => Ok(()),
+    }
+}
+
+const BEING_BUILT: &str = "it is being built here";
+
+thread_local! {
+    /// Set while an index still being built answers as far as it has read ([`as_far_as_read`]).
+    static AS_FAR_AS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether an error is [`answered_here`]'s: the index is here, still being built.
+pub fn being_built(e: &str) -> bool {
+    e.contains(BEING_BUILT)
+}
+
+/// `f`, with indexes still being built answering here as far as they have read (no arcade on the mesh could).
+pub fn as_far_as_read<T>(f: impl FnOnce() -> T) -> T {
+    AS_FAR_AS_READ.set(true);
+    let r = f();
+    AS_FAR_AS_READ.set(false);
+    r
 }
 
 /// Whether an error says an index is missing here ("the ord index is not on ...").
@@ -758,6 +795,8 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                     }
                     Ok(v)
                 }
+                // An index still being built here answers as far as it has read when the mesh can't.
+                Err(_) if being_built(&e) => as_far_as_read(|| handle_here(node, cmd, req, img_links)),
                 Err(why) => Err(format!("{e} (asked the mesh too: {why})")),
             }
         }

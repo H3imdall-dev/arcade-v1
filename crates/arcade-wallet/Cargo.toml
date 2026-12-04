@@ -8,6 +8,9 @@ license.workspace = true
 arcade-chain = { version = "0.1.0", path = "../arcade-chain" }
 arcade-ledger = { version = "0.1.0", path = "../arcade-ledger" }
 bip39 = { version = "2", features = ["rand"] }
+blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
+num-bigint = "0.4"
+mweb-zkp = { path = "../../vendor/mweb-zkp" }
 getrandom = "0.2"
 hex = "0.4.3"
 hmac = "0.13.0"

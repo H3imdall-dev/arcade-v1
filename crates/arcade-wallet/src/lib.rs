@@ -8,6 +8,8 @@ pub mod keys;
 pub mod legacy;
 pub mod legs;
 pub mod multisig;
+pub mod mweb;
+pub mod mwebtx;
 pub mod psbt;
 pub mod taproot;
 pub mod tx;

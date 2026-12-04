@@ -175,6 +175,41 @@ fn windows_row(pid: u32) -> Option<(u32, u32, String)> {
     process_snapshot().into_iter().find(|(p, _, _)| *p == pid)
 }
 
+/// Windows: end this process when its parent does (a crash included), as Linux's PR_SET_PDEATHSIG
+/// does for the signer. A parent already gone, or a process id that now belongs to a process
+/// started after this one, ends it at once.
+#[cfg(windows)]
+pub fn exit_with_parent() {
+    use std::ffi::c_void;
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessTimes(h: *mut c_void, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let Some(ppid) = parent_pid(std::process::id()) else { return };
+    let h = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, ppid) };
+    if h.is_null() {
+        std::process::exit(0);
+    }
+    let created = |h: *mut c_void| {
+        let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+        (unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0).then_some(c)
+    };
+    if let (Some(parent), Some(me)) = (created(h), created(unsafe { GetCurrentProcess() })) {
+        if parent > me {
+            std::process::exit(0);
+        }
+    }
+    let h = h as usize;
+    std::thread::spawn(move || {
+        unsafe { WaitForSingleObject(h as *mut c_void, u32::MAX) };
+        std::process::exit(0);
+    });
+}
+
 #[cfg(windows)]
 fn process_snapshot() -> Vec<(u32, u32, String)> {
     #[repr(C)]
@@ -282,6 +317,15 @@ fn unix_peer_pid(fd: i32) -> Option<u32> {
 #[cfg(all(feature = "server", unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn unix_peer_pid(_fd: i32) -> Option<u32> {
     None
+}
+
+/// The program on the other end of the signer's local socket, and its ancestors (Windows: the
+/// socket names the process, see arcade_local::peer_pid).
+#[cfg(all(feature = "server", windows))]
+pub(crate) fn peer_of_stream(s: &arcade_local::UnixStream) -> Option<(String, Vec<String>)> {
+    let pid = arcade_local::peer_pid(s)?;
+    let exe = exe_path(pid)?.to_string_lossy().into_owned();
+    Some((exe, ancestor_file_names(pid)))
 }
 
 /// The program that owns the TCP connection from `peer` to `local` (the accepted socket's view).

@@ -138,8 +138,11 @@ mod rtcsvc;
 mod rpc;
 mod sizes;
 mod screening;
+mod stamping;
 mod sysinfo;
 mod mwebsvc;
+mod mwebsend;
+mod mwebwallet;
 mod linkrtt;
 mod udpsvc;
 mod relaysvc;
@@ -733,8 +736,9 @@ fn main() {
     } else if let Err(e) = arcsvc::define_text(&node, arcsvc::TESTNET_SETTINGS) {
         eprintln!("arcaded: the built-in ARCADE testnet: {e}");
     }
-    // The arcade's own code, kept by every arcade (crate::arccode); --code-key adds a release key (test networks).
-    arccode::start(&node, opt("--code-key"));
+    // The arcade's own code, kept by every arcade (crate::arccode); --code-key adds a release key and --code-pq-key a
+    // post-quantum (ML-DSA-65) one (test networks).
+    arccode::start(&node, opt("--code-key"), opt("--code-pq-key"));
     // A genesis list to keep and take part in (§10), before that network's block 0.
     if let Some(settings) = opt("--arc-genesis") {
         if let Err(e) = arcgenesis::start(&node, std::path::Path::new(&settings)) {
@@ -800,6 +804,14 @@ fn main() {
     }
     {
         let n = node.clone();
+        std::thread::Builder::new().name("mweb roots".into()).spawn(move || mwebsvc::roots_run(n)).unwrap();
+    }
+    {
+        let n = node.clone();
+        std::thread::Builder::new().name("mweb wallet".into()).spawn(move || mwebwallet::run(n)).unwrap();
+    }
+    {
+        let n = node.clone();
         std::thread::Builder::new().name("ord types".into()).spawn(move || ordtypes::run(n)).unwrap();
     }
     {
@@ -852,6 +864,8 @@ fn main() {
         let n = node.clone();
         std::thread::Builder::new().name("screening".into()).spawn(move || screening::run(n)).unwrap();
     }
+    // Work stamps (rules version 8, stamping.rs): the CPU miner and the stratum server, when the operator switched them on.
+    stamping::start(&node);
     {
         // This arcade's own waiting transactions: put back after a restart, dropped ones shown (ownwait.rs).
         let n = node.clone();

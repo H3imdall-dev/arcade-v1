@@ -175,34 +175,52 @@ $("o-si-on").addEventListener("change", async (e) => {
   refreshSysinfo();
 });
 
-// Litecoin MWEB (mweb.status / .set): off by default; on only after the operator accepts the notice.
+// Options → Chains: per chain installed or borrowed here, coin control (this account's, coinctl.js) and, on Litecoin
+// chains, MWEB (mweb.status / .set, the operator's: off by default, on only once the notice is accepted).
 let MW_NOTICE = null;
-async function refreshMweb() {
-  let st;
-  try { st = await api("mweb.status"); } catch (e) { say("o-mw-msg", e.message, true); return; }
+async function refreshChainOpts() {
+  let st, chains;
+  try { [st, chains] = await Promise.all([api("mweb.status"), api("chains.list"), ccPrefs()]); } catch (e) { say("o-cc-msg", e.message, true); return; }
   MW_NOTICE = st;
-  if (document.activeElement !== $("o-mw-on")) $("o-mw-on").checked = !!st.on;
   $("o-mw-notice").textContent = st.notice;
+  const mw = new Map((st.chains || []).map((c) => [c.chain, c]));
+  const list = (chains || []).filter((c) => c.installed || c.borrowed);
+  $("o-ch-rows").replaceChildren(...(list.length ? list.map((c) => {
+    const cc = h("input", { type: "checkbox" });
+    cc.checked = ccOnFor(c.key);
+    cc.onchange = () => ccSetChain(c, cc);
+    const m = mw.get(c.key);
+    let cell = h("td", { class: "muted" }, "—");
+    if (m) {
+      const box = h("input", { type: "checkbox" });
+      box.checked = !!m.on;
+      box.onchange = () => mwSetChain(c, box);
+      cell = h("td", {}, h("label", { class: "sw" }, box, c.installed ? "" : " needs its blocks kept here"));
+    }
+    return h("tr", {}, h("td", {}, c.name), h("td", {}, h("label", { class: "sw" }, cc)), cell);
+  }) : [h("tr", {}, h("td", { colspan: 3, class: "muted" }, "No chain installed or borrowed yet."))]));
   const ltc = (v) => v == null ? "—" : `${(v / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} LTC`;
   $("o-mw-rows").replaceChildren(...(st.pools || []).map((p) => h("tr", {},
     h("td", {}, p.name), h("td", {}, `MWEB pool ${ltc(p.pool)} at block ${p.height}`),
     h("td", { class: "muted" }, `last block: ${p.pegin ? ltc(p.pegin) + " in" : "no peg-ins"}, ${p.pegout ? ltc(p.pegout) + " out" : "no peg-outs"}, ${p.kernels} kernels`))));
-  if (!$("o-mw-msg").textContent) say("o-mw-msg", st.on ? (st.pools && st.pools.length ? "MWEB on." : "MWEB on. No Litecoin chain with MWEB blocks is installed here yet.") : "MWEB off.");
 }
-$("o-mw-on").addEventListener("change", async (e) => {
-  const on = e.target.checked;
-  const body = { on };
+// One Litecoin chain's MWEB (the row's switch): the notice is asked for the first time only.
+async function mwSetChain(c, box) {
+  const on = box.checked, body = { chain: c.key, on };
   if (on) {
     const st = MW_NOTICE || await api("mweb.status");
-    if (!confirm(`${st.notice}\n\nAccept this notice and turn MWEB on?`)) { e.target.checked = false; return; }
-    body.accept = st.notice_version;
+    if (!st.accepted_at) {
+      if (!confirm(`${st.notice}\n\nAccept this notice and turn MWEB on for ${c.name}?`)) { box.checked = false; return; }
+      body.accept = st.notice_version;
+    }
   }
   try {
     await api("mweb.set", body);
-    say("o-mw-msg", on ? "MWEB on. You accepted the notice." : "MWEB off.");
-  } catch (err) { say("o-mw-msg", err.message, true); }
-  refreshMweb();
-});
+    say("o-cc-msg", on ? `MWEB on for ${c.name}: the Wallet shows an MWEB tab there.` : `MWEB off for ${c.name}.`);
+  } catch (err) { say("o-cc-msg", err.message, true); }
+  refreshChainOpts();
+  mwRefreshOn();
+}
 
 // Content screening (screening.status / .set / .test / .topup): off (the default), borrowing within a daily cap, or the operator's own model.
 async function refreshScreening() {
@@ -330,7 +348,7 @@ async function refreshOptions() {
   refreshRelay();
   refreshWelcomeOpts();
   refreshSysinfo();
-  refreshMweb();
+  refreshChainOpts();
   const u = await api("update.status");
   $("o-ver").textContent = u.version || "local build";
   $("o-new").textContent = u.newest ? (u.newer ? `${u.newest} (newer)` : `${u.newest} (this one)`) : "—";

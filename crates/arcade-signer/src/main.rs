@@ -1,7 +1,7 @@
 //! arcade-signer --home DIR
 //!
 //! Holds the wallet seed for one arcade data folder and signs only the transaction the desktop
-//! window approved. Started by arcaded; exits with it on Linux.
+//! window approved. Started by arcaded; exits with it on Linux and Windows.
 
 fn main() {
     die_with_parent();
@@ -27,7 +27,7 @@ fn main() {
     }
 }
 
-/// On Linux, stop when arcaded (the parent) stops, including a crash. Otherwise a killed
+/// On Linux and Windows, stop when arcaded (the parent) stops, including a crash. Otherwise a killed
 /// service would leave the unlocked-or-not process sitting on the socket.
 #[cfg(target_os = "linux")]
 fn die_with_parent() {
@@ -39,5 +39,10 @@ fn die_with_parent() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn die_with_parent() {
+    arcade_signer::exit_with_parent();
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn die_with_parent() {}

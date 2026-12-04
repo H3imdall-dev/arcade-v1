@@ -69,8 +69,21 @@ pub struct Output {
     /// Output message features; standard outputs carry the fields a wallet scans with.
     pub features: u8,
     pub view_tag: Option<u8>,
-    /// BLAKE3 of the output's bytes (its id; what an input names).
+    /// The output's id (what an input names): libmw's hash with the message and range proof hashed first.
     pub id: [u8; 32],
+    /// The standard fields a wallet rewinds the output with (features bit 0x01), else None.
+    pub stealth: Option<Stealth>,
+}
+
+/// An output message's standard fields (libmw OutputMessage): what a receiver's scan key reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stealth {
+    /// Key exchange pubkey Ke.
+    pub key_exchange: [u8; PUBKEY],
+    /// The value, XORed with the value mask (8 bytes, little-endian).
+    pub masked_value: [u8; 8],
+    /// The nonce, XORed with the nonce mask.
+    pub masked_nonce: [u8; 16],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +102,8 @@ pub struct Kernel {
     pub excess: [u8; COMMITMENT],
     /// BLAKE3 of the kernel's bytes (its id; what a peg-in output names).
     pub id: [u8; 32],
+    /// The kernel's bytes as the block carries them: the kernel MMR's leaf data.
+    pub raw: Vec<u8>,
 }
 
 /// An extension block.
@@ -214,21 +229,33 @@ fn read_output(r: &mut Reader) -> Result<Output, DecodeError> {
     let commitment = r.array()?;
     r.bytes(PUBKEY)?; // sender pubkey
     let receiver_pubkey = r.array()?;
+    let keys_end = r.pos();
     let features = r.u8()?;
     let mut view_tag = None;
+    let mut stealth = None;
     if features & 0x01 != 0 {
-        r.bytes(PUBKEY)?; // key exchange pubkey
+        let key_exchange = r.array()?;
         view_tag = Some(r.u8()?);
-        r.bytes(8)?; // masked value
-        r.bytes(16)?; // masked nonce
+        let masked_value = r.array()?;
+        let masked_nonce = r.array()?;
+        stealth = Some(Stealth { key_exchange, masked_value, masked_nonce });
     }
     if features & 0x02 != 0 {
         r.var_bytes()?;
     }
-    r.bytes(RANGE_PROOF)?;
-    r.bytes(SIGNATURE)?;
-    let id = blake3(r.since(start));
-    Ok(Output { commitment, receiver_pubkey, features, view_tag, id })
+    let message = r.since(keys_end).to_vec();
+    let proof = r.bytes(RANGE_PROOF)?.to_vec();
+    let signature = r.bytes(SIGNATURE)?.to_vec();
+    // libmw's Output::ComputeHash: the message and the range proof go in as their own hashes
+    // (commitment, sender key, receiver key, BLAKE3(message), BLAKE3(proof), signature).
+    let all = r.since(start);
+    let mut v = Vec::with_capacity(PUBKEY * 3 + 64 + SIGNATURE);
+    v.extend_from_slice(&all[..keys_end - start]);
+    v.extend_from_slice(&blake3(&message));
+    v.extend_from_slice(&blake3(&proof));
+    v.extend_from_slice(&signature);
+    let id = blake3(&v);
+    Ok(Output { commitment, receiver_pubkey, features, view_tag, id, stealth })
 }
 
 fn read_kernel(r: &mut Reader) -> Result<Kernel, DecodeError> {
@@ -265,8 +292,9 @@ fn read_kernel(r: &mut Reader) -> Result<Kernel, DecodeError> {
     }
     let excess = r.array()?;
     r.bytes(SIGNATURE)?;
-    let id = blake3(r.since(start));
-    Ok(Kernel { features, fee, pegin, pegouts, lock_height, excess, id })
+    let raw = r.since(start).to_vec();
+    let id = blake3(&raw);
+    Ok(Kernel { features, fee, pegin, pegouts, lock_height, excess, id, raw })
 }
 
 /// The kernel id a peg-in output names (witness version 9, 32 bytes), if it is one.
@@ -309,6 +337,8 @@ pub enum MwebError {
     Height { got: i32, want: u32 },
     #[error("HogEx amounts: {0}")]
     Amounts(String),
+    #[error("MWEB roots: {0}")]
+    Roots(String),
 }
 
 /// What [`check_block`] read: the extension block (None before MWEB began).
@@ -375,6 +405,9 @@ pub fn check_block(b: &Block) -> Result<Checked, MwebError> {
     if want != got {
         return Err(MwebError::Pegouts);
     }
+    // The kernels are the ones the header's kernel root names (an MMR over this block's kernels
+    // alone, so it needs nothing else). Last, so the checks above keep their own reasons.
+    check_kernel_root(&mw).map_err(|e| MwebError::Roots(e.to_string()))?;
     Ok(Some(mw))
 }
 
@@ -509,5 +542,411 @@ mod tests {
         assert_eq!(MwebBlock::parse_extra(&[0]).unwrap(), None);
         assert!(MwebBlock::parse_extra(&[0, 0]).is_err());
         assert!(MwebBlock::parse_extra(&[2]).is_err());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The header's MMR roots (libmw `mmr::`, `CoinsViewCache::ApplyBlock`)
+// ---------------------------------------------------------------------------------------------
+//
+// The MWEB header commits to its block's body and the MWEB coin set by three roots:
+// - kernel_root: an MMR over this block's kernels only (libmw builds it fresh for each block),
+//   kernel_mmr_size kernels; leaf data = the kernel's bytes;
+// - output_root: an MMR over every MWEB output ever made, in order (spent ones stay in it),
+//   output_mmr_size leaves; leaf data = the output's id;
+// - leafset_root: BLAKE3 of the leafset, one bit per output leaf (1 = unspent, most significant
+//   bit first), (leaves + 7) / 8 bytes.
+// Leaf hash = BLAKE3(position u64 LE, data as a Core byte vector: compact size + bytes); parent
+// hash = BLAKE3(position u64 LE, left, right); the root bags the peaks right to left, each step
+// BLAKE3(node count u64 LE, peak, bagged so far). Positions count every node (2 i - popcount(i)
+// for leaf i). A body that matches these roots is the one the header (so the proof of work) names.
+
+fn compact_size(n: usize, out: &mut Vec<u8>) {
+    match n {
+        0..=0xfc => out.push(n as u8),
+        0xfd..=0xffff => {
+            out.push(0xfd);
+            out.extend_from_slice(&(n as u16).to_le_bytes());
+        }
+        0x1_0000..=0xffff_ffff => {
+            out.push(0xfe);
+            out.extend_from_slice(&(n as u32).to_le_bytes());
+        }
+        _ => {
+            out.push(0xff);
+            out.extend_from_slice(&(n as u64).to_le_bytes());
+        }
+    }
+}
+
+fn mmr_leaf(pos: u64, data: &[u8]) -> [u8; 32] {
+    let mut v = Vec::with_capacity(8 + 9 + data.len());
+    v.extend_from_slice(&pos.to_le_bytes());
+    compact_size(data.len(), &mut v);
+    v.extend_from_slice(data);
+    blake3(&v)
+}
+
+fn mmr_parent(pos: u64, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut v = [0u8; 72];
+    v[..8].copy_from_slice(&pos.to_le_bytes());
+    v[8..40].copy_from_slice(left);
+    v[40..].copy_from_slice(right);
+    blake3(&v)
+}
+
+/// An append-only MMR kept as its peaks (all a root and the next append need).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mmr {
+    pub leaves: u64,
+    /// (height, hash), left to right.
+    pub peaks: Vec<(u32, [u8; 32])>,
+}
+
+impl Mmr {
+    /// Every node so far (the next node's position).
+    pub fn nodes(&self) -> u64 {
+        2 * self.leaves - self.leaves.count_ones() as u64
+    }
+
+    pub fn push(&mut self, data: &[u8]) {
+        let mut pos = self.nodes();
+        let mut h = mmr_leaf(pos, data);
+        let mut height = 0u32;
+        while let Some(&(ph, left)) = self.peaks.last() {
+            if ph != height {
+                break;
+            }
+            self.peaks.pop();
+            pos += 1;
+            h = mmr_parent(pos, &left, &h);
+            height += 1;
+        }
+        self.peaks.push((height, h));
+        self.leaves += 1;
+    }
+
+    /// The root (all zero when empty, as libmw's default hash).
+    pub fn root(&self) -> [u8; 32] {
+        let n = self.nodes();
+        let mut it = self.peaks.iter().rev();
+        let Some(&(_, mut acc)) = it.next() else { return [0; 32] };
+        for (_, peak) in it {
+            acc = mmr_parent(n, peak, &acc);
+        }
+        acc
+    }
+}
+
+/// Where the unspent MWEB outputs are kept (id -> leaf index): a map in memory, or a store.
+pub trait Unspent {
+    /// Take an unspent output out; None if it isn't there.
+    fn take(&mut self, id: &[u8; 32]) -> Option<u64>;
+    fn put(&mut self, id: [u8; 32], leaf: u64);
+}
+
+impl Unspent for std::collections::HashMap<[u8; 32], u64> {
+    fn take(&mut self, id: &[u8; 32]) -> Option<u64> {
+        self.remove(id)
+    }
+    fn put(&mut self, id: [u8; 32], leaf: u64) {
+        self.insert(id, leaf);
+    }
+}
+
+/// The MWEB coin-set state the output and leafset roots commit to, all in memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MwebState {
+    pub roots: Roots,
+    /// Unspent output id -> its leaf index.
+    pub unspent: std::collections::HashMap<[u8; 32], u64>,
+}
+
+/// The output MMR and the leafset: the part of the state besides the unspent outputs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Roots {
+    pub outputs: Mmr,
+    /// One bit per output leaf, 1 = unspent, most significant bit first ((leaves + 7) / 8 bytes).
+    pub leafset: Vec<u8>,
+}
+
+/// What [`Roots::apply`] changed, to take the block back off ([`Roots::undo`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MwebUndo {
+    pub outputs_before: Mmr,
+    /// The outputs it added (their leaves follow `outputs_before.leaves`).
+    pub added: Vec<[u8; 32]>,
+    /// The outputs it spent, with their leaves.
+    pub spent: Vec<([u8; 32], u64)>,
+}
+
+/// A body that doesn't match its header's roots (or spends an output that isn't unspent).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RootsError {
+    KernelRoot,
+    KernelCount,
+    OutputRoot,
+    OutputCount,
+    LeafsetRoot,
+    Missing([u8; 32]),
+}
+
+impl std::fmt::Display for RootsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RootsError::KernelRoot => write!(f, "the kernels don't match the MWEB header's kernel root"),
+            RootsError::KernelCount => write!(f, "the kernel count isn't the MWEB header's kernel MMR size"),
+            RootsError::OutputRoot => write!(f, "the outputs don't match the MWEB header's output root"),
+            RootsError::OutputCount => write!(f, "the output count isn't the MWEB header's output MMR size"),
+            RootsError::LeafsetRoot => write!(f, "the unspent outputs don't match the MWEB header's leafset root"),
+            RootsError::Missing(id) => write!(f, "an MWEB input spends output {} that isn't unspent", hex::encode(id)),
+        }
+    }
+}
+
+/// The kernel root check alone: needs nothing but the block.
+pub fn check_kernel_root(mw: &MwebBlock) -> Result<(), RootsError> {
+    if mw.header.kernel_mmr_size != mw.kernels.len() as u64 {
+        return Err(RootsError::KernelCount);
+    }
+    let mut k = Mmr::default();
+    for x in &mw.kernels {
+        k.push(&x.raw);
+    }
+    if k.root() != mw.header.kernel_root {
+        return Err(RootsError::KernelRoot);
+    }
+    Ok(())
+}
+
+impl Roots {
+    fn set(&mut self, leaf: u64, on: bool) {
+        let (i, bit) = ((leaf / 8) as usize, 0x80u8 >> (leaf % 8));
+        if self.leafset.len() <= i {
+            self.leafset.resize(i + 1, 0);
+        }
+        if on {
+            self.leafset[i] |= bit;
+        } else {
+            self.leafset[i] &= !bit;
+        }
+    }
+
+    pub fn leafset_root(&self) -> [u8; 32] {
+        let n = self.outputs.leaves.div_ceil(8) as usize;
+        if self.leafset.len() == n {
+            return blake3(&self.leafset);
+        }
+        let mut b = self.leafset.clone();
+        b.resize(n, 0);
+        blake3(&b)
+    }
+
+    /// Connect one extension block (libmw `CoinsViewCache::ApplyBlock`): the kernels against the
+    /// kernel root, outputs added, inputs spent, then the output count, output root and leafset
+    /// root. On an error everything is as it was.
+    pub fn apply<U: Unspent>(&mut self, unspent: &mut U, mw: &MwebBlock) -> Result<MwebUndo, RootsError> {
+        check_kernel_root(mw)?;
+        let mut undo = MwebUndo { outputs_before: self.outputs.clone(), added: Vec::with_capacity(mw.outputs.len()), spent: Vec::with_capacity(mw.inputs.len()) };
+        for o in &mw.outputs {
+            let leaf = self.outputs.leaves;
+            self.outputs.push(&o.id);
+            self.set(leaf, true);
+            unspent.put(o.id, leaf);
+            undo.added.push(o.id);
+        }
+        let mut fail = None;
+        for i in &mw.inputs {
+            match unspent.take(&i.output_id) {
+                Some(leaf) => {
+                    self.set(leaf, false);
+                    undo.spent.push((i.output_id, leaf));
+                }
+                None => {
+                    fail = Some(RootsError::Missing(i.output_id));
+                    break;
+                }
+            }
+        }
+        let h = &mw.header;
+        let fail = fail.or(if h.output_mmr_size != self.outputs.leaves {
+            Some(RootsError::OutputCount)
+        } else if h.output_root != self.outputs.root() {
+            Some(RootsError::OutputRoot)
+        } else if h.leafset_root != self.leafset_root() {
+            Some(RootsError::LeafsetRoot)
+        } else {
+            None
+        });
+        match fail {
+            Some(e) => {
+                self.undo(unspent, undo);
+                Err(e)
+            }
+            None => Ok(undo),
+        }
+    }
+
+    /// Take a block back off: its spends back in, its outputs out.
+    pub fn undo<U: Unspent>(&mut self, unspent: &mut U, u: MwebUndo) {
+        for (id, leaf) in u.spent {
+            unspent.put(id, leaf);
+            self.set(leaf, true);
+        }
+        let first = u.outputs_before.leaves;
+        for (k, id) in u.added.iter().enumerate() {
+            unspent.take(id);
+            self.set(first + k as u64, false);
+        }
+        self.outputs = u.outputs_before;
+        let n = self.outputs.leaves;
+        self.leafset.truncate(n.div_ceil(8) as usize);
+        if n % 8 != 0 {
+            if let Some(b) = self.leafset.last_mut() {
+                *b &= !(0xffu8 >> (n % 8));
+            }
+        }
+    }
+}
+
+impl MwebState {
+    /// The roots a body makes on top of this state (what its header must carry): kernel root,
+    /// output MMR size, output root, leafset root. A spend of an output that isn't there is left out.
+    pub fn roots_after(&self, mw: &MwebBlock) -> ([u8; 32], u64, [u8; 32], [u8; 32]) {
+        let mut k = Mmr::default();
+        mw.kernels.iter().for_each(|x| k.push(&x.raw));
+        let mut after = self.clone();
+        for o in &mw.outputs {
+            let leaf = after.roots.outputs.leaves;
+            after.roots.outputs.push(&o.id);
+            after.roots.set(leaf, true);
+            after.unspent.insert(o.id, leaf);
+        }
+        for i in &mw.inputs {
+            if let Some(leaf) = after.unspent.remove(&i.output_id) {
+                after.roots.set(leaf, false);
+            }
+        }
+        (k.root(), after.roots.outputs.leaves, after.roots.outputs.root(), after.roots.leafset_root())
+    }
+
+    pub fn apply(&mut self, mw: &MwebBlock) -> Result<MwebUndo, RootsError> {
+        self.roots.apply(&mut self.unspent, mw)
+    }
+    pub fn undo(&mut self, u: MwebUndo) {
+        self.roots.undo(&mut self.unspent, u)
+    }
+}
+
+/// The first MWEB height of a chain (no extension block exists under it): Litecoin 2,265,984,
+/// testnet4 2,215,584, Junkcoin 1,165,000.
+pub fn first_height(key: &str) -> Option<u32> {
+    match key {
+        "ltc" => Some(2_265_984),
+        "ltctest" => Some(2_215_584),
+        "jkc" => Some(1_165_000),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod roots_tests {
+    use super::*;
+
+    #[test]
+    fn mmr_roots_are_libmws() {
+        // libmw test/tests/mmr/Test_MMR.cpp.
+        let mut m = Mmr::default();
+        for leaf in [[0u8, 1, 2], [1, 2, 3], [2, 3, 4], [3, 4, 5]] {
+            m.push(&leaf);
+        }
+        assert_eq!((m.leaves, m.nodes()), (4, 7));
+        assert_eq!(hex::encode(m.root()), "9ab6e3c4a8594b9846b39b6beefe8f704c1de720f28426ddf3898bd4f8d6e45f");
+        let four = m.clone();
+        m.push(&[4, 5, 6]);
+        assert_eq!((m.leaves, m.nodes()), (5, 8));
+        assert_eq!(hex::encode(m.root()), "376ef1612abbb461ab78f317569c9a19d054f2c928c79410d50403564b91c5f7");
+        assert_ne!(four.root(), m.root());
+        assert_eq!(Mmr::default().root(), [0; 32]);
+    }
+
+    fn kernel(n: u8) -> Kernel {
+        Kernel { features: 0, fee: None, pegin: None, pegouts: vec![], lock_height: None, excess: [n; COMMITMENT], id: [n; 32], raw: vec![n, n, n] }
+    }
+    fn output(n: u8) -> Output {
+        Output { commitment: [n; COMMITMENT], receiver_pubkey: [n; PUBKEY], features: 0, view_tag: None, id: [n; 32], stealth: None }
+    }
+    fn input(n: u8) -> Input {
+        Input { features: 0, output_id: [n; 32], commitment: [n; COMMITMENT] }
+    }
+    /// A block with these outputs, inputs and kernels and the roots they make on `st`.
+    fn block(st: &MwebState, outs: &[u8], ins: &[u8], ks: &[u8]) -> MwebBlock {
+        let mut mw = MwebBlock {
+            header: Header { height: 1, output_root: [0; 32], kernel_root: [0; 32], leafset_root: [0; 32], kernel_offset: [0; 32], stealth_offset: [0; 32], output_mmr_size: 0, kernel_mmr_size: ks.len() as u64, hash: [0; 32] },
+            inputs: ins.iter().map(|&n| input(n)).collect(),
+            outputs: outs.iter().map(|&n| output(n)).collect(),
+            kernels: ks.iter().map(|&n| kernel(n)).collect(),
+        };
+        let mut k = Mmr::default();
+        mw.kernels.iter().for_each(|x| k.push(&x.raw));
+        mw.header.kernel_root = k.root();
+        let mut after = st.clone();
+        for o in &mw.outputs {
+            let leaf = after.roots.outputs.leaves;
+            after.roots.outputs.push(&o.id);
+            after.roots.set(leaf, true);
+            after.unspent.insert(o.id, leaf);
+        }
+        for i in &mw.inputs {
+            if let Some(leaf) = after.unspent.remove(&i.output_id) {
+                after.roots.set(leaf, false);
+            }
+        }
+        mw.header.output_mmr_size = after.roots.outputs.leaves;
+        mw.header.output_root = after.roots.outputs.root();
+        mw.header.leafset_root = after.roots.leafset_root();
+        mw
+    }
+
+    #[test]
+    fn a_body_must_match_its_roots_and_comes_off_cleanly() {
+        let mut st = MwebState::default();
+        let b1 = block(&st, &[1, 2, 3], &[], &[10]);
+        let u1 = st.apply(&b1).unwrap();
+        let after1 = st.clone();
+        // Spends 2, adds 4 and 5 (leafset 1 0 1 1 1).
+        let b2 = block(&st, &[4, 5], &[2], &[11, 12]);
+        let u2 = st.apply(&b2).unwrap();
+        assert_eq!((st.roots.outputs.leaves, st.unspent.len(), st.roots.leafset.clone()), (5, 4, vec![0b1011_1000]));
+        st.undo(u2);
+        assert_eq!(st, after1);
+        st.undo(u1);
+        assert_eq!(st, MwebState::default());
+        st.apply(&b1).unwrap();
+        // Each kind of damage is caught and leaves the state as it was.
+        let mut cases: Vec<(MwebBlock, RootsError)> = Vec::new();
+        let mut x = b2.clone();
+        x.outputs[0].id = [9; 32]; // an output swapped
+        cases.push((x, RootsError::OutputRoot));
+        let mut x = b2.clone();
+        x.outputs.pop(); // an output cut
+        cases.push((x, RootsError::OutputCount));
+        let mut x = b2.clone();
+        x.inputs[0] = input(3); // a different coin spent
+        cases.push((x, RootsError::LeafsetRoot));
+        let mut x = b2.clone();
+        x.inputs[0] = input(7); // a coin that isn't there
+        cases.push((x, RootsError::Missing([7; 32])));
+        let mut x = b2.clone();
+        x.kernels[1].raw = vec![0]; // a kernel changed
+        cases.push((x, RootsError::KernelRoot));
+        let mut x = b2.clone();
+        x.kernels.pop(); // a kernel cut
+        cases.push((x, RootsError::KernelCount));
+        for (x, want) in cases {
+            assert_eq!(st.apply(&x).unwrap_err(), want);
+            assert_eq!(st, after1, "{want}");
+        }
+        st.apply(&b2).unwrap();
     }
 }

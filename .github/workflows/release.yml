@@ -29,6 +29,10 @@ on:
       version:
         description: "Release tag to create, e.g. v0.1.1"
         required: true
+      linux_only:
+        description: "Linux only: skip the Windows build and publish the Linux archives (Windows arcades stay on the release before)"
+        type: boolean
+        default: false
 
 # Read-only by default: the build compiles every dependency's build scripts, so it gets no write token.
 # Only the release job, which builds nothing, can publish.
@@ -42,25 +46,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux-x86_64
-            runner: ubuntu-22.04
-          - platform: linux-aarch64
-            runner: ubuntu-22.04-arm
-          - platform: windows-x86_64
-            runner: windows-latest
-            # Bitcoin Core's consensus library (crate bitcoinconsensus) builds secp256k1 statically;
-            # on MSVC its header declares the functions as DLL imports unless SECP256K1_STATIC is
-            # defined (link errors __imp_secp256k1_*). cl.exe adds CL to every compile.
-            # Core 26's pubkey.cpp also calls the ElligatorSwift module, which the crate leaves out (GNU ld
-            # drops the unused call on Linux; MSVC must resolve it): compile it in too.
-            cl: /DSECP256K1_STATIC /DENABLE_MODULE_ELLSWIFT=1
-            # libclang (bindgen) is older than the runner's newest MSVC STL wants: let bindgen read the headers anyway.
-            bindgen: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
-    runs-on: ${{ matrix.runner }}
+        # A hand-run release with linux_only leaves Windows out (Windows arcades stay on the release before).
+        platform: ${{ fromJSON(github.event.inputs.linux_only == 'true' && '["linux-x86_64","linux-aarch64"]' || '["linux-x86_64","linux-aarch64","windows-x86_64"]') }}
+    runs-on: ${{ matrix.platform == 'windows-x86_64' && 'windows-latest' || (matrix.platform == 'linux-aarch64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04') }}
     env:
-      CL: ${{ matrix.cl }}
-      BINDGEN_EXTRA_CLANG_ARGS: ${{ matrix.bindgen }}
+      # Windows: Bitcoin Core's consensus library (crate bitcoinconsensus) builds secp256k1 statically;
+      # on MSVC its header declares the functions as DLL imports unless SECP256K1_STATIC is
+      # defined (link errors __imp_secp256k1_*). cl.exe adds CL to every compile.
+      # Core 26's pubkey.cpp also calls the ElligatorSwift module, which the crate leaves out (GNU ld
+      # drops the unused call on Linux; MSVC must resolve it): compile it in too.
+      CL: ${{ matrix.platform == 'windows-x86_64' && '/DSECP256K1_STATIC /DENABLE_MODULE_ELLSWIFT=1' || '' }}
+      # Windows: libclang (bindgen) is older than the runner's newest MSVC STL wants: let bindgen read the headers anyway.
+      BINDGEN_EXTRA_CLANG_ARGS: ${{ matrix.platform == 'windows-x86_64' && '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' || '' }}
       ARCADE_VERSION: ${{ github.event.inputs.version || github.ref_name }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -147,7 +144,11 @@ jobs:
       - name: Build (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cargo build --release --locked -p arcaded -p arcade-cli -p arcade-signer -p arcade-desktop
+        run: |
+          # chiavdf's build runs a helper (compile_asm) that loads MPIR's DLLs.
+          $mpir = Get-ChildItem "$env:USERPROFILE\.cargo\registry\src" -Recurse -Directory -Filter mpir_gc_x64 | Select-Object -First 1
+          if ($mpir) { $env:PATH = "$($mpir.FullName);$env:PATH" }
+          cargo build --release --locked -p arcaded -p arcade-cli -p arcade-signer -p arcade-desktop
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -344,6 +345,7 @@ jobs:
       - name: Same commit everywhere
         env:
           WANT: ${{ github.sha }}
+          LINUX_ONLY: ${{ github.event.inputs.linux_only }}
         run: |
           ls -la
           # Every archive's COMMIT must be the commit this release is tagged on, and every required platform must
@@ -351,7 +353,7 @@ jobs:
           python3 - <<'PY'
           import glob, os, sys, tarfile, zipfile
           want = os.environ["WANT"]
-          required = ["linux-x86_64", "linux-aarch64", "windows-x86_64"]
+          required = ["linux-x86_64", "linux-aarch64"] + ([] if os.environ.get("LINUX_ONLY") == "true" else ["windows-x86_64"])
           def commit_of(path):
               name = os.path.basename(path)
               folder = name[:-7] if name.endswith(".tar.gz") else name[:-4]
@@ -393,6 +395,7 @@ jobs:
       - name: Check hashes and signatures
         env:
           WINDOWS_SIGNING_REQUIRED: ${{ secrets.WINDOWS_CODESIGN_PFX != '' }}
+          LINUX_ONLY: ${{ github.event.inputs.linux_only }}
           LINUX_MINISIGN_REQUIRED: ${{ secrets.LINUX_MINISIGN_SECRET_KEY != '' }}
           LINUX_GPG_REQUIRED: ${{ secrets.LINUX_GPG_PRIVATE_KEY != '' }}
         run: python3 scripts/release/check_release_assets.py

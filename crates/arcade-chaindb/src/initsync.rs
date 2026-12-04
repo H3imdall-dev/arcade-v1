@@ -329,6 +329,26 @@ impl Lacking {
             Some((low, _)) => *low > self.build_to(tail) && self.missing.len() as u64 == u64::from(self.best - low) + 1,
         }
     }
+
+    /// The tail a build starts with now: `base`, or more when the blocks still missing are the
+    /// newest ones only (a run up to the best header) and at most `max` of them: those are left
+    /// to the normal sync after the build, each at least `base` deep under the best header as
+    /// before. On a chain with fast blocks a headers round can bring more new blocks than `base`
+    /// every time (DigiByte's 15-second blocks: 360 and more a round on a slow link, over a
+    /// tail of 288), and the install went from headers to blocks and back without end.
+    pub fn tail_for(&self, base: u32, max: u32) -> u32 {
+        match self.missing.first() {
+            Some((low, _)) if self.missing.len() as u64 == u64::from(self.best - low) + 1 => {
+                let n = u32::try_from(self.missing.len()).unwrap_or(u32::MAX);
+                if n > base && n <= max {
+                    n
+                } else {
+                    base
+                }
+            }
+            _ => base,
+        }
+    }
 }
 
 /// What a store-only batch did.
