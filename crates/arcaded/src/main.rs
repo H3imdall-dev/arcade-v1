@@ -140,6 +140,8 @@ mod screening;
 mod stamping;
 mod sysinfo;
 mod mwebsvc;
+mod mwebsend;
+mod mwebwallet;
 mod linkrtt;
 mod udpsvc;
 mod relaysvc;
@@ -802,6 +804,10 @@ fn main() {
     {
         let n = node.clone();
         std::thread::Builder::new().name("mweb roots".into()).spawn(move || mwebsvc::roots_run(n)).unwrap();
+    }
+    {
+        let n = node.clone();
+        std::thread::Builder::new().name("mweb wallet".into()).spawn(move || mwebwallet::run(n)).unwrap();
     }
     {
         let n = node.clone();

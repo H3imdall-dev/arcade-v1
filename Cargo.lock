@@ -327,9 +327,12 @@ dependencies = [
  "base64 0.23.1",
  "bip39",
  "bitcoinconsensus",
+ "blake3",
  "getrandom 0.2.17",
  "hex",
  "hmac 0.13.0",
+ "mweb-zkp",
+ "num-bigint",
  "secp256k1",
  "serde_json",
  "sha2 0.11.1",
@@ -3012,6 +3015,15 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mweb-zkp"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "getrandom 0.2.17",
+ "secp256k1",
 ]
 
 [[package]]

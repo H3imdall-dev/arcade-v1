@@ -1,19 +1,22 @@
-//! Litecoin MWEB (MimbleWimble Extension Blocks) for this arcade's operator: a switch, off by
-//! default, that the operator turns on only after accepting a short notice.
+//! Litecoin MWEB (MimbleWimble Extension Blocks) for this arcade's operator: a switch per chain
+//! (Options → Chains), off by default, that the operator turns on only after accepting a short
+//! notice (once per notice version, for every chain).
 //!
 //! Every arcade on an MWEB chain reads and checks extension blocks whatever the switch says (they
 //! are part of the chain: `arcade_chain::mweb`). The switch is for the private side: MWEB
-//! addresses, balances, peg-ins and peg-outs in this arcade's wallet. Those come later; until
-//! then turning it on shows the MWEB pool of each installed Litecoin chain here, and wallet code
-//! asks `is_on()` before it offers any MWEB feature. Kept in the arcade's settings (META "mweb"),
-//! across restarts and updates; no release turns it on.
+//! addresses, balances, sends, peg-ins and peg-outs in this arcade's wallet (crate::mwebwallet),
+//! and the MWEB pool figures of the chain; wallet code asks `is_on(chain)` before it offers any
+//! MWEB feature on that chain. Kept in the arcade's settings (META "mweb"), across restarts and
+//! updates; no release turns it on. (Before the switch was per chain it was one for every chain:
+//! an arcade that had it on keeps it on for every MWEB chain.)
 
 use crate::node::Node;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-static ON: AtomicBool = AtomicBool::new(false);
+/// The chains whose MWEB the operator turned on (empty while the current notice isn't accepted).
+static ON: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static ACCEPTED: Mutex<Option<(u32, u64)>> = Mutex::new(None);
 
 const KEY: &[u8] = b"mweb";
@@ -26,9 +29,15 @@ Rules on privacy features differ by country, and some exchanges or services trea
 You are responsible for checking that using it is allowed where you live and for how you use it. \
 ARCADE's developers give no legal advice and no warranty; the software is provided as is.";
 
+/// The chains with MWEB (and MWEB addresses): what the switch is per.
+pub fn mweb_chains() -> impl Iterator<Item = &'static arcade_chain::params::ChainParams> {
+    arcade_chain::params::ALL_CHAINS.iter().copied().filter(|p| p.format.mweb && arcade_wallet::mweb::hrp_for(p.key).is_some())
+}
+
 fn save(node: &Node) {
     let acc = *ACCEPTED.lock().unwrap();
-    let v = json!({"on": ON.load(Ordering::Relaxed), "accepted": acc.map(|(v, at)| json!({"notice": v, "at": at}))});
+    let chains: Vec<String> = ON.lock().unwrap().iter().cloned().collect();
+    let v = json!({"chains": chains, "accepted": acc.map(|(v, at)| json!({"notice": v, "at": at}))});
     let _ = node.app.store.write(|w| w.put(arcade_app::META, KEY, v.to_string().as_bytes()));
 }
 
@@ -37,17 +46,39 @@ pub fn load(node: &Node) {
     let v = node.app.store.read(|r| r.get(arcade_app::META, KEY)).ok().flatten().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
     let acc = v["accepted"]["notice"].as_u64().zip(v["accepted"]["at"].as_u64()).map(|(n, at)| (n as u32, at));
     *ACCEPTED.lock().unwrap() = acc;
-    ON.store(v["on"] == true && acc.is_some_and(|(n, _)| n == NOTICE_VERSION), Ordering::Relaxed);
+    *ON.lock().unwrap() = saved_chains(&v);
 }
 
-/// Whether the operator turned MWEB on (and accepted the current notice). Wallet features that
-/// use MWEB check this first.
-pub fn is_on() -> bool {
-    ON.load(Ordering::Relaxed)
+/// The chains on in a saved setting: none unless the current notice was accepted; every MWEB
+/// chain for a setting from before the switch was per chain ({"on": true}).
+fn saved_chains(v: &Value) -> BTreeSet<String> {
+    if v["accepted"]["notice"].as_u64() != Some(NOTICE_VERSION as u64) {
+        return BTreeSet::new();
+    }
+    if v["on"] == true {
+        return mweb_chains().map(|p| p.key.to_string()).collect();
+    }
+    v["chains"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).filter(|c| mweb_chains().any(|p| p.key == *c)).map(String::from).collect()
 }
 
-/// `mweb.set {on, accept?}`: off at any time; on only with `accept` equal to the current
-/// notice's version (the operator read and accepted it).
+/// Whether the operator turned MWEB on for this chain (and accepted the current notice). Wallet
+/// features that use MWEB check this first.
+pub fn is_on(chain: &str) -> bool {
+    ON.lock().unwrap().contains(chain)
+}
+
+/// Whether MWEB is on for any chain.
+pub fn any_on() -> bool {
+    !ON.lock().unwrap().is_empty()
+}
+
+fn notice_accepted() -> bool {
+    ACCEPTED.lock().unwrap().is_some_and(|(n, _)| n == NOTICE_VERSION)
+}
+
+/// `mweb.set {chain?, on, accept?}`: one chain's MWEB (every MWEB chain without `chain`). Off at
+/// any time; on once the current notice is accepted: `accept` equal to its version the first time
+/// (the operator read and accepted it), then for any chain without asking again.
 pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
     let on = match &req["on"] {
         Value::Bool(b) => *b,
@@ -55,14 +86,31 @@ pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
         Value::String(s) if s == "false" || s == "0" => false,
         _ => return Err("on required (true or false)".into()),
     };
+    let keys: Vec<String> = match req.get("chain").and_then(|c| c.as_str()).filter(|c| !c.is_empty()) {
+        Some(c) => match mweb_chains().find(|p| p.key == c) {
+            Some(p) => vec![p.key.to_string()],
+            None => return Err(format!("{c}: not a chain with MWEB (Litecoin)")),
+        },
+        None => mweb_chains().map(|p| p.key.to_string()).collect(),
+    };
     if on {
         let accept = req["accept"].as_u64().or_else(|| req["accept"].as_str().and_then(|s| s.parse().ok()));
-        if accept != Some(NOTICE_VERSION as u64) {
+        if accept == Some(NOTICE_VERSION as u64) {
+            *ACCEPTED.lock().unwrap() = Some((NOTICE_VERSION, arcade_app::now()));
+        } else if !notice_accepted() {
             return Err(format!("turning MWEB on needs the notice accepted: accept: {NOTICE_VERSION} (see mweb.status)"));
         }
-        *ACCEPTED.lock().unwrap() = Some((NOTICE_VERSION, arcade_app::now()));
     }
-    ON.store(on, Ordering::Relaxed);
+    {
+        let mut set = ON.lock().unwrap();
+        for k in keys {
+            if on {
+                set.insert(k);
+            } else {
+                set.remove(&k);
+            }
+        }
+    }
     save(node);
     Ok(status(node))
 }
@@ -84,23 +132,20 @@ fn pool(node: &Node, p: &arcade_chain::params::ChainParams) -> Option<Value> {
     }))
 }
 
-/// `mweb.status`: the switch, the notice (and whether its current version was accepted), what
-/// the switch covers, and while on the MWEB pool of each installed Litecoin chain.
+/// `mweb.status`: the switch per chain, the notice (and whether its current version was
+/// accepted), what the switch covers, and the MWEB pool of each installed chain it is on for.
 pub fn status(node: &Node) -> Value {
-    let on = is_on();
     let acc = *ACCEPTED.lock().unwrap();
-    let pools: Vec<Value> = if on {
-        crate::chains::all().filter(|p| p.format.mweb).filter_map(|p| pool(node, p)).collect()
-    } else {
-        Vec::new()
-    };
+    let pools: Vec<Value> = crate::chains::all().filter(|p| p.format.mweb && is_on(p.key)).filter_map(|p| pool(node, p)).collect();
+    let chains: Vec<Value> = mweb_chains().map(|p| json!({"chain": p.key, "name": p.name, "on": is_on(p.key)})).collect();
     json!({
-        "on": on,
+        "on": any_on(),
+        "chains": chains,
         "notice": NOTICE,
         "notice_version": NOTICE_VERSION,
         "accepted_at": acc.filter(|(n, _)| *n == NOTICE_VERSION).map(|(_, at)| at),
         "always": "Extension blocks are read and checked on every Litecoin chain whatever this says: they are part of the chain.",
-        "covers": ["MWEB pool figures here", "MWEB addresses, balances, peg-ins and peg-outs in the wallet (not built yet)"],
+        "covers": ["MWEB pool figures here", "MWEB addresses, balances and coins in the wallet", "MWEB sends, peg-ins (LTC into MWEB) and peg-outs (MWEB back to LTC) from the wallet"],
         "pools": pools,
     })
 }
@@ -190,4 +235,24 @@ pub fn roots_stage(node: &Node, p: &arcade_chain::params::ChainParams, peer: u64
         row["problem"] = json!(format!("block {h}: {why}"));
     }
     Some(row)
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    #[test]
+    fn saved_setting_per_chain() {
+        let set = |v: Value| saved_chains(&v).into_iter().collect::<Vec<_>>();
+        let acc = json!({"notice": NOTICE_VERSION, "at": 1});
+        // Off by default; on only with the current notice accepted.
+        assert!(set(Value::Null).is_empty());
+        assert!(set(json!({"chains": ["ltc"]})).is_empty());
+        assert!(set(json!({"chains": ["ltc"], "accepted": {"notice": 0, "at": 1}})).is_empty());
+        assert_eq!(set(json!({"chains": ["ltc"], "accepted": acc})), vec!["ltc"]);
+        // The one switch from before: every MWEB chain. Unknown and non-MWEB keys are dropped.
+        let all = set(json!({"on": true, "accepted": acc}));
+        assert!(all.contains(&"ltc".to_string()) && all.contains(&"ltctest".to_string()) && !all.contains(&"doge".to_string()));
+        assert_eq!(set(json!({"chains": ["ltctest", "doge", "nochain"], "accepted": acc})), vec!["ltctest"]);
+    }
 }

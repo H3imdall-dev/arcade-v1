@@ -431,6 +431,11 @@ button.linkish { border: 0; background: none; padding: 0; font-size: 11px; color
 .wl-recv { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; }
 .wl-recv code { font: 15px var(--mono); word-break: break-all; }
 .wl-recv .lbl { font-size: 12px; color: var(--muted); }
+.mw-form { display: flex; flex-direction: column; gap: 6px; margin: 16px 0; padding-top: 10px; border-top: 1px solid var(--line, rgba(127,127,127,.25)); }
+.mw-form h3 { margin: 0; font-size: 14px; }
+.mw-form input { width: 100%; box-sizing: border-box; }
+.mw-confirm { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-radius: 8px; background: var(--panel2, rgba(127,127,127,.08)); }
+.mw-confirm .s { font-size: 12px; color: var(--muted); }
 .wl-recv .wl-qr { width: 200px; height: 200px; max-width: 100%; align-self: flex-start; background: #fff; border: 1px solid var(--line); border-radius: 8px; image-rendering: pixelated; }
 .wl-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 6px 0 12px; }
 .wl-tabs button { border: none; background: none; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 14px; color: var(--muted); }

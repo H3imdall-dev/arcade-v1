@@ -478,7 +478,10 @@ pub(crate) fn coins(node: &Node, p: &'static ChainParams, pk: &PublicKey) -> Vec
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|(op, _, _)| pool_spender(node, p, op).is_none())
-                .filter(|(op, _, _)| !node.chain.coin(p, op).ok().flatten().is_some_and(|c| c.coinbase && c.height + p.coinbase_maturity > tip_height(node, p)))
+                .filter(|(op, _, _)| {
+                    let tip = tip_height(node, p);
+                    !node.chain.coin(p, op).ok().flatten().is_some_and(|c| c.coinbase && c.height + p.coinbase_maturity > tip || crate::coinsend::young_pegout(node, p, op, c.height, tip))
+                })
                 .map(|(op, value, _)| Utxo { outpoint: op, value, script: script.clone() })
                 .collect()
         };

@@ -1,8 +1,8 @@
 //! Coin control: picking which coins a send spends, and freezing coins so no automatic send
-//! spends them (Options → Wallet → Coin control; the Wallet's Send panel).
+//! spends them (Options → Chains → Coin control, per chain; the Wallet's Send panel).
 //!
-//! - wallet.coin_prefs: the setting (off by default) and whether its how-to tip still shows,
-//!   kept per account (the 12 words in use), so the desktop app and the browser /ui/ agree.
+//! - wallet.coin_prefs: the setting per chain (off by default) and whether its how-to tip still
+//!   shows, kept per account (the 12 words in use), so the desktop app and the browser /ui/ agree.
 //! - wallet.coins: a chain's coins of this wallet, the ones a send from it could spend, each with
 //!   what is known of it: amount, address, confirmations, age, and whether it holds (or may hold)
 //!   an inscription (crate::ordsafe) or is frozen.
@@ -33,19 +33,37 @@ fn read_json(node: &Node, key: &[u8]) -> Option<Value> {
     node.app.store.read(|r| r.get(arcade_app::META, key)).ok().flatten().and_then(|v| serde_json::from_slice(&v).ok())
 }
 
-/// The account's coin control setting: {coin_control (off until turned on), tip (the how-to
-/// shows until turned off)}.
+/// The account's coin control setting: {coin_control (every chain's, off until turned on), chains
+/// (the chains set apart from that: key → on), tip (the how-to shows until turned off)}.
 pub fn prefs(node: &Node) -> Value {
     let v = read_json(node, &prefs_key(node)).unwrap_or(Value::Null);
-    json!({"coin_control": v["coin_control"] == true, "tip": v["tip"] != false})
+    let chains: serde_json::Map<String, Value> = v["chains"].as_object().into_iter().flatten().filter(|(_, b)| b.is_boolean()).map(|(k, b)| (k.clone(), b.clone())).collect();
+    json!({"coin_control": v["coin_control"] == true, "chains": chains, "tip": v["tip"] != false})
 }
 
-/// wallet.coin_prefs: the setting; with `coin_control` or `tip`, change it first.
-pub fn set_prefs(node: &Node, coin_control: Option<bool>, tip: Option<bool>) -> R {
+/// Whether coin control is on for a chain in a setting from `prefs`.
+pub fn on_for(prefs: &Value, chain: &str) -> bool {
+    prefs["chains"][chain].as_bool().unwrap_or(prefs["coin_control"] == true)
+}
+
+/// wallet.coin_prefs: the setting; with `coin_control` or `tip`, change it first. With `chain`,
+/// `coin_control` is that chain's alone; without, it is every chain's (and the chains set apart
+/// follow it again).
+pub fn set_prefs(node: &Node, chain: Option<&str>, coin_control: Option<bool>, tip: Option<bool>) -> R {
+    if let Some(k) = chain {
+        if arcade_chain::params::by_key(k).is_none() {
+            return Err(format!("{k}: no such chain"));
+        }
+    }
     if coin_control.is_some() || tip.is_some() {
         let mut v = prefs(node);
-        if let Some(c) = coin_control {
-            v["coin_control"] = json!(c);
+        match (coin_control, chain) {
+            (Some(c), Some(k)) => v["chains"][k] = json!(c),
+            (Some(c), None) => {
+                v["coin_control"] = json!(c);
+                v["chains"] = json!({});
+            }
+            _ => {}
         }
         if let Some(t) = tip {
             v["tip"] = json!(t);
@@ -169,12 +187,12 @@ pub fn coins(node: &Node, key: Option<&str>, from: Option<&str>, kind: Option<&s
         let mut coins_of = |sc: &[u8]| -> Result<Vec<Utxo>, String> {
             let mut out = Vec::new();
             for (op, value, h) in node.chain.coins_for_script(p, sc).map_err(|e| e.to_string())? {
-                let waiting = if arc { crate::arcsvc::spender(&op).is_some() || !crate::arcsvc::unspent(&op) } else { node.chain.mempool_spender(p.chain_no, &op).map_err(|e| e.to_string())?.is_some() };
+                let waiting = if arc { crate::arcsvc::spender(&op).is_some() || !crate::arcsvc::unspent(&op) } else { node.chain.mempool_spender(p.chain_no, &op).map_err(|e| e.to_string())?.is_some() || crate::mwebsend::holds(p.key, &op) };
                 if waiting {
                     continue;
                 }
                 if let Some(c) = node.chain.coin(p, &op).map_err(|e| e.to_string())? {
-                    if c.coinbase && c.height + p.coinbase_maturity > tip {
+                    if c.coinbase && c.height + p.coinbase_maturity > tip || crate::coinsend::young_pegout(node, p, &op, c.height, tip) {
                         continue;
                     }
                 }
@@ -284,10 +302,16 @@ mod tests {
         let call = |v: Value| crate::api::dispatch(node, &v);
         node.app.create_wallet(Some("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about")).unwrap();
         // The setting: off, tip on, until changed; kept.
-        assert_eq!(call(json!({"cmd": "wallet.coin_prefs"})).unwrap(), json!({"coin_control": false, "tip": true}));
-        assert_eq!(call(json!({"cmd": "wallet.coin_prefs", "coin_control": true})).unwrap(), json!({"coin_control": true, "tip": true}));
-        assert_eq!(call(json!({"cmd": "wallet.coin_prefs", "tip": false})).unwrap(), json!({"coin_control": true, "tip": false}));
-        assert_eq!(prefs(node), json!({"coin_control": true, "tip": false}));
+        assert_eq!(call(json!({"cmd": "wallet.coin_prefs"})).unwrap(), json!({"coin_control": false, "chains": {}, "tip": true}));
+        assert_eq!(call(json!({"cmd": "wallet.coin_prefs", "coin_control": true})).unwrap(), json!({"coin_control": true, "chains": {}, "tip": true}));
+        assert_eq!(call(json!({"cmd": "wallet.coin_prefs", "tip": false})).unwrap(), json!({"coin_control": true, "chains": {}, "tip": false}));
+        assert_eq!(prefs(node), json!({"coin_control": true, "chains": {}, "tip": false}));
+        // Per chain: one chain off while the rest stay on; setting every chain's clears it.
+        let one = call(json!({"cmd": "wallet.coin_prefs", "chain": "ltc", "coin_control": false})).unwrap();
+        assert!(!on_for(&one, "ltc") && on_for(&one, "doge") && on_for(&one, p.key));
+        assert!(call(json!({"cmd": "wallet.coin_prefs", "chain": "nochain", "coin_control": true})).is_err());
+        let all = call(json!({"cmd": "wallet.coin_prefs", "coin_control": true})).unwrap();
+        assert!(on_for(&all, "ltc") && all["chains"] == json!({}));
         // Four coins to the Legacy address: 3, 2 and 1 coins, and 0.001 carrying an inscription.
         let k0 = node.app.tag_key(p, 0).unwrap().0;
         let (me, sc) = crate::coinsend::own_addresses(node, p, &k0)[0].1[0].clone();
