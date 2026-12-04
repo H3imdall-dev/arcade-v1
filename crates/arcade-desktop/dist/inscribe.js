@@ -3,6 +3,8 @@
 //   Inscribe          files (dropped or picked), the chain, where they go, the full cost, then a yes;
 //   Jobs              inscriptions still going out or not all in blocks yet, with Stop;
 //   My inscriptions   everything inscribed from here, with a picture once a block holds it.
+// All three follow the coin picked at the top of the window (as the Wallet and Explorer do): the chain inscribed on, and
+// the jobs and inscriptions shown, are that coin's. The Chain menu here picks the window's coin.
 // Several files go one after another: the next starts once a block holds the one before's first transaction (its
 // commit), so no row of waiting transactions grows past what the network takes (25). Each file, once started,
 // finishes on its own in the arcade (after a restart too); the ones not started yet wait for this window.
@@ -75,10 +77,25 @@ const INSC = (() => {
     } catch { return []; }
   }
 
+  // The coin picked at the top of the window (window.arcadeChain, explorer.js), and picking another from here.
+  const picked = () => { try { return (window.arcadeChain && window.arcadeChain()) || null; } catch { return null; } };
+  const pickedName = () => CHAINS[st.chain] || picked()?.name || st.chain || "this coin";
+  const switchTo = (k) => { if (window.arcadeExplorer && window.arcadeExplorer.pickKey) window.arcadeExplorer.pickKey(k); };
+
   async function drawInscribe() {
     const box = $("insc-v-inscribe");
     const have = await chainsHere();
-    if (!st.chain || !have.includes(st.chain)) st.chain = have.includes("doge") ? "doge" : (have[0] || "");
+    if (!have.length) {
+      box.replaceChildren(h("p", { class: "note warn" }, "No chain that takes ord inscriptions from here is installed or borrowed. Add Dogecoin, Pepecoin, DigiByte, Flopcoin, Wojakcoin, Shibacoin or Litecoin under Chains & Coins."));
+      return;
+    }
+    // The picked coin takes no inscriptions from here (Bitcoin, ARCADE, a chain not installed or borrowed): say so, and offer the ones that do.
+    if (!have.includes(st.chain)) {
+      box.replaceChildren(h("div", { class: "card insc-pad" },
+        h("p", {}, `${pickedName()} takes no inscriptions from here. Pick a coin that does:`),
+        h("div", { class: "row" }, ...have.map((k) => h("button", { onclick: () => switchTo(k) }, CHAINS[k])))));
+      return;
+    }
     const fileIn = h("input", { type: "file", multiple: true, hidden: true, onchange: (e) => add(e.target.files) });
     const drop = h("div", { class: "insc-drop", tabindex: "0", role: "button",
       onclick: () => fileIn.click(),
@@ -88,12 +105,11 @@ const INSC = (() => {
       ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); add(e.dataTransfer.files); } },
       h("strong", {}, "Drop files here"), " or click to choose them", h("br"),
       h("span", { class: "insc-hint" }, `Each file becomes one inscription, up to ${MAX.toLocaleString()} bytes. Named 1, 2, 3 …, they go in number order.`));
-    const sel = h("select", { id: "insc-chain", onchange: (e) => { st.chain = e.target.value; price(); } },
+    const sel = h("select", { id: "insc-chain", onchange: (e) => switchTo(e.target.value) },
       ...have.map((k) => h("option", { value: k, selected: k === st.chain }, CHAINS[k])));
     const toOn = h("input", { type: "checkbox", id: "insc-to-on", onchange: (e) => { $("insc-to").hidden = !e.target.checked; price(); } });
     const to = h("input", { type: "text", id: "insc-to", hidden: true, placeholder: "An address on the same chain", onchange: price });
     box.replaceChildren(
-      have.length ? "" : h("p", { class: "note warn" }, "No chain that takes ord inscriptions from here is installed or borrowed. Add Dogecoin, Pepecoin, DigiByte, Flopcoin, Wojakcoin, Shibacoin or Litecoin under Chains & Coins."),
       h("div", { class: "card insc-pad" }, drop, fileIn, h("div", { id: "insc-files", class: "insc-files" })),
       h("div", { class: "card insc-pad" },
         h("div", { class: "insc-two" },
@@ -208,11 +224,12 @@ const INSC = (() => {
 
   async function drawJobs() {
     const box = $("insc-v-jobs");
-    const all = (await api("ord.inscribe_list", { limit: 200 })).inscriptions || [];
+    const all = await mine();
     const open = all.filter((j) => j.state === "waiting" || j.state === "sent");
+    const queued = st.queue.filter((f) => f.chain === st.chain);
     box.replaceChildren(
-      st.queue.length ? h("p", { class: "note" }, `${st.queue.length} file${st.queue.length === 1 ? "" : "s"} waiting to start: ${st.queue.map((f) => f.name).join(", ")}`) : "",
-      open.length ? "" : h("p", { class: "insc-hint" }, "Nothing is going out now."),
+      queued.length ? h("p", { class: "note" }, `${queued.length} file${queued.length === 1 ? "" : "s"} waiting to start: ${queued.map((f) => f.name).join(", ")}`) : "",
+      open.length ? "" : h("p", { class: "insc-hint" }, `Nothing is going out on ${pickedName()} now.`),
       ...open.map((j) => {
         const sent = Number(j.sent || 0), total = Number(j.total || 1), mined = Number(j.in_blocks || 0);
         const stop = h("button", { onclick: async () => {
@@ -231,8 +248,8 @@ const INSC = (() => {
 
   async function drawMine() {
     const box = $("insc-v-mine");
-    const all = (await api("ord.inscribe_list", { limit: 200 })).inscriptions || [];
-    if (!all.length) { box.replaceChildren(h("p", { class: "insc-hint" }, "Nothing inscribed from here yet.")); return; }
+    const all = await mine();
+    if (!all.length) { box.replaceChildren(h("p", { class: "insc-hint" }, `Nothing inscribed on ${pickedName()} from here yet. Pick another coin at the top to see its inscriptions.`)); return; }
     const badge = { confirmed: "inscribed", sent: "sent", waiting: "going out", stopped: "stopped" };
     // A picture this arcade's own ord index doesn't hold yet (still being built, or not kept) came from an arcade keeping it.
     const note = st.mesh ? h("p", { class: "insc-hint" }, "Some pictures here come from other arcades on the mesh: this arcade's own inscription index doesn't hold them yet (still being built, or not kept here).") : "";
@@ -248,6 +265,12 @@ const INSC = (() => {
           h("button", { class: "insc-copy", onclick: (e) => { e.stopPropagation(); navigator.clipboard && navigator.clipboard.writeText(j.id); } }, "Copy"),
           revealed(j) ? viewOn(j) : ""));
     })));
+  }
+
+  // The inscriptions made here on the picked coin, newest first.
+  async function mine() {
+    const all = (await api("ord.inscribe_list", { limit: 500 })).inscriptions || [];
+    return all.filter((j) => j.chain === st.chain);
   }
 
   // The first reveal is out (the commit and it: two sent), so the inscription has its id on the chain.
@@ -272,12 +295,19 @@ const INSC = (() => {
   }
 
   async function refresh() {
+    st.chain = picked()?.key || "";
+    if (!built) st.drawn = st.chain;
     build();
+    // Another coin since the Inscribe view was drawn (build draws it once): drawn again for it.
+    if (st.drawn !== st.chain) { st.drawn = st.chain; drawInscribe(); }
     try {
       if (st.view === "jobs") await drawJobs();
       if (st.view === "mine") await drawMine();
     } catch (e) { say("insc-msg", e.message, true); }
   }
+
+  // Another coin picked (the top of the window, ArcadeCore's Balances, the Chain menu here): the tab redraws for it.
+  window.addEventListener("arcade:chain", () => { if (document.querySelector(".tab.on")?.id === "inscribe") refresh(); });
 
   return { refresh };
 })();
