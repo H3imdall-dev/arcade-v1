@@ -25,7 +25,7 @@ const APP_WINDOW_COMMANDS: &[&str] = &[
     "chains.list", "explorer.inscription", "explorer.ledger_inscription",
     "contacts.delete", "contacts.list", "contacts.save", "msg.who",
     // arcade.feed (the Feed app): reads, and posts, acts, follows and mutes behind the app's Feed switch (appwindow.js).
-    "feed", "feed.act", "feed.channels", "feed.file", "feed.post", "feed.settings", "follow", "follows", "ledger.write_chains",
+    "feed", "feed.act", "feed.channels", "feed.file", "feed.post", "feed.settings", "feed.tip_to", "follow", "follows", "ledger.write_chains",
     "mute.add", "mute.remove", "start.status",
     // arcade.social (A:// reacts, replies and tips on any transaction): reads, and writes behind the app's Feed switch.
     "a.follow", "a.react", "a.reactions", "a.replies", "a.reply", "a.tip", "a.unfollow",

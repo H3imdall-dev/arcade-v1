@@ -546,9 +546,15 @@ fn resolve_to(node: &Node, to: &str) -> Result<String, String> {
     }
 }
 
+/// A page's amount as units: digits with at most one dot, nothing else. A comma is refused, never dropped ("0,001" was
+/// once read as 1 whole coin, and "1,5" as 15: a reader who writes decimals with a comma would have sent a thousand
+/// times what the page showed).
 fn amount_units(s: &str, divisible: bool) -> Result<u64, String> {
-    let s = s.trim().replace(',', "");
-    let (w, f) = s.split_once('.').unwrap_or((&s, ""));
+    let s = s.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') || s.bytes().filter(|b| *b == b'.').count() > 1 {
+        return Err("amount is digits with a dot for decimals (1.5), without commas or spaces".into());
+    }
+    let (w, f) = s.split_once('.').unwrap_or((s, ""));
     if w.is_empty() && f.is_empty() || !w.bytes().all(|b| b.is_ascii_digit()) || !f.bytes().all(|b| b.is_ascii_digit()) {
         return Err("amount is a decimal string".into());
     }
@@ -565,6 +571,14 @@ fn amount_units(s: &str, divisible: bool) -> Result<u64, String> {
     }
     let units = if divisible { w.checked_mul(100_000_000).and_then(|x| x.checked_add(frac.parse::<u64>().unwrap_or(0))) } else { Some(w) };
     units.filter(|u| *u > 0).ok_or_else(|| "the amount must be more than nothing".into())
+}
+
+/// The words for coins on an approval card and in the event log: the amount that will be sent (from its units, not the
+/// page's text) in the chain's own unit (PEP, PEPtest, ARCADE, ARCADEtest: crate::explorer::unit), so test coins and
+/// real ones are never called the same.
+fn coins_words(units: u64, p: &arcade_chain::params::ChainParams) -> String {
+    let unit = crate::explorer::unit(p);
+    format!("{} {}", arcade_ledger::amount::trimmed8(units), if unit.is_empty() { p.name } else { unit })
 }
 
 /// POST /r/send (and arcade.owner.send): file a request. Returns (status, answer).
@@ -607,14 +621,15 @@ pub fn file(node: &Node, page: &str, body: &Value) -> (u16, Value) {
     };
     let (units, what) = match kind {
         "coins" => match amount_units(body["amount"].as_str().unwrap_or(""), true) {
-            Ok(u) => (u, format!("{} {}", body["amount"].as_str().unwrap_or(""), if on_arc { "ARCADE" } else { "PEPtest" })),
+            Ok(u) => (u, coins_words(u, pc)),
             Err(e) => return refuse(e),
         },
         "token" => {
             let pid = body["propertyid"].as_u64().or_else(|| body["propertyid"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0) as u32;
             let Some(p) = prop(node, pid) else { return refuse("no such token".into()) };
             match amount_units(body["amount"].as_str().unwrap_or(""), divisible(&p)) {
-                Ok(u) => (u, format!("{} {}", body["amount"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or("tokens"))),
+                // From the units that will be sent, never the page's own text.
+                Ok(u) => (u, format!("{} {}", arcade_ledger::amount::token_plain(divisible(&p), u), p["name"].as_str().unwrap_or("tokens"))),
                 Err(e) => return refuse(e),
             }
         }
@@ -1559,5 +1574,65 @@ mod tests {
         }
         assert_eq!(file(&t.node, &a, &body).0, 400, "a sixth from the same page");
         assert_eq!(file(&t.node, &b, &body).0, 202, "another page still may ask");
+    }
+}
+
+#[cfg(test)]
+mod card_words_tests {
+    use super::*;
+    use crate::sitesvc::tests::{addr, setup, setup_with};
+
+    fn coins(t: &crate::sitesvc::tests::T, amount: &str) -> (u16, Value) {
+        file(&t.node, &"a".repeat(64), &json!({"kind": "coins", "to": addr(t, 2), "amount": amount}))
+    }
+
+    /// The card's headline and the event log name the home chain's own unit: real Pepecoin is never called PEPtest.
+    #[test]
+    fn the_card_names_the_chains_own_coin() {
+        let main = setup_with(|p| {
+            p.key = "pep";
+            p.net = "main";
+            p.name = "Pepecoin";
+        });
+        let (code, r) = coins(&main, "500");
+        assert_eq!((code, r["what"].as_str()), (202, Some("500 PEP")), "{r}");
+        let test = setup();
+        let (code, r) = coins(&test, "500");
+        assert_eq!((code, r["what"].as_str()), (202, Some("500 PEPtest")), "{r}");
+        // A page on the ARCADE chain: that chain's unit, test coins said as test coins.
+        let arc = |key: &'static str| {
+            let mut p = arcade_chain::params::PEPECOIN_TEST.clone();
+            p.key = key;
+            coins_words(500 * 100_000_000, &p)
+        };
+        assert_eq!(arc("arctest"), "500 ARCADEtest");
+        assert_eq!(arc("arc"), "500 ARCADE");
+        assert_eq!(arc("doge"), "500 DOGE");
+    }
+
+    /// A comma is refused, not dropped: "0,001" was read as 1 whole coin while the card showed "0,001".
+    #[test]
+    fn a_comma_in_an_amount_is_refused() {
+        let t = setup();
+        for bad in ["0,001", "1,5", "0,00000001", "1,000", "1 000", "1.2.3", "+1", "1e3", ""] {
+            let (code, r) = coins(&t, bad);
+            assert_eq!(code, 400, "{bad:?} must be refused, got {r}");
+            assert!(r["error"].as_str().unwrap_or("").contains("amount"), "{bad:?}: {r}");
+            assert!(amount_units(bad, true).is_err() && amount_units(bad, false).is_err(), "{bad:?}");
+        }
+        assert_eq!(amount_units("0.001", true), Ok(100_000));
+        assert_eq!(amount_units(" 1.5 ", true), Ok(150_000_000));
+        assert_eq!(amount_units(".5", true), Ok(50_000_000));
+        assert_eq!(amount_units("7", false), Ok(7));
+    }
+
+    /// The headline is printed from the units that will be sent, not from the page's own text.
+    #[test]
+    fn the_card_prints_the_amount_that_is_sent() {
+        let t = setup();
+        let (code, r) = coins(&t, "1.50");
+        assert_eq!((code, r["units"].as_u64(), r["what"].as_str()), (202, Some(150_000_000), Some("1.5 PEPtest")), "{r}");
+        let (_, r) = coins(&t, "0000.00000001");
+        assert_eq!((r["units"].as_u64(), r["what"].as_str()), (Some(1), Some("0.00000001 PEPtest")), "{r}");
     }
 }

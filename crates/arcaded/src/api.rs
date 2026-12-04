@@ -275,7 +275,7 @@ pub fn dispatch(node: &Node, req: &Value) -> Result<Value, String> {
         return crate::arcledger::with_sign_as(Some(tag.to_string()), || dispatch_inner(node, req));
     }
     // `"chain": key` on a post, act, follow or message: written there (crate::msgsvc::write_chains; option C).
-    if let Some(chain) = req["chain"].as_str().filter(|_| matches!(cmd, "feed.post" | "feed.act" | "follow" | "msg.send")) {
+    if let Some(chain) = req["chain"].as_str().filter(|_| matches!(cmd, "feed.post" | "feed.act" | "feed.tip_to" | "follow" | "msg.send")) {
         return crate::msgsvc::with_write_on(node, Some(chain), || dispatch_inner(node, req));
     }
     let out = dispatch_inner(node, req);
@@ -847,6 +847,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             crate::feedsvc::post(node, &s("text").unwrap_or_default(), &s("channel").unwrap_or_default(), file)
         }
         "feed.act" => crate::feedsvc::act(node, &s("kind").ok_or("kind required")?, &s("target").ok_or("target required (txid)")?, &s("text").unwrap_or_default(), req["amount"].as_u64().unwrap_or(0)),
+        "feed.tip_to" => crate::feedsvc::tip_to(node, &s("target").ok_or("target required (txid)")?),
         "feed.file" => crate::feedsvc::file(node, &s("txid").ok_or("txid required")?),
         "follows" => crate::follows::follows(node, &s("who").ok_or("give an @tag or an address")?),
         "follow" => crate::follows::follow(node, &s("who").ok_or("give an @tag or an address")?, req["on"] != false),

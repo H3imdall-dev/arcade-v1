@@ -322,7 +322,20 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 | `feed.settings` | `/api/v1/feed/settings` | read | set? | Feed settings (hide muted, contacts only); set = {hide_muted, contacts_only} needs post. |
 | `feed.post` | `/api/v1/feed/post` | post | text?, channel?, file?, client_ref? | Post publicly (needs a @tag). |
 | `feed.act` | `/api/v1/feed/act` | post | kind, target, text?, amount?, client_ref? | Like, unlike, dislike, undislike, reply, share, edit, delete; tip (needs tip; amount in satoshis). |
+| `feed.tip_to` | `/api/v1/feed/tip_to` | read | target, chain? | What a tip on a post or reply would pay with and whom, as feed.act would send it now: {to, tag, chain, name, unit, test}. The window shows it on the tip's card before it asks. |
 | `feed.file` | `/api/v1/feed/file` | public | txid | A post's file (base64). |
+
+**What an approval card says.** A card that moves coins names the coin by the chain's own unit and the person paid,
+from the arcade's own lookups, never from the page's words:
+
+- A page's send (`/r/send`, `arcade.send`): the headline (`what` on the request, also in the wallet's event log) is
+  the amount that will be sent, printed from its units, with the unit of the chain it is sent on (`500 PEP`,
+  `500 PEPtest`, `1.5 ARCADEtest`). `amount` is digits with at most one dot (`1.5`); a comma, a space or a sign is
+  refused (a comma used to be dropped, so `0,001` was sent as 1 whole coin).
+- A Feed tip an app asks for (`arcade.feed` act `tip`): the window first asks `feed.tip_to` with the app's `target`
+  and `chain`, and the card reads "Send a tip of 5 DOGE (Dogecoin) to @name (address)?", with a real-coins warning
+  when the chain is not a test chain. If the arcade can't name the coin or the author (no such post yet, a chain it
+  can't write to), there is no card and nothing is sent.
 
 ### Ord
 

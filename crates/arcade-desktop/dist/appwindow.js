@@ -509,8 +509,17 @@
           if (!/^[0-9a-f]{64}$/.test(String(m.target || ""))) throw new Error("target: a post's txid");
           const amount = Math.max(0, Math.floor(Number(m.amount) || 0));
           if (m.kind === "tip") {
+            if (amount <= 0) throw new Error("amount: the tip in satoshis");
+            // Which coin pays and who is paid, from the arcade itself (the app chose the post and the chain): the same
+            // lookups feed.act will use. If either can't be said, there is no card and no tip.
+            const w = await api("feed.tip_to", { target: m.target, chain: chain(m.chain) });
+            if (!w || !w.unit || !w.name || !w.to) throw new Error("this tip can't be shown (its coin or the post's author isn't known here), so it isn't sent");
+            const coins = (amount / 1e8).toFixed(8).replace(/0+$/, "").replace(/\.$/, "");
+            const who = w.tag ? `@${w.tag} (${w.to})` : w.to;
+            const lines = [`Send a tip of ${coins} ${w.unit} (${w.name}) to ${who}?`];
+            if (!w.test) { const real = document.createElement("span"); real.className = "caution"; real.textContent = "⚠ These are real coins, not test coins."; lines.push(real); }
             // A tip moves coins: shown on its own card first, outside the app's reach.
-            const yes = await oneCard(() => card(`Tip from ${appName}?`, [`Send a tip of ${(amount / 1e8).toFixed(8).replace(/0+$/, "").replace(/\.$/, "")} to the post's author?`], "Send tip"));
+            const yes = await oneCard(() => card(`Tip from ${appName}?`, lines, "Send tip"));
             if (!yes) throw new Error("declined");
           }
           return { result: await api("feed.act", { kind: m.kind, target: m.target, text: String(m.text || "").slice(0, 4000), amount, chain: chain(m.chain) }) };
