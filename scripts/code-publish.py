@@ -22,7 +22,8 @@ publishes the code with no programs at all.
 
 It writes into --out: arcade-v1.bundle (the repo's history up to the commit: `git clone arcade-v1.bundle`),
 vendor.tar.zst (every dependency, so `cargo build --offline` works: see BUILD.txt), program-<platform> files, and
-release.json ({record, sig, files}), which `code.add` on an arcade takes as it is.
+release.json ({record, sig, pq_sig with --pq-key, files}), which `code.add` on an arcade takes as it is. With --pq-key the release
+is signed twice: ed25519 (sig) and post-quantum ML-DSA-65 (pq_sig, docs/PQHARDEN.md); make that key with --new-pq-key.
 
 Everything published is public forever, so the whole history up to the commit is scanned for things that must never be
 published (private keys, wallet phrases, home paths, private addresses) first; any hit stops it unless --allow-leaks.
@@ -122,9 +123,15 @@ def leak_scan(repo, ref):
                     hits.append((commit, what, line[1:120]))
     return hits
 
+# The ML-DSA context string of a release's post-quantum signature (arccode::PQ_CONTEXT).
+PQ_CONTEXT = b"ARCADE code release ML-DSA-65"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--new-key")
+    ap.add_argument("--new-pq-key", help="make a post-quantum (ML-DSA-65) release key: its seed into this file, its public key printed")
+    ap.add_argument("--pq-key", help="the post-quantum (ML-DSA-65) release key: the release is signed with it too (pq_sig)")
     ap.add_argument("--repo"); ap.add_argument("--ref", default="main"); ap.add_argument("--version")
     ap.add_argument("--name", default="@arcade/arcade-v1"); ap.add_argument("--key"); ap.add_argument("--out")
     ap.add_argument("--program", action="append", default=[]); ap.add_argument("--allow-leaks", action="store_true")
@@ -139,6 +146,12 @@ def main():
         fd = os.open(a.new_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.write(fd, seed.hex().encode()); os.close(fd)
         print(k.public_key().public_bytes(ser.Encoding.Raw, ser.PublicFormat.Raw).hex()); return
+    if a.new_pq_key:
+        from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+        k = MLDSA65PrivateKey.generate()
+        fd = os.open(a.new_pq_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, k.private_bytes_raw().hex().encode()); os.close(fd)
+        print(k.public_key().public_bytes_raw().hex()); return
     for need in ("repo", "version", "key", "out"):
         if not getattr(a, need): sys.exit(f"--{need} is needed")
     commit = sh("git", "-C", a.repo, "rev-parse", f"{a.ref}^{{commit}}")
@@ -187,6 +200,12 @@ def main():
     seed = bytes.fromhex(open(a.key).read().strip())
     sig = Ed25519PrivateKey.from_private_bytes(seed).sign(b"ARCADE code release\0" + rid.encode()).hex()
     out = {"record": record, "sig": sig, "files": {n: os.path.abspath(p) for n, p in files.items()}}
+    if a.pq_key:
+        # The post-quantum signature beside the ed25519 one (docs/PQHARDEN.md 1): ML-DSA-65 (FIPS 204) over the same
+        # message, with its own context string; arccode::Release::verify checks both.
+        from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+        pq = MLDSA65PrivateKey.from_seed_bytes(bytes.fromhex(open(a.pq_key).read().strip()))
+        out["pq_sig"] = pq.sign(b"ARCADE code release\0" + rid.encode(), context=PQ_CONTEXT).hex()
     json.dump(out, open(os.path.join(a.out, "release.json"), "w"))
     print(json.dumps({"id": rid, "commit": commit, "files": {n: os.path.getsize(p) for n, p in files.items()}}))
 

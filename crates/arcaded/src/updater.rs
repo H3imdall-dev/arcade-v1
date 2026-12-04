@@ -111,11 +111,11 @@ impl std::fmt::Display for Reject {
 
 /// The signature, the archive hash and the rollback check, before the archive is unpacked.
 /// `running` is this build's version; None refuses (a build with no version cannot show it is not a downgrade).
-fn vet_record(record: &str, sig: &str, keys: &[ed25519_dalek::VerifyingKey], program_file: &str, archive_sha256: &str, running: Option<(u64, u64, u64)>, windows: bool) -> Result<crate::arccode::Release, Reject> {
-    let release = match crate::arccode::Release::verify(record, sig, keys) {
+fn vet_record(record: &str, sig: &str, pq_sig: &str, keys: &[ed25519_dalek::VerifyingKey], program_file: &str, archive_sha256: &str, running: Option<(u64, u64, u64)>, windows: bool) -> Result<crate::arccode::Release, Reject> {
+    let release = match crate::arccode::Release::verify(record, sig, pq_sig, keys) {
         Ok(r) => r,
-        Err(crate::arccode::VerifyFail::Unsigned) => return Err(Reject::Unsigned),
-        Err(crate::arccode::VerifyFail::WrongKey) => return Err(Reject::WrongKey),
+        Err(crate::arccode::VerifyFail::Unsigned | crate::arccode::VerifyFail::PqMissing) => return Err(Reject::Unsigned),
+        Err(crate::arccode::VerifyFail::WrongKey | crate::arccode::VerifyFail::PqWrongKey) => return Err(Reject::WrongKey),
         // A signature we trust over bytes that are not a release is not something we install.
         Err(crate::arccode::VerifyFail::Record(_)) => return Err(Reject::HashMismatch),
     };
@@ -139,8 +139,8 @@ fn vet_binary(said: &str, tag: &str, windows: bool) -> Result<(), Reject> {
 
 /// Every check that must pass before the new programs replace the ones installed.
 /// There is no argument that skips the signature. A refusal means the caller writes nothing.
-fn release_may_stage(record: &str, sig: &str, keys: &[ed25519_dalek::VerifyingKey], program_file: &str, archive_sha256: &str, said: &str, running: Option<(u64, u64, u64)>, windows: bool) -> Result<(), Reject> {
-    let release = vet_record(record, sig, keys, program_file, archive_sha256, running, windows)?;
+fn release_may_stage(record: &str, sig: &str, pq_sig: &str, keys: &[ed25519_dalek::VerifyingKey], program_file: &str, archive_sha256: &str, said: &str, running: Option<(u64, u64, u64)>, windows: bool) -> Result<(), Reject> {
+    let release = vet_record(record, sig, pq_sig, keys, program_file, archive_sha256, running, windows)?;
     vet_binary(said, &release.version, windows)
 }
 
@@ -262,6 +262,7 @@ struct Candidate {
     archive: String,
     record: String,
     sig: String,
+    pq_sig: String,
 }
 
 /// The newest release of the arcade's own code whose archive for this machine is held here.
@@ -269,7 +270,7 @@ fn newest_release() -> Result<Option<Candidate>, String> {
     let file = program_file().ok_or("no release build for this system")?;
     // held_files is newest first. The signature was checked when the record was kept; install checks it again.
     let best = crate::arccode::held_files(crate::arccode::ARCADE_V1, &file).into_iter().find(|(r, _)| rel(&r.version).is_some());
-    Ok(best.map(|(r, path)| Candidate { tag: r.version, archive: path.to_string_lossy().into_owned(), record: r.record, sig: r.sig }))
+    Ok(best.map(|(r, path)| Candidate { tag: r.version, archive: path.to_string_lossy().into_owned(), record: r.record, sig: r.sig, pq_sig: r.pq_sig }))
 }
 
 /// Look for a release (status updated); Some(the release) when it is newer than this build.
@@ -325,7 +326,7 @@ fn install(node: &Node, c: &Candidate) -> Result<(), String> {
         let bytes = std::fs::read(&c.archive).map_err(|e| format!("the release archive: {e}"))?;
         let got = hex::encode(Sha256::digest(&bytes));
         // Signature, key, hash and rollback before the archive is unpacked or anything is put in place.
-        let release = match vet_record(&c.record, &c.sig, &crate::arccode::trusted_keys(), &program, &got, version().and_then(rel), cfg!(windows)) {
+        let release = match vet_record(&c.record, &c.sig, &c.pq_sig, &crate::arccode::trusted_keys(), &program, &got, version().and_then(rel), cfg!(windows)) {
             Ok(r) => r,
             Err(why) => return Err(format!("refused: {why}")),
         };
@@ -790,7 +791,7 @@ mod tests {
     }
 
     fn admit(record: &str, sig: &str, keys: &[ed25519_dalek::VerifyingKey], sha: &str, said: &str, running: Option<(u64, u64, u64)>, windows: bool) -> Result<(), Reject> {
-        release_may_stage(record, sig, keys, FILE, sha, said, running, windows)
+        release_may_stage(record, sig, "", keys, FILE, sha, said, running, windows)
     }
 
     #[test]
