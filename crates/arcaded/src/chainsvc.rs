@@ -303,6 +303,8 @@ pub(crate) fn listen_chain(node: &Node, p: &'static arcade_chain::params::ChainP
     })();
     let _ = peer.set_read_timeout(Duration::from_secs(20));
     let _ = node.chain.mempool_expire(p, arcade_app::now(), 14 * 24 * 3600);
+    // What the coin's peers announced is held to its own cap: the oldest go, never this arcade's own.
+    crate::mempoolshare::trim(node, p);
     // Once at start and then every hour, per chain: pooled transactions the network would refuse go.
     static LAST: std::sync::Mutex<Option<std::collections::HashMap<u16, std::time::Instant>>> = std::sync::Mutex::new(None);
     let due = {
@@ -315,8 +317,13 @@ pub(crate) fn listen_chain(node: &Node, p: &'static arcade_chain::params::ChainP
         due
     };
     if due {
-        for (txid, why) in crate::mempoolshare::recheck(node, p) {
+        // One event each for the first few (a big pool can hold many that wait on one that went), then the count.
+        let dropped = crate::mempoolshare::recheck(node, p);
+        for (txid, why) in dropped.iter().take(20) {
             let _ = node.app.event("wallet", &format!("dropped waiting transaction {txid}: {why}"));
+        }
+        if dropped.len() > 20 {
+            let _ = node.app.event("wallet", &format!("dropped {} more waiting {} transactions at the same re-check", dropped.len() - 20, p.name));
         }
     }
     res
