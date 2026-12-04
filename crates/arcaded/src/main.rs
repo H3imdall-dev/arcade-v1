@@ -138,6 +138,7 @@ mod rpc;
 mod sizes;
 mod screening;
 mod stamping;
+mod screenmarks;
 mod sysinfo;
 mod mwebsvc;
 mod mwebsend;
@@ -762,6 +763,7 @@ fn main() {
     sysinfo::load(&node);
     mwebsvc::load(&node);
     screening::load(&node);
+    screenmarks::load(&node);
     if node.home_mode == "shared" {
         // Shared home chain (test setups): keep our share of its blocks right.
         let n = node.clone();
@@ -856,6 +858,11 @@ fn main() {
         // This machine, told to the mesh when the operator shares it (off by default).
         let n = node.clone();
         std::thread::Builder::new().name("sysinfo".into()).spawn(move || sysinfo::run(n)).unwrap();
+    }
+    {
+        // Content the operator marked as sensitive, told to the mesh; other arcades' marks kept and saved.
+        let n = node.clone();
+        std::thread::Builder::new().name("screenmarks".into()).spawn(move || screenmarks::run(n)).unwrap();
     }
     {
         // Content screening: keeps a screener chosen (borrowed, the operator's own, or off) and checks pictures and

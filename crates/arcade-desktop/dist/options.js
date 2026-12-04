@@ -222,8 +222,36 @@ async function mwSetChain(c, box) {
   mwRefreshOn();
 }
 
+// Marked content (screening.marks / .mark / .marks_ignore): this arcade's marks, items shown anyway, ignored arcades.
+async function refreshMarks() {
+  let m;
+  try { m = await api("screening.marks"); } catch { $("o-marks").hidden = true; return; }
+  $("o-marks").hidden = false;
+  $("o-marks-heard").textContent = `Other arcades' marks cover ${m.heard.items} item${m.heard.items === 1 ? "" : "s"} here, from ${m.heard.arcades} arcade${m.heard.arcades === 1 ? "" : "s"}. ${m.rules}`;
+  const fp = (s) => h("span", { class: "mono", translate: "no", title: s }, `${s.slice(0, 12)}…`);
+  const forget = (sha, label) => h("button", { type: "button", class: "chip-btn", onclick: async () => {
+    try { await api("screening.mark", { sha, verdict: "" }); say("o-marks-msg", "Forgotten."); } catch (e) { say("o-marks-msg", e.message, true); }
+    refreshMarks();
+  } }, label);
+  $("o-marks-list").replaceChildren(...(m.marks.length
+    ? [h("li", {}, h("b", {}, `Marked by you (${m.marks.length}; ${m.today} of ${m.day_max} today)`), m.sent_at ? ` · told to the mesh ${agoText(m.sent_at)}` : m.waiting ? " · to be told" : "")]
+      .concat(m.marks.map((x) => h("li", {}, fp(x.sha), ` marked ${agoText(x.at)} `, forget(x.sha, "Unmark"))))
+    : [h("li", {}, "You haven't marked anything.")]));
+  $("o-marks-allow").replaceChildren(...(m.allow.length
+    ? [h("li", {}, h("b", {}, `Shown here anyway (${m.allow.length})`))].concat(m.allow.map((s) => h("li", {}, fp(s), " ", forget(s, "Forget"))))
+    : []));
+  $("o-marks-ignore").replaceChildren(...(m.ignore.length
+    ? [h("li", {}, h("b", {}, `Arcades whose marks don't count here (${m.ignore.length})`))].concat(m.ignore.map((a) => h("li", {}, a.tag ? `@${a.tag} ` : "", fp(a.arcade), " ",
+      h("button", { type: "button", class: "chip-btn", onclick: async () => {
+        try { await api("screening.marks_ignore", { arcade: a.arcade, on: false }); } catch (e) { say("o-marks-msg", e.message, true); }
+        refreshMarks();
+      } }, "Count again"))))
+    : []));
+}
+
 // Content screening (screening.status / .set / .test / .topup): off (the default), borrowing within a daily cap, or the operator's own model.
 async function refreshScreening() {
+  refreshMarks();
   let st;
   try { st = await api("screening.status"); } catch (e) { say("o-scr-msg", e.message, true); return; }
   if (document.activeElement !== $("o-scr-mode")) $("o-scr-mode").value = st.mode;

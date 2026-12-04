@@ -366,27 +366,56 @@ pub enum Gate {
 /// Whether content may be served as it is. `local`: asked from this computer. `reveal`: the viewer clicked through a
 /// sensitive cover (`?show=1`). May wait up to WAIT for a check it starts.
 pub fn gate(node: &Node, local: bool, reveal: bool, ctype: &str, bytes: &[u8]) -> Gate {
-    gate_with(local, reveal, ctype, bytes, &|sha| stored(node, sha))
+    let marks = Marks { any_own: crate::screenmarks::has_own(), own: &crate::screenmarks::own_word, others: &crate::screenmarks::others };
+    gate_with(local, reveal, ctype, bytes, &|sha| stored(node, sha), &marks)
 }
 
-fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn Fn(&str) -> Option<(String, String)>) -> Gate {
+/// Marks (crate::screenmarks) as the gate reads them: whether the operator marked or allowed anything, the operator's
+/// word on one item, and other arcades' marks of it.
+struct Marks<'a> {
+    any_own: bool,
+    own: &'a dyn Fn(&str) -> Option<bool>,
+    others: &'a dyn Fn(&str) -> crate::screenmarks::Others,
+}
+
+fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn Fn(&str) -> Option<(String, String)>, marks: &Marks) -> Gate {
     let (mode, show_here) = {
         let s = st().0.lock().unwrap();
         (s.cfg.mode, s.cfg.show_here)
     };
-    if mode == Mode::Off || bytes.is_empty() {
+    if mode == Mode::Off && !marks.any_own || bytes.is_empty() {
         return Gate::Show;
     }
     let Some(kind) = kind_of(ctype, bytes) else { return Gate::Show };
     let sha = hex::encode(Sha256::digest(bytes));
+    // The operator's own word comes first (with screening off too): marked sensitive, or shown anyway.
+    match (marks.own)(&sha) {
+        Some(true) if reveal => return Gate::Show,
+        Some(true) => return cover(kind, "sensitive"),
+        Some(false) => return Gate::Show,
+        None if mode == Mode::Off => return Gate::Show,
+        None => {}
+    }
     let decided = |v: &(String, String)| match v.0.as_str() {
         "ok" => Gate::Show,
         "sensitive" if reveal => Gate::Show,
         "sensitive" => cover(kind, "sensitive"),
         _ => Gate::Refuse,
     };
+    let others = (marks.others)(&sha);
     if let Some(v) = lookup(&sha) {
+        // A screener's "ok" is outweighed only by sealing arcades' marks (two or more); its other verdicts stand.
+        if v.0 == "ok" && others.strong {
+            return if reveal { Gate::Show } else { cover(kind, "marked") };
+        }
         return decided(&v);
+    }
+    if others.n > 0 {
+        // Marked elsewhere, not judged here yet: covered at once, and checked before the rest.
+        if working() && !(kind == Kind::Picture && bytes.len() > PICTURE_MAX) {
+            enqueue_first(Job { sha: sha.clone(), content: content_for(kind, ctype, bytes), size: bytes.len() });
+        }
+        return if reveal { Gate::Show } else { cover(kind, "marked") };
     }
     let unchecked = || if local && show_here { Gate::Show } else { cover(kind, "unchecked") };
     if kind == Kind::Picture && bytes.len() > PICTURE_MAX {
@@ -416,6 +445,7 @@ fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn 
 fn cover(kind: Kind, why: &'static str) -> Gate {
     let (title, line) = match why {
         "sensitive" => ("Sensitive content", "Hidden by this arcade's screening. Open it with ?show=1 to view."),
+        "marked" => ("Marked sensitive", "Other arcades marked this as sensitive. Open it with ?show=1 to view."),
         "checking" => ("Checking…", "This arcade checks pictures and text before showing them. Load it again in a moment."),
         _ => ("Not checked", "This arcade's screening isn't working right now, so this is hidden."),
     };
@@ -425,7 +455,12 @@ fn cover(kind: Kind, why: &'static str) -> Gate {
                 "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"320\" height=\"320\" viewBox=\"0 0 320 320\"><rect width=\"320\" height=\"320\" fill=\"#2b2f36\"/>\
                  <text x=\"160\" y=\"150\" fill=\"#e8e8e8\" font-family=\"sans-serif\" font-size=\"22\" text-anchor=\"middle\">{title}</text>\
                  <text x=\"160\" y=\"182\" fill=\"#a8adb5\" font-family=\"sans-serif\" font-size=\"12\" text-anchor=\"middle\">{}</text></svg>",
-                if why == "sensitive" { "screening hid it" } else if why == "checking" { "screening it now" } else { "screening is off-line" }
+                match why {
+                    "sensitive" => "screening hid it",
+                    "marked" => "other arcades marked it",
+                    "checking" => "screening it now",
+                    _ => "screening is off-line",
+                }
             );
             Gate::Cover { ctype: "image/svg+xml", body: svg.into_bytes(), why }
         }
@@ -434,6 +469,15 @@ fn cover(kind: Kind, why: &'static str) -> Gate {
 }
 
 fn enqueue(j: Job) {
+    queue_job(j, false)
+}
+
+/// Queued before the rest (content other arcades marked).
+fn enqueue_first(j: Job) {
+    queue_job(j, true)
+}
+
+fn queue_job(j: Job, first: bool) {
     let (m, cv) = st();
     let mut s = m.lock().unwrap();
     if s.queued.contains(&j.sha) || s.queue.len() >= QUEUE_MAX || s.queued_bytes + j.size > QUEUE_BYTES {
@@ -441,7 +485,11 @@ fn enqueue(j: Job) {
     }
     s.queued.insert(j.sha.clone());
     s.queued_bytes += j.size;
-    s.queue.push_back(j);
+    if first {
+        s.queue.push_front(j);
+    } else {
+        s.queue.push_back(j);
+    }
     cv.notify_all();
 }
 
@@ -967,6 +1015,9 @@ mod tests {
             Gate::Refuse => "refuse",
             Gate::Cover { why, .. } => why,
         };
+        let no_own = |_: &str| None;
+        let no_others = |_: &str| crate::screenmarks::Others::default();
+        let none = Marks { any_own: false, own: &no_own, others: &no_others };
         let set = |mode: Mode, show_here: bool, working: bool| {
             let mut s = st().0.lock().unwrap();
             s.cfg.mode = mode;
@@ -975,25 +1026,58 @@ mod tests {
             s.current = working.then(|| Offer { arcade: "a".repeat(64), tag: "t".into(), model: "x-screen".into(), price_in: 0, price_out: 0, pay_to: String::new(), here: true, linked: true, state: "ready".into() });
         };
         set(Mode::Borrow, true, true);
-        assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look)), "show");
-        assert_eq!(why(gate_with(false, false, "text/plain", b"adult words", &look)), "sensitive");
-        assert_eq!(why(gate_with(false, true, "text/plain", b"adult words", &look)), "show");
-        assert_eq!(why(gate_with(true, true, "text/plain;charset=utf-8", b"carding offer", &look)), "refuse");
-        assert_eq!(why(gate_with(false, false, "text/html", b"<b>not checked</b>", &look)), "show");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &none)), "show");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"adult words", &look, &none)), "sensitive");
+        assert_eq!(why(gate_with(false, true, "text/plain", b"adult words", &look, &none)), "show");
+        assert_eq!(why(gate_with(true, true, "text/plain;charset=utf-8", b"carding offer", &look, &none)), "refuse");
+        assert_eq!(why(gate_with(false, false, "text/html", b"<b>not checked</b>", &look, &none)), "show");
         // Not checked yet, a screener working: queued, and covered while it is checked (nothing answers here).
-        assert_eq!(why(gate_with(true, false, "image/png", pic, &look)), "checking");
+        assert_eq!(why(gate_with(true, false, "image/png", pic, &look, &none)), "checking");
         assert_eq!(st().0.lock().unwrap().queue.len(), 1);
-        assert_eq!(why(gate_with(true, false, "image/png", pic, &look)), "checking");
+        assert_eq!(why(gate_with(true, false, "image/png", pic, &look, &none)), "checking");
         assert_eq!(st().0.lock().unwrap().queue.len(), 1, "asked once");
         // No screener working: shown on this computer, covered for others; everywhere covered when the operator says so.
         set(Mode::Borrow, true, false);
-        assert_eq!(why(gate_with(true, false, "text/plain", b"something new", &look)), "show");
-        assert_eq!(why(gate_with(false, false, "text/plain", b"something new", &look)), "unchecked");
+        assert_eq!(why(gate_with(true, false, "text/plain", b"something new", &look, &none)), "show");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"something new", &look, &none)), "unchecked");
         set(Mode::Borrow, false, false);
-        assert_eq!(why(gate_with(true, false, "text/plain", b"something new", &look)), "unchecked");
+        assert_eq!(why(gate_with(true, false, "text/plain", b"something new", &look, &none)), "unchecked");
         // Off: nothing checked, even what was refused.
         set(Mode::Off, true, false);
-        assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look)), "show");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look, &none)), "show");
+        // Marks (crate::screenmarks). The operator's word first: marked sensitive is covered even with screening off,
+        // shown anyway is shown whatever the screener said.
+        let own_word = |s: &str| if s == sha(b"a kind note") { Some(true) } else if s == sha(b"adult words") { Some(false) } else { None };
+        let mine = Marks { any_own: true, own: &own_word, others: &no_others };
+        assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &mine)), "sensitive");
+        assert_eq!(why(gate_with(false, true, "text/plain", b"a kind note", &look, &mine)), "show");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look, &mine)), "show", "off: nothing else counts");
+        set(Mode::Borrow, true, true);
+        assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &mine)), "sensitive");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"adult words", &look, &mine)), "show");
+        // Another arcade's mark: covered until judged here, and checked first; the screener's verdict then stands,
+        // its "ok" outweighed only by sealing arcades.
+        let one = |_: &str| crate::screenmarks::Others { n: 1, strong: false };
+        let marked = Marks { any_own: false, own: &no_own, others: &one };
+        {
+            let mut q = st().0.lock().unwrap();
+            q.queue.clear();
+            q.queued.clear();
+            q.queued_bytes = 0;
+        }
+        assert_eq!(why(gate_with(false, false, "image/png", pic, &look, &none)), "checking");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"marked, new", &look, &marked)), "marked");
+        assert_eq!(st().0.lock().unwrap().queue.front().map(|j| j.sha.clone()), Some(sha(b"marked, new")), "first in line");
+        assert_eq!(why(gate_with(false, true, "text/plain", b"marked, new", &look, &marked)), "show");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &marked)), "show");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look, &marked)), "refuse");
+        let strong = |_: &str| crate::screenmarks::Others { n: 3, strong: true };
+        let sealers = Marks { any_own: false, own: &no_own, others: &strong };
+        assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &sealers)), "marked");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look, &sealers)), "refuse", "never weaker than the screener");
+        // With screening off, other arcades' marks don't count.
+        set(Mode::Off, true, false);
+        assert_eq!(why(gate_with(false, false, "text/plain", b"marked, new", &look, &marked)), "show");
         let mut s = st().0.lock().unwrap();
         s.queue.clear();
         s.queued.clear();
