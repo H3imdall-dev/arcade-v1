@@ -77,8 +77,9 @@ def archive_commit(path, plat):
         sys.exit(f"--program {plat}: {path} is not a readable release archive ({e})")
     return None
 
-def check_programs(programs, commit, source_only):
-    """Refuse a release whose programs are not all built from `commit`, or that leaves a required system out."""
+def check_programs(programs, commit, source_only, linux_only=False):
+    """Refuse a release whose programs are not all built from `commit`, or that leaves a required system out
+    (with `linux_only`, Windows isn't required: Windows arcades find no program for them and stay where they are)."""
     seen = {}
     for p in programs:
         if "=" not in p:
@@ -104,7 +105,7 @@ def check_programs(programs, commit, source_only):
         if seen:
             sys.exit("--source-only publishes no programs; leave out --program")
         return seen
-    missing = [p for p in REQUIRED_PLATFORMS if p not in seen]
+    missing = [p for p in REQUIRED_PLATFORMS if p not in seen and not (linux_only and not p.startswith("linux-"))]
     if missing:
         sys.exit(f"missing --program for {', '.join(missing)}: every release carries every required system, built from "
                  f"{commit} (--source-only for a release with no programs)")
@@ -137,6 +138,7 @@ def main():
     ap.add_argument("--program", action="append", default=[]); ap.add_argument("--allow-leaks", action="store_true")
     ap.add_argument("--no-vendor", action="store_true", help="tests only: leave the dependencies out")
     ap.add_argument("--source-only", action="store_true", help="test networks: the code with no program archives")
+    ap.add_argument("--linux-only", action="store_true", help="a release without the Windows program (Windows arcades stay on the release before)")
     a = ap.parse_args()
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives import serialization as ser
@@ -155,7 +157,7 @@ def main():
     for need in ("repo", "version", "key", "out"):
         if not getattr(a, need): sys.exit(f"--{need} is needed")
     commit = sh("git", "-C", a.repo, "rev-parse", f"{a.ref}^{{commit}}")
-    programs = check_programs(a.program, commit, a.source_only)
+    programs = check_programs(a.program, commit, a.source_only, a.linux_only)
     hits = leak_scan(a.repo, commit)
     if hits:
         for c, what, line in hits[:40]: print(f"LEAK? {c} {what}: {line}", file=sys.stderr)
