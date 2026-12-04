@@ -809,7 +809,8 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             let keys: Vec<String> = req["members"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             crate::grpsvc::remove(node, &s("id").ok_or("id required")?, &keys)
         }
-        "apps.store" => Ok(crate::appsvc::store_with(node, &s("sort").unwrap_or_else(|| "popular".into()), &s("q").unwrap_or_default(), req["flagged"] == true, &s("category").unwrap_or_default(), req["withdrawn"] == true)),
+        "apps.store" => Ok(crate::appsvc::store_with(node, &s("sort").unwrap_or_else(|| "popular".into()), &s("q").unwrap_or_default(), req["flagged"] == true, &s("category").unwrap_or_default(), req["withdrawn"] == true, req["chain"].as_str())),
+        "apps.chain_default" => crate::appsvc::set_chain_default(node, req["chain"].as_str().ok_or("chain required (\"\" for every chain)")?),
         "apps.publish" => crate::apppub::publish_req(node, req),
         "apps.withdraw" => crate::apppub::withdraw_req(node, req),
         "apps.transfer" => crate::apppub::transfer_req(node, req),
