@@ -14,6 +14,11 @@
 //! puts the secret on that chain; the maker's arcade reads it there and claims the taker's lock. Each refunds after
 //! its own time. Nothing is anybody else's to sign, and a secret is believed only when its SHA-256 is the hash.
 //!
+//! A swap's steps (swap.list, and "step" in the sstatus answer). Taker: locking, telling, waiting, then claimed.
+//! Maker: locking, locked, then claimed. Either side after its lock's time: refunding (the refund is sent, the lock
+//! is still watched), then refunded once a block holds the refund. A maker at "refunding" whose lock is claimed
+//! after all reads the secret off that claim and claims the taker's lock: claimed. failed: nothing more is done.
+//!
 //! ARCADE_SWAP_TEST_SECS (tests only): the maker's lock time in seconds (the taker's twice that), so refunds can be
 //! tried without waiting hours.
 
@@ -952,8 +957,9 @@ fn spend(node: &Node, leg: &Value, spec: &Spec, st: &Value, secret: Option<&[u8]
     send_raw(node, p, &raw)
 }
 
-/// Whether the lock was spent, and the secret if a claim spent it: None unspent, Some(None) refunded.
-fn spent_secret(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Result<Option<Option<Vec<u8>>>, String> {
+/// What spent the lock, in a block or waiting in the pool: its txid, and the secret if it is a claim (none: a
+/// refund). None while the lock is unspent.
+fn lock_spend(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Result<Option<(Hash256, Option<Vec<u8>>)>, String> {
     let p = leg_ok(node, leg)?;
     let txid = h256(&st["txid"])?;
     let op = OutPoint { txid, vout: st["vout"].as_u64().unwrap_or(0) as u32 };
@@ -965,7 +971,7 @@ fn spent_secret(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Result<Opt
         let items: Vec<Vec<u8>> = if leg["kind"] == "dd" { i.witness.clone() } else { return htlc::secret_from_script_sig(&i.script_sig, &spec.htlc().redeem()) };
         items.into_iter().find(|w| <[u8; 32]>::from(Sha256::digest(w)) == spec.hash)
     });
-    Ok(Some(found))
+    Ok(Some((t.txid, found)))
 }
 
 // ---------------- orders, the maker's answers ----------------
@@ -1520,8 +1526,14 @@ pub fn swaps(node: &Node) -> Vec<Value> {
 
 /// How many swaps still running and open orders belong to `account`.
 pub(crate) fn running_for(node: &Node, account: &str) -> usize {
-    let swaps = list(node, "swap").into_iter().filter(|s| s["account"] == account && !matches!(s["step"].as_str(), Some("claimed" | "refunded" | "failed"))).count();
+    let swaps = list(node, "swap").into_iter().filter(|s| s["account"] == account && !settled(s)).count();
     swaps + list(node, "sorder").into_iter().filter(|o| o["account"] == account && o["status"] == "open").count()
+}
+
+/// Whether a swap is over, with nothing left to watch or send: claimed, refunded (its refund is in a block) or failed.
+/// "refunding" (the refund is sent, no block holds it yet) is not: the lock is still watched.
+fn settled(s: &Value) -> bool {
+    matches!(s["step"].as_str(), Some("claimed" | "refunded" | "failed"))
 }
 
 fn step(node: &Node, s: &mut Value) -> Result<(), String> {
@@ -1529,12 +1541,24 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
     let (give, get_leg) = (s["order"]["give"].clone(), s["order"]["get"].clone());
     let t = now();
     if s["role"] == "taker" {
-        // The taker's own lock comes back after its time if the swap never finished.
+        // The taker's own lock comes back after its time if the swap never finished. Sent is "refunding"; it is
+        // "refunded" once a block holds the refund (the maker's arm below says why).
         if s["step"] != "claimed" && s["taker_lock"]["step"] == "locked" && ended(node, leg_ok(node, &get_leg)?, tspec.time) {
-            if spent_secret(node, &get_leg, &tspec, &s["taker_lock"])?.is_none() {
-                let k = signer(node, leg_ok(node, &get_leg)?, s, None)?;
-                s["refund_tx"] = json!(spend(node, &get_leg, &tspec, &s["taker_lock"], None, None, &k)?);
-                s["step"] = json!("refunded");
+            let gp = leg_ok(node, &get_leg)?;
+            match lock_spend(node, &get_leg, &tspec, &s["taker_lock"])? {
+                // Unspent (a refund that dropped out of the pool too): sent, or sent again.
+                None => {
+                    let k = signer(node, gp, s, None)?;
+                    s["refund_tx"] = json!(spend(node, &get_leg, &tspec, &s["taker_lock"], None, None, &k)?);
+                    s["step"] = json!("refunding");
+                }
+                Some((txid, None)) if depth(node, gp, &txid) >= 1 => s["step"] = json!("refunded"),
+                // The maker's claim got in ahead of the refund this side sent: the record says so, not "refunded".
+                Some((_, Some(_))) if s["step"] == "refunding" => {
+                    s["step"] = json!("failed");
+                    s["last"] = json!("the other side claimed this side's lock before the refund got into a block");
+                }
+                _ => {}
             }
             return Ok(());
         }
@@ -1610,17 +1634,24 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
             }
             s["maker_lock"] = st;
         }
-        "locked" => match spent_secret(node, &give, &mspec, &s["maker_lock"])? {
-            Some(Some(secret)) => {
+        // "refunding": the refund is sent, and the lock is watched on until a block holds what spent it. A refund
+        // that is only sent can still lose to the taker's claim (sent just before, mined in a block not connected here
+        // yet, or mined by the taker); that claim shows the secret, and the taker's lock, which lasts longer, is still
+        // there to claim with it. Until 2026-12 a swap was "refunded" the moment its refund was sent and never looked
+        // at again: a taker whose late claim won kept both sides.
+        "locked" | "refunding" => match lock_spend(node, &give, &mspec, &s["maker_lock"])? {
+            Some((_, Some(secret))) => {
                 let k = signer(node, leg_ok(node, &get_leg)?, s, o)?;
                 s["claim_tx"] = json!(spend(node, &get_leg, &tspec, &s["taker_lock"], Some(&secret), o, &k)?);
                 s["step"] = json!("claimed");
             }
-            Some(None) => s["step"] = json!("refunded"),
+            // Spent without the secret: this side's refund. Waiting in the pool, it is sent again by relay().
+            Some((txid, None)) => s["step"] = json!(if depth(node, leg_ok(node, &give)?, &txid) >= 1 { "refunded" } else { "refunding" }),
+            // Its time is up and nothing spends it (a refund that dropped out of the pool too): sent, or sent again.
             None if ended(node, leg_ok(node, &give)?, mspec.time) => {
                 let k = signer(node, leg_ok(node, &give)?, s, o)?;
                 s["refund_tx"] = json!(spend(node, &give, &mspec, &s["maker_lock"], None, o, &k)?);
-                s["step"] = json!("refunded");
+                s["step"] = json!("refunding");
             }
             None => {}
         },
@@ -1635,21 +1666,51 @@ fn own_order(node: &Node, s: &Value) -> Option<Value> {
     get(node, "sorder", s["order"]["id"].as_str()?)
 }
 
+/// One round: every swap still running takes its next step.
+fn tick(node: &Node) {
+    for mut s in list(node, "swap") {
+        if settled(&s) {
+            continue;
+        }
+        let before = s.clone();
+        if let Err(e) = step(node, &mut s) {
+            s["last"] = json!(e);
+        }
+        if s != before {
+            put(node, "swap", &s);
+        }
+    }
+}
+
+/// How far back [`rewatch`] looks: a swap's longest lock lasts 4 times the order's 4 hours.
+const REWATCH_SECS: u64 = 7 * 86_400;
+
+/// Once at start: swaps of the last week stored as "refunded" whose refund no block holds go back to "refunding".
+/// Before the "refunding" step a swap was "refunded" as soon as its refund was sent; one caught at that point by an
+/// update is watched again (a claim that won is answered, a refund that dropped out is sent again). One whose refund
+/// is in a block stays as it is.
+fn rewatch(node: &Node) {
+    for mut s in list(node, "swap") {
+        if s["step"] != "refunded" || s["at"].as_u64().unwrap_or(0) + REWATCH_SECS < arcade_app::now() {
+            continue;
+        }
+        let leg = &s["order"][if s["role"] == "taker" { "get" } else { "give" }];
+        let (Ok(p), Ok(txid)) = (leg_ok(node, leg), h256(&s["refund_tx"])) else { continue };
+        if depth(node, p, &txid) == 0 {
+            s["step"] = json!("refunding");
+            put(node, "swap", &s);
+        }
+    }
+}
+
 pub fn start(node: Arc<Node>) {
-    std::thread::spawn(move || loop {
+    std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(10));
-        relay(&node);
-        for mut s in list(&node, "swap") {
-            if matches!(s["step"].as_str(), Some("claimed" | "refunded" | "failed")) {
-                continue;
-            }
-            let before = s.clone();
-            if let Err(e) = step(&node, &mut s) {
-                s["last"] = json!(e);
-            }
-            if s != before {
-                put(&node, "swap", &s);
-            }
+        rewatch(&node);
+        loop {
+            relay(&node);
+            tick(&node);
+            std::thread::sleep(std::time::Duration::from_secs(10));
         }
     });
 }
@@ -2085,5 +2146,172 @@ mod borrowed_tests {
         let e = leg_ok(&t.node, &json!({"chain": other.key, "kind": "coin", "amount": "1"})).unwrap_err();
         assert!(e.contains("neither installed nor borrowed"), "{e}");
         assert!(leg_ok(&t.node, &json!({"chain": t.p.key, "kind": "coin", "amount": "1"})).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod refund_watch_tests {
+    use super::*;
+    use crate::sitesvc::tests::{block, p2pkh, setup, tx, T};
+    use arcade_chain::Block;
+
+    const SECRET: [u8; 32] = [9u8; 32];
+
+    /// A maker's swap at "locked" whose lock ended 700 s ago, both locks in block 3 (the maker's 5 coins at output 0,
+    /// the taker's 1 coin at output 1, lasting two more hours). The swap, block 3 and the taker's key.
+    fn ended_swap(t: &T) -> (Value, Block, arcade_wallet::SecretKey) {
+        t.node.app.create_wallet(None).unwrap();
+        let k = t.p.key;
+        let (_, mpk) = account_key(&t.node, t.p, "").unwrap();
+        let tsk = arcade_wallet::SecretKey::from_slice(&[5u8; 32]).unwrap();
+        let tpk = PublicKey::from_secret_key(SECP256K1, &tsk);
+        let leg = |amount: &str| json!({"chain": k, "kind": "coin", "asset": "", "amount": amount});
+        let mut s = json!({"id": hex::encode(Sha256::digest(SECRET)), "role": "maker", "peer": "x", "account": "", "sized": true,
+                           "order": {"id": "o1", "give": leg("500000000"), "get": leg("100000000")},
+                           "maker_keys": {k: hex::encode(mpk.serialize())}, "taker_keys": {k: hex::encode(tpk.serialize())},
+                           "maker_time": now() - 700, "taker_time": now() + 7200, "step": "locked"});
+        let (tspec, mspec) = specs(&s).unwrap();
+        let locks = tx(&[(t.spend.txid, 0)], &[(500_000_000, mspec.script("coin").unwrap()), (100_000_000, tspec.script("coin").unwrap())], 7);
+        let tip = t.node.chain.tip(t.p.chain_no).unwrap().unwrap().hash;
+        let b3 = block(tip, vec![tx(&[], &[(5000, p2pkh(3))], 3), locks.clone()], now());
+        t.node.chain.connect_blocks(t.p, &[b3.clone()]).unwrap();
+        s["maker_lock"] = json!({"step": "locked", "txid": locks.txid.to_hex(), "vout": 0, "time": mspec.time});
+        s["taker_lock"] = json!({"step": "locked", "txid": locks.txid.to_hex(), "vout": 1});
+        (s, b3, tsk)
+    }
+
+    /// One more block on `prev` holding `txs`.
+    fn mine(t: &T, prev: &Block, txs: Vec<Tx>) {
+        let mut all = vec![tx(&[], &[(5000, p2pkh(3))], 4)];
+        all.extend(txs);
+        t.node.chain.connect_blocks(t.p, &[block(prev.hash(), all, now())]).unwrap();
+    }
+
+    /// The taker's claim of the maker's lock, signed with the taker's key: it shows the secret.
+    fn taker_claim(t: &T, s: &Value, tsk: &arcade_wallet::SecretKey) -> Tx {
+        let (_, mspec) = specs(s).unwrap();
+        let coins = [(OutPoint { txid: h256(&s["maker_lock"]["txid"]).unwrap(), vout: 0 }, 500_000_000u64)];
+        let outs = htlc::pay_out(&coins, &p2pkh(8), htlc::SPEND_FEE).unwrap();
+        Tx::parse_with(&htlc::claim(t.p, &mspec.htlc(), &coins, outs, &SECRET, tsk).unwrap(), &t.p.format).unwrap()
+    }
+
+    /// The maker's refund is sent, and a claim by the taker is mined instead (2026-12-03 review, apps-3): the maker
+    /// keeps watching its lock after the refund is sent, reads the secret off the claim and takes the taker's lock.
+    /// Before, the swap was "refunded" the moment the refund was sent and never looked at again: the taker kept both.
+    #[test]
+    fn a_claim_that_wins_over_the_makers_refund_is_answered() {
+        let t = setup();
+        let (mut s, b3, tsk) = ended_swap(&t);
+        step(&t.node, &mut s).unwrap();
+        assert!(s["refund_tx"].is_string(), "the refund is sent: {s}");
+        assert_eq!(s["step"], "refunding", "sent is not yet refunded");
+        assert!(!settled(&s), "still watched");
+        // Still only waiting: nothing changes.
+        step(&t.node, &mut s).unwrap();
+        assert_eq!((&s["step"], &s["claim_tx"]), (&json!("refunding"), &Value::Null));
+        mine(&t, &b3, vec![taker_claim(&t, &s, &tsk)]);
+        assert_eq!(depth(&t.node, t.p, &h256(&s["refund_tx"]).unwrap()), 0, "the refund lost");
+        step(&t.node, &mut s).unwrap();
+        assert_eq!(s["step"], "claimed", "{s}");
+        // The maker's claim spends the taker's lock with the secret from the chain.
+        let claim = tx_of(&t.node, t.p, &h256(&s["claim_tx"]).unwrap()).unwrap();
+        assert_eq!(claim.inputs[0].prevout, OutPoint { txid: h256(&s["taker_lock"]["txid"]).unwrap(), vout: 1 });
+    }
+
+    /// The refund itself gets into a block: only then is the swap "refunded".
+    #[test]
+    fn a_refund_counts_once_a_block_holds_it() {
+        let t = setup();
+        let (mut s, b3, _) = ended_swap(&t);
+        step(&t.node, &mut s).unwrap();
+        assert_eq!(s["step"], "refunding");
+        let refund = tx_of(&t.node, t.p, &h256(&s["refund_tx"]).unwrap()).unwrap();
+        mine(&t, &b3, vec![refund]);
+        step(&t.node, &mut s).unwrap();
+        assert_eq!(s["step"], "refunded");
+        assert!(settled(&s) && s["claim_tx"].is_null());
+    }
+
+    /// The loop's round takes a "refunding" swap on (it is not skipped as over), from the stored record.
+    #[test]
+    fn a_refunding_swap_is_not_skipped() {
+        let t = setup();
+        let (s, b3, tsk) = ended_swap(&t);
+        put(&t.node, "swap", &s);
+        let id = s["id"].as_str().unwrap();
+        tick(&t.node);
+        let kept = get(&t.node, "swap", id).unwrap();
+        assert_eq!(kept["step"], "refunding");
+        assert_eq!(running_for(&t.node, ""), 1, "still running for its account");
+        mine(&t, &b3, vec![taker_claim(&t, &s, &tsk)]);
+        tick(&t.node);
+        let kept = get(&t.node, "swap", id).unwrap();
+        assert_eq!(kept["step"], "claimed", "{kept}");
+        assert!(kept["claim_tx"].is_string());
+        assert_eq!(running_for(&t.node, ""), 0);
+    }
+
+    /// A swap an older build stored as "refunded" when its refund was only sent is watched again from the start; one
+    /// whose refund is in a block, or that is older than a week, is left alone.
+    #[test]
+    fn a_swap_marked_refunded_too_early_is_watched_again() {
+        let t = setup();
+        let (mut s, b3, tsk) = ended_swap(&t);
+        s["at"] = json!(arcade_app::now());
+        step(&t.node, &mut s).unwrap();
+        // As the older build left it.
+        s["step"] = json!("refunded");
+        put(&t.node, "swap", &s);
+        let mut old = s.clone();
+        old["id"] = json!(hex::encode([7u8; 32]));
+        old["at"] = json!(arcade_app::now() - REWATCH_SECS - 60);
+        put(&t.node, "swap", &old);
+        rewatch(&t.node);
+        let id = s["id"].as_str().unwrap();
+        assert_eq!(get(&t.node, "swap", id).unwrap()["step"], "refunding");
+        assert_eq!(get(&t.node, "swap", old["id"].as_str().unwrap()).unwrap()["step"], "refunded", "over a week old");
+        // The taker's claim won meanwhile: answered on the next round.
+        mine(&t, &b3, vec![taker_claim(&t, &s, &tsk)]);
+        tick(&t.node);
+        assert_eq!(get(&t.node, "swap", id).unwrap()["step"], "claimed");
+
+        // A refund a block holds: "refunded" stays.
+        let t = setup();
+        let (mut s, b3, _) = ended_swap(&t);
+        s["at"] = json!(arcade_app::now());
+        step(&t.node, &mut s).unwrap();
+        mine(&t, &b3, vec![tx_of(&t.node, t.p, &h256(&s["refund_tx"]).unwrap()).unwrap()]);
+        s["step"] = json!("refunded");
+        put(&t.node, "swap", &s);
+        rewatch(&t.node);
+        assert_eq!(get(&t.node, "swap", s["id"].as_str().unwrap()).unwrap()["step"], "refunded");
+    }
+
+    /// The taker's own refund the same way: "refunding" when sent, "refunded" once a block holds it.
+    #[test]
+    fn the_takers_refund_counts_once_a_block_holds_it() {
+        let t = setup();
+        t.node.app.create_wallet(None).unwrap();
+        let k = t.p.key;
+        let (_, tpk) = account_key(&t.node, t.p, "").unwrap();
+        let mpk = PublicKey::from_secret_key(SECP256K1, &arcade_wallet::SecretKey::from_slice(&[5u8; 32]).unwrap());
+        let leg = |amount: &str| json!({"chain": k, "kind": "coin", "asset": "", "amount": amount});
+        let mut s = json!({"id": hex::encode(Sha256::digest(SECRET)), "role": "taker", "peer": "x", "account": "", "sized": true,
+                           "order": {"id": "o1", "give": leg("500000000"), "get": leg("100000000")},
+                           "maker_keys": {k: hex::encode(mpk.serialize())}, "taker_keys": {k: hex::encode(tpk.serialize())},
+                           "taker_time": now() - 700, "step": "waiting"});
+        let (tspec, _) = specs(&s).unwrap();
+        let lock = tx(&[(t.spend.txid, 0)], &[(100_000_000, tspec.script("coin").unwrap())], 7);
+        let tip = t.node.chain.tip(t.p.chain_no).unwrap().unwrap().hash;
+        let b3 = block(tip, vec![tx(&[], &[(5000, p2pkh(3))], 3), lock.clone()], now());
+        t.node.chain.connect_blocks(t.p, &[b3.clone()]).unwrap();
+        s["taker_lock"] = json!({"step": "locked", "txid": lock.txid.to_hex(), "vout": 0});
+        step(&t.node, &mut s).unwrap();
+        assert_eq!(s["step"], "refunding", "{s}");
+        step(&t.node, &mut s).unwrap();
+        assert_eq!(s["step"], "refunding", "waiting in the pool");
+        mine(&t, &b3, vec![tx_of(&t.node, t.p, &h256(&s["refund_tx"]).unwrap()).unwrap()]);
+        step(&t.node, &mut s).unwrap();
+        assert_eq!(s["step"], "refunded");
     }
 }

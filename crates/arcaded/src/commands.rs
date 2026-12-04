@@ -451,7 +451,7 @@ cmds! {
     "code.status" Public "" "The releases known here and which of their files are held.";
     "code.add" Local "record, sig, files" "A release made here (scripts/code-publish.py), with its files ({name: path} on this computer).";
     "code.export" Local "id, dir" "A release's held files written into dir (a folder on this computer) under their names.";
-    "swap.list" Read "" "This arcade's own swaps (as maker or taker) and the step each is at.";
+    "swap.list" Read "" "This arcade's own swaps (as maker or taker) and the step each is at (refunding: its refund is sent and its lock still watched; refunded: a block holds the refund).";
     "swap.take" Local "node, order, give?, get?" "Take an order whole (node: the maker's arcade): the secret is made here and this wallet's leg locked; with the legs shown ({give, get}), only on exactly those terms.";
     "ledger.book" Public "network?, base?, quote?" "The market's open orders on the arcade ledger (docs/MARKET.md).";
     "market.holdings" Read "" "What this wallet can sell, on every chain it keeps, borrows or runs: each chain's coin, DRC-20 / PRC-20 where its tokens index is here, the ledger's tokens, and DigiDollars on an installed DigiByte chain (the Swap app's /r/market/holdings).";
