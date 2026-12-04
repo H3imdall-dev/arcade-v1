@@ -150,7 +150,7 @@ the index owns. Tests:
 |---|---|
 | X | One parallel read of the stored blocks (the address join's readers) writes the ord **stream**: per block its number, per transaction whether it is an envelope candidate and a fingerprint of each coin it spends. With the Addresses index waiting to be built from the stored blocks too, the address build's join read writes the stream on the way (one read for both); the ord build waits for it (3 minutes at most for it to start), else reads alone |
 | O | Height order, one thread: a transaction is read from its block and run through the indexer only when it is a candidate or spends a coin in the live set. `OrdIndexer::connect` is split into `begin` / `connect_tx` / `end`; the walk and the pass both call them (`Bulk::connect_sparse`), so every row is made by the same code. Bitcoin-kind ord (Litecoin) reads the whole block with its prevouts once anything in it matters, and runs the walk's block code on it |
-| W | The pass's rows are held in memory (an overlay under the indexer's `Logged`) and written **in key order in one write transaction** when the memory budget (half of `ARCADE_INIT_INDEX_MB`) or 4 GB of rows (`ARCADE_INDEX_INIT_FLUSH_MB`) is reached, every 15 minutes, on a stop and at the end. A filter of every key the store already holds is kept per table, so a new row reads the store only on a false hit (point 6) |
+| W | The pass's rows are held in memory (an overlay under the indexer's `Logged`) and written **in key order in one write transaction** when the memory budget (half of `ARCADE_INIT_INDEX_MB`) or 4 GB of rows (`ARCADE_INDEX_INIT_FLUSH_MB`) is reached, every 15 minutes, on a stop and at the end. A filter of every key the store already holds is kept per table, so a new row reads the store only on a false hit (point 6). Beside each write, 32 threads read ahead the pages it will touch (`ARCADE_INDEX_INIT_PREFETCH`, 0 off): rows spread over a large table cost a page read each, and a spinning disk serves them several times faster from a full queue (node 2's HDD: about 1,350 reads/s against 184 from the writing thread alone) than one at a time from the writing thread. The write starts at once and finds most pages read; the read-ahead stops when the write is done |
 | journals, block lines | Made by the walk's own code per block (`journal::write`, the `ord.v1.block` row), through the same overlay |
 | arcaded | A service thread builds an ord index more than 100,000 blocks behind the settled height (after an init install, or an index added late); the chain thread's walk of it stands back and carries on from the settled height. `chains.status` has `Index init · extract` and `Index init · ord` rows (at/of in blocks; a waiting row is 0 % of its real total, never 0 of 0). `arcade chain index init <key> ord` / `chains.index_init` builds by hand however near the tip. `ARCADE_INDEX_INIT=0` turns it off; a build that fails gives way to the walk |
 | drive, pressure | Reads and writes go through the chain store's pace hook (the drive pacer with its pressure rule) and the CPU share. By the disk probe the address build joins on a slow or unmeasured drive and whenever the ord build shares its read, and looks each input up on a quick drive with nothing to share (`ARCADE_ADDR_JOIN` fixes it) |
@@ -165,10 +165,17 @@ the index owns. Tests:
    (hold the rows, write them sorted) was built at once, for every table rather than three.
 2. **No separate J for ord, and W is part of the pass.** The address build keeps its own join
    and write steps (its `Addresses · 1–6` rows); ord's rows show as extract and ord.
-3. **Fingerprints are 64 bits and unkeyed, not 128 keyed.** The live set counts rows per
-   fingerprint, and the indexer's own code still looks rows up by the full outpoint, so two coins
-   sharing a fingerprint can only make a transaction be read that then changes nothing. A crafted
-   collision costs a read, never a row. Half the memory and half the stream.
+3. **Fingerprints are 40 bits and unkeyed, not 128 keyed** (64 bits until `ixstream3`). The
+   live set counts rows per fingerprint, and the indexer's own code still looks rows up by the
+   full outpoint, so two coins sharing a fingerprint can only make a transaction be read that
+   then changes nothing. A crafted collision costs a read, never a row. At about 28 million
+   live coins (Dogecoin) an input matches by chance about once in 40,000, some 33,000
+   transactions read for nothing over the whole chain. A fingerprint entry of the stream is 5
+   bytes an input, and the live set is a flat table of 6-byte slots (5 of fingerprint, 1 of
+   count; about 7 bytes a coin where a hash map took 34), so about four times the coins fit
+   the same memory before the pass hands over to the walk. A stream written before
+   (`ixstream2`, 8 bytes a fingerprint) is still read, its values cut to 40 bits; a live-set
+   resume file written before is not, and the start reads the live table once more.
 4. **`C` rows carry no envelope or body**, only the candidate flag: the pass reads a mattering
    transaction from its block by (block number, position). That is a second read of those
    transactions (in block order), which on Pepecoin, where most transactions are inscriptions, is
@@ -187,6 +194,10 @@ the index owns. Tests:
    reading the store, as the hash set did past 30 M keys on 8 GB (Pepecoin, block ~304,853).
 7. **X does not resume**: a stop during the read starts the read over (as the address join's).
    The pass resumes from its last write; a crash loses at most the last 15 minutes or 4 GB of rows.
+   Each write also saves the coins that carry rows and the key filters beside the stream
+   (`resume.live`, `resume.filters`, tagged with the first height not written): a start whose
+   index stands there takes them back instead of reading the live table and every stored key
+   again (36 minutes on node 2's HDD at Dogecoin block 4.757M). Any other start reads them as before.
    A write is one transaction, so the index is always whole at some height and the walk can take
    over at any time.
 8. **Not built here**: the tx index from X, the cross-check of `by_script` against the coin

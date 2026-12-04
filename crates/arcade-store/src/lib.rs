@@ -119,6 +119,31 @@ pub struct Store {
     id: usize,
 }
 
+/// libmdbx's page-operation counters (see [`Store::page_ops`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageOps {
+    pub newly: u64,
+    pub cow: u64,
+    pub split: u64,
+    pub spill: u64,
+    pub unspill: u64,
+    pub prefault: u64,
+}
+
+impl PageOps {
+    /// What happened between `earlier` and these.
+    pub fn since(&self, earlier: &PageOps) -> PageOps {
+        PageOps {
+            newly: self.newly.saturating_sub(earlier.newly),
+            cow: self.cow.saturating_sub(earlier.cow),
+            split: self.split.saturating_sub(earlier.split),
+            spill: self.spill.saturating_sub(earlier.spill),
+            unspill: self.unspill.saturating_sub(earlier.unspill),
+            prefault: self.prefault.saturating_sub(earlier.prefault),
+        }
+    }
+}
+
 static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 /// How many free page numbers a write may gather from the free list (GC) while looking for
 /// a run of contiguous pages for a long value (MDBX_opt_rp_augment_limit). mdbx's default is
@@ -274,6 +299,19 @@ impl Store {
     }
 
     /// Run `f` in a read transaction (a consistent snapshot; never blocks writers).
+    /// libmdbx's page-operation counters for this file since it was opened (read only; for
+    /// figures): pages made new, copied on write, split, spilled out of a write's memory and
+    /// read back in, and prefaulted. None when the build keeps none.
+    pub fn page_ops(&self) -> Option<PageOps> {
+        let mut info = std::mem::MaybeUninit::<mdbx_sys::MDBX_envinfo>::zeroed();
+        let rc = unsafe { mdbx_sys::mdbx_env_info_ex(self.db.ptr().0, std::ptr::null(), info.as_mut_ptr(), std::mem::size_of::<mdbx_sys::MDBX_envinfo>()) };
+        if rc != 0 {
+            return None;
+        }
+        let o = unsafe { info.assume_init() }.mi_pgop_stat;
+        Some(PageOps { newly: o.newly, cow: o.cow, split: o.split, spill: o.spill, unspill: o.unspill, prefault: o.prefault })
+    }
+
     pub fn read<T>(&self, f: impl FnOnce(&ReadTxn) -> Result<T>) -> Result<T> {
         let r = ReadTxn { txn: self.db.begin_ro_txn()?, schema: self.schema, id: self.id };
         f(&r)

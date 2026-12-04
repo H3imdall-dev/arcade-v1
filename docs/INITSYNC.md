@@ -448,6 +448,12 @@ each 500 or 1,000 blocks of the tx index, coin set and rules replay) call
 so an install never stops for good. Chain status shows `drive_pace` while it yields; the event
 log says when it starts and stops. `ARCADE_DRIVE_PACE=0` turns it off.
 
+Background reads that can wait go the other way: the rich list (crate::richlist, every address
+coin of a chain read at random) is not made for a chain while any chain on its drive installs or
+builds an index in bulk (`drivepace::bulk_on_drive`). On node 2 (2026-12-01) it started when
+Dogecoin's address build ended and, with the chain's index walks, held the ord pass on the same
+disk at 0.3 blocks/s. The list already kept stays shown.
+
 Those rules act only once a chain has already fallen behind, and on a badly starved disk that
 can take a long time to show. So the pacer also watches the disk itself (Linux only):
 
@@ -474,7 +480,11 @@ Under pressure the install slows down rather than stops: each unit of work waits
 (not 30 s), since no chain is known to be behind yet. If a chain does fall behind, the full wait
 applies. Status shows why, for example `slowing down for the drive: drive 97% busy (9 in
 flight), I/O pressure 63% (btc following its tip)`, and the event log says so when it starts (at
-most every 30 min per drive). With no figures (not Linux, an old kernel, a container or VPS that
+most every 30 min per drive). Pressure slows a chain's bulk work only for another chain following
+its tip on that drive: when the only one is the building chain itself (Dogecoin's ord pass beside
+its own new blocks, node 2 2026-12-01: 44% of the pass's time spent waiting while Dogecoin sat at
+its tip), the build goes on, and the starved rule still holds it if its own chain falls behind.
+With no figures (not Linux, an old kernel, a container or VPS that
 hides them) nothing changes: only the rules above apply. `ARCADE_DRIVE_PACE_PSI=0` turns just
 this rule off.
 

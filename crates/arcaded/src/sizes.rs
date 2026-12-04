@@ -32,6 +32,12 @@ pub fn group_of(table: &str) -> Option<&'static str> {
 
 /// Measure every installed chain once (can take a while on a big chain; runs in the background).
 pub fn measure(node: &Node) -> Result<BTreeMap<String, Value>, String> {
+    measure_as(node, false)
+}
+
+/// `measure`; `yields`: the background pass, which steps aside for a catch-up or a bulk build
+/// begun while it reads (one asked for by chains.sizes goes straight through).
+fn measure_as(node: &Node, yields: bool) -> Result<BTreeMap<String, Value>, String> {
     let mut chains: Vec<&'static arcade_chain::params::ChainParams> = vec![node.params];
     chains.extend(node.extra.lock().unwrap().values().map(|r| r.params));
     let disk: BTreeMap<String, u64> = node.chain.table_sizes_all().map_err(|e| e.to_string())?.into_iter().map(|(n, _, b)| (n, b)).collect();
@@ -46,6 +52,7 @@ pub fn measure(node: &Node) -> Result<BTreeMap<String, Value>, String> {
             let store = node.chain.store(p.chain_no);
             let mut after: Option<Vec<u8>> = None;
             let mut total = 0u64;
+            let mut rows_read = 0u64;
             loop {
                 // A table this chain's file doesn't have holds none of its rows.
                 let Ok((_, b, last)) = store.read(|r| r.sum_prefix(table, &pre, after.as_deref(), 200_000)) else { break };
@@ -55,6 +62,13 @@ pub fn measure(node: &Node) -> Result<BTreeMap<String, Value>, String> {
                     None => break,
                 }
                 std::thread::sleep(Duration::from_millis(5)); // stay out of the sync's way
+                // A catch-up or bulk build begun meanwhile goes first; the measure goes on after.
+                if yields && (rows_read / 200_000).is_multiple_of(50) {
+                    while catching_up(node) {
+                        std::thread::sleep(Duration::from_secs(60));
+                    }
+                }
+                rows_read += 200_000;
             }
             logical.entry(table.clone()).or_default().insert(p.net, total);
         }
@@ -87,7 +101,7 @@ pub fn run(node: std::sync::Arc<Node>) {
         while catching_up(&node) {
             std::thread::sleep(Duration::from_secs(600));
         }
-        match measure(&node) {
+        match measure_as(&node, true) {
             Ok(m) => {
                 *node.my_sizes.lock().unwrap() = m;
                 save(&node);
@@ -249,5 +263,8 @@ fn catching_up(node: &Node) -> bool {
     // An address build counts too: its merges write a table the size of the chain in key
     // order and depend on the pages they touch staying in memory. A 2 TB Bitcoin walk during
     // the tx index step cut it from ~250k rows/s to stalls.
-    chains.iter().any(|p| node.far_behind(p) || node.chain.addresses_pending(p.chain_no).unwrap_or(false))
+    // So does a bulk index build or an install (crate::drivepace::bulk_on_drive): on node 2
+    // (2026-12-01) a measure of Dogecoin's 310 GB file, started 15 minutes after a restart, kept
+    // the spinning disk 98% busy with ~220 small reads a second under the ord pass.
+    chains.iter().any(|p| node.far_behind(p) || node.chain.addresses_pending(p.chain_no).unwrap_or(false) || crate::drivepace::bulk_on_drive(node, p.chain_no).is_some())
 }

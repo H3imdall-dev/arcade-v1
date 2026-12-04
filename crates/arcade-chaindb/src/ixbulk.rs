@@ -30,9 +30,15 @@
 //!   blocks and so rewrites a database page per row per commit (Pepecoin: ~40 KB written per
 //!   inscription); written sorted, a page is written once per write however many rows it gets.
 //!
-//! A fingerprint is 64 bits and unkeyed. The live set counts rows per fingerprint, so two coins
+//! A fingerprint is 40 bits and unkeyed. The live set counts rows per fingerprint, so two coins
 //! sharing one can only make a transaction be read that then changes nothing (the index's own
 //! code still looks its rows up by the full outpoint): never a missed spend, never another row.
+//! 40 bits are enough for that: with about 28 million live coins (Dogecoin) an input that
+//! spends none of them matches one by chance about once in 40,000 (28M / 2^40), some 33,000
+//! transactions read for nothing over all of Dogecoin. In exchange a fingerprint entry of the
+//! stream is 5 bytes an input, not 8, and the live set ([`Live`]) holds a coin in about 7 bytes,
+//! not a hash map's 34, so four times the coins fit the same memory before the pass must hand
+//! over to the walk.
 //!
 //! Each write holds whole blocks and the index's height, so a stop or a crash at any point
 //! leaves a walked-looking index at the height of the last write; the pass (or the walk) goes
@@ -62,8 +68,17 @@ const READ_BLOCKS: u32 = if cfg!(test) { 5 } else { 20_000 };
 const FLUSH_MB: u64 = 4096;
 /// The pass writes what it holds in memory at least this often (a crash loses no more).
 const CHECKPOINT: Duration = Duration::from_secs(15 * 60);
-/// Bytes of memory one live coin costs (a map entry with its slack).
-const LIVE_BYTES: u64 = 34;
+/// Threads reading ahead the pages a write of the overlay touches (ARCADE_INDEX_INIT_PREFETCH):
+/// about a spinning disk's command queue (NCQ, 32).
+const PREFETCH_THREADS: usize = 32;
+/// Bytes of memory one live coin costs: a 6-byte slot of [`Live`] at its fullest (85 %) is 7.1,
+/// and its growth is capped at the size the most coins allowed need, so it is no more than that
+/// when it counts (for a moment more while it grows: the old slots beside the new). A hash map
+/// took 34, so the same memory share now holds about four times the coins before the pass
+/// hands over to the walk.
+const LIVE_BYTES: u64 = 8;
+/// The bits of a fingerprint.
+const FP_MASK: u64 = (1 << 40) - 1;
 
 fn err(s: impl Into<String>) -> StoreError {
     StoreError::Other(s.into())
@@ -73,11 +88,308 @@ fn io(e: std::io::Error) -> StoreError {
     StoreError::Other(e.to_string())
 }
 
-/// The fingerprint of a coin (see the module notes on why 64 unkeyed bits are enough).
+/// A pass's resume files, in its stream's folder (gone with it): the live set and the key
+/// filters as of its last write, so a start after a stop reads neither from the store again.
+const LIVE_FILE: &str = "resume.live";
+const FILTERS_FILE: &str = "resume.filters";
+/// Version 2: 40-bit fingerprints, 9 bytes a coin. A version 1 file (64-bit, a hash map's) is
+/// not read: the start then reads the live set from the index's table, as before there were files.
+const LIVE_MAGIC: &[u8; 8] = b"ARCLV\x00\x02\x00";
+
+/// What a resume file must say it is: the index and the first height its write left unwritten.
+fn resume_tag(name: &str, next: u32) -> Vec<u8> {
+    format!("{name}@{next}").into_bytes()
+}
+
+/// The live set to `path` (through a file beside it, renamed over it once whole and on disk).
+fn save_live(path: &Path, tag: &[u8], live: &Live) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+    w.write_all(LIVE_MAGIC)?;
+    w.write_all(&(tag.len() as u64).to_le_bytes())?;
+    w.write_all(tag)?;
+    w.write_all(&(live.len() as u64).to_le_bytes())?;
+    let mut sum = 0u64;
+    for (f, n) in live.iter() {
+        w.write_all(&f.to_le_bytes()[..5])?;
+        w.write_all(&n.to_le_bytes())?;
+        sum = sum.wrapping_add(f.wrapping_mul(n as u64 | 1));
+    }
+    w.write_all(&sum.to_le_bytes())?;
+    let f = w.into_inner().map_err(|e| e.into_error())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+/// The live set [`save_live`] wrote with this `tag` (None: no file, another tag, an older
+/// version's, or not whole). `limit`: see [`Live::with_capacity`].
+fn load_live(path: &Path, tag: &[u8], limit: u64) -> Option<Live> {
+    use std::io::Read;
+    let mut r = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path).ok()?);
+    let mut b8 = [0u8; 8];
+    let mut u64r = |r: &mut std::io::BufReader<std::fs::File>| -> Option<u64> {
+        r.read_exact(&mut b8).ok()?;
+        Some(u64::from_le_bytes(b8))
+    };
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic).ok()?;
+    if magic != *LIVE_MAGIC {
+        return None;
+    }
+    let n = u64r(&mut r)? as usize;
+    if n != tag.len() {
+        return None;
+    }
+    let mut t = vec![0u8; n];
+    r.read_exact(&mut t).ok()?;
+    if t != tag {
+        return None;
+    }
+    let len = u64r(&mut r)? as usize;
+    // No more room at once than the file itself can hold coins for (a damaged count).
+    let fits = std::fs::metadata(path).ok()?.len() / 9;
+    if len as u64 > fits {
+        return None;
+    }
+    let mut live = Live::with_capacity(len, limit);
+    let mut sum = 0u64;
+    let mut rec = [0u8; 9];
+    for _ in 0..len {
+        r.read_exact(&mut rec).ok()?;
+        let f = fp5(&rec[..5]);
+        let c = u32::from_le_bytes(rec[5..].try_into().unwrap());
+        sum = sum.wrapping_add(f.wrapping_mul(c as u64 | 1));
+        live.add(f, c);
+    }
+    (u64r(&mut r)? == sum && live.len() == len).then_some(live)
+}
+
+/// This thread's major page faults so far (pages its reads had to fetch from disk); 0 where
+/// Linux's per-thread figures can't be read.
+fn thread_majflt() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/stat")
+        .ok()
+        .and_then(|s| s.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(9).and_then(|v| v.parse().ok())))
+        .unwrap_or(0)
+}
+
+/// The fingerprint of a coin: 40 bits (see the module notes on why 40 unkeyed bits are enough).
 pub fn fp(txid: &[u8], vout: u32) -> u64 {
     let a = u64::from_le_bytes(txid[..8].try_into().unwrap());
     let b = u64::from_le_bytes(txid[8..16].try_into().unwrap());
-    (a ^ b.rotate_left(29)).wrapping_add((vout as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    (a ^ b.rotate_left(29)).wrapping_add((vout as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)) & FP_MASK
+}
+
+/// A fingerprint from its 5 bytes (a stream entry's, a resume file's, a slot's).
+fn fp5(b: &[u8]) -> u64 {
+    b[0] as u64 | (b[1] as u64) << 8 | (b[2] as u64) << 16 | (b[3] as u64) << 24 | (b[4] as u64) << 32
+}
+
+/// The live set: how many rows the index has per fingerprint, in 6 bytes a slot (5 of
+/// fingerprint, 1 of count) of one flat allocation, open addressing with linear probing.
+///
+/// A count byte of 0 is an empty slot (so any fingerprint, 0 too, is a key like another),
+/// 1..=254 is the count, and 255 says the count is in `big` (the few coins with 255 rows or
+/// more). A coin whose count reaches 0 is taken out by moving the slots after it back
+/// (no tombstones: lookups of coins not in the set, nearly all of them, stay short). The slots
+/// double at 85 % full (but not past what `limit` coins need; beyond those, by an eighth) and
+/// never shrink.
+pub(crate) struct Live {
+    slots: Vec<u8>,
+    cap: usize,
+    len: usize,
+    /// Slots that hold the most coins the pass allows (0: no cap on growth).
+    limit_slots: usize,
+    big: HashMap<u64, u32>,
+}
+
+const SLOT: usize = 6;
+const LIVE_MIN_SLOTS: usize = 16;
+const LIVE_BIG: u8 = 255;
+
+impl Live {
+    /// An empty set. `limit`: the most coins its user lets it hold (0: any number); growth
+    /// stops doubling at the slots those need, so the set is not twice the size it has to be
+    /// just as it gets there.
+    pub(crate) fn new(limit: u64) -> Live {
+        Live::with_capacity(0, limit)
+    }
+
+    /// An empty set with room for `n` coins.
+    pub(crate) fn with_capacity(n: usize, limit: u64) -> Live {
+        let limit_slots = if limit == 0 { 0 } else { Live::slots_for(limit as usize) };
+        let mut cap = Live::slots_for(n);
+        if limit_slots > 0 && n as u64 <= limit {
+            cap = cap.min(limit_slots);
+        }
+        Live { slots: vec![0u8; cap * SLOT], cap, len: 0, limit_slots, big: HashMap::new() }
+    }
+
+    /// Slots that hold `n` coins below 85 % full.
+    fn slots_for(n: usize) -> usize {
+        (n + n / 5 + LIVE_MIN_SLOTS).max(LIVE_MIN_SLOTS)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Bytes of memory it holds.
+    pub(crate) fn bytes(&self) -> usize {
+        self.slots.len() + self.big.capacity() * 34 + std::mem::size_of::<Live>()
+    }
+
+    /// Where a fingerprint's probing starts (its bits spread over the slots, in order).
+    fn home(&self, f: u64) -> usize {
+        ((f.wrapping_mul(0x9E37_79B9_7F4A_7C15) as u128 * self.cap as u128) >> 64) as usize
+    }
+
+    fn count_byte(&self, i: usize) -> u8 {
+        self.slots[i * SLOT + 5]
+    }
+
+    fn key(&self, i: usize) -> u64 {
+        fp5(&self.slots[i * SLOT..i * SLOT + 5])
+    }
+
+    /// The slot holding `f` (Ok), or the empty one its probing ends at (Err).
+    fn find(&self, f: u64) -> std::result::Result<usize, usize> {
+        let mut i = self.home(f);
+        loop {
+            if self.count_byte(i) == 0 {
+                return Err(i);
+            }
+            if self.key(i) == f {
+                return Ok(i);
+            }
+            i += 1;
+            if i == self.cap {
+                i = 0;
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, f: u64) -> bool {
+        self.find(f & FP_MASK).is_ok()
+    }
+
+    /// The rows counted for `f` (0: not in the set).
+    #[cfg(test)]
+    pub(crate) fn get(&self, f: u64) -> u32 {
+        let f = f & FP_MASK;
+        match self.find(f) {
+            Ok(i) => match self.count_byte(i) {
+                LIVE_BIG => self.big.get(&f).copied().unwrap_or(LIVE_BIG as u32),
+                c => c as u32,
+            },
+            Err(_) => 0,
+        }
+    }
+
+    fn put(&mut self, i: usize, f: u64, c: u8) {
+        self.slots[i * SLOT..i * SLOT + 5].copy_from_slice(&f.to_le_bytes()[..5]);
+        self.slots[i * SLOT + 5] = c;
+    }
+
+    fn grow(&mut self) {
+        let mut cap = self.cap * 2;
+        if self.cap < self.limit_slots {
+            cap = cap.min(self.limit_slots);
+        } else if self.limit_slots > 0 {
+            // Past the most its user allows (who is about to stop): an eighth more, not double.
+            cap = self.cap + self.cap / 8;
+        }
+        let old = std::mem::replace(&mut self.slots, vec![0u8; cap * SLOT]);
+        self.cap = cap;
+        for s in old.chunks_exact(SLOT) {
+            if s[5] != 0 {
+                let f = fp5(&s[..5]);
+                let i = self.find(f).unwrap_or_else(|i| i);
+                self.put(i, f, s[5]);
+            }
+        }
+    }
+
+    /// One row more for `f`.
+    pub(crate) fn inc(&mut self, f: u64) {
+        self.add(f, 1)
+    }
+
+    /// `n` rows more for `f`.
+    pub(crate) fn add(&mut self, f: u64, n: u32) {
+        if n == 0 {
+            return;
+        }
+        let f = f & FP_MASK;
+        if (self.len + 1) * 100 > self.cap * 85 {
+            self.grow();
+        }
+        let (i, was) = match self.find(f) {
+            Ok(i) => (i, self.count_byte(i)),
+            Err(i) => {
+                self.len += 1;
+                (i, 0)
+            }
+        };
+        let total = if was == LIVE_BIG { self.big.get(&f).copied().unwrap_or(LIVE_BIG as u32) } else { was as u32 }.saturating_add(n);
+        if total >= LIVE_BIG as u32 {
+            self.big.insert(f, total);
+            self.put(i, f, LIVE_BIG);
+        } else {
+            self.put(i, f, total as u8);
+        }
+    }
+
+    /// One row fewer for `f` (out of the set at none; nothing for a coin not in it).
+    pub(crate) fn dec(&mut self, f: u64) {
+        let f = f & FP_MASK;
+        let Ok(i) = self.find(f) else { return };
+        match self.count_byte(i) {
+            LIVE_BIG => {
+                let n = self.big.get(&f).copied().unwrap_or(LIVE_BIG as u32) - 1;
+                if n >= LIVE_BIG as u32 {
+                    self.big.insert(f, n);
+                } else {
+                    self.big.remove(&f);
+                    self.slots[i * SLOT + 5] = n as u8;
+                }
+            }
+            1 => self.take_out(i),
+            c => self.slots[i * SLOT + 5] = c - 1,
+        }
+    }
+
+    /// Empty slot `i`, moving back the slots after it whose probing passes over it.
+    fn take_out(&mut self, mut i: usize) {
+        let cap = self.cap;
+        let mut j = i;
+        loop {
+            j += 1;
+            if j == cap {
+                j = 0;
+            }
+            if self.count_byte(j) == 0 {
+                break;
+            }
+            let k = self.home(self.key(j));
+            // `j`'s coin may move to `i` when `i` lies between its home and `j` (around the end).
+            if (j + cap - k) % cap >= (j + cap - i) % cap {
+                self.slots.copy_within(j * SLOT..(j + 1) * SLOT, i * SLOT);
+                i = j;
+            }
+        }
+        self.slots[i * SLOT + 5] = 0;
+        self.len -= 1;
+    }
+
+    /// Every fingerprint with its count.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.slots.chunks_exact(SLOT).filter(|s| s[5] != 0).map(|s| {
+            let f = fp5(&s[..5]);
+            (f, if s[5] == LIVE_BIG { self.big.get(&f).copied().unwrap_or(LIVE_BIG as u32) } else { s[5] as u32 })
+        })
+    }
 }
 
 /// One phase's progress for the chain status.
@@ -183,7 +495,9 @@ struct Meta {
 fn read_meta(dir: &Path) -> Option<Meta> {
     let t = std::fs::read_to_string(dir.join(META)).ok()?;
     let f: Vec<&str> = t.split_whitespace().collect();
-    if f.len() != 5 || f[0] != "ixstream2" {
+    // ixstream3 has 5-byte fingerprint entries (flagged one by one, so a stream of ixstream2,
+    // with 8-byte ones, is read as well as it was).
+    if f.len() != 5 || (f[0] != "ixstream2" && f[0] != "ixstream3") {
         return None;
     }
     Some(Meta { c: f[1].parse().ok()?, name: f[2].to_string(), from: f[3].parse().ok()?, to: f[4].parse().ok()? })
@@ -210,6 +524,9 @@ const STREAM_LEVEL: i32 = 1;
 /// Entry flags: a candidate; a slim transaction follows (else only its inputs' fingerprints).
 const E_CAND: u8 = 1;
 const E_SLIM: u8 = 2;
+/// A fingerprint entry's fingerprints are 5 bytes each (ixstream3). Without it they are the 8
+/// bytes of ixstream2, whose low 40 bits are the fingerprint.
+const E_FP5: u8 = 4;
 
 /// One reader's part: the span file it is writing and the block it is in.
 #[derive(Default)]
@@ -266,7 +583,7 @@ impl<'p> Tap<'p> {
         let cand = self.ix.bulk().is_some_and(|b| b.candidate(self.params, tx));
         let u32le = |b: &mut Vec<u8>, v: usize| b.extend_from_slice(&(v as u32).to_le_bytes());
         bytes.extend_from_slice(&pos.to_le_bytes());
-        bytes.push(if cand { E_CAND } else { 0 } | if self.slim { E_SLIM } else { 0 });
+        bytes.push(if cand { E_CAND } else { 0 } | if self.slim { E_SLIM } else { E_FP5 });
         // The entry's length, filled in below.
         let at = bytes.len();
         u32le(bytes, 0);
@@ -290,7 +607,7 @@ impl<'p> Tap<'p> {
             }
         } else {
             for i in &tx.inputs {
-                bytes.extend_from_slice(&fp(&i.prevout.txid.0, i.prevout.vout).to_le_bytes());
+                bytes.extend_from_slice(&fp(&i.prevout.txid.0, i.prevout.vout).to_le_bytes()[..5]);
             }
         }
         let len = (bytes.len() - at - 4) as u32;
@@ -310,7 +627,7 @@ impl<'p> Tap<'p> {
     /// Every block was read: the stream is complete.
     pub(crate) fn finish(&self) -> Result<()> {
         let tmp = self.dir.join("meta.tmp");
-        std::fs::write(&tmp, format!("ixstream2 {} {} {} {}\n", self.params.chain_no, self.name, self.from, self.to)).map_err(io)?;
+        std::fs::write(&tmp, format!("ixstream3 {} {} {} {}\n", self.params.chain_no, self.name, self.from, self.to)).map_err(io)?;
         std::fs::rename(&tmp, self.dir.join(META)).map_err(io)
     }
 
@@ -326,8 +643,10 @@ struct StreamTx<'a> {
     pos: u32,
     cand: bool,
     slim: bool,
-    /// The inputs: 8 bytes each (a fingerprint), slim 36 (the outpoint).
+    /// The inputs: `width` bytes each: 5 (a fingerprint; 8 in an ixstream2 stream), slim 36
+    /// (the outpoint).
     ins: &'a [u8],
+    width: usize,
     rest: &'a [u8],
 }
 
@@ -357,19 +676,25 @@ impl<'a> StreamTx<'a> {
         let mut e = take(b, len)?;
         let slim = flags & E_SLIM != 0;
         let nin = take_u32(&mut e)? as usize;
-        let ins = take(&mut e, nin.checked_mul(if slim { 36 } else { 8 }).ok_or_else(short)?)?;
-        Ok(StreamTx { pos, cand: flags & E_CAND != 0, slim, ins, rest: e })
+        let width = if slim {
+            36
+        } else if flags & E_FP5 != 0 {
+            5
+        } else {
+            8
+        };
+        let ins = take(&mut e, nin.checked_mul(width).ok_or_else(short)?)?;
+        Ok(StreamTx { pos, cand: flags & E_CAND != 0, slim, ins, width, rest: e })
     }
 
     /// The fingerprints of the coins it spends.
     fn fps(&self) -> impl Iterator<Item = u64> + '_ {
-        let slim = self.slim;
-        self.ins.chunks_exact(if slim { 36 } else { 8 }).map(move |x| {
-            if slim {
-                fp(&x[..32], u32::from_le_bytes(x[32..36].try_into().unwrap()))
-            } else {
-                u64::from_le_bytes(x.try_into().unwrap())
-            }
+        let width = self.width;
+        self.ins.chunks_exact(width).map(move |x| match width {
+            36 => fp(&x[..32], u32::from_le_bytes(x[32..36].try_into().unwrap())),
+            5 => fp5(x),
+            // An ixstream2 entry: the 64 bits the fingerprint is the low 40 of.
+            _ => u64::from_le_bytes(x.try_into().unwrap()) & FP_MASK,
         })
     }
 
@@ -776,15 +1101,15 @@ impl ChainDb {
     }
 
     /// The live set: per fingerprint, how many rows the index's live table has for coins of it.
-    fn live_set(&self, c: u16, table: &str, stop: &AtomicBool) -> Result<Option<HashMap<u64, u32>>> {
-        let mut live: HashMap<u64, u32> = HashMap::new();
+    fn live_set(&self, c: u16, table: &str, limit: u64, stop: &AtomicBool) -> Result<Option<Live>> {
+        let mut live = Live::new(limit);
         let pre = c.to_be_bytes();
         let mut stopped = false;
         self.store(c).read(|r| {
             let mut n = 0u64;
             r.for_each_prefix(table, &pre, |k, _| {
                 if k.len() >= 38 {
-                    *live.entry(fp(&k[2..34], be_u32(k, 34))).or_insert(0) += 1;
+                    live.inc(fp(&k[2..34], be_u32(k, 34)));
                 }
                 n += 1;
                 if n.is_multiple_of(1 << 16) && stop.load(Ordering::Relaxed) {
@@ -858,12 +1183,27 @@ impl ChainDb {
         let t0 = Instant::now();
         let key = k_state(c, &format!("ix:{name}"));
         let next = || -> Result<u32> { Ok(self.indexed_to(c, name)?.map(|a| a + 1).unwrap_or(ix.start_height(params))) };
+        // Memory: half for the rows not yet written (the overlay), half for the live set.
+        let budget_mb: u64 = self.ixbulk.mem_mb.load(Ordering::Relaxed).checked_sub(1).unwrap_or_else(|| {
+            std::env::var("ARCADE_INIT_INDEX_MB").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| mem_total_mb() / 4)
+        });
+        let live_max = ((budget_mb << 19) / LIVE_BYTES).max(1 << 20);
         // The live set as of the index's height. The walk stands back from here on (the mark
         // above), but a batch of it begun before may still land: read again until nothing moved.
         note(format!("index init · {name}: reading the coins that carry rows"));
         let (from, mut live) = loop {
             let at = next()?;
-            let Some(live) = self.live_set(c, bulk.live_table(), stop)? else { return Ok(Ran::Stopped) };
+            // As the last write left it, when it saved the set (a start after a stop), else read whole.
+            let live = match load_live(&dir.join(LIVE_FILE), &resume_tag(name, at), live_max) {
+                Some(l) => {
+                    note(format!("index init · {name}: the coins that carry rows, as its last write saved them"));
+                    l
+                }
+                None => match self.live_set(c, bulk.live_table(), live_max, stop)? {
+                    Some(l) => l,
+                    None => return Ok(Ran::Stopped),
+                },
+            };
             if next()? == at {
                 break (at, live);
             }
@@ -883,11 +1223,6 @@ impl ChainDb {
             self.set_direct_progress(c, "ord", Some(PhaseProgress { state: 0, at: 0, of: (to - first + 1) as u64, unit: "blocks", note: String::new() }));
         }
         let span = (to - from + 1) as u64;
-        // Memory: half for the rows not yet written (the overlay), half for the live set.
-        let budget_mb: u64 = self.ixbulk.mem_mb.load(Ordering::Relaxed).checked_sub(1).unwrap_or_else(|| {
-            std::env::var("ARCADE_INIT_INDEX_MB").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| mem_total_mb() / 4)
-        });
-        let live_max = ((budget_mb << 19) / LIVE_BYTES).max(1 << 20);
         // One write holds the chain's writer for as long as it takes: at most FLUSH_MB of rows a write
         // (ARCADE_INDEX_INIT_FLUSH_MB), whatever the memory allows.
         let flush_mb: u64 = std::env::var("ARCADE_INDEX_INIT_FLUSH_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(FLUSH_MB);
@@ -903,12 +1238,15 @@ impl ChainDb {
         let over = Overlay::new();
         over.set_track_room((budget_mb << 18) as usize);
         let have = self.tables_in(c)?;
-        note(format!("index init · {name}: reading the keys the index already has"));
         let live_table = bulk.live_table();
+        // A start after a write that saved the filters takes them back (they know every key the
+        // store had then); else every stored key is read once.
+        let loaded = over.load_filters(&dir.join(FILTERS_FILE), &resume_tag(name, from));
+        note(format!("index init · {name}: {}", if loaded { "the key filters, as its last write saved them" } else { "reading the keys the index already has" }));
         // Each filter is sized from its table's rows (all chains'), scaled down when they would
         // take more than the room together (3 bytes a key); a filter grows when it fills.
         let mut counts = Vec::new();
-        for t in ix.tables() {
+        for t in ix.tables().into_iter().filter(|_| !loaded) {
             counts.push(if have.contains(t.name) { self.store(c).count(t.name)? } else { 0 });
         }
         let keys: u64 = ix.tables().iter().zip(&counts).map(|(t, n)| if t.name == live_table { 2 * n } else { *n }).sum();
@@ -948,21 +1286,52 @@ impl ChainDb {
         let reread = self.ixbulk.reread();
         let reread0 = self.index_init_reread_count();
         let misses0 = self.index_init_store_misses();
-        let (mut flushes, mut flushed_rows, mut flush_secs) = (0u32, 0u64, 0f64);
+        let runs0 = crate::ixdirect::RUN_READS.load(Ordering::Relaxed);
+        let (mut flushes, mut flushed_rows) = (0u32, 0u64);
+        // Time writing (and of it, cutting the index files' runs); cells: the note reads them between writes.
+        // The last write's figures (its line), for the note.
+        let last_write = std::cell::RefCell::new(String::new());
+        let (flush_secs, cut_secs, pre_secs) = (std::cell::Cell::new(0f64), std::cell::Cell::new(0f64), std::cell::Cell::new(0f64));
+        // Threads reading ahead the pages a write touches (crate::undo::prefetch); 0 or 1: none.
+        let prefetch_threads: usize = std::env::var("ARCADE_INDEX_INIT_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFETCH_THREADS);
         let mut last_flush = Instant::now();
+        // What the pass's time and reads go to (its note, so a running pass can be measured).
+        let (mut waited, mut gets, mut scans) = (0f64, 0u64, 0u64);
         // Write the overlay: one write transaction, every table in key order, with the index's height.
-        let mut flush = |over: &Overlay, stored: &mut u32, next: u32, note: &mut dyn FnMut(String)| -> Result<()> {
+        let mut flush = |over: &Overlay, stored: &mut u32, next: u32, note: &mut dyn FnMut(String), live: &Live| -> Result<()> {
             if next == *stored {
                 return Ok(());
             }
             let t = Instant::now();
             note(format!("index init · {name}: writing blocks {}..={} to the tables in key order (about {} MB of rows)", *stored, next - 1, over.bytes() >> 20));
             let was = *stored;
+            let tc = Instant::now();
             let dstate = match &direct {
                 Some(d) => Some(d.cut(over)?),
                 None => None,
             };
-            let rows = self.wstore(c)?.write(|w| {
+            cut_secs.set(cut_secs.get() + tc.elapsed().as_secs_f64());
+            let ws = self.wstore(c)?;
+            // The pages the write touches are read ahead from many threads while it runs (the
+            // write follows them in key order, the read-ahead runs ahead of it from 32 points at
+            // once); they only read the store as it was, and stop when the write is done.
+            let keys = if prefetch_threads > 1 { over.keys() } else { Vec::new() };
+            if prefetch_threads > 1 {
+                note(format!("index init · {name}: writing blocks {}..={} to the tables in key order (about {} MB of rows), its pages read ahead by {prefetch_threads} threads", *stored, next - 1, over.bytes() >> 20));
+            }
+            let (ops0, faults0) = (ws.page_ops(), thread_majflt());
+            let tw = Instant::now();
+            let ahead_done = std::sync::atomic::AtomicBool::new(false);
+            let (rows, ahead_secs) = std::thread::scope(|sc| {
+                let ahead = (prefetch_threads > 1).then(|| {
+                    let (ws, keys, done) = (&ws, &keys, &ahead_done);
+                    sc.spawn(move || {
+                        let tp = Instant::now();
+                        crate::undo::prefetch(ws, keys, prefetch_threads, Some(done));
+                        tp.elapsed().as_secs_f64()
+                    })
+                });
+                let rows = ws.write(|w| {
                 if let Some(s) = &dstate {
                     w.put(STATE, &dkey, s)?;
                 }
@@ -972,22 +1341,50 @@ impl ChainDb {
                     return Err(err(format!("the {name} index moved while its bulk build ran (at {at:?}, expected to write block {was} next)")));
                 }
                 over.flush(w)
-            })?;
+                });
+                ahead_done.store(true, Ordering::Relaxed);
+                (rows, ahead.map(|h| h.join().unwrap_or(0.0)).unwrap_or(0.0))
+            });
+            let rows = rows?;
+            pre_secs.set(pre_secs.get() + ahead_secs);
+            if let (Some(a), Some(b)) = (ops0, ws.page_ops()) {
+                let d = b.since(&a);
+                let line = format!(
+                    "index init · {name}: write of blocks {was}..={}: {rows} rows in {:.0}s; pages: {} new, {} copied, {} split, {} spilled, {} read back in, {} prefaulted; {} page faults read from disk",
+                    next - 1,
+                    tw.elapsed().as_secs_f64(),
+                    d.newly,
+                    d.cow,
+                    d.split,
+                    d.spill,
+                    d.unspill,
+                    d.prefault,
+                    thread_majflt().saturating_sub(faults0)
+                );
+                eprintln!("{} {line}", params.name);
+                *last_write.borrow_mut() = line;
+            }
             *stored = next;
+            // What a later start takes back instead of reading every stored key again.
+            if let Err(e) = save_live(&dir.join(LIVE_FILE), &resume_tag(name, next), live).and_then(|_| over.save_filters(&dir.join(FILTERS_FILE), &resume_tag(name, next))) {
+                eprintln!("{} index init · {name}: the resume files were not written: {e}", params.name);
+            }
             flushes += 1;
             flushed_rows += rows;
-            flush_secs += t.elapsed().as_secs_f64();
+            flush_secs.set(flush_secs.get() + t.elapsed().as_secs_f64());
             Ok(())
         };
         while h <= to {
             if stop.load(Ordering::Relaxed) {
                 if !self.ixbulk.crash_on_stop.load(Ordering::Relaxed) {
-                    flush(&over, &mut stored, h, note)?;
+                    flush(&over, &mut stored, h, note, &live)?;
                 }
                 return Ok(Ran::Stopped);
             }
+            let tw = Instant::now();
             crate::cpushare::pace();
             crate::pace::wait(c);
+            waited += tw.elapsed().as_secs_f64();
             let t = Instant::now();
             // A stretch of blocks under one read snapshot (kept short: a long-lived snapshot
             // holds back the store's reuse of pages while the chain writes).
@@ -1010,7 +1407,7 @@ impl ChainDb {
                     let mut entries = sbytes.as_slice();
                     for _ in 0..sn {
                         let st = StreamTx::next(&mut entries)?;
-                        if !(st.cand || st.fps().any(|f| live.contains_key(&f) || made.contains(&f))) {
+                        if !(st.cand || st.fps().any(|f| live.contains(f) || made.contains(&f))) {
                             continue;
                         }
                         // From the stream, cut down to what the index reads; else from its block.
@@ -1045,14 +1442,9 @@ impl ChainDb {
                         if t == table && k.len() >= 38 {
                             let f = fp(&k[2..34], be_u32(k, 34));
                             if was {
-                                if let Some(x) = live.get_mut(&f) {
-                                    *x -= 1;
-                                    if *x == 0 {
-                                        live.remove(&f);
-                                    }
-                                }
+                                live.dec(f);
                             } else {
-                                *live.entry(f).or_insert(0) += 1;
+                                live.inc(f);
                             }
                         }
                     });
@@ -1063,13 +1455,38 @@ impl ChainDb {
             h += n;
             batches += 1;
             self.ixbulk.store_misses.fetch_add(over.take_misses(), Ordering::Relaxed);
+            let (g, sc) = over.take_reads();
+            gets += g;
+            scans += sc;
             self.set_progress(c, |p| {
                 p.pass.at = (h - first) as u64;
-                p.pass.note = format!("{} coins carry rows · {} blocks written, {} MB of rows in memory", live.len(), stored - from, over.bytes() >> 20);
+                p.pass.note = format!(
+                    "{} coins carry rows · {} blocks written, {} MB of rows in memory · {} run-file reads",
+                    live.len(),
+                    stored - from,
+                    over.bytes() >> 20,
+                    crate::ixdirect::RUN_READS.load(Ordering::Relaxed) - runs0
+                );
             });
-            note(format!("index init · {name}: block {} of {to} ({} coins carry rows, {} MB of rows in memory)", h - 1, live.len(), over.bytes() >> 20));
+            note(format!(
+                "index init · {name}: block {} of {to} ({} coins carry rows, {} MB of rows in memory) · since its start: {} store gets ({} found nothing), {} store scans, {} spent values looked up, {} run-file reads, {} read from their blocks again; {:.0}s waiting for the drive or CPU, {:.0}s writing ({:.0}s of it cutting index-file runs; pages read ahead for {:.0}s beside it){}",
+                h - 1,
+                live.len(),
+                over.bytes() >> 20,
+                gets,
+                self.index_init_store_misses() - misses0,
+                scans,
+                self.index_init_counts().1 - values0,
+                crate::ixdirect::RUN_READS.load(Ordering::Relaxed) - runs0,
+                self.index_init_reread_count() - reread0,
+                waited,
+                flush_secs.get(),
+                cut_secs.get(),
+                pre_secs.get(),
+                last_write.borrow().split_once(": write of").map(|(_, w)| format!(" · last write of{w}")).unwrap_or_default()
+            ));
             if h > to || over.bytes() >= over_max || last_flush.elapsed() >= CHECKPOINT {
-                flush(&over, &mut stored, h, note)?;
+                flush(&over, &mut stored, h, note, &live)?;
                 last_flush = Instant::now();
                 if !filled && over.tracking_full() {
                     filled = true;
@@ -1083,9 +1500,9 @@ impl ChainDb {
             }
             if live.len() as u64 > live_max && h <= to {
                 // The set no longer fits its memory: the walk takes over from here (it needs none).
-                flush(&over, &mut stored, h, note)?;
+                flush(&over, &mut stored, h, note, &live)?;
                 self.ixbulk.gave_up.lock().unwrap().insert((c, name.to_string()));
-                let line = format!("index init · {name}: stopped at block {} of {to}: {} coins carry rows, more than ARCADE_INIT_INDEX_MB ({budget_mb}) holds; the walk goes on from there", h - 1, live.len());
+                let line = format!("index init · {name}: stopped at block {} of {to}: {} coins carry rows ({} MB), more than ARCADE_INIT_INDEX_MB ({budget_mb}) holds; the walk goes on from there", h - 1, live.len(), live.bytes() >> 20);
                 eprintln!("{} {line}", params.name);
                 let _ = self.init_add_timing(c, &line);
                 let _ = std::fs::remove_dir_all(&dir);
@@ -1098,7 +1515,7 @@ impl ChainDb {
             let sa = self.ixbulk.stop_after_writes.load(Ordering::Relaxed);
             if sa > 0 && batches >= sa && h <= to {
                 if !self.ixbulk.crash_on_stop.load(Ordering::Relaxed) {
-                    flush(&over, &mut stored, h, note)?;
+                    flush(&over, &mut stored, h, note, &live)?;
                 }
                 return Ok(Ran::Stopped);
             }
@@ -1115,9 +1532,9 @@ impl ChainDb {
         let (ran1, values1) = self.index_init_counts();
         let secs = t0.elapsed().as_secs_f64();
         let line = format!(
-            "index init · {name} pass: blocks {from}..={to} ({span}) in {secs:.1}s ({:.0} blocks/s), {} transactions through the index ({matter_txs} that matter, {} read from their blocks again), {} spent values looked up, {} coins carry rows; {flushed_rows} rows written in {flushes} sorted write{} ({flush_secs:.1}s); {} store reads found nothing (key filters: {} MB)",
-            span as f64 / secs.max(0.001), ran1 - ran0, self.index_init_reread_count() - reread0, values1 - values0, live.len(), if flushes == 1 { "" } else { "s" },
-            self.index_init_store_misses() - misses0, over.tracking_bytes() >> 20
+            "index init · {name} pass: blocks {from}..={to} ({span}) in {secs:.1}s ({:.0} blocks/s), {} transactions through the index ({matter_txs} that matter, {} read from their blocks again), {} spent values looked up, {} coins carry rows; {flushed_rows} rows written in {flushes} sorted write{} ({:.1}s); {} store reads found nothing (key filters: {} MB); {} run-file reads",
+            span as f64 / secs.max(0.001), ran1 - ran0, self.index_init_reread_count() - reread0, values1 - values0, live.len(), if flushes == 1 { "" } else { "s" }, flush_secs.get(),
+            self.index_init_store_misses() - misses0, over.tracking_bytes() >> 20, crate::ixdirect::RUN_READS.load(Ordering::Relaxed) - runs0
         );
         eprintln!("{} {line}", params.name);
         let _ = self.init_add_timing(c, &line);
@@ -1132,4 +1549,184 @@ fn mem_total_mb() -> u64 {
         .and_then(|t| t.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok())))
         .map(|kb| kb / 1024)
         .unwrap_or(4096)
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    /// The live set a write saves comes back whole for its own tag only, and not at all when the
+    /// file is cut short or changed.
+    #[test]
+    fn live_set_save_and_load() {
+        let dir = std::env::temp_dir().join(format!("arcade-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(LIVE_FILE);
+        let model: HashMap<u64, u32> = (0..50_000u64).map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) & FP_MASK, (i % 3) as u32 + 1 + if i % 9_000 == 0 { 300 } else { 0 })).collect();
+        let mut live = Live::new(0);
+        for (f, n) in &model {
+            live.add(*f, *n);
+        }
+        save_live(&path, &resume_tag("ord.v1", 42), &live).unwrap();
+        let back = load_live(&path, &resume_tag("ord.v1", 42), 0).expect("its own file");
+        assert_eq!(back.iter().collect::<HashMap<u64, u32>>(), model);
+        assert!(load_live(&path, &resume_tag("ord.v1", 43), 0).is_none());
+        // A version 1 file (64-bit fingerprints) is not read.
+        let mut v1 = std::fs::read(&path).unwrap();
+        v1[6] = 1;
+        let old = dir.join("resume.v1");
+        std::fs::write(&old, &v1).unwrap();
+        assert!(load_live(&old, &resume_tag("ord.v1", 42), 0).is_none());
+        let mut bytes = std::fs::read(&path).unwrap();
+        let n = bytes.len();
+        bytes[n - 20] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(load_live(&path, &resume_tag("ord.v1", 42), 0).is_none());
+        std::fs::write(&path, &bytes[..n - 30]).unwrap();
+        assert!(load_live(&path, &resume_tag("ord.v1", 42), 0).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    fn rng(x: &mut u64) -> u64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    fn same(live: &Live, model: &HashMap<u64, u32>) {
+        assert_eq!(live.len(), model.len());
+        assert_eq!(live.iter().collect::<HashMap<u64, u32>>(), *model);
+        for (f, n) in model {
+            assert_eq!(live.get(*f), *n);
+        }
+    }
+
+    /// Random rows added and taken away, against a hash map: counts past a byte, growth, coins
+    /// taken out (fingerprint 0 among them), and back to empty.
+    #[test]
+    fn live_matches_a_hash_map() {
+        for limit in [0u64, 3_000, 100] {
+            let mut live = Live::new(limit);
+            let mut model: HashMap<u64, u32> = HashMap::new();
+            let mut x = 0x1234_5678_9ABC_DEF1u64 ^ limit;
+            // Few enough keys that they are met again, close enough that their probing overlaps.
+            let key = |r: u64| match r % 4_000 {
+                0 => 0,
+                1 => FP_MASK,
+                k if k < 40 => k,
+                k => k.wrapping_mul(0x9E37_79B9_7F4A_7C15) & FP_MASK,
+            };
+            for op in 0..100_000u32 {
+                let r = rng(&mut x);
+                let f = key(r >> 8);
+                // The first 40 keys get many rows (past 254 and back); more adds than takes at
+                // first, more takes later.
+                let add = if f < 40 { r % 100 < 70 } else { (r % 100) < if op < 60_000 { 60 } else { 35 } };
+                if add {
+                    live.inc(f);
+                    *model.entry(f).or_insert(0) += 1;
+                } else {
+                    live.dec(f);
+                    if let Some(n) = model.get_mut(&f) {
+                        *n -= 1;
+                        if *n == 0 {
+                            model.remove(&f);
+                        }
+                    }
+                }
+                assert_eq!(live.contains(f), model.contains_key(&f));
+                if op % 5_000 == 0 {
+                    same(&live, &model);
+                }
+            }
+            same(&live, &model);
+            // One coin far past a byte, and back through it.
+            for _ in 0..1_000 {
+                live.inc(7);
+                *model.entry(7).or_insert(0) += 1;
+            }
+            assert!(model[&7] > 254);
+            same(&live, &model);
+            // Everything out again.
+            for (f, n) in model.clone() {
+                for left in (0..n).rev() {
+                    live.dec(f);
+                    assert_eq!(live.get(f), left);
+                }
+                model.remove(&f);
+                assert!(!live.contains(f));
+            }
+            same(&live, &model);
+            assert_eq!(live.len(), 0);
+            assert!(live.big.is_empty());
+            live.dec(5);
+            live.inc(0);
+            assert!(live.contains(0) && live.len() == 1);
+        }
+    }
+
+    /// A million coins take well under a hash map's memory: 6 bytes a slot, and with the most
+    /// coins allowed known, no more than [`LIVE_BYTES`] each when that many are held.
+    #[test]
+    fn live_is_small() {
+        let n = 1_000_000u64;
+        let mut live = Live::new(n);
+        let mut free = Live::new(0);
+        let mut map: HashMap<u64, u32> = HashMap::new();
+        for i in 0..n {
+            let f = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) & FP_MASK;
+            live.inc(f);
+            free.inc(f);
+            *map.entry(f).or_insert(0) += 1;
+        }
+        assert_eq!(live.len(), map.len());
+        let per_coin = live.bytes() as f64 / live.len() as f64;
+        assert!(per_coin <= LIVE_BYTES as f64, "{per_coin} bytes a coin");
+        // The map: 12 bytes of entry padded to 16, and a control byte, per slot it holds.
+        let map_bytes = map.capacity() * 17;
+        assert!(live.bytes() * 3 < map_bytes, "{} against {map_bytes}", live.bytes());
+        assert!(free.bytes() * 2 < map_bytes, "{} against {map_bytes}", free.bytes());
+    }
+
+    /// A stream entry of 8-byte fingerprints (ixstream2) and one of 5 (ixstream3) read as the
+    /// same 40-bit fingerprints [`fp`] gives.
+    #[test]
+    fn old_and_new_fingerprint_entries_read_alike() {
+        let coins: Vec<([u8; 32], u32)> = (0..50u8).map(|i| (std::array::from_fn(|j| (j as u8).wrapping_mul(31).wrapping_add(i.wrapping_mul(97)) ^ 0xA5), i as u32 * 3)).collect();
+        // What ixstream2 wrote: all 64 bits of the mix.
+        let fp64 = |t: &[u8; 32], v: u32| {
+            let a = u64::from_le_bytes(t[..8].try_into().unwrap());
+            let b = u64::from_le_bytes(t[8..16].try_into().unwrap());
+            (a ^ b.rotate_left(29)).wrapping_add((v as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        };
+        let entry = |flags: u8, width: usize| {
+            let mut ins = Vec::new();
+            for (t, v) in &coins {
+                ins.extend_from_slice(&fp64(t, *v).to_le_bytes()[..width]);
+            }
+            let mut b = Vec::new();
+            b.extend_from_slice(&9u32.to_le_bytes());
+            b.push(flags);
+            b.extend_from_slice(&(4 + ins.len() as u32).to_le_bytes());
+            b.extend_from_slice(&(coins.len() as u32).to_le_bytes());
+            b.extend_from_slice(&ins);
+            b
+        };
+        let want: Vec<u64> = coins.iter().map(|(t, v)| fp(t, *v)).collect();
+        assert!(want.iter().all(|f| *f <= FP_MASK));
+        assert!(coins.iter().any(|(t, v)| fp64(t, *v) > FP_MASK));
+        for (flags, width) in [(E_CAND, 8), (0, 8), (E_FP5, 5), (E_FP5 | E_CAND, 5)] {
+            let bytes = entry(flags, width);
+            let mut b = bytes.as_slice();
+            let st = StreamTx::next(&mut b).unwrap();
+            assert!(b.is_empty() && st.pos == 9 && !st.slim && st.cand == (flags & E_CAND != 0));
+            assert_eq!(st.fps().collect::<Vec<u64>>(), want);
+        }
+    }
 }
