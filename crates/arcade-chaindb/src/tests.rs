@@ -2104,6 +2104,8 @@ fn big_chain(g: &Block, n: u32, per: u32) -> Vec<Block> {
 /// on with its merges only) against the pass alone and step 1's own read (ARCADE_IX_ONE_PASS=0),
 /// on a file read at random, each from a cold page cache. Run by hand:
 /// `cargo test -p arcade-chaindb --release ix_one_pass_timing -- --ignored --nocapture`
+// Drops the page cache with posix_fadvise: Linux only (Windows and macOS have none).
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore]
 fn ix_one_pass_timing() {
@@ -2193,6 +2195,8 @@ fn ix_one_pass_timing() {
 /// the chain: each reader has ~2 whole spans a round (a Dogecoin round ~60), so the wait at
 /// each round's end weighs far more here than on a real chain. Run by hand:
 /// `cargo test -p arcade-chaindb --release ix_resume_timing -- --ignored --nocapture`
+// Drops the page cache with posix_fadvise: Linux only (Windows and macOS have none).
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore]
 fn ix_resume_timing() {
@@ -2271,6 +2275,8 @@ fn ix_resume_timing() {
 /// `cargo test -p arcade-chaindb --release stream_reads_timing -- --ignored --nocapture`
 /// (ARCADE_BENCH_BLOCKS, under 1000 as the test blocks are version 1, and ARCADE_BENCH_TXS
 /// for the chain's size).
+// Drops the page cache with posix_fadvise: Linux only (Windows and macOS have none).
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore]
 fn stream_reads_timing() {
@@ -2361,6 +2367,8 @@ mod ix;
 /// address order is random in coin order) that stay unspent; then ARCADE_BENCH_ABOVE blocks
 /// spending the oldest coins, connected after the target. Run by hand:
 /// `cargo test -p arcade-chaindb --release addr_coins_timing -- --ignored --nocapture`
+// Drops the page cache with posix_fadvise: Linux only (Windows and macOS have none).
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore]
 fn addr_coins_timing() {
