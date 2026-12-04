@@ -65,7 +65,8 @@ pub fn indexer_name(index: &str) -> &'static str {
 pub const INDEX_BEHIND: u32 = if cfg!(test) { 1 } else { 100 };
 
 /// An index added here that is still being built (its bulk pass or walk far below the tip): Some((its height, the
-/// chain's tip)). None once it follows the tip, and for an index with no height of its own.
+/// chain's tip)), or one on a copy that has no blocks yet. None once it follows the tip, and for an index with no height
+/// of its own.
 pub fn index_building(node: &Node, p: &ChainParams, ix: &str) -> Option<(Option<u32>, u32)> {
     // (Collections are read from the ord index as far as it goes.)
     let name = if ix == "collections" { "ord.v1" } else { indexer_name(ix) };
@@ -80,7 +81,9 @@ pub fn index_building(node: &Node, p: &ChainParams, ix: &str) -> Option<(Option<
         None if name == "ord.v1" => arcade_ledger::ord::ord_start(p)?.checked_sub(1)?,
         None => 0,
     };
-    (from + INDEX_BEHIND < tip).then_some((at, tip))
+    // A copy with no blocks yet (just added, or paused before its first), or one that hasn't reached the index's first
+    // block, has nothing to answer from either.
+    (tip == 0 || from + INDEX_BEHIND < tip || (at.is_none() && tip < from)).then_some((at, tip))
 }
 
 fn is_rider(ix: &str) -> bool {
