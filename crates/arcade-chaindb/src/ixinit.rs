@@ -24,7 +24,7 @@
 //! The same extract also writes the tx index of stored blocks in parallel (`write_txs_for`).
 
 use crate::coreimport::Sorted;
-use crate::db::{is_pruned, is_unspendable, ChainDb};
+use crate::db::{is_unspendable, ChainDb};
 use crate::schema::*;
 use arcade_chain::params::ChainParams;
 use arcade_chain::Tx;
@@ -184,9 +184,8 @@ pub(crate) fn read_blocks<S: Send>(
                     let hv = r.get(HEIGHT, &k_height(c, h))?.ok_or_else(|| err(format!("height {h} is not on the main chain")))?;
                     let b = be_u32(&hv, 32);
                     let txs: Vec<(u32, Vec<u8>)> = r.scan_prefix(BLOCK_TX, &k_block(c, b))?.into_iter().map(|(k, raw)| (be_u32(&k, k.len() - 4), raw)).collect();
-                    if txs.iter().any(|(_, raw)| is_pruned(raw)) {
-                        return Err(err(format!("block {h}'s transactions are not stored here (Shared storage)")));
-                    }
+                    // A pruned block's from its sealed copy, or fetched and checked against our header.
+                    let txs = db.block_bodies(params, b, txs)?;
                     f(&mut st, h, b, &txs)?;
                 }
                 Ok(())

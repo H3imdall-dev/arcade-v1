@@ -520,6 +520,50 @@ fn an_index_backfills_through_sealed_pruned_blocks() {
     }
 }
 
+/// A pruned block with no sealed copy here (Shared storage, a copy handed over): readers fetch it
+/// through the block fetcher, which arcaded points at the arcades that hold it and the coin's
+/// network. Only bytes of the block asked for are taken, and an index backfills through it.
+#[test]
+fn a_pruned_block_with_no_sealed_copy_is_fetched() {
+    let a = fixture();
+    let c = a.p.chain_no;
+    let cb1 = tx(&[], &[(5000, p2pkh(1))], 1);
+    let b1 = block(a.g.hash(), vec![cb1.clone()], 2);
+    let b2 = block(b1.hash(), vec![tx(&[], &[(1, p2pkh(9))], 2), tx(&[(cb1.txid, 0)], &[(4000, p2pkh(2))], 0)], 3);
+    a.db.connect_blocks(a.p, &[b1.clone(), b2.clone()]).unwrap();
+    a.db.add_indexer(c, std::sync::Arc::new(JournaledCount)).unwrap();
+    while a.db.backfill(a.p, "count", 1).unwrap() > 0 {}
+
+    let dir = tempfile::tempdir().unwrap();
+    let bdb = ChainDb::open(dir.path().join("c.mdbx")).unwrap();
+    bdb.connect_blocks(a.p, &[a.g.clone(), b1.clone(), b2.clone()]).unwrap();
+    let n = |h: &Block| bdb.header(c, &h.hash()).unwrap().unwrap().b;
+    bdb.prune_blocks(a.p, &[n(&b1), n(&b2)]).unwrap();
+    // A fetcher that hands back another block's bytes is refused.
+    let wrong = b2.encode();
+    bdb.set_block_fetcher(std::sync::Arc::new(move |_c, _h| Some(wrong.clone())));
+    assert!(bdb.block_raw(c, &b1.hash()).unwrap().is_none());
+    assert!(bdb.tx_raw(a.p, &cb1.txid).unwrap().is_none());
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetched: std::collections::HashMap<Hash256, Vec<u8>> = [(b1.hash(), b1.encode()), (b2.hash(), b2.encode())].into_iter().collect();
+    let count = asked.clone();
+    bdb.set_block_fetcher(std::sync::Arc::new(move |_c, h| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        fetched.get(h).cloned()
+    }));
+    assert_eq!(bdb.block_raw(c, &b1.hash()).unwrap().unwrap(), b1.encode());
+    assert_eq!(bdb.tx_raw(a.p, &cb1.txid).unwrap().unwrap(), (cb1.raw.clone(), n(&b1)));
+    let before = asked.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(bdb.tx_at(a.p, n(&b1), 0).unwrap().unwrap().txid, cb1.txid);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), before, "a block just fetched is kept, not fetched again");
+    bdb.add_indexer(c, std::sync::Arc::new(JournaledCount)).unwrap();
+    while bdb.backfill(a.p, "count", 1).unwrap() > 0 {}
+    assert_eq!(bdb.indexed_to(c, "count").unwrap(), a.db.indexed_to(c, "count").unwrap());
+    for h in 1..=2 {
+        assert_eq!(bdb.journal(c, 7, h).unwrap(), a.db.journal(c, 7, h).unwrap(), "block {h}");
+    }
+}
+
 /// A chain with spends across blocks, scripts paid twice in one tx, and paying-and-spending
 /// the same script in one tx.
 fn busy_chain(g: &Block, n: u32) -> Vec<Block> {

@@ -653,6 +653,25 @@ fn main() {
     // Pruned blocks of coins held sealed for Earn ARCADE read back from their sealed copies.
     node.chain.set_sealed_reader(arcseal::reader(Arc::downgrade(&node)));
     node.chain.set_sealed_journal_reader(arcseal::journal_reader(Arc::downgrade(&node)));
+    // A block whose body isn't here (pruned, Shared storage, no sealed copy): from the arcades that hold it, else the
+    // coin's network, checked against our own header (shares::fetch_raw_blocks, then ChainDb::sealed_raw).
+    {
+        let weak = Arc::downgrade(&node);
+        node.chain.set_block_fetcher(Arc::new(move |c, hash| {
+            if arcade_chaindb::db::STOPPING.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            let node = weak.upgrade()?;
+            let p: &'static arcade_chain::params::ChainParams = *arcade_chain::params::ALL_CHAINS.iter().find(|p| p.chain_no == c)?;
+            match shares::fetch_raw_blocks(&node, p, &[*hash]) {
+                Ok(mut raws) => raws.pop(),
+                Err(e) => {
+                    eprintln!("{}: block {hash} isn't here and couldn't be fetched: {e}", p.name);
+                    None
+                }
+            }
+        }));
+    }
     // The web port opens now too, before the chains: until api::set_ready below it answers every request 503
     // {"state": "starting"} at once (and once a stop begins, "stopping"), instead of not answering (ARCADE #25).
     let http_port: u16 = opt("--http-port").and_then(|v| v.parse().ok()).unwrap_or(8420);
