@@ -1135,7 +1135,10 @@ pub fn preview(node: &Node, id: &str) -> Result<Value, String> {
     v["caution"] = json!(caution);
     // The coin the fee is in (2026-11-21: a swap order giving ARCADE said "Network fee: 0 PEPtest"): the chain the
     // request is built on, a market order's the chain of what it gives.
-    let fee_chain = r["give"]["chain"].as_str().or(r["give"]["network"].as_str()).or(r["chain"].as_str()).and_then(crate::chains::find).unwrap_or(node.params);
+    // A market request keeps its legs under "market"; a swap's taker locks (and pays its fees on) what the order gets.
+    let m = &r["market"];
+    let paid = if m["op"] == "swap_take" { &m["get"] } else { &m["give"] };
+    let fee_chain = paid["chain"].as_str().or(paid["network"].as_str()).or(r["give"]["chain"].as_str()).or(r["give"]["network"].as_str()).or(r["chain"].as_str()).and_then(crate::chains::find).unwrap_or(node.params);
     v["fee_unit"] = json!(crate::explorer::unit(fee_chain));
     v["page_card"] = page_card(node, r["page"].as_str().unwrap_or(""));
     if r["kind"] == "fog" {

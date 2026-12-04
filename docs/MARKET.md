@@ -518,6 +518,21 @@ On test chains only, between two test arcades in a private network, from test ac
   and ord legs. Live: PEP for DGB, DD for PEP, SWPT (a test PRC-20) for DGB, an inscription for PEP; refunds
   of each side after its time, a token lock and a ledger-token lock each returned to their owner.
 - **One taker at a time:** an order is held for the taker who asked for its terms; a second is refused.
+- **Swap fees per chain (2026-12-04).** A lock holds 0.01 coin for its claim or refund (`htlc::SPEND_FEE`), and
+  both sides check that amount, so one side alone can't make it smaller. 0.01 coin is the right size where it
+  is the chain's own rate for a kB or less: the Dogecoin family, Kotia, DigiByte, and the ARCADE chain. On
+  Bitcoin, Litecoin, Bells, Junkcoin and any chain with a smaller fee rule it is far too much (0.01 BTC for a
+  claim), so **no new swap starts with a leg on those chains**: placing an order, giving a quote for an older
+  order and taking one are all refused with "swaps are not offered on <chain> yet", before anything locks. A
+  swap already locked still claims and refunds. Offering them needs the lock's fee carried in the order, so
+  both arcades agree on it (a versioned term, as `sized` was): not done yet.
+  - The transactions swaps, inscription sends and token sends build (`swaps::build`) no longer pay at least
+    0.01 coin on every chain. That floor is kept on the Dogecoin family and the ARCADE chain; elsewhere the
+    transaction pays for its size at the chain's own rate (`coinsend::fee_policy`). An inscription send on
+    Litecoin paid 1,000,000 sat for about 220 bytes; it now pays about 4,500.
+  - The approval card for a swap order or take shows what the swap costs that side beyond what it gives, in
+    the coin of the leg it locks (a maker's `give`, a taker's `get`): its lock transaction's fee, worked out
+    with one coin of the wallet's spent, plus what the lock holds for the claim. It said "Network fee: 0".
 - **The ARCADE chain's coin** (`arc`, `arctest`) as a leg, for any other leg. ARCADE's scripts take the P2SH
   hash lock and its signatures are V1.0's legacy ones, but its time locks are block heights only (no clock
   time). So an ARCADE lock ends at a height worked out from the swap's clock time and the chain's pace over
