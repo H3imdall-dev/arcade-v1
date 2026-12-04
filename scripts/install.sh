@@ -71,11 +71,14 @@ prebuilt() {
 }
 
 # --- the slow way: build from source --------------------------------------------------------------------------------
+# any_file PATH...: true if any one of the paths (globs already expanded) exists. Not `ls a b c`, which fails when any
+# one is missing: Ubuntu and Debian have only /usr/include/<arch>/gmp.h, so that check never passed there.
+any_file() { local f; for f in "$@"; do [ -e "$f" ] && return 0; done; return 1; }
 have_libclang() {
-  ls /usr/lib/llvm-*/lib/libclang*.so* /usr/lib*/libclang*.so* /usr/lib/*-linux-gnu/libclang*.so* >/dev/null 2>&1
+  any_file /usr/lib/llvm-*/lib/libclang*.so* /usr/lib*/libclang*.so* /usr/lib/*-linux-gnu/libclang*.so*
 }
 have_gmp() {
-  ls /usr/include/gmp.h /usr/include/*/gmp.h /usr/local/include/gmp.h >/dev/null 2>&1
+  any_file /usr/include/gmp.h /usr/include/*/gmp.h /usr/local/include/gmp.h
 }
 needs_tools() {
   ! command -v cc >/dev/null || ! command -v pkg-config >/dev/null || ! have_libclang || ! command -v cmake >/dev/null \
