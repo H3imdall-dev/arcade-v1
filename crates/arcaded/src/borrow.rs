@@ -279,6 +279,8 @@ struct State {
     resolved: Mutex<BTreeMap<String, (u64, Option<std::net::IpAddr>)>>,
     /// chain key -> lender host -> (named the agreed block when last compared, when)
     named: Mutex<BTreeMap<String, BTreeMap<String, (bool, u64)>>>,
+    /// chain key -> the wallet's coins as a lender reads them above the followed tip (the ARCADE chain, behind its headers)
+    ahead: Mutex<BTreeMap<String, Ahead>>,
 }
 
 static ST: LazyLock<State> = LazyLock::new(State::default);
@@ -1183,7 +1185,7 @@ fn stored_header(node: &Node, p: &ChainParams, h: u32) -> Option<(Hash256, Heade
 
 /// The height of a borrowed coin's block (None when it isn't one of ours, or isn't mined yet).
 pub fn coin_height(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<u32> {
-    coin(node, p, op).and_then(|c| c["h"].as_u64()).map(|h| h as u32)
+    coin_seen(node, p, op).and_then(|c| c["h"].as_u64()).map(|h| h as u32)
 }
 
 fn coin(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<Value> {
@@ -1192,7 +1194,7 @@ fn coin(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<Value> {
 
 /// A borrowed coin not spent yet: (script, value).
 pub fn unspent_coin(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<(Vec<u8>, u64)> {
-    let c = coin(node, p, op).filter(|c| c["sp"].is_null())?;
+    let c = coin_seen(node, p, op).filter(|c| c["sp"].is_null())?;
     Some((hex::decode(c["s"].as_str()?).ok()?, c["v"].as_u64()?))
 }
 
@@ -1575,6 +1577,7 @@ fn follow(node: Arc<Node>, p: &'static ChainParams, run: Arc<Run>) {
     let set = |s: String| *run.state.lock().unwrap() = s;
     // Chains start together: spread their first coin scans out a little.
     let mut next_scan = arcade_app::now() + (p.chain_no as u64 % 8) * 10;
+    let mut next_ahead = 0;
     while !run.stop.load(Ordering::Relaxed) {
         let w = watched(&node, p);
         let mut scripts: HashSet<Vec<u8>> = w.iter().map(|x| x.script.clone()).collect();
@@ -1597,6 +1600,19 @@ fn follow(node: Arc<Node>, p: &'static ChainParams, run: Arc<Run>) {
             }
         }
         refresh_trust(&node, p);
+        // Behind the checked headers (the ARCADE chain): the wallet's coins above the tip from a lender meanwhile.
+        if crate::arcborrow::is(p) && arcade_app::now() >= next_ahead {
+            if behind_by(&node, p).is_some() {
+                next_ahead = arcade_app::now() + AHEAD_AGAIN;
+                match scan_ahead(&node, p, &w) {
+                    Ok(n) if !n.is_empty() => *run.scan.lock().unwrap() = n,
+                    Ok(_) => {}
+                    Err(x) => *run.scan.lock().unwrap() = format!("coins above the followed tip: {x}"),
+                }
+            } else {
+                ST.ahead.lock().unwrap().remove(p.key);
+            }
+        }
         // Coins older than the floor: the lender's coin scan, once per watched set and floor.
         if !more && arcade_app::now() >= next_scan {
             if let Some(st) = state(&node, p.key) {
@@ -1808,6 +1824,10 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
         };
         connect(node, p, h + 1, &b, watch, Add::Next)?;
         h += 1;
+        // Tests: a slow follower, to stay behind its headers (tests/regtest/aborrowbehind.py).
+        if let Some(ms) = std::env::var("ARCADE_BORROW_TEST_SLOW_BLOCK_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
     }
     set(format!("Borrowed · block {h} of {their}"));
     Ok(h < their)
@@ -1831,6 +1851,159 @@ fn clear_chain_rows(node: &Node, key: &str) {
             });
         }
     }
+}
+
+// ---------------- coins above the followed tip (the ARCADE chain behind its headers) ----------------
+
+/// A borrowed ARCADE copy follows its blocks well behind the headers it has checked after a
+/// restart or a long time off (Kiko 2026-12-03: 1,186 blocks; her coins at 9978 and 10299 read 0
+/// while the followed tip was at 9524). Meanwhile the wallet's coins come from a lender: its coin
+/// scan names them, each one above the tip is checked against its block (whose id the checked
+/// headers give), and gettxout says which coins, these and the ones followed, are still unspent.
+/// Kept in memory only: the blocks followed replace it as they come.
+#[derive(Default, Clone)]
+struct Ahead {
+    /// When it was read.
+    at: u64,
+    /// Coins above `tip` (rows as the store keeps them, "src": "ahead").
+    add: HashMap<OutPoint, Value>,
+    /// Coins followed here that the lender says are spent since.
+    gone: HashSet<OutPoint>,
+}
+
+/// More blocks than this between the followed tip and the headers: behind.
+const BEHIND: u32 = 3;
+/// A reading of the coins above the tip is asked again after this many seconds.
+const AHEAD_AGAIN: u64 = 120;
+/// A reading older than this no longer counts (the balance reads "not known" until the next one).
+const AHEAD_STALE: u64 = 900;
+
+/// (followed tip, header height) when the borrowed ARCADE copy is behind its headers.
+fn behind_by(node: &Node, p: &ChainParams) -> Option<(u32, u32)> {
+    if !crate::arcborrow::is(p) || !is_borrowed(p.key) {
+        return None;
+    }
+    let tip = tip_of(node, p.key);
+    let top = crate::arcborrow::header_height()? as u32;
+    (top > tip + BEHIND).then_some((tip, top))
+}
+
+/// The reading of the coins above the tip, while it counts.
+fn ahead_now(node: &Node, p: &ChainParams) -> Option<Ahead> {
+    let mut all = ST.ahead.lock().unwrap();
+    if behind_by(node, p).is_none() {
+        all.remove(p.key);
+        return None;
+    }
+    all.get(p.key).filter(|a| arcade_app::now().saturating_sub(a.at) <= AHEAD_STALE).cloned()
+}
+
+/// Whether the wallet's figures on a borrowed ARCADE copy are behind its headers:
+/// {"tip": followed block, "headers": header height, "lent": the coins above the tip are a lender's checked reading,
+///  "lent_at": when it was read}. None when it is not behind (or not the borrowed ARCADE chain).
+pub fn behind(node: &Node, p: &ChainParams) -> Option<Value> {
+    let (tip, top) = behind_by(node, p)?;
+    let a = ahead_now(node, p);
+    Some(json!({"tip": tip, "headers": top, "lent": a.is_some(), "lent_at": a.map(|a| a.at)}))
+}
+
+/// coin_rows as the wallet sees it: with the coins above the tip a lender read, less the ones it says are spent.
+fn seen_rows(node: &Node, key: &str) -> Vec<(OutPoint, Value)> {
+    let mut rows = coin_rows(node, key);
+    let Some(p) = by_key(key) else { return rows };
+    let Some(a) = ahead_now(node, p) else { return rows };
+    let tip = tip_of(node, key) as u64;
+    for (op, c) in rows.iter_mut() {
+        if a.gone.contains(op) && c["sp"].is_null() {
+            c["sp"] = json!("ahead");
+        }
+    }
+    let have: HashSet<OutPoint> = rows.iter().map(|(op, _)| *op).collect();
+    rows.extend(a.add.iter().filter(|(op, c)| !have.contains(op) && c["h"].as_u64().unwrap_or(0) > tip).map(|(op, c)| (*op, c.clone())));
+    rows
+}
+
+/// coin() as the wallet sees it (seen_rows).
+fn coin_seen(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<Value> {
+    let a = ahead_now(node, p);
+    match coin(node, p, op) {
+        Some(mut c) => {
+            if a.is_some_and(|a| a.gone.contains(op)) && c["sp"].is_null() {
+                c["sp"] = json!("ahead");
+            }
+            Some(c)
+        }
+        None => a.and_then(|a| a.add.get(op).cloned()).filter(|c| c["h"].as_u64().unwrap_or(0) > tip_of(node, p.key) as u64),
+    }
+}
+
+/// One reading of the wallet's coins above the followed tip, from a lender (see Ahead). A note for the status.
+fn scan_ahead(node: &Node, p: &'static ChainParams, w: &[Watched]) -> Result<String, String> {
+    let Some((tip, top)) = behind_by(node, p) else {
+        ST.ahead.lock().unwrap().remove(p.key);
+        return Ok(String::new());
+    };
+    let addrs: Vec<&Watched> = w.iter().filter(|x| !x.address.is_empty()).collect();
+    let mut a = Ahead { at: arcade_app::now(), ..Default::default() };
+    if addrs.is_empty() {
+        ST.ahead.lock().unwrap().insert(p.key.to_string(), a);
+        return Ok(String::new());
+    }
+    let (lender, ans) = scan_ask(node, p, &addrs)?;
+    let found = match ans {
+        ScanAnswer::Waiting(n) => return Ok(format!("coins above block {tip}: queued at {lender}, asking again in {} min", n.max(60).div_ceil(60))),
+        ScanAnswer::Coins(f) => f,
+    };
+    // Above the tip, within the checked headers: each one against its block.
+    let todo: Vec<Found> = found.into_iter().filter(|c| c.height > tip && c.height <= top && coin(node, p, &c.op).is_none()).take(SCAN_MAX_COINS).collect();
+    let mut blocks: HashMap<u32, Block> = HashMap::new();
+    let mut cand: Vec<(OutPoint, Value)> = Vec::new();
+    for c in &todo {
+        let Some(wt) = addrs.iter().find(|x| x.address == c.address) else { continue };
+        if !blocks.contains_key(&c.height) {
+            if blocks.len() >= 50 {
+                blocks.clear();
+            }
+            let (b, h, _) = fetch_checked(node, p, &hash_at(node, p, None, c.height)?)?;
+            if h != c.height {
+                continue;
+            }
+            blocks.insert(c.height, b);
+        }
+        let b = &blocks[&c.height];
+        let Some(tx) = b.txs.iter().find(|t| t.txid == c.op.txid) else { continue };
+        let Some(out) = tx.outputs.get(c.op.vout as usize) else { continue };
+        if out.script_pubkey != wt.script || out.value != c.value {
+            let _ = node.app.event("borrow", &format!("{}: a coin the lender named does not match its block {}", p.name, c.height));
+            continue;
+        }
+        cand.push((c.op, json!({"v": out.value, "s": hex::encode(&out.script_pubkey), "a": wt.address, "h": c.height, "cb": tx.is_coinbase(), "sp": null, "sh": null, "src": "ahead"})));
+    }
+    // Unspent now, these and the wallet's coins followed here (the mempool left out): one batch.
+    let scripts: HashSet<String> = addrs.iter().map(|x| hex::encode(&x.script)).collect();
+    let followed: Vec<OutPoint> = coin_rows(node, p.key).into_iter().filter(|(_, c)| c["sp"].is_null() && c["s"].as_str().is_some_and(|s| scripts.contains(s))).map(|(op, _)| op).take(SCAN_MAX_COINS).collect();
+    let ask: Vec<OutPoint> = cand.iter().map(|(op, _)| *op).chain(followed.iter().copied()).collect();
+    if !ask.is_empty() {
+        let calls: Vec<Value> = ask.iter().map(|op| json!(["gettxout", [op.txid.to_hex(), op.vout, false]])).collect();
+        let outs = call(node, &lender, p, json!(calls))?;
+        if outs.len() != ask.len() {
+            return Err(format!("coins above block {tip}: {lender} answered {} of {} gettxout calls", outs.len(), ask.len()));
+        }
+        let unspent: Vec<bool> = outs.iter().map(|o| r(o).map(|v| !v.is_null())).collect::<Result<_, _>>()?;
+        for ((op, row), live) in cand.into_iter().zip(&unspent) {
+            if *live {
+                a.add.insert(op, row);
+            }
+        }
+        for (op, live) in followed.iter().zip(&unspent[ask.len() - followed.len()..]) {
+            if !live {
+                a.gone.insert(*op);
+            }
+        }
+    }
+    let note = format!("coins above block {tip} (headers at {top}): {} read from {lender}, {} followed coin{} spent since", a.add.len(), a.gone.len(), if a.gone.len() == 1 { "" } else { "s" });
+    ST.ahead.lock().unwrap().insert(p.key.to_string(), a);
+    Ok(note)
 }
 
 // ---------------- older coins: the lender's coin scan ----------------
@@ -2043,7 +2216,7 @@ fn tip_of(node: &Node, key: &str) -> u32 {
 /// The heights of the coins followed on borrowed chain `key` (0: not in a block yet), and its
 /// tip as last heard (coin control's list).
 pub fn coin_heights(node: &Node, key: &str) -> (std::collections::HashMap<OutPoint, u32>, u32) {
-    let h = coin_rows(node, key).into_iter().map(|(op, c)| (op, c["h"].as_u64().unwrap_or(0) as u32)).collect();
+    let h = seen_rows(node, key).into_iter().map(|(op, c)| (op, c["h"].as_u64().unwrap_or(0) as u32)).collect();
     (h, tip_of(node, key))
 }
 
@@ -2065,8 +2238,12 @@ pub fn balance(node: &Node, p: &ChainParams, script: &[u8]) -> Option<u64> {
     if !is_borrowed(p.key) {
         return None;
     }
+    // Behind its headers with no lender's reading of the coins above the tip yet: not known (never a 0 it can't stand by).
+    if behind(node, p).is_some_and(|b| b["lent"] != true) {
+        return None;
+    }
     let hs = hex::encode(script);
-    Some(coin_rows(node, p.key).iter().filter(|(_, c)| c["sp"].is_null() && c["s"] == hs.as_str()).map(|(_, c)| c["v"].as_u64().unwrap_or(0)).sum())
+    Some(seen_rows(node, p.key).iter().filter(|(_, c)| c["sp"].is_null() && c["s"] == hs.as_str()).map(|(_, c)| c["v"].as_u64().unwrap_or(0)).sum())
 }
 
 /// Coins a script can spend now on a borrowed chain: confirmed, mature, not spent by a waiting
@@ -2075,7 +2252,7 @@ pub fn spendable(node: &Node, p: &ChainParams, script: &[u8]) -> Vec<Utxo> {
     let hs = hex::encode(script);
     let tip = tip_of(node, p.key);
     let spent = pool_spent(p.key);
-    let mut out: Vec<Utxo> = coin_rows(node, p.key)
+    let mut out: Vec<Utxo> = seen_rows(node, p.key)
         .into_iter()
         .filter(|(op, c)| c["sp"].is_null() && c["s"] == hs.as_str() && !spent.contains(op))
         .filter(|(_, c)| !(c["cb"] == true && c["h"].as_u64().unwrap_or(0) as u32 + p.coinbase_maturity > tip))
@@ -2103,7 +2280,7 @@ pub fn knows_tx(node: &Node, p: &ChainParams, txid: &Hash256) -> bool {
     if ST.pool.lock().unwrap().get(p.key).is_some_and(|m| m.contains_key(txid)) {
         return true;
     }
-    coin_rows(node, p.key).iter().any(|(op, _)| op.txid == *txid)
+    seen_rows(node, p.key).iter().any(|(op, _)| op.txid == *txid)
 }
 
 /// borrow.coins: the wallet's coins on a borrowed chain.
@@ -2115,7 +2292,7 @@ pub fn coins(node: &Node, key: &str) -> R {
     let spent = pool_spent(p.key);
     // A multisig vault's coins are its own (crate::msigsvc), not the wallet's.
     let vaults: HashSet<String> = crate::msigsvc::scripts_on(node, p).iter().map(hex::encode).collect();
-    let rows: Vec<Value> = coin_rows(node, p.key)
+    let rows: Vec<Value> = seen_rows(node, p.key)
         .into_iter()
         .filter(|(_, c)| !c["s"].as_str().is_some_and(|s| vaults.contains(s)))
         .map(|(op, c)| json!({"txid": op.txid.to_hex(), "vout": op.vout, "value": c["v"],
@@ -2128,7 +2305,9 @@ pub fn coins(node: &Node, key: &str) -> R {
     let w = watched(node, p);
     let bal: u64 = rows.iter().filter(|c| c["spent_by"].is_null()).map(|c| c["value"].as_u64().unwrap_or(0)).sum();
     let t = trust_rec(node, p.key);
-    Ok(json!({"chain": p.key, "balance": bal, "coins": rows, "unconfirmed": unconfirmed, "trust": t["trust"], "trust_note": t["note"], "trust_hosts": t["hosts"],
+    let late = behind(node, p);
+    let bal = if late.as_ref().is_some_and(|b| b["lent"] != true) { Value::Null } else { json!(bal) };
+    Ok(json!({"chain": p.key, "balance": bal, "behind": late, "coins": rows, "unconfirmed": unconfirmed, "trust": t["trust"], "trust_note": t["note"], "trust_hosts": t["hosts"],
               "addresses": w.iter().map(|x| x.address.clone()).collect::<Vec<_>>(), "unit": crate::explorer::unit(p)}))
 }
 
@@ -2390,7 +2569,7 @@ pub fn status(node: &Node, key: &str) -> Option<Value> {
         .iter()
         .flat_map(|x| {
             let hs = hex::encode(&x.script);
-            coin_rows(node, p.key)
+            seen_rows(node, p.key)
                 .into_iter()
                 .filter(move |(op, c)| c["sp"].is_null() && c["s"] == hs.as_str() && !spent_now.contains(op))
                 .filter(|(_, c)| !(c["cb"] == true && c["h"].as_u64().unwrap_or(0) as u32 + p.coinbase_maturity > tip_now))
@@ -2398,7 +2577,7 @@ pub fn status(node: &Node, key: &str) -> Option<Value> {
                 .collect::<Vec<_>>()
         })
         .sum();
-    let coins_n = coin_rows(node, p.key).iter().filter(|(_, c)| c["sp"].is_null()).count();
+    let coins_n = seen_rows(node, p.key).iter().filter(|(_, c)| c["sp"].is_null()).count();
     let top = tips.iter().max().copied().unwrap_or(tip).max(tip);
     let scan = run.scan.lock().unwrap().clone();
     let arc = crate::arcborrow::is(p);
@@ -2582,7 +2761,7 @@ fn x_addr(node: &Node, p: &'static ChainParams, a: &str) -> R {
         };
     }
     let hs = hex::encode(&script);
-    let rows: Vec<(OutPoint, Value)> = coin_rows(node, p.key).into_iter().filter(|(_, c)| c["s"] == hs.as_str()).collect();
+    let rows: Vec<(OutPoint, Value)> = seen_rows(node, p.key).into_iter().filter(|(_, c)| c["s"] == hs.as_str()).collect();
     let mut hist: Vec<Value> = Vec::new();
     for (op, c) in &rows {
         hist.push(json!({"height": c["h"], "txid": op.txid.to_hex(), "received": c["v"], "sent": 0}));
