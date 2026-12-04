@@ -55,6 +55,11 @@ const LETGO_SECS: u32 = 2 * 60;
 /// Open orders here one asking arcade may hold at once, with every taker it carries (a website's visitors).
 const HOLDS_PER_PEER: usize = 3;
 
+/// The longest lock a maker's quote may ask a taker for (`maker_secs`): an honest maker sends [`maker_secs`] (4 h).
+/// The taker's own lock runs `taker_factor` times that, its refund closed until then, so a quote asking for years
+/// would freeze the taker's coins for years (2026-12-03 review, wallet-4).
+const MAKER_SECS_MAX: u64 = 24 * 3600;
+
 fn maker_secs() -> u32 {
     std::env::var("ARCADE_SWAP_TEST_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(4 * 3600)
 }
@@ -1458,7 +1463,13 @@ fn take_quoted(node: &Node, maker: &str, shown: Option<&Value>, quote: &Value) -
     }
     let secret: [u8; 32] = arcade_mesh::random::bytes();
     let id = hex::encode(Sha256::digest(secret));
-    let secs = quote["maker_secs"].as_u64().unwrap_or(4 * 3600) as u32;
+    let secs = match quote["maker_secs"].as_u64() {
+        None => 4 * 3600,
+        Some(v) if (1..=MAKER_SECS_MAX).contains(&v) => v as u32,
+        Some(v) => {
+            return Err(format!("the maker asks for a {} h lock (at most {} h): nothing was locked", v / 3600, MAKER_SECS_MAX / 3600));
+        }
+    };
     let f = taker_factor(&o);
     // The swap belongs to the account taking it now: every later lock, claim and refund signs with its keys.
     let account = node.app.active_account();
@@ -2218,6 +2229,27 @@ mod refund_watch_tests {
         assert_eq!(claim.inputs[0].prevout, OutPoint { txid: h256(&s["taker_lock"]["txid"]).unwrap(), vout: 1 });
     }
 
+    /// The taker's claim pushes the secret with OP_PUSHDATA4 (consensus takes it; only relay policy wants minimal
+    /// pushes, so a miner can put it in a block). The maker reads the secret off it all the same and takes the taker's
+    /// lock; before, it found no secret, called the swap "refunded" and the taker kept both (2026-12-03 review, wallet-3).
+    #[test]
+    fn a_claim_with_a_pushdata4_secret_is_answered() {
+        let t = setup();
+        let (mut s, b3, tsk) = ended_swap(&t);
+        step(&t.node, &mut s).unwrap();
+        assert_eq!(s["step"], "refunding");
+        let mut claim = taker_claim(&t, &s, &tsk);
+        let ss = claim.inputs[0].script_sig.clone();
+        let at = ss.windows(33).position(|w| w[0] == 32 && w[1..] == SECRET[..]).expect("the secret's direct push");
+        let mut odd = ss[..at].to_vec();
+        odd.extend_from_slice(&[0x4e, 32, 0, 0, 0]);
+        odd.extend_from_slice(&ss[at + 1..]);
+        claim.inputs[0].script_sig = odd;
+        mine(&t, &b3, vec![claim]);
+        step(&t.node, &mut s).unwrap();
+        assert_eq!(s["step"], "claimed", "{s}");
+    }
+
     /// The refund itself gets into a block: only then is the swap "refunded".
     #[test]
     fn a_refund_counts_once_a_block_holds_it() {
@@ -2313,5 +2345,35 @@ mod refund_watch_tests {
         mine(&t, &b3, vec![tx_of(&t.node, t.p, &h256(&s["refund_tx"]).unwrap()).unwrap()]);
         step(&t.node, &mut s).unwrap();
         assert_eq!(s["step"], "refunded");
+    }
+}
+
+#[cfg(test)]
+mod quote_time_tests {
+    use super::*;
+
+    fn quote(t: &crate::sitesvc::tests::T, secs: Value) -> Value {
+        let leg = |amount: &str| json!({"chain": t.p.key, "kind": "coin", "asset": null, "amount": amount});
+        json!({"order": {"id": "o1", "give": leg("500000000"), "get": leg("100000000")}, "maker_keys": {}, "maker_secs": secs})
+    }
+
+    /// A maker's quote sets how long the taker's own lock runs (twice its time, four times with an ARCADE leg), and
+    /// the taker's refund is closed until then. A quote asking for more than 24 h is refused before anything is
+    /// locked; before, a quote of 500,000,000 s froze the taker's coins for 31 years, and 3,000,000,000 s overflowed
+    /// (2026-12-03 review, wallet-4).
+    #[test]
+    fn a_quote_asking_for_too_long_a_lock_is_refused() {
+        let t = crate::sitesvc::tests::setup();
+        for secs in [json!(500_000_000u64), json!(3_000_000_000u64), json!(MAKER_SECS_MAX + 1), json!(0)] {
+            let e = take_quoted(&t.node, "maker", None, &quote(&t, secs.clone())).unwrap_err();
+            assert!(e.contains("nothing was locked") && e.contains("at most 24 h"), "{secs}: {e}");
+        }
+        assert!(list(&t.node, "swap").is_empty(), "no swap was started");
+        // An honest 4 h (and the 24 h limit itself) passes the time check: what stops it here is only that this test
+        // arcade has no wallet signed in.
+        for secs in [json!(4 * 3600), json!(MAKER_SECS_MAX)] {
+            let r = take_quoted(&t.node, "maker", None, &quote(&t, secs.clone()));
+            assert!(r.as_ref().err().is_none_or(|e| !e.contains("at most 24 h")), "{secs}: {r:?}");
+        }
     }
 }
