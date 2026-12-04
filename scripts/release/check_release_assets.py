@@ -289,15 +289,20 @@ def require_present(root: Path, names: list[str], errors: list[str]) -> None:
 def main(argv: list[str]) -> int:
     root = Path(argv[0]).resolve() if argv else Path(".").resolve()
     errors: list[str] = []
+    # A Linux-only release (the workflow's linux_only input) has no Windows files to require.
+    linux_only = env_flag("LINUX_ONLY")
+    windows = [] if linux_only else [
+        f"{WINDOWS}-setup.exe",
+        f"{WINDOWS}-setup.exe.sha256",
+        f"{WINDOWS}.zip",
+        f"{WINDOWS}.zip.sha256",
+        f"{WINDOWS}-binaries.sha256",
+        f"{WINDOWS}-payload.sha256",
+    ]
     require_present(
         root,
         [
-            f"{WINDOWS}-setup.exe",
-            f"{WINDOWS}-setup.exe.sha256",
-            f"{WINDOWS}.zip",
-            f"{WINDOWS}.zip.sha256",
-            f"{WINDOWS}-binaries.sha256",
-            f"{WINDOWS}-payload.sha256",
+            *windows,
             *LINUX,
             *(name + ".sha256" for name in LINUX),
         ],
@@ -307,7 +312,8 @@ def main(argv: list[str]) -> int:
         if not Path(str(tar) + ".sha256").is_file():
             add(errors, f"missing {tar.name}.sha256")
     check_sha256_files(root, errors)
-    check_authenticode(root, errors)
+    if not linux_only:
+        check_authenticode(root, errors)
     check_minisign(root, errors)
     check_gpg(root, errors)
     if errors:
