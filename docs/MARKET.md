@@ -403,6 +403,11 @@ stay in the daemon. The original's `/r/book/<id>` keeps its exact shape so pages
    as a pure function with its vectors; the runner in the daemon; the watcher; the P2SH script check in
    the shared mempool; borrowed-chain rules; a fee plan for pre-signed spends (several fee levels, or an
    output a child can pay for).
+   - A refund is watched until a block holds it. A swap whose refund is sent is at `refunding`, and at
+     `refunded` only once the refund is in a block. A maker at `refunding` whose lock is claimed after all
+     (the taker's claim won over the refund) reads the secret off that claim and claims the taker's lock,
+     which lasts longer. Check: a maker's refund sent, the taker's claim mined in its place, the maker
+     ends at `claimed`.
    - One lock pair per fill: the lister's daemon accepts any amount from `min` to what is left, at the
      order's price or better, and keeps what is left across running fills, refunds and restarts.
 6. **Mesh market rooms (M).** `arcade-book`, presence, inbox and talk rooms in the original's form;

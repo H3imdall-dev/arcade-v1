@@ -573,7 +573,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 
 | method | route | needs | params | what |
 |---|---|---|---|---|
-| `swap.list` | `/api/v1/swap/list` | read | — | This arcade's own swaps (as maker or taker) and the step each is at. |
+| `swap.list` | `/api/v1/swap/list` | read | — | This arcade's own swaps (as maker or taker) and the step each is at (refunding: its refund is sent and its lock still watched; refunded: a block holds the refund). |
 | `swap.take` | `/api/v1/swap/take` | local | node, order, give?, get? | Take an order whole (node: the maker's arcade): the secret is made here and this wallet's leg locked; with the legs shown ({give, get}), only on exactly those terms. |
 
 ### Events
