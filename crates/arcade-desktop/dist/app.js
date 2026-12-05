@@ -980,6 +980,7 @@ $("w-aid-send").addEventListener("click", async () => {
       const r = await api("id.link_answer", { qr: code, send: true });
       msg($("w-aid-msg"), `Sent: ${r.tag ? "@" + r.tag : "your account"} opens in the browser on ${r.host}.`, "ok");
     } else if (kind === "sign") {
+      askNotePermission(); // from this click: its requests can then show as system notifications
       const r = await api("id.sign_pair", { qr: code, send: true });
       msg($("w-aid-msg"), `Paired with ${r.host}. When it asks you to sign, the request shows up here.`, "ok");
       aidSites();
@@ -1151,7 +1152,7 @@ async function aidPending() {
   if (fresh.length) {
     list.forEach((r) => aidShown.add(r.id));
     const what = fresh.length === 1 ? `${fresh[0].site || "A site"} asks you to sign` : `${fresh.length} signatures wait for you`;
-    const review = () => { if (wtab && !wtab.classList.contains("on")) wtab.click(); if ($("aid-modal").hidden && W.tab !== "functions") aidOpen(); };
+    const review = () => { askNotePermission(); if (wtab && !wtab.classList.contains("on")) wtab.click(); if ($("aid-modal").hidden && W.tab !== "functions") aidOpen(); };
     toast(`${what}. Nothing is signed until you approve it.`, { stay: true, actions: [["Review", review]] });
     systemNote(`${what}: open the Arcade to approve or refuse.`);
     if (wtab && wtab.classList.contains("on") && $("aid-modal").hidden && W.tab !== "functions") aidOpen();
@@ -1173,7 +1174,7 @@ function aidOpen() {
   $("aid-modal").hidden = false; aidSites();
 }
 function aidClose() { aidCamStop(); aidScreenStop(); $("aid-home").append($("aid-panel")); $("aid-modal").hidden = true; }
-$("w-aid-open").addEventListener("click", aidOpen);
+$("w-aid-open").addEventListener("click", () => { askNotePermission(); aidOpen(); });
 $("aid-close").addEventListener("click", aidClose);
 $("aid-modal").addEventListener("click", (e) => { if (e.target === $("aid-modal")) aidClose(); });
 setInterval(aidPending, 3000);

@@ -334,10 +334,15 @@ function followTx(chain, txid, what) {
   setTimeout(tick, 1500);
 }
 // A system notification as well, where the person allows them (used for what needs them: a signature to approve).
+// Shown only once allowed: browsers ignore (or block for good) a permission ask that no click started, so it is
+// asked from a click (askNotePermission), never from a timer.
 function systemNote(text) {
   try {
-    if (!("Notification" in window)) return;
-    if (Notification.permission === "granted") new Notification("Arcade", { body: text });
-    else if (Notification.permission !== "denied") Notification.requestPermission().then((p) => p === "granted" && new Notification("Arcade", { body: text }));
+    if ("Notification" in window && Notification.permission === "granted") new Notification("Arcade", { body: text });
   } catch { /* the notice in the window is enough */ }
+}
+// Ask once whether the Arcade may show system notifications; call it from a click handler only.
+function askNotePermission() {
+  try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {}); }
+  catch { /* the notice in the window is enough */ }
 }
