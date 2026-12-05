@@ -122,10 +122,7 @@
 
   async function act(kind, a, extra = {}) {
     try {
-      // Likes, comments and ratings count from every chain (acts are read from each ledger chain kept here, by the card txid),
-      // so they work on the app of any chain (2026-11-28). A tip pays the publisher in the home coin: home apps only.
-      const tipsHome = `Tips work on ${HOME.name} apps for now.`;
-      if (kind === "tip" && a.chain !== HOME.key) throw new Error(tipsHome);
+      if (a.chain !== HOME.key) throw new Error(`likes, comments and tips work on ${HOME.name} apps for now`);
       const r = await api("feed.act", { kind, target: a.txid, ...extra });
       note(`${kind} sent (fee ${PEP(r.fee)}); it counts once it's in a block.`);
       return true;
