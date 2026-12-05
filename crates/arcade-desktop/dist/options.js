@@ -162,8 +162,9 @@ async function refreshSysinfo() {
     return h("tr", {}, h("td", {}, label), h("td", { translate: ["cpu", "version", "os", "arch"].includes(k) ? "no" : null }, val),
       h("td", { class: "muted" }, k === "seal" ? "measured" : "reported"));
   });
-  // Each disk the record's disk total sums (shown here only: their names are paths).
-  const disks = st.disks || [];
+  // Each disk the record's disk total sums (shown here only: their names are paths, so sysinfo.disks is Admin).
+  let disks = [];
+  try { disks = (await api("sysinfo.disks")).disks || []; } catch { /* an older arcade, or no admin access */ }
   if (disks.length > 1) disks.forEach((d) => rows.push(h("tr", { class: "si-disk" }, h("td", {}, d.home ? "· this arcade's disk" : "· another disk"),
     h("td", { translate: "no" }, `${d.label}: ${d.total_gb} GB, ${d.free_gb} GB free`), h("td", { class: "muted" }, "shown here only"))));
   $("o-si-rows").replaceChildren(...rows);

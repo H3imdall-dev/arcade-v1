@@ -785,18 +785,78 @@ fn facts_cached(node: &Node) -> Facts {
     f
 }
 
-/// Every disk this arcade can keep chains on (its own and the other mounted disks, one entry per disk, as the
-/// install dialog lists them), each (label, total bytes, free bytes, the arcade's own).
+/// Every disk this arcade can keep chains on (its own and the other mounted disks it may write to, as the install
+/// dialog lists them), each (label, total bytes, free bytes, the arcade's own). One entry per underlying disk: two
+/// mounts of one filesystem (btrfs subvolumes, bind mounts: each its own st_dev) count once.
 fn disks(node: &Node) -> Vec<(String, u64, u64, bool)> {
-    crate::chaindrive::drives(node)
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|d| Some((d["label"].as_str()?.to_string(), d["size"].as_u64()?, d["free"].as_u64()?, d["home"] == true)))
-                .filter(|d| d.1 > 0)
-                .collect()
-        })
-        .unwrap_or_default()
+    let list = crate::chaindrive::drives(node).as_array().cloned().unwrap_or_default();
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    unique_disks(&list, |d| {
+        let at = if d["home"] == true { node.home.clone() } else { std::path::PathBuf::from(d["id"].as_str()?) };
+        disk_key(&mountinfo, &at)
+    })
+}
+
+/// `drives` entries kept for the disk total: writable (`ok`), not empty, and the first of each `key` (the arcade's own
+/// disk comes first). An entry without a key is kept as its own disk.
+fn unique_disks(list: &[Value], key: impl Fn(&Value) -> Option<String>) -> Vec<(String, u64, u64, bool)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for d in list {
+        let (Some(label), Some(size), Some(free)) = (d["label"].as_str(), d["size"].as_u64(), d["free"].as_u64()) else { continue };
+        if size == 0 || d["ok"] != true {
+            continue;
+        }
+        if let Some(k) = key(d) {
+            if !seen.insert(k) {
+                continue;
+            }
+        }
+        out.push((label.to_string(), size, free, d["home"] == true));
+    }
+    out
+}
+
+/// What tells disks apart: the block device the filesystem holding `at` was mounted from (/proc/self/mountinfo; the
+/// same for every subvolume and bind mount of it), else its st_dev (or the volume serial on Windows).
+fn disk_key(mountinfo: &str, at: &std::path::Path) -> Option<String> {
+    let at = std::fs::canonicalize(at).unwrap_or_else(|_| at.to_path_buf());
+    mount_source(mountinfo, &at).map(|s| format!("src:{s}")).or_else(|| crate::chaindrive::dev_of(&at).map(|d| format!("dev:{d}")))
+}
+
+/// The source (a /dev/ block device) of the mount holding `at`, from /proc/self/mountinfo's text: the longest mount
+/// point above it, the later of two on the same point (it covers the earlier one).
+fn mount_source(mountinfo: &str, at: &std::path::Path) -> Option<String> {
+    let unescape = |s: &str| {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+                out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
+                i += 4;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let mut best: Option<(usize, String)> = None;
+    for line in mountinfo.lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        let Some(dash) = f.iter().position(|x| *x == "-") else { continue };
+        let (Some(mnt), Some(src)) = (f.get(4), f.get(dash + 2)) else { continue };
+        let mnt = std::path::PathBuf::from(unescape(mnt));
+        if !at.starts_with(&mnt) {
+            continue;
+        }
+        let depth = mnt.components().count();
+        if best.as_ref().is_none_or(|(d, _)| depth >= *d) {
+            best = Some((depth, unescape(src)));
+        }
+    }
+    best.map(|b| b.1).filter(|s| s.starts_with("/dev/"))
 }
 
 /// The disks summed: a computer with a second disk for chains reports both (the record's form is unchanged).
@@ -897,12 +957,15 @@ pub fn status(node: &Node) -> Value {
         "sent_at": last.as_ref().filter(|m| on && m["off"] != true).and_then(|m| m["at"].as_u64()),
         "bytes": preview.to_string().len(),
         "seal": {"sealed_bytes": sealed, "needs_bytes": SEAL_MIN_BYTES, "measured": seal_speed().is_some()},
-        // Shown here only (names are paths): each disk the record's disk_gb sums.
-        "disks": disks(node).into_iter().map(|(label, total, free, own)| json!({"label": label, "total_gb": round_disk_gb(total), "free_gb": round_disk_gb(free.min(total)), "home": own})).collect::<Vec<_>>(),
         "reported": ["cpu", "cores", "ram_gb", "gpus", "disk_gb", "os", "arch", "version"],
         "measured": ["seal"],
         "never": ["host name", "user names", "paths", "serial numbers", "MAC addresses", "IP addresses", "other software"],
     })
+}
+
+/// `sysinfo.disks` (Admin: their names are mount paths, never in a Read answer): each disk the record's disk_gb sums.
+pub fn disks_status(node: &Node) -> Value {
+    json!({"disks": disks(node).into_iter().map(|(label, total, free, own)| json!({"label": label, "total_gb": round_disk_gb(total), "free_gb": round_disk_gb(free.min(total)), "home": own})).collect::<Vec<_>>()})
 }
 
 /// Background: while on, send at start (once a seal speed is known, or START_WAIT after start), on a change of a
@@ -1031,6 +1094,47 @@ fn machine_line(r: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #67: btrfs subvolumes (each its own st_dev) and bind mounts of one disk are one disk in the total;
+    /// a disk this arcade can't write to isn't counted.
+    #[test]
+    fn disks_are_counted_once_and_only_writable() {
+        let mi = "22 1 0:30 /@ / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,subvol=/@\n\
+                  23 22 0:31 /@home /home rw,relatime shared:2 - btrfs /dev/nvme0n1p2 rw,subvol=/@home\n\
+                  24 22 0:32 /@data /mnt/data rw,relatime shared:3 - btrfs /dev/nvme0n1p2 rw,subvol=/@data\n\
+                  25 22 8:17 / /media/me/Big\\040Disk rw,relatime shared:4 - ext4 /dev/sdb1 rw\n\
+                  26 22 8:17 /x /srv/x rw,relatime shared:5 - ext4 /dev/sdb1 rw\n\
+                  27 22 0:40 / /run/user/1000 rw shared:6 - tmpfs tmpfs rw\n";
+        let src = |p: &str| mount_source(mi, std::path::Path::new(p));
+        assert_eq!(src("/home/me/.arcade").as_deref(), Some("/dev/nvme0n1p2"));
+        assert_eq!(src("/mnt/data").as_deref(), Some("/dev/nvme0n1p2"), "another subvolume of the same disk");
+        assert_eq!(src("/media/me/Big Disk/arcade").as_deref(), Some("/dev/sdb1"), "an escaped space");
+        assert_eq!(src("/run/user/1000/x"), None, "not a block device: st_dev decides");
+        let tb = 1u64 << 40;
+        let list = vec![
+            json!({"id": "home", "label": "This arcade's drive", "size": tb, "free": tb / 2, "home": true, "ok": true}),
+            json!({"id": "/mnt/data", "label": "/mnt/data", "size": tb, "free": tb / 2, "home": false, "ok": true}),
+            json!({"id": "/media/me/Big Disk", "label": "/media/me/Big Disk", "size": 4 * tb, "free": tb, "home": false, "ok": true}),
+            json!({"id": "/srv/x", "label": "/srv/x", "size": 4 * tb, "free": tb, "home": false, "ok": true}),
+            json!({"id": "/media/me/ro", "label": "/media/me/ro", "size": 2 * tb, "free": tb, "home": false, "ok": false}),
+        ];
+        let key = |d: &Value| {
+            let at = if d["home"] == true { "/home/me/.arcade" } else { d["id"].as_str().unwrap() };
+            Some(format!("src:{}", mount_source(mi, std::path::Path::new(at)).unwrap_or_else(|| at.to_string())))
+        };
+        let d = unique_disks(&list, key);
+        assert_eq!(d.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["This arcade's drive", "/media/me/Big Disk"]);
+        assert_eq!(d.iter().map(|x| x.1).sum::<u64>(), 5 * tb);
+        assert!(d[0].3 && !d[1].3);
+    }
+
+    #[test]
+    fn status_leaves_disk_paths_out() {
+        let (_g, t) = crate::http::tests::node();
+        let st = status(&t.node);
+        assert!(st.get("disks").is_none(), "sysinfo.status is Read: mount paths stay out of it");
+        assert!(disks_status(&t.node)["disks"].is_array());
+    }
 
     fn key(n: u8) -> ed25519_dalek::SigningKey {
         ed25519_dalek::SigningKey::from_bytes(&[n; 32])
