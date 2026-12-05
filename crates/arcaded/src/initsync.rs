@@ -730,8 +730,19 @@ fn headers_round(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer, round: u32) 
     for pr in &peers {
         run.peer_tip.fetch_max(pr.version.start_height.max(0) as u32, Ordering::Relaxed);
     }
-    if let Some(first) = peers.first_mut() {
-        syncer.ensure_genesis(first).map_err(|e| format!("genesis: {e}"))?;
+    // The genesis block from the first peer that sends it. A peer that drops the asking (a node of
+    // another chain on that port, a broken node) leaves this round: it must not stop every round,
+    // as it did when only the first peer was asked (Junkcoin, 2026-12-05).
+    let mut genesis_err = None;
+    let mut i = 0;
+    while i < peers.len() && node.chain.tip(c).ok().flatten().is_none() {
+        match syncer.ensure_genesis(&mut peers[i]) {
+            Ok(_) => i += 1,
+            Err(e) => {
+                genesis_err = Some(format!("genesis: {}: {e}", peers[i].addr));
+                peers.remove(i);
+            }
+        }
     }
     // Arcades offering the chain over bk answer headers from their own checked chain. (Those
     // answering through a Core node send headers only with their blocks: no use here.)
@@ -743,12 +754,15 @@ fn headers_round(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer, round: u32) 
         .filter_map(|(_, addr, _, _)| crate::meshsource::MeshSource::dial_chain(node, &addr, p).ok().map(|s| (addr_group(&addr), s)))
         .collect();
     if peers.is_empty() && mesh.is_empty() {
-        return Err(format!("no {} peer or arcade reachable; retrying", p.name));
+        return Err(genesis_err.unwrap_or_else(|| format!("no {} peer or arcade reachable; retrying", p.name)));
     }
     if node.chain.tip(c).ok().flatten().is_none() {
         if let Some((_, m)) = mesh.first_mut() {
             syncer.ensure_genesis(m).map_err(|e| format!("genesis: {e}"))?;
         }
+    }
+    if node.chain.tip(c).ok().flatten().is_none() {
+        return Err(genesis_err.unwrap_or_else(|| "genesis: no source sent it".into()));
     }
     *run.source.lock().unwrap() = format!("init: headers from {} P2P peers and {} arcades", peers.len(), mesh.len());
     set(run, format!("init · headers (round {round}): from {} sources, then asking each for its tip", peers.len() + mesh.len()));
