@@ -221,6 +221,12 @@ pub fn sender(node: &Node, p: &'static ChainParams) -> Result<(String, Option<St
 /// One `arcd` record from the sender's key on ARCADE: `payload` is the whole record after the marker (version, type,
 /// data; tags::claim_payload and the like make it whole). Its txid and fee.
 pub fn send(node: &Node, payload: &[u8]) -> Result<(String, u64), String> {
+    send_on(node, payload).map(|(txid, fee, _)| (txid, fee))
+}
+
+/// [`send`], also giving the chain it was written on (installed or borrowed ARCADE: the one a follow-up such as
+/// tx.status must ask, not whichever stands in by then).
+pub fn send_on(node: &Node, payload: &[u8]) -> Result<(String, u64, &'static ChainParams), String> {
     let p = write_chain()?;
     let (_, _, sk) = sender(node, p)?;
     let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
@@ -234,7 +240,7 @@ pub fn send(node: &Node, payload: &[u8]) -> Result<(String, u64), String> {
         arcade_app::now() as u32, arcade_wallet::tx::ARCADE_CLASS_C_MAX)
         .map_err(|e| format!("could not build the record's transaction: {e}"))?;
     let (txid, fee) = crate::ownwait::send_arc(node, &tx)?;
-    Ok((txid.to_hex(), fee))
+    Ok((txid.to_hex(), fee, p))
 }
 
 /// [`send`], also paying `value` to `to` (an ARCADE address) in the same transaction: an A:// tip (crate::asocial).
@@ -878,12 +884,11 @@ pub fn a_profile_set(node: &Node, req: &Value) -> Result<Value, String> {
     if body.len() > arcade_ledger::aproto::MAX_PROFILE {
         return Err(format!("the profile is {} bytes; 1,000 at most", body.len()));
     }
-    let (txid, fee) = send(node, &arcade_ledger::aproto::payload(arcade_ledger::aproto::OP_PROFILE, body.as_bytes()))?;
+    let (txid, fee, on) = send_on(node, &arcade_ledger::aproto::payload(arcade_ledger::aproto::OP_PROFILE, body.as_bytes()))?;
     // Its wallet proofs go with it, by themselves (Martin 2026-11-18); when they can't yet, the background look sends
     // them later.
     let wallets = crate::walletproofs::publish(node, false).unwrap_or_else(|e| json!({"sent": false, "why": e}));
-    let chain = write_chain().map(|p| p.key).unwrap_or("arctest");
-    Ok(json!({"txid": txid, "fee": fee, "bytes": body.len(), "wallets": wallets, "chain": chain}))
+    Ok(json!({"txid": txid, "fee": fee, "bytes": body.len(), "wallets": wallets, "chain": on.key}))
 }
 
 /// `a.follow {tag}` / `a.unfollow {tag}`.
