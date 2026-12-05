@@ -93,7 +93,7 @@ async function webInvoke(name, args = {}) {
 // (crates/arcade-desktop/src/main.rs, answer_limit) gives up a little sooner with a clearer
 // message; API_SLOW is the same list as its SLOW_COMMANDS (a test there checks).
 const API_OUT = new Map();
-const API_SLOW = ["apps.install", "chains.add", "chains.copy_from_dir", "chains.copy_verify", "chains.index_add", "chains.index_remove", "chains.move", "chains.remove", "inscribe", "share.install", "update.check", "wallet.import"];
+const API_SLOW = ["apps.install", "ord.inscribe", "chains.add", "chains.copy_from_dir", "chains.copy_verify", "chains.index_add", "chains.index_remove", "chains.move", "chains.remove", "inscribe", "share.install", "update.check", "wallet.import"];
 function apiLimitMs(cmd, args) {
   if (cmd === "realtime.poll") return Math.min(Number(args.wait) || 0, 15000) + 45000;
   return API_SLOW.includes(cmd) ? 630000 : 135000;

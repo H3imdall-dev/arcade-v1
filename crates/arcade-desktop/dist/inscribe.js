@@ -1,0 +1,285 @@
+// Inscribe tab: ord inscriptions of any size (up to 400 kB a file) from this arcade's wallet: the Doginals way on a
+// chain the ord index reads by scriptSig, the Taproot way on Litecoin (docs/DOGINALS.md). Three views:
+//   Inscribe          files (dropped or picked), the chain, where they go, the full cost, then a yes;
+//   Jobs              inscriptions still going out or not all in blocks yet, with Stop;
+//   My inscriptions   everything inscribed from here, with a picture once a block holds it.
+// Several files go one after another: the next starts once a block holds the one before's first transaction (its
+// commit), so no row of waiting transactions grows past what the network takes (25). Each file, once started,
+// finishes on its own in the arcade (after a restart too); the ones not started yet wait for this window.
+"use strict";
+const INSC = (() => {
+  // Litecoin (and its testnet) is the Taproot ord kind: one commit, one reveal (docs/DOGINALS.md).
+  const CHAINS = { doge: "Dogecoin", pep: "Pepecoin", peptest: "Pepecoin testnet", dgb: "DigiByte", flop: "Flopcoin", wjk: "Wojakcoin", shic: "Shibacoin", ltc: "Litecoin", ltctest: "Litecoin testnet" };
+  const MAX = 400000;
+  const st = { mesh: false, view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map() };
+  // Pictures inscribed from this window, kept here (small ones in this browser too): a borrowed chain's index may
+  // not be readable here, and the picture is the file that was sent.
+  const OWN = "arcade.insc.pics";
+  const own = (() => { try { return JSON.parse(localStorage.getItem(OWN) || "{}"); } catch { return {}; } })();
+  const keepPic = (id, pic) => {
+    if (!pic || pic.length > 60000) return;
+    own[id] = pic;
+    const ids = Object.keys(own); while (ids.length > 40) delete own[ids.shift()];
+    try { localStorage.setItem(OWN, JSON.stringify(own)); } catch { /* full or private */ }
+  };
+  let built = false;
+
+  const unit = (k) => (typeof TICKERS !== "undefined" && TICKERS[k]) || k.toUpperCase();
+  const coins = (v, k) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${unit(k)}`;
+  const b64 = (bytes) => { let s = ""; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); };
+  // The content type by the file's ending, as ord names them; the browser's own word only for other endings (it
+  // varies by system: .js as application/x-javascript, .ogg as video/ogg, .md and .glb often none).
+  const TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif",
+    svg: "image/svg+xml", html: "text/html;charset=utf-8", htm: "text/html;charset=utf-8", js: "text/javascript", mjs: "text/javascript",
+    css: "text/css", json: "application/json", txt: "text/plain;charset=utf-8", md: "text/markdown;charset=utf-8",
+    mp3: "audio/mpeg", ogg: "audio/ogg", oga: "audio/ogg", wav: "audio/wav", mp4: "video/mp4", webm: "video/webm",
+    glb: "model/gltf-binary", gltf: "model/gltf+json", pdf: "application/pdf" };
+  const typeOf = (name, browser) => TYPES[(name.includes(".") ? name.split(".").pop() : "").toLowerCase()] || browser || "application/octet-stream";
+  const num = (name) => { const m = name.match(/\d+/); return m ? Number(m[0]) : null; };
+
+  // Number order when every name has a number (1, 2, 10), else the order they were added.
+  function ordered() {
+    const f = st.files.slice();
+    if (f.length > 1 && f.every((x) => num(x.name) !== null)) f.sort((a, b) => num(a.name) - num(b.name) || a.added - b.added);
+    return f;
+  }
+
+  function build() {
+    if (built) return;
+    built = true;
+    const root = $("inscribe");
+    root.replaceChildren(
+      h("h1", {}, "Inscribe"),
+      h("p", { class: "insc-sub" }, "Put files on chain for good as ordinals from this arcade's wallet: the Doginals way, or on Litecoin the Taproot way. You see the full cost before anything is signed."),
+      h("div", { class: "insc-views" },
+        ...[["inscribe", "Inscribe"], ["jobs", "Jobs"], ["mine", "My inscriptions"]].map(([v, t]) =>
+          h("button", { class: "insc-view" + (st.view === v ? " on" : ""), "data-v": v, onclick: () => show(v) }, t))),
+      h("div", { id: "insc-v-inscribe" }),
+      h("div", { id: "insc-v-jobs", hidden: true }),
+      h("div", { id: "insc-v-mine", hidden: true }));
+    drawInscribe();
+  }
+
+  function show(v) {
+    st.view = v;
+    document.querySelectorAll("#inscribe .insc-view").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
+    for (const x of ["inscribe", "jobs", "mine"]) $("insc-v-" + x).hidden = x !== v;
+    refresh();
+  }
+
+  async function chainsHere() {
+    try {
+      const l = await api("chains.list");
+      const list = (l.chains || l || []).filter((c) => CHAINS[c.key] && (c.installed || c.borrowed));
+      return list.map((c) => c.key);
+    } catch { return []; }
+  }
+
+  async function drawInscribe() {
+    const box = $("insc-v-inscribe");
+    const have = await chainsHere();
+    if (!st.chain || !have.includes(st.chain)) st.chain = have.includes("doge") ? "doge" : (have[0] || "");
+    const fileIn = h("input", { type: "file", multiple: true, hidden: true, onchange: (e) => add(e.target.files) });
+    const drop = h("div", { class: "insc-drop", tabindex: "0", role: "button",
+      onclick: () => fileIn.click(),
+      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileIn.click(); } },
+      ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); },
+      ondragleave: () => drop.classList.remove("over"),
+      ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); add(e.dataTransfer.files); } },
+      h("strong", {}, "Drop files here"), " or click to choose them", h("br"),
+      h("span", { class: "insc-hint" }, `Each file becomes one inscription, up to ${MAX.toLocaleString()} bytes. Named 1, 2, 3 …, they go in number order.`));
+    const sel = h("select", { id: "insc-chain", onchange: (e) => { st.chain = e.target.value; price(); } },
+      ...have.map((k) => h("option", { value: k, selected: k === st.chain }, CHAINS[k])));
+    const toOn = h("input", { type: "checkbox", id: "insc-to-on", onchange: (e) => { $("insc-to").hidden = !e.target.checked; price(); } });
+    const to = h("input", { type: "text", id: "insc-to", hidden: true, placeholder: "An address on the same chain", onchange: price });
+    box.replaceChildren(
+      have.length ? "" : h("p", { class: "note warn" }, "No chain that takes ord inscriptions from here is installed or borrowed. Add Dogecoin, Pepecoin, DigiByte, Flopcoin, Wojakcoin, Shibacoin or Litecoin under Chains & Coins."),
+      h("div", { class: "card insc-pad" }, drop, fileIn, h("div", { id: "insc-files", class: "insc-files" })),
+      h("div", { class: "card insc-pad" },
+        h("div", { class: "insc-two" },
+          h("label", {}, h("span", { class: "k" }, "Chain"), sel),
+          h("label", { class: "insc-check" }, toOn, " Inscribe to another address")),
+        to),
+      h("div", { class: "card insc-pad", id: "insc-review", hidden: true }),
+      h("p", { id: "insc-msg", class: "msg" }));
+    drawFiles();
+    price();
+  }
+
+  async function add(list) {
+    for (const f of Array.from(list || [])) {
+      if (f.size > MAX) { say("insc-msg", `${f.name} is ${f.size.toLocaleString()} bytes: at most ${MAX.toLocaleString()} a file.`, true); continue; }
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      const type = typeOf(f.name, f.type);
+      // Pictures as data: URLs (the window's CSP allows data:, not blob:).
+      const pic = type.startsWith("image/") ? `data:${type};base64,${b64(bytes)}` : null;
+      st.files.push({ name: f.name, type, bytes, data: b64(bytes), pic, added: performance.now() + Math.random() });
+    }
+    st.confirm = false;
+    drawFiles();
+    price();
+  }
+
+  function drawFiles() {
+    const box = $("insc-files");
+    if (!box) return;
+    box.replaceChildren(...ordered().map((f, i) => h("div", { class: "insc-file" },
+      h("span", { class: "insc-n" }, String(i + 1)),
+      f.pic ? h("img", { src: f.pic, alt: "" }) : h("span", { class: "insc-tile" }, (f.type.split("/")[1] || "file").slice(0, 5)),
+      h("div", { class: "insc-fname" }, h("div", {}, f.name), h("div", { class: "insc-hint" }, `${f.bytes.length.toLocaleString()} bytes · ${f.type}`)),
+      h("button", { class: "insc-x", title: "Remove", onclick: () => { st.files = st.files.filter((x) => x !== f); st.confirm = false; drawFiles(); price(); } }, "×"))));
+  }
+
+  async function price() {
+    const box = $("insc-review");
+    if (!box) return;
+    st.quotes = null;
+    if (!st.files.length || !st.chain) { box.hidden = true; return; }
+    box.hidden = false;
+    box.replaceChildren(h("p", { class: "insc-hint" }, "Working out the cost…"));
+    try {
+      const qs = [];
+      for (const f of ordered()) qs.push(await api("ord.inscribe_estimate", { chain: st.chain, data: f.data, encoding: "base64", contenttype: f.type }));
+      st.quotes = qs;
+      const sum = (k) => qs.reduce((a, q) => a + Number(q[k] || 0), 0);
+      let free = null;
+      try { const k = await api("wallet.keys", { chain: st.chain }); free = (k || []).reduce((a, x) => a + Number(x.free || 0), 0); } catch { /* no wallet yet */ }
+      const total = sum("total"), txs = sum("transactions"), rounds = qs.reduce((a, q) => a + Number(q.rounds || 1), 0);
+      const to = $("insc-to-on").checked ? $("insc-to").value.trim() : "";
+      const rows = [["Files", String(qs.length)], ["Data", `${sum("bytes").toLocaleString()} bytes in ${sum("pieces").toLocaleString()} pieces`],
+        ["Transactions", txs.toLocaleString()], ["Network fees", coins(sum("fee"), st.chain)], [`The coin each one sits on (${qs.length} ×)`, coins(sum("postage"), st.chain)],
+        ["Total", coins(total, st.chain)]];
+      if (free !== null) rows.push(["In your wallet", coins(free, st.chain)]);
+      const short = free !== null && free < total;
+      box.replaceChildren(
+        h("div", { class: "k" }, "Review"),
+        h("table", { class: "insc-cost" }, ...rows.map(([a, b]) => h("tr", {}, h("td", {}, a), h("td", {}, b)))),
+        h("p", { class: "insc-hint" }, `Goes to ${to || "this wallet"}. ` + (rounds > qs.length
+          ? `The network takes 25 waiting transactions at once, so this takes about ${rounds} blocks; the arcade sends the rest on its own, after a restart too.`
+          : "Each file goes out at once; the next starts when a block holds the one before.")),
+        short ? h("p", { class: "note warn" }, `Not enough ${unit(st.chain)}: ${coins(total - free, st.chain)} more is needed.`) : "",
+        st.confirm
+          ? h("div", { class: "row" },
+              h("button", { class: "primary", onclick: go }, `Yes, inscribe ${qs.length} file${qs.length === 1 ? "" : "s"} for ${coins(total, st.chain)}`),
+              h("button", { onclick: () => { st.confirm = false; price(); } }, "Not now"))
+          : h("div", { class: "row" }, h("button", { class: "primary", disabled: short || st.running, onclick: () => { st.confirm = true; price(); } }, st.running ? "Inscribing…" : "Inscribe")));
+    } catch (e) { box.replaceChildren(h("p", { class: "msg bad" }, e.message)); }
+  }
+
+  // One file after another: the next once a block holds the one before's commit.
+  async function go() {
+    const to = $("insc-to-on").checked ? $("insc-to").value.trim() : "";
+    st.queue.push(...ordered().map((f) => ({ ...f, chain: st.chain, to })));
+    st.files = []; st.confirm = false;
+    drawFiles(); price();
+    say("insc-msg", "Started. Follow it under Jobs; keep this window open until every file has started.");
+    run();
+  }
+
+  async function run() {
+    if (st.running) return;
+    st.running = true;
+    let last = null;
+    try {
+      while (st.queue.length) {
+        if (last) {
+          // Wait for a block to hold the last file's first transaction.
+          for (;;) {
+            const s = await api("ord.inscribe_status", { id: last }).catch(() => null);
+            if (!s || s.state === "stopped" || Number(s.in_blocks || 0) >= 1 || s.state === "confirmed") break;
+            await new Promise((r) => setTimeout(r, 20000));
+          }
+        }
+        const f = st.queue[0];
+        try {
+          const r = await api("ord.inscribe", { chain: f.chain, data: f.data, encoding: "base64", contenttype: f.type, to: f.to || undefined, name: f.name });
+          last = r.id;
+          if (f.pic) { st.pics.set(r.id, f.pic); keepPic(r.id, f.pic); }
+          st.queue.shift();
+        } catch (e) {
+          say("insc-msg", `${f.name}: ${e.message} (trying again in a minute)`, true);
+          await new Promise((r) => setTimeout(r, 60000));
+        }
+        if (st.view !== "inscribe") refresh();
+      }
+      say("insc-msg", "Every file has started. Each finishes on its own.");
+    } finally { st.running = false; }
+  }
+
+  async function drawJobs() {
+    const box = $("insc-v-jobs");
+    const all = (await api("ord.inscribe_list", { limit: 200 })).inscriptions || [];
+    const open = all.filter((j) => j.state === "waiting" || j.state === "sent");
+    box.replaceChildren(
+      st.queue.length ? h("p", { class: "note" }, `${st.queue.length} file${st.queue.length === 1 ? "" : "s"} waiting to start: ${st.queue.map((f) => f.name).join(", ")}`) : "",
+      open.length ? "" : h("p", { class: "insc-hint" }, "Nothing is going out now."),
+      ...open.map((j) => {
+        const sent = Number(j.sent || 0), total = Number(j.total || 1), mined = Number(j.in_blocks || 0);
+        const stop = h("button", { onclick: async () => {
+          if (stop.dataset.sure !== "1") { stop.dataset.sure = "1"; stop.textContent = "Stop it? Click again"; return; }
+          try { const r = await api("ord.inscribe_cancel", { id: j.id }); say("insc-jmsg", r.note || "Stopped."); } catch (e) { say("insc-jmsg", e.message, true); }
+          refresh();
+        } }, "Stop");
+        return h("div", { class: "card insc-job" },
+          h("div", { class: "insc-jhead" }, h("strong", {}, j.name || j.id.slice(0, 16) + "…"), h("span", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes`)),
+          h("div", { class: "insc-bar" }, h("i", { class: "m", style: `width:${100 * mined / total}%` }), h("i", { class: "s", style: `width:${100 * Math.max(0, sent - mined) / total}%` })),
+          h("div", { class: "insc-hint" }, `${mined} of ${total} in blocks · ${sent} sent · ${j.note || ""}`),
+          h("div", { class: "row" }, j.state === "waiting" ? stop : "", revealed(j) ? viewOn(j) : "", h("code", {}, j.id)));
+      }),
+      h("p", { id: "insc-jmsg", class: "msg" }));
+  }
+
+  async function drawMine() {
+    const box = $("insc-v-mine");
+    const all = (await api("ord.inscribe_list", { limit: 200 })).inscriptions || [];
+    if (!all.length) { box.replaceChildren(h("p", { class: "insc-hint" }, "Nothing inscribed from here yet.")); return; }
+    const badge = { confirmed: "inscribed", sent: "sent", waiting: "going out", stopped: "stopped" };
+    // A picture this arcade's own ord index doesn't hold yet (still being built, or not kept) came from an arcade keeping it.
+    const note = st.mesh ? h("p", { class: "insc-hint" }, "Some pictures here come from other arcades on the mesh: this arcade's own inscription index doesn't hold them yet (still being built, or not kept here).") : "";
+    box.replaceChildren(note, h("div", { class: "insc-grid" }, ...all.map((j) => {
+      const pic = st.pics.get(j.id) || own[j.id];
+      const img = pic ? h("img", { src: pic, alt: "" }) : h("span", { class: "insc-tile big" }, String(j.content_type || "").split("/")[1]?.slice(0, 5) || "file");
+      if (!pic && j.state === "confirmed" && String(j.content_type || "").startsWith("image/")) loadPic(j);
+      return h("div", { class: "card insc-cardi click", onclick: () => j.state === "confirmed" && openExplorer("inscription", j.id, j.chain) },
+        img,
+        h("div", {}, h("strong", {}, j.name || "inscription"), " ", h("span", { class: "pill" + (j.state === "confirmed" ? " ok" : j.state === "stopped" ? " bad" : "") }, badge[j.state] || j.state)),
+        h("div", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes`),
+        h("div", { class: "insc-id" }, h("code", {}, j.id.slice(0, 12) + "…" + j.id.slice(-6)),
+          h("button", { class: "insc-copy", onclick: (e) => { e.stopPropagation(); navigator.clipboard && navigator.clipboard.writeText(j.id); } }, "Copy"),
+          revealed(j) ? viewOn(j) : ""));
+    })));
+  }
+
+  // The first reveal is out (the commit and it: two sent), so the inscription has its id on the chain.
+  const revealed = (j) => j.state === "confirmed" || Number(j.sent || 0) >= 2;
+  // View on explorer: the Explorer tab, on the inscription's chain, at its page (until a block holds the first reveal,
+  // the ord index may not know it yet).
+  const viewOn = (j) => h("button", { class: "insc-copy", title: "Open this inscription in the Explorer tab", onclick: (e) => { e.stopPropagation(); openExplorer("inscription", j.id, j.chain); } }, "View on explorer");
+
+  async function loadPic(j) {
+    st.pics.set(j.id, "");
+    try {
+      const r = await api("explorer.inscription", { chain: j.chain, id: j.id });
+      const c = (r && r.content) || {};
+      // Small pictures come inline; bigger ones (and any from another arcade over 96 KB) as this arcade's /content/ link.
+      const d = c.data && c.data.startsWith("data:image/") ? c.data : c.kind === "image" && c.src ? c.src : "";
+      if (d) {
+        st.pics.set(j.id, d);
+        if (r._mesh) st.mesh = true;
+        if (st.view === "mine") drawMine();
+      }
+    } catch { /* not readable here yet */ }
+  }
+
+  async function refresh() {
+    build();
+    try {
+      if (st.view === "jobs") await drawJobs();
+      if (st.view === "mine") await drawMine();
+    } catch (e) { say("insc-msg", e.message, true); }
+  }
+
+  return { refresh };
+})();
+
+async function refreshInscribe() { await INSC.refresh(); }

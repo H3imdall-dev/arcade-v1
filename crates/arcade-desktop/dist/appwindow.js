@@ -25,7 +25,8 @@
   const appChain = frame.split("/")[4];
   let homeChain = null;
   const homeReady = api("chains.list").then((l) => { const h = (l.chains || l || []).find((c) => c.home); homeChain = h ? h.key : null; }).catch(() => {});
-  const WRITES = { inscribe: () => true, swap: (m) => m.op !== "items", seed: () => true, claim: () => true, owner: (m) => m.op === "send" };
+  // An ord inscription names its own chain on its card (format "ord"), so the app's own chain doesn't bind it; its status is a read.
+  const WRITES = { inscribe: (m) => m.op !== "status" && m.op !== "estimate" && m.format !== "ord", swap: (m) => m.op !== "items", seed: () => true, claim: () => true, owner: (m) => m.op === "send" };
   let appState = { state: "open", timeout: null, closesAt: null, inShell: false, card: null };
 
   const perms = async () => (id ? await api("apps.perms", { id }) : {});
@@ -63,6 +64,40 @@
   }
   const pep = homeCoins;
   let lastSend = 0;
+  // Litecoin's optional envelope fields from an app's request: metadata (any JSON) and a metaprotocol (text).
+  const ordExtra = (m) => {
+    const x = {};
+    if (m.metadata !== undefined && m.metadata !== null) x.metadata = m.metadata;
+    if (m.metaprotocol) x.metaprotocol = String(m.metaprotocol).slice(0, 520);
+    return x;
+  };
+  // An ord inscription (Doginals, or Litecoin's Taproot kind; any size up to 400 kB) on a chain the page names: the cost
+  // first, on a card. Litecoin also takes `metadata` (JSON, written as CBOR) and `metaprotocol`.
+  async function inscribeOrd(m) {
+    if (!(await walletGate("inscribe something as yours"))) throw new Error("Cancelled.");
+    const chain = String(m.chain || "").trim();
+    if (!chain) throw new Error("an ord inscription names its chain (doge, pep, peptest, dgb, flop, wjk, shic, ltc, ltctest)");
+    const encoding = m.encoding === "base64" ? "base64" : "";
+    const data = typeof m.data === "string" ? m.data : JSON.stringify(m.data);
+    const ctype = String(m.contenttype || "text/plain;charset=utf-8").slice(0, 255);
+    const size = encoding ? Math.floor(data.length * 3 / 4) : new TextEncoder().encode(data).length;
+    if (size > 400000) throw new Error("too large: an ord inscription here is at most 400,000 bytes");
+    const to = m.to ? String(m.to).trim() : "";
+    const extra = ordExtra(m);
+    const est = await api("ord.inscribe_estimate", { chain, data, encoding, contenttype: ctype, ...extra });
+    const amt = (v) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${est.unit}`;
+    const lines = [`${appName} asks to inscribe ${size.toLocaleString()} bytes of ${ctype} as an ordinal (${est.format === "ord" ? "ord, Taproot" : "Doginals"}) on ${est.chain}, for good.`];
+    if (extra.metaprotocol) lines.push(`Metaprotocol: ${extra.metaprotocol}.`);
+    if (extra.metadata !== undefined) lines.push(`With metadata: ${JSON.stringify(extra.metadata).slice(0, 160)}`);
+    if (m.note) lines.push(`“${String(m.note).slice(0, 200)}”`);
+    lines.push(`${est.transactions} transactions: network fees about ${amt(est.fee)}, and ${amt(est.postage)} on the coin that carries it${to ? ` (sent to ${to})` : " (yours)"}.`);
+    if (est.rounds > 1) lines.push(`They go out 25 at a time, so it takes about ${est.rounds} blocks; this arcade sends the rest on its own, after a restart too.`);
+    const yes = await oneCard(() => card("Inscribe this?", lines, "Inscribe"));
+    if (!yes) throw new Error("Cancelled.");
+    const r = await api("ord.inscribe", { chain, data, encoding, contenttype: ctype, to: to || undefined, name: m.name ? String(m.name).slice(0, 120) : undefined, ...extra });
+    return { id: r.id, txids: r.txids, sent: r.sent, total: r.total, state: r.state, note: r.note };
+  }
+
   // Wallet access: what uses the player's key asks first while the switch is off (Yes turns it on).
   async function walletGate(what) {
     const p = await perms();
@@ -261,6 +296,11 @@
       throw new Error("this arcade has no referee for that game yet: its state can be read, not written, here");
     },
     async inscribe(m) {
+      // An ord inscription's progress (format "ord"): read only, no card.
+      if (m.op === "status") return await api("ord.inscribe_status", { id: String(m.id || "") });
+      // An ord inscription's price before anything is signed: a read, no card.
+      if (m.op === "estimate") return await api("ord.inscribe_estimate", { chain: String(m.chain || ""), data: typeof m.data === "string" ? m.data : JSON.stringify(m.data), encoding: m.encoding === "base64" ? "base64" : "", contenttype: String(m.contenttype || "text/plain;charset=utf-8").slice(0, 255), ...ordExtra(m) });
+      if (m.format === "ord") return await inscribeOrd(m);
       if (!(await walletGate("inscribe something as yours"))) throw new Error("Cancelled.");
       const encoding = m.encoding === "base64" ? "base64" : "";
       const data = typeof m.data === "string" ? m.data : JSON.stringify(m.data);

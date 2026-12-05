@@ -467,10 +467,13 @@ function units(s, dec) {
   const whole = BigInt(p.slice(0, -dec)).toLocaleString(), frac = p.slice(-dec).replace(/0+$/, "");
   return frac ? `${whole}.${frac}` : whole;
 }
-function openExplorer(page, id) {
+// The Explorer tab at a page; with `chain`, on that chain (the Inscribe tab's View on explorer).
+function openExplorer(page, id, chain) {
   const b = document.querySelector('nav button[data-tab="explorer"]');
   if (!b || !window.arcadeExplorer) return;
-  b.click(); window.arcadeExplorer.go(page, id);
+  b.click();
+  if (chain && window.arcadeExplorer.open) window.arcadeExplorer.open(chain, page, id);
+  else window.arcadeExplorer.go(page, id);
 }
 
 async function refreshWallet() {
@@ -858,6 +861,7 @@ async function refreshOnce() {
     const tab = document.querySelector(".tab.on").id;
     if (tab === "wallet") await refreshWallet();
     if (tab === "mine") await refreshMine();
+    if (tab === "inscribe") await refreshInscribe();
     if (tab === "activity") await refreshActivity();
     if (tab === "options") { await refreshOptions(); refreshWebUi(); drawAccounts($("o-accs"), $("o-acc-msg"), false); }
   } catch (e) {

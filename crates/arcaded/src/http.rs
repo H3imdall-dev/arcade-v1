@@ -1043,8 +1043,8 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
                 &[
                     // The chain's bytes never change; bytes only arcades on the mesh vouch for are not kept by the browser.
                     ("Cache-Control", if vouched == crate::namesites::Vouched::Chain { "public, max-age=31536000, immutable".into() } else { "no-store".into() }),
-                    // As main's ord route: recursive inscriptions load their parts from here.
-                    ("Content-Security-Policy", ord_csp(node)),
+                    // Recursive inscriptions load their parts from this arcade's /content/ (and nothing else).
+                    ("Content-Security-Policy", ins_csp(port(node), r.headers.get("host").and_then(|v| v.as_str()))),
                     ("Access-Control-Allow-Origin", "*".into()),
                     ("Access-Control-Expose-Headers", "X-Arcade-Trust".into()),
                     // green: the chain's (or 2+ arcades agree); yellow: one arcade's word, not checked here.
@@ -1079,7 +1079,11 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
                     &r,
                     is_local,
                     if ct.is_empty() { "application/octet-stream" } else { &ct },
-                    &[("Content-Security-Policy", ord_csp(node)), ("Access-Control-Allow-Origin", "*".into()), ("X-Content-Type-Options", "nosniff".into())],
+                    &[
+                        ("Content-Security-Policy", ins_csp(port(node), r.headers.get("host").and_then(|v| v.as_str()))),
+                        ("Access-Control-Allow-Origin", "*".into()),
+                        ("X-Content-Type-Options", "nosniff".into()),
+                    ],
                     &bytes,
                 ),
                 None => respond(&mut s, "404 Not Found", "text/plain", &[], format!("{e}\n").as_bytes()),
@@ -1199,6 +1203,20 @@ fn serve_file(s: &mut TcpStream, r: &Req, bid: &[u8; 32], id: &str, f: &crate::a
 fn ord_csp(node: &Node) -> String {
     let me = format!("http://127.0.0.1:{}", node.http_port.get().copied().unwrap_or(8420));
     format!("sandbox allow-scripts allow-pointer-lock; default-src 'self' {me} data: blob:; script-src 'self' {me} 'unsafe-inline' 'unsafe-eval' data: blob:; style-src 'self' {me} 'unsafe-inline' data:; img-src 'self' {me} data: blob:; media-src 'self' {me} data: blob:; font-src 'self' {me} data:; connect-src 'self' {me} data: blob:; frame-src 'self' {me}; object-src 'none'; base-uri 'none'; form-action 'none'")
+}
+
+/// How an ord inscription (HTML, SVG, any type) is served: sandboxed (an opaque origin, scripts only), loading only
+/// this arcade's /content/<id> (where recursive inscriptions find their parts: kept here, or from the mesh on a borrowed
+/// chain), data: and blob:. By the name the viewer asked with (`host`, one clean host[:port] or none) and by 127.0.0.1.
+/// An http source also matches https, so a page behind a TLS proxy loads its parts too.
+fn ins_csp(port: u16, host: Option<&str>) -> String {
+    let mut c = format!("http://127.0.0.1:{port}/content/");
+    if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty() && h.len() <= 255 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))) {
+        if !h.eq_ignore_ascii_case(&format!("127.0.0.1:{port}")) {
+            c.push_str(&format!(" http://{h}/content/"));
+        }
+    }
+    format!("sandbox allow-scripts allow-pointer-lock; default-src {c} data: blob:; script-src {c} 'unsafe-inline' 'unsafe-eval' data: blob:; style-src {c} 'unsafe-inline' data:; img-src {c} data: blob:; media-src {c} data: blob:; font-src {c} data:; connect-src {c} data: blob:; frame-src {c}; object-src 'none'; base-uri 'none'; form-action 'none'")
 }
 
 fn ord_content(node: &Node, id: &str) -> Option<(String, Vec<u8>)> {
@@ -1561,6 +1579,24 @@ pub(crate) mod tests {
         assert!(!h.contains("Location") && !h.contains("Set-Cookie") && h.contains("Content-Security-Policy"), "{h}");
         let h = head("200 OK", "text/html; charset=utf-8", &[csp], 1);
         assert!(h.contains("Content-Type: text/html; charset=utf-8\r\n"), "{h}");
+    }
+
+    /// An inscription served from /content loads parts from this arcade's /content/ only, by the name it was asked
+    /// with and by 127.0.0.1; a Host header that isn't one clean name adds nothing.
+    #[test]
+    fn inscriptions_load_only_this_arcades_content() {
+        let c = ins_csp(8420, Some("192.168.1.31:8420"));
+        assert!(c.starts_with("sandbox allow-scripts allow-pointer-lock;"), "{c}");
+        for d in ["default-src", "script-src", "style-src", "img-src", "media-src", "font-src", "connect-src", "frame-src"] {
+            let v = c.split(';').map(str::trim).find(|x| x.starts_with(d)).unwrap_or_else(|| panic!("{d} in {c}"));
+            assert!(v.contains("http://127.0.0.1:8420/content/") && v.contains("http://192.168.1.31:8420/content/"), "{v}");
+            assert!(!v.contains("'self'") && !v.contains('*'), "{v}");
+        }
+        assert!(c.contains("object-src 'none'") && c.contains("form-action 'none'"));
+        assert_eq!(ins_csp(8420, Some("127.0.0.1:8420")).matches("/content/").count(), 8);
+        for bad in ["x.lan; script-src *", "a b", "x/y", ""] {
+            assert_eq!(ins_csp(8420, Some(bad)), ins_csp(8420, None), "{bad}");
+        }
     }
 
     /// A test arcade (crate::sitesvc's), one at a time across these tests: each maps a database,

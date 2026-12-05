@@ -14,7 +14,7 @@ include!(concat!(env!("OUT_DIR"), "/webui_files.rs"));
 /// The window's own rules, as the desktop app sets them (tauri.conf.json), and never inside
 /// another page's frame.
 pub(crate) const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-    img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; media-src 'self' blob: mediastream:; \
+    img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; media-src 'self' blob: mediastream: http://127.0.0.1:* http://localhost:*; \
     frame-src 'self' http://127.0.0.1:* http://localhost:*; connect-src 'self'; worker-src 'self' blob:; \
     frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 

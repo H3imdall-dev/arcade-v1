@@ -709,6 +709,11 @@ pub(crate) fn projected_row(node: &Node, p: &'static arcade_chain::params::Chain
     if crate::arcsvc::defined().is_some_and(|d| d.chain_no == p.chain_no) && crate::arcsvc::borrowed(p) {
         return projected_from_list(&crate::borrow::pool_txs(p), tx);
     }
+    // A borrowed coin chain has no pool here: its waiting transactions are the ones sent from here that no lender's
+    // block holds yet (crate::borrow::pool_txs). Counted in the local pool, every row read 1 and nothing ever waited.
+    if crate::borrow::is_borrowed(p.key) && !crate::arcsvc::defined().is_some_and(|d| d.chain_no == p.chain_no) {
+        return projected_from_list(&crate::borrow::pool_txs(p), tx);
+    }
     if crate::arcsvc::defined().is_some_and(|d| d.chain_no == p.chain_no) {
         let mut seen = std::collections::HashSet::new();
         let mut sum = 0usize;

@@ -1,0 +1,843 @@
+//! Ord inscriptions of any size on the scriptSig ord chains (Doginals: Dogecoin, Pepecoin, DigiByte, Flopcoin,
+//! Wojakcoin, Shibacoin: every chain the ord index reads the scriptSig way, arcade_ledger::ord `dialect`).
+//!
+//! arcade_wallet::ordwrite::doginal signs the whole inscription at once: a commit from this wallet's coins (kept free
+//! of inscriptions by crate::ordsafe, as every send), then reveals of 240-byte pieces, each spending the one before.
+//! Every signed transaction is written down before the first is broadcast (`dogiraw:`), and the journal (`dogij:`)
+//! keeps how many went out. They go out in order as far as the mempool chain allows (crate::chainlimit, 25 waiting in
+//! a row), and a background pass sends the rest as blocks take the earlier ones, after a restart too. Nothing is
+//! signed again: the same bytes, type, chain and address asked again finish the same inscription and never pay twice.
+//!
+//! The inscription lands on the last reveal's output (`postage`, to this wallet or `to`); its id is the first
+//! reveal's txid with "i0", as the ord index and every Doginals explorer show it.
+//!
+//! Litecoin (and its testnet) is the Taproot ord kind (arcade_wallet::ordtap, as ord-litecoin and chikun.market
+//! write it): one commit to a Taproot lock and one reveal carrying the whole body in its witness, up to Litecoin's
+//! 400,000 weight units (about 397 kB); postage 3,000 litoshis, the fee by vsize. Journal, sending, Stop and
+//! resume are the same; Stop before the reveal brings the commit's coin back by the key path.
+
+use crate::node::Node;
+use arcade_chain::params::ChainParams;
+use arcade_chain::Tx;
+use arcade_wallet::tx::Utxo;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
+
+const JOURNAL: &str = "dogij:";
+/// What `ord.inscribe` sends before it answers: the commit (which has to go at once, its coins still look free until
+/// then) and the first reveal. The rest goes from the background pass ([`run`]), as a borrowed chain's lender is a
+/// round trip per transaction (25 of them held the answer for minutes).
+const FIRST: usize = 2;
+const RAWS: &str = "dogiraw:";
+/// The largest body inscribed here: about 280 reveals, 12 rounds of 25 on Dogecoin.
+pub const MAX_BYTES: usize = 400_000;
+
+static GATE: Mutex<()> = Mutex::new(());
+
+fn locked<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+fn get(node: &Node, k: &str) -> Option<Vec<u8>> {
+    node.app.store.read(|r| r.get(arcade_app::META, k.as_bytes())).ok().flatten()
+}
+
+fn put(node: &Node, k: &str, v: &[u8]) -> Result<(), String> {
+    node.app.store.write(|w| w.put(arcade_app::META, k.as_bytes(), v)).map_err(|e| format!("the inscription couldn't be written down ({e}); nothing more was sent"))
+}
+
+fn journal(node: &Node, key: &str) -> Option<Value> {
+    get(node, &format!("{JOURNAL}{key}")).and_then(|v| serde_json::from_slice(&v).ok())
+}
+
+fn save(node: &Node, j: &Value) -> Result<(), String> {
+    put(node, &format!("{JOURNAL}{}", j["key"].as_str().unwrap_or("")), j.to_string().as_bytes())
+}
+
+fn journals(node: &Node) -> Vec<Value> {
+    let mut all: Vec<Value> = node
+        .app
+        .store
+        .read(|r| r.scan_prefix(arcade_app::META, JOURNAL.as_bytes()))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, v)| serde_json::from_slice(&v).ok())
+        .collect();
+    all.sort_by_key(|j| j["at"].as_u64().unwrap_or(0));
+    all
+}
+
+/// The signed transactions, commit first: each as a u32 length (little-endian) and its bytes.
+fn pack(txs: &[Vec<u8>]) -> Vec<u8> {
+    let mut v = Vec::new();
+    for t in txs {
+        v.extend_from_slice(&(t.len() as u32).to_le_bytes());
+        v.extend_from_slice(t);
+    }
+    v
+}
+
+fn unpack(b: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let (mut i, mut out) = (0, Vec::new());
+    while i < b.len() {
+        let n = u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize;
+        out.push(b.get(i + 4..i + 4 + n)?.to_vec());
+        i += 4 + n;
+    }
+    Some(out)
+}
+
+/// Whether `p` takes Taproot ord inscriptions (Litecoin), rather than Doginals.
+pub fn taproot(p: &ChainParams) -> bool {
+    arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord && p.format.segwit
+}
+
+/// Whether `p` takes ord inscriptions from here: a scriptSig ord chain (Doginals), or Litecoin's Taproot kind.
+fn writable(p: &ChainParams) -> Result<(), String> {
+    if arcade_ledger::ord::ord_start(p).is_none() || (arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord && !taproot(p)) {
+        return Err(format!("{} has no ord inscriptions written here (Doginals chains and Litecoin)", p.name));
+    }
+    Ok(())
+}
+
+/// The chain an inscription is written to: a scriptSig ord chain or Litecoin, installed or borrowed here.
+pub fn chain(node: &Node, key: &str) -> Result<&'static ChainParams, String> {
+    let p = crate::chains::find(key.trim()).ok_or_else(|| format!("unknown chain {key}"))?;
+    writable(p)?;
+    if !crate::borrow::is_borrowed(p.key) && !crate::chains::kept(node, p) {
+        return Err(format!("{} is neither installed nor borrowed here: inscribing spends this arcade's own coins of it", p.name));
+    }
+    Ok(p)
+}
+
+/// The fee rate and the change's dust limit an inscription is written at on `p` (Litecoin: never under 1 litoshi a
+/// vbyte, chikun.market's lowest).
+fn rates(p: &ChainParams) -> (u64, u64) {
+    let fp = crate::coinsend::fee_policy(p);
+    let rate = fp.fallback_per_kb.max(fp.floor_per_kb);
+    (if taproot(p) { rate.max(arcade_wallet::ordtap::MIN_PER_KB) } else { rate }, fp.dust)
+}
+
+/// [`rates`], except that Litecoin borrowed here pays what its lenders estimate (as a send does, and as chikun.market
+/// takes the network's recommended rate), never under 1 litoshi a vbyte.
+fn rates_at(node: &Node, p: &ChainParams) -> (u64, u64) {
+    let (rate, dust) = rates(p);
+    if taproot(p) && crate::borrow::is_borrowed(p.key) {
+        return (crate::borrow::fee_rate(node, p).max(arcade_wallet::ordtap::MIN_PER_KB), dust);
+    }
+    (rate, dust)
+}
+
+/// An envelope's optional fields, Litecoin only: metadata (ord tag 5, CBOR) and a metaprotocol (tag 7).
+#[derive(Clone, Debug, Default)]
+pub struct Extra {
+    pub metadata: Option<Vec<u8>>,
+    pub metaprotocol: Option<String>,
+}
+
+impl Extra {
+    /// From a request: `metadata` (any JSON, written as CBOR, as chikun.market does) and `metaprotocol` (text).
+    pub fn of(req: &Value) -> Extra {
+        Extra {
+            metadata: Some(&req["metadata"]).filter(|v| !v.is_null()).map(cbor),
+            metaprotocol: req["metaprotocol"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.metadata.is_none() && self.metaprotocol.is_none()
+    }
+
+    fn fields<'a>(&'a self, ctype: &'a str) -> arcade_wallet::ordtap::Fields<'a> {
+        arcade_wallet::ordtap::Fields { content_type: ctype.as_bytes(), metadata: self.metadata.as_deref(), metaprotocol: self.metaprotocol.as_deref().map(str::as_bytes) }
+    }
+}
+
+/// JSON as CBOR (RFC 8949): null, booleans, integers, floats (64-bit), text, arrays and maps with text keys.
+pub fn cbor(v: &Value) -> Vec<u8> {
+    fn head(o: &mut Vec<u8>, major: u8, n: u64) {
+        let m = major << 5;
+        match n {
+            0..=23 => o.push(m | n as u8),
+            24..=0xff => o.extend_from_slice(&[m | 24, n as u8]),
+            0x100..=0xffff => {
+                o.push(m | 25);
+                o.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            0x1_0000..=0xffff_ffff => {
+                o.push(m | 26);
+                o.extend_from_slice(&(n as u32).to_be_bytes());
+            }
+            _ => {
+                o.push(m | 27);
+                o.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+    }
+    fn put(o: &mut Vec<u8>, v: &Value) {
+        match v {
+            Value::Null => o.push(0xf6),
+            Value::Bool(b) => o.push(if *b { 0xf5 } else { 0xf4 }),
+            Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    head(o, 0, u);
+                } else if let Some(i) = n.as_i64() {
+                    head(o, 1, (-1 - i) as u64);
+                } else {
+                    o.push(0xfb);
+                    o.extend_from_slice(&n.as_f64().unwrap_or(0.0).to_be_bytes());
+                }
+            }
+            Value::String(t) => {
+                head(o, 3, t.len() as u64);
+                o.extend_from_slice(t.as_bytes());
+            }
+            Value::Array(a) => {
+                head(o, 4, a.len() as u64);
+                a.iter().for_each(|x| put(o, x));
+            }
+            Value::Object(m) => {
+                head(o, 5, m.len() as u64);
+                for (k, x) in m {
+                    head(o, 3, k.len() as u64);
+                    o.extend_from_slice(k.as_bytes());
+                    put(o, x);
+                }
+            }
+        }
+    }
+    let mut o = Vec::new();
+    put(&mut o, v);
+    o
+}
+
+/// What inscribing `body` costs on `p`: reveals and transactions, every fee, the inscription's coin (postage) and
+/// the total; how many blocks the reveals wait for at most (25 go out at a time).
+pub fn quote(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra) -> Result<Value, String> {
+    quote_at(p, ctype, body, x, rates(p).0)
+}
+
+/// [`quote`] at fee rate `per_kb`.
+fn quote_at(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) -> Result<Value, String> {
+    if body.len() > MAX_BYTES {
+        return Err(format!("at most {MAX_BYTES} bytes are inscribed at once here (this is {})", body.len()));
+    }
+    if taproot(p) {
+        return quote_tap(p, ctype, body, x, per_kb);
+    }
+    if !x.is_empty() {
+        return Err("metadata and a metaprotocol are written on Litecoin only: a Doginal carries its content type alone".into());
+    }
+    let postage = crate::swaps::POSTAGE;
+    let fees = arcade_wallet::ordwrite::doginal_fees(p, ctype, body, postage, per_kb)?;
+    // The commit: one or two coins in, the lock and the change out.
+    let commit = arcade_wallet::tx::fee_for_size(p, 10 + 2 * 148 + 2 * 34, per_kb);
+    let fee = commit + fees.iter().sum::<u64>();
+    let txs = fees.len() + 1;
+    Ok(json!({
+        "chain": p.key,
+        "unit": crate::explorer::unit(p),
+        "bytes": body.len(),
+        "content_type": ctype,
+        "pieces": body.len().div_ceil(arcade_wallet::ordwrite::PIECE),
+        "reveals": fees.len(),
+        "transactions": txs,
+        "fee": fee,
+        "postage": postage,
+        "total": fee + postage,
+        "fee_per_kb": per_kb,
+        "rounds": txs.div_ceil(crate::chainlimit::LIMIT),
+        "format": "doginals",
+    }))
+}
+
+/// A Litecoin quote: one commit and one reveal, the reveal's fee by its vsize (to a P2TR address, the longest usual
+/// output), the commit's for two inputs; the most one reveal takes (`max_bytes`, Litecoin's 400,000 weight units).
+fn quote_tap(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) -> Result<Value, String> {
+    use arcade_wallet::ordtap;
+    let f = x.fields(ctype);
+    let (reveal, weight) = ordtap::reveal_fee(p, &f, body, 34, per_kb)?;
+    // The commit: two coins in (Legacy at their largest), the lock (P2TR) and the change out.
+    let commit = arcade_wallet::tx::fee_for_size(p, 10 + 2 * 148 + 43 + 34, per_kb);
+    let fee = commit + reveal;
+    // To this wallet's Legacy address unless asked otherwise: Litecoin's dust limit there, 5,460 litoshis.
+    let postage = ordtap::postage_for(&[0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac]);
+    Ok(json!({
+        "chain": p.key,
+        "unit": crate::explorer::unit(p),
+        "bytes": body.len(),
+        "content_type": ctype,
+        "pieces": body.len().div_ceil(ordtap::PUSH),
+        "reveals": 1,
+        "transactions": 2,
+        "fee": fee,
+        "postage": postage,
+        "total": fee + postage,
+        "fee_per_kb": per_kb,
+        "fee_per_vbyte": per_kb as f64 / 1000.0,
+        "weight": weight,
+        "vsize": ordtap::vsize(weight),
+        "max_bytes": ordtap::max_body(p, &f),
+        "rounds": 1,
+        "format": "ord",
+    }))
+}
+
+/// The quote for a request: {chain, data, encoding?, contenttype, metadata?, metaprotocol?}.
+pub fn estimate(node: &Node, chain_key: &str, ctype: &str, body: &[u8], x: &Extra) -> Result<Value, String> {
+    let p = crate::chains::find(chain_key.trim()).ok_or_else(|| format!("unknown chain {chain_key}"))?;
+    writable(p)?;
+    quote_at(p, ctype, body, x, rates_at(node, p).0)
+}
+
+fn journal_key(sha: &str, chain: &str, ctype: &str, to: &str, x: &Extra) -> String {
+    let mut m = format!("{ctype}\n{to}");
+    // Metadata and a metaprotocol make another inscription (none: the key as before).
+    if !x.is_empty() {
+        m.push_str(&format!("\n{}\n{}", hex::encode(x.metadata.as_deref().unwrap_or_default()), x.metaprotocol.as_deref().unwrap_or("")));
+    }
+    let mix = hex::encode(&Sha256::digest(m.as_bytes())[..8]);
+    format!("{sha}:{chain}:{mix}")
+}
+
+/// Inscribe `body` (`ctype`) on `chain_key`, to `to` (an address of that chain; none: this wallet's own).
+/// `name`: the file's name, kept here for the Inscribe tab's list only (never on chain).
+pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Option<&str>, name: Option<&str>, x: &Extra) -> Result<Value, String> {
+    let p = chain(node, chain_key)?;
+    if body.len() > MAX_BYTES {
+        return Err(format!("at most {MAX_BYTES} bytes are inscribed at once here (this is {})", body.len()));
+    }
+    if !taproot(p) && !x.is_empty() {
+        return Err("metadata and a metaprotocol are written on Litecoin only: a Doginal carries its content type alone".into());
+    }
+    let to = to.map(str::trim).filter(|t| !t.is_empty());
+    locked(|| {
+        let (sk, pk) = crate::swaps::wallet_key(node, p)?;
+        let own = crate::swaps::p2pkh_of(&pk);
+        let to_script = match to {
+            Some(a) => arcade_ledger::address::script_for_address(p, a).ok_or_else(|| format!("that is not a {} address", p.name))?,
+            None => own.clone(),
+        };
+        let to_text = to.map(str::to_string).unwrap_or_else(|| arcade_ledger::address::base58check(p.p2pkh_version, &arcade_ledger::address::hash160(&pk.serialize())));
+        let sha = hex::encode(Sha256::digest(body));
+        let key = journal_key(&sha, p.key, ctype, &to_text, x);
+        if let Some(mut j) = journal(node, &key) {
+            // A commit that never went out (refused) whose coin is gone since: nothing of it is anywhere; void it.
+            if j["void"] != true && j["sent"].as_u64().unwrap_or(0) == 0 && !j["error"].is_null() {
+                let dead = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).and_then(|r| r.first().and_then(|c| Tx::parse_with(c, &p.format).ok())).is_some_and(|c| dead_commit(node, p, &c));
+                if dead {
+                    j["void"] = json!(true);
+                    j["stopped"] = json!(true);
+                    j["done"] = json!(true);
+                }
+            }
+            if j["void"] != true {
+                return advance(node, &mut j, FIRST);
+            }
+            // Never confirmed (its coin was spent first): kept in the list under its own key, and signed anew.
+            let old = format!("{key}~void~{}", j["at"].as_u64().unwrap_or(0));
+            if let Some(r) = get(node, &format!("{RAWS}{key}")) {
+                put(node, &format!("{RAWS}{old}"), &r)?;
+            }
+            j["key"] = json!(old);
+            save(node, &j)?;
+        }
+        let (per_kb, dust) = rates_at(node, p);
+        let (keys, change, coins) = wallet_coins(node, p)?;
+        let now = arcade_app::now() as u32;
+        // (commit, reveals, their txids, what the reveals pay, postage, format)
+        let (commit, reveals, rtxids, rfees, postage, format) = if taproot(p) {
+            let postage = arcade_wallet::ordtap::postage_for(&to_script);
+            let g = arcade_wallet::ordtap::inscribe(p, &sk, &keys, &coins, &change, &x.fields(ctype), body, &to_script, postage, per_kb, dust, now)?;
+            (g.commit, vec![g.reveal], vec![g.txid], g.reveal_fee, postage, "ord")
+        } else {
+            let g = arcade_wallet::ordwrite::doginal_from(p, &sk, &keys, &coins, &change, ctype, body, &to_script, crate::swaps::POSTAGE, per_kb, dust, now)?;
+            let fees = g.fees.iter().sum::<u64>();
+            (g.commit, g.reveals, g.txids, fees, crate::swaps::POSTAGE, "doginals")
+        };
+        // The commit goes first and must go now: until it is out, the coins it spends are still the wallet's.
+        let row = crate::msgsvc::projected_row(node, p, &commit);
+        if !crate::chainlimit::fits(row) {
+            return Err(format!("{} of this wallet's transactions are waiting in a row on {}; inscribe again after the next block", row.saturating_sub(1), p.name));
+        }
+        let commit_in: u64 = commit.inputs.iter().filter_map(|x| coins.iter().find(|c| c.outpoint == x.prevout).map(|c| c.value)).sum();
+        let commit_fee = commit_in.saturating_sub(commit.outputs.iter().map(|o| o.value).sum());
+        let mut raws = vec![commit.raw.clone()];
+        raws.extend(reveals.iter().cloned());
+        put(node, &format!("{RAWS}{key}"), &pack(&raws))?;
+        let mut txids = vec![commit.txid.to_hex()];
+        txids.extend(rtxids.iter().map(|t| t.to_hex()));
+        let mut j = json!({
+            "key": key, "chain": p.key, "content_type": ctype, "sha256": sha, "bytes": body.len(), "to": to_text,
+            "id": format!("{}i0", rtxids[0].to_hex()), "txids": txids, "total": raws.len(), "sent": 0, "waiting": 0,
+            "fee": commit_fee + rfees, "postage": postage, "done": false, "error": Value::Null,
+            "at": arcade_app::now(), "name": name.map(|n| n.chars().take(120).collect::<String>()), "format": format,
+            "metaprotocol": x.metaprotocol, "metadata_bytes": x.metadata.as_ref().map(Vec::len),
+        });
+        save(node, &j)?;
+        advance(node, &mut j, FIRST)
+    })
+}
+
+/// The commit's coins as wallet.send finds them (crate::coinsend::own_spend): every address kind of the wallet's key
+/// with the most to spend, each kind's own key, change to its preferred kind's address; coins carrying an inscription
+/// left out (crate::ordsafe). Borrowed chains from the lenders (crate::borrow::spendable), installed ones from here:
+/// not spent by a waiting transaction and not an immature coinbase.
+fn wallet_coins(node: &Node, p: &'static ChainParams) -> Result<(Vec<arcade_wallet::SecretKey>, Vec<u8>, Vec<Utxo>), String> {
+    let own = if crate::borrow::is_borrowed(p.key) && !crate::arcsvc::runs(p) {
+        crate::coinsend::own_spend(node, p, None, None, true, |sc| Ok(crate::borrow::spendable(node, p, sc)))?
+    } else {
+        let tip = node.chain.tip(p.chain_no).map_err(|e| e.to_string())?.map(|t| t.height).unwrap_or(0);
+        let arc = crate::arcsvc::runs(p);
+        crate::coinsend::own_spend(node, p, None, None, true, |sc: &[u8]| -> Result<Vec<Utxo>, String> {
+            let mut out = Vec::new();
+            for (op, value, _) in node.chain.coins_for_script(p, sc).map_err(|e| e.to_string())? {
+                let waiting = if arc { crate::arcsvc::spender(&op).is_some() || !crate::arcsvc::unspent(&op) } else { node.chain.mempool_spender(p.chain_no, &op).map_err(|e| e.to_string())?.is_some() };
+                if waiting || node.pending_spent.lock().unwrap().contains(&op) {
+                    continue;
+                }
+                if node.chain.coin(p, &op).map_err(|e| e.to_string())?.is_some_and(|c| c.coinbase && c.height + p.coinbase_maturity > tip) {
+                    continue;
+                }
+                out.push(Utxo { outpoint: op, value, script: sc.to_vec() });
+            }
+            Ok(out)
+        })?
+    };
+    let o = own.ok_or("this wallet has no address on that chain")?;
+    // A borrowed chain's lenders can list a coin a block after it was spent: never one an inscription sent from here
+    // already spends (its commit), or the new commit spends a coin that is gone and never confirms.
+    let used = own_spent(node, p);
+    let void = void_txids(node, p);
+    let coins = o.coins.into_iter().filter(|c| !used.contains(&c.outpoint) && !void.contains(&c.outpoint.txid)).collect();
+    Ok((o.keys, o.change.1, crate::ordsafe::keep_free(node, p, coins)))
+}
+
+/// The coins the commits of this arcade's inscriptions on `p` spend, for every one that went out (void ones too: their
+/// coin was spent by another transaction).
+fn own_spent(node: &Node, p: &ChainParams) -> std::collections::HashSet<arcade_chain::OutPoint> {
+    let mut out = std::collections::HashSet::new();
+    for j in journals(node).into_iter().filter(|j| j["chain"] == p.key && (j["sent"].as_u64().unwrap_or(0) > 0 || j["void"] == true)) {
+        let Some(raws) = get(node, &format!("{RAWS}{}", j["key"].as_str().unwrap_or(""))).and_then(|b| unpack(&b)) else { continue };
+        if let Some(tx) = raws.first().and_then(|r| Tx::parse_with(r, &p.format).ok()) {
+            out.extend(tx.inputs.iter().map(|i| i.prevout));
+        }
+    }
+    out
+}
+
+/// The transactions of this arcade's void inscriptions on `p`: never on the chain, so a pool that took one (a lender
+/// still installing, say) may list its outputs, which are no coins at all.
+fn void_txids(node: &Node, p: &ChainParams) -> std::collections::HashSet<arcade_chain::Hash256> {
+    journals(node)
+        .into_iter()
+        .filter(|j| j["chain"] == p.key && j["void"] == true)
+        // Those a block holds (`mined`, counted in order) are on the chain; a Litecoin stop after a refused reveal
+        // names its void ones (the reveal only).
+        .flat_map(|j| match j["void_txids"].as_array() {
+            Some(v) => v.clone(),
+            None => j["txids"].as_array().map(|t| t.iter().skip(j["mined"].as_u64().unwrap_or(0) as usize).cloned().collect()).unwrap_or_default(),
+        })
+        .filter_map(|t| t.as_str().and_then(|t| arcade_chain::Hash256::from_hex(t).ok()))
+        .collect()
+}
+
+/// Whether commit `tx` can never confirm: a coin it spends was spent by another transaction in a block, or is an
+/// output of a void inscription's transaction.
+fn dead_commit(node: &Node, p: &ChainParams, tx: &Tx) -> bool {
+    let void = void_txids(node, p);
+    tx.inputs.iter().any(|i| void.contains(&i.prevout.txid)) || spent_elsewhere(node, p, tx)
+}
+
+/// Whether a coin the commit `tx` spends is spent by another transaction in a block (the Explorer's lookup: a
+/// lender's, on a borrowed chain). Such a commit never confirms.
+fn spent_elsewhere(node: &Node, p: &ChainParams, tx: &Tx) -> bool {
+    tx.inputs.iter().any(|i| {
+        crate::explorer::handle(node, "explorer.tx", &json!({"chain": p.key, "txid": i.prevout.txid.to_hex()})).ok().is_some_and(|v| {
+            v["outputs"].as_array().and_then(|o| o.iter().find(|o| o["vout"].as_u64() == Some(i.prevout.vout as u64))).is_some_and(|o| {
+                o["spent_by"]["txid"].as_str().is_some_and(|t| t != tx.txid.to_hex())
+            })
+        })
+    })
+}
+
+fn known(node: &Node, p: &'static ChainParams, tx: &Tx) -> bool {
+    crate::ownwait::where_is(node, p, tx) != crate::ownwait::Where::Neither
+}
+
+/// Send what fits, in order, from the first not yet out: at most `max` this call (the rest by [`run`]).
+fn advance(node: &Node, j: &mut Value, max: usize) -> Result<Value, String> {
+    if j["done"] == true {
+        let mut v = view(node, j);
+        v["note"] = json!("already inscribed: nothing was sent again");
+        return Ok(v);
+    }
+    let key = j["key"].as_str().unwrap_or("").to_string();
+    let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
+    let raws = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).ok_or("the inscription's signed transactions are no longer kept")?;
+    let mut sent = j["sent"].as_u64().unwrap_or(0) as usize;
+    let before = sent;
+    while sent < raws.len() && sent - before < max {
+        let tx = Tx::parse_with(&raws[sent], &p.format).map_err(|e| format!("a saved transaction doesn't parse ({e})"))?;
+        // Already out (a restart between a send and its journal line): asked only for the first one this pass, as
+        // asking a borrowed chain's lenders is a round trip each; a later one's send says so if it is.
+        if sent == before && known(node, p, &tx) {
+            sent += 1;
+            continue;
+        }
+        let row = crate::msgsvc::projected_row(node, p, &tx);
+        if !crate::chainlimit::fits(row) {
+            j["waiting"] = json!(row.saturating_sub(1));
+            break;
+        }
+        match crate::msgsvc::relay_tx(node, p, &tx) {
+            Ok(_) => sent += 1,
+            Err(e) if e.to_ascii_lowercase().contains("already") || known(node, p, &tx) => sent += 1,
+            Err(e) if crate::chainlimit::is_refusal(&e) => {
+                j["waiting"] = json!(crate::chainlimit::LIMIT);
+                break;
+            }
+            Err(e) => {
+                j["error"] = json!(format!("transaction {} of {} was refused: {e}", sent + 1, raws.len()));
+                j["sent"] = json!(sent);
+                save(node, j)?;
+                return Err(j["error"].as_str().unwrap_or("").to_string());
+            }
+        }
+    }
+    j["sent"] = json!(sent);
+    j["error"] = Value::Null;
+    if sent == raws.len() {
+        j["done"] = json!(true);
+        j["waiting"] = json!(0);
+        let _ = node.app.event("wallet", &format!("inscribed {} bytes of {} on {} ({}, {} transactions)", j["bytes"], j["content_type"].as_str().unwrap_or(""), p.name, j["id"].as_str().unwrap_or(""), raws.len()));
+    } else if sent > before {
+        let _ = node.app.event("wallet", &format!("inscription {} on {}: {sent} of {} transactions out, the rest as blocks take them", j["id"].as_str().unwrap_or(""), p.name, raws.len()));
+    }
+    save(node, j)?;
+    Ok(view(node, j))
+}
+
+fn view(node: &Node, j: &Value) -> Value {
+    let (sent, total) = (j["sent"].as_u64().unwrap_or(0) as usize, j["total"].as_u64().unwrap_or(0) as usize);
+    let done = j["done"] == true;
+    let unit = crate::chains::find(j["chain"].as_str().unwrap_or("")).map(|p| crate::explorer::unit(p).to_string()).unwrap_or_default();
+    let _ = node;
+    let mined = j["mined"].as_u64().unwrap_or(0);
+    let note = if j["void"] == true {
+        j["error"].as_str().unwrap_or("Not inscribed.").to_string()
+    } else if j["stopped"] == true {
+        format!("Stopped after {total} transactions: not inscribed.")
+    } else if j["confirmed"] == true {
+        format!("Inscribed: all {total} transactions are in blocks.")
+    } else if done && mined > 0 {
+        format!("All sent; {mined} of {total} in blocks so far.")
+    } else if done {
+        "Inscribed. It shows once its transactions are in blocks.".to_string()
+    } else if !j["error"].is_null() {
+        j["error"].as_str().unwrap_or("").to_string()
+    } else {
+        crate::chainlimit::note(sent, total, j["waiting"].as_u64().unwrap_or(0) as usize)
+    };
+    json!({
+        "id": j["id"], "key": j["key"], "chain": j["chain"], "name": j["name"], "at": j["at"], "unit": unit, "content_type": j["content_type"], "bytes": j["bytes"],
+        "to": j["to"], "txids": j["txids"], "sent": sent, "total": total, "transactions": total, "fee": j["fee"], "postage": j["postage"],
+        "state": if j["stopped"] == true { "stopped" } else if j["confirmed"] == true { "confirmed" } else if done { "sent" } else if j["error"].is_null() { "waiting" } else { "stopped" }, "note": note, "format": j["format"].as_str().unwrap_or("doginals"),
+        "in_blocks": j["mined"].as_u64().unwrap_or(0),
+    })
+}
+
+fn find(node: &Node, id: &str) -> Option<Value> {
+    journals(node).into_iter().find(|j| j["key"] == id || j["id"] == id || j["txids"].as_array().is_some_and(|a| a.iter().any(|t| t == id)))
+}
+
+/// One inscription (its id "<txid>i0", journal key, or any of its txids), or every unfinished one.
+pub fn status(node: &Node, id: Option<&str>) -> Result<Value, String> {
+    match id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(json!({"jobs": journals(node).iter().filter(|j| j["done"] != true).map(|j| view(node, j)).collect::<Vec<_>>()})),
+        Some(id) => find(node, id).map(|j| view(node, &j)).ok_or_else(|| "no such inscription is being sent from here".into()),
+    }
+}
+
+/// Every inscription made here, newest first (at most `limit`): the Inscribe tab's list.
+pub fn list(node: &Node, limit: Option<u64>) -> Value {
+    let mut all = journals(node);
+    all.reverse();
+    let n = limit.unwrap_or(100).clamp(1, 500) as usize;
+    json!({"inscriptions": all.iter().take(n).map(|j| view(node, j)).collect::<Vec<_>>(), "total": all.len()})
+}
+
+/// Stop an inscription that isn't all out: nothing more of it is sent, the unsent transactions are forgotten, and
+/// the coin its last sent transaction locked (the rest of its fees and the postage) is swept back to this wallet.
+/// What is already out still confirms; the inscription stays unfinished (no index shows it).
+pub fn cancel(node: &Node, id: &str) -> Result<Value, String> {
+    locked(|| {
+        let mut j = find(node, id).ok_or("no such inscription is being sent from here")?;
+        // A stop whose sweep the network didn't take yet: send that sweep again.
+        if let Some(hx) = j["sweep"].as_str().map(str::to_string) {
+            let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
+            let tx = Tx::parse_with(&hex::decode(&hx).map_err(|e| e.to_string())?, &p.format).map_err(|e| e.to_string())?;
+            crate::msgsvc::relay_tx(node, p, &tx)?;
+            j["sweep"] = Value::Null;
+            save(node, &j)?;
+            return Ok(json!({"id": j["id"], "swept": {"txid": tx.txid.to_hex(), "back": tx.outputs[0].value}, "note": "The locked coins are on their way back to your wallet."}));
+        }
+        // Litecoin: a reveal the network refused (dust, a fee too low) leaves the commit's coin locked; one not in a
+        // block 10 minutes after it went out can still be stopped, its commit's coin swept back by the key path.
+        let refused_reveal = j["format"] == "ord"
+            && j["done"] == true
+            && j["confirmed"] != true
+            && j["stopped"] != true
+            && arcade_app::now().saturating_sub(j["at"].as_u64().unwrap_or(0)) >= HEAL_AFTER;
+        if j["done"] == true && !refused_reveal {
+            return Err("every transaction of it is already out: it can't be stopped now".into());
+        }
+        let key = j["key"].as_str().unwrap_or("").to_string();
+        let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
+        let raws = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).ok_or("the inscription's signed transactions are no longer kept")?;
+        let sent = if refused_reveal { 1 } else { j["sent"].as_u64().unwrap_or(0) as usize };
+        let mut v = json!({"id": j["id"], "chain": p.key, "sent": sent, "total": raws.len()});
+        if sent > 0 && sent < raws.len() {
+            let (sk, pk) = crate::swaps::wallet_key(node, p)?;
+            let (per_kb, _) = rates_at(node, p);
+            let (raw, fee) = if j["format"] == "ord" {
+                // Litecoin: the commit is out, the reveal isn't; the commit's coin back by the key path.
+                arcade_wallet::ordtap::sweep(p, &sk, &raws[sent - 1], &raws[sent], &crate::swaps::p2pkh_of(&pk), per_kb)?
+            } else {
+                // The lock the last sent transaction paid, and its redeem script (in the next, unsent reveal).
+                let last = Tx::parse_with(&raws[sent - 1], &p.format).map_err(|e| e.to_string())?;
+                let (r, drops) = arcade_wallet::ordwrite::redeem_of(p, &raws[sent]).ok_or("the next reveal's redeem script can't be read")?;
+                let lock = arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(&r));
+                let vout = last.outputs.iter().position(|o| o.script_pubkey == lock).ok_or("the last sent transaction doesn't pay that lock")?;
+                let prev = arcade_chain::OutPoint { txid: last.txid, vout: vout as u32 };
+                arcade_wallet::ordwrite::sweep_lock(p, &sk, prev, last.outputs[vout].value, &r, drops, &crate::swaps::p2pkh_of(&pk), per_kb, arcade_app::now() as u32)?
+            };
+            let tx = Tx::parse_with(&raw, &p.format).map_err(|e| e.to_string())?;
+            match crate::msgsvc::relay_tx(node, p, &tx) {
+                Ok(_) => {
+                    v["swept"] = json!({"txid": tx.txid.to_hex(), "back": tx.outputs[0].value, "fee": fee});
+                }
+                Err(e) => {
+                    // Kept: the sweep can be sent again (ord.inscribe_cancel) once the network takes it.
+                    j["sweep"] = json!(hex::encode(&raw));
+                    v["sweep_waits"] = json!(e);
+                }
+            }
+        }
+        put(node, &format!("{RAWS}{key}"), &pack(&raws[..sent]))?;
+        j["total"] = json!(sent);
+        j["done"] = json!(true);
+        j["stopped"] = json!(true);
+        if refused_reveal {
+            // Nothing was inscribed (the reveal never made a block): asking again writes it anew. The commit is on the
+            // chain (its change is a coin); only the reveal is void.
+            j["void"] = json!(true);
+            j["void_txids"] = json!(j["txids"].as_array().map(|t| t[sent..].to_vec()).unwrap_or_default());
+        }
+        j["waiting"] = json!(0);
+        j["error"] = if refused_reveal { json!("Not inscribed: the network refused its reveal; the commit's coin is on its way back. Inscribe it again to write it anew.") } else { Value::Null };
+        save(node, &j)?;
+        let _ = node.app.event("wallet", &format!("inscription {} on {} stopped after {sent} transactions", j["id"].as_str().unwrap_or(""), p.name));
+        v["note"] = json!(match (&v["swept"], &v["sweep_waits"]) {
+            (Value::Object(_), _) => "Stopped. What's already out still confirms; its locked coins come back to your wallet.".to_string(),
+            (_, Value::String(e)) => format!("Stopped. The locked coins couldn't be sent back yet ({e})."),
+            _ => "Stopped before anything went out.".to_string(),
+        });
+        Ok(v)
+    })
+}
+
+/// Send what fits of one inscription, or of every unfinished one.
+pub fn resume(node: &Node, id: Option<&str>) -> Result<Value, String> {
+    locked(|| match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => advance(node, &mut find(node, id).ok_or("no such inscription is being sent from here")?, usize::MAX),
+        None => {
+            let mut jobs = Vec::new();
+            for mut j in journals(node).into_iter().filter(|j| j["done"] != true) {
+                jobs.push(advance(node, &mut j, usize::MAX).unwrap_or_else(|e| json!({"id": j["id"], "state": "stopped", "note": e})));
+            }
+            Ok(json!({"jobs": jobs}))
+        }
+    })
+}
+
+/// After every transaction is out, until every one is in a block: count the ones a block holds, in order, and send
+/// the first that isn't (and the ones after it, in order) again when it has waited [`HEAL_AFTER`] seconds. A borrowed
+/// chain's lenders keep a transaction only in their own pools, and nothing here sent one twice before.
+const HEAL_AFTER: u64 = 600;
+
+fn heal(node: &Node, j: &mut Value) -> Result<(), String> {
+    let key = j["key"].as_str().unwrap_or("").to_string();
+    let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
+    let raws = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).ok_or("the inscription's signed transactions are no longer kept")?;
+    let mut mined = j["mined"].as_u64().unwrap_or(0) as usize;
+    let start = mined;
+    while mined < raws.len() && mined < start + crate::chainlimit::LIMIT {
+        let tx = Tx::parse_with(&raws[mined], &p.format).map_err(|e| e.to_string())?;
+        // A borrowed chain's own record of what was sent here (borrow::pool_txs) can outlast the block that took
+        // it: asked of the lenders' blocks directly.
+        // borrow::mined knows only the coins followed here (this wallet's), not the reveals' P2SH links: the
+        // Explorer's transaction lookup (a lender's, on a borrowed chain) says whether a block holds it.
+        let in_block = if crate::borrow::is_borrowed(p.key) {
+            crate::explorer::handle(node, "explorer.tx", &json!({"chain": p.key, "txid": tx.txid.to_hex()})).ok().is_some_and(|v| v["height"].as_u64().is_some_and(|h| h > 0))
+        } else {
+            crate::ownwait::where_is(node, p, &tx) == crate::ownwait::Where::Block
+        };
+        if !in_block {
+            break;
+        }
+        mined += 1;
+    }
+    let now = arcade_app::now();
+    if mined > start {
+        j["mined"] = json!(mined);
+        j["mined_at"] = json!(now);
+    }
+    if mined == raws.len() {
+        j["confirmed"] = json!(true);
+    } else if mined == 0
+        && now.saturating_sub(j["at"].as_u64().unwrap_or(now)) >= HEAL_AFTER
+        && Tx::parse_with(&raws[0], &p.format).ok().is_some_and(|c| dead_commit(node, p, &c))
+    {
+        // The commit spends a coin another transaction in a block spent first (a lender listed it after it was gone):
+        // none of it can confirm. Nothing of it is on the chain; asking again signs it anew.
+        j["void"] = json!(true);
+        j["stopped"] = json!(true);
+        j["error"] = json!("Not inscribed: the coin its first transaction spent was spent by another transaction first. Inscribe it again to write it anew.");
+        let _ = node.app.event("wallet", &format!("inscription {} on {}: its commit spends a coin already spent; not inscribed", j["id"].as_str().unwrap_or(""), p.name));
+    } else if now.saturating_sub(j["mined_at"].as_u64().unwrap_or(j["at"].as_u64().unwrap_or(now))) >= HEAL_AFTER
+        && now.saturating_sub(j["healed_at"].as_u64().unwrap_or(0)) >= HEAL_AFTER
+    {
+        let mut again = 0;
+        for raw in raws.iter().skip(mined).take(crate::chainlimit::LIMIT) {
+            let tx = Tx::parse_with(raw, &p.format).map_err(|e| e.to_string())?;
+            if crate::msgsvc::relay_tx(node, p, &tx).is_ok() {
+                again += 1;
+            }
+        }
+        j["healed_at"] = json!(now);
+        let _ = node.app.event("wallet", &format!("inscription {} on {}: {} of {} in blocks; sent the next {again} again", j["id"].as_str().unwrap_or(""), p.name, mined, raws.len()));
+    }
+    save(node, j)
+}
+
+/// Every 15 seconds while the arcade runs: each unfinished inscription goes as far as the mempool chain allows.
+pub fn run(node: Arc<Node>) {
+    let mut tick: u64 = 0;
+    loop {
+        tick += 1;
+        for _ in 0..15 {
+            if crate::STOP_ASKED.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        if node.app.has_wallet().ok() != Some(true) {
+            continue;
+        }
+        let _ = locked(|| {
+            for mut j in journals(&node).into_iter().filter(|j| j["done"] != true && j["error"].is_null()) {
+                // A few at a time, so an ord.inscribe or a Stop waits for one short turn of the lock at most.
+                let _ = advance(&node, &mut j, 5);
+            }
+            // Sent, not all in blocks: every 2 minutes (a lender round trip per transaction counted).
+            if tick % 8 == 0 {
+                for mut j in journals(&node).into_iter().filter(|j| j["done"] == true && j["confirmed"] != true && j["stopped"] != true) {
+                    let _ = heal(&node, &mut j);
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raws_pack_and_unpack() {
+        let txs = vec![vec![1, 2, 3], vec![], vec![9; 1700]];
+        assert_eq!(unpack(&pack(&txs)).unwrap(), txs);
+        assert!(unpack(&[5, 0, 0, 0, 1]).is_none());
+    }
+
+    /// The quote counts reveals as the writer builds them, and refuses the Taproot ord chains and oversize bodies.
+    #[test]
+    fn the_quote_follows_the_writer() {
+        let p = arcade_chain::params::by_key("peptest").unwrap();
+        let body = vec![7u8; 5_000];
+        let q = quote(p, "image/webp", &body, &Extra::default()).unwrap();
+        let fees = arcade_wallet::ordwrite::doginal_fees(p, "image/webp", &body, crate::swaps::POSTAGE, 1_000_000).unwrap();
+        assert_eq!(q["reveals"].as_u64().unwrap() as usize, fees.len());
+        assert_eq!(q["transactions"].as_u64().unwrap() as usize, fees.len() + 1);
+        assert_eq!(q["pieces"], 21);
+        assert!(q["fee"].as_u64().unwrap() > fees.iter().sum::<u64>());
+        assert!(quote(p, "image/webp", &vec![0; MAX_BYTES + 1], &Extra::default()).is_err());
+        let none = Extra::default();
+        assert_ne!(journal_key("ab", "peptest", "image/png", "nX", &none), journal_key("ab", "peptest", "image/png", "nY", &none));
+        let meta = Extra { metadata: None, metaprotocol: Some("brc-20".into()) };
+        assert_ne!(journal_key("ab", "ltc", "image/png", "nX", &none), journal_key("ab", "ltc", "image/png", "nX", &meta));
+        assert!(quote(p, "image/webp", &body, &meta).is_err(), "no tags beyond the content type on a Doginal");
+    }
+
+    /// Litecoin's quote: one commit and one reveal, postage at Litecoin's dust limit for a Legacy address (5,460), the reveal's fee by vsize at the chain's
+    /// rate; a body over one reveal's 400,000 weight units is refused with the most it takes.
+    #[test]
+    fn the_litecoin_quote() {
+        for k in ["ltc", "ltctest"] {
+            let p = arcade_chain::params::by_key(k).unwrap();
+            assert!(taproot(p) && writable(p).is_ok());
+            let body = vec![3u8; 50_000];
+            let x = Extra::of(&json!({"metadata": {"name": "fox", "n": 1}, "metaprotocol": "brc-20"}));
+            let q = quote(p, "image/png", &body, &x).unwrap();
+            assert_eq!((q["transactions"].as_u64(), q["reveals"].as_u64(), q["postage"].as_u64(), q["format"].as_str()), (Some(2), Some(1), Some(5_460), Some("ord")));
+            let (per_kb, _) = rates(p);
+            assert!(per_kb >= 1_000);
+            let (reveal, w) = arcade_wallet::ordtap::reveal_fee(p, &x.fields("image/png"), &body, 34, per_kb).unwrap();
+            assert_eq!(q["weight"].as_u64(), Some(w));
+            assert_eq!(q["fee"].as_u64().unwrap(), reveal + arcade_wallet::tx::fee_for_size(p, 10 + 2 * 148 + 43 + 34, per_kb));
+            assert_eq!(q["total"].as_u64().unwrap(), q["fee"].as_u64().unwrap() + 5_460);
+            let most = q["max_bytes"].as_u64().unwrap() as usize;
+            println!("{k}: one reveal takes at most {most} bytes with these fields");
+            assert!(most > 390_000 && most < MAX_BYTES);
+            let e = quote(p, "image/png", &vec![0; most + 1], &x).unwrap_err();
+            assert!(e.contains("400000") && e.contains("at most about"), "{e}");
+        }
+        assert!(writable(arcade_chain::params::by_key("doge").unwrap()).is_ok());
+    }
+
+    /// JSON metadata as CBOR, byte for byte (RFC 8949 appendix A examples).
+    #[test]
+    fn metadata_as_cbor() {
+        assert_eq!(cbor(&json!(0)), [0x00]);
+        assert_eq!(cbor(&json!(24)), [0x18, 0x18]);
+        assert_eq!(cbor(&json!(1000)), [0x19, 0x03, 0xe8]);
+        assert_eq!(cbor(&json!(-1)), [0x20]);
+        assert_eq!(cbor(&json!(-1000)), [0x39, 0x03, 0xe7]);
+        assert_eq!(cbor(&json!(1.1)), [0xfb, 0x3f, 0xf1, 0x99, 0x99, 0x99, 0x99, 0x99, 0x9a]);
+        assert_eq!(cbor(&json!(null)), [0xf6]);
+        assert_eq!(cbor(&json!(true)), [0xf5]);
+        assert_eq!(cbor(&json!("IETF")), [0x64, 0x49, 0x45, 0x54, 0x46]);
+        assert_eq!(cbor(&json!([1, [2, 3]])), [0x82, 0x01, 0x82, 0x02, 0x03]);
+        assert_eq!(cbor(&json!({"a": 1, "b": [2, 3]})), [0xa2, 0x61, 0x61, 0x01, 0x61, 0x62, 0x82, 0x02, 0x03]);
+        assert!(Extra::of(&json!({})).is_empty());
+    }
+
+    /// Every content type the Inscribe tab gives a file (inscribe.js TYPES) is taken as given.
+    #[test]
+    fn the_tabs_file_types_are_taken() {
+        let p = arcade_chain::params::by_key("doge").unwrap();
+        for ct in [
+            "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml", "text/html;charset=utf-8", "text/javascript", "text/css",
+            "application/json", "text/plain;charset=utf-8", "text/markdown;charset=utf-8", "audio/mpeg", "audio/ogg", "audio/wav", "video/mp4",
+            "video/webm", "model/gltf-binary", "model/gltf+json", "application/pdf", "application/octet-stream",
+        ] {
+            let q = quote(p, ct, &[1u8; 700], &Extra::default()).unwrap_or_else(|e| panic!("{ct}: {e}"));
+            assert_eq!(q["content_type"], ct);
+            assert_eq!(q["pieces"], 3, "{ct}");
+        }
+    }
+}
