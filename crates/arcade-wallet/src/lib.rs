@@ -5,6 +5,7 @@ pub mod descriptor;
 pub mod htlc;
 pub mod ordwrite;
 pub mod ordtap;
+pub mod oldtables;
 pub mod keys;
 pub mod legacy;
 pub mod legs;

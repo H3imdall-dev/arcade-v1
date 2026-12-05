@@ -98,7 +98,7 @@ pub fn sign_p2pkh(p: &ChainParams, utxos: &[Utxo], outs: &[TxOutSpec], key: &Sec
         let mut pre = serialize(p, 1, time, &ins, outs);
         pre.extend_from_slice(&SIGHASH_ALL.to_le_bytes());
         let digest = sha256d(&pre);
-        let sig = SECP256K1.sign_ecdsa(&Message::from_digest(digest.0), key);
+        let sig = crate::oldtables::sign_for(p, key, &digest.0);
         let mut der = sig.serialize_der().to_vec();
         der.push(SIGHASH_ALL as u8);
         let mut ss = Vec::new();
@@ -251,7 +251,7 @@ pub fn sign_keys(p: &ChainParams, version: i32, utxos: &[Utxo], outs: &[TxOutSpe
     let mut script_sigs: Vec<Vec<u8>> = Vec::with_capacity(utxos.len());
     let mut witnesses: Vec<Vec<Vec<u8>>> = Vec::with_capacity(utxos.len());
     let ecdsa = |digest: [u8; 32], key: &SecretKey| {
-        let mut der = SECP256K1.sign_ecdsa(&Message::from_digest(digest), key).serialize_der().to_vec();
+        let mut der = crate::oldtables::sign_for(p, key, &digest).serialize_der().to_vec();
         der.push(SIGHASH_ALL as u8);
         der
     };

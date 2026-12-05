@@ -15,6 +15,7 @@
 
 use arcade_chain::encode::write_varint;
 use arcade_chain::hash::sha256d;
+use arcade_chain::params::ChainParams;
 use arcade_chain::OutPoint;
 use secp256k1::{ecdsa::Signature, Message, PublicKey, SecretKey, SECP256K1};
 
@@ -90,6 +91,13 @@ pub fn sighash(tx: &Shape, index: usize, script: &[u8], hash_type: u32) -> Resul
 /// A signature as a scriptSig carries it: DER, then the hash type byte.
 pub fn sign(key: &SecretKey, digest: &[u8; 32], hash_type: u32) -> Vec<u8> {
     let mut der = SECP256K1.sign_ecdsa(&Message::from_digest(*digest), key).serialize_der().to_vec();
+    der.push(hash_type as u8);
+    der
+}
+
+/// [`sign`] for a coin of `p`: on Shibacoin, a signature its miners' old nodes accept too (crate::oldtables).
+pub fn sign_for(p: &ChainParams, key: &SecretKey, digest: &[u8; 32], hash_type: u32) -> Vec<u8> {
+    let mut der = crate::oldtables::sign_for(p, key, digest).serialize_der().to_vec();
     der.push(hash_type as u8);
     der
 }

@@ -59,7 +59,7 @@ pub fn reveal(p: &ChainParams, key: &SecretKey, commit: OutPoint, ctype: &str, b
     for item in &env {
         push_item(&mut ss, item);
     }
-    push(&mut ss, &legacy::sign(key, &d, ALL));
+    push(&mut ss, &legacy::sign_for(p, key, &d, ALL));
     push(&mut ss, &r);
     Ok(legacy::serialize(&shape, &[ss]))
 }
@@ -94,7 +94,7 @@ pub fn inscribe(p: &ChainParams, key: &SecretKey, coins: &[Utxo], ctype: &str, b
     for item in &env {
         push_item(&mut ss, item);
     }
-    push(&mut ss, &legacy::sign(key, &d, ALL));
+    push(&mut ss, &legacy::sign_for(p, key, &d, ALL));
     push(&mut ss, &r);
     let reveal = legacy::serialize(&shape, &[ss]);
     let txid = Tx::parse_with(&reveal, &p.format).map_err(|e| e.to_string())?.txid.to_hex();
@@ -129,7 +129,7 @@ pub fn reveal_chunked(p: &ChainParams, key: &SecretKey, commit: OutPoint, ctype:
     for item in &env {
         push_item(&mut ss, item);
     }
-    push(&mut ss, &legacy::sign(key, &d, ALL));
+    push(&mut ss, &legacy::sign_for(p, key, &d, ALL));
     push(&mut ss, &r);
     if ss.len() > MAX_SCRIPT_SIG {
         return Err(format!("the record is too long for one transaction ({} of {MAX_SCRIPT_SIG} script bytes)", ss.len()));
@@ -248,7 +248,7 @@ fn sign_partial(p: &ChainParams, key: &SecretKey, prev: OutPoint, pushes: &[Vec<
     for item in pushes {
         push_item(&mut ss, item);
     }
-    push(&mut ss, &legacy::sign(key, &d, ALL));
+    push(&mut ss, &legacy::sign_for(p, key, &d, ALL));
     push(&mut ss, r);
     if ss.len() > MAX_SCRIPT_SIG {
         return Err(format!("a reveal's script is too long ({} of {MAX_SCRIPT_SIG} bytes)", ss.len()));

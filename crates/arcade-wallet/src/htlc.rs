@@ -169,12 +169,12 @@ pub fn claim(p: &ChainParams, lock: &Htlc, coins: &[(OutPoint, u64)], outputs: V
     if hash_of(secret) != lock.hash {
         return Err("that secret does not open this lock".into());
     }
-    spend(p, lock, coins, outputs, &|d| legacy::sign(key, d, ALL), Some(secret), tx_time_now())
+    spend(p, lock, coins, outputs, &|d| legacy::sign_for(p, key, d, ALL), Some(secret), tx_time_now())
 }
 
 /// The refund, signed by the refunder, nLockTime the lock's time (htlc.refunded).
 pub fn refund(p: &ChainParams, lock: &Htlc, coins: &[(OutPoint, u64)], outputs: Vec<(u64, Vec<u8>)>, key: &SecretKey) -> Result<Vec<u8>, String> {
-    spend(p, lock, coins, outputs, &|d| legacy::sign(key, d, ALL), None, tx_time_now())
+    spend(p, lock, coins, outputs, &|d| legacy::sign_for(p, key, d, ALL), None, tx_time_now())
 }
 
 /// The secret a claim revealed (htlc.secret_from_script_sig): any item its input script leaves whose SHA-256 is the
