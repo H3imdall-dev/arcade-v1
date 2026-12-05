@@ -203,10 +203,11 @@ impl Heard {
         if l.1 >= PER_LINK {
             return Err("that link brought too many");
         }
+        // Counted before the signature is checked: a link sending lists that don't verify spends its own limit.
+        l.1 += 1;
         if !verify(r) {
             return Err("bad signature");
         }
-        l.1 += 1;
         if self.links.len() > 4096 {
             self.links.retain(|_, (t, _)| t.saturating_add(LINK_WINDOW) > now);
         }
@@ -686,5 +687,22 @@ mod tests {
         }
         assert_eq!(taken, PER_LINK);
         assert_eq!(h.take(&me, "another link", &signed(&key(9), t, &[]), t, &verify), Ok(true));
+    }
+
+    #[test]
+    fn bad_signatures_count_toward_the_link_limit() {
+        let t = 1_800_000_000;
+        let me = "0".repeat(64);
+        let mut h = Heard::default();
+        for i in 0..PER_LINK {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&(i as u64 + 5000).to_le_bytes());
+            let mut bad = signed(&SigningKey::from_bytes(&seed), t, &[(&sha_of(b"a"), t)]);
+            bad["marks"][0][0] = json!(sha_of(b"b"));
+            assert_eq!(h.take(&me, "noisy link", &bad, t, &verify), Err("bad signature"));
+        }
+        // The link spent its window on lists that didn't verify: a good one waits for the next window.
+        assert_eq!(h.take(&me, "noisy link", &signed(&key(9), t, &[]), t, &verify), Err("that link brought too many"));
+        assert_eq!(h.take(&me, "noisy link", &signed(&key(9), t, &[]), t + LINK_WINDOW, &verify), Ok(true));
     }
 }
