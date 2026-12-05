@@ -521,6 +521,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "screening.marks" => crate::screenmarks::list(node, &req),
         "screening.marks_ignore" => crate::screenmarks::ignore(node, &req),
         "sysinfo.status" => Ok(crate::sysinfo::status(node)),
+        "sysinfo.disks" => Ok(crate::sysinfo::disks_status(node)),
         "sysinfo.set" => crate::sysinfo::set(node, &req),
         "mweb.status" => Ok(crate::mwebsvc::status(node)),
         "mweb.set" => crate::mwebsvc::set(node, &req),

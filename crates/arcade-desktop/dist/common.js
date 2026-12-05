@@ -167,7 +167,7 @@ const coinNum = (sats, locale) => (sats / 1e8).toLocaleString(locale, { maximumF
 // The home chain (chains.list, "home"): fees, tips and posts are paid in its coin. Until the
 // list is in, Pepecoin testnet (the default home).
 const HOME = { key: "peptest", name: "Pepecoin testnet", known: false };
-// The default coin (chains.default): the chain the window opens on, ARCADE ID answers with and Activity files this
+// The default coin (chains.default): the chain the window opens on and the one Activity files this
 // arcade's own events under. ARCADE testnet unless the operator picked another (Options, or the startup chooser).
 const DEFAULT = { key: "arctest", name: "ARCADE testnet", known: false };
 async function loadDefault(again) {
@@ -334,10 +334,15 @@ function followTx(chain, txid, what) {
   setTimeout(tick, 1500);
 }
 // A system notification as well, where the person allows them (used for what needs them: a signature to approve).
+// Shown only once allowed: browsers ignore (or block for good) a permission ask that no click started, so it is
+// asked from a click (askNotePermission), never from a timer.
 function systemNote(text) {
   try {
-    if (!("Notification" in window)) return;
-    if (Notification.permission === "granted") new Notification("Arcade", { body: text });
-    else if (Notification.permission !== "denied") Notification.requestPermission().then((p) => p === "granted" && new Notification("Arcade", { body: text }));
+    if ("Notification" in window && Notification.permission === "granted") new Notification("Arcade", { body: text });
   } catch { /* the notice in the window is enough */ }
+}
+// Ask once whether the Arcade may show system notifications; call it from a click handler only.
+function askNotePermission() {
+  try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {}); }
+  catch { /* the notice in the window is enough */ }
 }

@@ -29,7 +29,7 @@
   <button data-tab="apps">Apps</button>
   <button data-tab="explorer">Explorer</button>
   <button data-tab="chains">Chains &amp; Coins</button>
-  <button data-tab="mine" hidden title="Mining and staking are the Mine app now (Apps)">Mine</button>
+  <button data-tab="mine">Mine</button>
   <button data-tab="activity">Activity</button>
   <button data-tab="apitab">API</button>
   <button data-tab="options">Options</button>
@@ -191,7 +191,7 @@
           <div class="row">
             <input id="w-aid-code" placeholder="digiid://…, arcadesign://… or arcadelink://…" autocomplete="off" spellcheck="false">
             <select id="w-aid-chain" title="the key to answer a Digi-ID code with">
-              <option value="arctest">ARCADE testnet</option><option value="dgb">DigiByte (Digi-ID)</option><option value="pep">Pepecoin</option><option value="doge">Dogecoin</option>
+              <option value="dgb" selected>DigiByte (Digi-ID)</option><option value="arctest">ARCADE testnet</option><option value="pep">Pepecoin</option><option value="doge">Dogecoin</option>
               <option value="ltc">Litecoin</option><option value="btc">Bitcoin</option>
             </select>
             <button id="w-aid-scan" title="Read the QR code with this device's camera">Scan</button>
@@ -479,7 +479,7 @@
     <p class="msg" id="o-cc-msg"></p>
     <h2 id="o-default">Default coin</h2>
     <div class="row"><select id="o-def" title="The coin this arcade opens on"></select> <button id="o-def-set">Set</button></div>
-    <p class="opt">The coin this window opens on, the one ARCADE ID answers with first, and where Activity shows this arcade's own events (wallet, @tags, welcomes, mesh). ARCADE testnet unless you pick another; you can still switch coins at the top at any time.</p>
+    <p class="opt">The coin this window opens on, and where Activity shows this arcade's own events (wallet, @tags, welcomes, mesh). ARCADE testnet unless you pick another; you can still switch coins at the top at any time.</p>
     <p class="msg" id="o-def-msg"></p>
     <h2 id="o-theme">Look</h2>
     <div class="row"><select id="o-look" title="How this window looks"><option value="">Default look</option></select>
@@ -595,7 +595,7 @@
     <div class="row"><label class="sw"><input type="checkbox" id="o-wel-auto"> Welcome new arcades automatically</label></div>
     <div class="row">Each new arcade gets <input type="number" id="o-wel-amount" min="1" max="100" step="1" style="width:5em"> ARCADE <button id="o-wel-set">Set</button></div>
     <div class="row">At most <input type="number" id="o-wel-cap" min="1" max="100" step="1" style="width:5em"> new arcades a day, welcomed by itself <button id="o-wel-cap-set">Set</button></div>
-    <p class="opt">A new arcade needs 1 ARCADE to claim its @handle. Home shows each new arcade with a "Welcome to the arcade" button; the first arcade whose payment lands welcomes it and gets a point in the welcomers high scores. With automatic welcomes on, this arcade sends it by itself after people's 3-minute head start, from this wallet (it always keeps 1 ARCADE for itself, and sends at most 100 welcomes a day).</p>
+    <p class="opt">A new arcade needs 1 ARCADE to claim its @handle. Home shows each new arcade with a "Welcome to the arcade" button; the first arcade whose payment lands welcomes it and gets a point in the welcomers high scores. With automatic welcomes on, this arcade sends it by itself after people's 3-minute head start, from this wallet (it always keeps 1 ARCADE for itself, and sends at most the number of welcomes a day set above: 100 unless set).</p>
     <p class="msg" id="o-wel-msg"></p>
 
     <h2 id="o-sysinfo">Share system info</h2>
@@ -646,7 +646,7 @@
     <div id="cp-core-dirs" hidden></div>
     <h3>Your default coin</h3>
     <div class="row"><select id="cp-def" title="The coin this arcade opens on"></select></div>
-    <p class="opt">The coin the window opens on and ARCADE ID answers with first. ARCADE testnet unless you pick one of your ticked chains; change it any time in Options.</p>
+    <p class="opt">The coin the window opens on. ARCADE testnet unless you pick one of your ticked chains; change it any time in Options.</p>
     <p class="est" id="cp-sum"></p>
     <div class="row"><button class="primary" id="cp-start">Start</button><button id="cp-skip">Skip for now</button></div>
     <p class="msg" id="cp-msg"></p>

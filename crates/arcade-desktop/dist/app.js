@@ -980,6 +980,7 @@ $("w-aid-send").addEventListener("click", async () => {
       const r = await api("id.link_answer", { qr: code, send: true });
       msg($("w-aid-msg"), `Sent: ${r.tag ? "@" + r.tag : "your account"} opens in the browser on ${r.host}.`, "ok");
     } else if (kind === "sign") {
+      askNotePermission(); // from this click: its requests can then show as system notifications
       const r = await api("id.sign_pair", { qr: code, send: true });
       msg($("w-aid-msg"), `Paired with ${r.host}. When it asks you to sign, the request shows up here.`, "ok");
       aidSites();
@@ -1151,7 +1152,7 @@ async function aidPending() {
   if (fresh.length) {
     list.forEach((r) => aidShown.add(r.id));
     const what = fresh.length === 1 ? `${fresh[0].site || "A site"} asks you to sign` : `${fresh.length} signatures wait for you`;
-    const review = () => { if (wtab && !wtab.classList.contains("on")) wtab.click(); if ($("aid-modal").hidden && W.tab !== "functions") aidOpen(); };
+    const review = () => { askNotePermission(); if (wtab && !wtab.classList.contains("on")) wtab.click(); if ($("aid-modal").hidden && W.tab !== "functions") aidOpen(); };
     toast(`${what}. Nothing is signed until you approve it.`, { stay: true, actions: [["Review", review]] });
     systemNote(`${what}: open the Arcade to approve or refuse.`);
     if (wtab && wtab.classList.contains("on") && $("aid-modal").hidden && W.tab !== "functions") aidOpen();
@@ -1165,14 +1166,15 @@ async function aidSites() {
   box.replaceChildren(...list.map((s) => h("div", { class: "row" }, h("span", {}, `${s.host} · ${s.tag ? "@" + s.tag : s.address}`),
     h("button", { class: "small", onclick: async () => { await api("id.sign_forget", { id: s.id }).catch(() => {}); aidSites(); } }, "Unpair"))));
 }
-// ARCADE ID answers with the default coin's key first (ARCADE testnet unless picked), when it is one it can use.
-loadDefault().then((d) => { const sel = $("w-aid-chain"); if (sel && [...sel.options].some((o) => o.value === d.key)) sel.value = d.key; });
+// A digiid:// code is answered with the DigiByte key unless the person picks another (Digi-ID sites check a DigiByte
+// signature: id.answer's default). The default coin is for this arcade's own codes (arcadesign://, arcadelink://),
+// which name their keys themselves; it is never put in this picker.
 function aidOpen() {
   $("aid-slot").append($("aid-panel"));
   $("aid-modal").hidden = false; aidSites();
 }
 function aidClose() { aidCamStop(); aidScreenStop(); $("aid-home").append($("aid-panel")); $("aid-modal").hidden = true; }
-$("w-aid-open").addEventListener("click", aidOpen);
+$("w-aid-open").addEventListener("click", () => { askNotePermission(); aidOpen(); });
 $("aid-close").addEventListener("click", aidClose);
 $("aid-modal").addEventListener("click", (e) => { if (e.target === $("aid-modal")) aidClose(); });
 setInterval(aidPending, 3000);
