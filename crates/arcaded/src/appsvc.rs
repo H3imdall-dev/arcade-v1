@@ -903,28 +903,48 @@ pub fn set_chain_default(node: &Node, chain: &str) -> Result<Value, String> {
     Ok(json!({"chain_default": c}))
 }
 
-/// The App Store's chain choice on its entries: counts every chain in `here` (key, name) and any other an entry is on,
-/// and the multichain entries, then keeps only the entries `chain` asks for ("" all, [`MULTI`], or a chain key). A
+/// What the chain choice reads of an app: the chain it is inscribed on (key, name) and whether its card says multichain.
+trait OnChain {
+    fn chain_key(&self) -> &str;
+    fn chain_name(&self) -> &str;
+    fn multichain(&self) -> bool;
+}
+
+impl OnChain for &App {
+    fn chain_key(&self) -> &str {
+        self.chain.key
+    }
+    fn chain_name(&self) -> &str {
+        self.chain.name
+    }
+    fn multichain(&self) -> bool {
+        self.versions[0].card.multichain
+    }
+}
+
+/// The App Store's chain choice on its apps: counts every chain in `here` (key, name) and any other an app is on,
+/// and the multichain apps, then keeps only the apps `chain` asks for ("" all, [`MULTI`], or a chain key). A
 /// chain asked for that is in neither still gets a row (count 0), so a default left on a chain gone from here shows.
-fn pick_chain(out: &mut Vec<Value>, chain: &str, here: Vec<(String, String)>) -> (Vec<(String, String, usize)>, usize) {
+/// Run before each app's entry is made, so a one-chain view makes entries for that chain's apps alone.
+fn pick_chain<T: OnChain>(out: &mut Vec<T>, chain: &str, here: Vec<(String, String)>) -> (Vec<(String, String, usize)>, usize) {
     let mut chains: Vec<(String, String, usize)> = here.into_iter().map(|(k, n)| (k, n, 0)).collect();
     let mut multi = 0;
     for a in out.iter() {
-        let k = a["chain"].as_str().unwrap_or("");
+        let k = a.chain_key();
         match chains.iter_mut().find(|c| c.0 == k) {
             Some(c) => c.2 += 1,
-            None => chains.push((k.to_string(), a["chain_name"].as_str().unwrap_or(k).to_string(), 1)),
+            None => chains.push((k.to_string(), a.chain_name().to_string(), 1)),
         }
-        multi += (a["card"]["multichain"] == true) as usize;
+        multi += a.multichain() as usize;
     }
     if !chain.is_empty() && chain != MULTI && !chains.iter().any(|c| c.0 == chain) {
         let name = crate::chains::find(chain).map(|p| p.name.to_string()).unwrap_or_else(|| chain.to_string());
         chains.push((chain.to_string(), name, 0));
     }
     if chain == MULTI {
-        out.retain(|a| a["card"]["multichain"] == true);
+        out.retain(|a| a.multichain());
     } else if !chain.is_empty() {
-        out.retain(|a| a["chain"] == chain);
+        out.retain(|a| a.chain_key() == chain);
     }
     (chains, multi)
 }
@@ -946,7 +966,7 @@ pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category
     let installed: BTreeSet<String> = installed_ids(node).iter().filter_map(|x| x["id"].as_str().map(String::from)).collect();
     let starred = starred_ids(node);
     let q = q.trim().to_lowercase();
-    let mut out: Vec<Value> = apps
+    let mut picked: Vec<&App> = apps
         .iter()
         .filter(|a| !a.removed && a.withdrawn.is_some() == withdrawn)
         .filter(|a| {
@@ -955,7 +975,6 @@ pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category
             show_flagged == hidden
         })
         .filter(|a| q.is_empty() || a.versions[0].card.name.to_lowercase().contains(&q) || a.versions[0].card.genre.to_lowercase().contains(&q) || a.versions[0].card.description.to_lowercase().contains(&q) || a.versions[0].card.category.contains(&q))
-        .map(|a| entry(node, a, &acts, &fx, &me, fl.get(&a.versions[0].txid), &installed, &starred))
         .collect();
     // The chain choice's counts (before it applies): every chain kept or borrowed here, then any other an app is on.
     let mut here: Vec<(String, String)> = ledger_chains(node).iter().map(|p| (p.key.to_string(), p.name.to_string())).collect();
@@ -964,7 +983,8 @@ pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category
             here.push((p.key.to_string(), p.name.to_string()));
         }
     }
-    let (chains, multi) = pick_chain(&mut out, &chain, here);
+    let (chains, multi) = pick_chain(&mut picked, &chain, here);
+    let mut out: Vec<Value> = picked.into_iter().map(|a| entry(node, a, &acts, &fx, &me, fl.get(&a.versions[0].txid), &installed, &starred)).collect();
     let mut counts: BTreeMap<String, usize> = CATEGORIES.iter().map(|c| (c.0.to_string(), 0)).collect();
     for a in &out {
         *counts.entry(a["card"]["category"].as_str().unwrap_or("apps").to_string()).or_default() += 1;
@@ -2078,6 +2098,18 @@ mod cache_tests {
 mod chain_choice_tests {
     //! The App Store's chain choice (2026-11-28): All chains, Multichain, or one chain, and the operator's default.
     use super::*;
+
+    impl OnChain for Value {
+        fn chain_key(&self) -> &str {
+            self["chain"].as_str().unwrap_or("")
+        }
+        fn chain_name(&self) -> &str {
+            self["chain_name"].as_str().unwrap_or("")
+        }
+        fn multichain(&self) -> bool {
+            self["card"]["multichain"] == true
+        }
+    }
 
     fn e(chain: &str, name: &str, multi: bool) -> Value {
         json!({"chain": chain, "chain_name": name, "card": {"name": format!("{chain} app"), "multichain": multi}})
