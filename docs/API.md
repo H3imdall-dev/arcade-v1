@@ -61,8 +61,8 @@ CORS allows any origin, so a page opened in a browser on this computer can call 
 | read | private reads: your messages, groups, contacts, wallet addresses, activity |
 | message | send and manage private messages, groups, contacts, mutes |
 | post | public posts and feed acts (not tips) |
-| tip | tips, up to the key's daily limit (in satoshis) |
-| wallet | claim @tags, ask the faucet, link wallets, publish your messaging key |
+| tip | payments to an address the caller names, up to the key's daily limit (in satoshis): feed tips, `a.tip`, `svc.pay`, `faucet.welcome`, sent D:// writes |
+| wallet | claim @tags, ask the faucet, link wallets, publish your messaging key, build (not send) MWEB moves; a wallet key never pays an address the caller names |
 | admin | chains, indexes, mining |
 | local | never over the web API (the 12 words, making a wallet, API keys): socket and cookie RPC only |
 
@@ -248,7 +248,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 | `faucet.arc` | `/api/v1/faucet/arc` | wallet | address | The user faucet: ask the mesh to top a website user's ARCADE address up to 0.05 ARCADE, in two coins (once per address a day; a website calls it when a user signs in). This arcade's own wallet gets 1 ARCADE once from the node faucet instead. |
 | `faucet.arc_status` | `/api/v1/faucet/arc_status` | read | — | The ARCADE top-up asks this arcade knows and how many it paid today; `node_faucet`: node-gift asks, gifts paid today, nodes known paid, and this arcade's own gift. |
 | `faucet.newcomers` | `/api/v1/faucet/newcomers` | read | — | New arcades waiting for their welcome (1 ARCADE, so they can claim a @handle at once), this arcade's welcome settings, whether it can send one now, and the welcomers' high scores (who welcomed each new arcade first, read from the chain). |
-| `faucet.welcome` | `/api/v1/faucet/welcome` | wallet | node, amount? | Welcome a new arcade now from this wallet ("Welcome to the arcade"): this arcade's welcome amount, or amount (1 to 100 ARCADE, in satoshis). Refused once any arcade has welcomed it; the first payment on the chain gets the high-score point. |
+| `faucet.welcome` | `/api/v1/faucet/welcome` | tip | node, amount? | Welcome a new arcade now from this wallet ("Welcome to the arcade"): this arcade's welcome amount, or amount (1 to 100 ARCADE, in satoshis). Refused once any arcade has welcomed it; the first payment on the chain gets the high-score point. |
 | `faucet.welcome_set` | `/api/v1/faucet/welcome_set` | admin | auto?, amount? | Welcome new arcades automatically (on unless turned off; after a 3-minute head start for people pressing the button) and the amount each gets (in satoshis: 1 to 100 ARCADE, 1 ARCADE unless set). |
 
 ### Messages
@@ -440,7 +440,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 | `apps.owner` | `/api/v1/apps/owner` | read | page | arcade.owner.identity: whether this wallet created the page and still holds it. |
 | `apps.owner_send` | `/api/v1/apps/owner_send` | local | page, request | arcade.owner.send: a page this wallet created and holds sends at once (testnet). |
 | `apps.node` | `/api/v1/apps/node` | local | op, page, to?, body?, after?, limit? | arcade.node for a page: identity, send (sealed node-to-node), sent, replies. |
-| `apps.launch` | `/api/v1/apps/launch` | read | chain, txid | What an app window opens: the sandboxed page URL and the card; `caution` when the version that opens is one arcade's word; `withdrawn` {reason, replaced_by} when its publisher withdrew it (it still opens). |
+| `apps.launch` | `/api/v1/apps/launch` | local | chain, txid | What an app window opens: the sandboxed page URL and the card; `caution` when the version that opens is one arcade's word; `withdrawn` {reason, replaced_by} when its publisher withdrew it (it still opens). |
 | `apps.publish` | socket only for `file` | wallet | file \| content_b64, type, name, card?, chain?, as?, send?, client_ref? | Inscribe an app page, icon or any file (4 MB at most) with this arcade's own wallet key, the same bytes `arcade-publish --name … --type … --json <card> <file>` writes. ARCADE by default. Without `send`: the plan and its cost. A repeat with the same `client_ref` finishes an unfinished publication and never pays twice. Answers {id (the first txid, served at /app/<chain>/<id>), txids, chunks, fee}. |
 | `apps.withdraw` | `/api/v1/apps/withdraw` | wallet | chain?, txid \| family, reason?, replaced_by?, versions?, as?, send?, client_ref? | Withdraw one of this wallet's apps: a new version whose card says `"withdrawn": true` (with `reason`, `replaced_by`, and `versions` to take back only those). The store stops offering it everywhere; installed copies still open and say so. A family its own publisher withdrew whole no longer makes a new app of that name a lookalike. Refused unless this wallet published the app. An app published with a key file withdraws the same way: `arcade-publish --json '{"app": {"name": "<same name>", "family": "<same family>", "withdrawn": true, "reason": "…", "replaced_by": "…"}}' --name withdrawn.html --type text/html withdrawn.html`. |
 
@@ -498,7 +498,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 
 | method | route | needs | params | what |
 |---|---|---|---|---|
-| `svc.pay` | `/api/v1/svc/pay` | wallet | to, amount, memo, client_ref? | Pay ARCADE to an address with a memo of up to 80 bytes (a service's credit). |
+| `svc.pay` | `/api/v1/svc/pay` | tip | to, amount, memo, client_ref? | Pay ARCADE to an address with a memo of up to 80 bytes (a service's credit). |
 
 ### Token
 
@@ -559,7 +559,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 | `a.post` | `/api/v1/a/post` | wallet | text, client_ref? | Post to your followers on the ARCADE chain. |
 | `a.react` | `/api/v1/a/react` | wallet | chain, txid, kind, client_ref? | Like, unlike, dislike or undislike any chain's transaction, on the ARCADE chain (A:// op 8). |
 | `a.reply` | `/api/v1/a/reply` | wallet | chain, txid, text, client_ref? | Reply to any chain's transaction (1 to 500 bytes), on the ARCADE chain (A:// op 9). |
-| `a.tip` | `/api/v1/a/tip` | wallet | chain, txid, amount, to?, memo?, client_ref? | Tip on any chain's transaction: pay amount (sats of ARCADE) to `to` (an ARCADE address; default the transaction's author where one is found) with the tip record (A:// op 10, memo up to 100 bytes) in the same transaction. |
+| `a.tip` | `/api/v1/a/tip` | tip | chain, txid, amount, to?, memo?, client_ref? | Tip on any chain's transaction: pay amount (sats of ARCADE) to `to` (an ARCADE address; default the transaction's author where one is found) with the tip record (A:// op 10, memo up to 100 bytes) in the same transaction. |
 
 ### Code
 

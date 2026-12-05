@@ -93,6 +93,28 @@ pub fn allow(node: &Node, key: Option<&str>, req: &Value) -> Result<(), (u16, St
         let tip = matches!(req["op"].as_str(), Some("tip" | "reveal")).then(|| doge_koinu(&req["amount"])).flatten();
         spends = Some(tip.unwrap_or(ONE_DOGE));
     }
+    // ARCADE paid to an address the caller names (2026-12-04): "tip", counted against the key's daily limit, never
+    // "wallet" alone. An amount that doesn't read counts as the whole limit (the command refuses it in any case).
+    match cmd {
+        "a.tip" => spends = Some(req["amount"].as_u64().unwrap_or(u64::MAX)),
+        "svc.pay" => {
+            spends = Some(req["amount"].as_f64().filter(|a| a.is_finite() && *a >= 0.0).map_or(u64::MAX, |a| (a * 1e8).round() as u64))
+        }
+        "faucet.welcome" => {
+            let named = req.get("amount").filter(|v| !v.is_null());
+            spends = Some(match named {
+                Some(v) => v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(u64::MAX),
+                None => crate::arcfaucet::welcome_amount(node),
+            });
+        }
+        _ => {}
+    }
+    // Litecoin MWEB sends pay any address (a peg-out any Litecoin address) in litoshis, which no tip limit counts,
+    // and apps.transfer hands one of this wallet's apps to any owner: building one to see its cost is "wallet",
+    // sending it only on this computer (like wallet.send and ord.send).
+    if matches!(cmd, "mweb.send" | "mweb.pegin" | "apps.transfer") && req["send"] == true {
+        need = Perm::Local;
+    }
     // A file named by path is read from this computer's disk: only its own programs may name one (the socket or
     // the cookie RPC). Over a key, send the bytes as hex.
     if cmd.starts_with("arc.blob_publish") && (req["path"].is_string() || req["files"].as_array().is_some_and(|f| f.iter().any(|x| x["path"].is_string()))) {
@@ -208,5 +230,61 @@ mod tests {
         assert_eq!(r(json!({"cmd": "arc.blob_publish", "path": "/home/x/.local/share/arcade/secret.key", "type": "text/plain"})).unwrap_err().0, 403);
         assert!(r(json!({"cmd": "arc.blob_publish_many", "files": [{"path": "/etc/passwd"}]})).is_err());
         assert!(r(json!({"cmd": "arc.blob_publish", "hex": "6869", "type": "text/plain"})).is_ok());
+    }
+
+    /// A "wallet" key pays no address its caller names (Fable review api-2): MWEB sends and app transfers only on
+    /// this computer, ARCADE payments under "tip" and its daily limit, any ledger record only on this computer.
+    #[test]
+    fn a_wallet_key_pays_no_one() {
+        let (_one, t) = crate::http::tests::node();
+        let w = create(&t.node, "w", &["wallet".into()], 0).unwrap();
+        let w = w["key"].as_str().unwrap();
+        let act = |v: Value| allow(&t.node, Some(w), &v);
+        for v in [
+            json!({"cmd": "mweb.send", "chain": "ltc", "to": "ltc1qx", "amount": "all", "send": true}),
+            json!({"cmd": "mweb.pegin", "chain": "ltc", "amount": 1000, "send": true}),
+            json!({"cmd": "apps.transfer", "txid": "ab", "to": "@me", "send": true}),
+            json!({"cmd": "svc.pay", "to": "x", "amount": 1000.0, "memo": ""}),
+            json!({"cmd": "a.tip", "chain": "arc", "txid": "ab", "amount": 10_000_000_000u64, "to": "x"}),
+            json!({"cmd": "faucet.welcome", "node": "n", "amount": 10_000_000_000u64}),
+            json!({"cmd": "ledger.send", "hex": "00"}),
+        ] {
+            assert_eq!(act(v.clone()).unwrap_err().0, 403, "{v}");
+        }
+        // Building one to see its fee still works with "wallet".
+        assert!(act(json!({"cmd": "mweb.send", "chain": "ltc", "to": "ltc1qx", "amount": 1000})).is_ok());
+        assert!(act(json!({"cmd": "apps.transfer", "txid": "ab", "to": "@me"})).is_ok());
+        // Every other "wallet" command that names a payee is one of the above.
+        for c in commands::COMMANDS.iter().filter(|c| c.perm == Perm::Wallet) {
+            let names_payee = c.params.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').any(|a| a == "to");
+            assert!(!names_payee || matches!(c.name, "mweb.send" | "apps.transfer"), "{} pays `to` under \"wallet\": make it tip (with a limit) or local", c.name);
+        }
+    }
+
+    /// ARCADE payments over a key count against its daily limit like feed tips.
+    #[test]
+    fn arcade_payments_count_against_the_tip_limit() {
+        let (_one, t) = crate::http::tests::node();
+        let k = create(&t.node, "t", &["tip".into()], 100_000_000).unwrap();
+        let k = k["key"].as_str().unwrap();
+        let act = |v: Value| allow(&t.node, Some(k), &v);
+        assert!(act(json!({"cmd": "a.tip", "chain": "arc", "txid": "ab", "amount": 40_000_000u64})).is_ok());
+        assert!(act(json!({"cmd": "svc.pay", "to": "x", "amount": 0.4, "memo": ""})).is_ok());
+        assert_eq!(act(json!({"cmd": "faucet.welcome", "node": "n", "amount": "30000000"})).unwrap_err().0, 403, "80M used of 100M");
+        assert_eq!(act(json!({"cmd": "svc.pay", "to": "x", "amount": "lots", "memo": ""})).unwrap_err().0, 403, "an amount that doesn't read");
+        assert!(act(json!({"cmd": "faucet.welcome", "node": "n", "amount": 20_000_000u64})).is_ok());
+        assert_eq!(act(json!({"cmd": "a.tip", "chain": "arc", "txid": "ab", "amount": 1u64})).unwrap_err().0, 403, "the day's 1 ARCADE is used");
+    }
+
+    /// A "read" key can't get an app page's pass (Fable review api-3): apps.launch and apps.open answer only on this
+    /// computer (the app window and /ui/ use the socket or the cookie RPC).
+    #[test]
+    fn a_read_key_gets_no_page_pass() {
+        let (_one, t) = crate::http::tests::node();
+        let r = create(&t.node, "r", &["read".into()], 0).unwrap();
+        let r = r["key"].as_str().unwrap();
+        for v in [json!({"cmd": "apps.launch", "chain": "peptest", "txid": "ab"}), json!({"cmd": "apps.open", "id": "x"})] {
+            assert_eq!(allow(&t.node, Some(r), &v).unwrap_err().0, 403, "{v}");
+        }
     }
 }
