@@ -56,7 +56,10 @@ themselves; the same lots would apply.
 What a writer puts in its block and what a pool keeps are each arcade's own choice, so none of this needs a rules
 version.
 
-1. **Turns between senders for the blob budget.** `Pool::pick_with` fills the 4 MB by fee per byte alone, so one
+1. **Turns between senders for the blob budget. BUILT (v0.1.204, commit dd24f32):** `Pool::pick_fair`; the sender that
+   got least blob space in the 20 blocks before goes first. It was more urgent than first rated: the uploader kept
+   sending, so the backlog never drained and another sender's pack was passed every block for hours. The original note:
+    `Pool::pick_with` fills the 4 MB by fee per byte alone, so one
    uploader paying a little more takes every block until done. Proposed: among transactions that bring new blobs,
    take the best of each sender in turn (sender: the first input's key), then go round again while room is left.
    Fee per byte still orders one sender's own, and still decides between senders when only one can fit.
