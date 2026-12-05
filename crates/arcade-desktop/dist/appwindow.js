@@ -71,6 +71,40 @@
     if (m.metaprotocol) x.metaprotocol = String(m.metaprotocol).slice(0, 520);
     return x;
   };
+  // The ord inscriptions this app started (their ids), kept per app page: its status op sees those only, never the
+  // operator's other jobs (file names, addresses, txids). The operator's own window (Inscribe tab) sees every one.
+  const JOBS_KEY = "arcade.insc.app." + here;
+  const jobsMem = new Set();
+  const ownJobs = () => {
+    try { for (const x of JSON.parse(localStorage.getItem(JOBS_KEY) || "[]")) jobsMem.add(String(x)); } catch { /* private window */ }
+    return [...jobsMem];
+  };
+  const keepJob = (jobId) => {
+    if (!jobId) return;
+    const l = ownJobs().filter((x) => x !== jobId);
+    l.push(jobId);
+    while (l.length > 100) l.shift();
+    jobsMem.clear(); l.forEach((x) => jobsMem.add(x));
+    try { localStorage.setItem(JOBS_KEY, JSON.stringify(l)); } catch { /* full or private */ }
+  };
+  async function inscribeStatus(m) {
+    const mine = ownJobs();
+    const asked = String(m.id || "").trim();
+    if (!asked) {
+      // Every unfinished one this app started (as ord.inscribe_status with no id answers for the operator).
+      const jobs = [];
+      for (const jid of mine.slice(-50)) {
+        const s = await api("ord.inscribe_status", { id: jid }).catch(() => null);
+        if (s && ["waiting", "retrying", "refused"].includes(s.state)) jobs.push(s);
+      }
+      return { jobs };
+    }
+    // By id or any of its txids, answered only when it is one of this app's (the same answer as none otherwise).
+    const s = await api("ord.inscribe_status", { id: asked }).catch(() => null);
+    if (!s || !mine.includes(s.id)) throw new Error("no such inscription is being sent from here");
+    return s;
+  }
+
   // An ord inscription (Doginals, or Litecoin's Taproot kind; any size up to 400 kB) on a chain the page names: the cost
   // first, on a card. Litecoin also takes `metadata` (JSON, written as CBOR) and `metaprotocol`.
   async function inscribeOrd(m) {
@@ -95,6 +129,7 @@
     const yes = await oneCard(() => card("Inscribe this?", lines, "Inscribe"));
     if (!yes) throw new Error("Cancelled.");
     const r = await api("ord.inscribe", { chain, data, encoding, contenttype: ctype, to: to || undefined, name: m.name ? String(m.name).slice(0, 120) : undefined, ...extra });
+    keepJob(r.id);
     return { id: r.id, txids: r.txids, sent: r.sent, total: r.total, state: r.state, note: r.note };
   }
 
@@ -296,8 +331,8 @@
       throw new Error("this arcade has no referee for that game yet: its state can be read, not written, here");
     },
     async inscribe(m) {
-      // An ord inscription's progress (format "ord"): read only, no card.
-      if (m.op === "status") return await api("ord.inscribe_status", { id: String(m.id || "") });
+      // An ord inscription's progress (format "ord"): read only, no card; only the ones this app started.
+      if (m.op === "status") return await inscribeStatus(m);
       // An ord inscription's price before anything is signed: a read, no card.
       if (m.op === "estimate") return await api("ord.inscribe_estimate", { chain: String(m.chain || ""), data: typeof m.data === "string" ? m.data : JSON.stringify(m.data), encoding: m.encoding === "base64" ? "base64" : "", contenttype: String(m.contenttype || "text/plain;charset=utf-8").slice(0, 255), ...ordExtra(m) });
       if (m.format === "ord") return await inscribeOrd(m);

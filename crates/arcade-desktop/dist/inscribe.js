@@ -1,7 +1,7 @@
 // Inscribe tab: ord inscriptions of any size (up to 400 kB a file) from this arcade's wallet: the Doginals way on a
 // chain the ord index reads by scriptSig, the Taproot way on Litecoin (docs/DOGINALS.md). Three views:
 //   Inscribe          files (dropped or picked), the chain, where they go, the full cost, then a yes;
-//   Jobs              inscriptions still going out or not all in blocks yet, with Stop;
+//   Jobs              inscriptions still going out (or retrying, or refused) or not all in blocks yet, with Stop;
 //   My inscriptions   everything inscribed from here, with a picture once a block holds it.
 // Several files go one after another: the next starts once a block holds the one before's first transaction (its
 // commit), so no row of waiting transactions grows past what the network takes (25). Each file, once started,
@@ -186,7 +186,7 @@ const INSC = (() => {
           // Wait for a block to hold the last file's first transaction.
           for (;;) {
             const s = await api("ord.inscribe_status", { id: last }).catch(() => null);
-            if (!s || s.state === "stopped" || Number(s.in_blocks || 0) >= 1 || s.state === "confirmed") break;
+            if (!s || s.state === "stopped" || s.state === "refused" || Number(s.in_blocks || 0) >= 1 || s.state === "confirmed") break;
             await new Promise((r) => setTimeout(r, 20000));
           }
         }
@@ -209,22 +209,25 @@ const INSC = (() => {
   async function drawJobs() {
     const box = $("insc-v-jobs");
     const all = (await api("ord.inscribe_list", { limit: 200 })).inscriptions || [];
-    const open = all.filter((j) => j.state === "waiting" || j.state === "sent");
+    // waiting: going out; retrying: its last try failed and the arcade tries again on its own; refused: the network
+    // refused it for good, so it only waits to be stopped (its locked coins come back); sent: all out, not all in blocks.
+    const open = all.filter((j) => ["waiting", "retrying", "refused", "sent"].includes(j.state));
     box.replaceChildren(
       st.queue.length ? h("p", { class: "note" }, `${st.queue.length} file${st.queue.length === 1 ? "" : "s"} waiting to start: ${st.queue.map((f) => f.name).join(", ")}`) : "",
       open.length ? "" : h("p", { class: "insc-hint" }, "Nothing is going out now."),
       ...open.map((j) => {
         const sent = Number(j.sent || 0), total = Number(j.total || 1), mined = Number(j.in_blocks || 0);
-        const stop = h("button", { onclick: async () => {
+        const stop = h("button", { class: j.state === "refused" ? "primary" : "", onclick: async () => {
           if (stop.dataset.sure !== "1") { stop.dataset.sure = "1"; stop.textContent = "Stop it? Click again"; return; }
           try { const r = await api("ord.inscribe_cancel", { id: j.id }); say("insc-jmsg", r.note || "Stopped."); } catch (e) { say("insc-jmsg", e.message, true); }
           refresh();
-        } }, "Stop");
+        } }, j.state === "refused" ? "Stop and get the coins back" : "Stop");
+        const tag = { retrying: ["retrying", ""], refused: ["refused", " bad"] }[j.state];
         return h("div", { class: "card insc-job" },
-          h("div", { class: "insc-jhead" }, h("strong", {}, j.name || j.id.slice(0, 16) + "…"), h("span", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes`)),
+          h("div", { class: "insc-jhead" }, h("strong", {}, j.name || j.id.slice(0, 16) + "…"), tag ? h("span", { class: "pill" + tag[1] }, tag[0]) : "", h("span", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes`)),
           h("div", { class: "insc-bar" }, h("i", { class: "m", style: `width:${100 * mined / total}%` }), h("i", { class: "s", style: `width:${100 * Math.max(0, sent - mined) / total}%` })),
           h("div", { class: "insc-hint" }, `${mined} of ${total} in blocks · ${sent} sent · ${j.note || ""}`),
-          h("div", { class: "row" }, j.state === "waiting" ? stop : "", revealed(j) ? viewOn(j) : "", h("code", {}, j.id)));
+          h("div", { class: "row" }, j.state === "waiting" || j.state === "retrying" || j.state === "refused" ? stop : "", revealed(j) ? viewOn(j) : "", h("code", {}, j.id)));
       }),
       h("p", { id: "insc-jmsg", class: "msg" }));
   }
@@ -233,7 +236,7 @@ const INSC = (() => {
     const box = $("insc-v-mine");
     const all = (await api("ord.inscribe_list", { limit: 200 })).inscriptions || [];
     if (!all.length) { box.replaceChildren(h("p", { class: "insc-hint" }, "Nothing inscribed from here yet.")); return; }
-    const badge = { confirmed: "inscribed", sent: "sent", waiting: "going out", stopped: "stopped" };
+    const badge = { confirmed: "inscribed", sent: "sent", waiting: "going out", retrying: "retrying", refused: "refused: stop it under Jobs", stopped: "stopped" };
     // A picture this arcade's own ord index doesn't hold yet (still being built, or not kept) came from an arcade keeping it.
     const note = st.mesh ? h("p", { class: "insc-hint" }, "Some pictures here come from other arcades on the mesh: this arcade's own inscription index doesn't hold them yet (still being built, or not kept here).") : "";
     box.replaceChildren(note, h("div", { class: "insc-grid" }, ...all.map((j) => {
@@ -242,7 +245,7 @@ const INSC = (() => {
       if (!pic && j.state === "confirmed" && String(j.content_type || "").startsWith("image/")) loadPic(j);
       return h("div", { class: "card insc-cardi click", onclick: () => j.state === "confirmed" && openExplorer("inscription", j.id, j.chain) },
         img,
-        h("div", {}, h("strong", {}, j.name || "inscription"), " ", h("span", { class: "pill" + (j.state === "confirmed" ? " ok" : j.state === "stopped" ? " bad" : "") }, badge[j.state] || j.state)),
+        h("div", {}, h("strong", {}, j.name || "inscription"), " ", h("span", { class: "pill" + (j.state === "confirmed" ? " ok" : j.state === "stopped" || j.state === "refused" ? " bad" : "") }, badge[j.state] || j.state)),
         h("div", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes`),
         h("div", { class: "insc-id" }, h("code", {}, j.id.slice(0, 12) + "…" + j.id.slice(-6)),
           h("button", { class: "insc-copy", onclick: (e) => { e.stopPropagation(); navigator.clipboard && navigator.clipboard.writeText(j.id); } }, "Copy"),

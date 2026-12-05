@@ -333,16 +333,9 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
                     j["done"] = json!(true);
                 }
             }
-            if j["void"] != true {
+            if !set_aside(node, &mut j)? {
                 return advance(node, &mut j, FIRST);
             }
-            // Never confirmed (its coin was spent first): kept in the list under its own key, and signed anew.
-            let old = format!("{key}~void~{}", j["at"].as_u64().unwrap_or(0));
-            if let Some(r) = get(node, &format!("{RAWS}{key}")) {
-                put(node, &format!("{RAWS}{old}"), &r)?;
-            }
-            j["key"] = json!(old);
-            save(node, &j)?;
         }
         let (per_kb, dust) = rates_at(node, p);
         let (keys, change, coins) = wallet_coins(node, p)?;
@@ -379,6 +372,28 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         save(node, &j)?;
         advance(node, &mut j, FIRST)
     })
+}
+
+/// Whether an inscription asked again is written anew: a void one (never confirmed: its coin was spent first), or one
+/// stopped before it was all out (never inscribed). Such a journal is kept in the list under a key of its own, with
+/// its signed transactions (a pending sweep can still be sent from it), and `true` is returned: sign it anew. Any
+/// other is finished from where it is (`false`).
+fn set_aside(node: &Node, j: &mut Value) -> Result<bool, String> {
+    let label = if j["void"] == true {
+        "void"
+    } else if j["stopped"] == true && j["confirmed"] != true {
+        "stopped"
+    } else {
+        return Ok(false);
+    };
+    let key = j["key"].as_str().unwrap_or("").to_string();
+    let old = format!("{key}~{label}~{}", j["at"].as_u64().unwrap_or(0));
+    if let Some(r) = get(node, &format!("{RAWS}{key}")) {
+        put(node, &format!("{RAWS}{old}"), &r)?;
+    }
+    j["key"] = json!(old);
+    save(node, j)?;
+    Ok(true)
 }
 
 /// The commit's coins as wallet.send finds them (crate::coinsend::own_spend): every address kind of the wallet's key
@@ -463,12 +478,121 @@ fn spent_elsewhere(node: &Node, p: &ChainParams, tx: &Tx) -> bool {
     })
 }
 
-fn known(node: &Node, p: &'static ChainParams, tx: &Tx) -> bool {
-    crate::ownwait::where_is(node, p, tx) != crate::ownwait::Where::Neither
+/// What the inscriber asks of the network, behind one seam so the journal's steps are tested without one.
+trait Net {
+    /// Whether `tx` is in a pool or a block, as far as this arcade knows cheaply (no Explorer round trip).
+    fn known(&self, p: &'static ChainParams, tx: &Tx) -> bool;
+    /// [`Net::known`], or a block holds it by the Explorer's lookup (a lender's, on a borrowed chain): for a Stop,
+    /// which must not give up on a transaction that is out.
+    fn seen(&self, p: &'static ChainParams, tx: &Tx) -> bool;
+    /// One of the inscription's transactions out (a borrowed chain: back once one lender takes it).
+    fn relay(&self, p: &'static ChainParams, tx: &Tx) -> Result<(), String>;
+    /// Where `tx` would stand in this wallet's row of waiting transactions (crate::chainlimit).
+    fn row(&self, p: &'static ChainParams, tx: &Tx) -> usize;
+    /// Whether commit `tx` can never confirm ([`dead_commit`]).
+    fn dead(&self, p: &'static ChainParams, tx: &Tx) -> bool;
+    /// The signed sweep of the coin `raws[sent - 1]` locked for `raws[sent]`, back to this wallet, and its fee.
+    fn sweep(&self, p: &'static ChainParams, ord: bool, raws: &[Vec<u8>], sent: usize) -> Result<(Vec<u8>, u64), String>;
+    /// A sweep out, as any send of this wallet.
+    fn send_sweep(&self, p: &'static ChainParams, tx: &Tx) -> Result<(), String>;
+}
+
+/// The network as it is.
+struct Live<'a>(&'a Node);
+
+impl Net for Live<'_> {
+    fn known(&self, p: &'static ChainParams, tx: &Tx) -> bool {
+        crate::ownwait::where_is(self.0, p, tx) != crate::ownwait::Where::Neither
+    }
+
+    fn seen(&self, p: &'static ChainParams, tx: &Tx) -> bool {
+        self.known(p, tx)
+            || (crate::borrow::is_borrowed(p.key)
+                && crate::explorer::handle(self.0, "explorer.tx", &json!({"chain": p.key, "txid": tx.txid.to_hex()})).ok().is_some_and(|v| v["height"].as_u64().is_some_and(|h| h > 0)))
+    }
+
+    fn relay(&self, p: &'static ChainParams, tx: &Tx) -> Result<(), String> {
+        crate::msgsvc::relay_tx_first(self.0, p, tx).map(|_| ())
+    }
+
+    fn row(&self, p: &'static ChainParams, tx: &Tx) -> usize {
+        crate::msgsvc::projected_row(self.0, p, tx)
+    }
+
+    fn dead(&self, p: &'static ChainParams, tx: &Tx) -> bool {
+        dead_commit(self.0, p, tx)
+    }
+
+    fn sweep(&self, p: &'static ChainParams, ord: bool, raws: &[Vec<u8>], sent: usize) -> Result<(Vec<u8>, u64), String> {
+        let node = self.0;
+        let (sk, pk) = crate::swaps::wallet_key(node, p)?;
+        let (per_kb, _) = rates_at(node, p);
+        if ord {
+            // Litecoin: the commit is out, the reveal isn't; the commit's coin back by the key path.
+            return arcade_wallet::ordtap::sweep(p, &sk, &raws[sent - 1], &raws[sent], &crate::swaps::p2pkh_of(&pk), per_kb);
+        }
+        // The lock the last sent transaction paid, and its redeem script (in the next, unsent reveal).
+        let last = Tx::parse_with(&raws[sent - 1], &p.format).map_err(|e| e.to_string())?;
+        let (r, drops) = arcade_wallet::ordwrite::redeem_of(p, &raws[sent]).ok_or("the next reveal's redeem script can't be read")?;
+        let lock = arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(&r));
+        let vout = last.outputs.iter().position(|o| o.script_pubkey == lock).ok_or("the last sent transaction doesn't pay that lock")?;
+        let prev = arcade_chain::OutPoint { txid: last.txid, vout: vout as u32 };
+        arcade_wallet::ordwrite::sweep_lock(p, &sk, prev, last.outputs[vout].value, &r, drops, &crate::swaps::p2pkh_of(&pk), per_kb, arcade_app::now() as u32)
+    }
+
+    fn send_sweep(&self, p: &'static ChainParams, tx: &Tx) -> Result<(), String> {
+        crate::msgsvc::relay_tx(self.0, p, tx).map(|_| ())
+    }
+}
+
+/// A refusal that sending the same bytes again never gets past: consensus and script checks, standardness (dust, a
+/// fee under the relay minimum, size), or a conflict with another waiting transaction. Anything else (a lender
+/// unreachable or timing out, a parent not there yet, a full pool) is tried again.
+fn final_refusal(e: &str) -> bool {
+    let l = e.to_ascii_lowercase();
+    let bad_txns = l.contains("bad-txns-") && !l.contains("missingorspent") && !l.contains("nonfinal") && !l.contains("premature");
+    bad_txns
+        || [
+            "mandatory-script-verify-flag", "script-verify-flag", "dust", "min relay fee not met", "scriptsig-size", "scriptsig-not-pushonly",
+            "scriptpubkey", "bare-multisig", "multi-op-return", "tx-size", "absurdly-high-fee", "max-fee-exceeded", "tx decode failed",
+            "txn-mempool-conflict", "spent by another waiting transaction",
+        ]
+        .iter()
+        .any(|k| l.contains(k))
+}
+
+/// A coin the transaction spends isn't there (yet): its parent still on its way to that node, or spent by another.
+fn missing_inputs(e: &str) -> bool {
+    let l = e.to_ascii_lowercase();
+    ["missingorspent", "missing-inputs", "missing inputs", "missing_coin"].iter().any(|k| l.contains(k))
+}
+
+/// How long a job waits after its `tries`-th failed try before the background pass tries again: 30 s, doubling, at
+/// most 10 minutes.
+fn backoff(tries: u64) -> u64 {
+    (15u64 << tries.min(6)).min(HEAL_AFTER)
+}
+
+/// Whether the background pass sends more of `j` now: unfinished, not refused for good, and not waiting out a
+/// backoff after a failed try.
+fn due(j: &Value, now: u64) -> bool {
+    j["done"] != true && j["error"].is_null() && j["retry_at"].as_u64().unwrap_or(0) <= now
+}
+
+fn clear_retry(j: &mut Value) {
+    if let Some(o) = j.as_object_mut() {
+        for k in ["last_error", "tries", "retry_at"] {
+            o.remove(k);
+        }
+    }
 }
 
 /// Send what fits, in order, from the first not yet out: at most `max` this call (the rest by [`run`]).
 fn advance(node: &Node, j: &mut Value, max: usize) -> Result<Value, String> {
+    advance_with(node, &Live(node), j, max)
+}
+
+fn advance_with(node: &Node, net: &dyn Net, j: &mut Value, max: usize) -> Result<Value, String> {
     if j["done"] == true {
         let mut v = view(node, j);
         v["note"] = json!("already inscribed: nothing was sent again");
@@ -479,36 +603,55 @@ fn advance(node: &Node, j: &mut Value, max: usize) -> Result<Value, String> {
     let raws = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).ok_or("the inscription's signed transactions are no longer kept")?;
     let mut sent = j["sent"].as_u64().unwrap_or(0) as usize;
     let before = sent;
+    let now = arcade_app::now();
     while sent < raws.len() && sent - before < max {
         let tx = Tx::parse_with(&raws[sent], &p.format).map_err(|e| format!("a saved transaction doesn't parse ({e})"))?;
         // Already out (a restart between a send and its journal line): asked only for the first one this pass, as
         // asking a borrowed chain's lenders is a round trip each; a later one's send says so if it is.
-        if sent == before && known(node, p, &tx) {
+        if sent == before && net.known(p, &tx) {
             sent += 1;
             continue;
         }
-        let row = crate::msgsvc::projected_row(node, p, &tx);
+        let row = net.row(p, &tx);
         if !crate::chainlimit::fits(row) {
             j["waiting"] = json!(row.saturating_sub(1));
             break;
         }
-        match crate::msgsvc::relay_tx(node, p, &tx) {
-            Ok(_) => sent += 1,
-            Err(e) if e.to_ascii_lowercase().contains("already") || known(node, p, &tx) => sent += 1,
+        match net.relay(p, &tx) {
+            Ok(()) => {
+                sent += 1;
+                j["relayed_at"] = json!(now);
+            }
+            // A node that already holds it says so; any other refusal ("already spent", say) counts only if it is
+            // out after all.
+            Err(e) if crate::receipts::already_held(&e) || net.known(p, &tx) => sent += 1,
             Err(e) if crate::chainlimit::is_refusal(&e) => {
                 j["waiting"] = json!(crate::chainlimit::LIMIT);
                 break;
             }
             Err(e) => {
-                j["error"] = json!(format!("transaction {} of {} was refused: {e}", sent + 1, raws.len()));
                 j["sent"] = json!(sent);
+                // The commit's coin spent by another transaction in a block: it never confirms either.
+                if final_refusal(&e) || (sent == 0 && missing_inputs(&e) && net.dead(p, &tx)) {
+                    j["error"] = json!(format!("transaction {} of {} was refused: {e}", sent + 1, raws.len()));
+                    clear_retry(j);
+                    save(node, j)?;
+                    return Err(j["error"].as_str().unwrap_or("").to_string());
+                }
+                // Tried again by the background pass, later each time; Stop stays open meanwhile.
+                let tries = j["tries"].as_u64().unwrap_or(0) + 1;
+                j["tries"] = json!(tries);
+                j["last_error"] = json!(format!("transaction {} of {}: {e}", sent + 1, raws.len()));
+                j["retry_at"] = json!(now + backoff(tries));
+                j["error"] = Value::Null;
                 save(node, j)?;
-                return Err(j["error"].as_str().unwrap_or("").to_string());
+                return Ok(view(node, j));
             }
         }
     }
     j["sent"] = json!(sent);
     j["error"] = Value::Null;
+    clear_retry(j);
     if sent == raws.len() {
         j["done"] = json!(true);
         j["waiting"] = json!(0);
@@ -529,7 +672,7 @@ fn view(node: &Node, j: &Value) -> Value {
     let note = if j["void"] == true {
         j["error"].as_str().unwrap_or("Not inscribed.").to_string()
     } else if j["stopped"] == true {
-        format!("Stopped after {total} transactions: not inscribed.")
+        if sent == 0 { "Stopped before anything went out: not inscribed.".to_string() } else { format!("Stopped after {sent} transactions: not inscribed.") }
     } else if j["confirmed"] == true {
         format!("Inscribed: all {total} transactions are in blocks.")
     } else if done && mined > 0 {
@@ -537,15 +680,32 @@ fn view(node: &Node, j: &Value) -> Value {
     } else if done {
         "Inscribed. It shows once its transactions are in blocks.".to_string()
     } else if !j["error"].is_null() {
-        j["error"].as_str().unwrap_or("").to_string()
+        let back = if sent > 0 { " Stop it to bring its locked coins back to your wallet." } else { " Stop it to set it aside." };
+        format!("{}{back}", j["error"].as_str().unwrap_or(""))
+    } else if let Some(e) = j["last_error"].as_str() {
+        format!("{sent} of {total} sent. The last try didn't go through ({e}); trying again on its own.")
     } else {
         crate::chainlimit::note(sent, total, j["waiting"].as_u64().unwrap_or(0) as usize)
+    };
+    // waiting: going out; retrying: the last try failed and is tried again; refused: refused for good, Stop it.
+    let state = if j["stopped"] == true {
+        "stopped"
+    } else if j["confirmed"] == true {
+        "confirmed"
+    } else if done {
+        "sent"
+    } else if !j["error"].is_null() {
+        "refused"
+    } else if j["last_error"].is_string() {
+        "retrying"
+    } else {
+        "waiting"
     };
     json!({
         "id": j["id"], "key": j["key"], "chain": j["chain"], "name": j["name"], "at": j["at"], "unit": unit, "content_type": j["content_type"], "bytes": j["bytes"],
         "to": j["to"], "txids": j["txids"], "sent": sent, "total": total, "transactions": total, "fee": j["fee"], "postage": j["postage"],
-        "state": if j["stopped"] == true { "stopped" } else if j["confirmed"] == true { "confirmed" } else if done { "sent" } else if j["error"].is_null() { "waiting" } else { "stopped" }, "note": note, "format": j["format"].as_str().unwrap_or("doginals"),
-        "in_blocks": j["mined"].as_u64().unwrap_or(0),
+        "state": state, "note": note, "format": j["format"].as_str().unwrap_or("doginals"),
+        "in_blocks": j["mined"].as_u64().unwrap_or(0), "retry_at": j["retry_at"],
     })
 }
 
@@ -569,84 +729,104 @@ pub fn list(node: &Node, limit: Option<u64>) -> Value {
     json!({"inscriptions": all.iter().take(n).map(|j| view(node, j)).collect::<Vec<_>>(), "total": all.len()})
 }
 
-/// Stop an inscription that isn't all out: nothing more of it is sent, the unsent transactions are forgotten, and
-/// the coin its last sent transaction locked (the rest of its fees and the postage) is swept back to this wallet.
-/// What is already out still confirms; the inscription stays unfinished (no index shows it).
+/// Stop an inscription that isn't all out: nothing more of it is sent and the coin its last sent transaction locked
+/// (the rest of its fees and the postage) is swept back to this wallet. What is already out still confirms; the
+/// inscription stays unfinished (no index shows it), and asking for it again writes it anew. The journal's count is
+/// checked against the network first (a transaction already out is never given up on), and the signed transactions
+/// are kept: the stop point is `sent`.
 pub fn cancel(node: &Node, id: &str) -> Result<Value, String> {
-    locked(|| {
-        let mut j = find(node, id).ok_or("no such inscription is being sent from here")?;
-        // A stop whose sweep the network didn't take yet: send that sweep again.
-        if let Some(hx) = j["sweep"].as_str().map(str::to_string) {
-            let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
-            let tx = Tx::parse_with(&hex::decode(&hx).map_err(|e| e.to_string())?, &p.format).map_err(|e| e.to_string())?;
-            crate::msgsvc::relay_tx(node, p, &tx)?;
-            j["sweep"] = Value::Null;
+    locked(|| cancel_with(node, &Live(node), id))
+}
+
+fn cancel_with(node: &Node, net: &dyn Net, id: &str) -> Result<Value, String> {
+    let mut j = find(node, id).ok_or("no such inscription is being sent from here")?;
+    let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
+    // A stop whose sweep the network didn't take yet: send that sweep again.
+    if let Some(hx) = j["sweep"].as_str().map(str::to_string) {
+        let tx = Tx::parse_with(&hex::decode(&hx).map_err(|e| e.to_string())?, &p.format).map_err(|e| e.to_string())?;
+        net.send_sweep(p, &tx)?;
+        j["sweep"] = Value::Null;
+        save(node, &j)?;
+        return Ok(json!({"id": j["id"], "swept": {"txid": tx.txid.to_hex(), "back": tx.outputs[0].value}, "note": "The locked coins are on their way back to your wallet."}));
+    }
+    if j["stopped"] == true {
+        return Err("it is already stopped: inscribe it again to write it anew".into());
+    }
+    let now = arcade_app::now();
+    let key = j["key"].as_str().unwrap_or("").to_string();
+    let raws = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).ok_or("the inscription's signed transactions are no longer kept")?;
+    // Litecoin: a reveal the network refused (dust, a fee too low) leaves the commit's coin locked. One that has been
+    // in no pool and no block for 10 minutes since it last went out (or was last seen) can still be stopped, its
+    // commit's coin swept back by the key path.
+    let refused_reveal = j["format"] == "ord" && j["done"] == true && j["confirmed"] != true && j["stopped"] != true && raws.len() == 2;
+    if j["done"] == true && !refused_reveal {
+        return Err("every transaction of it is already out: it can't be stopped now".into());
+    }
+    let sent = if refused_reveal {
+        let last = ["at", "relayed_at", "seen_at"].iter().filter_map(|k| j[*k].as_u64()).max().unwrap_or(0);
+        if now.saturating_sub(last) < HEAL_AFTER {
+            return Err(format!("its reveal went out {} seconds ago: it can be stopped once it has been in no pool or block for {} minutes", now.saturating_sub(last), HEAL_AFTER / 60));
+        }
+        let reveal = Tx::parse_with(&raws[1], &p.format).map_err(|e| e.to_string())?;
+        if net.seen(p, &reveal) {
+            j["seen_at"] = json!(now);
             save(node, &j)?;
-            return Ok(json!({"id": j["id"], "swept": {"txid": tx.txid.to_hex(), "back": tx.outputs[0].value}, "note": "The locked coins are on their way back to your wallet."}));
+            return Err("its reveal is waiting on the network or in a block: it can't be stopped now".into());
         }
-        // Litecoin: a reveal the network refused (dust, a fee too low) leaves the commit's coin locked; one not in a
-        // block 10 minutes after it went out can still be stopped, its commit's coin swept back by the key path.
-        let refused_reveal = j["format"] == "ord"
-            && j["done"] == true
-            && j["confirmed"] != true
-            && j["stopped"] != true
-            && arcade_app::now().saturating_sub(j["at"].as_u64().unwrap_or(0)) >= HEAL_AFTER;
-        if j["done"] == true && !refused_reveal {
-            return Err("every transaction of it is already out: it can't be stopped now".into());
+        1
+    } else {
+        // What the journal counts as sent may be behind the network (a restart between a send and its journal line,
+        // a lender that took it while answering an error): every one already out is counted, never swept away.
+        let mut sent = (j["sent"].as_u64().unwrap_or(0) as usize).min(raws.len());
+        while sent < raws.len() && Tx::parse_with(&raws[sent], &p.format).ok().is_some_and(|tx| net.seen(p, &tx)) {
+            sent += 1;
         }
-        let key = j["key"].as_str().unwrap_or("").to_string();
-        let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
-        let raws = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).ok_or("the inscription's signed transactions are no longer kept")?;
-        let sent = if refused_reveal { 1 } else { j["sent"].as_u64().unwrap_or(0) as usize };
-        let mut v = json!({"id": j["id"], "chain": p.key, "sent": sent, "total": raws.len()});
-        if sent > 0 && sent < raws.len() {
-            let (sk, pk) = crate::swaps::wallet_key(node, p)?;
-            let (per_kb, _) = rates_at(node, p);
-            let (raw, fee) = if j["format"] == "ord" {
-                // Litecoin: the commit is out, the reveal isn't; the commit's coin back by the key path.
-                arcade_wallet::ordtap::sweep(p, &sk, &raws[sent - 1], &raws[sent], &crate::swaps::p2pkh_of(&pk), per_kb)?
-            } else {
-                // The lock the last sent transaction paid, and its redeem script (in the next, unsent reveal).
-                let last = Tx::parse_with(&raws[sent - 1], &p.format).map_err(|e| e.to_string())?;
-                let (r, drops) = arcade_wallet::ordwrite::redeem_of(p, &raws[sent]).ok_or("the next reveal's redeem script can't be read")?;
-                let lock = arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(&r));
-                let vout = last.outputs.iter().position(|o| o.script_pubkey == lock).ok_or("the last sent transaction doesn't pay that lock")?;
-                let prev = arcade_chain::OutPoint { txid: last.txid, vout: vout as u32 };
-                arcade_wallet::ordwrite::sweep_lock(p, &sk, prev, last.outputs[vout].value, &r, drops, &crate::swaps::p2pkh_of(&pk), per_kb, arcade_app::now() as u32)?
-            };
-            let tx = Tx::parse_with(&raw, &p.format).map_err(|e| e.to_string())?;
-            match crate::msgsvc::relay_tx(node, p, &tx) {
-                Ok(_) => {
-                    v["swept"] = json!({"txid": tx.txid.to_hex(), "back": tx.outputs[0].value, "fee": fee});
-                }
-                Err(e) => {
-                    // Kept: the sweep can be sent again (ord.inscribe_cancel) once the network takes it.
-                    j["sweep"] = json!(hex::encode(&raw));
-                    v["sweep_waits"] = json!(e);
-                }
+        if sent == raws.len() {
+            j["sent"] = json!(sent);
+            j["done"] = json!(true);
+            j["waiting"] = json!(0);
+            j["error"] = Value::Null;
+            clear_retry(&mut j);
+            save(node, &j)?;
+            return Err("every transaction of it is already out: it can't be stopped now, and it finishes on its own".into());
+        }
+        sent
+    };
+    let mut v = json!({"id": j["id"], "chain": p.key, "sent": sent, "total": raws.len()});
+    if sent > 0 {
+        let (raw, fee) = net.sweep(p, j["format"] == "ord", &raws, sent)?;
+        let tx = Tx::parse_with(&raw, &p.format).map_err(|e| e.to_string())?;
+        match net.send_sweep(p, &tx) {
+            Ok(()) => v["swept"] = json!({"txid": tx.txid.to_hex(), "back": tx.outputs[0].value, "fee": fee}),
+            Err(e) => {
+                // Kept: the sweep can be sent again (ord.inscribe_cancel) once the network takes it.
+                j["sweep"] = json!(hex::encode(&raw));
+                v["sweep_waits"] = json!(e);
             }
         }
-        put(node, &format!("{RAWS}{key}"), &pack(&raws[..sent]))?;
-        j["total"] = json!(sent);
-        j["done"] = json!(true);
-        j["stopped"] = json!(true);
-        if refused_reveal {
-            // Nothing was inscribed (the reveal never made a block): asking again writes it anew. The commit is on the
-            // chain (its change is a coin); only the reveal is void.
-            j["void"] = json!(true);
-            j["void_txids"] = json!(j["txids"].as_array().map(|t| t[sent..].to_vec()).unwrap_or_default());
-        }
-        j["waiting"] = json!(0);
-        j["error"] = if refused_reveal { json!("Not inscribed: the network refused its reveal; the commit's coin is on its way back. Inscribe it again to write it anew.") } else { Value::Null };
-        save(node, &j)?;
-        let _ = node.app.event("wallet", &format!("inscription {} on {} stopped after {sent} transactions", j["id"].as_str().unwrap_or(""), p.name));
-        v["note"] = json!(match (&v["swept"], &v["sweep_waits"]) {
-            (Value::Object(_), _) => "Stopped. What's already out still confirms; its locked coins come back to your wallet.".to_string(),
-            (_, Value::String(e)) => format!("Stopped. The locked coins couldn't be sent back yet ({e})."),
-            _ => "Stopped before anything went out.".to_string(),
-        });
-        Ok(v)
-    })
+    }
+    // The signed transactions stay as they are (the redeem scripts in them): `sent` is where it stopped.
+    j["sent"] = json!(sent);
+    j["stop_at"] = json!(sent);
+    j["done"] = json!(true);
+    j["stopped"] = json!(true);
+    if refused_reveal {
+        // Nothing was inscribed (the reveal never made a block): asking again writes it anew. The commit is on the
+        // chain (its change is a coin); only the reveal is void.
+        j["void"] = json!(true);
+        j["void_txids"] = json!(j["txids"].as_array().map(|t| t[sent.min(t.len())..].to_vec()).unwrap_or_default());
+    }
+    j["waiting"] = json!(0);
+    j["error"] = if refused_reveal { json!("Not inscribed: the network refused its reveal; the commit's coin is on its way back. Inscribe it again to write it anew.") } else { Value::Null };
+    clear_retry(&mut j);
+    save(node, &j)?;
+    let _ = node.app.event("wallet", &format!("inscription {} on {} stopped after {sent} transactions", j["id"].as_str().unwrap_or(""), p.name));
+    v["note"] = json!(match (&v["swept"], &v["sweep_waits"]) {
+        (Value::Object(_), _) => "Stopped. What's already out still confirms; its locked coins come back to your wallet.".to_string(),
+        (_, Value::String(e)) => format!("Stopped. The locked coins couldn't be sent back yet ({e})."),
+        _ => "Stopped before anything went out.".to_string(),
+    });
+    Ok(v)
 }
 
 /// Send what fits of one inscription, or of every unfinished one.
@@ -713,11 +893,14 @@ fn heal(node: &Node, j: &mut Value) -> Result<(), String> {
         let mut again = 0;
         for raw in raws.iter().skip(mined).take(crate::chainlimit::LIMIT) {
             let tx = Tx::parse_with(raw, &p.format).map_err(|e| e.to_string())?;
-            if crate::msgsvc::relay_tx(node, p, &tx).is_ok() {
+            if crate::msgsvc::relay_tx_first(node, p, &tx).is_ok() {
                 again += 1;
             }
         }
         j["healed_at"] = json!(now);
+        if again > 0 {
+            j["relayed_at"] = json!(now);
+        }
         let _ = node.app.event("wallet", &format!("inscription {} on {}: {} of {} in blocks; sent the next {again} again", j["id"].as_str().unwrap_or(""), p.name, mined, raws.len()));
     }
     save(node, j)
@@ -738,7 +921,8 @@ pub fn run(node: Arc<Node>) {
             continue;
         }
         let _ = locked(|| {
-            for mut j in journals(&node).into_iter().filter(|j| j["done"] != true && j["error"].is_null()) {
+            let now = arcade_app::now();
+            for mut j in journals(&node).into_iter().filter(|j| due(j, now)) {
                 // A few at a time, so an ord.inscribe or a Stop waits for one short turn of the lock at most.
                 let _ = advance(&node, &mut j, 5);
             }
@@ -824,6 +1008,214 @@ mod tests {
         assert_eq!(cbor(&json!([1, [2, 3]])), [0x82, 0x01, 0x82, 0x02, 0x03]);
         assert_eq!(cbor(&json!({"a": 1, "b": [2, 3]})), [0xa2, 0x61, 0x61, 0x01, 0x61, 0x62, 0x82, 0x02, 0x03]);
         assert!(Extra::of(&json!({})).is_empty());
+    }
+
+    /// A made-up network for the journal's steps: which txids it holds, and what each relay answers (Ok when none
+    /// is queued).
+    #[derive(Default)]
+    struct Fake {
+        held: std::cell::RefCell<std::collections::HashSet<arcade_chain::Hash256>>,
+        answers: std::cell::RefCell<std::collections::VecDeque<Result<(), String>>>,
+        relayed: std::cell::RefCell<Vec<arcade_chain::Hash256>>,
+        swept: std::cell::RefCell<Vec<usize>>,
+    }
+
+    impl Net for Fake {
+        fn known(&self, _: &'static ChainParams, tx: &Tx) -> bool {
+            self.held.borrow().contains(&tx.txid)
+        }
+        fn seen(&self, p: &'static ChainParams, tx: &Tx) -> bool {
+            self.known(p, tx)
+        }
+        fn relay(&self, _: &'static ChainParams, tx: &Tx) -> Result<(), String> {
+            let a = self.answers.borrow_mut().pop_front().unwrap_or(Ok(()));
+            if a.is_ok() {
+                self.held.borrow_mut().insert(tx.txid);
+                self.relayed.borrow_mut().push(tx.txid);
+            }
+            a
+        }
+        fn row(&self, _: &'static ChainParams, _: &Tx) -> usize {
+            1
+        }
+        fn dead(&self, _: &'static ChainParams, _: &Tx) -> bool {
+            false
+        }
+        fn sweep(&self, _: &'static ChainParams, _: bool, _: &[Vec<u8>], sent: usize) -> Result<(Vec<u8>, u64), String> {
+            self.swept.borrow_mut().push(sent);
+            let t = crate::sitesvc::tests::tx(&[(arcade_chain::Hash256([0xee; 32]), sent as u32)], &[(1_000, crate::sitesvc::tests::p2pkh(1))], 7);
+            Ok((t.raw.clone(), 100))
+        }
+        fn send_sweep(&self, _: &'static ChainParams, _: &Tx) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A journal of `n` made-up transactions on Pepecoin testnet (or Litecoin testnet, `ord`) with `sent` out, under a
+    /// key of the test's own in the shared test arcade; its transactions.
+    fn job(node: &Node, name: &str, n: usize, sent: usize, ord: bool) -> (Value, Vec<Tx>) {
+        let txs: Vec<Tx> = (0..n)
+            .map(|i| crate::sitesvc::tests::tx(&[(arcade_chain::Hash256([name.len() as u8; 32]), i as u32)], &[(10_000, crate::sitesvc::tests::p2pkh(2))], name.bytes().map(u32::from).sum::<u32>() * 100 + i as u32))
+            .collect();
+        let key = format!("test-{name}");
+        put(node, &format!("{RAWS}{key}"), &pack(&txs.iter().map(|t| t.raw.clone()).collect::<Vec<_>>())).unwrap();
+        let txids: Vec<String> = txs.iter().map(|t| t.txid.to_hex()).collect();
+        let j = json!({"key": key, "chain": if ord { "ltctest" } else { "peptest" }, "content_type": "text/plain", "bytes": 10, "id": format!("{}i0", txids[1.min(n - 1)]),
+            "txids": txids, "total": n, "sent": sent, "waiting": 0, "done": false, "error": null, "at": arcade_app::now(), "format": if ord { "ord" } else { "doginals" }});
+        save(node, &j).unwrap();
+        (j, txs)
+    }
+
+    fn kept(node: &Node, j: &Value) -> Value {
+        journal(node, j["key"].as_str().unwrap()).unwrap()
+    }
+
+    /// Stop with nothing counted out while the commit is already out: the commit is counted, its lock swept back,
+    /// and every signed transaction kept.
+    #[test]
+    fn stop_counts_a_commit_already_out() {
+        let node = &crate::sitesvc::tests::shared().node;
+        let (j, txs) = job(node, "stop-commit-out", 4, 0, false);
+        let net = Fake::default();
+        net.held.borrow_mut().insert(txs[0].txid);
+        let v = cancel_with(node, &net, j["key"].as_str().unwrap()).unwrap();
+        assert_eq!(v["sent"], 1);
+        assert!(v["swept"].is_object(), "{v}");
+        assert_eq!(*net.swept.borrow(), vec![1]);
+        let k = kept(node, &j);
+        assert_eq!((k["sent"].as_u64(), k["stop_at"].as_u64(), k["stopped"].as_bool()), (Some(1), Some(1), Some(true)));
+        assert_eq!(get(node, &format!("{RAWS}{}", j["key"].as_str().unwrap())).and_then(|b| unpack(&b)).unwrap().len(), 4, "signed transactions kept");
+        assert_eq!(view(node, &k)["state"], "stopped");
+    }
+
+    /// Stop with some counted out while later ones are out too: every one out is counted before the sweep.
+    #[test]
+    fn stop_counts_reveals_already_out() {
+        let node = &crate::sitesvc::tests::shared().node;
+        let (j, txs) = job(node, "stop-reveals-out", 5, 1, false);
+        let net = Fake::default();
+        for t in &txs[..3] {
+            net.held.borrow_mut().insert(t.txid);
+        }
+        let v = cancel_with(node, &net, j["key"].as_str().unwrap()).unwrap();
+        assert_eq!(v["sent"], 3);
+        assert_eq!(*net.swept.borrow(), vec![3]);
+        // Nothing to sweep and nothing given up on when the network has every one.
+        let (j, txs) = job(node, "stop-all-out", 3, 1, false);
+        let net = Fake::default();
+        txs.iter().for_each(|t| {
+            net.held.borrow_mut().insert(t.txid);
+        });
+        assert!(cancel_with(node, &net, j["key"].as_str().unwrap()).unwrap_err().contains("already out"));
+        let k = kept(node, &j);
+        assert_eq!((k["sent"].as_u64(), k["done"].as_bool(), k["stopped"].as_bool()), (Some(3), Some(true), None));
+        assert!(net.swept.borrow().is_empty());
+        // Nothing out at all: stopped, nothing swept.
+        let (j, _) = job(node, "stop-nothing-out", 3, 0, false);
+        let net = Fake::default();
+        let v = cancel_with(node, &net, j["key"].as_str().unwrap()).unwrap();
+        assert_eq!((v["sent"].as_u64(), v["swept"].is_null()), (Some(0), true));
+        assert!(cancel_with(node, &net, j["key"].as_str().unwrap()).unwrap_err().contains("already stopped"));
+    }
+
+    /// A transient failure (an unreachable lender) leaves the job retrying, later each time, and the next pass sends it.
+    #[test]
+    fn a_transient_failure_is_tried_again() {
+        let node = &crate::sitesvc::tests::shared().node;
+        let (mut j, _) = job(node, "transient", 3, 0, false);
+        let net = Fake::default();
+        net.answers.borrow_mut().push_back(Ok(()));
+        net.answers.borrow_mut().push_back(Err("no lender took the transaction: unreachable: timed out".into()));
+        let v = advance_with(node, &net, &mut j, usize::MAX).unwrap();
+        assert_eq!((v["state"].as_str(), v["sent"].as_u64()), (Some("retrying"), Some(1)));
+        let k = kept(node, &j);
+        assert!(k["error"].is_null() && k["last_error"].is_string() && k["tries"] == 1);
+        let now = arcade_app::now();
+        assert!(!due(&k, now) && due(&k, now + backoff(1)), "waits out its backoff, then is due");
+        assert!(backoff(2) > backoff(1) && backoff(50) == HEAL_AFTER);
+        let v = advance_with(node, &net, &mut j, usize::MAX).unwrap();
+        assert_eq!((v["state"].as_str(), v["sent"].as_u64()), (Some("sent"), Some(3)));
+        let k = kept(node, &j);
+        assert!(k["last_error"].is_null() && k["retry_at"].is_null());
+    }
+
+    /// A refusal for good (a script check) stops the background pass and offers Stop; "already spent" is no proof
+    /// the transaction is out, while a node that already holds it is.
+    #[test]
+    fn refusals_for_good_and_already() {
+        let node = &crate::sitesvc::tests::shared().node;
+        let (mut j, _) = job(node, "refused", 3, 1, false);
+        let net = Fake::default();
+        net.answers.borrow_mut().push_back(Err("mandatory-script-verify-flag-failed (Script evaluated without error but finished with a false/empty top stack element)".into()));
+        assert!(advance_with(node, &net, &mut j, usize::MAX).is_err());
+        let k = kept(node, &j);
+        assert!(!due(&k, u64::MAX));
+        let v = view(node, &k);
+        assert_eq!(v["state"], "refused");
+        assert!(v["note"].as_str().unwrap().contains("Stop it"));
+
+        let (mut j, _) = job(node, "already-spent", 3, 1, false);
+        let net = Fake::default();
+        net.answers.borrow_mut().push_back(Err("bad-txns-inputs-missingorspent: already spent".into()));
+        let v = advance_with(node, &net, &mut j, usize::MAX).unwrap();
+        assert_eq!((v["state"].as_str(), v["sent"].as_u64()), (Some("retrying"), Some(1)), "not counted as sent");
+
+        let (mut j, _) = job(node, "already-held", 3, 1, false);
+        let net = Fake::default();
+        net.answers.borrow_mut().push_back(Err("txn-already-in-mempool".into()));
+        let v = advance_with(node, &net, &mut j, usize::MAX).unwrap();
+        assert_eq!(v["sent"], 3);
+        assert!(crate::receipts::already_held("Transaction already in block chain") && !crate::receipts::already_held("already spent"));
+        assert!(final_refusal("dust") && !final_refusal("unreachable: timed out") && !final_refusal("bad-txns-inputs-missingorspent"));
+    }
+
+    /// A stopped inscription that never got all out is asked again: set aside under a key of its own (its signed
+    /// transactions with it), so it is signed anew; a finished one is not.
+    #[test]
+    fn a_stopped_inscription_can_be_asked_again() {
+        let node = &crate::sitesvc::tests::shared().node;
+        let (j, _) = job(node, "ask-again", 3, 1, false);
+        let net = Fake::default();
+        cancel_with(node, &net, j["key"].as_str().unwrap()).unwrap();
+        let mut k = kept(node, &j);
+        assert!(set_aside(node, &mut k).unwrap());
+        let old = k["key"].as_str().unwrap().to_string();
+        assert!(old.starts_with("test-ask-again~stopped~"));
+        assert_eq!(kept(node, &k)["stopped"], true);
+        assert_eq!(get(node, &format!("{RAWS}{old}")).and_then(|b| unpack(&b)).unwrap().len(), 3);
+        let (mut j, _) = job(node, "ask-again-done", 2, 0, false);
+        advance_with(node, &Fake::default(), &mut j, usize::MAX).unwrap();
+        let mut k = kept(node, &j);
+        assert!(!set_aside(node, &mut k).unwrap());
+    }
+
+    /// Litecoin's refused reveal: stopped only once 10 minutes passed since it last went out and it is in no pool or
+    /// block; then void (asked again, it is written anew) and the commit's coin swept back.
+    #[test]
+    fn a_litecoin_refused_reveal() {
+        let node = &crate::sitesvc::tests::shared().node;
+        let (mut j, txs) = job(node, "ltc-reveal", 2, 2, true);
+        let long_ago = arcade_app::now() - 2 * HEAL_AFTER;
+        j["done"] = json!(true);
+        j["at"] = json!(long_ago);
+        j["relayed_at"] = json!(arcade_app::now());
+        save(node, &j).unwrap();
+        let net = Fake::default();
+        let key = &j["key"].as_str().unwrap().to_string();
+        assert!(cancel_with(node, &net, key).unwrap_err().contains("seconds ago"), "counted from its last send, not its signing");
+        j["relayed_at"] = json!(long_ago);
+        save(node, &j).unwrap();
+        net.held.borrow_mut().insert(txs[1].txid);
+        assert!(cancel_with(node, &net, key).unwrap_err().contains("waiting on the network"));
+        assert!(kept(node, &j)["seen_at"].as_u64().is_some());
+        let mut k = kept(node, &j);
+        k["seen_at"] = json!(long_ago);
+        save(node, &k).unwrap();
+        net.held.borrow_mut().clear();
+        let v = cancel_with(node, &net, key).unwrap();
+        assert!(v["swept"].is_object());
+        let k = kept(node, &j);
+        assert_eq!((k["void"].as_bool(), k["void_txids"].as_array().map(Vec::len)), (Some(true), Some(1)));
     }
 
     /// Every content type the Inscribe tab gives a file (inscribe.js TYPES) is taken as given.

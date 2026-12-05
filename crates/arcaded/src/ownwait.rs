@@ -154,13 +154,24 @@ fn way(arcade: bool, borrowed: bool, home: bool) -> Way {
 /// place a send leaves (a home chain only borrowed sent nothing before: its outbox is drained by a sync loop that
 /// doesn't run then). Err when it was refused (spent coins, no lender took it).
 pub fn send_own(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<(), String> {
+    send_own_with(node, p, tx, false)
+}
+
+/// [`send_own`], except that a borrowed chain's send returns once one lender takes it (crate::borrow::broadcast_tx_first):
+/// the inscriber's long chains of transactions.
+pub fn send_own_first(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<(), String> {
+    send_own_with(node, p, tx, true)
+}
+
+fn send_own_with(node: &Node, p: &'static ChainParams, tx: &Tx, first: bool) -> Result<(), String> {
     // Signed: its receipt is written before any network step (crate::receipts, ARCADE #25 part 2).
     crate::receipts::signed(node, p.key, &tx.txid);
     let home = p.chain_no == node.params.chain_no;
     match way(crate::arcsvc::defined().is_some_and(|d| d.chain_no == p.chain_no), crate::borrow::is_borrowed(p.key), home) {
         Way::Arcade => send_arc(node, tx).map(|_| ()),
         Way::Lenders => {
-            crate::borrow::broadcast_tx(node, p, tx).map_err(|(why, _)| format!("the transaction was refused: {why}"))?;
+            let sent = if first { crate::borrow::broadcast_tx_first(node, p, tx) } else { crate::borrow::broadcast_tx(node, p, tx) };
+            sent.map_err(|(why, _)| format!("the transaction was refused: {why}"))?;
             if home {
                 // Its coins stay spent here meanwhile; an installed home catching up also sends it to its own peers.
                 crate::claims::mark_spent(node, tx);
