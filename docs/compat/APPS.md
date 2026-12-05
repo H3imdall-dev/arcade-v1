@@ -22,6 +22,10 @@ base.html 332-770 and 1852, web/docs/games.md), 2026-11-08. V1.0 calls them **ap
   to 24 ("Node Modules" reads as "node-modules"). The App Store shows its known categories first
   (games, apps, social, node-modules: `appsvc::CATEGORIES`), then any other a card names, so a new
   kind of app needs no new arcade. Without one, a "game" card is in games and an "app" card in apps.
+- **V1.0 adds `multichain`** (a boolean, only when exactly `true`): the app works with coins and assets
+  on many chains, not only the one it is inscribed on. A claim by the publisher; it grants nothing. The
+  App Store's chain choice (2026-11-28) is All chains, Multichain (these cards, from any chain) or one
+  chain (the cards inscribed on it); the operator can keep any of them as the default.
 
 ## 2. Versions and removal
 - One card per game: key (creator, name casefolded), newest by (height, position).

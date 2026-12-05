@@ -23,6 +23,9 @@ pub struct Card {
     pub groups: bool,
     /// Posts, likes, replies and follows on the public feed in the operator's name (the Feed app).
     pub feed: bool,
+    /// Works with coins and assets on many chains, not only the chain it is inscribed on (V1.0, 2026-11-28): the App
+    /// Store's Multichain choice lists these. A plain claim by the publisher, like `wallet`; it grants nothing.
+    pub multichain: bool,
     pub family: String,
     pub cover: String,
     pub play: String,
@@ -116,6 +119,7 @@ pub fn parse(json_text: &str) -> Option<Card> {
         contacts: d["contacts"] == true,
         groups: d["groups"] == true,
         feed: d["feed"] == true,
+        multichain: d["multichain"] == true,
         family,
         cover: hex64(&d["cover"]),
         play: hex64(&d["play"]),
@@ -137,7 +141,7 @@ impl Card {
             "name": self.name, "description": self.description, "version": self.version, "players": self.players,
             "genre": self.genre, "category": self.category, "multiplayer": self.multiplayer, "wallet": self.wallet, "media": self.media,
             "pictures": self.pictures, "notify": self.notify, "contacts": self.contacts, "groups": self.groups, "feed": self.feed,
-            "family": self.family, "cover": self.cover, "play": self.play, "tdeck": self.tdeck, "tdeck_icon": self.tdeck_icon,
+            "multichain": self.multichain, "family": self.family, "cover": self.cover, "play": self.play, "tdeck": self.tdeck, "tdeck_icon": self.tdeck_icon,
             "minimized_timeout": self.minimized_timeout,
         });
         if let Some(w) = &self.withdraw {
@@ -261,6 +265,9 @@ mod tests {
         assert_eq!(parse(r#"{"app":{"name":"x","minimized":0}}"#).unwrap().minimized_timeout, None);
         assert_eq!(parse(r#"{"app":{"name":"x","minimized":{"timeout":999999}}}"#).unwrap().minimized_timeout, Some(86400));
         assert!(!parse(r#"{"app":{"name":"x","multiplayer":"true"}}"#).unwrap().multiplayer);
+        assert!(parse(r#"{"app":{"name":"x","multichain":true}}"#).unwrap().multichain);
+        assert!(!parse(r#"{"app":{"name":"x","multichain":"yes"}}"#).unwrap().multichain);
+        assert_eq!(parse(r#"{"app":{"name":"x","multichain":true}}"#).unwrap().to_json()["multichain"], true);
         assert!(parse(r#"{"app":{"name":true}}"#).is_none());
         assert_eq!(parse(r#"{"game":{"name":"G"},"app":{"name":"A"}}"#).unwrap().name, "G");
         let up = "ABCDEF".repeat(10) + "ABCD";

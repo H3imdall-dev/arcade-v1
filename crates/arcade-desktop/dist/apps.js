@@ -5,6 +5,9 @@
   const ago = (t) => { if (!t) return "waiting"; const s = Date.now() / 1000 - t; return s < 3600 ? `${Math.max(1, Math.round(s / 60))}m ago` : s < 172800 ? `${Math.round(s / 3600)}h ago` : `${Math.round(s / 86400)}d ago`; };
   const PERMS = [["wallet", "Wallet access"], ["contacts", "Contacts"], ["groups", "Group chats"], ["feed", "Feed (posts in your name)"], ["media", "Camera & microphone"], ["pictures", "Pictures in the app"], ["notify", "Notifications"]];
   let view = "mine", sort = "popular", query = "", cat = "", base = "http://127.0.0.1:8420", detail = null;
+  // The App Store's chain choice (2026-11-28): null = the operator's default (apps.store answers which), "" every chain,
+  // "multi" the multichain apps, or a chain key (the apps inscribed on it).
+  let chainSel = null, chainDefault = "";
   // Category labels by key, from the last App Store answer (apps.store "categories").
   let CATS = {};
   const catLabel = (k) => CATS[k] || k;
@@ -97,7 +100,9 @@
   function chainBadge(a) {
     const b = h("span", { class: "ap-chain", title: `Inscribed on ${a.chain_name || a.chain}` });
     b.append(coinLogo(a.chain, a.chain_name, "span", "ap-chain-logo"), document.createTextNode(a.chain_name || a.chain));
-    return b;
+    if (!a.card || !a.card.multichain) return b;
+    const m = h("span", { class: "ap-chain ap-multi", title: "Works with coins and assets on many chains" }, "Multichain");
+    return h("span", { class: "ap-chains" }, b, m);
   }
 
   // How far a card from the mesh is vouched for (appsvc trust): a line when it is one arcade's word.
@@ -116,7 +121,10 @@
 
   async function act(kind, a, extra = {}) {
     try {
-      if (a.chain !== HOME.key) throw new Error(`likes, comments and tips work on ${HOME.name} apps for now`);
+      // Likes, comments and ratings count from every chain (acts are read from each ledger chain kept here, by the card txid),
+      // so they work on the app of any chain (2026-11-28). A tip pays the publisher in the home coin: home apps only.
+      const tipsHome = `Tips work on ${HOME.name} apps for now.`;
+      if (kind === "tip" && a.chain !== HOME.key) throw new Error(tipsHome);
       const r = await api("feed.act", { kind, target: a.txid, ...extra });
       note(`${kind} sent (fee ${PEP(r.fee)}); it counts once it's in a block.`);
       return true;
@@ -248,9 +256,16 @@
         const list = await api("apps.installed");
         put(list.length ? h("div", { class: "ap-grid" }, ...list.map(mineCard)) : h("div", { class: "mx-empty" }, "No apps installed yet. Find some in the App Store."));
       } else if (view === "store") {
-        const r = await api("apps.store", { sort, q: query, category: cat });
+        const ask = { sort, q: query, category: cat };
+        if (chainSel !== null) ask.chain = chainSel;
+        const r = await api("apps.store", ask);
+        if (mySeq !== drawSeq) return;
+        chainSel = r.chain || "";
+        chainDefault = r.chain_default || "";
+        drawChains(r);
         drawCats(r.categories || []);
-        put(r.apps.length ? h("div", { class: "ap-store" }, ...r.apps.map(storeCard)) : h("div", { class: "mx-empty" }, cat ? `No ${catLabel(cat)} found yet.` : "No apps found."));
+        const none = cat ? `No ${catLabel(cat)} found yet.` : chainSel === "multi" ? "No multichain apps yet." : chainSel ? `No apps inscribed on ${chainName(r, chainSel)} yet.` : "No apps found.";
+        put(r.apps.length ? h("div", { class: "ap-store" }, ...r.apps.map(storeCard)) : h("div", { class: "mx-empty" }, none));
       } else if (view === "publish") {
         drawPublish(put);
       } else {
@@ -264,6 +279,18 @@
           }) : [h("div", { class: "mx-empty" }, "Nothing to review.")]));
       }
     } catch (e) { note(e.message, true); }
+  }
+
+  const chainName = (r, k) => ((r.chain_counts || []).find((c) => c.key === k) || {}).name || k;
+  // The chain choice: All chains, Multichain, then each chain (the apps inscribed on it), with counts; the default marked.
+  function drawChains(r) {
+    const sel = $("ap2-chain"), def = $("ap2-chain-def");
+    const total = (r.chain_counts || []).reduce((n, c) => n + c.count, 0);
+    const opt = (key, label, n) => h("option", { value: key }, `${label} (${n})${key === chainDefault ? " · default" : ""}`);
+    sel.replaceChildren(opt("", "All chains", total), opt("multi", "Multichain", r.multichain_count || 0),
+      ...(r.chain_counts || []).map((c) => opt(c.key, c.name, c.count)));
+    sel.value = chainSel;
+    def.hidden = chainSel === chainDefault;
   }
 
   // Category chips: All, the known ones (even when empty), then any other a card uses.
@@ -282,7 +309,7 @@
     const f = (ph, attrs = {}) => h("input", { placeholder: ph, ...attrs });
     const name = f("Name (required, up to 60)"), version = f("Version, e.g. 1.0"), players = f("Players, e.g. 1-4"), genre = f("Genre, e.g. Puzzle"), family = f("Family (rooms shared across versions; letters, digits . _ : -)");
     const desc = h("textarea", { rows: 3, placeholder: "Description (up to 280)" });
-    const FLAGS = [["multiplayer", "Multiplayer"], ["wallet", "Uses the wallet"], ["contacts", "Reads contacts"], ["groups", "Group chats"], ["feed", "Posts on the feed"], ["media", "Camera & microphone"], ["pictures", "Draws pictures"], ["notify", "Rings while closed"]];
+    const FLAGS = [["multiplayer", "Multiplayer"], ["multichain", "Multichain (uses coins or assets on many chains)"], ["wallet", "Uses the wallet"], ["contacts", "Reads contacts"], ["groups", "Group chats"], ["feed", "Posts on the feed"], ["media", "Camera & microphone"], ["pictures", "Draws pictures"], ["notify", "Rings while closed"]];
     const boxes = FLAGS.map(([k, l]) => h("label", { class: "ap-perm" }, h("input", { type: "checkbox", value: k }), " ", l));
     const page = h("input", { type: "file", accept: ".html,.htm,text/html" }), cov = h("input", { type: "file", accept: "image/*" });
     const chain = h("select", { title: "Which chain this app is published on" });
@@ -405,6 +432,10 @@
   }
 
   document.querySelectorAll("#ap2-views button").forEach((b) => b.onclick = () => { view = b.dataset.v; detail = null; draw(); });
+  $("ap2-chain").onchange = () => { chainSel = $("ap2-chain").value; draw(); };
+  $("ap2-chain-def").onclick = async () => {
+    try { await api("apps.chain_default", { chain: chainSel }); note(chainSel ? `The App Store now opens on ${$("ap2-chain").selectedOptions[0].textContent.replace(/ \(\d+\).*$/, "")}.` : "The App Store now opens on all chains."); draw(); } catch (e) { note(e.message, true); }
+  };
   document.querySelectorAll("#ap2-sort button").forEach((b) => b.onclick = () => { sort = b.dataset.s; document.querySelectorAll("#ap2-sort button").forEach((x) => x.classList.toggle("on", x === b)); draw(); });
   $("ap2-q").addEventListener("input", (e) => { query = e.target.value; clearTimeout(window.__apq); window.__apq = setTimeout(draw, 300); });
   document.querySelector('nav button[data-tab="apps"]').addEventListener("click", () => { detail = null; draw(); });
