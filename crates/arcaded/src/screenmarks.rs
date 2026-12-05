@@ -47,6 +47,9 @@ const EVERY: u64 = 6 * 3600;
 const CHANGE_GAP: u64 = 60;
 /// Other arcades' lists kept, at most.
 const HEARD_MAX: usize = 1024;
+/// Arcades whose list was dropped for room, remembered (with that list's `at`) so an older list from one is never
+/// taken again, at most.
+const GONE_MAX: usize = 8 * HEARD_MAX;
 /// One arcade's list is taken at most this often.
 const ORIGIN_GAP: u64 = 30;
 /// Per link: lists taken a window, whoever they are from.
@@ -131,6 +134,8 @@ struct Entry {
     rec: Value,
     at: u64,
     got: u64,
+    /// Known before this run (restored from disk, or a newer list from an arcade that was): kept before strangers.
+    old: bool,
 }
 
 /// Every other arcade's newest list, and which of them marked each item.
@@ -138,6 +143,8 @@ struct Entry {
 pub struct Heard {
     recs: BTreeMap<String, Entry>,
     by_sha: HashMap<String, BTreeSet<String>>,
+    /// node -> the `at` of its list that was dropped for room: an older or equal list from it is refused (no replay).
+    gone: HashMap<String, u64>,
     links: HashMap<String, (u64, usize)>,
     changed: bool,
 }
@@ -157,14 +164,16 @@ impl Heard {
         }
     }
 
-    fn insert(&mut self, node: String, rec: Value, at: u64, got: u64) {
+    fn insert(&mut self, node: String, rec: Value, at: u64, got: u64, old: bool) {
+        let old = old || self.recs.get(&node).is_some_and(|e| e.old);
         self.unindex(&node);
+        self.gone.remove(&node);
         for m in rec["marks"].as_array().into_iter().flatten() {
             if let Some(sha) = m[0].as_str() {
                 self.by_sha.entry(sha.to_string()).or_default().insert(node.clone());
             }
         }
-        self.recs.insert(node, Entry { rec, at, got });
+        self.recs.insert(node, Entry { rec, at, got, old });
         self.changed = true;
     }
 
@@ -175,9 +184,24 @@ impl Heard {
         }
     }
 
+    /// Drop one arcade's list for room, remembering its `at` (GONE_MAX of them: past KEEP first, then the oldest).
+    fn drop_for_room(&mut self, node: &str, now: u64) {
+        let Some(at) = self.recs.get(node).map(|e| e.at) else { return };
+        self.remove(node);
+        self.gone.insert(node.to_string(), at);
+        if self.gone.len() > GONE_MAX {
+            self.gone.retain(|_, a| *a + KEEP >= now);
+        }
+        while self.gone.len() > GONE_MAX {
+            let Some(k) = self.gone.iter().min_by_key(|(k, a)| (**a, (*k).clone())).map(|(k, _)| k.clone()) else { break };
+            self.gone.remove(&k);
+        }
+    }
+
     /// A list heard from link `from` at `now`: Ok(true) when it was taken and is to be passed on (newer than what was
-    /// here), Err with why it wasn't. `verify` checks the signature (the dearest step, so last).
-    pub fn take(&mut self, me: &str, from: &str, r: &Value, now: u64, verify: &dyn Fn(&Value) -> bool) -> Result<bool, &'static str> {
+    /// here), Err with why it wasn't. `verify` checks the signature (the dearest step, so last). `sealing`: whether an
+    /// arcade is a sealing arcade (its list is kept before others' when room runs out).
+    pub fn take(&mut self, me: &str, from: &str, r: &Value, now: u64, verify: &dyn Fn(&Value) -> bool, sealing: &dyn Fn(&str) -> bool) -> Result<bool, &'static str> {
         well_formed(r)?;
         let node = r["node"].as_str().unwrap_or("").to_string();
         if node == me {
@@ -190,7 +214,7 @@ impl Heard {
         if at + KEEP < now {
             return Err("too old");
         }
-        if self.recs.get(&node).is_some_and(|e| at <= e.at) {
+        if self.recs.get(&node).is_some_and(|e| at <= e.at) || self.gone.get(&node).is_some_and(|g| at <= *g) {
             return Err("not newer");
         }
         if self.recs.get(&node).is_some_and(|e| e.got + ORIGIN_GAP > now) {
@@ -213,12 +237,18 @@ impl Heard {
         }
         if !self.recs.contains_key(&node) && self.recs.len() >= HEARD_MAX {
             self.expire(now);
+            // Room: strangers' lists go first (heard longest ago first), then lists known before this run, sealing
+            // arcades' last. A newcomer never pushes out a list kept before it ranks: then it isn't taken.
+            let mine = (sealing(&node), false);
             while self.recs.len() >= HEARD_MAX {
-                let Some(k) = self.recs.iter().min_by_key(|(_, e)| e.got).map(|(k, _)| k.clone()) else { break };
-                self.remove(&k);
+                let Some((k, rank)) = self.recs.iter().map(|(k, e)| (k, (sealing(k), e.old), e.got)).min_by_key(|(k, r, got)| (*r, *got, (*k).clone())).map(|(k, r, _)| (k.clone(), r)) else { break };
+                if rank > mine {
+                    return Err("no room");
+                }
+                self.drop_for_room(&k, now);
             }
         }
-        self.insert(node, r.clone(), at, now);
+        self.insert(node, r.clone(), at, now, false);
         Ok(true)
     }
 
@@ -227,6 +257,11 @@ impl Heard {
         let old: Vec<String> = self.recs.iter().filter(|(_, e)| e.at + KEEP < now).map(|(k, _)| k.clone()).collect();
         for k in old {
             self.remove(&k);
+        }
+        let n = self.gone.len();
+        self.gone.retain(|_, a| *a + KEEP >= now);
+        if self.gone.len() != n {
+            self.changed = true;
         }
     }
 
@@ -314,7 +349,7 @@ fn save_heard(node: &Node) {
     }
     h.changed = false;
     let v: Vec<&Value> = h.recs.values().map(|e| &e.rec).collect();
-    let body = serde_json::to_vec(&v).unwrap_or_default();
+    let body = serde_json::to_vec(&json!({"recs": v, "gone": h.gone})).unwrap_or_default();
     drop(h);
     let _ = node.app.store.write(|w| w.put(arcade_app::META, HEARD_KEY, &body));
 }
@@ -333,11 +368,21 @@ pub fn load(node: &Node) {
     let me = node.id_hex();
     let t = now();
     let mut h = heard();
-    for r in read(HEARD_KEY).and_then(|v| v.as_array().cloned()).into_iter().flatten() {
+    // {"recs": [...], "gone": {node: at}} (a bare array of lists before).
+    let saved = read(HEARD_KEY).unwrap_or(Value::Null);
+    let recs = saved.as_array().or_else(|| saved["recs"].as_array()).cloned().unwrap_or_default();
+    for r in recs.into_iter().take(HEARD_MAX) {
         let node_id = r["node"].as_str().unwrap_or("").to_string();
         let at = r["at"].as_u64().unwrap_or(0);
         if well_formed(&r).is_ok() && node_id != me && at + KEEP >= t && at <= t + FUTURE && arcade_mesh::canon::verify_json(&r, &["sig"], "node", b"") {
-            h.insert(node_id, r, at, 0);
+            h.insert(node_id, r, at, 0, true);
+        }
+    }
+    for (n, a) in saved["gone"].as_object().into_iter().flatten() {
+        if let Some(a) = a.as_u64().filter(|a| a + KEEP >= t && is_hex(n, 64) && !h.recs.contains_key(n)) {
+            if h.gone.len() < GONE_MAX {
+                h.gone.insert(n.clone(), a);
+            }
         }
     }
     h.changed = false;
@@ -429,7 +474,8 @@ pub fn link_frame() -> Option<Value> {
 
 /// An "sm" frame from link `from`.
 pub fn on_frame(node: &Node, from: &str, h: &Value) {
-    let took = heard().take(&node.id_hex(), from, h, now(), &|r| arcade_mesh::canon::verify_json(r, &["sig"], "node", b""));
+    let sealing = sealers();
+    let took = heard().take(&node.id_hex(), from, h, now(), &|r| arcade_mesh::canon::verify_json(r, &["sig"], "node", b""), &|n| sealing.contains(n));
     if took == Ok(true) {
         node.mesh_outbox.lock().unwrap().push(h.clone());
     }
@@ -615,24 +661,24 @@ mod tests {
         let r1 = signed(&key(1), t, &[(&a, t - 10), (&b, t - 5)]);
         assert!(well_formed(&r1).is_ok());
         assert_eq!(r1["marks"][0][0], json!(b), "newest first");
-        assert_eq!(h.take(&me, "link", &r1, t, &verify), Ok(true));
+        assert_eq!(h.take(&me, "link", &r1, t, &verify, &|_| false), Ok(true));
         assert_eq!(h.marked_by(&a).len(), 1);
         // The same list again, or an older one: not taken (and not passed on).
-        assert_eq!(h.take(&me, "link", &r1, t + 100, &verify), Err("not newer"));
+        assert_eq!(h.take(&me, "link", &r1, t + 100, &verify, &|_| false), Err("not newer"));
         // A newer list without `a` unmarks it.
         let r2 = signed(&key(1), t + 100, &[(&b, t - 5)]);
-        assert_eq!(h.take(&me, "link", &r2, t + 100, &verify), Ok(true));
+        assert_eq!(h.take(&me, "link", &r2, t + 100, &verify, &|_| false), Ok(true));
         assert!(h.marked_by(&a).is_empty());
         assert_eq!(h.marked_by(&b).len(), 1);
         // Tampered with after signing: refused.
         let mut bad = signed(&key(2), t, &[(&a, t)]);
         bad["marks"][0][0] = json!(b);
-        assert_eq!(h.take(&me, "link", &bad, t, &verify), Err("bad signature"));
+        assert_eq!(h.take(&me, "link", &bad, t, &verify, &|_| false), Err("bad signature"));
         // Our own, the future, too old.
         let mine = signed(&key(3), t, &[(&a, t)]);
-        assert_eq!(h.take(&hex::encode(key(3).verifying_key().to_bytes()), "link", &mine, t, &verify), Err("our own"));
-        assert_eq!(h.take(&me, "link", &signed(&key(4), t + FUTURE + 1, &[]), t, &verify), Err("from the future"));
-        assert_eq!(h.take(&me, "link", &signed(&key(4), t - KEEP - 1, &[]), t, &verify), Err("too old"));
+        assert_eq!(h.take(&hex::encode(key(3).verifying_key().to_bytes()), "link", &mine, t, &verify, &|_| false), Err("our own"));
+        assert_eq!(h.take(&me, "link", &signed(&key(4), t + FUTURE + 1, &[]), t, &verify, &|_| false), Err("from the future"));
+        assert_eq!(h.take(&me, "link", &signed(&key(4), t - KEEP - 1, &[]), t, &verify, &|_| false), Err("too old"));
         // Dropped once past KEEP.
         h.expire(t + 100 + KEEP + 1);
         assert!(h.marked_by(&b).is_empty());
@@ -687,12 +733,12 @@ mod tests {
             let mut seed = [0u8; 32];
             seed[..8].copy_from_slice(&(i as u64 + 1000).to_le_bytes());
             let k = SigningKey::from_bytes(&seed);
-            if h.take(&me, "busy link", &signed(&k, t, &[]), t, &verify).is_ok() {
+            if h.take(&me, "busy link", &signed(&k, t, &[]), t, &verify, &|_| false).is_ok() {
                 taken += 1;
             }
         }
         assert_eq!(taken, PER_LINK);
-        assert_eq!(h.take(&me, "another link", &signed(&key(9), t, &[]), t, &verify), Ok(true));
+        assert_eq!(h.take(&me, "another link", &signed(&key(9), t, &[]), t, &verify, &|_| false), Ok(true));
     }
 
     #[test]
@@ -742,6 +788,68 @@ mod tests {
         assert!(o.marks.contains_key(&y));
     }
 
+    fn nth_key(i: u64) -> SigningKey {
+        let mut seed = [7u8; 32];
+        seed[..8].copy_from_slice(&i.to_le_bytes());
+        SigningKey::from_bytes(&seed)
+    }
+
+    fn id_of(k: &SigningKey) -> String {
+        hex::encode(k.verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn a_flood_keeps_known_lists_and_no_list_is_replayed() {
+        let t = 1_800_000_000;
+        let me = "0".repeat(64);
+        let mut h = Heard::default();
+        let x = sha_of(b"marked by a known arcade");
+        // Lists restored at start (as load does): known before this run.
+        for i in 0..HEARD_MAX as u64 {
+            let k = nth_key(i);
+            let r = signed(&k, t - 100, &[]);
+            h.insert(id_of(&k), r, t - 100, 0, true);
+        }
+        let known = nth_key(0);
+        let known_list = signed(&known, t - 50, &[(&x, t - 60)]);
+        assert_eq!(h.take(&me, "l0", &known_list, t, &verify, &|_| false), Ok(true));
+        assert_eq!(h.recs.len(), HEARD_MAX);
+        let sealer = nth_key(5000);
+        let sealer_id = id_of(&sealer);
+        let is_sealer = |n: &str| n == sealer_id;
+        // A flood of fresh strangers right after the restart: none of the known lists is pushed out.
+        for i in 0..50u64 {
+            let k = nth_key(10_000 + i);
+            assert_eq!(h.take(&me, &format!("flood{i}"), &signed(&k, t, &[]), t + 1, &verify, &is_sealer), Err("no room"));
+        }
+        assert_eq!(h.marked_by(&x), vec![id_of(&known)], "the known arcade's mark stands");
+        // A sealing arcade outranks a stranger known before this run: one of those makes room.
+        assert_eq!(h.take(&me, "ls", &signed(&sealer, t, &[(&x, t)]), t + 2, &verify, &is_sealer), Ok(true));
+        assert_eq!(h.recs.len(), HEARD_MAX);
+        assert!(h.recs.contains_key(&sealer_id));
+
+        // Room among strangers heard this run: the one heard longest ago goes, and can't come back with an old list.
+        let mut h = Heard::default();
+        let a = nth_key(1);
+        let a_new = signed(&a, t + 10, &[(&x, t + 5)]);
+        assert_eq!(h.take(&me, "la", &signed(&a, t, &[(&x, t)]), t, &verify, &|_| false), Ok(true));
+        assert_eq!(h.take(&me, "la", &a_new, t + 40, &verify, &|_| false), Ok(true));
+        for i in 0..HEARD_MAX as u64 - 1 {
+            let k = nth_key(20_000 + i);
+            assert_eq!(h.take(&me, &format!("s{}", i / 500), &signed(&k, t + 50, &[]), t + 50 + i, &verify, &|_| false), Ok(true));
+        }
+        let b = nth_key(2);
+        assert_eq!(h.take(&me, "lb", &signed(&b, t + 60, &[]), t + 5000, &verify, &|_| false), Ok(true));
+        assert!(!h.recs.contains_key(&id_of(&a)), "a was heard longest ago");
+        assert!(h.marked_by(&x).is_empty());
+        // Its older list (still within KEEP) again, or the very same one: refused, even though its list is gone.
+        assert_eq!(h.take(&me, "replayer", &signed(&a, t, &[(&x, t)]), t + 6000, &verify, &|_| false), Err("not newer"));
+        assert_eq!(h.take(&me, "replayer", &a_new, t + 6000, &verify, &|_| false), Err("not newer"));
+        // A newer list from it is taken (when there is room for it).
+        assert_eq!(h.take(&me, "la", &signed(&a, t + 7000, &[(&x, t + 7000)]), t + 7000, &verify, &|_| false), Ok(true));
+        assert!(!h.gone.contains_key(&id_of(&a)));
+    }
+
     #[test]
     fn bad_signatures_count_toward_the_link_limit() {
         let t = 1_800_000_000;
@@ -752,10 +860,10 @@ mod tests {
             seed[..8].copy_from_slice(&(i as u64 + 5000).to_le_bytes());
             let mut bad = signed(&SigningKey::from_bytes(&seed), t, &[(&sha_of(b"a"), t)]);
             bad["marks"][0][0] = json!(sha_of(b"b"));
-            assert_eq!(h.take(&me, "noisy link", &bad, t, &verify), Err("bad signature"));
+            assert_eq!(h.take(&me, "noisy link", &bad, t, &verify, &|_| false), Err("bad signature"));
         }
         // The link spent its window on lists that didn't verify: a good one waits for the next window.
-        assert_eq!(h.take(&me, "noisy link", &signed(&key(9), t, &[]), t, &verify), Err("that link brought too many"));
-        assert_eq!(h.take(&me, "noisy link", &signed(&key(9), t, &[]), t + LINK_WINDOW, &verify), Ok(true));
+        assert_eq!(h.take(&me, "noisy link", &signed(&key(9), t, &[]), t, &verify, &|_| false), Err("that link brought too many"));
+        assert_eq!(h.take(&me, "noisy link", &signed(&key(9), t, &[]), t + LINK_WINDOW, &verify, &|_| false), Ok(true));
     }
 }
