@@ -873,7 +873,8 @@ pub fn categories() -> Value {
 /// The App Store: every app (not removed; flagged only when asked), starred first. `category`
 /// "" is all of them; the reply counts each category among the apps the search finds.
 pub fn store(node: &Node, sort: &str, q: &str, show_flagged: bool, category: &str) -> Value {
-    store_with(node, sort, q, show_flagged, category, false, Some(""))
+    // No chain asked for (every chain) is never an error.
+    store_with(node, sort, q, show_flagged, category, false, None).unwrap_or_default()
 }
 
 /// Where the App Store's chain choice is kept (2026-11-28): "" every chain, [`MULTI`] the multichain apps, or a chain key.
@@ -932,13 +933,10 @@ fn pick_chain(out: &mut Vec<Value>, chain: &str, here: Vec<(String, String)>) ->
 /// chain choice ("" every chain, "multi" the multichain apps from any chain, a key: the apps inscribed on that chain);
 /// None: every chain, as before the choice existed, so a caller that doesn't send one (a search by name, the site, a
 /// page) still finds every app. The operator's default ([`chain_default`], in the answer) is the App Store window's
-/// own starting choice: it reads it and asks for it explicitly.
-pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category: &str, withdrawn: bool, chain: Option<&str>) -> Value {
+/// own starting choice: it reads it and asks for it explicitly. A chain this arcade doesn't know is an error.
+pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category: &str, withdrawn: bool, chain: Option<&str>) -> Result<Value, String> {
+    let chain = chain_choice(chain.unwrap_or(""))?;
     let chain_default = chain_default(node);
-    let chain = match chain {
-        Some(c) => chain_choice(c).unwrap_or_else(|_| c.trim().to_lowercase()),
-        None => String::new(),
-    };
     let snap = gather(node);
     let apps = &snap.apps;
     let fl = flags_of(node, &snap);
@@ -985,10 +983,10 @@ pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category
         })
     });
     let chain_counts: Vec<Value> = chains.iter().map(|(k, n, c)| json!({"key": k, "name": n, "count": c})).collect();
-    json!({
+    Ok(json!({
         "apps": out, "categories": cats, "chains": ledger_chains(node).iter().map(|p| p.key).collect::<Vec<_>>(),
         "chain": chain, "chain_default": chain_default, "chain_counts": chain_counts, "multichain_count": multi,
-    })
+    }))
 }
 
 /// The apps installed here, each at its newest version.
@@ -2149,13 +2147,13 @@ mod chain_choice_tests {
         seed(n, vec![app("doge", 1, false), app("peptest", 2, false), app("ltc", 3, true)]);
         set_chain_default(n, "doge").unwrap();
         // A search by name (the Options window's Arcade Git button, the site, a page) finds the app on any chain.
-        let r = store_with(n, "popular", "", false, "", false, None);
+        let r = store_with(n, "popular", "", false, "", false, None).unwrap();
         assert_eq!(chains_of(&r), ["doge", "ltc", "peptest"]);
         assert_eq!((r["chain"].as_str(), r["chain_default"].as_str()), (Some(""), Some("doge")));
-        assert_eq!(chains_of(&store_with(n, "popular", "choice peptest", false, "", false, None)), ["peptest"]);
+        assert_eq!(chains_of(&store_with(n, "popular", "choice peptest", false, "", false, None).unwrap()), ["peptest"]);
         // Asked for explicitly (the App Store window opening on the default), the choice applies.
-        assert_eq!(chains_of(&store_with(n, "popular", "", false, "", false, Some("doge"))), ["doge"]);
-        assert_eq!(chains_of(&store_with(n, "popular", "", false, "", false, Some(MULTI))), ["ltc"]);
+        assert_eq!(chains_of(&store_with(n, "popular", "", false, "", false, Some("doge")).unwrap()), ["doge"]);
+        assert_eq!(chains_of(&store_with(n, "popular", "", false, "", false, Some(MULTI)).unwrap()), ["ltc"]);
     }
 
     #[test]
@@ -2171,10 +2169,13 @@ mod chain_choice_tests {
         assert_eq!(set_chain_default(n, "Doge").unwrap()["chain_default"], "doge");
         assert_eq!(chain_default(n), "doge");
         // Left out, the choice is every chain (the window asks for the default itself); the answer names the default.
-        let r = store_with(n, "popular", "", false, "", false, None);
+        let r = store_with(n, "popular", "", false, "", false, None).unwrap();
         assert_eq!((r["chain"].as_str(), r["chain_default"].as_str()), (Some(""), Some("doge")));
-        assert_eq!(store_with(n, "popular", "", false, "", false, Some("doge"))["chain"], "doge");
-        assert_eq!(store_with(n, "popular", "", true, "", false, None)["chain"], "");
+        assert_eq!(store_with(n, "popular", "", false, "", false, Some("doge")).unwrap()["chain"], "doge");
+        assert_eq!(store_with(n, "popular", "", true, "", false, None).unwrap()["chain"], "");
+        // A chain this arcade doesn't know is an error, not an empty list with a made-up row.
+        assert!(store_with(n, "popular", "", false, "", false, Some("nochain")).unwrap_err().contains("nochain"));
+        assert_eq!(store_with(n, "popular", "", false, "", false, Some(" DOGE ")).unwrap()["chain"], "doge");
         set_chain_default(n, "").unwrap();
         assert_eq!(chain_default(n), "");
     }
