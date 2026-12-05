@@ -54,6 +54,24 @@ pub fn ledger_send(node: &Node, pid: u32, units: u64, to: &str, send: bool, chai
     Ok(json!({"chain": p.key, "propertyid": pid, "units": units, "to": to, "fee": fee, "outputs": outputs, "txid": if send { json!(txid) } else { Value::Null }, "sent": send}))
 }
 
+/// linsc.send: one arcade inscription (INSC, e.g. a game item) from this wallet to `to`, on the home chain's ledger or
+/// the ARCADE chain's, as a page's approved request sends it (walletsvc).
+pub fn linsc_send(node: &Node, id: &str, to: &str, send: bool, chain: Option<&str>) -> Result<Value, String> {
+    let p = match chain.filter(|c| !c.is_empty()) {
+        None => node.params,
+        Some(k) => crate::chains::find(k).ok_or_else(|| format!("unknown chain {k}"))?,
+    };
+    let arcade = crate::arcsvc::defined().is_some_and(|d| d.chain_no == p.chain_no);
+    let (txid, fee, outputs) = if arcade {
+        crate::walletsvc::arc_send(node, p, &json!({"kind": "inscription", "inscription": id, "to": to}), send)?
+    } else if p.chain_no == node.params.chain_no {
+        crate::walletsvc::insc_send(node, id, to, send)?
+    } else {
+        return Err(format!("arcade inscriptions are sent on {} or the ARCADE chain, not {}", node.params.name, p.name));
+    };
+    Ok(json!({"chain": p.key, "inscription": id, "to": to, "fee": fee, "outputs": outputs, "txid": if send { json!(txid) } else { Value::Null }, "sent": send}))
+}
+
 /// What a PRC-20 / DRC-20 send needs: the chain, its protocol, the wallet's key and address, the tick's decimals and
 /// the amount in base units, checked against what the address holds free (not already in a transfer note).
 struct T20 {
@@ -134,6 +152,13 @@ pub fn t20_send(node: &Node, chain: &str, tick: &str, amount: &str, to: &str, go
 
 /// `t20_send` from `key` (an own-key swap order's: its fee, or its tokens back on release), kept in the job.
 pub fn t20_send_with(node: &Node, chain: &str, tick: &str, amount: &str, to: &str, go: bool, key: Option<&str>) -> Result<Value, String> {
+    // LTC-20 (Litecoin, like BRC-20) reads transfer notes from Taproot witness inscriptions only, and ordwrite makes
+    // the scriptSig kind: the note would be paid for and never read, the send never made (2026-12-04).
+    if let Some(p) = crate::chains::find(chain) {
+        if arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord {
+            return Err(format!("{} tokens are sent with a Taproot inscription, which this arcade can't write yet: nothing was sent", p.name));
+        }
+    }
     let t = t20(node, chain, tick, amount, to, key)?;
     let p = t.p;
     let own = p2pkh_of(&t.pk);
@@ -261,4 +286,30 @@ fn base_units_read_back_as_the_tokens_number() {
     assert_eq!(plain(100_000_000_000_000_000_000, 18), "100");
     assert_eq!(plain(7, 0), "7");
     assert_eq!(plain(1, 18), "0.000000000000000001");
+}
+
+#[cfg(test)]
+mod t20_tests {
+    /// linsc.send answers on the home chain's ledger (or ARCADE's) and refuses any other chain.
+    #[test]
+    fn an_arcade_inscription_is_sent_on_a_ledger_chain_only() {
+        let (_one, t) = crate::http::tests::node();
+        let e = super::linsc_send(&t.node, "ab", "x", false, Some("doge")).unwrap_err();
+        assert!(e.contains("arcade inscriptions are sent on"), "{e}");
+        let e = super::linsc_send(&t.node, &"cd".repeat(32), "x", false, None).unwrap_err();
+        assert!(!e.contains("arcade inscriptions are sent on"), "the home chain is a ledger chain: {e}");
+    }
+
+    /// An LTC-20 send is refused before anything is paid: its transfer note would be a scriptSig inscription,
+    /// which Litecoin's token index never reads.
+    #[test]
+    fn an_ltc20_send_is_refused_before_anything_is_paid() {
+        let (_one, t) = crate::http::tests::node();
+        for chain in ["ltc", "ltctest"] {
+            for go in [false, true] {
+                let e = super::t20_send(&t.node, chain, "lite", "1", "ltc1qxyz", go).unwrap_err();
+                assert!(e.contains("Taproot inscription") && e.contains("nothing was sent"), "{chain} {go}: {e}");
+            }
+        }
+    }
 }

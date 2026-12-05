@@ -146,11 +146,11 @@ fn freeze_on(node: &Node, p: &ChainParams, ops: &[OutPoint], on: bool) -> R {
 
 /// What one coin is, for the list: free to spend, or held back because it holds an inscription
 /// (or is small and nobody could check it; inscriptions travel on coins of 0.01 or less).
-fn ord_status(v: crate::ordsafe::Held, value: u64) -> &'static str {
+fn ord_status(p: &ChainParams, v: crate::ordsafe::Held, value: u64) -> &'static str {
     use crate::ordsafe::Held;
     match v {
         Held::Yes => "inscription",
-        _ if crate::ordsafe::free_to_spend(v, value) => "free",
+        _ if crate::ordsafe::free_to_spend_on(p, v, value) => "free",
         _ => "unchecked",
     }
 }
@@ -222,7 +222,7 @@ pub fn coins(node: &Node, key: Option<&str>, from: Option<&str>, kind: Option<&s
         .iter()
         .zip(verdicts)
         .map(|(u, v)| {
-            let status = ord_status(v, u.value);
+            let status = ord_status(p, v, u.value);
             let h = heights.get(&u.outpoint).copied().filter(|h| *h > 0);
             let time = if borrowed { None } else { h.and_then(|h| node.chain.hash_at(p.chain_no, h).ok().flatten()).and_then(|id| node.chain.header(p.chain_no, &id).ok().flatten()).map(|r| r.header.time) };
             let is_frozen = ice.contains(&u.outpoint);
@@ -253,10 +253,15 @@ mod tests {
 
     #[test]
     fn the_coin_list_says_what_the_send_rule_does() {
-        assert_eq!(ord_status(Held::No, 1), "free");
-        assert_eq!(ord_status(Held::Yes, 100 * 100_000_000), "inscription");
-        assert_eq!(ord_status(Held::Unknown, POSTAGE_MAX), "unchecked");
-        assert_eq!(ord_status(Held::Unknown, POSTAGE_MAX + 1), "free");
+        let d = &arcade_chain::params::DOGECOIN_MAIN;
+        assert_eq!(ord_status(d, Held::No, 1), "free");
+        assert_eq!(ord_status(d, Held::Yes, 100 * 100_000_000), "inscription");
+        assert_eq!(ord_status(d, Held::Unknown, POSTAGE_MAX), "unchecked");
+        assert_eq!(ord_status(d, Held::Unknown, POSTAGE_MAX + 1), "free");
+        // Bitcoin: ord's postage, not 0.01 BTC.
+        let b = &arcade_chain::params::BITCOIN_MAIN;
+        assert_eq!(ord_status(b, Held::Unknown, crate::ordsafe::BTC_POSTAGE_MAX), "unchecked");
+        assert_eq!(ord_status(b, Held::Unknown, crate::ordsafe::BTC_POSTAGE_MAX + 1), "free");
     }
 
     #[test]
