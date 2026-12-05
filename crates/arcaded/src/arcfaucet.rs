@@ -907,6 +907,37 @@ mod tests {
         }
     }
 
+    /// Review of #67: the automatic payer stops at the operator's day cap. An open ask whose address is already in
+    /// today's list is skipped with a "paid today already" event once the pass looks at it; at the cap the pass
+    /// returns before looking at any ask, so no such event comes.
+    #[test]
+    fn automatic_welcomes_stop_at_the_day_cap() {
+        let (_g, t) = crate::http::tests::node();
+        // Any chain's params do: the pass stops (or skips this ask) before it looks at a chain.
+        let p = crate::arcsvc::defined().unwrap_or(t.node.params);
+        let now = arcade_app::now();
+        let newbie = ed25519_dalek::SigningKey::from_bytes(&[51; 32]);
+        let id = hex::encode(newbie.verifying_key().to_bytes());
+        let addr = "aDayCapTestAddress51".to_string();
+        // Asked long enough ago that its head start and spread are over.
+        let ask = arcade_mesh::welcome::sign(json!({"a": id, "addr": addr, "at": now - HEAD_START_SECS - SPREAD_SECS - 5, "k": "node"}), &newbie);
+        on_frame(&t.node, &json!({"recs": [ask]}));
+        // Only this ask (other tests' asks share the state; one of them first could end the pass before this one).
+        state().lock().unwrap().nodes.retain(|n, _| *n == id);
+        assert!(open_asks(&t.node, now).iter().any(|(n, ..)| *n == id), "the ask is open");
+        let day = day_key("arc_node_paid_day", arcade_app::now());
+        write_list(&t.node, &day, &[json!([addr, id]), json!(["aSomeoneElse", "other-node"])]);
+        let looked = |n: &Node| n.app.recent_events(200).unwrap().iter().any(|e| e.text.contains(&addr) && e.text.contains("paid today already"));
+        // Two welcomed today, the cap is 2: the pass pays nothing and looks at no ask.
+        welcome_set(&t.node, &json!({"auto": true, "day_cap": 2})).unwrap();
+        assert!(!pay_node_gift(&t.node, p));
+        assert!(!looked(&t.node), "at the day cap no ask is looked at");
+        // The cap raised to 3: the same pass goes on to the asks (and skips this one, welcomed today already).
+        welcome_set(&t.node, &json!({"day_cap": 3})).unwrap();
+        assert!(!pay_node_gift(&t.node, p));
+        assert!(looked(&t.node), "under the cap the asks are looked at");
+    }
+
     /// SadFrog 2026-11-22: once one arcade has welcomed a new arcade, the notice must not stay up for everyone. Its
     /// payment notice (`sent` with the node) reaches the others over the mesh; from then on no arcade lists the new
     /// arcade as open, and every arcade has it as paid (so a press elsewhere is refused and no automatic payer pays).
