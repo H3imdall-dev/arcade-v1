@@ -135,8 +135,9 @@ else
   command -v cmake >/dev/null || MISSING+=("cmake (apt: cmake)")
   # libclang can be found by bindgen in places the search above doesn't look: a warning only.
   [ -n "${LIBCLANG_PATH:-}" ] || echo "Note: libclang wasn't found in the usual folders (apt: clang libclang-dev); the build may stop at mdbx-sys." >&2
-  # One path at a time: `ls a b c` fails if any is missing, and Debian/Ubuntu have only /usr/include/<triplet>/gmp.h (#72).
-  { ls /usr/include/gmp.h || ls /usr/include/*/gmp.h || ls /usr/local/include/gmp.h; } >/dev/null 2>&1 || MISSING+=("the GMP headers (apt: libgmp-dev)")
+  # Any one of these is enough (Ubuntu and Debian have only /usr/include/<arch>/gmp.h); `ls` of all three would need all.
+  gmp=0; for f in /usr/include/gmp.h /usr/include/*/gmp.h /usr/local/include/gmp.h; do [ -e "$f" ] && gmp=1; done
+  [ "$gmp" = 1 ] || MISSING+=("the GMP headers (apt: libgmp-dev)")
   if [ ${#MISSING[@]} -gt 0 ]; then
     for m in "${MISSING[@]}"; do echo "Missing for the build: $m" >&2; done
     echo "Install them, then run this script again." >&2
@@ -222,7 +223,7 @@ ExecStart=$BIN/arcaded --home $HOME_DIR --http-port $HTTP_PORT --mesh-port $MESH
 LimitNOFILE=8192
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=360
+TimeoutStopSec=300
 UMask=0077
 NoNewPrivileges=yes
 
