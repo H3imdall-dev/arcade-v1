@@ -891,7 +891,8 @@ fn chain_choice(c: &str) -> Result<String, String> {
     crate::chains::find(&c).map(|p| p.key.to_string()).ok_or_else(|| format!("{c} isn't a chain this arcade knows"))
 }
 
-/// The App Store's default chain choice ("" every chain unless the operator picked one).
+/// The App Store's default chain choice ("" every chain unless the operator picked one). A kept default naming a chain
+/// this arcade no longer knows at all (an ARCADE-defined chain gone, say) reads as every chain.
 pub fn chain_default(node: &Node) -> String {
     meta_get(node, CHAIN_DEFAULT).as_str().and_then(|c| chain_choice(c).ok()).unwrap_or_default()
 }
@@ -923,8 +924,10 @@ impl OnChain for &App {
 }
 
 /// The App Store's chain choice on its apps: counts every chain in `here` (key, name) and any other an app is on,
-/// and the multichain apps, then keeps only the apps `chain` asks for ("" all, [`MULTI`], or a chain key). A
-/// chain asked for that is in neither still gets a row (count 0), so a default left on a chain gone from here shows.
+/// and the multichain apps, then keeps only the apps `chain` asks for ("" all, [`MULTI`], or a chain key). A chain
+/// asked for that is in neither (known to this arcade, but not kept or borrowed here now, and no app on it) still gets
+/// a row (count 0), so a default left on such a chain shows, empty. A default on a chain this arcade doesn't know at
+/// all never comes here: [`chain_default`] reads it as every chain.
 /// Run before each app's entry is made, so a one-chain view makes entries for that chain's apps alone.
 fn pick_chain<T: OnChain>(out: &mut Vec<T>, chain: &str, here: Vec<(String, String)>) -> (Vec<(String, String, usize)>, usize) {
     let mut chains: Vec<(String, String, usize)> = here.into_iter().map(|(k, n)| (k, n, 0)).collect();
@@ -2210,5 +2213,18 @@ mod chain_choice_tests {
         assert_eq!(store_with(n, "popular", "", false, "", false, Some(" DOGE ")).unwrap()["chain"], "doge");
         set_chain_default(n, "").unwrap();
         assert_eq!(chain_default(n), "");
+    }
+
+    #[test]
+    fn a_kept_default_on_a_chain_no_longer_known_reads_as_every_chain() {
+        let t = crate::sitesvc::tests::setup();
+        let n = &t.node;
+        seed(n, vec![app("doge", 1, false), app("peptest", 2, false)]);
+        meta_put(n, CHAIN_DEFAULT, &json!("gonechain")).unwrap();
+        assert_eq!(chain_default(n), "");
+        let r = store_with(n, "popular", "", false, "", false, None).unwrap();
+        assert_eq!(r["chain_default"], "");
+        assert_eq!(chains_of(&r), ["doge", "peptest"]);
+        assert!(r["chain_counts"].as_array().unwrap().iter().all(|c| c["key"] != "gonechain"));
     }
 }
