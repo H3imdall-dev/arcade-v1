@@ -1102,7 +1102,11 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
         // indexer API of DogeFeed's guide (answered here or by an arcade on the mesh keeping the index).
         [".well-known", "dogefeed.json"] => respond(&mut s, "200 OK", "application/json",
             &[("Access-Control-Allow-Origin", "*".into()), ("Cache-Control", "public, max-age=3600".into())],
-            crate::dproto::well_known(node).to_string().as_bytes()),
+            crate::dproto::well_known(node, &crate::dproto::FEEDS[0]).to_string().as_bytes()),
+        // DigiFeed (the same records on DigiByte): this arcade's DigiByte registrar, and its testnet one.
+        [".well-known", "digifeed.json"] => respond(&mut s, "200 OK", "application/json",
+            &[("Access-Control-Allow-Origin", "*".into()), ("Cache-Control", "public, max-age=3600".into())],
+            crate::dproto::well_known(node, crate::dproto::feed("dgb").expect("DigiFeed")).to_string().as_bytes()),
         // (`seg` holds at most two parts: the rest of the path is split here.)
         ["v1", rest] if rest.starts_with("dproto/") || rest.contains("/dproto") => {
             let parts: Vec<&str> = std::iter::once("v1").chain(rest.split('/')).collect();
@@ -2152,6 +2156,13 @@ pub(crate) mod tests {
         let a = ask(&t.node, &conf(), &get("/.well-known/dogefeed.json", ""));
         assert_eq!(status(&a), "200", "{a}");
         assert_eq!(body(&a)["dproto"]["protocol"], "D://", "{a}"); // (a test arcade has no wallet, so no registrar key)
+        assert_eq!(body(&a)["dproto"]["app"], "dogefeed", "{a}");
+        // DigiFeed's: the same records on DigiByte, with its testnet beside it.
+        let a = ask(&t.node, &conf(), &get("/.well-known/digifeed.json", ""));
+        assert_eq!(status(&a), "200", "{a}");
+        assert_eq!((body(&a)["protocol"].as_str(), body(&a)["dproto"]["app"].as_str(), body(&a)["dproto"]["chain"].as_str()),
+                   (Some("digifeed"), Some("digifeed"), Some("dgb")), "{a}");
+        assert_eq!(body(&a)["testnet"]["chain"], "dgbtest", "{a}");
         // The guide's /v1 reads reach the D:// service (no Dogecoin here: its answer, not the site's 404).
         for p in ["/v1/dproto/keys", "/v1/dproto/activity?limit=2", "/v1/dproto/tx/00", "/v1/inscription/00i0/dproto",
                   "/v1/inscription/00i0/dproto/activity", "/v1/wallet/DAddr/dproto", "/v1/wallet/DAddr/dproto/activity"] {

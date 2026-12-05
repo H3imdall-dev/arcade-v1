@@ -1,9 +1,10 @@
 // Inscribe tab: ord inscriptions of any size (up to 400 kB a file) from this arcade's wallet: the Doginals way on a
-// chain the ord index reads by scriptSig, the Taproot way on Litecoin (docs/DOGINALS.md). Three views:
+// chain the ord index reads by scriptSig, the Taproot way on Litecoin (docs/DOGINALS.md). Four views:
 //   Inscribe          files (dropped or picked), the chain, where they go, the full cost, then a yes;
 //   Jobs              inscriptions still going out (or retrying, or refused) or not all in blocks yet, with Stop;
-//   My inscriptions   everything inscribed from here, with a picture once a block holds it.
-// All three follow the coin picked at the top of the window (as the Wallet and Explorer do): the chain inscribed on, and
+//   My inscriptions   everything inscribed from here, with a picture once a block holds it;
+//   Feed              D:// posts: DogeFeed on Dogecoin, DigiFeed on DigiByte (write, like, reply, tip; each costed first).
+// All four follow the coin picked at the top of the window (as the Wallet and Explorer do): the chain inscribed on, and
 // the jobs and inscriptions shown, are that coin's. The Chain menu here picks the window's coin.
 // Several files go one after another: the next starts once a block holds the one before's first transaction (its
 // commit), so no row of waiting transactions grows past what the network takes (25). Each file, once started,
@@ -13,7 +14,13 @@ const INSC = (() => {
   // Litecoin (and its testnet) is the Taproot ord kind: one commit, one reveal (docs/DOGINALS.md).
   const CHAINS = { doge: "Dogecoin", pep: "Pepecoin", peptest: "Pepecoin testnet", dgb: "DigiByte", flop: "Flopcoin", wjk: "Wojakcoin", shic: "Shibacoin", ltc: "Litecoin", ltctest: "Litecoin testnet" };
   const MAX = 400000;
-  const st = { mesh: false, view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map() };
+  // D:// feeds, composed and read here on the coin picked at the top: DogeFeed on Dogecoin, DigiFeed (the same records,
+  // written by arcades) on DigiByte and its testnet. arcaded's dogefeed.post / dogefeed.act / explorer.dogefeed take
+  // the chain. On another coin the Feed view offers the ones here.
+  const FEEDS = { doge: { name: "DogeFeed", coin: "DOGE", chain: "Dogecoin" }, dgb: { name: "DigiFeed", coin: "DGB", chain: "DigiByte" },
+    dgbtest: { name: "DigiFeed", coin: "DGB", chain: "DigiByte testnet" } };
+  const feedHere = () => FEEDS[st.chain];
+  const st = { mesh: false, view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map(), feedNext: null, feedBusy: false };
   // Pictures inscribed from this window, kept here (small ones in this browser too): a borrowed chain's index may
   // not be readable here, and the picture is the file that was sent.
   const OWN = "arcade.insc.pics";
@@ -54,18 +61,19 @@ const INSC = (() => {
       h("h1", {}, "Inscribe"),
       h("p", { class: "insc-sub" }, "Put files on chain for good as ordinals from this arcade's wallet: the Doginals way, or on Litecoin the Taproot way. You see the full cost before anything is signed."),
       h("div", { class: "insc-views" },
-        ...[["inscribe", "Inscribe"], ["jobs", "Jobs"], ["mine", "My inscriptions"]].map(([v, t]) =>
+        ...[["inscribe", "Inscribe"], ["jobs", "Jobs"], ["mine", "My inscriptions"], ["feed", "Feed"]].map(([v, t]) =>
           h("button", { class: "insc-view" + (st.view === v ? " on" : ""), "data-v": v, onclick: () => show(v) }, t))),
       h("div", { id: "insc-v-inscribe" }),
       h("div", { id: "insc-v-jobs", hidden: true }),
-      h("div", { id: "insc-v-mine", hidden: true }));
+      h("div", { id: "insc-v-mine", hidden: true }),
+      h("div", { id: "insc-v-feed", hidden: true }));
     drawInscribe();
   }
 
   function show(v) {
     st.view = v;
     document.querySelectorAll("#inscribe .insc-view").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
-    for (const x of ["inscribe", "jobs", "mine"]) $("insc-v-" + x).hidden = x !== v;
+    for (const x of ["inscribe", "jobs", "mine", "feed"]) $("insc-v-" + x).hidden = x !== v;
     refresh();
   }
 
@@ -297,6 +305,150 @@ const INSC = (() => {
     } catch { /* not readable here yet */ }
   }
 
+  // ---- Feed (D:// / DogeFeed Protocol), Dogecoin only ----
+  // This arcade's HTTP base, for a post's media (/content/<id>); worked out once.
+  let feedHttp = null;
+  const feedBase = async () => {
+    if (feedHttp === null) {
+      try { feedHttp = (typeof arcadeUrl === "function" ? arcadeUrl((await api("rpc.info")).url.replace(/\/rpc$/, "")) : ""); } catch { feedHttp = ""; }
+    }
+    return feedHttp;
+  };
+  const fcoin = (v) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${(feedHere() || FEEDS.doge).coin}`;
+  const feedAgo = (t) => {
+    if (!t) return "";
+    const s = Math.max(0, Math.floor(Date.now() / 1000 - (t > 1e12 ? t / 1000 : t)));
+    if (s < 90) return `${s}s ago`; if (s < 5400) return `${Math.floor(s / 60)}m ago`; if (s < 172800) return `${Math.floor(s / 3600)}h ago`;
+    return new Date((t > 1e12 ? t : t * 1000)).toLocaleDateString();
+  };
+  const feedWho = (ev) => {
+    const a = ev.account || ev.author || "", handle = ev.account_handle || ev.handle;
+    const nm = handle ? "@" + handle : (a.slice(0, 6) + "…" + a.slice(-4));
+    return h("span", { class: "insc-fwho" }, nm);
+  };
+  const feedText = (t) => {
+    const out = [];
+    String(t || "").split(/(#[\w]+|@[\w.]+)/g).forEach((p) => out.push(/^[#@]/.test(p) ? h("b", { class: "insc-ftag" }, p) : p));
+    return h("div", { class: "insc-ftext" }, ...out);
+  };
+
+  // A small confirm-then-send flow shared by Post, Like, Tip and Reply: preview shows the cost (nothing is signed),
+  // then the arcade spends from its own Dogecoin wallet on the second click.
+  async function feedConfirm(mountEl, preview, label, send, after) {
+    mountEl.replaceChildren(h("span", { class: "insc-hint" }, "Working out the cost…"));
+    let q;
+    try { q = await preview(); } catch (e) { mountEl.replaceChildren(h("p", { class: "msg bad" }, e.message)); return; }
+    const cost = Number(q.cost != null ? q.cost : (Number(q.fee || 0) + Number(q.network_fee || 0) + Number(q.recipient?.value || 0)));
+    const caution = q.caution && q.caution.note;
+    mountEl.replaceChildren(
+      caution ? h("p", { class: "note warn" }, caution) : "",
+      h("div", { class: "row" },
+        h("button", { class: "primary", onclick: async (e) => {
+          e.target.disabled = true; e.target.textContent = "Sending…";
+          try { const r = await send(); mountEl.replaceChildren(h("p", { class: "msg" }, "Done.")); if (after) after(r); }
+          catch (err) { mountEl.replaceChildren(h("p", { class: "msg bad" }, err.message)); }
+        } }, `${label} for ${fcoin(cost)}`),
+        h("button", { onclick: () => mountEl.replaceChildren() }, "Not now")));
+  }
+
+  function feedCard(ev) {
+    const id = ev.inscription || ev.txid;
+    const c = ev.counts || {};
+    const chain = st.chain;
+    const act = h("div", { class: "insc-fact" });
+    const open = h("button", { class: "insc-copy", onclick: () => openExplorer("dfpost", id, chain) }, "Open");
+    const likeBtn = h("button", { class: "insc-copy", onclick: () =>
+      feedConfirm(act, () => api("dogefeed.act", { chain, op: "like", target: id }), "Like", () => api("dogefeed.act", { chain, op: "like", target: id, send: true }), () => drawFeed()) }, "♥ Like");
+    const tipBtn = h("button", { class: "insc-copy", onclick: () => {
+      const amt = h("input", { type: "text", class: "insc-ftip", placeholder: `${(FEEDS[chain] || FEEDS.doge).coin}, e.g. 5` });
+      act.replaceChildren(amt, h("button", { class: "insc-copy", onclick: () => {
+        const a = amt.value.trim(); if (!a) return;
+        feedConfirm(act, () => api("dogefeed.act", { chain, op: "tip", target: id, amount: a }), "Tip", () => api("dogefeed.act", { chain, op: "tip", target: id, amount: a, send: true }), () => drawFeed());
+      } }, "Tip"));
+    } }, "🪙 Tip");
+    const replyBtn = h("button", { class: "insc-copy", onclick: () => {
+      const ta = h("textarea", { class: "insc-freply", rows: "2", placeholder: "Reply…" });
+      act.replaceChildren(ta, h("button", { class: "insc-copy", onclick: () => {
+        const t = ta.value.trim(); if (!t) return;
+        feedConfirm(act, () => api("dogefeed.post", { chain, type: "comment", reply: id, text: t }), "Reply", () => api("dogefeed.post", { chain, type: "comment", reply: id, text: t, send: true }), () => drawFeed());
+      } }, "Send reply"));
+    } }, "💬 Reply");
+    const media = (ev.media || []).length
+      ? h("div", { class: "insc-fmedia" }, ...(ev.media || []).map((m) => h("img", { src: (feedHttp || "") + "/content/" + m, loading: "lazy", alt: "" }))) : "";
+    return h("div", { class: "card insc-fcard" + (ev.valid ? "" : " bad") },
+      h("div", { class: "insc-fhead" }, feedWho(ev), h("span", { class: "insc-fop" }, ev.type),
+        h("span", { class: "insc-hint" }, (ev.height ? "#" + Number(ev.height).toLocaleString() : "") + (ev.status === "pending" ? ` · pending (${ev.confirmations || 0} conf)` : ""))),
+      ev.target && ev.type !== "post" ? h("div", { class: "insc-fref" }, "→ ", h("code", {}, String(ev.target).slice(0, 12) + "…")) : "",
+      ev.text ? feedText(ev.text) : "", media,
+      h("div", { class: "insc-ffoot" },
+        h("span", { class: "insc-hint" }, `♥ ${Number(c.likes || 0)}  💬 ${Number(c.comments || 0)}  ❝ ${Number(c.quotes || 0)}${c.tips && c.tips.n ? `  🪙 ${c.tips.coins || c.tips.doge} ${(FEEDS[chain] || FEEDS.doge).coin}` : ""}`),
+        ev.valid ? h("span", { class: "insc-fok" }, "✓ valid") : h("span", { class: "insc-fbad", title: ev.reason || "" }, "✕ " + (ev.reason || "invalid"))),
+      h("div", { class: "insc-frow" }, likeBtn, replyBtn, tipBtn, open), act);
+  }
+
+  async function drawFeed() {
+    const box = $("insc-v-feed");
+    if (!box) return;
+    // A coin with no feed: say so and offer the feed coins here.
+    const fd = feedHere();
+    if (!fd) {
+      let have = [];
+      try { const l = await api("chains.list"); have = (l.chains || l || []).filter((c) => FEEDS[c.key] && (c.installed || c.borrowed)).map((c) => c.key); } catch { /* none */ }
+      box.replaceChildren(h("div", { class: "card insc-pad" },
+        h("p", {}, `${pickedName()} has no feed. D:// feeds are DogeFeed on Dogecoin and DigiFeed on DigiByte.`),
+        have.length ? h("div", { class: "row" }, ...have.map((k) => h("button", { onclick: () => switchTo(k) }, `${FEEDS[k].name} (${FEEDS[k].chain})`)))
+          : h("p", { class: "note" }, "Add Dogecoin or DigiByte under Chains & Coins to use a feed.")));
+      return;
+    }
+    const chain = st.chain;
+    await feedBase();
+    // Composer: a post from this arcade's own Dogecoin wallet. The cost is shown before anything is signed.
+    const ta = h("textarea", { class: "insc-fcompose", rows: "3", placeholder: `Say something on ${fd.name}…`, maxlength: "5000" });
+    const tags = h("input", { type: "text", class: "insc-ftags", placeholder: "Tags, space-separated (optional)" });
+    const cmount = h("div", {});
+    const composer = h("div", { class: "card insc-pad" },
+      h("div", { class: "k" }, `New ${fd.name} post`),
+      ta, tags,
+      h("p", { class: "insc-hint" }, `Posted as an ordinal on ${fd.chain}, signed and stamped by this arcade (its own ${fd.name} registrar). The registrar fee is 0.1 ${fd.coin} plus the network fee.`),
+      h("div", { class: "row" }, h("button", { class: "primary", onclick: () => {
+        const text = ta.value.trim(); if (!text) { cmount.replaceChildren(h("p", { class: "msg bad" }, "Write something first.")); return; }
+        const tagList = tags.value.trim() ? tags.value.trim().split(/\s+/).map((t) => t.replace(/^#/, "")) : undefined;
+        const body = { chain, type: "post", text, ...(tagList ? { tags: tagList } : {}) };
+        feedConfirm(cmount, () => api("dogefeed.post", body), "Post", () => api("dogefeed.post", { ...body, send: true }),
+          () => { ta.value = ""; tags.value = ""; drawFeed(); });
+      } }, "Post")),
+      cmount);
+
+    // Whole-chain feed, newest first; needs the dogefeed index on this chain (here or on the mesh).
+    const list = h("div", { class: "insc-feed" }, h("p", { class: "insc-hint" }, "Loading the feed…"));
+    box.replaceChildren(composer, h("div", { class: "k insc-fsec" }, `Latest on ${fd.name}`), list);
+    try {
+      const r = await api("explorer.dogefeed", { chain, limit: 30 });
+      const items = (r.activity && r.activity.items) || r.items || [];
+      st.feedNext = (r.activity && r.activity.next) || r.next || null;
+      if (st.chain !== chain) return; // another coin picked meanwhile
+      list.replaceChildren(
+        ...(items.length ? items.map(feedCard) : [h("p", { class: "insc-hint" }, `No ${fd.name} posts yet.`)]),
+        st.feedNext ? h("div", { class: "row" }, h("button", { onclick: (e) => loadMore(e.target, list) }, "Load more")) : "");
+    } catch (e) {
+      list.replaceChildren(h("p", { class: "note" }, `The feed needs the D:// index on ${fd.chain} (here, or an arcade on the mesh keeping it). You can still post above. (${e.message})`));
+    }
+  }
+
+  async function loadMore(btn, list) {
+    if (st.feedBusy || !st.feedNext) return;
+    st.feedBusy = true; btn.disabled = true; btn.textContent = "Loading…";
+    try {
+      const r = await api("explorer.dogefeed", { chain: st.chain, limit: 30, cursor: st.feedNext });
+      const items = (r.activity && r.activity.items) || r.items || [];
+      st.feedNext = (r.activity && r.activity.next) || r.next || null;
+      btn.closest(".row")?.remove();
+      items.forEach((ev) => list.append(feedCard(ev)));
+      if (st.feedNext) list.append(h("div", { class: "row" }, h("button", { onclick: (e) => loadMore(e.target, list) }, "Load more")));
+    } catch { btn.disabled = false; btn.textContent = "Load more"; }
+    finally { st.feedBusy = false; }
+  }
+
   async function refresh() {
     st.chain = picked()?.key || "";
     if (!built) st.drawn = st.chain;
@@ -306,6 +458,7 @@ const INSC = (() => {
     try {
       if (st.view === "jobs") await drawJobs();
       if (st.view === "mine") await drawMine();
+      if (st.view === "feed") await drawFeed();
     } catch (e) { say("insc-msg", e.message, true); }
   }
 

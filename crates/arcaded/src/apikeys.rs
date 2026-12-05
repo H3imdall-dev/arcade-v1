@@ -85,9 +85,10 @@ pub fn allow(node: &Node, key: Option<&str>, req: &Value) -> Result<(), (u16, St
         need = Perm::Tip;
         spends = Some(req["amount"].as_u64().unwrap_or(0));
     }
-    // D:// writes spend this arcade's mainnet DOGE (a tip or reveal its amount, any other write about 1 DOGE in
-    // all): sent ones need "tip" and count against the key's daily limit, like feed tips. Without send they only
-    // say what they would cost.
+    // D:// writes spend this arcade's coins (a tip or reveal its amount, any other write about 1 coin in all):
+    // sent ones need "tip" and count against the key's daily limit, like feed tips. Without send they only say what
+    // they would cost. DigiFeed (chain dgb, dgbtest) counts its DGB the same as DOGE: a DGB is worth less, so the
+    // limit is only stricter.
     if (cmd == "dogefeed.act" || cmd == "dogefeed.post") && req["send"] == true {
         need = Perm::Tip;
         let tip = matches!(req["op"].as_str(), Some("tip" | "reveal")).then(|| doge_koinu(&req["amount"])).flatten();

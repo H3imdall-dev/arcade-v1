@@ -1,5 +1,6 @@
 //! D://, the DogeFeed Protocol, on Dogecoin: social records written by DogeFeed (dogefeed.app) and by any
-//! arcade acting as a D:// registrar. This index keeps every CANDIDATE record, block by block in the chain's
+//! arcade acting as a D:// registrar; and DigiFeed, the same records on DigiByte (and its testnet) written by
+//! arcades (map.app "digifeed"). This index keeps every CANDIDATE record, block by block in the chain's
 //! own commit (so a reorg takes it back with the block), exactly as the chain holds it:
 //!
 //! * inscribed records: an `application/json` inscription whose body is a JSON object with `p == "D://"`
@@ -62,6 +63,21 @@ pub fn h160_target(address: &str) -> Option<[u8; 11]> {
 /// The first block read: D:// began at 6,448,293 (2026-11-07); its legacy v0.3 records are older, so the
 /// index starts well before.
 pub const START_DOGE: u32 = 6_300_000;
+/// DigiFeed (the same D:// records on DigiByte, written by arcades) began 2026-12-05; DigiByte's tip was then
+/// 24,682,196 and DigiByte testnet's 750,442, so nothing older is read.
+pub const START_DGB: u32 = 24_680_000;
+pub const START_DGBTEST: u32 = 750_000;
+
+/// Where the index starts on a chain (by its `net`), or None where D:// isn't read: DogeFeed on Dogecoin,
+/// DigiFeed on DigiByte and its testnet.
+pub fn start_of(net: &str) -> Option<u32> {
+    match net {
+        "doge" => Some(START_DOGE),
+        "dgb" => Some(START_DGB),
+        "dgbtest" => Some(START_DGBTEST),
+        _ => None,
+    }
+}
 /// A JSON body is at most 4 KB (the guide); anything bigger is not a record.
 pub const MAX_BODY: usize = 4096;
 pub const TAG: &[u8; 4] = b"D://";
@@ -172,11 +188,11 @@ impl Indexer for DprotoIndexer {
         tables().into_iter().map(TableDef::plain).collect()
     }
     fn start_height(&self, p: &ChainParams) -> u32 {
-        if p.net == "doge" { START_DOGE } else { u32::MAX }
+        start_of(p.net).unwrap_or(u32::MAX)
     }
     fn connect(&self, ctx: &BlockCtx) -> Result<()> {
         let p = ctx.params;
-        if p.net != "doge" {
+        if start_of(p.net).is_none() {
             return Ok(());
         }
         let c = p.chain_no;

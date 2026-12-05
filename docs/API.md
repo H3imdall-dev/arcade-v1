@@ -586,8 +586,8 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 
 | method | route | needs | params | what |
 |---|---|---|---|---|
-| `dogefeed.post` | `/api/v1/dogefeed/post` | wallet | type?, text?, media?, reply?, quote?, pay?, ref?, tags?, mentions?, send?, client_ref? | Post, comment, quote or edit on D:// from this arcade's own Dogecoin wallet: signed, stamped by this arcade and inscribed as DogeFeed writes them. Without send: the record and its cost. |
-| `dogefeed.act` | `/api/v1/dogefeed/act` | wallet | op, target, amount?, send?, client_ref? | Like, branch, follow, tip, reveal, delete or keyrevoke on D:// from this arcade's own Dogecoin wallet (1 DOGE in all for likes, branches and follows; amount in DOGE for tips, 90/10). Without send: what it would send. |
+| `dogefeed.post` | `/api/v1/dogefeed/post` | wallet | type?, text?, media?, reply?, quote?, pay?, ref?, tags?, mentions?, send?, client_ref?, chain? | Post, comment, quote or edit on D:// from this arcade's own wallet: signed, stamped by this arcade and inscribed as DogeFeed writes them. chain: doge (DogeFeed, the default), dgb or dgbtest (DigiFeed, the same records on DigiByte). Without send: the record and its cost. |
+| `dogefeed.act` | `/api/v1/dogefeed/act` | wallet | op, target, amount?, send?, client_ref?, chain? | Like, branch, follow, tip, reveal, delete or keyrevoke on D:// from this arcade's own wallet (1 coin in all for likes, branches and follows; amount in the coin for tips, 90/10). chain: doge (DogeFeed, the default), dgb or dgbtest (DigiFeed). Without send: what it would send. |
 
 ## For agents and scripts
 

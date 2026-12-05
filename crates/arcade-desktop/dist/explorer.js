@@ -743,7 +743,11 @@
   // comments and quotes with their counts, likes, branches, follows, tips, and who stamped each (the registrar).
   const DF_OPS = ["all", "post", "comment", "quote", "like", "branch", "follow", "tip", "reveal", "delete", "edit", "keylink", "keyrevoke"];
   const DF_PLURAL = { all: "All", branch: "Branches", reveal: "Reveals", keylink: "Key links", keyrevoke: "Key revokes" };
-  const dfDoge = (k) => coinNum(k || 0, "en-US") + " DOGE";
+  // DigiFeed: the same records on DigiByte (and its testnet), written by arcades, paid in DGB.
+  const dfDigi = () => !!chain && (chain.key === "dgb" || chain.key === "dgbtest");
+  const dfName = () => dfDigi() ? "DigiFeed" : "DogeFeed";
+  const dfCoin = () => dfDigi() ? "DGB" : "DOGE";
+  const dfDoge = (k) => coinNum(k || 0, "en-US") + " " + dfCoin();
   const dfWhen = (ev) => ev.ts ? new Date(ev.ts).toLocaleString() : "";
   const contentUrl = (id) => (httpBase || "") + "/content/" + id;
   const dfShort = (a) => short(a || "", 6, 4);
@@ -797,8 +801,10 @@
     const { box, more } = await dfPage("explorer.dogefeed", { chain: chain.key, limit: 30, ...(type === "all" ? {} : { type }) }, null, "No D:// records yet.");
     const regs = (keys.registrars || []).map((r) => h("span", { class: "chip df-reg", title: r.address }, (r.source === "dogefeed" ? "DogeFeed" : r.source === "this arcade" ? "This arcade" : r.name || r.kid) + " · " + r.kid));
     return h("div", {},
-      sect("DogeFeed", null, h("div", {},
-        h("p", { class: "x-note" }, "D://, DogeFeed's social protocol on Dogecoin, checked here as DogeFeed's guide says: the author's signature, a registrar's stamp, and the fees. Registrars counted here: ", ...regs),
+      sect(dfName(), null, h("div", {},
+        h("p", { class: "x-note" }, dfDigi()
+          ? "DigiFeed: D:// on DigiByte, the same records as DogeFeed's written by arcades, checked the same way: the author's signature, a registrar's stamp, and the fees (in DGB). Registrars counted here: "
+          : "D://, DogeFeed's social protocol on Dogecoin, checked here as DogeFeed's guide says: the author's signature, a registrar's stamp, and the fees. Registrars counted here: ", ...regs),
         chips, box, more)));
   }
   async function vDfPost() {
@@ -825,7 +831,7 @@
       ev.latestEdit && ["Latest edit", link(ev.latestEdit, "dfpost", ev.latestEdit, "mono")],
     ];
     const long = ev.bytes > 240 ? h("div", { class: "df-warn" }, h("b", {}, "Stored past its declared content. "), `DogeFeed's envelope declares one piece, so standard Doginals readers (and the Inscriptions tab) show the first 240 bytes; this index joins every chunk: ${fmt(ev.bytes)} bytes.`) : "";
-    const body = [crumbs(link("DogeFeed", "dogefeed"), title), head(title, h("span", { class: "df-op " + ev.type }, ev.type)),
+    const body = [crumbs(link(dfName(), "dogefeed"), title), head(title, h("span", { class: "df-op " + ev.type }, ev.type)),
       h("div", { class: "df-card df-big" }, h("div", { class: "df-who" }, dfAvatar(ev.account || ev.author), dfWho(ev.account || ev.author, ev.account_handle || ev.handle), h("span", { class: "df-t" }, dfWhen(ev))),
         dfTarget(ev), ev.text ? dfText(ev.text) : "", (ev.media || []).length ? h("div", { class: "df-media" }, ...(ev.media || []).map((m) => h("img", { src: contentUrl(m), alt: "" }))) : ""),
       kv(rows), long];
@@ -846,11 +852,11 @@
     const stat = (k, v) => h("div", { class: "df-stat" }, h("small", {}, k), h("b", {}, v));
     const stats = h("div", { class: "df-stats" }, stat("Posts", fmt(c.posts)), stat("Comments", fmt(c.comments)), stat("Quotes", fmt(c.quotes)),
       stat("Followers", fmt(c.followers)), stat("Following", fmt(c.following)), stat("Likes given", fmt(c.likes_given)), stat("Likes received", fmt(c.likes_received)),
-      stat("Tips sent", (c.tips_sent || "0") + " DOGE"), stat("Tips received", (c.tips_received || "0") + " DOGE"));
+      stat("Tips sent", (c.tips_sent || "0") + " " + dfCoin()), stat("Tips received", (c.tips_received || "0") + " " + dfCoin()));
     const { box, more } = await dfPage("explorer.dogefeed_address", { chain: chain.key, address: a, counts: false, limit: 30 }, null, "Nothing on D:// from this address yet.");
     const inBtn = h("button", { class: "df-chip", onclick: async (e) => { const m = await dfPage("explorer.dogefeed_address", { chain: chain.key, address: a, counts: false, direction: "in", limit: 30 }, null, "Nothing on D:// paid this address yet."); e.target.closest(".x-sect").querySelector(".df-feed").replaceWith(m.box); } }, "What paid it");
     const name = r.handle ? "@" + r.handle : dfShort(a);
-    return h("div", {}, crumbs(link("DogeFeed", "dogefeed"), name), head(name, link("Address page", "address", a)),
+    return h("div", {}, crumbs(link(dfName(), "dogefeed"), name), head(name, link("Address page", "address", a)),
       h("p", { class: "mono x-note" }, a), stats,
       (c.linked_keys || []).length ? sect("Linked keys", null, kv(c.linked_keys.map((k) => [k.label || "key", h("span", { class: "mono" }, k.key, " · ", (k.ops || []).join(", "))]))) : "",
       sect("Activity", null, h("div", {}, h("div", { class: "df-chips" }, h("button", { class: "df-chip on" }, "What it did"), inBtn), box, more)));
@@ -923,7 +929,7 @@
   // ---------- navigation ----------
   function paintNav() {
     const cur = DETAIL_PARENT[page] || page;
-    $("x-nav").replaceChildren(...SECTIONS.filter(([, , ix]) => !ix || has(ix)).map(([k, t]) => h("button", { class: cur === k ? "on" : "", onclick: () => go(k) }, t)));
+    $("x-nav").replaceChildren(...SECTIONS.filter(([, , ix]) => !ix || has(ix)).map(([k, t]) => h("button", { class: cur === k ? "on" : "", onclick: () => go(k) }, k === "dogefeed" ? dfName() : t)));
     const hint = ["block height or hash", "txid", "address", "@tag"];
     if (has("ord")) hint.push("inscription #");
     if (has("names")) hint.push("name");
@@ -941,7 +947,7 @@
     paintNav();
     const want = `${chain.key}|${page}|${arg ?? ""}`;
     if (want !== showing) {
-      const label = (SECTIONS.find(([k]) => k === (DETAIL_PARENT[page] || page)) || [, "Overview"])[1];
+      const label = (DETAIL_PARENT[page] || page) === "dogefeed" ? dfName() : (SECTIONS.find(([k]) => k === (DETAIL_PARENT[page] || page)) || [, "Overview"])[1];
       $("x-view").replaceChildren(backBar(), h("div", { class: "x-empty x-loading" }, `Loading ${chain.name} · ${label}…`));
       showing = want;
     }
