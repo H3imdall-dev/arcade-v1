@@ -9,6 +9,9 @@
   // answers; the window asks for it explicitly), "" every chain,
   // "multi" the multichain apps, or a chain key (the apps inscribed on it).
   let chainSel = null, chainDefault = "";
+  // apps.chain_default needs Admin: the window's own socket and the cookie RPC have it; a caller that is told no
+  // (an API key without "admin") stops offering "Make default".
+  let mayDefault = true;
   // Category labels by key, from the last App Store answer (apps.store "categories").
   let CATS = {};
   const catLabel = (k) => CATS[k] || k;
@@ -293,7 +296,7 @@
     sel.replaceChildren(opt("", "All chains", total), opt("multi", "Multichain", r.multichain_count || 0),
       ...(r.chain_counts || []).map((c) => opt(c.key, c.name, c.count)));
     sel.value = chainSel;
-    def.hidden = chainSel === chainDefault;
+    def.hidden = !mayDefault || chainSel === chainDefault;
   }
 
   // Category chips: All, the known ones (even when empty), then any other a card uses.
@@ -437,7 +440,10 @@
   document.querySelectorAll("#ap2-views button").forEach((b) => b.onclick = () => { view = b.dataset.v; detail = null; draw(); });
   $("ap2-chain").onchange = () => { chainSel = $("ap2-chain").value; draw(); };
   $("ap2-chain-def").onclick = async () => {
-    try { await api("apps.chain_default", { chain: chainSel }); note(chainSel ? `The App Store now opens on ${$("ap2-chain").selectedOptions[0].textContent.replace(/ \(\d+\).*$/, "")}.` : "The App Store now opens on all chains."); draw(); } catch (e) { note(e.message, true); }
+    try { await api("apps.chain_default", { chain: chainSel }); note(chainSel ? `The App Store now opens on ${$("ap2-chain").selectedOptions[0].textContent.replace(/ \(\d+\).*$/, "")}.` : "The App Store now opens on all chains."); draw(); } catch (e) {
+      if (/needs "admin"|only available on this computer|unknown or revoked API key/.test(e.message)) { mayDefault = false; $("ap2-chain-def").hidden = true; }
+      note(e.message, true);
+    }
   };
   document.querySelectorAll("#ap2-sort button").forEach((b) => b.onclick = () => { sort = b.dataset.s; document.querySelectorAll("#ap2-sort button").forEach((x) => x.classList.toggle("on", x === b)); draw(); });
   $("ap2-q").addEventListener("input", (e) => { query = e.target.value; clearTimeout(window.__apq); window.__apq = setTimeout(draw, 300); });
