@@ -13,7 +13,7 @@ use arcade_chain::hash::{hash160, sha256};
 use arcade_store::{KeyBuf, Schema, TableDef};
 
 pub const HEADERS: &str = "core.v2.headers"; // C|hash -> height u32 | B u32 | status u8
-pub const HDR: &str = "core.v2.hdr"; // C|height|hash[..4] -> header80 | total work (32 BE)
+pub const HDR: &str = "core.v2.hdr"; // C|height|hash[..4] -> header80 | total work (32 BE) [| 1 = a header with the same 4 bytes is at C|height|hash]
 pub const HEIGHT: &str = "core.v1.height"; // C|height -> hash(32) | B(4)
 pub const BLOCK_META: &str = "core.v1.block_meta"; // C|B -> BlockMeta
 pub const BLOCK_TX: &str = "core.v1.block_tx"; // C|B|P -> raw tx
@@ -124,6 +124,12 @@ pub fn k_header(c: u16, hash: &[u8; 32]) -> Vec<u8> {
 }
 pub fn k_hdr(c: u16, height: u32, hash: &[u8; 32]) -> Vec<u8> {
     KeyBuf::new().u16(c).u32(height).bytes(&hash[..4]).done()
+}
+/// Where a header goes when another header at its height already holds its `k_hdr` row (the
+/// first 4 bytes of the ids match): the full id. It starts with the same chain and height, so a
+/// scan of one height finds both.
+pub fn k_hdr_full(c: u16, height: u32, hash: &[u8; 32]) -> Vec<u8> {
+    KeyBuf::new().u16(c).u32(height).bytes(hash).done()
 }
 pub fn k_height(c: u16, h: u32) -> Vec<u8> {
     KeyBuf::new().u16(c).u32(h).done()
