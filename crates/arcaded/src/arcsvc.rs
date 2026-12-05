@@ -3750,6 +3750,42 @@ pub fn waiting_outputs(script: &[u8]) -> Vec<(OutPoint, u64)> {
     out
 }
 
+/// [`waiting_outputs`] in two lots: the outputs nothing holds back, and those behind a blob (their transaction, or one
+/// it spends from in the pool, brings a blob the chain doesn't hold yet). A block takes at most 4 MB of new blobs
+/// (rules version 6), so change behind a blob can wait many blocks while a busy uploader's packs go first; a small
+/// record that spends it waits as long (2026-12-04: a repository's merge records sat behind 60 MB of git packs).
+pub fn waiting_outputs_by_blob(script: &[u8]) -> (Vec<(OutPoint, u64)>, Vec<(OutPoint, u64)>) {
+    let outs = waiting_outputs(script);
+    if outs.is_empty() {
+        return (outs, Vec::new());
+    }
+    let (txs, net) = (pool_txs(), svc_net());
+    let behind = behind_blobs(&txs, &|tx| match &net {
+        // Borrowed (no chain here to ask): any blob record counts as a blob still to come.
+        None => !arcade_arc::blob::records(tx).is_empty(),
+        Some(net) => arcade_arc::blob::records(tx).iter().any(|r| !holds_blob(&r.id(net))),
+    });
+    outs.into_iter().partition(|(op, _)| !behind.contains(&op.txid))
+}
+
+/// Of the waiting transactions `txs`, those behind a blob: `brings` says a transaction brings a new blob itself, and
+/// one that spends an output of such a transaction (however far back in the pool) waits with it.
+fn behind_blobs(txs: &[Tx], brings: &dyn Fn(&Tx) -> bool) -> std::collections::HashSet<arcade_chain::Hash256> {
+    let mut behind: std::collections::HashSet<arcade_chain::Hash256> = txs.iter().filter(|t| brings(t)).map(|t| t.txid).collect();
+    // A pool row is short (Pool's MAX_ROW), so a few passes reach every descendant whatever order the list is in.
+    loop {
+        let more: Vec<arcade_chain::Hash256> = txs
+            .iter()
+            .filter(|t| !behind.contains(&t.txid) && t.inputs.iter().any(|i| behind.contains(&i.prevout.txid)))
+            .map(|t| t.txid)
+            .collect();
+        if more.is_empty() {
+            return behind;
+        }
+        behind.extend(more);
+    }
+}
+
 /// The ARCADE chain's waiting transactions as this arcade sees them: its own pool, or (borrowed) the ones sent from here
 /// that still wait at the lenders.
 pub fn pool_txs() -> Vec<Tx> {
@@ -3774,6 +3810,29 @@ pub fn pool(_req: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use arcade_arc::script;
+
+    /// Change behind a blob: the transaction that brings the blob, and everything in the pool that spends from it
+    /// however far down and in whatever order the pool lists them; a transaction beside them is clear.
+    #[test]
+    fn change_behind_a_blob_is_told_from_change_nothing_holds_back() {
+        use arcade_wallet::tx::{sign_p2pkh, TxOutSpec, Utxo};
+        let p = &arcade_chain::params::PEPECOIN_TEST; // any P2PKH chain: only the spending links matter here
+        let sk = arcade_wallet::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+        let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
+        let script = arcade_wallet::keys::p2pkh_script_for(&pk);
+        let coin = |txid: arcade_chain::Hash256, vout: u32| Utxo { outpoint: OutPoint { txid, vout }, value: 1_000_000, script: script.clone() };
+        let spend = |from: Utxo, n: u8| sign_p2pkh(p, &[from], &[TxOutSpec { value: 900_000 - n as u64, script: script.clone() }], &sk, n as u32);
+        let pack = spend(coin(arcade_chain::Hash256([1; 32]), 0), 1); // brings a blob
+        let push = spend(coin(pack.txid, 0), 2); // spends the pack's change
+        let merge = spend(coin(push.txid, 0), 3); // and its change
+        let other = spend(coin(arcade_chain::Hash256([2; 32]), 0), 4); // a payment beside them
+        let after = spend(coin(other.txid, 0), 5);
+        // Listed children first, to show the order doesn't matter.
+        let txs = vec![merge.clone(), after.clone(), push.clone(), other.clone(), pack.clone()];
+        let behind = behind_blobs(&txs, &|t| t.txid == pack.txid);
+        assert_eq!(behind, [pack.txid, push.txid, merge.txid].into_iter().collect());
+        assert!(behind_blobs(&txs, &|_| false).is_empty(), "no blob waiting: nothing is held back");
+    }
 
     /// arc.status's gaps (docs/BLOCKGAPS.md E): percentiles, the longest, over 10 minutes, per writer.
     #[test]
