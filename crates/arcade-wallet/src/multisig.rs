@@ -182,7 +182,7 @@ impl Multi {
         if !self.keys.contains(&pk) {
             return Err("the key is not one of this multisig's".into());
         }
-        Ok(crate::legacy::sign(key, &self.digest(tx, i, coin.value, wrap)?, SIGHASH_ALL))
+        Ok(crate::legacy::sign_for(p, key, &self.digest(tx, i, coin.value, wrap)?, SIGHASH_ALL))
     }
 
     /// The SIGHASH_ALL digest a signature for input `i` (a coin of `value`) signs.
