@@ -50,11 +50,12 @@ Litecoin ords live in a Taproot witness, as ord-litecoin reads them (`arcade_led
   field: cursed before the jubilee, numbered as any other after it.
 - **Stop** before the reveal is out brings the commit's coin back by the key path: the leaf is never shown, so
   nothing is inscribed.
-  A reveal the network refused (still not in a block 10 minutes after it went out) can be stopped the same way.
+  A reveal the network refused can be stopped the same way once it has been in no pool and no block for 10 minutes
+  since it last went out (or was last seen waiting), never counted from when it was signed.
 
 ## Stop
 
-`ord.inscribe_cancel` stops an inscription that isn't all out. Nothing more is sent and the unsent transactions are forgotten. The coin the last sent transaction locked (the rest of the fees and the postage) is swept back to the wallet. The sweep's scriptSig is nine-byte dummy pushes, the signature and the redeem script, which no ord reader takes as a piece. What is already out still confirms, and the inscription stays unfinished.
+`ord.inscribe_cancel` stops an inscription that isn't all out. First it asks the network about the next transaction the journal counts as unsent (the commit, or the next reveal): every one already in a pool or a block is counted as out, never swept away, and when all of them are out the inscription simply finishes. Nothing more is sent after that. The signed transactions are kept as they are (the stop point is `sent`), so a later look can still read their redeem scripts. The coin the last sent transaction locked (the rest of the fees and the postage) is swept back to the wallet. The sweep's scriptSig is nine-byte dummy pushes, the signature and the redeem script, which no ord reader takes as a piece. What is already out still confirms, and the inscription stays unfinished. Asked again with the same bytes, type, chain and address, a stopped inscription is written anew (the stopped one stays in the list).
 
 ## Fees
 
@@ -76,8 +77,16 @@ Litecoin ords live in a Taproot witness, as ord-litecoin reads them (`arcade_led
   already waiting, `ord.inscribe` refuses and says to try after the next block.
 - The same bytes, content type, chain and address asked again finish the same inscription; they never pay twice.
   `client_ref` works as on every signing command.
-- A refused transaction stops the inscription with the reason (`ord.inscribe_status`), and `ord.inscribe_resume`
-  tries again.
+- A failed send is one of two kinds. A refusal for good (script and consensus checks, dust, a fee under the relay
+  minimum, a conflict with another waiting transaction) sets the job's `error`: state `refused`, and the background
+  pass leaves it alone; Stop brings its locked coins back, and `ord.inscribe_resume` tries again by hand. Anything
+  else (an unreachable lender, a timeout, a parent not there yet) keeps the job going: state `retrying`, the reason in
+  its note, tried again after 30 seconds, doubling up to 10 minutes. A send counts as out when the node answers that
+  it already holds the transaction (txn-already-in-mempool, already known, already in block chain) or the transaction
+  is found in a pool or block; any other answer with "already" in it ("already spent") does not.
+- On a borrowed chain the inscriber's sends return once one lender takes them
+  (`borrow::broadcast_tx_first`); the other lenders hear them in order from a queue of their own each. Every other
+  send asks every lender in turn.
 - A borrowed chain's lenders can list a coin a block after it was spent. A commit never spends a coin an earlier
   inscription's commit from here spends. One that waited 10 minutes with none of it in a block, whose coin another
   transaction in a block spent first, is void: "not inscribed", and the same request asked again signs it anew (the
@@ -92,7 +101,7 @@ The window (desktop app and `/ui/`) has an **Inscribe** tab (`dist/inscribe.js`)
   - **Review** shows files, data and pieces, transactions, fees, postage, the total and what the wallet holds, with a shortfall warning.
   - A second click confirms ("Yes, inscribe 2 files for 0.412 PEPtest").
   - Files go one after another: the next starts once a block holds the previous one's commit, so no row of waiting transactions grows past 25. Files not started yet wait for the window; a started one finishes in the arcade on its own.
-- **Jobs:** inscriptions going out or not all in blocks yet, with a two-part bar (in blocks, sent) and **Stop** (click twice).
+- **Jobs:** inscriptions going out, retrying, refused, or not all in blocks yet, with a two-part bar (in blocks, sent) and **Stop** (click twice); a refused one offers "Stop and get the coins back".
 - **My inscriptions:** everything inscribed from here, with its state, ID and Copy.
 - **View on explorer** (Jobs once the first reveal is out, and My inscriptions) opens the Explorer tab on the inscription's chain at its page (`arcadeExplorer.open`); ← Back returns to where the Explorer was. Until a block holds the first reveal, the ord index may not know it yet.
   - Pictures come from the Explorer once a block holds them, or from the tab's own copy of what it sent. When this arcade's ord index doesn't hold one yet (still being built, or not kept here), `explorer.inscription` asks an arcade keeping it, and the tab says some pictures came from the mesh. On a borrowed chain without an @handle, the mesh doesn't share index data.
@@ -119,7 +128,8 @@ a borrowed chain, `/content` asks an arcade on the mesh for a part it doesn't ke
 
 `arcade.inscribe({format: "ord", chain, data, encoding?, contenttype?, to?, note?, metadata?, metaprotocol?})` shows the cost on a card
 (transactions, fees, postage, the rounds it takes) and inscribes on Yes, up to 400,000 bytes. It answers `{id, txids,
-sent, total, state, note}`. `arcade.inscribe({op: "status", id})` follows it, and `arcade.inscribe({op: "estimate", chain, data, encoding?, contenttype?})` gives the price first (no card). An ord inscription names its chain on the card, so it isn't held to the app's own chain.
+sent, total, state, note}`. `arcade.inscribe({op: "status", id})` follows it (an app window sees only the
+inscriptions it started; with no id, all of those), and `arcade.inscribe({op: "estimate", chain, data, encoding?, contenttype?})` gives the price first (no card). An ord inscription names its chain on the card, so it isn't held to the app's own chain.
 
 ## Tests
 
