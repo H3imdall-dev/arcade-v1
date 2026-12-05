@@ -6,7 +6,7 @@
 //!   click-to-show, and told to the mesh); "ok" shows it here whatever other arcades marked (never told); "" forgets
 //!   both. The operator's word comes first, before any screener's verdict, and holds even with screening off.
 //! - **The record** (`{t:"sm", v:1, node, at, marks:[[sha256, at], ...], sig}`): this arcade's whole list of marks,
-//!   newest first, at most [`MARKS_MAX`] (older ones fall off), signed with the mesh key. Only content hashes: never
+//!   newest first, at most [`MARKS_MAX`] (older ones are no longer told, but stay covered here), signed with the mesh key. Only content hashes: never
 //!   the content, a reason, an address or who looked. Unmarking sends the list without it; an empty list unmarks
 //!   everything.
 //! - **How it travels:** as the signed system-info records do (crate::sysinfo): an "sm" frame on every link at link-up,
@@ -253,7 +253,8 @@ fn heard() -> std::sync::MutexGuard<'static, Heard> {
 
 #[derive(Default)]
 struct Own {
-    /// sha -> when it was marked.
+    /// sha -> when it was marked: every mark, all covered here (DAY_MAX a day keeps it small). The list told to the
+    /// mesh is the newest MARKS_MAX of these (`record`).
     marks: BTreeMap<String, u64>,
     /// Shown here whatever other arcades marked.
     allow: BTreeSet<String>,
@@ -262,6 +263,36 @@ struct Own {
     /// What this arcade last sent (signed), and whether a change waits to go.
     sent: Option<Value>,
     dirty: bool,
+}
+
+impl Own {
+    /// The operator's word `to` on `sha` at `t`. Checked whole before anything changes: a refused word leaves it as it
+    /// was. Every mark covers here however many there are; only the list told to the mesh is the newest MARKS_MAX.
+    fn apply(&mut self, sha: &str, to: &str, t: u64) -> Result<(), String> {
+        match to {
+            "sensitive" => {
+                let day = t / 86400;
+                if !self.marks.contains_key(sha) && self.marks.values().filter(|m| **m / 86400 == day).count() >= DAY_MAX {
+                    return Err(format!("{DAY_MAX} marks today already: other arcades take no more from one arcade in a day"));
+                }
+                self.allow.remove(sha);
+                self.marks.entry(sha.to_string()).or_insert(t);
+            }
+            "ok" => {
+                if !self.allow.contains(sha) && self.allow.len() >= ALLOW_MAX {
+                    return Err(format!("{ALLOW_MAX} items shown anyway already: forget some first"));
+                }
+                self.marks.remove(sha);
+                self.allow.insert(sha.to_string());
+            }
+            "" | "none" | "forget" => {
+                self.marks.remove(sha);
+                self.allow.remove(sha);
+            }
+            _ => return Err("verdict: sensitive, ok or \"\"".into()),
+        }
+        Ok(())
+    }
 }
 
 fn own() -> std::sync::MutexGuard<'static, Own> {
@@ -467,32 +498,7 @@ pub fn mark(node: &Node, req: &Value) -> Result<Value, String> {
     let (was, tell) = {
         let mut o = own();
         let was = if o.marks.contains_key(&sha) { "sensitive" } else if o.allow.contains(&sha) { "ok" } else { "" };
-        match to {
-            "sensitive" => {
-                o.allow.remove(&sha);
-                let day = now() / 86400;
-                if !o.marks.contains_key(&sha) && o.marks.values().filter(|t| **t / 86400 == day).count() >= DAY_MAX {
-                    return Err(format!("{DAY_MAX} marks today already: other arcades take no more from one arcade in a day"));
-                }
-                o.marks.entry(sha.clone()).or_insert_with(now);
-                while o.marks.len() > MARKS_MAX {
-                    let Some(k) = o.marks.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) else { break };
-                    o.marks.remove(&k);
-                }
-            }
-            "ok" => {
-                o.marks.remove(&sha);
-                if !o.allow.contains(&sha) && o.allow.len() >= ALLOW_MAX {
-                    return Err(format!("{ALLOW_MAX} items shown anyway already: forget some first"));
-                }
-                o.allow.insert(sha.clone());
-            }
-            "" | "none" | "forget" => {
-                o.marks.remove(&sha);
-                o.allow.remove(&sha);
-            }
-            _ => return Err("verdict: sensitive, ok or \"\"".into()),
-        }
+        o.apply(&sha, to, now())?;
         let tell = (was == "sensitive") != (to == "sensitive");
         if tell {
             o.dirty = true;
@@ -687,6 +693,53 @@ mod tests {
         }
         assert_eq!(taken, PER_LINK);
         assert_eq!(h.take(&me, "another link", &signed(&key(9), t, &[]), t, &verify), Ok(true));
+    }
+
+    #[test]
+    fn own_marks_keep_covering_past_the_told_list() {
+        let t0 = 1_800_000_000 - 1_800_000_000 % 86400;
+        let mut o = Own::default();
+        // Over many days (DAY_MAX a day), far more marks than one list carries.
+        let n = MARKS_MAX + 30;
+        let shas: Vec<String> = (0..n).map(|i| sha_of(format!("m{i}").as_bytes())).collect();
+        for (i, s) in shas.iter().enumerate() {
+            o.apply(s, "sensitive", t0 + (i / 10) as u64 * 86400 + i as u64).unwrap();
+        }
+        assert_eq!(o.marks.len(), n, "none dropped here");
+        assert!(shas.iter().all(|s| o.marks.contains_key(s)), "the oldest still covers");
+        // The list told to the mesh is the newest MARKS_MAX.
+        let r = record(&"a".repeat(64), t0 + 30 * 86400, &o.marks);
+        let told: Vec<&str> = r["marks"].as_array().unwrap().iter().map(|m| m[0].as_str().unwrap()).collect();
+        assert_eq!(told.len(), MARKS_MAX);
+        assert!(told.contains(&shas[n - 1].as_str()) && !told.contains(&shas[0].as_str()));
+        assert!(well_formed(&{
+            let mut r = r.clone();
+            r["sig"] = json!("0".repeat(128));
+            r
+        }).is_ok());
+    }
+
+    #[test]
+    fn a_refused_mark_changes_nothing() {
+        let t = 1_800_000_000 - 1_800_000_000 % 86400;
+        let mut o = Own::default();
+        for i in 0..DAY_MAX {
+            o.apply(&sha_of(format!("d{i}").as_bytes()), "sensitive", t + i as u64).unwrap();
+        }
+        let x = sha_of(b"shown anyway");
+        o.apply(&x, "ok", t).unwrap();
+        // Over today's limit: refused, and x stays shown anyway.
+        assert!(o.apply(&x, "sensitive", t + 100).is_err());
+        assert!(o.allow.contains(&x) && !o.marks.contains_key(&x) && o.marks.len() == DAY_MAX);
+        // Too many shown anyway: refused, and a mark stays a mark.
+        let mut o = Own::default();
+        let y = sha_of(b"marked");
+        o.apply(&y, "sensitive", t).unwrap();
+        o.allow = (0..ALLOW_MAX).map(|i| sha_of(format!("a{i}").as_bytes())).collect();
+        assert!(o.apply(&y, "ok", t).is_err());
+        assert!(o.marks.contains_key(&y) && !o.allow.contains(&y));
+        assert!(o.apply(&y, "maybe", t).is_err());
+        assert!(o.marks.contains_key(&y));
     }
 
     #[test]
