@@ -777,9 +777,32 @@ fn facts_cached(node: &Node) -> Facts {
             return f.clone();
         }
     }
-    let f = gather(&node.home);
+    let mut f = gather(&node.home);
+    if let Some(all) = all_disks(node) {
+        f.disk = Some(all);
+    }
     *c = Some((now, f.clone()));
     f
+}
+
+/// Every disk this arcade can keep chains on (its own and the other mounted disks, one entry per disk, as the
+/// install dialog lists them), each (label, total bytes, free bytes, the arcade's own).
+fn disks(node: &Node) -> Vec<(String, u64, u64, bool)> {
+    crate::chaindrive::drives(node)
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|d| Some((d["label"].as_str()?.to_string(), d["size"].as_u64()?, d["free"].as_u64()?, d["home"] == true)))
+                .filter(|d| d.1 > 0)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The disks summed: a computer with a second disk for chains reports both (the record's form is unchanged).
+fn all_disks(node: &Node) -> Option<(u64, u64)> {
+    let d = disks(node);
+    (!d.is_empty()).then(|| d.iter().fold((0, 0), |a, x| (a.0 + x.1, a.1 + x.2.min(x.1))))
 }
 
 const KEY: &[u8] = b"sysinfo";
@@ -874,6 +897,8 @@ pub fn status(node: &Node) -> Value {
         "sent_at": last.as_ref().filter(|m| on && m["off"] != true).and_then(|m| m["at"].as_u64()),
         "bytes": preview.to_string().len(),
         "seal": {"sealed_bytes": sealed, "needs_bytes": SEAL_MIN_BYTES, "measured": seal_speed().is_some()},
+        // Shown here only (names are paths): each disk the record's disk_gb sums.
+        "disks": disks(node).into_iter().map(|(label, total, free, own)| json!({"label": label, "total_gb": round_disk_gb(total), "free_gb": round_disk_gb(free.min(total)), "home": own})).collect::<Vec<_>>(),
         "reported": ["cpu", "cores", "ram_gb", "gpus", "disk_gb", "os", "arch", "version"],
         "measured": ["seal"],
         "never": ["host name", "user names", "paths", "serial numbers", "MAC addresses", "IP addresses", "other software"],

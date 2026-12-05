@@ -193,8 +193,14 @@
     rd.readAsArrayBuffer(f);
   };
   $("pp-publish").onclick = async () => {
-    try { const r = await api("a.profile_set", formProfile()); dirty = false; note(`Profile sent (${r.bytes} bytes, fee ${ARC(r.fee)}); every arcade shows it once it's in a block.`); setTimeout(draw, 4000); }
-    catch (e) { note(e.message, true); }
+    const b = $("pp-publish"); b.disabled = true;
+    try {
+      const r = await api("a.profile_set", formProfile()); dirty = false;
+      note(`Profile sent (${r.bytes} bytes, fee ${ARC(r.fee)}). The notice in the corner follows it until it's in a block.`);
+      followTx(r.chain || "arctest", r.txid, "Your profile");
+      setTimeout(draw, 4000);
+    } catch (e) { note(e.message, true); toast(`Your profile wasn't sent: ${e.message}`, { kind: "bad" }); }
+    finally { b.disabled = false; }
   };
   // One search for both: published profiles and @tags, each with its button (Martin: "a simple search and click").
   let followed = new Set(), inBook = new Set(), timer = null;

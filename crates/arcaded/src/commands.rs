@@ -194,7 +194,7 @@ cmds! {
     "faucet.arc_status" Read "" "The ARCADE top-up asks this arcade knows and how many it paid today; node_faucet: node-gift asks, gifts paid today, nodes known paid, and this arcade's own gift.";
     "faucet.newcomers" Read "" "New arcades waiting for their welcome (1 ARCADE, so they can claim a @handle at once), this arcade's welcome settings, whether it can send one now, and the welcomers' high scores (who welcomed each new arcade first, read from the chain).";
     "faucet.welcome" Wallet "node, amount?" "Welcome a new arcade now from this wallet (\"Welcome to the arcade\"): this arcade's welcome amount, or amount (1 to 100 ARCADE, in satoshis). Refused once any arcade has welcomed it; the first payment on the chain gets the high-score point.";
-    "faucet.welcome_set" Admin "auto?, amount?" "Welcome new arcades automatically (on unless turned off; after a 3-minute head start for people pressing the button) and the amount each gets (in satoshis: 1 to 100 ARCADE, 1 ARCADE unless set).";
+    "faucet.welcome_set" Admin "auto?, amount?, day_cap?" "Welcome new arcades automatically (on unless turned off; after a 3-minute head start for people pressing the button), the amount each gets (in satoshis: 1 to 100 ARCADE, 1 ARCADE unless set) and day_cap, how many it welcomes by itself in a day (1 to 100, 100 unless set).";
     // Messaging
     "msg.me" Read "" "Your messaging key, fingerprint and whether it is published.";
     "msg.stats" Public "" "How many message candidates, posts, acts and machine records the ARCADE chain holds (Pepecoin testnet's when ARCADE can't be used here).";
@@ -369,6 +369,8 @@ cmds! {
     "chains.unqueue" Admin "key" "Take a chain out of the install queue.";
     "chains.queue_first" Admin "key" "Move a queued chain to the front of the queue: it is next.";
     "chains.start_now" Admin "key" "Start a queued chain now: the chain being installed is paused and goes back into the queue right after it (a resume entry). Refused while Pepecoin testnet or the ARCADE chain is catching up.";
+    "chains.default" Read "" "The default coin: the chain the window opens on, ARCADE ID answers with and Activity files this arcade's own events under. ARCADE testnet unless the operator picked another." => "{key, name, picked, standard}";
+    "chains.default_set" Admin "key" "Make another chain the default coin (key; \"\" for ARCADE testnet again). Display and defaults only: fees, posts and messages still go where they always do." => "{key, name, picked, standard}";
     "chains.hide" Admin "key, hidden?" "Leave a chain out of the Coins & chains list (hidden: true, the default) or show it again (false). Display only, any chain alike: an installed chain keeps running; nothing is removed or paused.";
     "chains.plan" Admin "keys?, mode?, skip?, core_dirs?" "The startup chooser: keys = the chains to use; core_dirs = {key: folder} for chains whose Core already runs on this computer (read in place at their turn instead of an init install; checked now). Every other chain is hidden; the chosen ones not installed or queued yet are queued, smallest reported size for mode (full, shared or chain; default full) first, unknown sizes last, with no indexes. The ARCADE chain (arctest) is installed when it is among keys and syncs first; left out, it stays borrowed from arcades that keep it. Never removes a chain. skip: true only marks the chooser as answered.";
     "chains.pause" Admin "key" "Pause a chain (by hand: the queue never resumes it).";

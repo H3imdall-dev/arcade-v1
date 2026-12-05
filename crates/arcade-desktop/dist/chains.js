@@ -686,6 +686,14 @@
     $("cp-start").focus({ preventScroll: true });
   }
   function closePlan() { $("cp-modal").hidden = true; }
+  // The default coin: ARCADE testnet, or one of the ticked chains (chains.default_set when Start is pressed).
+  function planDefault() {
+    const sel = $("cp-def"); if (!sel) return;
+    const was = sel.value || DEFAULT.key;
+    const opts = chains.filter((c) => c.key === "arctest" || planTicked.has(c.key) || c.key === DEFAULT.key);
+    sel.replaceChildren(...opts.map((c) => h("option", { value: c.key }, c.key === "arctest" ? `${c.name} (standard)` : c.name)));
+    sel.value = opts.some((c) => c.key === was) ? was : "arctest";
+  }
   function planSize(c) {
     const b = c.sizes?.modes?.[planMode];
     return b == null ? "size not reported yet" : `about ${size(b)}`;
@@ -743,6 +751,7 @@
     if (planCore && !fresh.length) $("cp-core-dirs").textContent = "Tick a chain that isn't installed yet first.";
   }
   function planSum() {
+    planDefault();
     const fresh = chains.filter((c) => planTicked.has(c.key) && !c.installed && !c.queued);
     const known = fresh.map((c) => c.sizes?.modes?.[planMode]).filter((b) => b != null);
     const total = known.reduce((a, b) => a + b, 0);
@@ -756,6 +765,8 @@
       const core_dirs = {};
       if (planCore) for (const k of planTicked) if ((planDirs[k] || "").trim()) core_dirs[k] = planDirs[k].trim();
       const r = await api("chains.plan", { keys: [...planTicked], mode: planMode, core_dirs });
+      const def = $("cp-def") && $("cp-def").value;
+      if (def && def !== DEFAULT.key) { try { await api("chains.default_set", { key: def }); await loadDefault(true); } catch (e) { /* kept as it was; Options can set it */ } }
       closePlan();
       const q = (r.queued || []).map((k) => (chains.find((x) => x.key === k) || {}).name || k);
       bmsg(q.length ? `Queued, in this order: ${q.join(", ")}. They sync one at a time${r.arcade || chains.some((c) => c.arcade && c.installed) ? ", after the ARCADE chain" : ""}.` : "Your chains are chosen.", false);

@@ -751,6 +751,35 @@ pub fn hide(node: &Node, key: &str, hide: bool) -> Result<Value, String> {
     Ok(json!({"key": p.key, "hidden": hide, "hidden_chains": list}))
 }
 
+/// The default coin: the chain the window opens on, ARCADE ID answers with, and Activity files this arcade's own
+/// events under (wallet, tags, faucet, mesh). ARCADE testnet unless the operator picked another (2026-11-28).
+pub const DEFAULT_CHAIN: &str = "arctest";
+const DEFAULT_KEY: &[u8] = b"default_chain";
+
+pub fn default_chain(node: &Node) -> &'static str {
+    node.app.store.read(|r| r.get(arcade_app::META, DEFAULT_KEY)).ok().flatten()
+        .and_then(|v| String::from_utf8(v).ok())
+        .and_then(|k| by_key(&k).or_else(|| find(&k)))
+        .map(|p| p.key)
+        .unwrap_or(DEFAULT_CHAIN)
+}
+
+/// `chains.default`: the default coin, and whether the operator picked it.
+pub fn default_status(node: &Node) -> Value {
+    let key = default_chain(node);
+    let name = by_key(key).or_else(|| find(key)).map(|p| p.name).unwrap_or(key);
+    json!({"key": key, "name": name, "picked": key != DEFAULT_CHAIN, "standard": DEFAULT_CHAIN})
+}
+
+/// `chains.default_set {key}`: make another chain the default coin ("" or the standard key: back to ARCADE testnet).
+pub fn default_set(node: &Node, key: &str) -> Result<Value, String> {
+    let key = key.trim();
+    let k = if key.is_empty() { DEFAULT_CHAIN } else { by_key(key).or_else(|| find(key)).ok_or_else(|| format!("unknown chain {key}"))?.key };
+    node.app.store.write(|w| if k == DEFAULT_CHAIN { w.del(arcade_app::META, DEFAULT_KEY).map(|_| ()) } else { w.put(arcade_app::META, DEFAULT_KEY, k.as_bytes()) }).map_err(|e| e.to_string())?;
+    let _ = node.app.event("chains", &format!("default coin: {}", by_key(k).map(|p| p.name).unwrap_or(k)));
+    Ok(default_status(node))
+}
+
 /// chains.plan: the startup chooser's answer. The chosen chains are shown and queued (smallest
 /// reported size for `mode` first, unknown sizes last; no indexes), every other chain is hidden,
 /// and the ARCADE chain, when it is among them, is installed if it isn't yet (it syncs first);
@@ -2853,6 +2882,21 @@ mod plan_queue_tests {
         assert_eq!(hide(node, &other.to_uppercase(), false).unwrap()["key"], other, "any capitalisation");
         assert!(!hidden(node).iter().any(|k| k == other));
         assert!(hide(node, "nosuchcoin", true).is_err());
+    }
+
+    #[test]
+    fn the_default_coin_is_arcade_unless_picked() {
+        let (_g, t) = crate::http::tests::node();
+        let node = &t.node;
+        assert_eq!(default_chain(node), "arctest");
+        assert_eq!(default_status(node)["picked"], false);
+        let r = default_set(node, "doge").unwrap();
+        assert_eq!((r["key"].clone(), r["picked"].clone()), (json!("doge"), json!(true)));
+        assert_eq!(default_chain(node), "doge");
+        assert!(default_set(node, "nosuchcoin").is_err());
+        assert_eq!(default_chain(node), "doge", "a refused pick changes nothing");
+        assert_eq!(default_set(node, "").unwrap()["key"], "arctest", "empty: back to ARCADE testnet");
+        assert_eq!(default_chain(node), "arctest");
     }
 }
 
