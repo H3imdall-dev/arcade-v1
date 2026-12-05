@@ -13,9 +13,12 @@ pub enum Perm {
     Message,
     /// Public posts and feed acts (not tips).
     Post,
-    /// Tips (feed acts that pay), under the key's daily limit.
+    /// Payments a key may make, under its daily limit: feed tips, A:// tips (a.tip), service
+    /// payments (svc.pay), welcomes (faucet.welcome), sent D:// writes.
     Tip,
-    /// Wallet actions: tag claims, faucet, wallet links, key announcement.
+    /// Wallet actions that pay no one the caller names: tag claims, faucet asks, wallet links,
+    /// key announcement, and building (not sending) MWEB moves. A command that sends coins to an
+    /// address the caller names is Tip (with the daily limit) or Local, never Wallet.
     Wallet,
     /// Running the arcade: chains, indexes, mining.
     Admin,
@@ -101,7 +104,7 @@ cmds! {
     "svc.offers" Read "service?" "Services offered over the mesh: each arcade's offer, its @tag, public name, pay_to, link state and out_of_reach (couldn't be linked lately).";
     "svc.services" Read "" "The service helpers attached to this arcade, with their offers and open requests.";
     "svc.ask" Local "to, service, body, timeout?, stream?" "Ask a service at an arcade (node id, or \"self\" for this one) over the mesh; answers collected (bytes as base64), or streamed line by line on the socket.";
-    "svc.pay" Wallet "to, amount, memo, client_ref?" "Pay ARCADE to an address with a memo of up to 80 bytes (a service's credit).";
+    "svc.pay" Tip "to, amount, memo, client_ref?" "Pay ARCADE to an address with a memo of up to 80 bytes (a service's credit).";
     "svc.paid" Read "txid, memo?" "Whether a payment is in a block, what it paid this arcade's address, and whether the memo is in it.";
     "events" Read "n?, kind?" "Recent activity (newest first), optionally of one kind. events.since follows the log with a cursor.";
     "mempool" Public "" "Pepecoin testnet transactions waiting for a block.";
@@ -190,7 +193,7 @@ cmds! {
     "ledger.lent" Read "" "Chains whose posts, acts, messages and profiles are also read from other arcades (their copy here borrowed or still catching up): rows held per table and how fresh.";
     "faucet.arc_status" Read "" "The ARCADE top-up asks this arcade knows and how many it paid today; node_faucet: node-gift asks, gifts paid today, nodes known paid, and this arcade's own gift.";
     "faucet.newcomers" Read "" "New arcades waiting for their welcome (1 ARCADE, so they can claim a @handle at once), this arcade's welcome settings, whether it can send one now, and the welcomers' high scores (who welcomed each new arcade first, read from the chain).";
-    "faucet.welcome" Wallet "node, amount?" "Welcome a new arcade now from this wallet (\"Welcome to the arcade\"): this arcade's welcome amount, or amount (1 to 100 ARCADE, in satoshis). Refused once any arcade has welcomed it; the first payment on the chain gets the high-score point.";
+    "faucet.welcome" Tip "node, amount?" "Welcome a new arcade now from this wallet (\"Welcome to the arcade\"): this arcade's welcome amount, or amount (1 to 100 ARCADE, in satoshis). Refused once any arcade has welcomed it; the first payment on the chain gets the high-score point.";
     "faucet.welcome_set" Admin "auto?, amount?" "Welcome new arcades automatically (on unless turned off; after a 3-minute head start for people pressing the button) and the amount each gets (in satoshis: 1 to 100 ARCADE, 1 ARCADE unless set).";
     // Messaging
     "msg.me" Read "" "Your messaging key, fingerprint and whether it is published.";
@@ -247,7 +250,7 @@ cmds! {
     "arc.cache" Admin "mb?, clear?" "The viewer cache of ARCADE blobs: its size limit (MB), what it holds, or clear it.";
     "ledger.announce" Wallet "client_ref?" "Publish this wallet's profile (messaging key under its @tag) on the ARCADE chain.";
     "ledger.profile" Read "address | tag" "A profile and @tag as the ARCADE chain's ledger holds them.";
-    "ledger.send" Wallet "hex, client_ref?" "Send one arcade record (the whole payload after the marker) on the ARCADE chain. client_ref as for ledger.item_open.";
+    "ledger.send" Local "hex, client_ref?" "Send one arcade record (the whole payload after the marker) on the ARCADE chain. client_ref as for ledger.item_open.";
     "arc.keep" Admin "mb?" "Keep a share of the ARCADE chain's blobs by choice (rules version 5): whole segments, sealed and paid; segments short of copies first. mb: the share in MB (0 or \"off\": none).";
     "arc.fog" Read "" "Fog storage here: what it holds (own, kept, viewed), the segments it keeps, those short of copies on the network, warnings.";
     "arc.blob" Read "id" "A blob of the ARCADE chain (hex), fetched from linked arcades when it isn't here.";
@@ -275,7 +278,7 @@ cmds! {
     "a.replies" Public "chain, txid, offset?, limit?" "Replies to a target (any chain's transaction), oldest first, with their authors.";
     "a.react" Wallet "chain, txid, kind, client_ref?" "Like, unlike, dislike or undislike any chain's transaction, on the ARCADE chain (A:// op 8).";
     "a.reply" Wallet "chain, txid, text, client_ref?" "Reply to any chain's transaction (1 to 500 bytes), on the ARCADE chain (A:// op 9).";
-    "a.tip" Wallet "chain, txid, amount, to?, memo?, client_ref?" "Tip on any chain's transaction: pay amount (sats of ARCADE) to `to` (an ARCADE address; default the transaction's author where one is found) with the tip record (A:// op 10, memo up to 100 bytes) in the same transaction.";
+    "a.tip" Tip "chain, txid, amount, to?, memo?, client_ref?" "Tip on any chain's transaction: pay amount (sats of ARCADE) to `to` (an ARCADE address; default the transaction's author where one is found) with the tip record (A:// op 10, memo up to 100 bytes) in the same transaction.";
     "a.record" Wallet "app, kind, data_hex, client_ref?" "Keep an app's own record on the ARCADE chain (A:// op 11, docs/APROTO.md): app and kind (1 to 16 bytes each of a-z, 0-9, _ and -) and data_hex (0 to 1,000 bytes, opaque: the app gives them meaning).";
     "a.records" Public "app, kind, since?, author?, limit?, next?" "An app's records of one kind from the ARCADE chain's ledger (A:// op 11), oldest first, from height since on, only author's (@tag or ARCADE address) when given; a page of limit (100, at most 500), next the cursor for the page after: {chain, app, kind, records: [{height, pos, txid, author: {address, tag}, data_hex}], next, indexed}.";
     "ledger.balances" Read "address" "An address's arcade token balances on the ARCADE chain (free, reserved, offered, accepted).";
@@ -469,7 +472,7 @@ cmds! {
     "apps.uninstall" Admin "id" "Uninstall an app.";
     "apps.star" Admin "chain, txid, on?" "Star or unstar an app (starred show first).";
     "apps.rows" Public "q?, offset?, limit?" "The apps for app pages (GET /r/apps, arcade.apps.list): every app the App Store lists, by name, public card data only, from the kept copy of the apps (made at most every 15 s). Each row {id, chain, chain_name, txid (its newest card), name, version, category, about, by (the publisher's @tag or null), creator, owner, icon (the cover's address on this arcade, /app/<chain>/<txid>, or null), trust, installed}. Cards carry no screenshots. q matches name, about, category and @tag; at most 500 rows a call." => "{apps, total, more}";
-    "apps.open" Read "id, from? | page?" "What an app window needs to open another app (arcade.apps.open) in its own window, after the person says yes on the window's card: apps.launch's answer for the app with that id (one apps.rows lists). from: the asking app's id (or page: its page's txid); an app can't open itself." => "apps.launch's answer";
+    "apps.open" Local "id, from? | page?" "What an app window needs to open another app (arcade.apps.open) in its own window, after the person says yes on the window's card: apps.launch's answer for the app with that id (one apps.rows lists). from: the asking app's id (or page: its page's txid); an app can't open itself." => "apps.launch's answer";
     "apps.card" Public "chain, txid" "One app: card, versions, comments, permission switches.";
     "apps.perms" Admin "id, set?" "An app's permission switches (wallet, contacts, groups, media, pictures, notify), its spending allowances: set {allowances: {<service>: ARCADE a day, or 0 to take it away}}, and its folder {granted, name} (never the path): set {folder: false} takes it away.";
     "apps.allowance" Read "id | page, service" "An app's spending allowance for a service: {per_day, spent_today, left, payments} in ARCADE, today (UTC).";
@@ -537,7 +540,7 @@ cmds! {
     "apps.owner" Read "page" "arcade.owner.identity: whether this wallet created the page and still holds it.";
     "apps.owner_send" Local "page, request" "arcade.owner.send: a page this wallet created and holds sends at once (testnet).";
     "apps.node" Local "op, page, to?, body?, after?, limit?" "arcade.node for a page: identity, send (sealed node-to-node), sent, replies.";
-    "apps.launch" Read "chain, txid" "What an app window opens: the sandboxed page URL and the card; withdrawn {reason, replaced_by} when its publisher withdrew it (it still opens).";
+    "apps.launch" Local "chain, txid" "What an app window opens: the sandboxed page URL and the card; withdrawn {reason, replaced_by} when its publisher withdrew it (it still opens).";
     "apps.publish" Wallet "file | content_b64, type, name, card?, chain?, as?, send?, client_ref?" "Inscribe an app page, its icon or any file (at most 4 MB) signed with this arcade's own wallet key, exactly as arcade-publish writes it (arcade INSC, the card as its JSON): chain defaults to ARCADE when installed or borrowed here, else Pepecoin testnet; file is a path on this computer (not over the web API); as signs with the key holding that @tag. Without send: the plan (chunks, transactions, fee, locked, balance, enough). With send: {id (first txid, served at /app/<chain>/<id>), txids, chunks, fee}; on a coin chain the pieces wait for the split's first block (state waiting; sent in the background, or ask again). Asked again (same client_ref, or the same file, type, card and chain) it finishes what is unfinished and never pays twice." => "{chain, address, tag, name, content_type, bytes, chunks, transactions, state, id, txids, fee, resumed}";
     "apps.withdraw" Wallet "chain?, txid | family, reason?, replaced_by?, versions?, as?, send?, client_ref?" "Withdraw one of this wallet's apps from the App Store: a new version whose card says withdrawn (the whole app, or only the versions listed), published as apps.publish publishes. Only its publisher can: the app's creator must be the key signing here. replaced_by: chain:txid or a name. Without send: the plan and cost." => "apps.publish's answer + {withdrawal_card, app}";
     "apps.transfer" Wallet "chain?, txid | family, to, as?, send?, client_ref?" "Hand one of this wallet's apps to another owner (to: an address, or an @tag on the ARCADE chain): a new version whose card says transfer_to. From the block it is in, the new owner's cards of the same name are the app's next versions and nobody else's; the old owner can't publish it any more. The app keeps its id, so installs, permissions and allowances stay. Without send: the plan and its cost. A key-file publisher transfers the same way: arcade-publish --json '{\"app\": {\"name\": \"<name>\", \"family\": \"<family>\", \"transfer_to\": \"<address>\"}}' transfer.html.";
