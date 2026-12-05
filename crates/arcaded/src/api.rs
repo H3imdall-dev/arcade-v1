@@ -1190,7 +1190,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                 let mut v = json!({"peer": addr, "height": t.height, "at": t.at});
                 if let Some(d) = &t.d {
                     if t.at as u32 >= floor && t.at as u32 <= ours_h.saturating_sub(6) {
-                        let ours = engine::range_digest(&node.chain, c, floor, t.at as u32).unwrap_or_default();
+                        let ours = crate::meshview::ledger_digest(node, c, floor, t.at as u32).unwrap_or_default();
                         v["d_match"] = json!(ours == *d);
                         v["d_ours"] = json!(ours);
                         v["d_theirs"] = json!(d);
