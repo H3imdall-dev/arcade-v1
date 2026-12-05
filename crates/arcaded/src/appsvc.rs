@@ -452,6 +452,43 @@ impl Cache {
     }
 
     /// The flags of `snap`, made with `make` when the kept ones are of another copy or older than a verdict.
+    /// An old copy to answer with now: kept, of this epoch (nothing written here since), but older than FRESH, or
+    /// than FRESH_IF_UNCHANGED, or made before a tip moved. Also says whether this caller starts the new one (none is
+    /// being made yet), with the epoch it is made for. None when the kept copy is fresh, of an older epoch, or missing:
+    /// then [`Cache::snapshot`] decides.
+    fn stale(&self, fp: &Fingerprint) -> Option<(Arc<Snap>, u64, bool)> {
+        let mut s = self.lock();
+        let sn = s.snap.clone()?;
+        if sn.epoch != s.epoch {
+            return None;
+        }
+        let age = sn.at.elapsed();
+        if age < FRESH || (age < FRESH_IF_UNCHANGED && sn.fp == *fp) {
+            return None;
+        }
+        let start = s.building.is_none();
+        if start {
+            s.building = Some(std::time::Instant::now());
+        }
+        Some((sn, s.epoch, start))
+    }
+
+    /// Keeps a copy made behind an older one ([`Cache::stale`]) and ends its making.
+    fn put(&self, apps: Vec<App>, fp: Fingerprint, epoch: u64) {
+        let snap = Arc::new(Snap { apps, id: SNAP_IDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst), at: std::time::Instant::now(), fp, epoch });
+        let mut s = self.lock();
+        s.snap = Some(snap);
+        s.building = None;
+        self.cv.notify_all();
+    }
+
+    /// Ends a making that couldn't start.
+    fn give_up(&self) {
+        let mut s = self.lock();
+        s.building = None;
+        self.cv.notify_all();
+    }
+
     fn flags(&self, snap: &Snap, make: impl FnOnce() -> BTreeMap<String, String>) -> Arc<BTreeMap<String, String>> {
         let mut f = self.flags.lock().unwrap_or_else(|e| e.into_inner());
         let fe = self.flags_epoch.load(std::sync::atomic::Ordering::SeqCst);
@@ -488,7 +525,37 @@ pub fn invalidate_flags(node: &Node) {
 /// Every app on every ledger chain (this arcade's, and the chains it borrows), grouped and resolved: the kept copy
 /// ([`Cache`]), made again at most every [`FRESH`].
 fn gather(node: &Node) -> Arc<Snap> {
-    node.apps_cache.snapshot(fingerprint(node), || gather_now(node))
+    let fp = fingerprint(node);
+    // 2026-12-05: on a busy arcade a copy takes 20-70 s to make, and the caller that found the kept one old made the new
+    // one and waited for it: often the window's installed list, so the window took that long to open. Now an old copy
+    // (older than FRESH or a tip moved, but nothing written here since) answers at once and the new one is made behind
+    // it on its own thread. Only a write here (invalidate) or no copy at all still makes the caller wait.
+    if let Some(n) = node.me.get().and_then(|w| w.upgrade()) {
+        if let Some((old, epoch, start)) = node.apps_cache.stale(&fp) {
+            if start {
+                let spawned = std::thread::Builder::new().name("apps copy".into()).spawn(move || {
+                    let mut guard = Building(&n.apps_cache, false);
+                    let fp = fingerprint(&n);
+                    let apps = gather_now(&n);
+                    n.apps_cache.put(apps, fp, epoch);
+                    guard.1 = true;
+                });
+                if spawned.is_err() {
+                    node.apps_cache.give_up();
+                }
+            }
+            return old;
+        }
+    }
+    node.apps_cache.snapshot(fp, || gather_now(node))
+}
+
+/// Makes the first copy of the apps on its own thread, so the first window opened after a start doesn't wait for it.
+pub fn warm(node: &Arc<Node>) {
+    let n = node.clone();
+    let _ = std::thread::Builder::new().name("apps warm".into()).spawn(move || {
+        let _ = gather(&n);
+    });
 }
 
 /// The copycat flags of a copy of the apps ([`flags`]), kept beside it.
@@ -2153,6 +2220,26 @@ mod chain_choice_tests {
         let (chains, _) = pick_chain(&mut out, "btc", here());
         assert!(out.is_empty());
         assert_eq!(chains.last().map(|c| (c.0.as_str(), c.2)), Some(("btc", 0)));
+    }
+
+    #[test]
+    fn an_old_copy_answers_at_once_while_one_caller_starts_the_new_one() {
+        let c = Cache::default();
+        let fp = Fingerprint::default();
+        assert!(c.stale(&fp).is_none(), "no copy: the caller makes one and waits");
+        let old = std::time::Instant::now().checked_sub(FRESH_IF_UNCHANGED + std::time::Duration::from_secs(1)).unwrap();
+        c.lock().snap = Some(Arc::new(Snap { apps: Vec::new(), id: 7, at: old, fp: fp.clone(), epoch: 0 }));
+        let (sn, epoch, start) = c.stale(&fp).unwrap();
+        assert_eq!((sn.id, epoch, start), (7, 0, true), "the first caller starts the new copy");
+        let (sn, _, start) = c.stale(&fp).unwrap();
+        assert_eq!((sn.id, start), (7, false), "later callers take the old copy and start nothing");
+        c.put(Vec::new(), fp.clone(), epoch);
+        assert!(c.stale(&fp).is_none(), "the new copy is fresh");
+        assert!(c.lock().building.is_none());
+        // A write here (invalidate) makes the kept copy one the caller must not answer with.
+        c.lock().snap = Some(Arc::new(Snap { apps: Vec::new(), id: 8, at: old, fp: fp.clone(), epoch: 0 }));
+        c.invalidate();
+        assert!(c.stale(&fp).is_none());
     }
 
     /// Puts `apps` in the node's kept copy, as if just read from its chains.

@@ -65,6 +65,27 @@ pub fn heard_ids(node: &Node) -> BTreeSet<String> {
     ids
 }
 
+/// Our ledger fingerprint of blocks `floor..=at` on chain `c` (engine::range_digest), kept while the block at `at` is still
+/// the same one. 2026-12-05: worked out afresh it read the whole ledger, 2-10 s on node 2, at every mesh overview (the
+/// Home page's "Asking the mesh...") and every ledger call, for each checkpoint another arcade reported.
+pub fn ledger_digest(node: &Node, c: u16, floor: u32, at: u32) -> Option<String> {
+    static KEPT: OnceLock<Mutex<BTreeMap<(u16, u32, u32), ([u8; 32], String)>>> = OnceLock::new();
+    let kept = KEPT.get_or_init(Default::default);
+    let block = node.chain.hash_at(c, at).ok().flatten()?.0;
+    if let Some((b, d)) = kept.lock().unwrap().get(&(c, floor, at)) {
+        if *b == block {
+            return Some(d.clone());
+        }
+    }
+    let d = arcade_ledger::engine::range_digest(&node.chain, c, floor, at).ok()?;
+    let mut k = kept.lock().unwrap();
+    if k.len() >= 256 {
+        k.clear();
+    }
+    k.insert((c, floor, at), (block, d.clone()));
+    Some(d)
+}
+
 pub fn overview(node: &Node) -> Value {
     let now = arcade_app::now();
     // Links are kept by address; here they're looked up by node.
@@ -104,7 +125,7 @@ pub fn overview(node: &Node) -> Value {
                 if at < floor as u64 || at + 6 > h as u64 {
                     return None;
                 }
-                arcade_ledger::engine::range_digest(&node.chain, p.chain_no, floor, at as u32).ok()
+                ledger_digest(node, p.chain_no, floor, at as u32)
             })
             .clone()
     };

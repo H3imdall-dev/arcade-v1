@@ -996,6 +996,8 @@ fn main() {
     // The ARCADE rules warning, repeated in the log every 10 minutes while an update is needed (ARCADE #25).
     arcsvc::warn_rules_while_needed();
     api::set_ready();
+    // The apps' first copy, made now rather than by the first window to ask (it can take a minute).
+    appsvc::warm(&node);
     // Everything runs on its own threads now (the API's included); a stop ends the process (stop_cleanly_on_signal).
     loop {
         std::thread::park();
