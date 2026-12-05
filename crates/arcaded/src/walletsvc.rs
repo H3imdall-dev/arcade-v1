@@ -840,23 +840,24 @@ pub(crate) fn arc_send(node: &Node, p: &'static arcade_chain::params::ChainParam
     };
     let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
     let script = arcade_wallet::keys::p2pkh_script_for(&pk);
-    let coins = if crate::arcsvc::borrowed(p) {
-        crate::ordsafe::keep_free(node, p, crate::borrow::own_coins(node, p, &script))
+    // The lots a send tries in turn (arcledger::coin_lots: confirmed coins, then clear change, the change behind a blob
+    // last); `coins` is all of them, for reading what the chosen inputs were worth.
+    let lots = if crate::arcsvc::borrowed(p) {
+        vec![crate::ordsafe::keep_free(node, p, crate::borrow::own_coins(node, p, &script))]
     } else {
-        let mut c = crate::claims::arc_coins(node, p, &script);
-        c.extend(crate::arcsvc::waiting_outputs(&script).into_iter().map(|(op, value)| arcade_wallet::tx::Utxo { outpoint: op, value, script: script.clone() }));
-        c
+        crate::arcledger::coin_lots(node, p, &script)
     };
+    let coins = lots.last().cloned().unwrap_or_default();
     let (fee_kb, dust, now) = (2 * arcade_arc::params::MIN_FEE_PER_KB, arcade_arc::params::DUST, arcade_app::now() as u32);
     let reference = vec![arcade_wallet::tx::TxOutSpec { value: dust, script: to_script.clone() }];
     let tx = match kind {
-        "coins" => arcade_wallet::tx::build_send(p, &to_script, units, &sk, &coins, fee_kb, dust, now).map_err(|e| format!("could not build the send: {e}"))?,
+        "coins" => crate::arcledger::build_with(&lots, |coins| arcade_wallet::tx::build_send(p, &to_script, units, &sk, coins, fee_kb, dust, now)).map_err(|e| format!("could not build the send: {e}"))?,
         "token" => {
             // Omni simple send: version 0, type 0, property, amount; the recipient is the reference output.
             let mut payload = vec![0, 0, 0, 0];
             payload.extend_from_slice(&pid.to_be_bytes());
             payload.extend_from_slice(&units.to_be_bytes());
-            arcade_wallet::tx::build_arcade_with(p, &payload, reference, &sk, &coins, fee_kb, dust, now, arcade_wallet::tx::ARCADE_CLASS_C_MAX)
+            crate::arcledger::build_with(&lots, |coins| arcade_wallet::tx::build_arcade_with(p, &payload, reference.clone(), &sk, coins, fee_kb, dust, now, arcade_wallet::tx::ARCADE_CLASS_C_MAX))
                 .map_err(|e| format!("could not build the token send: {e}"))?
         }
         _ => {
@@ -865,7 +866,7 @@ pub(crate) fn arc_send(node: &Node, p: &'static arcade_chain::params::ChainParam
             let mut d = b"INSC".to_vec();
             d.extend_from_slice(&[1, 2]);
             d.extend_from_slice(&hex::decode(i["txid"].as_str().unwrap_or("")).map_err(|e| e.to_string())?);
-            arcade_wallet::tx::build_arcade_with(p, &arcade_wallet::tx::any_data(&d), reference, &sk, &coins, fee_kb, dust, now, arcade_wallet::tx::ARCADE_CLASS_C_MAX)
+            crate::arcledger::build_with(&lots, |coins| arcade_wallet::tx::build_arcade_with(p, &arcade_wallet::tx::any_data(&d), reference.clone(), &sk, coins, fee_kb, dust, now, arcade_wallet::tx::ARCADE_CLASS_C_MAX))
                 .map_err(|e| format!("could not build the inscription send: {e}"))?
         }
     };
@@ -1022,29 +1023,29 @@ fn arc_card(node: &Node, p: &'static arcade_chain::params::ChainParams, r: &Valu
     };
     let pk = pk_of(&rec)?;
     let script = arcade_wallet::keys::p2pkh_script_for(&pk);
-    let coins = if crate::arcsvc::borrowed(p) {
-        crate::ordsafe::keep_free(node, p, crate::borrow::own_coins(node, p, &script))
+    // The lots a send tries in turn (arcledger::coin_lots: confirmed coins, then clear change, the change behind a blob
+    // last); `coins` is all of them, for reading what the chosen inputs were worth.
+    let lots = if crate::arcsvc::borrowed(p) {
+        vec![crate::ordsafe::keep_free(node, p, crate::borrow::own_coins(node, p, &script))]
     } else {
-        let mut c = crate::claims::arc_coins(node, p, &script);
-        c.extend(crate::arcsvc::waiting_outputs(&script).into_iter().map(|(op, value)| arcade_wallet::tx::Utxo { outpoint: op, value, script: script.clone() }));
-        c
+        crate::arcledger::coin_lots(node, p, &script)
     };
     let (fee_kb, dust, now) = (2 * arcade_arc::params::MIN_FEE_PER_KB, arcade_arc::params::DUST, arcade_app::now() as u32);
     let reference = vec![arcade_wallet::tx::TxOutSpec { value: dust, script: to_script.clone() }];
     let (chosen, spec) = match kind {
-        "coins" => arcade_wallet::tx::plan_send(p, &to_script, units, &pk, &coins, fee_kb, dust).map_err(|e| format!("could not build the send: {e}"))?,
+        "coins" => crate::arcledger::build_with(&lots, |coins| arcade_wallet::tx::plan_send(p, &to_script, units, &pk, coins, fee_kb, dust)).map_err(|e| format!("could not build the send: {e}"))?,
         "token" => {
             let mut payload = vec![0, 0, 0, 0];
             payload.extend_from_slice(&pid.to_be_bytes());
             payload.extend_from_slice(&units.to_be_bytes());
-            arcade_wallet::tx::plan_arcade(p, &payload, reference, &pk, &coins, fee_kb, dust, arcade_wallet::tx::ARCADE_CLASS_C_MAX).map_err(|e| format!("could not build the token send: {e}"))?
+            crate::arcledger::build_with(&lots, |coins| arcade_wallet::tx::plan_arcade(p, &payload, reference.clone(), &pk, coins, fee_kb, dust, arcade_wallet::tx::ARCADE_CLASS_C_MAX)).map_err(|e| format!("could not build the token send: {e}"))?
         }
         _ => {
             let i = crate::lentledger::inscription(node, p, &insc).ok_or("no such inscription")?;
             let mut d = b"INSC".to_vec();
             d.extend_from_slice(&[1, 2]);
             d.extend_from_slice(&hex::decode(i["txid"].as_str().unwrap_or("")).map_err(|e| e.to_string())?);
-            arcade_wallet::tx::plan_arcade(p, &arcade_wallet::tx::any_data(&d), reference, &pk, &coins, fee_kb, dust, arcade_wallet::tx::ARCADE_CLASS_C_MAX).map_err(|e| format!("could not build the inscription send: {e}"))?
+            crate::arcledger::build_with(&lots, |coins| arcade_wallet::tx::plan_arcade(p, &arcade_wallet::tx::any_data(&d), reference.clone(), &pk, coins, fee_kb, dust, arcade_wallet::tx::ARCADE_CLASS_C_MAX)).map_err(|e| format!("could not build the inscription send: {e}"))?
         }
     };
     finish_card(node, p, r, to, &rec.address, rec.index, now, &chosen, &spec, false, path)

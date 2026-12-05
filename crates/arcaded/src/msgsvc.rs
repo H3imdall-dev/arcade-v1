@@ -822,10 +822,12 @@ fn send_payloads_arc(node: &Node, p: &'static arcade_chain::params::ChainParams,
         coins
     };
     let fee_per_kb = 2 * arcade_arc::params::MIN_FEE_PER_KB;
-    let build = |pl: &[u8], extra: Vec<arcade_wallet::tx::TxOutSpec>, coins: &[arcade_wallet::tx::Utxo]| {
+    let build_raw = |pl: &[u8], extra: Vec<arcade_wallet::tx::TxOutSpec>, coins: &[arcade_wallet::tx::Utxo]| {
         arcade_wallet::tx::build_arcade_with(p, &arcade_wallet::tx::any_data(pl), extra, &sk, coins, fee_per_kb, arcade_arc::params::DUST,
             arcade_app::now() as u32, arcade_wallet::tx::ARCADE_CLASS_C_MAX)
-            .map_err(|e| format!("could not build the message transaction: {e}"))
+    };
+    let build = |pl: &[u8], extra: Vec<arcade_wallet::tx::TxOutSpec>, coins: &[arcade_wallet::tx::Utxo]| {
+        build_raw(pl, extra, coins).map_err(|e| format!("could not build the message transaction: {e}"))
     };
     // The whole batch paid for before any of it goes (a group invite half sent is worse than none).
     if payloads.len() > 1 {
@@ -844,8 +846,11 @@ fn send_payloads_arc(node: &Node, p: &'static arcade_chain::params::ChainParams,
     }
     let (mut txids, mut fees) = (Vec::new(), 0u64);
     for pl in payloads {
-        let coins = coins_now();
-        let tx = build(pl, std::mem::take(&mut extra), &coins)?;
+        // Confirmed coins, then waiting change nothing holds back, the change behind a blob last (arcledger::coin_lots):
+        // a message doesn't wait for a block's blob space unless nothing else pays for it.
+        let lots = crate::arcledger::coin_lots(node, p, &script);
+        let ex = std::mem::take(&mut extra);
+        let tx = crate::arcledger::build_with(&lots, |coins| build_raw(pl, ex.clone(), coins)).map_err(|e| format!("could not build the message transaction: {e}"))?;
         // Stop before a row the pool will refuse. What already went out stays out.
         guard_row(node, p, &tx, txids.len(), payloads.len())?;
         match crate::ownwait::send_arc(node, &tx) {
