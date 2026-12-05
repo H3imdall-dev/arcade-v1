@@ -72,10 +72,11 @@ prebuilt() {
 
 # --- the slow way: build from source --------------------------------------------------------------------------------
 have_libclang() {
-  ls /usr/lib/llvm-*/lib/libclang*.so* /usr/lib*/libclang*.so* /usr/lib/*-linux-gnu/libclang*.so* >/dev/null 2>&1
+  { ls /usr/lib/llvm-*/lib/libclang*.so* || ls /usr/lib*/libclang*.so* || ls /usr/lib/*-linux-gnu/libclang*.so*; } >/dev/null 2>&1
 }
 have_gmp() {
-  ls /usr/include/gmp.h /usr/include/*/gmp.h /usr/local/include/gmp.h >/dev/null 2>&1
+  # One path at a time (#72): `ls a b c` fails if any is missing.
+  { ls /usr/include/gmp.h || ls /usr/include/*/gmp.h || ls /usr/local/include/gmp.h; } >/dev/null 2>&1
 }
 needs_tools() {
   ! command -v cc >/dev/null || ! command -v pkg-config >/dev/null || ! have_libclang || ! command -v cmake >/dev/null \

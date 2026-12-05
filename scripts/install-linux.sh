@@ -135,7 +135,8 @@ else
   command -v cmake >/dev/null || MISSING+=("cmake (apt: cmake)")
   # libclang can be found by bindgen in places the search above doesn't look: a warning only.
   [ -n "${LIBCLANG_PATH:-}" ] || echo "Note: libclang wasn't found in the usual folders (apt: clang libclang-dev); the build may stop at mdbx-sys." >&2
-  ls /usr/include/gmp.h /usr/include/*/gmp.h /usr/local/include/gmp.h >/dev/null 2>&1 || MISSING+=("the GMP headers (apt: libgmp-dev)")
+  # One path at a time: `ls a b c` fails if any is missing, and Debian/Ubuntu have only /usr/include/<triplet>/gmp.h (#72).
+  { ls /usr/include/gmp.h || ls /usr/include/*/gmp.h || ls /usr/local/include/gmp.h; } >/dev/null 2>&1 || MISSING+=("the GMP headers (apt: libgmp-dev)")
   if [ ${#MISSING[@]} -gt 0 ]; then
     for m in "${MISSING[@]}"; do echo "Missing for the build: $m" >&2; done
     echo "Install them, then run this script again." >&2
