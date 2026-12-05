@@ -14,21 +14,24 @@
 //!   every change (at most once a minute) and every [`EVERY`]. Newest `at` wins; a list is dropped [`KEEP`] after its
 //!   `at`; one with a bad signature, an `at` ahead, more than [`DAY_MAX`] marks from one day, or anything out of form is
 //!   never kept. Heard lists are saved here, so a restart keeps them.
-//! - **What a mark from elsewhere does** (the trust colours: one source still counts, with care): content another
-//!   arcade marked is covered as "marked" until this arcade's screener judges it, and it goes to the front of the
-//!   check queue. A screener's "illegal" or "sensitive" then stands as always. A screener's "ok" shows it, unless two
-//!   or more **sealing arcades** marked it: arcades holding replicas on the ARCADE chain's registry, which costs real
-//!   storage, so a pile of fresh arcades can't keep someone's content covered. A mark can only ever ask for a cover:
-//!   never a refusal, never a removal. With screening off, only this arcade's own marks count.
-//! - **The operator decides:** `screening.marks_ignore {arcade, on}` stops counting one arcade's marks; `verdict: "ok"`
-//!   shows one item anyway. `screening.marks` lists both, this arcade's marks, and what was heard.
+//! - **What a mark from elsewhere does:** only marks from **sealing arcades** count (arcades holding replicas on the
+//!   ARCADE chain's registry, which costs real storage; node ids cost nothing). Content a sealing arcade marked goes
+//!   to the front of the check queue and is covered as "marked" while it waits for this arcade's screener. When this
+//!   arcade can't screen it (screening not working, over its day's budget, too big to send, the queue full), others'
+//!   marks alone don't hide it: it is treated as any content not checked. A screener's "illegal" or "sensitive" then
+//!   stands as always; its "ok" shows it, unless two or more sealing arcades marked it. A mark can only ever ask for a
+//!   cover: never a refusal, never a removal. With screening off, only this arcade's own marks count.
+//! - **The operator decides:** `screening.set {others_marks: false}` stops counting other arcades' marks at all;
+//!   `screening.marks_ignore {arcade, on}` stops counting one arcade's; `verdict: "ok"` shows one item anyway (over
+//!   other arcades' marks and a "sensitive" verdict, never over an "illegal" one). `screening.marks` lists them, this
+//!   arcade's marks, and what was heard.
 //! - **Never on a chain**, and nothing that pays reads it.
 
 use crate::node::Node;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A record's most bytes (compact JSON, signature included): MARKS_MAX marks of about 80 bytes each.
@@ -406,11 +409,13 @@ pub fn own_word(sha: &str) -> Option<bool> {
     }
 }
 
-/// What other arcades said of one item: how many marked it (ignored ones left out), and whether STRONG or more of
-/// them are sealing arcades.
+/// What other arcades said of one item (ignored ones left out): how many marked it, how many of those are sealing
+/// arcades (only their marks cover anything here: node ids cost nothing, replicas on the registry do), and whether
+/// STRONG or more of them are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Others {
     pub n: usize,
+    pub sealing: usize,
     pub strong: bool,
 }
 
@@ -419,27 +424,36 @@ pub fn others(sha: &str) -> Others {
     if by.is_empty() {
         return Others::default();
     }
-    let ignore = own().ignore.clone();
-    let by: Vec<String> = by.into_iter().filter(|n| !ignore.contains(n)).collect();
-    let strong = by.len() >= STRONG && {
-        let s = sealers();
-        by.iter().filter(|n| s.contains(*n)).count() >= STRONG
+    let by: Vec<String> = {
+        let o = own();
+        by.into_iter().filter(|n| !o.ignore.contains(n)).collect()
     };
-    Others { n: by.len(), strong }
+    if by.is_empty() {
+        return Others::default();
+    }
+    let s = sealers();
+    let sealing = by.iter().filter(|n| s.contains(*n)).count();
+    Others { n: by.len(), sealing, strong: sealing >= STRONG }
 }
 
-/// Arcades holding replicas on the ARCADE chain's registry (node ids, hex), read again every SEALERS_FOR.
-fn sealers() -> HashSet<String> {
-    type Cached = Option<(Instant, HashSet<String>)>;
+/// Arcades holding replicas on the ARCADE chain's registry (node ids, hex), read again every SEALERS_FOR. Shared, not
+/// copied; the registry is read outside the lock (while one caller reads it, the others keep the last set).
+fn sealers() -> Arc<HashSet<String>> {
+    type Cached = Option<(Instant, Arc<HashSet<String>>)>;
     static S: OnceLock<Mutex<Cached>> = OnceLock::new();
-    let mut c = S.get_or_init(Default::default).lock().unwrap();
-    if let Some((t, s)) = c.as_ref() {
-        if t.elapsed() < SEALERS_FOR {
-            return s.clone();
+    let lock = || S.get_or_init(Default::default).lock().unwrap();
+    {
+        let mut c = lock();
+        if let Some((t, s)) = c.as_mut() {
+            if t.elapsed() < SEALERS_FOR {
+                return s.clone();
+            }
+            // Stale: this caller reads the registry again; the rest keep the last set meanwhile.
+            *t = Instant::now();
         }
     }
-    let s: HashSet<String> = crate::arcsvc::with_chain(|_, chain| chain.storage().all_replicas().into_iter().map(|(_, _, owner, _)| hex::encode(owner)).collect()).unwrap_or_default();
-    *c = Some((Instant::now(), s.clone()));
+    let s: Arc<HashSet<String>> = Arc::new(crate::arcsvc::with_chain(|_, chain| chain.storage().all_replicas().into_iter().map(|(_, _, owner, _)| hex::encode(owner)).collect()).unwrap_or_default());
+    *lock() = Some((Instant::now(), s.clone()));
     s
 }
 
@@ -561,7 +575,7 @@ pub fn mark(node: &Node, req: &Value) -> Result<Value, String> {
         _ => format!("forgot this arcade's word on {}…", &sha[..12]),
     });
     let ot = others(&sha);
-    Ok(json!({"sha": sha, "was": was, "now": if matches!(to, "sensitive" | "ok") { to } else { "" }, "told": tell, "others": ot.n, "others_strong": ot.strong}))
+    Ok(json!({"sha": sha, "was": was, "now": if matches!(to, "sensitive" | "ok") { to } else { "" }, "told": tell, "others": ot.n, "others_sealing": ot.sealing, "others_strong": ot.strong}))
 }
 
 /// `screening.marks_ignore {arcade, on}`: stop (on: true) or start again counting one arcade's marks.
@@ -618,7 +632,7 @@ pub fn list(node: &Node, req: &Value) -> Result<Value, String> {
         json!({
             "sha": s, "own": own_word(&s).map(|w| if w { "sensitive" } else { "ok" }),
             "marked_by": by.iter().map(|n| json!({"arcade": n, "tag": crate::meshview::tag_of(n), "sealing": sealing.contains(n), "ignored": own().ignore.contains(n)})).collect::<Vec<_>>(),
-            "counted": ot.n, "strong": ot.strong,
+            "counted": ot.n, "sealing": ot.sealing, "strong": ot.strong,
         })
     });
     Ok(json!({
@@ -627,7 +641,8 @@ pub fn list(node: &Node, req: &Value) -> Result<Value, String> {
         "sent_at": sent_at, "waiting": waiting,
         "heard": {"arcades": arcades, "items": items},
         "item": item,
-        "rules": "A mark from another arcade covers an item until this arcade's screener judges it. Its \"ok\" shows it, unless 2 or more sealing arcades (replicas on the ARCADE registry) marked it. Marks never refuse or remove anything.",
+        "count_others": crate::screening::others_marks_on(),
+        "rules": "Only sealing arcades' marks (replicas on the ARCADE registry) count here, and only while this arcade can screen it: such an item is covered while it waits for this arcade's screener, then the screener's verdict stands; its \"ok\" shows it, unless 2 or more sealing arcades marked it. When this arcade can't screen it, other arcades' marks alone don't hide it. Marks never refuse or remove anything.",
     }))
 }
 

@@ -574,7 +574,8 @@
       let m;
       try { m = await api("screening.marks", { path }); } catch { out.replaceWith(h("span", { class: "faint" }, "—")); return; }
       const it = m.item || {};
-      const others = it.counted ? `Marked sensitive by ${it.counted} other arcade${it.counted === 1 ? "" : "s"}${it.strong ? " (2 or more sealing arcades: stays covered)" : " (covered until screened here)"}. ` : "";
+      const sealing = it.sealing || 0;
+      const others = it.counted ? `Marked sensitive by ${it.counted} other arcade${it.counted === 1 ? "" : "s"}${m.count_others === false ? " (other arcades' marks don't count here)" : it.strong ? " (2 or more sealing arcades: stays covered)" : sealing ? " (a sealing arcade: covered while screened here)" : " (none of them seals: doesn't count here)"}. ` : "";
       const line = it.own === "sensitive" ? h("span", {}, "Marked sensitive by you · other arcades are told. ", act(""))
         : it.own === "ok" ? h("span", {}, others, "Shown here anyway (your choice). ", act(""))
         : h("span", {}, others, act("sensitive", "Mark this as sensitive? It is covered here at once (click to show), and other arcades are told by its fingerprint only."), it.counted ? [" ", act("ok")] : "");
