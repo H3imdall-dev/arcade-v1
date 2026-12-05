@@ -5,7 +5,8 @@
   const ago = (t) => { if (!t) return "waiting"; const s = Date.now() / 1000 - t; return s < 3600 ? `${Math.max(1, Math.round(s / 60))}m ago` : s < 172800 ? `${Math.round(s / 3600)}h ago` : `${Math.round(s / 86400)}d ago`; };
   const PERMS = [["wallet", "Wallet access"], ["contacts", "Contacts"], ["groups", "Group chats"], ["feed", "Feed (posts in your name)"], ["media", "Camera & microphone"], ["pictures", "Pictures in the app"], ["notify", "Notifications"]];
   let view = "mine", sort = "popular", query = "", cat = "", base = "http://127.0.0.1:8420", detail = null;
-  // The App Store's chain choice (2026-11-28): null = the operator's default (apps.store answers which), "" every chain,
+  // The App Store's chain choice (2026-11-28): null = not chosen yet (opens on the operator's default, which apps.store
+  // answers; the window asks for it explicitly), "" every chain,
   // "multi" the multichain apps, or a chain key (the apps inscribed on it).
   let chainSel = null, chainDefault = "";
   // Category labels by key, from the last App Store answer (apps.store "categories").
@@ -256,12 +257,17 @@
         const list = await api("apps.installed");
         put(list.length ? h("div", { class: "ap-grid" }, ...list.map(mineCard)) : h("div", { class: "mx-empty" }, "No apps installed yet. Find some in the App Store."));
       } else if (view === "store") {
-        const ask = { sort, q: query, category: cat };
-        if (chainSel !== null) ask.chain = chainSel;
-        const r = await api("apps.store", ask);
+        // apps.store without a chain lists every chain; the window opens on the operator's default, so the first
+        // look reads it from the answer and asks for it explicitly.
+        const ask = { sort, q: query, category: cat, chain: chainSel || "" };
+        let r = await api("apps.store", ask);
         if (mySeq !== drawSeq) return;
-        chainSel = r.chain || "";
         chainDefault = r.chain_default || "";
+        if (chainSel === null && chainDefault) {
+          r = await api("apps.store", { ...ask, chain: chainDefault });
+          if (mySeq !== drawSeq) return;
+        }
+        chainSel = r.chain || "";
         drawChains(r);
         drawCats(r.categories || []);
         const none = cat ? `No ${catLabel(cat)} found yet.` : chainSel === "multi" ? "No multichain apps yet." : chainSel ? `No apps inscribed on ${chainName(r, chainSel)} yet.` : "No apps found.";

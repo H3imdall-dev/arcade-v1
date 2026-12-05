@@ -930,14 +930,14 @@ fn pick_chain(out: &mut Vec<Value>, chain: &str, here: Vec<(String, String)>) ->
 
 /// [`store`]; `withdrawn`: only the apps their publishers withdrew (never listed otherwise; 2026-11-21). `chain`: the
 /// chain choice ("" every chain, "multi" the multichain apps from any chain, a key: the apps inscribed on that chain);
-/// None: the operator's default ([`chain_default`]).
+/// None: every chain, as before the choice existed, so a caller that doesn't send one (a search by name, the site, a
+/// page) still finds every app. The operator's default ([`chain_default`], in the answer) is the App Store window's
+/// own starting choice: it reads it and asks for it explicitly.
 pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category: &str, withdrawn: bool, chain: Option<&str>) -> Value {
     let chain_default = chain_default(node);
-    // The review list and the withdrawn list are never narrowed by the default: the operator rules on every chain's cards.
     let chain = match chain {
         Some(c) => chain_choice(c).unwrap_or_else(|_| c.trim().to_lowercase()),
-        None if show_flagged || withdrawn => String::new(),
-        None => chain_default.clone(),
+        None => String::new(),
     };
     let snap = gather(node);
     let apps = &snap.apps;
@@ -2122,6 +2122,42 @@ mod chain_choice_tests {
         assert_eq!(chains.last().map(|c| (c.0.as_str(), c.2)), Some(("btc", 0)));
     }
 
+    /// Puts `apps` in the node's kept copy, as if just read from its chains.
+    fn seed(n: &Node, apps: Vec<App>) {
+        let fp = fingerprint(n);
+        let mut s = n.apps_cache.lock();
+        let epoch = s.epoch;
+        s.snap = Some(Arc::new(Snap { apps, id: SNAP_IDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst), at: std::time::Instant::now(), fp, epoch }));
+    }
+    fn app(chain: &str, i: usize, multi: bool) -> App {
+        let card = cards::parse(&format!(r#"{{"app":{{"name":"Choice {chain} {i}","family":"choice-{chain}-{i}","version":"1","multichain":{multi}}}}}"#)).unwrap();
+        let creator = format!("creator-{chain}-{i}");
+        let v = Ver { txid: format!("{:064x}", 0xc0ffee00 + i), number: i as u64, creator: creator.clone(), height: 1, position: 0, card,
+                      trust: crate::vouch::Level::Green, holders: 0, checked: true };
+        App { chain: crate::chains::find(chain).unwrap(), root: creator.clone(), owner: creator, versions: vec![v], removed: false, withdrawn: None }
+    }
+    fn chains_of(r: &Value) -> Vec<&str> {
+        let mut c: Vec<&str> = r["apps"].as_array().unwrap().iter().map(|a| a["chain"].as_str().unwrap()).collect();
+        c.sort();
+        c
+    }
+
+    #[test]
+    fn a_store_call_without_a_chain_lists_every_chain_even_with_a_default() {
+        let t = crate::sitesvc::tests::setup();
+        let n = &t.node;
+        seed(n, vec![app("doge", 1, false), app("peptest", 2, false), app("ltc", 3, true)]);
+        set_chain_default(n, "doge").unwrap();
+        // A search by name (the Options window's Arcade Git button, the site, a page) finds the app on any chain.
+        let r = store_with(n, "popular", "", false, "", false, None);
+        assert_eq!(chains_of(&r), ["doge", "ltc", "peptest"]);
+        assert_eq!((r["chain"].as_str(), r["chain_default"].as_str()), (Some(""), Some("doge")));
+        assert_eq!(chains_of(&store_with(n, "popular", "choice peptest", false, "", false, None)), ["peptest"]);
+        // Asked for explicitly (the App Store window opening on the default), the choice applies.
+        assert_eq!(chains_of(&store_with(n, "popular", "", false, "", false, Some("doge"))), ["doge"]);
+        assert_eq!(chains_of(&store_with(n, "popular", "", false, "", false, Some(MULTI))), ["ltc"]);
+    }
+
     #[test]
     fn the_default_is_kept_checked_and_used() {
         assert_eq!(chain_choice(" DOGE ").unwrap(), "doge");
@@ -2134,10 +2170,10 @@ mod chain_choice_tests {
         assert!(set_chain_default(n, "nochain").is_err());
         assert_eq!(set_chain_default(n, "Doge").unwrap()["chain_default"], "doge");
         assert_eq!(chain_default(n), "doge");
+        // Left out, the choice is every chain (the window asks for the default itself); the answer names the default.
         let r = store_with(n, "popular", "", false, "", false, None);
-        assert_eq!((r["chain"].as_str(), r["chain_default"].as_str()), (Some("doge"), Some("doge")));
-        // Asked for explicitly, the choice wins over the default; the review list is never narrowed by it.
-        assert_eq!(store_with(n, "popular", "", false, "", false, Some(""))["chain"], "");
+        assert_eq!((r["chain"].as_str(), r["chain_default"].as_str()), (Some(""), Some("doge")));
+        assert_eq!(store_with(n, "popular", "", false, "", false, Some("doge"))["chain"], "doge");
         assert_eq!(store_with(n, "popular", "", true, "", false, None)["chain"], "");
         set_chain_default(n, "").unwrap();
         assert_eq!(chain_default(n), "");
