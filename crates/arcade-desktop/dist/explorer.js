@@ -523,7 +523,7 @@
             o.spent_by ? link("spent", "tx", o.spent_by.txid, "faint") : h("span", { class: "faint" }, o.op_return ? "" : "unspent")))))));
   }
   async function vAddress() {
-    const a = await xapi("explorer.address", { chain: chain.key, address: arg });
+    const a = await xapi("explorer.address", { chain: chain.key, address: arg, ...(await imgArgs()) });
     return h("div", {}, crumbs("Address"),
       head(short(a.address, 14, 8), a.tag ? h("span", { class: "chip arc" }, "@" + a.tag) : ""),
       a.note ? h("p", { class: "note" }, a.note) : "",
@@ -988,6 +988,12 @@
   async function back() {
     const s = HIST.pop();
     if (!s) return;
+    // Opened from another tab: back to that tab.
+    if (s.tab) {
+      const b = document.querySelector(`nav button[data-tab="${s.tab}"]`);
+      if (b) { b.click(); window.scrollTo({ top: s.y || 0 }); }
+      return;
+    }
     if (s.chain && chain && s.chain !== chain.key) {
       const c = chains.find((x) => x.key === s.chain);
       if (c) { chain = c; sum = SUMS[c.key]?.v || null; paintSelector(); announce(); }
@@ -1023,13 +1029,18 @@
   const hp = (location.hash || "").slice(1).split("/");
   if (hp[0] === "explorer") { if (hp[1]) { page = hp[1]; arg = hp.slice(2).join("/") || null; } render(); }
   // pickKey: another part of the window (the ArcadeCore Balances column) picks a chain as the selector does.
-  // open: another tab (the Inscribe tab's View on explorer) opens a page of a given chain, with Back to the page before.
-  async function openOn(k, p, a) {
+  // open: another tab (the Wallet, the Inscribe tab's View on explorer) opens a page, on chain `k` when given; with
+  // `from` ({tab, y}: the tab it came from), Back goes back to that tab, else to the page before.
+  async function openOn(k, p, a, from = null) {
     if (!chains.length) await loadChains();
-    const c = chains.find((x) => x.key === k && (x.installed || x.borrowed));
-    if (c && c.key !== chain?.key) { remember(); chain = c; sum = SUMS[c.key]?.v || null; paintSelector(); announce(); go(p, a, false); }
-    else go(p, a);
+    const c = k ? chains.find((x) => x.key === k && (x.installed || x.borrowed)) : null;
+    const other = c && c.key !== chain?.key;
+    if (from) HIST.push(from);
+    else if (other) remember();
+    if (other) { chain = c; sum = SUMS[c.key]?.v || null; paintSelector(); announce(); }
+    go(p, a, !from && !other);
   }
-  window.arcadeExplorer = { go, open: openOn, chain: () => chain, pickKey: (k) => { const c = chains.find((x) => x.key === k && (x.installed || x.borrowed)); if (c && c.key !== chain?.key) pick(c); } };
+  // links/preview: the Wallet asks for and draws its NFTs as the Explorer does (HTML and SVG run sandboxed, in turns).
+  window.arcadeExplorer = { go, open: openOn, chain: () => chain, links: imgArgs, preview: (i) => preview(i), pickKey: (k) => { const c = chains.find((x) => x.key === k && (x.installed || x.borrowed)); if (c && c.key !== chain?.key) pick(c); } };
   window.arcadeChain = () => chain;
 })();

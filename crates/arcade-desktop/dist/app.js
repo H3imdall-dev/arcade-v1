@@ -467,12 +467,15 @@ function units(s, dec) {
   const whole = BigInt(p.slice(0, -dec)).toLocaleString(), frac = p.slice(-dec).replace(/0+$/, "");
   return frac ? `${whole}.${frac}` : whole;
 }
-// The Explorer tab at a page; with `chain`, on that chain (the Inscribe tab's View on explorer).
+// The Explorer tab at a page; with `chain`, on that chain (the Inscribe tab's View on explorer). Its Back returns to
+// the tab it was opened from (the Wallet's inscriptions, say), scrolled where it was.
 function openExplorer(page, id, chain) {
   const b = document.querySelector('nav button[data-tab="explorer"]');
   if (!b || !window.arcadeExplorer) return;
+  const tab = document.querySelector("nav button[data-tab].on")?.dataset.tab;
+  const from = tab && tab !== "explorer" ? { tab, y: window.scrollY } : null;
   b.click();
-  if (chain && window.arcadeExplorer.open) window.arcadeExplorer.open(chain, page, id);
+  if (window.arcadeExplorer.open) window.arcadeExplorer.open(chain || null, page, id, from);
   else window.arcadeExplorer.go(page, id);
 }
 
@@ -534,8 +537,9 @@ async function refreshWallet() {
   if (w && (key !== W.viewKey || Date.now() - W.viewAt > 30000)) {
     if (key !== W.viewKey) { W.view = null; drawPane(ch); }
     W.viewKey = key; W.viewAt = Date.now();
+    const links = window.arcadeExplorer?.links ? await window.arcadeExplorer.links() : {};
     const [view, ...others] = await Promise.all([w.address, ...(w.own ? w.kinds.filter((k) => k.address !== w.address).map((k) => k.address) : [])]
-      .map((a) => api("explorer.address", { chain: ch.key, address: a }).catch((e) => ({ error: e.message }))));
+      .map((a) => api("explorer.address", { chain: ch.key, address: a, ...links }).catch((e) => ({ error: e.message }))));
     // Activity and NFTs of every address type of this wallet, in one list (tokens: the address shown).
     for (const o of others) {
       if (!o || o.error) continue;
@@ -792,7 +796,8 @@ function drawPane(ch) {
           // addresses holds it (any address type, any slot: 2026-12-05).
           const sendable = w && w.own;
           const send = sendable ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickOrd(i); } }, "Send") : "";
-          return h("div", { class: "x-ins", onclick: () => openExplorer("inscription", i.id) }, thumb(i.content || {}, i.n), h("div", { class: "cap" }, h("b", {}, `#${num(i.n)}`), " ", send));
+          const pic = window.arcadeExplorer?.preview ? window.arcadeExplorer.preview(i) : thumb(i.content || {}, i.n);
+          return h("div", { class: "x-ins", onclick: () => openExplorer("inscription", i.id) }, pic, h("div", { class: "cap" }, h("b", {}, `#${num(i.n)}`), " ", send));
         }))) : "",
       // Arcade inscriptions (the arcade ledger's own, e.g. game items): kept here, or from an arcade keeping the ledger.
       lins.length ? h("div", {},
