@@ -5,9 +5,13 @@
   const ago = (t) => { if (!t) return "waiting"; const s = Date.now() / 1000 - t; return s < 3600 ? `${Math.max(1, Math.round(s / 60))}m ago` : s < 172800 ? `${Math.round(s / 3600)}h ago` : `${Math.round(s / 86400)}d ago`; };
   const PERMS = [["wallet", "Wallet access"], ["contacts", "Contacts"], ["groups", "Group chats"], ["feed", "Feed (posts in your name)"], ["media", "Camera & microphone"], ["pictures", "Pictures in the app"], ["notify", "Notifications"]];
   let view = "mine", sort = "popular", query = "", cat = "", base = "http://127.0.0.1:8420", detail = null;
-  // The App Store's chain choice (2026-11-28): null = the operator's default (apps.store answers which), "" every chain,
+  // The App Store's chain choice (2026-11-28): null = not chosen yet (opens on the operator's default, which apps.store
+  // answers; the window asks for it explicitly), "" every chain,
   // "multi" the multichain apps, or a chain key (the apps inscribed on it).
   let chainSel = null, chainDefault = "";
+  // apps.chain_default needs Admin: the window's own socket and the cookie RPC have it; a caller that is told no
+  // (an API key without "admin") stops offering "Make default".
+  let mayDefault = true;
   // Category labels by key, from the last App Store answer (apps.store "categories").
   let CATS = {};
   const catLabel = (k) => CATS[k] || k;
@@ -121,10 +125,7 @@
 
   async function act(kind, a, extra = {}) {
     try {
-      // Likes, comments and ratings count from every chain (acts are read from each ledger chain kept here, by the card txid),
-      // so they work on the app of any chain (2026-11-28). A tip pays the publisher in the home coin: home apps only.
-      const tipsHome = `Tips work on ${HOME.name} apps for now.`;
-      if (kind === "tip" && a.chain !== HOME.key) throw new Error(tipsHome);
+      if (a.chain !== HOME.key) throw new Error(`likes, comments and tips work on ${HOME.name} apps for now`);
       const r = await api("feed.act", { kind, target: a.txid, ...extra });
       note(`${kind} sent (fee ${PEP(r.fee)}); it counts once it's in a block.`);
       return true;
@@ -256,12 +257,17 @@
         const list = await api("apps.installed");
         put(list.length ? h("div", { class: "ap-grid" }, ...list.map(mineCard)) : h("div", { class: "mx-empty" }, "No apps installed yet. Find some in the App Store."));
       } else if (view === "store") {
-        const ask = { sort, q: query, category: cat };
-        if (chainSel !== null) ask.chain = chainSel;
-        const r = await api("apps.store", ask);
+        // apps.store without a chain lists every chain; the window opens on the operator's default, so the first
+        // look reads it from the answer and asks for it explicitly.
+        const ask = { sort, q: query, category: cat, chain: chainSel || "" };
+        let r = await api("apps.store", ask);
         if (mySeq !== drawSeq) return;
-        chainSel = r.chain || "";
         chainDefault = r.chain_default || "";
+        if (chainSel === null && chainDefault) {
+          r = await api("apps.store", { ...ask, chain: chainDefault });
+          if (mySeq !== drawSeq) return;
+        }
+        chainSel = r.chain || "";
         drawChains(r);
         drawCats(r.categories || []);
         const none = cat ? `No ${catLabel(cat)} found yet.` : chainSel === "multi" ? "No multichain apps yet." : chainSel ? `No apps inscribed on ${chainName(r, chainSel)} yet.` : "No apps found.";
@@ -290,7 +296,7 @@
     sel.replaceChildren(opt("", "All chains", total), opt("multi", "Multichain", r.multichain_count || 0),
       ...(r.chain_counts || []).map((c) => opt(c.key, c.name, c.count)));
     sel.value = chainSel;
-    def.hidden = chainSel === chainDefault;
+    def.hidden = !mayDefault || chainSel === chainDefault;
   }
 
   // Category chips: All, the known ones (even when empty), then any other a card uses.
@@ -434,7 +440,10 @@
   document.querySelectorAll("#ap2-views button").forEach((b) => b.onclick = () => { view = b.dataset.v; detail = null; draw(); });
   $("ap2-chain").onchange = () => { chainSel = $("ap2-chain").value; draw(); };
   $("ap2-chain-def").onclick = async () => {
-    try { await api("apps.chain_default", { chain: chainSel }); note(chainSel ? `The App Store now opens on ${$("ap2-chain").selectedOptions[0].textContent.replace(/ \(\d+\).*$/, "")}.` : "The App Store now opens on all chains."); draw(); } catch (e) { note(e.message, true); }
+    try { await api("apps.chain_default", { chain: chainSel }); note(chainSel ? `The App Store now opens on ${$("ap2-chain").selectedOptions[0].textContent.replace(/ \(\d+\).*$/, "")}.` : "The App Store now opens on all chains."); draw(); } catch (e) {
+      if (/needs "admin"|only available on this computer|unknown or revoked API key/.test(e.message)) { mayDefault = false; $("ap2-chain-def").hidden = true; }
+      note(e.message, true);
+    }
   };
   document.querySelectorAll("#ap2-sort button").forEach((b) => b.onclick = () => { sort = b.dataset.s; document.querySelectorAll("#ap2-sort button").forEach((x) => x.classList.toggle("on", x === b)); draw(); });
   $("ap2-q").addEventListener("input", (e) => { query = e.target.value; clearTimeout(window.__apq); window.__apq = setTimeout(draw, 300); });

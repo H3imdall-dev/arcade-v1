@@ -873,7 +873,8 @@ pub fn categories() -> Value {
 /// The App Store: every app (not removed; flagged only when asked), starred first. `category`
 /// "" is all of them; the reply counts each category among the apps the search finds.
 pub fn store(node: &Node, sort: &str, q: &str, show_flagged: bool, category: &str) -> Value {
-    store_with(node, sort, q, show_flagged, category, false, Some(""))
+    // No chain asked for (every chain) is never an error.
+    store_with(node, sort, q, show_flagged, category, false, None).unwrap_or_default()
 }
 
 /// Where the App Store's chain choice is kept (2026-11-28): "" every chain, [`MULTI`] the multichain apps, or a chain key.
@@ -890,7 +891,8 @@ fn chain_choice(c: &str) -> Result<String, String> {
     crate::chains::find(&c).map(|p| p.key.to_string()).ok_or_else(|| format!("{c} isn't a chain this arcade knows"))
 }
 
-/// The App Store's default chain choice ("" every chain unless the operator picked one).
+/// The App Store's default chain choice ("" every chain unless the operator picked one). A kept default naming a chain
+/// this arcade no longer knows at all (an ARCADE-defined chain gone, say) reads as every chain.
 pub fn chain_default(node: &Node) -> String {
     meta_get(node, CHAIN_DEFAULT).as_str().and_then(|c| chain_choice(c).ok()).unwrap_or_default()
 }
@@ -902,43 +904,62 @@ pub fn set_chain_default(node: &Node, chain: &str) -> Result<Value, String> {
     Ok(json!({"chain_default": c}))
 }
 
-/// The App Store's chain choice on its entries: counts every chain in `here` (key, name) and any other an entry is on,
-/// and the multichain entries, then keeps only the entries `chain` asks for ("" all, [`MULTI`], or a chain key). A
-/// chain asked for that is in neither still gets a row (count 0), so a default left on a chain gone from here shows.
-fn pick_chain(out: &mut Vec<Value>, chain: &str, here: Vec<(String, String)>) -> (Vec<(String, String, usize)>, usize) {
+/// What the chain choice reads of an app: the chain it is inscribed on (key, name) and whether its card says multichain.
+trait OnChain {
+    fn chain_key(&self) -> &str;
+    fn chain_name(&self) -> &str;
+    fn multichain(&self) -> bool;
+}
+
+impl OnChain for &App {
+    fn chain_key(&self) -> &str {
+        self.chain.key
+    }
+    fn chain_name(&self) -> &str {
+        self.chain.name
+    }
+    fn multichain(&self) -> bool {
+        self.versions[0].card.multichain
+    }
+}
+
+/// The App Store's chain choice on its apps: counts every chain in `here` (key, name) and any other an app is on,
+/// and the multichain apps, then keeps only the apps `chain` asks for ("" all, [`MULTI`], or a chain key). A chain
+/// asked for that is in neither (known to this arcade, but not kept or borrowed here now, and no app on it) still gets
+/// a row (count 0), so a default left on such a chain shows, empty. A default on a chain this arcade doesn't know at
+/// all never comes here: [`chain_default`] reads it as every chain.
+/// Run before each app's entry is made, so a one-chain view makes entries for that chain's apps alone.
+fn pick_chain<T: OnChain>(out: &mut Vec<T>, chain: &str, here: Vec<(String, String)>) -> (Vec<(String, String, usize)>, usize) {
     let mut chains: Vec<(String, String, usize)> = here.into_iter().map(|(k, n)| (k, n, 0)).collect();
     let mut multi = 0;
     for a in out.iter() {
-        let k = a["chain"].as_str().unwrap_or("");
+        let k = a.chain_key();
         match chains.iter_mut().find(|c| c.0 == k) {
             Some(c) => c.2 += 1,
-            None => chains.push((k.to_string(), a["chain_name"].as_str().unwrap_or(k).to_string(), 1)),
+            None => chains.push((k.to_string(), a.chain_name().to_string(), 1)),
         }
-        multi += (a["card"]["multichain"] == true) as usize;
+        multi += a.multichain() as usize;
     }
     if !chain.is_empty() && chain != MULTI && !chains.iter().any(|c| c.0 == chain) {
         let name = crate::chains::find(chain).map(|p| p.name.to_string()).unwrap_or_else(|| chain.to_string());
         chains.push((chain.to_string(), name, 0));
     }
     if chain == MULTI {
-        out.retain(|a| a["card"]["multichain"] == true);
+        out.retain(|a| a.multichain());
     } else if !chain.is_empty() {
-        out.retain(|a| a["chain"] == chain);
+        out.retain(|a| a.chain_key() == chain);
     }
     (chains, multi)
 }
 
 /// [`store`]; `withdrawn`: only the apps their publishers withdrew (never listed otherwise; 2026-11-21). `chain`: the
 /// chain choice ("" every chain, "multi" the multichain apps from any chain, a key: the apps inscribed on that chain);
-/// None: the operator's default ([`chain_default`]).
-pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category: &str, withdrawn: bool, chain: Option<&str>) -> Value {
+/// None: every chain, as before the choice existed, so a caller that doesn't send one (a search by name, the site, a
+/// page) still finds every app. The operator's default ([`chain_default`], in the answer) is the App Store window's
+/// own starting choice: it reads it and asks for it explicitly. A chain this arcade doesn't know is an error.
+pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category: &str, withdrawn: bool, chain: Option<&str>) -> Result<Value, String> {
+    let chain = chain_choice(chain.unwrap_or(""))?;
     let chain_default = chain_default(node);
-    // The review list and the withdrawn list are never narrowed by the default: the operator rules on every chain's cards.
-    let chain = match chain {
-        Some(c) => chain_choice(c).unwrap_or_else(|_| c.trim().to_lowercase()),
-        None if show_flagged || withdrawn => String::new(),
-        None => chain_default.clone(),
-    };
     let snap = gather(node);
     let apps = &snap.apps;
     let fl = flags_of(node, &snap);
@@ -948,7 +969,7 @@ pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category
     let installed: BTreeSet<String> = installed_ids(node).iter().filter_map(|x| x["id"].as_str().map(String::from)).collect();
     let starred = starred_ids(node);
     let q = q.trim().to_lowercase();
-    let mut out: Vec<Value> = apps
+    let mut picked: Vec<&App> = apps
         .iter()
         .filter(|a| !a.removed && a.withdrawn.is_some() == withdrawn)
         .filter(|a| {
@@ -957,7 +978,6 @@ pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category
             show_flagged == hidden
         })
         .filter(|a| q.is_empty() || a.versions[0].card.name.to_lowercase().contains(&q) || a.versions[0].card.genre.to_lowercase().contains(&q) || a.versions[0].card.description.to_lowercase().contains(&q) || a.versions[0].card.category.contains(&q))
-        .map(|a| entry(node, a, &acts, &fx, &me, fl.get(&a.versions[0].txid), &installed, &starred))
         .collect();
     // The chain choice's counts (before it applies): every chain kept or borrowed here, then any other an app is on.
     let mut here: Vec<(String, String)> = ledger_chains(node).iter().map(|p| (p.key.to_string(), p.name.to_string())).collect();
@@ -966,7 +986,8 @@ pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category
             here.push((p.key.to_string(), p.name.to_string()));
         }
     }
-    let (chains, multi) = pick_chain(&mut out, &chain, here);
+    let (chains, multi) = pick_chain(&mut picked, &chain, here);
+    let mut out: Vec<Value> = picked.into_iter().map(|a| entry(node, a, &acts, &fx, &me, fl.get(&a.versions[0].txid), &installed, &starred)).collect();
     let mut counts: BTreeMap<String, usize> = CATEGORIES.iter().map(|c| (c.0.to_string(), 0)).collect();
     for a in &out {
         *counts.entry(a["card"]["category"].as_str().unwrap_or("apps").to_string()).or_default() += 1;
@@ -985,10 +1006,10 @@ pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category
         })
     });
     let chain_counts: Vec<Value> = chains.iter().map(|(k, n, c)| json!({"key": k, "name": n, "count": c})).collect();
-    json!({
+    Ok(json!({
         "apps": out, "categories": cats, "chains": ledger_chains(node).iter().map(|p| p.key).collect::<Vec<_>>(),
         "chain": chain, "chain_default": chain_default, "chain_counts": chain_counts, "multichain_count": multi,
-    })
+    }))
 }
 
 /// The apps installed here, each at its newest version.
@@ -2081,6 +2102,18 @@ mod chain_choice_tests {
     //! The App Store's chain choice (2026-11-28): All chains, Multichain, or one chain, and the operator's default.
     use super::*;
 
+    impl OnChain for Value {
+        fn chain_key(&self) -> &str {
+            self["chain"].as_str().unwrap_or("")
+        }
+        fn chain_name(&self) -> &str {
+            self["chain_name"].as_str().unwrap_or("")
+        }
+        fn multichain(&self) -> bool {
+            self["card"]["multichain"] == true
+        }
+    }
+
     fn e(chain: &str, name: &str, multi: bool) -> Value {
         json!({"chain": chain, "chain_name": name, "card": {"name": format!("{chain} app"), "multichain": multi}})
     }
@@ -2122,6 +2155,42 @@ mod chain_choice_tests {
         assert_eq!(chains.last().map(|c| (c.0.as_str(), c.2)), Some(("btc", 0)));
     }
 
+    /// Puts `apps` in the node's kept copy, as if just read from its chains.
+    fn seed(n: &Node, apps: Vec<App>) {
+        let fp = fingerprint(n);
+        let mut s = n.apps_cache.lock();
+        let epoch = s.epoch;
+        s.snap = Some(Arc::new(Snap { apps, id: SNAP_IDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst), at: std::time::Instant::now(), fp, epoch }));
+    }
+    fn app(chain: &str, i: usize, multi: bool) -> App {
+        let card = cards::parse(&format!(r#"{{"app":{{"name":"Choice {chain} {i}","family":"choice-{chain}-{i}","version":"1","multichain":{multi}}}}}"#)).unwrap();
+        let creator = format!("creator-{chain}-{i}");
+        let v = Ver { txid: format!("{:064x}", 0xc0ffee00 + i), number: i as u64, creator: creator.clone(), height: 1, position: 0, card,
+                      trust: crate::vouch::Level::Green, holders: 0, checked: true };
+        App { chain: crate::chains::find(chain).unwrap(), root: creator.clone(), owner: creator, versions: vec![v], removed: false, withdrawn: None }
+    }
+    fn chains_of(r: &Value) -> Vec<&str> {
+        let mut c: Vec<&str> = r["apps"].as_array().unwrap().iter().map(|a| a["chain"].as_str().unwrap()).collect();
+        c.sort();
+        c
+    }
+
+    #[test]
+    fn a_store_call_without_a_chain_lists_every_chain_even_with_a_default() {
+        let t = crate::sitesvc::tests::setup();
+        let n = &t.node;
+        seed(n, vec![app("doge", 1, false), app("peptest", 2, false), app("ltc", 3, true)]);
+        set_chain_default(n, "doge").unwrap();
+        // A search by name (the Options window's Arcade Git button, the site, a page) finds the app on any chain.
+        let r = store_with(n, "popular", "", false, "", false, None).unwrap();
+        assert_eq!(chains_of(&r), ["doge", "ltc", "peptest"]);
+        assert_eq!((r["chain"].as_str(), r["chain_default"].as_str()), (Some(""), Some("doge")));
+        assert_eq!(chains_of(&store_with(n, "popular", "choice peptest", false, "", false, None).unwrap()), ["peptest"]);
+        // Asked for explicitly (the App Store window opening on the default), the choice applies.
+        assert_eq!(chains_of(&store_with(n, "popular", "", false, "", false, Some("doge")).unwrap()), ["doge"]);
+        assert_eq!(chains_of(&store_with(n, "popular", "", false, "", false, Some(MULTI)).unwrap()), ["ltc"]);
+    }
+
     #[test]
     fn the_default_is_kept_checked_and_used() {
         assert_eq!(chain_choice(" DOGE ").unwrap(), "doge");
@@ -2134,12 +2203,28 @@ mod chain_choice_tests {
         assert!(set_chain_default(n, "nochain").is_err());
         assert_eq!(set_chain_default(n, "Doge").unwrap()["chain_default"], "doge");
         assert_eq!(chain_default(n), "doge");
-        let r = store_with(n, "popular", "", false, "", false, None);
-        assert_eq!((r["chain"].as_str(), r["chain_default"].as_str()), (Some("doge"), Some("doge")));
-        // Asked for explicitly, the choice wins over the default; the review list is never narrowed by it.
-        assert_eq!(store_with(n, "popular", "", false, "", false, Some(""))["chain"], "");
-        assert_eq!(store_with(n, "popular", "", true, "", false, None)["chain"], "");
+        // Left out, the choice is every chain (the window asks for the default itself); the answer names the default.
+        let r = store_with(n, "popular", "", false, "", false, None).unwrap();
+        assert_eq!((r["chain"].as_str(), r["chain_default"].as_str()), (Some(""), Some("doge")));
+        assert_eq!(store_with(n, "popular", "", false, "", false, Some("doge")).unwrap()["chain"], "doge");
+        assert_eq!(store_with(n, "popular", "", true, "", false, None).unwrap()["chain"], "");
+        // A chain this arcade doesn't know is an error, not an empty list with a made-up row.
+        assert!(store_with(n, "popular", "", false, "", false, Some("nochain")).unwrap_err().contains("nochain"));
+        assert_eq!(store_with(n, "popular", "", false, "", false, Some(" DOGE ")).unwrap()["chain"], "doge");
         set_chain_default(n, "").unwrap();
         assert_eq!(chain_default(n), "");
+    }
+
+    #[test]
+    fn a_kept_default_on_a_chain_no_longer_known_reads_as_every_chain() {
+        let t = crate::sitesvc::tests::setup();
+        let n = &t.node;
+        seed(n, vec![app("doge", 1, false), app("peptest", 2, false)]);
+        meta_put(n, CHAIN_DEFAULT, &json!("gonechain")).unwrap();
+        assert_eq!(chain_default(n), "");
+        let r = store_with(n, "popular", "", false, "", false, None).unwrap();
+        assert_eq!(r["chain_default"], "");
+        assert_eq!(chains_of(&r), ["doge", "peptest"]);
+        assert!(r["chain_counts"].as_array().unwrap().iter().all(|c| c["key"] != "gonechain"));
     }
 }
