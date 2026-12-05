@@ -346,7 +346,7 @@ fn version_key(v: &str) -> (u64, u64, u64) {
 /// Newest first: the higher version, then (one version signed again, as with the Windows program added to v0.1.85)
 /// the later signing time. A release signed later but of an older version never comes before a newer one (@maya_mesh,
 /// @strawberry/arcade-v1 #8).
-fn newest_first(a: &Release, b: &Release) -> std::cmp::Ordering {
+pub fn newest_first(a: &Release, b: &Release) -> std::cmp::Ordering {
     version_key(&b.version).cmp(&version_key(&a.version)).then(b.time.cmp(&a.time)).then(b.id.cmp(&a.id))
 }
 
@@ -715,6 +715,11 @@ pub fn held_files(name: &str, file: &str) -> Vec<(Release, PathBuf)> {
         .collect();
     v.sort_by(|a, b| newest_first(&a.0, &b.0));
     v
+}
+
+/// A release file's path here when this arcade holds it (by its sha256, as a release record names it).
+pub fn held_path(sha: &str) -> Option<PathBuf> {
+    st().have.contains(sha).then(|| file_path(sha))
 }
 
 /// Every release of `name` known here (held or not), newest first.

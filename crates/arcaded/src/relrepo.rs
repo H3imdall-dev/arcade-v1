@@ -44,6 +44,81 @@ pub fn is_it(node: &crate::node::Node, full: &str) -> bool {
     full == FULL && crate::arcledger::repo_row(node, FULL).is_none() && newest().is_some()
 }
 
+/// A release file's download name: a program archive as its builder named it (`arcade-v1-<platform>.tar.gz`, `.zip` on
+/// Windows), the source as `arcade-v1-<version>.bundle` (a git bundle: `git clone` takes it); others keep their name.
+fn download_name(version: &str, file: &str) -> String {
+    match file.strip_prefix("program-") {
+        Some(p) if p.starts_with("windows-") => format!("arcade-v1-{p}.zip"),
+        Some(p) => format!("arcade-v1-{p}.tar.gz"),
+        None if file == BUNDLE => format!("arcade-v1-{version}.bundle"),
+        None => file.to_string(),
+    }
+}
+
+/// Every release of Arcade V1.0 known here, newest first, as a code host's releases list: version, commit, when it was
+/// signed, whether it carries a post-quantum signature, and its downloads (the programs, then the source) with their
+/// size, sha256, whether this arcade holds them (an arcade keeps the programs of the newest few releases) and where to
+/// get them (`/r/git/release-file/<version>/<name>`).
+pub fn releases() -> Value {
+    releases_from(crate::arccode::releases_of(crate::arccode::ARCADE_V1), &|sha| crate::arccode::held_path(sha).is_some())
+}
+
+fn releases_from(mut rels: Vec<crate::arccode::Release>, held: &dyn Fn(&str) -> bool) -> Value {
+    let mut list = Vec::new();
+    rels.sort_by(|a, b| crate::arccode::newest_first(a, b));
+    for r in rels {
+        let mut files: Vec<Value> = r
+            .files
+            .iter()
+            .filter(|(n, _)| crate::arccode::Release::is_program(n) || n.as_str() == BUNDLE)
+            .map(|(n, (sha, size))| {
+                let name = download_name(&r.version, n);
+                json!({
+                    "file": n,
+                    "name": name,
+                    "platform": n.strip_prefix("program-"),
+                    "size": size,
+                    "sha256": sha,
+                    "held": held(sha),
+                    "url": format!("/r/git/release-file/{}/{}", r.version, name),
+                })
+            })
+            .collect();
+        // The programs first (by platform), the source last, as a code host lists a release's assets.
+        files.sort_by_key(|f| (f["platform"].is_null(), f["name"].as_str().unwrap_or("").to_string()));
+        list.push(json!({
+            "version": r.version,
+            "commit": r.commit,
+            "time": r.time,
+            "id": r.id,
+            "pq_signed": !r.pq_sig.is_empty(),
+            "files": files,
+        }));
+    }
+    let latest = list.first().map(|r| r["version"].clone()).unwrap_or(Value::Null);
+    json!({"repo": format!("@{FULL}"), "latest": latest, "count": list.len(), "releases": list})
+}
+
+/// A release file's bytes by its download name, when held here and still matching the sha256 its signed record names.
+pub fn release_file(version: &str, name: &str) -> Result<Vec<u8>, String> {
+    let r = crate::arccode::releases_of(crate::arccode::ARCADE_V1)
+        .into_iter()
+        .find(|r| r.version == version)
+        .ok_or_else(|| format!("no release {version} is known here"))?;
+    let (file, (sha, _)) = r
+        .files
+        .iter()
+        .find(|(n, _)| (crate::arccode::Release::is_program(n) || n.as_str() == BUNDLE) && download_name(version, n) == name)
+        .ok_or_else(|| format!("{version} has no {name}"))?;
+    let path = crate::arccode::held_path(sha).ok_or_else(|| format!("this arcade doesn't hold {version}'s {file} (it keeps the newest releases' programs)"))?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{file}: {e}"))?;
+    let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    if &got != sha {
+        return Err(format!("{file} here doesn't match its signed sha256"));
+    }
+    Ok(bytes)
+}
+
 /// The bundle's refs and where its pack starts.
 fn split(bundle: &[u8]) -> Result<(Vec<(String, String)>, usize), String> {
     let mut refs = Vec::new();
@@ -428,6 +503,46 @@ fn crc32(b: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rel(version: &str, time: u64, files: &[(&str, &str, u64)]) -> crate::arccode::Release {
+        crate::arccode::Release {
+            id: format!("id-{version}"),
+            record: String::new(),
+            sig: String::new(),
+            pq_sig: if version == "v0.1.203" { "ab".into() } else { String::new() },
+            name: crate::arccode::ARCADE_V1.into(),
+            version: version.into(),
+            commit: "c".repeat(40),
+            time,
+            files: files.iter().map(|(n, sha, size)| (n.to_string(), (sha.to_string(), *size))).collect(),
+        }
+    }
+
+    /// The releases list a code host shows: newest version first, each release's programs by platform (named as their
+    /// builders named the archives) and then the source bundle; dependencies and BUILD.txt aren't downloads; whether
+    /// each file is held here, and where to get it.
+    #[test]
+    fn releases_list_like_a_code_host() {
+        let old = rel("v0.1.99", 50, &[("program-linux-x86_64", "a1", 10), ("arcade-v1.bundle", "b1", 5)]);
+        let new = rel("v0.1.203", 40, &[
+            ("program-windows-x86_64", "w", 30),
+            ("program-linux-aarch64", "la", 20),
+            ("arcade-v1.bundle", "b2", 7),
+            ("vendor.tar.zst", "v", 99),
+            ("BUILD.txt", "t", 1),
+        ]);
+        let v = releases_from(vec![old, new], &|sha| sha != "w");
+        assert_eq!((v["latest"].as_str(), v["count"].as_u64()), (Some("v0.1.203"), Some(2)), "v0.1.203 is newer than v0.1.99, whatever their times");
+        let r = &v["releases"][0];
+        assert_eq!(r["pq_signed"], true);
+        let names: Vec<&str> = r["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["arcade-v1-linux-aarch64.tar.gz", "arcade-v1-windows-x86_64.zip", "arcade-v1-v0.1.203.bundle"]);
+        assert_eq!(r["files"][1]["held"], false, "the Windows program isn't held here");
+        assert_eq!(r["files"][0]["url"], "/r/git/release-file/v0.1.203/arcade-v1-linux-aarch64.tar.gz");
+        assert_eq!(r["files"][0]["platform"], "linux-aarch64");
+        assert!(r["files"][2]["platform"].is_null(), "the source has no platform");
+        assert_eq!(download_name("v1", "BUILD.txt"), "BUILD.txt");
+    }
 
     /// A pack git made (with deltas) gets the very index `git index-pack` writes.
     #[test]

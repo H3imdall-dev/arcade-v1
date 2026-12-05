@@ -183,6 +183,9 @@ fn json_answer(r: Result<Value, String>) -> PageAnswer {
 /// - `/r/git/items?repo=@owner/name&number=<n>`: its issues and pull requests with their texts (ledger.items);
 /// - `/r/git/blob/<id>`: a blob the ARCADE chain holds, as stored (a manifest, a pack, an index, a text), which the app
 ///   reads git objects from itself.
+/// - `/r/git/releases?repo=@owner/name`: its releases with their downloads (Arcade V1.0's own, from the signed releases
+///   held here: relrepo::releases; other repositories have none yet);
+/// - `/r/git/release-file/<version>/<name>`: one release download, checked against the sha256 its signed record names.
 ///
 /// None for any other path.
 pub fn page_read(node: &crate::node::Node, path: &str, q: &serde_json::Map<String, Value>) -> Option<PageAnswer> {
@@ -222,6 +225,23 @@ pub fn page_read(node: &crate::node::Node, path: &str, q: &serde_json::Map<Strin
                 json_answer(Err("repo required (@owner/name)".into()))
             } else {
                 json_answer(crate::arcledger::items(node, &req))
+            }
+        }
+        // A repository's releases (a code host's Releases): Arcade V1.0's own, from the signed releases held here;
+        // other repositories have none yet.
+        "releases" => {
+            if s("repo").is_some_and(|r| crate::relrepo::is_it(node, &crate::relrepo::plain(&r))) || s("repo").is_none() {
+                json_answer(Ok(crate::relrepo::releases()))
+            } else {
+                json_answer(Ok(serde_json::json!({"repo": s("repo"), "latest": null, "count": 0, "releases": []})))
+            }
+        }
+        r if r.starts_with("release-file/") => {
+            let mut it = r["release-file/".len()..].splitn(2, '/');
+            let (version, name) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+            match crate::relrepo::release_file(version, name) {
+                Ok(body) => PageAnswer { code: 200, ctype: "application/octet-stream", gzip: false, body },
+                Err(e) => json_answer(Err(e)),
             }
         }
         r if r.starts_with("blob/") => {
