@@ -218,6 +218,37 @@ pub fn sender(node: &Node, p: &'static ChainParams) -> Result<(String, Option<St
     Ok((k.address, None, sk))
 }
 
+/// The coins a record or payment from `script` may spend, in the order of preference, each lot adding to the one
+/// before: confirmed coins; then this wallet's change waiting in the pool that nothing holds back; then its change
+/// behind a blob (crate::arcsvc::waiting_outputs_by_blob). The builders pick the largest coins of what they are given,
+/// so the lots are tried in turn ([`build_with`]) and a record only waits behind a blob when nothing else pays for it.
+pub(crate) fn coin_lots(node: &Node, p: &'static ChainParams, script: &[u8]) -> Vec<Vec<arcade_wallet::tx::Utxo>> {
+    let utxo = |(op, value): (arcade_chain::OutPoint, u64)| arcade_wallet::tx::Utxo { outpoint: op, value, script: script.to_vec() };
+    let confirmed = crate::claims::arc_coins(node, p, script);
+    let (clear, behind) = crate::arcsvc::waiting_outputs_by_blob(script);
+    let mut with_clear = confirmed.clone();
+    with_clear.extend(clear.into_iter().map(utxo));
+    let mut all = with_clear.clone();
+    all.extend(behind.into_iter().map(utxo));
+    vec![confirmed, with_clear, all]
+}
+
+/// `build` with the first of `lots` that has enough coins (the last lot's answer when none has).
+pub(crate) fn build_with<T>(lots: &[Vec<arcade_wallet::tx::Utxo>], build: impl Fn(&[arcade_wallet::tx::Utxo]) -> Result<T, arcade_wallet::tx::BuildError>) -> Result<T, arcade_wallet::tx::BuildError> {
+    let mut last = Err(arcade_wallet::tx::BuildError::InsufficientFunds { have: 0, need: 0 });
+    for (i, lot) in lots.iter().enumerate() {
+        // A lot no larger than the one before would only fail the same way.
+        if i > 0 && lot.len() == lots[i - 1].len() {
+            continue;
+        }
+        last = build(lot);
+        if !matches!(last, Err(arcade_wallet::tx::BuildError::InsufficientFunds { .. })) {
+            break;
+        }
+    }
+    last
+}
+
 /// One `arcd` record from the sender's key on ARCADE: `payload` is the whole record after the marker (version, type,
 /// data; tags::claim_payload and the like make it whole). Its txid and fee.
 pub fn send(node: &Node, payload: &[u8]) -> Result<(String, u64), String> {
@@ -232,12 +263,12 @@ pub fn send_on(node: &Node, payload: &[u8]) -> Result<(String, u64, &'static Cha
     let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
     let script = arcade_wallet::keys::p2pkh_script_for(&pk);
     // Confirmed coins first; then this wallet's change still waiting in the pool (a record right after its text's
-    // blob spends the blob's change, so one coin is enough for both: @strawberry/arcade-v1 #7).
-    let mut coins = crate::claims::arc_coins(node, p, &script);
-    coins.extend(crate::arcsvc::waiting_outputs(&script).into_iter().map(|(op, value)| arcade_wallet::tx::Utxo { outpoint: op, value, script: script.clone() }));
+    // blob spends the blob's change, so one coin is enough for both: @strawberry/arcade-v1 #7), the change behind a
+    // blob last ([`coin_lots`]).
+    let lots = coin_lots(node, p, &script);
     let fee_per_kb = 2 * arcade_arc::params::MIN_FEE_PER_KB;
-    let tx = arcade_wallet::tx::build_arcade_with(p, payload, vec![], &sk, &coins, fee_per_kb, arcade_arc::params::DUST,
-        arcade_app::now() as u32, arcade_wallet::tx::ARCADE_CLASS_C_MAX)
+    let tx = build_with(&lots, |coins| arcade_wallet::tx::build_arcade_with(p, payload, vec![], &sk, coins, fee_per_kb, arcade_arc::params::DUST,
+        arcade_app::now() as u32, arcade_wallet::tx::ARCADE_CLASS_C_MAX))
         .map_err(|e| format!("could not build the record's transaction: {e}"))?;
     let (txid, fee) = crate::ownwait::send_arc(node, &tx)?;
     Ok((txid.to_hex(), fee, p))
@@ -250,10 +281,9 @@ pub fn send_paying(node: &Node, payload: &[u8], to: &str, value: u64) -> Result<
     let (_, _, sk) = sender(node, p)?;
     let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
     let script = arcade_wallet::keys::p2pkh_script_for(&pk);
-    let mut coins = crate::claims::arc_coins(node, p, &script);
-    coins.extend(crate::arcsvc::waiting_outputs(&script).into_iter().map(|(op, value)| arcade_wallet::tx::Utxo { outpoint: op, value, script: script.clone() }));
-    let tx = arcade_wallet::tx::build_arcade_with(p, payload, vec![arcade_wallet::tx::TxOutSpec { value, script: to_script }], &sk, &coins,
-        2 * arcade_arc::params::MIN_FEE_PER_KB, arcade_arc::params::DUST, arcade_app::now() as u32, arcade_wallet::tx::ARCADE_CLASS_C_MAX)
+    let lots = coin_lots(node, p, &script);
+    let tx = build_with(&lots, |coins| arcade_wallet::tx::build_arcade_with(p, payload, vec![arcade_wallet::tx::TxOutSpec { value, script: to_script.clone() }], &sk, coins,
+        2 * arcade_arc::params::MIN_FEE_PER_KB, arcade_arc::params::DUST, arcade_app::now() as u32, arcade_wallet::tx::ARCADE_CLASS_C_MAX))
         .map_err(|e| format!("could not build the transaction: {e}"))?;
     let (txid, fee) = crate::ownwait::send_arc(node, &tx)?;
     Ok((txid.to_hex(), fee))
@@ -272,10 +302,9 @@ pub fn pay_with_memo(node: &Node, to: &str, value: u64, memo: &[u8]) -> Result<(
     let (_, _, sk) = sender(node, p)?;
     let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
     let script = arcade_wallet::keys::p2pkh_script_for(&pk);
-    let mut coins = crate::claims::arc_coins(node, p, &script);
-    coins.extend(crate::arcsvc::waiting_outputs(&script).into_iter().map(|(op, value)| arcade_wallet::tx::Utxo { outpoint: op, value, script: script.clone() }));
-    let tx = arcade_wallet::tx::build_arcade_with(p, &arcade_wallet::tx::any_data(memo), vec![arcade_wallet::tx::TxOutSpec { value, script: to_script }], &sk, &coins,
-        2 * arcade_arc::params::MIN_FEE_PER_KB, arcade_arc::params::DUST, arcade_app::now() as u32, arcade_wallet::tx::ARCADE_CLASS_C_MAX)
+    let lots = coin_lots(node, p, &script);
+    let tx = build_with(&lots, |coins| arcade_wallet::tx::build_arcade_with(p, &arcade_wallet::tx::any_data(memo), vec![arcade_wallet::tx::TxOutSpec { value, script: to_script.clone() }], &sk, coins,
+        2 * arcade_arc::params::MIN_FEE_PER_KB, arcade_arc::params::DUST, arcade_app::now() as u32, arcade_wallet::tx::ARCADE_CLASS_C_MAX))
         .map_err(|e| format!("could not build the payment: {e}"))?;
     let (txid, fee) = crate::ownwait::send_arc(node, &tx)?;
     Ok((txid.to_hex(), fee))
@@ -1308,4 +1337,38 @@ pub fn a_contact_add(node: &Node, req: &Value) -> Result<Value, String> {
     let existing = a_contacts(node)?["contacts"].as_array().cloned().unwrap_or_default().into_iter().find(|e| e["addresses"]["arcade"] == a.as_str());
     a_contact_save(node, &json!({"id": existing.as_ref().map(|e| e["id"].clone()), "name": name, "tag": tag, "addresses": addrs,
                                  "note": prof["b"].as_str().unwrap_or(""), "home": card["home"]}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcade_wallet::tx::{BuildError, Utxo};
+
+    fn coin(n: u8, value: u64) -> Utxo {
+        Utxo { outpoint: arcade_chain::OutPoint { txid: arcade_chain::Hash256([n; 32]), vout: 0 }, value, script: vec![n] }
+    }
+
+    /// A record is paid from the first lot that has enough: confirmed coins, then clear change, and the change behind
+    /// a blob only when nothing else covers it, even though that coin is the largest (the builders pick largest first).
+    #[test]
+    fn a_record_spends_change_behind_a_blob_only_when_nothing_else_pays() {
+        let (confirmed, clear, behind) = (coin(1, 500), coin(2, 2_000), coin(3, 1_000_000));
+        let lots = vec![vec![confirmed.clone()], vec![confirmed.clone(), clear.clone()], vec![confirmed.clone(), clear.clone(), behind.clone()]];
+        // Stands in for a builder: takes the largest coin, and needs `need`.
+        let pick = |need: u64| move |coins: &[Utxo]| -> Result<u8, BuildError> {
+            let best = coins.iter().max_by_key(|c| c.value).ok_or(BuildError::InsufficientFunds { have: 0, need })?;
+            if best.value >= need { Ok(best.script[0]) } else { Err(BuildError::InsufficientFunds { have: best.value, need }) }
+        };
+        assert_eq!(build_with(&lots, pick(400)), Ok(1), "the confirmed coin is enough");
+        assert_eq!(build_with(&lots, pick(1_500)), Ok(2), "then clear change, not the big coin behind the blob");
+        assert_eq!(build_with(&lots, pick(50_000)), Ok(3), "behind the blob when only it can pay");
+        assert_eq!(build_with(&lots, pick(5_000_000)), Err(BuildError::InsufficientFunds { have: 1_000_000, need: 5_000_000 }), "the whole wallet's answer when nothing can");
+        // Another error isn't tried again with more coins.
+        assert_eq!(build_with(&lots, |_| Err::<u8, _>(BuildError::TooMuch)), Err(BuildError::TooMuch));
+        // No waiting change at all: one try.
+        let n = std::cell::Cell::new(0);
+        let same = vec![vec![confirmed.clone()], vec![confirmed.clone()], vec![confirmed]];
+        let _ = build_with(&same, |_| { n.set(n.get() + 1); Err::<u8, _>(BuildError::InsufficientFunds { have: 500, need: 900 }) });
+        assert_eq!(n.get(), 1);
+    }
 }
