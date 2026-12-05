@@ -167,7 +167,7 @@ const coinNum = (sats, locale) => (sats / 1e8).toLocaleString(locale, { maximumF
 // The home chain (chains.list, "home"): fees, tips and posts are paid in its coin. Until the
 // list is in, Pepecoin testnet (the default home).
 const HOME = { key: "peptest", name: "Pepecoin testnet", known: false };
-// The default coin (chains.default): the chain the window opens on, ARCADE ID answers with and Activity files this
+// The default coin (chains.default): the chain the window opens on and the one Activity files this
 // arcade's own events under. ARCADE testnet unless the operator picked another (Options, or the startup chooser).
 const DEFAULT = { key: "arctest", name: "ARCADE testnet", known: false };
 async function loadDefault(again) {

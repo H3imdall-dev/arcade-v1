@@ -751,7 +751,7 @@ pub fn hide(node: &Node, key: &str, hide: bool) -> Result<Value, String> {
     Ok(json!({"key": p.key, "hidden": hide, "hidden_chains": list}))
 }
 
-/// The default coin: the chain the window opens on, ARCADE ID answers with, and Activity files this arcade's own
+/// The default coin: the chain the window opens on, and the one Activity files this arcade's own
 /// events under (wallet, tags, faucet, mesh). ARCADE testnet unless the operator picked another (2026-11-28).
 pub const DEFAULT_CHAIN: &str = "arctest";
 const DEFAULT_KEY: &[u8] = b"default_chain";

@@ -1165,8 +1165,9 @@ async function aidSites() {
   box.replaceChildren(...list.map((s) => h("div", { class: "row" }, h("span", {}, `${s.host} · ${s.tag ? "@" + s.tag : s.address}`),
     h("button", { class: "small", onclick: async () => { await api("id.sign_forget", { id: s.id }).catch(() => {}); aidSites(); } }, "Unpair"))));
 }
-// ARCADE ID answers with the default coin's key first (ARCADE testnet unless picked), when it is one it can use.
-loadDefault().then((d) => { const sel = $("w-aid-chain"); if (sel && [...sel.options].some((o) => o.value === d.key)) sel.value = d.key; });
+// A digiid:// code is answered with the DigiByte key unless the person picks another (Digi-ID sites check a DigiByte
+// signature: id.answer's default). The default coin is for this arcade's own codes (arcadesign://, arcadelink://),
+// which name their keys themselves; it is never put in this picker.
 function aidOpen() {
   $("aid-slot").append($("aid-panel"));
   $("aid-modal").hidden = false; aidSites();
