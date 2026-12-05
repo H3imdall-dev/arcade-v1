@@ -909,13 +909,13 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             Ok(v)
         }
         "explorer.dogefeed" | "explorer.dogefeed_tx" | "explorer.dogefeed_inscription" | "explorer.dogefeed_address" | "explorer.dogefeed_keys" => {
-            if x.p.key != "doge" {
-                return Err("DogeFeed (D://) is on Dogecoin; ask with chain doge".into());
-            }
+            let Some(f) = crate::dproto::feed(x.p.key) else {
+                return Err("D:// is DogeFeed on Dogecoin and DigiFeed on DigiByte; ask with chain doge, dgb or dgbtest".into());
+            };
             if cmd != "explorer.dogefeed_keys" {
                 x.need("dogefeed")?;
             }
-            crate::dproto::answer(node, cmd, req)
+            crate::dproto::answer(node, f, cmd, req)
         }
         "explorer.collection_of" => {
             x.need("collections")?;

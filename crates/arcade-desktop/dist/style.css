@@ -808,3 +808,25 @@ details.adv > summary small { font-weight: 400; margin-left: 6px; }
 .toast .t-acts:not(:empty) { display: flex; gap: 8px; margin-top: 8px; }
 .toast .t-x { position: absolute; top: 4px; right: 4px; border: 0; background: none; color: var(--muted); font-size: 18px; line-height: 1; padding: 4px 8px; cursor: pointer; }
 nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-left: 6px; vertical-align: middle; }
+/* Feed (D:// / DogeFeed) view in the Inscribe tab */
+.insc-fcompose, .insc-ftags, .insc-ftip, .insc-freply { width: 100%; box-sizing: border-box; margin: 6px 0; }
+.insc-fcompose, .insc-freply { resize: vertical; }
+.insc-fsec { margin: 16px 0 8px; }
+.insc-feed { display: flex; flex-direction: column; gap: 10px; }
+.insc-fcard { padding: 11px 13px; }
+.insc-fcard.bad { opacity: .72; }
+.insc-fhead { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.insc-fwho { font-weight: 600; }
+.insc-fop { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--accent); }
+.insc-ftext { margin: 6px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.insc-ftag { color: var(--accent); }
+.insc-fref { font-size: 12px; color: var(--muted, #888); margin: 2px 0; }
+.insc-fref code { overflow-wrap: anywhere; }
+.insc-fmedia { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+.insc-fmedia img { max-width: 160px; max-height: 160px; border-radius: 6px; background: var(--bg); }
+.insc-ffoot { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
+.insc-fok { color: #2e9e5b; font-size: 12px; }
+.insc-fbad { color: #c0392b; font-size: 12px; }
+.insc-frow { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.insc-fact { margin-top: 6px; }
+.insc-fact textarea, .insc-fact input { width: 100%; box-sizing: border-box; }

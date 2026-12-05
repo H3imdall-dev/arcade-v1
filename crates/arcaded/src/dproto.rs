@@ -74,8 +74,63 @@ impl Registrar {
     }
 }
 
+#[cfg(test)]
 fn doge() -> &'static ChainParams {
     by_key("doge").expect("Dogecoin")
+}
+
+/// A chain D:// is written on. DogeFeed on Dogecoin is DogeFeed's own (its registrar keys from dogefeed.app count
+/// here). DigiFeed on DigiByte (and its testnet) is ours (2026-12-05): the same records with map.app "digifeed" and
+/// aip.alg "DGB_ECDSA", signed as DigiByte signs messages, every arcade its own registrar, the same amounts in DGB
+/// (0.1 to the registrar, 1 in all for a like, branch or follow, tips 90/10).
+#[derive(Debug)]
+pub struct Feed {
+    pub key: &'static str,
+    pub name: &'static str,
+    /// map.app of its records.
+    pub app: &'static str,
+    /// aip.alg of its records.
+    pub alg: &'static str,
+    /// How its chain signs a message (the author's aip.sig, a registrar's att).
+    pub magic: &'static str,
+    /// The coin's ticker and its chain's name, for what the arcade says.
+    pub coin: &'static str,
+    pub chain_name: &'static str,
+    /// DogeFeed's own registrars (dogefeed.app) and its legacy v0.3 records count only on Dogecoin.
+    pub dogefeed: bool,
+    /// Where the operator's choices (its fee address, registrars added) are kept: Dogecoin keeps the first names.
+    meta: &'static str,
+}
+
+pub static FEEDS: [Feed; 3] = [
+    Feed { key: "doge", name: "DogeFeed", app: "dogefeed", alg: "DOGE_ECDSA", magic: MAGIC, coin: "DOGE",
+           chain_name: "Dogecoin", dogefeed: true, meta: "" },
+    Feed { key: "dgb", name: "DigiFeed", app: "digifeed", alg: "DGB_ECDSA", magic: DGB_MAGIC, coin: "DGB",
+           chain_name: "DigiByte", dogefeed: false, meta: ":dgb" },
+    Feed { key: "dgbtest", name: "DigiFeed", app: "digifeed", alg: "DGB_ECDSA", magic: DGB_MAGIC, coin: "DGB",
+           chain_name: "DigiByte testnet", dogefeed: false, meta: ":dgbtest" },
+];
+
+const DGB_MAGIC: &str = "DigiByte Signed Message:\n";
+
+/// The feed on a chain, if D:// is written there.
+pub fn feed(key: &str) -> Option<&'static Feed> {
+    FEEDS.iter().find(|f| f.key == key)
+}
+
+/// The feed a request names by `chain` (Dogecoin when it names none).
+pub fn feed_of(req: &Value) -> Result<&'static Feed, String> {
+    let k = req["chain"].as_str().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).unwrap_or_else(|| "doge".into());
+    feed(&k).ok_or_else(|| format!("D:// is DogeFeed on Dogecoin (chain doge) and DigiFeed on DigiByte (chain dgb or dgbtest), not on {k}"))
+}
+
+impl Feed {
+    pub fn params(&self) -> &'static ChainParams {
+        by_key(self.key).expect("a feed's chain")
+    }
+    fn meta_key(&self, base: &[u8]) -> Vec<u8> {
+        [base, self.meta.as_bytes()].concat()
+    }
 }
 
 fn meta_get(node: &Node, k: &[u8]) -> Option<Vec<u8>> {
@@ -91,12 +146,13 @@ pub fn kid_of(pubkey: &[u8]) -> String {
     format!("arc-{}", &hex::encode(arcade_chain::hash::hash160(pubkey))[..20])
 }
 
-/// This arcade's registrar: its key, kid and fee address (the operator's choice, else its own Dogecoin address).
-pub fn own(node: &Node) -> Result<(Registrar, arcade_wallet::SecretKey), String> {
-    let p = doge();
+/// This arcade's registrar on a feed: its key on that chain, kid and fee address (the operator's choice, else its
+/// own address on that chain).
+pub fn own(node: &Node, f: &Feed) -> Result<(Registrar, arcade_wallet::SecretKey), String> {
+    let p = f.params();
     let (k, sk) = node.app.tag_key(p, OWN_INDEX).map_err(|e| format!("this arcade has no wallet to sign with: {e}"))?;
     let pubkey = hex::decode(&k.pubkey).map_err(|e| e.to_string())?;
-    let fee = meta_get(node, META_FEE_TO).and_then(|v| String::from_utf8(v).ok()).filter(|a| !a.is_empty())
+    let fee = meta_get(node, &f.meta_key(META_FEE_TO)).and_then(|v| String::from_utf8(v).ok()).filter(|a| !a.is_empty())
         .or_else(|| node.app.tag_key(p, 0).ok().map(|(t, _)| t.address))
         .unwrap_or_else(|| k.address.clone());
     let r = Registrar { kid: kid_of(&pubkey), pubkey, address: k.address, fee_address: fee,
@@ -121,25 +177,27 @@ fn dogefeed_registrars(node: &Node) -> Vec<Registrar> {
     out
 }
 
-/// Whether the dogefeed index is on here (Dogecoin installed with it).
-pub fn on(node: &Node) -> bool {
-    node.extra.lock().unwrap().get("doge").is_some_and(|r| r.indexes.iter().any(|i| i == "dogefeed"))
+/// Whether the dogefeed (D://) index is on here for a feed's chain (installed with it).
+pub fn on(node: &Node, f: &Feed) -> bool {
+    node.extra.lock().unwrap().get(f.key).is_some_and(|r| r.indexes.iter().any(|i| i == "dogefeed"))
 }
 
 static WELL_KNOWN_TRIED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// DogeFeed's .well-known, fetched once a day while the dogefeed index is on (its keys rotate by new kids).
 pub fn run(node: std::sync::Arc<Node>) {
-    let mut handles_at: Option<Instant> = None;
+    let mut handles_at: HashMap<&'static str, Instant> = HashMap::new();
     loop {
         let kept: Value = meta_get(&node, META_WELL_KNOWN).and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or(Value::Null);
         let age = arcade_app::now().saturating_sub(kept["at"].as_u64().unwrap_or(0));
-        // Handles: as soon as the index is on after a start, then every half hour (one pass over ~730k winning names).
-        if on(&node) && handles_at.is_none_or(|t| t.elapsed() > Duration::from_secs(1800)) {
-            refresh_handles(&node);
-            handles_at = Some(Instant::now());
+        // Handles: as soon as a feed's index is on after a start, then every half hour (one pass over the winning names).
+        for f in &FEEDS {
+            if on(&node, f) && handles_at.get(f.key).is_none_or(|t| t.elapsed() > Duration::from_secs(1800)) {
+                refresh_handles(&node, f);
+                handles_at.insert(f.key, Instant::now());
+            }
         }
-        if on(&node) && age > 86_400 && WELL_KNOWN_TRIED.lock().unwrap().is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
+        if on(&node, &FEEDS[0]) && age > 86_400 && WELL_KNOWN_TRIED.lock().unwrap().is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
             *WELL_KNOWN_TRIED.lock().unwrap() = Some(Instant::now());
             let got = ureq::get(WELL_KNOWN).timeout(Duration::from_secs(20)).set("user-agent", "arcade/1.0").call()
                 .ok().and_then(|r| r.into_json::<Value>().ok());
@@ -151,21 +209,21 @@ pub fn run(node: std::sync::Arc<Node>) {
     }
 }
 
-fn added(node: &Node) -> Vec<Registrar> {
-    let v: Value = meta_get(node, META_ADDED).and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or(json!([]));
+fn added(node: &Node, f: &Feed) -> Vec<Registrar> {
+    let v: Value = meta_get(node, &f.meta_key(META_ADDED)).and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or(json!([]));
     v.as_array().into_iter().flatten().filter_map(|k| Some(Registrar {
         kid: k["kid"].as_str()?.into(), pubkey: hex::decode(k["pubkey"].as_str()?).ok()?, address: k["address"].as_str()?.into(),
         fee_address: k["fee_address"].as_str()?.into(), name: k["name"].as_str().unwrap_or("").into(), source: "added".into(),
     })).collect()
 }
 
-/// Every registrar a record may be stamped by.
-pub fn registrars(node: &Node) -> Vec<Registrar> {
-    let mut v = dogefeed_registrars(node);
-    if let Ok((r, _)) = own(node) {
+/// Every registrar a record on a feed may be stamped by: DogeFeed's (on Dogecoin), this arcade's, the operator's.
+pub fn registrars(node: &Node, f: &Feed) -> Vec<Registrar> {
+    let mut v = if f.dogefeed { dogefeed_registrars(node) } else { Vec::new() };
+    if let Ok((r, _)) = own(node, f) {
         v.push(r);
     }
-    for r in added(node) {
+    for r in added(node, f) {
         if !v.iter().any(|x| x.kid == r.kid) {
             v.push(r);
         }
@@ -207,8 +265,8 @@ pub fn att_message(rec: &Value) -> String {
     format!("D://-att:v1:{}", hex::encode(arcade_chain::hash::sha256(s.as_bytes())))
 }
 
-fn verify_msg(address: &str, sig: &str, message: &str) -> bool {
-    arcade_wallet::keys::verifymessage(address, sig, MAGIC, message)
+fn verify_msg(f: &Feed, address: &str, sig: &str, message: &str) -> bool {
+    arcade_wallet::keys::verifymessage(address, sig, f.magic, message)
 }
 
 /// A paid action's registrar digest (the guide, §3): sha256 of "D://-att:v1:" || op byte || full target ||
@@ -249,21 +307,22 @@ pub fn sign_digest(sk: &arcade_wallet::SecretKey, digest: &[u8; 32]) -> [u8; 64]
 
 // ---------------- reading the index ----------------
 
-/// The dogefeed index's rows on one chain store, and that chain's tip (for confirmations).
+/// The dogefeed index's rows on one feed's chain store, and that chain's tip (for confirmations).
 pub struct Rows {
     store: std::sync::Arc<arcade_store::Store>,
     c: u16,
     tip: u32,
+    f: &'static Feed,
 }
 
 impl Rows {
-    fn new(node: &Node) -> Self {
-        let c = doge().chain_no;
-        Rows { store: node.chain.store(c), c, tip: node.chain.tip(c).ok().flatten().map(|t| t.height).unwrap_or(0) }
+    fn new(node: &Node, f: &'static Feed) -> Self {
+        let c = f.params().chain_no;
+        Rows { store: node.chain.store(c), c, tip: node.chain.tip(c).ok().flatten().map(|t| t.height).unwrap_or(0), f }
     }
     #[cfg(test)]
-    fn of(store: std::sync::Arc<arcade_store::Store>, tip: u32) -> Self {
-        Rows { store, c: doge().chain_no, tip }
+    fn of(store: std::sync::Arc<arcade_store::Store>, tip: u32, f: &'static Feed) -> Self {
+        Rows { store, c: f.params().chain_no, tip, f }
     }
     fn rec_at(&self, at: &[u8]) -> Option<Value> {
         let k = KeyBuf::new().u16(self.c).bytes(at).done();
@@ -310,18 +369,18 @@ fn earlier(a: &Value, b: &Value) -> bool {
 }
 
 /// One record judged: the guide's event fields plus what an explorer shows, `valid` and, when not, `reason`.
-pub fn judge(node: &Node, rec: &Value) -> Value {
+pub fn judge(node: &Node, f: &'static Feed, rec: &Value) -> Value {
     static CACHE: Mutex<Option<HashMap<String, (Instant, Value)>>> = Mutex::new(None);
-    let txid = rec["txid"].as_str().unwrap_or("").to_string();
+    let txid = format!("{}:{}", f.key, rec["txid"].as_str().unwrap_or(""));
     if let Some((t, v)) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&txid) {
         if t.elapsed() < Duration::from_secs(120) {
             let mut v = v.clone();
-            confirmations(node, &mut v);
+            confirmations(node, f, &mut v);
             return v;
         }
     }
-    let rows = Rows::new(node);
-    let mut ev = judge_with(&rows, &registrars(node), rec);
+    let rows = Rows::new(node, f);
+    let mut ev = judge_with(&rows, &registrars(node, f), rec);
     let mut c = CACHE.lock().unwrap();
     let m = c.get_or_insert_with(HashMap::new);
     if m.len() > 20_000 {
@@ -329,7 +388,7 @@ pub fn judge(node: &Node, rec: &Value) -> Value {
     }
     m.insert(txid, (Instant::now(), ev.clone()));
     drop(c);
-    confirmations(node, &mut ev);
+    confirmations(node, f, &mut ev);
     ev
 }
 
@@ -342,8 +401,8 @@ pub fn judge_with(rows: &Rows, regs: &[Registrar], rec: &Value) -> Value {
     ev
 }
 
-fn confirmations(node: &Node, ev: &mut Value) {
-    let tip = node.chain.tip(doge().chain_no).ok().flatten().map(|t| t.height).unwrap_or(0);
+fn confirmations(node: &Node, f: &Feed, ev: &mut Value) {
+    let tip = node.chain.tip(f.params().chain_no).ok().flatten().map(|t| t.height).unwrap_or(0);
     let n = (tip + 1).saturating_sub(ev["height"].as_u64().unwrap_or(u64::MAX).min(u32::MAX as u64) as u32);
     ev["confirmations"] = json!(n);
     ev["status"] = json!(if n >= CONFIRMED { "confirmed" } else { "pending" });
@@ -413,6 +472,10 @@ fn judge_inscribed(rows: &Rows, regs: &[Registrar], rec: &Value) -> Value {
     let target = map["reply"].as_str().or(map["quote"].as_str()).or(map["ref"].as_str()).map(String::from)
         .or_else(|| map["pay"].as_str().map(String::from)).or_else(|| map["key"].as_str().map(String::from));
     ev["target"] = json!(target);
+    let f = rows.f;
+    if legacy && !f.dogefeed {
+        return bad(ev, format!("a v0.3 record is DogeFeed's, on Dogecoin; not {}", f.name));
+    }
     if legacy {
         // v0.3: "dogefeed:v2:" + op + ":" + JCS(record without sig/att), attested "dogefeed-att:v2:" + sha256hex(signed + sig).
         let mut r = body.clone();
@@ -422,35 +485,35 @@ fn judge_inscribed(rows: &Rows, regs: &[Registrar], rec: &Value) -> Value {
         }
         let signed = format!("dogefeed:v2:{}:{}", body["op"].as_str().unwrap_or(""), jcs(&r));
         let sig = body["sig"].as_str().unwrap_or("");
-        if !verify_msg(&author, sig, &signed) {
+        if !verify_msg(f, &author, sig, &signed) {
             return bad(ev, "the author's signature does not verify");
         }
         let msg = format!("dogefeed-att:v2:{}", hex::encode(arcade_chain::hash::sha256((signed + sig).as_bytes())));
         let kid = body["att"]["kid"].as_str().unwrap_or("");
-        match regs.iter().find(|r| r.kid == kid && verify_msg(&r.address, body["att"]["sig"].as_str().unwrap_or(""), &msg)) {
+        match regs.iter().find(|r| r.kid == kid && verify_msg(f, &r.address, body["att"]["sig"].as_str().unwrap_or(""), &msg)) {
             Some(r) => ev["registrar"] = r.view(),
             None => return bad(ev, "no known registrar attests it"),
         }
         return ev;
     }
     // 1. Shape.
-    if map["app"] != "dogefeed" {
-        return bad(ev, "map.app is not \"dogefeed\"");
+    if map["app"] != f.app {
+        return bad(ev, format!("map.app is not \"{}\"", f.app));
     }
     if !["post", "comment", "quote", "edit", "keylink"].contains(&ty) {
         return bad(ev, "map.type is not a D:// inscription type");
     }
-    if body["aip"]["alg"] != "DOGE_ECDSA" {
-        return bad(ev, "aip.alg is not DOGE_ECDSA");
+    if body["aip"]["alg"] != f.alg {
+        return bad(ev, format!("aip.alg is not {}", f.alg));
     }
     // 2. The author's signature.
-    if !verify_msg(&author, body["aip"]["sig"].as_str().unwrap_or(""), &signed_string(body)) {
+    if !verify_msg(f, &author, body["aip"]["sig"].as_str().unwrap_or(""), &signed_string(body)) {
         return bad(ev, "the author's signature does not verify");
     }
     // 3. The registrar's signature.
     let kid = body["att"]["kid"].as_str().unwrap_or("");
     let msg = att_message(body);
-    let Some(reg) = regs.iter().find(|r| r.kid == kid && verify_msg(&r.address, body["att"]["sig"].as_str().unwrap_or(""), &msg)) else {
+    let Some(reg) = regs.iter().find(|r| r.kid == kid && verify_msg(f, &r.address, body["att"]["sig"].as_str().unwrap_or(""), &msg)) else {
         return bad(ev, if kid.is_empty() { "no registrar stamp (att)".to_string() } else { format!("no known registrar {kid} attests it") });
     };
     ev["registrar"] = reg.view();
@@ -459,7 +522,7 @@ fn judge_inscribed(rows: &Rows, regs: &[Registrar], rec: &Value) -> Value {
     let fee = outs.iter().filter(|o| out_addr(o) == Some(reg.fee_address.as_str())).map(out_value).sum::<u64>();
     ev["fee"] = json!(fee);
     if fee < FEE {
-        return bad(ev, format!("the reveal does not pay 0.1 DOGE to {}'s fee address", reg.name));
+        return bad(ev, format!("the reveal does not pay 0.1 {} to {}'s fee address", f.coin, reg.name));
     }
     // 5. The author payout for a comment or a quote.
     if ty == "comment" || ty == "quote" {
@@ -474,7 +537,7 @@ fn judge_inscribed(rows: &Rows, regs: &[Registrar], rec: &Value) -> Value {
         ev["recipient"] = json!(to);
         ev["amount"] = json!(paid);
         if paid < DUST {
-            return bad(ev, "the parent's author is not paid (at least 0.01 DOGE)");
+            return bad(ev, format!("the parent's author is not paid (at least 0.01 {})", f.coin));
         }
     }
     // An edit counts only from the original's author (or a key linked to it).
@@ -556,9 +619,9 @@ fn judge_action(rows: &Rows, regs: &[Registrar], rec: &Value) -> Value {
             if candidates.is_empty() {
                 ev["target"] = json!(format!("{}…i{}", hex::encode(&t11[..10]), t11[10]));
                 return bad(ev, if t11[10] != 0 {
-                    "its target is not an inscribed D:// post (a post DogeFeed keeps off chain can't be checked here)"
+                    format!("its target is not an inscribed D:// post (a post {} keeps off chain can't be checked here)", rows.f.name)
                 } else {
-                    "its target is not a D:// post here"
+                    "its target is not a D:// post here".to_string()
                 });
             }
         }
@@ -626,10 +689,11 @@ fn judge_action(rows: &Rows, regs: &[Registrar], rec: &Value) -> Value {
             ev["amount"] = json!(amount);
             ev["recipient"] = json!(if matches!(op, 6 | 7) { Value::Null } else { json!(to) });
             if !amounts_ok {
+                let coin = rows.f.coin;
                 return bad(ev, match op {
-                    4 | 5 => "the split is not 90% to the author and 10% to the registrar",
-                    1..=3 => "it does not pay the registrar 0.1 DOGE and the author at least 0.01",
-                    _ => "it does not pay the registrar 0.1 DOGE",
+                    4 | 5 => "the split is not 90% to the author and 10% to the registrar".to_string(),
+                    1..=3 => format!("it does not pay the registrar 0.1 {coin} and the author at least 0.01"),
+                    _ => format!("it does not pay the registrar 0.1 {coin}"),
                 });
             }
             let acct = account_of(rows, regs, &author, ty, rec);
@@ -647,17 +711,19 @@ fn judge_action(rows: &Rows, regs: &[Registrar], rec: &Value) -> Value {
 
 /// Every winning `.dogefeed` name (the names index's "spec" reading: the earliest valid name inscription wins) by
 /// its holder now, read in one pass in the background ([`refresh_handles`]); lookups only read this map.
-static HANDLES: Mutex<Option<HashMap<String, Vec<String>>>> = Mutex::new(None);
+static HANDLES: Mutex<Option<HashMap<&'static str, HashMap<String, Vec<String>>>>> = Mutex::new(None);
 
-/// One pass over the names index's winning claims: the `.dogefeed` names and who holds each now.
-pub fn refresh_handles(node: &Node) {
-    let p = doge();
+/// One pass over a feed's chain's names index's winning claims: its handle names (`.dogefeed` on Dogecoin,
+/// `.digifeed` on DigiByte) and who holds each now.
+pub fn refresh_handles(node: &Node, f: &'static Feed) {
+    let p = f.params();
     let c = p.chain_no;
+    let suffix = format!(".{}", f.app);
     let mut wins: Vec<(String, String)> = Vec::new();
     let prefix = KeyBuf::new().u16(c).u8(0).done(); // reading 0: "spec"
     let _ = node.chain.store(c).read(|r| r.for_each_prefix(arcade_ledger::names::WIN, &prefix, |k, v| {
         if let Ok(name) = std::str::from_utf8(&k[prefix.len()..]) {
-            if name.ends_with(".dogefeed") && name.len() > ".dogefeed".len() && v.len() == 44 {
+            if name.ends_with(&suffix) && name.len() > suffix.len() && v.len() == 44 {
                 wins.push((name.to_string(), arcade_ledger::ord::iid_str(&v[8..])));
             }
         }
@@ -669,20 +735,25 @@ pub fn refresh_handles(node: &Node) {
             by_holder.entry(owner).or_default().push(name);
         }
     }
-    *HANDLES.lock().unwrap() = Some(by_holder);
+    HANDLES.lock().unwrap().get_or_insert_with(HashMap::new).insert(f.key, by_holder);
 }
 
 /// An address's DogeFeed handle as the chain says it: the one winning `.dogefeed` name it holds. An address holding
 /// several (a wallet keeping names for others) names none: nothing on chain says which is its own. Handles DogeFeed
 /// keeps off chain aren't known here. Needs the ord and names indexes on Dogecoin; the map is rebuilt every half hour.
 pub fn handle_of(_node: &Node, address: &str) -> Option<String> {
-    one_name(HANDLES.lock().unwrap().as_ref()?, address)
+    handle_in(&FEEDS[0], address)
+}
+
+/// An address's handle on a feed (its one winning `.dogefeed` / `.digifeed` name).
+pub fn handle_in(f: &Feed, address: &str) -> Option<String> {
+    one_name(HANDLES.lock().unwrap().as_ref()?.get(f.key)?, address)
 }
 
 /// DogeFeed names holding `q`, with their holder's Dogecoin address (each holder's one name, as [`handle_of`]).
 pub fn handles_matching(q: &str, most: usize) -> Vec<(String, String)> {
     let g = HANDLES.lock().unwrap();
-    let Some(map) = g.as_ref() else { return Vec::new() };
+    let Some(map) = g.as_ref().and_then(|m| m.get("doge")) else { return Vec::new() };
     map.iter().filter_map(|(a, names)| match names.as_slice() {
         [one] if one.contains(q) => Some((a.clone(), one.clone())),
         _ => None,
@@ -698,15 +769,15 @@ fn one_name(by_holder: &HashMap<String, Vec<String>>, address: &str) -> Option<S
 }
 
 /// Handles beside the addresses a record names (author, account, recipient, a followed target).
-fn with_handles(node: &Node, ev: &mut Value) {
+fn with_handles(f: &Feed, ev: &mut Value) {
     for (k, h) in [("author", "handle"), ("account", "account_handle"), ("recipient", "recipient_handle")] {
         if let Some(a) = ev[k].as_str().map(String::from) {
-            ev[h] = json!(handle_of(node, &a));
+            ev[h] = json!(handle_in(f, &a));
         }
     }
     if ev["type"] == "follow" {
         if let Some(a) = ev["target"].as_str().map(String::from) {
-            ev["target_handle"] = json!(handle_of(node, &a));
+            ev["target_handle"] = json!(handle_in(f, &a));
         }
     }
 }
@@ -740,10 +811,10 @@ fn page(node: &Node, rows: &Rows, table: &str, prefix: &[u8], req: &Value, keep:
             scanned += 1;
             after = Some(a.clone());
             let Some(rec) = rows.rec_at(&a) else { continue };
-            let ev = judge(node, &rec);
+            let ev = judge(node, rows.f, &rec);
             if (all || ev["valid"] == true) && want.as_ref().is_none_or(|w| w.iter().any(|t| ev["type"] == t.as_str())) && keep(&ev) {
                 let mut ev = ev;
-                with_handles(node, &mut ev);
+                with_handles(rows.f, &mut ev);
                 items.push(ev);
                 if items.len() >= limit {
                     next = dp::at_of(&a).map(|(h, p)| format!("{h}:{p}"));
@@ -762,8 +833,8 @@ fn page(node: &Node, rows: &Rows, table: &str, prefix: &[u8], req: &Value, keep:
 fn counts(node: &Node, rows: &Rows, iid: &str) -> Value {
     let Some((t, i)) = dp::parse_iid(iid) else { return Value::Null };
     let prefix = [&[b'p'][..], &dp::post_target(&t, i)[..]].concat();
-    let mut c = json!({"likes": 0, "branches": 0, "quotes": 0, "comments": 0, "tips": {"n": 0, "doge": "0"},
-                       "reveals": {"n": 0, "doge": "0"}});
+    let mut c = json!({"likes": 0, "branches": 0, "quotes": 0, "comments": 0, "tips": {"n": 0, "doge": "0", "coins": "0"},
+                       "reveals": {"n": 0, "doge": "0", "coins": "0"}});
     let (mut tip_k, mut rev_k) = (0u64, 0u64);
     let mut deleted = false;
     let mut latest_edit: Option<Value> = None;
@@ -772,7 +843,7 @@ fn counts(node: &Node, rows: &Rows, iid: &str) -> Value {
     ats.reverse(); // oldest first
     for a in ats {
         let Some(rec) = rows.rec_at(&a) else { continue };
-        let ev = judge(node, &rec);
+        let ev = judge(node, rows.f, &rec);
         if ev["valid"] != true || ev["target"].as_str() != Some(iid) {
             continue;
         }
@@ -801,8 +872,11 @@ fn counts(node: &Node, rows: &Rows, iid: &str) -> Value {
             _ => {}
         }
     }
-    c["tips"]["doge"] = json!(koinu(tip_k));
-    c["reveals"]["doge"] = json!(koinu(rev_k));
+    // "doge" as DogeFeed's readers name it; "coins" on every feed (DGB on DigiFeed).
+    for (k, n) in [("tips", tip_k), ("reveals", rev_k)] {
+        c[k]["doge"] = json!(koinu(n));
+        c[k]["coins"] = json!(koinu(n));
+    }
     json!({"counts": c, "deleted": deleted, "latestEdit": latest_edit})
 }
 
@@ -811,14 +885,14 @@ fn koinu(k: u64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// The Explorer's reads (explorer.dogefeed*), for Dogecoin with the dogefeed index on.
-pub fn answer(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
-    let rows = Rows::new(node);
+/// The Explorer's reads (explorer.dogefeed*) on a feed's chain (Dogecoin or DigiByte) with the dogefeed index on.
+pub fn answer(node: &Node, f: &'static Feed, cmd: &str, req: &Value) -> Result<Value, String> {
+    let rows = Rows::new(node, f);
     match cmd {
         "explorer.dogefeed_keys" => {
-            let regs = registrars(node);
+            let regs = registrars(node, f);
             Ok(json!({"registrars": regs.iter().map(Registrar::view).collect::<Vec<_>>(), "fee": koinu(FEE),
-                      "confirmations": CONFIRMED}))
+                      "confirmations": CONFIRMED, "feed": f.name, "app": f.app, "coin": f.coin}))
         }
         "explorer.dogefeed" => {
             let mut v = page(node, &rows, dp::REC, &[], req, |_| true);
@@ -836,16 +910,16 @@ pub fn answer(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
         "explorer.dogefeed_tx" => {
             let txid = req["txid"].as_str().ok_or("give a txid")?.trim().to_lowercase();
             let rec = rows.by_txid(&txid).ok_or("that transaction holds no D:// record")?;
-            let mut v = judge(node, &rec);
-            with_handles(node, &mut v);
+            let mut v = judge(node, f, &rec);
+            with_handles(f, &mut v);
             Ok(v)
         }
         "explorer.dogefeed_inscription" => {
             let id = req["id"].as_str().ok_or("give an inscription id")?.trim().to_lowercase();
             let (t, _) = dp::parse_iid(&id).ok_or("that is no inscription id")?;
             let rec = rows.by_txid(&hex::encode(t)).ok_or("that inscription is no D:// record")?;
-            let mut v = judge(node, &rec);
-            with_handles(node, &mut v);
+            let mut v = judge(node, f, &rec);
+            with_handles(f, &mut v);
             let c = counts(node, &rows, &id);
             v["counts"] = c["counts"].clone();
             v["deleted"] = c["deleted"].clone();
@@ -863,7 +937,7 @@ pub fn answer(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             let dir = req["direction"].as_str().unwrap_or("out");
             let table = if dir == "in" { dp::BY_PAID } else { dp::BY_AUTHOR };
             let prefix = KeyBuf::new().var(a.as_bytes()).done();
-            let mut v = json!({"address": a, "handle": handle_of(node, &a)});
+            let mut v = json!({"address": a, "handle": handle_in(f, &a)});
             if req["counts"] != false {
                 v["counts"] = address_counts(node, &rows, &a);
             }
@@ -889,7 +963,7 @@ fn address_counts(node: &Node, rows: &Rows, a: &str) -> Value {
     let prefix = KeyBuf::new().var(a.as_bytes()).done();
     for at in rows.list(dp::BY_AUTHOR, &prefix, None, 5000) {
         let Some(rec) = rows.rec_at(&at) else { continue };
-        let ev = judge(node, &rec);
+        let ev = judge(node, rows.f, &rec);
         if ev["valid"] != true {
             continue;
         }
@@ -907,7 +981,7 @@ fn address_counts(node: &Node, rows: &Rows, a: &str) -> Value {
     }
     for at in rows.list(dp::BY_PAID, &prefix, None, 5000) {
         let Some(rec) = rows.rec_at(&at) else { continue };
-        let ev = judge(node, &rec);
+        let ev = judge(node, rows.f, &rec);
         if ev["valid"] != true || ev["recipient"].as_str() != Some(a) {
             continue;
         }
@@ -929,36 +1003,54 @@ fn address_counts(node: &Node, rows: &Rows, a: &str) -> Value {
     Value::Object(c)
 }
 
-/// /.well-known/dogefeed.json for this arcade, in DogeFeed's own format: this arcade's registrar key and fee address.
-pub fn well_known(node: &Node) -> Value {
-    let me = own(node).ok().map(|(r, _)| r);
-    json!({
-        "protocol": "dogefeed", "version": 2, "ops": ["TIP", "REVEAL"], "attestation_keys": [],
-        "dproto": {
-            "protocol": "D://", "version": 1, "app": "dogefeed",
+/// /.well-known/dogefeed.json (DogeFeed's own format) or /.well-known/digifeed.json for this arcade: its registrar
+/// key and fee address on that feed (DigiFeed's also names its testnet registrar).
+pub fn well_known(node: &Node, f: &Feed) -> Value {
+    let doc = |f: &Feed| {
+        let me = own(node, f).ok().map(|(r, _)| r);
+        json!({
+            "protocol": "D://", "version": 1, "app": f.app, "chain": f.key,
             "registrar_keys": me.iter().map(|r| json!({"kid": r.kid, "pubkey": hex::encode(&r.pubkey), "address": r.address})).collect::<Vec<_>>(),
             "fee_address": me.as_ref().map(|r| r.fee_address.clone()),
-        },
-        "arcade": {"node": node.id_hex(), "name": me.as_ref().map(|r| r.name.clone())},
+        })
+    };
+    let name = own(node, f).ok().map(|(r, _)| r.name);
+    if f.dogefeed {
+        let mut d = doc(f);
+        if let Some(o) = d.as_object_mut() {
+            o.remove("chain");
+        }
+        return json!({
+            "protocol": "dogefeed", "version": 2, "ops": ["TIP", "REVEAL"], "attestation_keys": [],
+            "dproto": d,
+            "arcade": {"node": node.id_hex(), "name": name},
+        });
+    }
+    json!({
+        "protocol": "digifeed", "dproto": doc(f),
+        "testnet": FEEDS.iter().find(|t| t.key == "dgbtest").map(doc),
+        "arcade": {"node": node.id_hex(), "name": name},
     })
 }
 
-/// `dogefeed.registrar {fee_address?}` (admin): this arcade's registrar, and where its fees go.
+/// `dogefeed.registrar {chain?, fee_address?}` (admin): this arcade's registrar on a feed, and where its fees go.
 pub fn registrar(node: &Node, req: &Value) -> Result<Value, String> {
+    let f = feed_of(req)?;
     if let Some(a) = req["fee_address"].as_str() {
         let a = a.trim();
-        if !a.is_empty() && arcade_ledger::address::script_for_address(doge(), a).is_none() {
-            return Err(format!("{a} is not a Dogecoin address"));
+        if !a.is_empty() && arcade_ledger::address::script_for_address(f.params(), a).is_none() {
+            return Err(format!("{a} is not a {} address", f.chain_name));
         }
-        meta_put(node, META_FEE_TO, a.as_bytes())?;
+        meta_put(node, &f.meta_key(META_FEE_TO), a.as_bytes())?;
     }
-    Ok(own(node)?.0.view())
+    Ok(own(node, f)?.0.view())
 }
 
 /// `dogefeed.registrars_add {kid, pubkey, address, fee_address, name?}` / `dogefeed.registrars_remove {kid}` (admin):
 /// other registrars (arcades) whose stamps count here.
 pub fn registrars_edit(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
-    let mut list: Vec<Value> = meta_get(node, META_ADDED).and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
+    let f = feed_of(req)?;
+    let mut list: Vec<Value> = meta_get(node, &f.meta_key(META_ADDED)).and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
     let kid = req["kid"].as_str().ok_or("name the registrar's kid")?.trim().to_string();
     list.retain(|r| r["kid"] != kid.as_str());
     if cmd == "dogefeed.registrars_add" {
@@ -970,8 +1062,8 @@ pub fn registrars_edit(node: &Node, cmd: &str, req: &Value) -> Result<Value, Str
             return Err("that address is not the pubkey's".into());
         }
         let fee = req["fee_address"].as_str().ok_or("give its fee address")?.trim();
-        if arcade_ledger::address::script_for_address(doge(), fee).is_none() {
-            return Err(format!("{fee} is not a Dogecoin address"));
+        if arcade_ledger::address::script_for_address(f.params(), fee).is_none() {
+            return Err(format!("{fee} is not a {} address", f.chain_name));
         }
         if kid.is_empty() || kid.len() > 32 {
             return Err("a kid is 1 to 32 characters".into());
@@ -979,8 +1071,8 @@ pub fn registrars_edit(node: &Node, cmd: &str, req: &Value) -> Result<Value, Str
         list.push(json!({"kid": kid, "pubkey": hex::encode(&pubkey), "address": addr, "fee_address": fee,
                          "name": req["name"].as_str().unwrap_or("")}));
     }
-    meta_put(node, META_ADDED, Value::Array(list).to_string().as_bytes())?;
-    Ok(json!({"registrars": registrars(node).iter().map(Registrar::view).collect::<Vec<_>>()}))
+    meta_put(node, &f.meta_key(META_ADDED), Value::Array(list).to_string().as_bytes())?;
+    Ok(json!({"registrars": registrars(node, f).iter().map(Registrar::view).collect::<Vec<_>>()}))
 }
 
 #[cfg(test)]
@@ -1005,12 +1097,12 @@ mod tests {
 
     #[test]
     fn a_tip_on_one_arcades_word_says_so() {
-        let t = crate::sitesvc::tests::setup();
-        let c = author_caution(&t.node, "DAuthor", Trust::Yellow, "tipping").expect("a caution on one source");
+        let _t = crate::sitesvc::tests::setup();
+        let c = author_caution(&FEEDS[0], "DAuthor", Trust::Yellow, "tipping").expect("a caution on one source");
         assert_eq!(c["level"], "yellow");
         assert_eq!(c["note"], "Only one arcade says DAuthor wrote this post. Double-check the recipient before tipping.");
         // This arcade's own index, or two arcades agreeing: nothing to say.
-        assert!(author_caution(&t.node, "DAuthor", Trust::Green, "tipping").is_none());
+        assert!(author_caution(&FEEDS[0], "DAuthor", Trust::Green, "tipping").is_none());
     }
 
     #[test]
@@ -1036,11 +1128,11 @@ mod tests {
             let (ct, body) = dp::envelope_body(&tx.inputs[0].script_sig).unwrap();
             let rec = dp::record_of(&ct, &body).unwrap();
             let author = rec["aip"]["addr"].as_str().unwrap();
-            assert!(verify_msg(author, rec["aip"]["sig"].as_str().unwrap(), &signed_string(&rec)), "{kind}: aip");
-            assert!(verify_msg(DFREG1_ADDR, rec["att"]["sig"].as_str().unwrap(), &att_message(&rec)), "{kind}: att");
+            assert!(verify_msg(&FEEDS[0], author, rec["aip"]["sig"].as_str().unwrap(), &signed_string(&rec)), "{kind}: aip");
+            assert!(verify_msg(&FEEDS[0], DFREG1_ADDR, rec["att"]["sig"].as_str().unwrap(), &att_message(&rec)), "{kind}: att");
             let mut forged = rec.clone();
             forged["b"]["text"] = json!("not what was signed");
-            assert!(!verify_msg(author, rec["aip"]["sig"].as_str().unwrap(), &signed_string(&forged)), "{kind}: a changed record fails");
+            assert!(!verify_msg(&FEEDS[0], author, rec["aip"]["sig"].as_str().unwrap(), &signed_string(&forged)), "{kind}: a changed record fails");
         }
     }
 
@@ -1079,10 +1171,10 @@ mod tests {
                              "map": {"app": "dogefeed", "type": "post", "ts": 1794600000000u64, "tags": ["gm"]},
                              "aip": {"alg": "DOGE_ECDSA", "addr": addr}});
         rec["aip"]["sig"] = json!(arcade_wallet::keys::signmessage(&author, MAGIC, &signed_string(&rec)));
-        assert_eq!(shape_ok(&rec).unwrap(), "post");
+        assert_eq!(shape_ok(&FEEDS[0], &rec).unwrap(), "post");
         rec["att"] = json!({"kid": kid_of(&rpk), "sig": arcade_wallet::keys::signmessage(&reg, MAGIC, &att_message(&rec))});
-        assert!(verify_msg(&addr, rec["aip"]["sig"].as_str().unwrap(), &signed_string(&rec)));
-        assert!(verify_msg(&raddr, rec["att"]["sig"].as_str().unwrap(), &att_message(&rec)));
+        assert!(verify_msg(&FEEDS[0], &addr, rec["aip"]["sig"].as_str().unwrap(), &signed_string(&rec)));
+        assert!(verify_msg(&FEEDS[0], &raddr, rec["att"]["sig"].as_str().unwrap(), &att_message(&rec)));
         assert!(kid_of(&rpk).starts_with("arc-") && kid_of(&rpk).len() <= 32);
         // The body as inscribed reads back to the same record.
         let (_, body) = dp::envelope_body(&{
@@ -1097,11 +1189,13 @@ mod tests {
 
     #[test]
     fn amounts_follow_the_guide() {
-        assert!(amounts_ok(1, 88_000_000, FEE).is_ok());
-        assert!(amounts_ok(1, 88_000_000, FEE - 1).is_err());
-        assert!(amounts_ok(4, 90_000_000, 10_000_000).is_ok());
-        assert!(amounts_ok(4, 80_000_000, 10_000_000).is_err());
-        assert!(amounts_ok(6, 0, FEE).is_ok());
+        assert!(amounts_ok(&FEEDS[0], 1, 88_000_000, FEE).is_ok());
+        assert!(amounts_ok(&FEEDS[0], 1, 88_000_000, FEE - 1).is_err());
+        assert!(amounts_ok(&FEEDS[0], 4, 90_000_000, 10_000_000).is_ok());
+        assert!(amounts_ok(&FEEDS[0], 4, 80_000_000, 10_000_000).is_err());
+        assert!(amounts_ok(&FEEDS[0], 6, 0, FEE).is_ok());
+        // DigiFeed: the same amounts, said in DGB.
+        assert!(amounts_ok(&FEEDS[1], 1, 88_000_000, FEE - 1).unwrap_err().contains("DGB"));
         assert_eq!(koinu_of("2.5"), Some(250_000_000));
         assert_eq!(koinu_of("0.00000001"), Some(1));
         assert_eq!(koinu_of("1.000000001"), None);
@@ -1164,7 +1258,7 @@ mod tests {
         for k in kinds {
             connect(f[k]["height"].as_u64().unwrap() as u32, f[k]["hex"].as_str().unwrap(), f[k]["author"].as_str());
         }
-        let rows = Rows::of(store.clone(), 6_456_200);
+        let rows = Rows::of(store.clone(), 6_456_200, &FEEDS[0]);
         let regs = vec![Registrar { kid: "dfreg1".into(), pubkey: hex::decode(DFREG1_PUB).unwrap(), address: DFREG1_ADDR.into(),
                                     fee_address: DOGEFEED_FEE.into(), name: "DogeFeed".into(), source: "dogefeed".into() }];
         for k in kinds {
@@ -1190,6 +1284,175 @@ mod tests {
         // Without DogeFeed's key nothing is valid: a record counts only with a registrar known here.
         let rec = rows.by_txid(f["like"]["txid"].as_str().unwrap()).unwrap();
         assert_eq!(judge_with(&rows, &[], &rec)["valid"], false);
+    }
+
+    /// A transaction's bytes: version 1, inputs (prevout txid in wire order, vout, scriptSig), outputs, locktime 0.
+    fn raw_tx(ins: &[([u8; 32], u32, Vec<u8>)], outs: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let mut r = 1u32.to_le_bytes().to_vec();
+        arcade_chain::encode::write_varint(&mut r, ins.len() as u64);
+        for (t, v, ss) in ins {
+            r.extend_from_slice(t);
+            r.extend_from_slice(&v.to_le_bytes());
+            arcade_chain::encode::write_varint(&mut r, ss.len() as u64);
+            r.extend_from_slice(ss);
+            r.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        }
+        arcade_chain::encode::write_varint(&mut r, outs.len() as u64);
+        for (v, s) in outs {
+            r.extend_from_slice(&v.to_le_bytes());
+            arcade_chain::encode::write_varint(&mut r, s.len() as u64);
+            r.extend_from_slice(s);
+        }
+        r.extend_from_slice(&0u32.to_le_bytes());
+        r
+    }
+
+    /// The inscription script DogeFeed (and this arcade) writes: "ord", OP_1, the type, OP_0, then 240-byte chunks.
+    fn envelope(body: &[u8]) -> Vec<u8> {
+        let mut s = vec![3, b'o', b'r', b'd', 0x51, 16];
+        s.extend_from_slice(b"application/json");
+        s.push(0);
+        for c in body.chunks(240) {
+            s.push(0x4c);
+            s.push(c.len() as u8);
+            s.extend_from_slice(c);
+        }
+        s
+    }
+
+    /// A key and its legacy address on a chain.
+    fn key_on(p: &ChainParams, b: u8) -> (arcade_wallet::SecretKey, Vec<u8>, String) {
+        let sk = arcade_wallet::SecretKey::from_slice(&[b; 32]).unwrap();
+        let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk).serialize().to_vec();
+        let a = arcade_ledger::address::base58check(p.p2pkh_version, &arcade_ledger::address::hash160(&pk));
+        (sk, pk, a)
+    }
+
+    /// DigiFeed: a record signed as DigiByte signs messages and stamped by an arcade passes DigiFeed's checks; the
+    /// same record does not pass as DogeFeed's (another app, alg and signing magic), and a DogeFeed record isn't
+    /// DigiFeed's: no record counts on the other chain.
+    #[test]
+    fn a_digifeed_record_is_signed_and_checked_as_digibyte_signs() {
+        let (dgb, doge_f) = (feed("dgb").unwrap(), feed("doge").unwrap());
+        assert_eq!((dgb.app, dgb.alg, dgb.name, dgb.coin), ("digifeed", "DGB_ECDSA", "DigiFeed", "DGB"));
+        assert!(feed("dgbtest").is_some() && feed("pep").is_none());
+        let p = dgb.params();
+        let (ask, _, addr) = key_on(p, 21);
+        let (rsk, rpk, raddr) = key_on(p, 22);
+        assert!(addr.starts_with('D'), "a DigiByte legacy address: {addr}");
+        let mut rec = json!({"p": "D://", "v": 1, "b": {"mime": "text/markdown", "text": "gm DigiFeed"},
+                             "map": {"app": "digifeed", "type": "post", "ts": 1796000000000u64},
+                             "aip": {"alg": "DGB_ECDSA", "addr": addr}});
+        rec["aip"]["sig"] = json!(arcade_wallet::keys::signmessage(&ask, dgb.magic, &signed_string(&rec)));
+        assert_eq!(shape_ok(dgb, &rec).unwrap(), "post");
+        assert!(shape_ok(doge_f, &rec).is_err(), "a DigiFeed record is not DogeFeed's shape");
+        rec["att"] = json!({"kid": kid_of(&rpk), "sig": arcade_wallet::keys::signmessage(&rsk, dgb.magic, &att_message(&rec))});
+        assert!(verify_msg(dgb, &addr, rec["aip"]["sig"].as_str().unwrap(), &signed_string(&rec)));
+        assert!(verify_msg(dgb, &raddr, rec["att"]["sig"].as_str().unwrap(), &att_message(&rec)));
+        // Signed as Dogecoin signs, it doesn't verify as DigiByte (and the other way round): no replay across chains.
+        assert!(!verify_msg(doge_f, &addr, rec["aip"]["sig"].as_str().unwrap(), &signed_string(&rec)));
+        let doge_sig = arcade_wallet::keys::signmessage(&ask, doge_f.magic, &signed_string(&rec));
+        assert!(!verify_msg(dgb, &addr, &doge_sig, &signed_string(&rec)));
+        // Requests name their feed by chain; Dogecoin when they name none; not other chains.
+        assert_eq!(feed_of(&json!({})).unwrap().key, "doge");
+        assert_eq!(feed_of(&json!({"chain": "DGB"})).unwrap().key, "dgb");
+        assert!(feed_of(&json!({"chain": "pep"})).unwrap_err().contains("DigiFeed"));
+    }
+
+    /// DigiFeed end to end on a DigiByte chain store: a post inscribed (the record in input 0's script, the registrar
+    /// paid 0.1 DGB) and a like of it (the 80-byte OP_RETURN signed by the registrar, 1 DGB in all) go through the
+    /// real dogefeed indexer at DigiByte heights and are judged valid as the API judges them. Short fees, a DogeFeed
+    /// record, an unknown registrar and Pepecoin are not.
+    #[test]
+    fn digifeed_posts_and_likes_index_and_judge_valid_on_digibyte() {
+        use arcade_chaindb::indexer::{BlockCtx, Indexer, Prevout};
+        let f = feed("dgb").unwrap();
+        let p = f.params();
+        let dir = tempfile::tempdir().unwrap();
+        let db = arcade_chaindb::ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+        let store = db.wstore(p.chain_no).unwrap();
+        db.add_indexer(p.chain_no, std::sync::Arc::new(dp::DprotoIndexer)).unwrap();
+        assert_eq!(dp::DprotoIndexer.start_height(p), dp::START_DGB);
+        assert_eq!(dp::DprotoIndexer.start_height(by_key("pep").unwrap()), u32::MAX, "not on Pepecoin");
+        let script = |a: &str| arcade_ledger::address::script_for_address(p, a).unwrap();
+        let (ask, _, author) = key_on(p, 31);
+        let (rsk, rpk, raddr) = key_on(p, 32);
+        let (_, _, rfee) = key_on(p, 33);
+        let (_, _, liker) = key_on(p, 34);
+        let reg = Registrar { kid: kid_of(&rpk), pubkey: rpk.clone(), address: raddr.clone(), fee_address: rfee.clone(),
+                              name: "test arcade".into(), source: "this arcade".into() };
+        let connect = |h: u32, tx: &arcade_chain::Tx, prev_script: Vec<u8>| {
+            let ids = vec![tx.txid];
+            let header = arcade_chain::Header { version: 1, prev: arcade_chain::Hash256::ZERO, merkle_root: arcade_chain::hash::merkle_root(&ids), time: 1, bits: 0x207fffff, nonce: 0 };
+            let mut raw = header.encode().to_vec();
+            arcade_chain::encode::write_varint(&mut raw, 1);
+            raw.extend_from_slice(&tx.raw);
+            let b = arcade_chain::Block::parse(&raw).unwrap();
+            let pv = vec![tx.inputs.iter().map(|_| Prevout { value: 200_000_000, script: prev_script.clone() }).collect::<Vec<_>>()];
+            store.write(|w| {
+                let l = arcade_chaindb::undo::Logged::new(w);
+                dp::DprotoIndexer.connect(&BlockCtx { l: &l, params: p, block: &b, height: h, prevouts: &pv })
+            }).unwrap();
+        };
+        // The post: signed by its author as DigiByte signs, stamped by the registrar, its reveal paying the fee.
+        let post_of = |text: &str, fee: u64| {
+            let mut rec = json!({"p": "D://", "v": 1, "b": {"mime": "text/markdown", "text": text},
+                                 "map": {"app": "digifeed", "type": "post", "ts": 1796000000000u64},
+                                 "aip": {"alg": "DGB_ECDSA", "addr": author}});
+            rec["aip"]["sig"] = json!(arcade_wallet::keys::signmessage(&ask, f.magic, &signed_string(&rec)));
+            rec["att"] = json!({"kid": reg.kid, "sig": arcade_wallet::keys::signmessage(&rsk, f.magic, &att_message(&rec))});
+            let raw = raw_tx(&[([7u8; 32], 0, envelope(jcs(&rec).as_bytes()))], &[(POSTAGE, script(&author)), (fee, script(&rfee))]);
+            arcade_chain::Tx::parse(&raw).unwrap()
+        };
+        let h0 = dp::START_DGB + 10;
+        let post = post_of("first DigiFeed post", FEE);
+        connect(h0, &post, Vec::new());
+        let short = post_of("a reveal paying the registrar too little", FEE - 1);
+        connect(h0 + 1, &short, Vec::new());
+        // A like of the post from another address: 0.88 DGB to its author, 0.1 to the registrar, the signed record.
+        let mut disp = post.txid.0;
+        disp.reverse();
+        let post_id = format!("{}i0", hex::encode(disp));
+        let (full, t11) = full_target(f, 1, &post_id).unwrap();
+        let funding = ([9u8; 32], 1u32);
+        let (recip, fee_o) = ((88_000_000u64, script(&author)), (FEE, script(&rfee)));
+        let d = action_digest(0x11, &full, &[funding], Some((recip.0, &recip.1)), (fee_o.0, &fee_o.1));
+        let data = action_bytes(1, &t11, &sign_digest(&rsk, &d));
+        let ret = [&[0x6a, 0x4c, 80][..], &data[..]].concat();
+        let like = arcade_chain::Tx::parse(&raw_tx(&[(funding.0, funding.1, vec![])], &[recip.clone(), fee_o.clone(), (0, ret)])).unwrap();
+        connect(h0 + 2, &like, script(&liker));
+
+        let rows = Rows::of(store.clone(), h0 + 10, f);
+        let regs = vec![reg.clone()];
+        let ev = judge_with(&rows, &regs, &rows.by_txid(&hex::encode(disp)).expect("the post is indexed on DigiByte"));
+        assert_eq!(ev["valid"], true, "post: {}", ev["reason"]);
+        assert_eq!((ev["type"].as_str(), ev["author"].as_str()), (Some("post"), Some(author.as_str())));
+        assert_eq!(ev["registrar"]["kid"], reg.kid.as_str());
+        assert_eq!(ev["text"], "first DigiFeed post");
+        let mut ld = like.txid.0;
+        ld.reverse();
+        let lev = judge_with(&rows, &regs, &rows.by_txid(&hex::encode(ld)).expect("the like is indexed"));
+        assert_eq!(lev["valid"], true, "like: {}", lev["reason"]);
+        assert_eq!((lev["type"].as_str(), lev["target"].as_str(), lev["author"].as_str()), (Some("like"), Some(post_id.as_str()), Some(liker.as_str())));
+        // The like is found by the post it names.
+        let prefix = [&[b'p'][..], &t11[..]].concat();
+        assert!(rows.list(dp::BY_TARGET, &prefix, None, 10).iter().filter_map(|a| rows.rec_at(a)).any(|r| r["k"] == "act"));
+        // Paying the registrar 0.1 DGB less one: not valid, said in DGB.
+        let mut sd = short.txid.0;
+        sd.reverse();
+        let sev = judge_with(&rows, &regs, &rows.by_txid(&hex::encode(sd)).unwrap());
+        assert_eq!(sev["valid"], false);
+        assert!(sev["reason"].as_str().unwrap().contains("0.1 DGB"), "{}", sev["reason"]);
+        // No registrar known here: nothing counts.
+        assert_eq!(judge_with(&rows, &[], &rows.by_txid(&hex::encode(disp)).unwrap())["valid"], false);
+        // The same post read as DogeFeed's (Dogecoin's app, alg and magic): not valid.
+        let as_doge = Rows::of(store.clone(), h0 + 10, feed("doge").unwrap());
+        let rec = rows.by_txid(&hex::encode(disp)).unwrap();
+        assert_eq!(judge_with(&as_doge, &regs, &rec)["valid"], false);
+        // A legacy v0.3 record is DogeFeed's alone.
+        let mut legacy = rec.clone();
+        legacy["k"] = json!("legacy");
+        assert!(judge_with(&rows, &regs, &legacy)["reason"].as_str().unwrap().contains("DogeFeed's"));
     }
 
     #[test]
@@ -1247,14 +1510,14 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-fn script_of(a: &str) -> Result<Vec<u8>, String> {
-    arcade_ledger::address::script_for_address(doge(), a).ok_or_else(|| format!("{a} is not a Dogecoin address"))
+fn script_of(f: &Feed, a: &str) -> Result<Vec<u8>, String> {
+    arcade_ledger::address::script_for_address(f.params(), a).ok_or_else(|| format!("{a} is not a {} address", f.chain_name))
 }
 
 /// The guide's shape checks for a record a registrar is asked to stamp (before any signature).
-fn shape_ok(rec: &Value) -> Result<&str, String> {
-    if rec["p"] != "D://" || rec["v"] != 1 || rec["map"]["app"] != "dogefeed" {
-        return Err("a D:// record has p \"D://\", v 1 and map.app \"dogefeed\"".into());
+fn shape_ok<'a>(f: &Feed, rec: &'a Value) -> Result<&'a str, String> {
+    if rec["p"] != "D://" || rec["v"] != 1 || rec["map"]["app"] != f.app {
+        return Err(format!("a {} record has p \"D://\", v 1 and map.app \"{}\"", f.name, f.app));
     }
     let ty = rec["map"]["type"].as_str().unwrap_or("");
     if !["post", "comment", "quote", "edit", "keylink"].contains(&ty) {
@@ -1284,8 +1547,8 @@ fn shape_ok(rec: &Value) -> Result<&str, String> {
             return Err("b.media lists inscription ids".into());
         }
     }
-    if rec["aip"]["alg"] != "DOGE_ECDSA" || !rec["aip"]["addr"].is_string() {
-        return Err("aip has alg DOGE_ECDSA and the author's addr".into());
+    if rec["aip"]["alg"] != f.alg || !rec["aip"]["addr"].is_string() {
+        return Err(format!("aip has alg {} and the author's addr", f.alg));
     }
     if jcs(rec).len() > dp::MAX_BODY {
         return Err("the record is over 4096 bytes".into());
@@ -1293,20 +1556,22 @@ fn shape_ok(rec: &Value) -> Result<&str, String> {
     Ok(ty)
 }
 
-/// `dogefeed.stamp {record}`: this arcade's registrar stamp (att) for a record its author signed: checked as the
-/// guide checks it, then attested with this arcade's kid. For a website or app whose users sign in their browsers.
+/// `dogefeed.stamp {record, chain?}`: this arcade's registrar stamp (att) for a record its author signed: checked as
+/// the guide checks it, then attested with this arcade's kid on that feed. For a website or app whose users sign in
+/// their browsers.
 pub fn stamp(node: &Node, req: &Value) -> Result<Value, String> {
+    let f = feed_of(req)?;
     let mut rec = req["record"].clone();
     if rec.is_string() {
         rec = serde_json::from_str(rec.as_str().unwrap()).map_err(|_| "record is a JSON object")?;
     }
-    shape_ok(&rec)?;
+    shape_ok(f, &rec)?;
     let author = rec["aip"]["addr"].as_str().unwrap_or("").to_string();
-    if !verify_msg(&author, rec["aip"]["sig"].as_str().unwrap_or(""), &signed_string(&rec)) {
+    if !verify_msg(f, &author, rec["aip"]["sig"].as_str().unwrap_or(""), &signed_string(&rec)) {
         return Err("the author's signature (aip.sig) does not verify".into());
     }
-    let (reg, rsk) = own(node)?;
-    let sig = arcade_wallet::keys::signmessage(&rsk, MAGIC, &att_message(&rec));
+    let (reg, rsk) = own(node, f)?;
+    let sig = arcade_wallet::keys::signmessage(&rsk, f.magic, &att_message(&rec));
     rec["att"] = json!({"kid": reg.kid, "sig": sig});
     Ok(json!({"record": rec, "att": rec["att"], "fee_address": reg.fee_address, "fee": FEE, "postage": POSTAGE}))
 }
@@ -1317,9 +1582,9 @@ fn op_of(name: &str) -> Option<u8> {
 }
 
 /// The full target of an action (post: txid in wire order + index u32 LE; address: hash160) and its 11-byte form.
-fn full_target(op: u8, target: &str) -> Result<(Vec<u8>, [u8; 11]), String> {
+fn full_target(f: &Feed, op: u8, target: &str) -> Result<(Vec<u8>, [u8; 11]), String> {
     if matches!(op, 3 | 7) {
-        let (_, h) = arcade_ledger::address::decode_base58check(target.trim()).ok_or("the target is a Dogecoin address")?;
+        let (_, h) = arcade_ledger::address::decode_base58check(target.trim()).ok_or_else(|| format!("the target is a {} address", f.chain_name))?;
         let mut t = [0u8; 11];
         t.copy_from_slice(&h[..11]);
         return Ok((h, t));
@@ -1341,11 +1606,11 @@ fn action_bytes(op: u8, t11: &[u8; 11], sig: &[u8; 64]) -> Vec<u8> {
 }
 
 /// The amounts an action must carry (the guide, §3 step 5).
-fn amounts_ok(op: u8, recipient: u64, fee: u64) -> Result<(), String> {
+fn amounts_ok(f: &Feed, op: u8, recipient: u64, fee: u64) -> Result<(), String> {
     match op {
-        1..=3 if fee < FEE || recipient < DUST => Err("a like, branch or follow pays the registrar 0.1 DOGE and the author at least 0.01".into()),
+        1..=3 if fee < FEE || recipient < DUST => Err(format!("a like, branch or follow pays the registrar 0.1 {} and the author at least 0.01", f.coin)),
         4 | 5 if recipient == 0 || fee * 9 + 1 < recipient || fee * 9 > recipient + 1 => Err("a tip or reveal pays 90% to the author and 10% to the registrar".into()),
-        6 | 7 if fee < FEE => Err("a delete or keyrevoke pays the registrar 0.1 DOGE".into()),
+        6 | 7 if fee < FEE => Err(format!("a delete or keyrevoke pays the registrar 0.1 {}", f.coin)),
         _ => Ok(()),
     }
 }
@@ -1354,8 +1619,9 @@ fn amounts_ok(op: u8, recipient: u64, fee: u64) -> Result<(), String> {
 /// arcade's registrar signature for a paid action a browser wallet builds: the fee output pays this arcade's fee
 /// address. Answers the 80-byte OP_RETURN data (hex) to put in the transaction.
 pub fn sign_action(node: &Node, req: &Value) -> Result<Value, String> {
+    let f = feed_of(req)?;
     let op = op_of(req["op"].as_str().unwrap_or("")).ok_or("op is like, branch, follow, tip, reveal, delete or keyrevoke")?;
-    let (full, t11) = full_target(op, req["target"].as_str().ok_or("give the target")?)?;
+    let (full, t11) = full_target(f, op, req["target"].as_str().ok_or("give the target")?)?;
     let inputs: Vec<([u8; 32], u32)> = req["inputs"].as_array().ok_or("give the inputs [{txid, vout}]")?.iter().map(|i| {
         let mut b = [0u8; 32];
         hex::decode_to_slice(i["txid"].as_str().unwrap_or(""), &mut b).map_err(|_| "an input's txid is 64 hex")?;
@@ -1365,30 +1631,30 @@ pub fn sign_action(node: &Node, req: &Value) -> Result<Value, String> {
     if inputs.is_empty() || inputs.len() > 255 {
         return Err("1 to 255 inputs".into());
     }
-    let (reg, rsk) = own(node)?;
+    let (reg, rsk) = own(node, f)?;
     let fee_v = req["fee"]["value"].as_u64().ok_or("give the fee output's value")?;
     let recipient = if matches!(op, 6 | 7) { None } else {
         let a = req["recipient"]["address"].as_str().ok_or("give the recipient's address")?;
-        Some((req["recipient"]["value"].as_u64().ok_or("give the recipient's value")?, script_of(a)?))
+        Some((req["recipient"]["value"].as_u64().ok_or("give the recipient's value")?, script_of(f, a)?))
     };
-    if op == 3 && recipient.as_ref().map(|(_, s)| arcade_ledger::address::address_of(s, doge())).flatten()
+    if op == 3 && recipient.as_ref().map(|(_, s)| arcade_ledger::address::address_of(s, f.params())).flatten()
         .and_then(|a| dp::h160_target(&a)) != Some(t11) {
         return Err("a follow pays the followed address".into());
     }
-    amounts_ok(op, recipient.as_ref().map(|r| r.0).unwrap_or(0), fee_v)?;
-    let fee_s = script_of(&reg.fee_address)?;
+    amounts_ok(f, op, recipient.as_ref().map(|r| r.0).unwrap_or(0), fee_v)?;
+    let fee_s = script_of(f, &reg.fee_address)?;
     let d = action_digest(0x10 | op, &full, &inputs, recipient.as_ref().map(|(v, s)| (*v, s.as_slice())), (fee_v, &fee_s));
     let sig = sign_digest(&rsk, &d);
     Ok(json!({"data": hex::encode(action_bytes(op, &t11, &sig)), "kid": reg.kid, "fee_address": reg.fee_address}))
 }
 
-/// This wallet's Dogecoin P2PKH coins and key (every input of a D:// action comes from one address).
-fn wallet(node: &Node) -> Result<(arcade_wallet::SecretKey, arcade_wallet::secp256k1::PublicKey, String, Vec<arcade_wallet::tx::Utxo>), String> {
-    let p = doge();
+/// This wallet's P2PKH coins and key on a feed's chain (every input of a D:// action comes from one address).
+fn wallet(node: &Node, f: &Feed) -> Result<(arcade_wallet::SecretKey, arcade_wallet::secp256k1::PublicKey, String, Vec<arcade_wallet::tx::Utxo>), String> {
+    let p = f.params();
     // Installed, or borrowed (borrowed = installed, batch 6): crate::swaps::coins reads a borrowed chain's coins from a
     // lender (each checked against its block) and crate::swaps::send sends through the lenders.
     if !crate::borrow::is_borrowed(p.key) && !crate::chains::kept(node, p) {
-        return Err("Dogecoin is neither installed nor borrowed here: a D:// record spends this arcade's own DOGE".into());
+        return Err(format!("{} is neither installed nor borrowed here: a {} record spends this arcade's own {}", f.chain_name, f.name, f.coin));
     }
     let (sk, pk) = crate::swaps::wallet_key(node, p)?;
     let own = crate::swaps::p2pkh_of(&pk);
@@ -1401,10 +1667,11 @@ fn wallet(node: &Node) -> Result<(arcade_wallet::SecretKey, arcade_wallet::secp2
 /// quote or edit from this arcade's own Dogecoin wallet, signed by it, stamped by this arcade's registrar key and
 /// inscribed exactly as DogeFeed writes one. Without send: the record and what it costs.
 pub fn post(node: &Node, req: &Value) -> Result<Value, String> {
-    let p = doge();
+    let f = feed_of(req)?;
+    let p = f.params();
     let ty = req["type"].as_str().unwrap_or("post");
-    let (sk, pk, author, coins) = wallet(node)?;
-    let mut map = json!({"app": "dogefeed", "type": ty, "ts": now_ms()});
+    let (sk, pk, author, coins) = wallet(node, f)?;
+    let mut map = json!({"app": f.app, "type": ty, "ts": now_ms()});
     for k in ["reply", "quote", "ref", "pay"] {
         if let Some(v) = req[k].as_str().filter(|v| !v.trim().is_empty()) {
             map[k] = json!(v.trim().to_lowercase().replace(char::is_whitespace, ""));
@@ -1425,10 +1692,10 @@ pub fn post(node: &Node, req: &Value) -> Result<Value, String> {
     if req["media"].is_array() {
         b["media"] = req["media"].clone();
     }
-    let mut rec = json!({"p": "D://", "v": 1, "b": b, "map": map, "aip": {"alg": "DOGE_ECDSA", "addr": author}});
-    let sig = arcade_wallet::keys::signmessage(&sk, MAGIC, &signed_string(&rec));
+    let mut rec = json!({"p": "D://", "v": 1, "b": b, "map": map, "aip": {"alg": f.alg, "addr": author}});
+    let sig = arcade_wallet::keys::signmessage(&sk, f.magic, &signed_string(&rec));
     rec["aip"]["sig"] = json!(sig);
-    let stamped = stamp(node, &json!({"record": rec}))?;
+    let stamped = stamp(node, &json!({"record": rec, "chain": f.key}))?;
     let rec = stamped["record"].clone();
     let body = jcs(&rec);
     // Who a comment or quote pays: the parent's author (from the index here, or the mesh), else map.pay.
@@ -1439,24 +1706,24 @@ pub fn post(node: &Node, req: &Value) -> Result<Value, String> {
         "comment" | "quote" => {
             let parent = rec["map"][if ty == "comment" { "reply" } else { "quote" }].as_str();
             let from_index = match parent {
-                Some(id) => post_author(node, id)?,
+                Some(id) => post_author(node, f, id)?,
                 None => None,
             };
             if let Some((_, t)) = &from_index {
                 payee_by = *t;
             }
             Some(from_index.map(|x| x.0).or_else(|| rec["map"]["pay"].as_str().map(String::from))
-                .ok_or("the post it answers isn't found on D:// here: give pay (its author's address)")?)
+                .ok_or_else(|| format!("the post it answers isn't found on {} here: give pay (its author's address)", f.name))?)
         }
         _ => None,
     };
-    let fee_s = script_of(stamped["fee_address"].as_str().unwrap_or(""))?;
+    let fee_s = script_of(f, stamped["fee_address"].as_str().unwrap_or(""))?;
     let own = crate::swaps::p2pkh_of(&pk);
     let per_kb = crate::claims::FEE_PER_KB;
     // The reveal: the inscription to the author, the registrar's fee, the payout; its own fee, with soft dust.
     let mut outs: Vec<(u64, Vec<u8>)> = vec![(POSTAGE, own.clone()), (FEE, fee_s)];
     if let Some(a) = &payee {
-        outs.push((ONE_DOGE - FEE - POSTAGE, script_of(a)?)); // settled below, once the fees are known
+        outs.push((ONE_DOGE - FEE - POSTAGE, script_of(f, a)?)); // settled below, once the fees are known
     }
     let reveal_fee = |outs: &[(u64, Vec<u8>)]| arcade_wallet::tx::fee_for_size(p, arcade_wallet::ordwrite::chunked_reveal_size(CTYPE, body.as_bytes(), outs) as u64, per_kb)
         + outs.iter().filter(|(v, _)| *v < crate::swaps::SOFT_DUST).count() as u64 * crate::swaps::SOFT_DUST;
@@ -1486,13 +1753,15 @@ pub fn post(node: &Node, req: &Value) -> Result<Value, String> {
                        "fee": FEE, "payout": payee.as_ref().map(|a| json!({"address": a, "value": outs[2].0})),
                        "network_fee": reveal_fee(&outs) + commit_fee, "cost": cost, "inscription": format!("{}i0", rtx.txid.to_hex())});
     let spent: Vec<arcade_chain::OutPoint> = commit.inputs.iter().map(|i| i.prevout).collect();
-    v["caution"] = json!(crate::shares::worse_caution(payee.as_deref().and_then(|a| author_caution(node, a, payee_by, "paying")), crate::ordsafe::caution(node, p, &spent)));
+    v["caution"] = json!(crate::shares::worse_caution(payee.as_deref().and_then(|a| author_caution(f, a, payee_by, "paying")), crate::ordsafe::caution(node, p, &spent)));
+    v["chain"] = json!(f.key);
+    v["feed"] = json!(f.name);
     if req["send"] != true {
         return Ok(v);
     }
     crate::swaps::send(node, p, &commit)?;
     crate::swaps::send_raw(node, p, &reveal)?;
-    let _ = node.app.event("dogefeed", &format!("{ty} inscribed on D:// ({}i0)", rtx.txid.to_hex()));
+    let _ = node.app.event("dogefeed", &format!("{ty} inscribed on {} ({}i0)", f.name, rtx.txid.to_hex()));
     v["sent"] = json!(true);
     v["commit"] = json!(commit.txid.to_hex());
     Ok(v)
@@ -1500,13 +1769,13 @@ pub fn post(node: &Node, req: &Value) -> Result<Value, String> {
 
 /// Who wrote post `id`, and how well that is backed: this arcade's own dogefeed index (green), else the arcades
 /// keeping it, asked at once (crate::shares::ask_explorer_each; see [`author_verdict`]). None: not found.
-fn post_author(node: &Node, id: &str) -> Result<Option<(String, Trust)>, String> {
-    let q = json!({"chain": "doge", "id": id});
+fn post_author(node: &Node, f: &Feed, id: &str) -> Result<Option<(String, Trust)>, String> {
+    let q = json!({"chain": f.key, "id": id});
     let Ok(v) = crate::explorer::handle(node, "explorer.dogefeed_inscription", &q) else { return Ok(None) };
     if v["_mesh"].is_null() {
         return Ok(v["author"].as_str().map(|a| (a.to_string(), Trust::Green)));
     }
-    let answers = crate::shares::ask_explorer_each(node, doge(), "dogefeed", "explorer.dogefeed_inscription", &q, 3, 6000);
+    let answers = crate::shares::ask_explorer_each(node, f.params(), "dogefeed", "explorer.dogefeed_inscription", &q, 3, 6000);
     let mut names: Vec<(String, String)> = answers.iter().filter_map(|(a, by)| a["author"].as_str().map(|s| (s.to_string(), by.clone()))).collect();
     if names.is_empty() {
         // None answered again in time: the one answer already heard.
@@ -1536,8 +1805,8 @@ pub fn author_verdict(names: &[(String, String)]) -> Result<Option<(String, Trus
 }
 
 /// The caution for paying a post's author whose address is backed only so well (`doing`: "tipping", "paying").
-fn author_caution(node: &Node, address: &str, t: Trust, doing: &str) -> Option<Value> {
-    let who = match handle_of(node, address) {
+fn author_caution(f: &Feed, address: &str, t: Trust, doing: &str) -> Option<Value> {
+    let who = match handle_in(f, address) {
         Some(h) => format!("@{h} / {address}"),
         None => address.to_string(),
     };
@@ -1552,25 +1821,26 @@ fn author_caution(node: &Node, address: &str, t: Trust, doing: &str) -> Option<V
 /// from one address, the recipient and the registrar's fee outputs, the 80-byte OP_RETURN). amount (tips and
 /// reveals) in DOGE: 90% to the author, 10% to the registrar.
 pub fn act(node: &Node, req: &Value) -> Result<Value, String> {
-    let p = doge();
+    let f = feed_of(req)?;
+    let p = f.params();
     let name = req["op"].as_str().unwrap_or("");
     let op = op_of(name).ok_or("op is like, branch, follow, tip, reveal, delete or keyrevoke")?;
     let target = req["target"].as_str().ok_or("give the target: an inscription id, or an address to follow")?.trim().to_string();
-    let (full, t11) = full_target(op, &target)?;
-    let (sk, pk, author, coins) = wallet(node)?;
-    let (reg, rsk) = own(node)?;
+    let (full, t11) = full_target(f, op, &target)?;
+    let (sk, pk, author, coins) = wallet(node, f)?;
+    let (reg, rsk) = own(node, f)?;
     // Who is paid: the post's author (from the index here, or the arcades on the mesh keeping it), or the
     // followed address.
     let (to, by): (Option<String>, Trust) = match op {
         3 => (Some(target.clone()), Trust::Green),
         6 | 7 => (None, Trust::Green),
         _ => {
-            let (a, t) = post_author(node, &target)?.ok_or("that post isn't found on D:// (the dogefeed index, here or on the mesh)")?;
+            let (a, t) = post_author(node, f, &target)?.ok_or_else(|| format!("that post isn't found on {} (the dogefeed index on {}, here or on the mesh)", f.name, f.chain_name))?;
             (Some(a), t)
         }
     };
     if op == 6 && to.is_none() {
-        let post = crate::explorer::handle(node, "explorer.dogefeed_inscription", &json!({"chain": "doge", "id": target}))?;
+        let post = crate::explorer::handle(node, "explorer.dogefeed_inscription", &json!({"chain": f.key, "id": target}))?;
         if post["author"] != author.as_str() {
             return Err("you can only delete your own post".into());
         }
@@ -1578,16 +1848,16 @@ pub fn act(node: &Node, req: &Value) -> Result<Value, String> {
     let (rec_v, fee_v) = match op {
         4 | 5 => {
             let a = req["amount"].as_str().map(String::from).or_else(|| req["amount"].as_f64().map(|f| f.to_string())).ok_or("give the amount in DOGE")?;
-            let k = koinu_of(&a).filter(|k| *k >= DUST * 10).ok_or("the amount is in DOGE, at least 0.1, for example 5")?;
+            let k = koinu_of(&a).filter(|k| *k >= DUST * 10).ok_or_else(|| format!("the amount is in {}, at least 0.1, for example 5", f.coin))?;
             let fee = k / 10;
             (fee * 9, fee)
         }
         6 | 7 => (0, FEE),
         _ => (ONE_DOGE - FEE, FEE), // settled below: 1 DOGE in all, network fee included
     };
-    let fee_s = script_of(&reg.fee_address)?;
+    let fee_s = script_of(f, &reg.fee_address)?;
     let own_s = crate::swaps::p2pkh_of(&pk);
-    let mut recipient = to.as_ref().map(|a| script_of(a)).transpose()?.map(|s| (rec_v, s));
+    let mut recipient = to.as_ref().map(|a| script_of(f, a)).transpose()?.map(|s| (rec_v, s));
     let outs = |recipient: &Option<(u64, Vec<u8>)>, data: Vec<u8>| {
         let mut o = Vec::new();
         if let Some((v, s)) = recipient {
@@ -1607,7 +1877,7 @@ pub fn act(node: &Node, req: &Value) -> Result<Value, String> {
             r.0 = (ONE_DOGE - FEE).saturating_sub(net_fee);
         }
     }
-    amounts_ok(op, recipient.as_ref().map(|r| r.0).unwrap_or(0), fee_v)?;
+    amounts_ok(f, op, recipient.as_ref().map(|r| r.0).unwrap_or(0), fee_v)?;
     let outpoints: Vec<([u8; 32], u32)> = used.iter().map(|u| (u.outpoint.txid.0, u.outpoint.vout)).collect();
     let d = action_digest(0x10 | op, &full, &outpoints, recipient.as_ref().map(|(v, s)| (*v, s.as_slice())), (fee_v, &fee_s));
     let data = action_bytes(op, &t11, &sign_digest(&rsk, &d));
@@ -1620,12 +1890,14 @@ pub fn act(node: &Node, req: &Value) -> Result<Value, String> {
                        "network_fee": in_sum.saturating_sub(tx.outputs.iter().map(|o| o.value).sum()),
                        "data": hex::encode(&data), "txid": tx.txid.to_hex()});
     let spent: Vec<arcade_chain::OutPoint> = tx.inputs.iter().map(|i| i.prevout).collect();
-    v["caution"] = json!(crate::shares::worse_caution(to.as_deref().and_then(|a| author_caution(node, a, by, if matches!(op, 4 | 5) { "tipping" } else { "paying" })), crate::ordsafe::caution(node, p, &spent)));
+    v["caution"] = json!(crate::shares::worse_caution(to.as_deref().and_then(|a| author_caution(f, a, by, if matches!(op, 4 | 5) { "tipping" } else { "paying" })), crate::ordsafe::caution(node, p, &spent)));
+    v["chain"] = json!(f.key);
+    v["feed"] = json!(f.name);
     if req["send"] != true {
         return Ok(v);
     }
     crate::swaps::send(node, p, &tx)?;
-    let _ = node.app.event("dogefeed", &format!("{name} on D:// ({})", tx.txid.to_hex()));
+    let _ = node.app.event("dogefeed", &format!("{name} on {} ({})", f.name, tx.txid.to_hex()));
     v["sent"] = json!(true);
     Ok(v)
 }

@@ -127,9 +127,9 @@ fn normalize(p: &ChainParams, indexes: &[String], home: bool) -> Result<Vec<Stri
         if ix == "dunes" && p.key != "doge" {
             return Err("dunes are a Dogecoin protocol; they aren't on ".to_string() + p.name);
         }
-        // D:// (the DogeFeed Protocol) is written on Dogecoin.
-        if ix == "dogefeed" && p.key != "doge" {
-            return Err("DogeFeed (D://) is a Dogecoin protocol; it isn't on ".to_string() + p.name);
+        // D:// is written on Dogecoin (DogeFeed) and on DigiByte and its testnet (DigiFeed).
+        if ix == "dogefeed" && arcade_ledger::dproto::start_of(p.net).is_none() {
+            return Err("D:// feeds are DogeFeed on Dogecoin and DigiFeed on DigiByte; they aren't on ".to_string() + p.name);
         }
         if COMING.contains(&ix.as_str()) {
             return Err(format!("the {ix} index is coming; it is not available yet"));
@@ -1378,7 +1378,7 @@ fn label(p: &ChainParams, ix: &str) -> String {
         "maps" => "Maps".into(),
         "tokens" => format!("{} tokens", arcade_ledger::tokens::protocol(p).map(|x| x.0).unwrap_or("Token").to_uppercase()),
         "collections" => "Collections".into(),
-        "dogefeed" => "DogeFeed".into(),
+        "dogefeed" => crate::dproto::feed(p.key).map(|f| f.name).unwrap_or("DogeFeed").into(),
         _ => ix.into(),
     }
 }
@@ -1568,7 +1568,7 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
         let start = match ix.as_str() {
             "ledger" => arcade_ledger::engine::gates(p).activation as u64,
             "profiles" | "messages" => p.index_start as u64,
-            "dogefeed" => arcade_ledger::dproto::START_DOGE as u64,
+            "dogefeed" => arcade_ledger::dproto::start_of(p.net).unwrap_or(0) as u64,
             _ => ord_start(p).unwrap_or(0) as u64,
         };
         let running = node.chain.indexers_for(c).contains(&name);
@@ -1820,7 +1820,7 @@ fn quick_list(node: &Node) -> Value {
         json!({"key": p.key, "name": p.name, "installed": (home && crate::homeinst::installed()) || installed.contains(p.key) || crate::arcsvc::runs(p), "home": home, "arcade": arcade,
                "borrowed": crate::borrow::is_borrowed(p.key), "state": "loading…", "loading": true, "sizes": null, "offers": node.offers_for(p.key).len(),
                "ord": !arcade && ord_start(p).is_some(), "tokens": if arcade { None } else { arcade_ledger::tokens::protocol(p).map(|x| x.0.to_uppercase()) },
-               "dunes": p.key == "doge", "dogefeed": p.key == "doge", "runes": p.key == "btc", "queued": queued_at(node, p.key),
+               "dunes": p.key == "doge", "dogefeed": arcade_ledger::dproto::start_of(p.net).is_some(), "runes": p.key == "btc", "queued": queued_at(node, p.key),
                "confirms": if arcade { Value::Null } else { confirms_row(p) }, "init_install": init_install, "init_why_not": init_why_not, "init_auto": init_auto})
     };
     let mut rows: Vec<Value> = ALL_CHAINS.iter().map(|p| row(p, false)).chain(crate::arcsvc::defined().map(|p| row(p, true))).collect();
@@ -1854,7 +1854,7 @@ pub fn list(node: &Node) -> Value {
             json!({"key": p.key, "name": p.name, "installed": st["installed"], "home": st["home"], "mode": st["mode"],
                    "indexes": st["indexes"], "overall": st["overall"], "state": st["state"],
                    "ord": ord_start(p).is_some(), "tokens": arcade_ledger::tokens::protocol(p).map(|x| x.0.to_uppercase()),
-                   "dunes": p.key == "doge", "dogefeed": p.key == "doge", "runes": p.key == "btc", "sizes": crate::sizes::for_chain(node, p.key),
+                   "dunes": p.key == "doge", "dogefeed": arcade_ledger::dproto::start_of(p.net).is_some(), "runes": p.key == "btc", "sizes": crate::sizes::for_chain(node, p.key),
                    "init_install": init_install, "init_why_not": init_why_not, "init_auto": init_auto,
                    "offers": node.offers_for(p.key).len(), "confirms": confirms_row(p),
                    "borrowed": st["borrowed"] == true, "lenders": st["lenders"], "tip": st["tip"], "floor": st["floor"], "mismatch": st["mismatch"],
@@ -2572,6 +2572,10 @@ mod home_queue_tests {
         assert!(check(pep, "full", &with(&["ledgr"])).unwrap_err().contains("unknown index ledgr"));
         assert!(check(pep, "full", &with(&["dogefeed"])).unwrap_err().contains("Dogecoin"));
         assert!(check(doge, "full", &with(&["dogefeed"])).is_ok());
+        // DigiFeed: the same index on DigiByte and its testnet (2026-12-05).
+        for k in ["dgb", "dgbtest"] {
+            assert!(check(arcade_chain::params::by_key(k).unwrap(), "full", &with(&["dogefeed"])).is_ok(), "{k}");
+        }
         // Posts and messages on Pepecoin, Dogecoin and DigiByte too (Martin 2026-11-17); not on other coins.
         assert!(check(pep, "full", &with(&["messages"])).is_ok());
         let ltc = arcade_chain::params::by_key("ltc").unwrap();
