@@ -85,6 +85,9 @@ cmds! {
     "screening.set" Admin "mode?, url?, model?, key?, pin?, unchecked?, day_cap?" "Choose how pictures and text from the chains are checked before this arcade's pages show them: borrow (the default: the cheapest screening model on the mesh that passes the built-in test, tested again every 6 hours and replaced when it drops), own (your own OpenAI-compatible model with vision at url, with model and key), or off. pin: borrow only \"model@<arcade id>\" (\"\" for the cheapest). unchecked: show_here (content not checked yet is shown on this computer, covered for others; the default) or cover (covered everywhere). day_cap: ARCADE base units a day for borrowed checks (1 ARCADE unless set).";
     "screening.test" Admin "" "Test the screening now: borrow looks at the offers again and tests the cheapest; own runs the built-in test on your model.";
     "screening.topup" Admin "amount" "Pay credit to the screening seller (the one in use, or the cheapest that needs credit), with the Models marketplace's memo, from this wallet. amount: ARCADE base units, at most 10 ARCADE. It counts once in a block.";
+    "screening.mark" Admin "path | sha, verdict?" "Mark a picture or text from the chains (path: /ord/<chain>/<id> or /app/<chain>/<id>, or sha: its sha256). verdict: sensitive (the default: covered here behind click-to-show, and other arcades are told, so they cover it until their own screener judges it), ok (shown here whatever other arcades marked; not told) or \"\" (forget this arcade's word). The operator's word comes before any screener's, and holds with screening off. At most 50 new marks a day.";
+    "screening.marks" Read "sha? | path?" "This arcade's marks (told to the mesh), the items shown anyway, the arcades whose marks are ignored, and how many arcades and items other arcades' marks cover. sha (or path, as for screening.mark): who marked that item, which of them are sealing arcades (their marks together can outweigh a screener's ok), and what counts here.";
+    "screening.marks_ignore" Admin "arcade, on?" "Stop counting one arcade's marks here (on: true, the default) or count them again (on: false). arcade: its node id.";
     "sysinfo.status" Read "" "Whether this arcade shares its system info, and the exact record it sends (or would send), field by field: what is reported, what is measured (seal speed, after 64 MiB sealed) and what is never shared.";
     "sysinfo.set" Admin "on" "Share this arcade's system info with the mesh (on: true) or stop (on: false; every arcade drops it at once). Off by default; kept across restarts and updates.";
     "mweb.status" Read "" "Litecoin MWEB (MimbleWimble Extension Blocks): whether the operator turned it on for each Litecoin chain (chains; off by default), on (any chain), the notice to accept first and whether it was, what the switch covers, and while on the MWEB pool of each installed Litecoin chain at its tip (what the HogEx holds, the extension block's kernels, outputs, inputs, peg-ins, peg-outs and fees). Extension blocks are read and checked whatever the switch says.";
@@ -783,6 +786,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("service", "string", "A service name."),
     ("session", "string", "A session id."),
     ("set", "object", "Settings to set."),
+    ("sha", "string", "A content's sha256 (64 hex characters), as this arcade serves it."),
     ("short_only", "boolean", "Only what is short of its copy floor."),
     ("sig", "string", "A signature."),
     ("signal", "object", "A WebRTC signal."),

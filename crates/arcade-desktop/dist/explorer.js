@@ -559,6 +559,30 @@
     }).catch(() => out.replaceWith(h("span", { class: "faint" }, "—")));
     return out;
   }
+  /** The inscription page's Screening row: this arcade's word on it and other arcades' marks; mark it, or show it anyway. */
+  function markRow(i) {
+    const out = h("span", { class: "faint" }, "…");
+    const path = `/ord/${chain.key}/${i.id}`;
+    const act = (as, ask) => h("button", { type: "button", class: "chip-btn", onclick: async (ev) => {
+      if (ask && !confirm(ask)) return;
+      ev.target.disabled = true;
+      try { await api("screening.mark", { path, verdict: as }); } catch (e) { alert(e.message); }
+      fill();
+    } }, as === "sensitive" ? "Mark sensitive" : as === "ok" ? "Show anyway" : "Forget");
+    async function fill() {
+      let m;
+      try { m = await api("screening.marks", { path }); } catch { out.replaceWith(h("span", { class: "faint" }, "—")); return; }
+      const it = m.item || {};
+      const others = it.counted ? `Marked sensitive by ${it.counted} other arcade${it.counted === 1 ? "" : "s"}${it.strong ? " (2 or more sealing arcades: stays covered)" : " (covered until screened here)"}. ` : "";
+      const line = it.own === "sensitive" ? h("span", {}, "Marked sensitive by you · other arcades are told. ", act(""))
+        : it.own === "ok" ? h("span", {}, others, "Shown here anyway (your choice). ", act(""))
+        : h("span", {}, others, act("sensitive", "Mark this as sensitive? It is covered here at once (click to show), and other arcades are told by its fingerprint only."), it.counted ? [" ", act("ok")] : "");
+      out.replaceChildren(line);
+      out.className = "";
+    }
+    fill();
+    return out;
+  }
   async function vInscription() {
     const i = await xapi("explorer.inscription", { chain: chain.key, id: arg, ...(await imgArgs()) });
     const ct = (i.ct || "").split(";")[0];
@@ -567,10 +591,13 @@
     const collRow = inColl.length ? ["In collection", h("span", {}, ...inColl.flatMap((x, k) => [k ? " · " : "", link(x.number != null ? `${x.name} #${fmt(x.number)}` : x.name, "collection", x.kind === "known" ? `known:${x.slug}` : x.id)]))] : null;
     // From another arcade: whether this arcade's /content could read its bytes from the chain (namesites.rs Vouched).
     const vouchRow = i._mesh || i.from_arcade ? ["Content", contentVouch(i.id)] : null;
+    // Marking needs the bytes on this arcade's own chain (what its pages serve).
+    const markable = !(i._mesh || i.from_arcade) && ["image", "text"].includes(i.content?.kind);
+    const markRowV = markable ? ["Screening", markRow(i)] : null;
     return h("div", {}, crumbs(link("Inscriptions", "inscriptions"), `#${fmt(i.n)}`),
       head(`Inscription #${fmt(i.n)}`, h("span", { class: "chip ins" }, ct || "no type"), i.burned != null ? pill("burned", false) : "", i.from_arcade || i._mesh ? "" : contentLink(`/content/${i.id}`, `Inscription #${fmt(i.n)}`)),
       h("div", { class: "x-split" }, preview(i, true),
-        kv([["Id", h("span", { class: "mono" }, i.id)], collRow, vouchRow, ["Holder", i.owner ? addrLink(i.owner, i.owner_tag) : h("span", { class: "faint" }, i.burned != null ? `burned at ${fmt(i.burned)}` : "—")],
+        kv([["Id", h("span", { class: "mono" }, i.id)], collRow, vouchRow, markRowV, ["Holder", i.owner ? addrLink(i.owner, i.owner_tag) : h("span", { class: "faint" }, i.burned != null ? `burned at ${fmt(i.burned)}` : "—")],
           i.at && ["Location", link(short(i.at, 12, 10), "tx", i.at.split(":")[0], "mono")], ["Inscribed", h("span", {}, link(`block ${fmt(i.h)}`, "block", String(i.h)), i.time ? ` · ${when(i.time)}` : "")],
           ["Content type", i.ct || "—"], ["Size", `${fmt(i.size)} bytes · ${i.pieces} piece${i.pieces === 1 ? "" : "s"}`], i.proto && ["Protocol", i.proto],
           i.delegate && ["Delegate", link(short(i.delegate, 12, 6), "inscription", i.delegate, "mono")], i.parent && ["Parent", link(short(i.parent, 12, 6), "inscription", i.parent, "mono")],
