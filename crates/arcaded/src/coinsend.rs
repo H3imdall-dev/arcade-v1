@@ -243,6 +243,23 @@ pub fn own_spend(
     Ok(Some(OwnSpend { kind: kd, change, coins, keys, kinds }))
 }
 
+/// Every address of this wallet on `p`: each tag slot's, of every kind it offers.
+pub fn own_scripts(node: &Node, p: &ChainParams) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut keys = node.app.tag_keys(p.chain_no).map_err(|e| e.to_string())?;
+    if keys.is_empty() && node.app.has_wallet().map_err(|e| e.to_string())? {
+        keys.push(node.app.tag_key(p, 0).map_err(|e| e.to_string())?.0);
+    }
+    Ok(keys.iter().flat_map(|k| own_addresses(node, p, k)).flat_map(|(_, v)| v).collect())
+}
+
+/// The spend of the wallet's own address that holds `script` on `p`, whatever its kind and tag slot: every kind's
+/// coins of that slot (from `coins_of`), the keys that sign them, change back to that kind's receiving address.
+/// Ok(None) when `script` is none of this wallet's.
+pub fn holder(node: &Node, p: &ChainParams, script: &[u8], coins_of: impl FnMut(&[u8]) -> Result<Vec<Utxo>, String>) -> Result<Option<(String, OwnSpend)>, String> {
+    let Some((addr, _)) = own_scripts(node, p)?.into_iter().find(|(_, s)| s == script) else { return Ok(None) };
+    Ok(own_spend(node, p, Some(&addr), None, true, coins_of)?.map(|o| (addr, o)))
+}
+
 /// The labels of the kinds a built tx spends, in menu order.
 pub fn kinds_spent(tx: &arcade_chain::Tx, coins: &[Utxo], kinds: &[(Vec<u8>, AddrKind)]) -> Vec<&'static str> {
     let mut v: Vec<AddrKind> = tx
