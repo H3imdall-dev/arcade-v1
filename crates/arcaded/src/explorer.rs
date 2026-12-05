@@ -1960,7 +1960,9 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
                 }
             };
             if previews {
-                i["content"] = content(x, id, 64 << 10);
+                // As the other lists: a link to an HTML page, a picture or media when the UI asked for links (the
+                // Wallet's NFTs run an HTML inscription, e.g. a recursive one, in a sandboxed frame).
+                i["content"] = image_link(x, &i, id).unwrap_or_else(|| content(x, id, 64 << 10));
             }
             i.as_object_mut()?.remove("txs");
             Some(i)
