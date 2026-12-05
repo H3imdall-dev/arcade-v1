@@ -231,14 +231,15 @@ async function refreshMarks() {
   let m;
   try { m = await api("screening.marks"); } catch { $("o-marks").hidden = true; return; }
   $("o-marks").hidden = false;
-  $("o-marks-heard").textContent = `Other arcades' marks cover ${m.heard.items} item${m.heard.items === 1 ? "" : "s"} here, from ${m.heard.arcades} arcade${m.heard.arcades === 1 ? "" : "s"}. ${m.rules}`;
+  $("o-marks-heard").textContent = m.count_others === false ? `Other arcades' marks don't count here (Content screening, above). ${m.rules}` : `Other arcades' marks cover ${m.heard.items} item${m.heard.items === 1 ? "" : "s"} here, from ${m.heard.arcades} arcade${m.heard.arcades === 1 ? "" : "s"}. ${m.rules}`;
   const fp = (s) => h("span", { class: "mono", translate: "no", title: s }, `${s.slice(0, 12)}…`);
   const forget = (sha, label) => h("button", { type: "button", class: "chip-btn", onclick: async () => {
     try { await api("screening.mark", { sha, verdict: "" }); say("o-marks-msg", "Forgotten."); } catch (e) { say("o-marks-msg", e.message, true); }
     refreshMarks();
   } }, label);
   $("o-marks-list").replaceChildren(...(m.marks.length
-    ? [h("li", {}, h("b", {}, `Marked by you (${m.marks.length}; ${m.today} of ${m.day_max} today)`), m.sent_at ? ` · told to the mesh ${agoText(m.sent_at)}` : m.waiting ? " · to be told" : "")]
+    ? [h("li", {}, h("b", {}, `Marked by you (${m.marks.length}; ${m.today} of ${m.day_max} today)`), m.sent_at ? ` · told to the mesh ${agoText(m.sent_at)}` : m.waiting ? " · to be told" : "",
+      m.marks.length > m.marks_max ? ` · all stay covered here; the newest ${m.marks_max} are told` : "")]
       .concat(m.marks.map((x) => h("li", {}, fp(x.sha), ` marked ${agoText(x.at)} `, forget(x.sha, "Unmark"))))
     : [h("li", {}, "You haven't marked anything.")]));
   $("o-marks-allow").replaceChildren(...(m.allow.length
@@ -260,6 +261,7 @@ async function refreshScreening() {
   try { st = await api("screening.status"); } catch (e) { say("o-scr-msg", e.message, true); return; }
   if (document.activeElement !== $("o-scr-mode")) $("o-scr-mode").value = st.mode;
   if (document.activeElement !== $("o-scr-unchecked")) $("o-scr-unchecked").value = st.unchecked;
+  if (document.activeElement !== $("o-scr-others")) $("o-scr-others").value = st.others_marks === false ? "off" : "on";
   $("o-scr-borrow").hidden = st.mode !== "borrow";
   $("o-scr-own").hidden = st.mode !== "own";
   const cur = st.borrow.current;
@@ -321,6 +323,8 @@ $("o-scr-topup").addEventListener("click", async () => {
   refreshScreening();
 });
 $("o-scr-cap-set").addEventListener("click", () => scrSet({ day_cap: Math.round(Number($("o-scr-cap").value) * 1e8) }, "Daily screening budget set."));
+$("o-scr-others").addEventListener("change", (e) => scrSet({ others_marks: e.target.value === "on" },
+  e.target.value === "on" ? "Sealing arcades' marks count here, while this arcade's screener checks the item." : "Other arcades' marks don't count here."));
 $("o-scr-unchecked").addEventListener("change", (e) => scrSet({ unchecked: e.target.value },
   e.target.value === "cover" ? "When screening isn't working, unchecked content is covered everywhere." : "When screening isn't working, unchecked content shows on this computer and is covered for others."));
 

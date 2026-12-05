@@ -519,10 +519,14 @@
       <option value="show_here">When screening isn't working: show on this computer, cover for others</option>
       <option value="cover">When screening isn't working: cover everywhere</option>
     </select></div>
+    <div class="row"><select id="o-scr-others" title="Whether other arcades' marks count here">
+      <option value="on">Other arcades' marks count: only sealing arcades', while this arcade's screener checks the item</option>
+      <option value="off">Other arcades' marks don't count here</option>
+    </select></div>
     <p class="msg" id="o-scr-msg"></p>
     <details id="o-marks">
       <summary>Marked content</summary>
-      <p class="opt">Mark a picture or text as sensitive from its page in Explorer. It is covered here at once (click to show), and other arcades are told, by its fingerprint only. They cover it too until their own screener judges it. Marks never refuse or remove anything, and your mark holds here even with screening off.</p>
+      <p class="opt">Mark a picture or text as sensitive from its page in Explorer. It is covered here at once (click to show), and other arcades are told, by its fingerprint only. Arcades that count marks cover it while their own screener checks it, and only marks from sealing arcades count. Marks never refuse or remove anything, and your mark holds here even with screening off. Show anyway never shows what a screener found illegal.</p>
       <p class="opt" id="o-marks-heard">—</p>
       <ul id="o-marks-list" class="opt"></ul>
       <ul id="o-marks-allow" class="opt"></ul>

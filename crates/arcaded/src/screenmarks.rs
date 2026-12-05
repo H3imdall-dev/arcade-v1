@@ -6,7 +6,7 @@
 //!   click-to-show, and told to the mesh); "ok" shows it here whatever other arcades marked (never told); "" forgets
 //!   both. The operator's word comes first, before any screener's verdict, and holds even with screening off.
 //! - **The record** (`{t:"sm", v:1, node, at, marks:[[sha256, at], ...], sig}`): this arcade's whole list of marks,
-//!   newest first, at most [`MARKS_MAX`] (older ones fall off), signed with the mesh key. Only content hashes: never
+//!   newest first, at most [`MARKS_MAX`] (older ones are no longer told, but stay covered here), signed with the mesh key. Only content hashes: never
 //!   the content, a reason, an address or who looked. Unmarking sends the list without it; an empty list unmarks
 //!   everything.
 //! - **How it travels:** as the signed system-info records do (crate::sysinfo): an "sm" frame on every link at link-up,
@@ -14,21 +14,24 @@
 //!   every change (at most once a minute) and every [`EVERY`]. Newest `at` wins; a list is dropped [`KEEP`] after its
 //!   `at`; one with a bad signature, an `at` ahead, more than [`DAY_MAX`] marks from one day, or anything out of form is
 //!   never kept. Heard lists are saved here, so a restart keeps them.
-//! - **What a mark from elsewhere does** (the trust colours: one source still counts, with care): content another
-//!   arcade marked is covered as "marked" until this arcade's screener judges it, and it goes to the front of the
-//!   check queue. A screener's "illegal" or "sensitive" then stands as always. A screener's "ok" shows it, unless two
-//!   or more **sealing arcades** marked it: arcades holding replicas on the ARCADE chain's registry, which costs real
-//!   storage, so a pile of fresh arcades can't keep someone's content covered. A mark can only ever ask for a cover:
-//!   never a refusal, never a removal. With screening off, only this arcade's own marks count.
-//! - **The operator decides:** `screening.marks_ignore {arcade, on}` stops counting one arcade's marks; `verdict: "ok"`
-//!   shows one item anyway. `screening.marks` lists both, this arcade's marks, and what was heard.
+//! - **What a mark from elsewhere does:** only marks from **sealing arcades** count (arcades holding replicas on the
+//!   ARCADE chain's registry, which costs real storage; node ids cost nothing). Content a sealing arcade marked goes
+//!   to the front of the check queue and is covered as "marked" while it waits for this arcade's screener. When this
+//!   arcade can't screen it (screening not working, over its day's budget, too big to send, the queue full), others'
+//!   marks alone don't hide it: it is treated as any content not checked. A screener's "illegal" or "sensitive" then
+//!   stands as always; its "ok" shows it, unless two or more sealing arcades marked it. A mark can only ever ask for a
+//!   cover: never a refusal, never a removal. With screening off, only this arcade's own marks count.
+//! - **The operator decides:** `screening.set {others_marks: false}` stops counting other arcades' marks at all;
+//!   `screening.marks_ignore {arcade, on}` stops counting one arcade's; `verdict: "ok"` shows one item anyway (over
+//!   other arcades' marks and a "sensitive" verdict, never over an "illegal" one). `screening.marks` lists them, this
+//!   arcade's marks, and what was heard.
 //! - **Never on a chain**, and nothing that pays reads it.
 
 use crate::node::Node;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A record's most bytes (compact JSON, signature included): MARKS_MAX marks of about 80 bytes each.
@@ -47,6 +50,9 @@ const EVERY: u64 = 6 * 3600;
 const CHANGE_GAP: u64 = 60;
 /// Other arcades' lists kept, at most.
 const HEARD_MAX: usize = 1024;
+/// Arcades whose list was dropped for room, remembered (with that list's `at`) so an older list from one is never
+/// taken again, at most.
+const GONE_MAX: usize = 8 * HEARD_MAX;
 /// One arcade's list is taken at most this often.
 const ORIGIN_GAP: u64 = 30;
 /// Per link: lists taken a window, whoever they are from.
@@ -131,6 +137,8 @@ struct Entry {
     rec: Value,
     at: u64,
     got: u64,
+    /// Known before this run (restored from disk, or a newer list from an arcade that was): kept before strangers.
+    old: bool,
 }
 
 /// Every other arcade's newest list, and which of them marked each item.
@@ -138,6 +146,8 @@ struct Entry {
 pub struct Heard {
     recs: BTreeMap<String, Entry>,
     by_sha: HashMap<String, BTreeSet<String>>,
+    /// node -> the `at` of its list that was dropped for room: an older or equal list from it is refused (no replay).
+    gone: HashMap<String, u64>,
     links: HashMap<String, (u64, usize)>,
     changed: bool,
 }
@@ -157,14 +167,16 @@ impl Heard {
         }
     }
 
-    fn insert(&mut self, node: String, rec: Value, at: u64, got: u64) {
+    fn insert(&mut self, node: String, rec: Value, at: u64, got: u64, old: bool) {
+        let old = old || self.recs.get(&node).is_some_and(|e| e.old);
         self.unindex(&node);
+        self.gone.remove(&node);
         for m in rec["marks"].as_array().into_iter().flatten() {
             if let Some(sha) = m[0].as_str() {
                 self.by_sha.entry(sha.to_string()).or_default().insert(node.clone());
             }
         }
-        self.recs.insert(node, Entry { rec, at, got });
+        self.recs.insert(node, Entry { rec, at, got, old });
         self.changed = true;
     }
 
@@ -175,9 +187,24 @@ impl Heard {
         }
     }
 
+    /// Drop one arcade's list for room, remembering its `at` (GONE_MAX of them: past KEEP first, then the oldest).
+    fn drop_for_room(&mut self, node: &str, now: u64) {
+        let Some(at) = self.recs.get(node).map(|e| e.at) else { return };
+        self.remove(node);
+        self.gone.insert(node.to_string(), at);
+        if self.gone.len() > GONE_MAX {
+            self.gone.retain(|_, a| *a + KEEP >= now);
+        }
+        while self.gone.len() > GONE_MAX {
+            let Some(k) = self.gone.iter().min_by_key(|(k, a)| (**a, (*k).clone())).map(|(k, _)| k.clone()) else { break };
+            self.gone.remove(&k);
+        }
+    }
+
     /// A list heard from link `from` at `now`: Ok(true) when it was taken and is to be passed on (newer than what was
-    /// here), Err with why it wasn't. `verify` checks the signature (the dearest step, so last).
-    pub fn take(&mut self, me: &str, from: &str, r: &Value, now: u64, verify: &dyn Fn(&Value) -> bool) -> Result<bool, &'static str> {
+    /// here), Err with why it wasn't. `verify` checks the signature (the dearest step, so last). `sealing`: whether an
+    /// arcade is a sealing arcade (its list is kept before others' when room runs out).
+    pub fn take(&mut self, me: &str, from: &str, r: &Value, now: u64, verify: &dyn Fn(&Value) -> bool, sealing: &dyn Fn(&str) -> bool) -> Result<bool, &'static str> {
         well_formed(r)?;
         let node = r["node"].as_str().unwrap_or("").to_string();
         if node == me {
@@ -190,7 +217,7 @@ impl Heard {
         if at + KEEP < now {
             return Err("too old");
         }
-        if self.recs.get(&node).is_some_and(|e| at <= e.at) {
+        if self.recs.get(&node).is_some_and(|e| at <= e.at) || self.gone.get(&node).is_some_and(|g| at <= *g) {
             return Err("not newer");
         }
         if self.recs.get(&node).is_some_and(|e| e.got + ORIGIN_GAP > now) {
@@ -203,21 +230,28 @@ impl Heard {
         if l.1 >= PER_LINK {
             return Err("that link brought too many");
         }
+        // Counted before the signature is checked: a link sending lists that don't verify spends its own limit.
+        l.1 += 1;
         if !verify(r) {
             return Err("bad signature");
         }
-        l.1 += 1;
         if self.links.len() > 4096 {
             self.links.retain(|_, (t, _)| t.saturating_add(LINK_WINDOW) > now);
         }
         if !self.recs.contains_key(&node) && self.recs.len() >= HEARD_MAX {
             self.expire(now);
+            // Room: strangers' lists go first (heard longest ago first), then lists known before this run, sealing
+            // arcades' last. A newcomer never pushes out a list kept before it ranks: then it isn't taken.
+            let mine = (sealing(&node), false);
             while self.recs.len() >= HEARD_MAX {
-                let Some(k) = self.recs.iter().min_by_key(|(_, e)| e.got).map(|(k, _)| k.clone()) else { break };
-                self.remove(&k);
+                let Some((k, rank)) = self.recs.iter().map(|(k, e)| (k, (sealing(k), e.old), e.got)).min_by_key(|(k, r, got)| (*r, *got, (*k).clone())).map(|(k, r, _)| (k.clone(), r)) else { break };
+                if rank > mine {
+                    return Err("no room");
+                }
+                self.drop_for_room(&k, now);
             }
         }
-        self.insert(node, r.clone(), at, now);
+        self.insert(node, r.clone(), at, now, false);
         Ok(true)
     }
 
@@ -226,6 +260,11 @@ impl Heard {
         let old: Vec<String> = self.recs.iter().filter(|(_, e)| e.at + KEEP < now).map(|(k, _)| k.clone()).collect();
         for k in old {
             self.remove(&k);
+        }
+        let n = self.gone.len();
+        self.gone.retain(|_, a| *a + KEEP >= now);
+        if self.gone.len() != n {
+            self.changed = true;
         }
     }
 
@@ -252,7 +291,8 @@ fn heard() -> std::sync::MutexGuard<'static, Heard> {
 
 #[derive(Default)]
 struct Own {
-    /// sha -> when it was marked.
+    /// sha -> when it was marked: every mark, all covered here (DAY_MAX a day keeps it small). The list told to the
+    /// mesh is the newest MARKS_MAX of these (`record`).
     marks: BTreeMap<String, u64>,
     /// Shown here whatever other arcades marked.
     allow: BTreeSet<String>,
@@ -261,6 +301,36 @@ struct Own {
     /// What this arcade last sent (signed), and whether a change waits to go.
     sent: Option<Value>,
     dirty: bool,
+}
+
+impl Own {
+    /// The operator's word `to` on `sha` at `t`. Checked whole before anything changes: a refused word leaves it as it
+    /// was. Every mark covers here however many there are; only the list told to the mesh is the newest MARKS_MAX.
+    fn apply(&mut self, sha: &str, to: &str, t: u64) -> Result<(), String> {
+        match to {
+            "sensitive" => {
+                let day = t / 86400;
+                if !self.marks.contains_key(sha) && self.marks.values().filter(|m| **m / 86400 == day).count() >= DAY_MAX {
+                    return Err(format!("{DAY_MAX} marks today already: other arcades take no more from one arcade in a day"));
+                }
+                self.allow.remove(sha);
+                self.marks.entry(sha.to_string()).or_insert(t);
+            }
+            "ok" => {
+                if !self.allow.contains(sha) && self.allow.len() >= ALLOW_MAX {
+                    return Err(format!("{ALLOW_MAX} items shown anyway already: forget some first"));
+                }
+                self.marks.remove(sha);
+                self.allow.insert(sha.to_string());
+            }
+            "" | "none" | "forget" => {
+                self.marks.remove(sha);
+                self.allow.remove(sha);
+            }
+            _ => return Err("verdict: sensitive, ok or \"\"".into()),
+        }
+        Ok(())
+    }
 }
 
 fn own() -> std::sync::MutexGuard<'static, Own> {
@@ -282,7 +352,7 @@ fn save_heard(node: &Node) {
     }
     h.changed = false;
     let v: Vec<&Value> = h.recs.values().map(|e| &e.rec).collect();
-    let body = serde_json::to_vec(&v).unwrap_or_default();
+    let body = serde_json::to_vec(&json!({"recs": v, "gone": h.gone})).unwrap_or_default();
     drop(h);
     let _ = node.app.store.write(|w| w.put(arcade_app::META, HEARD_KEY, &body));
 }
@@ -301,11 +371,21 @@ pub fn load(node: &Node) {
     let me = node.id_hex();
     let t = now();
     let mut h = heard();
-    for r in read(HEARD_KEY).and_then(|v| v.as_array().cloned()).into_iter().flatten() {
+    // {"recs": [...], "gone": {node: at}} (a bare array of lists before).
+    let saved = read(HEARD_KEY).unwrap_or(Value::Null);
+    let recs = saved.as_array().or_else(|| saved["recs"].as_array()).cloned().unwrap_or_default();
+    for r in recs.into_iter().take(HEARD_MAX) {
         let node_id = r["node"].as_str().unwrap_or("").to_string();
         let at = r["at"].as_u64().unwrap_or(0);
         if well_formed(&r).is_ok() && node_id != me && at + KEEP >= t && at <= t + FUTURE && arcade_mesh::canon::verify_json(&r, &["sig"], "node", b"") {
-            h.insert(node_id, r, at, 0);
+            h.insert(node_id, r, at, 0, true);
+        }
+    }
+    for (n, a) in saved["gone"].as_object().into_iter().flatten() {
+        if let Some(a) = a.as_u64().filter(|a| a + KEEP >= t && is_hex(n, 64) && !h.recs.contains_key(n)) {
+            if h.gone.len() < GONE_MAX {
+                h.gone.insert(n.clone(), a);
+            }
         }
     }
     h.changed = false;
@@ -329,11 +409,13 @@ pub fn own_word(sha: &str) -> Option<bool> {
     }
 }
 
-/// What other arcades said of one item: how many marked it (ignored ones left out), and whether STRONG or more of
-/// them are sealing arcades.
+/// What other arcades said of one item (ignored ones left out): how many marked it, how many of those are sealing
+/// arcades (only their marks cover anything here: node ids cost nothing, replicas on the registry do), and whether
+/// STRONG or more of them are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Others {
     pub n: usize,
+    pub sealing: usize,
     pub strong: bool,
 }
 
@@ -342,27 +424,36 @@ pub fn others(sha: &str) -> Others {
     if by.is_empty() {
         return Others::default();
     }
-    let ignore = own().ignore.clone();
-    let by: Vec<String> = by.into_iter().filter(|n| !ignore.contains(n)).collect();
-    let strong = by.len() >= STRONG && {
-        let s = sealers();
-        by.iter().filter(|n| s.contains(*n)).count() >= STRONG
+    let by: Vec<String> = {
+        let o = own();
+        by.into_iter().filter(|n| !o.ignore.contains(n)).collect()
     };
-    Others { n: by.len(), strong }
+    if by.is_empty() {
+        return Others::default();
+    }
+    let s = sealers();
+    let sealing = by.iter().filter(|n| s.contains(*n)).count();
+    Others { n: by.len(), sealing, strong: sealing >= STRONG }
 }
 
-/// Arcades holding replicas on the ARCADE chain's registry (node ids, hex), read again every SEALERS_FOR.
-fn sealers() -> HashSet<String> {
-    type Cached = Option<(Instant, HashSet<String>)>;
+/// Arcades holding replicas on the ARCADE chain's registry (node ids, hex), read again every SEALERS_FOR. Shared, not
+/// copied; the registry is read outside the lock (while one caller reads it, the others keep the last set).
+fn sealers() -> Arc<HashSet<String>> {
+    type Cached = Option<(Instant, Arc<HashSet<String>>)>;
     static S: OnceLock<Mutex<Cached>> = OnceLock::new();
-    let mut c = S.get_or_init(Default::default).lock().unwrap();
-    if let Some((t, s)) = c.as_ref() {
-        if t.elapsed() < SEALERS_FOR {
-            return s.clone();
+    let lock = || S.get_or_init(Default::default).lock().unwrap();
+    {
+        let mut c = lock();
+        if let Some((t, s)) = c.as_mut() {
+            if t.elapsed() < SEALERS_FOR {
+                return s.clone();
+            }
+            // Stale: this caller reads the registry again; the rest keep the last set meanwhile.
+            *t = Instant::now();
         }
     }
-    let s: HashSet<String> = crate::arcsvc::with_chain(|_, chain| chain.storage().all_replicas().into_iter().map(|(_, _, owner, _)| hex::encode(owner)).collect()).unwrap_or_default();
-    *c = Some((Instant::now(), s.clone()));
+    let s: Arc<HashSet<String>> = Arc::new(crate::arcsvc::with_chain(|_, chain| chain.storage().all_replicas().into_iter().map(|(_, _, owner, _)| hex::encode(owner)).collect()).unwrap_or_default());
+    *lock() = Some((Instant::now(), s.clone()));
     s
 }
 
@@ -397,7 +488,8 @@ pub fn link_frame() -> Option<Value> {
 
 /// An "sm" frame from link `from`.
 pub fn on_frame(node: &Node, from: &str, h: &Value) {
-    let took = heard().take(&node.id_hex(), from, h, now(), &|r| arcade_mesh::canon::verify_json(r, &["sig"], "node", b""));
+    let sealing = sealers();
+    let took = heard().take(&node.id_hex(), from, h, now(), &|r| arcade_mesh::canon::verify_json(r, &["sig"], "node", b""), &|n| sealing.contains(n));
     if took == Ok(true) {
         node.mesh_outbox.lock().unwrap().push(h.clone());
     }
@@ -466,32 +558,7 @@ pub fn mark(node: &Node, req: &Value) -> Result<Value, String> {
     let (was, tell) = {
         let mut o = own();
         let was = if o.marks.contains_key(&sha) { "sensitive" } else if o.allow.contains(&sha) { "ok" } else { "" };
-        match to {
-            "sensitive" => {
-                o.allow.remove(&sha);
-                let day = now() / 86400;
-                if !o.marks.contains_key(&sha) && o.marks.values().filter(|t| **t / 86400 == day).count() >= DAY_MAX {
-                    return Err(format!("{DAY_MAX} marks today already: other arcades take no more from one arcade in a day"));
-                }
-                o.marks.entry(sha.clone()).or_insert_with(now);
-                while o.marks.len() > MARKS_MAX {
-                    let Some(k) = o.marks.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) else { break };
-                    o.marks.remove(&k);
-                }
-            }
-            "ok" => {
-                o.marks.remove(&sha);
-                if !o.allow.contains(&sha) && o.allow.len() >= ALLOW_MAX {
-                    return Err(format!("{ALLOW_MAX} items shown anyway already: forget some first"));
-                }
-                o.allow.insert(sha.clone());
-            }
-            "" | "none" | "forget" => {
-                o.marks.remove(&sha);
-                o.allow.remove(&sha);
-            }
-            _ => return Err("verdict: sensitive, ok or \"\"".into()),
-        }
+        o.apply(&sha, to, now())?;
         let tell = (was == "sensitive") != (to == "sensitive");
         if tell {
             o.dirty = true;
@@ -508,7 +575,7 @@ pub fn mark(node: &Node, req: &Value) -> Result<Value, String> {
         _ => format!("forgot this arcade's word on {}…", &sha[..12]),
     });
     let ot = others(&sha);
-    Ok(json!({"sha": sha, "was": was, "now": if matches!(to, "sensitive" | "ok") { to } else { "" }, "told": tell, "others": ot.n, "others_strong": ot.strong}))
+    Ok(json!({"sha": sha, "was": was, "now": if matches!(to, "sensitive" | "ok") { to } else { "" }, "told": tell, "others": ot.n, "others_sealing": ot.sealing, "others_strong": ot.strong}))
 }
 
 /// `screening.marks_ignore {arcade, on}`: stop (on: true) or start again counting one arcade's marks.
@@ -565,7 +632,7 @@ pub fn list(node: &Node, req: &Value) -> Result<Value, String> {
         json!({
             "sha": s, "own": own_word(&s).map(|w| if w { "sensitive" } else { "ok" }),
             "marked_by": by.iter().map(|n| json!({"arcade": n, "tag": crate::meshview::tag_of(n), "sealing": sealing.contains(n), "ignored": own().ignore.contains(n)})).collect::<Vec<_>>(),
-            "counted": ot.n, "strong": ot.strong,
+            "counted": ot.n, "sealing": ot.sealing, "strong": ot.strong,
         })
     });
     Ok(json!({
@@ -574,7 +641,8 @@ pub fn list(node: &Node, req: &Value) -> Result<Value, String> {
         "sent_at": sent_at, "waiting": waiting,
         "heard": {"arcades": arcades, "items": items},
         "item": item,
-        "rules": "A mark from another arcade covers an item until this arcade's screener judges it. Its \"ok\" shows it, unless 2 or more sealing arcades (replicas on the ARCADE registry) marked it. Marks never refuse or remove anything.",
+        "count_others": crate::screening::others_marks_on(),
+        "rules": "Only sealing arcades' marks (replicas on the ARCADE registry) count here, and only while this arcade can screen it: such an item is covered while it waits for this arcade's screener, then the screener's verdict stands; its \"ok\" shows it, unless 2 or more sealing arcades marked it. When this arcade can't screen it, other arcades' marks alone don't hide it. Marks never refuse or remove anything.",
     }))
 }
 
@@ -608,24 +676,24 @@ mod tests {
         let r1 = signed(&key(1), t, &[(&a, t - 10), (&b, t - 5)]);
         assert!(well_formed(&r1).is_ok());
         assert_eq!(r1["marks"][0][0], json!(b), "newest first");
-        assert_eq!(h.take(&me, "link", &r1, t, &verify), Ok(true));
+        assert_eq!(h.take(&me, "link", &r1, t, &verify, &|_| false), Ok(true));
         assert_eq!(h.marked_by(&a).len(), 1);
         // The same list again, or an older one: not taken (and not passed on).
-        assert_eq!(h.take(&me, "link", &r1, t + 100, &verify), Err("not newer"));
+        assert_eq!(h.take(&me, "link", &r1, t + 100, &verify, &|_| false), Err("not newer"));
         // A newer list without `a` unmarks it.
         let r2 = signed(&key(1), t + 100, &[(&b, t - 5)]);
-        assert_eq!(h.take(&me, "link", &r2, t + 100, &verify), Ok(true));
+        assert_eq!(h.take(&me, "link", &r2, t + 100, &verify, &|_| false), Ok(true));
         assert!(h.marked_by(&a).is_empty());
         assert_eq!(h.marked_by(&b).len(), 1);
         // Tampered with after signing: refused.
         let mut bad = signed(&key(2), t, &[(&a, t)]);
         bad["marks"][0][0] = json!(b);
-        assert_eq!(h.take(&me, "link", &bad, t, &verify), Err("bad signature"));
+        assert_eq!(h.take(&me, "link", &bad, t, &verify, &|_| false), Err("bad signature"));
         // Our own, the future, too old.
         let mine = signed(&key(3), t, &[(&a, t)]);
-        assert_eq!(h.take(&hex::encode(key(3).verifying_key().to_bytes()), "link", &mine, t, &verify), Err("our own"));
-        assert_eq!(h.take(&me, "link", &signed(&key(4), t + FUTURE + 1, &[]), t, &verify), Err("from the future"));
-        assert_eq!(h.take(&me, "link", &signed(&key(4), t - KEEP - 1, &[]), t, &verify), Err("too old"));
+        assert_eq!(h.take(&hex::encode(key(3).verifying_key().to_bytes()), "link", &mine, t, &verify, &|_| false), Err("our own"));
+        assert_eq!(h.take(&me, "link", &signed(&key(4), t + FUTURE + 1, &[]), t, &verify, &|_| false), Err("from the future"));
+        assert_eq!(h.take(&me, "link", &signed(&key(4), t - KEEP - 1, &[]), t, &verify, &|_| false), Err("too old"));
         // Dropped once past KEEP.
         h.expire(t + 100 + KEEP + 1);
         assert!(h.marked_by(&b).is_empty());
@@ -680,11 +748,137 @@ mod tests {
             let mut seed = [0u8; 32];
             seed[..8].copy_from_slice(&(i as u64 + 1000).to_le_bytes());
             let k = SigningKey::from_bytes(&seed);
-            if h.take(&me, "busy link", &signed(&k, t, &[]), t, &verify).is_ok() {
+            if h.take(&me, "busy link", &signed(&k, t, &[]), t, &verify, &|_| false).is_ok() {
                 taken += 1;
             }
         }
         assert_eq!(taken, PER_LINK);
-        assert_eq!(h.take(&me, "another link", &signed(&key(9), t, &[]), t, &verify), Ok(true));
+        assert_eq!(h.take(&me, "another link", &signed(&key(9), t, &[]), t, &verify, &|_| false), Ok(true));
+    }
+
+    #[test]
+    fn own_marks_keep_covering_past_the_told_list() {
+        let t0 = 1_800_000_000 - 1_800_000_000 % 86400;
+        let mut o = Own::default();
+        // Over many days (DAY_MAX a day), far more marks than one list carries.
+        let n = MARKS_MAX + 30;
+        let shas: Vec<String> = (0..n).map(|i| sha_of(format!("m{i}").as_bytes())).collect();
+        for (i, s) in shas.iter().enumerate() {
+            o.apply(s, "sensitive", t0 + (i / 10) as u64 * 86400 + i as u64).unwrap();
+        }
+        assert_eq!(o.marks.len(), n, "none dropped here");
+        assert!(shas.iter().all(|s| o.marks.contains_key(s)), "the oldest still covers");
+        // The list told to the mesh is the newest MARKS_MAX.
+        let r = record(&"a".repeat(64), t0 + 30 * 86400, &o.marks);
+        let told: Vec<&str> = r["marks"].as_array().unwrap().iter().map(|m| m[0].as_str().unwrap()).collect();
+        assert_eq!(told.len(), MARKS_MAX);
+        assert!(told.contains(&shas[n - 1].as_str()) && !told.contains(&shas[0].as_str()));
+        assert!(well_formed(&{
+            let mut r = r.clone();
+            r["sig"] = json!("0".repeat(128));
+            r
+        }).is_ok());
+    }
+
+    #[test]
+    fn a_refused_mark_changes_nothing() {
+        let t = 1_800_000_000 - 1_800_000_000 % 86400;
+        let mut o = Own::default();
+        for i in 0..DAY_MAX {
+            o.apply(&sha_of(format!("d{i}").as_bytes()), "sensitive", t + i as u64).unwrap();
+        }
+        let x = sha_of(b"shown anyway");
+        o.apply(&x, "ok", t).unwrap();
+        // Over today's limit: refused, and x stays shown anyway.
+        assert!(o.apply(&x, "sensitive", t + 100).is_err());
+        assert!(o.allow.contains(&x) && !o.marks.contains_key(&x) && o.marks.len() == DAY_MAX);
+        // Too many shown anyway: refused, and a mark stays a mark.
+        let mut o = Own::default();
+        let y = sha_of(b"marked");
+        o.apply(&y, "sensitive", t).unwrap();
+        o.allow = (0..ALLOW_MAX).map(|i| sha_of(format!("a{i}").as_bytes())).collect();
+        assert!(o.apply(&y, "ok", t).is_err());
+        assert!(o.marks.contains_key(&y) && !o.allow.contains(&y));
+        assert!(o.apply(&y, "maybe", t).is_err());
+        assert!(o.marks.contains_key(&y));
+    }
+
+    fn nth_key(i: u64) -> SigningKey {
+        let mut seed = [7u8; 32];
+        seed[..8].copy_from_slice(&i.to_le_bytes());
+        SigningKey::from_bytes(&seed)
+    }
+
+    fn id_of(k: &SigningKey) -> String {
+        hex::encode(k.verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn a_flood_keeps_known_lists_and_no_list_is_replayed() {
+        let t = 1_800_000_000;
+        let me = "0".repeat(64);
+        let mut h = Heard::default();
+        let x = sha_of(b"marked by a known arcade");
+        // Lists restored at start (as load does): known before this run.
+        for i in 0..HEARD_MAX as u64 {
+            let k = nth_key(i);
+            let r = signed(&k, t - 100, &[]);
+            h.insert(id_of(&k), r, t - 100, 0, true);
+        }
+        let known = nth_key(0);
+        let known_list = signed(&known, t - 50, &[(&x, t - 60)]);
+        assert_eq!(h.take(&me, "l0", &known_list, t, &verify, &|_| false), Ok(true));
+        assert_eq!(h.recs.len(), HEARD_MAX);
+        let sealer = nth_key(5000);
+        let sealer_id = id_of(&sealer);
+        let is_sealer = |n: &str| n == sealer_id;
+        // A flood of fresh strangers right after the restart: none of the known lists is pushed out.
+        for i in 0..50u64 {
+            let k = nth_key(10_000 + i);
+            assert_eq!(h.take(&me, &format!("flood{i}"), &signed(&k, t, &[]), t + 1, &verify, &is_sealer), Err("no room"));
+        }
+        assert_eq!(h.marked_by(&x), vec![id_of(&known)], "the known arcade's mark stands");
+        // A sealing arcade outranks a stranger known before this run: one of those makes room.
+        assert_eq!(h.take(&me, "ls", &signed(&sealer, t, &[(&x, t)]), t + 2, &verify, &is_sealer), Ok(true));
+        assert_eq!(h.recs.len(), HEARD_MAX);
+        assert!(h.recs.contains_key(&sealer_id));
+
+        // Room among strangers heard this run: the one heard longest ago goes, and can't come back with an old list.
+        let mut h = Heard::default();
+        let a = nth_key(1);
+        let a_new = signed(&a, t + 10, &[(&x, t + 5)]);
+        assert_eq!(h.take(&me, "la", &signed(&a, t, &[(&x, t)]), t, &verify, &|_| false), Ok(true));
+        assert_eq!(h.take(&me, "la", &a_new, t + 40, &verify, &|_| false), Ok(true));
+        for i in 0..HEARD_MAX as u64 - 1 {
+            let k = nth_key(20_000 + i);
+            assert_eq!(h.take(&me, &format!("s{}", i / 500), &signed(&k, t + 50, &[]), t + 50 + i, &verify, &|_| false), Ok(true));
+        }
+        let b = nth_key(2);
+        assert_eq!(h.take(&me, "lb", &signed(&b, t + 60, &[]), t + 5000, &verify, &|_| false), Ok(true));
+        assert!(!h.recs.contains_key(&id_of(&a)), "a was heard longest ago");
+        assert!(h.marked_by(&x).is_empty());
+        // Its older list (still within KEEP) again, or the very same one: refused, even though its list is gone.
+        assert_eq!(h.take(&me, "replayer", &signed(&a, t, &[(&x, t)]), t + 6000, &verify, &|_| false), Err("not newer"));
+        assert_eq!(h.take(&me, "replayer", &a_new, t + 6000, &verify, &|_| false), Err("not newer"));
+        // A newer list from it is taken (when there is room for it).
+        assert_eq!(h.take(&me, "la", &signed(&a, t + 7000, &[(&x, t + 7000)]), t + 7000, &verify, &|_| false), Ok(true));
+        assert!(!h.gone.contains_key(&id_of(&a)));
+    }
+
+    #[test]
+    fn bad_signatures_count_toward_the_link_limit() {
+        let t = 1_800_000_000;
+        let me = "0".repeat(64);
+        let mut h = Heard::default();
+        for i in 0..PER_LINK {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&(i as u64 + 5000).to_le_bytes());
+            let mut bad = signed(&SigningKey::from_bytes(&seed), t, &[(&sha_of(b"a"), t)]);
+            bad["marks"][0][0] = json!(sha_of(b"b"));
+            assert_eq!(h.take(&me, "noisy link", &bad, t, &verify, &|_| false), Err("bad signature"));
+        }
+        // The link spent its window on lists that didn't verify: a good one waits for the next window.
+        assert_eq!(h.take(&me, "noisy link", &signed(&key(9), t, &[]), t, &verify, &|_| false), Err("that link brought too many"));
+        assert_eq!(h.take(&me, "noisy link", &signed(&key(9), t, &[]), t + LINK_WINDOW, &verify, &|_| false), Ok(true));
     }
 }

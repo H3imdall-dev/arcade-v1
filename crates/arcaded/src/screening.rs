@@ -114,18 +114,21 @@ struct Cfg {
     show_here: bool,
     /// Borrowed checks: ARCADE base units a day, at most.
     day_cap: u64,
+    /// Other arcades' marks (crate::screenmarks) count here: only sealing arcades', and only while this arcade's own
+    /// screener can check the item. On unless the operator turns it off.
+    others_marks: bool,
 }
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { mode: Mode::Off, chosen: false, url: String::new(), model: String::new(), key: String::new(), pin: String::new(), show_here: true, day_cap: DAY_CAP }
+        Cfg { mode: Mode::Off, chosen: false, url: String::new(), model: String::new(), key: String::new(), pin: String::new(), show_here: true, day_cap: DAY_CAP, others_marks: true }
     }
 }
 
 impl Cfg {
     fn to_json(&self) -> Value {
         json!({"mode": self.mode.name(), "chosen": self.chosen, "url": self.url, "model": self.model, "key": self.key, "pin": self.pin,
-               "show_here": self.show_here, "day_cap": self.day_cap})
+               "show_here": self.show_here, "day_cap": self.day_cap, "others_marks": self.others_marks})
     }
     fn from_json(v: &Value) -> Cfg {
         let d = Cfg::default();
@@ -138,6 +141,7 @@ impl Cfg {
             pin: v["pin"].as_str().unwrap_or("").to_string(),
             show_here: v["show_here"] != false,
             day_cap: v["day_cap"].as_u64().unwrap_or(d.day_cap),
+            others_marks: v["others_marks"] != false,
         }
     }
 }
@@ -379,9 +383,9 @@ struct Marks<'a> {
 }
 
 fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn Fn(&str) -> Option<(String, String)>, marks: &Marks) -> Gate {
-    let (mode, show_here) = {
+    let (mode, show_here, count_others) = {
         let s = st().0.lock().unwrap();
-        (s.cfg.mode, s.cfg.show_here)
+        (s.cfg.mode, s.cfg.show_here, s.cfg.others_marks)
     };
     if mode == Mode::Off && !marks.any_own || bytes.is_empty() {
         return Gate::Show;
@@ -389,20 +393,37 @@ fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn 
     let Some(kind) = kind_of(ctype, bytes) else { return Gate::Show };
     let sha = hex::encode(Sha256::digest(bytes));
     // The operator's own word comes first (with screening off too): marked sensitive, or shown anyway.
-    match (marks.own)(&sha) {
+    let own = (marks.own)(&sha);
+    match own {
         Some(true) if reveal => return Gate::Show,
         Some(true) => return cover(kind, "sensitive"),
-        Some(false) => return Gate::Show,
-        None if mode == Mode::Off => return Gate::Show,
-        None => {}
+        _ if mode == Mode::Off => return Gate::Show,
+        _ => {}
     }
+    let refused = |v: &(String, String)| !matches!(v.0.as_str(), "ok" | "sensitive");
     let decided = |v: &(String, String)| match v.0.as_str() {
-        "ok" => Gate::Show,
-        "sensitive" if reveal => Gate::Show,
-        "sensitive" => cover(kind, "sensitive"),
-        _ => Gate::Refuse,
+        _ if refused(v) => Gate::Refuse,
+        "sensitive" if !reveal => cover(kind, "sensitive"),
+        _ => Gate::Show,
     };
-    let others = (marks.others)(&sha);
+    // Whether this arcade's screener can check it now (else it counts as not checked).
+    let checkable = !(kind == Kind::Picture && bytes.len() > PICTURE_MAX) && working();
+    let job = || Job { sha: sha.clone(), content: content_for(kind, ctype, bytes), size: bytes.len() };
+    if own == Some(false) {
+        // Shown anyway: over other arcades' marks and a "sensitive" verdict, never over a refusal ("illegal"). Not
+        // checked yet: shown, and checked in the background (a refusal then stands).
+        return match lookup(&sha) {
+            Some(v) if refused(&v) => Gate::Refuse,
+            Some(_) => Gate::Show,
+            None => {
+                if checkable {
+                    enqueue(job());
+                }
+                Gate::Show
+            }
+        };
+    }
+    let others = if count_others { (marks.others)(&sha) } else { crate::screenmarks::Others::default() };
     if let Some(v) = lookup(&sha) {
         // A screener's "ok" is outweighed only by sealing arcades' marks (two or more); its other verdicts stand.
         if v.0 == "ok" && others.strong {
@@ -410,22 +431,21 @@ fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn 
         }
         return decided(&v);
     }
-    if others.n > 0 {
-        // Marked elsewhere, not judged here yet: covered at once, and checked before the rest.
-        if working() && !(kind == Kind::Picture && bytes.len() > PICTURE_MAX) {
-            enqueue_first(Job { sha: sha.clone(), content: content_for(kind, ctype, bytes), size: bytes.len() });
+    let unchecked = || if local && show_here { Gate::Show } else { cover(kind, "unchecked") };
+    if !checkable {
+        // Nothing would answer (or it is too big to send): not queued (it is asked again the next time it is shown).
+        // Other arcades' marks alone never hide it: it is as any content not checked.
+        return unchecked();
+    }
+    if others.sealing > 0 {
+        // A sealing arcade marked it, not judged here yet: covered while it waits for this arcade's screener, and
+        // checked before the rest. Not queued (the queue is full): as any content not checked.
+        if !enqueue_first(job()) {
+            return unchecked();
         }
         return if reveal { Gate::Show } else { cover(kind, "marked") };
     }
-    let unchecked = || if local && show_here { Gate::Show } else { cover(kind, "unchecked") };
-    if kind == Kind::Picture && bytes.len() > PICTURE_MAX {
-        return unchecked();
-    }
-    if !working() {
-        // Nothing would answer: not queued (it is asked again the next time it is shown).
-        return unchecked();
-    }
-    enqueue(Job { sha: sha.clone(), content: content_for(kind, ctype, bytes), size: bytes.len() });
+    enqueue(job());
     let (m, cv) = st();
     let until = Instant::now() + WAIT;
     let mut s = m.lock().unwrap();
@@ -469,19 +489,23 @@ fn cover(kind: Kind, why: &'static str) -> Gate {
 }
 
 fn enqueue(j: Job) {
-    queue_job(j, false)
+    queue_job(j, false);
 }
 
-/// Queued before the rest (content other arcades marked).
-fn enqueue_first(j: Job) {
+/// Queued before the rest (content sealing arcades marked). Whether it waits for a check now.
+fn enqueue_first(j: Job) -> bool {
     queue_job(j, true)
 }
 
-fn queue_job(j: Job, first: bool) {
+/// Queue a check: whether it waits for one now (queued, or already was).
+fn queue_job(j: Job, first: bool) -> bool {
     let (m, cv) = st();
     let mut s = m.lock().unwrap();
-    if s.queued.contains(&j.sha) || s.queue.len() >= QUEUE_MAX || s.queued_bytes + j.size > QUEUE_BYTES {
-        return;
+    if s.queued.contains(&j.sha) {
+        return true;
+    }
+    if s.queue.len() >= QUEUE_MAX || s.queued_bytes + j.size > QUEUE_BYTES {
+        return false;
     }
     s.queued.insert(j.sha.clone());
     s.queued_bytes += j.size;
@@ -491,6 +515,12 @@ fn queue_job(j: Job, first: bool) {
         s.queue.push_back(j);
     }
     cv.notify_all();
+    true
+}
+
+/// Whether other arcades' marks count here at all (`screening.set {others_marks}`).
+pub fn others_marks_on() -> bool {
+    st().0.lock().unwrap().cfg.others_marks
 }
 
 /// Whether a screener answers now (checks are asked for).
@@ -836,6 +866,7 @@ pub fn status(_node: &Node) -> Value {
     json!({
         "mode": s.cfg.mode.name(), "chosen": s.cfg.chosen, "working": working, "why": why,
         "unchecked": if s.cfg.show_here { "show_here" } else { "cover" },
+        "others_marks": s.cfg.others_marks,
         "day_cap": s.cfg.day_cap, "spent_today": if s.spent.0 == day() { s.spent.1 / 1000 } else { 0 },
         "prompt_version": prompt_version(),
         "borrow": {
@@ -850,7 +881,7 @@ pub fn status(_node: &Node) -> Value {
     })
 }
 
-/// `screening.set {mode?, url?, model?, key?, pin?, unchecked?, day_cap?}`.
+/// `screening.set {mode?, url?, model?, key?, pin?, unchecked?, day_cap?, others_marks?}`.
 pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
     let mut cfg = st().0.lock().unwrap().cfg.clone();
     if let Some(m) = req.get("mode").filter(|v| !v.is_null()) {
@@ -881,6 +912,9 @@ pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
     }
     if let Some(c) = req.get("day_cap").filter(|v| !v.is_null()) {
         cfg.day_cap = c.as_u64().ok_or("day_cap: ARCADE base units a day")?;
+    }
+    if let Some(b) = req.get("others_marks").filter(|v| !v.is_null()) {
+        cfg.others_marks = b.as_bool().ok_or("others_marks: true (sealing arcades' marks count) or false (none)")?;
     }
     if cfg.mode == Mode::Own && cfg.url.is_empty() {
         return Err("own model: give its address (url) first".into());
@@ -1055,26 +1089,63 @@ mod tests {
         set(Mode::Borrow, true, true);
         assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &mine)), "sensitive");
         assert_eq!(why(gate_with(false, false, "text/plain", b"adult words", &look, &mine)), "show");
-        // Another arcade's mark: covered until judged here, and checked first; the screener's verdict then stands,
-        // its "ok" outweighed only by sealing arcades.
-        let one = |_: &str| crate::screenmarks::Others { n: 1, strong: false };
-        let marked = Marks { any_own: false, own: &no_own, others: &one };
-        {
+        // Shown anyway never outweighs a refusal ("illegal"), and outweighs sealing arcades' marks.
+        let own_ok = |_: &str| Some(false);
+        let strong = |_: &str| crate::screenmarks::Others { n: 3, sealing: 3, strong: true };
+        let ok_all = Marks { any_own: true, own: &own_ok, others: &strong };
+        assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look, &ok_all)), "refuse", "shown anyway vs illegal");
+        assert_eq!(why(gate_with(true, true, "text/plain", b"carding offer", &look, &ok_all)), "refuse");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"adult words", &look, &ok_all)), "show");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &ok_all)), "show", "over sealing arcades' marks");
+        let clear = || {
             let mut q = st().0.lock().unwrap();
             q.queue.clear();
             q.queued.clear();
             q.queued_bytes = 0;
-        }
+        };
+        clear();
+        // Not checked yet: shown, and checked in the background (so a refusal can still come).
+        assert_eq!(why(gate_with(false, false, "text/plain", b"shown anyway, new", &look, &ok_all)), "show");
+        assert_eq!(st().0.lock().unwrap().queue.len(), 1);
+        clear();
+        // One mark from an arcade that seals nothing (node ids are free): counts for nothing, as content not marked.
+        let one = |_: &str| crate::screenmarks::Others { n: 1, sealing: 0, strong: false };
+        let untrusted = Marks { any_own: false, own: &no_own, others: &one };
+        assert_eq!(why(gate_with(false, false, "image/png", pic, &look, &none)), "checking");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"marked, new", &look, &untrusted)), "checking");
+        assert_eq!(st().0.lock().unwrap().queue.back().map(|j| j.sha.clone()), Some(sha(b"marked, new")), "in line as any other");
+        clear();
+        // A sealing arcade's mark: covered while it waits for this arcade's screener, and checked first; the
+        // screener's verdict then stands, its "ok" outweighed only by STRONG sealing arcades.
+        let sealed = |_: &str| crate::screenmarks::Others { n: 1, sealing: 1, strong: false };
+        let marked = Marks { any_own: false, own: &no_own, others: &sealed };
         assert_eq!(why(gate_with(false, false, "image/png", pic, &look, &none)), "checking");
         assert_eq!(why(gate_with(false, false, "text/plain", b"marked, new", &look, &marked)), "marked");
         assert_eq!(st().0.lock().unwrap().queue.front().map(|j| j.sha.clone()), Some(sha(b"marked, new")), "first in line");
         assert_eq!(why(gate_with(false, true, "text/plain", b"marked, new", &look, &marked)), "show");
         assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &marked)), "show");
         assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look, &marked)), "refuse");
-        let strong = |_: &str| crate::screenmarks::Others { n: 3, strong: true };
         let sealers = Marks { any_own: false, own: &no_own, others: &strong };
         assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &sealers)), "marked");
         assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look, &sealers)), "refuse", "never weaker than the screener");
+        // Too big to send: this arcade can't check it, so sealing marks alone don't hide it (as not checked).
+        let mut big = pic.to_vec();
+        big.resize(PICTURE_MAX + 1, 0);
+        assert_eq!(why(gate_with(true, false, "image/png", &big, &look, &sealers)), "show", "this computer, show_here");
+        assert_eq!(why(gate_with(false, false, "image/png", &big, &look, &sealers)), "unchecked");
+        // The operator turned other arcades' marks off: none count.
+        st().0.lock().unwrap().cfg.others_marks = false;
+        assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &sealers)), "show");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"marked, newer", &look, &sealers)), "checking");
+        st().0.lock().unwrap().cfg.others_marks = true;
+        // No screener working (down, or over its day's budget): marks alone don't hide it, here or elsewhere; the
+        // usual not-checked rule holds.
+        set(Mode::Borrow, true, false);
+        assert_eq!(why(gate_with(true, false, "text/plain", b"marked, new", &look, &sealers)), "show");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"marked, new", &look, &sealers)), "unchecked");
+        assert_eq!(why(gate_with(false, false, "text/plain", b"marked, new", &look, &untrusted)), "unchecked");
+        set(Mode::Borrow, false, false);
+        assert_eq!(why(gate_with(true, false, "text/plain", b"marked, new", &look, &sealers)), "unchecked");
         // With screening off, other arcades' marks don't count.
         set(Mode::Off, true, false);
         assert_eq!(why(gate_with(false, false, "text/plain", b"marked, new", &look, &marked)), "show");
@@ -1088,10 +1159,10 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let c = Cfg { mode: Mode::Own, chosen: true, url: "http://127.0.0.1:8080/v1".into(), model: "m".into(), key: "k".into(), pin: String::new(), show_here: false, day_cap: 5 };
+        let c = Cfg { mode: Mode::Own, chosen: true, url: "http://127.0.0.1:8080/v1".into(), model: "m".into(), key: "k".into(), pin: String::new(), show_here: false, day_cap: 5, others_marks: false };
         let d = Cfg::from_json(&c.to_json());
-        assert_eq!((d.mode, d.chosen, d.url, d.show_here, d.day_cap), (Mode::Own, true, c.url, false, 5));
+        assert_eq!((d.mode, d.chosen, d.url, d.show_here, d.day_cap, d.others_marks), (Mode::Own, true, c.url, false, 5, false));
         let fresh = Cfg::from_json(&Value::Null);
-        assert_eq!((fresh.mode, fresh.chosen, fresh.show_here), (Mode::Off, false, true));
+        assert_eq!((fresh.mode, fresh.chosen, fresh.show_here, fresh.others_marks), (Mode::Off, false, true, true));
     }
 }
