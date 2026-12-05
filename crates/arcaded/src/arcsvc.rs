@@ -834,7 +834,8 @@ fn template(chain: &LocalChain, pool: &Pool, secret: &[u8; 32], ticket: &Ticket)
     // The coinbase pays what is owed, then (rules 2) the writer's own share; fees join the pot (§14.18).
     let outputs = chain.payouts_for(&arcade_arc::vrf::public_key(secret));
     let coinbase_bytes = coins::coinbase(ticket.height, &ticket.prev, b"", &outputs).raw.len();
-    let (mut txs, _fees) = pool.pick_with(params::MAX_TX_BYTES.saturating_sub(coinbase_bytes), arcade_arc::blob::MAX_BLOB_BYTES, &|id| !chain.holds_blob(id));
+    // Turns between senders for the blob space (Pool::pick_fair): what each got in the blocks before this one.
+    let (mut txs, _fees) = pool.pick_fair(params::MAX_TX_BYTES.saturating_sub(coinbase_bytes), arcade_arc::blob::MAX_BLOB_BYTES, &|id| !chain.holds_blob(id), &blob_bytes_by_sender(chain, ticket.height));
     // The bytes of the blobs those bring that the chain hasn't got (the pool took them only with their bytes here).
     let mut blobs = HashMap::new();
     for tx in &txs {
@@ -849,6 +850,25 @@ fn template(chain: &LocalChain, pool: &Pool, secret: &[u8; 32], ticket: &Ticket)
     }
     txs.insert(0, coins::coinbase(ticket.height, &ticket.prev, b"", &outputs));
     Template { parent_time: chain.tip().time, txs, items, blobs }
+}
+
+/// How many blocks back a writer looks to see who had the blob space (about half an hour of blocks).
+const BLOB_TURN_BLOCKS: u64 = 20;
+
+/// The blob bytes each sender's transactions declared in the [`BLOB_TURN_BLOCKS`] blocks below `height` on this
+/// arcade's branch (arcade_arc::pool::sender_of), for the next block's turns.
+fn blob_bytes_by_sender(chain: &LocalChain, height: u64) -> HashMap<Vec<u8>, u64> {
+    let mut had: HashMap<Vec<u8>, u64> = HashMap::new();
+    for h in height.saturating_sub(BLOB_TURN_BLOCKS)..height {
+        let Some(block) = chain.id_at(h).and_then(|id| chain.block(&id)) else { continue };
+        for tx in block.txs.iter().skip(1) {
+            let bytes: u64 = arcade_arc::blob::records(tx).iter().map(|r| r.len).sum();
+            if bytes > 0 {
+                *had.entry(arcade_arc::pool::sender_of(tx)).or_insert(0) += bytes;
+            }
+        }
+    }
+    had
 }
 
 /// The block of `tpl`, sealed with its proof of time.
