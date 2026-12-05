@@ -22,7 +22,11 @@
 //! spends a coin carrying one; it is free when every coin it spends is free (this arcade's own
 //! sends, which only ever spend free coins, among them).
 //!
-//! Chains without ord inscriptions (`ord_start` None) are not checked.
+//! Chains without ord inscriptions (`ord_start` None) are not checked, except those where
+//! inscriptions are known to be made but this arcade keeps no ord index for them yet (Bitcoin's
+//! ordinals, Bellinals, Luckinals, Junkcoin and Kotia inscriptions: [`unread_by_ord`]): there
+//! every coin is unknown, so small ones stay out of sends (on Bitcoin up to 10,000 satoshis,
+//! ord's postage) and a send's preview says its coins could not be checked.
 
 use crate::node::Node;
 use crate::shares::Trust;
@@ -36,6 +40,25 @@ use std::sync::Mutex;
 
 /// The biggest coin that may carry an inscription unseen (0.01, the original's POSTAGE_MAX).
 pub const POSTAGE_MAX: u64 = 1_000_000;
+
+/// The biggest unknown coin held back on Bitcoin: ord's postage (10,000 satoshis). 0.01 BTC
+/// would hold back most of a small wallet.
+pub const BTC_POSTAGE_MAX: u64 = 10_000;
+
+/// Inscriptions are made on `p`, but no ord index here can read them (2026-12-04): every coin is
+/// unknown. Once a chain gets its ord index (`ord_start`), the ordinary rules apply.
+pub fn unread_by_ord(p: &ChainParams) -> bool {
+    ord::ord_start(p).is_none() && matches!(p.key, "btc" | "bel" | "lky" | "jkc" | "kot")
+}
+
+/// The biggest coin that may carry an inscription unseen on `p` (see [`free_to_spend_on`]).
+pub fn unseen_max(p: &ChainParams) -> u64 {
+    if p.key == "btc" {
+        BTC_POSTAGE_MAX
+    } else {
+        POSTAGE_MAX
+    }
+}
 
 /// How deep a chain of waiting transactions is followed back.
 const DEPTH: u32 = 25;
@@ -206,7 +229,11 @@ pub(crate) fn parse_op(s: &str) -> Option<OutPoint> {
 /// inscription, as this arcade's own ord index and pool know ({held, free}; coins it can't
 /// tell are in neither). Asked by arcades that don't keep the index (see [`keep_free`]).
 pub fn answer(node: &Node, p: &ChainParams, req: &Value) -> Result<Value, String> {
-    let Some(start) = ord::ord_start(p) else { return Ok(json!({"held": [], "free": req["outpoints"]})) };
+    let Some(start) = ord::ord_start(p) else {
+        // A chain with inscriptions no index here reads: vouch for nothing.
+        let free = if unread_by_ord(p) { json!([]) } else { req["outpoints"].clone() };
+        return Ok(json!({"held": [], "free": free}));
+    };
     let Some(read_to) = local_ord(node, p) else { return Err(format!("the ord index is not on {}; add it in Chains & Coins", p.name)) };
     let (mut held, mut free) = (Vec::new(), Vec::new());
     // And, for each confirmed coin that carries some, which ones and where in the coin they sit: what an arcade that
@@ -244,13 +271,16 @@ pub fn keep_free(node: &Node, p: &'static ChainParams, coins: Vec<Utxo>) -> Vec<
 /// coin carries, not whether the user lets it be spent).
 pub fn ord_free(node: &Node, p: &'static ChainParams, coins: Vec<Utxo>) -> Vec<Utxo> {
     let verdicts = verdicts(node, p, &coins);
-    coins.into_iter().zip(verdicts).filter(|(u, v)| free_to_spend(*v, u.value)).map(|(u, _)| u).collect()
+    coins.into_iter().zip(verdicts).filter(|(u, v)| free_to_spend_on(p, *v, u.value)).map(|(u, _)| u).collect()
 }
 
 /// What is known of each coin of `coins` (in order), as [`keep_free`] decides by it: from this
 /// arcade's own ord index and pool, else the mesh. All No on chains without inscriptions.
 pub fn verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo]) -> Vec<Held> {
-    let Some(start) = ord::ord_start(p) else { return vec![Held::No; coins.len()] };
+    let Some(start) = ord::ord_start(p) else {
+        let v = if unread_by_ord(p) { Held::Unknown } else { Held::No };
+        return vec![v; coins.len()];
+    };
     let read_to = local_ord(node, p);
     let mut verdicts: Vec<Held> = coins.iter().map(|u| here_at(node, p, start, read_to, &u.outpoint, 0)).collect();
     // Kept: a waiting coin found free (this arcade's own change) stays known once it confirms,
@@ -291,6 +321,12 @@ pub fn verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo]) -> Vec<Hel
 /// over 0.01 nobody could read). None when this arcade's own index, or two or more independent
 /// arcades, vouch for every coin (green), and on chains without inscriptions.
 pub fn caution(node: &Node, p: &ChainParams, spent: &[OutPoint]) -> Option<Value> {
+    if unread_by_ord(p) && !spent.is_empty() {
+        return Some(crate::shares::caution(
+            Trust::Grey,
+            &format!("This arcade can't check {} coins for inscriptions yet; coins small enough to carry one are kept out, and these are bigger. If this wallet holds inscriptions on {}, double-check before sending.", p.name, p.name),
+        ));
+    }
     let start = ord::ord_start(p)?;
     let read_to = local_ord(node, p);
     let worst = spent
@@ -316,10 +352,19 @@ pub fn caution_for(t: Trust) -> Option<Value> {
 
 /// The rule: known free coins go; known carriers stay; unknown ones go only when big.
 pub fn free_to_spend(v: Held, value: u64) -> bool {
+    free_below(v, value, POSTAGE_MAX)
+}
+
+/// [`free_to_spend`] with chain `p`'s size for an unseen inscription ([`unseen_max`]).
+pub fn free_to_spend_on(p: &ChainParams, v: Held, value: u64) -> bool {
+    free_below(v, value, unseen_max(p))
+}
+
+fn free_below(v: Held, value: u64, unseen: u64) -> bool {
     match v {
         Held::No => true,
         Held::Yes => false,
-        Held::Unknown => value > POSTAGE_MAX,
+        Held::Unknown => value > unseen,
     }
 }
 
@@ -347,6 +392,31 @@ mod tests {
         use arcade_store::KeyBuf;
         let key = KeyBuf::new().u16(c).bytes(&op.txid.0).u32(op.vout).u64(0).bytes(&[7u8; 36]).done();
         node.chain.store(c).write(|w| w.put(ord::LOC, &key, &[])).unwrap();
+    }
+
+    /// Bitcoin, Bells and the others whose inscriptions no index here reads (wallet-8): small
+    /// coins stay out of sends, bigger ones go with a grey caution, and this arcade vouches for
+    /// none of them to others.
+    #[test]
+    fn chains_with_unread_inscriptions_keep_small_coins_out() {
+        use arcade_chain::params::{BELLSCOIN_MAIN, BITCOIN_MAIN, DOGECOIN_MAIN};
+        let t = crate::sitesvc::tests::setup();
+        let (b, bel) = (&BITCOIN_MAIN, &BELLSCOIN_MAIN);
+        assert!(unread_by_ord(b) && unread_by_ord(bel));
+        assert!(!unread_by_ord(&DOGECOIN_MAIN), "Dogecoin has its ord index: the ordinary rules");
+        let coin = |vout: u32, value: u64| Utxo { outpoint: OutPoint { txid: arcade_chain::Hash256([7; 32]), vout }, value, script: vec![0x51] };
+        let (postage, big) = (coin(0, BTC_POSTAGE_MAX), coin(1, BTC_POSTAGE_MAX + 1));
+        let kept: Vec<u64> = keep_free(&t.node, b, vec![postage.clone(), big.clone()]).iter().map(|u| u.value).collect();
+        assert_eq!(kept, vec![BTC_POSTAGE_MAX + 1], "a coin of ord's postage stays out");
+        let c = caution(&t.node, b, &[big.outpoint]).expect("a caution");
+        assert_eq!(c["level"], "grey");
+        assert!(c["note"].as_str().unwrap().contains("can't check Bitcoin coins"));
+        // Bells: inscriptions sit on coins of 0.01 or less there too.
+        assert!(keep_free(&t.node, bel, vec![coin(2, POSTAGE_MAX)]).is_empty());
+        assert_eq!(keep_free(&t.node, bel, vec![coin(3, POSTAGE_MAX + 1)]).len(), 1);
+        // Asked by another arcade: nothing vouched free.
+        let a = answer(&t.node, b, &json!({"outpoints": [format!("{}:0", arcade_chain::Hash256([7; 32]))]})).unwrap();
+        assert_eq!(a["free"], json!([]));
     }
 
     #[test]

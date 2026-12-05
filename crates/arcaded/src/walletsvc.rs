@@ -777,6 +777,12 @@ pub fn token_send(node: &Node, pid: u32, units: u64, to: &str, send: bool) -> Re
     build(node, &json!({"kind": "token", "propertyid": pid, "units": units, "to": to}), send)
 }
 
+/// An arcade inscription send (INSC transfer) from this wallet itself on the home chain: built as a page's is, and
+/// broadcast when `send`. (txid, fee, outputs).
+pub fn insc_send(node: &Node, id: &str, to: &str, send: bool) -> Result<(String, u64, Vec<Value>), String> {
+    build(node, &json!({"kind": "inscription", "inscription": id, "to": to}), send)
+}
+
 /// [`token_send`] on the ARCADE chain's ledger (installed, or borrowed: holdings from an arcade keeping its ledger,
 /// coins from a lender too, each checked against its block): the key on ARCADE that holds the units signs, here.
 pub fn arc_token_send(node: &Node, p: &'static arcade_chain::params::ChainParams, pid: u32, units: u64, to: &str, send: bool) -> Result<(String, u64, Vec<Value>), String> {

@@ -614,13 +614,16 @@ function drawCard(ch) {
   $("w-forget").hidden = w.own;
   $("w-btn-send").disabled = !w.own && !w.spendable;
   // The Send panel's assets: the chain's coin, DigiDollar on DigiByte, and the wallet's tokens: arcade tokens on the
-  // home chain (any of this arcade's addresses holding them), PRC-20 / DRC-20 from its address 0.
+  // home chain or the ARCADE chain (any of this arcade's addresses holding them), PRC-20 / DRC-20 / DGB-20 / WJK-20 /
+  // SHC-20 from its address 0. (LTC-20 needs a Taproot transfer inscription, not written here yet: not offered.)
   const assets = [[ch.key, tk]].concat(ddOn ? [["dd", "DigiDollar ($)"]] : []);
   const v = W.viewKey === `${ch.key}|${w.address}` ? W.view : null;
   if (v && w.own) {
-    if (ch.key === HOME.key) for (const t of v.ledger_tokens || []) if (Number(t.units) > 0) assets.push([`lt:${t.propertyid}`, `${t.name || "Arcade token #" + t.propertyid} (arcade token)`]);
-    if (w.index === 0) for (const t of v.tokens || []) if (t.overall !== "0") assets.push([`t20:${t.tick}`, `${t.tick} (${ch.key.startsWith("doge") ? "DRC-20" : "PRC-20"})`]);
+    if (ledgerChain(ch.key)) for (const t of v.ledger_tokens || []) if (Number(t.units) > 0) assets.push([`lt:${t.propertyid}`, `${t.name || "Arcade token #" + t.propertyid} (arcade token)`]);
+    if (w.index === 0 && T20_NAMES[ch.key]) for (const t of v.tokens || []) if (t.overall !== "0") assets.push([`t20:${t.tick}`, `${t.tick} (${T20_NAMES[ch.key]})`]);
   }
+  // An arcade inscription (a game item) picked with its Send button (pickLins): sent on its own.
+  if (W.linsPick && W.linsPick.chain === ch.key && v && w.own) assets.push([`li:${W.linsPick.txid}`, `Arcade inscription #${num(W.linsPick.n)}`]);
   // An inscription picked with its Send button (pickOrd): sent on its own.
   if (W.ordPick && W.ordPick.chain === ch.key && v && w.own && w.index === 0) assets.push([`ord:${W.ordPick.id}`, `Inscription #${num(W.ordPick.n)}`]);
   W.tokens = v || {};
@@ -668,6 +671,25 @@ function qrImg(text) {
 }
 
 /** An inscription's Send: the Send panel with it picked; the amount is the inscription itself. */
+// The token kind each chain's inscription tokens are, as the tokens index reads them (arcade-ledger tokens.rs
+// protocol()); Litecoin's LTC-20 is left out until a Taproot transfer note can be written here.
+const T20_NAMES = { pep: "PRC-20", peptest: "PRC-20", pepregtest: "PRC-20", doge: "DRC-20", dgb: "DGB-20", wjk: "WJK-20", shic: "SHC-20" };
+
+// The chains whose arcade ledger (arcade tokens and inscriptions) the wallet sends on: the home chain and ARCADE.
+function ledgerChain(key) {
+  return key === HOME.key || key === "arc" || key === "arctest";
+}
+
+async function pickLins(i) {
+  W.linsPick = { chain: picked().key, txid: i.txid, n: i.number };
+  W.assetSig = "";
+  await refreshWallet().catch(() => {});
+  $("w-asset").value = `li:${i.txid}`;
+  assetChanged();
+  if ($("w-send-panel").hidden) showPanel("w-send-panel");
+  $("w-to").focus();
+}
+
 async function pickOrd(i) {
   W.ordPick = { chain: picked().key, id: i.id, n: i.n };
   W.assetSig = "";
@@ -681,7 +703,7 @@ async function pickOrd(i) {
 function assetChanged() {
   const a = $("w-asset").value, dd = a === "dd";
   // An inscription goes whole: no amount.
-  $("w-amt").hidden = $("w-amt-unit").hidden = a.startsWith("ord:");
+  $("w-amt").hidden = $("w-amt-unit").hidden = a.startsWith("ord:") || a.startsWith("li:");
   const lt = a.startsWith("lt:") && (W.tokens.ledger_tokens || []).find((t) => `lt:${t.propertyid}` === a);
   $("w-amt-unit").textContent = dd ? "USD" : a.startsWith("t20:") ? a.slice(4) : lt ? (lt.name || "units") : TICKERS[picked().key] || "";
   $("w-to").placeholder = dd ? (picked().key === "dgbtest" ? "TD... address" : "DD... address") : `${picked().name} address`;
@@ -773,8 +795,12 @@ function drawPane(ch) {
       lins.length ? h("div", {},
         both ? h("h3", {}, "Arcade inscriptions") : "",
         v.ledger_inscription_count > lins.length ? h("p", { class: "note" }, `Showing ${lins.length} of ${num(v.ledger_inscription_count)} arcade inscriptions.`) : "",
-        h("div", { class: "x-grid" }, lins.map((i) => h("div", { class: "x-ins", onclick: () => openExplorer("linsc", i.txid) },
-          thumb(i.content || { type: i.content_type }, i.number), h("div", { class: "cap" }, h("b", {}, `#${num(i.number)}`), " ", h("span", { class: "faint" }, "arcade")))))) : "");
+        h("div", { class: "x-grid" }, lins.map((i) => {
+          // Send (2026-12-04, linsc.send): an INSC transfer from whichever of this wallet's keys holds it.
+          const send = w && w.own && ledgerChain(picked().key) ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickLins(i); } }, "Send") : "";
+          return h("div", { class: "x-ins", onclick: () => openExplorer("linsc", i.txid) },
+            thumb(i.content || { type: i.content_type }, i.number), h("div", { class: "cap" }, h("b", {}, `#${num(i.number)}`), " ", h("span", { class: "faint" }, "arcade"), " ", send));
+        }))) : "");
   }
 }
 
@@ -1256,6 +1282,18 @@ $("w-review").addEventListener("click", async () => {
     } catch (e) { msg(sm, e.message, "bad"); }
     return;
   }
+  if (asset.startsWith("li:")) {
+    const inscription = asset.slice(3);
+    try {
+      const r = await api("linsc.send", { chain: ch.key, inscription, to, send: false });
+      pendingSend = { cmd: "linsc.send", args: { chain: ch.key, inscription, to } };
+      $("w-confirm-text").replaceChildren(
+        h("div", {}, `Send arcade inscription ${W.linsPick ? "#" + num(W.linsPick.n) : inscription} to ${r.to}`),
+        h("div", { class: "s" }, `fee ${coins(r.fee, ch.key)}`));
+      $("w-confirm").hidden = false; msg(sm, "");
+    } catch (e) { msg(sm, e.message, "bad"); }
+    return;
+  }
   if (asset.startsWith("t20:")) {
     // PRC-20 / DRC-20: a transfer note to this wallet's address, then its coin to the recipient.
     const tick = asset.slice(4), amount = $("w-amt").value.trim();
@@ -1270,14 +1308,14 @@ $("w-review").addEventListener("click", async () => {
     return;
   }
   if (asset.startsWith("lt:")) {
-    // An arcade token: one transaction on the home chain.
+    // An arcade token: one transaction on the home chain or the ARCADE chain.
     const t = (W.tokens.ledger_tokens || []).find((x) => `lt:${x.propertyid}` === asset);
     const amt = $("w-amt").value.trim();
     const units = t && t.divisible ? toSats(amt) : (/^\d+$/.test(amt) ? Number(amt) : null);
     if (!units) { msg(sm, t && t.divisible ? "Enter an amount, for example 12.5" : "This token comes in whole units: enter a whole number", "bad"); return; }
     try {
-      const r = await api("token.send", { propertyid: t.propertyid, units, to, send: false });
-      pendingSend = { cmd: "token.send", args: { propertyid: t.propertyid, units, to } };
+      const r = await api("token.send", { chain: ch.key, propertyid: t.propertyid, units, to, send: false });
+      pendingSend = { cmd: "token.send", args: { chain: ch.key, propertyid: t.propertyid, units, to } };
       $("w-confirm-text").replaceChildren(
         h("div", {}, `Send ${amt} ${t.name || "of arcade token #" + t.propertyid} to ${to}`),
         h("div", { class: "s" }, `fee ${coins(r.fee, ch.key)}`));
@@ -1327,7 +1365,7 @@ $("w-sendnow").addEventListener("click", async () => {
   try {
     const r = await api(pendingSend.cmd, { ...pendingSend.args, send: true });
     $("w-confirm").hidden = true; pendingSend = null; $("w-to").value = ""; $("w-amt").value = "";
-    if (r.inscription) W.ordPick = null;
+    if (r.inscription) W.ordPick = W.linsPick = null;
     if (typeof CC === "object") { CC.picked.clear(); CC.key = ""; }
     msg($("w-send-msg"), r.id ? `Transfer note inscribed (${r.note_tx}); the tokens go once a block holds it.` : `Sent: ${r.txid}`, "ok");
     W.viewAt = 0; W.ddAt = 0; refreshWallet();
