@@ -784,12 +784,22 @@ pub(crate) fn stage_on(node: &Node, p: &'static arcade_chain::params::ChainParam
 /// Broadcast a transaction this arcade already signed, the way [`send_payloads_with`] sends one.
 /// The fee the ARCADE pool reports, or 0 when the caller already knows it (a coin chain).
 pub(crate) fn relay_tx(node: &Node, p: &'static arcade_chain::params::ChainParams, tx: &arcade_chain::Tx) -> Result<u64, String> {
+    relay_tx_with(node, p, tx, false)
+}
+
+/// [`relay_tx`], except that a borrowed coin chain's send returns once one lender takes it (crate::doginals: a long
+/// chain of reveals, a round trip per lender per transaction otherwise).
+pub(crate) fn relay_tx_first(node: &Node, p: &'static arcade_chain::params::ChainParams, tx: &arcade_chain::Tx) -> Result<u64, String> {
+    relay_tx_with(node, p, tx, true)
+}
+
+fn relay_tx_with(node: &Node, p: &'static arcade_chain::params::ChainParams, tx: &arcade_chain::Tx, first: bool) -> Result<u64, String> {
     if crate::arcsvc::defined().is_some_and(|d| d.chain_no == p.chain_no) {
         let (_, fee) = crate::ownwait::send_arc(node, tx)?;
         return Ok(fee);
     }
     if crate::borrow::is_borrowed(p.key) {
-        crate::ownwait::send_own(node, p, tx)?;
+        if first { crate::ownwait::send_own_first(node, p, tx)? } else { crate::ownwait::send_own(node, p, tx)? };
         return Ok(0);
     }
     if !crate::mempoolshare::add(node, p, tx) {

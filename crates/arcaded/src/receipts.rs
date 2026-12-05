@@ -145,6 +145,16 @@ pub const REFUSALS: &[&str] = &[
     "refused_recently", "unreachable",
 ];
 
+/// Whether a node's refusal means it already holds the transaction (in its pool or a block): Core's
+/// txn-already-in-mempool / txn-already-known / "transaction already in block chain", and "already have transaction"
+/// style answers. Never any error that merely says "already" ("already spent" is a refusal).
+pub fn already_held(e: &str) -> bool {
+    let l = e.to_ascii_lowercase();
+    ["txn-already-in-mempool", "txn-already-known", "already in mempool", "already in the mempool", "already in pool", "already in the pool", "already known", "already have transaction", "already in block chain", "already in the block chain", "already in a block", "already in the chain"]
+        .iter()
+        .any(|k| l.contains(k))
+}
+
 /// A stable code for why a peer (or this arcade's pool, or a coin node) refused a transaction.
 pub fn refusal_code(e: &str) -> &'static str {
     // A peer's own code first ("txr" frames come as "code: words").

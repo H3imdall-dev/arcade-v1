@@ -492,7 +492,7 @@ fn advance(node: &Node, j: &mut Value, max: usize) -> Result<Value, String> {
             j["waiting"] = json!(row.saturating_sub(1));
             break;
         }
-        match crate::msgsvc::relay_tx(node, p, &tx) {
+        match crate::msgsvc::relay_tx_first(node, p, &tx) {
             Ok(_) => sent += 1,
             Err(e) if e.to_ascii_lowercase().contains("already") || known(node, p, &tx) => sent += 1,
             Err(e) if crate::chainlimit::is_refusal(&e) => {
@@ -713,7 +713,7 @@ fn heal(node: &Node, j: &mut Value) -> Result<(), String> {
         let mut again = 0;
         for raw in raws.iter().skip(mined).take(crate::chainlimit::LIMIT) {
             let tx = Tx::parse_with(raw, &p.format).map_err(|e| e.to_string())?;
-            if crate::msgsvc::relay_tx(node, p, &tx).is_ok() {
+            if crate::msgsvc::relay_tx_first(node, p, &tx).is_ok() {
                 again += 1;
             }
         }

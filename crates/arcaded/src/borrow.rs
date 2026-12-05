@@ -2384,10 +2384,22 @@ pub fn send_picked(node: &Node, key: &str, to: &str, amount: u64, from: Option<&
     Ok(out)
 }
 
-/// Send a signed transaction on a borrowed chain: to every lender (sendrawtransaction) and the
+/// Send a signed transaction on a borrowed chain: to every lender in turn (sendrawtransaction) and the
 /// coin's P2P peers we know; kept as waiting here once a lender takes it. Ok(lender answers),
 /// or Err(why, lender answers) when no lender took it.
 pub fn broadcast_tx(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<Value, (String, Value)> {
+    broadcast(node, p, tx, false)
+}
+
+/// [`broadcast_tx`] for a long chain of transactions (crate::doginals): it returns once one lender takes it, and the
+/// other lenders hear it from [`later`], in order. Only the inscriber asks this way: an inscription is a round trip
+/// per lender per transaction (a 21-piece one sat over 10 minutes on its commit), while every other send keeps the
+/// answer of every lender (and doesn't depend on a background queue).
+pub fn broadcast_tx_first(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<Value, (String, Value)> {
+    broadcast(node, p, tx, true)
+}
+
+fn broadcast(node: &Node, p: &'static ChainParams, tx: &Tx, first: bool) -> Result<Value, (String, Value)> {
     // Signed here (a send of this arcade's own): its receipt before any network step (crate::receipts).
     crate::receipts::signed(node, p.key, &tx.txid);
     let hx = hex::encode(&tx.raw);
@@ -2411,11 +2423,11 @@ pub fn broadcast_tx(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<Val
             all.push(way);
         }
     }
-    // Once a lender takes it, the rest hear it from a thread: each lender is a round trip (over a slow mesh link
-    // half a minute or more), and a long inscription's chain waited for every lender for every transaction.
+    // `first`: once a lender takes it, the rest hear it from a thread: each lender is a round trip (over a slow mesh
+    // link half a minute or more), and a long inscription's chain waited for every lender for every transaction.
     let mut rest_from = all.len();
     for (n, a) in all.iter().enumerate() {
-        if ok {
+        if ok && first {
             rest_from = n;
             break;
         }
@@ -2428,7 +2440,7 @@ pub fn broadcast_tx(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<Val
                 }
                 Err(x) => {
                     // Already in that node's pool or chain: it holds it.
-                    let held = x.to_string().to_ascii_lowercase().contains("already");
+                    let held = crate::receipts::already_held(&x.to_string());
                     crate::receipts::outcome(&tx.txid.to_hex(), a, held, &x.to_string());
                     answers.push(json!({"lender": a, "error": x, "code": crate::receipts::refusal_code(&x.to_string())}));
                 }
@@ -2463,33 +2475,45 @@ pub fn broadcast_tx(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<Val
     Ok(json!(answers))
 }
 
-/// The other lenders of a send one lender already took: one thread sends them all, in the order they were sent here,
-/// so a lender never hears a transaction before the one it spends (a chain of reveals sent one thread each raced,
-/// and a lender missing the parent refuses the child: 2026-11-29, 15 of 21 pieces never reached a block).
+/// The other lenders of a send one lender already took ([`broadcast_tx_first`]): each lender has a thread of its own
+/// that sends them in the order they were sent here, so a lender never hears a transaction before the one it spends
+/// (a chain of reveals sent one thread each raced, and a lender missing the parent refuses the child: 2026-11-29, 15
+/// of 21 pieces never reached a block), and an unreachable lender (a 30-second dial each) holds up only its own
+/// queue. Each queue holds at most [`LATER_MAX`]: past that a send is dropped for that lender (one lender already
+/// holds it, and the inscriber sends what isn't in a block again).
+const LATER_MAX: usize = 256;
+
 fn later(node: &Node, p: &'static ChainParams, lenders: Vec<String>, hx: String, txid: String) {
-    type Job = (std::sync::Arc<Node>, &'static ChainParams, Vec<String>, String, String);
-    static Q: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
-    let q = Q.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("lender sends".into())
-            .spawn(move || {
-                for (n, p, lenders, hx, txid) in rx {
-                    for a in lenders {
-                        match call(&n, &a, p, json!([["sendrawtransaction", [hx]]])) {
-                            Ok(v) => match r(&v[0]) {
-                                Ok(_) => crate::receipts::outcome(&txid, &a, true, ""),
-                                Err(x) => crate::receipts::outcome(&txid, &a, x.to_string().to_ascii_lowercase().contains("already"), &x.to_string()),
-                            },
-                            Err(x) => crate::receipts::outcome(&txid, &a, false, &format!("unreachable: {x}")),
-                        }
+    type Job = (std::sync::Arc<Node>, &'static ChainParams, String, String);
+    static Q: std::sync::OnceLock<Mutex<HashMap<String, std::sync::mpsc::SyncSender<Job>>>> = std::sync::OnceLock::new();
+    let mut qs = Q.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    for a in lenders {
+        let q = qs.entry(a.clone()).or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(LATER_MAX);
+            let lender = a.clone();
+            let _ = std::thread::Builder::new().name("lender sends".into()).spawn(move || {
+                for (n, p, hx, txid) in rx {
+                    match call(&n, &lender, p, json!([["sendrawtransaction", [hx]]])) {
+                        Ok(v) => match r(&v[0]) {
+                            Ok(_) => crate::receipts::outcome(&txid, &lender, true, ""),
+                            Err(x) => crate::receipts::outcome(&txid, &lender, crate::receipts::already_held(&x.to_string()), &x.to_string()),
+                        },
+                        Err(x) => crate::receipts::outcome(&txid, &lender, false, &format!("unreachable: {x}")),
                     }
                 }
-            })
-            .expect("a thread");
-        std::sync::Mutex::new(tx)
-    });
-    let _ = q.lock().unwrap_or_else(|e| e.into_inner()).send((node.self_arc(), p, lenders, hx, txid));
+            });
+            tx
+        });
+        match q.try_send((node.self_arc(), p, hx.clone(), txid.clone())) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => crate::receipts::outcome(&txid, &a, false, "not sent: this lender's queue is full"),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                // Its thread is gone (it couldn't start): a new one next time.
+                qs.remove(&a);
+                crate::receipts::outcome(&txid, &a, false, "not sent: this lender's queue is closed");
+            }
+        }
+    }
 }
 
 /// Transactions of a borrowed chain, from a lender's Core in as few asks as the batch limit allows (each checked
