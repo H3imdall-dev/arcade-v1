@@ -462,34 +462,38 @@ pub(crate) fn send_raw(node: &Node, p: &ChainParams, raw: &[u8]) -> Result<Strin
 /// This wallet's spendable coins on a chain: its key's P2PKH (and P2WPKH where it receives SegWit), none spent in
 /// the pool and none carrying an inscription (a fee must never spend an inscribed coin).
 pub(crate) fn coins(node: &Node, p: &'static ChainParams, pk: &PublicKey) -> Vec<Utxo> {
-    let mut out = Vec::new();
-    for (_, script) in crate::coinsend::key_scripts(p, pk) {
-        let list: Vec<Utxo> = if crate::borrow::is_borrowed(p.key) && !crate::arcsvc::runs(p) {
-            // Borrowed (borrowed = installed, batch 6): the coins a lender's address index names, each checked
-            // against its block, with the ones followed here and our own waiting change.
-            let mut l = crate::borrow::own_coins(node, p, &script);
-            l.retain(|u| !node.pending_spent.lock().unwrap().contains(&u.outpoint));
-            l
-        } else if p.chain_no == node.params.chain_no && script == p2pkh_of(pk) {
-            crate::claims::spendable(node, &script)
-        } else {
-            node.chain
-                .coins_for_script(p, &script)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|(op, _, _)| pool_spender(node, p, op).is_none())
-                .filter(|(op, _, _)| {
-                    let tip = tip_height(node, p);
-                    !node.chain.coin(p, op).ok().flatten().is_some_and(|c| c.coinbase && c.height + p.coinbase_maturity > tip || crate::coinsend::young_pegout(node, p, op, c.height, tip))
-                })
-                .map(|(op, value, _)| Utxo { outpoint: op, value, script: script.clone() })
-                .collect()
-        };
-        out.extend(list);
-    }
+    let legacy = p2pkh_of(pk);
+    let out: Vec<Utxo> = crate::coinsend::key_scripts(p, pk).into_iter().flat_map(|(_, script)| script_coins(node, p, &script, &legacy)).collect();
     // Coins carrying an inscription stay out (crate::ordsafe: this arcade's ord index, else the mesh's, else
     // small coins nobody can read), as in every other send.
     crate::ordsafe::keep_free(node, p, out)
+}
+
+/// The coins on one of this wallet's scripts a send may spend: none spent in the pool, no young coinbase or peg-out;
+/// on a borrowed chain the ones a lender names (each checked against its block). `legacy0` is the wallet's own
+/// key-0 Legacy script, whose home chain coins come from crate::claims. Inscribed coins are NOT taken out here.
+pub(crate) fn script_coins(node: &Node, p: &'static ChainParams, script: &[u8], legacy0: &[u8]) -> Vec<Utxo> {
+    if crate::borrow::is_borrowed(p.key) && !crate::arcsvc::runs(p) {
+        // Borrowed (borrowed = installed, batch 6): the coins a lender's address index names, each checked
+        // against its block, with the ones followed here and our own waiting change.
+        let mut l = crate::borrow::own_coins(node, p, script);
+        l.retain(|u| !node.pending_spent.lock().unwrap().contains(&u.outpoint));
+        l
+    } else if p.chain_no == node.params.chain_no && script == legacy0 {
+        crate::claims::spendable(node, script)
+    } else {
+        let tip = tip_height(node, p);
+        node.chain
+            .coins_for_script(p, script)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(op, _, _)| pool_spender(node, p, op).is_none())
+            .filter(|(op, _, _)| {
+                !node.chain.coin(p, op).ok().flatten().is_some_and(|c| c.coinbase && c.height + p.coinbase_maturity > tip || crate::coinsend::young_pegout(node, p, op, c.height, tip))
+            })
+            .map(|(op, value, _)| Utxo { outpoint: op, value, script: script.to_vec() })
+            .collect()
+    }
 }
 
 fn fee_kb(node: &Node, p: &ChainParams) -> (u64, u64) {
@@ -503,6 +507,12 @@ fn fee_kb(node: &Node, p: &ChainParams) -> (u64, u64) {
 /// `outs`, then enough of `coins` for them and the fee, change back to `change`: a key-hash transaction signed by
 /// `sk`. `first` are inputs that must come first, in order (an inscription's coin as input 0).
 pub(crate) fn build(node: &Node, p: &ChainParams, sk: &arcade_wallet::SecretKey, first: Vec<Utxo>, coins: Vec<Utxo>, outs: Vec<TxOutSpec>, change: &[u8]) -> Result<Tx, String> {
+    build_keys(node, p, std::slice::from_ref(sk), first, coins, outs, change)
+}
+
+/// As [`build`], each input signed by whichever of `keys` it belongs to (a wallet's address kinds each have their
+/// own key: Legacy, nested and native SegWit, Taproot).
+pub(crate) fn build_keys(node: &Node, p: &ChainParams, keys: &[arcade_wallet::SecretKey], first: Vec<Utxo>, coins: Vec<Utxo>, outs: Vec<TxOutSpec>, change: &[u8]) -> Result<Tx, String> {
     let (per_kb, dust) = fee_kb(node, p);
     let need: u64 = outs.iter().map(|o| o.value).sum();
     let mut ins = first;
@@ -530,7 +540,7 @@ pub(crate) fn build(node: &Node, p: &ChainParams, sk: &arcade_wallet::SecretKey,
         outs.push(TxOutSpec { value: have - need - f, script: change.to_vec() });
     }
     let version = if p.format.segwit { 2 } else { 1 };
-    let tx = arcade_wallet::tx::sign_keyhash(p, version, &ins, &outs, sk, now())?;
+    let tx = arcade_wallet::tx::sign_keys(p, version, &ins, &outs, keys, now())?;
     if !arcade_wallet::tx::verify_keyhash(p, &tx, &ins) {
         return Err("the transaction didn't verify".into());
     }

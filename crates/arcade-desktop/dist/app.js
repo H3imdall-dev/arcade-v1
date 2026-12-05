@@ -623,12 +623,12 @@ function drawCard(ch) {
   const v = W.viewKey === `${ch.key}|${w.address}` ? W.view : null;
   if (v && w.own) {
     if (ledgerChain(ch.key)) for (const t of v.ledger_tokens || []) if (Number(t.units) > 0) assets.push([`lt:${t.propertyid}`, `${t.name || "Arcade token #" + t.propertyid} (arcade token)`]);
-    if (w.index === 0 && T20_NAMES[ch.key]) for (const t of v.tokens || []) if (t.overall !== "0") assets.push([`t20:${t.tick}`, `${t.tick} (${T20_NAMES[ch.key]})`]);
+    if (T20_NAMES[ch.key]) for (const t of v.tokens || []) if (t.overall !== "0") assets.push([`t20:${t.tick}`, `${t.tick} (${T20_NAMES[ch.key]})`]);
   }
   // An arcade inscription (a game item) picked with its Send button (pickLins): sent on its own.
   if (W.linsPick && W.linsPick.chain === ch.key && v && w.own) assets.push([`li:${W.linsPick.txid}`, `Arcade inscription #${num(W.linsPick.n)}`]);
   // An inscription picked with its Send button (pickOrd): sent on its own.
-  if (W.ordPick && W.ordPick.chain === ch.key && v && w.own && w.index === 0) assets.push([`ord:${W.ordPick.id}`, `Inscription #${num(W.ordPick.n)}`]);
+  if (W.ordPick && W.ordPick.chain === ch.key && v && w.own) assets.push([`ord:${W.ordPick.id}`, `Inscription #${num(W.ordPick.n)}`]);
   W.tokens = v || {};
   const was = $("w-asset").value;
   const asig = JSON.stringify(assets);
@@ -788,9 +788,9 @@ function drawPane(ch) {
         both ? h("h3", {}, "Inscriptions") : "",
         v.inscription_count > ins.length ? h("p", { class: "note" }, `Showing ${ins.length} of ${num(v.inscription_count)}.`) : "",
         h("div", { class: "x-grid" }, ins.map((i) => {
-          // Send (2026-11-12, ord.send): from this wallet's own address 0, the coin whole to the recipient.
-          // (Legacy coins only: ord.send signs with the Legacy key.)
-          const sendable = w && w.own && w.index === 0 && !i.other && (!w.akind || w.akind.id === "legacy");
+          // Send (2026-11-12, ord.send): the coin whole to the recipient, signed by whichever of this wallet's
+          // addresses holds it (any address type, any slot: 2026-12-05).
+          const sendable = w && w.own;
           const send = sendable ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickOrd(i); } }, "Send") : "";
           return h("div", { class: "x-ins", onclick: () => openExplorer("inscription", i.id) }, thumb(i.content || {}, i.n), h("div", { class: "cap" }, h("b", {}, `#${num(i.n)}`), " ", send));
         }))) : "",
@@ -1299,7 +1299,7 @@ $("w-review").addEventListener("click", async () => {
       pendingSend = { cmd: "ord.send", args: { chain: ch.key, inscription, to } };
       $("w-confirm-text").replaceChildren(
         h("div", {}, `Send inscription ${W.ordPick ? "#" + num(W.ordPick.n) : r.inscription} to ${r.to}`),
-        h("div", { class: "s" }, `its coin (${coins(r.value, ch.key)}) goes with it · network fee ${coins(r.fee, ch.key)}`));
+        h("div", { class: "s" }, `its coin (${coins(r.value, ch.key)}) goes with it · network fee ${coins(r.fee, ch.key)}${r.kind_label && r.kind !== "legacy" ? ` · from your ${r.kind_label} address` : ""}`));
       $("w-confirm").hidden = false; msg(sm, "");
     } catch (e) { msg(sm, e.message, "bad"); }
     return;
@@ -1320,8 +1320,10 @@ $("w-review").addEventListener("click", async () => {
     // PRC-20 / DRC-20: a transfer note to this wallet's address, then its coin to the recipient.
     const tick = asset.slice(4), amount = $("w-amt").value.trim();
     try {
-      const r = await api("token20.send", { chain: ch.key, tick, amount, to, send: false });
-      pendingSend = { cmd: "token20.send", args: { chain: ch.key, tick, amount, to } };
+      // The tokens shown are the shown address's: the note goes to it, and its coin leaves from it.
+      const w = cur(), from = w && w.own ? w.address : undefined;
+      const r = await api("token20.send", { chain: ch.key, tick, amount, to, from, send: false });
+      pendingSend = { cmd: "token20.send", args: { chain: ch.key, tick, amount, to, from } };
       $("w-confirm-text").replaceChildren(
         h("div", {}, `Send ${r.amount} ${r.tick} to ${r.to}`),
         h("div", { class: "s" }, `about ${coins(r.cost, ch.key)} in fees and postage · two steps: ${r.steps}`));

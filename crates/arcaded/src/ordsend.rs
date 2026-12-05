@@ -3,12 +3,13 @@
 //!
 //! The way ord-dogecoin's wallet sends one (and the website's /account/doginal/send): the inscribed coin is input 0
 //! and goes WHOLE to the recipient as output 0, so the inscription's first sat is the recipient's first; clean coins
-//! (crate::swaps::coins, which leaves every coin carrying an inscription out) pay the fee; change last. From the
-//! wallet's key 0 on the chain, a chain kept here with its ord index. Refused unless this arcade's ord index says the
+//! of the same tag slot (any address kind; crate::ordsafe leaves every coin carrying an inscription out) pay the fee;
+//! change last, back to the holding address's kind. From whichever of the wallet's addresses holds it (Legacy,
+//! nested or native SegWit, Taproot; any tag slot), on a chain kept here with its ord index. Refused unless this arcade's ord index says the
 //! inscription is on that key's coin, at offset 0, alone on the coin, and nothing waiting spends the coin already.
 
 use crate::node::Node;
-use crate::swaps::{build, coins, p2pkh_of, pool_spender, wallet_key};
+use crate::swaps::{build_keys, p2pkh_of, pool_spender, script_coins, wallet_key};
 use arcade_chain::OutPoint;
 use arcade_wallet::tx::{TxOutSpec, Utxo};
 use serde_json::{json, Value};
@@ -47,30 +48,30 @@ pub fn send(node: &Node, chain: Option<&str>, inscription: &str, to: &str, go: b
     if let Some(why) = refused(&iid, offset, &on) {
         return Err(why);
     }
-    let (sk, pk) = wallet_key(node, p)?;
-    let own = p2pkh_of(&pk);
     let coin = node.chain.coin(p, &op).map_err(|e| e.to_string())?.ok_or("that inscription's coin is already spent")?;
-    if coin.script != own {
-        return Err("that inscription is not this wallet's (its coin is not on this wallet's address)".into());
-    }
+    let (_, pk0) = wallet_key(node, p)?;
+    let legacy0 = p2pkh_of(&pk0);
+    let (from, own) = crate::coinsend::holder(node, p, &coin.script, |sc| Ok(script_coins(node, p, sc, &legacy0)))?
+        .ok_or("that inscription is not this wallet's (its coin is on none of this wallet's addresses)")?;
     if let Some(by) = pool_spender(node, p, &op) {
         return Err(format!("a waiting transaction already spends that inscription's coin ({})", by.to_hex()));
     }
     let to = to.trim();
     let script = arcade_ledger::address::script_for_address(p, to).ok_or_else(|| format!("{to} is not a {} address", p.name))?;
-    if script == own {
+    if crate::coinsend::own_scripts(node, p)?.iter().any(|(_, s)| *s == script) {
         return Err("that is this wallet's own address".into());
     }
-    let first = vec![Utxo { outpoint: op, value: coin.value, script: own.clone() }];
-    let fee_coins: Vec<Utxo> = coins(node, p, &pk).into_iter().filter(|u| u.outpoint != op).collect();
-    let tx = build(node, p, &sk, first, fee_coins, vec![TxOutSpec { value: coin.value, script }], &own)?;
+    let first = vec![Utxo { outpoint: op, value: coin.value, script: coin.script.clone() }];
+    let fee_coins: Vec<Utxo> = crate::ordsafe::keep_free(node, p, own.coins).into_iter().filter(|u| u.outpoint != op).collect();
+    let tx = build_keys(node, p, &own.keys, first, fee_coins, vec![TxOutSpec { value: coin.value, script }], &own.change.1)?;
     if tx.inputs.first().map(|i| i.prevout) != Some(op) || tx.outputs.first().map(|o| o.value) != Some(coin.value) {
         return Err("the transaction built does not carry the inscription first: nothing sent".into());
     }
     let ins_value: u64 = coin.value + tx.inputs.iter().skip(1).filter_map(|i| node.chain.coin(p, &i.prevout).ok().flatten().map(|c| c.value)).sum::<u64>();
     let fee = ins_value.saturating_sub(tx.outputs.iter().map(|o| o.value).sum());
     let mut v = json!({"chain": p.key, "inscription": iid, "coin": format!("{}:{}", op.txid.to_hex(), op.vout), "value": coin.value,
-                       "to": to, "fee": fee, "txid": tx.txid.to_hex(), "size": tx.raw.len()});
+                       "from": from, "kind": own.kind.id(), "kind_label": own.kind.label(),
+                       "to": to, "fee": fee, "txid": tx.txid.to_hex(), "size": tx.raw.len(), "hex": hex::encode(&tx.raw)});
     if go {
         v["txid"] = json!(crate::swaps::send(node, p, &tx)?);
         v["sent"] = json!(true);
@@ -159,14 +160,21 @@ fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wan
     if arcade_ledger::ord::ord_start(p).is_none() {
         return Err(format!("{} has no ord inscriptions", p.name));
     }
-    let (sk, pk) = wallet_key(node, p)?;
-    let own = p2pkh_of(&pk);
     let to = to.trim();
     let script = arcade_ledger::address::script_for_address(p, to).ok_or_else(|| format!("{to} is not a {} address", p.name))?;
-    if script == own {
+    let mine = crate::coinsend::own_scripts(node, p)?;
+    if mine.iter().any(|(_, s)| *s == script) {
         return Err("that is this wallet's own address".into());
     }
-    let held = crate::borrow::own_coins(node, p, &own);
+    // Every address of this wallet (any kind, any tag slot): its coins as a lender shows them.
+    let mut held: Vec<Utxo> = Vec::new();
+    for (_, sc) in &mine {
+        for u in crate::borrow::own_coins(node, p, sc) {
+            if !held.iter().any(|h| h.outpoint == u.outpoint) {
+                held.push(u);
+            }
+        }
+    }
     if held.is_empty() {
         return Err(format!("this wallet holds no coins on {} that a lender could show", p.name));
     }
@@ -184,9 +192,13 @@ fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wan
     if let Some(by) = pool_spender(node, p, &op) {
         return Err(format!("a waiting transaction already spends that inscription's coin ({})", by.to_hex()));
     }
-    let first = vec![Utxo { outpoint: op, value: coin.value, script: own.clone() }];
-    let fee_coins: Vec<Utxo> = coins(node, p, &pk).into_iter().filter(|u| u.outpoint != op).collect();
-    let tx = build(node, p, &sk, first, fee_coins.clone(), vec![TxOutSpec { value: coin.value, script }], &own)?;
+    let (_, pk0) = wallet_key(node, p)?;
+    let legacy0 = p2pkh_of(&pk0);
+    let (from, own) = crate::coinsend::holder(node, p, &coin.script, |sc| Ok(script_coins(node, p, sc, &legacy0)))?
+        .ok_or("that inscription is not this wallet's (its coin is on none of this wallet's addresses)")?;
+    let first = vec![Utxo { outpoint: op, value: coin.value, script: coin.script.clone() }];
+    let fee_coins: Vec<Utxo> = crate::ordsafe::keep_free(node, p, own.coins).into_iter().filter(|u| u.outpoint != op).collect();
+    let tx = build_keys(node, p, &own.keys, first, fee_coins.clone(), vec![TxOutSpec { value: coin.value, script }], &own.change.1)?;
     if tx.inputs.first().map(|i| i.prevout) != Some(op) || tx.outputs.first().map(|o| o.value) != Some(coin.value) {
         return Err("the transaction built does not carry the inscription first: nothing sent".into());
     }
@@ -198,6 +210,7 @@ fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wan
         crate::shares::caution(crate::shares::Trust::Yellow, "Only one arcade keeping the ord index vouched where this inscription sits. Double-check before sending.")
     });
     let mut v = json!({"chain": p.key, "inscription": iid, "coin": format!("{}:{}", op.txid.to_hex(), op.vout), "value": coin.value,
+                       "from": from, "kind": own.kind.id(), "kind_label": own.kind.label(),
                        "to": to, "fee": fee, "txid": tx.txid.to_hex(), "size": tx.raw.len(), "borrowed": true,
                        "caution": crate::shares::worse_caution(located, crate::ordsafe::caution(node, p, &spent))});
     if go {
@@ -212,6 +225,71 @@ fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wan
 mod tests {
     use super::{locate, refused};
     use serde_json::json;
+
+    /// An inscription on any of the wallet's address kinds (2026-12-05: Litecoin and Bitcoin ords mostly sit on
+    /// Taproot addresses) goes from that address: its coin first and whole, signed by that kind's key, fee coins of
+    /// the same slot, change back to that kind.
+    #[test]
+    fn an_inscription_on_any_address_kind_goes_from_its_address() {
+        use crate::sitesvc::tests::{block, setup_with, tx};
+        use arcade_wallet::keys::AddrKind;
+        use arcade_wallet::tx::Utxo;
+        let t = setup_with(|p| {
+            p.key = "ltcregtest";
+            p.net = "dgbreg";
+            p.format.segwit = true;
+            p.bech32_hrp = Some("rltc");
+            p.p2sh_version = 58;
+        });
+        let (node, p) = (&t.node, t.p);
+        node.app.create_wallet(Some("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about")).unwrap();
+        let k0 = node.app.tag_key(p, 0).unwrap().0;
+        let addrs = crate::coinsend::own_addresses(node, p, &k0);
+        let addr = |kd: AddrKind| addrs.iter().find(|(k, _)| *k == kd).unwrap().1[0].clone();
+        // One 0.001 coin on each kind (each carrying an inscription), one clean coin on Legacy for fees, and an
+        // inscribed coin that isn't ours.
+        let stranger = crate::sitesvc::tests::p2pkh(9);
+        let mut outs: Vec<(u64, Vec<u8>)> = AddrKind::ALL.iter().map(|&kd| (100_000, addr(kd).1)).collect();
+        outs.push((100_000_000, addr(AddrKind::Legacy).1));
+        outs.push((100_000, stranger.clone()));
+        let fund = tx(&[(t.spend.txid, 0)], &outs, 0);
+        let tip = node.chain.tip(p.chain_no).unwrap().unwrap();
+        node.chain.connect_blocks(p, &[block(tip.hash, vec![tx(&[], &[(5000, crate::sitesvc::tests::p2pkh(3))], 4), fund.clone()], 4)]).unwrap();
+        // The ord index's rows for them (as it writes them: where each is, and what each coin carries).
+        let c = p.chain_no;
+        node.chain.add_indexer(c, std::sync::Arc::new(arcade_ledger::ord::OrdIndexer::new(&[]))).unwrap();
+        let iid = |vout: u32| arcade_ledger::ord::iid_bytes(&arcade_chain::Hash256([0x40 + vout as u8; 32]), 0);
+        node.chain.store(c).write(|w| {
+            for vout in [0u32, 1, 2, 3, 5] {
+                let mut at = fund.txid.0.to_vec();
+                at.extend_from_slice(&vout.to_be_bytes());
+                at.extend_from_slice(&0u64.to_be_bytes());
+                w.put(arcade_ledger::ord::AT, &arcade_store::KeyBuf::new().u16(c).bytes(&iid(vout)).done(), &at)?;
+                w.put(arcade_ledger::ord::LOC, &arcade_store::KeyBuf::new().u16(c).bytes(&fund.txid.0).u32(vout).u64(0).bytes(&iid(vout)).done(), &[])?;
+            }
+            Ok(())
+        }).unwrap();
+        let coin = |vout: u32| Utxo { outpoint: arcade_chain::OutPoint { txid: fund.txid, vout }, value: outs[vout as usize].0, script: outs[vout as usize].1.clone() };
+        let to_a = arcade_ledger::address::base58check(p.p2pkh_version, &[7; 20]);
+        for (i, &kd) in AddrKind::ALL.iter().enumerate() {
+            let id = arcade_ledger::ord::iid_str(&iid(i as u32));
+            let r = super::send(node, None, &id, &to_a, false).unwrap_or_else(|e| panic!("{kd:?}: {e}"));
+            assert_eq!((r["kind"].as_str(), r["from"].as_str()), (Some(kd.id()), Some(addr(kd).0.as_str())), "{kd:?}");
+            let tx = arcade_chain::Tx::parse_with(&hex::decode(r["hex"].as_str().unwrap()).unwrap(), &p.format).unwrap();
+            assert_eq!(tx.inputs[0].prevout, coin(i as u32).outpoint, "{kd:?}: the inscription's coin first");
+            assert_eq!((tx.outputs[0].value, tx.outputs[0].script_pubkey.clone()), (100_000, arcade_ledger::address::p2pkh_script(&[7; 20])), "{kd:?}: whole, to the recipient");
+            // The fee from the clean Legacy coin, never another inscribed one; change back to the holding kind.
+            let spent: Vec<Utxo> = tx.inputs.iter().map(|x| coin(x.prevout.vout)).collect();
+            assert_eq!(spent.iter().map(|u| u.outpoint.vout).collect::<Vec<_>>(), vec![i as u32, 4], "{kd:?}");
+            assert_eq!(tx.outputs[1].script_pubkey, addr(kd).1, "{kd:?}: change");
+            assert_eq!(arcade_wallet::verify::all(p, &tx, &spent), Ok(()), "{kd:?}");
+        }
+        // Not this wallet's; to one of its own addresses.
+        let theirs = arcade_ledger::ord::iid_str(&iid(5));
+        assert!(super::send(node, None, &theirs, &to_a, false).unwrap_err().contains("not this wallet's"));
+        let mine = arcade_ledger::ord::iid_str(&iid(0));
+        assert!(super::send(node, None, &mine, &addr(AddrKind::Taproot).0, false).unwrap_err().contains("own address"));
+    }
 
     #[test]
     fn only_one_inscription_at_the_start_of_its_coin_goes() {
