@@ -388,7 +388,8 @@ pub fn activity(node: &Node, req: &Value) -> R {
             .filter(|(h, ..)| *h > since)
             .map(|(h, t12, received, spent)| {
                 let txid = node.chain.txids_by_t12(p, &t12).ok().and_then(|v| v.first().copied()).map(|t| t.to_hex());
-                json!({"height": h, "txid": txid, "received": received, "spent": spent})
+                let time = node.chain.hash_at(p.chain_no, h).ok().flatten().and_then(|hash| node.chain.header(p.chain_no, &hash).ok().flatten()).map(|r| r.header.time);
+                json!({"height": h, "txid": txid, "received": received, "spent": spent, "time": time})
             })
             .collect();
         out.insert(a.clone(), json!({"confirmed": rows, "waiting": []}));

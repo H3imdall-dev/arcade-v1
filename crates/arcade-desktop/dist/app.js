@@ -736,7 +736,8 @@ function drawPane(ch) {
     // One row per transaction: what it did to this address in all.
     const by = new Map();
     for (const r of v.history || []) {
-      const t = by.get(r.txid) || { txid: r.txid, height: r.height, net: 0 };
+      const t = by.get(r.txid) || { txid: r.txid, height: r.height, time: r.time, net: 0 };
+      if (t.time == null && r.time != null) t.time = r.time;
       t.net += (r.received || 0) - (r.sent || 0); by.set(r.txid, t);
     }
     // This wallet's waiting transactions first (wallet.keys), unconfirmed until a block has them.
@@ -749,7 +750,7 @@ function drawPane(ch) {
     const where = (t) => t.waiting ? "unconfirmed (in the mempool)" : t.dropped ? "didn't go through: it left the mempool without a block, and its coins are free again" : "block " + num(t.height);
     pane.replaceChildren(txs.length ? h("div", { class: "wl-rows" }, txs.map((t) => h("div", { class: "wl-row" + (t.dropped ? "" : " click"), onclick: t.dropped ? null : () => openExplorer("tx", t.txid) },
       h("span", { class: "ic " + (t.dropped ? "" : t.net >= 0 ? "in" : "out") }, t.dropped ? "×" : t.net >= 0 ? "↓" : "↑"),
-      h("div", { class: "mid" }, h("div", {}, (t.net >= 0 ? "Received" : "Sent") + (t.dropped ? " (didn't go through)" : "")), h("div", { class: "s" }, `${where(t)} · ${t.txid}`)),
+      h("div", { class: "mid" }, h("div", {}, (t.net >= 0 ? "Received" : "Sent") + (t.dropped ? " (didn't go through)" : "")), h("div", { class: "s" }, `${t.time ? new Date(t.time * 1000).toLocaleString() + " · " : ""}${where(t)} · ${t.txid}`)),
       h("span", { class: "amt " + (t.net >= 0 && !t.dropped ? "in" : "") }, t.dropped ? h("s", {}, (t.net >= 0 ? "+" : "−") + coins(Math.abs(t.net), ch.key)) : (t.net >= 0 ? "+" : "−") + coins(Math.abs(t.net), ch.key)))))
       : h("div", { class: "x-empty" }, v.history ? "No activity yet." : "Activity needs the Addresses index for this chain (Chains & Coins)."));
   } else if (W.tab === "tokens") {
