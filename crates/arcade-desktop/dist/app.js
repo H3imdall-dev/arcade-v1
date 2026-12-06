@@ -727,10 +727,16 @@ function drawPane(ch) {
   // MWEB (mweb.js): a tab on Litecoin chains only.
   document.querySelector('.wl-tabs button[data-wt="mweb"]').hidden = !mwChain(ch);
   if (W.tab === "mweb" && !mwChain(ch)) W.tab = "activity";
-  const fn = W.tab === "functions", vt = W.tab === "vaults", mw = W.tab === "mweb";
-  $("w-functions").hidden = !fn; $("w-vaults").hidden = !vt; $("w-mweb").hidden = !mw; $("w-pane").hidden = fn || vt || mw;
+  // DigiDollar (ddmint.js): mint, vaults and redeem, on DigiByte and its test chain for this wallet's own key.
+  const ddTab = ddmChain(ch) && !!cur()?.own;
+  document.querySelector('.wl-tabs button[data-wt="digidollar"]').hidden = !ddTab;
+  if (W.tab === "digidollar" && !ddTab) W.tab = "activity";
+  const fn = W.tab === "functions", vt = W.tab === "vaults", mw = W.tab === "mweb", dt = W.tab === "digidollar";
+  $("w-functions").hidden = !fn; $("w-vaults").hidden = !vt; $("w-mweb").hidden = !mw; $("w-dd").hidden = !dt; $("w-pane").hidden = fn || vt || mw || dt;
+  document.querySelectorAll(".wl-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.wt === W.tab));
   if (vt) { $("w-note").hidden = true; drawVaults(ch); return; }
   if (mw) { $("w-note").hidden = true; drawMweb(ch); return; }
+  if (dt) { $("w-note").hidden = true; drawDigiDollar(ch); return; }
   if (fn) { $("w-note").hidden = true; drawAccounts(); drawLinks(ch); aidSites(); return; }
   const v = W.view, w = cur();
   const pane = $("w-pane");

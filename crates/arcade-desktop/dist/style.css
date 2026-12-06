@@ -830,3 +830,5 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 .insc-frow { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 .insc-fact { margin-top: 6px; }
 .insc-fact textarea, .insc-fact input { width: 100%; box-sizing: border-box; }
+.wl-row.dim { opacity: .55; }
+.mw-confirm .warn { color: var(--warn, #b7791f); }

@@ -629,6 +629,14 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             let cents = req["cents"].as_i64().ok_or("cents required (DigiDollar cents: $12.50 is 1250)")?;
             crate::ddsvc::send(node, s("chain").as_deref(), &s("to").ok_or("to required (a DD... or TD... address)")?, cents, req["send"] == true)
         }
+        "dd.stats" => crate::ddmint::stats(node, s("chain").as_deref()),
+        "dd.vaults" => crate::ddmint::vaults(node, s("chain").as_deref()),
+        "dd.mint" => {
+            let cents = req["cents"].as_i64().ok_or("cents required (DigiDollar cents: $100 is 10000)")?;
+            let tier = req["tier"].as_u64().ok_or("tier required (0 one hour on the test chain, 1 thirty days ... 9 ten years)")? as usize;
+            crate::ddmint::mint(node, s("chain").as_deref(), cents, tier, req["send"] == true)
+        }
+        "dd.redeem" => crate::ddmint::redeem(node, s("chain").as_deref(), &s("vault").ok_or("vault required (its txid, from dd.vaults)")?, req["send"] == true),
         "wallet.send" => {
             let amount = req["amount"].as_u64().ok_or("amount required (satoshis)")?;
             crate::coinsend::OWNER_CHANGE_OK.with(|c| c.set(req["owner_changed_ok"] == true));

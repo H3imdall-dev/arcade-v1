@@ -435,3 +435,34 @@ pub(crate) fn trade_coins_for(node: &Node, p: &'static ChainParams, key: Option<
     let (_, _, dd_script) = dd_address(p, &w.pk).ok_or("no DigiDollar address for this key")?;
     Ok((sk, held, dgb, dd_script, scripts[0].1.clone()))
 }
+
+/// This wallet's DigiDollar key and coins for a mint or a redeem (crate::ddmint), installed or borrowed DigiByte: the
+/// key, its DigiDollar coins, its DGB coins (P2PKH and P2WPKH, none spent in the mempool, none holding an
+/// inscription), its DGB scripts (receive first), its DigiDollar address, and whether DigiByte is borrowed.
+pub(crate) fn own_coins(node: &Node, p: &'static ChainParams) -> Result<(arcade_wallet::SecretKey, Vec<Held>, Vec<Utxo>, Vec<(String, Vec<u8>)>, String, bool), String> {
+    let w = load(node, p)?;
+    let sk = node.app.tag_key(p, w.key_index).map_err(|e| e.to_string())?.1;
+    let scripts = crate::coinsend::key_scripts(p, &w.pk);
+    let mut dgb: Vec<Utxo> = Vec::new();
+    for (_, sc) in &scripts {
+        if w.borrowed {
+            dgb.extend(crate::borrow::spendable(node, p, sc));
+        } else {
+            for (op, value, _) in node.chain.coins_for_script(p, sc).map_err(|e| e.to_string())? {
+                if node.chain.mempool_spender(p.chain_no, &op).map_err(|e| e.to_string())?.is_none() {
+                    dgb.push(Utxo { outpoint: op, value, script: sc.clone() });
+                }
+            }
+        }
+    }
+    let dgb = crate::ordsafe::keep_free(node, p, dgb);
+    let held: Vec<Held> = w.held.iter().map(|(u, c, _)| Held { coin: u.clone(), cents: *c }).collect();
+    Ok((sk, held, dgb, scripts, w.address, w.borrowed))
+}
+
+/// Forget cached DigiDollar amounts of coins a mint or redeem spent.
+pub(crate) fn forget_spent(tx: &Tx) {
+    for i in &tx.inputs {
+        cents_cache().remove(&(i.prevout.txid, i.prevout.vout));
+    }
+}

@@ -154,6 +154,10 @@ cmds! {
     "wallet.addr_kind" Wallet "chain, kind?" "The address type the Wallet shows on a chain (legacy, p2sh-p2wpkh, p2wpkh, p2tr; remembered per chain) and the types it offers; kind: remember that one.";
     "dd.wallet" Read "chain?" "Your DigiDollar on DigiByte (chain dgb, the default, or dgbtest): address (DD.../TD...), cents, coins, borrowed, whole (false when only coins from the borrow floor on can be seen).";
     "dd.coins" Read "chain?, pubkey" "The DigiDollar address and coins (txid, vout, cents, height) of any DigiByte key (33-byte hex), as dd.wallet shows this wallet's: for a website whose accounts sign in their browsers.";
+    "dd.stats" Read "chain?" "DigiDollar now, read from DigiByte's own blocks: the oracle price (the newest bundle in a coinbase, micro-USD per DGB; may_change when a new 40-block epoch may bring another), the volatility reference, the system's health (installed DigiByte: every open vault added up; borrowed: not read), whether minting is open and why not, and each tier's collateral ratio.";
+    "dd.vaults" Read "chain?" "Your DigiDollar vaults: id, cents minted, collateral (DGB satoshis), lock height, tier, open (unspent), unlocked, blocks_left.";
+    "dd.mint" Local "chain?, cents, tier, send?, client_ref?" "Mint DigiDollars ($100 to $100,000; tier 0 one hour on dgbtest only, 1 thirty days ... 9 ten years): locks the least collateral at the newest price plus 3% in a vault only your key opens after the lock height. Without send, the quote (collateral, fee, lock height) and nothing sent.";
+    "dd.redeem" Local "chain?, vault, send?, client_ref?" "Redeem an unlocked vault (its txid from dd.vaults): burns the dollars it minted (more while the system is under 100% backed) and pays all its DGB back to your wallet; the fee from your DGB. Without send, what it would do.";
     "dd.send" Local "chain?, to, cents, send?, client_ref?" "Send DigiDollars (cents, $1 to $100,000 per send) to a DD.../TD... address, with DGB from the same wallet for the fee (0.35 DGB/kB, at least 0.1, at most 0.5 DGB); send: true broadcasts, otherwise it's only built and shown.";
     "wallet.coins" Read "chain?, from?, kind?, all_kinds?" "Coin control: the coins a wallet.send with the same from, kind and all_kinds could spend (value, address, confirmations, age; status free, inscription or unchecked (small and nobody could check: kept back); frozen; spendable), with the chain's fee rule (fee_per_kb, per_started_kb, dust) and the change address (from).";
     "wallet.freeze" Wallet "chain, coins, frozen?" "Coin control: freeze coins (frozen true, the default) so no automatic send spends them and they can't be picked, or unfreeze them (false). The chain's frozen coins after.";
@@ -831,6 +835,8 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("scrypt_port", "integer", "The stratum port for Scrypt miners (0: off)."),
     ("sha256d_port", "integer", "The stratum port for SHA-256 miners (0: off)."),
     ("tick", "string", "A token tick."),
+    ("tier", "integer", "A DigiDollar mint's lock: 0 one hour (test chain only), 1 thirty days, 2 ninety, 3 180, 4 one year, 5 two, 6 three, 7 five, 8 seven, 9 ten years."),
+    ("vault", "string", "A DigiDollar vault: its mint's txid (or txid:vout), from dd.vaults."),
     ("timeout", "integer", "Seconds to wait at most."),
     ("tip_limit", "integer", "A key's daily tip limit (smallest units)."),
     ("title", "string", "A title."),

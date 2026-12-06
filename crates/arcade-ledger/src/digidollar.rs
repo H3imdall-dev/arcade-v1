@@ -148,24 +148,133 @@ pub fn read(tx: &Tx) -> Option<DdTx> {
             continue;
         }
         let record_type = num(&its[1]);
-        let record: Option<Vec<i64>> = its[2..].iter().map(num).collect();
+        let nums: Vec<Option<i64>> = its[2..].iter().map(num).collect();
         let kind = match record_type {
             Some(1) => DdKind::Mint,
             Some(2) => DdKind::Send,
             Some(3) => DdKind::Redeem,
             x => DdKind::Other(x.unwrap_or(-1).clamp(0, 255) as u8),
         };
-        let amounts: Option<Vec<i64>> = match (record_type, &record) {
-            (Some(1 | 3), Some(r)) => r.first().map(|x| vec![*x]),
-            (Some(_), Some(r)) => Some(r.clone()),
-            _ => None,
+        // A mint's record ends with the owner's 32-byte key, which isn't a number: only its first item (the cents)
+        // is an amount, as with a redeem's. A send's items are all amounts.
+        let amounts: Option<Vec<i64>> = match record_type {
+            Some(1 | 3) => nums.first().copied().flatten().map(|x| vec![x]),
+            Some(_) => nums.iter().copied().collect(),
+            None => None,
         };
         let outputs = amounts
             .map(|a| dd_outs.iter().zip(a.iter()).filter(|(_, c)| **c > 0).map(|((v, k), c)| (*v, *k, *c)).collect())
             .unwrap_or_default();
-        return Some(DdTx { kind, record_type, record: record.unwrap_or_default(), outputs });
+        let record = nums.iter().map_while(|x| *x).collect();
+        return Some(DdTx { kind, record_type, record, outputs });
     }
     Some(DdTx { kind: DdKind::Other(0), record_type: None, record: Vec::new(), outputs: Vec::new() })
+}
+
+/// An oracle price bundle as a block's coinbase carries it (DigiByte Core 9.26 oracle/bundle_manager.cpp
+/// CreateOracleScript / ExtractOracleBundle, primitives/oracle.cpp DeserializeV03Data). Consensus prices a block's
+/// mints and redeems with the bundle in that same block's coinbase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OracleBundle {
+    /// Block height / 40 when it was signed.
+    pub epoch: i32,
+    /// Micro-USD per DGB (1,000,000 = $1).
+    pub price: u64,
+    /// When the oracles signed it (Unix seconds).
+    pub timestamp: i64,
+    /// How many of the 35 oracle slots signed (consensus needs 7).
+    pub signers: u32,
+}
+
+/// The oracle bundle in a coinbase: the one output starting OP_RETURN OP_ORACLE (6a bf), its pushes joined, version
+/// 3, then bitmap length 5, the 5-byte bitmap, epoch i32, price u64, timestamp i64 and the 64-byte MuSig2 signature.
+/// None when there is none or it doesn't read (two or more such outputs make the block invalid, so none either).
+/// The signature isn't checked here: a bundle in a block on the most-work chain passed Core's own check.
+pub fn oracle_bundle(coinbase: &Tx) -> Option<OracleBundle> {
+    let mut found = coinbase.outputs.iter().filter(|o| o.script_pubkey.starts_with(&[0x6a, 0xbf]));
+    let out = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    let mut data = Vec::new();
+    for it in items(&out.script_pubkey[2..])? {
+        match it {
+            Item::Data(b) => data.extend_from_slice(b),
+            Item::Op(0) => {}
+            Item::Op(_) => return None,
+        }
+    }
+    let p = data.strip_prefix(&[3u8])?;
+    if p.len() != 1 + 5 + 4 + 8 + 8 + 64 || p[0] != 5 || p[5] & 0xf8 != 0 {
+        return None;
+    }
+    let signers = p[1..6].iter().map(|b| b.count_ones()).sum();
+    let epoch = i32::from_le_bytes(p[6..10].try_into().ok()?);
+    let price = u64::from_le_bytes(p[10..18].try_into().ok()?);
+    let timestamp = i64::from_le_bytes(p[18..26].try_into().ok()?);
+    Some(OracleBundle { epoch, price, timestamp, signers })
+}
+
+/// A mint's vault as consensus accounts it (Core validation.cpp ExtractMintAccountingAmounts, health.cpp
+/// LookupCanonicalVault), with the mint record's lock height, tier and owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MintVault {
+    /// The vault: the mint's only Taproot output with DGB in it.
+    pub vout: u32,
+    /// The DGB it locks.
+    pub collateral: u64,
+    /// The dollars it minted, in cents.
+    pub cents: i64,
+    pub lock_height: i64,
+    pub tier: i64,
+    /// The owner's x-only key (untweaked): it signs the vault's spend and its dollars are its Taproot output.
+    pub owner: [u8; 32],
+    /// The output its dollars went to (the zero-value Taproot output), if there is one.
+    pub dollars_vout: Option<u32>,
+}
+
+/// The vault a mint made: a DD-marked transaction of type 1 whose "DD" record reads 1 <cents> <lock> <tier> <owner32>,
+/// with exactly one Taproot output holding DGB. None for anything else (a send, a redeem, a mint that doesn't read).
+pub fn mint_vault(tx: &Tx) -> Option<MintVault> {
+    if !is_dd(tx) || (tx.version >> 24) & 0xff != 1 {
+        return None;
+    }
+    let mut vaults = tx.outputs.iter().enumerate().filter(|(_, o)| o.value > 0 && p2tr_key(&o.script_pubkey).is_some());
+    let (vout, vault) = vaults.next()?;
+    if vaults.next().is_some() {
+        return None;
+    }
+    let rec = tx.outputs.iter().find_map(|o| {
+        let its = items(o.script_pubkey.strip_prefix(&[0x6a])?)?;
+        matches!(its.first(), Some(Item::Data(b"DD"))).then_some(its)
+    })?;
+    if rec.len() < 6 || num(&rec[1]) != Some(1) {
+        return None;
+    }
+    let (cents, lock_height, tier) = (num(&rec[2])?, num(&rec[3])?, num(&rec[4])?);
+    let Item::Data(owner) = rec[5] else { return None };
+    if cents < 1 || lock_height < 1 || !(0..=9).contains(&tier) {
+        return None;
+    }
+    let dollars_vout = tx.outputs.iter().position(|o| o.value == 0 && p2tr_key(&o.script_pubkey).is_some()).map(|i| i as u32);
+    Some(MintVault { vout: vout as u32, collateral: vault.value, cents, lock_height, tier, owner: owner.try_into().ok()?, dollars_vout })
+}
+
+/// The volatility rule's reference price (Core consensus/volatility.cpp): the lower median of up to 15 bundle prices,
+/// `prices` from the newest block down (heights H-240 to H-1440). Minting at price P is paused when P is 20% or more
+/// away from it.
+pub fn reference_price(prices: &[u64]) -> Option<u64> {
+    let mut s: Vec<u64> = prices.iter().take(15).copied().collect();
+    if s.is_empty() {
+        return None;
+    }
+    s.sort_unstable();
+    Some(s[(s.len() - 1) / 2])
+}
+
+/// Whether minting at `price` is paused by the volatility rule against `reference`.
+pub fn volatility_paused(price: u64, reference: Option<u64>) -> bool {
+    reference.is_some_and(|r| (price.abs_diff(r) as u128) * 10_000 >= r as u128 * 2_000)
 }
 
 pub fn address(key: &[u8; 32], testnet: bool) -> String {
@@ -259,5 +368,64 @@ mod tests {
         // Not a DigiDollar version: nothing.
         let rec = [vec![0x6a, 0x02, b'D', b'D', 0x01, 0x02, 0x02], encode_script_num(5000)].concat();
         assert!(read(&tx_with(2, &[(0, p2tr(3)), (0, rec)])).is_none());
+    }
+
+    /// A coinbase's oracle bundle (bundle_manager.cpp CreateOracleScript): 6a bf 01 03 4c 5a <90 bytes>.
+    #[test]
+    fn reads_an_oracle_bundle() {
+        let mut payload = vec![5u8, 0b0111_1111, 0, 0, 0, 0];
+        payload.extend_from_slice(&17_312i32.to_le_bytes());
+        payload.extend_from_slice(&4_512u64.to_le_bytes());
+        payload.extend_from_slice(&1_795_000_000i64.to_le_bytes());
+        payload.extend_from_slice(&[9u8; 64]);
+        assert_eq!(payload.len(), 90);
+        let script = [vec![0x6a, 0xbf, 0x01, 0x03, 0x4c, 0x5a], payload.clone()].concat();
+        let cb = tx_with(1, &[(5_000, vec![0x76]), (0, script.clone())]);
+        assert_eq!(oracle_bundle(&cb), Some(OracleBundle { epoch: 17_312, price: 4_512, timestamp: 1_795_000_000, signers: 7 }));
+        // None: no bundle, two bundles, an old version, a wrong length, bits past slot 35.
+        assert_eq!(oracle_bundle(&tx_with(1, &[(5_000, vec![0x76])])), None);
+        assert_eq!(oracle_bundle(&tx_with(1, &[(0, script.clone()), (0, script.clone())])), None);
+        let mut old = script.clone();
+        old[3] = 2;
+        assert_eq!(oracle_bundle(&tx_with(1, &[(0, old)])), None);
+        assert_eq!(oracle_bundle(&tx_with(1, &[(0, script[..script.len() - 1].to_vec())])), None);
+        let mut high = payload.clone();
+        high[5] = 0x08;
+        assert_eq!(oracle_bundle(&tx_with(1, &[(0, [vec![0x6a, 0xbf, 0x01, 0x03, 0x4c, 0x5a], high].concat())])), None);
+    }
+
+    /// A mint (txbuilder.cpp): the vault (DGB, Taproot), the owner's dollars (0, Taproot), OP_RETURN "DD" 1 <cents>
+    /// <lock> <tier> <owner>, DGB change that isn't Taproot.
+    #[test]
+    fn reads_a_mint_vault() {
+        let p2tr = |b: u8| [vec![0x51, 0x20], vec![b; 32]].concat();
+        let rec = |tier: &[u8]| {
+            let mut r = vec![0x6a, 0x02, b'D', b'D', 0x01, 0x01, 0x02, 0x10, 0x27, 0x03, 0x74, 0x99, 0x06];
+            r.extend_from_slice(tier);
+            r.push(0x20);
+            r.extend_from_slice(&[4u8; 32]);
+            r
+        };
+        let mint = tx_with(0x0100_0770, &[(50_000 * 100_000_000, p2tr(1)), (0, p2tr(2)), (0, rec(&[0x01, 0x01])), (7_000, vec![0x76, 0xa9])]);
+        let v = mint_vault(&mint).unwrap();
+        assert_eq!((v.vout, v.collateral, v.cents, v.lock_height, v.tier, v.owner, v.dollars_vout), (0, 5_000_000_000_000, 10_000, 432_500, 1, [4; 32], Some(1)));
+        // Tier 0 is an empty push.
+        assert_eq!(mint_vault(&tx_with(0x0100_0770, &[(1, p2tr(1)), (0, rec(&[0x00]))])).unwrap().tier, 0);
+        // Not a mint: a send's version, a second Taproot output with DGB (a Taproot change), no record.
+        assert!(mint_vault(&tx_with(0x0200_0770, &[(1, p2tr(1)), (0, rec(&[0x01, 0x01]))])).is_none());
+        assert!(mint_vault(&tx_with(0x0100_0770, &[(1, p2tr(1)), (5, p2tr(3)), (0, rec(&[0x01, 0x01]))])).is_none());
+        assert!(mint_vault(&tx_with(0x0100_0770, &[(1, p2tr(1))])).is_none());
+    }
+
+    #[test]
+    fn volatility_reference() {
+        assert_eq!(reference_price(&[]), None);
+        assert_eq!(reference_price(&[10, 30, 20, 40]), Some(20));
+        // Only the newest 15 count.
+        let mut many = vec![1u64; 15];
+        many.extend([1_000; 10]);
+        assert_eq!(reference_price(&many), Some(1));
+        assert!(!volatility_paused(119, Some(100)) && volatility_paused(120, Some(100)) && volatility_paused(80, Some(100)));
+        assert!(!volatility_paused(81, Some(100)) && !volatility_paused(5, None));
     }
 }
