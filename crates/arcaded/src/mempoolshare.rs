@@ -724,8 +724,13 @@ pub fn pass_on(node: &Node, p: &'static ChainParams, raw: Vec<u8>) {
         node.tx_outbox.lock().unwrap().push(raw);
         return;
     }
-    // In order, through one sender per chain: a reveal must reach the coin's peers after the
-    // transaction it spends (a thread per transaction could send a child first).
+    to_peers(node, p, raw);
+}
+
+/// Send `raw` straight to a few of an installed chain's own peers, in order with everything else
+/// sent this way: one sender per chain, as a reveal must reach the coin's peers after the
+/// transaction it spends (a thread per transaction could send a child first).
+pub fn to_peers(node: &Node, p: &'static ChainParams, raw: Vec<u8>) {
     let start = {
         let mut q = SEND_Q.lock().unwrap();
         let q = q.get_or_insert_with(HashMap::new);

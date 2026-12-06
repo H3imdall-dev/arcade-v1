@@ -831,6 +831,12 @@ fn relay_tx_with(node: &Node, p: &'static arcade_chain::params::ChainParams, tx:
     }
     crate::claims::mark_spent(node, tx);
     crate::resend::send(node, p, tx);
+    // An installed coin chain: straight to a few of its own peers too. Shared over the mesh only, a transaction the
+    // other arcades can't check (an inscription's reveal: its input script) was dropped by each and reached no miner;
+    // the commit went, the reveal sat in this pool for good (2026-12-06, DigiByte testnet).
+    if p.chain_no != node.params.chain_no {
+        crate::mempoolshare::to_peers(node, p, tx.raw.clone());
+    }
     Ok(0)
 }
 
