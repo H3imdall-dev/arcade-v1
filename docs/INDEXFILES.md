@@ -172,6 +172,7 @@ Status: **built** (branch `team/ord-ixfiles`): four kinds for the settled, appen
 | `ord.v1.block` | height → line · moves · genesis pieces | every block | never | **L** |
 | `ord.v1.at` | iid → where it is now | every move | always | stays: live state |
 | `ord.v1.loc` | outpoint · offset · iid → () | every move | deleted when spent | stays: live state |
+| `ord.v1.pack`, `ord.v1.member` | a pack's place; its members (ORDPACKS.md) | a pack's move; its forming | always; a member's row goes when it leaves | stay: live state |
 | `ord.v1.state`, `.pending`, `.pending_body`, `.pending_txs` | counters, unfinished inscriptions | | always | stay |
 | `ord.v1.types` | derived per arcade (ORDTYPES.md) | | rebuilt | stays |
 | `names.v1.claim` | iid → claim JSON | at birth | never | not converted (small; see below) |

@@ -7,8 +7,9 @@
 //!   ord.v1.insc     C|iid             -> JSON {n, h, p, ct, proto, size, pieces, txs, delegate?, parent?, re?, burned?}
 //!   ord.v1.num      C|number u64      -> iid
 //!   ord.v1.pending  C|txid            -> JSON {ct, left, size, pieces, origin, txs, body}
-//!   ord.v1.at       C|iid             -> txid|vout u32|off u64
-//!   ord.v1.loc      C|txid|vout|off|iid -> ()
+//!   ord.v1.at       C|iid             -> txid|vout u32|off u64, or b'P'|pack id|rel u64 in a pack
+//!   ord.v1.loc      C|txid|vout|off|iid -> (); a pack's anchor at off u64::MAX (ordpack.rs)
+//!   ord.v1.pack, ord.v1.member: packs, a coin's move recorded once (ordpack.rs)
 //!   ord.v1.block    C|height          -> line sha256 | moves sha256 | genesis pieces u32
 //!     line = sha256(block hash hex + "\n" + per genesis piece "<txid>i0:0:<ctype hex>\n"), as dx;
 //!     chunk hash = sha256(the 100 line hex strings concatenated), chunks of 100 from ord_start
@@ -24,6 +25,7 @@ use arcade_store::{KeyBuf, Result, TableDef};
 use arcade_store::key::{be_u32, be_u64};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use crate::ordpack::{at_packed, member_key, member_of, member_prefix, pack_key, parse_at, Pack, ANCHOR_OFF, MEMBER, PACK, PACK_MIN};
 
 pub const INSC: &str = "ord.v1.insc";
 pub const NUM: &str = "ord.v1.num";
@@ -41,7 +43,7 @@ pub const PENDING_BODY: &str = "ord.v1.pending_body";
 /// apart so the pending record stays small (rewriting a growing txid list for every piece of
 /// a long inscription was quadratic).
 pub const PENDING_TXS: &str = "ord.v1.pending_txs";
-pub const TABLES: &[&str] = &[INSC, NUM, PENDING, AT, LOC, BLOCK, STATE, IDS, PENDING_BODY, PENDING_TXS];
+pub const TABLES: &[&str] = &[INSC, NUM, PENDING, AT, LOC, BLOCK, STATE, IDS, PENDING_BODY, PENDING_TXS, PACK, MEMBER];
 /// Tables each arcade derives from the others itself (index copies leave them out).
 pub const DERIVED: &[&str] = &[crate::ordtypes::TYPES];
 pub const GROUPS: u64 = 64;
@@ -392,6 +394,9 @@ pub struct OrdIndexer {
     pub hooks: Vec<Box<dyn OrdHook>>,
     /// Shared storage: keep full records only for numbers in these groups (number % 64).
     pub groups: Option<Vec<u8>>,
+    /// The height packs start at (crate::ordpack), in place of the chain's scheduled one ([`crate::ordpack::packs_from`]):
+    /// tests and measurements only.
+    pub packs_from: Option<u32>,
 }
 
 impl OrdIndexer {
@@ -406,7 +411,7 @@ impl OrdIndexer {
                 _ => {}
             }
         }
-        OrdIndexer { hooks, groups: None }
+        OrdIndexer { hooks, groups: None, packs_from: None }
     }
 
     /// Shared storage: ord records for `ord_groups` and token ticks in `tok_groups` only
@@ -422,6 +427,11 @@ impl OrdIndexer {
             }
         }
         ix
+    }
+
+    /// Whether the block at `height` records packs (crate::ordpack). Bitcoin-kind ord never does yet.
+    fn packs_at(&self, p: &ChainParams, height: u32) -> bool {
+        dialect(p) != Dialect::Ord && self.packs_from.or_else(|| crate::ordpack::packs_from(p)).is_some_and(|h| height >= h)
     }
 
     fn keeps(&self, number: u64) -> bool {
@@ -991,6 +1001,7 @@ impl OrdIndexer {
         }
 
         // 2. Locations: inscriptions carried by the inputs, then the birth (offset 0, last).
+        let packing = self.packs_at(p, height);
         let mut carried: Vec<(u64, [u8; 36])> = Vec::new();
         // Where each carried inscription came from, by id (the first input carrying it). A map, not a list searched
         // per inscription: a sweep of an output holding hundreds of thousands of inscriptions made that search
@@ -1000,6 +1011,8 @@ impl OrdIndexer {
         // before it, so input values are asked for only up to the last input that carries something (the bulk build
         // looks each one up; most moves carry on input 0 and need none).
         let mut found: Vec<(usize, u64, [u8; 36])> = Vec::new();
+        // The packs the inputs carry (crate::ordpack): (input, pack id, its row).
+        let mut packs_in: Vec<(usize, [u8; 36], Pack)> = Vec::new();
         for (j, input) in tx.inputs.iter().enumerate() {
             for (key, _) in l.scan(LOC, &loc_prefix(c, &input.prevout.txid, input.prevout.vout))? {
                 let n = key.len();
@@ -1007,59 +1020,168 @@ impl OrdIndexer {
                 let mut iid = [0u8; 36];
                 iid.copy_from_slice(&key[n - 36..]);
                 l.del(LOC, &key)?;
+                if off == ANCHOR_OFF {
+                    if let Some(pk) = l.get(PACK, &pack_key(c, &iid))?.and_then(|v| Pack::decode(&v)) {
+                        packs_in.push((j, iid, pk));
+                    }
+                    continue;
+                }
                 found.push((j, off, iid));
                 from.entry(iid).or_insert(input.prevout.txid);
             }
         }
-        let mut base = 0u64;
-        let mut valued = 0usize;
-        for (j, off, iid) in found {
-            while valued < j {
-                base += value(valued)?;
-                valued += 1;
+        // Each carrying input's place in the transaction's value.
+        let mut ib: Vec<u64> = vec![0];
+        if let Some(last) = found.iter().map(|x| x.0).chain(packs_in.iter().map(|x| x.0)).max() {
+            for j in 0..last {
+                ib.push(ib[j] + value(j)?);
             }
-            carried.push((base + off, iid));
         }
-        let mut all = carried.clone();
-        if let Some((iid, _)) = &birth {
-            all.push((0, *iid));
+        for (j, off, iid) in found {
+            carried.push((ib[j] + off, iid));
         }
-        all.sort_by_key(|x| x.0); // stable: input order kept, the birth last among equals
         let mut ends = Vec::with_capacity(tx.outputs.len());
         let mut e = 0u64;
         for o in &tx.outputs {
             e += o.value;
             ends.push(e);
         }
-        // Parents (pepecoin, single-tx envelopes): indexed and carried here -> output 1, offset 0.
+        // Parents (pepecoin, single-tx envelopes): indexed and carried here -> output 1, offset 0. A parent in a pack
+        // leaves it here (its member row goes) and is placed as a loose one.
         let mut parents: Vec<[u8; 36]> = Vec::new();
         if let Some((_, cm)) = &birth {
             if d == Dialect::Pepecoin && cm.single {
                 for (key, v) in &cm.tags {
                     if key.as_slice() == b"parent" {
                         if let Some(pid) = id_from_tag(v).and_then(|s| parse_iid(&s)) {
-                            if carried.iter().any(|x| x.1 == pid) && !parents.contains(&pid) && l.get(IDS, &k(c, &pid))?.is_some() {
+                            if parents.contains(&pid) || l.get(IDS, &k(c, &pid))?.is_none() {
+                                continue;
+                            }
+                            if carried.iter().any(|x| x.1 == pid) {
                                 parents.push(pid);
+                            } else if let Some(crate::ordpack::At::Packed { id, rel }) = l.get(AT, &k(c, &pid))?.as_deref().and_then(parse_at) {
+                                if let Some((j, _, pk)) = packs_in.iter_mut().find(|x| x.1 == id) {
+                                    l.del(MEMBER, &member_key(c, &id, rel, &pid))?;
+                                    pk.count = pk.count.saturating_sub(1);
+                                    carried.push((ib[*j] + pk.offset(rel), pid));
+                                    from.insert(pid, pk.txid);
+                                    parents.push(pid);
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        let bid = birth.as_ref().map(|b| b.0);
-        let mut landed: Option<String> = None;
-        for (pp, iid) in &all {
-            let is_birth = Some(*iid) == bid;
-            let to = if parents.contains(iid) && tx.outputs.len() > 1 {
-                Some((1u32, 0u64))
-            } else {
-                ends.iter().position(|end| pp < end).map(|kk| (kk as u32, pp - if kk == 0 { 0 } else { ends[kk - 1] }))
+        // A new inscription at the transaction's first unit is a reinscription when one is carried there.
+        let mut at_zero = carried.iter().any(|x| x.0 == 0);
+        // The packs: a pack whose span lands in one output moves as one row; a split one gives up the members that
+        // don't land with most of them, and those are placed below as loose ones.
+        let place = |pos: u64| ends.iter().position(|end| pos < *end);
+        for (j, id, mut pk) in packs_in {
+            if pk.count == 0 {
+                l.del(PACK, &pack_key(c, &id))?;
+                continue;
+            }
+            let shift = ib[j] as i128 + pk.base as i128;
+            if birth.is_some() && !at_zero && j == 0 && shift <= 0 && (-shift) as u64 >= pk.lo && (-shift) as u64 <= pk.hi {
+                let pre = KeyBuf::new().u16(c).bytes(&id).u64((-shift) as u64).done();
+                at_zero = !l.scan(MEMBER, &pre)?.is_empty();
+            }
+            let (lo, hi) = ((shift + pk.lo as i128).max(0) as u64, (shift + pk.hi as i128).max(0) as u64);
+            let keep = match (place(lo), place(hi)) {
+                (Some(a), Some(b)) if a == b => Some(a),
+                _ => {
+                    let mut members: Vec<(u64, [u8; 36], Option<usize>)> = Vec::new();
+                    for (key, _) in l.scan(MEMBER, &member_prefix(c, &id))? {
+                        if let Some((rel, iid)) = member_of(&key) {
+                            members.push((rel, iid, place((shift + rel as i128).max(0) as u64)));
+                        }
+                    }
+                    let mut per: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
+                    for m in &members {
+                        if let Some(o) = m.2 {
+                            *per.entry(o).or_default() += 1;
+                        }
+                    }
+                    // The output with the most members keeps the pack (the first such, by output order).
+                    let stay = per.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))).map(|(o, _)| *o);
+                    let (mut nlo, mut nhi, mut count) = (u64::MAX, 0u64, 0u64);
+                    for (rel, iid, o) in members {
+                        if o.is_some() && o == stay {
+                            nlo = nlo.min(rel);
+                            nhi = nhi.max(rel);
+                            count += 1;
+                        } else {
+                            l.del(MEMBER, &member_key(c, &id, rel, &iid))?;
+                            carried.push(((shift + rel as i128).max(0) as u64, iid));
+                            from.entry(iid).or_insert(pk.txid);
+                        }
+                    }
+                    (pk.lo, pk.hi, pk.count) = (nlo, nhi, count);
+                    stay
+                }
             };
+            match keep {
+                Some(vout) => {
+                    let start = if vout == 0 { 0 } else { ends[vout - 1] };
+                    pk.base = (shift - start as i128) as i64;
+                    pk.txid = txid;
+                    pk.vout = vout as u32;
+                    l.put(PACK, &pack_key(c, &id), &pk.encode())?;
+                    l.put(LOC, &loc_key(c, &txid, vout as u32, ANCHOR_OFF, &id), &[])?;
+                    f.moves.push_str(&format!("P {} {}:{vout}:{} {} {}\n", iid_str(&id), txid.to_hex(), pk.base, pk.lo, pk.hi));
+                }
+                None => l.del(PACK, &pack_key(c, &id))?,
+            }
+        }
+        let mut all = carried;
+        if let Some((iid, _)) = &birth {
+            all.push((0, *iid));
+        }
+        all.sort_by_key(|x| x.0); // stable: input order kept, the birth last among equals
+        let bid = birth.as_ref().map(|b| b.0);
+        let dest: Vec<Option<(u32, u64)>> = all
+            .iter()
+            .map(|(pp, iid)| {
+                if parents.contains(iid) && tx.outputs.len() > 1 {
+                    Some((1u32, 0u64))
+                } else {
+                    ends.iter().position(|end| pp < end).map(|kk| (kk as u32, pp - if kk == 0 { 0 } else { ends[kk - 1] }))
+                }
+            })
+            .collect();
+        // New packs: an output that gets at least PACK_MIN carried inscriptions (not the birth, not a parent) packs
+        // them, its lowest offset as the base. Output -> (lowest offset, highest, count).
+        let mut forming: std::collections::BTreeMap<u32, (u64, u64, u64)> = std::collections::BTreeMap::new();
+        if packing {
+            for ((_, iid), to) in all.iter().zip(&dest) {
+                if let (Some((vout, off)), false) = (to, Some(*iid) == bid || parents.contains(iid)) {
+                    let s = forming.entry(*vout).or_insert((u64::MAX, 0, 0));
+                    s.0 = s.0.min(*off);
+                    s.1 = s.1.max(*off);
+                    s.2 += 1;
+                }
+            }
+            forming.retain(|_, s| s.2 >= PACK_MIN as u64);
+        }
+        let mut landed: Option<String> = None;
+        for ((_, iid), to) in all.iter().zip(dest) {
+            let is_birth = Some(*iid) == bid;
             let s = iid_str(iid);
             match to {
                 Some((vout, off)) => {
-                    l.put(LOC, &loc_key(c, &txid, vout, off, iid), &[])?;
-                    l.put(AT, &k(c, iid), &at_val(&txid, vout, off))?;
+                    match forming.get(&vout).filter(|_| !is_birth && !parents.contains(iid)) {
+                        Some((base, _, _)) => {
+                            let id = iid_bytes(&txid, vout);
+                            l.put(MEMBER, &member_key(c, &id, off - base, iid), &[])?;
+                            l.put(AT, &k(c, iid), &at_packed(&id, off - base))?;
+                        }
+                        None => {
+                            l.put(LOC, &loc_key(c, &txid, vout, off, iid), &[])?;
+                            l.put(AT, &k(c, iid), &at_val(&txid, vout, off))?;
+                        }
+                    }
                     f.moves.push_str(&format!("{} {s} {}:{vout}:{off}\n", if is_birth { "B" } else { "M" }, txid.to_hex()));
                     if !self.hooks.is_empty() {
                         let who = holder(p, &tx.outputs[vout as usize].script_pubkey);
@@ -1091,6 +1213,13 @@ impl OrdIndexer {
                 }
             }
         }
+        for (vout, (base, top, count)) in forming {
+            let id = iid_bytes(&txid, vout);
+            let pk = Pack { txid, vout, base: base as i64, lo: 0, hi: top - base, count };
+            l.put(PACK, &pack_key(c, &id), &pk.encode())?;
+            l.put(LOC, &loc_key(c, &txid, vout, ANCHOR_OFF, &id), &[])?;
+            f.moves.push_str(&format!("F {} {}:{vout}:{base} {count}\n", iid_str(&id), txid.to_hex()));
+        }
 
         // 3. The new inscription's row.
         if let Some((iid, cm)) = birth {
@@ -1110,7 +1239,7 @@ impl OrdIndexer {
             if let Some(pid) = parents.first() {
                 row["parent"] = json!(iid_str(pid));
             }
-            if carried.iter().any(|x| x.0 == 0) {
+            if at_zero {
                 row["re"] = json!(1);
             }
             if !all.iter().any(|x| x.1 == iid && x.0 < e) {
@@ -1178,6 +1307,8 @@ impl Bulk for OrdIndexer {
     /// A spend that carries an inscription moves it: its place (`AT`) is rewritten.
     fn warm_keys(&self, c: u16, live_key: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
         match live_key.len().checked_sub(36) {
+            // A pack's anchor: the spend reads the pack's row (and its members only when it splits).
+            Some(n) if n >= 8 && be_u64(live_key, n - 8) == ANCHOR_OFF => vec![(PACK, k(c, &live_key[n..]))],
             Some(n) => vec![(AT, k(c, &live_key[n..]))],
             None => Vec::new(),
         }
@@ -1419,29 +1550,63 @@ pub fn count(db: &ChainDb, c: u16) -> u64 {
         .unwrap_or(0)
 }
 
+/// The inscriptions on one coin with their offsets in it, packs unfolded (crate::ordpack), by offset. With `limit`,
+/// at most that many (from each pack too, so the first ones by offset when the coin holds no pack).
+pub fn coin_rows(r: &arcade_store::ReadTxn, c: u16, op: &OutPoint, limit: Option<usize>) -> Result<Vec<(u64, [u8; 36])>> {
+    let pre = loc_prefix(c, &op.txid, op.vout);
+    let rows = match limit {
+        Some(n) => r.scan_prefix_limit(LOC, &pre, n)?,
+        None => r.scan_prefix(LOC, &pre)?,
+    };
+    let mut out = Vec::new();
+    let mut packs = Vec::new();
+    for (key, _) in rows {
+        let n = key.len();
+        if n < 44 {
+            continue;
+        }
+        let iid: [u8; 36] = key[n - 36..].try_into().unwrap();
+        match be_u64(&key, n - 44) {
+            ANCHOR_OFF => packs.push(iid),
+            off => out.push((off, iid)),
+        }
+    }
+    // A coin with packs has its anchor rows last (the highest offset): a limited scan that stopped short of them
+    // asks for them on their own.
+    if limit.is_some_and(|n| out.len() >= n) {
+        let mut anchors = pre.clone();
+        anchors.extend_from_slice(&ANCHOR_OFF.to_be_bytes());
+        packs = r.scan_prefix(LOC, &anchors)?.into_iter().filter_map(|(key, _)| key[key.len() - 36..].try_into().ok()).collect();
+    }
+    for id in packs {
+        let Some(pk) = r.get(PACK, &pack_key(c, &id))?.and_then(|v| Pack::decode(&v)) else { continue };
+        let members = match limit {
+            Some(n) => r.scan_prefix_limit(MEMBER, &member_prefix(c, &id), n)?,
+            None => r.scan_prefix(MEMBER, &member_prefix(c, &id))?,
+        };
+        out.extend(members.iter().filter_map(|(key, _)| member_of(key)).map(|(rel, iid)| (pk.offset(rel), iid)));
+    }
+    out.sort_by_key(|x| x.0);
+    if let Some(n) = limit {
+        out.truncate(n);
+    }
+    Ok(out)
+}
+
 /// The inscriptions on one coin (ids), from the index's locations.
 pub fn on_coin(db: &ChainDb, p: &ChainParams, op: &arcade_chain::OutPoint) -> Vec<String> {
     let c = p.chain_no;
-    db.store(c)
-        .read(|r| r.scan_prefix(LOC, &loc_prefix(c, &op.txid, op.vout)))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(key, _)| iid_str(&key[key.len() - 36..]))
-        .collect()
+    db.store(c).read(|r| coin_rows(r, c, op, None)).unwrap_or_default().into_iter().map(|(_, iid)| iid_str(&iid)).collect()
 }
 
 /// The inscriptions on an output with where each sits in it: (id, offset, number).
 pub fn on_coin_at(db: &ChainDb, p: &ChainParams, op: &arcade_chain::OutPoint) -> Vec<(String, u64, Option<u64>)> {
     let c = p.chain_no;
     db.store(c)
-        .read(|r| r.scan_prefix(LOC, &loc_prefix(c, &op.txid, op.vout)))
+        .read(|r| coin_rows(r, c, op, None))
         .unwrap_or_default()
         .into_iter()
-        .filter(|(key, _)| key.len() >= 36 + 8)
-        .map(|(key, _)| {
-            let iid: [u8; 36] = key[key.len() - 36..].try_into().unwrap();
-            (iid_str(&iid), be_u64(&key, key.len() - 44), number_of(db, c, &iid))
-        })
+        .map(|(off, iid)| (iid_str(&iid), off, number_of(db, c, &iid)))
         .collect()
 }
 
@@ -1449,10 +1614,17 @@ pub fn on_coin_at(db: &ChainDb, p: &ChainParams, op: &arcade_chain::OutPoint) ->
 pub fn location(db: &ChainDb, p: &ChainParams, id: &str) -> Option<(arcade_chain::OutPoint, u64)> {
     let c = p.chain_no;
     let iid = resolve(db, c, id)?;
-    let at = db.store(c).read(|r| r.get(AT, &k(c, &iid))).ok()??;
-    let mut t = [0u8; 32];
-    t.copy_from_slice(&at[..32]);
-    Some((arcade_chain::OutPoint { txid: Hash256(t), vout: be_u32(&at, 32) }, be_u64(&at, 36)))
+    db.store(c)
+        .read(|r| {
+            Ok(match r.get(AT, &k(c, &iid))?.as_deref().and_then(parse_at) {
+                Some(crate::ordpack::At::Loose { txid, vout, off }) => Some((OutPoint { txid, vout }, off)),
+                Some(crate::ordpack::At::Packed { id, rel }) => {
+                    r.get(PACK, &pack_key(c, &id))?.and_then(|v| Pack::decode(&v)).map(|pk| (OutPoint { txid: pk.txid, vout: pk.vout }, pk.offset(rel)))
+                }
+                None => None,
+            })
+        })
+        .ok()?
 }
 
 /// Whether an output carries an inscription, or a piece of an unfinished one (the next piece
@@ -1462,13 +1634,13 @@ pub fn carries(db: &ChainDb, p: &ChainParams, op: &OutPoint) -> Result<bool> {
     db.store(c).read(|r| Ok(!r.scan_prefix_limit(LOC, &loc_prefix(c, &op.txid, op.vout), 1)?.is_empty() || r.get(PENDING, &k(c, &op.txid.0))?.is_some()))
 }
 
-/// Inscriptions held at an address's outputs: for each unspent output of the script, its loc rows.
+/// Inscriptions held at an address's outputs: for each unspent output of the script, its loc rows (packs unfolded).
 pub fn held_by(db: &ChainDb, p: &ChainParams, script: &[u8]) -> Result<Vec<String>> {
     let c = p.chain_no;
     let mut out = Vec::new();
     for (op, _, _) in db.coins_for_script(p, script)? {
-        for (key, _) in db.store(c).read(|r| r.scan_prefix(LOC, &loc_prefix(c, &op.txid, op.vout)))? {
-            out.push(iid_str(&key[key.len() - 36..]));
+        for (_, iid) in db.store(c).read(|r| coin_rows(r, c, &op, None))? {
+            out.push(iid_str(&iid));
         }
     }
     Ok(out)
