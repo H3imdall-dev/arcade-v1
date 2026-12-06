@@ -3284,11 +3284,17 @@ pub fn header_time(node: &Node, p: &ChainParams, height: u32) -> Option<u32> {
 /// in a block checked against the headers followed here ([`depth`]): a swap reads a claim's secret from it, or stops
 /// waiting on a refunded lock, so one arcade's word alone never decides it.
 pub fn spender_of(node: &Node, p: &'static ChainParams, op: &OutPoint) -> Result<Option<Tx>, String> {
-    if let Some(t) = pool_txs(p).into_iter().find(|t| t.inputs.iter().any(|i| i.prevout == *op)) {
-        return Ok(Some(t));
-    }
-    if unspent_of(node, p, &[*op])?.contains(op) {
-        return Ok(None);
+    // This arcade's own waiting spender is the answer only while no block holds another: a transaction sent through
+    // the lenders stays in this pool after it lost (a swap's refund that the other side's claim beat), and the claim
+    // in a block is what the swap must read. So the lenders are asked for a mined spender first.
+    let own = pool_txs(p).into_iter().find(|t| t.inputs.iter().any(|i| i.prevout == *op));
+    let unspent = match unspent_of(node, p, &[*op]) {
+        Ok(u) => u.contains(op),
+        Err(_) if own.is_some() => return Ok(own),
+        Err(e) => return Err(e),
+    };
+    if unspent {
+        return Ok(own);
     }
     let q = json!({"chain": p.key, "txid": op.txid.to_hex(), "local": true});
     let answers = crate::shares::ask_explorer_each(node, p, "", "explorer.tx", &q, 3, 6000);
@@ -3298,6 +3304,9 @@ pub fn spender_of(node: &Node, p: &'static ChainParams, op: &OutPoint) -> Result
         if t.inputs.iter().any(|i| i.prevout == *op) && depth(node, p, &txid) >= 1 {
             return Ok(Some(t));
         }
+    }
+    if own.is_some() {
+        return Ok(own);
     }
     Err(format!("{}:{} is spent at the lenders, but no arcade keeping {} shows its spender in a block yet", op.txid.to_hex(), op.vout, p.name))
 }

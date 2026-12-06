@@ -1581,6 +1581,20 @@ fn ask(node: &Node, peer: &str, q: Value) -> Result<Value, String> {
     crate::shares::ask_linked(peer, json!({"what": "mk", "net": node.params.net, "arg": q.to_string()}))
 }
 
+/// The least lock time a quote may ask of a taker outside this arcade (the website's visitor).
+const OUTSIDE_SECS_LEAST: u64 = 30 * 60;
+
+/// The maker's lock time a quote asks for (`maker_secs`; 4 h when it names none), refused outside `least` to
+/// [`MAKER_SECS_MAX`].
+fn quote_secs(quote: &Value, least: u64) -> Result<u32, String> {
+    match quote["maker_secs"].as_u64() {
+        None => Ok(4 * 3600),
+        Some(v) if (least..=MAKER_SECS_MAX).contains(&v) => Ok(v as u32),
+        Some(v) if v < least => Err(format!("the maker asks for a {v} s lock (at least {least} s): nothing was locked")),
+        Some(v) => Err(format!("the maker asks for a {} h lock (at most {} h): nothing was locked", v / 3600, MAKER_SECS_MAX / 3600)),
+    }
+}
+
 /// Take an order whole: make the secret, start locking the order's `get` leg; the rest runs by itself.
 /// `shown`: the order's legs as the person saw them ({give, get}); the maker's terms now must be exactly those, or
 /// nothing is locked (a maker can't swap in other terms between the card and the Approve).
@@ -1617,13 +1631,7 @@ fn take_quoted(node: &Node, maker: &str, shown: Option<&Value>, quote: &Value) -
     }
     let secret: [u8; 32] = arcade_mesh::random::bytes();
     let id = hex::encode(Sha256::digest(secret));
-    let secs = match quote["maker_secs"].as_u64() {
-        None => 4 * 3600,
-        Some(v) if (1..=MAKER_SECS_MAX).contains(&v) => v as u32,
-        Some(v) => {
-            return Err(format!("the maker asks for a {} h lock (at most {} h): nothing was locked", v / 3600, MAKER_SECS_MAX / 3600));
-        }
-    };
+    let secs = quote_secs(quote, 1)?;
     let f = taker_factor(&o);
     // The swap belongs to the account taking it now: every later lock, claim and refund signs with its keys.
     let account = node.app.active_account();
@@ -1653,7 +1661,16 @@ pub fn outside(node: &Node, op: &str, req: &Value) -> Result<Value, String> {
     match op {
         // `spend`: the visitor's page reads the quote's fee term and locks by it (swaps::spend_term); a page that
         // doesn't say so gets no quote for an order on a chain whose claim fee isn't the fixed 0.01 coin.
-        "quote" => ask(node, maker, json!({"op": "squote", "chain": "dgbtest", "order": req["order"], "taker": taker, "spend": req["spend"] == true})),
+        "quote" => {
+            let quote = ask(node, maker, json!({"op": "squote", "chain": "dgbtest", "order": req["order"], "taker": taker, "spend": req["spend"] == true}))?;
+            // The visitor's page locks for a multiple of the maker's time and claims with a margin cut from it: a
+            // maker asking for years, or for seconds (no margin left to claim in), is refused here, and the hold let go.
+            if let Err(e) = quote_secs(&quote, OUTSIDE_SECS_LEAST) {
+                let _ = ask(node, maker, json!({"op": "sletgo", "chain": "dgbtest", "order": req["order"], "taker": taker}));
+                return Err(e);
+            }
+            Ok(quote)
+        }
         "told" => {
             let mut q = json!({"op": "slocked", "chain": "dgbtest", "order": req["order"], "hash": req["hash"], "taker": taker,
                                "taker_keys": req["taker_keys"], "taker_time": req["taker_time"], "taker_lock": req["taker_lock"]});
@@ -1718,9 +1735,10 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
             let gp = leg_ok(node, &get_leg)?;
             match lock_spend(node, &get_leg, &tspec, &s["taker_lock"])? {
                 // Unspent (a refund that dropped out of the pool too): sent, or sent again.
-                None => {
+                None if resend_due(s) => {
                     let k = signer(node, gp, s, None)?;
                     s["refund_tx"] = json!(spend(node, &get_leg, &tspec, &s["taker_lock"], None, None, &k)?);
+                    s["refund_at"] = json!(arcade_app::now());
                     s["step"] = json!("refunding");
                 }
                 Some((txid, None)) if depth(node, gp, &txid) >= 1 => s["step"] = json!("refunded"),
@@ -1819,9 +1837,10 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
             // Spent without the secret: this side's refund. Waiting in the pool, it is sent again by relay().
             Some((txid, None)) => s["step"] = json!(if depth(node, leg_ok(node, &give)?, &txid) >= 1 { "refunded" } else { "refunding" }),
             // Its time is up and nothing spends it (a refund that dropped out of the pool too): sent, or sent again.
-            None if ended(node, leg_ok(node, &give)?, mspec.time) => {
+            None if ended(node, leg_ok(node, &give)?, mspec.time) && resend_due(s) => {
                 let k = signer(node, leg_ok(node, &give)?, s, o)?;
                 s["refund_tx"] = json!(spend(node, &give, &mspec, &s["maker_lock"], None, o, &k)?);
+                s["refund_at"] = json!(arcade_app::now());
                 s["step"] = json!("refunding");
             }
             None => {}
@@ -1855,6 +1874,15 @@ fn tick(node: &Node) {
 
 /// How far back [`rewatch`] looks: a swap's longest lock lasts 4 times the order's 4 hours.
 const REWATCH_SECS: u64 = 7 * 86_400;
+
+/// How long a sent refund that nothing shows as the lock's spender is left before it is sent again. On an installed
+/// chain other than the home chain a hash-lock spend is passed on without being kept in a pool here, so the lock
+/// looks unspent until a block holds the refund: without this it was rebuilt and sent every round (10 s).
+const RESEND_SECS: u64 = 10 * 60;
+
+fn resend_due(s: &Value) -> bool {
+    s["refund_at"].as_u64().is_none_or(|at| at + RESEND_SECS <= arcade_app::now())
+}
 
 /// Once at start: swaps of the last week stored as "refunded" whose refund no block holds go back to "refunding".
 /// Before the "refunding" step a swap was "refunded" as soon as its refund was sent; one caught at that point by an
@@ -2688,9 +2716,16 @@ mod quote_time_tests {
         let t = crate::sitesvc::tests::setup();
         for secs in [json!(500_000_000u64), json!(3_000_000_000u64), json!(MAKER_SECS_MAX + 1), json!(0)] {
             let e = take_quoted(&t.node, "maker", None, &quote(&t, secs.clone())).unwrap_err();
-            assert!(e.contains("nothing was locked") && e.contains("at most 24 h"), "{secs}: {e}");
+            assert!(e.contains("nothing was locked") && (e.contains("at most 24 h") || e.contains("at least 1 s")), "{secs}: {e}");
         }
         assert!(list(&t.node, "swap").is_empty(), "no swap was started");
+        // A website visitor's quote (swap.quote) also has a least: its page cuts its claim margin from the maker's time.
+        assert!(quote_secs(&json!({"maker_secs": OUTSIDE_SECS_LEAST - 1}), OUTSIDE_SECS_LEAST).unwrap_err().contains("at least 1800 s"));
+        assert_eq!(quote_secs(&json!({"maker_secs": OUTSIDE_SECS_LEAST}), OUTSIDE_SECS_LEAST), Ok(1800));
+        assert_eq!(quote_secs(&json!({}), OUTSIDE_SECS_LEAST), Ok(4 * 3600));
+        // A sent refund nothing shows as the lock's spender is sent again only after RESEND_SECS.
+        assert!(resend_due(&json!({})) && !resend_due(&json!({"refund_at": arcade_app::now()})));
+        assert!(resend_due(&json!({"refund_at": arcade_app::now() - RESEND_SECS})));
         // An honest 4 h (and the 24 h limit itself) passes the time check: what stops it here is only that this test
         // arcade has no wallet signed in.
         for secs in [json!(4 * 3600), json!(MAKER_SECS_MAX)] {
