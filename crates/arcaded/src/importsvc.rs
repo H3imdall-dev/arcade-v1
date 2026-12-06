@@ -129,9 +129,21 @@ pub fn import(node: &Node, chain: &str, secret: &str, kind: &str, name: &str, so
     let shown: Vec<Value> = cands.iter().filter(|_| is_words(secret)).map(|(s, ct, _, _, _, a, b)| {
         json!({"paths": s.id(), "path": format!("m/{}'/{ct}'/0'/0/0", purpose(kind)), "address": a, "balance": b})
     }).collect();
+    // Asked for one scheme: that one. Else the one candidate holding coins; with none (or both) holding coins and more
+    // than one candidate, nothing is guessed: the caller says (paths_unknown, crate::pathsvc::UNKNOWN).
     let pick = match paths {
         Some(want) => cands.iter().position(|c| c.0 == want).unwrap_or(0),
-        None => cands.iter().position(|c| c.6.is_some_and(|b| b > 0)).unwrap_or(0),
+        None if cands.len() == 1 => 0,
+        None => {
+            let holding: Vec<usize> = (0..cands.len()).filter(|&i| cands[i].6.is_some_and(|b| b > 0)).collect();
+            match holding[..] {
+                [i] => i,
+                _ => {
+                    let list: Vec<String> = cands.iter().map(|c| format!("{} {} ({})", c.0.id(), c.5, c.6.map_or("balance not readable here".to_string(), |b| format!("{} {}", b as f64 / 1e8, p.name)))).collect();
+                    return Err(format!("{} ({})", crate::pathsvc::UNKNOWN, list.join("; ")));
+                }
+            }
+        }
     };
     let (scheme, coin_type, _sk, compressed, from, address, _) = cands.swap_remove(pick);
     let mut l = list_raw(node);
@@ -234,8 +246,8 @@ mod tests {
     use super::*;
 
     /// Another wallet's words on Litecoin: its SLIP-0044 path (coin 2, what Litecoin wallets show) and ARCADE's shared
-    /// one (coin 3) are both candidates; with nothing to tell them apart, the standard one is imported, and asked for,
-    /// the shared one. The entry keeps its coin type, so its key comes back the same.
+    /// one (coin 3) are both candidates; with nothing to tell them apart, nothing is imported until the caller says
+    /// which (paths_unknown); asked for, each one. The entry keeps its coin type, so its key comes back the same.
     #[test]
     fn words_are_tried_at_both_coin_types() {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -246,7 +258,10 @@ mod tests {
         let t = crate::sitesvc::tests::setup();
         let node = &t.node;
         node.app.create_wallet(None).unwrap();
-        let r = import(node, "ltc", words, "legacy", "", "manual", None).unwrap();
+        let e = import(node, "ltc", words, "legacy", "", "manual", None).unwrap_err();
+        assert_eq!(crate::api::error_code(&e), "paths_unknown", "{e}");
+        assert!(e.contains("LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez") && e.contains("LRzimYwxBz25C8gsL6XYyF7fjWaDnSRa4k"), "{e}");
+        let r = import(node, "ltc", words, "legacy", "", "manual", Some(arcade_app::Paths::Standard)).unwrap();
         assert_eq!((r["wallet"]["address"].as_str(), r["paths"].as_str()), (Some("LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez"), Some("standard")));
         assert_eq!(r["candidates"].as_array().unwrap().len(), 2);
         assert_eq!(r["candidates"][1]["path"], "m/44'/3'/0'/0/0");

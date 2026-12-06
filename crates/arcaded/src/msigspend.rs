@@ -349,7 +349,7 @@ mod tests {
         let from_a = a["psbt"].as_str().unwrap().to_string();
 
         // B, another account here, imports the vault, sees the same card and signs A's copy.
-        add_words(node, B, None).unwrap();
+        add_words(node, B, Some(arcade_app::Paths::Shared)).unwrap();
         let bid = import(node, "peptest", &desc, "trial", "").unwrap()["vault"]["id"].as_str().unwrap().to_string();
         let seen = card(node, &bid, Some(&from_a), None).unwrap();
         assert_eq!(seen["card"]["outputs"][1]["change"], true);
@@ -364,7 +364,7 @@ mod tests {
         assert!(e.contains("isn't mature"), "{e}");
 
         // C's paper phrase isn't here: nobody on this arcade can sign as C, and a stranger can't sign at all.
-        add_words(node, "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong", None).unwrap();
+        add_words(node, "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong", Some(arcade_app::Paths::Shared)).unwrap();
         let zid = import(node, "peptest", &desc, "", "").unwrap()["vault"]["id"].as_str().unwrap().to_string();
         assert!(sign(node, &zid, Some(&from_a), None).is_err());
         // Another chain's PSBT is refused; so is one that changed what A signed.

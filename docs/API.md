@@ -178,7 +178,8 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 |---|---|---|---|---|
 | `wallet.create` | `/api/v1/wallet/create` | local | phrase?, paths? | Create a wallet (or restore one from 12 words). Returns the new words once. New words use the standard path scheme (each coin's SLIP-0044 coin type); restored words the one paths names (shared: words from ARCADE, standard: words from another wallet), else the one the chains point at (detected: the reasons). The answer's paths says which, paths_note what other wallets need. See [WALLET.md](WALLET.md#address-paths). |
 | `wallet.phrase` | `/api/v1/wallet/phrase` | local | — | The wallet's 12 words, its path scheme (paths) and what other wallets need to find its coins (paths_note). |
-| `wallet.paths` | `/api/v1/wallet/paths` | read | — | The active account's path scheme: shared (Dogecoin's coin type 3 on every coin but Bitcoin, accounts made before) or standard (each coin's SLIP-0044 number), and what other wallets need (paths_note). |
+| `wallet.paths` | `/api/v1/wallet/paths` | read | check? | The active account's path scheme: shared (Dogecoin's coin type 3 on every coin but Bitcoin, accounts made before) or standard (each coin's SLIP-0044 number), and what other wallets need (paths_note). check: true also reads the chains again (detected) and says whether they point at the other scheme (differs). proofs_conflict: the chain's wallet proofs are this account's under the other scheme. |
+| `wallet.paths_set` | `/api/v1/wallet/paths_set` | local | paths | Switch the active account's path scheme (shared or standard): the same words, the other scheme's addresses from now on. Its @tag stays (the home key is the same under both); coins at the old addresses show in wallet.other_paths. |
 | `wallet.other_paths` | `/api/v1/wallet/other_paths` | read | chain? | Coins at the active account's other paths: per chain read here, its addresses at the other path scheme's coin type (each tag slot, each address type) and, for a standard account, its home key's address on each coin (where a payment by the old same-key rule lands), those holding coins (found: chain, address, path, why, balance); unread: chains it can't read. |
 | `wallet.other_paths_move` | `/api/v1/wallet/other_paths_move` | local | chain, address, send? | Move every coin of one address wallet.other_paths found to the account's own receiving address on that chain, signed here like a send (all its coins less the fee; none with an inscription). send: true broadcasts; otherwise it is only built and shown. |
 | `wallet.keys` | `/api/v1/wallet/keys` | read | chain? | Your addresses on a chain, their @tags and balances (on SegWit chains each address type's address and balance under kinds; balance counts every type). balance follows the mempool (confirmed coins less those a waiting transaction spends, plus waiting outputs to you); confirmed is the blocks' figure; free the confirmed coins spendable now (not spent by a waiting transaction, mature, no inscription); pending / pending_coins what is arriving; waiting and dropped this wallet's transactions in the mempool and those that left it without a block. |
@@ -229,7 +230,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 
 | method | route | needs | params | what |
 |---|---|---|---|---|
-| `account.signin` | `/api/v1/account/signin` | local | tag, password, from? | Sign in with an existing Dogecoin Arcade account (@tag + password): its words come from the arcade that holds it (from, or any we know), sealed under the password, then its imported wallets and mailbox. The account becomes the active one. |
+| `account.signin` | `/api/v1/account/signin` | local | tag, password, from?, paths? | Sign in with an existing Dogecoin Arcade account (@tag + password): its words come from the arcade that holds it (from, or any we know), sealed under the password, then its imported wallets and mailbox. The account becomes the active one. Its path scheme: paths when given, else found from the chains; paths_unknown when they can't tell yet. |
 | `account.list` | `/api/v1/account/list` | read | — | Accounts on this arcade: its own wallet first, then signed-in accounts; which one is active. |
 | `account.switch` | `/api/v1/account/switch` | local | id | Use another account ("" = this arcade's own wallet): wallet, messages, groups and rooms follow it. |
 | `account.signout` | `/api/v1/account/signout` | local | id | Sign an account out of this arcade: its words, keys, messages and groups here are forgotten. |
@@ -602,7 +603,8 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
   installed copy is still opening, gets the same `starting` answer with `retry_after_s`.
 - **Error codes.** Every error keeps its `error` text and adds a stable `code`: `unknown_command`, `unknown_route`
   (`/api/v1/<unknown>` is `404`), `not_found` (`404` over the web API), `bad_args`, `not_enough_arcade`,
-  `insufficient_funds`, `unknown_chain`, `not_installed`, `forbidden`, `starting`, `stopping`, or `error`. JSON-RPC
+  `insufficient_funds`, `unknown_chain`, `not_installed`, `forbidden`, `starting`, `stopping`, `paths_unknown`
+  (restored or imported words whose path scheme the chains can't tell yet: say `paths`), or `error`. JSON-RPC
   errors carry it in `error.data.code`.
 - **One chain's status.** `status chain=arctest` (`/api/v1/status?chain=arctest`) gives:
   - `tip {height, hash}`;

@@ -7,7 +7,10 @@
 //!
 //! Restored words: the scheme is found from what the chains show ([`detect`]): wallet proofs naming one scheme's
 //! addresses, else history at one scheme's addresses and none at the other's, else an @tag held by the home key that
-//! both schemes share (an account made before the standard scheme), else Standard. The caller may say instead.
+//! both schemes share (an account made before the standard scheme). When none of that tells, nothing is guessed: the
+//! restore is refused with code `paths_unknown` (Martin's review of PR 97: a silent Standard left an ARCADE user's coins
+//! out of sight on a fresh install) and the caller says which (`paths`). An account's scheme can be switched later
+//! (`wallet.paths_set`), and `wallet.paths {check: true}` looks at the chains again.
 //!
 //! `wallet.other_paths` lists coins of the active account sitting at the other scheme's paths (and, for a Standard
 //! account, at its home key's hash on each chain, where a payment made by the old same-key rule would land);
@@ -81,10 +84,29 @@ fn first_address(seed: &[u8], p: &ChainParams, paths: Paths) -> Option<String> {
     tag_key(seed, coin_type(p, paths), 0).ok().map(|x| p2pkh_address(&x.public(), p.p2pkh_version))
 }
 
-/// The scheme the holder's published wallet proofs point at: the proofs of the ARCADE owner of the home key (each
-/// scheme's, where they differ) compared with the addresses each scheme derives. None when they don't tell.
-fn by_proofs(node: &Node, seed: &[u8], home: &'static ChainParams) -> Option<(Paths, String)> {
-    let arc = crate::arcsvc::defined().filter(|p| crate::arcsvc::usable(p))?;
+/// What the holder's published wallet proofs say: the proofs of the ARCADE owner of the home key (each scheme's, where
+/// they differ) compared with the addresses each scheme derives.
+enum ByProofs {
+    /// They point at one scheme.
+    Scheme(Paths, String),
+    /// They were read, and there are none (or none on a coin where the schemes differ).
+    Nothing,
+    /// They can't be read here (no ARCADE, or no keeper answering).
+    Unread,
+}
+
+fn by_proofs(node: &Node, seed: &[u8], home: &'static ChainParams) -> ByProofs {
+    match by_proofs_read(node, seed, home) {
+        Some(Some((s, why))) => ByProofs::Scheme(s, why),
+        Some(None) => ByProofs::Nothing,
+        None => ByProofs::Unread,
+    }
+}
+
+/// None: unreadable; Some(None): read, nothing that tells; Some(Some(..)): the scheme they name.
+fn by_proofs_read(node: &Node, seed: &[u8], home: &'static ChainParams) -> Option<Option<(Paths, String)>> {
+    // Tests have no ARCADE service: the home chain's own tables stand in (as in crate::walletproofs::proofs_of).
+    let arc = if cfg!(test) { home } else { crate::arcsvc::defined().filter(|p| crate::arcsvc::usable(p))? };
     let mut score = [0usize; 2];
     let mut owners: Vec<String> = Vec::new();
     for s in [Paths::Shared, Paths::Standard] {
@@ -95,7 +117,7 @@ fn by_proofs(node: &Node, seed: &[u8], home: &'static ChainParams) -> Option<(Pa
         }
     }
     for owner in owners {
-        for (coin, address, _) in crate::walletproofs::proofs_of(node, arc, &owner).unwrap_or_default() {
+        for (coin, address, _) in crate::walletproofs::proofs_of(node, arc, &owner)? {
             let Some(p) = arcade_chain::params::by_key(&coin) else { continue };
             if p.bip44_coin_type == p.slip44_coin_type {
                 continue; // both schemes give this coin the same keys: it tells nothing
@@ -110,18 +132,19 @@ fn by_proofs(node: &Node, seed: &[u8], home: &'static ChainParams) -> Option<(Pa
             }
         }
     }
-    match (score[0] > 0, score[1] > 0) {
+    Some(match (score[0] > 0, score[1] > 0) {
         (true, false) => Some((Paths::Shared, "its wallet proofs name the shared-path addresses".into())),
         (false, true) => Some((Paths::Standard, "its wallet proofs name the standard-path addresses".into())),
         _ => None,
-    }
+    })
 }
 
 /// How long restore detection waits for lenders of borrowed chains.
 const DETECT_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 
-/// The scheme restored words most likely use, with the reasons (`{paths, why, shared: {...}, standard: {...}}`).
-pub fn detect(node: &Node, phrase: &str) -> Result<(Paths, Value), String> {
+/// The scheme restored words most likely use, with the reasons (`{paths, why, shared: {...}, standard: {...}}`). None
+/// (`paths` null) when the chains read here don't tell.
+pub fn detect(node: &Node, phrase: &str) -> Result<(Option<Paths>, Value), String> {
     let seed = arcade_wallet::keys::seed_from_phrase(phrase).map_err(|e| e.to_string())?;
     let home = node.ledger_home();
     let sides = |s: Paths| {
@@ -129,13 +152,14 @@ pub fn detect(node: &Node, phrase: &str) -> Result<(Paths, Value), String> {
         json!({"address": a, "tag": crate::hometag::of_address(node, &a)})
     };
     let mut ev = json!({"home": home.key, "shared": sides(Paths::Shared), "standard": sides(Paths::Standard)});
-    let done = |paths: Paths, why: &str, mut ev: Value| -> Result<(Paths, Value), String> {
-        ev["paths"] = json!(paths.id());
+    let done = |paths: Option<Paths>, why: &str, mut ev: Value| -> Result<(Option<Paths>, Value), String> {
+        ev["paths"] = json!(paths.map(Paths::id));
         ev["why"] = json!(why);
         Ok((paths, ev))
     };
-    if let Some((s, why)) = by_proofs(node, &seed[..], home) {
-        return done(s, &why, ev);
+    let proofs = by_proofs(node, &seed[..], home);
+    if let ByProofs::Scheme(s, why) = &proofs {
+        return done(Some(*s), why, ev);
     }
     // History on the chains where the two schemes give different keys: the home chain first, then each chain read here.
     let mut used = [false; 2];
@@ -189,24 +213,63 @@ pub fn detect(node: &Node, phrase: &str) -> Result<(Paths, Value), String> {
     }
     ev["looked"] = json!(looked);
     match used {
-        [true, false] => return done(Paths::Shared, "the shared-path addresses have history, the standard ones none", ev),
-        [_, true] => return done(Paths::Standard, "the standard-path addresses have history", ev),
+        [true, false] => return done(Some(Paths::Shared), "the shared-path addresses have history, the standard ones none", ev),
+        [false, true] => return done(Some(Paths::Standard), "the standard-path addresses have history, the shared ones none", ev),
+        [true, true] => return done(None, "both the shared-path and the standard-path addresses have history", ev),
         _ => {}
     }
-    // The home key is the same under both schemes (ARCADE, test chains) and holds an @tag: an account made before the
-    // standard scheme (a new one would have published its wallet proofs).
-    if ev["shared"]["address"] == ev["standard"]["address"] && !ev["shared"]["tag"].is_null() {
-        return done(Paths::Shared, "its @tag was claimed with no wallet proofs: an account made before standard paths", ev);
+    // The home key is the same under both schemes (ARCADE, test chains) and holds an @tag, and its wallet proofs were
+    // read and there are none: an account made before the standard scheme (a standard one claims its @tag only after its
+    // proofs are in a block, crate::claims::start_on). Proofs that can't be read here tell nothing.
+    if ev["shared"]["address"] == ev["standard"]["address"] && !ev["shared"]["tag"].is_null() && matches!(proofs, ByProofs::Nothing) {
+        return done(Some(Paths::Shared), "its @tag was claimed with no wallet proofs: an account made before standard paths", ev);
     }
-    done(Paths::Standard, "nothing on the chains says otherwise: words from another wallet or new", ev)
+    let why = if looked.len() <= 1 { "no chain read here yet can tell" } else { "no history at either path on the chains read here" };
+    done(None, why, ev)
 }
 
+/// The error text (code `paths_unknown`, crate::api::error_code) when restored words' scheme can't be found.
+pub const UNKNOWN: &str = "paths_unknown: this arcade can't tell yet whether these words come from ARCADE or from another wallet. \
+Say which (\"Words from ARCADE\" or \"Words from another wallet\"); you can switch later in Options";
+
 /// The scheme for words being added here: `asked` when the request says, else [`detect`]ed. (scheme, evidence).
-pub fn for_restore(node: &Node, phrase: &str, asked: Option<Paths>) -> (Paths, Value) {
-    match asked {
-        Some(s) => (s, json!({"paths": s.id(), "why": "chosen"})),
-        None => detect(node, phrase).unwrap_or_else(|e| (Paths::Shared, json!({"paths": "shared", "why": e}))),
+/// Refused (`paths_unknown`, [`UNKNOWN`]) when the chains don't tell: never a silent default.
+pub fn for_restore(node: &Node, phrase: &str, asked: Option<Paths>) -> Result<(Paths, Value), String> {
+    if let Some(s) = asked {
+        return Ok((s, json!({"paths": s.id(), "why": "chosen"})));
     }
+    match detect(node, phrase)? {
+        (Some(s), ev) => Ok((s, ev)),
+        (None, ev) => Err(format!("{UNKNOWN} ({})", ev["why"].as_str().unwrap_or("nothing found"))),
+    }
+}
+
+/// `wallet.paths {check?}`: the active account's scheme and what other wallets need; with `check`, what the chains
+/// read here point at now (`detected`), and `differs` when that is the other scheme (Options offers the switch).
+pub fn status(node: &Node, check: bool) -> R {
+    let paths = node.app.paths();
+    let mut out = json!({"paths": paths.id(), "paths_note": other_wallets_note(paths), "has_wallet": node.app.has_wallet().unwrap_or(false),
+                         "proofs_conflict": crate::walletproofs::conflict()});
+    if check && out["has_wallet"] == true {
+        let phrase = node.app.phrase().map_err(|e| e.to_string())?;
+        let (found, ev) = detect(node, &phrase)?;
+        out["differs"] = json!(found.is_some_and(|f| f != paths));
+        out["detected"] = ev;
+    }
+    Ok(out)
+}
+
+/// `wallet.paths_set {paths}`: switch the active account to the other scheme (the same words; the other scheme's
+/// addresses from now on). The signer gets the words with the new scheme. Its @tag stays: the home key is the same
+/// under both. Coins left at the old scheme's addresses show in `wallet.other_paths`.
+pub fn set(node: &Node, paths: Paths) -> R {
+    let was = node.app.paths();
+    node.app.set_paths(paths).map_err(|e| e.to_string())?;
+    if was != paths {
+        let words = node.app.phrase().map_err(|e| e.to_string())?;
+        crate::signer::publish(&node.home, &node.app.active_account(), &words, paths);
+    }
+    Ok(json!({"paths": paths.id(), "was": was.id(), "changed": was != paths, "paths_note": other_wallets_note(paths)}))
 }
 
 // ---------------------------------------------------------------- coins at other paths
@@ -407,8 +470,9 @@ mod tests {
         assert!(parse(Some("bip84")).is_err());
     }
 
-    /// Restored words with nothing on the chains are Standard; with an @tag on the shared home address (an account made
-    /// before standard paths, no proofs), Shared; and the caller's choice wins.
+    /// Restored words with nothing on the chains are not guessed (refused with paths_unknown until the caller says); with
+    /// an @tag on the shared home address (an account made before standard paths, no proofs), Shared; and the caller's
+    /// choice wins.
     #[test]
     fn restore_detection_follows_the_tag() {
         let t = crate::sitesvc::tests::setup();
@@ -416,17 +480,20 @@ mod tests {
         let home = node.ledger_home();
         let _ = node.chain.add_indexer(home.chain_no, std::sync::Arc::new(arcade_ledger::engine::LedgerIndexer));
         let (s, ev) = detect(node, ABOUT).unwrap();
-        assert_eq!(s, Paths::Standard, "{ev}");
+        assert_eq!(s, None, "{ev}");
+        let e = for_restore(node, ABOUT, None).unwrap_err();
+        assert_eq!(crate::api::error_code(&e), "paths_unknown", "{e}");
+        assert_eq!(for_restore(node, ABOUT, Some(Paths::Shared)).unwrap().0, Paths::Shared);
         // The home key is the same under both schemes on a test chain; an @tag held by it says "made before".
         let seed = arcade_wallet::keys::seed_from_phrase(ABOUT).unwrap();
         let a = first_address(&seed[..], home, Paths::Shared).unwrap();
         assert_eq!(Some(&a), first_address(&seed[..], home, Paths::Standard).as_ref());
         crate::hometag::tests::put_tag(node, home.chain_no, "abandon", &a);
         let (s, ev) = detect(node, ABOUT).unwrap();
-        assert_eq!(s, Paths::Shared, "{ev}");
+        assert_eq!(s, Some(Paths::Shared), "{ev}");
         assert_eq!(ev["shared"]["tag"], "abandon");
-        assert_eq!(for_restore(node, ABOUT, Some(Paths::Standard)).0, Paths::Standard);
-        assert_eq!(for_restore(node, ABOUT, None).0, Paths::Shared);
+        assert_eq!(for_restore(node, ABOUT, Some(Paths::Standard)).unwrap().0, Paths::Standard);
+        assert_eq!(for_restore(node, ABOUT, None).unwrap().0, Paths::Shared);
     }
 
     /// ARCADE derives the same keys under both schemes (3 on mainnet, 1 on testnet).

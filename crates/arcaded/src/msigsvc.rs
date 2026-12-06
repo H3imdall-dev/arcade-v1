@@ -398,7 +398,7 @@ mod tests {
         assert_eq!(list(node, Some("ltctest")).as_array().unwrap().len(), 0);
 
         // Another account (B's words) imports the descriptor: same addresses, and B's key is "here" there.
-        crate::accountsvc::add_words(node, B, None).unwrap();
+        crate::accountsvc::add_words(node, B, Some(arcade_app::Paths::Shared)).unwrap();
         let r = import(node, "peptest", &desc, "family", "").unwrap();
         assert!(r["added"].as_bool().unwrap());
         assert_eq!(r["vault"]["first_address"].as_str(), Some(a0.as_str()));

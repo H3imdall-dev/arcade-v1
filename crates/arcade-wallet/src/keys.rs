@@ -290,6 +290,27 @@ pub fn coin_type(p: &ChainParams, paths: Paths) -> u32 {
     }
 }
 
+/// What a Standard account's stored words start with. Builds from before the standard scheme read the stored text as
+/// the words themselves; with this in front they are not 12 words, so such a build refuses the account (no keys at
+/// all) instead of deriving shared-path keys for it. Shared words are stored as they are, readable by every build.
+pub const STANDARD_MARK: &str = "standard-paths ";
+
+/// The text to store for `words` on scheme `paths`: the words and their scheme in one record, written at once.
+pub fn stored_phrase(words: &str, paths: Paths) -> String {
+    match paths {
+        Paths::Shared => words.to_string(),
+        Paths::Standard => format!("{STANDARD_MARK}{words}"),
+    }
+}
+
+/// The words and scheme of stored text ([`stored_phrase`]): Shared when it carries no mark (every wallet made before).
+pub fn read_stored_phrase(stored: &str) -> (&str, Paths) {
+    match stored.strip_prefix(STANDARD_MARK) {
+        Some(words) => (words, Paths::Standard),
+        None => (stored, Paths::Shared),
+    }
+}
+
 /// The coin key for tag slot `index` on a chain: m/44'/coin'/0'/0/index.
 pub fn tag_key(seed: &[u8], coin_type: u32, index: u32) -> Result<XPriv, KeyError> {
     XPriv::master(seed)?.derive(&[44 | HARDENED, coin_type | HARDENED, HARDENED, 0, index])

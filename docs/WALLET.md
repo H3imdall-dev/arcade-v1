@@ -32,18 +32,37 @@ SegWit) and `m/86'` (Taproot); multisig vaults `m/48'/<coin>'/<vault>'/<type>'` 
 | ARCADE | 3 | 3 |
 | every test chain and regtest | 1 | 1 |
 
-Both numbers are in `ChainParams` (`bip44_coin_type` shared, `slip44_coin_type` standard). The arcade-signer keeps the
-scheme beside its own copy of the seed (`signer/paths`), so it signs with the keys arcaded shows.
+Both numbers are in `ChainParams` (`bip44_coin_type` shared, `slip44_coin_type` standard).
+
+**Stored with the words.** The scheme is part of the stored words, one record (`arcade_wallet::keys::stored_phrase`):
+shared words are stored as they always were; standard words start with `standard-paths `. A build from before the
+standard scheme reads that record as the words, finds no 12 words, and so gets no keys for a standard account rather
+than shared-path keys (no downgrade to wrong addresses). The arcade-signer seals the scheme with its own copy of the
+words the same way and reads it with the seed at an approval.
 
 **Restoring words** (`wallet.create` or `account.add` with a phrase): the request may say `paths` (`shared` = words
 from ARCADE, `standard` = words from another wallet). Otherwise the scheme is found from the chains: wallet proofs
 naming one scheme's addresses; else history at one scheme's first addresses (an @tag on the home chain or ARCADE, or
-coins on any chain read here) and none at the other's; else an @tag held by a home key both schemes share (an account
-made before the standard scheme); else Standard. The answer says which and why. Signing in with an original arcade
-account matches the @tag's address under either scheme (shared first).
+coins on any chain read here) and none at the other's; else an @tag held by a home key both schemes share, with its
+wallet proofs read and none there (an account made before the standard scheme: a standard account claims its @tag only
+once its proofs are in a block). The answer says which and why. When none of that tells (a fresh install that has read
+no chain yet, say), **nothing is guessed**: the request is refused with code `paths_unknown` and the window asks
+"Words from ARCADE" or "Words from another wallet". Signing in with a password (`account.signin`) checks the words
+against the @tag's address and finds the scheme the same way (or takes `paths`).
+
+**Switching.** `wallet.paths_set {paths}` (Wallet → Functions → Coins at other paths → Switch) moves the account in use
+to the other scheme: the same words, the other scheme's addresses from then on; its @tag stays (the home key is the
+same under both). `wallet.paths {check: true}` reads the chains again and says when they point at the other scheme
+(`differs`). The Functions tab does both, and looks for coins at the other paths, once per window.
+
+**Wallet proofs of the other scheme.** When the chain's proof set for this account names its addresses under the other
+scheme (another arcade with the same words uses the other one), the proofs are not replaced by themselves: the two
+would replace each other every round. `wallet.paths` shows it (`proofs_conflict`); replacing them is
+`a.wallets_publish {force: true}`, or switch this account. A standard account never publishes an empty set.
 
 **Imported words** (`wallet.import`): tried at both coin types; the answer lists each candidate's address and balance,
-and the one with coins is imported (or the one `paths` names).
+and the one with coins is imported (or the one `paths` names). With coins at neither (or both), `paths_unknown`: the
+error lists both addresses, and the caller says which.
 
 **Coins at other paths** (`wallet.other_paths`, Wallet → Coins at other paths): the active account's addresses at the
 other scheme's coin type, and for a standard account its home key's address on each coin, with their coins;

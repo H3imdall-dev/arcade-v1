@@ -107,7 +107,7 @@ function api(cmd, args = {}) {
     timer = setTimeout(() => reject(new Error(`no answer from the arcade service in ${Math.round(limit / 1000)} s (${cmd})`)), limit);
   });
   const call = invoke("api", { req: { cmd, ...args } }).then((r) => {
-    if (!r.ok) { const e = new Error(r.error || "failed"); e.starting = !!r.starting; throw e; }
+    if (!r.ok) { const e = new Error(r.error || "failed"); e.starting = !!r.starting; e.code = r.code; throw e; }
     return r.result;
   });
   const p = Promise.race([call, late]).finally(() => { clearTimeout(timer); API_OUT.delete(key); });

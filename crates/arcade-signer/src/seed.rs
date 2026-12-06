@@ -5,8 +5,9 @@
 //! when the user switches accounts. The copy in the database is not deleted: the rest of
 //! arcaded still reads it, and a failed copy must not be the only copy.
 //!
-//! The account's path scheme (arcade_wallet::keys::Paths) is kept beside the seed in `paths` ("shared" or "standard";
-//! no file = shared, as every seed written before schemes), so the signer derives the same keys arcaded does.
+//! The account's path scheme (arcade_wallet::keys::Paths) is sealed with the words (arcade_wallet::keys::stored_phrase:
+//! no mark = shared, as every seed written before schemes), so the signer derives the same keys arcaded does, reads the
+//! scheme once with the seed, and a signer from before the standard scheme can't open a standard seed at all.
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -36,9 +37,9 @@ impl SeedStore {
         std::fs::read_to_string(self.dir.join("account")).unwrap_or_default().trim().to_string()
     }
 
-    /// The path scheme of the seed held (Shared when no `paths` file).
+    /// The path scheme of the seed held (Shared when its words carry no mark, or there is no seed).
     pub fn paths(&self) -> Paths {
-        std::fs::read_to_string(self.dir.join("paths")).ok().and_then(|s| Paths::from_id(&s)).unwrap_or_default()
+        self.words().map(|(_, p)| p).unwrap_or_default()
     }
 
     /// The coin type the seed held derives with on chain `p`.
@@ -60,7 +61,7 @@ impl SeedStore {
             return Ok(false);
         };
         if self.has_wallet() && self.account() == account && self.paths() == paths {
-            if let Ok(have) = self.phrase() {
+            if let Ok((have, _)) = self.words() {
                 if have.as_str() == phrase {
                     return Ok(false);
                 }
@@ -72,8 +73,24 @@ impl SeedStore {
 
     /// The BIP39 seed, for the moment of an approval. The caller drops it to lock.
     pub fn unlock_seed(&self) -> Result<Zeroizing<[u8; 64]>, String> {
-        let phrase = self.phrase()?;
-        arcade_wallet::keys::seed_from_phrase(&phrase).map_err(|e| e.to_string())
+        self.unlock().map(|(seed, _)| seed)
+    }
+
+    /// The BIP39 seed and its path scheme, read together from the one sealed record.
+    pub fn unlock(&self) -> Result<(Zeroizing<[u8; 64]>, Paths), String> {
+        let (words, paths) = self.words()?;
+        Ok((arcade_wallet::keys::seed_from_phrase(&words).map_err(|e| e.to_string())?, paths))
+    }
+
+    /// The words (without the scheme's mark) and their scheme. A `paths` file beside the seed (written by test builds
+    /// of the standard scheme) still says Standard for words with no mark.
+    fn words(&self) -> Result<(Zeroizing<String>, Paths), String> {
+        let text = self.phrase()?;
+        let (words, mut paths) = arcade_wallet::keys::read_stored_phrase(&text);
+        if paths == Paths::Shared {
+            paths = std::fs::read_to_string(self.dir.join("paths")).ok().and_then(|s| Paths::from_id(&s)).unwrap_or_default();
+        }
+        Ok((Zeroizing::new(words.to_string()), paths))
     }
 
     fn phrase(&self) -> Result<Zeroizing<String>, String> {
@@ -108,7 +125,8 @@ impl SeedStore {
         let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| "the signer key is not usable".to_string())?;
         let mut nonce = [0u8; 24];
         fill_random(&mut nonce);
-        let ct = cipher.encrypt(&XNonce::from(nonce), phrase).map_err(|_| "the seed could not be sealed".to_string())?;
+        let sealed = Zeroizing::new(arcade_wallet::keys::stored_phrase(std::str::from_utf8(phrase).map_err(|_| "the words are not text".to_string())?, paths));
+        let ct = cipher.encrypt(&XNonce::from(nonce), sealed.as_bytes()).map_err(|_| "the seed could not be sealed".to_string())?;
         let mut blob = Vec::with_capacity(MAGIC.len() + 24 + ct.len());
         blob.extend_from_slice(MAGIC);
         blob.extend_from_slice(&nonce);
@@ -118,8 +136,7 @@ impl SeedStore {
         let paths_path = self.dir.join("paths");
         let _ = std::fs::remove_file(&seed);
         let _ = std::fs::remove_file(&account_path);
-        let _ = std::fs::remove_file(&paths_path);
-        arcade_app::write_private(&paths_path, paths.id().as_bytes()).map_err(|e| format!("writing the paths file: {e}"))?;
+        let _ = std::fs::remove_file(&paths_path); // the scheme is sealed with the words now
         arcade_app::write_private(&seed, &blob).map_err(|e| format!("writing the seed file: {e}"))?;
         arcade_app::write_private(&account_path, account.as_bytes()).map_err(|e| format!("writing the account file: {e}"))?;
         arcade_app::restrict_to_owner(&seed, 0o600).map_err(|e| e.to_string())?;
@@ -140,7 +157,7 @@ pub fn import_phrase(home: &Path, phrase: &str) -> Result<(), String> {
 pub fn import_account(home: &Path, account: &str, phrase: &str, paths: Paths) -> Result<bool, String> {
     let store = SeedStore::open(home)?;
     if store.has_wallet() && store.account() == account && store.paths() == paths {
-        if let Ok(have) = store.phrase() {
+        if let Ok((have, _)) = store.words() {
             if have.as_str() == phrase.trim() || have.as_str() == phrase {
                 return Ok(false);
             }
@@ -213,6 +230,21 @@ mod tests {
         let p = &arcade_wallet::PEPECOIN_TEST;
         let pk = arcade_wallet::keys::tag_key(&seed[..], store.coin_type(p), 0).unwrap().public();
         assert_eq!(arcade_wallet::keys::p2pkh_address(&pk, p.p2pkh_version), db.tag_key(p, 0).unwrap().0.address);
+    }
+
+    /// A standard seed is sealed as one record, words and scheme, with no `paths` file; a signer from before the standard
+    /// scheme (which reads the record as the words) can't make a seed of it.
+    #[test]
+    fn a_standard_seed_is_one_record_older_signers_refuse() {
+        let d = tempfile::tempdir().unwrap();
+        import_account(d.path(), "", PHRASE, Paths::Standard).unwrap();
+        let store = SeedStore::open(d.path()).unwrap();
+        assert!(!crate::signer_dir(d.path()).join("paths").exists());
+        let raw = store.phrase().unwrap();
+        assert!(arcade_wallet::keys::seed_from_phrase(&raw).is_err(), "{:?}", &raw[..20]);
+        let (seed, paths) = store.unlock().unwrap();
+        assert_eq!(paths, Paths::Standard);
+        assert_eq!(&seed[..], &arcade_wallet::keys::seed_from_phrase(PHRASE).unwrap()[..]);
     }
 
     /// The signer derives what arcaded derives under each scheme: adopted from the database, or handed over by

@@ -172,6 +172,23 @@ function pathsText(r) {
   const why = r.detected && r.detected.why && r.detected.why !== "chosen" ? ` Found: ${r.detected.why}.` : "";
   return ` Addresses: ${which}.${why}`;
 }
+// The arcade can't tell yet where restored words come from (code paths_unknown): it never guesses, so ask here, then
+// do the same again with the answer. False when `e` is another error (the caller shows it).
+function askPaths(box, e, again) {
+  if (!e || e.code !== "paths_unknown") return false;
+  const old = box.nextElementSibling;
+  if (old && old.classList.contains("paths-ask")) old.remove();
+  const go = (paths) => async () => {
+    row.remove(); msg(box, "Working…");
+    try { await again(paths); } catch (x) { if (!askPaths(box, x, again)) msg(box, x.message, "bad"); }
+  };
+  const row = h("div", { class: "row paths-ask" },
+    h("button", { class: "primary", onclick: go("shared") }, "Words from ARCADE"),
+    h("button", { onclick: go("standard") }, "Words from another wallet"));
+  msg(box, e.message.replace(/^paths_unknown:\s*/, ""), "bad");
+  box.insertAdjacentElement("afterend", row);
+  return true;
+}
 // "Words from": let the arcade find out, or say ARCADE (shared paths) or another wallet (standard paths).
 function pathsPick() {
   return h("select", { class: "paths-pick", title: "Which addresses these words use: found from the chains, or say where they come from" },
@@ -286,13 +303,14 @@ function restoreBox() {
   const b = h("button", { onclick: async () => {
     if (restoring) return;
     restoring = true; b.disabled = true; msg(m, "Restoring…");
-    try {
-      const r = await api("wallet.create", { phrase: ta.value.trim().toLowerCase().split(/\s+/).join(" "), paths: pick.value });
+    const run = async (paths) => {
+      const r = await api("wallet.create", { phrase: ta.value.trim().toLowerCase().split(/\s+/).join(" "), paths });
       ta.value = "";
       msg(m, "Restored. Your addresses, @handle and coins show up as the chain is read." + pathsText(r), "ok");
       drawStart.sig = null;
       refresh();
-    } catch (e) { msg(m, e.message, "bad"); }
+    };
+    try { await run(pick.value); } catch (e) { if (!askPaths(m, e, run)) msg(m, e.message, "bad"); }
     finally { restoring = false; b.disabled = false; }
   } }, "Restore my wallet");
   const web = IN_BROWSER ? h("p", { class: "hint" }, "In a browser, your words go through your tunnel to this arcade only. Do it on a computer you trust: browser extensions can read what a page shows.") : null;
@@ -426,7 +444,7 @@ async function drawAccounts(tb = $("w-accs"), m = $("w-msg"), force = true) {
     if (!a.active) {
       const u = document.createElement("button"); u.textContent = "Use";
       u.addEventListener("click", async () => {
-        try { await api("account.switch", { id: a.id }); msg(m, `Now using ${name.replace(" (in use)", "")}.`, "ok"); refresh(); }
+        try { await api("account.switch", { id: a.id }); W.opDone = false; msg(m, `Now using ${name.replace(" (in use)", "")}.`, "ok"); refresh(); }
         catch (e) { msg(m, e.message, "bad"); }
       });
       td.append(u);
@@ -497,7 +515,11 @@ function openExplorer(page, id, chain) {
 async function refreshWallet() {
   const ch = picked();
   $("w-none").hidden = state.wallet; $("w-main").hidden = !state.wallet;
-  if (W.tab === "functions") { drawAccounts(); drawLinks(ch); }
+  if (W.tab === "functions") {
+    drawAccounts(); drawLinks(ch);
+    // Once per window (again after a switch): the path scheme looked at again, and coins at the other paths looked for.
+    if (!W.opDone) { W.opDone = true; drawPathScheme(); drawOtherPaths(); }
+  }
   if (!state.wallet) return;
   if (W.chain !== ch.key) {
     Object.assign(W, { chain: ch.key, sel: null, view: null, viewKey: "", dd: null, ddAt: 0 });
@@ -942,15 +964,16 @@ $("w-create").addEventListener("click", async () => {
 $("w-saved").addEventListener("change", (e) => { $("w-done").disabled = !e.target.checked; });
 $("w-done").addEventListener("click", () => { $("w-phrase-words").textContent = ""; $("w-phrase").hidden = true; refresh(); });
 $("w-restore").addEventListener("click", async () => {
-  try { const r = await api("wallet.create", { phrase: $("w-words").value, paths: $("w-paths").value }); $("w-words").value = ""; msg($("w-msg"), (r && r.tag ? `Wallet restored: you're @${r.tag} again.` : "Wallet restored. If it had a name, it shows here once this arcade or another can read it from the chain.") + pathsText(r), "ok"); refresh(); }
-  catch (e) { msg($("w-msg"), e.message, "bad"); }
+  const run = async (paths) => { const r = await api("wallet.create", { phrase: $("w-words").value, paths }); $("w-words").value = ""; msg($("w-msg"), (r && r.tag ? `Wallet restored: you're @${r.tag} again.` : "Wallet restored. If it had a name, it shows here once this arcade or another can read it from the chain.") + pathsText(r), "ok"); refresh(); };
+  try { await run($("w-paths").value); }
+  catch (e) { if (!askPaths($("w-msg"), e, run)) msg($("w-msg"), e.message, "bad"); }
 });
 $("o-add").addEventListener("click", async () => {
   const b = $("o-add"), m = $("o-acc-msg");
   if (b.disabled) return;
   b.disabled = true; msg(m, "Bringing in the account…");
-  try {
-    const r = await api("account.add", { phrase: $("o-words").value.trim().toLowerCase().split(/\s+/).join(" "), paths: $("o-paths").value });
+  const run = async (paths) => {
+    const r = await api("account.add", { phrase: $("o-words").value.trim().toLowerCase().split(/\s+/).join(" "), paths });
     $("o-words").value = "";
     const who = r.account.tag ? `@${r.account.tag}` : r.own ? "this arcade's wallet" : r.account.address;
     msg(m, (!r.added ? `That account is already here: now using ${who}.`
@@ -959,7 +982,8 @@ $("o-add").addEventListener("click", async () => {
     drawStart.sig = null;
     await drawAccounts($("o-accs"), m);
     refresh();
-  } catch (e) { msg(m, e.message, "bad"); }
+  };
+  try { await run($("o-paths").value); } catch (e) { if (!askPaths(m, e, run)) msg(m, e.message, "bad"); }
   finally { b.disabled = false; }
 });
 $("w-link").addEventListener("click", async () => {
@@ -1015,6 +1039,32 @@ async function drawOtherPaths() {
   finally { b.disabled = false; }
 }
 $("w-op-look").addEventListener("click", drawOtherPaths);
+// The account's path scheme, what the chains point at now, a proof conflict with another arcade, and the switch.
+async function drawPathScheme() {
+  const c = $("w-op-check"), b = $("w-op-switch");
+  try {
+    const r = await api("wallet.paths", { check: true });
+    const other = r.paths === "shared" ? "standard" : "shared";
+    const name = (s) => s === "shared" ? "ARCADE's shared paths" : "standard paths";
+    $("w-op-scheme").textContent = `This account uses ${name(r.paths)}. ${r.paths_note || ""}`;
+    const bits = [];
+    if (r.differs) bits.push(`The chains point at ${name(other)} for these words (${r.detected.why}).`);
+    if (r.proofs_conflict) bits.push(r.proofs_conflict);
+    msg(c, bits.join(" "), bits.length ? "bad" : "");
+    b.textContent = `Switch this account to ${name(other)}`;
+    b.hidden = false;
+    b.onclick = async () => {
+      if (b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = `Switch to ${name(other)}: sure? The same words, other addresses on most coins`; setTimeout(() => { b.dataset.sure = ""; b.textContent = `Switch this account to ${name(other)}`; }, 6000); return; }
+      b.dataset.sure = ""; b.disabled = true;
+      try {
+        await api("wallet.paths_set", { paths: other });
+        msg(c, `Switched to ${name(other)}. Coins left at the old addresses show below; Move brings them over.`, "ok");
+        W.opDone = false; refresh();
+      } catch (e) { msg(c, e.message, "bad"); }
+      finally { b.disabled = false; }
+    };
+  } catch (e) { msg(c, e.message, "bad"); }
+}
 $("w-pubaddr-send").addEventListener("click", async () => {
   const b = $("w-pubaddr-send"); b.disabled = true;
   try {
@@ -1270,8 +1320,8 @@ aidPending();
 $("w-signin").addEventListener("click", async () => {
   const b = $("w-signin");
   b.disabled = true; msg($("w-msg"), "Finding the arcade that holds your account and opening it (this takes a few seconds)…");
-  try {
-    const r = await api("account.signin", { tag: $("w-stag").value, password: $("w-spw").value, from: $("w-sfrom").value });
+  const run = async (paths) => {
+    const r = await api("account.signin", { tag: $("w-stag").value, password: $("w-spw").value, from: $("w-sfrom").value, paths });
     $("w-spw").value = "";
     const im = r.imports || {}, mb = r.mailbox || {};
     const bits = [`signed in as @${r.account.tag} from ${r.account.from}`];
@@ -1280,7 +1330,8 @@ $("w-signin").addEventListener("click", async () => {
     msg($("w-msg"), bits.join(" · "), im.error || mb.error ? "" : "ok");
     $("w-signin-box").open = false;
     refresh();
-  } catch (e) { msg($("w-msg"), e.message, "bad"); }
+  };
+  try { await run(""); } catch (e) { if (!askPaths($("w-msg"), e, run)) msg($("w-msg"), e.message, "bad"); }
   finally { b.disabled = false; }
 });
 
@@ -1301,13 +1352,14 @@ $("w-kind").addEventListener("change", async () => {
 });
 $("w-imp-cancel").addEventListener("click", () => { $("w-imp-panel").hidden = true; $("w-isecret").value = ""; });
 $("w-import").addEventListener("click", async () => {
-  try {
-    const r = await api("wallet.import", { chain: picked().key, secret: $("w-isecret").value, addr_kind: $("w-ikind").value, name: $("w-iname").value });
+  const run = async (paths) => {
+    const r = await api("wallet.import", { chain: picked().key, secret: $("w-isecret").value, addr_kind: $("w-ikind").value, name: $("w-iname").value, paths });
     $("w-isecret").value = ""; $("w-iname").value = ""; $("w-imp-panel").hidden = true;
     W.sel = "imp:" + r.wallet.address;
     msg($("w-msg"), r.imported ? `Imported ${r.wallet.address}.` : `${r.wallet.address} was already here.`, "ok");
     refreshWallet();
-  } catch (e) { msg($("w-msg"), e.message, "bad"); }
+  };
+  try { await run(""); } catch (e) { if (!askPaths($("w-msg"), e, run)) msg($("w-msg"), e.message, "bad"); }
 });
 $("w-forget").addEventListener("click", async () => {
   const b = $("w-forget"), w = cur();

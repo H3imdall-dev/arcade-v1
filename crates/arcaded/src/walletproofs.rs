@@ -33,6 +33,47 @@ pub fn known_from(net: &str) -> Option<u64> {
 /// What was sent last, and when: (the set, at).
 static SENT: Mutex<Option<(BTreeSet<(String, String)>, Instant)>> = Mutex::new(None);
 
+/// Why the proofs weren't replaced: the chain's set is this account's under the other path scheme (another arcade with
+/// the same words, [`publish`]). None when there is no such conflict (or it has not been looked at yet).
+static CONFLICT: Mutex<Option<String>> = Mutex::new(None);
+
+/// The proof conflict last found, if any (wallet.paths shows it).
+pub fn conflict() -> Option<String> {
+    CONFLICT.lock().unwrap().clone()
+}
+
+/// How many of the chain's proofs `have` name this account's own addresses under the other path scheme, on coins where
+/// the two schemes give different keys (tag slots 0 to 3, every address kind). None when there are none.
+fn other_scheme_proofs(node: &Node, have: &BTreeSet<(String, String)>) -> Option<usize> {
+    let words = node.app.phrase().ok()?;
+    let seed = arcade_wallet::keys::seed_from_phrase(&words).ok()?;
+    let other = node.app.paths().other();
+    let n = have
+        .iter()
+        .filter(|(coin, address)| {
+            let Some(p) = arcade_chain::params::by_key(coin) else { return false };
+            p.bip44_coin_type != p.slip44_coin_type
+                && (0..4u32).any(|i| {
+                    arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, other), i)
+                        .is_ok_and(|x| crate::coinsend::key_scripts(p, &x.public()).iter().any(|(a, _)| a == address))
+                })
+        })
+        .count();
+    (n > 0).then_some(n)
+}
+
+/// Whether this account's wallet proofs are in a block (a non-empty set on the chain, its own or a keeper's copy). A
+/// standard-path account claims its @tag only then (crate::claims::start_on): before, a payment to the @tag in another
+/// coin would follow the same-key rule to an address its wallet doesn't show.
+pub fn confirmed(node: &Node) -> Result<bool, String> {
+    let p = crate::arcledger::write_chain()?;
+    let owner = crate::arcledger::sender(node, p)?.0;
+    Ok(match crate::arcledger::borrowed_wallet_state(node, &owner)? {
+        Some(v) => v["proven"].as_array().is_some_and(|a| a.iter().any(|x| x[2].as_u64().unwrap_or(0) > 0)),
+        None => proven(node, p.chain_no, &owner).iter().any(|(.., h)| *h > 0),
+    })
+}
+
 /// Every address to prove: (coin, address, key, compressed). This wallet's own on each coin (the key holding a tag
 /// there, else its first), then each imported wallet's; the ARCADE chain itself is the owner, not proven.
 fn signers(node: &Node) -> Vec<(String, String, arcade_wallet::SecretKey, bool)> {
@@ -143,8 +184,27 @@ pub fn publish(node: &Node, force: bool) -> Result<Value, String> {
         None => proven(node, p.chain_no, &owner).into_iter().map(|(c, a, _)| (c, a)).collect(),
     };
     if !force && want_set == have {
+        *CONFLICT.lock().unwrap() = None;
         return Ok(json!({"sent": false, "why": "the chain already holds these proofs", "proofs": want_set.len()}));
     }
+    // A standard account never publishes an empty set: with none, a payment to its @tag in another coin would fall back to
+    // the same-key rule and land at an address its wallet doesn't show.
+    if want_set.is_empty() && node.app.paths() == arcade_app::Paths::Standard {
+        return Ok(json!({"sent": false, "why": "a standard-path account keeps at least one address on its card", "proofs": 0}));
+    }
+    // The chain's set names this account's addresses under the other scheme: another arcade with these words uses the
+    // other scheme. Replacing it every round would make the two fight (each set spends ARCADE, and @tag payments would
+    // flip between the two address sets), so nothing is sent until the owner says (force) or switches this account.
+    if !force {
+        if let Some(n) = other_scheme_proofs(node, &have) {
+            let other = node.app.paths().other();
+            let why = format!("the chain holds this account's wallet proofs for the {} path scheme ({n} of them): another arcade with these words uses {} paths. Not replaced: replace them here (Profile → wallet proofs → Replace) if {} is right, or switch this account to {} paths in Options",
+                other.id(), other.id(), node.app.paths().id(), other.id());
+            *CONFLICT.lock().unwrap() = Some(why.clone());
+            return Ok(json!({"sent": false, "conflict": true, "why": why, "proofs": want_set.len()}));
+        }
+    }
+    *CONFLICT.lock().unwrap() = None;
     if !force {
         if let Some((set, at)) = SENT.lock().unwrap().as_ref() {
             if *set == want_set && at.elapsed() < RESEND_AFTER {

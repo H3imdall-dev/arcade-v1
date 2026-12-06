@@ -16,12 +16,14 @@ pub struct Engine {
     store: SeedStore,
     unlock_for: Duration,
     seed: Option<Zeroizing<[u8; 64]>>,
+    /// The seed's path scheme, read with it at an approval (not from disk on every sign).
+    paths: arcade_wallet::keys::Paths,
     approval: Option<Approval>,
 }
 
 impl Engine {
     pub fn new(store: SeedStore, unlock_for: Duration) -> Engine {
-        Engine { store, unlock_for, seed: None, approval: None }
+        Engine { store, unlock_for, seed: None, paths: Default::default(), approval: None }
     }
 
     pub fn has_wallet(&self) -> bool {
@@ -55,8 +57,9 @@ impl Engine {
         if card.to.is_empty() {
             return Err("the approved card names no address".into());
         }
-        let seed = self.store.unlock_seed()?;
+        let (seed, paths) = self.store.unlock()?;
         self.seed = Some(seed);
+        self.paths = paths;
         self.approval = Some(Approval { card, until: now + self.unlock_for });
         Ok(())
     }
@@ -135,7 +138,7 @@ impl Engine {
     fn sign_matched(&self, job: &SignJob) -> Result<Vec<u8>, String> {
         let p = arcade_chain::params::by_key(&job.chain).ok_or_else(|| format!("unknown chain {}", job.chain))?;
         let seed = self.seed.as_ref().ok_or("the signer is locked")?;
-        let x = arcade_wallet::keys::tag_key(&seed[..], self.store.coin_type(p), job.index).map_err(|e| e.to_string())?;
+        let x = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, self.paths), job.index).map_err(|e| e.to_string())?;
         let mine = arcade_wallet::keys::p2pkh_script_for(&x.public());
         let mut utxos = Vec::with_capacity(job.inputs.len());
         for i in &job.inputs {

@@ -287,6 +287,12 @@ pub fn start_on(node: &Node, p: &'static ChainParams, tag: &str) -> Result<Claim
     if !node.app.has_wallet().map_err(|e| e.to_string())? {
         return Err("create a wallet first (arcade wallet create)".into());
     }
+    // A standard-path account claims once its wallet proofs are in a block, so a payment to the @handle in another coin
+    // finds its own address there (Martin's review of PR 97). They go out by themselves as soon as it has ARCADE.
+    if node.app.paths() == arcade_app::Paths::Standard && !cfg!(test) && !crate::walletproofs::confirmed(node).unwrap_or(false) {
+        let _ = crate::walletproofs::publish(node, false);
+        return Err("this account's wallet proofs aren't in a block yet: a standard-path account claims its @handle once they are, so payments to it in every coin find its addresses. They go out as soon as it has ARCADE; try again in a few minutes".into());
+    }
     // One @handle per wallet (Martin 2026-11-10: no claiming more than one), on each chain.
     if let Some(t) = node.app.tag_keys(p.chain_no).unwrap_or_default().into_iter().find_map(|k| k.tag) {
         return Err(format!("this wallet already has @{t}; one @handle per wallet"));

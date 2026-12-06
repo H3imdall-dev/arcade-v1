@@ -78,7 +78,7 @@ pub fn stopping_reply() -> Value {
 /// Every error code an answer may carry (openapi.json lists them; agents match on these, not on the text).
 pub const ERROR_CODES: &[&str] = &[
     "unknown_command", "unknown_route", "not_found", "bad_args", "forbidden", "unknown_chain", "not_installed",
-    "insufficient_funds", "not_enough_arcade", "client_ref_used", "starting", "stopping", "error",
+    "insufficient_funds", "not_enough_arcade", "client_ref_used", "starting", "stopping", "paths_unknown", "error",
 ];
 
 /// A stable code for an error's text (ARCADE #25: scripts matched the text): kept beside `error`.
@@ -86,6 +86,8 @@ pub fn error_code(e: &str) -> &'static str {
     let l = e.to_ascii_lowercase();
     if l.starts_with("client_ref ") && l.contains("already signed") {
         "client_ref_used"
+    } else if l.starts_with("paths_unknown") {
+        "paths_unknown"
     } else if l.starts_with("unknown command") || l.starts_with("unknown method") {
         "unknown_command"
     } else if l.starts_with("unknown route") {
@@ -200,7 +202,7 @@ pub fn create_wallet(node: &Node, phrase: Option<&str>, paths: Option<arcade_app
     let restored = phrase.is_some();
     let (scheme, detected) = match phrase {
         Some(ph) => {
-            let (s, ev) = crate::pathsvc::for_restore(node, ph, paths);
+            let (s, ev) = crate::pathsvc::for_restore(node, ph, paths)?;
             (s, Some(ev))
         }
         None => (paths.unwrap_or(arcade_app::Paths::Standard), None),
@@ -570,10 +572,8 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             let paths = node.app.paths();
             Ok(json!({"phrase": node.app.phrase().map_err(|e| e.to_string())?, "paths": paths.id(), "paths_note": crate::pathsvc::other_wallets_note(paths)}))
         }
-        "wallet.paths" => {
-            let paths = node.app.paths();
-            Ok(json!({"paths": paths.id(), "paths_note": crate::pathsvc::other_wallets_note(paths), "has_wallet": node.app.has_wallet().unwrap_or(false)}))
-        }
+        "wallet.paths" => crate::pathsvc::status(node, req["check"] == true),
+        "wallet.paths_set" => crate::pathsvc::set(node, crate::pathsvc::parse(s("paths").as_deref())?.ok_or("paths required: shared or standard")?),
         "wallet.other_paths" => crate::pathsvc::other_paths(node, s("chain").as_deref()),
         "wallet.other_paths_move" => crate::pathsvc::other_paths_move(node, &s("chain").ok_or("chain required")?, &s("address").ok_or("address required")?, req["send"] == true),
         "wallet.keys" => {
@@ -678,7 +678,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         }
         "wallet.link" => crate::links::link(node, &s("chain").ok_or("chain required")?, &s("wif").ok_or("wif required")?, &s("tag").ok_or("tag required")?),
         "wallet.unlink" => crate::links::unlink(node, &s("chain").ok_or("chain required")?, &s("address").ok_or("address required")?, &s("tag").ok_or("tag required")?),
-        "account.signin" => crate::accountsvc::sign_in(node, &s("tag").ok_or("tag required")?, &s("password").ok_or("password required")?, s("from").as_deref().filter(|f| !f.is_empty())),
+        "account.signin" => crate::accountsvc::sign_in(node, &s("tag").ok_or("tag required")?, &s("password").ok_or("password required")?, s("from").as_deref().filter(|f| !f.is_empty()), crate::pathsvc::parse(s("paths").as_deref())?),
         "account.add" => crate::accountsvc::add_words(node, &s("phrase").ok_or("phrase required")?, crate::pathsvc::parse(s("paths").as_deref())?),
         "account.list" => Ok(crate::accountsvc::list(node)),
         "account.switch" => crate::accountsvc::switch(node, &s("id").unwrap_or_default()),

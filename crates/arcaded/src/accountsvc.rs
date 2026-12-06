@@ -159,7 +159,7 @@ pub fn add_words(node: &Node, phrase: &str, paths: Option<arcade_app::Paths>) ->
         return Ok(json!({"account": {"id": id, "tag": a["tag"], "address": a["address"]}, "added": false, "own": false}));
     }
     let p = node.ledger_home();
-    let (scheme, detected) = crate::pathsvc::for_restore(node, &phrase, paths);
+    let (scheme, detected) = crate::pathsvc::for_restore(node, &phrase, paths)?;
     let seed = arcade_wallet::keys::seed_from_phrase(&phrase).map_err(|e| e.to_string())?;
     let x = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, scheme), 0).map_err(|e| e.to_string())?;
     let addr0 = arcade_wallet::keys::p2pkh_address(&x.public(), p.p2pkh_version);
@@ -291,9 +291,38 @@ pub(crate) fn find_vault(node: &Node, tag: &str, from: Option<&str>) -> Result<(
 
 // ---------------- sign in ----------------
 
+/// The path scheme and first home address of words opened by a password sign-in. The @tag's address must come from
+/// these words (m/44'/<coin>'/0'/0/0 on the account chain); both schemes are tried. On the account chain they give the
+/// same address (ARCADE, the test chains), so a match says the words are right but not which scheme the account uses:
+/// that comes from the chains (crate::pathsvc::for_restore: proofs, history, an @tag with none) or the caller, never a
+/// silent first match (Martin's review of PR 97: sign-in always gave Shared).
+fn signin_scheme(node: &Node, phrase: &str, tag: &str, said_address: &Value, paths: Option<arcade_app::Paths>) -> Result<(arcade_app::Paths, String), String> {
+    let p = node.ledger_home();
+    let seed = arcade_wallet::keys::seed_from_phrase(phrase).map_err(|e| e.to_string())?;
+    let addr_of = |s: arcade_app::Paths| -> Result<String, String> {
+        let x = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, s), 0).map_err(|e| e.to_string())?;
+        Ok(arcade_wallet::keys::p2pkh_address(&x.public(), p.p2pkh_version))
+    };
+    // The same key in either chain's form (an account made before ARCADE was home names its Pepecoin address).
+    let named = said_address.as_str().map(|a| node.home_address(a));
+    let mut found = None;
+    for s in [arcade_app::Paths::Shared, arcade_app::Paths::Standard] {
+        let a = addr_of(s)?;
+        if named.as_deref() == Some(node.home_address(&a).as_str()) {
+            found = Some((s, a));
+            break;
+        }
+    }
+    let Some((matched, addr0)) = found else {
+        return Err(format!("these words give {}, but @{tag} is {}", addr_of(arcade_app::Paths::Shared)?, said_address));
+    };
+    let scheme = if addr_of(matched.other())? == addr0 { crate::pathsvc::for_restore(node, phrase, paths)?.0 } else { matched };
+    Ok((scheme, addr0))
+}
+
 /// Sign in with @tag + password: bring the account here and make it the active one. `from`
 /// names the arcade that holds it (a host), or None to ask the arcades we know.
-pub fn sign_in(node: &Node, tag: &str, password: &str, from: Option<&str>) -> Result<Value, String> {
+pub fn sign_in(node: &Node, tag: &str, password: &str, from: Option<&str>, paths: Option<arcade_app::Paths>) -> Result<Value, String> {
     let tag = tag.trim().trim_start_matches('@').to_lowercase();
     if tag.is_empty() || password.is_empty() {
         return Err("give the @tag and the password".into());
@@ -306,27 +335,8 @@ pub fn sign_in(node: &Node, tag: &str, password: &str, from: Option<&str>) -> Re
     if said["pubkey"].as_str().map(|s| s.to_lowercase()) != Some(login_pub.clone()) {
         return Err("those words don't match the account's login key".into());
     }
-    // The @tag's address must come from these words (m/44'/<coin>'/0'/0/0 on the account chain): the original arcade's
-    // accounts are on the shared path scheme; the standard one is tried too (it differs only on mainnet coins).
     let p = node.ledger_home();
-    let seed = arcade_wallet::keys::seed_from_phrase(&phrase).map_err(|e| e.to_string())?;
-    let addr_of = |s: arcade_app::Paths| -> Result<String, String> {
-        let x = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, s), 0).map_err(|e| e.to_string())?;
-        Ok(arcade_wallet::keys::p2pkh_address(&x.public(), p.p2pkh_version))
-    };
-    // The same key in either chain's form (an account made before ARCADE was home names its Pepecoin address).
-    let named = said["address"].as_str().map(|a| node.home_address(a));
-    let mut found = None;
-    for s in [arcade_app::Paths::Shared, arcade_app::Paths::Standard] {
-        let a = addr_of(s)?;
-        if named.as_deref() == Some(node.home_address(&a).as_str()) {
-            found = Some((s, a));
-            break;
-        }
-    }
-    let Some((scheme, addr0)) = found else {
-        return Err(format!("these words give {}, but @{tag} is {}", addr_of(arcade_app::Paths::Shared)?, said["address"]));
-    };
+    let (scheme, addr0) = signin_scheme(node, &phrase, &tag, &said["address"], paths)?;
     let id = account_id(&login_pub);
     let mut l = list_raw(node);
     if !l.iter().any(|a| a["id"] == id.as_str()) {
@@ -454,6 +464,26 @@ fn open_mailbox(msg_secret: &[u8; 32], b64: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    /// Password sign-in: the vault's words must give the @tag's address; which scheme the account uses comes from the
+    /// chains or the caller, never the first match (both schemes give the same home address): nothing on the chains
+    /// is paths_unknown, an @tag with no proofs is Shared, a stated scheme is taken.
+    #[test]
+    fn sign_in_finds_the_scheme_or_asks() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        let home = node.ledger_home();
+        let _ = node.chain.add_indexer(home.chain_no, std::sync::Arc::new(arcade_ledger::engine::LedgerIndexer));
+        let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let seed = arcade_wallet::keys::seed_from_phrase(words).unwrap();
+        let a = arcade_wallet::keys::p2pkh_address(&arcade_wallet::keys::tag_key(&seed[..], home.bip44_coin_type, 0).unwrap().public(), home.p2pkh_version);
+        let e = signin_scheme(node, words, "abandon", &json!(a), None).unwrap_err();
+        assert_eq!(crate::api::error_code(&e), "paths_unknown", "{e}");
+        assert_eq!(signin_scheme(node, words, "abandon", &json!(a), Some(arcade_app::Paths::Standard)).unwrap(), (arcade_app::Paths::Standard, a.clone()));
+        assert!(signin_scheme(node, words, "abandon", &json!("nZVmfmUtKPmskB9Ds4P9GUJy9eYFqPKHqX"), None).unwrap_err().contains("these words give"));
+        crate::hometag::tests::put_tag(node, home.chain_no, "abandon", &a);
+        assert_eq!(signin_scheme(node, words, "abandon", &json!(a), None).unwrap().0, arcade_app::Paths::Shared);
+    }
+
     /// Restoring from 12 words answers once the wallet is saved, not after the @handle search (which on a fresh install
     /// asks other arcades and took longer than Kiko's setup waited, 2026-11-24).
     #[test]
@@ -461,7 +491,7 @@ mod tests {
         let t = crate::sitesvc::tests::setup();
         let words = "legal winner thank year wave sausage worth useful legal winner thank yellow";
         let at = std::time::Instant::now();
-        let r = crate::api::create_wallet(&t.node, Some(words), None).unwrap();
+        let r = crate::api::create_wallet(&t.node, Some(words), Some(arcade_app::Paths::Shared)).unwrap();
         assert!(at.elapsed() < std::time::Duration::from_secs(2), "took {:?}", at.elapsed());
         assert_eq!(r["restored"], true);
         assert!(r["phrase"].is_null(), "a restored wallet's words aren't sent back");
@@ -524,22 +554,22 @@ mod words_tests {
         let t = crate::sitesvc::tests::setup();
         let node = &t.node;
         // No wallet yet: the words become this arcade's own wallet.
-        let r = add_words(node, &A.to_uppercase(), None).unwrap();
+        let r = add_words(node, &A.to_uppercase(), Some(arcade_app::Paths::Shared)).unwrap();
         assert_eq!((r["own"].as_bool(), r["added"].as_bool()), (Some(true), Some(true)));
         assert_eq!(node.app.phrase().unwrap(), A);
         assert!(add_words(node, "abandon abandon abandon", None).is_err());
         // Another account's words: added beside it and used.
-        let r = add_words(node, &format!("  {B} "), None).unwrap();
+        let r = add_words(node, &format!("  {B} "), Some(arcade_app::Paths::Shared)).unwrap();
         assert_eq!((r["own"].as_bool(), r["added"].as_bool()), (Some(false), Some(true)));
         let id = r["account"]["id"].as_str().unwrap().to_string();
         assert_eq!(node.app.active_account(), id);
         assert_eq!(node.app.phrase().unwrap(), B);
         assert_eq!(list(node).as_array().unwrap().len(), 2);
         // Words already here switch to that account; nothing is added twice.
-        let r = add_words(node, A, None).unwrap();
+        let r = add_words(node, A, Some(arcade_app::Paths::Shared)).unwrap();
         assert_eq!((r["own"].as_bool(), r["added"].as_bool()), (Some(true), Some(false)));
         assert_eq!(node.app.active_account(), "");
-        let r = add_words(node, B, None).unwrap();
+        let r = add_words(node, B, Some(arcade_app::Paths::Shared)).unwrap();
         assert_eq!(r["added"].as_bool(), Some(false));
         assert_eq!(node.app.active_account(), id);
         assert_eq!(list(node).as_array().unwrap().len(), 2);
