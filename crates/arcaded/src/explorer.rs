@@ -1768,8 +1768,7 @@ fn out_json(x: &Ctx, txid: &Hash256, vout: u32, value: u64, script: &[u8]) -> Va
     // The spender's txid from its row (kept when its block's body is pruned): no block to unseal or fetch for it.
     let spent = x.node.chain.spender(x.p, &op).ok().flatten().and_then(|(b, p, vin)| x.node.chain.txid_at(x.p, b, p).ok().flatten().map(|t| json!({"txid": t.to_hex(), "vin": vin})));
     let ins: Vec<String> = if x.has("ord") {
-        let pre = KeyBuf::new().u16(x.c()).bytes(&txid.0).u32(vout).done();
-        x.node.chain.store(x.c()).read(|r| r.scan_prefix_limit(ord::LOC, &pre, 50)).unwrap_or_default().iter().map(|(k, _)| ord::iid_str(&k[k.len() - 36..])).collect()
+        x.node.chain.store(x.c()).read(|r| ord::coin_rows(r, x.c(), &op, Some(50))).unwrap_or_default().iter().map(|(_, iid)| ord::iid_str(iid)).collect()
     } else {
         vec![]
     };
