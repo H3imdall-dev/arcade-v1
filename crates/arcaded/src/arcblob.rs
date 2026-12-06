@@ -615,10 +615,23 @@ pub fn keep_block(net: &Net, block: &Block) {
 /// A block as the chain keeps it, with its blobs' bytes again, to hand on. A blob gone from here goes without its bytes
 /// when the block is older than the window (the chain allows that); in a recent block it can't: None.
 pub fn attach(block: &Block) -> Option<Block> {
+    attach_on(block, crate::arcsvc::svc_net())
+}
+
+/// Whether a block of `time` and `height` may be handed on without a blob's bytes: past the blob window, or from rules
+/// version 5. Never on a network not named.
+fn goes_without(net: Option<arcade_arc::params::Net>, time: u64, height: u64, now: u64) -> bool {
+    net.is_some_and(|n| time.saturating_add(n.blob_window) <= now || arcade_arc::params::rules_v5(&n, height))
+}
+
+/// [`attach`] on network `net`. The start's read of the stored blocks names it: the chain isn't running yet there, so
+/// `svc_net` answers None, and the read stopped at the first block with a blob this arcade doesn't keep (testnet block
+/// 7,599 on the GX10): every start threw the store's copy away from there and fetched the rest again (2026-12-06).
+pub fn attach_on(block: &Block, net: Option<arcade_arc::params::Net>) -> Option<Block> {
     let mut b = block.clone();
     if b.blobs.is_empty() && !b.blob_ids.is_empty() {
         // From rules version 5 any block may go without bytes this arcade doesn't keep (crate::fogstore).
-        let old = crate::arcsvc::svc_net().is_some_and(|n| b.header.time.saturating_add(n.blob_window) <= arcade_app::now() || arcade_arc::params::rules_v5(&n, b.header.height));
+        let old = goes_without(net, b.header.time, b.header.height, arcade_app::now());
         let mut blobs = Vec::with_capacity(b.blob_ids.len());
         for id in &b.blob_ids {
             match get(id) {
@@ -869,4 +882,22 @@ pub fn fetch_keep(node: &crate::node::Node, id: &Hash) -> bool {
         let _ = f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1));
     }
     true
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::goes_without;
+    use arcade_arc::params::TESTNET;
+
+    /// The start's read names the network (the chain isn't running yet): a block from rules version 5, or past the blob
+    /// window, is read back without bytes this arcade doesn't keep. With no network named it never was, and every start
+    /// stopped at the first such block.
+    #[test]
+    fn a_stored_block_is_read_back_without_bytes_this_arcade_does_not_keep() {
+        let now = 2_000_000_000;
+        assert!(goes_without(Some(TESTNET), now - 60, 7_599, now), "rules version 5 on the testnet from block 2,150");
+        assert!(!goes_without(Some(TESTNET), now - 60, 2_149, now), "before it, a young block needs its bytes");
+        assert!(goes_without(Some(TESTNET), now - TESTNET.blob_window, 2_149, now), "past the blob window");
+        assert!(!goes_without(None, now - TESTNET.blob_window, 7_599, now), "no network named");
+    }
 }

@@ -1663,7 +1663,7 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
             let Some(b) = node.chain.hash_at(p.chain_no, h).ok().flatten().and_then(|id| node.chain.block_raw(p.chain_no, &id).ok().flatten())
                 .and_then(|raw| arcade_chain::Block::parse_with(&raw, &p.format).ok()).and_then(|sb| unstored(&sb))
                 // The store keeps a block's blob ids; their bytes come back from the blob store to be checked again.
-                .and_then(|b| crate::arcblob::attach(&b)) else { break };
+                .and_then(|b| crate::arcblob::attach_on(&b, Some(net))) else { break };
             batch.push(b);
             if batch.len() == 1_000 {
                 held += batch.len();
