@@ -186,7 +186,7 @@
       list.length ? h("div", {}, ...list.map((a) => h("div", { class: "b-place" }, h("span", { class: "link mono", onclick: () => go(a) }, a)))) : h("div", { class: "faint" }, empty));
     info.replaceChildren(placeList("Bookmarks", marks, "None yet: ☆ keeps a page here."), placeList("Visited", seen.map((s) => s.a), "Nothing yet."));
     if (!dir || Date.now() - dirAt > 60000) {
-      try { dir = await api("explorer.browse_sites", { per: 200 }); dirAt = Date.now(); }
+      try { dir = await api("explorer.browse_sites", { limit: 200 }); dirAt = Date.now(); }
       catch (e) { if (stale()) return; dir = null; view.replaceChildren(note(`The directory of sites isn't readable right now: ${e.message || e}`)); return; }
     }
     if (stale()) return;
