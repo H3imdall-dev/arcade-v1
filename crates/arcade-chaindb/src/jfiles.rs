@@ -43,8 +43,10 @@ const HEAD: u64 = MAGIC.len() as u64;
 /// A record's fixed part: height, raw length, compressed length, 8 bytes of sha256.
 const REC: u64 = 20;
 const LEVEL: i32 = 3;
-/// No record is this long (one block's rows; the largest seen are megabytes).
-const MAX_RAW: u32 = 1 << 30;
+/// The longest record the format holds (its lengths are u32). One block's rows can pass 1 GiB: Dogecoin's
+/// block 5,823,131 moved several coins each carrying millions of inscriptions, and its ord record is 1.32 GB
+/// (before ord packs, docs/ORDPACKS.md, which a chain's ord index uses only from its scheduled height).
+const MAX_RAW: u32 = u32::MAX;
 /// Files whose record offsets are kept in memory (80 KB each).
 const CACHED: usize = 64;
 /// The raw bytes one move takes from the table at most, whatever the rows asked for.
@@ -145,7 +147,7 @@ fn scan(path: &Path, f: &mut File, first: u32, from: u64, len: u64) -> Result<(V
         let b = rec_at(path, f, at)?;
         let le = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
         let r = Rec { height: le(0), off: at, raw: le(4), comp: le(8) };
-        if r.comp == 0 || r.raw > MAX_RAW || r.height < first || r.height - first >= RANGE {
+        if r.comp == 0 || r.raw < 4 || r.height < first || r.height - first >= RANGE {
             if b.iter().all(|x| *x == 0) {
                 break;
             }
@@ -223,7 +225,7 @@ pub fn get(dir: &Path, family: u8, height: u32) -> Result<Option<Vec<u8>>> {
     let mut f = File::open(&path).map_err(|e| io(&path, e))?;
     let b = rec_at(&path, &mut f, off)?;
     let le = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-    if le(0) != height || le(4) > MAX_RAW {
+    if le(0) != height || le(8) == 0 {
         return Err(io(&path, format!("the record at byte {off} is not block {height}'s")));
     }
     let mut z = vec![0u8; le(8) as usize];
@@ -294,6 +296,9 @@ impl Writer {
         }
         let (path, w) = self.open.get_mut(&(family, first)).unwrap();
         let z = zstd::bulk::compress(raw, LEVEL).map_err(|e| io(path, format!("zstd: {e}")))?;
+        if z.len() as u64 > u32::MAX as u64 {
+            return Err(StoreError::Other(format!("block {height}'s journal record packs to {} bytes: too long for a journal file", z.len())));
+        }
         let mut head = [0u8; REC as usize];
         head[0..4].copy_from_slice(&height.to_le_bytes());
         head[4..8].copy_from_slice(&(raw.len() as u32).to_le_bytes());
