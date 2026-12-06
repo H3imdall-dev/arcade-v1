@@ -66,6 +66,9 @@ pub fn ord_start(p: &ChainParams) -> Option<u32> {
         // index (2026-11-13, the JB20B's ord index from block 0); starting there keeps the numbers and spares a rebuild
         // ~20.7 million blocks.
         "dgb" => 20_670_958,
+        // DigiByte testnet (testnet26): from a recent height, before any inscription the arcades know of there; the names
+        // index and names' sites ride on it (2026-12-06: on-chain test sites for the Browse tab).
+        "dgbtest" => 750_000,
         "flop" => 18_295,
         "wjk" => 1,
         // Shibacoin: its first inscription (Doginals style) is in block 11,839 (tx 92901dab…), every block before it
