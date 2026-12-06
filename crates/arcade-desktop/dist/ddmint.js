@@ -67,7 +67,8 @@ async function drawDigiDollar(ch) {
   // Now: price, health, whether minting is open.
   const p = st.price, hl = st.health || {};
   const healthText = hl.state === "read" ? `${num(hl.health)}%${hl.health >= 30000 ? " (the most it counts)" : ""} backed · ${num(hl.vaults)} open vault${hl.vaults === 1 ? "" : "s"}`
-    : hl.state === "reading" ? `adding up every vault since DigiDollar began${hl.progress ? ` (${hl.progress} blocks)` : ""}…`
+    : hl.state === "reading" ? (hl.as_of ? `${num(hl.health)}% at block ${num(hl.as_of)}; catching up with the newest blocks…`
+      : `adding up every vault since DigiDollar began${/ of /.test(hl.progress || "") ? ` (${hl.progress} blocks)` : ""}…`)
     : (hl.why || "not read here");
   const now = h("div", { class: "wl-rows" },
     h("div", { class: "wl-row" }, h("span", { class: "ic" }, "$"), h("div", { class: "mid" }, h("div", {}, "Price"),

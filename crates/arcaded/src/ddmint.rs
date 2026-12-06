@@ -240,7 +240,8 @@ fn health_of(node: &Node, p: &'static ChainParams, price: u64, tip: u32) -> (Opt
     let s = load_scan(node, p);
     let (c, d): (u128, u128) = s.vaults.values().fold((0, 0), |(c, d), v| (c + v.1 as u128, d + v.0 as u128));
     let h = dm::health(c, d, price);
-    let current = s.height + 1 >= tip;
+    // Within a few blocks of the tip counts as read: health moves slowly, and the scan catches up in the background.
+    let current = s.height + 10 >= tip;
     let doing = scanning().get(p.key).cloned();
     let info = json!({"state": if current { "read" } else { "reading" }, "progress": doing, "as_of": s.height, "vaults": s.vaults.len(),
                       "collateral": c.to_string(), "minted_cents": d.to_string(), "health": h});
