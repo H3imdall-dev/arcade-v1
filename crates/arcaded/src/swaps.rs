@@ -573,6 +573,16 @@ pub(crate) fn fee_rule_ok(p: &ChainParams) -> Result<(), String> {
     Err(format!("swaps are not offered on {} yet: each lock would pay a fixed 0.01 {} to the network for its claim or refund, far above that chain's own fee. Nothing was locked", p.name, crate::explorer::unit(p)))
 }
 
+/// Whether a lock of `leg` could be paid out again. A coin lock holds the amount and htlc::SPEND_FEE, and its claim
+/// or refund pays the amount out only when that is htlc::DUST (0.01 coin) or more (htlc::pay_out): under it neither
+/// can be built, and the coins would stay in the lock. Asked where a swap starts, as [`fee_rule_ok`].
+pub(crate) fn coin_leg_ok(leg: &Value) -> Result<(), String> {
+    if leg["kind"] == "coin" && units(leg) < htlc::DUST {
+        return Err("a coin leg is at least 0.01 coin: a lock of less could be neither claimed nor refunded. Nothing was locked".into());
+    }
+    Ok(())
+}
+
 /// About what locking `leg` costs this side in the leg's own coin, beyond the leg itself (for the approval card):
 /// the lock transaction's fee, with one coin of the wallet's spent, and what the lock holds for its claim or refund.
 pub(crate) fn lock_cost(node: &Node, leg: &Value) -> u64 {
@@ -1072,6 +1082,8 @@ pub fn place(node: &Node, give: &Value, get_leg: &Value, opts: &Value) -> Result
     let wp = leg_ok(node, get_leg)?;
     fee_rule_ok(gp)?;
     fee_rule_ok(wp)?;
+    coin_leg_ok(give)?;
+    coin_leg_ok(get_leg)?;
     pair_ok(node, give, get_leg)?;
     let id = arcade_mesh::random::hex(8);
     // The account placing it: its keys and coins run the order whichever account is active later.
@@ -1351,6 +1363,8 @@ pub fn answer(node: &Node, peer: &str, q: &Value) -> Result<Value, String> {
             // An order placed before swaps asked for the chain's fee rule: refused before anybody locks.
             fee_rule_ok(leg_ok(node, &o["give"])?)?;
             fee_rule_ok(leg_ok(node, &o["get"])?)?;
+            coin_leg_ok(&o["give"])?;
+            coin_leg_ok(&o["get"])?;
             hold(node, &mut o, peer, q["taker"].as_str().unwrap_or(""))?;
             put(node, "sorder", &o);
             pair_ok(node, &o["give"], &o["get"])?;
@@ -1490,6 +1504,8 @@ fn take_quoted(node: &Node, maker: &str, shown: Option<&Value>, quote: &Value) -
     // An older maker's order on a chain where a lock's fixed 0.01 fee is not the chain's own: nothing is locked.
     fee_rule_ok(leg_ok(node, &o["give"])?)?;
     fee_rule_ok(leg_ok(node, &o["get"])?)?;
+    coin_leg_ok(&o["give"])?;
+    coin_leg_ok(&o["get"])?;
     confirmable(node, &o["give"])?;
     confirmable(node, &o["get"])?;
     // A maker's ARCADE lock that takes a 32-byte secret only is claimed from rules version 7 (OP_SIZE): before it, as
@@ -2205,6 +2221,24 @@ mod fee_tests {
         assert!(placed.unwrap_err().contains("swaps are not offered on Litecoin"));
         assert!(taken.unwrap_err().contains("swaps are not offered on Litecoin"));
         assert!(list(&t.node, "sorder").is_empty() && list(&t.node, "swap").is_empty());
+    }
+
+    /// A coin leg under 0.01 coin starts no swap: its lock (the amount and SPEND_FEE) could not pay for its own claim
+    /// or refund, so the coins would stay in it.
+    #[test]
+    fn a_coin_leg_under_the_least_a_lock_pays_out_starts_no_swap() {
+        let t = crate::sitesvc::tests::setup();
+        let op = OutPoint { txid: Hash256([9; 32]), vout: 0 };
+        assert!(htlc::pay_out(&[(op, 999_999 + htlc::SPEND_FEE)], &[0x51], htlc::SPEND_FEE).is_err());
+        assert!(htlc::pay_out(&[(op, 1_000_000 + htlc::SPEND_FEE)], &[0x51], htlc::SPEND_FEE).is_ok());
+        let leg = |amount: &str| json!({"chain": t.p.key, "kind": "coin", "asset": null, "amount": amount});
+        for (give, get_leg) in [(leg("999999"), leg("100000000")), (leg("100000000"), leg("999999"))] {
+            assert!(place(&t.node, &give, &get_leg, &Value::Null).unwrap_err().contains("at least 0.01 coin"));
+            let quote = json!({"order": {"id": "aa", "give": give, "get": get_leg}, "maker_keys": {}, "maker_secs": 3600});
+            assert!(take_quoted(&t.node, "maker", None, &quote).unwrap_err().contains("at least 0.01 coin"));
+        }
+        assert!(list(&t.node, "sorder").is_empty() && list(&t.node, "swap").is_empty());
+        assert!(place(&t.node, &leg("1000000"), &leg("100000000"), &Value::Null).is_ok());
     }
 
     /// The approval card's fee for a swap: the lock transaction's fee and what the lock holds for its claim.
