@@ -624,7 +624,7 @@ pub fn find_own_tag(node: &Node, now: bool) -> Option<String> {
     let seed = arcade_wallet::keys::seed_from_phrase(&phrase).ok()?;
     for i in 0..RESTORE_SLOTS {
         // Derived without being written down: only the slot found is kept.
-        let Ok(x) = arcade_wallet::keys::tag_key(&seed[..], p.bip44_coin_type, i) else { return None };
+        let Ok(x) = arcade_wallet::keys::tag_key(&seed[..], node.app.coin_type(p), i) else { return None };
         let address = arcade_wallet::keys::p2pkh_address(&x.public(), p.p2pkh_version);
         // On ARCADE or the ledger home: the same key (crate::hometag).
         let mut tag = crate::hometag::of_address(node, &address);

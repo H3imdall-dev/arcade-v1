@@ -1,6 +1,6 @@
 //! @tags across the ARCADE chain and the ledger home (docs/HOMECHAIN.md phase 2): ARCADE first, then the ledger home.
 //! One key, one person: the same key hash is the same wallet on both chains (ARCADE's BIP44 coin type is the home
-//! chain's), so a tag held on either belongs to that key. Until phase 3 the ledger is still written on the home chain;
+//! chain's under both path schemes), so a tag held on either belongs to that key. Until phase 3 the ledger is still written on the home chain;
 //! these reads let a tag that lives only on ARCADE count everywhere a tag is asked for.
 
 use crate::node::Node;
@@ -288,38 +288,97 @@ pub fn owner_or_err(node: &Node, input: &str) -> Result<(&'static ChainParams, S
     }
 }
 
-/// Where a payment on `coin` to the holder of a tag on chain `on` (owner `holder`) goes, never a guess:
+/// Where a payment on `coin` to the holder of a tag on chain `on` (owner `holder`) goes, never to an address nobody's
+/// wallet watches (docs/WALLET.md "Address paths"):
 /// - `coin` is the tag's own chain: the holder's address;
-/// - `coin` derives keys as the tag's chain does (the same BIP44 coin type: ARCADE testnet beside Pepecoin testnet),
-///   so the same wallet holds the same key there: that key's address on `coin`;
-/// - otherwise the address the holder has proven on `coin` (A:// op 7 wallet proofs on ARCADE, found through the
-///   person: the tag's ARCADE key, or the ARCADE owner that proved the tag's address).
+/// - (a) the holder has published wallet proofs (A:// op 7 on ARCADE, found through the person: the tag's ARCADE key, or
+///   the ARCADE owner that proved the tag's address) naming an address on `coin`: that proven address;
+/// - (b) proofs for other coins but none for `coin`: refused ("paste their address"), unless `coin` and `on` derive
+///   the same key under either path scheme (then that key's address, which the holder's wallet watches whatever its
+///   scheme);
+/// - (c) no proofs at all: today's same-key rule where `coin` derives keys as the tag's chain does under the shared
+///   scheme (legacy holders: ARCADE testnet beside Pepecoin testnet); otherwise refused.
 ///
 /// Err with the words why when there's none.
 pub fn pay_address(node: &Node, coin: &'static ChainParams, on: &'static ChainParams, tag: &str, holder: &str) -> Result<String, String> {
     if coin.chain_no == on.chain_no {
         return Ok(holder.to_string());
     }
-    if coin.bip44_coin_type == on.bip44_coin_type {
-        return address_on(coin, holder).ok_or_else(|| format!("@{}'s address doesn't read", qualified(on, tag)));
-    }
     let who = format!("@{}", qualified(on, tag));
-    let arc = crate::arcsvc::defined().filter(|p| crate::arcsvc::usable(p)).ok_or_else(|| format!("{who}'s {} address isn't known here: paste their address", coin.name))?;
-    if !crate::arcsvc::own(arc) {
-        return Err(format!("{who}'s proven {} address is on {}, which this arcade borrows and doesn't keep: paste their address", coin.name, arc.name));
+    let proofs = match crate::arcsvc::defined().filter(|p| crate::arcsvc::usable(p)) {
+        None => Proofs::Unreadable(format!("{who}'s {} address isn't known here: paste their address", coin.name)),
+        Some(arc) => {
+            // The person on ARCADE: the tag's key there (where the two chains share keys under both schemes), or
+            // whoever proved the tag's address.
+            let by_key = same_keys(on, arc).then(|| address_on(arc, holder)).flatten();
+            let candidates = by_key.into_iter().chain(crate::walletproofs::owner_of_proven(node, arc.chain_no, on.key, holder));
+            let mut found = Proofs::None;
+            for owner in candidates {
+                match crate::walletproofs::proofs_of(node, arc, &owner) {
+                    Some(set) if !set.is_empty() => {
+                        found = Proofs::Set { arc_chain: arc.chain_no, owner, set };
+                        break;
+                    }
+                    Some(_) => {}
+                    None => {
+                        found = Proofs::Unreadable(format!(
+                            "{who}'s proven {} address is on {}, which this arcade borrows and no keeper answered for: paste their address",
+                            coin.name, arc.name
+                        ));
+                        break;
+                    }
+                }
+            }
+            found
+        }
+    };
+    pay_rule(coin, on, &who, holder, proofs)
+}
+
+/// Whether two chains derive the same key for a slot under either path scheme (both coin types equal).
+pub fn same_keys(a: &ChainParams, b: &ChainParams) -> bool {
+    a.bip44_coin_type == b.bip44_coin_type && a.slip44_coin_type == b.slip44_coin_type
+}
+
+/// What is known of a tag holder's wallet proofs.
+pub(crate) enum Proofs {
+    /// They can't be read here (no ARCADE, or borrowed with no keeper answering): the words why.
+    Unreadable(String),
+    /// None published.
+    None,
+    /// The set the ARCADE owner `owner` published: (coin, address, height).
+    Set { arc_chain: u16, owner: String, set: Vec<(String, String, u64)> },
+}
+
+/// [`pay_address`]'s rule, given what is known of the holder's proofs.
+pub(crate) fn pay_rule(coin: &'static ChainParams, on: &'static ChainParams, who: &str, holder: &str, proofs: Proofs) -> Result<String, String> {
+    let same_key = || address_on(coin, holder).ok_or_else(|| format!("{who}'s address doesn't read"));
+    match proofs {
+        Proofs::Set { arc_chain, owner, set } => {
+            if coin.chain_no == arc_chain {
+                return Ok(owner);
+            }
+            if let Some((_, a, _)) = set.iter().filter(|(c, ..)| c == coin.key).max_by_key(|(.., h)| *h) {
+                return Ok(a.clone());
+            }
+            if same_keys(coin, on) {
+                return same_key();
+            }
+            Err(format!("{who} has proven addresses on other coins but none on {} (wallet proofs): paste their address, or ask them to publish one", coin.name))
+        }
+        Proofs::None => {
+            if coin.bip44_coin_type == on.bip44_coin_type {
+                return same_key();
+            }
+            Err(format!("{who} hasn't proven a {} address (wallet proofs): paste their address, or ask them to publish one", coin.name))
+        }
+        Proofs::Unreadable(why) => {
+            if same_keys(coin, on) {
+                return same_key();
+            }
+            Err(why)
+        }
     }
-    // The person on ARCADE: the tag's key there, or whoever proved the tag's address.
-    let owner = if on.bip44_coin_type == arc.bip44_coin_type {
-        address_on(arc, holder)
-    } else {
-        crate::walletproofs::owner_of_proven(node, arc.chain_no, on.key, holder)
-    }
-    .ok_or_else(|| format!("{who} hasn't proven any other coin's address (wallet proofs): paste their {} address", coin.name))?;
-    if coin.chain_no == arc.chain_no {
-        return Ok(owner);
-    }
-    crate::walletproofs::proven_on(node, arc.chain_no, &owner, coin.key)
-        .ok_or_else(|| format!("{who} hasn't proven a {} address (wallet proofs): paste their address, or ask them to publish one", coin.name))
 }
 
 /// Every tag the key of `address` holds, each with its chain (a profile lists them all).
@@ -351,12 +410,12 @@ pub fn holds(node: &Node, tag: &str, address: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use arcade_store::KeyBuf;
     use serde_json::json;
 
-    fn put_tag(node: &Node, c: u16, tag: &str, address: &str) {
+    pub(crate) fn put_tag(node: &Node, c: u16, tag: &str, address: &str) {
         let v = json!({"a": address, "t": "00", "h": 2, "p": 0});
         node.chain.store(c).write(|w| {
             w.put(arcade_ledger::index::TAG, &KeyBuf::new().u16(c).bytes(tag.as_bytes()).done(), v.to_string().as_bytes())?;
@@ -461,6 +520,33 @@ mod tests {
         assert_eq!(crate::walletproofs::proven_on(node, p.chain_no, "aOwner", "dgb"), None);
         assert_eq!(crate::walletproofs::owner_of_proven(node, p.chain_no, "ltc", "LOne").as_deref(), Some("aOwner"));
         assert_eq!(crate::walletproofs::owner_of_proven(node, p.chain_no, "ltc", "LTwo"), None);
+    }
+
+    /// The payment rule across chains: (a) a proven address on the coin wins; (b) proofs for other coins only: refused,
+    /// unless the two chains share keys under both schemes; (c) no proofs: the shared scheme's same-key rule; and
+    /// proofs that can't be read refuse wherever the schemes could disagree.
+    #[test]
+    fn payment_rule_proofs_first_then_same_key() {
+        use arcade_chain::params::*;
+        let (peptest, ltc, doge, pep) = (&PEPECOIN_TEST, &LITECOIN_MAIN, &DOGECOIN_MAIN, &PEPECOIN_MAIN);
+        let holder = base58check(doge.p2pkh_version, &[5; 20]);
+        let set = |v: &[(&str, &str, u64)]| Proofs::Set { arc_chain: 999, owner: "aOwner".into(), set: v.iter().map(|(c, a, h)| (c.to_string(), a.to_string(), *h)).collect() };
+        // (a) proven: the newest proven address on that coin.
+        assert_eq!(pay_rule(ltc, doge, "@bob", &holder, set(&[("ltc", "LOld", 1), ("ltc", "LNew", 9), ("dgb", "DGB", 3)])).unwrap(), "LNew");
+        // (b) proofs, none on Litecoin: refused (Litecoin's standard key isn't Dogecoin's) ...
+        assert!(pay_rule(ltc, doge, "@bob", &holder, set(&[("dgb", "DGB", 3)])).unwrap_err().contains("paste their address"));
+        // ... while Dogecoin and Bitcoin-like pairs sharing keys under both schemes still pay the same key.
+        assert_eq!(pay_rule(doge, &KOTIA_MAIN, "@bob", &holder, set(&[("dgb", "DGB", 3)])).unwrap(), holder);
+        // (c) no proofs at all: the shared scheme's same-key rule, as before.
+        assert_eq!(pay_rule(ltc, doge, "@bob", &holder, Proofs::None).unwrap(), address_on(ltc, &holder).unwrap());
+        assert_eq!(pay_rule(pep, doge, "@bob", &holder, Proofs::None).unwrap(), address_on(pep, &holder).unwrap());
+        assert!(pay_rule(&BITCOIN_MAIN, doge, "@bob", &holder, Proofs::None).is_err(), "Bitcoin never shared Dogecoin's keys");
+        // Proofs that can't be read: only where both schemes agree.
+        assert!(pay_rule(ltc, doge, "@bob", &holder, Proofs::Unreadable("no".into())).is_err());
+        assert_eq!(pay_rule(peptest, &LITECOIN_TEST, "@bob", &holder, Proofs::Unreadable("no".into())).unwrap(), address_on(peptest, &holder).unwrap());
+        // ARCADE itself: the proofs' owner.
+        let on_arc = Proofs::Set { arc_chain: peptest.chain_no, owner: "aOwner".into(), set: vec![("ltc".into(), "L".into(), 1)] };
+        assert_eq!(pay_rule(peptest, doge, "@bob", &holder, on_arc).unwrap(), "aOwner");
     }
 
     #[test]

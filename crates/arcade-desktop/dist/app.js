@@ -163,7 +163,20 @@ const goTab = (t) => { const b = document.querySelector(`nav button[data-tab="${
 // Getting started, all on Home (Martin): make the wallet here (its 12 words shown here, with
 // "I wrote them down"), wait for 1 test coin (asked for by itself), claim the @handle here.
 // The card goes away once the handle is confirmed.
-const START = { phrase: null, saved: false, tag: "", checked: null, busy: false, msg: "" };
+const START = { phrase: null, pathsNote: "", saved: false, tag: "", checked: null, busy: false, msg: "" };
+
+// Address paths (docs/WALLET.md): which coin types a wallet's words use. The words for a restore's answer.
+function pathsText(r) {
+  if (!r || !r.paths) return "";
+  const which = r.paths === "shared" ? "ARCADE's shared paths (coin type 3 for every coin but Bitcoin)" : "standard paths (each coin's own coin type, as other wallets use)";
+  const why = r.detected && r.detected.why && r.detected.why !== "chosen" ? ` Found: ${r.detected.why}.` : "";
+  return ` Addresses: ${which}.${why}`;
+}
+// "Words from": let the arcade find out, or say ARCADE (shared paths) or another wallet (standard paths).
+function pathsPick() {
+  return h("select", { class: "paths-pick", title: "Which addresses these words use: found from the chains, or say where they come from" },
+    h("option", { value: "" }, "Words from: find out"), h("option", { value: "shared" }, "Words from ARCADE"), h("option", { value: "standard" }, "Words from another wallet"));
+}
 async function drawStart() {
   const st = await api("start.status").catch(() => null);
   const box = $("h-start");
@@ -208,6 +221,7 @@ async function drawStart() {
     const done = h("button", { class: "primary", disabled: !START.saved, onclick: () => { START.phrase = null; START.saved = false; drawStart.sig = null; refresh(); } }, "Done");
     s1 = [h("div", { class: "hint" }, "Write these 12 words down, in order, and keep them somewhere safe. They are shown once, and they're the only way to get your wallet and @handle back."),
       h("div", { class: "phrase start-phrase" }, START.phrase),
+      START.pathsNote ? h("div", { class: "hint" }, START.pathsNote) : null,
       h("label", { class: "start-check" }, h("input", { type: "checkbox", checked: START.saved, onchange: (e) => { START.saved = e.target.checked; done.disabled = !START.saved; } }), " I wrote them down"),
       h("div", { class: "row" }, done)];
   } else if (st.wallet) {
@@ -215,7 +229,7 @@ async function drawStart() {
   } else {
     const make = h("button", { class: "primary", onclick: async () => {
       make.disabled = true;
-      try { const r = await api("wallet.create"); START.phrase = r.phrase; START.saved = false; drawStart.sig = null; refresh(); }
+      try { const r = await api("wallet.create"); START.phrase = r.phrase; START.pathsNote = r.paths_note || ""; START.saved = false; drawStart.sig = null; refresh(); }
       catch (e) { make.disabled = false; alert(e.message); }
     } }, "Create a new wallet");
     s1 = [h("div", { class: "hint" }, "New here: create a wallet; you'll get 12 words to write down. Had one before: type its 12 words below instead to restore it, your @handle and coins included."),
@@ -268,20 +282,21 @@ let restoring = false;
 function restoreBox() {
   const ta = h("textarea", { rows: "2", placeholder: "or: your 12 words, separated by spaces", autocomplete: "off", spellcheck: "false", autocapitalize: "off", autocorrect: "off", class: "start-words" });
   const m = h("p", { class: "msg" });
+  const pick = pathsPick();
   const b = h("button", { onclick: async () => {
     if (restoring) return;
     restoring = true; b.disabled = true; msg(m, "Restoring…");
     try {
-      await api("wallet.create", { phrase: ta.value.trim().toLowerCase().split(/\s+/).join(" ") });
+      const r = await api("wallet.create", { phrase: ta.value.trim().toLowerCase().split(/\s+/).join(" "), paths: pick.value });
       ta.value = "";
-      msg(m, "Restored. Your addresses, @handle and coins show up as the chain is read.", "ok");
+      msg(m, "Restored. Your addresses, @handle and coins show up as the chain is read." + pathsText(r), "ok");
       drawStart.sig = null;
       refresh();
     } catch (e) { msg(m, e.message, "bad"); }
     finally { restoring = false; b.disabled = false; }
   } }, "Restore my wallet");
   const web = IN_BROWSER ? h("p", { class: "hint" }, "In a browser, your words go through your tunnel to this arcade only. Do it on a computer you trust: browser extensions can read what a page shows.") : null;
-  return h("div", { class: "start-restore" }, ta, web, h("div", { class: "row" }, b), m);
+  return h("div", { class: "start-restore" }, ta, web, h("div", { class: "row" }, b, pick), m);
 }
 
 // Home: every arcade linked or heard lately, who runs it, and what it offers per chain.
@@ -920,13 +935,14 @@ $("w-create").addEventListener("click", async () => {
   try {
     const r = await api("wallet.create");
     $("w-phrase-words").textContent = r.phrase;
+    $("w-phrase-paths").textContent = r.paths_note || "";
     $("w-none").hidden = true; $("w-phrase").hidden = false;
   } catch (e) { msg($("w-msg"), e.message, "bad"); }
 });
 $("w-saved").addEventListener("change", (e) => { $("w-done").disabled = !e.target.checked; });
 $("w-done").addEventListener("click", () => { $("w-phrase-words").textContent = ""; $("w-phrase").hidden = true; refresh(); });
 $("w-restore").addEventListener("click", async () => {
-  try { const r = await api("wallet.create", { phrase: $("w-words").value }); $("w-words").value = ""; msg($("w-msg"), r && r.tag ? `Wallet restored: you're @${r.tag} again.` : "Wallet restored. If it had a name, it shows here once this arcade or another can read it from the chain.", "ok"); refresh(); }
+  try { const r = await api("wallet.create", { phrase: $("w-words").value, paths: $("w-paths").value }); $("w-words").value = ""; msg($("w-msg"), (r && r.tag ? `Wallet restored: you're @${r.tag} again.` : "Wallet restored. If it had a name, it shows here once this arcade or another can read it from the chain.") + pathsText(r), "ok"); refresh(); }
   catch (e) { msg($("w-msg"), e.message, "bad"); }
 });
 $("o-add").addEventListener("click", async () => {
@@ -934,12 +950,12 @@ $("o-add").addEventListener("click", async () => {
   if (b.disabled) return;
   b.disabled = true; msg(m, "Bringing in the account…");
   try {
-    const r = await api("account.add", { phrase: $("o-words").value.trim().toLowerCase().split(/\s+/).join(" ") });
+    const r = await api("account.add", { phrase: $("o-words").value.trim().toLowerCase().split(/\s+/).join(" "), paths: $("o-paths").value });
     $("o-words").value = "";
     const who = r.account.tag ? `@${r.account.tag}` : r.own ? "this arcade's wallet" : r.account.address;
-    msg(m, !r.added ? `That account is already here: now using ${who}.`
+    msg(m, (!r.added ? `That account is already here: now using ${who}.`
       : r.own ? `Restored as this arcade's wallet${r.account.tag ? `: you're @${r.account.tag} again` : ""}. Addresses and coins show up on every chain as it is read.`
-      : `Added ${who} and using it now. Its addresses and coins show up on every chain as it is read${r.account.tag ? "" : "; its @handle too, once found on the chain"}.`, "ok");
+      : `Added ${who} and using it now. Its addresses and coins show up on every chain as it is read${r.account.tag ? "" : "; its @handle too, once found on the chain"}.`) + (r.added ? pathsText(r) : ""), "ok");
     drawStart.sig = null;
     await drawAccounts($("o-accs"), m);
     refresh();
@@ -971,6 +987,34 @@ $("w-pubaddr").addEventListener("click", async () => {
   finally { b.disabled = false; }
 });
 $("w-pubaddr-cancel").addEventListener("click", () => { $("w-pubaddr-confirm").hidden = true; });
+// Coins at other paths (wallet.other_paths): the same words' addresses at the other path scheme's coin type (and a
+// standard account's home key on each coin), with coins; Move sends one address's coins to this wallet's own address.
+async function drawOtherPaths() {
+  const m = $("w-op-msg"), b = $("w-op-look");
+  b.disabled = true; msg(m, "Looking on every chain read here…");
+  try {
+    const r = await api("wallet.other_paths");
+    $("w-op-scheme").textContent = `This account uses ${r.paths === "shared" ? "ARCADE's shared paths" : "standard paths"}. ${r.note || ""}`;
+    $("w-op-rows").replaceChildren(...r.found.map((f) => {
+      const mv = h("button", { class: "small", onclick: async () => {
+        mv.disabled = true;
+        try {
+          const p = await api("wallet.other_paths_move", { chain: f.chain, address: f.address, send: false });
+          if (!confirm(`Move ${coins(p.amount, f.chain)} (fee ${coins(p.fee, f.chain)}) from ${f.address} to ${p.to}?`)) { mv.disabled = false; return; }
+          const s = await api("wallet.other_paths_move", { chain: f.chain, address: f.address, send: true });
+          msg(m, `Moved: ${s.txid}. It shows in your balance once the chain has it.`, "ok");
+        } catch (e) { msg(m, e.message, "bad"); mv.disabled = false; }
+      } }, "Move");
+      return h("tr", {}, h("td", {}, f.chain), h("td", { class: "s" }, f.address), h("td", { class: "s", title: f.why === "home_key" ? "your home key's address on this coin: where a payment by the old same-key rule lands" : "the other path scheme" }, f.path),
+        h("td", { class: "num" }, coins(f.balance, f.chain)), h("td", {}, mv));
+    }));
+    $("w-op-table").hidden = !r.found.length;
+    const unread = r.unread && r.unread.length ? ` Not read here (install or borrow them to look): ${r.unread.join(", ")}.` : "";
+    msg(m, (r.found.length ? `Found coins at ${r.found.length} address${r.found.length === 1 ? "" : "es"}.` : `No coins at other paths (${r.looked} addresses looked at).`) + unread, r.found.length ? "ok" : "");
+  } catch (e) { msg(m, e.message, "bad"); }
+  finally { b.disabled = false; }
+}
+$("w-op-look").addEventListener("click", drawOtherPaths);
 $("w-pubaddr-send").addEventListener("click", async () => {
   const b = $("w-pubaddr-send"); b.disabled = true;
   try {

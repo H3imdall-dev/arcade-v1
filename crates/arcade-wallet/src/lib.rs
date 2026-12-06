@@ -19,5 +19,7 @@ pub mod tx;
 pub mod verify;
 
 pub use arcade_chain::params::{ChainParams, PEPECOIN_TEST};
+/// Every chain's parameters (callers that derive keys for a chain by its key).
+pub use arcade_chain::params as chains;
 pub use secp256k1;
 pub use secp256k1::SecretKey;

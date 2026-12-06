@@ -168,12 +168,12 @@ pub fn addr_kind(node: &Node, p: &ChainParams, kind: Option<&str>) -> R {
         let kd = AddrKind::from_id(id).filter(|k| kinds_for(p).contains(k)).ok_or_else(|| format!("{} has no {id} addresses here", p.name))?;
         node.app.store.write(|w| w.put(arcade_app::META, &pref_key(node, p), kd.id().as_bytes())).map_err(|e| e.to_string())?;
     }
-    Ok(json!({"chain": p.key, "kind": pref_kind(node, p).id(), "kinds": kinds_json(p, 0)}))
+    Ok(json!({"chain": p.key, "kind": pref_kind(node, p).id(), "kinds": kinds_json(p, node.app.coin_type(p), 0)}))
 }
 
-/// The kinds a chain offers, for the menu: id, label, the path of tag slot `index`.
-pub fn kinds_json(p: &ChainParams, index: u32) -> Value {
-    json!(kinds_for(p).iter().map(|k| json!({"id": k.id(), "label": k.label(), "path": k.path(p.bip44_coin_type, index)})).collect::<Vec<_>>())
+/// The kinds a chain offers, for the menu: id, label, the path of tag slot `index` (`coin_type`: the account's on `p`).
+pub fn kinds_json(p: &ChainParams, coin_type: u32, index: u32) -> Value {
+    json!(kinds_for(p).iter().map(|k| json!({"id": k.id(), "label": k.label(), "path": k.path(coin_type, index)})).collect::<Vec<_>>())
 }
 
 /// What one send from this wallet's own keys spends: the kind it is from (change

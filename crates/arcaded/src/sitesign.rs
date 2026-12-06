@@ -159,19 +159,20 @@ struct Keys {
     home_chain: &'static ChainParams,
 }
 
-fn keys_of(phrase: &str, home: &'static ChainParams) -> Result<Keys, String> {
+fn keys_of(phrase: &str, home: &'static ChainParams, paths: arcade_app::Paths) -> Result<Keys, String> {
     let seed = arcade_wallet::keys::seed_from_phrase(phrase).map_err(|e| e.to_string())?;
     let one = |coin_type: u32, version: u8| -> Result<Key, String> {
         let x = arcade_wallet::keys::tag_key(&seed[..], coin_type, 0).map_err(|e| e.to_string())?;
         Ok((x.key, x.public().serialize(), arcade_wallet::keys::p2pkh_address(&x.public(), version)))
     };
-    Ok(Keys { doge: one(DOGECOIN_MAIN.bip44_coin_type, DOGECOIN_MAIN.p2pkh_version)?, home: one(home.bip44_coin_type, home.p2pkh_version)?, home_chain: home })
+    let ct = |p: &ChainParams| arcade_wallet::keys::coin_type(p, paths);
+    Ok(Keys { doge: one(ct(&DOGECOIN_MAIN), DOGECOIN_MAIN.p2pkh_version)?, home: one(ct(home), home.p2pkh_version)?, home_chain: home })
 }
 
 /// The active account's keys, and its @tag.
 fn keys(node: &Node) -> Result<(Keys, Option<String>), String> {
     let phrase = node.app.phrase().map_err(|e| e.to_string())?;
-    let k = keys_of(&phrase, node.ledger_home())?;
+    let k = keys_of(&phrase, node.ledger_home(), node.app.paths())?;
     let tag = crate::hometag::of_address(node, &k.home.2);
     Ok((k, tag))
 }
@@ -724,7 +725,7 @@ mod tests {
 
     #[test]
     fn the_hello_names_the_home_key_beside_the_dogecoin_one() {
-        let k = keys_of(WORDS, arctest()).unwrap();
+        let k = keys_of(WORDS, arctest(), arcade_app::Paths::Shared).unwrap();
         let h = hello(&k, &Some("alice".into()));
         let seed = arcade_wallet::keys::seed_from_phrase(WORDS).unwrap();
         let at = |coin: u32, ver: u8| {
@@ -742,7 +743,7 @@ mod tests {
         assert_ne!(h["home"]["pubkey"], h["pubkey"]);
         // On a mainnet home (coin type 3) the home key is the Dogecoin key in the home chain's form.
         let main = arcade_arc::store::chain_params(&arcade_arc::params::MAINNET, &arcade_chain::Hash256::default());
-        let m = keys_of(WORDS, main).unwrap();
+        let m = keys_of(WORDS, main, arcade_app::Paths::Shared).unwrap();
         assert_eq!(m.home.1, m.doge.1);
         assert_eq!(m.home.2, at(3, 0x17).0);
     }
@@ -772,7 +773,7 @@ mod tests {
 
     #[test]
     fn the_home_key_signs_only_its_own_coins() {
-        let k = keys_of(WORDS, arctest()).unwrap();
+        let k = keys_of(WORDS, arctest(), arcade_app::Paths::Shared).unwrap();
         let (home_mine, doge_mine) = (psbt::p2pkh(&k.home.1), psbt::p2pkh(&k.doge.1));
         // A PSBT spending a coin of the Dogecoin key and one of the home key.
         let prev = tx_bytes(&[([1u8; 32], 0, &[])], &[(100_000_000, doge_mine.clone()), (200_000_000, home_mine.clone())]);

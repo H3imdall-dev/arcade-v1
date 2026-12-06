@@ -194,11 +194,20 @@ fn handle(node: Arc<Node>, s: UnixStream) {
 
 /// Make this arcade's wallet: new words, or restored from `phrase` (with its @handle, when the
 /// chain already shows it). New and restored wallets alike ask the mesh for a test coin.
-pub fn create_wallet(node: &Node, phrase: Option<&str>) -> Result<Value, String> {
+/// New words use the standard path scheme; restored words the one `paths` names, else the one the chains point at
+/// (crate::pathsvc::detect). The answer says which (`paths`, and `detected` with the reasons for restored words).
+pub fn create_wallet(node: &Node, phrase: Option<&str>, paths: Option<arcade_app::Paths>) -> Result<Value, String> {
     let restored = phrase.is_some();
-    let words = node.app.create_wallet(phrase).map_err(|e| e.to_string())?;
-    // The database keeps the phrase. The signer gets its own copy, and drops any seed it held.
-    crate::signer::publish(&node.home, &node.app.active_account(), &words);
+    let (scheme, detected) = match phrase {
+        Some(ph) => {
+            let (s, ev) = crate::pathsvc::for_restore(node, ph, paths);
+            (s, Some(ev))
+        }
+        None => (paths.unwrap_or(arcade_app::Paths::Standard), None),
+    };
+    let words = node.app.create_wallet_with(phrase, scheme).map_err(|e| e.to_string())?;
+    // The database keeps the phrase. The signer gets its own copy (with the scheme), and drops any seed it held.
+    crate::signer::publish(&node.home, &node.app.active_account(), &words, scheme);
     // The wallet is saved: answer now. Finding a restored wallet's @handle can take minutes on a fresh install (its
     // tag index behind, other arcades asked over the mesh for each key slot), and a caller waiting for it gave up with
     // "timed out" though the words were right (a Kiko laptop, 2026-11-24). The handle comes in the background, shown
@@ -211,7 +220,8 @@ pub fn create_wallet(node: &Node, phrase: Option<&str>) -> Result<Value, String>
         // A bare node (tests): no thread to hand it to.
         None => after_create(node, restored),
     }
-    Ok(json!({"phrase": if restored { Value::Null } else { json!(words) }, "restored": restored, "tag": tag}))
+    Ok(json!({"phrase": if restored { Value::Null } else { json!(words) }, "restored": restored, "tag": tag,
+              "paths": scheme.id(), "paths_note": crate::pathsvc::other_wallets_note(scheme), "detected": detected}))
 }
 
 /// What follows a new or restored wallet, off the caller's clock: its @handle found on chain (restored), else test
@@ -235,6 +245,11 @@ fn after_create(node: &Node, restored: bool) {
     }
     // And this arcade's 1 ARCADE from the node faucet (crate::arcfaucet), asked now rather than at the next round.
     crate::arcfaucet::node_gift_ask(node);
+    // An account on the standard path scheme proves its addresses on every coin as soon as it can pay for it (the
+    // wallet proofs thread tries again every 10 minutes): payments to its @tag in other coins go there.
+    if node.app.paths() == arcade_app::Paths::Standard {
+        let _ = crate::walletproofs::publish(node, false);
+    }
 }
 
 pub fn dispatch(node: &Node, req: &Value) -> Result<Value, String> {
@@ -550,8 +565,17 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             crate::udpsvc::set(node, req)
         }
         "peers" => Ok(json!(node.links.lock().unwrap().values().map(|l| json!({"addr": l.addr, "node_id": l.node_id, "since": l.since})).collect::<Vec<_>>())),
-        "wallet.create" => create_wallet(node, s("phrase").as_deref()),
-        "wallet.phrase" => Ok(json!({"phrase": node.app.phrase().map_err(|e| e.to_string())?})),
+        "wallet.create" => create_wallet(node, s("phrase").as_deref(), crate::pathsvc::parse(s("paths").as_deref())?),
+        "wallet.phrase" => {
+            let paths = node.app.paths();
+            Ok(json!({"phrase": node.app.phrase().map_err(|e| e.to_string())?, "paths": paths.id(), "paths_note": crate::pathsvc::other_wallets_note(paths)}))
+        }
+        "wallet.paths" => {
+            let paths = node.app.paths();
+            Ok(json!({"paths": paths.id(), "paths_note": crate::pathsvc::other_wallets_note(paths), "has_wallet": node.app.has_wallet().unwrap_or(false)}))
+        }
+        "wallet.other_paths" => crate::pathsvc::other_paths(node, s("chain").as_deref()),
+        "wallet.other_paths_move" => crate::pathsvc::other_paths_move(node, &s("chain").ok_or("chain required")?, &s("address").ok_or("address required")?, req["send"] == true),
         "wallet.keys" => {
             // Any chain: the same 12 words derive each chain's own addresses (its BIP44 coin type).
             let cp = match s("chain") {
@@ -591,7 +615,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                     .map(|(kd, v)| {
                         let ks: Vec<Vec<u8>> = v.iter().map(|(_, s)| s.clone()).collect();
                         let kb = if counted { crate::sitesvc::wallet_figures(node, cp, &ks).map(|f| f.balance) } else { None };
-                        json!({"id": kd.id(), "label": kd.label(), "path": kd.path(cp.bip44_coin_type, k.index),
+                        json!({"id": kd.id(), "label": kd.label(), "path": kd.path(node.app.coin_type(cp), k.index),
                                "address": v[0].0, "legacy": v.get(1).map(|x| x.0.clone()), "balance": kb})
                     })
                     .collect();
@@ -655,11 +679,11 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "wallet.link" => crate::links::link(node, &s("chain").ok_or("chain required")?, &s("wif").ok_or("wif required")?, &s("tag").ok_or("tag required")?),
         "wallet.unlink" => crate::links::unlink(node, &s("chain").ok_or("chain required")?, &s("address").ok_or("address required")?, &s("tag").ok_or("tag required")?),
         "account.signin" => crate::accountsvc::sign_in(node, &s("tag").ok_or("tag required")?, &s("password").ok_or("password required")?, s("from").as_deref().filter(|f| !f.is_empty())),
-        "account.add" => crate::accountsvc::add_words(node, &s("phrase").ok_or("phrase required")?),
+        "account.add" => crate::accountsvc::add_words(node, &s("phrase").ok_or("phrase required")?, crate::pathsvc::parse(s("paths").as_deref())?),
         "account.list" => Ok(crate::accountsvc::list(node)),
         "account.switch" => crate::accountsvc::switch(node, &s("id").unwrap_or_default()),
         "account.signout" => crate::accountsvc::sign_out(node, &s("id").ok_or("id required")?),
-        "wallet.import" => crate::importsvc::import(node, &s("chain").ok_or("chain required")?, &s("secret").ok_or("secret required (a WIF key or a wallet's words)")?, &s("addr_kind").unwrap_or_default(), &s("name").unwrap_or_default(), "manual"),
+        "wallet.import" => crate::importsvc::import(node, &s("chain").ok_or("chain required")?, &s("secret").ok_or("secret required (a WIF key or a wallet's words)")?, &s("addr_kind").unwrap_or_default(), &s("name").unwrap_or_default(), "manual", crate::pathsvc::parse(s("paths").as_deref())?),
         "wallet.imports" => Ok(crate::importsvc::list(node)),
         // Multisig vaults, watch-only (crate::msigsvc; docs/MULTISIG.md phase 4).
         "multisig.key" => crate::msigsvc::key(node, &s("chain").ok_or("chain required")?, &s("wrap").unwrap_or_default()),

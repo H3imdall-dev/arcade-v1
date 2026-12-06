@@ -4,9 +4,13 @@
 //! An existing wallet is copied out of arcade.mdbx the first time the signer starts, and again
 //! when the user switches accounts. The copy in the database is not deleted: the rest of
 //! arcaded still reads it, and a failed copy must not be the only copy.
+//!
+//! The account's path scheme (arcade_wallet::keys::Paths) is kept beside the seed in `paths` ("shared" or "standard";
+//! no file = shared, as every seed written before schemes), so the signer derives the same keys arcaded does.
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use arcade_wallet::keys::Paths;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -32,27 +36,37 @@ impl SeedStore {
         std::fs::read_to_string(self.dir.join("account")).unwrap_or_default().trim().to_string()
     }
 
-    /// Write `phrase` for `account` ("" is this arcade's own wallet). Replaces a previous copy.
-    pub fn import(&self, account: &str, phrase: &str) -> Result<(), String> {
+    /// The path scheme of the seed held (Shared when no `paths` file).
+    pub fn paths(&self) -> Paths {
+        std::fs::read_to_string(self.dir.join("paths")).ok().and_then(|s| Paths::from_id(&s)).unwrap_or_default()
+    }
+
+    /// The coin type the seed held derives with on chain `p`.
+    pub fn coin_type(&self, p: &arcade_chain::params::ChainParams) -> u32 {
+        arcade_wallet::keys::coin_type(p, self.paths())
+    }
+
+    /// Write `phrase` for `account` ("" is this arcade's own wallet), its keys on scheme `paths`. Replaces a previous copy.
+    pub fn import(&self, account: &str, phrase: &str, paths: Paths) -> Result<(), String> {
         let phrase = arcade_wallet::keys::check_phrase(phrase).map_err(|e| e.to_string())?;
-        self.write(account, phrase.as_bytes())
+        self.write(account, phrase.as_bytes(), paths)
     }
 
     /// Take the phrase of the account in use from the arcade database, when we do not already
     /// hold that exact phrase. Returns whether the seed file was written. The database is left
     /// unchanged.
     pub fn adopt(&self, home: &Path) -> Result<bool, String> {
-        let Some((account, phrase)) = arcade_app::AppDb::read_active_phrase(home).map_err(|e| e.to_string())? else {
+        let Some((account, phrase, paths)) = arcade_app::AppDb::read_active_phrase(home).map_err(|e| e.to_string())? else {
             return Ok(false);
         };
-        if self.has_wallet() && self.account() == account {
+        if self.has_wallet() && self.account() == account && self.paths() == paths {
             if let Ok(have) = self.phrase() {
                 if have.as_str() == phrase {
                     return Ok(false);
                 }
             }
         }
-        self.import(&account, &phrase)?;
+        self.import(&account, &phrase, paths)?;
         Ok(true)
     }
 
@@ -89,7 +103,7 @@ impl SeedStore {
         Ok(Zeroizing::new(k))
     }
 
-    fn write(&self, account: &str, phrase: &[u8]) -> Result<(), String> {
+    fn write(&self, account: &str, phrase: &[u8], paths: Paths) -> Result<(), String> {
         let key = self.key()?;
         let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| "the signer key is not usable".to_string())?;
         let mut nonce = [0u8; 24];
@@ -101,8 +115,11 @@ impl SeedStore {
         blob.extend_from_slice(&ct);
         let seed = self.dir.join("wallet.seed");
         let account_path = self.dir.join("account");
+        let paths_path = self.dir.join("paths");
         let _ = std::fs::remove_file(&seed);
         let _ = std::fs::remove_file(&account_path);
+        let _ = std::fs::remove_file(&paths_path);
+        arcade_app::write_private(&paths_path, paths.id().as_bytes()).map_err(|e| format!("writing the paths file: {e}"))?;
         arcade_app::write_private(&seed, &blob).map_err(|e| format!("writing the seed file: {e}"))?;
         arcade_app::write_private(&account_path, account.as_bytes()).map_err(|e| format!("writing the account file: {e}"))?;
         arcade_app::restrict_to_owner(&seed, 0o600).map_err(|e| e.to_string())?;
@@ -111,25 +128,25 @@ impl SeedStore {
     }
 }
 
-/// Put `phrase` in `home`'s signer directory for the arcade's own wallet. Used by tests.
+/// Put `phrase` in `home`'s signer directory for the arcade's own wallet (shared paths). Used by tests.
 pub fn import_phrase(home: &Path, phrase: &str) -> Result<(), String> {
-    import_account(home, "", phrase).map(|_| ())
+    import_account(home, "", phrase, Paths::Shared).map(|_| ())
 }
 
 /// Write `phrase` for `account` when it is not already the seed on disk. arcaded calls this
 /// with the phrase it already holds, so the signer never has to open the database while
 /// arcaded has it open (mdbx allows that only from another process, and not always).
 /// Returns whether the file changed.
-pub fn import_account(home: &Path, account: &str, phrase: &str) -> Result<bool, String> {
+pub fn import_account(home: &Path, account: &str, phrase: &str, paths: Paths) -> Result<bool, String> {
     let store = SeedStore::open(home)?;
-    if store.has_wallet() && store.account() == account {
+    if store.has_wallet() && store.account() == account && store.paths() == paths {
         if let Ok(have) = store.phrase() {
             if have.as_str() == phrase.trim() || have.as_str() == phrase {
                 return Ok(false);
             }
         }
     }
-    store.import(account, phrase)?;
+    store.import(account, phrase, paths)?;
     Ok(true)
 }
 
@@ -178,7 +195,7 @@ mod tests {
         assert_eq!(db.phrase().unwrap(), phrase, "the database still has the wallet");
         let seed = store.unlock_seed().unwrap();
         let p = &arcade_wallet::PEPECOIN_TEST;
-        let pk = arcade_wallet::keys::tag_key(&seed[..], p.bip44_coin_type, 0).unwrap().public();
+        let pk = arcade_wallet::keys::tag_key(&seed[..], store.coin_type(p), 0).unwrap().public();
         let address = arcade_wallet::keys::p2pkh_address(&pk, p.p2pkh_version);
         assert_eq!(db.tag_key(p, 0).unwrap().0.address, address, "the same words, the same address");
     }
@@ -188,14 +205,43 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let db = arcade_app::AppDb::open(d.path()).unwrap();
         let phrase = db.create_wallet(Some(PHRASE)).unwrap();
-        assert!(import_account(d.path(), "", &phrase).unwrap());
-        assert!(!import_account(d.path(), "", &phrase).unwrap(), "the same phrase is not rewritten");
+        assert!(import_account(d.path(), "", &phrase, db.paths()).unwrap());
+        assert!(!import_account(d.path(), "", &phrase, db.paths()).unwrap(), "the same phrase is not rewritten");
         assert_eq!(db.phrase().unwrap(), phrase);
         let store = SeedStore::open(d.path()).unwrap();
         let seed = store.unlock_seed().unwrap();
         let p = &arcade_wallet::PEPECOIN_TEST;
-        let pk = arcade_wallet::keys::tag_key(&seed[..], p.bip44_coin_type, 0).unwrap().public();
+        let pk = arcade_wallet::keys::tag_key(&seed[..], store.coin_type(p), 0).unwrap().public();
         assert_eq!(arcade_wallet::keys::p2pkh_address(&pk, p.p2pkh_version), db.tag_key(p, 0).unwrap().0.address);
+    }
+
+    /// The signer derives what arcaded derives under each scheme: adopted from the database, or handed over by
+    /// arcaded with the scheme, a Litecoin key matches the database's (they differ between the schemes).
+    #[test]
+    fn the_signer_derives_what_arcaded_derives_on_each_scheme() {
+        let p = &arcade_wallet::chains::LITECOIN_MAIN;
+        let mut seen = Vec::new();
+        for paths in [Paths::Shared, Paths::Standard] {
+            let d = tempfile::tempdir().unwrap();
+            {
+                let db = arcade_app::AppDb::open(d.path()).unwrap();
+                db.create_wallet_with(Some(PHRASE), paths).unwrap();
+            }
+            let store = SeedStore::open(d.path()).unwrap();
+            assert!(store.adopt(d.path()).unwrap());
+            assert_eq!(store.paths(), paths);
+            let seed = store.unlock_seed().unwrap();
+            let pk = arcade_wallet::keys::tag_key(&seed[..], store.coin_type(p), 0).unwrap().public();
+            let db = arcade_app::AppDb::open(d.path()).unwrap();
+            let want = db.tag_key(p, 0).unwrap().0.address;
+            assert_eq!(arcade_wallet::keys::p2pkh_address(&pk, p.p2pkh_version), want, "{paths:?}");
+            // Handed over the other scheme, the file is rewritten (same words, other keys), and back again.
+            assert!(import_account(d.path(), "", PHRASE, paths.other()).unwrap());
+            assert_eq!(SeedStore::open(d.path()).unwrap().paths(), paths.other());
+            assert!(import_account(d.path(), "", PHRASE, paths).unwrap());
+            seen.push(want);
+        }
+        assert_ne!(seen[0], seen[1]);
     }
 }
 

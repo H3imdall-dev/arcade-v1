@@ -89,7 +89,7 @@ pub fn key(node: &Node, chain_key: &str, wrap: &str) -> Result<Value, String> {
     let w = wrap_of(p, wrap)?;
     let m = master(node)?;
     let n = next_number(node, &m);
-    let k = Descriptor::account_key(&m, p.bip44_coin_type, n, w, version(p))?;
+    let k = Descriptor::account_key(&m, node.app.coin_type(p), n, w, version(p))?;
     Ok(json!({"chain": p.key, "wrap": wrap_name(w), "vault": n, "key": k.to_string(), "node": node.id_hex()}))
 }
 
@@ -148,7 +148,7 @@ pub fn create(node: &Node, chain_key: &str, name: &str, others: &[String], wrap:
         return Err("give the two other co-signers' keys".into());
     }
     let m = master(node)?;
-    let mut keys = vec![Descriptor::account_key(&m, p.bip44_coin_type, next_number(node, &m), w, version(p))?];
+    let mut keys = vec![Descriptor::account_key(&m, node.app.coin_type(p), next_number(node, &m), w, version(p))?];
     for o in others {
         // Each key alone, as the descriptor reads keys.
         let one = Descriptor::parse(&format!("{}(sortedmulti(1,{}))", if w == Wrap::Wsh { "wsh" } else { "sh" }, o.trim())).map_err(|e| format!("a co-signer's key: {e}"))?;
@@ -398,7 +398,7 @@ mod tests {
         assert_eq!(list(node, Some("ltctest")).as_array().unwrap().len(), 0);
 
         // Another account (B's words) imports the descriptor: same addresses, and B's key is "here" there.
-        crate::accountsvc::add_words(node, B).unwrap();
+        crate::accountsvc::add_words(node, B, None).unwrap();
         let r = import(node, "peptest", &desc, "family", "").unwrap();
         assert!(r["added"].as_bool().unwrap());
         assert_eq!(r["vault"]["first_address"].as_str(), Some(a0.as_str()));

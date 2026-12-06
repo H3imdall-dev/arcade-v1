@@ -1,11 +1,15 @@
 //! Recovery phrase and key derivation.
 //!
 //! - 12-word BIP39 phrase, no passphrase.
-//! - Coin keys: BIP32/BIP44 m/44'/<coin>'/0'/0/<i>, matching the existing arcade's
-//!   coins.js (coin type: test 1, main/doge/ltc/dgb/kot/flop 3). Tag i uses index i, so one
-//!   phrase holds several tags (one tag per address on chain).
+//! - Coin keys: BIP32/BIP44 m/44'/<coin>'/0'/0/<i>. Tag i uses index i, so one phrase holds several tags (one tag per
+//!   address on chain).
+//! - The coin type depends on the account's path scheme ([`Paths`], docs/WALLET.md "Address paths"):
+//!   - Shared: the existing arcade's coins.js numbers (`ChainParams::bip44_coin_type`: 1 on test chains, Dogecoin's 3
+//!     on every mainnet coin but Bitcoin's 0). Every account made before the standard scheme stays on it forever.
+//!   - Standard: each coin's registered SLIP-0044 number (`ChainParams::slip44_coin_type`), as other wallets derive:
+//!     new words made here. The ARCADE chain is 3 (1 on test networks) either way.
 //! - Address kinds (AddrKind) on SegWit chains: m/49' nested SegWit, m/84' native SegWit,
-//!   m/86' Taproot, each with the chain's own coin type and the same tag index.
+//!   m/86' Taproot, each with the same coin type and the same tag index.
 //! - Multisig vault accounts (docs/MULTISIG.md): BIP48 m/48'/coin'/vault'/type' (type 2' P2WSH, 1' P2WSH in
 //!   P2SH, 0' legacy P2SH: ours, BIP48 names none), shared as an extended public key ([`XPub`]).
 
@@ -240,6 +244,50 @@ pub fn vault_type(wrap: crate::multisig::Wrap) -> u32 {
 /// m/48'/coin'/vault'/type', every step hardened.
 pub fn vault_path(coin_type: u32, vault: u32, wrap: crate::multisig::Wrap) -> [u32; 4] {
     [48 | HARDENED, coin_type | HARDENED, vault | HARDENED, vault_type(wrap) | HARDENED]
+}
+
+/// Which coin type an account's keys use (see the module docs). Stored per account; an account with nothing stored is
+/// Shared, so every wallet made before the standard scheme keeps its addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Paths {
+    /// ARCADE's first scheme: `ChainParams::bip44_coin_type` (Dogecoin's 3 on mainnet coins but Bitcoin).
+    #[default]
+    Shared,
+    /// Each coin's registered SLIP-0044 number (`ChainParams::slip44_coin_type`), as other wallets derive.
+    Standard,
+}
+
+impl Paths {
+    pub fn id(self) -> &'static str {
+        match self {
+            Paths::Shared => "shared",
+            Paths::Standard => "standard",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Paths> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shared" => Some(Paths::Shared),
+            "standard" => Some(Paths::Standard),
+            _ => None,
+        }
+    }
+
+    /// The other scheme.
+    pub fn other(self) -> Paths {
+        match self {
+            Paths::Shared => Paths::Standard,
+            Paths::Standard => Paths::Shared,
+        }
+    }
+}
+
+/// The coin type an account on scheme `paths` derives with on chain `p` (m/44'/<this>'/..., and 49'/84'/86'/48').
+pub fn coin_type(p: &ChainParams, paths: Paths) -> u32 {
+    match paths {
+        Paths::Shared => p.bip44_coin_type,
+        Paths::Standard => p.slip44_coin_type,
+    }
 }
 
 /// The coin key for tag slot `index` on a chain: m/44'/coin'/0'/0/index.
@@ -491,6 +539,27 @@ mod tests {
             m.derive(&[HARDENED, 1, 2 | HARDENED]).unwrap().to_base58(v),
             "xprv9z4pot5VBttmtdRTWfWQmoH1taj2axGVzFqSb8C9xaxKymcFzXBDptWmT7FwuEzG3ryjH4ktypQSAewRiNMjANTtpgP4mLTj34bhnZX7UiM"
         );
+    }
+
+    /// The two schemes: Bitcoin, Dogecoin and the test chains derive the same keys either way; Litecoin, DigiByte and
+    /// Pepecoin mainnet each get their own SLIP-0044 coin type under Standard.
+    #[test]
+    fn shared_and_standard_paths() {
+        use arcade_chain::params::*;
+        let seed = seed_from_phrase("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap();
+        let addr = |p: &ChainParams, paths: Paths| p2pkh_address(&tag_key(&seed[..], coin_type(p, paths), 0).unwrap().public(), p.p2pkh_version);
+        for p in [&BITCOIN_MAIN, &DOGECOIN_MAIN, &PEPECOIN_TEST, &LITECOIN_TEST, &DIGIBYTE_TEST, &KOTIA_MAIN, &FLOPCOIN_MAIN] {
+            assert_eq!(addr(p, Paths::Shared), addr(p, Paths::Standard), "{}", p.key);
+        }
+        for p in [&LITECOIN_MAIN, &DIGIBYTE_MAIN, &PEPECOIN_MAIN, &BELLSCOIN_MAIN, &JUNKCOIN_MAIN] {
+            assert_ne!(addr(p, Paths::Shared), addr(p, Paths::Standard), "{}", p.key);
+        }
+        assert_eq!((coin_type(&LITECOIN_MAIN, Paths::Shared), coin_type(&LITECOIN_MAIN, Paths::Standard)), (3, 2));
+        // Litecoin's standard first address is the one BIP44 wallets show for these words (m/44'/2'/0'/0/0).
+        assert_eq!(addr(&LITECOIN_MAIN, Paths::Standard), "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez");
+        assert_eq!(Paths::default(), Paths::Shared);
+        assert_eq!(Paths::from_id("Standard"), Some(Paths::Standard));
+        assert_eq!(Paths::Shared.other(), Paths::Standard);
     }
 
     /// BIP39 "abandon ... about" with empty passphrase, BIP44 m/44'/0'/0'/0/0 on Bitcoin.

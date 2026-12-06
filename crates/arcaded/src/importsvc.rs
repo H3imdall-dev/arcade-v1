@@ -2,6 +2,10 @@
 //! original arcade's accounts keep them (wallet_js importWallet): a WIF key, or another wallet's
 //! words giving exactly ONE address, m/<44|49|84>'/<coin>'/0'/0/0, in one of three kinds
 //! (legacy P2PKH, P2SH-P2WPKH, P2WPKH). Kept encrypted like the phrase; nothing is published.
+//!
+//! Words are tried at both path schemes' coin types (docs/WALLET.md "Address paths"): the coin's registered SLIP-0044
+//! number, as other wallets derive, and ARCADE's shared one (Dogecoin's 3); each candidate's address and balance are
+//! in the answer, and the one with coins is imported (or the one `paths` names). The coin type is kept with the entry.
 
 use crate::node::Node;
 use arcade_chain::params::ChainParams;
@@ -54,13 +58,17 @@ pub fn address_for(p: &ChainParams, kind: &str, pk: &PublicKey) -> Result<String
     }
 }
 
-/// The key a secret (WIF or words) gives on a chain, and whether it is compressed.
-fn key_of(p: &ChainParams, secret: &str, kind: &str) -> Result<(SecretKey, bool, &'static str), String> {
+fn is_words(secret: &str) -> bool {
+    secret.split_whitespace().count() >= 12
+}
+
+/// The key a secret (WIF or words) gives on a chain, and whether it is compressed. Words derive with `coin_type`.
+fn key_of(p: &ChainParams, secret: &str, kind: &str, coin_type: u32) -> Result<(SecretKey, bool, &'static str), String> {
     let s = secret.trim();
-    if s.split_whitespace().count() >= 12 {
+    if is_words(s) {
         let seed = arcade_wallet::keys::seed_from_phrase(s).map_err(|e| format!("those words aren't a recovery phrase: {e}"))?;
         let x: XPriv = XPriv::master(&seed[..])
-            .and_then(|m| m.derive(&[purpose(kind) | HARDENED, p.bip44_coin_type | HARDENED, HARDENED, 0, 0]))
+            .and_then(|m| m.derive(&[purpose(kind) | HARDENED, coin_type | HARDENED, HARDENED, 0, 0]))
             .map_err(|e| e.to_string())?;
         return Ok((x.key, true, "phrase"));
     }
@@ -86,20 +94,46 @@ fn secret_name(net: &str, address: &str) -> String {
     format!("{net}/{address}")
 }
 
-/// Import a wallet: `secret` is a WIF key or a wallet's words (one address, index 0).
-pub fn import(node: &Node, chain: &str, secret: &str, kind: &str, name: &str, source: &str) -> Result<Value, String> {
+/// Import a wallet: `secret` is a WIF key or a wallet's words (one address, index 0). Words: at both path schemes'
+/// coin types, the one `paths` names, else the one holding coins, else the standard one (other wallets').
+pub fn import(node: &Node, chain: &str, secret: &str, kind: &str, name: &str, source: &str, paths: Option<arcade_app::Paths>) -> Result<Value, String> {
     let p = by_key(chain).ok_or_else(|| format!("unknown chain {chain}"))?;
     let kind = if kind.is_empty() { "legacy" } else { kind };
     if !KINDS.contains(&kind) {
         return Err("addr_kind is legacy, p2sh-p2wpkh or p2wpkh".into());
     }
-    let (sk, compressed, from) = key_of(p, secret, kind)?;
-    let pk = PublicKey::from_secret_key(SECP256K1, &sk);
-    let address = if compressed {
-        address_for(p, kind, &pk)?
+    // The candidates: (scheme, coin type, key, compressed, address, balance).
+    let schemes: Vec<arcade_app::Paths> = if is_words(secret) {
+        let mut v = vec![arcade_app::Paths::Standard];
+        if arcade_wallet::keys::coin_type(p, arcade_app::Paths::Shared) != arcade_wallet::keys::coin_type(p, arcade_app::Paths::Standard) {
+            v.push(arcade_app::Paths::Shared);
+        }
+        v
     } else {
-        base58check(p.p2pkh_version, &hash160(&pk.serialize_uncompressed()))
+        vec![arcade_app::Paths::Shared]
     };
+    let mut cands = Vec::new();
+    for s in schemes {
+        let ct = arcade_wallet::keys::coin_type(p, s);
+        let (sk, compressed, from) = key_of(p, secret, kind, ct)?;
+        let pk = PublicKey::from_secret_key(SECP256K1, &sk);
+        let (address, script) = if compressed {
+            (address_for(p, kind, &pk)?, script_for(kind, &pk))
+        } else {
+            let h = hash160(&pk.serialize_uncompressed());
+            (base58check(p.p2pkh_version, &h), p2pkh_script(&h))
+        };
+        let balance = crate::pathsvc::script_balance(node, p, &script);
+        cands.push((s, ct, sk, compressed, from, address, balance));
+    }
+    let shown: Vec<Value> = cands.iter().filter(|_| is_words(secret)).map(|(s, ct, _, _, _, a, b)| {
+        json!({"paths": s.id(), "path": format!("m/{}'/{ct}'/0'/0/0", purpose(kind)), "address": a, "balance": b})
+    }).collect();
+    let pick = match paths {
+        Some(want) => cands.iter().position(|c| c.0 == want).unwrap_or(0),
+        None => cands.iter().position(|c| c.6.is_some_and(|b| b > 0)).unwrap_or(0),
+    };
+    let (scheme, coin_type, _sk, compressed, from, address, _) = cands.swap_remove(pick);
     let mut l = list_raw(node);
     if let Some(e) = l.iter().find(|e| e["net"] == p.net && e["address"] == address.as_str()) {
         return Ok(json!({"imported": false, "wallet": e, "why": "already imported"}));
@@ -115,12 +149,15 @@ pub fn import(node: &Node, chain: &str, secret: &str, kind: &str, name: &str, so
     };
     node.app.put_imported_key(&secret_name(p.net, &address), kept.as_bytes()).map_err(|e| e.to_string())?;
     let name = name.trim().chars().take(60).collect::<String>();
-    let e = json!({"chain": p.key, "net": p.net, "address": address, "kind": from, "addr_kind": kind, "compressed": compressed,
+    let mut e = json!({"chain": p.key, "net": p.net, "address": address, "kind": from, "addr_kind": kind, "compressed": compressed,
                    "name": name, "made": arcade_app::now(), "source": source});
+    if from == "phrase" {
+        e["coin_type"] = json!(coin_type);
+    }
     l.push(e.clone());
     save(node, &l)?;
     let _ = node.app.event("wallet", &format!("imported a {} wallet {address}", p.name));
-    Ok(json!({"imported": true, "wallet": e}))
+    Ok(json!({"imported": true, "wallet": e, "paths": if from == "phrase" { json!(scheme.id()) } else { Value::Null }, "candidates": shown}))
 }
 
 /// Imported wallets, with balances where this arcade keeps addresses for that chain.
@@ -156,7 +193,9 @@ pub fn list(node: &Node) -> Value {
 pub fn key_for(node: &Node, e: &Value) -> Option<(SecretKey, &'static ChainParams, bool)> {
     let p = by_key(e["chain"].as_str()?)?;
     let s = node.app.imported_key(&secret_name(p.net, e["address"].as_str()?)).ok().flatten()?;
-    let (sk, compressed, _) = key_of(p, &String::from_utf8(s).ok()?, e["addr_kind"].as_str().unwrap_or("legacy")).ok()?;
+    // Words imported before both schemes were tried: the shared coin type.
+    let ct = e["coin_type"].as_u64().map(|c| c as u32).unwrap_or(p.bip44_coin_type);
+    let (sk, compressed, _) = key_of(p, &String::from_utf8(s).ok()?, e["addr_kind"].as_str().unwrap_or("legacy"), ct).ok()?;
     Some((sk, p, compressed))
 }
 
@@ -194,6 +233,31 @@ pub fn remove(node: &Node, chain: &str, address: &str) -> Result<Value, String> 
 mod tests {
     use super::*;
 
+    /// Another wallet's words on Litecoin: its SLIP-0044 path (coin 2, what Litecoin wallets show) and ARCADE's shared
+    /// one (coin 3) are both candidates; with nothing to tell them apart, the standard one is imported, and asked for,
+    /// the shared one. The entry keeps its coin type, so its key comes back the same.
+    #[test]
+    fn words_are_tried_at_both_coin_types() {
+        let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let ltc = by_key("ltc").unwrap();
+        let at = |ct: u32| address_for(ltc, "legacy", &PublicKey::from_secret_key(SECP256K1, &key_of(ltc, words, "legacy", ct).unwrap().0)).unwrap();
+        assert_eq!(at(2), "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez");
+        assert_eq!(at(3), "LRzimYwxBz25C8gsL6XYyF7fjWaDnSRa4k");
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        node.app.create_wallet(None).unwrap();
+        let r = import(node, "ltc", words, "legacy", "", "manual", None).unwrap();
+        assert_eq!((r["wallet"]["address"].as_str(), r["paths"].as_str()), (Some("LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez"), Some("standard")));
+        assert_eq!(r["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(r["candidates"][1]["path"], "m/44'/3'/0'/0/0");
+        let r = import(node, "ltc", words, "legacy", "", "manual", Some(arcade_app::Paths::Shared)).unwrap();
+        assert_eq!(r["wallet"]["address"], "LRzimYwxBz25C8gsL6XYyF7fjWaDnSRa4k");
+        for e in list_raw(node) {
+            let (sk, ..) = key_for(node, &e).unwrap();
+            assert_eq!(address_for(ltc, "legacy", &PublicKey::from_secret_key(SECP256K1, &sk)).unwrap(), e["address"].as_str().unwrap());
+        }
+    }
+
     #[test]
     fn phrase_gives_index_zero_of_its_kind() {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -204,7 +268,7 @@ mod tests {
             ("p2sh-p2wpkh", "37VucYSaXLCAsxYyAPfbSi9eh4iEcbShgf"),
             ("p2wpkh", "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"),
         ] {
-            let (sk, c, from) = key_of(p, words, kind).unwrap();
+            let (sk, c, from) = key_of(p, words, kind, p.slip44_coin_type).unwrap();
             assert!(c);
             assert_eq!(from, "phrase");
             let pk = PublicKey::from_secret_key(SECP256K1, &sk);

@@ -148,8 +148,11 @@ cmds! {
     "psbt.feed_act" Public "address, pubkey, chain?, kind, target, text?, amount?" "Build, unsigned, a feed act from that key, as feed.act writes it: like, unlike, dislike, undislike, reply, share, edit, delete, or tip (amount in the smallest units, paid to the post's author on that chain in the same transaction). Answer as psbt.send.";
     "psbt.finalize" Public "psbt, chain?" "A signed PSBT in (base64 or hex): every P2PKH signature checked and any partial one finished; the raw transaction {hex, txid, chain, size, fee} out, for tx.broadcast.";
     // Wallet
-    "wallet.create" Local "phrase?" "Create a wallet (or restore one from 12 words). Returns the new words once.";
-    "wallet.phrase" Local "" "The wallet's 12 words.";
+    "wallet.create" Local "phrase?, paths?" "Create a wallet (or restore one from 12 words). Returns the new words once. New words use the standard path scheme (each coin's SLIP-0044 coin type); restored words the one paths names (shared: words from ARCADE, standard: words from another wallet), else the one the chains point at (detected: the reasons). The answer's paths says which, paths_note what other wallets need.";
+    "wallet.phrase" Local "" "The wallet's 12 words, its path scheme (paths) and what other wallets need to find its coins (paths_note).";
+    "wallet.paths" Read "" "The active account's path scheme: shared (Dogecoin's coin type 3 on every coin but Bitcoin, accounts made before) or standard (each coin's SLIP-0044 number), and what other wallets need (paths_note).";
+    "wallet.other_paths" Read "chain?" "Coins at the active account's other paths: per chain read here, its addresses at the other path scheme's coin type (each tag slot, each address type) and, for a standard account, its home key's address on each coin (where a payment by the old same-key rule lands), those holding coins (found: chain, address, path, why, balance); unread: chains it can't read.";
+    "wallet.other_paths_move" Local "chain, address, send?" "Move every coin of one address wallet.other_paths found to the account's own receiving address on that chain, signed here like a send (all its coins less the fee; none with an inscription). send: true broadcasts; otherwise it is only built and shown.";
     "wallet.keys" Read "chain?" "Your addresses on a chain, their @tags and balances (on SegWit chains each address type's address and balance under kinds; balance counts every type). balance follows the mempool (confirmed coins less those a waiting transaction spends, plus waiting outputs to you); confirmed is the blocks' figure; free the confirmed coins spendable now (not spent by a waiting transaction, mature, no inscription); pending / pending_coins what is arriving; waiting and dropped this wallet's transactions in the mempool and those that left it without a block. behind (a borrowed ARCADE copy following its blocks behind its checked headers): {tip, headers, lent, lent_at}; with lent the figures count coins above the tip as a lender read them (checked against their blocks), without it confirmed/free/balance are null (not known, never a 0).";
     "wallet.addr_kind" Wallet "chain, kind?" "The address type the Wallet shows on a chain (legacy, p2sh-p2wpkh, p2wpkh, p2tr; remembered per chain) and the types it offers; kind: remember that one.";
     "dd.wallet" Read "chain?" "Your DigiDollar on DigiByte (chain dgb, the default, or dgbtest): address (DD.../TD...), cents, coins, borrowed, whole (false when only coins from the borrow floor on can be seen).";
@@ -167,11 +170,11 @@ cmds! {
     "wallet.unlink" Wallet "chain, address, tag" "Remove a linked wallet.";
     "wallet.links" Read "chain" "Your linked wallets on a chain.";
     "account.signin" Local "tag, password, from?" "Sign in with an existing Dogecoin Arcade account (@tag + password): its words come from the arcade that holds it (from, or any we know), sealed under the password, then its imported wallets and mailbox. The account becomes the active one.";
-    "account.add" Local "phrase" "Add a whole account from its 12 words (every chain's addresses, its @handle read from the chain) and use it. With no wallet here yet the words become this arcade's own wallet; words already here switch to that account.";
+    "account.add" Local "phrase, paths?" "Add a whole account from its 12 words (every chain's addresses, its @handle read from the chain) and use it. With no wallet here yet the words become this arcade's own wallet; words already here switch to that account. Its path scheme as for wallet.create (paths, detected in the answer).";
     "account.list" Read "" "Accounts on this arcade: its own wallet first, then accounts added or signed in; which one is active.";
     "account.switch" Local "id" "Use another account (\"\" = this arcade's own wallet): wallet, messages, groups and rooms follow it.";
     "account.signout" Local "id" "Sign an account out of this arcade: its words, keys, messages and groups here are forgotten.";
-    "wallet.import" Local "chain, secret, addr_kind?, name?" "Import a wallet: a WIF key, or another wallet's words (one address, index 0); addr_kind legacy (default), p2sh-p2wpkh or p2wpkh. Kept encrypted here; nothing is published.";
+    "wallet.import" Local "chain, secret, addr_kind?, name?, paths?" "Import a wallet: a WIF key, or another wallet's words (one address, index 0); addr_kind legacy (default), p2sh-p2wpkh or p2wpkh. Words are tried at both coin types (the coin's SLIP-0044 one and ARCADE's shared 3): candidates lists each address and balance, and the one with coins is imported (paths: standard or shared picks). Kept encrypted here; nothing is published.";
     "wallet.imports" Local "" "Imported wallets, with balances on chains this arcade keeps addresses for.";
     "wallet.import_remove" Local "chain, address" "Forget an imported wallet and its key.";
     // Multisig vaults (crate::msigsvc; docs/MULTISIG.md)
@@ -757,6 +760,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("page", "string", "An app page (chain:txid)."),
     ("password", "string", "The account's password."),
     ("path", "string", "A path: a file on this computer (socket and cookie RPC only), or a URL path, as the command says."),
+    ("paths", "string", "Address path scheme: shared (words from ARCADE: coin type 3 for every coin but Bitcoin) or standard (words from another wallet: each coin's SLIP-0044 coin type); absent: found from the chains."),
     ("pay", "integer", "An amount to pay."),
     ("pay_cap", "number", "Most ARCADE paid a month."),
     ("pay_on", "boolean", "Pay relays that charge."),

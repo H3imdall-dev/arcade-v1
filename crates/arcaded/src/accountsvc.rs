@@ -96,7 +96,7 @@ pub fn switch(node: &Node, id: &str) -> Result<Value, String> {
     }
     node.app.set_active_account(id).map_err(|e| e.to_string())?;
     if let Ok(phrase) = node.app.phrase() {
-        crate::signer::publish(&node.home, id, &phrase);
+        crate::signer::publish(&node.home, id, &phrase, node.app.paths());
     }
     let _ = node.app.event("wallet", &format!("now using {}", if id.is_empty() { "this arcade's own wallet".to_string() } else { format!("account {id}") }));
     Ok(list(node))
@@ -116,7 +116,7 @@ pub fn sign_out(node: &Node, id: &str) -> Result<Value, String> {
     if node.app.active_account() == id {
         node.app.set_active_account("").map_err(|e| e.to_string())?;
         if let Ok(phrase) = node.app.phrase() {
-            crate::signer::publish(&node.home, "", &phrase);
+            crate::signer::publish(&node.home, "", &phrase, node.app.paths());
         }
     }
     node.app.drop_account(id).map_err(|e| e.to_string())?;
@@ -136,13 +136,14 @@ pub fn sign_out(node: &Node, id: &str) -> Result<Value, String> {
 /// addresses come from the words; its @handle from the chain). With no wallet here yet, the words
 /// become this arcade's own wallet, as the first-run Restore does. Words already here (the own
 /// wallet's or an added account's) just switch to that account.
-pub fn add_words(node: &Node, phrase: &str) -> Result<Value, String> {
+/// The account's path scheme: `paths` when given, else the one the chains point at (crate::pathsvc::detect).
+pub fn add_words(node: &Node, phrase: &str, paths: Option<arcade_app::Paths>) -> Result<Value, String> {
     let phrase = arcade_wallet::keys::check_phrase(&phrase.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")).map_err(|e| e.to_string())?;
     let own_has = with_account(node, "", || node.app.has_wallet()).map_err(|e| e.to_string())?;
     if !own_has {
         node.app.set_active_account("").map_err(|e| e.to_string())?;
-        let r = crate::api::create_wallet(node, Some(&phrase))?;
-        return Ok(json!({"account": {"id": "", "own": true, "tag": r["tag"]}, "added": true, "own": true}));
+        let r = crate::api::create_wallet(node, Some(&phrase), paths)?;
+        return Ok(json!({"account": {"id": "", "own": true, "tag": r["tag"]}, "added": true, "own": true, "paths": r["paths"], "detected": r["detected"]}));
     }
     if with_account(node, "", || node.app.phrase()).ok().as_deref() == Some(phrase.as_str()) {
         switch(node, "")?;
@@ -158,10 +159,11 @@ pub fn add_words(node: &Node, phrase: &str) -> Result<Value, String> {
         return Ok(json!({"account": {"id": id, "tag": a["tag"], "address": a["address"]}, "added": false, "own": false}));
     }
     let p = node.ledger_home();
+    let (scheme, detected) = crate::pathsvc::for_restore(node, &phrase, paths);
     let seed = arcade_wallet::keys::seed_from_phrase(&phrase).map_err(|e| e.to_string())?;
-    let x = arcade_wallet::keys::tag_key(&seed[..], p.bip44_coin_type, 0).map_err(|e| e.to_string())?;
+    let x = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, scheme), 0).map_err(|e| e.to_string())?;
     let addr0 = arcade_wallet::keys::p2pkh_address(&x.public(), p.p2pkh_version);
-    with_account(node, &id, || node.app.create_wallet(Some(&phrase)).map(|_| ())).map_err(|e| e.to_string())?;
+    with_account(node, &id, || node.app.create_wallet_with(Some(&phrase), scheme).map(|_| ())).map_err(|e| e.to_string())?;
     let tag = with_account(node, &id, || {
         let _ = node.app.tag_key(p, 0);
         crate::claims::find_own_tag(node, true)
@@ -169,9 +171,9 @@ pub fn add_words(node: &Node, phrase: &str) -> Result<Value, String> {
     l.push(json!({"id": id, "tag": tag, "address": addr0, "pubkey": login_pub, "from": "12 words", "added": now()}));
     save(node, &l)?;
     node.app.set_active_account(&id).map_err(|e| e.to_string())?;
-    crate::signer::publish(&node.home, &id, &phrase);
-    let _ = node.app.event("wallet", &format!("added account {} from its words", tag.as_ref().map(|t| format!("@{t}")).unwrap_or_else(|| addr0.clone())));
-    Ok(json!({"account": {"id": id, "tag": tag, "address": addr0}, "added": true, "own": false}))
+    crate::signer::publish(&node.home, &id, &phrase, scheme);
+    let _ = node.app.event("wallet", &format!("added account {} from its words ({} paths)", tag.as_ref().map(|t| format!("@{t}")).unwrap_or_else(|| addr0.clone()), scheme.id()));
+    Ok(json!({"account": {"id": id, "tag": tag, "address": addr0}, "added": true, "own": false, "paths": scheme.id(), "detected": detected}))
 }
 
 // ---------------- the original's sealed records ----------------
@@ -304,24 +306,36 @@ pub fn sign_in(node: &Node, tag: &str, password: &str, from: Option<&str>) -> Re
     if said["pubkey"].as_str().map(|s| s.to_lowercase()) != Some(login_pub.clone()) {
         return Err("those words don't match the account's login key".into());
     }
-    // The @tag's address must come from these words (m/44'/1'/0'/0/0 on the account chain).
+    // The @tag's address must come from these words (m/44'/<coin>'/0'/0/0 on the account chain): the original arcade's
+    // accounts are on the shared path scheme; the standard one is tried too (it differs only on mainnet coins).
     let p = node.ledger_home();
     let seed = arcade_wallet::keys::seed_from_phrase(&phrase).map_err(|e| e.to_string())?;
-    let x = arcade_wallet::keys::tag_key(&seed[..], p.bip44_coin_type, 0).map_err(|e| e.to_string())?;
-    let addr0 = arcade_wallet::keys::p2pkh_address(&x.public(), p.p2pkh_version);
+    let addr_of = |s: arcade_app::Paths| -> Result<String, String> {
+        let x = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, s), 0).map_err(|e| e.to_string())?;
+        Ok(arcade_wallet::keys::p2pkh_address(&x.public(), p.p2pkh_version))
+    };
     // The same key in either chain's form (an account made before ARCADE was home names its Pepecoin address).
-    if said["address"].as_str().map(|a| node.home_address(a)) != Some(node.home_address(&addr0)) {
-        return Err(format!("these words give {addr0}, but @{tag} is {}", said["address"]));
+    let named = said["address"].as_str().map(|a| node.home_address(a));
+    let mut found = None;
+    for s in [arcade_app::Paths::Shared, arcade_app::Paths::Standard] {
+        let a = addr_of(s)?;
+        if named.as_deref() == Some(node.home_address(&a).as_str()) {
+            found = Some((s, a));
+            break;
+        }
     }
+    let Some((scheme, addr0)) = found else {
+        return Err(format!("these words give {}, but @{tag} is {}", addr_of(arcade_app::Paths::Shared)?, said["address"]));
+    };
     let id = account_id(&login_pub);
     let mut l = list_raw(node);
     if !l.iter().any(|a| a["id"] == id.as_str()) {
-        with_account(node, &id, || node.app.create_wallet(Some(&phrase)).map(|_| ())).map_err(|e| e.to_string())?;
+        with_account(node, &id, || node.app.create_wallet_with(Some(&phrase), scheme).map(|_| ())).map_err(|e| e.to_string())?;
         l.push(json!({"id": id, "tag": tag, "address": addr0, "pubkey": login_pub, "from": host, "added": now()}));
         save(node, &l)?;
     }
     node.app.set_active_account(&id).map_err(|e| e.to_string())?;
-    crate::signer::publish(&node.home, &id, &phrase);
+    crate::signer::publish(&node.home, &id, &phrase, node.app.paths());
     // Make the tag key known (slot 0) so the wallet and messages see it at once.
     let _ = node.app.tag_key(p, 0);
     let _ = node.app.event("wallet", &format!("signed in as @{tag} (from {host})"));
@@ -350,7 +364,8 @@ fn bring_imports(node: &Node, host: &str, tag: &str, password: &str) -> Result<V
             continue;
         };
         let cp: &ChainParams = cp;
-        match crate::importsvc::import(node, cp.key, w["secret"].as_str().unwrap_or(""), w["addr_kind"].as_str().unwrap_or("legacy"), w["name"].as_str().unwrap_or(""), "account") {
+        // The original arcade derived imported words on the shared path scheme: the same address comes back.
+        match crate::importsvc::import(node, cp.key, w["secret"].as_str().unwrap_or(""), w["addr_kind"].as_str().unwrap_or("legacy"), w["name"].as_str().unwrap_or(""), "account", Some(arcade_app::Paths::Shared)) {
             Ok(r) if r["wallet"]["address"] == w["address"] || w["address"].is_null() => brought += 1,
             Ok(r) => failed.push(json!({"address": w["address"], "why": format!("the key gives {}", r["wallet"]["address"])})),
             Err(e) => failed.push(json!({"address": w["address"], "why": e})),
@@ -446,7 +461,7 @@ mod tests {
         let t = crate::sitesvc::tests::setup();
         let words = "legal winner thank year wave sausage worth useful legal winner thank yellow";
         let at = std::time::Instant::now();
-        let r = crate::api::create_wallet(&t.node, Some(words)).unwrap();
+        let r = crate::api::create_wallet(&t.node, Some(words), None).unwrap();
         assert!(at.elapsed() < std::time::Duration::from_secs(2), "took {:?}", at.elapsed());
         assert_eq!(r["restored"], true);
         assert!(r["phrase"].is_null(), "a restored wallet's words aren't sent back");
@@ -509,22 +524,22 @@ mod words_tests {
         let t = crate::sitesvc::tests::setup();
         let node = &t.node;
         // No wallet yet: the words become this arcade's own wallet.
-        let r = add_words(node, &A.to_uppercase()).unwrap();
+        let r = add_words(node, &A.to_uppercase(), None).unwrap();
         assert_eq!((r["own"].as_bool(), r["added"].as_bool()), (Some(true), Some(true)));
         assert_eq!(node.app.phrase().unwrap(), A);
-        assert!(add_words(node, "abandon abandon abandon").is_err());
+        assert!(add_words(node, "abandon abandon abandon", None).is_err());
         // Another account's words: added beside it and used.
-        let r = add_words(node, &format!("  {B} ")).unwrap();
+        let r = add_words(node, &format!("  {B} "), None).unwrap();
         assert_eq!((r["own"].as_bool(), r["added"].as_bool()), (Some(false), Some(true)));
         let id = r["account"]["id"].as_str().unwrap().to_string();
         assert_eq!(node.app.active_account(), id);
         assert_eq!(node.app.phrase().unwrap(), B);
         assert_eq!(list(node).as_array().unwrap().len(), 2);
         // Words already here switch to that account; nothing is added twice.
-        let r = add_words(node, A).unwrap();
+        let r = add_words(node, A, None).unwrap();
         assert_eq!((r["own"].as_bool(), r["added"].as_bool()), (Some(true), Some(false)));
         assert_eq!(node.app.active_account(), "");
-        let r = add_words(node, B).unwrap();
+        let r = add_words(node, B, None).unwrap();
         assert_eq!(r["added"].as_bool(), Some(false));
         assert_eq!(node.app.active_account(), id);
         assert_eq!(list(node).as_array().unwrap().len(), 2);
