@@ -1046,6 +1046,10 @@ fn coins_first<T: Copy, K: PartialEq>(mut work: Vec<(T, u8)>, key: impl Fn(T) ->
 
 /// Units the sealing run takes at a time before it saves where it is.
 const SEAL_BATCH: u64 = 1_000;
+/// And bytes: a batch ends once its units pass this (at least one unit always goes). A run of heavy ord blocks
+/// held 41 GB in 828 heights, and the sealer keeps a few copies of a batch in memory: eight out-of-memory stops
+/// in a row on a contributor's arcade (Dogecoin, December 2026).
+const SEAL_BATCH_BYTES: usize = 1 << 30;
 
 /// Seal what is settled of a family into its open segment, closing segments as ranges fill them, until it's caught up
 /// (or a few minutes have passed: the next round goes on). Whether it caught up.
@@ -1079,10 +1083,18 @@ fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u6
         let to = settled.min(range_end).min(next + SEAL_BATCH - 1);
         crate::arcseal::set_sealing_at(format!("{} {what} {next}..={to}", p.key), 0, to - next + 1, (p.key.to_string(), family, next, to));
         let mut units = Vec::with_capacity((to - next + 1) as usize);
+        let mut bytes = 0usize;
         for h in next..=to {
-            units.push(walk.get(h as u32).ok_or_else(|| format!("{} {what} {h} isn't here", p.name))?);
+            if bytes >= SEAL_BATCH_BYTES {
+                break;
+            }
+            let u = walk.get(h as u32).ok_or_else(|| format!("{} {what} {h} isn't here", p.name))?;
+            bytes += u.len();
+            units.push(u);
         }
+        let to = next + units.len() as u64 - 1;
         open.append(&me, &units)?;
+        drop(units);
         let t1 = std::time::Instant::now();
         if let Some(r) = close_then_prune(open, full, to == range_end, |o| o.close(node, net, &me), prune)? {
             eprintln!("arc: sealed {} {what} {}..={} ({} leaves, {} bytes), block by block; closed in {:.1} s, then its plain copy pruned", r.chain, r.first, r.last, r.leaves, r.bytes, t1.elapsed().as_secs_f64());
