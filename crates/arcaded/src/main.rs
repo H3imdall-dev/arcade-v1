@@ -375,6 +375,12 @@ fn stop_cleanly_on_signal(node: Arc<Node>) {
                 STOP_ASKED.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             if STOP_ASKED.load(std::sync::atomic::Ordering::SeqCst) {
+                // An ord index build in bulk ends after its current write, which saves where it is; before
+                // anything else, so that write isn't refused under it.
+                let deadline = stop_deadline();
+                if !ixinitsvc::stop_all_and_wait(deadline / 2) {
+                    eprintln!("arcaded: stopping: an index build was still writing after {}s; its next start reads the stored keys again", (deadline / 2).as_secs());
+                }
                 // Stop connecting blocks first; a batch already writing finishes (flush_coins
                 // waits for the write lock), then nothing new lands in a cache.
                 arcade_chaindb::db::STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -387,7 +393,6 @@ fn stop_cleanly_on_signal(node: Arc<Node>) {
                 // stop signal does (the JB20B waited for hours on a stuck chain, 2026-11-17).
                 let (done_tx, done_rx) = std::sync::mpsc::channel();
                 let n = node.clone();
-                let deadline = stop_deadline();
                 let batch_wait = (deadline / 2).max(arcade_chaindb::db::STOP_BATCH_WAIT);
                 let _ = std::thread::Builder::new().name("stop-flush".into()).spawn(move || {
                     let _ = done_tx.send(n.chain.flush_all_for_stop_within(batch_wait));
