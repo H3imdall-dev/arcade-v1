@@ -446,7 +446,7 @@ pub fn call_on(node: &Node, p: &'static arcade_chain::params::ChainParams, metho
         }
         // DigiDollar's open vaults as this arcade's scan holds them, for a borrower's health and its own vaults
         // (crate::ddmint::lent): [{"owner": x-only key hex}?] ->
-        //   {"height", "hash", "vaults", "collateral", "minted_cents", "mine": ["txid:vout", ...]}
+        //   {"node", "height", "hash", "vaults", "collateral", "minted_cents", "mine": ["txid:vout", ...]}
         "arcade_ddvaults" if matches!(p.key, "dgb" | "dgbtest") => {
             crate::ddmint::lent(node, p, param(0)["owner"].as_str()).map_err(|m| err(-1, m))
         }
