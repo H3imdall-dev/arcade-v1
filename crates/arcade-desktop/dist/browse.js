@@ -77,15 +77,19 @@
     if (!list || !list.length || chainsShown) return;
     chainsShown = true;
     $("b-chain").append(...list.map((c) => h("option", { value: c.key }, `${c.name} (${c.key}:)`)));
-    paintBar(lastWin);
+    syncChain();   // only the drop-down: the address box may hold something being typed
+  }
+  // The drop-down follows the shown address's chain prefix ("dgbtest:x.dgb" → dgbtest).
+  function syncChain() {
+    const pre = (cur || "").match(/^([a-z0-9]+):(?=\S*\.)/i), sel = $("b-chain");
+    const want = pre ? pre[1].toLowerCase() : "";
+    sel.value = [...sel.options].some((o) => o.value === want) ? want : "";
   }
   let lastWin = null;
   function paintBar(winPath) {
     lastWin = winPath;
     $("b-q").value = cur || "";
-    const pre = (cur || "").match(/^([a-z0-9]+):(?=\S*\.)/i), sel = $("b-chain");
-    const want = pre ? pre[1].toLowerCase() : "";
-    sel.value = [...sel.options].some((o) => o.value === want) ? want : "";
+    syncChain();
     $("b-back").disabled = !back.length; $("b-fwd").disabled = !fwd.length;
     $("b-mark").disabled = !cur; $("b-mark").textContent = cur && marks.includes(cur) ? "★" : "☆";
     $("b-mark").title = cur && marks.includes(cur) ? "Remove the bookmark" : "Bookmark this";
