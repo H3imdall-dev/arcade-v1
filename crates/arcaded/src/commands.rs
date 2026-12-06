@@ -138,8 +138,8 @@ cmds! {
     "swap.book" Public "" "Every open swap order of this arcade and the arcades linked to it (any leg for any leg, across chains).";
     "swap.place" Local "give, get, key?, payout?, maker_fee?" "Place a swap order (give a leg, get a leg). key {chain: secret hex} and payout {chain: address}: an order run with its own key for somebody else (a website visitor), its result paid to them; kept here, never shared. maker_fee {bps <= 500, to: {chain: address}}: the maker's operator's fee, paid in what the maker gives.";
     "swap.release" Local "order" "Give back an open order placed with its own key: cancelled, its key and payout addresses forgotten here.";
-    "swap.quote" Admin "node, order, taker" "For a taker outside this arcade (a website visitor whose browser signs): ask the maker's arcade to hold its order for this taker (this arcade's name plus the visitor's reference) and give its terms, keys, lock time and whether its lock is sized.";
-    "swap.told" Admin "node, order, hash, taker, taker_keys, taker_time, taker_height?, taker_lock" "For a taker outside this arcade: tell the maker's arcade the taker's lock is on the chain; it checks it on its own copy and locks its side.";
+    "swap.quote" Admin "node, order, taker, spend?" "For a taker outside this arcade (a website visitor whose browser signs): ask the maker's arcade to hold its order for this taker (this arcade's name plus the visitor's reference) and give its terms, keys, lock time, whether its lock is sized and `spend`: the fee each lock holds for its claim on a chain where that isn't the fixed 0.01 coin. `spend: true` says the page locks by that term; without it such an order gives no quote.";
+    "swap.told" Admin "node, order, hash, taker, taker_keys, taker_time, taker_height?, taker_lock, spend?" "For a taker outside this arcade: tell the maker's arcade the taker's lock is on the chain; it checks it on its own copy and locks its side. `spend`: the quote's fee term, as the taker locked by it.";
     "swap.letgo" Admin "node, order, taker" "For a taker outside this arcade whose lock step failed before anything was sent: let go of its hold on the order, so a retry or another taker needn't wait it out.";
     "swap.status" Admin "node, hash" "For a taker outside this arcade: the maker's side of a swap (its step and its lock).";
     "tx.broadcast" Post "hex, chain?" "Send a transaction signed elsewhere (a website user's browser): every input must spend a coin this arcade knows, outputs no more than inputs; pooled here and sent to the coin's network.";
@@ -792,6 +792,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("secret", "string", "A WIF key or 12 words (local only)."),
     ("segment", "string", "A segment id (64 hex); for fog.keep and fog.forget a blob segment by name, P#n or T#n (as explorer.arc_blobs gives it)."),
     ("send", "boolean", "true signs and broadcasts; absent or false only builds and shows it (nothing signed)."),
+    ("spend", "boolean|object", "A swap's claim-fee term: true to ask for it with a quote, or the quote's own {chain: units} when telling of a lock."),
     ("service", "string", "A service name."),
     ("session", "string", "A session id."),
     ("set", "object", "Settings to set."),

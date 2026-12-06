@@ -124,8 +124,13 @@ fn push_item(s: &mut Vec<u8>, item: &[u8]) {
 
 /// One coin out of the lock, the whole of it less the fee, to `to` (htlc.pay_out with no operator outputs).
 pub fn pay_out(coins: &[(OutPoint, u64)], to: &[u8], fee: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    pay_out_least(coins, to, fee, DUST)
+}
+
+/// As [`pay_out`], the least payout `dust` (a chain whose own dust line is not 0.01 coin).
+pub fn pay_out_least(coins: &[(OutPoint, u64)], to: &[u8], fee: u64, dust: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
     let total: u64 = coins.iter().map(|c| c.1).sum();
-    let value = total.checked_sub(fee).filter(|v| *v >= DUST).ok_or("the lock holds too little to pay for its own spend")?;
+    let value = total.checked_sub(fee).filter(|v| *v >= dust).ok_or("the lock holds too little to pay for its own spend")?;
     Ok(vec![(value, to.to_vec())])
 }
 

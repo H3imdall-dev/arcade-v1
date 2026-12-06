@@ -152,12 +152,12 @@ fn payout(p: &ChainParams, o: Option<&Value>, own: Vec<u8>) -> Vec<u8> {
 /// The maker's operator fee on `p` for `amount` (the order's `maker_fee {bps, to: {chain: address}}`): Martin
 /// 2026-11-12, "the maker fee can be in the maker token": a share of what the maker gives, paid with its lock (for an
 /// inscription given, of the coins it gets, at its claim). None when there is none, or under the dust line.
-fn maker_fee(p: &ChainParams, o: Option<&Value>, amount: u64) -> Option<(u64, Vec<u8>)> {
+fn maker_fee(p: &ChainParams, o: Option<&Value>, amount: u64, dust: u64) -> Option<(u64, Vec<u8>)> {
     let f = &o?["maker_fee"];
     let bps = f["bps"].as_u64().filter(|b| *b > 0 && *b <= MAX_FEE_BPS)?;
     let to = arcade_ledger::address::script_for_address(p, f["to"][p.key].as_str()?)?;
     let fee = (amount as u128 * bps as u128 / 10_000) as u64;
-    (fee >= htlc::DUST).then_some((fee, to))
+    (fee >= dust).then_some((fee, to))
 }
 
 /// The maker fee in a token's own units (an arcade-ledger token: no dust line), to the operator's address on `p`.
@@ -560,25 +560,84 @@ pub(crate) fn fee_floor(p: &ChainParams) -> u64 {
     if soft_dust(p) { STEP_FEE / 3 } else { 0 }
 }
 
-/// Whether a swap may lock on `p`. A lock holds htlc::SPEND_FEE (0.01 coin) for its claim or refund and both sides
-/// check that amount, so it can't be made smaller on one side alone. Where 0.01 coin is the chain's own rate for a
-/// kB or less (the Dogecoin family, Kotia, DigiByte) and on the ARCADE chain that is the right size; elsewhere
-/// (Bitcoin, Litecoin, Bells, Junkcoin, ...) it is far above the chain's fee, so no new swap starts there until an
-/// order carries its chain's own fee. Asked only where a swap starts (place, quote, take): a swap already locked
-/// still claims and refunds.
-pub(crate) fn fee_rule_ok(p: &ChainParams) -> Result<(), String> {
-    if by_height(p) || crate::coinsend::fee_policy(p).fallback_per_kb >= htlc::SPEND_FEE {
-        return Ok(());
-    }
-    Err(format!("swaps are not offered on {} yet: each lock would pay a fixed 0.01 {} to the network for its claim or refund, far above that chain's own fee. Nothing was locked", p.name, crate::explorer::unit(p)))
+/// Bytes a claim or refund of a coin lock is at most: the lock's input (a signature, the secret and the lock's
+/// script: about 260) and two outputs (the payout, and a maker fee when there is one).
+const SPEND_SIZE: u64 = 350;
+
+/// Chains where every lock holds the fixed htlc::SPEND_FEE (0.01 coin) for its claim or refund, as every arcade
+/// before v0.1.208 locks and checks: the Dogecoin family and Kotia (0.01 coin is their fee for a started kB), DigiByte
+/// (0.01 DGB a kB) and the ARCADE chain. Named one by one, so retuning a chain's fee policy never moves a chain in or
+/// out. Everywhere else (Bitcoin, Litecoin, Bells, Junkcoin, ...) 0.01 coin is far above the chain's fee, and a
+/// swap's locks hold the fee the swap itself names ([`spend_term`]).
+pub(crate) fn fixed_spend(p: &ChainParams) -> bool {
+    by_height(p) || soft_dust(p) || matches!(p.key, "kot" | "dgb" | "dgbtest")
 }
 
-/// Whether a lock of `leg` could be paid out again. A coin lock holds the amount and htlc::SPEND_FEE, and its claim
-/// or refund pays the amount out only when that is htlc::DUST (0.01 coin) or more (htlc::pay_out): under it neither
-/// can be built, and the coins would stay in the lock. Asked where a swap starts, as [`fee_rule_ok`].
+/// What this arcade names as a lock's claim or refund fee on `p`: htlc::SPEND_FEE where that is fixed, else the
+/// chain's own rate for [`SPEND_SIZE`] bytes (7,000 sat on Bitcoin, where 0.01 BTC was held before).
+pub(crate) fn spend_fee(node: &Node, p: &ChainParams) -> u64 {
+    if fixed_spend(p) { htlc::SPEND_FEE } else { arcade_wallet::tx::fee_for_size(p, SPEND_SIZE, fee_kb(node, p).0) }
+}
+
+/// The least a payout out of a lock on `p` may be: htlc::DUST (0.01 coin) where the fee is fixed, else the chain's own.
+fn spend_dust(p: &ChainParams) -> u64 {
+    if fixed_spend(p) { htlc::DUST } else { crate::coinsend::fee_policy(p).dust }
+}
+
+/// The fee term of a swap of `o`: {chain key: units} for each leg's chain whose fee is not fixed, as `named` (the
+/// maker's quote, echoed by the taker when it tells of its lock) says. Both sides lock, check and spend by these
+/// numbers, kept in the swap's record (`spend`), so a later change of a chain's fee policy on one side can't part
+/// them. Refused when a chain's fee isn't named (the other arcade is older than v0.1.208 and would lock and check
+/// 0.01 coin) or is under the chain's relay floor or over ten times what this arcade would name. With `named` None:
+/// what this arcade names itself.
+fn spend_term(node: &Node, o: &Value, named: Option<&Value>) -> Result<Value, String> {
+    let mut out = serde_json::Map::new();
+    for leg in [&o["give"], &o["get"]] {
+        let p = leg_ok(node, leg)?;
+        if fixed_spend(p) {
+            continue;
+        }
+        let own = spend_fee(node, p);
+        let f = match named {
+            None => own,
+            Some(n) => {
+                let f = n[p.key].as_u64().ok_or_else(|| format!("the other arcade didn't name the fee its {} lock holds for its claim: it runs a version before v0.1.208, which would hold a fixed 0.01 {} there. Nothing was locked", p.name, crate::explorer::unit(p)))?;
+                let least = arcade_wallet::tx::fee_for_size(p, SPEND_SIZE, crate::coinsend::fee_policy(p).floor_per_kb);
+                if f < least || f > 10 * own {
+                    return Err(format!("the fee named for a {} lock's claim ({f}) is not one this arcade takes ({least} to {}). Nothing was locked", p.name, 10 * own));
+                }
+                f
+            }
+        };
+        out.insert(p.key.to_string(), json!(f));
+    }
+    Ok(Value::Object(out))
+}
+
+/// Whether a swap of `leg` may start. A coin or inscription lock holds the fee its swap names, on any chain. A token
+/// lock (a transfer note, a ledger token, DigiDollars) is still built around the fixed 0.01 coin, so it starts only
+/// where that is the chain's own size of fee ([`fixed_spend`]). Asked only where a swap starts (place, quote, take):
+/// a swap already locked still claims and refunds.
+pub(crate) fn fee_rule_ok(leg: &Value) -> Result<(), String> {
+    let Some(p) = leg["chain"].as_str().and_then(crate::chains::find) else { return Ok(()) };
+    if fixed_spend(p) || matches!(leg["kind"].as_str(), Some("coin" | "ord")) {
+        return Ok(());
+    }
+    Err(format!("token swaps are not offered on {} yet: each lock would pay a fixed 0.01 {} to the network for its claim or refund, far above that chain's own fee. Nothing was locked", p.name, crate::explorer::unit(p)))
+}
+
+/// Whether a lock of `leg` could be paid out again. A coin lock holds the amount and its claim's fee, and its claim
+/// or refund pays the amount out only when that is the chain's least payout or more (0.01 coin where the fee is
+/// fixed, htlc::pay_out): under it neither can be built, and the coins would stay in the lock. Asked where a swap
+/// starts, as [`fee_rule_ok`].
 pub(crate) fn coin_leg_ok(leg: &Value) -> Result<(), String> {
-    if leg["kind"] == "coin" && units(leg) < htlc::DUST {
-        return Err("a coin leg is at least 0.01 coin: a lock of less could be neither claimed nor refunded. Nothing was locked".into());
+    if leg["kind"] != "coin" {
+        return Ok(());
+    }
+    let least = leg["chain"].as_str().and_then(crate::chains::find).map_or(htlc::DUST, spend_dust);
+    if units(leg) < least {
+        let words = if least == htlc::DUST { "0.01 coin".to_string() } else { format!("{least} units") };
+        return Err(format!("a coin leg is at least {words}: a lock of less could be neither claimed nor refunded. Nothing was locked"));
     }
     Ok(())
 }
@@ -590,10 +649,10 @@ pub(crate) fn lock_cost(node: &Node, leg: &Value) -> u64 {
     let per_kb = fee_kb(node, p).0;
     let step = |ins: u64, outs: u64| arcade_wallet::tx::fee_for_size(p, 10 + 148 * ins + 32 * outs + 34, per_kb).max(fee_floor(p));
     match leg["kind"].as_str().unwrap_or("") {
-        "coin" => step(1, 1) + htlc::SPEND_FEE,
+        "coin" => step(1, 1) + spend_fee(node, p),
         // The inscription's coin and a fee coin in; the reserve is the claim's fee. On the Dogecoin family the
         // inscription's coin, under 0.01 as they nearly all are, adds the soft-dust 0.01 to the lock's fee (build_keys).
-        "ord" => step(2, 2) + if soft_dust(p) { SOFT_DUST } else { 0 } + RESERVE,
+        "ord" => step(2, 2) + if soft_dust(p) { SOFT_DUST } else { 0 } + if fixed_spend(p) { RESERVE } else { (2 * spend_fee(node, p)).max(spend_dust(p)) },
         // The ledger lock's coin, less the receiver's output.
         "token" => step(1, 2) + LEDGER_COIN - htlc::DUST,
         // The transfer note, the funding step (its small note output pays the soft-dust 0.01), the reveal, the reserve.
@@ -620,6 +679,12 @@ struct Spec {
     time: u32,
     /// The claim takes only a 32-byte secret (htlc::Htlc::sized): the maker's lock, when the maker said so.
     sized: bool,
+    /// What the lock holds for its claim or refund, and the least a payout out of it: the swap's own term on a chain
+    /// whose fee isn't fixed ([`spend_term`]), else htlc::SPEND_FEE and htlc::DUST.
+    fee: u64,
+    dust: u64,
+    /// An inscription lock's second coin, all of it the claim's fee (two inputs): RESERVE where the fee is fixed.
+    reserve: u64,
 }
 
 impl Spec {
@@ -773,8 +838,8 @@ fn lock_step(node: &Node, leg: &Value, spec: &Spec, st: &mut Value, o: Option<&V
     let ready = |k: &str| st[k].as_str().and_then(|x| Hash256::from_hex(x).ok()).is_some_and(|h| depth(node, p, &h) >= 1);
     match (kind, st["step"].as_str().unwrap_or("start")) {
         ("coin", "start") => {
-            let mut outs = vec![TxOutSpec { value: units(leg) + htlc::SPEND_FEE, script: script.clone() }];
-            if let Some((fee, to)) = maker_fee(p, o, units(leg)) {
+            let mut outs = vec![TxOutSpec { value: units(leg) + spec.fee, script: script.clone() }];
+            if let Some((fee, to)) = maker_fee(p, o, units(leg), spec.dust) {
                 outs.push(TxOutSpec { value: fee, script: to });
             }
             let tx = build(node, p, &sk, vec![], coins(node, p, &pk), outs, &own)?;
@@ -823,7 +888,7 @@ fn lock_step(node: &Node, leg: &Value, spec: &Spec, st: &mut Value, o: Option<&V
             let coin = own_ord_coin(node, p, &pk, leg["asset"].as_str().unwrap_or(""))?;
             let value = coin.value;
             let fee_coins: Vec<Utxo> = coins(node, p, &pk).into_iter().filter(|u| u.outpoint != coin.outpoint).collect();
-            let tx = build(node, p, &sk, vec![coin], fee_coins, vec![TxOutSpec { value, script: script.clone() }, TxOutSpec { value: RESERVE, script: script.clone() }], &own)?;
+            let tx = build(node, p, &sk, vec![coin], fee_coins, vec![TxOutSpec { value, script: script.clone() }, TxOutSpec { value: spec.reserve, script: script.clone() }], &own)?;
             st["txid"] = json!(send(node, p, &tx)?);
             st["vout"] = json!(0);
             st["step"] = json!("locked");
@@ -891,7 +956,7 @@ fn seen(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Result<bool, Strin
     }
     match kind {
         "coin" => {
-            if tx.outputs[vout].value < units(leg) + htlc::SPEND_FEE {
+            if tx.outputs[vout].value < units(leg) + spec.fee {
                 return Err("the lock holds less than agreed".into());
             }
         }
@@ -984,11 +1049,11 @@ fn spend(node: &Node, leg: &Value, spec: &Spec, st: &Value, secret: Option<&[u8]
         // The inscribed coin whole to this wallet (or the order's payout address) as output 0; the reserve is the fee.
         "token20" | "ord" => vec![(cs[0].1, payout(p, o, p2pkh_of(&pk)))],
         _ => {
-            let mut outs = htlc::pay_out(&cs, &payout(p, o, own.clone()), htlc::SPEND_FEE)?;
+            let mut outs = htlc::pay_out_least(&cs, &payout(p, o, own.clone()), spec.fee, spec.dust)?;
             // A maker that gave an inscription pays its fee from the coins it gets, as an output of this claim.
             if secret.is_some() && o.is_some_and(|o| o["give"]["kind"] == "ord") {
-                if let Some((fee, to)) = maker_fee(p, o, units(leg)) {
-                    if outs[0].0 >= fee + htlc::DUST {
+                if let Some((fee, to)) = maker_fee(p, o, units(leg), spec.dust) {
+                    if outs[0].0 >= fee + spec.dust {
                         outs[0].0 -= fee;
                         outs.push((fee, to));
                     }
@@ -1080,8 +1145,8 @@ fn maker_form(node: &Node, give: &Value, get_leg: &Value, said: Option<bool>) ->
 pub fn place(node: &Node, give: &Value, get_leg: &Value, opts: &Value) -> Result<Value, String> {
     let gp = leg_ok(node, give)?;
     let wp = leg_ok(node, get_leg)?;
-    fee_rule_ok(gp)?;
-    fee_rule_ok(wp)?;
+    fee_rule_ok(give)?;
+    fee_rule_ok(get_leg)?;
     coin_leg_ok(give)?;
     coin_leg_ok(get_leg)?;
     pair_ok(node, give, get_leg)?;
@@ -1361,16 +1426,23 @@ pub fn answer(node: &Node, peer: &str, q: &Value) -> Result<Value, String> {
             // held for the taker asking now, before anybody locks anything; another taker is told it is being taken.
             let mut o = get(node, "sorder", q["order"].as_str().unwrap_or("")).filter(|o| o["status"] == "open").ok_or("that order is not open")?;
             // An order placed before swaps asked for the chain's fee rule: refused before anybody locks.
-            fee_rule_ok(leg_ok(node, &o["give"])?)?;
-            fee_rule_ok(leg_ok(node, &o["get"])?)?;
+            fee_rule_ok(&o["give"])?;
+            fee_rule_ok(&o["get"])?;
             coin_leg_ok(&o["give"])?;
             coin_leg_ok(&o["get"])?;
+            // The fee each lock holds for its claim, on a chain where that isn't the fixed 0.01 coin: named here and
+            // echoed by the taker. A taker that doesn't say it reads the term ("spend": true) is older than
+            // v0.1.208 and would lock and check 0.01 coin: refused here, before anybody locks.
+            let spend = spend_term(node, &o, None)?;
+            if spend.as_object().is_some_and(|m| !m.is_empty()) && q["spend"] != true {
+                return Err("this order locks on a chain where each lock holds the chain's own fee for its claim, which takes an arcade on v0.1.208 or later. Nothing was locked".into());
+            }
             hold(node, &mut o, peer, q["taker"].as_str().unwrap_or(""))?;
             put(node, "sorder", &o);
             pair_ok(node, &o["give"], &o["get"])?;
             // "sized": this maker's lock takes only a 32-byte secret (an older taker doesn't know to look for it:
             // it never finds this side's lock, and both sides refund).
-            Ok(json!({"order": public_order(&o), "maker_keys": keys_for(node, &[&o["give"], &o["get"]], Some(&o), &order_account(node, &o))?, "maker_secs": maker_secs(), "sized": sized_on(node, &o["give"])}))
+            Ok(json!({"order": public_order(&o), "maker_keys": keys_for(node, &[&o["give"], &o["get"]], Some(&o), &order_account(node, &o))?, "maker_secs": maker_secs(), "sized": sized_on(node, &o["give"]), "spend": spend}))
         }
         // The taker it is held for lets go (its own lock step failed before anything was sent): open to others now,
         // and to this arcade again after LETGO_SECS, not the HOLD_SECS wait of a hold that ran out.
@@ -1418,8 +1490,21 @@ fn specs(s: &Value) -> Result<(Spec, Spec), String> {
         let h = crate::chains::find(s["order"][leg]["chain"].as_str().unwrap_or("")).is_some_and(by_height);
         s[if h { height } else { clock }].as_u64().unwrap_or(0) as u32
     };
-    let taker = Spec { hash, claimer: k("maker_keys", "get")?, refunder: k("taker_keys", "get")?, time: end("get", "taker_time", "taker_height"), sized: false };
-    let maker = Spec { hash, claimer: k("taker_keys", "give")?, refunder: k("maker_keys", "give")?, time: end("give", "maker_time", "maker_height"), sized: s["sized"] == true };
+    // The swap's own fee term on a chain it names one for (spend_term); the fixed 0.01 coin everywhere else, and for
+    // a swap begun before v0.1.208 on any chain.
+    let fees = |leg: &str| {
+        let ch = s["order"][leg]["chain"].as_str().unwrap_or("");
+        match (s["spend"][ch].as_u64(), crate::chains::find(ch)) {
+            (Some(f), Some(p)) => {
+                let dust = crate::coinsend::fee_policy(p).dust;
+                (f, dust, (2 * f).max(dust))
+            }
+            _ => (htlc::SPEND_FEE, htlc::DUST, RESERVE),
+        }
+    };
+    let ((tf, td, tr), (mf, md, mr)) = (fees("get"), fees("give"));
+    let taker = Spec { hash, claimer: k("maker_keys", "get")?, refunder: k("taker_keys", "get")?, time: end("get", "taker_time", "taker_height"), sized: false, fee: tf, dust: td, reserve: tr };
+    let maker = Spec { hash, claimer: k("taker_keys", "give")?, refunder: k("maker_keys", "give")?, time: end("give", "maker_time", "maker_height"), sized: s["sized"] == true, fee: mf, dust: md, reserve: mr };
     Ok((taker, maker))
 }
 
@@ -1447,6 +1532,8 @@ fn maker_begin(node: &Node, q: &Value) -> Result<Value, String> {
                        "taker_keys": q["taker_keys"], "taker_time": taker_time, "maker_time": now() + maker_secs(),
                        "taker_lock": q["taker_lock"], "maker_lock": {"step": "start"}, "step": "locking", "at": arcade_app::now(),
                        "sized": sized});
+    // The fee term the taker locked by: this maker's quote, echoed (spend_term checks it; none where every fee is fixed).
+    s["spend"] = spend_term(node, &o, Some(&q["spend"]))?;
     // On the ARCADE chain: the taker's height must last 3 times the order's time even with blocks twice as fast as
     // lately; this side's own lock ends at the height of 1 time (see by_height).
     let gp = leg_ok(node, &o["get"])?;
@@ -1487,7 +1574,7 @@ fn ask(node: &Node, peer: &str, q: Value) -> Result<Value, String> {
 /// `shown`: the order's legs as the person saw them ({give, get}); the maker's terms now must be exactly those, or
 /// nothing is locked (a maker can't swap in other terms between the card and the Approve).
 pub fn take(node: &Node, maker: &str, order: &str, shown: Option<&Value>) -> Result<Value, String> {
-    let quote = ask(node, maker, json!({"op": "squote", "chain": "dgbtest", "order": order, "taker": node.id_hex()}))?;
+    let quote = ask(node, maker, json!({"op": "squote", "chain": "dgbtest", "order": order, "taker": node.id_hex(), "spend": true}))?;
     // Stopped before anything is locked: the hold is let go, so a retry (or another taker) needn't wait it out.
     take_quoted(node, maker, shown, &quote).inspect_err(|_| {
         let _ = ask(node, maker, json!({"op": "sletgo", "chain": "dgbtest", "order": order, "taker": node.id_hex()}));
@@ -1502,10 +1589,13 @@ fn take_quoted(node: &Node, maker: &str, shown: Option<&Value>, quote: &Value) -
         }
     }
     // An older maker's order on a chain where a lock's fixed 0.01 fee is not the chain's own: nothing is locked.
-    fee_rule_ok(leg_ok(node, &o["give"])?)?;
-    fee_rule_ok(leg_ok(node, &o["get"])?)?;
+    fee_rule_ok(&o["give"])?;
+    fee_rule_ok(&o["get"])?;
     coin_leg_ok(&o["give"])?;
     coin_leg_ok(&o["get"])?;
+    // The fee each lock holds for its claim where it isn't the fixed 0.01 coin, as the maker's quote names it: an
+    // older maker names none (it would lock and check 0.01 coin), and nothing is locked.
+    let spend = spend_term(node, &o, Some(&quote["spend"]))?;
     confirmable(node, &o["give"])?;
     confirmable(node, &o["get"])?;
     // A maker's ARCADE lock that takes a 32-byte secret only is claimed from rules version 7 (OP_SIZE): before it, as
@@ -1522,7 +1612,7 @@ fn take_quoted(node: &Node, maker: &str, shown: Option<&Value>, quote: &Value) -
     let account = node.app.active_account();
     let mut s = json!({"id": id, "role": "taker", "order": o, "peer": maker, "secret": hex::encode(secret), "maker_keys": quote["maker_keys"],
                    "taker_keys": keys_for(node, &[&o["give"], &o["get"]], None, &account)?, "account": account, "taker_time": now() + f * secs,
-                   "taker_lock": {"step": "start"}, "step": "locking", "at": arcade_app::now(), "sized": quote["sized"] == true});
+                   "taker_lock": {"step": "start"}, "step": "locking", "at": arcade_app::now(), "sized": quote["sized"] == true, "spend": spend});
     let gp = leg_ok(node, &o["get"])?;
     if by_height(gp) {
         s["taker_height"] = json!(height_for(node, gp, f * secs));
@@ -1544,7 +1634,9 @@ pub fn outside(node: &Node, op: &str, req: &Value) -> Result<Value, String> {
     }
     let taker = format!("{}:{r}", node.id_hex());
     match op {
-        "quote" => ask(node, maker, json!({"op": "squote", "chain": "dgbtest", "order": req["order"], "taker": taker})),
+        // `spend`: the visitor's page reads the quote's fee term and locks by it (swaps::spend_term); a page that
+        // doesn't say so gets no quote for an order on a chain whose claim fee isn't the fixed 0.01 coin.
+        "quote" => ask(node, maker, json!({"op": "squote", "chain": "dgbtest", "order": req["order"], "taker": taker, "spend": req["spend"] == true})),
         "told" => {
             let mut q = json!({"op": "slocked", "chain": "dgbtest", "order": req["order"], "hash": req["hash"], "taker": taker,
                                "taker_keys": req["taker_keys"], "taker_time": req["taker_time"], "taker_lock": req["taker_lock"]});
@@ -1554,6 +1646,10 @@ pub fn outside(node: &Node, op: &str, req: &Value) -> Result<Value, String> {
             // The maker's lock form from the quote the visitor took (when the website says it).
             if let Some(sized) = req["sized"].as_bool() {
                 q["sized"] = json!(sized);
+            }
+            // The quote's fee term, as the visitor locked by it.
+            if req["spend"].is_object() {
+                q["spend"] = req["spend"].clone();
             }
             ask(node, maker, q)
         }
@@ -1618,7 +1714,7 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
                 }
                 let q = json!({"op": "slocked", "chain": "dgbtest", "order": s["order"]["id"], "hash": s["id"], "taker": node.id_hex(),
                                "taker_keys": s["taker_keys"], "taker_time": s["taker_time"], "taker_height": s["taker_height"], "taker_lock": s["taker_lock"],
-                               "sized": s["sized"] == true});
+                               "sized": s["sized"] == true, "spend": s["spend"]});
                 match ask(node, s["peer"].as_str().unwrap_or(""), q) {
                     Ok(_) => s["step"] = json!("waiting"),
                     Err(e) => s["last"] = json!(e),
@@ -1901,7 +1997,7 @@ mod own_key_tests {
         assert_eq!(pk, PublicKey::from_secret_key(SECP256K1, &arcade_wallet::SecretKey::from_slice(&sk).unwrap()));
         assert_eq!(payout(t.p, Some(&kept), vec![1]), arcade_ledger::address::script_for_address(t.p, &pay_to).unwrap());
         // 1% of 5 coins.
-        assert_eq!(maker_fee(t.p, Some(&kept), 500_000_000).map(|f| f.0), Some(5_000_000));
+        assert_eq!(maker_fee(t.p, Some(&kept), 500_000_000, htlc::DUST).map(|f| f.0), Some(5_000_000));
         // Released: cancelled, key forgotten.
         let r = release(&t.node, id).unwrap();
         assert_eq!(r["status"], "released");
@@ -2186,7 +2282,7 @@ mod fee_tests {
         // least for its size, and swaps go on there.
         let arc = arcade_arc::store::chain_params(&arcade_arc::params::TESTNET, &Hash256::ZERO);
         assert_eq!(fee_floor(arc), 0);
-        assert!(fee_rule_ok(arc).is_ok());
+        assert!(fixed_spend(arc) && spend_fee(&t.node, arc) == htlc::SPEND_FEE);
         let sk = arcade_wallet::SecretKey::from_slice(&[7; 32]).unwrap();
         let own = p2pkh_of(&PublicKey::from_secret_key(SECP256K1, &sk));
         let coin = Utxo { outpoint: OutPoint { txid: Hash256([9; 32]), vout: 0 }, value: 100_000_000, script: own.clone() };
@@ -2199,28 +2295,83 @@ mod fee_tests {
         assert!(paid * 1_000 >= arcade_arc::params::MIN_FEE_PER_KB * tx.encode_legacy().len() as u64);
     }
 
-    /// No swap starts on a chain where a lock's fixed 0.01-coin claim fee is not the chain's own size of fee.
+    /// A lock holds the fixed 0.01 coin for its claim only where that is the chain's own size of fee; elsewhere the
+    /// chain's own rate for a claim's size. A token lock is still built around 0.01 coin, so it starts only there.
     #[test]
-    fn a_swap_starts_only_where_the_lock_fee_is_the_chains_own() {
+    fn a_claim_fee_is_fixed_only_where_0_01_coin_is_the_chains_own() {
+        let t = crate::sitesvc::tests::setup();
         for key in ["doge", "pep", "peptest", "lky", "wjk", "flop", "shic", "kot", "dgb", "dgbtest"] {
-            assert!(fee_rule_ok(crate::chains::find(key).unwrap()).is_ok(), "{key}");
+            let p = crate::chains::find(key).unwrap();
+            assert!(fixed_spend(p) && spend_fee(&t.node, p) == htlc::SPEND_FEE && spend_dust(p) == htlc::DUST, "{key}");
+            // The list is the chains whose own rate for a kB is 0.01 coin or more (what v0.1.207 worked out).
+            assert!(crate::coinsend::fee_policy(p).fallback_per_kb >= htlc::SPEND_FEE, "{key}");
         }
-        for key in ["btc", "ltc", "bel", "jkc"] {
-            let e = fee_rule_ok(crate::chains::find(key).unwrap()).unwrap_err();
-            assert!(e.contains("swaps are not offered on") && e.contains("Nothing was locked"), "{e}");
+        for (key, fee) in [("btc", 7_000), ("ltc", 7_000), ("bel", 3_500), ("jkc", 70_000)] {
+            let p = crate::chains::find(key).unwrap();
+            assert!(!fixed_spend(p) && crate::coinsend::fee_policy(p).fallback_per_kb < htlc::SPEND_FEE, "{key}");
+            assert_eq!(spend_fee(&t.node, p), fee, "{key}");
+            assert!(fee_rule_ok(&json!({"chain": key, "kind": "coin"})).is_ok() && fee_rule_ok(&json!({"chain": key, "kind": "ord"})).is_ok());
+            let e = fee_rule_ok(&json!({"chain": key, "kind": "token20"})).unwrap_err();
+            assert!(e.contains("token swaps are not offered on") && e.contains("Nothing was locked"), "{e}");
         }
-        // Placing and taking (an older maker's order) are both refused, with the chain borrowed here.
+        assert!(fee_rule_ok(&json!({"chain": "doge", "kind": "token20"})).is_ok());
+    }
+
+    /// A swap with a leg on Litecoin: the maker's quote names the fee its locks hold for a claim, the taker checks
+    /// it and both lock, check and spend by it. An arcade that doesn't know the term (before v0.1.208) is refused
+    /// before anybody locks, as a taker and as a maker.
+    #[test]
+    fn a_swap_names_the_claim_fee_where_it_is_not_fixed() {
         let t = crate::sitesvc::tests::setup();
         crate::borrow::mark_for_test("ltc", true);
         let ltc = json!({"chain": "ltc", "kind": "coin", "asset": null, "amount": "100000"});
         let home = json!({"chain": t.p.key, "kind": "coin", "asset": null, "amount": "100000000"});
-        let placed = place(&t.node, &ltc, &home, &Value::Null);
-        let quote = json!({"order": {"id": "aa", "give": home, "get": ltc}, "maker_keys": {}, "maker_secs": 3600});
-        let taken = take_quoted(&t.node, "maker", None, &quote);
+        let run = || -> Result<(), String> {
+            let placed = place(&t.node, &ltc, &home, &Value::Null)?;
+            let id = placed["id"].as_str().unwrap().to_string();
+            // An older taker asks without saying it reads the term: no quote, no hold.
+            let old = answer(&t.node, "pc", &json!({"op": "squote", "order": id, "taker": "pc"})).unwrap_err();
+            assert!(old.contains("v0.1.208 or later") && old.contains("Nothing was locked"), "{old}");
+            assert!(get(&t.node, "sorder", &id).unwrap()["held_by"].as_str().unwrap_or("").is_empty());
+            // What the quote names (the quote itself needs a wallet's keys, which this test has none of).
+            let o = get(&t.node, "sorder", &id).unwrap();
+            let quote = json!({"order": public_order(&o), "maker_keys": {}, "maker_secs": 3600, "spend": spend_term(&t.node, &o, None)?});
+            assert_eq!(quote["spend"], json!({"ltc": 7_000}));
+            // The taker: an older maker's quote names no fee; one far off this arcade's own is refused too.
+            let mut q = quote.clone();
+            q["spend"] = Value::Null;
+            assert!(take_quoted(&t.node, "maker", None, &q).unwrap_err().contains("a version before v0.1.208"));
+            for bad in [300, 70_001, 1_000_000] {
+                q["spend"] = json!({"ltc": bad});
+                assert!(take_quoted(&t.node, "maker", None, &q).unwrap_err().contains("is not one this arcade takes"), "{bad}");
+            }
+            assert!(list(&t.node, "swap").is_empty());
+            // The term as the maker checks it when the taker tells of its lock.
+            assert_eq!(spend_term(&t.node, &o, Some(&json!({"ltc": 9_000})))?, json!({"ltc": 9_000}));
+            assert!(spend_term(&t.node, &o, Some(&Value::Null)).is_err());
+            Ok(())
+        };
+        let r = run();
         crate::borrow::mark_for_test("ltc", false);
-        assert!(placed.unwrap_err().contains("swaps are not offered on Litecoin"));
-        assert!(taken.unwrap_err().contains("swaps are not offered on Litecoin"));
-        assert!(list(&t.node, "sorder").is_empty() && list(&t.node, "swap").is_empty());
+        r.unwrap();
+        // Both locks' terms: the named fee and the chain's own dust on Litecoin, the fixed 0.01 coin on the home chain;
+        // a swap begun before v0.1.208 (no term) keeps 0.01 coin on both.
+        let k = hex::encode([2u8; 33]);
+        let mut s = json!({"id": hex::encode([5u8; 32]), "order": {"give": ltc, "get": home}, "maker_keys": {"ltc": k, t.p.key: k}, "taker_keys": {"ltc": k, t.p.key: k},
+                           "taker_time": 9, "maker_time": 8, "spend": {"ltc": 9_000}});
+        let (taker, maker) = specs(&s).unwrap();
+        assert_eq!((maker.fee, maker.dust, maker.reserve), (9_000, 1_000, 18_000));
+        assert_eq!((taker.fee, taker.dust, taker.reserve), (htlc::SPEND_FEE, htlc::DUST, RESERVE));
+        s["spend"] = Value::Null;
+        let (_, maker) = specs(&s).unwrap();
+        assert_eq!((maker.fee, maker.dust, maker.reserve), (htlc::SPEND_FEE, htlc::DUST, RESERVE));
+        // A claim out of a Litecoin lock of 100,000 and the named fee pays the 100,000 out; under the dust line, nothing.
+        let op = OutPoint { txid: Hash256([9; 32]), vout: 0 };
+        assert_eq!(htlc::pay_out_least(&[(op, 109_000)], &[0x51], 9_000, 1_000).unwrap()[0].0, 100_000);
+        assert!(htlc::pay_out_least(&[(op, 9_999)], &[0x51], 9_000, 1_000).is_err());
+        // A coin leg is at least the chain's own dust there, not 0.01 coin.
+        assert!(coin_leg_ok(&json!({"chain": "ltc", "kind": "coin", "amount": "1000"})).is_ok());
+        assert!(coin_leg_ok(&json!({"chain": "ltc", "kind": "coin", "amount": "999"})).unwrap_err().contains("at least 1000 units"));
     }
 
     /// A coin leg under 0.01 coin starts no swap: its lock (the amount and SPEND_FEE) could not pay for its own claim
@@ -2251,6 +2402,9 @@ mod fee_tests {
         assert_eq!(lock_cost(&t.node, &leg("doge", "ord")), 1_000_000 + SOFT_DUST + RESERVE);
         assert_eq!(lock_cost(&t.node, &leg("dgb", "ord")), 404_000 + RESERVE);
         assert!(lock_cost(&t.node, &leg("dgb", "coin")) > htlc::SPEND_FEE);
+        // Off the fixed-fee chains: the lock's own fee and the chain's fee for the claim, not 0.01 BTC.
+        assert_eq!(lock_cost(&t.node, &leg("btc", "coin")), 4_480 + 7_000);
+        assert_eq!(lock_cost(&t.node, &leg("btc", "ord")), arcade_wallet::tx::fee_for_size(crate::chains::find("btc").unwrap(), 10 + 296 + 64 + 34, 20_000) + 14_000);
         let place = json!({"op": "swap_place", "give": leg("doge", "coin"), "get": leg(t.p.key, "coin")});
         assert_eq!(crate::marketsvc::build_request(&t.node, &place, false).unwrap().1, 2_000_000);
     }

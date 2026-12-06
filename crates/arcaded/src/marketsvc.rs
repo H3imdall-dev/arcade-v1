@@ -799,8 +799,8 @@ fn leg_words(l: &Value) -> String {
 }
 
 fn swap_terms(node: &Node, m: &Value) -> Result<(String, Option<String>), String> {
-    // Refused before a card is drawn: a leg on a chain where a lock's fixed fee is not the chain's own (swaps::fee_rule_ok).
-    let fees_ok = |o: &Value| [&o["give"], &o["get"]].into_iter().filter_map(|l| l["chain"].as_str().and_then(crate::chains::find)).try_for_each(crate::swaps::fee_rule_ok);
+    // Refused before a card is drawn: a token leg on a chain where a lock's fixed fee is not the chain's own (swaps::fee_rule_ok).
+    let fees_ok = |o: &Value| [&o["give"], &o["get"]].into_iter().try_for_each(crate::swaps::fee_rule_ok);
     match m["op"].as_str().unwrap_or("") {
         "swap_place" => fees_ok(m).map(|_| (format!("a swap order: give {} for {}, locked by script on both chains when somebody takes it", leg_words(&m["give"]), leg_words(&m["get"])), None)),
         "swap_take" => {

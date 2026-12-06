@@ -518,14 +518,28 @@ On test chains only, between two test arcades in a private network, from test ac
   and ord legs. Live: PEP for DGB, DD for PEP, SWPT (a test PRC-20) for DGB, an inscription for PEP; refunds
   of each side after its time, a token lock and a ledger-token lock each returned to their owner.
 - **One taker at a time:** an order is held for the taker who asked for its terms; a second is refused.
-- **Swap fees per chain (2026-12-04).** A lock holds 0.01 coin for its claim or refund (`htlc::SPEND_FEE`), and
-  both sides check that amount, so one side alone can't make it smaller. 0.01 coin is the right size where it
-  is the chain's own rate for a kB or less: the Dogecoin family, Kotia, DigiByte, and the ARCADE chain. On
-  Bitcoin, Litecoin, Bells, Junkcoin and any chain with a smaller fee rule it is far too much (0.01 BTC for a
-  claim), so **no new swap starts with a leg on those chains**: placing an order, giving a quote for an older
-  order and taking one are all refused with "swaps are not offered on <chain> yet", before anything locks. A
-  swap already locked still claims and refunds. Offering them needs the lock's fee carried in the order, so
-  both arcades agree on it (a versioned term, as `sized` was): not done yet.
+- **Swap fees per chain (2026-12-04; the claim's fee per chain since v0.1.208).** A coin lock holds the amount
+  and the fee of its claim or refund, and the other side checks that amount, so one side alone can't make it
+  smaller. Where 0.01 coin is the chain's own rate for a kB or less (the Dogecoin family, Kotia, DigiByte) and
+  on the ARCADE chain, that fee is the fixed 0.01 coin (`htlc::SPEND_FEE`), as every version locks and checks
+  (`swaps::fixed_spend`, a list of chains by name). On every other chain (Bitcoin, Litecoin, Bells, Junkcoin,
+  ...) 0.01 coin is far too much (0.01 BTC for a claim), so **the swap names its own fee**:
+  - The maker's quote carries `spend`: {chain: units} for each leg's chain whose fee isn't fixed, the chain's
+    own rate for a claim's 350 bytes (`swaps::spend_fee`: 7,000 sat on Bitcoin and Litecoin). The taker takes
+    it only between the chain's relay floor and ten times its own figure, keeps it in the swap's record, and
+    echoes it when it tells of its lock; the maker checks it the same way and keeps it. Both sides lock, check
+    and spend by the record's number (`swaps::specs`), so a later change of a fee policy can't part them. The
+    least payout out of such a lock is the chain's own dust line, not 0.01 coin, and so is the least coin leg.
+  - An inscription lock's second coin (all of it the claim's fee, two inputs) is twice that fee there.
+  - **Older arcades are refused before anybody locks.** A taker asks for a quote with `spend: true`; one that
+    doesn't (before v0.1.208) gets no quote for such an order. A quote that names no fee (an older maker's) is
+    not taken. v0.1.207 refuses these chains by itself. The website's visitor path (`swap.quote`, `swap.told`)
+    passes `spend` through when the page gives it; a page that doesn't gets no quote for these orders.
+  - Token legs (transfer notes, ledger tokens) are still built around the fixed 0.01 coin, so they start only
+    on the fixed-fee chains ("token swaps are not offered on <chain> yet").
+  - A swap already locked, by any version, still claims and refunds by the amounts it was locked with.
+  - Not done: the fee is the chain's fixed policy rate (20 sat a byte on Bitcoin), not a live estimate, so a
+    claim can wait when Bitcoin's blocks are full; the ARCADE chain's claim still pays the fixed 0.01 ARCADE.
   - The transactions swaps, inscription sends and token sends build (`swaps::build`) no longer pay at least
     0.01 coin on every chain (since v0.1.206). That floor is the Dogecoin family's only; elsewhere, the ARCADE
     chain included (its pool asks 0.001 ARCADE per kB by the byte, and a lock pays twice that: 44,800 units),
