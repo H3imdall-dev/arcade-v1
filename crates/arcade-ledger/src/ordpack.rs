@@ -63,9 +63,17 @@ pub const ANCHOR_OFF: u64 = u64::MAX;
 pub const PACK_MIN: usize = 1_000;
 
 /// CONSENSUS: the height (of that chain) each chain's ord index records packs from, by chain key.
-/// Empty: no chain is scheduled yet. A release that schedules one sets its height here; an arcade
-/// that indexed past it with an older release rebuilds its ord index from there (the rows differ).
-pub const PACKS_FROM: &[(&str, u32)] = &[];
+/// A chain that isn't listed keeps per-inscription rows. Rows below a chain's height are unchanged,
+/// so segments sealed below it stay valid. An arcade that indexed past it with an older release
+/// still answers right (its loose rows form packs on their next move), but its journal from that
+/// height to its upgrade differs from a fresh build's, so its ord segments there won't match the
+/// listed ones until it rebuilds its ord index from that height.
+///
+/// Dogecoin from 5,780,000: the first 10,000-block ord segment where the change coin of
+/// `DDz1H7AcqPgmKzFEP3pBHW5b1GWuWEoAAP` (about 3.3 million inscriptions, about 995 MB of journal a
+/// move) makes ranges seal at 31 to 250+ GB (contributor's measurement, December 2026). A whole
+/// segment is either all per-inscription or all packed.
+pub const PACKS_FROM: &[(&str, u32)] = &[("doge", 5_780_000)];
 
 /// The height chain `p`'s ord index records packs from, if scheduled.
 pub fn packs_from(p: &ChainParams) -> Option<u32> {
@@ -179,5 +187,16 @@ mod tests {
         assert_eq!(parse_at(&loose), Some(At::Loose { txid: Hash256([1; 32]), vout: 2, off: 77 }));
         let iid = [4u8; 36];
         assert_eq!(member_of(&member_key(1, &id, 42, &iid)), Some((42, iid)));
+    }
+
+    #[test]
+    fn scheduled_on_dogecoin_only() {
+        let at = |k: &str| packs_from(arcade_chain::params::by_key(k).expect(k));
+        assert_eq!(at("doge"), Some(5_780_000));
+        // A whole ord segment (10,000 blocks) is either per-inscription or packed.
+        assert_eq!(5_780_000 % 10_000, 0);
+        for k in ["pep", "peptest", "dgb", "ltc", "btc", "shic", "wjk", "flop"] {
+            assert_eq!(at(k), None, "{k}");
+        }
     }
 }
