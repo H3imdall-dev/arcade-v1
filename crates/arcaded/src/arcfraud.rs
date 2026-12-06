@@ -267,6 +267,20 @@ fn watch(node: &Node) -> Result<(), String> {
             }
             // A holder that hands out nothing can't be checked against: its leaves are demanded on the chain (§2.4).
             let reachable = holders.iter().any(|peer| ask(peer, json!({"seg": hex::encode(l.id), "kind": "h", "first": 0, "count": 1})).is_some_and(|a| !a.1.is_empty()));
+            // On a merge-mined chain the same block can carry other, equally valid AuxPoW: the coin's own nodes don't
+            // agree byte for byte (Flopcoin 2026-12-06: blocks in 330000..=349999, 360000..=379999 and
+            // 580000..=599999 differed between its P2P peers). The listed form is taken over when every differing
+            // block is the same block (id, transactions) with a valid proof; ours, sealed already, is set aside.
+            if p.format.auxpow && reachable && adopt_due(&l.id) {
+                match adopt_listed(node, &net, p, &l.entry, &l.id, &holders) {
+                    Ok(n) => {
+                        eprintln!("arc: {} blocks {first}..={last}: took the listed form of {n} merge-mined block(s) (same blocks, other AuxPoW); sealing it", p.name);
+                        CHECKED.lock().unwrap().insert(l.id);
+                        continue;
+                    }
+                    Err(why) => eprintln!("arc: {} blocks {first}..={last}: the listed form not taken: {why}", p.name),
+                }
+            }
             // On a merge-mined chain one block can carry different, equally valid AuxPoW (its hash is the same), so a
             // root that differs from ours isn't a sign of a bad segment until the leaves show it; and an answered
             // demand silences this arcade for an audit period (ARCADE #11: the JB20B, for Flopcoin 539930). Ask the
@@ -449,6 +463,117 @@ fn investigate_coins(node: &Node, p: &arcade_chain::params::ChainParams, e: &blo
 }
 
 /// From one holder: the proof that the segment holds a header that isn't the source chain's, if it does.
+/// Listed segments the listed form was last tried for (once an hour each: a holder may be slow or away).
+static ADOPT_TRIED: Mutex<Option<HashMap<Hash, Instant>>> = Mutex::new(None);
+
+fn adopt_due(seg: &Hash) -> bool {
+    let mut m = ADOPT_TRIED.lock().unwrap();
+    let m = m.get_or_insert_with(HashMap::new);
+    if m.get(seg).is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
+        return false;
+    }
+    m.insert(*seg, Instant::now());
+    true
+}
+
+/// Is `theirs` the same block as `ours` (block `height`, id `id`) in another merge-mined form? Same header, the same
+/// transactions byte for byte, the same signature and trailing bytes; only the AuxPoW differs, and theirs proves the
+/// header's work under the chain's own rules.
+pub fn same_block_other_auxpow(p: &arcade_chain::params::ChainParams, height: u32, id: &Hash256, ours: &[u8], theirs: &[u8]) -> Result<(), String> {
+    let a = arcade_chain::Block::parse_with(ours, &p.format).map_err(|e| format!("block {height} here: {e}"))?;
+    let b = arcade_chain::Block::parse_with(theirs, &p.format).map_err(|e| format!("listed block {height}: {e}"))?;
+    if a.id != *id || b.id != *id {
+        return Err(format!("block {height}: another block (id)"));
+    }
+    if a.header.encode() != b.header.encode() || b.computed_merkle_root() != b.header.merkle_root {
+        return Err(format!("block {height}: another header or merkle root"));
+    }
+    if a.txs.len() != b.txs.len() || a.txs.iter().zip(&b.txs).any(|(x, y)| x.raw != y.raw) || a.sig != b.sig || a.extra != b.extra {
+        return Err(format!("block {height}: other transactions"));
+    }
+    let aux = b.auxpow.as_ref().ok_or_else(|| format!("listed block {height}: no AuxPoW"))?;
+    if !p.format.auxpow {
+        return Err("not a merge-mined chain".into());
+    }
+    arcade_chain::params::check_auxpow_proof(p, &b.header, b.id, aux, height).map_err(|e| format!("listed block {height}'s AuxPoW: {e}"))
+}
+
+/// The listed segment's bytes from one of its `holders`, run by run, each run checked against the listed root.
+fn listed_bytes(e: &block::CatalogEntry, seg: &Hash, holders: &[String]) -> Result<Vec<u8>, String> {
+    let leaves = e.bytes.div_ceil(DATA_LEAF as u64);
+    let mut data = Vec::with_capacity((leaves * DATA_LEAF as u64) as usize);
+    let mut first = 0u64;
+    'runs: while first < leaves {
+        let n = LEAVES_PER_RUN.min(leaves - first);
+        for peer in holders {
+            if let Some(run) = run_from(peer, seg, &e.root, e.bytes, first, n) {
+                for l in &run.leaves {
+                    data.extend_from_slice(l);
+                }
+                first += n;
+                continue 'runs;
+            }
+        }
+        return Err(format!("no holder handed out leaves {first}..{}", first + n));
+    }
+    data.truncate(e.bytes as usize);
+    Ok(data)
+}
+
+/// Take over a listed blocks segment's form of merge-mined blocks that differ from ours only in their AuxPoW. Only
+/// for a segment this arcade sealed in its own form already (the same heights, another root): its bytes are fetched
+/// from the holders (checked against the listed root), every block that differs is checked to be the same block with
+/// a valid proof, the listed form is sealed (its replica then counts for the listed segment), and ours is set aside.
+/// The number of blocks taken over.
+fn adopt_listed(node: &Node, net: &arcade_arc::params::Net, p: &'static arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, holders: &[String]) -> Result<usize, String> {
+    let mine = crate::arcseal::replicas(node, net);
+    let ours = mine
+        .iter()
+        .find(|r| r.chain == p.key && r.family == segment::FAMILY_BLOCKS && r.first == e.first && r.last == e.last && r.segment != *seg)
+        .cloned()
+        .ok_or("this arcade hasn't sealed those heights in its own form (sealing goes on first)")?;
+    if mine.iter().any(|r| r.segment == *seg) {
+        return Err("the listed form is sealed here already".into());
+    }
+    if crate::arcseal::sealing().is_some() {
+        return Err("a segment is being sealed: next round".into());
+    }
+    let data = listed_bytes(e, seg, holders)?;
+    let count = e.last - e.first + 1;
+    let block_bytes = e.bytes.checked_sub(segment::table_bytes(count)).ok_or("a listed segment smaller than its table")?;
+    let row = |h: u64| -> u64 {
+        let at = (block_bytes + (h - e.first) * segment::ROW) as usize;
+        u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
+    };
+    let span = |h: u64| -> Result<(usize, usize), String> {
+        let (s, t) = (row(h), if h == e.last { block_bytes } else { row(h + 1) });
+        (s <= t && t <= block_bytes).then_some((s as usize, t as usize)).ok_or_else(|| format!("a bad table row at {h}"))
+    };
+    let mut taken = 0;
+    for h in e.first..=e.last {
+        let (s, t) = span(h)?;
+        let here = crate::arcseg::unit_bytes(node, p, segment::FAMILY_BLOCKS, h as u32).ok_or_else(|| format!("block {h} isn't here"))?;
+        if here[..] == data[s..t] {
+            continue;
+        }
+        let id = node.chain.hash_at(p.chain_no, h as u32).map_err(|e| e.to_string())?.ok_or_else(|| format!("no block {h} here"))?;
+        same_block_other_auxpow(p, h as u32, &id, &here, &data[s..t])?;
+        taken += 1;
+    }
+    if taken == 0 {
+        return Err("no block differs (the roots made here are stale?)".into());
+    }
+    let r = crate::arcseal::seal_with(node, net, p, segment::FAMILY_BLOCKS, *seg, e.first, e.last, e.bytes, e.root, &mut |h| {
+        let (s, t) = span(h)?;
+        Ok(data[s..t].to_vec())
+    })?;
+    let aside = crate::arcseal::set_aside(node, net, &ours)?;
+    eprintln!("arc: {} {}..={}: sealed the listed form ({}); our own form set aside in {}", p.name, r.first, r.last, hex::encode(&r.segment[..8]), aside.display());
+    crate::arcseg::prune_sealed(node, p, e.first, e.last);
+    crate::arcseg::forget_roots(node, p, segment::FAMILY_BLOCKS, e.first, e.last);
+    Ok(taken)
+}
+
 fn investigate(node: &Node, p: &arcade_chain::params::ChainParams, e: &arcade_arc::block::CatalogEntry, seg: &Hash, peer: &str) -> Option<BadHeader> {
     // Their leaf hashes, page by page, and ours: where they first differ.
     let n = e.bytes.div_ceil(DATA_LEAF as u64);
@@ -662,5 +787,27 @@ mod tests {
         assert_eq!(first_difference(&[h(1), h(2), h(3)], &[h(1), h(2), h(3)]), None);
         assert_eq!(first_difference(&[h(1), h(2), h(3)], &[h(1), h(9), h(3)]), Some(1));
         assert_eq!(first_difference(&[h(1), h(2)], &[h(1), h(2), h(3)]), Some(2));
+    }
+
+    /// Flopcoin block 335,921 as its P2P peers handed it out (2026-12-06): another merge-mined form of it (an AuxPoW
+    /// byte changed) is the same block; a form whose proof doesn't hold, or with other transactions, isn't.
+    #[test]
+    fn a_merge_mined_block_in_another_form_is_the_same_block() {
+        let p = arcade_chain::params::by_key("flop").unwrap();
+        let real = include_bytes!("testdata/flop-335921.bin").to_vec();
+        let id = arcade_chain::Block::parse_with(&real, &p.format).unwrap().id;
+        assert_eq!(same_block_other_auxpow(p, 335_921, &id, &real, &real), Ok(()));
+        // A byte inside the parent coinbase's script (header 80, then the coinbase: version 4, 1 input, outpoint 36,
+        // script length 1): the same block, its proof no longer holding.
+        let mut other = real.clone();
+        other[80 + 4 + 1 + 36 + 1 + 2] ^= 1;
+        assert_eq!(arcade_chain::Block::parse_with(&other, &p.format).unwrap().id, id, "the id covers the header only");
+        assert_eq!(same_block_other_auxpow(p, 335_921, &id, &other, &real), Ok(()), "ours in another form: the listed one is taken");
+        assert!(same_block_other_auxpow(p, 335_921, &id, &real, &other).unwrap_err().contains("AuxPoW"), "a listed form whose proof fails");
+        // The last byte (the last transaction's lock time): other transactions.
+        let mut txs = real.clone();
+        *txs.last_mut().unwrap() ^= 1;
+        assert!(same_block_other_auxpow(p, 335_921, &id, &real, &txs).is_err());
+        assert!(same_block_other_auxpow(p, 335_921, &Hash256::ZERO, &real, &real).is_err(), "another block");
     }
 }

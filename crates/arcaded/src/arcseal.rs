@@ -187,6 +187,14 @@ pub fn sealing_at() -> Option<Busy> {
 /// for as long as it takes (run it on its own thread). The replica, or why not.
 #[allow(clippy::too_many_arguments)]
 pub fn seal(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: Hash, first: u64, last: u64, bytes: u64, root: Hash) -> Result<Replica, String> {
+    seal_with(node, net, p, family, segment, first, last, bytes, root, &mut |h| unit(node, p, family, h))
+}
+
+/// [`seal`] with the units given (height -> bytes) instead of read from this arcade's chain: a merge-mined block's
+/// listed form taken over from the segment's holders (crate::arcfraud::adopt_listed).
+#[allow(clippy::too_many_arguments)]
+pub fn seal_with(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: Hash, first: u64, last: u64, bytes: u64, root: Hash,
+                 units: &mut dyn FnMut(u64) -> Result<Vec<u8>, String>) -> Result<Replica, String> {
     let dir = dir_of(node, net, &segment);
     if let Some(r) = read_replica(&dir) {
         return Ok(r);
@@ -198,7 +206,7 @@ pub fn seal(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: Hash, 
         }
         *s = Some((hex::encode(segment), 0, bytes.div_ceil(DATA_LEAF as u64), Some((p.key.to_string(), family, first, last))));
     }
-    let r = seal_into(node, p, family, &dir, segment, first, last, bytes, root);
+    let r = seal_into(node, p, family, &dir, segment, first, last, bytes, root, units);
     *SEALING.lock().unwrap() = None;
     forget_cache();
     if r.is_err() {
@@ -208,7 +216,8 @@ pub fn seal(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: Hash, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn seal_into(node: &Node, p: &ChainParams, family: u8, dir: &std::path::Path, segment: Hash, first: u64, last: u64, bytes: u64, root: Hash) -> Result<Replica, String> {
+fn seal_into(node: &Node, p: &ChainParams, family: u8, dir: &std::path::Path, segment: Hash, first: u64, last: u64, bytes: u64, root: Hash,
+             units: &mut dyn FnMut(u64) -> Result<Vec<u8>, String>) -> Result<Replica, String> {
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(dir).map_err(io)?;
     let mask = arcade_arc::block::slot(&crate::arcsvc::defined_net().map(|d| d.0).ok_or("no ARCADE chain here")?, p.key, family, first);
@@ -219,7 +228,7 @@ fn seal_into(node: &Node, p: &ChainParams, family: u8, dir: &std::path::Path, se
         let mut f = std::io::BufWriter::new(std::fs::File::create(&data_path).map_err(io)?);
         use std::io::Write;
         for h in first..=last {
-            let u = unit(node, p, family, h)?;
+            let u = units(h)?;
             sizes.push(u.len() as u64);
             f.write_all(&u).map_err(io)?;
         }
@@ -934,6 +943,23 @@ pub struct Open {
 }
 
 /// <home>/arc/<net>: open/, sealed/ and quarantine/ are under it.
+/// A replica of ours replaced by another of the same heights (crate::arcfraud::adopt_listed): its folder is moved to
+/// <arc>/quarantine/ (never deleted), and the replica list is read again.
+pub fn set_aside(node: &Node, net: &Net, r: &Replica) -> Result<PathBuf, String> {
+    let q = arc_dir(node, net).join("quarantine");
+    std::fs::create_dir_all(&q).map_err(|e| format!("{}: {e}", q.display()))?;
+    let name = r.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "replica".into());
+    let mut to = q.join(format!("{name}-{}", arcade_app::now()));
+    let mut n = 1;
+    while to.exists() {
+        to = q.join(format!("{name}-{}-{n}", arcade_app::now()));
+        n += 1;
+    }
+    rename_retrying(&r.dir, &to, MOVE_TRIES, &mut fs_rename).map_err(|e| format!("setting {} aside: {e}", r.dir.display()))?;
+    forget_cache();
+    Ok(to)
+}
+
 fn arc_dir(node: &Node, net: &Net) -> PathBuf {
     node.home.join("arc").join(net.key)
 }

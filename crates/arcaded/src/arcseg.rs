@@ -654,6 +654,16 @@ fn kept_root(node: &Node, p: &ChainParams, family: u8, first: u64, last: u64, id
     Some((v["bytes"].as_u64()?, root))
 }
 
+/// A family's heights `first..=last` now read other bytes (a merge-mined block's listed form taken over,
+/// crate::arcfraud::adopt_listed): its root made here (kept on disk, and in memory) goes, and the family's cut is
+/// measured again (its range sizes may have changed).
+pub fn forget_roots(node: &Node, p: &ChainParams, family: u8, first: u64, last: u64) {
+    CUTS.lock().unwrap().remove(&(p.chain_no, family));
+    if let Some(id) = last_id(node, p, last) {
+        let _ = node.app.store.write(|w| w.del(arcade_app::META, &root_key(p, family, first, last, &id)));
+    }
+}
+
 fn keep_root(node: &Node, p: &ChainParams, family: u8, first: u64, last: u64, id: &str, bytes: u64, root: Hash) {
     let v = serde_json::json!({"bytes": bytes, "root": hex::encode(root)}).to_string();
     let _ = node.app.store.write(|w| w.put(arcade_app::META, &root_key(p, family, first, last, id), v.as_bytes()));
@@ -1130,7 +1140,7 @@ fn prune_closed(node: &Node, p: &'static ChainParams, family: u8, first: u64, la
 }
 
 /// After a segment is sealed: its blocks' plain bodies go (the sealed copy answers for them).
-fn prune_sealed(node: &Node, p: &'static ChainParams, first: u64, last: u64) -> u64 {
+pub(crate) fn prune_sealed(node: &Node, p: &'static ChainParams, first: u64, last: u64) -> u64 {
     let c = p.chain_no;
     let mut freed = 0;
     // Never a block a reorg may still undo (seal_work stays below the window too; this holds for every caller).
