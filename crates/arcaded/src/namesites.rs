@@ -230,9 +230,10 @@ fn chains(node: &Node) -> Vec<&'static ChainParams> {
     out
 }
 
-/// The ARCADE chain when this arcade runs it and indexes its .arcade names (ARCADE testnet only, never borrowed).
+/// The ARCADE chain when this arcade runs its own copy, and so indexes its .arcade names (ARCADE testnet only). Read
+/// from that index even while a borrowed copy answers for the chain (a restart, a short catch-up).
 pub fn arc_names_chain() -> Option<&'static ChainParams> {
-    crate::arcsvc::defined().filter(|p| arcade_ledger::arcnames::runs_on(p) && crate::arcsvc::runs(p) && !crate::arcsvc::borrowed(p))
+    crate::arcsvc::defined().filter(|p| arcade_ledger::arcnames::runs_on(p) && crate::arcsvc::runs(p))
 }
 
 /// A .arcade index item's (content type, bytes): an inline item's body, or a blob item's bytes (fetched from linked
