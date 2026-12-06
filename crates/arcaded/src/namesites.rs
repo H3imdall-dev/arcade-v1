@@ -365,6 +365,15 @@ fn mesh_page(node: &Node, address: &str) -> Result<(u16, Value), String> {
     Ok((200, out))
 }
 
+/// A site page that opens an App Store app: {"app": {"chain": <chain key>, "txid": <any version's txid>}}.
+fn app_page(v: &Value) -> Option<Value> {
+    let a = v.get("app")?;
+    let chain = a["chain"].as_str()?.trim().to_lowercase();
+    let txid = a["txid"].as_str()?.trim().to_lowercase();
+    let hex64 = txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit());
+    (hex64 && by_key(&chain).is_some()).then(|| json!({"chain": chain, "txid": txid}))
+}
+
 /// /r/site/<address>?chain=: (status, answer, the page itself when there is one).
 fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<sites::Page>) {
     let (name, path) = sites::split_address(address, true);
@@ -407,6 +416,14 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
         return (404, out, None);
     }
     let pages = page_fields(&mut out, &said["page"]);
+    // A door to an App Store app: the Browse tab opens it in its own app window (its saves, rooms and wallet go through
+    // the arcade as from the Apps tab), never inside the tab's sandboxed frame.
+    if let Some(app) = pages.get(&path).and_then(app_page) {
+        out["kind"] = json!("app");
+        out["app"] = app;
+        out["detail"] = json!(format!("{name} opens an app: open it from the Browse tab or the Apps tab."));
+        return (200, out, None);
+    }
     let Some(page) = pages.get(&path).and_then(sites::Page::from_json) else {
         out["detail"] = json!(format!("{name} has no page {path}."));
         return (404, out, None);
@@ -870,6 +887,16 @@ fn compared(node: &Node, id: &str, answers: &[(&'static ChainParams, Value)], de
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_page_names_a_known_chain_and_a_txid() {
+        let t = "1d2b7c4ed3a0ec423aef184706ce9ec05214e7c37db6eb9368a75c9cba47efaa";
+        assert_eq!(app_page(&json!({"app": {"chain": "PEPTEST", "txid": t.to_uppercase()}})), Some(json!({"chain": "peptest", "txid": t})));
+        assert_eq!(app_page(&json!({"app": {"chain": "nochain", "txid": t}})), None);
+        assert_eq!(app_page(&json!({"app": {"chain": "peptest", "txid": "abc"}})), None);
+        assert_eq!(app_page(&json!({"id": format!("{t}i0")})), None);
+        assert_eq!(app_page(&json!("text page")), None);
+    }
 
     #[test]
     fn close_names() {
