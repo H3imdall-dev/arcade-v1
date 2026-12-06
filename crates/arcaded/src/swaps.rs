@@ -523,7 +523,11 @@ pub(crate) fn build_keys(node: &Node, p: &ChainParams, keys: &[arcade_wallet::Se
     // The Dogecoin family's soft dust: each output under 0.01 adds 0.01 to the fee a peer asks before it relays the
     // transaction (the node's own RPC doesn't ask, so a short fee looks fine there and is dropped on the network).
     let soft = if soft_dust(p) { outs.iter().filter(|o| o.value > 0 && o.value < SOFT_DUST).count() as u64 * SOFT_DUST } else { 0 };
-    let fee = |n: usize| arcade_wallet::tx::fee_for_size(p, size(n), per_kb).max(STEP_FEE / 3) + soft;
+    // The 0.01 least fee is the Dogecoin family's too (what its peers relay). On Bitcoin and Litecoin, whose
+    // inscriptions sit on SegWit and Taproot addresses this can now send from, it would be 0.01 BTC or LTC a send:
+    // there the size and the chain's fee policy set the fee.
+    let least = if soft_dust(p) { STEP_FEE / 3 } else { 0 };
+    let fee = |n: usize| arcade_wallet::tx::fee_for_size(p, size(n), per_kb).max(least) + soft;
     for c in sorted {
         if have >= need + fee(ins.len()) + dust {
             break;

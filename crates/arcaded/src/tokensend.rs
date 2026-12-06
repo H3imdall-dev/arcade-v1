@@ -193,6 +193,22 @@ fn t20_send_from(node: &Node, chain: &str, tick: &str, amount: &str, to: &str, g
     let commit_fee = commit_in.saturating_sub(i.commit.outputs.iter().map(|o| o.value).sum());
     // The note's coin goes to the recipient with the tokens; the last send's fee is about a step's.
     let cost = commit_fee + STEP_FEE + POSTAGE + STEP_FEE / 3 + if soft_dust(p) { SOFT_DUST } else { 0 };
+    // Tokens on another of the wallet's addresses: the last step (the note's coin sent on) is paid by that address's
+    // own tag slot, so it is checked now. Found only at that step, the note was already paid for and the tokens sat
+    // in it until someone funded the slot.
+    if t.from_script != p2pkh_of(&t.pk) {
+        let (_, pk0) = wallet_key(node, p)?;
+        let legacy0 = p2pkh_of(&pk0);
+        let (_, own) = crate::coinsend::holder(node, p, &t.from_script, |s| Ok(script_coins(node, p, s, &legacy0)))?.ok_or("the address holding the tokens is not this wallet's")?;
+        let free: u64 = crate::ordsafe::keep_free(node, p, own.coins).iter().map(|u| u.value).sum();
+        let last = if soft_dust(p) { STEP_FEE / 3 + SOFT_DUST } else { arcade_wallet::tx::fee_for_size(p, 500, crate::coinsend::fee_policy(p).floor_per_kb.max(per_kb)) };
+        if free < last {
+            return Err(format!(
+                "{} holds the tokens but only {} {} it can spend, and the last step's fee (about {}) is paid from that address: send it some {} first. Nothing was sent",
+                t.from, arcade_ledger::amount::trimmed8(free), p.name, arcade_ledger::amount::trimmed8(last), p.name
+            ));
+        }
+    }
     let mut v = json!({"chain": p.key, "tick": t.tick, "amount": t.amount, "to": to.trim(), "from": t.from, "note": body, "cost": cost,
                        "steps": "a transfer note inscribed to your address, then its coin sent with the tokens once a block holds it"});
     if !go {

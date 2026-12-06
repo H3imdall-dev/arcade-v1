@@ -344,7 +344,7 @@ pub fn caution_for(t: Trust) -> Option<Value> {
     match t {
         Trust::Green => None,
         Trust::Yellow => Some(crate::shares::caution(t, "Only one arcade vouched that these coins carry no inscription. Double-check before sending: an inscription sent by mistake can't be taken back.")),
-        Trust::Grey => Some(crate::shares::caution(t, "No arcade could check these coins for inscriptions; they are spent because they are bigger than 0.01, the size inscriptions are sent in. If this wallet holds inscriptions, double-check before sending.")),
+        Trust::Grey => Some(crate::shares::caution(t, "No arcade could check these coins for inscriptions; they are spent because they are bigger than the coins inscriptions are sent in (0.01; on Bitcoin 0.0001). If this wallet holds inscriptions, double-check before sending.")),
         // Coins arcades disagree about stay out of sends, so none is ever spent.
         Trust::Red => Some(crate::shares::caution(t, "Arcades disagree whether these coins carry an inscription. Don't send until that is cleared up.")),
     }
