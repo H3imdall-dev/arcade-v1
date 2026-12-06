@@ -231,7 +231,10 @@ pub(crate) fn arc_coins(node: &Node, p: &ChainParams, script: &[u8]) -> Vec<Utxo
     if crate::arcsvc::borrowed(p) {
         // Borrowed (not installed, or installed and still catching up): the borrowed copy's coins, less those its
         // waiting transactions spend; confirmed ones only, as below (waiting change is added where it is wanted).
-        let mut out: Vec<Utxo> = crate::borrow::spendable(node, p, script).into_iter().filter(|u| crate::borrow::unspent_coin(node, p, &u.outpoint).is_some()).collect();
+        let mut out: Vec<Utxo> = crate::borrow::spendable(node, p, script).into_iter().filter(|u| crate::borrow::unspent_coin(node, p, &u.outpoint).is_some())
+            // An item coin (.arcade names, arcade_ledger::arcnames) when its index is kept here.
+            .filter(|u| !arcade_ledger::arcnames::runs_on(p) || !crate::arcsvc::runs(p) || arcade_ledger::arcnames::on_coin(&node.chain, p.chain_no, &u.outpoint.txid.to_hex(), u.outpoint.vout).is_empty())
+            .collect();
         out.sort_by(|a, b| b.value.cmp(&a.value));
         return crate::coinctl::unfrozen(node, p, out, |u| u.outpoint);
     }

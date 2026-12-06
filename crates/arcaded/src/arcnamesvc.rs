@@ -32,6 +32,9 @@ struct Me {
 
 fn me(node: &Node) -> Result<Me, String> {
     let p = chain()?;
+    if crate::arcsvc::borrowed(p) {
+        return Err("the ARCADE chain is catching up here (a borrowed copy answers meanwhile): try again in a minute".into());
+    }
     let (address, _, sk) = crate::arcledger::sender(node, p)?;
     let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
     let script = arcade_wallet::keys::p2pkh_script_for(&pk);
