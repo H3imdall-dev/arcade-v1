@@ -246,6 +246,8 @@ pub fn dispatch(node: &Node, req: &Value) -> Result<Value, String> {
     if crate::commands::find(cmd).is_none() {
         return Err(format!("unknown command {cmd:?}: rpc.help lists them"));
     }
+    // A send, push or upload of this arcade's own holds an update's restart off while it runs (ARCADE #26).
+    let _sending = crate::updater::holds_restart(cmd).map(crate::updater::sending_hold);
     if let Some(tag) = req["as"].as_str().filter(|_| cmd.starts_with("ledger.") || cmd.starts_with("a.") || cmd.starts_with("arc.blob_publish") || cmd == "arc.blob_upgrade" || cmd == "apps.publish" || cmd == "apps.transfer" || cmd == "apps.withdraw") {
         return crate::arcledger::with_sign_as(Some(tag.to_string()), || dispatch_inner(node, req));
     }
@@ -1640,7 +1642,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "update.status" => Ok(crate::updater::status(node)),
         "update.set" => crate::updater::set(node, req["on"] == true),
         "update.check" => crate::updater::check().map(|_| crate::updater::status(node)),
-        "update.now" => crate::updater::update_now(node.self_arc()),
+        "update.now" => crate::updater::update_now(node.self_arc(), req["force"] == true),
         "chains.rule_reports" => Ok(crate::rulecheck::reports(node, s("key").as_deref())),
         "chains.copy_verify" => {
             let key = s("key").ok_or("key required")?;

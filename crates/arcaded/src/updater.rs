@@ -59,6 +59,77 @@ const RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 /// The longest an installed update waits for the draw seed's proof (crate::arcsvc::seed_running): seed proofs took
 /// 15 to 56 minutes on the testnet's writers (2026-11-15/16).
 const SEED_WAIT: std::time::Duration = std::time::Duration::from_secs(70 * 60);
+/// The longest a restart waits for this arcade's own sends, pushes and uploads to finish (ARCADE #26): after that it
+/// restarts anyway, so nothing can hold an update off for ever.
+const QUIET_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// How long after the last such call ended the arcade still counts as busy: an upload is many calls in a row (a
+/// push sends its blobs one by one), and the gap between two of them isn't a quiet moment.
+const QUIET_GAP: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// What this arcade is sending right now: (calls under way by name, when the last one ended).
+fn sending() -> &'static Mutex<(Vec<&'static str>, Option<std::time::Instant>)> {
+    static S: OnceLock<Mutex<(Vec<&'static str>, Option<std::time::Instant>)>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// Held while a send, push or upload of this arcade's own runs (crate::api::dispatch takes it): an update that is in
+/// place waits for these before it restarts (ARCADE #26).
+pub struct Sending(&'static str);
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        let mut s = sending().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = s.0.iter().position(|w| *w == self.0) {
+            s.0.remove(i);
+        }
+        s.1 = Some(std::time::Instant::now());
+    }
+}
+
+/// The hold for command `cmd`, if it is one that sends something a restart would cut off.
+pub fn sending_hold(cmd: &'static str) -> Sending {
+    sending().lock().unwrap_or_else(|e| e.into_inner()).0.push(cmd);
+    Sending(cmd)
+}
+
+/// The commands a restart waits for: writes that go out as several transactions or upload data.
+pub fn holds_restart(cmd: &str) -> Option<&'static str> {
+    const HOLD: &[&str] = &["msg.send", "apps.publish", "ledger.repo_push", "arc.blob_publish", "arc.blob_publish_many", "arc.blob_publish_large", "arc.blob_upgrade"];
+    HOLD.iter().find(|c| **c == cmd).copied()
+}
+
+/// What still holds a restart off, at `now`: the calls under way, or "an upload that just sent a part" within
+/// QUIET_GAP of the last one. Empty: a quiet moment.
+fn busy_at(now: std::time::Instant) -> Vec<String> {
+    let s = sending().lock().unwrap_or_else(|e| e.into_inner());
+    if !s.0.is_empty() {
+        let mut names: Vec<String> = s.0.iter().map(|c| c.to_string()).collect();
+        names.sort();
+        names.dedup();
+        return names;
+    }
+    match s.1 {
+        Some(t) if now.saturating_duration_since(t) < QUIET_GAP => vec!["a send or upload that just ended (more may follow)".to_string()],
+        _ => Vec::new(),
+    }
+}
+
+/// Wait for a quiet moment, at most `most`; what was still under way when it gave up (empty: quiet).
+fn wait_quiet(most: std::time::Duration, step: std::time::Duration, mut say: impl FnMut(&[String])) -> Vec<String> {
+    let since = std::time::Instant::now();
+    let mut told = Vec::new();
+    loop {
+        let busy = busy_at(std::time::Instant::now());
+        if busy.is_empty() || since.elapsed() >= most {
+            return busy;
+        }
+        if busy != told {
+            say(&busy);
+            told = busy;
+        }
+        std::thread::sleep(step);
+    }
+}
 
 pub fn version() -> Option<&'static str> {
     option_env!("ARCADE_VERSION")
@@ -200,6 +271,9 @@ struct State {
     newest: Option<String>,
     error: Option<String>,
     installed: Option<String>,
+    /// While it waits for a quiet moment: what holds the restart off, and when (unix seconds) it restarts anyway.
+    holding: Vec<String>,
+    restart_by: Option<u64>,
 }
 
 fn st() -> &'static Mutex<State> {
@@ -252,6 +326,7 @@ pub fn status(node: &Node) -> Value {
         "version": version(), "on": on(node), "supported": unsupported().is_none(), "why_not": unsupported(),
         "newest": s.newest, "newer": newer, "last_check": if s.last_check == 0 { Value::Null } else { json!(s.last_check) },
         "doing": s.doing, "error": s.error, "installed": s.installed,
+        "holding": s.holding, "restart_by": s.restart_by,
         "every_minutes": EVERY_SECS / 60, "from": "the Arcade V1 network: releases of @arcade/arcade-v1 signed by Strawberry's release key",
     })
 }
@@ -312,7 +387,7 @@ fn work_dir(home: &std::path::Path) -> Result<std::path::PathBuf, String> {
 
 /// Check release `c` again (signature, hash, version, not a downgrade) and put it in place; then restart into it.
 /// A refusal is logged and leaves the installed programs untouched.
-fn install(node: &Node, c: &Candidate) -> Result<(), String> {
+fn install(node: &Node, c: &Candidate, force: bool) -> Result<(), String> {
     if let Some(why) = unsupported() {
         return Err(why);
     }
@@ -397,7 +472,24 @@ fn install(node: &Node, c: &Candidate) -> Result<(), String> {
                     std::thread::sleep(std::time::Duration::from_secs(5));
                 }
             }
+            // Nor in the middle of this arcade's own send, push or upload (ARCADE #26): a restart cuts an upload off
+            // and it has to be resumed. Wait for a quiet moment, at most QUIET_WAIT; "update now" with force doesn't.
+            if !force && !busy_at(std::time::Instant::now()).is_empty() {
+                let by = arcade_app::now() + QUIET_WAIT.as_secs();
+                {
+                    let mut s = st().lock().unwrap();
+                    s.doing = "waiting for sends to finish";
+                    s.restart_by = Some(by);
+                }
+                let _ = node.app.event("update", &format!("{tag} is in place: restarting once this arcade's sends and uploads finish (30 minutes at most)"));
+                let left = wait_quiet(QUIET_WAIT, std::time::Duration::from_secs(2), |busy| st().lock().unwrap().holding = busy.to_vec());
+                if !left.is_empty() {
+                    let _ = node.app.event("update", &format!("{tag}: still sending after 30 minutes ({}); restarting anyway", left.join(", ")));
+                }
+            }
             let mut s = st().lock().unwrap();
+            s.holding.clear();
+            s.restart_by = None;
             s.installed = Some(tag.to_string());
             s.doing = "restarting";
             s.error = None;
@@ -559,7 +651,9 @@ pub fn check() -> Result<(), String> {
 }
 
 /// "Update now": install the newest release if it is newer (in the background).
-pub fn update_now(node: Arc<Node>) -> Result<Value, String> {
+///
+/// `force`: restart as soon as it is in place, without waiting for this arcade's sends and uploads to finish.
+pub fn update_now(node: Arc<Node>, force: bool) -> Result<Value, String> {
     if let Some(why) = unsupported() {
         return Err(why);
     }
@@ -571,7 +665,7 @@ pub fn update_now(node: Arc<Node>) -> Result<Value, String> {
     };
     let n = node.clone();
     std::thread::Builder::new().name("update".into()).spawn(move || {
-        let _ = install(&n, &c);
+        let _ = install(&n, &c, force);
     }).map_err(|e| e.to_string())?;
     Ok(status(&node))
 }
@@ -597,7 +691,7 @@ pub fn start(node: Arc<Node>) {
                 continue;
             }
             if let Ok(Some(c)) = look() {
-                if install(&node, &c).is_ok() {
+                if install(&node, &c, false).is_ok() {
                     return;
                 }
             }
@@ -694,6 +788,52 @@ mod tests {
     }
 
     use super::*;
+
+    /// ARCADE #26: a restart waits for this arcade's own sends and uploads, and never for ever.
+    #[test]
+    fn a_restart_waits_for_a_quiet_moment_and_gives_up_in_time() {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap();
+        *sending().lock().unwrap() = Default::default();
+        let now = std::time::Instant::now;
+        let ms = std::time::Duration::from_millis;
+        assert!(busy_at(now()).is_empty());
+        // Only commands that send in several steps or upload hold it off.
+        assert_eq!(holds_restart("msg.send"), Some("msg.send"));
+        assert_eq!(holds_restart("ledger.repo_push"), Some("ledger.repo_push"));
+        assert_eq!(holds_restart("arc.blob_publish"), Some("arc.blob_publish"));
+        assert_eq!(holds_restart("wallet.send"), None);
+        assert_eq!(holds_restart("update.status"), None);
+        // Two calls under way: named once each; one ends, the other still holds.
+        let a = sending_hold("msg.send");
+        let b = sending_hold("arc.blob_publish");
+        let c = sending_hold("arc.blob_publish");
+        assert_eq!(busy_at(now()), vec!["arc.blob_publish".to_string(), "msg.send".to_string()]);
+        drop(a);
+        drop(b);
+        assert_eq!(busy_at(now()), vec!["arc.blob_publish".to_string()]);
+        // The wait gives up at its limit and says what was still under way.
+        let since = now();
+        let mut said = Vec::new();
+        let left = wait_quiet(ms(120), ms(10), |b| said.push(b.to_vec()));
+        assert_eq!(left, vec!["arc.blob_publish".to_string()]);
+        assert_eq!(said.len(), 1, "said once while nothing changed");
+        assert!(since.elapsed() >= ms(120) && since.elapsed() < ms(2000));
+        // The last call ended: still busy for QUIET_GAP (the next part of an upload may follow), quiet after it.
+        drop(c);
+        let ended = sending().lock().unwrap().1.unwrap();
+        assert_eq!(busy_at(ended + QUIET_GAP - ms(1)).len(), 1);
+        assert!(busy_at(ended + QUIET_GAP).is_empty());
+        // A call that ends while the restart waits lets it go on at once.
+        *sending().lock().unwrap() = Default::default();
+        let d = sending_hold("ledger.repo_push");
+        let t = std::thread::spawn(move || { std::thread::sleep(ms(80)); drop(d); sending().lock().unwrap().1 = None; });
+        let since = now();
+        assert!(wait_quiet(ms(5000), ms(10), |_| {}).is_empty());
+        assert!(since.elapsed() < ms(2000));
+        t.join().unwrap();
+    }
+
 
     #[test]
     fn versions() {
