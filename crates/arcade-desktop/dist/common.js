@@ -66,7 +66,7 @@ async function webInvoke(name, args = {}) {
   }
   if (name === "open_content") {
     const u = arcadeUrl(args.url);
-    const ok = String(u || "").startsWith(location.origin + "/") && /^\/(content\/[A-Za-z0-9]+|(app|ord)\/[a-z]+\/[A-Za-z0-9]+)$/.test(String(u).slice(location.origin.length));
+    const ok = String(u || "").startsWith(location.origin + "/") && /^\/(content\/[A-Za-z0-9]+|(app|ord)\/[a-z]+\/[A-Za-z0-9]+|site\/[a-z0-9]+\/[A-Za-z0-9._~%\/-]+)$/.test(String(u).slice(location.origin.length));
     if (!ok) throw "only content from this arcade opens here";
     window.open(u, "_blank", "noopener,popup,width=900,height=900");
     return;

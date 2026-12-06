@@ -1,0 +1,215 @@
+// Browse tab: on-chain sites by name, as a web browser shows websites. The address bar takes
+//   a name            frog.doge, yours.mesh, x.pepe/about (a page of its site); doge:frog.doge asks one chain only
+//   an inscription    <txid>i<n>, or chain:number (doge:12345)
+//   @tag              the Explorer's page for it
+// A name's site is a "mesh" record its holder inscribed (docs/APPCOMPAT.md gap 8, namesites.rs): each page is text,
+// HTML, or an inscription. An inscription page is usually an app: HTML that loads its other parts from /content/<id>
+// (recursive inscriptions), from any chain this arcade reads or asks on the mesh. Pages run as the Explorer runs
+// inscriptions: sandboxed (an opaque origin, scripts only), loading only this arcade's /content/.
+// Beside the page, the Explorer's view of it: chain, holder, claim, record, how far its bytes are vouched for.
+// Home lists every name with a site on every chain, newest first, with bookmarks and the places visited.
+"use strict";
+(() => {
+  const root = $("browse");
+  if (!root) return;
+  const MARKS = "arcade.browse.marks", SEEN = "arcade.browse.seen";
+  const load = (k) => { try { const v = JSON.parse(localStorage.getItem(k) || "[]"); return Array.isArray(v) ? v : []; } catch { return []; } };
+  const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* full or private */ } };
+  let marks = load(MARKS), seen = load(SEEN);
+  const back = [], fwd = [];
+  let cur = null, httpBase = null, built = false, dir = null, dirAt = 0, seq = 0;
+
+  const base = async () => {
+    if (httpBase === null) {
+      try { httpBase = arcadeUrl((await api("rpc.info")).url.replace(/\/rpc$/, "")); } catch { httpBase = ""; }
+    }
+    return httpBase;
+  };
+  const IID = /^[0-9a-f]{64}i\d+$/i;
+  const fmtN = (n) => n == null ? "" : Number(n).toLocaleString();
+  const shortId = (s) => s && s.length > 20 ? s.slice(0, 10) + "…" + s.slice(-8) : s || "";
+  const explorerAt = (page, id, chainKey) => () => openExplorer(page, id, chainKey);
+
+  // ---------- the bar ----------
+  function build() {
+    if (built) return;
+    built = true;
+    const btn = (id, label, title) => h("button", { id, class: "b-btn", title, "aria-label": title }, label);
+    root.append(
+      h("div", { class: "b-bar" },
+        btn("b-back", "◀", "Back"), btn("b-fwd", "▶", "Forward"), btn("b-reload", "⟳", "Reload"), btn("b-home", "⌂", "Home: every site"),
+        h("form", { id: "b-form", class: "b-addr" },
+          h("input", { id: "b-q", placeholder: "a name (frog.doge), an inscription id, chain:number…", autocomplete: "off", spellcheck: "false", "aria-label": "Address" }),
+          h("button", { class: "primary", type: "submit" }, "Go")),
+        btn("b-mark", "☆", "Bookmark this"), btn("b-win", "↗", "Open the page in its own window"), btn("b-side", "ⓘ", "Show or hide the details")),
+      h("div", { id: "b-body", class: "b-body" },
+        h("div", { id: "b-view", class: "b-view" }),
+        h("aside", { id: "b-info", class: "b-info" })));
+    $("b-form").addEventListener("submit", (ev) => { ev.preventDefault(); go($("b-q").value); });
+    $("b-back").onclick = () => { if (back.length) { fwd.push(cur); show(back.pop()); } };
+    $("b-fwd").onclick = () => { if (fwd.length) { back.push(cur); show(fwd.pop()); } };
+    $("b-reload").onclick = () => { if (cur != null) { dirAt = 0; show(cur); } };
+    $("b-home").onclick = () => go("");
+    $("b-mark").onclick = () => {
+      if (!cur) return;
+      marks = marks.includes(cur) ? marks.filter((m) => m !== cur) : [cur, ...marks].slice(0, 100);
+      save(MARKS, marks); paintBar();
+    };
+    $("b-side").onclick = () => $("b-body").classList.toggle("noinfo");
+  }
+  function paintBar(winPath) {
+    $("b-q").value = cur || "";
+    $("b-back").disabled = !back.length; $("b-fwd").disabled = !fwd.length;
+    $("b-mark").disabled = !cur; $("b-mark").textContent = cur && marks.includes(cur) ? "★" : "☆";
+    $("b-mark").title = cur && marks.includes(cur) ? "Remove the bookmark" : "Bookmark this";
+    const w = $("b-win");
+    w.disabled = !winPath || !httpBase;
+    w.onclick = () => invoke("open_content", { url: httpBase + winPath, title: cur || "Browse" }).catch((e) => alert(String(e)));
+  }
+
+  // ---------- going somewhere ----------
+  function go(addr) {
+    addr = String(addr || "").trim().replace(/^arcade:\/\//i, "");
+    if (addr === cur && addr) return show(addr);
+    if (cur !== null) back.push(cur);
+    fwd.length = 0;
+    return show(addr);
+  }
+  async function show(addr) {
+    build();
+    const my = ++seq;
+    cur = addr;
+    await base();
+    paintBar(null);
+    const view = $("b-view"), info = $("b-info");
+    const stale = () => my !== seq;
+    view.replaceChildren(h("div", { class: "x-empty x-loading" }, addr ? `Opening ${addr}…` : "Loading every site…"));
+    info.replaceChildren();
+    try {
+      let m;
+      if (!addr || addr === "home") await home(view, info, stale);
+      else if (addr.startsWith("@")) { openExplorer("tag", addr.slice(1)); view.replaceChildren(note(`${addr} opened in the Explorer.`)); }
+      else if (IID.test(addr)) await inscription(addr.toLowerCase(), null, view, info, stale);
+      else if ((m = addr.match(/^([a-z0-9]+):(\d+)$/i))) {
+        const i = await api("explorer.inscription", { chain: m[1].toLowerCase(), id: m[2] });
+        if (stale()) return;
+        await inscription(i.id, m[1].toLowerCase(), view, info, stale, i);
+      }
+      else if ((m = addr.match(/^([a-z0-9]+):(.+)$/i)) && m[2].includes(".")) await site(m[2], m[1].toLowerCase(), view, info, stale);
+      else if (addr.includes(".")) await site(addr, "", view, info, stale);
+      else view.replaceChildren(note(`"${addr}" isn't an address here. Type a name like frog.doge (or frog.doge/about), an inscription id (…i0), chain:number like doge:12345, or an @tag.`));
+    } catch (e) {
+      if (!stale()) view.replaceChildren(note(e.message || String(e), "bad"));
+    }
+  }
+  const note = (text, cls) => h("div", { class: "x-empty" + (cls ? " " + cls : "") }, text);
+  function remember(addr, title) {
+    seen = [{ a: addr, t: title || "", at: Date.now() }, ...seen.filter((s) => s.a !== addr)].slice(0, 30);
+    save(SEEN, seen);
+  }
+  // The page itself: sandboxed as the Explorer runs an inscription (scripts only, an opaque origin, only /content/).
+  function frame(path, title) {
+    return h("iframe", { class: "b-frame", src: httpBase + path, sandbox: "allow-scripts allow-pointer-lock", referrerpolicy: "no-referrer", title });
+  }
+  function trust(id) {
+    const out = h("span", { class: "faint" }, "checking…");
+    fetch(`${httpBase}/content/${id}`, { method: "HEAD" }).then((r) => {
+      const t = r.ok ? r.headers.get("X-Arcade-Trust") || "grey" : "red";
+      const why = !r.ok ? "Not shown: arcades on the mesh sent different bytes for it, or none could send them."
+        : t === "green" ? "Read from the chain (its own transactions, checked here), or two arcades sent the same."
+        : t === "yellow" ? "One arcade's word: its transactions couldn't be read here to check it."
+        : "Nobody vouched for it.";
+      out.replaceWith(vouchLine(t, why));
+    }).catch(() => out.replaceWith(h("span", { class: "faint" }, "—")));
+    return out;
+  }
+  const row = (k, v) => v === "" || v == null ? "" : h("div", { class: "b-kv" }, h("span", { class: "faint" }, k), h("span", {}, v));
+  const ilink = (id, chainKey, label) => id ? h("span", { class: "link mono", title: id, onclick: explorerAt("inscription", id, chainKey) }, label || shortId(id)) : "—";
+
+  // ---------- a name's site ----------
+  async function site(addr, chain, view, info, stale) {
+    const r = await api("explorer.browse", chain ? { address: addr, chain } : { address: addr });
+    if (stale()) return;
+    const ck = r.chain_key || chain;
+    if (r.status === 300) {
+      view.replaceChildren(h("div", { class: "b-choices" },
+        h("h2", { class: "x-h2" }, `${r.name} has a site on more than one chain`),
+        h("p", { class: "faint" }, "Each chain has its own winner of a name. Pick one:"),
+        ...(r.choices || []).map((c) => h("button", { class: "b-choice", onclick: () => go(`${c.chain_key || c.chain}:${r.name}${r.path && r.path !== "/" ? r.path : ""}`) },
+          h("b", {}, c.chain_key || c.chain), h("span", { class: "faint mono" }, " held by " + shortId(c.holder || ""))))));
+      return;
+    }
+    // The side panel: what the Explorer knows of the name and its site.
+    const pages = (r.paths || []).filter((p) => p !== r.path);
+    info.replaceChildren(
+      h("h3", {}, r.name || addr),
+      row("Chain", ck ? h("span", { class: "chip" }, ck) : ""),
+      row("Holder", r.holder ? h("span", { class: "link mono", title: r.holder, onclick: explorerAt("address", r.holder, ck) }, shortId(r.holder)) : ""),
+      row("Name claim", r.claim ? ilink(typeof r.claim === "string" ? r.claim : r.claim.id, ck) : ""),
+      row("Site record", r.page ? ilink(r.page, ck, r.number != null ? `#${fmtN(r.number)}` : null) : ""),
+      row("This page", r.inscription ? ilink(r.inscription, ck) : r.kind ? h("span", {}, r.kind === "text" ? "text in the record" : "HTML in the record") : ""),
+      r.inscription ? row("Bytes", trust(r.inscription)) : "",
+      pages.length ? h("div", { class: "b-pages" }, h("div", { class: "faint" }, "Other pages"), ...pages.map((p) => h("span", { class: "link mono", onclick: () => go(`${ck ? ck + ":" : ""}${r.name}${p === "/" ? "" : p}`) }, p))) : "",
+      r.name ? h("button", { class: "small", onclick: explorerAt("name", r.name, ck) }, "Name in the Explorer") : "");
+    if (r.status !== 200) {
+      const sug = (r.suggest || []).map((s) => h("span", { class: "link mono", onclick: () => go(s) }, s));
+      view.replaceChildren(h("div", { class: "x-empty" }, r.detail || "Not found.",
+        sug.length ? h("div", { class: "b-sug" }, "Did you mean ", ...sug.flatMap((s, k) => k ? [" or ", s] : [s]), "?") : "",
+        r.claim ? h("p", { class: "faint" }, "Its holder can make it a site: a \"mesh\" record naming a page for /, inscribed from the address that holds the name.") : ""));
+      return;
+    }
+    const path = r.inscription ? `/content/${r.inscription}` : r.url;
+    view.replaceChildren(frame(path, r.title || r.name));
+    remember(cur, r.title || r.name);
+    paintBar(path);
+  }
+
+  // ---------- an inscription on its own ----------
+  async function inscription(id, chainKey, view, info, stale, known) {
+    view.replaceChildren(frame(`/content/${id}`, id));
+    paintBar(`/content/${id}`);
+    remember(cur, "");
+    info.replaceChildren(h("h3", {}, "Inscription"),
+      row("Id", ilink(id, chainKey)), row("Bytes", trust(id)));
+    let i = known;
+    if (!i && chainKey) { try { i = await api("explorer.inscription", { chain: chainKey, id }); } catch { /* not readable here */ } }
+    if (stale() || !i) return;
+    info.append(row("Number", i.n != null ? `#${fmtN(i.n)}` : i.number != null ? `#${fmtN(i.number)}` : ""),
+      row("Chain", chainKey ? h("span", { class: "chip" }, chainKey) : ""),
+      row("Type", (i.ct || i.content_type || "").split(";")[0]),
+      row("Holder", i.owner ? h("span", { class: "link mono", title: i.owner, onclick: explorerAt("address", i.owner, chainKey) }, shortId(i.owner)) : ""));
+  }
+
+  // ---------- home: every site, bookmarks, visited ----------
+  async function home(view, info, stale) {
+    const placeList = (title, list, empty) => h("div", { class: "b-places" }, h("h3", {}, title),
+      list.length ? h("div", {}, ...list.map((a) => h("div", { class: "b-place" }, h("span", { class: "link mono", onclick: () => go(a) }, a)))) : h("div", { class: "faint" }, empty));
+    info.replaceChildren(placeList("Bookmarks", marks, "None yet: ☆ keeps a page here."), placeList("Visited", seen.map((s) => s.a), "Nothing yet."));
+    if (!dir || Date.now() - dirAt > 60000) {
+      try { dir = await api("explorer.browse_sites", { per: 200 }); dirAt = Date.now(); }
+      catch (e) { if (stale()) return; dir = null; view.replaceChildren(note(`The directory of sites isn't readable right now: ${e.message || e}`)); return; }
+    }
+    if (stale()) return;
+    const names = dir.names || [];
+    const filter = h("input", { class: "b-filter", placeholder: `Filter ${fmtN(dir.total)} sites…`, autocomplete: "off", spellcheck: "false" });
+    const grid = h("div", { class: "b-grid" });
+    const paint = () => {
+      const q = filter.value.trim().toLowerCase();
+      const hits = names.filter((n) => !q || String(n.name).includes(q) || String(n.title || "").toLowerCase().includes(q));
+      grid.replaceChildren(...(hits.length ? hits.map((n) => h("button", { class: "b-card", onclick: () => go(`${n.chain_key ? n.chain_key + ":" : ""}${n.name}`) },
+        h("b", {}, n.title || n.name), h("span", { class: "mono faint" }, n.name),
+        h("span", { class: "b-meta" }, h("span", { class: "chip" }, n.chain_key || n.chain), n.height ? h("span", { class: "faint" }, ` block ${fmtN(n.height)}`) : "")))
+        : [note(q ? "No site matches." : "No names have a site yet on the chains this arcade reads.")]));
+    };
+    filter.addEventListener("input", paint);
+    view.replaceChildren(h("div", { class: "b-home" },
+      h("h2", { class: "x-h2" }, "Sites on chain names"),
+      h("p", { class: "faint" }, "Every name with a site, on every chain this arcade reads or asks on the mesh, newest first. A site's pages are inscriptions; an app among them loads its other parts from the chain too."),
+      filter, grid));
+    paint();
+  }
+
+  // Opening the tab: home the first time, else where it was. Others open it at an address with window.arcadeBrowse.go.
+  document.querySelector('nav button[data-tab="browse"]')?.addEventListener("click", () => { if (cur === null) go(""); });
+  window.arcadeBrowse = { go: (addr) => { document.querySelector('nav button[data-tab="browse"]')?.click(); return go(addr); } };
+})();

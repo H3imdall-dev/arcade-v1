@@ -728,7 +728,7 @@
   }
   async function vName() {
     const n = await xapi("explorer.name", { chain: chain.key, name: arg });
-    return h("div", {}, crumbs(link("Names", "names"), n.name), head(n.name),
+    return h("div", {}, crumbs(link("Names", "names"), n.name), head(n.name, window.arcadeBrowse ? h("button", { class: "small", title: "Open this name's site in the Browse tab", onclick: () => window.arcadeBrowse.go(`${chain.key}:${n.name}`) }, "Open in Browse") : ""),
       table([["Reading"], ["Winning inscription"], ["Holder"]], n.readings.map((r) => ({ cells: [[r.rule], [link(`#${fmt(r.number)}`, "inscription", r.id)], [r.owner ? addrLink(r.owner, r.owner_tag) : "—"]] }))),
       h("p", { class: "x-note" }, "Each reading has its own winner: the lowest inscription number with that name. The holder is whoever holds the claim inscription now."));
   }
