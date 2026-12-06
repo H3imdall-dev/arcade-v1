@@ -553,8 +553,13 @@ fn ledger_indexers() -> [Arc<dyn arcade_chaindb::Indexer>; 2] {
 
 /// The ARCADE chain's other indexes as the ledger home (HOMECHAIN.md phase 3): posts, acts and messages. Not in the
 /// snapshot (Pepecoin testnet keeps those as history), so added beside the ledger and walked over the stored blocks.
-fn home_indexers() -> [Arc<dyn arcade_chaindb::Indexer>; 1] {
-    [Arc::new(arcade_ledger::messages::MessageIndexer)]
+/// On ARCADE testnet also its .arcade names (arcade_ledger::arcnames; never on mainnet while they are tried).
+fn home_indexers(p: &ChainParams) -> Vec<Arc<dyn arcade_chaindb::Indexer>> {
+    let mut v: Vec<Arc<dyn arcade_chaindb::Indexer>> = vec![Arc::new(arcade_ledger::messages::MessageIndexer)];
+    if arcade_ledger::arcnames::runs_on(p) {
+        v.push(Arc::new(arcade_ledger::arcnames::ArcNamesIndexer));
+    }
+    v
 }
 
 /// Carry the snapshot into the store's ledger (only rows not there yet) and note it there.
@@ -1756,8 +1761,8 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
     for ix in ledger {
         node.chain.add_indexer(p.chain_no, ix).map_err(db_err)?;
     }
-    let home_names: Vec<&'static str> = home_indexers().iter().map(|ix| ix.name()).collect();
-    for ix in home_indexers() {
+    let home_names: Vec<&'static str> = home_indexers(p).iter().map(|ix| ix.name()).collect();
+    for ix in home_indexers(p) {
         node.chain.add_indexer(p.chain_no, ix).map_err(db_err)?;
     }
     {
@@ -3777,8 +3782,16 @@ pub fn waiting_outputs(script: &[u8]) -> Vec<(OutPoint, u64)> {
     let st = svc.st.lock().unwrap();
     let mut out = Vec::new();
     for w in st.pool.iter() {
+        // A waiting transaction's .arcade item coin (it makes an inline item, or carries one on): left alone.
+        // (One that only sends a confirmed item coin on pays it to the name's new holder, not back here.)
+        let item_coin = arcade_ledger::arcnames::runs_on(svc.params)
+            && arcade_ledger::arcnames::carries(&w.tx, |op| st.pool.get(&op.txid).is_some_and(|t| arcade_ledger::arcnames::carries(&t.tx, |_| false)));
+        let first_coin = w.tx.outputs.iter().position(|o| o.script_pubkey.first() != Some(&0x6a));
         for (i, o) in w.tx.outputs.iter().enumerate() {
             let op = OutPoint { txid: w.tx.txid, vout: i as u32 };
+            if item_coin && Some(i) == first_coin {
+                continue;
+            }
             if o.script_pubkey == script && st.pool.spender(&op).is_none() {
                 out.push((op, o.value));
             }

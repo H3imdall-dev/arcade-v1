@@ -40,6 +40,27 @@ pub enum Page {
     Id(String),
     /// An App Store app (chain key, txid of any version), and the page an arcade without doors shows.
     App { chain: String, txid: String, id: Option<String> },
+    /// A live mirror (this arcade, 2026-12-06): the viewer's arcade fetches `url` (https) itself and shows it marked as
+    /// live web, not on chain; when it doesn't answer quickly, the inscribed page `id`. On a record's "/" it covers
+    /// every path: each is fetched live from `url` + path, else the record's own page of that path.
+    Mirror { url: String, id: Option<String> },
+}
+
+/// Longest mirror URL.
+pub const MIRROR_URL_MAX: usize = 200;
+/// Most chains a record names.
+pub const CHAINS_MAX: usize = 16;
+
+/// An https URL a mirror may name: https://host[:port][/path], no user, no query, no fragment.
+pub fn mirror_url(u: &str) -> Option<String> {
+    let u = u.trim();
+    let rest = u.strip_prefix("https://")?;
+    let host = rest.split('/').next().unwrap_or("");
+    let ok = u.len() <= MIRROR_URL_MAX
+        && !host.is_empty()
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
+        && !u.contains(['?', '#', '@', ' ', '"', '\\', '<', '>']);
+    ok.then(|| u.to_string())
 }
 
 impl Page {
@@ -49,6 +70,7 @@ impl Page {
             Page::Html(_) => "html",
             Page::Id(_) => "id",
             Page::App { .. } => "app",
+            Page::Mirror { .. } => "mirror",
         }
     }
     /// As the record carries it: MeshText as a string, the others as {"html"} / {"id"}.
@@ -59,6 +81,13 @@ impl Page {
             Page::Id(i) => json!({"id": i}),
             Page::App { chain, txid, id } => {
                 let mut v = json!({"app": {"chain": chain, "txid": txid}});
+                if let Some(i) = id {
+                    v["id"] = json!(i);
+                }
+                v
+            }
+            Page::Mirror { url, id } => {
+                let mut v = json!({"mirror": {"url": url}});
                 if let Some(i) = id {
                     v["id"] = json!(i);
                 }
@@ -81,6 +110,11 @@ impl Page {
                     let key_ok = (2..=16).contains(&chain.len()) && chain.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
                     if key_ok && txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) {
                         return Some(Page::App { chain, txid, id });
+                    }
+                }
+                if let Some(Value::Object(m)) = o.get("mirror") {
+                    if let Some(url) = m.get("url").and_then(|u| u.as_str()).and_then(mirror_url) {
+                        return Some(Page::Mirror { url, id });
                     }
                 }
                 id.map(Page::Id)
@@ -201,6 +235,7 @@ struct Top {
     p: Option<Value>,
     name: Option<Value>,
     pages: Option<Members>,
+    chains: Option<Value>,
 }
 
 impl<'de> serde::Deserialize<'de> for Top {
@@ -212,12 +247,13 @@ impl<'de> serde::Deserialize<'de> for Top {
                 f.write_str("a JSON object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Top, A::Error> {
-                let mut top = Top { p: None, name: None, pages: None };
+                let mut top = Top { p: None, name: None, pages: None, chains: None };
                 while let Some(key) = m.next_key::<String>()? {
                     match key.as_str() {
                         "p" => top.p = Some(m.next_value()?),
                         "name" => top.name = Some(m.next_value()?),
                         "pages" => top.pages = Some(m.next_value()?),
+                        "chains" => top.chains = Some(m.next_value()?),
                         _ => {
                             m.next_value::<Value>()?;
                         }
@@ -235,6 +271,8 @@ impl<'de> serde::Deserialize<'de> for Top {
 pub struct Record {
     pub name: String,
     pub pages: Vec<(String, Page)>,
+    /// The chains its pages load content from, as its maker declares them (chain keys; the Browser marks any other).
+    pub chains: Vec<String>,
 }
 
 impl Record {
@@ -274,7 +312,14 @@ pub fn parse(body: &[u8]) -> Option<Record> {
         }
         put(&mut pages, path, page);
     }
-    (!pages.is_empty()).then_some(Record { name, pages })
+    let mut chains: Vec<String> = Vec::new();
+    for c in top.chains.as_ref().and_then(|c| c.as_array()).into_iter().flatten().filter_map(|c| c.as_str()).take(CHAINS_MAX) {
+        let c = c.trim().to_lowercase();
+        if (2..=16).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) && !chains.contains(&c) {
+            chains.push(c);
+        }
+    }
+    (!pages.is_empty()).then_some(Record { name, pages, chains })
 }
 
 /// Python's str.splitlines().
@@ -403,7 +448,7 @@ pub fn record(db: &ChainDb, p: &ChainParams, id: &str, name: Option<&str>, holde
     if meta["owner"].as_str() != Some(holder) {
         return None;
     }
-    Some(json!({"id": id, "number": meta["n"], "height": meta["h"], "name": rec.name, "pages": rec.pages_json(),
+    Some(json!({"id": id, "number": meta["n"], "height": meta["h"], "name": rec.name, "pages": rec.pages_json(), "chains": rec.chains,
                 "size": body.len(), "sha256": hex::encode(Sha256::digest(&body))}))
 }
 
