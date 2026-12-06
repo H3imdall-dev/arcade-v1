@@ -595,6 +595,7 @@ function drawCard(ch) {
   if (w.own && w.free === 0 && w.pendingCoins > 0)
     sub.push(`every confirmed coin is spent by a waiting transaction: waiting for ${w.pendingCoins} coin${w.pendingCoins === 1 ? "" : "s"} to confirm before you can post`);
   if (ddOn) sub.push(`${usd(W.dd.cents)} DigiDollar`);
+  else if (w.own && w.index === 0 && isDD(ch.key) && W.dd && W.dd.note) sub.push("DigiDollar: balance not readable yet");
   if (!w.own && !w.spendable) sub.push("This key can't send from here (an uncompressed key's SegWit address).");
   // Address types: the balance counts them all; say what the type picked holds when that's different.
   const ak = w.own && w.kinds.length > 1 ? w.akind : null;
@@ -759,7 +760,7 @@ function drawPane(ch) {
       : h("div", { class: "x-empty" }, v.history ? "No activity yet." : "Activity needs the Addresses index for this chain (Chains & Coins)."));
   } else if (W.tab === "tokens") {
     const list = [];
-    if (w && w.own && w.index === 0 && isDD(ch.key) && W.dd && !W.dd.error)
+    if (w && w.own && w.index === 0 && isDD(ch.key) && W.dd && !W.dd.error && !W.dd.note)
       list.push(h("div", { class: "wl-row" }, h("span", { class: "ic in" }, "$"), h("div", { class: "mid" }, h("div", {}, "DigiDollar"), h("div", { class: "s" }, `${W.dd.coins.length} coin${W.dd.coins.length === 1 ? "" : "s"} · ${W.dd.address}`)), h("span", { class: "amt" }, usd(W.dd.cents))));
     for (const t of v.tokens || [])
       list.push(h("div", { class: "wl-row click", onclick: () => openExplorer("token", t.tick) }, h("span", { class: "ic" }, (t.tick || "?")[0].toUpperCase()),
