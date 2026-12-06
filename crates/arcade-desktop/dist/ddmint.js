@@ -68,16 +68,19 @@ async function drawDigiDollar(ch) {
 
   // Now: price, health, whether minting is open.
   const p = st.price, hl = st.health || {};
-  const healthText = hl.state === "read" ? `${num(hl.health)}%${hl.health >= 30000 ? " (the most it counts)" : ""} backed · ${num(hl.vaults)} open vault${hl.vaults === 1 ? "" : "s"}`
+  const lentNote = (x) => x.from && x.from.length > 1 ? x.from.map((f) => `${num(f.health)}% at block ${num(f.as_of)}`).join(" · ") : "";
+  const healthText = hl.state === "lent" ? `${num(hl.health)}%${hl.health >= 30000 ? " (the most it counts)" : ""} backed · ${num(hl.vaults)} open vault${hl.vaults === 1 ? "" : "s"} · added up by ${hl.from.length === 1 ? "the arcade lending DigiByte" : `${hl.from.length} arcades lending DigiByte`}${hl.trust === "red" ? ": they disagree, so the lowest is used" : ""}`
+    : hl.state === "read" ? `${num(hl.health)}%${hl.health >= 30000 ? " (the most it counts)" : ""} backed · ${num(hl.vaults)} open vault${hl.vaults === 1 ? "" : "s"}`
     : hl.state === "reading" ? (hl.as_of ? `${num(hl.health)}% at block ${num(hl.as_of)}; catching up with the newest blocks…`
       : `adding up every vault since DigiDollar began${/ of /.test(hl.progress || "") ? ` (${hl.progress} blocks)` : ""}…`)
     : (hl.why || "not read here");
   const now = h("div", { class: "wl-rows" },
     h("div", { class: "wl-row" }, h("span", { class: "ic" }, "$"), h("div", { class: "mid" }, h("div", {}, "Price"),
-      h("div", { class: "s" }, p ? `signed by ${p.signers} of 35 oracles · in block ${num(p.height)}${p.may_change ? " · a newer price may come with the next block" : ""}` : "no oracle price in the last 240 blocks")),
+      h("div", { class: "s" }, p ? `signed by ${p.signers} of 35 oracles · in block ${num(p.height)}${p.may_change ? " · a newer price may come with the next block" : ""}${st.borrowed ? " · read from lenders' blocks, each checked against the headers this arcade follows" : ""}` : "no oracle price in the last 240 blocks")),
       h("span", { class: "amt" }, p ? `$${p.usd.toFixed(6)} a DGB` : "—")),
     h("div", { class: "wl-row" }, h("span", { class: "ic" }, "♥"), h("div", { class: "mid" }, h("div", {}, "System health"), h("div", { class: "s" }, healthText)),
-      h("span", { class: "amt" }, hl.state === "read" ? `${num(Math.min(hl.health, 30000))}%` : "—")),
+      h("span", { class: "amt" }, hl.state === "lent" ? trustDot(hl.trust, lentNote(hl) || (hl.trust === "yellow" ? "One lender's figure" : ""), hl.from.length) : null,
+        hl.state === "read" || hl.state === "lent" ? `${num(Math.min(hl.health, 30000))}%` : "—")),
     h("div", { class: "wl-row" }, h("span", { class: "ic " + (st.minting && st.minting.open ? "in" : "") }, st.minting && st.minting.open ? "✓" : "×"),
       h("div", { class: "mid" }, h("div", {}, st.minting && st.minting.open ? "Minting is open" : "Minting is closed"), h("div", { class: "s" }, (st.minting && st.minting.why) || `${st.bundles_last_240} of the last 240 blocks carried a price: a mint goes in one of those`))));
 
@@ -100,7 +103,8 @@ async function drawDigiDollar(ch) {
       h("div", {}, `Mint ${usd(r.cents)} DigiDollar: lock ${coins(r.collateral, ch.key)} until block ${num(r.lock_height)} (${r.tier_name}, ${ddmAbout(r.lock_height - st.tip)})`),
       h("div", { class: "s" }, `the least it needs is ${coins(r.least_collateral, ch.key)} at $${(r.price_micro_usd / 1e6).toFixed(6)} a DGB; ${r.margin_pct}% more is locked in case the next block carries a new price · network fee ${coins(r.fee, ch.key)}`),
       h("div", { class: "s" }, `The dollars come to ${r.to}. The DGB stays locked until block ${num(r.lock_height)}; then Redeem burns ${usd(r.cents)} of DigiDollars and gives all of it back. If no block takes the mint by block ${num(r.valid_until)}, it lapses and nothing is spent.`),
-      r.health_assumed ? h("div", { class: "s warn" }, "This arcade can't add up the system's health (DigiByte is borrowed here), so the collateral assumes 150% or more. If it is lower, the network turns the mint away and nothing is lost.") : null] };
+      r.health_assumed ? h("div", { class: "s warn" }, "This arcade can't add up the system's health (DigiByte is borrowed here), so the collateral assumes 150% or more. If it is lower, the network turns the mint away and nothing is lost.") : null,
+      r.health_from === "lent" ? h("div", { class: "s" + (r.health_trust === "green" ? "" : " warn") }, `The price is from lenders' blocks, checked against the headers this arcade follows; the health (${num(r.health)}%) is ${r.health_trust === "green" ? "what two lending arcades agree on" : r.health_trust === "red" ? "the lowest of lending arcades that disagree" : "one lending arcade's figure"}. If it is too high, the network turns the mint away; if too low, more DGB is locked, and all of it comes back at redeem.`) : null] };
   };
   const mintForm = ddmForm(ch, "Mint DigiDollars",
     "Lock DGB in a vault only your key opens, and get dollars for it. The longer the lock, the less DGB each dollar needs.",
