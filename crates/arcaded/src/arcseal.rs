@@ -1207,11 +1207,15 @@ impl Open {
 
     /// Seal bytes onto the end (after `self.bytes` bytes of units and `extra` more): the last leaf sealed so far is
     /// unsealed and sealed again with the new bytes after its own.
-    fn seal_on(&self, owner: &[u8; 32], at: u64, data: &[u8]) -> Result<(), String> {
+    /// The bytes come in parts, copied once into the run (a batch of heavy units is a gigabyte).
+    fn seal_on(&self, owner: &[u8; 32], at: u64, parts: &[&[u8]]) -> Result<(), String> {
         let lead = (at % DATA_LEAF as u64) as usize;
         let leaf = at / DATA_LEAF as u64;
         let mut buf = if lead > 0 { self.read(owner, leaf * DATA_LEAF as u64, lead as u64)? } else { Vec::new() };
-        buf.extend_from_slice(data);
+        buf.reserve_exact(parts.iter().map(|p| p.len()).sum());
+        for p in parts {
+            buf.extend_from_slice(p);
+        }
         let f = self.file()?;
         seal_run(owner, &self.mask, leaf, &buf, &f)?;
         f.sync_data().map_err(|e| e.to_string())
@@ -1227,7 +1231,7 @@ impl Open {
             offsets.extend_from_slice(&at.to_le_bytes());
             at += u.len() as u64;
         }
-        self.seal_on(owner, self.bytes, &units.concat())?;
+        self.seal_on(owner, self.bytes, &units.iter().map(|u| u.as_slice()).collect::<Vec<_>>())?;
         let of = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(self.dir.join("offsets.bin")).map_err(|e| e.to_string())?;
         write_all_at(&of, &offsets, (h0 - self.first) * 8).map_err(|e| e.to_string())?;
         of.sync_data().map_err(|e| e.to_string())?;
@@ -1272,7 +1276,7 @@ impl Open {
             .get(..(heights * 8) as usize)
             .ok_or("the offsets are short")?
             .to_vec();
-        self.seal_on(owner, self.bytes, &table)?;
+        self.seal_on(owner, self.bytes, &[table.as_slice()])?;
         let bytes = self.bytes + heights * 8;
         let leaves = bytes.div_ceil(DATA_LEAF as u64);
         let f = self.file()?;
