@@ -451,7 +451,12 @@ pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
         let names = all_sites(node)?;
         let part: Vec<Value> = names.iter().skip(offset).take(limit).cloned().map(keyed).collect();
         let next = (offset + limit < names.len()).then_some(offset + limit);
-        return Ok(json!({"names": part, "total": names.len(), "offset": offset, "limit": limit, "next": next}));
+        // The chains a name can be looked up on (the Browser's chain drop-down).
+        let on: Vec<Value> = chains(node).iter().map(|p| json!({"key": p.key, "net": p.net, "name": p.name})).collect();
+        return Ok(json!({"names": part, "total": names.len(), "offset": offset, "limit": limit, "next": next, "chains": on}));
+    }
+    if req["all"].as_bool() == Some(true) {
+        return Ok(all_versions(node, req["address"].as_str().map(str::trim).unwrap_or("")));
     }
     let address = req["address"].as_str().map(str::trim).filter(|a| !a.is_empty()).ok_or("give an address: a name like yours.doge, with a page path after it if you like (yours.doge/about)")?;
     let (code, mut out, _) = any_site(node, address, req["chain"].as_str().unwrap_or(""));
@@ -466,6 +471,31 @@ pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
 
 /// An answer naming its chain by network (`chain`, as /r/site says it) with the chain's key too (`chain_key`, as
 /// the window's chain picker and Explorer name chains).
+/// The Browser's "All chains": a name's version on every chain this arcade reads or asks on the mesh, where it is
+/// claimed: holder, claim, and its site record if it has one. status 300 with `versions`, or 404 when no chain has it.
+fn all_versions(node: &Node, address: &str) -> Value {
+    let (name, _) = sites::split_address(address, true);
+    let Some(name) = name else {
+        return json!({"status": 400, "detail": "not a name: label.ending, like yours.dgb", "address": address});
+    };
+    let nets = chains(node);
+    let mut versions = Vec::new();
+    for (p, r) in each(&nets, |p| ask_site(node, p, &name)) {
+        let Ok(s) = r else { continue };
+        if s["claim"].is_null() {
+            continue;
+        }
+        let rec = &s["page"];
+        let home = rec["pages"].as_object().and_then(|m| m.get("/")).and_then(sites::Page::from_json);
+        versions.push(keyed(json!({"chain": p.net, "holder": s["holder"], "claim": s["claim"], "page": rec["id"], "number": rec["number"],
+            "kind": home.as_ref().map(sites::Page::kind), "title": sites::title_of(home.as_ref())})));
+    }
+    let asked: Vec<&str> = nets.iter().map(|p| p.key).collect();
+    let none = versions.is_empty();
+    json!({"name": name, "status": if none { 404 } else { 300 }, "versions": versions, "asked": asked,
+        "detail": if none { format!("Nobody has claimed {name} on any chain this arcade can ask.") } else { String::new() }})
+}
+
 fn keyed(mut v: Value) -> Value {
     if let Some(k) = v["chain"].as_str().and_then(by_net).map(|p| p.key) {
         v["chain_key"] = json!(k);
