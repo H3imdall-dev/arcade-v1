@@ -1,7 +1,7 @@
 # Ord packs: a coin's move recorded once
 
-Status: built on `team/ord-packs` (arcade-ledger `ordpack.rs`), **not scheduled on any chain**
-(`ordpack::PACKS_FROM` is empty). Scheduling it is a consensus change: see "Rollout".
+Status: in arcade-ledger `ordpack.rs`, **scheduled on Dogecoin from block 5,780,000**
+(`ordpack::PACKS_FROM`); no other chain yet. Scheduling it is a consensus change: see "Rollout".
 
 ## The problem
 
@@ -104,11 +104,17 @@ coin goes from about 995 MB to under 1 KB once it is packed.
 Packs change the ord rows, and so the journals and sealed segments, from the height they start at.
 Rows before that height are unchanged, so segments already sealed stay valid.
 
-- `ordpack::PACKS_FROM` (chain key → height) is the switch. It is empty, so nothing changes until a
-  release sets it.
-- **The height:** for Dogecoin, a start at or before 5,780,000 covers the heavy stretch. An arcade
-  that indexed past the chosen height with an older release must rebuild its ord index from there.
+- `ordpack::PACKS_FROM` (chain key → height) is the switch. Dogecoin is listed from **5,780,000**:
+  the first 10,000-block ord segment of the heavy stretch, so a whole segment is either
+  per-inscription or packed. Everything below it is unchanged.
+- **An arcade already past the height** (an older release that built Dogecoin's ord index beyond
+  5,780,000) still answers right after it updates: its loose rows form packs the next time their
+  coin moves. Only its journal from 5,780,000 to its update differs from a fresh build's, so its ord
+  segments in that stretch won't match the listed ones until it rebuilds its ord index from there.
+  A fresh install builds packed from the start.
 - **Where it applies:** scriptSig ord only (Doginals, Pepinals and the rest). Bitcoin-kind ord
   (Bitcoin, Litecoin) keeps per-inscription rows.
-- **For Martin:** the height per chain, and how the catalog takes ord segments from that height on
-  (a rules version on the testnet; mainnet could have it from genesis).
+- **The ARCADE chain needs no rules version for it:** the catalog lists an ord segment by its root
+  once enough weight attests it, and the ord fraud proof checks `ord.v1.insc` rows, which packs leave
+  as they are. Arcades on releases from before and after the height only disagree on Dogecoin ord
+  segments from 5,780,000 on; the listed root is the one that gathers the weight first.
