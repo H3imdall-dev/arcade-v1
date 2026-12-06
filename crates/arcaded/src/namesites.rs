@@ -497,6 +497,11 @@ pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     if cmd == "explorer.browse_used" {
         return Ok(json!({"chains": used_since(num("since", 0)), "now": now_ms()}));
     }
+    if cmd == "explorer.browse_sites" && req["chains_only"] == true {
+        // The Browser's chain drop-down at once, without waiting for every chain's directory.
+        let on: Vec<Value> = chains(node).iter().map(|p| json!({"key": p.key, "net": p.net, "name": p.name})).collect();
+        return Ok(json!({"chains": on}));
+    }
     if cmd == "explorer.browse_sites" {
         let (offset, limit) = (num("offset", 0) as usize, num("limit", 50).clamp(1, 200) as usize);
         let mut names = all_sites(node)?;
@@ -830,8 +835,27 @@ fn used_since(since: u64) -> Vec<&'static str> {
 const MIRROR_CONNECT_MS: u64 = 1_500;
 const MIRROR_READ_MS: u64 = 5_000;
 const MIRROR_MAX: u64 = 8 << 20;
-const MIRROR_DOWN_SECS: u64 = 60;
+const MIRROR_DOWN_SECS: u64 = 30;
 static MIRROR_DOWN: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+/// Live answers kept a short while (a page's many parts, and the next viewer), up to MIRROR_KEEP bytes in all.
+const MIRROR_KEEP_SECS: u64 = 120;
+const MIRROR_KEEP: usize = 32 << 20;
+type MirrorKept = HashMap<String, (Instant, &'static str, Vec<u8>)>;
+static MIRROR_KEPT: Mutex<Option<(usize, MirrorKept)>> = Mutex::new(None);
+
+/// One agent for every mirror, so a page's parts reuse its connections (no TLS handshake each) and no cookies are kept.
+fn mirror_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_millis(MIRROR_CONNECT_MS))
+            .timeout(std::time::Duration::from_millis(MIRROR_READ_MS))
+            .redirects(0)
+            .max_idle_connections_per_host(8)
+            .user_agent("ARCADE-mirror/1")
+            .build()
+    })
+}
 
 fn mirror_host(url: &str) -> String {
     url.trim_start_matches("https://").split('/').next().unwrap_or("").to_lowercase()
@@ -887,27 +911,32 @@ fn mirror_fetch(url: &str, path: &str, base: &str) -> Option<(&'static str, Vec<
     }
     let origin = format!("https://{}", mirror_host(url));
     let full = if path == "/" { url.to_string() } else { format!("{}{path}", url.trim_end_matches('/')) };
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_millis(MIRROR_CONNECT_MS))
-        .timeout(std::time::Duration::from_millis(MIRROR_READ_MS))
-        .redirects(0)
-        .user_agent("ARCADE-mirror/1")
-        .build();
-    let down = || {
-        MIRROR_DOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(mirror_host(url), Instant::now());
+    if let Some((at, ct, b)) = MIRROR_KEPT.lock().unwrap().as_ref().and_then(|k| k.1.get(&full).cloned()) {
+        if at.elapsed().as_secs() < MIRROR_KEEP_SECS {
+            return Some((ct, b));
+        }
+    }
+    // A page (not one of its parts) that fails marks the site down, so the next pages are its inscribed copy at once;
+    // a part that fails is only missing.
+    let page = path == "/" || path.ends_with('/') || path.ends_with(".html") || !path.rsplit('/').next().unwrap_or("").contains('.');
+    let down = |why: &str| {
+        eprintln!("mirror {full}: {why}");
+        if page {
+            MIRROR_DOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(mirror_host(url), Instant::now());
+        }
     };
-    let r = match agent.get(&full).call() {
+    let r = match mirror_agent().get(&full).call() {
         Ok(r) if r.status() == 200 => r,
         Ok(_) | Err(ureq::Error::Status(..)) => return None, // answered, just not this path: still up
-        Err(_) => {
-            down();
+        Err(e) => {
+            down(&e.to_string());
             return None;
         }
     };
     let ctype = mirror_type(r.content_type(), path)?;
     let mut body = Vec::new();
-    if std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), MIRROR_MAX + 1), &mut body).is_err() {
-        down();
+    if let Err(e) = std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), MIRROR_MAX + 1), &mut body) {
+        down(&e.to_string());
         return None;
     }
     if body.len() as u64 > MIRROR_MAX {
@@ -916,6 +945,13 @@ fn mirror_fetch(url: &str, path: &str, base: &str) -> Option<(&'static str, Vec<
     if ctype.starts_with("text/html") || ctype.starts_with("text/css") {
         body = mirror_rewrite(&String::from_utf8_lossy(&body), &origin, base).into_bytes();
     }
+    let mut g = MIRROR_KEPT.lock().unwrap();
+    let k = g.get_or_insert_with(|| (0, HashMap::new()));
+    if k.0 + body.len() > MIRROR_KEEP {
+        *k = (0, HashMap::new());
+    }
+    k.0 += body.len();
+    k.1.insert(full, (Instant::now(), ctype, body.clone()));
     Some((ctype, body))
 }
 
