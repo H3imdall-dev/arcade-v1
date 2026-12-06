@@ -28,7 +28,7 @@ const THEME = (() => {
     const nav = [...document.querySelectorAll("nav button[data-tab]")].map((b) => [b.dataset.tab, b.textContent.trim()]);
     return nav.length ? nav : [
       ["home", "Home"], ["wallet", "Wallet"], ["messages", "Messages"], ["feed", "Feed"], ["people", "People"], ["apps", "Apps"],
-      ["explorer", "Explorer"], ["chains", "Chains & Coins"], ["mine", "Mine"], ["activity", "Activity"],
+      ["explorer", "Explorer"], ["browse", "Browser"], ["chains", "Chains & Coins"], ["mine", "Mine"], ["activity", "Activity"],
       ["apitab", "API"], ["options", "Options"],
     ];
   })();

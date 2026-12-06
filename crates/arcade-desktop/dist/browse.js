@@ -39,6 +39,9 @@
       h("div", { class: "b-bar" },
         btn("b-back", "◀", "Back"), btn("b-fwd", "▶", "Forward"), btn("b-reload", "⟳", "Reload"), btn("b-home", "⌂", "Home: every site"),
         h("form", { id: "b-form", class: "b-addr" },
+          // Which chain a name is looked up on: any (the one that has it), all of them (every chain's version), or one.
+          h("select", { id: "b-chain", class: "b-chain", title: "Which chain to look the name up on", "aria-label": "Chain" },
+            h("option", { value: "" }, "Any chain"), h("option", { value: "all" }, "All chains")),
           h("input", { id: "b-q", placeholder: "a name (frog.doge), an inscription id, chain:number…", autocomplete: "off", spellcheck: "false", "aria-label": "Address" }),
           h("button", { class: "primary", type: "submit" }, "Go")),
         btn("b-mark", "☆", "Bookmark this"), btn("b-win", "↗", "Open the page in its own window"), btn("b-side", "ⓘ", "Show or hide the details")),
@@ -46,6 +49,14 @@
         h("div", { id: "b-view", class: "b-view" }),
         h("aside", { id: "b-info", class: "b-info" })));
     $("b-form").addEventListener("submit", (ev) => { ev.preventDefault(); go($("b-q").value); });
+    // Picking a chain writes its prefix into the address ("dgbtest:", "all:") and, with a name there, goes.
+    $("b-chain").addEventListener("change", () => {
+      const rest = $("b-q").value.trim().replace(/^[a-z0-9]+:(?=[^\s]*\.)/i, "");
+      const pick = $("b-chain").value;
+      $("b-q").value = (pick ? pick + ":" : "") + rest;
+      if (rest.includes(".") && !IID.test(rest)) go($("b-q").value); else $("b-q").focus();
+    });
+    chainList();
     $("b-back").onclick = () => { if (back.length) { fwd.push(cur); show(back.pop()); } };
     $("b-fwd").onclick = () => { if (fwd.length) { back.push(cur); show(fwd.pop()); } };
     $("b-reload").onclick = () => { if (cur != null) { dirAt = 0; show(cur); } };
@@ -57,14 +68,30 @@
     };
     $("b-side").onclick = () => $("b-body").classList.toggle("noinfo");
   }
+  // The drop-down's chains: those a name can be looked up on (explorer.browse_sites "chains").
+  let chainsShown = false;
+  async function chainList(given) {
+    if (chainsShown) return;
+    let list = given;
+    if (!list) { try { list = (await api("explorer.browse_sites", { limit: 1 })).chains; } catch { return; } }
+    if (!list || !list.length || chainsShown) return;
+    chainsShown = true;
+    $("b-chain").append(...list.map((c) => h("option", { value: c.key }, `${c.name} (${c.key}:)`)));
+    paintBar(lastWin);
+  }
+  let lastWin = null;
   function paintBar(winPath) {
+    lastWin = winPath;
     $("b-q").value = cur || "";
+    const pre = (cur || "").match(/^([a-z0-9]+):(?=\S*\.)/i), sel = $("b-chain");
+    const want = pre ? pre[1].toLowerCase() : "";
+    sel.value = [...sel.options].some((o) => o.value === want) ? want : "";
     $("b-back").disabled = !back.length; $("b-fwd").disabled = !fwd.length;
     $("b-mark").disabled = !cur; $("b-mark").textContent = cur && marks.includes(cur) ? "★" : "☆";
     $("b-mark").title = cur && marks.includes(cur) ? "Remove the bookmark" : "Bookmark this";
     const w = $("b-win");
     w.disabled = !winPath || !httpBase;
-    w.onclick = () => invoke("open_content", { url: httpBase + winPath, title: cur || "Browse" }).catch((e) => alert(String(e)));
+    w.onclick = () => invoke("open_content", { url: httpBase + winPath, title: cur || "Browser" }).catch((e) => alert(String(e)));
   }
 
   // ---------- going somewhere ----------
@@ -90,6 +117,7 @@
       if (!addr || addr === "home") await home(view, info, stale);
       else if (addr.startsWith("@")) { openExplorer("tag", addr.slice(1)); view.replaceChildren(note(`${addr} opened in the Explorer.`)); }
       else if (IID.test(addr)) await inscription(addr.toLowerCase(), null, view, info, stale);
+      else if ((m = addr.match(/^all:(.+)$/i))) await everyChain(m[1].trim(), view, info, stale);
       else if ((m = addr.match(/^([a-z0-9]+):(\d+)$/i))) {
         const i = await api("explorer.inscription", { chain: m[1].toLowerCase(), id: m[2] });
         if (stale()) return;
@@ -169,6 +197,25 @@
     paintBar(path);
   }
 
+  // ---------- one name on every chain ("All chains") ----------
+  async function everyChain(name, view, info, stale) {
+    const bare = name.replace(/^[a-z0-9]+:(?=\S*\.)/i, "");
+    const r = await api("explorer.browse", { address: bare, all: true });
+    if (stale()) return;
+    remember(cur, `${bare} on every chain`);
+    info.replaceChildren(h("h3", {}, bare),
+      h("p", { class: "faint" }, `Asked ${(r.asked || []).length} chains: ${(r.asked || []).join(", ")}.`),
+      h("p", { class: "faint" }, "A name is claimed on each chain on its own: the same name can have a different holder and site on each."));
+    if (r.status !== 300) { view.replaceChildren(note(r.detail || "Not found.")); return; }
+    const what = (v) => !v.page ? "claimed, no site" : v.kind === "app" ? "opens an app" : v.title || "a site";
+    view.replaceChildren(h("div", { class: "b-home" },
+      h("h2", { class: "x-h2" }, `${bare}: ${r.versions.length} ${r.versions.length === 1 ? "chain" : "chains"}`),
+      h("div", { class: "b-grid" }, ...r.versions.map((v) => h("button", { class: "b-card", onclick: () => go(`${v.chain_key || v.chain}:${bare}`) },
+        h("b", {}, what(v)),
+        h("span", { class: "mono faint" }, `held by ${shortId(v.holder || "")}`),
+        h("span", { class: "b-meta" }, h("span", { class: "chip" }, v.chain_key || v.chain), v.number != null ? h("span", { class: "faint" }, ` record #${fmtN(v.number)}`) : ""))))));
+  }
+
   // ---------- a name that opens an App Store app ----------
   // In its own app window, as the Apps tab opens it (its saves, rooms and wallet go through the arcade), never in this
   // tab's sandboxed frame; the newest version of the app the record names.
@@ -216,7 +263,7 @@
       list.length ? h("div", {}, ...list.map((a) => h("div", { class: "b-place" }, h("span", { class: "link mono", onclick: () => go(a) }, a)))) : h("div", { class: "faint" }, empty));
     info.replaceChildren(placeList("Bookmarks", marks, "None yet: ☆ keeps a page here."), placeList("Visited", seen.map((s) => s.a), "Nothing yet."));
     if (!dir || Date.now() - dirAt > 60000) {
-      try { dir = await api("explorer.browse_sites", { limit: 200 }); dirAt = Date.now(); }
+      try { dir = await api("explorer.browse_sites", { limit: 200 }); dirAt = Date.now(); chainList(dir.chains); }
       catch (e) { if (stale()) return; dir = null; view.replaceChildren(note(`The directory of sites isn't readable right now: ${e.message || e}`)); return; }
     }
     if (stale()) return;
