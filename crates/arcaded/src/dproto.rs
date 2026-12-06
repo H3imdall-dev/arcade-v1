@@ -465,7 +465,8 @@ fn judge_inscribed(rows: &Rows, regs: &[Registrar], rec: &Value) -> Value {
     });
     if !legacy {
         ev["text"] = body["b"]["text"].clone();
-        ev["media"] = body["b"]["media"].clone();
+        // Inscription ids only: the record is anyone's, and pages put each entry in a /content/ address.
+        ev["media"] = json!(body["b"]["media"].as_array().map(|m| m.iter().filter_map(|x| x.as_str().filter(|s| dp::parse_iid(s).is_some())).collect::<Vec<_>>()).unwrap_or_default());
         ev["tags"] = map["tags"].clone();
         ev["mentions"] = map["mentions"].clone();
     }

@@ -767,8 +767,11 @@
     const verb = { comment: "↳ replying to", quote: "❝ quoting", like: "♥ liked", branch: "↻ branched", tip: "🪙 tipped", reveal: "🔓 revealed", delete: "✕ deleted", edit: "✎ edited", follow: "+ followed", keylink: "🔑 linked key", keyrevoke: "🔑 revoked key" }[ev.type] || "→";
     return h("div", { class: "df-ref" }, verb, " ", isPost ? link(short(t, 8, 6), "dfpost", t, "mono") : dfWho(t, ev.target_handle || (ev.type === "follow" ? null : ev.recipient_handle), "mono"));
   };
+  // A D:// record's pictures: inscription ids only (a record is anyone's, and each entry goes in a /content/ address).
+  function dfPics(ev) { return (Array.isArray(ev.media) ? ev.media : []).filter((m) => /^[0-9a-f]{64}i\d+$/.test(String(m))); }
+
   function dfCard(ev) {
-    const media = (ev.media || []).length ? h("div", { class: "df-media" }, ...(ev.media || []).map((m) => h("img", { src: contentUrl(m), loading: "lazy", alt: "" }))) : "";
+    const media = dfPics(ev).length ? h("div", { class: "df-media" }, ...dfPics(ev).map((m) => h("img", { src: contentUrl(m), loading: "lazy", alt: "" }))) : "";
     const c = ev.counts;
     const foot = h("div", { class: "df-foot" },
       c ? h("span", {}, "♥ ", h("b", {}, fmt(c.likes)), "  💬 ", h("b", {}, fmt(c.comments)), "  ❝ ", h("b", {}, fmt(c.quotes)), c.tips && c.tips.n ? ["  🪙 ", h("b", {}, c.tips.doge)] : "") : "",
@@ -833,7 +836,7 @@
     const long = ev.bytes > 240 ? h("div", { class: "df-warn" }, h("b", {}, "Stored past its declared content. "), `DogeFeed's envelope declares one piece, so standard Doginals readers (and the Inscriptions tab) show the first 240 bytes; this index joins every chunk: ${fmt(ev.bytes)} bytes.`) : "";
     const body = [crumbs(link(dfName(), "dogefeed"), title), head(title, h("span", { class: "df-op " + ev.type }, ev.type)),
       h("div", { class: "df-card df-big" }, h("div", { class: "df-who" }, dfAvatar(ev.account || ev.author), dfWho(ev.account || ev.author, ev.account_handle || ev.handle), h("span", { class: "df-t" }, dfWhen(ev))),
-        dfTarget(ev), ev.text ? dfText(ev.text) : "", (ev.media || []).length ? h("div", { class: "df-media" }, ...(ev.media || []).map((m) => h("img", { src: contentUrl(m), alt: "" }))) : ""),
+        dfTarget(ev), ev.text ? dfText(ev.text) : "", dfPics(ev).length ? h("div", { class: "df-media" }, ...dfPics(ev).map((m) => h("img", { src: contentUrl(m), alt: "" }))) : ""),
       kv(rows), long];
     if (ev.activity) {
       const box = h("div", { class: "df-feed" });

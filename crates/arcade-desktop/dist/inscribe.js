@@ -305,7 +305,7 @@ const INSC = (() => {
     } catch { /* not readable here yet */ }
   }
 
-  // ---- Feed (D:// / DogeFeed Protocol), Dogecoin only ----
+  // ---- Feed (D:// / DogeFeed Protocol): Dogecoin, and DigiFeed on DigiByte ----
   // This arcade's HTTP base, for a post's media (/content/<id>); worked out once.
   let feedHttp = null;
   const feedBase = async () => {
@@ -373,8 +373,10 @@ const INSC = (() => {
         feedConfirm(act, () => api("dogefeed.post", { chain, type: "comment", reply: id, text: t }), "Reply", () => api("dogefeed.post", { chain, type: "comment", reply: id, text: t, send: true }), () => drawFeed());
       } }, "Send reply"));
     } }, "💬 Reply");
-    const media = (ev.media || []).length
-      ? h("div", { class: "insc-fmedia" }, ...(ev.media || []).map((m) => h("img", { src: (feedHttp || "") + "/content/" + m, loading: "lazy", alt: "" }))) : "";
+    // A record is anyone's: media that isn't a list of inscription ids is not shown.
+    const pics = (Array.isArray(ev.media) ? ev.media : []).filter((m) => /^[0-9a-f]{64}i\d+$/.test(String(m)));
+    const media = pics.length
+      ? h("div", { class: "insc-fmedia" }, ...pics.map((m) => h("img", { src: (feedHttp || "") + "/content/" + m, loading: "lazy", alt: "" }))) : "";
     return h("div", { class: "card insc-fcard" + (ev.valid ? "" : " bad") },
       h("div", { class: "insc-fhead" }, feedWho(ev), h("span", { class: "insc-fop" }, ev.type),
         h("span", { class: "insc-hint" }, (ev.height ? "#" + Number(ev.height).toLocaleString() : "") + (ev.status === "pending" ? ` · pending (${ev.confirmations || 0} conf)` : ""))),
@@ -383,7 +385,8 @@ const INSC = (() => {
       h("div", { class: "insc-ffoot" },
         h("span", { class: "insc-hint" }, `♥ ${Number(c.likes || 0)}  💬 ${Number(c.comments || 0)}  ❝ ${Number(c.quotes || 0)}${c.tips && c.tips.n ? `  🪙 ${c.tips.coins || c.tips.doge} ${(FEEDS[chain] || FEEDS.doge).coin}` : ""}`),
         ev.valid ? h("span", { class: "insc-fok" }, "✓ valid") : h("span", { class: "insc-fbad", title: ev.reason || "" }, "✕ " + (ev.reason || "invalid"))),
-      h("div", { class: "insc-frow" }, likeBtn, replyBtn, tipBtn, open), act);
+      // Like, Reply and Tip act on a post; a like, follow or tip row only opens.
+      h("div", { class: "insc-frow" }, ...(["post", "comment", "quote"].includes(ev.type) ? [likeBtn, replyBtn, tipBtn] : []), open), act);
   }
 
   async function drawFeed() {
