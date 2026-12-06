@@ -585,7 +585,7 @@ function drawCard(ch) {
   $("w-trust").replaceChildren();
   if (st && !st.borrowed && (st.installed || st.home)) $("w-trust").replaceChildren(trustDot("green", `${ch.name} is kept on this arcade: every block is checked here.`, null, true));
   else if (st && st.borrowed && st.trust) $("w-trust").replaceChildren(trustDot(st.trust, st.trust_note, st.trust_hosts));
-  const ddOn = w.own && w.index === 0 && isDD(ch.key) && W.dd && !W.dd.error;
+  const ddOn = w.own && w.index === 0 && isDD(ch.key) && W.dd && !W.dd.error && !W.dd.note;
   const sub = [];
   if (st && st.borrowed && st.trust === "red" && st.trust_note) sub.push(st.trust_note);
   if (w.balance == null) sub.push(`${ch.name} isn't installed or borrowed with addresses here: add it in Chains & Coins to see balances.`);
@@ -645,7 +645,10 @@ function drawCard(ch) {
   assetChanged();
   // Receive: the address, and on DigiByte the DigiDollar one and the older D... form.
   const rows = [[ak ? `${tk} address · ${ak.label} (${ak.path})` : `${tk} address`, w.address]];
-  if (ddOn) rows.push(["DigiDollar address", W.dd.address]);
+  // The DigiDollar address is this arcade's first DigiByte key's, and comes from the key alone: shown on every wallet
+  // of this arcade's own, whether or not the coins could be read (issue #88).
+  const ddAddr = w.own && isDD(ch.key) && W.dd && W.dd.address;
+  if (ddAddr) rows.push([w.index === 0 ? "DigiDollar address" : "DigiDollar address · this arcade's first DigiByte wallet", ddAddr]);
   $("w-recv-list").replaceChildren(...[...rows.map(([l, a]) => h("div", { class: "wl-recv" }, h("span", { class: "lbl" }, l),
       h("div", {}, h("code", {}, a), " ", h("button", { class: "small", onclick: (e) => copyText(a, e.target) }, "Copy")), qrImg(a))),
     // DigiByte's Legacy address is the D... form, the very same string as on Dogecoin (same key, same version byte).
@@ -653,6 +656,7 @@ function drawCard(ch) {
     w.legacy ? h("p", { class: "note" }, /^D/.test(w.address || "")
       ? `Coins sent to ${w.legacy} (the SegWit form of the same key) are counted too.`
       : `Coins sent to ${w.legacy} (the older D... form of the same key) are counted too. Give people the dgb1... address: D... addresses look the same on Dogecoin.`) : null,
+    ddAddr && W.dd.note ? h("p", { class: "note warn" }, `DigiDollar can be received at this address, but its balance can't be shown yet: ${W.dd.note}.`) : null,
     ddOn && !W.dd.whole ? h("p", { class: "note" }, "DigiByte is borrowed here, so DigiDollar coins received before this arcade began following it aren't seen. Installing DigiByte finds them all.") : null].filter(Boolean));
 }
 

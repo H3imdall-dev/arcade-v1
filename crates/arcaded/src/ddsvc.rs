@@ -219,9 +219,29 @@ fn load_key(node: &Node, p: &'static ChainParams, pk: PublicKey, key_index: u32)
 
 /// dd.wallet: this wallet's DigiDollar address and coins on a DigiByte chain (the old
 /// GET /account/digidollar fields).
+///
+/// The address comes from the key alone, so it is answered even when the coins can't be read (no address index yet,
+/// a chain still installing): `note` then says why the balance isn't known (issue #88: Receive showed no DigiDollar
+/// address at all).
 pub fn wallet(node: &Node, chain: Option<&str>) -> R {
     let p = chain_of(node, chain)?;
-    shown(load(node, p)?)
+    match load(node, p) {
+        Ok(w) => shown(w),
+        Err(e) => match own_address(node, p) {
+            Some(address) => Ok(json!({"chain": p.key, "address": address, "cents": 0, "coins": [], "borrowed": crate::borrow::is_borrowed(p.key), "whole": false, "note": e})),
+            None => Err(e),
+        },
+    }
+}
+
+/// This wallet's DigiDollar address on `p` (key 0's), read from the key alone.
+fn own_address(node: &Node, p: &'static ChainParams) -> Option<String> {
+    if !node.app.has_wallet().ok()? {
+        return None;
+    }
+    let (k, _) = node.app.tag_key(p, 0).ok()?;
+    let pk = PublicKey::from_slice(&hex::decode(&k.pubkey).ok()?).ok()?;
+    dd_address(p, &pk).map(|a| a.0)
 }
 
 /// dd.coins: the DigiDollar address and coins of any DigiByte key (33-byte hex), for a website
@@ -327,6 +347,30 @@ mod tests {
             assert_eq!(arcade_ledger::address::script_for_address(p, &a).as_deref(), Some(script.as_slice()), "{key}");
             assert_eq!(dd_script_of(p, &dd), Some(script));
         }
+    }
+
+    /// Issue #88: Receive showed no DigiDollar address when the coins couldn't be read. The address comes from the
+    /// key alone, so dd.wallet answers it with a note saying why the balance isn't known.
+    #[test]
+    fn the_address_is_answered_when_the_coins_cant_be_read() {
+        let (_one, t) = crate::http::tests::node();
+        if !t.node.app.has_wallet().unwrap() {
+            t.node.app.create_wallet(None).unwrap();
+        }
+        for (key, first) in [("dgb", "DD"), ("dgbtest", "TD")] {
+            let p = by_key(key).unwrap();
+            // DigiByte is neither installed nor borrowed on this test arcade: the coins can't be read.
+            let why = load(&t.node, p).err().expect("no DigiByte here");
+            let v = wallet(&t.node, Some(key)).unwrap();
+            let a = v["address"].as_str().unwrap();
+            assert!(a.starts_with(first), "{a}");
+            assert_eq!(Some(a.to_string()), own_address(&t.node, p));
+            assert!(dd_script_of(p, a).is_some());
+            assert_eq!(v["note"], why);
+            assert_eq!(v["cents"], 0);
+            assert_eq!(v["whole"], false);
+        }
+        assert!(wallet(&t.node, Some("doge")).is_err());
     }
 
     #[test]
