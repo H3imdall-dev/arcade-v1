@@ -402,7 +402,8 @@ mod tests {
         use arcade_chain::params::{BELLSCOIN_MAIN, BITCOIN_MAIN, DOGECOIN_MAIN};
         let t = crate::sitesvc::tests::setup();
         let (b, bel) = (&BITCOIN_MAIN, &BELLSCOIN_MAIN);
-        assert!(unread_by_ord(b) && unread_by_ord(bel));
+        // (Bitcoin has its ord index since v0.1.203: the ordinary rules there, with its own postage size.)
+        assert!(!unread_by_ord(b) && unread_by_ord(bel));
         assert!(!unread_by_ord(&DOGECOIN_MAIN), "Dogecoin has its ord index: the ordinary rules");
         let coin = |vout: u32, value: u64| Utxo { outpoint: OutPoint { txid: arcade_chain::Hash256([7; 32]), vout }, value, script: vec![0x51] };
         let (postage, big) = (coin(0, BTC_POSTAGE_MAX), coin(1, BTC_POSTAGE_MAX + 1));
@@ -410,12 +411,14 @@ mod tests {
         assert_eq!(kept, vec![BTC_POSTAGE_MAX + 1], "a coin of ord's postage stays out");
         let c = caution(&t.node, b, &[big.outpoint]).expect("a caution");
         assert_eq!(c["level"], "grey");
-        assert!(c["note"].as_str().unwrap().contains("can't check Bitcoin coins"));
+        let c = caution(&t.node, bel, &[big.outpoint]).expect("a caution");
+        assert_eq!(c["level"], "grey");
+        assert!(c["note"].as_str().unwrap().contains("can't check Bellscoin coins"), "{c}");
         // Bells: inscriptions sit on coins of 0.01 or less there too.
         assert!(keep_free(&t.node, bel, vec![coin(2, POSTAGE_MAX)]).is_empty());
         assert_eq!(keep_free(&t.node, bel, vec![coin(3, POSTAGE_MAX + 1)]).len(), 1);
         // Asked by another arcade: nothing vouched free.
-        let a = answer(&t.node, b, &json!({"outpoints": [format!("{}:0", arcade_chain::Hash256([7; 32]))]})).unwrap();
+        let a = answer(&t.node, bel, &json!({"outpoints": [format!("{}:0", arcade_chain::Hash256([7; 32]))]})).unwrap();
         assert_eq!(a["free"], json!([]));
     }
 
