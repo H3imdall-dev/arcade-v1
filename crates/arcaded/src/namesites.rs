@@ -432,15 +432,16 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
 
 /// The Browse tab (this computer's window, docs/API.md): "explorer.browse" {address, chain?} is /r/site/<address>'s
 /// answer with its HTTP status as `status` (200 a page; 300 `choices`, the name has a site on several chains; 404
-/// unclaimed, with `suggest`, or claimed with no site or no such page); "explorer.browse_sites" {page?, per?} is
-/// /r/sites (every name with a site, every chain this arcade reads, newest first).
+/// unclaimed, with `suggest`, or claimed with no site or no such page); "explorer.browse_sites" {offset?, limit?} is
+/// /r/sites in pages (every name with a site, every chain this arcade reads, newest first).
 pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     let num = |k: &str, d: u64| req[k].as_u64().or_else(|| req[k].as_str().and_then(|s| s.parse().ok())).unwrap_or(d);
     if cmd == "explorer.browse_sites" {
-        let (page, per) = (num("page", 0) as usize, num("per", 50).clamp(1, 200) as usize);
+        let (offset, limit) = (num("offset", 0) as usize, num("limit", 50).clamp(1, 200) as usize);
         let names = all_sites(node)?;
-        let part: Vec<Value> = names.iter().skip(page.saturating_mul(per)).take(per).cloned().map(keyed).collect();
-        return Ok(json!({"names": part, "total": names.len(), "page": page, "pages": names.len().div_ceil(per)}));
+        let part: Vec<Value> = names.iter().skip(offset).take(limit).cloned().map(keyed).collect();
+        let next = (offset + limit < names.len()).then_some(offset + limit);
+        return Ok(json!({"names": part, "total": names.len(), "offset": offset, "limit": limit, "next": next}));
     }
     let address = req["address"].as_str().map(str::trim).filter(|a| !a.is_empty()).ok_or("give an address: a name like yours.doge, with a page path after it if you like (yours.doge/about)")?;
     let (code, mut out, _) = any_site(node, address, req["chain"].as_str().unwrap_or(""));
