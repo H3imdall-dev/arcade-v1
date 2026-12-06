@@ -160,7 +160,14 @@ pub fn overall(stages: &[Value], init_done: bool) -> f64 {
         sum += gw * wp / w;
         total += gw;
     }
-    if total == 0.0 { 0.0 } else { sum / total }
+    // Every group done is 100, exactly: the weights (0.3, 1.5, ...) aren't exact in binary, so the
+    // sum can land a hair under (2026-12-06: Junkcoin, every row at 100, read 99.99999999999999,
+    // and the app's whole-percent line showed "99%").
+    let counted = groups.iter().filter(|g| g.2 > 0.0);
+    if total > 0.0 && counted.clone().count() > 0 && counted.clone().all(|(_, wp, w)| wp / w >= 100.0 - 1e-9) {
+        return 100.0;
+    }
+    if total == 0.0 { 0.0 } else { (sum / total).min(100.0) }
 }
 
 /// Finish the rows: each one's `state` ("waiting", "running", "done"), the bar held from
@@ -427,5 +434,25 @@ mod tests {
         // A plain sync: the blocks are the work.
         assert!((overall(&after, false) - 27.0 * 100.0 / 35.0).abs() < 1e-9);
         assert_eq!(overall(&[], false), 0.0);
+    }
+
+    #[test]
+    fn every_row_done_is_exactly_100() {
+        // Junkcoin's rows after its init install (2026-12-06): read 99.99999999999999, shown "99%".
+        let names = ["Source", "Headers", "Blocks", "Coins", "MWEB roots", "Addresses", "Arcade ledger", "Profiles"];
+        let rows: Vec<Value> = names.iter().map(|n| json!({"name": n, "pct": 100.0})).collect();
+        assert_eq!(overall(&rows, true), 100.0);
+        assert_eq!(overall(&rows, false), 100.0);
+        // Every set of done rows, whichever rows a chain has.
+        let more = ["Init · headers", "Init · blocks", "Init · build", "Addresses · 1 sort the log", "Addresses · collect", "Index init · ord", "Messages", "Names"];
+        let all: Vec<&str> = names.iter().chain(more.iter()).copied().collect();
+        for mask in 1u32..(1 << all.len()) {
+            let rows: Vec<Value> = (0..all.len()).filter(|i| mask & (1 << i) != 0).map(|i| json!({"name": all[i], "pct": 100.0})).collect();
+            assert_eq!(overall(&rows, true), 100.0, "{rows:?}");
+        }
+        // One row a hair short is not done.
+        let mut short = rows.clone();
+        short[4]["pct"] = json!(99.9);
+        assert!(overall(&short, true) < 100.0);
     }
 }
