@@ -430,6 +430,38 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
     (200, out, Some(page))
 }
 
+/// The Browse tab (this computer's window, docs/API.md): "explorer.browse" {address, chain?} is /r/site/<address>'s
+/// answer with its HTTP status as `status` (200 a page; 300 `choices`, the name has a site on several chains; 404
+/// unclaimed, with `suggest`, or claimed with no site or no such page); "explorer.browse_sites" {page?, per?} is
+/// /r/sites (every name with a site, every chain this arcade reads, newest first).
+pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
+    let num = |k: &str, d: u64| req[k].as_u64().or_else(|| req[k].as_str().and_then(|s| s.parse().ok())).unwrap_or(d);
+    if cmd == "explorer.browse_sites" {
+        let (page, per) = (num("page", 0) as usize, num("per", 50).clamp(1, 200) as usize);
+        let names = all_sites(node)?;
+        let part: Vec<Value> = names.iter().skip(page.saturating_mul(per)).take(per).cloned().map(keyed).collect();
+        return Ok(json!({"names": part, "total": names.len(), "page": page, "pages": names.len().div_ceil(per)}));
+    }
+    let address = req["address"].as_str().map(str::trim).filter(|a| !a.is_empty()).ok_or("give an address: a name like yours.doge, with a page path after it if you like (yours.doge/about)")?;
+    let (code, mut out, _) = any_site(node, address, req["chain"].as_str().unwrap_or(""));
+    out["status"] = json!(code);
+    if let Some(c) = out.get_mut("choices").and_then(Value::as_array_mut) {
+        for x in c.iter_mut() {
+            *x = keyed(x.take());
+        }
+    }
+    Ok(keyed(out))
+}
+
+/// An answer naming its chain by network (`chain`, as /r/site says it) with the chain's key too (`chain_key`, as
+/// the window's chain picker and Explorer name chains).
+fn keyed(mut v: Value) -> Value {
+    if let Some(k) = v["chain"].as_str().and_then(by_net).map(|p| p.key) {
+        v["chain_key"] = json!(k);
+    }
+    v
+}
+
 // ---------------- close names (Python's difflib.get_close_matches) ----------------
 
 /// Characters of `a` and `b` in matching blocks, longest block first and then each side of it

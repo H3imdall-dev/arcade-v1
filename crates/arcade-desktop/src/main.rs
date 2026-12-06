@@ -315,7 +315,7 @@ fn open_app(app: tauri::AppHandle, id: String, title: String, frame: String, rin
         .map_err(|e| e.to_string())
 }
 
-/// Open an inscription's content full size in its own window (the Explorer's ↗; Martin
+/// Open an inscription's content (or a name's site page, /site/...) full size in its own window (the Explorer's ↗; Martin
 /// 2026-11-10): the page straight from this arcade's server, which serves it sandboxed (an
 /// opaque origin, scripts only). The window has no access to the arcade API (only the main
 /// window and app windows do). One window per address; opening it again brings it forward.
@@ -329,6 +329,13 @@ fn open_content(app: tauri::AppHandle, url: String, title: String) -> Result<(),
             && match path.split('/').collect::<Vec<_>>().as_slice() {
                 ["content", id] => id_ok(id),
                 ["app", chain, id] | ["ord", chain, id] => chain.bytes().all(|b| b.is_ascii_lowercase()) && id_ok(id),
+                // A name's site page (the Browse tab's ↗), served sandboxed as content is.
+                ["site", chain, rest @ ..] => {
+                    !chain.is_empty()
+                        && chain.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                        && !rest.is_empty()
+                        && rest.iter().all(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~%-".contains(&b)) && *s != "..")
+                }
                 _ => false,
             }
     });
