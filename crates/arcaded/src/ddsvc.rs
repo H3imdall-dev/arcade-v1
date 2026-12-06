@@ -221,7 +221,19 @@ fn load_key(node: &Node, p: &'static ChainParams, pk: PublicKey, key_index: u32)
 /// GET /account/digidollar fields).
 pub fn wallet(node: &Node, chain: Option<&str>) -> R {
     let p = chain_of(node, chain)?;
-    shown(load(node, p)?)
+    match load(node, p) {
+        Ok(w) => shown(w),
+        // The address comes from the key alone, so it is shown even while the coins can't be read (an installed
+        // DigiByte whose address index isn't built yet, say): a new wallet had no DigiDollar address to give out.
+        Err(e) if node.app.has_wallet().unwrap_or(false) => {
+            let (k, _) = node.app.tag_key(p, 0).map_err(|e| e.to_string())?;
+            let pk = PublicKey::from_slice(&hex::decode(&k.pubkey).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let (address, _, _) = dd_address(p, &pk).ok_or("no DigiDollar address for this key")?;
+            Ok(json!({"chain": p.key, "address": address, "cents": 0, "coins": [], "borrowed": crate::borrow::is_borrowed(p.key),
+                      "whole": false, "unread": e}))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// dd.coins: the DigiDollar address and coins of any DigiByte key (33-byte hex), for a website

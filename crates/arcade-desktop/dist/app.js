@@ -586,6 +586,8 @@ function drawCard(ch) {
   if (st && !st.borrowed && (st.installed || st.home)) $("w-trust").replaceChildren(trustDot("green", `${ch.name} is kept on this arcade: every block is checked here.`, null, true));
   else if (st && st.borrowed && st.trust) $("w-trust").replaceChildren(trustDot(st.trust, st.trust_note, st.trust_hosts));
   const ddOn = w.own && w.index === 0 && isDD(ch.key) && W.dd && !W.dd.error;
+  // Coins unread (an installed DigiByte still building its address index): the address is still given out.
+  const ddRead = ddOn && !W.dd.unread;
   const sub = [];
   if (st && st.borrowed && st.trust === "red" && st.trust_note) sub.push(st.trust_note);
   if (w.balance == null) sub.push(`${ch.name} isn't installed or borrowed with addresses here: add it in Chains & Coins to see balances.`);
@@ -594,7 +596,8 @@ function drawCard(ch) {
   if (w.pending > 0) sub.push(`${coinNum(w.pending)} ${tk} of it arriving (in the mempool)`);
   if (w.own && w.free === 0 && w.pendingCoins > 0)
     sub.push(`every confirmed coin is spent by a waiting transaction: waiting for ${w.pendingCoins} coin${w.pendingCoins === 1 ? "" : "s"} to confirm before you can post`);
-  if (ddOn) sub.push(`${usd(W.dd.cents)} DigiDollar`);
+  if (ddRead) sub.push(`${usd(W.dd.cents)} DigiDollar`);
+  else if (ddOn) sub.push(`DigiDollar: coins not readable yet (${W.dd.unread})`);
   if (!w.own && !w.spendable) sub.push("This key can't send from here (an uncompressed key's SegWit address).");
   // Address types: the balance counts them all; say what the type picked holds when that's different.
   const ak = w.own && w.kinds.length > 1 ? w.akind : null;
@@ -623,7 +626,7 @@ function drawCard(ch) {
   // The Send panel's assets: the chain's coin, DigiDollar on DigiByte, and the wallet's tokens: arcade tokens on the
   // home chain or the ARCADE chain (any of this arcade's addresses holding them), PRC-20 / DRC-20 / DGB-20 / WJK-20 /
   // SHC-20 from its address 0. (LTC-20 needs a Taproot transfer inscription, not written here yet: not offered.)
-  const assets = [[ch.key, tk]].concat(ddOn ? [["dd", "DigiDollar ($)"]] : []);
+  const assets = [[ch.key, tk]].concat(ddRead ? [["dd", "DigiDollar ($)"]] : []);
   const v = W.viewKey === `${ch.key}|${w.address}` ? W.view : null;
   if (v && w.own) {
     if (ledgerChain(ch.key)) for (const t of v.ledger_tokens || []) if (Number(t.units) > 0) assets.push([`lt:${t.propertyid}`, `${t.name || "Arcade token #" + t.propertyid} (arcade token)`]);
@@ -653,7 +656,7 @@ function drawCard(ch) {
     w.legacy ? h("p", { class: "note" }, /^D/.test(w.address || "")
       ? `Coins sent to ${w.legacy} (the SegWit form of the same key) are counted too.`
       : `Coins sent to ${w.legacy} (the older D... form of the same key) are counted too. Give people the dgb1... address: D... addresses look the same on Dogecoin.`) : null,
-    ddOn && !W.dd.whole ? h("p", { class: "note" }, "DigiByte is borrowed here, so DigiDollar coins received before this arcade began following it aren't seen. Installing DigiByte finds them all.") : null].filter(Boolean));
+    ddRead && !W.dd.whole ? h("p", { class: "note" }, "DigiByte is borrowed here, so DigiDollar coins received before this arcade began following it aren't seen. Installing DigiByte finds them all.") : null].filter(Boolean));
 }
 
 /* Receive's QR code: the address alone (what every wallet's scanner reads), drawn here as a picture (qrcode.js, MIT,
@@ -755,7 +758,7 @@ function drawPane(ch) {
       : h("div", { class: "x-empty" }, v.history ? "No activity yet." : "Activity needs the Addresses index for this chain (Chains & Coins)."));
   } else if (W.tab === "tokens") {
     const list = [];
-    if (w && w.own && w.index === 0 && isDD(ch.key) && W.dd && !W.dd.error)
+    if (w && w.own && w.index === 0 && isDD(ch.key) && W.dd && !W.dd.error && !W.dd.unread)
       list.push(h("div", { class: "wl-row" }, h("span", { class: "ic in" }, "$"), h("div", { class: "mid" }, h("div", {}, "DigiDollar"), h("div", { class: "s" }, `${W.dd.coins.length} coin${W.dd.coins.length === 1 ? "" : "s"} · ${W.dd.address}`)), h("span", { class: "amt" }, usd(W.dd.cents))));
     for (const t of v.tokens || [])
       list.push(h("div", { class: "wl-row click", onclick: () => openExplorer("token", t.tick) }, h("span", { class: "ic" }, (t.tick || "?")[0].toUpperCase()),
