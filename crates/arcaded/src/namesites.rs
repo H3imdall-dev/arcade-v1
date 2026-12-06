@@ -365,15 +365,6 @@ fn mesh_page(node: &Node, address: &str) -> Result<(u16, Value), String> {
     Ok((200, out))
 }
 
-/// A site page that opens an App Store app: {"app": {"chain": <chain key>, "txid": <any version's txid>}}.
-fn app_page(v: &Value) -> Option<Value> {
-    let a = v.get("app")?;
-    let chain = a["chain"].as_str()?.trim().to_lowercase();
-    let txid = a["txid"].as_str()?.trim().to_lowercase();
-    let hex64 = txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit());
-    (hex64 && by_key(&chain).is_some()).then(|| json!({"chain": chain, "txid": txid}))
-}
-
 /// /r/site/<address>?chain=: (status, answer, the page itself when there is one).
 fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<sites::Page>) {
     let (name, path) = sites::split_address(address, true);
@@ -416,14 +407,6 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
         return (404, out, None);
     }
     let pages = page_fields(&mut out, &said["page"]);
-    // A door to an App Store app: the Browse tab opens it in its own app window (its saves, rooms and wallet go through
-    // the arcade as from the Apps tab), never inside the tab's sandboxed frame.
-    if let Some(app) = pages.get(&path).and_then(app_page) {
-        out["kind"] = json!("app");
-        out["app"] = app;
-        out["detail"] = json!(format!("{name} opens an app: open it from the Browse tab or the Apps tab."));
-        return (200, out, None);
-    }
     let Some(page) = pages.get(&path).and_then(sites::Page::from_json) else {
         out["detail"] = json!(format!("{name} has no page {path}."));
         return (404, out, None);
@@ -435,6 +418,16 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
             note_seen(&pictures, p);
             out["body"] = json!(body);
             out["pictures"] = json!(pictures);
+        }
+        // A door to an App Store app: the Browse tab opens it in its own app window (its saves, rooms and wallet go
+        // through the arcade as from the Apps tab), never inside the tab's sandboxed frame.
+        sites::Page::App { chain, txid, id } => {
+            out["app"] = json!({"chain": chain, "txid": txid});
+            out["detail"] = json!(format!("{name} opens an app: open it from the Browse tab or the Apps tab."));
+            if let Some(id) = id {
+                note_seen(std::slice::from_ref(id), p);
+                out["fallback"] = json!(id);
+            }
         }
         other => {
             out["url"] = json!(format!("/site/{}/{}{path}", quote(p.net), quote(&name)));
@@ -669,7 +662,8 @@ pub fn route(node: &Node, path: &str, q: &Map<String, Value>) -> Option<Reply> {
         let (code, out, page) = any_site(node, &decode(address), &chain);
         let head = "<!doctype html><meta charset=utf-8>";
         return Some(match page {
-            Some(sites::Page::Id(id)) => Reply { code: 307, ctype: "text/plain", location: Some(format!("/content/{}", quote(&id))), body: Vec::new() },
+            Some(sites::Page::App { id: None, .. }) => reply_html(200, format!("{head}<p>{}</p>", esc(out["detail"].as_str().unwrap_or("")))),
+            Some(sites::Page::Id(id) | sites::Page::App { id: Some(id), .. }) => Reply { code: 307, ctype: "text/plain", location: Some(format!("/content/{}", quote(&id))), body: Vec::new() },
             Some(sites::Page::Html(html)) => reply_html(200, html),
             Some(sites::Page::Text(body)) => {
                 let name = out["name"].as_str().unwrap_or("");
@@ -889,13 +883,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_app_page_names_a_known_chain_and_a_txid() {
+    fn an_app_page_is_a_door() {
         let t = "1d2b7c4ed3a0ec423aef184706ce9ec05214e7c37db6eb9368a75c9cba47efaa";
-        assert_eq!(app_page(&json!({"app": {"chain": "PEPTEST", "txid": t.to_uppercase()}})), Some(json!({"chain": "peptest", "txid": t})));
-        assert_eq!(app_page(&json!({"app": {"chain": "nochain", "txid": t}})), None);
-        assert_eq!(app_page(&json!({"app": {"chain": "peptest", "txid": "abc"}})), None);
-        assert_eq!(app_page(&json!({"id": format!("{t}i0")})), None);
-        assert_eq!(app_page(&json!("text page")), None);
+        let p = sites::Page::from_json(&json!({"app": {"chain": "peptest", "txid": t}})).unwrap();
+        assert_eq!(p.kind(), "app");
+        assert!(matches!(sites::Page::from_json(&json!({"app": {"chain": "peptest", "txid": t}, "id": format!("{t}i0")})), Some(sites::Page::App { id: Some(_), .. })));
     }
 
     #[test]

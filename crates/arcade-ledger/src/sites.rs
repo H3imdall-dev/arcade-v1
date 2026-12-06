@@ -7,7 +7,9 @@
 //! A record counts when the address holding it now also holds the name's winning claim; of those
 //! the newest wins. A ".mesh" site is at most SITE_MAX bytes and its pages are MeshText only (it
 //! also loads over radio). Any other name's record is at most RECORD_MAX bytes and a page is
-//! MeshText, {"html": "..."} or {"id": "<inscription id>"}.
+//! MeshText, {"html": "..."} or {"id": "<inscription id>"}, or (this arcade, 2026-12-06) a door to an App Store app:
+//! {"app": {"chain": "<chain key>", "txid": "<any version's txid>"}, "id": "<a page for arcades without doors>"?}.
+//! An arcade that doesn't know doors reads the same page as its "id" (or skips it when there is none).
 //!
 //! Nothing is stored for this: the records are found by the "proto" every ord row already keeps
 //! (`records`), and the caller hands the newest of them to `site` and `directory`.
@@ -36,6 +38,8 @@ pub enum Page {
     Text(String),
     Html(String),
     Id(String),
+    /// An App Store app (chain key, txid of any version), and the page an arcade without doors shows.
+    App { chain: String, txid: String, id: Option<String> },
 }
 
 impl Page {
@@ -44,6 +48,7 @@ impl Page {
             Page::Text(_) => "text",
             Page::Html(_) => "html",
             Page::Id(_) => "id",
+            Page::App { .. } => "app",
         }
     }
     /// As the record carries it: MeshText as a string, the others as {"html"} / {"id"}.
@@ -52,6 +57,13 @@ impl Page {
             Page::Text(t) => json!(t),
             Page::Html(h) => json!({"html": h}),
             Page::Id(i) => json!({"id": i}),
+            Page::App { chain, txid, id } => {
+                let mut v = json!({"app": {"chain": chain, "txid": txid}});
+                if let Some(i) = id {
+                    v["id"] = json!(i);
+                }
+                v
+            }
         }
     }
     pub fn from_json(v: &Value) -> Option<Page> {
@@ -62,7 +74,16 @@ impl Page {
                     return Some(Page::Html(h.clone()));
                 }
                 let id = py_strip(o.get("id").and_then(|i| i.as_str()).unwrap_or("")).to_lowercase();
-                is_inscription_id(&id).then_some(Page::Id(id))
+                let id = is_inscription_id(&id).then_some(id);
+                if let Some(Value::Object(a)) = o.get("app") {
+                    let chain = a.get("chain").and_then(|c| c.as_str()).unwrap_or("").trim().to_lowercase();
+                    let txid = a.get("txid").and_then(|t| t.as_str()).unwrap_or("").trim().to_lowercase();
+                    let key_ok = (2..=16).contains(&chain.len()) && chain.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+                    if key_ok && txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) {
+                        return Some(Page::App { chain, txid, id });
+                    }
+                }
+                id.map(Page::Id)
             }
             _ => None,
         }
@@ -442,6 +463,27 @@ mod tests {
     }
 
     #[test]
+    fn an_app_door_page() {
+        let t = "1d2b7c4ed3a0ec423aef184706ce9ec05214e7c37db6eb9368a75c9cba47efaa";
+        let id = format!("{t}i0");
+        let door = Page::App { chain: "peptest".into(), txid: t.into(), id: None };
+        assert_eq!(Page::from_json(&json!({"app": {"chain": "PEPTEST", "txid": t.to_uppercase()}})), Some(door.clone()));
+        assert_eq!(door.kind(), "app");
+        assert_eq!(Page::from_json(&door.to_json()), Some(door));
+        // With a page for arcades without doors: they read it as that "id".
+        let both = Page::from_json(&json!({"app": {"chain": "peptest", "txid": t}, "id": id})).unwrap();
+        assert_eq!(both, Page::App { chain: "peptest".into(), txid: t.into(), id: Some(id.clone()) });
+        assert_eq!(both.to_json()["id"], json!(id));
+        // A broken door is the plain page, or nothing.
+        assert_eq!(Page::from_json(&json!({"app": {"chain": "peptest", "txid": "abc"}, "id": id})), Some(Page::Id(id)));
+        assert_eq!(Page::from_json(&json!({"app": {"chain": "x", "txid": t}})), None);
+        let r = parse(format!(r#"{{"p":"mesh","name":"ashvale.dgb","pages":{{"/":{{"app":{{"chain":"peptest","txid":"{t}"}}}}}}}}"#).as_bytes()).unwrap();
+        assert_eq!(r.page("/").map(Page::kind), Some("app"));
+        // A .mesh site stays MeshText only.
+        assert!(parse(format!(r#"{{"p":"mesh","name":"yours.mesh","pages":{{"/":{{"app":{{"chain":"peptest","txid":"{t}"}}}}}}}}"#).as_bytes()).is_none());
+    }
+
+    #[test]
     fn records_read() {
         let r = parse(br##"{"p":"mesh","name":"yours.mesh","pages":{"/":"# Hello\nhi","/About":"x","/pic":{"id":"00"},"bad path":"y"}}"##).unwrap();
         assert_eq!(r.name, "yours.mesh");
@@ -474,6 +516,9 @@ mod tests {
         assert_eq!(t("![x](y)\nplain\r\nnext"), "plain");
         assert_eq!(t(""), "");
         assert_eq!(title_of(Some(&Page::Id("x".into()))), "");
+        let t = "1d2b7c4ed3a0ec423aef184706ce9ec05214e7c37db6eb9368a75c9cba47efaa";
+        let app = Page::App { chain: "peptest".into(), txid: t.into(), id: None };
+        assert_eq!(title_of(Some(&app)), "");
         let id = format!("{}i12", "0f".repeat(32));
         let text = format!("![A cat]( {} )\n```\n![no]({id})\n```\n  ![]({id})  \n![bad](xyz)", id.to_uppercase());
         assert_eq!(pictures_of(&text), vec![id.clone(), id]);
