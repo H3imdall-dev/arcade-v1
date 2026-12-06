@@ -157,7 +157,7 @@ pub(crate) fn bip143_digest(version: i32, utxos: &[Utxo], outs: &[TxOutSpec], i:
     bip143_digest_with(version, utxos, &vec![u32::MAX; utxos.len()], 0, outs, i, h)
 }
 
-fn bip143_digest_with(version: i32, utxos: &[Utxo], sequences: &[u32], lock_time: u32, outs: &[TxOutSpec], i: usize, h: &[u8; 20]) -> [u8; 32] {
+pub(crate) fn bip143_digest_with(version: i32, utxos: &[Utxo], sequences: &[u32], lock_time: u32, outs: &[TxOutSpec], i: usize, h: &[u8; 20]) -> [u8; 32] {
     let mut prevouts = Vec::new();
     let mut seqs = Vec::new();
     for (u, q) in utxos.iter().zip(sequences) {

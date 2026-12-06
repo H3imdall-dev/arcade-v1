@@ -62,6 +62,7 @@ mod coinctl;
 mod signer;
 mod coinsend;
 mod ddsvc;
+mod ddmint;
 mod dproto;
 mod commands;
 mod diskfree;
