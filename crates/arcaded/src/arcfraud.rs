@@ -274,7 +274,9 @@ fn watch(node: &Node) -> Result<(), String> {
             if p.format.auxpow && reachable && adopt_due(&l.id) {
                 match adopt_listed(node, &net, p, &l.entry, &l.id, &holders) {
                     Ok(n) => {
-                        eprintln!("arc: {} blocks {first}..={last}: took the listed form of {n} merge-mined block(s) (same blocks, other AuxPoW); sealing it", p.name);
+                        if n > 0 {
+                            eprintln!("arc: {} blocks {first}..={last}: took the listed form of {n} merge-mined block(s) (same blocks, other AuxPoW), sealed", p.name);
+                        }
                         CHECKED.lock().unwrap().insert(l.id);
                         continue;
                     }
@@ -462,7 +464,6 @@ fn investigate_coins(node: &Node, p: &arcade_chain::params::ChainParams, e: &blo
     })
 }
 
-/// From one holder: the proof that the segment holds a header that isn't the source chain's, if it does.
 /// Listed segments the listed form was last tried for (once an hour each: a holder may be slow or away).
 static ADOPT_TRIED: Mutex<Option<HashMap<Hash, Instant>>> = Mutex::new(None);
 
@@ -498,23 +499,41 @@ pub fn same_block_other_auxpow(p: &arcade_chain::params::ChainParams, height: u3
     arcade_chain::params::check_auxpow_proof(p, &b.header, b.id, aux, height).map_err(|e| format!("listed block {height}'s AuxPoW: {e}"))
 }
 
-/// The listed segment's bytes from one of its `holders`, run by run, each run checked against the listed root.
+/// The largest listed segment taken over this way: its bytes are held in memory while they are checked, and they come
+/// over the mesh a run (63 kB) at a time. A larger one is left as it was before (asked again every round).
+const ADOPT_MOST_BYTES: u64 = 256 << 20;
+/// The longest the fetch of one listed segment may take (the fraud watch does nothing else meanwhile).
+const ADOPT_FETCH_MOST: Duration = Duration::from_secs(1_800);
+
+/// The listed segment's bytes from its `holders`, run by run, each run checked against the listed root. A holder
+/// that doesn't hand out a run isn't asked again (each ask waits WAIT for its answer), and the whole fetch has its
+/// time limit.
 fn listed_bytes(e: &block::CatalogEntry, seg: &Hash, holders: &[String]) -> Result<Vec<u8>, String> {
+    if e.bytes > ADOPT_MOST_BYTES {
+        return Err(format!("the segment holds {} bytes, more than is taken over in one piece ({ADOPT_MOST_BYTES})", e.bytes));
+    }
     let leaves = e.bytes.div_ceil(DATA_LEAF as u64);
-    let mut data = Vec::with_capacity((leaves * DATA_LEAF as u64) as usize);
+    let mut data = Vec::new();
     let mut first = 0u64;
-    'runs: while first < leaves {
+    let mut asked: Vec<&String> = holders.iter().collect();
+    let began = Instant::now();
+    while first < leaves {
         let n = LEAVES_PER_RUN.min(leaves - first);
-        for peer in holders {
-            if let Some(run) = run_from(peer, seg, &e.root, e.bytes, first, n) {
+        if began.elapsed() > ADOPT_FETCH_MOST {
+            return Err(format!("the holders took too long (leaves {first} of {leaves} in {} s)", began.elapsed().as_secs()));
+        }
+        let Some(peer) = asked.first().copied() else { return Err(format!("no holder handed out leaves {first}..{}", first + n)) };
+        match run_from(peer, seg, &e.root, e.bytes, first, n) {
+            Some(run) => {
                 for l in &run.leaves {
                     data.extend_from_slice(l);
                 }
                 first += n;
-                continue 'runs;
+            }
+            None => {
+                asked.remove(0);
             }
         }
-        return Err(format!("no holder handed out leaves {first}..{}", first + n));
     }
     data.truncate(e.bytes as usize);
     Ok(data)
@@ -527,14 +546,21 @@ fn listed_bytes(e: &block::CatalogEntry, seg: &Hash, holders: &[String]) -> Resu
 /// The number of blocks taken over.
 fn adopt_listed(node: &Node, net: &arcade_arc::params::Net, p: &'static arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, holders: &[String]) -> Result<usize, String> {
     let mine = crate::arcseal::replicas(node, net);
-    let ours = mine
-        .iter()
-        .find(|r| r.chain == p.key && r.family == segment::FAMILY_BLOCKS && r.first == e.first && r.last == e.last && r.segment != *seg)
-        .cloned()
-        .ok_or("this arcade hasn't sealed those heights in its own form (sealing goes on first)")?;
-    if mine.iter().any(|r| r.segment == *seg) {
-        return Err("the listed form is sealed here already".into());
+    let ours = mine.iter().find(|r| r.chain == p.key && r.family == segment::FAMILY_BLOCKS && r.first == e.first && r.last == e.last && r.segment != *seg).cloned();
+    // The listed form is sealed here already (seal_with checked it against the listed root), yet the root made here
+    // isn't the listed one: a swap that stopped part way (the arcade stopped, or the move was refused, between the
+    // seal and the steps after it). Finished here: with both forms in sealed/ ours was never set aside, and with the
+    // old root still kept the watch asked the holders about this segment every round for good.
+    if mine.iter().any(|r| r.segment == *seg && r.root == e.root) {
+        if let Some(ours) = &ours {
+            let aside = crate::arcseal::set_aside(node, net, ours)?;
+            eprintln!("arc: {} {}..={}: the listed form is sealed here; our own form set aside in {}", p.name, e.first, e.last, aside.display());
+        }
+        crate::arcseg::prune_sealed(node, p, e.first, e.last);
+        crate::arcseg::forget_roots(node, p, segment::FAMILY_BLOCKS, e.first, e.last);
+        return Ok(0);
     }
+    let ours = ours.ok_or("this arcade hasn't sealed those heights in its own form (sealing goes on first)")?;
     if crate::arcseal::sealing().is_some() {
         return Err("a segment is being sealed: next round".into());
     }
@@ -574,6 +600,7 @@ fn adopt_listed(node: &Node, net: &arcade_arc::params::Net, p: &'static arcade_c
     Ok(taken)
 }
 
+/// From one holder: the proof that the segment holds a header that isn't the source chain's, if it does.
 fn investigate(node: &Node, p: &arcade_chain::params::ChainParams, e: &arcade_arc::block::CatalogEntry, seg: &Hash, peer: &str) -> Option<BadHeader> {
     // Their leaf hashes, page by page, and ours: where they first differ.
     let n = e.bytes.div_ceil(DATA_LEAF as u64);
@@ -809,5 +836,11 @@ mod tests {
         *txs.last_mut().unwrap() ^= 1;
         assert!(same_block_other_auxpow(p, 335_921, &id, &real, &txs).is_err());
         assert!(same_block_other_auxpow(p, 335_921, &Hash256::ZERO, &real, &real).is_err(), "another block");
+        // A byte after the block, and the same proof under another chain's id.
+        let mut tail = real.clone();
+        tail.push(0);
+        assert!(same_block_other_auxpow(p, 335_921, &id, &real, &tail).is_err(), "trailing bytes");
+        let doge = arcade_chain::params::by_key("doge").unwrap();
+        assert!(same_block_other_auxpow(doge, 335_921, &id, &real, &real).unwrap_err().contains("AuxPoW"), "another chain's proof");
     }
 }

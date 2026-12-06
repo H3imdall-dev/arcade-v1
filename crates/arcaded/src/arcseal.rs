@@ -942,7 +942,6 @@ pub struct Open {
     pub dir: PathBuf,
 }
 
-/// <home>/arc/<net>: open/, sealed/ and quarantine/ are under it.
 /// A replica of ours replaced by another of the same heights (crate::arcfraud::adopt_listed): its folder is moved to
 /// <arc>/quarantine/ (never deleted), and the replica list is read again.
 pub fn set_aside(node: &Node, net: &Net, r: &Replica) -> Result<PathBuf, String> {
@@ -960,6 +959,7 @@ pub fn set_aside(node: &Node, net: &Net, r: &Replica) -> Result<PathBuf, String>
     Ok(to)
 }
 
+/// <home>/arc/<net>: open/, sealed/ and quarantine/ are under it.
 fn arc_dir(node: &Node, net: &Net) -> PathBuf {
     node.home.join("arc").join(net.key)
 }

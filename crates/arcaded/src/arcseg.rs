@@ -656,12 +656,20 @@ fn kept_root(node: &Node, p: &ChainParams, family: u8, first: u64, last: u64, id
 
 /// A family's heights `first..=last` now read other bytes (a merge-mined block's listed form taken over,
 /// crate::arcfraud::adopt_listed): its root made here (kept on disk, and in memory) goes, and the family's cut is
-/// measured again (its range sizes may have changed).
+/// measured again (its range sizes may have changed: the sums kept on disk for its ranges go too, or the measuring
+/// would take them back as they were).
 pub fn forget_roots(node: &Node, p: &ChainParams, family: u8, first: u64, last: u64) {
+    let jstart = journal_start(node, p, family);
+    let mut keys: Vec<Vec<u8>> = (first / RANGE..=last / RANGE).filter_map(|i| Some(sum_key(p, family, i, jstart, &last_id(node, p, i * RANGE + RANGE - 1)?))).collect();
+    keys.extend(last_id(node, p, last).map(|id| root_key(p, family, first, last, &id)));
+    let _ = node.app.store.write(|w| {
+        for k in &keys {
+            w.del(arcade_app::META, k)?;
+        }
+        Ok(())
+    });
+    // After the kept ones are gone: a measuring or a root made meanwhile is from the cut as it was.
     CUTS.lock().unwrap().remove(&(p.chain_no, family));
-    if let Some(id) = last_id(node, p, last) {
-        let _ = node.app.store.write(|w| w.del(arcade_app::META, &root_key(p, family, first, last, &id)));
-    }
 }
 
 fn keep_root(node: &Node, p: &ChainParams, family: u8, first: u64, last: u64, id: &str, bytes: u64, root: Hash) {
