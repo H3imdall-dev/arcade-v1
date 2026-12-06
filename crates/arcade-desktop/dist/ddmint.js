@@ -76,7 +76,7 @@ async function drawDigiDollar(ch) {
     : (hl.why || "not read here");
   const now = h("div", { class: "wl-rows" },
     h("div", { class: "wl-row" }, h("span", { class: "ic" }, "$"), h("div", { class: "mid" }, h("div", {}, "Price"),
-      h("div", { class: "s" }, p ? `signed by ${p.signers} of 35 oracles · in block ${num(p.height)}${p.may_change ? " · a newer price may come with the next block" : ""}${st.borrowed ? " · read from lenders' blocks, each checked against the headers this arcade follows" : ""}` : "no oracle price in the last 240 blocks")),
+      h("div", { class: "s" }, p ? `signed by ${p.signers} of 35 oracles · in block ${num(p.height)}${p.may_change ? " · a newer price may come with the next block" : ""}${st.borrowed ? " · from lenders' blocks, checked here" : ""}` : "no oracle price in the last 240 blocks")),
       h("span", { class: "amt" }, p ? `$${p.usd.toFixed(6)} a DGB` : "—")),
     h("div", { class: "wl-row" }, h("span", { class: "ic" }, "♥"), h("div", { class: "mid" }, h("div", {}, "System health"), h("div", { class: "s" }, healthText)),
       h("span", { class: "amt" }, hl.state === "lent" ? trustDot(hl.trust, lentNote(hl) || (hl.trust === "yellow" ? "One lender's figure" : ""), hl.from.length) : null,

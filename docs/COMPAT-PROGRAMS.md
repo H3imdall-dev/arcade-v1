@@ -51,7 +51,7 @@ chain included) answers the Core JSON-RPC at the same address (`POST /` for the 
 | Call | On a borrowed chain |
 |---|---|
 | `getblockcount`, `getbestblockhash`, `getblockchaininfo` | the borrowed copy's tip (every block from the floor on checked by proof of work) |
-| `arcade_ddvaults` (DigiByte, arcade to arcade) | a lender's DigiDollar vault scan: `[{"owner"?: x-only key hex}]` -> `{height, hash, vaults, collateral, minted_cents, mine}`; answered only when the scan is within 10 blocks of the tip. A borrower adds health up from up to three lenders (crate::ddmint::lent_health) and reads each of its own vaults back from its mint |
+| `arcade_ddvaults` (DigiByte, arcade to arcade) | a lender's DigiDollar vault scan: `[{"owner"?: x-only key hex}]` -> `{node, height, hash, vaults, collateral, minted_cents, mine}` (node: its node id, so a lender reached two ways counts once); answered only when the scan is within 10 blocks of the tip. A borrower adds health up from up to three lenders (crate::ddmint::lent_health) and reads each of its own vaults back from its mint |
 | `listunspent` (addresses named) | a lender's address index (`arcade_coinscan`, which an arcade with the chain installed answers for any address at once); each coin checked against its block, then asked of the lender whether it is unspent. At most 500 new coins are checked per call (the largest first); a lender names at most 5,000 per address |
 | `getrawtransaction` | the lender's copy, checked against its txid; its block found among the headers kept here and the transaction found in it |
 | `gettxout` | the lender's word |

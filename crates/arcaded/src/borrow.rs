@@ -1132,16 +1132,15 @@ pub fn header_id(node: &Node, p: &ChainParams, height: u32) -> Option<Hash256> {
 pub fn checked_blocks(node: &Node, p: &ChainParams, heights: &[u32]) -> Result<Vec<(u32, Block)>, String> {
     let mut out = Vec::new();
     let mut named = Vec::new();
+    let mut below = Vec::new();
     for &h in heights {
         match header_id(node, p, h) {
             Some(id) => named.push((h, id)),
-            None => {
-                let (b, at, _) = fetch_checked(node, p, &hash_at(node, p, None, h)?)?;
-                if at == h {
-                    out.push((h, b));
-                }
-            }
+            None => below.push(h),
         }
+    }
+    if !below.is_empty() {
+        out.extend(below_floor(node, p, &below)?);
     }
     for part in named.chunks(40) {
         let calls: Vec<Value> = part.iter().map(|(_, id)| json!(["getblock", [id.to_hex(), 0]])).collect();
@@ -1159,13 +1158,82 @@ pub fn checked_blocks(node: &Node, p: &ChainParams, heights: &[u32]) -> Result<V
     Ok(out)
 }
 
-/// One call on each of up to `most` lenders of a chain, one per network bucket (`bucket`: machines side by side
-/// count once), so their answers can be compared: (lender, its answer).
+/// Blocks under the borrow floor (the first header followed here): every block from the lowest asked up to the
+/// floor is fetched (ids 200 at a time, blocks 40 at a time) and checked down from the floor's header, each block's
+/// id the `prev` its child names, so the floor's checked header vouches for all of them. Kept once checked.
+fn below_floor(node: &Node, p: &ChainParams, heights: &[u32]) -> Result<Vec<(u32, Block)>, String> {
+    static KEPT: Mutex<Option<HashMap<(String, u32), Block>>> = Mutex::new(None);
+    let floor = state(node, p.key).and_then(|s| s["floor"].as_u64()).ok_or_else(|| format!("{} isn't followed here yet", p.name))? as u32;
+    let (_, top) = stored_header(node, p, floor).ok_or("the floor's header isn't kept")?;
+    let lo = *heights.iter().min().unwrap();
+    if heights.iter().any(|h| *h >= floor) {
+        return Err(format!("no header kept for some {} blocks above the floor {floor}", p.name));
+    }
+    // Down from the floor through the blocks checked before, then the rest from lenders.
+    let mut got: HashMap<u32, Block> = HashMap::new();
+    let (mut want, mut h) = (top.prev, floor);
+    {
+        let k = KEPT.lock().unwrap();
+        while h > lo {
+            match k.as_ref().and_then(|k| k.get(&(p.key.to_string(), h - 1))) {
+                Some(b) if b.id == want => {
+                    want = b.header.prev;
+                    got.insert(h - 1, b.clone());
+                    h -= 1;
+                }
+                _ => break,
+            }
+        }
+    }
+    if h > lo {
+        let need: Vec<u32> = (lo..h).collect();
+        let mut ids = Vec::new();
+        for part in need.chunks(200) {
+            let (_, a) = call_any(node, p, Value::Array(part.iter().map(|h| json!(["getblockhash", [h]])).collect()))?;
+            for v in &a {
+                ids.push(Hash256::from_hex(r(v)?.as_str().ok_or("bad hash")?).map_err(e)?);
+            }
+        }
+        let mut blocks = Vec::new();
+        for part in ids.chunks(40) {
+            let (_, a) = call_any(node, p, Value::Array(part.iter().map(|id| json!(["getblock", [id.to_hex(), 0]])).collect()))?;
+            for v in &a {
+                blocks.push(parse_block(p, &hex::decode(r(v)?.as_str().ok_or("bad block")?).map_err(e)?)?);
+            }
+        }
+        if blocks.len() != need.len() {
+            return Err("a lender left blocks out".into());
+        }
+        // Each block is the one its child names, and holds the transactions its header commits to.
+        let mut fresh = Vec::new();
+        for (bh, b) in need.iter().zip(blocks).rev() {
+            if b.id != want || b.computed_merkle_root() != b.header.merkle_root {
+                return Err(format!("{} block {bh} from a lender isn't the one the chain down from the floor names", p.name));
+            }
+            want = b.header.prev;
+            fresh.push((*bh, b));
+        }
+        let mut k = KEPT.lock().unwrap();
+        let k = k.get_or_insert_with(HashMap::new);
+        if k.len() > 5_000 {
+            k.clear();
+        }
+        for (bh, b) in fresh {
+            k.insert((p.key.to_string(), bh), b.clone());
+            got.insert(bh, b);
+        }
+    }
+    Ok(heights.iter().filter_map(|h| got.get(h).map(|b| (*h, b.clone()))).collect())
+}
+
+/// One call on lenders of a chain until `most` have answered, one per network bucket (`bucket`: machines side by side
+/// count once), so their answers can be compared; at most 8 asked (older arcades don't know every call): (lender, its
+/// answer) for each asked.
 pub fn ask_each(node: &Node, p: &ChainParams, method: &str, params: Value, most: usize) -> Vec<(String, Result<Value, String>)> {
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut out: Vec<(String, Result<Value, String>)> = Vec::new();
     for a in lenders(node, p) {
-        if out.len() >= most {
+        if out.iter().filter(|x| x.1.is_ok()).count() >= most || out.len() >= 8 {
             break;
         }
         if !seen.insert(bucket(&a).unwrap_or_else(|| a.clone())) {

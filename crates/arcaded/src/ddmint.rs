@@ -270,7 +270,7 @@ pub fn lent(node: &Node, p: &'static ChainParams, owner: Option<&str>) -> Result
     }
     let (c, d): (u128, u128) = s.vaults.values().fold((0, 0), |(c, d), v| (c + v.1 as u128, d + v.0 as u128));
     let mine: Vec<&String> = owner.map(|o| s.vaults.iter().filter(|(_, v)| v.4 == o).map(|(k, _)| k).take(500).collect()).unwrap_or_default();
-    Ok(json!({"height": s.height, "hash": s.hash, "vaults": s.vaults.len(), "collateral": c.to_string(), "minted_cents": d.to_string(), "mine": mine}))
+    Ok(json!({"node": node.id_hex(), "height": s.height, "hash": s.hash, "vaults": s.vaults.len(), "collateral": c.to_string(), "minted_cents": d.to_string(), "mine": mine}))
 }
 
 /// Lenders' answers to `arcade_ddvaults` (up to three, one per network), kept a minute.
@@ -284,7 +284,12 @@ fn lent_answers(node: &Node, p: &'static ChainParams, owner: Option<&str>) -> Ve
         }
     }
     let params = json!([owner.map(|o| json!({"owner": o})).unwrap_or(json!({}))]);
-    let got: Vec<(String, Value)> = crate::borrow::ask_each(node, p, "arcade_ddvaults", params, 3).into_iter().filter_map(|(a, r)| r.ok().map(|v| (a, v))).collect();
+    // One answer per arcade: a lender reached directly and through another arcade ("via:") is still one.
+    let mut arcades = std::collections::HashSet::new();
+    let got: Vec<(String, Value)> = crate::borrow::ask_each(node, p, "arcade_ddvaults", params, 3).into_iter()
+        .filter_map(|(a, r)| r.ok().map(|v| (a, v)))
+        .filter(|(a, v)| arcades.insert(v["node"].as_str().map(String::from).unwrap_or_else(|| a.clone())))
+        .collect();
     K.get_or_init(Default::default).lock().unwrap().insert(key, (std::time::Instant::now(), got.clone()));
     got
 }
