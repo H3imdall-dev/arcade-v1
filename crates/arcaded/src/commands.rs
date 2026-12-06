@@ -471,7 +471,7 @@ cmds! {
     "explorer.sites" Public "chain?, all?" "Sites by name, newest first: {names: [{name, page, number, height, title}], scanning}.";
     "explorer.browse" Public "address, chain?, all?" "The Browse tab: a name's site page (address: yours.doge, or yours.doge/about) on every chain this arcade reads or asks on the mesh (chain: only that one), as GET /r/site/<address> answers it, with its HTTP status as status: 200 {name, path, chain, holder, claim, kind, url, inscription?, body?, app?} (kind app: the page opens an App Store app, app {chain, txid}, in its own window); all: every chain's version of the name, 300 {versions: [{chain, chain_key, holder, claim, page, number, kind, title}], asked} or 404; 300 {choices: [{chain, page, holder}]} when it has a site on more than one chain; 404 {detail, suggest} when nobody claimed it or it has no such page.";
     "explorer.browse_used" Public "since" "The Browser's chain notice: the chains /content served inscriptions from at or after since (ms since 1970, this arcade's clock: explorer.browse's now): {chains: [chain keys], now}.";
-    "explorer.browse_sites" Public "offset?, limit?, q?" "The Browse tab's directory (q: only names or titles containing it): every name with a site, every chain, newest first, a page at a time: {names: [{name, chain, chain_key, page, number, height, title}], total, offset, limit, next, chains: [{key, net, name}]} (limit: 50, at most 200; next: the offset of the next page, null after the last).";
+    "explorer.browse_sites" Public "offset?, limit?, q?, chains_only?" "The Browse tab's directory (q: only names or titles containing it; chains_only: only the chains, at once): every name with a site, every chain, newest first, a page at a time: {names: [{name, chain, chain_key, page, number, height, title}], total, offset, limit, next, chains: [{key, net, name}]} (limit: 50, at most 200; next: the offset of the next page, null after the last).";
     "explorer.ledger_bytes" Public "chain?, id" "An arcade inscription's whole bytes (base64, up to 16 MB), for an arcade that does not keep this chain's ledger: {txid, number, content_type, sha256, b64}.";
     "explorer.page" Public "chain?, path, query?" "A public page read (GET /r/...) answered on this chain, for an app opened at an arcade that does not keep its ledger.";
     "explorer.app_cards" Public "chain?" "The rows of a chain that may be app cards, for an arcade's App Store that borrows it: {rows}.";
@@ -604,6 +604,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("addresses", "array|string", "Addresses (an array, or a comma list)."),
     ("app", "string", "An app's name in its A:// records: 1 to 16 bytes of a-z, 0-9, _ and -."),
     ("chains", "array", "Chain keys (a site record: the chains its pages load content from)."),
+    ("chains_only", "boolean", "Only the chains a name can be looked up on (the Browser's drop-down), without the directory."),
     ("content_type", "string", "A MIME type, as an inscription carries it (application/json, text/plain, image/webp)."),
     ("data_hex", "string", "Bytes as hex."),
     ("next", "string", "The next from the page before (absent: the first page)."),

@@ -74,7 +74,7 @@
   async function chainList(given) {
     if (chainsShown) return;
     let list = given;
-    if (!list) { try { list = (await api("explorer.browse_sites", { limit: 1 })).chains; } catch { return; } }
+    if (!list) { try { list = (await api("explorer.browse_sites", { chains_only: true })).chains; } catch { return; } }
     if (!list || !list.length || chainsShown) return;
     chainsShown = true;
     for (const c of list) chainNames[c.key] = c.name;
@@ -349,6 +349,7 @@
       h("h2", { class: "x-h2" }, "Sites on chain names", count),
       h("p", { class: "faint" }, "Every name with a site, on every chain this arcade reads or asks on the mesh, newest first. A site's pages are inscriptions; an app among them loads its other parts from the chain too."),
       filter, grid, more));
+    grid.replaceChildren(h("div", { class: "x-empty x-loading" }, "Asking every chain for its sites…"));
     await load(true);
   }
 
