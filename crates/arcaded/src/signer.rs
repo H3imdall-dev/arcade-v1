@@ -165,8 +165,9 @@ pub fn propose(home: &Path, card: &arcade_signer::Card) -> Result<(), String> {
 /// Write the phrase into the signer's file and, if that changed anything, tell a running signer
 /// to drop the seed it has in memory. Ignored when the signer is not running. The database is
 /// not opened here: the caller already has it open.
-pub fn publish(home: &Path, account: &str, phrase: &str) {
-    let changed = arcade_signer::import_account(home, account, phrase).unwrap_or(false);
+/// `paths` is the account's path scheme, kept beside the seed so the signer derives the keys arcaded does.
+pub fn publish(home: &Path, account: &str, phrase: &str, paths: arcade_app::Paths) {
+    let changed = arcade_signer::import_account(home, account, phrase, paths).unwrap_or(false);
     if changed {
         let _ = Client::connect(home).and_then(|mut c| c.adopt());
     }
@@ -176,8 +177,10 @@ pub fn sign(home: &Path, job: &SignJob) -> Result<Vec<u8>, String> {
     Client::connect(home)?.sign(job)
 }
 
-pub fn derive(home: &Path, p: &ChainParams, index: u32) -> Result<(String, String), String> {
-    Client::connect(home)?.derive(p.bip44_coin_type, index, p.p2pkh_version)
+/// Tag slot `index`'s public key and address on `p`, with `coin_type` the account's on that chain
+/// (arcade_app::AppDb::coin_type).
+pub fn derive(home: &Path, coin_type: u32, p: &ChainParams, index: u32) -> Result<(String, String), String> {
+    Client::connect(home)?.derive(coin_type, index, p.p2pkh_version)
 }
 
 fn signer_exe() -> std::path::PathBuf {

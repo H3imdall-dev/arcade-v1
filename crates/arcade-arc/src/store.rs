@@ -56,6 +56,8 @@ pub fn chain_params(net: &Net, genesis: &Hash256) -> &'static ChainParams {
         p2sh_version: net.p2sh_version,
         wif_version: net.wif_version,
         bip44_coin_type: if test { 1 } else { 3 },
+        // The same under both path schemes: ARCADE keeps Dogecoin's 3 (1 on test networks).
+        slip44_coin_type: if test { 1 } else { 3 },
         protocol_version: 0,
         dns_seeds: &[],
         fixed_peers: &[],

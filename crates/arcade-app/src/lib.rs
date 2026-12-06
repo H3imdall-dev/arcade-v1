@@ -5,6 +5,7 @@
 //! under a random key in `secret.key` (mode 0600 on Linux; a user-only ACL on Windows).
 //! No password, by design (2026-11-07).
 
+pub use arcade_wallet::keys::Paths;
 use arcade_store::{KeyBuf, Migration, Schema, Store, StoreError, TableDef};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -285,7 +286,7 @@ impl AppDb {
 
     fn sname(&self, name: &str) -> String {
         let a = self.active.read().unwrap();
-        if a.is_empty() || !(name == "phrase" || name == "multisig_vaults" || name.starts_with("import/")) {
+        if a.is_empty() || !(name == "phrase" || name == "paths" || name == "multisig_vaults" || name.starts_with("import/")) {
             name.to_string()
         } else {
             format!("acct/{a}/{name}")
@@ -402,8 +403,16 @@ impl AppDb {
         Ok(self.store.read(|r| r.get(SECRETS, k.as_bytes()))?.is_some())
     }
 
-    /// Create the wallet from a new or restored phrase. Returns the normalised phrase.
+    /// Create the wallet from a new or restored phrase. Returns the normalised phrase. New words use the standard
+    /// path scheme; restored words here stay on the shared one (callers that know better use [`Self::create_wallet_with`]).
     pub fn create_wallet(&self, phrase: Option<&str>) -> Result<String> {
+        let paths = if phrase.is_some() { Paths::Shared } else { Paths::Standard };
+        self.create_wallet_with(phrase, paths)
+    }
+
+    /// Create the wallet from a new or restored phrase, its keys on path scheme `paths` (kept beside the phrase; it never
+    /// changes afterwards: the account's tags and coins live at those paths).
+    pub fn create_wallet_with(&self, phrase: Option<&str>, paths: Paths) -> Result<String> {
         if self.has_wallet()? {
             return Err(AppError::WalletExists);
         }
@@ -411,9 +420,26 @@ impl AppDb {
             Some(p) => arcade_wallet::keys::check_phrase(p).map_err(|e| AppError::Other(e.to_string()))?,
             None => arcade_wallet::keys::new_phrase(),
         };
+        self.put_secret("paths", paths.id().as_bytes())?;
         self.put_secret("phrase", phrase.as_bytes())?;
-        self.event("wallet", "wallet created")?;
+        self.event("wallet", &format!("wallet created ({} paths)", paths.id()))?;
         Ok(phrase)
+    }
+
+    /// The path scheme of the account in use. Nothing stored (every wallet made before the standard scheme): Shared.
+    pub fn paths(&self) -> Paths {
+        self.secret("paths").ok().flatten().and_then(|v| Paths::from_id(&String::from_utf8_lossy(&v))).unwrap_or_default()
+    }
+
+    /// The path scheme of account `id` ("" = this arcade's own wallet), whichever account is active.
+    pub fn paths_of(&self, id: &str) -> Paths {
+        let name = if id.is_empty() { "paths".to_string() } else { format!("acct/{id}/paths") };
+        self.secret_at(&name).ok().flatten().and_then(|v| Paths::from_id(&String::from_utf8_lossy(&v))).unwrap_or_default()
+    }
+
+    /// The coin type the account in use derives with on chain `p` (its path scheme's).
+    pub fn coin_type(&self, p: &arcade_wallet::ChainParams) -> u32 {
+        arcade_wallet::keys::coin_type(p, self.paths())
     }
 
     pub fn phrase(&self) -> Result<String> {
@@ -428,14 +454,14 @@ impl AppDb {
         let name = if id.is_empty() { "phrase".to_string() } else { format!("acct/{id}/phrase") };
         let phrase = String::from_utf8(self.secret_at(&name)?.ok_or(AppError::NoWallet)?).map_err(|_| AppError::BadSecret)?;
         let seed = arcade_wallet::keys::seed_from_phrase(&phrase).map_err(|e| AppError::Other(e.to_string()))?;
-        let x = arcade_wallet::keys::tag_key(&seed[..], p.bip44_coin_type, index).map_err(|e| AppError::Other(e.to_string()))?;
+        let x = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, self.paths_of(id)), index).map_err(|e| AppError::Other(e.to_string()))?;
         Ok(x.key)
     }
 
     /// Derive (and remember) the key for tag slot `index` on a chain.
     pub fn tag_key(&self, p: &arcade_wallet::ChainParams, index: u32) -> Result<(TagKey, arcade_wallet::SecretKey)> {
         let seed = arcade_wallet::keys::seed_from_phrase(&self.phrase()?).map_err(|e| AppError::Other(e.to_string()))?;
-        let x = arcade_wallet::keys::tag_key(&seed[..], p.bip44_coin_type, index)
+        let x = arcade_wallet::keys::tag_key(&seed[..], self.coin_type(p), index)
             .map_err(|e| AppError::Other(e.to_string()))?;
         let pk = x.public();
         let k = self.akey(TAG_KEYS, &KeyBuf::new().u16(p.chain_no).u32(index).done());
@@ -481,13 +507,13 @@ impl AppDb {
     }
 
     /// The keys of tag slot `index` for each of `kinds` (m/<purpose>'/coin'/0'/0/index, the
-    /// chain's own coin type), from one reading of the phrase. Nothing is stored: Legacy's key
+    /// account's coin type on the chain), from one reading of the phrase. Nothing is stored: Legacy's key
     /// is the tag key, and the others are worked out again when needed.
     pub fn kind_keys(&self, p: &arcade_wallet::ChainParams, kinds: &[arcade_wallet::keys::AddrKind], index: u32) -> Result<Vec<arcade_wallet::SecretKey>> {
         let seed = arcade_wallet::keys::seed_from_phrase(&self.phrase()?).map_err(|e| AppError::Other(e.to_string()))?;
         kinds
             .iter()
-            .map(|&k| arcade_wallet::keys::kind_key(&seed[..], k, p.bip44_coin_type, index).map(|x| x.key).map_err(|e| AppError::Other(e.to_string())))
+            .map(|&k| arcade_wallet::keys::kind_key(&seed[..], k, self.coin_type(p), index).map(|x| x.key).map_err(|e| AppError::Other(e.to_string())))
             .collect()
     }
 
@@ -580,8 +606,9 @@ impl AppDb {
     /// The phrase of the account in use (`""` is this arcade's own wallet), read without a write
     /// lock. arcade-signer uses this to copy an existing wallet into its own seed file while
     /// arcaded has the database open. The phrase is left where it was: nothing here deletes it.
-    /// None when this home has no database or that account has no wallet yet.
-    pub fn read_active_phrase(dir: &Path) -> Result<Option<(String, String)>> {
+    /// None when this home has no database or that account has no wallet yet. With the phrase, the account's path
+    /// scheme (Shared when none is stored), so the signer derives the same keys.
+    pub fn read_active_phrase(dir: &Path) -> Result<Option<(String, String, Paths)>> {
         let db = dir.join("arcade.mdbx");
         let kp = dir.join("secret.key");
         if !db.exists() || !kp.exists() {
@@ -595,14 +622,18 @@ impl AppDb {
             .read(|r| r.get(META, b"active_account"))?
             .map(|v| String::from_utf8_lossy(&v).into_owned())
             .unwrap_or_default();
-        let name = if account.is_empty() { "phrase".to_string() } else { format!("acct/{account}/phrase") };
-        let Some(v) = store.read(|r| r.get(SECRETS, name.as_bytes()))? else { return Ok(None) };
-        if v.len() < 24 {
-            return Err(AppError::BadSecret);
-        }
-        let nonce: [u8; 24] = v[..24].try_into().unwrap();
-        let plain = cipher.decrypt(&XNonce::from(nonce), &v[24..]).map_err(|_| AppError::BadSecret)?;
-        Ok(Some((account, String::from_utf8(plain).map_err(|_| AppError::BadSecret)?)))
+        let open = |name: String| -> Result<Option<Vec<u8>>> {
+            let Some(v) = store.read(|r| r.get(SECRETS, name.as_bytes()))? else { return Ok(None) };
+            if v.len() < 24 {
+                return Err(AppError::BadSecret);
+            }
+            let nonce: [u8; 24] = v[..24].try_into().unwrap();
+            cipher.decrypt(&XNonce::from(nonce), &v[24..]).map(Some).map_err(|_| AppError::BadSecret)
+        };
+        let pre = if account.is_empty() { String::new() } else { format!("acct/{account}/") };
+        let Some(plain) = open(format!("{pre}phrase"))? else { return Ok(None) };
+        let paths = open(format!("{pre}paths"))?.and_then(|v| Paths::from_id(&String::from_utf8_lossy(&v))).unwrap_or_default();
+        Ok(Some((account, String::from_utf8(plain).map_err(|_| AppError::BadSecret)?, paths)))
     }
 }
 
@@ -975,5 +1006,67 @@ mod tests {
             txid: None, note: String::new(), created: 1, updated: 1,
         }).unwrap();
         assert_eq!(a.free_tag_index(c).unwrap(), 1);
+    }
+
+    const ABOUT: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    /// A wallet with no path scheme stored (every one made before the standard scheme) derives exactly the addresses it
+    /// always did: m/44'/3'/0'/0/0 on Litecoin, DigiByte and Pepecoin mainnet as on Dogecoin.
+    #[test]
+    fn a_wallet_with_no_scheme_stored_keeps_its_addresses() {
+        use arcade_wallet::chains::*;
+        let d = tempfile::tempdir().unwrap();
+        let db = AppDb::open(d.path()).unwrap();
+        // Written the way wallets were before path schemes: the phrase alone.
+        db.put_secret("phrase", ABOUT.as_bytes()).unwrap();
+        assert_eq!(db.paths(), Paths::Shared);
+        for (p, want) in [
+            (&LITECOIN_MAIN, "LRzimYwxBz25C8gsL6XYyF7fjWaDnSRa4k"),
+            (&DIGIBYTE_MAIN, "DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC"),
+            (&PEPECOIN_MAIN, "PehYeRLFsRj5jboZXTC6rFHxmYdmV9RdfR"),
+            (&DOGECOIN_MAIN, "DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC"),
+            (&BITCOIN_MAIN, "1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA"),
+        ] {
+            assert_eq!(db.tag_key(p, 0).unwrap().0.address, want, "{}", p.key);
+            let sk = db.kind_keys(p, &[arcade_wallet::keys::AddrKind::Legacy], 0).unwrap()[0];
+            assert_eq!(sk, db.tag_key(p, 0).unwrap().1);
+            assert_eq!(db.account_tag_key("", p, 0).unwrap(), sk);
+        }
+    }
+
+    /// New words are Standard; restored words take the scheme they are given; each account keeps its own.
+    #[test]
+    fn each_account_keeps_its_scheme() {
+        use arcade_wallet::chains::*;
+        let d = tempfile::tempdir().unwrap();
+        let db = AppDb::open(d.path()).unwrap();
+        db.create_wallet(None).unwrap();
+        assert_eq!(db.paths(), Paths::Standard);
+        db.set_active_account("std").unwrap();
+        db.create_wallet_with(Some(ABOUT), Paths::Standard).unwrap();
+        assert_eq!(db.tag_key(&LITECOIN_MAIN, 0).unwrap().0.address, "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez");
+        assert_eq!(db.tag_key(&DIGIBYTE_MAIN, 0).unwrap().0.address, "DG1KhhBKpsyWXTakHNezaDQ34focsXjN1i");
+        assert_eq!(db.tag_key(&PEPECOIN_MAIN, 0).unwrap().0.address, "PsGyoVVSD9VTYoDZGp5FmRB2BSoE69f9ZV");
+        // Dogecoin and Bitcoin: the same either way.
+        assert_eq!(db.tag_key(&DOGECOIN_MAIN, 0).unwrap().0.address, "DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC");
+        assert_eq!(db.tag_key(&BITCOIN_MAIN, 0).unwrap().0.address, "1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA");
+        db.set_active_account("old").unwrap();
+        db.create_wallet(Some(ABOUT)).unwrap();
+        assert_eq!(db.paths(), Paths::Shared);
+        assert_eq!(db.tag_key(&LITECOIN_MAIN, 0).unwrap().0.address, "LRzimYwxBz25C8gsL6XYyF7fjWaDnSRa4k");
+        db.set_active_account("").unwrap();
+        assert_eq!((db.paths_of("std"), db.paths_of("old"), db.paths_of("")), (Paths::Standard, Paths::Shared, Paths::Standard));
+        // A fixed account's key follows its own scheme, whichever is active.
+        let std_ltc = db.account_tag_key("std", &LITECOIN_MAIN, 0).unwrap();
+        let old_ltc = db.account_tag_key("old", &LITECOIN_MAIN, 0).unwrap();
+        assert_ne!(std_ltc, old_ltc);
+        db.set_active_account("std").unwrap();
+        assert_eq!(db.tag_key(&LITECOIN_MAIN, 0).unwrap().1, std_ltc);
+        db.drop_account("old").unwrap();
+        assert_eq!(db.paths_of("old"), Paths::Shared, "gone with the account");
+        // The signer's copy carries the scheme too (read with the database closed, as the signer does).
+        drop(db);
+        let (acct, phrase, paths) = AppDb::read_active_phrase(d.path()).unwrap().unwrap();
+        assert_eq!((acct.as_str(), phrase.as_str(), paths), ("std", ABOUT, Paths::Standard));
     }
 }

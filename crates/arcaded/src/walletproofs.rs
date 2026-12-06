@@ -188,6 +188,9 @@ pub fn publish(node: &Node, force: bool) -> Result<Value, String> {
 }
 
 /// Keeps the proofs current by itself: once this wallet has a published A:// profile, its proofs follow every change.
+/// An account on the standard path scheme publishes them without a profile too, as soon as it can pay for them: a
+/// payment to its @tag in another coin goes to its proven address there (crate::hometag::pay_address), never to its
+/// ARCADE key's hash on that coin (another key under that scheme).
 pub fn run(node: std::sync::Arc<Node>) {
     let _ = std::thread::Builder::new().name("wallet proofs".into()).spawn(move || loop {
         std::thread::sleep(LOOK_EVERY);
@@ -201,13 +204,25 @@ pub fn run(node: std::sync::Arc<Node>) {
             }
             Err(_) => false,
         };
-        if !has_profile {
+        if !has_profile && node.app.paths() != arcade_app::Paths::Standard {
             continue;
         }
         if let Err(e) = publish(&node, false) {
             eprintln!("profile: wallet proofs not sent: {e}");
         }
     });
+}
+
+/// The proofs `owner` (an ARCADE address) has on the chain `arc`: this arcade's own tables when it keeps ARCADE, else a
+/// keeper's copy. (coin, address, height). None when they can't be read here.
+pub fn proofs_of(node: &Node, arc: &arcade_chain::params::ChainParams, owner: &str) -> Option<Vec<(String, String, u64)>> {
+    if crate::arcsvc::own(arc) {
+        return Some(proven(node, arc.chain_no, owner));
+    }
+    let v = crate::arcledger::borrowed_wallet_state(node, owner).ok()??;
+    Some(v["proven"].as_array().into_iter().flatten()
+        .filter_map(|x| Some((x[0].as_str()?.to_string(), x[1].as_str()?.to_string(), x[2].as_u64().unwrap_or(0))))
+        .collect())
 }
 
 /// The newest address `owner` (an ARCADE address) has proven it holds on `coin` (a chain key), if any.

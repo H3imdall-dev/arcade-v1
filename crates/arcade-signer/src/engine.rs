@@ -135,7 +135,7 @@ impl Engine {
     fn sign_matched(&self, job: &SignJob) -> Result<Vec<u8>, String> {
         let p = arcade_chain::params::by_key(&job.chain).ok_or_else(|| format!("unknown chain {}", job.chain))?;
         let seed = self.seed.as_ref().ok_or("the signer is locked")?;
-        let x = arcade_wallet::keys::tag_key(&seed[..], p.bip44_coin_type, job.index).map_err(|e| e.to_string())?;
+        let x = arcade_wallet::keys::tag_key(&seed[..], self.store.coin_type(p), job.index).map_err(|e| e.to_string())?;
         let mine = arcade_wallet::keys::p2pkh_script_for(&x.public());
         let mut utxos = Vec::with_capacity(job.inputs.len());
         for i in &job.inputs {

@@ -140,7 +140,7 @@ mod tests {
         assert!(share(node, &id, &pid).unwrap_err().contains("no co-signer's arcade"));
 
         // "B's arcade".
-        crate::accountsvc::add_words(node, B).unwrap();
+        crate::accountsvc::add_words(node, B, None).unwrap();
         let bid = import(node, "peptest", &desc, "", "").unwrap()["vault"]["id"].as_str().unwrap().to_string();
         let a_arcade = "aa".repeat(32);
         let body = json!({"chain": "peptest", "psbt": signed});
@@ -157,7 +157,7 @@ mod tests {
         assert_eq!(sign(node, &bid, None, Some(&pid)).unwrap()["card"]["ready"], true);
         // Another chain, or coins of no vault here: refused.
         assert!(on_request(node, &a_arcade, &json!({"chain": "ltctest", "psbt": body["psbt"]})).is_err());
-        crate::accountsvc::add_words(node, C).unwrap();
+        crate::accountsvc::add_words(node, C, None).unwrap();
         assert!(on_request(node, &a_arcade, &body).unwrap_err().contains("no vault"));
     }
 }

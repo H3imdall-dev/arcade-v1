@@ -333,7 +333,8 @@ pub fn link_answer(node: &Node, qr: &str, send: bool) -> R {
     let phrase = node.app.phrase().map_err(|e| e.to_string())?;
     let seed = arcade_wallet::keys::seed_from_phrase(&phrase).map_err(|e| e.to_string())?;
     let home = node.ledger_home();
-    let pk = arcade_wallet::keys::tag_key(&seed[..], home.bip44_coin_type, 0).map_err(|e| e.to_string())?.public();
+    // The home tag key under the account's own path scheme (the key its @tag names).
+    let pk = arcade_wallet::keys::tag_key(&seed[..], node.app.coin_type(home), 0).map_err(|e| e.to_string())?.public();
     let address = arcade_wallet::keys::p2pkh_address(&pk, home.p2pkh_version);
     let tag = crate::hometag::of_address(node, &address);
     let shown = json!({"host": l.host, "number": link_number(&l.code, &key_hex), "tag": tag, "address": address, "send_to": l.send_to});

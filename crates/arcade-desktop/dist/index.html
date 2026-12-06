@@ -85,11 +85,13 @@
       <h2>Or restore</h2>
       <textarea id="w-words" rows="2" placeholder="twelve words …" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>
       <p class="wl-hint web-only" hidden>In a browser, your words go through your tunnel to this arcade only. Do it on a computer you trust: browser extensions can read what a page shows.</p>
-      <div class="row"><button id="w-restore">Restore</button></div>
+      <div class="row"><button id="w-restore">Restore</button>
+        <select id="w-paths" class="paths-pick" title="Which addresses these words use: found from the chains, or say where they come from"><option value="">Words from: find out</option><option value="shared">Words from ARCADE</option><option value="standard">Words from another wallet</option></select></div>
     </div>
     <div id="w-phrase" hidden class="warn">
       <b>Write these 12 words down.</b> They are shown once, and they are the only way to recover your tags.
       <div class="phrase" id="w-phrase-words"></div>
+      <p class="wl-hint" id="w-phrase-paths"></p>
       <label><input type="checkbox" id="w-saved"> I wrote them down</label>
       <div class="row"><button class="primary" id="w-done" disabled>Done</button></div>
     </div>
@@ -236,6 +238,12 @@
           <div id="w-pubaddr-text"></div>
           <div class="row"><button class="primary" id="w-pubaddr-send">Publish now</button><button id="w-pubaddr-cancel">Cancel</button></div>
         </div>
+        <h2>Coins at other paths</h2>
+        <p class="note">The same 12 words give other addresses at other paths: other wallets use each coin's own coin type, older ARCADE accounts Dogecoin's (3) for every coin. Look for coins sent there, and move them to this wallet's own address.</p>
+        <p class="note" id="w-op-scheme"></p>
+        <div class="row"><button id="w-op-look">Look for coins at other paths</button></div>
+        <table id="w-op-table" hidden><thead><tr><th>Chain</th><th>Address</th><th>Path</th><th class="num">Balance</th><th></th></tr></thead><tbody id="w-op-rows"></tbody></table>
+        <p class="msg" id="w-op-msg"></p>
       </div>
     </div>
     <p class="msg" id="w-msg"></p>
@@ -465,7 +473,8 @@
     <h2 id="o-account">Your arcade account</h2>
     <table><thead><tr><th>Account</th><th>Address</th><th>From</th><th></th></tr></thead><tbody id="o-accs"></tbody></table>
     <textarea id="o-words" rows="2" placeholder="an account's 12 words, separated by spaces" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>
-    <div class="row"><button class="primary" id="o-add">Bring in this account</button></div>
+    <div class="row"><button class="primary" id="o-add">Bring in this account</button>
+      <select id="o-paths" class="paths-pick" title="Which addresses these words use: found from the chains, or say where they come from"><option value="">Words from: find out</option><option value="shared">Words from ARCADE</option><option value="standard">Words from another wallet</option></select></div>
     <p class="opt">The 12 words bring the whole account at once: its address on every chain (each chain's own, from the same words), its @handle and its coins, read back from the chains this arcade keeps. With no wallet here yet, they become this arcade's wallet (the same as Restore on Home). Otherwise the account is added beside the ones above and used from now on; <b>Use</b> switches back any time. Wallets imported one by one with their own key stay apart; signing in with an old arcade's @tag and password (Wallet → Accounts) brings those too.<span class="web-only" hidden> In a browser your words go to this arcade only: do it on a computer you trust, since browser extensions can read what a page shows.</span></p>
     <p class="msg" id="o-acc-msg"></p>
     <h2 id="o-chains">Chains</h2>

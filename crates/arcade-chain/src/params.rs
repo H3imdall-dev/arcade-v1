@@ -178,7 +178,12 @@ pub struct ChainParams {
     pub p2pkh_version: u8,
     pub p2sh_version: u8,
     pub wif_version: u8,
+    /// The coin type in m/44'/<coin>'/... under ARCADE's first ("shared") path scheme: Dogecoin's 3 on every mainnet coin
+    /// but Bitcoin (0), 1 on every test chain. Accounts made before the standard scheme keep deriving with it forever.
     pub bip44_coin_type: u32,
+    /// The coin's registered SLIP-0044 coin type (the "standard" scheme other wallets use): new accounts derive with
+    /// this one (arcade_wallet::keys::Paths). Test chains and regtests: 1.
+    pub slip44_coin_type: u32,
     pub protocol_version: i32,
     pub dns_seeds: &'static [&'static str],
     pub fixed_peers: &'static [&'static str],
@@ -986,6 +991,7 @@ pub static PEPECOIN_TEST: ChainParams = ChainParams {
     p2sh_version: 0xc4,
     wif_version: 0xf1,
     bip44_coin_type: 1,
+    slip44_coin_type: 1,
     protocol_version: 70016,
     dns_seeds: &["seeds-testnet.pepecoin.org", "seeds-testnet.pepeblocks.com"],
     fixed_peers: &[
@@ -1040,6 +1046,7 @@ pub static PEPECOIN_MAIN: ChainParams = ChainParams {
     p2sh_version: 22,
     wif_version: 0x9e,
     bip44_coin_type: 3,
+    slip44_coin_type: 3434,
     protocol_version: 70016,
     // From Pepecoin Core (pepecoinppc/pepecoin master, chainparams.cpp and chainparamsseeds.h)
     // and the nodes Strawberry's pepecoind was connected to on 2026-11-09. No user-agent rule:
@@ -1096,6 +1103,7 @@ pub static DIGIBYTE_MAIN: ChainParams = ChainParams {
     p2sh_version: 63,
     wif_version: 128,
     bip44_coin_type: 3,
+    slip44_coin_type: 20,
     protocol_version: 70019,
     dns_seeds: &[
         "seed.digibyte.io",
@@ -1144,6 +1152,7 @@ pub static DIGIBYTE_TEST: ChainParams = ChainParams {
     p2sh_version: 140,
     wif_version: 254,
     bip44_coin_type: 1,
+    slip44_coin_type: 1,
     protocol_version: 70019,
     dns_seeds: &[
         "testnetseed.digibyte.io",
@@ -1185,6 +1194,7 @@ pub static KOTIA_MAIN: ChainParams = ChainParams {
     p2sh_version: 45,
     wif_version: 173,
     bip44_coin_type: 3,
+    slip44_coin_type: 3,
     protocol_version: 70013,
     // Kotia Core v2.4 (eleonoraandrea/kotiacash) lists node1, node2 and secondnode.kotia.cash;
     // node2 resolves to Cloudflare proxy addresses that carry no P2P, and node1 and secondnode
@@ -1227,6 +1237,7 @@ pub static FLOPCOIN_MAIN: ChainParams = ChainParams {
     p2sh_version: 22,
     wif_version: 158,
     bip44_coin_type: 3,
+    slip44_coin_type: 3,
     protocol_version: 70016,
     dns_seeds: &["seed.flopcoin.net", "seed2.flopcoin.net"],
     fixed_peers: &["216.45.61.204:32552", "204.12.227.26:32552", "23.95.140.13:32552"],
@@ -1266,6 +1277,7 @@ pub static LITECOIN_MAIN: ChainParams = ChainParams {
     p2sh_version: 50, // legacy 5 ("3...") also decodes
     wif_version: 176,
     bip44_coin_type: 3,
+    slip44_coin_type: 2,
     protocol_version: 70017,
     dns_seeds: &["seed-a.litecoin.loshan.co.uk", "dnsseed.thrasher.io", "dnsseed.ltcpool.org", "dnsseed.koin-project.com"],
     fixed_peers: &[],
@@ -1306,6 +1318,7 @@ pub static LITECOIN_TEST: ChainParams = ChainParams {
     p2sh_version: 58, // legacy 196 ("2...") also decodes
     wif_version: 239,
     bip44_coin_type: 1,
+    slip44_coin_type: 1,
     protocol_version: 70017,
     dns_seeds: &["seed-b.litecoin.loshan.co.uk", "dnsseed-testnet.thrasher.io"],
     fixed_peers: &[],
@@ -1351,6 +1364,7 @@ pub static DOGECOIN_MAIN: ChainParams = ChainParams {
     p2sh_version: 22,
     wif_version: 158,
     bip44_coin_type: 3,
+    slip44_coin_type: 3,
     protocol_version: 70015,
     dns_seeds: &["seed.multidoge.org", "seed2.multidoge.org"],
     // Live Dogecoin Core 1.14.x nodes (2026-11-07), as Core ships chainparamsseeds.h.
@@ -1398,6 +1412,7 @@ pub static BITCOIN_MAIN: ChainParams = ChainParams {
     p2sh_version: 5,
     wif_version: 128,
     bip44_coin_type: 0,
+    slip44_coin_type: 0,
     protocol_version: 70016,
     dns_seeds: &[
         "seed.bitcoin.sipa.be", "dnsseed.bluematt.me", "seed.bitcoin.jonasschnelli.ch", "seed.btc.petertodd.net",
@@ -1449,6 +1464,7 @@ pub static WOJAKCOIN_MAIN: ChainParams = ChainParams {
     wif_version: 201,
     // The existing arcades derive every mainnet add-on on coin type 3.
     bip44_coin_type: 3,
+    slip44_coin_type: 20760,
     protocol_version: 70016,
     dns_seeds: &["wojak-seed.s3na.xyz"],
     fixed_peers: &[
@@ -1497,6 +1513,7 @@ pub static SHIBACOIN_MAIN: ChainParams = ChainParams {
     p2sh_version: 22,
     wif_version: 158,
     bip44_coin_type: 3,
+    slip44_coin_type: 4474,
     protocol_version: 70016,
     dns_seeds: &["seeds.shibacoinshic.org", "seednodes.shibacoinshic.org"],
     fixed_peers: &[
@@ -1553,6 +1570,7 @@ pub static BELLSCOIN_MAIN: ChainParams = ChainParams {
     p2sh_version: 30,
     wif_version: 153,
     bip44_coin_type: 3,
+    slip44_coin_type: 762,
     protocol_version: 70016,
     dns_seeds: &["bdnsseeder.quark.blue"],
     fixed_peers: &[
@@ -1609,6 +1627,7 @@ pub static LUCKYCOIN_MAIN: ChainParams = ChainParams {
     p2sh_version: 5,
     wif_version: 175,
     bip44_coin_type: 3,
+    slip44_coin_type: 790,
     protocol_version: 70015,
     dns_seeds: &["mainnet.luckycoinfoundation.org"],
     fixed_peers: &["149.102.135.48:9917", "5.161.255.153:9917", "207.180.249.242:9917", "91.99.78.148:9917"],
@@ -1661,6 +1680,7 @@ pub static JUNKCOIN_MAIN: ChainParams = ChainParams {
     p2sh_version: 5,
     wif_version: 144,
     bip44_coin_type: 3,
+    slip44_coin_type: 2013,
     protocol_version: 70015,
     dns_seeds: &["mainnet.junk-coin.com", "junk-seed.s3na.xyz", "jkc-seed.junkiewally.xyz"],
     fixed_peers: &["204.12.227.26:9771", "3.212.41.153:9771", "3.66.245.44:9771", "8.218.231.1:9771"],
@@ -1717,6 +1737,7 @@ pub static PEPECOIN_REGTEST: ChainParams = ChainParams {
     p2sh_version: 196,
     wif_version: 239,
     bip44_coin_type: 1,
+    slip44_coin_type: 1,
     protocol_version: 70016,
     dns_seeds: &[],
     fixed_peers: &[],
@@ -1774,6 +1795,7 @@ pub static LITECOIN_REGTEST: ChainParams = ChainParams {
     p2sh_version: 58,
     wif_version: 239,
     bip44_coin_type: 1,
+    slip44_coin_type: 1,
     protocol_version: 70017,
     dns_seeds: &[],
     fixed_peers: &[],
@@ -1854,6 +1876,25 @@ fn by_key_exact(key: &str) -> Option<&'static ChainParams> {
 mod tests {
     use super::*;
     use crate::pow::{bits_from_target, pow_hash};
+
+    /// Every chain's two coin types: the shared scheme (Dogecoin's 3 on mainnet coins but Bitcoin) that accounts made
+    /// before the standard scheme keep, and the registered SLIP-0044 number new accounts use. Test chains: 1 both ways.
+    #[test]
+    fn coin_types_of_both_path_schemes() {
+        let want: &[(&str, u32, u32)] = &[
+            ("peptest", 1, 1), ("pep", 3, 3434), ("doge", 3, 3), ("dgb", 3, 20), ("dgbtest", 1, 1), ("kot", 3, 3),
+            ("flop", 3, 3), ("ltc", 3, 2), ("ltctest", 1, 1), ("btc", 0, 0), ("wjk", 3, 20760), ("shic", 3, 4474),
+            ("bel", 3, 762), ("lky", 3, 790), ("jkc", 3, 2013),
+        ];
+        for p in ALL_CHAINS {
+            let (_, shared, standard) = want.iter().find(|w| w.0 == p.key).unwrap_or_else(|| panic!("{} has no pinned coin types", p.key));
+            assert_eq!((p.bip44_coin_type, p.slip44_coin_type), (*shared, *standard), "{}", p.key);
+        }
+        assert_eq!(want.len(), ALL_CHAINS.len());
+        for p in [&PEPECOIN_REGTEST, &LITECOIN_REGTEST] {
+            assert_eq!((p.bip44_coin_type, p.slip44_coin_type), (1, 1), "{}", p.key);
+        }
+    }
 
     /// Dogecoin 1.14's AuxPoW header rules, on Pepecoin mainnet (merge mining from 42,000,
     /// strict chain id 63) and testnet (not strict).
