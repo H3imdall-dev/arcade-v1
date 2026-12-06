@@ -653,6 +653,12 @@ pub fn arcade_outputs(p: &ChainParams, payload: &[u8], pk: &PublicKey, class_c_m
     Ok(outs)
 }
 
+/// The coins a record's own outputs hold (nothing for an OP_RETURN record; 0.01 for the marker and for each multisig
+/// of a Class B record). Not a fee: it leaves the wallet all the same, and no send spends it back.
+pub fn arcade_locked(p: &ChainParams, payload: &[u8], pk: &PublicKey, class_c_max: usize) -> u64 {
+    arcade_outputs(p, payload, pk, class_c_max).map(|o| o.iter().map(|o| o.value).sum()).unwrap_or(0)
+}
+
 /// What [`build_arcade_with`] signs, unsigned: the coins it spends and every output (change last, when there is
 /// any), for a key that signs elsewhere (a website user's ARCADE app).
 #[allow(clippy::too_many_arguments)]
@@ -971,6 +977,21 @@ mod tests {
         assert!(build_send_keys(p, &to, 99_000_000, &sks[..3], &coins, &change, 10_000, 5_460, 0).is_err());
         // On a chain without SegWit only Legacy coins can go.
         assert!(sign_keys(&arcade_chain::params::DOGECOIN_MAIN, 1, &coins[1..2], &[TxOutSpec { value: 1, script: to.clone() }], &sks, 0).is_err());
+    }
+
+    #[test]
+    fn a_record_that_fits_one_output_locks_nothing() {
+        // Issue 36: on ARCADE a message piece of 1,020 bytes is one OP_RETURN record; one byte more is Class B, which
+        // locks 0.01 for the marker and for each pair of 30-byte packets.
+        let pk = PublicKey::from_secret_key(SECP256K1, &key());
+        let p = &PEPECOIN_TEST;
+        assert_eq!(arcade_locked(p, &any_data(&[7u8; 1_020]), &pk, ARCADE_CLASS_C_MAX), 0);
+        let over = arcade_locked(p, &any_data(&[7u8; 1_021]), &pk, ARCADE_CLASS_C_MAX);
+        assert!(over >= 18 * CLASS_B_OUTPUT, "{over}");
+        // A coin chain's 80 bytes: a short record is free of it, 1.8 KB locks about a third of a coin.
+        assert_eq!(arcade_locked(p, &any_data(&[7u8; 60]), &pk, 80), 0);
+        let long = arcade_locked(p, &any_data(&[7u8; 1_800]), &pk, 80);
+        assert!((30 * CLASS_B_OUTPUT..=36 * CLASS_B_OUTPUT).contains(&long), "{long}");
     }
 
     #[test]

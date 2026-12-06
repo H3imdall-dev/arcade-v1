@@ -154,14 +154,22 @@ fn send_invites(node: &Node, g: &Value) -> Result<(Vec<String>, u64), String> {
     send_invites_first(node, g, &[])
 }
 
+/// The longest payload of an invite to `people`: small pieces on ARCADE (crate::msgsvc::private_room) while all of
+/// them fit one row of waiting transactions, else whole Class B transactions.
+fn invite_room(node: &Node, len: usize, people: usize) -> usize {
+    let room = crate::msgsvc::private_room(node, len);
+    if env::private_count(len, room) * people.max(1) <= crate::chainlimit::LIMIT { room } else { env::MAX_PAYLOAD }
+}
+
 /// The invite to these members only (people just added).
 fn send_invites_to(node: &Node, g: &Value, keys: &[String]) -> Result<(Vec<String>, u64), String> {
     let k = crate::msgsvc::keys(node)?;
     let body = Body::text(&format!("{INVITE}{}", g)).encode();
+    let room = invite_room(node, body.len(), keys.len());
     let mut payloads = Vec::new();
     for key in keys {
         let pk: [u8; 32] = hex::decode(key).ok().and_then(|b| b.try_into().ok()).ok_or("bad member key")?;
-        payloads.extend(env::private(&k.secret, &crypto_box::PublicKey::from(pk), &body));
+        payloads.extend(env::private_within(&k.secret, &crypto_box::PublicKey::from(pk), &body, room));
     }
     crate::msgsvc::send_payloads(node, &payloads)
 }
@@ -178,9 +186,10 @@ fn send_invites_first(node: &Node, g: &Value, first: &[String]) -> Result<(Vec<S
     // Newcomers first, then everyone else, our own copy last.
     keys.sort_by_key(|k| !first.contains(k));
     keys.push(me);
+    let room = invite_room(node, body.len(), keys.len());
     for key in keys {
         let pk: [u8; 32] = hex::decode(&key).ok().and_then(|b| b.try_into().ok()).ok_or("bad member key")?;
-        payloads.extend(env::private(&k.secret, &crypto_box::PublicKey::from(pk), &body));
+        payloads.extend(env::private_within(&k.secret, &crypto_box::PublicKey::from(pk), &body, room));
     }
     crate::msgsvc::send_payloads(node, &payloads)
 }

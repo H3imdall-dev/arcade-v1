@@ -31,6 +31,8 @@ pub const BROADCAST: u8 = 12;
 pub const MAX_PAYLOAD: usize = 7650 - 4;
 /// Ciphertext bytes per chunk.
 pub const CHUNK_CAPACITY: usize = 7650 - 4 - 18;
+/// A chunk payload's bytes before its data: magic, version, kind, message id, length, countdown.
+pub const CHUNK_HEADER: usize = 18;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
@@ -122,18 +124,41 @@ pub fn single(kind: u8, sender: &SecretKey, rcpt: &PublicKey, message: &[u8]) ->
 /// The payloads carrying a private message: one SINGLE when it fits one transaction, else
 /// CHUNKs (sealed once, the ciphertext split evenly; countdown reaches 0 on the last).
 pub fn private(sender: &SecretKey, rcpt: &PublicKey, message: &[u8]) -> Vec<Vec<u8>> {
+    private_within(sender, rcpt, message, MAX_PAYLOAD)
+}
+
+/// As [`private`], no payload longer than `room` bytes (at most [`MAX_PAYLOAD`]): on the ARCADE chain a payload that
+/// fits one OP_RETURN record costs its fee only, where a longer one locks 0.01 per 60 bytes in Class B outputs
+/// (Arcade Git issue 36). A reader joins chunks of any size.
+pub fn private_within(sender: &SecretKey, rcpt: &PublicKey, message: &[u8], room: usize) -> Vec<Vec<u8>> {
+    let room = room.clamp(CHUNK_HEADER + 1, MAX_PAYLOAD);
     // Seal overhead: 48 (seal) + 32 (sender) + 40 (nonce+MAC) + 6 (bound) = 126, plus 8 clear.
-    if message.len() + 134 <= MAX_PAYLOAD {
+    if message.len() + 134 <= room {
         return vec![single(SINGLE, sender, rcpt, message)];
     }
     let mut id = [0u8; 8];
     rand_core::RngCore::fill_bytes(&mut OsRng, &mut id);
-    chunks(CHUNK, id, &seal(sender, rcpt, &Header { kind: CHUNK, msg_id: Some(id), clen: None, countdown: None }.bound(), message))
+    chunks_of(CHUNK, id, &seal(sender, rcpt, &Header { kind: CHUNK, msg_id: Some(id), clen: None, countdown: None }.bound(), message), room - CHUNK_HEADER)
+}
+
+/// How many payloads [`private_within`] makes of a message this long.
+pub fn private_count(message_len: usize, room: usize) -> usize {
+    let room = room.clamp(CHUNK_HEADER + 1, MAX_PAYLOAD);
+    if message_len + 134 <= room {
+        return 1;
+    }
+    // Sealed: the message plus 134 (a chunk's bound carries the message id too, 8 bytes more than a single's).
+    (message_len + 134).div_ceil(room - CHUNK_HEADER).max(1)
 }
 
 /// Split bytes evenly into chunk payloads of `kind` (CHUNK or GROUP_CHUNK, whose header orders differ).
 pub fn chunks(kind: u8, id: [u8; 8], data: &[u8]) -> Vec<Vec<u8>> {
-    let count = data.len().div_ceil(CHUNK_CAPACITY).max(1);
+    chunks_of(kind, id, data, CHUNK_CAPACITY)
+}
+
+/// As [`chunks`], at most `capacity` bytes of data in each.
+pub fn chunks_of(kind: u8, id: [u8; 8], data: &[u8], capacity: usize) -> Vec<Vec<u8>> {
+    let count = data.len().div_ceil(capacity.max(1)).max(1);
     let even = data.len().div_ceil(count);
     data.chunks(even.max(1))
         .enumerate()
@@ -224,6 +249,37 @@ mod tests {
         let mut padded = p.clone();
         padded.extend_from_slice(&[0; 9]); // Class B padding
         assert_eq!(open_single(&a.secret, &padded).unwrap().message, b"hello from B");
+    }
+
+    #[test]
+    fn small_pieces_round_trip() {
+        // Issue 36: a 1.8 KB message in pieces that each fit one ARCADE record (1,020 bytes), read back whole.
+        let (a, b) = (keys(A), keys(B));
+        let text: Vec<u8> = (0..1_800u32).map(|i| (i % 251) as u8).collect();
+        let parts = private_within(&b.secret, &a.public, &text, 1_020);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts.len(), private_count(text.len(), 1_020));
+        assert!(parts.iter().all(|p| p.len() <= 1_020));
+        let mut got: Vec<(u16, Vec<u8>)> = Vec::new();
+        let mut id = [0; 8];
+        for p in &parts {
+            let (i, cd, piece) = chunk_parts(p).unwrap();
+            id = i;
+            got.push((cd, piece));
+        }
+        let o = open_chunks(&a.secret, id, &mut got).unwrap();
+        assert_eq!(o.message, text);
+        assert_eq!(o.sender, b.public_bytes());
+        // A short one is still a single payload, and the counts agree at the edges.
+        assert_eq!(private_within(&b.secret, &a.public, &text[..886], 1_020).len(), 1);
+        for n in [0usize, 885, 886, 887, 1_000, 1_877, 1_878, 1_879, 5_000, 20_000] {
+            let m = vec![7u8; n];
+            for room in [1_020usize, MAX_PAYLOAD] {
+                let parts = private_within(&b.secret, &a.public, &m, room);
+                assert_eq!(parts.len(), private_count(n, room), "{n} bytes in {room}");
+                assert!(parts.iter().all(|p| p.len() <= room));
+            }
+        }
     }
 
     #[test]

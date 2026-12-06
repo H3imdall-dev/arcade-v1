@@ -634,6 +634,30 @@ pub fn send_payloads_with(node: &Node, payloads: &[Vec<u8>], extra: Vec<arcade_w
     send_payloads_coin(node, p, payloads, extra)
 }
 
+/// Most payloads of one private message sent as small pieces: with the sender's own copy that is 20 transactions in
+/// a row, under the 25 the network takes (arcade_arc::pool::MAX_ROW). A longer one (a file) goes in full-size pieces.
+const SMALL_PIECES_MAX: usize = 10;
+
+/// The longest payload a private message of `len` bytes should be cut into on the chain written to now. On ARCADE:
+/// what fits one OP_RETURN record, so a long text costs its fees and locks nothing (issue 36: 1.8 KB of text locked
+/// 0.34 ARCADE a copy in Class B outputs). Elsewhere, and for a message too long for [`SMALL_PIECES_MAX`]: a whole
+/// Class B transaction, as before.
+pub fn private_room(node: &Node, len: usize) -> usize {
+    let p = active_write_chain(node);
+    let small = arcade_wallet::tx::ARCADE_CLASS_C_MAX - arcade_ledger::extract::MARKER.len() - 4;
+    if crate::arcsvc::usable(p) && env::private_count(len, small) <= SMALL_PIECES_MAX { small } else { env::MAX_PAYLOAD }
+}
+
+/// What these payloads' own outputs lock on the chain written to now (arcade_wallet::tx::arcade_locked): taken from
+/// the wallet beside the fee.
+pub fn locked(node: &Node, payloads: &[Vec<u8>]) -> u64 {
+    let p = active_write_chain(node);
+    let Ok((_, _, sk)) = sender_key(node) else { return 0 };
+    let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
+    let max = if crate::arcsvc::usable(p) { arcade_wallet::tx::ARCADE_CLASS_C_MAX } else { 80 };
+    payloads.iter().map(|pl| arcade_wallet::tx::arcade_locked(p, &arcade_wallet::tx::any_data(pl), &pk, max)).sum()
+}
+
 /// The chain [`send_payloads_with`] writes to right now.
 pub fn active_write_chain(node: &Node) -> &'static arcade_chain::params::ChainParams {
     match write_on() {
@@ -973,23 +997,28 @@ pub fn send(node: &Node, to: &str, text: &str, file: Option<arcade_msg::content:
     mine.extra.insert("to".into(), json!(hex::encode(rk)));
     mine.extra.insert("to_address".into(), who["address"].clone());
     let to_me = mine.encode();
-    let theirs = env::private(&k.secret, &rcpt, &to_them);
-    let ours = if rk == k.public_bytes() { vec![] } else { env::private(&k.secret, &k.public, &to_me) };
+    // Both copies cut the same way (the own copy is the longer: it names who the message went to).
+    let room = private_room(node, to_me.len());
+    let theirs = env::private_within(&k.secret, &rcpt, &to_them, room);
+    let ours = if rk == k.public_bytes() { vec![] } else { env::private_within(&k.secret, &k.public, &to_me, room) };
+    // What leaves the wallet: the fees, and what the records' own outputs lock (none for OP_RETURN records).
+    let mut cost = locked(node, &theirs) + locked(node, &ours);
     let (mut txids, mut fee) = send_payloads(node, &theirs)?;
     let (own, f2) = send_payloads(node, &ours)?;
     fee += f2;
+    cost += fee;
     // Shown at once; the scan finds our own copy later under the same id and keeps this one.
     let id = own.first().or(txids.first()).cloned().unwrap_or_default();
     let row = json!({
         "id": id, "txids": txids, "own_txids": own, "dir": if rk == k.public_bytes() { "note" } else { "out" },
         "peer": hex::encode(rk), "peer_address": who["address"], "at": arcade_app::now(), "height": 0, "kind": "dm",
         "text": text, "file": body.file.as_ref().map(|f| json!({"name": f.name, "type": f.mime, "size": f.bytes.len()})),
-        "extra": {}, "unread": false, "fee": fee,
+        "extra": {}, "unread": false, "fee": fee, "cost": cost,
     });
     keep(node, &row, body.file.as_ref().map(|f| f.bytes.as_slice()))?;
     txids.extend(own);
     let _ = node.app.event("messages", &format!("message sent to {} ({} transaction{}, fee {})", who["tag"].as_str().map(|t| format!("@{t}")).unwrap_or_else(|| who["address"].as_str().unwrap_or("").to_string()), txids.len(), if txids.len() == 1 { "" } else { "s" }, fee));
-    Ok(json!({"id": id, "txids": txids, "fee": fee, "to": who}))
+    Ok(json!({"id": id, "txids": txids, "fee": fee, "cost": cost, "to": who}))
 }
 
 fn crypto_box_public(b: &[u8; 32]) -> crypto_box::PublicKey {

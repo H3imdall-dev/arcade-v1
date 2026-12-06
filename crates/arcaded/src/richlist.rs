@@ -28,11 +28,11 @@ struct St {
     /// Chains asked for that have none yet: made first.
     wanted: HashSet<&'static str>,
     /// The chain being made now.
-    making: Option<&'static str>,
+    making: HashSet<&'static str>,
 }
 
 fn st() -> &'static Mutex<St> {
-    static S: std::sync::LazyLock<Mutex<St>> = std::sync::LazyLock::new(|| Mutex::new(St { lists: HashMap::new(), made: HashMap::new(), wanted: HashSet::new(), making: None }));
+    static S: std::sync::LazyLock<Mutex<St>> = std::sync::LazyLock::new(|| Mutex::new(St { lists: HashMap::new(), made: HashMap::new(), wanted: HashSet::new(), making: HashSet::new() }));
     &S
 }
 
@@ -99,7 +99,11 @@ fn ranked<'a>(rows: impl Iterator<Item = (Option<String>, &'a arcade_chaindb::Ri
 }
 
 fn refresh_of(p: &ChainParams) -> Duration {
-    if crate::arcsvc::defined().is_some_and(|a| a.key == p.key) { REFRESH_ARCADE } else { refresh_coin() }
+    if is_arcade(p) { REFRESH_ARCADE } else { refresh_coin() }
+}
+
+fn is_arcade(p: &ChainParams) -> bool {
+    crate::arcsvc::defined().is_some_and(|a| a.key == p.key)
 }
 
 /// ARCADE_RICHLIST_REFRESH_MIN: minutes between a coin chain's lists (default 60). Making one reads every
@@ -109,11 +113,12 @@ fn refresh_coin() -> Duration {
     std::env::var("ARCADE_RICHLIST_REFRESH_MIN").ok().and_then(|v| v.parse::<u64>().ok()).filter(|m| *m > 0).map(|m| Duration::from_secs(m * 60)).unwrap_or(REFRESH)
 }
 
-/// The next chain to make: one asked for first, else the one whose list is oldest past its refresh.
-fn next(node: &Node) -> Option<&'static ChainParams> {
+/// The next chain to make: one asked for first, else the one whose list is oldest past its refresh. `arcade`: the
+/// ARCADE chain only (its own thread), else every other chain.
+fn next(node: &Node, arcade: bool) -> Option<&'static ChainParams> {
     let s = st().lock().unwrap();
     let mut due: Vec<(Option<Instant>, &'static ChainParams)> = crate::chains::all()
-        .filter(|p| makes(node, p))
+        .filter(|p| is_arcade(p) == arcade && makes(node, p))
         .filter_map(|p| {
             let made = s.made.get(p.key).copied();
             // A paused chain doesn't change: its kept list (from before the pause, or the stored one) stays
@@ -137,30 +142,35 @@ fn next(node: &Node) -> Option<&'static ChainParams> {
 }
 
 pub fn start(node: Arc<Node>) {
-    std::thread::Builder::new()
-        .name("richlist".into())
-        .spawn(move || {
-            std::thread::sleep(START_WAIT);
-            loop {
-                if let Some(p) = next(&node) {
-                    st().lock().unwrap().making = Some(p.key);
-                    match make(&node, p) {
-                        Ok(v) => {
-                            let _ = node.app.store.write(|w| w.put(arcade_app::META, &store_key(p), v.to_string().as_bytes()));
-                            let mut s = st().lock().unwrap();
-                            s.lists.insert(p.key, v);
-                            s.wanted.remove(p.key);
+    // ARCADE's list on its own thread: it takes seconds, and behind a coin chain with millions of holders (a walk of
+    // hours, lost at a restart) it stayed days old (issue 40: 50 hours behind Pepecoin testnet's 3.0 M holders).
+    for arcade in [false, true] {
+        let node = node.clone();
+        std::thread::Builder::new()
+            .name(if arcade { "richlist arcade" } else { "richlist" }.into())
+            .spawn(move || {
+                std::thread::sleep(START_WAIT);
+                loop {
+                    if let Some(p) = next(&node, arcade) {
+                        st().lock().unwrap().making.insert(p.key);
+                        match make(&node, p) {
+                            Ok(v) => {
+                                let _ = node.app.store.write(|w| w.put(arcade_app::META, &store_key(p), v.to_string().as_bytes()));
+                                let mut s = st().lock().unwrap();
+                                s.lists.insert(p.key, v);
+                                s.wanted.remove(p.key);
+                            }
+                            Err(e) => eprintln!("richlist: {}: {e}", p.key),
                         }
-                        Err(e) => eprintln!("richlist: {}: {e}", p.key),
+                        let mut s = st().lock().unwrap();
+                        s.made.insert(p.key, Instant::now());
+                        s.making.remove(p.key);
                     }
-                    let mut s = st().lock().unwrap();
-                    s.made.insert(p.key, Instant::now());
-                    s.making = None;
+                    std::thread::sleep(Duration::from_secs(30));
                 }
-                std::thread::sleep(Duration::from_secs(30));
-            }
-        })
-        .ok();
+            })
+            .ok();
+    }
 }
 
 /// The kept list of `p` (this run's, else the store's).
@@ -191,7 +201,7 @@ pub fn read(node: &Node, p: &'static ChainParams, req: &Value) -> Result<Value, 
         if list.is_none() {
             s.wanted.insert(p.key);
         }
-        s.making == Some(p.key) || list.is_none()
+        s.making.contains(p.key) || list.is_none()
     };
     let unit = crate::explorer::unit(p);
     let Some(v) = list else {
