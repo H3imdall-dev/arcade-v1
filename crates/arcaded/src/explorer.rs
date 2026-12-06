@@ -2085,9 +2085,12 @@ fn tag_page(x: &Ctx, t: &str, own_chain: bool) -> R {
     let mut addrs: Vec<(String, &str)> = Vec::new();
     if x.p.chain_no == home.chain_no {
         addrs.push((row.address.clone(), "the @tag's address"));
-    } else if let Some(a) = crate::hometag::address_on(x.p, &row.address).filter(|_| x.p.chain_no == x.node.ledger_home().chain_no || x.p.chain_no == x.node.params.chain_no || crate::arcsvc::runs(x.p)) {
-        // The same key on this chain (one key, one wallet on ARCADE and the ledger home).
-        addrs.push((a, "the @tag's key on this chain"));
+    } else if let Some((a, proven)) = crate::hometag::person_on_how(x.node, home, &row.address, x.p)
+        .filter(|(_, proven)| *proven || x.p.chain_no == x.node.ledger_home().chain_no || x.p.chain_no == x.node.params.chain_no || crate::arcsvc::runs(x.p))
+    {
+        // The holder's wallet proof for this chain, or the same key (one key, one wallet on ARCADE and the ledger home)
+        // where the identity rule allows it (crate::hometag::person_on).
+        addrs.push((a, if proven { "the @tag's proven address on this chain" } else { "the @tag's key on this chain" }));
     }
     for l in prof.as_ref().and_then(|v| v["linked"].as_array().cloned()).unwrap_or_default() {
         if l["chain"] == x.p.net {

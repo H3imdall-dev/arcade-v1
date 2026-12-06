@@ -214,42 +214,75 @@ pub fn run(node: std::sync::Arc<Node>) {
 }
 
 /// The proofs `owner` (an ARCADE address) has on the chain `arc`: this arcade's own tables when it keeps ARCADE, else a
-/// keeper's copy. (coin, address, height). None when they can't be read here.
+/// keeper's copy (kept a minute: feeds and profiles ask for the same people over and over). (coin, address, height).
+/// None when they can't be read here.
 pub fn proofs_of(node: &Node, arc: &arcade_chain::params::ChainParams, owner: &str) -> Option<Vec<(String, String, u64)>> {
-    if crate::arcsvc::own(arc) {
+    if crate::arcsvc::own(arc) || cfg!(test) {
         return Some(proven(node, arc.chain_no, owner));
     }
-    let v = crate::arcledger::borrowed_wallet_state(node, owner).ok()??;
-    Some(v["proven"].as_array().into_iter().flatten()
-        .filter_map(|x| Some((x[0].as_str()?.to_string(), x[1].as_str()?.to_string(), x[2].as_u64().unwrap_or(0))))
-        .collect())
+    type Cache = std::collections::HashMap<String, (Instant, Option<Vec<(String, String, u64)>>)>;
+    static ASKED: Mutex<Option<Cache>> = Mutex::new(None);
+    if let Some((at, v)) = ASKED.lock().unwrap().get_or_insert_with(Default::default).get(owner) {
+        if at.elapsed() < CACHE_FOR {
+            return v.clone();
+        }
+    }
+    let got = crate::arcledger::borrowed_wallet_state(node, owner).ok().flatten().map(|v| {
+        v["proven"].as_array().into_iter().flatten()
+            .filter_map(|x| Some((x[0].as_str()?.to_string(), x[1].as_str()?.to_string(), x[2].as_u64().unwrap_or(0))))
+            .collect::<Vec<_>>()
+    });
+    let mut g = ASKED.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() > 10_000 {
+        m.clear();
+    }
+    m.insert(owner.to_string(), (Instant::now(), got.clone()));
+    got
 }
 
-/// The newest address `owner` (an ARCADE address) has proven it holds on `coin` (a chain key), if any.
-pub fn proven_on(node: &Node, c: u16, owner: &str, coin: &str) -> Option<String> {
-    proven(node, c, owner).into_iter().filter(|(k, ..)| k == coin).max_by_key(|(.., h)| *h).map(|(_, a, _)| a)
-}
+/// How long proofs read from a keeper, and the index of who proved what, are kept before being read again.
+const CACHE_FOR: Duration = Duration::from_secs(60);
 
 /// The ARCADE address (owner) that has proven it holds `address` on `coin`: the person behind another chain's address.
 /// The newest proof's owner when several claim it (each proof is signed by the address's key, so they're one person's).
 pub fn owner_of_proven(node: &Node, c: u16, coin: &str, address: &str) -> Option<String> {
+    let key = (coin.to_string(), address.to_string());
+    if cfg!(test) {
+        return proven_index(node, c).remove(&key).map(|(_, o)| o);
+    }
+    type Index = std::collections::HashMap<(String, String), (u64, String)>;
+    static INDEX: Mutex<Option<(u16, Instant, std::sync::Arc<Index>)>> = Mutex::new(None);
+    let idx = {
+        let g = INDEX.lock().unwrap();
+        g.as_ref().filter(|(ic, at, _)| *ic == c && at.elapsed() < CACHE_FOR).map(|(_, _, i)| i.clone())
+    };
+    let idx = idx.unwrap_or_else(|| {
+        let i = std::sync::Arc::new(proven_index(node, c));
+        *INDEX.lock().unwrap() = Some((c, Instant::now(), i.clone()));
+        i
+    });
+    idx.get(&key).map(|(_, o)| o.clone())
+}
+
+/// Every proof on chain `c`: (coin, address) -> (height, owner), the newest proof's owner where several claim one.
+fn proven_index(node: &Node, c: u16) -> std::collections::HashMap<(String, String), (u64, String)> {
     let pre = arcade_store::KeyBuf::new().u16(c).done();
-    let mut best: Option<(u64, String)> = None;
+    let mut out: std::collections::HashMap<(String, String), (u64, String)> = std::collections::HashMap::new();
     for (k, v) in node.chain.store(c).read(|r| r.scan_prefix(arcade_ledger::engine::A_WALLET, &pre)).unwrap_or_default() {
         let rest = &k[pre.len()..];
         // owner | 00 | coin | 00 | address
         let Some(i) = rest.iter().position(|b| *b == 0) else { continue };
         let tail = &rest[i + 1..];
         let Some(j) = tail.iter().position(|b| *b == 0) else { continue };
-        if &tail[..j] != coin.as_bytes() || &tail[j + 1..] != address.as_bytes() {
-            continue;
-        }
+        let (Ok(owner), Ok(coin), Ok(address)) = (String::from_utf8(rest[..i].to_vec()), String::from_utf8(tail[..j].to_vec()), String::from_utf8(tail[j + 1..].to_vec())) else { continue };
         let h = serde_json::from_slice::<Value>(&v).ok().and_then(|v| v["h"].as_u64()).unwrap_or(0);
-        if best.as_ref().is_none_or(|(bh, _)| h >= *bh) {
-            best = String::from_utf8(rest[..i].to_vec()).ok().map(|o| (h, o));
+        let e = out.entry((coin, address)).or_insert((h, owner.clone()));
+        if h >= e.0 {
+            *e = (h, owner);
         }
     }
-    best.map(|(_, o)| o)
+    out
 }
 
 /// `a.wallets {tag | address}`: the addresses the chain holds proofs of for someone (this wallet's when neither),

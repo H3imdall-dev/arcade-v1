@@ -63,3 +63,17 @@ in `crate::hometag::pay_address`:
 
 A standard account has a different key on each coin, so it publishes its wallet-proof set as soon as it can pay for
 it (no profile needed), and payments to its @tag find its real addresses.
+
+### One person across chains (profiles, messaging keys, tags)
+
+The same rule finds who a person is on another chain (`crate::hometag::person_on`, `person_home`, `home_of`):
+
+1. their wallet proofs map their address on each coin (and back: whoever proved an address is its person);
+2. the same key only between chains that derive the same keys under both schemes, or for a holder with no proofs at
+   all (the shared scheme's holders, as before; proofs that can't be read here count as none);
+3. never another chain's same-key address for a holder whose proofs don't name it.
+
+A profile (`/u/<tag>`, `explorer` tag pages) lists the tags and addresses found that way; a message to @x is sealed to
+the messaging key x published at their own address on the chain (`msgsvc::who`); feed posts and tips count for the
+person whose address wrote or received them. When neither applies, the answer says it can't be found: nothing is
+guessed.

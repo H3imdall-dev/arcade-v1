@@ -333,6 +333,33 @@ pub(crate) fn profile_on(node: &Node, p: &'static arcade_chain::params::ChainPar
     arcade_ledger::index::profile(&node.chain, p.chain_no, address).ok().flatten().or_else(|| crate::lentrows::lent(node, p).then(|| crate::lentrows::profile(node, p, address)).flatten())
 }
 
+/// The profile of the person of `address` (a ledger-home address; another chain's address no person is known for is
+/// read on its own chain only): the home chain's first, then older ledger chains', each read at the person's own
+/// address on that chain (crate::hometag::identity_on: proven, or the same key where the rule allows; never a guess).
+/// `want` filters a (chain, address there, profile) found. (chain, address there, profile).
+pub(crate) fn profile_of(node: &Node, address: &str, want: impl Fn(&'static arcade_chain::params::ChainParams, &str, &Value) -> bool) -> Option<(&'static arcade_chain::params::ChainParams, String, Value)> {
+    profile_across(node, &node.ledger_chains(), address, want)
+}
+
+/// [`profile_of`] over the chains given (oldest first).
+pub(crate) fn profile_across(
+    node: &Node,
+    chains: &[&'static arcade_chain::params::ChainParams],
+    address: &str,
+    want: impl Fn(&'static arcade_chain::params::ChainParams, &str, &Value) -> bool,
+) -> Option<(&'static arcade_chain::params::ChainParams, String, Value)> {
+    let home = node.ledger_home();
+    if crate::hometag::address_on(home, address).as_deref() != Some(address) {
+        return chains.iter().rev().copied().filter(|p| crate::hometag::address_on(p, address).as_deref() == Some(address))
+            .find_map(|p| profile_on(node, p, address).filter(|v| want(p, address, v)).map(|v| (p, address.to_string(), v)));
+    }
+    let proofs = crate::hometag::proofs_for(node, home, address);
+    chains.iter().rev().copied().find_map(|p| {
+        let (here, _) = crate::hometag::identity_on(p, home, address, &proofs)?;
+        profile_on(node, p, &here).filter(|v| want(p, &here, v)).map(|v| (p, here, v))
+    })
+}
+
 fn block_time_on(node: &Node, c: u16, h: u32) -> u64 {
     node.chain.hash_at(c, h).ok().flatten().and_then(|hash| node.chain.header(c, &hash).ok().flatten()).map(|r| r.header.time as u64).unwrap_or_else(arcade_app::now)
 }
@@ -372,7 +399,7 @@ fn profiles_by_key(node: &Node) -> BTreeMap<String, Value> {
         let mut rows: Vec<Value> = if crate::lentrows::lent(node, chain) { crate::lentrows::rows(node, chain, "profile") } else { Vec::new() };
         rows.extend(node.chain.store(c).read(|r| r.scan_prefix(arcade_ledger::index::PROFILE, &pre)).unwrap_or_default().into_iter().filter_map(|(_, v)| serde_json::from_slice::<Value>(&v).ok()));
         for mut v in rows {
-            if let Some(a) = v["address"].as_str().map(|a| node.home_address(a)) {
+            if let Some(a) = v["address"].as_str().map(|a| crate::hometag::home_on(node, chain, a)) {
                 v["address"] = json!(a);
             }
             if let Some(k) = v["pubkey"].as_str() {
@@ -426,15 +453,17 @@ pub fn who(node: &Node, name: &str) -> Result<Value, String> {
     // "@name", or a bare name that isn't an address (people type handles without the @).
     let tag = n.strip_prefix('@').or_else(|| arcade_ledger::address::p2pkh_hash_of(node.ledger_home(), n).is_none().then_some(n));
     let address = match tag {
-        // Held on ARCADE or here: the same key's address on this chain, where its messaging key is published.
-        Some(t) => crate::hometag::owner_or_err(node, t).and_then(|(_, a)| crate::hometag::address_on(node.ledger_home(), &a).ok_or_else(|| format!("@{t}'s address doesn't read")))?,
-        None => n.to_string(),
+        // The holder's address on the home chain (proven, or the same key where the rule allows), where their messaging
+        // key is published.
+        Some(t) => crate::hometag::owner_or_err(node, t).and_then(|(on, a)| {
+            crate::hometag::person_on(node, on, &a, node.ledger_home()).ok_or_else(|| format!("@{t} has no address known on {} (no wallet proof for it), so their messaging key can't be found", node.ledger_home().name))
+        })?,
+        // An address: its person's home address (another chain's by wallet proofs).
+        None => node.home_address(n),
     };
-    // The home chain's profile first, then the older chain's (a key announced there before the switch).
-    let prof = node.ledger_chains().into_iter().rev().find_map(|chain| {
-        let here = crate::hometag::address_on(chain, &address)?;
-        profile_on(node, chain, &here).filter(|p| p["stated"] == true || p["address"] == here.as_str())
-    });
+    // The home chain's profile first, then the older chains' (a key announced there before the switch), each at the
+    // person's own address on that chain.
+    let prof = profile_of(node, &address, |_, here, p| p["stated"] == true || p["address"] == here).map(|(_, _, p)| p);
     let Some(prof) = prof else {
         return Err(format!("{n} has not published a messaging key yet, so messages can't be sealed to them"));
     };
@@ -707,7 +736,8 @@ pub fn with_write_on<T>(node: &Node, chain: Option<&str>, f: impl FnOnce() -> Re
 pub fn write_chains_status(node: &Node) -> Value {
     let def = node.write_home();
     json!(write_chains(node).iter().map(|p| {
-        let addr = sender_key(node).ok().and_then(|(a, _, _)| crate::hometag::address_on(p, &a));
+        // This wallet's own key on that chain (its path scheme's), the one a write there signs with.
+        let addr = signing_key(node, p).ok().map(|(a, _, _)| a);
         // From this arcade's own lists only (its copy, its borrowed copy): never a lender asked while a menu waits.
         let bal = addr.as_ref().and_then(|a| arcade_ledger::address::script_for_address(p, a)).map(|sc| {
             let coins = if crate::arcsvc::usable(p) { crate::claims::arc_coins(node, p, &sc) } else { coins_on(node, p, &sc) };

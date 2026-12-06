@@ -102,7 +102,7 @@ pub fn owner_checked(node: &Node, tag: &str) -> Result<Option<(&'static ChainPar
             rows.push((p, a));
         }
     }
-    match one_of(rows) {
+    match one_of_people(node, rows) {
         Found::One(p, a) => Ok(Some((p, a))),
         Found::Many(rows) => Err(which_text(&name, &rows)),
         Found::None => Ok(None),
@@ -208,6 +208,7 @@ pub enum Found {
 
 /// Several chains' holders of one name, as one answer: the same key on all (one person, as the ledger snapshot made
 /// on ARCADE and Pepecoin testnet) is one holder, the first chain's; different keys are several.
+#[cfg(test)]
 fn one_of(rows: Vec<(&'static ChainParams, String)>) -> Found {
     match rows.first() {
         None => Found::None,
@@ -222,7 +223,18 @@ pub fn find(node: &Node, input: &str) -> Result<Found, String> {
     let (name, chain) = parse(node, input)?;
     match chain {
         Some(p) => Ok(owner_on_checked(node, p, &name)?.map_or(Found::None, |(a, _)| Found::One(p, a))),
-        None => Ok(one_of(owners_everywhere(node, &name))),
+        None => Ok(one_of_people(node, owners_everywhere(node, &name))),
+    }
+}
+
+/// [`one_of`] by person: holders whose addresses lead to one person's home address ([`person_home`]: the same key, or
+/// proven by the same person) are one holder; a holder no person is known for is one of its own.
+fn one_of_people(node: &Node, rows: Vec<(&'static ChainParams, String)>) -> Found {
+    let who = |(p, a): &(&'static ChainParams, String)| person_home(node, p, a).and_then(|h| key_hash(&h));
+    match rows.first() {
+        None => Found::None,
+        Some(first) if rows.len() == 1 || (who(first).is_some() && rows.iter().all(|r| who(r) == who(first))) => Found::One(first.0, first.1.clone()),
+        Some(_) => Found::Many(rows),
     }
 }
 
@@ -305,32 +317,12 @@ pub fn pay_address(node: &Node, coin: &'static ChainParams, on: &'static ChainPa
         return Ok(holder.to_string());
     }
     let who = format!("@{}", qualified(on, tag));
-    let proofs = match crate::arcsvc::defined().filter(|p| crate::arcsvc::usable(p)) {
-        None => Proofs::Unreadable(format!("{who}'s {} address isn't known here: paste their address", coin.name)),
-        Some(arc) => {
-            // The person on ARCADE: the tag's key there (where the two chains share keys under both schemes), or
-            // whoever proved the tag's address.
-            let by_key = same_keys(on, arc).then(|| address_on(arc, holder)).flatten();
-            let candidates = by_key.into_iter().chain(crate::walletproofs::owner_of_proven(node, arc.chain_no, on.key, holder));
-            let mut found = Proofs::None;
-            for owner in candidates {
-                match crate::walletproofs::proofs_of(node, arc, &owner) {
-                    Some(set) if !set.is_empty() => {
-                        found = Proofs::Set { arc_chain: arc.chain_no, owner, set };
-                        break;
-                    }
-                    Some(_) => {}
-                    None => {
-                        found = Proofs::Unreadable(format!(
-                            "{who}'s proven {} address is on {}, which this arcade borrows and no keeper answered for: paste their address",
-                            coin.name, arc.name
-                        ));
-                        break;
-                    }
-                }
-            }
-            found
-        }
+    let proofs = match proofs_for(node, on, holder) {
+        Proofs::Unreadable(_) => Proofs::Unreadable(match proof_chain() {
+            None => format!("{who}'s {} address isn't known here: paste their address", coin.name),
+            Some(arc) => format!("{who}'s proven {} address is on {}, which this arcade borrows and no keeper answered for: paste their address", coin.name, arc.name),
+        }),
+        p => p,
     };
     pay_rule(coin, on, &who, holder, proofs)
 }
@@ -338,6 +330,150 @@ pub fn pay_address(node: &Node, coin: &'static ChainParams, on: &'static ChainPa
 /// Whether two chains derive the same key for a slot under either path scheme (both coin types equal).
 pub fn same_keys(a: &ChainParams, b: &ChainParams) -> bool {
     a.bip44_coin_type == b.bip44_coin_type && a.slip44_coin_type == b.slip44_coin_type
+}
+
+// ---------------------------------------------------------------- one person across chains (path schemes)
+//
+// "The same key hash is the same person" holds for every holder only between chains that derive the same keys under
+// both path schemes ([`same_keys`]): a holder on the standard scheme (docs/WALLET.md "Address paths") has another key
+// on each coin. So who a person is on another chain, for profiles, messaging keys and tags as for payments:
+// 1. their wallet proofs (A:// op 7 on ARCADE) map their address on each coin;
+// 2. the same key where `same_keys` holds, or where they have published no proofs at all (holders on the shared
+//    scheme, as before; proofs that can't be read here count as none: a same-key address found on a chain was
+//    written by that key, so it is never someone else);
+// 3. never another chain's same-key address for a holder whose proofs don't name it.
+// Nothing found is "not known": never a guess.
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the chain whose A_WALLET rows stand for ARCADE's wallet proofs (unit tests have no ARCADE chain).
+    pub(crate) static TEST_PROOF_CHAIN: std::cell::Cell<Option<&'static ChainParams>> = const { std::cell::Cell::new(None) };
+}
+
+/// The ARCADE chain whose wallet proofs are read here, when it can be used.
+fn proof_chain() -> Option<&'static ChainParams> {
+    #[cfg(test)]
+    if let Some(p) = TEST_PROOF_CHAIN.with(|c| c.get()) {
+        return Some(p);
+    }
+    crate::arcsvc::defined().filter(|p| crate::arcsvc::usable(p))
+}
+
+/// The wallet proofs of the person holding `holder` on chain `on`: found through the person on ARCADE, the same key
+/// there (where the two chains share keys under both schemes), or whoever proved `holder` on `on`.
+pub(crate) fn proofs_for(node: &Node, on: &ChainParams, holder: &str) -> Proofs {
+    let Some(arc) = proof_chain() else { return Proofs::Unreadable(String::new()) };
+    let by_key = same_keys(on, arc).then(|| address_on(arc, holder)).flatten();
+    let candidates = by_key.into_iter().chain(crate::walletproofs::owner_of_proven(node, arc.chain_no, on.key, holder));
+    for owner in candidates {
+        match crate::walletproofs::proofs_of(node, arc, &owner) {
+            Some(set) if !set.is_empty() => return Proofs::Set { arc_chain: arc.chain_no, owner, set },
+            Some(_) => {}
+            None => return Proofs::Unreadable(String::new()),
+        }
+    }
+    Proofs::None
+}
+
+/// The identity rule (above), given what is known of the proofs of the person holding `holder` on `on`: their address
+/// on `target`, and whether a proof names it. None: not known there.
+pub(crate) fn identity_on(target: &ChainParams, on: &ChainParams, holder: &str, proofs: &Proofs) -> Option<(String, bool)> {
+    if target.chain_no == on.chain_no {
+        return Some((holder.to_string(), false));
+    }
+    match proofs {
+        Proofs::Set { arc_chain, owner, set } => {
+            if target.chain_no == *arc_chain {
+                return Some((owner.clone(), true));
+            }
+            if let Some((_, a, _)) = set.iter().filter(|(c, ..)| c == target.key).max_by_key(|(.., h)| *h) {
+                return Some((a.clone(), true));
+            }
+            same_keys(target, on).then(|| address_on(target, holder)).flatten().map(|a| (a, false))
+        }
+        Proofs::None | Proofs::Unreadable(_) => address_on(target, holder).map(|a| (a, false)),
+    }
+}
+
+/// The person holding `holder` on chain `on`: their address on `target` (see the identity rule above).
+pub fn person_on(node: &Node, on: &ChainParams, holder: &str, target: &ChainParams) -> Option<String> {
+    person_on_how(node, on, holder, target).map(|(a, _)| a)
+}
+
+/// [`person_on`], and whether a wallet proof names the address.
+pub fn person_on_how(node: &Node, on: &ChainParams, holder: &str, target: &ChainParams) -> Option<(String, bool)> {
+    if target.chain_no == on.chain_no {
+        return Some((holder.to_string(), false));
+    }
+    identity_on(target, on, holder, &proofs_for(node, on, holder))
+}
+
+/// Whose `address` on chain `from` is, as that person's address on the ledger home: whoever proved it; else the same
+/// key, unless that key's holder has proofs that don't name it (rule 3). None: no person is known for it.
+pub fn person_home(node: &Node, from: &ChainParams, address: &str) -> Option<String> {
+    let home = node.ledger_home();
+    if from.chain_no == home.chain_no {
+        return Some(address.to_string());
+    }
+    if let Some(arc) = proof_chain() {
+        if let Some(o) = crate::walletproofs::owner_of_proven(node, arc.chain_no, from.key, address) {
+            return person_on(node, arc, &o, home);
+        }
+    }
+    let h = address_on(home, address)?;
+    if same_keys(from, home) {
+        return Some(h);
+    }
+    match proofs_for(node, home, &h) {
+        Proofs::Set { set, .. } if !set.iter().any(|(c, a, _)| c == from.key && a == address) => None,
+        _ => Some(h),
+    }
+}
+
+/// [`person_home`], or the address as it is when no person is known for it (it then names nobody's home address).
+pub fn home_on(node: &Node, from: &ChainParams, address: &str) -> String {
+    person_home(node, from, address).unwrap_or_else(|| address.to_string())
+}
+
+/// The chains a p2pkh address could be on when it is in none of the forms of ARCADE, the home or Pepecoin testnet
+/// (by its version byte; Dogecoin and DigiByte share one), those sharing keys with the home first. Empty for those.
+fn foreign_chains(node: &Node, address: &str) -> Vec<&'static ChainParams> {
+    let Some((v, h)) = decode_base58check(address) else { return Vec::new() };
+    if h.len() != 20 || chains(node).iter().any(|p| p.p2pkh_version == v) {
+        return Vec::new();
+    }
+    let home = node.ledger_home();
+    let mut out: Vec<&'static ChainParams> = crate::chains::all().filter(|p| p.p2pkh_version == v).collect();
+    out.sort_by_key(|p| !same_keys(p, home));
+    out
+}
+
+/// An address in any chain's p2pkh form as its person's ledger-home address: ARCADE's, the home's and Pepecoin
+/// testnet's are the same key; another chain's (the chain read from its version byte) by who proved it, else
+/// [`person_home`]. None: not an address, or no person is known for it.
+pub fn home_of(node: &Node, address: &str) -> Option<String> {
+    let f = foreign_chains(node, address);
+    if f.is_empty() {
+        return address_on(node.ledger_home(), address);
+    }
+    if let Some(arc) = proof_chain() {
+        for p in &f {
+            if let Some(o) = crate::walletproofs::owner_of_proven(node, arc.chain_no, p.key, address) {
+                return person_on(node, arc, &o, node.ledger_home());
+            }
+        }
+    }
+    f.into_iter().find_map(|p| person_home(node, p, address))
+}
+
+/// The @tag held on chain `p` by the person of `address`: a ledger-home address is followed to their address on `p`
+/// ([`person_on`]); any other address only as it is, on `p` itself.
+pub fn tag_on(node: &Node, p: &'static ChainParams, address: &str) -> Option<String> {
+    let home = node.ledger_home();
+    if address_on(home, address).as_deref() == Some(address) {
+        return of_address_on(node, p, &person_on(node, home, address, p)?);
+    }
+    (address_on(p, address).as_deref() == Some(address)).then(|| of_address_on(node, p, address)).flatten()
 }
 
 /// What is known of a tag holder's wallet proofs.
@@ -382,12 +518,22 @@ pub(crate) fn pay_rule(coin: &'static ChainParams, on: &'static ChainParams, who
 }
 
 /// Every tag the key of `address` holds, each with its chain (a profile lists them all).
+/// The person of `address` ([`home_of`]) on each tag chain: their proven address there, or the same key where the
+/// identity rule allows it (never another chain's same-key address for a holder whose proofs don't name it).
 pub fn all_of_address(node: &Node, address: &str) -> Vec<(&'static ChainParams, String)> {
-    tag_chains(node).into_iter().filter_map(|p| of_address_on(node, p, address).map(|t| (p, t))).collect()
+    let Some(h) = home_of(node, address) else { return Vec::new() };
+    let home = node.ledger_home();
+    let proofs = proofs_for(node, home, &h);
+    tag_chains(node)
+        .into_iter()
+        .filter_map(|p| identity_on(p, home, &h, &proofs).and_then(|(a, _)| of_address_on(node, p, &a)).map(|t| (p, t)))
+        .collect()
 }
 
 /// The @tag held by the key of `address` (given in any chain's form): ARCADE first, then the ledger home.
+/// Another chain's address counts for the person it belongs to ([`home_of`]).
 pub fn of_address(node: &Node, address: &str) -> Option<String> {
+    let address = &home_of(node, address)?;
     let h = key_hash(address)?;
     // On ARCADE a tag is filed under the chain's own form when claimed there, or under the old home's (Pepecoin
     // testnet's) form when the ledger snapshot carried it over: both are asked.
@@ -516,8 +662,11 @@ pub(crate) mod tests {
         put_proof(node, p.chain_no, "aOwner", "doge", "DOld", 5);
         put_proof(node, p.chain_no, "aOwner", "doge", "DNew", 9);
         put_proof(node, p.chain_no, "aOwner", "ltc", "LOne", 7);
-        assert_eq!(crate::walletproofs::proven_on(node, p.chain_no, "aOwner", "doge").as_deref(), Some("DNew"));
-        assert_eq!(crate::walletproofs::proven_on(node, p.chain_no, "aOwner", "dgb"), None);
+        let set = crate::walletproofs::proofs_of(node, p, "aOwner").unwrap();
+        let doge = arcade_chain::params::by_key("doge").unwrap();
+        let proofs = Proofs::Set { arc_chain: p.chain_no, owner: "aOwner".into(), set };
+        assert_eq!(identity_on(doge, p, &alice, &proofs), Some(("DNew".to_string(), true)), "the newest proof");
+        assert_eq!(identity_on(arcade_chain::params::by_key("dgb").unwrap(), p, &alice, &proofs), None, "none for DigiByte: nothing guessed");
         assert_eq!(crate::walletproofs::owner_of_proven(node, p.chain_no, "ltc", "LOne").as_deref(), Some("aOwner"));
         assert_eq!(crate::walletproofs::owner_of_proven(node, p.chain_no, "ltc", "LTwo"), None);
     }
@@ -547,6 +696,119 @@ pub(crate) mod tests {
         // ARCADE itself: the proofs' owner.
         let on_arc = Proofs::Set { arc_chain: peptest.chain_no, owner: "aOwner".into(), set: vec![("ltc".into(), "L".into(), 1)] };
         assert_eq!(pay_rule(peptest, doge, "@bob", &holder, on_arc).unwrap(), "aOwner");
+    }
+
+    fn put_profile(node: &Node, c: u16, address: &str, pubkey: &str) {
+        let v = json!({"address": address, "name": pubkey, "pubkey": pubkey, "stated": true});
+        node.chain.store(c).write(|w| w.put(arcade_ledger::index::PROFILE, &KeyBuf::new().u16(c).bytes(address.as_bytes()).done(), v.to_string().as_bytes())).unwrap();
+    }
+
+    /// A test arcade whose home chain stands in for ARCADE's wallet proofs, with Litecoin, DigiByte, Pepecoin and
+    /// Dogecoin tag tables beside it. (node, home, ltc, dgb, pep, doge).
+    fn people() -> (crate::sitesvc::tests::T, [&'static ChainParams; 4]) {
+        use arcade_chain::params::*;
+        let t = crate::sitesvc::tests::setup();
+        TEST_PROOF_CHAIN.with(|c| c.set(Some(t.p)));
+        let others = [&LITECOIN_MAIN, &DIGIBYTE_MAIN, &PEPECOIN_MAIN, &DOGECOIN_MAIN];
+        for c in std::iter::once(t.p.chain_no).chain(others.iter().map(|p| p.chain_no)) {
+            let _ = t.node.chain.add_indexer(c, std::sync::Arc::new(arcade_ledger::engine::LedgerIndexer));
+            let _ = t.node.chain.add_indexer(c, std::sync::Arc::new(arcade_ledger::index::ProfileIndexer));
+        }
+        (t, others)
+    }
+
+    /// A holder on the standard path scheme with wallet proofs: their Litecoin, DigiByte and Pepecoin addresses (other
+    /// keys than their home key) are found through the proofs, for payments, profiles (messaging keys) and tags, both
+    /// ways; their home key's same-key addresses on those chains are never theirs.
+    #[test]
+    fn a_standard_holder_is_found_through_wallet_proofs() {
+        let (t, [ltc, dgb, pep, _]) = people();
+        let (node, p) = (&t.node, t.p);
+        let me = base58check(p.p2pkh_version, &[9; 20]);
+        let (l, d, pp) = (base58check(ltc.p2pkh_version, &[21; 20]), base58check(dgb.p2pkh_version, &[22; 20]), base58check(pep.p2pkh_version, &[23; 20]));
+        for (coin, a) in [("ltc", &l), ("dgb", &d), ("pep", &pp)] {
+            put_proof(node, p.chain_no, &me, coin, a, 5);
+        }
+        // Their address on each chain, and back.
+        assert_eq!(person_on(node, p, &me, ltc).as_deref(), Some(l.as_str()));
+        assert_eq!(person_on_how(node, p, &me, dgb), Some((d.clone(), true)));
+        assert_eq!(person_on(node, p, &me, pep).as_deref(), Some(pp.as_str()));
+        for a in [&l, &d, &pp] {
+            assert_eq!(home_of(node, a).as_deref(), Some(me.as_str()), "{a}");
+            assert_eq!(node.home_address(a), me);
+        }
+        assert_eq!(person_home(node, dgb, &d).as_deref(), Some(me.as_str()));
+        // Rule 3: their home key's hash on those chains is not theirs (no person known for it, left as it is).
+        for c in [ltc, dgb, pep] {
+            let same = address_on(c, &me).unwrap();
+            assert_eq!(person_home(node, c, &same), None, "{}", c.key);
+            assert_eq!(home_of(node, &same), None, "{}", c.key);
+            assert_eq!(node.home_address(&same), same);
+        }
+        // Tags: the one their proven DigiByte address holds counts for them; one on the same-key address doesn't.
+        put_tag(node, p.chain_no, "me", &me);
+        put_tag(node, dgb.chain_no, "medgb", &d);
+        put_tag(node, dgb.chain_no, "fake", &address_on(dgb, &me).unwrap());
+        assert_eq!(of_address(node, &d).as_deref(), Some("me"));
+        assert_eq!(of_address(node, &address_on(dgb, &me).unwrap()), None);
+        let all: Vec<(&str, String)> = all_of_address(node, &me).into_iter().map(|(c, t)| (c.key, t)).collect();
+        assert!(all.contains(&(p.key, "me".to_string())) && all.contains(&("dgb", "medgb".to_string())), "{all:?}");
+        assert!(!all.iter().any(|(_, t)| t == "fake"), "{all:?}");
+        assert_eq!(tag_on(node, dgb, &me).as_deref(), Some("medgb"));
+        // @me and @medgb are one person.
+        assert!(matches!(one_of_people(node, vec![(p, me.clone()), (dgb, d.clone())]), Found::One(..)));
+        // Profiles (messaging keys) at their own address on each chain, never the same-key one.
+        for (c, a, key) in [(ltc, &l, "aa"), (dgb, &d, "bb"), (pep, &pp, "cc")] {
+            put_profile(node, c.chain_no, a, key);
+            put_profile(node, c.chain_no, &address_on(c, &me).unwrap(), "decoy");
+            let (_, here, v) = crate::msgsvc::profile_across(node, &[c], &me, |_, _, _| true).unwrap();
+            assert_eq!((here.as_str(), v["pubkey"].as_str()), (a.as_str(), Some(key)), "{}", c.key);
+        }
+        // Payments follow the same proofs.
+        assert_eq!(pay_address(node, ltc, p, "me", &me).unwrap(), l);
+    }
+
+    /// A holder on the shared scheme with no wallet proofs: the same key on every chain, as before.
+    #[test]
+    fn a_shared_holder_without_proofs_is_the_same_key() {
+        let (t, [ltc, dgb, pep, _]) = people();
+        let (node, p) = (&t.node, t.p);
+        let me = base58check(p.p2pkh_version, &[7; 20]);
+        put_tag(node, p.chain_no, "old", &me);
+        for c in [ltc, dgb, pep] {
+            let same = address_on(c, &me).unwrap();
+            assert_eq!(person_on_how(node, p, &me, c), Some((same.clone(), false)), "{}", c.key);
+            assert_eq!(home_of(node, &same).as_deref(), Some(me.as_str()), "{}", c.key);
+            put_profile(node, c.chain_no, &same, c.key);
+            let (_, here, v) = crate::msgsvc::profile_across(node, &[c], &me, |_, _, _| true).unwrap();
+            assert_eq!((here.as_str(), v["pubkey"].as_str()), (same.as_str(), Some(c.key)));
+        }
+        put_tag(node, dgb.chain_no, "olddgb", &address_on(dgb, &me).unwrap());
+        assert_eq!(of_address(node, &address_on(dgb, &me).unwrap()).as_deref(), Some("old"));
+        let all: Vec<String> = all_of_address(node, &me).into_iter().map(|(_, t)| t).collect();
+        assert!(all.contains(&"old".to_string()) && all.contains(&"olddgb".to_string()), "{all:?}");
+        // With no ARCADE here at all (proofs can't be read), the same.
+        TEST_PROOF_CHAIN.with(|c| c.set(None));
+        assert_eq!(person_on(node, p, &me, dgb), address_on(dgb, &me));
+        assert_eq!(node.home_address(&address_on(pep, &me).unwrap()), me);
+    }
+
+    /// A standard holder whose proofs name no address on a coin: nothing there is guessed (no address, profile, tag or
+    /// payment), even where something sits at their home key's hash.
+    #[test]
+    fn a_standard_holder_without_a_proof_on_a_coin_is_not_guessed() {
+        let (t, [ltc, _, _, doge]) = people();
+        let (node, p) = (&t.node, t.p);
+        let me = base58check(p.p2pkh_version, &[9; 20]);
+        put_proof(node, p.chain_no, &me, "ltc", &base58check(ltc.p2pkh_version, &[21; 20]), 5);
+        let same = address_on(doge, &me).unwrap();
+        put_profile(node, doge.chain_no, &same, "decoy");
+        put_tag(node, doge.chain_no, "decoy", &same);
+        assert_eq!(person_on(node, p, &me, doge), None);
+        assert!(crate::msgsvc::profile_across(node, &[doge], &me, |_, _, _| true).is_none());
+        assert_eq!(tag_on(node, doge, &me), None);
+        assert!(!all_of_address(node, &me).iter().any(|(_, t)| t == "decoy"));
+        assert!(pay_address(node, doge, p, "me", &me).unwrap_err().contains("paste their address"));
     }
 
     #[test]
