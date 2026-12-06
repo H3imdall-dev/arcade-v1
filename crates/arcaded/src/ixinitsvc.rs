@@ -95,6 +95,24 @@ pub fn stop(c: u16) {
     }
 }
 
+/// Stop every build, then wait up to `limit` for each to end after its current write: that write saves where the
+/// build is (its resume files, gigabytes on Dogecoin). A process that left in the middle of it left a half-written
+/// file, and the next start read every stored key again: an hour on a contributor's arcade. Whether all ended.
+pub fn stop_all_and_wait(limit: Duration) -> bool {
+    let running: Vec<u16> = svc().stops.keys().copied().collect();
+    for c in running {
+        stop(c);
+    }
+    let t = Instant::now();
+    while !svc().stops.is_empty() {
+        if t.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    true
+}
+
 fn mode_of(node: &Node, p: &ChainParams) -> Option<String> {
     if p.key == node.params.key {
         return Some(node.home_mode.clone());
@@ -383,6 +401,9 @@ fn build(node: &Arc<Node>, p: &'static ChainParams) {
         Ok(_) => {}
         Err(e) => {
             svc().failed.insert(c, e.to_string());
+            // In the service log too: an app event alone is easy to miss (a 1.32 GB journal record stopped a
+            // Dogecoin build twice and showed nowhere else).
+            eprintln!("index init: {}: the bulk build of the ord index stopped: {e}", p.name);
             let _ = node.app.event("chains", &format!("{}: the bulk build of the ord index stopped: {e}; the index is walked from where it got to", p.name));
         }
     }
