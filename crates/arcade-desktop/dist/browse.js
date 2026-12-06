@@ -147,7 +147,7 @@
       row("Holder", r.holder ? h("span", { class: "link mono", title: r.holder, onclick: explorerAt("address", r.holder, ck) }, shortId(r.holder)) : ""),
       row("Name claim", r.claim ? ilink(typeof r.claim === "string" ? r.claim : r.claim.id, ck) : ""),
       row("Site record", r.page ? ilink(r.page, ck, r.number != null ? `#${fmtN(r.number)}` : null) : ""),
-      row("This page", r.inscription ? ilink(r.inscription, ck) : r.kind ? h("span", {}, r.kind === "text" ? "text in the record" : "HTML in the record") : ""),
+      row("This page", r.inscription ? ilink(r.inscription, ck) : r.kind ? h("span", {}, r.kind === "app" ? "an App Store app" : r.kind === "text" ? "text in the record" : "HTML in the record") : ""),
       r.inscription ? row("Bytes", trust(r.inscription)) : "",
       pages.length ? h("div", { class: "b-pages" }, h("div", { class: "faint" }, "Other pages"), ...pages.map((p) => h("span", { class: "link mono", onclick: () => go(`${ck ? ck + ":" : ""}${r.name}${p === "/" ? "" : p}`) }, p))) : "",
       r.name ? h("button", { class: "small", onclick: explorerAt("name", r.name, ck) }, "Name in the Explorer") : "");
@@ -158,10 +158,40 @@
         r.claim ? h("p", { class: "faint" }, "Its holder can make it a site: a \"mesh\" record naming a page for /, inscribed from the address that holds the name.") : ""));
       return;
     }
+    if (r.kind === "app" && r.app) {
+      await appDoor(r, view, stale);
+      remember(cur, r.name);
+      return;
+    }
     const path = r.inscription ? `/content/${r.inscription}` : r.url;
     view.replaceChildren(frame(path, r.title || r.name));
     remember(cur, r.title || r.name);
     paintBar(path);
+  }
+
+  // ---------- a name that opens an App Store app ----------
+  // In its own app window, as the Apps tab opens it (its saves, rooms and wallet go through the arcade), never in this
+  // tab's sandboxed frame; the newest version of the app the record names.
+  async function appDoor(r, view, stale) {
+    const a = await api("apps.card", { chain: r.app.chain, txid: r.app.txid });
+    if (stale()) return;
+    const c = a.card || {}, newest = (a.versions && a.versions[0]) || { txid: a.txid, version: c.version };
+    const openIt = async (b) => {
+      b.disabled = true;
+      try {
+        const l = await api("apps.launch", { chain: a.chain, txid: newest.txid });
+        await invoke("open_app", { id: l.id, title: l.title, frame: l.frame });
+      } catch (e) { alert(e.message || String(e)); } finally { b.disabled = false; }
+    };
+    const by = [a.creator_tag ? "@" + a.creator_tag : shortId(a.creator || ""), a.chain_name || a.chain, newest.version ? "v" + newest.version : "",
+      a.withdrawn ? "withdrawn by its publisher" : ""].filter(Boolean).join(" · ");
+    view.replaceChildren(h("div", { class: "b-app" },
+      c.cover && httpBase ? h("img", { class: "b-app-cover", src: `${httpBase}/app/${a.chain}/${c.cover}`, alt: "" }) : "",
+      h("h2", {}, c.name || r.name),
+      h("p", { class: "faint" }, by),
+      c.description ? h("p", {}, c.description) : "",
+      h("p", { class: "faint" }, `${r.name} opens this App Store app in its own window: its saves, rooms and wallet work there as from the Apps tab.`),
+      h("button", { class: "primary", onclick: (e) => openIt(e.currentTarget) }, `Open ${c.name || "the app"}`)));
   }
 
   // ---------- an inscription on its own ----------

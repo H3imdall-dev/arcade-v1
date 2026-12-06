@@ -851,6 +851,10 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 .b-kv > span:first-child { flex: 0 0 auto; white-space: nowrap; }
 .b-kv > span:last-child { min-width: 0; text-align: right; overflow-wrap: anywhere; }
 .b-kv:last-of-type { border-bottom: 0; }
+.b-app { padding: 24px; max-width: 680px; }
+.b-app h2 { margin: 12px 0 4px; }
+.b-app-cover { width: 100%; max-height: 280px; object-fit: cover; border-radius: 10px; border: 1px solid var(--line); }
+.b-app button.primary { margin-top: 8px; }
 .b-pages, .b-places { margin-top: 10px; display: flex; flex-direction: column; gap: 3px; }
 .b-places + .b-places { margin-top: 16px; }
 .b-home, .b-choices { padding: 16px; }
