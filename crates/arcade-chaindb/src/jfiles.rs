@@ -147,7 +147,7 @@ fn scan(path: &Path, f: &mut File, first: u32, from: u64, len: u64) -> Result<(V
         let b = rec_at(path, f, at)?;
         let le = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
         let r = Rec { height: le(0), off: at, raw: le(4), comp: le(8) };
-        if r.comp == 0 || r.raw < 4 || r.height < first || r.height - first >= RANGE {
+        if r.comp == 0 || r.height < first || r.height - first >= RANGE {
             if b.iter().all(|x| *x == 0) {
                 break;
             }

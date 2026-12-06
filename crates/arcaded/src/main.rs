@@ -378,6 +378,7 @@ fn stop_cleanly_on_signal(node: Arc<Node>) {
                 // An ord index build in bulk ends after its current write, which saves where it is; before
                 // anything else, so that write isn't refused under it.
                 let deadline = stop_deadline();
+                let asked = std::time::Instant::now();
                 if !ixinitsvc::stop_all_and_wait(deadline / 2) {
                     eprintln!("arcaded: stopping: an index build was still writing after {}s; its next start reads the stored keys again", (deadline / 2).as_secs());
                 }
@@ -397,7 +398,9 @@ fn stop_cleanly_on_signal(node: Arc<Node>) {
                 let _ = std::thread::Builder::new().name("stop-flush".into()).spawn(move || {
                     let _ = done_tx.send(n.chain.flush_all_for_stop_within(batch_wait));
                 });
-                match done_rx.recv_timeout(deadline) {
+                // What the index build's wait left of the deadline (at least a minute): the two waits together stay
+                // under the service's stop timeout, so the service manager doesn't end the flush halfway.
+                match done_rx.recv_timeout(deadline.saturating_sub(asked.elapsed()).max(std::time::Duration::from_secs(60))) {
                     Ok(results) => {
                         for (c, r) in results {
                             match r {

@@ -451,7 +451,6 @@ impl Cache {
         snap
     }
 
-    /// The flags of `snap`, made with `make` when the kept ones are of another copy or older than a verdict.
     /// An old copy to answer with now: kept, of this epoch (nothing written here since), but older than FRESH, or
     /// than FRESH_IF_UNCHANGED, or made before a tip moved. Also says whether this caller starts the new one (none is
     /// being made yet), with the epoch it is made for. None when the kept copy is fresh, of an older epoch, or missing:
@@ -489,6 +488,7 @@ impl Cache {
         self.cv.notify_all();
     }
 
+    /// The flags of `snap`, made with `make` when the kept ones are of another copy or older than a verdict.
     fn flags(&self, snap: &Snap, make: impl FnOnce() -> BTreeMap<String, String>) -> Arc<BTreeMap<String, String>> {
         let mut f = self.flags.lock().unwrap_or_else(|e| e.into_inner());
         let fe = self.flags_epoch.load(std::sync::atomic::Ordering::SeqCst);
