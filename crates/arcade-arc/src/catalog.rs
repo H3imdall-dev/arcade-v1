@@ -20,6 +20,13 @@
 //!   numbers above), **every family** confirms with more than a tenth, the index families too, with the same challenge
 //!   window when it is less than half. On today's testnet (two genesis writers of 1 GiB each) one writer alone lists
 //!   an index segment; that is intended.
+//! - From rules version 9 (testnet; its height is set by the release that ships it), an entry that a tenth doesn't
+//!   list is also confirmed **per chain**: when more than half of the draw weight held in replicas of its own chain
+//!   stands behind it (none held yet counts as met: a chain's first segments), together with at least
+//!   [`CHAIN_FLOOR_DIV`]th of all draw weight and [`MIN_BACKERS`] keys. A chain kept by a few arcades is listed by
+//!   them, not only when one of the heaviest arcades keeps it too; the floor keeps a key with next to no weight from
+//!   listing a chain alone. Such a segment has the challenge window too. Waiting entries are looked at again in every
+//!   block from then on (in id order), since the weights they are counted with change without a new attestation.
 //! - A removed entry is never taken again.
 //!
 //! What this can't check is whether the root is the right one: that is what the attesters
@@ -34,6 +41,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// Blocks a segment confirmed by a tenth of the weight waits before replicas of it register (§15 step 11).
 pub const CHALLENGE_WINDOW: u64 = 100;
 
+/// Rules version 9's per-chain listing: the entry's backers together hold more than this share (1/50, 2 %) of all draw
+/// weight.
+pub const CHAIN_FLOOR_DIV: u128 = 50;
+/// Rules version 9's per-chain listing: at least this many keys (each with draw weight) stand behind the entry.
+pub const MIN_BACKERS: usize = 3;
+
 /// Whether a family's segments confirm with a tenth of the draw weight at `height`: from rules version 3 those a fraud
 /// proof can take out (blocks; coins), from version 4 (#14, testnet only; mainnet keeps half for the index families)
 /// every family, the index families too. Below a half such a segment has its challenge window ([`Listed::settled`]).
@@ -46,6 +59,24 @@ pub trait Weights {
     fn weight(&self, key: &Key) -> u64;
     /// All draw weight.
     fn total(&self) -> u128;
+    /// The draw weight `key` holds in replicas of `chain`'s listed segments (rules version 9). Genesis weight is no
+    /// chain's. None by default (a weight list with no replicas).
+    fn chain_weight(&self, _key: &Key, _chain: &str) -> u64 {
+        0
+    }
+    /// All draw weight held in replicas of `chain`'s listed segments.
+    fn chain_total(&self, _chain: &str) -> u128 {
+        0
+    }
+}
+
+/// Whether rules version 9's per-chain listing confirms an entry of `chain` with `behind` standing behind it.
+pub fn chain_lists(behind: &[Key], chain: &str, weights: &impl Weights) -> bool {
+    let backers: Vec<&Key> = behind.iter().filter(|k| weights.weight(k) > 0).collect();
+    let global: u128 = backers.iter().map(|k| weights.weight(k) as u128).sum();
+    let on_chain: u128 = backers.iter().map(|k| weights.chain_weight(k, chain) as u128).sum();
+    let held = weights.chain_total(chain);
+    backers.len() >= MIN_BACKERS && global * CHAIN_FLOOR_DIV > weights.total() && (held == 0 || on_chain * 2 > held)
 }
 
 /// A confirmed segment.
@@ -184,7 +215,25 @@ impl Catalog {
                 return Err(e);
             }
         }
+        if params::rules_v9(&self.net, height) {
+            self.settle_waiting(height, weights, &mut undo);
+        }
         Ok(undo)
+    }
+
+    /// Rules version 9: every waiting entry looked at again, in id order (the weights change from block to block).
+    fn settle_waiting(&mut self, height: u64, weights: &impl Weights, undo: &mut Undo) {
+        let ids: Vec<Hash> = self.waiting.keys().copied().collect();
+        for id in ids {
+            if self.waiting.contains_key(&id) {
+                self.settle(&id, height, weights, undo);
+            }
+        }
+    }
+
+    /// The chain of a confirmed segment.
+    pub fn chain_of(&self, segment: &Hash) -> Option<&str> {
+        self.listed.get(segment).map(|((chain, _), _)| chain.as_str())
     }
 
     /// May an entry be offered for `first..=last` of this line?
@@ -270,7 +319,9 @@ impl Catalog {
         let c = &self.waiting[id];
         let behind: u128 = c.behind.iter().map(|key| weights.weight(key) as u128).sum();
         let half = behind * 2 > weights.total();
-        let light = !half && light_family(&self.net, c.entry.family, height) && behind * 10 > weights.total();
+        let light = !half
+            && light_family(&self.net, c.entry.family, height)
+            && (behind * 10 > weights.total() || params::rules_v9(&self.net, height) && chain_lists(&c.behind, &c.entry.chain, weights));
         if !half && !light {
             return;
         }
@@ -774,5 +825,106 @@ pub(crate) mod tests {
         let mut m = Catalog::new(main, FULL);
         let e = entry_on(&main, &secret(1), "shic", 0, 0, just_full(1), 1);
         assert_eq!(m.apply(&[Item::CatalogEntry(e)], 100, &held()).map(|_| ()), Err(no("catalog entry: not a listed chain")));
+    }
+
+    /// Draw weights with some of it held in one chain's replicas (rules version 9's per-chain listing).
+    struct OnChain {
+        all: Vec<(Key, u64)>,
+        chain: &'static str,
+        on: Vec<(Key, u64)>,
+    }
+
+    impl Weights for OnChain {
+        fn weight(&self, key: &Key) -> u64 {
+            self.all.iter().find(|(k, _)| k == key).map_or(0, |(_, w)| *w)
+        }
+        fn total(&self) -> u128 {
+            self.all.iter().map(|(_, w)| *w as u128).sum()
+        }
+        fn chain_weight(&self, key: &Key, chain: &str) -> u64 {
+            if chain != self.chain {
+                return 0;
+            }
+            self.on.iter().find(|(k, _)| k == key).map_or(0, |(_, w)| *w)
+        }
+        fn chain_total(&self, chain: &str) -> u128 {
+            if chain != self.chain {
+                return 0;
+            }
+            self.on.iter().map(|(_, w)| *w as u128).sum()
+        }
+    }
+
+    // Version 9 from height 10 (versions 3 to 8 before it don't matter here: a tenth lists blocks segments from 3).
+    const NET9: Net = Net { rules: &[(3, 0), (9, 10)], ..TESTNET };
+
+    /// 1000 in all: arcades 1, 2 and 3 hold 20, 10 and 5 (3.5 %, Junkcoin's backers on 2026-12-06), arcade 4 the rest.
+    fn few(on: Vec<(Key, u64)>) -> OnChain {
+        OnChain { all: vec![(key(1), 20), (key(2), 10), (key(3), 5), (key(4), 965)], chain: "doge", on }
+    }
+
+    fn offered_by_three(c: &mut Catalog, height: u64, w: &OnChain) -> Hash {
+        let e = entry_on(&NET9, &secret(1), "doge", 0, 0, just_full(1), 1);
+        let id = e.segment(&NET9);
+        let items = [Item::CatalogEntry(e), Item::Attest(attest_on(&NET9, &secret(2), id)), Item::Attest(attest_on(&NET9, &secret(3), id))];
+        c.apply(&items, height, w).unwrap();
+        id
+    }
+
+    #[test]
+    fn from_rules_version_9_a_chain_kept_by_few_is_listed_by_them() {
+        let w = few(vec![]);
+        // Before version 9: 35 of 1000 is under a tenth, so it waits.
+        let mut c = Catalog::new(NET9, FULL);
+        let id = offered_by_three(&mut c, 9, &w);
+        assert!(c.get(&id).is_none() && c.waiting(&id).is_some());
+        // The first block of version 9 lists it with no new item (waiting entries are looked at in every block), in its
+        // challenge window; taking that block back puts it back as it waited.
+        let before = c.clone();
+        let u = c.apply(&[], 10, &w).unwrap();
+        let l = c.get(&id).unwrap();
+        assert!(l.light && l.height == 10 && !l.settled(10 + CHALLENGE_WINDOW - 1) && l.settled(10 + CHALLENGE_WINDOW));
+        assert!(c.waiting(&id).is_none());
+        c.undo(u);
+        assert_eq!(c, before);
+        // Offered and attested at a version 9 height, it is listed in that block.
+        let mut c = Catalog::new(NET9, FULL);
+        let id = offered_by_three(&mut c, 10, &w);
+        assert!(c.get(&id).is_some_and(|l| l.light));
+    }
+
+    #[test]
+    fn rules_version_9_needs_three_keys_a_fiftieth_and_half_of_the_chain() {
+        // Two keys aren't enough, however much they hold of the chain.
+        let mut c = Catalog::new(NET9, FULL);
+        let e = entry_on(&NET9, &secret(1), "doge", 0, 0, just_full(1), 1);
+        let id = e.segment(&NET9);
+        c.apply(&[Item::CatalogEntry(e), Item::Attest(attest_on(&NET9, &secret(2), id))], 10, &few(vec![])).unwrap();
+        assert!(c.get(&id).is_none());
+        // Three keys under a fiftieth of all weight (19 of 1000) wait.
+        let thin = OnChain { all: vec![(key(1), 10), (key(2), 5), (key(3), 4), (key(4), 981)], chain: "doge", on: vec![] };
+        let mut c = Catalog::new(NET9, FULL);
+        let id = offered_by_three(&mut c, 10, &thin);
+        assert!(c.get(&id).is_none());
+        // Once the chain has replicas, the backers must hold more than half of them: 30 of 70 waits, and it is listed
+        // in the block where they come to 40 of 70.
+        let half = few(vec![(key(1), 20), (key(2), 10), (key(4), 40)]);
+        let mut c = Catalog::new(NET9, FULL);
+        let id = offered_by_three(&mut c, 10, &half);
+        assert!(c.get(&id).is_none());
+        c.apply(&[], 11, &few(vec![(key(1), 30), (key(2), 10), (key(4), 30)])).unwrap();
+        assert!(c.get(&id).is_some_and(|l| l.light && l.height == 11));
+        // Weight held on another chain doesn't count for this one.
+        let other = OnChain { chain: "pep", ..few(vec![(key(4), 1000)]) };
+        let mut c = Catalog::new(NET9, FULL);
+        let id = offered_by_three(&mut c, 10, &other);
+        assert!(c.get(&id).is_some());
+        // A key without draw weight is no backer (an attestation from one is refused anyway; its weight may go later).
+        let gone = OnChain { all: vec![(key(1), 20), (key(2), 10), (key(3), 5), (key(4), 965)], chain: "doge", on: vec![] };
+        let mut c = Catalog::new(NET9, FULL);
+        let id = offered_by_three(&mut c, 9, &gone);
+        let left = OnChain { all: vec![(key(1), 20), (key(2), 10), (key(4), 970)], ..gone };
+        c.apply(&[], 10, &left).unwrap();
+        assert!(c.get(&id).is_none());
     }
 }

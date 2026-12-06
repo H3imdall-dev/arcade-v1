@@ -1155,6 +1155,16 @@ after its block-1,100 retarget.
   weight (the first offer of an arcade over 10% lists it) and replicas of them register only after
   `CHALLENGE_WINDOW` = 100 blocks; fraud proofs and reveal demands reach them meanwhile (the watcher asks the poster
   too, since no replica is registered yet). Index families still need more than half.
+- **Per-chain listing**, rules version 9 (2026-12-06; testnet, height set by the release that ships it; mainnet's
+  schedule has none): a tenth of all draw weight is a lot to ask of a chain the heaviest arcades don't keep (Junkcoin
+  waited with three arcades and 3.5 % behind its first segments). From version 9 an entry that a tenth doesn't list is
+  also confirmed when (`catalog::chain_lists`): at least **3 keys** with draw weight stand behind it; together they
+  hold more than **a fiftieth** (`CHAIN_FLOOR_DIV`) of all draw weight; and they hold more than **half of the draw
+  weight in that chain's replicas** (owners' replicas of the chain's listed segments; genesis weight is no chain's).
+  A chain with no replicas yet (its first segments) meets the last part. It is a light confirmation: the challenge
+  window, fraud proofs and reveal demands apply as above. Since the weights change without a new attestation, every
+  block from version 9 looks at the waiting entries again, in id order. The floor is what makes a lone key with next to
+  no weight unable to list a chain by itself; the per-chain half keeps a chain's own holders deciding once it has some.
 
 ### 15.6 Large blobs, up to 100 MB (Martin 2026-11-18: "can we make it so that a single arcade blob can be as large as 100 MB?")
 

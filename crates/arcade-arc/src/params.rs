@@ -130,8 +130,8 @@ pub const BLOB_TEMPORARY: u64 = 90 * 24 * 3600;
 /// up to [`MAX_POT_RUNS`] runs one after another. Version 3 (blobs, §15 step 1): blob records and a block's blob section.
 /// Version 4 (Martin 2026-11-16, ARCADE issues #6, #10, #11, #14, #20): see [`rules_v4`]. Version 5 (fog storage): see
 /// [`rules_v5`]. Version 6 (Martin 2026-11-19): see [`rules_v6`]. Version 7 (OP_SIZE): see [`rules_v7`]. Version 8 (work stamps): see
-/// [`rules_v8`].
-pub const RULES_KNOWN: u32 = 8;
+/// [`rules_v8`]. Version 9 (per-chain listing): see [`rules_v9`].
+pub const RULES_KNOWN: u32 = 9;
 
 /// The testnet height rules version 6 starts at (CONSENSUS: set in the release that ships it, ahead of the tip; this is
 /// a placeholder until then). [`TESTNET`]'s schedule reads it.
@@ -182,6 +182,15 @@ pub fn rules_v7(net: &Net, height: u64) -> bool {
 /// release names its height. A local test chain sets it in its settings.
 pub fn rules_v8(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= 8
+}
+
+/// Whether rules version 9 applies to the block at `height` (2026-12-06, per-chain listing): a catalog entry is also
+/// confirmed when more than half of the draw weight held in its own chain's replicas stands behind it, with at least a
+/// fiftieth of all draw weight and three keys (crate::catalog::chain_lists), so a chain kept by a few arcades is listed
+/// without one of the heaviest. Waiting entries are looked at again every block. Not scheduled on the testnet until a
+/// release names its height; mainnet's schedule has no version 9.
+pub fn rules_v9(net: &Net, height: u64) -> bool {
+    net.rules_at(height) >= 9
 }
 
 /// The mainnet height rules version 8 starts at (CONSENSUS): ten years of 150-second blocks after genesis (10 ×

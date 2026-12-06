@@ -459,6 +459,15 @@ impl catalog::Weights for Weights<'_> {
     fn total(&self) -> u128 {
         self.1
     }
+    fn chain_weight(&self, key: &Key, chain: &str) -> u64 {
+        if self.0.weight(key) == 0 {
+            return 0;
+        }
+        self.0.owner_chain_weight(key, chain)
+    }
+    fn chain_total(&self, chain: &str) -> u128 {
+        self.0.owners.keys().filter(|k| !self.0.punished.contains(*k)).map(|k| self.0.owner_chain_weight(k, chain) as u128).sum()
+    }
 }
 
 /// The leaves a registration proof opens: the seed of the block `CHALLENGE_DELAY` after the
@@ -627,6 +636,20 @@ impl Registry {
         let next = self.blocks.len() as u64 + 1;
         self.owners.get(k).map_or(0, |o| {
             o.replicas.iter().filter_map(|id| self.replicas.get(id)).filter(|r| r.missed == 0 && self.counts_from(r).is_some_and(|f| f <= next)).map(|r| self.share(&r.segment)).sum()
+        })
+    }
+
+    /// An owner's draw weight ([`Self::owner_draw_weight`]) in replicas of one chain's listed segments (rules
+    /// version 9's per-chain listing).
+    fn owner_chain_weight(&self, k: &Key, chain: &str) -> u64 {
+        let next = self.blocks.len() as u64 + 1;
+        self.owners.get(k).map_or(0, |o| {
+            o.replicas
+                .iter()
+                .filter_map(|id| self.replicas.get(id))
+                .filter(|r| r.missed == 0 && self.counts_from(r).is_some_and(|f| f <= next) && self.catalog.chain_of(&r.segment) == Some(chain))
+                .map(|r| self.share(&r.segment))
+                .sum()
         })
     }
 

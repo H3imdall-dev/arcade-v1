@@ -158,7 +158,7 @@ pub fn unregistered(net: &Net, reg: &Registry, me: &Key, tip: u64, sealed: &[cra
         } else if let Some(c) = cat.waiting(&r.segment) {
             v["state"] = json!("offered");
             v["behind"] = json!(c.behind.len());
-            v["needs"] = json!(if catalog::light_family(net, r.family, tip + 1) { "more than a tenth of the draw weight" } else { "more than half of the draw weight" });
+            v["needs"] = json!(format!("more than {} behind it", need(net, r.family, tip + 1)));
         } else if cat.spans(&r.chain, r.family).any(|(f, l, x)| f == r.first && l == r.last && x.is_some()) {
             v["state"] = json!("other root");
             v["why"] = json!("these heights are listed with another root: this copy can't register");
@@ -171,15 +171,26 @@ pub fn unregistered(net: &Net, reg: &Registry, me: &Key, tip: u64, sealed: &[cra
     json!({"next_batch": batch, "last_batch": Some(reg.last_batch(me)).filter(|&h| h > 0), "replicas": rows})
 }
 
+/// What a catalog entry of `family` needs behind it to be listed in the block at `height`, after "more than".
+fn need(net: &Net, family: u8, height: u64) -> &'static str {
+    if !catalog::light_family(net, family, height) {
+        "half of the draw weight"
+    } else if params::rules_v9(net, height) {
+        "a tenth of the draw weight, or more than half of what this chain's replicas hold (with a fiftieth of all and three arcades)"
+    } else {
+        "a tenth of the draw weight"
+    }
+}
+
 /// How a family of a chain stands in the catalog: segments listed, entries waiting, and a note when none is listed.
 pub fn listing(net: &Net, reg: &Registry, chain: &str, family: u8, tip: u64) -> Value {
     let cat = reg.catalog();
     let listed = cat.spans(chain, family).filter(|s| s.2.is_some()).count();
     let waiting = cat.all_waiting().filter(|(_, c)| c.entry.chain == chain && c.entry.family == family).count();
-    let need = if catalog::light_family(net, family, tip + 1) { "a tenth" } else { "half" };
+    let need = need(net, family, tip + 1);
     let note = match (listed, waiting) {
-        (0, 0) => format!("not listed: no arcade with draw weight has offered it yet (an entry needs more than {need} of the draw weight)"),
-        (0, _) => format!("offered, not listed yet: an entry needs more than {need} of the draw weight behind it"),
+        (0, 0) => format!("not listed: no arcade with draw weight has offered it yet (an entry needs more than {need})"),
+        (0, _) => format!("offered, not listed yet: an entry needs more than {need} behind it"),
         _ => String::new(),
     };
     json!({"listed": listed, "waiting": waiting, "note": note})
