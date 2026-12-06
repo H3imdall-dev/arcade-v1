@@ -74,6 +74,9 @@ fn blocks(node: &Node, p: &'static ChainParams, heights: &[u32]) -> Result<Vec<(
             out.push((*h, b));
         }
     }
+    // In height order, whichever came from this arcade's copy and whichever was fetched: the vault scan applies a
+    // spend only after its mint.
+    out.sort_by_key(|x| x.0);
     Ok(out)
 }
 
@@ -379,8 +382,34 @@ fn broadcast(node: &Node, p: &'static ChainParams, borrowed: bool, tx: &Tx) -> R
 
 /// dd.mint: mint `cents` DigiDollars at `tier`, locking the least collateral at the newest price plus a margin.
 /// Without send: the quote and the built transaction's fee, nothing sent.
-pub fn mint(node: &Node, chain: Option<&str>, cents: i64, tier: usize, send: bool) -> R {
+/// Whether mints and redeems are built on `p`. Mainnet is off: the transactions were accepted by a DigiByte Core on
+/// regtest for a tier-0 mint and an exact-burn redeem only, and a mainnet vault locks DGB for 30 days to 10 years.
+/// On until a round trip on the test chain covers the other shapes (dollars back from a redeem, the longer tiers).
+fn switched_on(p: &ChainParams) -> Result<(), String> {
+    if p.key == "dgb" {
+        return Err("minting and redeeming DigiDollars here is on DigiByte's test chain only for now: on mainnet a vault locks DGB for 30 days or more, and this wallet's mint and redeem haven't been proven there yet. Nothing was built".into());
+    }
+    Ok(())
+}
+
+/// How old the newest oracle price may be for a mint or redeem built here: older means this arcade's DigiByte is
+/// behind (still catching up, or stalled), and the price and health it reads are not the chain's now.
+const PRICE_MAX_AGE_SECS: i64 = 2 * 3600;
+
+fn price_fresh(s: &serde_json::Value) -> Result<(), String> {
+    let at = s["price"]["signed_at"].as_i64().ok_or("no oracle price")?;
+    let age = arcade_app::now() as i64 - at;
+    if age > PRICE_MAX_AGE_SECS {
+        return Err(format!("the newest DigiDollar price this arcade has read is {} hours old: its DigiByte isn't caught up with the network. Nothing was built", age / 3600));
+    }
+    Ok(())
+}
+
+/// `max_collateral`: the most DGB (units) the mint may lock, the figure a Review showed: the price or the system's
+/// health can move between the Review and the Send, and a mint that would lock more is refused, not sent.
+pub fn mint(node: &Node, chain: Option<&str>, cents: i64, tier: usize, send: bool, max_collateral: Option<u64>) -> R {
     let p = chain_of(chain)?;
+    switched_on(p)?;
     if p.key == "dgb" && tier == 0 {
         return Err("tier 0 (one hour) is for the test chain: on mainnet choose 1 (30 days) or longer".into());
     }
@@ -388,10 +417,14 @@ pub fn mint(node: &Node, chain: Option<&str>, cents: i64, tier: usize, send: boo
     if s["minting"]["open"] != true {
         return Err(s["minting"]["why"].as_str().unwrap_or("minting is closed now").to_string());
     }
-    let price = s["price"]["micro_usd"].as_u64().ok_or("no oracle price")?;
+    price_fresh(&s)?;
+    let price = s["price"]["micro_usd"].as_u64().filter(|x| (dm::LEAST_PRICE..=dm::MOST_PRICE).contains(x)).ok_or("no oracle price in the range a mint takes")?;
     let health = s["health"]["health"].as_u64().filter(|_| s["health"]["state"] == "read");
     let least = dm::required_collateral(cents, tier, price, health.unwrap_or(30_000)).ok_or("that mint can't be priced")?;
     let collateral = least + least * MARGIN_PCT / 100;
+    if max_collateral.is_some_and(|m| collateral > m) {
+        return Err(format!("the mint would now lock {:.8} DGB, more than the {:.8} shown: the price or the system's health moved. Nothing was sent: review it again", collateral as f64 / 1e8, max_collateral.unwrap_or(0) as f64 / 1e8));
+    }
     let (sk, _, dgb, scripts, address, borrowed) = crate::ddsvc::own_coins(node, p)?;
     // DGB change to the wallet's P2PKH (never Taproot: that would be a second vault).
     let change = scripts.iter().map(|x| &x.1).find(|s| s.len() == 25).or(scripts.first().map(|x| &x.1)).ok_or("no DGB address")?;
@@ -417,13 +450,18 @@ pub fn mint(node: &Node, chain: Option<&str>, cents: i64, tier: usize, send: boo
 
 /// dd.redeem: redeem an unlocked vault of this wallet (`vault`: its txid or "txid:vout"), burning its dollars and
 /// taking all its DGB back to the wallet. Without send: what it would burn and pay, nothing sent.
-pub fn redeem(node: &Node, chain: Option<&str>, vault: &str, send: bool) -> R {
+/// `max_burn`: the most dollars (cents) the redeem may burn, the figure a Review showed.
+pub fn redeem(node: &Node, chain: Option<&str>, vault: &str, send: bool, max_burn: Option<i64>) -> R {
     let p = chain_of(chain)?;
+    switched_on(p)?;
     let (sk, held, dgb, scripts, _, borrowed) = crate::ddsvc::own_coins(node, p)?;
     let owner = dm::owner_of(&sk);
     let tip = tip(node, p)? as i64;
     let list = my_vaults(node, p, &owner, &held)?;
     let want = vault.trim().to_lowercase();
+    if want.len() < 8 {
+        return Err("give the vault's id (at least its first 8 characters): dd.vaults lists them".into());
+    }
     let found: Vec<&(Mine, Option<bool>)> = list.iter().filter(|(m, _)| format!("{}:{}", m.op.txid.to_hex(), m.op.vout).starts_with(&want)).collect();
     let (m, open) = match found.as_slice() {
         [one] => (&one.0, one.1),
@@ -439,7 +477,11 @@ pub fn redeem(node: &Node, chain: Option<&str>, vault: &str, send: bool) -> R {
     // Health at the newest price decides the burn: under 100%, more than was minted.
     let s = stats(node, Some(p.key))?;
     let health = s["health"]["health"].as_u64().filter(|_| s["health"]["state"] == "read");
+    price_fresh(&s)?;
     let burn = dm::required_burn(m.vault.cents, health.unwrap_or(100));
+    if max_burn.is_some_and(|x| burn > x) {
+        return Err(format!("the redeem would now burn ${:.2}, more than the ${:.2} shown: the system's health moved. Nothing was sent: review it again", burn as f64 / 100.0, max_burn.unwrap_or(0) as f64 / 100.0));
+    }
     let coin = Utxo { outpoint: m.op, value: m.sats, script: m.vault.script() };
     let pay = scripts.iter().map(|x| &x.1).next().ok_or("no DGB address")?;
     let r = dm::build_redeem(p, &sk, &coin, &m.vault, &held, &dgb, pay, burn)?;

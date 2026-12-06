@@ -32,7 +32,9 @@ function ddmForm(ch, title, hint, fields, build, done) {
       go.onclick = async () => {
         go.disabled = true;
         try {
-          const s = await api(req.cmd, { ...req.args, send: true });
+          // What the Review showed is the most the Send may lock or burn (the price and health can move in between).
+          const pin = req.cmd === "dd.mint" ? { max_collateral: r.collateral } : req.cmd === "dd.redeem" ? { max_burn: r.burn_cents } : {};
+          const s = await api(req.cmd, { ...req.args, ...pin, send: true });
           DDM.review = null; confirm.hidden = true;
           for (const f of fields) for (const i of f.tagName === "INPUT" ? [f] : f.querySelectorAll("input")) i.value = "";
           note.textContent = `${done} ${s.txid}. It shows as waiting until a block carries it.`; note.className = "msg ok";

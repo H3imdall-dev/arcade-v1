@@ -156,8 +156,8 @@ cmds! {
     "dd.coins" Read "chain?, pubkey" "The DigiDollar address and coins (txid, vout, cents, height) of any DigiByte key (33-byte hex), as dd.wallet shows this wallet's: for a website whose accounts sign in their browsers.";
     "dd.stats" Read "chain?" "DigiDollar now, read from DigiByte's own blocks: the oracle price (the newest bundle in a coinbase, micro-USD per DGB; may_change when a new 40-block epoch may bring another), the volatility reference, the system's health (installed DigiByte: every open vault added up; borrowed: not read), whether minting is open and why not, and each tier's collateral ratio.";
     "dd.vaults" Read "chain?" "Your DigiDollar vaults: id, cents minted, collateral (DGB satoshis), lock height, tier, open (unspent), unlocked, blocks_left.";
-    "dd.mint" Local "chain?, cents, tier, send?, client_ref?" "Mint DigiDollars ($100 to $100,000; tier 0 one hour on dgbtest only, 1 thirty days ... 9 ten years): locks the least collateral at the newest price plus 3% in a vault only your key opens after the lock height. Without send, the quote (collateral, fee, lock height) and nothing sent.";
-    "dd.redeem" Local "chain?, vault, send?, client_ref?" "Redeem an unlocked vault (its txid from dd.vaults): burns the dollars it minted (more while the system is under 100% backed) and pays all its DGB back to your wallet; the fee from your DGB. Without send, what it would do.";
+    "dd.mint" Local "chain?, cents, tier, send?, max_collateral?, client_ref?" "Mint DigiDollars ($100 to $100,000; tier 0 one hour on dgbtest only, 1 thirty days ... 9 ten years): locks the least collateral at the newest price plus 3% in a vault only your key opens after the lock height. Without send, the quote (collateral, fee, lock height) and nothing sent.";
+    "dd.redeem" Local "chain?, vault, send?, max_burn?, client_ref?" "Redeem an unlocked vault (its txid from dd.vaults): burns the dollars it minted (more while the system is under 100% backed) and pays all its DGB back to your wallet; the fee from your DGB. Without send, what it would do.";
     "dd.send" Local "chain?, to, cents, send?, client_ref?" "Send DigiDollars (cents, $1 to $100,000 per send) to a DD.../TD... address, with DGB from the same wallet for the fee (0.35 DGB/kB, at least 0.1, at most 0.5 DGB); send: true broadcasts, otherwise it's only built and shown.";
     "wallet.coins" Read "chain?, from?, kind?, all_kinds?" "Coin control: the coins a wallet.send with the same from, kind and all_kinds could spend (value, address, confirmations, age; status free, inscription or unchecked (small and nobody could check: kept back); frozen; spendable), with the chain's fee rule (fee_per_kb, per_started_kb, dust) and the change address (from).";
     "wallet.freeze" Wallet "chain, coins, frozen?" "Coin control: freeze coins (frozen true, the default) so no automatic send spends them and they can't be picked, or unfreeze them (false). The chain's frozen coins after.";
@@ -616,6 +616,8 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("buyer", "string", "The other player's address."),
     ("category", "string", "An App Store category."),
     ("cents", "integer", "DigiDollar cents."),
+    ("max_burn", "integer", "The most DigiDollar cents a redeem may burn (what its review showed): more is refused."),
+    ("max_collateral", "integer", "The most DGB units a mint may lock (what its review showed): more is refused."),
     ("chain", "string", "A chain key (arctest, arc, peptest, pep, doge, dgb, ...). Absent: the command's default, Pepecoin testnet for most (the answer's chain says which)."),
     ("changes", "object", "The changes to make."),
     ("channel", "string", "A feed channel."),

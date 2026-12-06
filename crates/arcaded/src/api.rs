@@ -634,9 +634,9 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "dd.mint" => {
             let cents = req["cents"].as_i64().ok_or("cents required (DigiDollar cents: $100 is 10000)")?;
             let tier = req["tier"].as_u64().ok_or("tier required (0 one hour on the test chain, 1 thirty days ... 9 ten years)")? as usize;
-            crate::ddmint::mint(node, s("chain").as_deref(), cents, tier, req["send"] == true)
+            crate::ddmint::mint(node, s("chain").as_deref(), cents, tier, req["send"] == true, req["max_collateral"].as_u64())
         }
-        "dd.redeem" => crate::ddmint::redeem(node, s("chain").as_deref(), &s("vault").ok_or("vault required (its txid, from dd.vaults)")?, req["send"] == true),
+        "dd.redeem" => crate::ddmint::redeem(node, s("chain").as_deref(), &s("vault").ok_or("vault required (its txid, from dd.vaults)")?, req["send"] == true, req["max_burn"].as_i64()),
         "wallet.send" => {
             let amount = req["amount"].as_u64().ok_or("amount required (satoshis)")?;
             crate::coinsend::OWNER_CHANGE_OK.with(|c| c.set(req["owner_changed_ok"] == true));
