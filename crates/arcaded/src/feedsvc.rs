@@ -17,15 +17,16 @@ use arcade_msg::public::{Act, FeedAct, Post};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A row read from ledger chain `c`: addresses in the home chain's form (one key, one person, whichever chain it wrote
-/// on), its chain `c`, and its order key `o`: its block's time (chains side by side by time, not by their heights),
+/// A row read from ledger chain `p`: addresses as their person's home-chain address (crate::hometag::person_home: one
+/// person, whichever chain they wrote on; an address no person is known for stays as it is), its chain `c`, and its order key `o`: its block's time (chains side by side by time, not by their heights),
 /// what is waiting last. `times` caches block times by (chain, height).
-fn norm(node: &Node, mut v: Value, c: u16, times: &mut BTreeMap<(u16, u64), u64>) -> Value {
-    if let Some(a) = v["from"].as_str().map(|a| node.home_address(a)) {
+fn norm(node: &Node, mut v: Value, p: &'static arcade_chain::params::ChainParams, times: &mut BTreeMap<(u16, u64), u64>) -> Value {
+    let c = p.chain_no;
+    if let Some(a) = v["from"].as_str().map(|a| crate::hometag::home_on(node, p, a)) {
         v["from"] = json!(a);
     }
     if let Some(outs) = v["outs"].as_array() {
-        let outs: Vec<Value> = outs.iter().map(|o| json!([o[0].as_str().map(|a| node.home_address(a)), o[1]])).collect();
+        let outs: Vec<Value> = outs.iter().map(|o| json!([o[0].as_str().map(|a| crate::hometag::home_on(node, p, a)), o[1]])).collect();
         v["outs"] = json!(outs);
     }
     let h = v["h"].as_u64().unwrap_or(0);
@@ -52,7 +53,7 @@ pub(crate) fn ledger_rows(node: &Node, table: &str) -> Vec<Value> {
     let mut out = Vec::new();
     for p in node.ledger_chains() {
         for v in chain_rows(node, p, table) {
-            out.push(norm(node, v, p.chain_no, &mut times));
+            out.push(norm(node, v, p, &mut times));
         }
     }
     // One order across the chains (follows settle the newest act last; the feed reads `o` too).
@@ -82,8 +83,8 @@ pub(crate) fn ledger_acts_on(node: &Node, target: &str) -> Vec<Value> {
         }
         crate::lentrows::merged(own, crate::lentrows::rows(node, p, "act").into_iter().filter(|a| a["target"] == target).collect())
     };
-    let mut out: Vec<Value> = node.ledger_chains().into_iter().flat_map(|p| on(p).into_iter().map(move |v| (p.chain_no, v))).collect::<Vec<_>>()
-        .into_iter().map(|(c, v)| norm(node, v, c, &mut times)).collect();
+    let mut out: Vec<Value> = node.ledger_chains().into_iter().flat_map(|p| on(p).into_iter().map(move |v| (p, v))).collect::<Vec<_>>()
+        .into_iter().map(|(p, v)| norm(node, v, p, &mut times)).collect();
     out.sort_by_key(|v| v["o"].as_u64().unwrap_or(u64::MAX));
     out
 }
@@ -94,7 +95,7 @@ fn find_post(node: &Node, txid: &str) -> Option<(u16, Value)> {
     node.ledger_chains().into_iter().rev().find_map(|p| {
         let v = m::post(&node.chain, p.chain_no, txid)
             .or_else(|| crate::lentrows::lent(node, p).then(|| crate::lentrows::rows(node, p, "post").into_iter().find(|v| v["txid"] == txid)).flatten());
-        v.map(|v| (p.chain_no, norm(node, v, p.chain_no, &mut times)))
+        v.map(|v| (p.chain_no, norm(node, v, p, &mut times)))
     })
 }
 
@@ -138,7 +139,8 @@ fn author_on(node: &Node, address: &str, c: Option<u64>, cache: &mut BTreeMap<St
     let mut v = author(node, address, cache);
     let on = c.and_then(|c| crate::hometag::tag_chains(node).into_iter().find(|p| p.chain_no as u64 == c));
     if let Some(p) = on {
-        if let Some(t) = crate::hometag::of_address_on(node, p, address) {
+        // The tag the author's person holds on that chain: their proven address there, or the same key where allowed.
+        if let Some(t) = crate::hometag::tag_on(node, p, address) {
             v["tag"] = json!(t);
             v["full"] = json!(crate::hometag::qualified(p, &t));
             v["label"] = json!(crate::hometag::label(p, &t));
@@ -153,8 +155,8 @@ fn author(node: &Node, address: &str, cache: &mut BTreeMap<String, Value>) -> Va
         return v.clone();
     }
     let tag = crate::hometag::of_address(node, address);
-    // The home chain's profile first, then an older chain's.
-    let prof = node.ledger_chains().into_iter().rev().find_map(|p| crate::msgsvc::profile_on(node, p, &crate::hometag::address_on(p, address)?));
+    // The home chain's profile first, then an older chain's (each at the person's own address there).
+    let prof = crate::msgsvc::profile_of(node, address, |_, _, _| true).map(|(_, _, v)| v);
     let v = json!({"address": address, "tag": tag, "name": prof.as_ref().map(|p| p["name"].clone()), "pfp": prof.as_ref().map(|p| p["pfp"].clone()), "key": prof.as_ref().map(|p| p["pubkey"].clone())});
     cache.insert(address.to_string(), v.clone());
     v
@@ -394,9 +396,25 @@ pub(crate) fn act_kind(kind: &str) -> Result<Act, String> {
 
 /// Who a tip on `target` pays: the post's sender, or a reply's (the home chain's form).
 pub(crate) fn tip_author(node: &Node, target: &str) -> Result<String, String> {
-    find_post(node, target).and_then(|(_, p)| p["from"].as_str().map(String::from))
+    let a = find_post(node, target).and_then(|(_, p)| p["from"].as_str().map(String::from))
         .or_else(|| ledger_rows(node, m::ACT).into_iter().find(|a| a["txid"] == target).and_then(|a| a["from"].as_str().map(String::from)))
-        .ok_or_else(|| "that post isn't in a block yet; tip it once it is".to_string())
+        .ok_or_else(|| "that post isn't in a block yet; tip it once it is".to_string())?;
+    // An author no person is known for (another chain's address whose holder's wallet proofs don't name it): never paid
+    // by a guess.
+    if crate::hometag::address_on(node.ledger_home(), &a).as_deref() != Some(a.as_str()) {
+        return Err(format!("the post's author ({a}) isn't known on {}: tip them by address", node.ledger_home().name));
+    }
+    Ok(a)
+}
+
+/// The output script a tip on chain `coin` to the author of post `target` pays (crate::hometag::pay_address: the
+/// author's own address there, proven or by the same-key rule; refused otherwise).
+pub(crate) fn tip_script(node: &Node, coin: &'static arcade_chain::params::ChainParams, target: &str) -> Result<Vec<u8>, String> {
+    let author = tip_author(node, target)?;
+    let home = node.ledger_home();
+    let tag = crate::hometag::of_address(node, &author).unwrap_or_default();
+    let at = crate::hometag::pay_address(node, coin, home, &tag, &author)?;
+    arcade_ledger::address::script_for_address(coin, &at).ok_or_else(|| format!("the author's address {at} doesn't read"))
 }
 
 /// A feed act on a post or reply. Tips pay `amount` (satoshis) to the post's author in the same transaction.
@@ -410,9 +428,8 @@ pub fn act(node: &Node, kind: &str, target: &str, text: &str, amount: u64) -> Re
         if amount == 0 {
             return Err("a tip needs an amount".into());
         }
-        let author = tip_author(node, target)?;
-        // A tip is a wallet spend: P2PKH of the home chain only.
-        let script = arcade_ledger::address::p2pkh_script_for_address(node.ledger_home(), &author).ok_or("bad author address")?;
+        // Paid on the chain the act is written on, to the author's own address there.
+        let script = tip_script(node, crate::msgsvc::active_write_chain(node), target)?;
         extra.push(arcade_wallet::tx::TxOutSpec { value: amount, script });
     }
     let fa = FeedAct { act, target: target.to_string(), text: text.to_string() };

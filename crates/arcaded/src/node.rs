@@ -314,9 +314,11 @@ impl Node {
         out
     }
 
-    /// An address in any chain's p2pkh form as the home chain's: the same key hash (one key, one person).
+    /// An address in any chain's p2pkh form as its person's home-chain address (crate::hometag::home_of: the same key
+    /// on ARCADE, the home and Pepecoin testnet; another chain's by wallet proofs, else the same key unless that
+    /// holder's proofs say otherwise). Left as it is when no person is known for it.
     pub fn home_address(&self, address: &str) -> String {
-        crate::hometag::address_on(self.ledger_home(), address).unwrap_or_else(|| address.to_string())
+        crate::hometag::home_of(self, address).unwrap_or_else(|| address.to_string())
     }
 
     /// Our node id: the Ed25519 identity key in hex.

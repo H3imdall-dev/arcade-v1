@@ -274,11 +274,7 @@ fn feed_act(node: &Node, w: &Who, req: &Value) -> R {
         if amount < dust {
             return Err("a tip that small is dust".into());
         }
-        let author = crate::feedsvc::tip_author(node, &target)?;
-        let home = node.ledger_home();
-        let tag = crate::hometag::of_address(node, &author).unwrap_or_default();
-        let at = crate::hometag::pay_address(node, w.p, home, &tag, &author)?;
-        let script = arcade_ledger::address::script_for_address(w.p, &at).ok_or_else(|| format!("the author's address {at} doesn't read"))?;
+        let script = crate::feedsvc::tip_script(node, w.p, &target)?;
         extra.push(TxOutSpec { value: amount, script });
     }
     let fa = arcade_msg::public::FeedAct { act, target, text: req["text"].as_str().unwrap_or("").to_string() };

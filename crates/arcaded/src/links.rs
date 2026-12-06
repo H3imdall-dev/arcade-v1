@@ -51,9 +51,10 @@ fn address_of_pubkey(pk_hex: &str, p: &ChainParams) -> Option<String> {
 pub fn verify(node: &Node, r: &Value) -> Result<(), String> {
     // The @tag's holder on ARCADE or the old home (by key hash), and a record made for either home: arcades on the
     // release before ARCADE became home still make them for Pepecoin testnet (HOMECHAIN.md phase 3).
-    let (_, owner) = crate::hometag::owner_or_err(node, s(r, "tag"))?;
+    let (on, owner) = crate::hometag::owner_or_err(node, s(r, "tag"))?;
     let home = [node.ledger_home(), node.params].into_iter().find(|h| h.net == s(r, "home")).ok_or("a link made for a chain this arcade doesn't keep @tags on")?;
-    check(r, home, &crate::hometag::address_on(home, &owner).ok_or("bad owner address")?)
+    // The holder's key on that home (crate::hometag::person_on: proven, or the same key where the rule allows).
+    check(r, home, &crate::hometag::person_on(node, on, &owner, home).ok_or("the @tag's holder has no address known on that chain")?)
 }
 
 /// The checks that need no database: `owner` is the address the @tag row names.
@@ -126,8 +127,8 @@ pub fn for_tag(node: &Node, tag: &str, net: &str) -> Vec<Value> {
 /// Our own tag key for `tag` (the slot whose address the tag row names).
 fn owner_key(node: &Node, tag: &str) -> Result<(String, arcade_wallet::SecretKey), String> {
     let home = node.ledger_home();
-    let (_, owner) = crate::hometag::owner_or_err(node, tag)?;
-    let owner = crate::hometag::address_on(home, &owner).ok_or("bad owner address")?;
+    let (on, owner) = crate::hometag::owner_or_err(node, tag)?;
+    let owner = crate::hometag::person_on(node, on, &owner, home).ok_or("the @tag's holder has no address known on the home chain")?;
     for k in node.app.tag_keys(home.chain_no).map_err(|e| e.to_string())? {
         if k.address == owner {
             let (k, sk) = node.app.tag_key(home, k.index).map_err(|e| e.to_string())?;

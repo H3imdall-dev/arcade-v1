@@ -1260,14 +1260,15 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                     // answer says which ones there are); read from lenders when their tag tables are borrowed here.
                     struct Row { address: String }
                     let (l, row) = crate::hometag::owner_or_err(node, t).map(|(hp, a)| (hp.chain_no, Row { address: a }))?;
-                    // Claimed on another chain than the one asked about: the same key, written as that chain's address
-                    // (as a send to @name finds it there).
+                    // Claimed on another chain than the one asked about: the holder's address on this chain
+                    // (crate::hometag::person_on: proven by their wallet proofs, or the same key where the rule allows),
+                    // as a send to @name finds it there; never a guess.
                     match (l != pc.chain_no).then(|| arcade_chain::params::ALL_CHAINS.iter().copied().chain(crate::arcsvc::defined()).find(|x| x.chain_no == l)).flatten() {
-                        Some(lp) => arcade_ledger::address::script_for_address(lp, &row.address)
-                            .filter(|sc| sc.len() == 25 && sc[..3] == [0x76, 0xa9, 0x14])
-                            .map(|sc| arcade_ledger::address::base58check(pc.p2pkh_version, &sc[3..23]))
-                            .unwrap_or(row.address),
-                        None => row.address,
+                        Some(lp) if arcade_ledger::address::script_for_address(lp, &row.address).is_some_and(|sc| sc.len() == 25 && sc[..3] == [0x76, 0xa9, 0x14]) => {
+                            crate::hometag::person_on(node, lp, &row.address, pc)
+                                .ok_or_else(|| format!("@{}'s address on {} isn't known (no wallet proof for it)", t.trim_start_matches('@'), pc.name))?
+                        }
+                        _ => row.address,
                     }
                 }
                 None => q.clone(),
