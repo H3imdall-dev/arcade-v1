@@ -423,7 +423,7 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
         // through the arcade as from the Apps tab), never inside the tab's sandboxed frame.
         sites::Page::App { chain, txid, id } => {
             out["app"] = json!({"chain": chain, "txid": txid});
-            out["detail"] = json!(format!("{name} opens an app: open it from the Browse tab or the Apps tab."));
+            out["detail"] = json!(format!("{name} opens an app: open it from the Browser tab or the Apps tab."));
             if let Some(id) = id {
                 note_seen(std::slice::from_ref(id), p);
                 out["fallback"] = json!(id);
