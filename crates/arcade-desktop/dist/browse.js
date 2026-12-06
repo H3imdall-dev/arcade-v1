@@ -51,7 +51,9 @@
     $("b-form").addEventListener("submit", (ev) => { ev.preventDefault(); go($("b-q").value); });
     // Picking a chain writes its prefix into the address ("dgbtest:", "all:") and, with a name there, goes.
     $("b-chain").addEventListener("change", () => {
-      const rest = $("b-q").value.trim().replace(/^[a-z0-9]+:(?=[^\s]*\.)/i, "");
+      // Drop every chain prefix already there ("dgbtest:wjk:" too), so a pick replaces the old one, never adds to it.
+      let rest = $("b-q").value.trim(), m;
+      while ((m = rest.match(/^([a-z0-9]+):/i)) && (m[1].toLowerCase() === "all" || chainNames[m[1].toLowerCase()])) rest = rest.slice(m[0].length);
       const pick = $("b-chain").value;
       $("b-q").value = (pick ? pick + ":" : "") + rest;
       if (rest.includes(".") && !IID.test(rest)) go($("b-q").value); else $("b-q").focus();
