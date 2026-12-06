@@ -59,6 +59,9 @@ fn tip(node: &Node, p: &ChainParams) -> Result<u32, String> {
 
 /// Blocks by height, from this arcade's copy or (borrowed, or a pruned body) from the arcades and peers that hold them.
 fn blocks(node: &Node, p: &'static ChainParams, heights: &[u32]) -> Result<Vec<(u32, Block)>, String> {
+    if crate::borrow::is_borrowed(p.key) {
+        return crate::borrow::checked_blocks(node, p, heights);
+    }
     let mut out = Vec::new();
     let mut fetch = Vec::new();
     for &h in heights {
@@ -91,7 +94,7 @@ fn bundles(node: &Node, p: &'static ChainParams, heights: &[u32]) -> Result<Vec<
     let mut need = Vec::new();
     let mut out = HashMap::new();
     for &h in heights {
-        let hash = node.chain.hash_at(p.chain_no, h).map_err(|e| e.to_string())?;
+        let hash = if crate::borrow::is_borrowed(p.key) { crate::borrow::header_id(node, p, h) } else { node.chain.hash_at(p.chain_no, h).map_err(|e| e.to_string())? };
         match (hash, bundle_cache().get(&(p.key, h))) {
             (Some(x), Some((y, b))) if x == *y => {
                 out.insert(h, *b);
@@ -237,7 +240,7 @@ fn run_scan(node: &Node, p: &'static ChainParams) -> Result<(), String> {
 /// Health at `price` from the scan, if it is at the tip (or one block behind).
 fn health_of(node: &Node, p: &'static ChainParams, price: u64, tip: u32) -> (Option<u64>, Value) {
     if !installed(node, p) {
-        return (None, json!({"state": "not read here", "why": format!("{} is borrowed here: its blocks since DigiDollar began aren't held, so the system's health can't be added up", p.name)}));
+        return lent_health(node, p, price);
     }
     advance(node, p);
     let s = load_scan(node, p);
@@ -251,13 +254,70 @@ fn health_of(node: &Node, p: &'static ChainParams, price: u64, tip: u32) -> (Opt
     (current.then_some(h), info)
 }
 
+// ---------------- borrowed: lenders' vault sums ----------------
+
+/// What this arcade answers a borrower (crate::rpc `arcade_ddvaults`): its vault scan's sums, and the vaults of one
+/// owner key (x-only, hex) when asked. Only from a scan read to within 10 blocks of the tip.
+pub fn lent(node: &Node, p: &'static ChainParams, owner: Option<&str>) -> Result<Value, String> {
+    if !installed(node, p) {
+        return Err(format!("{} isn't installed here", p.name));
+    }
+    advance(node, p);
+    let tip = tip(node, p)?;
+    let s = load_scan(node, p);
+    if s.height == 0 || s.height + 10 < tip {
+        return Err(format!("the vault scan here is at block {} of {tip}", s.height));
+    }
+    let (c, d): (u128, u128) = s.vaults.values().fold((0, 0), |(c, d), v| (c + v.1 as u128, d + v.0 as u128));
+    let mine: Vec<&String> = owner.map(|o| s.vaults.iter().filter(|(_, v)| v.4 == o).map(|(k, _)| k).take(500).collect()).unwrap_or_default();
+    Ok(json!({"height": s.height, "hash": s.hash, "vaults": s.vaults.len(), "collateral": c.to_string(), "minted_cents": d.to_string(), "mine": mine}))
+}
+
+/// Lenders' answers to `arcade_ddvaults` (up to three, one per network), kept a minute.
+fn lent_answers(node: &Node, p: &'static ChainParams, owner: Option<&str>) -> Vec<(String, Value)> {
+    type Kept = HashMap<(&'static str, Option<String>), (std::time::Instant, Vec<(String, Value)>)>;
+    static K: OnceLock<Mutex<Kept>> = OnceLock::new();
+    let key = (p.key, owner.map(String::from));
+    if let Some((at, v)) = K.get_or_init(Default::default).lock().unwrap().get(&key) {
+        if at.elapsed().as_secs() < 60 {
+            return v.clone();
+        }
+    }
+    let params = json!([owner.map(|o| json!({"owner": o})).unwrap_or(json!({}))]);
+    let got: Vec<(String, Value)> = crate::borrow::ask_each(node, p, "arcade_ddvaults", params, 3).into_iter().filter_map(|(a, r)| r.ok().map(|v| (a, v))).collect();
+    K.get_or_init(Default::default).lock().unwrap().insert(key, (std::time::Instant::now(), got.clone()));
+    got
+}
+
+/// Health on a borrowed chain: each lender's vault sums at the newest price. Green when two networks agree within two
+/// points, yellow from one, red when they differ; the lowest is used (a mint then locks more, never less).
+fn lent_health(node: &Node, p: &'static ChainParams, price: u64) -> (Option<u64>, Value) {
+    let mut each = Vec::new();
+    for (who, v) in lent_answers(node, p, None) {
+        let num = |k: &str| v[k].as_str().and_then(|x| x.parse::<u128>().ok());
+        if let (Some(c), Some(d)) = (num("collateral"), num("minted_cents")) {
+            each.push((who, dm::health(c, d, price), v));
+        }
+    }
+    let (Some(lo), Some(hi)) = (each.iter().map(|x| x.1).min(), each.iter().map(|x| x.1).max()) else {
+        return (None, json!({"state": "not read here", "why": format!("{} is borrowed here, and no lender answered with its vault sums (an older arcade, or one still reading its blocks)", p.name)}));
+    };
+    let trust = if each.len() < 2 { "yellow" } else if hi - lo <= 2 { "green" } else { "red" };
+    let low = &each.iter().find(|x| x.1 == lo).unwrap().2;
+    (Some(lo), json!({"state": "lent", "trust": trust, "health": lo, "as_of": low["height"], "vaults": low["vaults"],
+        "collateral": low["collateral"], "minted_cents": low["minted_cents"],
+        "from": each.iter().map(|(w, h, v)| json!({"lender": w, "health": h, "as_of": v["height"], "vaults": v["vaults"]})).collect::<Vec<_>>()}))
+}
+
 // ---------------- dd.stats ----------------
 
 /// dd.stats: the oracle price, the system's health, and whether a mint can be made now.
 pub fn stats(node: &Node, chain: Option<&str>) -> R {
     let p = chain_of(chain)?;
     let o = oracle(node, p)?;
-    let mut out = json!({"chain": p.key, "tip": o.tip, "bundles_last_240": o.recent});
+    let borrowed = crate::borrow::is_borrowed(p.key);
+    let mut out = json!({"chain": p.key, "tip": o.tip, "bundles_last_240": o.recent, "borrowed": borrowed,
+        "price_from": if borrowed { "lenders' blocks, each checked against the block headers this arcade follows" } else { "this arcade's own blocks" }});
     let Some((at, b)) = o.newest else {
         out["minting"] = json!({"open": false, "why": "no oracle price in the last 240 blocks: a mint or a redeem needs a block that carries one"});
         return Ok(out);
@@ -315,6 +375,21 @@ fn my_vaults(node: &Node, p: &'static ChainParams, owner: &XOnlyPublicKey, held:
     for (id, v) in load_scan(node, p).vaults {
         if v.4 == me {
             found.insert(id, (v.0, v.1, v.2, v.3));
+        }
+    }
+    // Borrowed: the vaults lenders' scans hold for this key, each read back from its own mint (a lender can leave one
+    // out, so up to three are asked, but can't add one that isn't this key's).
+    if !installed(node, p) {
+        for (_, v) in lent_answers(node, p, Some(&me)) {
+            for id in v["mine"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                let Some(txid) = id.split_once(':').and_then(|(t, _)| Hash256::from_hex(t).ok()) else { continue };
+                if found.keys().any(|k| k.starts_with(&txid.to_hex())) {
+                    continue;
+                }
+                if let Some(v) = crate::borrow::raw_tx(node, p, &txid).ok().as_ref().and_then(mint_vault).filter(|v| v.owner == owner.serialize()) {
+                    found.insert(format!("{}:{}", txid.to_hex(), v.vout), (v.cents, v.collateral, v.lock_height, v.tier));
+                }
+            }
         }
     }
     for h in held {
@@ -419,7 +494,9 @@ pub fn mint(node: &Node, chain: Option<&str>, cents: i64, tier: usize, send: boo
     }
     price_fresh(&s)?;
     let price = s["price"]["micro_usd"].as_u64().filter(|x| (dm::LEAST_PRICE..=dm::MOST_PRICE).contains(x)).ok_or("no oracle price in the range a mint takes")?;
-    let health = s["health"]["health"].as_u64().filter(|_| s["health"]["state"] == "read");
+    // Lenders' health too: a wrong one costs nothing here (too low locks more DGB, all of it back at redeem; too high
+    // and DigiByte refuses the mint).
+    let health = s["health"]["health"].as_u64().filter(|_| s["health"]["state"] == "read" || s["health"]["state"] == "lent");
     let least = dm::required_collateral(cents, tier, price, health.unwrap_or(30_000)).ok_or("that mint can't be priced")?;
     let collateral = least + least * MARGIN_PCT / 100;
     if max_collateral.is_some_and(|m| collateral > m) {
@@ -432,7 +509,8 @@ pub fn mint(node: &Node, chain: Option<&str>, cents: i64, tier: usize, send: boo
     let m = dm::build_mint(p, &sk, &dgb, change, cents, tier, tip, collateral)?;
     let mut out = json!({"chain": p.key, "txid": m.tx.txid.to_hex(), "cents": cents, "tier": tier, "tier_name": TIERS[tier].2,
         "collateral": m.collateral, "least_collateral": least, "margin_pct": MARGIN_PCT, "price_micro_usd": price,
-        "health": health, "health_assumed": health.is_none(), "lock_height": m.lock_height, "valid_until": tip + 101,
+        "health": health, "health_assumed": health.is_none(), "health_from": s["health"]["state"].clone(),
+        "health_trust": s["health"]["trust"].clone(), "price_from": s["price_from"].clone(), "lock_height": m.lock_height, "valid_until": tip + 101,
         "fee": m.fee, "dgb_change": m.change, "to": address, "size": m.tx.raw.len(), "sent": false});
     if !send {
         return Ok(out);
@@ -476,7 +554,9 @@ pub fn redeem(node: &Node, chain: Option<&str>, vault: &str, send: bool, max_bur
     }
     // Health at the newest price decides the burn: under 100%, more than was minted.
     let s = stats(node, Some(p.key))?;
-    let health = s["health"]["health"].as_u64().filter(|_| s["health"]["state"] == "read");
+    // Lenders' health only when two agree: one too low would burn more DigiDollars than DigiByte asks. Without it,
+    // 100% burns what was minted, and DigiByte refuses that if the system is really under.
+    let health = s["health"]["health"].as_u64().filter(|_| s["health"]["state"] == "read" || (s["health"]["state"] == "lent" && s["health"]["trust"] == "green"));
     price_fresh(&s)?;
     let burn = dm::required_burn(m.vault.cents, health.unwrap_or(100));
     if max_burn.is_some_and(|x| burn > x) {

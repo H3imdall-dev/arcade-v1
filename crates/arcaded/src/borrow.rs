@@ -1120,6 +1120,63 @@ fn fetch_checked(node: &Node, p: &ChainParams, hash: &Hash256) -> Result<(Block,
     Ok((check_block(p, &raw, hash, &parent, height, &below)?, height, addr))
 }
 
+/// The id of the block at `height` on a borrowed chain, as the headers followed here say (None below their floor).
+pub fn header_id(node: &Node, p: &ChainParams, height: u32) -> Option<Hash256> {
+    stored_header(node, p, height).map(|x| x.0)
+}
+
+/// Blocks of a borrowed chain by height, each the one the headers followed here name (its id and merkle root
+/// checked), fetched from lenders 40 at a time; below the headers' floor, each block is checked against its parent's
+/// header and its own work instead ([`fetch_checked`]). What crate::ddmint reads oracle prices from: a lender can
+/// leave a block out, but it can't hand over a price that wasn't mined.
+pub fn checked_blocks(node: &Node, p: &ChainParams, heights: &[u32]) -> Result<Vec<(u32, Block)>, String> {
+    let mut out = Vec::new();
+    let mut named = Vec::new();
+    for &h in heights {
+        match header_id(node, p, h) {
+            Some(id) => named.push((h, id)),
+            None => {
+                let (b, at, _) = fetch_checked(node, p, &hash_at(node, p, None, h)?)?;
+                if at == h {
+                    out.push((h, b));
+                }
+            }
+        }
+    }
+    for part in named.chunks(40) {
+        let calls: Vec<Value> = part.iter().map(|(_, id)| json!(["getblock", [id.to_hex(), 0]])).collect();
+        let (lender, a) = call_any(node, p, Value::Array(calls))?;
+        for ((h, id), v) in part.iter().zip(&a) {
+            let raw = hex::decode(r(v)?.as_str().ok_or("bad block")?).map_err(e)?;
+            let b = parse_block(p, &raw)?;
+            if b.id != *id || b.computed_merkle_root() != b.header.merkle_root {
+                fail(&lender, "a block that isn't the one the headers name");
+                return Err(format!("{lender} sent another block for {} block {h}", p.name));
+            }
+            out.push((*h, b));
+        }
+    }
+    Ok(out)
+}
+
+/// One call on each of up to `most` lenders of a chain, one per network bucket (`bucket`: machines side by side
+/// count once), so their answers can be compared: (lender, its answer).
+pub fn ask_each(node: &Node, p: &ChainParams, method: &str, params: Value, most: usize) -> Vec<(String, Result<Value, String>)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for a in lenders(node, p) {
+        if out.len() >= most {
+            break;
+        }
+        if !seen.insert(bucket(&a).unwrap_or_else(|| a.clone())) {
+            continue;
+        }
+        let got = call(node, &a, p, json!([[method, params.clone()]])).and_then(|v| v.first().ok_or_else(|| "no answer".to_string()).and_then(|x| r(x).cloned()));
+        out.push((a, got));
+    }
+    out
+}
+
 /// A block as a lender sent it, read without checking it.
 fn parse_block(p: &ChainParams, raw: &[u8]) -> Result<Block, String> {
     if crate::arcborrow::is(p) {
