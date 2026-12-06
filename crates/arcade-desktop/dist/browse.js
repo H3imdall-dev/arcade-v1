@@ -209,6 +209,17 @@
     paint();
   }
 
+  // A site's own links (a kit like the .dgb sites' asks with postMessage({arcadeBrowse: "name.ending/path"})): only from
+  // the page shown here, only a name or an inscription id, and it goes through the address bar like a typed one.
+  window.addEventListener("message", (ev) => {
+    const f = root.querySelector("iframe.b-frame");
+    const to = ev.data && typeof ev.data === "object" ? ev.data.arcadeBrowse : null;
+    if (!f || ev.source !== f.contentWindow || typeof to !== "string" || to.length > 200) return;
+    if (!/^([a-z0-9-]+\.)+[a-z0-9-]+(\/[A-Za-z0-9._~\/-]*)?$/i.test(to) && !IID.test(to)) return;
+    const m = cur && cur.match(/^([a-z0-9]+):/i);
+    go(m && !IID.test(to) ? `${m[1]}:${to}` : to);
+  });
+
   // Opening the tab: home the first time, else where it was. Others open it at an address with window.arcadeBrowse.go.
   document.querySelector('nav button[data-tab="browse"]')?.addEventListener("click", () => { if (cur === null) go(""); });
   window.arcadeBrowse = { go: (addr) => { document.querySelector('nav button[data-tab="browse"]')?.click(); return go(addr); } };
