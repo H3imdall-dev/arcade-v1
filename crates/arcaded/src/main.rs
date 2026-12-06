@@ -44,6 +44,7 @@ mod openapi;
 mod reposvc;
 mod relrepo;
 mod arcledger;
+mod arcnamesvc;
 mod asocial;
 mod arecord;
 mod arccode;

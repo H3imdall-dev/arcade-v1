@@ -16,7 +16,7 @@
 //! that renumbers them never leaves a stale entry.
 
 use crate::node::Node;
-use arcade_chain::params::{by_key, by_net, ChainParams, ALL_CHAINS};
+use arcade_chain::params::{by_net, ChainParams, ALL_CHAINS};
 use arcade_ledger::{ord, sites};
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
@@ -224,8 +224,35 @@ fn chains(node: &Node) -> Vec<&'static ChainParams> {
         .copied()
         .filter(|p| here.iter().any(|h| h.chain_no == p.chain_no) || !crate::shares::index_holders(node, p.net, "names").is_empty())
         .collect();
+    // .arcade names (ARCADE testnet, its index here: arcade_ledger::arcnames).
+    out.extend(arc_names_chain());
     out.sort_by_key(|p| p.net != MESH_NET);
     out
+}
+
+/// The ARCADE chain when this arcade runs it and indexes its .arcade names (ARCADE testnet only, never borrowed).
+pub fn arc_names_chain() -> Option<&'static ChainParams> {
+    crate::arcsvc::defined().filter(|p| arcade_ledger::arcnames::runs_on(p) && crate::arcsvc::runs(p) && !crate::arcsvc::borrowed(p))
+}
+
+/// A .arcade index item's (content type, bytes): an inline item's body, or a blob item's bytes (fetched from linked
+/// arcades when not here, as /content/<blob id> is; a gzipped blob undone).
+fn arcade_item(node: &Node, id: &str) -> Option<(String, Vec<u8>)> {
+    let p = arc_names_chain()?;
+    let v = arcade_ledger::arcnames::item(&node.chain, p.chain_no, id)?;
+    let ct = v["ct"].as_str()?.to_string();
+    if v["k"] == "in" {
+        return Some((ct, hex::decode(v["b"].as_str()?).ok()?));
+    }
+    let rec = arcade_arc::blob::Record::parse(&hex::decode(v["s"].as_str()?).ok()?)?;
+    let bid = rec.id(&crate::arcsvc::svc_net()?);
+    let bytes = crate::arcblob::view(&bid)?;
+    if !crate::arcblob::gzipped(&bid) {
+        return Some((ct, bytes));
+    }
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut out).ok()?;
+    Some((ct, out))
 }
 
 fn ask_site(node: &Node, p: &'static ChainParams, name: &str) -> Result<Value, String> {
@@ -372,7 +399,7 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
         return (400, json!({"detail": "not a name: label.ending, like yours.mesh or yours.pepe", "address": address}), None);
     };
     let nets: Vec<&'static ChainParams> = if !chain.is_empty() {
-        by_net(chain).or_else(|| by_key(chain)).into_iter().collect()
+        crate::chains::find_net(chain).or_else(|| crate::chains::find(chain)).into_iter().collect()
     } else if sites::is_mesh(&name) {
         by_net(MESH_NET).into_iter().collect()
     } else {
@@ -407,7 +434,19 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
         return (404, out, None);
     }
     let pages = page_fields(&mut out, &said["page"]);
-    let Some(page) = pages.get(&path).and_then(sites::Page::from_json) else {
+    out["chains_declared"] = said["page"]["chains"].clone();
+    out["chain_key"] = json!(p.key);
+    // A live mirror on "/" covers every path: live first, the record's own page of that path as the fallback.
+    let mut page = pages.get(&path).and_then(sites::Page::from_json);
+    if let Some(sites::Page::Mirror { url: base, .. }) = pages.get("/").and_then(sites::Page::from_json) {
+        let fallback = match &page {
+            Some(sites::Page::Id(i)) => Some(i.clone()),
+            Some(sites::Page::Mirror { id, .. } | sites::Page::App { id, .. }) => id.clone(),
+            _ => None,
+        };
+        page = Some(sites::Page::Mirror { url: base, id: fallback });
+    }
+    let Some(page) = page else {
         out["detail"] = json!(format!("{name} has no page {path}."));
         return (404, out, None);
     };
@@ -429,6 +468,14 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
                 out["fallback"] = json!(id);
             }
         }
+        sites::Page::Mirror { url, id } => {
+            out["url"] = json!(format!("/site/{}/{}{path}", quote(p.net), quote(&name)));
+            out["mirror"] = json!({"url": url, "live": mirror_up(url)});
+            if let Some(id) = id {
+                note_seen(std::slice::from_ref(id), p);
+                out["inscription"] = json!(id);
+            }
+        }
         other => {
             out["url"] = json!(format!("/site/{}/{}{path}", quote(p.net), quote(&name)));
             if let sites::Page::Id(id) = other {
@@ -446,9 +493,18 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
 /// /r/sites in pages (every name with a site, every chain this arcade reads, newest first).
 pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     let num = |k: &str, d: u64| req[k].as_u64().or_else(|| req[k].as_str().and_then(|s| s.parse().ok())).unwrap_or(d);
+    // The chains /content served from since the Browser opened a page (its chain notice).
+    if cmd == "explorer.browse_used" {
+        return Ok(json!({"chains": used_since(num("since", 0)), "now": now_ms()}));
+    }
     if cmd == "explorer.browse_sites" {
         let (offset, limit) = (num("offset", 0) as usize, num("limit", 50).clamp(1, 200) as usize);
-        let names = all_sites(node)?;
+        let mut names = all_sites(node)?;
+        // A filter (name or title contains it), so the Browser never takes the whole directory to search it.
+        let q = req["q"].as_str().map(|q| q.trim().to_lowercase()).unwrap_or_default();
+        if !q.is_empty() {
+            names.retain(|n| n["name"].as_str().is_some_and(|x| x.contains(&q)) || n["title"].as_str().is_some_and(|t| t.to_lowercase().contains(&q)));
+        }
         let part: Vec<Value> = names.iter().skip(offset).take(limit).cloned().map(keyed).collect();
         let next = (offset + limit < names.len()).then_some(offset + limit);
         // The chains a name can be looked up on (the Browser's chain drop-down).
@@ -459,8 +515,11 @@ pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
         return Ok(all_versions(node, req["address"].as_str().map(str::trim).unwrap_or("")));
     }
     let address = req["address"].as_str().map(str::trim).filter(|a| !a.is_empty()).ok_or("give an address: a name like yours.doge, with a page path after it if you like (yours.doge/about)")?;
+    let since = now_ms();
     let (code, mut out, _) = any_site(node, address, req["chain"].as_str().unwrap_or(""));
     out["status"] = json!(code);
+    // From when the chain notice counts what /content serves (explorer.browse_used).
+    out["now"] = json!(since);
     if let Some(c) = out.get_mut("choices").and_then(Value::as_array_mut) {
         for x in c.iter_mut() {
             *x = keyed(x.take());
@@ -497,7 +556,7 @@ fn all_versions(node: &Node, address: &str) -> Value {
 }
 
 fn keyed(mut v: Value) -> Value {
-    if let Some(k) = v["chain"].as_str().and_then(by_net).map(|p| p.key) {
+    if let Some(k) = v["chain"].as_str().and_then(crate::chains::find_net).map(|p| p.key) {
         v["chain_key"] = json!(k);
     }
     v
@@ -691,7 +750,19 @@ pub fn route(node: &Node, path: &str, q: &Map<String, Value>) -> Option<Reply> {
         let chain = decode(chain);
         let (code, out, page) = any_site(node, &decode(address), &chain);
         let head = "<!doctype html><meta charset=utf-8>";
+        // The path as asked (a live site's paths can differ in case), for a mirror.
+        let raw_path = decode(address).split_once('/').map(|(_, p)| format!("/{p}")).unwrap_or_else(|| "/".into());
         return Some(match page {
+            Some(sites::Page::Mirror { url, id }) => {
+                let base = format!("/site/{}/{}", quote(out["chain"].as_str().unwrap_or(&chain)), quote(out["name"].as_str().unwrap_or("")));
+                match mirror_fetch(&url, &raw_path, &base) {
+                    Some((ctype, body)) => Reply { code: 200, ctype, location: None, body },
+                    None => match id {
+                        Some(id) => Reply { code: 307, ctype: "text/plain", location: Some(format!("/content/{}", quote(&id))), body: Vec::new() },
+                        None => reply_html(502, format!("{head}<p>{} didn't answer, and this page has no inscribed copy.</p>", esc(&url))),
+                    },
+                }
+            }
             Some(sites::Page::App { id: None, .. }) => reply_html(200, format!("{head}<p>{}</p>", esc(out["detail"].as_str().unwrap_or("")))),
             Some(sites::Page::Id(id) | sites::Page::App { id: Some(id), .. }) => Reply { code: 307, ctype: "text/plain", location: Some(format!("/content/{}", quote(&id))), body: Vec::new() },
             Some(sites::Page::Html(html)) => reply_html(200, html),
@@ -705,6 +776,147 @@ pub fn route(node: &Node, path: &str, q: &Map<String, Value>) -> Option<Reply> {
         });
     }
     None
+}
+
+// ---------------- which chains served content (the Browser's chain notice) ----------------
+
+/// The chain each served inscription came from, and the latest served (ms, chain key), newest last.
+static ID_CHAIN: Mutex<Option<HashMap<String, &'static str>>> = Mutex::new(None);
+static USED: Mutex<std::collections::VecDeque<(u64, &'static str)>> = Mutex::new(std::collections::VecDeque::new());
+const USED_KEEP: usize = 1024;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn used(id: &str, from: Option<&'static ChainParams>) {
+    let key = match from {
+        Some(p) => {
+            let mut m = ID_CHAIN.lock().unwrap();
+            let m = m.get_or_insert_with(HashMap::new);
+            if m.len() > 50_000 {
+                m.clear();
+            }
+            m.insert(id.to_string(), p.key);
+            Some(p.key)
+        }
+        None => ID_CHAIN.lock().unwrap().as_ref().and_then(|m| m.get(id).copied())
+            .or_else(|| SEEN.lock().unwrap().as_ref().and_then(|m| m.get(id).map(|p| p.key))),
+    };
+    if let Some(k) = key {
+        let mut u = USED.lock().unwrap();
+        if u.len() >= USED_KEEP {
+            u.pop_front();
+        }
+        u.push_back((now_ms(), k));
+    }
+}
+
+/// The chains /content served from since `since` (ms), oldest first.
+fn used_since(since: u64) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for (_, k) in USED.lock().unwrap().iter().filter(|(t, _)| *t >= since) {
+        if !out.contains(k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+// ---------------- live mirrors (a record's {"mirror"} pages) ----------------
+
+/// How long to wait for a mirror to connect, and for its answer; the most bytes taken; how long one that didn't answer
+/// is left alone (its inscribed pages served meanwhile).
+const MIRROR_CONNECT_MS: u64 = 1_500;
+const MIRROR_READ_MS: u64 = 5_000;
+const MIRROR_MAX: u64 = 8 << 20;
+const MIRROR_DOWN_SECS: u64 = 60;
+static MIRROR_DOWN: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+fn mirror_host(url: &str) -> String {
+    url.trim_start_matches("https://").split('/').next().unwrap_or("").to_lowercase()
+}
+
+/// Whether a mirror is thought to answer now (not failed in the last minute).
+pub fn mirror_up(url: &str) -> bool {
+    let h = mirror_host(url);
+    !MIRROR_DOWN.lock().unwrap().as_ref().and_then(|m| m.get(&h)).is_some_and(|t| t.elapsed().as_secs() < MIRROR_DOWN_SECS)
+}
+
+/// The content types a mirror is served with (anything else is refused: the inscribed page instead).
+fn mirror_type(ct: &str, path: &str) -> Option<&'static str> {
+    let t = ct.split(';').next().unwrap_or("").trim().to_lowercase();
+    let ext = path.rsplit('/').next().unwrap_or("").rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    Some(match (t.as_str(), ext.as_str()) {
+        ("text/html", _) => "text/html; charset=utf-8",
+        ("text/css", _) => "text/css; charset=utf-8",
+        ("application/javascript" | "text/javascript", _) => "text/javascript; charset=utf-8",
+        ("application/json", _) => "application/json",
+        ("text/plain", _) => "text/plain; charset=utf-8",
+        ("image/png", _) => "image/png",
+        ("image/jpeg", _) => "image/jpeg",
+        ("image/webp", _) => "image/webp",
+        ("image/gif", _) => "image/gif",
+        ("image/svg+xml", _) => "image/svg+xml",
+        ("image/x-icon" | "image/vnd.microsoft.icon", _) => "image/x-icon",
+        ("font/woff2", _) | (_, "woff2") => "font/woff2",
+        ("font/woff", _) | (_, "woff") => "font/woff",
+        ("application/xml" | "text/xml", _) => "application/xml",
+        _ => return None,
+    })
+}
+
+/// A live page's links back into the mirror: root-relative ("/x") and the mirror's own absolute URLs ("https://host/x")
+/// become `base` + path, so the page and its parts load through this arcade, never straight from the web.
+fn mirror_rewrite(body: &str, origin: &str, base: &str) -> String {
+    let mut s = body.replace(&format!("{origin}/"), "\u{1}/").replace(origin, "\u{1}");
+    for (lead, q) in [("href=", '"'), ("src=", '"'), ("href=", '\''), ("src=", '\''), ("action=", '"'), ("url(", '"'), ("url(", '\'')] {
+        s = s.replace(&format!("{lead}{q}/"), &format!("{lead}{q}\u{2}"));
+    }
+    s = s.replace("url(/", "url(\u{2}");
+    // "//host" (protocol-relative) is left alone: \u{2} followed by "/" was one.
+    s = s.replace("\u{2}/", "//").replace('\u{2}', &format!("{base}/")).replace('\u{1}', base);
+    s
+}
+
+/// A mirror's page at `path`, fetched by this arcade (https only, no cookies, no redirects, no viewer headers), with
+/// its links kept inside `base` (the site's /site/<chain>/<name>); None when it is down or answers anything else.
+fn mirror_fetch(url: &str, path: &str, base: &str) -> Option<(&'static str, Vec<u8>)> {
+    if !mirror_up(url) || path.contains("..") {
+        return None;
+    }
+    let origin = format!("https://{}", mirror_host(url));
+    let full = if path == "/" { url.to_string() } else { format!("{}{path}", url.trim_end_matches('/')) };
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_millis(MIRROR_CONNECT_MS))
+        .timeout(std::time::Duration::from_millis(MIRROR_READ_MS))
+        .redirects(0)
+        .user_agent("ARCADE-mirror/1")
+        .build();
+    let down = || {
+        MIRROR_DOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(mirror_host(url), Instant::now());
+    };
+    let r = match agent.get(&full).call() {
+        Ok(r) if r.status() == 200 => r,
+        Ok(_) | Err(ureq::Error::Status(..)) => return None, // answered, just not this path: still up
+        Err(_) => {
+            down();
+            return None;
+        }
+    };
+    let ctype = mirror_type(r.content_type(), path)?;
+    let mut body = Vec::new();
+    if std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), MIRROR_MAX + 1), &mut body).is_err() {
+        down();
+        return None;
+    }
+    if body.len() as u64 > MIRROR_MAX {
+        return None;
+    }
+    if ctype.starts_with("text/html") || ctype.starts_with("text/css") {
+        body = mirror_rewrite(&String::from_utf8_lossy(&body), &origin, base).into_bytes();
+    }
+    Some((ctype, body))
 }
 
 // ---------------- /content/<inscription id> ----------------
@@ -751,15 +963,28 @@ fn content_at(node: &Node, id: &str, ask: bool, depth: u32) -> Option<(String, V
     static KEPT: Mutex<Option<(usize, HashMap<String, (String, Vec<u8>)>)>> = Mutex::new(None);
     static SAID: Mutex<Option<(usize, HashMap<String, (Instant, String, Vec<u8>, usize)>)>> = Mutex::new(None);
     if let Some((ct, b)) = KEPT.lock().unwrap().as_ref().and_then(|k| k.1.get(&id).cloned()) {
+        used(&id, None);
         return Some((ct, b, Vouched::Chain));
     }
     if let Some((at, ct, b, n)) = SAID.lock().unwrap().as_ref().and_then(|k| k.1.get(&id).cloned()) {
         if at.elapsed().as_secs() < SAID_SECS {
+            used(&id, None);
             return Some((ct, b, Vouched::Holders(n)));
         }
     }
     let here = keeps(node, "ord");
-    let mut got = here.iter().find_map(|p| ord::content(&node.chain, p, &id).ok()).map(|(ct, b)| (ct, b, Vouched::Chain));
+    let mut from: Option<&'static ChainParams> = None;
+    let mut got = match arcade_item(node, &id) {
+        Some(x) => {
+            from = arc_names_chain();
+            Some(x)
+        }
+        None => here.iter().find_map(|p| ord::content(&node.chain, p, &id).ok().map(|x| (p, x))).map(|(p, x)| {
+            from = Some(*p);
+            x
+        }),
+    }
+    .map(|(ct, b)| (ct, b, Vouched::Chain));
     if got.is_none() && ask {
         let seen = SEEN.lock().unwrap().as_ref().and_then(|m| m.get(&id).copied());
         let mut list: Vec<&'static ChainParams> = seen.into_iter().collect();
@@ -776,10 +1001,19 @@ fn content_at(node: &Node, id: &str, ask: bool, depth: u32) -> Option<(String, V
             .into_iter()
             .filter_map(|(p, r)| Some((p, r.ok()?)))
             .collect();
-        got = answers.iter().find_map(|(p, r)| checked(node, p, &id, r, depth));
+        for (p, r) in &answers {
+            if let Some(g) = checked(node, p, &id, r, depth) {
+                from = Some(*p);
+                got = Some(g);
+                break;
+            }
+        }
         if got.is_none() {
             got = compared(node, &id, &answers, depth);
         }
+    }
+    if got.is_some() && depth == 0 {
+        used(&id, from);
     }
     match &got {
         Some((ct, body, Vouched::Chain)) => {
@@ -911,6 +1145,21 @@ fn compared(node: &Node, id: &str, answers: &[(&'static ChainParams, Value)], de
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mirror_stays_inside_the_arcade() {
+        let base = "/site/arctest/arcade.arcade";
+        let page = r#"<a href="/docs/">d</a><img src='/img/a.png'><link href="https://arcade-nodes.com/s.css"><script src="//cdn.x/y.js"></script><a href="https://other.org/">o</a><style>b{background:url(/img/b.png)}</style><a href="rel.html">r</a>"#;
+        let out = mirror_rewrite(page, "https://arcade-nodes.com", base);
+        assert_eq!(out, r#"<a href="/site/arctest/arcade.arcade/docs/">d</a><img src='/site/arctest/arcade.arcade/img/a.png'><link href="/site/arctest/arcade.arcade/s.css"><script src="//cdn.x/y.js"></script><a href="https://other.org/">o</a><style>b{background:url(/site/arctest/arcade.arcade/img/b.png)}</style><a href="rel.html">r</a>"#);
+        assert_eq!(mirror_type("text/html; charset=UTF-8", "/"), Some("text/html; charset=utf-8"));
+        assert_eq!(mirror_type("application/octet-stream", "/f.woff2"), Some("font/woff2"));
+        assert_eq!(mirror_type("application/x-msdownload", "/x.exe"), None);
+        assert_eq!(sites::mirror_url("https://arcade-nodes.com/"), Some("https://arcade-nodes.com/".into()));
+        for bad in ["http://arcade-nodes.com/", "https://u@h.com/", "https://h.com/?a=1", "https:///x", "javascript:alert(1)"] {
+            assert_eq!(sites::mirror_url(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn an_app_page_is_a_door() {

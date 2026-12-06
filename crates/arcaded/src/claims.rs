@@ -243,6 +243,11 @@ pub(crate) fn arc_coins(node: &Node, p: &ChainParams, script: &[u8]) -> Vec<Utxo
         if crate::arcsvc::spender(&op).is_some() || !crate::arcsvc::unspent(&op) {
             continue;
         }
+        // A coin carrying .arcade names or site records (arcade_ledger::arcnames) moves them when spent: only a name
+        // send spends it.
+        if arcade_ledger::arcnames::runs_on(p) && !arcade_ledger::arcnames::on_coin(&node.chain, p.chain_no, &op.txid.to_hex(), op.vout).is_empty() {
+            continue;
+        }
         if let Ok(Some(coin)) = node.chain.coin(p, &op) {
             if coin.coinbase && coin.height + p.coinbase_maturity > tip {
                 continue;

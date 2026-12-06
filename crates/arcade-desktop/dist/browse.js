@@ -70,12 +70,14 @@
   }
   // The drop-down's chains: those a name can be looked up on (explorer.browse_sites "chains").
   let chainsShown = false;
+  const chainNames = {};
   async function chainList(given) {
     if (chainsShown) return;
     let list = given;
     if (!list) { try { list = (await api("explorer.browse_sites", { limit: 1 })).chains; } catch { return; } }
     if (!list || !list.length || chainsShown) return;
     chainsShown = true;
+    for (const c of list) chainNames[c.key] = c.name;
     $("b-chain").append(...list.map((c) => h("option", { value: c.key }, `${c.name} (${c.key}:)`)));
     syncChain();   // only the drop-down: the address box may hold something being typed
   }
@@ -179,7 +181,7 @@
       row("Holder", r.holder ? h("span", { class: "link mono", title: r.holder, onclick: explorerAt("address", r.holder, ck) }, shortId(r.holder)) : ""),
       row("Name claim", r.claim ? ilink(typeof r.claim === "string" ? r.claim : r.claim.id, ck) : ""),
       row("Site record", r.page ? ilink(r.page, ck, r.number != null ? `#${fmtN(r.number)}` : null) : ""),
-      row("This page", r.inscription ? ilink(r.inscription, ck) : r.kind ? h("span", {}, r.kind === "app" ? "an App Store app" : r.kind === "text" ? "text in the record" : "HTML in the record") : ""),
+      row("This page", r.inscription ? ilink(r.inscription, ck) : r.kind ? h("span", {}, r.kind === "app" ? "an App Store app" : r.kind === "mirror" ? "a live mirror" : r.kind === "text" ? "text in the record" : "HTML in the record") : ""),
       r.inscription ? row("Bytes", trust(r.inscription)) : "",
       pages.length ? h("div", { class: "b-pages" }, h("div", { class: "faint" }, "Other pages"), ...pages.map((p) => h("span", { class: "link mono", onclick: () => go(`${ck ? ck + ":" : ""}${r.name}${p === "/" ? "" : p}`) }, p))) : "",
       r.name ? h("button", { class: "small", onclick: explorerAt("name", r.name, ck) }, "Name in the Explorer") : "");
@@ -195,10 +197,59 @@
       remember(cur, r.name);
       return;
     }
-    const path = r.inscription ? `/content/${r.inscription}` : r.url;
-    view.replaceChildren(frame(path, r.title || r.name));
+    // A live mirror loads through /site (live first, its inscribed copy when the live site doesn't answer).
+    const path = r.kind === "mirror" ? r.url : r.inscription ? `/content/${r.inscription}` : r.url;
+    const f = frame(path, r.title || r.name);
+    const n = chainNotice(r, ck);
+    view.replaceChildren(...(n ? [n.box] : []), f);
+    if (n) {
+      // What the page loads, as the arcade serves it: asked a few times while it loads.
+      for (const ms of [1500, 4000, 10000]) setTimeout(() => { if (!stale()) n.used(); }, ms);
+      if (r.kind === "mirror") f.addEventListener("load", () => { if (!stale()) n.live(); }, { once: true });
+    }
     remember(cur, r.title || r.name);
     paintBar(path);
+  }
+
+  // ---------- the chain notice ----------
+  // Above every site page (not in All chains, where every chain is asked for on purpose): the chain its name is held on
+  // (another chain's same name can be someone else's), every other chain its content came from, red when the site's
+  // record lists its chains and that one isn't among them, and for a live mirror whether it is live web or its
+  // inscribed copy.
+  const host = (u) => String(u || "").replace(/^https:\/\//, "").split("/")[0];
+  function chainNotice(r, ck) {
+    if (/^all:/i.test(cur || "") || !ck) return null;
+    const declared = Array.isArray(r.chains_declared) ? r.chains_declared : null;
+    const chips = h("span", { class: "b-notice-chips" });
+    const liveNote = h("span", { class: "b-live" });
+    const showLive = (m) => {
+      if (!m) return;
+      liveNote.className = "b-live" + (m.live ? "" : " off");
+      liveNote.textContent = m.live ? `Live from ${host(m.url)}: the web, not the chain.` : `${host(m.url)} didn't answer: its inscribed copy.`;
+    };
+    showLive(r.kind === "mirror" && r.mirror);
+    const box = h("div", { class: "b-notice", role: "note" },
+      h("span", {}, "Name held on ", h("b", {}, chainNames[ck] || ck), ". "),
+      h("span", { class: "faint" }, "The same name on another chain can be someone else's. "),
+      liveNote, chips);
+    const seen = new Set();
+    return {
+      box,
+      used: async () => {
+        let u;
+        try { u = await api("explorer.browse_used", { since: r.now || 0 }); } catch { return; }
+        for (const k of u.chains || []) {
+          if (k === ck || seen.has(k)) continue;
+          seen.add(k);
+          const listed = !declared || declared.includes(k);
+          chips.append(h("span", { class: "chip" + (listed ? "" : " b-red"), title: listed ? "This page loads content from this chain too." : "The site's record doesn't list this chain among those it loads from." },
+            listed ? `also from ${chainNames[k] || k}` : `${chainNames[k] || k}: not listed by the site`));
+        }
+      },
+      live: async () => {
+        try { const again = await api("explorer.browse", ck ? { address: r.name + (r.path && r.path !== "/" ? r.path : ""), chain: ck } : { address: r.name }); showLive(again.mirror); } catch { /* left as it was */ }
+      },
+    };
   }
 
   // ---------- one name on every chain ("All chains") ----------
@@ -266,28 +317,39 @@
     const placeList = (title, list, empty) => h("div", { class: "b-places" }, h("h3", {}, title),
       list.length ? h("div", {}, ...list.map((a) => h("div", { class: "b-place" }, h("span", { class: "link mono", onclick: () => go(a) }, a)))) : h("div", { class: "faint" }, empty));
     info.replaceChildren(placeList("Bookmarks", marks, "None yet: ☆ keeps a page here."), placeList("Visited", seen.map((s) => s.a), "Nothing yet."));
-    if (!dir || Date.now() - dirAt > 60000) {
-      try { dir = await api("explorer.browse_sites", { limit: 200 }); dirAt = Date.now(); chainList(dir.chains); }
-      catch (e) { if (stale()) return; dir = null; view.replaceChildren(note(`The directory of sites isn't readable right now: ${e.message || e}`)); return; }
-    }
-    if (stale()) return;
-    const names = dir.names || [];
-    const filter = h("input", { class: "b-filter", placeholder: `Filter ${fmtN(dir.total)} sites…`, autocomplete: "off", spellcheck: "false" });
+    // A page of the directory at a time, filtered by the arcade (never the whole list here: there may be thousands).
+    const PER = 48;
+    const filter = h("input", { class: "b-filter", placeholder: "Filter sites…", autocomplete: "off", spellcheck: "false" });
     const grid = h("div", { class: "b-grid" });
-    const paint = () => {
-      const q = filter.value.trim().toLowerCase();
-      const hits = names.filter((n) => !q || String(n.name).includes(q) || String(n.title || "").toLowerCase().includes(q));
-      grid.replaceChildren(...(hits.length ? hits.map((n) => h("button", { class: "b-card", onclick: () => go(`${n.chain_key ? n.chain_key + ":" : ""}${n.name}`) },
-        h("b", {}, n.title || n.name), h("span", { class: "mono faint" }, n.name),
-        h("span", { class: "b-meta" }, h("span", { class: "chip" }, n.chain_key || n.chain), n.height ? h("span", { class: "faint" }, ` block ${fmtN(n.height)}`) : "")))
-        : [note(q ? "No site matches." : "No names have a site yet on the chains this arcade reads.")]));
+    const more = h("button", { class: "small b-more", hidden: true }, "More sites");
+    const count = h("span", { class: "faint" });
+    let q = "", next = 0, asked = 0;
+    const card = (n) => h("button", { class: "b-card", onclick: () => go(`${n.chain_key ? n.chain_key + ":" : ""}${n.name}`) },
+      h("b", {}, n.title || n.name), h("span", { class: "mono faint" }, n.name),
+      h("span", { class: "b-meta" }, h("span", { class: "chip" }, n.chain_key || n.chain), n.height ? h("span", { class: "faint" }, ` block ${fmtN(n.height)}`) : ""));
+    const load = async (fresh) => {
+      const mine = ++asked;
+      if (fresh) next = 0;
+      let d;
+      try { d = await api("explorer.browse_sites", { limit: PER, offset: next, q }); }
+      catch (e) { if (stale() || mine !== asked) return; grid.replaceChildren(note(`The directory of sites isn't readable right now: ${e.message || e}`)); return; }
+      if (stale() || mine !== asked) return;
+      chainList(d.chains);
+      const cards = (d.names || []).map(card);
+      if (fresh) grid.replaceChildren(...(cards.length ? cards : [note(q ? "No site matches." : "No names have a site yet on the chains this arcade reads.")]));
+      else grid.append(...cards);
+      next = d.next == null ? null : d.next;
+      more.hidden = next == null;
+      count.textContent = ` ${fmtN(d.total)} ${q ? "matching" : "sites"}`;
     };
-    filter.addEventListener("input", paint);
+    let wait = null;
+    filter.addEventListener("input", () => { clearTimeout(wait); wait = setTimeout(() => { q = filter.value.trim(); load(true); }, 300); });
+    more.onclick = () => { if (next != null) load(false); };
     view.replaceChildren(h("div", { class: "b-home" },
-      h("h2", { class: "x-h2" }, "Sites on chain names"),
+      h("h2", { class: "x-h2" }, "Sites on chain names", count),
       h("p", { class: "faint" }, "Every name with a site, on every chain this arcade reads or asks on the mesh, newest first. A site's pages are inscriptions; an app among them loads its other parts from the chain too."),
-      filter, grid));
-    paint();
+      filter, grid, more));
+    await load(true);
   }
 
   // A site's own links (a kit like the .dgb sites' asks with postMessage({arcadeBrowse: "name.ending/path"})): only from

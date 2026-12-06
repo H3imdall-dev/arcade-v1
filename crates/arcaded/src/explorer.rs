@@ -109,6 +109,10 @@ fn ctx<'a>(node: &'a Node, req: &Value) -> Result<Ctx<'a>, String> {
         // The ARCADE chain: its blocks, transactions and addresses, and the arcade ledger it always keeps (arcsvc
         // indexes it with every block: tags, profiles, tokens, inscriptions, apps).
         let mut ix = vec!["ledger".to_string()];
+        // .arcade names and their sites (ARCADE testnet only: arcade_ledger::arcnames).
+        if arcade_ledger::arcnames::runs_on(p) {
+            ix.push("names".to_string());
+        }
         if node.chain.addresses_on(p.chain_no).unwrap_or(false) {
             ix.push("addresses".to_string());
         }
@@ -456,7 +460,7 @@ pub fn handle_with(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     match cmd {
         "explorer.omni" | "explorer.omni_property" | "explorer.omni_tx" | "explorer.omni_block" | "explorer.omni_address" => return crate::omnisvc::answer(node, cmd, req),
         // The Browse tab's names and sites (namesites.rs): every chain asked at once, so no one chain's context.
-        "explorer.browse" | "explorer.browse_sites" => return crate::namesites::browse(node, cmd, req),
+        "explorer.browse" | "explorer.browse_sites" | "explorer.browse_used" => return crate::namesites::browse(node, cmd, req),
         _ => {}
     }
     let mut out = answer(node, cmd, req, img_links);
@@ -1111,10 +1115,19 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
         }
         "explorer.site" => {
             x.need("names")?;
+            // .arcade names (ARCADE testnet: arcade_ledger::arcnames), else a coin chain's names index.
+            if arcade_ledger::arcnames::runs_on(x.p) {
+                let mut v = arcade_ledger::arcnames::site(&x.node.chain, x.p, &s("name").ok_or("give a name")?);
+                v["scanning"] = json!(false);
+                return Ok(v);
+            }
             crate::namesites::site_here(x.node, x.p, &s("name").ok_or("give a name")?)
         }
         "explorer.sites" => {
             x.need("names")?;
+            if arcade_ledger::arcnames::runs_on(x.p) {
+                return Ok(json!({"names": arcade_ledger::arcnames::directory(&x.node.chain, x.p), "scanning": false}));
+            }
             crate::namesites::directory_here(x.node, x.p, req["all"] == true)
         }
         "explorer.names" => {
