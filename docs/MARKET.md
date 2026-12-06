@@ -527,8 +527,9 @@ On test chains only, between two test arcades in a private network, from test ac
   swap already locked still claims and refunds. Offering them needs the lock's fee carried in the order, so
   both arcades agree on it (a versioned term, as `sized` was): not done yet.
   - The transactions swaps, inscription sends and token sends build (`swaps::build`) no longer pay at least
-    0.01 coin on every chain. That floor is kept on the Dogecoin family and the ARCADE chain; elsewhere the
-    transaction pays for its size at the chain's own rate (`coinsend::fee_policy`). An inscription send on
+    0.01 coin on every chain (since v0.1.206). That floor is the Dogecoin family's only; elsewhere, the ARCADE
+    chain included (its pool asks 0.001 ARCADE per kB by the byte, and a lock pays twice that: 44,800 units),
+    the transaction pays for its size at the chain's own rate (`coinsend::fee_policy`). An inscription send on
     Litecoin paid 1,000,000 sat for about 220 bytes; it now pays about 4,500.
   - The approval card for a swap order or take shows what the swap costs that side beyond what it gives, in
     the coin of the leg it locks (a maker's `give`, a taker's `get`): its lock transaction's fee, worked out

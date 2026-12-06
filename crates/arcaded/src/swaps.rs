@@ -523,9 +523,9 @@ pub(crate) fn build_keys(node: &Node, p: &ChainParams, keys: &[arcade_wallet::Se
     // The Dogecoin family's soft dust: each output under 0.01 adds 0.01 to the fee a peer asks before it relays the
     // transaction (the node's own RPC doesn't ask, so a short fee looks fine there and is dropped on the network).
     let soft = if soft_dust(p) { outs.iter().filter(|o| o.value > 0 && o.value < SOFT_DUST).count() as u64 * SOFT_DUST } else { 0 };
-    // The 0.01 least fee is the Dogecoin family's and the ARCADE chain's (what their peers relay). On Bitcoin and
-    // Litecoin, whose inscriptions sit on SegWit and Taproot addresses this can now send from, it would be 0.01 BTC
-    // or LTC a send: there the size and the chain's fee policy set the fee.
+    // The 0.01 least fee is the Dogecoin family's (what its peers relay), see fee_floor. On Bitcoin and Litecoin,
+    // whose inscriptions sit on SegWit and Taproot addresses this can now send from, it would be 0.01 BTC or LTC a
+    // send: there, and on the ARCADE chain, the size and the chain's fee policy set the fee.
     let fee = |n: usize| arcade_wallet::tx::fee_for_size(p, size(n), per_kb).max(fee_floor(p)) + soft;
     for c in sorted {
         if have >= need + fee(ins.len()) + dust {
@@ -551,11 +551,13 @@ pub(crate) fn build_keys(node: &Node, p: &ChainParams, keys: &[arcade_wallet::Se
 }
 
 /// The least [`build`] pays the network on `p`: 0.01 coin where that is the chain's own size of fee (the Dogecoin
-/// family's 0.01 per started kB, and the ARCADE chain's lock steps), nothing elsewhere: there the transaction pays
-/// for its size at the chain's own rate (crate::coinsend::fee_policy). Before 2026-12-04 it was 0.01 coin on every
-/// chain, so a swap lock or an inscription send on Bitcoin or Litecoin paid 1,000,000 sat where 4,480 was due.
+/// family's 0.01 per started kB), nothing elsewhere: there the transaction pays for its size at the chain's own rate
+/// (crate::coinsend::fee_policy). Before v0.1.206 it was 0.01 coin on every chain, so a swap lock or an inscription
+/// send on Bitcoin or Litecoin paid 1,000,000 sat where 4,480 was due. The ARCADE chain has no such floor either: its
+/// pool asks params::MIN_FEE_PER_KB by the byte (arcade-arc pool.rs), and every other send on it pays twice that, so
+/// a lock there pays 44,800 for its 224 bytes, not 1,000,000.
 pub(crate) fn fee_floor(p: &ChainParams) -> u64 {
-    if soft_dust(p) || by_height(p) { STEP_FEE / 3 } else { 0 }
+    if soft_dust(p) { STEP_FEE / 3 } else { 0 }
 }
 
 /// Whether a swap may lock on `p`. A lock holds htlc::SPEND_FEE (0.01 coin) for its claim or refund and both sides
@@ -579,8 +581,9 @@ pub(crate) fn lock_cost(node: &Node, leg: &Value) -> u64 {
     let step = |ins: u64, outs: u64| arcade_wallet::tx::fee_for_size(p, 10 + 148 * ins + 32 * outs + 34, per_kb).max(fee_floor(p));
     match leg["kind"].as_str().unwrap_or("") {
         "coin" => step(1, 1) + htlc::SPEND_FEE,
-        // The inscription's coin and a fee coin in; the reserve is the claim's fee.
-        "ord" => step(2, 2) + RESERVE,
+        // The inscription's coin and a fee coin in; the reserve is the claim's fee. On the Dogecoin family the
+        // inscription's coin, under 0.01 as they nearly all are, adds the soft-dust 0.01 to the lock's fee (build_keys).
+        "ord" => step(2, 2) + if soft_dust(p) { SOFT_DUST } else { 0 } + RESERVE,
         // The ledger lock's coin, less the receiver's output.
         "token" => step(1, 2) + LEDGER_COIN - htlc::DUST,
         // The transfer note, the funding step (its small note output pays the soft-dust 0.01), the reveal, the reserve.
@@ -2163,9 +2166,21 @@ mod fee_tests {
             assert_eq!(paid, 4_480, "{key}");
         }
         assert_eq!(lock_fee(&t.node, "doge"), (1_000_000, 1_000_000));
+        // The ARCADE chain: no 0.01 floor (its pool asks MIN_FEE_PER_KB by the byte); a lock pays twice the pool's
+        // least for its size, and swaps go on there.
         let arc = arcade_arc::store::chain_params(&arcade_arc::params::TESTNET, &Hash256::ZERO);
-        assert_eq!(fee_floor(arc), 1_000_000);
+        assert_eq!(fee_floor(arc), 0);
         assert!(fee_rule_ok(arc).is_ok());
+        let sk = arcade_wallet::SecretKey::from_slice(&[7; 32]).unwrap();
+        let own = p2pkh_of(&PublicKey::from_secret_key(SECP256K1, &sk));
+        let coin = Utxo { outpoint: OutPoint { txid: Hash256([9; 32]), vout: 0 }, value: 100_000_000, script: own.clone() };
+        let mut lock = vec![0xa9, 0x14];
+        lock.extend_from_slice(&[3; 20]);
+        lock.push(0x87);
+        let tx = build(&t.node, arc, &sk, vec![], vec![coin], vec![TxOutSpec { value: 100_000 + htlc::SPEND_FEE, script: lock }], &own).unwrap();
+        let paid = 100_000_000 - tx.outputs.iter().map(|o| o.value).sum::<u64>();
+        assert_eq!(paid, 44_800);
+        assert!(paid * 1_000 >= arcade_arc::params::MIN_FEE_PER_KB * tx.encode_legacy().len() as u64);
     }
 
     /// No swap starts on a chain where a lock's fixed 0.01-coin claim fee is not the chain's own size of fee.
@@ -2198,7 +2213,9 @@ mod fee_tests {
         let t = crate::sitesvc::tests::setup();
         let leg = |chain: &str, kind: &str| json!({"chain": chain, "kind": kind, "asset": "x", "amount": "100000"});
         assert_eq!(lock_cost(&t.node, &leg("doge", "coin")), 1_000_000 + htlc::SPEND_FEE);
-        assert_eq!(lock_cost(&t.node, &leg("doge", "ord")), 1_000_000 + RESERVE);
+        // An inscription's lock: its small coin as an output adds the soft-dust 0.01 to the 0.01 fee (as build pays).
+        assert_eq!(lock_cost(&t.node, &leg("doge", "ord")), 1_000_000 + SOFT_DUST + RESERVE);
+        assert_eq!(lock_cost(&t.node, &leg("dgb", "ord")), 404_000 + RESERVE);
         assert!(lock_cost(&t.node, &leg("dgb", "coin")) > htlc::SPEND_FEE);
         let place = json!({"op": "swap_place", "give": leg("doge", "coin"), "get": leg(t.p.key, "coin")});
         assert_eq!(crate::marketsvc::build_request(&t.node, &place, false).unwrap().1, 2_000_000);
