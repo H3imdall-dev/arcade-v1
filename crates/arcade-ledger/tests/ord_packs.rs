@@ -195,6 +195,8 @@ fn chain() -> (Chain, Vec<OutPoint>) {
 fn indexer(packs: bool) -> OrdIndexer {
     let mut ix = OrdIndexer::new(RIDERS);
     ix.packs_from = packs.then_some(0);
+    // Small pages, so a split reads its members across many of them (review of #91, point 6).
+    ix.member_page = 97;
     ix
 }
 
@@ -328,4 +330,66 @@ fn a_packed_bulk_build_equals_its_walk() {
         assert!(g == w, "a row of {t} differs");
     }
     assert!(journals(&db, c, tip) == want_j, "the journals differ");
+}
+
+/// `ord::inscription()` (explorer pages and owner columns, site claims, D://, name owners, shares) tells the same
+/// place and owner on a packed index as on a per-inscription one, packed members included (review of #91, point 4).
+#[test]
+fn inscription_tells_the_same_on_a_plain_and_a_packed_index() {
+    let (ch, _) = chain();
+    let p = ch.p;
+    let c = p.chain_no;
+    // Up to just after the split: one pack of 1,300 and a second of 1,200 are formed then, with loose ones beside them.
+    let upto = 7;
+    let (_d1, plain, _) = walk(&ch, false, upto);
+    let (_d2, packed, _) = walk(&ch, true, upto);
+    let mut members = 0;
+    let mut checked = 0;
+    for (k, _) in plain.scan_all(ord::IDS).unwrap() {
+        let iid: [u8; 36] = k[2..].try_into().unwrap();
+        let id = ord::iid_str(&iid);
+        let (a, b) = (ord::inscription(&plain, p, &id).unwrap(), ord::inscription(&packed, p, &id).unwrap());
+        assert_eq!((&a["at"], &a["owner"]), (&b["at"], &b["owner"]), "{id}");
+        if !a["at"].is_null() {
+            checked += 1;
+        }
+        let row = packed.store(c).read(|r| r.get(ord::AT, &k)).unwrap().unwrap_or_default();
+        if matches!(ordpack::parse_at(&row), Some(ordpack::At::Packed { .. })) {
+            members += 1;
+            assert!(b["owner"].is_string(), "a packed member has an owner: {id}");
+        }
+    }
+    assert!(members >= 2_000, "packed members checked: {members}");
+    assert!(checked > members);
+}
+
+/// The block packs start at marks the index (ordpack::MARKER, in `ord.v1.state`): an index that recorded packs from
+/// there has it, a per-inscription one hasn't, and unwinding below the height takes it away (review of #91, point 5).
+#[test]
+fn the_pack_height_marks_the_index() {
+    let (ch, _) = chain();
+    let p = ch.p;
+    let c = p.chain_no;
+    let marker = |db: &ChainDb| db.store(c).read(|r| r.get(ord::STATE, &[&c.to_be_bytes()[..], ordpack::MARKER].concat())).unwrap();
+    let from = |packs: Option<u32>, upto: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+        let mut ix = OrdIndexer::new(RIDERS);
+        ix.packs_from = packs;
+        db.add_indexer(c, Arc::new(ix)).unwrap();
+        db.connect_blocks(p, &ch.blocks[..upto]).unwrap();
+        (dir, db)
+    };
+    let (_a, db) = from(Some(4), 8);
+    assert_eq!(marker(&db), Some(4u32.to_be_bytes().to_vec()));
+    let (_b, before) = from(Some(4), 4);
+    assert_eq!(marker(&before), None, "not reached yet");
+    let (_c, plain) = from(None, 8);
+    assert_eq!(marker(&plain), None, "a per-inscription index has none");
+    while db.tip(c).unwrap().unwrap().height >= 4 {
+        db.disconnect_tip(c).unwrap();
+    }
+    assert_eq!(marker(&db), None, "unwound below the height");
+    db.connect_blocks(p, &ch.blocks[4..8]).unwrap();
+    assert_eq!(marker(&db), Some(4u32.to_be_bytes().to_vec()));
 }

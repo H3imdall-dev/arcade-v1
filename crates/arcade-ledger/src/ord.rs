@@ -31,6 +31,9 @@ pub const INSC: &str = "ord.v1.insc";
 pub const NUM: &str = "ord.v1.num";
 pub const PENDING: &str = "ord.v1.pending";
 pub const AT: &str = "ord.v1.at";
+
+/// Member rows read at a time when a pack splits (crate::ordpack): about 0.5 MB a page.
+const MEMBER_PAGE: usize = 4_096;
 pub const LOC: &str = "ord.v1.loc";
 pub const BLOCK: &str = "ord.v1.block";
 pub const STATE: &str = "ord.v1.state";
@@ -400,6 +403,8 @@ pub struct OrdIndexer {
     /// The height packs start at (crate::ordpack), in place of the chain's scheduled one ([`crate::ordpack::packs_from`]):
     /// tests and measurements only.
     pub packs_from: Option<u32>,
+    /// Member rows read at a time when a pack splits ([`MEMBER_PAGE`]); tests set it small to split across pages.
+    pub member_page: usize,
 }
 
 impl OrdIndexer {
@@ -414,7 +419,7 @@ impl OrdIndexer {
                 _ => {}
             }
         }
-        OrdIndexer { hooks, groups: None, packs_from: None }
+        OrdIndexer { hooks, groups: None, packs_from: None, member_page: MEMBER_PAGE }
     }
 
     /// Shared storage: ord records for `ord_groups` and token ticks in `tok_groups` only
@@ -433,6 +438,14 @@ impl OrdIndexer {
     }
 
     /// Whether the block at `height` records packs (crate::ordpack). Bitcoin-kind ord never does yet.
+    /// The block packs start at marks the index as recording them (crate::ordpack::MARKER), in its own journal.
+    fn mark_packs(&self, l: &Logged, p: &ChainParams, height: u32) -> Result<()> {
+        if dialect(p) != Dialect::Ord && self.packs_from.or_else(|| crate::ordpack::packs_from(p)) == Some(height) {
+            l.put(STATE, &k(p.chain_no, crate::ordpack::MARKER), &height.to_be_bytes())?;
+        }
+        Ok(())
+    }
+
     fn packs_at(&self, p: &ChainParams, height: u32) -> bool {
         dialect(p) != Dialect::Ord && self.packs_from.or_else(|| crate::ordpack::packs_from(p)).is_some_and(|h| height >= h)
     }
@@ -905,6 +918,7 @@ impl Indexer for OrdIndexer {
         if dialect(ctx.params) == Dialect::Ord {
             return self.connect_ord(ctx.l, ctx.params, ctx.height, &hash, &ctx.block.txs, ctx.prevouts);
         }
+        self.mark_packs(ctx.l, ctx.params, ctx.height)?;
         let mut f = self.begin(ctx.l, ctx.params.chain_no)?;
         for (pos, tx) in ctx.block.txs.iter().enumerate() {
             if tx.is_coinbase() {
@@ -1095,30 +1109,48 @@ impl OrdIndexer {
             let keep = match (place(lo), place(hi)) {
                 (Some(a), Some(b)) if a == b => Some(a),
                 _ => {
-                    let mut members: Vec<(u64, [u8; 36], Option<usize>)> = Vec::new();
-                    for (key, _) in l.scan(MEMBER, &member_prefix(c, &id))? {
-                        if let Some((rel, iid)) = member_of(&key) {
-                            members.push((rel, iid, place((shift + rel as i128).max(0) as u64)));
-                        }
-                    }
+                    // Read a page of members at a time, twice: first to count where they land, then to take out the
+                    // ones that leave. Only the leavers are kept (they are placed below as loose ones); a pack of
+                    // millions never sits in memory whole (review of #91, point 6).
+                    let pre = member_prefix(c, &id);
                     let mut per: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
-                    for m in &members {
-                        if let Some(o) = m.2 {
-                            *per.entry(o).or_default() += 1;
+                    let mut after: Option<Vec<u8>> = None;
+                    loop {
+                        let (rows, next) = l.scan_page(MEMBER, &pre, after.as_deref(), self.member_page)?;
+                        for (key, _) in &rows {
+                            if let Some((rel, _)) = member_of(key) {
+                                if let Some(o) = place((shift + rel as i128).max(0) as u64) {
+                                    *per.entry(o).or_default() += 1;
+                                }
+                            }
+                        }
+                        match next {
+                            Some(n) => after = Some(n),
+                            None => break,
                         }
                     }
                     // The output with the most members keeps the pack (the first such, by output order).
                     let stay = per.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))).map(|(o, _)| *o);
                     let (mut nlo, mut nhi, mut count) = (u64::MAX, 0u64, 0u64);
-                    for (rel, iid, o) in members {
-                        if o.is_some() && o == stay {
-                            nlo = nlo.min(rel);
-                            nhi = nhi.max(rel);
-                            count += 1;
-                        } else {
-                            l.del(MEMBER, &member_key(c, &id, rel, &iid))?;
-                            carried.push(((shift + rel as i128).max(0) as u64, iid));
-                            from.entry(iid).or_insert(pk.txid);
+                    let mut after: Option<Vec<u8>> = None;
+                    loop {
+                        let (rows, next) = l.scan_page(MEMBER, &pre, after.as_deref(), self.member_page)?;
+                        for (key, _) in &rows {
+                            let Some((rel, iid)) = member_of(key) else { continue };
+                            let o = place((shift + rel as i128).max(0) as u64);
+                            if o.is_some() && o == stay {
+                                nlo = nlo.min(rel);
+                                nhi = nhi.max(rel);
+                                count += 1;
+                            } else {
+                                l.del(MEMBER, key)?;
+                                carried.push(((shift + rel as i128).max(0) as u64, iid));
+                                from.entry(iid).or_insert(pk.txid);
+                            }
+                        }
+                        match next {
+                            Some(n) => after = Some(n),
+                            None => break,
                         }
                     }
                     (pk.lo, pk.hi, pk.count) = (nlo, nhi, count);
@@ -1334,6 +1366,7 @@ impl Bulk for OrdIndexer {
             let (blk, prevouts) = (ctx.whole)()?;
             return self.connect_ord(ctx.l, p, ctx.height, &ctx.hash, &blk.txs, &prevouts);
         }
+        self.mark_packs(ctx.l, p, ctx.height)?;
         let mut f = self.begin(ctx.l, p.chain_no)?;
         for (pos, tx) in ctx.txs {
             if tx.is_coinbase() {
@@ -1371,14 +1404,10 @@ pub fn inscription(db: &ChainDb, p: &ChainParams, id: &str) -> Option<Value> {
     let iid = resolve(db, c, id)?;
     let mut v: Value = serde_json::from_slice(&db.ord_read(c, |o| o.insc(&iid)).ok()??).ok()?;
     v["id"] = json!(iid_str(&iid));
-    if let Some(at) = db.store(c).read(|r| r.get(AT, &k(c, &iid))).ok().flatten() {
-        let mut t = [0u8; 32];
-        t.copy_from_slice(&at[..32]);
-        let txid = Hash256(t);
-        let vout = be_u32(&at, 32);
-        let off = be_u64(&at, 36);
-        v["at"] = json!(format!("{}:{vout}:{off}", txid.to_hex()));
-        let op = arcade_chain::OutPoint { txid, vout };
+    // A packed member's place is its pack's coin and the pack's base plus its offset in the pack (crate::ordpack),
+    // read through [`place_of`] as every other reader does.
+    if let Some((op, off)) = db.store(c).read(|r| place_of(r, c, &iid)).ok().flatten() {
+        v["at"] = json!(format!("{}:{}:{off}", op.txid.to_hex(), op.vout));
         if let Ok(Some(coin)) = db.coin(p, &op) {
             v["owner"] = json!(crate::address::address_of(&coin.script, p));
         }
@@ -1617,17 +1646,33 @@ pub fn on_coin_at(db: &ChainDb, p: &ChainParams, op: &arcade_chain::OutPoint) ->
 pub fn location(db: &ChainDb, p: &ChainParams, id: &str) -> Option<(arcade_chain::OutPoint, u64)> {
     let c = p.chain_no;
     let iid = resolve(db, c, id)?;
-    db.store(c)
-        .read(|r| {
-            Ok(match r.get(AT, &k(c, &iid))?.as_deref().and_then(parse_at) {
-                Some(crate::ordpack::At::Loose { txid, vout, off }) => Some((OutPoint { txid, vout }, off)),
-                Some(crate::ordpack::At::Packed { id, rel }) => {
-                    r.get(PACK, &pack_key(c, &id))?.and_then(|v| Pack::decode(&v)).map(|pk| (OutPoint { txid: pk.txid, vout: pk.vout }, pk.offset(rel)))
-                }
-                None => None,
-            })
-        })
-        .ok()?
+    db.store(c).read(|r| place_of(r, c, &iid)).ok()?
+}
+
+/// Whether this arcade's ord rows up to height `last` are in the form the chain's schedule says
+/// (crate::ordpack::PACKS_FROM): always below the pack height; from it, only when the index recorded packs from
+/// that very height ([`crate::ordpack::MARKER`]). An index an older release carried past the height holds
+/// per-inscription rows there; it answers right, but its journals from the height differ from every packed
+/// one, so it must not seal, offer or judge ord segments there until its ord index is rebuilt from the height.
+pub fn packed_rows_ok(db: &ChainDb, p: &ChainParams, last: u64) -> bool {
+    let Some(h) = crate::ordpack::packs_from(p) else { return true };
+    if last < h as u64 || dialect(p) == Dialect::Ord {
+        return true;
+    }
+    let c = p.chain_no;
+    db.store(c).read(|r| r.get(STATE, &k(c, crate::ordpack::MARKER))).ok().flatten().is_some_and(|v| v.len() == 4 && be_u32(&v, 0) == h)
+}
+
+/// Where inscription `iid` is now, loose or packed: (its coin, its offset in the coin). The one reader of
+/// `ord.v1.at` outside the indexer: a packed member's row is not a place by itself (crate::ordpack).
+pub fn place_of(r: &arcade_store::ReadTxn, c: u16, iid: &[u8; 36]) -> Result<Option<(OutPoint, u64)>> {
+    Ok(match r.get(AT, &k(c, iid))?.as_deref().and_then(parse_at) {
+        Some(crate::ordpack::At::Loose { txid, vout, off }) => Some((OutPoint { txid, vout }, off)),
+        Some(crate::ordpack::At::Packed { id, rel }) => {
+            r.get(PACK, &pack_key(c, &id))?.and_then(|v| Pack::decode(&v)).map(|pk| (OutPoint { txid: pk.txid, vout: pk.vout }, pk.offset(rel)))
+        }
+        None => None,
+    })
 }
 
 /// Whether an output carries an inscription, or a piece of an unfinished one (the next piece

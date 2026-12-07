@@ -461,6 +461,28 @@ impl Overlay {
     }
 
     /// The overlay's rows under `prefix`, in key order.
+    /// The overlay's rows under `prefix` after `after` (all of them from the prefix when None), at most `limit`, in
+    /// key order (frozen rows under its own). The first `limit` keys of a union are each among the first `limit` of
+    /// its side, so each side is cut at `limit` before they are merged.
+    fn range_page(&self, table: &str, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let lo = match after {
+            Some(a) => Excluded(a.to_vec()),
+            None => Included(prefix.to_vec()),
+        };
+        let under = |t: &BTreeMap<Vec<u8>, Option<Vec<u8>>>| -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+            t.range((lo.clone(), Unbounded)).take_while(|(k, _)| k.starts_with(prefix)).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let own = self.tables.borrow().get(table).map(under).unwrap_or_default();
+        let frozen = self.frozen.borrow().as_ref().and_then(|f| f.get(table)).map(under).unwrap_or_default();
+        if frozen.is_empty() {
+            return own;
+        }
+        let mut m: BTreeMap<Vec<u8>, Option<Vec<u8>>> = frozen.into_iter().collect();
+        m.extend(own);
+        m.into_iter().take(limit).collect()
+    }
+
     fn range(&self, table: &str, prefix: &[u8]) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
         let under = |t: &BTreeMap<Vec<u8>, Option<Vec<u8>>>| -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
             t.range(prefix.to_vec()..).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -721,6 +743,37 @@ impl<'a, 'db> Logged<'a, 'db> {
                     };
                 }
                 Ok(m.into_iter().collect())
+            }
+        }
+    }
+
+    /// One page of the rows under `prefix` after the key `after` (from the prefix's first when None), in key order:
+    /// at most about `limit` rows, and the key to go on after (None once the prefix is read to its end). For a
+    /// prefix too big to read at once (a pack's members, crate::ordpack in arcade-ledger). A page may hold fewer
+    /// rows than `limit` (rows the overlay deleted) and still not be the last.
+    pub fn scan_page(&self, table: &str, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>)> {
+        let limit = limit.max(1);
+        match self.under {
+            Under::Store(w) => {
+                let rows = w.scan_after(table, prefix, after, limit)?;
+                let next = if rows.len() == limit { rows.last().map(|r| r.0.clone()) } else { None };
+                Ok((rows, next))
+            }
+            Under::Over(r, o) => {
+                let over = o.range_page(table, prefix, after, limit);
+                let look = o.scan_store(table, prefix);
+                let stored = if look {
+                    o.scans.set(o.scans.get() + 1);
+                    o.count_read(table, 2);
+                    r.scan_after(table, prefix, after, limit)?
+                } else {
+                    Vec::new()
+                };
+                let mut m: BTreeMap<Vec<u8>, Option<Vec<u8>>> = stored.into_iter().map(|(k, v)| (k, Some(v))).collect();
+                m.extend(over);
+                let keys: Vec<(Vec<u8>, Option<Vec<u8>>)> = m.into_iter().take(limit).collect();
+                let next = if keys.len() == limit { keys.last().map(|r| r.0.clone()) } else { None };
+                Ok((keys.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect(), next))
             }
         }
     }

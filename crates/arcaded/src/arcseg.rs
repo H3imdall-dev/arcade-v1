@@ -585,6 +585,17 @@ pub fn spans(c: u16, family: u8, full: u64) -> Vec<Span> {
 
 /// A segment's (bytes, root), made from the stored units (and kept).
 pub fn root_of(node: &Node, p: &ChainParams, family: u8, first: u64, last: u64) -> Option<(u64, Hash)> {
+    // Ord rows an older release wrote past the chain's pack height are per-inscription where every packed index has
+    // packs: no root of them, so this arcade neither seals, offers nor judges those segments until its ord index is
+    // rebuilt from that height (arcade_ledger::ord::packed_rows_ok; review of #91, point 5).
+    if family == segment::FAMILY_ORD && !arcade_ledger::ord::packed_rows_ok(&node.chain, p, last) {
+        static TOLD: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+        if TOLD.lock().unwrap_or_else(|e| e.into_inner()).insert(p.chain_no) {
+            let h = arcade_ledger::ordpack::packs_from(p).unwrap_or(0);
+            eprintln!("arc: {} ord: this arcade's ord index went past block {h} before it recorded packs (an older release built it), so its ord segments from {h} are not sealed or judged here; remove and add the ord index to rebuild it", p.key);
+        }
+        return None;
+    }
     if let Some(hit) = cut_root(p, family, first, last) {
         return Some(hit);
     }

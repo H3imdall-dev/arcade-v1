@@ -211,6 +211,13 @@ impl Catalog {
         if !segment::family_at(&self.net, e.family, height) {
             return Err(no("catalog entry: no such family"));
         }
+        // Packed ord rows (arcade_ledger::ordpack) are listed from rules version 9 only (params::rules_v9).
+        if e.family == segment::FAMILY_ORD
+            && !params::rules_v9(&self.net, height)
+            && arcade_chain::params::ord_packs_from(&e.chain).is_some_and(|h| e.last >= h as u64)
+        {
+            return Err(no("catalog entry: packed ord rows are listed from rules version 9"));
+        }
         if !segment::whole_ranges(e.first, e.last) {
             return Err(no("catalog entry: not whole ranges"));
         }
@@ -576,6 +583,33 @@ pub(crate) mod tests {
             assert!(light_family(&NET4, f, 10));
             assert!((0..1_000_000).step_by(997).all(|h| !light_family(&MAINNET, f, h) || raw));
         }
+    }
+
+    #[test]
+    fn packed_ord_segments_are_listed_from_rules_version_9_only() {
+        const NET8: Net = Net { rules: &[(3, 0), (4, 1), (8, 5)], ..TESTNET };
+        const NET9: Net = Net { rules: &[(3, 0), (4, 1), (8, 5), (9, 10)], ..TESTNET };
+        let h = arcade_chain::params::ord_packs_from("doge").unwrap() as u64;
+        let ord = |net: &Net, chain: &str, range: u64| {
+            let mut e = entry_on(net, &secret(1), chain, range, range, just_full(1), 1);
+            e.family = segment::FAMILY_ORD;
+            e.sig = block::sign(&secret(1), &e.message(net));
+            e
+        };
+        let packed = || no("catalog entry: packed ord rows are listed from rules version 9");
+        let offer = |net: Net, e: &CatalogEntry, at: u64| Catalog::new(net, FULL).apply(&[Item::CatalogEntry(e.clone())], at, &held());
+        // Dogecoin's ord from the pack height: refused below version 9, taken from it.
+        let first_packed = h / RANGE;
+        assert_eq!(offer(NET8, &ord(&NET8, "doge", first_packed), 9), Err(packed()));
+        assert_eq!(offer(NET9, &ord(&NET9, "doge", first_packed), 9), Err(packed()));
+        // From it, and below the pack height or on a chain without packs, this rule refuses nothing (a lone entry this
+        // far up is still refused as not the chain's next segment; that rule is the catalog's own).
+        assert_ne!(offer(NET9, &ord(&NET9, "doge", first_packed), 10), Err(packed()));
+        assert_ne!(offer(NET8, &ord(&NET8, "doge", first_packed - 1), 9), Err(packed()));
+        assert_ne!(offer(NET8, &ord(&NET8, "pep", first_packed), 9), Err(packed()));
+        assert!(offer(NET8, &ord(&NET8, "doge", 0), 9).is_ok(), "the first segment below it is taken as before");
+        // A release before this one knows version 8 at most: it stops at version 9's first block.
+        assert_eq!(params::RULES_KNOWN, 9);
     }
 
     #[test]
