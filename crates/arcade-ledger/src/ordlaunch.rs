@@ -10,7 +10,7 @@
 //!   it). **Maker**: the address the commit transaction's first input spent from (the commit is what the first reveal's
 //!   input 0 spends; only that address's key signs it). A launch counts when its maker is the manifest's maker. Not
 //!   the creator: anybody can inscribe a launch to the manifest's creator (security review 2026-12-07).
-//! - **Payment**: the mint's last reveal transaction pays at least `price` to `pay` in outputs other than output 0
+//! - **Payment**: the mint's last reveal transaction pays at least `price` to `pay` (any address kind, SegWit as bech32) in outputs other than output 0
 //!   (the one that holds the mint).
 //! - **Holder** for `per`: the mint's creator.
 //! - **Which item**: sha256(hash of the block the mint is in ‖ the mint's txid), as on ARCADE.
@@ -121,7 +121,7 @@ fn reveal(db: &ChainDb, p: &ChainParams, row: &Value) -> Option<Tx> {
 }
 
 fn creator(p: &ChainParams, tx: &Tx) -> Option<String> {
-    tx.outputs.first().and_then(|o| address::address_of(&o.script_pubkey, p))
+    tx.outputs.first().and_then(|o| address::wallet_address_of(&o.script_pubkey, p))
 }
 
 /// The creator of inscription `id` on `p`.
@@ -139,7 +139,7 @@ fn maker(db: &ChainDb, p: &ChainParams, row: &Value) -> Option<String> {
     let commit = get(&get(&first)?.inputs.first()?.prevout.txid)?;
     let paid_from = commit.inputs.first()?.prevout;
     let funding = get(&paid_from.txid)?;
-    address::address_of(&funding.outputs.get(paid_from.vout as usize)?.script_pubkey, p)
+    address::wallet_address_of(&funding.outputs.get(paid_from.vout as usize)?.script_pubkey, p)
 }
 
 /// The maker of inscription `id` on `p` (see [`maker`]).
@@ -194,7 +194,10 @@ pub fn read(db: &ChainDb, p: &ChainParams) -> Book {
             body: serde_json::from_slice(&body).ok()?,
             creator: creator(p, &tx),
             maker: if row["proto"] == "launch" { maker(db, p, &row) } else { None },
-            outputs: tx.outputs.iter().enumerate().map(|(k, o)| (k, address::address_of(&o.script_pubkey, p), o.value)).collect(),
+            // Every address kind as a wallet writes it (SegWit as bech32): a DigiByte or Litecoin wallet is paid at
+            // its SegWit address, which the ledger's address_of (Legacy and P2SH only) can't name (12-07: a priced
+            // Digi mint paid dgbt1q… and didn't count).
+            outputs: tx.outputs.iter().enumerate().map(|(k, o)| (k, address::wallet_address_of(&o.script_pubkey, p), o.value)).collect(),
             reveal: tx.txid.to_hex(),
         })
     });
