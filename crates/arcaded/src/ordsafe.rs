@@ -27,6 +27,14 @@
 //! ordinals, Bellinals, Luckinals, Junkcoin and Kotia inscriptions: [`unread_by_ord`]): there
 //! every coin is unknown, so small ones stay out of sends (on Bitcoin up to 10,000 satoshis,
 //! ord's postage) and a send's preview says its coins could not be checked.
+//!
+//! **.arcade items** (ARCADE testnet: arcade_ledger::arcnames) are held the same way: a name sits on a coin, and
+//! spending that coin as money gives the name to whoever is paid first, or to nobody. Review of PR 98 (2026-12-06):
+//! only two coin lists left those coins out, so an ordinary wallet.send, a blob publish, a swap or a picked coin
+//! could spend one. Now [`verdicts`] knows them too, wherever `arcnames::runs_on` (see [`item_verdicts`]): a coin
+//! the names index here says carries an item is held; a coin that index can't speak for (ARCADE only borrowed, its
+//! own copy still behind the coin, a waiting transaction this arcade can't see) is unknown, and stays out when it is
+//! small, as above. Only `arcade.name_send` spends an item coin.
 
 use crate::node::Node;
 use crate::shares::Trust;
@@ -131,6 +139,84 @@ fn pooled(node: &Node, p: &ChainParams, start: u32, read_to: Option<u32>, tx: &T
     all
 }
 
+// ---------------- .arcade items (ARCADE testnet) ----------------
+
+/// What this arcade's own .arcade names index knows of a coin: `read_to` is how far it has read (None: not kept
+/// here), `waiting` finds a waiting transaction by its txid.
+fn item_at(node: &Node, p: &ChainParams, read_to: Option<u32>, waiting: &dyn Fn(&arcade_chain::Hash256) -> Option<Tx>, op: &OutPoint, depth: u32) -> Held {
+    use arcade_ledger::arcnames;
+    if let Ok(Some(coin)) = node.chain.coin(p, op) {
+        // What rides on a coin is decided by the transaction that made it, and never changes while it is unspent.
+        return match read_to {
+            Some(h) if h >= coin.height => {
+                if arcnames::on_coin(&node.chain, p.chain_no, &op.txid.to_hex(), op.vout).is_empty() { Held::No } else { Held::Yes }
+            }
+            _ => Held::Unknown,
+        };
+    }
+    if depth > DEPTH {
+        return Held::Unknown;
+    }
+    let Some(tx) = waiting(&op.txid) else { return Held::Unknown };
+    // A transaction's items sit on its first output that isn't an OP_RETURN, and nowhere else.
+    if tx.outputs.iter().position(|o| o.script_pubkey.first() != Some(&0x6a)) != Some(op.vout as usize) {
+        return Held::No;
+    }
+    if tx.outputs.iter().any(|o| arcnames::inline(&o.script_pubkey).is_some()) {
+        return Held::Yes;
+    }
+    let mut all = Held::No;
+    for i in &tx.inputs {
+        match item_at(node, p, read_to, waiting, &i.prevout, depth + 1) {
+            Held::Yes => return Held::Yes,
+            Held::Unknown => all = Held::Unknown,
+            Held::No => {}
+        }
+    }
+    all
+}
+
+/// Whether each coin (in order) carries a .arcade item, where those are read (`arcnames::runs_on`; elsewhere all No):
+/// from this arcade's own names index and the waiting transactions it can see. Unknown when the index isn't kept
+/// here or hasn't read the coin's block (ARCADE only borrowed, or its own copy still catching up), and for a waiting
+/// coin whose transaction isn't here: [`free_to_spend_on`] then keeps a small coin out, as for an unread inscription.
+pub fn item_verdicts(node: &Node, p: &ChainParams, coins: &[OutPoint]) -> Vec<Held> {
+    use arcade_chaindb::Indexer;
+    if !arcade_ledger::arcnames::runs_on(p) {
+        return vec![Held::No; coins.len()];
+    }
+    let read_to = node.chain.indexed_to(p.chain_no, arcade_ledger::arcnames::ArcNamesIndexer.name()).ok().flatten();
+    // The waiting transactions: the ARCADE chain's own pool (or, borrowed, the ones sent from here), read once and
+    // only when a coin isn't confirmed; else the store's pool.
+    let pool: std::cell::OnceCell<Vec<Tx>> = std::cell::OnceCell::new();
+    let waiting = |id: &arcade_chain::Hash256| -> Option<Tx> {
+        pool.get_or_init(crate::arcsvc::pool_txs).iter().find(|t| t.txid == *id).cloned()
+            .or_else(|| node.chain.mempool_tx(p.chain_no, id).ok().flatten().and_then(|raw| Tx::parse_with(&raw, &p.format).ok()))
+    };
+    coins.iter().map(|op| item_at(node, p, read_to, &waiting, op, 0)).collect()
+}
+
+/// `coins` without the ones that carry, or may carry, a .arcade item (frozen coins and inscriptions are other
+/// questions: [`keep_free`] asks all three). For the ARCADE wallet's own coin lists (crate::claims::arc_coins,
+/// the blob publisher), which take any chain parameters.
+pub fn item_free(node: &Node, p: &ChainParams, coins: Vec<Utxo>) -> Vec<Utxo> {
+    if !arcade_ledger::arcnames::runs_on(p) {
+        return coins;
+    }
+    let ops: Vec<OutPoint> = coins.iter().map(|u| u.outpoint).collect();
+    let verdicts = item_verdicts(node, p, &ops);
+    coins.into_iter().zip(verdicts).filter(|(u, v)| free_to_spend_on(p, *v, u.value)).map(|(u, _)| u).collect()
+}
+
+/// The more careful of two verdicts on one coin: held by either is held; else unknown to either is unknown.
+fn both(a: Held, b: Held) -> Held {
+    match (a, b) {
+        (Held::Yes, _) | (_, Held::Yes) => Held::Yes,
+        (Held::Unknown, _) | (_, Held::Unknown) => Held::Unknown,
+        _ => Held::No,
+    }
+}
+
 // ---------------- asking the mesh ----------------
 
 /// Answers heard from the mesh, per (chain, coin): (carries one, how well backed), kept while
@@ -230,6 +316,13 @@ pub(crate) fn parse_op(s: &str) -> Option<OutPoint> {
 /// tell are in neither). Asked by arcades that don't keep the index (see [`keep_free`]).
 pub fn answer(node: &Node, p: &ChainParams, req: &Value) -> Result<Value, String> {
     let Some(start) = ord::ord_start(p) else {
+        // .arcade items (ARCADE testnet): what this arcade's own names index says; a coin it can't tell is in neither.
+        if arcade_ledger::arcnames::runs_on(p) {
+            let asked: Vec<(&str, OutPoint)> = req["outpoints"].as_array().ok_or("give outpoints: [\"txid:vout\"]")?.iter().take(500).filter_map(|x| x.as_str()).filter_map(|s| Some((s, parse_op(s)?))).collect();
+            let verdicts = item_verdicts(node, p, &asked.iter().map(|a| a.1).collect::<Vec<_>>());
+            let said = |want: Held| asked.iter().zip(&verdicts).filter(|(_, v)| **v == want).map(|(a, _)| a.0).collect::<Vec<_>>();
+            return Ok(json!({"held": said(Held::Yes), "free": said(Held::No)}));
+        }
         // A chain with inscriptions no index here reads: vouch for nothing.
         let free = if unread_by_ord(p) { json!([]) } else { req["outpoints"].clone() };
         return Ok(json!({"held": [], "free": free}));
@@ -275,8 +368,18 @@ pub fn ord_free(node: &Node, p: &'static ChainParams, coins: Vec<Utxo>) -> Vec<U
 }
 
 /// What is known of each coin of `coins` (in order), as [`keep_free`] decides by it: from this
-/// arcade's own ord index and pool, else the mesh. All No on chains without inscriptions.
+/// arcade's own ord index and pool, else the mesh; and, where .arcade items are read, from the names index
+/// ([`item_verdicts`]): the more careful of the two. All No on chains with neither.
 pub fn verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo]) -> Vec<Held> {
+    let ord = ord_verdicts(node, p, coins);
+    if !arcade_ledger::arcnames::runs_on(p) {
+        return ord;
+    }
+    let items = item_verdicts(node, p, &coins.iter().map(|u| u.outpoint).collect::<Vec<_>>());
+    ord.into_iter().zip(items).map(|(a, b)| both(a, b)).collect()
+}
+
+fn ord_verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo]) -> Vec<Held> {
     let Some(start) = ord::ord_start(p) else {
         let v = if unread_by_ord(p) { Held::Unknown } else { Held::No };
         return vec![v; coins.len()];
@@ -321,6 +424,14 @@ pub fn verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo]) -> Vec<Hel
 /// over 0.01 nobody could read). None when this arcade's own index, or two or more independent
 /// arcades, vouch for every coin (green), and on chains without inscriptions.
 pub fn caution(node: &Node, p: &ChainParams, spent: &[OutPoint]) -> Option<Value> {
+    // .arcade items: a coin the names index here couldn't speak for is spent only when it is bigger than the coins
+    // names sit on; said before Send.
+    if arcade_ledger::arcnames::runs_on(p) && item_verdicts(node, p, spent).contains(&Held::Unknown) {
+        return Some(crate::shares::caution(
+            Trust::Grey,
+            &format!("This arcade couldn't check these {} coins for .arcade names (its own copy of the chain hasn't read them yet, or the chain is only borrowed); they are spent because they are bigger than the coins names sit on (0.01). If this wallet holds .arcade names, double-check before sending.", p.name),
+        ));
+    }
     if unread_by_ord(p) && !spent.is_empty() {
         return Some(crate::shares::caution(
             Trust::Grey,

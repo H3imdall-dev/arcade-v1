@@ -231,10 +231,11 @@ pub(crate) fn arc_coins(node: &Node, p: &ChainParams, script: &[u8]) -> Vec<Utxo
     if crate::arcsvc::borrowed(p) {
         // Borrowed (not installed, or installed and still catching up): the borrowed copy's coins, less those its
         // waiting transactions spend; confirmed ones only, as below (waiting change is added where it is wanted).
-        let mut out: Vec<Utxo> = crate::borrow::spendable(node, p, script).into_iter().filter(|u| crate::borrow::unspent_coin(node, p, &u.outpoint).is_some())
-            // An item coin (.arcade names, arcade_ledger::arcnames) when its index is kept here.
-            .filter(|u| !arcade_ledger::arcnames::runs_on(p) || !crate::arcsvc::runs(p) || arcade_ledger::arcnames::on_coin(&node.chain, p.chain_no, &u.outpoint.txid.to_hex(), u.outpoint.vout).is_empty())
-            .collect();
+        let out: Vec<Utxo> = crate::borrow::spendable(node, p, script).into_iter().filter(|u| crate::borrow::unspent_coin(node, p, &u.outpoint).is_some()).collect();
+        // No coin carrying a .arcade item (arcade_ledger::arcnames), nor a small one the names index here can't speak
+        // for: borrowed, that index isn't kept here or is behind (crate::ordsafe::item_free; review of PR 98: every
+        // coin went when the index wasn't here, the name's with them).
+        let mut out = crate::ordsafe::item_free(node, p, out);
         out.sort_by(|a, b| b.value.cmp(&a.value));
         return crate::coinctl::unfrozen(node, p, out, |u| u.outpoint);
     }
@@ -246,11 +247,6 @@ pub(crate) fn arc_coins(node: &Node, p: &ChainParams, script: &[u8]) -> Vec<Utxo
         if crate::arcsvc::spender(&op).is_some() || !crate::arcsvc::unspent(&op) {
             continue;
         }
-        // A coin carrying .arcade names or site records (arcade_ledger::arcnames) moves them when spent: only a name
-        // send spends it.
-        if arcade_ledger::arcnames::runs_on(p) && !arcade_ledger::arcnames::on_coin(&node.chain, p.chain_no, &op.txid.to_hex(), op.vout).is_empty() {
-            continue;
-        }
         if let Ok(Some(coin)) = node.chain.coin(p, &op) {
             if coin.coinbase && coin.height + p.coinbase_maturity > tip {
                 continue;
@@ -258,6 +254,9 @@ pub(crate) fn arc_coins(node: &Node, p: &ChainParams, script: &[u8]) -> Vec<Utxo
         }
         out.push(Utxo { outpoint: op, value, script: script.to_vec() });
     }
+    // A coin carrying .arcade names (arcade_ledger::arcnames) moves them when spent: only a name send spends it
+    // (crate::ordsafe::item_free, which also keeps out a small coin the names index hasn't read yet).
+    let mut out = crate::ordsafe::item_free(node, p, out);
     out.sort_by(|a, b| b.value.cmp(&a.value));
     crate::coinctl::unfrozen(node, p, out, |u| u.outpoint)
 }

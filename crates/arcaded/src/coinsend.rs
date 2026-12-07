@@ -412,6 +412,29 @@ pub fn send_picked(node: &Node, key: Option<&str>, to: &str, parts: &[u64], from
     Ok(out)
 }
 
+/// The confirmed coins of `scripts` a data transaction (a blob, an upgrade) may spend, largest first: `live` ones,
+/// no immature coinbase, and none carrying a .arcade item (crate::ordsafe::item_free; review of PR 98, 2026-12-06: a
+/// blob publish took any coin of the key, the name's coin among them, and the name went to its change).
+pub(crate) fn arc_data_coins(node: &Node, p: &'static ChainParams, tip: u32, scripts: &[(String, Vec<u8>)], live: impl Fn(&arcade_chain::OutPoint) -> bool) -> Result<Vec<Utxo>, String> {
+    let mut coins = Vec::new();
+    for (_, sc) in scripts {
+        for (op, value, _h) in node.chain.coins_for_script(p, sc).map_err(|e| e.to_string())? {
+            if !live(&op) {
+                continue;
+            }
+            if let Some(c) = node.chain.coin(p, &op).map_err(|e| e.to_string())? {
+                if c.coinbase && c.height + p.coinbase_maturity > tip {
+                    continue;
+                }
+            }
+            coins.push(Utxo { outpoint: op, value, script: sc.clone() });
+        }
+    }
+    let mut coins = crate::ordsafe::item_free(node, p, coins);
+    coins.sort_by(|a, b| b.value.cmp(&a.value));
+    Ok(coins)
+}
+
 /// A transaction from this arcade's ARCADE wallet carrying `data` (zero-value OP_RETURN outputs, in order) and change
 /// back, paying the wallet's rate for its own bytes plus `extra` (a blob or upgrade fee, `what` in the error), spending
 /// every coin of `must` still spendable here and more as needed. Signed, not sent: (the transaction, its whole fee).
@@ -426,22 +449,8 @@ fn arc_data_tx(node: &Node, p: &'static ChainParams, tip: u32, data: &[Vec<u8>],
         (PublicKey::from_slice(&hex::decode(&k.pubkey).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?, sk)
     };
     let scripts = key_scripts(p, &pk);
-    let mut coins = Vec::new();
-    for (_, sc) in &scripts {
-        for (op, value, _h) in node.chain.coins_for_script(p, sc).map_err(|e| e.to_string())? {
-            // Not spent by a waiting transaction, nor on the chain itself (its store copy follows a moment later).
-            if crate::arcsvc::spender(&op).is_some() || !crate::arcsvc::unspent(&op) {
-                continue;
-            }
-            if let Some(c) = node.chain.coin(p, &op).map_err(|e| e.to_string())? {
-                if c.coinbase && c.height + p.coinbase_maturity > tip {
-                    continue;
-                }
-            }
-            coins.push(Utxo { outpoint: op, value, script: sc.clone() });
-        }
-    }
-    coins.sort_by(|a, b| b.value.cmp(&a.value));
+    // Not spent by a waiting transaction, nor on the chain itself (its store copy follows a moment later).
+    let mut coins = arc_data_coins(node, p, tip, &scripts, |op| crate::arcsvc::spender(op).is_none() && crate::arcsvc::unspent(op))?;
     // Then this key's change still waiting in the pool (the pool takes chains of waiting transactions): a second post
     // right after a first spends the first one's change instead of waiting for a block (@strawberry/arcade-v1 #7).
     for (_, sc) in &scripts {

@@ -8,8 +8,14 @@
 //!   arcade.names        {address?}                          the names this wallet's address (or `address`) holds
 //!   arcade.item         {id}                                one item: content type, kind, holder, height
 //!
-//! A new item sits on a coin of DUST at this wallet's ARCADE address (output 0); the wallet never spends such a coin
-//! except in a name send (crate::claims::arc_coins, crate::arcsvc::waiting_outputs).
+//! A new item sits on a coin of DUST at this wallet's ARCADE address (output 0). No send that gathers coins on its
+//! own spends such a coin (crate::ordsafe::item_verdicts, behind every coin list: wallet.send, blob publishes, swaps,
+//! coin control, crate::claims::arc_coins; crate::arcsvc::waiting_outputs for waiting ones); only arcade.name_send
+//! does, and it moves exactly the name: its coin as input 0, that coin's value to output 0, and it refuses a coin
+//! worth more than DUST or carrying anything besides the name's claim (review of PR 98, 2026-12-06).
+//!
+//! The four commands that sign take `client_ref` (crate::receipts): a retry with the same one answers with the first
+//! send instead of signing again.
 use crate::node::Node;
 use arcade_chain::params::ChainParams;
 use arcade_ledger::arcnames;
@@ -103,6 +109,38 @@ fn waiting_claim(name: &str) -> bool {
     })
 }
 
+/// Whether a name's coin may be sent as it is: everything on the coin goes to the new holder, so it must hold the
+/// name and nothing else. `riding`: the items on the coin; `claim`: the name's.
+fn name_coin_ok(name: &str, claim: &str, value: u64, riding: &[String]) -> Result<(), String> {
+    let dust = arcade_arc::params::DUST;
+    if value > dust {
+        return Err(format!("the coin {name} sits on holds {value}, more than the {dust} a name's coin holds, and a name send gives the whole coin to the new holder: not sent. Nothing is lost; this wallet can't split such a coin yet"));
+    }
+    if !riding.iter().any(|id| id == claim) {
+        return Err(format!("this arcade's names index doesn't show {name}'s claim on that coin yet: try again once the chain has caught up"));
+    }
+    let others: Vec<&str> = riding.iter().filter(|id| *id != claim).map(String::as_str).collect();
+    if !others.is_empty() {
+        return Err(format!("the coin {name} sits on also carries {} other item{} ({}), and a name send would send {} too: not sent", others.len(), if others.len() == 1 { "" } else { "s" },
+            others.iter().take(3).copied().collect::<Vec<_>>().join(", "), if others.len() == 1 { "it" } else { "them" }));
+    }
+    Ok(())
+}
+
+/// A name send's transaction: the name's coin is input 0 and its whole value goes to output 0 (`to`), so the items on
+/// it land there (arcade_ledger::arcnames: a spent coin's items go to the first output that isn't an OP_RETURN); the
+/// `coins` chosen pay the fee, their change back to this wallet.
+fn name_send_tx(p: &ChainParams, item_coin: &Utxo, to: &[u8], coins: &[Utxo], pk: &arcade_wallet::secp256k1::PublicKey, sk: &arcade_wallet::SecretKey, now: u32) -> Result<arcade_chain::Tx, arcade_wallet::tx::BuildError> {
+    // Planned with the other coins alone, for an output of what the name coin's own input adds to the fee; then the
+    // name's coin goes in first and that output becomes the new holder's, worth the coin.
+    let extra = arcade_wallet::tx::fee_for_size(p, 150, FEE_PER_KB);
+    let need = vec![TxOutSpec { value: extra, script: to.to_vec() }];
+    let (mut chosen, mut planned) = arcade_wallet::tx::plan_spend(p, need, pk, coins, FEE_PER_KB, arcade_arc::params::DUST)?;
+    planned[0].value = item_coin.value;
+    chosen.insert(0, item_coin.clone());
+    Ok(arcade_wallet::tx::sign_p2pkh(p, &chosen, &planned, sk, now))
+}
+
 pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     let s = |k: &str| req[k].as_str().map(|x| x.to_string());
     let send = req["send"] == true;
@@ -157,6 +195,7 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             if who.as_deref() != Some(m.address.as_str()) {
                 return Err(format!("{name} is held by {}, not this wallet", who.unwrap_or_else(|| "nobody".into())));
             }
+            let claim = arcnames::claim_of(&node.chain, m.p.chain_no, &name).unwrap_or_default();
             let at = at.ok_or("the name's coin is spent")?;
             let (txid, vout) = at.split_once(':').ok_or("bad coin")?;
             let op = arcade_chain::OutPoint { txid: arcade_chain::Hash256::from_hex(txid).map_err(|_| "bad coin")?, vout: vout.parse().map_err(|_| "bad coin")? };
@@ -164,21 +203,13 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
                 return Err("the name's coin is already being spent".into());
             }
             let value = node.chain.coin(m.p, &op).ok().flatten().map(|c| c.value).ok_or("the name's coin isn't in this arcade's copy yet")?;
+            let riding = arcnames::on_coin(&node.chain, m.p.chain_no, txid, op.vout);
+            name_coin_ok(&name, &claim, value, &riding)?;
             let item_coin = Utxo { outpoint: op, value, script: m.script.clone() };
-            // The other coins pay the fee: plan with them, then put the name's coin first and its value into the
-            // first output (the new holder's), the fee raised for the extra input.
-            let outs = vec![TxOutSpec { value, script: to_script }];
-            let extra = arcade_wallet::tx::fee_for_size(m.p, 150, FEE_PER_KB);
+            // The other coins pay the fee (none of them an item coin: claims::arc_coins).
             let lots = crate::arcledger::coin_lots(node, m.p, &m.script);
-            let tx = crate::arcledger::build_with(&lots, |coins| {
-                let mut need = outs.clone();
-                need[0].value = extra; // what the other coins must cover besides the fee: the extra input's fee
-                let (mut chosen, mut planned) = arcade_wallet::tx::plan_spend(m.p, need, &m.pk, coins, FEE_PER_KB, arcade_arc::params::DUST)?;
-                planned[0].value = value;
-                chosen.insert(0, item_coin.clone());
-                Ok(arcade_wallet::tx::sign_p2pkh(m.p, &chosen, &planned, &m.sk, arcade_app::now() as u32))
-            })
-            .map_err(|e| format!("could not build the transaction: {e}"))?;
+            let tx = crate::arcledger::build_with(&lots, |coins| name_send_tx(m.p, &item_coin, &to_script, coins, &m.pk, &m.sk, arcade_app::now() as u32))
+                .map_err(|e| format!("could not build the transaction: {e}"))?;
             finish(node, tx, send, json!({"name": name, "to": to}))
         }
         "arcade.names" => {
@@ -196,5 +227,182 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             arcnames::item(&node.chain, p.chain_no, &id.to_lowercase()).ok_or_else(|| format!("no .arcade item {id} here"))
         }
         _ => Err(format!("unknown command {cmd}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ordsafe::Held;
+    use crate::sitesvc::tests::{block, p2pkh, setup_with, tx, T};
+    use arcade_chain::OutPoint;
+
+    const DUST: u64 = arcade_arc::params::DUST;
+    const CLAIM: &str = r#"{"p":"dns","op":"reg","name":"frog.arcade"}"#;
+
+    /// A wallet on a made-up chain read as ARCADE testnet (its key, so the .arcade names index runs there), holding
+    /// three coins of 3, 2 and 0.5 coins and frog.arcade on a coin of DUST. (name coin, [money coins], wallet script).
+    fn wallet_with_a_name() -> (T, OutPoint, Vec<OutPoint>, Vec<u8>) {
+        wallet_with_a_name_on(DUST)
+    }
+
+    /// The same, the name's coin worth `name_value` (a name can sit on any coin: whoever made it chose).
+    fn wallet_with_a_name_on(name_value: u64) -> (T, OutPoint, Vec<OutPoint>, Vec<u8>) {
+        use arcade_chaindb::Indexer;
+        let t = setup_with(|p| {
+            p.key = "arctest";
+            p.net = "arcreg";
+        });
+        let (node, p) = (&t.node, t.p);
+        let c = p.chain_no;
+        node.app.create_wallet(Some("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about")).unwrap();
+        let k0 = node.app.tag_key(p, 0).unwrap().0;
+        let sc = crate::coinsend::own_addresses(node, p, &k0)[0].1[0].1.clone();
+        // The names index, kept from the start (the blocks before carry no item).
+        let ix = arcnames::ArcNamesIndexer;
+        node.chain.add_indexer(c, std::sync::Arc::new(arcnames::ArcNamesIndexer)).unwrap();
+        node.chain.set_indexed_to(c, ix.name(), Some(2)).unwrap();
+        // One transaction claims the name (its coin: output 0) and funds the wallet.
+        let item = arcade_wallet::tx::op_return(&arcnames::payload("application/json", CLAIM.as_bytes()).unwrap());
+        let fund = tx(&[(t.spend.txid, 0)], &[(name_value, sc.clone()), (0, item), (300_000_000, sc.clone()), (200_000_000, sc.clone()), (50_000_000, sc.clone())], 0);
+        let tip = node.chain.tip(c).unwrap().unwrap();
+        node.chain.connect_blocks(p, &[block(tip.hash, vec![tx(&[], &[(5000, p2pkh(3))], 4), fund.clone()], 4)]).unwrap();
+        let op = |vout: u32| OutPoint { txid: fund.txid, vout };
+        assert_eq!(arcnames::on_coin(&node.chain, c, &fund.txid.to_hex(), 0), vec![format!("{}i0", fund.txid.to_hex())], "the index read the claim");
+        (t, op(0), vec![op(2), op(3), op(4)], sc)
+    }
+
+    fn inputs(p: &ChainParams, r: &Value) -> Vec<OutPoint> {
+        let raw = hex::decode(r["hex"].as_str().unwrap()).unwrap();
+        arcade_chain::Tx::parse_with(&raw, &p.format).unwrap().inputs.iter().map(|i| i.prevout).collect()
+    }
+
+    /// Review of PR 98 (2026-12-06): only two coin lists knew a name's coin, so an ordinary send that needed every
+    /// coin spent it and the name went to whoever was paid.
+    #[test]
+    fn a_wallet_send_that_needs_every_coin_leaves_the_names_coin() {
+        // The name on a coin of 1 whole coin, so that it would pay for a send the money coins (5.5) can't.
+        let (t, name_coin, money, _) = wallet_with_a_name_on(100_000_000);
+        let (node, p) = (&t.node, t.p);
+        let call = |v: Value| crate::api::dispatch(node, &v);
+        let to = arcade_ledger::address::base58check(p.p2pkh_version, &[7; 20]);
+        // Nearly all the money: every money coin, never the name's.
+        let r = call(json!({"cmd": "wallet.send", "to": to, "amount": 549_000_000u64})).unwrap();
+        let mut spent = inputs(p, &r);
+        spent.sort_by_key(|o| o.vout);
+        assert_eq!(spent, money);
+        assert!(r["caution"].is_null(), "this arcade's own index read every coin: {}", r["caution"]);
+        // More than the money coins hold, less than they and the name's coin hold together: refused for want of
+        // coins, the name's coin not counted.
+        let e = call(json!({"cmd": "wallet.send", "to": to, "amount": 600_000_000u64})).unwrap_err();
+        assert!(e.contains("550000000") || e.to_lowercase().contains("not enough") || e.to_lowercase().contains("insufficient"), "{e}");
+        // Picked by hand (coin control): refused as a coin that is held back.
+        let id = format!("{}:{}", name_coin.txid.to_hex(), name_coin.vout);
+        let e = call(json!({"cmd": "wallet.send", "to": to, "amount": 1_000_000, "coins": [id]})).unwrap_err();
+        assert!(e.contains("may hold an inscription"), "{e}");
+    }
+
+    #[test]
+    fn coin_control_lists_the_names_coin_as_held_back() {
+        let (t, name_coin, _, _) = wallet_with_a_name();
+        let list = crate::api::dispatch(&t.node, &json!({"cmd": "wallet.coins"})).unwrap();
+        let rows = list["coins"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        for r in rows {
+            let held = r["vout"].as_u64() == Some(name_coin.vout as u64);
+            assert_eq!((r["status"].as_str(), r["spendable"].as_bool()), if held { (Some("inscription"), Some(false)) } else { (Some("free"), Some(true)) }, "{r}");
+        }
+    }
+
+    #[test]
+    fn a_blob_publish_and_the_ledgers_coin_list_leave_the_names_coin() {
+        let (t, name_coin, money, sc) = wallet_with_a_name();
+        let (node, p) = (&t.node, t.p);
+        let tip = node.chain.tip(p.chain_no).unwrap().unwrap().height;
+        // The coins a blob's transaction is built from (crate::coinsend::arc_data_tx), every live coin offered.
+        let coins = crate::coinsend::arc_data_coins(node, p, tip, &[("legacy".to_string(), sc.clone())], |_| true).unwrap();
+        assert_eq!(coins.iter().map(|u| u.outpoint).collect::<Vec<_>>(), money, "largest first, the name's coin not among them");
+        // The guard behind every other list (swaps, messages, app publishes: crate::ordsafe::keep_free).
+        let all: Vec<Utxo> = money.iter().map(|o| (*o, 1_000u64)).chain([(name_coin, DUST)]).map(|(o, v)| Utxo { outpoint: o, value: v, script: sc.clone() }).collect();
+        assert_eq!(crate::ordsafe::keep_free(node, p, all.clone()).iter().map(|u| u.outpoint).collect::<Vec<_>>(), money);
+        assert_eq!(crate::ordsafe::item_free(node, p, all).iter().map(|u| u.outpoint).collect::<Vec<_>>(), money);
+        // A name's coin is held whatever it is worth.
+        assert!(crate::ordsafe::item_free(node, p, vec![Utxo { outpoint: name_coin, value: 50 * 100_000_000, script: sc.clone() }]).is_empty());
+    }
+
+    /// The names index not kept here, or not read as far as the coin (ARCADE only borrowed, its own copy behind):
+    /// nobody can say what a coin carries, so small ones stay out, as unread inscriptions do, and a send says so.
+    #[test]
+    fn coins_the_names_index_cant_speak_for_fail_safe() {
+        use arcade_chaindb::Indexer;
+        let (t, name_coin, money, sc) = wallet_with_a_name();
+        let (node, p) = (&t.node, t.p);
+        let ix = arcnames::ArcNamesIndexer;
+        let ops = [name_coin, money[0]];
+        assert_eq!(crate::ordsafe::item_verdicts(node, p, &ops), vec![Held::Yes, Held::No]);
+        for behind in [Some(2), None] {
+            node.chain.set_indexed_to(p.chain_no, ix.name(), behind).unwrap();
+            assert_eq!(crate::ordsafe::item_verdicts(node, p, &ops), vec![Held::Unknown, Held::Unknown], "{behind:?}");
+            let small = Utxo { outpoint: name_coin, value: DUST, script: sc.clone() };
+            let edge = Utxo { outpoint: money[2], value: crate::ordsafe::POSTAGE_MAX, script: sc.clone() };
+            let big = Utxo { outpoint: money[0], value: 300_000_000, script: sc.clone() };
+            let kept = crate::ordsafe::keep_free(node, p, vec![small, edge, big]);
+            assert_eq!(kept.iter().map(|u| u.outpoint).collect::<Vec<_>>(), vec![money[0]], "{behind:?}");
+            let c = crate::ordsafe::caution(node, p, &[money[0]]).expect("a caution");
+            assert_eq!(c["level"], "grey");
+            assert!(c["note"].as_str().unwrap().contains(".arcade names"), "{c}");
+            // Asked by another arcade: nothing vouched free.
+            let a = crate::ordsafe::answer(node, p, &json!({"outpoints": [format!("{}:0", name_coin.txid.to_hex()), format!("{}:2", name_coin.txid.to_hex())]})).unwrap();
+            assert_eq!((&a["held"], &a["free"]), (&json!([]), &json!([])));
+        }
+        node.chain.set_indexed_to(p.chain_no, ix.name(), Some(3)).unwrap();
+        let a = crate::ordsafe::answer(node, p, &json!({"outpoints": [format!("{}:0", name_coin.txid.to_hex()), format!("{}:2", name_coin.txid.to_hex())]})).unwrap();
+        assert_eq!((&a["held"], &a["free"]), (&json!([format!("{}:0", name_coin.txid.to_hex())]), &json!([format!("{}:2", name_coin.txid.to_hex())])));
+
+        // Waiting transactions: one spending the name's coin carries the name on its first coin, not on its others;
+        // one spending only money carries nothing; a coin of a transaction that isn't here is unknown.
+        let moved = tx(&[(name_coin.txid, name_coin.vout)], &[(DUST, sc.clone()), (1, sc.clone())], 9);
+        let plain = tx(&[(money[0].txid, money[0].vout)], &[(1_000, sc.clone())], 9);
+        assert!(node.chain.mempool_add(p, &moved, 1).unwrap() && node.chain.mempool_add(p, &plain, 1).unwrap());
+        let at = |txid, vout| OutPoint { txid, vout };
+        assert_eq!(crate::ordsafe::item_verdicts(node, p, &[at(moved.txid, 0), at(moved.txid, 1), at(plain.txid, 0), at(arcade_chain::Hash256([9; 32]), 0)]),
+                   vec![Held::Yes, Held::No, Held::No, Held::Unknown]);
+        // On any other chain nothing is asked of that index.
+        let other = arcade_chain::params::ALL_CHAINS[0];
+        assert_eq!(crate::ordsafe::item_verdicts(node, other, &ops), vec![Held::No, Held::No]);
+    }
+
+    #[test]
+    fn a_name_send_moves_exactly_the_names_coin_to_output_0() {
+        let (t, name_coin, money, sc) = wallet_with_a_name();
+        let (node, p) = (&t.node, t.p);
+        let (_, sk) = node.app.tag_key(p, 0).unwrap();
+        let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
+        let to = p2pkh(7);
+        let item_coin = Utxo { outpoint: name_coin, value: DUST, script: sc.clone() };
+        let fee_coins: Vec<Utxo> = money.iter().zip([300_000_000u64, 200_000_000, 50_000_000]).map(|(o, v)| Utxo { outpoint: *o, value: v, script: sc.clone() }).collect();
+        let tx = name_send_tx(p, &item_coin, &to, &fee_coins, &pk, &sk, 1).unwrap();
+        assert_eq!(tx.inputs[0].prevout, name_coin, "the name's coin is input 0");
+        assert_eq!(tx.inputs.iter().filter(|i| i.prevout == name_coin).count(), 1);
+        assert_eq!((tx.outputs[0].value, &tx.outputs[0].script_pubkey), (DUST, &to), "output 0: the name's coin, whole, to the new holder");
+        assert_eq!(tx.outputs.iter().filter(|o| o.script_pubkey == to).count(), 1, "nothing else is paid to the new holder");
+        assert!(tx.outputs[1..].iter().all(|o| o.script_pubkey == sc), "the rest is change");
+        assert!(tx.outputs.iter().all(|o| o.script_pubkey.first() != Some(&0x6a)), "no item made on the way");
+        // The fee comes from the money coins alone: what goes in besides the name's coin, less the change.
+        let paid: u64 = tx.inputs[1..].iter().map(|i| fee_coins.iter().find(|c| c.outpoint == i.prevout).expect("a money coin").value).sum();
+        let change: u64 = tx.outputs[1..].iter().map(|o| o.value).sum();
+        assert!(paid > change && paid - change < 1_000_000, "fee {}", paid - change);
+        // As the index will read it: the name lands on output 0.
+        assert!(arcnames::carries(&tx, |o| *o == name_coin));
+
+        // A coin worth more than a name's coin, or carrying anything besides the name, isn't sent.
+        let claim = format!("{}i0", name_coin.txid.to_hex());
+        assert!(name_coin_ok("frog.arcade", &claim, DUST, std::slice::from_ref(&claim)).is_ok());
+        let e = name_coin_ok("frog.arcade", &claim, DUST + 1, std::slice::from_ref(&claim)).unwrap_err();
+        assert!(e.contains("more than") && e.contains("not sent"), "{e}");
+        let other = format!("{}i0", "ab".repeat(32));
+        let e = name_coin_ok("frog.arcade", &claim, DUST, &[claim.clone(), other.clone()]).unwrap_err();
+        assert!(e.contains(&other) && e.contains("not sent"), "{e}");
+        assert!(name_coin_ok("frog.arcade", &claim, DUST, &[other]).is_err());
     }
 }
