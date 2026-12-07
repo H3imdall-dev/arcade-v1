@@ -617,6 +617,10 @@ async function refreshWallet() {
         view.inscriptions = (view.inscriptions || []).concat(o.inscriptions.filter((i) => !seen.has(i.id)).map((i) => ({ ...i, other: true })));
         view.inscription_count = (view.inscription_count || 0) + (o.inscription_count || 0);
       }
+      if (o.arcade_items) {
+        const seen = new Set((view.arcade_items || []).map((i) => i.id));
+        view.arcade_items = (view.arcade_items || []).concat(o.arcade_items.filter((i) => !seen.has(i.id)));
+      }
       if (o.ledger_inscriptions) {
         const seen = new Set((view.ledger_inscriptions || []).map((i) => i.txid));
         view.ledger_inscriptions = (view.ledger_inscriptions || []).concat(o.ledger_inscriptions.filter((i) => !seen.has(i.txid)));
@@ -938,11 +942,11 @@ function drawPane(ch) {
     pane.replaceChildren(subs ? subBar() : "", note && !none ? h("p", { class: "note" }, note) : "",
       list.length ? h("div", { class: "wl-rows" }, list) : h("div", { class: "x-empty" }, none || lag ? note : "No tokens in this wallet."));
   } else {
-    const ins = v.inscriptions, lins = v.ledger_inscriptions || [];
-    if (!ins && !lins.length) { pane.replaceChildren(h("div", { class: "x-empty" }, `No NFTs shown: ${ch.name} needs its ord index here (Chains & Coins).`)); return; }
+    const ins = v.inscriptions, lins = v.ledger_inscriptions || [], its = v.arcade_items || [];
+    if (!ins && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, `No NFTs shown: ${ch.name} needs its ord index here (Chains & Coins).`)); return; }
     const lag = ins ? ordLag(v) : null;
     const lagNote = lag ? `${ch.name}'s NFT index is still catching up (block ${num(lag.to)} of ${num(lag.tip)}), so NFTs you hold may not show yet.` : "";
-    if (!(ins || []).length && !lins.length) { pane.replaceChildren(h("div", { class: "x-empty" }, lagNote || "No NFTs in this wallet.")); return; }
+    if (!(ins || []).length && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, lagNote || "No NFTs in this wallet.")); return; }
     const thumb = (c, n) => {
       const t = h("div", { class: "x-thumb" });
       if (c.kind === "image") t.append(h("img", { src: c.data, alt: `inscription ${n}`, loading: "lazy" }));
@@ -950,9 +954,18 @@ function drawPane(ch) {
       else t.append(h("div", { class: "x-ph" }, c.kind === "html" ? "HTML" : c.kind === "missing" ? "content not stored" : (c.type || "binary")));
       return t;
     };
-    const both = (ins || []).length && lins.length;
+    const both = [(ins || []).length, lins.length, its.length].filter(Boolean).length > 1;
     pane.replaceChildren(
       lagNote ? h("p", { class: "note" }, lagNote) : "",
+      // Collection items minted from launches (ARCADE chain): each drawn from its collection's sheet, as the Browser's
+      // Mint panel draws them.
+      its.length ? h("div", {},
+        both ? h("h3", {}, "Collection items") : "",
+        h("div", { class: "x-grid" }, its.map((i) => {
+          const pic = h("div", { class: "x-thumb b-mint-pic" });
+          if (i.items && window.arcadeBrowse?.drawItem) window.arcadeBrowse.drawItem(pic, i.items, i.n);
+          return h("div", { class: "x-ins", title: `${i.id} · launch ${i.l}` }, pic, h("div", { class: "cap" }, h("b", {}, `#${num(i.n)}`), " ", h("span", { class: "faint" }, "collection")));
+        }))) : "",
       ins && ins.length ? h("div", {},
         both ? h("h3", {}, "Inscriptions") : "",
         v.inscription_count > ins.length ? h("p", { class: "note" }, `Showing ${ins.length} of ${num(v.inscription_count)}.`) : "",

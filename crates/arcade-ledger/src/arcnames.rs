@@ -497,6 +497,36 @@ pub fn directory(db: &ChainDb, p: &ChainParams) -> Vec<Value> {
     out
 }
 
+/// An id back from the txid and number of an id_key (after its chain).
+fn id_of_key(rest: &[u8]) -> Option<String> {
+    let mut t: [u8; 32] = rest.get(..32)?.try_into().ok()?;
+    t.reverse();
+    Some(format!("{}i{}", hex::encode(t), u32::from_be_bytes(rest.get(32..36)?.try_into().ok()?)))
+}
+
+/// The mints that count held by `address` (the Wallet's NFTs): [{id, l (its launch), n (its item), items (the launch's
+/// items table), c (its manifest)}], newest mint first.
+pub fn items_of(db: &ChainDb, c: u16, address: &str) -> Vec<Value> {
+    let mut pre = vec![b'i'];
+    pre.extend_from_slice(&KeyBuf::new().u16(c).done());
+    let rows = db.store(c).read(|r| r.scan_prefix(MINT, &pre)).unwrap_or_default();
+    let mut launches: std::collections::HashMap<String, Option<Value>> = std::collections::HashMap::new();
+    let mut out: Vec<(u64, Value)> = rows.into_iter().filter_map(|(k, v)| {
+        let id = id_of_key(k.get(pre.len()..)?)?;
+        let m: Value = serde_json::from_slice(&v).ok()?;
+        let it = item(db, c, &id)?;
+        if it["owner"].as_str() != Some(address) {
+            return None;
+        }
+        let lid = m["l"].as_str()?.to_string();
+        let l = launches.entry(lid.clone()).or_insert_with(|| launch_info(db, c, &lid)).clone();
+        let l = l.unwrap_or(Value::Null);
+        Some((it["h"].as_u64().unwrap_or(0), json!({"id": id, "l": lid, "n": m["n"], "items": l["items"], "c": l["c"]})))
+    }).collect();
+    out.sort_by_key(|(h, _)| std::cmp::Reverse(*h));
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
 /// The .arcade names (winning claims) held by `address`.
 pub fn names_of(db: &ChainDb, c: u16, address: &str) -> Vec<String> {
     let pre = KeyBuf::new().u16(c).done();
@@ -511,6 +541,16 @@ pub fn names_of(db: &ChainDb, c: u16, address: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mints_key_gives_its_id_back() {
+        let id = "2f634a998dc89e2a004b4a373cf41a081431b5ed6d83fbbc9044574d684e9a88i7";
+        let k = pre_key(b'i', 3, id).unwrap();
+        let pre = [vec![b'i'], KeyBuf::new().u16(3).done()].concat();
+        assert!(k.starts_with(&pre));
+        assert_eq!(id_of_key(&k[pre.len()..]).as_deref(), Some(id));
+        assert_eq!(id_of_key(&k[pre.len()..pre.len() + 20]), None);
+    }
 
     #[test]
     fn inline_items_round_trip() {

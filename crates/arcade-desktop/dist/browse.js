@@ -291,9 +291,19 @@
       ? `${fmtN(waiting)} mints are waiting for a block and ${fmtN(left)} are left: you may pay and get nothing.`
       : `${fmtN(waiting)} mints are waiting for a block; ${fmtN(left)} are left.${slots ? " Each needs its own slot, so a late one never pays." : ""}`);
   }
+  let mintWatch = null; // the Mint panel on show: a page's mint proposal, once sent, is watched by it too
   function mintPanel(lid, stale) {
     const box = h("div", { class: "b-mint" }, h("h4", {}, "Mint"), h("p", { class: "faint" }, "Reading the launch…"));
-    (async () => {
+    // After a Send: ask every 15 s whether a block took the mint, then draw the panel again (yours, left, minted).
+    const watch = (id) => {
+      const t0 = Date.now();
+      const tick = setInterval(async () => {
+        if (stale() || !box.isConnected || Date.now() - t0 > 3 * 3600e3) return clearInterval(tick);
+        try { await api("arcade.mint_of", { id }); clearInterval(tick); load(); } catch { /* not in a block yet */ }
+      }, 15000);
+    };
+    mintWatch = watch;
+    const load = () => (async () => {
       let t, me = null;
       try { t = await api("arcade.launch_info", { launch: lid }); } catch (e) { box.replaceChildren(h("h4", {}, "Mint"), h("p", { class: "faint" }, e.message)); return; }
       try { me = (await api("arcade.names", {})).address; } catch { /* no ARCADE wallet here */ }
@@ -326,7 +336,8 @@
             send.disabled = no.disabled = true;
             try {
               const s = await api("arcade.mint", { launch: lid, send: true });
-              review.replaceChildren(h("div", {}, "Sent: ", h("span", { class: "mono", title: s.id }, shortId(s.id)), ". It's yours once a block takes it."));
+              review.replaceChildren(h("div", {}, "Sent: ", h("span", { class: "mono", title: s.id }, shortId(s.id)), ". It's yours once a block takes it; this panel shows it then."));
+              watch(s.id);
             } catch (e) { msg.textContent = e.message; send.disabled = no.disabled = false; }
           };
         } catch (e) { msg.textContent = e.message; go.disabled = false; }
@@ -342,6 +353,7 @@
         !me ? h("p", { class: "faint" }, "Minting needs this arcade's ARCADE wallet (ARCADE testnet installed here).") : "",
         mine.length ? [h("div", { class: "faint" }, `Yours: ${mine.length}`), mineList] : ""].flat());
     })();
+    load();
     return box;
   }
 
@@ -592,6 +604,7 @@
           const s = await api("proposal.send", { ...req, client_ref: "prop-" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36) });
           if (prop !== me) return;
           replyTo(src, q.seq, true, s.txid);
+          if (q.kind === "mint" && s.txid && mintWatch && /^arc/.test(q.chain || "arctest")) mintWatch(s.txid + "i0");
           card.replaceChildren(card.firstChild, h("div", {}, "Sent: ", h("span", { class: "mono", title: s.txid || "" }, shortId(s.txid || "")),
             q.kind === "mint" ? ". The item is yours once a block takes it." : "."));
           prop = null;

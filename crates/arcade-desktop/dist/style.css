@@ -886,6 +886,9 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 .b-mint-pic { max-width: 180px; border-radius: 10px; overflow: hidden; }
 .b-mint-pic svg { display: block; width: 100%; height: auto; }
 .b-mint-pic.small { max-width: 56px; display: inline-block; margin: 0 6px 6px 0; }
+/* The Wallet's NFTs: a collection item is its picture; its traits are the tile's title (shown on hover). */
+.x-ins .b-mint-pic { max-width: none; border-radius: 0; }
+.x-ins .b-mint-pic > .faint { display: none; }
 .b-mint-pic.small .faint { display: none; }
 .b-mint-review { display: grid; gap: 4px; font-size: 13px; }
 .b-mint-row { display: flex; gap: 8px; margin-top: 4px; }

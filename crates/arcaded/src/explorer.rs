@@ -2162,6 +2162,10 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
         }).collect::<Vec<_>>());
         v["inscription_count"] = json!(held.len());
     }
+    // Items minted from launches (ARCADE chain: arcade_ledger::arcnames) this address holds: the Wallet's NFTs.
+    if arcade_ledger::arcnames::runs_on(x.p) && want("inscriptions") {
+        v["arcade_items"] = json!(arcade_ledger::arcnames::items_of(&x.node.chain, c, a));
+    }
     if x.has("ord") || x.has("tokens") {
         // How far the ord index (inscriptions and tokens) has read: an empty list from an index still catching up
         // isn't "none in this wallet" (a borrowed Dogecoin showed "No NFTs" while its keeper's index had 0).
