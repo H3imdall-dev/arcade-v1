@@ -332,13 +332,13 @@
       const mine = (t.mints || []).filter((x) => me && x.owner === me);
       const mineList = h("div", { class: "b-mint-mine" });
       for (const x of mine.slice(0, 12)) { const d = h("div", { class: "b-mint-pic small" }); mineList.append(d); drawItem(d, t.items, x.n); }
-      box.replaceChildren(h("h4", {}, "Mint"),
+      box.replaceChildren(...[h("h4", {}, "Mint"),
         h("div", { class: "faint" }, `${fmtN(t.minted)} of ${fmtN(t.supply)} minted · ${units(t.price)} each${t.per ? ` · at most ${t.per} an address` : ""}`),
         h("div", { class: "faint" }, "Paid to ", h("span", { class: "mono", title: t.pay }, shortId(t.pay)), t.pay === t.by ? " (the maker)" : ""),
         t.slots ? h("div", { class: "faint" }, "Slots: every mint spends its own pre-signed slot, so a late mint never pays.") : "",
         crowd(t.waiting, left, t.slots), left > 0 && (t.sample || []).length ? [h("div", { class: "faint" }, `Some of the ${fmtN(left)} left (you get one the block picks):`), pics] : "", go, review, msg,
         !me ? h("p", { class: "faint" }, "Minting needs this arcade's ARCADE wallet (ARCADE testnet installed here).") : "",
-        mine.length ? [h("div", { class: "faint" }, `Yours: ${mine.length}`), mineList] : "");
+        mine.length ? [h("div", { class: "faint" }, `Yours: ${mine.length}`), mineList] : ""].flat());
     })();
     return box;
   }
