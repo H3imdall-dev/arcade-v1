@@ -595,7 +595,7 @@
           setTimeout(() => card.remove(), 15000);
         } catch (e) { if (prop !== me) return; msg.textContent = e.message || String(e); replyTo(src, q.seq, false, "failed"); no.disabled = false; no.textContent = "Close"; no.onclick = () => dropProposal(); }
       };
-      card.replaceChildren(card.firstChild,
+      card.replaceChildren(...[card.firstChild,
         q.label ? h("div", { class: "faint" }, "The page's words (not checked): ", h("i", {}, q.label)) : "",
         h("div", { class: "faint" }, "Who asks"), who,
         h("div", {}, "On ", h("b", {}, r.chain_name || r.chain), q.kind === "pay" ? ` · pay ${q.amount} ${unit}` : r.price != null ? ` · price ${amt(r.price)}` : ""),
@@ -604,7 +604,7 @@
         r.fee != null ? h("div", { class: "faint" }, `Network fee about ${amt(r.fee)}`) : "",
         h("div", { class: "b-prop-checks" }, ...checks),
         r.why ? h("div", { class: "b-mint-warn" + (r.level === "red" ? " red" : "") }, r.why) : "",
-        h("div", { class: "b-mint-row" }, send, no), msg);
+        h("div", { class: "b-mint-row" }, send, no), msg].flat());
     })();
   }
   window.addEventListener("message", (ev) => {

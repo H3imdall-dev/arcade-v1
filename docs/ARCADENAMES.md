@@ -76,7 +76,8 @@ docs/PIPELINE.md §2 explains them for makers.
 - A **launch** `{"p":"launch","v":1,"c","items","supply","price","pay","per"?,"start"?,"end"?,"slots"?,"sigs"?}`
   counts when the address holding it made the manifest (its `by`), and it is the first such launch of the manifest.
 - A **mint** `{"p":"mint","l"}` counts when the block is in the launch's window, items are left, its holder is under
-  `per`, and the transaction pays `price` to `pay` (not counting the mint's own coin).
+  `per`, and the transaction pays `price` to `pay` (not counting the mint's own coin). Other fields are ignored: on
+  coin chains proposal.send adds `"r"` (a few hex bytes) so a wallet's second mint isn't the same inscription again.
 - **Which item:** one of those not minted yet, picked by sha256(block hash ‖ mint txid), internal byte order. The
   index keeps a virtual list (a Fisher-Yates step per mint, undo-logged): position j holds item j until written.
   `mints()` lists item numbers; `not_minted()` a few of those left.

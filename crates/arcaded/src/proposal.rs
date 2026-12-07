@@ -262,7 +262,13 @@ fn mint_coin(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, c
     }
     checks.push(check("green", "A free mint: it pays only the network fee."));
     checks.push(check("green", "The inscriber never spends a coin carrying an inscription."));
-    let body = json!({"p": "mint", "l": lid}).to_string().into_bytes();
+    // "r" tells this mint from the wallet's earlier ones (the inscriber takes the same bytes to the same address as a
+    // retry of the first and answers it again). From client_ref, so a retry of this send is still the same job.
+    let seed = req["client_ref"].as_str().map(String::from).unwrap_or_else(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).to_string()
+    });
+    let r = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(format!("{lid}\n{seed}").as_bytes())[..4]);
+    let body = json!({"p": "mint", "l": lid, "r": r}).to_string().into_bytes();
     let q = crate::doginals::estimate(node, p.key, "application/json", &body, &crate::doginals::Extra::of(&json!({})))?;
     let postage = q["postage"].as_u64().unwrap_or(0);
     let txs = q["transactions"].as_u64().unwrap_or(2);
