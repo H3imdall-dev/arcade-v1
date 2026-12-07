@@ -370,7 +370,8 @@ fn pay(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, checks:
         // says who is paid, not that paying them is safe.
         checks.push(check("yellow", "Pays the address that holds this site's name: the site pays itself. That says who gets it, not whether to trust them."));
     } else if launch_pay.as_deref() == Some(to) {
-        checks.push(check("green", "Pays the payee of the launch the site's record names."));
+        // Yellow too: the site's own record names the launch, so this says who is paid, as above.
+        checks.push(check("yellow", "Pays the payee of the launch this site's record names. That says who gets it, not whether to trust them."));
     } else if site["name"].is_string() {
         checks.push(check("yellow", "The site's record doesn't name this address: it isn't the name's holder or its launch's payee."));
     }
