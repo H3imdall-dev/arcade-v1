@@ -153,7 +153,7 @@ fn mint_arc(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, ch
     let left = arcade_ledger::launchpad::left(&t);
     v["launch"] = json!(lid);
     v["collection"] = json!(title);
-    v["gets"] = json!(format!("One of {left} left{}, picked by the block that takes it.", title.as_deref().map(|t| format!(" of {t}")).unwrap_or_default()));
+    v["gets"] = json!(gets(left, title.as_deref()));
     v["price"] = json!(price);
     v["pay"] = json!(pay);
     if worst(checks) == "red" {
@@ -248,7 +248,7 @@ fn mint_coin(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, c
     let left = arcade_ledger::launchpad::left(&t);
     v["launch"] = json!(lid);
     v["collection"] = json!(title);
-    v["gets"] = json!(format!("One of {left} left{}, picked by the block that takes it.", title.as_deref().map(|t| format!(" of {t}")).unwrap_or_default()));
+    v["gets"] = json!(gets(left, title.as_deref()));
     v["price"] = json!(price);
     v["pay"] = t["pay"].clone();
     if price > 0 {
@@ -344,6 +344,12 @@ pub fn review(node: &Node, req: &Value) -> Result<Value, String> {
 }
 
 /// Build again, check again, and send: refused when anything is red or it can't be built.
+/// What a mint gets, in words: nothing once none are left.
+fn gets(left: u64, title: Option<&str>) -> String {
+    let of = title.map(|t| format!(" of {t}")).unwrap_or_default();
+    if left == 0 { format!("Nothing: none are left{of}.") } else { format!("One of {left} left{of}, picked by the block that takes it.") }
+}
+
 pub fn send(node: &Node, req: &Value) -> Result<Value, String> {
     let (v, built) = review_of(node, req)?;
     if v["level"] == "red" {
