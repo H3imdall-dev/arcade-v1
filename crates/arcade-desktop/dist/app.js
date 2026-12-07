@@ -163,7 +163,23 @@ const goTab = (t) => { const b = document.querySelector(`nav button[data-tab="${
 // Getting started, all on Home (Martin): make the wallet here (its 12 words shown here, with
 // "I wrote them down"), wait for 1 test coin (asked for by itself), claim the @handle here.
 // The card goes away once the handle is confirmed.
-const START = { phrase: null, pathsNote: "", saved: false, tag: "", checked: null, busy: false, msg: "" };
+const START = { phrase: null, pathsNote: "", saved: false, tag: "", checked: null, busy: false, msg: "", waiting: null };
+// How often a claim that waits for the wallet's proofs (code proofs_wait) is asked again by itself.
+const CLAIM_RETRY_MS = 15000;
+// Claim @tag on the first-run screen. A new wallet's claim waits until its wallet proofs are in a block (they need a
+// little ARCADE first): the answer says what it waits for; that is shown as a status and the claim is asked again by
+// itself (drawStart, every CLAIM_RETRY_MS) instead of failing. Any other answer is shown as it is.
+async function claimHandle(tag) {
+  START.busy = true; drawStart.sig = null; drawStart();
+  try { await api("tag.claim", { tag }); START.msg = ""; START.checked = null; START.waiting = null; }
+  catch (e) {
+    if (e.code === "proofs_wait") {
+      START.waiting = { tag, at: Date.now() };
+      START.msg = `${e.message.replace(/^proofs_wait:\s*/, "")}. Keep this window open: @${tag} is asked for again by itself (last asked ${new Date().toLocaleTimeString()}).`;
+    } else { START.waiting = null; START.msg = e.message; }
+  }
+  START.busy = false; drawStart.sig = null; refresh();
+}
 
 // Address paths (docs/WALLET.md): which coin types a wallet's words use. The words for a restore's answer.
 function pathsText(r) {
@@ -201,6 +217,9 @@ async function drawStart() {
   box.hidden = false;
   const c = st.claim && st.claim.status !== "failed" ? st.claim : null;
   const failed = st.claim && st.claim.status === "failed" ? st.claim : null;
+  // A claim waiting for the wallet's proofs: asked again by itself until it is taken (or refused for another reason).
+  if (c) START.waiting = null;
+  else if (START.waiting && !START.busy && st.wallet && !START.phrase && Date.now() - START.waiting.at >= CLAIM_RETRY_MS) { claimHandle(START.waiting.tag); return; }
   // The chain the @handle is claimed on (ARCADE when it runs here; docs/HOMECHAIN.md phase 3) and its coin.
   const coin = (st.chain && st.chain.unit) || homeTicker();
   const chainName = (st.chain && st.chain.name) || HOME.name;
@@ -265,22 +284,17 @@ async function drawStart() {
   } else if (!st.wallet || START.phrase) {
     s3 = [h("div", { class: "hint" }, "Your name on the arcade (2–24 characters: a–z, 0–9 and _), seen by every arcade. Pick it here once your wallet is made.")];
   } else {
-    const input = h("input", { placeholder: "yourname", maxlength: "24", autocomplete: "off", value: START.tag, oninput: (e) => { START.tag = e.target.value.toLowerCase(); if (START.checked) { START.checked = null; START.msg = ""; drawStart.sig = null; drawStart(); } } });
+    const input = h("input", { placeholder: "yourname", maxlength: "24", autocomplete: "off", value: START.tag, oninput: (e) => { START.tag = e.target.value.toLowerCase(); if (START.checked || START.waiting) { START.checked = null; START.waiting = null; START.msg = ""; drawStart.sig = null; drawStart(); } } });
     const check = h("button", { disabled: START.busy, onclick: async () => {
-      START.busy = true;
+      START.busy = true; START.waiting = null;
       try { const r = await api("tag.check", { tag: START.tag }); START.checked = r.available ? r.tag : null; START.msg = r.available ? `@${r.tag} is free.` : `@${r.tag} isn't available: ${r.reason}`; }
       catch (e) { START.checked = null; START.msg = e.message; }
       START.busy = false; drawStart.sig = null; drawStart();
     } }, "Check");
-    const claim = h("button", { class: "primary", disabled: !START.checked || START.busy || reaching, onclick: async () => {
-      START.busy = true; drawStart.sig = null; drawStart();
-      try { await api("tag.claim", { tag: START.checked }); START.msg = ""; START.checked = null; }
-      catch (e) { START.msg = e.message; }
-      START.busy = false; drawStart.sig = null; refresh();
-    } }, "Claim");
+    const claim = h("button", { class: "primary", disabled: !START.checked || START.busy || reaching || !!START.waiting, onclick: () => claimHandle(START.checked) }, START.waiting ? "Waiting…" : "Claim");
     s3 = [h("div", { class: "hint" }, failed ? `@${failed.tag} didn't work (${failed.note}); pick another.` : "Your name on the arcade (2–24 characters: a–z, 0–9 and _). It's published on the chain, so every arcade sees it."),
       h("div", { class: "row start-claim" }, h("span", { class: "at" }, "@"), input, check, claim),
-      START.msg ? h("p", { class: "msg " + (START.checked ? "ok" : "bad") }, START.msg) : null,
+      START.msg ? h("p", { class: "msg " + (START.waiting ? "" : START.checked ? "ok" : "bad") }, START.msg) : null,
       catchUp() ? h("div", { class: "hint" }, "Restored a wallet that already has a name? It comes back here by itself once it's found on the chain; no need to claim a new one.") : null];
   }
 
@@ -1054,7 +1068,7 @@ async function drawPathScheme() {
     b.textContent = `Switch this account to ${name(other)}`;
     b.hidden = false;
     b.onclick = async () => {
-      if (b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = `Switch to ${name(other)}: sure? The same words, other addresses on most coins`; setTimeout(() => { b.dataset.sure = ""; b.textContent = `Switch this account to ${name(other)}`; }, 6000); return; }
+      if (b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = `Switch to ${name(other)}: sure? The same words, other addresses on most coins. Not while a swap, an order or a claim is open`; setTimeout(() => { b.dataset.sure = ""; b.textContent = `Switch this account to ${name(other)}`; }, 6000); return; }
       b.dataset.sure = ""; b.disabled = true;
       try {
         await api("wallet.paths_set", { paths: other });

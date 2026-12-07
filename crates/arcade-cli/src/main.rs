@@ -12,8 +12,12 @@ const HELP: &str = "arcade — Arcade V1.0
   arcade peers                   mesh links
   arcade peers dials             the last mesh dials, and whether this network refuses bare IPs
   arcade stop                    stop arcaded cleanly (writes its caches first)
-  arcade wallet create           new wallet; shows the 12-word recovery phrase ONCE
-  arcade wallet restore          restore from a recovery phrase (typed at a prompt, not shown)
+  arcade wallet create [--paths shared|standard]    new wallet; shows the 12-word recovery phrase ONCE (standard paths unless said)
+  arcade wallet restore [--paths shared|standard]   restore from a recovery phrase (typed at a prompt, not shown)
+                     --paths: where the words' addresses are. The arcade finds out from the chains when it can; when it
+                     can't, it asks (it never picks one by itself):
+                       shared    words made in an arcade before this release
+                       standard  words from Trust/Coinomi/Exodus, or made new here
   arcade wallet phrase           show the recovery phrase
   arcade wallet keys             tag keys, addresses, balances
   arcade tag check <tag>         is @tag free?
@@ -93,6 +97,68 @@ fn call(sock: &std::path::Path, req: Value) -> Result<Value, String> {
         Ok(v["result"].clone())
     } else {
         Err(v["error"].as_str().unwrap_or("unknown error").to_string())
+    }
+}
+
+/// The two address path schemes, one line each: shown whenever restored words' scheme has to be said.
+const PATHS_CHOICES: &str = "shared    words made in an arcade before this release\nstandard  words from Trust/Coinomi/Exodus, or made new here";
+
+/// A `--paths` value or a typed answer: "shared" or "standard", nothing else (no default, no guess).
+fn paths_word(s: &str) -> Option<&'static str> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "shared" => Some("shared"),
+        "standard" => Some("standard"),
+        _ => None,
+    }
+}
+
+/// Whether an answer is the arcade's "I can't tell which path scheme these words use: say which" (code paths_unknown).
+fn paths_unknown(error: &str) -> bool {
+    error.starts_with("paths_unknown")
+}
+
+/// Restore a wallet from its words (`wallet.create` with a phrase). With `paths` it is sent as said. Without, the arcade
+/// finds the scheme from the chains; when it can't tell (paths_unknown) the owner is asked (`ask`, given the arcade's
+/// reason) and it is sent again with the answer. Never sent with a scheme nobody chose: with no answer (no terminal
+/// to ask at) it fails, saying how to say it.
+fn restore_wallet(mut send: impl FnMut(Value) -> Result<Value, String>, phrase: &str, paths: Option<&str>, ask: impl FnOnce(&str) -> Option<&'static str>) -> Result<Value, String> {
+    let mut req = json!({"cmd": "wallet.create", "phrase": phrase});
+    if let Some(p) = paths {
+        req["paths"] = json!(p);
+        return send(req);
+    }
+    match send(req.clone()) {
+        Err(e) if paths_unknown(&e) => {
+            let why = e.trim_start_matches("paths_unknown:").trim();
+            let Some(p) = ask(why) else {
+                return Err(format!("{why}\nNothing was restored. Run it again and say which with --paths:\n{PATHS_CHOICES}"));
+            };
+            req["paths"] = json!(p);
+            send(req)
+        }
+        r => r,
+    }
+}
+
+/// Ask at the terminal which path scheme restored words use, until "shared" or "standard" is typed. None when there
+/// is nobody to ask (input ended).
+fn ask_paths(why: &str, indent: &str) -> Option<&'static str> {
+    println!("{indent}{why}");
+    println!("{indent}Which are these words? (the same words give other addresses on most coins under the other one)");
+    for line in PATHS_CHOICES.lines() {
+        println!("{indent}  {line}");
+    }
+    loop {
+        print!("{indent}Type shared or standard: ");
+        std::io::stdout().flush().ok();
+        let mut s = String::new();
+        match std::io::stdin().read_line(&mut s) {
+            Ok(n) if n > 0 => {}
+            _ => return None,
+        }
+        if let Some(p) = paths_word(&s) {
+            return Some(p);
+        }
     }
 }
 
@@ -257,8 +323,10 @@ fn setup(sock: &std::path::Path) {
                 }
                 "r" | "R" => {
                     let words = read_hidden("      your 12 words (not shown): ").unwrap_or_else(|_| ask("      your 12 words: "));
-                    match call(sock, json!({"cmd": "wallet.create", "phrase": words})) {
-                        Ok(_) => { println!("      wallet restored"); break; }
+                    // The arcade finds the words' path scheme from the chains; when it can't, the owner says: asked
+                    // here, never picked for them.
+                    match restore_wallet(|req| call(sock, req), &words, None, |why| ask_paths(why, "      ")) {
+                        Ok(r) => { println!("      wallet restored ({} paths)", r["paths"].as_str().unwrap_or("?")); break; }
                         Err(e) => println!("      {e}"),
                     }
                 }
@@ -282,7 +350,24 @@ fn setup(sock: &std::path::Path) {
             }
         };
         step(9, "Get test coins and claim the handle");
-        match call(sock, json!({"cmd": "tag.claim", "tag": tag})) {
+        // A new wallet's claim waits for its wallet proofs (they need a little ARCADE, then a block): the arcade says
+        // which with code proofs_wait. Said once per reason, and asked again by itself; any other refusal ends it.
+        let mut waiting_for = String::new();
+        let claimed = loop {
+            match call(sock, json!({"cmd": "tag.claim", "tag": tag})) {
+                Err(e) if e.starts_with("proofs_wait") => {
+                    let why = e.trim_start_matches("proofs_wait:").trim().to_string();
+                    if why != waiting_for {
+                        println!("      {why}");
+                        println!("      (asking again every 15 s; Ctrl-C to stop: run  arcade tag claim {tag}  later)");
+                        waiting_for = why;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(15));
+                }
+                r => break r,
+            }
+        };
+        match claimed {
             Err(e) => println!("      {e}"),
             Ok(c) => {
                 let id = c["id"].as_str().unwrap_or("").to_string();
@@ -448,9 +533,38 @@ fn main() {
         chain = args.get(i + 1).cloned();
         args.drain(i..(i + 2).min(args.len()));
     }
+    // `--paths shared|standard` (wallet create, wallet restore): the address path scheme, said by the owner.
+    let mut paths: Option<&'static str> = None;
+    if args.first().map(String::as_str) == Some("wallet") {
+        if let Some(i) = args.iter().position(|a| a == "--paths") {
+            match args.get(i + 1).and_then(|v| paths_word(v)) {
+                Some(p) => paths = Some(p),
+                None => {
+                    eprintln!("error: --paths is shared or standard:\n{PATHS_CHOICES}");
+                    std::process::exit(1);
+                }
+            }
+            args.drain(i..i + 2);
+        }
+    }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     if a.as_slice() == ["setup"] {
         setup(&sock);
+        return;
+    }
+    if let ["wallet", "restore", words @ ..] = a.as_slice() {
+        use std::io::IsTerminal;
+        let done = restore_phrase(words, || read_hidden("Your recovery phrase (not shown as you type): ")).and_then(|phrase| {
+            // Asked only where somebody can answer; words piped in get the refusal and how to say it.
+            restore_wallet(|req| call(&sock, req), &phrase, paths, |why| if std::io::stdin().is_terminal() { ask_paths(why, "") } else { None })
+        });
+        match done {
+            Ok(r) => println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default()),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(if e.starts_with("arcaded is not running") { 2 } else { 1 });
+            }
+        }
         return;
     }
     let req = match a.as_slice() {
@@ -459,13 +573,9 @@ fn main() {
         ["peers"] => json!({"cmd": "peers"}),
         ["peers", "dials"] => json!({"cmd": "mesh.dials"}),
         ["stop"] => json!({"cmd": "service.stop"}),
-        ["wallet", "create"] => json!({"cmd": "wallet.create"}),
-        ["wallet", "restore", words @ ..] => match restore_phrase(words, || read_hidden("Your recovery phrase (not shown as you type): ")) {
-            Ok(phrase) => json!({"cmd": "wallet.create", "phrase": phrase}),
-            Err(e) => {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            }
+        ["wallet", "create"] => match paths {
+            Some(p) => json!({"cmd": "wallet.create", "paths": p}),
+            None => json!({"cmd": "wallet.create"}),
         },
         ["wallet", "phrase"] => json!({"cmd": "wallet.phrase"}),
         ["wallet", "keys"] => json!({"cmd": "wallet.keys"}),
@@ -748,6 +858,52 @@ mod tests {
             start_hint(std::path::Path::new(r"C:\Users\x\AppData\Local\arcade\arcaded.sock")),
             "start it from the Arcade V1.0 login task, or run arcaded"
         );
+    }
+
+    /// Restored words whose path scheme the arcade can't tell: the owner is asked and the answer is sent; with nobody
+    /// to ask it fails, saying how; a scheme is never sent that nobody chose. `--paths` is sent as said, unasked.
+    #[test]
+    fn restore_asks_which_paths_and_never_picks() {
+        const UNKNOWN: &str = "paths_unknown: this arcade can't tell yet whether these words come from ARCADE or from another wallet. Say which (no chain read here yet can tell)";
+        // The arcade as it answers: refused until the request says paths.
+        fn arcade(sent: &std::cell::RefCell<Vec<Value>>) -> impl FnMut(Value) -> Result<Value, String> + '_ {
+            move |req: Value| {
+                sent.borrow_mut().push(req.clone());
+                match req["paths"].as_str() {
+                    Some(p) => Ok(json!({"restored": true, "paths": p})),
+                    None => Err(UNKNOWN.to_string()),
+                }
+            }
+        }
+        // Asked, answered "shared": sent again with it.
+        let sent = std::cell::RefCell::new(Vec::new());
+        let r = restore_wallet(arcade(&sent), "one two", None, |why| {
+            assert!(why.starts_with("this arcade can't tell yet"), "the reason, without its code: {why}");
+            Some("shared")
+        });
+        assert_eq!(r.unwrap()["paths"], "shared");
+        assert_eq!(sent.take(), vec![json!({"cmd": "wallet.create", "phrase": "one two"}), json!({"cmd": "wallet.create", "phrase": "one two", "paths": "shared"})]);
+        // Nobody to ask: an error that names both choices, and no second request.
+        let e = restore_wallet(arcade(&sent), "one two", None, |_| None).unwrap_err();
+        assert!(e.contains("--paths") && e.contains("shared    words made in an arcade before this release") && e.contains("standard  words from Trust/Coinomi/Exodus, or made new here"), "{e}");
+        assert_eq!(sent.take().len(), 1, "nothing was sent with a scheme nobody chose");
+        // --paths: sent as said, nobody asked.
+        let r = restore_wallet(arcade(&sent), "one two", Some("standard"), |_| panic!("not asked when --paths says"));
+        assert_eq!((r.unwrap()["paths"].as_str(), sent.take().len()), (Some("standard"), 1));
+        // The arcade could tell by itself: nobody asked, its answer returned.
+        let r = restore_wallet(|_| Ok(json!({"restored": true, "paths": "shared"})), "one two", None, |_| panic!("not asked when the chains tell"));
+        assert_eq!(r.unwrap()["paths"], "shared");
+        // Another refusal is passed on as it is.
+        assert_eq!(restore_wallet(|_| Err("a wallet already exists".into()), "one two", None, |_| panic!("not a paths question")).unwrap_err(), "a wallet already exists");
+    }
+
+    #[test]
+    fn the_paths_flag_takes_two_words_only() {
+        assert_eq!((paths_word("shared"), paths_word(" Standard\n")), (Some("shared"), Some("standard")));
+        for other in ["", "y", "s", "arcade", "other", "1", "default"] {
+            assert_eq!(paths_word(other), None, "{other:?} picks nothing");
+        }
+        assert_eq!(PATHS_CHOICES.lines().count(), 2, "one line each");
     }
 
     #[test]
