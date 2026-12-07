@@ -1,6 +1,6 @@
 //! .arcade names through a real chain store (arcade_ledger::arcnames): items in transactions, held by the coin they
-//! sit on; the first claim wins; a site record counts at the name's holder; sending the coin sends both; mainnet reads
-//! nothing.
+//! sit on; the first claim wins; a site record counts when its maker holds the name; sending the coin sends the name
+//! and its site; mainnet reads nothing.
 use arcade_chain::encode::write_varint;
 use arcade_chain::hash::merkle_root;
 use arcade_chain::params::{ChainParams, DIGIBYTE_MAIN};
@@ -103,6 +103,13 @@ impl Chain {
         self.tip = b.hash();
         cb.txid
     }
+    /// Wind the tip block back (a reorg's first half).
+    fn undo(&mut self) {
+        self.tip = self.db.disconnect_tip(self.p.chain_no).unwrap().hash;
+    }
+    fn page(&self, name: &str) -> serde_json::Value {
+        arcnames::site(&self.db, self.p, name)["page"]["id"].clone()
+    }
     fn addr(&self, owner: u8) -> String {
         arcade_ledger::address::address_of(&p2pkh(owner), self.p).unwrap()
     }
@@ -156,6 +163,7 @@ fn names_sites_and_sends() {
     let mut want = vec![claim.clone(), rec_id.clone()];
     want.sort();
     assert_eq!(held, want, "the name moved onto the record's coin, with the record");
+    assert_eq!(s["page"]["maker"], c.addr(ann));
     assert_eq!(arcnames::names_of(&c.db, c.p.chain_no, &c.addr(ann)), vec!["frog.arcade".to_string()]);
     assert_eq!(arcnames::directory(&c.db, c.p)[0]["name"], "frog.arcade");
 
@@ -182,4 +190,153 @@ fn mainnet_reads_nothing() {
     let a = tx(&[(coin, 0)], &[(1000, p2pkh(1)), (0, item("application/json", CLAIM))], 0);
     c.mine(200, &[a]);
     assert!(arcnames::claim_of(&c.db, c.p.chain_no, "frog.arcade").is_none());
+}
+
+fn record(name: &str, text: &str) -> String {
+    format!(r##"{{"p":"mesh","name":"{name}","pages":{{"/":"# {text}"}}}}"##)
+}
+
+/// Review of PR 98 (2026-12-06): a record paid to the holder's address by someone else replaced their site.
+#[test]
+fn a_gifted_record_doesnt_count_and_the_holders_own_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path(), "arctest");
+    let (ann, bob) = (1u8, 2u8);
+    let ann_coin = c.mine(ann, &[]);
+    let ann_coin2 = c.mine(ann, &[]);
+    let bob_coin = c.mine(bob, &[]);
+    let a = tx(&[(ann_coin, 0)], &[(1000, p2pkh(ann)), (0, item("application/json", CLAIM))], 0);
+    c.mine(200, &[a.clone()]);
+
+    // Bob pays Ann's address dust with a record for her name on it: it sits at the holder's address, and counts for
+    // nothing; no row is kept for it.
+    let gift = tx(&[(bob_coin, 0)], &[(1000, p2pkh(ann)), (0, item("application/json", &record("frog.arcade", "Bob's")))], 0);
+    c.mine(200, &[gift.clone()]);
+    let gift_id = format!("{}i0", gift.txid.to_hex());
+    let it = arcnames::item(&c.db, c.p.chain_no, &gift_id).unwrap();
+    assert_eq!((it["owner"].as_str(), it["m"].as_str()), (Some(c.addr(ann).as_str()), Some(c.addr(bob).as_str())), "at Ann's address, made by Bob");
+    assert!(c.page("frog.arcade").is_null(), "a gifted record is no site");
+    assert!(arcnames::directory(&c.db, c.p).is_empty());
+    let rows = c.db.store(c.p.chain_no).read(|r| r.scan_prefix(arcnames::SITE, &[])).unwrap();
+    assert!(rows.is_empty(), "a record that doesn't count leaves nothing for a lookup to walk");
+
+    // Ann's own record (from a coin of hers, not the name's): her site. Wound back it is gone; read again it is back.
+    let own = tx(&[(ann_coin2, 0)], &[(1000, p2pkh(ann)), (0, item("application/json", &record("frog.arcade", "Ann's")))], 0);
+    c.mine(200, &[own.clone()]);
+    let own_id = format!("{}i0", own.txid.to_hex());
+    assert_eq!(c.page("frog.arcade"), own_id);
+    assert_eq!(arcnames::directory(&c.db, c.p)[0]["title"], "Ann's");
+    c.undo();
+    assert!(c.page("frog.arcade").is_null());
+    assert!(arcnames::item(&c.db, c.p.chain_no, &own_id).is_none());
+    c.mine(200, &[own.clone()]);
+    assert_eq!(c.page("frog.arcade"), own_id);
+
+    // Bob's gift after her record changes nothing either; and with the gift wound back and read again, still nothing.
+    let bob_coin2 = c.mine(bob, &[]);
+    let gift2 = tx(&[(bob_coin2, 0)], &[(1000, p2pkh(ann)), (0, item("application/json", &record("frog.arcade", "Bob's again")))], 0);
+    c.mine(200, &[gift2.clone()]);
+    assert_eq!(c.page("frog.arcade"), own_id);
+    c.undo();
+    assert_eq!(c.page("frog.arcade"), own_id);
+    c.mine(200, &[gift2]);
+    assert_eq!(c.page("frog.arcade"), own_id);
+    // A record in a coinbase has no maker.
+    c.n += 1;
+    let cb = tx(&[], &[(5000, p2pkh(ann)), (0, item("application/json", &record("frog.arcade", "minted")))], c.n);
+    let b = block(c.tip, vec![cb], c.n + 1);
+    c.db.connect_blocks(c.p, &[b.clone()]).unwrap();
+    c.tip = b.hash();
+    assert_eq!(c.page("frog.arcade"), own_id);
+}
+
+#[test]
+fn after_a_send_the_new_holders_record_counts_and_the_old_holders_later_one_doesnt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path(), "arctest");
+    let (ann, cat) = (1u8, 3u8);
+    let ann_coins: Vec<Hash256> = (0..4).map(|_| c.mine(ann, &[])).collect();
+    let cat_coin = c.mine(cat, &[]);
+    let a = tx(&[(ann_coins[0], 0)], &[(1000, p2pkh(ann)), (0, item("application/json", CLAIM))], 0);
+    let r1 = tx(&[(ann_coins[1], 0)], &[(1000, p2pkh(ann)), (0, item("application/json", &record("frog.arcade", "Ann's")))], 0);
+    c.mine(200, &[a.clone()]);
+    c.mine(200, &[r1.clone()]);
+    let r1_id = format!("{}i0", r1.txid.to_hex());
+    assert_eq!(c.page("frog.arcade"), r1_id);
+
+    // The send, with a last record of Ann's in the same transaction: she no longer holds the name once its coin has
+    // moved, so that record doesn't count. The site she made before goes with the name.
+    let send = tx(&[(a.txid, 0), (ann_coins[2], 0)], &[(1000, p2pkh(cat)), (0, item("application/json", &record("frog.arcade", "Ann's last word"))), (4000, p2pkh(ann))], 0);
+    c.mine(200, &[send.clone()]);
+    let s = arcnames::site(&c.db, c.p, "frog.arcade");
+    assert_eq!(s["holder"], c.addr(cat));
+    assert_eq!(s["page"]["id"], r1_id);
+    // The send wound back: Ann's again; read again: Cat's.
+    c.undo();
+    assert_eq!(arcnames::site(&c.db, c.p, "frog.arcade")["holder"], c.addr(ann));
+    c.mine(200, &[send.clone()]);
+    assert_eq!(arcnames::site(&c.db, c.p, "frog.arcade")["holder"], c.addr(cat));
+
+    // Ann's later record: nothing. Cat's: the site. Then Ann's again: still Cat's.
+    let late = tx(&[(ann_coins[3], 0)], &[(1000, p2pkh(ann)), (0, item("application/json", &record("frog.arcade", "Ann's, too late")))], 0);
+    c.mine(200, &[late.clone()]);
+    assert_eq!(c.page("frog.arcade"), r1_id);
+    let r2 = tx(&[(cat_coin, 0)], &[(1000, p2pkh(cat)), (0, item("application/json", &record("frog.arcade", "Cat's")))], 0);
+    c.mine(200, &[r2.clone()]);
+    let r2_id = format!("{}i0", r2.txid.to_hex());
+    assert_eq!(c.page("frog.arcade"), r2_id);
+    let later = tx(&[(send.txid, 2)], &[(1000, p2pkh(ann)), (0, item("application/json", &record("frog.arcade", "Ann's, later still")))], 0);
+    c.mine(200, &[later.clone()]);
+    assert_eq!(c.page("frog.arcade"), r2_id);
+    // Wound back past Cat's record: the site is what it was; read again: Cat's.
+    c.undo();
+    c.undo();
+    assert_eq!(c.page("frog.arcade"), r1_id);
+    c.mine(200, &[r2]);
+    c.mine(200, &[later]);
+    assert_eq!(c.page("frog.arcade"), r2_id);
+}
+
+#[test]
+fn of_two_claims_in_a_block_or_a_transaction_the_first_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path(), "arctest");
+    let (ann, bob) = (1u8, 2u8);
+    let ann_coin = c.mine(ann, &[]);
+    let bob_coin = c.mine(bob, &[]);
+    let bob_coin2 = c.mine(bob, &[]);
+    // One block: Bob's transaction before Ann's. Whatever order they are built or sent in, the block's order decides.
+    let a = tx(&[(ann_coin, 0)], &[(1000, p2pkh(ann)), (0, item("application/json", CLAIM))], 0);
+    let b = tx(&[(bob_coin, 0)], &[(1000, p2pkh(bob)), (0, item("text/plain", "frog.arcade"))], 0);
+    c.mine(200, &[b.clone(), a.clone()]);
+    let winner = format!("{}i0", b.txid.to_hex());
+    assert_eq!(arcnames::claim_of(&c.db, c.p.chain_no, "frog.arcade").as_deref(), Some(winner.as_str()));
+    assert_eq!(arcnames::site(&c.db, c.p, "frog.arcade")["holder"], c.addr(bob));
+    // Wound back and read the other way round: the other one wins, the same on every arcade reading that block.
+    c.undo();
+    assert!(arcnames::claim_of(&c.db, c.p.chain_no, "frog.arcade").is_none());
+    c.mine(200, &[a.clone(), b]);
+    assert_eq!(arcnames::claim_of(&c.db, c.p.chain_no, "frog.arcade"), Some(format!("{}i0", a.txid.to_hex())));
+
+    // One transaction claiming a name twice (in two spellings): the earlier output's item is the claim.
+    let twice = tx(&[(bob_coin2, 0)], &[(0, item("text/plain", "Toad.Arcade")), (1000, p2pkh(bob)), (0, item("application/json", r#"{"p":"dns","op":"reg","name":"toad.arcade"}"#))], 0);
+    c.mine(200, &[twice.clone()]);
+    assert_eq!(arcnames::claim_of(&c.db, c.p.chain_no, "toad.arcade"), Some(format!("{}i0", twice.txid.to_hex())));
+    assert_eq!(arcnames::names_of(&c.db, c.p.chain_no, &c.addr(bob)), vec!["toad.arcade".to_string()]);
+}
+
+/// The index is ARCADE testnet's only: on any other chain it starts nowhere and reads nothing.
+#[test]
+fn the_index_runs_on_arcade_testnet_only() {
+    use arcade_chaindb::Indexer;
+    for p in arcade_chain::params::ALL_CHAINS {
+        assert!(!arcnames::runs_on(p), "{}", p.key);
+        assert_eq!(arcnames::ArcNamesIndexer.start_height(p), u32::MAX, "{}", p.key);
+    }
+    let mut main: ChainParams = DIGIBYTE_MAIN.clone();
+    for (key, runs) in [("arc", false), ("arctest", true), ("arcreg", false), ("ARCTEST", false), ("arctest2", false)] {
+        main.key = key;
+        assert_eq!(arcnames::runs_on(&main), runs, "{key}");
+        assert_eq!(arcnames::ArcNamesIndexer.start_height(&main), if runs { 0 } else { u32::MAX }, "{key}");
+    }
 }

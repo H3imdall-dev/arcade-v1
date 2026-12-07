@@ -38,14 +38,22 @@ runs more sites by holding more names.
 
 - A claim is `{"p":"dns","op":"reg","name":"frog.arcade"}` (application/json) or the text `frog.arcade` (text/plain),
   read by the coin chains' strict rule (`names::normalise("spec")`): one label, then `.arcade`, lowercased.
-- **The first claim in chain order wins, for good.** Later claims of the same name are kept as items and mean nothing.
+- **ASCII only.** A claim or a record whose name holds any other character is no claim and no record: lowercasing
+  other letters depends on the Unicode tables a toolchain ships, and every arcade must read the same names.
+- **The first claim in chain order wins, for good**: of two in one block the one in the earlier transaction, of two in
+  one transaction the one in the earlier output. Later claims of the same name are kept as items and mean nothing.
 - **Holder**: whoever holds the winning claim's item now.
 
 ## Sites
 
 - A site record is the coin chains' `{"p":"mesh","name","pages"}` (arcade_ledger::sites), inline, of a `.arcade` name.
-- **It counts when it sits at the address holding the name's winning claim**; of those, the newest is the site. A
-  record made with the claim's coin rides with the name, so sending the name sends its site.
+- **It counts when its maker held the name when it was made**; of those, the newest is the site. The maker is the
+  address the transaction's first input spent from (only its key can sign that); the holder is read at that point in
+  chain order, after the transaction's own coins moved. Where the record's coin sits means nothing, so a record paid
+  to the holder's address by someone else is no site (before 2026-12-06 it was: review of PR 98).
+- Decided once, when the block is read: sending a name sends its site, the new holder's next record replaces it, and
+  the old holder's later records count for nothing. A record that doesn't count is kept as an item and nowhere else.
+- The index is `arcnames.v2` (tables `sites.an2.*`): an arcade that tried v1 reads the chain again under this rule.
 - Pages are as on any chain: MeshText, `{"html"}`, `{"id"}` (an item or any chain's inscription), `{"app"}` (an App
   Store app door), `{"mirror"}` (below).
 - `"chains": ["arctest", "peptest"]` lists the chains its pages load content from; the Browser marks any other in red.

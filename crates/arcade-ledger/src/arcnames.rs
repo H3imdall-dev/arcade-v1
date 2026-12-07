@@ -20,26 +20,43 @@
 //!
 //! **Names** are the coin chains' dns claims (names.rs `name_claim`): `{"p":"dns","op":"reg","name":"x.arcade"}` or the
 //! text `x.arcade`, read by the strict ("spec") rule, ending in `.arcade`. The first claim of a name in chain order
-//! wins, for good. **Sites** are the coin chains' `{"p":"mesh"}` records (sites.rs `parse`), inline, of a .arcade name:
-//! the newest record that sits at the address holding the name's winning claim is its site.
+//! wins, for good: of two claims in one block the one in the earlier transaction, of two in one transaction the one in
+//! the earlier output. A name and a content type are ASCII only: a claim or record with any other character in its
+//! name is no claim and no record (lowercasing other letters depends on the Unicode tables a toolchain ships, and an
+//! index every arcade must agree on can't).
+//!
+//! **Sites** are the coin chains' `{"p":"mesh"}` records (sites.rs `parse`), inline, of a .arcade name. A record
+//! counts only when its **maker held the name when it was made** (review of PR 98, 2026-12-06: before, a record counted
+//! wherever it sat at the holder's address, so anyone could pay the holder dust with a record for their name and
+//! replace their site). The maker is the address the transaction's first input spent from: only that address's key
+//! can sign it. The holder is read at that point in chain order: after the transaction's own coins moved and the
+//! items before the record in it, so a record in the transaction that sends the name away doesn't count, and one in
+//! the transaction that claims the name does when the claim comes first and lands at the maker's address. The newest
+//! record that counted is the name's site, whoever holds the name now: sending a name sends its site, the new holder's
+//! next record replaces it, and the old holder's later records are never indexed. "Then", not "now", because it is
+//! decided once, when the block is read, from that block and the ones before it: a lookup is one row, nothing is
+//! judged again when a coin moves, and records that don't count leave no row to walk (a coinbase has no maker).
 use crate::{names, sites};
 use arcade_chain::params::ChainParams;
 use arcade_chaindb::{BlockCtx, ChainDb, Indexer};
 use arcade_store::{KeyBuf, Result, TableDef};
 use serde_json::{json, Value};
 
-/// item id key → {ct, k: "in"|"blob", b?: body hex, s?: blob record script hex, h, n}
-pub const ITEM: &str = "sites.an1.item";
+/// item id key → {ct, k: "in"|"blob", b?: body hex, s?: blob record script hex, h, n, m: maker address|null}
+/// (Tables "an2" and the indexer "arcnames.v2" since the maker rule: an arcade that tried v1 reads the chain again
+/// under the new rule instead of keeping rows the old one wrote.)
+pub const ITEM: &str = "sites.an2.item";
 /// item id key → {o: "txid:vout"|null, a: address|null}: where it sits now.
-pub const AT: &str = "sites.an1.at";
+pub const AT: &str = "sites.an2.at";
 /// coin key (txid ‖ vout) → [item ids]: the items riding on a coin.
-pub const COIN: &str = "sites.an1.coin";
+pub const COIN: &str = "sites.an2.coin";
 /// name → winning claim id.
-pub const NAME: &str = "sites.an1.name";
-/// name ‖ 0 ‖ height ‖ position ‖ n → record id: a name's records in chain order.
-pub const SITE: &str = "sites.an1.site";
+pub const NAME: &str = "sites.an2.name";
+/// name ‖ 0 ‖ height ‖ position ‖ n → record id: a name's records that counted (made by its holder then), in chain
+/// order.
+pub const SITE: &str = "sites.an2.site";
 /// "count" → items so far (an item's number).
-pub const COUNT: &str = "sites.an1.count";
+pub const COUNT: &str = "sites.an2.count";
 pub const TABLES: &[&str] = &[ITEM, AT, COIN, NAME, SITE, COUNT];
 
 pub const MARKER: &[u8; 4] = b"ains";
@@ -109,9 +126,28 @@ fn blob_type(script: &[u8]) -> Option<String> {
 
 /// A .arcade name a claim's (content type, body) makes, if any.
 pub fn claim_name(ct: &str, body: &[u8]) -> Option<String> {
+    if !ct.is_ascii() {
+        return None;
+    }
     let (kind, raw) = names::name_claim(ct, body)?;
+    // ASCII only (the module notes): never lowercased by Unicode tables.
+    if !raw.is_ascii() {
+        return None;
+    }
     let name = names::normalise("spec", kind, &raw)?;
     name.ends_with(ENDING).then_some(name)
+}
+
+/// A site record of a .arcade name an inline item's body makes, if any: sites.rs `parse`, the name as written ASCII
+/// only (as [`claim_name`]).
+pub fn record_of(body: &[u8]) -> Option<sites::Record> {
+    let rec = sites::parse(body).filter(|r| r.name.ends_with(ENDING))?;
+    // The name as written (of duplicates the last, as `parse` reads it); a number's text is ASCII.
+    let written: Value = serde_json::from_slice(body).ok()?;
+    if written["name"].as_str().is_some_and(|n| !n.is_ascii()) {
+        return None;
+    }
+    Some(rec)
 }
 
 fn id_key(c: u16, txid: &[u8; 32], n: u32) -> Vec<u8> {
@@ -148,7 +184,7 @@ pub struct ArcNamesIndexer;
 
 impl Indexer for ArcNamesIndexer {
     fn name(&self) -> &'static str {
-        "arcnames.v1"
+        "arcnames.v2"
     }
     fn tables(&self) -> Vec<TableDef> {
         TABLES.iter().map(|t| TableDef::plain(t)).collect()
@@ -165,6 +201,8 @@ impl Indexer for ArcNamesIndexer {
         let mut count: u64 = l.get(COUNT, b"count")?.and_then(|v| std::str::from_utf8(&v).ok()?.parse().ok()).unwrap_or(0);
         for (pos, tx) in ctx.block.txs.iter().enumerate() {
             let txid: [u8; 32] = tx.txid.0;
+            // Who made its items: the address its first input spent from (a coinbase has none).
+            let maker: Option<String> = if pos > 0 { ctx.prevouts.get(pos).and_then(|v| v.first()).and_then(|pv| crate::address::address_of(&pv.script, p)) } else { None };
             // Items on the coins it spends.
             let mut riding: Vec<String> = Vec::new();
             if pos > 0 {
@@ -187,6 +225,7 @@ impl Indexer for ArcNamesIndexer {
                 };
                 let Some((mut row, inl)) = row else { continue };
                 row["n"] = json!(count);
+                row["m"] = json!(maker);
                 count += 1;
                 l.put(ITEM, &id_key(c, &txid, n), row.to_string().as_bytes())?;
                 made.push((id_text(&txid, n), inl));
@@ -219,9 +258,17 @@ impl Indexer for ArcNamesIndexer {
                     if l.get(NAME, &name_key(c, &name))?.is_none() {
                         l.put(NAME, &name_key(c, &name), id.as_bytes())?;
                     }
-                } else if let Some(rec) = sites::parse(body).filter(|r| r.name.ends_with(ENDING)) {
-                    let k = KeyBuf::new().bytes(&site_prefix(c, &rec.name)).u32(h).u32(pos as u32).u32(i as u32).done();
-                    l.put(SITE, &k, id.as_bytes())?;
+                } else if let Some(rec) = record_of(body) {
+                    // It counts only when its maker holds the name at this point (the module notes); any other
+                    // record leaves no row, so junk naming a name is never walked by a lookup of it.
+                    let holder = match l.get(NAME, &name_key(c, &rec.name))?.and_then(|v| String::from_utf8(v).ok()).and_then(|cid| parse_id(&cid)) {
+                        Some((t, n)) => l.get(AT, &id_key(c, &t, n))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()).and_then(|v| v["a"].as_str().map(String::from)),
+                        None => None,
+                    };
+                    if maker.is_some() && maker == holder {
+                        let k = KeyBuf::new().bytes(&site_prefix(c, &rec.name)).u32(h).u32(pos as u32).u32(i as u32).done();
+                        l.put(SITE, &k, id.as_bytes())?;
+                    }
                 }
             }
         }
@@ -241,7 +288,7 @@ fn get(db: &ChainDb, c: u16, table: &str, key: &[u8]) -> Option<Vec<u8>> {
     db.store(c).read(|r| r.get(table, key)).ok().flatten()
 }
 
-/// An item: {id, ct, k, b?, s?, h, n, at, owner}.
+/// An item: {id, ct, k, b?, s?, h, n, m (its maker), at, owner}.
 pub fn item(db: &ChainDb, c: u16, id: &str) -> Option<Value> {
     let (t, n) = parse_id(id)?;
     let mut v: Value = serde_json::from_slice(&get(db, c, ITEM, &id_key(c, &t, n))?).ok()?;
@@ -274,31 +321,31 @@ pub fn claim_of(db: &ChainDb, c: u16, name: &str) -> Option<String> {
     get(db, c, NAME, &name_key(c, name)).and_then(|v| String::from_utf8(v).ok())
 }
 
-fn record(db: &ChainDb, c: u16, id: &str, name: &str, holder: &str) -> Option<Value> {
+/// A record the index kept for `name` (its maker held the name when it was made): {id, number, height, name, pages,
+/// chains, size, sha256, maker}.
+fn record(db: &ChainDb, c: u16, id: &str, name: &str) -> Option<Value> {
     let v = item(db, c, id)?;
-    if v["owner"].as_str() != Some(holder) {
-        return None;
-    }
     let (_, body) = inline_content(db, c, id)?;
-    let rec = sites::parse(&body).filter(|r| r.name == name)?;
+    let rec = record_of(&body).filter(|r| r.name == name)?;
     use sha2::Digest;
     Some(json!({"id": id, "number": v["n"], "height": v["h"], "name": rec.name, "pages": rec.pages_json(), "chains": rec.chains,
-                "size": body.len(), "sha256": hex::encode(sha2::Sha256::digest(&body))}))
+                "size": body.len(), "sha256": hex::encode(sha2::Sha256::digest(&body)), "maker": v["m"]}))
 }
 
 /// A name's site, as sites.rs `site` answers it on a coin chain: {name, claim, holder, page}.
 pub fn site(db: &ChainDb, p: &ChainParams, name: &str) -> Value {
     let c = p.chain_no;
-    let made = sites::site_name(name).filter(|n| n.ends_with(ENDING));
+    let made = Some(name).filter(|n| n.is_ascii()).and_then(sites::site_name).filter(|n| n.ends_with(ENDING));
     let mut out = json!({"name": made, "claim": null, "holder": null, "page": null});
     let Some(made) = made else { return out };
     let Some(claim) = claim_of(db, c, &made) else { return out };
     let who = item(db, c, &claim).and_then(|v| v["owner"].as_str().map(String::from));
     out["claim"] = json!(claim);
     out["holder"] = json!(who);
-    if let Some(who) = who {
+    // The newest record that counted (a name nobody holds has no site).
+    if who.is_some() {
         let recs = db.store(c).read(|r| r.scan_prefix(SITE, &site_prefix(c, &made))).unwrap_or_default();
-        if let Some(page) = recs.iter().rev().find_map(|(_, id)| record(db, c, std::str::from_utf8(id).ok()?, &made, &who)) {
+        if let Some(page) = recs.iter().rev().find_map(|(_, id)| record(db, c, std::str::from_utf8(id).ok()?, &made)) {
             out["page"] = page;
         }
     }
@@ -319,7 +366,7 @@ pub fn directory(db: &ChainDb, p: &ChainParams) -> Vec<Value> {
     let mut out: Vec<Value> = names.iter().filter_map(|n| {
         let s = site(db, p, n);
         let page = s["page"].as_object()?;
-        let rec = sites::parse(&inline_content(db, c, page["id"].as_str()?)?.1)?;
+        let rec = record_of(&inline_content(db, c, page["id"].as_str()?)?.1)?;
         Some(json!({"name": n, "page": page["id"], "number": page["number"], "height": page["height"], "title": sites::title_of(rec.page("/"))}))
     }).collect();
     out.sort_by_key(|v| std::cmp::Reverse(v["height"].as_u64().unwrap_or(0)));
@@ -354,6 +401,27 @@ mod tests {
         assert_eq!(claim_name("text/plain", b"a.b.arcade"), None);
         assert!(payload("text/plain", &[b'x'; BODY_MAX + 1]).is_none());
         assert!(inline(&[OP_RETURN, 4, b'a', b'i', b'n', b's']).is_none());
+    }
+
+    /// Names are ASCII: case folds as ASCII does, and a name with any other character is no name here (its lowercase
+    /// would depend on the toolchain's Unicode tables).
+    #[test]
+    fn names_fold_ascii_case_and_refuse_other_letters() {
+        assert_eq!(claim_name("text/plain", b"FROG.Arcade"), Some("frog.arcade".into()));
+        assert_eq!(claim_name("Text/Plain; charset=utf-8", b"  frog.arcade  "), Some("frog.arcade".into()));
+        assert_eq!(claim_name("application/json", br#"{"p":"dns","op":"reg","name":"Frog-1.ARCADE"}"#), Some("frog-1.arcade".into()));
+        // The Kelvin sign lowercases to an ASCII k, a capital sharp s to two letters, full-width letters to ASCII ones.
+        for odd in ["fro\u{212a}.arcade", "stra\u{1e9e}e.arcade", "\u{ff46}rog.arcade", "fr\u{f6}g.arcade", "frog.arcad\u{0415}"] {
+            assert_eq!(claim_name("text/plain", odd.as_bytes()), None, "{odd}");
+            let json = serde_json::json!({"p": "dns", "op": "reg", "name": odd}).to_string();
+            assert_eq!(claim_name("application/json", json.as_bytes()), None, "{odd}");
+            let rec = serde_json::json!({"p": "mesh", "name": odd, "pages": {"/": "hi"}}).to_string();
+            assert!(record_of(rec.as_bytes()).is_none(), "{odd}");
+        }
+        assert_eq!(claim_name("text/pla\u{131}n", b"frog.arcade"), None);
+        let rec = |name: &str| serde_json::json!({"p": "mesh", "name": name, "pages": {"/": "caf\u{e9}"}}).to_string();
+        assert_eq!(record_of(rec("Frog.ARCADE").as_bytes()).map(|r| r.name), Some("frog.arcade".into()), "a page's text may be any text");
+        assert!(record_of(rec("frog.doge").as_bytes()).is_none());
     }
 
     #[test]
