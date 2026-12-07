@@ -603,6 +603,11 @@
       li.querySelector(".sd").textContent = s.info ? s.detail : stageText(s, state, p);
       if (s.current) li.querySelector(".sn").textContent = `${s.name} (now)`;
       li.querySelector(".bar > i").style.width = p + "%";
+      // An ord index made before ord packs (chains.status: before_packs on its row): what that means and what to do.
+      // Nothing is rebuilt by itself; the "Remove index" button is on this row, "Add" in the list above.
+      if (s.before_packs) {
+        li.append(Object.assign(document.createElement("div"), { className: "s bad", textContent: `This index was ${s.before_packs.note}. To change that, ${s.before_packs.todo}.` }));
+      }
       // Remove-index buttons on index stages.
       const ix = s.index;
       if (ix && !(st.home && (ix === "ledger" || ix === "addresses"))) {

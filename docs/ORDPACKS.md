@@ -46,17 +46,26 @@ span `lo..=hi` lands inside one output, only the pack's row changes.
 
 The anchor row means everything that asks "what does this coin carry" or "is this coin live" works
 unchanged. That covers the bulk build's live set, `carries`, and wallets keeping inscribed coins
-apart. The readers (`on_coin`, `on_coin_at`, `location`, `held_by`, `coin_rows`, the explorer)
-unfold packs.
+apart. The readers (`on_coin`, `on_coin_at`, `location`, `inscription`, `held_by`, `coin_rows`, the
+explorer) unfold packs, and give a coin's inscriptions in the order the per-inscription rows have:
+by offset, then by id.
 
 ### A spend
 
 - **A pack whose whole span lands in one output:** its row is rewritten and its anchor moves.
   Journal line: `P <pack> <txid>:<vout>:<base> <lo> <hi>`.
-- **A split pack:** its members are read. The output that gets the most of them keeps the pack,
-  with `lo`/`hi` narrowed to theirs; on a tie, the first such output keeps it. Every other member
-  leaves and is placed exactly as a loose inscription, including going to the fee. The cost grows
-  with the members that leave, not with the pack.
+- **A split pack:** its members are read a page at a time (4,096 rows), twice: once to count where
+  they land, once to place the ones that leave. The output that gets the most of them keeps the
+  pack, with `lo`/`hi` narrowed to theirs; on a tie, the first such output keeps it. Every other
+  member leaves and is placed exactly as a loose inscription, including going to the fee. The rows
+  written grow with the members that leave, not with the pack; the reads grow with the pack.
+- **A pack that goes to the fee whole** is read once. Each member is burned as a loose inscription
+  is (its place removed, its record marked, the riders told), so that block's journal record and
+  undo record still hold a few rows for each member: about 360 bytes of journal each, as before packs. Only the
+  members themselves are never in memory together.
+- **A reinscription** is marked when an inscription is already at the transaction's first unit,
+  loose or a pack's member, whichever input carries it (a pack on a later input behind zero-value
+  inputs starts at the first unit too).
 - **Forming:** at least `PACK_MIN` (1,000) carried inscriptions landing in one output form a pack,
   whose id is that output's (txid, vout). Births and Pepecoin parents don't count. Their moves are
   journaled as before (an `M` line each), plus `F <pack> <txid>:<vout>:<base> <count>`.
@@ -77,7 +86,9 @@ Pack moves don't call `OrdHook::moved`, and nothing is lost by that:
 The test chain is in the Doginals dialect: 2,600 inscriptions, three of them DRC-20-style transfer
 notes, gathered on one coin, then moved, split, reinscribed, merged and burned.
 
-The packed index tells exactly what the per-inscription index tells:
+The packed index tells exactly what the per-inscription index tells, after every block, wound back
+block by block, and connected again (two more test chains cover a pack on a later input behind a
+zero-value one, whole packs sent to the fee, and three inscriptions at one place):
 
 - every inscription's place;
 - every record, including the burned and reinscription marks;
@@ -108,13 +119,30 @@ Rows before that height are unchanged, so segments already sealed stay valid.
   the first 10,000-block ord segment of the heavy stretch, so a whole segment is either
   per-inscription or packed. Everything below it is unchanged.
 - **An arcade already past the height** (an older release that built Dogecoin's ord index beyond
-  5,780,000) still answers right after it updates: its loose rows form packs the next time their
-  coin moves. Only its journal from 5,780,000 to its update differs from a fresh build's, so its ord
-  segments in that stretch won't match the listed ones until it rebuilds its ord index from there.
-  A fresh install builds packed from the start.
+  5,780,000; every arcade that had the index when packs were released) still answers right after it
+  updates: its loose rows form packs the next time their coin moves. But its rows and journals from
+  5,780,000 to its update are one per inscription where every packed index has packs, so:
+  - The block at the pack height writes a marker (`ord.v1.state` `packs`); an index carried past the
+    height by an older release has none (`ord::packed_rows_ok`).
+  - Without the marker the arcade makes no root of an ord segment from the height
+    (`arcseg::root_of`): it neither seals, offers nor checks those segments.
+  - The operator is told on the chain's ord index row (`chains.status`, the stage's `before_packs`
+    field; the Chains page shows it): "remove and add the Dogecoin inscription index to keep and
+    seal its rows from block 5,780,000". Nothing is rebuilt by itself.
+  - A fresh install builds packed from the start.
 - **Where it applies:** scriptSig ord only (Doginals, Pepinals and the rest). Bitcoin-kind ord
   (Bitcoin, Litecoin) keeps per-inscription rows.
-- **The ARCADE chain needs no rules version for it:** the catalog lists an ord segment by its root
-  once enough weight attests it, and the ord fraud proof checks `ord.v1.insc` rows, which packs leave
-  as they are. Arcades on releases from before and after the height only disagree on Dogecoin ord
-  segments from 5,780,000 on; the listed root is the one that gathers the weight first.
+- **The ARCADE chain lists packed rows from rules version 9** (`arcade_arc::params::rules_v9`,
+  `RULES_KNOWN = 9`). A catalog entry for the ord family of a pack-scheduled chain whose range reaches
+  the pack height is refused, as a rule of block validity, wherever version 9 is not in force
+  (`catalog.rs`). Releases from before packs can't read packed rows (they would take a pack's anchor
+  row for an inscription); they know version 8 at most, so they stop at version 9's first block and
+  never take such a segment.
+  - **Testnet:** version 9 from ARCADE block **13,000** (`params::RULES_V9_HEIGHT`, set ahead of the
+    tip of about 12,500 on 2026-12-06). The release that carries it must be out well before that
+    block. Until 13,000 every arcade, old or new, refuses such an entry; from 13,000 the updated
+    ones take it and the others have stopped.
+  - **Mainnet:** not scheduled. Mainnet lists no packed ord rows until a release gives version 9 a
+    height there.
+  - **Work stamps (version 8) are not switched on by it.** The testnet's schedule goes from 7 to 9;
+    `rules_v8` holds only where a network schedules 8 itself.

@@ -1367,6 +1367,27 @@ fn pct(done: u64, total: u64) -> f64 {
     if total == 0 { 0.0 } else { (done as f64 * 100.0 / total as f64).min(100.0) }
 }
 
+/// What the ord index's row says when the index was made before ord packs (docs/ORDPACKS.md, "Rollout"): it has read
+/// to `at`, past the chain's pack height, but did not record packs from that height (an older release built it; every
+/// arcade that had Dogecoin's inscription index when packs were released is in this state). It answers right, but its
+/// rows from the height are one per inscription where every other arcade's are packed, so it makes no ord segment
+/// from there (crate::arcseg::root_of). Nothing is rebuilt by itself: the operator is told, here and on the Chains
+/// page, and decides. None for an index in order, or a chain without packs.
+pub fn before_packs(db: &arcade_chaindb::ChainDb, p: &ChainParams, at: u64) -> Option<Value> {
+    let from = arcade_ledger::ordpack::packs_from(p)?;
+    if arcade_ledger::ord::packed_rows_ok(db, p, at) {
+        return None;
+    }
+    // "5,780,000".
+    let digits = from.to_string();
+    let n = digits.as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join(",");
+    Some(json!({
+        "from": from,
+        "note": format!("made before ord packs: its rows from block {n} are kept one for each inscription, so this arcade does not seal, offer or check {}'s inscription segments from there", p.name),
+        "todo": format!("remove and add the {} inscription index to keep and seal its rows from block {n}", p.name),
+    }))
+}
+
 fn label(p: &ChainParams, ix: &str) -> String {
     match ix {
         "addresses" => "Addresses".into(),
@@ -1590,6 +1611,12 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
         let ord_family = name == crate::ixinitsvc::NAME || is_rider(ix);
         if ord_family {
             row["group"] = json!("ord");
+        }
+        // An ord index an older release carried past the chain's pack height: said on its row, with what to do.
+        if ix == "ord" {
+            if let Some(note) = before_packs(&node.chain, p, at) {
+                row["before_packs"] = note;
+            }
         }
         // What it waits for, when it does: the bulk build (the Index init rows), or the blocks.
         let bulk = stages.iter().find(|s| s["name"] == "Index init · ord" && s["pct"].as_f64().unwrap_or(0.0) < 100.0).filter(|_| ord_family);
@@ -2515,6 +2542,31 @@ fn stage_rate(chain: &str, stage: &str, at: Option<u64>) -> Option<f64> {
 #[cfg(test)]
 mod one_follower_tests {
     use super::*;
+
+    /// The ord index's row tells an operator whose index was made before packs, and what to do; an index that
+    /// recorded packs from the height, one still below it, and a chain without packs say nothing.
+    #[test]
+    fn an_ord_index_made_before_packs_says_so_on_its_row() {
+        use arcade_chain::params::{DOGECOIN_MAIN, PEPECOIN_MAIN};
+        let dir = tempfile::tempdir().unwrap();
+        let db = arcade_chaindb::ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+        let p = &DOGECOIN_MAIN;
+        let c = p.chain_no;
+        db.add_indexer(c, Arc::new(arcade_ledger::ord::OrdIndexer::new(&[]))).unwrap();
+        let from = arcade_ledger::ordpack::packs_from(p).unwrap() as u64;
+        assert_eq!(from, 5_780_000);
+        assert_eq!(before_packs(&db, p, from - 1), None, "not there yet");
+        let told = before_packs(&db, p, from).expect("past the height without the marker");
+        assert_eq!(told["from"], 5_780_000);
+        assert_eq!(told["todo"], "remove and add the Dogecoin inscription index to keep and seal its rows from block 5,780,000");
+        assert!(told["note"].as_str().unwrap().starts_with("made before ord packs: its rows from block 5,780,000 "), "{told}");
+        assert!(before_packs(&db, p, 6_000_000).is_some());
+        assert_eq!(before_packs(&db, &PEPECOIN_MAIN, 6_000_000), None, "a chain without packs");
+        // The index that recorded packs from the height has the marker (the block at that height writes it).
+        let key = [&c.to_be_bytes()[..], arcade_ledger::ordpack::MARKER].concat();
+        db.store(c).write(|w| w.put(arcade_ledger::ord::STATE, &key, &(from as u32).to_be_bytes())).unwrap();
+        assert_eq!(before_packs(&db, p, 6_000_000), None);
+    }
 
     #[test]
     fn a_second_thread_waits_for_the_first_to_give_the_chain_back() {

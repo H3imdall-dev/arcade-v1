@@ -592,7 +592,8 @@ pub fn root_of(node: &Node, p: &ChainParams, family: u8, first: u64, last: u64) 
         static TOLD: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
         if TOLD.lock().unwrap_or_else(|e| e.into_inner()).insert(p.chain_no) {
             let h = arcade_ledger::ordpack::packs_from(p).unwrap_or(0);
-            eprintln!("arc: {} ord: this arcade's ord index went past block {h} before it recorded packs (an older release built it), so its ord segments from {h} are not sealed or judged here; remove and add the ord index to rebuild it", p.key);
+            // Once in the log; the operator reads it on the chain's ord index row (crate::chains::before_packs).
+            eprintln!("arc: {} ord: this arcade's ord index went past block {h} before it recorded packs (an older release built it), so its ord segments from {h} are not sealed or judged here; remove and add the {} inscription index to keep and seal its rows from block {h}", p.key, p.name);
         }
         return None;
     }
