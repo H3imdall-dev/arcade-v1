@@ -916,10 +916,19 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             let chain = s("chain").filter(|c| !c.is_empty()).ok_or("chain required (doge, pep, peptest, dgb, flop, wjk, shic, ltc, ltctest)")?;
             // Litecoin only: metadata (any JSON, written as CBOR) and a metaprotocol.
             let x = crate::doginals::Extra::of(&req);
+            // `to`: an address, or an @tag whose holder's address on this chain it goes to (resolved once, here).
+            let to = match s("to").filter(|t| !t.trim().is_empty()) {
+                Some(t) => Some(crate::coinsend::inscribe_to(node, crate::doginals::chain(node, &chain)?, &t)?),
+                None => None,
+            };
             if req["cmd"] == "ord.inscribe_estimate" {
-                crate::doginals::estimate(node, &chain, &ctype, &bytes, &x)
+                let mut v = crate::doginals::estimate(node, &chain, &ctype, &bytes, &x)?;
+                if let (Some(a), Some(o)) = (&to, v.as_object_mut()) {
+                    o.insert("to".into(), json!(a));
+                }
+                Ok(v)
             } else {
-                crate::doginals::inscribe(node, &chain, &ctype, &bytes, s("to").as_deref(), s("name").as_deref(), &x)
+                crate::doginals::inscribe(node, &chain, &ctype, &bytes, to.as_deref(), s("name").as_deref(), &x)
             }
         }
         "ord.inscribe_status" => crate::doginals::status(node, s("id").as_deref()),

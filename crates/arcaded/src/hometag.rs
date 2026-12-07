@@ -631,6 +631,23 @@ pub(crate) mod tests {
         assert_eq!(all_of_address(node, &alice).iter().map(|(c, t)| (c.key, t.as_str())).collect::<Vec<_>>(), [(p.key, "alice")]);
     }
 
+    /// Inscribing "to" someone (crate::coinsend::inscribe_to): an address as given, an @tag to its holder's address
+    /// (plain or with its chain), an unclaimed tag refused, and anything else refused with what it takes.
+    #[test]
+    fn inscribe_to_an_address_or_a_tag() {
+        let t = crate::sitesvc::tests::setup();
+        let (node, p) = (&t.node, t.p);
+        let _ = node.chain.add_indexer(p.chain_no, std::sync::Arc::new(arcade_ledger::engine::LedgerIndexer));
+        let alice = base58check(p.p2pkh_version, &[9; 20]);
+        put_tag(node, p.chain_no, "alice", &alice);
+        let other = base58check(p.p2pkh_version, &[7; 20]);
+        assert_eq!(crate::coinsend::inscribe_to(node, p, &format!(" {other} ")).unwrap(), other);
+        assert_eq!(crate::coinsend::inscribe_to(node, p, "@Alice").unwrap(), alice);
+        assert_eq!(crate::coinsend::inscribe_to(node, p, &format!("@alice.{}", p.key)).unwrap(), alice);
+        assert!(crate::coinsend::inscribe_to(node, p, "@bob").unwrap_err().contains("not claimed"));
+        assert!(crate::coinsend::inscribe_to(node, p, "not an address!").unwrap_err().contains("address or an @tag"));
+    }
+
     /// Two people, one name: @alice held by one key on the home chain and by another on Dogecoin (its ledger kept
     /// here). A plain @alice is ambiguous (each listed, to pick); `@alice.<chain>` names each one's own holder; each
     /// holds the tag only on their own chain; a payment in another coin with no proof is refused.

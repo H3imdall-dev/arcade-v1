@@ -20,7 +20,7 @@ const INSC = (() => {
   const FEEDS = { doge: { name: "DogeFeed", coin: "DOGE", chain: "Dogecoin" }, dgb: { name: "DigiFeed", coin: "DGB", chain: "DigiByte" },
     dgbtest: { name: "DigiFeed", coin: "DGB", chain: "DigiByte testnet" } };
   const feedHere = () => FEEDS[st.chain];
-  const st = { mesh: false, view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map(), feedNext: null, feedBusy: false, feedDrawn: null };
+  const st = { mesh: false, view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map(), feedNext: null, feedBusy: false, feedDrawn: null, toAddr: "" };
   // Pictures inscribed from this window, kept here (small ones in this browser too): a borrowed chain's index may
   // not be readable here, and the picture is the file that was sent.
   const OWN = "arcade.insc.pics";
@@ -117,7 +117,7 @@ const INSC = (() => {
     const sel = h("select", { id: "insc-chain", onchange: (e) => switchTo(e.target.value) },
       ...have.map((k) => h("option", { value: k, selected: k === st.chain }, CHAINS[k])));
     const toOn = h("input", { type: "checkbox", id: "insc-to-on", onchange: (e) => { $("insc-to").hidden = !e.target.checked; price(); } });
-    const to = h("input", { type: "text", id: "insc-to", hidden: true, placeholder: "An address on the same chain", onchange: price });
+    const to = h("input", { type: "text", id: "insc-to", hidden: true, placeholder: "An address or @tag on the same chain", onchange: price });
     box.replaceChildren(
       h("div", { class: "card insc-pad" }, drop, fileIn, h("div", { id: "insc-files", class: "insc-files" })),
       h("div", { class: "card insc-pad" },
@@ -162,15 +162,25 @@ const INSC = (() => {
     if (!st.files.length || !st.chain) { box.hidden = true; return; }
     box.hidden = false;
     box.replaceChildren(h("p", { class: "insc-hint" }, "Working out the cost…"));
+    st.toAddr = "";
     try {
+      // To another address or an @tag: a plain @name held on several chains asks which one first.
+      let toIn = $("insc-to-on").checked ? $("insc-to").value.trim() : "";
+      if (toIn) {
+        const t = await pickTag(toIn);
+        if (t === null) { box.replaceChildren(h("p", { class: "insc-hint" }, "Pick who it goes to.")); return; }
+        if (t !== toIn) { $("insc-to").value = t; toIn = t; }
+      }
       const qs = [];
-      for (const f of ordered()) qs.push(await api("ord.inscribe_estimate", { chain: st.chain, data: f.data, encoding: "base64", contenttype: f.type }));
+      for (const f of ordered()) qs.push(await api("ord.inscribe_estimate", { chain: st.chain, data: f.data, encoding: "base64", contenttype: f.type, to: (toIn && !qs.length) ? toIn : undefined }));
+      // The address it lands on, worked out once here: the files go there even if the tag changes hands meanwhile.
+      st.toAddr = toIn ? String(qs[0].to || toIn) : "";
       st.quotes = qs;
       const sum = (k) => qs.reduce((a, q) => a + Number(q[k] || 0), 0);
       let free = null;
       try { const k = await api("wallet.keys", { chain: st.chain }); free = (k || []).reduce((a, x) => a + Number(x.free || 0), 0); } catch { /* no wallet yet */ }
       const total = sum("total"), txs = sum("transactions"), rounds = qs.reduce((a, q) => a + Number(q.rounds || 1), 0);
-      const to = $("insc-to-on").checked ? $("insc-to").value.trim() : "";
+      const to = !toIn ? "" : st.toAddr !== toIn ? `${toIn} (${st.toAddr})` : toIn;
       const rows = [["Files", String(qs.length)], ["Data", `${sum("bytes").toLocaleString()} bytes in ${sum("pieces").toLocaleString()} pieces`],
         ["Transactions", txs.toLocaleString()], ["Network fees", coins(sum("fee"), st.chain)], [`The coin each one sits on (${qs.length} ×)`, coins(sum("postage"), st.chain)],
         ["Total", coins(total, st.chain)]];
@@ -193,7 +203,7 @@ const INSC = (() => {
 
   // One file after another: the next once a block holds the one before's commit.
   async function go() {
-    const to = $("insc-to-on").checked ? $("insc-to").value.trim() : "";
+    const to = st.toAddr;
     st.queue.push(...ordered().map((f) => ({ ...f, chain: st.chain, to })));
     st.files = []; st.confirm = false;
     drawFiles(); price();
