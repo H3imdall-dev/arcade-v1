@@ -1109,7 +1109,10 @@ $("w-aid-check").addEventListener("click", async () => {
     } else if (kind === "sign") {
       const r = await api("id.sign_pair", { qr: code });
       const home = r.home && r.home.address ? `${r.home.name || r.home.chain} ${r.home.address} and ` : "";
-      $("w-aid-text").textContent = `Let ${r.host} ask this app to sign, as ${r.tag ? "@" + r.tag : "this account"} (${home}Dogecoin ${r.address})? Only if that screen shows ${r.number}. Your words stay here: the site only gets your addresses, and you approve every signature in this app.`;
+      // The chains the site asked for at pairing (each chain's own wallet address, the Wallet tab's).
+      const more = (r.chains || []).length ? ` It also gets your address on ${(r.chains || []).map((c) => `${c.name} (${c.address})`).join(", ")}.` : "";
+      const odd = (r.unknown_chains || []).length ? ` It asked for chains this app doesn't know (${r.unknown_chains.join(", ")}): those are left out.` : "";
+      $("w-aid-text").textContent = `Let ${r.host} ask this app to sign, as ${r.tag ? "@" + r.tag : "this account"} (${home}Dogecoin ${r.address})?${more}${odd} Only if that screen shows ${r.number}. Your words stay here: the site only gets your addresses, and you approve every signature in this app.`;
       $("w-aid-send").textContent = `The number is ${r.number}: pair`;
     } else {
       const r = await api("id.answer", { code, chain: $("w-aid-chain").value });
@@ -1250,8 +1253,15 @@ $("w-aid-screen").addEventListener("click", async () => {
 // What paired sites ask: one card each, with what it does, and Sign / Refuse.
 const aidShown = new Set();
 // One PSBT's lines: what it spends and returns, any inscription, every output, the coins it signs.
-function aidPsbtLines(r, unit) {
+// A trust colour (sitesign.rs): green = every signed coin checked unspent on that chain here, yellow = this arcade
+// can't read that chain (said, still signable), red = a coin not found there (Dogecoin, old sites).
+function aidCaution(c) {
+  if (!c || !c.note || c.level === "green") return [];
+  return [h("div", { class: "msg caution " + c.level + (c.level === "red" ? " bad" : ""), role: "alert" }, (c.level === "red" ? "⚠ " : "") + c.note)];
+}
+function aidPsbtLines(r, unit, inBatch) {
   const body = [];
+  if (!inBatch) body.push(...aidCaution(r.caution));
   const amt = (k) => aidAmt(k, r.unit || unit);
   if (r.label) body.push(h("div", { class: "aid-sub" }, `The site calls it: “${r.label}”`));
   const net = Number(r.to_you || 0) - Number(r.from_you || 0);
@@ -1266,17 +1276,24 @@ function aidPsbtLines(r, unit) {
 }
 function aidCard(r) {
   const amt = (k) => aidAmt(k, r.unit);
-  const on = r.key === "home" ? ` with its ${r.chain_name || r.chain} key (${r.address})` : "";
+  const on = r.kind === "addresses" ? "" : r.chain !== "doge" ? ` with its ${r.chain_name || r.chain} key (${r.address})` : "";
   const head = h("div", { class: "aid-req-head" }, h("b", {}, r.site), ` asks ${r.account ? "@" + r.account : "this account"} to sign${on}`);
   const body = [];
   if (r.kind === "message") {
     if (r.label) body.push(h("div", { class: "aid-sub" }, `The site calls it: “${r.label}”`));
     body.push(h("div", { class: "aid-sub" }, "A message (it proves you hold this address; it moves no coins):"), h("pre", { class: "aid-msgtext" }, r.message));
+    if (r.form === "bound") body.push(h("div", { class: "aid-sub" }, `Signed as below, with ${r.chain_name || r.chain}'s message prefix: it names ${r.site} and ${r.chain}, so it can't be used on another site or chain.`), h("pre", { class: "aid-msgtext" }, r.signed_text));
+    else body.push(h("div", { class: "msg caution yellow", role: "alert" }, `Legacy form${r.form === "legacy-old-site" ? " (an older site)" : " (the site asked for it)"}: the message alone, not tied to ${r.site} or to ${r.chain_name || r.chain}. Another site that asks for the same text could reuse this signature.`));
+  } else if (r.kind === "addresses") {
+    if (r.label) body.push(h("div", { class: "aid-sub" }, `The site calls it: “${r.label}”`));
+    body.push(h("div", { class: "aid-sub" }, "It asks for your address on more chains (each chain's own wallet address; it moves no coins and signs nothing):"));
+    body.push(h("ul", {}, (r.chains || []).map((c) => h("li", { class: "mono" }, `${c.name}: ${c.address}`))));
   } else if (r.kind === "psbts") {
+    body.push(...aidCaution(r.caution));
     const net = Number(r.to_you || 0) - Number(r.from_you || 0);
     body.push(h("div", {}, `${r.items.length} transactions, signed together with one yes. In all: spends ${amt(r.from_you)} of your coins; ${amt(r.to_you)} comes back to you; fees ${r.fee == null ? "unknown" : amt(r.fee)}. You ${net < 0 ? "pay " + amt(-net) : "receive " + amt(net)} in all.`));
     if (r.inscriptions) body.push(h("div", { class: "msg bad" }, `${r.inscriptions} of the coins you sign carry an inscription. Only go on if these are meant to move or be listed.`));
-    r.items.forEach((it, n) => body.push(h("details", { class: "aid-item" }, h("summary", {}, `${n + 1}. ${it.label || "Transaction " + (n + 1)}${it.inscriptions ? " · inscription" : ""}`), aidPsbtLines(it, r.unit))));
+    r.items.forEach((it, n) => body.push(h("details", { class: "aid-item" }, h("summary", {}, `${n + 1}. ${it.label || "Transaction " + (n + 1)}${it.inscriptions ? " · inscription" : ""}`), aidPsbtLines(it, r.unit, true))));
   } else {
     body.push(...aidPsbtLines(r, r.unit));
   }
@@ -1286,7 +1303,7 @@ function aidCard(r) {
     try { await api("id.sign_decide", { id: r.id, ok }); msg(out, ok ? "Signed and sent to the site." : "Refused: the site was told no.", ok ? "ok" : ""); setTimeout(aidPending, 1500); }
     catch (e) { msg(out, e.message, "bad"); ev.target.disabled = false; }
   };
-  return h("div", { class: "aid-req warn" }, head, body, h("div", { class: "row" }, h("button", { class: "primary", onclick: go(true) }, "Sign"), h("button", { onclick: go(false) }, "Refuse")), out);
+  return h("div", { class: "aid-req warn" }, head, body, h("div", { class: "row" }, h("button", { class: "primary", onclick: go(true) }, r.kind === "addresses" ? "Share" : "Sign"), h("button", { onclick: go(false) }, "Refuse")), out);
 }
 async function aidPending() {
   let list = [];

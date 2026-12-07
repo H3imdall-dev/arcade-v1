@@ -49,7 +49,7 @@ const DIGIID_MAGICS: [&str; 2] = ["DigiByte Signed Message:\n", "Bitcoin Signed 
 /// ARCADE's own prefix, which any chain's answer may use (arcade/llm.py MAGIC).
 pub(crate) const ARCADE_MAGIC: &str = arcade_wallet::keys::PEPECOIN_MAGIC;
 /// Chains an ARCADE ID never answers with (kept out of everything published).
-const NEVER: [&str; 2] = ["kot", "wjk"];
+pub(crate) const NEVER: [&str; 2] = ["kot", "wjk"];
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)

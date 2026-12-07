@@ -15,7 +15,7 @@ fn home() -> std::path::PathBuf {
 /// frame, so it gets these only; the rest (the wallet's words, a send of its own, options, other apps) is the main
 /// window's. A new door in appwindow.js needs its command here (tests::app_windows_ask_only_their_doors checks).
 const APP_WINDOW_COMMANDS: &[&str] = &[
-    "apps.node", "apps.owner", "apps.owner_send", "apps.perms", "apps.storage",
+    "apps.node", "apps.owner", "apps.owner_request", "apps.owner_send", "apps.perms", "apps.storage",
     // Spending allowances and the folder card (2026-11-21), sent by the window's own scripts, never by a page.
     "apps.allowance", "apps.allowance_use", "apps.folder_set", "folder.browse",
     // arcade.apps.open (2026-11-22): the window checks the other app and opens it in its own window after a yes on its card.

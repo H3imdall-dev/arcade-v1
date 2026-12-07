@@ -403,7 +403,20 @@
     },
     async owner(m) {
       if (m.op === "identity") return await api("apps.owner", { page: here });
-      if (m.op === "send") { const { arcade, seq, op, ...request } = m; return await api("apps.owner_send", { page: here, request }); }
+      // v1: always asks. The send is filed as a normal request and shown on the same approval card as /r/send
+      // (the card loop below); the page gets the old answer {txid, request, what, fee} once the person approves.
+      if (m.op === "send") {
+        const { arcade, seq, op, ...request } = m;
+        const f = await api("apps.owner_send", { page: here, request });
+        const until = Date.now() + 60 * 60 * 1000;
+        for (let r = f; ; r = await api("apps.owner_request", { page: here, id: f.request })) {
+          if (r.status === "sent") return { txid: r.txid, request: f.request, what: r.what || f.what, fee: r.fee };
+          if (r.status === "denied") throw new Error("declined");
+          if (r.status && r.status !== "pending") throw new Error(r.error || `the send was ${r.status}`);
+          if (Date.now() > until) throw new Error("not answered");
+          await new Promise((res) => setTimeout(res, 1500));
+        }
+      }
       throw new Error("owner ops are identity and send");
     },
     // arcade.files (/r/files.js): save a file to Downloads. No switch on the card; asks once per window.
@@ -1206,6 +1219,8 @@
       // The app's card is one arcade's word (a chain whose ledger isn't here): said above Approve, not hidden.
       if (who.caution) { const c = document.createElement("span"); c.className = "caution"; c.textContent = "⚠ " + who.caution; lines.push(c); }
       if (pv.note) lines.push(`“${pv.note}”`);
+      // arcade.owner.send from a page this wallet made and still holds: said, and still asked (v1: always asks).
+      if (pv.own_page) lines.push("This page is your own (this wallet made it and still holds it).");
       lines.push(outs, `Network fee: ${pv.fee_unit ? coinNum(pv.fee) + " " + pv.fee_unit : pep(pv.fee)}`);
       // One arcade alone (or none) vouched that its coins carry no inscription: said above Approve.
       if (pv.caution && pv.caution.note && pv.caution.level !== "green") {
