@@ -228,8 +228,19 @@ pub fn get(dir: &Path, family: u8, height: u32) -> Result<Option<Vec<u8>>> {
     if le(0) != height || le(8) == 0 {
         return Err(io(&path, format!("the record at byte {off} is not block {height}'s")));
     }
+    // The header's two lengths are believed only as far as the file bears them out, before any memory is asked for
+    // on their word. Since records may be up to 4 GiB (Dogecoin block 5,823,131's is 1.32 GB), a damaged header
+    // could otherwise ask for a 4 GiB buffer twice over (second review of #91). The packed bytes must be in the file;
+    // the unpacked length must be the one the packed bytes themselves declare (zstd writes it at their start).
+    let len = f.metadata().map_err(|e| io(&path, e))?.len();
+    if off + REC + le(8) as u64 > len {
+        return Err(io(&path, format!("block {height}'s record at byte {off} says it is {} bytes packed, past the file's end: the file is damaged", le(8))));
+    }
     let mut z = vec![0u8; le(8) as usize];
     f.read_exact(&mut z).map_err(|e| io(&path, e))?;
+    if zstd::zstd_safe::get_frame_content_size(&z).ok().flatten() != Some(le(4) as u64) {
+        return Err(io(&path, format!("block {height}'s record at byte {off} says it unpacks to {} bytes and its packed bytes say otherwise: the file is damaged", le(4))));
+    }
     let raw = zstd::bulk::decompress(&z, le(4) as usize).map_err(|e| io(&path, format!("block {height}'s record does not unpack: {e}")))?;
     if raw.len() != le(4) as usize || sha256(&raw)[..8] != b[12..20] {
         return Err(io(&path, format!("block {height}'s record fails its hash")));
@@ -603,6 +614,31 @@ mod tests {
         // Everything from a height on, a family at a time.
         assert_eq!(truncate_from(&dir, 5, 0).unwrap(), 1);
         assert_eq!(bytes(&dir), 0);
+    }
+
+    /// A record whose header gives a wrong unpacked length (here the format's largest, 4 GiB) is refused before a
+    /// buffer of that length is asked for: the packed bytes say how long they unpack to.
+    #[test]
+    fn a_damaged_length_is_an_error_before_memory_is_asked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(DIR);
+        append(&dir, 2, (0..3u32).map(|h| (h, &b"abcdefgh"[..]))).unwrap();
+        let p = path_of(&dir, 2, 0);
+        let whole = std::fs::read(&p).unwrap();
+        let second = HEAD as usize + REC as usize + zstd::bulk::compress(b"abcdefgh", LEVEL).unwrap().len();
+        for wrong in [u32::MAX, 1 << 30, 9, 7] {
+            let mut b = whole.clone();
+            b[second + 4..second + 8].copy_from_slice(&wrong.to_le_bytes());
+            std::fs::write(&p, &b).unwrap();
+            forget(&p);
+            assert_eq!(get(&dir, 2, 0).unwrap(), Some(b"abcdefgh".to_vec()));
+            let e = get(&dir, 2, 1).unwrap_err().to_string();
+            assert!(e.contains(&format!("says it unpacks to {wrong} bytes")) && e.contains("damaged"), "{e}");
+            assert_eq!(get(&dir, 2, 2).unwrap(), Some(b"abcdefgh".to_vec()));
+        }
+        std::fs::write(&p, &whole).unwrap();
+        forget(&p);
+        assert_eq!(get(&dir, 2, 1).unwrap(), Some(b"abcdefgh".to_vec()));
     }
 
     #[test]
