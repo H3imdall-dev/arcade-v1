@@ -23,6 +23,8 @@
   // trap Back or fill Visited by redirecting. `quietSeq`: the show() that came about that way; `loadedAt`: when the
   // frame shown now finished loading (0: not yet).
   let quietSeq = 0, loadedAt = 0;
+  // The site whose page is shown now ({name, chain}; null for a bare inscription), and the one open proposal.
+  let pageSite = null, prop = null;
   const EARLY_MS = 1000;
 
   const base = async () => {
@@ -121,6 +123,8 @@
     const my = ++seq;
     quietSeq = quiet ? my : 0;
     loadedAt = 0;
+    pageSite = null;
+    dropProposal();
     cur = addr;
     await base();
     paintBar(null);
@@ -189,6 +193,7 @@
           h("b", {}, c.chain_key || c.chain), h("span", { class: "faint mono" }, " held by " + shortId(c.holder || "")), lookedUp(c.looked_up_by)))));
       return;
     }
+    pageSite = r.name ? { name: r.name, chain: ck || "" } : null;
     // The side panel: what the Explorer knows of the name and its site.
     const pages = (r.paths || []).filter((p) => p !== r.path);
     info.replaceChildren(
@@ -509,6 +514,108 @@
     grid.replaceChildren(h("div", { class: "x-empty x-loading" }, "Asking every chain for its sites…"));
     await load(true);
   }
+
+  // ---------- proposals (a page asks to mint or pay: the site kit's docs/PARTS.md "Proposals") ----------
+  // Only from the frame shown here, one open at a time, dropped when the Browser goes elsewhere. The card is in the
+  // Browser's own side panel, built by the arcade from the chain (proposal.review), never from the page's words; the
+  // page hears back only {ok, txid} or {ok: false, error}, never an address or a balance.
+  const PROP_SEND_DELAY = 1000;
+  const coinStr = /^\d{1,10}(\.\d{1,8})?$/;
+  // "1.5" -> "150000000" (exact: no floating point).
+  const toSats = (a) => { const [i, f = ""] = a.split("."); return (BigInt(i) * 100000000n + BigInt((f + "00000000").slice(0, 8))).toString(); };
+  function proposalOf(d) {
+    if (!d || typeof d !== "object" || d.arcade !== "propose" || d.v !== 1 || !Number.isSafeInteger(d.seq)) return null;
+    const str = (x, max) => typeof x === "string" && x.length <= max ? x : null;
+    const chain = str(d.chain, 24), label = str(d.label, 80);
+    if (!chain || !/^[a-z0-9]+$/.test(chain)) return null;
+    if (d.kind === "mint" && typeof d.launch === "string" && IID.test(d.launch)) return { seq: d.seq, kind: "mint", chain, launch: d.launch.toLowerCase(), label };
+    if (d.kind === "pay" && str(d.to, 120) && /^[A-Za-z0-9]+$/.test(d.to) && typeof d.amount === "string" && coinStr.test(d.amount) && toSats(d.amount) !== "0")
+      return { seq: d.seq, kind: "pay", chain, to: d.to, amount: d.amount, sats: toSats(d.amount), label };
+    return null;
+  }
+  // The reply: only to the window that asked, only while it is still the page shown, and only these fields.
+  function replyTo(src, seq, ok, txidOrError) {
+    const f = root.querySelector("iframe.b-frame");
+    if (!f || f.contentWindow !== src) return;
+    try { src.postMessage(ok ? { arcade: "propose", seq, ok: true, txid: String(txidOrError || "") } : { arcade: "propose", seq, ok: false, error: String(txidOrError || "declined") }, "*"); } catch { /* gone */ }
+  }
+  function dropProposal() {
+    if (!prop) return;
+    prop.card.remove();
+    prop = null;
+  }
+  function proposalCard(src, q) {
+    const card = h("div", { class: "b-mint b-prop" }, h("h4", {}, q.kind === "mint" ? "The page asks you to mint" : "The page asks you to pay"),
+      h("p", { class: "faint" }, "Checking it against the chain…"));
+    const me = { card, src, seq: q.seq };
+    prop = me;
+    const done = (ok, what) => { if (prop !== me) return; replyTo(src, q.seq, ok, what); dropProposal(); };
+    const req = { chain: q.chain, kind: q.kind };
+    if (q.kind === "mint") req.launch = q.launch; else { req.to = q.to; req.amount = q.sats; }
+    if (pageSite) { req.site = pageSite.name; if (pageSite.chain) req.site_chain = pageSite.chain; }
+    const info = $("b-info");
+    info.prepend(card);
+    $("b-body")?.classList.remove("noinfo");
+    (async () => {
+      let r;
+      try { r = await api("proposal.review", req); } catch (e) {
+        if (prop !== me) return;
+        const close = h("button", {}, "Close");
+        close.onclick = () => done(false, "refused");
+        card.replaceChildren(card.firstChild, h("p", {}, e.message || String(e)), h("div", { class: "b-mint-row" }, close));
+        return;
+      }
+      if (prop !== me) return;
+      const unit = r.unit || q.chain;
+      const amt = (v) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${unit}`;
+      const site = r.site || {};
+      const who = site.name
+        ? h("div", {}, h("b", {}, site.name), " on ", h("span", { class: "chip" }, site.chain || "?"),
+            site.holder ? [" · held by ", h("span", { class: "mono", title: site.holder }, shortId(site.holder))] : "")
+        : h("div", { class: "faint" }, "A page with no site name (an inscription).");
+      const outs = (r.outputs || []).map((o) => h("div", { class: "b-prop-out" },
+        h("span", {}, o.n == null ? o.what : `${amt(o.value)} — ${o.what}`),
+        o.address ? h("span", { class: "mono faint", title: o.address }, " " + shortId(o.address)) : ""));
+      const checks = (r.checks || []).map((c) => vouchLine(c.level, c.text));
+      const send = h("button", { class: "primary", disabled: true }, r.level === "red" ? "Would pay but not count" : r.can_send ? (q.kind === "mint" ? "Mint" : "Pay") : "Can't send from here");
+      const no = h("button", {}, "Decline");
+      const msg = h("p", { class: "faint" });
+      no.onclick = () => done(false, "declined");
+      // Send wakes a second after the card appears: no click aimed at the page lands on it.
+      if (r.can_send && r.level !== "red") setTimeout(() => { if (prop === me) send.disabled = false; }, PROP_SEND_DELAY);
+      send.onclick = async () => {
+        send.disabled = no.disabled = true; msg.textContent = "Signing with this arcade's wallet…";
+        try {
+          const s = await api("proposal.send", { ...req, client_ref: "prop-" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36) });
+          if (prop !== me) return;
+          replyTo(src, q.seq, true, s.txid);
+          card.replaceChildren(card.firstChild, h("div", {}, "Sent: ", h("span", { class: "mono", title: s.txid || "" }, shortId(s.txid || "")),
+            q.kind === "mint" ? ". The item is yours once a block takes it." : "."));
+          prop = null;
+          setTimeout(() => card.remove(), 15000);
+        } catch (e) { if (prop !== me) return; msg.textContent = e.message || String(e); replyTo(src, q.seq, false, "failed"); no.disabled = false; no.textContent = "Close"; no.onclick = () => dropProposal(); }
+      };
+      card.replaceChildren(card.firstChild,
+        q.label ? h("div", { class: "faint" }, "The page's words (not checked): ", h("i", {}, q.label)) : "",
+        h("div", { class: "faint" }, "Who asks"), who,
+        h("div", {}, "On ", h("b", {}, r.chain_name || r.chain), q.kind === "pay" ? ` · pay ${q.amount} ${unit}` : r.price != null ? ` · price ${amt(r.price)}` : ""),
+        r.gets ? h("div", {}, h("b", {}, "You get: "), r.gets) : "",
+        outs.length ? [h("div", { class: "faint" }, "What would be sent"), ...outs] : "",
+        r.fee != null ? h("div", { class: "faint" }, `Network fee about ${amt(r.fee)}`) : "",
+        h("div", { class: "b-prop-checks" }, ...checks),
+        r.why ? h("div", { class: "b-mint-warn" + (r.level === "red" ? " red" : "") }, r.why) : "",
+        h("div", { class: "b-mint-row" }, send, no), msg);
+    })();
+  }
+  window.addEventListener("message", (ev) => {
+    const f = root.querySelector("iframe.b-frame");
+    if (!f || ev.source !== f.contentWindow || !ev.data || ev.data.arcade !== "propose") return;
+    const q = proposalOf(ev.data);
+    if (!q) { if (Number.isSafeInteger(ev.data.seq)) replyTo(ev.source, ev.data.seq, false, "bad proposal"); return; }
+    if (prop && !prop.card.isConnected) prop = null;   // its panel was redrawn
+    if (prop) { replyTo(ev.source, q.seq, false, "busy"); return; }
+    proposalCard(ev.source, q);
+  });
 
   // A site's own links (a kit like the .dgb sites' asks with postMessage({arcadeBrowse: "name.ending/path"})): only from
   // the page shown here, only a name or an inscription id, and it goes through the address bar like a typed one.

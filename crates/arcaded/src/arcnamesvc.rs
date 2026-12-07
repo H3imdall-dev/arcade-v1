@@ -61,7 +61,7 @@ fn me(node: &Node) -> Result<Me, String> {
 const FEE_PER_KB: u64 = 2 * arcade_arc::params::MIN_FEE_PER_KB;
 
 /// Send (or only quote) `tx`.
-fn finish(node: &Node, tx: arcade_chain::Tx, send: bool, mut out: Value) -> Result<Value, String> {
+pub(crate) fn finish(node: &Node, tx: arcade_chain::Tx, send: bool, mut out: Value) -> Result<Value, String> {
     out["txid"] = json!(tx.txid.to_hex());
     out["size"] = json!(tx.raw.len());
     out["sent"] = json!(false);
@@ -180,7 +180,7 @@ fn item_coin_ok(id: &str, value: u64, riding: &[String]) -> Result<(), String> {
 
 /// Mints of a launch in transactions still waiting (this arcade's pool): more than are left means some will pay and
 /// get nothing (unless the launch has slots: then the losers are double spends and never pay).
-fn waiting_mints(lid: &str) -> u64 {
+pub(crate) fn waiting_mints(lid: &str) -> u64 {
     crate::arcsvc::pool_txs().iter().filter(|tx| tx.outputs.iter().filter_map(|o| arcnames::inline(&o.script_pubkey))
         .any(|(_, b)| serde_json::from_slice::<Value>(&b).ok().as_ref().and_then(arcade_ledger::launchpad::mint_of_body).as_deref() == Some(lid))).count() as u64
 }
@@ -226,7 +226,7 @@ fn slot_mint(node: &Node, m: &Me, t: &Value, slots: &str, pay_script: &[u8], bod
 /// A coin chain's launches, read again when its tip moves (arcade_ledger::ordlaunch).
 static BOOKS: std::sync::Mutex<Option<std::collections::HashMap<u16, (arcade_chain::Hash256, std::sync::Arc<arcade_ledger::ordlaunch::Book>)>>> = std::sync::Mutex::new(None);
 
-fn book(node: &Node, p: &'static ChainParams) -> Result<std::sync::Arc<arcade_ledger::ordlaunch::Book>, String> {
+pub(crate) fn book(node: &Node, p: &'static ChainParams) -> Result<std::sync::Arc<arcade_ledger::ordlaunch::Book>, String> {
     let tip = node.chain.tip(p.chain_no).ok().flatten().ok_or_else(|| format!("{} isn't running here", p.key))?.hash;
     if let Some((h, b)) = BOOKS.lock().unwrap().as_ref().and_then(|m| m.get(&p.chain_no).cloned()) {
         if h == tip {
@@ -269,6 +269,45 @@ fn coin_launch(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     // Mints are built through the chain's inscriber (ord.inscribe), which pays no price yet: see docs/ARCADENAMES.md.
     t["mint_here"] = json!(false);
     Ok(t)
+}
+
+/// arcade.mint's transaction for launch `lid` (signed, not sent) and its answer before [`finish`]; refused when the
+/// launch's window is shut, it is sold out (minted plus waiting), or this wallet holds its per-address limit.
+pub(crate) fn mint_build(node: &Node, lid: &str) -> Result<(arcade_chain::Tx, Value), String> {
+    let m = me(node)?;
+    let t = arcnames::launch_info(&node.chain, m.p.chain_no, lid).ok_or_else(|| format!("{lid} isn't a launch that counts (in a block yet?)"))?;
+    let tip = node.chain.tip(m.p.chain_no).ok().flatten().map(|t| t.height as u64 + 1).unwrap_or(0);
+    if t["start"].as_u64().is_some_and(|x| tip < x) {
+        return Err(format!("minting opens at block {}; the next block is {tip}", t["start"]));
+    }
+    if t["end"].as_u64().is_some_and(|x| tip > x) {
+        return Err(format!("minting closed at block {}", t["end"]));
+    }
+    let (minted, supply) = (t["minted"].as_u64().unwrap_or(0), t["supply"].as_u64().unwrap_or(0));
+    let waiting = waiting_mints(lid);
+    if minted + waiting >= supply && t["slots"].is_null() {
+        return Err(format!("all {supply} are minted{}: a mint now could pay and get nothing", if waiting > 0 { format!(" or waiting for a block ({waiting} waiting, {} left)", supply - minted) } else { String::new() }));
+    }
+    if let Some(per) = t["per"].as_u64() {
+        let mine = arcnames::mints(&node.chain, m.p.chain_no, lid, 0, usize::MAX).iter().filter(|x| x["owner"].as_str() == Some(m.address.as_str())).count() as u64;
+        if mine >= per {
+            return Err(format!("this launch allows {per} per address, and this wallet holds {mine}"));
+        }
+    }
+    let price = t["price"].as_u64().unwrap_or(0);
+    let pay = t["pay"].as_str().unwrap_or("").to_string();
+    let pay_script = arcade_ledger::address::script_for_address(m.p, &pay).ok_or("the launch's pay address doesn't read")?;
+    let body = json!({"p": "mint", "l": lid}).to_string();
+    let left = supply - minted;
+    if let Some(slots) = t["slots"].as_str() {
+        let (tx, slot) = slot_mint(node, &m, &t, slots, &pay_script, body.as_bytes())?;
+        let pick = format!("one of {left} left, picked by the block that takes it");
+        return Ok((tx, json!({"id_at": 0, "launch": lid, "price": price, "pay": pay, "minted": minted, "left": left, "waiting": waiting,
+            "pick": pick, "supply": supply, "slot": slot, "safe": "this mint spends its own slot: if another mint takes that slot first, this one is never mined and never pays"})));
+    }
+    let tx = inscribe_paying(node, &m, "application/json", body.as_bytes(), Some((price, pay_script)))?;
+    let pick = format!("one of {left} left, picked by the block that takes it");
+    Ok((tx, json!({"id_at": 0, "launch": lid, "price": price, "pay": pay, "minted": minted, "left": left, "waiting": waiting, "pick": pick, "supply": supply})))
 }
 
 pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
@@ -427,41 +466,9 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             finish(node, tx, send, out)
         }
         "arcade.mint" => {
-            let m = me(node)?;
             let lid = s("launch").ok_or("launch required (a launch id)")?.to_lowercase();
-            let t = arcnames::launch_info(&node.chain, m.p.chain_no, &lid).ok_or_else(|| format!("{lid} isn't a launch that counts (in a block yet?)"))?;
-            let tip = node.chain.tip(m.p.chain_no).ok().flatten().map(|t| t.height as u64 + 1).unwrap_or(0);
-            if t["start"].as_u64().is_some_and(|x| tip < x) {
-                return Err(format!("minting opens at block {}; the next block is {tip}", t["start"]));
-            }
-            if t["end"].as_u64().is_some_and(|x| tip > x) {
-                return Err(format!("minting closed at block {}", t["end"]));
-            }
-            let (minted, supply) = (t["minted"].as_u64().unwrap_or(0), t["supply"].as_u64().unwrap_or(0));
-            let waiting = waiting_mints(&lid);
-            if minted + waiting >= supply && t["slots"].is_null() {
-                return Err(format!("all {supply} are minted{}: a mint now could pay and get nothing", if waiting > 0 { format!(" or waiting for a block ({waiting} waiting, {} left)", supply - minted) } else { String::new() }));
-            }
-            if let Some(per) = t["per"].as_u64() {
-                let mine = arcnames::mints(&node.chain, m.p.chain_no, &lid, 0, usize::MAX).iter().filter(|x| x["owner"].as_str() == Some(m.address.as_str())).count() as u64;
-                if mine >= per {
-                    return Err(format!("this launch allows {per} per address, and this wallet holds {mine}"));
-                }
-            }
-            let price = t["price"].as_u64().unwrap_or(0);
-            let pay = t["pay"].as_str().unwrap_or("").to_string();
-            let pay_script = arcade_ledger::address::script_for_address(m.p, &pay).ok_or("the launch's pay address doesn't read")?;
-            let body = json!({"p": "mint", "l": lid}).to_string();
-            let left = supply - minted;
-            if let Some(slots) = t["slots"].as_str() {
-                let (tx, slot) = slot_mint(node, &m, &t, slots, &pay_script, body.as_bytes())?;
-                let pick = format!("one of {left} left, picked by the block that takes it");
-                return finish(node, tx, send, json!({"id_at": 0, "launch": lid, "price": price, "pay": pay, "minted": minted, "left": left, "waiting": waiting,
-                    "pick": pick, "supply": supply, "slot": slot, "safe": "this mint spends its own slot: if another mint takes that slot first, this one is never mined and never pays"}));
-            }
-            let tx = inscribe_paying(node, &m, "application/json", body.as_bytes(), Some((price, pay_script)))?;
-            let pick = format!("one of {left} left, picked by the block that takes it");
-            finish(node, tx, send, json!({"id_at": 0, "launch": lid, "price": price, "pay": pay, "minted": minted, "left": left, "waiting": waiting, "pick": pick, "supply": supply}))
+            let (tx, out) = mint_build(node, &lid)?;
+            finish(node, tx, send, out)
         }
         "arcade.launch_info" | "arcade.mint_of" if s("chain").is_some_and(|c| c != "arctest") => coin_launch(node, cmd, req),
         "arcade.launch_info" => {

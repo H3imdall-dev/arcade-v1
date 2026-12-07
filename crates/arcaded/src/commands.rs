@@ -277,6 +277,8 @@ cmds! {
     "arcade.launch_info" Read "launch?, manifest?, from?, chain?" "A launch's terms (collection, items table, supply, price, pay, per, start, end, slots, maker), how many are minted and left, mints waiting, a few items not minted yet (sample), and the mints from item from (200 at most) with their holders. ARCADE testnet by default; chain peptest, dgbtest, ltctest or dogetest reads launches and mints inscribed there.";
     "arcade.mint_of" Read "id, chain?" "Whether a mint counts, and which launch and item number it is (ARCADE testnet, or chain peptest, dgbtest, ltctest, dogetest).";
     "arcade.item_send" Local "id, to, send?, client_ref?" "ARCADE testnet only: send an item this wallet holds (a mint) to an ARCADE address: its coin as the first input, that coin's value to the first output. Refused when the coin is worth more than an item's coin or carries anything else. client_ref (with send): as for ledger.item_open.";
+    "proposal.review" Local "chain, kind, launch?, to?, amount?, site?, site_chain?" "A site page's proposal, for the Browser's review card (site kit docs/PARTS.md \"Proposals\"): kind mint (launch: one item of it, on ARCADE testnet or a coin testnet launches are read on) or pay (to, amount in the smallest unit, on any chain this wallet sends on). Built here, from the chain, not sent: each output in plain words, fee, what you get, who asks (site, read here on site_chain) and checks as trust colours (green checked, yellow can't check or the site's record doesn't name it, red would pay but not count). can_send false when it can't be built.";
+    "proposal.send" Local "chain, kind, launch?, to?, amount?, site?, site_chain?, client_ref?" "Send what proposal.review showed: built and checked again, refused when a check is red or it can't be built. Signed with this wallet's key for that chain; coins carrying an item or inscription are never spent. client_ref: as for ledger.item_open." => "{sent, chain, kind, txid, id?, fee, review}";
     "arc.blob" Read "id" "A blob of the ARCADE chain (hex), fetched from linked arcades when it isn't here.";
     "arc.blob_publish" Wallet "path | hex, type, class?, gzip?, send?, client_ref?" "Put a file on the ARCADE chain as a blob. The fee is per started kB by class from rules version 5 (Temporary 0.000423, Release 0.00282, Permanent 0.003948, Boost 0.000282 ARCADE), 0.01 before. Copies kept: Permanent 3 from rules version 6 (7 before), Release 5, Temporary 3 for 90 days; a Temporary blob can be made Permanent later for the difference (arc.blob_upgrade). Without send, only the quote (blob_fee, fee).";
     "arc.blob_publish_large" Wallet "path | hex, type, class?, gzip?, name?, send?, client_ref?" "Put a file of up to 100 MB on the ARCADE chain as one large blob: parts of 4 MB over successive blocks, then a manifest naming them and the overall root; its id is the manifest's. Without send, the quote (parts, fee, blocks, seconds). Resumes after a restart without paying twice. arc.blob_publish switches to it above 4 MB.";
@@ -659,6 +661,8 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("frozen", "boolean", "true freezes (no automatic send spends them), false unfreezes."),
     ("pages", "object", "A site record's pages: {\"/\": page, \"/about\": page}, each MeshText, {html}, {id}, {app} or {mirror} (docs/ARCADENAMES.md)."),
     ("per", "integer", "The most items one address may mint."),
+    ("site", "string", "The name of the site asking (frog.arcade), as the Browser shows it."),
+    ("site_chain", "string", "The chain the asking site's name is held on (a chain key)."),
     ("price", "integer", "A price in the chain's smallest unit (1 ARCADE = 100,000,000)."),
     ("start", "integer", "The first block minting is open."),
     ("tip", "boolean", "Show the how-to tip (true) or not (false)."),
@@ -909,6 +913,8 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
 /// "" none), most (a number's limit, 0 none)).
 pub const PARAM_RULES: &[(&str, &str, &str, &str, u64)] = &[
     ("fog.keep", "mode", "segment,pin", "\"segment\"", 0),
+    ("proposal.review", "kind", "mint,pay", "", 0),
+    ("proposal.send", "kind", "mint,pay", "", 0),
     ("cpu.set", "level", "low,balanced,full,unthrottled", "", 0),
     ("screening.set", "mode", "borrow,own,off", "", 0),
     ("screening.set", "unchecked", "show_here,cover", "", 0),

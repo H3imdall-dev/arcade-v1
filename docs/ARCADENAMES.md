@@ -90,6 +90,24 @@ docs/PIPELINE.md §2 explains them for makers.
   `arcade.launch_info {chain}` and `arcade.mint_of {chain}` read them. Building a paying mint there waits for the
   inscriber to take a payment output; slots are ARCADE-only.
 
+### Proposals from a page
+
+A site page can't pay or sign. It posts a proposal to the Browser (the site kit's PARTS.md "Proposals"):
+`{arcade:"propose", v:1, seq, kind:"mint", chain, launch}` or `{..., kind:"pay", chain, to, amount}`.
+
+- The Browser takes it only from the frame it shows, one at a time, and drops it when it goes elsewhere.
+- It shows a review card in its own side panel, never in the page. The arcade builds the card from the chain
+  (`proposal.review`): who asks (name, chain, holder), each output in plain words, the fee, what you get.
+- Checks are trust colours. Green: checked (pays the launch's price to its payee, items left, under `per`).
+  Yellow: can't check here, or the site's record doesn't name that launch or payee. Red: it would pay but not count
+  (sold out, waiting >= left, window shut, at `per`, underpaid, a coin carrying an item spent).
+- Send wakes 1 second after the card shows. `proposal.send` builds and checks again, refuses red, and signs with
+  this wallet's key for that chain. Coins carrying an item or inscription are never spent.
+- The page hears back only `{ok:true, txid}` or `{ok:false, error}`: never an address or a balance.
+- Mints: ARCADE testnet, and free mints on the coin testnets (through the inscriber). A priced mint on a coin chain
+  is shown yellow and can't be sent yet. Pays: any chain this wallet sends on.
+- The Mint panel stays as the fallback for ARCADE testnet launches.
+
 ## Live mirrors
 
 `{"mirror": {"url": "https://arcade-nodes.com/"}, "id": "<inscribed copy>"}`: the viewer's own arcade fetches the
@@ -119,6 +137,7 @@ every path: each is fetched live, else the record's own page for that path. Arca
 | `arcade.launch {manifest, items, supply, price, pay?, per?, start?, end?, slots?, send?}` | open minting (slots: three transactions) |
 | `arcade.mint {launch, send?}` | mint one item, picked by the block; answers `left`, `waiting` |
 | `arcade.launch_info {launch \| manifest, from?, chain?}` · `arcade.mint_of {id, chain?}` | read, on ARCADE or a coin testnet |
+| `proposal.review {chain, kind, launch? \| to + amount?, site?, site_chain?}` · `proposal.send {..., client_ref?}` | a page's proposal: the review card, then send |
 
 The four that sign take `client_ref` (a retry with the same one answers with the first send, never signing twice).
 

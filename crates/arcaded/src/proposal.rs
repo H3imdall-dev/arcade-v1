@@ -1,0 +1,399 @@
+//! Page proposals: a site page in the Browser can't pay or sign (it runs sandboxed). It posts a proposal to the
+//! Browser (the site kit's docs/PARTS.md "Proposals"), and the Browser shows a review card in its own side panel.
+//! This module builds that card from the chain, never from the page:
+//!
+//!   proposal.review {chain, kind, launch? | to + amount?, site?, site_chain?}  what would be sent, output by output,
+//!                   in plain words, with the fee, what you get and checks as trust colours. Nothing is sent.
+//!   proposal.send   {the same, client_ref?}                                    builds it again, checks again, sends.
+//!
+//! kind "mint": one item of a launch, on ARCADE testnet (crate::arcnamesvc::mint_build: pays the launch's price to its
+//! payee, the item coin first) and on the coin testnets arcade_ledger::ordlaunch reads, where a free mint goes up
+//! through the chain's inscriber (crate::doginals; a priced one can't be built there yet). kind "pay": an amount to
+//! an address on any chain this wallet sends on (crate::coinsend: coins carrying an inscription stay out).
+//!
+//! Checks, as trust colours: green (checked), yellow (can't check, or the page names something its site's record
+//! doesn't), red (would pay but not count: sold out, more mints waiting than left, window shut, at the per-address
+//! limit, underpaid, or a coin carrying an item or inscription spent). proposal.send refuses red, and anything it
+//! can't build.
+use crate::node::Node;
+use arcade_chain::params::ChainParams;
+use serde_json::{json, Value};
+
+fn check(level: &str, text: impl Into<String>) -> Value {
+    json!({"level": level, "text": text.into()})
+}
+
+/// The worst level among `checks`: red, yellow, else green.
+pub fn worst(checks: &[Value]) -> &'static str {
+    let has = |l: &str| checks.iter().any(|c| c["level"] == l);
+    if has("red") {
+        "red"
+    } else if has("yellow") {
+        "yellow"
+    } else {
+        "green"
+    }
+}
+
+/// Coins as words: 150000000 -> "1.5".
+pub fn coins(v: u64) -> String {
+    let s = format!("{}.{:08}", v / 100_000_000, v % 100_000_000);
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Who asks: the site's name, chain and holder, read here (crate::namesites), and the launch its record names.
+fn asker(node: &Node, req: &Value) -> (Value, Vec<Value>) {
+    let Some(name) = req["site"].as_str().filter(|s| !s.is_empty()) else {
+        return (json!(null), vec![check("yellow", "No site is named: who asks can't be shown.")]);
+    };
+    let mut q = json!({"address": name});
+    if let Some(c) = req["site_chain"].as_str().filter(|c| !c.is_empty()) {
+        q["chain"] = json!(c);
+    }
+    match crate::namesites::browse(node, "explorer.browse", &q) {
+        Ok(r) if r["holder"].is_string() => {
+            let lent = !r["looked_up_by"].is_null();
+            let site = json!({"name": r["name"], "chain": r["chain_key"], "holder": r["holder"], "record": r["page"], "launch": r["launch"], "looked_up_by": r["looked_up_by"]});
+            (site, if lent { vec![check("yellow", "Who holds this name is another arcade's word: this arcade doesn't read that chain's names.")] } else { vec![] })
+        }
+        _ => (json!({"name": name}), vec![check("yellow", format!("{name}'s holder can't be read here."))]),
+    }
+}
+
+/// One output in plain words.
+fn out_row(n: usize, value: u64, address: Option<String>, what: &str) -> Value {
+    json!({"n": n, "value": value, "coins": coins(value), "address": address, "what": what})
+}
+
+/// The review: {kind, chain, unit, site, outputs, fee, gets, checks, level, can_send, why?}, plus the built
+/// transaction (not in the answer) for [`send`].
+enum Built {
+    Arc(arcade_chain::Tx, Value),
+    Pay,
+    Inscribe(Vec<u8>),
+    None,
+}
+
+fn review_of(node: &Node, req: &Value) -> Result<(Value, Built), String> {
+    let kind = req["kind"].as_str().unwrap_or("");
+    let key = req["chain"].as_str().filter(|c| !c.is_empty()).ok_or("chain required")?;
+    let p = crate::chains::find(key).ok_or_else(|| format!("unknown chain {key}"))?;
+    let (site, mut checks) = asker(node, req);
+    let mut v = json!({"kind": kind, "chain": p.key, "chain_name": p.name, "unit": crate::explorer::unit(p), "site": site, "outputs": [], "can_send": false});
+    if crate::borrow::is_borrowed(p.key) {
+        checks.push(check("yellow", format!("{} is borrowed here: coins and fees come from another arcade's copy, not checked here.", p.name)));
+    }
+    let built = match kind {
+        "mint" if Some(p.key) == crate::namesites::arc_names_chain().map(|c| c.key) => mint_arc(node, req, p, &mut v, &mut checks)?,
+        "mint" if arcade_ledger::ordlaunch::runs_on(p) => mint_coin(node, req, p, &mut v, &mut checks)?,
+        "mint" => return Err(format!("launches are minted on ARCADE testnet and on {} (not {key})", arcade_ledger::ordlaunch::CHAINS.join(", "))),
+        "pay" => pay(node, req, p, &mut v, &mut checks)?,
+        _ => return Err("kind is mint or pay".into()),
+    };
+    v["level"] = json!(worst(&checks));
+    v["checks"] = json!(checks);
+    if matches!(built, Built::None) {
+        v["can_send"] = json!(false);
+    }
+    Ok((v, built))
+}
+
+fn launch_named(site: &Value, lid: &str, checks: &mut Vec<Value>) {
+    match site["launch"].as_str() {
+        Some(l) if l.eq_ignore_ascii_case(lid) => checks.push(check("green", "The site's record names this launch.")),
+        _ if site["name"].is_string() => checks.push(check("yellow", "The site's record doesn't name this launch: the page asks for someone else's.")),
+        _ => {}
+    }
+}
+
+/// A collection's title, from its manifest ({"p":"matrix","title"}), when it can be read here.
+fn title_of(node: &Node, manifest: Option<&str>) -> Option<String> {
+    let (_, raw, _) = crate::namesites::content(node, manifest?, false)?;
+    let m: Value = serde_json::from_slice(&raw).ok()?;
+    m["title"].as_str().map(|t| t.chars().take(80).collect())
+}
+
+/// Window, sold out, waiting and per-address checks shared by both mint kinds. `waiting` None: can't be seen here.
+fn launch_checks(t: &Value, next: u64, waiting: Option<u64>, mine: Option<u64>, checks: &mut Vec<Value>) {
+    let (minted, supply) = (t["minted"].as_u64().unwrap_or(0), t["supply"].as_u64().unwrap_or(0));
+    let left = supply.saturating_sub(minted);
+    if let Some(s) = t["start"].as_u64().filter(|s| next < *s) {
+        checks.push(check("red", format!("Minting opens at block {s}; the next block is {next}: a mint now wouldn't count.")));
+    } else if let Some(e) = t["end"].as_u64().filter(|e| next > *e) {
+        checks.push(check("red", format!("Minting closed at block {e}: a mint now wouldn't count.")));
+    }
+    let slots = t["slots"].is_string();
+    match waiting {
+        _ if left == 0 => checks.push(check("red", format!("Sold out: all {supply} are minted."))),
+        Some(w) if w >= left && !slots => checks.push(check("red", format!("{w} mints are waiting for a block and {left} are left: you may pay and get nothing."))),
+        Some(w) if w > 0 => checks.push(check("yellow", format!("{left} left, and {w} mints are waiting for a block."))),
+        Some(_) => checks.push(check("green", format!("{left} of {supply} left."))),
+        None => checks.push(check("yellow", format!("{left} of {supply} left; mints waiting for a block can't be seen on this chain here."))),
+    }
+    if let Some(per) = t["per"].as_u64() {
+        match mine {
+            Some(m) if m >= per => checks.push(check("red", format!("At most {per} per address, and this wallet holds {m}: another wouldn't count."))),
+            Some(m) => checks.push(check("green", format!("Under the limit: this wallet holds {m} of at most {per}."))),
+            None => checks.push(check("yellow", format!("At most {per} per address: not checked here."))),
+        }
+    }
+}
+
+fn mint_arc(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, checks: &mut Vec<Value>) -> Result<Built, String> {
+    let lid = req["launch"].as_str().ok_or("launch required (a launch id)")?.trim().to_lowercase();
+    let t = arcade_ledger::arcnames::launch_info(&node.chain, p.chain_no, &lid).ok_or_else(|| format!("{lid} isn't a launch that counts (in a block yet?)"))?;
+    launch_named(&v["site"], &lid, checks);
+    let next = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64 + 1).unwrap_or(0);
+    let waiting = crate::arcnamesvc::waiting_mints(&lid);
+    let me = crate::arcledger::sender(node, p).ok().map(|x| x.0);
+    let mine = me.as_ref().map(|a| arcade_ledger::arcnames::mints(&node.chain, p.chain_no, &lid, 0, usize::MAX).iter().filter(|x| x["owner"].as_str() == Some(a.as_str())).count() as u64);
+    launch_checks(&t, next, Some(waiting), mine, checks);
+    let (price, pay) = (t["price"].as_u64().unwrap_or(0), t["pay"].as_str().unwrap_or("").to_string());
+    let title = title_of(node, t["c"].as_str());
+    let left = arcade_ledger::launchpad::left(&t);
+    v["launch"] = json!(lid);
+    v["collection"] = json!(title);
+    v["gets"] = json!(format!("One of {left} left{}, picked by the block that takes it.", title.as_deref().map(|t| format!(" of {t}")).unwrap_or_default()));
+    v["price"] = json!(price);
+    v["pay"] = json!(pay);
+    if worst(checks) == "red" {
+        v["why"] = json!("Not built: it would pay but not count.");
+        return Ok(Built::None);
+    }
+    let (tx, out) = match crate::arcnamesvc::mint_build(node, &lid) {
+        Ok(x) => x,
+        Err(e) => {
+            checks.push(check("red", e.clone()));
+            v["why"] = json!(e);
+            return Ok(Built::None);
+        }
+    };
+    // Each output in plain words; the price must reach the payee.
+    let pay_script = arcade_ledger::address::script_for_address(p, &pay).unwrap_or_default();
+    let own = arcade_ledger::address::script_for_address(p, me.as_deref().unwrap_or("")).unwrap_or_default();
+    let mut paid = 0u64;
+    let rows: Vec<Value> = tx.outputs.iter().enumerate().map(|(n, o)| {
+        let addr = arcade_ledger::address::address_of(&o.script_pubkey, p);
+        let what = if arcade_ledger::arcnames::inline(&o.script_pubkey).is_some() {
+            "the mint itself (data on the chain, carries no coins)"
+        } else if n == 0 && o.script_pubkey == own {
+            "your new item's coin, to this wallet"
+        } else if o.script_pubkey == pay_script {
+            paid += o.value;
+            "the price, to the launch's payee"
+        } else if o.script_pubkey == own {
+            "change, back to this wallet"
+        } else {
+            "to an address this card doesn't know"
+        };
+        out_row(n, o.value, addr, what)
+    }).collect();
+    if rows.iter().any(|r| r["what"] == "to an address this card doesn't know") {
+        checks.push(check("yellow", "An output goes to an address that is neither this wallet nor the launch's payee."));
+    }
+    if price > 0 && paid < price {
+        checks.push(check("red", format!("Underpaid: {} of the {} price reaches the payee, so the mint wouldn't count.", coins(paid), coins(price))));
+    } else if price > 0 {
+        checks.push(check("green", format!("Pays the launch's price, {} {}, to its payee.", coins(price), crate::explorer::unit(p))));
+    } else {
+        checks.push(check("green", "A free mint: it pays only the network fee."));
+    }
+    inscribed_checks(node, p, &tx, out["slot"].as_u64().map(|_| 1usize), checks);
+    v["outputs"] = json!(rows);
+    v["fee"] = out["fee"].clone();
+    v["left"] = out["left"].clone();
+    v["waiting"] = out["waiting"].clone();
+    v["slot"] = out["slot"].clone();
+    v["can_send"] = json!(true);
+    Ok(Built::Arc(tx, out))
+}
+
+/// The coins a transaction spends: red when one carries a .arcade item or inscription, yellow when not checked.
+/// `skip`: an input that isn't this wallet's (a launch's slot).
+fn inscribed_checks(node: &Node, p: &ChainParams, tx: &arcade_chain::Tx, skip: Option<usize>, checks: &mut Vec<Value>) {
+    let spent: Vec<arcade_chain::OutPoint> = tx.inputs.iter().enumerate().filter(|(i, _)| Some(*i) != skip).map(|(_, i)| i.prevout).collect();
+    if arcade_ledger::arcnames::runs_on(p) {
+        let v = crate::ordsafe::item_verdicts(node, p, &spent);
+        if v.contains(&crate::ordsafe::Held::Yes) {
+            checks.push(check("red", "It would spend a coin carrying a .arcade item."));
+            return;
+        }
+        if v.contains(&crate::ordsafe::Held::Unknown) {
+            checks.push(check("yellow", "Some coins it spends couldn't be checked for .arcade items here."));
+            return;
+        }
+    }
+    match crate::ordsafe::caution(node, p, &spent) {
+        Some(c) if c["level"] == "red" => checks.push(check("red", c["note"].as_str().unwrap_or("A coin it spends may carry an inscription."))),
+        Some(c) => checks.push(check("yellow", c["note"].as_str().unwrap_or("Coins not checked for inscriptions."))),
+        None => checks.push(check("green", "Spends no coin carrying an item or inscription.")),
+    }
+}
+
+/// A launch on a coin testnet: a free mint goes up through the chain's inscriber, to this wallet's address.
+fn mint_coin(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, checks: &mut Vec<Value>) -> Result<Built, String> {
+    let lid = req["launch"].as_str().ok_or("launch required (a launch id)")?.trim().to_lowercase();
+    let b = crate::arcnamesvc::book(node, p)?;
+    let t = arcade_ledger::ordlaunch::launch_info(&b, &lid, 0, usize::MAX).ok_or_else(|| format!("{lid} isn't a launch that counts on {}", p.key))?;
+    launch_named(&v["site"], &lid, checks);
+    let next = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64 + 1).unwrap_or(0);
+    let own: Vec<String> = crate::coinsend::own_scripts(node, p).map(|x| x.into_iter().map(|(a, _)| a).collect()).unwrap_or_default();
+    let mine = (!own.is_empty()).then(|| t["mints"].as_array().map(|ms| ms.iter().filter(|m| {
+        let id = m["id"].as_str().unwrap_or("");
+        arcade_ledger::ord::inscription(&node.chain, p, id).and_then(|i| i["owner"].as_str().map(String::from)).is_some_and(|o| own.contains(&o))
+    }).count() as u64).unwrap_or(0));
+    launch_checks(&t, next, None, mine, checks);
+    let price = t["price"].as_u64().unwrap_or(0);
+    let title = title_of(node, t["c"].as_str());
+    let left = arcade_ledger::launchpad::left(&t);
+    v["launch"] = json!(lid);
+    v["collection"] = json!(title);
+    v["gets"] = json!(format!("One of {left} left{}, picked by the block that takes it.", title.as_deref().map(|t| format!(" of {t}")).unwrap_or_default()));
+    v["price"] = json!(price);
+    v["pay"] = t["pay"].clone();
+    if price > 0 {
+        checks.push(check("yellow", format!("This launch asks {} {}, and minting with a price isn't built for {} here yet: use the site's own way, or another arcade.", coins(price), crate::explorer::unit(p), p.name)));
+        v["why"] = json!(format!("A priced mint can't be built on {} here yet.", p.name));
+        return Ok(Built::None);
+    }
+    if worst(checks) == "red" {
+        v["why"] = json!("Not built: it would pay but not count.");
+        return Ok(Built::None);
+    }
+    checks.push(check("green", "A free mint: it pays only the network fee."));
+    checks.push(check("green", "The inscriber never spends a coin carrying an inscription."));
+    let body = json!({"p": "mint", "l": lid}).to_string().into_bytes();
+    let q = crate::doginals::estimate(node, p.key, "application/json", &body, &crate::doginals::Extra::of(&json!({})))?;
+    let postage = q["postage"].as_u64().unwrap_or(0);
+    let txs = q["transactions"].as_u64().unwrap_or(2);
+    v["outputs"] = json!([
+        out_row(0, postage, own.first().cloned(), "the mint inscription's coin, to this wallet (your new item)"),
+        json!({"n": null, "value": 0, "coins": "0", "address": null, "what": format!("{txs} transactions: a commit from this wallet's coins, then the reveal; change comes back")}),
+    ]);
+    v["fee"] = q["fee"].clone();
+    v["can_send"] = json!(true);
+    Ok(Built::Inscribe(body))
+}
+
+/// kind pay: `amount` (smallest unit) to `to` on chain `p` from this wallet; quoted (or sent) by crate::coinsend.
+fn pay(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, checks: &mut Vec<Value>) -> Result<Built, String> {
+    let to = req["to"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or("to required (an address)")?;
+    let amount = req["amount"].as_u64().or_else(|| req["amount"].as_str().and_then(|a| a.trim().parse().ok())).filter(|a| *a > 0).ok_or("amount required (a whole number of the smallest unit)")?;
+    let to_script = arcade_ledger::address::script_for_address(p, to).ok_or_else(|| format!("{to} isn't a {} address", p.name))?;
+    // Is the payee one the site names? Its holder (on the same chain), or the payee of the launch its record names.
+    let site = v["site"].clone();
+    let holder = site["holder"].as_str().filter(|_| site["chain"].as_str() == Some(p.key));
+    let launch_pay = site["launch"].as_str().and_then(|l| crate::namesites::arc_names_chain().filter(|c| c.key == p.key)
+        .and_then(|c| arcade_ledger::arcnames::launch_info(&node.chain, c.chain_no, l))).and_then(|t| t["pay"].as_str().map(String::from));
+    if holder == Some(to) {
+        checks.push(check("green", "Pays the address that holds the site's name."));
+    } else if launch_pay.as_deref() == Some(to) {
+        checks.push(check("green", "Pays the payee of the launch the site's record names."));
+    } else if site["name"].is_string() {
+        checks.push(check("yellow", "The site's record doesn't name this address: it isn't the name's holder or its launch's payee."));
+    }
+    if let Some(w) = crate::coinsend::warning(p, to) {
+        checks.push(check("yellow", w));
+    }
+    v["to"] = json!(to);
+    v["amount"] = json!(amount);
+    v["gets"] = json!("Nothing comes back: this is a payment.");
+    let q = crate::coinsend::send(node, Some(p.key), to, amount, None, None, false, false, &[])?;
+    let raw = hex::decode(q["hex"].as_str().unwrap_or("")).unwrap_or_default();
+    let tx = arcade_chain::Tx::parse_with(&raw, &p.format).map_err(|e| format!("built a payment that doesn't parse: {e}"))?;
+    let own: Vec<Vec<u8>> = crate::coinsend::own_scripts(node, p).map(|x| x.into_iter().map(|(_, s)| s).collect()).unwrap_or_default();
+    let mut paid = 0;
+    let rows: Vec<Value> = tx.outputs.iter().enumerate().map(|(n, o)| {
+        let what = if o.script_pubkey == to_script {
+            paid += o.value;
+            "the payment"
+        } else if own.contains(&o.script_pubkey) {
+            "change, back to this wallet"
+        } else {
+            "to an address this card doesn't know"
+        };
+        out_row(n, o.value, arcade_ledger::address::address_of(&o.script_pubkey, p), what)
+    }).collect();
+    if paid < amount {
+        checks.push(check("red", "The payment output is short of the amount asked."));
+    }
+    if rows.iter().any(|r| r["what"] == "to an address this card doesn't know") {
+        checks.push(check("yellow", "An output goes to an address that is neither the payee nor this wallet."));
+    }
+    // Coins carrying an inscription stay out of coinsend (crate::ordsafe::keep_free); how well that is known.
+    match &q["caution"] {
+        Value::Object(c) if c.get("level").and_then(Value::as_str) == Some("red") => checks.push(check("red", c.get("note").and_then(Value::as_str).unwrap_or("A coin it spends may carry an inscription."))),
+        Value::Object(c) => checks.push(check("yellow", c.get("note").and_then(Value::as_str).unwrap_or("Coins not checked for inscriptions."))),
+        _ => checks.push(check("green", "Spends no coin carrying an inscription (the wallet keeps those back).")),
+    }
+    v["outputs"] = json!(rows);
+    v["fee"] = q["fee"].clone();
+    v["from"] = q["from"].clone();
+    v["can_send"] = json!(true);
+    Ok(Built::Pay)
+}
+
+pub fn review(node: &Node, req: &Value) -> Result<Value, String> {
+    review_of(node, req).map(|x| x.0)
+}
+
+/// Build again, check again, and send: refused when anything is red or it can't be built.
+pub fn send(node: &Node, req: &Value) -> Result<Value, String> {
+    let (v, built) = review_of(node, req)?;
+    if v["level"] == "red" {
+        let why: Vec<&str> = v["checks"].as_array().into_iter().flatten().filter(|c| c["level"] == "red").filter_map(|c| c["text"].as_str()).collect();
+        return Err(format!("not sent: {}", why.join(" ")));
+    }
+    let p = crate::chains::find(v["chain"].as_str().unwrap_or("")).ok_or("unknown chain")?;
+    let sent = match built {
+        Built::Arc(tx, out) => crate::arcnamesvc::finish(node, tx, true, out)?,
+        Built::Pay => crate::coinsend::send(node, Some(p.key), v["to"].as_str().unwrap_or(""), v["amount"].as_u64().unwrap_or(0), None, None, false, true, &[])?,
+        Built::Inscribe(body) => crate::doginals::inscribe(node, p.key, "application/json", &body, None, None, &crate::doginals::Extra::of(&json!({})))?,
+        Built::None => return Err(format!("not sent: {}", v["why"].as_str().unwrap_or("it can't be built here"))),
+    };
+    let txid = sent["txid"].as_str().map(String::from)
+        .or_else(|| sent["txids"][0].as_str().map(String::from))
+        .or_else(|| sent["id"].as_str().map(|i| i.split('i').next().unwrap_or("").to_string()));
+    Ok(json!({"sent": true, "chain": p.key, "kind": v["kind"], "txid": txid, "id": sent["id"], "fee": sent["fee"], "review": v}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_worst_colour_wins_and_coins_read_plainly() {
+        assert_eq!(worst(&[check("green", "a"), check("yellow", "b")]), "yellow");
+        assert_eq!(worst(&[check("yellow", "a"), check("red", "b"), check("green", "c")]), "red");
+        assert_eq!(worst(&[]), "green");
+        assert_eq!(coins(150_000_000), "1.5");
+        assert_eq!(coins(1), "0.00000001");
+        assert_eq!(coins(200_000_000), "2");
+    }
+
+    #[test]
+    fn a_launch_says_red_when_a_mint_would_pay_and_not_count() {
+        let t = json!({"supply": 10, "minted": 7, "per": 2, "start": 5, "end": 100});
+        let level = |next, waiting, mine| {
+            let mut c = Vec::new();
+            launch_checks(&t, next, waiting, mine, &mut c);
+            worst(&c)
+        };
+        assert_eq!(level(50, Some(0), Some(0)), "green");
+        assert_eq!(level(50, Some(1), Some(1)), "yellow"); // some waiting, fewer than left
+        assert_eq!(level(50, Some(3), Some(0)), "red"); // waiting >= left
+        assert_eq!(level(4, Some(0), Some(0)), "red"); // not open yet
+        assert_eq!(level(101, Some(0), Some(0)), "red"); // closed
+        assert_eq!(level(50, Some(0), Some(2)), "red"); // at the per-address limit
+        assert_eq!(level(50, None, None), "yellow"); // can't see the pool or count
+        let sold = json!({"supply": 3, "minted": 3});
+        let mut c = Vec::new();
+        launch_checks(&sold, 1, Some(0), None, &mut c);
+        assert_eq!(worst(&c), "red");
+        // A launch with slots: waiting mints are double spends that never pay, so not red.
+        let slots = json!({"supply": 10, "minted": 7, "slots": "ab"});
+        let mut c = Vec::new();
+        launch_checks(&slots, 1, Some(5), None, &mut c);
+        assert_eq!(worst(&c), "yellow");
+    }
+}
