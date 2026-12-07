@@ -782,6 +782,18 @@ thread_local! {
     pub(crate) static OWNER_CHANGE_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Where an inscription sent "to" `to` on chain `p` lands: an address of `p` as given, else the holder of an @tag there
+/// by the same rule as a payment ([`to_of_tag`]: their address on the tag's chain, the same key, or a proven address;
+/// never guessed). Err when it is neither.
+pub fn inscribe_to(node: &Node, p: &'static ChainParams, to: &str) -> Result<String, String> {
+    let to = to.trim();
+    match to_of_tag(node, p, to)? {
+        Some(a) => Ok(a),
+        None if script_for_address(p, to).is_some() => Ok(to.to_string()),
+        None => Err(format!("that is not a {} address or an @tag", p.name)),
+    }
+}
+
 /// `to` as an @name (`@alice.doge`, or a plain `@alice` held on one chain; with or without the @, when it isn't an
 /// address of `p`): where a payment on `p` to that tag's holder goes (crate::hometag::pay_address: their address on the
 /// tag's own chain, the same key where `p` derives keys alike, else an address they proved; otherwise refused, never

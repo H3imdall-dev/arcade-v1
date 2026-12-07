@@ -20,7 +20,7 @@ const INSC = (() => {
   const FEEDS = { doge: { name: "DogeFeed", coin: "DOGE", chain: "Dogecoin" }, dgb: { name: "DigiFeed", coin: "DGB", chain: "DigiByte" },
     dgbtest: { name: "DigiFeed", coin: "DGB", chain: "DigiByte testnet" } };
   const feedHere = () => FEEDS[st.chain];
-  const st = { mesh: false, view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map(), feedNext: null, feedBusy: false };
+  const st = { mesh: false, view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map(), feedNext: null, feedBusy: false, feedDrawn: null, toAddr: "" };
   // Pictures inscribed from this window, kept here (small ones in this browser too): a borrowed chain's index may
   // not be readable here, and the picture is the file that was sent.
   const OWN = "arcade.insc.pics";
@@ -34,6 +34,9 @@ const INSC = (() => {
   let built = false;
 
   const unit = (k) => (typeof TICKERS !== "undefined" && TICKERS[k]) || k.toUpperCase();
+  // A mainnet: real coins spent and a permanent inscription (2026-12-07: a picture meant for DigiByte testnet went to
+  // DigiByte mainnet). Every test chain's key ends in "test" (dgbtest, peptest, ltctest, arctest, ltcregtest).
+  const realCoins = (k) => !!k && !/test$/.test(k);
   const coins = (v, k) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${unit(k)}`;
   const b64 = (bytes) => { let s = ""; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); };
   // The content type by the file's ending, as ord names them; the browser's own word only for other endings (it
@@ -78,6 +81,7 @@ const INSC = (() => {
 
   function show(v) {
     st.view = v;
+    if (v === "feed") st.feedDrawn = null; // opening Feed loads it fresh
     document.querySelectorAll("#inscribe .insc-view").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
     for (const x of ["inscribe", "jobs", "mine", "feed"]) $("insc-v-" + x).hidden = x !== v;
     refresh();
@@ -125,7 +129,7 @@ const INSC = (() => {
       onclick: (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; btn.setAttribute("aria-expanded", String(!menu.hidden)); } },
       coinLogo(cur || "doge", name, "span", "coin"), h("span", { class: "nm" }, have.includes(cur) ? name : "Pick a chain"), h("span", { class: "caret" }));
     menu.replaceChildren(...have.map((k) => h("button", { class: k === cur ? "on" : "", onclick: (e) => { e.stopPropagation(); menu.hidden = true; switchTo(k); } },
-      coinLogo(k, CHAINS[k], "span", "coin"), h("span", {}, CHAINS[k]))));
+      coinLogo(k, CHAINS[k], "span", "coin"), h("span", {}, CHAINS[k] + (realCoins(k) ? " · real coins" : "")))));
     box.replaceChildren(btn, menu);
   }
   document.addEventListener("click", (e) => { const m = document.querySelector("#insc-cs .menu"); if (m && !e.target.closest("#insc-cs")) m.hidden = true; });
@@ -172,7 +176,7 @@ const INSC = (() => {
       h("strong", {}, "Drop files here"), " or click to choose them", h("br"),
       h("span", { class: "insc-hint" }, `Each file becomes one inscription, up to ${MAX.toLocaleString()} bytes. Named 1, 2, 3 …, they go in number order.`));
     const toOn = h("input", { type: "checkbox", id: "insc-to-on", onchange: (e) => { $("insc-to").hidden = !e.target.checked; price(); } });
-    const to = h("input", { type: "text", id: "insc-to", hidden: true, placeholder: "An address on the same chain", onchange: price });
+    const to = h("input", { type: "text", id: "insc-to", hidden: true, placeholder: "An address or @tag on the same chain", onchange: price });
     box.replaceChildren(
       h("div", { class: "card insc-pad" }, drop, fileIn, h("div", { id: "insc-files", class: "insc-files" })),
       h("div", { class: "card insc-pad" },
@@ -216,22 +220,35 @@ const INSC = (() => {
     if (!st.files.length || !st.chain) { box.hidden = true; return; }
     box.hidden = false;
     box.replaceChildren(h("p", { class: "insc-hint" }, "Working out the cost…"));
+    st.toAddr = "";
     try {
+      // To another address or an @tag: a plain @name held on several chains asks which one first.
+      let toIn = $("insc-to-on").checked ? $("insc-to").value.trim() : "";
+      if (toIn) {
+        const t = await pickTag(toIn);
+        if (t === null) { box.replaceChildren(h("p", { class: "insc-hint" }, "Pick who it goes to.")); return; }
+        if (t !== toIn) { $("insc-to").value = t; toIn = t; }
+      }
       const qs = [];
-      for (const f of ordered()) qs.push(await api("ord.inscribe_estimate", { chain: st.chain, data: f.data, encoding: "base64", contenttype: f.type }));
+      for (const f of ordered()) qs.push(await api("ord.inscribe_estimate", { chain: st.chain, data: f.data, encoding: "base64", contenttype: f.type, to: (toIn && !qs.length) ? toIn : undefined }));
+      // The address it lands on, worked out once here: the files go there even if the tag changes hands meanwhile.
+      st.toAddr = toIn ? String(qs[0].to || toIn) : "";
       st.quotes = qs;
       const sum = (k) => qs.reduce((a, q) => a + Number(q[k] || 0), 0);
       let free = null;
       try { const k = await api("wallet.keys", { chain: st.chain }); free = (k || []).reduce((a, x) => a + Number(x.free || 0), 0); } catch { /* no wallet yet */ }
       const total = sum("total"), txs = sum("transactions"), rounds = qs.reduce((a, q) => a + Number(q.rounds || 1), 0);
-      const to = $("insc-to-on").checked ? $("insc-to").value.trim() : "";
+      const to = !toIn ? "" : st.toAddr !== toIn ? `${toIn} (${st.toAddr})` : toIn;
       const rows = [["Files", String(qs.length)], ["Data", `${sum("bytes").toLocaleString()} bytes in ${sum("pieces").toLocaleString()} pieces`],
         ["Transactions", txs.toLocaleString()], ["Network fees", coins(sum("fee"), st.chain)], [`The coin each one sits on (${qs.length} ×)`, coins(sum("postage"), st.chain)],
         ["Total", coins(total, st.chain)]];
       if (free !== null) rows.push(["In your wallet", coins(free, st.chain)]);
       const short = free !== null && free < total;
+      const real = realCoins(st.chain), testKey = st.chain + "test";
       box.replaceChildren(
         h("div", { class: "k" }, "Review"),
+        real ? h("p", { class: "note warn" }, h("strong", {}, `${pickedName()} is a mainnet: this spends real ${unit(st.chain)}, and the inscription is permanent.`),
+          CHAINS[testKey] ? ` To try it first, pick ${CHAINS[testKey]} in Chain above.` : "") : "",
         h("table", { class: "insc-cost" }, ...rows.map(([a, b]) => h("tr", {}, h("td", {}, a), h("td", {}, b)))),
         h("p", { class: "insc-hint" }, `Goes to ${to || "this wallet"}. ` + (rounds > qs.length
           ? `The network takes 25 waiting transactions at once, so this takes about ${rounds} blocks; the arcade sends the rest on its own, after a restart too.`
@@ -239,7 +256,7 @@ const INSC = (() => {
         short ? h("p", { class: "note warn" }, `Not enough ${unit(st.chain)}: ${coins(total - free, st.chain)} more is needed.`) : "",
         st.confirm
           ? h("div", { class: "row" },
-              h("button", { class: "primary", onclick: go }, `Yes, inscribe ${qs.length} file${qs.length === 1 ? "" : "s"} for ${coins(total, st.chain)}`),
+              h("button", { class: "primary", onclick: go }, `Yes, inscribe ${qs.length} file${qs.length === 1 ? "" : "s"} on ${pickedName()} for ${coins(total, st.chain)}${real ? " (real coins)" : ""}`),
               h("button", { onclick: () => { st.confirm = false; price(); } }, "Not now"))
           : h("div", { class: "row" }, h("button", { class: "primary", disabled: short || st.running, onclick: () => { st.confirm = true; price(); } }, st.running ? "Inscribing…" : "Inscribe")));
     } catch (e) { box.replaceChildren(h("p", { class: "msg bad" }, e.message)); }
@@ -247,7 +264,7 @@ const INSC = (() => {
 
   // One file after another: the next once a block holds the one before's commit.
   async function go() {
-    const to = $("insc-to-on").checked ? $("insc-to").value.trim() : "";
+    const to = st.toAddr;
     st.queue.push(...ordered().map((f) => ({ ...f, chain: st.chain, to })));
     st.files = []; st.confirm = false;
     drawFiles(); price();
@@ -454,6 +471,7 @@ const INSC = (() => {
 
   async function drawFeed() {
     const box = $("insc-v-feed");
+    st.feedDrawn = st.chain;
     if (!box) return;
     // A coin with no feed: say so and offer the feed coins here.
     const fd = feedHere();
@@ -527,7 +545,9 @@ const INSC = (() => {
     try {
       if (st.view === "jobs") await drawJobs();
       if (st.view === "mine") await drawMine();
-      if (st.view === "feed") await drawFeed();
+      // The 4-second tick must not redraw the Feed: that rebuilt the composer and threw away what was being typed.
+      // It is drawn on opening, on another coin, and after a post, like, reply or tip.
+      if (st.view === "feed" && st.feedDrawn !== st.chain) await drawFeed();
     } catch (e) { say("insc-msg", e.message, true); }
   }
 
