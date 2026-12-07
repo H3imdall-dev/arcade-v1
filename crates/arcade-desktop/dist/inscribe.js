@@ -208,6 +208,12 @@ const INSC = (() => {
       return { error: e.message || String(e) };
     }
   }
+  // Claims of this session, by chain and name: sent already (claimsSent), in the list or in the queue.
+  const claimsSent = new Set();
+  const claimKey = (chain, name) => `${chain}:${String(name).toLowerCase()}`;
+  const claimQueued = (chain, name) => claimsSent.has(claimKey(chain, name))
+    || st.files.some((f) => f.claim && claimKey(st.chain, f.claim) === claimKey(chain, name))
+    || st.queue.some((f) => f.claim && claimKey(f.chain, f.claim) === claimKey(chain, name));
   function nameCard() {
     const ends = endingsOf(st.chain);
     const word = h("input", { type: "text", id: "insc-name", placeholder: "yourname", autocomplete: "off", spellcheck: "false" });
@@ -226,7 +232,10 @@ const INSC = (() => {
       if (full() !== n) return;
       if (s.error) { out.replaceChildren(h("span", { class: "red" }, `Couldn't check ${n} here: ${s.error}`)); return; }
       if (s.taken) { out.replaceChildren(h("span", { class: "red" }, `${n} is taken`), s.owner ? ` (held by ${s.owner})` : "", ". The first claim wins, so a new one would mean nothing."); return; }
+      // One claim of a name is enough: a second one in the list, in the queue or already sent would pay for nothing.
+      if (claimQueued(st.chain, n)) { out.replaceChildren(`${n} is already in your list or on its way: one claim is enough.`); return; }
       const addIt = h("button", { class: "primary", onclick: () => {
+        if (claimQueued(st.chain, n)) { out.replaceChildren(`${n} is already in your list or on its way: one claim is enough.`); return; }
         const bytes = new TextEncoder().encode(n);
         st.files.push({ name: n, type: "text/plain;charset=utf-8", bytes, data: b64(bytes), pic: null, claim: n, added: performance.now() + Math.random() });
         st.confirm = false; word.value = ""; out.replaceChildren(); drawFiles(); price();
@@ -341,16 +350,31 @@ const INSC = (() => {
         }
         const f = st.queue[0];
         if (f.claim) {
+          // A second claim of a name this session already sent (the list changed chain between two adds, say): the
+          // first one wins, so this one would only pay.
+          if (claimsSent.has(claimKey(f.chain, f.claim))) {
+            st.queue.shift();
+            say("insc-msg", `${f.claim} is already being claimed from here: the second claim was not sent, nothing paid.`, true);
+            continue;
+          }
           const s = await nameState(f.chain, f.claim);
           if (s.taken) {
             st.queue.shift();
             say("insc-msg", `${f.claim} was claimed by someone else first: not sent, nothing paid.`, true);
             continue;
           }
+          // The check itself failed: whether the name is still free isn't known, and a claim that comes second pays
+          // and means nothing. Stop this claim (not the rest of the queue) and say how to go on.
+          if (s.error) {
+            st.queue.shift();
+            say("insc-msg", `${f.claim} couldn't be checked just before sending (${s.error}): not sent, nothing paid. Claim it again under Names once this arcade can read the chain's names.`, true);
+            continue;
+          }
         }
         try {
           const r = await api("ord.inscribe", { chain: f.chain, data: f.data, encoding: "base64", contenttype: f.type, to: f.to || undefined, name: f.name });
           last = r.id;
+          if (f.claim) claimsSent.add(claimKey(f.chain, f.claim));
           if (f.pic) { st.pics.set(r.id, f.pic); keepPic(r.id, f.pic); }
           st.queue.shift();
         } catch (e) {
