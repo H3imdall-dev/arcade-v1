@@ -478,6 +478,27 @@ static MINE: Mutex<Option<Mine>> = Mutex::new(None);
 /// Why this arcade isn't taking part as it should, for arc.genesis (empty when all is well).
 static NOTE: Mutex<String> = Mutex::new(String::new());
 
+/// The replicas a genesis batch names: those of families block 0's catalog takes (`segment::family_at` at height 0,
+/// what `genesis::check_entry` asks of an entry). A family sealed and kept here before the catalog lists it (dunes,
+/// family 14, before rules version 10: docs/DUNES.md) is left out of the entries and of the commit alike. Its entry
+/// would be refused, and at assembly a commit naming a segment that isn't on the list strikes the owner's whole
+/// batch, the listed replicas with it.
+fn batch_replicas(net: &Net, replicas: Vec<crate::arcseal::Replica>) -> Vec<crate::arcseal::Replica> {
+    replicas.into_iter().filter(|r| arcade_arc::segment::family_at(net, r.family, 0)).collect()
+}
+
+/// A replica's catalog entry, posted and signed by this arcade.
+fn entry_of(net: &Net, identity: &ed25519_dalek::SigningKey, r: &crate::arcseal::Replica) -> CatalogEntry {
+    let mut e = CatalogEntry { chain: r.chain.clone(), family: r.family, first: r.first, last: r.last, bytes: r.bytes, manifest: [0; 32], root: r.root, poster: identity.verifying_key().to_bytes(), sig: [0; 64] };
+    e.sig = block::sign(identity, &e.message(net));
+    e
+}
+
+/// What the one commit names of a batch ([`batch_replicas`]): (segment, replica root), a batch's most.
+fn commit_pairs(replicas: &[crate::arcseal::Replica]) -> Vec<(Hash, Hash)> {
+    replicas.iter().map(|r| (r.segment, r.replica_root)).take(block::MAX_BATCH).collect()
+}
+
 fn take_part(node: &Arc<Node>) {
     let s = SET.get().expect("set");
     let net = s.net;
@@ -489,15 +510,14 @@ fn take_part(node: &Arc<Node>) {
     if matches!(ph, Phase::Before | Phase::Open) {
         crate::arcseg::auto_seal(node, &net, &Catalog::new(net, s.segment_bytes), 0);
     }
-    let replicas: Vec<crate::arcseal::Replica> = crate::arcseal::replicas(node, &net).into_iter().filter(|r| crate::arcseg::earn_on(node, &r.chain)).collect();
+    let replicas = batch_replicas(&net, crate::arcseal::replicas(node, &net).into_iter().filter(|r| crate::arcseg::earn_on(node, &r.chain)).collect());
     match ph {
         Phase::Open => {
             for r in &replicas {
                 if mine.entries.contains(&r.segment) {
                     continue;
                 }
-                let mut e = CatalogEntry { chain: r.chain.clone(), family: r.family, first: r.first, last: r.last, bytes: r.bytes, manifest: [0; 32], root: r.root, poster: me, sig: [0; 64] };
-                e.sig = block::sign(&node.identity, &e.message(&net));
+                let e = entry_of(&net, &node.identity, r);
                 if e.segment(&net) == r.segment {
                     post(node, Item::CatalogEntry(e));
                     mine.entries.insert(r.segment);
@@ -511,7 +531,7 @@ fn take_part(node: &Arc<Node>) {
                     return;
                 };
                 NOTE.lock().unwrap().clear();
-                let mut c = RegCommit { owner: me, payout, replicas: replicas.iter().map(|r| (r.segment, r.replica_root)).take(block::MAX_BATCH).collect(), anchor: 0, nonce: 0, sig: [0; 64] };
+                let mut c = RegCommit { owner: me, payout, replicas: commit_pairs(&replicas), anchor: 0, nonce: 0, sig: [0; 64] };
                 c.finish(&net, &genesis::list_anchor(&net), registry::STAMP_BITS, &node.identity);
                 eprintln!("arc genesis: committing {} replicas", c.replicas.len());
                 post(node, Item::RegCommit(c));
@@ -733,4 +753,64 @@ pub fn status(node: &Node) -> Result<Value, String> {
         "note": NOTE.lock().unwrap().clone(),
         "final": fin.map(|(l, st)| json!({"hash": hex::encode(l.hash(&s.net)), "owners": l.owners.len(), "entries": l.entries.len(), "struck": st.len()})),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcade_arc::segment;
+    use crate::arcseal::Replica;
+
+    fn replica(net: &Net, key: &ed25519_dalek::SigningKey, family: u8, first: u64) -> Replica {
+        let mut r = Replica {
+            chain: net.listed[0].to_string(),
+            family,
+            first,
+            last: first + params::RANGE - 1,
+            bytes: 1 << 30,
+            leaves: 8,
+            segment: [0; 32],
+            root: [family.wrapping_add(first as u8).wrapping_add(1); 32],
+            replica_root: [family ^ 0x5a; 32],
+            mask: [0; 32],
+            dir: PathBuf::new(),
+        };
+        r.segment = entry_of(net, key, &r).segment(net);
+        r
+    }
+
+    /// 2026-12-07 (the dunes review): an arcade seals its dunes journals (family 14) before the catalog takes them.
+    /// Named in the genesis commit, that one segment "isn't on the list" and the owner's whole batch is struck.
+    #[test]
+    fn a_sealed_family_the_catalog_does_not_take_is_left_out_of_the_genesis_batch() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        for net in [params::TESTNET, params::MAINNET] {
+            let listed = vec![replica(&net, &key, segment::FAMILY_BLOCKS, 0), replica(&net, &key, segment::FAMILY_ORD, 0), replica(&net, &key, segment::FAMILY_BLOCKS, params::RANGE)];
+            let mut with_dunes = listed.clone();
+            // Among the others, as arcseal::replicas sorts them (chain, family, first).
+            with_dunes.insert(2, replica(&net, &key, segment::FAMILY_DUNES, 0));
+            with_dunes.push(replica(&net, &key, segment::FAMILY_DUNES, params::RANGE));
+            assert!(!segment::family_at(&net, segment::FAMILY_DUNES, 0), "this test is about an unlisted family");
+
+            let (plain, batch) = (batch_replicas(&net, listed.clone()), batch_replicas(&net, with_dunes.clone()));
+            assert_eq!(plain.len(), 3, "every listed family's replica stays");
+            // The entries posted and the one commit are those of the arcade without the dunes replicas, byte for byte.
+            let entries = |v: &[Replica]| v.iter()
+                .map(|r| {
+                    let mut o = Vec::new();
+                    Item::CatalogEntry(entry_of(&net, &key, r)).encode(&mut o);
+                    o
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(entries(&batch), entries(&plain));
+            assert_eq!(commit_pairs(&batch), commit_pairs(&plain));
+            let dunes: Vec<Hash> = with_dunes.iter().filter(|r| r.family == segment::FAMILY_DUNES).map(|r| r.segment).collect();
+            assert_eq!(dunes.len(), 2);
+            assert!(commit_pairs(&batch).iter().all(|(seg, _)| !dunes.contains(seg)), "no dunes segment in the commit");
+            // Every entry of the batch is one block 0's catalog takes; the commit names only segments with an entry.
+            assert!(batch.iter().all(|r| segment::family_at(&net, r.family, 0)));
+            let posted: HashSet<Hash> = batch.iter().map(|r| entry_of(&net, &key, r).segment(&net)).collect();
+            assert!(commit_pairs(&batch).iter().all(|(seg, _)| posted.contains(seg)));
+        }
+    }
 }
