@@ -1147,6 +1147,16 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
         "explorer.name" => {
             x.need("names")?;
             let q = s("name").ok_or("give a name")?;
+            // .arcade names (ARCADE testnet: arcade_ledger::arcnames) aren't ord names: the chain keeps no ord names
+            // index, so the lookup below said "not claimed" for every one (the search sends a dotted word here).
+            if arcade_ledger::arcnames::runs_on(x.p) {
+                let v = arcade_ledger::arcnames::site(&x.node.chain, x.p, &q);
+                let Some(claim) = v["claim"].as_str() else { return Err(format!("{q} is not claimed on {}", x.p.name)) };
+                let it = arcade_ledger::arcnames::item(&x.node.chain, x.c(), claim).unwrap_or_default();
+                let owner = v["holder"].as_str().map(String::from);
+                return Ok(json!({"name": v["name"], "arcade": true, "page": v["page"], "readings": [{"rule": ".arcade", "number": it["n"],
+                    "id": claim, "height": it["h"], "owner": owner, "owner_tag": owner.as_deref().and_then(|o| tag_of(&x, o))}]}));
+            }
             let r = names::lookup(&x.node.chain, x.c(), &q);
             if r.is_empty() {
                 return Err(format!("{q} is not claimed on {}", x.p.name));
