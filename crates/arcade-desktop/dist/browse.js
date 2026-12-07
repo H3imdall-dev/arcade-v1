@@ -206,7 +206,7 @@
       row("Site record", r.page ? ilink(r.page, ck, r.number != null ? `#${fmtN(r.number)}` : null) : ""),
       // A deploy (v2): the inscription that maps this name's paths to its files (blocks), each an Arcade inscription.
       row("Deploy", r.deploy ? h("span", {}, ilink(r.deploy, ck), (r.history || []).length > 1 ? ` · ${r.history.length} deploys so far` : "") : ""),
-      row("This page", r.inscription ? ilink(r.inscription, ck) : r.kind ? h("span", {}, r.kind === "app" ? "an App Store app" : r.kind === "mirror" ? "a live mirror" : r.kind === "text" ? "text in the record" : "HTML in the record") : ""),
+      row("This page", r.inscription ? ilink(r.inscription, ck) : r.kind ? h("span", {}, r.kind === "app" ? "an App Store app" : r.kind === "deploy" ? "a file of its deploy" : r.kind === "mirror" ? "a live mirror" : r.kind === "text" ? "text in the record" : "HTML in the record") : ""),
       r.inscription ? row("Bytes", trust(r.inscription)) : "",
       pages.length ? h("div", { class: "b-pages" }, h("div", { class: "faint" }, "Other pages"), ...pages.map((p) => h("span", { class: "link mono", onclick: () => go(`${ck ? ck + ":" : ""}${r.name}${p === "/" ? "" : p}`) }, p))) : "",
       r.name ? h("button", { class: "small", onclick: explorerAt("name", r.name, ck) }, "Name in the Explorer") : "",
