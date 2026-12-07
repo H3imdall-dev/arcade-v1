@@ -1881,8 +1881,27 @@ fn tick(node: &Node) {
         }
         if s != before {
             put(node, "swap", &s);
+            if settled(&s) {
+                done_event(node, &s);
+            }
         }
     }
+}
+
+/// When a swap is over, the arcade's event log says so (kind "swaps"; the window tells its owner from it). Before, a
+/// finished swap only left the running list, with no word anywhere (2026-12-07: a DD/PEP test trade, done unnoticed).
+fn done_event(node: &Node, s: &Value) {
+    let (gave, got) = if s["role"] == "maker" { (&s["order"]["give"], &s["order"]["get"]) } else { (&s["order"]["get"], &s["order"]["give"]) };
+    let (gave, got) = (crate::marketsvc::leg_words(gave), crate::marketsvc::leg_words(got));
+    let text = match s["step"].as_str() {
+        Some("claimed") => format!("swap done: you got {got} for {gave}"),
+        Some("refunded") => format!("swap refunded: your {gave} came back (the other side didn't finish)"),
+        _ => match s["last"].as_str().filter(|l| !l.is_empty()) {
+            Some(why) => format!("swap of {gave} for {got} stopped: {why}"),
+            None => format!("swap of {gave} for {got} never started: nothing of yours was locked"),
+        },
+    };
+    let _ = node.app.event("swaps", &text);
 }
 
 /// How far back [`rewatch`] looks: a swap's longest lock lasts 4 times the order's 4 hours.
@@ -2669,6 +2688,12 @@ mod refund_watch_tests {
         mine(&t, &b3, vec![taker_claim(&t, &s, &tsk)]);
         tick(&t.node);
         assert_eq!(get(&t.node, "swap", id).unwrap()["step"], "claimed");
+        // Over: the event log says so, once (the window's notice comes from it).
+        let swaps: Vec<String> = t.node.app.events_after(None, 2000).unwrap().into_iter().filter(|(_, e)| e.kind == "swaps").map(|(_, e)| e.text).collect();
+        assert_eq!(swaps.len(), 1, "{swaps:?}");
+        assert!(swaps[0].starts_with("swap done: you got "), "{swaps:?}");
+        tick(&t.node);
+        assert_eq!(t.node.app.events_after(None, 2000).unwrap().iter().filter(|(_, e)| e.kind == "swaps").count(), 1, "a settled swap isn't stepped again");
 
         // A refund a block holds: "refunded" stays.
         let t = setup();

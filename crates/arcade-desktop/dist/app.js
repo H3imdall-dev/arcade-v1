@@ -1435,6 +1435,24 @@ $("aid-modal").addEventListener("click", (e) => { if (e.target === $("aid-modal"
 setInterval(aidPending, 3000);
 aidPending();
 
+// A swap that ends (the arcade's "swaps" events, swaps.rs done_event): a notice in the corner and a system
+// notification, whatever app made the swap. Before, a finished swap only left the app's running list, with no word
+// anywhere (2026-12-07: a DD/PEP test trade). Only swaps that end while this window is open: the first ask starts
+// from now (events.since with no cursor).
+let swapCursor = null;
+async function swapNotes() {
+  let r;
+  try { r = await api("events.since", swapCursor ? { cursor: swapCursor, kinds: "swaps" } : { kinds: "swaps" }); } catch (e) { return; }
+  if (swapCursor) for (const e of r.events || []) {
+    const text = e.text.charAt(0).toUpperCase() + e.text.slice(1) + ".";
+    toast(text, { kind: e.text.startsWith("swap done") ? "ok" : e.text.startsWith("swap refunded") ? "" : "bad", stay: true });
+    systemNote(text);
+  }
+  if (r.next) swapCursor = r.next;
+}
+setInterval(swapNotes, 5000);
+swapNotes();
+
 $("w-signin").addEventListener("click", async () => {
   const b = $("w-signin");
   b.disabled = true; msg($("w-msg"), "Finding the arcade that holds your account and opening it (this takes a few seconds)…");
