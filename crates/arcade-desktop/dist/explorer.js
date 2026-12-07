@@ -728,9 +728,22 @@
   }
   async function vName() {
     const n = await xapi("explorer.name", { chain: chain.key, name: arg });
+    if (n.arcade) return vArcadeName(n);
     return h("div", {}, crumbs(link("Names", "names"), n.name), head(n.name, window.arcadeBrowse ? h("button", { class: "small", title: "Open this name's site in the Browse tab", onclick: () => window.arcadeBrowse.go(`${chain.key}:${n.name}`) }, "Open in Browse") : ""),
       table([["Reading"], ["Winning inscription"], ["Holder"]], n.readings.map((r) => ({ cells: [[r.rule], [link(`#${fmt(r.number)}`, "inscription", r.id)], [r.owner ? addrLink(r.owner, r.owner_tag) : "—"]] }))),
       h("p", { class: "x-note" }, "Each reading has its own winner: the lowest inscription number with that name. The holder is whoever holds the claim inscription now."));
+  }
+  // A .arcade name (ARCADE testnet): its claim, who holds it and the site record that counts. Not an ord name: the
+  // chain keeps no ord names index, so "Names" (ord names) would list none of them; the Browse tab lists their sites.
+  function vArcadeName(n) {
+    const r = n.readings[0], txid = (id) => String(id || "").replace(/i\d+$/, "");
+    const browse = window.arcadeBrowse ? h("button", { class: "small", title: "Open this name's site in the Browse tab", onclick: () => window.arcadeBrowse.go(`${chain.key}:${n.name}`) }, "Open in Browse") : "";
+    return h("div", {}, crumbs(".arcade names", n.name), head(n.name, h("span", { class: "chip arc" }, ".arcade name"), browse),
+      kv([["Claim", link(short(r.id, 12, 8), "tx", txid(r.id), "mono")],
+        ["Claimed at block", r.height == null ? "—" : link(fmt(r.height), "block", String(r.height))],
+        ["Holder", r.owner ? addrLink(r.owner, r.owner_tag) : "nobody (the claim coin is spent without carrying it)"],
+        ["Site record", n.page && n.page.id ? h("span", {}, link(short(n.page.id, 12, 8), "tx", txid(n.page.id), "mono"), n.page.height != null ? ` · block ${fmt(n.page.height)}` : "") : "none that counts"]]),
+      h("p", { class: "x-note" }, "The first claim of a name in chain order wins. Whoever can spend the coin the claim sits on holds the name, and a site record counts only when its maker held the name when it was made."));
   }
   async function vMap() {
     const m = await xapi("explorer.map", { chain: chain.key, claim: arg });
