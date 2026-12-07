@@ -1135,7 +1135,23 @@ fn prove_in_pieces_until(dir: &std::path::Path, challenge: &arcade_arc::merkle::
     // The longest run this proof would be made in (the rules cap the runs, so a long proof has long runs).
     let longest = if most <= 1 || steps <= piece { steps } else { piece.max(steps.div_ceil(most as u64)) };
     if longest > RUN_MOST {
-        eprintln!("arc: a proof of time of {steps} steps isn't made here: its runs of {longest} steps are past the {RUN_MOST} one run may have (the prover's memory grows with a run); this arcade sits this draw out");
+        // Said once for a draw: the writer asks again for the same one while its tip stays (197 lines in 20 minutes on
+        // the ThinkPad, 2026-12-06).
+        static SAID: Mutex<VecDeque<(arcade_arc::merkle::Hash, u64)>> = Mutex::new(VecDeque::new());
+        let new = {
+            let mut said = SAID.lock().unwrap();
+            let new = !said.contains(&(*challenge, steps));
+            if new {
+                said.push_back((*challenge, steps));
+                if said.len() > 16 {
+                    said.pop_front();
+                }
+            }
+            new
+        };
+        if new {
+            eprintln!("arc: a proof of time of {steps} steps isn't made here: its runs of {longest} steps are past the {RUN_MOST} one run may have (the prover's memory grows with a run); this arcade sits this draw out");
+        }
         while !stop() {
             std::thread::sleep(Duration::from_millis(200));
         }
