@@ -109,6 +109,12 @@
   const placeholder = (text, c) => h("div", { class: "x-ph" }, text, c && c.size != null ? h("div", { class: "faint" }, bytes(c.size)) : "");
   function preview(i, big) {
     const t = h("div", { class: big ? "x-big" : "x-thumb" });
+    // A launch's mint is drawn as the collection item it got (the launch index says which), not as its JSON.
+    if (i.item && i.item.items && window.arcadeBrowse?.drawItem) {
+      t.classList.add("b-mint-pic");
+      window.arcadeBrowse.drawItem(t, i.item.items, i.item.n);
+      return t;
+    }
     const c = i.content || {};
     const type = (c.type || i.ct || "").split(";")[0];
     if (c.kind === "image") {

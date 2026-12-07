@@ -1036,6 +1036,7 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             if let Some(o) = v["owner"].as_str() {
                 v["owner_tag"] = json!(tag_of(&x, o));
             }
+            with_item(&x, &mut v);
             if let Some(t) = v["h"].as_u64().and_then(|h| block_time(&x, h)) {
                 v["time"] = json!(t);
             }
@@ -1578,6 +1579,14 @@ fn latest_typed(x: &Ctx, before: u64, n: u64, ty: &str) -> (Vec<Value>, Option<u
     (out, (num > 0).then_some(num), scanned)
 }
 
+/// A mint of a launch (arcade_ledger::ordlaunch) gets `item`: which collection item it is, so a preview draws the
+/// item from its collection's sheet (the launch index read over the inscription; the inscription stays as it is).
+fn with_item(x: &Ctx, v: &mut Value) {
+    if let Some(it) = v["id"].as_str().and_then(|id| crate::arcnamesvc::coin_item(x.node, x.p, id)) {
+        v["item"] = it;
+    }
+}
+
 fn latest(x: &Ctx, before: u64, n: u64) -> Vec<Value> {
     (before.saturating_sub(n)..before)
         .rev()
@@ -1599,6 +1608,7 @@ fn latest(x: &Ctx, before: u64, n: u64) -> Vec<Value> {
                 }
             };
             v.as_object_mut()?.remove("txs");
+            with_item(x, &mut v);
             Some(v)
         })
         .collect()
@@ -1959,6 +1969,10 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
         // Shared storage: a record in a group another arcade keeps is asked of it (a few a page, so a page of
         // them doesn't wait on dozens of asks; the rest show on their own pages).
         let asks = std::cell::Cell::new(0u32);
+        // Newest first, by inscription number: what was just minted or received shows, not whichever 60 come first in
+        // coin order (12-07: a new Digi was past the cut).
+        let mut held = held;
+        held.sort_by_cached_key(|id| std::cmp::Reverse(ord::parse_iid(id).and_then(|b| ord::number_of(&x.node.chain, c, &b)).unwrap_or(0)));
         v["inscriptions"] = json!(held.iter().take(60).filter_map(|id| {
             let mut i = match ord::inscription(&x.node.chain, x.p, id) {
                 Some(i) => i,
@@ -1979,6 +1993,7 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
                 i["content"] = image_link(x, &i, id).unwrap_or_else(|| content(x, id, 64 << 10));
             }
             i.as_object_mut()?.remove("txs");
+            with_item(x, &mut i);
             Some(i)
         }).collect::<Vec<_>>());
         v["inscription_count"] = json!(held.len());

@@ -258,6 +258,18 @@ pub(crate) fn book(node: &Node, p: &'static ChainParams) -> Result<std::sync::Ar
     Ok(b)
 }
 
+/// A coin-chain inscription that is a mint that counts, as the collection item it got: {launch, n, items (the
+/// launch's items table), c (its manifest)}. For previews: the Wallet and the Explorer draw the item, not its JSON.
+pub fn coin_item(node: &Node, p: &'static ChainParams, id: &str) -> Option<Value> {
+    if !arcade_ledger::ordlaunch::runs_on(p) {
+        return None;
+    }
+    let b = book(node, p).ok()?;
+    let (l, n) = b.mints.get(id).cloned()?;
+    let t = arcade_ledger::ordlaunch::launch_info(&b, &l, 0, 0)?;
+    Some(json!({"launch": l, "n": n, "items": t["items"], "c": t["c"]}))
+}
+
 /// arcade.launch_info / arcade.mint_of with `chain` a coin testnet: launches and mints as ord inscriptions.
 fn coin_launch(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     let key = req["chain"].as_str().unwrap_or("");
