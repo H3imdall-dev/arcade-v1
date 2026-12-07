@@ -637,5 +637,5 @@
 
   // Opening the tab: home the first time, else where it was. Others open it at an address with window.arcadeBrowse.go.
   document.querySelector('nav button[data-tab="browse"]')?.addEventListener("click", () => { if (cur === null) go(""); });
-  window.arcadeBrowse = { go: (addr) => { document.querySelector('nav button[data-tab="browse"]')?.click(); return go(addr); } };
+  window.arcadeBrowse = { drawItem, go: (addr) => { document.querySelector('nav button[data-tab="browse"]')?.click(); return go(addr); } };
 })();
