@@ -224,8 +224,8 @@ fn chains(node: &Node) -> Vec<&'static ChainParams> {
         .copied()
         .filter(|p| here.iter().any(|h| h.chain_no == p.chain_no) || !crate::shares::index_holders(node, p.net, "names").is_empty())
         .collect();
-    // .arcade names (ARCADE testnet, its index here: arcade_ledger::arcnames).
-    out.extend(arc_names_chain());
+    // .arcade names (ARCADE testnet): over Arcade inscriptions (arcade_ledger::inscnames), or the retired items.
+    out.extend(arc_names_chain().or_else(insc_names_chain));
     out.sort_by_key(|p| p.net != MESH_NET);
     out
 }
@@ -234,6 +234,12 @@ fn chains(node: &Node) -> Vec<&'static ChainParams> {
 /// from that index even while a borrowed copy answers for the chain (a restart, a short catch-up).
 pub fn arc_names_chain() -> Option<&'static ChainParams> {
     crate::arcsvc::defined().filter(|p| arcade_ledger::arcnames::runs_on(p) && arcade_ledger::arcnames::shown(p) && crate::arcsvc::runs(p))
+}
+
+/// The ARCADE chain when this arcade runs its own copy and reads .arcade names over Arcade inscriptions
+/// (arcade_ledger::inscnames): Browse lists it and asks it for .arcade names.
+pub fn insc_names_chain() -> Option<&'static ChainParams> {
+    crate::arcsvc::defined().filter(|p| arcade_ledger::inscnames::runs_on(p) && crate::arcsvc::runs(p))
 }
 
 /// A .arcade index item's (content type, bytes): an inline item's body, or a blob item's bytes (fetched from linked
