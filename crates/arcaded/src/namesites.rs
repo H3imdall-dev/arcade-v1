@@ -267,49 +267,83 @@ fn arcade_item(node: &Node, id: &str) -> Option<(String, Vec<u8>)> {
 //
 // A name's site is its newest deploy that counts (arcade_ledger::inscnames). /site/<chain>/<name>/<path> looks <path>
 // up in the deploy's map (an exact path; a path ending "/" or empty takes index.html under it, "/" the entry), then in
-// its mounts (a prefix → another deploy, pinned by id, at most MOUNT_DEPTH deep, no loops), and answers the block's
-// bytes with its content type, at that path: a page's relative links stay inside the site. The /site/ answer keeps
-// CONTENT_CSP (sandboxed scripts, 'self' only, no connections).
+// its mounts (a prefix → another deploy, pinned by id; a prefix holds a path only at a "/" boundary: /a holds /a and
+// /a/x, never /abc), and answers the block's bytes with its content type, at that path: a page's relative links stay
+// inside the site. One request reads at most MOUNT_MOST deploys in all, the name's own included, and none twice (so no
+// loops): a bound on the whole walk, not on how deep it goes, so a deploy with many nested mounts can't make one ask
+// read deploys without end. The /site/ answer keeps CONTENT_CSP (sandboxed scripts, 'self' only, no connections).
 
-const MOUNT_DEPTH: usize = 4;
+const MOUNT_MOST: usize = 4;
+
+/// The most bytes of a deploy that are parsed (review of PRs 108-116, 2026-12-07: a deploy is parsed on every request
+/// for its site). A map of ten thousand files is well under it.
+const DEPLOY_MOST: usize = 1 << 20;
 
 /// A deploy's JSON (an Arcade inscription, by id).
 fn deploy_json(node: &Node, p: &ChainParams, id: &str) -> Option<Value> {
     let c = arcade_ledger::content::content(&node.chain, p, &arcade_ledger::inscnames::norm(id)).ok()?;
+    if c.bytes.len() > DEPLOY_MOST {
+        eprintln!("deploy {id}: {} bytes, more than the {DEPLOY_MOST} a deploy may be: not served", c.bytes.len());
+        return None;
+    }
     let v: Value = serde_json::from_slice(&c.bytes).ok()?;
     (v["p"] == "deploy" && v["v"] == 2).then_some(v)
 }
 
-/// The block id `path` means in deploy `d` (and its mounts).
-fn deploy_lookup(node: &Node, p: &ChainParams, d: &Value, path: &str, seen: &mut Vec<String>) -> Option<String> {
+/// What a path means in a deploy: the block to serve, the map entry it was found under (in the deploy that holds it:
+/// "/index.html" for "/", the path inside a mounted deploy for a mounted one), and the hash that deploy gives for it.
+#[derive(Debug, PartialEq)]
+struct Found {
+    id: String,
+    entry: String,
+    sha256: Option<String>,
+}
+
+/// The rest of `want` under mount `prefix`, or None when the prefix doesn't hold it. Only at a "/" boundary: "/a" holds
+/// "/a" and "/a/x", not "/abc" (which was served from /a's deploy as "/bc" before 2026-12-07).
+fn under_mount<'a>(want: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = want.strip_prefix(prefix.trim_end_matches('/'))?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+}
+
+/// The block `path` means in deploy `d` (and its mounts; `fetch`: a mounted deploy by its id). `seen`: every deploy
+/// read for this request so far (see MOUNT_MOST).
+fn deploy_lookup(fetch: &dyn Fn(&str) -> Option<Value>, d: &Value, path: &str, seen: &mut Vec<String>) -> Option<Found> {
     let map = d["map"].as_object();
     let want = if path.is_empty() || path == "/" { d["entry"].as_str().unwrap_or("/index.html").to_string() } else { path.to_string() };
     let tries = if want.ends_with('/') { vec![format!("{want}index.html")] } else { vec![want.clone(), format!("{want}.html"), format!("{want}/index.html")] };
     for t in &tries {
         if let Some(id) = map.and_then(|m| m.get(t.as_str())).and_then(|v| v.as_str()) {
-            return Some(id.to_string());
+            // The hash is looked up under the entry found, not the path asked for: "/" and "/about" and a mounted
+            // path are checked as "/index.html" and "/about.html" are (they were skipped before 2026-12-07).
+            return Some(Found { id: id.to_string(), entry: t.clone(), sha256: d["sha256"].get(t.as_str()).and_then(|v| v.as_str()).map(String::from) });
         }
-    }
-    if seen.len() >= MOUNT_DEPTH {
-        return None;
     }
     // The longest mount prefix that holds the path.
     let mut mounts: Vec<(&String, &Value)> = d["mount"].as_object().map(|m| m.iter().collect()).unwrap_or_default();
     mounts.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
     for (prefix, did) in mounts {
-        let (Some(rest), Some(did)) = (want.strip_prefix(prefix.trim_end_matches('/')), did.as_str()) else { continue };
+        let (Some(rest), Some(did)) = (under_mount(&want, prefix), did.as_str()) else { continue };
         let did = arcade_ledger::inscnames::norm(did);
         if seen.contains(&did) {
             continue;
         }
-        let Some(sub) = deploy_json(node, p, &did) else { continue };
+        if seen.len() >= MOUNT_MOST {
+            return None;
+        }
+        let Some(sub) = fetch(&did) else { continue };
         seen.push(did);
         let sub_path = if rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") };
-        if let Some(id) = deploy_lookup(node, p, &sub, &sub_path, seen) {
-            return Some(id);
+        if let Some(found) = deploy_lookup(fetch, &sub, &sub_path, seen) {
+            return Some(found);
         }
     }
     None
+}
+
+/// Whether `bytes` have the sha256 `want` (hex, any case).
+fn hash_matches(want: &str, bytes: &[u8]) -> bool {
+    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)).eq_ignore_ascii_case(want.trim())
 }
 
 /// A content type the HTTP answer can carry (a fixed string), from what the block says or its path.
@@ -348,7 +382,7 @@ fn deploy_reply(node: &Node, chain: &str, address: &str) -> Option<Reply> {
         return Some(reply_html(503, format!("<!doctype html><meta charset=utf-8><p>{}'s deploy can't be read here yet.</p>", esc(&name))));
     };
     let mut seen = vec![arcade_ledger::inscnames::norm(site["id"].as_str()?)];
-    let Some(id) = deploy_lookup(node, p, &d, &path, &mut seen) else {
+    let Some(Found { id, entry, sha256 }) = deploy_lookup(&|did| deploy_json(node, p, did), &d, &path, &mut seen) else {
         return Some(reply_html(404, format!("<!doctype html><meta charset=utf-8><p>{} has no {} in its deploy.</p>", esc(&name), esc(&path))));
     };
     // The block: an Arcade inscription (by txid), else a blob (by its id).
@@ -363,14 +397,14 @@ fn deploy_reply(node: &Node, chain: &str, address: &str) -> Option<Reply> {
             }
         }
     };
-    // A checked hash, when the deploy gives one.
-    if let Some(want) = d["sha256"].get(path.as_str()).and_then(|v| v.as_str()) {
-        let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
-        if !got.eq_ignore_ascii_case(want) {
-            return Some(reply_html(502, format!("<!doctype html><meta charset=utf-8><p>{} doesn't match the hash its deploy gives.</p>", esc(&path))));
-        }
+    // A checked hash, when a deploy gives one: the deploy that holds the file, for the entry it was found under, and
+    // the name's own deploy for the path as it was asked (it may pin a mounted file too). Each one given must match.
+    let asked = d["sha256"].get(path.as_str()).and_then(|v| v.as_str());
+    if sha256.as_deref().into_iter().chain(asked).any(|want| !hash_matches(want, &bytes)) {
+        return Some(reply_html(502, format!("<!doctype html><meta charset=utf-8><p>{} doesn't match the hash its deploy gives.</p>", esc(&path))));
     }
-    Some(Reply { code: 200, ctype: served_type(&ct, &path), location: None, body: bytes })
+    // The type by the entry found ("/" is served as its index.html is).
+    Some(Reply { code: 200, ctype: served_type(&ct, &entry), location: None, body: bytes })
 }
 
 /// The most a gzipped blob item may undo to (review of PR 98, 2026-12-06: a few kB of zeros gzipped undo to
@@ -1565,6 +1599,86 @@ fn compared(node: &Node, id: &str, answers: &[(&'static ChainParams, Value)], de
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deploys by id, as deploy_lookup fetches a mounted one. Ids are 64 hex, as inscnames::norm keeps them.
+    fn did(n: u8) -> String {
+        hex::encode([n; 32])
+    }
+
+    fn lookup(deploys: &[(String, Value)], top: &Value, path: &str) -> (Option<Found>, Vec<String>) {
+        let mut seen = vec![did(0)];
+        let found = deploy_lookup(&|id| deploys.iter().find(|(d, _)| d == id).map(|(_, v)| v.clone()), top, path, &mut seen);
+        (found, seen)
+    }
+
+    #[test]
+    fn a_mount_holds_a_path_only_at_a_slash() {
+        assert_eq!(under_mount("/a", "/a"), Some(""));
+        assert_eq!(under_mount("/a/x.js", "/a"), Some("/x.js"));
+        assert_eq!(under_mount("/a/x.js", "/a/"), Some("/x.js"));
+        assert_eq!(under_mount("/abc", "/a"), None);
+        assert_eq!(under_mount("/abc/x.js", "/a"), None);
+        assert_eq!(under_mount("/x", "/"), Some("/x"));
+        assert_eq!(under_mount("/b", "/a"), None);
+        // Through a deploy: /a is another deploy; /abc is not under it.
+        let sub = json!({"p": "deploy", "v": 2, "map": {"/index.html": "s-index", "/bc": "s-bc", "/x.js": "s-x"}});
+        let top = json!({"p": "deploy", "v": 2, "map": {"/index.html": "t-index"}, "mount": {"/a": did(1)}});
+        let deploys = [(did(1), sub)];
+        assert_eq!(lookup(&deploys, &top, "/a/x.js").0.unwrap().id, "s-x");
+        assert_eq!(lookup(&deploys, &top, "/a").0.unwrap().id, "s-index");
+        assert_eq!(lookup(&deploys, &top, "/a/").0.unwrap().id, "s-index");
+        assert_eq!(lookup(&deploys, &top, "/abc").0, None, "/abc was served as /a's /bc");
+        assert_eq!(lookup(&deploys, &top, "/abc").1, [did(0)], "and /a's deploy isn't even read for it");
+    }
+
+    #[test]
+    fn one_request_reads_four_deploys_at_most_and_none_twice() {
+        // A chain of mounts 0 -> 1 -> 2 -> 3 -> 4, the file in the last: the fifth deploy is never read.
+        let link = |n: u8| json!({"p": "deploy", "v": 2, "map": {}, "mount": {"/m": did(n)}});
+        let last = json!({"p": "deploy", "v": 2, "map": {"/f": "deep"}});
+        let deploys = [(did(1), link(2)), (did(2), link(3)), (did(3), link(4)), (did(4), last.clone())];
+        let (found, seen) = lookup(&deploys, &link(1), "/m/m/m/m/f");
+        assert_eq!(found, None);
+        assert_eq!(seen, [did(0), did(1), did(2), did(3)]);
+        // One mount shorter, it is found.
+        let deploys = [(did(1), link(2)), (did(2), link(3)), (did(3), last)];
+        assert_eq!(lookup(&deploys, &link(1), "/m/m/m/f").0.unwrap().id, "deep");
+        // A deploy mounting itself, or its parent: no loop.
+        let me = json!({"p": "deploy", "v": 2, "map": {}, "mount": {"/m": did(0)}});
+        assert_eq!(lookup(&[(did(0), me.clone())], &me, "/m/m/x").0, None);
+        let back = [(did(1), json!({"p": "deploy", "v": 2, "map": {}, "mount": {"/m": did(0), "/": did(1)}}))];
+        assert_eq!(lookup(&back, &link(1), "/m/m/x"), (None, vec![did(0), did(1)]));
+    }
+
+    #[test]
+    fn a_deploys_hash_is_checked_for_the_entry_found_whatever_path_was_asked() {
+        let body = b"<h1>hi</h1>";
+        let good = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body));
+        assert!(hash_matches(&good, body) && hash_matches(&good.to_uppercase(), body));
+        assert!(!hash_matches(&good, b"<h1>changed</h1>") && !hash_matches("", body));
+        let sub = json!({"p": "deploy", "v": 2, "map": {"/index.html": "s-index", "/lib.js": "s-lib"}, "sha256": {"/index.html": "aa", "/lib.js": "bb"}});
+        let top = json!({"p": "deploy", "v": 2, "entry": "/home.html",
+            "map": {"/home.html": "t-home", "/about.html": "t-about", "/docs/index.html": "t-docs", "/plain.txt": "t-plain"},
+            "sha256": {"/home.html": "11", "/about.html": "22", "/docs/index.html": "33"},
+            "mount": {"/kit": did(1)}});
+        let deploys = [(did(1), sub)];
+        let f = |path: &str| lookup(&deploys, &top, path).0.unwrap();
+        // "/" and "" are the entry; an extensionless path and a folder are their .html and index.html: each with its
+        // hash (all of these were served unchecked, the hash being looked up under the path asked).
+        for (path, id, entry, sha) in [("/", "t-home", "/home.html", "11"), ("", "t-home", "/home.html", "11"), ("/home.html", "t-home", "/home.html", "11"),
+            ("/about", "t-about", "/about.html", "22"), ("/docs", "t-docs", "/docs/index.html", "33"), ("/docs/", "t-docs", "/docs/index.html", "33")] {
+            assert_eq!(f(path), Found { id: id.into(), entry: entry.into(), sha256: Some(sha.into()) }, "{path}");
+        }
+        // A mounted path: the hash its own deploy gives, under its own entry.
+        assert_eq!(f("/kit/lib.js"), Found { id: "s-lib".into(), entry: "/lib.js".into(), sha256: Some("bb".into()) });
+        assert_eq!(f("/kit"), Found { id: "s-index".into(), entry: "/index.html".into(), sha256: Some("aa".into()) });
+        assert_eq!(f("/kit/"), Found { id: "s-index".into(), entry: "/index.html".into(), sha256: Some("aa".into()) });
+        // No hash given: none checked.
+        assert_eq!(f("/plain.txt").sha256, None);
+        // The type follows the entry too: "/" is its HTML file, not unknown bytes.
+        assert_eq!(served_type("", &f("/").entry), "text/html; charset=utf-8");
+        assert_eq!(served_type("", &f("/kit/lib.js").entry), "text/javascript; charset=utf-8");
+    }
 
     #[test]
     fn a_mirror_stays_inside_the_arcade() {

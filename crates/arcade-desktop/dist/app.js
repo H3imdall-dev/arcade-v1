@@ -1386,7 +1386,8 @@ $("w-aid-screen").addEventListener("click", async () => {
 const aidShown = new Set();
 // One PSBT's lines: what it spends and returns, any inscription, every output, the coins it signs.
 // A trust colour (sitesign.rs): green = every signed coin checked unspent on that chain here, yellow = this arcade
-// can't read that chain (said, still signable), red = a coin not found there (Dogecoin, old sites).
+// can't read Dogecoin (old sites: said, still signable; any other chain it can't read is refused before a card is
+// made), red = a coin not found there (Dogecoin, old sites).
 function aidCaution(c) {
   if (!c || !c.note || c.level === "green") return [];
   return [h("div", { class: "msg caution " + c.level + (c.level === "red" ? " bad" : ""), role: "alert" }, (c.level === "red" ? "⚠ " : "") + c.note)];

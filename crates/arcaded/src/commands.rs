@@ -279,8 +279,8 @@ cmds! {
     "arcade.launch_info" Read "launch?, manifest?, from?, chain?" "A launch's terms (collection, items table, supply, price, pay, per, start, end, slots, maker), how many are minted and left, mints waiting, a few items not minted yet (sample), and the mints from item from (200 at most) with their holders. ARCADE testnet by default; chain peptest, dgbtest, ltctest or dogetest reads launches and mints inscribed there.";
     "arcade.mint_of" Read "id, chain?" "Whether a mint counts, and which launch and item number it is (ARCADE testnet, or chain peptest, dgbtest, ltctest, dogetest).";
     "arcade.item_send" Local "id, to, send?, client_ref?" "ARCADE testnet only: send an item this wallet holds (a mint) to an ARCADE address: its coin as the first input, that coin's value to the first output. Refused when the coin is worth more than an item's coin or carries anything else. client_ref (with send): as for ledger.item_open.";
-    "proposal.review" Local "chain, kind, launch?, to?, amount?, site?, site_chain?" "A site page's proposal, for the Browser's review card (site kit docs/PARTS.md \"Proposals\"): kind mint (launch: one item of it, on ARCADE testnet or a coin testnet launches are read on) or pay (to, amount in the smallest unit, on any chain this wallet sends on). Built here, from the chain, not sent: each output in plain words, fee, what you get, who asks (site, read here on site_chain) and checks as trust colours (green checked, yellow can't check or the site's record doesn't name it, red would pay but not count). can_send false when it can't be built.";
-    "proposal.send" Local "chain, kind, launch?, to?, amount?, site?, site_chain?, client_ref?" "Send what proposal.review showed: built and checked again, refused when a check is red or it can't be built. Signed with this wallet's key for that chain; coins carrying an item or inscription are never spent. client_ref: as for ledger.item_open." => "{sent, chain, kind, txid, id?, fee, review}";
+    "proposal.review" Local "chain, kind, launch?, to?, amount?, site?, site_chain?" "A site page's proposal, for the Browser's review card (site kit docs/PARTS.md \"Proposals\"): kind mint (launch: one item of it, on ARCADE testnet or a coin testnet launches are read on) or pay (to, amount in the smallest unit). Test chains only for now: a chain with real coins is refused. Built here, from the chain, not sent: each output in plain words, fee, what you get, who asks (site, read here on site_chain) and checks as trust colours (green checked, yellow can't check, the site's record doesn't name it, or the site pays its own holder; red would pay but not count). can_send false when it can't be built; else digest, which proposal.send needs.";
+    "proposal.send" Local "chain, kind, launch?, to?, amount?, site?, site_chain?, digest, client_ref?" "Send what proposal.review showed: built and checked again, refused when a check is red, it can't be built, the chain holds real coins, or what it built no longer has the review's digest (chain, kind, launch, payee, amount or price, every output and the fee: any difference, a lower fee too, says to review again). Signed with this wallet's key for that chain; coins carrying an item or inscription are never spent. client_ref: as for ledger.item_open." => "{sent, chain, kind, txid, id?, fee, review}";
     "arc.blob" Read "id" "A blob of the ARCADE chain (hex), fetched from linked arcades when it isn't here.";
     "arc.blob_publish" Wallet "path | hex, type, class?, gzip?, send?, client_ref?" "Put a file on the ARCADE chain as a blob. The fee is per started kB by class from rules version 5 (Temporary 0.000423, Release 0.00282, Permanent 0.003948, Boost 0.000282 ARCADE), 0.01 before. Copies kept: Permanent 3 from rules version 6 (7 before), Release 5, Temporary 3 for 90 days; a Temporary blob can be made Permanent later for the difference (arc.blob_upgrade). Without send, only the quote (blob_fee, fee).";
     "arc.blob_publish_large" Wallet "path | hex, type, class?, gzip?, name?, send?, client_ref?" "Put a file of up to 100 MB on the ARCADE chain as one large blob: parts of 4 MB over successive blocks, then a manifest naming them and the overall root; its id is the manifest's. Without send, the quote (parts, fee, blocks, seconds). Resumes after a restart without paying twice. arc.blob_publish switches to it above 4 MB.";
@@ -671,6 +671,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("per", "integer", "The most items one address may mint."),
     ("site", "string", "The name of the site asking (frog.arcade), as the Browser shows it."),
     ("site_chain", "string", "The chain the asking site's name is held on (a chain key)."),
+    ("digest", "string", "The digest proposal.review answered (64 hex): what the person reviewed, which the send must still match."),
     ("price", "integer", "A price in the chain's smallest unit (1 ARCADE = 100,000,000)."),
     ("start", "integer", "The first block minting is open."),
     ("tip", "boolean", "Show the how-to tip (true) or not (false)."),
@@ -759,7 +760,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("link", "string", "A link."),
     ("lot", "integer", "A lot number."),
     ("maker_fee", "object", "{bps (<= 500), to: {chain: address}}."),
-    ("manifest", "string", "A manifest blob id (64 hex)."),
+    ("manifest", "string", "A manifest's id: a repository's git manifest blob (64 hex), or a matrix collection's manifest (the id of the item or inscription that holds it)."),
     ("map", "string", "A map name."),
     ("max_links", "integer", "Most links at once."),
     ("mb", "integer|string", "Size in MB (0 or \"off\": none)."),
@@ -804,7 +805,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("password", "string", "The account's password."),
     ("path", "string", "A path: a file on this computer (socket and cookie RPC only), or a URL path, as the command says."),
     ("paths", "string", "Address path scheme: shared (words from ARCADE: coin type 3 for every coin but Bitcoin) or standard (words from another wallet: each coin's SLIP-0044 coin type); absent: found from the chains."),
-    ("pay", "integer", "An amount to pay."),
+    ("pay", "string", "Who is paid: an address of the chain (a launch's payee: this wallet when left out; a D:// record's pay target)."),
     ("pay_cap", "number", "Most ARCADE paid a month."),
     ("pay_on", "boolean", "Pay relays that charge."),
     ("pay_to", "string", "An ARCADE address to be paid at."),

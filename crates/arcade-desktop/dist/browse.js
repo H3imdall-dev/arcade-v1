@@ -159,7 +159,16 @@
   // The page itself: sandboxed as the Explorer runs an inscription (scripts only, an opaque origin, only /content/).
   function frame(path, title) {
     const f = h("iframe", { class: "b-frame", src: httpBase + path, sandbox: "allow-scripts allow-pointer-lock", referrerpolicy: "no-referrer", title });
-    f.addEventListener("load", () => { if (f.isConnected) loadedAt = Date.now(); });
+    // A sandboxed page can take its own frame elsewhere (a plain link to /site/<chain>/other.arcade/, a script
+    // setting location): the window stays the same, so its messages are still taken, but it is no longer the site
+    // this Browser opened. From the second load on, whose page it is isn't known: an open proposal is dropped, and a
+    // later one is reviewed with no site named (yellow, "who asks can't be shown"), never under the first site's name.
+    let loads = 0;
+    f.addEventListener("load", () => {
+      if (!f.isConnected) return;
+      loadedAt = Date.now();
+      if (++loads > 1) { pageSite = null; dropProposal(); }
+    });
     return f;
   }
   // Who an answer came from when it wasn't this arcade's own index (looked_up_by {node, tag}): as plain text.
@@ -270,18 +279,43 @@
   const kept = {};
   const getJson = (u) => kept[u] || (kept[u] = fetch(u).then((x) => { if (!x.ok) throw new Error(String(x.status)); return x.json(); }));
   // An item drawn from its collection: the sheet once, cropped per layer (the site kit's docs/MATRIX.md).
+  // The table and the manifest are JSON anyone can inscribe, and this draws in the main window (the Mint panel, the
+  // Explorer's previews, the Wallet's items, none behind a click): nothing of theirs is ever parsed as HTML. The SVG
+  // is built node by node, sizes must be numbers and ids must look like ids (review of PRs 108-116, 2026-12-07:
+  // cell, cols and sheet went into innerHTML raw, enough for a styled overlay over the real Pay and Sign buttons).
+  const CID = /^[0-9a-f]{64}(i\d{1,10})?$/i;   // an inscription or item id, or a bare txid / blob id
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const svgEl = (tag, attrs) => { const e = document.createElementNS(SVG_NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v)); return e; };
+  const sizeOk = (x, most) => typeof x === "number" && Number.isFinite(x) && x > 0 && x <= most;
   async function drawItem(el, tableId, n) {
     try {
+      if (typeof tableId !== "string" || !CID.test(tableId)) throw new Error("not an id");
       const t = await getJson(`/content/${tableId}`);
+      if (!t || typeof t.c !== "string" || !CID.test(t.c)) throw new Error("no manifest id");
       const m = await getJson(`/content/${t.c}`);
-      const cells = t.t[n];
-      if (!cells) { el.replaceChildren(); return; }
-      const [w, hh] = m.cell, id = "bm" + Math.random().toString(36).slice(2, 8);
-      const names = cells.map((c, r) => (c >= 0 ? m.layers[r].traits[c] : null)).filter(Boolean);
-      el.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${hh}"><defs><image id="${id}" href="/content/${m.sheet}" width="${m.cols * w}" height="${m.layers.length * hh}"/></defs>` +
-        cells.map((c, r) => (c >= 0 ? `<svg viewBox="${c * w} ${r * hh} ${w} ${hh}"><use href="#${id}"/></svg>` : "")).join("") + "</svg>";
+      const cells = t.t && typeof t.t === "object" ? t.t[n] : null;
+      if (!Array.isArray(cells)) { el.replaceChildren(); return; }
+      const [w, hh] = m && Array.isArray(m.cell) ? m.cell : [];
+      const layers = m && Array.isArray(m.layers) ? m.layers : [];
+      if (!sizeOk(w, 8192) || !sizeOk(hh, 8192) || !Number.isInteger(m.cols) || !sizeOk(m.cols, 4096) || !layers.length || layers.length > 256
+        || typeof m.sheet !== "string" || !CID.test(m.sheet)) throw new Error("not a matrix manifest");
+      const picked = (c, r) => Number.isInteger(c) && c >= 0 && c < m.cols && r < layers.length;
+      const id = "bm" + Math.random().toString(36).slice(2, 8);
+      const svg = svgEl("svg", { viewBox: `0 0 ${w} ${hh}` });
+      const defs = svgEl("defs", {});
+      defs.append(svgEl("image", { id, href: `/content/${m.sheet.toLowerCase()}`, width: m.cols * w, height: layers.length * hh }));
+      svg.append(defs);
+      cells.forEach((c, r) => {
+        if (!picked(c, r)) return;
+        const crop = svgEl("svg", { viewBox: `${c * w} ${r * hh} ${w} ${hh}` });
+        crop.append(svgEl("use", { href: "#" + id }));
+        svg.append(crop);
+      });
+      const names = cells.map((c, r) => (picked(c, r) && layers[r] && Array.isArray(layers[r].traits) ? layers[r].traits[c] : null))
+        .filter((x) => typeof x === "string" && x).map((x) => x.slice(0, 60));
+      el.replaceChildren(svg);
       el.title = names.join(", ");
-      el.append(h("div", { class: "faint" }, `#${n} · ${names.join(" · ")}`));
+      el.append(h("div", { class: "faint" }, `#${Number(n)} · ${names.join(" · ")}`));
     } catch { el.replaceChildren(); }
   }
   // Mints waiting for a block against those left. Red when they could take every one left: a late mint pays and gets
@@ -555,10 +589,13 @@
     if (!f || f.contentWindow !== src) return;
     try { src.postMessage(ok ? { arcade: "propose", seq, ok: true, txid: String(txidOrError || "") } : { arcade: "propose", seq, ok: false, error: String(txidOrError || "declined") }, "*"); } catch { /* gone */ }
   }
+  // Every close starts the quiet time (declined, sent, an error card closed, the Browser gone elsewhere): no page
+  // puts card after card up to wear the person down, or follows a payment with another at once.
   function dropProposal() {
     if (!prop) return;
     prop.card.remove();
     prop = null;
+    propQuiet = Date.now() + PROP_QUIET;
   }
   function proposalCard(src, q) {
     const card = h("div", { class: "b-mint b-prop" }, h("h4", {}, q.kind === "mint" ? "The page asks you to mint" : "The page asks you to pay"),
@@ -588,28 +625,31 @@
       const who = site.name
         ? h("div", {}, h("b", {}, site.name), " on ", h("span", { class: "chip" }, site.chain || "?"),
             site.holder ? [" · held by ", h("span", { class: "mono", title: site.holder }, shortId(site.holder))] : "")
-        : h("div", { class: "faint" }, "A page with no site name (an inscription).");
+        : h("div", { class: "faint" }, "Not known: a bare inscription, or a page that moved on by itself from the site opened here.");
       const outs = (r.outputs || []).map((o) => h("div", { class: "b-prop-out" },
         h("span", {}, o.n == null ? o.what : `${amt(o.value)} — ${o.what}`),
-        o.address ? h("span", { class: "mono faint", title: o.address }, " " + shortId(o.address)) : ""));
+        // The whole address, never shortened: two addresses can share their first and last letters.
+        o.address ? h("div", { class: "mono faint b-prop-addr" }, o.address) : ""));
       const checks = (r.checks || []).map((c) => vouchLine(c.level, c.text));
       const send = h("button", { class: "primary", disabled: true }, r.level === "red" ? "Would pay but not count" : r.can_send ? (q.kind === "mint" ? "Mint" : "Pay") : "Can't send from here");
       const no = h("button", {}, "Decline");
       const msg = h("p", { class: "faint" });
-      // After a decline the page can't put another card up for a few seconds (no card loop to wear the person down).
-      no.onclick = () => { propQuiet = Date.now() + PROP_QUIET; done(false, "declined"); };
+      // After a decline (as after every close: dropProposal) the page can't put another card up for a few seconds.
+      no.onclick = () => done(false, "declined");
       // Send wakes a second after the card appears: no click aimed at the page lands on it.
       if (r.can_send && r.level !== "red") setTimeout(() => { if (prop === me) send.disabled = false; }, PROP_SEND_DELAY);
       send.onclick = async () => {
         send.disabled = no.disabled = true; msg.textContent = "Signing with this arcade's wallet…";
         try {
-          const s = await api("proposal.send", { ...req, client_ref: "prop-" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36) });
+          // The digest of what this card shows: the arcade builds it again and sends only if it is still the same.
+          const s = await api("proposal.send", { ...req, digest: r.digest, client_ref: "prop-" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36) });
           if (prop !== me) return;
           replyTo(src, q.seq, true, s.txid);
           if (q.kind === "mint" && s.txid && mintWatch && /^arc/.test(q.chain || "arctest")) mintWatch(s.txid + "i0");
           card.replaceChildren(card.firstChild, h("div", {}, "Sent: ", h("span", { class: "mono", title: s.txid || "" }, shortId(s.txid || "")),
             q.kind === "mint" ? ". The item is yours once a block takes it." : "."));
           prop = null;
+          propQuiet = Date.now() + PROP_QUIET;
           setTimeout(() => card.remove(), 15000);
         } catch (e) { if (prop !== me) return; msg.textContent = e.message || String(e); replyTo(src, q.seq, false, "failed"); no.disabled = false; no.textContent = "Close"; no.onclick = () => dropProposal(); }
       };
@@ -617,6 +657,7 @@
         q.label ? h("div", { class: "faint" }, "The page's words (not checked): ", h("i", {}, q.label)) : "",
         h("div", { class: "faint" }, "Who asks"), who,
         h("div", {}, "On ", h("b", {}, r.chain_name || r.chain), q.kind === "pay" ? ` · pay ${q.amount} ${unit}` : r.price != null ? ` · price ${amt(r.price)}` : ""),
+        q.kind === "pay" && r.to ? h("div", {}, "To ", h("span", { class: "mono b-prop-addr" }, r.to)) : "",
         r.gets ? h("div", {}, h("b", {}, "You get: "), r.gets) : "",
         outs.length ? [h("div", { class: "faint" }, "What would be sent"), ...outs] : "",
         r.fee != null ? h("div", { class: "faint" }, `Network fee about ${amt(r.fee)}`) : "",
