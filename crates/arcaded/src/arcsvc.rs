@@ -795,6 +795,88 @@ fn seed_pieces_dir(home: &std::path::Path, net: &Net) -> std::path::PathBuf {
     home.join("arc").join(net.key).join("seed-pieces")
 }
 
+/// A draw seed's proof to pass on: the epoch's first block needs it, and each arcade only had the one it made itself,
+/// so only the 2 or 3 fastest could write that block (ARCADE testnet 11,800 to 12,800: every epoch's first block came
+/// from two arcades, a median of 126M steps against 23M, block 12,800 after 34 minutes). Once one arcade has it, every
+/// arcade wanting the same seed checks it (the rules' own check) and writes with it. Old arcades ignore the frame.
+struct SeedOut {
+    task: (arcade_arc::merkle::Hash, u64),
+    frame: Frame,
+    told: HashSet<String>,
+}
+static SEED_OUT: Mutex<Option<SeedOut>> = Mutex::new(None);
+
+/// The "sp" frame for a seed's proof: {c: the task's challenge, steps, ol: the output's length}, the output then the
+/// proof in the blob.
+fn seed_frame(svc: &Svc, task: (arcade_arc::merkle::Hash, u64), proof: &TimeProof) -> Frame {
+    let mut f = frame(svc, "sp", json!({"c": hex::encode(task.0), "steps": task.1, "ol": proof.output.len()}));
+    f.blob = [&proof.output[..], &proof.proof[..]].concat();
+    f
+}
+
+/// What an "sp" frame carries: the task and the proof (not yet checked).
+fn seed_of(head: &Value, blob: &[u8]) -> Option<((arcade_arc::merkle::Hash, u64), TimeProof)> {
+    let c: arcade_arc::merkle::Hash = hex::decode(head["c"].as_str()?).ok()?.try_into().ok()?;
+    let (steps, ol) = (head["steps"].as_u64()?, head["ol"].as_u64()? as usize);
+    if ol > blob.len() || blob.len() > arcade_arc::block::MAX_TIME_BYTES * 2 {
+        return None;
+    }
+    Some(((c, steps), TimeProof { output: blob[..ol].to_vec(), proof: blob[ol..].to_vec() }))
+}
+
+/// Pass a seed's proof on to every link (each once), while the tip still wants that seed.
+fn share_seed(svc: &Svc, task: (arcade_arc::merkle::Hash, u64), proof: &TimeProof) {
+    *SEED_OUT.lock().unwrap() = Some(SeedOut { task, frame: seed_frame(svc, task, proof), told: HashSet::new() });
+}
+
+/// The seed's proof to a link that hasn't had it (each round of the link).
+fn tick_seed(peer: &str, link: &mut Link) -> Result<(), LinkError> {
+    let f = {
+        let mut out = SEED_OUT.lock().unwrap();
+        let Some(o) = out.as_mut() else { return Ok(()) };
+        let wanted = SEED.lock().unwrap().as_ref().is_some_and(|j| j.0 == o.task);
+        if !wanted || !o.told.insert(peer.to_string()) {
+            return Ok(());
+        }
+        o.frame.clone()
+    };
+    link.send(&f)
+}
+
+/// Take a checked proof of `task` as this arcade's seed, unless one is in already: true if taken. A proof of this
+/// arcade's own still running stops at its next piece (warm_seed's `wanted`).
+fn adopt_seed(task: (arcade_arc::merkle::Hash, u64), proof: &TimeProof) -> bool {
+    let mut job = SEED.lock().unwrap();
+    if job.as_ref().is_some_and(|j| j.0 == task && j.1.is_some()) {
+        return false;
+    }
+    *job = Some((task, Some(proof.clone())));
+    true
+}
+
+/// Another arcade's proof of the seed this arcade's tip wants: checked as a block's would be, then taken (its own
+/// proof stops at its next piece) and passed on. Anything else is dropped unchecked.
+fn on_seed(svc: &Svc, peer: &str, f: &Frame) {
+    let Some((task, proof)) = seed_of(&f.head, &f.blob) else { return };
+    if SEED.lock().unwrap().as_ref().is_some_and(|j| j.0 == task && j.1.is_some()) {
+        return;
+    }
+    let good = svc.with_chain(|c| {
+        let tip = c.tip();
+        *c.proofs() == Clock::Vdf
+            && c.draw_seed_task(&tip.id) == Some(task)
+            && arcade_arc::chain::seed_proof_holds(c.net(), c.proofs(), &task.0, task.1, &proof, params::epoch_start(tip.height) + params::EPOCH_BLOCKS)
+    });
+    if !good {
+        return;
+    }
+    if !adopt_seed(task, &proof) {
+        return;
+    }
+    eprintln!("arc: the draw seed's proof of time ({} steps) came from arcade {}: checked, and taken", task.1, &peer[..peer.len().min(8)]);
+    share_seed(svc, task, &proof);
+}
+
 /// From the 80th block of an epoch on, the draw seed's task is known: its proof of time starts at once, in the
 /// background, so it is ready by the epoch's last block (the next epoch's first block carries it). From rules version 4
 /// (#20) the proof may come in up to [`params::MAX_POT_RUNS`] runs: it is made in pieces saved under
@@ -822,16 +904,26 @@ fn warm_seed(chain: &LocalChain, home: &std::path::Path) {
         // dropped, as the blocks' own proofs once did, see PROOF_THREADS).
         crate::rulecheck::lowest_priority();
         let t0 = Instant::now();
-        let wanted = || SEED.lock().unwrap().as_ref().is_some_and(|j| j.0 == task);
+        // Wanted while the tip wants this seed and no proof of it is in yet (another arcade's may come first: on_seed).
+        let wanted = || SEED.lock().unwrap().as_ref().is_some_and(|j| j.0 == task && j.1.is_none());
         let proof = if most > 1 { prove_in_pieces_until(&dir, &task.0, task.1, most, POT_PIECE, &|| !wanted(), &|_, _| ()) } else { Clock::Vdf.prove(&task.0, task.1) };
         if proof.is_none() && !wanted() {
-            eprintln!("arc: stopped a draw seed's proof of time ({} steps) the tip no longer wants, after {:.0} s", task.1, t0.elapsed().as_secs_f64());
+            let shared = SEED.lock().unwrap().as_ref().is_some_and(|j| j.0 == task && j.1.is_some());
+            if shared {
+                eprintln!("arc: stopped making the draw seed's proof of time ({} steps) after {:.0} s: another arcade's came first", task.1, t0.elapsed().as_secs_f64());
+            } else {
+                eprintln!("arc: stopped a draw seed's proof of time ({} steps) the tip no longer wants, after {:.0} s", task.1, t0.elapsed().as_secs_f64());
+            }
             return;
         }
         eprintln!("arc: the draw seed's proof of time ({} steps) took {:.0} s", task.1, t0.elapsed().as_secs_f64());
         let mut job = SEED.lock().unwrap();
-        if job.as_ref().is_some_and(|j| j.0 == task) {
-            *job = Some((task, proof));
+        if job.as_ref().is_some_and(|j| j.0 == task && j.1.is_none()) {
+            *job = Some((task, proof.clone()));
+            drop(job);
+            if let (Some(svc), Some(p)) = (svc(), proof.as_ref()) {
+                share_seed(&svc, task, p);
+            }
         }
     });
 }
@@ -2328,6 +2420,8 @@ pub fn on_frame(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError
         // Time keepers (crate::arckeep): a writer's draw, and a proof of time for one.
         "cand" => crate::arckeep::on_cand(f),
         "tp" => crate::arckeep::on_tp(f),
+        // A draw seed's proof another arcade made (on_seed).
+        "sp" => on_seed(svc, &link.peer_id, f),
         _ => {}
     }
     Ok(())
@@ -2598,6 +2692,7 @@ pub fn tick(_node: &Node, link: &mut Link) -> Result<(), LinkError> {
     part(link, "inv", &mut t);
     // Time keepers' frames this peer hasn't had (crate::arckeep).
     crate::arckeep::tick(&link.peer_id.clone(), link)?;
+    tick_seed(&link.peer_id.clone(), link)?;
     part(link, "keep", &mut t);
     // Storage items waiting for a block (crate::arcseg).
     for blob in crate::arcseg::due_for(&link.peer_id) {
@@ -3883,6 +3978,38 @@ pub fn pool(_req: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use arcade_arc::script;
+
+    /// A seed's proof in an "sp" frame comes back as sent; a frame too big, or whose output runs past its blob, is
+    /// dropped unread.
+    #[test]
+    fn a_seed_proof_frame_reads_back() {
+        let proof = TimeProof { output: vec![3; 100], proof: vec![4; 100] };
+        let task = ([9u8; 32], 756_613_526u64);
+        let head = json!({"c": hex::encode(task.0), "steps": task.1, "ol": proof.output.len()});
+        let blob = [&proof.output[..], &proof.proof[..]].concat();
+        let (t, p) = seed_of(&head, &blob).unwrap();
+        assert_eq!(t, task);
+        assert_eq!((p.output, p.proof), (proof.output, proof.proof));
+        assert!(seed_of(&json!({"c": hex::encode(task.0), "steps": task.1, "ol": 201}), &blob).is_none(), "output past the blob");
+        assert!(seed_of(&head, &vec![0; arcade_arc::block::MAX_TIME_BYTES * 2 + 1]).is_none(), "too big");
+        assert!(seed_of(&json!({"c": "zz", "steps": 1, "ol": 1}), &blob).is_none(), "not a hash");
+    }
+
+    /// A proof of the wanted seed taken from another arcade stops this arcade's own (no longer wanted) and is taken
+    /// once; a second copy, or this arcade's own finishing later, changes nothing.
+    #[test]
+    fn a_shared_seed_proof_is_taken_once_and_stops_our_own() {
+        let task = ([0x5e; 32], 1234u64);
+        let proof = TimeProof { output: vec![1; 100], proof: vec![2; 100] };
+        *SEED.lock().unwrap() = Some((task, None)); // our own running (warm_seed)
+        let wanted = || SEED.lock().unwrap().as_ref().is_some_and(|j| j.0 == task && j.1.is_none());
+        assert!(wanted());
+        assert!(adopt_seed(task, &proof), "taken");
+        assert!(!wanted(), "our own stops at its next piece");
+        assert!(!adopt_seed(task, &proof), "a second copy changes nothing");
+        assert_eq!(SEED.lock().unwrap().as_ref().and_then(|j| j.1.clone()).map(|p| p.output), Some(vec![1; 100]));
+        *SEED.lock().unwrap() = None;
+    }
 
     /// Change behind a blob: the transaction that brings the blob, and everything in the pool that spends from it
     /// however far down and in whatever order the pool lists them; a transaction beside them is clear.
