@@ -31,6 +31,9 @@ const APP_WINDOW_COMMANDS: &[&str] = &[
     "a.follow", "a.react", "a.reactions", "a.replies", "a.reply", "a.tip", "a.unfollow",
     "group.add", "group.app_list", "group.app_read", "group.create", "group.leave", "group.open", "group.say", "group.seal",
     "inscribe", "inscribe.estimate", "prize.claim", "prize.seed",
+    // arcade.mine (the Mine app, 2026-11-28): reads are free; start, stop and staking go out only after a yes on the
+    // window's card. Left out until 2026-12-07, so the Mine app in its own window got "not one of its doors" for all.
+    "mine.start", "mine.status", "mine.stop", "stake.check", "stake.set", "stake.status",
     // arcade.inscribe format "ord" (Doginals): the window sends ord.inscribe only after a yes on its card.
     "ord.inscribe", "ord.inscribe_estimate", "ord.inscribe_status",
     "realtime.fast", "realtime.join", "realtime.lanes", "realtime.leave", "realtime.media", "realtime.poll", "realtime.rtc", "realtime.send",
