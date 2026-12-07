@@ -1562,11 +1562,32 @@ impl ChainDb {
         Ok(Tx::output_at(&praw, &params.format, op.vout).map_err(other)?.ok_or_else(|| other("bad prevout"))?.0)
     }
 
-    /// Replay up to `max` stored blocks into a lagging indexer. Returns blocks processed
-    /// (0 = caught up). Blocks inside the undo window get the index changes appended to
-    /// their undo record, so a later reorg undoes them too.
+    /// Replay up to `max` stored blocks into a lagging indexer. Returns blocks processed: 0 is none this call,
+    /// caught up or held for now ([`walk_left`](Self::walk_left) tells which). Blocks inside the undo window get the
+    /// index changes appended to their undo record, so a later reorg undoes them too.
     pub fn backfill(&self, params: &ChainParams, name: &str, max: u32) -> Result<u32> {
         self.backfill_for(params, name, max, BACKFILL_BUDGET)
+    }
+
+    /// Whether an indexer still has stored blocks to walk (it isn't caught up to the tip), whatever holds the walk
+    /// right now. A `backfill` that returns 0 says only "nothing this call": a bulk build, a direct build or tx index
+    /// rows still in the log hold it, and it goes on later. A walk loop that stops on 0 asks this first, or an index
+    /// added at a start while one of those held (an arcade restarted onto a new index) stays empty for good: live
+    /// blocks only reach an index caught up to their parent. False while the arcade is stopping.
+    pub fn walk_left(&self, params: &ChainParams, name: &str) -> Result<bool> {
+        if STOPPING.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let c = params.chain_no;
+        let Some(ix) = self.indexers.read().unwrap().iter().find(|(ch, i)| *ch == c && i.name() == name).map(|(_, i)| i.clone()) else {
+            return Ok(false);
+        };
+        let Some(tip) = self.tip(c)? else { return Ok(false) };
+        let next = match self.indexed_to(c, name)? {
+            Some(h) => h + 1,
+            None => ix.start_height(params),
+        };
+        Ok(next <= tip.height)
     }
 
     /// [`backfill`](Self::backfill), but the write ends after the first block that finishes
