@@ -617,10 +617,16 @@ async function refreshWallet() {
 async function drawTokenSends(ch) {
   const jobs = (await api("token20.sends").catch(() => [])).filter((j) => j.chain === ch.key && (j.step !== "done" || Date.now() / 1000 - j.at < 3600));
   const says = { noted: "transfer note inscribed; sending once a block holds it", sent: "sent; waiting for a block", done: "done" };
+  // Dune sends (dunes.sends, docs/DUNES.md): pending, and confirmed in the last hour.
+  const dsends = ch.key === "doge" ? (await api("dunes.sends", { chain: ch.key }).catch(() => [])).filter((s) => s.state !== "confirmed" || Date.now() / 1000 - s.at < 3600) : [];
   $("w-tsends").replaceChildren(...jobs.map((j) => h("div", { class: "wl-row" }, h("span", { class: "ic" }, (j.tick || "?")[0].toUpperCase()),
     h("div", { class: "mid" }, h("div", {}, `${j.amount} ${j.tick} to ${shortAddr(j.to)}`), h("div", { class: "s" }, says[j.step] || j.step, j.last ? ` · ${j.last}` : "")),
-    h("span", { class: "amt" }, j.step === "done" ? "✓" : "…"))));
-  $("w-tsends").hidden = !jobs.length;
+    h("span", { class: "amt" }, j.step === "done" ? "✓" : "…"))),
+    ...dsends.map((s) => h("div", { class: "wl-row" }, h("span", { class: "ic" }, s.symbol || (s.spaced_name || "?")[0]),
+      h("div", { class: "mid" }, h("div", {}, `${s.total} ${s.spaced_name || s.dune} to ${(s.recipients || []).map((r) => shortAddr(r.to)).join(", ")}`),
+        h("div", { class: "s" }, s.state === "confirmed" ? `confirmed in block ${num(s.height)}` : s.state === "pending" ? "sent; waiting for a block" : "not seen in the pool or a block")),
+      h("span", { class: "amt" }, s.state === "confirmed" ? "✓" : "…"))));
+  $("w-tsends").hidden = !jobs.length && !dsends.length;
 }
 
 function drawCard(ch) {
@@ -680,6 +686,8 @@ function drawCard(ch) {
   if (v && w.own) {
     if (ledgerChain(ch.key)) for (const t of v.ledger_tokens || []) if (Number(t.units) > 0) assets.push([`lt:${t.propertyid}`, `${t.name || "Arcade token #" + t.propertyid} (arcade token)`]);
     if (T20_NAMES[ch.key]) for (const t of v.tokens || []) if (t.overall !== "0") assets.push([`t20:${t.tick}`, `${t.tick} (${T20_NAMES[ch.key]})`]);
+    // Dunes (Dogecoin, docs/DUNES.md): from address 0, by dunes.send.
+    if (w.index === 0) for (const d of v.dunes || []) if (d.amount !== "0") assets.push([`dune:${d.id}`, `${d.spaced_name || d.id} (Dunes)`]);
   }
   // An arcade inscription (a game item) picked with its Send button (pickLins): sent on its own.
   if (W.linsPick && W.linsPick.chain === ch.key && v && w.own) assets.push([`li:${W.linsPick.txid}`, `Arcade inscription #${num(W.linsPick.n)}`]);
@@ -733,6 +741,40 @@ function qrImg(text) {
   return img;
 }
 
+/** Dunes (docs/DUNES.md): one recipient (To and Amount), or several as "address amount" pairs separated by
+ * commas or new lines in To. Built and checked by dunes.send, shown, then sent from the confirm step. */
+async function reviewDune(ch, sm) {
+  const asset = $("w-asset").value, id = asset.slice(5);
+  const d = (W.tokens.dunes || []).find((x) => x.id === id) || { id, spaced_name: id };
+  const raw = $("w-to").value.trim(), amount = $("w-amt").value.trim();
+  const pairs = raw.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean).map((s) => s.split(/\s+/));
+  const recipients = pairs.length > 1 || (pairs[0] && pairs[0].length > 1) ? pairs.map(([to, n]) => ({ to, amount: n || "" })) : [{ to: raw, amount }];
+  if (!raw) { msg(sm, "Enter the address to send to", "bad"); return; }
+  if (recipients.some((r) => !r.amount)) { msg(sm, "Enter an amount for each recipient, for example 12.5", "bad"); return; }
+  try {
+    const args = { chain: ch.key, dune: id, recipients };
+    const r = await api("dunes.send", { ...args, send: false });
+    pendingSend = { cmd: "dunes.send", args };
+    const unit = r.symbol || r.spaced_name;
+    const back = (r.back_to_wallet || []).map((b) => `${b.amount} ${b.spaced_name || b.id}`).join(", ");
+    $("w-confirm-text").replaceChildren(
+      ...r.recipients.map((x) => h("div", {}, `Send ${x.amount} ${unit} to ${x.to}`)),
+      h("div", { class: "s" }, `${r.recipients.length} output${r.recipients.length === 1 ? "" : "s"} of ${coins(r.postage, ch.key)} each · network fee ${coins(r.fee, ch.key)}`),
+      h("div", { class: "s" }, back ? `Back to this wallet: ${back}` : "Nothing of it comes back: every unit is sent"));
+    $("w-confirm").hidden = false; msg(sm, "");
+  } catch (e) { msg(sm, e.message, "bad"); }
+}
+
+/** A dune's Send (Tokens → Dunes): the Send panel with it picked. */
+async function pickDune(d) {
+  W.assetSig = "";
+  await refreshWallet().catch(() => {});
+  $("w-asset").value = `dune:${d.id}`;
+  assetChanged();
+  if ($("w-send-panel").hidden) showPanel("w-send-panel");
+  $("w-to").focus();
+}
+
 /** An inscription's Send: the Send panel with it picked; the amount is the inscription itself. */
 // The token kind each chain's inscription tokens are, as the tokens index reads them (arcade-ledger tokens.rs
 // protocol()); Litecoin's LTC-20 is left out until a Taproot transfer note can be written here.
@@ -768,7 +810,9 @@ function assetChanged() {
   // An inscription goes whole: no amount.
   $("w-amt").hidden = $("w-amt-unit").hidden = a.startsWith("ord:") || a.startsWith("li:");
   const lt = a.startsWith("lt:") && (W.tokens.ledger_tokens || []).find((t) => `lt:${t.propertyid}` === a);
-  $("w-amt-unit").textContent = dd ? "USD" : a.startsWith("t20:") ? a.slice(4) : lt ? (lt.name || "units") : TICKERS[picked().key] || "";
+  const du = a.startsWith("dune:") && (W.tokens.dunes || []).find((d) => `dune:${d.id}` === a);
+  $("w-amt-unit").textContent = dd ? "USD" : a.startsWith("t20:") ? a.slice(4) : lt ? (lt.name || "units") : du ? (du.symbol || du.spaced_name) : TICKERS[picked().key] || "";
+  if (du) $("w-to").placeholder = `${picked().name} address (several: "address amount", one per comma)`;
   $("w-to").placeholder = dd ? (picked().key === "dgbtest" ? "TD... address" : "DD... address") : `${picked().name} address`;
 }
 
@@ -816,6 +860,39 @@ function drawPane(ch) {
       h("span", { class: "amt " + (t.net >= 0 && !t.dropped ? "in" : "") }, t.dropped ? h("s", {}, (t.net >= 0 ? "+" : "−") + coins(Math.abs(t.net), ch.key)) : (t.net >= 0 ? "+" : "−") + coins(Math.abs(t.net), ch.key)))))
       : h("div", { class: "x-empty" }, v.history ? "No activity yet." : "Activity needs the Addresses index for this chain (Chains & Coins)."));
   } else if (W.tab === "tokens") {
+    // Dogecoin: DRC-20 | Dunes (docs/DUNES.md), the choice kept while the app runs.
+    const subs = ch.key === "doge";
+    const subBar = () => h("div", { class: "x-types" }, [["drc20", "DRC-20"], ["dunes", "Dunes"]].map(([k, l]) =>
+      h("button", { type: "button", class: "chip-btn" + ((W.tokSub || "drc20") === k ? " on" : ""), onclick: () => { W.tokSub = k; drawPane(ch); } }, l)));
+    if (subs && W.tokSub === "dunes") {
+      const rows = (v.dunes || []).filter((d) => d.amount !== "0").map((d) => h("div", { class: "wl-row click", onclick: () => openExplorer("dune", d.id) },
+        h("span", { class: "ic" }, d.symbol || (d.spaced_name || "?")[0]),
+        h("div", { class: "mid" }, h("div", {}, d.spaced_name || d.id), h("div", { class: "s" }, `${d.id} · on ${d.coins} coin${d.coins === 1 ? "" : "s"}`)),
+        h("span", { class: "amt" }, `${units(d.amount, d.divisibility)} ${d.symbol || ""}`.trim()),
+        w && w.own && w.index === 0 ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickDune(d); } }, "Send") : ""));
+      const lagging = v.dunes && v.dunes_tip != null && (v.dunes_indexed_to == null || v.dunes_tip - v.dunes_indexed_to > 6);
+      // From the mesh (docs/DUNES.md): no Dunes index here, or this arcade's still catching up.
+      const dm = v.mesh_parts && v.mesh_parts.dunes;
+      const note = !v.dunes ? `Dunes aren't shown: no arcade keeping the Dunes index answered (add the Dunes index for ${ch.name} in Chains & Coins to keep it here).`
+        : dm && v.dunes_mesh ? `${ch.name}'s Dunes index here is still catching up (block ${num(v.dunes_indexed_to || v.dunes_start || 0)} of ${num(v.dunes_tip)}), so your dunes are shown via the mesh (indexed to block ${num(v.dunes_mesh.indexed_to)}).`
+        : dm ? `Your dunes are shown via the mesh: this arcade doesn't keep the Dunes index for ${ch.name}.`
+        : lagging && v.dunes_mesh_pending ? `${ch.name}'s Dunes index is still catching up (block ${num(v.dunes_indexed_to || v.dunes_start || 0)} of ${num(v.dunes_tip)}): asking the mesh for your dune balances…`
+        : lagging ? `${ch.name}'s Dunes index is still catching up (block ${num(v.dunes_indexed_to || v.dunes_start || 0)} of ${num(v.dunes_tip)}), so dunes you hold may not show yet.` : "";
+      const sendBox = h("div", { class: "wl-rows" });
+      pane.replaceChildren(subBar(), note && v.dunes ? h("p", { class: "note" }, note) : "",
+        rows.length ? h("div", { class: "wl-rows" }, rows) : h("div", { class: "x-empty" }, !v.dunes ? note : "No dunes in this wallet."), sendBox);
+      // This wallet's dune sends: pending, then confirmed (dunes.sends).
+      api("dunes.sends", { chain: ch.key }).then((list) => {
+        const recent = (list || []).filter((s) => s.state !== "confirmed" || Date.now() / 1000 - s.at < 7 * 86400).slice(0, 10);
+        if (!recent.length) return;
+        sendBox.replaceChildren(h("h3", {}, "Your dune sends"), ...recent.map((s) => h("div", { class: "wl-row click", onclick: () => openExplorer("tx", s.txid) },
+          h("span", { class: "ic" }, s.symbol || (s.spaced_name || "?")[0]),
+          h("div", { class: "mid" }, h("div", {}, `${s.total} ${s.spaced_name || s.dune} to ${(s.recipients || []).map((r) => shortAddr(r.to)).join(", ")}`),
+            h("div", { class: "s" }, s.state === "confirmed" ? `confirmed in block ${num(s.height)} · ${num(s.confirmations || 1)} confirmation${s.confirmations === 1 ? "" : "s"}` : s.state === "pending" ? "pending: waiting for a block" : "not seen in the pool or a block (dropped or replaced?)")),
+          h("span", { class: "amt" }, s.state === "confirmed" ? "✓" : "…"))));
+      }).catch(() => {});
+      return;
+    }
     const list = [];
     if (w && w.own && w.index === 0 && isDD(ch.key) && W.dd && !W.dd.error && !W.dd.note)
       list.push(h("div", { class: "wl-row" }, h("span", { class: "ic in" }, "$"), h("div", { class: "mid" }, h("div", {}, "DigiDollar"), h("div", { class: "s" }, `${W.dd.coins.length} coin${W.dd.coins.length === 1 ? "" : "s"} · ${W.dd.address}`)), h("span", { class: "amt" }, usd(W.dd.cents))));
@@ -833,8 +910,9 @@ function drawPane(ch) {
     const lag = ordLag(v);
     const note = !v.tokens ? `${ch.name}'s chain tokens aren't shown: no arcade keeping its tokens index answered (add the index in Chains & Coins to keep it here).`
       : lag ? `${ch.name}'s token index is still catching up (block ${num(lag.to)} of ${num(lag.tip)}), so tokens you hold may not show yet.` : "";
-    pane.replaceChildren(list.length ? h("div", { class: "wl-rows" }, list) : h("div", { class: "x-empty" }, none || lag ? note : "No tokens in this wallet."),
-      note && !none ? h("p", { class: "note" }, note) : "");
+    // The notice once, above the list (or above "No tokens").
+    pane.replaceChildren(subs ? subBar() : "", note && !none ? h("p", { class: "note" }, note) : "",
+      list.length ? h("div", { class: "wl-rows" }, list) : h("div", { class: "x-empty" }, none || lag ? note : "No tokens in this wallet."));
   } else {
     const ins = v.inscriptions, lins = v.ledger_inscriptions || [];
     if (!ins && !lins.length) { pane.replaceChildren(h("div", { class: "x-empty" }, `No NFTs shown: ${ch.name} needs its ord index here (Chains & Coins).`)); return; }
@@ -1400,6 +1478,7 @@ const toSats = (t) => {
 };
 $("w-review").addEventListener("click", async () => {
   const ch = picked(), w = cur(), sm = $("w-send-msg");
+  if ($("w-asset").value.startsWith("dune:")) { await reviewDune(ch, sm); return; }
   // A plain @name held by different people on several chains: which one (tags per chain).
   const to = await pickTag($("w-to").value.trim());
   if (to === null) return;

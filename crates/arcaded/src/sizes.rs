@@ -26,6 +26,7 @@ pub fn group_of(table: &str) -> Option<&'static str> {
         t if t.starts_with("names.") => "names",
         t if t.starts_with("maps.") => "maps",
         t if t.starts_with("tok.") => "tokens",
+        t if t.starts_with("dune.") => "dunes",
         _ => return None,
     })
 }
@@ -253,7 +254,7 @@ pub fn for_chain(node: &Node, key: &str) -> Value {
     let frac = (crate::shares::copies() as f64 / sharing as f64).min(1.0);
     let part = |b: u64, f: f64| (b as f64 * f) as u64;
     let mut ix = Map::new();
-    for name in ["addresses", "ledger", "profiles", "ord", "names", "maps", "tokens"] {
+    for name in ["addresses", "ledger", "profiles", "ord", "names", "maps", "tokens", "dunes"] {
         if let Some(b) = g(name) {
             // Ord keeps its whole location map (about 40% of it); token ticks split fully.
             let shared = match name {

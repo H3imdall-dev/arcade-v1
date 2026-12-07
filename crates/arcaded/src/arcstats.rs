@@ -42,6 +42,8 @@ pub fn family_name(f: u8) -> &'static str {
         arcade_arc::segment::FAMILY_BLOBS => "blobs",
         arcade_arc::segment::FAMILY_COLLECTIONS => "collections",
         arcade_arc::segment::FAMILY_DOGEFEED => "dogefeed",
+        arcade_arc::segment::FAMILY_BLOBS_TEMP => "temporary blobs",
+        arcade_arc::segment::FAMILY_DUNES => "dunes",
         _ => "other",
     }
 }

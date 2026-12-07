@@ -259,6 +259,8 @@ cmds! {
     "token.send" Local "propertyid, units, to, chain?, send?, client_ref?" "Send arcade tokens (base units) from this wallet in one transaction, on Pepecoin testnet's ledger or the ARCADE chain's (chain: arc / arctest), installed or borrowed; without send: true, only what it would do.";
     "linsc.send" Local "inscription, to, chain?, send?" "Send one arcade inscription (a game item: an INSC inscription on the arcade ledger, by its txid or number) from this wallet to an address, on the home chain's ledger or the ARCADE chain's (chain: arc / arctest), installed or borrowed; without send: only built and shown with its fee.";
     "token20.send" Local "chain, tick, amount, to, from?, send?" "Send PRC-20 / DRC-20 tokens from this wallet (a job: inscribe the transfer, then send it), on a chain installed or borrowed here. from: the wallet's address holding them (any of its addresses and kinds; default key 0's Legacy one): the note is inscribed to it, paid from key 0's Legacy coins.";
+    "dunes.send" Local "dune, to, amount, recipients?, all?, chain?, send?" "Send dunes (Dogecoin; docs/DUNES.md) from this wallet's address: dune is its id (BLOCK:TX) or name; to and amount (decimal, in the dune's divisibility), or recipients: [{to, amount}] (up to 20); all: true sends every unit of it to one address. Output 0 the dunestone, output 1 back to this wallet (the pointer: the rest, and any other dune on the coins), one output of 0.001 DOGE per recipient, DOGE change last; checked by the index's own rules before signing (no cenotaph, nothing burned, each recipient exactly its amount). Needs the Dunes index here. send: true broadcasts, otherwise it is built and shown with its fee.";
+    "dunes.sends" Read "chain?, dune?" "This wallet's dune sends (Dogecoin; docs/DUNES.md), newest first, each pending (in the pool), confirmed (with its height) or not seen (dropped or replaced); dune: only that dune's.";
     "token20.sends" Read "" "This wallet's PRC-20 / DRC-20 send jobs and where each stands.";
     "arc.cache" Admin "mb?, clear?" "The viewer cache of ARCADE blobs: its size limit (MB), what it holds, or clear it.";
     "ledger.announce" Wallet "client_ref?" "Publish this wallet's profile (messaging key under its @tag) on the ARCADE chain.";
@@ -331,6 +333,10 @@ cmds! {
     "explorer.inscription" Public "chain?, id" "One inscription.";
     "explorer.tokens" Public "chain?, q?, open?, offset?, limit?" "Tokens, in tick order: q, those starting with it; open: true, only those still being minted (minted under supply).";
     "explorer.token" Public "chain?, tick, offset?, n?" "One token and a page of its holders, biggest first (n: 25, at most 100; total: how many hold it).";
+    "explorer.dunes" Public "chain?, q?, offset?, n?" "Dunes (Dogecoin), newest first, a page at a time (n: 25, at most 100): id, spaced name, symbol, divisibility, premine, minted, burned, supply, mints, mint terms and whether the mint is open, holders. q: one dune by id (BLOCK:TX) or name.";
+    "explorer.dune" Public "chain?, id | name" "One dune: its entry, mint terms (open or closed and why), holders count, and the inscription that etched it when the ord index is kept.";
+    "explorer.dune_holders" Public "chain?, id, offset?, n?" "The coins holding a dune, with their owners and amounts (n: 25, at most 500).";
+    "explorer.dune_events" Public "chain?, id, offset?, n?" "A dune's activity, newest first: etch, mint, transfer and burn, with amounts, heights and txids.";
     "explorer.collections" Public "chain?, q?, sort?, status?, source?, offset?, n?" "A page of a chain's collections, on-chain (kind registry) and Nintondo's known ones (kind known; id = slug): sort newest, oldest, name, size or holders; status active or all; source all, registry or known; n at most 60. Sub 1K first.";
     "explorer.collection" Public "chain?, id | slug, offset?, n?" "One collection (a root inscription id, sub1k, or a known collection's slug) and a page of its items by number (n: 48, at most 96). A known one not held yet is asked for and answers loading {state, have, of}.";
     "explorer.collection_of" Public "chain?, id | ids" "The collections an inscription is in (ids: up to 500 at once, answered as items in order).";
@@ -481,6 +487,7 @@ cmds! {
     "explorer.page" Public "chain?, path, query?" "A public page read (GET /r/...) answered on this chain, for an app opened at an arcade that does not keep its ledger.";
     "explorer.app_cards" Public "chain?" "The rows of a chain that may be app cards, for an arcade's App Store that borrows it: {rows}.";
     "explorer.ord_outpoints" Public "chain?, outpoints" "Which of these outpoints carry ord inscriptions (outpoints: [\"txid:vout\", ...]).";
+    "explorer.dune_outpoints" Public "chain?, outpoints" "Which of these outpoints hold dunes (Dogecoin; outpoints: [\"txid:vout\", ...]): {held, free}, as this arcade's dunes index and pool know.";
     "explorer.token_note" Public "chain?, id" "The token note an inscription carries (PRC-20 / DRC-20): {id, note}.";
     "explorer.prize_rows" Public "chain?" "The prize pool rows of a chain's ledger: {rows}.";
     "explorer.activity" Public "chain?, addresses, since?" "tx.activity read from this arcade's own copy (never borrowed): history rows and waiting transactions of up to 500 addresses.";
@@ -612,6 +619,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("chains_only", "boolean", "Only the chains a name can be looked up on (the Browser's drop-down), without the directory."),
     ("content_type", "string", "A MIME type, as an inscription carries it (application/json, text/plain, image/webp)."),
     ("data_hex", "string", "Bytes as hex."),
+    ("dune", "string", "A dune (Dogecoin): its id BLOCK:TX or its name (spacers and dots ignored)."),
     ("next", "string", "The next from the page before (absent: the first page)."),
     ("after", "integer|string", "Start after this key or position (exclusive)."),
     ("all", "boolean", "All of them, not only the newest or own."),
@@ -772,6 +780,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("open", "boolean", "Only open ones."),
     ("order", "string", "An order: a sort order (asc, desc, popular, new, ...) or an order id, as the command says."),
     ("outpoints", "array", "Outpoints \"txid:vout\"."),
+    ("recipients", "array", "Recipients [{to, amount}]: an address and a decimal amount each."),
     ("owner", "string", "An owner: @tag, address or node id."),
     ("page", "string", "An app page (chain:txid)."),
     ("password", "string", "The account's password."),

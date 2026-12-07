@@ -207,6 +207,16 @@ pub fn rules_v9(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= 9
 }
 
+/// The rules version from which the catalog takes the dunes index's journals (docs/DUNES.md, dunes:
+/// segment::FAMILY_DUNES). Above every version a release knows (9 is ord packs), and scheduled on no network: until a
+/// release names its version and height, an arcade seals its dunes journals and keeps them, unlisted.
+pub const RULES_DUNES: u32 = 10;
+
+/// Whether the catalog takes dunes segments at `height` ([`RULES_DUNES`]): on no network yet.
+pub fn dunes_listed(net: &Net, height: u64) -> bool {
+    net.rules_at(height) >= RULES_DUNES
+}
+
 /// The mainnet height rules version 8 starts at (CONSENSUS): ten years of 150-second blocks after genesis (10 ×
 /// 210,384, rounded down to an epoch's start), so about 2037-01-01. Mining and its 5 ARCADE a block switch on there for
 /// everyone at once; it is told to the mesh with the rest of the schedule, so every arcade knows it from the start.

@@ -3696,7 +3696,7 @@ fn earn_view(node: &Node, p: &'static ChainParams) -> Result<Value, String> {
         .filter_map(|ix| match crate::arcseg::index_family(&ix) {
             None => Some(json!({"index": ix, "why": "not paid on this network: it has no journal family to seal"})),
             Some(f) if listing.is_some_and(|(net, at)| !arcade_arc::segment::family_at(&net, f, at)) => {
-                Some(json!({"index": ix, "why": "not paid on this network yet: its journal family is listed from rules version 4"}))
+                Some(json!({"index": ix, "why": if f == arcade_chaindb::journal::DUNES { "sealed and kept here, not paid on this network yet: the catalog takes the dunes family from rules version 10" } else { "not paid on this network yet: its journal family is listed from rules version 4" }}))
             }
             Some(f) if paid && !fams.contains(&f) => Some(json!({"index": ix, "why": "not sealed: its journals don't run here from the index's start (an index taken in as a copy)"})),
             _ => None,

@@ -27,8 +27,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The index built in bulk (its riders are part of it).
+/// The ord index, built in bulk (its riders are part of it).
 pub const NAME: &str = "ord.v1";
+/// The indexes built in bulk, in turn (docs/DUNES.md: dunes after ord).
+pub const BULK: &[&str] = &[NAME, arcade_ledger::dunes::INDEX];
+
+/// An index built in bulk as the status rows and events name it.
+fn label(name: &str) -> &'static str {
+    if name == arcade_ledger::dunes::INDEX { "dunes" } else { "ord" }
+}
 /// How long the ord build waits for the address build to start its read before reading alone.
 const TAP_GRACE: Duration = Duration::from_secs(180);
 
@@ -122,18 +129,18 @@ fn mode_of(node: &Node, p: &ChainParams) -> Option<String> {
 
 /// Whether bulk builds apply to this chain here at all: on, the chain runs with full blocks
 /// (Shared storage keeps some blocks elsewhere: walked), its build has not failed.
-fn applies(node: &Node, p: &ChainParams) -> bool {
+fn applies(node: &Node, p: &ChainParams, name: &str) -> bool {
     on()
         && !arcade_chaindb::db::STOPPING.load(Ordering::Relaxed)
         && mode_of(node, p).is_some_and(|m| m != "shared" && m != "light")
-        && node.chain.indexers_for(p.chain_no).contains(&NAME)
+        && node.chain.indexers_for(p.chain_no).contains(&name)
         && !crate::chaindrive::moving(p.key)
         && !svc().failed.contains_key(&p.chain_no)
 }
 
-fn plan(node: &Node, p: &ChainParams) -> Option<Plan> {
+fn plan(node: &Node, p: &ChainParams, name: &str) -> Option<Plan> {
     let c = p.chain_no;
-    if !applies(node, p) {
+    if !applies(node, p, name) {
         return None;
     }
     node.chain.set_index_init_dir(c, Some(scratch(node, c)));
@@ -141,19 +148,19 @@ fn plan(node: &Node, p: &ChainParams) -> Option<Plan> {
         let s = svc();
         (s.forced.contains(&c), s.alone.contains(&c))
     };
-    node.chain.index_init_plan(p, NAME, force, alone).ok()
+    node.chain.index_init_plan(p, name, force, alone).ok()
 }
 
 /// Whether the walk of index `name` on this chain stands back: a bulk build of it runs, or
 /// will (the chain thread asks before each walk).
 pub fn holds(node: &Node, p: &ChainParams, name: &str) -> bool {
-    if name != NAME {
+    if !BULK.contains(&name) {
         return false;
     }
     if node.chain.index_init_active(p.chain_no, name) {
         return true;
     }
-    matches!(plan(node, p), Some(Plan::Wait { .. } | Plan::Extract { .. } | Plan::Pass { .. }))
+    matches!(plan(node, p, name), Some(Plan::Wait { .. } | Plan::Extract { .. } | Plan::Pass { .. }))
 }
 
 /// Whether the address build of this chain matches inputs to coins by the sorted join (see the
@@ -164,7 +171,7 @@ pub fn pick_join(node: &Node, p: &ChainParams) -> (bool, &'static str) {
     }
     let c = p.chain_no;
     // The ord build shares the join's read: one read of the stored blocks for both.
-    if applies(node, p) {
+    if applies(node, p, NAME) {
         node.chain.set_index_init_dir(c, Some(scratch(node, c)));
         let force = svc().forced.contains(&c);
         if matches!(node.chain.index_init_plan(p, NAME, force, true), Ok(Plan::Extract { .. })) {
@@ -190,7 +197,7 @@ pub fn prepare_one_pass(node: &Node, p: &ChainParams) {
     let c = p.chain_no;
     let join = match std::env::var("ARCADE_ADDR_JOIN") {
         Ok(v) => v != "0",
-        Err(_) if applies(node, p) => {
+        Err(_) if applies(node, p, NAME) => {
             node.chain.set_index_init_dir(c, Some(scratch(node, c)));
             true
         }
@@ -203,12 +210,13 @@ pub fn prepare_one_pass(node: &Node, p: &ChainParams) {
 pub fn by_hand(node: &Node, p: &'static ChainParams, index: &str) -> Result<Value, String> {
     let c = p.chain_no;
     match index {
-        "ord" | "names" | "maps" | "tokens" => {
+        "ord" | "names" | "maps" | "tokens" | "dunes" => {
+            let (name, what_ix) = if index == "dunes" { (arcade_ledger::dunes::INDEX, "dunes") } else { (NAME, "ord") };
             if !on() {
                 return Err("bulk index builds are off (ARCADE_INDEX_INIT=0)".into());
             }
-            if !node.chain.indexers_for(c).contains(&NAME) {
-                return Err(format!("the ord index is not on {} (chain index add {} ord)", p.name, p.key));
+            if !node.chain.indexers_for(c).contains(&name) {
+                return Err(format!("the {what_ix} index is not on {} (chain index add {} {what_ix})", p.name, p.key));
             }
             if mode_of(node, p).is_none_or(|m| m == "shared" || m == "light") {
                 return Err(format!("{} does not keep every block here (or is paused): its indexes are walked", p.name));
@@ -219,19 +227,19 @@ pub fn by_hand(node: &Node, p: &'static ChainParams, index: &str) -> Result<Valu
                 s.forced.insert(c);
             }
             node.chain.set_index_init_dir(c, Some(scratch(node, c)));
-            let plan = node.chain.index_init_plan(p, NAME, true, false).map_err(|e| e.to_string())?;
+            let plan = node.chain.index_init_plan(p, name, true, false).map_err(|e| e.to_string())?;
             let what = match &plan {
                 Plan::Walk(why) => format!("nothing to build in bulk: {why}"),
                 Plan::Wait { why, .. } => format!("waiting: {why}"),
-                Plan::Extract { from, to } => format!("reading stored blocks {from}..={to}, then the ord pass"),
-                Plan::Pass { from, to } if from > to => "writing the index files of the ord build".to_string(),
-                Plan::Pass { from, to } => format!("the ord pass over blocks {from}..={to}"),
+                Plan::Extract { from, to } => format!("reading stored blocks {from}..={to}, then the {what_ix} pass"),
+                Plan::Pass { from, to } if from > to => format!("writing the index files of the {what_ix} build"),
+                Plan::Pass { from, to } => format!("the {what_ix} pass over blocks {from}..={to}"),
             };
-            Ok(json!({"chain": p.key, "index": "ord", "plan": what, "note": "chains.status shows the Index init rows"}))
+            Ok(json!({"chain": p.key, "index": what_ix, "plan": what, "note": "chains.status shows the Index init rows"}))
         }
         "addresses" => Err("the Addresses index is already built in bulk from the stored blocks when it is added (chain index add <key> addresses); its rows show as Addresses · 1-6".into()),
         "txs" => Err("the transaction index is written by the init build (and by every block as it is stored); there is nothing to build apart".into()),
-        _ => Err(format!("{index} is walked, not built in bulk (ord, with names, maps and tokens, is)")),
+        _ => Err(format!("{index} is walked, not built in bulk (ord, with names, maps and tokens, and dunes are)")),
     }
 }
 
@@ -289,30 +297,37 @@ pub fn stages(node: &Node, p: &ChainParams) -> Vec<Value> {
     let note = svc().notes.get(&c).cloned().unwrap_or_default();
     if let Some(pr) = node.chain.index_init_progress(c) {
         let x = if pr.extract.note.is_empty() { "the stored blocks read once, by several threads".to_string() } else { pr.extract.note.clone() };
-        let o = if note.is_empty() { format!("the ord index's own code over only the transactions that matter · {}", pr.pass.note) } else { note.clone() };
+        let l = label(&pr.index);
+        let o = if note.is_empty() { format!("the {l} index's own code over only the transactions that matter · {}", pr.pass.note) } else { note.clone() };
         return vec![
             row("Index init · extract", pr.extract.state, pr.extract.at, pr.extract.of, &x, "waiting"),
-            row("Index init · ord", pr.pass.state, pr.pass.at, pr.pass.of, &o, "waiting for the extract"),
+            row(&format!("Index init · {l}"), pr.pass.state, pr.pass.at, pr.pass.of, &o, "waiting for the extract"),
         ];
     }
-    // Planned, not started yet (the service looks every few seconds, or waits for the address build).
-    match plan(node, p) {
-        Some(Plan::Wait { why, from, to, .. }) => {
-            let of = (to - from + 1) as u64;
-            vec![row("Index init · extract", 0, 0, of, "", &format!("waiting: {why}")), row("Index init · ord", 0, 0, of, "", "waiting for the extract")]
-        }
-        Some(Plan::Extract { from, to }) => {
-            let of = (to - from + 1) as u64;
-            vec![row("Index init · extract", 0, 0, of, "", "about to start"), row("Index init · ord", 0, 0, of, "", "waiting for the extract")]
-        }
-        // Only the index files of a direct build are left to write (their own row says so).
-        Some(Plan::Pass { from, to }) if from > to => Vec::new(),
-        Some(Plan::Pass { from, to }) => {
-            let of = (to - from + 1) as u64;
-            vec![row("Index init · extract", 2, of, of, "", ""), row("Index init · ord", 0, 0, of, "", "about to go on")]
-        }
-        _ => Vec::new(),
+    // Planned, not started yet (the service looks every few seconds, or waits for the address build): the first
+    // index with a build to come.
+    for name in BULK {
+        let pass = format!("Index init · {}", label(name));
+        let rows = match plan(node, p, name) {
+            Some(Plan::Wait { why, from, to, .. }) => {
+                let of = (to - from + 1) as u64;
+                vec![row("Index init · extract", 0, 0, of, "", &format!("waiting: {why}")), row(&pass, 0, 0, of, "", "waiting for the extract")]
+            }
+            Some(Plan::Extract { from, to }) => {
+                let of = (to - from + 1) as u64;
+                vec![row("Index init · extract", 0, 0, of, "", "about to start"), row(&pass, 0, 0, of, "", "waiting for the extract")]
+            }
+            // Only the index files of a direct build are left to write (their own row says so).
+            Some(Plan::Pass { from, to }) if from > to => return Vec::new(),
+            Some(Plan::Pass { from, to }) => {
+                let of = (to - from + 1) as u64;
+                vec![row("Index init · extract", 2, of, of, "", ""), row(&pass, 0, 0, of, "", "about to go on")]
+            }
+            _ => continue,
+        };
+        return rows;
     }
+    Vec::new()
 }
 
 /// Background: build the ord index of chains far behind their stored blocks.
@@ -344,14 +359,19 @@ fn one(node: &Arc<Node>, p: &'static ChainParams) {
     if std::env::var("ARCADE_ADDR_JOIN").is_err() && pick_join(node, p).0 {
         node.chain.set_addr_join(true);
     }
-    match plan(node, p) {
-        None | Some(Plan::Walk(_)) => {
+    // Each index built in bulk in turn (ord first): the first with something to do now, or to wait for.
+    let next = BULK.iter().find_map(|name| match plan(node, p, name) {
+        None | Some(Plan::Walk(_)) => None,
+        Some(pl) => Some((*name, pl)),
+    });
+    match next {
+        None | Some((_, Plan::Walk(_))) => {
             let mut s = svc();
             s.notes.remove(&c);
             s.tap_wait.remove(&c);
             s.forced.remove(&c);
         }
-        Some(Plan::Wait { why, tap, .. }) => {
+        Some((_, Plan::Wait { why, tap, .. })) => {
             let mut s = svc();
             s.notes.insert(c, format!("waiting: {why}"));
             if tap && !crate::addrsvc::building(c) {
@@ -363,11 +383,11 @@ fn one(node: &Arc<Node>, p: &'static ChainParams) {
                 s.tap_wait.remove(&c);
             }
         }
-        Some(Plan::Extract { .. } | Plan::Pass { .. }) => build(node, p),
+        Some((name, Plan::Extract { .. } | Plan::Pass { .. })) => build(node, p, name),
     }
 }
 
-fn build(node: &Arc<Node>, p: &'static ChainParams) {
+fn build(node: &Arc<Node>, p: &'static ChainParams, name: &'static str) {
     let c = p.chain_no;
     let stop = Arc::new(AtomicBool::new(false));
     let (force, alone) = {
@@ -376,11 +396,12 @@ fn build(node: &Arc<Node>, p: &'static ChainParams) {
         s.tap_wait.remove(&c);
         (s.forced.contains(&c), s.alone.contains(&c))
     };
-    let _ = node.app.event("chains", &format!("{}: building the ord index in bulk from the stored blocks", p.name));
+    let l = label(name);
+    let _ = node.app.event("chains", &format!("{}: building the {l} index in bulk from the stored blocks", p.name));
     let started = Instant::now();
-    let r = node.chain.index_init_run(p, NAME, force, alone, crate::watchdog::budget(p.key), &stop, &mut |s| {
+    let r = node.chain.index_init_run(p, name, force, alone, crate::watchdog::budget(p.key), &stop, &mut |s| {
         // The chain was stopped, paused, moved or lost its index meanwhile: end after this write.
-        if !applies(node, p) {
+        if !applies(node, p, name) {
             stop.store(true, Ordering::Relaxed);
         }
         svc().notes.insert(c, s);
@@ -396,15 +417,15 @@ fn build(node: &Arc<Node>, p: &'static ChainParams) {
     }
     match r {
         Ok(Ran::Done { blocks }) => {
-            let _ = node.app.event("chains", &format!("{}: ord index built in bulk: {blocks} blocks in {} min; the last blocks are walked", p.name, started.elapsed().as_secs() / 60));
+            let _ = node.app.event("chains", &format!("{}: {l} index built in bulk: {blocks} blocks in {} min; the last blocks are walked", p.name, started.elapsed().as_secs() / 60));
         }
         Ok(_) => {}
         Err(e) => {
             svc().failed.insert(c, e.to_string());
             // In the service log too: an app event alone is easy to miss (a 1.32 GB journal record stopped a
             // Dogecoin build twice and showed nowhere else).
-            eprintln!("index init: {}: the bulk build of the ord index stopped: {e}", p.name);
-            let _ = node.app.event("chains", &format!("{}: the bulk build of the ord index stopped: {e}; the index is walked from where it got to", p.name));
+            eprintln!("index init: {}: the bulk build of the {l} index stopped: {e}", p.name);
+            let _ = node.app.event("chains", &format!("{}: the bulk build of the {l} index stopped: {e}; the index is walked from where it got to", p.name));
         }
     }
 }

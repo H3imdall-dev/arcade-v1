@@ -1,0 +1,1480 @@
+//! Dunes, Dogecoin's runes-style fungible tokens (docs/DUNES.md).
+//!
+//! A transaction carries at most one dunestone: the first output whose script is `OP_RETURN`,
+//! then the push `"D"`, then data pushes, concatenated and read as 128-bit varints. Balances live
+//! on coins. The rules are those of the reference indexer (ord-with-dunes: `src/dunes/*`,
+//! `src/index/updater/dune_updater.rs`), quirks included (docs/DUNES.md, Rules), so balances agree with every
+//! other dunes indexer:
+//!
+//! * R1: an edict naming output == the number of outputs ("split") is skipped;
+//! * R2: varints saturate and never fail; a truncated last integer counts as read;
+//! * R3: an `OP_RETURN` whose next element isn't the push `"D"` is skipped for the next output;
+//! * R4: a script that can't be parsed while looking (a push running off its end) means no
+//!   dunestone at all;
+//! * R5: an edict id delta overflow saturates, and the edict is then checked as any other.
+//!
+//! Tables (add-on, undo-logged with each block; journaled as family DUNES; C = chain number):
+//!   dune.v1.meta     C|id u128            -> entry (binary v1)
+//!   dune.v1.name     C|dune u128          -> id u128
+//!   dune.v1.num      C|number u64         -> id u128
+//!   dune.v1.out      C|txid|vout u32      -> varint pairs (id, amount), by id
+//!   dune.v1.hold     C|id u128|txid|vout  -> amount varint
+//!   dune.v1.etch_tx  C|txid               -> id u128
+//!   dune.v1.ev       C|height|tx|n        -> kind u8|id u128|txid 32|amount varint
+//!   dune.v1.by_dune  C|id u128|height|tx|n -> ()
+//!   dune.v1.state    C|"count" / "reserved" -> u64
+//! An id is `height << 16 | tx index` (text `BLOCK:TX`); txids are in internal byte order.
+
+use crate::address::address_of;
+use arcade_chain::params::ChainParams;
+use arcade_chain::{Hash256, OutPoint, Tx};
+use arcade_chaindb::undo::Logged;
+use arcade_chaindb::{BlockCtx, Bulk, ChainDb, Indexer, SparseCtx};
+use arcade_store::key::be_u32;
+use arcade_store::{KeyBuf, Result, TableDef};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+/// Dogecoin mainnet's first dunes height (ord-with-dunes `Chain::first_dune_height`).
+pub const START_DOGE: u32 = 5_084_000;
+pub const INDEX: &str = "dune.v1";
+pub const META: &str = "dune.v1.meta";
+pub const NAME: &str = "dune.v1.name";
+pub const NUM: &str = "dune.v1.num";
+pub const OUT: &str = "dune.v1.out";
+pub const HOLD: &str = "dune.v1.hold";
+pub const ETCH_TX: &str = "dune.v1.etch_tx";
+pub const EV: &str = "dune.v1.ev";
+pub const BY_DUNE: &str = "dune.v1.by_dune";
+pub const STATE: &str = "dune.v1.state";
+pub const TABLES: &[&str] = &[META, NAME, NUM, OUT, HOLD, ETCH_TX, EV, BY_DUNE, STATE];
+
+pub const CLAIM_BIT: u128 = 1 << 48;
+pub const MAX_DIVISIBILITY: u8 = 38;
+pub const MAX_LIMIT: u128 = u64::MAX as u128;
+pub const MAX_SPACERS: u32 = 0x07ff_ffff;
+pub const RESERVED: u128 = 6_402_364_363_415_443_603_228_541_259_936_211_926;
+/// The reference uses the bitcoin crate's SUBSIDY_HALVING_INTERVAL (210,000) times ten.
+const HALVING_10X: u32 = 2_100_000;
+/// The largest push a script element may hold (the payload is pushed in pieces of this size).
+const MAX_PUSH: usize = 520;
+const STEPS: [u128; 28] = [
+    0,
+    26,
+    702,
+    18278,
+    475254,
+    12356630,
+    321272406,
+    8353082582,
+    217180147158,
+    5646683826134,
+    146813779479510,
+    3817158266467286,
+    99246114928149462,
+    2580398988131886038,
+    67090373691429037014,
+    1744349715977154962390,
+    45353092615406029022166,
+    1179180408000556754576342,
+    30658690608014475618984918,
+    797125955808376366093607894,
+    20725274851017785518433805270,
+    538857146126462423479278937046,
+    14010285799288023010461252363222,
+    364267430781488598271992561443798,
+    9470953200318703555071806597538774,
+    246244783208286292431866971536008150,
+    6402364363415443603228541259936211926,
+    166461473448801533683942072758341510102,
+];
+
+// Tags (reference `tag.rs`).
+const BODY: u128 = 0;
+const FLAGS: u128 = 2;
+const DUNE: u128 = 4;
+const LIMIT: u128 = 6;
+const OFFSET_END: u128 = 8;
+const POINTER: u128 = 12;
+const HEIGHT_START: u128 = 14;
+const OFFSET_START: u128 = 16;
+const HEIGHT_END: u128 = 18;
+const CAP: u128 = 20;
+const PREMINE: u128 = 22;
+const DIVISIBILITY: u128 = 1;
+const SPACERS: u128 = 3;
+const SYMBOL: u128 = 5;
+// Flags (reference `flag.rs`).
+const FLAG_ETCHING: u128 = 1 << 0;
+const FLAG_TERMS: u128 = 1 << 1;
+const FLAG_TURBO: u128 = 1 << 2;
+
+// ---------------- the protocol ----------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Terms {
+    pub cap: Option<u128>,
+    pub limit: Option<u128>,
+    pub height: (Option<u64>, Option<u64>),
+    pub offset: (Option<u64>, Option<u64>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Etching {
+    pub divisibility: Option<u8>,
+    pub dune: Option<u128>,
+    pub spacers: Option<u32>,
+    pub symbol: Option<char>,
+    pub terms: Option<Terms>,
+    pub premine: Option<u128>,
+    pub turbo: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Edict {
+    pub id: u128,
+    pub amount: u128,
+    pub output: u128,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Dunestone {
+    pub edicts: Vec<Edict>,
+    pub etching: Option<Etching>,
+    pub pointer: Option<u32>,
+    pub cenotaph: bool,
+}
+
+/// The reference's varint: order-preserving, saturating, never fails. (value, bytes read).
+pub fn varint_decode(b: &[u8]) -> (u128, usize) {
+    let mut n = 0u128;
+    let mut i = 0;
+    loop {
+        let Some(&x) = b.get(i) else { return (n, i) };
+        let x = x as u128;
+        n = n.saturating_mul(128);
+        if x < 128 {
+            return (n.saturating_add(x), i + 1);
+        }
+        n = n.saturating_add(x - 127);
+        i += 1;
+    }
+}
+
+pub fn varint_put(mut n: u128, o: &mut Vec<u8>) {
+    let mut b = [0u8; 19];
+    let mut i = 18;
+    loop {
+        let mut x = (n & 127) as u8;
+        if i < 18 {
+            x |= 128;
+        }
+        b[i] = x;
+        if n < 128 {
+            break;
+        }
+        n = n / 128 - 1;
+        i -= 1;
+    }
+    o.extend_from_slice(&b[i..]);
+}
+
+/// One script element as rust-bitcoin's `instructions()` reads it: a push (its bytes), another
+/// opcode, or an error (a push running off the script's end).
+enum Ins<'a> {
+    Push(&'a [u8]),
+    Op(u8),
+}
+
+fn next_ins<'a>(s: &'a [u8], p: &mut usize) -> Option<std::result::Result<Ins<'a>, ()>> {
+    let op = *s.get(*p)?;
+    *p += 1;
+    let n = match op {
+        0..=75 => op as usize,
+        76 => match s.get(*p) {
+            Some(&n) => {
+                *p += 1;
+                n as usize
+            }
+            None => return Some(Err(())),
+        },
+        77 => match s.get(*p..*p + 2) {
+            Some(x) => {
+                *p += 2;
+                u16::from_le_bytes([x[0], x[1]]) as usize
+            }
+            None => return Some(Err(())),
+        },
+        78 => match s.get(*p..*p + 4) {
+            Some(x) => {
+                *p += 4;
+                u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize
+            }
+            None => return Some(Err(())),
+        },
+        _ => return Some(Ok(Ins::Op(op))),
+    };
+    match p.checked_add(n).and_then(|end| s.get(*p..end).map(|d| (end, d))) {
+        Some((end, d)) => {
+            *p = end;
+            Some(Ok(Ins::Push(d)))
+        }
+        None => Some(Err(())),
+    }
+}
+
+pub fn is_op_return(script: &[u8]) -> bool {
+    script.first() == Some(&0x6a)
+}
+
+/// The payload of the first dunestone output (reference `Dunestone::payload`): Err when a script
+/// can't be read while looking (R4), Ok(None) when there is none.
+fn payload(tx: &Tx) -> std::result::Result<Option<Vec<u8>>, ()> {
+    for o in &tx.outputs {
+        let s = &o.script_pubkey;
+        let mut p = 0;
+        match next_ins(s, &mut p).transpose()? {
+            Some(Ins::Op(0x6a)) => {}
+            _ => continue,
+        }
+        match next_ins(s, &mut p).transpose()? {
+            Some(Ins::Push(b"D")) => {}
+            _ => continue,
+        }
+        let mut out = Vec::new();
+        while let Some(r) = next_ins(s, &mut p) {
+            if let Ins::Push(d) = r? {
+                out.extend_from_slice(d);
+            }
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
+/// Whether a transaction may carry a dunestone by its own bytes (a superset of [`payload`]): an
+/// output that is `OP_RETURN` then a one-byte push of `D` in any push encoding.
+pub fn candidate(tx: &Tx) -> bool {
+    tx.outputs.iter().any(|o| {
+        let s = o.script_pubkey.as_slice();
+        s.first() == Some(&0x6a)
+            && (s.get(1..3) == Some(&[1, b'D'][..])
+                || s.get(1..4) == Some(&[0x4c, 1, b'D'][..])
+                || s.get(1..5) == Some(&[0x4d, 1, 0, b'D'][..])
+                || s.get(1..7) == Some(&[0x4e, 1, 0, 0, 0, b'D'][..]))
+    })
+}
+
+impl Dunestone {
+    /// The reference's `Dunestone::from_transaction`.
+    pub fn from_tx(tx: &Tx) -> Option<Dunestone> {
+        let data = payload(tx).ok()??;
+        let mut ints = Vec::new();
+        let mut i = 0;
+        while i < data.len() {
+            let (n, len) = varint_decode(&data[i..]);
+            ints.push(n);
+            i += len;
+        }
+        // Message::from_integers
+        let mut edicts = Vec::new();
+        let mut fields: BTreeMap<u128, u128> = BTreeMap::new();
+        let mut cenotaph = false;
+        let mut i = 0;
+        while i < ints.len() {
+            let tag = ints[i];
+            if tag == BODY {
+                let mut id = 0u128;
+                for ch in ints[i + 1..].chunks_exact(3) {
+                    id = id.saturating_add(ch[0]);
+                    match edict_of(tx, id, ch[1], ch[2]) {
+                        Some(e) => edicts.push(e),
+                        None => cenotaph = true,
+                    }
+                }
+                break;
+            }
+            let Some(&value) = ints.get(i + 1) else { break };
+            fields.entry(tag).or_insert(value);
+            i += 2;
+        }
+        let mut take = |t: u128| fields.remove(&t);
+        let pointer = take(POINTER).and_then(|x| u32::try_from(x).ok());
+        let divisibility = take(DIVISIBILITY).and_then(|x| u8::try_from(x).ok()).filter(|x| *x <= MAX_DIVISIBILITY);
+        let limit = take(LIMIT).map(|x| x.min(MAX_LIMIT));
+        let dune = take(DUNE);
+        let cap = take(CAP);
+        let premine = take(PREMINE);
+        if premine.unwrap_or(0) > 0 {
+            edicts.push(Edict { id: 0, amount: premine.unwrap_or(0), output: 1 });
+        }
+        let spacers = take(SPACERS).and_then(|x| u32::try_from(x).ok()).filter(|x| *x <= MAX_SPACERS);
+        let symbol = take(SYMBOL).and_then(|x| u32::try_from(x).ok()).and_then(char::from_u32);
+        let height = (take(HEIGHT_START).and_then(|x| u64::try_from(x).ok()), take(HEIGHT_END).and_then(|x| u64::try_from(x).ok()));
+        let offset = (take(OFFSET_START).and_then(|x| u64::try_from(x).ok()), take(OFFSET_END).and_then(|x| u64::try_from(x).ok()));
+        let mut flags = take(FLAGS).unwrap_or(0);
+        let mut flag = |m: u128| {
+            let set = flags & m != 0;
+            flags &= !m;
+            set
+        };
+        let etch = flag(FLAG_ETCHING);
+        let terms = flag(FLAG_TERMS);
+        let turbo = flag(FLAG_TURBO);
+        let overflow = cap.unwrap_or(0).checked_mul(limit.unwrap_or(0)).and_then(|x| premine.unwrap_or(0).checked_add(x)).is_none();
+        let etching = etch.then_some(Etching {
+            divisibility,
+            dune,
+            spacers,
+            symbol,
+            terms: terms.then_some(Terms { cap, limit, height, offset }),
+            premine,
+            turbo,
+        });
+        // The deadline tag (10) is not taken: present, it is an unknown even tag (as the reference).
+        Some(Dunestone { cenotaph: cenotaph || overflow || flags != 0 || fields.keys().any(|t| t % 2 == 0), pointer, edicts, etching })
+    }
+}
+
+/// Reference `Edict::from_integers`.
+fn edict_of(tx: &Tx, id: u128, amount: u128, output: u128) -> Option<Edict> {
+    let height = u64::try_from(id >> 16).ok()?;
+    let index = id & 0xffff;
+    if height == 0 && index > 0 {
+        return None;
+    }
+    if output > tx.outputs.len() as u128 {
+        return None;
+    }
+    Some(Edict { id, amount, output })
+}
+
+pub fn claim(id: u128) -> Option<u128> {
+    (id & CLAIM_BIT != 0).then_some(id ^ CLAIM_BIT)
+}
+
+/// The shortest name an etching may take at `height` (reference `Dune::minimum_at_height`).
+pub fn minimum_at(height: u32) -> u128 {
+    let offset = height.saturating_add(1);
+    let interval = HALVING_10X / 12;
+    let start = START_DOGE;
+    let end = start + HALVING_10X;
+    if offset < start {
+        return STEPS[12];
+    }
+    if offset >= end {
+        return 0;
+    }
+    let progress = offset - start;
+    let length = 12u32.saturating_sub(progress / interval) as usize;
+    let a = STEPS[length];
+    let b = STEPS[length - 1];
+    a - ((a - b) * (progress % interval) as u128 / interval as u128)
+}
+
+pub fn dune_name(n: u128) -> String {
+    if n == u128::MAX {
+        return "BCGDENLQRQWDSLRUGSNLBTMFIJAV".into();
+    }
+    let mut n = n + 1;
+    let mut s = Vec::new();
+    while n > 0 {
+        s.push((b'A' + ((n - 1) % 26) as u8) as char);
+        n = (n - 1) / 26;
+    }
+    s.iter().rev().collect()
+}
+
+pub fn spaced_name(d: u128, spacers: u32) -> String {
+    let s = dune_name(d);
+    let len = s.chars().count();
+    let mut o = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        o.push(ch);
+        if i + 1 < len && i < 32 && spacers & (1 << i) != 0 {
+            o.push('•');
+        }
+    }
+    o
+}
+
+/// A name (spacers, dots and spaces ignored) as its number (reference `Dune::from_str`).
+pub fn name_value(s: &str) -> Option<u128> {
+    let mut x = 0u128;
+    let mut any = false;
+    for (i, c) in s.chars().filter(|c| !matches!(c, '•' | '.' | ' ')).map(|c| c.to_ascii_uppercase()).enumerate() {
+        if i > 0 {
+            x = x.checked_add(1)?;
+        }
+        x = x.checked_mul(26)?;
+        if !c.is_ascii_uppercase() {
+            return None;
+        }
+        x = x.checked_add(c as u128 - 'A' as u128)?;
+        any = true;
+    }
+    any.then_some(x)
+}
+
+pub fn id_text(id: u128) -> String {
+    format!("{}:{}", id >> 16, id & 0xffff)
+}
+
+pub fn parse_id(s: &str) -> Option<u128> {
+    let (a, b) = s.trim().split_once(':')?;
+    Some((a.parse::<u64>().ok()? as u128) << 16 | b.parse::<u16>().ok()? as u128)
+}
+
+/// What a dunestone does to a transaction's balances (the reference's allocation, without the
+/// table writes): shared by the index and by checks of a send before it is signed.
+#[derive(Debug, Default, Clone)]
+pub struct Outcome {
+    /// Per output, the dunes it receives (OP_RETURN outputs' moved to `burned`).
+    pub allocated: Vec<BTreeMap<u128, u128>>,
+    pub burned: BTreeMap<u128, u128>,
+    /// Per dune minted: the amount.
+    pub minted: BTreeMap<u128, u128>,
+    /// The etching's premine (the id-0 edicts' amounts) and what of its u128::MAX was left.
+    pub premine: u128,
+    pub etch_left: u128,
+    pub cenotaph: bool,
+}
+
+/// `unallocated`: the dunes of the coins spent. `mintable`: per dune claimed, its mint amount
+/// (claims of mintable dunes only). `etch`: the new dune's id when the etching is valid.
+pub fn apply(tx: &Tx, stone: Option<&Dunestone>, mut unallocated: BTreeMap<u128, u128>, mut mintable: BTreeMap<u128, u128>, etch: Option<u128>) -> Outcome {
+    let n = tx.outputs.len();
+    let mut allocated: Vec<BTreeMap<u128, u128>> = vec![BTreeMap::new(); n];
+    let cenotaph = stone.is_some_and(|s| s.cenotaph);
+    let pointer = stone.and_then(|s| s.pointer).and_then(|x| usize::try_from(x).ok());
+    let mut etch_left = u128::MAX;
+    let mut premine = 0u128;
+    let limits = mintable.clone();
+    if let Some(st) = stone.filter(|_| !cenotaph) {
+        for e in &st.edicts {
+            let Ok(output) = usize::try_from(e.output) else { continue };
+            // R1: the reference skips output == n too, so its split branch never runs.
+            if output >= n {
+                continue;
+            }
+            let (balance, id) = if e.id == 0 {
+                match etch {
+                    Some(id) => {
+                        premine = premine.wrapping_add(e.amount);
+                        (&mut etch_left, id)
+                    }
+                    None => continue,
+                }
+            } else if let Some(c) = claim(e.id) {
+                match mintable.get_mut(&c) {
+                    Some(b) => (b, c),
+                    None => continue,
+                }
+            } else {
+                match unallocated.get_mut(&e.id) {
+                    Some(b) => (b, e.id),
+                    None => continue,
+                }
+            };
+            let amount = if e.amount == 0 { *balance } else { e.amount.min(*balance) };
+            if amount > 0 {
+                *balance -= amount;
+                let a = allocated[output].entry(id).or_default();
+                *a = a.wrapping_add(amount);
+            }
+        }
+    }
+    let minted: BTreeMap<u128, u128> = mintable.iter().map(|(id, left)| (*id, limits[id] - left)).filter(|(_, m)| *m > 0).collect();
+    let mut burned: BTreeMap<u128, u128> = BTreeMap::new();
+    let mut burn = |id: u128, b: u128| {
+        let x = burned.entry(id).or_default();
+        *x = x.wrapping_add(b);
+    };
+    if cenotaph {
+        for (id, b) in unallocated {
+            burn(id, b);
+        }
+    } else {
+        let vout = pointer.filter(|v| *v < n).or_else(|| tx.outputs.iter().position(|o| !is_op_return(&o.script_pubkey)));
+        match vout {
+            Some(v) => {
+                for (id, b) in unallocated {
+                    if b > 0 {
+                        let a = allocated[v].entry(id).or_default();
+                        *a = a.wrapping_add(b);
+                    }
+                }
+            }
+            None => {
+                for (id, b) in unallocated {
+                    if b > 0 {
+                        burn(id, b);
+                    }
+                }
+            }
+        }
+    }
+    for (v, o) in tx.outputs.iter().enumerate() {
+        if is_op_return(&o.script_pubkey) {
+            for (id, b) in std::mem::take(&mut allocated[v]) {
+                burn(id, b);
+            }
+        }
+    }
+    Outcome { allocated, burned, minted, premine, etch_left, cenotaph }
+}
+
+// ---------------- entries ----------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub block: u64,
+    pub burned: u128,
+    pub divisibility: u8,
+    pub etching: Hash256,
+    pub terms: Option<Terms>,
+    pub mints: u128,
+    pub number: u64,
+    pub premine: u128,
+    pub dune: u128,
+    pub spacers: u32,
+    /// Minted (the reference's `supply`: what the id-0 edicts allocated less the premine, plus mints).
+    pub supply: u128,
+    pub symbol: Option<char>,
+    pub timestamp: u64,
+    pub turbo: bool,
+}
+
+impl Entry {
+    pub fn start(&self) -> Option<u64> {
+        let t = self.terms?;
+        let r = t.offset.0.map(|x| self.block.saturating_add(x));
+        match (r, t.height.0) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+    pub fn end(&self) -> Option<u64> {
+        let t = self.terms?;
+        let r = t.offset.1.map(|x| self.block.saturating_add(x));
+        match (r, t.height.1) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+    /// The mint amount at `height`, or why not (reference `DuneEntry::mintable`).
+    pub fn mintable(&self, height: u64) -> std::result::Result<u128, String> {
+        let Some(t) = self.terms else { return Err("no open mint".into()) };
+        if let Some(s) = self.start() {
+            if height < s {
+                return Err(format!("opens at block {s}"));
+            }
+        }
+        if let Some(e) = self.end() {
+            if height >= e {
+                return Err(format!("closed at block {e}"));
+            }
+        }
+        let cap = t.cap.unwrap_or(u128::MAX);
+        if self.mints >= cap {
+            return Err(format!("all {cap} mints done"));
+        }
+        Ok(t.limit.unwrap_or(0))
+    }
+}
+
+fn put_o128(o: &mut Vec<u8>, v: Option<u128>) {
+    o.push(v.is_some() as u8);
+    if let Some(x) = v {
+        o.extend(x.to_be_bytes());
+    }
+}
+fn put_o64(o: &mut Vec<u8>, v: Option<u64>) {
+    o.push(v.is_some() as u8);
+    if let Some(x) = v {
+        o.extend(x.to_be_bytes());
+    }
+}
+
+pub fn entry_encode(e: &Entry) -> Vec<u8> {
+    let mut o = Vec::with_capacity(180);
+    o.push(1);
+    o.extend(e.block.to_be_bytes());
+    o.extend(e.burned.to_be_bytes());
+    o.push(e.divisibility);
+    o.extend(e.etching.0);
+    o.push(e.terms.is_some() as u8);
+    if let Some(t) = e.terms {
+        put_o128(&mut o, t.cap);
+        put_o128(&mut o, t.limit);
+        put_o64(&mut o, t.height.0);
+        put_o64(&mut o, t.height.1);
+        put_o64(&mut o, t.offset.0);
+        put_o64(&mut o, t.offset.1);
+    }
+    o.extend(e.mints.to_be_bytes());
+    o.extend(e.number.to_be_bytes());
+    o.extend(e.premine.to_be_bytes());
+    o.extend(e.dune.to_be_bytes());
+    o.extend(e.spacers.to_be_bytes());
+    o.extend(e.supply.to_be_bytes());
+    o.extend(e.symbol.map(|x| x as u32).unwrap_or(u32::MAX).to_be_bytes());
+    o.extend(e.timestamp.to_be_bytes());
+    o.push(e.turbo as u8);
+    o
+}
+
+pub fn entry_decode(b: &[u8]) -> Option<Entry> {
+    struct R<'a>(&'a [u8], usize);
+    impl<'a> R<'a> {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            let v = self.0.get(self.1..self.1 + n)?;
+            self.1 += n;
+            Some(v)
+        }
+        fn u8(&mut self) -> Option<u8> {
+            Some(self.take(1)?[0])
+        }
+        fn u32(&mut self) -> Option<u32> {
+            Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+        }
+        fn u64(&mut self) -> Option<u64> {
+            Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
+        }
+        fn u128(&mut self) -> Option<u128> {
+            Some(u128::from_be_bytes(self.take(16)?.try_into().ok()?))
+        }
+        fn o64(&mut self) -> Option<Option<u64>> {
+            Some(if self.u8()? != 0 { Some(self.u64()?) } else { None })
+        }
+        fn o128(&mut self) -> Option<Option<u128>> {
+            Some(if self.u8()? != 0 { Some(self.u128()?) } else { None })
+        }
+    }
+    let mut r = R(b, 0);
+    if r.u8()? != 1 {
+        return None;
+    }
+    let block = r.u64()?;
+    let burned = r.u128()?;
+    let divisibility = r.u8()?;
+    let etching = Hash256(r.take(32)?.try_into().ok()?);
+    let terms = if r.u8()? != 0 {
+        Some(Terms { cap: r.o128()?, limit: r.o128()?, height: (r.o64()?, r.o64()?), offset: (r.o64()?, r.o64()?) })
+    } else {
+        None
+    };
+    let mints = r.u128()?;
+    let number = r.u64()?;
+    let premine = r.u128()?;
+    let dune = r.u128()?;
+    let spacers = r.u32()?;
+    let supply = r.u128()?;
+    let sym = r.u32()?;
+    let timestamp = r.u64()?;
+    let turbo = r.u8()? != 0;
+    Some(Entry { block, burned, divisibility, etching, terms, mints, number, premine, dune, spacers, supply, symbol: (sym != u32::MAX).then(|| char::from_u32(sym)).flatten(), timestamp, turbo })
+}
+
+pub fn balance_decode(b: &[u8]) -> Vec<(u128, u128)> {
+    let mut p = 0;
+    let mut v = Vec::new();
+    while p < b.len() {
+        let (a, n) = varint_decode(&b[p..]);
+        p += n;
+        let (x, n) = varint_decode(&b[p..]);
+        p += n;
+        v.push((a, x));
+    }
+    v
+}
+
+pub fn balance_encode(v: &BTreeMap<u128, u128>) -> Vec<u8> {
+    let mut o = Vec::new();
+    for (id, n) in v {
+        varint_put(*id, &mut o);
+        varint_put(*n, &mut o);
+    }
+    o
+}
+
+// ---------------- keys ----------------
+
+fn ck(c: u16, tail: &[u8]) -> Vec<u8> {
+    KeyBuf::new().u16(c).bytes(tail).done()
+}
+pub fn out_key(c: u16, op: &OutPoint) -> Vec<u8> {
+    KeyBuf::new().u16(c).bytes(&op.txid.0).u32(op.vout).done()
+}
+fn hold_key(c: u16, id: u128, op: &OutPoint) -> Vec<u8> {
+    KeyBuf::new().u16(c).bytes(&id.to_be_bytes()).bytes(&op.txid.0).u32(op.vout).done()
+}
+fn ev_key(c: u16, h: u32, tx: u32, n: u32) -> Vec<u8> {
+    KeyBuf::new().u16(c).u32(h).u32(tx).u32(n).done()
+}
+fn by_dune_key(c: u16, id: u128, h: u32, tx: u32, n: u32) -> Vec<u8> {
+    KeyBuf::new().u16(c).bytes(&id.to_be_bytes()).u32(h).u32(tx).u32(n).done()
+}
+
+// ---------------- the index ----------------
+
+pub const EV_ETCH: u8 = 1;
+pub const EV_MINT: u8 = 2;
+pub const EV_TRANSFER: u8 = 3;
+pub const EV_BURN: u8 = 4;
+pub const EV_CENOTAPH: u8 = 5;
+
+fn kind_name(k: u8) -> &'static str {
+    match k {
+        EV_ETCH => "etch",
+        EV_MINT => "mint",
+        EV_TRANSFER => "transfer",
+        EV_BURN => "burn",
+        EV_CENOTAPH => "cenotaph",
+        _ => "?",
+    }
+}
+
+/// The counters a block reads and writes back.
+struct St {
+    count: u64,
+    reserved: u64,
+    read: (Option<u64>, Option<u64>),
+}
+
+impl St {
+    fn read(l: &Logged, c: u16) -> Result<St> {
+        let g = |n: &[u8]| -> Result<Option<u64>> { Ok(l.get(STATE, &ck(c, n))?.and_then(|v| v.get(..8).map(|b| u64::from_be_bytes(b.try_into().unwrap())))) };
+        let (a, b) = (g(b"count")?, g(b"reserved")?);
+        Ok(St { count: a.unwrap_or(0), reserved: b.unwrap_or(0), read: (a, b) })
+    }
+    /// Written only when changed, so a block that does nothing writes nothing (walk and bulk alike).
+    fn write(&self, l: &Logged, c: u16) -> Result<()> {
+        if self.read.0 != Some(self.count) && !(self.read.0.is_none() && self.count == 0) {
+            l.put(STATE, &ck(c, b"count"), &self.count.to_be_bytes())?;
+        }
+        if self.read.1 != Some(self.reserved) && !(self.read.1.is_none() && self.reserved == 0) {
+            l.put(STATE, &ck(c, b"reserved"), &self.reserved.to_be_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+fn get_entry(l: &Logged, c: u16, id: u128) -> Result<Option<Entry>> {
+    Ok(l.get(META, &ck(c, &id.to_be_bytes()))?.and_then(|v| entry_decode(&v)))
+}
+
+fn put_event(l: &Logged, c: u16, h: u32, tx: u32, n: &mut u32, kind: u8, id: u128, txid: &Hash256, amount: u128) -> Result<()> {
+    put_event_at(l, c, h, tx, n, kind, id, txid, amount, None)
+}
+
+/// An event, with the output it landed on (a transfer's: the Activity tab shows who got it).
+#[allow(clippy::too_many_arguments)]
+fn put_event_at(l: &Logged, c: u16, h: u32, tx: u32, n: &mut u32, kind: u8, id: u128, txid: &Hash256, amount: u128, vout: Option<u32>) -> Result<()> {
+    let mut v = vec![kind];
+    v.extend_from_slice(&id.to_be_bytes());
+    v.extend_from_slice(&txid.0);
+    varint_put(amount, &mut v);
+    if let Some(o) = vout {
+        varint_put(o as u128, &mut v);
+    }
+    l.put(EV, &ev_key(c, h, tx, *n), &v)?;
+    if kind != EV_CENOTAPH {
+        l.put(BY_DUNE, &by_dune_key(c, id, h, tx, *n), b"")?;
+    }
+    *n += 1;
+    Ok(())
+}
+
+pub struct DunesIndexer;
+
+impl DunesIndexer {
+    /// One transaction at position `pos` of the block at `h` (the walk and the bulk build alike).
+    #[allow(clippy::too_many_arguments)]
+    fn connect_tx(&self, l: &Logged, c: u16, h: u32, pos: usize, tx: &Tx, minimum: u128, st: &mut St, time: &dyn Fn() -> Result<u64>) -> Result<()> {
+        let stone = Dunestone::from_tx(tx);
+        // The dunes of the coins it spends.
+        let mut unallocated: BTreeMap<u128, u128> = BTreeMap::new();
+        for i in &tx.inputs {
+            let k = out_key(c, &i.prevout);
+            if let Some(v) = l.get(OUT, &k)? {
+                l.del(OUT, &k)?;
+                for (id, n) in balance_decode(&v) {
+                    l.del(HOLD, &hold_key(c, id, &i.prevout))?;
+                    let u = unallocated.entry(id).or_default();
+                    *u = u.wrapping_add(n);
+                }
+            }
+        }
+        if stone.is_none() && unallocated.is_empty() {
+            return Ok(());
+        }
+        // An etching: valid when its name (if any) is long enough, not reserved and not taken.
+        let mut etch: Option<(u128, u128, Etching)> = None;
+        if let Some(e) = stone.as_ref().and_then(|s| s.etching) {
+            let taken = match e.dune {
+                Some(d) => l.get(NAME, &ck(c, &d.to_be_bytes()))?.is_some(),
+                None => false,
+            };
+            if !(e.dune.is_some_and(|d| d < minimum || d >= RESERVED) || taken) {
+                let dune = match e.dune {
+                    Some(d) => d,
+                    None => {
+                        let d = RESERVED.saturating_add(st.reserved as u128);
+                        st.reserved += 1;
+                        d
+                    }
+                };
+                if pos <= u16::MAX as usize {
+                    etch = Some(((h as u128) << 16 | pos as u128, dune, e));
+                }
+            }
+        }
+        let cenotaph = stone.as_ref().is_some_and(|s| s.cenotaph);
+        let mut mintable: BTreeMap<u128, u128> = BTreeMap::new();
+        if let Some(s) = stone.as_ref().filter(|_| !cenotaph) {
+            let mut claims: Vec<u128> = s.edicts.iter().filter_map(|e| claim(e.id)).collect();
+            claims.sort();
+            claims.dedup();
+            for id in claims {
+                if u64::try_from(id >> 16).is_err() {
+                    continue;
+                }
+                if let Some(e) = get_entry(l, c, id)? {
+                    if let Ok(n) = e.mintable(h as u64) {
+                        mintable.insert(id, n);
+                    }
+                }
+            }
+        }
+        let out = apply(tx, stone.as_ref(), unallocated, mintable, etch.map(|e| e.0));
+        let txid = &tx.txid;
+        let p32 = pos as u32;
+        let mut ev = 0u32;
+        for (id, m) in &out.minted {
+            if let Some(mut e) = get_entry(l, c, *id)? {
+                e.supply = e.supply.wrapping_add(*m);
+                e.mints = e.mints.wrapping_add(1);
+                l.put(META, &ck(c, &id.to_be_bytes()), &entry_encode(&e))?;
+                put_event(l, c, h, p32, &mut ev, EV_MINT, *id, txid, *m)?;
+            }
+        }
+        if let Some((id, dune, e)) = etch {
+            let ent = Entry {
+                block: h as u64,
+                burned: 0,
+                divisibility: e.divisibility.unwrap_or(0),
+                etching: *txid,
+                terms: e.terms.filter(|_| !cenotaph).map(|t| Terms { limit: t.limit.map(|x| x.min(MAX_LIMIT)), ..t }),
+                mints: 0,
+                number: st.count,
+                premine: out.premine,
+                dune,
+                spacers: e.spacers.unwrap_or(0),
+                supply: u128::MAX.wrapping_sub(out.etch_left).wrapping_sub(out.premine),
+                symbol: e.symbol,
+                timestamp: time()?,
+                turbo: e.turbo,
+            };
+            l.put(NAME, &ck(c, &dune.to_be_bytes()), &id.to_be_bytes())?;
+            l.put(NUM, &KeyBuf::new().u16(c).u64(st.count).done(), &id.to_be_bytes())?;
+            l.put(ETCH_TX, &ck(c, &txid.0), &id.to_be_bytes())?;
+            l.put(META, &ck(c, &id.to_be_bytes()), &entry_encode(&ent))?;
+            st.count += 1;
+            put_event(l, c, h, p32, &mut ev, EV_ETCH, id, txid, ent.premine)?;
+        }
+        if out.cenotaph {
+            put_event(l, c, h, p32, &mut ev, EV_CENOTAPH, 0, txid, 0)?;
+        }
+        for (vout, bals) in out.allocated.iter().enumerate() {
+            if bals.is_empty() {
+                continue;
+            }
+            let op = OutPoint { txid: *txid, vout: vout as u32 };
+            l.put(OUT, &out_key(c, &op), &balance_encode(bals))?;
+            for (id, n) in bals {
+                let mut v = Vec::new();
+                varint_put(*n, &mut v);
+                l.put(HOLD, &hold_key(c, *id, &op), &v)?;
+                put_event_at(l, c, h, p32, &mut ev, EV_TRANSFER, *id, txid, *n, Some(vout as u32))?;
+            }
+        }
+        for (id, n) in &out.burned {
+            if let Some(mut e) = get_entry(l, c, *id)? {
+                e.burned = e.burned.wrapping_add(*n);
+                l.put(META, &ck(c, &id.to_be_bytes()), &entry_encode(&e))?;
+            }
+            if *n > 0 {
+                put_event(l, c, h, p32, &mut ev, EV_BURN, *id, txid, *n)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Indexer for DunesIndexer {
+    fn name(&self) -> &'static str {
+        INDEX
+    }
+    /// Its tables are journaled as family DUNES (14; docs/DUNES.md, Journal family).
+    fn journals(&self) -> Vec<(u8, Vec<&'static str>)> {
+        vec![(arcade_chaindb::journal::DUNES, TABLES.to_vec())]
+    }
+    fn tables(&self) -> Vec<TableDef> {
+        TABLES.iter().map(|t| TableDef::plain(t)).collect()
+    }
+    fn start_height(&self, p: &ChainParams) -> u32 {
+        if p.net == "doge" { START_DOGE } else { u32::MAX }
+    }
+    fn connect(&self, ctx: &BlockCtx) -> Result<()> {
+        if ctx.params.net != "doge" {
+            return Ok(());
+        }
+        let (c, h) = (ctx.params.chain_no, ctx.height);
+        let mut st = St::read(ctx.l, c)?;
+        let minimum = minimum_at(h);
+        let t = ctx.block.header.time as u64;
+        for (pos, tx) in ctx.block.txs.iter().enumerate() {
+            self.connect_tx(ctx.l, c, h, pos, tx, minimum, &mut st, &|| Ok(t))?;
+        }
+        st.write(ctx.l, c)
+    }
+    fn bulk(&self) -> Option<&dyn Bulk> {
+        Some(self)
+    }
+}
+
+/// The bulk build (docs/DUNES.md, Bulk build): the same per-transaction code over the transactions that carry a
+/// dunestone or spend a coin holding dunes. (The bulk stream never holds the coinbase: a dunestone
+/// in a coinbase is read by the walk only.)
+impl Bulk for DunesIndexer {
+    fn candidate(&self, _p: &ChainParams, tx: &Tx) -> bool {
+        candidate(tx)
+    }
+    fn live_table(&self) -> &'static str {
+        OUT
+    }
+    /// Only the id, the coins spent and the outputs are read.
+    fn slim(&self, _p: &ChainParams) -> bool {
+        true
+    }
+    fn connect_sparse(&self, ctx: &SparseCtx) -> Result<()> {
+        if ctx.params.net != "doge" {
+            return Ok(());
+        }
+        let (c, h) = (ctx.params.chain_no, ctx.height);
+        let mut st = St::read(ctx.l, c)?;
+        let minimum = minimum_at(h);
+        // The block's time, for an etching only (rare): read from the whole block.
+        let time = || -> Result<u64> { Ok((ctx.whole)()?.0.header.time as u64) };
+        for (pos, tx) in ctx.txs {
+            if tx.is_coinbase() {
+                continue;
+            }
+            self.connect_tx(ctx.l, c, h, *pos as usize, tx, minimum, &mut st, &time)?;
+        }
+        st.write(ctx.l, c)
+    }
+}
+
+// ---------------- reads ----------------
+
+fn rd_get(db: &ChainDb, c: u16, table: &str, key: &[u8]) -> Option<Vec<u8>> {
+    db.store(c).read(|r| r.get(table, key)).ok().flatten()
+}
+
+pub fn count(db: &ChainDb, c: u16) -> u64 {
+    rd_get(db, c, STATE, &ck(c, b"count")).and_then(|v| v.get(..8).map(|b| u64::from_be_bytes(b.try_into().unwrap()))).unwrap_or(0)
+}
+
+pub fn entry(db: &ChainDb, c: u16, id: u128) -> Option<Entry> {
+    rd_get(db, c, META, &ck(c, &id.to_be_bytes())).and_then(|v| entry_decode(&v))
+}
+
+/// A dune by id (`BLOCK:TX`) or name (spacers and dots ignored).
+pub fn resolve(db: &ChainDb, c: u16, q: &str) -> Option<u128> {
+    if let Some(id) = parse_id(q) {
+        return Some(id);
+    }
+    let n = name_value(q)?;
+    let v = rd_get(db, c, NAME, &ck(c, &n.to_be_bytes()))?;
+    Some(u128::from_be_bytes(v.get(..16)?.try_into().ok()?))
+}
+
+/// Holders of a dune: (count of coins holding it).
+pub fn holder_count(db: &ChainDb, c: u16, id: u128) -> u64 {
+    let pre = ck(c, &id.to_be_bytes());
+    let mut n = 0u64;
+    let _ = db.store(c).read(|r| {
+        r.for_each_prefix(HOLD, &pre, |_, _| {
+            n += 1;
+            Ok(true)
+        })
+    });
+    n
+}
+
+pub fn entry_json(id: u128, e: &Entry, height: Option<u32>) -> Value {
+    let created = e.premine.wrapping_add(e.supply);
+    let open = height.map(|h| e.mintable(h as u64 + 1));
+    json!({
+        "id": id_text(id), "name": dune_name(e.dune), "spaced_name": spaced_name(e.dune, e.spacers), "number": e.number,
+        "block": e.block, "timestamp": e.timestamp, "etching": e.etching.to_hex(), "divisibility": e.divisibility,
+        "symbol": e.symbol.map(|x| x.to_string()), "spacers": e.spacers, "premine": e.premine.to_string(),
+        "minted": e.supply.to_string(), "burned": e.burned.to_string(), "supply": created.to_string(),
+        "circulating": created.saturating_sub(e.burned).to_string(), "mints": e.mints.to_string(), "turbo": e.turbo,
+        "mint_start": e.start(), "mint_end": e.end(),
+        "mint_open": open.as_ref().map(|r| r.is_ok()), "mint_why": open.and_then(|r| r.err()),
+        "terms": e.terms.map(|t| json!({"cap": t.cap.map(|x| x.to_string()), "limit": t.limit.map(|x| x.to_string()),
+            "height_start": t.height.0, "height_end": t.height.1, "offset_start": t.offset.0, "offset_end": t.offset.1})),
+    })
+}
+
+/// Newest first: dunes numbered below `count - offset`.
+pub fn list(db: &ChainDb, c: u16, offset: u64, n: usize, height: Option<u32>) -> Vec<Value> {
+    let total = count(db, c);
+    let mut out = Vec::new();
+    let mut i = total.saturating_sub(offset);
+    while i > 0 && out.len() < n.min(200) {
+        i -= 1;
+        let Some(v) = rd_get(db, c, NUM, &KeyBuf::new().u16(c).u64(i).done()) else { continue };
+        let Some(id) = v.get(..16).and_then(|b| b.try_into().ok()).map(u128::from_be_bytes) else { continue };
+        if let Some(e) = entry(db, c, id) {
+            let mut j = entry_json(id, &e, height);
+            j["holders"] = json!(holder_count(db, c, id));
+            out.push(j);
+        }
+    }
+    out
+}
+
+/// The dunes on one coin: (id, amount).
+pub fn balances_on(db: &ChainDb, c: u16, op: &OutPoint) -> Vec<(u128, u128)> {
+    rd_get(db, c, OUT, &out_key(c, op)).map(|v| balance_decode(&v)).unwrap_or_default()
+}
+
+pub fn carries(db: &ChainDb, c: u16, op: &OutPoint) -> Result<bool> {
+    db.store(c).read(|r| Ok(r.get(OUT, &out_key(c, op))?.is_some()))
+}
+
+fn dune_brief(db: &ChainDb, c: u16, id: u128) -> Value {
+    match entry(db, c, id) {
+        Some(e) => json!({"id": id_text(id), "name": dune_name(e.dune), "spaced_name": spaced_name(e.dune, e.spacers),
+            "symbol": e.symbol.map(|x| x.to_string()), "divisibility": e.divisibility}),
+        None => json!({"id": id_text(id)}),
+    }
+}
+
+/// The dunes on the coins of `scripts` (an address's), summed: [{id, spaced_name, symbol, divisibility, amount, coins}].
+pub fn script_balances(db: &ChainDb, p: &ChainParams, scripts: &[Vec<u8>]) -> Result<Vec<Value>> {
+    let c = p.chain_no;
+    let mut sums: BTreeMap<u128, (u128, u32)> = BTreeMap::new();
+    for s in scripts {
+        for (op, _, _) in db.coins_for_script(p, s)? {
+            for (id, n) in balances_on(db, c, &op) {
+                let x = sums.entry(id).or_default();
+                x.0 = x.0.saturating_add(n);
+                x.1 += 1;
+            }
+        }
+    }
+    Ok(sums
+        .into_iter()
+        .map(|(id, (n, coins))| {
+            let mut v = dune_brief(db, c, id);
+            v["amount"] = json!(n.to_string());
+            v["coins"] = json!(coins);
+            v
+        })
+        .collect())
+}
+
+/// Coins holding one dune: owner, amount, coin. `offset`/`n` page them in key order.
+pub fn holders(db: &ChainDb, p: &ChainParams, id: u128, offset: usize, n: usize) -> Result<Vec<Value>> {
+    let c = p.chain_no;
+    let pre = ck(c, &id.to_be_bytes());
+    let mut keys: Vec<(OutPoint, u128)> = Vec::new();
+    let mut skipped = 0usize;
+    let want = n.min(500);
+    db.store(c).read(|r| {
+        r.for_each_prefix(HOLD, &pre, |k, v| {
+            if skipped < offset {
+                skipped += 1;
+                return Ok(true);
+            }
+            let t = pre.len();
+            if let Some(txid) = k.get(t..t + 32).and_then(|b| b.try_into().ok()).map(Hash256) {
+                keys.push((OutPoint { txid, vout: be_u32(k, t + 32) }, varint_decode(v).0));
+            }
+            Ok(keys.len() < want)
+        })
+    })?;
+    let mut out = Vec::new();
+    for (op, amount) in keys {
+        let coin = db.coin(p, &op)?;
+        out.push(json!({
+            "txid": op.txid.to_hex(), "vout": op.vout, "amount": amount.to_string(),
+            "value": coin.as_ref().map(|x| x.value), "height": coin.as_ref().map(|x| x.height),
+            "owner": coin.as_ref().and_then(|x| address_of(&x.script, p)),
+        }));
+    }
+    Ok(out)
+}
+
+fn ev_json(k: &[u8], v: &[u8], c_len: usize) -> Option<Value> {
+    let h = be_u32(k, c_len);
+    let tx = be_u32(k, c_len + 4);
+    let kind = *v.first()?;
+    let id = u128::from_be_bytes(v.get(1..17)?.try_into().ok()?);
+    let txid = Hash256(v.get(17..49)?.try_into().ok()?);
+    let rest = v.get(49..)?;
+    let (amount, used) = varint_decode(rest);
+    let mut j = json!({"kind": kind_name(kind), "id": id_text(id), "height": h, "tx_index": tx, "txid": txid.to_hex(), "amount": amount.to_string()});
+    // A transfer's output (events written since the Activity tab shows who got it).
+    if rest.len() > used {
+        j["vout"] = json!(varint_decode(&rest[used..]).0 as u64);
+    }
+    Some(j)
+}
+
+/// One dune's events, newest first.
+pub fn events(db: &ChainDb, c: u16, id: u128, offset: usize, n: usize) -> Result<(u64, Vec<Value>)> {
+    let pre = ck(c, &id.to_be_bytes());
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    db.store(c).read(|r| {
+        r.for_each_prefix(BY_DUNE, &pre, |k, _| {
+            keys.push(k[pre.len()..].to_vec());
+            Ok(true)
+        })
+    })?;
+    let total = keys.len() as u64;
+    let mut out = Vec::new();
+    for tail in keys.iter().rev().skip(offset).take(n.min(200)) {
+        let k = ck(c, tail);
+        if let Some(v) = rd_get(db, c, EV, &k) {
+            if let Some(j) = ev_json(&k, &v, 2) {
+                out.push(j);
+            }
+        }
+    }
+    Ok((total, out))
+}
+
+/// The events of one transaction (its block and position), in order.
+pub fn tx_events(db: &ChainDb, c: u16, h: u32, pos: u32) -> Vec<Value> {
+    let pre = KeyBuf::new().u16(c).u32(h).u32(pos).done();
+    db.store(c)
+        .read(|r| r.scan_prefix(EV, &pre))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(k, v)| ev_json(k, v, 2))
+        .collect()
+}
+
+/// A transaction's dunestone, read for people (the Explorer's tx page).
+pub fn decode_json(tx: &Tx) -> Option<Value> {
+    let s = Dunestone::from_tx(tx)?;
+    Some(json!({
+        "cenotaph": s.cenotaph, "pointer": s.pointer,
+        "edicts": s.edicts.iter().map(|e| {
+            let (kind, id) = match claim(e.id) { Some(c) => ("mint", c), None if e.id == 0 => ("etched", 0), None => ("transfer", e.id) };
+            json!({"kind": kind, "id": id_text(id), "amount": e.amount.to_string(), "output": e.output.to_string()})
+        }).collect::<Vec<_>>(),
+        "etching": s.etching.map(|e| json!({
+            "name": e.dune.map(dune_name), "spaced_name": e.dune.map(|d| spaced_name(d, e.spacers.unwrap_or(0))),
+            "divisibility": e.divisibility, "symbol": e.symbol.map(|x| x.to_string()), "premine": e.premine.map(|x| x.to_string()),
+            "turbo": e.turbo,
+            "terms": e.terms.map(|t| json!({"cap": t.cap.map(|x| x.to_string()), "limit": t.limit.map(|x| x.to_string()),
+                "height_start": t.height.0, "height_end": t.height.1, "offset_start": t.offset.0, "offset_end": t.offset.1})),
+        })),
+    }))
+}
+
+// ---------------- sends ----------------
+
+fn push_data(o: &mut Vec<u8>, d: &[u8]) {
+    match d.len() {
+        n if n <= 75 => o.push(n as u8),
+        n if n <= 255 => o.extend_from_slice(&[0x4c, n as u8]),
+        n => o.extend_from_slice(&[0x4d, (n & 0xff) as u8, (n >> 8) as u8]),
+    }
+    o.extend_from_slice(d);
+}
+
+/// The dunestone script of a transfer (reference `Dunestone::encipher`, as dunes-cli's
+/// `constructScript` uses it for a send): the pointer, then the body with the edicts sorted by id,
+/// each id as the delta from the one before. `edicts`: (id, amount, output).
+pub fn transfer_script(edicts: &[(u128, u128, u32)], pointer: Option<u32>) -> Vec<u8> {
+    let mut payload = Vec::new();
+    if let Some(p) = pointer {
+        varint_put(POINTER, &mut payload);
+        varint_put(p as u128, &mut payload);
+    }
+    if !edicts.is_empty() {
+        varint_put(BODY, &mut payload);
+        let mut e = edicts.to_vec();
+        e.sort_by_key(|x| x.0);
+        let mut last = 0u128;
+        for (id, amount, output) in e {
+            varint_put(id - last, &mut payload);
+            varint_put(amount, &mut payload);
+            varint_put(output as u128, &mut payload);
+            last = id;
+        }
+    }
+    let mut s = vec![0x6a];
+    push_data(&mut s, b"D");
+    for ch in payload.chunks(MAX_PUSH) {
+        push_data(&mut s, ch);
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcade_chain::TxOut;
+
+    fn tx_with(script: Vec<u8>, outputs: usize) -> Tx {
+        let mut outs = vec![TxOut { value: 100_000, script_pubkey: vec![0x51] }; outputs.max(1)];
+        outs[0].script_pubkey = script;
+        Tx { version: 1, time: None, inputs: Vec::new(), outputs: outs, lock_time: 0, txid: Hash256([0; 32]), raw: Vec::new(), hogex: false }
+    }
+    fn stone_script(ints: &[u128]) -> Vec<u8> {
+        let mut data = Vec::new();
+        for n in ints {
+            varint_put(*n, &mut data);
+        }
+        let mut s = vec![0x6a];
+        push_data(&mut s, b"D");
+        push_data(&mut s, &data);
+        s
+    }
+    fn tx_of(ints: &[u128], outputs: usize) -> Tx {
+        tx_with(stone_script(ints), outputs)
+    }
+
+    #[test]
+    fn varints_round_trip_and_saturate() {
+        for n in [0, 1, 127, 128, 255, 256, 16384, u64::MAX as u128, u128::MAX] {
+            let mut v = Vec::new();
+            varint_put(n, &mut v);
+            assert_eq!(varint_decode(&v), (n, v.len()));
+        }
+        // R2: a truncated varint is what it read so far, and never fails.
+        assert_eq!(varint_decode(&[128]), (1, 1));
+        assert_eq!(varint_decode(&[]), (0, 0));
+        // Too long: saturates at u128::MAX.
+        assert_eq!(varint_decode(&[255; 40]).0, u128::MAX);
+    }
+
+    #[test]
+    fn a_truncated_varint_is_no_cenotaph() {
+        // R2: [128] reads as the integer 1 (tag 1, divisibility, with no value after it): not a cenotaph.
+        let mut t = tx_of(&[], 2);
+        t.outputs[0].script_pubkey = vec![0x6a, 1, b'D', 1, 128];
+        let s = Dunestone::from_tx(&t).unwrap();
+        assert!(!s.cenotaph);
+    }
+
+    #[test]
+    fn names_and_ids() {
+        assert_eq!(dune_name(0), "A");
+        assert_eq!(dune_name(25), "Z");
+        assert_eq!(dune_name(26), "AA");
+        assert_eq!(dune_name(u128::MAX), "BCGDENLQRQWDSLRUGSNLBTMFIJAV");
+        for n in [0u128, 1, 26, 27, 12345678, STEPS[12], RESERVED - 1] {
+            assert_eq!(name_value(&dune_name(n)), Some(n));
+        }
+        assert_eq!(name_value("WHO•LET.THE dunes"), name_value("WHOLETTHEDUNES"));
+        assert_eq!(name_value("BCGDENLQRQWDSLRUGSNLBTMFIJAW"), None);
+        assert_eq!(spaced_name(name_value("AB").unwrap(), 1), "A•B");
+        assert_eq!(id_text((5_084_000u128 << 16) | 7), "5084000:7");
+        assert_eq!(parse_id("5084000:7"), Some((5_084_000u128 << 16) | 7));
+    }
+
+    #[test]
+    fn the_minimum_name_shrinks_from_the_start() {
+        assert_eq!(minimum_at(0), STEPS[12]);
+        assert_eq!(minimum_at(START_DOGE - 2), STEPS[12]);
+        assert_eq!(minimum_at(START_DOGE - 1), STEPS[12]);
+        assert!(minimum_at(START_DOGE + 1) < STEPS[12]);
+        assert_eq!(minimum_at(START_DOGE - 1 + HALVING_10X / 12), STEPS[11]);
+        assert_eq!(minimum_at(START_DOGE - 1 + HALVING_10X), 0);
+    }
+
+    #[test]
+    fn an_etching_with_terms_and_a_premine() {
+        // flags etching|terms, dune, divisibility 2, symbol, cap 100, limit 1000, premine 5.
+        let t = tx_of(&[FLAGS, 3, DUNE, STEPS[13], DIVISIBILITY, 2, SYMBOL, 'Ð' as u128, CAP, 100, LIMIT, 1000, PREMINE, 5], 2);
+        let s = Dunestone::from_tx(&t).unwrap();
+        assert!(!s.cenotaph);
+        let e = s.etching.unwrap();
+        assert_eq!((e.dune, e.divisibility, e.symbol, e.premine), (Some(STEPS[13]), Some(2), Some('Ð'), Some(5)));
+        assert_eq!(e.terms.unwrap().cap, Some(100));
+        // R7: the premine is an edict of id 0 to output 1.
+        assert_eq!(s.edicts, vec![Edict { id: 0, amount: 5, output: 1 }]);
+        let o = apply(&t, Some(&s), BTreeMap::new(), BTreeMap::new(), Some(7));
+        assert_eq!(o.allocated[1].get(&7), Some(&5));
+        assert_eq!((o.premine, u128::MAX.wrapping_sub(o.etch_left).wrapping_sub(o.premine)), (5, 0));
+    }
+
+    #[test]
+    fn unknown_even_tags_the_deadline_and_bad_flags_are_cenotaphs() {
+        assert!(Dunestone::from_tx(&tx_of(&[10, 5], 2)).unwrap().cenotaph, "deadline (10) is not taken");
+        assert!(Dunestone::from_tx(&tx_of(&[24, 1], 2)).unwrap().cenotaph);
+        assert!(!Dunestone::from_tx(&tx_of(&[25, 1], 2)).unwrap().cenotaph, "odd tags are ignored");
+        assert!(Dunestone::from_tx(&tx_of(&[FLAGS, 8], 2)).unwrap().cenotaph);
+        // premine + cap * limit overflows
+        assert!(Dunestone::from_tx(&tx_of(&[FLAGS, 3, CAP, u128::MAX, LIMIT, 2], 2)).unwrap().cenotaph);
+    }
+
+    #[test]
+    fn edicts_use_delta_ids_and_bad_ones_are_cenotaphs() {
+        let a = (5_084_001u128 << 16) | 2;
+        let b = (5_084_003u128 << 16) | 1;
+        let t = tx_of(&[BODY, a, 10, 1, b - a, 20, 1], 2);
+        let s = Dunestone::from_tx(&t).unwrap();
+        assert_eq!(s.edicts.iter().map(|e| e.id).collect::<Vec<_>>(), vec![a, b]);
+        assert!(!s.cenotaph);
+        // block 0 with a tx index > 0
+        assert!(Dunestone::from_tx(&tx_of(&[BODY, 1, 10, 1], 2)).unwrap().cenotaph);
+        // an output beyond the outputs (n + 1)
+        assert!(Dunestone::from_tx(&tx_of(&[BODY, a, 10, 3], 2)).unwrap().cenotaph);
+        // R5: the id saturates; the edict is then checked (too high a block: cenotaph), and the rest still read.
+        let s = Dunestone::from_tx(&tx_of(&[BODY, a, 1, 1, u128::MAX, 1, 1, 0, 1, 1], 2)).unwrap();
+        assert!(s.cenotaph);
+        assert_eq!(s.edicts.len(), 1);
+    }
+
+    #[test]
+    fn r1_a_split_edict_is_skipped() {
+        let id = (5_084_001u128 << 16) | 2;
+        // three outputs: the stone and two others; output 3 == n is valid but skipped.
+        let t = tx_of(&[BODY, id, 0, 3], 3);
+        let s = Dunestone::from_tx(&t).unwrap();
+        assert!(!s.cenotaph);
+        let mut un = BTreeMap::new();
+        un.insert(id, 90);
+        let o = apply(&t, Some(&s), un, BTreeMap::new(), None);
+        // nothing split: all 90 go to the first non-OP_RETURN output as unallocated.
+        assert_eq!(o.allocated[1].get(&id), Some(&90));
+        assert!(o.allocated[2].is_empty());
+    }
+
+    #[test]
+    fn r3_r4_finding_the_message() {
+        // R3: an OP_RETURN followed by another push is skipped; the next output's stone is read.
+        let mut t = tx_of(&[POINTER, 1], 3);
+        t.outputs.insert(0, TxOut { value: 0, script_pubkey: vec![0x6a, 1, b'X'] });
+        assert_eq!(Dunestone::from_tx(&t).unwrap().pointer, Some(1));
+        // R3: an OP_RETURN followed by an opcode is skipped too.
+        t.outputs[0].script_pubkey = vec![0x6a, 0x51];
+        assert_eq!(Dunestone::from_tx(&t).unwrap().pointer, Some(1));
+        // R4: a push running off the end while looking: no dunestone at all.
+        t.outputs[0].script_pubkey = vec![0x6a, 5, 1];
+        assert!(Dunestone::from_tx(&t).is_none());
+        t.outputs[0].script_pubkey = vec![0x4c];
+        assert!(Dunestone::from_tx(&t).is_none());
+        // Non-push opcodes in the payload are skipped.
+        let mut s = vec![0x6a, 1, b'D', 0x51];
+        push_data(&mut s, &[POINTER as u8, 1]);
+        let t = tx_with(s, 2);
+        assert_eq!(Dunestone::from_tx(&t).unwrap().pointer, Some(1));
+        assert!(candidate(&t));
+        assert!(!candidate(&tx_with(vec![0x6a, 1, b'X'], 2)));
+        assert!(candidate(&tx_with(vec![0x6a, 0x4c, 1, b'D'], 1)));
+    }
+
+    #[test]
+    fn mints_and_pointers() {
+        let id = (5_084_001u128 << 16) | 2;
+        let t = tx_of(&[POINTER, 2, BODY, id | CLAIM_BIT, 0, 1], 3);
+        let s = Dunestone::from_tx(&t).unwrap();
+        let mut m = BTreeMap::new();
+        m.insert(id, 1000);
+        let mut un = BTreeMap::new();
+        let other = (5_084_100u128 << 16) | 1;
+        un.insert(other, 7);
+        let o = apply(&t, Some(&s), un, m, None);
+        assert_eq!(o.minted.get(&id), Some(&1000));
+        assert_eq!(o.allocated[1].get(&id), Some(&1000));
+        assert_eq!(o.allocated[2].get(&other), Some(&7), "unallocated to the pointer");
+    }
+
+    #[test]
+    fn cenotaphs_burn_and_op_return_outputs_burn() {
+        let id = (5_084_001u128 << 16) | 2;
+        let mut un = BTreeMap::new();
+        un.insert(id, 50);
+        let t = tx_of(&[24, 1], 2);
+        let s = Dunestone::from_tx(&t).unwrap();
+        let o = apply(&t, Some(&s), un.clone(), BTreeMap::new(), None);
+        assert_eq!(o.burned.get(&id), Some(&50));
+        // An edict to the OP_RETURN output burns.
+        let t = tx_of(&[BODY, id, 20, 0], 2);
+        let s = Dunestone::from_tx(&t).unwrap();
+        let o = apply(&t, Some(&s), un.clone(), BTreeMap::new(), None);
+        assert_eq!(o.burned.get(&id), Some(&20));
+        assert_eq!(o.allocated[1].get(&id), Some(&30));
+        // Only OP_RETURN outputs: everything burns.
+        let mut t = tx_of(&[], 1);
+        t.outputs[0].script_pubkey = vec![0x6a];
+        let o = apply(&t, None, un, BTreeMap::new(), None);
+        assert_eq!(o.burned.get(&id), Some(&50));
+    }
+
+    #[test]
+    fn a_transfer_event_keeps_its_output() {
+        // kind | id | txid | amount varint | vout varint (older events end after the amount).
+        let mut v = vec![EV_TRANSFER];
+        v.extend_from_slice(&(7u128 << 16 | 1).to_be_bytes());
+        v.extend_from_slice(&[9u8; 32]);
+        varint_put(500, &mut v);
+        let k = KeyBuf::new().u16(1).u32(5_084_010).u32(3).u32(0).done();
+        let without = ev_json(&k, &v, 2).unwrap();
+        assert!(without["vout"].is_null());
+        varint_put(2, &mut v);
+        let with = ev_json(&k, &v, 2).unwrap();
+        assert_eq!((with["vout"].as_u64(), with["amount"].as_str()), (Some(2), Some("500")));
+    }
+
+    #[test]
+    fn a_transfer_script_reads_back() {
+        let a = (5_084_001u128 << 16) | 2;
+        let b = (5_084_000u128 << 16) | 9;
+        let s = transfer_script(&[(a, 10, 2), (b, 3, 3)], Some(1));
+        let t = tx_with(s, 4);
+        let st = Dunestone::from_tx(&t).unwrap();
+        assert!(!st.cenotaph);
+        assert_eq!(st.pointer, Some(1));
+        assert_eq!(st.edicts, vec![Edict { id: b, amount: 3, output: 3 }, Edict { id: a, amount: 10, output: 2 }]);
+        // A big payload is pushed in pieces and read whole.
+        let many: Vec<(u128, u128, u32)> = (0..200u128).map(|i| (a + i, 1, 1)).collect();
+        let t = tx_with(transfer_script(&many, Some(1)), 3);
+        assert_eq!(Dunestone::from_tx(&t).unwrap().edicts.len(), 200);
+    }
+
+    #[test]
+    fn entries_round_trip() {
+        let e = Entry {
+            block: START_DOGE as u64,
+            burned: u128::MAX - 1,
+            divisibility: 38,
+            etching: Hash256([7; 32]),
+            terms: Some(Terms { cap: Some(u128::MAX), limit: Some(u64::MAX as u128), height: (Some(1), Some(2)), offset: (Some(3), Some(4)) }),
+            mints: 9,
+            number: 3,
+            premine: 11,
+            dune: STEPS[12],
+            spacers: 5,
+            supply: 13,
+            symbol: Some('Ð'),
+            timestamp: 17,
+            turbo: true,
+        };
+        assert_eq!(entry_decode(&entry_encode(&e)), Some(e.clone()));
+        assert_eq!(e.start(), Some(START_DOGE as u64 + 3));
+        assert_eq!(e.end(), Some(2));
+    }
+}

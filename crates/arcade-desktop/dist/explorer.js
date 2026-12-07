@@ -5,14 +5,14 @@
   const coinEl = (c) => coinLogo(c.key, c.name, "span", "coin");
   const SECTIONS = [
     ["home", "Overview"], ["blocks", "Blocks"], ["mempool", "Mempool"], ["rich", "Rich list", "addresses"], ["inscriptions", "Inscriptions", "ord"],
-    ["collections", "Collections", "collections"], ["tokens", "Tokens", "tokens"], ["names", "Names", "names"], ["maps", "Maps", "maps"], ["dogefeed", "DogeFeed", "dogefeed"], ["ledger", "Arcade ledger", "ledger"],
+    ["collections", "Collections", "collections"], ["tokens", "Tokens", "tokens|dunes"], ["names", "Names", "names"], ["maps", "Maps", "maps"], ["dogefeed", "DogeFeed", "dogefeed"], ["ledger", "Arcade ledger", "ledger"],
     // Omni Layer (Litecoin testnet), from the operator's OmniLite sidecar when one is named (explorer.omni*).
     ["omni", "Omni", "omni"],
-    // Runes and dunes join here (with their index keys) when those indexes exist.
+    // Runes join here (with its index key) when that index exists. Dunes (Dogecoin) are under Tokens: DRC-20 | Dunes.
   ];
   // Pages and the index each needs; a page comes online only when its index is on the chain.
-  const NEEDS = { rich: "addresses", collections: "collections", collection: "collections", inscriptions: "ord", inscription: "ord", tokens: "tokens", token: "tokens", names: "names", name: "names", maps: "maps", map: "maps", dogefeed: "dogefeed", dfpost: "dogefeed", dfaddr: "dogefeed", ledger: "ledger", ltokens: "ledger", linscs: "ledger", ltoken: "ledger", linsc: "ledger", omni: "omni", oprop: "omni", otx: "omni", oaddr: "omni", oblock: "omni" };
-  const DETAIL_PARENT = { collection: "collections", block: "blocks", tx: "blocks", address: "home", inscription: "inscriptions", token: "tokens", name: "names", map: "maps", dfpost: "dogefeed", dfaddr: "dogefeed", ltokens: "ledger", linscs: "ledger", ltoken: "ledger", linsc: "ledger", oprop: "omni", otx: "omni", oaddr: "omni", oblock: "omni", tag: "home", results: "home" };
+  const NEEDS = { rich: "addresses", collections: "collections", collection: "collections", inscriptions: "ord", inscription: "ord", tokens: "tokens|dunes", token: "tokens", dunes: "dunes", dune: "dunes", names: "names", name: "names", maps: "maps", map: "maps", dogefeed: "dogefeed", dfpost: "dogefeed", dfaddr: "dogefeed", ledger: "ledger", ltokens: "ledger", linscs: "ledger", ltoken: "ledger", linsc: "ledger", omni: "omni", oprop: "omni", otx: "omni", oaddr: "omni", oblock: "omni" };
+  const DETAIL_PARENT = { collection: "collections", block: "blocks", tx: "blocks", address: "home", inscription: "inscriptions", token: "tokens", dunes: "tokens", dune: "tokens", name: "names", map: "maps", dfpost: "dogefeed", dfaddr: "dogefeed", ltokens: "ledger", linscs: "ledger", ltoken: "ledger", linsc: "ledger", oprop: "omni", otx: "omni", oaddr: "omni", oblock: "omni", tag: "home", results: "home" };
 
   let chains = [], chain = null, sum = null, page = "home", arg = null, seq = 0;
 
@@ -38,6 +38,8 @@
   // Indexes kept here, or by another arcade on the mesh that answers for them.
   // Omni is no index here: the overview says when an OmniLite sidecar is named for the chain.
   const has = (ix) => !!sum && (ix === "omni" ? !!sum.omni : sum.indexes.includes(ix) || (sum.mesh_indexes || []).includes(ix));
+  // A page needing one of several indexes ("tokens|dunes": the Tokens section is there with either).
+  const hasAny = (ix) => String(ix).split("|").some(has);
   // Pages (or parts) answered by another arcade say so.
   let meshFrom = null;
   // This arcade's HTTP server: inscription lists ask for images as links to it (img: "links")
@@ -286,9 +288,11 @@
       has("tokens") && [`${tok} tokens`.trim(), fmt(sum.ticks), "deployed ticks"],
       has("names") && ["Names", fmt(sum.names?.[0] ?? 0), sum.names ? `json ${fmt(sum.names[1])} · doge2023 ${fmt(sum.names[2])}` : ""],
       has("maps") && ["Maps", fmt(sum.maps), "first claim wins"],
+      has("dunes") && ["Dunes", fmt(sum.dunes), "etched"],
     ].filter(Boolean);
     const lower = [
       has("tokens") && sect(`${tok} tokens`.trim(), "tokens", tokTable(sum.tokens || [])),
+      has("dunes") && sect("Dunes", "dunes", duneTable(sum.dune_rows || [])),
       has("names") && sect("Names", "names", (sum.name_rows || []).length ? table([["Name"], ["Inscription", 1]], sum.name_rows.map((r) => ({ go: () => go("name", r.name), cells: [[h("span", { class: "mono" }, r.name)], [`#${fmt(r.number)}`, 1]] }))) : h("div", { class: "x-empty" }, "No names claimed yet.")),
       has("maps") && sect("Maps", "maps", (sum.map_rows || []).length ? table([["Claim"], ["Inscription", 1]], sum.map_rows.map((r) => ({ go: () => go("map", r.claim), cells: [[h("span", { class: "mono" }, r.claim)], [`#${fmt(r.number)}`, 1]] }))) : h("div", { class: "x-empty" }, "No block maps claimed yet.")),
     ].filter(Boolean);
@@ -417,9 +421,84 @@
     return sect(`Inscriptions · ${fmt(total)}`, null, h("div", {}, typeChips(), pager(total, size, page, "inscriptions", "inscription #", toPage), insGrid(r.items), pager(total, size, page, "inscriptions", "inscription #", toPage)));
   }
   async function vTokens() {
+    // Dogecoin with only the Dunes index: Tokens is its dunes.
+    if (!has("tokens") && has("dunes")) return vDunes();
     const size = 50, page = pageOf();
     const r = await xapi("explorer.tokens", { chain: chain.key, offset: (page - 1) * size, n: size });
-    return sect(`${r.protocol.toUpperCase()} tokens · ${fmt(r.total)}`, null, h("div", {}, pager(r.total, size, page, "tokens"), tokTable(r.items), pager(r.total, size, page, "tokens")));
+    return sect(`${r.protocol.toUpperCase()} tokens · ${fmt(r.total)}`, null, h("div", {}, tokSwitch("tokens"), pager(r.total, size, page, "tokens"), tokTable(r.items), pager(r.total, size, page, "tokens")));
+  }
+  // ---------- dunes (Dogecoin, docs/DUNES.md) ----------
+  // Tokens on Dogecoin: DRC-20 | Dunes.
+  function tokSwitch(cur) {
+    if (!(has("tokens") && has("dunes"))) return "";
+    return h("div", { class: "x-types" }, [["tokens", (sum.protocol || "tokens").toUpperCase()], ["dunes", "Dunes"]].map(([k, l]) =>
+      h("button", { type: "button", class: "chip-btn" + (cur === k ? " on" : ""), onclick: () => go(k) }, l)));
+  }
+  const duneAmt = (v, d) => `${units(v, d.divisibility)} ${d.symbol || "¤"}`;
+  function duneTable(list) {
+    if (!list.length) return h("div", { class: "x-empty" }, "No dunes etched yet.");
+    return table([["Dune"], ["Id"], ["Supply", 1], ["Mints", 1], ["Holders", 1], ["Mint"]], list.map((d) => ({ go: () => go("dune", d.id),
+      cells: [[h("b", {}, `${d.spaced_name}${d.symbol ? " " + d.symbol : ""}`)], [h("span", { class: "mono faint" }, d.id)], [units(d.supply, d.divisibility), 1],
+        [d.terms && d.terms.cap ? `${fmt(Number(d.mints))} / ${d.terms.cap}` : fmt(Number(d.mints)), 1], [d.holders != null ? fmt(d.holders) : "", 1],
+        [d.mint_open ? h("span", { class: "chip" }, "open") : h("span", { class: "faint" }, d.terms ? "closed" : "—")]] })));
+  }
+  function duneSearch() {
+    const err = h("span", { class: "faint" });
+    const box = h("input", { type: "text", placeholder: "dune name or id (BLOCK:TX)", "aria-label": "Find a dune" });
+    box.onkeydown = async (e) => {
+      if (e.key !== "Enter" || !box.value.trim()) return;
+      try {
+        const r = await xapi("explorer.dunes", { chain: chain.key, q: box.value.trim() });
+        if (r.items.length) go("dune", r.items[0].id); else err.textContent = "No such dune.";
+      } catch (x) { err.textContent = x.message; }
+    };
+    return h("div", { class: "row" }, box, " ", err);
+  }
+  async function vDunes() {
+    const size = 25, page = pageOf();
+    const r = await xapi("explorer.dunes", { chain: chain.key, offset: (page - 1) * size, n: size });
+    const lag = r.indexed_to != null && r.tip - r.indexed_to > 6 ? h("p", { class: "x-note" }, `The Dunes index has read to block ${fmt(r.indexed_to)} of ${fmt(r.tip)}: newer dunes show as it catches up.`) : "";
+    return sect(`Dunes · ${fmt(r.total)}`, null, h("div", {}, tokSwitch("dunes"), lag, duneSearch(), pager(r.total, size, page, "dunes"), duneTable(r.items), pager(r.total, size, page, "dunes")));
+  }
+  let duneTab = "holders";
+  async function vDune() {
+    // The arg is the dune's id (or name), with "|p<n>" for a page of its holders or activity past the first.
+    const m = /^(.*)\|p(\d+)$/s.exec(arg || "");
+    const id = m ? m[1] : arg, size = 25, pg = m ? Math.max(1, Number(m[2])) : 1;
+    const d = await xapi("explorer.dune", { chain: chain.key, id });
+    const t = d.terms, amt = (v) => duneAmt(v, d);
+    const pgr = (total) => total > size ? pager(total, size, pg, "dune", null, null, (p) => (p > 1 ? `${id}|p${p}` : id)) : "";
+    const tabs = h("div", { class: "x-types" }, [["holders", `Holders · ${fmt(d.holders)}`], ["activity", "Activity"]].map(([k, l]) =>
+      h("button", { type: "button", class: "chip-btn" + (duneTab === k ? " on" : ""), onclick: () => { duneTab = k; go("dune", id, false); } }, l)));
+    let body;
+    if (duneTab === "holders") {
+      const r = await xapi("explorer.dune_holders", { chain: chain.key, id: d.id, offset: (pg - 1) * size, n: size });
+      body = r.items.length ? h("div", {}, pgr(r.total), table([["Holder"], ["Coin"], ["Amount", 1]], r.items.map((x) => ({ go: x.owner ? () => go("address", x.owner) : null,
+        cells: [[addrLink(x.owner, x.tag)], [link(short(`${x.txid}:${x.vout}`, 10, 6), "tx", x.txid, "mono")], [amt(x.amount), 1]] }))), pgr(r.total))
+        : h("div", { class: "x-empty" }, pg > 1 ? "No holders on this page." : "Nobody holds any.");
+    } else {
+      const r = await xapi("explorer.dune_events", { chain: chain.key, id: d.id, offset: (pg - 1) * size, n: size });
+      // This wallet's sends of this dune still waiting for a block, above the chain's events (dunes.sends: this
+      // arcade's own wallet only, never part of a mesh answer).
+      const mine = pg === 1 ? (await api("dunes.sends", { chain: chain.key, dune: d.id }).catch(() => [])).filter((s) => s.state !== "confirmed") : [];
+      const pend = mine.length ? h("div", {}, h("h3", { class: "x-h2" }, "Your sends waiting for a block"), table([["State"], ["To"], ["Txid"], ["Amount", 1]], mine.map((s) => ({ go: () => go("tx", s.txid),
+        cells: [[h("span", { class: "chip" }, s.state)], [(s.recipients || []).map((x) => short(x.to, 8, 6)).join(", ")], [h("span", { class: "mono" }, short(s.txid, 14, 8))], [`${s.total} ${d.symbol || "¤"}`, 1]] })))) : "";
+      const who = (a) => a ? addrLink(a) : h("span", { class: "faint" }, "—");
+      body = r.items.length ? h("div", {}, pend, pgr(r.total), table([["Event"], ["Block"], ["Time"], ["From"], ["To"], ["Txid"], ["Amount", 1]], r.items.map((x) => ({ go: () => go("tx", x.txid),
+        cells: [[h("span", { class: "chip" }, x.kind)], [fmt(x.height)], [h("span", { class: "faint" }, stamp(x.time))], [x.kind === "transfer" ? who(x.from) : ""], [x.kind === "transfer" ? who(x.to) : ""],
+          [h("span", { class: "mono" }, short(x.txid, 14, 8))], [x.kind === "etch" && x.amount === "0" ? "" : amt(x.amount), 1]] }))), pgr(r.total))
+        : h("div", {}, pend, h("div", { class: "x-empty" }, "No activity yet."));
+    }
+    const win = t ? `${d.mint_start != null ? "from block " + fmt(d.mint_start) : "from its etching"}${d.mint_end != null ? " until block " + fmt(d.mint_end) : ", no end"}` : null;
+    return h("div", {}, crumbs(link("Tokens", "tokens"), link("Dunes", "dunes"), d.spaced_name),
+      head(`${d.spaced_name}${d.symbol ? " " + d.symbol : ""}`, d.mint_open ? pill("mint open", true) : pill(t ? "mint closed" : "no open mint")),
+      kv([["Id", h("span", { class: "mono" }, d.id)], ["Number", `#${fmt(d.number)}`], ["Supply", amt(d.supply)], ["Premine", amt(d.premine)], ["Minted", amt(d.minted)],
+        ["Burned", amt(d.burned)], ["Circulating", amt(d.circulating)], ["Mints", t && t.cap ? `${fmt(Number(d.mints))} of ${t.cap}` : fmt(Number(d.mints))],
+        t && t.limit && ["Per mint", amt(t.limit)], win && ["Mint window", win], d.mint_why && ["Mint now", d.mint_why], ["Divisibility", String(d.divisibility)],
+        ["Etched", h("span", {}, link(`block ${fmt(d.block)}`, "block", String(d.block)), d.timestamp ? ` · ${when(d.timestamp)}` : "")],
+        ["Etching tx", link(short(d.etching, 12, 8), "tx", d.etching, "mono")], d.inscription && ["Inscription", link(short(d.inscription, 12, 6), "inscription", d.inscription, "mono")],
+        d.turbo && ["Turbo", "yes"]]),
+      tabs, body);
   }
   async function vNames() {
     const size = 50, page = pageOf();
@@ -513,14 +592,24 @@
     return h("div", {}, crumbs(link("Blocks", "blocks"), t.height != null ? link(fmt(t.height), "block", String(t.height)) : "mempool", "transaction"),
       head("Transaction", pill(t.height != null ? `${fmt(t.confirmations)} confirmation${t.confirmations === 1 ? "" : "s"}` : "unconfirmed", t.height != null), pill(t.rbf ? "signals RBF" : "no RBF", !t.rbf),
         t.genesis ? h("span", { class: "chip ins" }, `inscribes ${t.genesis.split(";")[0]}`) : ""),
-      kv([["Txid", h("span", { class: "mono" }, t.txid)], t.time ? ["Time", when(t.time)] : t.seen ? ["First seen", when(t.seen)] : null, ["Size", `${fmt(t.size)} bytes`], t.fee != null && ["Fee", coins(t.fee)], ["Total out", coins(t.out)]]),
+      kv([["Txid", h("span", { class: "mono" }, t.txid)], t.time ? ["Time", when(t.time)] : t.seen ? ["First seen", when(t.seen)] : null, ["Size", `${fmt(t.size)} bytes`], t.fee != null && ["Fee", coins(t.fee)], ["Total out", coins(t.out)],
+        t.dunestone && ["Dunestone", duneStone(t.dunestone)]]),
       h("div", { class: "x-flow" },
         io(t.inputs.map((i) => i.coinbase ? h("div", {}, h("span", { class: "chip" }, "new coins (coinbase)")) :
           h("div", {}, h("span", { class: "a" }, addrLink(i.address, i.tag)), h("span", {}, link(i.value != null ? coins(i.value) : "?", "tx", i.txid))))),
         h("div", { class: "arrow" }, "→"),
         io(t.outputs.map((o) => h("div", {}, h("span", { class: "a" }, o.op_return ? h("span", { class: "chip" }, "OP_RETURN data") : addrLink(o.address, o.tag)),
-          h("span", { class: "r" }, o.inscriptions.map((id) => link("◆", "inscription", id, "ins-on")), coins(o.value), " ",
+          h("span", { class: "r" }, o.inscriptions.map((id) => link("◆", "inscription", id, "ins-on")), (o.dunes || []).map((d) => link(`${duneAmt(d.amount, d)} `, "dune", d.id, "chip")), coins(o.value), " ",
             o.spent_by ? link("spent", "tx", o.spent_by.txid, "faint") : h("span", { class: "faint" }, o.op_return ? "" : "unspent")))))));
+  }
+  // A transaction's dunestone, read for people.
+  function duneStone(s) {
+    if (s.cenotaph) return h("span", { class: "chip" }, "cenotaph: the dunes it spends burn");
+    const parts = [];
+    if (s.etching) parts.push(`etches ${s.etching.spaced_name || "a dune (reserved name)"}${s.etching.premine ? `, premine ${s.etching.premine}` : ""}`);
+    for (const e of s.edicts) parts.push(e.kind === "mint" ? `mints ${e.id}` : e.kind === "etched" ? `${e.amount} of the new dune to output ${e.output}` : `${e.amount} of ${e.id} to output ${e.output}`);
+    if (s.pointer != null) parts.push(`the rest to output ${s.pointer}`);
+    return h("span", {}, parts.join(" · ") || "no edicts");
   }
   async function vAddress() {
     const a = await xapi("explorer.address", { chain: chain.key, address: arg, ...(await imgArgs()) });
@@ -537,6 +626,8 @@
         a.inscription_count != null && ["Inscriptions held", fmt(a.inscription_count)]]),
       a.tokens && a.tokens.length ? h("div", {}, h("h2", { class: "x-h2" }, "Tokens"), table([["Tick"], ["Balance", 1], ["Transferable", 1]],
         a.tokens.map((t) => ({ go: () => go("token", t.tick), cells: [[h("b", {}, t.tick)], [units(t.overall, t.dec), 1], [units(t.transferable, t.dec), 1]] })))) : "",
+      a.dunes && a.dunes.length ? h("div", {}, h("h2", { class: "x-h2" }, "Dunes"), table([["Dune"], ["Id"], ["Coins", 1], ["Balance", 1]],
+        a.dunes.map((d) => ({ go: () => go("dune", d.id), cells: [[h("b", {}, d.spaced_name || d.id)], [h("span", { class: "mono faint" }, d.id)], [fmt(d.coins), 1], [duneAmt(d.amount, d), 1]] })))) : "",
       a.inscriptions && a.inscriptions.length ? h("div", {}, h("h2", { class: "x-h2" }, "Inscriptions"), insGrid(a.inscriptions)) : "",
       // The arcade ledger: arcade tokens and arcade inscriptions this address holds.
       a.ledger_tokens && a.ledger_tokens.length ? h("div", {}, h("h2", { class: "x-h2" }, "Arcade tokens"), table([["Token"], ["Id", 1], ["Balance", 1]],
@@ -925,19 +1016,20 @@
         cells: [[x.name || "—"], [String(x.propertyid), 1], [x.balance, 1], [x.reserved ?? "", 1]] }))) : h("div", { class: "x-empty" }, "No Omni balances."));
   }
   const VIEWS = { collections: vCollections, collection: vCollection, home: vHome, blocks: vBlocks, mempool: vMempool, rich: vRich, inscriptions: vInscriptions, tokens: vTokens, names: vNames, maps: vMaps, dogefeed: vDogeFeed, dfpost: vDfPost, dfaddr: vDfAddr, ledger: vLedger,
-    block: vBlock, tx: vTx, address: vAddress, inscription: vInscription, token: vToken, name: vName, map: vMap,
+    block: vBlock, tx: vTx, address: vAddress, inscription: vInscription, token: vToken, name: vName, map: vMap, dunes: vDunes, dune: vDune,
     ltokens: vLTokens, linscs: vLInscs, ltoken: vLToken, linsc: vLInsc, tag: vTag, results: vResults,
     omni: vOmni, oprop: vOProp, otx: vOTx, oblock: vOBlock, oaddr: vOAddr };
 
   // ---------- navigation ----------
   function paintNav() {
     const cur = DETAIL_PARENT[page] || page;
-    $("x-nav").replaceChildren(...SECTIONS.filter(([, , ix]) => !ix || has(ix)).map(([k, t]) => h("button", { class: cur === k ? "on" : "", onclick: () => go(k) }, k === "dogefeed" ? dfName() : t)));
+    $("x-nav").replaceChildren(...SECTIONS.filter(([, , ix]) => !ix || hasAny(ix)).map(([k, t]) => h("button", { class: cur === k ? "on" : "", onclick: () => go(k) }, k === "dogefeed" ? dfName() : t)));
     const hint = ["block height or hash", "txid", "address", "@tag"];
     if (has("ord")) hint.push("inscription #");
     if (has("names")) hint.push("name");
     if (has("maps")) hint.push("map");
     if (has("tokens")) hint.push("tick");
+    if (has("dunes")) hint.push("dune");
     $("x-q").placeholder = hint.join(", ") + "…";
   }
   // What the view shows now (coin, page, argument): a different one is cleared at once, so the last coin's or page's
@@ -958,7 +1050,7 @@
       if (!sum || sum.chain !== chain.key) sum = SUMS[chain.key]?.v || await summaryOf(chain.key);
       const sumFrom = sum._mesh || (sum.mesh_parts ? Object.values(sum.mesh_parts)[0] : null);
       // A page whose index is off on this chain isn't available: back to the overview.
-      if (NEEDS[page] && !has(NEEDS[page])) { page = "home"; arg = null; }
+      if (NEEDS[page] && !hasAny(NEEDS[page])) { page = "home"; arg = null; }
       if (!VIEWS[page]) { page = "home"; arg = null; }
       meshFrom = page === "home" ? sumFrom : null;
       const v = await VIEWS[page]();
@@ -1015,7 +1107,7 @@
       const r = await xapi("explorer.search", { chain: chain.key, q });
       if (r.kind === "results") { lastResults = r; go("results", r.id); return; }
       onChain(r.chain);
-      if (sum && NEEDS[r.kind] && !has(NEEDS[r.kind])) throw new Error(`Turn on the ${NEEDS[r.kind]} index for ${chain.name} in Chains & Coins to look up ${q}.`);
+      if (sum && NEEDS[r.kind] && !hasAny(NEEDS[r.kind])) throw new Error(`Turn on the ${NEEDS[r.kind]} index for ${chain.name} in Chains & Coins to look up ${q}.`);
       go(r.kind, r.id);
     } catch (e) { $("x-view").replaceChildren(h("div", { class: "x-empty" }, `${chain.name}: ${e.message}`)); }
   });
