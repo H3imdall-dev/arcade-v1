@@ -40,6 +40,8 @@ pub struct Entry {
     pub maker: Option<String>,
     /// The last reveal's outputs: (index, address, value).
     pub outputs: Vec<(usize, Option<String>, u64)>,
+    /// The last reveal's txid: one payment counts for one mint, as on ARCADE (the first mint in a transaction).
+    pub reveal: String,
 }
 
 /// What a replay found.
@@ -57,6 +59,8 @@ pub struct Book {
     pos: HashMap<String, HashMap<u64, u64>>,
     /// (launch, holder) -> mints.
     per: HashMap<(String, String), u64>,
+    /// Reveal transactions whose payment a mint already counted.
+    paid_by: std::collections::HashSet<String>,
 }
 
 impl Book {
@@ -73,6 +77,10 @@ impl Book {
                 b.launches.insert(e.id.clone(), launchpad::row(&t, by, e.h));
             } else if let Some(lid) = launchpad::mint_of_body(&e.body) {
                 let (Some(holder), Some(row)) = (e.creator.clone(), b.launches.get_mut(&lid)) else { continue };
+                // Two mints finished in one reveal share its outputs: only the first counts (security review 12-07).
+                if b.paid_by.contains(&e.reveal) {
+                    continue;
+                }
                 let mine = b.per.get(&(lid.clone(), holder.clone())).copied().unwrap_or(0);
                 let paid = launchpad::paid(e.outputs.iter().cloned(), Some(0), row["pay"].as_str().unwrap_or(""));
                 if launchpad::check(row, e.h, mine, paid, false).is_err() {
@@ -90,6 +98,7 @@ impl Book {
                 row["minted"] = json!(minted + 1);
                 b.per.insert((lid.clone(), holder), mine + 1);
                 b.items.entry(lid.clone()).or_default().insert(n, e.id.clone());
+                b.paid_by.insert(e.reveal.clone());
                 b.mints.insert(e.id, (lid, n));
             }
         }
@@ -186,6 +195,7 @@ pub fn read(db: &ChainDb, p: &ChainParams) -> Book {
             creator: creator(p, &tx),
             maker: if row["proto"] == "launch" { maker(db, p, &row) } else { None },
             outputs: tx.outputs.iter().enumerate().map(|(k, o)| (k, address::address_of(&o.script_pubkey, p), o.value)).collect(),
+            reveal: tx.txid.to_hex(),
         })
     });
     Book::replay(entries, &|m| maker_of(db, p, m))
@@ -221,14 +231,16 @@ mod tests {
             creator: Some("maker".into()),
             maker: Some(by.into()),
             outputs: vec![],
+            reveal: lid.into(),
         };
         let mint = |mid: String, who: &str, paid: u64, h: u32| Entry {
-            id: mid,
+            id: mid.clone(),
             h,
             block: [h as u8; 32],
             body: json!({"p": "mint", "l": l}),
             creator: Some(who.into()),
             maker: Some(who.into()),
+            reveal: mid.clone(),
             outputs: vec![(0, Some(who.into()), 546), (1, Some("maker".into()), paid)],
         };
         let entries = vec![
@@ -236,6 +248,7 @@ mod tests {
             launch(&l, "maker"),
             mint(id(10), "cat", 499, 11),
             mint(id(11), "cat", 500, 11),
+            Entry { reveal: id(11), ..mint(id(15), "dan", 500, 11) },
             mint(id(12), "cat", 500, 12),
             mint(id(13), "dan", 500, 12),
             mint(id(14), "eve", 500, 13),
@@ -244,6 +257,7 @@ mod tests {
         assert_eq!(b.of_manifest.get(&man), Some(&l), "only the manifest's creator launches");
         assert!(!b.mints.contains_key(&id(10)), "underpaid");
         assert!(b.mints.contains_key(&id(11)));
+        assert!(!b.mints.contains_key(&id(15)), "a second mint in the same reveal pays nothing more");
         assert!(!b.mints.contains_key(&id(12)), "over per");
         assert!(b.mints.contains_key(&id(13)));
         assert!(!b.mints.contains_key(&id(14)), "sold out");
