@@ -800,7 +800,20 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                     // Waited on briefly: the overview shows at once, the rest on the next ask.
                     match mesh_ask_within(node, p, first, cmd, &q, 1500) {
                         None => v["mesh_pending"] = json!(true),
-                        Some(Err(_)) => {}
+                        // No arcade answered: the sections of indexes being built here, as far as this arcade has read.
+                        Some(Err(_)) => {
+                            if let Ok(r) = as_far_as_read(|| handle_here(node, cmd, req, img_links)) {
+                                for (ix, keys) in parts {
+                                    if more.iter().any(|m| m == ix) && answered_here(node, p, ix).is_err() {
+                                        for k in *keys {
+                                            if v[*k].is_null() && !r[*k].is_null() {
+                                                v[*k] = r[*k].clone();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Some(Ok((r, id))) => {
                         for (ix, keys) in parts {
                             if more.iter().any(|m| m == ix) && r[keys[0]].is_null() == false {
@@ -851,6 +864,26 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                     }
                 }
                 dunes_from_mesh_while_behind(node, p, req, &mut v);
+                // A part whose index is being built here and that no arcade answered after all (the keeper is listed
+                // but didn't answer in time): as far as this arcade has read, as before PR 111, instead of a pane
+                // saying the index isn't here.
+                let unfilled: Vec<&str> = parts.iter().filter(|(ix, keys)| v.get(keys[0]).is_none() && answered_here(node, p, ix).is_err()).map(|(ix, _)| *ix).collect();
+                if !unfilled.is_empty() {
+                    if let Ok(r) = as_far_as_read(|| handle_here(node, cmd, req, img_links)) {
+                        for (ix, keys) in parts {
+                            if unfilled.contains(&ix) {
+                                for k in keys {
+                                    if v[*k].is_null() && !r[*k].is_null() {
+                                        v[*k] = r[*k].clone();
+                                    }
+                                }
+                            }
+                        }
+                        if unfilled.contains(&"addresses") {
+                            v["note"] = r["note"].clone();
+                        }
+                    }
+                }
             }
             Ok(v)
         }

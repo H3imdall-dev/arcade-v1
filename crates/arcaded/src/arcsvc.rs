@@ -806,6 +806,10 @@ struct SeedOut {
 }
 static SEED_OUT: Mutex<Option<SeedOut>> = Mutex::new(None);
 
+/// Links that sent a proof of a seed that did not hold: (the seed's task, their ids). A check costs this arcade real
+/// work under the chain's lock, so a link gets one wrong try per seed; the set starts over with the next seed.
+static SEED_BAD: Mutex<Option<((arcade_arc::merkle::Hash, u64), HashSet<String>)>> = Mutex::new(None);
+
 /// The "sp" frame for a seed's proof: {c: the task's challenge, steps, ol: the output's length}, the output then the
 /// proof in the blob.
 fn seed_frame(svc: &Svc, task: (arcade_arc::merkle::Hash, u64), proof: &TimeProof) -> Frame {
@@ -825,8 +829,10 @@ fn seed_of(head: &Value, blob: &[u8]) -> Option<((arcade_arc::merkle::Hash, u64)
 }
 
 /// Pass a seed's proof on to every link (each once), while the tip still wants that seed.
-fn share_seed(svc: &Svc, task: (arcade_arc::merkle::Hash, u64), proof: &TimeProof) {
-    *SEED_OUT.lock().unwrap() = Some(SeedOut { task, frame: seed_frame(svc, task, proof), told: HashSet::new() });
+fn share_seed(svc: &Svc, task: (arcade_arc::merkle::Hash, u64), proof: &TimeProof, from: Option<&str>) {
+    // The link it came from has it already.
+    let told = from.map(|p| p.to_string()).into_iter().collect();
+    *SEED_OUT.lock().unwrap() = Some(SeedOut { task, frame: seed_frame(svc, task, proof), told });
 }
 
 /// The seed's proof to a link that hasn't had it (each round of the link).
@@ -861,6 +867,13 @@ fn on_seed(svc: &Svc, peer: &str, f: &Frame) {
     if SEED.lock().unwrap().as_ref().is_some_and(|j| j.0 == task && j.1.is_some()) {
         return;
     }
+    if SEED_BAD.lock().unwrap().as_ref().is_some_and(|b| b.0 == task && b.1.contains(peer)) {
+        return;
+    }
+    // Whether the tip wants this seed at all is asked first and alone: a frame for any other task costs no check.
+    if !svc.with_chain(|c| *c.proofs() == Clock::Vdf && c.draw_seed_task(&c.tip().id) == Some(task)) {
+        return;
+    }
     let good = svc.with_chain(|c| {
         let tip = c.tip();
         *c.proofs() == Clock::Vdf
@@ -868,13 +881,20 @@ fn on_seed(svc: &Svc, peer: &str, f: &Frame) {
             && arcade_arc::chain::seed_proof_holds(c.net(), c.proofs(), &task.0, task.1, &proof, params::epoch_start(tip.height) + params::EPOCH_BLOCKS)
     });
     if !good {
+        let mut bad = SEED_BAD.lock().unwrap();
+        match bad.as_mut() {
+            Some(b) if b.0 == task => {
+                b.1.insert(peer.to_string());
+            }
+            _ => *bad = Some((task, HashSet::from([peer.to_string()]))),
+        }
         return;
     }
     if !adopt_seed(task, &proof) {
         return;
     }
     eprintln!("arc: the draw seed's proof of time ({} steps) came from arcade {}: checked, and taken", task.1, &peer[..peer.len().min(8)]);
-    share_seed(svc, task, &proof);
+    share_seed(svc, task, &proof, Some(peer));
 }
 
 /// From the 80th block of an epoch on, the draw seed's task is known: its proof of time starts at once, in the
@@ -922,7 +942,7 @@ fn warm_seed(chain: &LocalChain, home: &std::path::Path) {
             *job = Some((task, proof.clone()));
             drop(job);
             if let (Some(svc), Some(p)) = (svc(), proof.as_ref()) {
-                share_seed(&svc, task, p);
+                share_seed(&svc, task, p, None);
             }
         }
     });
