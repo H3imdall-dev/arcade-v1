@@ -449,3 +449,34 @@ fn launches_and_mints() {
     c.mine(200, &[again]);
     assert_eq!(arcnames::launch_of(&c.db, n, &man).as_deref(), Some(launch.as_str()));
 }
+
+#[test]
+fn a_launch_with_slots_counts_only_mints_that_spend_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path(), "arctest");
+    let (ann, cat) = (1u8, 3u8);
+    let coins: Vec<Hash256> = [ann, ann, cat, cat, cat].iter().map(|o| c.mine(*o, &[])).collect();
+    let n = c.p.chain_no;
+    let m = tx(&[(coins[0], 0)], &[(0, blob("application/json", 1)), (0, blob("application/json", 2)), (4900, p2pkh(ann))], 0);
+    // Ann's slot coins: 2 (a third output past the supply is no slot).
+    let slots = tx(&[(coins[1], 0)], &[(546, p2pkh(ann)), (546, p2pkh(ann)), (546, p2pkh(ann))], 0);
+    c.mine(200, &[m.clone(), slots.clone()]);
+    let (man, table) = (format!("{}i0", m.txid.to_hex()), format!("{}i1", m.txid.to_hex()));
+    let sigs = format!("{}i0", "ab".repeat(32));
+    let terms = format!(r#"{{"p":"launch","v":1,"c":"{man}","items":"{table}","supply":2,"price":1000,"pay":"{}","slots":"{}","sigs":"{sigs}"}}"#, c.addr(ann), slots.txid.to_hex());
+    let l = tx(&[(m.txid, 2)], &[(546, p2pkh(ann)), (0, item("application/json", &terms)), (4000, p2pkh(ann))], 0);
+    c.mine(200, &[l.clone()]);
+    let launch = format!("{}i0", l.txid.to_hex());
+    assert_eq!(arcnames::launch_info(&c.db, n, &launch).unwrap()["slots"], slots.txid.to_hex());
+    let mint = format!(r#"{{"p":"mint","l":"{launch}"}}"#);
+    let id = |t: &Tx| format!("{}i0", t.txid.to_hex());
+    // Paid but no slot: nothing. The slot past the supply: nothing. Slot 1: counts.
+    let bare = tx(&[(coins[2], 0)], &[(546, p2pkh(cat)), (1546, p2pkh(ann)), (0, item("application/json", &mint))], 0);
+    let past = tx(&[(coins[3], 0), (slots.txid, 2)], &[(546, p2pkh(cat)), (1546, p2pkh(ann)), (0, item("application/json", &mint))], 0);
+    let good = tx(&[(coins[4], 0), (slots.txid, 1)], &[(546, p2pkh(cat)), (1546, p2pkh(ann)), (0, item("application/json", &mint))], 0);
+    c.mine(200, &[bare.clone(), past.clone(), good.clone()]);
+    assert!(arcnames::mint_of(&c.db, n, &id(&bare)).is_none(), "no slot spent");
+    assert!(arcnames::mint_of(&c.db, n, &id(&past)).is_none(), "an output past the supply is no slot");
+    assert!(arcnames::mint_of(&c.db, n, &id(&good)).is_some());
+    assert_eq!(arcnames::launch_info(&c.db, n, &launch).unwrap()["minted"], 1);
+}

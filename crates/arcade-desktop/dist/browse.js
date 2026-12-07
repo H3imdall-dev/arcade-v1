@@ -312,6 +312,7 @@
             h("div", {}, `Pay ${units(q.price)} to `, h("span", { class: "mono", title: q.pay }, shortId(q.pay))),
             h("div", { class: "faint" }, `Network fee about ${units(q.fee)} · the item comes to this arcade's wallet`),
             crowd(q.waiting, q.left, t.slots),
+            q.slot != null ? h("div", { class: "faint" }, `Slot #${q.slot}: if another mint takes it first, this one is never mined and you pay nothing.`) : "",
             h("div", { class: "b-mint-row" }, send, no));
           no.onclick = () => { review.replaceChildren(); go.disabled = false; };
           send.onclick = async () => {
@@ -329,6 +330,7 @@
       box.replaceChildren(h("h4", {}, "Mint"),
         h("div", { class: "faint" }, `${fmtN(t.minted)} of ${fmtN(t.supply)} minted · ${units(t.price)} each${t.per ? ` · at most ${t.per} an address` : ""}`),
         h("div", { class: "faint" }, "Paid to ", h("span", { class: "mono", title: t.pay }, shortId(t.pay)), t.pay === t.by ? " (the maker)" : ""),
+        t.slots ? h("div", { class: "faint" }, "Slots: every mint spends its own pre-signed slot, so a late mint never pays.") : "",
         crowd(t.waiting, left, t.slots), left > 0 && (t.sample || []).length ? [h("div", { class: "faint" }, `Some of the ${fmtN(left)} left (you get one the block picks):`), pics] : "", go, review, msg,
         !me ? h("p", { class: "faint" }, "Minting needs this arcade's ARCADE wallet (ARCADE testnet installed here).") : "",
         mine.length ? [h("div", { class: "faint" }, `Yours: ${mine.length}`), mineList] : "");

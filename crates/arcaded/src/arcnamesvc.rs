@@ -7,8 +7,10 @@
 //!   arcade.name_send    {name, to, send?}                   the name's coin, and whatever rides on it, to an ARCADE address
 //!   arcade.names        {address?}                          the names this wallet's address (or `address`) holds
 //!   arcade.item         {id}                                one item: content type, kind, holder, height
-//!   arcade.launch       {manifest, items, supply, price, pay?, per?, start?, end?, send?}
-//!                                                           open minting of a matrix collection this wallet made
+//!   arcade.launch       {manifest, items, supply, price, pay?, per?, start?, end?, slots?, send?}
+//!                                                           open minting of a matrix collection this wallet made;
+//!                                                           `slots: true`: one pre-signed slot coin per item, so a late mint
+//!                                                           is a double spend that never pays (arcade_wallet::slots)
 //!   arcade.mint         {launch, send?}                     mint one item: pays the price to the launch's `pay`; which item
 //!                                                           is the block's pick from those left (arcade_ledger::launchpad)
 //!   arcade.launch_info  {launch | manifest, from?}          a launch's terms, how many are minted, and who holds them
@@ -181,6 +183,44 @@ fn waiting_mints(lid: &str) -> u64 {
         .any(|(_, b)| serde_json::from_slice::<Value>(&b).ok().as_ref().and_then(arcade_ledger::launchpad::mint_of_body).as_deref() == Some(lid))).count() as u64
 }
 
+/// A mint of a launch with slots (arcade_wallet::slots): a slot no block or waiting transaction has spent, its
+/// signature from the launch's `sigs` checked, completed with this wallet's coins. The mint and the slot's number.
+fn slot_mint(node: &Node, m: &Me, t: &Value, slots: &str, pay_script: &[u8], body: &[u8]) -> Result<(arcade_chain::Tx, u32), String> {
+    let sigs_id = t["sigs"].as_str().ok_or("this launch's slot signatures aren't named")?;
+    let (_, raw, _) = crate::namesites::content(node, sigs_id, false).ok_or("this launch's slot signatures can't be read here yet")?;
+    let doc: Value = serde_json::from_slice(&raw).map_err(|_| "this launch's slot signatures don't read")?;
+    let (value, out) = (doc["value"].as_u64().unwrap_or(0), doc["out"].as_u64().unwrap_or(0));
+    let price = t["price"].as_u64().unwrap_or(u64::MAX);
+    if doc["tx"].as_str() != Some(slots) || out < price.saturating_add(value) || doc["pay"] != t["pay"] {
+        return Err("this launch's slot signatures don't match its terms".into());
+    }
+    let pk = hex::decode(doc["pk"].as_str().unwrap_or("")).unwrap_or_default();
+    let txid = arcade_chain::Hash256::from_hex(slots).map_err(|_| "bad slots txid")?;
+    let sigs = doc["sigs"].as_array().cloned().unwrap_or_default();
+    let supply = t["supply"].as_u64().unwrap_or(0).min(sigs.len() as u64) as u32;
+    if supply == 0 {
+        return Err("this launch has no slot signatures".into());
+    }
+    // Start somewhere random, so two minters rarely reach for the same slot.
+    let start = u32::from_str_radix(&arcade_mesh::random::hex(4), 16).unwrap_or(0) % supply;
+    let free = (0..supply).map(|i| (start + i) % supply).find_map(|k| {
+        let op = arcade_chain::OutPoint { txid, vout: k };
+        if crate::arcsvc::spender(&op).is_some() || !crate::arcsvc::unspent(&op) {
+            return None;
+        }
+        let sig = hex::decode(sigs[k as usize].as_str()?).ok()?;
+        arcade_wallet::slots::slot_sig_holds(m.p, &pk, &sig, op, out, pay_script).then_some((k, op, sig))
+    });
+    let (k, op, sig) = free.ok_or("every slot is taken or waiting for a block: nothing left to mint")?;
+    let push = arcnames::payload("application/json", body).ok_or("the mint doesn't fit")?;
+    let opret = arcade_wallet::tx::op_return(&push);
+    let fees = arcade_wallet::legs::Fees { per_kb: FEE_PER_KB, dust: arcade_arc::params::DUST, soft_dust: true };
+    let coins: Vec<arcade_wallet::legs::Coin> = crate::arcledger::coin_lots(node, m.p, &m.script).pop().unwrap_or_default().into_iter().map(|u| arcade_wallet::legs::Coin { outpoint: u.outpoint, value: u.value }).collect();
+    let done = arcade_wallet::slots::complete(m.p, &fees, op, value, &sig, out, pay_script, &opret, arcade_arc::params::DUST, &coins, &m.script, &m.sk)?;
+    let tx = arcade_chain::Tx::parse_with(&done.raw, &m.p.format).map_err(|e| format!("built a mint that doesn't parse: {e}"))?;
+    Ok((tx, k))
+}
+
 pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     let s = |k: &str| req[k].as_str().map(|x| x.to_string());
     let send = req["send"] == true;
@@ -303,9 +343,38 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
                     body[k] = json!(x);
                 }
             }
+            let mut out = json!({"id_at": 0});
+            if req["slots"].as_bool() == Some(true) {
+                // Slots (arcade_wallet::slots, docs/LAUNCH-SLOTS.md): one slot coin per item, each pre-signed for the
+                // price; the signatures go in a blob the launch names. Three transactions: slots, signatures, launch.
+                if supply > arcade_ledger::launchpad::SLOTS_MAX {
+                    return Err(format!("a launch with slots has at most {} items", arcade_ledger::launchpad::SLOTS_MAX));
+                }
+                let dust = arcade_arc::params::DUST;
+                let slot_script = arcade_wallet::slots::slot_script(&m.pk);
+                let outs: Vec<TxOutSpec> = (0..supply).map(|_| TxOutSpec { value: dust, script: slot_script.clone() }).collect();
+                let lots = crate::arcledger::coin_lots(node, m.p, &m.script);
+                let slots_tx = crate::arcledger::build_with(&lots, |coins| {
+                    let (chosen, outs) = arcade_wallet::tx::plan_spend(m.p, outs.clone(), &m.pk, coins, FEE_PER_KB, dust)?;
+                    Ok(arcade_wallet::tx::sign_p2pkh(m.p, &chosen, &outs, &m.sk, arcade_app::now() as u32))
+                })
+                .map_err(|e| format!("could not build the slots: {e}"))?;
+                let pay_script = arcade_ledger::address::script_for_address(m.p, pay.trim()).ok_or("the pay address doesn't read")?;
+                let sigs: Vec<String> = (0..supply as u32)
+                    .map(|k| arcade_wallet::slots::sign_slot(m.p, &m.sk, arcade_chain::OutPoint { txid: slots_tx.txid, vout: k }, price + dust, &pay_script).map(hex::encode))
+                    .collect::<Result<_, _>>()?;
+                let doc = json!({"p": "slots", "v": 1, "tx": slots_tx.txid.to_hex(), "value": dust, "pk": hex::encode(m.pk.serialize()), "pay": pay.trim(), "out": price + dust, "sigs": sigs});
+                let slots_out = finish(node, slots_tx.clone(), send, json!({}))?;
+                let blob = crate::coinsend::publish_blob(node, doc.to_string().as_bytes(), "application/json", arcade_arc::blob::Class::Permanent, arcade_arc::blob::Encoding::Plain, send)?;
+                body["slots"] = json!(slots_tx.txid.to_hex());
+                body["sigs"] = json!(format!("{}i0", blob["txid"].as_str().unwrap_or("")));
+                out["slots_tx"] = slots_out;
+                out["sigs_tx"] = json!({"txid": blob["txid"], "fee": blob["fee"], "blob_fee": blob["blob_fee"], "size": blob["size"], "sent": blob["sent"]});
+            }
             let text = body.to_string();
             let tx = inscribe_tx(node, &m, "application/json", text.as_bytes())?;
-            finish(node, tx, send, json!({"id_at": 0, "launch": body}))
+            out["launch"] = body;
+            finish(node, tx, send, out)
         }
         "arcade.mint" => {
             let m = me(node)?;
@@ -333,8 +402,14 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             let pay = t["pay"].as_str().unwrap_or("").to_string();
             let pay_script = arcade_ledger::address::script_for_address(m.p, &pay).ok_or("the launch's pay address doesn't read")?;
             let body = json!({"p": "mint", "l": lid}).to_string();
-            let tx = inscribe_paying(node, &m, "application/json", body.as_bytes(), Some((price, pay_script)))?;
             let left = supply - minted;
+            if let Some(slots) = t["slots"].as_str() {
+                let (tx, slot) = slot_mint(node, &m, &t, slots, &pay_script, body.as_bytes())?;
+                let pick = format!("one of {left} left, picked by the block that takes it");
+                return finish(node, tx, send, json!({"id_at": 0, "launch": lid, "price": price, "pay": pay, "minted": minted, "left": left, "waiting": waiting,
+                    "pick": pick, "supply": supply, "slot": slot, "safe": "this mint spends its own slot: if another mint takes that slot first, this one is never mined and never pays"}));
+            }
+            let tx = inscribe_paying(node, &m, "application/json", body.as_bytes(), Some((price, pay_script)))?;
             let pick = format!("one of {left} left, picked by the block that takes it");
             finish(node, tx, send, json!({"id_at": 0, "launch": lid, "price": price, "pay": pay, "minted": minted, "left": left, "waiting": waiting, "pick": pick, "supply": supply}))
         }
