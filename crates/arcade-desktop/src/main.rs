@@ -315,15 +315,17 @@ fn open_app(app: tauri::AppHandle, id: String, title: String, frame: String, rin
         .map_err(|e| e.to_string())
 }
 
-/// Open an inscription's content (or a name's site page, /site/...) full size in its own window (the Explorer's ↗; Martin
-/// 2026-11-10): the page straight from this arcade's server, which serves it sandboxed (an
-/// opaque origin, scripts only). The window has no access to the arcade API (only the main
-/// window and app windows do). One window per address; opening it again brings it forward.
-#[tauri::command]
-fn open_content(app: tauri::AppHandle, url: String, title: String) -> Result<(), String> {
-    use std::hash::{Hash, Hasher};
-    use tauri::Manager;
-    let ok = url.strip_prefix("http://127.0.0.1:").and_then(|r| r.split_once('/')).is_some_and(|(port, path)| {
+/// A path word that is "." or "..", written out or percent-encoded ("%2e", any case): the webview folds those away,
+/// so the address opened would be another one than the address checked (review of PR 102, 2026-12-06).
+fn dot_segment(s: &str) -> bool {
+    let plain = s.replace("%2e", ".").replace("%2E", ".");
+    plain == "." || plain == ".."
+}
+
+/// Whether `url` is content of this arcade a content window may show: /content/<id>, /app|ord/<chain>/<id>, or a
+/// name's site page /site/<chain>/<name>[/path].
+fn content_url_ok(url: &str) -> bool {
+    url.strip_prefix("http://127.0.0.1:").and_then(|r| r.split_once('/')).is_some_and(|(port, path)| {
         let id_ok = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric());
         port.parse::<u16>().is_ok()
             && match path.split('/').collect::<Vec<_>>().as_slice() {
@@ -334,11 +336,22 @@ fn open_content(app: tauri::AppHandle, url: String, title: String) -> Result<(),
                     !chain.is_empty()
                         && chain.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
                         && !rest.is_empty()
-                        && rest.iter().all(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~%-".contains(&b)) && *s != "..")
+                        && rest.iter().all(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~%-".contains(&b)) && !dot_segment(s))
                 }
                 _ => false,
             }
-    });
+    })
+}
+
+/// Open an inscription's content (or a name's site page, /site/...) full size in its own window (the Explorer's ↗; Martin
+/// 2026-11-10): the page straight from this arcade's server, which serves it sandboxed (an
+/// opaque origin, scripts only). The window has no access to the arcade API (only the main
+/// window and app windows do). One window per address; opening it again brings it forward.
+#[tauri::command]
+fn open_content(app: tauri::AppHandle, url: String, title: String) -> Result<(), String> {
+    use std::hash::{Hash, Hasher};
+    use tauri::Manager;
+    let ok = content_url_ok(&url);
     if !ok {
         return Err("only content from this arcade opens here".into());
     }
@@ -410,6 +423,18 @@ fn save_file(app: tauri::AppHandle, name: String, data: String) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_content_window_opens_only_this_arcades_content() {
+        let at = |p: &str| content_url_ok(&format!("http://127.0.0.1:8420/{p}"));
+        assert!(at("content/abc123i0") && at("ord/doge/abc") && at("site/dgbtest/frog.dgb") && at("site/main/yours.mesh/about/us.html"));
+        assert!(at("site/main/yours.mesh/a..b/.well-known"), "dots inside a word are a file name's");
+        for bad in ["site/main/yours.mesh/..", "site/main/yours.mesh/../../rpc", "site/main/./x", "site/main/yours.mesh/%2e%2e/x", "site/main/yours.mesh/%2E./x",
+                    "site/main/yours.mesh/%2e", "site/main", "rpc", "site/Main/x", "site/main/a?b"] {
+            assert!(!at(bad), "{bad}");
+        }
+        assert!(!content_url_ok("http://evil.example/content/abc") && !content_url_ok("http://127.0.0.1:x/content/abc"));
+    }
 
     #[test]
     fn app_windows_ask_only_their_doors() {
