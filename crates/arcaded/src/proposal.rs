@@ -3,13 +3,25 @@
 //! This module builds that card from the chain, never from the page:
 //!
 //!   proposal.review {chain, kind, launch? | to + amount?, site?, site_chain?}  what would be sent, output by output,
-//!                   in plain words, with the fee, what you get and checks as trust colours. Nothing is sent.
-//!   proposal.send   {the same, client_ref?}                                    builds it again, checks again, sends.
+//!                   in plain words, with the fee, what you get, checks as trust colours and a `digest` of it all.
+//!                   Nothing is sent.
+//!   proposal.send   {the same, digest, client_ref?}                            builds it again, checks again, and
+//!                   sends only when what it built has the digest the review gave.
 //!
 //! kind "mint": one item of a launch, on ARCADE testnet (crate::arcnamesvc::mint_build: pays the launch's price to its
-//! payee, the item coin first) and on the coin testnets arcade_ledger::ordlaunch reads, where a free mint goes up
-//! through the chain's inscriber (crate::doginals; a priced one can't be built there yet). kind "pay": an amount to
-//! an address on any chain this wallet sends on (crate::coinsend: coins carrying an inscription stay out).
+//! payee, the item coin first) and on the coin testnets arcade_ledger::ordlaunch reads, where the mint goes up through
+//! the chain's inscriber (crate::doginals): a free one anywhere, a priced one on the Doginals chains (the last reveal
+//! pays the price; not built for Litecoin's taproot inscriptions yet). kind "pay": an amount to an address
+//! (crate::coinsend: coins carrying an inscription stay out).
+//!
+//! **Test chains only, for now** ([`test_chain`]; review of PRs 108-116, 2026-12-07): a page a person merely opened
+//! could put up a card paying any address on any chain the wallet sends on, with one click between it and real
+//! coins. Both commands refuse a chain with real coins before anything is read or built.
+//!
+//! **Send is bound to the review** ([`digest_of`]): the digest covers the chain, the kind, the launch, the payee, the
+//! amount or price, every output and the fee. proposal.send builds again and refuses when its digest differs from
+//! the one it was handed: a launch whose terms changed, a fee that rose, a different payee. It is exact: a fee that
+//! fell is a mismatch too (the change output differs with it), and the answer is to review again.
 //!
 //! Checks, as trust colours: green (checked), yellow (can't check, or the page names something its site's record
 //! doesn't), red (would pay but not count: sold out, more mints waiting than left, window shut, at the per-address
@@ -18,6 +30,42 @@
 use crate::node::Node;
 use arcade_chain::params::ChainParams;
 use serde_json::{json, Value};
+
+/// Whether `p` is a test chain: its coins are worth nothing. Decided as the wallet's key paths decide it
+/// (ChainParams::bip44_coin_type: "1 on every test chain", the ARCADE testnet and the regtests included), not by how
+/// the key is spelled.
+pub fn test_chain(p: &ChainParams) -> bool {
+    p.bip44_coin_type == 1
+}
+
+/// Proposals are on test chains only for now: the refusal for any other, said so a person can act on it.
+fn test_chains_only(p: &ChainParams) -> Result<(), String> {
+    if test_chain(p) {
+        return Ok(());
+    }
+    Err(format!("a page can ask to mint or pay on test chains only for now, and {} holds real coins: nothing was built or sent. To pay there yourself, use the Wallet tab's Send.", p.name))
+}
+
+/// What a review binds a send to: sha256 (hex) over the chain, kind, launch, payee, amount or price, every output
+/// (value and address, in order) and the fee, as the review shows them. Exact on purpose: any difference, a lower fee
+/// included, is a new thing to look at.
+pub fn digest_of(v: &Value) -> String {
+    let outs: Vec<Value> = v["outputs"].as_array().into_iter().flatten().map(|o| json!([o["n"], o["value"], o["address"]])).collect();
+    // An array, so the order of the fields is fixed whatever serde_json's map keeps.
+    let what = json!(["arcade proposal v1", v["chain"], v["kind"], v["launch"], v["to"], v["amount"], v["pay"], v["price"], outs, v["fee"]]);
+    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(what.to_string().as_bytes()))
+}
+
+/// proposal.send's check that what it built now (`v`) is what the person reviewed (`req.digest`).
+fn same_as_reviewed(req: &Value, v: &Value) -> Result<(), String> {
+    let Some(seen) = req["digest"].as_str().map(str::trim).filter(|d| !d.is_empty()) else {
+        return Err("not sent: digest required (the one proposal.review answered for exactly this). Review it first, then send with its digest.".into());
+    };
+    if !seen.eq_ignore_ascii_case(&digest_of(v)) {
+        return Err("not sent: what would be sent is no longer what you reviewed (the fee, an output, the payee or the price changed since). Review it again.".into());
+    }
+    Ok(())
+}
 
 fn check(level: &str, text: impl Into<String>) -> Value {
     json!({"level": level, "text": text.into()})
@@ -79,6 +127,11 @@ fn review_of(node: &Node, req: &Value) -> Result<(Value, Built), String> {
     let kind = req["kind"].as_str().unwrap_or("");
     let key = req["chain"].as_str().filter(|c| !c.is_empty()).ok_or("chain required")?;
     let p = crate::chains::find(key).ok_or_else(|| format!("unknown chain {key}"))?;
+    if !matches!(kind, "mint" | "pay") {
+        return Err("kind is mint or pay".into());
+    }
+    // Before anything is read or built (proposal.send comes through here too).
+    test_chains_only(p)?;
     let (site, mut checks) = asker(node, req);
     let mut v = json!({"kind": kind, "chain": p.key, "chain_name": p.name, "unit": crate::explorer::unit(p), "site": site, "outputs": [], "can_send": false});
     if crate::borrow::is_borrowed(p.key) {
@@ -95,6 +148,8 @@ fn review_of(node: &Node, req: &Value) -> Result<(Value, Built), String> {
     v["checks"] = json!(checks);
     if matches!(built, Built::None) {
         v["can_send"] = json!(false);
+    } else {
+        v["digest"] = json!(digest_of(&v));
     }
     Ok((v, built))
 }
@@ -311,7 +366,9 @@ fn pay(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, checks:
     let launch_pay = site["launch"].as_str().and_then(|l| crate::namesites::arc_names_chain().filter(|c| c.key == p.key)
         .and_then(|c| arcade_ledger::arcnames::launch_info(&node.chain, c.chain_no, l))).and_then(|t| t["pay"].as_str().map(String::from));
     if holder == Some(to) {
-        checks.push(check("green", "Pays the address that holds the site's name."));
+        // Yellow at most (review 2026-12-07): whoever made the site holds its name, so a site paying its own holder
+        // says who is paid, not that paying them is safe.
+        checks.push(check("yellow", "Pays the address that holds this site's name: the site pays itself. That says who gets it, not whether to trust them."));
     } else if launch_pay.as_deref() == Some(to) {
         checks.push(check("green", "Pays the payee of the launch the site's record names."));
     } else if site["name"].is_string() {
@@ -362,19 +419,24 @@ pub fn review(node: &Node, req: &Value) -> Result<Value, String> {
     review_of(node, req).map(|x| x.0)
 }
 
-/// Build again, check again, and send: refused when anything is red or it can't be built.
 /// What a mint gets, in words: nothing once none are left.
 fn gets(left: u64, title: Option<&str>) -> String {
     let of = title.map(|t| format!(" of {t}")).unwrap_or_default();
     if left == 0 { format!("Nothing: none are left{of}.") } else { format!("One of {left} left{of}, picked by the block that takes it.") }
 }
 
+/// Build again, check again, and send: refused when anything is red, when it can't be built, or when what it built
+/// isn't what the review's `digest` covers ([`same_as_reviewed`]).
 pub fn send(node: &Node, req: &Value) -> Result<Value, String> {
     let (v, built) = review_of(node, req)?;
     if v["level"] == "red" {
         let why: Vec<&str> = v["checks"].as_array().into_iter().flatten().filter(|c| c["level"] == "red").filter_map(|c| c["text"].as_str()).collect();
         return Err(format!("not sent: {}", why.join(" ")));
     }
+    if matches!(built, Built::None) {
+        return Err(format!("not sent: {}", v["why"].as_str().unwrap_or("it can't be built here")));
+    }
+    same_as_reviewed(req, &v)?;
     let p = crate::chains::find(v["chain"].as_str().unwrap_or("")).ok_or("unknown chain")?;
     let sent = match built {
         Built::Arc(tx, out) => crate::arcnamesvc::finish(node, tx, true, out)?,
@@ -405,6 +467,69 @@ mod tests {
         assert_eq!(coins(150_000_000), "1.5");
         assert_eq!(coins(1), "0.00000001");
         assert_eq!(coins(200_000_000), "2");
+    }
+
+    #[test]
+    fn a_proposal_on_a_chain_with_real_coins_is_refused_in_review_and_in_send() {
+        use arcade_chain::params::*;
+        for p in [&PEPECOIN_TEST, &DIGIBYTE_TEST, &LITECOIN_TEST, &PEPECOIN_REGTEST, &LITECOIN_REGTEST] {
+            assert!(test_chain(p) && test_chains_only(p).is_ok(), "{}", p.key);
+        }
+        for p in [&PEPECOIN_MAIN, &DOGECOIN_MAIN, &DIGIBYTE_MAIN, &LITECOIN_MAIN, &BITCOIN_MAIN] {
+            assert!(!test_chain(p), "{}", p.key);
+            assert!(test_chains_only(p).unwrap_err().contains("test chains only"), "{}", p.key);
+        }
+        // The ARCADE chain: its testnet is a test chain, its main network is not.
+        let arc = |test| arcade_arc::store::chain_params(if test { &arcade_arc::params::TESTNET } else { &arcade_arc::params::MAINNET }, &arcade_chain::Hash256::default());
+        assert!(test_chain(arc(true)) && !test_chain(arc(false)));
+        // Through the commands themselves, before anything is read or built: both kinds, review and send.
+        let t = crate::sitesvc::tests::setup();
+        for req in [
+            json!({"chain": "pep", "kind": "pay", "to": "PbvihBLgz6cFJnhYscevB4n3o85faXPG7D", "amount": 100_000_000u64, "digest": "00"}),
+            json!({"chain": "doge", "kind": "mint", "launch": format!("{}i0", "ab".repeat(32)), "digest": "00"}),
+        ] {
+            let e = review(&t.node, &req).unwrap_err();
+            assert!(e.contains("test chains only") && e.contains("real coins"), "{e}");
+            assert_eq!(send(&t.node, &req).unwrap_err(), e);
+        }
+    }
+
+    #[test]
+    fn send_refuses_what_differs_from_the_review_even_a_lower_fee() {
+        let reviewed = json!({"chain": "peptest", "kind": "pay", "to": "nPayee", "amount": 500, "fee": 100,
+            "outputs": [{"n": 0, "value": 500, "address": "nPayee", "what": "the payment"}, {"n": 1, "value": 400, "address": "nMine", "what": "change, back to this wallet"}]});
+        let d = digest_of(&reviewed);
+        assert_eq!(d.len(), 64);
+        let req = |d: &str| json!({"chain": "peptest", "kind": "pay", "to": "nPayee", "amount": 500, "digest": d});
+        assert!(same_as_reviewed(&req(&d), &reviewed).is_ok());
+        assert!(same_as_reviewed(&req(&d.to_uppercase()), &reviewed).is_ok());
+        // Words on the card aren't in it (they may be reworded); what is paid to whom is.
+        let mut reworded = reviewed.clone();
+        reworded["outputs"][0]["what"] = json!("the payment, in other words");
+        reworded["checks"] = json!([check("green", "x")]);
+        assert_eq!(digest_of(&reworded), d);
+        // No digest: review first.
+        assert!(same_as_reviewed(&json!({"chain": "peptest"}), &reviewed).unwrap_err().contains("digest required"));
+        assert!(same_as_reviewed(&req(" "), &reviewed).unwrap_err().contains("digest required"));
+        // Built again and different: a fee that rose, a fee that fell, another payee, amount, output, launch or price.
+        let differs = |edit: &dyn Fn(&mut Value)| {
+            let mut now = reviewed.clone();
+            edit(&mut now);
+            let e = same_as_reviewed(&req(&d), &now).unwrap_err();
+            assert!(e.contains("Review it again"), "{e}");
+        };
+        differs(&|v| v["fee"] = json!(101));
+        differs(&|v| v["fee"] = json!(99));
+        differs(&|v| v["to"] = json!("nOther"));
+        differs(&|v| v["amount"] = json!(501));
+        differs(&|v| v["chain"] = json!("dgbtest"));
+        differs(&|v| v["kind"] = json!("mint"));
+        differs(&|v| v["outputs"][0]["address"] = json!("nOther"));
+        differs(&|v| v["outputs"][1]["value"] = json!(399));
+        differs(&|v| { v["outputs"].as_array_mut().unwrap().pop(); });
+        differs(&|v| v["launch"] = json!("abi0"));
+        differs(&|v| v["price"] = json!(7));
+        differs(&|v| v["pay"] = json!("nOther"));
     }
 
     #[test]

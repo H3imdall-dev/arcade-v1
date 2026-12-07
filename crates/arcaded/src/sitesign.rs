@@ -32,13 +32,16 @@
 //!   the chain's). Bound by default: the text signed is `ARCADE ID signed message\nsite: <host>\nchain: <key>\n\n
 //!   <message>`, so a signature can't be replayed on another chain or site; the answer carries it as `signed` (verify
 //!   that). The old form (the message alone) only when the site asks (`legacy: true`), or for an old site (paired
-//!   without v=2, naming Dogecoin or the home key, no `v: 2` on the request); either is marked on the card.
+//!   without v=2, naming Dogecoin or the home key, no `v: 2` on the request); either is marked on the card. A message
+//!   that itself begins with the bound form's first line is never signed in the old form: it would be a bound
+//!   signature for a site and chain of the asker's choosing.
 //! - "psbt"/"psbts": shown in that chain's addresses and units (`id.sign_pending`: the coins it signs, every output,
 //!   the fee, and whether a signed coin carries an inscription, checked with this arcade's ord index or the mesh's).
 //!   Every coin it signs must be that chain's: where this arcade keeps or borrows the chain, each must be unspent
-//!   there (green), else it is refused; the home chain is always checked so. Where it can't read the chain: yellow
-//!   "can't check", said on the card and still signable. Dogecoin keeps old sites working: a coin not found is red on
-//!   the card, not refused.
+//!   there (green), else it is refused; the home chain is always checked so. Where it can't read the chain it is
+//!   refused (chains on one coin type share a key, so a site could name a chain nobody here reads while the PSBT
+//!   spends a sibling chain's coins). Dogecoin alone keeps old sites working, as it always signed: not read here,
+//!   yellow "can't check" on the card; read here, a coin not found is red on the card, not refused.
 //! The app takes its paired sites' request boxes every few seconds, shows each one, and `id.sign_decide {id, ok}`
 //! signs it and answers ({..., chain}), or says no.
 //!
@@ -328,7 +331,11 @@ fn paired_address(node: &Node, p: &Value, c: &ChainParams) -> Result<String, Str
 /// signature made for one site and chain can't be used on another. "legacy": the message alone (the old form), only
 /// when the site asks (`legacy: true`); "legacy-old-site": a site paired without v=2 that names Dogecoin or the home
 /// key, as such sites always were. Either legacy form is marked on the card.
-fn message_form(p: &Value, req: &Value, c: &ChainParams, home: &ChainParams, message: &str) -> (String, &'static str, &'static str) {
+///
+/// A legacy message that begins with the bound form's first line is refused (review of PRs 108-116, 2026-12-07): both
+/// forms are signed under the same prefix with the same key, so a site could ask for the old form of
+/// "ARCADE ID signed message\nsite: good.example\nchain: dgb\n\n<nonce>" and hold a bound signature for another site.
+fn message_form(p: &Value, req: &Value, c: &ChainParams, home: &ChainParams, message: &str) -> Result<(String, &'static str, &'static str), String> {
     let prefix = prefix_of(c);
     let new_site = p["v"].as_u64().unwrap_or(1) >= 2 || req["v"].as_u64().unwrap_or(1) >= 2;
     let form = if req["legacy"] == true {
@@ -339,11 +346,18 @@ fn message_form(p: &Value, req: &Value, c: &ChainParams, home: &ChainParams, mes
         "bound"
     };
     if form == "bound" {
-        (format!("ARCADE ID signed message\nsite: {}\nchain: {}\n\n{message}", p["host"].as_str().unwrap_or(""), c.key), prefix, form)
-    } else {
-        (message.to_string(), prefix, form)
+        return Ok((format!("{BOUND_HEADER}\nsite: {}\nchain: {}\n\n{message}", p["host"].as_str().unwrap_or(""), c.key), prefix, form));
     }
+    // Leading blanks and letter case too: a careless verifier might take a near copy.
+    let start = message.trim_start();
+    if start.get(..BOUND_HEADER.len()).is_some_and(|h| h.eq_ignore_ascii_case(BOUND_HEADER)) {
+        return Err(format!("this message begins \"{BOUND_HEADER}\", the first line of a message bound to a site and chain: it is never signed in the old form (it could pass for another site's sign-in). The site should ask without legacy, or sign other text."));
+    }
+    Ok((message.to_string(), prefix, form))
 }
+
+/// The first line of every bound message ([`message_form`]).
+const BOUND_HEADER: &str = "ARCADE ID signed message";
 
 fn post(base: &str, cmd: &str, body: &Value) -> Result<Value, String> {
     let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(15)).redirects(0).user_agent("arcade-id/1.0").build();
@@ -573,7 +587,7 @@ fn preview(node: &Node, p: &Value, req: &Value) -> Result<Value, String> {
             }
             let c = signer_of(req, home)?;
             let mut v = base(c)?;
-            let (text, prefix, form) = message_form(p, req, c, home, m);
+            let (text, prefix, form) = message_form(p, req, c, home, m)?;
             v["kind"] = json!("message");
             v["message"] = json!(m);
             v["signed_text"] = json!(text);
@@ -675,10 +689,14 @@ fn psbt_preview(node: &Node, p: &Value, req: &Value, chain: &'static ChainParams
     // Every coin it signs must be this chain's: a transaction of another chain shown in this one's units would mislead
     // (two chains on the same coin type share a key). Where this arcade keeps or borrows the chain it checks each coin
     // is unspent there (green) and refuses one that isn't; the home chain is always checked, as before. Where it can't
-    // read the chain: yellow, said on the card. Dogecoin keeps its old way for old sites: a coin not found is red on
-    // the card, not refused.
+    // read the chain it refuses (review of PRs 108-116, 2026-12-07: a site could name a test chain nobody here reads
+    // while the PSBT spends a sibling chain's coins, held by the same key). Dogecoin keeps its old way for old sites:
+    // not read here, yellow on the card (it was never checked before); read here, a coin not found is red, not refused.
     let home = node.ledger_home();
     let readable = chain.key == home.key || crate::chains::kept(node, chain) || crate::borrow::is_borrowed(chain.key) || crate::arcsvc::own(chain);
+    if !readable && chain.key != DOGECOIN_MAIN.key {
+        return Err(format!("this arcade doesn't keep or borrow {0}, so it can't check that the coins this asks you to sign are {0} coins (another chain's coins can be held by the same key): not signed. Install or borrow {0} in the Chains tab, then ask the site again.", chain.name));
+    }
     let mut checks: Vec<(usize, &'static str)> = Vec::new();
     for (i, _, _) in &list {
         let v = ps.input(*i);
@@ -788,7 +806,7 @@ pub fn decide(node: &Node, id: &str, ok: bool) -> R {
     let signed: R = match x.req["type"].as_str().unwrap_or("") {
         "message" => signer_of(&x.req, home).and_then(|c| {
             let key = k.on(c)?;
-            let (text, prefix, form) = message_form(&p, &x.req, c, home, x.req["message"].as_str().unwrap_or(""));
+            let (text, prefix, form) = message_form(&p, &x.req, c, home, x.req["message"].as_str().unwrap_or(""))?;
             Ok(json!({"id": x.asked, "ok": true, "signature": arcade_wallet::keys::signmessage(&key.0, prefix, &text), "address": key.2,
                       "chain": c.key, "prefix": prefix, "signed": text, "form": form}))
         }),
@@ -1016,7 +1034,7 @@ mod tests {
         let old_site = json!({"host": "old.example"});
         let req = json!({"type": "message", "message": "nonce 42"});
         // A new site: bound, with the chain's own prefix.
-        let (text, prefix, form) = message_form(&new_site, &req, &DIGIBYTE_TEST, home, "nonce 42");
+        let (text, prefix, form) = message_form(&new_site, &req, &DIGIBYTE_TEST, home, "nonce 42").unwrap();
         assert_eq!(form, "bound");
         assert_eq!(text, "ARCADE ID signed message\nsite: shop.example\nchain: dgbtest\n\nnonce 42");
         assert_eq!(prefix, "DigiByte Signed Message:\n");
@@ -1024,21 +1042,81 @@ mod tests {
         let sig = arcade_wallet::keys::signmessage(&key.0, prefix, &text);
         assert!(arcade_wallet::keys::verifymessage(&key.2, &sig, prefix, &text));
         assert!(!arcade_wallet::keys::verifymessage(&key.2, &sig, prefix, "nonce 42"), "not the bare message");
-        let (other_site, ..) = message_form(&json!({"host": "evil.example", "v": 2}), &req, &DIGIBYTE_TEST, home, "nonce 42");
+        let (other_site, ..) = message_form(&json!({"host": "evil.example", "v": 2}), &req, &DIGIBYTE_TEST, home, "nonce 42").unwrap();
         assert!(!arcade_wallet::keys::verifymessage(&key.2, &sig, prefix, &other_site), "not another site's");
-        let (other_chain, p2, _) = message_form(&new_site, &req, &LITECOIN_MAIN, home, "nonce 42");
+        let (other_chain, p2, _) = message_form(&new_site, &req, &LITECOIN_MAIN, home, "nonce 42").unwrap();
         assert_ne!(other_chain, text);
         assert_eq!(p2, "Litecoin Signed Message:\n");
         // A chain whose prefix this app doesn't know: ARCADE's, still bound.
-        let (_, p3, f3) = message_form(&new_site, &req, &arcade_chain::params::BELLSCOIN_MAIN, home, "x");
+        let (_, p3, f3) = message_form(&new_site, &req, &arcade_chain::params::BELLSCOIN_MAIN, home, "x").unwrap();
         assert_eq!((p3, f3), (crate::siteid::ARCADE_MAGIC, "bound"));
         // Old sites keep the old form for Dogecoin and the home key; marked.
-        assert_eq!(message_form(&old_site, &req, &DOGECOIN_MAIN, home, "nonce 42"), ("nonce 42".into(), "Dogecoin Signed Message:\n", "legacy-old-site"));
-        assert_eq!(message_form(&old_site, &req, home, home, "nonce 42"), ("nonce 42".into(), crate::siteid::ARCADE_MAGIC, "legacy-old-site"));
+        assert_eq!(message_form(&old_site, &req, &DOGECOIN_MAIN, home, "nonce 42").unwrap(), ("nonce 42".into(), "Dogecoin Signed Message:\n", "legacy-old-site"));
+        assert_eq!(message_form(&old_site, &req, home, home, "nonce 42").unwrap(), ("nonce 42".into(), crate::siteid::ARCADE_MAGIC, "legacy-old-site"));
         // An old site naming a new chain is bound; v: 2 on a request binds; legacy only when asked.
-        assert_eq!(message_form(&old_site, &req, &DIGIBYTE_TEST, home, "n").2, "bound");
-        assert_eq!(message_form(&old_site, &json!({"v": 2}), &DOGECOIN_MAIN, home, "n").2, "bound");
-        assert_eq!(message_form(&new_site, &json!({"legacy": true}), &DIGIBYTE_TEST, home, "n"), ("n".into(), "DigiByte Signed Message:\n", "legacy"));
+        assert_eq!(message_form(&old_site, &req, &DIGIBYTE_TEST, home, "n").unwrap().2, "bound");
+        assert_eq!(message_form(&old_site, &json!({"v": 2}), &DOGECOIN_MAIN, home, "n").unwrap().2, "bound");
+        assert_eq!(message_form(&new_site, &json!({"legacy": true}), &DIGIBYTE_TEST, home, "n").unwrap(), ("n".into(), "DigiByte Signed Message:\n", "legacy"));
+    }
+
+    #[test]
+    fn a_legacy_message_can_not_pass_for_a_bound_one() {
+        use arcade_chain::params::DIGIBYTE_MAIN;
+        let home = arctest();
+        let evil = json!({"host": "evil.example", "v": 2});
+        let old_evil = json!({"host": "evil.example"});
+        // What good.example's verifier checks for a sign-in on DigiByte:
+        let (good, prefix, _) = message_form(&json!({"host": "good.example", "v": 2}), &json!({}), &DIGIBYTE_MAIN, home, "nonce 42").unwrap();
+        // evil.example asks for exactly that text in the old form (the same prefix and key would sign it): refused,
+        // whether it says legacy or is an old site on Dogecoin or the home key.
+        assert_eq!(prefix, prefix_of(&DIGIBYTE_MAIN));
+        let e = message_form(&evil, &json!({"legacy": true}), &DIGIBYTE_MAIN, home, &good).unwrap_err();
+        assert!(e.contains("never signed in the old form"), "{e}");
+        assert!(message_form(&old_evil, &json!({}), &DOGECOIN_MAIN, home, &good).is_err());
+        assert!(message_form(&old_evil, &json!({}), home, home, &good).is_err());
+        // Near copies a careless verifier might take, too.
+        assert!(message_form(&evil, &json!({"legacy": true}), &DIGIBYTE_MAIN, home, &format!("\n {good}")).is_err());
+        assert!(message_form(&evil, &json!({"legacy": true}), &DIGIBYTE_MAIN, home, &good.to_lowercase()).is_err());
+        // Asked for bound, the same text is only wrapped again: evil.example's own site stays in what is signed.
+        let (wrapped, _, form) = message_form(&evil, &json!({}), &DIGIBYTE_MAIN, home, &good).unwrap();
+        assert_eq!(form, "bound");
+        assert!(wrapped.starts_with("ARCADE ID signed message\nsite: evil.example\nchain: dgb\n\n") && wrapped != good);
+        // An ordinary legacy message still signs, also one that merely mentions the words, or isn't on a char boundary.
+        assert!(message_form(&evil, &json!({"legacy": true}), &DIGIBYTE_MAIN, home, "Sign in to evil: ARCADE ID signed message").is_ok());
+        assert!(message_form(&evil, &json!({"legacy": true}), &DIGIBYTE_MAIN, home, "ARCADE ID signed messag\u{e9}\u{e9}").is_ok());
+    }
+
+    #[test]
+    fn a_psbt_on_a_chain_this_arcade_can_not_read_is_refused() {
+        use arcade_chain::params::DIGIBYTE_TEST;
+        let t = crate::sitesvc::tests::setup();
+        let k = keys_of(WORDS, t.p, arcade_app::Paths::Shared).unwrap();
+        let key = k.on(&DIGIBYTE_TEST).unwrap();
+        let mine = psbt::p2pkh(&key.1);
+        let prev = tx_bytes(&[([1u8; 32], 0, &[])], &[(100_000_000, mine.clone())]);
+        let ptxid = arcade_chain::Tx::parse(&prev).unwrap().txid.0;
+        let unsigned = tx_bytes(&[(ptxid, 0, &[])], &[(90_000_000, mine.clone())]);
+        let mut b = b"psbt\xff".to_vec();
+        kv(&mut b, &[0x00], &unsigned);
+        b.push(0);
+        kv(&mut b, &[0x00], &prev);
+        b.push(0);
+        b.push(0);
+        let pairing = json!({"host": "shop.example", "v": 2, "address": k.doge.2, "chains": {"dgbtest": {"address": key.2}}, "home": {"chain": t.p.key, "address": k.home.2}});
+        // The key itself would sign it (the same key holds coins on every test chain)...
+        assert!(sign_one(&req(&b, None), &key.0, &key.1).is_ok());
+        // ...so a chain not kept or borrowed here is refused before a card is made, in words a person can act on.
+        let e = psbt_preview(&t.node, &pairing, &req(&b, None), &DIGIBYTE_TEST).unwrap_err();
+        assert!(e.contains("doesn't keep or borrow DigiByte testnet") && e.contains("Chains tab"), "{e}");
+        let batch = json!({"type": "psbts", "chain": "dgbtest", "psbts": [req(&b, None)]});
+        assert_eq!(preview(&t.node, &pairing, &batch).unwrap_err(), e);
+        let mut one = req(&b, None);
+        one["type"] = json!("psbt");
+        one["chain"] = json!("dgbtest");
+        assert_eq!(preview(&t.node, &pairing, &one).unwrap_err(), e);
+        // The home chain is read here: the same PSBT gets as far as the coin check (the coin isn't one of its coins).
+        let e = psbt_preview(&t.node, &pairing, &req(&b, None), t.p).unwrap_err();
+        assert!(!e.contains("doesn't keep or borrow"), "{e}");
     }
 
     #[test]
