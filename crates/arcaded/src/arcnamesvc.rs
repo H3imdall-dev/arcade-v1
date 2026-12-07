@@ -60,13 +60,18 @@ fn me(node: &Node) -> Result<Me, String> {
 
 const FEE_PER_KB: u64 = 2 * arcade_arc::params::MIN_FEE_PER_KB;
 
+/// The fee `tx`'s size costs at this wallet's rate (what a review shows before sending).
+pub(crate) fn fee_of(tx: &arcade_chain::Tx) -> u64 {
+    arcade_wallet::tx::fee_for_size(crate::namesites::arc_names_chain().unwrap_or(&arcade_chain::params::PEPECOIN_TEST), tx.raw.len() as u64, FEE_PER_KB)
+}
+
 /// Send (or only quote) `tx`.
 pub(crate) fn finish(node: &Node, tx: arcade_chain::Tx, send: bool, mut out: Value) -> Result<Value, String> {
     out["txid"] = json!(tx.txid.to_hex());
     out["size"] = json!(tx.raw.len());
     out["sent"] = json!(false);
     // Before sending: the fee its size costs at this wallet's rate (what the Review shows).
-    out["fee"] = json!(arcade_wallet::tx::fee_for_size(crate::namesites::arc_names_chain().unwrap_or(&arcade_chain::params::PEPECOIN_TEST), tx.raw.len() as u64, FEE_PER_KB));
+    out["fee"] = json!(fee_of(&tx));
     if send {
         let (txid, fee) = crate::ownwait::send_arc(node, &tx)?;
         out["txid"] = json!(txid.to_hex());

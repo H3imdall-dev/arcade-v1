@@ -173,12 +173,12 @@ fn mint_arc(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, ch
     let own = arcade_ledger::address::script_for_address(p, me.as_deref().unwrap_or("")).unwrap_or_default();
     let mut paid = 0u64;
     let rows: Vec<Value> = tx.outputs.iter().enumerate().map(|(n, o)| {
-        let addr = arcade_ledger::address::address_of(&o.script_pubkey, p);
+        let addr = arcade_ledger::address::wallet_address_of(&o.script_pubkey, p);
         let what = if arcade_ledger::arcnames::inline(&o.script_pubkey).is_some() {
             "the mint itself (data on the chain, carries no coins)"
         } else if n == 0 && o.script_pubkey == own {
             "your new item's coin, to this wallet"
-        } else if o.script_pubkey == pay_script {
+        } else if o.script_pubkey == pay_script && (paid < price || o.script_pubkey != own) {
             paid += o.value;
             "the price, to the launch's payee"
         } else if o.script_pubkey == own {
@@ -200,7 +200,7 @@ fn mint_arc(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, ch
     }
     inscribed_checks(node, p, &tx, out["slot"].as_u64().map(|_| 1usize), checks);
     v["outputs"] = json!(rows);
-    v["fee"] = out["fee"].clone();
+    v["fee"] = json!(crate::arcnamesvc::fee_of(&tx));
     v["left"] = out["left"].clone();
     v["waiting"] = out["waiting"].clone();
     v["slot"] = out["slot"].clone();
@@ -304,7 +304,7 @@ fn pay(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, checks:
     let own: Vec<Vec<u8>> = crate::coinsend::own_scripts(node, p).map(|x| x.into_iter().map(|(_, s)| s).collect()).unwrap_or_default();
     let mut paid = 0;
     let rows: Vec<Value> = tx.outputs.iter().enumerate().map(|(n, o)| {
-        let what = if o.script_pubkey == to_script {
+        let what = if o.script_pubkey == to_script && (paid < amount || !own.contains(&o.script_pubkey)) {
             paid += o.value;
             "the payment"
         } else if own.contains(&o.script_pubkey) {
@@ -312,7 +312,7 @@ fn pay(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, checks:
         } else {
             "to an address this card doesn't know"
         };
-        out_row(n, o.value, arcade_ledger::address::address_of(&o.script_pubkey, p), what)
+        out_row(n, o.value, arcade_ledger::address::wallet_address_of(&o.script_pubkey, p), what)
     }).collect();
     if paid < amount {
         checks.push(check("red", "The payment output is short of the amount asked."));
@@ -351,9 +351,10 @@ pub fn send(node: &Node, req: &Value) -> Result<Value, String> {
         Built::Inscribe(body) => crate::doginals::inscribe(node, p.key, "application/json", &body, None, None, &crate::doginals::Extra::of(&json!({})))?,
         Built::None => return Err(format!("not sent: {}", v["why"].as_str().unwrap_or("it can't be built here"))),
     };
-    let txid = sent["txid"].as_str().map(String::from)
-        .or_else(|| sent["txids"][0].as_str().map(String::from))
-        .or_else(|| sent["id"].as_str().map(|i| i.split('i').next().unwrap_or("").to_string()));
+    // A mint's txid is its item's (an inscription's reveal, not its commit).
+    let txid = sent["id"].as_str().and_then(|i| i.split('i').next()).filter(|t| t.len() == 64).map(String::from)
+        .or_else(|| sent["txid"].as_str().map(String::from))
+        .or_else(|| sent["txids"][0].as_str().map(String::from));
     Ok(json!({"sent": true, "chain": p.key, "kind": v["kind"], "txid": txid, "id": sent["id"], "fee": sent["fee"], "review": v}))
 }
 
