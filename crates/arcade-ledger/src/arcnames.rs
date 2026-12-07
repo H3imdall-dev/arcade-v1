@@ -82,6 +82,16 @@ pub fn runs_on(p: &ChainParams) -> bool {
     p.key == "arctest"
 }
 
+/// Whether these items are SHOWN or written anywhere: no (2026-12-07). The user's rule is one kind of inscription per
+/// chain, with names, sites, collections and launches as indexes over it; these inline/blob "items" were a second kind
+/// (PR 98), so every view (Browse, the Explorer, .arcade names, the Wallet) and every writer leaves them alone until
+/// .arcade names are read over Arcade inscriptions (INSC). The index still runs ([`runs_on`]) so the wallet keeps
+/// never spending a coin that carries one (arcaded ordsafe).
+pub fn shown(p: &ChainParams) -> bool {
+    let _ = p;
+    false
+}
+
 /// The data of an `OP_RETURN <one push>` script.
 fn pushed(script: &[u8]) -> Option<&[u8]> {
     let (&op, rest) = script.split_first()?;
