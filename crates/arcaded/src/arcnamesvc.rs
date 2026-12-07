@@ -300,9 +300,11 @@ pub(crate) fn mint_build(node: &Node, lid: &str) -> Result<(arcade_chain::Tx, Va
         return Err(format!("all {supply} are minted{}: a mint now could pay and get nothing", if waiting > 0 { format!(" or waiting for a block ({waiting} waiting, {} left)", supply - minted) } else { String::new() }));
     }
     if let Some(per) = t["per"].as_u64() {
-        let mine = arcnames::mints(&node.chain, m.p.chain_no, lid, 0, usize::MAX).iter().filter(|x| x["owner"].as_str() == Some(m.address.as_str())).count() as u64;
+        // Held, plus this wallet's mints still waiting: each counts once a block takes it, so one more would pay for nothing.
+        let mine = arcnames::mints(&node.chain, m.p.chain_no, lid, 0, usize::MAX).iter().filter(|x| x["owner"].as_str() == Some(m.address.as_str())).count() as u64
+            + arcade_ledger::address::script_for_address(m.p, &m.address).map(|s| waiting_mints_to(lid, &s)).unwrap_or(0);
         if mine >= per {
-            return Err(format!("this launch allows {per} per address, and this wallet holds {mine}"));
+            return Err(format!("this launch allows {per} per address, and this wallet has {mine} (held or waiting for a block)"));
         }
     }
     let price = t["price"].as_u64().unwrap_or(0);
