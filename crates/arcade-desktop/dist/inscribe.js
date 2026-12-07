@@ -20,7 +20,7 @@ const INSC = (() => {
   const FEEDS = { doge: { name: "DogeFeed", coin: "DOGE", chain: "Dogecoin" }, dgb: { name: "DigiFeed", coin: "DGB", chain: "DigiByte" },
     dgbtest: { name: "DigiFeed", coin: "DGB", chain: "DigiByte testnet" } };
   const feedHere = () => FEEDS[st.chain];
-  const st = { mesh: false, view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map(), feedNext: null, feedBusy: false };
+  const st = { mesh: false, view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map(), feedNext: null, feedBusy: false, feedDrawn: null };
   // Pictures inscribed from this window, kept here (small ones in this browser too): a borrowed chain's index may
   // not be readable here, and the picture is the file that was sent.
   const OWN = "arcade.insc.pics";
@@ -72,6 +72,7 @@ const INSC = (() => {
 
   function show(v) {
     st.view = v;
+    if (v === "feed") st.feedDrawn = null; // opening Feed loads it fresh
     document.querySelectorAll("#inscribe .insc-view").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
     for (const x of ["inscribe", "jobs", "mine", "feed"]) $("insc-v-" + x).hidden = x !== v;
     refresh();
@@ -391,6 +392,7 @@ const INSC = (() => {
 
   async function drawFeed() {
     const box = $("insc-v-feed");
+    st.feedDrawn = st.chain;
     if (!box) return;
     // A coin with no feed: say so and offer the feed coins here.
     const fd = feedHere();
@@ -461,7 +463,9 @@ const INSC = (() => {
     try {
       if (st.view === "jobs") await drawJobs();
       if (st.view === "mine") await drawMine();
-      if (st.view === "feed") await drawFeed();
+      // The 4-second tick must not redraw the Feed: that rebuilt the composer and threw away what was being typed.
+      // It is drawn on opening, on another coin, and after a post, like, reply or tip.
+      if (st.view === "feed" && st.feedDrawn !== st.chain) await drawFeed();
     } catch (e) { say("insc-msg", e.message, true); }
   }
 
