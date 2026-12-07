@@ -38,9 +38,11 @@
 //!
 //! **Dunes** (Dogecoin, docs/DUNES.md) live on coins too: a plain send of a coin holding dunes hands them to
 //! whoever gets the coin's value. So on Dogecoin a coin is also left out when it holds dunes, as this arcade's dunes
-//! index knows, or a waiting transaction that made it carries a dunestone or spends one that holds some. Where the
-//! dunes index is kept here but hasn't read a coin's block yet, the coin is left out whatever its size; where it
-//! isn't kept at all, a coin nobody can check follows the inscriptions' size rule ([`free_to_spend`]).
+//! index knows, or a waiting transaction that made it carries a dunestone or spends one that holds some, or any
+//! arcade keeping the dunes index says it does. A coin nobody can check (this arcade's dunes index hasn't read its
+//! block yet, or isn't kept here and fewer than two arcades vouch for the coin) follows the inscriptions' size rule
+//! ([`free_to_spend`]): dunes sit on coins of 0.001, so a coin of 0.01 or less stays out and a bigger one is spent
+//! with a caution in the send's preview ([`dune_view`], [`caution`]).
 
 use crate::node::Node;
 use crate::shares::Trust;
@@ -84,6 +86,50 @@ pub enum Held {
     Unknown,
 }
 
+/// The most waiting transactions one walk reads (see [`Walk`]).
+const WALK_MOST: usize = 20_000;
+
+/// One walk back through the waiting transactions behind a list of coins: each transaction's verdict is worked out
+/// once and remembered, and the walk reads at most [`WALK_MOST`] of them; past that every coin is Unknown (so a
+/// small one stays out of sends and nothing is vouched for to another arcade).
+///
+/// Review of PR 105 (2026-12-07): the walks went over every input of every waiting transaction again each time they
+/// met it, to depth 25. A diamond-shaped chain in the pool (each transaction spending two outputs of the one before)
+/// cost about 2^25 visits per coin, and any peer could ask for 500 coins at once through the public
+/// `explorer.ord_outpoints` and `explorer.dune_outpoints`.
+struct Walk {
+    /// Per waiting transaction: its verdict, and how deep in the walk it was worked out.
+    seen: HashMap<arcade_chain::Hash256, (Held, u32)>,
+    left: usize,
+}
+
+impl Walk {
+    fn new() -> Walk {
+        Walk { seen: HashMap::new(), left: WALK_MOST }
+    }
+
+    /// The verdict already worked out for waiting transaction `id`. A Yes or No is final; an Unknown may only be the
+    /// depth limit cutting the walk short, so it counts only when it was reached from at least as far back.
+    fn known(&self, id: &arcade_chain::Hash256, depth: u32) -> Option<Held> {
+        self.seen.get(id).and_then(|(v, at)| (*v != Held::Unknown || *at <= depth).then_some(*v))
+    }
+
+    fn keep(&mut self, id: arcade_chain::Hash256, depth: u32, v: Held) {
+        if self.known(&id, depth).is_none() {
+            self.seen.insert(id, (v, depth));
+        }
+    }
+
+    /// One more waiting transaction to read: false once the walk has read its share.
+    fn step(&mut self) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
+
 /// How far this arcade's own ord index has read chain `p` (None: not kept here, or borrowed).
 fn local_ord(node: &Node, p: &ChainParams) -> Option<u32> {
     if crate::borrow::is_borrowed(p.key) {
@@ -102,7 +148,7 @@ fn local_ord(node: &Node, p: &ChainParams) -> Option<u32> {
 
 /// What this arcade itself knows of a coin: from its ord index (read past the coin's block)
 /// and its pool.
-fn here_at(node: &Node, p: &ChainParams, start: u32, read_to: Option<u32>, op: &OutPoint, depth: u32) -> Held {
+fn here_at(node: &Node, p: &ChainParams, start: u32, read_to: Option<u32>, op: &OutPoint, depth: u32, w: &mut Walk) -> Held {
     if let Ok(Some(coin)) = node.chain.coin(p, op) {
         if coin.height < start {
             return Held::No; // made before any inscription could be
@@ -116,27 +162,35 @@ fn here_at(node: &Node, p: &ChainParams, start: u32, read_to: Option<u32>, op: &
             _ => Held::Unknown,
         };
     }
-    // A waiting transaction's coin.
+    // A waiting transaction's coin: every coin of one transaction has the same answer, worked out once a walk.
     if depth > DEPTH {
+        return Held::Unknown;
+    }
+    if let Some(v) = w.known(&op.txid, depth) {
+        return v;
+    }
+    if !w.step() {
         return Held::Unknown;
     }
     // (Or one this arcade sent through the lenders of a chain it borrows.)
     let waiting = node.chain.mempool_tx(p.chain_no, &op.txid).ok().flatten().and_then(|raw| Tx::parse_with(&raw, &p.format).ok())
         .or_else(|| crate::borrow::is_borrowed(p.key).then(|| crate::borrow::pool_txs(p).into_iter().find(|t| t.txid == op.txid)).flatten());
-    let Some(tx) = waiting else {
-        return Held::Unknown;
+    let v = match waiting {
+        Some(tx) => pooled(node, p, start, read_to, &tx, depth, w),
+        None => Held::Unknown,
     };
-    pooled(node, p, start, read_to, &tx, depth)
+    w.keep(op.txid, depth, v);
+    v
 }
 
 /// Whether a waiting transaction's coins carry an inscription: it makes one, or spends one.
-fn pooled(node: &Node, p: &ChainParams, start: u32, read_to: Option<u32>, tx: &Tx, depth: u32) -> Held {
+fn pooled(node: &Node, p: &ChainParams, start: u32, read_to: Option<u32>, tx: &Tx, depth: u32, w: &mut Walk) -> Held {
     if tx.inputs.first().is_some_and(|i| ord::genesis_ctype(&i.script_sig, ord::dialect(p)).is_some()) {
         return Held::Yes;
     }
     let mut all = Held::No;
     for i in &tx.inputs {
-        match here_at(node, p, start, read_to, &i.prevout, depth + 1) {
+        match here_at(node, p, start, read_to, &i.prevout, depth + 1, w) {
             Held::Yes => return Held::Yes,
             Held::Unknown => all = Held::Unknown,
             Held::No => {}
@@ -149,7 +203,7 @@ fn pooled(node: &Node, p: &ChainParams, start: u32, read_to: Option<u32>, tx: &T
 
 /// What this arcade's own .arcade names index knows of a coin: `read_to` is how far it has read (None: not kept
 /// here), `waiting` finds a waiting transaction by its txid.
-fn item_at(node: &Node, p: &ChainParams, read_to: Option<u32>, waiting: &dyn Fn(&arcade_chain::Hash256) -> Option<Tx>, op: &OutPoint, depth: u32) -> Held {
+fn item_at(node: &Node, p: &ChainParams, read_to: Option<u32>, waiting: &dyn Fn(&arcade_chain::Hash256) -> Option<Tx>, op: &OutPoint, depth: u32, w: &mut Walk) -> Held {
     use arcade_ledger::arcnames;
     if let Ok(Some(coin)) = node.chain.coin(p, op) {
         // What rides on a coin is decided by the transaction that made it, and never changes while it is unspent.
@@ -171,14 +225,25 @@ fn item_at(node: &Node, p: &ChainParams, read_to: Option<u32>, waiting: &dyn Fn(
     if tx.outputs.iter().any(|o| arcnames::inline(&o.script_pubkey).is_some()) {
         return Held::Yes;
     }
+    // What its item output carries is worked out once a walk ([`Walk`]).
+    if let Some(v) = w.known(&op.txid, depth) {
+        return v;
+    }
+    if !w.step() {
+        return Held::Unknown;
+    }
     let mut all = Held::No;
     for i in &tx.inputs {
-        match item_at(node, p, read_to, waiting, &i.prevout, depth + 1) {
-            Held::Yes => return Held::Yes,
+        match item_at(node, p, read_to, waiting, &i.prevout, depth + 1, w) {
+            Held::Yes => {
+                all = Held::Yes;
+                break;
+            }
             Held::Unknown => all = Held::Unknown,
             Held::No => {}
         }
     }
+    w.keep(op.txid, depth, all);
     all
 }
 
@@ -199,7 +264,8 @@ pub fn item_verdicts(node: &Node, p: &ChainParams, coins: &[OutPoint]) -> Vec<He
         pool.get_or_init(crate::arcsvc::pool_txs).iter().find(|t| t.txid == *id).cloned()
             .or_else(|| node.chain.mempool_tx(p.chain_no, id).ok().flatten().and_then(|raw| Tx::parse_with(&raw, &p.format).ok()))
     };
-    coins.iter().map(|op| item_at(node, p, read_to, &waiting, op, 0)).collect()
+    let mut w = Walk::new();
+    coins.iter().map(|op| item_at(node, p, read_to, &waiting, op, 0, &mut w)).collect()
 }
 
 /// `coins` without the ones that carry, or may carry, a .arcade item (frozen coins and inscriptions are other
@@ -338,9 +404,10 @@ pub fn answer(node: &Node, p: &ChainParams, req: &Value) -> Result<Value, String
     // And, for each confirmed coin that carries some, which ones and where in the coin they sit: what an arcade that
     // only borrows the chain sends an inscription by (crate::ordsend, borrowed = installed, batch 6).
     let mut on = serde_json::Map::new();
+    let mut w = Walk::new();
     for s in req["outpoints"].as_array().ok_or("give outpoints: [\"txid:vout\"]")?.iter().take(500).filter_map(|x| x.as_str()) {
         let Some(op) = parse_op(s) else { continue };
-        match here_at(node, p, start, Some(read_to), &op, 0) {
+        match here_at(node, p, start, Some(read_to), &op, 0, &mut w) {
             Held::Yes => {
                 held.push(s);
                 let list = ord::on_coin_at(&node.chain, p, &op);
@@ -373,26 +440,44 @@ pub fn ord_free(node: &Node, p: &'static ChainParams, coins: Vec<Utxo>) -> Vec<U
     coins.into_iter().zip(verdicts).filter(|(u, v)| free_to_spend_on(p, *v, u.value)).map(|(u, _)| u).collect()
 }
 
-/// What is known of each coin of `coins` (in order), as [`keep_free`] decides by it: from this
-/// arcade's own ord index and pool, else the mesh; where .arcade items are read, from the names index
-/// ([`item_verdicts`]); and on Dogecoin from the dunes index ([`dune_verdicts`]): the most careful of them. All No on
-/// chains with none.
-pub fn verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo]) -> Vec<Held> {
-    let ord = ord_verdicts(node, p, coins);
-    let dunes = dune_verdicts(node, p, coins);
-    let ord: Vec<Held> = ord.into_iter().zip(dunes).map(|(a, b)| both(a, b)).collect();
-    if !arcade_ledger::arcnames::runs_on(p) {
-        return ord;
+/// What is known of one coin: whether it carries an inscription or a .arcade item (`ord`), and what is known of
+/// dunes on it (`dunes`; on Dogecoin only). [`keep_free`] decides by the more careful of the two ([`View::held`]);
+/// coin control (crate::coinctl) tells them apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct View {
+    pub ord: Held,
+    pub dunes: DuneView,
+}
+
+impl View {
+    pub fn held(&self) -> Held {
+        both(self.ord, self.dunes.held)
     }
-    let items = item_verdicts(node, p, &coins.iter().map(|u| u.outpoint).collect::<Vec<_>>());
-    ord.into_iter().zip(items).map(|(a, b)| both(a, b)).collect()
+}
+
+/// What is known of each coin of `coins` (in order): from this arcade's own ord index and pool, else the mesh; where
+/// .arcade items are read, from the names index ([`item_verdicts`]); and on Dogecoin from the dunes index
+/// ([`dune_views`]). The mesh is asked at most once for inscriptions and once for dunes.
+pub fn views(node: &Node, p: &'static ChainParams, coins: &[Utxo]) -> Vec<View> {
+    let mut ord = ord_verdicts(node, p, coins);
+    if arcade_ledger::arcnames::runs_on(p) {
+        let items = item_verdicts(node, p, &coins.iter().map(|u| u.outpoint).collect::<Vec<_>>());
+        ord = ord.into_iter().zip(items).map(|(a, b)| both(a, b)).collect();
+    }
+    ord.into_iter().zip(dune_views(node, p, coins)).map(|(ord, dunes)| View { ord, dunes }).collect()
+}
+
+/// What is known of each coin of `coins` (in order), as [`keep_free`] decides by it: the most careful of what
+/// [`views`] found. All No on chains with no inscriptions, items or dunes.
+pub fn verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo]) -> Vec<Held> {
+    views(node, p, coins).iter().map(View::held).collect()
 }
 
 // ---------------- dunes ----------------
 
 /// How far this arcade's own dunes index has read chain `p`: None when it isn't kept here (or
 /// the chain is borrowed), Some(None) when kept but nothing read yet.
-fn local_dunes(node: &Node, p: &ChainParams) -> Option<Option<u32>> {
+pub(crate) fn local_dunes(node: &Node, p: &ChainParams) -> Option<Option<u32>> {
     if crate::borrow::is_borrowed(p.key) {
         return None;
     }
@@ -408,7 +493,7 @@ fn local_dunes(node: &Node, p: &ChainParams) -> Option<Option<u32>> {
 }
 
 /// Whether a coin holds dunes, as this arcade's dunes index and pool know.
-fn dune_here(node: &Node, p: &ChainParams, read_to: Option<Option<u32>>, op: &OutPoint, depth: u32) -> Held {
+fn dune_here(node: &Node, p: &ChainParams, read_to: Option<Option<u32>>, op: &OutPoint, depth: u32, w: &mut Walk) -> Held {
     if let Ok(Some(coin)) = node.chain.coin(p, op) {
         if coin.height < arcade_ledger::dunes::START_DOGE {
             return Held::No;
@@ -422,21 +507,35 @@ fn dune_here(node: &Node, p: &ChainParams, read_to: Option<Option<u32>>, op: &Ou
             _ => Held::Unknown,
         };
     }
+    // A waiting transaction's coin: every coin of one transaction has the same answer, worked out once a walk.
     if depth > DEPTH {
+        return Held::Unknown;
+    }
+    if let Some(v) = w.known(&op.txid, depth) {
+        return v;
+    }
+    if !w.step() {
         return Held::Unknown;
     }
     let waiting = node.chain.mempool_tx(p.chain_no, &op.txid).ok().flatten().and_then(|raw| Tx::parse_with(&raw, &p.format).ok())
         .or_else(|| crate::borrow::is_borrowed(p.key).then(|| crate::borrow::pool_txs(p).into_iter().find(|t| t.txid == op.txid)).flatten());
-    let Some(tx) = waiting else {
-        return Held::Unknown;
+    let v = match waiting {
+        Some(tx) => dune_pooled(node, p, read_to, &tx, depth, w),
+        None => Held::Unknown,
     };
+    w.keep(op.txid, depth, v);
+    v
+}
+
+/// Whether a waiting transaction's coins hold dunes: it carries a dunestone, or spends a coin that holds some.
+fn dune_pooled(node: &Node, p: &ChainParams, read_to: Option<Option<u32>>, tx: &Tx, depth: u32, w: &mut Walk) -> Held {
     // A dunestone may put dunes on any of its outputs (a send's change, a mint, an etching).
-    if arcade_ledger::dunes::Dunestone::from_tx(&tx).is_some() {
+    if arcade_ledger::dunes::Dunestone::from_tx(tx).is_some() {
         return Held::Yes;
     }
     let mut all = Held::No;
     for i in &tx.inputs {
-        match dune_here(node, p, read_to, &i.prevout, depth + 1) {
+        match dune_here(node, p, read_to, &i.prevout, depth + 1, w) {
             Held::Yes => return Held::Yes,
             Held::Unknown => all = Held::Unknown,
             Held::No => {}
@@ -445,46 +544,100 @@ fn dune_here(node: &Node, p: &ChainParams, read_to: Option<Option<u32>>, op: &Ou
     all
 }
 
-/// Per coin of `coins` (in order): whether it holds dunes. All No off Dogecoin. Where the dunes
-/// index is kept here, a coin it can't tell about yet counts as holding some (kept out whatever
-/// its size); where it isn't kept, such a coin is Unknown.
-pub fn dune_verdicts(node: &Node, p: &ChainParams, coins: &[Utxo]) -> Vec<Held> {
-    if p.net != "doge" {
-        return vec![Held::No; coins.len()];
-    }
-    let read_to = local_dunes(node, p);
-    let mut v: Vec<Held> = coins.iter().map(|u| dune_here(node, p, read_to, &u.outpoint, 0)).collect();
-    // What this arcade can't tell: the arcades keeping the dunes index, asked as for inscriptions (docs/DUNES.md
-    // extras; the same trust rules: two that agree green, one yellow, disagreement red and held).
-    let heard_into = |v: &mut Vec<Held>| {
-        for (h, u) in v.iter_mut().zip(coins) {
-            if *h == Held::Unknown {
-                if let Some((yes, _)) = dune_heard(p.chain_no, &u.outpoint) {
-                    *h = if yes { Held::Yes } else { Held::No };
-                }
-            }
-        }
-    };
-    heard_into(&mut v);
-    let ask: Vec<OutPoint> = coins.iter().zip(&v).filter(|(_, h)| **h == Held::Unknown).map(|(u, _)| u.outpoint).collect();
-    if !ask.is_empty() {
-        dune_ask_mesh(node, p, &ask);
-        heard_into(&mut v);
-    }
-    // Kept here but behind, and nobody could tell: held whatever its size.
-    v.into_iter().map(|h| if h == Held::Unknown && read_to.is_some() { Held::Yes } else { h }).collect()
+/// What is known of dunes on one coin: `held`, and how well that is backed. A coin whose `held` is Unknown follows
+/// the inscriptions' size rule ([`free_to_spend`]): spent when bigger than 0.01 (dunes sit on coins of 0.001), with
+/// a caution in the send's preview by `trust` (yellow: one arcade said it holds none; grey: nobody could tell).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DuneView {
+    pub held: Held,
+    pub trust: Trust,
 }
 
-/// What the arcades keeping the dunes index said of coins (kept for this run, as [`HEARD`] for inscriptions).
-static DUNE_HEARD: Mutex<Option<HashMap<(u16, OutPoint), (bool, Trust)>>> = Mutex::new(None);
+/// The rule for one coin (review of PR 105, 2026-12-07). `local`: what this arcade's own dunes index and pool say;
+/// `kept`: the dunes index is kept here; `heard`: what the mesh said (holds dunes, how well backed), if anything.
+///
+/// - This arcade's own word stands, whatever anyone else says.
+/// - "Holds dunes" is believed from any one arcade (and from arcades that disagree): the coin stays out.
+/// - "Holds none" is never taken from the mesh where the index is kept here: this arcade waits for its own index
+///   (before, one answer from any one arcade freed a 0.001 coin whose dunes then went to the payee of a plain send).
+/// - Where the index isn't kept, "holds none" frees a coin only from two independent arcades that agree. From one
+///   alone it stays Unknown (yellow).
+pub fn dune_view(local: Held, kept: bool, heard: Option<(bool, Trust)>) -> DuneView {
+    match (local, heard) {
+        (Held::Unknown, Some((true, t))) => DuneView { held: Held::Yes, trust: t },
+        (Held::Unknown, Some((false, Trust::Green))) if !kept => DuneView { held: Held::No, trust: Trust::Green },
+        (Held::Unknown, Some((false, Trust::Yellow))) if !kept => DuneView { held: Held::Unknown, trust: Trust::Yellow },
+        (Held::Unknown, _) => DuneView { held: Held::Unknown, trust: Trust::Grey },
+        (v, _) => DuneView { held: v, trust: Trust::Green },
+    }
+}
 
-fn dune_heard(c: u16, op: &OutPoint) -> Option<(bool, Trust)> {
-    DUNE_HEARD.lock().unwrap().as_ref().and_then(|m| m.get(&(c, *op)).copied())
+/// Whether asking the mesh about a coin this arcade can't tell about could change what a send does with it. Where
+/// the index is kept here, a small coin stays out whatever the mesh says ("holds none" isn't taken, see
+/// [`dune_view`]), so nobody is asked and no send waits for it.
+fn dune_worth_asking(kept: bool, value: u64) -> bool {
+    !kept || value > POSTAGE_MAX
+}
+
+/// Per coin of `coins` (in order): what is known of dunes on it ([`dune_view`]). All "none" off Dogecoin. The mesh
+/// is asked at most once a call, only about coins whose answer could matter ([`dune_worth_asking`]) and that nobody
+/// was asked about in the last [`DUNE_HEARD_SECS`].
+pub fn dune_views(node: &Node, p: &ChainParams, coins: &[Utxo]) -> Vec<DuneView> {
+    if p.net != "doge" {
+        return vec![DuneView { held: Held::No, trust: Trust::Green }; coins.len()];
+    }
+    let read_to = local_dunes(node, p);
+    let kept = read_to.is_some();
+    let mut w = Walk::new();
+    let local: Vec<Held> = coins.iter().map(|u| dune_here(node, p, read_to, &u.outpoint, 0, &mut w)).collect();
+    let ask: Vec<OutPoint> = coins.iter().zip(&local)
+        .filter(|(u, l)| **l == Held::Unknown && dune_worth_asking(kept, u.value) && dune_heard(p.chain_no, &u.outpoint).is_none())
+        .map(|(u, _)| u.outpoint).collect();
+    if !ask.is_empty() {
+        dune_ask_mesh(node, p, &ask);
+    }
+    coins.iter().zip(local).map(|(u, l)| dune_view(l, kept, dune_heard(p.chain_no, &u.outpoint).flatten())).collect()
+}
+
+/// Per coin of `coins` (in order): whether it holds dunes ([`dune_views`]' `held`).
+pub fn dune_verdicts(node: &Node, p: &ChainParams, coins: &[Utxo]) -> Vec<Held> {
+    dune_views(node, p, coins).into_iter().map(|v| v.held).collect()
+}
+
+/// How long what the mesh said of a coin's dunes is kept, "nobody could tell" included: a send's preview and the
+/// send itself (and coin control's list) ask once between them, not for [`ASK_MS`] each.
+const DUNE_HEARD_SECS: u64 = 300;
+
+/// What the arcades keeping the dunes index said of coins, and when: Some((holds dunes, how well backed)), or None
+/// when they were asked and none could tell.
+#[allow(clippy::type_complexity)]
+static DUNE_HEARD: Mutex<Option<HashMap<(u16, OutPoint), (Option<(bool, Trust)>, std::time::Instant)>>> = Mutex::new(None);
+
+/// What was heard of a coin lately: None when nobody was asked in the last [`DUNE_HEARD_SECS`], Some(None) when
+/// they were and none could tell.
+fn dune_heard(c: u16, op: &OutPoint) -> Option<Option<(bool, Trust)>> {
+    DUNE_HEARD.lock().unwrap().as_ref().and_then(|m| m.get(&(c, *op)).filter(|(_, at)| at.elapsed().as_secs() < DUNE_HEARD_SECS).map(|(v, _)| *v))
+}
+
+fn dune_heard_put(c: u16, said: impl IntoIterator<Item = (OutPoint, Option<(bool, Trust)>)>) {
+    let mut g = DUNE_HEARD.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > HEARD_MOST {
+        m.retain(|_, (_, at)| at.elapsed().as_secs() < DUNE_HEARD_SECS);
+        if m.len() > HEARD_MOST {
+            m.clear();
+        }
+    }
+    let now = std::time::Instant::now();
+    for (op, v) in said {
+        m.insert((c, op), (v, now));
+    }
 }
 
 /// Ask the arcades keeping chain `p`'s dunes index whether coins hold dunes (explorer.dune_outpoints): up to
 /// ASK_MOST independent ones at once, their verdicts compared as for inscriptions. Arcades that don't know dunes
-/// aren't asked (they don't list the index); an answer naming neither held nor free leaves a coin unknown.
+/// aren't asked (they don't list the index). Every coin asked about is noted ([`DUNE_HEARD`]), also when no arcade
+/// could tell, so the next call doesn't wait for the same coins again.
 fn dune_ask_mesh(node: &Node, p: &ChainParams, ops: &[OutPoint]) {
     let Some(p) = crate::chains::find(p.key) else { return };
     if ops.is_empty() || crate::shares::index_holders(node, p.net, "dunes").is_empty() {
@@ -494,6 +647,8 @@ fn dune_ask_mesh(node: &Node, p: &ChainParams, ops: &[OutPoint]) {
     if FAILED.lock().unwrap().iter().any(|(c, at)| *c == p.chain_no && at.elapsed().as_secs() < 60) {
         return;
     }
+    // (An arcade answers for 500 coins a question.)
+    let ops = &ops[..ops.len().min(500)];
     let list: Vec<String> = ops.iter().map(|o| format!("{}:{}", o.txid.to_hex(), o.vout)).collect();
     let q = json!({"chain": p.key, "outpoints": list});
     let answers = crate::shares::ask_explorer_each(node, p, "dunes", "explorer.dune_outpoints", &q, ASK_MOST, ASK_MS);
@@ -501,34 +656,110 @@ fn dune_ask_mesh(node: &Node, p: &ChainParams, ops: &[OutPoint]) {
         let mut f = FAILED.lock().unwrap();
         f.retain(|(c, _)| *c != p.chain_no);
         f.push((p.chain_no, std::time::Instant::now()));
-        return;
     }
-    let mut g = DUNE_HEARD.lock().unwrap();
-    let m = g.get_or_insert_with(HashMap::new);
-    if m.len() > HEARD_MOST {
-        m.clear();
+    let counted = tally(&answers, ops);
+    let said: Vec<(OutPoint, Option<(bool, Trust)>)> = ops
+        .iter()
+        .map(|op| {
+            let (held, free) = counted.get(op).copied().unwrap_or((0, 0));
+            let v = mesh_verdict(held, free);
+            if v.is_some_and(|(_, t)| t == Trust::Red) {
+                let _ = node.app.event("wallet", &format!("arcades disagree whether coin {}:{} on {} holds dunes ({held} say yes, {free} no); it stays out of sends", op.txid.to_hex(), op.vout, p.name));
+            }
+            (*op, v.map(|(h, t)| (h == Held::Yes, t)))
+        })
+        .collect();
+    dune_heard_put(p.chain_no, said);
+}
+
+/// Where the check of a coin's dunes stands here, for a caution or an error: how far this arcade's own Dunes index
+/// has read, or that it keeps none.
+fn dunes_progress(node: &Node, p: &ChainParams) -> String {
+    let tip = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height);
+    let of = tip.map(|t| format!(" of {t}")).unwrap_or_default();
+    match local_dunes(node, p) {
+        Some(Some(h)) => format!("the Dunes index here has read to block {h}{of}"),
+        Some(None) => format!("the Dunes index here hasn't read a block yet{of}"),
+        None => format!("this arcade keeps no Dunes index for {} (add it in Chains & Coins), and fewer than two arcades on the mesh could vouch for them", p.name),
     }
-    for (op, (held, free)) in tally(&answers, ops) {
-        let Some((v, trust)) = mesh_verdict(held, free) else { continue };
-        if trust == Trust::Red {
-            let _ = node.app.event("wallet", &format!("arcades disagree whether coin {}:{} on {} holds dunes ({held} say yes, {free} no); it stays out of sends", op.txid.to_hex(), op.vout, p.name));
+}
+
+/// Why coins of `coins` (a wallet's, before [`keep_free`]) are kept out of a send on Dogecoin for dunes, for the
+/// error of a send that came up short: the ones holding dunes, and the small ones nobody could check, with where
+/// this arcade's Dunes index stands. None when no coin is kept out for dunes.
+pub fn dunes_held_note(node: &Node, p: &ChainParams, coins: &[Utxo]) -> Option<String> {
+    if p.net != "doge" {
+        return None;
+    }
+    let views = dune_views(node, p, coins);
+    let holding = views.iter().filter(|v| v.held == Held::Yes).count();
+    let maybe = views.iter().zip(coins).filter(|(v, u)| v.held == Held::Unknown && u.value <= POSTAGE_MAX).count();
+    let mut out = Vec::new();
+    if holding > 0 {
+        out.push(format!("{holding} coin(s) holding dunes are kept out of plain sends (send dunes from Tokens → Dunes)"));
+    }
+    if maybe > 0 {
+        out.push(format!("{maybe} coin(s) of 0.01 {} or less are kept back because they may hold dunes: {}", crate::explorer::unit(p), dunes_progress(node, p)));
+    }
+    (!out.is_empty()).then(|| out.join("; "))
+}
+
+/// The dunes on one coin a send is about to spend on purpose (an inscription's coin: crate::ordsend, a swap's lock):
+/// what is known ([`dune_view`]) and, where this arcade's own index has read them, which ("12.5 NAME", ...).
+pub fn dunes_on(node: &Node, p: &ChainParams, coin: &Utxo) -> (DuneView, Vec<String>) {
+    let view = dune_views(node, p, std::slice::from_ref(coin))[0];
+    let mut names = Vec::new();
+    if view.held == Held::Yes && local_dunes(node, p).is_some() {
+        for (id, n) in arcade_ledger::dunes::balances_on(&node.chain, p.chain_no, &coin.outpoint) {
+            let e = arcade_ledger::dunes::entry(&node.chain, p.chain_no, id);
+            let name = e.as_ref().map(|e| arcade_ledger::dunes::spaced_name(e.dune, e.spacers)).unwrap_or_else(|| arcade_ledger::dunes::id_text(id));
+            names.push(format!("{} {name}", crate::dunesend::units_text(n, e.map(|e| e.divisibility).unwrap_or(0))));
         }
-        m.insert((p.chain_no, op), (v == Held::Yes, trust));
+    }
+    (view, names)
+}
+
+/// The caution for dunes on the coins a send spends ([`caution`]): none when this arcade's own index (or, where it
+/// keeps none, two arcades that agree) says they hold none.
+fn dune_caution(node: &Node, p: &ChainParams, spent: &[OutPoint]) -> Option<Value> {
+    if p.net != "doge" {
+        return None;
+    }
+    let read_to = local_dunes(node, p);
+    let mut w = Walk::new();
+    let worst = spent
+        .iter()
+        .map(|op| {
+            let v = dune_view(dune_here(node, p, read_to, op, 0, &mut w), read_to.is_some(), dune_heard(p.chain_no, op).flatten());
+            match v.held {
+                Held::No => Trust::Green,
+                // (Coins holding dunes stay out of sends, so none is ever spent.)
+                Held::Yes => Trust::Red,
+                Held::Unknown => v.trust,
+            }
+        })
+        .max()?;
+    match worst {
+        Trust::Green => None,
+        Trust::Yellow => Some(crate::shares::caution(worst, "Only one arcade vouched that these coins hold no dunes; they are spent because they are bigger than the coins dunes sit on (0.01). If this wallet holds dunes, double-check before sending.")),
+        Trust::Grey => Some(crate::shares::caution(worst, &format!("These coins couldn't be checked for dunes ({}); they are spent because they are bigger than the coins dunes sit on (0.01). If this wallet holds dunes, double-check before sending.", dunes_progress(node, p)))),
+        Trust::Red => Some(crate::shares::caution(worst, "These coins hold dunes, or arcades disagree whether they do. Don't send: a plain send hands the dunes to whoever is paid.")),
     }
 }
 
 /// explorer.dune_outpoints {chain, outpoints: ["txid:vout"]}: which of the coins hold dunes, as this arcade's own
 /// dunes index and pool know ({held, free}; coins it can't tell are in neither). Asked by arcades that don't keep the
-/// index, or whose index is behind (see [`dune_verdicts`]).
+/// index, or whose index is behind (see [`dune_views`]).
 pub fn dune_answer(node: &Node, p: &ChainParams, req: &Value) -> Result<Value, String> {
     if p.net != "doge" {
         return Ok(json!({"held": [], "free": req["outpoints"]}));
     }
     let Some(read_to) = local_dunes(node, p) else { return Err(format!("the dunes index is not on {}; add it in Chains & Coins", p.name)) };
     let (mut held, mut free) = (Vec::new(), Vec::new());
+    let mut w = Walk::new();
     for s in req["outpoints"].as_array().ok_or("give outpoints: [\"txid:vout\"]")?.iter().take(500).filter_map(|x| x.as_str()) {
         let Some(op) = parse_op(s) else { continue };
-        match dune_here(node, p, Some(read_to), &op, 0) {
+        match dune_here(node, p, Some(read_to), &op, 0, &mut w) {
             Held::Yes => held.push(s),
             Held::No => free.push(s),
             Held::Unknown => {}
@@ -544,7 +775,8 @@ pub(crate) fn ord_verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo])
         return vec![v; coins.len()];
     };
     let read_to = local_ord(node, p);
-    let mut verdicts: Vec<Held> = coins.iter().map(|u| here_at(node, p, start, read_to, &u.outpoint, 0)).collect();
+    let mut w = Walk::new();
+    let mut verdicts: Vec<Held> = coins.iter().map(|u| here_at(node, p, start, read_to, &u.outpoint, 0, &mut w)).collect();
     // Kept: a waiting coin found free (this arcade's own change) stays known once it confirms,
     // also where no ord index can be read. This arcade's own word: green.
     {
@@ -583,6 +815,12 @@ pub(crate) fn ord_verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo])
 /// over 0.01 nobody could read). None when this arcade's own index, or two or more independent
 /// arcades, vouch for every coin (green), and on chains without inscriptions.
 pub fn caution(node: &Node, p: &ChainParams, spent: &[OutPoint]) -> Option<Value> {
+    // On Dogecoin also for dunes ([`dune_caution`]): the more serious of the two, both notes kept.
+    crate::shares::worse_caution(ord_caution(node, p, spent), dune_caution(node, p, spent))
+}
+
+/// The inscriptions' and .arcade items' part of [`caution`].
+fn ord_caution(node: &Node, p: &ChainParams, spent: &[OutPoint]) -> Option<Value> {
     // .arcade items: a coin the names index here couldn't speak for is spent only when it is bigger than the coins
     // names sit on; said before Send.
     if arcade_ledger::arcnames::runs_on(p) && item_verdicts(node, p, spent).contains(&Held::Unknown) {
@@ -599,9 +837,10 @@ pub fn caution(node: &Node, p: &ChainParams, spent: &[OutPoint]) -> Option<Value
     }
     let start = ord::ord_start(p)?;
     let read_to = local_ord(node, p);
+    let mut w = Walk::new();
     let worst = spent
         .iter()
-        .map(|op| match here_at(node, p, start, read_to, op, 0) {
+        .map(|op| match here_at(node, p, start, read_to, op, 0, &mut w) {
             Held::Unknown => heard(p.chain_no, op).map(|(_, t)| t).unwrap_or(Trust::Grey),
             _ => Trust::Green,
         })
@@ -822,7 +1061,7 @@ mod tests {
         t.node.chain.set_indexed_to(c, arcade_ledger::dunes::INDEX, Some(3)).unwrap();
         let read = local_dunes(&t.node, p);
         assert_eq!(read, Some(Some(3)));
-        assert_eq!(dune_here(&t.node, p, read, &big.outpoint, 0), Held::No, "below the dunes' first block it is never asked");
+        assert_eq!(dune_here(&t.node, p, read, &big.outpoint, 0, &mut Walk::new()), Held::No, "below the dunes' first block it is never asked");
         assert!(arcade_ledger::dunes::carries(&t.node.chain, c, &big.outpoint).unwrap());
         // A waiting transaction carrying a dunestone: its coins hold dunes, kept out whatever their size.
         let mut stone = vec![0x6a, 1, b'D', 2];
@@ -832,6 +1071,188 @@ mod tests {
         let change = Utxo { outpoint: OutPoint { txid: ours.txid, vout: 1 }, value: 40 * 100_000_000, script: a.clone() };
         assert_eq!(dune_verdicts(&t.node, p, &[change.clone()]), vec![Held::Yes]);
         assert!(keep_free(&t.node, p, vec![change]).is_empty(), "a dune send's change stays out of plain sends");
+    }
+
+    /// The test chain as Dogecoin (dunes are asked about), with the home index list given.
+    fn as_doge(t: &crate::sitesvc::tests::T, indexes: &str) -> &'static ChainParams {
+        let mut q = t.p.clone();
+        q.net = "doge";
+        t.node.app.store.write(|w| w.put(arcade_app::META, b"home_indexes", indexes.as_bytes())).unwrap();
+        Box::leak(Box::new(q))
+    }
+
+    /// A coin of a transaction this arcade has never seen (so its own index and pool can't tell), named by `tag`.
+    fn unseen(tag: u8, value: u64) -> Utxo {
+        Utxo { outpoint: OutPoint { txid: arcade_chain::Hash256([tag; 32]), vout: 0 }, value, script: vec![0x51] }
+    }
+
+    /// What the mesh said of a coin's dunes, as the ask keeps it.
+    fn say(c: u16, u: &Utxo, dunes: Option<(bool, Trust)>) {
+        dune_heard_put(c, [(u.outpoint, dunes)]);
+    }
+
+    /// Whether the dunes side lets a send spend the coin (inscriptions are the other tests').
+    fn dunes_let_go(t: &crate::sitesvc::tests::T, p: &'static ChainParams, u: &Utxo) -> bool {
+        free_to_spend_on(p, dune_verdicts(&t.node, p, std::slice::from_ref(u))[0], u.value)
+    }
+
+    #[test]
+    fn the_dune_rule() {
+        let v = |held, trust| DuneView { held, trust };
+        for kept in [true, false] {
+            // This arcade's own word stands, whatever the mesh said.
+            assert_eq!(dune_view(Held::Yes, kept, Some((false, Trust::Green))), v(Held::Yes, Trust::Green));
+            assert_eq!(dune_view(Held::No, kept, Some((true, Trust::Green))), v(Held::No, Trust::Green));
+            // "Holds dunes" from anyone keeps the coin out.
+            assert_eq!(dune_view(Held::Unknown, kept, Some((true, Trust::Yellow))).held, Held::Yes);
+            assert_eq!(dune_view(Held::Unknown, kept, Some((true, Trust::Red))).held, Held::Yes);
+            assert_eq!(dune_view(Held::Unknown, kept, None), v(Held::Unknown, Trust::Grey));
+        }
+        // The index kept here: "holds none" is never taken from the mesh, from one arcade or from three.
+        assert_eq!(dune_view(Held::Unknown, true, Some((false, Trust::Yellow))), v(Held::Unknown, Trust::Grey));
+        assert_eq!(dune_view(Held::Unknown, true, Some((false, Trust::Green))), v(Held::Unknown, Trust::Grey));
+        // Not kept: two arcades that agree free a coin; one alone doesn't.
+        assert_eq!(dune_view(Held::Unknown, false, Some((false, Trust::Green))), v(Held::No, Trust::Green));
+        assert_eq!(dune_view(Held::Unknown, false, Some((false, Trust::Yellow))), v(Held::Unknown, Trust::Yellow));
+        // Nobody is asked about a small coin where the index is kept: no answer could free it.
+        assert!(!dune_worth_asking(true, POSTAGE_MAX));
+        assert!(dune_worth_asking(true, POSTAGE_MAX + 1));
+        assert!(dune_worth_asking(false, 100_000));
+    }
+
+    /// Review of PR 105 (2026-12-07), finding 1: with the Dunes index here still building, one arcade answering
+    /// "free" for a 0.001 coin holding dunes let wallet.send spend it, and the dunes went to the payee.
+    #[test]
+    fn a_free_from_the_mesh_never_unlocks_a_coin_while_the_index_here_is_behind() {
+        let t = crate::sitesvc::tests::setup();
+        let p = as_doge(&t, r#"["addresses","messages","dunes"]"#);
+        let c = p.chain_no;
+        t.node.chain.add_indexer(c, std::sync::Arc::new(arcade_ledger::dunes::DunesIndexer)).unwrap();
+        t.node.chain.set_indexed_to(c, arcade_ledger::dunes::INDEX, Some(1)).unwrap();
+        let (small, big) = (unseen(0xd1, 100_000), unseen(0xd2, 5 * 100_000_000));
+        for said in [Some((false, Trust::Yellow)), Some((false, Trust::Green)), None] {
+            say(c, &small, said);
+            say(c, &big, said);
+            assert_eq!(dune_verdicts(&t.node, p, &[small.clone(), big.clone()]), vec![Held::Unknown, Held::Unknown], "{said:?}");
+            let kept: Vec<u64> = keep_free(&t.node, p, vec![small.clone(), big.clone()]).iter().map(|u| u.value).collect();
+            assert_eq!(kept, vec![big.value], "{said:?}: the dune-sized coin stays out; the big one may go");
+            assert!(!dunes_let_go(&t, p, &small) && dunes_let_go(&t, p, &big));
+            // ... and the big one's send says its dunes couldn't be checked, and where the index stands.
+            let warn = dune_caution(&t.node, p, &[big.outpoint]).expect("a caution");
+            assert_eq!(warn["level"], "grey", "{said:?}");
+            assert!(warn["note"].as_str().unwrap().contains("the Dunes index here has read to block 1 of 2"), "{warn}");
+            assert!(caution(&t.node, p, &[big.outpoint]).unwrap()["note"].as_str().unwrap().contains("checked for dunes"), "the send's caution carries it");
+        }
+        // "Holds dunes" from one arcade is enough to keep a coin of any size out.
+        say(c, &big, Some((true, Trust::Yellow)));
+        assert!(keep_free(&t.node, p, vec![big.clone()]).is_empty());
+        // The send that comes up short is told why, with the index's progress.
+        say(c, &big, None);
+        let note = dunes_held_note(&t.node, p, &[small.clone(), big.clone()]).expect("a note");
+        assert!(note.contains("1 coin(s) of 0.01") && note.contains("may hold dunes") && note.contains("read to block 1 of 2"), "{note}");
+        assert!(!note.contains("inscription"), "{note}");
+    }
+
+    /// Finding 1, where the Dunes index isn't kept: "holds none" frees a coin only from two arcades that agree; one
+    /// arcade's word leaves a small coin out and puts a yellow caution on a big one. Finding 2: a coin nobody could
+    /// check is spendable when it is bigger than the coins dunes sit on, with a grey caution.
+    #[test]
+    fn without_the_dunes_index_a_coin_is_freed_by_two_arcades_only() {
+        let t = crate::sitesvc::tests::setup();
+        let p = as_doge(&t, r#"["addresses","messages"]"#);
+        let c = p.chain_no;
+        assert_eq!(local_dunes(&t.node, p), None);
+        let (small, big) = (unseen(0xd3, 100_000), unseen(0xd4, 5 * 100_000_000));
+        let free = |u: &Utxo| dunes_let_go(&t, p, u);
+        // Nobody could tell.
+        say(c, &small, None);
+        say(c, &big, None);
+        assert!(!free(&small) && free(&big));
+        assert!(keep_free(&t.node, p, vec![small.clone()]).is_empty());
+        let warn = dune_caution(&t.node, p, &[big.outpoint]).expect("a caution");
+        assert_eq!(warn["level"], "grey");
+        assert!(warn["note"].as_str().unwrap().contains("couldn't be checked for dunes"), "{warn}");
+        let note = dunes_held_note(&t.node, p, &[small.clone(), big.clone()]).expect("a note");
+        assert!(note.contains("may hold dunes") && note.contains("keeps no Dunes index"), "{note}");
+        // One arcade says free.
+        say(c, &small, Some((false, Trust::Yellow)));
+        say(c, &big, Some((false, Trust::Yellow)));
+        assert!(!free(&small) && free(&big));
+        assert!(keep_free(&t.node, p, vec![small.clone()]).is_empty(), "one arcade's word doesn't free a dune-sized coin");
+        assert_eq!(dune_caution(&t.node, p, &[big.outpoint]).unwrap()["level"], "yellow");
+        // Two agree: free, nothing to caution.
+        say(c, &small, Some((false, Trust::Green)));
+        say(c, &big, Some((false, Trust::Green)));
+        assert!(free(&small) && free(&big));
+        assert!(dune_caution(&t.node, p, &[small.outpoint, big.outpoint]).is_none());
+        assert!(dunes_held_note(&t.node, p, &[small.clone(), big.clone()]).is_none());
+        // They disagree, or one says it holds dunes: out, whatever its size.
+        say(c, &big, Some((true, Trust::Red)));
+        assert!(!free(&big) && keep_free(&t.node, p, vec![big.clone()]).is_empty());
+    }
+
+    /// Finding 2: what the mesh said of a coin, "nobody could tell" included, is kept a few minutes, so a send's
+    /// preview and the send itself don't each wait for the same coins; and off Dogecoin nothing changes.
+    #[test]
+    fn a_coin_nobody_could_tell_about_is_not_asked_about_again_at_once() {
+        let t = crate::sitesvc::tests::setup();
+        let p = as_doge(&t, r#"["addresses","messages"]"#);
+        let c = p.chain_no;
+        let coin = unseen(0xd5, 5 * 100_000_000);
+        assert_eq!(dune_heard(c, &coin.outpoint), None, "never asked");
+        dune_heard_put(c, [(coin.outpoint, None)]);
+        assert_eq!(dune_heard(c, &coin.outpoint), Some(None), "asked, and nobody could tell: not asked again for now");
+        // An answer older than DUNE_HEARD_SECS is forgotten (where this machine has been up that long).
+        if let Some(old) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(DUNE_HEARD_SECS + 1)) {
+            DUNE_HEARD.lock().unwrap().as_mut().unwrap().insert((c, coin.outpoint), (Some((false, Trust::Green)), old));
+            assert_eq!(dune_heard(c, &coin.outpoint), None);
+        }
+        // Not Dogecoin: every coin holds none, and the verdicts are the inscriptions' own.
+        let coins = [unseen(0xd6, 100_000), unseen(0xd7, 5 * 100_000_000)];
+        assert!(dune_views(&t.node, t.p, &coins).iter().all(|v| *v == DuneView { held: Held::No, trust: Trust::Green }));
+        assert_eq!(verdicts(&t.node, t.p, &coins), ord_verdicts(&t.node, t.p, &coins));
+        assert!(dunes_held_note(&t.node, t.p, &coins).is_none());
+    }
+
+    /// Finding 6: a diamond-shaped chain of waiting transactions (each spending two coins of the one before) is
+    /// walked once a transaction, not once a path (2^24 here), for dunes and for inscriptions; and a walk that has
+    /// read its share answers Unknown.
+    #[test]
+    fn a_diamond_of_waiting_transactions_is_walked_once() {
+        use crate::sitesvc::tests::{p2pkh, setup, tx};
+        let t = setup();
+        let p = as_doge(&t, r#"["addresses","messages","dunes"]"#);
+        let a = p2pkh(1);
+        // The first spends a confirmed coin from before any dune; 23 more each spend both coins of the one before.
+        let mut last = tx(&[(t.spend.txid, 1)], &[(900, a.clone()), (900, a.clone())], 100);
+        assert!(t.node.chain.mempool_add(p, &last, 1).unwrap());
+        for n in 1..24u32 {
+            last = tx(&[(last.txid, 0), (last.txid, 1)], &[(900 - n as u64, a.clone()), (900 - n as u64, a.clone())], 100 + n);
+            assert!(t.node.chain.mempool_add(p, &last, 1).unwrap());
+        }
+        let top = OutPoint { txid: last.txid, vout: 0 };
+        let read = local_dunes(&t.node, p);
+        let mut w = Walk::new();
+        assert_eq!(dune_here(&t.node, p, read, &top, 0, &mut w), Held::No);
+        assert_eq!(WALK_MOST - w.left, 24, "each waiting transaction read once");
+        // The other coin of the same transaction: already known, nothing read.
+        assert_eq!(dune_here(&t.node, p, read, &OutPoint { txid: last.txid, vout: 1 }, 0, &mut w), Held::No);
+        assert_eq!(WALK_MOST - w.left, 24);
+        // Inscriptions, the same walk (no inscription could be made before block `start`).
+        let mut w = Walk::new();
+        assert_eq!(here_at(&t.node, p, u32::MAX, None, &top, 0, &mut w), Held::No);
+        assert_eq!(WALK_MOST - w.left, 24);
+        // A walk that has read its share: Unknown, so a small coin stays out and nothing is vouched for.
+        let mut w = Walk { seen: HashMap::new(), left: 5 };
+        assert_eq!(dune_here(&t.node, p, read, &top, 0, &mut w), Held::Unknown);
+        let mut w = Walk { seen: HashMap::new(), left: 5 };
+        assert_eq!(here_at(&t.node, p, u32::MAX, None, &top, 0, &mut w), Held::Unknown);
+        // An Unknown that only the depth limit made is worked out again from nearer the coin.
+        let mut w = Walk::new();
+        w.keep(top.txid, 20, Held::Unknown);
+        assert_eq!(w.known(&top.txid, 25), Some(Held::Unknown));
+        assert_eq!(w.known(&top.txid, 3), None);
+        assert_eq!(dune_here(&t.node, p, read, &top, 0, &mut w), Held::No);
     }
 
     #[test]

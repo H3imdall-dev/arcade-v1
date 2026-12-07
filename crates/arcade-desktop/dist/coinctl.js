@@ -69,7 +69,8 @@ function ccRow(c) {
   box.checked = on; box.disabled = !c.spendable;
   box.addEventListener("change", () => { if (box.checked) CC.picked.add(c.id); else CC.picked.delete(c.id); ccChanged(); });
   const badges = [];
-  if (c.status === "dunes") badges.push(h("span", { class: "cc-badge ins", title: "This coin holds dunes (or the Dunes index hasn't read it yet), so it is never spent as plain money. Send them from Tokens → Dunes." }, "dunes · locked"));
+  if (c.status === "dunes") badges.push(h("span", { class: "cc-badge ins", title: "This coin holds dunes, so it is never spent as plain money. Send them from Tokens → Dunes." }, "dunes · locked"));
+  else if (c.status === "dunes_unchecked") badges.push(h("span", { class: "cc-badge ins", title: "A small coin nobody could check for dunes yet (dunes sit on coins of 0.001; this arcade's Dunes index hasn't read it, or isn't kept here and too few arcades could vouch for it): kept back to be safe." }, "may hold dunes · locked"));
   if (c.status === "inscription") badges.push(h("span", { class: "cc-badge ins", title: "This coin holds an inscription or token, so it is never spent as plain money. Send it from NFTs or Tokens." }, "inscription · locked"));
   else if (c.status === "unchecked") badges.push(h("span", { class: "cc-badge ins", title: "A small coin nobody could check for an inscription yet (inscriptions travel on coins of 0.01 or less): kept back to be safe." }, "may hold an inscription · locked"));
   if (c.frozen) badges.push(h("span", { class: "cc-badge ice", title: "Frozen: no payment spends it until you unfreeze it." }, "frozen"));

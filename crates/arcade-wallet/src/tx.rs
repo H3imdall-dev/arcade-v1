@@ -450,7 +450,7 @@ pub fn choose_coins(p: &ChainParams, amount: u64, out_lens: &[usize], coins: &[U
                 continue;
             }
             let Some(u) = usable.iter().find(|u| u.outpoint == *op) else {
-                let why = if cc.frozen.contains(op) { "it is frozen (unfreeze it first)" } else { "it can't be spent here (spent already, not ready yet, or kept back because it may hold an inscription)" };
+                let why = if cc.frozen.contains(op) { "it is frozen (unfreeze it first)" } else { "it can't be spent here (spent already, not ready yet, or kept back because it may hold an inscription or dunes)" };
                 return Err(format!("the coin {}:{} you picked isn't spendable: {why}", op.txid.to_hex(), op.vout));
             };
             chosen.push((*u).clone());

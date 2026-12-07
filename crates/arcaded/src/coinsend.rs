@@ -382,11 +382,19 @@ pub fn send_picked(node: &Node, key: Option<&str>, to: &str, parts: &[u64], from
         }
     };
     // Coins carrying an inscription stay out (crate::ordsafe), whatever their address type.
+    let all = if p.net == "doge" { coins.clone() } else { Vec::new() };
     let coins = crate::ordsafe::keep_free(node, p, coins);
     let fp = fee_policy(p);
     let outs: Vec<(&[u8], u64)> = parts.iter().map(|v| (to_script.as_slice(), *v)).collect();
     let cc = arcade_wallet::tx::CoinControl { picked: picked.to_vec(), frozen: crate::coinctl::frozen(node, p) };
-    let tx = arcade_wallet::tx::build_send_controlled(p, &outs, &keys, &coins, &cc, &change.1, fp.fallback_per_kb.max(fp.floor_per_kb), fp.dust, arcade_app::now() as u32)?;
+    // Short of coins, or a picked coin kept back, on Dogecoin: say so when coins are kept out for dunes, and where
+    // the Dunes index stands (review of PR 105, 2026-12-07: "not enough coins" was all a wallet full of unread coins
+    // was told).
+    let tx = arcade_wallet::tx::build_send_controlled(p, &outs, &keys, &coins, &cc, &change.1, fp.fallback_per_kb.max(fp.floor_per_kb), fp.dust, arcade_app::now() as u32)
+        .map_err(|e| match crate::ordsafe::dunes_held_note(node, p, &all) {
+            Some(note) => format!("{e}. {note}"),
+            None => e.to_string(),
+        })?;
     let ins: u64 = tx.inputs.iter().filter_map(|i| coins.iter().find(|c| c.outpoint == i.prevout).map(|c| c.value)).sum();
     let fee = ins.saturating_sub(tx.outputs.iter().map(|o| o.value).sum());
     let vsize = (tx.encode_legacy().len() * 3 + tx.raw.len()).div_ceil(4);

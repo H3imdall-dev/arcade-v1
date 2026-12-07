@@ -155,6 +155,20 @@ fn ord_status(p: &ChainParams, v: crate::ordsafe::Held, value: u64) -> &'static 
     }
 }
 
+/// [`ord_status`], with dunes (Dogecoin, docs/DUNES.md) told apart from inscriptions: "dunes" for a coin holding
+/// some, "dunes_unchecked" for a small coin nobody could check for them (dunes sit on coins of 0.001; a bigger coin
+/// nobody could check stays "free", and its `check` says how well that is backed).
+fn coin_status(p: &ChainParams, v: &crate::ordsafe::View, value: u64) -> &'static str {
+    use crate::ordsafe::{free_to_spend_on, Held};
+    if v.dunes.held == Held::Yes {
+        return "dunes";
+    }
+    match ord_status(p, v.ord, value) {
+        "free" if !free_to_spend_on(p, v.dunes.held, value) => "dunes_unchecked",
+        s => s,
+    }
+}
+
 /// wallet.coins: the coins a send from this wallet on a chain could spend, picked as wallet.send
 /// picks its address (`from`, `kind`, `all_kinds` as there), each with what is known of it,
 /// and the chain's fee rule so a window can show the fee and change of a pick as it is made.
@@ -215,16 +229,15 @@ pub fn coins(node: &Node, key: Option<&str>, from: Option<&str>, kind: Option<&s
     let Some((change, list, kd, kinds)) = own else {
         return Err("coin control lists this wallet's own addresses here; this imported wallet sends its coins automatically".into());
     };
-    let verdicts = crate::ordsafe::verdicts(node, p, &list);
-    // Coins holding dunes (Dogecoin, docs/DUNES.md): told apart from inscriptions in the list.
-    let dunes = crate::ordsafe::dune_verdicts(node, p, &list);
+    // One check of the list (the mesh asked once, crate::ordsafe::views): inscriptions and dunes told apart.
+    let views = crate::ordsafe::views(node, p, &list);
     let ice = frozen(node, p);
     let now = arcade_app::now();
     let mut rows: Vec<Value> = list
         .iter()
-        .zip(verdicts.into_iter().zip(dunes))
-        .map(|(u, (v, d))| {
-            let status = if d == crate::ordsafe::Held::Yes { "dunes" } else { ord_status(p, v, u.value) };
+        .zip(views)
+        .map(|(u, v)| {
+            let status = coin_status(p, &v, u.value);
             let h = heights.get(&u.outpoint).copied().filter(|h| *h > 0);
             let time = if borrowed { None } else { h.and_then(|h| node.chain.hash_at(p.chain_no, h).ok().flatten()).and_then(|id| node.chain.header(p.chain_no, &id).ok().flatten()).map(|r| r.header.time) };
             let is_frozen = ice.contains(&u.outpoint);
@@ -264,6 +277,22 @@ mod tests {
         let b = &arcade_chain::params::BITCOIN_MAIN;
         assert_eq!(ord_status(b, Held::Unknown, crate::ordsafe::BTC_POSTAGE_MAX), "unchecked");
         assert_eq!(ord_status(b, Held::Unknown, crate::ordsafe::BTC_POSTAGE_MAX + 1), "free");
+    }
+
+    /// Review of PR 105 (2026-12-07): a small Dogecoin coin nobody could check for dunes was listed "may hold an
+    /// inscription", and a coin of any size the Dunes index hadn't read yet "dunes · locked".
+    #[test]
+    fn the_coin_list_tells_dunes_from_inscriptions() {
+        use crate::ordsafe::{DuneView, View};
+        use crate::shares::Trust;
+        let d = &arcade_chain::params::DOGECOIN_MAIN;
+        let view = |ord, held| View { ord, dunes: DuneView { held, trust: Trust::Grey } };
+        assert_eq!(coin_status(d, &view(Held::No, Held::Yes), 50 * 100_000_000), "dunes");
+        assert_eq!(coin_status(d, &view(Held::No, Held::Unknown), 100_000), "dunes_unchecked", "a dune-sized coin nobody could check");
+        assert_eq!(coin_status(d, &view(Held::No, Held::Unknown), POSTAGE_MAX + 1), "free", "a bigger one is spendable");
+        assert_eq!(coin_status(d, &view(Held::Yes, Held::Unknown), 100_000), "inscription");
+        assert_eq!(coin_status(d, &view(Held::Unknown, Held::Unknown), 100_000), "unchecked");
+        assert_eq!(coin_status(d, &view(Held::No, Held::No), 1), "free");
     }
 
     #[test]
