@@ -414,7 +414,39 @@ fn walk_bulk_and_reorg() {
     let db3 = ChainDb::open(dir3.path().join("chain.mdbx")).unwrap();
     db3.add_indexer(c, Arc::new(FromOne)).unwrap();
     let cut = ch.blocks.len() - 561; // the block with the last etching
-    db3.connect_blocks(ch.p, &ch.blocks[..cut]).unwrap();
+    // First a run of blocks undone and done again, a block at a time, every row compared at every step: the two
+    // etchings and the one that found its name taken (2), the mints (3), the transfer by edict (6), the cenotaph
+    // and the plain spend (7), the burn (8), the skipped split (9) and the coinbase's etching (10).
+    let (first, last) = (2usize, 11usize);
+    db3.connect_blocks(ch.p, &ch.blocks[..first]).unwrap();
+    let mut after = vec![index_rows(&db3)];
+    for i in first..=last {
+        db3.connect_blocks(ch.p, &ch.blocks[i..i + 1]).unwrap();
+        counts_are_the_rows(&db3, "walked up");
+        after.push(index_rows(&db3));
+    }
+    // A by now: etched and premined, three mints landed, 300 sent, 50 and 100 burned; on two mints' coins and the split's.
+    assert_eq!((dunes::count(&db3, c), dunes::holder_count(&db3, c, ch.a), dunes::event_count(&db3, c, ch.a)), (3, 4, 11));
+    for round in 0..2 {
+        for i in (first..=last).rev() {
+            db3.disconnect_tip(c).unwrap();
+            same(&index_rows(&db3), &after[i - first], &format!("round {round}: block {i} undone"));
+            counts_are_the_rows(&db3, "undone");
+        }
+        assert_eq!(dunes::count(&db3, c), 0);
+        assert!(dunes::TABLES.iter().all(|t| db3.scan_all(t).unwrap().is_empty()), "round {round}: every dunes row is gone");
+        for i in first..=last {
+            db3.connect_blocks(ch.p, &ch.blocks[i..i + 1]).unwrap();
+            same(&index_rows(&db3), &after[i - first + 1], &format!("round {round}: block {i} done again"));
+        }
+    }
+    // Part of the run only: back to after the mints, and on again.
+    for i in (4..=last).rev() {
+        db3.disconnect_tip(c).unwrap();
+        same(&index_rows(&db3), &after[i - first], &format!("block {i} undone"));
+    }
+    assert_eq!((dunes::entry(&db3, c, ch.a).unwrap().mints, dunes::holder_count(&db3, c, ch.a)), (3, 4));
+    db3.connect_blocks(ch.p, &ch.blocks[4..cut]).unwrap();
     let before = index_rows(&db3);
     db3.connect_blocks(ch.p, &ch.blocks[cut..cut + 1]).unwrap();
     assert_eq!(dunes::count(&db3, c), 4);

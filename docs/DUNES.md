@@ -30,8 +30,9 @@ differs from an older port. Each of these changes balances:
 
 Constants: `CLAIM_BIT = 1 << 48`, divisibility at most 38, limit at most `u64::MAX`, spacers at most `0x07FFFFFF`,
 `RESERVED = 6402364363415443603228541259936211926`. The minimum name length steps down from block 5,084,000 over 12
-steps of 2,100,000 blocks (the reference's `SUBSIDY_HALVING_INTERVAL × 10`). A dune id is `BLOCK:TX`
-(`height << 16 | tx index`). A coinbase is read like any transaction (its dune is `BLOCK:0`).
+steps of 175,000 blocks: 2,100,000 blocks in all, the reference's `SUBSIDY_HALVING_INTERVAL × 10`. It starts at
+thirteen letters and loses one a step, sliding evenly within a step; from block 7,183,999 any name is long enough.
+A dune id is `BLOCK:TX` (`height << 16 | tx index`). A coinbase is read like any transaction (its dune is `BLOCK:0`).
 
 ## Tables (keys start with the chain number)
 
@@ -48,7 +49,8 @@ steps of 2,100,000 blocks (the reference's `SUBSIDY_HALVING_INTERVAL × 10`). A 
 | `dune.v2.stat` | dune id | `holders \| events`: the coins holding it, and its `by_dune` rows |
 | `dune.v2.state` | `count`, `reserved` | counters |
 
-Every write is logged, so a reorg undoes it.
+Every write is logged, so a reorg undoes it (`tests/dunes_chain.rs` undoes and redoes a run of blocks with etchings,
+mints, a transfer, a cenotaph and a burn, comparing every row at every step).
 
 ## Events, and what a transaction costs
 

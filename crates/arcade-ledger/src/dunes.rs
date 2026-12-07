@@ -1392,6 +1392,74 @@ mod tests {
         assert_eq!(minimum_at(START_DOGE - 1 + HALVING_10X), 0);
     }
 
+    /// The reference's rule worked out by hand (not chain data): from block 5,084,000 the shortest name allowed
+    /// loses a letter every 175,000 blocks, twelve times (2,100,000 blocks in all), sliding evenly within a step.
+    /// The rule is asked with the block's height plus one, so a step is reached one block early.
+    #[test]
+    fn the_minimum_name_steps_down_every_175_000_blocks_twelve_times() {
+        const STEP: u32 = 175_000;
+        assert_eq!(HALVING_10X, 12 * STEP);
+        // Thirteen letters (the first name of that length) until the first step is done, then one fewer a step.
+        assert_eq!(dune_name(STEPS[12]), "AAAAAAAAAAAAA");
+        for k in 0..12u32 {
+            let m = minimum_at(START_DOGE - 1 + k * STEP);
+            assert_eq!(m, STEPS[12 - k as usize], "step {k}");
+            assert_eq!(dune_name(m).len(), 13 - k as usize, "step {k}");
+        }
+        // Within a step: half way, and its last block.
+        assert_eq!(minimum_at(START_DOGE - 1 + STEP / 2), 51_531_636_597_308_374);
+        assert_eq!(minimum_at(START_DOGE - 1 + STEP - 1), 3_817_703_574_791_068);
+        assert_eq!(minimum_at(START_DOGE - 1 + 6 * STEP), 321_272_406);
+        assert_eq!(dune_name(minimum_at(START_DOGE - 1 + 11 * STEP)), "AA");
+        // The last block of the last step still asks for more than "A"; after it any name goes.
+        assert_eq!(minimum_at(START_DOGE - 1 + 12 * STEP - 1), 1);
+        assert_eq!(minimum_at(START_DOGE - 1 + 12 * STEP), 0);
+        assert_eq!(minimum_at(u32::MAX), 0);
+    }
+
+    /// The varint is the base-128 one with the "minus one" carry (each byte but the last has its top bit set, and
+    /// every byte but the last counts one more), so every integer has one encoding. These bytes follow from that
+    /// rule alone.
+    #[test]
+    fn varint_bytes_at_the_edges() {
+        let enc = |n: u128| {
+            let mut v = Vec::new();
+            varint_put(n, &mut v);
+            v
+        };
+        for (n, bytes) in [
+            (0u128, vec![0x00]),
+            (1, vec![0x01]),
+            (127, vec![0x7f]),
+            (128, vec![0x80, 0x00]),
+            (255, vec![0x80, 0x7f]),
+            (256, vec![0x81, 0x00]),
+            (16_383, vec![0xfe, 0x7f]),
+            (16_384, vec![0xff, 0x00]),
+            (16_511, vec![0xff, 0x7f]),
+            (16_512, vec![0x80, 0x80, 0x00]),
+            (65_535, vec![0x82, 0xfe, 0x7f]),
+            (1 << 32, vec![0x8e, 0xfe, 0xfe, 0xff, 0x00]),
+        ] {
+            assert_eq!(enc(n), bytes, "{n}");
+            assert_eq!(varint_decode(&bytes), (n, bytes.len()), "{n}");
+        }
+        // The largest: 19 bytes, read back whole; a longer one saturates instead of wrapping (R2).
+        let max = enc(u128::MAX);
+        assert_eq!(max.len(), 19);
+        assert_eq!(varint_decode(&max), (u128::MAX, 19));
+        let mut over = vec![0xff; 19];
+        over.push(0x7f);
+        assert_eq!(varint_decode(&over), (u128::MAX, 20));
+        // Bytes after the integer's last are not read; continuation bytes with no end read to the end (R2).
+        assert_eq!(varint_decode(&[0x7f, 0xff, 0xff]), (127, 1));
+        assert_eq!(varint_decode(&[0x80, 0x80]), (129, 2));
+        // The id of the first dune that could exist, as an edict carries it: BLOCK << 16 | TX.
+        let id = (START_DOGE as u128) << 16 | 1;
+        assert_eq!(varint_decode(&enc(id)), (id, enc(id).len()));
+        assert_eq!(varint_decode(&enc(id | CLAIM_BIT)).0, id | CLAIM_BIT);
+    }
+
     /// 2026-12-07: version 1 wrote a transfer event (two rows) for every dune on every coin spent. Only what an
     /// edict placed is an event now; the rest of a coin's dunes move to the default or pointer output without one.
     #[test]
