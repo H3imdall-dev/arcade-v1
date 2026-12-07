@@ -51,14 +51,23 @@ no chain yet, say), **nothing is guessed**: the request is refused with code `pa
 against the @tag's address and finds the scheme the same way (or takes `paths`).
 
 **Switching.** `wallet.paths_set {paths}` (Wallet → Functions → Coins at other paths → Switch) moves the account in use
-to the other scheme: the same words, the other scheme's addresses from then on; its @tag stays (the home key is the
-same under both). `wallet.paths {check: true}` reads the chains again and says when they point at the other scheme
+to the other scheme: the same words, the other scheme's addresses from then on. An @tag on ARCADE, a test chain,
+Bitcoin or Dogecoin stays (its key is the same under both). The switch is refused, saying what is open, while the
+account has work that needs the old scheme's keys: a swap still running (its claim or refund is signed with the key
+its lock names), an open swap or DigiDollar order, an @tag claim on its way on a chain where the schemes differ, or an
+@tag held on such a chain (it would drop out of the wallet). Words, scheme and the forgotten address rows change in
+one write. `wallet.paths {check: true}` reads the chains again and says when they point at the other scheme
 (`differs`). The Functions tab does both, and looks for coins at the other paths, once per window.
 
 **Wallet proofs of the other scheme.** When the chain's proof set for this account names its addresses under the other
 scheme (another arcade with the same words uses the other one), the proofs are not replaced by themselves: the two
-would replace each other every round. `wallet.paths` shows it (`proofs_conflict`); replacing them is
-`a.wallets_publish {force: true}`, or switch this account. A standard account never publishes an empty set.
+would replace each other every round. `wallet.paths` shows it (`proofs_conflict`, kept per account); replacing them
+is `a.wallets_publish {replace: true}` and nothing else (taking an address off the card, or `force`, publishes at
+once but never over the other scheme's set), or switch this account. A standard account never publishes an empty set.
+
+**A standard account's first @tag.** `tag.claim` waits until the account's wallet proofs are in a block, and says
+what it waits for with code `proofs_wait`: the ARCADE to pay for them hasn't arrived; they are sent and wait for a
+block; or they can't be read here (with why). The first-run screen keeps the name and asks again by itself.
 
 **Imported words** (`wallet.import`): tried at both coin types; the answer lists each candidate's address and balance,
 and the one with coins is imported (or the one `paths` names). With coins at neither (or both), `paths_unknown`: the
@@ -74,10 +83,14 @@ A payment in one coin to a @tag claimed on another chain (`wallet.send` / `psbt.
 in `crate::hometag::pay_address`:
 
 1. the tag's own chain: its holder's address;
-2. the holder published wallet proofs (A:// op 7 on ARCADE) naming an address on that coin: that address;
-3. proofs for other coins but none for this one: refused ("paste their address"), unless the two chains derive the
-   same key under both schemes (Dogecoin beside ARCADE, test chains), where the same key is theirs either way;
-4. no proofs at all: the same key's address where the coin shares the tag chain's coin type under the shared scheme
+2. the two chains derive the same key under both schemes (the test chains beside ARCADE's testnet, say): the same
+   key's address, whatever the proofs say. It is theirs under either scheme, and where they were paid before proofs
+   counted;
+3. the holder published wallet proofs (A:// op 7 on ARCADE) naming an address on that coin: that address. Of
+   several, the same key's address when the set names it (a shared-scheme holder with an imported wallet stays where
+   they were); else the newest, and of several from one block the greatest address;
+4. proofs for other coins but none for this one: refused ("paste their address");
+5. no proofs at all: the same key's address where the coin shares the tag chain's coin type under the shared scheme
    (accounts made before the standard scheme); otherwise refused.
 
 A standard account has a different key on each coin, so it publishes its wallet-proof set as soon as it can pay for
@@ -87,8 +100,10 @@ it (no profile needed), and payments to its @tag find its real addresses.
 
 The same rule finds who a person is on another chain (`crate::hometag::person_on`, `person_home`, `home_of`):
 
-1. their wallet proofs map their address on each coin (and back: whoever proved an address is its person);
-2. the same key only between chains that derive the same keys under both schemes, or for a holder with no proofs at
+1. the same key between chains that derive the same keys under both schemes, first: proofs never move a person
+   there;
+2. elsewhere their wallet proofs map their address on each coin (and back: whoever proved an address is its person),
+   or the same key for a holder with no proofs at
    all (the shared scheme's holders, as before; proofs that can't be read here count as none);
 3. never another chain's same-key address for a holder whose proofs don't name it.
 

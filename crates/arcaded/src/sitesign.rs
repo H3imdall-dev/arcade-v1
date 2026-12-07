@@ -171,8 +171,8 @@ fn keys_of(phrase: &str, home: &'static ChainParams, paths: arcade_app::Paths) -
 
 /// The active account's keys, and its @tag.
 fn keys(node: &Node) -> Result<(Keys, Option<String>), String> {
-    let phrase = node.app.phrase().map_err(|e| e.to_string())?;
-    let k = keys_of(&phrase, node.ledger_home(), node.app.paths())?;
+    let (phrase, paths) = node.app.words().map_err(|e| e.to_string())?;
+    let k = keys_of(&phrase, node.ledger_home(), paths)?;
     let tag = crate::hometag::of_address(node, &k.home.2);
     Ok((k, tag))
 }

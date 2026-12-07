@@ -916,7 +916,7 @@ pub fn a_profile_set(node: &Node, req: &Value) -> Result<Value, String> {
     let (txid, fee, on) = send_on(node, &arcade_ledger::aproto::payload(arcade_ledger::aproto::OP_PROFILE, body.as_bytes()))?;
     // Its wallet proofs go with it, by themselves (Martin 2026-11-18); when they can't yet, the background look sends
     // them later.
-    let wallets = crate::walletproofs::publish(node, false).unwrap_or_else(|e| json!({"sent": false, "why": e}));
+    let wallets = crate::walletproofs::publish(node, crate::walletproofs::How::Look).unwrap_or_else(|e| json!({"sent": false, "why": e}));
     Ok(json!({"txid": txid, "fee": fee, "bytes": body.len(), "wallets": wallets, "chain": on.key}))
 }
 

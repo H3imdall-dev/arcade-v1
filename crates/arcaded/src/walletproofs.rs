@@ -11,7 +11,7 @@
 use crate::node::Node;
 use arcade_ledger::aproto::{self, WalletProof};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -30,24 +30,59 @@ pub fn known_from(net: &str) -> Option<u64> {
     }
 }
 
-/// What was sent last, and when: (the set, at).
-static SENT: Mutex<Option<(BTreeSet<(String, String)>, Instant)>> = Mutex::new(None);
+/// What was sent last for each owner (the ARCADE address the proofs belong to), and when: owner -> (the set, at).
+/// Per owner: an arcade holds several accounts, and one account's "sent already" says nothing about another's.
+static SENT: Mutex<BTreeMap<String, (BTreeSet<(String, String)>, Instant)>> = Mutex::new(BTreeMap::new());
 
-/// Why the proofs weren't replaced: the chain's set is this account's under the other path scheme (another arcade with
-/// the same words, [`publish`]). None when there is no such conflict (or it has not been looked at yet).
-static CONFLICT: Mutex<Option<String>> = Mutex::new(None);
+/// Why an owner's proofs weren't replaced: the chain's set is this account's under the other path scheme (another
+/// arcade with the same words, [`publish`]). No entry when there is no such conflict (or it has not been looked at
+/// yet). Per owner: before, one account's conflict showed on whichever account was switched to (PR 97 re-review, F5).
+static CONFLICT: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
-/// The proof conflict last found, if any (wallet.paths shows it).
-pub fn conflict() -> Option<String> {
-    CONFLICT.lock().unwrap().clone()
+/// The ARCADE address the active account's proofs belong to, when the ARCADE chain can be written here.
+fn owner_here(node: &Node) -> Option<String> {
+    let p = crate::arcledger::write_chain().ok()?;
+    crate::arcledger::sender(node, p).ok().map(|s| s.0)
+}
+
+/// The proof conflict last found for the account in use, if any (wallet.paths shows it).
+pub fn conflict(node: &Node) -> Option<String> {
+    conflict_of(&owner_here(node)?)
+}
+
+/// The proof conflict last found for `owner`'s proofs, if any.
+fn conflict_of(owner: &str) -> Option<String> {
+    CONFLICT.lock().unwrap().get(owner).cloned()
+}
+
+/// Forget the conflict noted for the account in use: its path scheme was switched, and what was found under the old
+/// scheme says nothing about the new one (the next look finds what holds now).
+pub fn forget_conflict(node: &Node) {
+    if let Some(o) = owner_here(node) {
+        CONFLICT.lock().unwrap().remove(&o);
+    }
+}
+
+/// Why a set is being published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// By itself (the look every 10 minutes, a new wallet, a profile): only when the set differs from the chain's
+    /// and was not sent in the last hour.
+    Look,
+    /// The owner changed what their card shows, or asked for it now (`a.wallets_publish {force}`): sent even when the
+    /// chain's set looks the same or one was just sent. Never over another scheme's set.
+    Now,
+    /// The owner said "replace" (`a.wallets_publish {replace}`): as `Now`, and the only way a set naming this
+    /// account's addresses under the other path scheme is replaced.
+    Replace,
 }
 
 /// How many of the chain's proofs `have` name this account's own addresses under the other path scheme, on coins where
 /// the two schemes give different keys (tag slots 0 to 3, every address kind). None when there are none.
 fn other_scheme_proofs(node: &Node, have: &BTreeSet<(String, String)>) -> Option<usize> {
-    let words = node.app.phrase().ok()?;
+    let (words, paths) = node.app.words().ok()?;
     let seed = arcade_wallet::keys::seed_from_phrase(&words).ok()?;
-    let other = node.app.paths().other();
+    let other = paths.other();
     let n = have
         .iter()
         .filter(|(coin, address)| {
@@ -65,6 +100,7 @@ fn other_scheme_proofs(node: &Node, have: &BTreeSet<(String, String)>) -> Option
 /// Whether this account's wallet proofs are in a block (a non-empty set on the chain, its own or a keeper's copy). A
 /// standard-path account claims its @tag only then (crate::claims::start_on): before, a payment to the @tag in another
 /// coin would follow the same-key rule to an address its wallet doesn't show.
+#[cfg_attr(test, allow(dead_code))] // tests have no ARCADE chain: for_claim's reads are given (TEST_CLAIM_READS)
 pub fn confirmed(node: &Node) -> Result<bool, String> {
     let p = crate::arcledger::write_chain()?;
     let owner = crate::arcledger::sender(node, p)?.0;
@@ -72,6 +108,66 @@ pub fn confirmed(node: &Node) -> Result<bool, String> {
         Some(v) => v["proven"].as_array().is_some_and(|a| a.iter().any(|x| x[2].as_u64().unwrap_or(0) > 0)),
         None => proven(node, p.chain_no, &owner).iter().any(|(.., h)| *h > 0),
     })
+}
+
+/// What a standard-path account's @tag claim waits for (crate::claims::start_on).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForClaim {
+    /// Its proofs are in a block: claim.
+    Confirmed,
+    /// Nothing sent yet: the ARCADE to pay for the proofs hasn't arrived (what is needed and what is there).
+    NoCoins(String),
+    /// Sent, waiting for a block.
+    Waiting,
+    /// The chain holds this account's proofs for the other path scheme (the words why, and what to do).
+    Conflict(String),
+    /// Whether they are in a block can't be read here now, or they can't be sent (the words why).
+    Unreadable(String),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests have no ARCADE chain to read or send on: what [`confirmed`] and [`publish`] answer for [`for_claim`]
+    /// (None: the proofs are in a block). The rule itself ([`claim_state`]) runs as it does outside tests.
+    pub(crate) static TEST_CLAIM_READS: std::cell::RefCell<Option<(Result<bool, String>, Result<Value, String>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where the active account's proofs stand for an @tag claim; when they are not in a block they are sent now, if they
+/// can be.
+pub fn for_claim(node: &Node) -> ForClaim {
+    #[cfg(test)]
+    return {
+        let _ = node;
+        let (in_block, sent) = TEST_CLAIM_READS.with(|c| c.borrow().clone()).unwrap_or((Ok(true), Ok(Value::Null)));
+        claim_state(in_block, || sent)
+    };
+    #[cfg(not(test))]
+    return claim_state(confirmed(node), || publish(node, How::Look));
+}
+
+/// [`for_claim`]'s rule: `in_block` is [`confirmed`]'s answer; `send` publishes the set ([`publish`]) and is only
+/// asked when the proofs are read and not in a block. A read that failed is never "not there": it is said, with why
+/// (before, it was "try again in a few minutes" for ever: PR 97 re-review, F3).
+fn claim_state(in_block: Result<bool, String>, send: impl FnOnce() -> Result<Value, String>) -> ForClaim {
+    match in_block {
+        Ok(true) => return ForClaim::Confirmed,
+        Err(e) => return ForClaim::Unreadable(e),
+        Ok(false) => {}
+    }
+    match send() {
+        Err(e) => ForClaim::Unreadable(format!("they could not be sent ({e})")),
+        Ok(v) if v["sent"] == true => ForClaim::Waiting,
+        Ok(v) => {
+            let why = v["why"].as_str().unwrap_or("not sent").to_string();
+            match v["state"].as_str() {
+                Some("no_coins") => ForClaim::NoCoins(why),
+                // Sent before, or the chain's copy shows them and no block holds them yet.
+                Some("waiting" | "held") => ForClaim::Waiting,
+                Some("conflict") => ForClaim::Conflict(why),
+                _ => ForClaim::Unreadable(why),
+            }
+        }
+    }
 }
 
 /// Every address to prove: (coin, address, key, compressed). This wallet's own on each coin (the key holding a tag
@@ -116,7 +212,8 @@ pub fn set_card_address(node: &Node, coin: &str, address: &str, show: bool) -> R
     if show { h.remove(&(coin.to_string(), address.to_string())); } else { h.insert((coin.to_string(), address.to_string())); }
     let v: Vec<Value> = h.iter().map(|(c, a)| json!([c, a])).collect();
     node.app.store.write(|w| w.put(arcade_app::META, HIDDEN, json!(v).to_string().as_bytes())).map_err(|e| e.to_string())?;
-    let sent = publish(node, true).unwrap_or_else(|e| json!({"sent": false, "why": e}));
+    // At once, but never over another scheme's set: a card change is not the owner's "replace" (PR 97 re-review, F5).
+    let sent = publish(node, How::Now).unwrap_or_else(|e| json!({"sent": false, "why": e}));
     Ok(json!({"coin": coin, "address": address, "shown": show, "published": sent}))
 }
 
@@ -165,14 +262,52 @@ pub fn proven(node: &Node, c: u16, owner: &str) -> Vec<(String, String, u64)> {
         .collect()
 }
 
-/// Publish this wallet's proofs when they differ from what the chain holds (or always, with `force`). The records'
-/// txids, or why nothing was sent.
-pub fn publish(node: &Node, force: bool) -> Result<Value, String> {
+/// Why nothing is sent for `owner` now, as [`publish`]'s answer (`state`: "held" the chain has this set, "empty",
+/// "conflict", "waiting" sent and not in a block yet); None when the set should go out. `want` is the set to publish,
+/// `have` the chain's. Notes or clears the owner's conflict.
+fn held_back(node: &Node, owner: &str, paths: arcade_app::Paths, want: &BTreeSet<(String, String)>, have: &BTreeSet<(String, String)>, how: How) -> Option<Value> {
+    // A standard account never publishes an empty set: with none, a payment to its @tag in another coin would fall back to
+    // the same-key rule and land at an address its wallet doesn't show.
+    if want.is_empty() && paths == arcade_app::Paths::Standard {
+        return Some(json!({"sent": false, "state": "empty", "why": "a standard-path account keeps at least one address on its card", "proofs": 0}));
+    }
+    if how == How::Look && want == have {
+        CONFLICT.lock().unwrap().remove(owner);
+        return Some(json!({"sent": false, "state": "held", "why": "the chain already holds these proofs", "proofs": want.len()}));
+    }
+    // The chain's set names this account's addresses under the other scheme: another arcade with these words uses the
+    // other scheme. Replacing it every round would make the two fight (each set spends ARCADE, and @tag payments would
+    // flip between the two address sets), so nothing is sent until the owner says replace or switches this account.
+    // Only that word does it: taking an address off the card publishes "now", which once replaced the other arcade's
+    // set without asking.
+    if how != How::Replace {
+        if let Some(n) = other_scheme_proofs(node, have) {
+            let other = paths.other();
+            let why = format!("the chain holds this account's wallet proofs for the {} path scheme ({n} of them): another arcade with these words uses {} paths. Not replaced: replace them from here (a.wallets_publish with replace: true) if {} is right, or switch this account to {} paths (Wallet → Functions → Coins at other paths)",
+                other.id(), other.id(), paths.id(), other.id());
+            CONFLICT.lock().unwrap().insert(owner.to_string(), why.clone());
+            return Some(json!({"sent": false, "state": "conflict", "conflict": true, "why": why, "proofs": want.len()}));
+        }
+    }
+    CONFLICT.lock().unwrap().remove(owner);
+    if how == How::Look {
+        if let Some((set, at)) = SENT.lock().unwrap().get(owner) {
+            if set == want && at.elapsed() < RESEND_AFTER {
+                return Some(json!({"sent": false, "state": "waiting", "why": "sent already; waiting for a block", "proofs": want.len()}));
+            }
+        }
+    }
+    None
+}
+
+/// Publish this wallet's proofs when they differ from what the chain holds (or anyway, see [`How`]). The records'
+/// txids, or why nothing was sent (`state` says which reason).
+pub fn publish(node: &Node, how: How) -> Result<Value, String> {
     let p = crate::arcledger::write_chain()?;
     let tip = crate::arcledger::tip_height(node, p);
     if !aproto::wallets_known(p.chain_no, tip + 1) {
         let from = known_from(p.net).map_or("never on this network".to_string(), |h| format!("from block {h}"));
-        return Ok(json!({"sent": false, "why": format!("wallet proofs are known {from}; the chain is at {tip}")}));
+        return Ok(json!({"sent": false, "state": "not_known", "why": format!("wallet proofs are known {from}; the chain is at {tip}")}));
     }
     let owner = crate::arcledger::sender(node, p)?.0;
     let want = signers(node);
@@ -183,34 +318,9 @@ pub fn publish(node: &Node, force: bool) -> Result<Value, String> {
         Some(v) => v["proven"].as_array().into_iter().flatten().filter_map(|x| Some((x[0].as_str()?.to_string(), x[1].as_str()?.to_string()))).collect(),
         None => proven(node, p.chain_no, &owner).into_iter().map(|(c, a, _)| (c, a)).collect(),
     };
-    if !force && want_set == have {
-        *CONFLICT.lock().unwrap() = None;
-        return Ok(json!({"sent": false, "why": "the chain already holds these proofs", "proofs": want_set.len()}));
-    }
-    // A standard account never publishes an empty set: with none, a payment to its @tag in another coin would fall back to
-    // the same-key rule and land at an address its wallet doesn't show.
-    if want_set.is_empty() && node.app.paths() == arcade_app::Paths::Standard {
-        return Ok(json!({"sent": false, "why": "a standard-path account keeps at least one address on its card", "proofs": 0}));
-    }
-    // The chain's set names this account's addresses under the other scheme: another arcade with these words uses the
-    // other scheme. Replacing it every round would make the two fight (each set spends ARCADE, and @tag payments would
-    // flip between the two address sets), so nothing is sent until the owner says (force) or switches this account.
-    if !force {
-        if let Some(n) = other_scheme_proofs(node, &have) {
-            let other = node.app.paths().other();
-            let why = format!("the chain holds this account's wallet proofs for the {} path scheme ({n} of them): another arcade with these words uses {} paths. Not replaced: replace them here (Profile → wallet proofs → Replace) if {} is right, or switch this account to {} paths in Options",
-                other.id(), other.id(), node.app.paths().id(), other.id());
-            *CONFLICT.lock().unwrap() = Some(why.clone());
-            return Ok(json!({"sent": false, "conflict": true, "why": why, "proofs": want_set.len()}));
-        }
-    }
-    *CONFLICT.lock().unwrap() = None;
-    if !force {
-        if let Some((set, at)) = SENT.lock().unwrap().as_ref() {
-            if *set == want_set && at.elapsed() < RESEND_AFTER {
-                return Ok(json!({"sent": false, "why": "sent already; waiting for a block", "proofs": want_set.len()}));
-            }
-        }
+    let paths = node.app.paths().map_err(|e| e.to_string())?;
+    if let Some(answer) = held_back(node, &owner, paths, &want_set, &have, how) {
+        return Ok(answer);
     }
     // Every record of the set, or none: a set cut short by coins running out would leave the card with some of them.
     let records = want.len().div_ceil(aproto::MAX_WALLETS).max(1) as u64;
@@ -220,7 +330,7 @@ pub fn publish(node: &Node, force: bool) -> Result<Value, String> {
     let have: u64 = crate::claims::arc_coins(node, p, &script).iter().map(|u| u.value).sum::<u64>()
         + crate::arcsvc::waiting_outputs(&script).iter().map(|o| o.1).sum::<u64>();
     if have < need {
-        return Ok(json!({"sent": false, "why": format!("waiting for ARCADE: {records} records need about {} ARCADE, the wallet has {}", need as f64 / 1e8, have as f64 / 1e8), "proofs": want_set.len()}));
+        return Ok(json!({"sent": false, "state": "no_coins", "why": format!("waiting for ARCADE: {records} records need about {} ARCADE, the wallet has {}", need as f64 / 1e8, have as f64 / 1e8), "proofs": want_set.len()}));
     }
     let proofs: Vec<WalletProof> = want
         .iter()
@@ -242,7 +352,7 @@ pub fn publish(node: &Node, force: bool) -> Result<Value, String> {
         txids.push(txid);
         fees += fee;
     }
-    *SENT.lock().unwrap() = Some((want_set.clone(), Instant::now()));
+    SENT.lock().unwrap().insert(owner.clone(), (want_set.clone(), Instant::now()));
     let _ = node.app.event("profile", &format!("published proofs of your {} wallet addresses on ARCADE ({} records, fee {})", want_set.len(), txids.len(), fees as f64 / 1e8));
     Ok(json!({"sent": true, "proofs": want_set.len(), "txids": txids, "fee": fees}))
 }
@@ -264,10 +374,11 @@ pub fn run(node: std::sync::Arc<Node>) {
             }
             Err(_) => false,
         };
-        if !has_profile && node.app.paths() != arcade_app::Paths::Standard {
+        // A scheme that can't be read: nothing is published for a guess.
+        if !has_profile && !node.app.paths().is_ok_and(|p| p == arcade_app::Paths::Standard) {
             continue;
         }
-        if let Err(e) = publish(&node, false) {
+        if let Err(e) = publish(&node, How::Look) {
             eprintln!("profile: wallet proofs not sent: {e}");
         }
     });
@@ -375,4 +486,90 @@ pub fn a_wallets(node: &Node, req: &Value) -> Result<Value, String> {
 /// The proven addresses on a card: [{coin, address, height, verified}].
 pub fn cards(node: &Node, c: u16, owner: &str) -> Vec<Value> {
     proven(node, c, owner).into_iter().map(|(coin, address, h)| json!({"coin": coin, "address": address, "height": h, "verified": true})).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcade_app::Paths;
+    use arcade_chain::params::{DOGECOIN_MAIN, LITECOIN_MAIN};
+
+    const ABOUT: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    fn set(v: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+        v.iter().map(|(c, a)| (c.to_string(), a.to_string())).collect()
+    }
+
+    /// Two arcades with the same words on different path schemes: the first published its set; the second finds it on
+    /// the chain and does not replace it, by itself or when its owner takes an address off the card (that once
+    /// published with "force" and replaced the other arcade's set without asking). Only the owner's "replace" does.
+    #[test]
+    fn the_other_schemes_proofs_are_replaced_only_when_the_owner_says_replace() {
+        // The first arcade, on shared paths: its Litecoin and Dogecoin addresses are what the chain holds.
+        let first = crate::sitesvc::tests::setup();
+        first.node.app.create_wallet_with(Some(ABOUT), Paths::Shared).unwrap();
+        let (l1, d) = (first.node.app.tag_key(&LITECOIN_MAIN, 0).unwrap().0.address, first.node.app.tag_key(&DOGECOIN_MAIN, 0).unwrap().0.address);
+        let have = set(&[("ltc", &l1), ("doge", &d)]);
+        // The second, the same words on standard paths: another Litecoin address, the same Dogecoin one.
+        let second = crate::sitesvc::tests::setup();
+        let node = &second.node;
+        node.app.create_wallet_with(Some(ABOUT), Paths::Standard).unwrap();
+        let l2 = node.app.tag_key(&LITECOIN_MAIN, 0).unwrap().0.address;
+        assert_ne!(l1, l2);
+        let want = set(&[("ltc", &l2), ("doge", &d)]);
+        let owner = "aOwnerOfTheConflictTest";
+        assert_eq!(other_scheme_proofs(node, &have), Some(1), "the chain's Litecoin proof is this account's on the other scheme");
+        // By itself: not sent, and the conflict is noted for this owner.
+        let v = held_back(node, owner, Paths::Standard, &want, &have, How::Look).expect("held back");
+        assert_eq!((v["sent"].as_bool(), v["state"].as_str(), v["conflict"].as_bool()), (Some(false), Some("conflict"), Some(true)), "{v}");
+        assert!(conflict_of(owner).is_some_and(|w| w.contains("shared path scheme") && w.contains("replace: true")));
+        // The owner hides the Dogecoin address on their card (set_card_address publishes with How::Now): still not sent.
+        let hidden = set(&[("ltc", &l2)]);
+        let v = held_back(node, owner, Paths::Standard, &hidden, &have, How::Now).expect("a card change is not a replace");
+        assert_eq!(v["state"], "conflict", "{v}");
+        // Only "replace" lets the set go out, and the conflict is over.
+        assert_eq!(held_back(node, owner, Paths::Standard, &want, &have, How::Replace), None);
+        assert_eq!(conflict_of(owner), None);
+        // The first arcade sees no conflict in its own set, and "now" sends when the owner changed their card.
+        assert_eq!(other_scheme_proofs(&first.node, &have), None);
+        assert_eq!(held_back(&first.node, owner, Paths::Shared, &set(&[("ltc", &l1)]), &have, How::Now), None);
+    }
+
+    /// What is noted about one account's proofs (a conflict, a set sent and waiting) is that account's: another
+    /// account on the same arcade doesn't see it (they were one note for the whole process).
+    #[test]
+    fn a_conflict_and_a_sent_set_belong_to_their_owner() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        node.app.create_wallet_with(Some(ABOUT), Paths::Standard).unwrap();
+        let shared = arcade_wallet::keys::tag_key(&arcade_wallet::keys::seed_from_phrase(ABOUT).unwrap()[..], arcade_wallet::keys::coin_type(&LITECOIN_MAIN, Paths::Shared), 0).unwrap();
+        let have = set(&[("ltc", &arcade_wallet::keys::p2pkh_address(&shared.public(), LITECOIN_MAIN.p2pkh_version))]);
+        let want = set(&[("ltc", &node.app.tag_key(&LITECOIN_MAIN, 0).unwrap().0.address)]);
+        let (one, two) = ("aOwnerOneOfTheOwnersTest", "aOwnerTwoOfTheOwnersTest");
+        assert!(held_back(node, one, Paths::Standard, &want, &have, How::Look).is_some());
+        assert!(conflict_of(one).is_some());
+        assert_eq!(conflict_of(two), None, "the other account has no conflict");
+        // A set sent for one owner waits for a block for that owner only.
+        SENT.lock().unwrap().insert(one.to_string(), (want.clone(), Instant::now()));
+        let none = BTreeSet::new();
+        // (owner one's conflict is with `have`; against an empty chain set there is none, and its sent set waits.)
+        assert_eq!(held_back(node, one, Paths::Standard, &want, &none, How::Look).unwrap()["state"], "waiting");
+        assert_eq!(held_back(node, two, Paths::Standard, &want, &none, How::Look), None, "nothing was sent for the other owner");
+        assert_eq!(held_back(node, one, Paths::Standard, &want, &none, How::Now), None, "the owner's own word sends again");
+    }
+
+    /// The claim rule: proofs in a block; else what sending them answered; a failed read is said, never "not there".
+    #[test]
+    fn what_a_claim_waits_for() {
+        let never = || -> Result<Value, String> { panic!("nothing is sent when the proofs are in a block or can't be read") };
+        assert_eq!(claim_state(Ok(true), never), ForClaim::Confirmed);
+        assert_eq!(claim_state(Err("no keeper answered".into()), never), ForClaim::Unreadable("no keeper answered".into()));
+        assert_eq!(claim_state(Ok(false), || Ok(json!({"sent": false, "state": "no_coins", "why": "waiting for ARCADE"}))), ForClaim::NoCoins("waiting for ARCADE".into()));
+        assert_eq!(claim_state(Ok(false), || Ok(json!({"sent": true}))), ForClaim::Waiting);
+        assert_eq!(claim_state(Ok(false), || Ok(json!({"sent": false, "state": "waiting", "why": "sent already"}))), ForClaim::Waiting);
+        assert_eq!(claim_state(Ok(false), || Ok(json!({"sent": false, "state": "conflict", "why": "other scheme"}))), ForClaim::Conflict("other scheme".into()));
+        assert_eq!(claim_state(Ok(false), || Ok(json!({"sent": false, "state": "not_known", "why": "known from block 2000"}))), ForClaim::Unreadable("known from block 2000".into()));
+        assert_eq!(claim_state(Ok(false), || Ok(json!({"sent": false, "state": "empty", "why": "keeps at least one address"}))), ForClaim::Unreadable("keeps at least one address".into()));
+        assert!(matches!(claim_state(Ok(false), || Err("send failed".into())), ForClaim::Unreadable(w) if w.contains("send failed")));
+    }
 }

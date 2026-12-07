@@ -89,7 +89,7 @@ pub fn key(node: &Node, chain_key: &str, wrap: &str) -> Result<Value, String> {
     let w = wrap_of(p, wrap)?;
     let m = master(node)?;
     let n = next_number(node, &m);
-    let k = Descriptor::account_key(&m, node.app.coin_type(p), n, w, version(p))?;
+    let k = Descriptor::account_key(&m, node.app.coin_type(p).map_err(|e| e.to_string())?, n, w, version(p))?;
     Ok(json!({"chain": p.key, "wrap": wrap_name(w), "vault": n, "key": k.to_string(), "node": node.id_hex()}))
 }
 
@@ -148,7 +148,7 @@ pub fn create(node: &Node, chain_key: &str, name: &str, others: &[String], wrap:
         return Err("give the two other co-signers' keys".into());
     }
     let m = master(node)?;
-    let mut keys = vec![Descriptor::account_key(&m, node.app.coin_type(p), next_number(node, &m), w, version(p))?];
+    let mut keys = vec![Descriptor::account_key(&m, node.app.coin_type(p).map_err(|e| e.to_string())?, next_number(node, &m), w, version(p))?];
     for o in others {
         // Each key alone, as the descriptor reads keys.
         let one = Descriptor::parse(&format!("{}(sortedmulti(1,{}))", if w == Wrap::Wsh { "wsh" } else { "sh" }, o.trim())).map_err(|e| format!("a co-signer's key: {e}"))?;

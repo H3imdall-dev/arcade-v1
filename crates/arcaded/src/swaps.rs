@@ -1718,6 +1718,16 @@ pub(crate) fn running_for(node: &Node, account: &str) -> usize {
     swaps + list(node, "sorder").into_iter().filter(|o| o["account"] == account && o["status"] == "open").count()
 }
 
+/// The swaps still running and the open orders that sign with `account`'s keys: (swaps, orders). As [`running_for`],
+/// and one that names no account (from before swaps and orders named theirs) counts too: it belongs to whichever
+/// account's key its locks name ([`signer`], [`order_account`]), which may be this one. Asked before an account's keys
+/// change (a switch of path scheme, crate::pathsvc::set): a lock's claim or refund is signed with the key the lock
+/// names, and a key derived on the other scheme is another key.
+pub(crate) fn open_for(node: &Node, account: &str) -> (usize, usize) {
+    let of = |v: &Value| v["account"].as_str().is_none_or(|a| a == account);
+    (list(node, "swap").iter().filter(|s| of(s) && !settled(s)).count(), list(node, "sorder").iter().filter(|o| of(o) && o["status"] == "open").count())
+}
+
 /// Whether a swap is over, with nothing left to watch or send: claimed, refunded (its refund is in a block) or failed.
 /// "refunding" (the refund is sent, no block holds it yet) is not: the lock is still watched.
 fn settled(s: &Value) -> bool {

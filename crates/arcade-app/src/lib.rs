@@ -150,6 +150,11 @@ fn dec<T: DeserializeOwned>(table: &'static str, b: &[u8]) -> Result<T> {
     serde_json::from_slice(b).map_err(|_| AppError::Store(StoreError::Corrupt { table, why: "bad record" }))
 }
 
+/// Whether the two path schemes give chain number `chain` different keys (its shared and standard coin types differ).
+pub fn schemes_differ(chain: u16) -> bool {
+    arcade_wallet::chains::ALL_CHAINS.iter().any(|p| p.chain_no == chain && p.bip44_coin_type != p.slip44_coin_type)
+}
+
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
@@ -263,30 +268,6 @@ impl AppDb {
             .collect())
     }
 
-    /// Forget the account in use's remembered tag-slot keys on every chain whose two schemes give different keys (they
-    /// are derived again on next use). Rows on chains where both schemes agree (ARCADE, Bitcoin, Dogecoin, the test
-    /// chains) stay, with the @tags they hold.
-    fn forget_tag_keys(&self) -> Result<()> {
-        let differ = |chain: u16| {
-            arcade_wallet::chains::ALL_CHAINS.iter().any(|p| p.chain_no == chain && p.bip44_coin_type != p.slip44_coin_type)
-        };
-        let gone: Vec<Vec<u8>> = self
-            .ascan(TAG_KEYS, b"")?
-            .into_iter()
-            .filter(|(k, _)| k.len() >= 2 && differ(u16::from_be_bytes([k[0], k[1]])))
-            .map(|(k, _)| self.akey(TAG_KEYS, &k))
-            .collect();
-        if !gone.is_empty() {
-            self.store.write(|w| {
-                for k in &gone {
-                    w.del(TAG_KEYS, k)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
-
     /// Drop every row and secret of account `id` (never the arcade's own wallet).
     pub fn drop_account(&self, id: &str) -> Result<()> {
         if id.is_empty() {
@@ -317,11 +298,26 @@ impl AppDb {
         }
     }
 
-    fn put_secret(&self, name: &str, plain: &[u8]) -> Result<()> {
+    /// `plain` as a SECRETS value: a fresh nonce and the ciphertext.
+    fn seal(&self, plain: &[u8]) -> Result<Vec<u8>> {
         let nonce: [u8; 24] = random();
         let ct = self.cipher.encrypt(&XNonce::from(nonce), plain).map_err(|_| AppError::BadSecret)?;
         let mut v = nonce.to_vec();
         v.extend_from_slice(&ct);
+        Ok(v)
+    }
+
+    /// A SECRETS value opened.
+    fn unseal(&self, v: &[u8]) -> Result<Vec<u8>> {
+        if v.len() < 24 {
+            return Err(AppError::BadSecret);
+        }
+        let nonce: [u8; 24] = v[..24].try_into().unwrap();
+        self.cipher.decrypt(&XNonce::from(nonce), &v[24..]).map_err(|_| AppError::BadSecret)
+    }
+
+    fn put_secret(&self, name: &str, plain: &[u8]) -> Result<()> {
+        let v = self.seal(plain)?;
         let name = self.sname(name);
         self.store.write(|w| w.put(SECRETS, name.as_bytes(), &v))?;
         Ok(())
@@ -334,11 +330,7 @@ impl AppDb {
     /// A secret by its full stored name (the account part already in it).
     fn secret_at(&self, name: &str) -> Result<Option<Vec<u8>>> {
         let Some(v) = self.store.read(|r| r.get(SECRETS, name.as_bytes()))? else { return Ok(None) };
-        if v.len() < 24 {
-            return Err(AppError::BadSecret);
-        }
-        let nonce: [u8; 24] = v[..24].try_into().unwrap();
-        self.cipher.decrypt(&XNonce::from(nonce), &v[24..]).map(Some).map_err(|_| AppError::BadSecret)
+        self.unseal(&v).map(Some)
     }
 
     /// Put a value in `table`, encrypted with this arcade's secret key (messages, groups).
@@ -454,65 +446,160 @@ impl AppDb {
     /// The words and scheme stored under `phrase_name` (a full stored name). The scheme comes with the words
     /// (arcade_wallet::keys::stored_phrase); words with no mark are Shared, unless a separate `paths` record beside them
     /// says Standard (test builds of the standard scheme wrote one). None when that account has no wallet here.
+    ///
+    /// One read transaction for both records, and a record that can't be read is an error, never "Shared": a key
+    /// derived on the wrong scheme is another key (PR 97 re-review, F7).
     fn stored_words(&self, phrase_name: &str) -> Result<Option<(String, Paths)>> {
-        let Some(v) = self.secret_at(phrase_name)? else { return Ok(None) };
-        let text = String::from_utf8(v).map_err(|_| AppError::BadSecret)?;
-        let (words, mut paths) = arcade_wallet::keys::read_stored_phrase(&text);
-        if paths == Paths::Shared {
-            let side = format!("{}paths", phrase_name.strip_suffix("phrase").unwrap_or(""));
-            if let Some(v) = self.secret_at(&side).ok().flatten() {
-                paths = Paths::from_id(&String::from_utf8_lossy(&v)).unwrap_or_default();
-            }
-        }
-        Ok(Some((words.to_string(), paths)))
+        let side = Self::side_name(phrase_name);
+        let (words, side) = self.store.read(|r| Ok((r.get(SECRETS, phrase_name.as_bytes())?, r.get(SECRETS, side.as_bytes())?)))?;
+        let Some(words) = words else { return Ok(None) };
+        self.read_words(&words, side.as_deref()).map(Some)
     }
 
-    /// The path scheme of the account in use. Nothing stored (every wallet made before the standard scheme): Shared.
-    pub fn paths(&self) -> Paths {
-        self.stored_words(&self.sname("phrase")).ok().flatten().map(|(_, p)| p).unwrap_or_default()
+    /// The stored name of the separate `paths` record beside the words stored under `phrase_name`.
+    fn side_name(phrase_name: &str) -> String {
+        format!("{}paths", phrase_name.strip_suffix("phrase").unwrap_or(""))
+    }
+
+    /// Words and scheme from their sealed records ([`Self::stored_words`]).
+    fn read_words(&self, words: &[u8], side: Option<&[u8]>) -> Result<(String, Paths)> {
+        let text = String::from_utf8(self.unseal(words)?).map_err(|_| AppError::BadSecret)?;
+        let (words, mut paths) = arcade_wallet::keys::read_stored_phrase(&text);
+        if paths == Paths::Shared {
+            if let Some(v) = side {
+                paths = Paths::from_id(&String::from_utf8_lossy(&self.unseal(v)?)).unwrap_or_default();
+            }
+        }
+        Ok((words.to_string(), paths))
+    }
+
+    /// The stored name of account `id`'s words ("" = this arcade's own wallet).
+    fn phrase_name_of(id: &str) -> String {
+        if id.is_empty() { "phrase".to_string() } else { format!("acct/{id}/phrase") }
+    }
+
+    /// The words (without the scheme's mark) and the path scheme of the account in use, from one read: what every key
+    /// of the account is derived from. NoWallet when it has none.
+    pub fn words(&self) -> Result<(String, Paths)> {
+        self.stored_words(&self.sname("phrase"))?.ok_or(AppError::NoWallet)
+    }
+
+    /// The path scheme of the account in use. Nothing stored (every wallet made before the standard scheme, and no
+    /// wallet at all): Shared. A record that can't be read is an error, not Shared.
+    pub fn paths(&self) -> Result<Paths> {
+        Ok(self.stored_words(&self.sname("phrase"))?.map(|(_, p)| p).unwrap_or_default())
     }
 
     /// The path scheme of account `id` ("" = this arcade's own wallet), whichever account is active.
-    pub fn paths_of(&self, id: &str) -> Paths {
-        let name = if id.is_empty() { "phrase".to_string() } else { format!("acct/{id}/phrase") };
-        self.stored_words(&name).ok().flatten().map(|(_, p)| p).unwrap_or_default()
+    pub fn paths_of(&self, id: &str) -> Result<Paths> {
+        Ok(self.stored_words(&Self::phrase_name_of(id))?.map(|(_, p)| p).unwrap_or_default())
     }
 
-    /// Change the path scheme of the account in use (Options → "Switch path scheme"): the same words, the other
-    /// scheme's addresses. Its remembered tag-slot keys are forgotten, so they are derived again on the new scheme.
-    pub fn set_paths(&self, paths: Paths) -> Result<()> {
-        let name = self.sname("phrase");
-        let (words, now) = self.stored_words(&name)?.ok_or(AppError::NoWallet)?;
-        if now == paths {
-            return Ok(());
+    /// The @tags the account in use holds on chains where the two path schemes give different keys: (chain number,
+    /// tag). A switch of scheme would leave them behind (their key is the old scheme's), so [`Self::set_paths`]
+    /// refuses while there are any.
+    pub fn tags_on_differing_chains(&self) -> Result<Vec<(u16, String)>> {
+        let mut out = Vec::new();
+        for (_, v) in self.ascan(TAG_KEYS, b"")? {
+            let k: TagKey = dec(TAG_KEYS, &v)?;
+            if let (true, Some(t)) = (schemes_differ(k.chain), k.tag) {
+                out.push((k.chain, t));
+            }
         }
-        self.put_secret("phrase", arcade_wallet::keys::stored_phrase(&words, paths).as_bytes())?;
-        let side = format!("{}paths", name.strip_suffix("phrase").unwrap_or(""));
+        Ok(out)
+    }
+
+    /// Change the path scheme of the account in use (Wallet → Functions → "Switch"): the same words, the other
+    /// scheme's addresses. Its remembered tag-slot keys on chains where the schemes differ are forgotten, so they are
+    /// derived again on the new scheme; rows on chains where both agree (ARCADE, Bitcoin, Dogecoin, the test chains)
+    /// stay, with the @tags they hold.
+    ///
+    /// Refused while the account holds an @tag on a chain where the schemes differ: that tag's key is the old
+    /// scheme's, and forgetting its row would drop the tag out of the wallet (PR 97 re-review, F1).
+    ///
+    /// Everything is one write: the words with their new mark, the old side record and the forgotten rows. Three
+    /// writes could be cut between (a crash, a power cut) and leave old-scheme address rows beside new-scheme keys.
+    /// The check for held tags reads inside that same write, so a tag recorded meanwhile is seen.
+    pub fn set_paths(&self, paths: Paths) -> Result<()> {
+        // The account is read once: every name and row key below belongs to it, whatever is switched to meanwhile.
+        let account = self.active_account();
+        let name = Self::phrase_name_of(&account);
+        let side = Self::side_name(&name);
+        let pre = if account.is_empty() { Vec::new() } else { format!("@{account}/").into_bytes() };
+        let mut outcome: Result<bool> = Ok(false);
         self.store.write(|w| {
+            let Some(stored) = w.get(SECRETS, name.as_bytes())? else {
+                outcome = Err(AppError::NoWallet);
+                return Ok(());
+            };
+            let (words, now) = match self.read_words(&stored, w.get(SECRETS, side.as_bytes())?.as_deref()) {
+                Ok(x) => x,
+                Err(e) => {
+                    outcome = Err(e);
+                    return Ok(());
+                }
+            };
+            if now == paths {
+                return Ok(());
+            }
+            let mut gone = Vec::new();
+            for (k, v) in w.scan_prefix(TAG_KEYS, &pre)? {
+                let rest = &k[pre.len()..];
+                // The own wallet's rows have no account part: the other accounts' ("@id/…") are not its.
+                if (account.is_empty() && rest.first() == Some(&b'@')) || rest.len() < 2 || !schemes_differ(u16::from_be_bytes([rest[0], rest[1]])) {
+                    continue;
+                }
+                match dec::<TagKey>(TAG_KEYS, &v) {
+                    Ok(TagKey { tag: Some(t), chain, .. }) => {
+                        let on = arcade_wallet::chains::ALL_CHAINS.iter().find(|p| p.chain_no == chain).map_or("another chain", |p| p.name);
+                        outcome = Err(AppError::Other(format!(
+                            "not switched: this account holds @{t} on {on}, where the {} and {} path schemes give different keys. After a switch this wallet would no longer hold @{t}'s key. Nothing was changed",
+                            now.id(), paths.id())));
+                        return Ok(());
+                    }
+                    Ok(_) => gone.push(k),
+                    Err(e) => {
+                        outcome = Err(e);
+                        return Ok(());
+                    }
+                }
+            }
+            let sealed = match self.seal(arcade_wallet::keys::stored_phrase(&words, paths).as_bytes()) {
+                Ok(v) => v,
+                Err(e) => {
+                    outcome = Err(e);
+                    return Ok(());
+                }
+            };
+            w.put(SECRETS, name.as_bytes(), &sealed)?;
             w.del(SECRETS, side.as_bytes())?;
+            for k in &gone {
+                w.del(TAG_KEYS, k)?;
+            }
+            outcome = Ok(true);
             Ok(())
         })?;
-        self.forget_tag_keys()?;
-        self.event("wallet", &format!("address paths switched to {}", paths.id()))?;
+        if outcome? {
+            self.event("wallet", &format!("address paths switched to {}", paths.id()))?;
+        }
         Ok(())
     }
 
     /// The coin type the account in use derives with on chain `p` (its path scheme's).
-    pub fn coin_type(&self, p: &arcade_wallet::ChainParams) -> u32 {
-        arcade_wallet::keys::coin_type(p, self.paths())
+    pub fn coin_type(&self, p: &arcade_wallet::ChainParams) -> Result<u32> {
+        Ok(arcade_wallet::keys::coin_type(p, self.paths()?))
     }
 
     /// The words of the account in use (without the scheme's mark).
     pub fn phrase(&self) -> Result<String> {
-        self.stored_words(&self.sname("phrase"))?.map(|(w, _)| w).ok_or(AppError::NoWallet)
+        self.words().map(|(w, _)| w)
     }
 
     /// The key of tag slot `index` on a chain for account `id` ("" = this arcade's own wallet), whichever account is
     /// active: for work that belongs to one account (a swap or an order it placed) and must not follow a switch.
     /// Read only (nothing is remembered). NoWallet when that account is not here (never added, or signed out).
     pub fn account_tag_key(&self, id: &str, p: &arcade_wallet::ChainParams, index: u32) -> Result<arcade_wallet::SecretKey> {
-        let name = if id.is_empty() { "phrase".to_string() } else { format!("acct/{id}/phrase") };
-        let (phrase, paths) = self.stored_words(&name)?.ok_or(AppError::NoWallet)?;
+        let (phrase, paths) = self.stored_words(&Self::phrase_name_of(id))?.ok_or(AppError::NoWallet)?;
         let seed = arcade_wallet::keys::seed_from_phrase(&phrase).map_err(|e| AppError::Other(e.to_string()))?;
         let x = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, paths), index).map_err(|e| AppError::Other(e.to_string()))?;
         Ok(x.key)
@@ -520,8 +607,11 @@ impl AppDb {
 
     /// Derive (and remember) the key for tag slot `index` on a chain.
     pub fn tag_key(&self, p: &arcade_wallet::ChainParams, index: u32) -> Result<(TagKey, arcade_wallet::SecretKey)> {
-        let seed = arcade_wallet::keys::seed_from_phrase(&self.phrase()?).map_err(|e| AppError::Other(e.to_string()))?;
-        let x = arcade_wallet::keys::tag_key(&seed[..], self.coin_type(p), index)
+        // Words and scheme from one read: the row below is written once and kept, so it must never pair these words
+        // with a scheme read at another moment (or defaulted after a failed read).
+        let (phrase, paths) = self.words()?;
+        let seed = arcade_wallet::keys::seed_from_phrase(&phrase).map_err(|e| AppError::Other(e.to_string()))?;
+        let x = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, paths), index)
             .map_err(|e| AppError::Other(e.to_string()))?;
         let pk = x.public();
         let k = self.akey(TAG_KEYS, &KeyBuf::new().u16(p.chain_no).u32(index).done());
@@ -570,10 +660,12 @@ impl AppDb {
     /// account's coin type on the chain), from one reading of the phrase. Nothing is stored: Legacy's key
     /// is the tag key, and the others are worked out again when needed.
     pub fn kind_keys(&self, p: &arcade_wallet::ChainParams, kinds: &[arcade_wallet::keys::AddrKind], index: u32) -> Result<Vec<arcade_wallet::SecretKey>> {
-        let seed = arcade_wallet::keys::seed_from_phrase(&self.phrase()?).map_err(|e| AppError::Other(e.to_string()))?;
+        let (phrase, paths) = self.words()?;
+        let seed = arcade_wallet::keys::seed_from_phrase(&phrase).map_err(|e| AppError::Other(e.to_string()))?;
+        let ct = arcade_wallet::keys::coin_type(p, paths);
         kinds
             .iter()
-            .map(|&k| arcade_wallet::keys::kind_key(&seed[..], k, self.coin_type(p), index).map(|x| x.key).map_err(|e| AppError::Other(e.to_string())))
+            .map(|&k| arcade_wallet::keys::kind_key(&seed[..], k, ct, index).map(|x| x.key).map_err(|e| AppError::Other(e.to_string())))
             .collect()
     }
 
@@ -1083,7 +1175,7 @@ mod tests {
         let db = AppDb::open(d.path()).unwrap();
         // Written the way wallets were before path schemes: the phrase alone.
         db.put_secret("phrase", ABOUT.as_bytes()).unwrap();
-        assert_eq!(db.paths(), Paths::Shared);
+        assert_eq!(db.paths().unwrap(), Paths::Shared);
         for (p, want) in [
             (&LITECOIN_MAIN, "LRzimYwxBz25C8gsL6XYyF7fjWaDnSRa4k"),
             (&DIGIBYTE_MAIN, "DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC"),
@@ -1105,7 +1197,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let db = AppDb::open(d.path()).unwrap();
         db.create_wallet(None).unwrap();
-        assert_eq!(db.paths(), Paths::Standard);
+        assert_eq!(db.paths().unwrap(), Paths::Standard);
         db.set_active_account("std").unwrap();
         db.create_wallet_with(Some(ABOUT), Paths::Standard).unwrap();
         assert_eq!(db.tag_key(&LITECOIN_MAIN, 0).unwrap().0.address, "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez");
@@ -1116,10 +1208,10 @@ mod tests {
         assert_eq!(db.tag_key(&BITCOIN_MAIN, 0).unwrap().0.address, "1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA");
         db.set_active_account("old").unwrap();
         db.create_wallet(Some(ABOUT)).unwrap();
-        assert_eq!(db.paths(), Paths::Shared);
+        assert_eq!(db.paths().unwrap(), Paths::Shared);
         assert_eq!(db.tag_key(&LITECOIN_MAIN, 0).unwrap().0.address, "LRzimYwxBz25C8gsL6XYyF7fjWaDnSRa4k");
         db.set_active_account("").unwrap();
-        assert_eq!((db.paths_of("std"), db.paths_of("old"), db.paths_of("")), (Paths::Standard, Paths::Shared, Paths::Standard));
+        assert_eq!((db.paths_of("std").unwrap(), db.paths_of("old").unwrap(), db.paths_of("").unwrap()), (Paths::Standard, Paths::Shared, Paths::Standard));
         // A fixed account's key follows its own scheme, whichever is active.
         let std_ltc = db.account_tag_key("std", &LITECOIN_MAIN, 0).unwrap();
         let old_ltc = db.account_tag_key("old", &LITECOIN_MAIN, 0).unwrap();
@@ -1127,7 +1219,7 @@ mod tests {
         db.set_active_account("std").unwrap();
         assert_eq!(db.tag_key(&LITECOIN_MAIN, 0).unwrap().1, std_ltc);
         db.drop_account("old").unwrap();
-        assert_eq!(db.paths_of("old"), Paths::Shared, "gone with the account");
+        assert_eq!(db.paths_of("old").unwrap(), Paths::Shared, "gone with the account");
         // The signer's copy carries the scheme too (read with the database closed, as the signer does).
         drop(db);
         let (acct, phrase, paths) = AppDb::read_active_phrase(d.path()).unwrap().unwrap();
@@ -1191,7 +1283,7 @@ mod tests {
         assert!(db.secret("paths").unwrap().is_none(), "one record: no separate scheme record");
         let raw = String::from_utf8(db.secret("phrase").unwrap().unwrap()).unwrap();
         assert!(arcade_wallet::keys::seed_from_phrase(&raw).is_err(), "an older build reading {raw:?} as words gets nothing");
-        assert_eq!((db.phrase().unwrap(), db.paths()), (ABOUT.to_string(), Paths::Standard));
+        assert_eq!((db.phrase().unwrap(), db.paths().unwrap()), (ABOUT.to_string(), Paths::Standard));
         db.set_active_account("old").unwrap();
         db.create_wallet_with(Some(ABOUT), Paths::Shared).unwrap();
         assert_eq!(String::from_utf8(db.secret("phrase").unwrap().unwrap()).unwrap(), ABOUT, "shared words as they always were");
@@ -1199,7 +1291,7 @@ mod tests {
         db.set_active_account("branch").unwrap();
         db.put_secret("phrase", ABOUT.as_bytes()).unwrap();
         db.put_secret("paths", b"standard").unwrap();
-        assert_eq!(db.paths(), Paths::Standard);
+        assert_eq!(db.paths().unwrap(), Paths::Standard);
     }
 
     /// Switching an account's scheme keeps its words and derives the other scheme's addresses from then on.
@@ -1212,10 +1304,125 @@ mod tests {
         assert_eq!(db.tag_key(&LITECOIN_MAIN, 0).unwrap().0.address, "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez");
         let doge = db.tag_key(&DOGECOIN_MAIN, 0).unwrap().0;
         db.set_paths(Paths::Shared).unwrap();
-        assert_eq!((db.phrase().unwrap(), db.paths()), (ABOUT.to_string(), Paths::Shared));
+        assert_eq!((db.phrase().unwrap(), db.paths().unwrap()), (ABOUT.to_string(), Paths::Shared));
         assert_eq!(db.tag_key(&LITECOIN_MAIN, 0).unwrap().0.address, "LRzimYwxBz25C8gsL6XYyF7fjWaDnSRa4k");
         assert_eq!(db.tag_key(&DOGECOIN_MAIN, 0).unwrap().0.address, doge.address, "the same either way: kept");
         db.set_paths(Paths::Standard).unwrap();
         assert_eq!(db.tag_key(&LITECOIN_MAIN, 0).unwrap().0.address, "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez");
+    }
+
+    /// The switch is refused while the account holds an @tag on a chain where the two schemes give different keys (the
+    /// tag's key is the old scheme's: forgetting its row would drop the tag out of the wallet), and nothing is changed.
+    /// A tag on a chain both schemes agree on doesn't stand in the way and stays.
+    #[test]
+    fn switching_is_refused_while_a_tag_is_held_where_the_schemes_differ() {
+        use arcade_wallet::chains::*;
+        let d = tempfile::tempdir().unwrap();
+        let db = AppDb::open(d.path()).unwrap();
+        db.create_wallet_with(Some(ABOUT), Paths::Shared).unwrap();
+        let mut doge = db.tag_key(&DOGECOIN_MAIN, 0).unwrap().0;
+        doge.tag = Some("both".into());
+        db.put_tag_key(&doge).unwrap();
+        let mut ltc = db.tag_key(&LITECOIN_MAIN, 0).unwrap().0;
+        ltc.tag = Some("martin".into());
+        db.put_tag_key(&ltc).unwrap();
+        assert_eq!(db.tags_on_differing_chains().unwrap(), vec![(LITECOIN_MAIN.chain_no, "martin".to_string())]);
+        let e = db.set_paths(Paths::Standard).unwrap_err().to_string();
+        assert!(e.contains("@martin") && e.contains(LITECOIN_MAIN.name) && e.contains("Nothing was changed"), "{e}");
+        assert_eq!(db.paths().unwrap(), Paths::Shared);
+        assert_eq!(db.tag_keys(LITECOIN_MAIN.chain_no).unwrap(), vec![ltc.clone()], "the tag's row is still there");
+        assert_eq!(String::from_utf8(db.secret("phrase").unwrap().unwrap()).unwrap(), ABOUT, "the words as they were stored");
+        // Another account's tag on that chain is not this account's business.
+        db.set_active_account("two").unwrap();
+        db.create_wallet_with(Some(ABOUT), Paths::Shared).unwrap();
+        db.tag_key(&LITECOIN_MAIN, 0).unwrap();
+        db.set_paths(Paths::Standard).unwrap();
+        assert_eq!(db.paths().unwrap(), Paths::Standard);
+        // Once the tag is gone from the differing chain, the own wallet switches, and its Dogecoin tag stays.
+        db.set_active_account("").unwrap();
+        ltc.tag = None;
+        db.put_tag_key(&ltc).unwrap();
+        db.set_paths(Paths::Standard).unwrap();
+        assert_eq!(db.tag_keys(DOGECOIN_MAIN.chain_no).unwrap(), vec![doge]);
+    }
+
+    /// The switch is one write: afterwards the stored scheme, the side record and every remembered row agree. No row
+    /// of the account names an address its words don't derive on the scheme now stored, and other accounts' rows and
+    /// words are untouched.
+    #[test]
+    fn a_switch_leaves_keys_and_rows_consistent() {
+        use arcade_wallet::chains::*;
+        let d = tempfile::tempdir().unwrap();
+        let db = AppDb::open(d.path()).unwrap();
+        // The own wallet, with rows on chains of both sorts; and an account from a test build (a side record).
+        db.create_wallet_with(Some(ABOUT), Paths::Shared).unwrap();
+        for p in [&LITECOIN_MAIN, &DIGIBYTE_MAIN, &PEPECOIN_MAIN, &DOGECOIN_MAIN, &BITCOIN_MAIN] {
+            db.tag_key(p, 0).unwrap();
+            db.tag_key(p, 1).unwrap();
+        }
+        db.set_active_account("branch").unwrap();
+        db.put_secret("phrase", ABOUT.as_bytes()).unwrap();
+        db.put_secret("paths", b"standard").unwrap();
+        let branch_ltc = db.tag_key(&LITECOIN_MAIN, 0).unwrap().0;
+        let consistent = |db: &AppDb| {
+            let (words, paths) = db.words().unwrap();
+            let seed = arcade_wallet::keys::seed_from_phrase(&words).unwrap();
+            for p in ALL_CHAINS.iter() {
+                for row in db.tag_keys(p.chain_no).unwrap() {
+                    let x = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, paths), row.index).unwrap();
+                    assert_eq!(row.address, arcade_wallet::keys::p2pkh_address(&x.public(), p.p2pkh_version), "{} slot {} under {}", p.key, row.index, paths.id());
+                }
+            }
+        };
+        db.set_active_account("").unwrap();
+        consistent(&db);
+        let writes_before = db.events_after(None, 500).unwrap().len();
+        db.set_paths(Paths::Standard).unwrap();
+        assert_eq!(db.paths().unwrap(), Paths::Standard);
+        consistent(&db);
+        assert!(db.tag_keys(LITECOIN_MAIN.chain_no).unwrap().is_empty(), "rows where the schemes differ are forgotten");
+        assert_eq!(db.tag_keys(DOGECOIN_MAIN.chain_no).unwrap().len(), 2, "rows where they agree stay");
+        assert_eq!(db.events_after(None, 500).unwrap().len(), writes_before + 1, "the switch is noted once");
+        // Derived again on the new scheme, still consistent.
+        db.tag_key(&LITECOIN_MAIN, 0).unwrap();
+        consistent(&db);
+        // The other account: untouched by the own wallet's switch; its own switch drops its side record in the same write.
+        db.set_active_account("branch").unwrap();
+        assert_eq!(db.tag_keys(LITECOIN_MAIN.chain_no).unwrap(), vec![branch_ltc]);
+        consistent(&db);
+        db.set_paths(Paths::Shared).unwrap();
+        assert!(db.secret("paths").unwrap().is_none(), "no side record left to say Standard");
+        assert_eq!(db.paths().unwrap(), Paths::Shared);
+        consistent(&db);
+        // Switching to the scheme it already has writes nothing.
+        db.set_paths(Paths::Shared).unwrap();
+        consistent(&db);
+    }
+
+    /// Words or a scheme record that can't be read are an error, never "Shared": no key is derived and no row is
+    /// remembered for a scheme that was only a default.
+    #[test]
+    fn an_unreadable_scheme_is_an_error_not_shared() {
+        use arcade_wallet::chains::*;
+        let d = tempfile::tempdir().unwrap();
+        let db = AppDb::open(d.path()).unwrap();
+        // A test-build account: plain words and a side record saying Standard; the side record is damaged.
+        db.put_secret("phrase", ABOUT.as_bytes()).unwrap();
+        db.store.write(|w| w.put(SECRETS, b"paths", &[7u8; 40])).unwrap();
+        assert!(db.paths().is_err() && db.paths_of("").is_err() && db.coin_type(&LITECOIN_MAIN).is_err());
+        assert!(db.tag_key(&LITECOIN_MAIN, 0).is_err());
+        assert!(db.kind_keys(&LITECOIN_MAIN, &[arcade_wallet::keys::AddrKind::Legacy], 0).is_err());
+        assert!(db.account_tag_key("", &LITECOIN_MAIN, 0).is_err());
+        assert!(db.set_paths(Paths::Standard).is_err());
+        assert!(db.tag_keys(LITECOIN_MAIN.chain_no).unwrap().is_empty(), "nothing remembered");
+        // Readable again: Standard, as it says.
+        db.put_secret("paths", b"standard").unwrap();
+        assert_eq!(db.tag_key(&LITECOIN_MAIN, 0).unwrap().0.address, "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez");
+        // The words themselves damaged: an error too.
+        db.store.write(|w| w.put(SECRETS, b"phrase", &[7u8; 40])).unwrap();
+        assert!(db.paths().is_err() && db.words().is_err());
+        // No wallet at all is not an error: Shared, as before.
+        let e = tempfile::tempdir().unwrap();
+        assert_eq!(AppDb::open(e.path()).unwrap().paths().unwrap(), Paths::Shared);
     }
 }

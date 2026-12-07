@@ -78,7 +78,7 @@ pub fn stopping_reply() -> Value {
 /// Every error code an answer may carry (openapi.json lists them; agents match on these, not on the text).
 pub const ERROR_CODES: &[&str] = &[
     "unknown_command", "unknown_route", "not_found", "bad_args", "forbidden", "unknown_chain", "not_installed",
-    "insufficient_funds", "not_enough_arcade", "client_ref_used", "starting", "stopping", "paths_unknown", "error",
+    "insufficient_funds", "not_enough_arcade", "client_ref_used", "starting", "stopping", "paths_unknown", "proofs_wait", "error",
 ];
 
 /// A stable code for an error's text (ARCADE #25: scripts matched the text): kept beside `error`.
@@ -88,6 +88,8 @@ pub fn error_code(e: &str) -> &'static str {
         "client_ref_used"
     } else if l.starts_with("paths_unknown") {
         "paths_unknown"
+    } else if l.starts_with("proofs_wait") {
+        "proofs_wait"
     } else if l.starts_with("unknown command") || l.starts_with("unknown method") {
         "unknown_command"
     } else if l.starts_with("unknown route") {
@@ -249,8 +251,8 @@ fn after_create(node: &Node, restored: bool) {
     crate::arcfaucet::node_gift_ask(node);
     // An account on the standard path scheme proves its addresses on every coin as soon as it can pay for it (the
     // wallet proofs thread tries again every 10 minutes): payments to its @tag in other coins go there.
-    if node.app.paths() == arcade_app::Paths::Standard {
-        let _ = crate::walletproofs::publish(node, false);
+    if node.app.paths().is_ok_and(|p| p == arcade_app::Paths::Standard) {
+        let _ = crate::walletproofs::publish(node, crate::walletproofs::How::Look);
     }
 }
 
@@ -569,8 +571,8 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "peers" => Ok(json!(node.links.lock().unwrap().values().map(|l| json!({"addr": l.addr, "node_id": l.node_id, "since": l.since})).collect::<Vec<_>>())),
         "wallet.create" => create_wallet(node, s("phrase").as_deref(), crate::pathsvc::parse(s("paths").as_deref())?),
         "wallet.phrase" => {
-            let paths = node.app.paths();
-            Ok(json!({"phrase": node.app.phrase().map_err(|e| e.to_string())?, "paths": paths.id(), "paths_note": crate::pathsvc::other_wallets_note(paths)}))
+            let (phrase, paths) = node.app.words().map_err(|e| e.to_string())?;
+            Ok(json!({"phrase": phrase, "paths": paths.id(), "paths_note": crate::pathsvc::other_wallets_note(paths)}))
         }
         "wallet.paths" => crate::pathsvc::status(node, req["check"] == true),
         "wallet.paths_set" => crate::pathsvc::set(node, crate::pathsvc::parse(s("paths").as_deref())?.ok_or("paths required: shared or standard")?),
@@ -590,6 +592,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             let installed = !crate::borrow::is_borrowed(cp.key) && crate::chains::kept(node, cp) && node.chain.addresses_on(cp.chain_no).unwrap_or(false);
             let multi = arcade_wallet::keys::kinds_for(cp).len() > 1;
             let pref = crate::coinsend::pref_kind(node, cp);
+            let ct = node.app.coin_type(cp).map_err(|e| e.to_string())?;
             Ok(json!(keys.iter().map(|k| {
                 let pk = arcade_wallet::secp256k1::PublicKey::from_slice(&hex::decode(&k.pubkey).unwrap()).unwrap();
                 // Every address of the key (DigiByte: dgb1... to receive, its D... still counted).
@@ -615,7 +618,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                     .map(|(kd, v)| {
                         let ks: Vec<Vec<u8>> = v.iter().map(|(_, s)| s.clone()).collect();
                         let kb = if counted { crate::sitesvc::wallet_figures(node, cp, &ks).map(|f| f.balance) } else { None };
-                        json!({"id": kd.id(), "label": kd.label(), "path": kd.path(node.app.coin_type(cp), k.index),
+                        json!({"id": kd.id(), "label": kd.label(), "path": kd.path(ct, k.index),
                                "address": v[0].0, "legacy": v.get(1).map(|x| x.0.clone()), "balance": kb})
                     })
                     .collect();
@@ -1102,7 +1105,10 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "a.contact_add" => crate::arcledger::a_contact_add(node, &req),
         "a.contact_delete" => crate::arcledger::a_contact_delete(node, &s("id").ok_or("id required")?),
         "a.wallets" => crate::walletproofs::a_wallets(node, &req),
-        "a.wallets_publish" => crate::walletproofs::publish(node, req["force"] == true),
+        "a.wallets_publish" => {
+            use crate::walletproofs::How;
+            crate::walletproofs::publish(node, if req["replace"] == true { How::Replace } else if req["force"] == true { How::Now } else { How::Look })
+        }
         "a.card_addresses" => crate::walletproofs::card_addresses(node),
         "a.card_address" => crate::walletproofs::set_card_address(node, &s("coin").ok_or("coin required")?, &s("address").ok_or("address required")?, req["show"] != false),
         "a.post" => crate::arcledger::a_post(node, &s("text").ok_or("text required")?),

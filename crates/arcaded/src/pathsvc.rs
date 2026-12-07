@@ -247,9 +247,9 @@ pub fn for_restore(node: &Node, phrase: &str, asked: Option<Paths>) -> Result<(P
 /// `wallet.paths {check?}`: the active account's scheme and what other wallets need; with `check`, what the chains
 /// read here point at now (`detected`), and `differs` when that is the other scheme (Options offers the switch).
 pub fn status(node: &Node, check: bool) -> R {
-    let paths = node.app.paths();
+    let paths = node.app.paths().map_err(|e| e.to_string())?;
     let mut out = json!({"paths": paths.id(), "paths_note": other_wallets_note(paths), "has_wallet": node.app.has_wallet().unwrap_or(false),
-                         "proofs_conflict": crate::walletproofs::conflict()});
+                         "proofs_conflict": crate::walletproofs::conflict(node)});
     if check && out["has_wallet"] == true {
         let phrase = node.app.phrase().map_err(|e| e.to_string())?;
         let (found, ev) = detect(node, &phrase)?;
@@ -259,15 +259,68 @@ pub fn status(node: &Node, check: bool) -> R {
     Ok(out)
 }
 
+/// What stands in the way of switching the active account's scheme now, in words (None: nothing). On every coin where
+/// the two schemes differ the account's key changes with the switch, so work that was started with the old key must
+/// be over first (PR 97 re-review, F1):
+/// - a swap still running: its lock names the old key, and its claim or refund is signed with it (crate::swaps);
+/// - an open order (the swap book's, a DigiDollar order): a taker's lock would name a key this account no longer signs
+///   with;
+/// - an @tag claim on its way on a chain where the schemes differ: it is paid from, and lands on, the old key.
+///
+/// An @tag already held on such a chain is refused by the switch itself (arcade_app::AppDb::set_paths, inside its one
+/// write); it is named here too, so the owner hears of everything at once.
+fn switch_blocked(node: &Node) -> Result<Option<String>, String> {
+    let account = node.app.active_account();
+    let mut open: Vec<String> = Vec::new();
+    let n = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let (swaps, orders) = crate::swaps::open_for(node, &account);
+    if swaps > 0 {
+        open.push(format!("{} (it finishes or is refunded by itself: see Swaps)", n(swaps, "swap still running", "swaps still running")));
+    }
+    if orders > 0 {
+        open.push(format!("{} (cancel it, or wait until it is taken and finished)", n(orders, "open swap order", "open swap orders")));
+    }
+    let dd = crate::ddmarket::orders(node, None, false).iter().filter(|o| o["account"].as_str().is_none_or(|a| a == account)).count();
+    if dd > 0 {
+        open.push(format!("{} (cancel it, or wait until it is filled)", n(dd, "open DigiDollar order", "open DigiDollar orders")));
+    }
+    // Claims are kept per arcade and signed by the account in use (crate::claims::advance_one).
+    for c in node.app.claims().map_err(|e| e.to_string())? {
+        if matches!(c.status, arcade_app::ClaimStatus::Checking | arcade_app::ClaimStatus::Funding | arcade_app::ClaimStatus::Sent) && arcade_app::schemes_differ(c.chain) {
+            let on = arcade_chain::params::ALL_CHAINS.iter().find(|p| p.chain_no == c.chain).map_or("another chain", |p| p.name);
+            open.push(format!("the claim for @{} on {on} (wait until it is confirmed or has failed)", c.tag));
+        }
+    }
+    for (chain, tag) in node.app.tags_on_differing_chains().map_err(|e| e.to_string())? {
+        let on = arcade_chain::params::ALL_CHAINS.iter().find(|p| p.chain_no == chain).map_or("another chain", |p| p.name);
+        open.push(format!("@{tag} held on {on}, where the two schemes give different keys (this wallet would no longer hold its key)"));
+    }
+    if open.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!("not switched: this account still has {}. Their keys are this scheme's: after a switch they could not be signed for. Nothing was changed", open.join("; "))))
+}
+
 /// `wallet.paths_set {paths}`: switch the active account to the other scheme (the same words; the other scheme's
-/// addresses from now on). The signer gets the words with the new scheme. Its @tag stays: the home key is the same
-/// under both. Coins left at the old scheme's addresses show in `wallet.other_paths`.
+/// addresses from now on). The signer gets the words with the new scheme. An @tag on ARCADE, the test chains, Bitcoin
+/// or Dogecoin stays (their key is the same under both schemes). Coins left at the old scheme's addresses show in
+/// `wallet.other_paths`.
+///
+/// Refused, with what is open, while the account has a swap still running, an open order, an @tag claim on its way on
+/// a chain where the schemes differ, or an @tag held on such a chain ([`switch_blocked`]).
 pub fn set(node: &Node, paths: Paths) -> R {
-    let was = node.app.paths();
-    node.app.set_paths(paths).map_err(|e| e.to_string())?;
+    let was = node.app.paths().map_err(|e| e.to_string())?;
     if was != paths {
-        let words = node.app.phrase().map_err(|e| e.to_string())?;
-        crate::signer::publish(&node.home, &node.app.active_account(), &words, paths);
+        if let Some(why) = switch_blocked(node)? {
+            return Err(why);
+        }
+        // One write: words, scheme and forgotten rows (and its own refusal for a held tag).
+        node.app.set_paths(paths).map_err(|e| e.to_string())?;
+        // The signer's own sealed copy follows; were this cut off, the next start copies it again (main.rs).
+        let (words, now) = node.app.words().map_err(|e| e.to_string())?;
+        crate::signer::publish(&node.home, &node.app.active_account(), &words, now);
+        // A proof conflict found under the old scheme says nothing about the new one.
+        crate::walletproofs::forget_conflict(node);
     }
     Ok(json!({"paths": paths.id(), "was": was.id(), "changed": was != paths, "paths_note": other_wallets_note(paths)}))
 }
@@ -287,8 +340,7 @@ struct Find {
 /// Every address worth looking at on `p` for the account in use: each tag slot's (at least slot 0) of every kind under
 /// the other scheme, and for a Standard account its home key's hash on `p` (old same-key payments). Its own addresses
 /// are left out.
-fn finds_on(node: &Node, seed: &[u8], p: &'static ChainParams) -> Vec<Find> {
-    let paths = node.app.paths();
+fn finds_on(node: &Node, seed: &[u8], paths: Paths, p: &'static ChainParams) -> Vec<Find> {
     let own_ct = coin_type(p, paths);
     let other_ct = coin_type(p, paths.other());
     let own: Vec<Vec<u8>> = crate::coinsend::own_scripts(node, p).unwrap_or_default().into_iter().map(|(_, s)| s).collect();
@@ -323,8 +375,10 @@ fn finds_on(node: &Node, seed: &[u8], p: &'static ChainParams) -> Vec<Find> {
     out
 }
 
-fn seed(node: &Node) -> Result<impl std::ops::Deref<Target = [u8; 64]>, String> {
-    arcade_wallet::keys::seed_from_phrase(&node.app.phrase().map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+/// The active account's seed and path scheme, from one read of its words.
+fn seed(node: &Node) -> Result<(impl std::ops::Deref<Target = [u8; 64]>, Paths), String> {
+    let (words, paths) = node.app.words().map_err(|e| e.to_string())?;
+    Ok((arcade_wallet::keys::seed_from_phrase(&words).map_err(|e| e.to_string())?, paths))
 }
 
 /// `wallet.other_paths {chain?}`: per chain read here, the active account's addresses at the other scheme's paths
@@ -338,11 +392,10 @@ pub fn other_paths(node: &Node, chain: Option<&str>) -> R {
 }
 
 fn other_paths_on(node: &Node, chains: &[&'static ChainParams]) -> R {
-    let seed = seed(node)?;
-    let paths = node.app.paths();
+    let (seed, paths) = seed(node)?;
     let (mut found, mut unread, mut looked) = (Vec::new(), Vec::new(), 0usize);
     for p in chains.iter().copied() {
-        let finds = finds_on(node, &seed[..], p);
+        let finds = finds_on(node, &seed[..], paths, p);
         if finds.is_empty() {
             continue;
         }
@@ -417,9 +470,9 @@ pub fn other_paths_move(node: &Node, chain: &str, address: &str, broadcast: bool
 }
 
 fn move_on(node: &Node, p: &'static ChainParams, address: &str, broadcast: bool) -> R {
-    let seed = seed(node)?;
+    let (seed, paths) = seed(node)?;
     let address = address.trim();
-    let f = finds_on(node, &seed[..], p).into_iter().find(|f| f.address == address).ok_or("that address is not one of this account's addresses at other paths on that chain")?;
+    let f = finds_on(node, &seed[..], paths, p).into_iter().find(|f| f.address == address).ok_or("that address is not one of this account's addresses at other paths on that chain")?;
     let coins = coins_of(node, &f)?;
     if coins.is_empty() {
         return Err(format!("{address} has no coins that can be moved now (none, still waiting, or carrying an inscription)"));
@@ -494,6 +547,82 @@ mod tests {
         assert_eq!(ev["shared"]["tag"], "abandon");
         assert_eq!(for_restore(node, ABOUT, Some(Paths::Standard)).unwrap().0, Paths::Standard);
         assert_eq!(for_restore(node, ABOUT, None).unwrap().0, Paths::Shared);
+    }
+
+    fn meta(node: &Node, key: &str, v: Option<Value>) {
+        node.app.store.write(|w| match &v {
+            Some(v) => w.put(arcade_app::META, key.as_bytes(), v.to_string().as_bytes()),
+            None => w.del(arcade_app::META, key.as_bytes()).map(|_| ()),
+        }).unwrap();
+    }
+
+    fn ltc_address(node: &Node) -> String {
+        node.app.tag_key(&arcade_chain::params::LITECOIN_MAIN, 0).unwrap().0.address
+    }
+
+    /// The switch is refused, naming what is open, while the account has a swap still running, an open order, a claim
+    /// on its way or an @tag on a chain where the schemes differ: their keys are the old scheme's (a swap's claim or
+    /// refund is signed with the key its lock names). Nothing changes until all of it is over; then it switches, and
+    /// the signer's copy follows.
+    #[test]
+    fn a_switch_waits_for_swaps_orders_claims_and_tags() {
+        use arcade_chain::params::{LITECOIN_MAIN, PEPECOIN_MAIN};
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        node.app.create_wallet_with(Some(ABOUT), Paths::Shared).unwrap();
+        let shared_ltc = ltc_address(node);
+        let refused = |what: &str| {
+            let e = set(node, Paths::Standard).unwrap_err();
+            assert!(e.starts_with("not switched") && e.contains(what) && e.contains("Nothing was changed"), "{what}: {e}");
+            assert_eq!(node.app.paths().unwrap(), Paths::Shared, "{what}");
+            assert_eq!(ltc_address(node), shared_ltc, "{what}: the key is the one before");
+            assert_eq!(crate::swaps::account_key(node, &LITECOIN_MAIN, "").unwrap().1, arcade_wallet::secp256k1::PublicKey::from_slice(&hex::decode(node.app.tag_key(&LITECOIN_MAIN, 0).unwrap().0.pubkey).unwrap()).unwrap(), "{what}: a swap still signs with it");
+        };
+        // A swap of this account that is not over (locked, its claim or refund still to sign).
+        meta(node, "swap:aa", Some(json!({"id": "aa", "role": "taker", "account": "", "step": "locked"})));
+        refused("1 swap still running");
+        // "refunding" is not over either (the refund is sent, no block holds it); another account's swaps don't count.
+        meta(node, "swap:aa", Some(json!({"id": "aa", "role": "taker", "account": "", "step": "refunding"})));
+        meta(node, "swap:bb", Some(json!({"id": "bb", "role": "maker", "account": "someone", "step": "locked"})));
+        refused("1 swap still running");
+        // One from before swaps named their account may be this account's: it counts.
+        meta(node, "swap:aa", Some(json!({"id": "aa", "role": "taker", "account": "", "step": "claimed"})));
+        meta(node, "swap:cc", Some(json!({"id": "cc", "role": "maker", "step": "waiting"})));
+        refused("1 swap still running");
+        meta(node, "swap:cc", Some(json!({"id": "cc", "role": "maker", "step": "refunded"})));
+        // An open order on the swap book, and a DigiDollar order.
+        meta(node, "sorder:o1", Some(json!({"id": "o1", "account": "", "status": "open"})));
+        refused("1 open swap order");
+        meta(node, "sorder:o1", Some(json!({"id": "o1", "account": "", "status": "cancelled"})));
+        meta(node, "ddorder:d1", Some(json!({"id": "d1", "account": "", "status": "open", "chain": "dgb"})));
+        refused("1 open DigiDollar order");
+        meta(node, "ddorder:d1", Some(json!({"id": "d1", "account": "", "status": "closed", "chain": "dgb"})));
+        // A claim on its way on a chain where the schemes differ.
+        let mut claim = arcade_app::Claim { id: "c1".into(), chain: PEPECOIN_MAIN.chain_no, tag: "martin".into(), key_index: 0, status: arcade_app::ClaimStatus::Funding,
+                                            txid: None, note: String::new(), created: 1, updated: 1 };
+        node.app.put_claim(&claim).unwrap();
+        refused("the claim for @martin on Pepecoin");
+        claim.status = arcade_app::ClaimStatus::Failed;
+        node.app.put_claim(&claim).unwrap();
+        // One on a chain where both schemes give the same key (the home test chain) is signed by the same key after.
+        node.app.put_claim(&arcade_app::Claim { id: "c2".into(), chain: node.ledger_home().chain_no, status: arcade_app::ClaimStatus::Funding, ..claim.clone() }).unwrap();
+        // An @tag held on a chain where the schemes differ.
+        let mut k = node.app.tag_key(&PEPECOIN_MAIN, 0).unwrap().0;
+        k.tag = Some("martin".into());
+        node.app.put_tag_key(&k).unwrap();
+        refused("@martin held on Pepecoin");
+        k.tag = None;
+        node.app.put_tag_key(&k).unwrap();
+        // Everything over: it switches, and switching back needs the same.
+        let r = set(node, Paths::Standard).unwrap();
+        assert_eq!((r["changed"].as_bool(), r["paths"].as_str(), r["was"].as_str()), (Some(true), Some("standard"), Some("shared")));
+        assert_eq!(node.app.paths().unwrap(), Paths::Standard);
+        assert_ne!(ltc_address(node), shared_ltc);
+        assert!(!arcade_signer::import_account(&node.home, "", ABOUT, Paths::Standard).unwrap(), "the signer already holds the words on the new scheme");
+        meta(node, "swap:dd", Some(json!({"id": "dd", "role": "taker", "account": "", "step": "locked"})));
+        assert!(set(node, Paths::Shared).unwrap_err().contains("1 swap still running"));
+        // Asking for the scheme it has is not a switch: nothing to refuse.
+        assert_eq!(set(node, Paths::Standard).unwrap()["changed"], false);
     }
 
     /// ARCADE derives the same keys under both schemes (3 on mainnet, 1 on testnet).

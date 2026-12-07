@@ -279,6 +279,23 @@ fn confirmed_coins(node: &Node, script: &[u8]) -> Vec<Utxo> {
     out
 }
 
+/// Why a standard-path account can't claim its @handle yet, by where its wallet proofs stand (None: it can). Every
+/// new wallet is on standard paths, so the first-run claim meets this: each answer says the real reason and what to
+/// do, and the ones that pass by themselves carry the code `proofs_wait` (crate::api::error_code) so the window waits
+/// and asks again instead of failing (PR 97 re-review, F3: one text, "try again in a few minutes", stood for all of
+/// them, a failed read included).
+fn proofs_first(state: crate::walletproofs::ForClaim) -> Option<String> {
+    use crate::walletproofs::ForClaim::*;
+    const WHY: &str = "A new wallet first publishes its address on every coin (wallet proofs), so a payment to your @handle in any coin reaches this wallet";
+    Some(match state {
+        Confirmed => return None,
+        NoCoins(what) => format!("proofs_wait: your @handle waits for a little ARCADE. {WHY}; that costs a fraction of an ARCADE, which hasn't arrived yet ({what}). It is asked for from the faucet by itself: nothing to do but wait, the claim goes on then"),
+        Waiting => format!("proofs_wait: your @handle waits for the next block. {WHY}; they are sent and no block holds them yet (about a minute). Nothing to do: the claim goes on then"),
+        Unreadable(why) => format!("proofs_wait: your @handle waits for this wallet's wallet proofs, and they can't be read here now: {why}. {WHY}. This is asked again by itself; if it stays like this, check in Chains & Coins that the ARCADE chain is installed or borrowed and reachable"),
+        Conflict(why) => format!("your @handle can't be claimed from here yet: {why}"),
+    })
+}
+
 pub fn start_on(node: &Node, p: &'static ChainParams, tag: &str) -> Result<Claim, String> {
     let ck = check_on(node, p, tag);
     if !ck.available {
@@ -288,10 +305,12 @@ pub fn start_on(node: &Node, p: &'static ChainParams, tag: &str) -> Result<Claim
         return Err("create a wallet first (arcade wallet create)".into());
     }
     // A standard-path account claims once its wallet proofs are in a block, so a payment to the @handle in another coin
-    // finds its own address there (Martin's review of PR 97). They go out by themselves as soon as it has ARCADE.
-    if node.app.paths() == arcade_app::Paths::Standard && !cfg!(test) && !crate::walletproofs::confirmed(node).unwrap_or(false) {
-        let _ = crate::walletproofs::publish(node, false);
-        return Err("this account's wallet proofs aren't in a block yet: a standard-path account claims its @handle once they are, so payments to it in every coin find its addresses. They go out as soon as it has ARCADE; try again in a few minutes".into());
+    // finds its own address there (Martin's review of PR 97). They go out by themselves as soon as it has ARCADE. A
+    // scheme that can't be read is not "shared": nothing is claimed for a guess.
+    if node.app.paths().map_err(|e| e.to_string())? == arcade_app::Paths::Standard {
+        if let Some(why) = proofs_first(crate::walletproofs::for_claim(node)) {
+            return Err(why);
+        }
     }
     // One @handle per wallet (Martin 2026-11-10: no claiming more than one), on each chain.
     if let Some(t) = node.app.tag_keys(p.chain_no).unwrap_or_default().into_iter().find_map(|k| k.tag) {
@@ -626,11 +645,11 @@ pub fn find_own_tag(node: &Node, now: bool) -> Option<String> {
         }
         *last = t;
     }
-    let phrase = node.app.phrase().ok()?;
+    let (phrase, paths) = node.app.words().ok()?;
     let seed = arcade_wallet::keys::seed_from_phrase(&phrase).ok()?;
     for i in 0..RESTORE_SLOTS {
         // Derived without being written down: only the slot found is kept.
-        let Ok(x) = arcade_wallet::keys::tag_key(&seed[..], node.app.coin_type(p), i) else { return None };
+        let Ok(x) = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, paths), i) else { return None };
         let address = arcade_wallet::keys::p2pkh_address(&x.public(), p.p2pkh_version);
         // On ARCADE or the ledger home: the same key (crate::hometag).
         let mut tag = crate::hometag::of_address(node, &address);
@@ -873,8 +892,8 @@ pub fn start_status(node: &Node) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use super::mesh_verdict;
-    use serde_json::json;
+    use super::{mesh_verdict, start_on};
+    use serde_json::{json, Value};
 
     #[test]
     fn a_lagging_arcade_trusts_only_the_mesh() {
@@ -885,5 +904,70 @@ mod tests {
         // The mesh could not be reached: unknown.
         assert!(mesh_verdict(Err("@abc is not claimed (asked the mesh too: no arcade on the mesh offers Pepecoin testnet right now)".into())).is_err());
         assert!(mesh_verdict(Ok(json!({}))).is_err());
+    }
+
+    fn standard_wallet() -> crate::sitesvc::tests::T {
+        let t = crate::sitesvc::tests::setup();
+        let _ = t.node.chain.add_indexer(t.p.chain_no, std::sync::Arc::new(arcade_ledger::engine::LedgerIndexer));
+        t.node.app.create_wallet(None).unwrap();
+        assert_eq!(t.node.app.paths().unwrap(), arcade_app::Paths::Standard, "new words are standard");
+        t
+    }
+
+    fn proofs_read(in_block: Result<bool, &str>, sent: Result<Value, &str>) {
+        crate::walletproofs::TEST_CLAIM_READS.with(|c| *c.borrow_mut() = Some((in_block.map_err(String::from), sent.map_err(String::from))));
+    }
+
+    /// A new (standard-path) wallet's claim before its wallet proofs are in a block is refused, and nothing is claimed.
+    /// The answer says which of the three it waits for: the ARCADE to pay for the proofs; a block for the proofs
+    /// sent; or proofs that can't be read, with why. Each carries the code the window waits and asks again on.
+    #[test]
+    fn a_standard_account_claims_once_its_proofs_are_in_a_block() {
+        let t = standard_wallet();
+        let (node, p) = (&t.node, t.p);
+        let refused = |words: &[&str]| {
+            let e = start_on(node, p, "newname").unwrap_err();
+            assert_eq!(crate::api::error_code(&e), "proofs_wait", "{e}");
+            for w in words {
+                assert!(e.contains(w), "{w:?} not in: {e}");
+            }
+            assert!(!e.contains("try again in a few minutes"), "{e}");
+            assert!(node.app.claims().unwrap().is_empty(), "no claim was started");
+            e
+        };
+        // 1. No ARCADE yet to publish the proofs with.
+        proofs_read(Ok(false), Ok(json!({"sent": false, "state": "no_coins", "why": "waiting for ARCADE: 1 records need about 0.003001 ARCADE, the wallet has 0", "proofs": 12})));
+        let no_coins = refused(&["waits for a little ARCADE", "the wallet has 0", "asked for from the faucet by itself"]);
+        // 2. Sent (now, or before), waiting for a block.
+        proofs_read(Ok(false), Ok(json!({"sent": true, "proofs": 12, "txids": ["00"], "fee": 1})));
+        let waiting = refused(&["waits for the next block", "about a minute"]);
+        proofs_read(Ok(false), Ok(json!({"sent": false, "state": "waiting", "why": "sent already; waiting for a block", "proofs": 12})));
+        assert_eq!(refused(&[]), waiting);
+        // 3. They can't be read: said with why, never as "not there yet" (before, this was the same text for ever).
+        proofs_read(Err("the ARCADE chain isn't installed or borrowed here"), Ok(Value::Null));
+        let unread = refused(&["can't be read here now", "the ARCADE chain isn't installed or borrowed here", "Chains & Coins"]);
+        proofs_read(Ok(false), Err("no keeper of ARCADE answered"));
+        refused(&["could not be sent", "no keeper of ARCADE answered"]);
+        assert!(no_coins != waiting && waiting != unread && no_coins != unread, "three states, three texts");
+        // The other path scheme's proofs on the chain: the owner must choose; waiting would not help, so no wait code.
+        proofs_read(Ok(false), Ok(json!({"sent": false, "state": "conflict", "conflict": true, "why": "the chain holds this account's wallet proofs for the shared path scheme", "proofs": 12})));
+        let e = start_on(node, p, "newname").unwrap_err();
+        assert!(crate::api::error_code(&e) != "proofs_wait" && e.contains("shared path scheme"), "{e}");
+        assert!(node.app.claims().unwrap().is_empty());
+        // In a block: the claim starts.
+        proofs_read(Ok(true), Ok(Value::Null));
+        let c = start_on(node, p, "newname").unwrap();
+        assert_eq!((c.tag.as_str(), node.app.claims().unwrap().len()), ("newname", 1));
+    }
+
+    /// The gate is for standard-path accounts only: an account from before (shared paths) claims as it always did,
+    /// whatever its proofs.
+    #[test]
+    fn a_shared_account_claims_without_proofs() {
+        let t = crate::sitesvc::tests::setup();
+        let _ = t.node.chain.add_indexer(t.p.chain_no, std::sync::Arc::new(arcade_ledger::engine::LedgerIndexer));
+        t.node.app.create_wallet_with(None, arcade_app::Paths::Shared).unwrap();
+        proofs_read(Err("unreadable"), Err("unsendable"));
+        assert_eq!(start_on(&t.node, t.p, "oldname").unwrap().tag, "oldname");
     }
 }

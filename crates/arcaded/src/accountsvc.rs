@@ -95,8 +95,8 @@ pub fn switch(node: &Node, id: &str) -> Result<Value, String> {
         return Err("no such account here".into());
     }
     node.app.set_active_account(id).map_err(|e| e.to_string())?;
-    if let Ok(phrase) = node.app.phrase() {
-        crate::signer::publish(&node.home, id, &phrase, node.app.paths());
+    if let Ok((phrase, paths)) = node.app.words() {
+        crate::signer::publish(&node.home, id, &phrase, paths);
     }
     let _ = node.app.event("wallet", &format!("now using {}", if id.is_empty() { "this arcade's own wallet".to_string() } else { format!("account {id}") }));
     Ok(list(node))
@@ -115,8 +115,8 @@ pub fn sign_out(node: &Node, id: &str) -> Result<Value, String> {
     }
     if node.app.active_account() == id {
         node.app.set_active_account("").map_err(|e| e.to_string())?;
-        if let Ok(phrase) = node.app.phrase() {
-            crate::signer::publish(&node.home, "", &phrase, node.app.paths());
+        if let Ok((phrase, paths)) = node.app.words() {
+            crate::signer::publish(&node.home, "", &phrase, paths);
         }
     }
     node.app.drop_account(id).map_err(|e| e.to_string())?;
@@ -345,7 +345,7 @@ pub fn sign_in(node: &Node, tag: &str, password: &str, from: Option<&str>, paths
         save(node, &l)?;
     }
     node.app.set_active_account(&id).map_err(|e| e.to_string())?;
-    crate::signer::publish(&node.home, &id, &phrase, node.app.paths());
+    crate::signer::publish(&node.home, &id, &phrase, node.app.paths().map_err(|e| e.to_string())?);
     // Make the tag key known (slot 0) so the wallet and messages see it at once.
     let _ = node.app.tag_key(p, 0);
     let _ = node.app.event("wallet", &format!("signed in as @{tag} (from {host})"));

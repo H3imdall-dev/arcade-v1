@@ -168,7 +168,7 @@ pub fn addr_kind(node: &Node, p: &ChainParams, kind: Option<&str>) -> R {
         let kd = AddrKind::from_id(id).filter(|k| kinds_for(p).contains(k)).ok_or_else(|| format!("{} has no {id} addresses here", p.name))?;
         node.app.store.write(|w| w.put(arcade_app::META, &pref_key(node, p), kd.id().as_bytes())).map_err(|e| e.to_string())?;
     }
-    Ok(json!({"chain": p.key, "kind": pref_kind(node, p).id(), "kinds": kinds_json(p, node.app.coin_type(p), 0)}))
+    Ok(json!({"chain": p.key, "kind": pref_kind(node, p).id(), "kinds": kinds_json(p, node.app.coin_type(p).map_err(|e| e.to_string())?, 0)}))
 }
 
 /// The kinds a chain offers, for the menu: id, label, the path of tag slot `index` (`coin_type`: the account's on `p`).

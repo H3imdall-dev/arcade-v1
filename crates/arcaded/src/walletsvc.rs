@@ -916,7 +916,7 @@ fn card_payer(node: &Node, r: &Value) -> Result<String, String> {
         return Ok(k.address.clone());
     }
     // First use of this wallet: remember the public key. Signing still happens in the signer.
-    if let Ok((pk, address)) = crate::signer::derive(&node.home, node.app.coin_type(p), p, 0) {
+    if let Ok((pk, address)) = node.app.coin_type(p).map_err(|e| e.to_string()).and_then(|ct| crate::signer::derive(&node.home, ct, p, 0)) {
         let rec = arcade_app::TagKey { chain: p.chain_no, index: 0, address: address.clone(), pubkey: pk, tag: None };
         node.app.put_tag_key(&rec).map_err(|e| e.to_string())?;
         return Ok(address);
@@ -989,7 +989,7 @@ fn arc_card(node: &Node, p: &'static arcade_chain::params::ChainParams, r: &Valu
     let units = r["units"].as_u64().unwrap_or(0);
     let mut slots = node.app.tag_keys(p.chain_no).map_err(|e| e.to_string())?;
     if !slots.iter().any(|k| k.index == 0) {
-        if let Ok((pk, address)) = crate::signer::derive(&node.home, node.app.coin_type(p), p, 0) {
+        if let Ok((pk, address)) = node.app.coin_type(p).map_err(|e| e.to_string()).and_then(|ct| crate::signer::derive(&node.home, ct, p, 0)) {
             let rec = arcade_app::TagKey { chain: p.chain_no, index: 0, address, pubkey: pk, tag: None };
             node.app.put_tag_key(&rec).map_err(|e| e.to_string())?;
             slots.push(rec);

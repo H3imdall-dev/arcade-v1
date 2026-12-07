@@ -222,8 +222,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let db = arcade_app::AppDb::open(d.path()).unwrap();
         let phrase = db.create_wallet(Some(PHRASE)).unwrap();
-        assert!(import_account(d.path(), "", &phrase, db.paths()).unwrap());
-        assert!(!import_account(d.path(), "", &phrase, db.paths()).unwrap(), "the same phrase is not rewritten");
+        assert!(import_account(d.path(), "", &phrase, db.paths().unwrap()).unwrap());
+        assert!(!import_account(d.path(), "", &phrase, db.paths().unwrap()).unwrap(), "the same phrase is not rewritten");
         assert_eq!(db.phrase().unwrap(), phrase);
         let store = SeedStore::open(d.path()).unwrap();
         let seed = store.unlock_seed().unwrap();
