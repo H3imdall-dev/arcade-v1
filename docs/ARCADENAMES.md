@@ -29,7 +29,16 @@ An **item** is an inscription on the ARCADE chain: an output of a transaction.
 - A transaction that spends an item coin carries every item on it to **its own first such output** (inputs in order).
   With no such output, they are held by nobody from then on.
 - Blob items are held by nobody: a page or picture needs no holder, and the change of a blob transaction stays free.
-- The wallet never spends an item coin except in `arcade.name_send` (`claims::arc_coins`, `arcsvc::waiting_outputs`).
+- **No send spends an item coin except `arcade.name_send`.** Every coin list goes through one check
+  (`ordsafe::item_verdicts`, behind `keep_free`: `wallet.send`, blob publishes, swaps, messages, coin control, the
+  ledger's own coins; `arcsvc::waiting_outputs` for waiting ones). Before 2026-12-06 only the ledger's list knew.
+- **When the names index can't speak for a coin** (ARCADE only borrowed, or this arcade's copy not yet at the coin's
+  block), a coin of 0.01 ARCADE or less stays out of sends and a bigger one goes with a grey caution, as coins with
+  unread inscriptions do on the coin chains. A borrowed wallet holding only small coins sends once its own copy has
+  caught up.
+- `arcade.name_send` moves exactly the name: its coin is input 0 and that coin's value goes to output 0. It refuses a
+  coin worth more than a name's coin (DUST, 0.001) or carrying any other item, since the whole coin goes to the new
+  holder.
 
 So a name is sent, sold or traded by sending its coin, as an ord name is; each name is its own asset, and an operator
 runs more sites by holding more names.
@@ -66,6 +75,15 @@ viewer's sent), keeps its links inside `/site/<chain>/<name>`, and serves it mar
 doesn't answer (and for a minute after), the inscribed `id` is served instead. On a record's `/`, the mirror covers
 every path: each is fetched live, else the record's own page for that path. Arcades without mirrors show `id`.
 
+- **Public hosts only.** A mirror's host is a name with a dot (or a public address): not `localhost`, a `.local` /
+  `.lan` / `.internal` name, or an address of this computer or a private network, however written
+  (`sites::public_host`). When the fetch connects, every address the name resolves to must be public too
+  (`sites::public_ip`: no loopback, private, link-local, carrier NAT, unique-local; `namesites::mirror_resolve`), so a
+  record can't make arcades knock on the networks they sit in.
+- **Only after a click.** The Browser shows a line naming the host and a button; `explorer.browse_live` (this
+  computer's window only) then lets the arcade fetch that host for 10 minutes. Until then `/site/...` serves the
+  inscribed copy, whoever links or redirects there: the mirror's host never learns of a viewer who didn't ask.
+
 ## Commands
 
 | Command | Does |
@@ -73,8 +91,10 @@ every path: each is fetched live, else the record's own page for that path. Arca
 | `arcade.name_claim {name, send?}` | claim a name (refused when taken, or being claimed in the pool) |
 | `arcade.site_publish {name, pages, chains?, send?}` | a site record, from the wallet holding the name |
 | `arcade.inscribe {content_type, text \| hex, send?}` | any inline item |
-| `arcade.name_send {name, to, send?}` | send a name's coin, and everything on it |
+| `arcade.name_send {name, to, send?}` | send a name: its coin, which must hold the name and nothing else |
 | `arcade.names {address?}` · `arcade.item {id}` | read |
+
+The four that sign take `client_ref` (a retry with the same one answers with the first send, never signing twice).
 
 Pages bigger than 1,000 bytes are blobs: `arc.blob_publish` (class Permanent or Release), then name the blob item
 `<txid>i0` in the record. Without `send`, each command answers with the transaction it would send.
@@ -83,4 +103,8 @@ Pages bigger than 1,000 bytes are blobs: `arc.blob_publish` (class Permanent or 
 
 - Whether names are held back in block 0 (project names), and whether `.arcade` claims cost more than a transaction.
 - Moving the index's tables to a journal family of their own so the catalog can confirm them (ARCADECHAIN.md §2.2).
-- Other arcades answering `.arcade` lookups over the mesh (today only arcades that run the index read them).
+- Other arcades answering `.arcade` lookups over the mesh (today only arcades that run the index read them), and
+  which coins carry items (`explorer.ord_outpoints` answers it; a borrowing wallet doesn't ask yet, so its small
+  coins wait for its own copy).
+- Splitting a name off a coin worth more than DUST, or off a coin carrying other items (`arcade.name_send` refuses
+  both today).

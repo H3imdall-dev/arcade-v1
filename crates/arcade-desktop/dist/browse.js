@@ -177,7 +177,7 @@
   const ilink = (id, chainKey, label) => id ? h("span", { class: "link mono", title: id, onclick: explorerAt("inscription", id, chainKey) }, label || shortId(id)) : "—";
 
   // ---------- a name's site ----------
-  async function site(addr, chain, view, info, stale) {
+  async function site(addr, chain, view, info, stale, liveOk) {
     const r = await api("explorer.browse", chain ? { address: addr, chain } : { address: addr });
     if (stale()) return;
     const ck = r.chain_key || chain;
@@ -222,6 +222,27 @@
       view.replaceChildren(note(`${r.name || addr} has a page here, but the arcade that answered didn't say where to load it from. Update that arcade, or open the name in the Explorer.`, "bad"));
       return;
     }
+    // A live mirror is the web, not the chain: this arcade fetches it, and that host then sees this arcade's address.
+    // Nothing is fetched until the user says so for the host (explorer.browse_live; the arcade serves the inscribed
+    // copy till then, whoever links here), so no page can send a viewer's arcade to a host by redirecting to a mirror.
+    if (r.kind === "mirror" && r.mirror && !r.mirror.allowed && !liveOk) {
+      const hostName = host(r.mirror.url), n0 = chainNotice(r, ck);
+      const live = h("button", { class: "primary" }, `Load ${hostName} live`);
+      live.onclick = async () => {
+        live.disabled = true;
+        try { await api("explorer.browse_live", chain || ck ? { address: addr, chain: chain || ck } : { address: addr }); }
+        catch (e) { live.disabled = false; alert(e.message || String(e)); return; }
+        if (!stale()) site(addr, chain, view, info, stale, true).catch((e) => { if (!stale()) view.replaceChildren(note(e.message || String(e), "bad")); });
+      };
+      const copy = r.inscription ? h("button", { onclick: () => { loadedAt = 0; view.replaceChildren(...(n0 ? [n0.box] : []), frame(`/content/${r.inscription}`, r.title || r.name)); paintBar(`/content/${r.inscription}`); } }, "Show the inscribed copy") : "";
+      view.replaceChildren(...(n0 ? [n0.box] : []), h("div", { class: "b-app" },
+        h("h2", {}, r.title || r.name),
+        h("p", {}, `This page of ${r.name} is a live mirror of ${hostName}: a website on the web, not on the chain.`),
+        h("p", { class: "faint" }, `Loading it makes your arcade fetch ${hostName}, which then sees your arcade's internet address.` + (r.inscription ? " Its inscribed copy is on the chain and asks nobody." : " It has no inscribed copy.")),
+        h("div", { class: "b-gate" }, live, copy)));
+      remember(cur, r.title || r.name);
+      return;
+    }
     const f = frame(path, r.title || r.name);
     const n = chainNotice(r, ck);
     view.replaceChildren(...(n ? [n.box] : []), f);
@@ -250,7 +271,7 @@
       liveNote.className = "b-live" + (m.live ? "" : " off");
       liveNote.textContent = m.live ? `Live from ${host(m.url)}: the web, not the chain.` : `${host(m.url)} didn't answer: its inscribed copy.`;
     };
-    showLive(r.kind === "mirror" && r.mirror);
+    showLive(r.kind === "mirror" && r.mirror && r.mirror.allowed ? r.mirror : null);
     const box = h("div", { class: "b-notice", role: "note" },
       h("span", {}, "Name held on ", h("b", {}, chainNames[ck] || ck), ". "),
       h("span", { class: "faint" }, "The same name on another chain can be someone else's. "),

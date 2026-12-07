@@ -70,7 +70,9 @@ progressive image shows them first). Split by use, not by kind: everything the f
 - A new record is a new version; the old pages stay on chain. Link to exact ids where a page must never change.
 - Give every door a fallback page: `{"app": …, "id": …}`, `{"mirror": …, "id": …}`. Arcades that don't know the
   newer kind show the `id`, and a mirror that doesn't answer shows it too.
-- A live mirror is the web, not the chain: the Browser says so. Keep the inscribed copy current enough to stand alone.
+- A live mirror is the web, not the chain: the Browser says so, and loads it only after the reader clicks a button
+  naming its host (until then, and for arcades that never ask, the inscribed copy is shown). Keep the inscribed copy
+  current enough to stand alone. A mirror's host must be a public one: no `localhost`, LAN names or private addresses.
 
 ## 7. Recursion hygiene
 

@@ -251,9 +251,37 @@ fn arcade_item(node: &Node, id: &str) -> Option<(String, Vec<u8>)> {
     if !crate::arcblob::gzipped(&bid) {
         return Some((ct, bytes));
     }
+    Some((ct, gunzip_capped(&bytes, GUNZIP_MOST).or_else(|| {
+        eprintln!("content {id}: its gzipped blob is damaged or undoes to more than {GUNZIP_MOST} bytes: not served");
+        None
+    })?))
+}
+
+/// The most a gzipped blob item may undo to (review of PR 98, 2026-12-06: a few kB of zeros gzipped undo to
+/// gigabytes, all of them read into memory for one /content ask).
+const GUNZIP_MOST: usize = 64 << 20;
+
+/// `gz` undone, or None when it isn't gzip or undoes to more than `most` bytes.
+fn gunzip_capped(gz: &[u8], most: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut out).ok()?;
-    Some((ct, out))
+    std::io::Read::read_to_end(&mut std::io::Read::take(flate2::read::GzDecoder::new(gz), most as u64 + 1), &mut out).ok()?;
+    (out.len() <= most).then_some(out)
+}
+
+/// "explorer.sites" for the .arcade names (arcade_ledger::arcnames): every name with a site, kept KEEP seconds as a
+/// coin chain's directory is (review of PR 98: it was made again on every ask, and the question is public and passed
+/// on over the mesh).
+pub fn arcade_directory(node: &Node, p: &'static ChainParams) -> Value {
+    let key = format!("{}|arcnames", p.key);
+    let kept = DIRS.get_or_init(Default::default);
+    if let Some((at, v)) = kept.lock().unwrap().get(&key) {
+        if at.elapsed().as_secs() < KEEP {
+            return v.clone();
+        }
+    }
+    let v = json!({"names": arcade_ledger::arcnames::directory(&node.chain, p), "scanning": false});
+    kept.lock().unwrap().insert(key, (Instant::now(), v.clone()));
+    v
 }
 
 fn ask_site(node: &Node, p: &'static ChainParams, name: &str) -> Result<Value, String> {
@@ -541,7 +569,9 @@ fn describe(out: &mut Value, page: &sites::Page, p: &'static ChainParams, name: 
         }
         sites::Page::Mirror { url, id } => {
             out["url"] = json!(format!("/site/{}/{}{path}", quote(p.net), quote(name)));
-            out["mirror"] = json!({"url": url, "live": mirror_up(url)});
+            // `allowed`: the user said to load this host live (explorer.browse_live); until then /site serves the
+            // inscribed copy and the Browser asks first.
+            out["mirror"] = json!({"url": url, "live": mirror_up(url), "allowed": mirror_allowed(url)});
             if let Some(id) = id {
                 note_seen(std::slice::from_ref(id), p);
                 out["inscription"] = json!(id);
@@ -565,6 +595,9 @@ fn describe(out: &mut Value, page: &sites::Page, p: &'static ChainParams, name: 
 pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     let num = |k: &str, d: u64| req[k].as_u64().or_else(|| req[k].as_str().and_then(|s| s.parse().ok())).unwrap_or(d);
     // The chains /content served from since the Browser opened a page (its chain notice).
+    if cmd == "explorer.browse_live" {
+        return browse_live(node, req);
+    }
     if cmd == "explorer.browse_used" {
         return Ok(json!({"chains": used_since(num("since", 0)), "now": now_ms()}));
     }
@@ -831,10 +864,15 @@ pub fn route(node: &Node, path: &str, q: &Map<String, Value>) -> Option<Reply> {
         return Some(match page {
             Some(sites::Page::Mirror { url, id }) => {
                 let base = format!("/site/{}/{}", quote(out["chain"].as_str().unwrap_or(&chain)), quote(out["name"].as_str().unwrap_or("")));
-                match mirror_fetch(&url, &raw_path, &base) {
+                // Live only once the user said so for this host (explorer.browse_live, a click in the Browser):
+                // otherwise any page could make this arcade fetch a host of its choosing, which then sees the
+                // viewer's address, by linking or redirecting here (review of PR 98).
+                let allowed = mirror_allowed(&url);
+                match allowed.then(|| mirror_fetch(&url, &raw_path, &base)).flatten() {
                     Some((ctype, body)) => Reply { code: 200, ctype, location: None, body },
                     None => match id {
                         Some(id) => Reply { code: 307, ctype: "text/plain", location: Some(format!("/content/{}", quote(&id))), body: Vec::new() },
+                        None if !allowed => reply_html(200, format!("{head}<p>This page is a live mirror of {} (the web, not the chain) and has no inscribed copy. Open it in the Browser tab and choose to load it live.</p>", esc(&mirror_host(&url)))),
                         None => reply_html(502, format!("{head}<p>{} didn't answer, and this page has no inscribed copy.</p>", esc(&url))),
                     },
                 }
@@ -914,11 +952,62 @@ const MIRROR_KEEP: usize = 32 << 20;
 type MirrorKept = HashMap<String, (Instant, &'static str, Vec<u8>)>;
 static MIRROR_KEPT: Mutex<Option<(usize, MirrorKept)>> = Mutex::new(None);
 
+/// The hosts the user said to load live, and when: each for MIRROR_OK_SECS (the page's parts and its next pages),
+/// MIRROR_OK_MOST at most.
+const MIRROR_OK_SECS: u64 = 600;
+const MIRROR_OK_MOST: usize = 256;
+static MIRROR_OK: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+/// Whether the user said to load this mirror's host live, lately.
+pub fn mirror_allowed(url: &str) -> bool {
+    MIRROR_OK.lock().unwrap().as_ref().and_then(|m| m.get(&mirror_host(url))).is_some_and(|t| t.elapsed().as_secs() < MIRROR_OK_SECS)
+}
+
+fn mirror_allow(url: &str) {
+    let mut g = MIRROR_OK.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    m.retain(|_, t| t.elapsed().as_secs() < MIRROR_OK_SECS);
+    if m.len() >= MIRROR_OK_MOST {
+        m.clear();
+    }
+    m.insert(mirror_host(url), Instant::now());
+}
+
+/// "explorer.browse_live" {address, chain?} (Local: this computer's window only, after a click on the Browser's
+/// button naming the host): the live mirror of that page may be fetched for the next MIRROR_OK_SECS.
+fn browse_live(node: &Node, req: &Value) -> Result<Value, String> {
+    let address = req["address"].as_str().map(str::trim).filter(|a| !a.is_empty()).ok_or("give the address of the page with a live mirror")?;
+    match any_site(node, address, req["chain"].as_str().unwrap_or("")) {
+        (200, _, Some(sites::Page::Mirror { url, .. })) => {
+            mirror_allow(&url);
+            Ok(json!({"host": mirror_host(&url), "allowed": true, "seconds": MIRROR_OK_SECS}))
+        }
+        (_, out, _) => Err(format!("{address} has no live mirror{}", out["detail"].as_str().map(|d| format!(": {d}")).unwrap_or_default())),
+    }
+}
+
+/// The addresses of a mirror's host, public ones only (arcade_ledger::sites::public_ip): asked when the connection
+/// is made, so what is checked is what is connected to. A name that resolves to this computer, the home network or
+/// any other set-aside range (one address of several is enough) is refused: a record must not make arcades knock on
+/// the networks they sit in (review of PR 98).
+fn mirror_resolve(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(netloc)?.collect();
+    public_only(netloc, addrs)
+}
+
+fn public_only(netloc: &str, addrs: Vec<std::net::SocketAddr>) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    if addrs.is_empty() || addrs.iter().any(|a| !sites::public_ip(a.ip())) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{netloc} is not an address on the public internet: a live mirror is never fetched from this computer or a private network")));
+    }
+    Ok(addrs)
+}
+
 /// One agent for every mirror, so a page's parts reuse its connections (no TLS handshake each) and no cookies are kept.
 fn mirror_agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .resolver(mirror_resolve)
             .timeout_connect(std::time::Duration::from_millis(MIRROR_CONNECT_MS))
             .timeout(std::time::Duration::from_millis(MIRROR_READ_MS))
             .redirects(0)
@@ -977,7 +1066,7 @@ fn mirror_rewrite(body: &str, origin: &str, base: &str) -> String {
 /// A mirror's page at `path`, fetched by this arcade (https only, no cookies, no redirects, no viewer headers), with
 /// its links kept inside `base` (the site's /site/<chain>/<name>); None when it is down or answers anything else.
 fn mirror_fetch(url: &str, path: &str, base: &str) -> Option<(&'static str, Vec<u8>)> {
-    if !mirror_up(url) || path.contains("..") {
+    if !mirror_up(url) || path.contains("..") || !sites::public_host(&mirror_host(url)) {
         return None;
     }
     let origin = format!("https://{}", mirror_host(url));
@@ -1340,6 +1429,57 @@ mod tests {
             assert_eq!(code, 400, "{bad}: {out}");
             assert!(page.is_none() && out["detail"].as_str().unwrap().contains(". or .."), "{bad}: {out}");
         }
+    }
+
+    /// A live mirror is fetched from public addresses only, and only once the user said so for its host.
+    #[test]
+    fn a_mirror_is_public_and_asked_for() {
+        let at = |s: &str| -> std::net::SocketAddr { s.parse().unwrap() };
+        assert!(public_only("example.org:443", vec![at("93.184.216.34:443"), at("[2606:2800:220:1::1]:443")]).is_ok());
+        for private in ["127.0.0.1:443", "192.168.1.1:443", "10.1.2.3:8443", "169.254.169.254:443", "100.64.0.9:443", "[::1]:443", "[fd00::1]:443", "[fe80::1]:443", "[::ffff:10.0.0.1]:443"] {
+            let e = public_only("rebind.example:443", vec![at(private)]).unwrap_err();
+            assert!(e.to_string().contains("not an address on the public internet"), "{private}: {e}");
+            // One private address among public ones is enough to refuse (a name answering both ways).
+            assert!(public_only("rebind.example:443", vec![at("93.184.216.34:443"), at(private)]).is_err(), "{private}");
+        }
+        assert!(public_only("nothing.example:443", vec![]).is_err());
+        // Names of this computer resolve, and are refused once resolved.
+        assert!(mirror_resolve("localhost:443").is_err());
+        assert!(mirror_resolve("127.0.0.1:8420").is_err());
+        // A URL that got past the record's own check some other way is still never fetched.
+        assert!(mirror_fetch("https://127.0.0.1:1/", "/", "/site/x/y").is_none());
+        assert!(mirror_up("https://127.0.0.1:1/"), "refused, not marked down: nothing was asked of it");
+
+        // Not live until the user says so for that host; then for a while, its other pages too; other hosts not.
+        let url = "https://asked-for.example/site/";
+        assert!(!mirror_allowed(url));
+        mirror_allow(url);
+        assert!(mirror_allowed(url) && mirror_allowed("https://ASKED-FOR.example/other/page"));
+        assert!(!mirror_allowed("https://not-asked-for.example/"));
+        let mut out = json!({});
+        describe(&mut out, &sites::Page::Mirror { url: "https://not-asked-for.example/".into(), id: None }, ALL_CHAINS[0], "yours.pepe", "/");
+        assert_eq!(out["mirror"]["allowed"], false);
+        MIRROR_OK.lock().unwrap().as_mut().unwrap().insert(mirror_host(url), Instant::now().checked_sub(std::time::Duration::from_secs(MIRROR_OK_SECS + 1)).unwrap());
+        assert!(!mirror_allowed(url), "the say-so runs out");
+    }
+
+    /// A gzipped blob item undoes to at most its cap: more is an error, never read whole.
+    #[test]
+    fn a_gzipped_item_undoes_to_at_most_its_cap() {
+        use std::io::Write;
+        let gz = |bytes: &[u8]| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            e.write_all(bytes).unwrap();
+            e.finish().unwrap()
+        };
+        let small = gz(&[7u8; 1000]);
+        assert_eq!(gunzip_capped(&small, 1000), Some(vec![7u8; 1000]));
+        assert_eq!(gunzip_capped(&small, 999), None, "one byte over");
+        assert_eq!(gunzip_capped(b"not gzip", 1000), None);
+        // 80 MiB of zeros is well under 1 MiB gzipped: refused at the 64 MiB every item is held to.
+        let bomb = gz(&vec![0u8; 80 << 20]);
+        assert!(bomb.len() < 1 << 20, "{}", bomb.len());
+        assert_eq!(gunzip_capped(&bomb, GUNZIP_MOST), None);
     }
 
     #[test]

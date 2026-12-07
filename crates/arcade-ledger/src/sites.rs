@@ -51,7 +51,9 @@ pub const MIRROR_URL_MAX: usize = 200;
 /// Most chains a record names.
 pub const CHAINS_MAX: usize = 16;
 
-/// An https URL a mirror may name: https://host[:port][/path], no user, no query, no fragment.
+/// An https URL a mirror may name: https://host[:port][/path], no user, no query, no fragment, and a host on the
+/// public internet as far as its name tells ([`public_host`]; the arcade that fetches it checks the addresses the
+/// name resolves to as well, [`public_ip`]).
 pub fn mirror_url(u: &str) -> Option<String> {
     let u = u.trim();
     let rest = u.strip_prefix("https://")?;
@@ -59,8 +61,67 @@ pub fn mirror_url(u: &str) -> Option<String> {
     let ok = u.len() <= MIRROR_URL_MAX
         && !host.is_empty()
         && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
+        && public_host(host)
         && !u.contains(['?', '#', '@', ' ', '"', '\\', '<', '>']);
     ok.then(|| u.to_string())
+}
+
+/// Whether an address is one on the public internet: not this computer, the home or office network, or a range set
+/// aside (review of PR 98, 2026-12-06: a record's mirror could name 127.0.0.1, a router or any LAN host, and every
+/// arcade showing the site knocked on it). Refused: unspecified and "this network" (0/8), loopback, private (10/8,
+/// 172.16/12, 192.168/16), link-local (169.254/16, fe80::/10), carrier NAT (100.64/10), benchmarking (198.18/15),
+/// multicast, reserved (240/4) and broadcast; IPv6 unique-local (fc00::/7) and site-local (fec0::/10); and an IPv6
+/// address that carries one of those IPv4 addresses (mapped, compatible, NAT64 64:ff9b::/96, 6to4 2002::/16).
+pub fn public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    fn v4(a: Ipv4Addr) -> bool {
+        let o = a.octets();
+        !(o[0] == 0
+            || o[0] == 127
+            || o[0] == 10
+            || (o[0] == 172 && (16..=31).contains(&o[1]))
+            || (o[0] == 192 && o[1] == 168)
+            || (o[0] == 169 && o[1] == 254)
+            || (o[0] == 100 && (64..=127).contains(&o[1]))
+            || (o[0] == 198 && (18..=19).contains(&o[1]))
+            || o[0] >= 224)
+    }
+    match ip {
+        IpAddr::V4(a) => v4(a),
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            let inner = |hi: u16, lo: u16| v4(Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8));
+            if s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0) {
+                // ::ffff:a.b.c.d and the old ::a.b.c.d (:: and ::1 among them: 0.0.0.0 and 0.0.0.1).
+                return inner(s[6], s[7]);
+            }
+            if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+                return inner(s[6], s[7]);
+            }
+            if s[0] == 0x2002 {
+                return inner(s[1], s[2]);
+            }
+            !((s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 || (s[0] & 0xff00) == 0xff00)
+        }
+    }
+}
+
+/// Whether a URL's host[:port] may be a public one by its name alone: a real name with a dot, not localhost or a
+/// name kept for local networks, and, written as an address, a public one.
+pub fn public_host(host_port: &str) -> bool {
+    let host = host_port.rsplit_once(':').map_or(host_port, |(h, port)| if port.bytes().all(|b| b.is_ascii_digit()) { h } else { host_port });
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return public_ip(ip);
+    }
+    let last = host.rsplit('.').next().unwrap_or("");
+    // (A last label of digits, or of hex after 0x, is an address written another way: 127.1, 0x7f.0.0.1, 2130706433.)
+    host.contains('.')
+        && !host.contains(':')
+        && !host.split('.').any(str::is_empty)
+        && !last.bytes().all(|b| b.is_ascii_digit())
+        && !last.starts_with("0x")
+        && !matches!(last, "localhost" | "local" | "lan" | "internal" | "intranet" | "home" | "corp" | "arpa" | "test" | "invalid" | "onion")
 }
 
 impl Page {
@@ -527,6 +588,36 @@ mod tests {
             assert!(!is_path(bad) && has_dot_segment(bad), "{bad}");
         }
         assert!(is_path("/a..b") && is_path("/.well-known") && is_path("/a/...") && is_path("/v1.2/x.y.z"));
+    }
+
+    /// A mirror's host is one on the public internet: no address of this computer or the home network, written any
+    /// way, and no name kept for local use (review of PR 98).
+    #[test]
+    fn a_mirror_names_only_public_hosts() {
+        let ip = |s: &str| public_ip(s.parse().unwrap());
+        for private in ["127.0.0.1", "127.255.255.254", "0.0.0.0", "0.1.2.3", "10.0.0.1", "10.255.255.255", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254",
+                        "100.64.0.1", "100.127.255.255", "198.18.0.1", "198.19.255.255", "224.0.0.1", "239.255.255.250", "240.0.0.1", "255.255.255.255",
+                        "::", "::1", "fc00::1", "fd12:3456::1", "fe80::1", "febf::1", "fec0::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:192.168.1.1", "::10.0.0.1",
+                        "64:ff9b::7f00:1", "64:ff9b::c0a8:101", "2002:7f00:1::", "2002:c0a8:101::1", "2002:a00:1::"] {
+            assert!(!ip(private), "{private}");
+        }
+        for public in ["1.1.1.1", "8.8.8.8", "100.63.255.255", "100.128.0.1", "172.15.255.255", "172.32.0.1", "192.167.1.1", "169.253.1.1", "198.17.0.1", "198.20.0.1", "223.255.255.255",
+                       "2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1", "fbff::1"] {
+            assert!(ip(public), "{public}");
+        }
+        for ok in ["https://arcade-nodes.com/", "https://sub.example.org:8443/site/", "https://1.1.1.1/", "https://xn--bcher-kva.example/"] {
+            assert_eq!(mirror_url(ok).as_deref(), Some(ok), "{ok}");
+        }
+        for bad in ["https://localhost/", "https://localhost:8420/rpc", "https://LOCALHOST./", "https://127.0.0.1/", "https://127.0.0.1:8420/", "https://10.0.0.5/", "https://192.168.1.1/admin",
+                    "https://169.254.169.254/latest/meta-data", "https://100.64.1.1/", "https://0.0.0.0/", "https://router/", "https://nas.local/", "https://printer.lan/",
+                    "https://db.internal/", "https://x.localhost/", "https://box.home.arpa/", "https://2130706433/", "https://127.1/", "https://0x7f.0.0.1/", "https://017700000001/",
+                    "https://a..b.com/", "https://.com/", "https://hidden.onion/", "https://fe80::1/", "https://::1/"] {
+            assert_eq!(mirror_url(bad), None, "{bad}");
+        }
+        // A record naming one keeps the page as its inscribed copy, or drops it.
+        let id = format!("{}i0", "ab".repeat(32));
+        assert_eq!(Page::from_json(&json!({"mirror": {"url": "https://192.168.1.1/"}, "id": id})), Some(Page::Id(id)));
+        assert_eq!(Page::from_json(&json!({"mirror": {"url": "https://localhost/"}})), None);
     }
 
     #[test]

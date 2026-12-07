@@ -460,7 +460,7 @@ pub fn handle_with(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     match cmd {
         "explorer.omni" | "explorer.omni_property" | "explorer.omni_tx" | "explorer.omni_block" | "explorer.omni_address" => return crate::omnisvc::answer(node, cmd, req),
         // The Browse tab's names and sites (namesites.rs): every chain asked at once, so no one chain's context.
-        "explorer.browse" | "explorer.browse_sites" | "explorer.browse_used" => return crate::namesites::browse(node, cmd, req),
+        "explorer.browse" | "explorer.browse_sites" | "explorer.browse_used" | "explorer.browse_live" => return crate::namesites::browse(node, cmd, req),
         _ => {}
     }
     let mut out = answer(node, cmd, req, img_links);
@@ -1126,7 +1126,7 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
         "explorer.sites" => {
             x.need("names")?;
             if arcade_ledger::arcnames::runs_on(x.p) {
-                return Ok(json!({"names": arcade_ledger::arcnames::directory(&x.node.chain, x.p), "scanning": false}));
+                return Ok(crate::namesites::arcade_directory(x.node, x.p));
             }
             crate::namesites::directory_here(x.node, x.p, req["all"] == true)
         }
