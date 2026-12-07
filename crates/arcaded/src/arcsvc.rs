@@ -587,6 +587,39 @@ fn walk_index(n: &Arc<Node>, p: &ChainParams, name: &str) {
     }
 }
 
+/// Whether the names index over Arcade inscriptions (arcade_ledger::inscnames) must be made again before it runs: it
+/// stopped at a block it couldn't read, or it stands ahead of the ledger whose rows it reads (a ledger made again
+/// while the names index was left as it was: review of PR 116, 2026-12-07).
+fn insc_names_stale(db: &ChainDb, c: u16, ledger: &str) -> bool {
+    let at = |name: &str| db.indexed_to(c, name).ok().flatten();
+    arcade_ledger::inscnames::hole(db, c).is_some() || at(arcade_ledger::inscnames::INDEX) > at(ledger)
+}
+
+/// Walk the names index over Arcade inscriptions, never past the ledger: it reads the rows the ledger wrote for each
+/// block, so it walks only once the ledger stands at the tip (a ledger at the tip stays there: live blocks reach it
+/// first), and waits while it doesn't (before, a ledger walk that stopped on an error was followed by this walk, which
+/// found no rows in the blocks the ledger hadn't read and passed them for good).
+fn walk_insc_names(n: &Arc<Node>, p: &ChainParams, name: &str, ledger: &str) {
+    let mut told = false;
+    loop {
+        // The arcade is stopping, or the chain was removed (its indexes went with it): nothing to walk.
+        if arcade_chaindb::db::STOPPING.load(Ordering::Relaxed) || REMOVING.load(Ordering::Relaxed) || !n.chain.indexers_for(p.chain_no).contains(&name) {
+            return;
+        }
+        let tip = n.chain.tip(p.chain_no).ok().flatten().map(|t| t.height);
+        let ledger_at = n.chain.indexed_to(p.chain_no, ledger).ok().flatten();
+        if tip.is_some() && ledger_at >= tip {
+            break;
+        }
+        if !told {
+            eprintln!("arc: the {name} index waits for the ledger (at {ledger_at:?} of {tip:?})");
+            told = true;
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    walk_index(n, p, name);
+}
+
 /// Carry the snapshot into the store's ledger (only rows not there yet) and note it there.
 fn carry_in(db: &ChainDb, p: &ChainParams) -> Result<(), String> {
     let Some((c, want, snap)) = SNAPSHOT.lock().unwrap().clone().filter(|x| x.0 == p.chain_no) else { return Ok(()) };
@@ -1910,6 +1943,20 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
         }
         eprintln!("arc: the ledger was built without its snapshot: made again, the snapshot first");
     }
+    // The names index over Arcade inscriptions reads the ledger's rows: made again whenever the ledger is, when it
+    // stopped at a block it couldn't read, or when it stands ahead of the ledger (it would have passed blocks whose
+    // rows weren't written yet). Its tables of before this rule (v1) go too: nothing reads them.
+    if arcade_ledger::inscnames::runs_on(p) {
+        use arcade_ledger::inscnames as ins;
+        let (old, old_tables) = ins::OLD;
+        let old_tables: Vec<String> = old_tables.iter().map(|t| t.to_string()).collect();
+        while node.chain.remove_index_batch(p.chain_no, old, &old_tables, 50_000).map_err(db_err)? > 0 {}
+        if stale || insc_names_stale(&node.chain, p.chain_no, ledger[0].name()) {
+            let tables: Vec<String> = arcade_chaindb::Indexer::tables(&ins::InscNamesIndexer).iter().map(|t| t.name.to_string()).collect();
+            while node.chain.remove_index_batch(p.chain_no, ins::INDEX, &tables, 50_000).map_err(db_err)? > 0 {}
+            eprintln!("arc: the .arcade names index over inscriptions is made again (it reads the ledger's rows, and was ahead of them or stopped)");
+        }
+    }
     let ledger_names: Vec<&'static str> = ledger.iter().map(|ix| ix.name()).collect();
     for ix in ledger {
         node.chain.add_indexer(p.chain_no, ix).map_err(db_err)?;
@@ -1946,8 +1993,11 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
         std::thread::Builder::new()
             .name("arc ledger walk".into())
             .spawn(move || {
-                for name in ledger_names.into_iter().chain(insc_names) {
+                for name in &ledger_names {
                     walk_index(&n, p, name);
+                }
+                if let Some(name) = insc_names {
+                    walk_insc_names(&n, p, name, ledger_names[0]);
                 }
             })
             .map_err(|e| e.to_string())?;

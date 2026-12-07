@@ -202,9 +202,8 @@ fn mint_arc(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, ch
     let next = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64 + 1).unwrap_or(0);
     let waiting = crate::arcnamesvc::waiting_mints(&lid, &t);
     let me = crate::arcledger::sender(node, p).ok().map(|x| x.0);
-    // Held, plus this wallet's own mints still waiting (each counts toward the limit once a block takes it).
-    let mine = me.as_ref().map(|a| arcade_ledger::arcnames::mints(&node.chain, p.chain_no, &lid, 0, usize::MAX).iter().filter(|x| x["owner"].as_str() == Some(a.as_str())).count() as u64
-        + arcade_ledger::address::script_for_address(p, a).map(|s| crate::arcnamesvc::waiting_mints_to(&lid, &s)).unwrap_or(0));
+    // Minted by this address (wherever held now), plus this wallet's own mints still waiting (each counts toward the limit once a block takes it).
+    let mine = me.as_ref().map(|a| crate::arcnamesvc::arc_mints_mine(node, p, &lid, a));
     launch_checks(&t, next, Some(waiting), mine, checks);
     let (price, pay) = (t["price"].as_u64().unwrap_or(0), t["pay"].as_str().unwrap_or("").to_string());
     let title = title_of(node, t["c"].as_str());
@@ -302,10 +301,7 @@ fn mint_coin(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, c
     launch_named(&v["site"], &lid, checks);
     let next = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64 + 1).unwrap_or(0);
     let own: Vec<String> = crate::coinsend::own_scripts(node, p).map(|x| x.into_iter().map(|(a, _)| a).collect()).unwrap_or_default();
-    let mine = (!own.is_empty()).then(|| t["mints"].as_array().map(|ms| ms.iter().filter(|m| {
-        let id = m["id"].as_str().unwrap_or("");
-        arcade_ledger::ord::inscription(&node.chain, p, id).and_then(|i| i["owner"].as_str().map(String::from)).is_some_and(|o| own.contains(&o))
-    }).count() as u64).unwrap_or(0));
+    let mine = crate::arcnamesvc::coin_mints_mine(node, p, &b, &lid);
     launch_checks(&t, next, None, mine, checks);
     let price = t["price"].as_u64().unwrap_or(0);
     let title = title_of(node, t["c"].as_str());

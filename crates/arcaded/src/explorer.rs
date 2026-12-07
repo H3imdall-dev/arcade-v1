@@ -1306,8 +1306,16 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                 return Ok(crate::namesites::arcade_directory(x.node, x.p));
             }
             if arcade_ledger::inscnames::runs_on(x.p) {
-                let names: Vec<Value> = arcade_ledger::inscnames::names(&x.node.chain, x.c()).into_iter().map(|(n, _)| insc_site(&x, &n)).collect();
-                return Ok(json!({"names": names, "source": "local", "scanning": false, "format": "arcade inscriptions"}));
+                // Each row also as the directory of before named it (`page`: the site's id, `number`, `height`), for
+                // apps written against that.
+                let names: Vec<Value> = arcade_ledger::inscnames::names(&x.node.chain, x.c()).into_iter().map(|(n, _)| {
+                    let mut v = insc_site(&x, &n);
+                    v["number"] = v["page"]["number"].clone();
+                    v["height"] = v["page"]["height"].clone();
+                    v["page"] = v["page"]["id"].clone();
+                    v
+                }).collect();
+                return Ok(json!({"names": names, "source": "local", "scanning": insc_scanning(&x), "format": "arcade inscriptions"}));
             }
             crate::namesites::directory_here(x.node, x.p, req["all"] == true)
         }
@@ -1342,7 +1350,8 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                 let v = insc_site(&x, &q);
                 let Some(claim) = v["claim"].as_str() else { return Err(format!("{q} is not claimed on {}", x.p.name)) };
                 let born = arcade_ledger::inscnames::born_of(&x.node.chain, x.c(), claim).unwrap_or_default();
-                return Ok(json!({"name": v["name"], "arcade": true, "site": v["site"], "readings": [{"rule": ".arcade", "number": born["n"],
+                // `page` is the name `site` had before the names moved onto Arcade inscriptions: kept beside it.
+                return Ok(json!({"name": v["name"], "arcade": true, "site": v["site"], "page": v["page"], "readings": [{"rule": ".arcade", "number": born["n"],
                     "id": claim, "height": born["h"], "owner": v["holder"], "owner_tag": v["holder_tag"]}]}));
             }
             let r = names::lookup(&x.node.chain, x.c(), &q);
@@ -1808,15 +1817,30 @@ fn latest_typed(x: &Ctx, before: u64, n: u64, ty: &str) -> (Vec<Value>, Option<u
     (out, (num > 0).then_some(num), scanned)
 }
 
-/// A .arcade name over Arcade inscriptions (arcade_ledger::inscnames): {name, claim, holder, holder_tag, site, history}.
+/// Whether the names index over Arcade inscriptions has not read up to the tip here (still walking the chain, or
+/// stopped: arcade_ledger::inscnames::hole): what it answers may be behind. Before, `scanning` said false whatever
+/// the index had read.
+fn insc_scanning(x: &Ctx) -> bool {
+    use arcade_ledger::inscnames as ins;
+    let tip = x.node.chain.tip(x.c()).ok().flatten().map(|t| t.height);
+    ins::hole(&x.node.chain, x.c()).is_some() || x.node.chain.indexed_to(x.c(), ins::INDEX).ok().flatten() < tip
+}
+
+/// A .arcade name over Arcade inscriptions (arcade_ledger::inscnames): {name, claim, holder, holder_tag, site, history,
+/// scanning}, and `page`: the site under the name the items' index gave it ({id, kind, height, number}), so apps
+/// reading `.page.id` still find the site.
 fn insc_site(x: &Ctx, name: &str) -> Value {
     use arcade_ledger::inscnames as ins;
     let name = name.trim().to_ascii_lowercase();
     let c = x.c();
     let (claim, holder) = ins::claim(&x.node.chain, c, &name).map(|(i, o)| (Some(i), o)).unwrap_or((None, None));
     let hist = ins::history(&x.node.chain, c, &name);
+    let page = hist.first().map(|s| {
+        let born = s["id"].as_str().and_then(|id| ins::born_of(&x.node.chain, c, id)).unwrap_or_default();
+        json!({"id": s["id"], "kind": s["kind"], "height": s["h"], "number": born["n"]})
+    });
     json!({"name": name, "claim": claim, "holder": holder, "holder_tag": holder.as_deref().and_then(|o| tag_of(x, o)),
-           "site": hist.first(), "history": hist, "format": "arcade inscriptions", "scanning": false})
+           "site": hist.first(), "page": page, "history": hist, "format": "arcade inscriptions", "scanning": insc_scanning(x)})
 }
 
 /// A mint of a launch (arcade_ledger::ordlaunch) gets `item`: which collection item it is, so a preview draws the

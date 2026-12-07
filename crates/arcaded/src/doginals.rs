@@ -245,8 +245,10 @@ fn quote_at(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) -
     // The commit: one or two coins in, the lock and the change out.
     let commit = arcade_wallet::tx::fee_for_size(p, 10 + 2 * 148 + 2 * 34, per_kb);
     let price = x.pay.as_ref().map(|(_, v)| *v).unwrap_or(0);
-    // A priced mint's last reveal has a second output.
-    let fee = commit + fees.iter().sum::<u64>() + if price > 0 { arcade_wallet::tx::fee_for_size(p, 34, per_kb) } else { 0 };
+    // A price the network would never relay is refused here, where a mint is quoted and reviewed, before any commit.
+    price_ok(p, x)?;
+    // A priced mint's last reveal has a second output (on the Dogecoin family 0.01 more when it is under 0.01).
+    let fee = commit + fees.iter().sum::<u64>() + if price > 0 { arcade_wallet::tx::fee_for_size(p, 34, per_kb) + arcade_wallet::ordwrite::soft_dust_fee(p, price) } else { 0 };
     let txs = fees.len() + 1;
     Ok(json!({
         "chain": p.key,
@@ -298,6 +300,19 @@ fn quote_tap(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) 
     }))
 }
 
+/// A payment in the last reveal must be an output the chain relays (at least its dust limit): the commit goes out
+/// first, and a reveal refused for a dust output leaves the postage, the price and the fees locked (review of PR 115,
+/// 2026-12-07).
+fn price_ok(p: &ChainParams, x: &Extra) -> Result<(), String> {
+    arcade_wallet::ordwrite::pay_output_ok(x.pay.as_ref().map(|(_, v)| *v), rates(p).1)
+        .map_err(|e| format!("{e} (on {}: the launch's price is too small to be paid there)", p.name))
+}
+
+/// The smallest price a launch on `p` can ask and still be paid: the chain's dust limit.
+pub fn least_price(p: &ChainParams) -> u64 {
+    rates(p).1
+}
+
 /// The quote for a request: {chain, data, encoding?, contenttype, metadata?, metaprotocol?}.
 pub fn estimate(node: &Node, chain_key: &str, ctype: &str, body: &[u8], x: &Extra) -> Result<Value, String> {
     let p = crate::chains::find(chain_key.trim()).ok_or_else(|| format!("unknown chain {chain_key}"))?;
@@ -331,6 +346,7 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
     if taproot(p) && x.pay.is_some() {
         return Err(format!("a priced mint isn't built for {} here yet (Doginals chains only)", p.name));
     }
+    price_ok(p, x)?;
     let pay_to = match &x.pay {
         Some((a, v)) => Some((*v, arcade_ledger::address::script_for_address(p, a).ok_or_else(|| format!("the payee {a} is not a {} address", p.name))?)),
         None => None,
@@ -396,6 +412,25 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         save(node, &j)?;
         advance(node, &mut j, FIRST)
     })
+}
+
+/// This arcade's own inscriptions on `p` to address `to` that are on their way: asked for here, not stopped or void,
+/// and not yet seen whole in a block. Each as (inscription id, its body when one reveal carries all of it). For
+/// counting a wallet's own mints of a launch that no block has taken yet (crate::arcnamesvc::coin_mints_mine).
+pub fn own_waiting(node: &Node, p: &ChainParams, to: &str) -> Vec<(String, Vec<u8>)> {
+    journals(node).into_iter().filter(|j| j["chain"] == p.key && j["to"] == to && j["void"] != true && j["stopped"] != true && j["confirmed"] != true).filter_map(|j| {
+        let id = j["id"].as_str()?.to_string();
+        let raws = get(node, &format!("{RAWS}{}", j["key"].as_str()?)).and_then(|b| unpack(&b))?;
+        // Commit, then the reveals: a body in one reveal is read from it as the index will read it.
+        let body = match raws.as_slice() {
+            [_, reveal] => Tx::parse_with(reveal, &p.format).ok().and_then(|tx| match arcade_ledger::ord::dialect(p) {
+                arcade_ledger::ord::Dialect::Ord => arcade_ledger::ordwit::envelopes(&tx).into_iter().next().and_then(|e| e.body),
+                d => arcade_ledger::ord::start(&tx.inputs.first()?.script_sig, d).map(|(_, _, r)| r.body),
+            }),
+            _ => None,
+        };
+        Some((id, body.unwrap_or_default()))
+    }).collect()
 }
 
 /// Whether an inscription asked again is written anew: a void one (never confirmed: its coin was spent first), or one
