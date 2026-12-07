@@ -1119,11 +1119,28 @@ const BLOCK_POT_PIECES: u64 = 8;
 /// use: a stopped proof ends only at its next piece, so without a cap they piled up on slower machines).
 const PROOF_THREADS: usize = 2;
 
+/// The most steps one run of this arcade's own proof of time may have. chiavdf's prover takes memory for a run before
+/// it starts, one saved value per ~10 x k steps (k grows with the run): 68 MB of them at 300 million steps and more
+/// as they fill, 3.4 GB at once for a run of some 18 billion. A writer with a small weight draws such scores: on the
+/// 12 GB ThinkPad two of those proofs (the tip's and the parent's) took 9.5 GB and arcaded was killed at every start
+/// (2026-12-06). A run this long is hours of work on any machine here, for a block that is written in minutes by a
+/// better draw, so the draw is sat out: the proof waits until its tip is no longer wanted and gives up.
+const RUN_MOST: u64 = 250_000_000;
+
 /// `prove_in_pieces_of`, giving up (None) before a piece when `stop` says the proof is no longer wanted.
 /// `on_piece` hears each piece made here (its steps and how long the VDF took), as `crate::arckeep::own_piece` counts a
 /// block's own proofs for this arcade's prover speed.
 fn prove_in_pieces_until(dir: &std::path::Path, challenge: &arcade_arc::merkle::Hash, steps: u64, most: usize, piece: u64, stop: &dyn Fn() -> bool, on_piece: &dyn Fn(u64, Duration)) -> Option<TimeProof> {
     use arcade_arc::time::{join, Segment, SEGMENT_BYTES};
+    // The longest run this proof would be made in (the rules cap the runs, so a long proof has long runs).
+    let longest = if most <= 1 || steps <= piece { steps } else { piece.max(steps.div_ceil(most as u64)) };
+    if longest > RUN_MOST {
+        eprintln!("arc: a proof of time of {steps} steps isn't made here: its runs of {longest} steps are past the {RUN_MOST} one run may have (the prover's memory grows with a run); this arcade sits this draw out");
+        while !stop() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        return None;
+    }
     if most <= 1 || steps <= piece {
         return ChiaVdf.prove(challenge, steps);
     }
@@ -4428,6 +4445,25 @@ mod tests {
 
     /// A proof of time made in pieces is the one a single run gives, carries on from saved pieces after a restart, and
     /// makes again any saved piece that doesn't check.
+    /// A proof whose runs would be longer than RUN_MOST isn't started (the prover's memory grows with a run): it waits
+    /// for its tip to move on and gives up, taking no time on the prover.
+    #[test]
+    fn a_proof_with_runs_too_long_is_sat_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let c: arcade_arc::merkle::Hash = [7; 32];
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2;
+        let t = Instant::now();
+        // A block's proof: 8 pieces of 18 billion steps each (what the ThinkPad drew), under the rules' cap of 8 runs.
+        let steps = 144_000_000_000u64;
+        assert!(prove_in_pieces_until(dir.path(), &c, steps, 8, steps.div_ceil(BLOCK_POT_PIECES), &stop, &|_, _| ()).is_none());
+        // One run only (before rules version 4), and the draw seed's pieces.
+        assert!(prove_in_pieces_until(dir.path(), &c, RUN_MOST + 1, 1, POT_PIECE, &|| true, &|_, _| ()).is_none());
+        assert!(prove_in_pieces_until(dir.path(), &c, RUN_MOST * 8 + 8, 8, POT_PIECE, &|| true, &|_, _| ()).is_none());
+        assert!(t.elapsed() < Duration::from_secs(5) && asked.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "nothing saved");
+    }
+
     /// A block's proof stops between pieces once its tip is no longer wanted, and made whole in BLOCK_POT_PIECES pieces
     /// it is a valid proof under the rules' run cap.
     #[test]
