@@ -383,10 +383,12 @@ fn my_vaults(node: &Node, p: &'static ChainParams, owner: &XOnlyPublicKey, held:
         }
     }
     // Borrowed: the vaults lenders' scans hold for this key, each read back from its own mint (a lender can leave one
-    // out, so up to three are asked, but can't add one that isn't this key's).
+    // out, so up to three are asked; one it adds must be a mint to this key, though whether it is mined and still open
+    // is the lender's word: a redeem of a vault that isn't there is refused by DigiByte).
     if !installed(node, p) {
         for (_, v) in lent_answers(node, p, Some(&me)) {
-            for id in v["mine"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            // At most 500 from a lender (what an honest one sends): each is a fetch of its own.
+            for id in v["mine"].as_array().into_iter().flatten().filter_map(Value::as_str).take(500) {
                 let Some(txid) = id.split_once(':').and_then(|(t, _)| Hash256::from_hex(t).ok()) else { continue };
                 if found.keys().any(|k| k.starts_with(&txid.to_hex())) {
                     continue;
@@ -490,6 +492,12 @@ fn price_fresh(s: &serde_json::Value) -> Result<(), String> {
 pub fn mint(node: &Node, chain: Option<&str>, cents: i64, tier: usize, send: bool, max_collateral: Option<u64>) -> R {
     let p = chain_of(chain)?;
     switched_on(p)?;
+    // Nothing is sent on a borrowed DigiByte (review of PR 101): the health there is other arcades' word (one lender
+    // answering 100 to 109% doubles what a mint locks, for up to 10 years; a false low one makes a redeem burn more),
+    // and the caps hold a Send only to a Review made from the same figures. The Review still shows.
+    if send && crate::borrow::is_borrowed(p.key) {
+        return Err("nothing is sent while DigiByte is borrowed here: a mint or redeem waits for this arcade's own copy of the chain (Chains & Coins shows how far it is). The figures shown are what lending arcades report".into());
+    }
     if p.key == "dgb" && tier == 0 {
         return Err("tier 0 (one hour) is for the test chain: on mainnet choose 1 (30 days) or longer".into());
     }
@@ -499,9 +507,10 @@ pub fn mint(node: &Node, chain: Option<&str>, cents: i64, tier: usize, send: boo
     }
     price_fresh(&s)?;
     let price = s["price"]["micro_usd"].as_u64().filter(|x| (dm::LEAST_PRICE..=dm::MOST_PRICE).contains(x)).ok_or("no oracle price in the range a mint takes")?;
-    // Lenders' health too: a wrong one costs nothing here (too low locks more DGB, all of it back at redeem; too high
-    // and DigiByte refuses the mint).
-    let health = s["health"]["health"].as_u64().filter(|_| s["health"]["state"] == "read" || s["health"]["state"] == "lent");
+    // Lenders' health only when they agree (green), as a redeem takes it: a single low answer would lock up to twice the
+    // DGB for the whole term. Otherwise 150% is assumed, as while this arcade's own scan runs (too high and DigiByte
+    // refuses the mint; nothing is lost).
+    let health = s["health"]["health"].as_u64().filter(|_| s["health"]["state"] == "read" || (s["health"]["state"] == "lent" && s["health"]["trust"] == "green"));
     let least = dm::required_collateral(cents, tier, price, health.unwrap_or(30_000)).ok_or("that mint can't be priced")?;
     let collateral = least + least * MARGIN_PCT / 100;
     if max_collateral.is_some_and(|m| collateral > m) {
@@ -537,6 +546,12 @@ pub fn mint(node: &Node, chain: Option<&str>, cents: i64, tier: usize, send: boo
 pub fn redeem(node: &Node, chain: Option<&str>, vault: &str, send: bool, max_burn: Option<i64>) -> R {
     let p = chain_of(chain)?;
     switched_on(p)?;
+    // Nothing is sent on a borrowed DigiByte (review of PR 101): the health there is other arcades' word (one lender
+    // answering 100 to 109% doubles what a mint locks, for up to 10 years; a false low one makes a redeem burn more),
+    // and the caps hold a Send only to a Review made from the same figures. The Review still shows.
+    if send && crate::borrow::is_borrowed(p.key) {
+        return Err("nothing is sent while DigiByte is borrowed here: a mint or redeem waits for this arcade's own copy of the chain (Chains & Coins shows how far it is). The figures shown are what lending arcades report".into());
+    }
     let (sk, held, dgb, scripts, _, borrowed) = crate::ddsvc::own_coins(node, p)?;
     let owner = dm::owner_of(&sk);
     let tip = tip(node, p)? as i64;
