@@ -1013,6 +1013,12 @@ mod tests {
         assert!(crate::explorer::answered_here(&t.node, p, "ord").is_err(), "only inside as_far_as_read");
         let r = crate::explorer::handle(&t.node, "explorer.inscriptions", &json!({"chain": p.key}));
         assert!(r.is_ok(), "the Explorer answers from the index as far as it has read: {r:?}");
+        // The overview (and an address) gather several indexes: ord's part is the mesh's while it is being built here.
+        let s = crate::explorer::handle(&t.node, "explorer.summary", &json!({"chain": p.key, "local": true})).unwrap();
+        assert!(!s["indexes"].as_array().unwrap().iter().any(|i| i == "ord"), "{}", s["indexes"]);
+        assert!(s.get("latest").is_none(), "no part-built list of inscriptions");
+        let s = crate::explorer::as_far_as_read(|| crate::explorer::handle(&t.node, "explorer.summary", &json!({"chain": p.key, "local": true}))).unwrap();
+        assert!(s["indexes"].as_array().unwrap().iter().any(|i| i == "ord"), "as far as read, when the mesh can't");
         let r = crate::api::dispatch(&t.node, &json!({"cmd": "ord", "chain": p.key}));
         assert_eq!(r.map(|v| v["indexed_to"].clone()), Ok(json!(tip - 2)), "ord: answered here once the mesh could not");
         assert!(crate::explorer::answered_here(&t.node, p, "names").is_ok(), "names: no arcade keeps it whole");

@@ -55,6 +55,10 @@ struct Ctx<'a> {
     node: &'a Node,
     p: &'static ChainParams,
     indexes: Vec<String>,
+    /// Indexes added here but still being built while an arcade on the mesh keeps them whole ([`answered_here`]): the
+    /// reads that gather several indexes (an address, the overview, search) take those parts from the mesh, as the
+    /// reads of one index do, instead of answering them only as far as this arcade has read.
+    away: Vec<String>,
     /// Inscription lists give images as a link to this arcade's /ord/<chain>/<id> instead of
     /// their bytes (asked by this computer's UI only; see `handle_with`).
     img_links: bool,
@@ -62,10 +66,14 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn has(&self, ix: &str) -> bool {
-        self.indexes.iter().any(|i| i == ix)
+        self.indexes.iter().any(|i| i == ix) && !self.away.iter().any(|i| i == ix)
+    }
+    /// The indexes this arcade answers for itself (added, and not [`Ctx::away`]).
+    fn here(&self) -> Vec<&String> {
+        self.indexes.iter().filter(|i| self.has(i)).collect()
     }
     fn need(&self, ix: &str) -> Result<(), String> {
-        if self.has(ix) {
+        if self.indexes.iter().any(|i| i == ix) {
             answered_here(self.node, self.p, ix)
         } else {
             Err(format!("the {ix} index is not on {}; add it in Chains & Coins", self.p.name))
@@ -123,7 +131,8 @@ fn ctx<'a>(node: &'a Node, req: &Value) -> Result<Ctx<'a>, String> {
     } else {
         node.extra.lock().unwrap().get(p.key).map(|r| r.indexes.clone()).ok_or_else(|| format!("{} is not installed", p.name))?
     };
-    Ok(Ctx { node, p, indexes, img_links: false })
+    let away = indexes.iter().filter(|ix| answered_here(node, p, ix).is_err()).cloned().collect();
+    Ok(Ctx { node, p, indexes, away, img_links: false })
 }
 
 /// Most bytes of one post's file `explorer.msg_file` hands another arcade (the mesh answer stays well under its frame cap).
@@ -1679,7 +1688,7 @@ fn summary(x: &Ctx) -> R {
     let t = tip(x);
     let pool = waiting(x)?;
     let mut v = json!({
-        "chain": x.p.key, "name": x.p.name, "unit": unit(x.p), "indexes": x.indexes, "tip": t,
+        "chain": x.p.key, "name": x.p.name, "unit": unit(x.p), "indexes": x.here(), "tip": t,
         "tip_time": x.node.chain.hash_at(c, t).ok().flatten().and_then(|h| x.node.chain.header(c, &h).ok().flatten()).map(|r| r.header.time),
         "mempool": {"count": pool.len(), "bytes": pool.iter().map(|p| p.1.len()).sum::<usize>()},
         "blocks": blocks(x, t + 1, 8),
