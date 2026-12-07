@@ -303,11 +303,12 @@ pub fn owner_or_err(node: &Node, input: &str) -> Result<(&'static ChainParams, S
 /// Where a payment on `coin` to the holder of a tag on chain `on` (owner `holder`) goes, never to an address nobody's
 /// wallet watches (docs/WALLET.md "Address paths"):
 /// - `coin` is the tag's own chain: the holder's address;
+/// - `coin` and `on` derive the same key under either path scheme: that key's address, which the holder's wallet
+///   watches whatever its scheme, and whatever the proofs say (as before proofs counted);
 /// - (a) the holder has published wallet proofs (A:// op 7 on ARCADE, found through the person: the tag's ARCADE key, or
-///   the ARCADE owner that proved the tag's address) naming an address on `coin`: that proven address;
-/// - (b) proofs for other coins but none for `coin`: refused ("paste their address"), unless `coin` and `on` derive
-///   the same key under either path scheme (then that key's address, which the holder's wallet watches whatever its
-///   scheme);
+///   the ARCADE owner that proved the tag's address) naming an address on `coin`: that proven address
+///   ([`proven_address`]);
+/// - (b) proofs for other coins but none for `coin`: refused ("paste their address");
 /// - (c) no proofs at all: today's same-key rule where `coin` derives keys as the tag's chain does under the shared
 ///   scheme (legacy holders: ARCADE testnet beside Pepecoin testnet); otherwise refused.
 ///
@@ -337,8 +338,9 @@ pub fn same_keys(a: &ChainParams, b: &ChainParams) -> bool {
 // "The same key hash is the same person" holds for every holder only between chains that derive the same keys under
 // both path schemes ([`same_keys`]): a holder on the standard scheme (docs/WALLET.md "Address paths") has another key
 // on each coin. So who a person is on another chain, for profiles, messaging keys and tags as for payments:
-// 1. their wallet proofs (A:// op 7 on ARCADE) map their address on each coin;
-// 2. the same key where `same_keys` holds, or where they have published no proofs at all (holders on the shared
+// 1. the same key where `same_keys` holds, first: proofs never move a person between chains that share keys;
+//    elsewhere their wallet proofs (A:// op 7 on ARCADE) map their address on each coin;
+// 2. the same key where they have published no proofs at all (holders on the shared
 //    scheme, as before; proofs that can't be read here count as none: a same-key address found on a chain was
 //    written by that key, so it is never someone else);
 // 3. never another chain's same-key address for a holder whose proofs don't name it.
@@ -381,18 +383,35 @@ pub(crate) fn identity_on(target: &ChainParams, on: &ChainParams, holder: &str, 
     if target.chain_no == on.chain_no {
         return Some((holder.to_string(), false));
     }
+    // Chains that share keys under both schemes: the same key, whatever the proofs say. It is the holder's key there
+    // under either scheme, and what every holder was known by before proofs counted (v0.1.212). A proof on that
+    // coin (an imported wallet's, say) must not move them (PR 97 re-review, F2).
+    if same_keys(target, on) {
+        return address_on(target, holder).map(|a| (a, false));
+    }
     match proofs {
         Proofs::Set { arc_chain, owner, set } => {
             if target.chain_no == *arc_chain {
                 return Some((owner.clone(), true));
             }
-            if let Some((_, a, _)) = set.iter().filter(|(c, ..)| c == target.key).max_by_key(|(.., h)| *h) {
-                return Some((a.clone(), true));
-            }
-            same_keys(target, on).then(|| address_on(target, holder)).flatten().map(|a| (a, false))
+            proven_address(set, target, holder).map(|a| (a, true))
         }
         Proofs::None | Proofs::Unreadable(_) => address_on(target, holder).map(|a| (a, false)),
     }
+}
+
+/// The address a proof set names on `coin` for the person holding `holder` elsewhere, one answer whatever order the
+/// set came in (a keeper's copy, this arcade's own tables):
+/// - the same key's address on `coin`, when the set names it: a holder on the shared scheme proves that very address
+///   among others (an imported wallet's), and is found and paid where they were before proofs counted;
+/// - else the newest proof; of several from one block, the greatest address (what this arcade's own tables, read in
+///   key order, always answered).
+fn proven_address(set: &[(String, String, u64)], coin: &ChainParams, holder: &str) -> Option<String> {
+    let on_coin = || set.iter().filter(|(c, ..)| c == coin.key);
+    if let Some(same) = address_on(coin, holder).filter(|s| on_coin().any(|(_, a, _)| a == s)) {
+        return Some(same);
+    }
+    on_coin().max_by(|x, y| (x.2, &x.1).cmp(&(y.2, &y.1))).map(|(_, a, _)| a.clone())
 }
 
 /// The person holding `holder` on chain `on`: their address on `target` (see the identity rule above).
@@ -489,16 +508,19 @@ pub(crate) enum Proofs {
 /// [`pay_address`]'s rule, given what is known of the holder's proofs.
 pub(crate) fn pay_rule(coin: &'static ChainParams, on: &'static ChainParams, who: &str, holder: &str, proofs: Proofs) -> Result<String, String> {
     let same_key = || address_on(coin, holder).ok_or_else(|| format!("{who}'s address doesn't read"));
+    // Chains that share keys under both schemes pay the same key, as before proofs counted (v0.1.212): the holder's
+    // wallet watches it whatever its scheme, and a proof on that coin (an imported wallet's) must not move the
+    // payment (PR 97 re-review, F2). Proofs decide only where the keys can differ.
+    if same_keys(coin, on) {
+        return same_key();
+    }
     match proofs {
         Proofs::Set { arc_chain, owner, set } => {
             if coin.chain_no == arc_chain {
                 return Ok(owner);
             }
-            if let Some((_, a, _)) = set.iter().filter(|(c, ..)| c == coin.key).max_by_key(|(.., h)| *h) {
-                return Ok(a.clone());
-            }
-            if same_keys(coin, on) {
-                return same_key();
+            if let Some(a) = proven_address(&set, coin, holder) {
+                return Ok(a);
             }
             Err(format!("{who} has proven addresses on other coins but none on {} (wallet proofs): paste their address, or ask them to publish one", coin.name))
         }
@@ -508,12 +530,7 @@ pub(crate) fn pay_rule(coin: &'static ChainParams, on: &'static ChainParams, who
             }
             Err(format!("{who} hasn't proven a {} address (wallet proofs): paste their address, or ask them to publish one", coin.name))
         }
-        Proofs::Unreadable(why) => {
-            if same_keys(coin, on) {
-                return same_key();
-            }
-            Err(why)
-        }
+        Proofs::Unreadable(why) => Err(why),
     }
 }
 
@@ -809,6 +826,82 @@ pub(crate) mod tests {
         assert_eq!(tag_on(node, doge, &me), None);
         assert!(!all_of_address(node, &me).iter().any(|(_, t)| t == "decoy"));
         assert!(pay_address(node, doge, p, "me", &me).unwrap_err().contains("paste their address"));
+    }
+
+    /// An account from before the standard scheme that has published wallet proofs is found and paid where it was in
+    /// v0.1.212, whatever its proofs name. There, a coin sharing the tag chain's coin type paid the same key
+    /// (`pay_address`: `coin.bip44_coin_type == on.bip44_coin_type`), and a person was their key hash on every chain
+    /// (`Node::home_address`, `all_of_address`); proofs were asked only where the coin types differed, newest first.
+    /// PR 97 let any proof on the coin win, so an imported wallet's proof moved the holder's payments and identity
+    /// even between chains that share keys under both schemes.
+    #[test]
+    fn a_shared_holder_with_proofs_stays_where_v0_1_212_had_them() {
+        use arcade_chain::params::*;
+        let (t, [ltc, _, _, doge]) = people();
+        let (node, p) = (&t.node, t.p);
+        let (ltct, dgbt, kot) = (&LITECOIN_TEST, &DIGIBYTE_TEST, &KOTIA_MAIN);
+        assert!(same_keys(p, ltct) && same_keys(p, dgbt) && same_keys(doge, kot) && !same_keys(doge, ltc));
+        // The holder: @old on the home chain, proofs published with their profile. The set names an imported
+        // Litecoin-testnet wallet (another key, proven later than everything else) beside their own addresses.
+        let me = base58check(p.p2pkh_version, &[7; 20]);
+        put_tag(node, p.chain_no, "old", &me);
+        let imported = base58check(ltct.p2pkh_version, &[31; 20]);
+        put_proof(node, p.chain_no, &me, ltct.key, &address_on(ltct, &me).unwrap(), 5);
+        put_proof(node, p.chain_no, &me, ltct.key, &imported, 9);
+        put_proof(node, p.chain_no, &me, dgbt.key, &base58check(dgbt.p2pkh_version, &[32; 20]), 9);
+        assert!(matches!(proofs_for(node, p, &me), Proofs::Set { .. }), "the proofs are found");
+        for c in [ltct, dgbt] {
+            // v0.1.212: the same coin type as the tag's chain, so the same key's address.
+            let was = address_on(c, &me).unwrap();
+            assert_eq!(pay_address(node, c, p, "old", &me).unwrap(), was, "paid on {}", c.key);
+            assert_eq!(person_on_how(node, p, &me, c), Some((was.clone(), false)), "identified on {}", c.key);
+            assert_eq!(person_home(node, c, &was).as_deref(), Some(me.as_str()));
+            assert_eq!(node.home_address(&was), me);
+        }
+        // The imported wallet is still theirs (whoever proved an address is its person); it just isn't where they're paid.
+        assert_eq!(person_home(node, ltct, &imported).as_deref(), Some(me.as_str()));
+        // The rule itself, between mainnet chains sharing keys under both schemes (Dogecoin beside Kotia), and when the
+        // coin is the chain the proofs are on: the same key, never the proofs' pick.
+        let holder = base58check(doge.p2pkh_version, &[5; 20]);
+        let set = |v: &[(&str, String, u64)]| Proofs::Set { arc_chain: kot.chain_no, owner: "aOwner".into(), set: v.iter().map(|(c, a, h)| (c.to_string(), a.clone(), *h)).collect() };
+        let other = base58check(kot.p2pkh_version, &[33; 20]);
+        let same = address_on(kot, &holder).unwrap();
+        assert_eq!(pay_rule(kot, doge, "@bob", &holder, set(&[("kot", other.clone(), 9)])).unwrap(), same);
+        assert_eq!(identity_on(kot, doge, &holder, &set(&[("kot", other.clone(), 9)])), Some((same, false)));
+        // Where v0.1.212 paid the same key and the keys can now differ (Dogecoin's holder paid in Litecoin: one coin type
+        // under the shared scheme, two under the standard one), the proofs decide, and a shared holder's set names
+        // that same key: still paid there, though an imported Litecoin wallet was proven later.
+        let (same_ltc, imported_ltc) = (address_on(ltc, &holder).unwrap(), base58check(ltc.p2pkh_version, &[34; 20]));
+        let both = set(&[("ltc", imported_ltc.clone(), 9), ("ltc", same_ltc.clone(), 5)]);
+        assert_eq!(identity_on(ltc, doge, &holder, &both), Some((same_ltc.clone(), true)));
+        assert_eq!(pay_rule(ltc, doge, "@bob", &holder, both).unwrap(), same_ltc);
+        // A standard holder's set doesn't name the same key: their proven address, as PR 97 intends.
+        assert_eq!(pay_rule(ltc, doge, "@bob", &holder, set(&[("ltc", imported_ltc.clone(), 9)])).unwrap(), imported_ltc);
+    }
+
+    /// Several proofs on one coin from one block: one answer, whatever order the set is read in (this arcade's own
+    /// tables come in key order, a keeper's copy as it sends them): the greatest address, which is what the own
+    /// tables gave in v0.1.212 (`proven_on`: the last of the newest in key order).
+    #[test]
+    fn proofs_from_one_block_give_one_answer_in_any_order() {
+        use arcade_chain::params::*;
+        let (ltc, doge) = (&LITECOIN_MAIN, &DOGECOIN_MAIN);
+        let holder = base58check(doge.p2pkh_version, &[5; 20]);
+        let rows = [("ltc", "LaaaOne", 7u64), ("ltc", "LzzzTwo", 7), ("ltc", "LmmmOld", 3), ("dgb", "DGB", 9)];
+        let set = |order: &[usize]| Proofs::Set { arc_chain: 999, owner: "aOwner".into(), set: order.iter().map(|i| (rows[*i].0.to_string(), rows[*i].1.to_string(), rows[*i].2)).collect() };
+        for order in [[0, 1, 2, 3], [1, 0, 2, 3], [3, 2, 1, 0], [2, 1, 3, 0]] {
+            assert_eq!(pay_rule(ltc, doge, "@bob", &holder, set(&order)).unwrap(), "LzzzTwo", "{order:?}");
+            assert_eq!(identity_on(ltc, doge, &holder, &set(&order)), Some(("LzzzTwo".to_string(), true)), "{order:?}");
+        }
+        // And as this arcade's own tables hold them (what v0.1.212 read).
+        let t = crate::sitesvc::tests::setup();
+        let _ = t.node.chain.add_indexer(t.p.chain_no, std::sync::Arc::new(arcade_ledger::engine::LedgerIndexer));
+        for (c, a, h) in rows {
+            put_proof(&t.node, t.p.chain_no, "aOwner", c, a, h);
+        }
+        let own = crate::walletproofs::proven(&t.node, t.p.chain_no, "aOwner");
+        assert_eq!(own.iter().filter(|(c, ..)| c == "ltc").max_by_key(|(.., h)| *h).map(|(_, a, _)| a.as_str()), Some("LzzzTwo"), "v0.1.212's proven_on");
+        assert_eq!(proven_address(&own, ltc, &holder).as_deref(), Some("LzzzTwo"));
     }
 
     #[test]
