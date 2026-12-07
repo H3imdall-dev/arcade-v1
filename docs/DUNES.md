@@ -56,9 +56,13 @@ The index is built in one pass from the stored blocks, right after the ord build
 - The live table is `dune.v1.out`.
 - The pass is slim.
 
+- The coinbase is read too (`Bulk::coinbase`). The reference reads every transaction of a block, and so does the walk:
+  a coinbase whose output is a dunestone can etch (dune `BLOCK:0`), which takes a dune number and, without a name, a
+  reserved name. A candidate coinbase is carried in the stream and handed over at position 0. Indexes that don't ask
+  for it (ord) get the stream they always got.
+
 A bulk build and a block-by-block walk write the same rows, journal records and state, byte for byte
-(`tests/dunes_chain.rs`). A coinbase dunestone is read by the walk but not by a bulk pass, because the bulk stream
-carries no coinbase. None is known on Dogecoin.
+(`tests/dunes_chain.rs`, with an etching in a coinbase among its blocks).
 
 ## Journal family and the catalog
 

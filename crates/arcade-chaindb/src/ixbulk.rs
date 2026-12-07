@@ -594,6 +594,9 @@ pub(crate) struct Tap<'p> {
     name: String,
     /// Entries carry the transaction cut down to what the index reads (see [`Bulk::slim`]).
     slim: bool,
+    /// The index reads coinbases too ([`Bulk::coinbase`]): one that is a candidate gets an entry. Not part of what
+    /// a checkpoint records of the stream: it is the index's own answer, the same at every start.
+    coinbase: bool,
     pub(crate) from: u32,
     pub(crate) to: u32,
 }
@@ -621,7 +624,8 @@ impl<'p> Tap<'p> {
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).map_err(io)?;
         let slim = !reread && ix.bulk().is_some_and(|b| b.slim(params));
-        Ok(Tap { dir: dir.to_path_buf(), name: ix.name().to_string(), ix, params, slim, from, to })
+        let coinbase = ix.bulk().is_some_and(|b| b.coinbase(params));
+        Ok(Tap { dir: dir.to_path_buf(), name: ix.name().to_string(), ix, params, slim, coinbase, from, to })
     }
 
     /// A stream begun before a restart (docs/INDEXINIT.md §5): its span files of heights up to
@@ -634,7 +638,13 @@ impl<'p> Tap<'p> {
             }
         }
         let _ = std::fs::remove_file(dir.join("meta.tmp"));
-        Ok(Tap { dir: dir.to_path_buf(), name: ix.name().to_string(), ix, params, slim, from, to })
+        let coinbase = ix.bulk().is_some_and(|b| b.coinbase(params));
+        Ok(Tap { dir: dir.to_path_buf(), name: ix.name().to_string(), ix, params, slim, coinbase, from, to })
+    }
+
+    /// Whether the read should hand this stream each block's coinbase ([`Bulk::coinbase`]).
+    pub(crate) fn wants_coinbase(&self) -> bool {
+        self.coinbase
     }
 
     /// (index name, from, to, slim): what a checkpoint records of the stream.
@@ -683,10 +693,16 @@ impl<'p> Tap<'p> {
     /// One transaction of the block begun, at position `pos`.
     pub(crate) fn tx(&self, st: &mut TapState, pos: u32, tx: &Tx) {
         let Some((_, _, n, bytes)) = st.block.as_mut() else { return };
-        if tx.is_coinbase() {
+        // A coinbase spends no coin, so it matters only as a candidate, and only to an index that reads
+        // coinbases ([`Bulk::coinbase`]). For every other index (ord) it has no entry and is never asked about:
+        // such a stream is byte for byte what it was before coinbases could be carried.
+        if tx.is_coinbase() && !self.coinbase {
             return;
         }
         let cand = self.ix.bulk().is_some_and(|b| b.candidate(self.params, tx));
+        if tx.is_coinbase() && !cand {
+            return;
+        }
         let u32le = |b: &mut Vec<u8>, v: usize| b.extend_from_slice(&(v as u32).to_le_bytes());
         bytes.extend_from_slice(&pos.to_le_bytes());
         bytes.push(if cand { E_CAND } else { 0 } | if self.slim { E_SLIM } else { E_FP5 });
@@ -1267,8 +1283,9 @@ impl ChainDb {
         let each = |st: &mut TapState, h: u32, b: u32, txs: &[(u32, Vec<u8>)]| -> Result<()> {
             tap.begin(st, h, b)?;
             for (p, raw) in txs {
-                // The coinbase is never asked about (it is always a block's first transaction).
-                if *p == 0 {
+                // The coinbase (always a block's first transaction) is not even parsed, unless the index reads
+                // coinbases ([`Bulk::coinbase`]).
+                if *p == 0 && !tap.wants_coinbase() {
                     continue;
                 }
                 let tx = Tx::parse_with(raw, &params.format).map_err(|e| err(e.to_string()))?;
@@ -2177,6 +2194,102 @@ mod live_tests {
             let st = StreamTx::next(&mut b).unwrap();
             assert!(b.is_empty() && st.pos == 9 && !st.slim && st.cand == (flags & E_CAND != 0));
             assert_eq!(st.fps().collect::<Vec<u64>>(), want);
+        }
+    }
+
+    /// A bulk index that reads coinbases or not ([`crate::indexer::Bulk::coinbase`]); a candidate is a transaction
+    /// whose first output is an OP_RETURN.
+    struct Reads(bool, bool);
+    impl Indexer for Reads {
+        fn name(&self) -> &'static str {
+            "addon.reads"
+        }
+        fn tables(&self) -> Vec<arcade_store::TableDef> {
+            Vec::new()
+        }
+        fn start_height(&self, _: &ChainParams) -> u32 {
+            1
+        }
+        fn connect(&self, _: &crate::indexer::BlockCtx) -> Result<()> {
+            Ok(())
+        }
+        fn bulk(&self) -> Option<&dyn crate::indexer::Bulk> {
+            Some(self)
+        }
+    }
+    impl crate::indexer::Bulk for Reads {
+        fn candidate(&self, _: &ChainParams, tx: &Tx) -> bool {
+            tx.outputs.first().is_some_and(|o| o.script_pubkey.first() == Some(&0x6a))
+        }
+        fn coinbase(&self, _: &ChainParams) -> bool {
+            self.0
+        }
+        fn live_table(&self) -> &'static str {
+            "addon.reads.out"
+        }
+        fn slim(&self, _: &ChainParams) -> bool {
+            self.1
+        }
+        fn connect_sparse(&self, _: &SparseCtx) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The coinbase gets a stream entry only for an index that reads coinbases, and then only when it is a
+    /// candidate; for every other index (ord) the stream is what it was before coinbases could be carried
+    /// (2026-12-07: a dunestone in a coinbase was read by the walk and never by a bulk build).
+    #[test]
+    fn a_coinbase_is_in_the_stream_only_for_an_index_that_reads_coinbases() {
+        use arcade_chain::{OutPoint, TxIn, TxOut};
+        let tx = |prev: OutPoint, script: Vec<u8>, id: u8| Tx {
+            version: 1,
+            time: None,
+            inputs: vec![TxIn { prevout: prev, script_sig: vec![3, 1, 2, 3], sequence: u32::MAX, witness: Vec::new() }],
+            outputs: vec![TxOut { value: 0, script_pubkey: script }, TxOut { value: 5, script_pubkey: vec![0x51] }],
+            lock_time: 0,
+            txid: Hash256([id; 32]),
+            raw: Vec::new(),
+            hogex: false,
+        };
+        let null = OutPoint { txid: Hash256::ZERO, vout: u32::MAX };
+        let coin = OutPoint { txid: Hash256([9; 32]), vout: 1 };
+        let (cb_cand, cb_plain) = (tx(null, vec![0x6a, 1, b'D'], 1), tx(null, vec![0x51], 2));
+        let (spend_cand, spend_plain) = (tx(coin, vec![0x6a, 1, b'D'], 3), tx(coin, vec![0x51], 4));
+        assert!(cb_cand.is_coinbase() && cb_plain.is_coinbase() && !spend_cand.is_coinbase());
+        let params = &arcade_chain::params::PEPECOIN_TEST;
+        // One block's entries: (count, bytes).
+        let entries = |reads: bool, slim: bool, txs: &[(u32, &Tx)]| {
+            let dir = tempfile::tempdir().unwrap();
+            let tap = Tap::new(&dir.path().join("s"), Arc::new(Reads(reads, slim)), params, 1, 10, false).unwrap();
+            assert_eq!(tap.wants_coinbase(), reads);
+            let mut st = TapState::default();
+            tap.begin(&mut st, 5, 77).unwrap();
+            for (pos, t) in txs {
+                tap.tx(&mut st, *pos, t);
+            }
+            let (_, _, n, bytes) = st.block.take().unwrap();
+            (n, bytes)
+        };
+        for slim in [false, true] {
+            // An index that doesn't read coinbases: no entry for either coinbase, candidate or not.
+            let without = entries(false, slim, &[(1, &spend_cand), (2, &spend_plain)]);
+            assert_eq!(without.0, 2);
+            assert_eq!(entries(false, slim, &[(0, &cb_cand), (1, &spend_cand), (2, &spend_plain)]), without);
+            assert_eq!(entries(false, slim, &[(0, &cb_plain), (1, &spend_cand), (2, &spend_plain)]), without);
+            // One that does: a coinbase that isn't a candidate still has none.
+            assert_eq!(entries(true, slim, &[(0, &cb_plain), (1, &spend_cand), (2, &spend_plain)]), without);
+            // A candidate coinbase is the block's first entry, at position 0, and the rest follow unchanged.
+            let (n, bytes) = entries(true, slim, &[(0, &cb_cand), (1, &spend_cand), (2, &spend_plain)]);
+            assert_eq!(n, 3);
+            assert!(bytes.ends_with(&without.1));
+            let mut b = bytes.as_slice();
+            let st = StreamTx::next(&mut b).unwrap();
+            assert!(st.pos == 0 && st.cand && st.slim == slim);
+            assert_eq!(b, without.1.as_slice());
+            if slim {
+                let got = st.tx().unwrap();
+                assert!(got.is_coinbase() && got.txid == cb_cand.txid && got.outputs == cb_cand.outputs);
+            }
         }
     }
 }

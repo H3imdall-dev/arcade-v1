@@ -945,11 +945,16 @@ impl Indexer for DunesIndexer {
 }
 
 /// The bulk build (docs/DUNES.md, Bulk build): the same per-transaction code over the transactions that carry a
-/// dunestone or spend a coin holding dunes. (The bulk stream never holds the coinbase: a dunestone
-/// in a coinbase is read by the walk only.)
+/// dunestone or spend a coin holding dunes.
 impl Bulk for DunesIndexer {
     fn candidate(&self, _p: &ChainParams, tx: &Tx) -> bool {
         candidate(tx)
+    }
+    /// A coinbase may carry a dunestone like any transaction (the reference reads every transaction of a block,
+    /// the walk reads position 0): one that etches takes a dune number, and a reserved name when it gives none,
+    /// so a build that missed it would number and name every later dune differently, for good.
+    fn coinbase(&self, _p: &ChainParams) -> bool {
+        true
     }
     fn live_table(&self) -> &'static str {
         OUT
@@ -968,9 +973,6 @@ impl Bulk for DunesIndexer {
         // The block's time, for an etching only (rare): read from the whole block.
         let time = || -> Result<u64> { Ok((ctx.whole)()?.0.header.time as u64) };
         for (pos, tx) in ctx.txs {
-            if tx.is_coinbase() {
-                continue;
-            }
             self.connect_tx(ctx.l, c, h, *pos as usize, tx, minimum, &mut st, &time)?;
         }
         st.write(ctx.l, c)

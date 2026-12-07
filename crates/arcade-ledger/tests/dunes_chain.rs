@@ -1,7 +1,8 @@
 //! The dunes index (docs/DUNES.md) on a made-up Dogecoin-shaped chain: etchings (named and
 //! reserved), premines, mints, transfers with a pointer, a cenotaph, a plain spend, a burn to an
-//! OP_RETURN output; walked, then built in bulk from the stored blocks (arcade_chaindb::ixbulk)
-//! with every table, journal record and state row byte for byte the walk's; and a reorg undone.
+//! OP_RETURN output, an etching in a coinbase; walked, then built in bulk from the stored blocks
+//! (arcade_chaindb::ixbulk) with every table, journal record and state row byte for byte the walk's; and a
+//! reorg undone.
 use arcade_chain::encode::write_varint;
 use arcade_chain::hash::merkle_root;
 use arcade_chain::params::{ChainParams, DIGIBYTE_MAIN};
@@ -20,6 +21,12 @@ fn p2pkh(n: u8) -> Vec<u8> {
 }
 
 fn coinbase(outs: &[u64], nonce: u32) -> Tx {
+    let outs: Vec<(u64, Vec<u8>)> = outs.iter().enumerate().map(|(i, v)| (*v, p2pkh((nonce as u8).wrapping_mul(16).wrapping_add(i as u8)))).collect();
+    coinbase_to(&outs, nonce)
+}
+
+/// A coinbase with these outputs (value, script).
+fn coinbase_to(outs: &[(u64, Vec<u8>)], nonce: u32) -> Tx {
     let mut o = 1i32.to_le_bytes().to_vec();
     write_varint(&mut o, 1);
     o.extend_from_slice(&[0; 32]);
@@ -28,11 +35,10 @@ fn coinbase(outs: &[u64], nonce: u32) -> Tx {
     o.extend_from_slice(&nonce.to_le_bytes());
     o.extend_from_slice(&u32::MAX.to_le_bytes());
     write_varint(&mut o, outs.len() as u64);
-    for (i, v) in outs.iter().enumerate() {
+    for (v, s) in outs {
         o.extend_from_slice(&v.to_le_bytes());
-        let s = p2pkh((nonce as u8).wrapping_mul(16).wrapping_add(i as u8));
         write_varint(&mut o, s.len() as u64);
-        o.extend_from_slice(&s);
+        o.extend_from_slice(s);
     }
     o.extend_from_slice(&0u32.to_le_bytes());
     Tx::parse(&o).unwrap()
@@ -116,6 +122,9 @@ impl Bulk for FromOne {
     fn slim(&self, p: &ChainParams) -> bool {
         DunesIndexer.slim(p)
     }
+    fn coinbase(&self, p: &ChainParams) -> bool {
+        DunesIndexer.coinbase(p)
+    }
     fn connect_sparse(&self, ctx: &SparseCtx) -> arcade_store::Result<()> {
         DunesIndexer.connect_sparse(ctx)
     }
@@ -124,9 +133,10 @@ impl Bulk for FromOne {
 struct Chain {
     p: &'static ChainParams,
     blocks: Vec<Block>,
-    /// The ids: A (named, with terms), B (reserved name).
+    /// The ids: A (named, with terms), B (reserved name), C (etched by a coinbase, reserved name).
     a: u128,
     b: u128,
+    c: u128,
     /// The coin holding the recipient's 300 A after the transfer (spent later in the reorg test).
     late_coin: (Hash256, u32),
 }
@@ -134,7 +144,12 @@ struct Chain {
 impl Chain {
     fn add(&mut self, txs: Vec<Tx>) {
         let n = self.blocks.len() as u32;
-        let mut all = vec![coinbase(&[5_000_000_000], 1000 + n)];
+        self.add_under(coinbase(&[5_000_000_000], 1000 + n), txs);
+    }
+    /// A block with this coinbase.
+    fn add_under(&mut self, cb: Tx, txs: Vec<Tx>) {
+        let n = self.blocks.len() as u32;
+        let mut all = vec![cb];
         all.extend(txs);
         self.blocks.push(block(self.blocks.last().unwrap().hash(), all, 1_700_000_000 + n));
     }
@@ -165,7 +180,7 @@ fn chain() -> Chain {
     let p: &'static ChainParams = Box::leak(Box::new(p));
     let cb = coinbase(&[100_000_000; 16], 1);
     let prev = g.hash();
-    let mut ch = Chain { p, blocks: vec![g, block(prev, vec![cb.clone()], 2)], a: 0, b: 0, late_coin: (Hash256::ZERO, 0) };
+    let mut ch = Chain { p, blocks: vec![g, block(prev, vec![cb.clone()], 2)], a: 0, b: 0, c: 0, late_coin: (Hash256::ZERO, 0) };
     let coin = |i: u32| (cb.txid, i);
     let name = dunes::name_value("DUNESTESTINGAB").unwrap();
     let (o1, o2, o3) = (p2pkh(0xa1), p2pkh(0xa2), p2pkh(0xa3));
@@ -198,11 +213,21 @@ fn chain() -> Chain {
     ch.add(vec![burn.clone()]);
     let split = txn(&[(burn.txid, 1)], &[(0, stone(&[0, a, 0, 3])), (30_000, o1.clone()), (30_000, o2.clone())]);
     ch.add(vec![split]);
-    ch.empty(118);
+    // 10: the coinbase etches C (no name: the second reserved one; premine 7 to its output 1). The reference reads
+    // every transaction of a block, so C is dune number 2 and the last block's etching is number 3 with the third
+    // reserved name: a build that never saw the coinbase would number and name both differently.
+    let n = ch.blocks.len() as u32;
+    let cb_etch = coinbase_to(&[(0, stone(&[FLAGS, 1, PREMINE, 7])), (5_000_000_000, p2pkh(0xc1))], 1000 + n);
+    assert!(cb_etch.is_coinbase() && dunes::candidate(&cb_etch));
+    ch.c = (n as u128) << 16;
+    ch.add_under(cb_etch.clone(), vec![]);
+    ch.empty(117);
     // Near and above the settled height: a transfer for the walk that follows a build.
     ch.late_coin = (send.txid, 2);
     let late = txn(&[(send.txid, 2)], &[(0, stone(&[0, a, 100, 2])), (50_000, o1.clone()), (40_000, o2.clone())]);
-    ch.add(vec![late]);
+    // And 3 of the coinbase's C sent on by an edict, the other 4 by default to the first output that isn't an OP_RETURN.
+    let c_send = txn(&[(cb_etch.txid, 1)], &[(0, stone(&[0, ch.c, 3, 2])), (60_000, o1.clone()), (60_000, o2.clone())]);
+    ch.add(vec![late, c_send]);
     ch.empty(500);
     let last = txn(&[coin(8)], &[(0, stone(&[FLAGS, 1])), (100_000, o3)]);
     ch.add(vec![last]);
@@ -269,7 +294,7 @@ fn walk_bulk_and_reorg() {
     db.add_indexer(c, Arc::new(FromOne)).unwrap();
     db.connect_blocks(ch.p, &ch.blocks).unwrap();
     assert_eq!(db.journal_from(c, DUNES).unwrap(), Some(1), "journals run from the index's start");
-    assert_eq!(dunes::count(&db, c), 3, "A, B and the last block's reserved etching");
+    assert_eq!(dunes::count(&db, c), 4, "A, B, the coinbase's C and the last block's reserved etching");
     let ea = dunes::entry(&db, c, ch.a).unwrap();
     assert_eq!(dunes::spaced_name(ea.dune, ea.spacers), "DUNESTESTINGAB");
     assert_eq!((ea.premine, ea.supply, ea.mints, ea.burned), (1000, 150, 3, 150), "premine, 3 mints of 50, 50 + 100 burned");
@@ -277,6 +302,15 @@ fn walk_bulk_and_reorg() {
     let eb = dunes::entry(&db, c, ch.b).unwrap();
     assert_eq!((eb.premine, eb.dune), (5, dunes::RESERVED));
     assert_eq!(dunes::resolve(&db, c, "DUNES•TESTING•AB"), Some(ch.a));
+    // The coinbase's etching: position 0 of its block, dune number 2, the second reserved name; its 7 moved on.
+    let ec = dunes::entry(&db, c, ch.c).unwrap();
+    assert_eq!((ch.c & 0xffff, ec.number, ec.dune, ec.premine), (0, 2, dunes::RESERVED + 1, 7));
+    let c_send = &ch.blocks[ch.blocks.len() - 1062].txs[2];
+    assert_eq!(dunes::balances_on(&db, c, &OutPoint { txid: c_send.txid, vout: 2 }), vec![(ch.c, 3)]);
+    assert_eq!(dunes::balances_on(&db, c, &OutPoint { txid: c_send.txid, vout: 1 }), vec![(ch.c, 4)]);
+    let last_id = ((ch.blocks.len() as u128 - 561) << 16) | 1;
+    let el = dunes::entry(&db, c, last_id).unwrap();
+    assert_eq!((el.number, el.dune), (3, dunes::RESERVED + 2), "numbered and named after the coinbase's");
     // The late transfer: 100 to output 2, 200 by default to the first non-OP_RETURN output.
     let late_tx = &ch.blocks[ch.blocks.len() - 1062].txs[1];
     assert_eq!(dunes::balances_on(&db, c, &OutPoint { txid: late_tx.txid, vout: 2 }), vec![(ch.a, 100)]);
@@ -302,6 +336,7 @@ fn walk_bulk_and_reorg() {
     assert_eq!(ran, Ran::Done { blocks: settled as u64 });
     while db2.backfill(ch.p, dunes::INDEX, 500).unwrap() > 0 {}
     same(&index_rows(&db2), &want, "bulk");
+    assert_eq!(dunes::entry(&db2, c, ch.c), Some(ec), "the bulk build read the coinbase's etching");
 
     // A reorg takes the tip's dunes with it: the chain one block shorter, walked, has the same rows.
     let dir3 = tempfile::tempdir().unwrap();
@@ -311,8 +346,8 @@ fn walk_bulk_and_reorg() {
     db3.connect_blocks(ch.p, &ch.blocks[..cut]).unwrap();
     let before = index_rows(&db3);
     db3.connect_blocks(ch.p, &ch.blocks[cut..cut + 1]).unwrap();
-    assert_eq!(dunes::count(&db3, c), 3);
+    assert_eq!(dunes::count(&db3, c), 4);
     db3.disconnect_tip(c).unwrap();
-    assert_eq!(dunes::count(&db3, c), 2);
+    assert_eq!(dunes::count(&db3, c), 3);
     same(&index_rows(&db3), &before, "reorg");
 }
