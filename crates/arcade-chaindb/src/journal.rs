@@ -31,6 +31,9 @@ pub const MAPS: u8 = 7;
 pub const TAGS: u8 = 8;
 /// The dogefeed (D://) index (arcade_ledger::dproto), journaled from its start like the others.
 pub const DOGEFEED: u8 = 12;
+/// The dunes index (arcade_ledger::dunes, docs/DUNES.md): journaled from its start like the others; listed from
+/// the rules version that takes it (arcade_arc::segment::family_at).
+pub const DUNES: u8 = 14;
 /// The coins each block spends (not a journal of tables: made from the blocks themselves, arcaded::arcseg::coins_record).
 pub const COINS: u8 = 9;
 

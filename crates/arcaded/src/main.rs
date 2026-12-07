@@ -102,6 +102,7 @@ mod marketsvc;
 mod swaps;
 mod richlist;
 mod tokensend;
+mod dunesend;
 mod meshview;
 mod mempoolshare;
 mod chainlimit;

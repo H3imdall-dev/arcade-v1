@@ -35,6 +35,12 @@
 //! the names index here says carries an item is held; a coin that index can't speak for (ARCADE only borrowed, its
 //! own copy still behind the coin, a waiting transaction this arcade can't see) is unknown, and stays out when it is
 //! small, as above. Only `arcade.name_send` spends an item coin.
+//!
+//! **Dunes** (Dogecoin, docs/DUNES.md) live on coins too: a plain send of a coin holding dunes hands them to
+//! whoever gets the coin's value. So on Dogecoin a coin is also left out when it holds dunes, as this arcade's dunes
+//! index knows, or a waiting transaction that made it carries a dunestone or spends one that holds some. Where the
+//! dunes index is kept here but hasn't read a coin's block yet, the coin is left out whatever its size; where it
+//! isn't kept at all, a coin nobody can check follows the inscriptions' size rule ([`free_to_spend`]).
 
 use crate::node::Node;
 use crate::shares::Trust;
@@ -368,10 +374,13 @@ pub fn ord_free(node: &Node, p: &'static ChainParams, coins: Vec<Utxo>) -> Vec<U
 }
 
 /// What is known of each coin of `coins` (in order), as [`keep_free`] decides by it: from this
-/// arcade's own ord index and pool, else the mesh; and, where .arcade items are read, from the names index
-/// ([`item_verdicts`]): the more careful of the two. All No on chains with neither.
+/// arcade's own ord index and pool, else the mesh; where .arcade items are read, from the names index
+/// ([`item_verdicts`]); and on Dogecoin from the dunes index ([`dune_verdicts`]): the most careful of them. All No on
+/// chains with none.
 pub fn verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo]) -> Vec<Held> {
     let ord = ord_verdicts(node, p, coins);
+    let dunes = dune_verdicts(node, p, coins);
+    let ord: Vec<Held> = ord.into_iter().zip(dunes).map(|(a, b)| both(a, b)).collect();
     if !arcade_ledger::arcnames::runs_on(p) {
         return ord;
     }
@@ -379,7 +388,157 @@ pub fn verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo]) -> Vec<Hel
     ord.into_iter().zip(items).map(|(a, b)| both(a, b)).collect()
 }
 
-fn ord_verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo]) -> Vec<Held> {
+// ---------------- dunes ----------------
+
+/// How far this arcade's own dunes index has read chain `p`: None when it isn't kept here (or
+/// the chain is borrowed), Some(None) when kept but nothing read yet.
+fn local_dunes(node: &Node, p: &ChainParams) -> Option<Option<u32>> {
+    if crate::borrow::is_borrowed(p.key) {
+        return None;
+    }
+    let indexes = if p.chain_no == node.params.chain_no {
+        crate::chains::home_indexes(node)
+    } else {
+        node.extra.lock().unwrap().get(p.key)?.indexes.clone()
+    };
+    if !indexes.iter().any(|i| i == "dunes") {
+        return None;
+    }
+    Some(node.chain.indexed_to(p.chain_no, arcade_ledger::dunes::INDEX).ok().flatten())
+}
+
+/// Whether a coin holds dunes, as this arcade's dunes index and pool know.
+fn dune_here(node: &Node, p: &ChainParams, read_to: Option<Option<u32>>, op: &OutPoint, depth: u32) -> Held {
+    if let Ok(Some(coin)) = node.chain.coin(p, op) {
+        if coin.height < arcade_ledger::dunes::START_DOGE {
+            return Held::No;
+        }
+        return match read_to {
+            Some(Some(h)) if h >= coin.height => match arcade_ledger::dunes::carries(&node.chain, p.chain_no, op) {
+                Ok(true) => Held::Yes,
+                Ok(false) => Held::No,
+                Err(_) => Held::Unknown,
+            },
+            _ => Held::Unknown,
+        };
+    }
+    if depth > DEPTH {
+        return Held::Unknown;
+    }
+    let waiting = node.chain.mempool_tx(p.chain_no, &op.txid).ok().flatten().and_then(|raw| Tx::parse_with(&raw, &p.format).ok())
+        .or_else(|| crate::borrow::is_borrowed(p.key).then(|| crate::borrow::pool_txs(p).into_iter().find(|t| t.txid == op.txid)).flatten());
+    let Some(tx) = waiting else {
+        return Held::Unknown;
+    };
+    // A dunestone may put dunes on any of its outputs (a send's change, a mint, an etching).
+    if arcade_ledger::dunes::Dunestone::from_tx(&tx).is_some() {
+        return Held::Yes;
+    }
+    let mut all = Held::No;
+    for i in &tx.inputs {
+        match dune_here(node, p, read_to, &i.prevout, depth + 1) {
+            Held::Yes => return Held::Yes,
+            Held::Unknown => all = Held::Unknown,
+            Held::No => {}
+        }
+    }
+    all
+}
+
+/// Per coin of `coins` (in order): whether it holds dunes. All No off Dogecoin. Where the dunes
+/// index is kept here, a coin it can't tell about yet counts as holding some (kept out whatever
+/// its size); where it isn't kept, such a coin is Unknown.
+pub fn dune_verdicts(node: &Node, p: &ChainParams, coins: &[Utxo]) -> Vec<Held> {
+    if p.net != "doge" {
+        return vec![Held::No; coins.len()];
+    }
+    let read_to = local_dunes(node, p);
+    let mut v: Vec<Held> = coins.iter().map(|u| dune_here(node, p, read_to, &u.outpoint, 0)).collect();
+    // What this arcade can't tell: the arcades keeping the dunes index, asked as for inscriptions (docs/DUNES.md
+    // extras; the same trust rules: two that agree green, one yellow, disagreement red and held).
+    let heard_into = |v: &mut Vec<Held>| {
+        for (h, u) in v.iter_mut().zip(coins) {
+            if *h == Held::Unknown {
+                if let Some((yes, _)) = dune_heard(p.chain_no, &u.outpoint) {
+                    *h = if yes { Held::Yes } else { Held::No };
+                }
+            }
+        }
+    };
+    heard_into(&mut v);
+    let ask: Vec<OutPoint> = coins.iter().zip(&v).filter(|(_, h)| **h == Held::Unknown).map(|(u, _)| u.outpoint).collect();
+    if !ask.is_empty() {
+        dune_ask_mesh(node, p, &ask);
+        heard_into(&mut v);
+    }
+    // Kept here but behind, and nobody could tell: held whatever its size.
+    v.into_iter().map(|h| if h == Held::Unknown && read_to.is_some() { Held::Yes } else { h }).collect()
+}
+
+/// What the arcades keeping the dunes index said of coins (kept for this run, as [`HEARD`] for inscriptions).
+static DUNE_HEARD: Mutex<Option<HashMap<(u16, OutPoint), (bool, Trust)>>> = Mutex::new(None);
+
+fn dune_heard(c: u16, op: &OutPoint) -> Option<(bool, Trust)> {
+    DUNE_HEARD.lock().unwrap().as_ref().and_then(|m| m.get(&(c, *op)).copied())
+}
+
+/// Ask the arcades keeping chain `p`'s dunes index whether coins hold dunes (explorer.dune_outpoints): up to
+/// ASK_MOST independent ones at once, their verdicts compared as for inscriptions. Arcades that don't know dunes
+/// aren't asked (they don't list the index); an answer naming neither held nor free leaves a coin unknown.
+fn dune_ask_mesh(node: &Node, p: &ChainParams, ops: &[OutPoint]) {
+    let Some(p) = crate::chains::find(p.key) else { return };
+    if ops.is_empty() || crate::shares::index_holders(node, p.net, "dunes").is_empty() {
+        return;
+    }
+    static FAILED: Mutex<Vec<(u16, std::time::Instant)>> = Mutex::new(Vec::new());
+    if FAILED.lock().unwrap().iter().any(|(c, at)| *c == p.chain_no && at.elapsed().as_secs() < 60) {
+        return;
+    }
+    let list: Vec<String> = ops.iter().map(|o| format!("{}:{}", o.txid.to_hex(), o.vout)).collect();
+    let q = json!({"chain": p.key, "outpoints": list});
+    let answers = crate::shares::ask_explorer_each(node, p, "dunes", "explorer.dune_outpoints", &q, ASK_MOST, ASK_MS);
+    if answers.is_empty() {
+        let mut f = FAILED.lock().unwrap();
+        f.retain(|(c, _)| *c != p.chain_no);
+        f.push((p.chain_no, std::time::Instant::now()));
+        return;
+    }
+    let mut g = DUNE_HEARD.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > HEARD_MOST {
+        m.clear();
+    }
+    for (op, (held, free)) in tally(&answers, ops) {
+        let Some((v, trust)) = mesh_verdict(held, free) else { continue };
+        if trust == Trust::Red {
+            let _ = node.app.event("wallet", &format!("arcades disagree whether coin {}:{} on {} holds dunes ({held} say yes, {free} no); it stays out of sends", op.txid.to_hex(), op.vout, p.name));
+        }
+        m.insert((p.chain_no, op), (v == Held::Yes, trust));
+    }
+}
+
+/// explorer.dune_outpoints {chain, outpoints: ["txid:vout"]}: which of the coins hold dunes, as this arcade's own
+/// dunes index and pool know ({held, free}; coins it can't tell are in neither). Asked by arcades that don't keep the
+/// index, or whose index is behind (see [`dune_verdicts`]).
+pub fn dune_answer(node: &Node, p: &ChainParams, req: &Value) -> Result<Value, String> {
+    if p.net != "doge" {
+        return Ok(json!({"held": [], "free": req["outpoints"]}));
+    }
+    let Some(read_to) = local_dunes(node, p) else { return Err(format!("the dunes index is not on {}; add it in Chains & Coins", p.name)) };
+    let (mut held, mut free) = (Vec::new(), Vec::new());
+    for s in req["outpoints"].as_array().ok_or("give outpoints: [\"txid:vout\"]")?.iter().take(500).filter_map(|x| x.as_str()) {
+        let Some(op) = parse_op(s) else { continue };
+        match dune_here(node, p, Some(read_to), &op, 0) {
+            Held::Yes => held.push(s),
+            Held::No => free.push(s),
+            Held::Unknown => {}
+        }
+    }
+    Ok(json!({"held": held, "free": free}))
+}
+
+/// The ord part of [`verdicts`] (crate::dunesend checks a dune's coins for inscriptions by it).
+pub(crate) fn ord_verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo]) -> Vec<Held> {
     let Some(start) = ord::ord_start(p) else {
         let v = if unread_by_ord(p) { Held::Unknown } else { Held::No };
         return vec![v; coins.len()];
@@ -608,6 +767,71 @@ mod tests {
         assert_eq!(v["free"], json!([format!("{}:0", t.spend.txid.to_hex())]));
         // And which inscriptions sit on the held coin, where: what a borrowing arcade sends one by (crate::ordsend).
         assert_eq!(v["on"], json!({format!("{}:1", t.spend.txid.to_hex()): [{"id": ord::iid_str(&[7u8; 36]), "offset": 0, "number": null}]}));
+    }
+
+    /// docs/DUNES.md: explorer.dune_outpoints answers only where the dunes index is kept; off Dogecoin
+    /// every coin is free.
+    #[test]
+    fn the_dune_answer() {
+        use crate::sitesvc::tests::setup;
+        let t = setup();
+        let op = format!("{}:1", t.spend.txid.to_hex());
+        let free = dune_answer(&t.node, t.p, &json!({"outpoints": [op.clone()]})).unwrap();
+        assert_eq!(free["held"], json!([]), "not Dogecoin");
+        let mut q = t.p.clone();
+        q.net = "doge";
+        let p: &'static ChainParams = Box::leak(Box::new(q));
+        assert!(dune_answer(&t.node, p, &json!({"outpoints": [op.clone()]})).unwrap_err().contains("dunes index"));
+        t.node.app.store.write(|w| w.put(arcade_app::META, b"home_indexes", br#"["addresses","messages","dunes"]"#)).unwrap();
+        t.node.chain.add_indexer(p.chain_no, std::sync::Arc::new(arcade_ledger::dunes::DunesIndexer)).unwrap();
+        t.node.chain.set_indexed_to(p.chain_no, arcade_ledger::dunes::INDEX, Some(3)).unwrap();
+        // Below the dunes' first block: free.
+        assert_eq!(dune_answer(&t.node, p, &json!({"outpoints": [op.clone()]})).unwrap()["free"], json!([op]));
+    }
+
+    #[test]
+    fn verdicts_combine_worst_first() {
+        assert_eq!(both(Held::No, Held::No), Held::No);
+        assert_eq!(both(Held::No, Held::Unknown), Held::Unknown);
+        assert_eq!(both(Held::Unknown, Held::Yes), Held::Yes);
+        assert_eq!(both(Held::Yes, Held::No), Held::Yes);
+    }
+
+    /// Dunes (docs/DUNES.md): a coin holding dunes never goes in a plain send, whatever its size; with the
+    /// dunes index kept but behind, coins it hasn't read stay out too; off Dogecoin nothing is asked.
+    #[test]
+    fn dune_coins_stay_out_of_sends() {
+        use crate::sitesvc::tests::{p2pkh, setup};
+        let t = setup();
+        let a = p2pkh(1);
+        // The test chain as Dogecoin with dunes from block 1 (its blocks are 1 to 3).
+        let mut q = t.p.clone();
+        q.net = "doge";
+        let p: &'static ChainParams = Box::leak(Box::new(q));
+        let c = p.chain_no;
+        let big = Utxo { outpoint: OutPoint { txid: t.spend.txid, vout: 1 }, value: 50 * 100_000_000, script: a.clone() };
+        // The coins are below block 5,084,000: no dunes can be on them.
+        assert_eq!(dune_verdicts(&t.node, p, &[big.clone()]), vec![Held::No]);
+        assert_eq!(dune_verdicts(&t.node, t.p, &[big.clone()]), vec![Held::No], "not Dogecoin");
+        // A coin holding dunes, with the index kept and read past it (the check made at any height).
+        t.node.app.store.write(|w| w.put(arcade_app::META, b"home_indexes", br#"["addresses","messages","dunes"]"#)).unwrap();
+        t.node.chain.add_indexer(c, std::sync::Arc::new(arcade_ledger::dunes::DunesIndexer)).unwrap();
+        let mut bal = std::collections::BTreeMap::new();
+        bal.insert(1u128 << 16, 5u128);
+        t.node.chain.store(c).write(|w| w.put(arcade_ledger::dunes::OUT, &arcade_ledger::dunes::out_key(c, &big.outpoint), &arcade_ledger::dunes::balance_encode(&bal))).unwrap();
+        t.node.chain.set_indexed_to(c, arcade_ledger::dunes::INDEX, Some(3)).unwrap();
+        let read = local_dunes(&t.node, p);
+        assert_eq!(read, Some(Some(3)));
+        assert_eq!(dune_here(&t.node, p, read, &big.outpoint, 0), Held::No, "below the dunes' first block it is never asked");
+        assert!(arcade_ledger::dunes::carries(&t.node.chain, c, &big.outpoint).unwrap());
+        // A waiting transaction carrying a dunestone: its coins hold dunes, kept out whatever their size.
+        let mut stone = vec![0x6a, 1, b'D', 2];
+        stone.extend_from_slice(&[12, 1]);
+        let ours = crate::sitesvc::tests::tx(&[(t.spend.txid, 1)], &[(0, stone), (1500, a.clone())], 9);
+        assert!(t.node.chain.mempool_add(p, &ours, 1).unwrap());
+        let change = Utxo { outpoint: OutPoint { txid: ours.txid, vout: 1 }, value: 40 * 100_000_000, script: a.clone() };
+        assert_eq!(dune_verdicts(&t.node, p, &[change.clone()]), vec![Held::Yes]);
+        assert!(keep_free(&t.node, p, vec![change]).is_empty(), "a dune send's change stays out of plain sends");
     }
 
     #[test]

@@ -17,7 +17,7 @@
 use crate::node::Node;
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256, OutPoint, Tx};
-use arcade_ledger::{address, maps, names, ord, tokens};
+use arcade_ledger::{address, dunes, maps, names, ord, tokens};
 use arcade_store::KeyBuf;
 use arcade_store::key::be_u64;
 use base64::Engine as _;
@@ -141,7 +141,7 @@ pub const FORWARDABLE: &[&str] = &[
     "explorer.msg_rows", "explorer.msg_file", "explorer.a_reactions", "explorer.a_replies", "explorer.a_records", "explorer.activity",
     "explorer.arc_storage_summary", "explorer.arc_segments", "explorer.arc_holders", "explorer.arc_payouts",
     "explorer.arc_ledger", "explorer.token_note", "explorer.prize_rows", "explorer.arc_blobs", "explorer.arc_fog_nodes",
-    "explorer.richlist",
+    "explorer.richlist", "explorer.dunes", "explorer.dune", "explorer.dune_holders", "explorer.dune_events", "explorer.dune_outpoints",
 ];
 
 /// What apps may read through the page API (GET /r/explorer/<name>?args=<json>, `page_read`): the public
@@ -157,7 +157,7 @@ pub const PAGE_READS: &[&str] = &[
     "explorer.dogefeed_address", "explorer.dogefeed_keys", "explorer.earn", "explorer.a_reactions", "explorer.a_replies", "explorer.a_records",
     "explorer.arc_storage_summary", "explorer.arc_segments", "explorer.arc_holders", "explorer.arc_payouts",
     "explorer.arc_machines", "explorer.arc_nodes", "explorer.arc_blobs", "explorer.arc_fog_nodes",
-    "explorer.msg_rows", "explorer.msg_file", "explorer.richlist",
+    "explorer.msg_rows", "explorer.msg_file", "explorer.richlist", "explorer.dunes", "explorer.dune", "explorer.dune_holders", "explorer.dune_events",
 ];
 
 /// GET /r/explorer/<name>?args=<json>: the public read explorer.<name> (/r/explorer/chains: chains.list),
@@ -265,6 +265,52 @@ fn shared_pool(node: &Node, p: &'static ChainParams, lent: Option<Value>, wait_m
 }
 
 /// Who answered from the mesh: {node, tag}.
+/// Blocks an index kept here may trail the chain before an address's part from it is also asked of the mesh.
+const ORD_LAG: u64 = 6;
+/// How long explorer.address waits for that list before answering with this arcade's own.
+const ORD_MESH_WAIT_MS: u64 = 4000;
+
+/// explorer.address with the dunes index kept here but still catching up (docs/DUNES.md): the dune
+/// balances come from an arcade on the mesh whose dunes index has read further (`dunes_mesh` {indexed_to, tip},
+/// `mesh_parts.dunes`), waited on for at most [`ORD_MESH_WAIT_MS`]. An arcade that doesn't know dunes gives no
+/// `dunes` and isn't used; nobody further along: this arcade's own.
+fn dunes_from_mesh_while_behind(node: &Node, p: &'static ChainParams, req: &Value, v: &mut Value) {
+    if p.key != "doge" || !v["dunes"].is_array() || !v["mesh_parts"]["dunes"].is_null() {
+        return;
+    }
+    let to = v["dunes_indexed_to"].as_u64().unwrap_or(0);
+    let Some(tip) = v["dunes_tip"].as_u64() else { return };
+    if tip.saturating_sub(to) <= ORD_LAG || crate::shares::index_holders(node, p.net, "dunes").is_empty() {
+        return;
+    }
+    let mut q = req.clone();
+    q["chain"] = json!(p.key);
+    q["local"] = json!(true);
+    q["history"] = json!(false);
+    q["inscriptions"] = json!(false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let n = node.self_arc();
+    std::thread::spawn(move || {
+        let _ = tx.send(mesh_ask(&n, p, "dunes", "explorer.address", &q));
+    });
+    let (r, id) = match rx.recv_timeout(std::time::Duration::from_millis(ORD_MESH_WAIT_MS)) {
+        Ok(Ok(x)) => x,
+        Ok(Err(_)) => return,
+        Err(_) => {
+            v["dunes_mesh_pending"] = json!(true);
+            return;
+        }
+    };
+    let Some(list) = r["dunes"].as_array() else { return };
+    let theirs = r["dunes_indexed_to"].as_u64().unwrap_or(0);
+    if theirs <= to {
+        return;
+    }
+    v["dunes"] = json!(list);
+    v["dunes_mesh"] = json!({"indexed_to": theirs, "tip": r["dunes_tip"]});
+    v["mesh_parts"]["dunes"] = mesh_from(&id);
+}
+
 fn mesh_from(id: &str) -> Value {
     json!({"node": &id[..id.len().min(16)], "tag": crate::meshview::tag_of(id)})
 }
@@ -283,6 +329,7 @@ fn needed_index(cmd: &str, req: &Value) -> Option<&'static str> {
         "explorer.collections" | "explorer.collection" | "explorer.collection_of" => "collections",
         "explorer.dogefeed" | "explorer.dogefeed_tx" | "explorer.dogefeed_inscription" | "explorer.dogefeed_address" => "dogefeed",
         "explorer.msg_file" => "messages",
+        "explorer.dunes" | "explorer.dune" | "explorer.dune_holders" | "explorer.dune_events" | "explorer.dune_outpoints" => "dunes",
         "explorer.msg_rows" => match req["table"].as_str() {
             Some("profile") => "profiles",
             Some("tag") => "ledger",
@@ -762,13 +809,18 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             if cmd == "explorer.address" && v.is_object() {
                 // What this arcade doesn't keep for the address, from an arcade that keeps it:
                 // its balance and history, NFTs, tokens, and arcade ledger holdings.
-                let parts: [(&str, &[&str]); 4] = [
+                let parts: [(&str, &[&str]); 5] = [
                     ("addresses", &["balance", "tx_count", "history"]),
                     ("ord", &["inscriptions", "inscription_count", "ord_indexed_to", "ord_tip", "ord_start"]),
                     ("tokens", &["tokens", "ord_indexed_to", "ord_tip", "ord_start"]),
                     ("ledger", &["ledger_tokens", "ledger_inscriptions", "ledger_inscription_count"]),
+                    // Dunes (Dogecoin, docs/DUNES.md): balances from an arcade keeping the index.
+                    ("dunes", &["dunes", "dunes_indexed_to", "dunes_tip", "dunes_start"]),
                 ];
                 for (ix, keys) in parts {
+                    if ix == "dunes" && p.key != "doge" {
+                        continue;
+                    }
                     if v.get(keys[0]).is_none() {
                         let mut q = req.clone();
                         q["chain"] = json!(p.key);
@@ -789,6 +841,7 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                         }
                     }
                 }
+                dunes_from_mesh_while_behind(node, p, req, &mut v);
             }
             Ok(v)
         }
@@ -879,6 +932,7 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     let n = |d: u64, max: u64| req["n"].as_u64().unwrap_or(d).clamp(1, max);
     match cmd {
         "explorer.ord_outpoints" => crate::ordsafe::answer(node, x.p, req),
+        "explorer.dune_outpoints" => crate::ordsafe::dune_answer(node, x.p, req),
         "explorer.collections" => {
             x.need("collections")?;
             let mut v = crate::collsvc::list(node, x.p, req)?;
@@ -1112,6 +1166,80 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             v["n"] = json!(size);
             v["top"] = json!(hs.iter().map(|(o, a, tr)| json!({"address": a, "tag": tag_of(&x, a), "overall": o.to_string(), "transferable": tr})).collect::<Vec<_>>());
             Ok(v)
+        }
+        // Dunes (docs/DUNES.md): the list newest first (or one by id / name with `q`), one dune, its
+        // holders (coins holding it, with their owners) and its events, newest first.
+        "explorer.dunes" => {
+            x.need("dunes")?;
+            let (off, want) = (req["offset"].as_u64().unwrap_or(0), n(25, 100) as usize);
+            let h = tip(&x);
+            let total = dunes::count(&x.node.chain, x.c());
+            let items: Vec<Value> = match s("q").map(|q| q.trim().to_string()).filter(|q| !q.is_empty()) {
+                Some(q) => dunes::resolve(&x.node.chain, x.c(), &q)
+                    .and_then(|id| Some((id, dunes::entry(&x.node.chain, x.c(), id)?)))
+                    .map(|(id, en)| {
+                        let mut j = dunes::entry_json(id, &en, Some(h));
+                        j["holders"] = json!(dunes::holder_count(&x.node.chain, x.c(), id));
+                        vec![j]
+                    })
+                    .unwrap_or_default(),
+                None => dunes::list(&x.node.chain, x.c(), off, want, Some(h)),
+            };
+            Ok(json!({"total": total, "offset": off, "items": items, "tip": h,
+                      "indexed_to": x.node.chain.indexed_to(x.c(), dunes::INDEX).ok().flatten(), "start": dunes::START_DOGE}))
+        }
+        "explorer.dune" => {
+            x.need("dunes")?;
+            let q = s("id").or_else(|| s("name")).ok_or("give a dune id (BLOCK:TX) or name")?;
+            let id = dunes::resolve(&x.node.chain, x.c(), &q).ok_or_else(|| format!("no dune {q}"))?;
+            let en = dunes::entry(&x.node.chain, x.c(), id).ok_or_else(|| format!("no dune {q}"))?;
+            let mut v = dunes::entry_json(id, &en, Some(tip(&x)));
+            v["holders"] = json!(dunes::holder_count(&x.node.chain, x.c(), id));
+            // Etched by an inscription (its etching transaction's inscription i0), when the ord index is kept here.
+            let iid = format!("{}i0", en.etching.to_hex());
+            v["inscription"] = json!((x.has("ord") && ord::inscription(&x.node.chain, x.p, &iid).is_some()).then_some(iid));
+            v["indexed_to"] = json!(x.node.chain.indexed_to(x.c(), dunes::INDEX).ok().flatten());
+            Ok(v)
+        }
+        "explorer.dune_holders" => {
+            x.need("dunes")?;
+            let q = s("id").ok_or("give a dune id (BLOCK:TX) or name")?;
+            let id = dunes::resolve(&x.node.chain, x.c(), &q).ok_or_else(|| format!("no dune {q}"))?;
+            let off = req["offset"].as_u64().unwrap_or(0) as usize;
+            let size = n(25, 500) as usize;
+            let items = dunes::holders(&x.node.chain, x.p, id, off, size).map_err(e)?;
+            let items: Vec<Value> = items.into_iter().map(|mut r| {
+                if let Some(a) = r["owner"].as_str().map(String::from) {
+                    r["tag"] = json!(tag_of(&x, &a));
+                }
+                r
+            }).collect();
+            Ok(json!({"id": dunes::id_text(id), "total": dunes::holder_count(&x.node.chain, x.c(), id), "offset": off, "n": size, "items": items}))
+        }
+        "explorer.dune_events" => {
+            x.need("dunes")?;
+            let q = s("id").ok_or("give a dune id (BLOCK:TX) or name")?;
+            let id = dunes::resolve(&x.node.chain, x.c(), &q).ok_or_else(|| format!("no dune {q}"))?;
+            let off = req["offset"].as_u64().unwrap_or(0) as usize;
+            let size = n(25, 200) as usize;
+            let (total, items) = dunes::events(&x.node.chain, x.c(), id, off, size).map_err(e)?;
+            // Who sent and who got each transfer, where known (its transaction read once per page).
+            let mut txs: std::collections::HashMap<String, Option<Tx>> = std::collections::HashMap::new();
+            let items: Vec<Value> = items.into_iter().map(|mut r| {
+                r["time"] = json!(r["height"].as_u64().and_then(|h| block_time(&x, h)));
+                if let (Some(t), Some(vout)) = (r["txid"].as_str().map(String::from), r["vout"].as_u64()) {
+                    let tx = txs.entry(t.clone()).or_insert_with(|| Hash256::from_hex(&t).ok().and_then(|h| tx_any(&x, &h)).map(|t| t.0)).clone();
+                    if let Some(tx) = tx {
+                        r["to"] = json!(tx.outputs.get(vout as usize).and_then(|o| address::address_of(&o.script_pubkey, x.p)));
+                        r["from"] = json!(tx.inputs.first().filter(|_| !tx.is_coinbase()).and_then(|i| {
+                            let prev = tx_any(&x, &i.prevout.txid)?.0;
+                            address::address_of(&prev.outputs.get(i.prevout.vout as usize)?.script_pubkey, x.p)
+                        }));
+                    }
+                }
+                r
+            }).collect();
+            Ok(json!({"id": dunes::id_text(id), "total": total, "offset": off, "n": size, "items": items}))
         }
         "explorer.site" => {
             x.need("names")?;
@@ -1710,6 +1838,10 @@ fn summary(x: &Ctx) -> R {
             Some(t)
         }).collect::<Vec<_>>());
     }
+    if x.has("dunes") {
+        v["dunes"] = json!(dunes::count(&x.node.chain, c));
+        v["dune_rows"] = json!(dunes::list(&x.node.chain, c, 0, 6, Some(t)));
+    }
     if x.has("names") {
         let pre = KeyBuf::new().u16(c).u8(0).done();
         v["names"] = json!(tip_counts(x, t).0);
@@ -1878,14 +2010,29 @@ fn tx(x: &Ctx, id: &str) -> R {
         let a = o.and_then(|o| address::address_of(&o.script_pubkey, x.p));
         json!({"txid": i.prevout.txid.to_hex(), "vout": i.prevout.vout, "value": o.map(|o| o.value), "address": a, "tag": a.as_deref().and_then(|a| tag_of(x, a))})
     }).collect();
-    let outputs: Vec<Value> = t.outputs.iter().enumerate().map(|(k, o)| out_json(x, &txid, k as u32, o.value, &o.script_pubkey)).collect();
+    let mut outputs: Vec<Value> = t.outputs.iter().enumerate().map(|(k, o)| out_json(x, &txid, k as u32, o.value, &o.script_pubkey)).collect();
+    // Dunes (docs/DUNES.md): the dunestone read for people, and the dunes each unspent output holds.
+    let dunestone = if x.has("dunes") { dunes::decode_json(&t) } else { None };
+    if x.has("dunes") {
+        for (k, o) in outputs.iter_mut().enumerate() {
+            let held = dunes::balances_on(&x.node.chain, x.c(), &OutPoint { txid, vout: k as u32 });
+            if !held.is_empty() {
+                o["dunes"] = json!(held.iter().map(|(id, n)| {
+                    let en = dunes::entry(&x.node.chain, x.c(), *id);
+                    json!({"id": dunes::id_text(*id), "amount": n.to_string(),
+                           "spaced_name": en.as_ref().map(|e| dunes::spaced_name(e.dune, e.spacers)),
+                           "symbol": en.as_ref().and_then(|e| e.symbol.map(|s| s.to_string())), "divisibility": en.as_ref().map(|e| e.divisibility)})
+                }).collect::<Vec<_>>());
+            }
+        }
+    }
     let out: u64 = t.outputs.iter().map(|o| o.value).sum();
     let born = if x.has("ord") && !t.is_coinbase() { ord::genesis_ctype(&t.inputs[0].script_sig, ord::dialect(x.p)).map(|ct| String::from_utf8_lossy(&ct).into_owned()) } else { None };
     let block = height.and_then(|h| x.node.chain.hash_at(x.c(), h).ok().flatten()).map(|b| b.to_hex());
     Ok(json!({"txid": txid.to_hex(), "height": height, "block": block, "time": time, "seen": seen, "confirmations": height.map(|h| tip(x).saturating_sub(h) + 1).unwrap_or(0),
               "coinbase": t.is_coinbase(), "size": t.raw.len(), "rbf": t.inputs.iter().any(|i| i.sequence < 0xffff_fffe),
               "fee": if t.is_coinbase() { None } else { Some(total_in.saturating_sub(out)) }, "in": total_in, "out": out,
-              "inputs": inputs, "outputs": outputs, "genesis": born, "unit": unit(x.p)}))
+              "inputs": inputs, "outputs": outputs, "genesis": born, "unit": unit(x.p), "dunestone": dunestone}))
 }
 
 /// `explorer.held {address, offset?, limit?, order?}`: the ord inscriptions an address holds, a
@@ -2010,6 +2157,13 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
             toks.push(json!({"tick": t, "overall": o, "transferable": tr, "from_arcade": from}));
         }
         v["tokens"] = json!(toks);
+    }
+    // Dunes (docs/DUNES.md): what the address's coins hold, summed per dune.
+    if x.has("dunes") {
+        v["dunes"] = json!(dunes::script_balances(&x.node.chain, x.p, std::slice::from_ref(&script)).map_err(e)?);
+        v["dunes_indexed_to"] = json!(x.node.chain.indexed_to(c, dunes::INDEX).ok().flatten());
+        v["dunes_start"] = json!(dunes::START_DOGE);
+        v["dunes_tip"] = json!(tip(x));
     }
     // The arcade ledger: the address's arcade tokens and arcade inscriptions.
     if x.has("ledger") {
@@ -2165,7 +2319,7 @@ fn tag_page(x: &Ctx, t: &str, own_chain: bool) -> R {
 }
 
 /// The kind of search hit each index gives.
-const SEARCH_KINDS: &[(&str, &str)] = &[("names", "name"), ("maps", "map"), ("tokens", "token"), ("ledger", "ltoken")];
+const SEARCH_KINDS: &[(&str, &str)] = &[("names", "name"), ("maps", "map"), ("tokens", "token"), ("ledger", "ltoken"), ("dunes", "dune")];
 
 /// The search hits from `indexes` this arcade doesn't keep for `x.p` (a borrowed chain, or an index not added here), from
 /// arcades keeping each one: explorer.search answered from their own indexes only, all asked at once and waited on
@@ -2268,6 +2422,15 @@ fn found_answer(q: &str, found: Vec<(&'static ChainParams, &'static str, String)
     }
 }
 
+/// A dune this arcade's dunes index knows by `q` (its id BLOCK:TX, or its name with or without spacers and dots): its id.
+fn dune_search(x: &Ctx, q: &str) -> Option<String> {
+    if !x.has("dunes") {
+        return None;
+    }
+    let id = dunes::resolve(&x.node.chain, x.c(), q)?;
+    dunes::entry(&x.node.chain, x.c(), id).map(|_| dunes::id_text(id))
+}
+
 fn search(x: &Ctx, q: &str) -> R {
     let c = x.c();
     let q = q.trim();
@@ -2315,6 +2478,11 @@ fn search(x: &Ctx, q: &str) -> R {
         // Nowhere yet: a transaction still waiting on this chain, maybe.
         return hit("tx", id);
     }
+    // A dune by its id (BLOCK:TX) or its name (spacers and dots ignored), docs/DUNES.md.
+    let dune_hit = dune_search(x, q);
+    if let Some(id) = dune_hit.as_ref().filter(|_| dunes::parse_id(q).is_some() || q.contains('•')) {
+        return hit("dune", id.clone());
+    }
     let digits = q.replace(',', "");
     if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
         return hit("block", digits);
@@ -2329,6 +2497,10 @@ fn search(x: &Ctx, q: &str) -> R {
         return r;
     }
     if q.contains('.') {
+        // Dots as a dune's spacers only in capitals (WHO.LET.THE.DUNES.OUT): lowercase dotted words stay names and maps.
+        if let Some(id) = dune_hit.as_ref().filter(|_| q.chars().all(|ch| ch.is_ascii_uppercase() || ch == '.')) {
+            return hit("dune", id.clone());
+        }
         if x.has("maps") && maps::lookup(&x.node.chain, c, q).is_some() {
             return hit("map", q.to_string());
         }
@@ -2339,12 +2511,19 @@ fn search(x: &Ctx, q: &str) -> R {
         return hit("name", q.to_string());
     }
     // What arcades keeping the indexes this arcade lacks for this chain find (borrowed = installed, batch 5).
-    let (asked, remote) = search_elsewhere(x, q, &["names", "tokens", "ledger"]);
-    if x.has("tokens") && tokens::tick(&x.node.chain, c, q).is_some() {
+    let (asked, remote) = search_elsewhere(x, q, &["names", "tokens", "ledger", "dunes"]);
+    let remote_dune = remote.iter().find(|i| i["kind"] == "dune").and_then(|i| i["id"].as_str().map(String::from));
+    let dune_hit = dune_hit.or(remote_dune);
+    let token_hit = (x.has("tokens") && tokens::tick(&x.node.chain, c, q).is_some()) || remote.iter().any(|i| i["kind"] == "token" && i["id"] == q.to_lowercase().as_str());
+    // A tick and a dune of the same letters: both, as a list (below).
+    if token_hit && dune_hit.is_none() {
         return hit("token", q.to_lowercase());
     }
-    if remote.iter().any(|i| i["kind"] == "token" && i["id"] == q.to_lowercase().as_str()) {
-        return hit("token", q.to_lowercase());
+    // A word in capitals (as dune names are written) is the dune; a lowercase one lists it with the word's other hits.
+    if let (Some(id), false) = (dune_hit.as_ref(), token_hit) {
+        if q.chars().all(|ch| ch.is_ascii_uppercase()) {
+            return hit("dune", id.clone());
+        }
     }
     // A plain word: everything it could be on this chain, as a list.
     let w = q.to_lowercase();
@@ -2369,6 +2548,12 @@ fn search(x: &Ctx, q: &str) -> R {
             items.push(json!({"kind": "token", "id": t, "label": t, "what": format!("{} token", tokens::protocol(x.p).map(|p| p.0).unwrap_or("").to_uppercase())}));
         }
     }
+    if let Some(id) = &dune_hit {
+        items.push(json!({"kind": "dune", "id": id, "label": q.to_uppercase(), "what": "dune"}));
+        if token_hit && !items.iter().any(|i| i["kind"] == "token" && i["id"] == q.to_lowercase().as_str()) {
+            items.push(json!({"kind": "token", "id": q.to_lowercase(), "label": q.to_lowercase(), "what": format!("{} token", tokens::protocol(x.p).map(|p| p.0).unwrap_or("").to_uppercase())}));
+        }
+    }
     if x.has("ledger") {
         for (_, v) in x.node.chain.store(c).read(|r| r.scan_prefix(led::PROPERTY, &c.to_be_bytes())).unwrap_or_default() {
             let Ok(pr) = serde_json::from_slice::<Value>(&v) else { continue };
@@ -2386,7 +2571,7 @@ fn search(x: &Ctx, q: &str) -> R {
     }
     if items.is_empty() {
         let mut looked = vec!["blocks", "transactions", "addresses", "@tags"];
-        for (ix, what) in [("names", "names"), ("maps", "maps"), ("tokens", "tokens"), ("ledger", "arcade tokens")] {
+        for (ix, what) in [("names", "names"), ("maps", "maps"), ("tokens", "tokens"), ("ledger", "arcade tokens"), ("dunes", "dunes")] {
             if x.has(ix) || asked.contains(&ix) { looked.push(what); }
         }
         return Err(format!("nothing matches \"{q}\" (looked in {})", looked.join(", ")));
@@ -2506,7 +2691,8 @@ fn every_index_read_names_its_index() {
         ("explorer.name", "names"), ("explorer.site", "names"), ("explorer.sites", "names"), ("explorer.maps", "maps"), ("explorer.map", "maps"),
         ("explorer.collections", "collections"), ("explorer.collection", "collections"), ("explorer.collection_of", "collections"),
         ("explorer.dogefeed", "dogefeed"), ("explorer.dogefeed_address", "dogefeed"), ("explorer.msg_file", "messages"),
-        ("explorer.activity", "addresses"), ("explorer.ledger_tokens", "ledger"), ("explorer.arc_storage_summary", "ledger"),
+        ("explorer.dunes", "dunes"), ("explorer.dune", "dunes"), ("explorer.dune_holders", "dunes"), ("explorer.dune_events", "dunes"),
+        ("explorer.dune_outpoints", "dunes"), ("explorer.activity", "addresses"), ("explorer.ledger_tokens", "ledger"), ("explorer.arc_storage_summary", "ledger"),
     ] {
         assert_eq!(needed_index(c, &q), Some(ix), "{c}");
     }

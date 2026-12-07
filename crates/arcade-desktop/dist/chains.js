@@ -20,7 +20,7 @@
     ["collections", "Collections", "NFT collections published on the chain, and Sub 1K (needs ord; read from it, no rebuild)", true, "ord"],
     ["dogefeed", "DogeFeed", "D:// social posts, comments, quotes, likes, follows and tips (DogeFeed and arcades as registrars); serves the D:// indexer API", true, "dogefeed"],
     ["runes", "Runes", "coming: Bitcoin's fungible tokens", false, "runes"],
-    ["dunes", "Dunes", "coming: Dogecoin's runes-style tokens", false, "dunes"],
+    ["dunes", "Dunes", "Dogecoin's runes-style tokens: etchings, mints, transfers and balances on coins (from block 5,084,000; coins holding dunes stay out of plain sends)", true, "dunes"],
   ];
   const RIDERS = ["names", "maps", "tokens"];
   // Indexes that need ord: ticking one ticks ord, unticking ord unticks them.

@@ -216,13 +216,15 @@ pub fn coins(node: &Node, key: Option<&str>, from: Option<&str>, kind: Option<&s
         return Err("coin control lists this wallet's own addresses here; this imported wallet sends its coins automatically".into());
     };
     let verdicts = crate::ordsafe::verdicts(node, p, &list);
+    // Coins holding dunes (Dogecoin, docs/DUNES.md): told apart from inscriptions in the list.
+    let dunes = crate::ordsafe::dune_verdicts(node, p, &list);
     let ice = frozen(node, p);
     let now = arcade_app::now();
     let mut rows: Vec<Value> = list
         .iter()
-        .zip(verdicts)
-        .map(|(u, v)| {
-            let status = ord_status(p, v, u.value);
+        .zip(verdicts.into_iter().zip(dunes))
+        .map(|(u, (v, d))| {
+            let status = if d == crate::ordsafe::Held::Yes { "dunes" } else { ord_status(p, v, u.value) };
             let h = heights.get(&u.outpoint).copied().filter(|h| *h > 0);
             let time = if borrowed { None } else { h.and_then(|h| node.chain.hash_at(p.chain_no, h).ok().flatten()).and_then(|id| node.chain.header(p.chain_no, &id).ok().flatten()).map(|r| r.header.time) };
             let is_frozen = ice.contains(&u.outpoint);
