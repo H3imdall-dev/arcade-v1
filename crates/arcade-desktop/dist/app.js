@@ -933,6 +933,7 @@ function drawPane(ch) {
     const none = !v.tokens && !v.ledger_tokens;
     const lag = ordLag(v);
     const note = !v.tokens ? `${ch.name}'s chain tokens aren't shown: no arcade keeping its tokens index answered (add the index in Chains & Coins to keep it here).`
+      : v.mesh_parts && v.mesh_parts.tokens && !lag ? `Your ${ch.name} tokens are shown via the mesh, from an arcade keeping the whole tokens index.`
       : lag ? `${ch.name}'s token index is still catching up (block ${num(lag.to)} of ${num(lag.tip)}), so tokens you hold may not show yet.` : "";
     // The notice once, above the list (or above "No tokens").
     pane.replaceChildren(subs ? subBar() : "", note && !none ? h("p", { class: "note" }, note) : "",
@@ -941,7 +942,8 @@ function drawPane(ch) {
     const ins = v.inscriptions, lins = v.ledger_inscriptions || [];
     if (!ins && !lins.length) { pane.replaceChildren(h("div", { class: "x-empty" }, `No NFTs shown: ${ch.name} needs its ord index here (Chains & Coins).`)); return; }
     const lag = ins ? ordLag(v) : null;
-    const lagNote = lag ? `${ch.name}'s NFT index is still catching up (block ${num(lag.to)} of ${num(lag.tip)}), so NFTs you hold may not show yet.` : "";
+    const lagNote = !lag && v.mesh_parts && v.mesh_parts.ord ? `Your ${ch.name} NFTs are shown via the mesh, from an arcade keeping the whole NFT index.`
+      : lag ? `${ch.name}'s NFT index is still catching up (block ${num(lag.to)} of ${num(lag.tip)}), so NFTs you hold may not show yet.` : "";
     if (!(ins || []).length && !lins.length) { pane.replaceChildren(h("div", { class: "x-empty" }, lagNote || "No NFTs in this wallet.")); return; }
     const thumb = (c, n) => {
       const t = h("div", { class: "x-thumb" });
