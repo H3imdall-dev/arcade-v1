@@ -30,6 +30,7 @@
 use crate::node::Node;
 use arcade_chain::params::ChainParams;
 use arcade_ledger::arcnames;
+use arcade_ledger::inscnames as ins;
 use arcade_wallet::tx::{TxOutSpec, Utxo};
 use serde_json::{json, Value};
 
@@ -40,6 +41,20 @@ fn chain() -> Result<&'static ChainParams, String> {
         }
         ".arcade names are on ARCADE testnet only for now, and need the ARCADE chain installed here (not borrowed)".to_string()
     })
+}
+
+/// The chain the read-only commands answer from: this arcade's own copy of ARCADE testnet, its names read over Arcade
+/// inscriptions.
+fn read_chain() -> Result<&'static ChainParams, String> {
+    crate::namesites::insc_names_chain().ok_or_else(|| ".arcade names are on ARCADE testnet only for now, and need the ARCADE chain installed here (not borrowed)".to_string())
+}
+
+/// An answer about something in the retired item format (.arcade items of before 2026-12-07: one kind of inscription
+/// per chain now): still read, marked so, never written or counted anew.
+fn retired(mut v: Value) -> Value {
+    v["retired"] = json!(true);
+    v["note"] = json!("this is in the retired .arcade item format: names, sites, launches and mints are read from Arcade inscriptions now, and nothing new is written or minted in the old format");
+    v
 }
 
 struct Me {
@@ -208,6 +223,15 @@ pub(crate) fn waiting_mints_to(lid: &str, script: &[u8]) -> u64 {
         .any(|(_, b)| serde_json::from_slice::<Value>(&b).ok().as_ref().and_then(arcade_ledger::launchpad::mint_of_body).as_deref() == Some(lid))).count() as u64
 }
 
+/// Whether a launch's slot signatures document is for its terms `t`: the same slots transaction and payee, and an
+/// `out` (what output 1 pays, which each signature covers) of exactly the price plus the slot coin's own value. More
+/// would have a minter pay the payee more than the launch says (review of PR 108, 2026-12-07: `<` let a larger `out`
+/// through).
+fn slot_doc_holds(doc: &Value, t: &Value, slots: &str) -> bool {
+    let (Some(value), Some(out), Some(price)) = (doc["value"].as_u64(), doc["out"].as_u64(), t["price"].as_u64()) else { return false };
+    doc["tx"].as_str() == Some(slots) && price.checked_add(value) == Some(out) && doc["pay"] == t["pay"]
+}
+
 /// A mint of a launch with slots (arcade_wallet::slots): a slot no block or waiting transaction has spent, its
 /// signature from the launch's `sigs` checked, completed with this wallet's coins. The mint and the slot's number.
 fn slot_mint(node: &Node, m: &Me, t: &Value, slots: &str, pay_script: &[u8], body: &[u8]) -> Result<(arcade_chain::Tx, u32), String> {
@@ -215,8 +239,7 @@ fn slot_mint(node: &Node, m: &Me, t: &Value, slots: &str, pay_script: &[u8], bod
     let (_, raw, _) = crate::namesites::content(node, sigs_id, false).ok_or("this launch's slot signatures can't be read here yet")?;
     let doc: Value = serde_json::from_slice(&raw).map_err(|_| "this launch's slot signatures don't read")?;
     let (value, out) = (doc["value"].as_u64().unwrap_or(0), doc["out"].as_u64().unwrap_or(0));
-    let price = t["price"].as_u64().unwrap_or(u64::MAX);
-    if doc["tx"].as_str() != Some(slots) || out < price.saturating_add(value) || doc["pay"] != t["pay"] {
+    if !slot_doc_holds(&doc, t, slots) {
         return Err("this launch's slot signatures don't match its terms".into());
     }
     let pk = hex::decode(doc["pk"].as_str().unwrap_or("")).unwrap_or_default();
@@ -246,19 +269,72 @@ fn slot_mint(node: &Node, m: &Me, t: &Value, slots: &str, pay_script: &[u8], bod
     Ok((tx, k))
 }
 
-/// A coin chain's launches, read again when its tip moves (arcade_ledger::ordlaunch).
-static BOOKS: std::sync::Mutex<Option<std::collections::HashMap<u16, (arcade_chain::Hash256, std::sync::Arc<arcade_ledger::ordlaunch::Book>)>>> = std::sync::Mutex::new(None);
+type BookAnswer = Result<std::sync::Arc<arcade_ledger::ordlaunch::Book>, String>;
+/// One chain's book as last read: the tip it was read at, and the book or why there is none.
+type BookSlot = std::sync::Arc<std::sync::Mutex<Option<(arcade_chain::Hash256, BookAnswer)>>>;
 
-pub(crate) fn book(node: &Node, p: &'static ChainParams) -> Result<std::sync::Arc<arcade_ledger::ordlaunch::Book>, String> {
-    let tip = node.chain.tip(p.chain_no).ok().flatten().ok_or_else(|| format!("{} isn't running here", p.key))?.hash;
-    if let Some((h, b)) = BOOKS.lock().unwrap().as_ref().and_then(|m| m.get(&p.chain_no).cloned()) {
-        if h == tip {
-            return Ok(b);
+/// A coin chain's launches, read again when its tip moves (arcade_ledger::ordlaunch). One slot per chain: its lock is
+/// held while the chain is read, so one caller reads and the others wait for its answer.
+static BOOKS: std::sync::Mutex<Option<std::collections::HashMap<u16, BookSlot>>> = std::sync::Mutex::new(None);
+
+/// Why this arcade can't read `p`'s launches as every arcade must: it keeps only part of the chain's inscriptions, or
+/// its inscription index isn't at the tip `(hash, height)` yet. A book read then would count other mints and give
+/// other item numbers than the chain's, so there is none.
+fn book_ready(node: &Node, p: &ChainParams, tip_height: u32) -> Result<(), String> {
+    if crate::shares::groups_of(&node.share_of(p.key)["ord"]).is_some() {
+        return Err(format!("this arcade keeps only a part of {}'s inscriptions, so it can't read its launches and mints: an arcade keeping all of them answers", p.name));
+    }
+    match node.chain.indexed_to(p.chain_no, "ord.v1").ok().flatten() {
+        Some(at) if at >= tip_height => Ok(()),
+        at => Err(format!("{}'s inscription index is at block {} of {tip_height} here: its launches and mints are read once it has caught up", p.name, at.map_or_else(|| "none".to_string(), |a| a.to_string()))),
+    }
+}
+
+/// `p`'s launches and mints at its tip, or why they can't be read here (never a partial book: see
+/// arcade_ledger::ordlaunch). Read once per tip, by one caller at a time: before, every request that came while a new
+/// tip's book was being read replayed the whole chain itself (review of PR 115, 2026-12-07). The answer is kept until
+/// the tip moves, an error too, so a chain that can't be read isn't read again by every request.
+///
+/// Not extended from the last book when the tip only grows: every new tip is a whole replay. See docs/ARCADENAMES.md.
+pub(crate) fn book(node: &Node, p: &'static ChainParams) -> BookAnswer {
+    let tip_of = || node.chain.tip(p.chain_no).ok().flatten().ok_or_else(|| format!("{} isn't running here", p.key));
+    let slot = BOOKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(p.chain_no).or_default().clone();
+    let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+    // The read isn't one snapshot (the index, then each transaction): a tip that moved meanwhile means read again.
+    for _ in 0..3 {
+        let tip = tip_of()?;
+        if let Some((h, b)) = kept.as_ref() {
+            if *h == tip.hash {
+                return b.clone();
+            }
+        }
+        let b: BookAnswer = book_ready(node, p, tip.height).and_then(|_| arcade_ledger::ordlaunch::read(&node.chain, p)).map(std::sync::Arc::new);
+        if tip_of()?.hash == tip.hash {
+            *kept = Some((tip.hash, b.clone()));
+            return b;
         }
     }
-    let b = std::sync::Arc::new(arcade_ledger::ordlaunch::read(&node.chain, p));
-    BOOKS.lock().unwrap().get_or_insert_with(Default::default).insert(p.chain_no, (tip, b.clone()));
-    Ok(b)
+    Err(format!("{} moved on while its launches were being read: try again", p.name))
+}
+
+/// What `per` is checked against before a coin-chain mint is built: the mints of launch `lid` that count for the
+/// address this wallet's mint goes to (its creator: the wallet's Legacy address, where the inscriber puts it), in
+/// blocks (`Book::mints_by`: mints made, wherever they are held now) plus this arcade's own mints of it still on
+/// their way to a block. Before, the card counted the mints the wallet holds now: mint `per`, send one away, and the
+/// next card was green, the price paid, and no item (review of PR 115, 2026-12-07). None: this wallet has no key there.
+pub(crate) fn coin_mints_mine(node: &Node, p: &'static ChainParams, b: &arcade_ledger::ordlaunch::Book, lid: &str) -> Option<u64> {
+    let (_, pk) = crate::swaps::wallet_key(node, p).ok()?;
+    let to = arcade_ledger::address::base58check(p.p2pkh_version, &arcade_ledger::address::hash160(&pk.serialize()));
+    let waiting = crate::doginals::own_waiting(node, p, &to).into_iter().filter(|(id, body)| {
+        !b.mints.contains_key(id) && serde_json::from_slice::<Value>(body).ok().as_ref().and_then(arcade_ledger::launchpad::mint_of_body).as_deref() == Some(lid)
+    }).count() as u64;
+    Some(b.mints_by(lid, &to) + waiting)
+}
+
+/// The same on ARCADE (the retired items' index while it still answers): the mints of `lid` that count for `address`
+/// plus this wallet's mints of it waiting in the pool.
+pub(crate) fn arc_mints_mine(node: &Node, p: &ChainParams, lid: &str, address: &str) -> u64 {
+    arcnames::mints_by(&node.chain, p.chain_no, lid, address) + arcade_ledger::address::script_for_address(p, address).map(|s| waiting_mints_to(lid, &s)).unwrap_or(0)
 }
 
 /// A coin-chain inscription that is a mint that counts, as the collection item it got: {launch, n, items (the
@@ -301,8 +377,16 @@ fn coin_launch(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     }
     t["chain"] = json!(key);
     t["tip"] = json!(node.chain.tip(p.chain_no).ok().flatten().map(|x| x.height));
-    // Mints are built through the chain's inscriber (ord.inscribe), which pays no price yet: see docs/ARCADENAMES.md.
-    t["mint_here"] = json!(false);
+    // Mints are built here through the chain's inscriber (proposal.send; its last reveal pays the price), except a
+    // priced one on a Taproot chain (Litecoin), which isn't built yet.
+    let price = t["price"].as_u64().unwrap_or(0);
+    t["mint_here"] = json!(price == 0 || !crate::doginals::taproot(p));
+    // A price the chain's nodes wouldn't relay as an output can never be paid: no mint of it is built anywhere here.
+    let least = crate::doginals::least_price(p);
+    if price > 0 && price < least {
+        t["mint_here"] = json!(false);
+        t["note"] = json!(format!("this launch asks {price}, under the smallest output {} relays ({least}): its price can't be paid, so it can't be minted", p.name));
+    }
     Ok(t)
 }
 
@@ -324,11 +408,11 @@ pub(crate) fn mint_build(node: &Node, lid: &str) -> Result<(arcade_chain::Tx, Va
         return Err(format!("all {supply} are minted{}: a mint now could pay and get nothing", if waiting > 0 { format!(" or waiting for a block ({waiting} waiting, {} left)", supply - minted) } else { String::new() }));
     }
     if let Some(per) = t["per"].as_u64() {
-        // Held, plus this wallet's mints still waiting: each counts once a block takes it, so one more would pay for nothing.
-        let mine = arcnames::mints(&node.chain, m.p.chain_no, lid, 0, usize::MAX).iter().filter(|x| x["owner"].as_str() == Some(m.address.as_str())).count() as u64
-            + arcade_ledger::address::script_for_address(m.p, &m.address).map(|s| waiting_mints_to(lid, &s)).unwrap_or(0);
+        // Minted by this address (held now or sent on since: the rule counts mints made), plus this wallet's mints still
+        // waiting: each counts once a block takes it, so one more would pay for nothing.
+        let mine = arc_mints_mine(node, m.p, lid, &m.address);
         if mine >= per {
-            return Err(format!("this launch allows {per} per address, and this wallet has {mine} (held or waiting for a block)"));
+            return Err(format!("this launch allows {per} per address, and this wallet has minted {mine} (in blocks or waiting for one)"));
         }
     }
     let price = t["price"].as_u64().unwrap_or(0);
@@ -508,42 +592,69 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             finish(node, tx, send, out)
         }
         "arcade.launch_info" | "arcade.mint_of" if s("chain").is_some_and(|c| c != "arctest") => coin_launch(node, cmd, req),
+        // The read-only ones answer from the names index over Arcade inscriptions (arcade_ledger::inscnames), and
+        // for an item, launch or mint of the retired item format say so (`retired`, `note`) instead of failing:
+        // before, every one of them answered "names are off" (review of PR 116).
         "arcade.launch_info" => {
-            let p = chain()?;
+            let p = read_chain()?;
+            let c = p.chain_no;
             let lid = match (s("launch"), s("manifest")) {
-                (Some(l), _) => l.to_lowercase(),
-                (None, Some(mf)) => arcnames::launch_of(&node.chain, p.chain_no, &mf.to_lowercase()).ok_or("that collection has no launch")?,
+                (Some(l), _) => l.trim().to_lowercase(),
+                (None, Some(mf)) => {
+                    let mf = mf.trim().to_lowercase();
+                    ins::launch_of(&node.chain, c, &mf).or_else(|| arcnames::launch_of(&node.chain, c, &mf)).ok_or("that collection has no launch")?
+                }
                 _ => return Err("launch or manifest required".into()),
             };
-            let mut t = arcnames::launch_info(&node.chain, p.chain_no, &lid).ok_or_else(|| format!("{lid} isn't a launch that counts"))?;
             let from = req["from"].as_u64().unwrap_or(0) as u32;
-            t["mints"] = json!(arcnames::mints(&node.chain, p.chain_no, &lid, from, 200));
+            let tip = node.chain.tip(c).ok().flatten().map(|x| x.height);
+            if let Some(mut t) = ins::launch_info(&node.chain, c, &lid) {
+                t["mints"] = json!(ins::mints(&node.chain, c, &lid, from, 200));
+                t["left"] = json!(arcade_ledger::launchpad::left(&t));
+                // Mints waiting in the pool aren't read for Arcade inscriptions yet: unknown, not none.
+                t["waiting"] = Value::Null;
+                t["sample"] = json!(ins::not_minted(&node.chain, c, &lid, 6));
+                t["tip"] = json!(tip);
+                t["format"] = json!("arcade inscriptions");
+                return Ok(t);
+            }
+            let mut t = arcnames::launch_info(&node.chain, c, &lid).ok_or_else(|| format!("{lid} isn't a launch that counts"))?;
+            t["mints"] = json!(arcnames::mints(&node.chain, c, &lid, from, 200));
             t["left"] = json!(arcade_ledger::launchpad::left(&t));
-            t["waiting"] = json!(waiting_mints(&lid, &t));
-            t["sample"] = json!(arcnames::not_minted(&node.chain, p.chain_no, &lid, 6));
-            t["tip"] = json!(node.chain.tip(p.chain_no).ok().flatten().map(|x| x.height));
-            Ok(t)
+            t["waiting"] = json!(0);
+            t["sample"] = json!(arcnames::not_minted(&node.chain, c, &lid, 6));
+            t["tip"] = json!(tip);
+            Ok(retired(t))
         }
         "arcade.mint_of" => {
-            let p = chain()?;
-            let id = s("id").ok_or("id required")?.to_lowercase();
+            let p = read_chain()?;
+            let id = s("id").ok_or("id required")?.trim().to_lowercase();
+            if let Some((l, n)) = ins::mint_of(&node.chain, p.chain_no, &id) {
+                let owner = ins::owner_now(&node.chain, p.chain_no, &id);
+                return Ok(json!({"id": ins::norm(&id), "launch": l, "n": n, "owner": owner, "format": "arcade inscriptions"}));
+            }
             let (l, n) = arcnames::mint_of(&node.chain, p.chain_no, &id).ok_or_else(|| format!("{id} isn't a mint that counts"))?;
             let v = arcnames::item(&node.chain, p.chain_no, &id);
-            Ok(json!({"id": id, "launch": l, "n": n, "owner": v.as_ref().and_then(|v| v["owner"].as_str().map(String::from))}))
+            Ok(retired(json!({"id": id, "launch": l, "n": n, "owner": v.as_ref().and_then(|v| v["owner"].as_str().map(String::from))})))
         }
         "arcade.names" => {
-            let p = chain()?;
+            let p = read_chain()?;
             let address = match s("address") {
-                Some(a) => a,
-                None => me(node)?.address,
+                Some(a) => a.trim().to_string(),
+                None => crate::arcledger::sender(node, p)?.0,
             };
-            let names = arcnames::names_of(&node.chain, p.chain_no, &address);
-            Ok(json!({"address": address, "names": names}))
+            let names = ins::names_of(&node.chain, p.chain_no, &address);
+            Ok(json!({"address": address, "names": names, "format": "arcade inscriptions"}))
         }
         "arcade.item" => {
-            let p = chain()?;
-            let id = s("id").ok_or("id required")?;
-            arcnames::item(&node.chain, p.chain_no, &id.to_lowercase()).ok_or_else(|| format!("no .arcade item {id} here"))
+            let p = read_chain()?;
+            let id = s("id").ok_or("id required")?.trim().to_lowercase();
+            if let Some(born) = ins::born_of(&node.chain, p.chain_no, &id) {
+                let mint = ins::mint_of(&node.chain, p.chain_no, &id).map(|(l, n)| json!({"launch": l, "n": n}));
+                return Ok(json!({"id": ins::norm(&id), "k": "insc", "ct": born["ct"], "creator": born["creator"], "h": born["h"], "n": born["n"],
+                    "owner": ins::owner_now(&node.chain, p.chain_no, &id), "mint": mint, "format": "arcade inscriptions"}));
+            }
+            arcnames::item(&node.chain, p.chain_no, &id).map(retired).ok_or_else(|| format!("no .arcade item or Arcade inscription {id} here"))
         }
         _ => Err(format!("unknown command {cmd}")),
     }
@@ -723,5 +834,124 @@ mod tests {
         let e = name_coin_ok("frog.arcade", &claim, DUST, &[claim.clone(), other.clone()]).unwrap_err();
         assert!(e.contains(&other) && e.contains("not sent"), "{e}");
         assert!(name_coin_ok("frog.arcade", &claim, DUST, &[other]).is_err());
+    }
+
+    #[test]
+    fn slot_signatures_must_pay_exactly_the_price_and_the_slots_value() {
+        let t = json!({"price": 500, "pay": "maker"});
+        let doc = |out: u64| json!({"tx": "ab", "value": 1000, "out": out, "pay": "maker"});
+        assert!(slot_doc_holds(&doc(1500), &t, "ab"));
+        assert!(!slot_doc_holds(&doc(1501), &t, "ab"), "more than the terms say");
+        assert!(!slot_doc_holds(&doc(1499), &t, "ab"));
+        assert!(!slot_doc_holds(&doc(1500), &t, "cd") && !slot_doc_holds(&doc(1500), &json!({"price": 500, "pay": "eve"}), "ab"));
+        assert!(!slot_doc_holds(&json!({"tx": "ab", "pay": "maker"}), &t, "ab"), "a document without its numbers");
+    }
+
+    /// A coin chain read from its genesis by the ord index (a DigiByte-shaped regtest), with a wallet here.
+    struct Coin {
+        t: T,
+        tip: arcade_chain::Hash256,
+        n: u32,
+    }
+
+    impl Coin {
+        fn new() -> Coin {
+            let t = setup_with(|p| {
+                p.key = "dgbregtest";
+                p.net = "dgbreg";
+            });
+            t.node.app.create_wallet(Some("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about")).unwrap();
+            let c = t.p.chain_no;
+            t.node.chain.add_indexer(c, std::sync::Arc::new(arcade_ledger::ord::OrdIndexer::new(&[]))).unwrap();
+            while t.node.chain.backfill(t.p, "ord.v1", 500).unwrap() > 0 {}
+            let tip = t.node.chain.tip(c).unwrap().unwrap();
+            Coin { tip: tip.hash, n: tip.height + 10, t }
+        }
+        fn mine(&mut self, txs: Vec<arcade_chain::Tx>) {
+            self.n += 1;
+            let mut all = vec![tx(&[], &[(5000, p2pkh(3))], self.n)];
+            all.extend(txs);
+            let b = block(self.tip, all, self.n);
+            self.t.node.chain.connect_blocks(self.t.p, &[b.clone()]).unwrap();
+            self.tip = b.hash();
+        }
+        /// A coin of 10 whole coins at `key`'s Legacy address, in a block.
+        fn fund(&mut self, key: &arcade_wallet::SecretKey) -> Utxo {
+            let script = crate::swaps::p2pkh_of(&arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, key));
+            self.n += 1;
+            let f = tx(&[], &[(1_000_000_000, script.clone())], self.n);
+            let b = block(self.tip, vec![f.clone()], self.n);
+            self.t.node.chain.connect_blocks(self.t.p, &[b.clone()]).unwrap();
+            self.tip = b.hash();
+            Utxo { outpoint: OutPoint { txid: f.txid, vout: 0 }, value: 1_000_000_000, script }
+        }
+        /// `signer` inscribes `body` to its own address from a coin of `payer`'s, the last reveal paying `pay` too;
+        /// all of it in one block. (inscription id, the last reveal's txid).
+        fn inscribe(&mut self, signer: &arcade_wallet::SecretKey, payer: &arcade_wallet::SecretKey, body: &Value, pay: Option<(u64, &[u8])>) -> (String, arcade_chain::Hash256) {
+            let p = self.t.p;
+            let coin = self.fund(payer);
+            let to = crate::swaps::p2pkh_of(&arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, signer));
+            let g = arcade_wallet::ordwrite::doginal_paying(p, signer, &[*payer], std::slice::from_ref(&coin), &coin.script, "application/json", body.to_string().as_bytes(), &to, 100_000, pay, 1_000_000, 1_000, 0).unwrap();
+            let mut txs = vec![g.commit.clone()];
+            txs.extend(g.reveals.iter().map(|r| arcade_chain::Tx::parse_with(r, &p.format).unwrap()));
+            self.mine(txs);
+            (format!("{}i0", g.txids[0].to_hex()), *g.txids.last().unwrap())
+        }
+        fn legacy(&self, key: &arcade_wallet::SecretKey) -> String {
+            let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, key);
+            arcade_ledger::address::base58check(self.t.p.p2pkh_version, &arcade_ledger::address::hash160(&pk.serialize()))
+        }
+    }
+
+    /// Review of PR 115 (2026-12-07), on a real ord index:
+    /// - a launch's maker was whoever paid its commit, so a launch revealed by somebody else from a coin the maker
+    ///   paid them was "the maker's", with the thief as payee: the maker is now the key that signs the reveal;
+    /// - `per` was checked on the card against the mints a wallet holds now, so a wallet that sent one away got a
+    ///   green card, paid, and got nothing: it is checked against the mints the address made;
+    /// - a book read while the inscription index is behind the tip was kept as that tip's book: now there is none.
+    #[test]
+    fn a_coin_chain_launch_is_its_reveal_signers_and_per_counts_mints_made() {
+        let mut c = Coin::new();
+        let p = c.t.p;
+        let key = |b: u8| arcade_wallet::SecretKey::from_slice(&[b; 32]).unwrap();
+        let (maker, eve) = (key(11), key(12));
+        let (me, _) = crate::swaps::wallet_key(&c.t.node, p).unwrap();
+        let (man, _) = c.inscribe(&maker, &maker, &json!({"p": "matrix", "title": "Frogs"}), None);
+        let terms = |pay: String| json!({"p": "launch", "v": 1, "c": man, "items": man, "supply": 3, "price": 5_000, "pay": pay, "per": 1});
+        // eve's launch of the maker's collection, its commit paid from the maker's coin (a payment she asked for).
+        let (stolen, _) = c.inscribe(&eve, &maker, &terms(c.legacy(&eve)), None);
+        let (lid, _) = c.inscribe(&maker, &maker, &terms(c.legacy(&maker)), None);
+        let b = book(&c.t.node, p).unwrap();
+        assert!(!b.launches.contains_key(&stolen), "paying for a commit makes nobody a launch's maker");
+        assert_eq!(b.of_manifest.get(&man), Some(&lid));
+        assert_eq!(b.launches[&lid]["by"], json!(c.legacy(&maker)));
+        assert_eq!(arcade_ledger::ordlaunch::maker_of(&c.t.node.chain, p, &stolen).unwrap(), Some(c.legacy(&eve)));
+
+        // This wallet mints one, paying the price in the reveal.
+        let pay = arcade_ledger::address::script_for_address(p, &c.legacy(&maker)).unwrap();
+        let (mint, last) = c.inscribe(&me, &me, &json!({"p": "mint", "l": lid, "r": "01"}), Some((5_000, &pay)));
+        let b = book(&c.t.node, p).unwrap();
+        assert!(b.mints.contains_key(&mint));
+        assert_eq!(coin_mints_mine(&c.t.node, p, &b, &lid), Some(1));
+        // It sends the item away: it holds none now, and its address still made one, so another wouldn't count.
+        c.mine(vec![tx(&[(last, 0)], &[(100_000, p2pkh(9))], 0)]);
+        let b = book(&c.t.node, p).unwrap();
+        let owner = arcade_ledger::ord::inscription(&c.t.node.chain, p, &mint).and_then(|v| v["owner"].as_str().map(String::from));
+        assert_ne!(owner, Some(c.legacy(&me)), "the item moved");
+        assert_eq!(coin_mints_mine(&c.t.node, p, &b, &lid), Some(1), "per counts mints made, not mints held");
+        let (again, _) = c.inscribe(&me, &me, &json!({"p": "mint", "l": lid, "r": "02"}), Some((5_000, &pay)));
+        assert!(!book(&c.t.node, p).unwrap().mints.contains_key(&again), "and the index agrees: over per");
+
+        // The inscription index behind the tip: no book, and it says why; caught up again, the book.
+        let tip = c.t.node.chain.tip(p.chain_no).unwrap().unwrap().height;
+        c.mine(vec![]);
+        c.t.node.chain.set_indexed_to(p.chain_no, "ord.v1", Some(tip)).unwrap();
+        let e = book(&c.t.node, p).err().expect("no book while the index is behind");
+        assert!(e.contains("inscription index is at block") && e.contains("caught up"), "{e}");
+        assert!(coin_item(&c.t.node, p, &mint).is_none());
+        c.t.node.chain.set_indexed_to(p.chain_no, "ord.v1", Some(tip + 1)).unwrap();
+        // (The answer is kept per tip, the error too: a new block asks again.)
+        c.mine(vec![]);
+        assert!(book(&c.t.node, p).unwrap().mints.contains_key(&mint));
     }
 }

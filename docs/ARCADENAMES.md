@@ -68,6 +68,35 @@ runs more sites by holding more names.
   Store app door), `{"mirror"}` (below).
 - `"chains": ["arctest", "peptest"]` lists the chains its pages load content from; the Browser marks any other in red.
 
+## Over Arcade inscriptions (since 2026-12-07)
+
+One kind of inscription per chain: on ARCADE that is the Arcade inscription (INSC), and names, sites, deploys,
+launches and mints are read from those by `arcade_ledger::inscnames` (index `inscnames.v2`, tables `sites.in2.*`). The
+inline items above are retired: still read where a command says `retired`, never written or counted anew.
+
+- **What it reads.** Each block's own ledger rows (births and moves of inscriptions), and the body of a one-piece
+  text/plain or JSON inscription from the transaction that made it (its first `total` bytes). An id is the txid
+  (`<txid>i0` is the same).
+- **Rows are never split and believed.** An inscription's content type is inside its row and is the inscriber's to
+  choose (255 raw bytes, `|` and newlines too). A birth row must equal, byte for byte, the row the ledger writes for
+  the inscription it keeps, and is taken whole; every other row has no free text. Until `inscnames.v2` a content
+  type holding a newline and an `inscription_move|…` line took anybody's name.
+- **Never ahead of the ledger.** A block the ledger hasn't read, or whose rows don't read, stops the index there
+  (`inscnames::hole`; `scanning` is true in the Explorer's answers) and the arcade makes it again at its next start,
+  as it does whenever the ledger itself is made again. It never passes a block unread.
+- **Claim**: `x.arcade` (text/plain) or the dns JSON; the first in chain order wins for good; the holder is the claim
+  inscription's owner, so an INSC transfer or swap of the claim moves the name.
+- **Site**: a v1 `{"p":"mesh"}` record or a deploy `{"p":"deploy","v":2,"name",…}` counts when its creator held the
+  name then, or (a deploy) was one of its deploy keys then; the newest that counts is the site.
+- **Deploy key**: `{"p":"deploy-key","name","key","op":"add"|"remove"}` from the holder. **When the name changes
+  hands every deploy key of it is dropped for good**: the new holder starts with none, and a key does not come back
+  if the name returns to the holder who added it.
+- **Launches and mints** as below, the maker being the launch's creator (who must have created the manifest);
+  `per` counts mints an address created; no slots yet. Writers for these are not built: `apps.publish` inscribes.
+- `arcade.names`, `arcade.item`, `arcade.launch_info` and `arcade.mint_of` (without `chain`) answer from this
+  index, and for something in the retired item format answer it with `retired: true` and a note.
+  `explorer.name` and `explorer.site` give the site as `site` and, as before, as `page`.
+
 ## Launches and mints
 
 The rules are in `arcade_ledger::launchpad` (pure functions), the same on every chain; the site kit's
@@ -88,11 +117,39 @@ docs/PIPELINE.md §2 explains them for makers.
 - **Slots** (docs/LAUNCH-SLOTS.md): with `slots`, a mint counts only when it spends one of the launch's slot coins,
   so a late mint is a double spend that never pays.
 - **Coin chains** (peptest, dgbtest, ltctest, dogetest; `arcade_ledger::ordlaunch`): the same JSON as ord
-  inscriptions, replayed in inscription order when asked (one replay per tip). Creator = output 0 of the last
-  reveal (a mint's holder); maker = the address the commit's first input spent from; the launch's maker must be the
-  manifest's (not its creator: anybody can inscribe to an address); the mint's last reveal pays `price` to `pay` outside output 0.
-  `arcade.launch_info {chain}` and `arcade.mint_of {chain}` read them. Building a paying mint there waits for the
-  inscriber to take a payment output; slots are ARCADE-only.
+  inscriptions, replayed in inscription order when asked (one replay per tip, by one caller at a time). Creator =
+  output 0 of the last reveal (a mint's holder); the mint's last reveal pays `price` to `pay` outside output 0.
+  `arcade.launch_info {chain}` and `arcade.mint_of {chain}` read them; slots are ARCADE-only.
+  - **Maker = the key that signs the first reveal** (`ordlaunch::reveal_key`): the key in the Doginal lock the reveal
+    spends (`<key> OP_CHECKSIGVERIFY … OP_TRUE`, P2SH, signed SIGHASH_ALL) or in the Taproot leaf
+    (`<key> OP_CHECKSIG` and the envelope, nothing else). Written as that key's Legacy address (Taproot: the key as
+    hex). The launch's maker must be the manifest's, and the manifest must be inscribed before the launch. Not the
+    creator (anybody can inscribe to an address), and not the address that paid for the commit, as it was for a day
+    (2026-12-07): anybody the maker ever paid at a P2SH address could reveal a launch from that payment, and a
+    wallet that spends several address kinds of one key had launches of its own that didn't count.
+  - **`per` counts mints made by an address**, not mints it holds now: the review card and `arcade.mint` ask the
+    index for that count (`Book::mints_by`, `inscnames::mints_by`) and add the wallet's own mints still on their way.
+  - **A price under the chain's dust limit can't be paid** (the payment is an output of the last reveal): nothing is
+    built or sent for it, `arcade.launch_info` says so (`note`), and on the Dogecoin family a price under 0.01 costs
+    the minter the extra 0.01 a soft-dust output costs.
+  - **No book rather than a wrong one.** The replay needs the inscription index at the tip and every reveal (and a
+    launch's commit) kept here. An arcade that keeps only part of the chain's inscriptions, whose index is behind,
+    or that is missing one of those transactions answers with an error, never with a book that leaves entries out
+    (it would give other item numbers than every other arcade). Every new tip is a whole replay; extending the last
+    book is not built.
+
+### Known limits (testnets only for now)
+
+- **The pick can be ground by a block's writer.** Which item a mint gets is sha256(block hash ‖ mint txid): whoever
+  writes the block chooses among the blocks they can make, and a minter chooses their txid, so a writer who mints
+  can aim for an item. Fine for testnets; a launch with items worth aiming for needs a pick a writer can't steer
+  (a later block's hash, or a commit and reveal), which is not built.
+- **`per` is per address, and the minter picks the address.** It slows one wallet down; it does not limit a person.
+- **Mints waiting for a block can't be seen on a coin chain here**, so the card is yellow there and a launch can
+  sell out under a mint that then pays and gets nothing. Slots, which make such a mint a double spend, are
+  ARCADE-only.
+- The tables of earlier indexes (`sites.an2.*`, `sites.an3.*`) stay in stores that had them; nothing reads them.
+  (`sites.in1.*` is deleted when an arcade starts.)
 
 ### Proposals from a page
 

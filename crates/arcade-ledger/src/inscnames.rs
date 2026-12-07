@@ -442,6 +442,40 @@ pub fn launch_info(db: &ChainDb, c: u16, id: &str) -> Option<Value> {
     Some(v)
 }
 
+/// Who holds a claim or a mint now (None for any other inscription: this index follows only those).
+pub fn owner_now(db: &ChainDb, c: u16, id: &str) -> Option<String> {
+    rget(db, c, OWN, &k(c).bytes(norm(id).as_bytes()).done()).and_then(|b| String::from_utf8(b).ok())
+}
+
+/// The launch that counts for a manifest.
+pub fn launch_of(db: &ChainDb, c: u16, manifest: &str) -> Option<String> {
+    String::from_utf8(rget(db, c, LAUNCH, &k(c).u8(b'm').bytes(norm(manifest).as_bytes()).done())?).ok()
+}
+
+/// A launch's mints from item `from`, at most `most`: [{n, id, owner}].
+pub fn mints(db: &ChainDb, c: u16, lid: &str, from: u32, most: usize) -> Vec<Value> {
+    let pre = k(c).u8(b'n').bytes(norm(lid).as_bytes()).u8(0).done();
+    let rows = db.store(c).read(|r| r.scan_prefix(MINT, &pre)).unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|(key, id)| {
+            let n = u32::from_be_bytes(key.get(pre.len()..pre.len() + 4)?.try_into().ok()?);
+            let id = String::from_utf8(id).ok()?;
+            (n >= from).then(|| json!({"n": n, "id": id, "owner": rget(db, c, OWN, &k(c).bytes(id.as_bytes()).done()).and_then(|b| String::from_utf8(b).ok())}))
+        })
+        .take(most)
+        .collect()
+}
+
+/// Items of a launch not minted yet, at most `most`.
+pub fn not_minted(db: &ChainDb, c: u16, lid: &str, most: usize) -> Vec<u64> {
+    let lid = norm(lid);
+    let Some(t) = launch_info(db, c, &lid) else { return Vec::new() };
+    let read = |j: u64| -> std::result::Result<Option<u64>, ()> {
+        Ok(rget(db, c, MINT, &k(c).u8(b'p').bytes(lid.as_bytes()).u8(0).u32(j as u32).done()).and_then(|b| Some(u32::from_be_bytes(b.as_slice().try_into().ok()?) as u64)))
+    };
+    launchpad::not_minted(t["minted"].as_u64().unwrap_or(0), t["supply"].as_u64().unwrap_or(0), most, read).unwrap_or_default()
+}
+
 /// A mint that counts: (launch, item).
 pub fn mint_of(db: &ChainDb, c: u16, id: &str) -> Option<(String, u64)> {
     let v: Value = serde_json::from_slice(&rget(db, c, MINT, &k(c).u8(b'i').bytes(norm(id).as_bytes()).done())?).ok()?;

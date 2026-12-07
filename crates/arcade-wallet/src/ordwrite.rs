@@ -322,6 +322,21 @@ pub fn doginal_from(
     doginal_paying(p, key, keys, coins, change, ctype, body, to, postage, None, fee_per_kb, dust, time)
 }
 
+/// Whether a reveal can carry a payment output of `price`: at least `dust` (the smallest output the chain's nodes
+/// relay). A free mint has no payment output at all (`None`), never one of 0.
+pub fn pay_output_ok(price: Option<u64>, dust: u64) -> Result<(), String> {
+    match price {
+        Some(v) if v < dust => Err(format!("the price ({v}) is under the smallest output this chain relays ({dust}): the payment could never be sent, so nothing is sent at all")),
+        _ => Ok(()),
+    }
+}
+
+/// What a payment output of `value` adds to its transaction's fee on the Dogecoin family: 0.01 for an output under
+/// 0.01 (soft dust), as for the inscription's own coin (see [`doginal_fees`]).
+pub fn soft_dust_fee(p: &ChainParams, value: u64) -> u64 {
+    if crate::tx::per_started_kb(p) && value < SOFT_DUST { SOFT_DUST } else { 0 }
+}
+
 /// As [`doginal_from`], the last reveal also paying `pay` (value, script) in its output 1, after the inscription's
 /// output 0: a launch's mint on a coin chain pays the price in the transaction that finishes it (arcade_ledger::
 /// ordlaunch). The commit funds it with the rest, so the reveals still spend no other coins.
@@ -341,12 +356,16 @@ pub fn doginal_paying(
     dust: u64,
     time: u32,
 ) -> Result<Doginal, String> {
+    // Before anything is built, let alone sent: the commit goes out first, and a last reveal whose payment output is
+    // under the dust limit is refused by the network, leaving the postage, the price and the fees in the lock (review
+    // of PR 115, 2026-12-07).
+    pay_output_ok(pay.map(|(v, _)| v), dust)?;
     let parts = partials(ctype.as_bytes(), body)?;
     let mut fees = doginal_fees(p, ctype, body, postage, fee_per_kb)?;
     let price = pay.map(|(v, _)| v).unwrap_or(0);
-    if let (Some((_, script)), Some(last)) = (pay, fees.last_mut()) {
+    if let (Some((v, script)), Some(last)) = (pay, fees.last_mut()) {
         // The second output: its value, its script's length and the script.
-        *last += crate::tx::fee_for_size(p, 9 + script.len() as u64, fee_per_kb).max(1);
+        *last += crate::tx::fee_for_size(p, 9 + script.len() as u64, fee_per_kb).max(1) + soft_dust_fee(p, v);
     }
     let pk = PublicKey::from_secret_key(SECP256K1, key);
     let reds: Vec<Vec<u8>> = parts.iter().map(|x| redeem(&pk, x.len())).collect();
@@ -595,6 +614,133 @@ mod doginal_tests {
         // Without a price it is the plain inscription.
         let plain = doginal_paying(p, &key, &[key, seg], &coins, &wpkh, "application/json", &body, &own, 100_000, None, 1_000_000, 1_000, 0).unwrap();
         assert_eq!(Tx::parse_with(plain.reveals.last().unwrap(), &p.format).unwrap().outputs.len(), 1);
+
+        // Review of PR 115 (2026-12-07): a price under the dust limit built a last reveal the network refuses, after
+        // the commit had gone out. Refused before anything is built; a price of 0 is no payment output either.
+        for price in [1u64, 999] {
+            let e = doginal_paying(p, &key, &[key, seg], &coins, &wpkh, "application/json", &body, &own, 100_000, Some((price, &payee)), 1_000_000, 1_000, 0).err().expect("refused");
+            assert!(e.contains("under the smallest output") && e.contains("nothing is sent"), "{e}");
+        }
+        assert!(doginal_paying(p, &key, &[key, seg], &coins, &wpkh, "application/json", &body, &own, 100_000, Some((0, &payee)), 1_000_000, 1_000, 0).is_err());
+        // At the limit it is built, and on the Dogecoin family a payment under 0.01 pays the 0.01 a soft-dust output costs.
+        let small = doginal_paying(p, &key, &[key, seg], &coins, &wpkh, "application/json", &body, &own, 100_000, Some((1_000, &payee)), 1_000_000, 1_000, 0).unwrap();
+        assert_eq!(Tx::parse_with(small.reveals.last().unwrap(), &p.format).unwrap().outputs[1].value, 1_000);
+        assert_eq!(*small.fees.last().unwrap(), *g.fees.last().unwrap() + soft_dust_fee(p, 1_000));
+        assert_eq!((soft_dust_fee(&arcade_chain::params::DOGECOIN_MAIN, 999_999), soft_dust_fee(&arcade_chain::params::DOGECOIN_MAIN, SOFT_DUST)), (SOFT_DUST, 0));
+    }
+}
+
+#[cfg(test)]
+mod maker_tests {
+    use super::*;
+    use arcade_ledger::address::{base58check, hash160, p2pkh_script, p2sh_script, p2wpkh_script};
+    use arcade_ledger::ordlaunch::reveal_key;
+
+    fn legacy(p: &ChainParams, key: &SecretKey) -> String {
+        base58check(p.p2pkh_version, &hash160(&PublicKey::from_secret_key(SECP256K1, key).serialize()))
+    }
+    /// A coin of `key`'s at one of its address kinds.
+    fn coin(key: &SecretKey, segwit: bool, n: u8) -> Utxo {
+        let h = hash160(&PublicKey::from_secret_key(SECP256K1, key).serialize());
+        Utxo { outpoint: OutPoint { txid: arcade_chain::Hash256([n; 32]), vout: 0 }, value: 900_000_000, script: if segwit { p2wpkh_script(&h) } else { p2pkh_script(&h) } }
+    }
+    /// The first reveal and the script of the coin it spends (the commit's lock).
+    fn first(p: &ChainParams, g: &Doginal) -> (Tx, Vec<u8>) {
+        let tx = Tx::parse_with(&g.reveals[0], &p.format).unwrap();
+        let spent = g.commit.outputs[tx.inputs[0].prevout.vout as usize].script_pubkey.clone();
+        (tx, spent)
+    }
+
+    /// Review of PR 115 (2026-12-07): a launch's maker was the address its commit's first input spent from. A wallet
+    /// spends every address kind of its key, so a manifest's commit and its launch's could start with different ones
+    /// and the maker's own launch never counted. The maker is the key that signs the reveal, whatever paid.
+    #[test]
+    fn the_maker_is_the_key_that_signs_the_reveal_whatever_coins_paid_for_the_commit() {
+        for p in [&arcade_chain::params::DIGIBYTE_MAIN, &arcade_chain::params::PEPECOIN_TEST, &arcade_chain::params::DOGECOIN_MAIN] {
+            let key = SecretKey::from_slice(&[8; 32]).unwrap();
+            // Where the chain has SegWit (DigiByte: a wallet there receives to it), the manifest is paid from the key's
+            // SegWit coin and the launch from its Legacy coin; a long body too (many reveals).
+            let sw = p.format.segwit;
+            let (own, change) = (coin(&key, false, 0).script, coin(&key, sw, 0).script);
+            let manifest = doginal_from(p, &key, &[key], &[coin(&key, sw, 4)], &change, "application/json", br#"{"p":"matrix"}"#, &own, 100_000, 1_000_000, 1_000, 0).unwrap();
+            let launch = doginal_from(p, &key, &[key], &[coin(&key, false, 5)], &change, "application/json", &vec![b'x'; 3_000], &own, 100_000, 1_000_000, 1_000, 0).unwrap();
+            let (m, l) = (first(p, &manifest), first(p, &launch));
+            assert_ne!(manifest.commit.inputs[0].prevout, launch.commit.inputs[0].prevout);
+            assert_eq!(reveal_key(p, &m.0, &m.1), Some(legacy(p, &key)), "{}", p.key);
+            assert_eq!(reveal_key(p, &l.0, &l.1), Some(legacy(p, &key)), "{}", p.key);
+        }
+    }
+
+    /// The same on a Taproot chain (Litecoin testnet): the maker is the key in the leaf the reveal spends by.
+    #[test]
+    fn a_taproot_reveals_maker_is_its_leafs_key() {
+        let p = &arcade_chain::params::LITECOIN_TEST;
+        let (key, eve) = (SecretKey::from_slice(&[8; 32]).unwrap(), SecretKey::from_slice(&[9; 32]).unwrap());
+        let f = crate::ordtap::Fields { content_type: b"application/json", metadata: None, metaprotocol: None };
+        let own = coin(&key, false, 0).script;
+        let x = |k: &SecretKey| hex::encode(PublicKey::from_secret_key(SECP256K1, k).x_only_public_key().0.serialize());
+        let by = |signer: &SecretKey, payer: &SecretKey, segwit: bool| {
+            let g = crate::ordtap::inscribe(p, signer, &[*payer], &[coin(payer, segwit, 4)], &coin(payer, false, 0).script, &f, br#"{"p":"launch"}"#, &own, 5_460, 10_000, 5_460, 0).unwrap();
+            let tx = Tx::parse_with(&g.reveal, &p.format).unwrap();
+            let spent = g.commit.outputs[tx.inputs[0].prevout.vout as usize].script_pubkey.clone();
+            (reveal_key(p, &tx, &spent), tx, spent)
+        };
+        assert_eq!(by(&key, &key, true).0, Some(x(&key)));
+        assert_eq!(by(&key, &key, false).0, Some(x(&key)), "whatever address kind paid");
+        // Paid for by the maker's coins, signed by eve: eve's.
+        let (who, tx, spent) = by(&eve, &key, false);
+        assert_eq!(who, Some(x(&eve)));
+        // Not a Taproot coin spent (the witness is only data then): nobody's.
+        assert_eq!(reveal_key(p, &tx, &own), None);
+        assert_eq!(reveal_key(p, &tx, &spent[..33]), None);
+    }
+
+    /// The takeover: the maker pays an address somebody gave them (a P2SH that is an inscription lock of the other's
+    /// key). Under the old rule that payment was a commit "from the maker", and a launch revealed from it was the
+    /// maker's. Now its maker is whoever signs the reveal.
+    #[test]
+    fn a_reveal_from_a_coin_the_maker_paid_is_not_the_makers() {
+        let p = &arcade_chain::params::DIGIBYTE_MAIN;
+        let (maker, eve) = (SecretKey::from_slice(&[8; 32]).unwrap(), SecretKey::from_slice(&[9; 32]).unwrap());
+        let own = coin(&eve, false, 0).script;
+        // The commit spends the maker's coin (signed by the maker); the lock and the reveal are eve's.
+        let g = doginal_from(p, &eve, &[maker], &[coin(&maker, false, 4)], &coin(&maker, false, 0).script, "application/json", br#"{"p":"launch"}"#, &own, 100_000, 1_000_000, 1_000, 0).unwrap();
+        let (tx, spent) = first(p, &g);
+        assert_eq!(reveal_key(p, &tx, &spent), Some(legacy(p, &eve)));
+        assert_ne!(reveal_key(p, &tx, &spent), Some(legacy(p, &maker)));
+
+        // A lock that only names the maker's key and never checks it (<key> OP_DROP … OP_TRUE): nobody's.
+        let mpk = PublicKey::from_secret_key(SECP256K1, &maker).serialize();
+        let env = envelope(b"application/json", br#"{"p":"launch"}"#);
+        let named = |check: u8| {
+            let mut r = Vec::new();
+            push(&mut r, &mpk);
+            r.push(check);
+            r.extend_from_slice(&[0x6d, 0x6d, 0x6d, 0x51]);
+            r
+        };
+        let spend = |r: &[u8], sig: &[u8]| {
+            let mut ss = Vec::new();
+            for item in &env {
+                push_item(&mut ss, item);
+            }
+            push(&mut ss, sig);
+            push(&mut ss, r);
+            let shape = Shape { version: 1, time: None, inputs: vec![In { prevout: OutPoint { txid: arcade_chain::Hash256([6; 32]), vout: 0 }, sequence: 0xffff_ffff }], outputs: vec![(100_000, own.clone())], lock_time: 0 };
+            Tx::parse_with(&legacy::serialize(&shape, &[ss]), &p.format).unwrap()
+        };
+        let dropped = named(0x75);
+        assert_eq!(reveal_key(p, &spend(&dropped, &[0x30, 0x01]), &p2sh_script(&hash160(&dropped))), None);
+        // The real lock form, but the coin spent isn't locked by it (the "redeem script" is only a push): nobody's.
+        let real = named(0xad);
+        assert_eq!(reveal_key(p, &spend(&real, &[0x30, 0x01]), &own), None);
+        assert_eq!(reveal_key(p, &spend(&real, &[0x30, 0x01]), &p2sh_script(&hash160(&dropped))), None);
+        // The real lock, really spent: the key's, when the signature covers the whole transaction; a signature that
+        // lets anyone add inputs (ANYONECANPAY) or covers one output (SINGLE) doesn't make the transaction the key's.
+        let lock = p2sh_script(&hash160(&real));
+        assert_eq!(reveal_key(p, &spend(&real, &[0x30, 0x01]), &lock), Some(legacy(p, &maker)));
+        assert_eq!(reveal_key(p, &spend(&real, &[0x30, 0x81]), &lock), None);
+        assert_eq!(reveal_key(p, &spend(&real, &[0x30, 0x03]), &lock), None);
     }
 }
 

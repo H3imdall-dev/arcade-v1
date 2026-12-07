@@ -404,6 +404,14 @@ pub fn mint_of(db: &ChainDb, c: u16, id: &str) -> Option<(String, u64)> {
     Some((v["l"].as_str()?.to_string(), v["n"].as_u64()?))
 }
 
+/// How many mints of launch `lid` count for `holder`: what `per` is checked against. Mints the holder has since sent
+/// away still count, so this (never a count of what a wallet holds now) says whether one more would.
+pub fn mints_by(db: &ChainDb, c: u16, lid: &str, holder: &str) -> u64 {
+    let Some(mut ak) = pre_key(b'a', c, lid) else { return 0 };
+    ak.extend_from_slice(holder.as_bytes());
+    get(db, c, MINT, &ak).and_then(|b| std::str::from_utf8(&b).ok()?.parse().ok()).unwrap_or(0)
+}
+
 /// A launch's mints from item `from`, at most `most`: [{n, id, owner}].
 pub fn mints(db: &ChainDb, c: u16, launch: &str, from: u32, most: usize) -> Vec<Value> {
     let Some(pre) = pre_key(b'n', c, launch) else { return Vec::new() };

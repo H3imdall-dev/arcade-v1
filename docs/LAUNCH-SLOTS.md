@@ -11,6 +11,8 @@ maker and gets nothing. With slots, a late mint is never mined, so it never pays
 - The maker signs each slot ahead, **SINGLE|ANYONECANPAY at input 1**, over output 1: the price plus the slot's value,
   to the launch's `pay`. The signatures go in a blob the launch names (`"sigs": <item id>`):
   `{"p":"slots","v":1,"tx","value","pk","pay","out","sigs":[scriptSig hex per slot]}`.
+  `out` must be exactly the launch's price plus `value`, and `pay` the launch's: `arcade.mint` refuses a document
+  that says anything else (until 2026-12-07 a larger `out` passed, and a minter would have paid more than the terms).
 - A minter completes one free slot: input 0 its own coin, input 1 the slot, output 0 its item coin (it holds the mint),
   output 1 the maker's payment, output 2 the mint's OP_RETURN, output 3 its change. Its own inputs are signed ALL.
 - **The rule** (arcade_ledger::launchpad::check): a mint of a launch with `slots` counts only when its transaction
