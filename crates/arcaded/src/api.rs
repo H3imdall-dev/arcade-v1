@@ -1498,7 +1498,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "arc.genesis" => crate::arcgenesis::status(node),
         "arc.blob" => crate::arcsvc::blob(req),
         // .arcade names (ARCADE testnet only: crate::arcnamesvc).
-        "arcade.inscribe" | "arcade.name_claim" | "arcade.site_publish" | "arcade.name_send" | "arcade.names" | "arcade.item" => crate::arcnamesvc::handle(node, req["cmd"].as_str().unwrap_or(""), req),
+        "arcade.inscribe" | "arcade.name_claim" | "arcade.site_publish" | "arcade.name_send" | "arcade.names" | "arcade.item" | "arcade.launch" | "arcade.mint" | "arcade.launch_info" | "arcade.mint_of" | "arcade.item_send" => crate::arcnamesvc::handle(node, req["cmd"].as_str().unwrap_or(""), req),
         // Fog storage (rules version 5, crate::fogstore): the share kept by choice, and what the fog keeps here.
         "arc.keep" => crate::fogstore::api_keep(node, req),
         "arc.fog" => Ok(crate::fogstore::status()),

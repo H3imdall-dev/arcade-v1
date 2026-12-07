@@ -63,6 +63,7 @@ runs more sites by holding more names.
 - Decided once, when the block is read: sending a name sends its site, the new holder's next record replaces it, and
   the old holder's later records count for nothing. A record that doesn't count is kept as an item and nowhere else.
 - The index is `arcnames.v2` (tables `sites.an2.*`): an arcade that tried v1 reads the chain again under this rule.
+  With launches and mints it is `arcnames.v3` (tables `sites.an3.*`), read once more from the start.
 - Pages are as on any chain: MeshText, `{"html"}`, `{"id"}` (an item or any chain's inscription), `{"app"}` (an App
   Store app door), `{"mirror"}` (below).
 - `"chains": ["arctest", "peptest"]` lists the chains its pages load content from; the Browser marks any other in red.

@@ -268,10 +268,15 @@ cmds! {
     "arc.fog" Read "" "Fog storage here: what it holds (own, kept, viewed), the segments it keeps, those short of copies on the network, warnings.";
     "arcade.inscribe" Wallet "content_type, text | hex, send?, client_ref?" "ARCADE testnet only: an inline item (at most 1,000 bytes) in a transaction, on a new coin of this wallet (docs/ARCADENAMES.md). Without send, the transaction it would send. Answers {id, txid, fee, sent}. client_ref (with send): as for ledger.item_open.";
     "arcade.name_claim" Wallet "name, send?, client_ref?" "ARCADE testnet only: claim a .arcade name ({\"p\":\"dns\",\"op\":\"reg\"}); the first claim in chain order wins. Refused when it is taken or being claimed. client_ref (with send): as for ledger.item_open.";
-    "arcade.site_publish" Wallet "name, pages, chains?, send?, client_ref?" "ARCADE testnet only: a {\"p\":\"mesh\"} site record for a .arcade name this wallet holds (pages as on any chain: text, {html}, {id}, {app}, {mirror}; chains: the chains its pages load from). client_ref (with send): as for ledger.item_open.";
+    "arcade.site_publish" Wallet "name, pages, chains?, collections?, launch?, send?, client_ref?" "ARCADE testnet only: a {\"p\":\"mesh\"} site record for a .arcade name this wallet holds (pages as on any chain: text, {html}, {id}, {app}, {mirror}; chains: the chains its pages load from). client_ref (with send): as for ledger.item_open.";
     "arcade.name_send" Local "name, to, send?, client_ref?" "ARCADE testnet only: send a .arcade name to an ARCADE address: its coin as the first input, that coin's value to the first output. Refused when the coin is worth more than a name's coin or carries anything besides the name. client_ref (with send): as for ledger.item_open.";
     "arcade.names" Read "address?" "ARCADE testnet only: the .arcade names an address (this wallet's, by default) holds.";
     "arcade.item" Read "id" "ARCADE testnet only: one .arcade index item: content type, kind (in: inline, blob), holder, coin, height, number.";
+    "arcade.launch" Wallet "manifest, items, supply, price, pay?, per?, start?, end?, send?, client_ref?" "ARCADE testnet only: open minting of a matrix collection this wallet made (the site kit's docs/PIPELINE.md §2): price in units, paid to pay (this wallet by default), at most per to an address, between blocks start and end. The first launch of a manifest by its maker counts.";
+    "arcade.mint" Wallet "launch, send?, client_ref?" "ARCADE testnet only: mint the next item of a launch: an inline mint item held by this wallet, in a transaction paying the launch's price to its pay address. Without send, what it would send.";
+    "arcade.launch_info" Read "launch?, manifest?, from?" "ARCADE testnet only: a launch's terms (collection, items table, supply, price, pay, per, start, end, maker), how many are minted, and the mints from item from (200 at most) with their holders.";
+    "arcade.mint_of" Read "id" "ARCADE testnet only: whether a mint item counts, and which launch and item number it is.";
+    "arcade.item_send" Local "id, to, send?, client_ref?" "ARCADE testnet only: send an item this wallet holds (a mint) to an ARCADE address: its coin as the first input, that coin's value to the first output. Refused when the coin is worth more than an item's coin or carries anything else. client_ref (with send): as for ledger.item_open.";
     "arc.blob" Read "id" "A blob of the ARCADE chain (hex), fetched from linked arcades when it isn't here.";
     "arc.blob_publish" Wallet "path | hex, type, class?, gzip?, send?, client_ref?" "Put a file on the ARCADE chain as a blob. The fee is per started kB by class from rules version 5 (Temporary 0.000423, Release 0.00282, Permanent 0.003948, Boost 0.000282 ARCADE), 0.01 before. Copies kept: Permanent 3 from rules version 6 (7 before), Release 5, Temporary 3 for 90 days; a Temporary blob can be made Permanent later for the difference (arc.blob_upgrade). Without send, only the quote (blob_fee, fee).";
     "arc.blob_publish_large" Wallet "path | hex, type, class?, gzip?, name?, send?, client_ref?" "Put a file of up to 100 MB on the ARCADE chain as one large blob: parts of 4 MB over successive blocks, then a manifest naming them and the overall root; its id is the manifest's. Without send, the quote (parts, fee, blocks, seconds). Resumes after a restart without paying twice. arc.blob_publish switches to it above 4 MB.";
@@ -476,6 +481,7 @@ cmds! {
     "explorer.browse" Public "address, chain?, all?" "The Browse tab: a name's site page (address: yours.doge, or yours.doge/about) on every chain this arcade reads or asks on the mesh (chain: only that one), as GET /r/site/<address> answers it, with its HTTP status as status: 200 {name, path, chain, holder, claim, kind, url, inscription?, body?, app?, looked_up_by?} (kind app: the page opens an App Store app, app {chain, txid}, in its own window, and has no url; looked_up_by {node, tag}: holder, claim and record are another arcade's word, not checked here); all: every chain's version of the name, 300 {versions: [{chain, chain_key, holder, claim, page, number, kind, title}], asked} or 404; 300 {choices: [{chain, page, holder}]} when it has a site on more than one chain; 404 {detail, suggest} when nobody claimed it or it has no such page.";
     "explorer.browse_live" Local "address, chain?" "The Browser's live-mirror button: the user said to load this page's live mirror (a site record's {mirror}); its host may be fetched by this arcade for the next 10 minutes. Until then a mirror page is served as its inscribed copy. Answers {host, allowed, seconds}.";
     "explorer.browse_used" Local "since" "The Browser's chain notice: the chains /content served inscriptions from at or after since (ms since 1970, this arcade's clock: explorer.browse's now): {chains: [chain keys], now}.";
+    "explorer.mx_check" Public "id" "A matrix collection checked (the site kit's docs/MATRIX.md): its items table (or manifest) id on any chain read here; answers trust green (sheet hash, pictures-only sheet, every item in range and distinct, supply) or yellow (a piece only from the mesh) or red, with the problems, title, supply, layers, license.";
     "explorer.browse_sites" Public "offset?, limit?, q?, chains_only?" "The Browse tab's directory (q: only names or titles containing it; chains_only: only the chains, at once): every name with a site, every chain, newest first, a page at a time: {names: [{name, chain, chain_key, page, number, height, title}], total, offset, limit, next, chains: [{key, net, name}]} (limit: 50, at most 200; next: the offset of the next page, null after the last).";
     "explorer.ledger_bytes" Public "chain?, id" "An arcade inscription's whole bytes (base64, up to 16 MB), for an arcade that does not keep this chain's ledger: {txid, number, content_type, sha256, b64}.";
     "explorer.page" Public "chain?, path, query?" "A public page read (GET /r/...) answered on this chain, for an app opened at an arcade that does not keep its ledger.";
@@ -610,8 +616,12 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("app", "string", "An app's name in its A:// records: 1 to 16 bytes of a-z, 0-9, _ and -."),
     ("chains", "array", "Chain keys (a site record: the chains its pages load content from)."),
     ("chains_only", "boolean", "Only the chains a name can be looked up on (the Browser's drop-down), without the directory."),
+    ("collections", "array", "Matrix collection manifest ids a site record shows (the Browser checks each)."),
     ("content_type", "string", "A MIME type, as an inscription carries it (application/json, text/plain, image/webp)."),
     ("data_hex", "string", "Bytes as hex."),
+    ("end", "integer", "The last block minting is open."),
+    ("items", "string", "A matrix collection's items table id."),
+    ("launch", "string", "A launch id (<txid>i<n>)."),
     ("next", "string", "The next from the page before (absent: the first page)."),
     ("after", "integer|string", "Start after this key or position (exclusive)."),
     ("all", "boolean", "All of them, not only the newest or own."),
@@ -647,6 +657,9 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("coins", "array", "Coins, each \"txid:vout\"."),
     ("frozen", "boolean", "true freezes (no automatic send spends them), false unfreezes."),
     ("pages", "object", "A site record's pages: {\"/\": page, \"/about\": page}, each MeshText, {html}, {id}, {app} or {mirror} (docs/ARCADENAMES.md)."),
+    ("per", "integer", "The most items one address may mint."),
+    ("price", "integer", "A price in the chain's smallest unit (1 ARCADE = 100,000,000)."),
+    ("start", "integer", "The first block minting is open."),
     ("tip", "boolean", "Show the how-to tip (true) or not (false)."),
     ("content", "boolean", "Include inscription content previews."),
     ("contenttype", "string", "A MIME type."),

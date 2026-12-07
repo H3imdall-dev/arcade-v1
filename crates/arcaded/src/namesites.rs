@@ -529,6 +529,8 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
     }
     let pages = page_fields(&mut out, &said["page"]);
     out["chains_declared"] = said["page"]["chains"].clone();
+    out["collections"] = said["page"]["collections"].clone();
+    out["launch"] = said["page"]["launch"].clone();
     out["chain_key"] = json!(p.key);
     // A live mirror on "/" covers every path: live first, the record's own page of that path as the fallback.
     let mut page = pages.get(&path).and_then(sites::Page::from_json);
@@ -605,6 +607,10 @@ pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     }
     if cmd == "explorer.browse_used" {
         return Ok(json!({"chains": used_since(num("since", 0)), "now": now_ms()}));
+    }
+    if cmd == "explorer.mx_check" {
+        let id = req["id"].as_str().ok_or("id required (a matrix collection's items table or manifest)")?;
+        return Ok(mx_check(node, id));
     }
     if cmd == "explorer.browse_sites" && req["chains_only"] == true {
         // The Browser's chain drop-down at once, without waiting for every chain's directory.
@@ -1154,6 +1160,90 @@ const SAID_SECS: u64 = 300;
 /// text up to 64 KB): one arcade's is served with a yellow mark, arcades that disagree get nothing.
 pub fn content(node: &Node, id: &str, ask: bool) -> Option<(String, Vec<u8>, Vouched)> {
     content_at(node, id, ask, 0)
+}
+
+/// A matrix collection checked as the site kit's docs/MATRIX.md §5 says (the Browser's mark beside a page that shows
+/// one): the manifest's sha256 is its sheet's, the sheet is pictures only (no script, nothing loaded from elsewhere),
+/// every item names cells the manifest has, no two items are the same, and there are `supply`. Green when all hold
+/// and every piece was read from a chain here; yellow when a piece came only from the mesh; red with the problems.
+pub fn mx_check(node: &Node, id: &str) -> Value {
+    use sha2::Digest;
+    let mut problems: Vec<String> = Vec::new();
+    let mut only_mesh = false;
+    let mut read = |id: &str, what: &str, problems: &mut Vec<String>| -> Option<(String, Vec<u8>)> {
+        match content_at(node, id, true, 0) {
+            Some((ct, b, v)) => {
+                only_mesh |= !matches!(v, Vouched::Chain);
+                Some((ct, b))
+            }
+            None => {
+                problems.push(format!("its {what} ({id}) can't be read here"));
+                None
+            }
+        }
+    };
+    let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).ok();
+    let mut out = json!({"id": id});
+    let first = read(id, "items table or manifest", &mut problems).and_then(|(_, b)| json_of(&b));
+    let (table, manifest_id) = match first.as_ref().map(|v| (v["p"].as_str(), v)) {
+        Some((Some("matrix-items"), v)) => (Some(v.clone()), v["c"].as_str().map(String::from)),
+        Some((Some("matrix"), _)) => (None, Some(id.to_string())),
+        _ => {
+            problems.push("it isn't a matrix items table or manifest".into());
+            (None, None)
+        }
+    };
+    let man = manifest_id.as_deref().and_then(|m| read(m, "manifest", &mut problems)).and_then(|(_, b)| json_of(&b)).filter(|m| m["p"] == "matrix");
+    if manifest_id.is_some() && man.is_none() && problems.is_empty() {
+        problems.push("its manifest isn't a matrix manifest".into());
+    }
+    if let Some(m) = &man {
+        out["manifest"] = json!(manifest_id);
+        out["title"] = m["title"].clone();
+        out["supply"] = m["supply"].clone();
+        out["layers"] = json!(m["layers"].as_array().map(|l| l.len()).unwrap_or(0));
+        out["license"] = m["license"].clone();
+        if let Some(sheet_id) = m["sheet"].as_str() {
+            out["sheet"] = json!(sheet_id);
+            if let Some((ct, b)) = read(sheet_id, "sheet", &mut problems) {
+                if m["sha256"].as_str() != Some(hex::encode(sha2::Sha256::digest(&b)).as_str()) {
+                    problems.push("the sheet isn't the one the manifest's sha256 names".into());
+                }
+                let text = String::from_utf8_lossy(&b).to_lowercase();
+                if ct.contains("svg") && (text.contains("<script") || text.contains("<foreignobject") || text.contains(" on") && text.contains("=\"javascript:")) {
+                    problems.push("the sheet carries a script: a sheet is pictures only".into());
+                }
+                if ct.contains("svg") && text.match_indices("href=\"").any(|(i, _)| !text[i + 6..].starts_with("data:") && !text[i + 6..].starts_with('#')) {
+                    problems.push("the sheet loads something from outside itself".into());
+                }
+            }
+        } else {
+            problems.push("the manifest names no sheet".into());
+        }
+        if let Some(t) = &table {
+            out["items"] = json!(id);
+            let sizes: Vec<usize> = m["layers"].as_array().map(|l| l.iter().map(|x| x["traits"].as_array().map(|t| t.len()).unwrap_or(0)).collect()).unwrap_or_default();
+            let rows = t["t"].as_array().cloned().unwrap_or_default();
+            let mut seen = std::collections::HashSet::new();
+            let mut bad = 0usize;
+            for r in &rows {
+                let cells: Vec<i64> = r.as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
+                if cells.len() != sizes.len() || cells.iter().zip(&sizes).any(|(c, s)| *c < -1 || *c >= *s as i64) || !seen.insert(cells) {
+                    bad += 1;
+                }
+            }
+            if bad > 0 {
+                problems.push(format!("{bad} of {} items name cells the manifest hasn't, or repeat an item", rows.len()));
+            }
+            if m["supply"].as_u64().is_some_and(|s| s != rows.len() as u64) {
+                problems.push(format!("{} items, but the manifest says {}", rows.len(), m["supply"]));
+            }
+            out["count"] = json!(rows.len());
+        }
+    }
+    out["trust"] = json!(if !problems.is_empty() { "red" } else if only_mesh { "yellow" } else { "green" });
+    out["problems"] = json!(problems);
+    out
 }
 
 fn content_at(node: &Node, id: &str, ask: bool, depth: u32) -> Option<(String, Vec<u8>, Vouched)> {

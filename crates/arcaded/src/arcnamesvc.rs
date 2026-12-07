@@ -3,18 +3,24 @@
 //!
 //!   arcade.inscribe     {content_type, text | hex, send?}   an inline item (at most 1,000 bytes) on a new coin of this wallet
 //!   arcade.name_claim   {name, send?}                       {"p":"dns","op":"reg","name"}: refused when the name is taken
-//!   arcade.site_publish {name, pages, chains?, send?}       a {"p":"mesh"} record: refused unless this wallet holds the name
+//!   arcade.site_publish {name, pages, chains?, collections?, launch?, send?}  a {"p":"mesh"} record: refused unless this wallet holds the name
 //!   arcade.name_send    {name, to, send?}                   the name's coin, and whatever rides on it, to an ARCADE address
 //!   arcade.names        {address?}                          the names this wallet's address (or `address`) holds
 //!   arcade.item         {id}                                one item: content type, kind, holder, height
+//!   arcade.launch       {manifest, items, supply, price, pay?, per?, start?, end?, send?}
+//!                                                           open minting of a matrix collection this wallet made
+//!   arcade.mint         {launch, send?}                     mint the next item: pays the price to the launch's `pay`
+//!   arcade.launch_info  {launch | manifest, from?}          a launch's terms, how many are minted, and who holds them
+//!   arcade.item_send    {id, to, send?}                     send one item this wallet holds (a mint), alone on its DUST coin
 //!
 //! A new item sits on a coin of DUST at this wallet's ARCADE address (output 0). No send that gathers coins on its
 //! own spends such a coin (crate::ordsafe::item_verdicts, behind every coin list: wallet.send, blob publishes, swaps,
 //! coin control, crate::claims::arc_coins; crate::arcsvc::waiting_outputs for waiting ones); only arcade.name_send
-//! does, and it moves exactly the name: its coin as input 0, that coin's value to output 0, and it refuses a coin
-//! worth more than DUST or carrying anything besides the name's claim (review of PR 98, 2026-12-06).
+//! does (and arcade.item_send, the same way for one item), and it moves exactly the name: its coin as input 0, that
+//! coin's value to output 0, and it refuses a coin worth more than DUST or carrying anything besides the name's claim
+//! (review of PR 98, 2026-12-06).
 //!
-//! The four commands that sign take `client_ref` (crate::receipts): a retry with the same one answers with the first
+//! The commands that sign (all but names, item, launch_info, mint_of) take `client_ref` (crate::receipts): a retry with the same one answers with the first
 //! send instead of signing again.
 use crate::node::Node;
 use arcade_chain::params::ChainParams;
@@ -54,6 +60,8 @@ fn finish(node: &Node, tx: arcade_chain::Tx, send: bool, mut out: Value) -> Resu
     out["txid"] = json!(tx.txid.to_hex());
     out["size"] = json!(tx.raw.len());
     out["sent"] = json!(false);
+    // Before sending: the fee its size costs at this wallet's rate (what the Review shows).
+    out["fee"] = json!(arcade_wallet::tx::fee_for_size(crate::namesites::arc_names_chain().unwrap_or(&arcade_chain::params::PEPECOIN_TEST), tx.raw.len() as u64, FEE_PER_KB));
     if send {
         let (txid, fee) = crate::ownwait::send_arc(node, &tx)?;
         out["txid"] = json!(txid.to_hex());
@@ -69,11 +77,17 @@ fn finish(node: &Node, tx: arcade_chain::Tx, send: bool, mut out: Value) -> Resu
 
 /// An inline item's transaction: [DUST to this wallet (the item coin), OP_RETURN item, change].
 fn inscribe_tx(node: &Node, m: &Me, ct: &str, body: &[u8]) -> Result<arcade_chain::Tx, String> {
+    inscribe_paying(node, m, ct, body, None)
+}
+
+/// The same, also paying `pay` (value, script) as the second output: a mint's price.
+fn inscribe_paying(node: &Node, m: &Me, ct: &str, body: &[u8], pay: Option<(u64, Vec<u8>)>) -> Result<arcade_chain::Tx, String> {
     let push = arcnames::payload(ct, body).ok_or_else(|| format!("an inline item is at most {} bytes and needs a content type", arcnames::BODY_MAX))?;
-    let outs = vec![
-        TxOutSpec { value: arcade_arc::params::DUST, script: m.script.clone() },
-        TxOutSpec { value: 0, script: arcade_wallet::tx::op_return(&push) },
-    ];
+    let mut outs = vec![TxOutSpec { value: arcade_arc::params::DUST, script: m.script.clone() }];
+    if let Some((value, script)) = pay.filter(|(v, _)| *v > 0) {
+        outs.push(TxOutSpec { value: value.max(arcade_arc::params::DUST), script });
+    }
+    outs.push(TxOutSpec { value: 0, script: arcade_wallet::tx::op_return(&push) });
     let lots = crate::arcledger::coin_lots(node, m.p, &m.script);
     crate::arcledger::build_with(&lots, |coins| {
         let (chosen, outs) = arcade_wallet::tx::plan_spend(m.p, outs.clone(), &m.pk, coins, FEE_PER_KB, arcade_arc::params::DUST)?;
@@ -141,6 +155,24 @@ fn name_send_tx(p: &ChainParams, item_coin: &Utxo, to: &[u8], coins: &[Utxo], pk
     Ok(arcade_wallet::tx::sign_p2pkh(p, &chosen, &planned, sk, now))
 }
 
+/// The same for any item (a mint, say): its coin may be sent when it holds no more than DUST and carries that item
+/// alone, so a send moves exactly it.
+fn item_coin_ok(id: &str, value: u64, riding: &[String]) -> Result<(), String> {
+    let dust = arcade_arc::params::DUST;
+    if value > dust {
+        return Err(format!("the coin {id} sits on holds {value}, more than the {dust} an item's coin holds, and an item send gives the whole coin to the new holder: not sent. Nothing is lost"));
+    }
+    if !riding.iter().any(|x| x == id) {
+        return Err(format!("this arcade's names index doesn't show {id} on that coin yet: try again once the chain has caught up"));
+    }
+    let others: Vec<&str> = riding.iter().filter(|x| *x != id).map(String::as_str).collect();
+    if !others.is_empty() {
+        return Err(format!("the coin {id} sits on also carries {} other item{} ({}): not sent", others.len(), if others.len() == 1 { "" } else { "s" },
+            others.iter().take(3).copied().collect::<Vec<_>>().join(", ")));
+    }
+    Ok(())
+}
+
 pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     let s = |k: &str| req[k].as_str().map(|x| x.to_string());
     let send = req["send"] == true;
@@ -178,6 +210,12 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             if let Some(c) = req["chains"].as_array() {
                 rec["chains"] = json!(c);
             }
+            if let Some(c) = req["collections"].as_array() {
+                rec["collections"] = json!(c);
+            }
+            if let Some(l) = s("launch") {
+                rec["launch"] = json!(l);
+            }
             let body = rec.to_string();
             let parsed = arcade_ledger::sites::parse(body.as_bytes()).ok_or("that isn't a site record that counts (see docs/ARCADENAMES.md)")?;
             if parsed.pages.len() != pages.len() {
@@ -211,6 +249,105 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             let tx = crate::arcledger::build_with(&lots, |coins| name_send_tx(m.p, &item_coin, &to_script, coins, &m.pk, &m.sk, arcade_app::now() as u32))
                 .map_err(|e| format!("could not build the transaction: {e}"))?;
             finish(node, tx, send, json!({"name": name, "to": to}))
+        }
+        "arcade.item_send" => {
+            let m = me(node)?;
+            let id = s("id").ok_or("id required")?.to_lowercase();
+            let to = s("to").ok_or("to required (an ARCADE address)")?;
+            let to_script = arcade_ledger::address::script_for_address(m.p, to.trim()).ok_or_else(|| format!("{to} isn't an ARCADE address"))?;
+            let v = arcnames::item(&node.chain, m.p.chain_no, &id).ok_or_else(|| format!("no .arcade item {id} here"))?;
+            if v["owner"].as_str() != Some(m.address.as_str()) {
+                return Err(format!("{id} is held by {}, not this wallet", v["owner"].as_str().unwrap_or("nobody")));
+            }
+            let at = v["at"].as_str().ok_or("the item's coin is spent")?;
+            let (txid, vout) = at.split_once(':').ok_or("bad coin")?;
+            let op = arcade_chain::OutPoint { txid: arcade_chain::Hash256::from_hex(txid).map_err(|_| "bad coin")?, vout: vout.parse().map_err(|_| "bad coin")? };
+            if crate::arcsvc::spender(&op).is_some() || !crate::arcsvc::unspent(&op) {
+                return Err("the item's coin is already being spent".into());
+            }
+            let value = node.chain.coin(m.p, &op).ok().flatten().map(|c| c.value).ok_or("the item's coin isn't in this arcade's copy yet")?;
+            let riding = arcnames::on_coin(&node.chain, m.p.chain_no, txid, op.vout);
+            item_coin_ok(&id, value, &riding)?;
+            let item_coin = Utxo { outpoint: op, value, script: m.script.clone() };
+            let lots = crate::arcledger::coin_lots(node, m.p, &m.script);
+            let tx = crate::arcledger::build_with(&lots, |coins| name_send_tx(m.p, &item_coin, &to_script, coins, &m.pk, &m.sk, arcade_app::now() as u32))
+                .map_err(|e| format!("could not build the transaction: {e}"))?;
+            finish(node, tx, send, json!({"id": id, "to": to}))
+        }
+        "arcade.launch" => {
+            let m = me(node)?;
+            let man = s("manifest").ok_or("manifest required (the collection's manifest id)")?.to_lowercase();
+            let items = s("items").ok_or("items required (the collection's items table id)")?.to_lowercase();
+            let mv = arcnames::item(&node.chain, m.p.chain_no, &man).ok_or_else(|| format!("no item {man} on ARCADE testnet here (in a block yet?)"))?;
+            if mv["by"].as_str() != Some(m.address.as_str()) {
+                return Err(format!("that manifest was made by {}: only its maker launches it", mv["by"].as_str().unwrap_or("someone else")));
+            }
+            if let Some(l) = arcnames::launch_of(&node.chain, m.p.chain_no, &man) {
+                return Err(format!("that collection is launched already ({l})"));
+            }
+            let supply = req["supply"].as_u64().filter(|x| (1..=1_000_000).contains(x)).ok_or("supply required: 1 to 1,000,000")?;
+            let price = req["price"].as_u64().ok_or("price required, in units (1 ARCADE = 100,000,000; 0 for free)")?;
+            let pay = s("pay").unwrap_or_else(|| m.address.clone());
+            arcade_ledger::address::script_for_address(m.p, pay.trim()).ok_or_else(|| format!("{pay} isn't an ARCADE address"))?;
+            let mut body = json!({"p": "launch", "v": 1, "c": man, "items": items, "supply": supply, "price": price, "pay": pay.trim()});
+            for k in ["per", "start", "end"] {
+                if let Some(x) = req[k].as_u64() {
+                    body[k] = json!(x);
+                }
+            }
+            let text = body.to_string();
+            let tx = inscribe_tx(node, &m, "application/json", text.as_bytes())?;
+            finish(node, tx, send, json!({"id_at": 0, "launch": body}))
+        }
+        "arcade.mint" => {
+            let m = me(node)?;
+            let lid = s("launch").ok_or("launch required (a launch id)")?.to_lowercase();
+            let t = arcnames::launch_info(&node.chain, m.p.chain_no, &lid).ok_or_else(|| format!("{lid} isn't a launch that counts (in a block yet?)"))?;
+            let tip = node.chain.tip(m.p.chain_no).ok().flatten().map(|t| t.height as u64 + 1).unwrap_or(0);
+            if t["start"].as_u64().is_some_and(|x| tip < x) {
+                return Err(format!("minting opens at block {}; the next block is {tip}", t["start"]));
+            }
+            if t["end"].as_u64().is_some_and(|x| tip > x) {
+                return Err(format!("minting closed at block {}", t["end"]));
+            }
+            let (minted, supply) = (t["minted"].as_u64().unwrap_or(0), t["supply"].as_u64().unwrap_or(0));
+            let waiting = crate::arcsvc::pool_txs().iter().filter(|tx| tx.outputs.iter().filter_map(|o| arcnames::inline(&o.script_pubkey))
+                .any(|(_, b)| serde_json::from_slice::<Value>(&b).ok().is_some_and(|v| v["p"] == "mint" && v["l"] == lid.as_str()))).count() as u64;
+            if minted + waiting >= supply {
+                return Err(format!("all {supply} are minted{}", if waiting > 0 { " (or waiting for a block)" } else { "" }));
+            }
+            if let Some(per) = t["per"].as_u64() {
+                let mine = arcnames::mints(&node.chain, m.p.chain_no, &lid, 0, usize::MAX).iter().filter(|x| x["owner"].as_str() == Some(m.address.as_str())).count() as u64;
+                if mine >= per {
+                    return Err(format!("this launch allows {per} per address, and this wallet holds {mine}"));
+                }
+            }
+            let price = t["price"].as_u64().unwrap_or(0);
+            let pay = t["pay"].as_str().unwrap_or("").to_string();
+            let pay_script = arcade_ledger::address::script_for_address(m.p, &pay).ok_or("the launch's pay address doesn't read")?;
+            let body = json!({"p": "mint", "l": lid}).to_string();
+            let tx = inscribe_paying(node, &m, "application/json", body.as_bytes(), Some((price, pay_script)))?;
+            finish(node, tx, send, json!({"id_at": 0, "launch": lid, "price": price, "pay": pay, "next": minted + waiting, "supply": supply}))
+        }
+        "arcade.launch_info" => {
+            let p = chain()?;
+            let lid = match (s("launch"), s("manifest")) {
+                (Some(l), _) => l.to_lowercase(),
+                (None, Some(mf)) => arcnames::launch_of(&node.chain, p.chain_no, &mf.to_lowercase()).ok_or("that collection has no launch")?,
+                _ => return Err("launch or manifest required".into()),
+            };
+            let mut t = arcnames::launch_info(&node.chain, p.chain_no, &lid).ok_or_else(|| format!("{lid} isn't a launch that counts"))?;
+            let from = req["from"].as_u64().unwrap_or(0) as u32;
+            t["mints"] = json!(arcnames::mints(&node.chain, p.chain_no, &lid, from, 200));
+            t["tip"] = json!(node.chain.tip(p.chain_no).ok().flatten().map(|x| x.height));
+            Ok(t)
+        }
+        "arcade.mint_of" => {
+            let p = chain()?;
+            let id = s("id").ok_or("id required")?.to_lowercase();
+            let (l, n) = arcnames::mint_of(&node.chain, p.chain_no, &id).ok_or_else(|| format!("{id} isn't a mint that counts"))?;
+            let v = arcnames::item(&node.chain, p.chain_no, &id);
+            Ok(json!({"id": id, "launch": l, "n": n, "owner": v.as_ref().and_then(|v| v["owner"].as_str().map(String::from))}))
         }
         "arcade.names" => {
             let p = chain()?;

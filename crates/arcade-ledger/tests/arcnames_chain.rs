@@ -112,12 +112,12 @@ impl Chain {
         self.blocks.pop();
     }
     /// What an arcade that adds the index to blocks it already stored reads (the walk behind an upgrade: the index
-    /// is "arcnames.v2" since the maker rule, so every arcade that tried v1 walks the chain again): the same.
+    /// is "arcnames.v2" since the maker rule, "arcnames.v3" since launches, so every arcade walks the chain again): the same.
     fn walked_later(&self, dir: &std::path::Path, names: &[&str]) {
         let db = ChainDb::open(dir.join("later.mdbx")).unwrap();
         db.connect_blocks(self.p, &self.blocks).unwrap();
         db.add_indexer(self.p.chain_no, Arc::new(arcnames::ArcNamesIndexer)).unwrap();
-        while db.backfill(self.p, "arcnames.v2", 3).unwrap() > 0 {}
+        while db.backfill(self.p, "arcnames.v3", 3).unwrap() > 0 {}
         for name in names {
             assert_eq!(arcnames::site(&db, self.p, name), arcnames::site(&self.db, self.p, name), "{name}");
         }
@@ -359,4 +359,76 @@ fn the_index_runs_on_arcade_testnet_only() {
         assert_eq!(arcnames::runs_on(&main), runs, "{key}");
         assert_eq!(arcnames::ArcNamesIndexer.start_height(&main), if runs { 0 } else { u32::MAX }, "{key}");
     }
+}
+
+/// A blob record output (docs/ARCADECHAIN.md §15), its content `ct`.
+fn blob(ct: &str, root: u8) -> Vec<u8> {
+    let data = [b"ablb".to_vec(), vec![root; 32], 100u64.to_le_bytes().to_vec(), vec![0, 0], ct.as_bytes().to_vec()].concat();
+    [vec![0x6a, data.len() as u8], data].concat()
+}
+
+#[test]
+fn launches_and_mints() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path(), "arctest");
+    let (ann, bob, cat, dan) = (1u8, 2u8, 3u8, 4u8);
+    let coins: Vec<Hash256> = [ann, bob, cat, dan, cat, bob, cat, dan, ann, cat].iter().map(|o| c.mine(*o, &[])).collect();
+    let n = c.p.chain_no;
+
+    // Ann publishes a collection: a manifest and an items table as blobs, the change (who made them) to her.
+    let m = tx(&[(coins[0], 0)], &[(0, blob("application/json", 1)), (0, blob("application/json", 2)), (4900, p2pkh(ann))], 0);
+    c.mine(200, &[m.clone()]);
+    let (man, table) = (format!("{}i0", m.txid.to_hex()), format!("{}i1", m.txid.to_hex()));
+    assert_eq!(arcnames::item(&c.db, n, &man).unwrap()["by"], c.addr(ann));
+
+    // Bob can't launch Ann's collection; Ann can: 3 items, 1000 each to her, at most 2 an address.
+    let terms = |pay: &str| format!(r#"{{"p":"launch","v":1,"c":"{man}","items":"{table}","supply":3,"price":1000,"pay":"{pay}","per":2}}"#);
+    let b = tx(&[(coins[1], 0)], &[(546, p2pkh(bob)), (0, item("application/json", &terms(&c.addr(bob)))), (4000, p2pkh(bob))], 0);
+    c.mine(200, &[b.clone()]);
+    assert!(arcnames::launch_of(&c.db, n, &man).is_none(), "only the maker launches");
+    let l = tx(&[(m.txid, 2)], &[(546, p2pkh(ann)), (0, item("application/json", &terms(&c.addr(ann)))), (4000, p2pkh(ann))], 0);
+    c.mine(200, &[l.clone()]);
+    let launch = format!("{}i0", l.txid.to_hex());
+    assert_eq!(arcnames::launch_of(&c.db, n, &man).as_deref(), Some(launch.as_str()));
+    let mint = format!(r#"{{"p":"mint","l":"{launch}"}}"#);
+    let minting = |coin: Hash256, who: u8, paid: u64| tx(&[(coin, 0)], &[(546, p2pkh(who)), (paid, p2pkh(ann)), (0, item("application/json", &mint))], 0);
+
+    // Cat mints (item 0), underpays (nothing), mints again (item 1), and a third time (over `per`: nothing).
+    let m0 = minting(coins[2], cat, 1000);
+    let under = minting(coins[4], cat, 999);
+    c.mine(200, &[m0.clone(), under.clone()]);
+    let m1 = minting(coins[6], cat, 1000);
+    c.mine(200, &[m1.clone()]);
+    let over = minting(coins[9], cat, 1000);
+    c.mine(200, &[over.clone()]);
+    let id = |t: &Tx| format!("{}i0", t.txid.to_hex());
+    assert_eq!(arcnames::mint_of(&c.db, n, &id(&m0)), Some((launch.clone(), 0)));
+    assert_eq!(arcnames::mint_of(&c.db, n, &id(&m1)), Some((launch.clone(), 1)));
+    assert!(arcnames::mint_of(&c.db, n, &id(&under)).is_none(), "paid too little");
+    assert!(arcnames::mint_of(&c.db, n, &id(&over)).is_none(), "over the per-address limit");
+
+    // A mint whose "payment" is its own coin pays nothing.
+    let own = tx(&[(coins[5], 0)], &[(1000, p2pkh(ann)), (0, item("application/json", &mint))], 0);
+    // Bob mints the last (item 2); Dan comes after the last: nothing.
+    let m2 = minting(coins[3], bob, 1500);
+    c.mine(200, &[own.clone(), m2.clone()]);
+    assert!(arcnames::mint_of(&c.db, n, &id(&own)).is_none(), "the mint's own coin isn't a payment");
+    assert_eq!(arcnames::mint_of(&c.db, n, &id(&m2)), Some((launch.clone(), 2)));
+    let late = minting(coins[7], dan, 1000);
+    c.mine(200, &[late.clone()]);
+    assert!(arcnames::mint_of(&c.db, n, &id(&late)).is_none(), "all minted");
+    let t = arcnames::launch_info(&c.db, n, &launch).unwrap();
+    assert_eq!((t["minted"].as_u64(), t["supply"].as_u64(), t["by"].as_str()), (Some(3), Some(3), Some(c.addr(ann).as_str())));
+
+    // A mint is held like a name: Cat sends item 0 to Dan.
+    let send = tx(&[(m0.txid, 0)], &[(546, p2pkh(dan))], 0);
+    c.mine(200, &[send]);
+    let all = arcnames::mints(&c.db, n, &launch, 0, 10);
+    assert_eq!(all.iter().map(|v| v["owner"].as_str().unwrap().to_string()).collect::<Vec<_>>(), vec![c.addr(dan), c.addr(cat), c.addr(bob)]);
+    assert_eq!(arcnames::mints(&c.db, n, &launch, 2, 10).len(), 1);
+
+    // A second launch of the same collection means nothing.
+    let again = tx(&[(coins[8], 0)], &[(546, p2pkh(ann)), (0, item("application/json", &terms(&c.addr(ann))))], 0);
+    c.mine(200, &[again]);
+    assert_eq!(arcnames::launch_of(&c.db, n, &man).as_deref(), Some(launch.as_str()));
 }

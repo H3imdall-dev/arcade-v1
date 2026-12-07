@@ -880,3 +880,13 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 .b-live { color: #8a5a00; }
 .b-live.off { color: inherit; opacity: .8; }
 .b-more { display: block; margin: 12px auto; }
+/* Browser: the Mint panel (a launch the site's record names) and collection marks */
+.b-mint { margin-top: 14px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; display: grid; gap: 8px; }
+.b-mint h4 { margin: 0; }
+.b-mint-pic { max-width: 180px; border-radius: 10px; overflow: hidden; }
+.b-mint-pic svg { display: block; width: 100%; height: auto; }
+.b-mint-pic.small { max-width: 56px; display: inline-block; margin: 0 6px 6px 0; }
+.b-mint-pic.small .faint { display: none; }
+.b-mint-review { display: grid; gap: 4px; font-size: 13px; }
+.b-mint-row { display: flex; gap: 8px; margin-top: 4px; }
+.b-mx .trust { margin-right: 4px; }
