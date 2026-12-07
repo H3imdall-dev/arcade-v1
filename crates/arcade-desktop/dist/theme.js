@@ -223,6 +223,13 @@ const THEME = (() => {
       topbar: d.topbar === "menus" || d.topbar === "clock" ? d.topbar : "none",
       start: word(d.start ?? "Start", 16), icons: d.icons !== false, clock: d.clock !== false,
       buttons: d.buttons === "left" ? "left" : "right",
+      // The dock's own apps (tab keys, in order): only these stay in it; a window opened from elsewhere joins it
+      // while it's open or minimized and leaves when it's closed. Not set: every screen, as before.
+      apps: Array.isArray(d.apps) ? [...new Set(d.apps.filter((k) => TABS.some((t) => t[0] === k)))].slice(0, 16) : null,
+      // "compact": the chain picker sized for a slim top bar.
+      chain: d.chain === "compact" ? "compact" : "normal",
+      // true: a start with no window open shows the bare desk (its icons and dock), not Home's window.
+      empty: d.empty === true,
     };
     const icons = {};
     for (const k of [...TABS.map((x) => x[0]), "start"]) { const p = pic(t.icons?.[k]); if (p) icons[k] = p; }
@@ -254,6 +261,16 @@ body[data-themed] .chainsel .menu{z-index:50}
 body[data-themed] .chainsel .menu{left:auto;right:0;max-height:70vh;overflow:auto}
 body[data-themed][data-chain=bottom] .chainsel .menu{top:auto;bottom:calc(100% + 6px)}
 body[data-themed] #conn{white-space:nowrap}
+body[data-chainsize=compact] .chainsel>button{padding:1px 10px 1px 3px;gap:6px;line-height:1.15}
+body[data-chainsize=compact] .chainsel .coin{width:18px;height:18px;font-size:10px}
+body[data-chainsize=compact] .chainsel .sub{font-size:10px}
+body[data-themed] select,body[data-themed] input[type=file]::file-selector-button{background:var(--panel-2);color:var(--ink);border:1px solid var(--line);border-radius:${r}px;padding:4px 10px;font:inherit;cursor:pointer}
+body[data-themed] select option{background:var(--panel);color:var(--ink)}
+body[data-themed] input[type=file]{color:var(--muted);font:inherit}
+body[data-themed] input[type=file]::file-selector-button{margin-right:8px;background:var(--accent-soft);border-color:var(--accent)}
+body[data-themed] input[type=file]::file-selector-button:hover,body[data-themed] select:hover{border-color:var(--accent)}
+body[data-themed] input[type=file]::file-selector-button:hover{background:var(--accent);color:var(--accent-ink)}
+body[data-themed] select:focus-visible,body[data-themed] input[type=file]:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 #bal-side{display:block;min-height:100%;padding:10px 10px 16px;color:var(--ink);background:var(--panel)}
 #bal-side .bal-head{font-weight:700;margin:0 0 6px}
 #bal-side table{width:100%;border-collapse:collapse;border:0;border-radius:0;background:none;font-size:.95em}
@@ -508,6 +525,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
     const D = th.desktop;
     frame.classList.add("layout-desktop", "bar-" + D.bar);
     document.body.dataset.bar = D.bar;
+    document.body.dataset.chainsize = D.chain;
     document.body.dataset.chain = D.topbar !== "none" || D.bar === "top" ? "top" : "bottom";
     const places = (() => { try { return JSON.parse(localStorage.getItem(DESK + id) || "{}"); } catch { return {}; } })();
     const save = () => { try { localStorage.setItem(DESK + id, JSON.stringify(places)); } catch {} };
@@ -515,6 +533,8 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
     const wins = {}; let z = 10;
     // Small screens (either orientation) are compact: see FRAME_CSS. Saved places are kept for a bigger screen.
     let compact = false, fitAt = 0;
+    const pinned = D.apps || null;
+    let dockEl = null;
     const tasks = el("div", "tasks");
     const taskOf = {}, dockOf = {};
     const front = (k) => {
@@ -528,6 +548,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
         t.onclick = () => { if (!w.hidden && w.classList.contains("active")) { w.hidden = true; places[k].min = true; save(); t.classList.remove("on"); away(k); } else { w.hidden = false; front(k); go(k); } };
         taskOf[k] = t; tasks.append(t);
       }
+      if (pinned) dockItem(k);
       dockOf[k]?.classList.add("open");
       front(k); go(k);
     };
@@ -537,7 +558,19 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
       const n = Object.entries(wins).filter(([m, w]) => m !== k && !w.hidden).sort((a, b) => (+b[1].style.zIndex || 0) - (+a[1].style.zIndex || 0))[0]?.[0];
       if (n) { front(n); go(n); }
     };
-    const closeWin = (k) => { wins[k].hidden = true; places[k] = { ...(places[k] || {}), open: false }; save(); taskOf[k]?.remove(); delete taskOf[k]; dockOf[k]?.classList.remove("open"); away(k); };
+    const closeWin = (k) => {
+      wins[k].hidden = true; places[k] = { ...(places[k] || {}), open: false }; save(); taskOf[k]?.remove(); delete taskOf[k];
+      dockOf[k]?.classList.remove("open");
+      // an app the theme doesn't keep in the dock leaves it when its window is closed (minimized, it stays)
+      if (pinned && !pinned.includes(k) && dockOf[k]) { dockOf[k].remove(); delete dockOf[k]; }
+      away(k);
+    };
+    // One app in the dock (once): opens or brings up its window.
+    function dockItem(k) {
+      if (!dockEl || dockOf[k]) return;
+      const b = el("button", "ditem"); b.title = label(k); b.append(iconEl(th, k, "icon-img")); b.onclick = () => openWin(k);
+      dockOf[k] = b; dockEl.append(b);
+    }
     let n = 0;
     for (const [k, l] of TABS) {
       const sec = document.getElementById(k); if (!sec) continue;
@@ -607,8 +640,8 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
       frame.append(top);
     }
     if (D.dock !== "none") {
-      const dock = el("div", "dock dock-" + D.dock);
-      for (const [k, l] of TABS) { const b = el("button", "ditem"); b.title = l; b.append(iconEl(th, k, "icon-img")); b.onclick = () => openWin(k); dockOf[k] = b; dock.append(b); }
+      const dock = dockEl = el("div", "dock dock-" + D.dock);
+      for (const k of pinned || TABS.map(([t]) => t)) dockItem(k);
       if (D.dock === "left") { middle.append(dock, desk); } else { middle.append(desk); }
       frame.append(middle);
       if (D.dock === "bottom") frame.append(dock);
@@ -643,7 +676,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
     const opened = TABS.map(([k]) => k).filter((k) => places[k]?.open);
     const minimized = opened.filter((k) => places[k]?.min), shown = opened.filter((k) => !places[k]?.min);
     for (const k of minimized) { openWin(k); wins[k].hidden = true; places[k].min = true; taskOf[k]?.classList.remove("on"); }
-    for (const k of (shown.length ? shown : minimized.length ? [] : ["home"])) openWin(k);
+    for (const k of (shown.length ? shown : minimized.length || D.empty ? [] : ["home"])) openWin(k);
     save();
     // A screen opened from elsewhere (a link in another screen, goTab): its window comes up.
     // Only a change of screen counts: any other class change (a status line, a spinner) while a closed window's screen
