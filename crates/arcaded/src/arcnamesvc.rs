@@ -35,6 +35,9 @@ use serde_json::{json, Value};
 
 fn chain() -> Result<&'static ChainParams, String> {
     crate::namesites::arc_names_chain().ok_or_else(|| {
+        if crate::arcsvc::defined().is_some_and(|p| arcade_ledger::arcnames::runs_on(p) && !arcade_ledger::arcnames::shown(p)) {
+            return ".arcade names are off while they move onto Arcade inscriptions (one kind of inscription per chain); nothing is written in the old item format".to_string();
+        }
         ".arcade names are on ARCADE testnet only for now, and need the ARCADE chain installed here (not borrowed)".to_string()
     })
 }

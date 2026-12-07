@@ -68,6 +68,9 @@ impl Ctx<'_> {
         if self.has(ix) {
             answered_here(self.node, self.p, ix)
         } else {
+            if ix == "names" && arcade_ledger::arcnames::runs_on(self.p) && !arcade_ledger::arcnames::shown(self.p) {
+                return Err(format!(".arcade names on {} are off while they move onto Arcade inscriptions", self.p.name));
+            }
             Err(format!("the {ix} index is not on {}; add it in Chains & Coins", self.p.name))
         }
     }
