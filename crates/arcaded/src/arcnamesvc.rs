@@ -9,7 +9,8 @@
 //!   arcade.item         {id}                                one item: content type, kind, holder, height
 //!   arcade.launch       {manifest, items, supply, price, pay?, per?, start?, end?, send?}
 //!                                                           open minting of a matrix collection this wallet made
-//!   arcade.mint         {launch, send?}                     mint the next item: pays the price to the launch's `pay`
+//!   arcade.mint         {launch, send?}                     mint one item: pays the price to the launch's `pay`; which item
+//!                                                           is the block's pick from those left (arcade_ledger::launchpad)
 //!   arcade.launch_info  {launch | manifest, from?}          a launch's terms, how many are minted, and who holds them
 //!   arcade.item_send    {id, to, send?}                     send one item this wallet holds (a mint), alone on its DUST coin
 //!
@@ -327,7 +328,9 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             let pay_script = arcade_ledger::address::script_for_address(m.p, &pay).ok_or("the launch's pay address doesn't read")?;
             let body = json!({"p": "mint", "l": lid}).to_string();
             let tx = inscribe_paying(node, &m, "application/json", body.as_bytes(), Some((price, pay_script)))?;
-            finish(node, tx, send, json!({"id_at": 0, "launch": lid, "price": price, "pay": pay, "next": minted + waiting, "supply": supply}))
+            let left = supply - minted;
+            let pick = format!("one of {left} left, picked by the block that takes it");
+            finish(node, tx, send, json!({"id_at": 0, "launch": lid, "price": price, "pay": pay, "minted": minted, "left": left, "pick": pick, "supply": supply}))
         }
         "arcade.launch_info" => {
             let p = chain()?;
@@ -339,6 +342,8 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             let mut t = arcnames::launch_info(&node.chain, p.chain_no, &lid).ok_or_else(|| format!("{lid} isn't a launch that counts"))?;
             let from = req["from"].as_u64().unwrap_or(0) as u32;
             t["mints"] = json!(arcnames::mints(&node.chain, p.chain_no, &lid, from, 200));
+            t["left"] = json!(arcade_ledger::launchpad::left(&t));
+            t["sample"] = json!(arcnames::not_minted(&node.chain, p.chain_no, &lid, 6));
             t["tip"] = json!(node.chain.tip(p.chain_no).ok().flatten().map(|x| x.height));
             Ok(t)
         }

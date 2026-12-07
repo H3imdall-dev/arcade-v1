@@ -36,7 +36,7 @@
 //! next record replaces it, and the old holder's later records are never indexed. "Then", not "now", because it is
 //! decided once, when the block is read, from that block and the ones before it: a lookup is one row, nothing is
 //! judged again when a coin moves, and records that don't count leave no row to walk (a coinbase has no maker).
-use crate::{names, sites};
+use crate::{launchpad, names, sites};
 use arcade_chain::params::ChainParams;
 use arcade_chaindb::{BlockCtx, ChainDb, Indexer};
 use arcade_store::{KeyBuf, Result, TableDef};
@@ -62,7 +62,8 @@ pub const COUNT: &str = "sites.an3.count";
 /// Launches (docs/PIPELINE.md §2): "m" + manifest id key -> the launch id that counts; "l" + launch id key -> its terms
 /// and how many are minted.
 pub const LAUNCH: &str = "sites.an3.launch";
-/// Mints: "n" + launch key + item number -> mint id; "i" + mint key -> {l, n}; "a" + launch key + address -> how many.
+/// Mints: "n" + launch key + item number -> mint id; "i" + mint key -> {l, n, k (mint order)}; "a" + launch key + address
+/// -> how many; "p" + launch key + position -> the item there (crate::launchpad::take).
 pub const MINT: &str = "sites.an3.mint";
 pub const TABLES: &[&str] = &[ITEM, AT, COIN, NAME, SITE, COUNT, LAUNCH, MINT];
 
@@ -272,10 +273,11 @@ impl Indexer for ArcNamesIndexer {
                         Some("mint") if !minted => {
                             minted = true;
                             let skip = dest.map(|(vout, _)| vout);
-                            let paid = |to: &str| -> u64 {
-                                tx.outputs.iter().enumerate().filter(|(k, o)| Some(*k) != skip && crate::address::address_of(&o.script_pubkey, p).as_deref() == Some(to)).map(|(_, o)| o.value).sum()
-                            };
-                            mint(l, c, h, id, &v, addr.as_deref(), &paid)?;
+                            let paid = |to: &str| launchpad::paid(tx.outputs.iter().enumerate().map(|(k, o)| (k, crate::address::address_of(&o.script_pubkey, p), o.value)), skip, to);
+                            let spends = |slots: &str, supply: u64| tx.inputs.iter().any(|i| i.prevout.txid.to_hex() == slots && (i.prevout.vout as u64) < supply);
+                            if let Some(lid) = launchpad::mint_of_body(&v) {
+                                mint(l, c, h, id, &lid, addr.as_deref(), &paid, &spends, &launchpad::seed(&ctx.block.id.0, &txid))?;
+                            }
                             continue;
                         }
                         _ => {}
@@ -319,49 +321,56 @@ fn pre_key(tag: u8, c: u16, id: &str) -> Option<Vec<u8>> {
     Some(k)
 }
 
-/// A launch counts when it names a manifest made by the address now holding the launch, names an items table, says a
-/// supply and a price and who is paid; the first such launch of a manifest is the one.
+/// A launch counts when its maker (the address holding it) made the manifest and its terms read (crate::launchpad); the
+/// first such launch of a manifest is the one.
 fn launch(l: &arcade_chaindb::undo::Logged, c: u16, h: u32, id: &str, v: &Value, holder: Option<&str>) -> Result<()> {
-    let (Some(man), Some(table), Some(holder)) = (v["c"].as_str(), v["items"].as_str(), holder) else { return Ok(()) };
-    let supply = v["supply"].as_u64().filter(|s| (1..=1_000_000).contains(s));
-    let price = v["price"].as_u64();
-    let pay = v["pay"].as_str().filter(|a| !a.is_empty() && a.len() <= 100);
-    let (Some(supply), Some(price), Some(pay), Some(mk), Some(lk)) = (supply, price, pay, pre_key(b'm', c, man), pre_key(b'l', c, id)) else { return Ok(()) };
-    let Some((mt, mn)) = parse_id(man) else { return Ok(()) };
+    let (Some(t), Some(holder)) = (launchpad::terms(v), holder) else { return Ok(()) };
+    let (Some(mk), Some(lk), Some((mt, mn))) = (pre_key(b'm', c, &t.manifest), pre_key(b'l', c, id), parse_id(&t.manifest)) else { return Ok(()) };
     let made_by = l.get(ITEM, &id_key(c, &mt, mn))?.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|r| r["by"].as_str().map(String::from));
-    if made_by.as_deref() != Some(holder) || l.get(LAUNCH, &mk)?.is_some() || !sites::is_inscription_id(table) {
+    if made_by.as_deref() != Some(holder) || l.get(LAUNCH, &mk)?.is_some() {
         return Ok(());
     }
-    let opt = |k: &str| v[k].as_u64();
-    let terms = json!({"c": man, "items": table, "supply": supply, "price": price, "pay": pay, "per": opt("per"), "start": opt("start"),
-                       "end": opt("end"), "by": holder, "h": h, "minted": 0});
     l.put(LAUNCH, &mk, id.as_bytes())?;
-    l.put(LAUNCH, &lk, terms.to_string().as_bytes())
+    l.put(LAUNCH, &lk, launchpad::row(&t, holder, h).to_string().as_bytes())
 }
 
-/// A mint counts when its launch counts, the block is inside the launch's window, items are left, its holder is under
-/// the launch's `per`, and the transaction pays at least the price to the launch's `pay` (not counting the mint's own
-/// coin). It gets the next item number.
-fn mint(l: &arcade_chaindb::undo::Logged, c: u16, h: u32, id: &str, v: &Value, holder: Option<&str>, paid: &dyn Fn(&str) -> u64) -> Result<()> {
-    let (Some(lid), Some(holder)) = (v["l"].as_str(), holder) else { return Ok(()) };
+/// A position of a launch's virtual item list (crate::launchpad::take).
+fn pos_key(c: u16, lid: &str, j: u64) -> Vec<u8> {
+    let mut k = pre_key(b'p', c, lid).unwrap_or_default();
+    k.extend_from_slice(&(j as u32).to_be_bytes());
+    k
+}
+
+/// A mint that counts (crate::launchpad::check) takes an item picked by sha256(block ‖ txid) from those left.
+#[allow(clippy::too_many_arguments)]
+fn mint(l: &arcade_chaindb::undo::Logged, c: u16, h: u32, id: &str, lid: &str, holder: Option<&str>, paid: &dyn Fn(&str) -> u64, spends: &dyn Fn(&str, u64) -> bool, seed: &[u8; 32]) -> Result<()> {
+    let Some(holder) = holder else { return Ok(()) };
     let (Some(lk), Some(ik)) = (pre_key(b'l', c, lid), pre_key(b'i', c, id)) else { return Ok(()) };
     let Some(mut t) = l.get(LAUNCH, &lk)?.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Ok(()) };
-    let n = t["minted"].as_u64().unwrap_or(0);
-    let open = t["start"].as_u64().is_none_or(|s| h as u64 >= s) && t["end"].as_u64().is_none_or(|e| h as u64 <= e);
+    let (minted, supply) = (t["minted"].as_u64().unwrap_or(0), t["supply"].as_u64().unwrap_or(0));
     let mut ak = pre_key(b'a', c, lid).unwrap_or_default();
     ak.extend_from_slice(holder.as_bytes());
     let mine: u64 = l.get(MINT, &ak)?.and_then(|b| std::str::from_utf8(&b).ok()?.parse().ok()).unwrap_or(0);
-    let pay = t["pay"].as_str().unwrap_or("").to_string();
-    if !open || n >= t["supply"].as_u64().unwrap_or(0) || t["per"].as_u64().is_some_and(|p| mine >= p) || paid(&pay) < t["price"].as_u64().unwrap_or(u64::MAX) {
+    let slot = t["slots"].as_str().is_some_and(|tx| spends(tx, supply));
+    if launchpad::check(&t, h, mine, paid(t["pay"].as_str().unwrap_or("")), slot).is_err() {
         return Ok(());
     }
+    let read = |j: u64| -> Result<Option<u64>> { Ok(l.get(MINT, &pos_key(c, lid, j))?.and_then(|b| Some(u32::from_be_bytes(b.as_slice().try_into().ok()?) as u64))) };
+    let n = launchpad::take(seed, minted, supply, read, |j, item| l.put(MINT, &pos_key(c, lid, j), &(item as u32).to_be_bytes()))?;
     let mut nk = pre_key(b'n', c, lid).unwrap_or_default();
     nk.extend_from_slice(&(n as u32).to_be_bytes());
     l.put(MINT, &nk, id.as_bytes())?;
-    l.put(MINT, &ik, json!({"l": lid, "n": n}).to_string().as_bytes())?;
+    l.put(MINT, &ik, json!({"l": lid, "n": n, "k": minted}).to_string().as_bytes())?;
     l.put(MINT, &ak, (mine + 1).to_string().as_bytes())?;
-    t["minted"] = json!(n + 1);
+    t["minted"] = json!(minted + 1);
     l.put(LAUNCH, &lk, t.to_string().as_bytes())
+}
+
+/// Items of a launch not minted yet, at most `most` (a few to show; which one a mint gets is the block's pick).
+pub fn not_minted(db: &ChainDb, c: u16, lid: &str, most: usize) -> Vec<u64> {
+    let Some(t) = launch_info(db, c, lid) else { return Vec::new() };
+    let read = |j: u64| -> std::result::Result<Option<u64>, ()> { Ok(get(db, c, MINT, &pos_key(c, lid, j)).and_then(|b| Some(u32::from_be_bytes(b.as_slice().try_into().ok()?) as u64))) };
+    launchpad::not_minted(t["minted"].as_u64().unwrap_or(0), t["supply"].as_u64().unwrap_or(0), most, read).unwrap_or_default()
 }
 
 /// A launch's terms and count: {id, c, items, supply, price, pay, per, start, end, by, h, minted}.

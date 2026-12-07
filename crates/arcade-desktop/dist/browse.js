@@ -286,11 +286,12 @@
       if (stale()) return;
       const left = t.supply - t.minted, next = (t.tip || 0) + 1;
       const shut = t.start != null && next < t.start ? `opens at block ${fmtN(t.start)}` : t.end != null && next > t.end ? `closed at block ${fmtN(t.end)}` : null;
-      const pic = h("div", { class: "b-mint-pic" });
-      if (left > 0) drawItem(pic, t.items, t.minted);
+      // No "next item": the block picks one from those left. A few of those left, to show what's in it.
+      const pics = h("div", { class: "b-mint-mine" });
+      for (const n of (t.sample || []).slice(0, 6)) { const d = h("div", { class: "b-mint-pic small" }); pics.append(d); drawItem(d, t.items, n); }
       const msg = h("p", { class: "faint" });
       const review = h("div", { class: "b-mint-review" });
-      const go = h("button", { class: "primary", disabled: left <= 0 || !!shut || !me }, left <= 0 ? "All minted" : shut ? `Minting ${shut}` : `Mint #${t.minted} · ${units(t.price)}`);
+      const go = h("button", { class: "primary", disabled: left <= 0 || !!shut || !me }, left <= 0 ? "All minted" : shut ? `Minting ${shut}` : `Mint one · ${units(t.price)}`);
       go.onclick = async () => {
         go.disabled = true; msg.textContent = "Building it…"; review.replaceChildren();
         try {
@@ -298,7 +299,7 @@
           msg.textContent = "";
           const send = h("button", { class: "primary" }, "Send"), no = h("button", {}, "Cancel");
           review.replaceChildren(
-            h("div", {}, `Item #${q.next} of ${fmtN(q.supply)} (the number is settled when a block takes it)`),
+            h("div", {}, `One of ${fmtN(q.left)} left, picked by the block that takes it: nobody knows which until then`),
             h("div", {}, `Pay ${units(q.price)} to `, h("span", { class: "mono", title: q.pay }, shortId(q.pay))),
             h("div", { class: "faint" }, `Network fee about ${units(q.fee)} · the item comes to this arcade's wallet`),
             h("div", { class: "b-mint-row" }, send, no));
@@ -318,7 +319,7 @@
       box.replaceChildren(h("h4", {}, "Mint"),
         h("div", { class: "faint" }, `${fmtN(t.minted)} of ${fmtN(t.supply)} minted · ${units(t.price)} each${t.per ? ` · at most ${t.per} an address` : ""}`),
         h("div", { class: "faint" }, "Paid to ", h("span", { class: "mono", title: t.pay }, shortId(t.pay)), t.pay === t.by ? " (the maker)" : ""),
-        left > 0 ? h("div", { class: "faint" }, "Next up:") : "", pic, go, review, msg,
+        left > 0 && (t.sample || []).length ? [h("div", { class: "faint" }, `Some of the ${fmtN(left)} left (you get one the block picks):`), pics] : "", go, review, msg,
         !me ? h("p", { class: "faint" }, "Minting needs this arcade's ARCADE wallet (ARCADE testnet installed here).") : "",
         mine.length ? [h("div", { class: "faint" }, `Yours: ${mine.length}`), mineList] : "");
     })();

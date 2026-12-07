@@ -393,38 +393,55 @@ fn launches_and_mints() {
     let mint = format!(r#"{{"p":"mint","l":"{launch}"}}"#);
     let minting = |coin: Hash256, who: u8, paid: u64| tx(&[(coin, 0)], &[(546, p2pkh(who)), (paid, p2pkh(ann)), (0, item("application/json", &mint))], 0);
 
-    // Cat mints (item 0), underpays (nothing), mints again (item 1), and a third time (over `per`: nothing).
+    // Cat mints, underpays (nothing), mints again, and a third time (over `per`: nothing). Each mint that counts gets
+    // an item the block picks from those left: sha256(block hash ‖ txid).
     let m0 = minting(coins[2], cat, 1000);
     let under = minting(coins[4], cat, 999);
     c.mine(200, &[m0.clone(), under.clone()]);
+    let first = arcade_ledger::launchpad::position(&arcade_ledger::launchpad::seed(&c.tip.0, &m0.txid.0), 0, 3);
     let m1 = minting(coins[6], cat, 1000);
     c.mine(200, &[m1.clone()]);
     let over = minting(coins[9], cat, 1000);
     c.mine(200, &[over.clone()]);
     let id = |t: &Tx| format!("{}i0", t.txid.to_hex());
-    assert_eq!(arcnames::mint_of(&c.db, n, &id(&m0)), Some((launch.clone(), 0)));
-    assert_eq!(arcnames::mint_of(&c.db, n, &id(&m1)), Some((launch.clone(), 1)));
+    let n_of = |c: &Chain, t: &Tx| arcnames::mint_of(&c.db, n, &id(t)).map(|(l, n)| (l == launch).then_some(n)).flatten();
+    assert_eq!(n_of(&c, &m0), Some(first), "the first mint's item is the block's pick");
+    assert!(n_of(&c, &m1).is_some_and(|x| x != first && x < 3));
     assert!(arcnames::mint_of(&c.db, n, &id(&under)).is_none(), "paid too little");
     assert!(arcnames::mint_of(&c.db, n, &id(&over)).is_none(), "over the per-address limit");
+    assert_eq!(arcnames::not_minted(&c.db, n, &launch, 10).len(), 1);
 
     // A mint whose "payment" is its own coin pays nothing.
     let own = tx(&[(coins[5], 0)], &[(1000, p2pkh(ann)), (0, item("application/json", &mint))], 0);
-    // Bob mints the last (item 2); Dan comes after the last: nothing.
+    // Bob mints the last; Dan comes after the last: nothing.
     let m2 = minting(coins[3], bob, 1500);
     c.mine(200, &[own.clone(), m2.clone()]);
     assert!(arcnames::mint_of(&c.db, n, &id(&own)).is_none(), "the mint's own coin isn't a payment");
-    assert_eq!(arcnames::mint_of(&c.db, n, &id(&m2)), Some((launch.clone(), 2)));
+    let mut got = vec![n_of(&c, &m0).unwrap(), n_of(&c, &m1).unwrap(), n_of(&c, &m2).unwrap()];
+    got.sort();
+    assert_eq!(got, vec![0, 1, 2], "every item once");
+    assert!(arcnames::not_minted(&c.db, n, &launch, 10).is_empty());
     let late = minting(coins[7], dan, 1000);
     c.mine(200, &[late.clone()]);
     assert!(arcnames::mint_of(&c.db, n, &id(&late)).is_none(), "all minted");
     let t = arcnames::launch_info(&c.db, n, &launch).unwrap();
     assert_eq!((t["minted"].as_u64(), t["supply"].as_u64(), t["by"].as_str()), (Some(3), Some(3), Some(c.addr(ann).as_str())));
 
-    // A mint is held like a name: Cat sends item 0 to Dan.
+    // Winding the last mint's block back puts its item back; mining it again takes it again (the only one left).
+    let before = n_of(&c, &m2);
+    c.undo();
+    c.undo();
+    assert!(n_of(&c, &m2).is_none());
+    assert_eq!(arcnames::not_minted(&c.db, n, &launch, 10), vec![before.unwrap()]);
+    c.mine(200, &[own.clone(), m2.clone()]);
+    assert_eq!(n_of(&c, &m2), before);
+
+    // A mint is held like a name: Cat sends m0 to Dan.
     let send = tx(&[(m0.txid, 0)], &[(546, p2pkh(dan))], 0);
     c.mine(200, &[send]);
     let all = arcnames::mints(&c.db, n, &launch, 0, 10);
-    assert_eq!(all.iter().map(|v| v["owner"].as_str().unwrap().to_string()).collect::<Vec<_>>(), vec![c.addr(dan), c.addr(cat), c.addr(bob)]);
+    let owner_of = |t: &Tx| all.iter().find(|v| v["id"] == id(t).as_str()).and_then(|v| v["owner"].as_str().map(String::from));
+    assert_eq!((owner_of(&m0), owner_of(&m1), owner_of(&m2)), (Some(c.addr(dan)), Some(c.addr(cat)), Some(c.addr(bob))));
     assert_eq!(arcnames::mints(&c.db, n, &launch, 2, 10).len(), 1);
 
     // A second launch of the same collection means nothing.

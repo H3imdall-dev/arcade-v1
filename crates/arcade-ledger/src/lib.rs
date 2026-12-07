@@ -14,6 +14,7 @@ pub mod dproto;
 pub mod engine;
 pub mod extract;
 pub mod index;
+pub mod launchpad;
 pub mod maps;
 pub mod market;
 pub mod messages;
