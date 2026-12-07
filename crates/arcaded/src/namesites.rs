@@ -633,6 +633,15 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
     out["claim"] = said["claim"].clone();
     // Another arcade's word (holder, claim and record alike) is told as such.
     out["looked_up_by"] = looked_up_by(said);
+    // A deploy (v2, over Arcade inscriptions): its files are served in place under /site/ (deploy_reply), by path.
+    if said["site"]["kind"] == "deploy" {
+        out["chain_key"] = json!(p.key);
+        out["kind"] = json!("deploy");
+        out["deploy"] = said["site"]["id"].clone();
+        out["history"] = said["history"].clone();
+        out["url"] = json!(format!("/site/{}/{}{path}", quote(p.net), quote(&name)));
+        return (200, out, None);
+    }
     if said["page"].is_null() {
         out["detail"] = json!(format!("{name} has no site yet."));
         return (404, out, None);
