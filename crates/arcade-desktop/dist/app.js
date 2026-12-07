@@ -509,11 +509,28 @@ const shortAddr = (a) => (a && a.length > 20 ? a.slice(0, 10) + "…" + a.slice(
 // Base units ("1234500", 3 decimals) as "1,234.5".
 function units(s, dec) {
   s = String(s || "0").replace(/^0+(?=\d)/, "");
+  // Not a number (an answer from the mesh can say anything): shown as unknown, never thrown (BigInt would, and the
+  // whole pane failed to draw).
+  if (!/^\d+$/.test(s)) return "?";
+  dec = Number(dec);
+  dec = Number.isInteger(dec) && dec > 0 && dec <= 40 ? dec : 0;
   if (!dec) return BigInt(s).toLocaleString();
   const p = s.padStart(dec + 1, "0");
   const whole = BigInt(p.slice(0, -dec)).toLocaleString(), frac = p.slice(-dec).replace(/0+$/, "");
   return frac ? `${whole}.${frac}` : whole;
 }
+// A dune's symbol, as decoration only (docs/DUNES.md): one character its etcher chose, the same for as many dunes as
+// like ("$" is anyone's). An amount is always said with the dune's name. Shown only when it is one plain visible
+// sign: not a control or format character (U+202E turns the text after it around), not a digit or other number
+// character (it would read as part of the amount), not a space or a combining mark.
+function duneSym(s) {
+  const c = typeof s === "string" ? [...s] : [];
+  return c.length === 1 && !/[\p{C}\p{Z}\p{M}\p{N}]/u.test(c[0]) ? c[0] : "";
+}
+// A dune row an answer gave (this arcade's index, or the mesh's): an id, and an amount that is a number.
+const duneOk = (d) => !!d && typeof d.id === "string" && /^\d+$/.test(String(d.amount));
+// The sign in a dune's round icon: its symbol when plain, else its name's first letter.
+const duneIcon = (d) => duneSym(d.symbol) || String(d.spaced_name || "?")[0];
 // The Explorer tab at a page; with `chain`, on that chain (the Inscribe tab's View on explorer). Its Back returns to
 // the tab it was opened from (the Wallet's inscriptions, say), scrolled where it was.
 function openExplorer(page, id, chain) {
@@ -622,7 +639,7 @@ async function drawTokenSends(ch) {
   $("w-tsends").replaceChildren(...jobs.map((j) => h("div", { class: "wl-row" }, h("span", { class: "ic" }, (j.tick || "?")[0].toUpperCase()),
     h("div", { class: "mid" }, h("div", {}, `${j.amount} ${j.tick} to ${shortAddr(j.to)}`), h("div", { class: "s" }, says[j.step] || j.step, j.last ? ` · ${j.last}` : "")),
     h("span", { class: "amt" }, j.step === "done" ? "✓" : "…"))),
-    ...dsends.map((s) => h("div", { class: "wl-row" }, h("span", { class: "ic" }, s.symbol || (s.spaced_name || "?")[0]),
+    ...dsends.map((s) => h("div", { class: "wl-row" }, h("span", { class: "ic" }, duneIcon(s)),
       h("div", { class: "mid" }, h("div", {}, `${s.total} ${s.spaced_name || s.dune} to ${(s.recipients || []).map((r) => shortAddr(r.to)).join(", ")}`),
         h("div", { class: "s" }, s.state === "confirmed" ? `confirmed in block ${num(s.height)}` : s.state === "pending" ? "sent; waiting for a block" : "not seen in the pool or a block")),
       h("span", { class: "amt" }, s.state === "confirmed" ? "✓" : "…"))));
@@ -687,7 +704,7 @@ function drawCard(ch) {
     if (ledgerChain(ch.key)) for (const t of v.ledger_tokens || []) if (Number(t.units) > 0) assets.push([`lt:${t.propertyid}`, `${t.name || "Arcade token #" + t.propertyid} (arcade token)`]);
     if (T20_NAMES[ch.key]) for (const t of v.tokens || []) if (t.overall !== "0") assets.push([`t20:${t.tick}`, `${t.tick} (${T20_NAMES[ch.key]})`]);
     // Dunes (Dogecoin, docs/DUNES.md): from address 0, by dunes.send.
-    if (w.index === 0) for (const d of v.dunes || []) if (d.amount !== "0") assets.push([`dune:${d.id}`, `${d.spaced_name || d.id} (Dunes)`]);
+    if (w.index === 0) for (const d of (v.dunes || []).filter(duneOk)) if (d.amount !== "0") assets.push([`dune:${d.id}`, `${d.spaced_name || d.id} (Dunes)`]);
   }
   // An arcade inscription (a game item) picked with its Send button (pickLins): sent on its own.
   if (W.linsPick && W.linsPick.chain === ch.key && v && w.own) assets.push([`li:${W.linsPick.txid}`, `Arcade inscription #${num(W.linsPick.n)}`]);
@@ -754,13 +771,18 @@ async function reviewDune(ch, sm) {
   try {
     const args = { chain: ch.key, dune: id, recipients };
     const r = await api("dunes.send", { ...args, send: false });
-    pendingSend = { cmd: "dunes.send", args };
-    const unit = r.symbol || r.spaced_name;
+    // client_ref: pressing Send again after a timeout answers the first send; nothing is signed twice (receipts.rs).
+    pendingSend = { cmd: "dunes.send", args: { ...args, client_ref: `ui-dune-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}` } };
+    // The amount is said with the dune's name and id, never its symbol alone: a symbol is one character anyone may
+    // pick ("Send 100 $ to ..." named no dune at all).
+    const unit = `${r.spaced_name || r.dune} (${r.dune})`;
     const back = (r.back_to_wallet || []).map((b) => `${b.amount} ${b.spaced_name || b.id}`).join(", ");
+    const left = r.left_out || [];
     $("w-confirm-text").replaceChildren(
       ...r.recipients.map((x) => h("div", {}, `Send ${x.amount} ${unit} to ${x.to}`)),
       h("div", { class: "s" }, `${r.recipients.length} output${r.recipients.length === 1 ? "" : "s"} of ${coins(r.postage, ch.key)} each · network fee ${coins(r.fee, ch.key)}`),
-      h("div", { class: "s" }, back ? `Back to this wallet: ${back}` : "Nothing of it comes back: every unit is sent"));
+      h("div", { class: "s" }, back ? `Back to this wallet: ${back}` : "Nothing of it comes back: every unit is sent"),
+      left.length ? h("div", { class: "s" }, `Not spent: ${left.map((l) => `${l.amount} on a coin ${l.why}`).join("; ")}`) : null);
     $("w-confirm").hidden = false; msg(sm, "");
   } catch (e) { msg(sm, e.message, "bad"); }
 }
@@ -811,9 +833,10 @@ function assetChanged() {
   $("w-amt").hidden = $("w-amt-unit").hidden = a.startsWith("ord:") || a.startsWith("li:");
   const lt = a.startsWith("lt:") && (W.tokens.ledger_tokens || []).find((t) => `lt:${t.propertyid}` === a);
   const du = a.startsWith("dune:") && (W.tokens.dunes || []).find((d) => `dune:${d.id}` === a);
-  $("w-amt-unit").textContent = dd ? "USD" : a.startsWith("t20:") ? a.slice(4) : lt ? (lt.name || "units") : du ? (du.symbol || du.spaced_name) : TICKERS[picked().key] || "";
-  if (du) $("w-to").placeholder = `${picked().name} address (several: "address amount", one per comma)`;
-  $("w-to").placeholder = dd ? (picked().key === "dgbtest" ? "TD... address" : "DD... address") : `${picked().name} address`;
+  $("w-amt-unit").textContent = dd ? "USD" : a.startsWith("t20:") ? a.slice(4) : lt ? (lt.name || "units") : du ? (du.spaced_name || du.id) : TICKERS[picked().key] || "";
+  // (A dune's hint for several recipients was written here and then overwritten by the next line.)
+  $("w-to").placeholder = du ? `${picked().name} address (several: "address amount", one per comma)`
+    : dd ? (picked().key === "dgbtest" ? "TD... address" : "DD... address") : `${picked().name} address`;
 }
 
 function drawPane(ch) {
@@ -865,10 +888,11 @@ function drawPane(ch) {
     const subBar = () => h("div", { class: "x-types" }, [["drc20", "DRC-20"], ["dunes", "Dunes"]].map(([k, l]) =>
       h("button", { type: "button", class: "chip-btn" + ((W.tokSub || "drc20") === k ? " on" : ""), onclick: () => { W.tokSub = k; drawPane(ch); } }, l)));
     if (subs && W.tokSub === "dunes") {
-      const rows = (v.dunes || []).filter((d) => d.amount !== "0").map((d) => h("div", { class: "wl-row click", onclick: () => openExplorer("dune", d.id) },
-        h("span", { class: "ic" }, d.symbol || (d.spaced_name || "?")[0]),
-        h("div", { class: "mid" }, h("div", {}, d.spaced_name || d.id), h("div", { class: "s" }, `${d.id} · on ${d.coins} coin${d.coins === 1 ? "" : "s"}`)),
-        h("span", { class: "amt" }, `${units(d.amount, d.divisibility)} ${d.symbol || ""}`.trim()),
+      // The amount stands beside the dune's name and id; its symbol is only the icon (duneSym).
+      const rows = (v.dunes || []).filter(duneOk).filter((d) => d.amount !== "0").map((d) => h("div", { class: "wl-row click", onclick: () => openExplorer("dune", d.id) },
+        h("span", { class: "ic" }, duneIcon(d)),
+        h("div", { class: "mid" }, h("div", {}, d.spaced_name || d.id), h("div", { class: "s" }, `${d.id} · on ${num(Number(d.coins) || 0)} coin${Number(d.coins) === 1 ? "" : "s"}`)),
+        h("span", { class: "amt" }, units(d.amount, d.divisibility)),
         w && w.own && w.index === 0 ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickDune(d); } }, "Send") : ""));
       const lagging = v.dunes && v.dunes_tip != null && (v.dunes_indexed_to == null || v.dunes_tip - v.dunes_indexed_to > 6);
       // From the mesh (docs/DUNES.md): no Dunes index here, or this arcade's still catching up.
@@ -886,7 +910,7 @@ function drawPane(ch) {
         const recent = (list || []).filter((s) => s.state !== "confirmed" || Date.now() / 1000 - s.at < 7 * 86400).slice(0, 10);
         if (!recent.length) return;
         sendBox.replaceChildren(h("h3", {}, "Your dune sends"), ...recent.map((s) => h("div", { class: "wl-row click", onclick: () => openExplorer("tx", s.txid) },
-          h("span", { class: "ic" }, s.symbol || (s.spaced_name || "?")[0]),
+          h("span", { class: "ic" }, duneIcon(s)),
           h("div", { class: "mid" }, h("div", {}, `${s.total} ${s.spaced_name || s.dune} to ${(s.recipients || []).map((r) => shortAddr(r.to)).join(", ")}`),
             h("div", { class: "s" }, s.state === "confirmed" ? `confirmed in block ${num(s.height)} · ${num(s.confirmations || 1)} confirmation${s.confirmations === 1 ? "" : "s"}` : s.state === "pending" ? "pending: waiting for a block" : "not seen in the pool or a block (dropped or replaced?)")),
           h("span", { class: "amt" }, s.state === "confirmed" ? "✓" : "…"))));
@@ -1505,7 +1529,9 @@ $("w-review").addEventListener("click", async () => {
       pendingSend = { cmd: "ord.send", args: { chain: ch.key, inscription, to } };
       $("w-confirm-text").replaceChildren(
         h("div", {}, `Send inscription ${W.ordPick ? "#" + num(W.ordPick.n) : r.inscription} to ${r.to}`),
-        h("div", { class: "s" }, `its coin (${coins(r.value, ch.key)}) goes with it · network fee ${coins(r.fee, ch.key)}${r.kind_label && r.kind !== "legacy" ? ` · from your ${r.kind_label} address` : ""}`));
+        h("div", { class: "s" }, `its coin (${coins(r.value, ch.key)}) goes with it · network fee ${coins(r.fee, ch.key)}${r.kind_label && r.kind !== "legacy" ? ` · from your ${r.kind_label} address` : ""}`),
+        // (On Dogecoin: when nobody could check the coin for dunes, which would go with it. docs/DUNES.md)
+        cautionLine(r.caution));
       $("w-confirm").hidden = false; msg(sm, "");
     } catch (e) { msg(sm, e.message, "bad"); }
     return;

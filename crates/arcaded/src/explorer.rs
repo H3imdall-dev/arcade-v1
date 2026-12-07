@@ -2012,7 +2012,14 @@ fn tx(x: &Ctx, id: &str) -> R {
     }).collect();
     let mut outputs: Vec<Value> = t.outputs.iter().enumerate().map(|(k, o)| out_json(x, &txid, k as u32, o.value, &o.script_pubkey)).collect();
     // Dunes (docs/DUNES.md): the dunestone read for people, and the dunes each unspent output holds.
-    let dunestone = if x.has("dunes") { dunes::decode_json(&t) } else { None };
+    let mut dunestone = if x.has("dunes") { dunes::decode_json(&t) } else { None };
+    // Each edict of a dune the index here knows, with its name and decimals: a page shows "12.5 NAME", not the raw
+    // base units beside amounts that are scaled (review of PR 105, 2026-12-07).
+    for e in dunestone.as_mut().and_then(|s| s["edicts"].as_array_mut()).into_iter().flatten() {
+        let Some(en) = e["id"].as_str().and_then(dunes::parse_id).filter(|id| *id != 0).and_then(|id| dunes::entry(&x.node.chain, x.c(), id)) else { continue };
+        e["spaced_name"] = json!(dunes::spaced_name(en.dune, en.spacers));
+        e["divisibility"] = json!(en.divisibility);
+    }
     if x.has("dunes") {
         for (k, o) in outputs.iter_mut().enumerate() {
             let held = dunes::balances_on(&x.node.chain, x.c(), &OutPoint { txid, vout: k as u32 });

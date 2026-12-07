@@ -434,11 +434,15 @@
     return h("div", { class: "x-types" }, [["tokens", (sum.protocol || "tokens").toUpperCase()], ["dunes", "Dunes"]].map(([k, l]) =>
       h("button", { type: "button", class: "chip-btn" + (cur === k ? " on" : ""), onclick: () => go(k) }, l)));
   }
-  const duneAmt = (v, d) => `${units(v, d.divisibility)} ${d.symbol || "¤"}`;
+  // An amount of a dune is said with the dune's name (or id), never its symbol: a symbol is one character anyone
+  // may pick, the same for many dunes. The symbol is decoration beside a name (app.js duneSym: plain signs only).
+  const duneAmt = (v, d) => `${units(v, d.divisibility ?? 0)} ${d.spaced_name || d.id || ""}`.trim();
+  const duneName = (d) => { const s = duneSym(d.symbol); return `${d.spaced_name || d.id}${s ? " " + s : ""}`; };
   function duneTable(list) {
     if (!list.length) return h("div", { class: "x-empty" }, "No dunes etched yet.");
-    return table([["Dune"], ["Id"], ["Supply", 1], ["Mints", 1], ["Holders", 1], ["Mint"]], list.map((d) => ({ go: () => go("dune", d.id),
-      cells: [[h("b", {}, `${d.spaced_name}${d.symbol ? " " + d.symbol : ""}`)], [h("span", { class: "mono faint" }, d.id)], [units(d.supply, d.divisibility), 1],
+    // ("Coins": how many coins hold it. One address may hold many, so it is not a count of holders.)
+    return table([["Dune"], ["Id"], ["Supply", 1], ["Mints", 1], ["Coins holding it", 1], ["Mint"]], list.map((d) => ({ go: () => go("dune", d.id),
+      cells: [[h("b", {}, duneName(d))], [h("span", { class: "mono faint" }, d.id)], [units(d.supply, d.divisibility), 1],
         [d.terms && d.terms.cap ? `${fmt(Number(d.mints))} / ${d.terms.cap}` : fmt(Number(d.mints)), 1], [d.holders != null ? fmt(d.holders) : "", 1],
         [d.mint_open ? h("span", { class: "chip" }, "open") : h("span", { class: "faint" }, d.terms ? "closed" : "—")]] })));
   }
@@ -466,23 +470,24 @@
     const m = /^(.*)\|p(\d+)$/s.exec(arg || "");
     const id = m ? m[1] : arg, size = 25, pg = m ? Math.max(1, Number(m[2])) : 1;
     const d = await xapi("explorer.dune", { chain: chain.key, id });
-    const t = d.terms, amt = (v) => duneAmt(v, d);
+    // (On the dune's own page an amount is a number of it: the page's heading names it.)
+    const t = d.terms, amt = (v) => units(v, d.divisibility ?? 0);
     const pgr = (total) => total > size ? pager(total, size, pg, "dune", null, null, (p) => (p > 1 ? `${id}|p${p}` : id)) : "";
-    const tabs = h("div", { class: "x-types" }, [["holders", `Holders · ${fmt(d.holders)}`], ["activity", "Activity"]].map(([k, l]) =>
+    const tabs = h("div", { class: "x-types" }, [["holders", `Coins holding it · ${fmt(d.holders)}`], ["activity", "Activity"]].map(([k, l]) =>
       h("button", { type: "button", class: "chip-btn" + (duneTab === k ? " on" : ""), onclick: () => { duneTab = k; go("dune", id, false); } }, l)));
     let body;
     if (duneTab === "holders") {
       const r = await xapi("explorer.dune_holders", { chain: chain.key, id: d.id, offset: (pg - 1) * size, n: size });
       body = r.items.length ? h("div", {}, pgr(r.total), table([["Holder"], ["Coin"], ["Amount", 1]], r.items.map((x) => ({ go: x.owner ? () => go("address", x.owner) : null,
         cells: [[addrLink(x.owner, x.tag)], [link(short(`${x.txid}:${x.vout}`, 10, 6), "tx", x.txid, "mono")], [amt(x.amount), 1]] }))), pgr(r.total))
-        : h("div", { class: "x-empty" }, pg > 1 ? "No holders on this page." : "Nobody holds any.");
+        : h("div", { class: "x-empty" }, pg > 1 ? "No coins on this page." : "No coin holds any.");
     } else {
       const r = await xapi("explorer.dune_events", { chain: chain.key, id: d.id, offset: (pg - 1) * size, n: size });
       // This wallet's sends of this dune still waiting for a block, above the chain's events (dunes.sends: this
       // arcade's own wallet only, never part of a mesh answer).
       const mine = pg === 1 ? (await api("dunes.sends", { chain: chain.key, dune: d.id }).catch(() => [])).filter((s) => s.state !== "confirmed") : [];
       const pend = mine.length ? h("div", {}, h("h3", { class: "x-h2" }, "Your sends waiting for a block"), table([["State"], ["To"], ["Txid"], ["Amount", 1]], mine.map((s) => ({ go: () => go("tx", s.txid),
-        cells: [[h("span", { class: "chip" }, s.state)], [(s.recipients || []).map((x) => short(x.to, 8, 6)).join(", ")], [h("span", { class: "mono" }, short(s.txid, 14, 8))], [`${s.total} ${d.symbol || "¤"}`, 1]] })))) : "";
+        cells: [[h("span", { class: "chip" }, s.state)], [(s.recipients || []).map((x) => short(x.to, 8, 6)).join(", ")], [h("span", { class: "mono" }, short(s.txid, 14, 8))], [String(s.total), 1]] })))) : "";
       const who = (a) => a ? addrLink(a) : h("span", { class: "faint" }, "—");
       body = r.items.length ? h("div", {}, pend, pgr(r.total), table([["Event"], ["Block"], ["Time"], ["From"], ["To"], ["Txid"], ["Amount", 1]], r.items.map((x) => ({ go: () => go("tx", x.txid),
         cells: [[h("span", { class: "chip" }, x.kind)], [fmt(x.height)], [h("span", { class: "faint" }, stamp(x.time))], [x.kind === "transfer" ? who(x.from) : ""], [x.kind === "transfer" ? who(x.to) : ""],
@@ -491,7 +496,7 @@
     }
     const win = t ? `${d.mint_start != null ? "from block " + fmt(d.mint_start) : "from its etching"}${d.mint_end != null ? " until block " + fmt(d.mint_end) : ", no end"}` : null;
     return h("div", {}, crumbs(link("Tokens", "tokens"), link("Dunes", "dunes"), d.spaced_name),
-      head(`${d.spaced_name}${d.symbol ? " " + d.symbol : ""}`, d.mint_open ? pill("mint open", true) : pill(t ? "mint closed" : "no open mint")),
+      head(duneName(d), d.mint_open ? pill("mint open", true) : pill(t ? "mint closed" : "no open mint")),
       kv([["Id", h("span", { class: "mono" }, d.id)], ["Number", `#${fmt(d.number)}`], ["Supply", amt(d.supply)], ["Premine", amt(d.premine)], ["Minted", amt(d.minted)],
         ["Burned", amt(d.burned)], ["Circulating", amt(d.circulating)], ["Mints", t && t.cap ? `${fmt(Number(d.mints))} of ${t.cap}` : fmt(Number(d.mints))],
         t && t.limit && ["Per mint", amt(t.limit)], win && ["Mint window", win], d.mint_why && ["Mint now", d.mint_why], ["Divisibility", String(d.divisibility)],
@@ -606,8 +611,13 @@
   function duneStone(s) {
     if (s.cenotaph) return h("span", { class: "chip" }, "cenotaph: the dunes it spends burn");
     const parts = [];
-    if (s.etching) parts.push(`etches ${s.etching.spaced_name || "a dune (reserved name)"}${s.etching.premine ? `, premine ${s.etching.premine}` : ""}`);
-    for (const e of s.edicts) parts.push(e.kind === "mint" ? `mints ${e.id}` : e.kind === "etched" ? `${e.amount} of the new dune to output ${e.output}` : `${e.amount} of ${e.id} to output ${e.output}`);
+    // Amounts in the dune's own decimals where they are known (the etching's own; a dune the index here knows:
+    // explorer.tx names it); otherwise said to be base units, never left looking like a scaled amount.
+    const ed = s.etching ? s.etching.divisibility ?? 0 : null;
+    const of = (e) => e.divisibility != null ? `${units(e.amount, e.divisibility)} ${e.spaced_name || e.id}` : `${fmt(e.amount)} base units of ${e.id}`;
+    if (s.etching) parts.push(`etches ${s.etching.spaced_name || "a dune (reserved name)"}${s.etching.premine ? `, premine ${units(s.etching.premine, ed)}` : ""}`);
+    for (const e of s.edicts || []) parts.push(e.kind === "mint" ? `mints ${e.spaced_name || e.id}`
+      : e.kind === "etched" ? `${ed != null ? units(e.amount, ed) : `${fmt(e.amount)} base units`} of the new dune to output ${e.output}` : `${of(e)} to output ${e.output}`);
     if (s.pointer != null) parts.push(`the rest to output ${s.pointer}`);
     return h("span", {}, parts.join(" · ") || "no edicts");
   }
