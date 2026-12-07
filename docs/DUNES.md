@@ -142,19 +142,32 @@ commit naming a segment that isn't on the list would have the owner's whole batc
 
 ## Coins holding dunes stay out of plain sends
 
-On Dogecoin, `ordsafe::verdicts` also asks the dunes index (`dune_verdicts`) and keeps the most careful answer. A coin
-is held back from ordinary sends, swaps and picks when:
+On Dogecoin, `ordsafe::views` also asks the dunes index (`dune_views`) and keeps the most careful answer. For each
+coin (`ordsafe::dune_view`):
 
-1. **It holds dunes** (a `dune.v2.out` row).
-2. **It comes from a waiting transaction that may carry dunes**: one with a dunestone, or one spending a coin that
-   holds dunes.
-3. **The index is kept but hasn't read the coin's block** (a coin from 5,084,000 on): held whatever its size.
+1. **This arcade's own word stands.** A coin its Dunes index has read (an `out` row or none), or a waiting
+   transaction it can see (one with a dunestone, or spending a coin that holds dunes, makes coins that hold dunes).
+2. **"Holds dunes" is believed from any one arcade** keeping the index (`explorer.dune_outpoints`), and when arcades
+   disagree: the coin stays out.
+3. **"Holds none" from the mesh** is never taken where the Dunes index is kept here (this arcade waits for its own
+   index). Where it isn't kept, it frees a coin only from two independent arcades that agree.
+4. **A coin nobody could check** follows the inscriptions' size rule: dunes sit on coins of 0.001 DOGE, so a coin of
+   0.01 or less stays out, and a bigger one is spent with a caution in the send's preview (grey: nobody could tell,
+   with how far the index here has read; yellow: one arcade said it holds none). A bigger coin that does hold dunes
+   and that nobody could check can so go out in a plain send: the price of not freezing a wallet while the index builds.
 
-Where the index isn't kept at all, a coin nobody can check follows the inscriptions' size rule (held at 0.01 or less).
-Dune coins carry 0.001 DOGE, so they stay held. An arcade without the index can ask one that has it
-(`explorer.dune_outpoints`).
+Coin control shows "dunes · locked" for a coin holding dunes and "may hold dunes · locked" (status `dunes_unchecked`)
+for a small coin nobody could check. A `wallet.send` that comes up short says how many coins are kept back for dunes
+and where the index stands ("the Dunes index here has read to block X of Y"). Only `dunes.send` spends a coin holding
+dunes.
 
-Coin control marks such coins "dunes · locked". Only `dunes.send` spends them.
+The mesh is asked once a call, never about a coin whose answer couldn't change anything (a small coin where the index
+is kept here), and what was heard, "nobody could tell" included, is kept 5 minutes per coin. The walk back through
+waiting transactions works each one out once and reads at most 20,000 a call; past that a coin is unknown.
+
+`ord.send` sends an inscription's coin whole. When that coin also holds dunes it is refused, naming them, unless
+`with_dunes: true` (the desktop has no button for that yet); when nobody could check the coin, the preview says so. A
+swap doesn't lock such a coin.
 
 ## Commands
 
@@ -172,7 +185,7 @@ Coin control marks such coins "dunes · locked". Only `dunes.send` spends them.
 
 ## Sending (`dunes.send`)
 
-`dunes.send {dune, to, amount | recipients: [{to, amount}], all?, send?}` sends from this wallet. Without `send`, it
+`dunes.send {dune, to, amount | recipients: [{to, amount}], all?, send?, client_ref?}` sends from this wallet. Without `send`, it
 only builds the transaction and previews it.
 
 The transaction uses the same layout as `dunes-cli`'s multi-send:
@@ -184,11 +197,18 @@ The transaction uses the same layout as `dunes-cli`'s multi-send:
 | 2… | One per recipient, 100,000 sat each, with edict `{id, amount, output}` |
 | last | DOGE change |
 
+- **How many recipients:** the dunestone's script must fit the 83 bytes Dogecoin nodes relay for an OP_RETURN output
+  (the whole script). 20 fit when the amounts are short, about 10 when each is like 12.5 of a dune with 8 decimals,
+  fewer for longer amounts. A list that doesn't fit is refused before anything is signed, saying how many do.
 - **Inputs:** the wallet's coins holding the dune (the fewest that cover the amount, or all of them for `all`), plus
-  fee coins that hold no dunes and no inscription. Coins that carry, or may carry, an inscription are left out.
-- **Checks before signing:** the payload must read back as built, and the index's own allocation (`apply`) over the
-  chosen inputs must show no cenotaph, nothing burned, each recipient exactly its amount, and no dunes on the DOGE
-  change. Otherwise the send is refused.
+  fee coins that hold no dunes and no inscription. A coin holding the dune is left out, and listed in `left_out` with
+  why, when it carries or may carry an inscription, is frozen in coin control, is spent by a waiting transaction, or
+  isn't read by the index yet.
+- **Checks before broadcast:** the payload must read back as built; output 0 is the dunestone, output 1 pays this
+  wallet's own script, outputs 2… pay the recipients' scripts in order, the change comes back to the wallet; and the
+  index's own allocation (`apply`) over the chosen inputs must show no cenotaph, nothing burned, each recipient
+  exactly its amount, and no dunes on the DOGE change. Otherwise the send is refused.
+- **Retries:** with `client_ref`, asking again answers the first send and signs nothing (as other sends).
 - **After broadcast:** all of a waiting send's outputs count as holding dunes until the index reads its block.
 
 ## Screens
