@@ -570,7 +570,8 @@ cmds! {
     "wallet.approve" Local "id" "Approve a request: sign and send it.";
     "wallet.deny" Local "id" "Refuse a request.";
     "apps.owner" Read "page" "arcade.owner.identity: whether this wallet created the page and still holds it.";
-    "apps.owner_send" Local "page, request" "arcade.owner.send: a page this wallet created and holds sends at once (testnet).";
+    "apps.owner_send" Local "page, request" "arcade.owner.send (v1: always asks): files a send request like /r/send; the same approval card on every network.";
+    "apps.owner_request" Local "page, id" "The answer to an owner.send request this page filed: pending, sent (txid, fee), denied, failed or expired.";
     "apps.node" Local "op, page, to?, body?, after?, limit?" "arcade.node for a page: identity, send (sealed node-to-node), sent, replies.";
     "apps.launch" Local "chain, txid" "What an app window opens: the sandboxed page URL and the card; withdrawn {reason, replaced_by} when its publisher withdrew it (it still opens).";
     "apps.publish" Wallet "file | content_b64, type, name, card?, chain?, as?, send?, client_ref?" "Inscribe an app page, its icon or any file (at most 4 MB) signed with this arcade's own wallet key, exactly as arcade-publish writes it (arcade INSC, the card as its JSON): chain defaults to ARCADE when installed or borrowed here, else Pepecoin testnet; file is a path on this computer (not over the web API); as signs with the key holding that @tag. Without send: the plan (chunks, transactions, fee, locked, balance, enough). With send: {id (first txid, served at /app/<chain>/<id>), txids, chunks, fee}; on a coin chain the pieces wait for the split's first block (state waiting; sent in the background, or ask again). Asked again (same client_ref, or the same file, type, card and chain) it finishes what is unfinished and never pays twice." => "{chain, address, tag, name, content_type, bytes, chunks, transactions, state, id, txids, fee, resumed}";

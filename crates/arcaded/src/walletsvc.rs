@@ -1271,25 +1271,28 @@ pub fn owner_identity(node: &Node, page: &str) -> Value {
     json!({"owner": owner, "creator": i["creator"], "holder": i["owner"], "network": node.params.net})
 }
 
-/// arcade.owner.send: a page this wallet created and holds sends at once (testnet only).
+/// arcade.owner.send (v1: always asks). It files a normal request, the same as POST /r/send, and the person sees
+/// the same approval card on every network. Nothing is sent here. A page this wallet created and still holds is
+/// marked own_page so the card can say so; it still asks. The window waits with owner_request.
 pub fn owner_send(node: &Node, page: &str, body: &Value) -> Result<Value, String> {
-    if owner_identity(node, page)["owner"] != true {
-        return Err("only a page this wallet created and still holds sends without asking; this one has to ask (arcade.send)".into());
-    }
-    let (code, r) = file(node, page, body);
+    let own = owner_identity(node, page)["owner"] == true;
+    let (code, mut r) = file(node, page, body);
     if code >= 400 {
         return Err(r["error"].as_str().unwrap_or("refused").to_string());
     }
     let id = r["id"].as_str().unwrap_or("").to_string();
-    // A page this wallet itself holds sends without a second card. It still signs in this process;
-    // moving that path onto the signer is the next piece of this split.
-    let mut done = approve_with(node, &id, |r| build(node, r, true))?;
-    done["own_page"] = json!(true);
-    put_req(node, &done);
-    if done["status"] != "sent" {
-        return Err(done["error"].as_str().unwrap_or("it could not be sent").to_string());
+    if own && r["status"] == "pending" {
+        r["own_page"] = json!(true);
+        put_req(node, &r);
     }
-    Ok(json!({"txid": done["txid"], "request": id, "what": done["what"], "fee": done["fee"]}))
+    Ok(json!({"request": id, "status": r["status"], "what": r["what"], "own_page": own, "asks": true,
+              "txid": r["txid"], "fee": r["fee"]}))
+}
+
+/// The answer to an owner.send request, for the window that filed it: only a request this page filed.
+pub fn owner_request(node: &Node, page: &str, id: &str) -> Result<Value, String> {
+    let r = get_req(node, id).filter(|r| r["page"] == page).ok_or("no such request from this page")?;
+    Ok(json!({"request": id, "status": r["status"], "what": r["what"], "txid": r["txid"], "fee": r["fee"], "error": r["error"]}))
 }
 
 // ---------------- inscribing (arcade INSC) ----------------
@@ -1518,6 +1521,28 @@ mod tests {
         assert_eq!(stored["fog"]["state"], "done", "the result the send wrote is kept: {stored}");
         assert_eq!(stored["fog"]["result"]["kept"], 1);
         assert_eq!(stored["status"], "sent");
+    }
+
+    /// arcade.owner.send (v1: always asks): a normal pending request with the /r/send card, never sent here.
+    #[test]
+    fn owner_send_always_asks() {
+        let (_one, t) = crate::http::tests::node();
+        let body = json!({"kind": "coins", "to": crate::sitesvc::tests::addr(&t, 2), "amount": "1"});
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let f = owner_send(&t.node, &a, &body).unwrap();
+        assert_eq!(f["status"], "pending", "{f}");
+        assert_eq!(f["asks"], true);
+        assert!(f["txid"].is_null(), "nothing sent: {f}");
+        let id = f["request"].as_str().unwrap().to_string();
+        // It waits for the card like any /r/send request from that page.
+        let waiting = requests(&t.node, Some(&a));
+        assert!(waiting.as_array().unwrap().iter().any(|r| r["id"] == id.as_str()), "{waiting}");
+        assert_eq!(owner_request(&t.node, &a, &id).unwrap()["status"], "pending");
+        assert!(owner_request(&t.node, &b, &id).is_err(), "another page can't read it");
+        deny(&t.node, &id).unwrap();
+        assert_eq!(owner_request(&t.node, &a, &id).unwrap()["status"], "denied");
+        // A bad request is refused as /r/send refuses it.
+        assert!(owner_send(&t.node, &a, &json!({"kind": "coins", "to": "nope", "amount": "1"})).is_err());
     }
 
     #[test]

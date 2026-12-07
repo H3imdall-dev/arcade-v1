@@ -291,4 +291,8 @@ why, txid}})
   propertyid, inscription, from, label, note}) → {ok, txid, request, what, fee}.
 - Without asking only on Pepecoin test and only for a page this wallet created and still holds ("only a page this
   wallet created and still holds sends without asking; this one has to ask (arcade.send)"); mainnet asks.
+- v1: always asks. send() files a normal request and the person sees the same approval card as arcade.send /
+  POST /r/send, on every network, own page or not (the card says when the page is their own). The answer keeps the
+  old shape {ok, txid, request, what, fee} after Approve; Refuse fails it with "declined". identity() is unchanged.
+  (v0.1.209 to v0.1.213 sent at once for an own page on any network; the testnet check in the original was missing.)
 (Rest of Part B and Part C: appended as they arrive.)
