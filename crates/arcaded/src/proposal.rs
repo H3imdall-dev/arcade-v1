@@ -70,7 +70,8 @@ fn out_row(n: usize, value: u64, address: Option<String>, what: &str) -> Value {
 enum Built {
     Arc(arcade_chain::Tx, Value),
     Pay,
-    Inscribe(Vec<u8>),
+    /// A coin-chain mint: its body, and the price its last reveal pays (payee, amount) when the launch asks one.
+    Inscribe(Vec<u8>, Option<(String, u64)>),
     None,
 }
 
@@ -259,16 +260,24 @@ fn mint_coin(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, c
     v["gets"] = json!(gets(left, title.as_deref()));
     v["price"] = json!(price);
     v["pay"] = t["pay"].clone();
-    if price > 0 {
+    let pay = t["pay"].as_str().unwrap_or("").to_string();
+    if price > 0 && crate::doginals::taproot(p) {
         checks.push(check("yellow", format!("This launch asks {} {}, and minting with a price isn't built for {} here yet: use the site's own way, or another arcade.", coins(price), crate::explorer::unit(p), p.name)));
         v["why"] = json!(format!("A priced mint can't be built on {} here yet.", p.name));
         return Ok(Built::None);
+    }
+    if price > 0 && arcade_ledger::address::script_for_address(p, &pay).is_none() {
+        checks.push(check("red", format!("The launch's payee {pay} isn't a {} address.", p.name)));
     }
     if worst(checks) == "red" {
         v["why"] = json!("Not built: it would pay but not count.");
         return Ok(Built::None);
     }
-    checks.push(check("green", "A free mint: it pays only the network fee."));
+    if price > 0 {
+        checks.push(check("green", format!("Pays the launch's price, {} {}, to its payee in the transaction that finishes the mint.", coins(price), crate::explorer::unit(p))));
+    } else {
+        checks.push(check("green", "A free mint: it pays only the network fee."));
+    }
     checks.push(check("green", "The inscriber never spends a coin carrying an inscription."));
     // "r" tells this mint from the wallet's earlier ones (the inscriber takes the same bytes to the same address as a
     // retry of the first and answers it again). From client_ref, so a retry of this send is still the same job.
@@ -277,16 +286,18 @@ fn mint_coin(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, c
     });
     let r = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(format!("{lid}\n{seed}").as_bytes())[..4]);
     let body = json!({"p": "mint", "l": lid, "r": r}).to_string().into_bytes();
-    let q = crate::doginals::estimate(node, p.key, "application/json", &body, &crate::doginals::Extra::of(&json!({})))?;
+    let x = crate::doginals::Extra::of(&json!({})).paying(&pay, price);
+    let q = crate::doginals::estimate(node, p.key, "application/json", &body, &x)?;
     let postage = q["postage"].as_u64().unwrap_or(0);
     let txs = q["transactions"].as_u64().unwrap_or(2);
     v["outputs"] = json!([
         out_row(0, postage, own.first().cloned(), "the mint inscription's coin, to this wallet (your new item)"),
+        if price > 0 { out_row(1, price, Some(pay.clone()), "the price, to the launch's payee (in the last reveal)") } else { Value::Null },
         json!({"n": null, "value": 0, "coins": "0", "address": null, "what": format!("{txs} transactions: a commit from this wallet's coins, then the reveal; change comes back")}),
-    ]);
+    ].into_iter().filter(|o| !o.is_null()).collect::<Vec<_>>());
     v["fee"] = q["fee"].clone();
     v["can_send"] = json!(true);
-    Ok(Built::Inscribe(body))
+    Ok(Built::Inscribe(body, (price > 0).then_some((pay, price))))
 }
 
 /// kind pay: `amount` (smallest unit) to `to` on chain `p` from this wallet; quoted (or sent) by crate::coinsend.
@@ -368,7 +379,11 @@ pub fn send(node: &Node, req: &Value) -> Result<Value, String> {
     let sent = match built {
         Built::Arc(tx, out) => crate::arcnamesvc::finish(node, tx, true, out)?,
         Built::Pay => crate::coinsend::send(node, Some(p.key), v["to"].as_str().unwrap_or(""), v["amount"].as_u64().unwrap_or(0), None, None, false, true, &[])?,
-        Built::Inscribe(body) => crate::doginals::inscribe(node, p.key, "application/json", &body, None, None, &crate::doginals::Extra::of(&json!({})))?,
+        Built::Inscribe(body, pay) => {
+            let x = crate::doginals::Extra::of(&json!({}));
+            let x = match pay { Some((to, v)) => x.paying(&to, v), None => x };
+            crate::doginals::inscribe(node, p.key, "application/json", &body, None, None, &x)?
+        }
         Built::None => return Err(format!("not sent: {}", v["why"].as_str().unwrap_or("it can't be built here"))),
     };
     // A mint's txid is its item's (an inscription's reveal, not its commit).

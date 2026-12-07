@@ -135,6 +135,9 @@ fn rates_at(node: &Node, p: &ChainParams) -> (u64, u64) {
 pub struct Extra {
     pub metadata: Option<Vec<u8>>,
     pub metaprotocol: Option<String>,
+    /// A payment the last reveal makes too, in its output 1: (address, amount). A launch's priced mint on a coin
+    /// chain pays the price in the transaction that finishes it (arcade_ledger::ordlaunch). Doginals chains only.
+    pub pay: Option<(String, u64)>,
 }
 
 impl Extra {
@@ -143,7 +146,14 @@ impl Extra {
         Extra {
             metadata: Some(&req["metadata"]).filter(|v| !v.is_null()).map(cbor),
             metaprotocol: req["metaprotocol"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
+            pay: None,
         }
+    }
+
+    /// With a payment in the last reveal (a priced mint).
+    pub fn paying(mut self, to: &str, amount: u64) -> Extra {
+        self.pay = (amount > 0).then(|| (to.to_string(), amount));
+        self
     }
 
     fn is_empty(&self) -> bool {
@@ -234,7 +244,9 @@ fn quote_at(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) -
     let fees = arcade_wallet::ordwrite::doginal_fees(p, ctype, body, postage, per_kb)?;
     // The commit: one or two coins in, the lock and the change out.
     let commit = arcade_wallet::tx::fee_for_size(p, 10 + 2 * 148 + 2 * 34, per_kb);
-    let fee = commit + fees.iter().sum::<u64>();
+    let price = x.pay.as_ref().map(|(_, v)| *v).unwrap_or(0);
+    // A priced mint's last reveal has a second output.
+    let fee = commit + fees.iter().sum::<u64>() + if price > 0 { arcade_wallet::tx::fee_for_size(p, 34, per_kb) } else { 0 };
     let txs = fees.len() + 1;
     Ok(json!({
         "chain": p.key,
@@ -246,7 +258,8 @@ fn quote_at(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) -
         "transactions": txs,
         "fee": fee,
         "postage": postage,
-        "total": fee + postage,
+        "total": fee + postage + price,
+        "price": price,
         "fee_per_kb": per_kb,
         "rounds": txs.div_ceil(crate::chainlimit::LIMIT),
         "format": "doginals",
@@ -298,6 +311,9 @@ fn journal_key(sha: &str, chain: &str, ctype: &str, to: &str, x: &Extra) -> Stri
     if !x.is_empty() {
         m.push_str(&format!("\n{}\n{}", hex::encode(x.metadata.as_deref().unwrap_or_default()), x.metaprotocol.as_deref().unwrap_or("")));
     }
+    if let Some((a, v)) = &x.pay {
+        m.push_str(&format!("\npay {a} {v}"));
+    }
     let mix = hex::encode(&Sha256::digest(m.as_bytes())[..8]);
     format!("{sha}:{chain}:{mix}")
 }
@@ -312,6 +328,13 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
     if !taproot(p) && !x.is_empty() {
         return Err("metadata and a metaprotocol are written on Litecoin only: a Doginal carries its content type alone".into());
     }
+    if taproot(p) && x.pay.is_some() {
+        return Err(format!("a priced mint isn't built for {} here yet (Doginals chains only)", p.name));
+    }
+    let pay_to = match &x.pay {
+        Some((a, v)) => Some((*v, arcade_ledger::address::script_for_address(p, a).ok_or_else(|| format!("the payee {a} is not a {} address", p.name))?)),
+        None => None,
+    };
     let to = to.map(str::trim).filter(|t| !t.is_empty());
     locked(|| {
         let (sk, pk) = crate::swaps::wallet_key(node, p)?;
@@ -346,7 +369,8 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
             let g = arcade_wallet::ordtap::inscribe(p, &sk, &keys, &coins, &change, &x.fields(ctype), body, &to_script, postage, per_kb, dust, now)?;
             (g.commit, vec![g.reveal], vec![g.txid], g.reveal_fee, postage, "ord")
         } else {
-            let g = arcade_wallet::ordwrite::doginal_from(p, &sk, &keys, &coins, &change, ctype, body, &to_script, crate::swaps::POSTAGE, per_kb, dust, now)?;
+            let pay = pay_to.as_ref().map(|(v, s)| (*v, s.as_slice()));
+            let g = arcade_wallet::ordwrite::doginal_paying(p, &sk, &keys, &coins, &change, ctype, body, &to_script, crate::swaps::POSTAGE, pay, per_kb, dust, now)?;
             let fees = g.fees.iter().sum::<u64>();
             (g.commit, g.reveals, g.txids, fees, crate::swaps::POSTAGE, "doginals")
         };
@@ -1066,7 +1090,7 @@ mod tests {
         assert!(quote(p, "image/webp", &vec![0; MAX_BYTES + 1], &Extra::default()).is_err());
         let none = Extra::default();
         assert_ne!(journal_key("ab", "peptest", "image/png", "nX", &none), journal_key("ab", "peptest", "image/png", "nY", &none));
-        let meta = Extra { metadata: None, metaprotocol: Some("brc-20".into()) };
+        let meta = Extra { metadata: None, metaprotocol: Some("brc-20".into()), pay: None };
         assert_ne!(journal_key("ab", "ltc", "image/png", "nX", &none), journal_key("ab", "ltc", "image/png", "nX", &meta));
         assert!(quote(p, "image/webp", &body, &meta).is_err(), "no tags beyond the content type on a Doginal");
     }
