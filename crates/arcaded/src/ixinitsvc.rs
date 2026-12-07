@@ -45,14 +45,24 @@ struct Svc {
     notes: BTreeMap<u16, String>,
     /// Stop flags of builds running now.
     stops: BTreeMap<u16, Arc<AtomicBool>>,
-    /// Chains whose build failed: walked until the next start (and why).
-    failed: BTreeMap<u16, String>,
-    /// Chains whose build was asked for by hand (built even when near the tip).
-    forced: BTreeSet<u16>,
+    /// The builds that failed, by chain and index name: that index is walked until the next start (and why).
+    /// By index, not by chain: one failed dunes pass turned off ord's bulk build on the chain too (2026-12-07).
+    failed: BTreeMap<(u16, &'static str), String>,
+    /// The builds asked for by hand, by chain and index name (built even when near the tip).
+    forced: BTreeSet<(u16, &'static str)>,
     /// Chains waiting for the address build's read, and since when.
     tap_wait: BTreeMap<u16, Instant>,
     /// Chains that read the blocks themselves (the address build did not start in time).
     alone: BTreeSet<u16>,
+}
+
+impl Svc {
+    fn has_failed(&self, c: u16, name: &str) -> bool {
+        self.failed.keys().any(|(ch, n)| *ch == c && *n == name)
+    }
+    fn is_forced(&self, c: u16, name: &str) -> bool {
+        self.forced.iter().any(|(ch, n)| *ch == c && *n == name)
+    }
 }
 
 fn svc() -> std::sync::MutexGuard<'static, Svc> {
@@ -128,14 +138,14 @@ fn mode_of(node: &Node, p: &ChainParams) -> Option<String> {
 }
 
 /// Whether bulk builds apply to this chain here at all: on, the chain runs with full blocks
-/// (Shared storage keeps some blocks elsewhere: walked), its build has not failed.
+/// (Shared storage keeps some blocks elsewhere: walked), this index's build has not failed.
 fn applies(node: &Node, p: &ChainParams, name: &str) -> bool {
     on()
         && !arcade_chaindb::db::STOPPING.load(Ordering::Relaxed)
         && mode_of(node, p).is_some_and(|m| m != "shared" && m != "light")
         && node.chain.indexers_for(p.chain_no).contains(&name)
         && !crate::chaindrive::moving(p.key)
-        && !svc().failed.contains_key(&p.chain_no)
+        && !svc().has_failed(p.chain_no, name)
 }
 
 fn plan(node: &Node, p: &ChainParams, name: &str) -> Option<Plan> {
@@ -146,7 +156,7 @@ fn plan(node: &Node, p: &ChainParams, name: &str) -> Option<Plan> {
     node.chain.set_index_init_dir(c, Some(scratch(node, c)));
     let (force, alone) = {
         let s = svc();
-        (s.forced.contains(&c), s.alone.contains(&c))
+        (s.is_forced(c, name), s.alone.contains(&c))
     };
     node.chain.index_init_plan(p, name, force, alone).ok()
 }
@@ -173,7 +183,7 @@ pub fn pick_join(node: &Node, p: &ChainParams) -> (bool, &'static str) {
     // The ord build shares the join's read: one read of the stored blocks for both.
     if applies(node, p, NAME) {
         node.chain.set_index_init_dir(c, Some(scratch(node, c)));
-        let force = svc().forced.contains(&c);
+        let force = svc().is_forced(c, NAME);
         if matches!(node.chain.index_init_plan(p, NAME, force, true), Ok(Plan::Extract { .. })) {
             return (true, "one read of the stored blocks for the addresses and the ord index");
         }
@@ -223,8 +233,8 @@ pub fn by_hand(node: &Node, p: &'static ChainParams, index: &str) -> Result<Valu
             }
             {
                 let mut s = svc();
-                s.failed.remove(&c);
-                s.forced.insert(c);
+                s.failed.remove(&(c, name));
+                s.forced.insert((c, name));
             }
             node.chain.set_index_init_dir(c, Some(scratch(node, c)));
             let plan = node.chain.index_init_plan(p, name, true, false).map_err(|e| e.to_string())?;
@@ -394,7 +404,7 @@ fn one(node: &Arc<Node>, p: &'static ChainParams) {
             let mut s = svc();
             s.notes.remove(&c);
             s.tap_wait.remove(&c);
-            s.forced.remove(&c);
+            s.forced.retain(|(ch, _)| *ch != c);
         }
         Some((_, Plan::Wait { why, tap, .. })) => {
             let mut s = svc();
@@ -419,7 +429,7 @@ fn build(node: &Arc<Node>, p: &'static ChainParams, name: &'static str) {
         let mut s = svc();
         s.stops.insert(c, stop.clone());
         s.tap_wait.remove(&c);
-        (s.forced.contains(&c), s.alone.contains(&c))
+        (s.is_forced(c, name), s.alone.contains(&c))
     };
     let l = label(name);
     let _ = node.app.event("chains", &format!("{}: building the {l} index in bulk from the stored blocks", p.name));
@@ -436,7 +446,7 @@ fn build(node: &Arc<Node>, p: &'static ChainParams, name: &'static str) {
         s.stops.remove(&c);
         s.notes.remove(&c);
         if matches!(r, Ok(Ran::Done { .. })) {
-            s.forced.remove(&c);
+            s.forced.remove(&(c, name));
             s.alone.remove(&c);
         }
     }
@@ -446,7 +456,7 @@ fn build(node: &Arc<Node>, p: &'static ChainParams, name: &'static str) {
         }
         Ok(_) => {}
         Err(e) => {
-            svc().failed.insert(c, e.to_string());
+            svc().failed.insert((c, name), e.to_string());
             // In the service log too: an app event alone is easy to miss (a 1.32 GB journal record stopped a
             // Dogecoin build twice and showed nowhere else).
             eprintln!("index init: {}: the bulk build of the {l} index stopped: {e}", p.name);
@@ -481,6 +491,26 @@ mod tests {
         assert!(!done(&w) && w["unit"] == "rows");
         let finished = row("Index init · extract", 2, 7, 1_116_120, "", "");
         assert!(done(&finished) && finished["at"] == finished["of"] && finished["pct"] == 100.0);
+    }
+
+    /// 2026-12-07: `failed` and `forced` were kept by chain, so a dunes pass that failed stopped ord's bulk build
+    /// on that chain until the next start, and a build of one asked for by hand forced the other's.
+    #[test]
+    fn a_failed_or_forced_build_is_one_indexes_not_the_chains() {
+        let (ord, dunes) = (NAME, arcade_ledger::dunes::INDEX);
+        assert_eq!(BULK, [ord, dunes], "ord first");
+        let mut s = Svc::default();
+        s.failed.insert((3, dunes), "the stream is cut short".into());
+        s.forced.insert((3, dunes));
+        assert!(s.has_failed(3, dunes) && !s.has_failed(3, ord) && !s.has_failed(4, dunes));
+        assert!(s.is_forced(3, dunes) && !s.is_forced(3, ord) && !s.is_forced(4, dunes));
+        // Asking for ord by hand clears and forces ord's only.
+        s.failed.remove(&(3, ord));
+        s.forced.insert((3, ord));
+        assert!(s.has_failed(3, dunes) && s.is_forced(3, ord));
+        // One index's build done: the other's stays asked for.
+        s.forced.remove(&(3, ord));
+        assert!(s.is_forced(3, dunes) && !s.is_forced(3, ord));
     }
 
     #[test]

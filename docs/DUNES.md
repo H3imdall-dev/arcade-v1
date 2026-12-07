@@ -114,6 +114,9 @@ The index is built in one pass from the stored blocks, right after the ord build
 - A candidate is a transaction with an `OP_RETURN` whose first element is the push `D`, in any encoding.
 - The live table is `dune.v2.out`.
 - The pass is slim.
+- With ord on the same chain, a read shared with the address build writes ord's stream, whichever index was added
+  first; the dunes build then reads the blocks from 5,084,000 itself. A build of one that fails, or is asked for by
+  hand, leaves the other's as it was.
 - The coinbase is read too (`Bulk::coinbase`). The reference reads every transaction of a block, and so does the walk:
   a coinbase whose output is a dunestone can etch (dune `BLOCK:0`), which takes a dune number and, without a name, a
   reserved name. A candidate coinbase is carried in the stream and handed over at position 0. Indexes that don't ask

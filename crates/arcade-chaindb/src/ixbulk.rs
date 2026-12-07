@@ -853,6 +853,16 @@ impl<'a> StreamTx<'a> {
     }
 }
 
+/// The order a read shared with another build (the address build's, the init build's) offers a chain's bulk
+/// indexes its one stream in: ord first, the rest as they were added. Only one index gets that read's stream, and
+/// the others read the stored blocks again from their own first height. Ord's is every block from its start, so it
+/// must not be the one left out because another index (dunes, which starts at block 5,084,000 on Dogecoin) was
+/// added before it.
+fn tap_order(mut names: Vec<&'static str>) -> Vec<&'static str> {
+    names.sort_by_key(|n| *n != crate::ixord::INDEXER);
+    names
+}
+
 /// Reads a stream in height order.
 struct Stream {
     files: BTreeMap<u32, PathBuf>,
@@ -1139,7 +1149,7 @@ impl ChainDb {
         if self.ixbulk.extracting.lock().unwrap().contains(&c) {
             return None;
         }
-        let names: Vec<&'static str> = self.indexers.read().unwrap().iter().filter(|(ch, i)| *ch == c && i.bulk().is_some()).map(|(_, i)| i.name()).collect();
+        let names = tap_order(self.indexers.read().unwrap().iter().filter(|(ch, i)| *ch == c && i.bulk().is_some()).map(|(_, i)| i.name()).collect());
         for name in names {
             if self.ixbulk.is_active(c, name) {
                 continue;
@@ -1173,7 +1183,7 @@ impl ChainDb {
             return None;
         }
         let dir = self.ixbulk.dirs.lock().unwrap().get(&c).cloned()?;
-        let names: Vec<&'static str> = self.indexers.read().unwrap().iter().filter(|(ch, i)| *ch == c && i.bulk().is_some()).map(|(_, i)| i.name()).collect();
+        let names = tap_order(self.indexers.read().unwrap().iter().filter(|(ch, i)| *ch == c && i.bulk().is_some()).map(|(_, i)| i.name()).collect());
         for name in names {
             if self.ixbulk.is_active(c, name) || self.ixbulk.gave_up.lock().unwrap().contains(&(c, name.to_string())) {
                 continue;
@@ -2233,6 +2243,15 @@ mod live_tests {
         fn connect_sparse(&self, _: &SparseCtx) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_shared_read_writes_ords_stream_whichever_index_was_added_first() {
+        assert_eq!(tap_order(vec!["dune.v2", "ord.v1"]), ["ord.v1", "dune.v2"]);
+        assert_eq!(tap_order(vec!["ord.v1", "dune.v2"]), ["ord.v1", "dune.v2"]);
+        assert_eq!(tap_order(vec!["dune.v2", "addon.b", "ord.v1", "addon.a"]), ["ord.v1", "dune.v2", "addon.b", "addon.a"]);
+        assert_eq!(tap_order(vec!["dune.v2"]), ["dune.v2"]);
+        assert!(tap_order(Vec::new()).is_empty());
     }
 
     /// The coinbase gets a stream entry only for an index that reads coinbases, and then only when it is a
