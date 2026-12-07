@@ -58,8 +58,14 @@ const INSC = (() => {
     built = true;
     const root = $("inscribe");
     root.replaceChildren(
-      h("h1", {}, "Inscribe"),
-      h("p", { class: "insc-sub" }, "Put files on chain for good as ordinals from this arcade's wallet: the Doginals way, or on Litecoin the Taproot way. You see the full cost before anything is signed."),
+      // The box at the top, in the picked chain's colours (paint()): what this is, the chain menu, the wallet's coins.
+      h("div", { class: "insc-hero" },
+        h("div", { class: "insc-hero-l" },
+          h("span", { class: "insc-pill", id: "insc-pill" }, "Ordinals"),
+          h("h1", {}, "Inscribe"),
+          h("p", {}, "Put files on chain for good as ordinals from this arcade's wallet: the Doginals way, or on Litecoin the Taproot way. You see the full cost before anything is signed."),
+          h("div", { class: "chainsel insc-cs", id: "insc-cs" })),
+        h("div", { class: "insc-hero-r", id: "insc-hero-r" })),
       h("div", { class: "insc-views" },
         ...[["inscribe", "Inscribe"], ["jobs", "Jobs"], ["mine", "My inscriptions"], ["feed", "Feed"]].map(([v, t]) =>
           h("button", { class: "insc-view" + (st.view === v ? " on" : ""), "data-v": v, onclick: () => show(v) }, t))),
@@ -90,6 +96,58 @@ const INSC = (() => {
   const pickedName = () => CHAINS[st.chain] || picked()?.name || st.chain || "this coin";
   const switchTo = (k) => { if (window.arcadeExplorer && window.arcadeExplorer.pickKey) window.arcadeExplorer.pickKey(k); };
 
+  // Each chain's colour for the top box, the view buttons and the drop area: its coin's own (accent, and the ink
+  // written on it).
+  const TINTS = { doge: ["#ffcc00", "#111111"], pep: ["#3fbf5a", "#08200e"], peptest: ["#5fcf75", "#08200e"], ltc: ["#4f8fe6", "#ffffff"],
+    ltctest: ["#7aa7ec", "#0b1730"], dgb: ["#2f8cff", "#ffffff"], dgbtest: ["#5aa4ff", "#0b1730"], flop: ["#f07a3a", "#1d0d03"],
+    wjk: ["#e0b25a", "#1c1405"], shic: ["#f29a3d", "#1d0f02"] };
+  const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ");
+  function paint() {
+    const root = $("inscribe");
+    const [c, ink] = TINTS[st.chain] || TINTS.doge;
+    root.style.setProperty("--ic", c);
+    root.style.setProperty("--ic-ink", ink);
+    root.style.setProperty("--ic-rgb", rgb(c));
+    const pill = $("insc-pill");
+    if (pill) pill.textContent = CHAINS[st.chain] ? `${CHAINS[st.chain]} · ${st.chain === "ltc" || st.chain === "ltctest" ? "Ordinals" : "Doginals"}` : "Ordinals";
+  }
+
+  // The chain menu in the top box: the coins that take inscriptions here, each with its icon, as the window's own
+  // menu shows them; picking one picks it for the whole window.
+  async function drawPicker() {
+    const box = $("insc-cs");
+    if (!box) return;
+    const have = await chainsHere();
+    const cur = st.chain;
+    const name = CHAINS[cur] || pickedName();
+    const menu = h("div", { class: "menu", hidden: true });
+    const btn = h("button", { "aria-haspopup": "true", "aria-expanded": "false", title: "Choose the chain to inscribe on",
+      onclick: (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; btn.setAttribute("aria-expanded", String(!menu.hidden)); } },
+      coinLogo(cur || "doge", name, "span", "coin"), h("span", { class: "nm" }, have.includes(cur) ? name : "Pick a chain"), h("span", { class: "caret" }));
+    menu.replaceChildren(...have.map((k) => h("button", { class: k === cur ? "on" : "", onclick: (e) => { e.stopPropagation(); menu.hidden = true; switchTo(k); } },
+      coinLogo(k, CHAINS[k], "span", "coin"), h("span", {}, CHAINS[k]))));
+    box.replaceChildren(btn, menu);
+  }
+  document.addEventListener("click", (e) => { const m = document.querySelector("#insc-cs .menu"); if (m && !e.target.closest("#insc-cs")) m.hidden = true; });
+  document.addEventListener("keydown", (e) => { const m = document.querySelector("#insc-cs .menu"); if (m && e.key === "Escape") m.hidden = true; });
+
+  // The right of the top box: what the wallet has free on this chain, and its address.
+  async function drawWallet() {
+    const box = $("insc-hero-r");
+    if (!box) return;
+    const k = st.chain;
+    if (!CHAINS[k]) { box.replaceChildren(); return; }
+    try {
+      const keys = await api("wallet.keys", { chain: k });
+      if (st.chain !== k) return;
+      const free = (keys || []).reduce((a, x) => a + Number(x.free || 0), 0);
+      const main = (keys || []).find((x) => x.index === 0) || (keys || [])[0];
+      box.replaceChildren(
+        h("div", { class: "insc-stat" }, h("span", {}, "Available"), h("b", {}, coins(free, k))),
+        main && main.address ? h("code", { class: "insc-addr", title: "This wallet's address on " + CHAINS[k] }, main.address) : "");
+    } catch { box.replaceChildren(); }
+  }
+
   async function drawInscribe() {
     const box = $("insc-v-inscribe");
     const have = await chainsHere();
@@ -113,15 +171,12 @@ const INSC = (() => {
       ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); add(e.dataTransfer.files); } },
       h("strong", {}, "Drop files here"), " or click to choose them", h("br"),
       h("span", { class: "insc-hint" }, `Each file becomes one inscription, up to ${MAX.toLocaleString()} bytes. Named 1, 2, 3 …, they go in number order.`));
-    const sel = h("select", { id: "insc-chain", onchange: (e) => switchTo(e.target.value) },
-      ...have.map((k) => h("option", { value: k, selected: k === st.chain }, CHAINS[k])));
     const toOn = h("input", { type: "checkbox", id: "insc-to-on", onchange: (e) => { $("insc-to").hidden = !e.target.checked; price(); } });
     const to = h("input", { type: "text", id: "insc-to", hidden: true, placeholder: "An address on the same chain", onchange: price });
     box.replaceChildren(
       h("div", { class: "card insc-pad" }, drop, fileIn, h("div", { id: "insc-files", class: "insc-files" })),
       h("div", { class: "card insc-pad" },
         h("div", { class: "insc-two" },
-          h("label", {}, h("span", { class: "k" }, "Chain"), sel),
           h("label", { class: "insc-check" }, toOn, " Inscribe to another address")),
         to),
       h("div", { class: "card insc-pad", id: "insc-review", hidden: true }),
@@ -264,17 +319,25 @@ const INSC = (() => {
     const badge = { confirmed: "inscribed", sent: "sent", waiting: "going out", retrying: "retrying", refused: "refused: stop it under Jobs", stopped: "stopped" };
     // A picture this arcade's own ord index doesn't hold yet (still being built, or not kept) came from an arcade keeping it.
     const note = st.mesh ? h("p", { class: "insc-hint" }, "Some pictures here come from other arcades on the mesh: this arcade's own inscription index doesn't hold them yet (still being built, or not kept here).") : "";
-    box.replaceChildren(note, h("div", { class: "insc-grid" }, ...all.map((j) => {
+    // Each card is the art alone, edge to edge; its details and buttons come up over it on hover (or keyboard focus):
+    // the state, the name, the chain and size, the inscription id on a line of its own, then Copy and View on explorer.
+    box.replaceChildren(note, h("div", { class: "insc-grid insc-art" }, ...all.map((j) => {
       const pic = st.pics.get(j.id) || own[j.id];
-      const img = pic ? h("img", { src: pic, alt: "" }) : h("span", { class: "insc-tile big" }, String(j.content_type || "").split("/")[1]?.slice(0, 5) || "file");
+      const img = pic ? h("img", { src: pic, alt: j.name || "inscription" }) : h("span", { class: "insc-tile big" }, String(j.content_type || "").split("/")[1]?.slice(0, 5) || "file");
       if (!pic && j.state === "confirmed" && String(j.content_type || "").startsWith("image/")) loadPic(j);
-      return h("div", { class: "card insc-cardi click", onclick: () => j.state === "confirmed" && openExplorer("inscription", j.id, j.chain) },
-        img,
-        h("div", {}, h("strong", {}, j.name || "inscription"), " ", h("span", { class: "pill" + (j.state === "confirmed" ? " ok" : j.state === "stopped" || j.state === "refused" ? " bad" : "") }, badge[j.state] || j.state)),
-        h("div", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes`),
-        h("div", { class: "insc-id" }, h("code", {}, j.id.slice(0, 12) + "…" + j.id.slice(-6)),
-          h("button", { class: "insc-copy", onclick: (e) => { e.stopPropagation(); navigator.clipboard && navigator.clipboard.writeText(j.id); } }, "Copy"),
-          revealed(j) ? viewOn(j) : ""));
+      const copy = h("button", { class: "insc-copy", onclick: (e) => {
+        e.stopPropagation();
+        if (navigator.clipboard) navigator.clipboard.writeText(j.id).then(() => { copy.textContent = "Copied"; setTimeout(() => { copy.textContent = "Copy ID"; }, 1500); }, () => {});
+      } }, "Copy ID");
+      return h("div", { class: "insc-cardi" + (j.state === "confirmed" ? " click" : ""), tabindex: "0", title: j.name || "",
+        onclick: () => j.state === "confirmed" && openExplorer("inscription", j.id, j.chain) },
+        h("div", { class: "insc-pic" }, img),
+        h("div", { class: "insc-over" },
+          h("span", { class: "pill" + (j.state === "confirmed" ? " ok" : j.state === "stopped" || j.state === "refused" ? " bad" : "") }, badge[j.state] || j.state),
+          h("strong", { class: "insc-oname" }, j.name || "inscription"),
+          h("div", { class: "insc-ometa" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes`),
+          h("code", { class: "insc-oid" }, j.id),
+          h("div", { class: "insc-obtns" }, copy, revealed(j) ? viewOn(j) : "")));
     })));
   }
 
@@ -456,6 +519,9 @@ const INSC = (() => {
     st.chain = picked()?.key || "";
     if (!built) st.drawn = st.chain;
     build();
+    paint();
+    drawPicker();
+    drawWallet();
     // Another coin since the Inscribe view was drawn (build draws it once): drawn again for it.
     if (st.drawn !== st.chain) { st.drawn = st.chain; drawInscribe(); }
     try {
