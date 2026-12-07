@@ -4,7 +4,7 @@ Dunes are Dogecoin's runes-style tokens. A transaction carries a *dunestone*: it
 `OP_RETURN` followed by a push of exactly `"D"`. The pushes after it, joined together, are the payload. A dunestone
 can etch a new dune, mint one, and move balances between the transaction's outputs. Balances live on coins.
 
-This arcade's **Dunes** index (`dune.v1`, `crates/arcade-ledger/src/dunes.rs`) reads them on Dogecoin from block
+This arcade's **Dunes** index (`dune.v2`, `crates/arcade-ledger/src/dunes.rs`) reads them on Dogecoin from block
 5,084,000, the first dune height. Turn it on in Chains & Coins, or with `chains.index_add doge dunes`. It does not need
 the ord index. With ord kept too, a dune's page names the inscription that etched it.
 
@@ -31,31 +31,89 @@ differs from an older port. Each of these changes balances:
 Constants: `CLAIM_BIT = 1 << 48`, divisibility at most 38, limit at most `u64::MAX`, spacers at most `0x07FFFFFF`,
 `RESERVED = 6402364363415443603228541259936211926`. The minimum name length steps down from block 5,084,000 over 12
 steps of 2,100,000 blocks (the reference's `SUBSIDY_HALVING_INTERVAL × 10`). A dune id is `BLOCK:TX`
-(`height << 16 | tx index`).
+(`height << 16 | tx index`). A coinbase is read like any transaction (its dune is `BLOCK:0`).
 
 ## Tables (keys start with the chain number)
 
 | Table | Key | Value |
 |---|---|---|
-| `dune.v1.meta` | dune id | the entry: name, spacers, symbol, divisibility, premine, terms, supply, burned, mints, number, block |
-| `dune.v1.name` | name | dune id (names are unique) |
-| `dune.v1.num` | etch number | dune id (the list in etch order) |
-| `dune.v1.out` | `txid \| vout` | the coin's balances, `(id, amount)` pairs sorted by id |
-| `dune.v1.hold` | `id \| txid \| vout` | amount (holders per dune) |
-| `dune.v1.etch_tx` | txid | dune id |
-| `dune.v1.ev` | `height \| tx \| n` | event: kind (etch, mint, transfer, burn, cenotaph), id, amount, txid |
-| `dune.v1.by_dune` | `id \| height \| tx \| n` | (points at `ev`) |
-| `dune.v1.state` | `count`, `reserved` | counters |
+| `dune.v2.meta` | dune id | the entry: name, spacers, symbol, divisibility, premine, terms, supply, burned, mints, number, block |
+| `dune.v2.name` | name | dune id (names are unique) |
+| `dune.v2.num` | etch number | dune id (the list in etch order) |
+| `dune.v2.out` | `txid \| vout` | the coin's balances, `(id, amount)` pairs sorted by id |
+| `dune.v2.hold` | `id \| txid \| vout` | amount (holders per dune) |
+| `dune.v2.etch_tx` | txid | dune id |
+| `dune.v2.ev` | `height \| tx \| n` | event: `kind \| id \| txid \| amount [\| vout]` (kind: etch, mint, transfer, burn, cenotaph; `vout` on a transfer only) |
+| `dune.v2.by_dune` | `id \| !height \| !tx \| !n` | (points at `ev`; each number's bits are flipped, so a dune's newest event comes first) |
+| `dune.v2.stat` | dune id | `holders \| events`: the coins holding it, and its `by_dune` rows |
+| `dune.v2.state` | `count`, `reserved` | counters |
 
 Every write is logged, so a reorg undoes it.
+
+## Events, and what a transaction costs
+
+An event is written for:
+
+- an **etching** (amount: the premine) and a **mint** (amount: what was minted);
+- a **transfer**: each amount an edict put on an output, with that output. This includes where a mint and a premine
+  land;
+- a **burn**, per dune burned; and a **cenotaph** (no dune: it has no `by_dune` row).
+
+A balance that only **passes through** leaves no event: what goes to the pointer or default output without an edict
+naming it, and everything a transaction without a dunestone moves. Holders shows where it is now.
+
+That is the difference from the first index (`dune.v1`), which wrote an event and a `by_dune` row for every dune on
+every coin spent. A coin can hold any number of dunes, and an unnamed dune costs one small transaction to etch. With
+100,000 of them merged on one coin, each 200-byte spend of that coin wrote 200,000 event rows that were kept for
+good.
+
+What one transaction can make the index write now, with `K` the dune balances on the coins it spends and `E` its
+edicts (each takes at least three bytes of the transaction):
+
+| What | Rows | Kept after the coin moves on? |
+|---|---|---|
+| The balances move | `K` `hold` rows deleted, up to `K + E` written; one `out` row per coin spent deleted, one per output holding dunes written (`K` pairs in all) | No: they replace the ones deleted |
+| Events | at most `E` transfers + one per dune minted + one etching + one cenotaph + one per dune burned, each with its `by_dune` row | Yes |
+| Counts | one `stat` row per dune whose number of coins changed or that got an event | No (one row per dune, rewritten) |
+
+So the rows that stay grow with the transaction's own edicts, and with the dunes it burns (a burn also rewrites that
+dune's entry, and those balances are gone afterwards). The work of a spend still grows with `K`: a spend of a coin
+holding 100,000 dunes deletes and writes 100,000 `hold` rows and a balance row of about a megabyte, and the block's
+journal record lists them (about 15 MB for that one spend). That part is the protocol's: the reference keeps a
+coin's balances the same way, and the balances have to follow the coin. `tests/dunes_chain.rs` holds the numbers
+for a coin with 60 dunes.
+
+## Reading
+
+- A dune's **holder count** and **event count** are read from `stat`; nothing is counted when a page is asked for.
+  Holders are coins: an address with three coins of a dune counts three times.
+- **Activity** is read newest first from a seek into `by_dune`, 200 rows a page at most.
+- **Holders** are read in coin order, 500 a page at most.
+- An `offset` skips at most 10,000 rows; past that the answer has no rows. A deeper page is read from the last row
+  seen (`dunes::events_before`, `dunes::holders_after`), which costs the same at any depth. An event row carries
+  `height`, `tx_index` and `n` for that.
+- The **list** reads 200 dunes a page at most, each by its number.
+
+## Version 2
+
+`dune.v2` replaced `dune.v1` on 2026-12-07, three days after the first index went out. The rows changed (events,
+the `by_dune` key, `stat`), and a bulk build now reads coinbases, so an index built under the old name is not
+carried over. An arcade that ran `dune.v1`:
+
+1. builds `dune.v2` from block 5,084,000 again, by itself (in bulk where it keeps every block);
+2. first forgets the journals of family 14 the old index wrote, and removes that family's sealed and open segments
+   (they hold the old rows; family 14 is listed and registered nowhere, so nobody counts on them);
+3. deletes the `dune.v1.*` rows in the background.
+
+Until the new index has caught up, dune balances come from another arcade, and coins made since block 5,084,000
+are held back from plain sends, as while any index catches up (below).
 
 ## Bulk build
 
 The index is built in one pass from the stored blocks, right after the ord build, like ord (`impl Bulk`):
 - A candidate is a transaction with an `OP_RETURN` whose first element is the push `D`, in any encoding.
-- The live table is `dune.v1.out`.
+- The live table is `dune.v2.out`.
 - The pass is slim.
-
 - The coinbase is read too (`Bulk::coinbase`). The reference reads every transaction of a block, and so does the walk:
   a coinbase whose output is a dunestone can etch (dune `BLOCK:0`), which takes a dune number and, without a name, a
   reserved name. A candidate coinbase is carried in the stream and handed over at position 0. Indexes that don't ask
@@ -73,12 +131,16 @@ The catalog takes family 14 only from rules version **10** (`params::RULES_DUNES
 version is scheduled on no network yet, so dune segments are sealed and kept here, unlisted and unpaid. Version 9 is
 ord packs. Listing switches on with a rules version that names its height; no rebuild is needed.
 
+Until then a dunes segment is named nowhere outside this arcade. It has no catalog entry, it is in no registration
+batch, and at a network's genesis it is left out of the entries and of the one commit (`arcgenesis::take_part`): a
+commit naming a segment that isn't on the list would have the owner's whole batch struck.
+
 ## Coins holding dunes stay out of plain sends
 
 On Dogecoin, `ordsafe::verdicts` also asks the dunes index (`dune_verdicts`) and keeps the most careful answer. A coin
 is held back from ordinary sends, swaps and picks when:
 
-1. **It holds dunes** (a `dune.v1.out` row).
+1. **It holds dunes** (a `dune.v2.out` row).
 2. **It comes from a waiting transaction that may carry dunes**: one with a dunestone, or one spending a coin that
    holds dunes.
 3. **The index is kept but hasn't read the coin's block** (a coin from 5,084,000 on): held whatever its size.
@@ -95,8 +157,8 @@ Coin control marks such coins "dunes · locked". Only `dunes.send` spends them.
 |---|---|---|
 | `explorer.dunes` | public | Dunes, newest first, a page at a time; `q` finds by name or `BLOCK:TX` |
 | `explorer.dune` | public | One dune: entry, mint terms (open or closed, and why), holders, etching inscription |
-| `explorer.dune_holders` | public | The coins holding a dune, with owners and amounts |
-| `explorer.dune_events` | public | A dune's activity, newest first |
+| `explorer.dune_holders` | public | The coins holding a dune, with owners and amounts (500 a page, `offset` up to 10,000) |
+| `explorer.dune_events` | public | A dune's activity, newest first (200 a page, `offset` up to 10,000): etchings, mints, transfers by edict, burns |
 | `explorer.dune_outpoints` | public | Which outpoints hold dunes, as this arcade knows |
 | `explorer.address` | public | Also `dunes`: the address's balances, and `dunes_indexed_to` |
 | `explorer.tx` | public | Also the decoded `dunestone` and each output's dunes |

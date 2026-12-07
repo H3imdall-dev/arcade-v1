@@ -283,6 +283,77 @@ fn same(got: &[(String, Vec<(Vec<u8>, Vec<u8>)>)], want: &[(String, Vec<(Vec<u8>
     }
 }
 
+/// Every dune's counts (`dune.v2.stat`) are the rows they count: its coins in `hold`, its rows in `by_dune`.
+fn counts_are_the_rows(db: &ChainDb, what: &str) {
+    let mut rows: std::collections::BTreeMap<(u16, u128), (u64, u64)> = Default::default();
+    let key = |k: &[u8]| (u16::from_be_bytes([k[0], k[1]]), u128::from_be_bytes(k[2..18].try_into().unwrap()));
+    for (k, _) in db.scan_all(dunes::HOLD).unwrap() {
+        rows.entry(key(&k)).or_default().0 += 1;
+    }
+    for (k, _) in db.scan_all(dunes::BY_DUNE).unwrap() {
+        rows.entry(key(&k)).or_default().1 += 1;
+    }
+    for (k, _) in db.scan_all(dunes::META).unwrap() {
+        rows.entry(key(&k)).or_default();
+    }
+    for ((c, id), (holders, events)) in rows {
+        assert_eq!((dunes::holder_count(db, c, id), dunes::event_count(db, c, id)), (holders, events), "{what}: the counts of {}", dunes::id_text(id));
+    }
+    // A by_dune row for every event but a cenotaph's (which is no dune's).
+    let evs = db.scan_all(dunes::EV).unwrap();
+    assert_eq!(db.scan_all(dunes::BY_DUNE).unwrap().len(), evs.iter().filter(|(_, v)| v[0] != dunes::EV_CENOTAPH).count(), "{what}: a by_dune row per event of a dune");
+}
+
+/// What the walk's readers answer: a dune's activity (only what an edict placed, mints, etchings and burns), its
+/// counts, and the pages of both.
+fn activity_and_counts(db: &ChainDb, ch: &Chain) {
+    let c = ch.p.chain_no;
+    counts_are_the_rows(db, "walk");
+    // A: its etching and premine (2), three mints each landing by its edict (6), 300 sent by edict, the cenotaph's
+    // burn, the burn to the OP_RETURN, the late 100 by edict. Twelve; and its coins: two mints', the split's, the
+    // late transfer's two.
+    assert_eq!((dunes::event_count(db, c, ch.a), dunes::holder_count(db, c, ch.a)), (12, 5));
+    assert_eq!((dunes::event_count(db, c, ch.b), dunes::holder_count(db, c, ch.b)), (2, 1), "B: etched and premined, then only carried along");
+    assert_eq!((dunes::event_count(db, c, ch.c), dunes::holder_count(db, c, ch.c)), (3, 2));
+    let (n, evs) = dunes::events(db, c, ch.a, 0, 100).unwrap();
+    assert_eq!((n, evs.len()), (12, 12));
+    let late = ch.blocks.len() as u64 - 1062;
+    assert_eq!((evs[0]["kind"].as_str(), evs[0]["height"].as_u64(), evs[0]["amount"].as_str(), evs[0]["vout"].as_u64()), (Some("transfer"), Some(late), Some("100"), Some(2)));
+    assert_eq!((evs[11]["kind"].as_str(), evs[11]["height"].as_u64()), (Some("etch"), Some(2)));
+    let kinds: Vec<&str> = evs.iter().rev().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["etch", "transfer", "mint", "transfer", "mint", "transfer", "mint", "transfer", "transfer", "burn", "burn", "transfer"]);
+    let place = |e: &serde_json::Value| (e["height"].as_u64().unwrap() as u32, e["tx_index"].as_u64().unwrap() as u32, e["n"].as_u64().unwrap() as u32);
+    assert!(evs.windows(2).all(|w| place(&w[0]) > place(&w[1])), "newest first");
+    // Balances that only passed through left no event (2026-12-07: version 1 wrote one per dune on the coin):
+    // the send's 700 A and 5 B to the pointer, and the plain spend of that coin with both on it.
+    let send = dunes::tx_events(db, c, 6, 1);
+    assert_eq!(send.len(), 1, "{send:?}");
+    assert_eq!((send[0]["kind"].as_str(), send[0]["amount"].as_str(), send[0]["vout"].as_u64()), (Some("transfer"), Some("300"), Some(2)));
+    assert!(dunes::tx_events(db, c, 7, 2).is_empty(), "a spend without a dunestone moves balances and writes no event");
+    assert_eq!(dunes::tx_events(db, c, 7, 1).iter().map(|e| e["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["cenotaph", "burn"]);
+    // Pages: by offset, and from the last event seen (a seek); an offset past the most skipped answers no rows.
+    let (_, page1) = dunes::events(db, c, ch.a, 0, 5).unwrap();
+    let (_, page2) = dunes::events(db, c, ch.a, 5, 100).unwrap();
+    assert_eq!([page1.clone(), page2.clone()].concat(), evs);
+    assert_eq!(dunes::events_before(db, c, ch.a, Some(place(&page1[4])), 100).unwrap(), page2);
+    assert_eq!(dunes::events_before(db, c, ch.a, None, 3).unwrap(), evs[..3].to_vec());
+    assert!(dunes::events_before(db, c, ch.a, Some(place(&evs[11])), 100).unwrap().is_empty());
+    assert_eq!(dunes::events(db, c, ch.a, dunes::MAX_OFFSET + 1, 10).unwrap(), (12, vec![]));
+    assert!(dunes::events(db, c, ch.b, 0, 100).unwrap().1.iter().all(|e| e["id"] == dunes::id_text(ch.b)), "only its own");
+    let all = dunes::holders(db, ch.p, ch.a, 0, 100).unwrap();
+    assert_eq!(all.len(), 5);
+    assert_eq!(all.iter().map(|h| h["amount"].as_str().unwrap().parse::<u128>().unwrap()).sum::<u128>(), 1000);
+    let first2 = dunes::holders(db, ch.p, ch.a, 0, 2).unwrap();
+    assert_eq!([first2.clone(), dunes::holders(db, ch.p, ch.a, 2, 100).unwrap()].concat(), all);
+    let seen = OutPoint { txid: Hash256::from_hex(first2[1]["txid"].as_str().unwrap()).unwrap(), vout: first2[1]["vout"].as_u64().unwrap() as u32 };
+    assert_eq!(dunes::holders_after(db, ch.p, ch.a, Some(&seen), 100).unwrap(), all[2..].to_vec());
+    assert_eq!(dunes::holders_after(db, ch.p, ch.a, None, 100).unwrap(), all);
+    assert!(dunes::holders(db, ch.p, ch.a, dunes::MAX_OFFSET + 1, 10).unwrap().is_empty());
+    // The list reads each dune's count, newest first (the last etching has no premine: nobody holds it).
+    let list = dunes::list(db, c, 0, 10, None);
+    assert_eq!(list.iter().map(|d| d["holders"].as_u64().unwrap()).collect::<Vec<_>>(), [0, 2, 1, 5]);
+}
+
 #[test]
 fn walk_bulk_and_reorg() {
     let ch = chain();
@@ -319,8 +390,7 @@ fn walk_bulk_and_reorg() {
     // Supply held on coins: premine 1000 + minted 150 - burned 150 = 1000 A.
     let held: u128 = db.scan_all(dunes::HOLD).unwrap().iter().filter(|(k, _)| k[2..18] == ch.a.to_be_bytes()).map(|(_, v)| dunes::varint_decode(v).0).sum();
     assert_eq!(held, 1000);
-    let (n, evs) = dunes::events(&db, c, ch.a, 0, 100).unwrap();
-    assert!(n >= 8 && evs[0]["kind"] == "transfer", "{evs:?}");
+    activity_and_counts(&db, &ch);
     let want = index_rows(&db);
 
     // The bulk build from the stored blocks, then the walk for the last blocks: the same rows.
@@ -336,6 +406,7 @@ fn walk_bulk_and_reorg() {
     assert_eq!(ran, Ran::Done { blocks: settled as u64 });
     while db2.backfill(ch.p, dunes::INDEX, 500).unwrap() > 0 {}
     same(&index_rows(&db2), &want, "bulk");
+    counts_are_the_rows(&db2, "bulk");
     assert_eq!(dunes::entry(&db2, c, ch.c), Some(ec), "the bulk build read the coinbase's etching");
 
     // A reorg takes the tip's dunes with it: the chain one block shorter, walked, has the same rows.
@@ -350,4 +421,154 @@ fn walk_bulk_and_reorg() {
     db3.disconnect_tip(c).unwrap();
     assert_eq!(dunes::count(&db3, c), 3);
     same(&index_rows(&db3), &before, "reorg");
+}
+
+/// What a spend of a coin holding many dunes costs (2026-12-07, the review of dune.v1: each spend wrote an event
+/// and a by-dune row per dune on the coin, kept for good, so one coin with 100,000 cheap dunes made every
+/// 200-byte spend of it 200,000 permanent rows). Now the balances move and nothing else is written: a `hold` row
+/// gone and one made per dune, one `out` row gone and one made, no event, no count.
+#[test]
+fn a_spend_of_a_coin_with_many_dunes_moves_its_balances_and_writes_nothing_else() {
+    const K: usize = 60;
+    let g = block(Hash256::ZERO, vec![coinbase(&[50], 0)], 1);
+    let mut p: ChainParams = DIGIBYTE_MAIN.clone();
+    p.net = "doge";
+    p.genesis = Box::leak(g.hash().to_hex().into_boxed_str());
+    p.genesis_header = "";
+    p.format = arcade_chain::params::PEPECOIN_TEST.format.clone();
+    let p: &'static ChainParams = Box::leak(Box::new(p));
+    let cb = coinbase(&[100_000_000; K], 1);
+    let prev = g.hash();
+    let mut ch = Chain { p, blocks: vec![g, block(prev, vec![cb.clone()], 2)], a: 0, b: 0, c: 0, late_coin: (Hash256::ZERO, 0) };
+    let to = p2pkh(0xd1);
+    // 2: K unnamed dunes, each with a premine of 9 on its own coin.
+    let etches: Vec<Tx> = (0..K as u32).map(|i| txn(&[(cb.txid, i)], &[(0, stone(&[FLAGS, 1, PREMINE, 9])), (100_000, to.clone())])).collect();
+    ch.add(etches.clone());
+    // 3: all K coins into one (no dunestone: everything to the first output). 4: that coin spent on, plainly.
+    let ins: Vec<(Hash256, u32)> = etches.iter().map(|t| (t.txid, 1)).collect();
+    let merge = txn(&ins, &[(1_000_000, to.clone())]);
+    ch.add(vec![merge.clone()]);
+    let hop = txn(&[(merge.txid, 0)], &[(900_000, to.clone())]);
+    ch.add(vec![hop.clone()]);
+    // 5: and on once more under a dunestone that sends 2 of one dune elsewhere: one event, whatever rides along.
+    let one = (2u128 << 16) | 7;
+    let pay = txn(&[(hop.txid, 0)], &[(0, stone(&[0, one, 2, 2])), (800_000, to.clone()), (50_000, p2pkh(0xd2))]);
+    ch.add(vec![pay.clone()]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+    let c = p.chain_no;
+    db.add_indexer(c, Arc::new(FromOne)).unwrap();
+    db.connect_blocks(p, &ch.blocks).unwrap();
+    assert_eq!(dunes::count(&db, c), K as u64);
+    assert_eq!(dunes::balances_on(&db, c, &OutPoint { txid: pay.txid, vout: 1 }).len(), K);
+    assert_eq!(dunes::balances_on(&db, c, &OutPoint { txid: pay.txid, vout: 2 }), vec![(one, 2)]);
+    counts_are_the_rows(&db, "many dunes");
+
+    // A block's journal record is every row it changed: (rows gone, rows written) per table.
+    let changed = |h: u32| {
+        let mut by: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+        for (table, _, val) in arcade_chaindb::journal::decode(&db.journal(c, DUNES, h).unwrap().unwrap()).unwrap() {
+            let x = by.entry(table).or_default();
+            if val.is_some() {
+                x.1 += 1;
+            } else {
+                x.0 += 1;
+            }
+        }
+        by.into_iter().collect::<Vec<_>>()
+    };
+    // The merge: K coins' rows gone, one coin's made; each dune is still on one coin, so no count changes.
+    assert_eq!(changed(3), vec![(dunes::HOLD.to_string(), (K, K)), (dunes::OUT.to_string(), (K, 1))]);
+    // The plain spend: the balances move to the new coin, and that is all.
+    assert_eq!(changed(4), vec![(dunes::HOLD.to_string(), (K, K)), (dunes::OUT.to_string(), (1, 1))]);
+    assert!(dunes::tx_events(&db, c, 3, 1).is_empty() && dunes::tx_events(&db, c, 4, 1).is_empty());
+    // The send by edict: one more coin holds that one dune (its count), and one event with its by-dune row.
+    assert_eq!(
+        changed(5),
+        vec![
+            (dunes::BY_DUNE.to_string(), (0, 1)),
+            (dunes::EV.to_string(), (0, 1)),
+            (dunes::HOLD.to_string(), (K, K + 1)),
+            (dunes::OUT.to_string(), (1, 2)),
+            (dunes::STAT.to_string(), (0, 1)),
+        ]
+    );
+    assert_eq!((dunes::holder_count(&db, c, one), dunes::event_count(&db, c, one)), (2, 3));
+}
+
+/// The first index's tables, as an arcade that ran it has them.
+struct FirstIndex;
+impl Indexer for FirstIndex {
+    fn name(&self) -> &'static str {
+        dunes::V1_INDEX
+    }
+    fn tables(&self) -> Vec<TableDef> {
+        dunes::V1_TABLES.iter().map(|t| TableDef::plain(t)).collect()
+    }
+    fn start_height(&self, _: &ChainParams) -> u32 {
+        1
+    }
+    fn connect(&self, _: &BlockCtx) -> arcade_store::Result<()> {
+        Ok(())
+    }
+}
+
+/// An arcade that ran `dune.v1` (2026-12-04 to 2026-12-07) builds `dune.v2` from scratch: the old journals of
+/// family 14 are forgotten before the new index reads a block, the old rows are deleted, and the index built
+/// again (in bulk, then walked) is the one an arcade that never had the first index has, row for row.
+#[test]
+fn the_first_index_goes_and_the_new_one_is_built_as_on_a_fresh_arcade() {
+    let ch = chain();
+    let c = ch.p.chain_no;
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let fresh = ChainDb::open(fresh_dir.path().join("chain.mdbx")).unwrap();
+    fresh.add_indexer(c, Arc::new(FromOne)).unwrap();
+    fresh.connect_blocks(ch.p, &ch.blocks).unwrap();
+    let want = index_rows(&fresh);
+
+    // The old arcade: journals of family 14 in files (a bulk build's) and rows (the walk's), which stand in for
+    // dune.v1's; rows in the old tables; the old index's progress row.
+    let dir = tempfile::tempdir().unwrap();
+    let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+    db.connect_blocks(ch.p, &ch.blocks).unwrap();
+    db.add_indexer(c, Arc::new(FromOne)).unwrap();
+    db.set_index_init_dir(c, Some(dir.path().join("indexinit")));
+    db.set_index_init_min(1);
+    db.index_init_run(ch.p, dunes::INDEX, false, false, Duration::from_secs(5), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    while db.backfill(ch.p, dunes::INDEX, 500).unwrap() > 0 {}
+    assert!(db.journal_files_bytes(c) > 0 && !journals(&db).is_empty());
+    db.add_indexer(c, Arc::new(FirstIndex)).unwrap();
+    db.remove_indexer(c, dunes::V1_INDEX);
+    db.store(c)
+        .write(|w| {
+            for (i, t) in dunes::V1_TABLES.iter().enumerate() {
+                for n in 0..7u8 {
+                    w.put(t, &[&c.to_be_bytes()[..], &[i as u8, n]].concat(), b"old")?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    db.set_indexed_to(c, dunes::V1_INDEX, Some(600)).unwrap();
+    // The new index's own rows are those of an index that hasn't started (as on the arcade's first start with it).
+    let tables: Vec<String> = dunes::TABLES.iter().map(|t| t.to_string()).collect();
+    while db.remove_index_batch(c, dunes::INDEX, &tables, 50).unwrap() > 0 {}
+    assert_eq!(db.indexed_to(c, dunes::INDEX).unwrap(), None);
+    assert!(!journals(&db).is_empty(), "the old journals are still answered");
+
+    // What arcaded does where the index is added: the family's journals forgotten, then the index on, the old rows gone.
+    assert!(db.forget_journals(c, DUNES).unwrap() > 0);
+    assert!(journals(&db).is_empty() && db.journal_from(c, DUNES).unwrap().is_none());
+    assert_eq!(db.forget_journals(c, DUNES).unwrap(), 0, "again changes nothing");
+    db.add_indexer(c, Arc::new(FromOne)).unwrap();
+    let old: Vec<String> = dunes::V1_TABLES.iter().map(|t| t.to_string()).collect();
+    while db.remove_index_batch(c, dunes::V1_INDEX, &old, 20).unwrap() > 0 {}
+    assert_eq!(db.indexed_to(c, dunes::V1_INDEX).unwrap(), None, "the old index's progress row goes with its last rows");
+    assert!(dunes::V1_TABLES.iter().all(|t| db.scan_all(t).unwrap().is_empty()));
+
+    db.index_init_run(ch.p, dunes::INDEX, false, false, Duration::from_secs(5), &AtomicBool::new(false), &mut |_| {}).unwrap();
+    while db.backfill(ch.p, dunes::INDEX, 500).unwrap() > 0 {}
+    same(&index_rows(&db), &want, "built again");
+    counts_are_the_rows(&db, "built again");
 }

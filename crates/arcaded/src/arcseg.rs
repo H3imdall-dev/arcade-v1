@@ -359,7 +359,7 @@ impl<'a> Units<'a> {
 /// The index families, with the indexer each comes from (the riders come with ord's).
 const JOURNALED: &[(u8, &str)] = {
     use arcade_chaindb::journal::*;
-    &[(ORD, "ord.v1"), (LEDGER, "ledger.v1"), (PROFILES, "profiles.v1"), (MESSAGES, "messages.v1"), (NAMES, "ord.v1"), (TOKENS, "ord.v1"), (MAPS, "ord.v1"), (TAGS, "tags.v1"), (DOGEFEED, "dproto.v1"), (DUNES, "dune.v1")]
+    &[(ORD, "ord.v1"), (LEDGER, "ledger.v1"), (PROFILES, "profiles.v1"), (MESSAGES, "messages.v1"), (NAMES, "ord.v1"), (TOKENS, "ord.v1"), (MAPS, "ord.v1"), (TAGS, "tags.v1"), (DOGEFEED, "dproto.v1"), (DUNES, "dune.v2")]
 };
 
 /// The journal family of an index as Chains & Coins names it; None for an index with no journal (addresses,
@@ -1464,7 +1464,8 @@ mod tests {
         assert_eq!(DUNES, 14);
         assert_eq!(index_family("dunes"), Some(DUNES));
         assert_eq!(family_name(DUNES), "dunes");
-        assert!(JOURNALED.contains(&(DUNES, "dune.v1")));
+        assert!(JOURNALED.contains(&(DUNES, arcade_ledger::dunes::INDEX)));
+        assert_eq!(arcade_ledger::dunes::INDEX, "dune.v2");
         assert!(segment::FAMILIES.contains(&DUNES));
         // No network schedules rules version 10 (RULES_DUNES) yet; 9 is ord packs: the catalog doesn't take it anywhere.
         assert!(!segment::family_at(&arcade_arc::params::MAINNET, DUNES, 10_000_000));

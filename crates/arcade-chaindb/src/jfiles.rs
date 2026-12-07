@@ -439,6 +439,41 @@ impl ChainDb {
         bytes(&self.journal_dir(c))
     }
 
+    /// Forget everything journaled of a family on a chain: its rows, its files, and the height its journals ran
+    /// from. For an index that starts over under a new name with other rows (dune.v1 to dune.v2, 2026-12-07): the
+    /// old index's records would otherwise answer for every height the new one hasn't written yet, and a table
+    /// row left from the old one would answer before the new one's file. Call it before the new index reads its
+    /// first block. Not for a family that still has a sealed segment here (the sealed copy would answer).
+    /// Returns the rows deleted.
+    pub fn forget_journals(&self, c: u16, family: u8) -> Result<u64> {
+        let prefix = &k_journal(c, family, 0)[..3];
+        let store = self.wstore(c)?;
+        let mut rows = 0u64;
+        loop {
+            // Keys only, a few thousand a write: a record may be megabytes.
+            let n = store.write(|w| {
+                let mut keys: Vec<Vec<u8>> = Vec::new();
+                w.for_each_prefix(JOURNAL, prefix, |k, _| {
+                    keys.push(k.to_vec());
+                    Ok(keys.len() < 5_000)
+                })?;
+                for k in &keys {
+                    w.del(JOURNAL, k)?;
+                }
+                if keys.is_empty() {
+                    w.del(crate::schema::STATE, &crate::journal::from_key(c, family))?;
+                }
+                Ok(keys.len() as u64)
+            })?;
+            if n == 0 {
+                break;
+            }
+            rows += n;
+        }
+        remove_ranges(&self.journal_dir(c), family, 0, u32::MAX)?;
+        Ok(rows)
+    }
+
     /// Move a family's settled journal rows from the table to its files: the rows of heights
     /// under `below`, in height order, at most `max_rows` (and 16 MB) a call. They are added to
     /// the files and synced first, then exactly those rows are deleted in one write. A stop in

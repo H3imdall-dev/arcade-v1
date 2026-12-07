@@ -14,16 +14,28 @@
 //! * R5: an edict id delta overflow saturates, and the edict is then checked as any other.
 //!
 //! Tables (add-on, undo-logged with each block; journaled as family DUNES; C = chain number):
-//!   dune.v1.meta     C|id u128            -> entry (binary v1)
-//!   dune.v1.name     C|dune u128          -> id u128
-//!   dune.v1.num      C|number u64         -> id u128
-//!   dune.v1.out      C|txid|vout u32      -> varint pairs (id, amount), by id
-//!   dune.v1.hold     C|id u128|txid|vout  -> amount varint
-//!   dune.v1.etch_tx  C|txid               -> id u128
-//!   dune.v1.ev       C|height|tx|n        -> kind u8|id u128|txid 32|amount varint
-//!   dune.v1.by_dune  C|id u128|height|tx|n -> ()
-//!   dune.v1.state    C|"count" / "reserved" -> u64
+//!   dune.v2.meta     C|id u128            -> entry (binary v1)
+//!   dune.v2.name     C|dune u128          -> id u128
+//!   dune.v2.num      C|number u64         -> id u128
+//!   dune.v2.out      C|txid|vout u32      -> varint pairs (id, amount), by id
+//!   dune.v2.hold     C|id u128|txid|vout  -> amount varint
+//!   dune.v2.etch_tx  C|txid               -> id u128
+//!   dune.v2.ev       C|height|tx|n        -> kind u8|id u128|txid 32|amount varint[|vout varint]
+//!   dune.v2.by_dune  C|id u128|!height|!tx|!n -> ()   (each number's bits flipped: a dune's newest event first)
+//!   dune.v2.stat     C|id u128            -> holders u64|events u64 (the coins holding it; its by_dune rows)
+//!   dune.v2.state    C|"count" / "reserved" -> u64
 //! An id is `height << 16 | tx index` (text `BLOCK:TX`); txids are in internal byte order.
+//!
+//! Version 2 (2026-12-07, the review of the first index; an arcade that ran `dune.v1` builds this one afresh, see
+//! [`V1_INDEX`]). What changed, and why:
+//! * A transfer event is written only for what an edict put on an output. Balances that only pass through to the
+//!   default or pointer output leave no event: version 1 wrote two rows per dune on the coin for every spend, so
+//!   one coin holding 100,000 cheaply etched dunes made each 200-byte spend of it cost 200,000 event rows, kept
+//!   for good. The balances themselves (`out`, `hold`) still move with the coin, as they must.
+//! * `stat` keeps each dune's holder and event counts, so no reader counts rows; `by_dune` sorts newest first, so
+//!   a page of a dune's activity is a seek, not a read of every key.
+//! * A bulk build reads coinbases ([`Bulk::coinbase`]), as the walk and the reference do; a `dune.v1` built in
+//!   bulk never did.
 
 use crate::address::address_of;
 use arcade_chain::params::ChainParams;
@@ -37,17 +49,26 @@ use std::collections::BTreeMap;
 
 /// Dogecoin mainnet's first dunes height (ord-with-dunes `Chain::first_dune_height`).
 pub const START_DOGE: u32 = 5_084_000;
-pub const INDEX: &str = "dune.v1";
-pub const META: &str = "dune.v1.meta";
-pub const NAME: &str = "dune.v1.name";
-pub const NUM: &str = "dune.v1.num";
-pub const OUT: &str = "dune.v1.out";
-pub const HOLD: &str = "dune.v1.hold";
-pub const ETCH_TX: &str = "dune.v1.etch_tx";
-pub const EV: &str = "dune.v1.ev";
-pub const BY_DUNE: &str = "dune.v1.by_dune";
-pub const STATE: &str = "dune.v1.state";
-pub const TABLES: &[&str] = &[META, NAME, NUM, OUT, HOLD, ETCH_TX, EV, BY_DUNE, STATE];
+pub const INDEX: &str = "dune.v2";
+pub const META: &str = "dune.v2.meta";
+pub const NAME: &str = "dune.v2.name";
+pub const NUM: &str = "dune.v2.num";
+pub const OUT: &str = "dune.v2.out";
+pub const HOLD: &str = "dune.v2.hold";
+pub const ETCH_TX: &str = "dune.v2.etch_tx";
+pub const EV: &str = "dune.v2.ev";
+pub const BY_DUNE: &str = "dune.v2.by_dune";
+pub const STAT: &str = "dune.v2.stat";
+pub const STATE: &str = "dune.v2.state";
+pub const TABLES: &[&str] = &[META, NAME, NUM, OUT, HOLD, ETCH_TX, EV, BY_DUNE, STAT, STATE];
+/// The first index (2026-12-04 to 2026-12-07) and its tables: never read. An arcade that ran it builds
+/// [`INDEX`] from the first dune height again and deletes these rows (arcaded::chains, where the index is added).
+pub const V1_INDEX: &str = "dune.v1";
+pub const V1_TABLES: &[&str] =
+    &["dune.v1.meta", "dune.v1.name", "dune.v1.num", "dune.v1.out", "dune.v1.hold", "dune.v1.etch_tx", "dune.v1.ev", "dune.v1.by_dune", "dune.v1.state"];
+/// The rows a reader skips for an `offset` at most ([`holders`], [`events`]): a deeper page is asked for by
+/// the last row seen ([`holders_after`], [`events_before`]), which is a seek whatever its depth.
+pub const MAX_OFFSET: usize = 10_000;
 
 pub const CLAIM_BIT: u128 = 1 << 48;
 pub const MAX_DIVISIBILITY: u8 = 38;
@@ -431,6 +452,10 @@ pub fn parse_id(s: &str) -> Option<u128> {
 pub struct Outcome {
     /// Per output, the dunes it receives (OP_RETURN outputs' moved to `burned`).
     pub allocated: Vec<BTreeMap<u128, u128>>,
+    /// Per output, the part of `allocated` an edict put there (a transfer, a mint's or a premine's landing): what
+    /// the index writes transfer events for. The rest of `allocated` came to the default or pointer output
+    /// without an edict naming it.
+    pub directed: Vec<BTreeMap<u128, u128>>,
     pub burned: BTreeMap<u128, u128>,
     /// Per dune minted: the amount.
     pub minted: BTreeMap<u128, u128>,
@@ -445,6 +470,7 @@ pub struct Outcome {
 pub fn apply(tx: &Tx, stone: Option<&Dunestone>, mut unallocated: BTreeMap<u128, u128>, mut mintable: BTreeMap<u128, u128>, etch: Option<u128>) -> Outcome {
     let n = tx.outputs.len();
     let mut allocated: Vec<BTreeMap<u128, u128>> = vec![BTreeMap::new(); n];
+    let mut directed: Vec<BTreeMap<u128, u128>> = vec![BTreeMap::new(); n];
     let cenotaph = stone.is_some_and(|s| s.cenotaph);
     let pointer = stone.and_then(|s| s.pointer).and_then(|x| usize::try_from(x).ok());
     let mut etch_left = u128::MAX;
@@ -481,6 +507,8 @@ pub fn apply(tx: &Tx, stone: Option<&Dunestone>, mut unallocated: BTreeMap<u128,
                 *balance -= amount;
                 let a = allocated[output].entry(id).or_default();
                 *a = a.wrapping_add(amount);
+                let d = directed[output].entry(id).or_default();
+                *d = d.wrapping_add(amount);
             }
         }
     }
@@ -519,9 +547,10 @@ pub fn apply(tx: &Tx, stone: Option<&Dunestone>, mut unallocated: BTreeMap<u128,
             for (id, b) in std::mem::take(&mut allocated[v]) {
                 burn(id, b);
             }
+            directed[v].clear();
         }
     }
-    Outcome { allocated, burned, minted, premine, etch_left, cenotaph }
+    Outcome { allocated, directed, burned, minted, premine, etch_left, cenotaph }
 }
 
 // ---------------- entries ----------------
@@ -712,8 +741,17 @@ fn hold_key(c: u16, id: u128, op: &OutPoint) -> Vec<u8> {
 fn ev_key(c: u16, h: u32, tx: u32, n: u32) -> Vec<u8> {
     KeyBuf::new().u16(c).u32(h).u32(tx).u32(n).done()
 }
+/// Height, position and event number with their bits flipped, so a dune's rows sort newest first and a page of
+/// its activity is read from a seek (the store has no backward scan).
 fn by_dune_key(c: u16, id: u128, h: u32, tx: u32, n: u32) -> Vec<u8> {
-    KeyBuf::new().u16(c).bytes(&id.to_be_bytes()).u32(h).u32(tx).u32(n).done()
+    KeyBuf::new().u16(c).bytes(&id.to_be_bytes()).u32(!h).u32(!tx).u32(!n).done()
+}
+fn stat_decode(v: Option<&[u8]>) -> (u64, u64) {
+    let g = |at: usize| v.and_then(|v| v.get(at..at + 8)).map(|b| u64::from_be_bytes(b.try_into().unwrap())).unwrap_or(0);
+    (g(0), g(8))
+}
+fn stat_encode(holders: u64, events: u64) -> Vec<u8> {
+    [holders.to_be_bytes(), events.to_be_bytes()].concat()
 }
 
 // ---------------- the index ----------------
@@ -740,13 +778,16 @@ struct St {
     count: u64,
     reserved: u64,
     read: (Option<u64>, Option<u64>),
+    /// Per dune the block touches: the change in the coins holding it, and the events it got (STAT, written
+    /// once at the block's end; nothing in the block's own code reads it).
+    stat: BTreeMap<u128, (i64, u64)>,
 }
 
 impl St {
     fn read(l: &Logged, c: u16) -> Result<St> {
         let g = |n: &[u8]| -> Result<Option<u64>> { Ok(l.get(STATE, &ck(c, n))?.and_then(|v| v.get(..8).map(|b| u64::from_be_bytes(b.try_into().unwrap())))) };
         let (a, b) = (g(b"count")?, g(b"reserved")?);
-        Ok(St { count: a.unwrap_or(0), reserved: b.unwrap_or(0), read: (a, b) })
+        Ok(St { count: a.unwrap_or(0), reserved: b.unwrap_or(0), read: (a, b), stat: BTreeMap::new() })
     }
     /// Written only when changed, so a block that does nothing writes nothing (walk and bulk alike).
     fn write(&self, l: &Logged, c: u16) -> Result<()> {
@@ -756,6 +797,15 @@ impl St {
         if self.read.1 != Some(self.reserved) && !(self.read.1.is_none() && self.reserved == 0) {
             l.put(STATE, &ck(c, b"reserved"), &self.reserved.to_be_bytes())?;
         }
+        // A dune whose holders only changed coins (a balance passing through) has no change here: no row written.
+        for (id, (holders, events)) in &self.stat {
+            if *holders == 0 && *events == 0 {
+                continue;
+            }
+            let k = ck(c, &id.to_be_bytes());
+            let (h, e) = stat_decode(l.get(STAT, &k)?.as_deref());
+            l.put(STAT, &k, &stat_encode(h.saturating_add_signed(*holders), e.saturating_add(*events)))?;
+        }
         Ok(())
     }
 }
@@ -764,13 +814,19 @@ fn get_entry(l: &Logged, c: u16, id: u128) -> Result<Option<Entry>> {
     Ok(l.get(META, &ck(c, &id.to_be_bytes()))?.and_then(|v| entry_decode(&v)))
 }
 
-fn put_event(l: &Logged, c: u16, h: u32, tx: u32, n: &mut u32, kind: u8, id: u128, txid: &Hash256, amount: u128) -> Result<()> {
-    put_event_at(l, c, h, tx, n, kind, id, txid, amount, None)
+/// One transaction's events as they are written: its place, and the number of the next one.
+struct Events<'a> {
+    c: u16,
+    h: u32,
+    tx: u32,
+    n: u32,
+    txid: &'a Hash256,
 }
 
 /// An event, with the output it landed on (a transfer's: the Activity tab shows who got it).
-#[allow(clippy::too_many_arguments)]
-fn put_event_at(l: &Logged, c: u16, h: u32, tx: u32, n: &mut u32, kind: u8, id: u128, txid: &Hash256, amount: u128, vout: Option<u32>) -> Result<()> {
+fn put_event(l: &Logged, st: &mut St, at: &mut Events, kind: u8, id: u128, amount: u128, vout: Option<u32>) -> Result<()> {
+    let (c, h, tx, txid) = (at.c, at.h, at.tx, at.txid);
+    let n = &mut at.n;
     let mut v = vec![kind];
     v.extend_from_slice(&id.to_be_bytes());
     v.extend_from_slice(&txid.0);
@@ -781,6 +837,7 @@ fn put_event_at(l: &Logged, c: u16, h: u32, tx: u32, n: &mut u32, kind: u8, id: 
     l.put(EV, &ev_key(c, h, tx, *n), &v)?;
     if kind != EV_CENOTAPH {
         l.put(BY_DUNE, &by_dune_key(c, id, h, tx, *n), b"")?;
+        st.stat.entry(id).or_default().1 += 1;
     }
     *n += 1;
     Ok(())
@@ -801,6 +858,7 @@ impl DunesIndexer {
                 l.del(OUT, &k)?;
                 for (id, n) in balance_decode(&v) {
                     l.del(HOLD, &hold_key(c, id, &i.prevout))?;
+                    st.stat.entry(id).or_default().0 -= 1;
                     let u = unallocated.entry(id).or_default();
                     *u = u.wrapping_add(n);
                 }
@@ -849,14 +907,13 @@ impl DunesIndexer {
         }
         let out = apply(tx, stone.as_ref(), unallocated, mintable, etch.map(|e| e.0));
         let txid = &tx.txid;
-        let p32 = pos as u32;
-        let mut ev = 0u32;
+        let mut ev = Events { c, h, tx: pos as u32, n: 0, txid };
         for (id, m) in &out.minted {
             if let Some(mut e) = get_entry(l, c, *id)? {
                 e.supply = e.supply.wrapping_add(*m);
                 e.mints = e.mints.wrapping_add(1);
                 l.put(META, &ck(c, &id.to_be_bytes()), &entry_encode(&e))?;
-                put_event(l, c, h, p32, &mut ev, EV_MINT, *id, txid, *m)?;
+                put_event(l, st, &mut ev, EV_MINT, *id, *m, None)?;
             }
         }
         if let Some((id, dune, e)) = etch {
@@ -881,10 +938,10 @@ impl DunesIndexer {
             l.put(ETCH_TX, &ck(c, &txid.0), &id.to_be_bytes())?;
             l.put(META, &ck(c, &id.to_be_bytes()), &entry_encode(&ent))?;
             st.count += 1;
-            put_event(l, c, h, p32, &mut ev, EV_ETCH, id, txid, ent.premine)?;
+            put_event(l, st, &mut ev, EV_ETCH, id, ent.premine, None)?;
         }
         if out.cenotaph {
-            put_event(l, c, h, p32, &mut ev, EV_CENOTAPH, 0, txid, 0)?;
+            put_event(l, st, &mut ev, EV_CENOTAPH, 0, 0, None)?;
         }
         for (vout, bals) in out.allocated.iter().enumerate() {
             if bals.is_empty() {
@@ -896,7 +953,12 @@ impl DunesIndexer {
                 let mut v = Vec::new();
                 varint_put(*n, &mut v);
                 l.put(HOLD, &hold_key(c, *id, &op), &v)?;
-                put_event_at(l, c, h, p32, &mut ev, EV_TRANSFER, *id, txid, *n, Some(vout as u32))?;
+                st.stat.entry(*id).or_default().0 += 1;
+            }
+            // An event only for what an edict put here (docs/DUNES.md, Events): the events of a transaction are
+            // then at most its edicts, however many dunes ride on the coins it spends.
+            for (id, n) in &out.directed[vout] {
+                put_event(l, st, &mut ev, EV_TRANSFER, *id, *n, Some(vout as u32))?;
             }
         }
         for (id, n) in &out.burned {
@@ -905,7 +967,7 @@ impl DunesIndexer {
                 l.put(META, &ck(c, &id.to_be_bytes()), &entry_encode(&e))?;
             }
             if *n > 0 {
-                put_event(l, c, h, p32, &mut ev, EV_BURN, *id, txid, *n)?;
+                put_event(l, st, &mut ev, EV_BURN, *id, *n, None)?;
             }
         }
         Ok(())
@@ -1003,17 +1065,19 @@ pub fn resolve(db: &ChainDb, c: u16, q: &str) -> Option<u128> {
     Some(u128::from_be_bytes(v.get(..16)?.try_into().ok()?))
 }
 
-/// Holders of a dune: (count of coins holding it).
+/// A dune's counts as connect keeps them (STAT): (coins holding it, its events).
+fn stat(db: &ChainDb, c: u16, id: u128) -> (u64, u64) {
+    stat_decode(rd_get(db, c, STAT, &ck(c, &id.to_be_bytes())).as_deref())
+}
+
+/// Holders of a dune: the count of coins holding it (kept with each block: one read).
 pub fn holder_count(db: &ChainDb, c: u16, id: u128) -> u64 {
-    let pre = ck(c, &id.to_be_bytes());
-    let mut n = 0u64;
-    let _ = db.store(c).read(|r| {
-        r.for_each_prefix(HOLD, &pre, |_, _| {
-            n += 1;
-            Ok(true)
-        })
-    });
-    n
+    stat(db, c, id).0
+}
+
+/// A dune's events (the rows [`events`] pages through; kept with each block: one read).
+pub fn event_count(db: &ChainDb, c: u16, id: u128) -> u64 {
+    stat(db, c, id).1
 }
 
 pub fn entry_json(id: u128, e: &Entry, height: Option<u32>) -> Value {
@@ -1032,7 +1096,8 @@ pub fn entry_json(id: u128, e: &Entry, height: Option<u32>) -> Value {
     })
 }
 
-/// Newest first: dunes numbered below `count - offset`.
+/// Newest first: dunes numbered below `count - offset`, 200 a page at most (a read by number each, and one of
+/// its counts: nothing is scanned).
 pub fn list(db: &ChainDb, c: u16, offset: u64, n: usize, height: Option<u32>) -> Vec<Value> {
     let total = count(db, c);
     let mut out = Vec::new();
@@ -1091,26 +1156,34 @@ pub fn script_balances(db: &ChainDb, p: &ChainParams, scripts: &[Vec<u8>]) -> Re
         .collect())
 }
 
-/// Coins holding one dune: owner, amount, coin. `offset`/`n` page them in key order.
+/// Coins holding one dune: owner, amount, coin. `offset`/`n` page them in key order; `n` is at most 500 and an
+/// `offset` past [`MAX_OFFSET`] answers nothing ([`holders_after`] reads on from the last coin seen).
 pub fn holders(db: &ChainDb, p: &ChainParams, id: u128, offset: usize, n: usize) -> Result<Vec<Value>> {
+    if offset > MAX_OFFSET {
+        return Ok(Vec::new());
+    }
+    holders_page(db, p, id, None, offset, n)
+}
+
+/// The coins holding one dune after the coin `after` in key order (None: from the first), `n` at most (500):
+/// a seek, whatever the page.
+pub fn holders_after(db: &ChainDb, p: &ChainParams, id: u128, after: Option<&OutPoint>, n: usize) -> Result<Vec<Value>> {
+    holders_page(db, p, id, after, 0, n)
+}
+
+fn holders_page(db: &ChainDb, p: &ChainParams, id: u128, after: Option<&OutPoint>, offset: usize, n: usize) -> Result<Vec<Value>> {
     let c = p.chain_no;
     let pre = ck(c, &id.to_be_bytes());
-    let mut keys: Vec<(OutPoint, u128)> = Vec::new();
-    let mut skipped = 0usize;
-    let want = n.min(500);
-    db.store(c).read(|r| {
-        r.for_each_prefix(HOLD, &pre, |k, v| {
-            if skipped < offset {
-                skipped += 1;
-                return Ok(true);
-            }
-            let t = pre.len();
-            if let Some(txid) = k.get(t..t + 32).and_then(|b| b.try_into().ok()).map(Hash256) {
-                keys.push((OutPoint { txid, vout: be_u32(k, t + 32) }, varint_decode(v).0));
-            }
-            Ok(keys.len() < want)
-        })
-    })?;
+    let after = after.map(|op| hold_key(c, id, op));
+    let (offset, want) = (offset.min(MAX_OFFSET), n.min(500));
+    let t = pre.len();
+    let keys: Vec<(OutPoint, u128)> = db
+        .store(c)
+        .read(|r| r.scan_after(HOLD, &pre, after.as_deref(), offset + want))?
+        .iter()
+        .skip(offset)
+        .filter_map(|(k, v)| Some((OutPoint { txid: Hash256(k.get(t..t + 32)?.try_into().ok()?), vout: be_u32(k, t + 32) }, varint_decode(v).0)))
+        .collect();
     let mut out = Vec::new();
     for (op, amount) in keys {
         let coin = db.coin(p, &op)?;
@@ -1131,7 +1204,8 @@ fn ev_json(k: &[u8], v: &[u8], c_len: usize) -> Option<Value> {
     let txid = Hash256(v.get(17..49)?.try_into().ok()?);
     let rest = v.get(49..)?;
     let (amount, used) = varint_decode(rest);
-    let mut j = json!({"kind": kind_name(kind), "id": id_text(id), "height": h, "tx_index": tx, "txid": txid.to_hex(), "amount": amount.to_string()});
+    // `n`: the event's number in its transaction; with height and tx_index, the place [`events_before`] reads on from.
+    let mut j = json!({"kind": kind_name(kind), "id": id_text(id), "height": h, "tx_index": tx, "n": be_u32(k, c_len + 8), "txid": txid.to_hex(), "amount": amount.to_string()});
     // A transfer's output (events written since the Activity tab shows who got it).
     if rest.len() > used {
         j["vout"] = json!(varint_decode(&rest[used..]).0 as u64);
@@ -1139,27 +1213,40 @@ fn ev_json(k: &[u8], v: &[u8], c_len: usize) -> Option<Value> {
     Some(j)
 }
 
-/// One dune's events, newest first.
+/// One dune's events, newest first: (how many it has, a page of them). `n` is at most 200 and an `offset` past
+/// [`MAX_OFFSET`] answers no rows ([`events_before`] reads on from the last event seen).
 pub fn events(db: &ChainDb, c: u16, id: u128, offset: usize, n: usize) -> Result<(u64, Vec<Value>)> {
+    let total = event_count(db, c, id);
+    if offset > MAX_OFFSET {
+        return Ok((total, Vec::new()));
+    }
+    Ok((total, events_page(db, c, id, None, offset, n)?))
+}
+
+/// A dune's events older than the one at `before` (its `height`, `tx_index` and `n`; None: from the newest),
+/// newest first, `n` at most (200): a seek, whatever the page.
+pub fn events_before(db: &ChainDb, c: u16, id: u128, before: Option<(u32, u32, u32)>, n: usize) -> Result<Vec<Value>> {
+    events_page(db, c, id, before, 0, n)
+}
+
+fn events_page(db: &ChainDb, c: u16, id: u128, before: Option<(u32, u32, u32)>, offset: usize, n: usize) -> Result<Vec<Value>> {
     let pre = ck(c, &id.to_be_bytes());
-    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let after = before.map(|(h, tx, k)| by_dune_key(c, id, h, tx, k));
+    let (offset, want) = (offset.min(MAX_OFFSET), n.min(200));
     db.store(c).read(|r| {
-        r.for_each_prefix(BY_DUNE, &pre, |k, _| {
-            keys.push(k[pre.len()..].to_vec());
-            Ok(true)
-        })
-    })?;
-    let total = keys.len() as u64;
-    let mut out = Vec::new();
-    for tail in keys.iter().rev().skip(offset).take(n.min(200)) {
-        let k = ck(c, tail);
-        if let Some(v) = rd_get(db, c, EV, &k) {
-            if let Some(j) = ev_json(&k, &v, 2) {
+        let mut out = Vec::new();
+        for (k, _) in r.scan_after(BY_DUNE, &pre, after.as_deref(), offset + want)?.iter().skip(offset) {
+            if k.len() < pre.len() + 12 {
+                continue;
+            }
+            let t = pre.len();
+            let ek = ev_key(c, !be_u32(k, t), !be_u32(k, t + 4), !be_u32(k, t + 8));
+            if let Some(j) = r.get(EV, &ek)?.and_then(|v| ev_json(&ek, &v, 2)) {
                 out.push(j);
             }
         }
-    }
-    Ok((total, out))
+        Ok(out)
+    })
 }
 
 /// The events of one transaction (its block and position), in order.
@@ -1305,6 +1392,51 @@ mod tests {
         assert_eq!(minimum_at(START_DOGE - 1 + HALVING_10X), 0);
     }
 
+    /// 2026-12-07: version 1 wrote a transfer event (two rows) for every dune on every coin spent. Only what an
+    /// edict placed is an event now; the rest of a coin's dunes move to the default or pointer output without one.
+    #[test]
+    fn only_what_an_edict_placed_is_directed() {
+        let (a, b) = ((7u128 << 16) | 1, (7u128 << 16) | 2);
+        // A coin with A, B and a thousand other dunes; the edict sends 4 A to output 2, the pointer is output 1.
+        let mut held: BTreeMap<u128, u128> = (0..1000u128).map(|i| ((9 << 16) | i, 1)).collect();
+        held.insert(a, 10);
+        held.insert(b, 5);
+        let t = tx_of(&[POINTER, 1, BODY, a, 4, 2], 4);
+        let o = apply(&t, Dunestone::from_tx(&t).as_ref(), held.clone(), BTreeMap::new(), None);
+        assert_eq!(o.directed[2], BTreeMap::from([(a, 4)]));
+        assert!(o.directed[0].is_empty() && o.directed[1].is_empty() && o.directed[3].is_empty());
+        assert_eq!(o.allocated[2], BTreeMap::from([(a, 4)]));
+        assert_eq!((o.allocated[1].len(), o.allocated[1][&a], o.allocated[1][&b]), (1002, 6, 5));
+        assert_eq!(o.directed.iter().map(|d| d.len()).sum::<usize>(), 1, "one edict, one event, whatever rides along");
+        // No dunestone at all: everything goes to the first output that isn't an OP_RETURN, and nothing is directed.
+        let mut plain = tx_of(&[], 2);
+        plain.outputs[0].script_pubkey = vec![0x51];
+        let o = apply(&plain, None, held.clone(), BTreeMap::new(), None);
+        assert_eq!(o.allocated[0].len(), 1002);
+        assert!(o.directed.iter().all(|d| d.is_empty()));
+        // An edict to the pointer output itself: its amount is directed, the remainder beside it is not.
+        let t = tx_of(&[POINTER, 1, BODY, a, 4, 1], 3);
+        let o = apply(&t, Dunestone::from_tx(&t).as_ref(), held.clone(), BTreeMap::new(), None);
+        assert_eq!((o.directed[1].clone(), o.allocated[1][&a]), (BTreeMap::from([(a, 4)]), 10));
+        // An edict to an OP_RETURN output is a burn, not a transfer.
+        let t = tx_of(&[BODY, a, 4, 0], 2);
+        let o = apply(&t, Dunestone::from_tx(&t).as_ref(), held, BTreeMap::new(), None);
+        assert!(o.directed.iter().all(|d| d.is_empty()));
+        assert_eq!(o.burned, BTreeMap::from([(a, 4)]));
+    }
+
+    #[test]
+    fn a_dunes_newest_event_sorts_first() {
+        let id = (5_084_000u128 << 16) | 1;
+        let k = |h, tx, n| by_dune_key(1, id, h, tx, n);
+        assert!(k(5_084_010, 0, 0) < k(5_084_009, 9, 9), "a later block first");
+        assert!(k(5_084_010, 3, 0) < k(5_084_010, 2, 9), "then a later transaction");
+        assert!(k(5_084_010, 3, 2) < k(5_084_010, 3, 1), "then a later event");
+        assert!(k(5_084_010, 3, 2).starts_with(&ck(1, &id.to_be_bytes())), "under the dune's prefix");
+        assert_eq!(stat_decode(Some(&stat_encode(3, 9))), (3, 9));
+        assert_eq!(stat_decode(None), (0, 0));
+    }
+
     #[test]
     fn an_etching_with_terms_and_a_premine() {
         // flags etching|terms, dune, divisibility 2, symbol, cap 100, limit 1000, premine 5.
@@ -1428,7 +1560,7 @@ mod tests {
 
     #[test]
     fn a_transfer_event_keeps_its_output() {
-        // kind | id | txid | amount varint | vout varint (older events end after the amount).
+        // kind | id | txid | amount varint | vout varint (only a transfer has the last).
         let mut v = vec![EV_TRANSFER];
         v.extend_from_slice(&(7u128 << 16 | 1).to_be_bytes());
         v.extend_from_slice(&[9u8; 32]);

@@ -340,7 +340,32 @@ pub fn run(node: Arc<Node>) {
         let mut chains: Vec<&'static ChainParams> = vec![node.params];
         chains.extend(node.extra.lock().unwrap().values().filter(|r| !r.paused.load(Ordering::Relaxed)).map(|r| r.params));
         for p in chains {
+            drop_dunes_v1(&node, p);
             one(&node, p);
+        }
+    }
+}
+
+/// The rows of the first Dunes index (`dune.v1`, 2026-12-04 to 2026-12-07) go, some each round, once the new index
+/// (`dune.v2`) is on the chain: crate::chains has by then forgotten the old journals and seals, which it knows to do
+/// by the old index's progress row, and that row goes here with the last rows.
+fn drop_dunes_v1(node: &Node, p: &ChainParams) {
+    use arcade_ledger::dunes::{INDEX, V1_INDEX, V1_TABLES};
+    let c = p.chain_no;
+    if !node.chain.indexers_for(c).contains(&INDEX) || !matches!(node.chain.indexed_to(c, V1_INDEX), Ok(Some(_))) {
+        return;
+    }
+    let tables: Vec<String> = V1_TABLES.iter().map(|t| t.to_string()).collect();
+    let t = Instant::now();
+    // Short writes (the chain's own writes wait behind each), for a few seconds a round.
+    while t.elapsed() < Duration::from_secs(3) && !arcade_chaindb::db::STOPPING.load(Ordering::Relaxed) {
+        match node.chain.remove_index_batch(c, V1_INDEX, &tables, 20_000) {
+            Ok(0) => {
+                let _ = node.app.event("chains", &format!("{}: the rows of the first Dunes index (dune.v1) are gone", p.name));
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => return eprintln!("index init: {}: removing the first Dunes index's rows: {e}", p.name),
         }
     }
 }
