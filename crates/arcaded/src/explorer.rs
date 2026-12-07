@@ -1590,7 +1590,7 @@ fn image_link(x: &Ctx, rec: &Value, id: &str) -> Option<Value> {
     let base = ct.split(';').next().unwrap_or("").trim().to_lowercase();
     let size = rec["size"].as_u64()?;
     if base == "text/html" && size > 0 {
-        return Some(json!({"type": ct, "kind": "html", "src": format!("/content/{id}"), "size": size}));
+        return Some(json!({"type": ct, "kind": "html", "src": format!("/content/{id}"), "size": size, "recursive": recursive_link(x, id, size)}));
     }
     if let Some(v) = media_link(x, rec, id) {
         return Some(v);
@@ -1599,6 +1599,36 @@ fn image_link(x: &Ctx, rec: &Value, id: &str) -> Option<Value> {
         return None;
     }
     Some(json!({"type": ct, "kind": "image", "src": format!("/ord/{}/{id}", x.p.key), "size": size}))
+}
+
+/// Whether content loads other inscriptions (recursion: /content/<id>, /r/... or /recursive/), so the Wallet's and the
+/// Explorer's "Recursive" category can show or hide it.
+pub fn loads_others(body: &[u8]) -> bool {
+    let t = String::from_utf8_lossy(&body[..body.len().min(512 << 10)]);
+    t.contains("/content/") || t.contains("/r/") || t.contains("/recursive/")
+}
+
+/// [`loads_others`] for an inscription shown by a link (its bytes aren't in the answer): read once, kept (content never
+/// changes). HTML and SVG up to 512 KB only.
+fn recursive_link(x: &Ctx, id: &str, size: u64) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashMap<(u16, String), bool>>> = Mutex::new(None);
+    if size > 512 << 10 {
+        return false;
+    }
+    let key = (x.c(), id.to_string());
+    if let Some(v) = SEEN.lock().unwrap().as_ref().and_then(|m| m.get(&key).copied()) {
+        return v;
+    }
+    let v = ord::content(&x.node.chain, x.p, id).map(|(_, b)| loads_others(&b)).unwrap_or(false);
+    let mut g = SEEN.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > 50_000 {
+        m.clear();
+    }
+    m.insert(key, v);
+    v
 }
 
 /// The kind of preview that loads from /content/<id> rather than from bytes in the answer: SVG
@@ -1626,7 +1656,8 @@ fn media_link(x: &Ctx, rec: &Value, id: &str) -> Option<Value> {
     let ct = rec["ct"].as_str().unwrap_or("");
     let size = rec["size"].as_u64().filter(|s| *s > 0)?;
     let kind = media_kind(ct)?;
-    Some(json!({"type": ct, "kind": kind, "src": format!("/content/{id}"), "size": size}))
+    let recursive = kind == "svg" && recursive_link(x, id, size);
+    Some(json!({"type": ct, "kind": kind, "src": format!("/content/{id}"), "size": size, "recursive": recursive}))
 }
 
 /// Types shown as text: text/*, JSON and JavaScript sent as application/*, and XML.
@@ -1669,9 +1700,10 @@ fn content_of(x: &Ctx, id: &str, meta: Option<&Value>, cap: usize) -> Value {
             let image = base.starts_with("image/");
             if text {
                 let t = String::from_utf8_lossy(&bytes[..bytes.len().min(cap.min(64 << 10))]).into_owned();
-                json!({"type": ct, "kind": if base == "text/html" { "html" } else { "text" }, "text": t, "size": bytes.len()})
+                json!({"type": ct, "kind": if base == "text/html" { "html" } else { "text" }, "text": t, "size": bytes.len(), "recursive": loads_others(&bytes)})
             } else if image && bytes.len() <= cap {
-                json!({"type": ct, "kind": "image", "data": format!("data:{base};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)), "size": bytes.len()})
+                json!({"type": ct, "kind": "image", "data": format!("data:{base};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)), "size": bytes.len(),
+                       "recursive": base == "image/svg+xml" && loads_others(&bytes)})
             } else {
                 json!({"type": ct, "kind": "other", "size": bytes.len()})
             }

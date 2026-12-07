@@ -114,7 +114,9 @@
     // A launch's mint is drawn as the collection item it got (the launch index says which), not as its JSON.
     if (i.item && i.item.items && window.arcadeBrowse?.drawItem) {
       t.classList.add("b-mint-pic");
-      window.arcadeBrowse.drawItem(t, i.item.items, i.item.n);
+      Promise.resolve(window.arcadeBrowse.drawItem(t, i.item.items, i.item.n)).then(() => {
+        if (!t.firstChild) t.append(h("div", { class: "x-ph" }, `collection item #${i.item.n}`));
+      });
       return t;
     }
     const c = i.content || {};
@@ -194,10 +196,54 @@
       invoke("open_content", { url: httpBase + path, title }).catch((e) => alert(String(e)));
     } }, "↗");
   }
+  // Categories a viewer can hide (2026-12-07): every inscription falls in one, by what an index says it is (a launch's
+  // mint is a collection item) or by its content: recursive (loads other inscriptions), images, pages, data (JSON), code
+  // and text, media, other. Hidden ones are remembered in this browser and shared by the Wallet and the Explorer.
+  const KINDS = [["collection", "Collection items"], ["recursive", "Recursive"], ["image", "Images"], ["page", "Pages"],
+    ["data", "Data (JSON)"], ["code", "Code & text"], ["media", "Media"], ["other", "Other"]];
+  function kindOf(i) {
+    const c = i.content || {};
+    const t = (c.type || i.ct || i.content_type || "").split(";")[0].trim().toLowerCase();
+    if (i.item) return "collection";
+    if (c.recursive) return "recursive";
+    if (t.startsWith("image/") || c.kind === "image" || c.kind === "svg") return "image";
+    if (t === "text/html" || c.kind === "html") return "page";
+    if (t === "application/json" || t.endsWith("+json")) return "data";
+    if (t.startsWith("text/") || /javascript|ecmascript|xml/.test(t) || c.kind === "text") return "code";
+    if (t.startsWith("audio/") || t.startsWith("video/") || c.kind === "audio" || c.kind === "video") return "media";
+    return "other";
+  }
+  const HIDE_KEY = "arcade.hideKinds";
+  let hidden = new Set();
+  try { hidden = new Set(JSON.parse(localStorage.getItem(HIDE_KEY) || "[]")); } catch { /* no storage here */ }
+  const shown = (i) => !hidden.has(kindOf(i));
+  function setHidden(k, hide) {
+    if (k === null) hidden.clear(); else if (hide) hidden.add(k); else hidden.delete(k);
+    try { localStorage.setItem(HIDE_KEY, JSON.stringify([...hidden])); } catch { /* not kept */ }
+  }
+  // The Hide row for a list: a chip per category it has (with its count); a click hides or shows that category and
+  // calls `redraw`. "Show all" clears what is hidden.
+  function hideRow(list, redraw) {
+    const counts = {};
+    for (const i of list) { const k = kindOf(i); counts[k] = (counts[k] || 0) + 1; }
+    const present = KINDS.filter(([k]) => counts[k] || hidden.has(k));
+    if (present.length < 2 && !hidden.size) return "";
+    return h("div", { class: "x-types x-hide" }, h("span", { class: "faint" }, "Show:"),
+      present.map(([k, label]) => h("button", { class: "chip-btn" + (hidden.has(k) ? "" : " on"), title: hidden.has(k) ? `Show ${label.toLowerCase()}` : `Hide ${label.toLowerCase()}`,
+        onclick: () => { setHidden(k, !hidden.has(k)); redraw(); } }, `${label} · ${fmt(counts[k] || 0)}`)),
+      hidden.size ? h("button", { class: "chip-btn", onclick: () => { setHidden(null); redraw(); } }, "Show all") : "");
+  }
   function insGrid(list) {
     if (!list.length) return h("div", { class: "x-empty" }, "No inscriptions yet.");
-    return h("div", { class: "x-grid" }, list.map((i) => h("div", { class: "x-ins", onclick: () => go("inscription", i.id) }, preview(i),
-      h("div", { class: "cap" }, h("b", {}, `#${fmt(i.n)}`), h("span", { class: "faint" }, fmt(i.h)), i.from_arcade ? "" : contentLink(`/content/${i.id}`, `Inscription #${fmt(i.n)}`)))));
+    const box = h("div", {});
+    const draw = () => {
+      const vis = list.filter(shown);
+      box.replaceChildren(hideRow(list, draw), vis.length ? h("div", { class: "x-grid" }, vis.map((i) => h("div", { class: "x-ins", onclick: () => go("inscription", i.id) }, preview(i),
+        h("div", { class: "cap" }, h("b", {}, `#${fmt(i.n)}`), h("span", { class: "faint" }, fmt(i.h)), i.from_arcade ? "" : contentLink(`/content/${i.id}`, `Inscription #${fmt(i.n)}`)))))
+        : h("div", { class: "x-empty" }, `All ${fmt(list.length)} here are in hidden categories.`));
+    };
+    draw();
+    return box;
   }
   // An arcade-ledger inscription's HTML runs from /app/<chain>/<txid> (its sandboxed page).
   const ledgerItem = (i) => {
@@ -1162,6 +1208,6 @@
     go(p, a, !from && !other);
   }
   // links/preview: the Wallet asks for and draws its NFTs as the Explorer does (HTML and SVG run sandboxed, in turns).
-  window.arcadeExplorer = { go, open: openOn, chain: () => chain, links: imgArgs, preview: (i) => preview(i), pickKey: (k) => { const c = chains.find((x) => x.key === k && (x.installed || x.borrowed)); if (c && c.key !== chain?.key) pick(c); } };
+  window.arcadeExplorer = { go, open: openOn, chain: () => chain, links: imgArgs, preview: (i) => preview(i), kindOf, shown, hideRow, pickKey: (k) => { const c = chains.find((x) => x.key === k && (x.installed || x.borrowed)); if (c && c.key !== chain?.key) pick(c); } };
   window.arcadeChain = () => chain;
 })();

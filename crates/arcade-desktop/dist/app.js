@@ -954,22 +954,37 @@ function drawPane(ch) {
       else t.append(h("div", { class: "x-ph" }, c.kind === "html" ? "HTML" : c.kind === "missing" ? "content not stored" : (c.type || "binary")));
       return t;
     };
-    const both = [(ins || []).length, lins.length, its.length].filter(Boolean).length > 1;
+    // Categories the viewer hides (the Explorer's: window.arcadeExplorer.kindOf / hideRow), over everything listed here.
+    const X = window.arcadeExplorer;
+    const linsAs = (i) => ({ content: i.content || {}, ct: i.content_type });
+    const every = [...(ins || []), ...lins.map(linsAs), ...its.map(() => ({ item: true }))];
+    const keep = (i) => !X?.shown || X.shown(i);
+    const hideRow = X?.hideRow ? X.hideRow(every, () => drawPane(ch)) : "";
+    const ins0 = ins;
+    {
+      const vis = (ins0 || []).filter(keep), lv = lins.filter((i) => keep(linsAs(i))), iv = its.filter(() => keep({ item: true }));
+      if (every.length && !vis.length && !lv.length && !iv.length) {
+        pane.replaceChildren(lagNote ? h("p", { class: "note" }, lagNote) : "", hideRow, h("div", { class: "x-empty" }, "Everything here is in a hidden category."));
+        return;
+      }
+    }
+    const both = [(ins || []).filter(keep).length, lins.filter((i) => keep(linsAs(i))).length, its.length && keep({ item: true }) ? its.length : 0].filter(Boolean).length > 1;
     pane.replaceChildren(
       lagNote ? h("p", { class: "note" }, lagNote) : "",
+      hideRow,
       // Collection items minted from launches (ARCADE chain): each drawn from its collection's sheet, as the Browser's
       // Mint panel draws them.
-      its.length ? h("div", {},
+      its.length && keep({ item: true }) ? h("div", {},
         both ? h("h3", {}, "Collection items") : "",
         h("div", { class: "x-grid" }, its.map((i) => {
           const pic = h("div", { class: "x-thumb b-mint-pic" });
           if (i.items && window.arcadeBrowse?.drawItem) window.arcadeBrowse.drawItem(pic, i.items, i.n);
           return h("div", { class: "x-ins", title: `${i.id} · launch ${i.l}` }, pic, h("div", { class: "cap" }, h("b", {}, `#${num(i.n)}`), " ", h("span", { class: "faint" }, "collection")));
         }))) : "",
-      ins && ins.length ? h("div", {},
+      ins && ins.filter(keep).length ? h("div", {},
         both ? h("h3", {}, "Inscriptions") : "",
         v.inscription_count > ins.length ? h("p", { class: "note" }, `Showing ${ins.length} of ${num(v.inscription_count)}.`) : "",
-        h("div", { class: "x-grid" }, ins.map((i) => {
+        h("div", { class: "x-grid" }, ins.filter(keep).map((i) => {
           // Send (2026-11-12, ord.send): the coin whole to the recipient, signed by whichever of this wallet's
           // addresses holds it (any address type, any slot: 2026-12-05).
           const sendable = w && w.own;
@@ -978,10 +993,10 @@ function drawPane(ch) {
           return h("div", { class: "x-ins", onclick: () => openExplorer("inscription", i.id) }, pic, h("div", { class: "cap" }, h("b", {}, `#${num(i.n)}`), " ", send));
         }))) : "",
       // Arcade inscriptions (the arcade ledger's own, e.g. game items): kept here, or from an arcade keeping the ledger.
-      lins.length ? h("div", {},
+      lins.filter((i) => keep(linsAs(i))).length ? h("div", {},
         both ? h("h3", {}, "Arcade inscriptions") : "",
         v.ledger_inscription_count > lins.length ? h("p", { class: "note" }, `Showing ${lins.length} of ${num(v.ledger_inscription_count)} arcade inscriptions.`) : "",
-        h("div", { class: "x-grid" }, lins.map((i) => {
+        h("div", { class: "x-grid" }, lins.filter((i) => keep(linsAs(i))).map((i) => {
           // Send (2026-12-04, linsc.send): an INSC transfer from whichever of this wallet's keys holds it.
           const send = w && w.own && ledgerChain(picked().key) ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickLins(i); } }, "Send") : "";
           return h("div", { class: "x-ins", onclick: () => openExplorer("linsc", i.txid) },
