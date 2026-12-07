@@ -34,6 +34,9 @@ const INSC = (() => {
   let built = false;
 
   const unit = (k) => (typeof TICKERS !== "undefined" && TICKERS[k]) || k.toUpperCase();
+  // A mainnet: real coins spent and a permanent inscription (2026-12-07: a picture meant for DigiByte testnet went to
+  // DigiByte mainnet). Every test chain's key ends in "test" (dgbtest, peptest, ltctest, arctest, ltcregtest).
+  const realCoins = (k) => !!k && !/test$/.test(k);
   const coins = (v, k) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${unit(k)}`;
   const b64 = (bytes) => { let s = ""; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); };
   // The content type by the file's ending, as ord names them; the browser's own word only for other endings (it
@@ -115,7 +118,7 @@ const INSC = (() => {
       h("strong", {}, "Drop files here"), " or click to choose them", h("br"),
       h("span", { class: "insc-hint" }, `Each file becomes one inscription, up to ${MAX.toLocaleString()} bytes. Named 1, 2, 3 …, they go in number order.`));
     const sel = h("select", { id: "insc-chain", onchange: (e) => switchTo(e.target.value) },
-      ...have.map((k) => h("option", { value: k, selected: k === st.chain }, CHAINS[k])));
+      ...have.map((k) => h("option", { value: k, selected: k === st.chain }, CHAINS[k] + (realCoins(k) ? " · real coins" : ""))));
     const toOn = h("input", { type: "checkbox", id: "insc-to-on", onchange: (e) => { $("insc-to").hidden = !e.target.checked; price(); } });
     const to = h("input", { type: "text", id: "insc-to", hidden: true, placeholder: "An address or @tag on the same chain", onchange: price });
     box.replaceChildren(
@@ -186,8 +189,11 @@ const INSC = (() => {
         ["Total", coins(total, st.chain)]];
       if (free !== null) rows.push(["In your wallet", coins(free, st.chain)]);
       const short = free !== null && free < total;
+      const real = realCoins(st.chain), testKey = st.chain + "test";
       box.replaceChildren(
         h("div", { class: "k" }, "Review"),
+        real ? h("p", { class: "note warn" }, h("strong", {}, `${pickedName()} is a mainnet: this spends real ${unit(st.chain)}, and the inscription is permanent.`),
+          CHAINS[testKey] ? ` To try it first, pick ${CHAINS[testKey]} in Chain above.` : "") : "",
         h("table", { class: "insc-cost" }, ...rows.map(([a, b]) => h("tr", {}, h("td", {}, a), h("td", {}, b)))),
         h("p", { class: "insc-hint" }, `Goes to ${to || "this wallet"}. ` + (rounds > qs.length
           ? `The network takes 25 waiting transactions at once, so this takes about ${rounds} blocks; the arcade sends the rest on its own, after a restart too.`
@@ -195,7 +201,7 @@ const INSC = (() => {
         short ? h("p", { class: "note warn" }, `Not enough ${unit(st.chain)}: ${coins(total - free, st.chain)} more is needed.`) : "",
         st.confirm
           ? h("div", { class: "row" },
-              h("button", { class: "primary", onclick: go }, `Yes, inscribe ${qs.length} file${qs.length === 1 ? "" : "s"} for ${coins(total, st.chain)}`),
+              h("button", { class: "primary", onclick: go }, `Yes, inscribe ${qs.length} file${qs.length === 1 ? "" : "s"} on ${pickedName()} for ${coins(total, st.chain)}${real ? " (real coins)" : ""}`),
               h("button", { onclick: () => { st.confirm = false; price(); } }, "Not now"))
           : h("div", { class: "row" }, h("button", { class: "primary", disabled: short || st.running, onclick: () => { st.confirm = true; price(); } }, st.running ? "Inscribing…" : "Inscribe")));
     } catch (e) { box.replaceChildren(h("p", { class: "msg bad" }, e.message)); }
