@@ -674,7 +674,7 @@ fn dune_ask_mesh(node: &Node, p: &ChainParams, ops: &[OutPoint]) {
 
 /// Where the check of a coin's dunes stands here, for a caution or an error: how far this arcade's own Dunes index
 /// has read, or that it keeps none.
-fn dunes_progress(node: &Node, p: &ChainParams) -> String {
+pub(crate) fn dunes_progress(node: &Node, p: &ChainParams) -> String {
     let tip = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height);
     let of = tip.map(|t| format!(" of {t}")).unwrap_or_default();
     match local_dunes(node, p) {

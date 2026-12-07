@@ -1408,7 +1408,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "token20.sends" => Ok(crate::tokensend::t20_sends(node)),
         "dunes.send" => crate::dunesend::send_req(node, req),
         "dunes.sends" => crate::dunesend::sends(node, req),
-        "ord.send" => crate::ordsend::send(node, s("chain").as_deref(), &s("inscription").ok_or("inscription required")?, &s("to").ok_or("to required")?, req["send"] == true),
+        "ord.send" => crate::ordsend::send(node, s("chain").as_deref(), &s("inscription").ok_or("inscription required")?, &s("to").ok_or("to required")?, req["send"] == true, req["with_dunes"] == true),
         "swap.place" => crate::swaps::place(node, &req["give"], &req["get"], &req),
         "swap.release" => crate::swaps::release(node, &s("order").ok_or("order required")?),
         "swap.book" => Ok(json!(crate::swaps::book(node))),
