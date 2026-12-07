@@ -139,6 +139,41 @@ fn by_proofs_read(node: &Node, seed: &[u8], home: &'static ChainParams) -> Optio
     })
 }
 
+/// What history at the two schemes' addresses says about restored words.
+#[derive(Debug, PartialEq, Eq)]
+enum History {
+    /// One scheme's addresses were used and the other's were not: that scheme.
+    Says(Paths, &'static str),
+    /// It doesn't tell (the words why): the caller is asked.
+    Unsure(&'static str),
+    /// No history at either.
+    Nothing,
+}
+
+/// [`detect`]'s history rule. `used`: history found at the [shared, standard] addresses; `blind`: some lookup for that
+/// scheme wasn't answered; `proofs_read`: the account's wallet proofs could be read (and name no scheme).
+///
+/// History at one scheme only says "that scheme" when the other side is known to be empty: every lookup for it
+/// answered, and the wallet proofs were read. Words can have old coins at the shared paths and be a standard account
+/// since; its proofs say so, so while they can't be read (a fresh install, ARCADE not reached yet) one-sided history
+/// is not trusted, and neither is "none" from a chain that didn't answer (PR 97 re-review, F6). Then nothing is
+/// guessed: the caller is asked (`paths_unknown`).
+fn by_history(used: [bool; 2], blind: [bool; 2], proofs_read: bool) -> History {
+    let (says, other, why) = match used {
+        [true, true] => return History::Unsure("both the shared-path and the standard-path addresses have history"),
+        [false, false] => return History::Nothing,
+        [true, false] => (Paths::Shared, 1, "the shared-path addresses have history, the standard ones none"),
+        [false, true] => (Paths::Standard, 0, "the standard-path addresses have history, the shared ones none"),
+    };
+    if !proofs_read {
+        return History::Unsure("only one scheme's addresses have history, and this account's wallet proofs, which would say for sure, can't be read here yet");
+    }
+    if blind[other] {
+        return History::Unsure("only one scheme's addresses have history so far, and not every chain answered for the other scheme's");
+    }
+    History::Says(says, why)
+}
+
 /// How long restore detection waits for lenders of borrowed chains.
 const DETECT_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 
@@ -163,6 +198,9 @@ pub fn detect(node: &Node, phrase: &str) -> Result<(Option<Paths>, Value), Strin
     }
     // History on the chains where the two schemes give different keys: the home chain first, then each chain read here.
     let mut used = [false; 2];
+    // A scheme some lookup didn't answer for (a chain that couldn't be read just now, a lender that was too slow):
+    // "no history" there is not known.
+    let mut blind = [false; 2];
     let mut looked = Vec::new();
     // (scheme, chain, address, script) to look up: kept chains answer at once; borrowed ones ask lenders, at once and
     // for at most DETECT_WAIT (the words are saved only after this, and a restore must answer quickly).
@@ -184,39 +222,56 @@ pub fn detect(node: &Node, phrase: &str) -> Result<(Option<Paths>, Value), Strin
     }
     let (now, later): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|(_, p, ..)| !crate::borrow::is_borrowed(p.key) || crate::chains::kept(node, p));
     for (i, p, a, script) in now {
-        if seen(node, p, &a, &script) == Some(true) {
-            used[i] = true;
+        match seen(node, p, &a, &script) {
+            Some(true) => used[i] = true,
+            Some(false) => {}
+            None => blind[i] = true,
         }
     }
     match node.me.get().and_then(|w| w.upgrade()) {
         Some(me) if !later.is_empty() => {
             let (tx, rx) = std::sync::mpsc::channel();
-            let n = later.len();
+            // How many answers each scheme still owes: what is left when the wait ends was not answered.
+            let mut owed = [0usize; 2];
             for (i, p, a, script) in later {
+                owed[i] += 1;
                 let (tx, me) = (tx.clone(), me.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send((i, seen(&me, p, &a, &script) == Some(true)));
+                    let _ = tx.send((i, seen(&me, p, &a, &script)));
                 });
             }
             drop(tx);
             let until = std::time::Instant::now() + DETECT_WAIT;
-            for _ in 0..n {
+            while owed != [0, 0] {
                 let Some(left) = until.checked_duration_since(std::time::Instant::now()) else { break };
                 match rx.recv_timeout(left) {
-                    Ok((i, true)) => used[i] = true,
-                    Ok(_) => {}
+                    Ok((i, answer)) => {
+                        owed[i] -= 1;
+                        match answer {
+                            Some(true) => used[i] = true,
+                            Some(false) => {}
+                            None => blind[i] = true,
+                        }
+                    }
                     Err(_) => break,
                 }
             }
+            for i in 0..2 {
+                blind[i] |= owed[i] > 0;
+            }
         }
-        _ => {}
+        // Nobody to ask the lenders through (a bare node): those lookups were not answered.
+        _ => {
+            for (i, ..) in &later {
+                blind[*i] = true;
+            }
+        }
     }
     ev["looked"] = json!(looked);
-    match used {
-        [true, false] => return done(Some(Paths::Shared), "the shared-path addresses have history, the standard ones none", ev),
-        [false, true] => return done(Some(Paths::Standard), "the standard-path addresses have history, the shared ones none", ev),
-        [true, true] => return done(None, "both the shared-path and the standard-path addresses have history", ev),
-        _ => {}
+    match by_history(used, blind, !matches!(proofs, ByProofs::Unread)) {
+        History::Says(s, why) => return done(Some(s), why, ev),
+        History::Unsure(why) => return done(None, why, ev),
+        History::Nothing => {}
     }
     // The home key is the same under both schemes (ARCADE, test chains) and holds an @tag, and its wallet proofs were
     // read and there are none: an account made before the standard scheme (a standard one claims its @tag only after its
@@ -623,6 +678,26 @@ mod tests {
         assert!(set(node, Paths::Shared).unwrap_err().contains("1 swap still running"));
         // Asking for the scheme it has is not a switch: nothing to refuse.
         assert_eq!(set(node, Paths::Standard).unwrap()["changed"], false);
+    }
+
+    /// History at one scheme's addresses names that scheme only when the other side is known to be empty: the wallet
+    /// proofs were read, and every lookup for the other scheme answered. Otherwise it is not a guess but a question.
+    #[test]
+    fn one_sided_history_counts_only_when_the_other_side_was_read() {
+        let (seen, none) = ([false; 2], [false, false]);
+        assert_eq!(by_history([true, false], seen, true), History::Says(Paths::Shared, "the shared-path addresses have history, the standard ones none"));
+        assert_eq!(by_history([false, true], seen, true), History::Says(Paths::Standard, "the standard-path addresses have history, the shared ones none"));
+        // The proofs couldn't be read: shared history alone doesn't make it a shared account (and the other way).
+        assert!(matches!(by_history([true, false], seen, false), History::Unsure(w) if w.contains("wallet proofs")));
+        assert!(matches!(by_history([false, true], seen, false), History::Unsure(_)));
+        // A chain didn't answer for the other scheme's addresses: "none there" is not known.
+        assert!(matches!(by_history([true, false], [false, true], true), History::Unsure(w) if w.contains("not every chain answered")));
+        assert!(matches!(by_history([false, true], [true, false], true), History::Unsure(_)));
+        // Unanswered lookups on the side that has history change nothing: it has history.
+        assert!(matches!(by_history([true, false], [true, false], true), History::Says(Paths::Shared, _)));
+        // Both, or neither, as before.
+        assert!(matches!(by_history([true, true], seen, true), History::Unsure(w) if w.starts_with("both")));
+        assert_eq!(by_history(none, [true, true], false), History::Nothing);
     }
 
     /// ARCADE derives the same keys under both schemes (3 on mainnet, 1 on testnet).
