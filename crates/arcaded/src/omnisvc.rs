@@ -6,14 +6,14 @@
 //! call), and the sidecar should run with -apisend=0 besides. The sidecar must listen on this computer
 //! (http://127.0.0.1:<port>); its login is read from its cookie file at each call and goes nowhere else.
 //!
-//! Litecoin mainnet is not offered (SadFrog 2026-11-07: Litecoin Omni stays off; mainnet needs tbuuol's OK):
-//! only Litecoin testnet and regtest may name a sidecar for now.
+//! Litecoin mainnet, testnet and regtest may name a sidecar (SadFrog 2026-12-07: "full ord and omni capabilities on
+//! our node for litecoin"; it was testnet only from 2026-11-07). Still off until the operator names one, read only.
 
 use crate::Node;
 use serde_json::{json, Value};
 
 /// The chains a sidecar may be named for (see the module note on mainnet).
-pub const CHAINS: &[&str] = &["ltctest", "ltcregtest"];
+pub const CHAINS: &[&str] = &["ltc", "ltctest", "ltcregtest"];
 
 /// The only calls this arcade sends a sidecar.
 const READS: &[&str] = &[
@@ -62,7 +62,7 @@ fn check_url(url: &str) -> Result<String, String> {
 /// omni_getinfo first, so a sidecar that doesn't answer, or answers for another network, is not kept.
 pub fn set(node: &Node, chain: &str, url: &str, cookie: &str) -> Result<Value, String> {
     if !CHAINS.contains(&chain) {
-        return Err(format!("Omni can be read on {} only (Litecoin mainnet Omni is off)", CHAINS.join(", ")));
+        return Err(format!("Omni can be read on {} only", CHAINS.join(", ")));
     }
     let v = if url.trim().is_empty() {
         json!({})
@@ -75,7 +75,7 @@ pub fn set(node: &Node, chain: &str, url: &str, cookie: &str) -> Result<Value, S
         let v = json!({"url": url, "cookie": cookie});
         call(&v, "omni_getinfo", json!([]))?;
         // The network, where the sidecar says it (omnilite-standalone); omnilited doesn't, and is taken as named.
-        let want = if chain == "ltctest" { "test" } else { "regtest" };
+        let want = network_of(chain);
         if let Some(n) = call(&v, "omnilite_getstatus", json!([])).ok().and_then(|s| s["network"].as_str().map(String::from)) {
             if n != want {
                 return Err(format!("that sidecar reads Litecoin {n}, not {chain}"));
@@ -85,6 +85,15 @@ pub fn set(node: &Node, chain: &str, url: &str, cookie: &str) -> Result<Value, S
     };
     node.app.store.write(|w| w.put(arcade_app::META, &key(chain), v.to_string().as_bytes())).map_err(|e| e.to_string())?;
     Ok(v)
+}
+
+/// The network omnilite-standalone's omnilite_getstatus names for a chain here.
+fn network_of(chain: &str) -> &'static str {
+    match chain {
+        "ltc" => "main",
+        "ltctest" => "test",
+        _ => "regtest",
+    }
 }
 
 /// One read call to the sidecar `sc` ({url, cookie}).
@@ -189,7 +198,8 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_is_not_offered() {
-        assert!(!CHAINS.contains(&"ltc"));
+    fn mainnet_is_offered_and_each_network_is_checked() {
+        assert!(CHAINS.contains(&"ltc"));
+        assert_eq!(CHAINS.iter().map(|c| network_of(c)).collect::<Vec<_>>(), ["main", "test", "regtest"]);
     }
 }

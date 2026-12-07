@@ -339,7 +339,7 @@ cmds! {
     "explorer.dogefeed_inscription" Public "chain?, id, activity?, type?, cursor?, limit?" "A D:// post, comment or quote: the record, counts (likes, branches, quotes, comments, tips, reveals), latest edit, deleted; activity: true (or type) lists what targets it.";
     "explorer.dogefeed_address" Public "chain?, address, direction?, type?, cursor?, limit?, counts?" "An address on D://: its counts (posts, likes given and received, followers, following, tips, linked keys) and activity (direction out: what it did; in: what paid it).";
     "explorer.dogefeed_keys" Public "chain?" "The D:// registrars this arcade checks records against on a feed: DogeFeed's (Dogecoin only), this arcade's own, and any the operator added; with the feed's name, app and coin.";
-    "explorer.omni" Public "chain?, offset?, n?" "Omni Layer on Litecoin testnet, read from the OmniLite sidecar the operator named (omni.sidecar_set; off by default): the sidecar's omni_getinfo and its properties, newest first.";
+    "explorer.omni" Public "chain?, offset?, n?" "Omni Layer on Litecoin (mainnet, testnet), read from the OmniLite sidecar the operator named (omni.sidecar_set; off by default): the sidecar's omni_getinfo and its properties, newest first.";
     "explorer.omni_property" Public "chain?, propertyid, offset?, n?" "One Omni property (omni_getproperty) with its holders, largest first.";
     "explorer.omni_tx" Public "chain?, txid" "One Omni transaction (omni_gettransaction).";
     "explorer.omni_block" Public "chain?, height" "The Omni transactions of one block (omni_listblocktransactions, each with omni_gettransaction).";
@@ -545,7 +545,7 @@ cmds! {
     "collections.known_set" Admin "on" "Ask Nintondo for its lists of Doginals, Pepinals and Bellinals (off by default): the listing once a day, a collection's pieces when somebody opens it.";
     "referee.get" Read "" "The referee arcade this one asks for seeds when a page names none, and whose key /r/verified trusts by default: {url, pubkey}, or {} when none is set.";
     "referee.set" Admin "url" "Name the referee arcade (https://...): its key is read from its /r/referee. An empty url clears it.";
-    "omni.sidecar_get" Admin "" "The OmniLite sidecar named for each chain that may have one (Litecoin testnet, regtest): {url, cookie}, or {} when off.";
+    "omni.sidecar_get" Admin "" "The OmniLite sidecar named for each chain that may have one (Litecoin, its testnet, regtest): {url, cookie}, or {} when off.";
     "omni.sidecar_set" Local "chain, url, path?" "Name the OmniLite sidecar (omnilite-standalone -apisend=0, or omnilited) the Explorer reads Omni from on chain: url http://127.0.0.1:<port>, path its API .cookie; asked omni_getinfo before it is kept. An empty url turns Omni off. Only read calls are ever sent. Litecoin mainnet is not offered.";
     "realtime.lanes" Local "token" "Which players of the seat's room the fast lane reaches now (up), and how (routes: direct link or relay).";
     "realtime.routes" Local "origin?" "For finding why a room doesn't connect: per arcade heard (origin: a node id or its start), the link its room sub came in on, the links up to it and the one room frames go out on, frames queued, and the rooms routed to it; and this arcade's own rooms with their ids.";
