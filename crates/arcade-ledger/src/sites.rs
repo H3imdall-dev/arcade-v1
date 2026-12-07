@@ -130,8 +130,19 @@ pub fn is_inscription_id(s: &str) -> bool {
     b.len() >= 66 && b.len() <= 71 && b[..64].iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) && b[64] == b'i' && b[65..].iter().all(u8::is_ascii_digit)
 }
 
-/// "/" or up to four short words of a-z 0-9 . _ - between slashes.
+/// "/" or up to four short words of a-z 0-9 . _ - between slashes, none of them "." or ".." (review of PR 102,
+/// 2026-12-06: a browser folds those away, so "/site/<chain>/<name>/../.." was an address somewhere else).
 pub fn is_path(s: &str) -> bool {
+    path_shape(s) && !has_dot_segment(s)
+}
+
+/// Whether a path goes through "." or "..".
+pub fn has_dot_segment(path: &str) -> bool {
+    path.split('/').any(|w| w == "." || w == "..")
+}
+
+/// [`is_path`] before dot segments were refused: what makes a page one a record is counted by (`parse`).
+fn path_shape(s: &str) -> bool {
     let Some(rest) = s.strip_prefix('/') else { return false };
     if rest.is_empty() {
         return true;
@@ -304,13 +315,19 @@ pub fn parse(body: &[u8]) -> Option<Record> {
         return None;
     }
     let mut pages: Vec<(String, Page)> = Vec::new();
+    let mut counts = false;
     for (path, value) in members.into_iter().take(PATHS_MAX) {
         let path = path.to_lowercase();
         let Some(page) = Page::from_json(&value) else { continue };
-        if !is_path(&path) || (is_mesh(&name) && page.kind() != "text") {
+        if !path_shape(&path) || (is_mesh(&name) && page.kind() != "text") {
             continue;
         }
-        put(&mut pages, path, page);
+        // A page at a "." or ".." path is never kept (nor served), but the record counts as it always did: which
+        // record is a name's site is the chains' rule, the same on every arcade, and isn't changed here.
+        counts = true;
+        if !has_dot_segment(&path) {
+            put(&mut pages, path, page);
+        }
     }
     let mut chains: Vec<String> = Vec::new();
     for c in top.chains.as_ref().and_then(|c| c.as_array()).into_iter().flatten().filter_map(|c| c.as_str()).take(CHAINS_MAX) {
@@ -319,7 +336,7 @@ pub fn parse(body: &[u8]) -> Option<Record> {
             chains.push(c);
         }
     }
-    (!pages.is_empty()).then_some(Record { name, pages, chains })
+    counts.then_some(Record { name, pages, chains })
 }
 
 /// Python's str.splitlines().
@@ -505,6 +522,11 @@ mod tests {
         assert_eq!(split_address("yours.pepe", false), (None, "/".into()));
         assert_eq!(split_address("yours.pepe/a/b", true), (Some("yours.pepe".into()), "/a/b".into()));
         assert!(is_path("/") && is_path("/a/b.c/d_e/f-g") && !is_path("/a/b/c/d/e") && !is_path("/A") && !is_path("a") && !is_path("//"));
+        // No "." or ".." words (a browser folds them away); dots inside a word are a file name's.
+        for bad in ["/..", "/.", "/a/..", "/a/../b", "/./a", "/a/.", "/../../rpc"] {
+            assert!(!is_path(bad) && has_dot_segment(bad), "{bad}");
+        }
+        assert!(is_path("/a..b") && is_path("/.well-known") && is_path("/a/...") && is_path("/v1.2/x.y.z"));
     }
 
     #[test]
@@ -545,6 +567,11 @@ mod tests {
         let big = |n: usize| format!(r#"{{"p":"mesh","name":"yours.pepe","pages":{{"/":"{}"}}}}"#, "a".repeat(n - r#"{"p":"mesh","name":"yours.pepe","pages":{"/":""}}"#.len()));
         assert!(parse(big(RECORD_MAX).as_bytes()).is_some() && parse(big(RECORD_MAX + 1).as_bytes()).is_none());
         assert!(parse(format!(r#"{{"p":"mesh","name":"yours.mesh","pages":{{"/":"{}"}}}}"#, "a".repeat(SITE_MAX)).as_bytes()).is_none());
+        // A page at a "." or ".." path is dropped; the record still counts as before (even with no page left).
+        let r = parse(br#"{"p":"mesh","name":"yours.pepe","pages":{"/..":"up","/a/../b":"x","/":"home","/./x":"y"}}"#).unwrap();
+        assert_eq!(r.pages, vec![("/".to_string(), Page::Text("home".into()))]);
+        let r = parse(br#"{"p":"mesh","name":"yours.pepe","pages":{"/..":"up"}}"#).unwrap();
+        assert!(r.pages.is_empty() && r.page("/").is_none());
         // The first 24 paths written count, in that order; a later duplicate replaces the value.
         let many: Vec<String> = (0..30).rev().map(|i| format!(r#""/p{i}":"{i}""#)).collect();
         let r = parse(format!(r#"{{"p":"mesh","name":"yours.pepe","pages":{{{},"/p29":"again"}}}}"#, many.join(",")).as_bytes()).unwrap();

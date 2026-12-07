@@ -260,6 +260,59 @@ fn ask_site(node: &Node, p: &'static ChainParams, name: &str) -> Result<Value, S
     crate::explorer::handle(node, "explorer.site", &json!({"chain": p.key, "name": name}))
 }
 
+/// A name's answers kept a short while (review of PR 102, 2026-12-06: explorer.browse is public, and each call
+/// started a thread and a mesh question per chain): per (chain, name), SITE_KEEP_MOST at most.
+const SITE_KEEP_MOST: usize = 2_000;
+/// A chain that couldn't be asked is tried again sooner than an answer is asked for again.
+const SITE_ERR_KEEP: u64 = 10;
+type SiteKept = HashMap<(u16, String), (Instant, Result<Value, String>)>;
+static SITE_KEPT: Mutex<Option<SiteKept>> = Mutex::new(None);
+
+fn site_fresh(at: &Instant, said: &Result<Value, String>) -> bool {
+    at.elapsed().as_secs() < if said.is_ok() { KEEP } else { SITE_ERR_KEEP }
+}
+
+/// [`ask_site`] of each chain of `nets`, in their order: from the answers kept, the rest asked at the same time.
+fn ask_sites(node: &Node, nets: &[&'static ChainParams], name: &str) -> Vec<(&'static ChainParams, Result<Value, String>)> {
+    ask_sites_with(nets, name, |p| ask_site(node, p, name))
+}
+
+fn ask_sites_with(nets: &[&'static ChainParams], name: &str, ask: impl Fn(&'static ChainParams) -> Result<Value, String> + Sync) -> Vec<(&'static ChainParams, Result<Value, String>)> {
+    let mut have: HashMap<u16, Result<Value, String>> = HashMap::new();
+    if let Some(m) = SITE_KEPT.lock().unwrap().as_ref() {
+        for p in nets {
+            if let Some((at, said)) = m.get(&(p.chain_no, name.to_string())) {
+                if site_fresh(at, said) {
+                    have.insert(p.chain_no, said.clone());
+                }
+            }
+        }
+    }
+    let missing: Vec<&'static ChainParams> = nets.iter().copied().filter(|p| !have.contains_key(&p.chain_no)).collect();
+    if !missing.is_empty() {
+        let asked = each(&missing, ask);
+        let mut g = SITE_KEPT.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() + asked.len() > SITE_KEEP_MOST {
+            m.retain(|_, (at, said)| site_fresh(at, said));
+            if m.len() + asked.len() > SITE_KEEP_MOST {
+                m.clear();
+            }
+        }
+        for (p, said) in asked {
+            m.insert((p.chain_no, name.to_string()), (Instant::now(), said.clone()));
+            have.insert(p.chain_no, said);
+        }
+    }
+    nets.iter().filter_map(|p| have.remove(&p.chain_no).map(|said| (*p, said))).collect()
+}
+
+/// Who answered when it wasn't this arcade's own index: the "_mesh" {node, tag} an Explorer answer from another
+/// arcade carries (crate::explorer::handle). Its word, not checked here: the Browser says so beside it.
+fn looked_up_by(said: &Value) -> Value {
+    if said["_mesh"].is_object() { said["_mesh"].clone() } else { Value::Null }
+}
+
 fn ask_directory(node: &Node, p: &'static ChainParams, all: bool) -> Result<Value, String> {
     crate::explorer::handle(node, "explorer.sites", &json!({"chain": p.key, "all": all}))
 }
@@ -399,6 +452,11 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
     let Some(name) = name else {
         return (400, json!({"detail": "not a name: label.ending, like yours.mesh or yours.pepe", "address": address}), None);
     };
+    // No "." or ".." in a page's path, written out or percent-encoded once more (a browser folds them away, and a
+    // live mirror's server would too).
+    if sites::has_dot_segment(&path) || sites::has_dot_segment(&crate::http::pct_decode(&path.replace('+', "%2B"))) {
+        return (400, json!({"detail": "a page's path can't go through . or ..", "address": address}), None);
+    }
     let nets: Vec<&'static ChainParams> = if !chain.is_empty() {
         crate::chains::find_net(chain).or_else(|| crate::chains::find(chain)).into_iter().collect()
     } else if sites::is_mesh(&name) {
@@ -406,12 +464,12 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
     } else {
         chains(node)
     };
-    let found: Vec<(&'static ChainParams, Value)> = each(&nets, |p| ask_site(node, p, &name)).into_iter().filter_map(|(p, r)| r.ok().filter(|s| !s["claim"].is_null()).map(|s| (p, s))).collect();
+    let found: Vec<(&'static ChainParams, Value)> = ask_sites(node, &nets, &name).into_iter().filter_map(|(p, r)| r.ok().filter(|s| !s["claim"].is_null()).map(|s| (p, s))).collect();
     let with_page: Vec<&(&'static ChainParams, Value)> = found.iter().filter(|(_, s)| !s["page"].is_null()).collect();
     let mut out = json!({"name": name, "path": path});
     if with_page.len() > 1 {
         out["detail"] = json!(format!("{name} has a site on more than one chain"));
-        out["choices"] = with_page.iter().map(|(p, s)| json!({"chain": p.net, "page": s["page"]["id"], "holder": s["holder"]})).collect();
+        out["choices"] = with_page.iter().map(|(p, s)| json!({"chain": p.net, "page": s["page"]["id"], "holder": s["holder"], "looked_up_by": looked_up_by(s)})).collect();
         return (300, out, None);
     }
     if found.is_empty() {
@@ -430,6 +488,8 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
     out["chain"] = json!(p.net);
     out["holder"] = said["holder"].clone();
     out["claim"] = said["claim"].clone();
+    // Another arcade's word (holder, claim and record alike) is told as such.
+    out["looked_up_by"] = looked_up_by(said);
     if said["page"].is_null() {
         out["detail"] = json!(format!("{name} has no site yet."));
         return (404, out, None);
@@ -451,13 +511,23 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
         out["detail"] = json!(format!("{name} has no page {path}."));
         return (404, out, None);
     };
+    describe(&mut out, &page, p, &name, &path);
+    (200, out, Some(page))
+}
+
+/// What an answer says of the page itself: its kind, where the Browser loads it from (`url`: every kind but a door),
+/// and what the kind adds (a text's body and pictures, a door's app, a mirror, the inscription).
+fn describe(out: &mut Value, page: &sites::Page, p: &'static ChainParams, name: &str, path: &str) {
     out["kind"] = json!(page.kind());
-    match &page {
+    match page {
         sites::Page::Text(body) => {
             let pictures = sites::pictures_of(body);
             note_seen(&pictures, p);
             out["body"] = json!(body);
             out["pictures"] = json!(pictures);
+            // Drawn by /site, as the Browser shows it (before 2026-12-06 no url was given, and every text page
+            // opened blank there).
+            out["url"] = json!(format!("/site/{}/{}{path}", quote(p.net), quote(name)));
         }
         // A door to an App Store app: the Browse tab opens it in its own app window (its saves, rooms and wallet go
         // through the arcade as from the Apps tab), never inside the tab's sandboxed frame.
@@ -470,7 +540,7 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
             }
         }
         sites::Page::Mirror { url, id } => {
-            out["url"] = json!(format!("/site/{}/{}{path}", quote(p.net), quote(&name)));
+            out["url"] = json!(format!("/site/{}/{}{path}", quote(p.net), quote(name)));
             out["mirror"] = json!({"url": url, "live": mirror_up(url)});
             if let Some(id) = id {
                 note_seen(std::slice::from_ref(id), p);
@@ -478,15 +548,15 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
             }
         }
         other => {
-            out["url"] = json!(format!("/site/{}/{}{path}", quote(p.net), quote(&name)));
+            out["url"] = json!(format!("/site/{}/{}{path}", quote(p.net), quote(name)));
             if let sites::Page::Id(id) = other {
                 note_seen(std::slice::from_ref(id), p);
                 out["inscription"] = json!(id);
             }
         }
     }
-    (200, out, Some(page))
 }
+
 
 /// The Browse tab (this computer's window, docs/API.md): "explorer.browse" {address, chain?} is /r/site/<address>'s
 /// answer with its HTTP status as `status` (200 a page; 300 `choices`, the name has a site on several chains; 404
@@ -545,7 +615,7 @@ fn all_versions(node: &Node, address: &str) -> Value {
     };
     let nets = chains(node);
     let mut versions = Vec::new();
-    for (p, r) in each(&nets, |p| ask_site(node, p, &name)) {
+    for (p, r) in ask_sites(node, &nets, &name) {
         let Ok(s) = r else { continue };
         if s["claim"].is_null() {
             continue;
@@ -553,7 +623,7 @@ fn all_versions(node: &Node, address: &str) -> Value {
         let rec = &s["page"];
         let home = rec["pages"].as_object().and_then(|m| m.get("/")).and_then(sites::Page::from_json);
         versions.push(keyed(json!({"chain": p.net, "holder": s["holder"], "claim": s["claim"], "page": rec["id"], "number": rec["number"],
-            "kind": home.as_ref().map(sites::Page::kind), "title": sites::title_of(home.as_ref())})));
+            "kind": home.as_ref().map(sites::Page::kind), "title": sites::title_of(home.as_ref()), "looked_up_by": looked_up_by(&s)})));
     }
     let asked: Vec<&str> = nets.iter().map(|p| p.key).collect();
     let none = versions.is_empty();
@@ -1195,6 +1265,80 @@ mod tests {
         assert_eq!(sites::mirror_url("https://arcade-nodes.com/"), Some("https://arcade-nodes.com/".into()));
         for bad in ["http://arcade-nodes.com/", "https://u@h.com/", "https://h.com/?a=1", "https:///x", "javascript:alert(1)"] {
             assert_eq!(sites::mirror_url(bad), None, "{bad}");
+        }
+    }
+
+    /// explorer.browse is public: a name's answer per chain is kept a minute, so asking again starts no thread and
+    /// no mesh question; a chain that failed is asked again sooner; who answered stays told.
+    #[test]
+    fn a_names_answers_are_kept_a_minute() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let nets: Vec<&'static ChainParams> = ALL_CHAINS.iter().copied().take(3).collect();
+        let asked = AtomicUsize::new(0);
+        let from = json!({"node": "ab12", "tag": "lender"});
+        let ask = |p: &'static ChainParams| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            if p.chain_no == nets[2].chain_no {
+                return Err("nobody answers".to_string());
+            }
+            Ok(json!({"name": "kept-test.pepe", "claim": "c", "holder": p.key, "page": null, "_mesh": if p.chain_no == nets[1].chain_no { from.clone() } else { Value::Null }}))
+        };
+        let first = ask_sites_with(&nets, "kept-test.pepe", ask);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert_eq!(first.iter().map(|(p, _)| p.chain_no).collect::<Vec<_>>(), nets.iter().map(|p| p.chain_no).collect::<Vec<_>>(), "in the order asked");
+        let again = ask_sites_with(&nets, "kept-test.pepe", ask);
+        assert_eq!(asked.load(Ordering::SeqCst), 3, "all three from the answers kept (the failure too, a few seconds)");
+        assert_eq!(again[0].1, first[0].1);
+        assert!(again[2].1.is_err());
+        assert_eq!(looked_up_by(again[0].1.as_ref().unwrap()), Value::Null);
+        assert_eq!(looked_up_by(again[1].1.as_ref().unwrap()), from, "another arcade's word stays marked from the kept answer");
+        // Another name is another question; a failure past its few seconds is asked again, the answers not.
+        ask_sites_with(&nets[..1], "kept-test2.pepe", ask);
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        let old = Instant::now().checked_sub(std::time::Duration::from_secs(SITE_ERR_KEEP + 1)).unwrap();
+        for (_, v) in SITE_KEPT.lock().unwrap().as_mut().unwrap().iter_mut().filter(|(k, _)| k.1 == "kept-test.pepe") {
+            v.0 = old;
+        }
+        ask_sites_with(&nets, "kept-test.pepe", ask);
+        assert_eq!(asked.load(Ordering::SeqCst), 5);
+        // Never more than SITE_KEEP_MOST kept.
+        for i in 0..SITE_KEEP_MOST + 50 {
+            ask_sites_with(&nets[..1], &format!("kept-many-{i}.pepe"), ask);
+        }
+        assert!(SITE_KEPT.lock().unwrap().as_ref().unwrap().len() <= SITE_KEEP_MOST);
+    }
+
+    /// Every kind of page the Browser frames says where to load it from: a text page too (review of PR 102: it had no
+    /// url, and the tab loaded ".../undefined"). A door has none: it opens an app window, never the frame.
+    #[test]
+    fn every_framed_page_has_a_url() {
+        let p = ALL_CHAINS[0];
+        let id = format!("{}i0", "ab".repeat(32));
+        let t = "1d2b7c4ed3a0ec423aef184706ce9ec05214e7c37db6eb9368a75c9cba47efaa";
+        let said = |page: sites::Page, path: &str| {
+            let mut out = json!({});
+            describe(&mut out, &page, p, "yours.pepe", path);
+            out
+        };
+        let at = |path: &str| json!(format!("/site/{}/yours.pepe{path}", p.net));
+        let text = said(sites::Page::Text("# Hi".into()), "/about");
+        assert_eq!((text["kind"].as_str(), &text["url"], text["body"].as_str()), (Some("text"), &at("/about"), Some("# Hi")));
+        assert_eq!(said(sites::Page::Text("x".into()), "/")["url"], at("/"));
+        assert_eq!(said(sites::Page::Html("<p>".into()), "/")["url"], at("/"));
+        assert_eq!(said(sites::Page::Id(id.clone()), "/a")["url"], at("/a"));
+        assert_eq!(said(sites::Page::Mirror { url: "https://example.org/".into(), id: None }, "/")["url"], at("/"));
+        let door = said(sites::Page::App { chain: "peptest".into(), txid: t.into(), id: Some(id) }, "/");
+        assert!(door["url"].is_null() && door["app"]["txid"] == t);
+    }
+
+    /// A page path through "." or ".." is refused before anything is looked up, written out or percent-encoded again.
+    #[test]
+    fn a_path_through_dots_is_refused() {
+        let t = crate::sitesvc::tests::setup();
+        for bad in ["yours.pepe/..", "yours.pepe/a/../b", "yours.pepe/./a", "yours.pepe/%2e%2e/x", "yours.pepe/a/%2E%2e", "yours.pepe/%2e"] {
+            let (code, out, page) = any_site(&t.node, bad, "");
+            assert_eq!(code, 400, "{bad}: {out}");
+            assert!(page.is_none() && out["detail"].as_str().unwrap().contains(". or .."), "{bad}: {out}");
         }
     }
 
