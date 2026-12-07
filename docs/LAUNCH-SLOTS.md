@@ -30,3 +30,5 @@ maker and gets nothing. With slots, a late mint is never mined, so it never pays
 - Slots are on the ARCADE chain. On coin chains a mint is an ord inscription whose reveal transaction would need the
   slot as input 1; that is not built yet.
 - A launch without slots still works as before, with the red warning when waiting mints reach those left.
+- Anybody may spend a slot without minting, as long as output 1 pays the maker. On a priced launch that costs the
+  price. On a free launch it costs only a fee, so all slots can be burnt and the launch stops. Use slots with a price.
