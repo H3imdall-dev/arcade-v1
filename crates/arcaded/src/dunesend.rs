@@ -11,6 +11,11 @@
 //! spends: it must not be a cenotaph, nothing may burn, and every recipient must get exactly its amount.
 //!
 //! From the wallet's key 0 on Dogecoin, kept here with its Dunes index read past every coin spent.
+//!
+//! Review of PR 105 (2026-12-07): the dunestone must fit what Dogecoin nodes relay ([`MAX_OP_RETURN_RELAY`]; a send
+//! to 20 recipients was signed, called sent, and relayed by nobody); the outputs' scripts are checked too, not only
+//! their amounts ([`check_layout`]); a coin frozen in coin control is not spent; a coin left out is named with why
+//! ([`LeftOut`]); and a retry with the same `client_ref` answers the first send (crate::receipts).
 
 use crate::node::Node;
 use crate::swaps::{build, coins, p2pkh_of, pool_spender, wallet_key};
@@ -24,8 +29,91 @@ use std::collections::BTreeMap;
 /// What each dune output carries in DOGE (dunes-cli's 100,000 sat, 0.001 DOGE: Dogecoin's hard dust limit). The
 /// Dogecoin family's soft-dust fee (0.01 per output under 0.01) is added by the builder.
 pub const POSTAGE: u64 = 100_000;
-/// Most recipients in one send.
+/// Most recipients in one send, whatever their amounts (fewer fit when the amounts are long: [`fits`]).
 pub const MOST: usize = 20;
+/// The biggest OP_RETURN output script Dogecoin nodes relay (Dogecoin Core 1.14 policy, `MAX_OP_RETURN_RELAY`: the
+/// whole scriptPubKey, the OP_RETURN and push opcodes included). A transaction whose dunestone is bigger is taken by
+/// this arcade's own pool and by no peer.
+pub const MAX_OP_RETURN_RELAY: usize = 83;
+
+/// How many of `edicts`, from the first, fit a dunestone Dogecoin nodes relay (with the pointer [`send`] writes).
+pub fn fits(edicts: &[(u128, u128, u32)]) -> usize {
+    (0..=edicts.len()).rev().find(|k| dunes::transfer_script(&edicts[..*k], Some(1)).len() <= MAX_OP_RETURN_RELAY).unwrap_or(0)
+}
+
+/// Why a send's dunestone can't go out (None: it can): its script is over what nodes relay.
+pub fn too_big(edicts: &[(u128, u128, u32)]) -> Option<String> {
+    let len = dunes::transfer_script(edicts, Some(1)).len();
+    if len <= MAX_OP_RETURN_RELAY {
+        return None;
+    }
+    let n = fits(edicts);
+    Some(format!(
+        "a send to these {} recipients needs a dunestone of {len} bytes, and Dogecoin nodes relay at most {MAX_OP_RETURN_RELAY}: it would never reach a block. With these amounts the first {n} fit in one send; send the others in another. Nothing sent",
+        edicts.len()
+    ))
+}
+
+/// Why one of the wallet's coins holding the dune is not spent by a send.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LeftOut {
+    Waiting,
+    Unread,
+    Frozen,
+    Inscription,
+    MaybeInscription,
+}
+
+impl LeftOut {
+    pub fn why(self) -> &'static str {
+        match self {
+            LeftOut::Waiting => "a waiting transaction already spends it",
+            LeftOut::Unread => "the Dunes index hasn't read its block yet",
+            LeftOut::Frozen => "frozen in coin control (unfreeze it to send its dunes)",
+            LeftOut::Inscription => "held back: carries an inscription",
+            LeftOut::MaybeInscription => "held back: may carry an inscription (nobody could check it)",
+        }
+    }
+}
+
+/// The coins left out, counted by reason, for an error: " (left out: 2 coin(s) held back: carries an inscription; ...)".
+pub fn left_out_text(left: &[(OutPoint, u128, LeftOut)]) -> String {
+    let mut parts = Vec::new();
+    for r in [LeftOut::Waiting, LeftOut::Unread, LeftOut::Frozen, LeftOut::Inscription, LeftOut::MaybeInscription] {
+        let n = left.iter().filter(|l| l.2 == r).count();
+        if n > 0 {
+            parts.push(format!("{n} coin(s) {}", r.why()));
+        }
+    }
+    if parts.is_empty() { String::new() } else { format!(" (left out: {})", parts.join("; ")) }
+}
+
+/// Why the transaction built is not laid out as a send must be (None: it is): output 0 the dunestone with no value,
+/// output 1 this wallet's own script (where the pointer sends every dune not named), outputs 2.. the recipients'
+/// scripts in order, each with POSTAGE, and at most one more output, the DOGE change back to this wallet. The
+/// amounts were checked per output number only: a builder that put the outputs in another order, or a recipient's
+/// script on output 1, would have passed.
+pub fn check_layout(tx: &arcade_chain::Tx, stone: &[u8], own: &[u8], recipients: &[Vec<u8>]) -> Option<String> {
+    let o = &tx.outputs;
+    if o.len() < 2 + recipients.len() || o.len() > 3 + recipients.len() {
+        return Some("the transaction built doesn't have a send's outputs: nothing sent".into());
+    }
+    if o[0].script_pubkey != stone || o[0].value != 0 {
+        return Some("the transaction built doesn't carry the dunestone first: nothing sent".into());
+    }
+    if o[1].script_pubkey != own || o[1].value != POSTAGE {
+        return Some("the transaction built doesn't return the rest to this wallet's address on output 1: nothing sent".into());
+    }
+    for (i, s) in recipients.iter().enumerate() {
+        if o[2 + i].script_pubkey != *s || o[2 + i].value != POSTAGE {
+            return Some(format!("the transaction built doesn't pay recipient {} on output {}: nothing sent", i + 1, 2 + i));
+        }
+    }
+    if o.get(2 + recipients.len()).is_some_and(|c| c.script_pubkey != own) {
+        return Some("the transaction built sends its change somewhere else than this wallet: nothing sent".into());
+    }
+    None
+}
 
 /// "12.5" in a dune of `div` decimals as base units.
 pub fn parse_units(s: &str, div: u8) -> Result<u128, String> {
@@ -78,8 +166,14 @@ pub fn check_outcome(o: &dunes::Outcome, id: u128, recipients: &[u128]) -> Optio
     None
 }
 
-/// `dunes.send {dune, to, amount, recipients?: [{to, amount}], all?, chain?, send?}`: built and shown with its fee;
-/// broadcast with `send: true`.
+/// The amounts of a send, added up: an error, not a wrapped sum, when they are more than a dune can ever hold.
+pub fn total_of(amounts: &[u128]) -> Result<u128, String> {
+    amounts.iter().try_fold(0u128, |a, n| a.checked_add(*n)).ok_or_else(|| "these amounts add up to more than any dune's supply can be: check them".to_string())
+}
+
+/// `dunes.send {dune, to, amount, recipients?: [{to, amount}], all?, chain?, send?, client_ref?}`: built and shown
+/// with its fee; broadcast with `send: true` (asked again with the same client_ref, the first send's answer comes
+/// back and nothing is signed twice: crate::receipts).
 pub fn send_req(node: &Node, req: &Value) -> Result<Value, String> {
     let s = |k: &str| req[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(String::from);
     let mut to: Vec<(String, String)> = Vec::new();
@@ -97,17 +191,23 @@ pub fn send_req(node: &Node, req: &Value) -> Result<Value, String> {
 
 pub fn send(node: &Node, chain: Option<&str>, dune: &str, to: &[(String, String)], all: bool, go: bool) -> Result<Value, String> {
     let p: &'static ChainParams = crate::chains::find(chain.unwrap_or("doge")).ok_or("unknown chain")?;
+    send_on(node, p, dune, to, all, go)
+}
+
+/// [`send`] on chain `p`.
+pub fn send_on(node: &Node, p: &'static ChainParams, dune: &str, to: &[(String, String)], all: bool, go: bool) -> Result<Value, String> {
     if p.net != "doge" {
         return Err("dunes are a Dogecoin protocol".into());
     }
     if crate::borrow::is_borrowed(p.key) || !crate::chains::kept(node, p) {
         return Err(format!("dunes are sent from a {} kept here with its Dunes index (add it in Chains & Coins)", p.name));
     }
-    let kept_ix = node.extra.lock().unwrap().get(p.key).map(|r| r.indexes.clone()).unwrap_or_default();
-    if !kept_ix.iter().any(|i| i == "dunes") {
+    // (As crate::ordsafe finds it: the home chain's index list is kept apart from the other chains'. With Dogecoin as
+    // the home chain the send was refused, "the Dunes index is not on Dogecoin".)
+    let Some(read) = crate::ordsafe::local_dunes(node, p) else {
         return Err(format!("the Dunes index is not on {}; add it in Chains & Coins", p.name));
-    }
-    let read_to = node.chain.indexed_to(p.chain_no, dunes::INDEX).ok().flatten().ok_or("the Dunes index hasn't read any block yet")?;
+    };
+    let read_to = read.ok_or("the Dunes index hasn't read any block yet")?;
     let c = p.chain_no;
     let id = dunes::resolve(&node.chain, c, dune).ok_or_else(|| format!("no dune {dune}"))?;
     let entry = dunes::entry(&node.chain, c, id).ok_or_else(|| format!("no dune {dune}"))?;
@@ -131,19 +231,24 @@ pub fn send(node: &Node, chain: Option<&str>, dune: &str, to: &[(String, String)
         }
         scripts.push(script);
     }
-    // This wallet's coins holding the dune, read by the index (past their block), carrying no inscription, not spent
-    // by a waiting transaction already.
+    // This wallet's coins holding the dune, read by the index (past their block), carrying no inscription, not frozen
+    // in coin control, not spent by a waiting transaction already. The others are left out, each with its reason.
+    let ice = crate::coinctl::frozen(node, p);
     let mut held: Vec<(Utxo, u128)> = Vec::new();
-    let mut skipped = 0usize;
+    let mut left: Vec<(OutPoint, u128, LeftOut)> = Vec::new();
     for (_, script) in crate::coinsend::key_scripts(p, &pk) {
         for (op, value, height) in node.chain.coins_for_script(p, &script).map_err(|e| e.to_string())? {
             let bal = dunes::balances_on(&node.chain, c, &op);
             let Some(n) = bal.iter().find(|(d, _)| *d == id).map(|x| x.1) else { continue };
-            if height > read_to || pool_spender(node, p, &op).is_some() {
-                skipped += 1;
-                continue;
+            if pool_spender(node, p, &op).is_some() {
+                left.push((op, n, LeftOut::Waiting));
+            } else if height > read_to {
+                left.push((op, n, LeftOut::Unread));
+            } else if ice.contains(&op) {
+                left.push((op, n, LeftOut::Frozen));
+            } else {
+                held.push((Utxo { outpoint: op, value, script: script.clone() }, n));
             }
-            held.push((Utxo { outpoint: op, value, script: script.clone() }, n));
         }
     }
     let coins_only: Vec<Utxo> = held.iter().map(|h| h.0.clone()).collect();
@@ -153,24 +258,31 @@ pub fn send(node: &Node, chain: Option<&str>, dune: &str, to: &[(String, String)
         if crate::ordsafe::free_to_spend(v, u.value) {
             free.push((u, n));
         } else {
-            skipped += 1;
+            left.push((u.outpoint, n, if v == crate::ordsafe::Held::Yes { LeftOut::Inscription } else { LeftOut::MaybeInscription }));
         }
     }
     free.sort_by(|a, b| b.1.cmp(&a.1));
-    let have: u128 = free.iter().map(|x| x.1).sum();
+    let have: u128 = free.iter().fold(0u128, |a, x| a.saturating_add(x.1));
     let amounts: Vec<u128> = if all {
         vec![have]
     } else {
         to.iter().map(|(_, a)| parse_units(a, div)).collect::<Result<Vec<_>, _>>()?
     };
+    let name = dunes::spaced_name(entry.dune, entry.spacers);
+    if all && have == 0 {
+        return Err(format!("this wallet holds no {name} it can send{}", left_out_text(&left)));
+    }
     if amounts.iter().any(|a| *a == 0) {
         return Err("an amount of 0 sends nothing (and an edict of 0 sends everything): give each recipient an amount".into());
     }
-    let total: u128 = amounts.iter().sum();
-    let name = dunes::spaced_name(entry.dune, entry.spacers);
+    let total = total_of(&amounts)?;
+    let edicts: Vec<(u128, u128, u32)> = amounts.iter().enumerate().map(|(i, a)| (id, *a, 2 + i as u32)).collect();
+    // Over what Dogecoin nodes relay: said now, before any coin is picked or anything signed.
+    if let Some(why) = too_big(&edicts) {
+        return Err(why);
+    }
     if have < total {
-        let more = if skipped > 0 { format!(" ({skipped} coin(s) holding it left out: waiting, not read by the index yet, or possibly carrying an inscription)") } else { String::new() };
-        return Err(format!("this wallet holds {} {name} it can send, not {}{more}", units_text(have, div), units_text(total, div)));
+        return Err(format!("this wallet holds {} {name} it can send, not {}{}", units_text(have, div), units_text(total, div), left_out_text(&left)));
     }
     // The fewest coins (biggest first) that cover the amount; all of them for `all`.
     let mut first: Vec<Utxo> = Vec::new();
@@ -179,11 +291,11 @@ pub fn send(node: &Node, chain: Option<&str>, dune: &str, to: &[(String, String)
         if got >= total {
             break;
         }
-        got += n;
+        got = got.saturating_add(*n);
         first.push(u.clone());
     }
-    let edicts: Vec<(u128, u128, u32)> = amounts.iter().enumerate().map(|(i, a)| (id, *a, 2 + i as u32)).collect();
-    let mut outs = vec![TxOutSpec { value: 0, script: dunes::transfer_script(&edicts, Some(1)) }, TxOutSpec { value: POSTAGE, script: own.clone() }];
+    let stone_script = dunes::transfer_script(&edicts, Some(1));
+    let mut outs = vec![TxOutSpec { value: 0, script: stone_script.clone() }, TxOutSpec { value: POSTAGE, script: own.clone() }];
     outs.extend(scripts.iter().map(|s| TxOutSpec { value: POSTAGE, script: s.clone() }));
     let fee_coins: Vec<Utxo> = coins(node, p, &pk).into_iter().filter(|u| !first.iter().any(|f| f.outpoint == u.outpoint)).collect();
     let firsts: Vec<OutPoint> = first.iter().map(|u| u.outpoint).collect();
@@ -192,6 +304,9 @@ pub fn send(node: &Node, chain: Option<&str>, dune: &str, to: &[(String, String)
     let tx = build(node, p, &sk, first, fee_coins, outs, &own)?;
     if tx.inputs.iter().take(firsts.len()).map(|i| i.prevout).collect::<Vec<_>>() != firsts {
         return Err("the transaction built does not spend the dune's coins first: nothing sent".into());
+    }
+    if let Some(why) = check_layout(&tx, &stone_script, &own, &scripts) {
+        return Err(why);
     }
     // Read back what it does, by the index's own rules.
     let stone = dunes::Dunestone::from_tx(&tx).ok_or("the transaction built carries no dunestone: nothing sent")?;
@@ -220,8 +335,12 @@ pub fn send(node: &Node, chain: Option<&str>, dune: &str, to: &[(String, String)
         "recipients": to.iter().zip(&amounts).map(|((a, _), n)| json!({"to": a, "amount": units_text(*n, div), "units": n.to_string()})).collect::<Vec<_>>(),
         "coins": firsts.iter().map(|o| format!("{}:{}", o.txid.to_hex(), o.vout)).collect::<Vec<_>>(),
         "back_to_wallet": back, "postage": POSTAGE, "fee": fee, "txid": tx.txid.to_hex(), "size": tx.raw.len(),
+        "left_out": left.iter().map(|(o, n, r)| json!({"coin": format!("{}:{}", o.txid.to_hex(), o.vout), "amount": units_text(*n, div), "why": r.why()})).collect::<Vec<_>>(),
     });
     if go {
+        // Signed: its receipt is written before it goes out, so a retry with the same client_ref (after a timeout,
+        // say) answers this send and signs nothing again (crate::receipts).
+        crate::receipts::signed(node, p.key, &tx.txid);
         v["txid"] = json!(crate::swaps::send(node, p, &tx)?);
         v["sent"] = json!(true);
         let _ = node.app.event("wallet", &format!("sent {} {name} on {} to {} recipient(s) ({})", units_text(total, div), p.name, to.len(), v["txid"].as_str().unwrap_or("")));
@@ -331,6 +450,165 @@ mod tests {
         assert_eq!(units_text(1200, 2), "12");
         assert_eq!(units_text(5, 3), "0.005");
         assert_eq!(units_text(7, 0), "7");
+    }
+
+    /// Review of PR 105 (2026-12-07), finding 5: Dogecoin nodes relay an OP_RETURN script of at most 83 bytes. A send
+    /// to 20 recipients was built, signed and called sent, and no node passed it on.
+    #[test]
+    fn a_dunestone_nodes_would_not_relay_is_refused_with_how_many_fit() {
+        let id = (5_100_000u128 << 16) | 3;
+        let edicts = |n: usize, amount: u128| (0..n).map(|i| (id, amount, 2 + i as u32)).collect::<Vec<_>>();
+        // One recipient always fits, whatever the amount.
+        assert_eq!(too_big(&edicts(1, u128::MAX)), None);
+        // 12.5 of a dune with 8 decimals to each of 20: too long; 10 of them fit, and the error says so.
+        let e = edicts(MOST, 1_250_000_000);
+        let n = fits(&e);
+        assert_eq!(n, 10);
+        assert!(dunes::transfer_script(&e[..n], Some(1)).len() <= MAX_OP_RETURN_RELAY);
+        assert!(dunes::transfer_script(&e[..n + 1], Some(1)).len() > MAX_OP_RETURN_RELAY);
+        let why = too_big(&e).expect("refused");
+        assert!(why.contains("these 20 recipients") && why.contains("at most 83") && why.contains("the first 10 fit"), "{why}");
+        assert_eq!(too_big(&e[..n]), None);
+        // Short amounts: more fit. Long ones: fewer.
+        assert_eq!(fits(&edicts(MOST, 100)), MOST);
+        assert_eq!(fits(&edicts(MOST, 10u128.pow(27))), 4);
+        // The script that fits reads back as built.
+        let t = tx_of(dunes::transfer_script(&e[..n], Some(1)), n);
+        assert_eq!(dunes::Dunestone::from_tx(&t).unwrap().edicts.len(), n);
+    }
+
+    /// Finding 7: amounts that add up past a u128 are an error, not a wrapped sum.
+    #[test]
+    fn amounts_that_overflow_are_refused() {
+        assert_eq!(total_of(&[1, 2, 3]), Ok(6));
+        assert!(total_of(&[u128::MAX, 1]).unwrap_err().contains("add up to more"));
+    }
+
+    /// Finding 7: the transaction built must pay this wallet on output 1 and each recipient, in order, from output 2.
+    #[test]
+    fn the_outputs_scripts_are_checked_not_only_their_amounts() {
+        let (stone, own, a, b) = (vec![0x6a, 1, b'D'], vec![0x51], vec![0x52], vec![0x53]);
+        let tx = |outs: Vec<(u64, &Vec<u8>)>| Tx {
+            version: 1, time: None, inputs: Vec::new(), lock_time: 0, txid: Hash256([0; 32]), raw: Vec::new(), hogex: false,
+            outputs: outs.into_iter().map(|(value, s)| TxOut { value, script_pubkey: s.clone() }).collect(),
+        };
+        let to = [a.clone(), b.clone()];
+        let good = vec![(0, &stone), (POSTAGE, &own), (POSTAGE, &a), (POSTAGE, &b), (5_000_000, &own)];
+        assert_eq!(check_layout(&tx(good.clone()), &stone, &own, &to), None);
+        assert_eq!(check_layout(&tx(good[..4].to_vec()), &stone, &own, &to), None, "no change output");
+        // The rest would go to a recipient: output 1 isn't this wallet's.
+        let e = check_layout(&tx(vec![(0, &stone), (POSTAGE, &a), (POSTAGE, &own), (POSTAGE, &b)]), &stone, &own, &to).unwrap();
+        assert!(e.contains("output 1"), "{e}");
+        // Recipients swapped.
+        let e = check_layout(&tx(vec![(0, &stone), (POSTAGE, &own), (POSTAGE, &b), (POSTAGE, &a)]), &stone, &own, &to).unwrap();
+        assert!(e.contains("recipient 1"), "{e}");
+        // A recipient's coin with another value, the change to a stranger, a missing or an extra output, another stone.
+        assert!(check_layout(&tx(vec![(0, &stone), (POSTAGE, &own), (POSTAGE, &a), (POSTAGE + 1, &b)]), &stone, &own, &to).unwrap().contains("recipient 2"));
+        assert!(check_layout(&tx(vec![(0, &stone), (POSTAGE, &own), (POSTAGE, &a), (POSTAGE, &b), (9, &a)]), &stone, &own, &to).unwrap().contains("change"));
+        assert!(check_layout(&tx(good[..3].to_vec()), &stone, &own, &to).is_some());
+        assert!(check_layout(&tx(vec![(0, &stone), (POSTAGE, &own), (POSTAGE, &a), (POSTAGE, &b), (9, &own), (9, &own)]), &stone, &own, &to).is_some());
+        assert!(check_layout(&tx(good.clone()), &[0x6a], &own, &to).unwrap().contains("dunestone"));
+    }
+
+    /// A wallet on a home chain that is Dogecoin (as the test chain is made here), holding dune `id` on three coins:
+    /// 60 on one, 30 on another, 5 on a third; two clean coins for fees. The Dunes index is in the home chain's index
+    /// list and has read the tip. (the node, the chain, the dune's id text, the three coins, the wallet's script)
+    fn wallet_with_dunes() -> (crate::sitesvc::tests::T, &'static ChainParams, String, [OutPoint; 3], Vec<u8>) {
+        use crate::sitesvc::tests::{block, p2pkh, setup_with, tx};
+        let t = setup_with(|p| p.net = "doge");
+        let (node, p) = (&t.node, t.p);
+        let c = p.chain_no;
+        node.app.create_wallet(Some("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about")).unwrap();
+        let (_, pk) = wallet_key(node, p).unwrap();
+        let own = p2pkh_of(&pk);
+        let fund = tx(&[(t.spend.txid, 0)], &[(POSTAGE, own.clone()), (POSTAGE, own.clone()), (POSTAGE, own.clone()), (20 * 100_000_000, own.clone()), (20 * 100_000_000, own.clone())], 0);
+        let tip = node.chain.tip(c).unwrap().unwrap();
+        node.chain.connect_blocks(p, &[block(tip.hash, vec![tx(&[], &[(5000, p2pkh(3))], 4), fund.clone()], 4)]).unwrap();
+        node.app.store.write(|w| w.put(arcade_app::META, b"home_indexes", br#"["addresses","messages","dunes"]"#)).unwrap();
+        node.chain.add_indexer(c, std::sync::Arc::new(dunes::DunesIndexer)).unwrap();
+        let id = (5_100_000u128 << 16) | 3;
+        let entry = dunes::Entry {
+            block: 5_100_000, burned: 0, divisibility: 0, etching: Hash256([9; 32]), terms: None, mints: 0, number: 0, premine: 95,
+            dune: dunes::name_value("TESTDUNETESTDUNE").unwrap(), spacers: 0, supply: 0, symbol: None, timestamp: 0, turbo: false,
+        };
+        let coins = [0u32, 1, 2].map(|vout| OutPoint { txid: fund.txid, vout });
+        node.chain.store(c).write(|w| {
+            w.put(dunes::META, &arcade_store::KeyBuf::new().u16(c).bytes(&id.to_be_bytes()).done(), &dunes::entry_encode(&entry))?;
+            for (op, n) in coins.iter().zip([60u128, 30, 5]) {
+                let mut bal = BTreeMap::new();
+                bal.insert(id, n);
+                w.put(dunes::OUT, &dunes::out_key(c, op), &dunes::balance_encode(&bal))?;
+            }
+            Ok(())
+        }).unwrap();
+        node.chain.set_indexed_to(c, dunes::INDEX, Some(node.chain.tip(c).unwrap().unwrap().height)).unwrap();
+        (t, p, dunes::id_text(id), coins, own)
+    }
+
+    /// Finding 7: with Dogecoin as the home chain the send was refused ("the Dunes index is not on Dogecoin"); a coin
+    /// frozen in coin control was spent all the same; and a coin left out wasn't named. Now each coin
+    /// left out is named in the answer with why.
+    #[test]
+    fn a_send_reads_the_home_chains_index_list_and_leaves_frozen_coins_alone() {
+        let (t, p, id, coins, _) = wallet_with_dunes();
+        let node = &t.node;
+        let to = |n: &str| vec![(arcade_ledger::address::base58check(p.p2pkh_version, &[7; 20]), n.to_string())];
+        let names = |v: &Value| v["coins"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let name = |op: &OutPoint| format!("{}:{}", op.txid.to_hex(), op.vout);
+        // The home chain's own index list is read: the send is built, from the fewest coins (the biggest first).
+        let v = send_on(node, p, &id, &to("70"), false, false).unwrap();
+        assert_eq!(names(&v), vec![name(&coins[0]), name(&coins[1])]);
+        assert_eq!(v["back_to_wallet"][0]["amount"], "20");
+        assert_eq!(v["left_out"], json!([]));
+        // The 60 frozen in coin control: not spent; 35 is what can be sent, and the error says why.
+        crate::coinctl::freeze(node, p.key, &[coins[0]], true).unwrap();
+        let e = send_on(node, p, &id, &to("70"), false, false).unwrap_err();
+        assert!(e.contains("holds 35") && e.contains("1 coin(s) frozen in coin control"), "{e}");
+        let v = send_on(node, p, &id, &to("32"), false, false).unwrap();
+        assert_eq!(names(&v), vec![name(&coins[1]), name(&coins[2])]);
+        assert_eq!(v["left_out"], json!([{"coin": name(&coins[0]), "amount": "60", "why": "frozen in coin control (unfreeze it to send its dunes)"}]));
+        crate::coinctl::freeze(node, p.key, &[coins[0]], false).unwrap();
+        // Everything, to one address: every coin it can spend.
+        let v = send_on(node, p, &id, &to(""), true, false).unwrap();
+        assert_eq!(v["recipients"][0]["amount"], "95");
+        assert_eq!(v["back_to_wallet"], json!([]));
+    }
+
+    /// Finding 3: a coin left out of a dune send is counted by its reason, a coin carrying an inscription among them
+    /// (the made-up test chain's blocks are below Dogecoin's first inscription, so the words are checked here).
+    #[test]
+    fn coins_left_out_are_named_with_why() {
+        let op = |n: u8| OutPoint { txid: Hash256([n; 32]), vout: 0 };
+        assert_eq!(left_out_text(&[]), "");
+        let left = [(op(1), 5, LeftOut::Inscription), (op(2), 6, LeftOut::Inscription), (op(3), 7, LeftOut::Frozen), (op(4), 8, LeftOut::Unread)];
+        assert_eq!(left_out_text(&left), " (left out: 1 coin(s) the Dunes index hasn't read its block yet; 1 coin(s) frozen in coin control (unfreeze it to send its dunes); 2 coin(s) held back: carries an inscription)");
+        assert!(LeftOut::MaybeInscription.why().contains("may carry an inscription"));
+        assert!(LeftOut::Waiting.why().contains("waiting transaction"));
+    }
+
+    /// Finding 4: dunes.send takes client_ref. Asked again with the same one (a retry after a timeout), the first
+    /// send's answer comes back and nothing is signed or sent a second time.
+    #[test]
+    fn a_retry_with_the_same_client_ref_does_not_send_twice() {
+        let (t, p, id, _, _) = wallet_with_dunes();
+        let node = &t.node;
+        assert!(crate::receipts::is_send("dunes.send"), "dunes.send takes client_ref");
+        let to = vec![(arcade_ledger::address::base58check(p.p2pkh_version, &[7; 20]), "10".to_string())];
+        let req = json!({"cmd": "dunes.send", "send": true, "client_ref": "dune-retry-1"});
+        let first = crate::receipts::run(node, "dunes.send", &req, || send_on(node, p, &id, &to, false, true)).unwrap();
+        assert_eq!(first["sent"], true, "{first}");
+        assert_eq!(first["receipt"]["client_ref"], "dune-retry-1");
+        let pooled = |n: &Node| n.chain.mempool(p.chain_no).unwrap().len();
+        assert_eq!(pooled(node), 1);
+        let again = crate::receipts::run(node, "dunes.send", &req, || send_on(node, p, &id, &to, false, true)).unwrap();
+        assert_eq!(again["replayed"], true, "{again}");
+        assert_eq!(again["txid"], first["txid"]);
+        assert_eq!(pooled(node), 1, "nothing sent a second time");
+        assert_eq!(sends(node, &json!({})).unwrap().as_array().unwrap().len(), 1, "one send listed");
+        // Without a client_ref a second call is a second send (from the coins the first left: a waiting send's own
+        // outputs count as holding dunes until the index reads its block).
+        let other = crate::receipts::run(node, "dunes.send", &json!({"cmd": "dunes.send", "send": true}), || send_on(node, p, &id, &to, false, true)).unwrap();
+        assert_ne!(other["txid"], first["txid"]);
     }
 
     fn tx_of(script: Vec<u8>, recipients: usize) -> Tx {
