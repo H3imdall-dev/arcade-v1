@@ -266,10 +266,10 @@ cmds! {
     "ledger.send" Local "hex, client_ref?" "Send one arcade record (the whole payload after the marker) on the ARCADE chain. client_ref as for ledger.item_open.";
     "arc.keep" Admin "mb?" "Keep a share of the ARCADE chain's blobs by choice (rules version 5): whole segments, sealed and paid; segments short of copies first. mb: the share in MB (0 or \"off\": none).";
     "arc.fog" Read "" "Fog storage here: what it holds (own, kept, viewed), the segments it keeps, those short of copies on the network, warnings.";
-    "arcade.inscribe" Wallet "content_type, text | hex, send?" "ARCADE testnet only: an inline item (at most 1,000 bytes) in a transaction, on a new coin of this wallet (docs/ARCADENAMES.md). Without send, the transaction it would send. Answers {id, txid, fee, sent}.";
-    "arcade.name_claim" Wallet "name, send?" "ARCADE testnet only: claim a .arcade name ({\"p\":\"dns\",\"op\":\"reg\"}); the first claim in chain order wins. Refused when it is taken or being claimed.";
-    "arcade.site_publish" Wallet "name, pages, chains?, send?" "ARCADE testnet only: a {\"p\":\"mesh\"} site record for a .arcade name this wallet holds (pages as on any chain: text, {html}, {id}, {app}, {mirror}; chains: the chains its pages load from).";
-    "arcade.name_send" Local "name, to, send?" "ARCADE testnet only: send a .arcade name (its coin, and the records riding on it) to an ARCADE address.";
+    "arcade.inscribe" Wallet "content_type, text | hex, send?, client_ref?" "ARCADE testnet only: an inline item (at most 1,000 bytes) in a transaction, on a new coin of this wallet (docs/ARCADENAMES.md). Without send, the transaction it would send. Answers {id, txid, fee, sent}. client_ref (with send): as for ledger.item_open.";
+    "arcade.name_claim" Wallet "name, send?, client_ref?" "ARCADE testnet only: claim a .arcade name ({\"p\":\"dns\",\"op\":\"reg\"}); the first claim in chain order wins. Refused when it is taken or being claimed. client_ref (with send): as for ledger.item_open.";
+    "arcade.site_publish" Wallet "name, pages, chains?, send?, client_ref?" "ARCADE testnet only: a {\"p\":\"mesh\"} site record for a .arcade name this wallet holds (pages as on any chain: text, {html}, {id}, {app}, {mirror}; chains: the chains its pages load from). client_ref (with send): as for ledger.item_open.";
+    "arcade.name_send" Local "name, to, send?, client_ref?" "ARCADE testnet only: send a .arcade name to an ARCADE address: its coin as the first input, that coin's value to the first output. Refused when the coin is worth more than a name's coin or carries anything besides the name. client_ref (with send): as for ledger.item_open.";
     "arcade.names" Read "address?" "ARCADE testnet only: the .arcade names an address (this wallet's, by default) holds.";
     "arcade.item" Read "id" "ARCADE testnet only: one .arcade index item: content type, kind (in: inline, blob), holder, coin, height, number.";
     "arc.blob" Read "id" "A blob of the ARCADE chain (hex), fetched from linked arcades when it isn't here.";
@@ -473,8 +473,9 @@ cmds! {
     "ledger.pairs" Public "q?" "The market's pairs on the arcade ledger.";
     "explorer.site" Public "chain?, name" "A name's site as this arcade's names index holds it: {name, claim, holder, page, scanning}.";
     "explorer.sites" Public "chain?, all?" "Sites by name, newest first: {names: [{name, page, number, height, title}], scanning}.";
-    "explorer.browse" Public "address, chain?, all?" "The Browse tab: a name's site page (address: yours.doge, or yours.doge/about) on every chain this arcade reads or asks on the mesh (chain: only that one), as GET /r/site/<address> answers it, with its HTTP status as status: 200 {name, path, chain, holder, claim, kind, url, inscription?, body?, app?} (kind app: the page opens an App Store app, app {chain, txid}, in its own window); all: every chain's version of the name, 300 {versions: [{chain, chain_key, holder, claim, page, number, kind, title}], asked} or 404; 300 {choices: [{chain, page, holder}]} when it has a site on more than one chain; 404 {detail, suggest} when nobody claimed it or it has no such page.";
-    "explorer.browse_used" Public "since" "The Browser's chain notice: the chains /content served inscriptions from at or after since (ms since 1970, this arcade's clock: explorer.browse's now): {chains: [chain keys], now}.";
+    "explorer.browse" Public "address, chain?, all?" "The Browse tab: a name's site page (address: yours.doge, or yours.doge/about) on every chain this arcade reads or asks on the mesh (chain: only that one), as GET /r/site/<address> answers it, with its HTTP status as status: 200 {name, path, chain, holder, claim, kind, url, inscription?, body?, app?, looked_up_by?} (kind app: the page opens an App Store app, app {chain, txid}, in its own window, and has no url; looked_up_by {node, tag}: holder, claim and record are another arcade's word, not checked here); all: every chain's version of the name, 300 {versions: [{chain, chain_key, holder, claim, page, number, kind, title}], asked} or 404; 300 {choices: [{chain, page, holder}]} when it has a site on more than one chain; 404 {detail, suggest} when nobody claimed it or it has no such page.";
+    "explorer.browse_live" Local "address, chain?" "The Browser's live-mirror button: the user said to load this page's live mirror (a site record's {mirror}); its host may be fetched by this arcade for the next 10 minutes. Until then a mirror page is served as its inscribed copy. Answers {host, allowed, seconds}.";
+    "explorer.browse_used" Local "since" "The Browser's chain notice: the chains /content served inscriptions from at or after since (ms since 1970, this arcade's clock: explorer.browse's now): {chains: [chain keys], now}.";
     "explorer.browse_sites" Public "offset?, limit?, q?, chains_only?" "The Browse tab's directory (q: only names or titles containing it; chains_only: only the chains, at once): every name with a site, every chain, newest first, a page at a time: {names: [{name, chain, chain_key, page, number, height, title}], total, offset, limit, next, chains: [{key, net, name}]} (limit: 50, at most 200; next: the offset of the next page, null after the last).";
     "explorer.ledger_bytes" Public "chain?, id" "An arcade inscription's whole bytes (base64, up to 16 MB), for an arcade that does not keep this chain's ledger: {txid, number, content_type, sha256, b64}.";
     "explorer.page" Public "chain?, path, query?" "A public page read (GET /r/...) answered on this chain, for an app opened at an arcade that does not keep its ledger.";
@@ -1174,6 +1175,25 @@ mod tests {
         assert!(help_for(Some("no.such"), None).as_array().unwrap().is_empty());
         let (a, b, c) = (all.to_string().len(), tx.to_string().len(), one.to_string().len());
         println!("rpc.help: {a} bytes; prefix tx.: {b}; method ledger.items: {c}");
+    }
+
+    /// Review of PR 98 (2026-12-06): the .arcade commands that sign take client_ref and sign only with send, as every
+    /// other send; what the Browser alone asks (which chains /content served, loading a live mirror) is never
+    /// answered over the web API or the mesh.
+    #[test]
+    fn the_arcade_name_sends_leave_receipts_and_the_browsers_own_asks_are_local() {
+        for c in ["arcade.inscribe", "arcade.name_claim", "arcade.site_publish", "arcade.name_send"] {
+            let c = find(c).unwrap();
+            assert!(is_send(c) && signs_only_with_send(c), "{}", c.name);
+            assert!(crate::receipts::is_send(c.name));
+        }
+        for c in ["arcade.names", "arcade.item"] {
+            assert!(!is_send(find(c).unwrap()), "{c}");
+        }
+        assert_eq!(find("arcade.name_send").unwrap().perm, Perm::Local);
+        for c in ["explorer.browse_used", "explorer.browse_live"] {
+            assert_eq!(find(c).unwrap().perm, Perm::Local, "{c}");
+        }
     }
 
     #[test]
