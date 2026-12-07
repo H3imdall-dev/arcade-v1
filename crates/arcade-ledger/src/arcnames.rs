@@ -46,25 +46,26 @@ use serde_json::{json, Value};
 /// put (its first output's address)|null}
 /// (Tables "an2" and the indexer "arcnames.v2" since the maker rule: an arcade that tried v1 reads the chain again
 /// under the new rule instead of keeping rows the old one wrote. "an3" and "arcnames.v3" since launches and mints, so
-/// the index is read once more with those tables.)
-pub const ITEM: &str = "sites.an3.item";
+/// the index is read once more with those tables; "an4" and "arcnames.v4" since a launch's maker is its first input's
+/// address, as a record's is, not where its first output goes.)
+pub const ITEM: &str = "sites.an4.item";
 /// item id key → {o: "txid:vout"|null, a: address|null}: where it sits now.
-pub const AT: &str = "sites.an3.at";
+pub const AT: &str = "sites.an4.at";
 /// coin key (txid ‖ vout) → [item ids]: the items riding on a coin.
-pub const COIN: &str = "sites.an3.coin";
+pub const COIN: &str = "sites.an4.coin";
 /// name → winning claim id.
-pub const NAME: &str = "sites.an3.name";
+pub const NAME: &str = "sites.an4.name";
 /// name ‖ 0 ‖ height ‖ position ‖ n → record id: a name's records that counted (made by its holder then), in chain
 /// order.
-pub const SITE: &str = "sites.an3.site";
+pub const SITE: &str = "sites.an4.site";
 /// "count" → items so far (an item's number).
-pub const COUNT: &str = "sites.an3.count";
+pub const COUNT: &str = "sites.an4.count";
 /// Launches (docs/PIPELINE.md §2): "m" + manifest id key -> the launch id that counts; "l" + launch id key -> its terms
 /// and how many are minted.
-pub const LAUNCH: &str = "sites.an3.launch";
+pub const LAUNCH: &str = "sites.an4.launch";
 /// Mints: "n" + launch key + item number -> mint id; "i" + mint key -> {l, n, k (mint order)}; "a" + launch key + address
 /// -> how many; "p" + launch key + position -> the item there (crate::launchpad::take).
-pub const MINT: &str = "sites.an3.mint";
+pub const MINT: &str = "sites.an4.mint";
 pub const TABLES: &[&str] = &[ITEM, AT, COIN, NAME, SITE, COUNT, LAUNCH, MINT];
 
 pub const MARKER: &[u8; 4] = b"ains";
@@ -192,7 +193,7 @@ pub struct ArcNamesIndexer;
 
 impl Indexer for ArcNamesIndexer {
     fn name(&self) -> &'static str {
-        "arcnames.v3"
+        "arcnames.v4"
     }
     fn tables(&self) -> Vec<TableDef> {
         TABLES.iter().map(|t| TableDef::plain(t)).collect()
@@ -267,7 +268,9 @@ impl Indexer for ArcNamesIndexer {
                 if let Some(v) = inl.as_ref().filter(|(ct, _)| ct.starts_with("application/json")).and_then(|(_, b)| serde_json::from_slice::<Value>(b).ok()) {
                     match v["p"].as_str() {
                         Some("launch") => {
-                            launch(l, c, h, id, &v, addr.as_deref())?;
+                            // Its maker, as a record's: the address its first input spent from. Not where its first
+                            // output goes, which anybody can point at the manifest's maker (security review 12-07).
+                            launch(l, c, h, id, &v, maker.as_deref())?;
                             continue;
                         }
                         Some("mint") if !minted => {
@@ -321,12 +324,12 @@ fn pre_key(tag: u8, c: u16, id: &str) -> Option<Vec<u8>> {
     Some(k)
 }
 
-/// A launch counts when its maker (the address holding it) made the manifest and its terms read (crate::launchpad); the
-/// first such launch of a manifest is the one.
-fn launch(l: &arcade_chaindb::undo::Logged, c: u16, h: u32, id: &str, v: &Value, holder: Option<&str>) -> Result<()> {
-    let (Some(t), Some(holder)) = (launchpad::terms(v), holder) else { return Ok(()) };
+/// A launch counts when its maker (the address its first input spent from) made the manifest (the manifest's "m", the
+/// same rule) and its terms read (crate::launchpad); the first such launch of a manifest is the one.
+fn launch(l: &arcade_chaindb::undo::Logged, c: u16, h: u32, id: &str, v: &Value, maker: Option<&str>) -> Result<()> {
+    let (Some(t), Some(holder)) = (launchpad::terms(v), maker) else { return Ok(()) };
     let (Some(mk), Some(lk), Some((mt, mn))) = (pre_key(b'm', c, &t.manifest), pre_key(b'l', c, id), parse_id(&t.manifest)) else { return Ok(()) };
-    let made_by = l.get(ITEM, &id_key(c, &mt, mn))?.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|r| r["by"].as_str().map(String::from));
+    let made_by = l.get(ITEM, &id_key(c, &mt, mn))?.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|r| r["m"].as_str().map(String::from));
     if made_by.as_deref() != Some(holder) || l.get(LAUNCH, &mk)?.is_some() {
         return Ok(());
     }

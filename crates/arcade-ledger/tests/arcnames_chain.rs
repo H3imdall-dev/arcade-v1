@@ -112,12 +112,12 @@ impl Chain {
         self.blocks.pop();
     }
     /// What an arcade that adds the index to blocks it already stored reads (the walk behind an upgrade: the index
-    /// is "arcnames.v2" since the maker rule, "arcnames.v3" since launches, so every arcade walks the chain again): the same.
+    /// is "arcnames.v2" since the maker rule, "arcnames.v3" since launches, "arcnames.v4" since a launch's maker is its first input, so every arcade walks the chain again): the same.
     fn walked_later(&self, dir: &std::path::Path, names: &[&str]) {
         let db = ChainDb::open(dir.join("later.mdbx")).unwrap();
         db.connect_blocks(self.p, &self.blocks).unwrap();
         db.add_indexer(self.p.chain_no, Arc::new(arcnames::ArcNamesIndexer)).unwrap();
-        while db.backfill(self.p, "arcnames.v3", 3).unwrap() > 0 {}
+        while db.backfill(self.p, "arcnames.v4", 3).unwrap() > 0 {}
         for name in names {
             assert_eq!(arcnames::site(&db, self.p, name), arcnames::site(&self.db, self.p, name), "{name}");
         }
@@ -386,6 +386,10 @@ fn launches_and_mints() {
     let b = tx(&[(coins[1], 0)], &[(546, p2pkh(bob)), (0, item("application/json", &terms(&c.addr(bob)))), (4000, p2pkh(bob))], 0);
     c.mine(200, &[b.clone()]);
     assert!(arcnames::launch_of(&c.db, n, &man).is_none(), "only the maker launches");
+    // Nor by pointing his launch's first output at Ann (the maker is who spends, not where it goes).
+    let spoof = tx(&[(b.txid, 2)], &[(546, p2pkh(ann)), (0, item("application/json", &terms(&c.addr(bob)))), (3000, p2pkh(bob))], 0);
+    c.mine(200, &[spoof]);
+    assert!(arcnames::launch_of(&c.db, n, &man).is_none(), "a launch sent to the maker isn't the maker's");
     let l = tx(&[(m.txid, 2)], &[(546, p2pkh(ann)), (0, item("application/json", &terms(&c.addr(ann)))), (4000, p2pkh(ann))], 0);
     c.mine(200, &[l.clone()]);
     let launch = format!("{}i0", l.txid.to_hex());

@@ -24,7 +24,7 @@
   // frame shown now finished loading (0: not yet).
   let quietSeq = 0, loadedAt = 0;
   // The site whose page is shown now ({name, chain}; null for a bare inscription), and the one open proposal.
-  let pageSite = null, prop = null;
+  let pageSite = null, prop = null, propQuiet = 0;
   const EARLY_MS = 1000;
 
   const base = async () => {
@@ -521,7 +521,7 @@
   // Only from the frame shown here, one open at a time, dropped when the Browser goes elsewhere. The card is in the
   // Browser's own side panel, built by the arcade from the chain (proposal.review), never from the page's words; the
   // page hears back only {ok, txid} or {ok: false, error}, never an address or a balance.
-  const PROP_SEND_DELAY = 1000;
+  const PROP_SEND_DELAY = 1000, PROP_QUIET = 5000;
   const coinStr = /^\d{1,10}(\.\d{1,8})?$/;
   // "1.5" -> "150000000" (exact: no floating point).
   const toSats = (a) => { const [i, f = ""] = a.split("."); return (BigInt(i) * 100000000n + BigInt((f + "00000000").slice(0, 8))).toString(); };
@@ -582,7 +582,8 @@
       const send = h("button", { class: "primary", disabled: true }, r.level === "red" ? "Would pay but not count" : r.can_send ? (q.kind === "mint" ? "Mint" : "Pay") : "Can't send from here");
       const no = h("button", {}, "Decline");
       const msg = h("p", { class: "faint" });
-      no.onclick = () => done(false, "declined");
+      // After a decline the page can't put another card up for a few seconds (no card loop to wear the person down).
+      no.onclick = () => { propQuiet = Date.now() + PROP_QUIET; done(false, "declined"); };
       // Send wakes a second after the card appears: no click aimed at the page lands on it.
       if (r.can_send && r.level !== "red") setTimeout(() => { if (prop === me) send.disabled = false; }, PROP_SEND_DELAY);
       send.onclick = async () => {
@@ -615,7 +616,7 @@
     const q = proposalOf(ev.data);
     if (!q) { if (Number.isSafeInteger(ev.data.seq)) replyTo(ev.source, ev.data.seq, false, "bad proposal"); return; }
     if (prop && !prop.card.isConnected) prop = null;   // its panel was redrawn
-    if (prop) { replyTo(ev.source, q.seq, false, "busy"); return; }
+    if (prop || Date.now() < propQuiet) { replyTo(ev.source, q.seq, false, "busy"); return; }
     proposalCard(ev.source, q);
   });
 

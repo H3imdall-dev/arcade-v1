@@ -74,7 +74,9 @@ The rules are in `arcade_ledger::launchpad` (pure functions), the same on every 
 docs/PIPELINE.md §2 explains them for makers.
 
 - A **launch** `{"p":"launch","v":1,"c","items","supply","price","pay","per"?,"start"?,"end"?,"slots"?,"sigs"?}`
-  counts when the address holding it made the manifest (its `by`), and it is the first such launch of the manifest.
+  counts when its maker (the address its first input spent from, as for a site record) is the manifest's maker
+  (`m`), and it is the first such launch of the manifest. Where its first output goes doesn't matter: anybody can
+  send a launch to the maker's address. The index is `arcnames.v4` (tables `sites.an4.*`) since this rule (2026-12-07).
 - A **mint** `{"p":"mint","l"}` counts when the block is in the launch's window, items are left, its holder is under
   `per`, and the transaction pays `price` to `pay` (not counting the mint's own coin). Other fields are ignored: on
   coin chains proposal.send adds `"r"` (a few hex bytes) so a wallet's second mint isn't the same inscription again.
@@ -87,7 +89,8 @@ docs/PIPELINE.md §2 explains them for makers.
   so a late mint is a double spend that never pays.
 - **Coin chains** (peptest, dgbtest, ltctest, dogetest; `arcade_ledger::ordlaunch`): the same JSON as ord
   inscriptions, replayed in inscription order when asked (one replay per tip). Creator = output 0 of the last
-  reveal; the launch's creator must be the manifest's; the mint's last reveal pays `price` to `pay` outside output 0.
+  reveal (a mint's holder); maker = the address the commit's first input spent from; the launch's maker must be the
+  manifest's (not its creator: anybody can inscribe to an address); the mint's last reveal pays `price` to `pay` outside output 0.
   `arcade.launch_info {chain}` and `arcade.mint_of {chain}` read them. Building a paying mint there waits for the
   inscriber to take a payment output; slots are ARCADE-only.
 

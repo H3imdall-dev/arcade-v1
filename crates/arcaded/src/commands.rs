@@ -272,8 +272,8 @@ cmds! {
     "arcade.name_send" Local "name, to, send?, client_ref?" "ARCADE testnet only: send a .arcade name to an ARCADE address: its coin as the first input, that coin's value to the first output. Refused when the coin is worth more than a name's coin or carries anything besides the name. client_ref (with send): as for ledger.item_open.";
     "arcade.names" Read "address?" "ARCADE testnet only: the .arcade names an address (this wallet's, by default) holds.";
     "arcade.item" Read "id" "ARCADE testnet only: one .arcade index item: content type, kind (in: inline, blob), holder, coin, height, number.";
-    "arcade.launch" Wallet "manifest, items, supply, price, pay?, per?, start?, end?, slots?, send?, client_ref?" "ARCADE testnet only: open minting of a matrix collection this wallet made (the site kit's docs/PIPELINE.md §2): price in units, paid to pay (this wallet by default), at most per to an address, between blocks start and end. The first launch of a manifest by its maker counts. slots: true also makes one pre-signed slot coin per item (at most 2,000), so a mint that comes too late is a double spend and never pays (docs/LAUNCH-SLOTS.md): three transactions.";
-    "arcade.mint" Wallet "launch, send?, client_ref?" "ARCADE testnet only: mint one item of a launch: an inline mint item held by this wallet, in a transaction paying the launch's price to its pay address. Which item is picked by the block that takes it, from those left. Answers left and waiting (mints in the pool); refused when minted plus waiting reach the supply, unless the launch has slots (then it spends a free slot). Without send, what it would send.";
+    "arcade.launch" Local "manifest, items, supply, price, pay?, per?, start?, end?, slots?, send?, client_ref?" "ARCADE testnet only: open minting of a matrix collection this wallet made (the site kit's docs/PIPELINE.md §2): price in units, paid to pay (this wallet by default), at most per to an address, between blocks start and end. The first launch of a manifest by its maker counts. slots: true also makes one pre-signed slot coin per item (at most 2,000), so a mint that comes too late is a double spend and never pays (docs/LAUNCH-SLOTS.md): three transactions.";
+    "arcade.mint" Local "launch, send?, client_ref?" "ARCADE testnet only: mint one item of a launch: an inline mint item held by this wallet, in a transaction paying the launch's price to its pay address. Which item is picked by the block that takes it, from those left. Answers left and waiting (mints in the pool); refused when minted plus waiting reach the supply, unless the launch has slots (then it spends a free slot). Without send, what it would send.";
     "arcade.launch_info" Read "launch?, manifest?, from?, chain?" "A launch's terms (collection, items table, supply, price, pay, per, start, end, slots, maker), how many are minted and left, mints waiting, a few items not minted yet (sample), and the mints from item from (200 at most) with their holders. ARCADE testnet by default; chain peptest, dgbtest, ltctest or dogetest reads launches and mints inscribed there.";
     "arcade.mint_of" Read "id, chain?" "Whether a mint counts, and which launch and item number it is (ARCADE testnet, or chain peptest, dgbtest, ltctest, dogetest).";
     "arcade.item_send" Local "id, to, send?, client_ref?" "ARCADE testnet only: send an item this wallet holds (a mint) to an ARCADE address: its coin as the first input, that coin's value to the first output. Refused when the coin is worth more than an item's coin or carries anything else. client_ref (with send): as for ledger.item_open.";
@@ -1212,6 +1212,10 @@ mod tests {
             assert!(!is_send(find(c).unwrap()), "{c}");
         }
         assert_eq!(find("arcade.name_send").unwrap().perm, Perm::Local);
+        // A mint pays a payee its launch's maker chose, and a launch's slots pay its `pay`: never over a "wallet" key.
+        for c in ["arcade.mint", "arcade.launch", "proposal.send"] {
+            assert_eq!(find(c).unwrap().perm, Perm::Local, "{c}");
+        }
         for c in ["explorer.browse_used", "explorer.browse_live"] {
             assert_eq!(find(c).unwrap().perm, Perm::Local, "{c}");
         }

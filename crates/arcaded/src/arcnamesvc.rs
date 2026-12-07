@@ -185,9 +185,18 @@ fn item_coin_ok(id: &str, value: u64, riding: &[String]) -> Result<(), String> {
 
 /// Mints of a launch in transactions still waiting (this arcade's pool): more than are left means some will pay and
 /// get nothing (unless the launch has slots: then the losers are double spends and never pay).
-pub(crate) fn waiting_mints(lid: &str) -> u64 {
+/// Only those that pay the launch `t`'s price to its payee outside the item coin, as a block would count them: a mint
+/// that pays nothing costs only a fee and would otherwise make the launch look sold out (security review 12-07).
+pub(crate) fn waiting_mints(lid: &str, t: &Value) -> u64 {
+    let (price, pay) = (t["price"].as_u64().unwrap_or(0), t["pay"].as_str().unwrap_or(""));
+    let Some(p) = crate::namesites::arc_names_chain() else { return 0 };
     crate::arcsvc::pool_txs().iter().filter(|tx| tx.outputs.iter().filter_map(|o| arcnames::inline(&o.script_pubkey))
-        .any(|(_, b)| serde_json::from_slice::<Value>(&b).ok().as_ref().and_then(arcade_ledger::launchpad::mint_of_body).as_deref() == Some(lid))).count() as u64
+        .any(|(_, b)| serde_json::from_slice::<Value>(&b).ok().as_ref().and_then(arcade_ledger::launchpad::mint_of_body).as_deref() == Some(lid))
+        && {
+            let skip = tx.outputs.iter().position(|o| o.script_pubkey.first() != Some(&0x6a));
+            let outs = tx.outputs.iter().enumerate().map(|(k, o)| (k, arcade_ledger::address::address_of(&o.script_pubkey, p), o.value));
+            arcade_ledger::launchpad::paid(outs, skip, pay) >= price
+        }).count() as u64
 }
 
 /// This launch's mints waiting in the pool whose item coin (output 0) goes to `script`.
@@ -295,7 +304,7 @@ pub(crate) fn mint_build(node: &Node, lid: &str) -> Result<(arcade_chain::Tx, Va
         return Err(format!("minting closed at block {}", t["end"]));
     }
     let (minted, supply) = (t["minted"].as_u64().unwrap_or(0), t["supply"].as_u64().unwrap_or(0));
-    let waiting = waiting_mints(lid);
+    let waiting = waiting_mints(lid, &t);
     if minted + waiting >= supply && t["slots"].is_null() {
         return Err(format!("all {supply} are minted{}: a mint now could pay and get nothing", if waiting > 0 { format!(" or waiting for a block ({waiting} waiting, {} left)", supply - minted) } else { String::new() }));
     }
@@ -429,8 +438,8 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             let man = s("manifest").ok_or("manifest required (the collection's manifest id)")?.to_lowercase();
             let items = s("items").ok_or("items required (the collection's items table id)")?.to_lowercase();
             let mv = arcnames::item(&node.chain, m.p.chain_no, &man).ok_or_else(|| format!("no item {man} on ARCADE testnet here (in a block yet?)"))?;
-            if mv["by"].as_str() != Some(m.address.as_str()) {
-                return Err(format!("that manifest was made by {}: only its maker launches it", mv["by"].as_str().unwrap_or("someone else")));
+            if mv["m"].as_str() != Some(m.address.as_str()) {
+                return Err(format!("that manifest was made by {}: only its maker launches it", mv["m"].as_str().unwrap_or("someone else")));
             }
             if let Some(l) = arcnames::launch_of(&node.chain, m.p.chain_no, &man) {
                 return Err(format!("that collection is launched already ({l})"));
@@ -495,7 +504,7 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             let from = req["from"].as_u64().unwrap_or(0) as u32;
             t["mints"] = json!(arcnames::mints(&node.chain, p.chain_no, &lid, from, 200));
             t["left"] = json!(arcade_ledger::launchpad::left(&t));
-            t["waiting"] = json!(waiting_mints(&lid));
+            t["waiting"] = json!(waiting_mints(&lid, &t));
             t["sample"] = json!(arcnames::not_minted(&node.chain, p.chain_no, &lid, 6));
             t["tip"] = json!(node.chain.tip(p.chain_no).ok().flatten().map(|x| x.height));
             Ok(t)

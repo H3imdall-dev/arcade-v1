@@ -144,7 +144,7 @@ fn mint_arc(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, ch
     let t = arcade_ledger::arcnames::launch_info(&node.chain, p.chain_no, &lid).ok_or_else(|| format!("{lid} isn't a launch that counts (in a block yet?)"))?;
     launch_named(&v["site"], &lid, checks);
     let next = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64 + 1).unwrap_or(0);
-    let waiting = crate::arcnamesvc::waiting_mints(&lid);
+    let waiting = crate::arcnamesvc::waiting_mints(&lid, &t);
     let me = crate::arcledger::sender(node, p).ok().map(|x| x.0);
     // Held, plus this wallet's own mints still waiting (each counts toward the limit once a block takes it).
     let mine = me.as_ref().map(|a| arcade_ledger::arcnames::mints(&node.chain, p.chain_no, &lid, 0, usize::MAX).iter().filter(|x| x["owner"].as_str() == Some(a.as_str())).count() as u64

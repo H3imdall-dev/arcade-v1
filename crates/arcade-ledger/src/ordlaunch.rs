@@ -7,7 +7,9 @@
 //!
 //! On a coin chain:
 //! - **Creator** of an inscription: the address of output 0 of its last reveal transaction (where the inscriber puts
-//!   it). A launch counts when its creator is the manifest's creator.
+//!   it). **Maker**: the address the commit transaction's first input spent from (the commit is what the first reveal's
+//!   input 0 spends; only that address's key signs it). A launch counts when its maker is the manifest's maker. Not
+//!   the creator: anybody can inscribe a launch to the manifest's creator (security review 2026-12-07).
 //! - **Payment**: the mint's last reveal transaction pays at least `price` to `pay` in outputs other than output 0
 //!   (the one that holds the mint).
 //! - **Holder** for `per`: the mint's creator.
@@ -34,6 +36,8 @@ pub struct Entry {
     pub block: [u8; 32],
     pub body: Value,
     pub creator: Option<String>,
+    /// Who paid for it: the address the commit's first input spent from (a launch's maker must be the manifest's).
+    pub maker: Option<String>,
     /// The last reveal's outputs: (index, address, value).
     pub outputs: Vec<(usize, Option<String>, u64)>,
 }
@@ -56,13 +60,13 @@ pub struct Book {
 }
 
 impl Book {
-    /// Replay `entries` in chain order; `creator_of(manifest)` answers a manifest's creator.
-    pub fn replay(entries: impl IntoIterator<Item = Entry>, creator_of: &dyn Fn(&str) -> Option<String>) -> Book {
+    /// Replay `entries` in chain order; `maker_of(manifest)` answers a manifest's maker.
+    pub fn replay(entries: impl IntoIterator<Item = Entry>, maker_of: &dyn Fn(&str) -> Option<String>) -> Book {
         let mut b = Book::default();
         for e in entries {
             if let Some(t) = launchpad::terms(&e.body) {
-                let Some(by) = e.creator.as_deref() else { continue };
-                if t.slots.is_some() || b.of_manifest.contains_key(&t.manifest) || creator_of(&t.manifest).as_deref() != Some(by) {
+                let Some(by) = e.maker.as_deref() else { continue };
+                if t.slots.is_some() || b.of_manifest.contains_key(&t.manifest) || maker_of(&t.manifest).as_deref() != Some(by) {
                     continue;
                 }
                 b.of_manifest.insert(t.manifest.clone(), e.id.clone());
@@ -118,6 +122,24 @@ pub fn creator_of(db: &ChainDb, p: &ChainParams, id: &str) -> Option<String> {
     creator(p, &reveal(db, p, &row)?)
 }
 
+/// Who paid for an inscription (its ord row): the address of the coin its commit transaction's first input spent.
+/// The commit is what its first reveal's input 0 spends. None when a transaction isn't kept here.
+fn maker(db: &ChainDb, p: &ChainParams, row: &Value) -> Option<String> {
+    let get = |t: &Hash256| db.tx_raw(p, t).ok()?.and_then(|(raw, _)| Tx::parse_with(&raw, &p.format).ok());
+    let first = Hash256::from_hex(row["txs"].as_array()?.first()?.as_str()?).ok()?;
+    let commit = get(&get(&first)?.inputs.first()?.prevout.txid)?;
+    let paid_from = commit.inputs.first()?.prevout;
+    let funding = get(&paid_from.txid)?;
+    address::address_of(&funding.outputs.get(paid_from.vout as usize)?.script_pubkey, p)
+}
+
+/// The maker of inscription `id` on `p` (see [`maker`]).
+pub fn maker_of(db: &ChainDb, p: &ChainParams, id: &str) -> Option<String> {
+    let iid = ord::resolve(db, p.chain_no, id)?;
+    let row: Value = serde_json::from_slice(&db.ord_read(p.chain_no, |o| o.insc(&iid)).ok()??).ok()?;
+    maker(db, p, &row)
+}
+
 /// Replay `p`'s launches and mints (empty off the chains it runs on).
 pub fn read(db: &ChainDb, p: &ChainParams) -> Book {
     if !runs_on(p) {
@@ -162,10 +184,11 @@ pub fn read(db: &ChainDb, p: &ChainParams) -> Book {
             block: db.hash_at(c, h).ok()??.0,
             body: serde_json::from_slice(&body).ok()?,
             creator: creator(p, &tx),
+            maker: if row["proto"] == "launch" { maker(db, p, &row) } else { None },
             outputs: tx.outputs.iter().enumerate().map(|(k, o)| (k, address::address_of(&o.script_pubkey, p), o.value)).collect(),
         })
     });
-    Book::replay(entries, &|m| creator_of(db, p, m))
+    Book::replay(entries, &|m| maker_of(db, p, m))
 }
 
 /// A launch's answer, as arcade.launch_info gives it on ARCADE.
@@ -195,7 +218,8 @@ mod tests {
             h: 10,
             block: [9; 32],
             body: json!({"p": "launch", "v": 1, "c": man, "items": table, "supply": 2, "price": 500, "pay": "maker", "per": 1}),
-            creator: Some(by.into()),
+            creator: Some("maker".into()),
+            maker: Some(by.into()),
             outputs: vec![],
         };
         let mint = |mid: String, who: &str, paid: u64, h: u32| Entry {
@@ -204,6 +228,7 @@ mod tests {
             block: [h as u8; 32],
             body: json!({"p": "mint", "l": l}),
             creator: Some(who.into()),
+            maker: Some(who.into()),
             outputs: vec![(0, Some(who.into()), 546), (1, Some("maker".into()), paid)],
         };
         let entries = vec![
