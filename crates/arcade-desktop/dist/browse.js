@@ -305,7 +305,9 @@
       for (const n of (t.sample || []).slice(0, 6)) { const d = h("div", { class: "b-mint-pic small" }); pics.append(d); drawItem(d, t.items, n); }
       const msg = h("p", { class: "faint" });
       const review = h("div", { class: "b-mint-review" });
-      const go = h("button", { class: "primary", disabled: left <= 0 || !!shut || !me }, left <= 0 ? "All minted" : shut ? `Minting ${shut}` : `Mint one · ${units(t.price)}`);
+      // At the per-address limit (held; the arcade also counts its mints still waiting and refuses past it).
+      const full = !!(me && t.per && (t.mints || []).filter((x) => x.owner === me).length >= t.per);
+      const go = h("button", { class: "primary", disabled: left <= 0 || !!shut || !me || full }, left <= 0 ? "All minted" : shut ? `Minting ${shut}` : full ? `You hold ${t.per}, the most an address can` : `Mint one · ${units(t.price)}`);
       go.onclick = async () => {
         go.disabled = true; msg.textContent = "Building it…"; review.replaceChildren();
         try {
