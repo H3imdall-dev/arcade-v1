@@ -889,4 +889,6 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 .b-mint-pic.small .faint { display: none; }
 .b-mint-review { display: grid; gap: 4px; font-size: 13px; }
 .b-mint-row { display: flex; gap: 8px; margin-top: 4px; }
+.b-mint-warn { font-size: 13px; padding: 6px 8px; border-radius: 8px; border: 1px solid #c9a227; }
+.b-mint-warn.red { border-color: #c0392b; color: #c0392b; font-weight: 600; }
 .b-mx .trust { margin-right: 4px; }

@@ -174,6 +174,13 @@ fn item_coin_ok(id: &str, value: u64, riding: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Mints of a launch in transactions still waiting (this arcade's pool): more than are left means some will pay and
+/// get nothing (unless the launch has slots: then the losers are double spends and never pay).
+fn waiting_mints(lid: &str) -> u64 {
+    crate::arcsvc::pool_txs().iter().filter(|tx| tx.outputs.iter().filter_map(|o| arcnames::inline(&o.script_pubkey))
+        .any(|(_, b)| serde_json::from_slice::<Value>(&b).ok().as_ref().and_then(arcade_ledger::launchpad::mint_of_body).as_deref() == Some(lid))).count() as u64
+}
+
 pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     let s = |k: &str| req[k].as_str().map(|x| x.to_string());
     let send = req["send"] == true;
@@ -312,10 +319,9 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
                 return Err(format!("minting closed at block {}", t["end"]));
             }
             let (minted, supply) = (t["minted"].as_u64().unwrap_or(0), t["supply"].as_u64().unwrap_or(0));
-            let waiting = crate::arcsvc::pool_txs().iter().filter(|tx| tx.outputs.iter().filter_map(|o| arcnames::inline(&o.script_pubkey))
-                .any(|(_, b)| serde_json::from_slice::<Value>(&b).ok().is_some_and(|v| v["p"] == "mint" && v["l"] == lid.as_str()))).count() as u64;
-            if minted + waiting >= supply {
-                return Err(format!("all {supply} are minted{}", if waiting > 0 { " (or waiting for a block)" } else { "" }));
+            let waiting = waiting_mints(&lid);
+            if minted + waiting >= supply && t["slots"].is_null() {
+                return Err(format!("all {supply} are minted{}: a mint now could pay and get nothing", if waiting > 0 { format!(" or waiting for a block ({waiting} waiting, {} left)", supply - minted) } else { String::new() }));
             }
             if let Some(per) = t["per"].as_u64() {
                 let mine = arcnames::mints(&node.chain, m.p.chain_no, &lid, 0, usize::MAX).iter().filter(|x| x["owner"].as_str() == Some(m.address.as_str())).count() as u64;
@@ -330,7 +336,7 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             let tx = inscribe_paying(node, &m, "application/json", body.as_bytes(), Some((price, pay_script)))?;
             let left = supply - minted;
             let pick = format!("one of {left} left, picked by the block that takes it");
-            finish(node, tx, send, json!({"id_at": 0, "launch": lid, "price": price, "pay": pay, "minted": minted, "left": left, "pick": pick, "supply": supply}))
+            finish(node, tx, send, json!({"id_at": 0, "launch": lid, "price": price, "pay": pay, "minted": minted, "left": left, "waiting": waiting, "pick": pick, "supply": supply}))
         }
         "arcade.launch_info" => {
             let p = chain()?;
@@ -343,6 +349,7 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             let from = req["from"].as_u64().unwrap_or(0) as u32;
             t["mints"] = json!(arcnames::mints(&node.chain, p.chain_no, &lid, from, 200));
             t["left"] = json!(arcade_ledger::launchpad::left(&t));
+            t["waiting"] = json!(waiting_mints(&lid));
             t["sample"] = json!(arcnames::not_minted(&node.chain, p.chain_no, &lid, 6));
             t["tip"] = json!(node.chain.tip(p.chain_no).ok().flatten().map(|x| x.height));
             Ok(t)

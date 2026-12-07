@@ -277,6 +277,15 @@
       el.append(h("div", { class: "faint" }, `#${n} · ${names.join(" · ")}`));
     } catch { el.replaceChildren(); }
   }
+  // Mints waiting for a block against those left. Red when they could take every one left: a late mint pays and gets
+  // nothing (a launch with slots can't: two mints for one slot are a double spend, the loser never pays).
+  function crowd(waiting, left, slots) {
+    if (!waiting) return "";
+    const red = waiting >= left && !slots;
+    return h("div", { class: red ? "b-mint-warn red" : "b-mint-warn" }, red
+      ? `${fmtN(waiting)} mints are waiting for a block and ${fmtN(left)} are left: you may pay and get nothing.`
+      : `${fmtN(waiting)} mints are waiting for a block; ${fmtN(left)} are left.${slots ? " Each needs its own slot, so a late one never pays." : ""}`);
+  }
   function mintPanel(lid, stale) {
     const box = h("div", { class: "b-mint" }, h("h4", {}, "Mint"), h("p", { class: "faint" }, "Reading the launch…"));
     (async () => {
@@ -302,6 +311,7 @@
             h("div", {}, `One of ${fmtN(q.left)} left, picked by the block that takes it: nobody knows which until then`),
             h("div", {}, `Pay ${units(q.price)} to `, h("span", { class: "mono", title: q.pay }, shortId(q.pay))),
             h("div", { class: "faint" }, `Network fee about ${units(q.fee)} · the item comes to this arcade's wallet`),
+            crowd(q.waiting, q.left, t.slots),
             h("div", { class: "b-mint-row" }, send, no));
           no.onclick = () => { review.replaceChildren(); go.disabled = false; };
           send.onclick = async () => {
@@ -319,7 +329,7 @@
       box.replaceChildren(h("h4", {}, "Mint"),
         h("div", { class: "faint" }, `${fmtN(t.minted)} of ${fmtN(t.supply)} minted · ${units(t.price)} each${t.per ? ` · at most ${t.per} an address` : ""}`),
         h("div", { class: "faint" }, "Paid to ", h("span", { class: "mono", title: t.pay }, shortId(t.pay)), t.pay === t.by ? " (the maker)" : ""),
-        left > 0 && (t.sample || []).length ? [h("div", { class: "faint" }, `Some of the ${fmtN(left)} left (you get one the block picks):`), pics] : "", go, review, msg,
+        crowd(t.waiting, left, t.slots), left > 0 && (t.sample || []).length ? [h("div", { class: "faint" }, `Some of the ${fmtN(left)} left (you get one the block picks):`), pics] : "", go, review, msg,
         !me ? h("p", { class: "faint" }, "Minting needs this arcade's ARCADE wallet (ARCADE testnet installed here).") : "",
         mine.length ? [h("div", { class: "faint" }, `Yours: ${mine.length}`), mineList] : "");
     })();
