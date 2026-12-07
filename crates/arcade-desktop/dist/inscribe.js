@@ -174,6 +174,7 @@ const INSC = (() => {
     const toOn = h("input", { type: "checkbox", id: "insc-to-on", onchange: (e) => { $("insc-to").hidden = !e.target.checked; price(); } });
     const to = h("input", { type: "text", id: "insc-to", hidden: true, placeholder: "An address on the same chain", onchange: price });
     box.replaceChildren(
+      nameCard(),
       h("div", { class: "card insc-pad" }, drop, fileIn, h("div", { id: "insc-files", class: "insc-files" })),
       h("div", { class: "card insc-pad" },
         h("div", { class: "insc-two" },
@@ -183,6 +184,58 @@ const INSC = (() => {
       h("p", { id: "insc-msg", class: "msg" }));
     drawFiles();
     price();
+  }
+
+  // Names (2026-12-07): claim a name in the chain's own dns format, an ordinary text inscription the names index reads
+  // (arcade_ledger::names; the same names dogenames.market shows on Dogecoin). First claim wins, so the name is checked
+  // here and again just before it is sent. The usual endings per chain; any "<name>.<ending>" can be typed.
+  const ENDINGS = { doge: ["doge", "dogecoin", "elon", "shibe"], pep: ["pepe"], peptest: ["pepe"], dgb: ["dgb", "digibyte"],
+    dgbtest: ["dgb"], ltc: ["ltc", "lite"], ltctest: ["ltc"], flop: ["flop"], wjk: ["wojak"], shic: ["shib"], bel: ["bel"] };
+  const endingsOf = (k) => ENDINGS[k] || [k.replace(/test$/, "")];
+  // A name as the "spec" reading takes it: lowercase letters, digits and inner hyphens, one dot, an ending of letters.
+  const nameOk = (n) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z]{2,24}$/.test(n) && !/map$|maps$|mep$/.test(n.split(".")[1]);
+  async function nameState(chain, name) {
+    try {
+      const r = await api("explorer.name", { chain, name });
+      const w = (r.readings || [])[0];
+      return w ? { taken: true, owner: w.owner_tag ? "@" + w.owner_tag : w.owner, id: w.id } : { taken: false };
+    } catch (e) {
+      if (/not claimed/i.test(e.message || "")) return { taken: false };
+      return { error: e.message || String(e) };
+    }
+  }
+  function nameCard() {
+    const ends = endingsOf(st.chain);
+    const word = h("input", { type: "text", id: "insc-name", placeholder: "yourname", autocomplete: "off", spellcheck: "false" });
+    const end = h("select", { id: "insc-ending" }, ...ends.map((e) => h("option", { value: e }, "." + e)));
+    const out = h("div", { class: "insc-hint", id: "insc-name-out" });
+    const full = () => {
+      const w = word.value.trim().toLowerCase();
+      return w.includes(".") ? w : `${w}.${end.value}`;
+    };
+    const check = async () => {
+      const n = full();
+      if (!word.value.trim()) { out.replaceChildren(); return; }
+      if (!nameOk(n)) { out.replaceChildren(h("span", { class: "red" }, `${n} isn't a name the names index takes: letters, digits and inner hyphens, then .${end.value}.`)); return; }
+      out.replaceChildren(`Checking ${n}…`);
+      const s = await nameState(st.chain, n);
+      if (full() !== n) return;
+      if (s.error) { out.replaceChildren(h("span", { class: "red" }, `Couldn't check ${n} here: ${s.error}`)); return; }
+      if (s.taken) { out.replaceChildren(h("span", { class: "red" }, `${n} is taken`), s.owner ? ` (held by ${s.owner})` : "", ". The first claim wins, so a new one would mean nothing."); return; }
+      const addIt = h("button", { class: "primary", onclick: () => {
+        const bytes = new TextEncoder().encode(n);
+        st.files.push({ name: n, type: "text/plain;charset=utf-8", bytes, data: b64(bytes), pic: null, claim: n, added: performance.now() + Math.random() });
+        st.confirm = false; word.value = ""; out.replaceChildren(); drawFiles(); price();
+      } }, `Claim ${n}`);
+      out.replaceChildren(h("span", { class: "green" }, `${n} is free on ${pickedName()}.`), " ", addIt,
+        h("div", {}, "It goes in the list below as a tiny text inscription; you see the cost and say yes as with any file. Claims waiting for a block elsewhere can't be seen, so it is checked again just before it is sent."));
+    };
+    let t = null;
+    word.oninput = () => { clearTimeout(t); t = setTimeout(check, 400); };
+    end.onchange = check;
+    return h("div", { class: "card insc-pad" },
+      h("div", { class: "insc-two" }, h("label", {}, h("span", { class: "k" }, "Claim a name"), h("span", { class: "insc-name-row" }, word, end))),
+      out);
   }
 
   async function add(list) {
@@ -270,6 +323,14 @@ const INSC = (() => {
           }
         }
         const f = st.queue[0];
+        if (f.claim) {
+          const s = await nameState(f.chain, f.claim);
+          if (s.taken) {
+            st.queue.shift();
+            say("insc-msg", `${f.claim} was claimed by someone else first: not sent, nothing paid.`, true);
+            continue;
+          }
+        }
         try {
           const r = await api("ord.inscribe", { chain: f.chain, data: f.data, encoding: "base64", contenttype: f.type, to: f.to || undefined, name: f.name });
           last = r.id;

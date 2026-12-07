@@ -785,6 +785,11 @@ details.adv > summary small { font-weight: 400; margin-left: 6px; }
 .insc-x { padding: 2px 9px; }
 .insc-two { display: flex; gap: 16px; align-items: end; flex-wrap: wrap; }
 .insc-two label { display: grid; gap: 4px; }
+.insc-name-row { display: flex; gap: 6px; align-items: center; }
+.insc-name-row input { min-width: 14em; }
+#insc-name-out .red { color: var(--red, #c62828); font-weight: 600; }
+#insc-name-out .green { color: var(--green, #2e7d32); font-weight: 600; }
+#insc-name-out button { margin-left: 6px; }
 .insc-check { display: flex !important; align-items: center; gap: 6px; }
 #insc-to { width: 100%; margin-top: 10px; }
 .insc-cost td { padding: 6px 10px; border-bottom: 1px solid var(--line); }
