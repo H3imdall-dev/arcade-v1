@@ -126,14 +126,14 @@ fn launch_checks(t: &Value, next: u64, waiting: Option<u64>, mine: Option<u64>, 
     match waiting {
         _ if left == 0 => checks.push(check("red", format!("Sold out: all {supply} are minted."))),
         Some(w) if w >= left && !slots => checks.push(check("red", format!("{w} mints are waiting for a block and {left} are left: you may pay and get nothing."))),
-        Some(w) if w > 0 => checks.push(check("yellow", format!("{left} left, and {w} mints are waiting for a block."))),
+        Some(w) if w > 0 => checks.push(check("yellow", format!("{left} left, and {w} {} waiting for a block.", if w == 1 { "mint is" } else { "mints are" }))),
         Some(_) => checks.push(check("green", format!("{left} of {supply} left."))),
         None => checks.push(check("yellow", format!("{left} of {supply} left; mints waiting for a block can't be seen on this chain here."))),
     }
     if let Some(per) = t["per"].as_u64() {
         match mine {
-            Some(m) if m >= per => checks.push(check("red", format!("At most {per} per address, and this wallet holds {m}: another wouldn't count."))),
-            Some(m) => checks.push(check("green", format!("Under the limit: this wallet holds {m} of at most {per}."))),
+            Some(m) if m >= per => checks.push(check("red", format!("At most {per} per address, and this wallet has {m} (held or waiting): another wouldn't count."))),
+            Some(m) => checks.push(check("green", format!("Under the limit: this wallet has {m} (held or waiting) of at most {per}."))),
             None => checks.push(check("yellow", format!("At most {per} per address: not checked here."))),
         }
     }
@@ -146,7 +146,9 @@ fn mint_arc(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, ch
     let next = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64 + 1).unwrap_or(0);
     let waiting = crate::arcnamesvc::waiting_mints(&lid);
     let me = crate::arcledger::sender(node, p).ok().map(|x| x.0);
-    let mine = me.as_ref().map(|a| arcade_ledger::arcnames::mints(&node.chain, p.chain_no, &lid, 0, usize::MAX).iter().filter(|x| x["owner"].as_str() == Some(a.as_str())).count() as u64);
+    // Held, plus this wallet's own mints still waiting (each counts toward the limit once a block takes it).
+    let mine = me.as_ref().map(|a| arcade_ledger::arcnames::mints(&node.chain, p.chain_no, &lid, 0, usize::MAX).iter().filter(|x| x["owner"].as_str() == Some(a.as_str())).count() as u64
+        + arcade_ledger::address::script_for_address(p, a).map(|s| crate::arcnamesvc::waiting_mints_to(&lid, &s)).unwrap_or(0));
     launch_checks(&t, next, Some(waiting), mine, checks);
     let (price, pay) = (t["price"].as_u64().unwrap_or(0), t["pay"].as_str().unwrap_or("").to_string());
     let title = title_of(node, t["c"].as_str());
@@ -172,21 +174,27 @@ fn mint_arc(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, ch
     let pay_script = arcade_ledger::address::script_for_address(p, &pay).unwrap_or_default();
     let own = arcade_ledger::address::script_for_address(p, me.as_deref().unwrap_or("")).unwrap_or_default();
     let mut paid = 0u64;
+    let slotted = out["slot"].as_u64().is_some();
     let rows: Vec<Value> = tx.outputs.iter().enumerate().map(|(n, o)| {
         let addr = arcade_ledger::address::wallet_address_of(&o.script_pubkey, p);
         let what = if arcade_ledger::arcnames::inline(&o.script_pubkey).is_some() {
-            "the mint itself (data on the chain, carries no coins)"
+            "the mint itself (data on the chain, carries no coins)".to_string()
         } else if n == 0 && o.script_pubkey == own {
-            "your new item's coin, to this wallet"
+            "your new item's coin, to this wallet".to_string()
         } else if o.script_pubkey == pay_script && (paid < price || o.script_pubkey != own) {
             paid += o.value;
-            "the price, to the launch's payee"
+            // A slot mint passes the slot coin's own value on with the price (the slot pays it, not this wallet).
+            if slotted && o.value > price {
+                format!("the price plus the slot coin's own {} (the slot pays that), to the launch's payee", coins(o.value - price))
+            } else {
+                "the price, to the launch's payee".to_string()
+            }
         } else if o.script_pubkey == own {
-            "change, back to this wallet"
+            "change, back to this wallet".to_string()
         } else {
-            "to an address this card doesn't know"
+            "to an address this card doesn't know".to_string()
         };
-        out_row(n, o.value, addr, what)
+        out_row(n, o.value, addr, &what)
     }).collect();
     if rows.iter().any(|r| r["what"] == "to an address this card doesn't know") {
         checks.push(check("yellow", "An output goes to an address that is neither this wallet nor the launch's payee."));

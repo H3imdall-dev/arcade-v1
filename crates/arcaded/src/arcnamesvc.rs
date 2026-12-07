@@ -190,6 +190,12 @@ pub(crate) fn waiting_mints(lid: &str) -> u64 {
         .any(|(_, b)| serde_json::from_slice::<Value>(&b).ok().as_ref().and_then(arcade_ledger::launchpad::mint_of_body).as_deref() == Some(lid))).count() as u64
 }
 
+/// This launch's mints waiting in the pool whose item coin (output 0) goes to `script`.
+pub(crate) fn waiting_mints_to(lid: &str, script: &[u8]) -> u64 {
+    crate::arcsvc::pool_txs().iter().filter(|tx| tx.outputs.first().is_some_and(|o| o.script_pubkey == script) && tx.outputs.iter().filter_map(|o| arcnames::inline(&o.script_pubkey))
+        .any(|(_, b)| serde_json::from_slice::<Value>(&b).ok().as_ref().and_then(arcade_ledger::launchpad::mint_of_body).as_deref() == Some(lid))).count() as u64
+}
+
 /// A mint of a launch with slots (arcade_wallet::slots): a slot no block or waiting transaction has spent, its
 /// signature from the launch's `sigs` checked, completed with this wallet's coins. The mint and the slot's number.
 fn slot_mint(node: &Node, m: &Me, t: &Value, slots: &str, pay_script: &[u8], body: &[u8]) -> Result<(arcade_chain::Tx, u32), String> {
