@@ -581,7 +581,7 @@ pub fn info(node: &Node, address: Option<&str>) -> Value {
     let stratum = STRATUM.lock().unwrap().as_ref().map(|(s, _)| json!({"scrypt_port": s.scrypt_port, "sha256d_port": s.sha256d_port, "connections": CONNS.load(Ordering::Relaxed), "shares": STATS.shares.load(Ordering::Relaxed), "stamps": STATS.stamps_in.load(Ordering::Relaxed)}));
     json!({
         "open": job.as_ref().is_some_and(|j| j.open),
-        "from": job.as_ref().and_then(|j| j.net.rules.iter().find(|(v, _)| *v >= 8).map(|(_, h)| *h)),
+        "from": job.as_ref().and_then(|j| j.net.rules.iter().find(|(v, _)| *v == 8).map(|(_, h)| *h)),
         "height": job.as_ref().map(|j| j.height),
         "randomx_key_block": job.as_ref().map(|j| stamps::rx_key_height(j.height)),
         "reward_per_lane_per_block": params::STAMP_LANE_REWARD,

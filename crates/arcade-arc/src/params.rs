@@ -179,17 +179,19 @@ pub fn rules_v7(net: &Net, height: u64) -> bool {
 /// SHA-256d and RandomX work on the branch's recent blocks, and each lane's pot, [`STAMP_LANE_REWARD`] a block minted on
 /// top of the 50, is shared by its stamps every epoch. Stamps don't touch the draw, the proof of time or fork choice.
 /// Mainnet: from [`MAINNET_V8_HEIGHT`], about ten years after genesis (a time capsule, §14.27). The testnet: when a
-/// release names its height. A local test chain sets it in its settings.
+/// release names its height. Only a network's own entry for 8 switches it on, never a later version. A local test chain sets it in its settings.
 pub fn rules_v8(net: &Net, height: u64) -> bool {
-    net.rules_at(height) >= 8
+    // Only where a network schedules version 8 itself: unlike the others, a later version doesn't switch it on (so
+    // version 9, ord packs, can start on the testnet without work stamps).
+    net.rules.iter().any(|(v, from)| *v == 8 && height >= *from)
 }
 
 /// Whether rules version 9 applies to the block at `height` (ord packs, arcade_ledger::ordpack): ord segments of a
 /// chain from the height its ord index records packs at (`arcade_chain::params::ORD_PACKS_FROM`) are listed from here
 /// only. Their rows are in a form releases before this one can't read (they would take a pack's anchor row for an
 /// inscription), and a release that doesn't know version 9 stops at its first block, so none of them ever takes such
-/// a segment. Versions add up: scheduling 9 on a network switches on 8 (work stamps) there too. Not scheduled until a
-/// release names its height.
+/// a segment. It does not switch on version 8 (work stamps: [`rules_v8`] needs 8 in the schedule itself). Not scheduled
+/// until a release names its height.
 pub fn rules_v9(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= 9
 }
@@ -387,6 +389,11 @@ mod tests {
         assert_eq!(TESTNET.rules_at(RULES_V7_HEIGHT - 1), 6);
         assert!(!rules_v7(&TESTNET, RULES_V7_HEIGHT - 1) && rules_v7(&TESTNET, RULES_V7_HEIGHT));
         assert!(!rules_v7(&MAINNET, MAINNET_V8_HEIGHT - 1));
+        // Version 9 (ord packs) doesn't switch on version 8 (work stamps): only a schedule's own 8 does.
+        let v9 = Net { rules: &[(3, 0), (4, 1_000), (7, 2_000), (9, 3_000)], ..TESTNET };
+        assert!(rules_v9(&v9, 3_000) && !rules_v8(&v9, 3_000) && !rules_v8(&v9, 1_000_000));
+        let v8_9 = Net { rules: &[(3, 0), (8, 2_000), (9, 3_000)], ..TESTNET };
+        assert!(rules_v8(&v8_9, 2_000) && rules_v8(&v8_9, 3_000) && !rules_v9(&v8_9, 2_999));
         // Every version scheduled on the real networks is one this arcade knows.
         for n in [MAINNET, TESTNET] {
             assert!(n.rules.iter().all(|(v, _)| *v <= RULES_KNOWN));
