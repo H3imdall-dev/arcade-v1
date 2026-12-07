@@ -14,6 +14,7 @@ pub mod multisig;
 pub mod mweb;
 pub mod mwebtx;
 pub mod psbt;
+pub mod slots;
 pub mod taproot;
 pub mod tx;
 pub mod verify;

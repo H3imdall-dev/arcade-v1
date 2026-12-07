@@ -76,6 +76,9 @@ impl Ctx<'_> {
         if self.indexes.iter().any(|i| i == ix) {
             answered_here(self.node, self.p, ix)
         } else {
+            if ix == "names" && arcade_ledger::arcnames::runs_on(self.p) && !arcade_ledger::arcnames::shown(self.p) {
+                return Err(format!(".arcade names on {} are off while they move onto Arcade inscriptions", self.p.name));
+            }
             Err(format!("the {ix} index is not on {}; add it in Chains & Coins", self.p.name))
         }
     }
@@ -118,7 +121,7 @@ fn ctx<'a>(node: &'a Node, req: &Value) -> Result<Ctx<'a>, String> {
         // indexes it with every block: tags, profiles, tokens, inscriptions, apps).
         let mut ix = vec!["ledger".to_string()];
         // .arcade names and their sites (ARCADE testnet only: arcade_ledger::arcnames).
-        if arcade_ledger::arcnames::runs_on(p) {
+        if (arcade_ledger::arcnames::runs_on(p) && arcade_ledger::arcnames::shown(p)) || arcade_ledger::inscnames::runs_on(p) {
             ix.push("names".to_string());
         }
         if node.chain.addresses_on(p.chain_no).unwrap_or(false) {
@@ -516,7 +519,7 @@ pub fn handle_with(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     match cmd {
         "explorer.omni" | "explorer.omni_property" | "explorer.omni_tx" | "explorer.omni_block" | "explorer.omni_address" => return crate::omnisvc::answer(node, cmd, req),
         // The Browse tab's names and sites (namesites.rs): every chain asked at once, so no one chain's context.
-        "explorer.browse" | "explorer.browse_sites" | "explorer.browse_used" | "explorer.browse_live" => return crate::namesites::browse(node, cmd, req),
+        "explorer.browse" | "explorer.browse_sites" | "explorer.browse_used" | "explorer.browse_live" | "explorer.mx_check" => return crate::namesites::browse(node, cmd, req),
         _ => {}
     }
     let mut out = answer(node, cmd, req, img_links);
@@ -1132,6 +1135,7 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             if let Some(o) = v["owner"].as_str() {
                 v["owner_tag"] = json!(tag_of(&x, o));
             }
+            with_item(&x, &mut v);
             if let Some(t) = v["h"].as_u64().and_then(|h| block_time(&x, h)) {
                 v["time"] = json!(t);
             }
@@ -1286,17 +1290,24 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
         "explorer.site" => {
             x.need("names")?;
             // .arcade names (ARCADE testnet: arcade_ledger::arcnames), else a coin chain's names index.
-            if arcade_ledger::arcnames::runs_on(x.p) {
+            if arcade_ledger::arcnames::runs_on(x.p) && arcade_ledger::arcnames::shown(x.p) {
                 let mut v = arcade_ledger::arcnames::site(&x.node.chain, x.p, &s("name").ok_or("give a name")?);
                 v["scanning"] = json!(false);
                 return Ok(v);
+            }
+            if arcade_ledger::inscnames::runs_on(x.p) {
+                return Ok(insc_site(&x, &s("name").ok_or("give a name")?));
             }
             crate::namesites::site_here(x.node, x.p, &s("name").ok_or("give a name")?)
         }
         "explorer.sites" => {
             x.need("names")?;
-            if arcade_ledger::arcnames::runs_on(x.p) {
+            if arcade_ledger::arcnames::runs_on(x.p) && arcade_ledger::arcnames::shown(x.p) {
                 return Ok(crate::namesites::arcade_directory(x.node, x.p));
+            }
+            if arcade_ledger::inscnames::runs_on(x.p) {
+                let names: Vec<Value> = arcade_ledger::inscnames::names(&x.node.chain, x.c()).into_iter().map(|(n, _)| insc_site(&x, &n)).collect();
+                return Ok(json!({"names": names, "source": "local", "scanning": false, "format": "arcade inscriptions"}));
             }
             crate::namesites::directory_here(x.node, x.p, req["all"] == true)
         }
@@ -1319,13 +1330,20 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             let q = s("name").ok_or("give a name")?;
             // .arcade names (ARCADE testnet: arcade_ledger::arcnames) aren't ord names: the chain keeps no ord names
             // index, so the lookup below said "not claimed" for every one (the search sends a dotted word here).
-            if arcade_ledger::arcnames::runs_on(x.p) {
+            if arcade_ledger::arcnames::runs_on(x.p) && arcade_ledger::arcnames::shown(x.p) {
                 let v = arcade_ledger::arcnames::site(&x.node.chain, x.p, &q);
                 let Some(claim) = v["claim"].as_str() else { return Err(format!("{q} is not claimed on {}", x.p.name)) };
                 let it = arcade_ledger::arcnames::item(&x.node.chain, x.c(), claim).unwrap_or_default();
                 let owner = v["holder"].as_str().map(String::from);
                 return Ok(json!({"name": v["name"], "arcade": true, "page": v["page"], "readings": [{"rule": ".arcade", "number": it["n"],
                     "id": claim, "height": it["h"], "owner": owner, "owner_tag": owner.as_deref().and_then(|o| tag_of(&x, o))}]}));
+            }
+            if arcade_ledger::inscnames::runs_on(x.p) {
+                let v = insc_site(&x, &q);
+                let Some(claim) = v["claim"].as_str() else { return Err(format!("{q} is not claimed on {}", x.p.name)) };
+                let born = arcade_ledger::inscnames::born_of(&x.node.chain, x.c(), claim).unwrap_or_default();
+                return Ok(json!({"name": v["name"], "arcade": true, "site": v["site"], "readings": [{"rule": ".arcade", "number": born["n"],
+                    "id": claim, "height": born["h"], "owner": v["holder"], "owner_tag": v["holder_tag"]}]}));
             }
             let r = names::lookup(&x.node.chain, x.c(), &q);
             if r.is_empty() {
@@ -1631,7 +1649,7 @@ fn image_link(x: &Ctx, rec: &Value, id: &str) -> Option<Value> {
     let base = ct.split(';').next().unwrap_or("").trim().to_lowercase();
     let size = rec["size"].as_u64()?;
     if base == "text/html" && size > 0 {
-        return Some(json!({"type": ct, "kind": "html", "src": format!("/content/{id}"), "size": size}));
+        return Some(json!({"type": ct, "kind": "html", "src": format!("/content/{id}"), "size": size, "recursive": recursive_link(x, id, size)}));
     }
     if let Some(v) = media_link(x, rec, id) {
         return Some(v);
@@ -1640,6 +1658,36 @@ fn image_link(x: &Ctx, rec: &Value, id: &str) -> Option<Value> {
         return None;
     }
     Some(json!({"type": ct, "kind": "image", "src": format!("/ord/{}/{id}", x.p.key), "size": size}))
+}
+
+/// Whether content loads other inscriptions (recursion: /content/<id>, /r/... or /recursive/), so the Wallet's and the
+/// Explorer's "Recursive" category can show or hide it.
+pub fn loads_others(body: &[u8]) -> bool {
+    let t = String::from_utf8_lossy(&body[..body.len().min(512 << 10)]);
+    t.contains("/content/") || t.contains("/r/") || t.contains("/recursive/")
+}
+
+/// [`loads_others`] for an inscription shown by a link (its bytes aren't in the answer): read once, kept (content never
+/// changes). HTML and SVG up to 512 KB only.
+fn recursive_link(x: &Ctx, id: &str, size: u64) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashMap<(u16, String), bool>>> = Mutex::new(None);
+    if size > 512 << 10 {
+        return false;
+    }
+    let key = (x.c(), id.to_string());
+    if let Some(v) = SEEN.lock().unwrap().as_ref().and_then(|m| m.get(&key).copied()) {
+        return v;
+    }
+    let v = ord::content(&x.node.chain, x.p, id).map(|(_, b)| loads_others(&b)).unwrap_or(false);
+    let mut g = SEEN.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > 50_000 {
+        m.clear();
+    }
+    m.insert(key, v);
+    v
 }
 
 /// The kind of preview that loads from /content/<id> rather than from bytes in the answer: SVG
@@ -1667,7 +1715,8 @@ fn media_link(x: &Ctx, rec: &Value, id: &str) -> Option<Value> {
     let ct = rec["ct"].as_str().unwrap_or("");
     let size = rec["size"].as_u64().filter(|s| *s > 0)?;
     let kind = media_kind(ct)?;
-    Some(json!({"type": ct, "kind": kind, "src": format!("/content/{id}"), "size": size}))
+    let recursive = kind == "svg" && recursive_link(x, id, size);
+    Some(json!({"type": ct, "kind": kind, "src": format!("/content/{id}"), "size": size, "recursive": recursive}))
 }
 
 /// Types shown as text: text/*, JSON and JavaScript sent as application/*, and XML.
@@ -1710,9 +1759,10 @@ fn content_of(x: &Ctx, id: &str, meta: Option<&Value>, cap: usize) -> Value {
             let image = base.starts_with("image/");
             if text {
                 let t = String::from_utf8_lossy(&bytes[..bytes.len().min(cap.min(64 << 10))]).into_owned();
-                json!({"type": ct, "kind": if base == "text/html" { "html" } else { "text" }, "text": t, "size": bytes.len()})
+                json!({"type": ct, "kind": if base == "text/html" { "html" } else { "text" }, "text": t, "size": bytes.len(), "recursive": loads_others(&bytes)})
             } else if image && bytes.len() <= cap {
-                json!({"type": ct, "kind": "image", "data": format!("data:{base};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)), "size": bytes.len()})
+                json!({"type": ct, "kind": "image", "data": format!("data:{base};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)), "size": bytes.len(),
+                       "recursive": base == "image/svg+xml" && loads_others(&bytes)})
             } else {
                 json!({"type": ct, "kind": "other", "size": bytes.len()})
             }
@@ -1758,6 +1808,25 @@ fn latest_typed(x: &Ctx, before: u64, n: u64, ty: &str) -> (Vec<Value>, Option<u
     (out, (num > 0).then_some(num), scanned)
 }
 
+/// A .arcade name over Arcade inscriptions (arcade_ledger::inscnames): {name, claim, holder, holder_tag, site, history}.
+fn insc_site(x: &Ctx, name: &str) -> Value {
+    use arcade_ledger::inscnames as ins;
+    let name = name.trim().to_ascii_lowercase();
+    let c = x.c();
+    let (claim, holder) = ins::claim(&x.node.chain, c, &name).map(|(i, o)| (Some(i), o)).unwrap_or((None, None));
+    let hist = ins::history(&x.node.chain, c, &name);
+    json!({"name": name, "claim": claim, "holder": holder, "holder_tag": holder.as_deref().and_then(|o| tag_of(x, o)),
+           "site": hist.first(), "history": hist, "format": "arcade inscriptions", "scanning": false})
+}
+
+/// A mint of a launch (arcade_ledger::ordlaunch) gets `item`: which collection item it is, so a preview draws the
+/// item from its collection's sheet (the launch index read over the inscription; the inscription stays as it is).
+fn with_item(x: &Ctx, v: &mut Value) {
+    if let Some(it) = v["id"].as_str().and_then(|id| crate::arcnamesvc::coin_item(x.node, x.p, id)) {
+        v["item"] = it;
+    }
+}
+
 fn latest(x: &Ctx, before: u64, n: u64) -> Vec<Value> {
     (before.saturating_sub(n)..before)
         .rev()
@@ -1779,6 +1848,7 @@ fn latest(x: &Ctx, before: u64, n: u64) -> Vec<Value> {
                 }
             };
             v.as_object_mut()?.remove("txs");
+            with_item(x, &mut v);
             Some(v)
         })
         .collect()
@@ -2165,6 +2235,10 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
         // Shared storage: a record in a group another arcade keeps is asked of it (a few a page, so a page of
         // them doesn't wait on dozens of asks; the rest show on their own pages).
         let asks = std::cell::Cell::new(0u32);
+        // Newest first, by inscription number: what was just minted or received shows, not whichever 60 come first in
+        // coin order (12-07: a new Digi was past the cut).
+        let mut held = held;
+        held.sort_by_cached_key(|id| std::cmp::Reverse(ord::parse_iid(id).and_then(|b| ord::number_of(&x.node.chain, c, &b)).unwrap_or(0)));
         v["inscriptions"] = json!(held.iter().take(60).filter_map(|id| {
             let mut i = match ord::inscription(&x.node.chain, x.p, id) {
                 Some(i) => i,
@@ -2185,9 +2259,14 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
                 i["content"] = image_link(x, &i, id).unwrap_or_else(|| content(x, id, 64 << 10));
             }
             i.as_object_mut()?.remove("txs");
+            with_item(x, &mut i);
             Some(i)
         }).collect::<Vec<_>>());
         v["inscription_count"] = json!(held.len());
+    }
+    // Items minted from launches (ARCADE chain: arcade_ledger::arcnames) this address holds: the Wallet's NFTs.
+    if arcade_ledger::arcnames::runs_on(x.p) && arcade_ledger::arcnames::shown(x.p) && want("inscriptions") {
+        v["arcade_items"] = json!(arcade_ledger::arcnames::items_of(&x.node.chain, c, a));
     }
     if x.has("ord") || x.has("tokens") {
         // How far the ord index (inscriptions and tokens) has read: an empty list from an index still catching up

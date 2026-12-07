@@ -8,26 +8,39 @@
 //! A box is a random 128-bit name only the two ends know; what goes in is sealed between them
 //! (AES-256-GCM), so the arcade passes on what it can't read. Messages last ten minutes.
 //!
-//! **Pairing** (QR or link): `arcadesign://<site>/<pairbox>?k=<page key>[&a=<arcade>]`. The page made
-//! a one-time X25519 key; `id.sign_pair` (local) shows the site, the 6-digit number to compare
-//! (as a device link's) and the address it would use; on send, the app makes its own X25519 key,
-//! both ends derive K = sha256("ARCADE/sign\0" + shared + app key + page key), and the app puts
-//! {v: 1, apk, n, c} in the pair box: inside, {address, pubkey, tag, chain: "doge", home: {chain, address, pubkey}}:
-//! its Dogecoin address and public key (m/44'/3'/0'/0/0), and its home-chain key, the one its @tag names (ARCADE
-//! testnet on the test arcades; ARCADE Git #23). From K both derive the request box (page → app) and the answer box
-//! (app → page).
+//! **Pairing** (QR or link): `arcadesign://<site>/<pairbox>?k=<page key>[&a=<arcade>][&c=<chain keys>][&v=2]`. The page
+//! made a one-time X25519 key; `id.sign_pair` (local) shows the site, the 6-digit number to compare (as a device
+//! link's) and the addresses it would hand over; on send, the app makes its own X25519 key, both ends derive
+//! K = sha256("ARCADE/sign\0" + shared + app key + page key), and the app puts {v: 1, apk, n, c} in the pair box:
+//! inside, {address, pubkey, tag, chain: "doge", home: {chain, address, pubkey}, v: 2, chains, signs}. The old fields
+//! stay for old sites: its Dogecoin address and public key, and its home-chain key (the one its @tag names). `chains`:
+//! {key: {chain, name, unit, address, pubkey, prefix}} for each chain the code asked for with `c=` (a comma list, at
+//! most 24); `signs`: every chain this app signs on. From K both derive the request box (page → app) and the answer
+//! box (app → page).
 //!
-//! **Requests**: the page puts {n, c} in the request box; inside, {id, type: "psbt" | "psbts" | "message",
-//! psbt, inputToSign, finalize, message, label} (for "psbts": {id, type, psbts: [{psbt, inputToSign, finalize,
-//! label}]}, signed together on one yes: a marketplace listing ten names, a cart). `label` is the site's own word
-//! for it ("Buy x.doge"), shown as the site's. Which key signs: the Dogecoin one, unless a message names
-//! `key: "home"` or a PSBT `chain: "<the home chain's key>"` (also `key: "home"`): then the home key, a message with
-//! ARCADE's prefix ("Pepecoin Signed Message:\n", as vault.put and id.callback check it), a PSBT's coins and
-//! outputs shown in that chain's addresses and units, and every coin it signs must be an unspent coin of that chain.
-//! Any other chain is refused; a batch is on one chain. The app takes its paired sites' request boxes every few
-//! seconds, shows each one (`id.sign_pending`: for a PSBT the coins it signs, every output, the
-//! fee, and whether a signed coin carries an inscription, checked with this arcade's ord index or
-//! the mesh's), and `id.sign_decide {id, ok}` signs it and answers, or says no.
+//! **Every chain signs with its own wallet key**: tag slot 0 on that chain's path for the account (the legacy address
+//! the Wallet tab shows there). No new paths. Kotia and Wojakcoin are never used (as id.answer).
+//!
+//! **Requests**: the page puts {n, c} in the request box; inside, {id, type: "psbt" | "psbts" | "message" | "addresses",
+//! chain, psbt, inputToSign, finalize, message, legacy, chains, label} (for "psbts": {id, type, chain, psbts: [{psbt,
+//! inputToSign, finalize, label}]}, signed together on one yes: a marketplace listing ten names, a cart). `label` is
+//! the site's own word for it ("Buy x.doge"), shown as the site's. The chain: `chain: "<key>"` (any chain this app
+//! signs on), or `key: "home"` / `key: "doge"`; nothing named: Dogecoin, as before. A batch is on one chain.
+//! - "addresses" {chains: [...]}: the account's addresses on more chains, shown and handed over on a yes (and kept
+//!   with the pairing).
+//! - "message": signed with that chain's key and that chain's message prefix (ARCADE's where this app doesn't know
+//!   the chain's). Bound by default: the text signed is `ARCADE ID signed message\nsite: <host>\nchain: <key>\n\n
+//!   <message>`, so a signature can't be replayed on another chain or site; the answer carries it as `signed` (verify
+//!   that). The old form (the message alone) only when the site asks (`legacy: true`), or for an old site (paired
+//!   without v=2, naming Dogecoin or the home key, no `v: 2` on the request); either is marked on the card.
+//! - "psbt"/"psbts": shown in that chain's addresses and units (`id.sign_pending`: the coins it signs, every output,
+//!   the fee, and whether a signed coin carries an inscription, checked with this arcade's ord index or the mesh's).
+//!   Every coin it signs must be that chain's: where this arcade keeps or borrows the chain, each must be unspent
+//!   there (green), else it is refused; the home chain is always checked so. Where it can't read the chain: yellow
+//!   "can't check", said on the card and still signable. Dogecoin keeps old sites working: a coin not found is red on
+//!   the card, not refused.
+//! The app takes its paired sites' request boxes every few seconds, shows each one, and `id.sign_decide {id, ok}`
+//! signs it and answers ({..., chain}), or says no.
 //!
 //! What it signs: the account's own P2PKH coins, and an inscription's reveal (D:// style) when the
 //! site names that input with ALL: a P2SH coin whose redeem script locks it to the account's key
@@ -53,7 +66,6 @@ const ALL_MOST: usize = 64 << 20;
 /// A paired site's request box is read while the site was used within this long.
 const ACTIVE_SECONDS: u64 = 7 * 86_400;
 const PENDING_SECONDS: u64 = 600;
-const DOGE_MAGIC: &str = "Dogecoin Signed Message:\n";
 
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -140,33 +152,78 @@ pub struct PairCode {
     pub key: [u8; 32],
     /// The arcade whose boxes this site uses: https://<site> unless the code names one.
     pub base: String,
+    /// The chains whose addresses the site asks for at pairing (`c=doge,dgb,ltc`), as named.
+    pub chains: Vec<String>,
+    /// The site's protocol (`v=2`: messages are bound to the chain and site unless it asks for legacy). 1 when not given.
+    pub v: u8,
 }
 
 pub fn parse_pair(text: &str) -> Result<PairCode, String> {
     let no = || "that isn't an ARCADE ID signing code (arcadesign://…)".to_string();
-    let as_link = text.trim().strip_prefix("arcadesign://").map(|r| format!("arcadelink://{r}")).ok_or_else(no)?;
-    let l = crate::siteid::parse_link(&as_link).map_err(|_| no())?;
-    Ok(PairCode { host: l.host, pairbox: l.code, key: l.key, base: l.send_to.trim_end_matches("/api/v1/id/link_send").to_string() })
+    let rest = text.trim().strip_prefix("arcadesign://").ok_or_else(no)?;
+    // This code's own fields (c=, v=) come off before the link's fields are read.
+    let (before, query) = rest.split_once('?').ok_or_else(no)?;
+    let (mut chains, mut v, mut kept) = (Vec::<String>::new(), 1u8, Vec::new());
+    for kv in query.split('&') {
+        match kv.split_once('=') {
+            Some(("c", c)) => {
+                for x in c.split(',').map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()) {
+                    if x.len() > 16 || !x.chars().all(|c| c.is_ascii_alphanumeric()) {
+                        return Err(no());
+                    }
+                    if !chains.contains(&x) {
+                        chains.push(x);
+                    }
+                }
+            }
+            Some(("v", n)) => v = n.parse().ok().filter(|n| (1..=2).contains(n)).ok_or_else(no)?,
+            _ => kept.push(kv),
+        }
+    }
+    if chains.len() > MOST_CHAINS {
+        return Err(format!("a site may ask for at most {MOST_CHAINS} chains"));
+    }
+    let l = crate::siteid::parse_link(&format!("arcadelink://{before}?{}", kept.join("&"))).map_err(|_| no())?;
+    Ok(PairCode { host: l.host, pairbox: l.code, key: l.key, base: l.send_to.trim_end_matches("/api/v1/id/link_send").to_string(), chains, v })
 }
 
 type Key = (arcade_wallet::secp256k1::SecretKey, [u8; 33], String);
 
-/// The active account's two signing keys: Dogecoin's (m/44'/3'/0'/0/0: the address Dogecoin wallets show for the
-/// same words) and the home chain's (m/44'/<its coin type>'/0'/0/0: the key its @tag names).
+/// Most chains one pairing or one "addresses" request asks for.
+const MOST_CHAINS: usize = 24;
+
+/// The active account's keys. Every chain signs with that chain's own wallet key: tag slot 0 on the chain's path for
+/// this account (m/44'/<its coin type>'/0'/0/0), whose legacy address is the one the Wallet tab shows there. No new
+/// paths. Dogecoin's (pages made before the home key read it) and the home chain's (the one its @tag names) are at hand.
 struct Keys {
     doge: Key,
     home: Key,
     home_chain: &'static ChainParams,
+    phrase: String,
+    paths: arcade_app::Paths,
+}
+
+fn key_on(phrase: &str, paths: arcade_app::Paths, p: &ChainParams) -> Result<Key, String> {
+    let seed = arcade_wallet::keys::seed_from_phrase(phrase).map_err(|e| e.to_string())?;
+    let x = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, paths), 0).map_err(|e| e.to_string())?;
+    Ok((x.key, x.public().serialize(), arcade_wallet::keys::p2pkh_address(&x.public(), p.p2pkh_version)))
 }
 
 fn keys_of(phrase: &str, home: &'static ChainParams, paths: arcade_app::Paths) -> Result<Keys, String> {
-    let seed = arcade_wallet::keys::seed_from_phrase(phrase).map_err(|e| e.to_string())?;
-    let one = |coin_type: u32, version: u8| -> Result<Key, String> {
-        let x = arcade_wallet::keys::tag_key(&seed[..], coin_type, 0).map_err(|e| e.to_string())?;
-        Ok((x.key, x.public().serialize(), arcade_wallet::keys::p2pkh_address(&x.public(), version)))
-    };
-    let ct = |p: &ChainParams| arcade_wallet::keys::coin_type(p, paths);
-    Ok(Keys { doge: one(ct(&DOGECOIN_MAIN), DOGECOIN_MAIN.p2pkh_version)?, home: one(ct(home), home.p2pkh_version)?, home_chain: home })
+    Ok(Keys { doge: key_on(phrase, paths, &DOGECOIN_MAIN)?, home: key_on(phrase, paths, home)?, home_chain: home, phrase: phrase.to_string(), paths })
+}
+
+impl Keys {
+    /// The account's key on chain `p` (the Wallet tab's address there).
+    fn on(&self, p: &ChainParams) -> Result<Key, String> {
+        if p.key == DOGECOIN_MAIN.key {
+            return Ok(self.doge.clone());
+        }
+        if p.key == self.home_chain.key {
+            return Ok(self.home.clone());
+        }
+        key_on(&self.phrase, self.paths, p)
+    }
 }
 
 /// The active account's keys, and its @tag.
@@ -177,58 +234,114 @@ fn keys(node: &Node) -> Result<(Keys, Option<String>), String> {
     Ok((k, tag))
 }
 
-/// What the app puts in the pair box, sealed: the Dogecoin key (for pages made before the home key) and the home key.
-fn hello(k: &Keys, tag: &Option<String>) -> Value {
-    json!({"address": k.doge.2, "pubkey": hex::encode(k.doge.1), "tag": tag, "chain": "doge",
-           "home": {"chain": k.home_chain.key, "address": k.home.2, "pubkey": hex::encode(k.home.1)}})
+/// A chain a site may name: any chain this arcade knows (a coin, or the ARCADE chain), except those an ARCADE ID
+/// never answers with.
+fn chain_named(c: &str) -> Option<&'static ChainParams> {
+    let c = c.trim().to_lowercase();
+    if crate::siteid::NEVER.contains(&c.as_str()) {
+        return None;
+    }
+    crate::chains::find(&c)
 }
 
-/// Which key signs a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Signer {
-    Doge,
-    Home,
+/// Every chain this app signs on (named in the hello, so a site knows what it may ask for).
+fn signable() -> Vec<&'static str> {
+    crate::chains::all().filter(|p| !crate::siteid::NEVER.contains(&p.key)).map(|p| p.key).collect()
 }
 
-/// The key a request names: `key: "home"`, or a `chain` that is the home chain's key, signs with the home key;
-/// nothing (or "doge") with the Dogecoin key, as before. Any other key or chain is refused.
-fn signer_of(req: &Value, home: &ChainParams) -> Result<Signer, String> {
+/// A chain's message prefix: its own Core prefix where this app knows it, else ARCADE's.
+fn prefix_of(p: &ChainParams) -> &'static str {
+    crate::siteid::chain_magic(p.key).unwrap_or(crate::siteid::ARCADE_MAGIC)
+}
+
+/// One chain's entry for a site: {chain, name, unit, address, pubkey, prefix}.
+fn chain_entry(p: &ChainParams, k: &Key) -> Value {
+    json!({"chain": p.key, "name": p.name, "unit": crate::explorer::unit(p), "address": k.2, "pubkey": hex::encode(k.1), "prefix": prefix_of(p)})
+}
+
+/// The chains a site named, each as this app knows it (unknown ones listed apart).
+fn named_chains(list: &[String]) -> (Vec<&'static ChainParams>, Vec<String>) {
+    let (mut ok, mut unknown) = (Vec::new(), Vec::new());
+    for c in list.iter().take(MOST_CHAINS) {
+        match chain_named(c) {
+            Some(p) if !ok.iter().any(|x: &&ChainParams| x.key == p.key) => ok.push(p),
+            Some(_) => {}
+            None => unknown.push(c.clone()),
+        }
+    }
+    (ok, unknown)
+}
+
+/// What the app puts in the pair box, sealed: the Dogecoin key (for pages made before the home key), the home key,
+/// the chains the site asked for (`chains: {key: {address, pubkey, prefix, ...}}`) and every chain it may ask for.
+fn hello(k: &Keys, tag: &Option<String>, asked: &[&'static ChainParams]) -> Result<Value, String> {
+    let mut chains = serde_json::Map::new();
+    for p in asked {
+        chains.insert(p.key.to_string(), chain_entry(p, &k.on(p)?));
+    }
+    Ok(json!({"address": k.doge.2, "pubkey": hex::encode(k.doge.1), "tag": tag, "chain": "doge",
+              "home": {"chain": k.home_chain.key, "address": k.home.2, "pubkey": hex::encode(k.home.1)},
+              "v": 2, "chains": chains, "signs": signable()}))
+}
+
+/// The chain whose key signs a request: `chain: "<key>"` (any chain this app signs on), `key: "home"` (the chain its
+/// @tag is on), `key: "doge"`; nothing named: Dogecoin, as before. Unknown chains, and a key and chain that differ,
+/// are refused.
+fn signer_of(req: &Value, home: &'static ChainParams) -> Result<&'static ChainParams, String> {
     let key = req["key"].as_str().map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty());
     let chain = req["chain"].as_str().map(|k| k.trim().to_lowercase()).filter(|k| !k.is_empty());
     let by_key = match key.as_deref() {
         None => None,
-        Some("home") => Some(Signer::Home),
-        Some("doge") => Some(Signer::Doge),
-        Some(k) => return Err(format!("key: \"home\" (the account's {} key) or \"doge\", not {k}", home.name)),
+        Some("home") => Some(home),
+        Some("doge") => Some(&DOGECOIN_MAIN),
+        Some(k) => return Err(format!("key: \"home\" (the account's {} key) or \"doge\", not {k}; name any other chain with chain", home.name)),
     };
     let by_chain = match chain.as_deref() {
         None => None,
-        Some(c) if c.eq_ignore_ascii_case(home.key) => Some(Signer::Home),
-        Some("doge") => Some(Signer::Doge),
-        Some(c) => return Err(format!("this app signs on Dogecoin (doge) or {} ({}) only, not {c}", home.name, home.key)),
+        Some(c) if c.eq_ignore_ascii_case(home.key) => Some(home),
+        Some(c) => Some(chain_named(c).ok_or_else(|| format!("this app doesn't sign on {c}: not a chain it knows"))?),
     };
     match (by_key, by_chain) {
-        (Some(a), Some(b)) if a != b => Err("key and chain name different keys".into()),
-        (a, b) => Ok(a.or(b).unwrap_or(Signer::Doge)),
+        (Some(a), Some(b)) if a.key != b.key => Err("key and chain name different keys".into()),
+        (a, b) => Ok(a.or(b).unwrap_or(&DOGECOIN_MAIN)),
     }
 }
 
-fn chain_of(s: Signer, home: &'static ChainParams) -> &'static ChainParams {
-    match s {
-        Signer::Doge => &DOGECOIN_MAIN,
-        Signer::Home => home,
+/// The pairing's address on a chain: the Dogecoin one it was paired with; one it was handed (at pairing or by an
+/// "addresses" request); the home one it was told; else the active account's there (decide checks it is the same
+/// account by its Dogecoin address).
+fn paired_address(node: &Node, p: &Value, c: &ChainParams) -> Result<String, String> {
+    if c.key == DOGECOIN_MAIN.key {
+        return Ok(p["address"].as_str().unwrap_or("").to_string());
     }
+    if let Some(a) = p["chains"][c.key]["address"].as_str() {
+        return Ok(a.to_string());
+    }
+    if let Some(a) = p["home"]["address"].as_str().filter(|_| p["home"]["chain"].as_str() == Some(c.key)) {
+        return Ok(a.to_string());
+    }
+    Ok(keys(node)?.0.on(c)?.2)
 }
 
-/// The pairing's address for a key: the Dogecoin one it was paired with; the home one it was told (a pairing made
-/// before the home key: the active account's, which decide checks is the same account by its Dogecoin address).
-fn paired_address(node: &Node, p: &Value, s: Signer) -> Result<String, String> {
-    match s {
-        Signer::Doge => Ok(p["address"].as_str().unwrap_or("").to_string()),
-        Signer::Home => match p["home"]["address"].as_str().filter(|_| p["home"]["chain"].as_str() == Some(node.ledger_home().key)) {
-            Some(a) => Ok(a.to_string()),
-            None => Ok(keys(node)?.0.home.2),
-        },
+/// How a message is signed: (the text signed, the prefix, the form).
+/// "bound": `ARCADE ID signed message\nsite: <host>\nchain: <key>\n\n<message>` under the chain's own prefix, so a
+/// signature made for one site and chain can't be used on another. "legacy": the message alone (the old form), only
+/// when the site asks (`legacy: true`); "legacy-old-site": a site paired without v=2 that names Dogecoin or the home
+/// key, as such sites always were. Either legacy form is marked on the card.
+fn message_form(p: &Value, req: &Value, c: &ChainParams, home: &ChainParams, message: &str) -> (String, &'static str, &'static str) {
+    let prefix = prefix_of(c);
+    let new_site = p["v"].as_u64().unwrap_or(1) >= 2 || req["v"].as_u64().unwrap_or(1) >= 2;
+    let form = if req["legacy"] == true {
+        "legacy"
+    } else if !new_site && (c.key == DOGECOIN_MAIN.key || c.key == home.key) {
+        "legacy-old-site"
+    } else {
+        "bound"
+    };
+    if form == "bound" {
+        (format!("ARCADE ID signed message\nsite: {}\nchain: {}\n\n{message}", p["host"].as_str().unwrap_or(""), c.key), prefix, form)
+    } else {
+        (message.to_string(), prefix, form)
     }
 }
 
@@ -266,8 +379,11 @@ pub fn pair(node: &Node, qr: &str, send: bool) -> R {
     let c = parse_pair(qr)?;
     let (k, tag) = keys(node)?;
     let address = k.doge.2.clone();
+    let (asked, unknown) = named_chains(&c.chains);
+    let entries = asked.iter().map(|p| k.on(p).map(|key| chain_entry(p, &key))).collect::<Result<Vec<_>, _>>()?;
     let shown = json!({"host": c.host, "number": crate::siteid::link_number(&c.pairbox, &hex::encode(c.key)), "tag": tag, "address": address, "arcade": c.base,
-                       "home": {"chain": k.home_chain.key, "name": k.home_chain.name, "address": k.home.2}});
+                       "home": {"chain": k.home_chain.key, "name": k.home_chain.name, "address": k.home.2},
+                       "chains": entries, "unknown_chains": unknown, "v": c.v});
     if !send {
         return Ok(shown);
     }
@@ -275,14 +391,15 @@ pub fn pair(node: &Node, qr: &str, send: bool) -> R {
     let apk = x25519_dalek::PublicKey::from(&mine);
     let shared = mine.diffie_hellman(&x25519_dalek::PublicKey::from(c.key));
     let kk = pair_key(shared.as_bytes(), apk.as_bytes(), &c.key);
-    let mut hello = seal(&kk, &hello(&k, &tag))?;
+    let mut hello = seal(&kk, &hello(&k, &tag, &asked)?)?;
     hello["v"] = json!(1);
     hello["apk"] = json!(hex::encode(apk.as_bytes()));
     post(&c.base, "id.box_put", &json!({"box": c.pairbox, "msg": hello.to_string()}))?;
     let id = derive(&kk, "id");
     let t = now();
+    let handed: serde_json::Map<String, Value> = entries.iter().map(|e| (e["chain"].as_str().unwrap_or("").to_string(), json!({"address": e["address"]}))).collect();
     save(node, &json!({"id": id, "host": c.host, "base": c.base, "key": hex::encode(kk), "req": derive(&kk, "req"), "res": derive(&kk, "res"), "address": address,
-                       "home": {"chain": k.home_chain.key, "address": k.home.2}, "tag": tag, "at": t, "last": t}))?;
+                       "home": {"chain": k.home_chain.key, "address": k.home.2}, "chains": handed, "v": c.v, "tag": tag, "at": t, "last": t}))?;
     start(node);
     let mut out = shown;
     out["ok"] = json!(true);
@@ -292,7 +409,7 @@ pub fn pair(node: &Node, qr: &str, send: bool) -> R {
 
 /// id.sign_sites: the websites paired with this app.
 pub fn sites(node: &Node) -> R {
-    Ok(json!(pairings(node).into_iter().map(|p| json!({"id": p["id"], "host": p["host"], "address": p["address"], "home": p["home"], "tag": p["tag"], "at": p["at"], "last": p["last"]})).collect::<Vec<_>>()))
+    Ok(json!(pairings(node).into_iter().map(|p| json!({"id": p["id"], "host": p["host"], "address": p["address"], "home": p["home"], "chains": p["chains"], "v": p["v"], "tag": p["tag"], "at": p["at"], "last": p["last"]})).collect::<Vec<_>>()))
 }
 
 /// id.sign_forget: unpair a website (it can't ask again until it pairs anew).
@@ -438,10 +555,15 @@ fn plan(ps: &Psbt, req: &Value, mine: &[u8]) -> Result<Vec<(usize, u32, bool)>, 
 
 fn preview(node: &Node, p: &Value, req: &Value) -> Result<Value, String> {
     let home = node.ledger_home();
-    let base = |s: Signer| -> R {
-        let c = chain_of(s, home);
-        Ok(json!({"site": p["host"], "account": p["tag"], "address": paired_address(node, p, s)?, "key": if s == Signer::Home { "home" } else { "doge" },
+    let base = |c: &'static ChainParams| -> R {
+        Ok(json!({"site": p["host"], "account": p["tag"], "address": paired_address(node, p, c)?,
+                  "key": if c.key == home.key { "home" } else if c.key == DOGECOIN_MAIN.key { "doge" } else { c.key },
                   "chain": c.key, "chain_name": c.name, "unit": crate::explorer::unit(c)}))
+    };
+    let label = |v: &mut Value| {
+        if let Some(l) = req["label"].as_str().map(|l| l.chars().take(120).collect::<String>()).filter(|l| !l.trim().is_empty()) {
+            v["label"] = json!(l);
+        }
     };
     match req["type"].as_str().unwrap_or("") {
         "message" => {
@@ -449,20 +571,38 @@ fn preview(node: &Node, p: &Value, req: &Value) -> Result<Value, String> {
             if m.len() > 4096 {
                 return Err("that message is too long to sign".into());
             }
-            let s = signer_of(req, home)?;
-            let mut v = base(s)?;
+            let c = signer_of(req, home)?;
+            let mut v = base(c)?;
+            let (text, prefix, form) = message_form(p, req, c, home, m);
             v["kind"] = json!("message");
             v["message"] = json!(m);
-            v["prefix"] = json!(if s == Signer::Home { crate::siteid::ARCADE_MAGIC } else { DOGE_MAGIC });
-            if let Some(l) = req["label"].as_str().map(|l| l.chars().take(120).collect::<String>()).filter(|l| !l.trim().is_empty()) {
-                v["label"] = json!(l);
+            v["signed_text"] = json!(text);
+            v["prefix"] = json!(prefix);
+            v["form"] = json!(form);
+            label(&mut v);
+            Ok(v)
+        }
+        "addresses" => {
+            // The site asks for this account's addresses on more chains (shown, and handed over on a yes).
+            let list: Vec<String> = req["chains"].as_array().ok_or("chains: [\"dgb\", \"ltc\", ...]")?.iter().filter_map(|x| x.as_str().map(|c| c.trim().to_lowercase())).collect();
+            if list.is_empty() || list.len() > MOST_CHAINS {
+                return Err(format!("chains: 1 to {MOST_CHAINS} chain keys"));
             }
+            let (ok, unknown) = named_chains(&list);
+            if let Some(u) = unknown.first() {
+                return Err(format!("this app doesn't sign on {u}: not a chain it knows"));
+            }
+            let (k, _) = keys(node)?;
+            let mut v = base(&DOGECOIN_MAIN)?;
+            v["kind"] = json!("addresses");
+            v["chains"] = json!(ok.iter().map(|c| k.on(c).map(|key| chain_entry(c, &key))).collect::<Result<Vec<_>, _>>()?);
+            label(&mut v);
             Ok(v)
         }
         "psbt" => {
-            let s = signer_of(req, home)?;
-            let mut v = base(s)?;
-            for (k, x) in psbt_preview(node, p, req, s)?.as_object().cloned().unwrap_or_default() {
+            let c = signer_of(req, home)?;
+            let mut v = base(c)?;
+            for (k, x) in psbt_preview(node, p, req, c)?.as_object().cloned().unwrap_or_default() {
                 v[k] = x;
             }
             Ok(v)
@@ -472,24 +612,29 @@ fn preview(node: &Node, p: &Value, req: &Value) -> Result<Value, String> {
             if list.len() > MOST_IN_BATCH {
                 return Err(format!("psbts: at most {MOST_IN_BATCH} at once"));
             }
-            let s = batch_signer(req, home)?;
-            let items = list.iter().map(|x| psbt_preview(node, p, x, s)).collect::<Result<Vec<_>, _>>()?;
+            let c = batch_signer(req, home)?;
+            let items = list.iter().map(|x| psbt_preview(node, p, x, c)).collect::<Result<Vec<_>, _>>()?;
             let sum = |k: &str| items.iter().map(|i| i[k].as_u64().unwrap_or(0)).sum::<u64>();
-            let mut v = base(s)?;
+            let mut v = base(c)?;
             v["kind"] = json!("psbts");
             v["from_you"] = json!(sum("from_you"));
             v["to_you"] = json!(sum("to_you"));
             v["inscriptions"] = json!(sum("inscriptions"));
             v["fee"] = json!(items.iter().map(|i| i["fee"].as_u64()).sum::<Option<u64>>());
+            // The batch's caution: its worst item's.
+            let rank = |l: &str| match l { "red" => 2, "yellow" => 1, _ => 0 };
+            if let Some(w) = items.iter().map(|i| i["caution"].clone()).max_by_key(|c| rank(c["level"].as_str().unwrap_or(""))) {
+                v["caution"] = w;
+            }
             v["items"] = json!(items);
             Ok(v)
         }
-        _ => Err("type: psbt, psbts or message".into()),
+        _ => Err("type: psbt, psbts, message or addresses".into()),
     }
 }
 
-/// The one key a batch signs with: the request's, and every item's the same (an item may name its own key or chain).
-fn batch_signer(req: &Value, home: &ChainParams) -> Result<Signer, String> {
+/// The one chain a batch signs on: the request's, and every item's the same (an item may name its own key or chain).
+fn batch_signer(req: &Value, home: &'static ChainParams) -> Result<&'static ChainParams, String> {
     let s = signer_of(req, home)?;
     for x in req["psbts"].as_array().into_iter().flatten() {
         let mut item = x.clone();
@@ -498,7 +643,7 @@ fn batch_signer(req: &Value, home: &ChainParams) -> Result<Signer, String> {
                 item[k] = req[k].clone();
             }
         }
-        if signer_of(&item, home)? != s {
+        if signer_of(&item, home)?.key != s.key {
             return Err("psbts: one chain per request".into());
         }
     }
@@ -523,21 +668,40 @@ fn on_chain(node: &Node, p: &'static ChainParams, op: &arcade_chain::OutPoint, s
 const MOST_IN_BATCH: usize = 50;
 
 /// What one PSBT does: the coins this wallet signs (and whether one carries an inscription), every output, the fee.
-fn psbt_preview(node: &Node, p: &Value, req: &Value, s: Signer) -> Result<Value, String> {
-    let chain = chain_of(s, node.ledger_home());
+fn psbt_preview(node: &Node, p: &Value, req: &Value, chain: &'static ChainParams) -> Result<Value, String> {
     let ps = Psbt::parse(&psbt::decode_text(req["psbt"].as_str().unwrap_or(""))?)?;
-    let mine = arcade_ledger::address::p2pkh_script_for_address(chain, &paired_address(node, p, s)?).ok_or("a broken pairing")?;
+    let mine = arcade_ledger::address::p2pkh_script_for_address(chain, &paired_address(node, p, chain)?).ok_or("a broken pairing")?;
     let list = plan(&ps, req, &mine)?;
-    // The home key signs coins of the home chain only: a transaction of another chain shown in its units would mislead.
-    if s == Signer::Home {
-        for (i, _, _) in &list {
-            let v = ps.input(*i);
-            let (value, script) = v.coin.clone().ok_or(format!("input {i} doesn't carry its previous transaction"))?;
-            if !on_chain(node, chain, &v.prevout, &script, value) {
-                return Err(format!("input {i} isn't an unspent coin of {} as this arcade sees it", chain.name));
-            }
-        }
+    // Every coin it signs must be this chain's: a transaction of another chain shown in this one's units would mislead
+    // (two chains on the same coin type share a key). Where this arcade keeps or borrows the chain it checks each coin
+    // is unspent there (green) and refuses one that isn't; the home chain is always checked, as before. Where it can't
+    // read the chain: yellow, said on the card. Dogecoin keeps its old way for old sites: a coin not found is red on
+    // the card, not refused.
+    let home = node.ledger_home();
+    let readable = chain.key == home.key || crate::chains::kept(node, chain) || crate::borrow::is_borrowed(chain.key) || crate::arcsvc::own(chain);
+    let mut checks: Vec<(usize, &'static str)> = Vec::new();
+    for (i, _, _) in &list {
+        let v = ps.input(*i);
+        let (value, script) = v.coin.clone().ok_or(format!("input {i} doesn't carry its previous transaction"))?;
+        let level = if !readable {
+            "yellow"
+        } else if on_chain(node, chain, &v.prevout, &script, value) {
+            "green"
+        } else if chain.key == DOGECOIN_MAIN.key && chain.key != home.key {
+            "red"
+        } else {
+            return Err(format!("input {i} isn't an unspent coin of {} as this arcade sees it (spent, another chain's, or newer than its copy: try again when it has caught up)", chain.name));
+        };
+        checks.push((*i, level));
     }
+    let site = p["host"].as_str().unwrap_or("the site");
+    let caution = if checks.iter().any(|(_, l)| *l == "red") {
+        json!({"level": "red", "note": format!("{} of the coins you sign isn't an unspent {} coin as this arcade sees it (spent, another chain's, or newer than its copy). Don't sign unless you know why.", checks.iter().filter(|(_, l)| *l == "red").count(), chain.name)})
+    } else if checks.iter().any(|(_, l)| *l == "yellow") {
+        json!({"level": "yellow", "note": format!("This arcade doesn't keep or borrow {}: it can't check that the coins you sign are unspent {} coins. Sign only if you trust {site}.", chain.name, chain.name)})
+    } else {
+        json!({"level": "green", "note": format!("Every coin you sign is an unspent {} coin here.", chain.name)})
+    };
     let signed: Vec<usize> = list.iter().map(|(i, _, _)| *i).collect();
     // Signed coins that carry an inscription (this arcade's ord index, else the mesh's).
     let coins: Vec<arcade_wallet::tx::Utxo> = signed.iter().filter_map(|i| ps.input(*i).coin.map(|(value, script)| arcade_wallet::tx::Utxo { outpoint: ps.input(*i).prevout, value, script })).collect();
@@ -549,7 +713,8 @@ fn psbt_preview(node: &Node, p: &Value, req: &Value, s: Signer) -> Result<Value,
             json!({"index": i, "coin": format!("{}:{}", v.prevout.txid, v.prevout.vout), "value": v.coin.as_ref().map(|c| c.0),
                    "from": v.coin.as_ref().and_then(|c| arcade_ledger::address::address_of(&c.1, chain)),
                    "mine": v.coin.as_ref().is_some_and(|c| c.1 == mine), "sign": sign.is_some(), "hash_type": sign.map(|(_, h, _)| hash_name(*h)),
-                   "reveal": sign.is_some_and(|(_, _, r)| *r), "inscription": sign.is_some() && !free.contains(&v.prevout)})
+                   "reveal": sign.is_some_and(|(_, _, r)| *r), "inscription": sign.is_some() && !free.contains(&v.prevout),
+                   "check": checks.iter().find(|(x, _)| *x == i).map(|(_, l)| *l)})
         })
         .collect();
     let outputs: Vec<Value> = ps.tx.outputs.iter().enumerate().map(|(n, o)| {
@@ -574,6 +739,7 @@ fn psbt_preview(node: &Node, p: &Value, req: &Value, s: Signer) -> Result<Value,
     v["inscriptions"] = json!(inputs.iter().filter(|x| x["inscription"] == true).count());
     v["reveals"] = json!(inputs.iter().filter(|x| x["reveal"] == true).count());
     v["finalize"] = json!(req["finalize"] == true || req["autoFinalize"] == true);
+    v["caution"] = caution;
     Ok(v)
 }
 
@@ -607,31 +773,48 @@ pub fn decide(node: &Node, id: &str, ok: bool) -> R {
     };
     let wrong = |what: &str| format!("{} is paired with another account ({what}): switch to it in the ARCADE app", p["host"].as_str().unwrap_or("this site"));
     let paired_home = p["home"]["address"].as_str().filter(|_| p["home"]["chain"].as_str() == Some(k.home_chain.key));
-    if k.doge.2 != p["address"].as_str().unwrap_or("") || paired_home.is_some_and(|a| a != k.home.2) {
+    // Every address the site was handed must still be this account's there.
+    let handed_ok = p["chains"].as_object().into_iter().flatten().all(|(c, e)| match chain_named(c) {
+        Some(cp) => k.on(cp).is_ok_and(|key| Some(key.2.as_str()) == e["address"].as_str()),
+        None => true,
+    });
+    if k.doge.2 != p["address"].as_str().unwrap_or("") || paired_home.is_some_and(|a| a != k.home.2) || !handed_ok {
         let e = wrong(p["address"].as_str().unwrap_or(""));
         PENDING.lock().unwrap().push(x);
         return Err(e);
     }
     let home = k.home_chain;
-    let key_for = |s: Signer| -> (&Key, &'static str) {
-        match s {
-            Signer::Doge => (&k.doge, DOGE_MAGIC),
-            Signer::Home => (&k.home, crate::siteid::ARCADE_MAGIC),
-        }
-    };
+    let mut handed: Option<serde_json::Map<String, Value>> = None;
     let signed: R = match x.req["type"].as_str().unwrap_or("") {
-        "message" => signer_of(&x.req, home).map(|s| {
-            let (key, magic) = key_for(s);
-            json!({"id": x.asked, "ok": true, "signature": arcade_wallet::keys::signmessage(&key.0, magic, x.req["message"].as_str().unwrap_or("")), "address": key.2})
+        "message" => signer_of(&x.req, home).and_then(|c| {
+            let key = k.on(c)?;
+            let (text, prefix, form) = message_form(&p, &x.req, c, home, x.req["message"].as_str().unwrap_or(""));
+            Ok(json!({"id": x.asked, "ok": true, "signature": arcade_wallet::keys::signmessage(&key.0, prefix, &text), "address": key.2,
+                      "chain": c.key, "prefix": prefix, "signed": text, "form": form}))
         }),
-        "psbts" => batch_signer(&x.req, home).and_then(|s| {
-            let (key, _) = key_for(s);
-            x.req["psbts"].as_array().cloned().unwrap_or_default().iter().map(|r| sign_one(r, &key.0, &key.1)).collect::<Result<Vec<_>, _>>().map(|s| json!({"id": x.asked, "ok": true, "results": s}))
+        "addresses" => {
+            let list: Vec<String> = x.req["chains"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(|c| c.trim().to_lowercase())).collect();
+            let (ok, _) = named_chains(&list);
+            ok.iter()
+                .map(|c| k.on(c).map(|key| (c.key.to_string(), chain_entry(c, &key))))
+                .collect::<Result<serde_json::Map<String, Value>, String>>()
+                .map(|m| {
+                    handed = Some(m.clone());
+                    json!({"id": x.asked, "ok": true, "chains": m})
+                })
+        }
+        "psbts" => batch_signer(&x.req, home).and_then(|c| {
+            let key = k.on(c)?;
+            x.req["psbts"].as_array().cloned().unwrap_or_default().iter().map(|r| sign_one(r, &key.0, &key.1)).collect::<Result<Vec<_>, _>>().map(|s| json!({"id": x.asked, "ok": true, "chain": c.key, "results": s}))
         }),
-        _ => signer_of(&x.req, home).and_then(|s| sign_one(&x.req, &key_for(s).0 .0, &key_for(s).0 .1)).map(|mut o| {
-            o["id"] = json!(x.asked);
-            o["ok"] = json!(true);
-            o
+        _ => signer_of(&x.req, home).and_then(|c| {
+            let key = k.on(c)?;
+            sign_one(&x.req, &key.0, &key.1).map(|mut o| {
+                o["id"] = json!(x.asked);
+                o["ok"] = json!(true);
+                o["chain"] = json!(c.key);
+                o
+            })
         }),
     };
     // A yes that can't be signed (a check refused it at signing): the site hears why now, instead of waiting until it gives up.
@@ -645,6 +828,12 @@ pub fn decide(node: &Node, id: &str, ok: bool) -> R {
     answer(&p, &out)?;
     let mut p2 = p.clone();
     p2["last"] = json!(now());
+    for (c, e) in handed.unwrap_or_default() {
+        if !p2["chains"].is_object() {
+            p2["chains"] = json!({});
+        }
+        p2["chains"][c] = json!({"address": e["address"]});
+    }
     let _ = save(node, &p2);
     Ok(json!({"ok": true, "signed": true, "site": p["host"]}))
 }
@@ -726,7 +915,7 @@ mod tests {
     #[test]
     fn the_hello_names_the_home_key_beside_the_dogecoin_one() {
         let k = keys_of(WORDS, arctest(), arcade_app::Paths::Shared).unwrap();
-        let h = hello(&k, &Some("alice".into()));
+        let h = hello(&k, &Some("alice".into()), &[]).unwrap();
         let seed = arcade_wallet::keys::seed_from_phrase(WORDS).unwrap();
         let at = |coin: u32, ver: u8| {
             let x = arcade_wallet::keys::tag_key(&seed[..], coin, 0).unwrap();
@@ -749,26 +938,107 @@ mod tests {
     }
 
     #[test]
-    fn a_request_names_its_key_and_other_chains_are_refused() {
+    fn a_request_names_its_chain_and_unknown_chains_are_refused() {
         let home = arctest();
-        let s = |r: Value| signer_of(&r, home);
-        assert_eq!(s(json!({"type": "message"})).unwrap(), Signer::Doge, "nothing named: Dogecoin, as before");
-        assert_eq!(s(json!({"key": "home"})).unwrap(), Signer::Home);
-        assert_eq!(s(json!({"key": "doge"})).unwrap(), Signer::Doge);
-        assert_eq!(s(json!({"chain": "arctest"})).unwrap(), Signer::Home);
-        assert_eq!(s(json!({"chain": "ARCTEST", "key": "home"})).unwrap(), Signer::Home);
-        assert_eq!(s(json!({"chain": "doge"})).unwrap(), Signer::Doge);
-        for bad in [json!({"chain": "ltc"}), json!({"chain": "peptest"}), json!({"key": "other"}), json!({"key": "home", "chain": "doge"}), json!({"key": "doge", "chain": "arctest"})] {
+        let s = |r: Value| signer_of(&r, home).map(|c| c.key);
+        assert_eq!(s(json!({"type": "message"})).unwrap(), "doge", "nothing named: Dogecoin, as before");
+        assert_eq!(s(json!({"key": "home"})).unwrap(), "arctest");
+        assert_eq!(s(json!({"key": "doge"})).unwrap(), "doge");
+        assert_eq!(s(json!({"chain": "arctest"})).unwrap(), "arctest");
+        assert_eq!(s(json!({"chain": "ARCTEST", "key": "home"})).unwrap(), "arctest");
+        assert_eq!(s(json!({"chain": "doge"})).unwrap(), "doge");
+        // Every chain this wallet has keys for signs with its own key.
+        for c in ["dgbtest", "dgb", "ltc", "ltctest", "peptest", "pep", "btc", "bel", "lky", "jkc", "shic", "flop"] {
+            assert_eq!(s(json!({"chain": c})).unwrap(), c);
+        }
+        for bad in [json!({"chain": "nope"}), json!({"chain": "kot"}), json!({"chain": "wjk"}), json!({"key": "other"}), json!({"key": "home", "chain": "doge"}),
+                    json!({"key": "doge", "chain": "arctest"}), json!({"key": "doge", "chain": "dgb"})] {
             assert!(s(bad.clone()).is_err(), "{bad}");
         }
         // A batch is on one chain: the request's, or every item's the same.
-        let b = |r: Value| batch_signer(&r, home);
-        assert_eq!(b(json!({"chain": "arctest", "psbts": [{}, {}]})).unwrap(), Signer::Home);
+        let b = |r: Value| batch_signer(&r, home).map(|c| c.key);
+        assert_eq!(b(json!({"chain": "arctest", "psbts": [{}, {}]})).unwrap(), "arctest");
+        assert_eq!(b(json!({"chain": "dgbtest", "psbts": [{}, {"chain": "dgbtest"}]})).unwrap(), "dgbtest");
         assert_eq!(b(json!({"psbts": [{"chain": "arctest"}, {"chain": "arctest"}]})).unwrap_err(), "psbts: one chain per request");
         assert!(b(json!({"chain": "arctest", "psbts": [{}, {"chain": "doge"}]})).is_err());
-        assert!(b(json!({"psbts": [{}, {"chain": "ltc"}]})).is_err());
-        assert_eq!(chain_of(Signer::Home, home).key, "arctest");
-        assert_eq!(chain_of(Signer::Doge, home).key, "doge");
+        assert!(b(json!({"chain": "ltc", "psbts": [{}, {"chain": "dgb"}]})).is_err());
+    }
+
+    #[test]
+    fn each_chain_signs_with_its_wallet_key_and_the_hello_hands_over_what_was_asked() {
+        use arcade_chain::params::{DIGIBYTE_TEST, LITECOIN_MAIN};
+        let seed = arcade_wallet::keys::seed_from_phrase(WORDS).unwrap();
+        for paths in [arcade_app::Paths::Shared, arcade_app::Paths::Standard] {
+            let k = keys_of(WORDS, arctest(), paths).unwrap();
+            for c in [&DIGIBYTE_TEST, &LITECOIN_MAIN, &DOGECOIN_MAIN] {
+                // The Wallet tab's key: tag slot 0 on the chain's own path, legacy address.
+                let x = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(c, paths), 0).unwrap();
+                let key = k.on(c).unwrap();
+                assert_eq!(key.1, x.public().serialize());
+                assert_eq!(key.2, arcade_wallet::keys::p2pkh_address(&x.public(), c.p2pkh_version));
+            }
+            assert_eq!(k.on(arctest()).unwrap().2, k.home.2);
+        }
+        let k = keys_of(WORDS, arctest(), arcade_app::Paths::Shared).unwrap();
+        let h = hello(&k, &None, &[&DIGIBYTE_TEST]).unwrap();
+        assert_eq!(h["chains"]["dgbtest"]["address"].as_str().unwrap(), k.on(&DIGIBYTE_TEST).unwrap().2);
+        assert_eq!(h["chains"]["dgbtest"]["prefix"], "DigiByte Signed Message:\n");
+        assert_eq!(h["chains"].as_object().unwrap().len(), 1, "only what was asked for");
+        assert!(h["signs"].as_array().unwrap().iter().any(|c| c == "ltc"));
+        assert!(!h["signs"].as_array().unwrap().iter().any(|c| c == "kot" || c == "wjk"));
+        // The old fields stay for old sites.
+        assert_eq!(h["chain"], "doge");
+        assert!(h["home"]["address"].is_string());
+    }
+
+    #[test]
+    fn a_pair_code_may_ask_for_chains_and_v2() {
+        let k = hex::encode([5u8; 32]);
+        let code = format!("arcadesign://shop.example/{}?k={k}&c=dgbtest,ltc,DGBTEST&v=2&a=https://arcade.example", "ab".repeat(16));
+        let c = parse_pair(&code).unwrap();
+        assert_eq!(c.chains, vec!["dgbtest".to_string(), "ltc".to_string()]);
+        assert_eq!((c.v, c.base.as_str(), c.host.as_str()), (2, "https://arcade.example", "shop.example"));
+        let old = parse_pair(&format!("arcadesign://shop.example/{}?k={k}", "ab".repeat(16))).unwrap();
+        assert_eq!((old.v, old.chains.len()), (1, 0));
+        assert!(parse_pair(&format!("arcadesign://shop.example/{}?k={k}&v=9", "ab".repeat(16))).is_err());
+        assert!(parse_pair(&format!("arcadesign://shop.example/{}?k={k}&c=a.b", "ab".repeat(16))).is_err());
+        let (ok, unknown) = named_chains(&["dgbtest".into(), "kot".into(), "zzz".into(), "dgbtest".into()]);
+        assert_eq!(ok.iter().map(|p| p.key).collect::<Vec<_>>(), vec!["dgbtest"]);
+        assert_eq!(unknown, vec!["kot".to_string(), "zzz".to_string()]);
+    }
+
+    #[test]
+    fn a_message_is_bound_to_its_chain_and_site_unless_legacy() {
+        use arcade_chain::params::{DIGIBYTE_TEST, LITECOIN_MAIN};
+        let home = arctest();
+        let k = keys_of(WORDS, home, arcade_app::Paths::Shared).unwrap();
+        let new_site = json!({"host": "shop.example", "v": 2});
+        let old_site = json!({"host": "old.example"});
+        let req = json!({"type": "message", "message": "nonce 42"});
+        // A new site: bound, with the chain's own prefix.
+        let (text, prefix, form) = message_form(&new_site, &req, &DIGIBYTE_TEST, home, "nonce 42");
+        assert_eq!(form, "bound");
+        assert_eq!(text, "ARCADE ID signed message\nsite: shop.example\nchain: dgbtest\n\nnonce 42");
+        assert_eq!(prefix, "DigiByte Signed Message:\n");
+        let key = k.on(&DIGIBYTE_TEST).unwrap();
+        let sig = arcade_wallet::keys::signmessage(&key.0, prefix, &text);
+        assert!(arcade_wallet::keys::verifymessage(&key.2, &sig, prefix, &text));
+        assert!(!arcade_wallet::keys::verifymessage(&key.2, &sig, prefix, "nonce 42"), "not the bare message");
+        let (other_site, ..) = message_form(&json!({"host": "evil.example", "v": 2}), &req, &DIGIBYTE_TEST, home, "nonce 42");
+        assert!(!arcade_wallet::keys::verifymessage(&key.2, &sig, prefix, &other_site), "not another site's");
+        let (other_chain, p2, _) = message_form(&new_site, &req, &LITECOIN_MAIN, home, "nonce 42");
+        assert_ne!(other_chain, text);
+        assert_eq!(p2, "Litecoin Signed Message:\n");
+        // A chain whose prefix this app doesn't know: ARCADE's, still bound.
+        let (_, p3, f3) = message_form(&new_site, &req, &arcade_chain::params::BELLSCOIN_MAIN, home, "x");
+        assert_eq!((p3, f3), (crate::siteid::ARCADE_MAGIC, "bound"));
+        // Old sites keep the old form for Dogecoin and the home key; marked.
+        assert_eq!(message_form(&old_site, &req, &DOGECOIN_MAIN, home, "nonce 42"), ("nonce 42".into(), "Dogecoin Signed Message:\n", "legacy-old-site"));
+        assert_eq!(message_form(&old_site, &req, home, home, "nonce 42"), ("nonce 42".into(), crate::siteid::ARCADE_MAGIC, "legacy-old-site"));
+        // An old site naming a new chain is bound; v: 2 on a request binds; legacy only when asked.
+        assert_eq!(message_form(&old_site, &req, &DIGIBYTE_TEST, home, "n").2, "bound");
+        assert_eq!(message_form(&old_site, &json!({"v": 2}), &DOGECOIN_MAIN, home, "n").2, "bound");
+        assert_eq!(message_form(&new_site, &json!({"legacy": true}), &DIGIBYTE_TEST, home, "n"), ("n".into(), "DigiByte Signed Message:\n", "legacy"));
     }
 
     #[test]

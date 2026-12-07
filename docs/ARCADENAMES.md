@@ -63,9 +63,54 @@ runs more sites by holding more names.
 - Decided once, when the block is read: sending a name sends its site, the new holder's next record replaces it, and
   the old holder's later records count for nothing. A record that doesn't count is kept as an item and nowhere else.
 - The index is `arcnames.v2` (tables `sites.an2.*`): an arcade that tried v1 reads the chain again under this rule.
+  With launches and mints it is `arcnames.v3` (tables `sites.an3.*`), read once more from the start.
 - Pages are as on any chain: MeshText, `{"html"}`, `{"id"}` (an item or any chain's inscription), `{"app"}` (an App
   Store app door), `{"mirror"}` (below).
 - `"chains": ["arctest", "peptest"]` lists the chains its pages load content from; the Browser marks any other in red.
+
+## Launches and mints
+
+The rules are in `arcade_ledger::launchpad` (pure functions), the same on every chain; the site kit's
+docs/PIPELINE.md §2 explains them for makers.
+
+- A **launch** `{"p":"launch","v":1,"c","items","supply","price","pay","per"?,"start"?,"end"?,"slots"?,"sigs"?}`
+  counts when its maker (the address its first input spent from, as for a site record) is the manifest's maker
+  (`m`), and it is the first such launch of the manifest. Where its first output goes doesn't matter: anybody can
+  send a launch to the maker's address. The index is `arcnames.v4` (tables `sites.an4.*`) since this rule (2026-12-07).
+- A **mint** `{"p":"mint","l"}` counts when the block is in the launch's window, items are left, its holder is under
+  `per`, and the transaction pays `price` to `pay` (not counting the mint's own coin). Other fields are ignored: on
+  coin chains proposal.send adds `"r"` (a few hex bytes) so a wallet's second mint isn't the same inscription again.
+- **Which item:** one of those not minted yet, picked by sha256(block hash ‖ mint txid), internal byte order. The
+  index keeps a virtual list (a Fisher-Yates step per mint, undo-logged): position j holds item j until written.
+  `mints()` lists item numbers; `not_minted()` a few of those left.
+- **Selling out:** `arcade.mint` answers `waiting` (this launch's mints in the pool) and `left`, and refuses to build
+  when minted + waiting reach the supply. The Browser shows red when waiting ≥ left.
+- **Slots** (docs/LAUNCH-SLOTS.md): with `slots`, a mint counts only when it spends one of the launch's slot coins,
+  so a late mint is a double spend that never pays.
+- **Coin chains** (peptest, dgbtest, ltctest, dogetest; `arcade_ledger::ordlaunch`): the same JSON as ord
+  inscriptions, replayed in inscription order when asked (one replay per tip). Creator = output 0 of the last
+  reveal (a mint's holder); maker = the address the commit's first input spent from; the launch's maker must be the
+  manifest's (not its creator: anybody can inscribe to an address); the mint's last reveal pays `price` to `pay` outside output 0.
+  `arcade.launch_info {chain}` and `arcade.mint_of {chain}` read them. Building a paying mint there waits for the
+  inscriber to take a payment output; slots are ARCADE-only.
+
+### Proposals from a page
+
+A site page can't pay or sign. It posts a proposal to the Browser (the site kit's PARTS.md "Proposals"):
+`{arcade:"propose", v:1, seq, kind:"mint", chain, launch}` or `{..., kind:"pay", chain, to, amount}`.
+
+- The Browser takes it only from the frame it shows, one at a time, and drops it when it goes elsewhere.
+- It shows a review card in its own side panel, never in the page. The arcade builds the card from the chain
+  (`proposal.review`): who asks (name, chain, holder), each output in plain words, the fee, what you get.
+- Checks are trust colours. Green: checked (pays the launch's price to its payee, items left, under `per`).
+  Yellow: can't check here, or the site's record doesn't name that launch or payee. Red: it would pay but not count
+  (sold out, waiting >= left, window shut, at `per`, underpaid, a coin carrying an item spent).
+- Send wakes 1 second after the card shows. `proposal.send` builds and checks again, refuses red, and signs with
+  this wallet's key for that chain. Coins carrying an item or inscription are never spent.
+- The page hears back only `{ok:true, txid}` or `{ok:false, error}`: never an address or a balance.
+- Mints: ARCADE testnet, and free mints on the coin testnets (through the inscriber). A priced mint on a coin chain
+  is shown yellow and can't be sent yet. Pays: any chain this wallet sends on.
+- The Mint panel stays as the fallback for ARCADE testnet launches.
 
 ## Live mirrors
 
@@ -93,6 +138,10 @@ every path: each is fetched live, else the record's own page for that path. Arca
 | `arcade.inscribe {content_type, text \| hex, send?}` | any inline item |
 | `arcade.name_send {name, to, send?}` | send a name: its coin, which must hold the name and nothing else |
 | `arcade.names {address?}` · `arcade.item {id}` | read |
+| `arcade.launch {manifest, items, supply, price, pay?, per?, start?, end?, slots?, send?}` | open minting (slots: three transactions) |
+| `arcade.mint {launch, send?}` | mint one item, picked by the block; answers `left`, `waiting` |
+| `arcade.launch_info {launch \| manifest, from?, chain?}` · `arcade.mint_of {id, chain?}` | read, on ARCADE or a coin testnet |
+| `proposal.review {chain, kind, launch? \| to + amount?, site?, site_chain?}` · `proposal.send {..., client_ref?}` | a page's proposal: the review card, then send |
 
 The four that sign take `client_ref` (a retry with the same one answers with the first send, never signing twice).
 

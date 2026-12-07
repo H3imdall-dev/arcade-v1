@@ -617,6 +617,10 @@ async function refreshWallet() {
         view.inscriptions = (view.inscriptions || []).concat(o.inscriptions.filter((i) => !seen.has(i.id)).map((i) => ({ ...i, other: true })));
         view.inscription_count = (view.inscription_count || 0) + (o.inscription_count || 0);
       }
+      if (o.arcade_items) {
+        const seen = new Set((view.arcade_items || []).map((i) => i.id));
+        view.arcade_items = (view.arcade_items || []).concat(o.arcade_items.filter((i) => !seen.has(i.id)));
+      }
       if (o.ledger_inscriptions) {
         const seen = new Set((view.ledger_inscriptions || []).map((i) => i.txid));
         view.ledger_inscriptions = (view.ledger_inscriptions || []).concat(o.ledger_inscriptions.filter((i) => !seen.has(i.txid)));
@@ -939,12 +943,12 @@ function drawPane(ch) {
     pane.replaceChildren(subs ? subBar() : "", note && !none ? h("p", { class: "note" }, note) : "",
       list.length ? h("div", { class: "wl-rows" }, list) : h("div", { class: "x-empty" }, none || lag ? note : "No tokens in this wallet."));
   } else {
-    const ins = v.inscriptions, lins = v.ledger_inscriptions || [];
-    if (!ins && !lins.length) { pane.replaceChildren(h("div", { class: "x-empty" }, `No NFTs shown: ${ch.name} needs its ord index here (Chains & Coins).`)); return; }
+    const ins = v.inscriptions, lins = v.ledger_inscriptions || [], its = v.arcade_items || [];
+    if (!ins && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, `No NFTs shown: ${ch.name} needs its ord index here (Chains & Coins).`)); return; }
     const lag = ins ? ordLag(v) : null;
     const lagNote = !lag && v.mesh_parts && v.mesh_parts.ord ? `Your ${ch.name} NFTs are shown via the mesh, from an arcade keeping the whole NFT index.`
       : lag ? `${ch.name}'s NFT index is still catching up (block ${num(lag.to)} of ${num(lag.tip)}), so NFTs you hold may not show yet.` : "";
-    if (!(ins || []).length && !lins.length) { pane.replaceChildren(h("div", { class: "x-empty" }, lagNote || "No NFTs in this wallet.")); return; }
+    if (!(ins || []).length && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, lagNote || "No NFTs in this wallet.")); return; }
     const thumb = (c, n) => {
       const t = h("div", { class: "x-thumb" });
       if (c.kind === "image") t.append(h("img", { src: c.data, alt: `inscription ${n}`, loading: "lazy" }));
@@ -952,13 +956,37 @@ function drawPane(ch) {
       else t.append(h("div", { class: "x-ph" }, c.kind === "html" ? "HTML" : c.kind === "missing" ? "content not stored" : (c.type || "binary")));
       return t;
     };
-    const both = (ins || []).length && lins.length;
+    // Categories the viewer hides (the Explorer's: window.arcadeExplorer.kindOf / hideRow), over everything listed here.
+    const X = window.arcadeExplorer;
+    const linsAs = (i) => ({ content: i.content || {}, ct: i.content_type });
+    const every = [...(ins || []), ...lins.map(linsAs), ...its.map(() => ({ item: true }))];
+    const keep = (i) => !X?.shown || X.shown(i);
+    const hideRow = X?.hideRow ? X.hideRow(every, () => drawPane(ch)) : "";
+    const ins0 = ins;
+    {
+      const vis = (ins0 || []).filter(keep), lv = lins.filter((i) => keep(linsAs(i))), iv = its.filter(() => keep({ item: true }));
+      if (every.length && !vis.length && !lv.length && !iv.length) {
+        pane.replaceChildren(lagNote ? h("p", { class: "note" }, lagNote) : "", hideRow, h("div", { class: "x-empty" }, "Everything here is in a hidden category."));
+        return;
+      }
+    }
+    const both = [(ins || []).filter(keep).length, lins.filter((i) => keep(linsAs(i))).length, its.length && keep({ item: true }) ? its.length : 0].filter(Boolean).length > 1;
     pane.replaceChildren(
       lagNote ? h("p", { class: "note" }, lagNote) : "",
-      ins && ins.length ? h("div", {},
+      hideRow,
+      // Collection items minted from launches (ARCADE chain): each drawn from its collection's sheet, as the Browser's
+      // Mint panel draws them.
+      its.length && keep({ item: true }) ? h("div", {},
+        both ? h("h3", {}, "Collection items") : "",
+        h("div", { class: "x-grid" }, its.map((i) => {
+          const pic = h("div", { class: "x-thumb b-mint-pic" });
+          if (i.items && window.arcadeBrowse?.drawItem) window.arcadeBrowse.drawItem(pic, i.items, i.n);
+          return h("div", { class: "x-ins", title: `${i.id} · launch ${i.l}` }, pic, h("div", { class: "cap" }, h("b", {}, `#${num(i.n)}`), " ", h("span", { class: "faint" }, "collection")));
+        }))) : "",
+      ins && ins.filter(keep).length ? h("div", {},
         both ? h("h3", {}, "Inscriptions") : "",
         v.inscription_count > ins.length ? h("p", { class: "note" }, `Showing ${ins.length} of ${num(v.inscription_count)}.`) : "",
-        h("div", { class: "x-grid" }, ins.map((i) => {
+        h("div", { class: "x-grid" }, ins.filter(keep).map((i) => {
           // Send (2026-11-12, ord.send): the coin whole to the recipient, signed by whichever of this wallet's
           // addresses holds it (any address type, any slot: 2026-12-05).
           const sendable = w && w.own;
@@ -967,10 +995,10 @@ function drawPane(ch) {
           return h("div", { class: "x-ins", onclick: () => openExplorer("inscription", i.id) }, pic, h("div", { class: "cap" }, h("b", {}, `#${num(i.n)}`), " ", send));
         }))) : "",
       // Arcade inscriptions (the arcade ledger's own, e.g. game items): kept here, or from an arcade keeping the ledger.
-      lins.length ? h("div", {},
+      lins.filter((i) => keep(linsAs(i))).length ? h("div", {},
         both ? h("h3", {}, "Arcade inscriptions") : "",
         v.ledger_inscription_count > lins.length ? h("p", { class: "note" }, `Showing ${lins.length} of ${num(v.ledger_inscription_count)} arcade inscriptions.`) : "",
-        h("div", { class: "x-grid" }, lins.map((i) => {
+        h("div", { class: "x-grid" }, lins.filter((i) => keep(linsAs(i))).map((i) => {
           // Send (2026-12-04, linsc.send): an INSC transfer from whichever of this wallet's keys holds it.
           const send = w && w.own && ledgerChain(picked().key) ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickLins(i); } }, "Send") : "";
           return h("div", { class: "x-ins", onclick: () => openExplorer("linsc", i.txid) },
@@ -1213,7 +1241,10 @@ $("w-aid-check").addEventListener("click", async () => {
     } else if (kind === "sign") {
       const r = await api("id.sign_pair", { qr: code });
       const home = r.home && r.home.address ? `${r.home.name || r.home.chain} ${r.home.address} and ` : "";
-      $("w-aid-text").textContent = `Let ${r.host} ask this app to sign, as ${r.tag ? "@" + r.tag : "this account"} (${home}Dogecoin ${r.address})? Only if that screen shows ${r.number}. Your words stay here: the site only gets your addresses, and you approve every signature in this app.`;
+      // The chains the site asked for at pairing (each chain's own wallet address, the Wallet tab's).
+      const more = (r.chains || []).length ? ` It also gets your address on ${(r.chains || []).map((c) => `${c.name} (${c.address})`).join(", ")}.` : "";
+      const odd = (r.unknown_chains || []).length ? ` It asked for chains this app doesn't know (${r.unknown_chains.join(", ")}): those are left out.` : "";
+      $("w-aid-text").textContent = `Let ${r.host} ask this app to sign, as ${r.tag ? "@" + r.tag : "this account"} (${home}Dogecoin ${r.address})?${more}${odd} Only if that screen shows ${r.number}. Your words stay here: the site only gets your addresses, and you approve every signature in this app.`;
       $("w-aid-send").textContent = `The number is ${r.number}: pair`;
     } else {
       const r = await api("id.answer", { code, chain: $("w-aid-chain").value });
@@ -1354,8 +1385,15 @@ $("w-aid-screen").addEventListener("click", async () => {
 // What paired sites ask: one card each, with what it does, and Sign / Refuse.
 const aidShown = new Set();
 // One PSBT's lines: what it spends and returns, any inscription, every output, the coins it signs.
-function aidPsbtLines(r, unit) {
+// A trust colour (sitesign.rs): green = every signed coin checked unspent on that chain here, yellow = this arcade
+// can't read that chain (said, still signable), red = a coin not found there (Dogecoin, old sites).
+function aidCaution(c) {
+  if (!c || !c.note || c.level === "green") return [];
+  return [h("div", { class: "msg caution " + c.level + (c.level === "red" ? " bad" : ""), role: "alert" }, (c.level === "red" ? "⚠ " : "") + c.note)];
+}
+function aidPsbtLines(r, unit, inBatch) {
   const body = [];
+  if (!inBatch) body.push(...aidCaution(r.caution));
   const amt = (k) => aidAmt(k, r.unit || unit);
   if (r.label) body.push(h("div", { class: "aid-sub" }, `The site calls it: “${r.label}”`));
   const net = Number(r.to_you || 0) - Number(r.from_you || 0);
@@ -1370,17 +1408,24 @@ function aidPsbtLines(r, unit) {
 }
 function aidCard(r) {
   const amt = (k) => aidAmt(k, r.unit);
-  const on = r.key === "home" ? ` with its ${r.chain_name || r.chain} key (${r.address})` : "";
+  const on = r.kind === "addresses" ? "" : r.chain !== "doge" ? ` with its ${r.chain_name || r.chain} key (${r.address})` : "";
   const head = h("div", { class: "aid-req-head" }, h("b", {}, r.site), ` asks ${r.account ? "@" + r.account : "this account"} to sign${on}`);
   const body = [];
   if (r.kind === "message") {
     if (r.label) body.push(h("div", { class: "aid-sub" }, `The site calls it: “${r.label}”`));
     body.push(h("div", { class: "aid-sub" }, "A message (it proves you hold this address; it moves no coins):"), h("pre", { class: "aid-msgtext" }, r.message));
+    if (r.form === "bound") body.push(h("div", { class: "aid-sub" }, `Signed as below, with ${r.chain_name || r.chain}'s message prefix: it names ${r.site} and ${r.chain}, so it can't be used on another site or chain.`), h("pre", { class: "aid-msgtext" }, r.signed_text));
+    else body.push(h("div", { class: "msg caution yellow", role: "alert" }, `Legacy form${r.form === "legacy-old-site" ? " (an older site)" : " (the site asked for it)"}: the message alone, not tied to ${r.site} or to ${r.chain_name || r.chain}. Another site that asks for the same text could reuse this signature.`));
+  } else if (r.kind === "addresses") {
+    if (r.label) body.push(h("div", { class: "aid-sub" }, `The site calls it: “${r.label}”`));
+    body.push(h("div", { class: "aid-sub" }, "It asks for your address on more chains (each chain's own wallet address; it moves no coins and signs nothing):"));
+    body.push(h("ul", {}, (r.chains || []).map((c) => h("li", { class: "mono" }, `${c.name}: ${c.address}`))));
   } else if (r.kind === "psbts") {
+    body.push(...aidCaution(r.caution));
     const net = Number(r.to_you || 0) - Number(r.from_you || 0);
     body.push(h("div", {}, `${r.items.length} transactions, signed together with one yes. In all: spends ${amt(r.from_you)} of your coins; ${amt(r.to_you)} comes back to you; fees ${r.fee == null ? "unknown" : amt(r.fee)}. You ${net < 0 ? "pay " + amt(-net) : "receive " + amt(net)} in all.`));
     if (r.inscriptions) body.push(h("div", { class: "msg bad" }, `${r.inscriptions} of the coins you sign carry an inscription. Only go on if these are meant to move or be listed.`));
-    r.items.forEach((it, n) => body.push(h("details", { class: "aid-item" }, h("summary", {}, `${n + 1}. ${it.label || "Transaction " + (n + 1)}${it.inscriptions ? " · inscription" : ""}`), aidPsbtLines(it, r.unit))));
+    r.items.forEach((it, n) => body.push(h("details", { class: "aid-item" }, h("summary", {}, `${n + 1}. ${it.label || "Transaction " + (n + 1)}${it.inscriptions ? " · inscription" : ""}`), aidPsbtLines(it, r.unit, true))));
   } else {
     body.push(...aidPsbtLines(r, r.unit));
   }
@@ -1390,7 +1435,7 @@ function aidCard(r) {
     try { await api("id.sign_decide", { id: r.id, ok }); msg(out, ok ? "Signed and sent to the site." : "Refused: the site was told no.", ok ? "ok" : ""); setTimeout(aidPending, 1500); }
     catch (e) { msg(out, e.message, "bad"); ev.target.disabled = false; }
   };
-  return h("div", { class: "aid-req warn" }, head, body, h("div", { class: "row" }, h("button", { class: "primary", onclick: go(true) }, "Sign"), h("button", { onclick: go(false) }, "Refuse")), out);
+  return h("div", { class: "aid-req warn" }, head, body, h("div", { class: "row" }, h("button", { class: "primary", onclick: go(true) }, r.kind === "addresses" ? "Share" : "Sign"), h("button", { onclick: go(false) }, "Refuse")), out);
 }
 async function aidPending() {
   let list = [];

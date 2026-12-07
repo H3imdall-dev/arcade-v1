@@ -36,28 +36,37 @@
 //! next record replaces it, and the old holder's later records are never indexed. "Then", not "now", because it is
 //! decided once, when the block is read, from that block and the ones before it: a lookup is one row, nothing is
 //! judged again when a coin moves, and records that don't count leave no row to walk (a coinbase has no maker).
-use crate::{names, sites};
+use crate::{launchpad, names, sites};
 use arcade_chain::params::ChainParams;
 use arcade_chaindb::{BlockCtx, ChainDb, Indexer};
 use arcade_store::{KeyBuf, Result, TableDef};
 use serde_json::{json, Value};
 
-/// item id key → {ct, k: "in"|"blob", b?: body hex, s?: blob record script hex, h, n, m: maker address|null}
+/// item id key → {ct, k: "in"|"blob", b?: body hex, s?: blob record script hex, h, n, m: maker address|null, by: where it was
+/// put (its first output's address)|null}
 /// (Tables "an2" and the indexer "arcnames.v2" since the maker rule: an arcade that tried v1 reads the chain again
-/// under the new rule instead of keeping rows the old one wrote.)
-pub const ITEM: &str = "sites.an2.item";
+/// under the new rule instead of keeping rows the old one wrote. "an3" and "arcnames.v3" since launches and mints, so
+/// the index is read once more with those tables; "an4" and "arcnames.v4" since a launch's maker is its first input's
+/// address, as a record's is, not where its first output goes.)
+pub const ITEM: &str = "sites.an4.item";
 /// item id key → {o: "txid:vout"|null, a: address|null}: where it sits now.
-pub const AT: &str = "sites.an2.at";
+pub const AT: &str = "sites.an4.at";
 /// coin key (txid ‖ vout) → [item ids]: the items riding on a coin.
-pub const COIN: &str = "sites.an2.coin";
+pub const COIN: &str = "sites.an4.coin";
 /// name → winning claim id.
-pub const NAME: &str = "sites.an2.name";
+pub const NAME: &str = "sites.an4.name";
 /// name ‖ 0 ‖ height ‖ position ‖ n → record id: a name's records that counted (made by its holder then), in chain
 /// order.
-pub const SITE: &str = "sites.an2.site";
+pub const SITE: &str = "sites.an4.site";
 /// "count" → items so far (an item's number).
-pub const COUNT: &str = "sites.an2.count";
-pub const TABLES: &[&str] = &[ITEM, AT, COIN, NAME, SITE, COUNT];
+pub const COUNT: &str = "sites.an4.count";
+/// Launches (docs/PIPELINE.md §2): "m" + manifest id key -> the launch id that counts; "l" + launch id key -> its terms
+/// and how many are minted.
+pub const LAUNCH: &str = "sites.an4.launch";
+/// Mints: "n" + launch key + item number -> mint id; "i" + mint key -> {l, n, k (mint order)}; "a" + launch key + address
+/// -> how many; "p" + launch key + position -> the item there (crate::launchpad::take).
+pub const MINT: &str = "sites.an4.mint";
+pub const TABLES: &[&str] = &[ITEM, AT, COIN, NAME, SITE, COUNT, LAUNCH, MINT];
 
 pub const MARKER: &[u8; 4] = b"ains";
 pub const VERSION: u8 = 1;
@@ -71,6 +80,16 @@ const OP_RETURN: u8 = 0x6a;
 /// The chains it runs on: ARCADE testnet only while it is tried (never mainnet).
 pub fn runs_on(p: &ChainParams) -> bool {
     p.key == "arctest"
+}
+
+/// Whether these items are SHOWN or written anywhere: no (2026-12-07). The user's rule is one kind of inscription per
+/// chain, with names, sites, collections and launches as indexes over it; these inline/blob "items" were a second kind
+/// (PR 98), so every view (Browse, the Explorer, .arcade names, the Wallet) and every writer leaves them alone until
+/// .arcade names are read over Arcade inscriptions (INSC). The index still runs ([`runs_on`]) so the wallet keeps
+/// never spending a coin that carries one (arcaded ordsafe).
+pub fn shown(p: &ChainParams) -> bool {
+    let _ = p;
+    false
 }
 
 /// The data of an `OP_RETURN <one push>` script.
@@ -184,7 +203,7 @@ pub struct ArcNamesIndexer;
 
 impl Indexer for ArcNamesIndexer {
     fn name(&self) -> &'static str {
-        "arcnames.v2"
+        "arcnames.v4"
     }
     fn tables(&self) -> Vec<TableDef> {
         TABLES.iter().map(|t| TableDef::plain(t)).collect()
@@ -214,6 +233,13 @@ impl Indexer for ArcNamesIndexer {
                     }
                 }
             }
+            // Where its items sit: the first output that isn't an OP_RETURN (for a blob transaction, its change: who
+            // made it, the "by" a launch is checked against).
+            let dest = tx.outputs.iter().enumerate().find(|(_, o)| o.script_pubkey.first() != Some(&OP_RETURN));
+            let (at, addr) = match dest {
+                Some((vout, o)) => (Some(format!("{}:{vout}", tx.txid.to_hex())), crate::address::address_of(&o.script_pubkey, p)),
+                None => (None, None),
+            };
             // Its own items.
             let mut made: Vec<(String, Option<(String, Vec<u8>)>)> = Vec::new();
             let mut n = 0u32;
@@ -226,17 +252,12 @@ impl Indexer for ArcNamesIndexer {
                 let Some((mut row, inl)) = row else { continue };
                 row["n"] = json!(count);
                 row["m"] = json!(maker);
+                row["by"] = json!(addr);
                 count += 1;
                 l.put(ITEM, &id_key(c, &txid, n), row.to_string().as_bytes())?;
                 made.push((id_text(&txid, n), inl));
                 n += 1;
             }
-            // Where they all sit now: the first output that isn't an OP_RETURN.
-            let dest = tx.outputs.iter().enumerate().find(|(_, o)| o.script_pubkey.first() != Some(&OP_RETURN));
-            let (at, addr) = match dest {
-                Some((vout, o)) => (Some(format!("{}:{vout}", tx.txid.to_hex())), crate::address::address_of(&o.script_pubkey, p)),
-                None => (None, None),
-            };
             // Only inline items are held (a blob item, a page or picture, needs no holder, and its transaction's change
             // stays free to spend).
             let all: Vec<String> = riding.iter().cloned().chain(made.iter().filter(|(_, inl)| inl.is_some()).map(|(id, _)| id.clone())).collect();
@@ -251,8 +272,30 @@ impl Indexer for ArcNamesIndexer {
             if let Some((vout, _)) = dest {
                 l.put(COIN, &coin_key(c, &txid, vout as u32), serde_json::to_vec(&all).unwrap_or_default().as_slice())?;
             }
-            // Names claimed first, and site records.
+            // Names claimed first, site records, launches, and (the first in a transaction) a mint.
+            let mut minted = false;
             for (i, (id, inl)) in made.iter().enumerate() {
+                if let Some(v) = inl.as_ref().filter(|(ct, _)| ct.starts_with("application/json")).and_then(|(_, b)| serde_json::from_slice::<Value>(b).ok()) {
+                    match v["p"].as_str() {
+                        Some("launch") => {
+                            // Its maker, as a record's: the address its first input spent from. Not where its first
+                            // output goes, which anybody can point at the manifest's maker (security review 12-07).
+                            launch(l, c, h, id, &v, maker.as_deref())?;
+                            continue;
+                        }
+                        Some("mint") if !minted => {
+                            minted = true;
+                            let skip = dest.map(|(vout, _)| vout);
+                            let paid = |to: &str| launchpad::paid(tx.outputs.iter().enumerate().map(|(k, o)| (k, crate::address::address_of(&o.script_pubkey, p), o.value)), skip, to);
+                            let spends = |slots: &str, supply: u64| tx.inputs.iter().any(|i| i.prevout.txid.to_hex() == slots && (i.prevout.vout as u64) < supply);
+                            if let Some(lid) = launchpad::mint_of_body(&v) {
+                                mint(l, c, h, id, &lid, addr.as_deref(), &paid, &spends, &launchpad::seed(&ctx.block.id.0, &txid))?;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 let Some((ct, body)) = inl else { continue };
                 if let Some(name) = claim_name(ct, body) {
                     if l.get(NAME, &name_key(c, &name))?.is_none() {
@@ -280,6 +323,96 @@ impl Indexer for ArcNamesIndexer {
 /// Whether `tx` puts inline items on its first coin: it makes one, or spends a coin `spends_item` says carries some.
 pub fn carries(tx: &arcade_chain::Tx, spends_item: impl Fn(&arcade_chain::OutPoint) -> bool) -> bool {
     tx.outputs.iter().any(|o| inline(&o.script_pubkey).is_some()) || tx.inputs.iter().any(|i| spends_item(&i.prevout))
+}
+
+// ---------------- launches and mints ----------------
+
+fn pre_key(tag: u8, c: u16, id: &str) -> Option<Vec<u8>> {
+    let (t, n) = parse_id(id)?;
+    let mut k = vec![tag];
+    k.extend_from_slice(&id_key(c, &t, n));
+    Some(k)
+}
+
+/// A launch counts when its maker (the address its first input spent from) made the manifest (the manifest's "m", the
+/// same rule) and its terms read (crate::launchpad); the first such launch of a manifest is the one.
+fn launch(l: &arcade_chaindb::undo::Logged, c: u16, h: u32, id: &str, v: &Value, maker: Option<&str>) -> Result<()> {
+    let (Some(t), Some(holder)) = (launchpad::terms(v), maker) else { return Ok(()) };
+    let (Some(mk), Some(lk), Some((mt, mn))) = (pre_key(b'm', c, &t.manifest), pre_key(b'l', c, id), parse_id(&t.manifest)) else { return Ok(()) };
+    let made_by = l.get(ITEM, &id_key(c, &mt, mn))?.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|r| r["m"].as_str().map(String::from));
+    if made_by.as_deref() != Some(holder) || l.get(LAUNCH, &mk)?.is_some() {
+        return Ok(());
+    }
+    l.put(LAUNCH, &mk, id.as_bytes())?;
+    l.put(LAUNCH, &lk, launchpad::row(&t, holder, h).to_string().as_bytes())
+}
+
+/// A position of a launch's virtual item list (crate::launchpad::take).
+fn pos_key(c: u16, lid: &str, j: u64) -> Vec<u8> {
+    let mut k = pre_key(b'p', c, lid).unwrap_or_default();
+    k.extend_from_slice(&(j as u32).to_be_bytes());
+    k
+}
+
+/// A mint that counts (crate::launchpad::check) takes an item picked by sha256(block ‖ txid) from those left.
+#[allow(clippy::too_many_arguments)]
+fn mint(l: &arcade_chaindb::undo::Logged, c: u16, h: u32, id: &str, lid: &str, holder: Option<&str>, paid: &dyn Fn(&str) -> u64, spends: &dyn Fn(&str, u64) -> bool, seed: &[u8; 32]) -> Result<()> {
+    let Some(holder) = holder else { return Ok(()) };
+    let (Some(lk), Some(ik)) = (pre_key(b'l', c, lid), pre_key(b'i', c, id)) else { return Ok(()) };
+    let Some(mut t) = l.get(LAUNCH, &lk)?.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Ok(()) };
+    let (minted, supply) = (t["minted"].as_u64().unwrap_or(0), t["supply"].as_u64().unwrap_or(0));
+    let mut ak = pre_key(b'a', c, lid).unwrap_or_default();
+    ak.extend_from_slice(holder.as_bytes());
+    let mine: u64 = l.get(MINT, &ak)?.and_then(|b| std::str::from_utf8(&b).ok()?.parse().ok()).unwrap_or(0);
+    let slot = t["slots"].as_str().is_some_and(|tx| spends(tx, supply));
+    if launchpad::check(&t, h, mine, paid(t["pay"].as_str().unwrap_or("")), slot).is_err() {
+        return Ok(());
+    }
+    let read = |j: u64| -> Result<Option<u64>> { Ok(l.get(MINT, &pos_key(c, lid, j))?.and_then(|b| Some(u32::from_be_bytes(b.as_slice().try_into().ok()?) as u64))) };
+    let n = launchpad::take(seed, minted, supply, read, |j, item| l.put(MINT, &pos_key(c, lid, j), &(item as u32).to_be_bytes()))?;
+    let mut nk = pre_key(b'n', c, lid).unwrap_or_default();
+    nk.extend_from_slice(&(n as u32).to_be_bytes());
+    l.put(MINT, &nk, id.as_bytes())?;
+    l.put(MINT, &ik, json!({"l": lid, "n": n, "k": minted}).to_string().as_bytes())?;
+    l.put(MINT, &ak, (mine + 1).to_string().as_bytes())?;
+    t["minted"] = json!(minted + 1);
+    l.put(LAUNCH, &lk, t.to_string().as_bytes())
+}
+
+/// Items of a launch not minted yet, at most `most` (a few to show; which one a mint gets is the block's pick).
+pub fn not_minted(db: &ChainDb, c: u16, lid: &str, most: usize) -> Vec<u64> {
+    let Some(t) = launch_info(db, c, lid) else { return Vec::new() };
+    let read = |j: u64| -> std::result::Result<Option<u64>, ()> { Ok(get(db, c, MINT, &pos_key(c, lid, j)).and_then(|b| Some(u32::from_be_bytes(b.as_slice().try_into().ok()?) as u64))) };
+    launchpad::not_minted(t["minted"].as_u64().unwrap_or(0), t["supply"].as_u64().unwrap_or(0), most, read).unwrap_or_default()
+}
+
+/// A launch's terms and count: {id, c, items, supply, price, pay, per, start, end, by, h, minted}.
+pub fn launch_info(db: &ChainDb, c: u16, id: &str) -> Option<Value> {
+    let mut v: Value = serde_json::from_slice(&get(db, c, LAUNCH, &pre_key(b'l', c, id)?)?).ok()?;
+    v["id"] = json!(id);
+    Some(v)
+}
+
+/// The launch that counts for a manifest.
+pub fn launch_of(db: &ChainDb, c: u16, manifest: &str) -> Option<String> {
+    String::from_utf8(get(db, c, LAUNCH, &pre_key(b'm', c, manifest)?)?).ok()
+}
+
+/// A mint's launch and item number.
+pub fn mint_of(db: &ChainDb, c: u16, id: &str) -> Option<(String, u64)> {
+    let v: Value = serde_json::from_slice(&get(db, c, MINT, &pre_key(b'i', c, id)?)?).ok()?;
+    Some((v["l"].as_str()?.to_string(), v["n"].as_u64()?))
+}
+
+/// A launch's mints from item `from`, at most `most`: [{n, id, owner}].
+pub fn mints(db: &ChainDb, c: u16, launch: &str, from: u32, most: usize) -> Vec<Value> {
+    let Some(pre) = pre_key(b'n', c, launch) else { return Vec::new() };
+    let rows = db.store(c).read(|r| r.scan_prefix(MINT, &pre)).unwrap_or_default();
+    rows.into_iter().filter_map(|(k, id)| {
+        let n = u32::from_be_bytes(k.get(pre.len()..pre.len() + 4)?.try_into().ok()?);
+        let id = String::from_utf8(id).ok()?;
+        (n >= from).then(|| json!({"n": n, "id": id, "owner": item(db, c, &id).and_then(|v| v["owner"].as_str().map(String::from))}))
+    }).take(most).collect()
 }
 
 // ---------------- reading ----------------
@@ -329,6 +462,7 @@ fn record(db: &ChainDb, c: u16, id: &str, name: &str) -> Option<Value> {
     let rec = record_of(&body).filter(|r| r.name == name)?;
     use sha2::Digest;
     Some(json!({"id": id, "number": v["n"], "height": v["h"], "name": rec.name, "pages": rec.pages_json(), "chains": rec.chains,
+                "collections": rec.collections, "launch": rec.launch,
                 "size": body.len(), "sha256": hex::encode(sha2::Sha256::digest(&body)), "maker": v["m"]}))
 }
 
@@ -373,6 +507,36 @@ pub fn directory(db: &ChainDb, p: &ChainParams) -> Vec<Value> {
     out
 }
 
+/// An id back from the txid and number of an id_key (after its chain).
+fn id_of_key(rest: &[u8]) -> Option<String> {
+    let mut t: [u8; 32] = rest.get(..32)?.try_into().ok()?;
+    t.reverse();
+    Some(format!("{}i{}", hex::encode(t), u32::from_be_bytes(rest.get(32..36)?.try_into().ok()?)))
+}
+
+/// The mints that count held by `address` (the Wallet's NFTs): [{id, l (its launch), n (its item), items (the launch's
+/// items table), c (its manifest)}], newest mint first.
+pub fn items_of(db: &ChainDb, c: u16, address: &str) -> Vec<Value> {
+    let mut pre = vec![b'i'];
+    pre.extend_from_slice(&KeyBuf::new().u16(c).done());
+    let rows = db.store(c).read(|r| r.scan_prefix(MINT, &pre)).unwrap_or_default();
+    let mut launches: std::collections::HashMap<String, Option<Value>> = std::collections::HashMap::new();
+    let mut out: Vec<(u64, Value)> = rows.into_iter().filter_map(|(k, v)| {
+        let id = id_of_key(k.get(pre.len()..)?)?;
+        let m: Value = serde_json::from_slice(&v).ok()?;
+        let it = item(db, c, &id)?;
+        if it["owner"].as_str() != Some(address) {
+            return None;
+        }
+        let lid = m["l"].as_str()?.to_string();
+        let l = launches.entry(lid.clone()).or_insert_with(|| launch_info(db, c, &lid)).clone();
+        let l = l.unwrap_or(Value::Null);
+        Some((it["h"].as_u64().unwrap_or(0), json!({"id": id, "l": lid, "n": m["n"], "items": l["items"], "c": l["c"]})))
+    }).collect();
+    out.sort_by_key(|(h, _)| std::cmp::Reverse(*h));
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
 /// The .arcade names (winning claims) held by `address`.
 pub fn names_of(db: &ChainDb, c: u16, address: &str) -> Vec<String> {
     let pre = KeyBuf::new().u16(c).done();
@@ -387,6 +551,16 @@ pub fn names_of(db: &ChainDb, c: u16, address: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mints_key_gives_its_id_back() {
+        let id = "2f634a998dc89e2a004b4a373cf41a081431b5ed6d83fbbc9044574d684e9a88i7";
+        let k = pre_key(b'i', 3, id).unwrap();
+        let pre = [vec![b'i'], KeyBuf::new().u16(3).done()].concat();
+        assert!(k.starts_with(&pre));
+        assert_eq!(id_of_key(&k[pre.len()..]).as_deref(), Some(id));
+        assert_eq!(id_of_key(&k[pre.len()..pre.len() + 20]), None);
+    }
 
     #[test]
     fn inline_items_round_trip() {

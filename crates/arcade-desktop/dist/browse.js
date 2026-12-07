@@ -23,6 +23,8 @@
   // trap Back or fill Visited by redirecting. `quietSeq`: the show() that came about that way; `loadedAt`: when the
   // frame shown now finished loading (0: not yet).
   let quietSeq = 0, loadedAt = 0;
+  // The site whose page is shown now ({name, chain}; null for a bare inscription), and the one open proposal.
+  let pageSite = null, prop = null, propQuiet = 0;
   const EARLY_MS = 1000;
 
   const base = async () => {
@@ -121,6 +123,8 @@
     const my = ++seq;
     quietSeq = quiet ? my : 0;
     loadedAt = 0;
+    pageSite = null;
+    dropProposal();
     cur = addr;
     await base();
     paintBar(null);
@@ -189,6 +193,7 @@
           h("b", {}, c.chain_key || c.chain), h("span", { class: "faint mono" }, " held by " + shortId(c.holder || "")), lookedUp(c.looked_up_by)))));
       return;
     }
+    pageSite = r.name ? { name: r.name, chain: ck || "" } : null;
     // The side panel: what the Explorer knows of the name and its site.
     const pages = (r.paths || []).filter((p) => p !== r.path);
     info.replaceChildren(
@@ -199,10 +204,13 @@
       row("Holder", r.holder ? h("span", { class: "link mono", title: r.holder, onclick: explorerAt("address", r.holder, ck) }, shortId(r.holder)) : ""),
       row("Name claim", r.claim ? ilink(typeof r.claim === "string" ? r.claim : r.claim.id, ck) : ""),
       row("Site record", r.page ? ilink(r.page, ck, r.number != null ? `#${fmtN(r.number)}` : null) : ""),
-      row("This page", r.inscription ? ilink(r.inscription, ck) : r.kind ? h("span", {}, r.kind === "app" ? "an App Store app" : r.kind === "mirror" ? "a live mirror" : r.kind === "text" ? "text in the record" : "HTML in the record") : ""),
+      // A deploy (v2): the inscription that maps this name's paths to its files (blocks), each an Arcade inscription.
+      row("Deploy", r.deploy ? h("span", {}, ilink(r.deploy, ck), (r.history || []).length > 1 ? ` · ${r.history.length} deploys so far` : "") : ""),
+      row("This page", r.inscription ? ilink(r.inscription, ck) : r.kind ? h("span", {}, r.kind === "app" ? "an App Store app" : r.kind === "deploy" ? "a file of its deploy" : r.kind === "mirror" ? "a live mirror" : r.kind === "text" ? "text in the record" : "HTML in the record") : ""),
       r.inscription ? row("Bytes", trust(r.inscription)) : "",
       pages.length ? h("div", { class: "b-pages" }, h("div", { class: "faint" }, "Other pages"), ...pages.map((p) => h("span", { class: "link mono", onclick: () => go(`${ck ? ck + ":" : ""}${r.name}${p === "/" ? "" : p}`) }, p))) : "",
-      r.name ? h("button", { class: "small", onclick: explorerAt("name", r.name, ck) }, "Name in the Explorer") : "");
+      r.name ? h("button", { class: "small", onclick: explorerAt("name", r.name, ck) }, "Name in the Explorer") : "",
+      r.launch && ck === "arctest" ? mintPanel(r.launch, stale) : "");
     if (r.status !== 200) {
       const sug = (r.suggest || []).map((s) => h("span", { class: "link mono", onclick: () => go(s) }, s));
       view.replaceChildren(h("div", { class: "x-empty" }, r.detail || "Not found.",
@@ -255,6 +263,102 @@
     paintBar(path);
   }
 
+  // ---------- minting (a launch the site's record names) ----------
+  // In the Browser's own panel, never in the page: the page runs sandboxed and can't start a payment. Review shows
+  // what is paid to whom and the fee; this arcade's wallet signs only on Send.
+  const units = (v) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ARCADE`;
+  const kept = {};
+  const getJson = (u) => kept[u] || (kept[u] = fetch(u).then((x) => { if (!x.ok) throw new Error(String(x.status)); return x.json(); }));
+  // An item drawn from its collection: the sheet once, cropped per layer (the site kit's docs/MATRIX.md).
+  async function drawItem(el, tableId, n) {
+    try {
+      const t = await getJson(`/content/${tableId}`);
+      const m = await getJson(`/content/${t.c}`);
+      const cells = t.t[n];
+      if (!cells) { el.replaceChildren(); return; }
+      const [w, hh] = m.cell, id = "bm" + Math.random().toString(36).slice(2, 8);
+      const names = cells.map((c, r) => (c >= 0 ? m.layers[r].traits[c] : null)).filter(Boolean);
+      el.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${hh}"><defs><image id="${id}" href="/content/${m.sheet}" width="${m.cols * w}" height="${m.layers.length * hh}"/></defs>` +
+        cells.map((c, r) => (c >= 0 ? `<svg viewBox="${c * w} ${r * hh} ${w} ${hh}"><use href="#${id}"/></svg>` : "")).join("") + "</svg>";
+      el.title = names.join(", ");
+      el.append(h("div", { class: "faint" }, `#${n} · ${names.join(" · ")}`));
+    } catch { el.replaceChildren(); }
+  }
+  // Mints waiting for a block against those left. Red when they could take every one left: a late mint pays and gets
+  // nothing (a launch with slots can't: two mints for one slot are a double spend, the loser never pays).
+  function crowd(waiting, left, slots) {
+    if (!waiting) return "";
+    const red = waiting >= left && !slots;
+    return h("div", { class: red ? "b-mint-warn red" : "b-mint-warn" }, red
+      ? `${fmtN(waiting)} mints are waiting for a block and ${fmtN(left)} are left: you may pay and get nothing.`
+      : `${fmtN(waiting)} mints are waiting for a block; ${fmtN(left)} are left.${slots ? " Each needs its own slot, so a late one never pays." : ""}`);
+  }
+  let mintWatch = null; // the Mint panel on show: a page's mint proposal, once sent, is watched by it too
+  function mintPanel(lid, stale) {
+    const box = h("div", { class: "b-mint" }, h("h4", {}, "Mint"), h("p", { class: "faint" }, "Reading the launch…"));
+    // After a Send: ask every 15 s whether a block took the mint, then draw the panel again (yours, left, minted).
+    const watch = (id) => {
+      const t0 = Date.now();
+      const tick = setInterval(async () => {
+        if (stale() || !box.isConnected || Date.now() - t0 > 3 * 3600e3) return clearInterval(tick);
+        try { await api("arcade.mint_of", { id }); clearInterval(tick); load(); } catch { /* not in a block yet */ }
+      }, 15000);
+    };
+    mintWatch = watch;
+    const load = () => (async () => {
+      let t, me = null;
+      try { t = await api("arcade.launch_info", { launch: lid }); } catch (e) { box.replaceChildren(h("h4", {}, "Mint"), h("p", { class: "faint" }, e.message)); return; }
+      try { me = (await api("arcade.names", {})).address; } catch { /* no ARCADE wallet here */ }
+      if (stale()) return;
+      const left = t.supply - t.minted, next = (t.tip || 0) + 1;
+      const shut = t.start != null && next < t.start ? `opens at block ${fmtN(t.start)}` : t.end != null && next > t.end ? `closed at block ${fmtN(t.end)}` : null;
+      // No "next item": the block picks one from those left. A few of those left, to show what's in it.
+      const pics = h("div", { class: "b-mint-mine" });
+      for (const n of (t.sample || []).slice(0, 6)) { const d = h("div", { class: "b-mint-pic small" }); pics.append(d); drawItem(d, t.items, n); }
+      const msg = h("p", { class: "faint" });
+      const review = h("div", { class: "b-mint-review" });
+      // At the per-address limit (held; the arcade also counts its mints still waiting and refuses past it).
+      const full = !!(me && t.per && (t.mints || []).filter((x) => x.owner === me).length >= t.per);
+      const go = h("button", { class: "primary", disabled: left <= 0 || !!shut || !me || full }, left <= 0 ? "All minted" : shut ? `Minting ${shut}` : full ? `You hold ${t.per}, the most an address can` : `Mint one · ${units(t.price)}`);
+      go.onclick = async () => {
+        go.disabled = true; msg.textContent = "Building it…"; review.replaceChildren();
+        try {
+          const q = await api("arcade.mint", { launch: lid });
+          msg.textContent = "";
+          const send = h("button", { class: "primary" }, "Send"), no = h("button", {}, "Cancel");
+          review.replaceChildren(
+            h("div", {}, `One of ${fmtN(q.left)} left, picked by the block that takes it: nobody knows which until then`),
+            h("div", {}, `Pay ${units(q.price)} to `, h("span", { class: "mono", title: q.pay }, shortId(q.pay))),
+            h("div", { class: "faint" }, `Network fee about ${units(q.fee)} · the item comes to this arcade's wallet`),
+            crowd(q.waiting, q.left, t.slots),
+            q.slot != null ? h("div", { class: "faint" }, `Slot #${q.slot}: if another mint takes it first, this one is never mined and you pay nothing.`) : "",
+            h("div", { class: "b-mint-row" }, send, no));
+          no.onclick = () => { review.replaceChildren(); go.disabled = false; };
+          send.onclick = async () => {
+            send.disabled = no.disabled = true;
+            try {
+              const s = await api("arcade.mint", { launch: lid, send: true });
+              review.replaceChildren(h("div", {}, "Sent: ", h("span", { class: "mono", title: s.id }, shortId(s.id)), ". It's yours once a block takes it; this panel shows it then."));
+              watch(s.id);
+            } catch (e) { msg.textContent = e.message; send.disabled = no.disabled = false; }
+          };
+        } catch (e) { msg.textContent = e.message; go.disabled = false; }
+      };
+      const mine = (t.mints || []).filter((x) => me && x.owner === me);
+      const mineList = h("div", { class: "b-mint-mine" });
+      for (const x of mine.slice(0, 12)) { const d = h("div", { class: "b-mint-pic small" }); mineList.append(d); drawItem(d, t.items, x.n); }
+      box.replaceChildren(...[h("h4", {}, "Mint"),
+        h("div", { class: "faint" }, `${fmtN(t.minted)} of ${fmtN(t.supply)} minted · ${units(t.price)} each${t.per ? ` · at most ${t.per} an address` : ""}`),
+        h("div", { class: "faint" }, "Paid to ", h("span", { class: "mono", title: t.pay }, shortId(t.pay)), t.pay === t.by ? " (the maker)" : ""),
+        t.slots ? h("div", { class: "faint" }, "Slots: every mint spends its own pre-signed slot, so a late mint never pays.") : "",
+        crowd(t.waiting, left, t.slots), left > 0 && (t.sample || []).length ? [h("div", { class: "faint" }, `Some of the ${fmtN(left)} left (you get one the block picks):`), pics] : "", go, review, msg,
+        !me ? h("p", { class: "faint" }, "Minting needs this arcade's ARCADE wallet (ARCADE testnet installed here).") : "",
+        mine.length ? [h("div", { class: "faint" }, `Yours: ${mine.length}`), mineList] : ""].flat());
+    })();
+    load();
+    return box;
+  }
+
   // ---------- the chain notice ----------
   // Above every site page (not in All chains, where every chain is asked for on purpose): the chain its name is held on
   // (another chain's same name can be someone else's), every other chain its content came from, red when the site's
@@ -273,10 +377,22 @@
     };
     showLive(r.kind === "mirror" && r.mirror && r.mirror.allowed ? r.mirror : null);
     const box = h("div", { class: "b-notice", role: "note" },
-      h("span", {}, "Name held on ", h("b", {}, chainNames[ck] || ck), ". "),
+      h("span", {}, "Name held on ", h("b", {}, chainNames[ck] || ck), r.holder ? [" by ", h("span", { class: "mono", title: r.holder }, shortId(r.holder))] : "", ". "),
       h("span", { class: "faint" }, "The same name on another chain can be someone else's. "),
       liveNote, chips);
     const seen = new Set();
+    // Each collection the record lists, checked (sheet hash, pictures-only sheet, every item in range): green, yellow
+    // when a piece came only from the mesh, red with what is wrong.
+    for (const id of (Array.isArray(r.collections) ? r.collections : []).slice(0, 4)) {
+      const mark = h("span", { class: "chip b-mx" }, "checking the collection…");
+      chips.append(mark);
+      api("explorer.mx_check", { id }).then((c) => {
+        const what = c.title || "collection";
+        const say = c.trust === "red" ? `${what}: ${(c.problems || [])[0] || "doesn't check out"}` : `${what}: ${c.count != null ? fmtN(c.count) + " items, " : ""}checked`;
+        mark.replaceChildren(trustDot(c.trust, (c.problems || []).join("; ") || (c.trust === "green" ? "Sheet, manifest and items agree, read from the chain here" : "Agrees, but a piece came only from the mesh")), say);
+        if (c.trust === "red") mark.classList.add("b-red");
+      }).catch(() => mark.remove());
+    }
     return {
       box,
       used: async () => {
@@ -415,6 +531,110 @@
     await load(true);
   }
 
+  // ---------- proposals (a page asks to mint or pay: the site kit's docs/PARTS.md "Proposals") ----------
+  // Only from the frame shown here, one open at a time, dropped when the Browser goes elsewhere. The card is in the
+  // Browser's own side panel, built by the arcade from the chain (proposal.review), never from the page's words; the
+  // page hears back only {ok, txid} or {ok: false, error}, never an address or a balance.
+  const PROP_SEND_DELAY = 1000, PROP_QUIET = 5000;
+  const coinStr = /^\d{1,10}(\.\d{1,8})?$/;
+  // "1.5" -> "150000000" (exact: no floating point).
+  const toSats = (a) => { const [i, f = ""] = a.split("."); return (BigInt(i) * 100000000n + BigInt((f + "00000000").slice(0, 8))).toString(); };
+  function proposalOf(d) {
+    if (!d || typeof d !== "object" || d.arcade !== "propose" || d.v !== 1 || !Number.isSafeInteger(d.seq)) return null;
+    const str = (x, max) => typeof x === "string" && x.length <= max ? x : null;
+    const chain = str(d.chain, 24), label = str(d.label, 80);
+    if (!chain || !/^[a-z0-9]+$/.test(chain)) return null;
+    if (d.kind === "mint" && typeof d.launch === "string" && IID.test(d.launch)) return { seq: d.seq, kind: "mint", chain, launch: d.launch.toLowerCase(), label };
+    if (d.kind === "pay" && str(d.to, 120) && /^[A-Za-z0-9]+$/.test(d.to) && typeof d.amount === "string" && coinStr.test(d.amount) && toSats(d.amount) !== "0")
+      return { seq: d.seq, kind: "pay", chain, to: d.to, amount: d.amount, sats: toSats(d.amount), label };
+    return null;
+  }
+  // The reply: only to the window that asked, only while it is still the page shown, and only these fields.
+  function replyTo(src, seq, ok, txidOrError) {
+    const f = root.querySelector("iframe.b-frame");
+    if (!f || f.contentWindow !== src) return;
+    try { src.postMessage(ok ? { arcade: "propose", seq, ok: true, txid: String(txidOrError || "") } : { arcade: "propose", seq, ok: false, error: String(txidOrError || "declined") }, "*"); } catch { /* gone */ }
+  }
+  function dropProposal() {
+    if (!prop) return;
+    prop.card.remove();
+    prop = null;
+  }
+  function proposalCard(src, q) {
+    const card = h("div", { class: "b-mint b-prop" }, h("h4", {}, q.kind === "mint" ? "The page asks you to mint" : "The page asks you to pay"),
+      h("p", { class: "faint" }, "Checking it against the chain…"));
+    const me = { card, src, seq: q.seq };
+    prop = me;
+    const done = (ok, what) => { if (prop !== me) return; replyTo(src, q.seq, ok, what); dropProposal(); };
+    const req = { chain: q.chain, kind: q.kind };
+    if (q.kind === "mint") req.launch = q.launch; else { req.to = q.to; req.amount = q.sats; }
+    if (pageSite) { req.site = pageSite.name; if (pageSite.chain) req.site_chain = pageSite.chain; }
+    const info = $("b-info");
+    info.prepend(card);
+    $("b-body")?.classList.remove("noinfo");
+    (async () => {
+      let r;
+      try { r = await api("proposal.review", req); } catch (e) {
+        if (prop !== me) return;
+        const close = h("button", {}, "Close");
+        close.onclick = () => done(false, "refused");
+        card.replaceChildren(card.firstChild, h("p", {}, e.message || String(e)), h("div", { class: "b-mint-row" }, close));
+        return;
+      }
+      if (prop !== me) return;
+      const unit = r.unit || q.chain;
+      const amt = (v) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${unit}`;
+      const site = r.site || {};
+      const who = site.name
+        ? h("div", {}, h("b", {}, site.name), " on ", h("span", { class: "chip" }, site.chain || "?"),
+            site.holder ? [" · held by ", h("span", { class: "mono", title: site.holder }, shortId(site.holder))] : "")
+        : h("div", { class: "faint" }, "A page with no site name (an inscription).");
+      const outs = (r.outputs || []).map((o) => h("div", { class: "b-prop-out" },
+        h("span", {}, o.n == null ? o.what : `${amt(o.value)} — ${o.what}`),
+        o.address ? h("span", { class: "mono faint", title: o.address }, " " + shortId(o.address)) : ""));
+      const checks = (r.checks || []).map((c) => vouchLine(c.level, c.text));
+      const send = h("button", { class: "primary", disabled: true }, r.level === "red" ? "Would pay but not count" : r.can_send ? (q.kind === "mint" ? "Mint" : "Pay") : "Can't send from here");
+      const no = h("button", {}, "Decline");
+      const msg = h("p", { class: "faint" });
+      // After a decline the page can't put another card up for a few seconds (no card loop to wear the person down).
+      no.onclick = () => { propQuiet = Date.now() + PROP_QUIET; done(false, "declined"); };
+      // Send wakes a second after the card appears: no click aimed at the page lands on it.
+      if (r.can_send && r.level !== "red") setTimeout(() => { if (prop === me) send.disabled = false; }, PROP_SEND_DELAY);
+      send.onclick = async () => {
+        send.disabled = no.disabled = true; msg.textContent = "Signing with this arcade's wallet…";
+        try {
+          const s = await api("proposal.send", { ...req, client_ref: "prop-" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36) });
+          if (prop !== me) return;
+          replyTo(src, q.seq, true, s.txid);
+          if (q.kind === "mint" && s.txid && mintWatch && /^arc/.test(q.chain || "arctest")) mintWatch(s.txid + "i0");
+          card.replaceChildren(card.firstChild, h("div", {}, "Sent: ", h("span", { class: "mono", title: s.txid || "" }, shortId(s.txid || "")),
+            q.kind === "mint" ? ". The item is yours once a block takes it." : "."));
+          prop = null;
+          setTimeout(() => card.remove(), 15000);
+        } catch (e) { if (prop !== me) return; msg.textContent = e.message || String(e); replyTo(src, q.seq, false, "failed"); no.disabled = false; no.textContent = "Close"; no.onclick = () => dropProposal(); }
+      };
+      card.replaceChildren(...[card.firstChild,
+        q.label ? h("div", { class: "faint" }, "The page's words (not checked): ", h("i", {}, q.label)) : "",
+        h("div", { class: "faint" }, "Who asks"), who,
+        h("div", {}, "On ", h("b", {}, r.chain_name || r.chain), q.kind === "pay" ? ` · pay ${q.amount} ${unit}` : r.price != null ? ` · price ${amt(r.price)}` : ""),
+        r.gets ? h("div", {}, h("b", {}, "You get: "), r.gets) : "",
+        outs.length ? [h("div", { class: "faint" }, "What would be sent"), ...outs] : "",
+        r.fee != null ? h("div", { class: "faint" }, `Network fee about ${amt(r.fee)}`) : "",
+        h("div", { class: "b-prop-checks" }, ...checks),
+        r.why ? h("div", { class: "b-mint-warn" + (r.level === "red" ? " red" : "") }, r.why) : "",
+        h("div", { class: "b-mint-row" }, send, no), msg].flat());
+    })();
+  }
+  window.addEventListener("message", (ev) => {
+    const f = root.querySelector("iframe.b-frame");
+    if (!f || ev.source !== f.contentWindow || !ev.data || ev.data.arcade !== "propose") return;
+    const q = proposalOf(ev.data);
+    if (!q) { if (Number.isSafeInteger(ev.data.seq)) replyTo(ev.source, ev.data.seq, false, "bad proposal"); return; }
+    if (prop && !prop.card.isConnected) prop = null;   // its panel was redrawn
+    if (prop || Date.now() < propQuiet) { replyTo(ev.source, q.seq, false, "busy"); return; }
+    proposalCard(ev.source, q);
+  });
+
   // A site's own links (a kit like the .dgb sites' asks with postMessage({arcadeBrowse: "name.ending/path"})): only from
   // the page shown here, only a name or an inscription id, and it goes through the address bar like a typed one.
   window.addEventListener("message", (ev) => {
@@ -432,5 +652,5 @@
 
   // Opening the tab: home the first time, else where it was. Others open it at an address with window.arcadeBrowse.go.
   document.querySelector('nav button[data-tab="browse"]')?.addEventListener("click", () => { if (cur === null) go(""); });
-  window.arcadeBrowse = { go: (addr) => { document.querySelector('nav button[data-tab="browse"]')?.click(); return go(addr); } };
+  window.arcadeBrowse = { drawItem, go: (addr) => { document.querySelector('nav button[data-tab="browse"]')?.click(); return go(addr); } };
 })();

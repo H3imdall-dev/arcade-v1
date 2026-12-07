@@ -1918,6 +1918,13 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
     for ix in home_indexers(p) {
         node.chain.add_indexer(p.chain_no, ix).map_err(db_err)?;
     }
+    // .arcade names, sites, deploys, launches and mints over Arcade inscriptions (arcade_ledger::inscnames): it reads
+    // the ledger's rows of each block, so it is added after the ledger (a live block reaches it second) and walked in
+    // the ledger's own thread once the ledger is caught up (never ahead of it).
+    let insc_names: Option<&'static str> = arcade_ledger::inscnames::runs_on(p).then(|| arcade_chaindb::Indexer::name(&arcade_ledger::inscnames::InscNamesIndexer));
+    if insc_names.is_some() {
+        node.chain.add_indexer(p.chain_no, Arc::new(arcade_ledger::inscnames::InscNamesIndexer)).map_err(db_err)?;
+    }
     {
         // Walked over the blocks stored before it was added (a short pass: the chain is young), in the background.
         let n = node.clone();
@@ -1939,7 +1946,7 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
         std::thread::Builder::new()
             .name("arc ledger walk".into())
             .spawn(move || {
-                for name in ledger_names {
+                for name in ledger_names.into_iter().chain(insc_names) {
                     walk_index(&n, p, name);
                 }
             })

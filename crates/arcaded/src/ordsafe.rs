@@ -34,7 +34,7 @@
 //! could spend one. Now [`verdicts`] knows them too, wherever `arcnames::runs_on` (see [`item_verdicts`]): a coin
 //! the names index here says carries an item is held; a coin that index can't speak for (ARCADE only borrowed, its
 //! own copy still behind the coin, a waiting transaction this arcade can't see) is unknown, and stays out when it is
-//! small, as above. Only `arcade.name_send` spends an item coin.
+//! small, as above. Only `arcade.name_send` (and `arcade.item_send`, for one item alone on its coin) spends an item coin.
 //!
 //! **Dunes** (Dogecoin, docs/DUNES.md) live on coins too: a plain send of a coin holding dunes hands them to
 //! whoever gets the coin's value. So on Dogecoin a coin is also left out when it holds dunes, as this arcade's dunes

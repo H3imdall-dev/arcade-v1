@@ -224,8 +224,8 @@ fn chains(node: &Node) -> Vec<&'static ChainParams> {
         .copied()
         .filter(|p| here.iter().any(|h| h.chain_no == p.chain_no) || !crate::shares::index_holders(node, p.net, "names").is_empty())
         .collect();
-    // .arcade names (ARCADE testnet, its index here: arcade_ledger::arcnames).
-    out.extend(arc_names_chain());
+    // .arcade names (ARCADE testnet): over Arcade inscriptions (arcade_ledger::inscnames), or the retired items.
+    out.extend(arc_names_chain().or_else(insc_names_chain));
     out.sort_by_key(|p| p.net != MESH_NET);
     out
 }
@@ -233,7 +233,13 @@ fn chains(node: &Node) -> Vec<&'static ChainParams> {
 /// The ARCADE chain when this arcade runs its own copy, and so indexes its .arcade names (ARCADE testnet only). Read
 /// from that index even while a borrowed copy answers for the chain (a restart, a short catch-up).
 pub fn arc_names_chain() -> Option<&'static ChainParams> {
-    crate::arcsvc::defined().filter(|p| arcade_ledger::arcnames::runs_on(p) && crate::arcsvc::runs(p))
+    crate::arcsvc::defined().filter(|p| arcade_ledger::arcnames::runs_on(p) && arcade_ledger::arcnames::shown(p) && crate::arcsvc::runs(p))
+}
+
+/// The ARCADE chain when this arcade runs its own copy and reads .arcade names over Arcade inscriptions
+/// (arcade_ledger::inscnames): Browse lists it and asks it for .arcade names.
+pub fn insc_names_chain() -> Option<&'static ChainParams> {
+    crate::arcsvc::defined().filter(|p| arcade_ledger::inscnames::runs_on(p) && crate::arcsvc::runs(p))
 }
 
 /// A .arcade index item's (content type, bytes): an inline item's body, or a blob item's bytes (fetched from linked
@@ -255,6 +261,116 @@ fn arcade_item(node: &Node, id: &str) -> Option<(String, Vec<u8>)> {
         eprintln!("content {id}: its gzipped blob is damaged or undoes to more than {GUNZIP_MOST} bytes: not served");
         None
     })?))
+}
+
+// ---------------- deploys (v2): blocks served in place ----------------
+//
+// A name's site is its newest deploy that counts (arcade_ledger::inscnames). /site/<chain>/<name>/<path> looks <path>
+// up in the deploy's map (an exact path; a path ending "/" or empty takes index.html under it, "/" the entry), then in
+// its mounts (a prefix → another deploy, pinned by id, at most MOUNT_DEPTH deep, no loops), and answers the block's
+// bytes with its content type, at that path: a page's relative links stay inside the site. The /site/ answer keeps
+// CONTENT_CSP (sandboxed scripts, 'self' only, no connections).
+
+const MOUNT_DEPTH: usize = 4;
+
+/// A deploy's JSON (an Arcade inscription, by id).
+fn deploy_json(node: &Node, p: &ChainParams, id: &str) -> Option<Value> {
+    let c = arcade_ledger::content::content(&node.chain, p, &arcade_ledger::inscnames::norm(id)).ok()?;
+    let v: Value = serde_json::from_slice(&c.bytes).ok()?;
+    (v["p"] == "deploy" && v["v"] == 2).then_some(v)
+}
+
+/// The block id `path` means in deploy `d` (and its mounts).
+fn deploy_lookup(node: &Node, p: &ChainParams, d: &Value, path: &str, seen: &mut Vec<String>) -> Option<String> {
+    let map = d["map"].as_object();
+    let want = if path.is_empty() || path == "/" { d["entry"].as_str().unwrap_or("/index.html").to_string() } else { path.to_string() };
+    let tries = if want.ends_with('/') { vec![format!("{want}index.html")] } else { vec![want.clone(), format!("{want}.html"), format!("{want}/index.html")] };
+    for t in &tries {
+        if let Some(id) = map.and_then(|m| m.get(t.as_str())).and_then(|v| v.as_str()) {
+            return Some(id.to_string());
+        }
+    }
+    if seen.len() >= MOUNT_DEPTH {
+        return None;
+    }
+    // The longest mount prefix that holds the path.
+    let mut mounts: Vec<(&String, &Value)> = d["mount"].as_object().map(|m| m.iter().collect()).unwrap_or_default();
+    mounts.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+    for (prefix, did) in mounts {
+        let (Some(rest), Some(did)) = (want.strip_prefix(prefix.trim_end_matches('/')), did.as_str()) else { continue };
+        let did = arcade_ledger::inscnames::norm(did);
+        if seen.contains(&did) {
+            continue;
+        }
+        let Some(sub) = deploy_json(node, p, &did) else { continue };
+        seen.push(did);
+        let sub_path = if rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") };
+        if let Some(id) = deploy_lookup(node, p, &sub, &sub_path, seen) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// A content type the HTTP answer can carry (a fixed string), from what the block says or its path.
+fn served_type(ct: &str, path: &str) -> &'static str {
+    let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let by_path = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match (base.as_str(), by_path.as_str()) {
+        ("text/html", _) | ("", "html") | ("", "htm") => "text/html; charset=utf-8",
+        ("text/css", _) | ("", "css") => "text/css; charset=utf-8",
+        ("text/javascript" | "application/javascript", _) | ("", "js" | "mjs") => "text/javascript; charset=utf-8",
+        ("application/json", _) | ("", "json") => "application/json",
+        ("image/svg+xml", _) | ("", "svg") => "image/svg+xml",
+        ("image/png", _) | ("", "png") => "image/png",
+        ("image/jpeg", _) | ("", "jpg" | "jpeg") => "image/jpeg",
+        ("image/webp", _) | ("", "webp") => "image/webp",
+        ("image/gif", _) | ("", "gif") => "image/gif",
+        ("font/woff2", _) | ("", "woff2") => "font/woff2",
+        ("text/plain", _) | ("", "txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// /site/<chain>/<name>/<path> when the name's site is a deploy. None to fall back to the other sites (v1 records,
+/// coin chains' names).
+fn deploy_reply(node: &Node, chain: &str, address: &str) -> Option<Reply> {
+    let p = crate::arcsvc::defined().filter(|p| arcade_ledger::inscnames::runs_on(p) && crate::arcsvc::runs(p) && (chain == p.key || chain == p.net))?;
+    let (name, path) = match address.split_once('/') {
+        Some((n, rest)) => (n.to_ascii_lowercase(), format!("/{rest}")),
+        None => (address.to_ascii_lowercase(), "/".to_string()),
+    };
+    let site = arcade_ledger::inscnames::site(&node.chain, p.chain_no, &name)?;
+    if site["kind"] != "deploy" {
+        return None;
+    }
+    let Some(d) = deploy_json(node, p, site["id"].as_str()?) else {
+        return Some(reply_html(503, format!("<!doctype html><meta charset=utf-8><p>{}'s deploy can't be read here yet.</p>", esc(&name))));
+    };
+    let mut seen = vec![arcade_ledger::inscnames::norm(site["id"].as_str()?)];
+    let Some(id) = deploy_lookup(node, p, &d, &path, &mut seen) else {
+        return Some(reply_html(404, format!("<!doctype html><meta charset=utf-8><p>{} has no {} in its deploy.</p>", esc(&name), esc(&path))));
+    };
+    // The block: an Arcade inscription (by txid), else a blob (by its id).
+    let (ct, bytes) = match arcade_ledger::content::content(&node.chain, p, &arcade_ledger::inscnames::norm(&id)) {
+        Ok(c) => (c.content_type, c.bytes),
+        Err(_) => {
+            let bid: Option<[u8; 32]> = hex::decode(id.trim()).ok().and_then(|b| b.try_into().ok());
+            match bid.and_then(|bid| crate::arcblob::view(&bid).map(|b| (bid, b))) {
+                Some((bid, b)) if crate::arcblob::gzipped(&bid) => (String::new(), gunzip_capped(&b, GUNZIP_MOST)?),
+                Some((_, b)) => (String::new(), b),
+                None => return Some(reply_html(502, format!("<!doctype html><meta charset=utf-8><p>{} ({}) isn't readable here yet.</p>", esc(&path), esc(&id)))),
+            }
+        }
+    };
+    // A checked hash, when the deploy gives one.
+    if let Some(want) = d["sha256"].get(path.as_str()).and_then(|v| v.as_str()) {
+        let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        if !got.eq_ignore_ascii_case(want) {
+            return Some(reply_html(502, format!("<!doctype html><meta charset=utf-8><p>{} doesn't match the hash its deploy gives.</p>", esc(&path))));
+        }
+    }
+    Some(Reply { code: 200, ctype: served_type(&ct, &path), location: None, body: bytes })
 }
 
 /// The most a gzipped blob item may undo to (review of PR 98, 2026-12-06: a few kB of zeros gzipped undo to
@@ -523,12 +639,23 @@ fn any_site(node: &Node, address: &str, chain: &str) -> (u16, Value, Option<site
     out["claim"] = said["claim"].clone();
     // Another arcade's word (holder, claim and record alike) is told as such.
     out["looked_up_by"] = looked_up_by(said);
+    // A deploy (v2, over Arcade inscriptions): its files are served in place under /site/ (deploy_reply), by path.
+    if said["site"]["kind"] == "deploy" {
+        out["chain_key"] = json!(p.key);
+        out["kind"] = json!("deploy");
+        out["deploy"] = said["site"]["id"].clone();
+        out["history"] = said["history"].clone();
+        out["url"] = json!(format!("/site/{}/{}{path}", quote(p.net), quote(&name)));
+        return (200, out, None);
+    }
     if said["page"].is_null() {
         out["detail"] = json!(format!("{name} has no site yet."));
         return (404, out, None);
     }
     let pages = page_fields(&mut out, &said["page"]);
     out["chains_declared"] = said["page"]["chains"].clone();
+    out["collections"] = said["page"]["collections"].clone();
+    out["launch"] = said["page"]["launch"].clone();
     out["chain_key"] = json!(p.key);
     // A live mirror on "/" covers every path: live first, the record's own page of that path as the fallback.
     let mut page = pages.get(&path).and_then(sites::Page::from_json);
@@ -605,6 +732,10 @@ pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     }
     if cmd == "explorer.browse_used" {
         return Ok(json!({"chains": used_since(num("since", 0)), "now": now_ms()}));
+    }
+    if cmd == "explorer.mx_check" {
+        let id = req["id"].as_str().ok_or("id required (a matrix collection's items table or manifest)")?;
+        return Ok(mx_check(node, id));
     }
     if cmd == "explorer.browse_sites" && req["chains_only"] == true {
         // The Browser's chain drop-down at once, without waiting for every chain's directory.
@@ -862,6 +993,10 @@ pub fn route(node: &Node, path: &str, q: &Map<String, Value>) -> Option<Reply> {
     if let Some(rest) = path.strip_prefix("/site/") {
         let (chain, address) = rest.split_once('/').unwrap_or((rest, ""));
         let chain = decode(chain);
+        // A name whose site is a deploy (v2, over Arcade inscriptions): its files served in place, by path.
+        if let Some(r) = deploy_reply(node, &chain, &decode(address)) {
+            return Some(r);
+        }
         let (code, out, page) = any_site(node, &decode(address), &chain);
         let head = "<!doctype html><meta charset=utf-8>";
         // The path as asked (a live site's paths can differ in case), for a mirror.
@@ -1154,6 +1289,90 @@ const SAID_SECS: u64 = 300;
 /// text up to 64 KB): one arcade's is served with a yellow mark, arcades that disagree get nothing.
 pub fn content(node: &Node, id: &str, ask: bool) -> Option<(String, Vec<u8>, Vouched)> {
     content_at(node, id, ask, 0)
+}
+
+/// A matrix collection checked as the site kit's docs/MATRIX.md §5 says (the Browser's mark beside a page that shows
+/// one): the manifest's sha256 is its sheet's, the sheet is pictures only (no script, nothing loaded from elsewhere),
+/// every item names cells the manifest has, no two items are the same, and there are `supply`. Green when all hold
+/// and every piece was read from a chain here; yellow when a piece came only from the mesh; red with the problems.
+pub fn mx_check(node: &Node, id: &str) -> Value {
+    use sha2::Digest;
+    let mut problems: Vec<String> = Vec::new();
+    let mut only_mesh = false;
+    let mut read = |id: &str, what: &str, problems: &mut Vec<String>| -> Option<(String, Vec<u8>)> {
+        match content_at(node, id, true, 0) {
+            Some((ct, b, v)) => {
+                only_mesh |= !matches!(v, Vouched::Chain);
+                Some((ct, b))
+            }
+            None => {
+                problems.push(format!("its {what} ({id}) can't be read here"));
+                None
+            }
+        }
+    };
+    let json_of = |b: &[u8]| serde_json::from_slice::<Value>(b).ok();
+    let mut out = json!({"id": id});
+    let first = read(id, "items table or manifest", &mut problems).and_then(|(_, b)| json_of(&b));
+    let (table, manifest_id) = match first.as_ref().map(|v| (v["p"].as_str(), v)) {
+        Some((Some("matrix-items"), v)) => (Some(v.clone()), v["c"].as_str().map(String::from)),
+        Some((Some("matrix"), _)) => (None, Some(id.to_string())),
+        _ => {
+            problems.push("it isn't a matrix items table or manifest".into());
+            (None, None)
+        }
+    };
+    let man = manifest_id.as_deref().and_then(|m| read(m, "manifest", &mut problems)).and_then(|(_, b)| json_of(&b)).filter(|m| m["p"] == "matrix");
+    if manifest_id.is_some() && man.is_none() && problems.is_empty() {
+        problems.push("its manifest isn't a matrix manifest".into());
+    }
+    if let Some(m) = &man {
+        out["manifest"] = json!(manifest_id);
+        out["title"] = m["title"].clone();
+        out["supply"] = m["supply"].clone();
+        out["layers"] = json!(m["layers"].as_array().map(|l| l.len()).unwrap_or(0));
+        out["license"] = m["license"].clone();
+        if let Some(sheet_id) = m["sheet"].as_str() {
+            out["sheet"] = json!(sheet_id);
+            if let Some((ct, b)) = read(sheet_id, "sheet", &mut problems) {
+                if m["sha256"].as_str() != Some(hex::encode(sha2::Sha256::digest(&b)).as_str()) {
+                    problems.push("the sheet isn't the one the manifest's sha256 names".into());
+                }
+                let text = String::from_utf8_lossy(&b).to_lowercase();
+                if ct.contains("svg") && (text.contains("<script") || text.contains("<foreignobject") || text.contains(" on") && text.contains("=\"javascript:")) {
+                    problems.push("the sheet carries a script: a sheet is pictures only".into());
+                }
+                if ct.contains("svg") && text.match_indices("href=\"").any(|(i, _)| !text[i + 6..].starts_with("data:") && !text[i + 6..].starts_with('#')) {
+                    problems.push("the sheet loads something from outside itself".into());
+                }
+            }
+        } else {
+            problems.push("the manifest names no sheet".into());
+        }
+        if let Some(t) = &table {
+            out["items"] = json!(id);
+            let sizes: Vec<usize> = m["layers"].as_array().map(|l| l.iter().map(|x| x["traits"].as_array().map(|t| t.len()).unwrap_or(0)).collect()).unwrap_or_default();
+            let rows = t["t"].as_array().cloned().unwrap_or_default();
+            let mut seen = std::collections::HashSet::new();
+            let mut bad = 0usize;
+            for r in &rows {
+                let cells: Vec<i64> = r.as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
+                if cells.len() != sizes.len() || cells.iter().zip(&sizes).any(|(c, s)| *c < -1 || *c >= *s as i64) || !seen.insert(cells) {
+                    bad += 1;
+                }
+            }
+            if bad > 0 {
+                problems.push(format!("{bad} of {} items name cells the manifest hasn't, or repeat an item", rows.len()));
+            }
+            if m["supply"].as_u64().is_some_and(|s| s != rows.len() as u64) {
+                problems.push(format!("{} items, but the manifest says {}", rows.len(), m["supply"]));
+            }
+            out["count"] = json!(rows.len());
+        }
+    }
+    out["trust"] = json!(if !problems.is_empty() { "red" } else if only_mesh { "yellow" } else { "green" });
+    out["problems"] = json!(problems);
+    out
 }
 
 fn content_at(node: &Node, id: &str, ask: bool, depth: u32) -> Option<(String, Vec<u8>, Vouched)> {

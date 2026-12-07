@@ -308,6 +308,8 @@ struct Top {
     name: Option<Value>,
     pages: Option<Members>,
     chains: Option<Value>,
+    collections: Option<Value>,
+    launch: Option<Value>,
 }
 
 impl<'de> serde::Deserialize<'de> for Top {
@@ -319,13 +321,15 @@ impl<'de> serde::Deserialize<'de> for Top {
                 f.write_str("a JSON object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Top, A::Error> {
-                let mut top = Top { p: None, name: None, pages: None, chains: None };
+                let mut top = Top { p: None, name: None, pages: None, chains: None, collections: None, launch: None };
                 while let Some(key) = m.next_key::<String>()? {
                     match key.as_str() {
                         "p" => top.p = Some(m.next_value()?),
                         "name" => top.name = Some(m.next_value()?),
                         "pages" => top.pages = Some(m.next_value()?),
                         "chains" => top.chains = Some(m.next_value()?),
+                        "collections" => top.collections = Some(m.next_value()?),
+                        "launch" => top.launch = Some(m.next_value()?),
                         _ => {
                             m.next_value::<Value>()?;
                         }
@@ -345,6 +349,10 @@ pub struct Record {
     pub pages: Vec<(String, Page)>,
     /// The chains its pages load content from, as its maker declares them (chain keys; the Browser marks any other).
     pub chains: Vec<String>,
+    /// Matrix collections its pages show (manifest ids): the Browser checks each (sheet hash, cells in range).
+    pub collections: Vec<String>,
+    /// A launch its holder offers (docs/PIPELINE.md §2 in the site kit): the Browser shows a Mint panel beside the page.
+    pub launch: Option<String>,
 }
 
 impl Record {
@@ -397,7 +405,10 @@ pub fn parse(body: &[u8]) -> Option<Record> {
             chains.push(c);
         }
     }
-    counts.then_some(Record { name, pages, chains })
+    let collections: Vec<String> = top.collections.as_ref().and_then(|c| c.as_array()).into_iter().flatten().filter_map(|c| c.as_str())
+        .map(|c| c.trim().to_lowercase()).filter(|c| is_inscription_id(c)).take(CHAINS_MAX).collect();
+    let launch = top.launch.as_ref().and_then(|l| l.as_str()).map(|l| l.trim().to_lowercase()).filter(|l| is_inscription_id(l));
+    counts.then_some(Record { name, pages, chains, collections, launch })
 }
 
 /// Python's str.splitlines().
@@ -526,7 +537,7 @@ pub fn record(db: &ChainDb, p: &ChainParams, id: &str, name: Option<&str>, holde
     if meta["owner"].as_str() != Some(holder) {
         return None;
     }
-    Some(json!({"id": id, "number": meta["n"], "height": meta["h"], "name": rec.name, "pages": rec.pages_json(), "chains": rec.chains,
+    Some(json!({"id": id, "number": meta["n"], "height": meta["h"], "name": rec.name, "pages": rec.pages_json(), "chains": rec.chains, "collections": rec.collections, "launch": rec.launch,
                 "size": body.len(), "sha256": hex::encode(Sha256::digest(&body))}))
 }
 

@@ -942,6 +942,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "wallet.deny" => crate::walletsvc::deny(node, &s("id").ok_or("id required")?),
         "apps.owner" => Ok(crate::walletsvc::owner_identity(node, &s("page").ok_or("page required")?)),
         "apps.owner_send" => crate::walletsvc::owner_send(node, &s("page").ok_or("page required")?, &req["request"]),
+        "apps.owner_request" => crate::walletsvc::owner_request(node, &s("page").ok_or("page required")?, &s("id").ok_or("id required")?),
         "realtime.join" => {
             let who = s("member").filter(|m| !m.is_empty()).map(|m| (m, Some(req["cred"].clone()).filter(|c| !c.is_null())));
             let j = crate::realtime::join_as(node, &s("page").ok_or("page required")?, &s("game").unwrap_or_default(), &s("room").ok_or("room required")?, who)?;
@@ -1509,7 +1510,9 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "arc.genesis" => crate::arcgenesis::status(node),
         "arc.blob" => crate::arcsvc::blob(req),
         // .arcade names (ARCADE testnet only: crate::arcnamesvc).
-        "arcade.inscribe" | "arcade.name_claim" | "arcade.site_publish" | "arcade.name_send" | "arcade.names" | "arcade.item" => crate::arcnamesvc::handle(node, req["cmd"].as_str().unwrap_or(""), req),
+        "arcade.inscribe" | "arcade.name_claim" | "arcade.site_publish" | "arcade.name_send" | "arcade.names" | "arcade.item" | "arcade.launch" | "arcade.mint" | "arcade.launch_info" | "arcade.mint_of" | "arcade.item_send" => crate::arcnamesvc::handle(node, req["cmd"].as_str().unwrap_or(""), req),
+        "proposal.review" => crate::proposal::review(node, req),
+        "proposal.send" => crate::proposal::send(node, req),
         // Fog storage (rules version 5, crate::fogstore): the share kept by choice, and what the fog keeps here.
         "arc.keep" => crate::fogstore::api_keep(node, req),
         "arc.fog" => Ok(crate::fogstore::status()),

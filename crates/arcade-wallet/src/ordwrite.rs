@@ -319,12 +319,39 @@ pub fn doginal_from(
     dust: u64,
     time: u32,
 ) -> Result<Doginal, String> {
+    doginal_paying(p, key, keys, coins, change, ctype, body, to, postage, None, fee_per_kb, dust, time)
+}
+
+/// As [`doginal_from`], the last reveal also paying `pay` (value, script) in its output 1, after the inscription's
+/// output 0: a launch's mint on a coin chain pays the price in the transaction that finishes it (arcade_ledger::
+/// ordlaunch). The commit funds it with the rest, so the reveals still spend no other coins.
+#[allow(clippy::too_many_arguments)]
+pub fn doginal_paying(
+    p: &ChainParams,
+    key: &SecretKey,
+    keys: &[SecretKey],
+    coins: &[Utxo],
+    change: &[u8],
+    ctype: &str,
+    body: &[u8],
+    to: &[u8],
+    postage: u64,
+    pay: Option<(u64, &[u8])>,
+    fee_per_kb: u64,
+    dust: u64,
+    time: u32,
+) -> Result<Doginal, String> {
     let parts = partials(ctype.as_bytes(), body)?;
-    let fees = doginal_fees(p, ctype, body, postage, fee_per_kb)?;
+    let mut fees = doginal_fees(p, ctype, body, postage, fee_per_kb)?;
+    let price = pay.map(|(v, _)| v).unwrap_or(0);
+    if let (Some((_, script)), Some(last)) = (pay, fees.last_mut()) {
+        // The second output: its value, its script's length and the script.
+        *last += crate::tx::fee_for_size(p, 9 + script.len() as u64, fee_per_kb).max(1);
+    }
     let pk = PublicKey::from_secret_key(SECP256K1, key);
     let reds: Vec<Vec<u8>> = parts.iter().map(|x| redeem(&pk, x.len())).collect();
     let locks: Vec<Vec<u8>> = reds.iter().map(|r| arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(r))).collect();
-    let total = postage + fees.iter().sum::<u64>();
+    let total = postage + price + fees.iter().sum::<u64>();
     let commit = crate::tx::build_send_keys(p, &locks[0], total, keys, coins, change, fee_per_kb, dust, time)?;
     let vout = commit.outputs.iter().position(|o| o.script_pubkey == locks[0]).ok_or("the commit doesn't pay the first lock")? as u32;
     let mut prev = OutPoint { txid: commit.txid, vout };
@@ -332,14 +359,20 @@ pub fn doginal_from(
     let (mut reveals, mut txids) = (Vec::new(), Vec::new());
     for (i, part) in parts.iter().enumerate() {
         left -= fees[i];
-        let script = if i + 1 < parts.len() { locks[i + 1].clone() } else { to.to_vec() };
-        let raw = sign_partial(p, key, prev, part, &reds[i], vec![(left, script)], time)?;
+        let outs = if i + 1 < parts.len() {
+            vec![(left, locks[i + 1].clone())]
+        } else if let Some((v, script)) = pay {
+            vec![(left - v, to.to_vec()), (v, script.to_vec())]
+        } else {
+            vec![(left, to.to_vec())]
+        };
+        let raw = sign_partial(p, key, prev, part, &reds[i], outs, time)?;
         let txid = Tx::parse_with(&raw, &p.format).map_err(|e| e.to_string())?.txid;
         prev = OutPoint { txid, vout: 0 };
         reveals.push(raw);
         txids.push(txid);
     }
-    debug_assert_eq!(left, postage);
+    debug_assert_eq!(left, postage + price);
     Ok(Doginal { commit, reveals, txids, fees })
 }
 
@@ -533,6 +566,35 @@ mod doginal_tests {
         let r = Tx::parse_with(&g.reveals[0], &p.format).unwrap();
         assert_eq!(r.inputs[0].prevout.txid, g.commit.txid);
         assert_eq!(start(&r.inputs[0].script_sig, Dialect::Dogecoin).unwrap().2.body.as_slice(), b"hello".as_slice());
+    }
+
+    /// A launch's mint on a coin chain: the last reveal pays the inscription's postage in output 0 and the price in
+    /// output 1 (where arcade_ledger::ordlaunch looks); the commit funds both and every fee, so nothing is left over.
+    #[test]
+    fn a_paying_doginal_pays_the_price_in_its_last_reveal() {
+        let p = &arcade_chain::params::DIGIBYTE_MAIN;
+        let (key, seg) = (SecretKey::from_slice(&[8; 32]).unwrap(), SecretKey::from_slice(&[9; 32]).unwrap());
+        let h = arcade_ledger::address::hash160(&PublicKey::from_secret_key(SECP256K1, &seg).serialize());
+        let wpkh = arcade_ledger::address::p2wpkh_script(&h);
+        let coins = vec![Utxo { outpoint: OutPoint { txid: arcade_chain::Hash256([4; 32]), vout: 0 }, value: 900_000_000, script: wpkh.clone() }];
+        let own = coins_of(p, &key, 0).0;
+        let payee = arcade_ledger::address::p2pkh_script(&[7; 20]);
+        // Long enough for two reveals: the price rides through the first and is paid by the last.
+        let body = vec![b'x'; 4_000];
+        let g = doginal_paying(p, &key, &[key, seg], &coins, &wpkh, "application/json", &body, &own, 100_000, Some((100_000_000, &payee)), 1_000_000, 1_000, 0).unwrap();
+        assert!(g.reveals.len() >= 2);
+        let last = Tx::parse_with(g.reveals.last().unwrap(), &p.format).unwrap();
+        assert_eq!(last.outputs.len(), 2);
+        assert_eq!((last.outputs[0].value, &last.outputs[0].script_pubkey), (100_000, &own));
+        assert_eq!((last.outputs[1].value, &last.outputs[1].script_pubkey), (100_000_000, &payee));
+        let first = Tx::parse_with(&g.reveals[0], &p.format).unwrap();
+        assert_eq!(first.outputs.len(), 1, "only the last reveal pays");
+        let c = Tx::parse_with(&g.commit.raw, &p.format).unwrap();
+        let lock = c.outputs.iter().find(|o| o.script_pubkey != wpkh).unwrap().value;
+        assert_eq!(lock, 100_000 + 100_000_000 + g.fees.iter().sum::<u64>());
+        // Without a price it is the plain inscription.
+        let plain = doginal_paying(p, &key, &[key, seg], &coins, &wpkh, "application/json", &body, &own, 100_000, None, 1_000_000, 1_000, 0).unwrap();
+        assert_eq!(Tx::parse_with(plain.reveals.last().unwrap(), &p.format).unwrap().outputs.len(), 1);
     }
 }
 

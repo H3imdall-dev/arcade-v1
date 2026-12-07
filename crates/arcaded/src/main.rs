@@ -45,6 +45,7 @@ mod reposvc;
 mod relrepo;
 mod arcledger;
 mod arcnamesvc;
+mod proposal;
 mod asocial;
 mod arecord;
 mod arccode;

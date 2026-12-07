@@ -122,11 +122,11 @@ cmds! {
     "id.link_answer" Local "qr, send?" "The desktop app as the other device of a device link: an arcadelink:// text in. Without send: the site, the 6-digit number to compare with the new browser's and the @tag that would go. With send: the active account's 12 words sealed to the new browser's X25519 key (only it can open them) and sent to the arcade holding the link.";
     "id.box_put" Public "box, msg" "A sealed message for the other end of an ARCADE ID signing pairing (box: 32 hex characters only the two ends know; up to 16 waiting, 1,500,000 characters each, 64 MB in all boxes, ten minutes). This arcade only passes it on.";
     "id.box_take" Public "box" "Everything waiting in a box, oldest first; the box is emptied.";
-    "id.sign_pair" Local "qr, send?" "Pair a website with this app so it can ask the app to sign (an arcadesign:// code in). Without send: the site, the 6-digit number to compare and the account, its Dogecoin address and its address on the chain its @tag is on, ARCADE (home). With send: paired; the site learns both keys (address, pubkey; home: {chain, address, pubkey}). The words never leave the app.";
+    "id.sign_pair" Local "qr, send?" "Pair a website with this app so it can ask the app to sign (an arcadesign:// code in; c=<chain keys> asks for addresses on those chains, v=2 binds messages to chain and site). Without send: the site, the 6-digit number to compare, the account, its Dogecoin address, its home (@tag) address and the chains asked for. With send: paired; the site learns those keys (address, pubkey; home: {chain, address, pubkey}; chains: {key: {address, pubkey, prefix}}; signs: every chain it may ask for). The words never leave the app.";
     "id.sign_sites" Local "" "Websites paired with this app for signing.";
     "id.sign_forget" Local "id" "Unpair a website.";
-    "id.sign_pending" Local "" "What paired websites are asking this app to sign: a message, a PSBT, or several PSBTs signed together, each with the coins it signs, every output, the fee and whether a signed coin carries an inscription. Signed: the account's own P2PKH coins and, only when named in inputToSign with ALL, an inscription reveal (a P2SH coin whose redeem script, carried in the PSBT, is a D:// style lock ending OP_CODESEPARATOR + the account's P2PKH; left as a partial signature).";
-    "id.sign_decide" Local "id, ok" "Sign a waiting request (ok: true) or say no; the website gets the answer. The Dogecoin key signs unless the request names key \"home\" or the chain its @tag is on, ARCADE (chain): then the account's key there (messages with ARCADE's prefix; a PSBT's coins must be on that chain).";
+    "id.sign_pending" Local "" "What paired websites are asking this app to sign: a message, a PSBT, several PSBTs signed together, or addresses on more chains, each with its chain, the coins it signs, every output, the fee, a trust colour (caution: green checked unspent on that chain here, yellow this arcade can't read that chain, red not found) and whether a signed coin carries an inscription. Signed: the account's own P2PKH coins on the named chain and, only when named in inputToSign with ALL, an inscription reveal (a P2SH coin whose redeem script, carried in the PSBT, is a D:// style lock ending OP_CODESEPARATOR + the account's P2PKH; left as a partial signature).";
+    "id.sign_decide" Local "id, ok" "Sign a waiting request (ok: true) or say no; the website gets the answer. The key is the named chain's own wallet key (chain: <key>, key: \"home\" or \"doge\"; nothing named: Dogecoin). Messages use that chain's prefix and are bound to chain and site (answer: signature, address, chain, prefix, signed, form) unless the site asks for legacy or is an old one.";
     "id.answer" Local "code, chain?, send?" "Sign in to a Digi-ID site with this arcade's wallet (the active account), as a phone wallet such as Coinomi does: a digiid:// code in. Without send: the site's name, where the answer goes and this wallet's key for that site (SLIP-0013, never a key that holds coins; the same one the web wallet makes from the same words), to show first. With send: signed and sent to the site. chain: dgb (Digi-ID, the default) or another chain this wallet holds (ARCADE ID).";
     "id.relay" Public "uri, address, signature, chain?" "A website's user signed a Digi-ID code in the browser; the site's server passes the answer here and the arcade sends it to the code's site (a page may not post to another site; a server may). Only a well-formed code, signed by that address, once, and only to a public internet address (never this computer or its network; no redirects).";
     "vault.put" Public "tag, address, pubkey, blob, signature" "Password accounts: keep @tag's sealed record here (the 12 words sealed under the password in the browser: {kdf: PBKDF2-SHA512, iterations, salt, nonce, sealed}; nothing here can open it). address = the one @tag names on chain, or for a free @tag an address on the chain @tags are kept on, ARCADE (kept as a reservation, first come, until a claim on chain; a claim by anybody else ends it); signature = its Core signmessage (ARCADE's prefix) over \"ARCADE vault @tag address pubkey sha256\", sha256 of the record as {kdf, iterations, salt, nonce, sealed} JSON. Replaces an older one.";
@@ -270,10 +270,17 @@ cmds! {
     "arc.fog" Read "" "Fog storage here: what it holds (own, kept, viewed), the segments it keeps, those short of copies on the network, warnings.";
     "arcade.inscribe" Wallet "content_type, text | hex, send?, client_ref?" "ARCADE testnet only: an inline item (at most 1,000 bytes) in a transaction, on a new coin of this wallet (docs/ARCADENAMES.md). Without send, the transaction it would send. Answers {id, txid, fee, sent}. client_ref (with send): as for ledger.item_open.";
     "arcade.name_claim" Wallet "name, send?, client_ref?" "ARCADE testnet only: claim a .arcade name ({\"p\":\"dns\",\"op\":\"reg\"}); the first claim in chain order wins. Refused when it is taken or being claimed. client_ref (with send): as for ledger.item_open.";
-    "arcade.site_publish" Wallet "name, pages, chains?, send?, client_ref?" "ARCADE testnet only: a {\"p\":\"mesh\"} site record for a .arcade name this wallet holds (pages as on any chain: text, {html}, {id}, {app}, {mirror}; chains: the chains its pages load from). client_ref (with send): as for ledger.item_open.";
+    "arcade.site_publish" Wallet "name, pages, chains?, collections?, launch?, send?, client_ref?" "ARCADE testnet only: a {\"p\":\"mesh\"} site record for a .arcade name this wallet holds (pages as on any chain: text, {html}, {id}, {app}, {mirror}; chains: the chains its pages load from). client_ref (with send): as for ledger.item_open.";
     "arcade.name_send" Local "name, to, send?, client_ref?" "ARCADE testnet only: send a .arcade name to an ARCADE address: its coin as the first input, that coin's value to the first output. Refused when the coin is worth more than a name's coin or carries anything besides the name. client_ref (with send): as for ledger.item_open.";
     "arcade.names" Read "address?" "ARCADE testnet only: the .arcade names an address (this wallet's, by default) holds.";
     "arcade.item" Read "id" "ARCADE testnet only: one .arcade index item: content type, kind (in: inline, blob), holder, coin, height, number.";
+    "arcade.launch" Local "manifest, items, supply, price, pay?, per?, start?, end?, slots?, send?, client_ref?" "ARCADE testnet only: open minting of a matrix collection this wallet made (the site kit's docs/PIPELINE.md §2): price in units, paid to pay (this wallet by default), at most per to an address, between blocks start and end. The first launch of a manifest by its maker counts. slots: true also makes one pre-signed slot coin per item (at most 2,000), so a mint that comes too late is a double spend and never pays (docs/LAUNCH-SLOTS.md): three transactions.";
+    "arcade.mint" Local "launch, send?, client_ref?" "ARCADE testnet only: mint one item of a launch: an inline mint item held by this wallet, in a transaction paying the launch's price to its pay address. Which item is picked by the block that takes it, from those left. Answers left and waiting (mints in the pool); refused when minted plus waiting reach the supply, unless the launch has slots (then it spends a free slot). Without send, what it would send.";
+    "arcade.launch_info" Read "launch?, manifest?, from?, chain?" "A launch's terms (collection, items table, supply, price, pay, per, start, end, slots, maker), how many are minted and left, mints waiting, a few items not minted yet (sample), and the mints from item from (200 at most) with their holders. ARCADE testnet by default; chain peptest, dgbtest, ltctest or dogetest reads launches and mints inscribed there.";
+    "arcade.mint_of" Read "id, chain?" "Whether a mint counts, and which launch and item number it is (ARCADE testnet, or chain peptest, dgbtest, ltctest, dogetest).";
+    "arcade.item_send" Local "id, to, send?, client_ref?" "ARCADE testnet only: send an item this wallet holds (a mint) to an ARCADE address: its coin as the first input, that coin's value to the first output. Refused when the coin is worth more than an item's coin or carries anything else. client_ref (with send): as for ledger.item_open.";
+    "proposal.review" Local "chain, kind, launch?, to?, amount?, site?, site_chain?" "A site page's proposal, for the Browser's review card (site kit docs/PARTS.md \"Proposals\"): kind mint (launch: one item of it, on ARCADE testnet or a coin testnet launches are read on) or pay (to, amount in the smallest unit, on any chain this wallet sends on). Built here, from the chain, not sent: each output in plain words, fee, what you get, who asks (site, read here on site_chain) and checks as trust colours (green checked, yellow can't check or the site's record doesn't name it, red would pay but not count). can_send false when it can't be built.";
+    "proposal.send" Local "chain, kind, launch?, to?, amount?, site?, site_chain?, client_ref?" "Send what proposal.review showed: built and checked again, refused when a check is red or it can't be built. Signed with this wallet's key for that chain; coins carrying an item or inscription are never spent. client_ref: as for ledger.item_open." => "{sent, chain, kind, txid, id?, fee, review}";
     "arc.blob" Read "id" "A blob of the ARCADE chain (hex), fetched from linked arcades when it isn't here.";
     "arc.blob_publish" Wallet "path | hex, type, class?, gzip?, send?, client_ref?" "Put a file on the ARCADE chain as a blob. The fee is per started kB by class from rules version 5 (Temporary 0.000423, Release 0.00282, Permanent 0.003948, Boost 0.000282 ARCADE), 0.01 before. Copies kept: Permanent 3 from rules version 6 (7 before), Release 5, Temporary 3 for 90 days; a Temporary blob can be made Permanent later for the difference (arc.blob_upgrade). Without send, only the quote (blob_fee, fee).";
     "arc.blob_publish_large" Wallet "path | hex, type, class?, gzip?, name?, send?, client_ref?" "Put a file of up to 100 MB on the ARCADE chain as one large blob: parts of 4 MB over successive blocks, then a manifest naming them and the overall root; its id is the manifest's. Without send, the quote (parts, fee, blocks, seconds). Resumes after a restart without paying twice. arc.blob_publish switches to it above 4 MB.";
@@ -482,6 +489,7 @@ cmds! {
     "explorer.browse" Public "address, chain?, all?" "The Browse tab: a name's site page (address: yours.doge, or yours.doge/about) on every chain this arcade reads or asks on the mesh (chain: only that one), as GET /r/site/<address> answers it, with its HTTP status as status: 200 {name, path, chain, holder, claim, kind, url, inscription?, body?, app?, looked_up_by?} (kind app: the page opens an App Store app, app {chain, txid}, in its own window, and has no url; looked_up_by {node, tag}: holder, claim and record are another arcade's word, not checked here); all: every chain's version of the name, 300 {versions: [{chain, chain_key, holder, claim, page, number, kind, title}], asked} or 404; 300 {choices: [{chain, page, holder}]} when it has a site on more than one chain; 404 {detail, suggest} when nobody claimed it or it has no such page.";
     "explorer.browse_live" Local "address, chain?" "The Browser's live-mirror button: the user said to load this page's live mirror (a site record's {mirror}); its host may be fetched by this arcade for the next 10 minutes. Until then a mirror page is served as its inscribed copy. Answers {host, allowed, seconds}.";
     "explorer.browse_used" Local "since" "The Browser's chain notice: the chains /content served inscriptions from at or after since (ms since 1970, this arcade's clock: explorer.browse's now): {chains: [chain keys], now}.";
+    "explorer.mx_check" Public "id" "A matrix collection checked (the site kit's docs/MATRIX.md): its items table (or manifest) id on any chain read here; answers trust green (sheet hash, pictures-only sheet, every item in range and distinct, supply) or yellow (a piece only from the mesh) or red, with the problems, title, supply, layers, license.";
     "explorer.browse_sites" Public "offset?, limit?, q?, chains_only?" "The Browse tab's directory (q: only names or titles containing it; chains_only: only the chains, at once): every name with a site, every chain, newest first, a page at a time: {names: [{name, chain, chain_key, page, number, height, title}], total, offset, limit, next, chains: [{key, net, name}]} (limit: 50, at most 200; next: the offset of the next page, null after the last).";
     "explorer.ledger_bytes" Public "chain?, id" "An arcade inscription's whole bytes (base64, up to 16 MB), for an arcade that does not keep this chain's ledger: {txid, number, content_type, sha256, b64}.";
     "explorer.page" Public "chain?, path, query?" "A public page read (GET /r/...) answered on this chain, for an app opened at an arcade that does not keep its ledger.";
@@ -577,7 +585,8 @@ cmds! {
     "wallet.approve" Local "id" "Approve a request: sign and send it.";
     "wallet.deny" Local "id" "Refuse a request.";
     "apps.owner" Read "page" "arcade.owner.identity: whether this wallet created the page and still holds it.";
-    "apps.owner_send" Local "page, request" "arcade.owner.send: a page this wallet created and holds sends at once (testnet).";
+    "apps.owner_send" Local "page, request" "arcade.owner.send (v1: always asks): files a send request like /r/send; the same approval card on every network.";
+    "apps.owner_request" Local "page, id" "The answer to an owner.send request this page filed: pending, sent (txid, fee), denied, failed or expired.";
     "apps.node" Local "op, page, to?, body?, after?, limit?" "arcade.node for a page: identity, send (sealed node-to-node), sent, replies.";
     "apps.launch" Local "chain, txid" "What an app window opens: the sandboxed page URL and the card; withdrawn {reason, replaced_by} when its publisher withdrew it (it still opens).";
     "apps.publish" Wallet "file | content_b64, type, name, card?, chain?, as?, send?, client_ref?" "Inscribe an app page, its icon or any file (at most 4 MB) signed with this arcade's own wallet key, exactly as arcade-publish writes it (arcade INSC, the card as its JSON): chain defaults to ARCADE when installed or borrowed here, else Pepecoin testnet; file is a path on this computer (not over the web API); as signs with the key holding that @tag. Without send: the plan (chunks, transactions, fee, locked, balance, enough). With send: {id (first txid, served at /app/<chain>/<id>), txids, chunks, fee}; on a coin chain the pieces wait for the split's first block (state waiting; sent in the background, or ask again). Asked again (same client_ref, or the same file, type, card and chain) it finishes what is unfinished and never pays twice." => "{chain, address, tag, name, content_type, bytes, chunks, transactions, state, id, txids, fee, resumed}";
@@ -617,9 +626,13 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("app", "string", "An app's name in its A:// records: 1 to 16 bytes of a-z, 0-9, _ and -."),
     ("chains", "array", "Chain keys (a site record: the chains its pages load content from)."),
     ("chains_only", "boolean", "Only the chains a name can be looked up on (the Browser's drop-down), without the directory."),
+    ("collections", "array", "Matrix collection manifest ids a site record shows (the Browser checks each)."),
     ("content_type", "string", "A MIME type, as an inscription carries it (application/json, text/plain, image/webp)."),
     ("data_hex", "string", "Bytes as hex."),
     ("dune", "string", "A dune (Dogecoin): its id BLOCK:TX or its name (spacers and dots ignored)."),
+    ("end", "integer", "The last block minting is open."),
+    ("items", "string", "A matrix collection's items table id."),
+    ("launch", "string", "A launch id (<txid>i<n>)."),
     ("next", "string", "The next from the page before (absent: the first page)."),
     ("after", "integer|string", "Start after this key or position (exclusive)."),
     ("all", "boolean", "All of them, not only the newest or own."),
@@ -655,6 +668,11 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("coins", "array", "Coins, each \"txid:vout\"."),
     ("frozen", "boolean", "true freezes (no automatic send spends them), false unfreezes."),
     ("pages", "object", "A site record's pages: {\"/\": page, \"/about\": page}, each MeshText, {html}, {id}, {app} or {mirror} (docs/ARCADENAMES.md)."),
+    ("per", "integer", "The most items one address may mint."),
+    ("site", "string", "The name of the site asking (frog.arcade), as the Browser shows it."),
+    ("site_chain", "string", "The chain the asking site's name is held on (a chain key)."),
+    ("price", "integer", "A price in the chain's smallest unit (1 ARCADE = 100,000,000)."),
+    ("start", "integer", "The first block minting is open."),
     ("tip", "boolean", "Show the how-to tip (true) or not (false)."),
     ("content", "boolean", "Include inscription content previews."),
     ("contenttype", "string", "A MIME type."),
@@ -840,6 +858,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("signature", "string", "A Core signmessage signature (base64)."),
     ("since", "integer", "A height: only what is at or after it."),
     ("skip", "boolean", "Skip the chooser."),
+    ("slots", "boolean", "A launch with one pre-signed slot coin per item, so a mint that comes too late never pays (docs/LAUNCH-SLOTS.md)."),
     ("slug", "string", "A collection's slug."),
     ("sort", "string", "A sort order."),
     ("source", "string", "Where from: own, mesh, known, ..."),
@@ -904,6 +923,8 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
 /// "" none), most (a number's limit, 0 none)).
 pub const PARAM_RULES: &[(&str, &str, &str, &str, u64)] = &[
     ("fog.keep", "mode", "segment,pin", "\"segment\"", 0),
+    ("proposal.review", "kind", "mint,pay", "", 0),
+    ("proposal.send", "kind", "mint,pay", "", 0),
     ("cpu.set", "level", "low,balanced,full,unthrottled", "", 0),
     ("screening.set", "mode", "borrow,own,off", "", 0),
     ("screening.set", "unchecked", "show_here,cover", "", 0),
@@ -1201,6 +1222,10 @@ mod tests {
             assert!(!is_send(find(c).unwrap()), "{c}");
         }
         assert_eq!(find("arcade.name_send").unwrap().perm, Perm::Local);
+        // A mint pays a payee its launch's maker chose, and a launch's slots pay its `pay`: never over a "wallet" key.
+        for c in ["arcade.mint", "arcade.launch", "proposal.send"] {
+            assert_eq!(find(c).unwrap().perm, Perm::Local, "{c}");
+        }
         for c in ["explorer.browse_used", "explorer.browse_live"] {
             assert_eq!(find(c).unwrap().perm, Perm::Local, "{c}");
         }

@@ -472,6 +472,7 @@ button.linkish { border: 0; background: none; padding: 0; font-size: 11px; color
 .start-restore { margin-top: 8px; }
 .start-words { width: 100%; font: 13px var(--mono); }
 .x-types { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
+.x-hide { align-items: center; }
 .chip-btn { font-size: 12.5px; padding: 4px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); }
 .chip-btn.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .start-body { flex: 1; min-width: 0; }
@@ -784,6 +785,11 @@ details.adv > summary small { font-weight: 400; margin-left: 6px; }
 .insc-x { padding: 2px 9px; }
 .insc-two { display: flex; gap: 16px; align-items: end; flex-wrap: wrap; }
 .insc-two label { display: grid; gap: 4px; }
+.insc-name-row { display: flex; gap: 6px; align-items: center; }
+.insc-name-row input { min-width: 14em; }
+#insc-name-out .red { color: var(--red, #c62828); font-weight: 600; }
+#insc-name-out .green { color: var(--green, #2e7d32); font-weight: 600; }
+#insc-name-out button { margin-left: 6px; }
 .insc-check { display: flex !important; align-items: center; gap: 6px; }
 #insc-to { width: 100%; margin-top: 10px; }
 .insc-cost td { padding: 6px 10px; border-bottom: 1px solid var(--line); }
@@ -880,6 +886,24 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 .b-live { color: #8a5a00; }
 .b-live.off { color: inherit; opacity: .8; }
 .b-more { display: block; margin: 12px auto; }
+/* Browser: the Mint panel (a launch the site's record names) and collection marks */
+.b-mint { margin-top: 14px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; display: grid; gap: 8px; }
+.b-mint h4 { margin: 0; }
+.b-mint-pic { max-width: 180px; border-radius: 10px; overflow: hidden; }
+.b-mint-pic svg { display: block; width: 100%; height: auto; }
+.b-mint-pic.small { max-width: 56px; display: inline-block; margin: 0 6px 6px 0; }
+/* The Wallet's NFTs: a collection item is its picture; its traits are the tile's title (shown on hover). */
+.x-ins .b-mint-pic { max-width: none; border-radius: 0; }
+.x-ins .b-mint-pic > .faint { display: none; }
+.b-mint-pic.small .faint { display: none; }
+.b-mint-review { display: grid; gap: 4px; font-size: 13px; }
+.b-mint-row { display: flex; gap: 8px; margin-top: 4px; }
+.b-mint-warn { font-size: 13px; padding: 6px 8px; border-radius: 8px; border: 1px solid #c9a227; }
+.b-mint-warn.red { border-color: #c0392b; color: #c0392b; font-weight: 600; }
+.b-prop { border-color: var(--accent, #6b8afd); }
+.b-prop-out { font-size: 13px; }
+.b-prop-checks { display: grid; gap: 2px; font-size: 13px; }
+.b-mx .trust { margin-right: 4px; }
 
 /* Inscribe: the earlier Doginals look (a dark box with a glow, pill tabs), in the picked chain's colours: --ic (the
    coin's colour), --ic-ink (text on it), --ic-rgb (for the see-through shades), set by inscribe.js paint(). */
