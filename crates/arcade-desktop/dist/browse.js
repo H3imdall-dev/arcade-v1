@@ -386,7 +386,9 @@
     let q = "", next = 0, asked = 0;
     const card = (n) => h("button", { class: "b-card", onclick: () => go(`${n.chain_key ? n.chain_key + ":" : ""}${n.name}`) },
       h("b", {}, n.title || n.name), h("span", { class: "mono faint" }, n.name),
-      h("span", { class: "b-meta" }, h("span", { class: "chip" }, n.chain_key || n.chain), n.height ? h("span", { class: "faint" }, ` block ${fmtN(n.height)}`) : ""));
+      h("span", { class: "b-meta" }, h("span", { class: "chip" }, n.chain_key || n.chain), n.height ? h("span", { class: "faint" }, ` block ${fmtN(n.height)}`) : ""),
+      // Listed by another arcade (this one doesn't keep that chain's names): said on the card, in plain words.
+      n.looked_up_by && typeof n.looked_up_by === "object" ? h("span", { class: "b-live" }, `looked up by ${lender(n.looked_up_by)}, not checked here`) : "");
     const load = async (fresh) => {
       const mine = ++asked;
       if (fresh) next = 0;

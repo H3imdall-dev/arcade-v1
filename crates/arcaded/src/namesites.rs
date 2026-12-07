@@ -379,9 +379,14 @@ fn all_sites(node: &Node) -> Result<Vec<Value>, String> {
         match said {
             Ok(v) => {
                 answered = true;
+                // A chain's directory another arcade made is that arcade's word: each of its names says so.
+                let by = looked_up_by(&v);
                 for n in v["names"].as_array().into_iter().flatten() {
                     let mut n = n.clone();
                     n["chain"] = json!(p.net);
+                    if !by.is_null() {
+                        n["looked_up_by"] = by.clone();
+                    }
                     names.push(n);
                 }
             }

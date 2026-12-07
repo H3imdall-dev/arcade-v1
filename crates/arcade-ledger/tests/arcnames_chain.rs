@@ -75,6 +75,8 @@ struct Chain {
     p: &'static ChainParams,
     tip: Hash256,
     n: u32,
+    /// Every block connected, in order (the ones wound back too: `undo` takes them off).
+    blocks: Vec<Block>,
 }
 
 impl Chain {
@@ -90,7 +92,7 @@ impl Chain {
         let p: &'static ChainParams = Box::leak(Box::new(p));
         db.add_indexer(p.chain_no, Arc::new(arcnames::ArcNamesIndexer)).unwrap();
         db.connect_blocks(p, &[g.clone()]).unwrap();
-        Chain { db, p, tip: g.hash(), n: 1 }
+        Chain { db, p, tip: g.hash(), n: 1, blocks: vec![g] }
     }
     /// A block of a new coinbase paying `owner` 5000 and then `txs`; the coinbase's txid.
     fn mine(&mut self, owner: u8, txs: &[Tx]) -> Hash256 {
@@ -101,11 +103,25 @@ impl Chain {
         let b = block(self.tip, all, self.n + 1);
         self.db.connect_blocks(self.p, &[b.clone()]).unwrap();
         self.tip = b.hash();
+        self.blocks.push(b);
         cb.txid
     }
     /// Wind the tip block back (a reorg's first half).
     fn undo(&mut self) {
         self.tip = self.db.disconnect_tip(self.p.chain_no).unwrap().hash;
+        self.blocks.pop();
+    }
+    /// What an arcade that adds the index to blocks it already stored reads (the walk behind an upgrade: the index
+    /// is "arcnames.v2" since the maker rule, so every arcade that tried v1 walks the chain again): the same.
+    fn walked_later(&self, dir: &std::path::Path, names: &[&str]) {
+        let db = ChainDb::open(dir.join("later.mdbx")).unwrap();
+        db.connect_blocks(self.p, &self.blocks).unwrap();
+        db.add_indexer(self.p.chain_no, Arc::new(arcnames::ArcNamesIndexer)).unwrap();
+        while db.backfill(self.p, "arcnames.v2", 3).unwrap() > 0 {}
+        for name in names {
+            assert_eq!(arcnames::site(&db, self.p, name), arcnames::site(&self.db, self.p, name), "{name}");
+        }
+        assert_eq!(arcnames::directory(&db, self.p), arcnames::directory(&self.db, self.p));
     }
     fn page(&self, name: &str) -> serde_json::Value {
         arcnames::site(&self.db, self.p, name)["page"]["id"].clone()
@@ -247,7 +263,9 @@ fn a_gifted_record_doesnt_count_and_the_holders_own_does() {
     let b = block(c.tip, vec![cb], c.n + 1);
     c.db.connect_blocks(c.p, &[b.clone()]).unwrap();
     c.tip = b.hash();
+    c.blocks.push(b);
     assert_eq!(c.page("frog.arcade"), own_id);
+    c.walked_later(dir.path(), &["frog.arcade"]);
 }
 
 #[test]
@@ -295,6 +313,7 @@ fn after_a_send_the_new_holders_record_counts_and_the_old_holders_later_one_does
     c.mine(200, &[r2]);
     c.mine(200, &[later]);
     assert_eq!(c.page("frog.arcade"), r2_id);
+    c.walked_later(dir.path(), &["frog.arcade"]);
 }
 
 #[test]
@@ -323,6 +342,7 @@ fn of_two_claims_in_a_block_or_a_transaction_the_first_wins() {
     c.mine(200, &[twice.clone()]);
     assert_eq!(arcnames::claim_of(&c.db, c.p.chain_no, "toad.arcade"), Some(format!("{}i0", twice.txid.to_hex())));
     assert_eq!(arcnames::names_of(&c.db, c.p.chain_no, &c.addr(bob)), vec!["toad.arcade".to_string()]);
+    c.walked_later(dir.path(), &["frog.arcade", "toad.arcade"]);
 }
 
 /// The index is ARCADE testnet's only: on any other chain it starts nowhere and reads nothing.
