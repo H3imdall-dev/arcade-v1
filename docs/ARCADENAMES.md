@@ -68,6 +68,28 @@ runs more sites by holding more names.
   Store app door), `{"mirror"}` (below).
 - `"chains": ["arctest", "peptest"]` lists the chains its pages load content from; the Browser marks any other in red.
 
+## Launches and mints
+
+The rules are in `arcade_ledger::launchpad` (pure functions), the same on every chain; the site kit's
+docs/PIPELINE.md §2 explains them for makers.
+
+- A **launch** `{"p":"launch","v":1,"c","items","supply","price","pay","per"?,"start"?,"end"?,"slots"?,"sigs"?}`
+  counts when the address holding it made the manifest (its `by`), and it is the first such launch of the manifest.
+- A **mint** `{"p":"mint","l"}` counts when the block is in the launch's window, items are left, its holder is under
+  `per`, and the transaction pays `price` to `pay` (not counting the mint's own coin).
+- **Which item:** one of those not minted yet, picked by sha256(block hash ‖ mint txid), internal byte order. The
+  index keeps a virtual list (a Fisher-Yates step per mint, undo-logged): position j holds item j until written.
+  `mints()` lists item numbers; `not_minted()` a few of those left.
+- **Selling out:** `arcade.mint` answers `waiting` (this launch's mints in the pool) and `left`, and refuses to build
+  when minted + waiting reach the supply. The Browser shows red when waiting ≥ left.
+- **Slots** (docs/LAUNCH-SLOTS.md): with `slots`, a mint counts only when it spends one of the launch's slot coins,
+  so a late mint is a double spend that never pays.
+- **Coin chains** (peptest, dgbtest, ltctest, dogetest; `arcade_ledger::ordlaunch`): the same JSON as ord
+  inscriptions, replayed in inscription order when asked (one replay per tip). Creator = output 0 of the last
+  reveal; the launch's creator must be the manifest's; the mint's last reveal pays `price` to `pay` outside output 0.
+  `arcade.launch_info {chain}` and `arcade.mint_of {chain}` read them. Building a paying mint there waits for the
+  inscriber to take a payment output; slots are ARCADE-only.
+
 ## Live mirrors
 
 `{"mirror": {"url": "https://arcade-nodes.com/"}, "id": "<inscribed copy>"}`: the viewer's own arcade fetches the
@@ -94,6 +116,9 @@ every path: each is fetched live, else the record's own page for that path. Arca
 | `arcade.inscribe {content_type, text \| hex, send?}` | any inline item |
 | `arcade.name_send {name, to, send?}` | send a name: its coin, which must hold the name and nothing else |
 | `arcade.names {address?}` · `arcade.item {id}` | read |
+| `arcade.launch {manifest, items, supply, price, pay?, per?, start?, end?, slots?, send?}` | open minting (slots: three transactions) |
+| `arcade.mint {launch, send?}` | mint one item, picked by the block; answers `left`, `waiting` |
+| `arcade.launch_info {launch \| manifest, from?, chain?}` · `arcade.mint_of {id, chain?}` | read, on ARCADE or a coin testnet |
 
 The four that sign take `client_ref` (a retry with the same one answers with the first send, never signing twice).
 

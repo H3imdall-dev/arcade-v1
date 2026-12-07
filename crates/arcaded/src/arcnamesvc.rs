@@ -13,7 +13,9 @@
 //!                                                           is a double spend that never pays (arcade_wallet::slots)
 //!   arcade.mint         {launch, send?}                     mint one item: pays the price to the launch's `pay`; which item
 //!                                                           is the block's pick from those left (arcade_ledger::launchpad)
-//!   arcade.launch_info  {launch | manifest, from?}          a launch's terms, how many are minted, and who holds them
+//!   arcade.launch_info  {launch | manifest, from?, chain?}  a launch's terms, how many are minted, and who holds them;
+//!                                                           `chain` peptest/dgbtest/ltctest/dogetest reads ord inscriptions
+//!                                                           (arcade_ledger::ordlaunch)
 //!   arcade.item_send    {id, to, send?}                     send one item this wallet holds (a mint), alone on its DUST coin
 //!
 //! A new item sits on a coin of DUST at this wallet's ARCADE address (output 0). No send that gathers coins on its
@@ -221,6 +223,54 @@ fn slot_mint(node: &Node, m: &Me, t: &Value, slots: &str, pay_script: &[u8], bod
     Ok((tx, k))
 }
 
+/// A coin chain's launches, read again when its tip moves (arcade_ledger::ordlaunch).
+static BOOKS: std::sync::Mutex<Option<std::collections::HashMap<u16, (arcade_chain::Hash256, std::sync::Arc<arcade_ledger::ordlaunch::Book>)>>> = std::sync::Mutex::new(None);
+
+fn book(node: &Node, p: &'static ChainParams) -> Result<std::sync::Arc<arcade_ledger::ordlaunch::Book>, String> {
+    let tip = node.chain.tip(p.chain_no).ok().flatten().ok_or_else(|| format!("{} isn't running here", p.key))?.hash;
+    if let Some((h, b)) = BOOKS.lock().unwrap().as_ref().and_then(|m| m.get(&p.chain_no).cloned()) {
+        if h == tip {
+            return Ok(b);
+        }
+    }
+    let b = std::sync::Arc::new(arcade_ledger::ordlaunch::read(&node.chain, p));
+    BOOKS.lock().unwrap().get_or_insert_with(Default::default).insert(p.chain_no, (tip, b.clone()));
+    Ok(b)
+}
+
+/// arcade.launch_info / arcade.mint_of with `chain` a coin testnet: launches and mints as ord inscriptions.
+fn coin_launch(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
+    let key = req["chain"].as_str().unwrap_or("");
+    let p = arcade_chain::params::by_key(key).filter(|p| arcade_ledger::ordlaunch::runs_on(p)).ok_or_else(|| {
+        format!("launches are read on ARCADE testnet and on {} (not {key})", arcade_ledger::ordlaunch::CHAINS.join(", "))
+    })?;
+    let b = book(node, p)?;
+    let s = |k: &str| req[k].as_str().map(|x| x.trim().to_lowercase());
+    if cmd == "arcade.mint_of" {
+        let id = s("id").ok_or("id required")?;
+        let (l, n) = b.mints.get(&id).cloned().ok_or_else(|| format!("{id} isn't a mint that counts on {key}"))?;
+        let owner = arcade_ledger::ord::inscription(&node.chain, p, &id).and_then(|v| v["owner"].as_str().map(String::from));
+        return Ok(json!({"id": id, "chain": key, "launch": l, "n": n, "owner": owner}));
+    }
+    let lid = match (s("launch"), s("manifest")) {
+        (Some(l), _) => l,
+        (None, Some(m)) => b.of_manifest.get(&m).cloned().ok_or("that collection has no launch")?,
+        _ => return Err("launch or manifest required".into()),
+    };
+    let mut t = arcade_ledger::ordlaunch::launch_info(&b, &lid, req["from"].as_u64().unwrap_or(0), 200).ok_or_else(|| format!("{lid} isn't a launch that counts on {key}"))?;
+    if let Some(list) = t["mints"].as_array_mut() {
+        for m in list {
+            let id = m["id"].as_str().unwrap_or("").to_string();
+            m["owner"] = json!(arcade_ledger::ord::inscription(&node.chain, p, &id).and_then(|v| v["owner"].as_str().map(String::from)));
+        }
+    }
+    t["chain"] = json!(key);
+    t["tip"] = json!(node.chain.tip(p.chain_no).ok().flatten().map(|x| x.height));
+    // Mints are built through the chain's inscriber (ord.inscribe), which pays no price yet: see docs/ARCADENAMES.md.
+    t["mint_here"] = json!(false);
+    Ok(t)
+}
+
 pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     let s = |k: &str| req[k].as_str().map(|x| x.to_string());
     let send = req["send"] == true;
@@ -413,6 +463,7 @@ pub fn handle(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
             let pick = format!("one of {left} left, picked by the block that takes it");
             finish(node, tx, send, json!({"id_at": 0, "launch": lid, "price": price, "pay": pay, "minted": minted, "left": left, "waiting": waiting, "pick": pick, "supply": supply}))
         }
+        "arcade.launch_info" | "arcade.mint_of" if s("chain").is_some_and(|c| c != "arctest") => coin_launch(node, cmd, req),
         "arcade.launch_info" => {
             let p = chain()?;
             let lid = match (s("launch"), s("manifest")) {

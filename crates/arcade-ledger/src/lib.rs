@@ -20,6 +20,7 @@ pub mod market;
 pub mod messages;
 pub mod names;
 pub mod ord;
+pub mod ordlaunch;
 pub mod ordpack;
 pub mod ordtypes;
 pub mod ordwit;
