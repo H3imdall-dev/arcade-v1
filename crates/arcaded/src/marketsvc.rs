@@ -786,7 +786,7 @@ fn holder(node: &Node, pid: u32, units: u64) -> Option<String> {
 }
 
 /// The terms of a market request, checked against the book now: (what it says, the maker paid if a take).
-fn leg_words(l: &Value) -> String {
+pub(crate) fn leg_words(l: &Value) -> String {
     let amt = l["amount"].as_str().unwrap_or("");
     match l["kind"].as_str().unwrap_or("") {
         "coin" => format!("{} {}", arcade_ledger::amount::token_plain(true, amt.parse().unwrap_or(0)), l["chain"].as_str().unwrap_or("").to_uppercase()),
