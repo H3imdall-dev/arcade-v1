@@ -113,7 +113,7 @@ fn ctx<'a>(node: &'a Node, req: &Value) -> Result<Ctx<'a>, String> {
         // indexes it with every block: tags, profiles, tokens, inscriptions, apps).
         let mut ix = vec!["ledger".to_string()];
         // .arcade names and their sites (ARCADE testnet only: arcade_ledger::arcnames).
-        if arcade_ledger::arcnames::runs_on(p) && arcade_ledger::arcnames::shown(p) {
+        if (arcade_ledger::arcnames::runs_on(p) && arcade_ledger::arcnames::shown(p)) || arcade_ledger::inscnames::runs_on(p) {
             ix.push("names".to_string());
         }
         if node.chain.addresses_on(p.chain_no).unwrap_or(false) {
@@ -1253,12 +1253,19 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                 v["scanning"] = json!(false);
                 return Ok(v);
             }
+            if arcade_ledger::inscnames::runs_on(x.p) {
+                return Ok(insc_site(&x, &s("name").ok_or("give a name")?));
+            }
             crate::namesites::site_here(x.node, x.p, &s("name").ok_or("give a name")?)
         }
         "explorer.sites" => {
             x.need("names")?;
             if arcade_ledger::arcnames::runs_on(x.p) && arcade_ledger::arcnames::shown(x.p) {
                 return Ok(crate::namesites::arcade_directory(x.node, x.p));
+            }
+            if arcade_ledger::inscnames::runs_on(x.p) {
+                let names: Vec<Value> = arcade_ledger::inscnames::names(&x.node.chain, x.c()).into_iter().map(|(n, _)| insc_site(&x, &n)).collect();
+                return Ok(json!({"names": names, "source": "local", "scanning": false, "format": "arcade inscriptions"}));
             }
             crate::namesites::directory_here(x.node, x.p, req["all"] == true)
         }
@@ -1288,6 +1295,13 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                 let owner = v["holder"].as_str().map(String::from);
                 return Ok(json!({"name": v["name"], "arcade": true, "page": v["page"], "readings": [{"rule": ".arcade", "number": it["n"],
                     "id": claim, "height": it["h"], "owner": owner, "owner_tag": owner.as_deref().and_then(|o| tag_of(&x, o))}]}));
+            }
+            if arcade_ledger::inscnames::runs_on(x.p) {
+                let v = insc_site(&x, &q);
+                let Some(claim) = v["claim"].as_str() else { return Err(format!("{q} is not claimed on {}", x.p.name)) };
+                let born = arcade_ledger::inscnames::born_of(&x.node.chain, x.c(), claim).unwrap_or_default();
+                return Ok(json!({"name": v["name"], "arcade": true, "site": v["site"], "readings": [{"rule": ".arcade", "number": born["n"],
+                    "id": claim, "height": born["h"], "owner": v["holder"], "owner_tag": v["holder_tag"]}]}));
             }
             let r = names::lookup(&x.node.chain, x.c(), &q);
             if r.is_empty() {
@@ -1750,6 +1764,17 @@ fn latest_typed(x: &Ctx, before: u64, n: u64, ty: &str) -> (Vec<Value>, Option<u
         out.push(v);
     }
     (out, (num > 0).then_some(num), scanned)
+}
+
+/// A .arcade name over Arcade inscriptions (arcade_ledger::inscnames): {name, claim, holder, holder_tag, site, history}.
+fn insc_site(x: &Ctx, name: &str) -> Value {
+    use arcade_ledger::inscnames as ins;
+    let name = name.trim().to_ascii_lowercase();
+    let c = x.c();
+    let (claim, holder) = ins::claim(&x.node.chain, c, &name).map(|(i, o)| (Some(i), o)).unwrap_or((None, None));
+    let hist = ins::history(&x.node.chain, c, &name);
+    json!({"name": name, "claim": claim, "holder": holder, "holder_tag": holder.as_deref().and_then(|o| tag_of(x, o)),
+           "site": hist.first(), "history": hist, "format": "arcade inscriptions", "scanning": false})
 }
 
 /// A mint of a launch (arcade_ledger::ordlaunch) gets `item`: which collection item it is, so a preview draws the

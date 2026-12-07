@@ -257,6 +257,116 @@ fn arcade_item(node: &Node, id: &str) -> Option<(String, Vec<u8>)> {
     })?))
 }
 
+// ---------------- deploys (v2): blocks served in place ----------------
+//
+// A name's site is its newest deploy that counts (arcade_ledger::inscnames). /site/<chain>/<name>/<path> looks <path>
+// up in the deploy's map (an exact path; a path ending "/" or empty takes index.html under it, "/" the entry), then in
+// its mounts (a prefix → another deploy, pinned by id, at most MOUNT_DEPTH deep, no loops), and answers the block's
+// bytes with its content type, at that path: a page's relative links stay inside the site. The /site/ answer keeps
+// CONTENT_CSP (sandboxed scripts, 'self' only, no connections).
+
+const MOUNT_DEPTH: usize = 4;
+
+/// A deploy's JSON (an Arcade inscription, by id).
+fn deploy_json(node: &Node, p: &ChainParams, id: &str) -> Option<Value> {
+    let c = arcade_ledger::content::content(&node.chain, p, &arcade_ledger::inscnames::norm(id)).ok()?;
+    let v: Value = serde_json::from_slice(&c.bytes).ok()?;
+    (v["p"] == "deploy" && v["v"] == 2).then_some(v)
+}
+
+/// The block id `path` means in deploy `d` (and its mounts).
+fn deploy_lookup(node: &Node, p: &ChainParams, d: &Value, path: &str, seen: &mut Vec<String>) -> Option<String> {
+    let map = d["map"].as_object();
+    let want = if path.is_empty() || path == "/" { d["entry"].as_str().unwrap_or("/index.html").to_string() } else { path.to_string() };
+    let tries = if want.ends_with('/') { vec![format!("{want}index.html")] } else { vec![want.clone(), format!("{want}.html"), format!("{want}/index.html")] };
+    for t in &tries {
+        if let Some(id) = map.and_then(|m| m.get(t.as_str())).and_then(|v| v.as_str()) {
+            return Some(id.to_string());
+        }
+    }
+    if seen.len() >= MOUNT_DEPTH {
+        return None;
+    }
+    // The longest mount prefix that holds the path.
+    let mut mounts: Vec<(&String, &Value)> = d["mount"].as_object().map(|m| m.iter().collect()).unwrap_or_default();
+    mounts.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+    for (prefix, did) in mounts {
+        let (Some(rest), Some(did)) = (want.strip_prefix(prefix.trim_end_matches('/')), did.as_str()) else { continue };
+        let did = arcade_ledger::inscnames::norm(did);
+        if seen.contains(&did) {
+            continue;
+        }
+        let Some(sub) = deploy_json(node, p, &did) else { continue };
+        seen.push(did);
+        let sub_path = if rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") };
+        if let Some(id) = deploy_lookup(node, p, &sub, &sub_path, seen) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// A content type the HTTP answer can carry (a fixed string), from what the block says or its path.
+fn served_type(ct: &str, path: &str) -> &'static str {
+    let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let by_path = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match (base.as_str(), by_path.as_str()) {
+        ("text/html", _) | ("", "html") | ("", "htm") => "text/html; charset=utf-8",
+        ("text/css", _) | ("", "css") => "text/css; charset=utf-8",
+        ("text/javascript" | "application/javascript", _) | ("", "js" | "mjs") => "text/javascript; charset=utf-8",
+        ("application/json", _) | ("", "json") => "application/json",
+        ("image/svg+xml", _) | ("", "svg") => "image/svg+xml",
+        ("image/png", _) | ("", "png") => "image/png",
+        ("image/jpeg", _) | ("", "jpg" | "jpeg") => "image/jpeg",
+        ("image/webp", _) | ("", "webp") => "image/webp",
+        ("image/gif", _) | ("", "gif") => "image/gif",
+        ("font/woff2", _) | ("", "woff2") => "font/woff2",
+        ("text/plain", _) | ("", "txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// /site/<chain>/<name>/<path> when the name's site is a deploy. None to fall back to the other sites (v1 records,
+/// coin chains' names).
+fn deploy_reply(node: &Node, chain: &str, address: &str) -> Option<Reply> {
+    let p = crate::arcsvc::defined().filter(|p| arcade_ledger::inscnames::runs_on(p) && crate::arcsvc::runs(p) && (chain == p.key || chain == p.net))?;
+    let (name, path) = match address.split_once('/') {
+        Some((n, rest)) => (n.to_ascii_lowercase(), format!("/{rest}")),
+        None => (address.to_ascii_lowercase(), "/".to_string()),
+    };
+    let site = arcade_ledger::inscnames::site(&node.chain, p.chain_no, &name)?;
+    if site["kind"] != "deploy" {
+        return None;
+    }
+    let Some(d) = deploy_json(node, p, site["id"].as_str()?) else {
+        return Some(reply_html(503, format!("<!doctype html><meta charset=utf-8><p>{}'s deploy can't be read here yet.</p>", esc(&name))));
+    };
+    let mut seen = vec![arcade_ledger::inscnames::norm(site["id"].as_str()?)];
+    let Some(id) = deploy_lookup(node, p, &d, &path, &mut seen) else {
+        return Some(reply_html(404, format!("<!doctype html><meta charset=utf-8><p>{} has no {} in its deploy.</p>", esc(&name), esc(&path))));
+    };
+    // The block: an Arcade inscription (by txid), else a blob (by its id).
+    let (ct, bytes) = match arcade_ledger::content::content(&node.chain, p, &arcade_ledger::inscnames::norm(&id)) {
+        Ok(c) => (c.content_type, c.bytes),
+        Err(_) => {
+            let bid: Option<[u8; 32]> = hex::decode(id.trim()).ok().and_then(|b| b.try_into().ok());
+            match bid.and_then(|bid| crate::arcblob::view(&bid).map(|b| (bid, b))) {
+                Some((bid, b)) if crate::arcblob::gzipped(&bid) => (String::new(), gunzip_capped(&b, GUNZIP_MOST)?),
+                Some((_, b)) => (String::new(), b),
+                None => return Some(reply_html(502, format!("<!doctype html><meta charset=utf-8><p>{} ({}) isn't readable here yet.</p>", esc(&path), esc(&id)))),
+            }
+        }
+    };
+    // A checked hash, when the deploy gives one.
+    if let Some(want) = d["sha256"].get(path.as_str()).and_then(|v| v.as_str()) {
+        let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        if !got.eq_ignore_ascii_case(want) {
+            return Some(reply_html(502, format!("<!doctype html><meta charset=utf-8><p>{} doesn't match the hash its deploy gives.</p>", esc(&path))));
+        }
+    }
+    Some(Reply { code: 200, ctype: served_type(&ct, &path), location: None, body: bytes })
+}
+
 /// The most a gzipped blob item may undo to (review of PR 98, 2026-12-06: a few kB of zeros gzipped undo to
 /// gigabytes, all of them read into memory for one /content ask).
 const GUNZIP_MOST: usize = 64 << 20;
@@ -868,6 +978,10 @@ pub fn route(node: &Node, path: &str, q: &Map<String, Value>) -> Option<Reply> {
     if let Some(rest) = path.strip_prefix("/site/") {
         let (chain, address) = rest.split_once('/').unwrap_or((rest, ""));
         let chain = decode(chain);
+        // A name whose site is a deploy (v2, over Arcade inscriptions): its files served in place, by path.
+        if let Some(r) = deploy_reply(node, &chain, &decode(address)) {
+            return Some(r);
+        }
         let (code, out, page) = any_site(node, &decode(address), &chain);
         let head = "<!doctype html><meta charset=utf-8>";
         // The path as asked (a live site's paths can differ in case), for a mirror.

@@ -15,6 +15,7 @@ pub mod dunes;
 pub mod engine;
 pub mod extract;
 pub mod index;
+pub mod inscnames;
 pub mod launchpad;
 pub mod maps;
 pub mod market;
