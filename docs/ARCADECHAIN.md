@@ -732,8 +732,9 @@ never touch the coin. So the rules themselves are versioned, as Bitcoin and Doge
   an `OP_RETURN "aupg"` output that upgrades a Temporary blob to Permanent for the difference, and at most 4 MB of new
   blobs a block by their records' declared lengths; docs/FOGSTORE.md
   "Rules version 6"), 7 from `params::RULES_V7_HEIGHT` (`OP_SIZE` in the script, §14.7; a swap's ARCADE leg is locked
-  sized from that height and can then be paired with DigiDollars). Mainnet's schedule is version 2 from block 0 until a
-  release adds more.
+  sized from that height and can then be paired with DigiDollars), 9 from `params::RULES_V9_HEIGHT` (13,000: ord
+  segments holding packed rows are listed from there, docs/ORDPACKS.md "Rollout"; the schedule has no 8, so work
+  stamps stay off). Mainnet's schedule is version 2 from block 0 until a release adds more.
 
 ### 14.22 The plan from here (Martin 2026-11-12: "add everything to the plan")
 
