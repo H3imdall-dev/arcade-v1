@@ -162,11 +162,16 @@ A site page can't pay or sign. It posts a proposal to the Browser (the site kit'
 - Checks are trust colours. Green: checked (pays the launch's price to its payee, items left, under `per`).
   Yellow: can't check here, or the site's record doesn't name that launch or payee. Red: it would pay but not count
   (sold out, waiting >= left, window shut, at `per`, underpaid, a coin carrying an item spent).
-- Send wakes 1 second after the card shows. `proposal.send` builds and checks again, refuses red, and signs with
-  this wallet's key for that chain. Coins carrying an item or inscription are never spent.
+- Send wakes 1 second after the card shows. `proposal.review` answers a `digest` over the chain, kind, payee, amount,
+  price, every output and the fee; `proposal.send` builds and checks again, refuses red, refuses anything whose digest
+  differs from the reviewed one ("review it again", a changed fee too), and signs with this wallet's key for that
+  chain. Coins carrying an item or inscription are never spent.
+- Paying the site's own holder, or the payee of the launch its record names, is yellow: the site's record says who is
+  paid, not whether to trust them.
 - The page hears back only `{ok:true, txid}` or `{ok:false, error}`: never an address or a balance.
-- Mints: ARCADE testnet, and free mints on the coin testnets (through the inscriber). A priced mint on a coin chain
-  is shown yellow and can't be sent yet. Pays: any chain this wallet sends on.
+- Test chains only, for mints and pays alike (review 2026-12-07): a proposal naming a mainnet is refused in review
+  and in send. Mints: ARCADE testnet and the coin testnets (through the inscriber; a priced mint pays the price in
+  output 1 of its last reveal).
 - The Mint panel stays as the fallback for ARCADE testnet launches.
 
 ## Live mirrors
