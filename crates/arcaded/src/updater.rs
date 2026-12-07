@@ -513,15 +513,26 @@ fn install(node: &Node, c: &Candidate, force: bool) -> Result<(), String> {
     }
 }
 
-/// Unpack a release archive into `work`: tar.gz with tar (Linux, as before); on Windows the zip with Windows' own
+/// Unpack a release archive into `work`: tar.gz with tar reading the archive this program un-gzips (Linux); on Windows the zip with Windows' own
 /// tar.exe (bsdtar reads zip), else PowerShell's Expand-Archive (as install.ps1 does).
 fn unpack(archive: &std::path::Path, work: &std::path::Path) -> Result<(), String> {
     #[cfg(not(windows))]
     {
-        let out = std::process::Command::new("tar").arg("--no-same-owner").arg("-xzf").arg(archive).arg("-C").arg(work).output().map_err(|e| format!("tar: {e}"))?;
+        // The gzip layer is opened here and tar reads the plain archive from its input: BusyBox's tar (Kiko OS) has no
+        // -z, and "update to v0.1.210 failed: tar: invalid option -- 'z'" left every Kiko on its release (2026-12-06).
+        use std::io::Write;
+        use std::process::Stdio;
+        let file = std::fs::File::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
+        let mut child = std::process::Command::new("tar").arg("--no-same-owner").arg("-xf").arg("-").arg("-C").arg(work)
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("tar: {e}"))?;
+        let mut input = child.stdin.take().ok_or("tar: no input")?;
+        let fed = std::io::copy(&mut flate2::read::GzDecoder::new(std::io::BufReader::new(file)), &mut input).and_then(|_| input.flush());
+        drop(input);
+        let out = child.wait_with_output().map_err(|e| format!("tar: {e}"))?;
         if !out.status.success() {
             return Err(format!("tar: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
+        fed.map_err(|e| format!("the release archive: {e}"))?;
         Ok(())
     }
     #[cfg(windows)]
@@ -1018,5 +1029,29 @@ mod tests {
         stage(&dir, admit(&same, &sign(&sk, &same), &[sk.verifying_key()], SHA, "arcaded v0.2.0\n", Some((0, 1, 9)), false)).unwrap();
         assert!(dir.join("arcaded").exists(), "a newer signed release may be staged");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod unpack_tests {
+    /// A release archive unpacks without tar's own -z (BusyBox's tar has none): the files come out whole, and a
+    /// file that isn't gzip is refused.
+    #[test]
+    fn a_release_archive_unpacks_without_tars_own_gzip() {
+        let d = std::env::temp_dir().join(format!("arcade-unpack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src/pkg/bin")).unwrap();
+        std::fs::create_dir_all(d.join("out")).unwrap();
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        std::fs::write(d.join("src/pkg/bin/arcaded"), &body).unwrap();
+        std::fs::write(d.join("src/pkg/COMMIT"), "abc\n").unwrap();
+        let made = std::process::Command::new("tar").arg("-czf").arg(d.join("p.tar.gz")).arg("-C").arg(d.join("src")).arg("pkg").status().unwrap();
+        assert!(made.success());
+        super::unpack(&d.join("p.tar.gz"), &d.join("out")).unwrap();
+        assert_eq!(std::fs::read(d.join("out/pkg/bin/arcaded")).unwrap(), body);
+        assert_eq!(std::fs::read_to_string(d.join("out/pkg/COMMIT")).unwrap(), "abc\n");
+        std::fs::write(d.join("bad.tar.gz"), b"not gzip at all").unwrap();
+        assert!(super::unpack(&d.join("bad.tar.gz"), &d.join("out")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
