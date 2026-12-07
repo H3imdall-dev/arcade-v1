@@ -66,7 +66,11 @@ async function webInvoke(name, args = {}) {
   }
   if (name === "open_content") {
     const u = arcadeUrl(args.url);
-    const ok = String(u || "").startsWith(location.origin + "/") && /^\/(content\/[A-Za-z0-9]+|(app|ord)\/[a-z]+\/[A-Za-z0-9]+|site\/[a-z0-9]+\/[A-Za-z0-9._~%\/-]+)$/.test(String(u).slice(location.origin.length));
+    const path = String(u || "").startsWith(location.origin + "/") ? String(u).slice(location.origin.length) : "";
+    // No "." or ".." in the path, written out or percent-encoded: the browser folds them away, and the address opened
+    // would be another one than the address checked (review of PR 102).
+    const dots = path.split("/").some((w) => { let d; try { d = decodeURIComponent(w); } catch { return true; } return d === "." || d === ".." || w === "." || w === ".."; });
+    const ok = !!path && !dots && /^\/(content\/[A-Za-z0-9]+|(app|ord)\/[a-z]+\/[A-Za-z0-9]+|site\/[a-z0-9]+\/[A-Za-z0-9._~%\/-]+)$/.test(path);
     if (!ok) throw "only content from this arcade opens here";
     window.open(u, "_blank", "noopener,popup,width=900,height=900");
     return;

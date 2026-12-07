@@ -18,6 +18,12 @@
   let marks = load(MARKS), seen = load(SEEN);
   const back = [], fwd = [];
   let cur = null, httpBase = null, built = false, dir = null, dirAt = 0, seq = 0;
+  // A page that asks to go somewhere else as it loads (postMessage arcadeBrowse within a second of its load, no click
+  // needed) takes the place of the address it was opened at: nothing is added to Back or to Visited, so a page can't
+  // trap Back or fill Visited by redirecting. `quietSeq`: the show() that came about that way; `loadedAt`: when the
+  // frame shown now finished loading (0: not yet).
+  let quietSeq = 0, loadedAt = 0;
+  const EARLY_MS = 1000;
 
   const base = async () => {
     if (httpBase === null) {
@@ -110,9 +116,11 @@
     fwd.length = 0;
     return show(addr);
   }
-  async function show(addr) {
+  async function show(addr, quiet) {
     build();
     const my = ++seq;
+    quietSeq = quiet ? my : 0;
+    loadedAt = 0;
     cur = addr;
     await base();
     paintBar(null);
@@ -140,13 +148,19 @@
   }
   const note = (text, cls) => h("div", { class: "x-empty" + (cls ? " " + cls : "") }, text);
   function remember(addr, title) {
+    if (quietSeq === seq) return;   // a page's own redirect at load: not a place the user went
     seen = [{ a: addr, t: title || "", at: Date.now() }, ...seen.filter((s) => s.a !== addr)].slice(0, 30);
     save(SEEN, seen);
   }
   // The page itself: sandboxed as the Explorer runs an inscription (scripts only, an opaque origin, only /content/).
   function frame(path, title) {
-    return h("iframe", { class: "b-frame", src: httpBase + path, sandbox: "allow-scripts allow-pointer-lock", referrerpolicy: "no-referrer", title });
+    const f = h("iframe", { class: "b-frame", src: httpBase + path, sandbox: "allow-scripts allow-pointer-lock", referrerpolicy: "no-referrer", title });
+    f.addEventListener("load", () => { if (f.isConnected) loadedAt = Date.now(); });
+    return f;
   }
+  // Who an answer came from when it wasn't this arcade's own index (looked_up_by {node, tag}): as plain text.
+  const lender = (by) => by && typeof by === "object" ? (by.tag ? "@" + String(by.tag) : shortId(String(by.node || "")) || "another arcade") : "";
+  const lookedUp = (by) => by && typeof by === "object" ? vouchLine("yellow", `looked up by ${lender(by)}, not checked here`) : "";
   function trust(id) {
     const out = h("span", { class: "faint" }, "checking…");
     fetch(`${httpBase}/content/${id}`, { method: "HEAD" }).then((r) => {
@@ -172,13 +186,15 @@
         h("h2", { class: "x-h2" }, `${r.name} has a site on more than one chain`),
         h("p", { class: "faint" }, "Each chain has its own winner of a name. Pick one:"),
         ...(r.choices || []).map((c) => h("button", { class: "b-choice", onclick: () => go(`${c.chain_key || c.chain}:${r.name}${r.path && r.path !== "/" ? r.path : ""}`) },
-          h("b", {}, c.chain_key || c.chain), h("span", { class: "faint mono" }, " held by " + shortId(c.holder || ""))))));
+          h("b", {}, c.chain_key || c.chain), h("span", { class: "faint mono" }, " held by " + shortId(c.holder || "")), lookedUp(c.looked_up_by)))));
       return;
     }
     // The side panel: what the Explorer knows of the name and its site.
     const pages = (r.paths || []).filter((p) => p !== r.path);
     info.replaceChildren(
       h("h3", {}, r.name || addr),
+      // Holder, claim and record below are another arcade's word when this arcade doesn't keep the chain's names.
+      lookedUp(r.looked_up_by),
       row("Chain", ck ? h("span", { class: "chip" }, ck) : ""),
       row("Holder", r.holder ? h("span", { class: "link mono", title: r.holder, onclick: explorerAt("address", r.holder, ck) }, shortId(r.holder)) : ""),
       row("Name claim", r.claim ? ilink(typeof r.claim === "string" ? r.claim : r.claim.id, ck) : ""),
@@ -195,12 +211,17 @@
       return;
     }
     if (r.kind === "app" && r.app) {
-      await appDoor(r, view, stale);
+      await appDoor(r, ck, view, stale);
       remember(cur, r.name);
       return;
     }
     // A live mirror loads through /site (live first, its inscribed copy when the live site doesn't answer).
     const path = r.kind === "mirror" ? r.url : r.inscription ? `/content/${r.inscription}` : r.url;
+    // An answer without the page's address (an arcade from before text pages had one): said, never loaded as "undefined".
+    if (typeof path !== "string" || !path.startsWith("/")) {
+      view.replaceChildren(note(`${r.name || addr} has a page here, but the arcade that answered didn't say where to load it from. Update that arcade, or open the name in the Explorer.`, "bad"));
+      return;
+    }
     const f = frame(path, r.title || r.name);
     const n = chainNotice(r, ck);
     view.replaceChildren(...(n ? [n.box] : []), f);
@@ -270,13 +291,18 @@
       h("div", { class: "b-grid" }, ...r.versions.map((v) => h("button", { class: "b-card", onclick: () => go(`${v.chain_key || v.chain}:${bare}`) },
         h("b", {}, what(v)),
         h("span", { class: "mono faint" }, `held by ${shortId(v.holder || "")}`),
+        lookedUp(v.looked_up_by),
         h("span", { class: "b-meta" }, h("span", { class: "chip" }, v.chain_key || v.chain), v.number != null ? h("span", { class: "faint" }, ` record #${fmtN(v.number)}`) : ""))))));
   }
 
   // ---------- a name that opens an App Store app ----------
   // In its own app window, as the Apps tab opens it (its saves, rooms and wallet go through the arcade), never in this
   // tab's sandboxed frame; the newest version of the app the record names.
-  async function appDoor(r, view, stale) {
+  // A record counts when it sits at the name holder's address, whoever inscribed it (docs/APPCOMPAT.md, "Site records
+  // by gift"): anyone can send the holder a record pointing the name at an app of their own. So the card names the
+  // app's publisher beside the name's holder and warns unless they are the same address on the same chain, and the
+  // app only ever opens on a click of its button, never by arriving here (from a link, a redirect or the address bar).
+  async function appDoor(r, ck, view, stale) {
     const a = await api("apps.card", { chain: r.app.chain, txid: r.app.txid });
     if (stale()) return;
     const c = a.card || {}, newest = (a.versions && a.versions[0]) || { txid: a.txid, version: c.version };
@@ -289,13 +315,24 @@
     };
     const by = [a.creator_tag ? "@" + a.creator_tag : shortId(a.creator || ""), a.chain_name || a.chain, newest.version ? "v" + newest.version : "",
       a.withdrawn ? "withdrawn by its publisher" : ""].filter(Boolean).join(" · ");
+    const publisher = String(a.creator || ""), holder = String(r.holder || "");
+    const sameChain = !!ck && String(a.chain || "") === ck;
+    const same = sameChain && !!publisher && publisher === holder;
+    const who = (addr, tag, chain) => h("span", { class: "mono", title: addr }, (tag ? "@" + tag + " " : "") + (shortId(addr) || "unknown") + (chain ? ` (${chain})` : ""));
+    const warn = same ? "" : h("div", { class: "note warn", role: "alert" },
+      h("b", {}, sameChain ? "The app's publisher is not the name's holder. " : "The app's publisher and the name's holder are on different chains and can't be compared here. "),
+      "A site record counts when it sits at the holder's address, whoever made it, so someone else can point a name at their own app. Open it only if you know this publisher.");
     view.replaceChildren(h("div", { class: "b-app" },
       c.cover && httpBase ? h("img", { class: "b-app-cover", src: `${httpBase}/app/${a.chain}/${c.cover}`, alt: "" }) : "",
       h("h2", {}, c.name || r.name),
       h("p", { class: "faint" }, by),
       c.description ? h("p", {}, c.description) : "",
+      h("div", { class: "b-kv" }, h("span", { class: "faint" }, "App published by"), who(publisher, a.creator_tag, a.chain_name || a.chain)),
+      h("div", { class: "b-kv" }, h("span", { class: "faint" }, "Name held by"), who(holder, "", chainNames[ck] || ck)),
+      lookedUp(r.looked_up_by),
+      warn,
       h("p", { class: "faint" }, `${r.name} opens this App Store app in its own window: its saves, rooms and wallet work there as from the Apps tab.`),
-      h("button", { class: "primary", onclick: (e) => openIt(e.currentTarget) }, `Open ${c.name || "the app"}`)));
+      h("button", { class: same ? "primary" : "", onclick: (e) => openIt(e.currentTarget) }, same ? `Open ${c.name || "the app"}` : `Open ${c.name || "the app"} anyway`)));
   }
 
   // ---------- an inscription on its own ----------
@@ -363,7 +400,11 @@
     if (!f || ev.source !== f.contentWindow || typeof to !== "string" || to.length > 200) return;
     if (!/^([a-z0-9-]+\.)+[a-z0-9-]+(\/[A-Za-z0-9._~\/-]*)?$/i.test(to) && !IID.test(to)) return;
     const m = cur && cur.match(/^([a-z0-9]+):/i);
-    go(m && !IID.test(to) ? `${m[1]}:${to}` : to);
+    const next = m && !IID.test(to) ? `${m[1]}:${to}` : to;
+    // Asked before the page loaded, or within a second of it: no click can have come first. It replaces the address
+    // shown (Back still leads to where the user was before) and isn't put in Visited.
+    if (!loadedAt || Date.now() - loadedAt < EARLY_MS) { fwd.length = 0; show(next, true); return; }
+    go(next);
   });
 
   // Opening the tab: home the first time, else where it was. Others open it at an address with window.arcadeBrowse.go.

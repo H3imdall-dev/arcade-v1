@@ -198,6 +198,28 @@ Not yet run: cards 3e876e81 and 7f02bc78 (they read `.mesh` names, which need a 
 Pepecoin's names index and runs this branch), the answer fetched from another arcade over the mesh, and
 the refusal of callers that are not this computer (the test arcade listens on this computer only).
 
+#### Site records by gift: an open weakness (review of the Browser tab, 2026-12-06)
+
+A record counts when it **sits at the address that holds the name now**, whoever inscribed it
+(`arcade_ledger::sites::record`, the original arcades' rule). So anyone can inscribe a record for someone
+else's name and send that inscription to the holder's address: it is then the name's newest record, and
+its site. With app doors (`{"app": {chain, txid}}`) that makes the name open an app of the sender's
+choosing.
+
+- **Not fixed in the index.** The rule is the one every arcade on these chains reads sites by, the
+  original arcades among them; changing it on one arcade would make arcades disagree about a name's site.
+- **What the Browser does meanwhile.** A door's card names the app's publisher beside the name's holder
+  and warns unless they are the same address on the same chain (across chains they can't be compared, and
+  it says so); an app opens only on a click of the card's button, never by arriving at the name. Holder,
+  claim and record that another arcade looked up are marked "looked up by <arcade>, not checked here".
+  A page other than a door runs sandboxed (an opaque origin, only this arcade's `/content/`), so a gifted
+  HTML page can deface a name but reaches nothing of the viewer's.
+- **The proper fix**, for all arcades together at a set height per chain: a record counts only when the
+  address that **inscribed** it (the one its reveal's first input spent from, which only that key can sign)
+  holds the name at that point in chain order. The ARCADE chain's `.arcade` names already read records
+  that way (`docs/ARCADENAMES.md`, `arcade_ledger::arcnames`). Until then a holder undoes a gift by
+  inscribing a record of their own (the newest wins) or by sending the gifted inscription away.
+
 ### Step 4: rings (gap 7), area cells that move (gap 12), groups.save (gap 13)
 
 **Rings.** Ported from the original: a ring is said in the room `arcade!ring/<address>` and carries the
