@@ -1078,18 +1078,33 @@ fn read_open(net: &Net, dir: &std::path::Path) -> Option<Open> {
 /// stop answering audits, so the registry removes them the usual way, as fogkeep::release_sealed). Without this a coin
 /// removed and installed again found its old seals and never sealed those heights again (2026-11-28). How many went.
 pub fn remove_chain(node: &Node, chain: &str) -> usize {
-    let n = remove_chain_at(&node.home.join("arc"), chain);
+    let n = remove_chain_at(&node.home.join("arc"), chain, None);
     if n > 0 {
         forget_cache();
     }
     n
 }
 
-/// [`remove_chain`] under `<home>/arc`: each folder of sealed/ and open/ whose replica.json or open.json names `chain`.
-fn remove_chain_at(arc_root: &Path, chain: &str) -> usize {
+/// One family of a coin only: its sealed replicas and open segment go, on every network. For an index that starts
+/// over with other rows (the Dunes index's dune.v1 to dune.v2, 2026-12-07: crate::chains): its old segments hold the
+/// old journals, and with them here those heights would never be sealed again. How many went.
+pub fn remove_family(node: &Node, chain: &str, family: u8) -> usize {
+    let n = remove_chain_at(&node.home.join("arc"), chain, Some(family));
+    if n > 0 {
+        forget_cache();
+    }
+    n
+}
+
+/// [`remove_chain`] under `<home>/arc`: each folder of sealed/ and open/ whose replica.json or open.json names `chain`
+/// (and `family`, when one is given).
+fn remove_chain_at(arc_root: &Path, chain: &str, family: Option<u8>) -> usize {
     let names = |dir: &Path| {
         ["replica.json", "open.json"].iter().any(|f| {
-            std::fs::read(dir.join(f)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v| v["chain"] == chain)
+            std::fs::read(dir.join(f))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .is_some_and(|v| v["chain"] == chain && family.is_none_or(|f| v["family"].as_u64().unwrap_or(0) == f as u64))
         })
     };
     let Ok(nets) = std::fs::read_dir(arc_root) else { return 0 };
@@ -1357,10 +1372,34 @@ mod tests {
         mk("open", "pep-3", "replica.json", "pep");
         mk("open", "doge-0", "open.json", "doge");
         std::fs::create_dir_all(root.join("arctest/open/pep-9")).unwrap();
-        assert_eq!(remove_chain_at(&root, "pep"), 3);
+        assert_eq!(remove_chain_at(&root, "pep", None), 3);
         let left = |sub: &str| { let mut v: Vec<String> = std::fs::read_dir(root.join("arctest").join(sub)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(); v.sort(); v };
         assert_eq!(left("sealed"), ["bb"]);
         assert_eq!(left("open"), ["doge-0", "pep-9"], "a folder naming no chain is never deleted");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_family_takes_only_that_family_of_that_coin() {
+        let root = std::env::temp_dir().join(format!("arcseal-rmfam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |net: &str, sub: &str, name: &str, file: &str, chain: &str, family: u8| {
+            let d = root.join(net).join(sub).join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(file), format!("{{\"chain\": \"{chain}\", \"family\": {family}}}")).unwrap();
+        };
+        mk("arctest", "sealed", "aa", "replica.json", "doge", 14);
+        mk("arctest", "sealed", "ab", "replica.json", "doge", 1);
+        mk("arctest", "sealed", "ac", "replica.json", "pep", 14);
+        mk("arctest", "open", "doge-14", "open.json", "doge", 14);
+        mk("arctest", "open", "doge-0", "open.json", "doge", 0);
+        mk("arc", "sealed", "ba", "replica.json", "doge", 14);
+        assert_eq!(remove_chain_at(&root, "doge", Some(14)), 3, "the family's sealed and open folders, on every network");
+        let left = |net: &str, sub: &str| { let mut v: Vec<String> = std::fs::read_dir(root.join(net).join(sub)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(); v.sort(); v };
+        assert_eq!(left("arctest", "sealed"), ["ab", "ac"]);
+        assert_eq!(left("arctest", "open"), ["doge-0"]);
+        assert!(left("arc", "sealed").is_empty());
+        assert_eq!(remove_chain_at(&root, "doge", Some(14)), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

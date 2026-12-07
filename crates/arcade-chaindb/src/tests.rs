@@ -315,6 +315,29 @@ fn indexer_in_commit_undo_and_backfill_agree() {
     assert_eq!(bdb.scan_all("addon.v1.count").unwrap().len(), 1);
 }
 
+/// A walk held for now (tx index rows still in the log) returns 0 while blocks are left: `walk_left` says so, so a walk
+/// loop waits instead of stopping with the index empty for good (node 2, 2026-12-07: arcnames.v2 added at a start).
+#[test]
+fn a_held_walk_still_has_blocks_left() {
+    let a = fixture();
+    let c = a.p.chain_no;
+    let cb1 = tx(&[], &[(5000, p2pkh(1))], 1);
+    let b1 = block(a.g.hash(), vec![cb1.clone()], 2);
+    let b2 = block(b1.hash(), vec![tx(&[], &[(1, p2pkh(9))], 2)], 3);
+    a.db.connect_blocks(a.p, &[b1, b2]).unwrap();
+    assert!(!a.db.walk_left(a.p, "count").unwrap(), "no such index: nothing to walk");
+    a.db.add_indexer(c, std::sync::Arc::new(CountTx)).unwrap();
+    assert!(a.db.walk_left(a.p, "count").unwrap(), "added after blocks 1 and 2: both left");
+    let flag = k_state(c, crate::addrbuild::TXS_PENDING);
+    a.db.wstore(c).unwrap().write(|w| w.put(STATE, &flag, b"1")).unwrap();
+    assert_eq!(a.db.backfill(a.p, "count", 500).unwrap(), 0, "held while tx index rows wait");
+    assert!(a.db.walk_left(a.p, "count").unwrap(), "held is not caught up");
+    a.db.wstore(c).unwrap().write(|w| w.del(STATE, &flag).map(|_| ())).unwrap();
+    assert_eq!(a.db.backfill(a.p, "count", 500).unwrap(), 2);
+    assert_eq!(a.db.indexed_to(c, "count").unwrap(), Some(2));
+    assert!(!a.db.walk_left(a.p, "count").unwrap(), "caught up");
+}
+
 /// CountTx with a journal: its table is family 7's.
 struct JournaledCount;
 impl crate::Indexer for JournaledCount {

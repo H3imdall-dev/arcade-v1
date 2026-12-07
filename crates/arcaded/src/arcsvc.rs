@@ -562,6 +562,31 @@ fn home_indexers(p: &ChainParams) -> Vec<Arc<dyn arcade_chaindb::Indexer>> {
     v
 }
 
+/// Walk one of the ARCADE chain's indexes over the blocks stored before it was added, until it is caught up to the
+/// tip. A walk that returns nothing while blocks are left is held for now (tx index rows still in the log right after
+/// a start, a bulk build) and is tried again: before, it stopped there, and an index new in a release (v0.1.213's
+/// arcnames.v2 on an arcade restarted onto it) stayed empty for good, since live blocks only reach an index caught up
+/// to their parent (node 2, 2026-12-07: no .arcade name or site at all).
+fn walk_index(n: &Arc<Node>, p: &ChainParams, name: &str) {
+    loop {
+        match n.chain.backfill(p, name, 500) {
+            Ok(0) => match n.chain.walk_left(p, name) {
+                Ok(true) => std::thread::sleep(Duration::from_secs(5)),
+                Ok(false) => break,
+                Err(e) => {
+                    eprintln!("arc: the {name} index: {e}");
+                    break;
+                }
+            },
+            Ok(_) => std::thread::sleep(Duration::from_millis(30)),
+            Err(e) => {
+                eprintln!("arc: the {name} index stopped catching up: {e}");
+                break;
+            }
+        }
+    }
+}
+
 /// Carry the snapshot into the store's ledger (only rows not there yet) and note it there.
 fn carry_in(db: &ChainDb, p: &ChainParams) -> Result<(), String> {
     let Some((c, want, snap)) = SNAPSHOT.lock().unwrap().clone().filter(|x| x.0 == p.chain_no) else { return Ok(()) };
@@ -1788,16 +1813,7 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
             .name("arc-home-index".into())
             .spawn(move || {
                 for name in home_names {
-                    loop {
-                        match n.chain.backfill(p, name, 500) {
-                            Ok(0) => break,
-                            Ok(_) => std::thread::sleep(std::time::Duration::from_millis(30)),
-                            Err(e) => {
-                                eprintln!("arc: the {name} index stopped catching up: {e}");
-                                break;
-                            }
-                        }
-                    }
+                    walk_index(&n, p, name);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -1812,16 +1828,7 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
             .name("arc ledger walk".into())
             .spawn(move || {
                 for name in ledger_names {
-                    loop {
-                        match n.chain.backfill(p, name, 500) {
-                            Ok(0) => break,
-                            Ok(_) => std::thread::sleep(Duration::from_millis(30)),
-                            Err(e) => {
-                                eprintln!("arc: the {name} index: {e}");
-                                break;
-                            }
-                        }
-                    }
+                    walk_index(&n, p, name);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -3696,7 +3703,7 @@ fn earn_view(node: &Node, p: &'static ChainParams) -> Result<Value, String> {
         .filter_map(|ix| match crate::arcseg::index_family(&ix) {
             None => Some(json!({"index": ix, "why": "not paid on this network: it has no journal family to seal"})),
             Some(f) if listing.is_some_and(|(net, at)| !arcade_arc::segment::family_at(&net, f, at)) => {
-                Some(json!({"index": ix, "why": "not paid on this network yet: its journal family is listed from rules version 4"}))
+                Some(json!({"index": ix, "why": if f == arcade_chaindb::journal::DUNES { "sealed and kept here, not paid on this network yet: the catalog takes the dunes family from rules version 10" } else { "not paid on this network yet: its journal family is listed from rules version 4" }}))
             }
             Some(f) if paid && !fams.contains(&f) => Some(json!({"index": ix, "why": "not sealed: its journals don't run here from the index's start (an index taken in as a copy)"})),
             _ => None,

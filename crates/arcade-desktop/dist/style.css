@@ -895,3 +895,65 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 .b-prop-out { font-size: 13px; }
 .b-prop-checks { display: grid; gap: 2px; font-size: 13px; }
 .b-mx .trust { margin-right: 4px; }
+
+/* Inscribe: the earlier Doginals look (a dark box with a glow, pill tabs), in the picked chain's colours: --ic (the
+   coin's colour), --ic-ink (text on it), --ic-rgb (for the see-through shades), set by inscribe.js paint(). */
+#inscribe { --ic: #ffcc00; --ic-ink: #111; --ic-rgb: 255, 204, 0; }
+.insc-hero { display: flex; gap: 16px; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; padding: 22px 22px 18px; margin-bottom: 4px;
+  border-radius: 22px; color: #fffaea; border: 1px solid rgba(var(--ic-rgb), .3);
+  background: radial-gradient(circle at 85% 0%, rgba(var(--ic-rgb), .24), transparent 45%), radial-gradient(circle at 0% 100%, rgba(var(--ic-rgb), .10), transparent 40%), linear-gradient(145deg, #0d0b08 0%, #17150d 55%, #0f0d09 100%);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, .25), inset 0 1px 0 rgba(255, 255, 255, .08); }
+.insc-hero-l { flex: 1 1 320px; min-width: 0; }
+.insc-hero h1 { margin: 8px 0 4px; font-size: 26px; letter-spacing: -.01em; color: #fffaea; }
+.insc-hero p { margin: 0 0 14px; color: rgba(255, 250, 234, .75); }
+.insc-pill { display: inline-block; background: var(--ic); color: var(--ic-ink); font-weight: 800; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; padding: 3px 10px; border-radius: 999px; }
+.insc-hero-r { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; min-width: 0; }
+.insc-stat { display: flex; gap: 10px; align-items: baseline; }
+.insc-stat span { color: rgba(255, 250, 234, .6); font-size: 12px; }
+.insc-stat b { color: var(--ic); font-size: 18px; font-variant-numeric: tabular-nums; }
+.insc-addr { font: 12px var(--mono); color: rgba(255, 250, 234, .75); background: rgba(255, 255, 255, .06); border: 1px solid rgba(255, 255, 255, .14); padding: 3px 10px; border-radius: 999px; overflow-wrap: anywhere; }
+/* The chain menu in the box: the window's own chain menu (.chainsel), on the dark box. */
+.insc-cs { display: inline-block; }
+.insc-cs > button { background: rgba(255, 255, 255, .08); border: 1px solid rgba(var(--ic-rgb), .45); color: #fffaea; }
+.insc-cs > button:hover { border-color: var(--ic); background: rgba(var(--ic-rgb), .14); }
+.insc-cs .caret { border-color: rgba(255, 250, 234, .7); }
+.insc-cs .menu { color: var(--ink); }
+.insc-cs .menu button.on, .insc-cs .menu button:hover { background: rgba(var(--ic-rgb), .18); }
+.insc-views { margin: 16px 0 14px; padding: 4px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); width: fit-content; max-width: 100%; box-sizing: border-box; }
+.insc-view { border: 0; border-radius: 999px; padding: 7px 16px; background: none; color: var(--muted); font-weight: 600; }
+.insc-view.on { background: var(--ic); color: var(--ic-ink); border-color: var(--ic); }
+#inscribe .insc-drop { border-color: rgba(var(--ic-rgb), .5); border-radius: 16px; background: linear-gradient(180deg, rgba(var(--ic-rgb), .12), transparent); }
+#inscribe .insc-drop:hover, #inscribe .insc-drop.over, #inscribe .insc-drop:focus-visible { border-color: var(--ic); background: rgba(var(--ic-rgb), .2); outline: none; }
+#inscribe .insc-bar .m { background: var(--ic); }
+#inscribe .insc-bar .s { background: var(--ic); opacity: .45; }
+#inscribe button.primary { background: var(--ic); border-color: var(--ic); color: var(--ic-ink); }
+#inscribe .insc-cardi.click:hover { border-color: var(--ic); box-shadow: 0 0 0 3px rgba(var(--ic-rgb), .15); }
+
+/* My inscriptions: trading-card shaped cards (63 x 88), the art as large as fits, centred, black around a picture of
+   another shape (above and below a square one); its details come up over it on hover or keyboard focus. */
+#inscribe .insc-art { grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr)); gap: 14px; }
+#inscribe .insc-art .insc-cardi { position: relative; aspect-ratio: 63 / 88; padding: 0; overflow: hidden; border-radius: 14px; border: 1px solid var(--line);
+  background: #000; min-width: 0; outline: none; }
+#inscribe .insc-art .insc-pic { position: absolute; inset: 0; display: grid; place-items: center; }
+#inscribe .insc-art .insc-pic img { width: 100%; height: 100%; object-fit: contain; border-radius: 0; background: none; image-rendering: auto; }
+#inscribe .insc-art .insc-tile.big { width: 100%; height: 100%; border: 0; border-radius: 0; font-size: 20px; font-weight: 800; color: var(--ic); background: #111; }
+#inscribe .insc-art .insc-over { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: flex-end; gap: 5px; padding: 12px; overflow-y: auto;
+  color: #fffaea; background: linear-gradient(180deg, rgba(10, 9, 6, .15) 0%, rgba(10, 9, 6, .78) 45%, rgba(10, 9, 6, .94) 100%);
+  opacity: 0; transform: translateY(6px); transition: opacity .16s ease, transform .16s ease; pointer-events: none; }
+#inscribe .insc-art .insc-cardi:hover .insc-over, #inscribe .insc-art .insc-cardi:focus-within .insc-over { opacity: 1; transform: none; pointer-events: auto; }
+#inscribe .insc-art .insc-cardi:hover, #inscribe .insc-art .insc-cardi:focus-visible { border-color: var(--ic); box-shadow: 0 0 0 3px rgba(var(--ic-rgb), .2); }
+#inscribe .insc-art .insc-over .pill { align-self: flex-start; }
+#inscribe .insc-oname { font-size: 14px; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+#inscribe .insc-ometa { font-size: 12px; color: rgba(255, 250, 234, .75); }
+#inscribe .insc-oid { display: block; font-size: 10.5px; line-height: 1.35; color: var(--ic); overflow-wrap: anywhere; word-break: break-all; background: none; padding: 0; }
+#inscribe .insc-obtns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+#inscribe .insc-obtns .insc-copy { padding: 4px 10px; font-size: 12px; border-radius: 999px; background: var(--ic); color: var(--ic-ink); border: 0; font-weight: 600; }
+#inscribe .insc-obtns .insc-copy + .insc-copy { background: rgba(255, 255, 255, .12); color: #fffaea; border: 1px solid rgba(255, 255, 255, .25); }
+
+/* Wallet NFTs: cards about a quarter larger than the Explorer's, never wider than the wallet's box (a long number and
+   the Send button wrap inside the card instead of pushing it past the right edge). */
+#w-pane .x-grid { grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr)); gap: 12px; }
+#w-pane .x-ins { min-width: 0; }
+#w-pane .x-ins .cap { flex-wrap: wrap; align-items: center; min-width: 0; }
+#w-pane .x-ins .cap b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#w-pane .x-ins .cap button { flex: none; }

@@ -359,7 +359,7 @@ impl<'a> Units<'a> {
 /// The index families, with the indexer each comes from (the riders come with ord's).
 const JOURNALED: &[(u8, &str)] = {
     use arcade_chaindb::journal::*;
-    &[(ORD, "ord.v1"), (LEDGER, "ledger.v1"), (PROFILES, "profiles.v1"), (MESSAGES, "messages.v1"), (NAMES, "ord.v1"), (TOKENS, "ord.v1"), (MAPS, "ord.v1"), (TAGS, "tags.v1"), (DOGEFEED, "dproto.v1")]
+    &[(ORD, "ord.v1"), (LEDGER, "ledger.v1"), (PROFILES, "profiles.v1"), (MESSAGES, "messages.v1"), (NAMES, "ord.v1"), (TOKENS, "ord.v1"), (MAPS, "ord.v1"), (TAGS, "tags.v1"), (DOGEFEED, "dproto.v1"), (DUNES, "dune.v2")]
 };
 
 /// The journal family of an index as Chains & Coins names it; None for an index with no journal (addresses,
@@ -375,6 +375,7 @@ pub fn index_family(index: &str) -> Option<u8> {
         "tokens" => TOKENS,
         "maps" => MAPS,
         "dogefeed" => DOGEFEED,
+        "dunes" => DUNES,
         _ => return None,
     })
 }
@@ -426,6 +427,22 @@ pub fn families(node: &Node, p: &ChainParams, net: &Net, at: u64) -> Vec<u8> {
     v
 }
 
+/// The families sealed here: [`families`], and the index families the catalog doesn't take yet whose journals run
+/// here from the index's start (dunes before rules version 10, docs/DUNES.md). Those are sealed and kept like
+/// any other (their plain rows dropped); they are neither measured, offered nor registered until the catalog takes
+/// them ([`families`] is what those use).
+pub fn families_sealed(node: &Node, p: &ChainParams, net: &Net, at: u64) -> Vec<u8> {
+    let mut v = families(node, p, net, at);
+    if !crate::arcsvc::runs(p) {
+        for f in [arcade_chaindb::journal::DUNES] {
+            if !v.contains(&f) && !segment::family_at(net, f, at) && journal_span(node, p, f).is_some() {
+                v.push(f);
+            }
+        }
+    }
+    v
+}
+
 /// A family's name for people.
 pub fn family_name(family: u8) -> &'static str {
     use arcade_chaindb::journal::*;
@@ -440,6 +457,7 @@ pub fn family_name(family: u8) -> &'static str {
         MAPS => "maps",
         TAGS => "tags",
         DOGEFEED => "dogefeed",
+        DUNES => "dunes",
         segment::FAMILY_COINS => "coins",
         segment::FAMILY_BLOBS => "blobs",
         segment::FAMILY_BLOBS_TEMP => "temporary blobs",
@@ -982,7 +1000,7 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
     let work: Vec<(&'static ChainParams, u8)> = kept_here
         .into_iter()
         .filter(|p| crate::arcsvc::runs(p) || earn_on(node, p.key))
-        .flat_map(|p| families(node, p, net, height).into_iter().filter(|f| seal_work(node, net, p, *f).is_some_and(|(next, settled)| next <= settled)).map(move |f| (p, f)))
+        .flat_map(|p| families_sealed(node, p, net, height).into_iter().filter(|f| seal_work(node, net, p, *f).is_some_and(|(next, settled)| next <= settled)).map(move |f| (p, f)))
         .collect();
     let work = coins_first(work, |p| p.key);
     let Some(&(p0, f0)) = work.first() else {
@@ -1329,7 +1347,7 @@ pub fn status(node: &Node, net: &Net, full: u64, height: u64) -> serde_json::Val
     let chains: Vec<serde_json::Value> = kept(node, net, height)
         .iter()
         .map(|p| {
-            let fams: Vec<serde_json::Value> = families(node, p, net, height)
+            let fams: Vec<serde_json::Value> = families_sealed(node, p, net, height)
                 .into_iter()
                 .map(|f| {
                     let ranges = CUTS.lock().unwrap().get(&(p.chain_no, f)).map(|c| c.ranges.len()).unwrap_or(0);
@@ -1436,7 +1454,22 @@ mod tests {
         for (ix, f) in [("ord", 1), ("ledger", 2), ("profiles", 3), ("names", 5), ("tokens", 6), ("maps", 7)] {
             assert_eq!(index_family(ix), Some(f));
         }
-        assert_eq!(JOURNALED.iter().map(|j| j.0).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6, 7, 8, 12]);
+        assert_eq!(JOURNALED.iter().map(|j| j.0).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6, 7, 8, 12, 14]);
+    }
+
+    #[test]
+    fn dunes_is_family_14_listed_from_rules_version_10() {
+        use arcade_chaindb::journal::DUNES;
+        assert_eq!(DUNES, segment::FAMILY_DUNES);
+        assert_eq!(DUNES, 14);
+        assert_eq!(index_family("dunes"), Some(DUNES));
+        assert_eq!(family_name(DUNES), "dunes");
+        assert!(JOURNALED.contains(&(DUNES, arcade_ledger::dunes::INDEX)));
+        assert_eq!(arcade_ledger::dunes::INDEX, "dune.v2");
+        assert!(segment::FAMILIES.contains(&DUNES));
+        // No network schedules rules version 10 (RULES_DUNES) yet; 9 is ord packs: the catalog doesn't take it anywhere.
+        assert!(!segment::family_at(&arcade_arc::params::MAINNET, DUNES, 10_000_000));
+        assert!(!segment::family_at(&arcade_arc::params::TESTNET, DUNES, 10_000_000));
     }
 
     #[test]

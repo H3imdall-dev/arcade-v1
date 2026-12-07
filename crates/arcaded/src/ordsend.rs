@@ -28,15 +28,53 @@ pub fn refused(id: &str, offset: u64, on: &[String]) -> Option<String> {
     None
 }
 
+/// Dunes on the coin of an inscription about to be sent (Dogecoin, docs/DUNES.md): the coin goes whole to the
+/// recipient, and any dunes on it with it. Review of PR 105 (2026-12-07): `ord.send` never looked, so an inscription
+/// sitting on a coin that also held dunes gave them away unsaid.
+///
+/// - The coin holds dunes: refused, naming them, unless `with_dunes` (the caller means to send both).
+/// - Nobody could check it (this arcade's Dunes index hasn't read it, or isn't kept and fewer than two arcades vouch
+///   for the coin): sent, with a caution for the preview.
+///
+/// Ok: (the dunes going along, a caution for the preview).
+pub(crate) fn dunes_check(node: &Node, p: &'static arcade_chain::params::ChainParams, coin: &Utxo, with_dunes: bool) -> Result<(Vec<String>, Option<Value>), String> {
+    if p.net != "doge" {
+        return Ok((Vec::new(), None));
+    }
+    let (view, names) = crate::ordsafe::dunes_on(node, p, coin);
+    dunes_verdict(view, names, with_dunes, || crate::ordsafe::dunes_progress(node, p))
+}
+
+/// The rule of [`dunes_check`], from what is known of the coin (`view`) and the dunes this arcade's index reads on
+/// it (`names`; empty when a waiting transaction or another arcade says it holds some).
+pub(crate) fn dunes_verdict(view: crate::ordsafe::DuneView, names: Vec<String>, with_dunes: bool, progress: impl Fn() -> String) -> Result<(Vec<String>, Option<Value>), String> {
+    use crate::ordsafe::Held;
+    use crate::shares::{caution, Trust};
+    let which = if names.is_empty() { "which ones this arcade can't tell yet: a waiting transaction or another arcade says so".to_string() } else { names.join(", ") };
+    match view.held {
+        Held::No => Ok((names, None)),
+        Held::Yes if with_dunes => Ok((names, Some(caution(Trust::Yellow, &format!("This inscription's coin also holds dunes ({which}). They go to the recipient with it."))))),
+        Held::Yes => Err(format!(
+            "that inscription's coin also holds dunes ({which}): sending it would hand them to the recipient too. dunes.send leaves a coin carrying an inscription alone, so they can't be moved off it first; to send the inscription and its dunes together, give with_dunes: true"
+        )),
+        Held::Unknown => {
+            let level = if view.trust == Trust::Yellow { Trust::Yellow } else { Trust::Grey };
+            let why = if level == Trust::Yellow { "only one arcade vouched that it holds none".to_string() } else { progress() };
+            Ok((names, Some(caution(level, &format!("This inscription's coin couldn't be checked for dunes ({why}). If it holds any, they go to the recipient with the inscription.")))))
+        }
+    }
+}
+
 /// `inscription` (an id, or a number) on `chain` (default: home) to `to`. Built and shown with its fee; sent when `go`.
-pub fn send(node: &Node, chain: Option<&str>, inscription: &str, to: &str, go: bool) -> Result<Value, String> {
+/// `with_dunes`: send it although its coin also holds dunes ([`dunes_check`]).
+pub fn send(node: &Node, chain: Option<&str>, inscription: &str, to: &str, go: bool, with_dunes: bool) -> Result<Value, String> {
     let p = match chain.filter(|c| !c.is_empty()) {
         Some(k) => crate::chains::find(k).ok_or_else(|| format!("unknown chain {k}"))?,
         None => node.params,
     };
     let wanted = inscription.trim().trim_start_matches('#');
     if crate::borrow::is_borrowed(p.key) {
-        return send_borrowed(node, p, wanted, to, go);
+        return send_borrowed(node, p, wanted, to, go, with_dunes);
     }
     if !crate::chains::kept(node, p) {
         return Err(format!("{} is neither installed nor borrowed here: an inscription is sent from a copy of the chain this arcade keeps or borrows", p.name));
@@ -62,6 +100,7 @@ pub fn send(node: &Node, chain: Option<&str>, inscription: &str, to: &str, go: b
         return Err("that is this wallet's own address".into());
     }
     let first = vec![Utxo { outpoint: op, value: coin.value, script: coin.script.clone() }];
+    let (dunes, dunes_caution) = dunes_check(node, p, &first[0], with_dunes)?;
     let fee_coins: Vec<Utxo> = crate::ordsafe::keep_free(node, p, own.coins).into_iter().filter(|u| u.outpoint != op).collect();
     let tx = build_keys(node, p, &own.keys, first, fee_coins, vec![TxOutSpec { value: coin.value, script }], &own.change.1)?;
     if tx.inputs.first().map(|i| i.prevout) != Some(op) || tx.outputs.first().map(|o| o.value) != Some(coin.value) {
@@ -72,7 +111,13 @@ pub fn send(node: &Node, chain: Option<&str>, inscription: &str, to: &str, go: b
     let mut v = json!({"chain": p.key, "inscription": iid, "coin": format!("{}:{}", op.txid.to_hex(), op.vout), "value": coin.value,
                        "from": from, "kind": own.kind.id(), "kind_label": own.kind.label(),
                        "to": to, "fee": fee, "txid": tx.txid.to_hex(), "size": tx.raw.len(), "hex": hex::encode(&tx.raw)});
+    if p.net == "doge" {
+        v["dunes"] = json!(dunes);
+        v["caution"] = json!(dunes_caution);
+    }
     if go {
+        // Signed: its receipt is written before it goes out (crate::receipts).
+        crate::receipts::signed(node, p.key, &tx.txid);
         v["txid"] = json!(crate::swaps::send(node, p, &tx)?);
         v["sent"] = json!(true);
         let _ = node.app.event("wallet", &format!("sent inscription {iid} on {} to {to} ({})", p.name, v["txid"].as_str().unwrap_or("")));
@@ -156,7 +201,7 @@ fn parse_op(s: &str) -> Option<OutPoint> {
 /// checked against its block), where the inscription sits from up to three independent arcades keeping the ord index
 /// (all that answer must agree), built and signed here (the key never leaves), sent through the lenders and tracked
 /// until a block has it.
-fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wanted: &str, to: &str, go: bool) -> Result<Value, String> {
+fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wanted: &str, to: &str, go: bool, with_dunes: bool) -> Result<Value, String> {
     if arcade_ledger::ord::ord_start(p).is_none() {
         return Err(format!("{} has no ord inscriptions", p.name));
     }
@@ -197,6 +242,8 @@ fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wan
     let (from, own) = crate::coinsend::holder(node, p, &coin.script, |sc| Ok(script_coins(node, p, sc, &legacy0)))?
         .ok_or("that inscription is not this wallet's (its coin is on none of this wallet's addresses)")?;
     let first = vec![Utxo { outpoint: op, value: coin.value, script: coin.script.clone() }];
+    // (Borrowed, no Dunes index is kept here: what the arcades keeping it say of the coin.)
+    let (dunes, dunes_caution) = dunes_check(node, p, &first[0], with_dunes)?;
     let fee_coins: Vec<Utxo> = crate::ordsafe::keep_free(node, p, own.coins).into_iter().filter(|u| u.outpoint != op).collect();
     let tx = build_keys(node, p, &own.keys, first, fee_coins.clone(), vec![TxOutSpec { value: coin.value, script }], &own.change.1)?;
     if tx.inputs.first().map(|i| i.prevout) != Some(op) || tx.outputs.first().map(|o| o.value) != Some(coin.value) {
@@ -212,8 +259,12 @@ fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wan
     let mut v = json!({"chain": p.key, "inscription": iid, "coin": format!("{}:{}", op.txid.to_hex(), op.vout), "value": coin.value,
                        "from": from, "kind": own.kind.id(), "kind_label": own.kind.label(),
                        "to": to, "fee": fee, "txid": tx.txid.to_hex(), "size": tx.raw.len(), "borrowed": true,
-                       "caution": crate::shares::worse_caution(located, crate::ordsafe::caution(node, p, &spent))});
+                       "caution": crate::shares::worse_caution(crate::shares::worse_caution(located, dunes_caution), crate::ordsafe::caution(node, p, &spent))});
+    if p.net == "doge" {
+        v["dunes"] = json!(dunes);
+    }
     if go {
+        crate::receipts::signed(node, p.key, &tx.txid);
         v["txid"] = json!(crate::swaps::send(node, p, &tx)?);
         v["sent"] = json!(true);
         let _ = node.app.event("wallet", &format!("sent inscription {iid} on {} (borrowed) to {to} ({})", p.name, v["txid"].as_str().unwrap_or("")));
@@ -225,6 +276,35 @@ fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wan
 mod tests {
     use super::{locate, refused};
     use serde_json::json;
+
+    /// Review of PR 105 (2026-12-07): an inscription on a coin that also holds dunes is not sent unless the caller
+    /// says to send both; a coin nobody could check for dunes is sent with a caution.
+    #[test]
+    fn an_inscription_on_a_coin_holding_dunes_is_not_sent_unasked() {
+        use super::dunes_verdict;
+        use crate::ordsafe::{DuneView, Held};
+        use crate::shares::Trust;
+        let view = |held, trust| DuneView { held, trust };
+        let at = || "the Dunes index here has read to block 5 of 9".to_string();
+        let names = || vec!["12.5 WHO•LET•THE•DOGS•OUT".to_string()];
+        // Holds dunes: refused, naming them and the way through.
+        let e = dunes_verdict(view(Held::Yes, Trust::Green), names(), false, at).unwrap_err();
+        assert!(e.contains("12.5 WHO•LET•THE•DOGS•OUT") && e.contains("with_dunes: true"), "{e}");
+        // ... also when only a waiting transaction or another arcade says so.
+        let e = dunes_verdict(view(Held::Yes, Trust::Yellow), Vec::new(), false, at).unwrap_err();
+        assert!(e.contains("holds dunes") && e.contains("can't tell yet"), "{e}");
+        // Asked to send both: sent, the preview naming what goes along.
+        let (going, c) = dunes_verdict(view(Held::Yes, Trust::Green), names(), true, at).unwrap();
+        assert_eq!(going, names());
+        assert!(c.unwrap()["note"].as_str().unwrap().contains("go to the recipient"));
+        // Nobody could check: a caution saying where the index stands (grey), or that one arcade vouched (yellow).
+        let (going, c) = dunes_verdict(view(Held::Unknown, Trust::Grey), Vec::new(), false, at).unwrap();
+        let c = c.unwrap();
+        assert!(going.is_empty() && c["level"] == "grey" && c["note"].as_str().unwrap().contains("block 5 of 9"), "{c}");
+        assert_eq!(dunes_verdict(view(Held::Unknown, Trust::Yellow), Vec::new(), false, at).unwrap().1.unwrap()["level"], "yellow");
+        // Known to hold none: nothing said.
+        assert_eq!(dunes_verdict(view(Held::No, Trust::Green), Vec::new(), false, at).unwrap(), (Vec::new(), None));
+    }
 
     /// An inscription on any of the wallet's address kinds (2026-12-05: Litecoin and Bitcoin ords mostly sit on
     /// Taproot addresses) goes from that address: its coin first and whole, signed by that kind's key, fee coins of
@@ -273,7 +353,7 @@ mod tests {
         let to_a = arcade_ledger::address::base58check(p.p2pkh_version, &[7; 20]);
         for (i, &kd) in AddrKind::ALL.iter().enumerate() {
             let id = arcade_ledger::ord::iid_str(&iid(i as u32));
-            let r = super::send(node, None, &id, &to_a, false).unwrap_or_else(|e| panic!("{kd:?}: {e}"));
+            let r = super::send(node, None, &id, &to_a, false, false).unwrap_or_else(|e| panic!("{kd:?}: {e}"));
             assert_eq!((r["kind"].as_str(), r["from"].as_str()), (Some(kd.id()), Some(addr(kd).0.as_str())), "{kd:?}");
             let tx = arcade_chain::Tx::parse_with(&hex::decode(r["hex"].as_str().unwrap()).unwrap(), &p.format).unwrap();
             assert_eq!(tx.inputs[0].prevout, coin(i as u32).outpoint, "{kd:?}: the inscription's coin first");
@@ -286,9 +366,9 @@ mod tests {
         }
         // Not this wallet's; to one of its own addresses.
         let theirs = arcade_ledger::ord::iid_str(&iid(5));
-        assert!(super::send(node, None, &theirs, &to_a, false).unwrap_err().contains("not this wallet's"));
+        assert!(super::send(node, None, &theirs, &to_a, false, false).unwrap_err().contains("not this wallet's"));
         let mine = arcade_ledger::ord::iid_str(&iid(0));
-        assert!(super::send(node, None, &mine, &addr(AddrKind::Taproot).0, false).unwrap_err().contains("own address"));
+        assert!(super::send(node, None, &mine, &addr(AddrKind::Taproot).0, false, false).unwrap_err().contains("own address"));
     }
 
     #[test]

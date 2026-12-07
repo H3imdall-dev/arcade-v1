@@ -68,8 +68,15 @@ pub struct SparseCtx<'a, 'b, 'db> {
 /// that matter, and must then write exactly the rows [`Indexer::connect`] writes for the block.
 pub trait Bulk: Send + Sync {
     /// Whether a transaction can matter by its own bytes alone (read in parallel, in any order).
-    /// The coinbase is never asked.
+    /// The coinbase is asked only for an index that says so ([`Bulk::coinbase`]).
     fn candidate(&self, params: &ChainParams, tx: &Tx) -> bool;
+    /// Whether a block's coinbase can matter to the index. False (ord: an inscription is revealed by an input, and
+    /// a coinbase spends no coin): the coinbase is never asked about, never in the stream and never handed to
+    /// [`Bulk::connect_sparse`], as before this method. True (dunes: a coinbase's outputs may carry a dunestone):
+    /// a coinbase [`Bulk::candidate`] names is carried and handed over at position 0 like any other candidate.
+    fn coinbase(&self, _params: &ChainParams) -> bool {
+        false
+    }
     /// The table whose keys (C | txid 32 | vout u32 BE | ...) name the coins whose spender
     /// matters whatever its own bytes say.
     fn live_table(&self) -> &'static str;

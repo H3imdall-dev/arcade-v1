@@ -25,7 +25,8 @@ pub const MODES: &[&str] = &["light", "chain", "index", "full", "shared"];
 pub const MESSAGE_CHAINS: &[&str] = &["pep", "doge", "dgb"];
 
 pub const INDEXES: &[&str] = &["addresses", "messages", "ledger", "profiles", "ord", "names", "maps", "tokens", "collections", "dogefeed", "runes", "dunes"];
-pub const COMING: &[&str] = &["runes", "dunes"];
+/// Dunes came off this list with docs/DUNES.md (arcade_ledger::dunes).
+pub const COMING: &[&str] = &["runes"];
 const HOME_DEFAULT: &[&str] = &["ledger", "profiles"];
 
 pub struct ChainRun {
@@ -55,6 +56,7 @@ pub fn indexer_name(index: &str) -> &'static str {
         "messages" => "messages.v1",
         "ord" | "names" | "maps" | "tokens" => "ord.v1",
         "dogefeed" => "dproto.v1",
+        "dunes" => arcade_ledger::dunes::INDEX,
         _ => "",
     }
 }
@@ -103,6 +105,7 @@ pub(crate) fn tables_of(index: &str) -> Vec<String> {
         "tokens" => s(&[arcade_ledger::tokens::TICK, arcade_ledger::tokens::BAL, arcade_ledger::tokens::HOLDER, arcade_ledger::tokens::XFER]),
         "collections" => s(arcade_ledger::collreg::TABLES),
         "dogefeed" => s(&arcade_ledger::dproto::tables()),
+        "dunes" => s(arcade_ledger::dunes::TABLES),
         _ => vec![],
     }
 }
@@ -150,6 +153,29 @@ fn normalize(p: &ChainParams, indexes: &[String], home: bool) -> Result<Vec<Stri
     Ok(out)
 }
 
+/// An arcade that ran the first Dunes index (`dune.v1`, 2026-12-04 to 2026-12-07) builds `dune.v2` from the first
+/// dune height (docs/DUNES.md, Version 2). Before the new index reads its first block, what the old one left for
+/// journal family 14 goes: its journal rows and files (they would answer for heights the new index hasn't written
+/// yet) and its sealed and open segments (with them here those heights would never be sealed again, and they hold
+/// the old rows). Family 14 is listed and registered on no network, so no replica anyone counts on is lost. The old
+/// index's own rows go in the background afterwards (crate::ixinitsvc), its progress row last: that row is how
+/// this knows the old index was here.
+fn dunes_starts_over(node: &Node, p: &ChainParams) {
+    use arcade_ledger::dunes::{INDEX, V1_INDEX};
+    let c = p.chain_no;
+    if !matches!(node.chain.indexed_to(c, V1_INDEX), Ok(Some(_))) || !matches!(node.chain.indexed_to(c, INDEX), Ok(None)) {
+        return;
+    }
+    let family = arcade_chaindb::journal::DUNES;
+    let seals = crate::arcseal::remove_family(node, p.key, family);
+    match node.chain.forget_journals(c, family) {
+        Ok(rows) => {
+            let _ = node.app.event("chains", &format!("{}: the Dunes index is built again from block {} in its new form (dune.v2); the first one's {rows} journal rows and {seals} sealed segments are gone, its rows follow", p.name, arcade_ledger::dunes::START_DOGE));
+        }
+        Err(e) => eprintln!("chains: {}: forgetting the first Dunes index's journals: {e}", p.name),
+    }
+}
+
 fn register_shared(node: &Node, p: &'static ChainParams, indexes: &[String], share: &Value) -> Result<(), String> {
     let c = p.chain_no;
     for ix in indexes {
@@ -158,6 +184,10 @@ fn register_shared(node: &Node, p: &'static ChainParams, indexes: &[String], sha
             "profiles" => node.chain.add_indexer(c, Arc::new(arcade_ledger::index::ProfileIndexer)),
             "messages" => node.chain.add_indexer(c, Arc::new(arcade_ledger::messages::MessageIndexer)),
             "dogefeed" => node.chain.add_indexer(c, Arc::new(arcade_ledger::dproto::DprotoIndexer)),
+            "dunes" => {
+                dunes_starts_over(node, p);
+                node.chain.add_indexer(c, Arc::new(arcade_ledger::dunes::DunesIndexer))
+            }
             "ord" => {
                 let riders: Vec<&str> = indexes.iter().map(|s| s.as_str()).filter(|i| is_rider(i)).collect();
                 node.chain.remove_indexer(c, "ord.v1");
@@ -1400,6 +1430,7 @@ fn label(p: &ChainParams, ix: &str) -> String {
         "tokens" => format!("{} tokens", arcade_ledger::tokens::protocol(p).map(|x| x.0).unwrap_or("Token").to_uppercase()),
         "collections" => "Collections".into(),
         "dogefeed" => crate::dproto::feed(p.key).map(|f| f.name).unwrap_or("DogeFeed").into(),
+        "dunes" => "Dunes".into(),
         _ => ix.into(),
     }
 }
@@ -1515,7 +1546,7 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
         None => (node.home_mode.clone(), home_indexes(node)),
     };
     // A bulk build of the ord index (crate::ixinitsvc): a row per phase.
-    if indexes.iter().any(|i| indexer_name(i) == crate::ixinitsvc::NAME) {
+    if indexes.iter().any(|i| crate::ixinitsvc::BULK.contains(&indexer_name(i))) {
         stages.extend(crate::ixinitsvc::stages(node, p));
     }
     // Index files written during an address or ord build (arcade_chaindb::ixdirect).
@@ -1590,6 +1621,7 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
             "ledger" => arcade_ledger::engine::gates(p).activation as u64,
             "profiles" | "messages" => p.index_start as u64,
             "dogefeed" => arcade_ledger::dproto::start_of(p.net).unwrap_or(0) as u64,
+            "dunes" => arcade_ledger::dunes::START_DOGE as u64,
             _ => ord_start(p).unwrap_or(0) as u64,
         };
         let running = node.chain.indexers_for(c).contains(&name);

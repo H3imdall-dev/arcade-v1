@@ -896,6 +896,9 @@ fn lock_step(node: &Node, leg: &Value, spec: &Spec, st: &mut Value, o: Option<&V
         }
         ("ord", "start") => {
             let coin = own_ord_coin(node, p, &pk, leg["asset"].as_str().unwrap_or(""))?;
+            // A coin that also holds dunes (Dogecoin): the lock, and then the other side, would take them with the
+            // inscription, unsaid (review of PR 105, 2026-12-07; crate::ordsend::dunes_check). Not locked.
+            crate::ordsend::dunes_check(node, p, &coin, false).map_err(|e| e.replace("; to send the inscription and its dunes together, give with_dunes: true", ": it is not locked for a swap"))?;
             let value = coin.value;
             let fee_coins: Vec<Utxo> = coins(node, p, &pk).into_iter().filter(|u| u.outpoint != coin.outpoint).collect();
             let tx = build(node, p, &sk, vec![coin], fee_coins, vec![TxOutSpec { value, script: script.clone() }, TxOutSpec { value: spec.reserve, script: script.clone() }], &own)?;

@@ -27,8 +27,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The index built in bulk (its riders are part of it).
+/// The ord index, built in bulk (its riders are part of it).
 pub const NAME: &str = "ord.v1";
+/// The indexes built in bulk, in turn (docs/DUNES.md: dunes after ord).
+pub const BULK: &[&str] = &[NAME, arcade_ledger::dunes::INDEX];
+
+/// An index built in bulk as the status rows and events name it.
+fn label(name: &str) -> &'static str {
+    if name == arcade_ledger::dunes::INDEX { "dunes" } else { "ord" }
+}
 /// How long the ord build waits for the address build to start its read before reading alone.
 const TAP_GRACE: Duration = Duration::from_secs(180);
 
@@ -38,14 +45,24 @@ struct Svc {
     notes: BTreeMap<u16, String>,
     /// Stop flags of builds running now.
     stops: BTreeMap<u16, Arc<AtomicBool>>,
-    /// Chains whose build failed: walked until the next start (and why).
-    failed: BTreeMap<u16, String>,
-    /// Chains whose build was asked for by hand (built even when near the tip).
-    forced: BTreeSet<u16>,
+    /// The builds that failed, by chain and index name: that index is walked until the next start (and why).
+    /// By index, not by chain: one failed dunes pass turned off ord's bulk build on the chain too (2026-12-07).
+    failed: BTreeMap<(u16, &'static str), String>,
+    /// The builds asked for by hand, by chain and index name (built even when near the tip).
+    forced: BTreeSet<(u16, &'static str)>,
     /// Chains waiting for the address build's read, and since when.
     tap_wait: BTreeMap<u16, Instant>,
     /// Chains that read the blocks themselves (the address build did not start in time).
     alone: BTreeSet<u16>,
+}
+
+impl Svc {
+    fn has_failed(&self, c: u16, name: &str) -> bool {
+        self.failed.keys().any(|(ch, n)| *ch == c && *n == name)
+    }
+    fn is_forced(&self, c: u16, name: &str) -> bool {
+        self.forced.iter().any(|(ch, n)| *ch == c && *n == name)
+    }
 }
 
 fn svc() -> std::sync::MutexGuard<'static, Svc> {
@@ -121,39 +138,39 @@ fn mode_of(node: &Node, p: &ChainParams) -> Option<String> {
 }
 
 /// Whether bulk builds apply to this chain here at all: on, the chain runs with full blocks
-/// (Shared storage keeps some blocks elsewhere: walked), its build has not failed.
-fn applies(node: &Node, p: &ChainParams) -> bool {
+/// (Shared storage keeps some blocks elsewhere: walked), this index's build has not failed.
+fn applies(node: &Node, p: &ChainParams, name: &str) -> bool {
     on()
         && !arcade_chaindb::db::STOPPING.load(Ordering::Relaxed)
         && mode_of(node, p).is_some_and(|m| m != "shared" && m != "light")
-        && node.chain.indexers_for(p.chain_no).contains(&NAME)
+        && node.chain.indexers_for(p.chain_no).contains(&name)
         && !crate::chaindrive::moving(p.key)
-        && !svc().failed.contains_key(&p.chain_no)
+        && !svc().has_failed(p.chain_no, name)
 }
 
-fn plan(node: &Node, p: &ChainParams) -> Option<Plan> {
+fn plan(node: &Node, p: &ChainParams, name: &str) -> Option<Plan> {
     let c = p.chain_no;
-    if !applies(node, p) {
+    if !applies(node, p, name) {
         return None;
     }
     node.chain.set_index_init_dir(c, Some(scratch(node, c)));
     let (force, alone) = {
         let s = svc();
-        (s.forced.contains(&c), s.alone.contains(&c))
+        (s.is_forced(c, name), s.alone.contains(&c))
     };
-    node.chain.index_init_plan(p, NAME, force, alone).ok()
+    node.chain.index_init_plan(p, name, force, alone).ok()
 }
 
 /// Whether the walk of index `name` on this chain stands back: a bulk build of it runs, or
 /// will (the chain thread asks before each walk).
 pub fn holds(node: &Node, p: &ChainParams, name: &str) -> bool {
-    if name != NAME {
+    if !BULK.contains(&name) {
         return false;
     }
     if node.chain.index_init_active(p.chain_no, name) {
         return true;
     }
-    matches!(plan(node, p), Some(Plan::Wait { .. } | Plan::Extract { .. } | Plan::Pass { .. }))
+    matches!(plan(node, p, name), Some(Plan::Wait { .. } | Plan::Extract { .. } | Plan::Pass { .. }))
 }
 
 /// Whether the address build of this chain matches inputs to coins by the sorted join (see the
@@ -164,9 +181,9 @@ pub fn pick_join(node: &Node, p: &ChainParams) -> (bool, &'static str) {
     }
     let c = p.chain_no;
     // The ord build shares the join's read: one read of the stored blocks for both.
-    if applies(node, p) {
+    if applies(node, p, NAME) {
         node.chain.set_index_init_dir(c, Some(scratch(node, c)));
-        let force = svc().forced.contains(&c);
+        let force = svc().is_forced(c, NAME);
         if matches!(node.chain.index_init_plan(p, NAME, force, true), Ok(Plan::Extract { .. })) {
             return (true, "one read of the stored blocks for the addresses and the ord index");
         }
@@ -190,7 +207,7 @@ pub fn prepare_one_pass(node: &Node, p: &ChainParams) {
     let c = p.chain_no;
     let join = match std::env::var("ARCADE_ADDR_JOIN") {
         Ok(v) => v != "0",
-        Err(_) if applies(node, p) => {
+        Err(_) if applies(node, p, NAME) => {
             node.chain.set_index_init_dir(c, Some(scratch(node, c)));
             true
         }
@@ -203,35 +220,36 @@ pub fn prepare_one_pass(node: &Node, p: &ChainParams) {
 pub fn by_hand(node: &Node, p: &'static ChainParams, index: &str) -> Result<Value, String> {
     let c = p.chain_no;
     match index {
-        "ord" | "names" | "maps" | "tokens" => {
+        "ord" | "names" | "maps" | "tokens" | "dunes" => {
+            let (name, what_ix) = if index == "dunes" { (arcade_ledger::dunes::INDEX, "dunes") } else { (NAME, "ord") };
             if !on() {
                 return Err("bulk index builds are off (ARCADE_INDEX_INIT=0)".into());
             }
-            if !node.chain.indexers_for(c).contains(&NAME) {
-                return Err(format!("the ord index is not on {} (chain index add {} ord)", p.name, p.key));
+            if !node.chain.indexers_for(c).contains(&name) {
+                return Err(format!("the {what_ix} index is not on {} (chain index add {} {what_ix})", p.name, p.key));
             }
             if mode_of(node, p).is_none_or(|m| m == "shared" || m == "light") {
                 return Err(format!("{} does not keep every block here (or is paused): its indexes are walked", p.name));
             }
             {
                 let mut s = svc();
-                s.failed.remove(&c);
-                s.forced.insert(c);
+                s.failed.remove(&(c, name));
+                s.forced.insert((c, name));
             }
             node.chain.set_index_init_dir(c, Some(scratch(node, c)));
-            let plan = node.chain.index_init_plan(p, NAME, true, false).map_err(|e| e.to_string())?;
+            let plan = node.chain.index_init_plan(p, name, true, false).map_err(|e| e.to_string())?;
             let what = match &plan {
                 Plan::Walk(why) => format!("nothing to build in bulk: {why}"),
                 Plan::Wait { why, .. } => format!("waiting: {why}"),
-                Plan::Extract { from, to } => format!("reading stored blocks {from}..={to}, then the ord pass"),
-                Plan::Pass { from, to } if from > to => "writing the index files of the ord build".to_string(),
-                Plan::Pass { from, to } => format!("the ord pass over blocks {from}..={to}"),
+                Plan::Extract { from, to } => format!("reading stored blocks {from}..={to}, then the {what_ix} pass"),
+                Plan::Pass { from, to } if from > to => format!("writing the index files of the {what_ix} build"),
+                Plan::Pass { from, to } => format!("the {what_ix} pass over blocks {from}..={to}"),
             };
-            Ok(json!({"chain": p.key, "index": "ord", "plan": what, "note": "chains.status shows the Index init rows"}))
+            Ok(json!({"chain": p.key, "index": what_ix, "plan": what, "note": "chains.status shows the Index init rows"}))
         }
         "addresses" => Err("the Addresses index is already built in bulk from the stored blocks when it is added (chain index add <key> addresses); its rows show as Addresses · 1-6".into()),
         "txs" => Err("the transaction index is written by the init build (and by every block as it is stored); there is nothing to build apart".into()),
-        _ => Err(format!("{index} is walked, not built in bulk (ord, with names, maps and tokens, is)")),
+        _ => Err(format!("{index} is walked, not built in bulk (ord, with names, maps and tokens, and dunes are)")),
     }
 }
 
@@ -289,30 +307,37 @@ pub fn stages(node: &Node, p: &ChainParams) -> Vec<Value> {
     let note = svc().notes.get(&c).cloned().unwrap_or_default();
     if let Some(pr) = node.chain.index_init_progress(c) {
         let x = if pr.extract.note.is_empty() { "the stored blocks read once, by several threads".to_string() } else { pr.extract.note.clone() };
-        let o = if note.is_empty() { format!("the ord index's own code over only the transactions that matter · {}", pr.pass.note) } else { note.clone() };
+        let l = label(&pr.index);
+        let o = if note.is_empty() { format!("the {l} index's own code over only the transactions that matter · {}", pr.pass.note) } else { note.clone() };
         return vec![
             row("Index init · extract", pr.extract.state, pr.extract.at, pr.extract.of, &x, "waiting"),
-            row("Index init · ord", pr.pass.state, pr.pass.at, pr.pass.of, &o, "waiting for the extract"),
+            row(&format!("Index init · {l}"), pr.pass.state, pr.pass.at, pr.pass.of, &o, "waiting for the extract"),
         ];
     }
-    // Planned, not started yet (the service looks every few seconds, or waits for the address build).
-    match plan(node, p) {
-        Some(Plan::Wait { why, from, to, .. }) => {
-            let of = (to - from + 1) as u64;
-            vec![row("Index init · extract", 0, 0, of, "", &format!("waiting: {why}")), row("Index init · ord", 0, 0, of, "", "waiting for the extract")]
-        }
-        Some(Plan::Extract { from, to }) => {
-            let of = (to - from + 1) as u64;
-            vec![row("Index init · extract", 0, 0, of, "", "about to start"), row("Index init · ord", 0, 0, of, "", "waiting for the extract")]
-        }
-        // Only the index files of a direct build are left to write (their own row says so).
-        Some(Plan::Pass { from, to }) if from > to => Vec::new(),
-        Some(Plan::Pass { from, to }) => {
-            let of = (to - from + 1) as u64;
-            vec![row("Index init · extract", 2, of, of, "", ""), row("Index init · ord", 0, 0, of, "", "about to go on")]
-        }
-        _ => Vec::new(),
+    // Planned, not started yet (the service looks every few seconds, or waits for the address build): the first
+    // index with a build to come.
+    for name in BULK {
+        let pass = format!("Index init · {}", label(name));
+        let rows = match plan(node, p, name) {
+            Some(Plan::Wait { why, from, to, .. }) => {
+                let of = (to - from + 1) as u64;
+                vec![row("Index init · extract", 0, 0, of, "", &format!("waiting: {why}")), row(&pass, 0, 0, of, "", "waiting for the extract")]
+            }
+            Some(Plan::Extract { from, to }) => {
+                let of = (to - from + 1) as u64;
+                vec![row("Index init · extract", 0, 0, of, "", "about to start"), row(&pass, 0, 0, of, "", "waiting for the extract")]
+            }
+            // Only the index files of a direct build are left to write (their own row says so).
+            Some(Plan::Pass { from, to }) if from > to => return Vec::new(),
+            Some(Plan::Pass { from, to }) => {
+                let of = (to - from + 1) as u64;
+                vec![row("Index init · extract", 2, of, of, "", ""), row(&pass, 0, 0, of, "", "about to go on")]
+            }
+            _ => continue,
+        };
+        return rows;
     }
+    Vec::new()
 }
 
 /// Background: build the ord index of chains far behind their stored blocks.
@@ -325,7 +350,32 @@ pub fn run(node: Arc<Node>) {
         let mut chains: Vec<&'static ChainParams> = vec![node.params];
         chains.extend(node.extra.lock().unwrap().values().filter(|r| !r.paused.load(Ordering::Relaxed)).map(|r| r.params));
         for p in chains {
+            drop_dunes_v1(&node, p);
             one(&node, p);
+        }
+    }
+}
+
+/// The rows of the first Dunes index (`dune.v1`, 2026-12-04 to 2026-12-07) go, some each round, once the new index
+/// (`dune.v2`) is on the chain: crate::chains has by then forgotten the old journals and seals, which it knows to do
+/// by the old index's progress row, and that row goes here with the last rows.
+fn drop_dunes_v1(node: &Node, p: &ChainParams) {
+    use arcade_ledger::dunes::{INDEX, V1_INDEX, V1_TABLES};
+    let c = p.chain_no;
+    if !node.chain.indexers_for(c).contains(&INDEX) || !matches!(node.chain.indexed_to(c, V1_INDEX), Ok(Some(_))) {
+        return;
+    }
+    let tables: Vec<String> = V1_TABLES.iter().map(|t| t.to_string()).collect();
+    let t = Instant::now();
+    // Short writes (the chain's own writes wait behind each), for a few seconds a round.
+    while t.elapsed() < Duration::from_secs(3) && !arcade_chaindb::db::STOPPING.load(Ordering::Relaxed) {
+        match node.chain.remove_index_batch(c, V1_INDEX, &tables, 20_000) {
+            Ok(0) => {
+                let _ = node.app.event("chains", &format!("{}: the rows of the first Dunes index (dune.v1) are gone", p.name));
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => return eprintln!("index init: {}: removing the first Dunes index's rows: {e}", p.name),
         }
     }
 }
@@ -344,14 +394,19 @@ fn one(node: &Arc<Node>, p: &'static ChainParams) {
     if std::env::var("ARCADE_ADDR_JOIN").is_err() && pick_join(node, p).0 {
         node.chain.set_addr_join(true);
     }
-    match plan(node, p) {
-        None | Some(Plan::Walk(_)) => {
+    // Each index built in bulk in turn (ord first): the first with something to do now, or to wait for.
+    let next = BULK.iter().find_map(|name| match plan(node, p, name) {
+        None | Some(Plan::Walk(_)) => None,
+        Some(pl) => Some((*name, pl)),
+    });
+    match next {
+        None | Some((_, Plan::Walk(_))) => {
             let mut s = svc();
             s.notes.remove(&c);
             s.tap_wait.remove(&c);
-            s.forced.remove(&c);
+            s.forced.retain(|(ch, _)| *ch != c);
         }
-        Some(Plan::Wait { why, tap, .. }) => {
+        Some((_, Plan::Wait { why, tap, .. })) => {
             let mut s = svc();
             s.notes.insert(c, format!("waiting: {why}"));
             if tap && !crate::addrsvc::building(c) {
@@ -363,24 +418,25 @@ fn one(node: &Arc<Node>, p: &'static ChainParams) {
                 s.tap_wait.remove(&c);
             }
         }
-        Some(Plan::Extract { .. } | Plan::Pass { .. }) => build(node, p),
+        Some((name, Plan::Extract { .. } | Plan::Pass { .. })) => build(node, p, name),
     }
 }
 
-fn build(node: &Arc<Node>, p: &'static ChainParams) {
+fn build(node: &Arc<Node>, p: &'static ChainParams, name: &'static str) {
     let c = p.chain_no;
     let stop = Arc::new(AtomicBool::new(false));
     let (force, alone) = {
         let mut s = svc();
         s.stops.insert(c, stop.clone());
         s.tap_wait.remove(&c);
-        (s.forced.contains(&c), s.alone.contains(&c))
+        (s.is_forced(c, name), s.alone.contains(&c))
     };
-    let _ = node.app.event("chains", &format!("{}: building the ord index in bulk from the stored blocks", p.name));
+    let l = label(name);
+    let _ = node.app.event("chains", &format!("{}: building the {l} index in bulk from the stored blocks", p.name));
     let started = Instant::now();
-    let r = node.chain.index_init_run(p, NAME, force, alone, crate::watchdog::budget(p.key), &stop, &mut |s| {
+    let r = node.chain.index_init_run(p, name, force, alone, crate::watchdog::budget(p.key), &stop, &mut |s| {
         // The chain was stopped, paused, moved or lost its index meanwhile: end after this write.
-        if !applies(node, p) {
+        if !applies(node, p, name) {
             stop.store(true, Ordering::Relaxed);
         }
         svc().notes.insert(c, s);
@@ -390,21 +446,21 @@ fn build(node: &Arc<Node>, p: &'static ChainParams) {
         s.stops.remove(&c);
         s.notes.remove(&c);
         if matches!(r, Ok(Ran::Done { .. })) {
-            s.forced.remove(&c);
+            s.forced.remove(&(c, name));
             s.alone.remove(&c);
         }
     }
     match r {
         Ok(Ran::Done { blocks }) => {
-            let _ = node.app.event("chains", &format!("{}: ord index built in bulk: {blocks} blocks in {} min; the last blocks are walked", p.name, started.elapsed().as_secs() / 60));
+            let _ = node.app.event("chains", &format!("{}: {l} index built in bulk: {blocks} blocks in {} min; the last blocks are walked", p.name, started.elapsed().as_secs() / 60));
         }
         Ok(_) => {}
         Err(e) => {
-            svc().failed.insert(c, e.to_string());
+            svc().failed.insert((c, name), e.to_string());
             // In the service log too: an app event alone is easy to miss (a 1.32 GB journal record stopped a
             // Dogecoin build twice and showed nowhere else).
-            eprintln!("index init: {}: the bulk build of the ord index stopped: {e}", p.name);
-            let _ = node.app.event("chains", &format!("{}: the bulk build of the ord index stopped: {e}; the index is walked from where it got to", p.name));
+            eprintln!("index init: {}: the bulk build of the {l} index stopped: {e}", p.name);
+            let _ = node.app.event("chains", &format!("{}: the bulk build of the {l} index stopped: {e}; the index is walked from where it got to", p.name));
         }
     }
 }
@@ -435,6 +491,26 @@ mod tests {
         assert!(!done(&w) && w["unit"] == "rows");
         let finished = row("Index init · extract", 2, 7, 1_116_120, "", "");
         assert!(done(&finished) && finished["at"] == finished["of"] && finished["pct"] == 100.0);
+    }
+
+    /// 2026-12-07: `failed` and `forced` were kept by chain, so a dunes pass that failed stopped ord's bulk build
+    /// on that chain until the next start, and a build of one asked for by hand forced the other's.
+    #[test]
+    fn a_failed_or_forced_build_is_one_indexes_not_the_chains() {
+        let (ord, dunes) = (NAME, arcade_ledger::dunes::INDEX);
+        assert_eq!(BULK, [ord, dunes], "ord first");
+        let mut s = Svc::default();
+        s.failed.insert((3, dunes), "the stream is cut short".into());
+        s.forced.insert((3, dunes));
+        assert!(s.has_failed(3, dunes) && !s.has_failed(3, ord) && !s.has_failed(4, dunes));
+        assert!(s.is_forced(3, dunes) && !s.is_forced(3, ord) && !s.is_forced(4, dunes));
+        // Asking for ord by hand clears and forces ord's only.
+        s.failed.remove(&(3, ord));
+        s.forced.insert((3, ord));
+        assert!(s.has_failed(3, dunes) && s.is_forced(3, ord));
+        // One index's build done: the other's stays asked for.
+        s.forced.remove(&(3, ord));
+        assert!(s.is_forced(3, dunes) && !s.is_forced(3, ord));
     }
 
     #[test]
