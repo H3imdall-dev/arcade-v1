@@ -854,6 +854,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("session", "string", "A session id."),
     ("set", "object", "Settings to set."),
     ("sha", "string", "A content's sha256 (64 hex characters), as this arcade serves it."),
+    ("sha256", "string", "The sha256 of a file's bytes (64 hex characters)."),
     ("short_only", "boolean", "Only what is short of its copy floor."),
     ("sig", "string", "A signature."),
     ("signal", "object", "A WebRTC signal."),
