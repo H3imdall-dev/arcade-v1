@@ -392,6 +392,15 @@ struct Peer {
     /// The height its last tip frame named, and when (its word only: what `chains.status` and `status chain=` show
     /// as the best height peers know of, never used to judge a block).
     told_height: Option<(u64, Instant)>,
+    /// The tip it told us when a block of its branch was refused for breaking the rules: while it still names that
+    /// tip, its branch isn't one we are behind on (an arcade left on old rules past a rules height kept this one
+    /// "catching up" for good, and with it every install and all sealing, 2026-12-07 at ARCADE testnet 13000).
+    refused: Option<Hash256>,
+}
+
+/// Whether what `p` told us says our copy is behind: a tip we lack, unless that tip's branch broke the rules here.
+fn says_behind(wants: Option<Hash256>, refused: Option<Hash256>) -> bool {
+    wants.is_some() && wants != refused
 }
 
 impl Svc {
@@ -440,8 +449,8 @@ impl Svc {
         // tick slowly under load still isn't caught up: it neither lends nor stops borrowing; Kiko 2026-11-25, love at
         // 4098 of 6000 read her wallet from her own copy).
         let ours = TIP_HEIGHT.load(Ordering::Relaxed);
-        let behind = peers.values().any(|p| p.wants.is_some() && p.seen.is_some_and(|t| t.elapsed() < LINKED))
-            || told_past(peers.values().filter_map(|p| p.told_height), ours, Instant::now());
+        let behind = peers.values().any(|p| says_behind(p.wants, p.refused) && p.seen.is_some_and(|t| t.elapsed() < LINKED))
+            || told_past(peers.values().filter(|p| p.wants.is_none() || says_behind(p.wants, p.refused)).filter_map(|p| p.told_height), ours, Instant::now());
         let up = !behind && (peers.values().any(|p| p.heard) || self.started.elapsed() > ALONE_AFTER);
         drop(peers);
         if up {
@@ -2381,6 +2390,9 @@ fn on_answer(node: &Node, svc: &Svc, link: &mut Link, f: &Frame) -> Result<(), L
                 let tip = svc.st.lock().unwrap().chain.tip().height;
                 eprintln!("arc: a block from {} wasn't taken: {e} (its height {bh}, our tip {tip}, {nblobs} blobs, {missing} without bytes)", &link.peer_id[..link.peer_id.len().min(12)]);
                 if broke_rules(&e) {
+                    if let Some(p) = svc.peers.lock().unwrap().get_mut(&link.peer_id) {
+                        p.refused = p.wants;
+                    }
                     strike(svc, &link.peer_id);
                 }
                 break;
@@ -4670,6 +4682,15 @@ mod tests {
         let old = now.checked_sub(TOLD_FOR + Duration::from_secs(1)).unwrap();
         assert!(!told_past([(6000, old)].into_iter(), 4098, now));
         assert!(!told_past(std::iter::empty(), 4098, now));
+    }
+
+    #[test]
+    fn a_branch_that_broke_the_rules_doesnt_hold_us_back() {
+        let (a, b) = (Hash256([1; 32]), Hash256([2; 32]));
+        assert!(says_behind(Some(a), None));
+        assert!(!says_behind(Some(a), Some(a)));
+        assert!(says_behind(Some(b), Some(a)), "a new tip of its is asked for again");
+        assert!(!says_behind(None, Some(a)));
     }
 
     /// An update waits only for a seed proof still running for the task the tip wants.
