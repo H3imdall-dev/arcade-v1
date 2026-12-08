@@ -71,9 +71,12 @@ runs more sites by holding more names.
 ## Over Arcade inscriptions (since 2026-12-07)
 
 One kind of inscription per chain: on ARCADE that is the Arcade inscription (INSC), and names, sites, deploys,
-launches and mints are read from those by `arcade_ledger::inscnames` (index `inscnames.v2`, tables `sites.in2.*`). The
+launches and mints are read from those by `arcade_ledger::inscnames` (index `inscnames.v3`, tables `sites.in3.*`). The
 inline items above are retired: still read where a command says `retired`, never written or counted anew.
 
+- **A name that changes hands has no site until its new holder deploys** (v3). The move is kept in the name's history
+  (`kind: "moved"`), deploy keys go with it, and the old holder's deploys stop being the site at once. Blocks and
+  mounted deploys are served by id whoever holds anything: a library mounted by its deploy id keeps working.
 - **What it reads.** Each block's own ledger rows (births and moves of inscriptions), and the body of a one-piece
   text/plain or JSON inscription from the transaction that made it (its first `total` bytes). An id is the txid
   (`<txid>i0` is the same).

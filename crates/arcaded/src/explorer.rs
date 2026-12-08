@@ -149,7 +149,7 @@ pub const FORWARDABLE: &[&str] = &[
     "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag", "explorer.search",
     "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription", "explorer.dogefeed_address",
     "explorer.inscription_types", "explorer.site", "explorer.sites", "explorer.ledger_bytes", "explorer.page", "explorer.app_cards",
-    "explorer.ord_outpoints", "explorer.collections", "explorer.collection", "explorer.collection_of", "explorer.held",
+    "explorer.ord_outpoints", "explorer.find_sha", "explorer.collections", "explorer.collection", "explorer.collection_of", "explorer.held",
     "explorer.msg_rows", "explorer.msg_file", "explorer.a_reactions", "explorer.a_replies", "explorer.a_records", "explorer.activity",
     "explorer.arc_storage_summary", "explorer.arc_segments", "explorer.arc_holders", "explorer.arc_payouts",
     "explorer.arc_ledger", "explorer.token_note", "explorer.prize_rows", "explorer.arc_blobs", "explorer.arc_fog_nodes",
@@ -977,6 +977,7 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     let n = |d: u64, max: u64| req["n"].as_u64().unwrap_or(d).clamp(1, max);
     match cmd {
         "explorer.ord_outpoints" => crate::ordsafe::answer(node, x.p, req),
+        "explorer.find_sha" => crate::ordsha::answer(node, x.p, req),
         "explorer.dune_outpoints" => crate::ordsafe::dune_answer(node, x.p, req),
         "explorer.collections" => {
             x.need("collections")?;
@@ -1835,12 +1836,14 @@ fn insc_site(x: &Ctx, name: &str) -> Value {
     let c = x.c();
     let (claim, holder) = ins::claim(&x.node.chain, c, &name).map(|(i, o)| (Some(i), o)).unwrap_or((None, None));
     let hist = ins::history(&x.node.chain, c, &name);
-    let page = hist.first().map(|s| {
+    // A name that changed hands since its last deploy has no site until its new holder deploys ("moved" is newest).
+    let now = ins::site(&x.node.chain, c, &name);
+    let page = now.as_ref().map(|s| {
         let born = s["id"].as_str().and_then(|id| ins::born_of(&x.node.chain, c, id)).unwrap_or_default();
         json!({"id": s["id"], "kind": s["kind"], "height": s["h"], "number": born["n"]})
     });
     json!({"name": name, "claim": claim, "holder": holder, "holder_tag": holder.as_deref().and_then(|o| tag_of(x, o)),
-           "site": hist.first(), "page": page, "history": hist, "format": "arcade inscriptions", "scanning": insc_scanning(x)})
+           "site": now, "page": page, "history": hist, "format": "arcade inscriptions", "scanning": insc_scanning(x)})
 }
 
 /// A mint of a launch (arcade_ledger::ordlaunch) gets `item`: which collection item it is, so a preview draws the
