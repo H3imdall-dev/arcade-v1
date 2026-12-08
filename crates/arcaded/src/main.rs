@@ -112,6 +112,7 @@ mod doginals;
 mod msgsvc;
 mod namesites;
 mod ordtypes;
+mod ordsha;
 mod staker;
 mod sitesvc;
 mod siteid;
@@ -829,6 +830,10 @@ fn main() {
     {
         let n = node.clone();
         std::thread::Builder::new().name("ord types".into()).spawn(move || ordtypes::run(n)).unwrap();
+    }
+    {
+        let n = node.clone();
+        std::thread::Builder::new().name("ord sha".into()).spawn(move || ordsha::run(n)).unwrap();
     }
     {
         let n = node.clone();

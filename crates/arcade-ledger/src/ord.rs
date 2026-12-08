@@ -48,7 +48,7 @@ pub const PENDING_BODY: &str = "ord.v1.pending_body";
 pub const PENDING_TXS: &str = "ord.v1.pending_txs";
 pub const TABLES: &[&str] = &[INSC, NUM, PENDING, AT, LOC, BLOCK, STATE, IDS, PENDING_BODY, PENDING_TXS, PACK, MEMBER];
 /// Tables each arcade derives from the others itself (index copies leave them out).
-pub const DERIVED: &[&str] = &[crate::ordtypes::TYPES];
+pub const DERIVED: &[&str] = &[crate::ordtypes::TYPES, crate::ordsha::SHA];
 pub const GROUPS: u64 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -875,6 +875,7 @@ impl OrdIndexer {
                     crate::ordtypes::add(l, c, m, number as u64, &ct)?;
                     *typed = true;
                 }
+                crate::ordsha::add(l, c, number as u64, &iid, &body)?;
             }
         }
         // The riders (tokens, names) count blessed inscriptions after #0 only, as ord20-indexer does (`number > 0`).
@@ -1395,6 +1396,7 @@ impl OrdIndexer {
                     crate::ordtypes::add(l, c, m, number, &ct)?;
                     f.typed = true;
                 }
+                crate::ordsha::add(l, c, number, &iid, &cm.p.body)?;
             }
             for h in &self.hooks {
                 h.born(l, c, &Born { params: p, iid: &iid, number, height: height, ctype: &ct, body: &cm.p.body,
