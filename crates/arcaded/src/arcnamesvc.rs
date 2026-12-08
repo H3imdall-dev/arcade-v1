@@ -348,6 +348,10 @@ pub(crate) fn coin_terms(node: &Node, p: &'static ChainParams, lid: &str) -> Res
         q["for"] = json!(a);
     }
     let t = crate::explorer::handle(node, "explorer.launch", &q).map_err(|e| format!("{}'s launches aren't read here, and no arcade on the mesh answered for {lid}: {e}", p.name))?;
+    // What the mint pays and to whom is never only its word: the terms must be the launch inscription's own, read from
+    // its transaction (checked against its txid). Whether the launch counts and how many are minted stay its word.
+    let body = launch_body(node, p, lid)?;
+    same_terms(&t, &body).map_err(|k| format!("the arcade that answered for {lid} gives another {k} than the launch inscription says: not minting from it"))?;
     let next = if crate::borrow::is_borrowed(p.key) { crate::borrow::tip_pin(node, p).0 as u64 + 1 } else { t["tip"].as_u64().map_or(0, |h| h + 1) };
     // Its count (mints in blocks) plus this wallet's mints of it still on their way here, less any its list has already.
     let listed: std::collections::HashSet<String> = t["mints"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
@@ -359,6 +363,52 @@ pub(crate) fn coin_terms(node: &Node, p: &'static ChainParams, lid: &str) -> Res
     };
     let by = t["_mesh"].clone();
     Ok((t, next, mine, by))
+}
+
+/// A coin-chain launch inscription's body, from its own transaction (this arcade's copy or a lender's, checked against
+/// its txid): one whole envelope in that transaction (a launch is a short JSON object, so one piece).
+fn launch_body(node: &Node, p: &'static ChainParams, lid: &str) -> Result<Value, String> {
+    let no = || format!("the launch inscription {lid} couldn't be read from its transaction here: its terms can't be checked");
+    let (txid, n) = lid.split_once('i').ok_or_else(no)?;
+    let n: usize = n.parse().map_err(|_| no())?;
+    let h = arcade_chain::Hash256::from_hex(txid).map_err(|_| no())?;
+    let tx = crate::pagechain::tx_by_id(node, p, &h).map_err(|e| format!("{}: {e}", no()))?;
+    body_in_tx(p, &tx, n).and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(no)
+}
+
+/// Inscription `n`'s whole body in `tx`, when that transaction holds all of it.
+fn body_in_tx(p: &ChainParams, tx: &arcade_chain::Tx, n: usize) -> Option<Vec<u8>> {
+    use arcade_ledger::ord;
+    let d = ord::dialect(p);
+    if d == ord::Dialect::Ord {
+        return arcade_ledger::ordwit::envelopes(tx).into_iter().nth(n)?.body;
+    }
+    if n != 0 {
+        return None;
+    }
+    let (_, _, read) = ord::start(&tx.inputs.first()?.script_sig, d)?;
+    (read.left == 0).then_some(read.body)
+}
+
+/// Whether `t` (a launch as another arcade answers it) has the terms of the launch inscription `body`: Err(the first
+/// that differs).
+fn same_terms(t: &Value, body: &Value) -> Result<(), &'static str> {
+    let k = arcade_ledger::launchpad::terms(body).ok_or("terms")?;
+    let s = |f: &str| t[f].as_str().map(str::to_lowercase);
+    let checks: [(&'static str, bool); 8] = [
+        ("manifest", s("c").as_deref() == Some(k.manifest.as_str())),
+        ("items table", s("items").as_deref() == Some(k.items.as_str())),
+        ("supply", t["supply"].as_u64() == Some(k.supply)),
+        ("price", t["price"].as_u64() == Some(k.price)),
+        ("payee", t["pay"].as_str() == Some(k.pay.as_str())),
+        ("per-address limit", t["per"].as_u64() == k.per),
+        ("start", t["start"].as_u64() == k.start),
+        ("end", t["end"].as_u64() == k.end),
+    ];
+    match checks.iter().find(|(_, ok)| !ok) {
+        Some((what, _)) => Err(what),
+        None => Ok(()),
+    }
 }
 
 /// The same on ARCADE (the retired items' index while it still answers): the mints of `lid` that count for `address`
@@ -1007,6 +1057,16 @@ mod tests {
         assert_eq!(coin_launch_on(&c.t.node, p, "arcade.launch_info", &q(c.legacy(&me))).unwrap()["mints_by"], json!(1));
         assert_eq!(coin_launch_on(&c.t.node, p, "arcade.launch_info", &q(c.legacy(&eve))).unwrap()["mints_by"], json!(0));
         assert!(coin_launch_on(&c.t.node, p, "arcade.launch_info", &json!({"chain": p.key, "launch": lid})).unwrap()["mints_by"].is_null());
+        // A borrower checks the answer's terms against the launch inscription's own (here: this copy's transaction).
+        let answer = coin_launch_on(&c.t.node, p, "arcade.launch_info", &q(c.legacy(&me))).unwrap();
+        let body = launch_body(&c.t.node, p, &lid).unwrap();
+        assert_eq!(same_terms(&answer, &body), Ok(()));
+        let mut forged = answer.clone();
+        forged["pay"] = json!(c.legacy(&eve));
+        assert_eq!(same_terms(&forged, &body), Err("payee"), "another arcade can't name its own payee");
+        forged = answer.clone();
+        forged["price"] = json!(forged["price"].as_u64().unwrap() + 1);
+        assert_eq!(same_terms(&forged, &body), Err("price"));
         let (again, _) = c.inscribe(&me, &me, &json!({"p": "mint", "l": lid, "r": "02"}), Some((5_000, &pay)));
         assert!(!book(&c.t.node, p).unwrap().mints.contains_key(&again), "and the index agrees: over per");
 

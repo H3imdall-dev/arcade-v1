@@ -129,7 +129,7 @@ pub fn content(node: &Node, p: &'static ChainParams, id: &str) -> Result<std::sy
 }
 
 /// A transaction by txid: this arcade's copy, else a lender's (borrow::raw_tx checks it has that txid).
-fn tx_by_id(node: &Node, p: &'static ChainParams, txid: &arcade_chain::Hash256) -> Result<arcade_chain::Tx, String> {
+pub(crate) fn tx_by_id(node: &Node, p: &'static ChainParams, txid: &arcade_chain::Hash256) -> Result<arcade_chain::Tx, String> {
     if let Ok(Some((raw, _))) = node.chain.tx_raw(p, txid) {
         let t = arcade_chain::Tx::parse_with(&raw, &p.format).map_err(|e| e.to_string())?;
         if t.txid == *txid {

@@ -301,7 +301,7 @@ fn mint_coin(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, c
     launch_named(&v["site"], &lid, checks);
     if !by.is_null() {
         let who = by["tag"].as_str().map(|t| format!("@{t}")).or_else(|| by["node"].as_str().map(|n| format!("arcade {n}"))).unwrap_or_else(|| "another arcade".into());
-        checks.push(check("yellow", format!("This arcade doesn't read {}'s launches: the launch's terms and how many are minted are {who}'s word, not checked here.", p.name)));
+        checks.push(check("yellow", format!("This arcade doesn't read {}'s launches: its price and payee were checked against the launch inscription, but whether the launch counts and how many are minted are {who}'s word.", p.name)));
     }
     let own: Vec<String> = crate::coinsend::own_scripts(node, p).map(|x| x.into_iter().map(|(a, _)| a).collect()).unwrap_or_default();
     launch_checks(&t, next, None, mine, checks);

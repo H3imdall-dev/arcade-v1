@@ -398,6 +398,11 @@ struct Peer {
     refused: Option<Hash256>,
 }
 
+/// Whether a block at `height` is past a rules version this arcade doesn't know (`update`: [`UPDATE`]).
+fn outdated_at(update: Option<(u32, u64)>, height: u64) -> bool {
+    update.is_some_and(|(_, from)| height >= from)
+}
+
 /// Whether what `p` told us says our copy is behind: a tip we lack, unless that tip's branch broke the rules here.
 fn says_behind(wants: Option<Hash256>, refused: Option<Hash256>) -> bool {
     wants.is_some() && wants != refused
@@ -2390,8 +2395,12 @@ fn on_answer(node: &Node, svc: &Svc, link: &mut Link, f: &Frame) -> Result<(), L
                 let tip = svc.st.lock().unwrap().chain.tip().height;
                 eprintln!("arc: a block from {} wasn't taken: {e} (its height {bh}, our tip {tip}, {nblobs} blobs, {missing} without bytes)", &link.peer_id[..link.peer_id.len().min(12)]);
                 if broke_rules(&e) {
-                    if let Some(p) = svc.peers.lock().unwrap().get_mut(&link.peer_id) {
-                        p.refused = p.wants;
+                    // Not when this arcade is the one left behind: past a rules height it doesn't know, the blocks it
+                    // refuses are the mesh's, and it stays "catching up" (it neither lends nor seals on its old copy).
+                    if !outdated_at(*UPDATE.lock().unwrap(), bh as u64) {
+                        if let Some(p) = svc.peers.lock().unwrap().get_mut(&link.peer_id) {
+                            p.refused = p.wants;
+                        }
                     }
                     strike(svc, &link.peer_id);
                 }
@@ -4691,6 +4700,10 @@ mod tests {
         assert!(!says_behind(Some(a), Some(a)));
         assert!(says_behind(Some(b), Some(a)), "a new tip of its is asked for again");
         assert!(!says_behind(None, Some(a)));
+        // This arcade the one left behind: a refused block past the rules height it doesn't know isn't "theirs".
+        assert!(outdated_at(Some((10, 14_000)), 14_000));
+        assert!(!outdated_at(Some((10, 14_000)), 13_999));
+        assert!(!outdated_at(None, 14_000));
     }
 
     /// An update waits only for a seed proof still running for the task the tip wants.
