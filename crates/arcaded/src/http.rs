@@ -951,8 +951,9 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
         let st = match code { 200 => "200 OK", 403 => "403 Forbidden", 503 => "503 Service Unavailable", _ => "404 Not Found" };
         return respond(&mut s, st, "application/json", &cors, body.as_bytes());
     }
-    // A name's page on its own (sites on names, namesites.rs): sandboxed as an inscription is.
-    if path.starts_with("/site/") {
+    // A name's page on its own (sites on names, namesites.rs), and a library's files (/lib/): sandboxed as an
+    // inscription is.
+    if path.starts_with("/site/") || path.starts_with("/lib/") {
         if !is_local {
             return respond(&mut s, "403 Forbidden", "text/plain", &[], b"this arcade's pages answer only this computer\n");
         }

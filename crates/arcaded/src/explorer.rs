@@ -149,7 +149,7 @@ pub const FORWARDABLE: &[&str] = &[
     "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag", "explorer.search",
     "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription", "explorer.dogefeed_address",
     "explorer.inscription_types", "explorer.site", "explorer.sites", "explorer.ledger_bytes", "explorer.page", "explorer.app_cards",
-    "explorer.ord_outpoints", "explorer.find_sha", "explorer.collections", "explorer.collection", "explorer.collection_of", "explorer.held",
+    "explorer.ord_outpoints", "explorer.find_sha", "explorer.libraries", "explorer.collections", "explorer.collection", "explorer.collection_of", "explorer.held",
     "explorer.msg_rows", "explorer.msg_file", "explorer.a_reactions", "explorer.a_replies", "explorer.a_records", "explorer.activity",
     "explorer.arc_storage_summary", "explorer.arc_segments", "explorer.arc_holders", "explorer.arc_payouts",
     "explorer.arc_ledger", "explorer.token_note", "explorer.prize_rows", "explorer.arc_blobs", "explorer.arc_fog_nodes",
@@ -978,6 +978,7 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     match cmd {
         "explorer.ord_outpoints" => crate::ordsafe::answer(node, x.p, req),
         "explorer.find_sha" => crate::ordsha::answer(node, x.p, req),
+        "explorer.libraries" => crate::namesites::libraries(node, x.p),
         "explorer.dune_outpoints" => crate::ordsafe::dune_answer(node, x.p, req),
         "explorer.collections" => {
             x.need("collections")?;

@@ -232,3 +232,15 @@ address holding the deploy inscription holds the name's winning claim, or is a d
 Of the records and deploys that count, the newest is the site, served at `/site/<chain>/<name>/<path>` like ARCADE's.
 A name that changes hands has no site until its new holder holds a deploy of it; blocks and mounted deploys are read by
 id from the same chain, whoever holds them.
+
+## Libraries: inscribe once, used by id (2026-12-07)
+
+A library is a block set: its files as inscriptions and one deploy that maps their paths, marked
+`"lib": {"title", "version", "license", "about"}`. It needs no owner to be used. Every arcade serves:
+
+- `/lib/<chain>/~<deploy id>/<path>`: the block set by its deploy's id, pinned (whoever holds anything);
+- `/lib/<chain>/<name>/<path>`: through a name, when that deploy is the name's site (versions as paths, `/1.2.0/x.js`).
+
+A site uses one with a pinned mount, `"mount": {"/lib/three/": "<deploy id>"}`, never a copy. `explorer.libraries {chain}`
+lists the deploys marked `lib`, most mounted first. Every file is looked up by its bytes first (`explorer.find_sha`), so
+the same file is never inscribed twice.
