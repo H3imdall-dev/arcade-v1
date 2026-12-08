@@ -331,6 +331,36 @@ pub(crate) fn coin_mints_mine(node: &Node, p: &'static ChainParams, b: &arcade_l
     Some(b.mints_by(lid, &to) + waiting)
 }
 
+/// A coin-chain launch's terms for a mint card (crate::proposal): (launch_info, the next block's height, the mints that
+/// count for this wallet's address, who answered). From this arcade's own copy when it reads the chain's launches;
+/// otherwise from an arcade on the mesh keeping the chain (borrowed here): its counts are its word, the next height is
+/// the borrowed copy's, and this wallet's mints still waiting here are added to its count.
+pub(crate) fn coin_terms(node: &Node, p: &'static ChainParams, lid: &str) -> Result<(Value, u64, Option<u64>, Value), String> {
+    if reads_launches_here(node, p) {
+        let b = book(node, p)?;
+        let t = arcade_ledger::ordlaunch::launch_info(&b, lid, 0, usize::MAX).ok_or_else(|| format!("{lid} isn't a launch that counts on {}", p.key))?;
+        let next = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64 + 1).unwrap_or(0);
+        return Ok((t, next, coin_mints_mine(node, p, &b, lid), Value::Null));
+    }
+    let to = crate::swaps::wallet_key(node, p).ok().map(|(_, pk)| arcade_ledger::address::base58check(p.p2pkh_version, &arcade_ledger::address::hash160(&pk.serialize())));
+    let mut q = json!({"chain": p.key, "launch": lid});
+    if let Some(a) = &to {
+        q["for"] = json!(a);
+    }
+    let t = crate::explorer::handle(node, "explorer.launch", &q).map_err(|e| format!("{}'s launches aren't read here, and no arcade on the mesh answered for {lid}: {e}", p.name))?;
+    let next = if crate::borrow::is_borrowed(p.key) { crate::borrow::tip_pin(node, p).0 as u64 + 1 } else { t["tip"].as_u64().map_or(0, |h| h + 1) };
+    // Its count (mints in blocks) plus this wallet's mints of it still on their way here, less any its list has already.
+    let listed: std::collections::HashSet<String> = t["mints"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+    let mine = match (&to, t["mints_by"].as_u64()) {
+        (Some(a), Some(n)) => Some(n + crate::doginals::own_waiting(node, p, a).into_iter().filter(|(id, body)| {
+            !listed.contains(id) && serde_json::from_slice::<Value>(body).ok().as_ref().and_then(arcade_ledger::launchpad::mint_of_body).as_deref() == Some(lid)
+        }).count() as u64),
+        _ => None,
+    };
+    let by = t["_mesh"].clone();
+    Ok((t, next, mine, by))
+}
+
 /// The same on ARCADE (the retired items' index while it still answers): the mints of `lid` that count for `address`
 /// plus this wallet's mints of it waiting in the pool.
 pub(crate) fn arc_mints_mine(node: &Node, p: &ChainParams, lid: &str, address: &str) -> u64 {
@@ -349,12 +379,41 @@ pub fn coin_item(node: &Node, p: &'static ChainParams, id: &str) -> Option<Value
     Some(json!({"launch": l, "n": n, "items": t["items"], "c": t["c"]}))
 }
 
-/// arcade.launch_info / arcade.mint_of with `chain` a coin testnet: launches and mints as ord inscriptions.
+/// arcade.launch_info / arcade.mint_of with `chain` a coin testnet: launches and mints as ord inscriptions. Read here
+/// when this arcade keeps the chain and its whole inscription index; otherwise (a chain only borrowed here, or an index
+/// not kept or still catching up) asked of an arcade on the mesh that keeps it, through the Explorer
+/// (explorer.launch / explorer.mint_of, [`coin_launch_here`] there). Such an answer carries "_mesh": its word.
 fn coin_launch(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
+    let p = coin_launch_chain(req)?;
+    if reads_launches_here(node, p) {
+        return coin_launch_here(node, cmd, req);
+    }
+    let x = if cmd == "arcade.mint_of" { "explorer.mint_of" } else { "explorer.launch" };
+    crate::explorer::handle(node, x, req)
+}
+
+fn coin_launch_chain(req: &Value) -> Result<&'static ChainParams, String> {
     let key = req["chain"].as_str().unwrap_or("");
-    let p = arcade_chain::params::by_key(key).filter(|p| arcade_ledger::ordlaunch::runs_on(p)).ok_or_else(|| {
+    arcade_chain::params::by_key(key).filter(|p| arcade_ledger::ordlaunch::runs_on(p)).ok_or_else(|| {
         format!("launches are read on ARCADE testnet and on {} (not {key})", arcade_ledger::ordlaunch::CHAINS.join(", "))
-    })?;
+    })
+}
+
+/// Whether `p`'s launches are read from this arcade's own copy: the chain kept here (not only borrowed) and its book
+/// readable (the whole inscription index, caught up).
+pub(crate) fn reads_launches_here(node: &Node, p: &'static ChainParams) -> bool {
+    crate::chains::kept(node, p) && book(node, p).is_ok()
+}
+
+/// [`coin_launch`] from this arcade's own copy only (never asked on): also what explorer.launch / explorer.mint_of
+/// answer another arcade. arcade.launch_info with `for` (an address) adds `mints_by`: the mints of the launch that count
+/// for it (a borrower's per-address check, crate::proposal).
+pub(crate) fn coin_launch_here(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
+    coin_launch_on(node, coin_launch_chain(req)?, cmd, req)
+}
+
+fn coin_launch_on(node: &Node, p: &'static ChainParams, cmd: &str, req: &Value) -> Result<Value, String> {
+    let key = p.key;
     let b = book(node, p)?;
     let s = |k: &str| req[k].as_str().map(|x| x.trim().to_lowercase());
     if cmd == "arcade.mint_of" {
@@ -377,6 +436,9 @@ fn coin_launch(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     }
     t["chain"] = json!(key);
     t["tip"] = json!(node.chain.tip(p.chain_no).ok().flatten().map(|x| x.height));
+    if let Some(a) = req["for"].as_str().map(str::trim).filter(|a| !a.is_empty()) {
+        t["mints_by"] = json!(b.mints_by(&lid, a));
+    }
     // Mints are built here through the chain's inscriber (proposal.send; its last reveal pays the price), except a
     // priced one on a Taproot chain (Litecoin), which isn't built yet.
     let price = t["price"].as_u64().unwrap_or(0);
@@ -939,6 +1001,12 @@ mod tests {
         let owner = arcade_ledger::ord::inscription(&c.t.node.chain, p, &mint).and_then(|v| v["owner"].as_str().map(String::from));
         assert_ne!(owner, Some(c.legacy(&me)), "the item moved");
         assert_eq!(coin_mints_mine(&c.t.node, p, &b, &lid), Some(1), "per counts mints made, not mints held");
+        // What an arcade that only borrows the chain asks here (explorer.launch, "for" its wallet's address): the same
+        // count, for that address only.
+        let q = |a: String| json!({"chain": p.key, "launch": lid, "for": a});
+        assert_eq!(coin_launch_on(&c.t.node, p, "arcade.launch_info", &q(c.legacy(&me))).unwrap()["mints_by"], json!(1));
+        assert_eq!(coin_launch_on(&c.t.node, p, "arcade.launch_info", &q(c.legacy(&eve))).unwrap()["mints_by"], json!(0));
+        assert!(coin_launch_on(&c.t.node, p, "arcade.launch_info", &json!({"chain": p.key, "launch": lid})).unwrap()["mints_by"].is_null());
         let (again, _) = c.inscribe(&me, &me, &json!({"p": "mint", "l": lid, "r": "02"}), Some((5_000, &pay)));
         assert!(!book(&c.t.node, p).unwrap().mints.contains_key(&again), "and the index agrees: over per");
 

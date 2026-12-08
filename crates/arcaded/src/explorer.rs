@@ -154,6 +154,7 @@ pub const FORWARDABLE: &[&str] = &[
     "explorer.arc_storage_summary", "explorer.arc_segments", "explorer.arc_holders", "explorer.arc_payouts",
     "explorer.arc_ledger", "explorer.token_note", "explorer.prize_rows", "explorer.arc_blobs", "explorer.arc_fog_nodes",
     "explorer.richlist", "explorer.dunes", "explorer.dune", "explorer.dune_holders", "explorer.dune_events", "explorer.dune_outpoints",
+    "explorer.launch", "explorer.mint_of",
 ];
 
 /// What apps may read through the page API (GET /r/explorer/<name>?args=<json>, `page_read`): the public
@@ -335,6 +336,8 @@ fn mesh_from(id: &str) -> Value {
 fn needed_index(cmd: &str, req: &Value) -> Option<&'static str> {
     Some(match cmd {
         "explorer.ord_outpoints" | "explorer.inscriptions" | "explorer.inscription" | "explorer.inscription_types" | "explorer.held" => "ord",
+        // A coin chain's launches and mints (crate::arcnamesvc::coin_launch_here) are read over its inscription index.
+        "explorer.launch" | "explorer.mint_of" => "ord",
         "explorer.tokens" | "explorer.token" | "explorer.token_note" => "tokens",
         "explorer.names" | "explorer.name" | "explorer.site" | "explorer.sites" => "names",
         "explorer.maps" | "explorer.map" => "maps",
@@ -976,6 +979,9 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     let s = |k: &str| req[k].as_str().map(String::from);
     let n = |d: u64, max: u64| req["n"].as_u64().unwrap_or(d).clamp(1, max);
     match cmd {
+        // A coin chain's launch or mint, from this arcade's own copy: what a borrower's mint card asks (crate::proposal).
+        "explorer.launch" => crate::arcnamesvc::coin_launch_here(node, "arcade.launch_info", req),
+        "explorer.mint_of" => crate::arcnamesvc::coin_launch_here(node, "arcade.mint_of", req),
         "explorer.ord_outpoints" => crate::ordsafe::answer(node, x.p, req),
         "explorer.dune_outpoints" => crate::ordsafe::dune_answer(node, x.p, req),
         "explorer.collections" => {

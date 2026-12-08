@@ -347,6 +347,8 @@ cmds! {
     "explorer.collections" Public "chain?, q?, sort?, status?, source?, offset?, n?" "A page of a chain's collections, on-chain (kind registry) and Nintondo's known ones (kind known; id = slug): sort newest, oldest, name, size or holders; status active or all; source all, registry or known; n at most 60. Sub 1K first.";
     "explorer.collection" Public "chain?, id | slug, offset?, n?" "One collection (a root inscription id, sub1k, or a known collection's slug) and a page of its items by number (n: 48, at most 96). A known one not held yet is asked for and answers loading {state, have, of}.";
     "explorer.collection_of" Public "chain?, id | ids" "The collections an inscription is in (ids: up to 500 at once, answered as items in order).";
+    "explorer.launch" Public "chain, launch | manifest, from?, for?" "A coin testnet's launch (peptest, dgbtest, ltctest, dogetest) as arcade.launch_info answers it, from an arcade keeping the chain's whole inscription index: asked on the mesh by an arcade that only borrows the chain (a mint card there). for: an address, adding mints_by, the mints of the launch that count for it.";
+    "explorer.mint_of" Public "chain, id" "Whether a coin testnet's inscription is a mint that counts, as arcade.mint_of answers it, from an arcade keeping the chain's whole inscription index.";
     "explorer.dogefeed" Public "chain?, type?, cursor?, limit?, include_invalid?" "D:// activity, newest first, each record checked as DogeFeed's indexer guide says (valid, reason, registrar): posts, comments, quotes with their counts; likes, branches, follows, tips, reveals, deletes, keylinks, keyrevokes. type: a comma list; cursor: next from the last page. chain: doge (DogeFeed), dgb or dgbtest (DigiFeed). Needs the dogefeed index on that chain.";
     "explorer.dogefeed_tx" Public "chain?, txid" "One D:// record by its transaction: decoded, checked, and why not when invalid.";
     "explorer.dogefeed_inscription" Public "chain?, id, activity?, type?, cursor?, limit?" "A D:// post, comment or quote: the record, counts (likes, branches, quotes, comments, tips, reveals), latest edit, deleted; activity: true (or type) lists what targets it.";
@@ -633,6 +635,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("end", "integer", "The last block minting is open."),
     ("items", "string", "A matrix collection's items table id."),
     ("launch", "string", "A launch id (<txid>i<n>)."),
+    ("for", "string", "An address the answer counts something for (explorer.launch: the mints of the launch that count for it)."),
     ("next", "string", "The next from the page before (absent: the first page)."),
     ("after", "integer|string", "Start after this key or position (exclusive)."),
     ("all", "boolean", "All of them, not only the newest or own."),
