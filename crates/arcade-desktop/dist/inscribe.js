@@ -361,8 +361,10 @@ const INSC = (() => {
       h("div", { class: "k" }, "2. What goes on chain"),
       h("p", {}, send.length ? `${send.length} new file${send.length === 1 ? "" : "s"}, ${kb(send.reduce((a, f) => a + f.bytes.length, 0))}.` : "Nothing new to inscribe.",
         reused.length ? ` ${reused.length} already on chain and used by id (${kb(saved)} not paid for again).` : ""),
+      // ARCADE's own inscriptions aren't sent from this tab (the Inscribe view is ord on coin chains): say where.
+      !CHAINS[st.chain] && send.length ? h("p", { class: "note" }, `${pickedName()} takes its own Arcade inscriptions from Apps (publish), not from this tab. The lookup above still tells you what is already there.`) : "",
       h("div", { class: "row" },
-        h("button", { class: "primary", disabled: !send.length || hs.files.some((f) => f.state === "checking"), onclick: () => {
+        h("button", { class: "primary", disabled: !send.length || !CHAINS[st.chain] || hs.files.some((f) => f.state === "checking"), onclick: () => {
           for (const f of send) st.files.push({ name: f.name, type: f.type, bytes: f.bytes, data: b64(f.bytes), pic: f.pic, added: performance.now() + Math.random() });
           hs.files = []; st.confirm = false; show("inscribe"); drawFiles(); price();
         } }, "3. See the cost and send"),
