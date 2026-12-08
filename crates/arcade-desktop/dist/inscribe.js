@@ -198,13 +198,13 @@ const INSC = (() => {
   // there is used by its id, never inscribed again. One kind of inscription per chain; names, collections, sites,
   // launches and libraries are indexes that read inscriptions (docs/ARCADENAMES.md).
   const KINDS = [
-    { k: "file", icon: "🖼", t: "A picture or file", d: "One inscription per file. Checked against the chain first: a file already there is used, not paid for again.", ready: true },
+    { k: "file", icon: "🖼", t: "A picture or file", d: "One inscription per file. Checked against the chain first: a file already there is used, not paid for again." },
     { k: "collection", icon: "▦", t: "A collection", d: "Many items from a few parts: one sheet of pictures per trait, a small manifest and an items table. Each item is drawn from the parts, never inscribed as its own picture." },
     { k: "site", icon: "⌂", t: "A website or app", d: "A name, the files as blocks, and one deploy that maps paths to blocks. Blocks already on chain and shared libraries are reused." },
-    { k: "name", icon: "@", t: "A name", d: "Claim a name in this chain's own dns format (a tiny text inscription). The first claim wins.", ready: true },
+    { k: "name", icon: "@", t: "A name", d: "Claim a name in this chain's own dns format (a tiny text inscription). The first claim wins." },
     { k: "library", icon: "⧉", t: "A library", d: "Code or art many people reuse: inscribed once as a block set (a deploy), mounted by its id by any site. Never inscribed twice." },
     { k: "token", icon: "◎", t: "A token", d: "Deploy, mint or send a token in this chain's -20 format (drc-20, prc-20, dgb-20, ltc-20 …)." },
-    { k: "post", icon: "✎", t: "A post", d: "A D:// post on DogeFeed or DigiFeed: write, reply, like, tip.", ready: true },
+    { k: "post", icon: "✎", t: "A post", d: "A D:// post on DogeFeed or DigiFeed: write, reply, like, tip." },
   ];
   // What each kind not built here yet needs, and how it is laid out, so nobody inscribes it the heavy way meanwhile.
   const GUIDES = {
@@ -212,23 +212,19 @@ const INSC = (() => {
       ["What you need", "A name, how many items (supply), and the traits: for each trait (background, body, eyes …) its layer pictures, all the same size, transparent where the layers under show through."],
       ["How it is laid out", "Sheet: each trait's layers packed side by side in one picture. Manifest: the sheet's id and each cell's place on it. Items table: per item, one value index per trait. A viewer draws item 7 by stacking its cells from the sheet."],
       ["The footprint", "48 items as one 24 kB sheet and two small JSON files, instead of 48 pictures of 20 kB each (960 kB). Parts already on chain (yours or anyone's) are used by id."],
-      ["Then", "A launch (price, per address, who is paid) lets people mint the items, and a name + website shows them."],
-      ["Today", "The site kit builds this (sitekit collection, then launch). The guided builder here is next."]],
+      ["Then", "A launch (price, per address, who is paid) lets people mint the items, and a name + website shows them."]],
     site: [
       ["What you need", "A name you hold on this chain (or claim one), and the site's folder: index.html and what it loads, linked by relative paths."],
       ["How it is laid out", "Blocks: each file one inscription. Deploy: {\"p\":\"deploy\",\"v\":2,\"name\",\"entry\",\"map\":{path: block id},\"mount\":{prefix: deploy id}}. Served at /site/<chain>/<name>/ by every arcade."],
       ["The footprint", "Only files whose bytes aren't on chain yet are inscribed; a new version is one new deploy plus the changed blocks. Libraries are mounted, not copied."],
-      ["Who counts", "A deploy counts from the name's holder (or a deploy key the holder added). A name that changes hands has no site until its new holder deploys; blocks and mounted libraries keep working by id."],
-      ["Today", "ARCADE testnet serves deploys now; the coin chains are next, then the guided builder here."]],
+      ["Who counts", "A deploy counts from the name's holder (or a deploy key the holder added). A name that changes hands has no site until its new holder deploys; blocks and mounted libraries keep working by id."]],
     library: [
       ["What it is", "A block set: the files (a script, a stylesheet, a sprite sheet, a font) and one deploy that maps their paths. It needs no owner to be used: any site mounts it by its deploy id, pinned, so an update never breaks anyone."],
       ["A name, if you want one", "Claim a name and deploy the library under it, versions as paths (/1.0.0/lib.js), so people can find it and see its versions."],
-      ["Reuse first", "Drop the files under A picture or file: each one is looked up by its bytes, and anything already on chain is used by its id."],
-      ["Today", "Mounting works on ARCADE testnet; a shelf of libraries and the coin chains come next."]],
+      ["Reuse first", "Drop the files under A picture or file: each one is looked up by its bytes, and anything already on chain is used by its id."]],
     token: [
       ["What you need", "Deploy: a ticker, the most there will be, the most one mint gives. Mint: the ticker and an amount up to the limit. Send: an inscribed transfer, then sending that inscription."],
-      ["How it is laid out", "A text/plain JSON inscription, e.g. {\"p\":\"drc-20\",\"op\":\"deploy\",\"tick\":\"frog\",\"max\":\"21000000\",\"lim\":\"1000\"}."],
-      ["Today", "The guided form is coming; the Explorer's Tokens view reads every -20 token here."]],
+      ["How it is laid out", "A text/plain JSON inscription, e.g. {\"p\":\"drc-20\",\"op\":\"deploy\",\"tick\":\"frog\",\"max\":\"21000000\",\"lim\":\"1000\"}."]],
   };
   const shaHex = async (bytes) => {
     if (window.crypto && crypto.subtle) {
@@ -259,7 +255,7 @@ const INSC = (() => {
     return H.map((x) => x.toString(16).padStart(8, "0")).join("");
   }
   const kb = (n) => n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} kB`;
-  const hs = { kind: null, files: [], busy: false };
+  const hs = { kind: null, files: [], busy: false, running: false, job: null };
 
   // A picture's size in pixels (for "these look like a set").
   const dims = (pic) => new Promise((ok) => { const i = new Image(); i.onload = () => ok([i.naturalWidth, i.naturalHeight]); i.onerror = () => ok(null); i.src = pic; });
@@ -372,14 +368,483 @@ const INSC = (() => {
     return parts;
   }
 
+  // What a kind needs and how it is laid out, folded under its builder.
   function guide(kind) {
     const g = GUIDES[kind.k] || [];
-    return h("div", { class: "card insc-pad insc-guide" },
-      h("div", { class: "k" }, kind.t),
-      ...g.map(([a, b]) => h("div", { class: "insc-guide-row" }, h("b", {}, a), h("p", {}, b))),
-      kind.k !== "token" ? h("p", { class: "insc-hint" }, "Have files for it already? ",
-        h("button", { class: "insc-copy", onclick: () => { hs.kind = "file"; drawHelper(); } }, "Look them up on chain first")) : "");
+    return h("details", { class: "card insc-pad insc-guide" },
+      h("summary", {}, h("b", {}, `${kind.t}: what it needs and how it is laid out`)),
+      ...g.map(([a, b]) => h("div", { class: "insc-guide-row" }, h("b", {}, a), h("p", {}, b))));
   }
+
+  // ---- Builders (2026-12-07): collections, websites/apps, libraries, tokens -----------------------------------------
+  // Each one makes a job: inscriptions in order, a later one naming an earlier one's id (a manifest its sheet, a launch
+  // its manifest, a deploy its blocks). A step's body may hold @@N@@, filled with step N's id once it has one. Steps
+  // already on chain (found by their bytes) carry their id from the start and are never sent. The job is kept in this
+  // browser, so a closed window picks up where it stopped (Resume); each inscription, once started, finishes in the
+  // arcade on its own.
+  const JOBKEY = "arcade.insc.helperjob";
+  const DUMMY = "0".repeat(64) + "i0";
+  const enc = (t) => new TextEncoder().encode(t);
+  const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  const saveJob = (j) => { try { j ? localStorage.setItem(JOBKEY, JSON.stringify(j)) : localStorage.removeItem(JOBKEY); } catch { /* full or private */ } };
+  const loadJob = () => { try { return JSON.parse(localStorage.getItem(JOBKEY) || "null"); } catch { return null; } };
+  // A step's bytes, with earlier ids filled in (or the dummy id of the same length, for a quote).
+  function stepBytes(job, s, quote) {
+    if (s.data) return fromB64(s.data);
+    const t = s.tpl.replace(/@@(\d+)@@/g, (_, n) => job.steps[Number(n)].id || (quote ? DUMMY : "@@" + n + "@@"));
+    if (!quote && /@@\d+@@/.test(t)) throw new Error(`${s.label} needs an earlier step's id first`);
+    return enc(t);
+  }
+  async function quoteJob(job) {
+    let total = 0, fee = 0, bytes = 0, n = 0;
+    for (const s of job.steps) {
+      if (s.id) continue;
+      const b = stepBytes(job, s, true);
+      const q = await api("ord.inscribe_estimate", { chain: job.chain, data: b64(b), encoding: "base64", contenttype: s.type, to: s.to || undefined });
+      total += Number(q.total || 0); fee += Number(q.fee || 0); bytes += b.length; n++;
+    }
+    return { total, fee, bytes, n };
+  }
+  // One step at a time: the next once a block holds the one before's commit (manifest before launch, and no row of
+  // waiting transactions past what the network takes).
+  async function runJob(job, draw) {
+    if (hs.running) return;
+    hs.running = true;
+    try {
+      for (let i = 0; i < job.steps.length; i++) {
+        const s = job.steps[i];
+        if (s.id && s.sent) {
+          for (;;) {
+            const st2 = await api("ord.inscribe_status", { id: s.id }).catch(() => null);
+            if (!st2 || st2.state === "stopped" || st2.state === "refused" || Number(st2.in_blocks || 0) >= 1 || st2.state === "confirmed") break;
+            s.wait = true; draw();
+            await new Promise((r) => setTimeout(r, 20000));
+          }
+          s.wait = false; continue;
+        }
+        if (s.id) continue;
+        if (s.check) {
+          const why = await s.checkFn?.();
+          if (why) { s.err = why; draw(); throw new Error(why); }
+        }
+        s.err = null; s.busy = true; draw();
+        try {
+          const b = stepBytes(job, s, false);
+          const r = await api("ord.inscribe", { chain: job.chain, data: b64(b), encoding: "base64", contenttype: s.type, to: s.to || undefined, name: s.label });
+          s.id = r.id; s.sent = true; s.busy = false;
+          saveJob(job); draw();
+          i--; // wait for its commit before the next
+        } catch (e) { s.busy = false; s.err = e.message || String(e); saveJob(job); draw(); throw e; }
+      }
+      job.done = true; saveJob(job); draw();
+    } finally { hs.running = false; }
+  }
+  function jobCard(job, after) {
+    const box = h("div", { class: "card insc-pad", id: "insc-job" });
+    const draw = () => {
+      const left = job.steps.filter((s) => !s.id).length;
+      box.replaceChildren(
+        h("div", { class: "k" }, job.title),
+        h("ol", { class: "insc-steps" }, ...job.steps.map((s) => h("li", { class: s.id ? "ok" : s.err ? "bad" : s.busy ? "busy" : "" },
+          h("b", {}, s.label), " ",
+          s.reused ? h("span", { class: "green" }, "already on chain, used by id") :
+          s.id ? h("span", {}, s.wait ? "sent; waiting for a block before the next…" : "sent", " ", h("code", {}, String(s.id).slice(0, 12) + "…")) :
+          s.busy ? h("span", { class: "insc-hint" }, "sending…") :
+          s.err ? h("span", { class: "red" }, s.err) : h("span", { class: "insc-hint" }, `${s.size ? kb(s.size) + " · " : ""}waiting its turn`)))),
+        job.done ? h("div", {}, h("p", { class: "green" }, "Every step has gone out. Each one finishes on its own in the arcade (Jobs shows them)."), after ? after(job) : "",
+          h("button", { onclick: () => { saveJob(null); hs.job = null; drawHelper(); } }, "Close"))
+          : h("div", { class: "row" },
+              h("button", { class: "primary", disabled: hs.running, onclick: () => runJob(job, draw).catch((e) => say("insc-help-msg", e.message, true)) }, hs.running ? "Sending…" : left === job.steps.length ? "Start" : "Resume"),
+              hs.running ? "" : h("button", { onclick: () => { if (confirm("Forget this job here? Inscriptions already sent go on in the arcade.")) { saveJob(null); hs.job = null; drawHelper(); } } }, "Forget it")));
+    };
+    draw();
+    return box;
+  }
+  // Review a job (cost, what's reused, the mainnet warning), then save it and show its steps.
+  async function reviewJob(job, mount) {
+    mount.replaceChildren(h("p", { class: "insc-hint" }, "Working out the cost…"));
+    try {
+      const q = await quoteJob(job);
+      let free = null;
+      try { const k = await api("wallet.keys", { chain: job.chain }); free = (k || []).reduce((a, x) => a + Number(x.free || 0), 0); } catch { /* no wallet */ }
+      const reused = job.steps.filter((s) => s.reused);
+      const short = free !== null && free < q.total;
+      const real = realCoins(job.chain);
+      mount.replaceChildren(
+        h("div", { class: "k" }, "Check"),
+        real ? h("p", { class: "note warn" }, h("strong", {}, `${CHAINS[job.chain]} is a mainnet: this spends real ${unit(job.chain)}, and every inscription is permanent.`)) : "",
+        h("table", { class: "insc-cost" },
+          h("tr", {}, h("td", {}, "Inscriptions to send"), h("td", {}, String(q.n))),
+          h("tr", {}, h("td", {}, "New bytes"), h("td", {}, kb(q.bytes))),
+          reused.length ? h("tr", {}, h("td", {}, "Already on chain (used by id)"), h("td", {}, `${reused.length} · ${kb(reused.reduce((a, s) => a + (s.size || 0), 0))} not paid again`)) : "",
+          h("tr", {}, h("td", {}, "Network fees"), h("td", {}, coins(q.fee, job.chain))),
+          h("tr", {}, h("td", {}, "Total"), h("td", {}, coins(q.total, job.chain))),
+          free !== null ? h("tr", {}, h("td", {}, "In your wallet"), h("td", {}, coins(free, job.chain))) : ""),
+        job.extra ? h("p", { class: "insc-hint" }, job.extra) : "",
+        short ? h("p", { class: "note warn" }, `Not enough ${unit(job.chain)}: ${coins(q.total - free, job.chain)} more is needed.`) : "",
+        h("div", { class: "row" }, h("button", { class: "primary", disabled: short, onclick: () => {
+          hs.job = job; saveJob(job); drawHelper();
+          runJob(job, () => { const b = $("insc-job"); if (b) b.replaceWith(jobCard(job, job.after)); }).catch((e) => say("insc-help-msg", e.message, true));
+        } }, `Yes, inscribe ${q.n} on ${CHAINS[job.chain]} for ${coins(q.total, job.chain)}${real ? " (real coins)" : ""}`)));
+    } catch (e) { mount.replaceChildren(h("p", { class: "msg bad" }, e.message || String(e))); }
+  }
+  // A file as a step: looked up by its bytes first (used by id when it is on chain).
+  async function fileStep(label, type, bytes, to) {
+    const sha = await shaHex(bytes);
+    let found = null;
+    try { const r = await api("explorer.find_sha", { chain: st.chain, sha256: sha }); if (r.found) found = r; } catch { /* lookup not here */ }
+    return found ? { label, type, id: String(found.id), reused: true, size: bytes.length, sha }
+      : { label, type, data: b64(bytes), size: bytes.length, sha, to };
+  }
+  const myAddresses = async (k) => { try { return (await api("wallet.keys", { chain: k })).map((x) => x.address).filter(Boolean); } catch { return []; } };
+  const notHere = () => h("p", { class: "note" }, `${pickedName()} takes its Arcade inscriptions from Apps (publish). Pick a coin chain (Dogecoin, Pepecoin, DigiByte, Litecoin …) at the top to build here.`);
+  const field = (label, input, hint) => h("label", { class: "insc-field" }, h("span", { class: "k" }, label), input, hint ? h("span", { class: "insc-hint" }, hint) : "");
+
+  // ---- A collection, the matrix way (sitekit/matrix.py, docs/MATRIX.md) ----
+  // One SVG sheet: row r is layer r, column c its trait c, each cell the pictures' size; rasters inside as data: URIs.
+  // Manifest {"p":"matrix","v":1,title,cell,sheet,cols,sha256,supply,layers:[{name,traits}]}; items table
+  // {"p":"matrix-items","v":1,"c":manifest,"t":[[trait per layer, -1 for none], …]}; a launch lets people mint them.
+  const col = { title: "", supply: 24, seed: "", layers: [], launch: false, price: "", per: "3", pay: "" };
+  const esc2 = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  function prefixIds(svg, pre) {
+    const ids = [...new Set([...svg.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]))].sort((a, b) => b.length - a.length);
+    for (const i of ids) {
+      const q = i.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      svg = svg.replace(new RegExp(`\\bid="${q}"`, "g"), `id="${pre}${i}"`).replace(new RegExp(`url\\(#${q}\\)`, "g"), `url(#${pre}${i})`).replace(new RegExp(`href="#${q}"`, "g"), `href="#${pre}${i}"`);
+    }
+    return svg;
+  }
+  function svgCell(text, x, y, w, hh, pre, name) {
+    const m = text.match(/<svg\b([^>]*)>([\s\S]*)<\/svg>/);
+    if (!m) throw new Error(`${name}: not an SVG`);
+    const vb = m[1].match(/viewBox="([^"]+)"/);
+    let box = vb && vb[1];
+    if (!box) {
+      const sw = m[1].match(/width="([\d.]+)/), sh = m[1].match(/height="([\d.]+)/);
+      if (!sw || !sh) throw new Error(`${name}: give the SVG a viewBox (or width and height)`);
+      box = `0 0 ${sw[1]} ${sh[1]}`;
+    }
+    return `<svg x="${x}" y="${y}" width="${w}" height="${hh}" viewBox="${box}">${prefixIds(m[2].replace(/<!--[\s\S]*?-->/g, "").trim(), pre)}</svg>`;
+  }
+  function buildSheet() {
+    const L = col.layers;
+    const [w, hh] = col.cell;
+    const cols = Math.max(...L.map((l) => l.traits.length));
+    const out = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${cols * w} ${L.length * hh}" width="${cols * w}" height="${L.length * hh}">`];
+    L.forEach((l, r) => l.traits.forEach((t, c) => {
+      const x = c * w, y = r * hh;
+      out.push(`<view id="${esc2(l.name)}.${esc2(t.name)}" viewBox="${x} ${y} ${w} ${hh}"/>`);
+      if (t.type === "image/svg+xml") out.push(svgCell(new TextDecoder().decode(t.bytes), x, y, w, hh, `r${r}c${c}-`, t.name));
+      else out.push(`<image x="${x}" y="${y}" width="${w}" height="${hh}" href="data:${t.type};base64,${b64(t.bytes)}"/>`);
+    }));
+    out.push("</svg>");
+    return { bytes: enc(out.join("\n")), cols };
+  }
+  // A small seeded generator (the same items for the same seed), and the items: distinct, none all-empty.
+  function rng(seed) {
+    let h0 = 1779033703 ^ seed.length;
+    for (let i = 0; i < seed.length; i++) { h0 = Math.imul(h0 ^ seed.charCodeAt(i), 3432918353); h0 = (h0 << 13) | (h0 >>> 19); }
+    let a = h0 >>> 0;
+    return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  }
+  function makeItems() {
+    const r = rng(col.seed || col.title || "1"), seen = new Set(), out = [];
+    const max = col.layers.reduce((a, l) => a * (l.traits.length + (l.optional ? 1 : 0)), 1);
+    if (col.supply > max - (col.layers.every((l) => l.optional) ? 1 : 0)) throw new Error(`Only ${max} different items can be made from these traits: add traits or lower the supply.`);
+    let tries = 0;
+    while (out.length < col.supply) {
+      if (++tries > col.supply * 500) throw new Error(`Only ${out.length} different items came out of ${col.supply}: add traits or lower the supply.`);
+      const t = col.layers.map((l) => (l.optional && r() < l.optional ? -1 : Math.floor(r() * l.traits.length)));
+      const k = t.join(",");
+      if (t.every((i) => i < 0) || seen.has(k)) continue;
+      seen.add(k); out.push(t);
+    }
+    return out;
+  }
+  // An item drawn as it will be: the sheet once, cropped per layer (sheet as a data: URL here; on chain, /content/<id>).
+  function itemPic(sheetUrl, t, cols) {
+    const [w, hh] = col.cell;
+    const parts = t.map((c, r) => (c < 0 ? "" : `<svg viewBox="${c * w} ${r * hh} ${w} ${hh}"><use href="#s"/></svg>`)).join("");
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${hh}"><defs><image id="s" href="${sheetUrl}" width="${cols * w}" height="${col.layers.length * hh}"/></defs>${parts}</svg>`;
+    return "data:image/svg+xml;base64," + b64(enc(svg));
+  }
+  async function addTraits(layer, files) {
+    for (const f of Array.from(files || [])) {
+      const type = typeOf(f.name, f.type);
+      if (!type.startsWith("image/")) continue;
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      const pic = `data:${type};base64,${b64(bytes)}`;
+      const d = type === "image/svg+xml" ? null : await dims(pic);
+      if (!col.cell && d) col.cell = d;
+      if (!col.cell && type === "image/svg+xml") {
+        const vb = new TextDecoder().decode(bytes.slice(0, 2000)).match(/viewBox="\s*[\d.-]+[\s,]+[\d.-]+[\s,]+([\d.]+)[\s,]+([\d.]+)/);
+        if (vb) col.cell = [Math.round(Number(vb[1])), Math.round(Number(vb[2]))];
+      }
+      layer.traits.push({ name: f.name.replace(/\.[^.]+$/, ""), type, bytes, pic, dims: d });
+    }
+    drawHelper();
+  }
+  function collectionFlow() {
+    if (!CHAINS[st.chain]) return [notHere()];
+    const parts = [];
+    const title = h("input", { type: "text", value: col.title, placeholder: "Pond Frogs", oninput: (e) => { col.title = e.target.value; } });
+    const supply = h("input", { type: "number", min: "1", max: "10000", value: String(col.supply), onchange: (e) => { col.supply = Math.max(1, Number(e.target.value) || 1); drawHelper(); } });
+    const seed = h("input", { type: "text", value: col.seed, placeholder: "any word: the same word, the same items", onchange: (e) => { col.seed = e.target.value; drawHelper(); } });
+    parts.push(h("div", { class: "card insc-pad" }, h("div", { class: "k" }, "1. The collection"),
+      h("div", { class: "insc-grid2" }, field("Title", title), field("Supply (items)", supply), field("Seed", seed, "Picks each item's traits; change it for another mix."))));
+    const layerCards = col.layers.map((l, i) => {
+      const fin = h("input", { type: "file", multiple: true, accept: "image/*", hidden: true, onchange: (e) => addTraits(l, e.target.files) });
+      const sizes = new Set(l.traits.filter((t) => t.dims).map((t) => t.dims.join("x")));
+      return h("div", { class: "insc-layer" },
+        h("div", { class: "row" },
+          h("b", {}, `${i + 1}. `), h("input", { type: "text", value: l.name, oninput: (e) => { l.name = e.target.value.trim() || l.name; } }),
+          h("label", { class: "insc-check" }, "sometimes empty ", h("input", { type: "number", min: "0", max: "90", value: String(Math.round((l.optional || 0) * 100)), style: "width:4em", onchange: (e) => { l.optional = Math.min(0.9, Math.max(0, Number(e.target.value) / 100)); } }), "%"),
+          h("button", { class: "insc-copy", disabled: i === 0, onclick: () => { [col.layers[i - 1], col.layers[i]] = [col.layers[i], col.layers[i - 1]]; drawHelper(); } }, "↑"),
+          h("button", { class: "insc-copy", disabled: i === col.layers.length - 1, onclick: () => { [col.layers[i + 1], col.layers[i]] = [col.layers[i], col.layers[i + 1]]; drawHelper(); } }, "↓"),
+          h("button", { class: "insc-x", title: "Remove the layer", onclick: () => { col.layers.splice(i, 1); drawHelper(); } }, "×")),
+        h("div", { class: "insc-traits" }, ...l.traits.map((t, k) => h("span", { class: "insc-trait", title: t.name },
+          h("img", { src: t.pic, alt: t.name }), h("span", {}, t.name),
+          h("button", { class: "insc-x", onclick: () => { l.traits.splice(k, 1); drawHelper(); } }, "×"))),
+          h("button", { class: "insc-copy", onclick: () => fin.click() }, "+ pictures"), fin),
+        sizes.size > 1 ? h("p", { class: "red" }, "These pictures aren't all one size: every trait must be drawn on the same cell.") : "");
+    });
+    parts.push(h("div", { class: "card insc-pad" }, h("div", { class: "k" }, "2. Layers, bottom first"),
+      h("p", { class: "insc-hint" }, "Each layer is one trait kind (background, body, eyes, hat …); its pictures are its traits, named by their file names, all the same size, transparent where the layers under show through."),
+      ...layerCards,
+      h("button", { onclick: () => { col.layers.push({ name: ["background", "body", "eyes", "mouth", "hat"][col.layers.length] || `layer${col.layers.length + 1}`, traits: [], optional: 0 }); drawHelper(); } }, "+ Add a layer")));
+    const ready = col.layers.length && col.layers.every((l) => l.traits.length) && col.title.trim() && col.cell;
+    if (!ready) { parts.push(h("p", { class: "insc-hint" }, "Add a title and at least one layer with pictures to see the items.")); return parts; }
+    let sheet, items;
+    try { sheet = buildSheet(); items = makeItems(); } catch (e) { parts.push(h("p", { class: "note warn" }, e.message)); return parts; }
+    const sheetUrl = "data:image/svg+xml;base64," + b64(sheet.bytes);
+    const manifestTxt = (sheetId) => JSON.stringify({ p: "matrix", v: 1, title: col.title.trim(), cell: col.cell, sheet: sheetId, cols: sheet.cols, sha256: "@@SHA@@", supply: items.length, layers: col.layers.map((l) => ({ name: l.name, traits: l.traits.map((t) => t.name) })) });
+    const tableTxt = (mId) => JSON.stringify({ p: "matrix-items", v: 1, c: mId, t: items });
+    const one = col.layers.reduce((a, l) => a + l.traits.reduce((x, t) => x + t.bytes.length, 0) / l.traits.length, 0);
+    const total = sheet.bytes.length + manifestTxt(DUMMY).length + tableTxt(DUMMY).length;
+    parts.push(h("div", { class: "card insc-pad" }, h("div", { class: "k" }, `3. ${items.length} items, drawn from the parts`),
+      h("div", { class: "insc-items" }, ...items.slice(0, 24).map((t, n) => h("figure", {}, h("img", { src: itemPic(sheetUrl, t, sheet.cols), alt: "" }), h("figcaption", {}, `#${n + 1}`)))),
+      h("p", {}, h("strong", {}, `On chain: ${kb(total)}`), ` (one ${kb(sheet.bytes.length)} sheet, the manifest and the items table) instead of about ${kb(Math.round(one * items.length))} as ${items.length} separate pictures.`)));
+    // The launch.
+    const unitK = unit(st.chain);
+    parts.push(h("div", { class: "card insc-pad" }, h("div", { class: "k" }, "4. A launch (optional)"),
+      h("label", { class: "insc-check" }, h("input", { type: "checkbox", checked: col.launch, onchange: (e) => { col.launch = e.target.checked; drawHelper(); } }), " Let people mint these items"),
+      col.launch ? h("div", { class: "insc-grid2" },
+        field(`Price (${unitK})`, h("input", { type: "text", value: col.price, placeholder: "0.5", oninput: (e) => { col.price = e.target.value; } })),
+        field("Most per address", h("input", { type: "number", min: "1", value: col.per, oninput: (e) => { col.per = e.target.value; } })),
+        field("Paid to", h("input", { type: "text", value: col.pay, placeholder: "this wallet's address", oninput: (e) => { col.pay = e.target.value; } }), "Leave empty to be paid at this wallet.")) : ""));
+    const rev = h("div", { class: "card insc-pad" });
+    parts.push(h("div", { class: "row" }, h("button", { class: "primary", onclick: async () => {
+      const chain = st.chain;
+      const price = col.launch ? Math.round(Number(col.price) * 1e8) : 0;
+      if (col.launch && !(price > 0)) { say("insc-help-msg", "Give the launch a price.", true); return; }
+      let pay = col.pay.trim();
+      if (col.launch && !pay) pay = (await myAddresses(chain))[0] || "";
+      if (col.launch && !pay) { say("insc-help-msg", "No address in this wallet to be paid at.", true); return; }
+      const sheetSha = await shaHex(sheet.bytes);
+      const s0 = await fileStep("Sheet (every trait once)", "image/svg+xml", sheet.bytes);
+      const steps = [s0,
+        { label: "Manifest", type: "application/json", tpl: manifestTxt("@@0@@").replace("@@SHA@@", sheetSha) },
+        { label: `Items table (${items.length})`, type: "application/json", tpl: tableTxt("@@1@@") }];
+      if (col.launch) {
+        const lb = { p: "launch", v: 1, c: "@@1@@", items: "@@2@@", supply: items.length, price, pay };
+        if (Number(col.per) > 0) lb.per = Number(col.per);
+        steps.push({ label: "Launch", type: "application/json", tpl: JSON.stringify(lb) });
+      }
+      steps.forEach((s) => { if (!s.size && s.tpl) s.size = enc(s.tpl).length; });
+      const job = { chain, title: `${col.title.trim()} on ${CHAINS[chain]}`, steps,
+        extra: col.launch ? "The launch goes out after the manifest is in a block (a launch counts only after its manifest). People mint from the Browser's Mint panel once a name's site shows it." : "",
+        after: null };
+      rev.hidden = false;
+      reviewJob(job, rev);
+    } }, "5. Check the cost")), rev);
+    rev.hidden = true;
+    return parts;
+  }
+
+  // ---- A website or app, and a library: blocks + one deploy (docs/ARCADENAMES.md) ----
+  const site = { kind: "site", name: "", files: [], entry: "/index.html", mounts: [], title: "", version: "", license: "", about: "", state: null, shelf: null };
+  async function readEntry(entry, path, out) {
+    if (entry.isFile) {
+      const f = await new Promise((ok, no) => entry.file(ok, no));
+      out.push({ f, path: path + f.name });
+    } else if (entry.isDirectory) {
+      const r = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((ok, no) => r.readEntries(ok, no));
+        if (!batch.length) break;
+        for (const e of batch) await readEntry(e, path + entry.name + "/", out);
+      }
+    }
+  }
+  async function addSiteFiles(list) {
+    // Paths relative to the folder dropped (its own name taken off).
+    const strip = (p) => { const parts = p.split("/").filter(Boolean); return "/" + (parts.length > 1 ? parts.slice(1) : parts).join("/"); };
+    for (const { f, path } of list) {
+      if (f.size > MAX) { say("insc-help-msg", `${path}: ${f.size.toLocaleString()} bytes, more than ${MAX.toLocaleString()} a block.`, true); continue; }
+      if (/(^|\/)\.[^/]/.test(path)) continue; // .git, .DS_Store …
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      const p = strip(path).toLowerCase();
+      site.files = site.files.filter((x) => x.path !== p);
+      site.files.push({ path: p, type: typeOf(f.name, f.type), bytes, state: "checking" });
+    }
+    if (site.files.some((x) => x.path === "/index.html")) site.entry = "/index.html";
+    drawHelper();
+    await Promise.all(site.files.filter((x) => x.state === "checking").map(async (x) => {
+      x.sha = await shaHex(x.bytes);
+      try { const r = await api("explorer.find_sha", { chain: st.chain, sha256: x.sha }); x.found = r.found ? String(r.id) : null; } catch { x.found = null; }
+      x.state = "done";
+    }));
+    drawHelper();
+  }
+  async function checkSiteName() {
+    const n = site.name.trim().toLowerCase();
+    site.state = null;
+    if (!n) return drawHelper();
+    if (!nameOk(n)) { site.state = { bad: `${n} isn't a name the names index takes.` }; return drawHelper(); }
+    const s = await nameState(st.chain, n);
+    if (s.error) site.state = { bad: `Couldn't check ${n}: ${s.error}` };
+    else if (!s.taken) site.state = { free: true };
+    else {
+      const mine = await myAddresses(st.chain);
+      let holder = null;
+      try { const r = await api("explorer.site", { chain: st.chain, name: n }); holder = r.holder || null; site.prev = r.site?.id || null; } catch { /* sites not read here */ }
+      site.state = holder && mine.includes(holder) ? { mine: true, holder } : { bad: `${n} is held by ${s.owner || holder || "someone else"}.` };
+    }
+    drawHelper();
+  }
+  function siteFlow(kind) {
+    if (!CHAINS[st.chain]) return [notHere()];
+    if (site.kind !== kind) Object.assign(site, { kind, files: [], mounts: [], state: null, name: "" });
+    const lib = kind === "library";
+    const parts = [];
+    // 1. Name.
+    const nm = h("input", { type: "text", value: site.name, placeholder: lib ? "optional, e.g. three.dgb" : `yours.${endingsOf(st.chain)[0]}`,
+      oninput: (e) => { site.name = e.target.value; clearTimeout(site.t); site.t = setTimeout(checkSiteName, 500); } });
+    const ns = site.state;
+    parts.push(h("div", { class: "card insc-pad" }, h("div", { class: "k" }, lib ? "1. What it is" : "1. The name"),
+      lib ? h("div", { class: "insc-grid2" },
+        field("Title", h("input", { type: "text", value: site.title, placeholder: "three.js", oninput: (e) => { site.title = e.target.value; } })),
+        field("Version", h("input", { type: "text", value: site.version, placeholder: "1.0.0", oninput: (e) => { site.version = e.target.value.trim(); } }), "Its files go under /<version>/, so later versions sit beside it."),
+        field("License", h("input", { type: "text", value: site.license, placeholder: "MIT", oninput: (e) => { site.license = e.target.value; } })),
+        field("Name (optional)", nm, "Without a name it is used by its deploy id; with one, people find it by name.")) : field("Name", nm),
+      ns?.bad ? h("p", { class: "red" }, ns.bad) : ns?.free ? h("p", { class: "green" }, `${site.name.trim().toLowerCase()} is free: it is claimed as the first step.`) : ns?.mine ? h("p", { class: "green" }, "You hold it: the deploy goes to the address holding it.") : ""));
+    // 2. Files.
+    const dirIn = h("input", { type: "file", multiple: true, hidden: true, webkitdirectory: true, onchange: (e) => addSiteFiles(Array.from(e.target.files).map((f) => ({ f, path: f.webkitRelativePath || f.name }))) });
+    const drop = h("div", { class: "insc-drop", tabindex: "0", role: "button", onclick: () => dirIn.click(),
+      ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); }, ondragleave: () => drop.classList.remove("over"),
+      ondrop: async (e) => {
+        e.preventDefault(); drop.classList.remove("over");
+        const out = [];
+        for (const it of Array.from(e.dataTransfer.items || [])) { const en = it.webkitGetAsEntry && it.webkitGetAsEntry(); if (en) await readEntry(en, "", out); }
+        addSiteFiles(out);
+      } }, h("strong", {}, "2. Drop the folder here"), " or click to choose it", h("br"),
+      h("span", { class: "insc-hint" }, "Pages link to each other by relative paths. Every file is looked up by its bytes: what's already on chain is used, not inscribed again."));
+    const done = site.files.filter((x) => x.state === "done");
+    const fresh = done.filter((x) => !x.found), reused = done.filter((x) => x.found);
+    parts.push(h("div", { class: "card insc-pad" }, drop, dirIn,
+      site.files.length ? h("table", { class: "insc-cost insc-map" }, ...site.files.sort((a, b) => a.path.localeCompare(b.path)).map((x) => h("tr", {},
+        h("td", {}, h("code", {}, (lib && site.version ? `/${site.version}` : "") + x.path)),
+        h("td", {}, x.state !== "done" ? "looking it up…" : x.found ? h("span", { class: "green" }, "on chain, used by id") : `new · ${kb(x.bytes.length)}`),
+        h("td", {}, h("button", { class: "insc-x", onclick: () => { site.files = site.files.filter((y) => y !== x); drawHelper(); } }, "×"))))) : "",
+      site.files.length ? field("Opens at", h("select", { onchange: (e) => { site.entry = e.target.value; } },
+        ...site.files.filter((x) => x.type.startsWith("text/html")).map((x) => h("option", { value: x.path, selected: x.path === site.entry }, x.path)))) : ""));
+    // 3. Libraries to mount.
+    const shelfBox = h("div", {});
+    const drawShelf = () => shelfBox.replaceChildren(
+      ...(site.shelf || []).slice(0, 12).map((l) => h("div", { class: "insc-lib" },
+        h("b", {}, l.title || l.name || "untitled"), l.version ? ` ${l.version}` : "", l.license ? h("span", { class: "insc-hint" }, ` · ${l.license}`) : "",
+        h("span", { class: "insc-hint" }, ` · ${l.files} files · mounted by ${l.mounted_by}`),
+        site.mounts.some((m) => m.id === l.id) ? h("span", { class: "green" }, " mounted") :
+          h("button", { class: "insc-copy", onclick: () => { site.mounts.push({ prefix: `/lib/${String(l.title || l.name || "lib").toLowerCase().replace(/[^a-z0-9.-]+/g, "-")}/`, id: l.id }); drawHelper(); } }, "Mount"))),
+      site.shelf && !site.shelf.length ? h("p", { class: "insc-hint" }, `No libraries on ${pickedName()} read here yet.`) : "");
+    if (!site.shelf) api("explorer.libraries", { chain: st.chain }).then((r) => { site.shelf = r.libraries || []; drawShelf(); }).catch(() => { site.shelf = []; drawShelf(); });
+    else drawShelf();
+    const mid = h("input", { type: "text", placeholder: "a deploy id (…i0)" }), mpre = h("input", { type: "text", placeholder: "/lib/name/" });
+    parts.push(h("div", { class: "card insc-pad" }, h("div", { class: "k" }, "3. Libraries it uses (mounted, never copied)"),
+      shelfBox,
+      ...site.mounts.map((m, i) => h("div", { class: "row" }, h("code", {}, m.prefix), " → ", h("code", {}, m.id.slice(0, 16) + "…"), h("button", { class: "insc-x", onclick: () => { site.mounts.splice(i, 1); drawHelper(); } }, "×"))),
+      h("div", { class: "row" }, mpre, mid, h("button", { class: "insc-copy", onclick: () => {
+        const id = mid.value.trim().toLowerCase(), pre = mpre.value.trim();
+        if (!/^[0-9a-f]{64}(i0)?$/.test(id) || !/^\/[a-z0-9._/-]*$/.test(pre)) { say("insc-help-msg", "A mount is a path like /lib/name/ and a deploy id.", true); return; }
+        site.mounts.push({ prefix: pre.endsWith("/") ? pre : pre + "/", id: id.endsWith("i0") ? id : id + "i0" }); drawHelper();
+      } }, "Mount by id"))));
+    // 4. Check + send.
+    const rev = h("div", { class: "card insc-pad" });
+    rev.hidden = true;
+    const can = done.length === site.files.length && site.files.length && (lib || ns?.free || ns?.mine) && !(ns?.bad) && (!lib || site.title.trim());
+    parts.push(h("div", { class: "row" }, h("button", { class: "primary", disabled: !can, onclick: async () => {
+      const chain = st.chain, name = site.name.trim().toLowerCase();
+      const to = ns?.mine ? ns.holder : undefined;
+      const steps = [];
+      if (name && ns?.free) steps.push({ label: `Claim ${name}`, type: "text/plain;charset=utf-8", data: b64(enc(name)), size: name.length, claimName: name, check: true, checkFn: async () => { const s = await nameState(chain, name); return s.taken ? `${name} was claimed by someone else first: stopped before paying.` : s.error ? `${name} couldn't be checked: ${s.error}` : null; } });
+      const pre = lib && site.version ? `/${site.version}` : "";
+      const map = {}, sha = {};
+      for (const x of site.files) {
+        const path = pre + x.path;
+        if (x.found) { map[path] = x.found; steps.push({ label: path, type: x.type, id: x.found, reused: true, size: x.bytes.length }); }
+        else { steps.push({ label: path, type: x.type, data: b64(x.bytes), size: x.bytes.length }); map[path] = `@@${steps.length - 1}@@`; }
+        sha[path] = x.sha;
+      }
+      const d = { p: "deploy", v: 2, name: name || "", entry: pre + site.entry, map, sha256: sha };
+      if (site.mounts.length) d.mount = Object.fromEntries(site.mounts.map((m) => [m.prefix, m.id]));
+      if (site.prev && ns?.mine) d.prev = site.prev;
+      if (lib) d.lib = { title: site.title.trim(), version: site.version || undefined, license: site.license.trim() || undefined };
+      steps.push({ label: "Deploy", type: "application/json", tpl: JSON.stringify(d), to, size: JSON.stringify(d).length });
+      const job = { chain, title: lib ? `Library ${site.title.trim()}${site.version ? " " + site.version : ""} on ${CHAINS[chain]}` : `${name} on ${CHAINS[chain]}`, steps,
+        extra: name ? `Once its blocks are in, every arcade serves it at /site/${chain}/${name}/${lib ? ` and /lib/${chain}/${name}/` : ""}.` : "Once its blocks are in, every arcade serves it at /lib/<chain>/~<deploy id>/.",
+        after: (j) => { const dep = j.steps[j.steps.length - 1].id; return h("p", {}, "Served at ", h("code", {}, name ? `/site/${chain}/${name}/` : `/lib/${chain}/~${dep}/`), lib ? [" · mount it by its id ", h("code", {}, dep)] : ""); } };
+      // The claim's check runs again just before it is sent (first claim wins).
+      rev.hidden = false;
+      reviewJob(job, rev);
+    } }, "4. Check the cost")), rev);
+    return parts;
+  }
+
+  // ---- A token, in the chain's -20 format (arcade_ledger::tokens) ----
+  const TOKP = { pep: "prc-20", peptest: "prc-20", doge: "drc-20", dgb: "dgb-20", wjk: "wjk-20", shic: "shc-20", ltc: "ltc-20", ltctest: "ltc-20" };
+  const tok = { op: "deploy", tick: "", max: "", lim: "", amt: "" };
+  function tokenFlow() {
+    if (!CHAINS[st.chain]) return [notHere()];
+    const p = TOKP[st.chain];
+    if (!p) return [h("p", { class: "note" }, `${pickedName()} has no -20 token format read here yet.`)];
+    const out = h("div", { class: "insc-hint" });
+    const body = () => {
+      const b = { p, op: tok.op, tick: tok.tick.trim() };
+      if (tok.op === "deploy") { b.max = tok.max.trim(); if (tok.lim.trim()) b.lim = tok.lim.trim(); } else b.amt = tok.amt.trim();
+      return JSON.stringify(b);
+    };
+    const num = (s) => /^[0-9]+(\.[0-9]+)?$/.test(s);
+    const rev = h("div", { class: "card insc-pad" });
+    rev.hidden = true;
+    return [h("div", { class: "card insc-pad" }, h("div", { class: "k" }, `A ${p} token on ${pickedName()}`),
+      h("div", { class: "row" }, ...["deploy", "mint", "transfer"].map((o) => h("button", { class: "insc-copy" + (tok.op === o ? " on" : ""), onclick: () => { tok.op = o; drawHelper(); } }, o))),
+      h("div", { class: "insc-grid2" },
+        field("Ticker", h("input", { type: "text", value: tok.tick, placeholder: "frog", oninput: (e) => { tok.tick = e.target.value; } })),
+        ...(tok.op === "deploy" ? [field("Most there will be", h("input", { type: "text", value: tok.max, placeholder: "21000000", oninput: (e) => { tok.max = e.target.value; } })),
+          field("Most one mint gives", h("input", { type: "text", value: tok.lim, placeholder: "1000", oninput: (e) => { tok.lim = e.target.value; } }))]
+          : [field("Amount", h("input", { type: "text", value: tok.amt, placeholder: "1000", oninput: (e) => { tok.amt = e.target.value; } }))])),
+      tok.op === "transfer" ? h("p", { class: "insc-hint" }, "A transfer is two steps: this inscribes the transfer note to your own wallet; then send that inscription (Wallet → NFTs) to who gets the tokens.") : "",
+      out,
+      h("div", { class: "row" }, h("button", { class: "primary", onclick: async () => {
+        const t = tok.tick.trim().toLowerCase();
+        if (!t) { say("insc-help-msg", "Give a ticker.", true); return; }
+        if (tok.op === "deploy" ? !num(tok.max.trim()) || (tok.lim.trim() && !num(tok.lim.trim())) : !num(tok.amt.trim())) { say("insc-help-msg", "Amounts are plain numbers.", true); return; }
+        let info = null;
+        try { info = await api("explorer.token", { chain: st.chain, tick: t }); } catch (e) {
+          if (!/no token/i.test(e.message || "")) { out.replaceChildren(h("span", { class: "red" }, `Couldn't check ${t} here: ${e.message}`)); return; }
+          info = null;
+        }
+        const exists = info && (info.tick || info.max || info.deploy);
+        if (tok.op === "deploy" && exists) { out.replaceChildren(h("span", { class: "red" }, `${t} is deployed already: the first deploy wins, a second would mean nothing.`)); return; }
+        if (tok.op !== "deploy" && !exists) { out.replaceChildren(h("span", { class: "red" }, `${t} isn't deployed on ${pickedName()} (as read here).`)); return; }
+        if (tok.op === "mint" && info.lim && Number(tok.amt) > Number(info.lim)) { out.replaceChildren(h("span", { class: "red" }, `One mint gives at most ${info.lim}.`)); return; }
+        out.replaceChildren(h("code", {}, body()));
+        const job = { chain: st.chain, title: `${p} ${tok.op} ${t}`, steps: [{ label: `${tok.op} ${t}`, type: "text/plain;charset=utf-8", tpl: body(), size: body().length }], extra: "", after: null };
+        rev.hidden = false;
+        reviewJob(job, rev);
+      } }, "Check the cost"))), rev];
+  }
+
 
   function drawHelper() {
     const box = $("insc-v-helper");
@@ -392,12 +857,17 @@ const INSC = (() => {
         hs.kind = x.k; drawHelper();
       } },
       h("span", { class: "insc-kind-i" }, x.icon), h("b", {}, x.t), h("span", { class: "insc-hint" }, x.d),
-      x.ready ? "" : h("span", { class: "insc-soon" }, "guide · builder next"))));
-    const body = !kind ? [] : kind.k === "file" ? fileFlow() : [guide(kind)];
+      "")));
+    // A job in hand (or one a closed window left), on this chain: its steps first.
+    if (!hs.job) { const j = loadJob(); if (j && !j.done) hs.job = j; }
+    const job = hs.job && hs.job.chain === st.chain ? [jobCard(hs.job, hs.job.after)] : [];
+    const flows = { collection: collectionFlow, site: () => siteFlow("site"), library: () => siteFlow("library"), token: tokenFlow };
+    const body = !kind ? [] : kind.k === "file" ? fileFlow() : [guide(kind), ...(flows[kind.k] ? flows[kind.k]() : [])];
     box.replaceChildren(
       h("div", { class: "card insc-pad" }, h("div", { class: "k" }, "What do you want to put on chain?"),
         h("p", { class: "insc-hint" }, "Small on chain, used many times: every file is looked up by its bytes first, parts are inscribed once and drawn many times, and anything shared is used by its id."),
         cards),
+      ...job,
       ...body,
       h("p", { id: "insc-help-msg", class: "msg" }));
   }
