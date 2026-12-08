@@ -296,12 +296,14 @@ fn inscribed_checks(node: &Node, p: &ChainParams, tx: &arcade_chain::Tx, skip: O
 /// A launch on a coin testnet: a free mint goes up through the chain's inscriber, to this wallet's address.
 fn mint_coin(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, checks: &mut Vec<Value>) -> Result<Built, String> {
     let lid = req["launch"].as_str().ok_or("launch required (a launch id)")?.trim().to_lowercase();
-    let b = crate::arcnamesvc::book(node, p)?;
-    let t = arcade_ledger::ordlaunch::launch_info(&b, &lid, 0, usize::MAX).ok_or_else(|| format!("{lid} isn't a launch that counts on {}", p.key))?;
+    // From this arcade's own copy, or (the chain only borrowed here) from an arcade on the mesh that keeps it.
+    let (t, next, mine, by) = crate::arcnamesvc::coin_terms(node, p, &lid)?;
     launch_named(&v["site"], &lid, checks);
-    let next = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64 + 1).unwrap_or(0);
+    if !by.is_null() {
+        let who = by["tag"].as_str().map(|t| format!("@{t}")).or_else(|| by["node"].as_str().map(|n| format!("arcade {n}"))).unwrap_or_else(|| "another arcade".into());
+        checks.push(check("yellow", format!("This arcade doesn't read {}'s launches: the launch's terms and how many are minted are {who}'s word, not checked here.", p.name)));
+    }
     let own: Vec<String> = crate::coinsend::own_scripts(node, p).map(|x| x.into_iter().map(|(a, _)| a).collect()).unwrap_or_default();
-    let mine = crate::arcnamesvc::coin_mints_mine(node, p, &b, &lid);
     launch_checks(&t, next, None, mine, checks);
     let price = t["price"].as_u64().unwrap_or(0);
     let title = title_of(node, t["c"].as_str());
