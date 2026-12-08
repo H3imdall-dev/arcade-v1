@@ -967,3 +967,16 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 #w-pane .x-ins .cap { flex-wrap: wrap; align-items: center; min-width: 0; }
 #w-pane .x-ins .cap b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #w-pane .x-ins .cap button { flex: none; }
+
+/* Inscribe helper ("Start here", 2026-12-07): what to put on chain, each kind's guide, files looked up by their bytes. */
+#inscribe .insc-kinds { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 10px; }
+#inscribe .insc-kind { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; text-align: left; padding: 12px;
+  border: 1px solid var(--line, rgba(127,127,127,.3)); border-radius: 10px; background: transparent; color: inherit; cursor: pointer; min-height: 120px; }
+#inscribe .insc-kind:hover, #inscribe .insc-kind.on { border-color: var(--ic, #ffcc00); box-shadow: 0 0 0 1px var(--ic, #ffcc00) inset; }
+#inscribe .insc-kind-i { font-size: 22px; line-height: 1; }
+#inscribe .insc-kind .insc-hint { white-space: normal; }
+#inscribe .insc-soon { margin-top: auto; font-size: 11px; opacity: .7; text-transform: uppercase; letter-spacing: .04em; }
+#inscribe .insc-guide-row { display: grid; grid-template-columns: 150px 1fr; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line, rgba(127,127,127,.2)); }
+#inscribe .insc-guide-row p { margin: 0; }
+#inscribe .insc-reused { opacity: .75; }
+@media (max-width: 640px) { #inscribe .insc-guide-row { grid-template-columns: 1fr; gap: 2px; } }

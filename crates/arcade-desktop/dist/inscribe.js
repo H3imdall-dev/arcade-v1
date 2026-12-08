@@ -20,7 +20,7 @@ const INSC = (() => {
   const FEEDS = { doge: { name: "DogeFeed", coin: "DOGE", chain: "Dogecoin" }, dgb: { name: "DigiFeed", coin: "DGB", chain: "DigiByte" },
     dgbtest: { name: "DigiFeed", coin: "DGB", chain: "DigiByte testnet" } };
   const feedHere = () => FEEDS[st.chain];
-  const st = { mesh: false, view: "inscribe", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map(), feedNext: null, feedBusy: false, feedDrawn: null, toAddr: "" };
+  const st = { mesh: false, view: "helper", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map(), feedNext: null, feedBusy: false, feedDrawn: null, toAddr: "" };
   // Pictures inscribed from this window, kept here (small ones in this browser too): a borrowed chain's index may
   // not be readable here, and the picture is the file that was sent.
   const OWN = "arcade.insc.pics";
@@ -70,20 +70,22 @@ const INSC = (() => {
           h("div", { class: "chainsel insc-cs", id: "insc-cs" })),
         h("div", { class: "insc-hero-r", id: "insc-hero-r" })),
       h("div", { class: "insc-views" },
-        ...[["inscribe", "Inscribe"], ["jobs", "Jobs"], ["mine", "My inscriptions"], ["feed", "Feed"]].map(([v, t]) =>
+        ...[["helper", "Start here"], ["inscribe", "Inscribe"], ["jobs", "Jobs"], ["mine", "My inscriptions"], ["feed", "Feed"]].map(([v, t]) =>
           h("button", { class: "insc-view" + (st.view === v ? " on" : ""), "data-v": v, onclick: () => show(v) }, t))),
-      h("div", { id: "insc-v-inscribe" }),
+      h("div", { id: "insc-v-helper", hidden: st.view !== "helper" }),
+      h("div", { id: "insc-v-inscribe", hidden: st.view !== "inscribe" }),
       h("div", { id: "insc-v-jobs", hidden: true }),
       h("div", { id: "insc-v-mine", hidden: true }),
       h("div", { id: "insc-v-feed", hidden: true }));
     drawInscribe();
+    drawHelper();
   }
 
   function show(v) {
     st.view = v;
     if (v === "feed") st.feedDrawn = null; // opening Feed loads it fresh
     document.querySelectorAll("#inscribe .insc-view").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
-    for (const x of ["inscribe", "jobs", "mine", "feed"]) $("insc-v-" + x).hidden = x !== v;
+    for (const x of ["helper", "inscribe", "jobs", "mine", "feed"]) $("insc-v-" + x).hidden = x !== v;
     refresh();
   }
 
@@ -188,6 +190,214 @@ const INSC = (() => {
       h("p", { id: "insc-msg", class: "msg" }));
     drawFiles();
     price();
+  }
+
+  // ---- Start here: the Inscribe helper (2026-12-07) ----------------------------------------------------------------
+  // "What do you want to put on chain?" Each kind says what it needs and how it is laid out (the matrix way for
+  // anything with parts), and every file is looked up on chain by its bytes first (explorer.find_sha): what is already
+  // there is used by its id, never inscribed again. One kind of inscription per chain; names, collections, sites,
+  // launches and libraries are indexes that read inscriptions (docs/ARCADENAMES.md).
+  const KINDS = [
+    { k: "file", icon: "🖼", t: "A picture or file", d: "One inscription per file. Checked against the chain first: a file already there is used, not paid for again.", ready: true },
+    { k: "collection", icon: "▦", t: "A collection", d: "Many items from a few parts: one sheet of pictures per trait, a small manifest and an items table. Each item is drawn from the parts, never inscribed as its own picture." },
+    { k: "site", icon: "⌂", t: "A website or app", d: "A name, the files as blocks, and one deploy that maps paths to blocks. Blocks already on chain and shared libraries are reused." },
+    { k: "name", icon: "@", t: "A name", d: "Claim a name in this chain's own dns format (a tiny text inscription). The first claim wins.", ready: true },
+    { k: "library", icon: "⧉", t: "A library", d: "Code or art many people reuse: inscribed once as a block set (a deploy), mounted by its id by any site. Never inscribed twice." },
+    { k: "token", icon: "◎", t: "A token", d: "Deploy, mint or send a token in this chain's -20 format (drc-20, prc-20, dgb-20, ltc-20 …)." },
+    { k: "post", icon: "✎", t: "A post", d: "A D:// post on DogeFeed or DigiFeed: write, reply, like, tip.", ready: true },
+  ];
+  // What each kind not built here yet needs, and how it is laid out, so nobody inscribes it the heavy way meanwhile.
+  const GUIDES = {
+    collection: [
+      ["What you need", "A name, how many items (supply), and the traits: for each trait (background, body, eyes …) its layer pictures, all the same size, transparent where the layers under show through."],
+      ["How it is laid out", "Sheet: each trait's layers packed side by side in one picture. Manifest: the sheet's id and each cell's place on it. Items table: per item, one value index per trait. A viewer draws item 7 by stacking its cells from the sheet."],
+      ["The footprint", "48 items as one 24 kB sheet and two small JSON files, instead of 48 pictures of 20 kB each (960 kB). Parts already on chain (yours or anyone's) are used by id."],
+      ["Then", "A launch (price, per address, who is paid) lets people mint the items, and a name + website shows them."],
+      ["Today", "The site kit builds this (sitekit collection, then launch). The guided builder here is next."]],
+    site: [
+      ["What you need", "A name you hold on this chain (or claim one), and the site's folder: index.html and what it loads, linked by relative paths."],
+      ["How it is laid out", "Blocks: each file one inscription. Deploy: {\"p\":\"deploy\",\"v\":2,\"name\",\"entry\",\"map\":{path: block id},\"mount\":{prefix: deploy id}}. Served at /site/<chain>/<name>/ by every arcade."],
+      ["The footprint", "Only files whose bytes aren't on chain yet are inscribed; a new version is one new deploy plus the changed blocks. Libraries are mounted, not copied."],
+      ["Who counts", "A deploy counts from the name's holder (or a deploy key the holder added). A name that changes hands has no site until its new holder deploys; blocks and mounted libraries keep working by id."],
+      ["Today", "ARCADE testnet serves deploys now; the coin chains are next, then the guided builder here."]],
+    library: [
+      ["What it is", "A block set: the files (a script, a stylesheet, a sprite sheet, a font) and one deploy that maps their paths. It needs no owner to be used: any site mounts it by its deploy id, pinned, so an update never breaks anyone."],
+      ["A name, if you want one", "Claim a name and deploy the library under it, versions as paths (/1.0.0/lib.js), so people can find it and see its versions."],
+      ["Reuse first", "Drop the files under A picture or file: each one is looked up by its bytes, and anything already on chain is used by its id."],
+      ["Today", "Mounting works on ARCADE testnet; a shelf of libraries and the coin chains come next."]],
+    token: [
+      ["What you need", "Deploy: a ticker, the most there will be, the most one mint gives. Mint: the ticker and an amount up to the limit. Send: an inscribed transfer, then sending that inscription."],
+      ["How it is laid out", "A text/plain JSON inscription, e.g. {\"p\":\"drc-20\",\"op\":\"deploy\",\"tick\":\"frog\",\"max\":\"21000000\",\"lim\":\"1000\"}."],
+      ["Today", "The guided form is coming; the Explorer's Tokens view reads every -20 token here."]],
+  };
+  const shaHex = async (bytes) => {
+    if (window.crypto && crypto.subtle) {
+      const d = await crypto.subtle.digest("SHA-256", bytes);
+      return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, "0")).join("");
+    }
+    return sha256Plain(bytes);
+  };
+  // SHA-256 for windows without crypto.subtle (the browser view /ui/ opened over plain http on the LAN).
+  function sha256Plain(msg) {
+    const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
+    const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    const l = msg.length, n = ((l + 9 + 63) >> 6) << 6, m = new Uint8Array(n);
+    m.set(msg); m[l] = 0x80;
+    const dv = new DataView(m.buffer); dv.setUint32(n - 4, l * 8 >>> 0); dv.setUint32(n - 8, Math.floor(l / 0x20000000));
+    const w = new Uint32Array(64), r = (x, s) => (x >>> s) | (x << (32 - s));
+    for (let o = 0; o < n; o += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(o + i * 4);
+      for (let i = 16; i < 64; i++) w[i] = (w[i - 16] + (r(w[i - 15], 7) ^ r(w[i - 15], 18) ^ (w[i - 15] >>> 3)) + w[i - 7] + (r(w[i - 2], 17) ^ r(w[i - 2], 19) ^ (w[i - 2] >>> 10))) >>> 0;
+      let [a, b, c, d, e, f, g, hh] = H;
+      for (let i = 0; i < 64; i++) {
+        const t1 = (hh + (r(e, 6) ^ r(e, 11) ^ r(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) >>> 0;
+        const t2 = ((r(a, 2) ^ r(a, 13) ^ r(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
+        hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      [a, b, c, d, e, f, g, hh].forEach((x, i) => { H[i] = (H[i] + x) >>> 0; });
+    }
+    return H.map((x) => x.toString(16).padStart(8, "0")).join("");
+  }
+  const kb = (n) => n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} kB`;
+  const hs = { kind: null, files: [], busy: false };
+
+  // A picture's size in pixels (for "these look like a set").
+  const dims = (pic) => new Promise((ok) => { const i = new Image(); i.onload = () => ok([i.naturalWidth, i.naturalHeight]); i.onerror = () => ok(null); i.src = pic; });
+  // A smaller WebP copy of a PNG or JPEG, when it is smaller.
+  async function webpOf(f) {
+    const [w, hgt] = f.dims || [];
+    if (!w) return null;
+    const cv = document.createElement("canvas"); cv.width = w; cv.height = hgt;
+    const img = new Image(); img.src = f.pic; await img.decode();
+    cv.getContext("2d").drawImage(img, 0, 0);
+    const url = cv.toDataURL("image/webp", 0.85);
+    if (!url.startsWith("data:image/webp")) return null;
+    const bytes = Uint8Array.from(atob(url.split(",")[1]), (c) => c.charCodeAt(0));
+    return bytes.length < f.bytes.length * 0.9 ? { bytes, pic: url } : null;
+  }
+
+  async function look(f) {
+    f.state = "checking";
+    f.sha = await shaHex(f.bytes);
+    try {
+      const r = await api("explorer.find_sha", { chain: st.chain, sha256: f.sha });
+      f.found = r.found ? r : null;
+      f.checked = r.checked || {};
+      f.state = "done";
+    } catch (e) { f.state = "error"; f.err = e.message || String(e); }
+    f.use = !f.found; // new files go on; files already on chain are used by id unless asked otherwise
+  }
+
+  async function helpAdd(list) {
+    for (const file of Array.from(list || [])) {
+      if (file.size > MAX) { say("insc-help-msg", `${file.name} is ${file.size.toLocaleString()} bytes: at most ${MAX.toLocaleString()} a file.`, true); continue; }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const type = typeOf(file.name, file.type);
+      const pic = type.startsWith("image/") ? `data:${type};base64,${b64(bytes)}` : null;
+      const f = { name: file.name, type, bytes, pic, state: "checking" };
+      if (pic && type !== "image/svg+xml") f.dims = await dims(pic);
+      if (hs.files.some((x) => x.name === f.name && x.bytes.length === f.bytes.length)) continue;
+      hs.files.push(f);
+    }
+    drawHelper();
+    await Promise.all(hs.files.filter((f) => f.state === "checking").map(look));
+    // The same bytes twice in the list: the second is the first.
+    const seen = new Set();
+    for (const f of hs.files) { if (f.sha && seen.has(f.sha)) { f.dup = true; f.use = false; } else if (f.sha) seen.add(f.sha); }
+    drawHelper();
+  }
+
+  function fileRow(f) {
+    const tile = f.pic ? h("img", { src: f.pic, alt: "" }) : h("span", { class: "insc-tile" }, (f.type.split("/")[1] || "file").slice(0, 5));
+    const what = [];
+    if (f.state === "checking") what.push(h("span", { class: "insc-hint" }, "Looking for it on chain…"));
+    else if (f.state === "error") what.push(h("span", { class: "red" }, `Couldn't look it up here: ${f.err}`));
+    else if (f.dup) what.push(h("span", { class: "insc-hint" }, "The same bytes as a file above: not sent twice."));
+    else if (f.found) {
+      const id = String(f.found.id);
+      what.push(h("span", { class: "green" }, `Already on ${pickedName()}${f.found.number != null ? " as #" + Number(f.found.number).toLocaleString() : ""}: use it by its id, it costs nothing.`), " ",
+        h("button", { class: "insc-copy", onclick: () => { navigator.clipboard?.writeText(id); say("insc-help-msg", "Copied " + id); } }, "Copy id"), " ",
+        h("button", { class: "insc-copy", onclick: () => openExplorer("inscription", id, st.chain) }, "View"), " ",
+        h("label", { class: "insc-check" }, h("input", { type: "checkbox", checked: f.use, onchange: (e) => { f.use = e.target.checked; drawHelper(); } }), " inscribe it again anyway"));
+    } else {
+      const big = f.bytes.length > 100 * 1024;
+      what.push(h("span", {}, `New on ${pickedName()}: ${kb(f.bytes.length)}.`));
+      if (f.checked && f.checked.done === false && f.checked.end) {
+        what.push(h("span", { class: "insc-hint" }, ` (older inscriptions still being checked here: ${Math.floor(100 * (f.checked.upto || 0) / f.checked.end)}%)`));
+      }
+      if ((f.type === "image/png" || f.type === "image/jpeg") && f.bytes.length > 40 * 1024 && f.dims) {
+        what.push(" ", h("button", { class: "insc-copy", onclick: async (e) => {
+          e.target.disabled = true; e.target.textContent = "Making it…";
+          const w = await webpOf(f);
+          if (!w) { e.target.textContent = "WebP isn't smaller"; return; }
+          Object.assign(f, { bytes: w.bytes, pic: w.pic, type: "image/webp", name: f.name.replace(/\.(png|jpe?g)$/i, "") + ".webp", state: "checking" });
+          drawHelper(); await look(f); drawHelper();
+        } }, "Make a smaller WebP copy"));
+      } else if (big) what.push(h("span", { class: "insc-hint" }, " Large: every byte is paid for and kept by every node. A smaller copy costs less."));
+    }
+    return h("div", { class: "insc-file" + (f.found && !f.use ? " insc-reused" : "") }, tile,
+      h("div", { class: "insc-fname" }, h("div", {}, f.name), h("div", { class: "insc-hint" }, ...what)),
+      h("button", { class: "insc-x", title: "Remove", onclick: () => { hs.files = hs.files.filter((x) => x !== f); drawHelper(); } }, "×"));
+  }
+
+  function fileFlow() {
+    const fileIn = h("input", { type: "file", multiple: true, hidden: true, onchange: (e) => helpAdd(e.target.files) });
+    const drop = h("div", { class: "insc-drop", tabindex: "0", role: "button", onclick: () => fileIn.click(),
+      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileIn.click(); } },
+      ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); }, ondragleave: () => drop.classList.remove("over"),
+      ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); helpAdd(e.dataTransfer.files); } },
+      h("strong", {}, "1. Drop your files here"), " or click to choose them", h("br"),
+      h("span", { class: "insc-hint" }, `Up to ${MAX.toLocaleString()} bytes a file. Each is looked up on ${pickedName()} by its bytes before anything is paid.`));
+    const done = hs.files.filter((f) => f.state === "done" && !f.dup);
+    const send = done.filter((f) => f.use), reused = done.filter((f) => f.found && !f.use);
+    const saved = reused.reduce((a, f) => a + f.bytes.length, 0);
+    const sizes = hs.files.filter((f) => f.dims).map((f) => f.dims.join("x"));
+    const sameSize = sizes.length >= 4 && sizes.every((s) => s === sizes[0]);
+    const parts = [h("div", { class: "card insc-pad" }, drop, fileIn, h("div", { class: "insc-files" }, ...hs.files.map(fileRow)))];
+    if (sameSize) parts.push(h("p", { class: "note" }, h("strong", {}, `These ${sizes.length} pictures are all ${sizes[0]}: `),
+      "if they are items of a set, a collection is far smaller (one sheet of parts and a table, each item drawn from them). ",
+      h("button", { class: "insc-copy", onclick: () => { hs.kind = "collection"; drawHelper(); } }, "How a collection is laid out")));
+    if (hs.files.length) parts.push(h("div", { class: "card insc-pad" },
+      h("div", { class: "k" }, "2. What goes on chain"),
+      h("p", {}, send.length ? `${send.length} new file${send.length === 1 ? "" : "s"}, ${kb(send.reduce((a, f) => a + f.bytes.length, 0))}.` : "Nothing new to inscribe.",
+        reused.length ? ` ${reused.length} already on chain and used by id (${kb(saved)} not paid for again).` : ""),
+      h("div", { class: "row" },
+        h("button", { class: "primary", disabled: !send.length || hs.files.some((f) => f.state === "checking"), onclick: () => {
+          for (const f of send) st.files.push({ name: f.name, type: f.type, bytes: f.bytes, data: b64(f.bytes), pic: f.pic, added: performance.now() + Math.random() });
+          hs.files = []; st.confirm = false; show("inscribe"); drawFiles(); price();
+        } }, "3. See the cost and send"),
+        h("button", { onclick: () => { hs.files = []; drawHelper(); } }, "Clear"))));
+    return parts;
+  }
+
+  function guide(kind) {
+    const g = GUIDES[kind.k] || [];
+    return h("div", { class: "card insc-pad insc-guide" },
+      h("div", { class: "k" }, kind.t),
+      ...g.map(([a, b]) => h("div", { class: "insc-guide-row" }, h("b", {}, a), h("p", {}, b))),
+      kind.k !== "token" ? h("p", { class: "insc-hint" }, "Have files for it already? ",
+        h("button", { class: "insc-copy", onclick: () => { hs.kind = "file"; drawHelper(); } }, "Look them up on chain first")) : "");
+  }
+
+  function drawHelper() {
+    const box = $("insc-v-helper");
+    if (!box) return;
+    const kind = KINDS.find((x) => x.k === hs.kind);
+    const cards = h("div", { class: "insc-kinds" }, ...KINDS.map((x) => h("button", { class: "insc-kind" + (x.k === hs.kind ? " on" : ""),
+      onclick: () => {
+        if (x.k === "name") { show("inscribe"); setTimeout(() => $("insc-name")?.focus(), 50); return; }
+        if (x.k === "post") { show("feed"); return; }
+        hs.kind = x.k; drawHelper();
+      } },
+      h("span", { class: "insc-kind-i" }, x.icon), h("b", {}, x.t), h("span", { class: "insc-hint" }, x.d),
+      x.ready ? "" : h("span", { class: "insc-soon" }, "guide · builder next"))));
+    const body = !kind ? [] : kind.k === "file" ? fileFlow() : [guide(kind)];
+    box.replaceChildren(
+      h("div", { class: "card insc-pad" }, h("div", { class: "k" }, "What do you want to put on chain?"),
+        h("p", { class: "insc-hint" }, "Small on chain, used many times: every file is looked up by its bytes first, parts are inscribed once and drawn many times, and anything shared is used by its id."),
+        cards),
+      ...body,
+      h("p", { id: "insc-help-msg", class: "msg" }));
   }
 
   // Names (2026-12-07): claim a name in the chain's own dns format, an ordinary text inscription the names index reads
@@ -626,7 +836,7 @@ const INSC = (() => {
     drawPicker();
     drawWallet();
     // Another coin since the Inscribe view was drawn (build draws it once): drawn again for it.
-    if (st.drawn !== st.chain) { st.drawn = st.chain; drawInscribe(); }
+    if (st.drawn !== st.chain) { st.drawn = st.chain; hs.files = []; drawInscribe(); drawHelper(); }
     try {
       if (st.view === "jobs") await drawJobs();
       if (st.view === "mine") await drawMine();
