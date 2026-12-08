@@ -919,9 +919,10 @@ impl Stream {
         loop {
             let Some((rh, b, n, bytes)) = Self::record(self.cur.as_mut().unwrap(), h)? else {
                 // The span ended: the next one starts at this height.
+                // Kept in `files` once read into: a later ask that jumps ahead inside this span (the
+                // read-ahead does, once the pass has gone past it) opens it again by its first height.
                 let path = self.files.get(&h).ok_or_else(gone)?;
                 self.cur = Some(BufReader::with_capacity(1 << 20, std::fs::File::open(path).map_err(io)?));
-                self.files.remove(&h);
                 continue;
             };
             if rh == h {
@@ -2310,5 +2311,51 @@ mod live_tests {
                 assert!(got.is_coinbase() && got.txid == cb_cand.txid && got.outputs == cb_cand.outputs);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    /// Writes spans of `per` heights each from `from` to `to`, a record per height (block number
+    /// = height + 7, one entry, the height's bytes), as the extract lays them out.
+    fn spans(dir: &Path, from: u32, to: u32, per: u32) {
+        let mut first = from;
+        while first <= to {
+            let mut f = std::fs::File::create(span_file(dir, first)).unwrap();
+            for h in first..=to.min(first + per - 1) {
+                let bytes = h.to_le_bytes().to_vec();
+                let packed = zstd::bulk::compress(&bytes, STREAM_LEVEL).unwrap();
+                for v in [h, h + 7, 1, bytes.len() as u32, packed.len() as u32] {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
+                f.write_all(&packed).unwrap();
+            }
+            first += per;
+        }
+    }
+
+    /// A reader that has gone on into a span and is then asked for a height further on inside
+    /// that same span finds it (2026-12-08: the read-ahead jumped like this once the pass had gone
+    /// past it, and both doge bulk builds stopped with "the index build's stream has no block").
+    #[test]
+    fn a_jump_inside_a_span_already_read_into_is_found() {
+        let dir = std::env::temp_dir().join(format!("arcade-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        spans(&dir, 100, 399, 100);
+        let mut s = Stream::open(&dir).unwrap();
+        for h in 100..=210 {
+            let (b, n, bytes) = s.block(h).unwrap();
+            assert_eq!((b, n, bytes), (h + 7, 1, h.to_le_bytes().to_vec()));
+        }
+        // On inside the span begun at 200 (already read into), then into one not read yet.
+        for h in [250, 251, 260, 330, 331, 399] {
+            assert_eq!(s.block(h).unwrap().0, h + 7, "height {h}");
+        }
+        // A height past the last span is still not there.
+        assert!(s.block(400).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
