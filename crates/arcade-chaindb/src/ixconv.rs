@@ -58,7 +58,7 @@ impl Layout {
             // 2-minute blocks.
             "wjk" => 50_000,
             // One-minute blocks (the Dogecoin family, Luckycoin, Junkcoin, Kotia).
-            "doge" | "pep" | "peptest" | "lky" | "flop" | "shic" | "bel" | "jkc" | "kot" => 100_000,
+            "doge" | "dogetest" | "pep" | "peptest" | "lky" | "flop" | "shic" | "bel" | "jkc" | "kot" => 100_000,
             // Bitcoin, and any chain not listed: Bitcoin's.
             _ => 10_000,
         };

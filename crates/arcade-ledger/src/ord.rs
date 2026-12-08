@@ -72,6 +72,9 @@ pub fn ord_start(p: &ChainParams) -> Option<u32> {
         // DigiByte testnet (testnet26): from a recent height, before any inscription the arcades know of there; the names
         // index and names' sites ride on it (2026-12-06: on-chain test sites for the Browse tab).
         "dgbtest" => 750_000,
+        // Dogecoin testnet: from a recent height (its history is mostly empty min-difficulty blocks); launches, names
+        // and test sites read from here (2026-12-08). The same as its params' index_start.
+        "dogetest" => 68_100_000,
         "flop" => 18_295,
         "wjk" => 1,
         // Shibacoin: its first inscription (Doginals style) is in block 11,839 (tx 92901dab…), every block before it

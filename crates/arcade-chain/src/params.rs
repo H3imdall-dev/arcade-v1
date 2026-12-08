@@ -625,6 +625,22 @@ pub const DOGECOIN_BLOCK_RULES: BlockRules = BlockRules {
     enforced: false,
 };
 
+/// Dogecoin testnet's block rules (Dogecoin Core 1.14 CTestNetParams): P2SH since launch; DERSIG, BIP34 and version 3
+/// from 708,658 (BIP66Height = BIP34Height); CHECKLOCKTIMEVERIFY and version 4 from 1,854,705; 1 MB, 20,000 sigops.
+pub const DOGECOIN_TEST_BLOCK_RULES: BlockRules = BlockRules {
+    script_flags: |h| SCRIPT_P2SH | if h >= 708_658 { SCRIPT_DERSIG } else { 0 } | if h >= 1_854_705 { SCRIPT_CHECKLOCKTIMEVERIFY } else { 0 },
+    bip34_height: 708_658,
+    min_version: |h| if h >= 1_854_705 { 4 } else if h >= 708_658 { 3 } else { 0 },
+    max_block_size: 1_000_000,
+    max_block_weight: 4_000_000,
+    max_sigops: 20_000,
+    // Not yet: until a replay of the testnet's whole history finds no block breaking them.
+    sighash_prefix: no_sighash_prefix,
+    version_rule: None,
+    scripts: true,
+    enforced: false,
+};
+
 /// Flopcoin (Flopcoin Core 2.0, on Dogecoin's code): random rewards before Digishield at 145,
 /// maturity 30 then 240; P2SH since launch, BIP34 from 100, DERSIG and version 3 from 101,
 /// CHECKLOCKTIMEVERIFY and version 4 from V3ForkHeight 111,000; CSV's window closed before launch.
@@ -1386,6 +1402,67 @@ pub static DOGECOIN_MAIN: ChainParams = ChainParams {
     init_checkpoint: Some((4_800_000, "a1e58e27594bbc04f9c021c9f73771852260fce5e09e86071d34c74a8a116d01")),
 };
 
+/// Dogecoin testnet (Dogecoin Core 1.14.9 chainparams.cpp, CTestNetParams). Its eras: a 4-hour retarget with
+/// min-difficulty blocks to 144,999; Digishield from 145,000; Digishield with the min-difficulty rule (a block more than
+/// two minutes after its parent may be at powLimit) from 157,500; AuxPoW (chain id 98, not strict) from 158,100. The
+/// min-difficulty rule is why the chain is so long: about 68.1 million blocks on 2026-12-08, by its peers' version
+/// messages, and why a CPU can mine it. Coin rules are mainnet's (the same eras and halvings in Core).
+pub static DOGECOIN_TEST: ChainParams = ChainParams {
+    key: "dogetest",
+    net: "dogetest",
+    chain_no: 16,
+    name: "Dogecoin testnet",
+    magic: [0xfc, 0xc1, 0xb7, 0xdc],
+    p2p_port: 44556,
+    genesis: "bb0a78264637406b6360aad926284d544d7049f45189db5664f3c4d07350559e",
+    // CreateGenesisBlock(1391503289, 997879, 0x1e0ffff0, 1, 88 * COIN): merkle root 5b2a3f53…; hashes to `genesis`.
+    genesis_header: "010000000000000000000000000000000000000000000000000000000000000000000000696ad20e2dd4365c7459b4a4a5af743d5e92c6da3229e6532cd605f6533f2a5bb9a7f052f0ff0f1ef7390f00",
+    format: Format::AUXPOW,
+    pow: PowRule::Single(PowAlgo::Scrypt),
+    max_easier: true,
+    pow_limit_bits: 0x1e0fffff,
+    min_difficulty_blocks: true,
+    // The Digishield rule (with the testnet min-difficulty step) holds from 157,500, but it isn't set until it has been
+    // compared with every real header there (examples/checkbits), as on mainnet: only the MAX_EASIER step is checked.
+    digishield_from: None,
+    auxpow_chain_id: Some(0x62),
+    auxpow_strict_chain_id: false,
+    // Dogecoin Core testnet: auxpowConsensus from 158,100; fStrictChainId false.
+    auxpow_rules: Some(AuxpowRules { start: 158_100, strict_chain_id: false }),
+    value_rules: Some(DOGECOIN_VALUE_RULES),
+    block_rules: Some(DOGECOIN_TEST_BLOCK_RULES),
+    bech32_hrp: None,
+    p2pkh_version: 113,
+    p2sh_version: 196,
+    wif_version: 241,
+    bip44_coin_type: 1,
+    slip44_coin_type: 1,
+    protocol_version: 70015,
+    dns_seeds: &["testseed.jrn.me.uk"],
+    // Dogecoin Core 1.14.9 testnet nodes that answered on 2026-12-08 (from testseed.jrn.me.uk).
+    fixed_peers: &[
+        "107.6.112.101:44556", "107.6.94.219:44556", "135.181.168.83:44556", "185.232.70.226:44556",
+        "209.126.12.41:44556", "34.219.210.202:44556",
+    ],
+    // Dogecoin Core 1.14.9 checkpointData (testnet).
+    checkpoints: &[
+        (0, "bb0a78264637406b6360aad926284d544d7049f45189db5664f3c4d07350559e"),
+        (1_000_000, "1fe4d44ea4d1edb031f52f0d7c635db8190dc871a190654c41d2450086b8ef0e"),
+        (2_000_000, "d6acde73e1b42fc17f29dcc76f63946d378ae1bd4eafab44d801a25be784103c"),
+        (3_976_284, "af23c3e750bb4f2ce091235f006e7e4e2af453d4c866282e7870471dcfeb4382"),
+        (5_900_000, "199bea6a442310589cbb50a193a30b097c228bd5a0f21af21e4e53dd57c382d3"),
+    ],
+    coinbase_maturity: 240,
+    coinbase_script_max: 100,
+    // Indexes (inscriptions, names, launches) from here: the chain's own history is mostly empty min-difficulty blocks.
+    index_start: 68_100_000,
+    // Dogecoin Core 1.14.9 testnet nMinimumChainWork (block 5,900,000).
+    min_chain_work: "00000000000000000000000000000000000000000000000000540f2f62ff9a26",
+    // Block 5,900,000: Dogecoin Core 1.14.9's checkpoint and defaultAssumeValid, and five live testnet peers
+    // (2026-12-08) whose headers after it start from it.
+    init_checkpoint: Some((5_900_000, "199bea6a442310589cbb50a193a30b097c228bd5a0f21af21e4e53dd57c382d3")),
+};
+
 /// Bitcoin: sha256d, SegWit, Taproot; difficulty retargets every 2016 blocks (at most 4x).
 pub static BITCOIN_MAIN: ChainParams = ChainParams {
     key: "btc",
@@ -1817,6 +1894,7 @@ pub static ALL_CHAINS: &[&ChainParams] =
         &PEPECOIN_TEST,
         &PEPECOIN_MAIN,
         &DOGECOIN_MAIN,
+        &DOGECOIN_TEST,
         &DIGIBYTE_MAIN,
         &DIGIBYTE_TEST,
         &KOTIA_MAIN,
@@ -1890,9 +1968,24 @@ mod tests {
     /// Every chain's two coin types: the shared scheme (Dogecoin's 3 on mainnet coins but Bitcoin) that accounts made
     /// before the standard scheme keep, and the registered SLIP-0044 number new accounts use. Test chains: 1 both ways.
     #[test]
+    fn dogecoin_testnet_is_core_s_testnet() {
+        // Dogecoin Core 1.14.9 CTestNetParams: addresses start with "n" (113), WIF 241, P2SH 196; port 44556; merge-mined
+        // with chain id 98 (not strict) from 158,100; checkpoints and the init floor at Core's 5,900,000.
+        let p = by_key("dogetest").unwrap();
+        assert_eq!((p.p2pkh_version, p.p2sh_version, p.wif_version, p.p2p_port), (113, 196, 241, 44556));
+        assert_eq!(p.genesis_header().unwrap().hash(), p.genesis_hash());
+        assert_eq!((p.auxpow_chain_id, p.auxpow_strict_chain_id), (Some(98), false));
+        assert_eq!(p.auxpow_rules.as_ref().map(|r| r.start), Some(158_100));
+        assert_eq!(p.init_checkpoint.map(|c| c.0), Some(5_900_000));
+        assert!(p.checkpoints.iter().any(|c| *c == p.init_checkpoint.unwrap()));
+        assert!(p.min_difficulty_blocks && p.bip44_coin_type == 1);
+        assert!(ALL_CHAINS.iter().filter(|c| c.chain_no == p.chain_no).count() == 1);
+    }
+
+    #[test]
     fn coin_types_of_both_path_schemes() {
         let want: &[(&str, u32, u32)] = &[
-            ("peptest", 1, 1), ("pep", 3, 3434), ("doge", 3, 3), ("dgb", 3, 20), ("dgbtest", 1, 1), ("kot", 3, 3),
+            ("peptest", 1, 1), ("pep", 3, 3434), ("doge", 3, 3), ("dogetest", 1, 1), ("dgb", 3, 20), ("dgbtest", 1, 1), ("kot", 3, 3),
             ("flop", 3, 3), ("ltc", 3, 2), ("ltctest", 1, 1), ("btc", 0, 0), ("wjk", 3, 20760), ("shic", 3, 4474),
             ("bel", 3, 762), ("lky", 3, 790), ("jkc", 3, 2013),
         ];

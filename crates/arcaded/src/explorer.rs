@@ -33,6 +33,7 @@ pub fn unit(p: &ChainParams) -> &'static str {
         "peptest" => "PEPtest",
         "pep" => "PEP",
         "doge" => "DOGE",
+        "dogetest" => "DOGEtest",
         "dgb" => "DGB",
         "dgbtest" => "DGBtest",
         "kot" => "KOT",
