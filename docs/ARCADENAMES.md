@@ -222,3 +222,13 @@ Pages bigger than 1,000 bytes are blobs: `arc.blob_publish` (class Permanent or 
   coins wait for its own copy).
 - Splitting a name off a coin worth more than DUST, or off a coin carrying other items (`arcade.name_send` refuses
   both today).
+
+## Deploys on coin chains (2026-12-07)
+
+Deploy v2 works on every chain with an ord index and names, read from ord inscriptions (`arcade_ledger::sites`), with
+the coin chains' own site rule: a deploy `{"p":"deploy","v":2,"name","entry","map","mount","sha256"}` counts while the
+address holding the deploy inscription holds the name's winning claim, or is a deploy key of it. A key is
+`{"p":"deploy-key","name","key":<address>,"op":"add"|"remove"}` held by the name's holder (the newest op per key wins).
+Of the records and deploys that count, the newest is the site, served at `/site/<chain>/<name>/<path>` like ARCADE's.
+A name that changes hands has no site until its new holder holds a deploy of it; blocks and mounted deploys are read by
+id from the same chain, whoever holds them.

@@ -13,6 +13,14 @@
 //!
 //! Nothing is stored for this: the records are found by the "proto" every ord row already keeps
 //! (`records`), and the caller hands the newest of them to `site` and `directory`.
+//!
+//! **Deploys on coin chains** (2026-12-07, deploy v2 as on ARCADE, docs/ARCADENAMES.md): a JSON inscription
+//! `{"p":"deploy","v":2,"name","entry","map":{path: id},"mount":{prefix: deploy id},"sha256":{path: hex}}` counts by the
+//! same rule as a record: the address holding the deploy inscription now holds the name's winning claim, or is a deploy
+//! key of it. A key is `{"p":"deploy-key","name","key":<address>,"op":"add"|"remove"}` held now by the name's holder
+//! (the newest op per key wins). So a name that changes hands has no site until its new holder deploys (or is handed the
+//! deploy), and its keys go with the old holder. Of the records and deploys that count, the newest is the site. Blocks
+//! and mounted deploys are read by id, whoever holds them.
 
 use crate::names::{self, py_space, py_strip};
 use crate::ord;
@@ -31,6 +39,10 @@ pub const PATHS_MAX: usize = 24;
 /// Records looked at, newest first, when a name is resolved or the directory made.
 pub const SCAN: usize = 400;
 pub const PROTO: &str = "mesh";
+pub const DEPLOY: &str = "deploy";
+pub const DEPLOY_KEY: &str = "deploy-key";
+/// The most a deploy inscription may be (its map and hashes; the files are blocks of their own).
+pub const DEPLOY_MAX: usize = 1 << 20;
 
 /// One page of a record.
 #[derive(Debug, Clone, PartialEq)]
@@ -489,7 +501,7 @@ pub fn pictures_of(text: &str) -> Vec<String> {
 
 // ---------------- reading the chain ----------------
 
-/// (number, id) of the inscriptions numbered lo..hi whose JSON "p" is "mesh", oldest first.
+/// (number, id) of the inscriptions numbered lo..hi whose JSON "p" is "mesh", "deploy" or "deploy-key", oldest first.
 pub fn records(db: &ChainDb, c: u16, lo: u64, hi: u64) -> Vec<(u64, String)> {
     if hi <= lo {
         return Vec::new();
@@ -502,7 +514,8 @@ pub fn records(db: &ChainDb, c: u16, lo: u64, hi: u64) -> Vec<(u64, String)> {
             }
             if let Some(v) = r.insc(&iid)? {
                 // Cheap test first: most rows are not JSON with this "p".
-                if v.windows(6).any(|w| w == b"\"mesh\"") && serde_json::from_slice::<Value>(&v).is_ok_and(|v| v["proto"] == PROTO) {
+                if (v.windows(6).any(|w| w == b"\"mesh\"") || v.windows(7).any(|w| w == b"\"deploy"))
+                    && serde_json::from_slice::<Value>(&v).is_ok_and(|v| v["proto"] == PROTO || v["proto"] == DEPLOY || v["proto"] == DEPLOY_KEY) {
                     out.push((n, ord::iid_str(&iid)));
                 }
             }
@@ -541,9 +554,52 @@ pub fn record(db: &ChainDb, p: &ChainParams, id: &str, name: Option<&str>, holde
                 "size": body.len(), "sha256": hex::encode(Sha256::digest(&body))}))
 }
 
-/// A name's site: {name, claim, holder, page}. `page` is the newest record its holder holds (null
-/// when there is none); `holder` is null when nobody holds the name. `newest`: the chain's
-/// records, newest first (`records`, at most SCAN are read).
+/// A JSON inscription's body with its "p", when it is `proto` (and at most `most` bytes).
+fn json_of(db: &ChainDb, p: &ChainParams, id: &str, proto: &str, most: usize) -> Option<Value> {
+    let (_, body) = ord::content(db, p, id).ok()?;
+    if body.len() > most {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&body).ok()?;
+    (v["p"] == proto).then_some(v)
+}
+
+fn owner_now(db: &ChainDb, p: &ChainParams, id: &str) -> Option<String> {
+    ord::inscription(db, p, id).and_then(|v| v["owner"].as_str().map(String::from))
+}
+
+/// The deploy keys of `name` now: the newest op per key among deploy-key inscriptions its holder `who` holds now.
+pub fn deploy_keys(db: &ChainDb, p: &ChainParams, name: &str, who: &str, newest: &[(u64, String)]) -> Vec<String> {
+    let mut decided: std::collections::HashMap<String, bool> = Default::default();
+    for (_, id) in newest.iter().take(SCAN) {
+        let Some(v) = json_of(db, p, id, DEPLOY_KEY, 4096) else { continue };
+        if site_name(v["name"].as_str().unwrap_or("")).as_deref() != Some(name) || owner_now(db, p, id).as_deref() != Some(who) {
+            continue;
+        }
+        let Some(key) = v["key"].as_str().map(str::trim).filter(|k| !k.is_empty()) else { continue };
+        decided.entry(key.to_string()).or_insert(v["op"] == "add");
+    }
+    decided.into_iter().filter(|(_, add)| *add).map(|(k, _)| k).collect()
+}
+
+/// A deploy of `name` that counts now: held by its holder `who` or one of `keys`. {id, kind: "deploy", number, height, by}.
+pub fn deploy(db: &ChainDb, p: &ChainParams, id: &str, name: &str, who: &str, keys: &[String]) -> Option<Value> {
+    let v = json_of(db, p, id, DEPLOY, DEPLOY_MAX)?;
+    if v["v"] != 2 || site_name(v["name"].as_str().unwrap_or("")).as_deref() != Some(name) {
+        return None;
+    }
+    let by = owner_now(db, p, id)?;
+    if by != who && !keys.contains(&by) {
+        return None;
+    }
+    let meta = ord::inscription(db, p, id)?;
+    Some(json!({"id": id, "kind": "deploy", "number": meta["n"], "height": meta["h"], "by": by}))
+}
+
+/// A name's site: {name, claim, holder, page, site}. `page` is the newest record its holder holds (null
+/// when there is none); `holder` is null when nobody holds the name. `site` is {kind: "deploy", id, …} when the
+/// newest that counts is a deploy (then `page` is null). `newest`: the chain's records, newest first (`records`, at most
+/// SCAN are read).
 pub fn site(db: &ChainDb, p: &ChainParams, name: &str, newest: &[(u64, String)]) -> Value {
     let made = site_name(name);
     let mut out = json!({"name": made, "claim": null, "holder": null, "page": null});
@@ -552,8 +608,17 @@ pub fn site(db: &ChainDb, p: &ChainParams, name: &str, newest: &[(u64, String)])
     out["claim"] = json!(claim);
     out["holder"] = json!(who);
     if let Some(who) = who {
-        if let Some(page) = newest.iter().take(SCAN).find_map(|(_, id)| record(db, p, id, Some(&made), Some(&who))) {
-            out["page"] = page;
+        let mut keys: Option<Vec<String>> = None;
+        for (_, id) in newest.iter().take(SCAN) {
+            if let Some(page) = record(db, p, id, Some(&made), Some(&who)) {
+                out["page"] = page;
+                break;
+            }
+            let keys = keys.get_or_insert_with(|| deploy_keys(db, p, &made, &who, newest));
+            if let Some(d) = deploy(db, p, id, &made, &who, keys) {
+                out["site"] = d;
+                break;
+            }
         }
     }
     out
@@ -566,6 +631,21 @@ pub fn directory(db: &ChainDb, p: &ChainParams, newest: &[(u64, String)], mesh_o
     let mut done: std::collections::HashSet<String> = Default::default();
     let mut out = Vec::new();
     for (_, id) in newest.iter().take(SCAN) {
+        // A deploy that counts: the name with its deploy as the page.
+        if let Some(d) = json_of(db, p, id, DEPLOY, DEPLOY_MAX) {
+            let Some(name) = site_name(d["name"].as_str().unwrap_or("")) else { continue };
+            if done.contains(&name) || (mesh_only && !is_mesh(&name)) {
+                continue;
+            }
+            let who = holders.entry(name.clone()).or_insert_with(|| holder(db, p, &name).1).clone();
+            let Some(who) = who else { continue };
+            let keys = deploy_keys(db, p, &name, &who, newest);
+            if let Some(found) = deploy(db, p, id, &name, &who, &keys) {
+                done.insert(name.clone());
+                out.push(json!({"name": name, "page": found["id"], "number": found["number"], "height": found["height"], "title": name, "kind": "deploy"}));
+            }
+            continue;
+        }
         let Some(rec) = ord::content(db, p, id).ok().and_then(|(_, body)| parse(&body)) else { continue };
         if done.contains(&rec.name) || (mesh_only && !is_mesh(&rec.name)) {
             continue;

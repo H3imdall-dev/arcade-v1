@@ -56,7 +56,8 @@ pub fn init(node: &std::sync::Arc<Node>) {
 }
 
 fn file(node: &Node, p: &ChainParams) -> std::path::PathBuf {
-    node.home.join("cache").join(format!("sites-{}.json", p.key))
+    // "sites2": records, deploys and deploy keys (2026-12-07); the old list held records only and is listed again.
+    node.home.join("cache").join(format!("sites2-{}.json", p.key))
 }
 
 fn load(node: &Node, p: &ChainParams, settled: u64) -> Scan {
@@ -281,13 +282,44 @@ const DEPLOY_MOST: usize = 1 << 20;
 
 /// A deploy's JSON (an Arcade inscription, by id).
 fn deploy_json(node: &Node, p: &ChainParams, id: &str) -> Option<Value> {
-    let c = arcade_ledger::content::content(&node.chain, p, &arcade_ledger::inscnames::norm(id)).ok()?;
-    if c.bytes.len() > DEPLOY_MOST {
-        eprintln!("deploy {id}: {} bytes, more than the {DEPLOY_MOST} a deploy may be: not served", c.bytes.len());
+    let (_, bytes) = block_of(node, p, id)?;
+    if bytes.len() > DEPLOY_MOST {
+        eprintln!("deploy {id}: {} bytes, more than the {DEPLOY_MOST} a deploy may be: not served", bytes.len());
         return None;
     }
-    let v: Value = serde_json::from_slice(&c.bytes).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
     (v["p"] == "deploy" && v["v"] == 2).then_some(v)
+}
+
+/// An ord id as the ord index takes it ("<txid>i0").
+fn ord_id(id: &str) -> String {
+    let id = id.trim().to_ascii_lowercase();
+    if id.len() == 64 { format!("{id}i0") } else { id }
+}
+
+/// A block of a deploy: (content type, bytes). On ARCADE an Arcade inscription (by txid); on a coin chain an ord
+/// inscription of that chain (blocks and mounted deploys are read by id, whoever holds them).
+fn block_of(node: &Node, p: &ChainParams, id: &str) -> Option<(String, Vec<u8>)> {
+    if arcade_ledger::inscnames::runs_on(p) {
+        let c = arcade_ledger::content::content(&node.chain, p, &arcade_ledger::inscnames::norm(id)).ok()?;
+        return Some((c.content_type, c.bytes));
+    }
+    arcade_ledger::ord::content(&node.chain, p, &ord_id(id)).ok()
+}
+
+/// The chain a /site/ address names and the id of its name's deploy, when its site is a deploy (ARCADE: inscnames; a
+/// coin chain: its sites, read here).
+fn deploy_site(node: &Node, chain: &str, name: &str) -> Option<(&'static ChainParams, String)> {
+    if let Some(p) = crate::arcsvc::defined().filter(|p| arcade_ledger::inscnames::runs_on(p) && crate::arcsvc::runs(p) && (chain == p.key || chain == p.net)) {
+        let site = arcade_ledger::inscnames::site(&node.chain, p.chain_no, name)?;
+        return (site["kind"] == "deploy").then(|| Some((p, site["id"].as_str()?.to_string()))).flatten();
+    }
+    let p = crate::chains::find_net(chain).or_else(|| crate::chains::find(chain))?;
+    if !keeps(node, "names").iter().any(|k| k.chain_no == p.chain_no) || !keeps(node, "ord").iter().any(|k| k.chain_no == p.chain_no) {
+        return None;
+    }
+    let v = site_here(node, p, name).ok()?;
+    (v["site"]["kind"] == "deploy").then(|| Some((p, v["site"]["id"].as_str()?.to_string()))).flatten()
 }
 
 /// What a path means in a deploy: the block to serve, the map entry it was found under (in the deploy that holds it:
@@ -369,26 +401,23 @@ fn served_type(ct: &str, path: &str) -> &'static str {
 /// /site/<chain>/<name>/<path> when the name's site is a deploy. None to fall back to the other sites (v1 records,
 /// coin chains' names).
 fn deploy_reply(node: &Node, chain: &str, address: &str) -> Option<Reply> {
-    let p = crate::arcsvc::defined().filter(|p| arcade_ledger::inscnames::runs_on(p) && crate::arcsvc::runs(p) && (chain == p.key || chain == p.net))?;
     let (name, path) = match address.split_once('/') {
         Some((n, rest)) => (n.to_ascii_lowercase(), format!("/{rest}")),
         None => (address.to_ascii_lowercase(), "/".to_string()),
     };
-    let site = arcade_ledger::inscnames::site(&node.chain, p.chain_no, &name)?;
-    if site["kind"] != "deploy" {
-        return None;
-    }
-    let Some(d) = deploy_json(node, p, site["id"].as_str()?) else {
+    let (p, site_id) = deploy_site(node, chain, &name)?;
+    let Some(d) = deploy_json(node, p, &site_id) else {
         return Some(reply_html(503, format!("<!doctype html><meta charset=utf-8><p>{}'s deploy can't be read here yet.</p>", esc(&name))));
     };
-    let mut seen = vec![arcade_ledger::inscnames::norm(site["id"].as_str()?)];
+    let mut seen = vec![arcade_ledger::inscnames::norm(&site_id)];
     let Some(Found { id, entry, sha256 }) = deploy_lookup(&|did| deploy_json(node, p, did), &d, &path, &mut seen) else {
         return Some(reply_html(404, format!("<!doctype html><meta charset=utf-8><p>{} has no {} in its deploy.</p>", esc(&name), esc(&path))));
     };
-    // The block: an Arcade inscription (by txid), else a blob (by its id).
-    let (ct, bytes) = match arcade_ledger::content::content(&node.chain, p, &arcade_ledger::inscnames::norm(&id)) {
-        Ok(c) => (c.content_type, c.bytes),
-        Err(_) => {
+    // The block: an inscription of this chain (by id), else on ARCADE a blob (by its id).
+    let (ct, bytes) = match block_of(node, p, &id) {
+        Some(c) => c,
+        None if !arcade_ledger::inscnames::runs_on(p) => return Some(reply_html(502, format!("<!doctype html><meta charset=utf-8><p>{} ({}) isn't readable here yet.</p>", esc(&path), esc(&id)))),
+        None => {
             let bid: Option<[u8; 32]> = hex::decode(id.trim()).ok().and_then(|b| b.try_into().ok());
             match bid.and_then(|bid| crate::arcblob::view(&bid).map(|b| (bid, b))) {
                 Some((bid, b)) if crate::arcblob::gzipped(&bid) => (String::new(), gunzip_capped(&b, GUNZIP_MOST)?),
