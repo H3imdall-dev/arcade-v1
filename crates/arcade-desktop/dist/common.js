@@ -137,10 +137,10 @@ function say(id, text, bad) { const m = $(id); m.textContent = text; m.className
 // What people call each coin (the keys underneath stay as the mesh knows them).
 const TICKERS = { peptest: "PEPtest", pep: "PEP", doge: "DOGE", dgb: "DGB", dgbtest: "DGBtest", kot: "KOT", flop: "FLOP", ltc: "LTC", ltctest: "LTCtest", btc: "BTC", wjk: "WJK", bel: "BEL", lky: "LKY", shic: "SHIC", jkc: "JKC", arc: "ARCADE", arctest: "ARCADEtest" };
 // A chain's colour, behind its letter when it has no icon.
-const COLORS = { peptest: "#2e8b44", pep: "#3f9c55", doge: "#c2a633", dogetest: "#8a6cc8", dgb: "#0066cc", dgbtest: "#3388dd", kot: "#7a4cc2", flop: "#d0602a", ltc: "#345d9d", ltctest: "#5b7fb8", btc: "#f7931a", shic: "#e0812b", bel: "#c9a227", lky: "#2f9e5b", jkc: "#8a6d3b", arc: "#b0228c", arctest: "#c25aa6" };
+const COLORS = { peptest: "#2e8b44", pep: "#3f9c55", doge: "#c2a633", dogetest: "#8a6cc8", dgb: "#0066cc", dgbtest: "#3388dd", kot: "#7a4cc2", flop: "#d0602a", ltc: "#345d9d", ltctest: "#5b7fb8", btc: "#f7931a", btctest: "#5fa65a", shic: "#e0812b", bel: "#c9a227", lky: "#2f9e5b", jkc: "#8a6d3b", arc: "#b0228c", arctest: "#c25aa6" };
 // The original Dogecoin Arcade's coin icons (coins/<key>.png); others get a letter.
-const COIN_ICONS = ["peptest", "pep", "doge", "dogetest", "dgb", "dgbtest", "kot", "flop", "ltc", "ltctest", "btc", "wjk", "arc", "arctest", "bel", "lky", "shic", "jkc"];
-const ICON_FILE = (k) => `coins/${k}.${k === "btc" ? "svg" : "png"}`;
+const COIN_ICONS = ["peptest", "pep", "doge", "dogetest", "dgb", "dgbtest", "kot", "flop", "ltc", "ltctest", "btc", "btctest", "wjk", "arc", "arctest", "bel", "lky", "shic", "jkc"];
+const ICON_FILE = (k) => `coins/${k}.${k === "btc" || k === "btctest" ? "svg" : "png"}`;
 // A chain's coin as an element (`tag`.`cls`): its icon, or its first letter on its colour.
 // A borrowed chain's trust colour (borrow.rs): green = 2+ lenders agree, yellow = one lender's
 // word, grey = no lender now, red = a problem; the note is its tooltip.

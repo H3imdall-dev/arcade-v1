@@ -386,7 +386,7 @@ pub fn kinds_for(p: &ChainParams) -> &'static [AddrKind] {
         return LEGACY;
     }
     match p.key {
-        "btc" | "ltc" | "ltctest" | "ltcregtest" | "dgb" | "dgbtest" => &AddrKind::ALL,
+        "btc" | "btctest" | "ltc" | "ltctest" | "ltcregtest" | "dgb" | "dgbtest" => &AddrKind::ALL,
         "bel" => &[AddrKind::Legacy, AddrKind::NativeSegwit],
         _ => LEGACY,
     }

@@ -625,6 +625,22 @@ pub const DOGECOIN_BLOCK_RULES: BlockRules = BlockRules {
     enforced: false,
 };
 
+/// Bitcoin testnet4's block rules (Bitcoin Core 29 CTestNet4Params, BIP94): BIP34, BIP65, BIP66, CSV and SegWit from
+/// block 1, Taproot always active; 1 MB base size, 4M weight. BIP94's timewarp rule (a period's first block no more than
+/// 600 s before the last) is not checked here yet.
+pub const BITCOIN_TEST4_BLOCK_RULES: BlockRules = BlockRules {
+    script_flags: |h| {
+        if h >= 1 {
+            SCRIPT_P2SH | SCRIPT_DERSIG | SCRIPT_CHECKLOCKTIMEVERIFY | SCRIPT_CHECKSEQUENCEVERIFY | SCRIPT_WITNESS | SCRIPT_NULLDUMMY | SCRIPT_TAPROOT
+        } else {
+            0
+        }
+    },
+    bip34_height: 1,
+    min_version: |h| if h >= 1 { 4 } else { 0 },
+    ..BITCOIN_BLOCK_RULES
+};
+
 /// Dogecoin testnet's block rules (Dogecoin Core 1.14 CTestNetParams): P2SH since launch; DERSIG, BIP34 and version 3
 /// from 708,658 (BIP66Height = BIP34Height); CHECKLOCKTIMEVERIFY and version 4 from 1,854,705; 1 MB, 20,000 sigops.
 pub const DOGECOIN_TEST_BLOCK_RULES: BlockRules = BlockRules {
@@ -1511,6 +1527,51 @@ pub static BITCOIN_MAIN: ChainParams = ChainParams {
     init_checkpoint: Some((691_719, "00000000000000000008a89e854d57e5667df88f1cdef6fde2fbca1de5b639ad")),
 };
 
+/// Bitcoin testnet4 (BIP94; Bitcoin Core 28+ `-testnet4`): sha256d, min-difficulty blocks after 20 minutes. About 166,000
+/// blocks (2026-12-08), far smaller than the old testnet3.
+pub static BITCOIN_TEST: ChainParams = ChainParams {
+    key: "btctest",
+    net: "btctest",
+    chain_no: 17,
+    name: "Bitcoin testnet4",
+    magic: [0x1c, 0x16, 0x3f, 0x28],
+    p2p_port: 48333,
+    genesis: "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043",
+    genesis_header: "0100000000000000000000000000000000000000000000000000000000000000000000004e7b2b9128fe0291db0693af2ae418b767e657cd407e80cb1434221eaea7a07a046f3566ffff001dbb0c7817",
+    format: Format::BITCOIN,
+    pow: PowRule::Single(PowAlgo::Sha256d),
+    max_easier: true,
+    pow_limit_bits: 0x1d00ffff,
+    min_difficulty_blocks: true,
+    digishield_from: None,
+    auxpow_chain_id: None,
+    auxpow_strict_chain_id: false,
+    auxpow_rules: None,
+    value_rules: Some(BITCOIN_VALUE_RULES),
+    block_rules: Some(BITCOIN_TEST4_BLOCK_RULES),
+    bech32_hrp: Some("tb"),
+    p2pkh_version: 111,
+    p2sh_version: 196,
+    wif_version: 239,
+    bip44_coin_type: 1,
+    slip44_coin_type: 1,
+    protocol_version: 70016,
+    dns_seeds: &["seed.testnet4.bitcoin.sprovoost.nl", "seed.testnet4.wiz.biz"],
+    fixed_peers: &[],
+    // Block 100,000 and 160,000: the same from three testnet4 peers (headers synced from genesis, links and proof of
+    // work checked) and mempool.space/testnet4, 2026-12-08.
+    checkpoints: &[
+        (100_000, "0000000000524911745ab6eee9348bca9843c2c2b1b27eada246e3dc2f80b6b1"),
+        (160_000, "00000000000000008a2afdde1a0989dda3244912eaf994be05c952685e6bf5fd"),
+    ],
+    coinbase_maturity: 100,
+    coinbase_script_max: 100,
+    index_start: 160_000,
+    // Bitcoin Core 29's nMinimumChainWork for testnet4 (the work up to its defaultAssumeValid, block 72,600).
+    min_chain_work: "0000000000000000000000000000000000000000000001d6dce8651b6094e4c1",
+    init_checkpoint: Some((160_000, "00000000000000008a2afdde1a0989dda3244912eaf994be05c952685e6bf5fd")),
+};
+
 /// Wojakcoin: a Bitcoin Core 0.21 fork with sha256d, 120 s blocks, no AuxPoW and no active
 /// SegWit. Difficulty: 3-block retarget below 1,000, then a 24-block averaging window
 /// (pow.cpp GetNextWorkRequiredV2) that can ease far more than 4x per block, so the easier-than-
@@ -1902,6 +1963,7 @@ pub static ALL_CHAINS: &[&ChainParams] =
         &LITECOIN_MAIN,
         &LITECOIN_TEST,
         &BITCOIN_MAIN,
+        &BITCOIN_TEST,
         &WOJAKCOIN_MAIN,
         &SHIBACOIN_MAIN,
         &BELLSCOIN_MAIN,
@@ -1983,10 +2045,24 @@ mod tests {
     }
 
     #[test]
+    fn bitcoin_testnet4_is_core_s_testnet4() {
+        // Bitcoin Core 29 CTestNet4Params: magic 1c163f28, port 48333, "m"/"n" addresses (111), P2SH 196, WIF 239, tb1;
+        // genesis 00000000da84f2ba…; the init floor at 160,000 is one of its checkpoints.
+        let p = by_key("btctest").unwrap();
+        assert_eq!((p.p2pkh_version, p.p2sh_version, p.wif_version, p.p2p_port, p.bech32_hrp), (111, 196, 239, 48333, Some("tb")));
+        assert_eq!(p.genesis_header().unwrap().hash(), p.genesis_hash());
+        assert!(p.checkpoints.iter().any(|c| *c == p.init_checkpoint.unwrap()));
+        assert!(p.min_difficulty_blocks && p.bip44_coin_type == 1 && p.auxpow_chain_id.is_none());
+        let r = p.block_rules.as_ref().unwrap();
+        assert_eq!((r.bip34_height, (r.min_version)(1), (r.script_flags)(1) & SCRIPT_TAPROOT != 0), (1, 4, true));
+        assert!(ALL_CHAINS.iter().filter(|c| c.chain_no == p.chain_no).count() == 1);
+    }
+
+    #[test]
     fn coin_types_of_both_path_schemes() {
         let want: &[(&str, u32, u32)] = &[
             ("peptest", 1, 1), ("pep", 3, 3434), ("doge", 3, 3), ("dogetest", 1, 1), ("dgb", 3, 20), ("dgbtest", 1, 1), ("kot", 3, 3),
-            ("flop", 3, 3), ("ltc", 3, 2), ("ltctest", 1, 1), ("btc", 0, 0), ("wjk", 3, 20760), ("shic", 3, 4474),
+            ("flop", 3, 3), ("ltc", 3, 2), ("ltctest", 1, 1), ("btc", 0, 0), ("btctest", 1, 1), ("wjk", 3, 20760), ("shic", 3, 4474),
             ("bel", 3, 762), ("lky", 3, 790), ("jkc", 3, 2013),
         ];
         for p in ALL_CHAINS {

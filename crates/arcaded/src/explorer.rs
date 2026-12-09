@@ -41,6 +41,7 @@ pub fn unit(p: &ChainParams) -> &'static str {
         "ltc" => "LTC",
         "ltctest" => "LTCtest",
         "btc" => "BTC",
+        "btctest" => "tBTC",
         "wjk" => "WJK",
         "arc" => "ARCADE",
         "arctest" => "ARCADEtest",

@@ -69,7 +69,7 @@ pub fn unread_by_ord(p: &ChainParams) -> bool {
 
 /// The biggest coin that may carry an inscription unseen on `p` (see [`free_to_spend_on`]).
 pub fn unseen_max(p: &ChainParams) -> u64 {
-    if p.key == "btc" {
+    if matches!(p.key, "btc" | "btctest") {
         BTC_POSTAGE_MAX
     } else {
         POSTAGE_MAX
