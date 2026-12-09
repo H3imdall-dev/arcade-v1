@@ -560,6 +560,8 @@ const V1_VISITORS: usize = 3;
 const V1_WINDOW: u64 = 86_400;
 /// scrypt over the login key: 2^15 x 8 x 1 (32 MiB, about a tenth of a second).
 const LOGIN_LOG_N: u8 = 15;
+/// How long an @tag's owner is kept between lookups (seconds).
+const OWNER_SECONDS: u64 = 60;
 /// Most @tags and visitors remembered for the try limits (the oldest are dropped).
 const TRIES_MAX: usize = 100_000;
 
@@ -618,7 +620,28 @@ pub fn delete_words(tag: &str, address: &str, blob: &Value) -> String {
 /// While the tag tables are borrowed and no keeper could be asked, an error rather than "free": a reservation must
 /// never be made for a tag someone may hold.
 fn chain_owner(node: &Node, tag: &str) -> Result<Option<String>, String> {
-    Ok(crate::hometag::owner_checked(node, tag)?.map(|(p, a)| crate::hometag::home_on(node, p, &a)))
+    static OWNERS: LazyLock<Mutex<HashMap<String, (Option<String>, u64)>>> = LazyLock::new(Default::default);
+    let t = now();
+    if let Some((o, at)) = OWNERS.lock().unwrap().get(tag) {
+        if at + OWNER_SECONDS > t {
+            return Ok(o.clone());
+        }
+    }
+    // The account's own @tag: on the chains a home @tag is kept on (ARCADE, the ledger home, Pepecoin testnet), not
+    // every chain's @tags (asking each borrowed mainnet chain's keepers took 25-40 s a sign-in, 2026-12-09).
+    let mut found = None;
+    for p in crate::hometag::chains(node) {
+        if let Some((a, _)) = crate::hometag::owner_on_checked(node, p, tag).map_err(|e| format!("can't tell whether @{tag} is claimed on {}: {e}", p.name))? {
+            found = Some(crate::hometag::home_on(node, p, &a));
+            break;
+        }
+    }
+    let mut m = OWNERS.lock().unwrap();
+    if m.len() >= TRIES_MAX {
+        m.clear();
+    }
+    m.insert(tag.to_string(), (found.clone(), t));
+    Ok(found)
 }
 
 fn hex_n(v: &Value, k: &str, n: usize) -> Result<Vec<u8>, String> {

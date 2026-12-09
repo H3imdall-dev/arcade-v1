@@ -120,7 +120,7 @@ fn borrowed_tags(node: &Node, p: &ChainParams) -> bool {
 
 /// The chains asked, in order: ARCADE, then the ledger home; with ARCADE as the home, Pepecoin testnet too (its tags
 /// count again since writes fail over there while ARCADE is stalled, Martin 2026-11-17).
-fn chains(node: &Node) -> Vec<&'static ChainParams> {
+pub(crate) fn chains(node: &Node) -> Vec<&'static ChainParams> {
     let mut out: Vec<&'static ChainParams> = arcade(node).into_iter().chain([node.ledger_home()]).collect();
     if !out.iter().any(|p| p.chain_no == node.params.chain_no) {
         out.push(node.params);
