@@ -280,8 +280,9 @@ fn shared_pool(node: &Node, p: &'static ChainParams, lent: Option<Value>, wait_m
 }
 
 /// Who answered from the mesh: {node, tag}.
-/// Blocks an index kept here may trail the chain before an address's part from it is also asked of the mesh.
-const ORD_LAG: u64 = 6;
+/// Blocks an index kept here may trail the chain before an address's part from it is also asked of the mesh: the
+/// same as for every other index (crate::chains::INDEX_BEHIND), so the wallet's parts switch to the mesh together.
+const ORD_LAG: u64 = crate::chains::INDEX_BEHIND as u64;
 /// How long explorer.address waits for that list before answering with this arcade's own.
 const ORD_MESH_WAIT_MS: u64 = 4000;
 
