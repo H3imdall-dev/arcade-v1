@@ -705,8 +705,9 @@ fn stream_equals_reread(ch: &Chain, what: &str, slim: bool) {
         match (slim, first, then) {
             // Nothing is read twice.
             (true, false, false) => assert_eq!(again, 0, "{what}: transactions read from their blocks again"),
-            // Bitcoin-kind ord has no slim entries: what matters is read again, and then its whole block.
-            (false, ..) => assert_eq!(again, ran, "{what}: no slim stream"),
+            // Bitcoin-kind ord has no slim entries, and reads the whole block of anything that matters: what
+            // matters is taken from that block (read once), not read again on its own.
+            (false, ..) => assert_eq!(again, 0, "{what}: transactions read from their blocks again"),
             // Every transaction that mattered was read from its block.
             (true, true, true) => assert_eq!(again, ran, "{what}: the older path reads every transaction that matters"),
             // A stream without slim entries is read from the blocks whatever the pass would like; a slim one by
@@ -728,4 +729,77 @@ fn scriptsig_ord_stream_equals_reread() {
 #[test]
 fn bitcoin_kind_ord_stream_equals_reread() {
     stream_equals_reread(&ltc_chain(), "Bitcoin-kind ord", false);
+}
+
+/// Bitcoin-kind ord with its spent values joined ahead of the pass (arcade_chaindb::ixvalues: the blocks read in order,
+/// not each value at random) makes the same index as the walk: in one go, with stops and fresh starts that go on with
+/// the values file, with that file gone after a stop (joined again from the later height: coins made before it), and
+/// with it cut short (the blocks past the cut looked up one by one). Without the join every value is looked up.
+#[test]
+fn bitcoin_kind_ord_joined_values_equal_the_walk() {
+    // Runs of a few records each: the join merges many (only this test joins values).
+    std::env::set_var("ARCADE_INDEX_INIT_VALUES_RUN_BYTES", "300");
+    let ch = ltc_chain();
+    let want = walked(&ch);
+    // (join, stop every n stretches: 0 never, what happens to the values file at a stop)
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum AtStop {
+        Keep,
+        Remove,
+        Cut,
+    }
+    for (join, every, at_stop) in [(true, 0u32, AtStop::Keep), (false, 0, AtStop::Keep), (true, 2, AtStop::Keep), (true, 3, AtStop::Remove), (true, 2, AtStop::Cut)] {
+        let what = format!("join {join}, stop every {every}, {at_stop:?}");
+        let dir = stored(&ch);
+        let (mut joined, mut looked, mut stops) = (0u64, 0u64, 0u32);
+        loop {
+            let db = open(dir.path(), &ch);
+            db.set_index_init_values(Some(join));
+            db.index_init_stop_after(every, false);
+            let r = run(&db, &ch, Duration::ZERO);
+            let (j, l) = db.index_init_value_counts();
+            joined += j;
+            looked += l;
+            match r {
+                Ran::Stopped => {
+                    stops += 1;
+                    let f = dir.path().join("indexinit").join("values.bin");
+                    assert_eq!(f.exists(), join, "{what}: the values file is kept while the pass goes on");
+                    match at_stop {
+                        AtStop::Keep => {}
+                        AtStop::Remove => {
+                            if stops == 2 {
+                                std::fs::remove_file(&f).unwrap();
+                            }
+                        }
+                        AtStop::Cut => {
+                            if stops == 1 {
+                                let b = std::fs::read(&f).unwrap();
+                                std::fs::write(&f, &b[..b.len() / 3]).unwrap();
+                            }
+                        }
+                    }
+                }
+                Ran::Done { .. } => {
+                    assert!(!dir.path().join("indexinit").exists(), "{what}: the stream and the values file are gone when the pass is done");
+                    walk_rest(&db, &ch);
+                    same(&index_rows(&db), &want, &what);
+                    break;
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+        eprintln!("{what}: {joined} values from the joined file, {looked} looked up one by one, {stops} stops");
+        assert_eq!(stops > 0, every > 0, "{what}");
+        if join {
+            assert!(joined > 0, "{what}: values from the joined file");
+        } else {
+            assert!(joined == 0 && looked > 0, "{what}: every value looked up");
+        }
+        match (join, at_stop) {
+            (true, AtStop::Cut) => assert!(looked > 0, "{what}: the blocks past the cut are looked up"),
+            (true, _) => assert_eq!(looked, 0, "{what}: no value looked up one by one"),
+            _ => {}
+        }
+    }
 }

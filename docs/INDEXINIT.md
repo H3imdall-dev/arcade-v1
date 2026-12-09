@@ -302,9 +302,32 @@ A 4-core, 8 GB arcade on a SATA SSD ran the pass at 2–16 blocks a second past 
 | X | For an index whose code is content with it (`Bulk::slim`: scriptSig ord, so Pepecoin and Dogecoin) a stream entry is the transaction **cut down to what the index reads**: its id, the outpoints it spends (the fingerprints follow from them), its outputs (value, script) and, for a candidate, input 0's script (the envelope piece). Other scripts, witnesses and signatures are left out. Each block's entries are one zstd frame (level 1). The address build's read writes the same entries when it writes the stream |
 | O | A transaction that matters is built from its entry; the pass reads the stream front to back and holds one block of it at a time. Nothing is asked of `block_tx` |
 | values | Still looked up (tx index, then the one output): only for the inputs before an input that carries an inscription. On Pepecoin 148,404 lookups for 20,173,370 transactions run (0.7 %) |
-| Bitcoin-kind ord (Litecoin) | **As before**: no slim entries; a block with anything that matters is read whole with every prevout. Its rules need every input's value (offsets, fees to the coinbase), which wants a join of the spent values in X: not built |
+| Bitcoin-kind ord (Litecoin) | No slim entries; a block with anything that matters is read whole with every input's value (its rules need them: offsets, fees to the coinbase). Since 2026-12-09 (`team/hdd-ord`) the transactions that matter are taken from that block, not read again each, and the values come from a **join** (below) on a file bigger than memory |
 | the address join | Reads the stored blocks once, in order, and joins by sorting: nothing to change. (Its other way, a lookup per input, is only chosen on a quick drive) |
 | `ARCADE_INDEX_INIT_REREAD=1` | The path before: fingerprint entries, what matters read from its block. A stream of the older form (`ixstream1`) is thrown away and read anew |
+
+**Spent values joined ahead of the pass** (2026-12-09, `team/hdd-ord`, `crates/arcade-chaindb/src/ixvalues.rs`).
+Litecoin on an arcade with its `chain.mdbx` (352 GB) on a hard drive and 62 GB of memory: the pass ran at
+0.1 blocks a second (3,461 blocks in 8 h) from block 2,424,429. Every block with anything that
+matters (nearly all of them there) was read whole with every input's prevout looked up one by one
+(`ChainDb::walk_block`: the tx index, then the spent transaction), two reads at random per input,
+and libmdbx's `MADV_RANDOM` made each a 4 KiB read: the drive 95 % busy at ~130 reads and
+~0.5 MB a second. None of it showed in the pass's per-table lines (those count the index's own
+reads) nor in its "spent values looked up" (that counts `SparseCtx::value`). Now, for an index
+that says `Bulk::whole_values` (Bitcoin-kind ord), when the chain's file reads at random (bigger
+than the free memory; `ARCADE_INDEX_INIT_VALUES=1` forces it, `=0` turns it off):
+
+| | |
+|---|---|
+| spends | The pass's blocks are read in order (`read_blocks`, read-ahead on): each input but a coinbase's to sorted runs, (spent txid, vout) -> (height, position, input); the spent coins to a Bloom filter (12 bits each, at most half of `ARCADE_INIT_INDEX_MB`) |
+| coins | The blocks from height 1 to the pass's last are read in order: each output the filter may hold to sorted runs, (txid, vout) -> value |
+| join | Both merged by coin: each spend gets its value, to runs in (height, position, input) order, written as `values.bin` beside the stream (a record per height, per transaction its inputs' values; zstd) |
+| the pass | Reads `values.bin` in height order beside the stream, and holds read-ahead on the chain's file (its reads are whole blocks in height order). A record that does not fit its block (a transaction left out, another count of inputs, the file cut short) has that block's values looked up as before: the file can make the pass faster, never different. A restart goes on with the file; it goes with the stream when the pass is done |
+
+Its lines: `joining the spent values of blocks A..=B ahead of the pass`, then `spent values, step
+1|2|3 of 3: ...` as it goes, `spent values of blocks A..=B joined: N spends, M given their
+value`; in each pass line `whole blocks' spent values: J from the joined file, K looked up one by
+one` (K should stay 0). **Not measured on a real chain yet.**
 
 **Not measured yet.** The comparison (the mini, a cleared copy of the direct-built Pepecoin
 chain under `/home/mini/ixv3-check`, each build under `systemd-run --user --scope -p

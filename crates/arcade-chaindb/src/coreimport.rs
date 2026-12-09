@@ -142,6 +142,21 @@ impl Sorter {
         Ok(())
     }
 
+    /// As [`Sorter::new`], with runs of about `budget` bytes of records each.
+    pub(crate) fn with_budget(tmp: &Path, tag: &str, budget: usize) -> Result<Sorter> {
+        let mut s = Sorter::new(tmp, tag)?;
+        if !cfg!(test) {
+            s.budget = budget.max(1);
+        }
+        Ok(s)
+    }
+
+    /// The sorted run files of everything pushed (for merging with other sorters' runs).
+    pub(crate) fn into_runs(mut self) -> Result<Vec<PathBuf>> {
+        self.spill()?;
+        Ok(std::mem::take(&mut self.runs))
+    }
+
     /// All records in key order.
     pub fn finish(mut self) -> Result<Sorted> {
         self.spill()?;

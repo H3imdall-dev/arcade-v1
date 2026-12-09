@@ -21,7 +21,10 @@
 //!   block by a transaction that matters) is taken from the stream (or, without slim entries
 //!   or with `ARCADE_INDEX_INIT_REREAD=1`, read from its block again), and those go
 //!   through the index's own block code ([`Bulk::connect_sparse`], which shares its
-//!   per-transaction code with the walk). Each block's journal records and progress row are
+//!   per-transaction code with the walk). An index that reads whole blocks with every input's
+//!   spent value ([`Bulk::whole_values`], Bitcoin-kind ord) has what matters taken from that
+//!   block, read once, and on a file bigger than memory its spent values joined ahead of the
+//!   pass (crate::ixvalues) instead of looked up one at a time. Each block's journal records and progress row are
 //!   made exactly as the walk makes them, without undo records: the pass ends at the settled
 //!   height (tip less UNDO_DEPTH), where the walk carries on.
 //! - **the write**: the pass's rows go to memory first (crate::undo::Overlay) and to the store
@@ -475,6 +478,13 @@ pub(crate) struct Shared {
     /// The pass reads what matters from its block again (the path before the slim stream):
     /// 0 by ARCADE_INDEX_INIT_REREAD, 1 no, 2 yes.
     pub(crate) reread: std::sync::atomic::AtomicU8,
+    /// Spent values joined ahead of the pass for an index that reads whole blocks
+    /// (crate::ixvalues): 0 by ARCADE_INDEX_INIT_VALUES (unset: when the chain's file is bigger
+    /// than the free memory), 1 no, 2 yes.
+    pub(crate) values_join: std::sync::atomic::AtomicU8,
+    /// Spent values of whole blocks the passes took from the joined file, and looked up one by one.
+    pub(crate) joined_values: AtomicU64,
+    pub(crate) looked_values: AtomicU64,
     /// Tests: stop the pass after this many stretches of blocks (0: never).
     pub(crate) stop_after_writes: AtomicU32,
     /// Tests: a stop leaves without writing what is in memory, as a crash would.
@@ -525,6 +535,18 @@ impl Shared {
             _ => std::env::var("ARCADE_INDEX_INIT_REREAD").is_ok_and(|v| v == "1"),
         }
     }
+    pub(crate) fn values_join(&self, big: impl FnOnce() -> bool) -> bool {
+        match self.values_join.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => match std::env::var("ARCADE_INDEX_INIT_VALUES").as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => big(),
+            },
+        }
+    }
+
     pub(crate) fn is_active(&self, c: u16, name: &str) -> bool {
         self.active.lock().unwrap().contains(&(c, name.to_string()))
     }
@@ -1057,6 +1079,18 @@ impl ChainDb {
         self.ixbulk.ix_cut.store(((records as u64) << 32) | heights as u64, Ordering::Relaxed);
     }
 
+    /// Whether a pass of an index that reads whole blocks joins their spent values ahead
+    /// (crate::ixvalues) instead of looking each up: None = by `ARCADE_INDEX_INIT_VALUES` (unset:
+    /// when the chain's file is bigger than the free memory, where each lookup is a read at random).
+    pub fn set_index_init_values(&self, on: Option<bool>) {
+        self.ixbulk.values_join.store(on.map_or(0, |o| if o { 2 } else { 1 }), Ordering::Relaxed);
+    }
+
+    /// Spent values of whole blocks the passes took from the joined file, and looked up one by one.
+    pub fn index_init_value_counts(&self) -> (u64, u64) {
+        (self.ixbulk.joined_values.load(Ordering::Relaxed), self.ixbulk.looked_values.load(Ordering::Relaxed))
+    }
+
     /// Transactions the passes read from their blocks again.
     pub fn index_init_reread_count(&self) -> u64 {
         self.ixbulk.reread_txs.load(Ordering::Relaxed)
@@ -1271,6 +1305,35 @@ impl ChainDb {
         }
     }
 
+    /// [`ChainDb::ix_values_build`] with its notes handed on from the calling thread (and as the pass's progress).
+    #[allow(clippy::too_many_arguments)]
+    fn values_build_noted(&self, params: &ChainParams, name: &str, dir: &Path, from: u32, to: u32, mem_mb: u64, stop: &AtomicBool, note: &mut dyn FnMut(String)) -> Result<Option<crate::ixvalues::Made>> {
+        let c = params.chain_no;
+        let notes = Mutex::new(Vec::<String>::new());
+        let push = |s: String| notes.lock().unwrap().push(s);
+        let r = std::thread::scope(|sc| {
+            let h = sc.spawn(|| self.ix_values_build(params, dir, from, to, mem_mb, stop, &push));
+            loop {
+                let fin = h.is_finished();
+                for n in notes.lock().unwrap().drain(..) {
+                    self.set_progress(c, |p| p.pass.note = n.clone());
+                    note(format!("index init · {name}: {n}"));
+                }
+                if fin {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(if cfg!(test) { 1 } else { 500 }));
+            }
+            h.join().unwrap_or_else(|_| Err(err("the spent values' join panicked")))
+        });
+        if let Ok(Some(m)) = &r {
+            let line = format!("index init · {name}: spent values of blocks {from}..={to} joined: {} spends, {} given their value", m.spends, m.joined);
+            eprintln!("{} {line}", params.name);
+            let _ = self.init_add_timing(c, &line);
+        }
+        r
+    }
+
     /// The build's own read of the stored blocks `from..=to` into a stream. False when stopped.
     #[allow(clippy::too_many_arguments)]
     fn index_init_extract(&self, params: &ChainParams, ix: Arc<dyn Indexer>, dir: &Path, from: u32, to: u32, stop: &AtomicBool, note: &mut dyn FnMut(String)) -> Result<bool> {
@@ -1459,6 +1522,31 @@ impl ChainDb {
             }
             return Ok(Ran::Done { blocks: 0 });
         }
+        // An index that reads whole blocks with every input's spent value (Bitcoin-kind ord): on a
+        // file bigger than memory those are joined ahead from sorted runs (crate::ixvalues), the
+        // blocks read in order, instead of one or two reads at random per input in the pass.
+        let whole_values = bulk.whole_values(params);
+        let mut values = None;
+        if whole_values && self.ixbulk.values_join(|| self.store(c).reads_at_random()) {
+            values = crate::ixvalues::Values::open(&dir, from, to);
+            if values.is_none() {
+                let line = format!("index init · {name}: joining the spent values of blocks {from}..={to} ahead of the pass (the blocks read in order, not each value at random)");
+                eprintln!("{} {line}", params.name);
+                note(line);
+                match self.values_build_noted(params, name, &dir, from, to, budget_mb, stop, note) {
+                    Ok(Some(_)) => values = crate::ixvalues::Values::open(&dir, from, to),
+                    Ok(None) => return Ok(Ran::Stopped),
+                    Err(e) => {
+                        let line = format!("index init · {name}: the spent values could not be joined ({e}): each is looked up in the pass");
+                        eprintln!("{} {line}", params.name);
+                        let _ = self.init_add_timing(c, &line);
+                    }
+                }
+            }
+        }
+        // With the values joined, the pass's reads are whole blocks in height order: the file
+        // reads ahead while it runs (arcade_store::Streaming).
+        let _streaming = if values.is_some() { self.streaming(c) } else { None };
         // Index files written directly (crate::ixdirect): the settled tables' rows go to sorted
         // run files at each write, and are read from there by the index's own code.
         let direct = self.ord_direct_open(params, name, self.indexed_to(c, name)?.is_none())?;
@@ -1560,6 +1648,7 @@ impl ChainDb {
         let mut matter_txs = 0u64;
         let reread = self.ixbulk.reread();
         let reread0 = self.index_init_reread_count();
+        let (joined0, looked0) = self.index_init_value_counts();
         let misses0 = self.index_init_store_misses();
         let runs0 = crate::ixdirect::RUN_READS.load(Ordering::Relaxed);
         let (flushes, flushed_rows) = (std::cell::Cell::new(0u32), std::cell::Cell::new(0u64));
@@ -1848,6 +1937,16 @@ impl ChainDb {
                             return Err(err(format!("block {height} is not the block the index build read (the chain changed below the settled height)")));
                         }
                         let mut txs: Vec<(u32, Tx)> = Vec::new();
+                        // An index that reads whole blocks: the block, read once (when anything matters), and its
+                        // record of joined values (read for every height, in order).
+                        let body: std::cell::RefCell<Option<arcade_chain::Block>> = Default::default();
+                        let load_body = || -> Result<()> {
+                            if body.borrow().is_none() {
+                                *body.borrow_mut() = Some(self.walk_block_body(r, params, &hv)?);
+                            }
+                            Ok(())
+                        };
+                        let vrec = values.as_mut().and_then(|v| v.block(height));
                         // Coins made by this block's own mattering transactions: one of them may get
                         // rows the live set only learns of after the block (inscribed and sent on in
                         // the same block), so a spend of any of them matters too.
@@ -1858,8 +1957,18 @@ impl ChainDb {
                             if !(st.cand || st.fps().any(|f| live.contains(f) || made.contains(&f))) {
                                 continue;
                             }
-                            // From the stream, cut down to what the index reads; else from its block.
-                            let tx = if st.slim && !reread {
+                            // From the whole block the index reads anyway (when it is the one the stream
+                            // was read from: the same coins spent); from the stream, cut down to what
+                            // the index reads; else from its block.
+                            let from_body = if whole_values {
+                                load_body()?;
+                                body.borrow().as_ref().and_then(|blk| blk.txs.get(st.pos as usize)).filter(|t| t.inputs.len() * st.width == st.ins.len() && t.inputs.iter().zip(st.fps()).all(|(i, f)| fp(&i.prevout.txid.0, i.prevout.vout) == f)).cloned()
+                            } else {
+                                None
+                            };
+                            let tx = if let Some(t) = from_body {
+                                t
+                            } else if st.slim && !reread {
                                 st.tx()?
                             } else {
                                 let raw = r.get(BLOCK_TX, &k_block_tx(c, b, st.pos))?.ok_or_else(|| err(format!("block {height}: a transaction the index build read is gone")))?;
@@ -1886,7 +1995,20 @@ impl ChainDb {
                             v
                         };
                         let whole_block = || self.walk_block(r, params, &hv, &mut sealed.borrow_mut());
-                        bulk.connect_sparse(&SparseCtx { l: &l, params, height, hash: Hash256(hv[..32].try_into().unwrap()), txs: &txs, value: &value, whole: &whole_block })?;
+                        let block_values = || -> Result<(arcade_chain::Block, Vec<Vec<u64>>)> {
+                            load_body()?;
+                            let blk = body.borrow_mut().take().ok_or_else(|| err("the block was not read"))?;
+                            if let Some(v) = vrec.as_ref().and_then(|rec| crate::ixvalues::fit(&blk, rec)) {
+                                self.ixbulk.joined_values.fetch_add(v.iter().map(|x| x.len() as u64).sum(), Ordering::Relaxed);
+                                return Ok((blk, v));
+                            }
+                            let tv = Instant::now();
+                            let pv = self.walk_prevouts(r, params, &blk, &mut sealed.borrow_mut())?;
+                            value_us.set(value_us.get() + tv.elapsed().as_micros() as u64);
+                            self.ixbulk.looked_values.fetch_add(pv.iter().map(|x| x.len() as u64).sum(), Ordering::Relaxed);
+                            Ok((blk, pv.into_iter().map(|x| x.into_iter().map(|p| p.value).collect()).collect()))
+                        };
+                        bulk.connect_sparse(&SparseCtx { l: &l, params, height, hash: Hash256(hv[..32].try_into().unwrap()), txs: &txs, value: &value, whole: &whole_block, values: &block_values })?;
                         for (family, tables) in &journals {
                             crate::journal::write(&l, c, *family, tables, height, 0)?;
                         }
@@ -1926,7 +2048,7 @@ impl ChainDb {
                     );
                 });
                 note(format!(
-                    "index init · {name}: block {} of {to} ({} coins carry rows, {} MB of rows in memory{}) · since its start: {} store gets ({} found nothing), {} store scans, {} spent values looked up, {} run-file reads, {} read from their blocks again; {:.0}s waiting for the drive or CPU, {:.0}s writing ({:.0}s of it cutting index-file runs; pages read ahead for {:.0}s beside it; the pass waited {:.0}s for writes behind it){}",
+                    "index init · {name}: block {} of {to} ({} coins carry rows, {} MB of rows in memory{}) · since its start: {} store gets ({} found nothing), {} store scans, {} spent values looked up, {} run-file reads, {} read from their blocks again, {}; {:.0}s waiting for the drive or CPU, {:.0}s writing ({:.0}s of it cutting index-file runs; pages read ahead for {:.0}s beside it; the pass waited {:.0}s for writes behind it){}",
                     h - 1,
                     live.len(),
                     over.bytes() >> 20,
@@ -1937,6 +2059,10 @@ impl ChainDb {
                     self.index_init_counts().1 - values0,
                     crate::ixdirect::RUN_READS.load(Ordering::Relaxed) - runs0,
                     self.index_init_reread_count() - reread0,
+                    {
+                        let (j, k) = self.index_init_value_counts();
+                        format!("whole blocks' spent values: {} from the joined file, {} looked up one by one", j - joined0, k - looked0)
+                    },
                     waited,
                     flush_secs.get(),
                     cut_secs.get(),
@@ -2010,8 +2136,8 @@ impl ChainDb {
         let (ran1, values1) = self.index_init_counts();
         let secs = t0.elapsed().as_secs_f64();
         let line = format!(
-            "index init · {name} pass: blocks {from}..={to} ({span}) in {secs:.1}s ({:.0} blocks/s), {} transactions through the index ({matter_txs} that matter, {} read from their blocks again), {} spent values looked up, {} coins carry rows; {} rows written in {} sorted write{} ({:.1}s); {} store reads found nothing (key filters: {} MB); {} run-file reads",
-            span as f64 / secs.max(0.001), ran1 - ran0, self.index_init_reread_count() - reread0, values1 - values0, live.len(), flushed_rows.get(), flushes.get(), if flushes.get() == 1 { "" } else { "s" }, flush_secs.get(),
+            "index init · {name} pass: blocks {from}..={to} ({span}) in {secs:.1}s ({:.0} blocks/s), {} transactions through the index ({matter_txs} that matter, {} read from their blocks again), {} spent values looked up, whole blocks' spent values: {} from the joined file, {} looked up one by one; {} coins carry rows; {} rows written in {} sorted write{} ({:.1}s); {} store reads found nothing (key filters: {} MB); {} run-file reads",
+            span as f64 / secs.max(0.001), ran1 - ran0, self.index_init_reread_count() - reread0, values1 - values0, self.index_init_value_counts().0 - joined0, self.index_init_value_counts().1 - looked0, live.len(), flushed_rows.get(), flushes.get(), if flushes.get() == 1 { "" } else { "s" }, flush_secs.get(),
             self.index_init_store_misses() - misses0, over.tracking_bytes() >> 20, crate::ixdirect::RUN_READS.load(Ordering::Relaxed) - runs0
         );
         eprintln!("{} {line}", params.name);

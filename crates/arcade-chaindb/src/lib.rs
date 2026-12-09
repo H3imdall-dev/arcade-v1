@@ -20,6 +20,7 @@ pub mod initprog;
 pub mod initjoin;
 pub mod ixbulk;
 pub mod ixinit;
+pub(crate) mod ixvalues;
 pub mod ixset;
 pub mod pace;
 pub mod jfiles;

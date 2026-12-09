@@ -62,6 +62,10 @@ pub struct SparseCtx<'a, 'b, 'db> {
     /// The whole block with every input's prevout, as the walk gets it (for an index whose
     /// rules need all of a block once anything in it matters).
     pub whole: &'a dyn Fn() -> Result<(Block, Vec<Vec<Prevout>>)>,
+    /// The whole block with every input's spent value (a coinbase's: none), for an index that
+    /// says [`Bulk::whole_values`]: the values the walk's prevouts carry, joined ahead of the pass
+    /// (crate::ixvalues) where that was done, else looked up as the walk looks them up.
+    pub values: &'a dyn Fn() -> Result<(Block, Vec<Vec<u64>>)>,
 }
 
 /// An index that can be built in bulk: its block-by-block code runs over only the transactions
@@ -85,6 +89,14 @@ pub trait Bulk: Send + Sync {
     /// script are set (no other script, no witness, version, sequence, lock time or raw bytes).
     /// The build then carries them in its stream and never reads a block twice.
     fn slim(&self, _params: &ChainParams) -> bool {
+        false
+    }
+    /// Whether [`Bulk::connect_sparse`] reads, once anything in a block matters, the whole block
+    /// with every input's spent value ([`SparseCtx::values`]), and of [`SparseCtx::txs`] only
+    /// whether it is empty (Bitcoin-kind ord). The pass then takes the transactions that matter
+    /// from that block (read once, not each again), and on a file bigger than memory joins every
+    /// spent value ahead in sorted runs (crate::ixvalues) instead of reading each at random.
+    fn whole_values(&self, _params: &ChainParams) -> bool {
         false
     }
     /// Fold one block in, given only the transactions that matter.

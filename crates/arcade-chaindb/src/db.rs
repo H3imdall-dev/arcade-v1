@@ -1510,6 +1510,13 @@ impl ChainDb {
     /// copy answers for them, for the block itself and for a prevout's transaction; parsed
     /// sealed blocks are kept in `sealed_blocks` (many inputs spend from the same earlier block).
     pub(crate) fn walk_block<R: Rd>(&self, w: &R, params: &ChainParams, hv: &[u8], sealed_blocks: &mut std::collections::HashMap<u32, Vec<Tx>>) -> Result<(Block, Vec<Vec<Prevout>>)> {
+        let blk = self.walk_block_body(w, params, hv)?;
+        let prevouts = self.walk_prevouts(w, params, &blk, sealed_blocks)?;
+        Ok((blk, prevouts))
+    }
+
+    /// The block of [`walk_block`](Self::walk_block) without its prevouts.
+    pub(crate) fn walk_block_body<R: Rd>(&self, w: &R, params: &ChainParams, hv: &[u8]) -> Result<Block> {
         let c = params.chain_no;
         let b = be_u32(&hv, 32);
         let raw = match block_raw_at(w, c, b) {
@@ -1519,7 +1526,13 @@ impl ChainDb {
                 self.sealed_raw(c, &hash).ok_or(e)?
             }
         };
-        let blk = Block::parse_with(&raw, &params.format).map_err(other)?;
+        Block::parse_with(&raw, &params.format).map_err(other)
+    }
+
+    /// Every input's spent output of a block, each looked up by its txid as the walk does (one
+    /// or two reads at random per input on a file bigger than memory).
+    pub(crate) fn walk_prevouts<R: Rd>(&self, w: &R, params: &ChainParams, blk: &Block, sealed_blocks: &mut std::collections::HashMap<u32, Vec<Tx>>) -> Result<Vec<Vec<Prevout>>> {
+        let c = params.chain_no;
         let mut prevouts = Vec::with_capacity(blk.txs.len());
         for tx in &blk.txs {
             let mut pv = Vec::new();
@@ -1550,7 +1563,7 @@ impl ChainDb {
             }
             prevouts.push(pv);
         }
-        Ok((blk, prevouts))
+        Ok(prevouts)
     }
 
     /// The value of one spent output, looked up as the index walk looks a prevout up.
