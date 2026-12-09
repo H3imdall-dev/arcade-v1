@@ -38,6 +38,25 @@ const INSC = (() => {
   // DigiByte mainnet). Every test chain's key ends in "test" (dgbtest, peptest, ltctest, arctest, ltcregtest).
   const realCoins = (k) => !!k && !/test$/.test(k);
   const coins = (v, k) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${unit(k)}`;
+  // What the wallet has free on a chain (wallet.keys `free`), never an unknown summed in as 0 (common.js balSum):
+  // {sum, known, unknown, keys}; null with no wallet. `all`: every address known.
+  async function freeOf(k) {
+    try {
+      const keys = (await api("wallet.keys", { chain: k })) || [];
+      const s = balSum(keys, "free");
+      return { ...s, keys, all: !s.unknown.length };
+    } catch { return null; }
+  }
+  // Its figure: the amount, "… + not known", or "not known" (grey, why on hover).
+  const freeText = (f, k) => {
+    if (f.all) return coins(f.sum, k);
+    const u = balNotKnown(f.unknown[0], CHAINS[k] || k);
+    if (!f.known) return u;
+    u.textContent = "+ not known";
+    return h("span", {}, coins(f.sum, k), " ", u);
+  };
+  // A spend check: short only when every address is known; otherwise it can't tell (said, grey, never "not enough").
+  const cantTell = (f, k) => h("p", { class: "caution grey" }, `Can't tell whether the wallet has enough ${unit(k)}: ${balWhy(f.unknown[0], CHAINS[k] || k)}`);
   const b64 = (bytes) => { let s = ""; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); };
   // The content type by the file's ending, as ord names them; the browser's own word only for other endings (it
   // varies by system: .js as application/x-javascript, .ogg as video/ogg, .md and .glb often none).
@@ -144,12 +163,15 @@ const INSC = (() => {
     const k = st.chain;
     if (!CHAINS[k]) { box.replaceChildren(); return; }
     try {
-      const keys = await api("wallet.keys", { chain: k });
+      const f = await freeOf(k);
       if (st.chain !== k) return;
-      const free = (keys || []).reduce((a, x) => a + Number(x.free || 0), 0);
+      if (!f) throw new Error("no wallet");
+      const keys = f.keys;
       const main = (keys || []).find((x) => x.index === 0) || (keys || [])[0];
       box.replaceChildren(
-        h("div", { class: "insc-stat" }, h("span", {}, "Available"), h("b", {}, coins(free, k))),
+        h("div", { class: "insc-stat" }, h("span", {}, "Available"), h("b", {}, keys.length ? freeText(f, k) : "—")),
+        // Not known: why and what to do, under it (DGBtestnet26, #122: the balance didn't show while its indexes were built).
+        keys.length && !f.all ? h("div", { class: "bal-why" }, balWhy(f.unknown[0], CHAINS[k])) : "",
         main && main.address ? h("code", { class: "insc-addr", title: "This wallet's address on " + CHAINS[k] }, main.address) : "");
     } catch { box.replaceChildren(); }
   }
@@ -575,10 +597,11 @@ const INSC = (() => {
       job.v = job.v || JOBV;
       if (job.v !== JOBV) throw new Error("This job was kept by an older Inscribe tab and can't be resumed safely: Forget it and build it again (what it already sent goes on in the arcade).");
       const q = await quoteJob(job);
-      let free = null;
-      try { const k = await api("wallet.keys", { chain: job.chain }); free = (k || []).reduce((a, x) => a + Number(x.free || 0), 0); } catch { /* no wallet */ }
+      const f = await freeOf(job.chain);
       const reused = job.steps.filter((s) => s.reused);
-      const short = free !== null && free < q.total;
+      // Short only when the whole wallet is known; a part known and too small can't tell (more may be there).
+      const short = !!f && f.all && f.sum < q.total;
+      const unsure = !!f && !f.all && f.sum < q.total;
       const real = realCoins(job.chain);
       mount.replaceChildren(
         h("div", { class: "k" }, "Check"),
@@ -589,9 +612,10 @@ const INSC = (() => {
           reused.length ? h("tr", {}, h("td", {}, "Already on chain (used by id)"), h("td", {}, `${reused.length} · ${kb(reused.reduce((a, s) => a + (s.size || 0), 0))} not paid again`)) : "",
           h("tr", {}, h("td", {}, "Network fees"), h("td", {}, coins(q.fee, job.chain))),
           h("tr", {}, h("td", {}, "Total"), h("td", {}, coins(q.total, job.chain))),
-          free !== null ? h("tr", {}, h("td", {}, "In your wallet"), h("td", {}, coins(free, job.chain))) : ""),
+          f ? h("tr", {}, h("td", {}, "In your wallet"), h("td", {}, freeText(f, job.chain))) : ""),
         job.extra ? h("p", { class: "insc-hint" }, job.extra) : "",
-        short ? h("p", { class: "note warn" }, `Not enough ${unit(job.chain)}: ${coins(q.total - free, job.chain)} more is needed.`) : "",
+        short ? h("p", { class: "note warn" }, `Not enough ${unit(job.chain)}: ${coins(q.total - f.sum, job.chain)} more is needed.`) : "",
+        unsure ? cantTell(f, job.chain) : "",
         h("div", { class: "row" }, h("button", { class: "primary", disabled: short, onclick: () => {
           // One job at a time: one still sending would keep saving itself over this one.
           if (hs.running) { say("insc-help-msg", "A job is still sending here: wait for it to finish (or for its step to stop) first.", true); return; }
@@ -1100,15 +1124,16 @@ const INSC = (() => {
       st.toAddr = toIn ? String(qs[0].to || toIn) : "";
       st.quotes = qs;
       const sum = (k) => qs.reduce((a, q) => a + Number(q[k] || 0), 0);
-      let free = null;
-      try { const k = await api("wallet.keys", { chain: st.chain }); free = (k || []).reduce((a, x) => a + Number(x.free || 0), 0); } catch { /* no wallet yet */ }
+      const f = await freeOf(st.chain);
       const total = sum("total"), txs = sum("transactions"), rounds = qs.reduce((a, q) => a + Number(q.rounds || 1), 0);
       const to = !toIn ? "" : st.toAddr !== toIn ? `${toIn} (${st.toAddr})` : toIn;
       const rows = [["Files", String(qs.length)], ["Data", `${sum("bytes").toLocaleString()} bytes in ${sum("pieces").toLocaleString()} pieces`],
         ["Transactions", txs.toLocaleString()], ["Network fees", coins(sum("fee"), st.chain)], [`The coin each one sits on (${qs.length} ×)`, coins(sum("postage"), st.chain)],
         ["Total", coins(total, st.chain)]];
-      if (free !== null) rows.push(["In your wallet", coins(free, st.chain)]);
-      const short = free !== null && free < total;
+      if (f) rows.push(["In your wallet", freeText(f, st.chain)]);
+      // Short only when the whole wallet is known; a part known and too small can't tell (more may be there).
+      const short = !!f && f.all && f.sum < total;
+      const unsure = !!f && !f.all && f.sum < total;
       const real = realCoins(st.chain), testKey = st.chain + "test";
       box.replaceChildren(
         h("div", { class: "k" }, "Review"),
@@ -1118,7 +1143,8 @@ const INSC = (() => {
         h("p", { class: "insc-hint" }, `Goes to ${to || "this wallet"}. ` + (rounds > qs.length
           ? `The network takes 25 waiting transactions at once, so this takes about ${rounds} blocks; the arcade sends the rest on its own, after a restart too.`
           : "Each file goes out at once; the next starts when a block holds the one before.")),
-        short ? h("p", { class: "note warn" }, `Not enough ${unit(st.chain)}: ${coins(total - free, st.chain)} more is needed.`) : "",
+        short ? h("p", { class: "note warn" }, `Not enough ${unit(st.chain)}: ${coins(total - f.sum, st.chain)} more is needed.`) : "",
+        unsure ? cantTell(f, st.chain) : "",
         st.confirm
           ? h("div", { class: "row" },
               h("button", { class: "primary", onclick: go }, `Yes, inscribe ${qs.length} file${qs.length === 1 ? "" : "s"} on ${pickedName()} for ${coins(total, st.chain)}${real ? " (real coins)" : ""}`),

@@ -53,6 +53,7 @@ mod arcgenesis;
 mod arckeep;
 mod arcsvc;
 mod borrow;
+mod balknown;
 mod appsvc;
 mod foldersvc;
 mod apppub;

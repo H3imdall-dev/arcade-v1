@@ -31,7 +31,7 @@ function vaultRow(ch, v, tk) {
     h("span", { class: "ic" }, "2/3"),
     h("div", { class: "mid" }, h("div", {}, v.name || "Vault"),
       h("div", { class: "s" }, v.signs_here ? "This wallet holds one of its keys" : "Watch-only: none of its keys is here", ` · ${v.wrap}`)),
-    h("span", { class: "amt" }, v.balance == null ? "—" : `${coinNum(v.balance)} ${tk}`));
+    h("span", { class: "amt" }, v.balance == null ? balNotKnown(v, ch.name) : `${coinNum(v.balance)} ${tk}`));
   if (!open) return row;
   return h("div", {}, row, vaultDetail(ch, v, tk));
 }

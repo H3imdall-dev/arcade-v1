@@ -177,7 +177,9 @@ pub fn list(node: &Node) -> Value {
     let out: Vec<Value> = list_raw(node)
         .into_iter()
         .map(|mut e| {
-            let bal = by_key(e["chain"].as_str().unwrap_or("")).and_then(|p| {
+            // Not known now (crate::balknown): null with the why, never a 0.
+            let known = by_key(e["chain"].as_str().unwrap_or("")).map(|p| crate::balknown::of_wallet(node, p));
+            let bal = by_key(e["chain"].as_str().unwrap_or("")).filter(|_| known.as_ref().is_some_and(|k| k.known())).and_then(|p| {
                 let installed = p.chain_no == node.params.chain_no || node.extra.lock().unwrap().contains_key(p.key);
                 // A borrowed copy answers while an installed chain catches up.
                 let borrowed = crate::borrow::is_borrowed(p.key);
@@ -193,6 +195,9 @@ pub fn list(node: &Node) -> Value {
                 node.chain.balance_for_script(p.chain_no, &sc).ok()
             });
             e["balance"] = json!(bal);
+            if let Some(k) = &known {
+                k.put(&mut e, false);
+            }
             // Compressed keys of every import kind sign here (P2SH-P2WPKH too, since the address kinds).
             e["spendable_here"] = json!(e["compressed"] != false);
             e

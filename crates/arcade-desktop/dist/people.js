@@ -122,11 +122,14 @@
     }
     const ban = $("pp-republish");
     const needCoins = !me.can_publish;
-    if (me.from_home || needCoins) {
+    // The wallet's ARCADE not known here (common.js balNotKnown): can't tell, said in grey; publishing stays open.
+    const unsure = me.mine && me.known === false;
+    if (me.from_home || needCoins || unsure) {
       ban.hidden = false;
       ban.replaceChildren(
         me.from_home ? h("div", {}, h("b", {}, "Republish your profile on ARCADE. "), `This is the profile you published on ${me.from_home.chain}. Publish it again here so every arcade shows it on the ARCADE chain.`) : "",
-        needCoins ? h("div", { class: "s" }, `Publishing needs a little test ARCADE (this wallet has ${ARC(me.spendable || 0)}). The faucet sends some to new accounts once it's running; then publish from here.`) : "");
+        needCoins ? h("div", { class: "s" }, `Publishing needs a little test ARCADE (this wallet has ${ARC(me.spendable || 0)}). The faucet sends some to new accounts once it's running; then publish from here.`) : "",
+        unsure ? h("div", { class: "s bal-why" }, `Can't tell how much ARCADE this wallet has: ${balWhy(me, "ARCADE")}`) : "");
     } else ban.hidden = true;
     $("pp-publish").disabled = needCoins;
     $("pp-publish").textContent = me.from_home ? "Republish on ARCADE" : "Publish profile";

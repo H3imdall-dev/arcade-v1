@@ -593,6 +593,12 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             let multi = arcade_wallet::keys::kinds_for(cp).len() > 1;
             let pref = crate::coinsend::pref_kind(node, cp);
             let ct = node.app.coin_type(cp).map_err(|e| e.to_string())?;
+            // Whether the figures are known now (crate::balknown): when not, null with the why, never a 0.
+            let known = crate::balknown::of_wallet(node, cp);
+            // Not known now but this arcade's own copy has an Addresses index: what it read, as of its block (paused or
+            // behind), as last_known beside the null figures.
+            let own_index = crate::chains::kept(node, cp) && node.chain.addresses_on(cp.chain_no).unwrap_or(false) && !node.chain.addresses_pending(cp.chain_no).unwrap_or(true);
+            let own_tip = node.chain.tip(cp.chain_no).ok().flatten().map(|t| t.height);
             Ok(json!(keys.iter().map(|k| {
                 let pk = arcade_wallet::secp256k1::PublicKey::from_slice(&hex::decode(&k.pubkey).unwrap()).unwrap();
                 // Every address of the key (DigiByte: dgb1... to receive, its D... still counted).
@@ -609,7 +615,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                         }
                     }
                 }
-                let counted = installed || crate::borrow::is_borrowed(cp.key);
+                let counted = (installed || crate::borrow::is_borrowed(cp.key)) && known.known();
                 let f = if counted { crate::sitesvc::wallet_figures(node, cp, &sc) } else { None };
                 let balance = f.as_ref().map(|f| f.balance);
                 // Address types (SegWit chains): each kind's address and coins; `balance` counts them all.
@@ -627,7 +633,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                 // Own transactions that left the pool without a block (crate::ownwait): their coins are free again.
                 let dropped: Vec<_> = crate::ownwait::dropped(node, cp, |s| sc.iter().any(|x| x.as_slice() == s)).into_iter()
                     .map(|(id, received, spent)| json!({"txid": id.to_hex(), "received": received, "spent": spent})).collect();
-                json!({"index": k.index, "address": scripts[0].0, "legacy": scripts.get(1).map(|x| x.0.clone()),
+                let mut v = json!({"index": k.index, "address": scripts[0].0, "legacy": scripts.get(1).map(|x| x.0.clone()),
                        // confirmed: the blocks' figure; free: confirmed coins spendable now (no waiting transaction spends
                        // them, mature, no inscription); pending: waiting outputs arriving (pending_coins of them).
                        "dropped": dropped,
@@ -647,7 +653,15 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                        // The borrowed ARCADE copy behind its checked headers: {tip, headers, lent, lent_at}. With lent the
                        // figures count a lender's checked reading of the coins above the tip; without it they are null.
                        "behind": if installed { None } else { crate::borrow::behind(node, cp) },
-                       "kinds": kinds, "kind": if multi { Some(pref.id()) } else { None }})
+                       "kinds": kinds, "kind": if multi { Some(pref.id()) } else { None }});
+                known.put(&mut v, true);
+                if !known.known() && own_index {
+                    let last: Option<u64> = sc.iter().map(|s| node.chain.balance_for_script(cp.chain_no, s).ok()).sum();
+                    if let (Some(b), Some(h)) = (last, own_tip) {
+                        v["last_known"] = json!({"balance": b, "as_of": h});
+                    }
+                }
+                v
             }).collect::<Vec<_>>()))
         }
         "dd.wallet" => crate::ddsvc::wallet(node, s("chain").as_deref()),
@@ -670,7 +684,8 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             let picked = crate::coinctl::parse_coins(&req["coins"])?;
             let r = crate::coinsend::send(node, s("chain").as_deref(), &s("to").ok_or("to required")?, amount, s("from").as_deref(), s("kind").as_deref(), req["all_kinds"] == true, req["send"] == true, &picked);
             crate::coinsend::OWNER_CHANGE_OK.with(|c| c.set(false));
-            r
+            // "Not enough" from a wallet whose coins aren't all known here: can't tell, not "you have too little".
+            r.map_err(|e| crate::balknown::not_enough_note(node, s("chain").as_deref(), e))
         }
         "wallet.coins" => crate::coinctl::coins(node, s("chain").as_deref(), s("from").as_deref(), s("kind").as_deref(), req["all_kinds"] == true),
         "wallet.freeze" => crate::coinctl::freeze(node, &s("chain").ok_or("chain required")?, &crate::coinctl::parse_coins(&req["coins"])?, req["frozen"] != false),
@@ -738,12 +753,21 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "wallet.links" => {
             let chain = s("chain").ok_or("chain required")?;
             let mut v = crate::links::mine(node, &chain)?;
-            // Borrowed chains: balances from the borrowed coins.
-            if let Some(cp) = crate::chains::find(&chain).filter(|cp| crate::borrow::is_borrowed(cp.key)) {
+            if let Some(cp) = crate::chains::find(&chain) {
+                // Borrowed chains: balances from the borrowed coins.
+                let borrowed = crate::borrow::is_borrowed(cp.key);
+                let known = crate::balknown::of_wallet(node, cp);
                 for l in v.iter_mut() {
-                    if let Some(sc) = l["address"].as_str().and_then(|a| arcade_ledger::address::script_for_address(cp, a)) {
-                        l["balance"] = json!(crate::borrow::balance(node, cp, &sc));
+                    if borrowed {
+                        if let Some(sc) = l["address"].as_str().and_then(|a| arcade_ledger::address::script_for_address(cp, a)) {
+                            l["balance"] = json!(crate::borrow::balance(node, cp, &sc));
+                        }
                     }
+                    // Not known now: null with the why, never a 0 (crate::balknown).
+                    if !known.known() {
+                        l["balance"] = Value::Null;
+                    }
+                    known.put(l, false);
                 }
             }
             Ok(json!(v))
@@ -1313,13 +1337,21 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             // Who follows this account and whom it follows (follows.rs), as counts.
             let follow_counts = json!({"followers": crate::follows::followers_of(node, &address).len(), "following": crate::follows::following_of(node, &address).len()});
             let script = arcade_ledger::address::script_for_address(pc, &address);
-            let (balance, history) = match &script {
+            // The balance and history count as far as they are known: null (with the why) where not, never a 0.
+            let (balance, history, unknown_why): (Option<u64>, Option<usize>, Option<String>) = match &script {
                 Some(_) if pc_borrowed => {
                     let v = crate::explorer::handle(node, "explorer.address", &json!({"chain": pc.key, "address": address, "inscriptions": false})).unwrap_or(Value::Null);
-                    (v["balance"].as_u64().unwrap_or(0), v["tx_count"].as_u64().unwrap_or(0) as usize)
+                    let why = v["unknown_why"].as_str().map(String::from).or_else(|| v["balance"].is_null().then(|| v["note"].as_str().unwrap_or("not known here").to_string()));
+                    (v["balance"].as_u64(), v["tx_count"].as_u64().map(|n| n as usize), why)
                 }
-                Some(sc) => (node.chain.balance_for_script(pc.chain_no, sc).unwrap_or(0), node.chain.history_count_for_script(pc.chain_no, sc).unwrap_or(0)),
-                None => (0, 0),
+                Some(sc) => {
+                    let k = crate::balknown::of_wallet(node, pc);
+                    match &k.unknown {
+                        Some((_, why)) => (None, None, Some(why.clone())),
+                        None => (node.chain.balance_for_script(pc.chain_no, sc).ok(), node.chain.history_count_for_script(pc.chain_no, sc).ok(), None),
+                    }
+                }
+                None => (None, None, Some(format!("not a {} address", pc.name))),
             };
             // Does someone else's profile state this address as theirs?
             let linked_by = index::owner_of_linked(&node.chain, c, pc.key, &address).unwrap_or(None);
@@ -1333,6 +1365,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             let tags: Vec<Value> = crate::hometag::all_of_address(node, &address).into_iter()
                 .map(|(tp, t)| json!({"tag": crate::hometag::qualified(tp, &t), "name": t, "chain": tp.key, "label": crate::hometag::label(tp, &t)})).collect();
             Ok(json!({"chain": pc.key, "address": address, "tag": tag, "tags": tags, "balance": balance, "history_rows": history,
+                      "known": balance.is_some(), "unknown_why": if balance.is_some() { None } else { unknown_why },
                       "profile": prof, "profile_tag_verified": tag_verified, "stated_by": linked_by, "follows": follow_counts}))
         }
         "ord" | "ord.chunks" | "name" | "map" | "token" | "tokens" => {

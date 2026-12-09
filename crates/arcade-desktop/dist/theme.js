@@ -470,9 +470,13 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
         const name = el("td"); const nm = el("span", "nm"); nm.append(coinLogo(c.key, c.name, "span", "coin"), el("span", "", c.name)); name.append(nm);
         const amt = el("td", "num");
         if (!k) amt.textContent = "…";
-        else if (k.bal == null) { amt.textContent = "—"; if (k.err) tr.title = k.err; }
+        else if (k.err || k.none) { amt.textContent = "—"; if (k.err) tr.title = k.err; }
+        // Not known (common.js balNotKnown): grey, its why and what to do on hover; never a 0.
+        else if (k.bal == null) amt.append(balNotKnown(k.why || {}, c.name));
         else {
           amt.append(el("span", k.old ? "old" : "", coinNum(k.bal)), " ", el("span", "tk", TICKERS[c.key] || ""));
+          // Some addresses known, others not: the known part and "+ not known".
+          if (k.unk) { const u = balNotKnown(k.why || {}, c.name); u.textContent = "+ not known"; amt.append(" ", u); }
           if (k.pend > 0) amt.append(el("span", "arr", coinNum(k.pend) + " arriving"));
           if (k.old) tr.title = "as read " + new Date(k.at).toLocaleTimeString() + "; reading again…";
         }
@@ -504,12 +508,14 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
           let row;
           try {
             const keys = await api("wallet.keys", { chain: c.key });
-            const known = keys.filter((x) => x.balance != null);
-            row = { bal: known.length ? known.reduce((n, x) => n + x.balance, 0) : null, pend: keys.reduce((n, x) => n + (x.pending || 0), 0), at: Date.now() };
+            // The known part only, never an unknown summed in as 0 (common.js balSum); why for the rest.
+            const s = balSum(keys), u = s.unknown[0];
+            row = { bal: s.known ? s.sum : null, unk: s.unknown.length, none: !keys.length, why: u ? { unknown_why: u.unknown_why, unknown_code: u.unknown_code } : null,
+              pend: keys.reduce((n, x) => n + (x.pending || 0), 0), at: Date.now() };
           } catch (e) { row = { bal: null, err: e.message, at: Date.now() }; }
           if (who !== id) return;                                // the account changed meanwhile: its own run follows
           kept[c.key] = row;
-          const save = {}; for (const [kk, v] of Object.entries(kept)) if (v.bal != null) save[kk] = { bal: v.bal, pend: v.pend, at: v.at };
+          const save = {}; for (const [kk, v] of Object.entries(kept)) if (v.bal != null && !v.unk) save[kk] = { bal: v.bal, pend: v.pend, at: v.at };
           write(BAL + id, save);
           paint();
         }

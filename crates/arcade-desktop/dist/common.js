@@ -168,6 +168,42 @@ function coinLogo(key, name, tag, cls) {
 // Satoshis as coins, up to 8 decimals, in `locale` (undefined: the system's).
 const coinNum = (sats, locale) => (sats / 1e8).toLocaleString(locale, { maximumFractionDigits: 8 });
 
+// A balance the arcade doesn't know is never a 0 (arcaded balknown.rs): wallet.keys, wallet.imports, wallet.links,
+// borrow.status, ledger.write_chains, explorer.address and profile give it as null, with known: false, unknown_code and
+// unknown_why. Shown as "not known" in grey (no source: grey, never red), with why and what to do; never summed in as 0.
+const BAL_FIX = {
+  paused: "resume it under Chains & Coins",
+  behind: "wait for it to catch up, or turn Borrow on for it under Chains & Coins",
+  lender: "wait for a lender to answer, or install the chain under Chains & Coins",
+  scan: "wait a few minutes for the lender's coin scan",
+  starting: "wait a minute while it reads its first blocks from a lender",
+  installing: "wait for the install to finish (Chains & Coins shows how far it is)",
+  index_building: "wait for the Addresses index to be built (Chains & Coins shows how far it is)",
+  no_index: "turn the Addresses index on under Chains & Coins",
+  not_kept: "install or borrow it under Chains & Coins",
+};
+// Whether a row's figure (`f`, default balance) is known: a number, and not said to be unknown.
+const balKnown = (x, f = "balance") => !!x && x.known !== false && x[f] != null && Number.isFinite(Number(x[f]));
+// Why a figure isn't known and what to do, in a sentence ("Luckycoin is paused here …; resume it under Chains & Coins.").
+function balWhy(x, name) {
+  const why = String((x && x.unknown_why) || `${name || "This chain"} isn't read here, so its balance isn't known`);
+  const fix = BAL_FIX[x && x.unknown_code];
+  return why.charAt(0).toUpperCase() + why.slice(1) + (fix ? `; ${fix}.` : ".");
+}
+// "not known", grey, its why and what to do on hover; with `line`, also a small line under it.
+function balNotKnown(x, name, line) {
+  const s = document.createElement("span"); s.className = "bal-unknown"; s.textContent = "not known"; s.title = balWhy(x, name);
+  if (!line) return s;
+  const w = document.createElement("span"); w.className = "bal-why"; w.textContent = balWhy(x, name);
+  const d = document.createElement("span"); d.append(s, w); return d;
+}
+// The known part of a figure over rows (never an unknown summed in as 0): {sum, known, unknown (the rows not known)}.
+function balSum(rows, f = "balance") {
+  let sum = 0, known = 0; const unknown = [];
+  for (const r of rows || []) { if (balKnown(r, f)) { sum += Number(r[f]); known++; } else unknown.push(r); }
+  return { sum, known, unknown };
+}
+
 // The home chain (chains.list, "home"): fees, tips and posts are paid in its coin. Until the
 // list is in, Pepecoin testnet (the default home).
 const HOME = { key: "peptest", name: "Pepecoin testnet", known: false };
@@ -196,7 +232,8 @@ async function chainPicker(sel) {
     o.value = c.default ? "" : c.key;
     o.dataset.unit = c.unit || "";
     o.dataset.key = c.key || "";
-    const bal = c.balance == null ? "" : ` · ${coinNum(c.balance)} ${c.unit}`;
+    // Not known (common.js balKnown): said, never left out to read as nothing there.
+    const bal = c.balance != null ? ` · ${coinNum(c.balance)} ${c.unit}` : c.known === false ? " · balance not known" : "";
     o.textContent = `${SCHEME[c.key] || ""} ${c.name}${c.default ? " (default)" : ""}${c.test ? "" : " · real coins"}${bal}${c.stalled ? " · stalled" : ""}`;
     return o;
   }));
