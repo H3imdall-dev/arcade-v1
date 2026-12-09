@@ -168,9 +168,14 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 
 | method | route | needs | params | what |
 |---|---|---|---|---|
-| `vault.put` | `/api/v1/vault/put` | public | tag, address, pubkey, blob, signature | Password accounts: keep @tag's sealed record here (the 12 words sealed under the password in the browser: {kdf: PBKDF2-SHA512, iterations, salt, nonce, sealed}; nothing here can open it). address = the one @tag names on chain, or for a free @tag an address on the chain @tags are kept on (ARCADE): the record is then kept as a reservation (first come) until the @tag is claimed on chain, and a claim by anybody else ends it; signature = its Core signmessage (ARCADE's prefix) over "ARCADE vault @tag address pubkey sha256", sha256 of the record as {kdf, iterations, salt, nonce, sealed} JSON. Replaces an older one. |
-| `vault.get` | `/api/v1/vault/get` | public | tag, here? | @tag's sealed record {tag, address, pubkey, blob, from?}: kept here, else (unless here) from the arcade that holds it. The shape of the original arcades' /signin/<tag>: a website serving it there lets other arcades find accounts made on it. |
-| `vault.delete` | `/api/v1/vault/delete` | public | tag, signature | Drop @tag's sealed record here ("stop using a password"): signature = @tag's address signing "ARCADE vault delete @tag address sha256" of the record kept. The account then opens on this site with ARCADE ID or its 12 words. |
+| `vault.put` | `/api/v1/vault/put` | local | tag, address, pubkey, blob, signature, salt?, login? | Password accounts, for the website on this computer only (never served to another arcade): keep @tag's sealed record here (the 12 words sealed under the password in the browser: {kdf: PBKDF2-SHA512, iterations, salt, nonce, sealed}; nothing here can open it). address = the one @tag names on chain, or for a free @tag an address on ARCADE (kept as a reservation until the @tag is claimed; a claim by anybody else ends it); signature = its Core signmessage (ARCADE's prefix) over "ARCADE vault @tag address pubkey sha256", sha256 of the record as {kdf, iterations, salt, nonce, sealed} JSON. salt + login: the login key, so the record goes out only by `vault.open`. |
+| `vault.keep` | `/api/v1/vault/keep` | local | tag, address, pubkey, blob, salt?, login?, made? | As `vault.put`, vouched for by the website on this computer instead of signed (its sign-up, a password change, moving its own records here). |
+| `vault.salt` | `/api/v1/vault/salt` | local | tag | {tag, v: 2, salt, rounds}: the login key is PBKDF2-SHA512(password, salt, rounds), 32 bytes; or {tag, v: 1}: an old record with no login check yet (`vault.get`). A name with no record gets a made-up salt that stays the same. |
+| `vault.open` | `/api/v1/vault/open` | local | tag, login, visitor? | The sealed record {tag, address, pubkey, blob, v: 2} for the right login key only. Wrong: "wrong password"; after 5 the @tag waits (1 minute, doubling, up to a day); 20 wrong tries per visitor in 5 minutes. |
+| `vault.get` | `/api/v1/vault/get` | local | tag, visitor? | An old record with no login check {tag, address, pubkey, blob, v: 1}, to at most 3 different visitors a day; never a v2 record; no other arcade is asked. |
+| `vault.login` | `/api/v1/vault/login` | local | tag, salt, login, blob? | Give @tag's record its login check (from the signed-in owner's browser; blob too when the password changed). |
+| `vault.list` | `/api/v1/vault/list` | local | | The @tags with a record here {count, tags: [{tag, v, reserved}]}, never a record. |
+| `vault.delete` | `/api/v1/vault/delete` | local | tag, signature | Drop @tag's sealed record here ("stop using a password"): signature = @tag's address signing "ARCADE vault delete @tag address sha256" of the record kept. The account then opens on this site with ARCADE ID or its 12 words. |
 
 ### Wallet
 
@@ -704,10 +709,14 @@ Part 2 (ARCADE Git #25):
 A website wired to the arcade can let its users in **with a password, with ARCADE ID and no password, or both**.
 Either way the 12 words are the account and stay in the user's browser; the website's server keeps its own sessions.
 
-**Password** (the original arcades' way). Sign-up: the browser seals the words under the password and signs
-"ARCADE vault @tag address pubkey sha256" with the @tag's address; the server passes it to `vault.put`. Sign-in: the
-server hands the browser `vault.get`'s sealed record, and the password opens it there. Serve `vault.get`'s answer at
-`https://<site>/signin/<tag>` too, so other arcades can sign in accounts made on the site.
+**Password** (the original arcades' way), kept only by the website the account was made on: no arcade serves a
+vault to another or searches for one (2026-12-09). Sign-up: the browser seals the words under the password, makes
+the login key (PBKDF2-SHA512 of the password under a second, random salt) and the server keeps both with `vault.keep`
+(or `vault.put`, signed). Sign-in: the page asks the server for `vault.salt`, makes the login key and posts it; the
+server passes it to `vault.open` with the visitor's IP and hands the sealed record to the browser only when it is
+right, and the password opens it there. An old record with no login check (`v: 1`) comes from `vault.get` (a few
+visitors a day); the page then adds the check with `vault.login`. Serve these at `GET /signin/<tag>/salt` and
+`POST /signin/<tag>` {login}, for your own pages and for the ARCADE app's password sign-in (`account.signin`).
 
 **ARCADE ID, no password** (built on [Digi-ID](https://www.digi-id.io), created by the DigiByte community). Sign-in:
 `id.start` gives a code; the page shows it as a QR code; the wallet posts its answer to the site's callback URL, which

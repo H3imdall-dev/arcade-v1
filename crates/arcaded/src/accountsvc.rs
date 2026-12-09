@@ -1,11 +1,9 @@
 //! Accounts: sign in with an existing Dogecoin Arcade account (@tag + password), beside this
-//! arcade's own wallet. The original keeps an account's words on the arcade that holds it,
-//! sealed under the password (the "vault"), and hands that sealed record to anyone who asks:
-//! only the password opens it. Then come the account's imported wallets (sealed the same way)
-//! and its mailbox (group keys, address book, blocked list; sealed to its messaging key).
-//!
-//! The original's routes (web/app.py): GET /signin/{tag}?here=1, GET /signin/{tag}/imported,
-//! GET /auth/challenge + POST /auth/login, GET /account/mailbox.
+//! arcade's own wallet. The website the account was made on keeps its words sealed under the
+//! password (the "vault") and hands that sealed record out only for the right password: a login
+//! key made from it (GET /signin/{tag}/salt, POST /signin/{tag}). The account's imported wallets
+//! (sealed the same way) come with it. Then its mailbox (group keys, address book, blocked list;
+//! sealed to its messaging key): GET /auth/challenge + POST /auth/login, GET /account/mailbox.
 //!
 //! Or add an account from its 12 words (`add_words`): the whole account at once, every chain's
 //! addresses derived from them, its @handle read back from the chain. On an arcade with no wallet
@@ -208,85 +206,58 @@ fn account_id(login_pub_hex: &str) -> String {
     hex::encode(&sha2::Sha256::digest(login_pub_hex.as_bytes())[..8])
 }
 
-// ---------------- finding the arcade that holds an account ----------------
+// ---------------- the website that holds an account ----------------
 
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).user_agent("arcade/1.0").build()
 }
 
-/// Arcades with a public web address that hold accounts (asked when the mesh knows no others).
-const KNOWN_HOSTS: &[&str] = &["pepecoinarcade.com", "app.dogecoinarcade.com"];
-
-/// Web hosts of the arcades we know on the mesh (wss://host/... links and peers), and the
-/// well-known ones.
-fn arcade_hosts(node: &Node) -> Vec<String> {
-    let mut hosts: Vec<String> = KNOWN_HOSTS.iter().map(|h| h.to_string()).collect();
-    let mut add = |a: &str| {
-        if let Some(rest) = a.strip_prefix("wss://") {
-            let h = rest.split('/').next().unwrap_or("").to_string();
-            if !h.is_empty() && !hosts.contains(&h) {
-                hosts.push(h);
-            }
-        }
-    };
-    for l in node.links.lock().unwrap().values() {
-        add(&l.addr);
-    }
-    for p in node.app.peers().unwrap_or_default() {
-        add(&p.host);
-    }
-    hosts
-}
+/// Where a password account is asked for when the sign-in names no website: the one most were made on.
+const DEFAULT_HOST: &str = "app.dogecoinarcade.com";
 
 /// "https://host/" -> "host".
 fn bare_host(h: &str) -> String {
-    h.trim_start_matches("https://").trim_end_matches('/').to_string()
+    h.trim().trim_start_matches("https://").trim_end_matches('/').to_lowercase()
 }
 
-/// Ask one arcade for the sealed vault. `here`: only its own (else it also asks the arcades
-/// it knows, and says which one answered in "from").
-fn ask_vault(host: &str, tag: &str, here: bool) -> Option<(String, Value)> {
-    let url = format!("https://{host}/signin/{tag}{}", if here { "?here=1" } else { "" });
-    let v: Value = agent().get(&url).call().ok()?.into_json().ok()?;
-    if !v["blob"]["sealed"].is_string() {
-        return None;
-    }
-    Some((ask_from(host, &v), v))
+/// The login key for a password under a website's salt (as its sign-in page makes it: vault.salt, vault.open).
+fn login_key_for(password: &str, salt: &[u8], rounds: u32) -> String {
+    let mut key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha512>(password.as_bytes(), salt, rounds, &mut key);
+    hex::encode(key)
 }
 
-/// The arcade an answer says holds the account ("from"), else the one asked.
-fn ask_from(asked: &str, v: &Value) -> String {
-    v["from"].as_str().map(bare_host).filter(|f| !f.is_empty()).unwrap_or_else(|| asked.to_string())
-}
-
-/// The sealed vault for @tag: from `from` if given, else from whichever known arcade holds it
-/// (up to 8 asked at once). Its address must be the one the @tag names on chain.
-pub(crate) fn find_vault(node: &Node, tag: &str, from: Option<&str>) -> Result<(String, Value), String> {
-    // The @tag's holder (ARCADE first, by key hash); a vault names its address in either chain's form.
+/// @tag's sealed record from the website it was made on, for the right password only: GET /signin/<tag>/salt, then
+/// POST /signin/<tag> with the login key. No arcade hands vaults to another any more, and no other website is
+/// searched (Martin 2026-12-09). Its address must be the one the @tag names on chain.
+fn fetch_vault(node: &Node, tag: &str, password: &str, host: &str) -> Result<Value, String> {
     let owner = crate::hometag::owner_or_err(node, tag).map(|(p, a)| crate::hometag::home_on(node, p, &a))?;
-    let hosts: Vec<String> = match from {
-        Some(h) => vec![bare_host(h.trim())],
-        None => arcade_hosts(node),
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':') {
+        return Err("from: the website the account was made on, like app.dogecoinarcade.com".into());
+    }
+    let a = agent();
+    let salt: Value = a.get(&format!("https://{host}/signin/{tag}/salt")).call().map_err(|e| format!("{host}: {e}"))?.into_json().map_err(|e| e.to_string())?;
+    if salt["v"] != 2 {
+        return Err(format!("{host} doesn't check this account's password before it hands the wallet out yet: sign in there once with the password (it then adds the check), or add the account here from its 12 words"));
+    }
+    let rounds = salt["rounds"].as_u64().filter(|r| (100_000..=10_000_000).contains(r)).ok_or("the website named no usable rounds")? as u32;
+    let s = hex::decode(salt["salt"].as_str().unwrap_or("")).ok().filter(|b| b.len() == 16).ok_or("the website sent no usable salt")?;
+    let login = login_key_for(password, &s, rounds);
+    let v: Value = match a.post(&format!("https://{host}/signin/{tag}")).send_json(json!({"login": login})) {
+        Ok(r) => r.into_json().map_err(|e| e.to_string())?,
+        Err(ureq::Error::Status(_, r)) => {
+            let said: Value = r.into_json().unwrap_or_default();
+            return Err(said["detail"].as_str().unwrap_or("wrong password").to_string());
+        }
+        Err(e) => return Err(format!("{host}: {e}")),
     };
-    if hosts.is_empty() {
-        return Err("no arcades known yet to ask (the mesh is still linking)".into());
+    if !v["blob"]["sealed"].is_string() {
+        return Err(format!("{host} sent no wallet"));
     }
-    // First each arcade's own accounts; then let them ask the arcades they know.
-    for here in [true, false] {
-        for chunk in hosts.chunks(8) {
-            let found = std::thread::scope(|s| {
-                let hs: Vec<_> = chunk.iter().map(|h| s.spawn(move || ask_vault(h, tag, here))).collect();
-                hs.into_iter().filter_map(|h| h.join().ok().flatten()).find(|(_, v)| v["address"].as_str().is_some_and(|a| node.home_address(a) == owner))
-            });
-            if let Some(f) = found {
-                return Ok(f);
-            }
-        }
-        if from.is_some() {
-            break;
-        }
+    if !v["address"].as_str().is_some_and(|a| node.home_address(a) == owner) {
+        return Err(format!("{host}'s wallet for @{tag} isn't the one @{tag} names on chain"));
     }
-    Err(format!("no arcade we know holds @{tag}'s account (asked {})", hosts.len()))
+    Ok(v)
 }
 
 // ---------------- sign in ----------------
@@ -327,7 +298,8 @@ pub fn sign_in(node: &Node, tag: &str, password: &str, from: Option<&str>, paths
     if tag.is_empty() || password.is_empty() {
         return Err("give the @tag and the password".into());
     }
-    let (host, said) = find_vault(node, &tag, from)?;
+    let host = bare_host(from.unwrap_or(DEFAULT_HOST));
+    let said = fetch_vault(node, &tag, password, &host)?;
     let phrase = String::from_utf8(open_sealed(&said["blob"], password)?).map_err(|_| "the vault did not hold words")?;
     let phrase = arcade_wallet::keys::check_phrase(&phrase).map_err(|e| format!("the vault's words don't check: {e}"))?;
     let (login, mk) = login_key(&phrase)?;
@@ -350,20 +322,15 @@ pub fn sign_in(node: &Node, tag: &str, password: &str, from: Option<&str>, paths
     let _ = node.app.tag_key(p, 0);
     let _ = node.app.event("wallet", &format!("signed in as @{tag} (from {host})"));
 
-    let imports = bring_imports(node, &host, &tag, password).unwrap_or_else(|e| json!({"error": e}));
+    let imports = bring_imports(node, &said, password).unwrap_or_else(|e| json!({"error": e}));
     let mailbox = bring_mailbox(node, &host, &login, &mk).unwrap_or_else(|e| json!({"error": e}));
     Ok(json!({"account": {"id": id, "tag": tag, "address": addr0, "from": host}, "imports": imports, "mailbox": mailbox}))
 }
 
-/// The account's imported wallets: GET /signin/{tag}/imported, opened with the password.
-fn bring_imports(node: &Node, host: &str, tag: &str, password: &str) -> Result<Value, String> {
-    let v: Value = agent()
-        .get(&format!("https://{host}/signin/{tag}/imported"))
-        .call()
-        .map_err(|e| format!("could not fetch imported wallets: {e}"))?
-        .into_json()
-        .map_err(|e| e.to_string())?;
-    let Some(blob) = v["blob"].as_str() else { return Ok(json!({"brought": 0, "note": "no imported wallets"})) };
+/// The account's imported wallets: the sealed record the website hands out beside the vault (`imported`), opened
+/// with the password.
+fn bring_imports(node: &Node, said: &Value, password: &str) -> Result<Value, String> {
+    let Some(blob) = said["imported"].as_str().filter(|b| !b.is_empty()) else { return Ok(json!({"brought": 0, "note": "no imported wallets"})) };
     let blob: Value = serde_json::from_str(blob).map_err(|_| "bad imported-wallets record")?;
     let plain: Value = serde_json::from_slice(&open_sealed(&blob, password)?).map_err(|_| "bad imported-wallets record")?;
     let (mut brought, mut failed) = (0, Vec::new());
@@ -519,6 +486,13 @@ mod tests {
     }
 
     #[test]
+    fn the_login_key_is_the_one_the_sign_in_page_makes() {
+        // wallet_js loginKey("pässwörd 🐸", salt 00112233…ff, 600,000): WebCrypto PBKDF2-SHA512, 256 bits (node 22).
+        let salt = hex::decode("00112233445566778899aabbccddeeff").unwrap();
+        assert_eq!(login_key_for("pässwörd 🐸", &salt, 600_000), "aab239c97f865e2e4f2bce00b344a930f2e5e89c4e6ce7fa2dad106034098151");
+    }
+
+    #[test]
     fn a_login_is_signed_only_for_the_arcade_dialled() {
         let ok = |host: &str, origin: &str| login_message(host, origin, "n1").map(|m| String::from_utf8(m).unwrap());
         // The arcade's own origin, as it names it (with or without https's port, a trailing slash, any case).
@@ -530,7 +504,7 @@ mod tests {
         // Relayed: a.example was asked and answered that b.example holds the account ("from"), so the challenge
         // comes from b.example. It may not name a.example, another arcade, or nothing.
         let asked = "a.example";
-        let from = ask_from(asked, &json!({"from": "https://b.example/", "blob": {"sealed": "x"}}));
+        let from = bare_host("https://B.example/");
         assert_eq!(from, "b.example");
         for o in [format!("https://{asked}"), "https://pepecoinarcade.com".into(), "https://b.example.a.example".into(), "https://b.example:8443".into(),
                   "https://x@b.example".into(), "b.example".into(), "".into()] {

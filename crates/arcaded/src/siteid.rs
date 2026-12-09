@@ -539,6 +539,39 @@ pub fn relay(uri: &str, address: &str, signature: &str, chain: Option<&str>) -> 
 }
 
 // ---------------- password accounts (sealed records) ----------------
+//
+// Kept for the website on this computer only: every vault.* command is Local, a record is never served to another
+// arcade and never searched for elsewhere (Martin 2026-12-09, docs/PASSWORD-SIGNIN.md on the plans branch).
+// A record with a login check ("v2") goes out only for the right login key (vault.open), so nobody can take a copy
+// away to guess the password offline. An older record without one ("v1") goes out by vault.get to a few visitors a
+// day, until the website adds the check at its owner's next sign-in (vault.login).
+
+/// Rounds of PBKDF2-SHA512 the browser runs over the password to make the login key (beside, and with another salt
+/// than, the sealed record's own key).
+pub const LOGIN_ROUNDS: u32 = 600_000;
+/// Wrong login keys a @tag may have before it has to wait, and the longest wait (seconds).
+const OPEN_FREE: u32 = 5;
+const OPEN_WAIT_MAX: u64 = 86_400;
+/// Wrong login keys one visitor may have in VISITOR_WINDOW, over every @tag.
+const VISITOR_WRONG: usize = 20;
+const VISITOR_WINDOW: u64 = 300;
+/// Different visitors a v1 record is handed to in V1_WINDOW.
+const V1_VISITORS: usize = 3;
+const V1_WINDOW: u64 = 86_400;
+/// scrypt over the login key: 2^15 x 8 x 1 (32 MiB, about a tenth of a second).
+const LOGIN_LOG_N: u8 = 15;
+/// Most @tags and visitors remembered for the try limits (the oldest are dropped).
+const TRIES_MAX: usize = 100_000;
+
+#[derive(Default, Clone, Copy)]
+struct Tries {
+    wrong: u32,
+    until: u64,
+}
+
+static TAG_TRIES: LazyLock<Mutex<HashMap<String, Tries>>> = LazyLock::new(Default::default);
+static VISITOR_TRIES: LazyLock<Mutex<HashMap<String, Vec<u64>>>> = LazyLock::new(Default::default);
+static V1_HANDED: LazyLock<Mutex<HashMap<String, Vec<(String, u64)>>>> = LazyLock::new(Default::default);
 
 fn vault_key(tag: &str) -> Vec<u8> {
     format!("sitevault/{tag}").into_bytes()
@@ -580,11 +613,6 @@ pub fn delete_words(tag: &str, address: &str, blob: &Value) -> String {
     format!("ARCADE vault delete @{tag} {address} {}", blob_hash(blob))
 }
 
-/// The address @tag names on the home chain.
-fn owner(node: &Node, tag: &str) -> Result<String, String> {
-    chain_owner(node, tag)?.ok_or_else(|| format!("@{tag} is not claimed"))
-}
-
 /// The address @tag's holder has (ARCADE first, as `hometag::owner` finds it), in the ledger home's form, or None
 /// while nobody has claimed it.
 /// While the tag tables are borrowed and no keeper could be asked, an error rather than "free": a reservation must
@@ -593,24 +621,94 @@ fn chain_owner(node: &Node, tag: &str) -> Result<Option<String>, String> {
     Ok(crate::hometag::owner_checked(node, tag)?.map(|(p, a)| crate::hometag::home_on(node, p, &a)))
 }
 
-/// vault.put: keep @tag's sealed record here ({tag, address, pubkey, blob, signature}):
+fn hex_n(v: &Value, k: &str, n: usize) -> Result<Vec<u8>, String> {
+    hex::decode(v[k].as_str().unwrap_or("").trim()).ok().filter(|b| b.len() == n).ok_or_else(|| format!("{k}: {n} bytes in hex"))
+}
+
+/// This arcade's secret for the login checks (made once, never leaves the store).
+fn pepper(node: &Node) -> Result<Vec<u8>, String> {
+    const K: &[u8] = b"sitevault-pepper";
+    if let Some(p) = node.app.store.read(|r| r.get(arcade_app::META, K)).ok().flatten().filter(|p| p.len() == 32) {
+        return Ok(p);
+    }
+    let p = hex::decode(random_hex(32)).map_err(|e| e.to_string())?;
+    node.app.store.write(|w| w.put(arcade_app::META, K, &p)).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+/// The kept check of a login key: scrypt over SHA-512(pepper, key), under its own salt.
+fn login_hash(pepper: &[u8], hsalt: &[u8], login: &[u8]) -> Vec<u8> {
+    let mut h = sha2::Sha512::new();
+    h.update(b"ARCADE vault login\0");
+    h.update(pepper);
+    h.update(login);
+    let pre = h.finalize();
+    let params = scrypt::Params::new(LOGIN_LOG_N, 8, 1).expect("valid scrypt params");
+    let mut out = vec![0u8; 32];
+    scrypt::scrypt(&pre, hsalt, &params, &mut out).expect("32-byte output");
+    out
+}
+
+/// The login check to keep for `salt` (the browser's, 16 bytes) and `login` (32 bytes).
+fn make_login(node: &Node, salt: &[u8], login: &[u8]) -> Result<Value, String> {
+    let hsalt = hex::decode(random_hex(16)).map_err(|e| e.to_string())?;
+    let hash = login_hash(&pepper(node)?, &hsalt, login);
+    Ok(json!({"salt": hex::encode(salt), "hsalt": hex::encode(&hsalt), "hash": hex::encode(hash), "rounds": LOGIN_ROUNDS}))
+}
+
+/// The salt and login key a request carries, if it carries one: both or neither.
+fn login_of(req: &Value) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+    match (req.get("salt").filter(|v| !v.is_null()), req.get("login").filter(|v| !v.is_null())) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Ok(Some((hex_n(req, "salt", 16)?, hex_n(req, "login", 32)?))),
+        _ => Err("salt and login go together".into()),
+    }
+}
+
+/// A record as it is handed out: never its login check.
+fn shown(mut v: Value) -> Value {
+    if let Some(o) = v.as_object_mut() {
+        let v2 = o.contains_key("login");
+        o.remove("login");
+        o.remove("at");
+        o.insert("v".into(), json!(if v2 { 2 } else { 1 }));
+    }
+    v
+}
+
+fn save(node: &Node, tag: &str, rec: &Value) -> Result<(), String> {
+    node.app.store.write(|w| w.put(arcade_app::META, &vault_key(tag), rec.to_string().as_bytes())).map_err(|e| e.to_string())
+}
+
+/// vault.put: keep @tag's sealed record here ({tag, address, pubkey, blob, signature, salt?, login?}):
 /// `signature` is `address`'s Core signmessage (ARCADE's prefix) over put_words. `pubkey`: the
 /// account's login key, as the original arcades keep it. Replaces an older record of the same @tag
-/// made by the same address.
+/// made by the same address. With salt and login, the record goes out only by vault.open.
 ///
 /// A claimed @tag: `address` must be the one it names on chain. A free one (a new account made on a
 /// website with no node, as the arcade sites' own sign-up does): `address` must be a home-chain
 /// address, and the record is kept as a reservation, first come, until the @tag is claimed on chain.
 /// A claim by that address keeps it; a claim by anybody else ends it (the chain wins).
 pub fn vault_put(node: &Node, req: &Value) -> R {
+    keep(node, req, true)
+}
+
+/// vault.keep: the same as vault.put, vouched for by the website on this computer instead of signed (its own
+/// sign-up, a password change, moving the records it kept itself into this arcade).
+pub fn vault_keep(node: &Node, req: &Value) -> R {
+    keep(node, req, false)
+}
+
+fn keep(node: &Node, req: &Value, signed: bool) -> R {
     let tag = clean_tag(req["tag"].as_str().unwrap_or(""))?;
     let address = req["address"].as_str().unwrap_or("").trim().to_string();
     let pubkey = req["pubkey"].as_str().unwrap_or("").trim().to_lowercase();
     let blob = &req["blob"];
     check_blob(blob)?;
-    if hex::decode(&pubkey).map(|b| b.len()).unwrap_or(0) != 32 && hex::decode(&pubkey).map(|b| b.len()).unwrap_or(0) != 33 {
+    if !matches!(hex::decode(&pubkey).map(|b| b.len()), Ok(32 | 33)) {
         return Err("pubkey: the account's login public key, in hex".into());
     }
+    let login = login_of(req)?;
     // A vault may name its address in any chain's form (the same key); compared in the ledger home's.
     let home = node.home_address(&address);
     let reserved = match chain_owner(node, &tag)? {
@@ -632,16 +730,29 @@ pub fn vault_put(node: &Node, req: &Value) -> R {
             true
         }
     };
-    let words = put_words(&tag, &address, &pubkey, blob);
-    if !arcade_wallet::keys::verifymessage(&address, req["signature"].as_str().unwrap_or(""), ARCADE_MAGIC, &words) {
-        return Err(format!("signature: sign \"{words}\" with @{tag}'s address"));
+    if signed {
+        let words = put_words(&tag, &address, &pubkey, blob);
+        if !arcade_wallet::keys::verifymessage(&address, req["signature"].as_str().unwrap_or(""), ARCADE_MAGIC, &words) {
+            return Err(format!("signature: sign \"{words}\" with @{tag}'s address"));
+        }
     }
-    let mut rec = json!({"tag": tag, "address": address, "pubkey": pubkey, "blob": blob, "at": now()});
+    let mut rec = json!({"tag": tag, "address": address, "pubkey": pubkey, "blob": blob, "at": req["made"].as_u64().unwrap_or_else(now)});
     if reserved {
         rec["reserved"] = json!(true);
     }
-    node.app.store.write(|w| w.put(arcade_app::META, &vault_key(&tag), rec.to_string().as_bytes())).map_err(|e| e.to_string())?;
-    Ok(json!({"ok": true, "tag": tag, "reserved": reserved}))
+    match login {
+        Some((salt, key)) => rec["login"] = make_login(node, &salt, &key)?,
+        // A record kept again without a new login key keeps the check it had, while its sealed record is the same.
+        None => {
+            if let Some(old) = kept(node, &tag).filter(|o| o["pubkey"] == pubkey.as_str() && blob_hash(&o["blob"]) == blob_hash(blob)) {
+                if old.get("login").is_some() {
+                    rec["login"] = old["login"].clone();
+                }
+            }
+        }
+    }
+    save(node, &tag, &rec)?;
+    Ok(json!({"ok": true, "tag": tag, "reserved": reserved, "v": if rec.get("login").is_some() { 2 } else { 1 }}))
 }
 
 /// How many free @tags are reserved here (records kept with no claim on chain yet).
@@ -669,24 +780,153 @@ fn kept(node: &Node, tag: &str) -> Option<Value> {
     node.app.store.read(|r| r.get(arcade_app::META, &vault_key(tag))).ok().flatten().and_then(|v| serde_json::from_slice(&v).ok())
 }
 
-/// vault.get: @tag's sealed record, {tag, address, pubkey, blob, from?}: kept here, else (unless
-/// `here`) from the arcade that holds it. The answer has the shape of the original arcades'
-/// /signin/<tag>, so a site can serve it there and other arcades find accounts made on it.
-pub fn vault_get(node: &Node, tag: &str, here: bool) -> R {
+/// A @tag's record, if it is still that @tag's.
+fn good(node: &Node, tag: &str) -> Option<Value> {
+    kept(node, tag).filter(|v| still_good(node, tag, v))
+}
+
+/// The salt the browser makes a name's login key with when the name has no record: always the same for the same
+/// name, so the answer doesn't say which names have password accounts.
+fn stand_in_salt(pepper: &[u8], tag: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"ARCADE vault salt\0");
+    h.update(pepper);
+    h.update(tag.as_bytes());
+    hex::encode(&h.finalize()[..16])
+}
+
+/// vault.salt: what the browser needs before it signs in with a password: {tag, v: 2, salt, rounds} (make the login
+/// key and ask vault.open), or {tag, v: 1} for an old record (vault.get, once, then vault.login).
+pub fn vault_salt(node: &Node, tag: &str) -> R {
     let tag = clean_tag(tag)?;
-    if let Some(mut v) = kept(node, &tag) {
-        // Still this @tag's? A record whose @tag moved on (or was claimed by another) is not handed out.
-        if still_good(node, &tag, &v) {
-            v.as_object_mut().map(|o| o.remove("at"));
-            return Ok(v);
+    match good(node, &tag) {
+        Some(v) if v.get("login").is_none() => Ok(json!({"tag": tag, "v": 1})),
+        Some(v) => Ok(json!({"tag": tag, "v": 2, "salt": v["login"]["salt"], "rounds": LOGIN_ROUNDS})),
+        None => Ok(json!({"tag": tag, "v": 2, "salt": stand_in_salt(&pepper(node)?, &tag), "rounds": LOGIN_ROUNDS})),
+    }
+}
+
+/// Seconds `tag` still waits, and whether `visitor` has had too many wrong tries.
+fn waits(tag: &str, visitor: &str, t: u64) -> Option<String> {
+    if let Some(w) = TAG_TRIES.lock().unwrap().get(tag).filter(|w| w.until > t) {
+        return Some(format!("too many wrong passwords for @{tag}: try again in {} s, or sign in with ARCADE ID or the 12 words", w.until - t));
+    }
+    if !visitor.is_empty() {
+        let mut m = VISITOR_TRIES.lock().unwrap();
+        if let Some(v) = m.get_mut(visitor) {
+            v.retain(|at| *at + VISITOR_WINDOW > t);
+            if v.len() >= VISITOR_WRONG {
+                return Some(format!("too many wrong passwords from here: try again in {} s", v[0] + VISITOR_WINDOW - t));
+            }
         }
     }
-    if here {
-        return Err(format!("no sealed record of @{tag} here"));
+    None
+}
+
+/// Count a wrong try: the @tag waits after OPEN_FREE of them (1 min, then twice as long each time, up to a day).
+fn wrong(tag: &str, visitor: &str, t: u64) {
+    let mut m = TAG_TRIES.lock().unwrap();
+    if m.len() >= TRIES_MAX && !m.contains_key(tag) {
+        m.retain(|_, w| w.until > t);
     }
-    let (from, mut v) = crate::accountsvc::find_vault(node, &tag, None)?;
-    v["from"] = json!(from);
-    Ok(v)
+    let w = m.entry(tag.to_string()).or_default();
+    w.wrong += 1;
+    if w.wrong >= OPEN_FREE {
+        w.until = t + (60u64 << (w.wrong - OPEN_FREE).min(20)).min(OPEN_WAIT_MAX);
+    }
+    drop(m);
+    if !visitor.is_empty() {
+        let mut v = VISITOR_TRIES.lock().unwrap();
+        if v.len() >= TRIES_MAX && !v.contains_key(visitor) {
+            v.retain(|_, l| l.last().is_some_and(|at| *at + VISITOR_WINDOW > t));
+        }
+        v.entry(visitor.to_string()).or_default().push(t);
+    }
+}
+
+/// vault.open: @tag's sealed record {tag, address, pubkey, blob, v: 2}, for the right login key only (`login`: 32
+/// bytes in hex, PBKDF2-SHA512 of the password under vault.salt's salt, LOGIN_ROUNDS). `visitor`: who asks (the
+/// website passes its visitor's IP), for the try limits. A wrong key, a name with no record and an old record all
+/// answer "wrong password" (an old record is opened by vault.get).
+pub fn vault_open(node: &Node, tag: &str, login: &str, visitor: &str) -> R {
+    let tag = clean_tag(tag)?;
+    let key = hex::decode(login.trim()).ok().filter(|b| b.len() == 32).ok_or("login: 32 bytes in hex")?;
+    let t = now();
+    if let Some(why) = waits(&tag, visitor, t) {
+        return Err(why);
+    }
+    let pepper = pepper(node)?;
+    let rec = good(node, &tag);
+    let check = rec.as_ref().and_then(|v| v.get("login").cloned());
+    let hsalt = check.as_ref().and_then(|c| hex::decode(c["hsalt"].as_str().unwrap_or("")).ok()).unwrap_or_else(|| vec![0u8; 16]);
+    // The same work whether or not there is a record to check against.
+    let got = login_hash(&pepper, &hsalt, &key);
+    let want = check.as_ref().and_then(|c| hex::decode(c["hash"].as_str().unwrap_or("")).ok());
+    let right = want.is_some_and(|w| w.len() == got.len() && w.iter().zip(&got).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0);
+    if !right {
+        wrong(&tag, visitor, t);
+        return Err("wrong password".into());
+    }
+    TAG_TRIES.lock().unwrap().remove(&tag);
+    Ok(shown(rec.expect("checked")))
+}
+
+/// vault.get: an old (v1) record {tag, address, pubkey, blob, v: 1}, which has no login check yet: handed to at most
+/// V1_VISITORS different visitors a day (one already counted is let in again). Only from this arcade: no other is
+/// ever asked. A v2 record is never handed out here ("use vault.open").
+pub fn vault_get(node: &Node, tag: &str, visitor: &str) -> R {
+    let tag = clean_tag(tag)?;
+    let v = good(node, &tag).ok_or_else(|| format!("no sealed record of @{tag} here"))?;
+    if v.get("login").is_some() {
+        return Err(format!("@{tag}'s password is checked first: vault.salt, then vault.open"));
+    }
+    v1_hand(&tag, visitor, now())?;
+    Ok(shown(v))
+}
+
+fn v1_hand(tag: &str, visitor: &str, t: u64) -> Result<(), String> {
+    let mut m = V1_HANDED.lock().unwrap();
+    if m.len() >= TRIES_MAX && !m.contains_key(tag) {
+        m.retain(|_, l| l.iter().any(|(_, at)| *at + V1_WINDOW > t));
+    }
+    let l = m.entry(tag.to_string()).or_default();
+    l.retain(|(_, at)| *at + V1_WINDOW > t);
+    if !l.iter().any(|(who, _)| who == visitor) {
+        if l.len() >= V1_VISITORS {
+            let first = l.iter().map(|(_, at)| *at).min().unwrap_or(t);
+            return Err(format!("@{tag}'s wallet was asked for from too many places today: try again in {} s, or sign in with ARCADE ID or the 12 words", first + V1_WINDOW - t));
+        }
+        l.push((visitor.to_string(), t));
+    }
+    Ok(())
+}
+
+/// vault.login: give @tag's record a login check ({tag, salt, login}, and blob when the password changed with it),
+/// vouched for by the website on this computer (its signed-in owner). After it the record goes out only by vault.open.
+pub fn vault_login(node: &Node, req: &Value) -> R {
+    let tag = clean_tag(req["tag"].as_str().unwrap_or(""))?;
+    let (salt, key) = login_of(req)?.ok_or("salt and login: the new login key")?;
+    let mut rec = kept(node, &tag).ok_or_else(|| format!("no sealed record of @{tag} here"))?;
+    if !req["blob"].is_null() {
+        check_blob(&req["blob"])?;
+        rec["blob"] = req["blob"].clone();
+    }
+    rec["login"] = make_login(node, &salt, &key)?;
+    save(node, &tag, &rec)?;
+    TAG_TRIES.lock().unwrap().remove(&tag);
+    Ok(json!({"ok": true, "tag": tag, "v": 2}))
+}
+
+/// vault.list: the @tags with a record here and whether each has its login check, for the operator ({tags: [{tag,
+/// v, reserved}]}; never a sealed record).
+pub fn vault_list(node: &Node) -> R {
+    let rows = node.app.store.read(|r| r.scan_prefix(arcade_app::META, b"sitevault/")).map_err(|e| e.to_string())?;
+    let tags: Vec<Value> = rows
+        .into_iter()
+        .filter_map(|(_, v)| serde_json::from_slice::<Value>(&v).ok())
+        .map(|v| json!({"tag": v["tag"], "v": if v.get("login").is_some() { 2 } else { 1 }, "reserved": v["reserved"] == true}))
+        .collect();
+    Ok(json!({"count": tags.len(), "tags": tags}))
 }
 
 /// vault.delete: drop @tag's sealed record here ({tag, signature}: the @tag's address signs
@@ -856,6 +1096,95 @@ mod tests {
         }
         // Not signed by that address: never sent.
         assert!(relay("digiid://example.com/cb?x=abcdef1234", "DJ7z", "AAAA", None).is_err());
+    }
+
+    #[test]
+    fn a_vault_goes_out_only_for_the_right_login_key() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        let blob = json!({"kdf": "PBKDF2-SHA512", "iterations": 600000, "salt": "00ff", "nonce": "0a0b", "sealed": "beef"});
+        // An old record (as the websites kept them): no login check yet.
+        save(node, "vlt_alice", &json!({"tag": "vlt_alice", "address": "x", "pubkey": "11".repeat(32), "blob": blob, "reserved": true, "at": 1})).unwrap();
+        assert_eq!(vault_salt(node, "@VLT_Alice").unwrap()["v"], 1);
+        // To a few visitors a day; one already counted comes back; never more.
+        for who in ["v1a", "v1b", "v1c", "v1a"] {
+            let r = vault_get(node, "vlt_alice", who).unwrap();
+            assert_eq!((r["v"].as_u64(), r["blob"] == blob, r.get("login").is_none(), r.get("at").is_none()), (Some(1), true, true, true));
+        }
+        assert!(vault_get(node, "vlt_alice", "v1d").unwrap_err().contains("too many places"));
+        // No login key opens an old record.
+        assert_eq!(vault_open(node, "vlt_alice", &"22".repeat(32), "o1").unwrap_err(), "wrong password");
+
+        // The owner's browser adds the check.
+        let (salt, key) = ("33".repeat(16), "44".repeat(32));
+        assert_eq!(vault_login(node, &json!({"tag": "vlt_alice", "salt": salt, "login": key})).unwrap()["v"], 2);
+        let said = vault_salt(node, "vlt_alice").unwrap();
+        assert_eq!((said["v"].as_u64(), said["salt"].as_str(), said["rounds"].as_u64()), (Some(2), Some(salt.as_str()), Some(LOGIN_ROUNDS as u64)));
+        // Now never by vault.get, even to a visitor counted before.
+        assert!(vault_get(node, "vlt_alice", "v1a").unwrap_err().contains("checked first"));
+        // The right key opens it, and the answer never carries the check.
+        let r = vault_open(node, "vlt_alice", &key, "o1").unwrap();
+        assert_eq!((r["v"].as_u64(), r["blob"] == blob, r.get("login").is_none()), (Some(2), true, true));
+        let rec = kept(node, "vlt_alice").unwrap();
+        assert!(!rec.to_string().contains(&key), "the login key itself is never kept");
+
+        // Wrong keys: after OPEN_FREE the name waits, and then even the right key waits.
+        for _ in 0..OPEN_FREE {
+            assert_eq!(vault_open(node, "vlt_alice", &"55".repeat(32), "o2").unwrap_err(), "wrong password");
+        }
+        assert!(vault_open(node, "vlt_alice", &key, "o3").unwrap_err().contains("try again in"));
+        // A new login check (the password changed) ends the wait.
+        let key2 = "66".repeat(32);
+        vault_login(node, &json!({"tag": "vlt_alice", "salt": "77".repeat(16), "login": key2})).unwrap();
+        assert!(vault_open(node, "vlt_alice", &key, "o3").is_err());
+        assert!(vault_open(node, "vlt_alice", &key2, "o3").is_ok());
+
+        // A name with no record: a salt like any other, the same each time, and "wrong password".
+        let a = vault_salt(node, "vlt_nobody").unwrap();
+        assert_eq!((a["v"].as_u64(), a["salt"].as_str().map(str::len)), (Some(2), Some(32)));
+        assert_eq!(a, vault_salt(node, "vlt_nobody").unwrap());
+        assert_ne!(a["salt"], vault_salt(node, "vlt_nobody2").unwrap()["salt"]);
+        assert_eq!(vault_open(node, "vlt_nobody", &key, "o4").unwrap_err(), "wrong password");
+        assert!(vault_get(node, "vlt_nobody", "o4").is_err());
+        // The list says which names have records, never a record.
+        let l = vault_list(node).unwrap();
+        assert!(!l.to_string().contains("beef"));
+        assert!(l["tags"].as_array().unwrap().iter().any(|t| t["tag"] == "vlt_alice" && t["v"] == 2));
+    }
+
+    #[test]
+    fn one_visitor_gets_few_wrong_tries() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        let at = now();
+        for i in 0..VISITOR_WRONG {
+            wrong(&format!("vlt_many{i}"), "vv1", at);
+        }
+        assert!(waits("vlt_other", "vv1", at).unwrap().contains("from here"));
+        assert!(waits("vlt_other", "vv2", at).is_none());
+        assert!(waits("vlt_other", "vv1", at + VISITOR_WINDOW).is_none());
+        // The waits grow and stop at a day.
+        let mut m = Tries::default();
+        for _ in 0..40 {
+            m.wrong += 1;
+        }
+        TAG_TRIES.lock().unwrap().insert("vlt_long".into(), m);
+        wrong("vlt_long", "", at);
+        assert_eq!(TAG_TRIES.lock().unwrap()["vlt_long"].until, at + OPEN_WAIT_MAX);
+        let _ = node;
+    }
+
+    #[test]
+    fn a_login_check_is_scrypt_under_the_pepper() {
+        let a = login_hash(b"p1", &[1; 16], &[2; 32]);
+        assert_eq!(a.len(), 32);
+        assert_eq!(a, login_hash(b"p1", &[1; 16], &[2; 32]));
+        assert_ne!(a, login_hash(b"p2", &[1; 16], &[2; 32]));
+        assert_ne!(a, login_hash(b"p1", &[3; 16], &[2; 32]));
+        assert_ne!(a, login_hash(b"p1", &[1; 16], &[4; 32]));
+        assert!(login_of(&json!({"salt": "00"})).is_err());
+        assert!(login_of(&json!({"salt": "11".repeat(16), "login": "22".repeat(31)})).is_err());
+        assert!(login_of(&json!({})).unwrap().is_none());
     }
 
     #[test]

@@ -371,6 +371,7 @@ dependencies = [
  "ml-dsa",
  "pbkdf2",
  "rand_core 0.6.4",
+ "scrypt",
  "secp256k1",
  "serde",
  "serde_json",
