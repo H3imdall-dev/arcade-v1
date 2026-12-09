@@ -75,6 +75,9 @@ const HELP: &str = "arcade — Arcade V1.0
   arcade cpu                     how much of this computer the arcade takes (level, cap, use now)
   arcade cpu <low|balanced|unthrottled>  set it: balanced caps the arcade at half the CPU (the default);
                                  unthrottled is recommended only for machines dedicated to running an arcade
+  arcade upload                  the upload cap and what the arcade sends now (Mbit/s)
+  arcade upload <mbit>           set the cap (8 by default; about half your connection's upload; 0 = no cap)
+  arcade traffic                 who takes the bandwidth: per linked arcade and frame kind, the last minute
   arcade mine start [threads]    mine Pepecoin testnet on this PC (pays your wallet)
   arcade mine stop | status
 
@@ -691,6 +694,9 @@ fn main() {
         ["ledger", h] => json!({"cmd": "ledger", "height": h}),
         ["cpu"] => json!({"cmd": "cpu.status"}),
         ["cpu", level] => json!({"cmd": "cpu.set", "level": level}),
+        ["upload"] => json!({"cmd": "mesh.upload"}),
+        ["upload", mbit] => json!({"cmd": "mesh.upload_set", "mbit": mbit}),
+        ["traffic"] => json!({"cmd": "mesh.traffic"}),
         ["mine", "start"] => json!({"cmd": "mine.start"}),
         ["mine", "start", n] => json!({"cmd": "mine.start", "threads": n}),
         ["mine", "stop"] => json!({"cmd": "mine.stop"}),

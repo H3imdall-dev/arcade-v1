@@ -1299,6 +1299,10 @@ impl RelayStream {
 }
 
 impl arcade_mesh::transport::Transport for RelayStream {
+    // (Its pieces go as "rl" frames on the link to the relay, which counts them against the upload cap.)
+    fn paced(&self) -> bool {
+        true
+    }
     fn send(&mut self, body: &[u8]) -> io::Result<()> {
         if body.len() > arcade_mesh::transport::MAX_FRAME {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));

@@ -198,7 +198,16 @@ pub struct Link {
     /// ignores the field, so a lane is only dialed to an arcade that said it takes them.
     pub peer_lane: Option<String>,
     read_timeout: Duration,
+    /// Whether the transport's far end is on this computer or the home network (not held to the upload cap), once
+    /// looked up.
+    lan: Option<bool>,
 }
+
+/// A large frame on TCP or WebSocket waits for the upload cap at most this long, then goes anyway (a link's own
+/// thread sends it, and its pings and answers come after it).
+pub const BULK_WAIT_MAX: Duration = Duration::from_secs(10);
+/// What a sealed frame adds on the wire beyond its plaintext: the AEAD tag and the u32 length.
+const SEALED_EXTRA: usize = 16 + 4;
 
 impl Link {
     /// Run the handshake over an established TCP stream.
@@ -249,6 +258,7 @@ impl Link {
             peer_listen: None,
             peer_lane: None,
             read_timeout: Duration::from_secs(45),
+            lan: None,
         };
 
         let role = |d: bool| if d { b'D' } else { b'L' };
@@ -343,6 +353,7 @@ impl Link {
     /// would then end every link it is offered to.
     pub fn send(&mut self, f: &Frame) -> Result<()> {
         let Some(p) = self.plain(f) else { return Ok(()) };
+        crate::pace::traffic().add(&self.peer_id, &crate::pace::kind_of(&f.head), true, p.len() + SEALED_EXTRA);
         if let Some(mut side) = self.side.take() {
             // A side that refuses the frame (its path just failed) has fallback frames to go
             // first, so ask it again before the frame goes over the transport.
@@ -358,6 +369,7 @@ impl Link {
     /// Send over the transport even when a side route is attached (signaling, keepalives).
     pub fn send_direct(&mut self, f: &Frame) -> Result<()> {
         let Some(p) = self.plain(f) else { return Ok(()) };
+        crate::pace::traffic().add(&self.peer_id, &crate::pace::kind_of(&f.head), true, p.len() + SEALED_EXTRA);
         self.seal_send(&p)
     }
 
@@ -373,6 +385,18 @@ impl Link {
     }
 
     fn seal_send(&mut self, p: &[u8]) -> Result<()> {
+        // The upload cap (crate::pace), for a transport that doesn't count it further down: a small frame is control
+        // and goes at once; a large one waits its turn (at most BULK_WAIT_MAX).
+        if !self.t.paced() {
+            let lan = *self.lan.get_or_insert_with(|| crate::pace::describe_on_lan(&self.t.describe()));
+            let n = p.len() + SEALED_EXTRA;
+            let up = crate::pace::up();
+            if p.len() <= crate::pace::CONTROL_MAX {
+                up.control(lan, n, std::time::Instant::now());
+            } else {
+                up.bulk_wait(lan, n, BULK_WAIT_MAX);
+            }
+        }
         let ct = self.send.encrypt(&nonce(self.n_send), p).map_err(|_| LinkError::Decrypt)?;
         self.n_send += 1;
         self.t.send(&ct)?;
@@ -411,13 +435,16 @@ impl Link {
     }
 
     pub fn recv(&mut self) -> Result<Frame> {
-        if let Some(p) = self.side.as_mut().and_then(|s| s.poll()) {
-            return decode_plain(&p);
-        }
-        let ct = self.t.recv()?;
-        let pt = self.recv.decrypt(&nonce(self.n_recv), ct.as_slice()).map_err(|_| LinkError::Decrypt)?;
-        self.n_recv += 1;
-        decode_plain(&pt)
+        let (n, f) = if let Some(p) = self.side.as_mut().and_then(|s| s.poll()) {
+            (p.len() + SEALED_EXTRA, decode_plain(&p)?)
+        } else {
+            let ct = self.t.recv()?;
+            let pt = self.recv.decrypt(&nonce(self.n_recv), ct.as_slice()).map_err(|_| LinkError::Decrypt)?;
+            self.n_recv += 1;
+            (ct.len() + 4, decode_plain(&pt)?)
+        };
+        crate::pace::traffic().add(&self.peer_id, &crate::pace::kind_of(&f.head), false, n);
+        Ok(f)
     }
 
     /// How long `recv` waits before returning a timeout error (WouldBlock / TimedOut).

@@ -355,6 +355,46 @@ fn runs(held: impl Iterator<Item = u32>) -> Vec<[u32; 2]> {
 }
 
 /// Our "sh hold" announcement.
+/// An arcade's holds are passed on at most once in this long (each is still kept when newer). Arcades before
+/// 2026-12-09 made a fresh hold for each of their links every two minutes, and every arcade passed each one to all its
+/// links: with ~20 links each, ~17 KB holds (the blob bloom) crossed every link a few times a second, ~35 KB/s per
+/// link for nothing new (node 2, measured). Holds are renewed every two minutes and forgotten after HOLD_AGE.
+const RELAY_HOLD_EVERY: Duration = Duration::from_secs(90);
+
+/// Whether arcade `origin`'s hold may be passed on now; `mark`: note that it was.
+fn relay_due(me: &str, origin: &str, mark: bool) -> bool {
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<String, Instant>>> = std::sync::Mutex::new(None);
+    let mut g = LAST.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    let now = Instant::now();
+    // (Per arcade of this process: tests run several.)
+    let k = format!("{me}:{origin}");
+    if !mark {
+        return !m.get(&k).is_some_and(|t| now.duration_since(*t) < RELAY_HOLD_EVERY);
+    }
+    if m.len() >= HOLDS_MAX * 2 {
+        m.retain(|_, t| now.duration_since(*t) < RELAY_HOLD_EVERY);
+    }
+    m.insert(k, now);
+    true
+}
+
+/// The hold a link sends (at link-up and every two minutes): one per arcade for HOLD_REUSE, the same for every link
+/// (same `at`, same signature), so the mesh passes on one hold of this arcade, not one per link (see RELAY_HOLD_EVERY).
+pub fn hold_for_links(node: &Node) -> Frame {
+    const HOLD_REUSE: Duration = Duration::from_secs(100);
+    static C: std::sync::Mutex<Option<std::collections::HashMap<String, (Instant, Frame)>>> = std::sync::Mutex::new(None);
+    let id = node.id_hex();
+    if let Some((t, f)) = C.lock().unwrap().get_or_insert_with(Default::default).get(&id) {
+        if t.elapsed() < HOLD_REUSE {
+            return f.clone();
+        }
+    }
+    let f = hold_frame(node);
+    C.lock().unwrap().get_or_insert_with(Default::default).insert(id, (Instant::now(), f.clone()));
+    f
+}
+
 pub fn hold_frame(node: &Node) -> Frame {
     let mut chains = Map::new();
     let home = node.params;
@@ -868,8 +908,8 @@ pub fn on_hold(node: &Node, from: &str, h: &Value) {
         if at <= seen {
             return;
         }
-        if signed {
-            node.mesh_outbox.lock().unwrap().push(h.clone());
+        if signed && relay_due(&node.id_hex(), &origin, false) && node.mesh_outbox.lock().unwrap().push_from(h.clone(), Some(from)) {
+            relay_due(&node.id_hex(), &origin, true);
         }
     }
     let mut clean = Map::new();
@@ -1129,6 +1169,36 @@ mod tests {
         arcade_mesh::canon::sign_json(&k, &mut pos, &["sig"], b"");
         let back: Value = serde_json::from_str(&pos.to_string()).unwrap();
         assert!(arcade_mesh::canon::verify_json(&back, &["sig"], "o", b""));
+    }
+
+    /// 2026-12-09: an arcade's holds are passed on once in RELAY_HOLD_EVERY (newer ones still kept), never back to
+    /// the arcade they came from, and this arcade's own is one hold for every link for a while.
+    #[test]
+    fn holds_are_passed_on_once_in_a_while_and_not_back() {
+        let t = crate::sitesvc::tests::setup();
+        let net = t.p.net;
+        let k = ed25519_dalek::SigningKey::from_bytes(&[41u8; 32]);
+        let kid = hex::encode(k.verifying_key().to_bytes());
+        let link = "ef".repeat(32);
+        let now = arcade_app::now();
+        let hold = |at: u64| {
+            let mut h = json!({"t": "sh", "op": "hold", "chains": {net: {"mode": "full", "h": 100, "blocks": "all"}}, "o": kid, "at": at});
+            arcade_mesh::canon::sign_json(&k, &mut h, &["sig"], b"");
+            h
+        };
+        on_hold(&t.node, &link, &hold(now));
+        on_hold(&t.node, &link, &hold(now + 1));
+        assert_eq!(t.node.mesh_outbox.lock().unwrap().len(), 1, "the newer one is kept, not passed on again yet");
+        assert_eq!(t.node.holds.lock().unwrap()[&kid].1["_at"], now + 1);
+        {
+            let o = t.node.mesh_outbox.lock().unwrap();
+            let (back, next) = o.since_budget_for(0, 1 << 20, &link);
+            assert!(back.is_empty() && next == 1, "not sent back over the link it came on");
+            assert_eq!(o.since_budget_for(0, 1 << 20, &"12".repeat(32)).0.len(), 1, "every other link sends it");
+        }
+        let (a, b) = (hold_for_links(&t.node), hold_for_links(&t.node));
+        assert_eq!(a.head, b.head, "one hold (same at, same signature) for every link");
+        assert!(arcade_mesh::canon::verify_json(&a.head, &["sig"], "o", b""));
     }
 
     #[test]

@@ -90,6 +90,9 @@ pub struct Outbox {
     /// Number of the oldest frame kept.
     start: usize,
     frames: std::collections::VecDeque<Value>,
+    /// Beside each frame, the arcade it was passed on from (None: our own): not sent back to that arcade, which has
+    /// it (2026-12-09: every passed-on frame went back over the link it came on, about doubling flood traffic).
+    from: std::collections::VecDeque<Option<std::sync::Arc<str>>>,
 }
 
 pub const OUTBOX_RING: usize = 2000;
@@ -99,14 +102,21 @@ impl Outbox {
     /// arcade_mesh::link::fits) is not queued: every link would only skip it. Returns whether
     /// it was queued.
     pub fn push(&mut self, f: Value) -> bool {
+        self.push_from(f, None)
+    }
+
+    /// Queue `f`, passed on from arcade `from` (its node id): every link but that arcade's sends it.
+    pub fn push_from(&mut self, f: Value, from: Option<&str>) -> bool {
         let f = arcade_mesh::link::Frame::new(f);
         if !arcade_mesh::link::fits(&f) {
             eprintln!("mesh: not passing on a {:?} frame too big to send", f.kind());
             return false;
         }
         self.frames.push_back(f.head);
+        self.from.push_back(from.map(std::sync::Arc::from));
         while self.frames.len() > OUTBOX_RING {
             self.frames.pop_front();
+            self.from.pop_front();
             self.start += 1;
         }
         true
@@ -136,18 +146,28 @@ impl Outbox {
     /// A new link starts at the oldest kept: the whole ring at once (2,000 frames, ~650 KB on 2026-11-19) was more
     /// than two arcades' starting receive windows hold, and both blocked writing it (see serve_loop's read runs).
     pub fn since_budget(&self, from: usize, budget: usize) -> (Vec<Value>, usize) {
+        self.since_budget_for(from, budget, "")
+    }
+
+    /// As since_budget, for the link to arcade `peer`: frames passed on from that arcade are skipped (not sent back).
+    pub fn since_budget_for(&self, from: usize, budget: usize, peer: &str) -> (Vec<Value>, usize) {
         let first = from.max(self.start);
         let mut out = Vec::new();
         let mut bytes = 0usize;
-        for f in self.frames.iter().skip(first - self.start) {
+        let mut next = first;
+        for (f, src) in self.frames.iter().zip(self.from.iter()).skip(first - self.start) {
+            if !peer.is_empty() && src.as_deref() == Some(peer) {
+                next += 1;
+                continue;
+            }
             let n = f.to_string().len();
             if !out.is_empty() && bytes + n > budget {
                 break;
             }
             bytes += n;
             out.push(f.clone());
+            next += 1;
         }
-        let next = first + out.len();
         (out, next)
     }
 

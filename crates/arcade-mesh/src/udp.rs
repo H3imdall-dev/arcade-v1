@@ -41,6 +41,20 @@ pub const DEAD_BUSY: Duration = Duration::from_secs(6);
 pub const DEAD_IDLE: Duration = Duration::from_secs(20);
 pub const ACK_DELAY: Duration = Duration::from_millis(5);
 pub const ROAM_QUIET: Duration = Duration::from_secs(2);
+/// Pacing: a path sends at most PACE_GAIN windows a round trip, and at most PACE_BURST data packets at once (2026-12-09:
+/// a whole window, up to 2048 packets, went out in one burst and filled home routers' queues).
+pub const PACE_GAIN: f64 = 1.5;
+pub const PACE_BURST: f64 = 10.0;
+/// Yield on queueing delay (as LEDBAT does): a round trip more than QUEUE_DELAY over the path's base (its lowest in
+/// the last BASE_EPOCH..2*BASE_EPOCH) means a queue is building somewhere on the way, usually the sender's own home
+/// router; the window then shrinks by YIELD_BY (once a round trip) instead of growing until packets drop.
+pub const QUEUE_DELAY: f64 = 0.100;
+pub const YIELD_BY: f64 = 0.85;
+pub const BASE_EPOCH: Duration = Duration::from_secs(60);
+/// While the upload is capped, a frame that isn't control waits (in send_on, up to its wait, never failing for it)
+/// until the path's queue is below this many chunks (~36 KB), so control frames queued after it aren't stuck behind
+/// much: they are never held by the cap themselves, but keep their place in the link's order.
+pub const BULK_BACKLOG: usize = 32;
 
 pub fn blake2b(data: &[u8], len: usize, person: &[u8]) -> Vec<u8> {
     let mut p = [0u8; 16];
@@ -153,6 +167,8 @@ pub fn is_public(ip: &IpAddr) -> bool {
 
 struct Sent {
     more: bool,
+    /// A chunk of a control frame (crate::pace::CONTROL_MAX): never held by the upload cap.
+    urgent: bool,
     data: Vec<u8>,
     first: Instant,
     last: Instant,
@@ -183,7 +199,8 @@ pub struct Path {
     last_send: Instant,
     last_recv: Instant,
     next_seq: u64,
-    queue: VecDeque<(u64, bool, Vec<u8>)>,
+    /// (seq, more, chunk, urgent)
+    queue: VecDeque<(u64, bool, Vec<u8>, bool)>,
     inflight: BTreeMap<u64, Sent>,
     window: f64,
     srtt: Option<f64>,
@@ -203,6 +220,19 @@ pub struct Path {
     pub sent_pkts: u64,
     pub recv_pkts: u64,
     pub resends: u64,
+    /// Bytes sent and received (datagrams with their IP/UDP headers).
+    pub sent_bytes: u64,
+    pub recv_bytes: u64,
+    /// The upload cap this path's sends count against (crate::pace).
+    pub up: std::sync::Arc<crate::pace::Up>,
+    /// Data packets this path may send now (PACE_GAIN windows a round trip, at most PACE_BURST), and when it was
+    /// last filled.
+    pace_credit: f64,
+    pace_at: Instant,
+    /// Lowest round trips of this epoch and the one before (the base for QUEUE_DELAY), the epoch's start, the last
+    /// yield.
+    base: (f64, f64, Instant),
+    last_yield: Option<Instant>,
 }
 
 impl Path {
@@ -245,15 +275,64 @@ impl Path {
             sent_pkts: 0,
             recv_pkts: 0,
             resends: 0,
+            sent_bytes: 0,
+            recv_bytes: 0,
+            up: crate::pace::up().clone(),
+            pace_credit: PACE_BURST,
+            pace_at: now,
+            base: (f64::INFINITY, f64::INFINITY, now),
+            last_yield: None,
         }
     }
 
-    fn put(&mut self, to: SocketAddr, plain: &[u8], now: Instant) {
+    /// The bytes a datagram of `plain` takes on the wire.
+    fn wire(plain_len: usize) -> usize {
+        HEADER + plain_len + 16 + crate::pace::UDP_OVERHEAD
+    }
+
+    /// Seal and queue a datagram. `paid`: a data packet the caller already counted against the upload cap; anything
+    /// else (hellos, acks, keepalives) is control, counted here and never held.
+    fn put(&mut self, to: SocketAddr, plain: &[u8], now: Instant, paid: bool) {
         let p = seal(&self.out, &self.cid_out, self.pn, plain);
         self.pn += 1;
+        let n = p.len() + crate::pace::UDP_OVERHEAD;
+        if !paid {
+            self.up.control(crate::pace::on_lan(&to.ip()), n, now);
+        }
+        self.sent_bytes += n as u64;
         self.outbox.push((to, p));
         self.last_send = now;
         self.sent_pkts += 1;
+    }
+
+    /// Whether a data packet of `chunk_len` may go to `to` now: the path's own pacing, then the upload cap (urgent:
+    /// a control frame's chunk, counted but never held). Counts it when it may.
+    fn may_send(&mut self, to: SocketAddr, chunk_len: usize, urgent: bool, now: Instant) -> bool {
+        let n = Self::wire(10 + chunk_len);
+        let lan = crate::pace::on_lan(&to.ip());
+        if urgent {
+            self.up.control(lan, n, now);
+            return true;
+        }
+        if self.pace_credit < 1.0 || !self.up.bulk(lan, n, now) {
+            return false;
+        }
+        self.pace_credit -= 1.0;
+        true
+    }
+
+    fn refill_pace(&mut self, now: Instant) {
+        let dt = now.saturating_duration_since(self.pace_at).as_secs_f64();
+        self.pace_at = self.pace_at.max(now);
+        self.pace_credit = match self.srtt {
+            Some(s) if s > 0.0 => (self.pace_credit + dt * PACE_GAIN * self.window / s).min(PACE_BURST),
+            _ => PACE_BURST,
+        };
+    }
+
+    /// The path's base round trip: the lowest of this epoch and the last.
+    fn base_rtt(&self) -> f64 {
+        self.base.0.min(self.base.1)
     }
 
     fn fresh_pn(&mut self, pn: u64) -> bool {
@@ -302,6 +381,7 @@ impl Path {
             return false;
         }
         self.recv_pkts += 1;
+        self.recv_bytes += (pkt.len() + crate::pace::UDP_OVERHEAD) as u64;
         self.last_recv = now;
         match self.current {
             None => {
@@ -320,7 +400,7 @@ impl Path {
         match msg {
             Msg::Hello => {
                 let a = encode_ack(self.rx_next, &self.bitmap());
-                self.put(from, &a, now);
+                self.put(from, &a, now, false);
                 self.unacked = 0;
                 self.ack_at = None;
             }
@@ -356,7 +436,7 @@ impl Path {
     fn send_ack(&mut self, now: Instant) {
         if let Some(to) = self.current {
             let a = encode_ack(self.rx_next, &self.bitmap());
-            self.put(to, &a, now);
+            self.put(to, &a, now, false);
         }
         self.unacked = 0;
         self.ack_at = None;
@@ -375,16 +455,35 @@ impl Path {
         }
         // Chunks still queued (never sent) can't be acked; drop those below next all the same.
         let mut sample: Option<(Instant, f64)> = None;
+        // The window grows only while it is in use (not while the cap or pacing keep the path below it): otherwise it
+        // would grow without end on an application-limited path and then burst when the limit lifts.
+        let used = (self.inflight.len() as f64) >= self.window.floor() / 2.0;
+        // Nor while the round trip says a queue is building (QUEUE_DELAY over the base): then it yields below.
+        let queued = self.srtt.is_some_and(|s| s > self.base_rtt() + QUEUE_DELAY);
         for s in &acked {
             if let Some(c) = self.inflight.remove(s) {
                 if c.sends == 1 && sample.is_none_or(|(t, _)| c.first > t) {
                     sample = Some((c.first, now.duration_since(c.first).as_secs_f64()));
                 }
-                self.window = if self.window < 256.0 { self.window + 1.0 } else { self.window + 16.0 / self.window };
-                self.window = self.window.min(WINDOW_MAX);
+                if used && !queued {
+                    self.window = if self.window < 256.0 { self.window + 1.0 } else { self.window + 16.0 / self.window };
+                    self.window = self.window.min(WINDOW_MAX);
+                }
             }
         }
         if let Some((_, r)) = sample {
+            if now.duration_since(self.base.2) >= BASE_EPOCH {
+                self.base = (f64::INFINITY, self.base.0, now);
+            }
+            self.base.0 = self.base.0.min(r);
+            let base = self.base_rtt();
+            let rtt = self.srtt.unwrap_or(r);
+            // Both this sample and the smoothed round trip it makes: one late ack (a busy receiver) is no queue.
+            let smooth = self.srtt.map_or(r, |s| 0.875 * s + 0.125 * r);
+            if r.min(smooth) > base + QUEUE_DELAY && self.window > WINDOW_START && self.last_yield.is_none_or(|t| now.duration_since(t).as_secs_f64() >= rtt) {
+                self.window = (self.window * YIELD_BY).max(WINDOW_START);
+                self.last_yield = Some(now);
+            }
             match self.srtt {
                 None => {
                     self.srtt = Some(r);
@@ -438,14 +537,15 @@ impl Path {
         if self.queue.len() + self.inflight.len() + n > MAX_QUEUE {
             return false;
         }
+        let urgent = plain.len() <= crate::pace::CONTROL_MAX;
         let mut chunks = plain.chunks(CHUNK).peekable();
         if plain.is_empty() {
-            self.queue.push_back((self.next_seq, false, Vec::new()));
+            self.queue.push_back((self.next_seq, false, Vec::new(), true));
             self.next_seq += 1;
         }
         while let Some(c) = chunks.next() {
             let more = chunks.peek().is_some();
-            self.queue.push_back((self.next_seq, more, c.to_vec()));
+            self.queue.push_back((self.next_seq, more, c.to_vec(), urgent));
             self.next_seq += 1;
         }
         self.pump(now);
@@ -457,11 +557,17 @@ impl Path {
         if self.down.is_some() {
             return;
         }
+        self.refill_pace(now);
         while (self.inflight.len() as f64) < self.window.floor() {
-            let Some((seq, more, data)) = self.queue.pop_front() else { break };
+            let Some((_, _, data, urgent)) = self.queue.front() else { break };
+            let (len, urgent) = (data.len(), *urgent);
+            if !self.may_send(to, len, urgent, now) {
+                break; // paced: the hub's next tick (or the next ack) goes on
+            }
+            let (seq, more, data, _) = self.queue.pop_front().unwrap();
             let d = encode_data(seq, more, &data);
-            self.put(to, &d, now);
-            self.inflight.insert(seq, Sent { more, data, first: now, last: now, sends: 1 });
+            self.put(to, &d, now, true);
+            self.inflight.insert(seq, Sent { more, urgent, data, first: now, last: now, sends: 1 });
         }
     }
 
@@ -489,7 +595,7 @@ impl Path {
                     }
                 }
                 for t in to {
-                    self.put(t, b"H", now);
+                    self.put(t, b"H", now, false);
                 }
             }
         }
@@ -508,18 +614,26 @@ impl Path {
             }
         }
         if let Some(to) = self.current {
+            self.refill_pace(now);
             for seq in redo {
-                let c = self.inflight.get_mut(&seq).unwrap();
+                let c = &self.inflight[&seq];
                 if c.sends >= MAX_SENDS {
                     self.down = Some("no acks".into());
                     return;
                 }
+                // A resend is held by pacing and the cap like a first send (it waits for a later tick; its timer
+                // doesn't move, so it is still due then). A loss still halves the window below.
+                lost = true;
+                let (len, urgent) = (c.data.len(), c.urgent);
+                if !self.may_send(to, len, urgent, now) {
+                    break;
+                }
+                let c = self.inflight.get_mut(&seq).unwrap();
                 c.sends += 1;
                 c.last = now;
                 let d = encode_data(seq, c.more, &c.data);
-                self.put(to, &d, now);
+                self.put(to, &d, now, true);
                 self.resends += 1;
-                lost = true;
             }
         }
         if lost {
@@ -534,7 +648,7 @@ impl Path {
             if now.duration_since(self.last_send) >= KEEPALIVE {
                 if let Some(to) = self.current {
                     let a = encode_ack(self.rx_next, &self.bitmap());
-                    self.put(to, &a, now);
+                    self.put(to, &a, now, false);
                 }
             }
             let quiet = now.duration_since(self.last_recv);
@@ -576,7 +690,7 @@ impl Path {
     /// Every chunk not acknowledged yet (sent or queued), in order: what goes "late" over TCP.
     pub fn leftovers(&self) -> Vec<(u64, bool, Vec<u8>)> {
         let mut v: Vec<(u64, bool, Vec<u8>)> = self.inflight.iter().map(|(s, c)| (*s, c.more, c.data.clone())).collect();
-        v.extend(self.queue.iter().cloned());
+        v.extend(self.queue.iter().map(|(s, m, c, _)| (*s, *m, c.clone())));
         v.sort_by_key(|x| x.0);
         v
     }
@@ -696,6 +810,8 @@ impl Hub {
     fn run(self: Arc<Hub>) {
         let mut buf = vec![0u8; 2048];
         let mut last_tick = Instant::now();
+        // Which path ticks first goes round, so under the upload cap no path always takes the tokens first.
+        let mut first = 0usize;
         loop {
             if Arc::strong_count(&self) == 1 {
                 return; // nobody holds the hub any more
@@ -732,7 +848,12 @@ impl Hub {
             }
             if last_tick.elapsed() >= Duration::from_millis(5) {
                 last_tick = Instant::now();
-                let cells: Vec<Arc<Cell>> = self.paths.lock().unwrap().values().cloned().collect();
+                let mut cells: Vec<Arc<Cell>> = self.paths.lock().unwrap().values().cloned().collect();
+                if !cells.is_empty() {
+                    first = first.wrapping_add(1);
+                    let k = first % cells.len();
+                    cells.rotate_left(k);
+                }
                 for c in cells {
                     let mut g = c.p.lock().unwrap();
                     let was_down = g.down.is_some();
@@ -758,6 +879,18 @@ impl Hub {
 pub fn send_on(hub: &Hub, c: &Cell, plain: &[u8], wait: Duration) -> bool {
     let end = Instant::now() + wait;
     let mut g = c.p.lock().unwrap();
+    // Under the upload cap a bulk frame first waits for the path's queue to come down (BULK_BACKLOG), so what is
+    // queued after it (pings, tips, answers) isn't stuck behind a long queue. Never longer than `wait`, and never a
+    // reason to fail: past it the frame is queued as before.
+    if plain.len() > crate::pace::CONTROL_MAX && g.up.capped() {
+        while g.down.is_none() && g.queue.len() >= BULK_BACKLOG {
+            let now = Instant::now();
+            if now >= end {
+                break;
+            }
+            g = c.cv.wait_timeout(g, (end - now).min(Duration::from_millis(5))).unwrap().0;
+        }
+    }
     loop {
         if g.down.is_some() {
             return false;
@@ -864,6 +997,9 @@ impl crate::transport::Transport for Stream {
             return Ok(true);
         }
         self.fill(d)
+    }
+    fn paced(&self) -> bool {
+        true
     }
 }
 
@@ -1133,6 +1269,125 @@ mod tests {
         let mut out: Vec<(SocketAddr, Vec<u8>)> = (0..1000).map(|_| (to[0], vec![0u8; 8])).collect();
         hub.knock_budget(&mut out, t + Duration::from_secs(1));
         assert_eq!(out.len(), KNOCKS_PER_SEC as usize);
+    }
+
+    fn public_pair(now: Instant, up_a: Arc<crate::pace::Up>) -> (Path, Path, SocketAddr, SocketAddr) {
+        let (mut a, mut b, _, _) = pair(now);
+        let aa: SocketAddr = "1.0.0.1:1000".parse().unwrap();
+        let ba: SocketAddr = "1.0.0.2:2000".parse().unwrap();
+        a.up = up_a;
+        b.up = Arc::new(crate::pace::Up::new(0));
+        a.current = Some(ba);
+        b.current = Some(aa);
+        a.confirmed = true;
+        b.confirmed = true;
+        (a, b, aa, ba)
+    }
+
+    /// A large window goes out a few packets at a time through the round trip, not all at once.
+    #[test]
+    fn a_window_goes_out_paced_not_in_one_burst() {
+        let t0 = Instant::now();
+        let (mut a, _, _, _) = public_pair(t0, Arc::new(crate::pace::Up::new(0)));
+        a.srtt = Some(0.1);
+        a.window = 512.0;
+        assert!(a.send_frame(&vec![1u8; CHUNK * 400], t0));
+        assert!(a.outbox.len() <= PACE_BURST as usize, "first burst {}", a.outbox.len());
+        let mut sent = a.outbox.len();
+        a.outbox.clear();
+        for i in 1..=20u64 {
+            a.tick(t0 + Duration::from_millis(5 * i));
+            assert!(a.outbox.len() <= PACE_BURST as usize + 1, "tick {i}: {}", a.outbox.len());
+            sent += a.outbox.len();
+            a.outbox.clear();
+        }
+        // 1.5 windows a round trip is ~770 packets in 100 ms: the burst limit per 5 ms tick (10) is what holds it here.
+        assert!((150..=220).contains(&sent), "{sent} in 100 ms");
+        assert_eq!(a.inflight.len(), sent);
+    }
+
+    /// Under the cap a path's data goes at the cap's rate; its acks (control) go whatever the cap says, so what
+    /// comes the other way isn't slowed.
+    #[test]
+    fn the_cap_holds_bulk_but_not_acks() {
+        let t0 = Instant::now();
+        let up = Arc::new(crate::pace::Up::new(800_000)); // 100 KB/s
+        let (mut a, mut b, aa, ba) = public_pair(t0, up.clone());
+        for _ in 0..12 {
+            assert!(a.send_frame(&vec![7u8; 60_000], t0));
+        }
+        for _ in 0..40 {
+            assert!(b.send_frame(&vec![9u8; 30_000], t0));
+        }
+        let (mut a_data, mut got_a, mut got_b) = (0usize, 0usize, 0usize);
+        let mut net: Vec<(Instant, bool, SocketAddr, Vec<u8>)> = Vec::new();
+        let mut now = t0;
+        for _ in 0..2000 {
+            now += Duration::from_millis(1);
+            a.tick(now);
+            b.tick(now);
+            for (_, p) in a.outbox.drain(..) {
+                if p.len() > HEADER + 16 + BITMAP + 9 {
+                    a_data += p.len() + crate::pace::UDP_OVERHEAD;
+                }
+                net.push((now + Duration::from_millis(20), true, aa, p));
+            }
+            for (_, p) in b.outbox.drain(..) {
+                net.push((now + Duration::from_millis(20), false, ba, p));
+            }
+            let (ready, rest): (Vec<_>, Vec<_>) = net.drain(..).partition(|x| x.0 <= now);
+            net = rest;
+            for (_, to_b, from, p) in ready {
+                if to_b { b.on_packet(from, &p, now) } else { a.on_packet(from, &p, now) };
+            }
+            while b.take_frame().is_some() {
+                got_b += 1;
+            }
+            while a.take_frame().is_some() {
+                got_a += 1;
+            }
+        }
+        // 2 s at 100 KB/s for all a sent, its acks to b (control, ~100 KB here) included: never much over 200 KB, and
+        // its data had the rest.
+        assert!(a.sent_bytes <= 200_000 + 30_000 && a.sent_bytes >= 150_000, "a sent {} bytes in 2 s", a.sent_bytes);
+        assert!(a_data >= 50_000, "a sent {a_data} bytes of data");
+        assert!((1..4).contains(&got_b), "{got_b} of a's frames");
+        // b's 1.2 MB (uncapped) all arrived: a's acks were never held.
+        assert_eq!(got_a, 40);
+        assert!(up.held.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        assert!(a.down.is_none() && b.down.is_none());
+    }
+
+    /// Round trips well over the path's base (a queue building at a router) shrink the window instead of growing it.
+    #[test]
+    fn the_window_yields_to_queueing_delay() {
+        let rounds = |rtt_ms: u64| -> f64 {
+            let t0 = Instant::now();
+            let (mut a, _, _, _) = public_pair(t0, Arc::new(crate::pace::Up::new(0)));
+            a.window = 200.0;
+            let mut t = t0;
+            let mut seq = 0u64;
+            // First a round at 40 ms: the base.
+            for (i, ms) in std::iter::once(40).chain(std::iter::repeat_n(rtt_ms, 6)).enumerate() {
+                let from = seq;
+                for _ in 0..150 {
+                    a.inflight.insert(seq, Sent { more: false, urgent: false, data: Vec::new(), first: t, last: t, sends: 1 });
+                    seq += 1;
+                }
+                t += Duration::from_millis(ms);
+                for s in from..seq {
+                    a.on_ack(s + 1, &[0u8; BITMAP], t);
+                }
+                if i == 0 {
+                    assert!(a.window > 200.0, "grows at the base");
+                }
+            }
+            a.window
+        };
+        let calm = rounds(45);
+        let queued = rounds(400);
+        assert!(calm > 200.0, "{calm}");
+        assert!(queued < 200.0 * 0.85 * 0.85 && queued >= WINDOW_START, "{queued}");
     }
 
     #[test]

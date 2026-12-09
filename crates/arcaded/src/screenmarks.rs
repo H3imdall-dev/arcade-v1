@@ -491,7 +491,7 @@ pub fn on_frame(node: &Node, from: &str, h: &Value) {
     let sealing = sealers();
     let took = heard().take(&node.id_hex(), from, h, now(), &|r| arcade_mesh::canon::verify_json(r, &["sig"], "node", b""), &|n| sealing.contains(n));
     if took == Ok(true) {
-        node.mesh_outbox.lock().unwrap().push(h.clone());
+        node.mesh_outbox.lock().unwrap().push_from(h.clone(), Some(from));
     }
 }
 

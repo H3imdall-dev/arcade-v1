@@ -8,6 +8,7 @@
 mod accountsvc;
 mod heldlock;
 mod cpu;
+mod upload;
 mod largeblob;
 mod webui;
 mod rulecheck;
@@ -571,6 +572,8 @@ fn main() {
         .unwrap_or_else(arcade_local::default_home);
     // How much of the computer the arcade takes (balanced by default), before any other thread starts.
     cpu::start(&home);
+    // The upload cap (8 Mbit/s by default; Options or mesh.upload_set), before any link sends.
+    upload::start(&home);
     let mesh = !args.iter().any(|a| a == "--no-mesh");
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let mesh_port: Option<u16> = match opt("--mesh-port").map(|v| v.parse::<u16>().unwrap_or_else(|_| fail_start(&format!("--mesh-port {v}: give a port number")))) {

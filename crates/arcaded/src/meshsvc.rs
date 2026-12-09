@@ -1193,7 +1193,7 @@ pub fn serve(node: &Node, link: &mut Link, addr: &str) -> Result<(), LinkError> 
     // V1.0: what each installed chain and index costs on disk here (existing arcades ignore it).
     let mut last_sz = std::time::Instant::now();
     let mut last_hold = std::time::Instant::now();
-    link.send(&crate::shares::hold_frame(node))?;
+    link.send(&crate::shares::hold_for_links(node))?;
     if let Some(sz) = crate::sizes::frame(node) {
         link.send(&Frame::new(sz))?;
     }
@@ -1324,7 +1324,7 @@ fn serve_loop(
             run_bytes = 0;
             // Queued frames: every link sends every frame once (those still in the ring).
             let pending: Vec<Value> = {
-                let (v, next) = node.mesh_outbox.lock().unwrap().since_budget(*sent_outbox, crate::crvia::TURN_BYTES);
+                let (v, next) = node.mesh_outbox.lock().unwrap().since_budget_for(*sent_outbox, crate::crvia::TURN_BYTES, peer);
                 *sent_outbox = next;
                 v
             };
@@ -1367,7 +1367,7 @@ fn serve_loop(
                 *last_me = std::time::Instant::now();
             }
             if last_hold.elapsed() > Duration::from_secs(crate::shares::every().clamp(20, 120)) {
-                link.send(&crate::shares::hold_frame(node))?;
+                link.send(&crate::shares::hold_for_links(node))?;
                 *last_hold = std::time::Instant::now();
             }
             if last_sz.elapsed() > Duration::from_secs(3600) {

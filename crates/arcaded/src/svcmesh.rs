@@ -365,7 +365,7 @@ fn set_offer(node: &Node, service: &str, gen: u64, body: &Value) -> Result<(), S
 }
 
 /// Another arcade's offer: kept and passed on when signed and newer.
-fn on_offer(node: &Node, h: &Value) {
+fn on_offer(node: &Node, from: &str, h: &Value) {
     let (Some(s), Some(o)) = (h["s"].as_str().filter(|s| name_ok(s)), h["o"].as_str().filter(|o| crate::udpsvc::is_hex(o, 64))) else { return };
     if o == node.id_hex() || h["body"].to_string().len() > MAX_OFFER || !arcade_mesh::canon::verify_json(h, &["sig"], "o", b"") {
         return;
@@ -388,7 +388,7 @@ fn on_offer(node: &Node, h: &Value) {
     }
     st.offers.insert(k, h.clone());
     drop(st);
-    node.mesh_outbox.lock().unwrap().push(h.clone());
+    node.mesh_outbox.lock().unwrap().push_from(h.clone(), Some(from));
 }
 
 /// Fresh offers with a body, of one service or all, ours first.
@@ -446,7 +446,7 @@ fn asm() -> &'static Mutex<HashMap<(String, u64), Asm>> {
 /// An `sv` frame over a link from `peer` that isn't an answer to us (crvia takes those).
 pub fn on_frame(node: &Node, peer: &str, f: &Frame) {
     match f.head["op"].as_str().unwrap_or("") {
-        "offer" => on_offer(node, &f.head),
+        "offer" => on_offer(node, peer, &f.head),
         "q" => on_piece(node, peer, f),
         "lane" => crate::svclane::peer_takes(peer, f.head["can"] != false, f.head["sh"] == true, f.head["bulk"] == true),
         _ => {}

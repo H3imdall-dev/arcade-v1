@@ -1,6 +1,7 @@
 pub mod bk;
 pub mod canon;
 pub mod link;
+pub mod pace;
 pub mod random;
 pub mod stun;
 pub mod transport;

@@ -917,7 +917,7 @@ pub fn link_frame() -> Option<Value> {
 pub fn on_frame(node: &Node, from: &str, h: &Value) {
     let took = heard().take(&node.id_hex(), from, h, arcade_app::now());
     if took == Ok(true) {
-        node.mesh_outbox.lock().unwrap().push(h.clone());
+        node.mesh_outbox.lock().unwrap().push_from(h.clone(), Some(from));
     }
 }
 

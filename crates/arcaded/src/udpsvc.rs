@@ -1563,7 +1563,7 @@ pub fn status(node: &Node) -> Value {
                     let g = c.p.lock().unwrap();
                     v["remote"] = json!(g.current.map(|a| a.to_string()));
                     v["rtt_ms"] = json!(g.rtt_ms().map(|r| (r * 10.0).round() / 10.0));
-                    v["packets"] = json!({"sent": g.sent_pkts, "recv": g.recv_pkts, "resent": g.resends});
+                    v["packets"] = json!({"sent": g.sent_pkts, "recv": g.recv_pkts, "resent": g.resends, "sent_bytes": g.sent_bytes, "recv_bytes": g.recv_bytes});
                     v["down"] = json!(g.down);
                 }
                 v
@@ -1599,7 +1599,7 @@ pub fn status(node: &Node) -> Value {
             l["frames_out"] = json!(p.frames_out);
             l["frames_in"] = json!(p.frames_in);
             l["late_out"] = json!(p.late_out);
-            l["packets"] = json!({"sent": g.sent_pkts, "recv": g.recv_pkts, "resent": g.resends});
+            l["packets"] = json!({"sent": g.sent_pkts, "recv": g.recv_pkts, "resent": g.resends, "sent_bytes": g.sent_bytes, "recv_bytes": g.recv_bytes});
             l["age_s"] = json!(g.age(Instant::now()).as_secs());
             l["down"] = json!(g.down);
         }
