@@ -285,8 +285,45 @@ struct Fees {
 struct Paid {
     month: String,
     units: u64,
+    /// What this arcade sent through each relay this month, as last saved: the bill is checked against it, so a
+    /// restart mustn't forget it (2026-12-08: after an update the ThinkPad counted ~0 sent, called Ashburn's fair bill
+    /// for 6.5 GB "more than this arcade sent", never paid, and was cut off from every arcade it reached through it).
+    #[serde(default)]
+    sent: BTreeMap<String, u64>,
     #[serde(skip)]
     loaded: bool,
+    #[serde(skip)]
+    saved: Option<Instant>,
+    /// When "not paying" was last logged, per relay (once an hour, not every round).
+    #[serde(skip)]
+    warned: HashMap<String, Instant>,
+}
+
+/// This month's bytes sent per relay after a start: what was saved before it plus what was counted since (the file is
+/// read once, at the first payment round).
+fn carry_sent(sent_via: &mut HashMap<String, (String, u64)>, saved: &BTreeMap<String, u64>, month: &str) {
+    for (relay, n) in saved {
+        let v = sent_via.entry(relay.clone()).or_default();
+        if v.0 != month {
+            *v = (month.to_string(), 0);
+        }
+        v.1 = v.1.saturating_add(*n);
+    }
+}
+
+/// What `sent_via` holds for `month`, as Paid saves it.
+fn sent_of(sent_via: &HashMap<String, (String, u64)>, month: &str) -> BTreeMap<String, u64> {
+    sent_via.iter().filter(|(_, v)| v.0 == month).map(|(r, v)| (r.clone(), v.1)).collect()
+}
+
+fn save_paid(node: &Node, paid: &mut Paid) {
+    if let Ok(t) = serde_json::to_string(&*paid) {
+        let tmp = paid_file(node).with_extension("json.new");
+        if std::fs::write(&tmp, t).is_ok() {
+            let _ = std::fs::rename(&tmp, paid_file(node));
+        }
+    }
+    paid.saved = Some(Instant::now());
 }
 
 type Keys = ([u8; 32], [u8; 32]);
@@ -1150,11 +1187,22 @@ fn pay_due(node: &Node, st: &mut G) -> Vec<(String, String, u64)> {
             st.paid = p;
         }
         st.paid.loaded = true;
+        if st.paid.month == this_month() {
+            let G { sent_via, paid, .. } = &mut *st;
+            carry_sent(sent_via, &paid.sent, &paid.month);
+        }
     }
     let m = this_month();
     if st.paid.month != m {
         st.paid.month = m.clone();
         st.paid.units = 0;
+        st.paid.sent.clear();
+    }
+    // The bytes sent through relays, saved every minute or so when they changed.
+    let now_sent = sent_of(&st.sent_via, &m);
+    if now_sent != st.paid.sent && st.paid.saved.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+        st.paid.sent = now_sent;
+        save_paid(node, &mut st.paid);
     }
     let cap = pay_cap(node);
     let mut due = Vec::new();
@@ -1176,7 +1224,10 @@ fn pay_due(node: &Node, st: &mut G) -> Vec<(String, String, u64)> {
         let free = b["free_mb"].as_u64().unwrap_or(0).saturating_mul(1_000_000);
         let fair = (sent.saturating_sub(free) as f64 * price as f64 / 1e9) * BILL_SLACK + coins(MIN_PAY) * arcade_arc::params::COIN as f64;
         if month_charged as f64 > fair {
-            eprintln!("relay: {}'s bill ({} ARCADE this month) is more than this arcade sent through it: not paying", short(relay), coins(month_charged));
+            if st.paid.warned.get(relay).is_none_or(|t| t.elapsed() > Duration::from_secs(3_600)) {
+                eprintln!("relay: {}'s bill ({} ARCADE this month) is more than this arcade sent through it ({} MB): not paying", short(relay), coins(month_charged), sent / 1_000_000);
+                st.paid.warned.insert(relay.clone(), Instant::now());
+            }
             continue;
         }
         if st.paid.units + amount > cap {
@@ -1195,9 +1246,9 @@ fn pay(node: &Node, relay: &str, to: &str, amount: u64) {
         Ok((txid, fee)) => {
             let mut st = g().lock().unwrap();
             st.paid.units += amount;
-            if let Ok(t) = serde_json::to_string(&st.paid) {
-                let _ = std::fs::write(paid_file(node), t);
-            }
+            let m = this_month();
+            st.paid.sent = sent_of(&st.sent_via, &m);
+            save_paid(node, &mut st.paid);
             st.ctl.entry(relay.to_string()).or_default().push_back(rl(json!({"op": "paid", "txid": txid})));
             drop(st);
             let _ = node.app.event("mesh", &format!("paid relay {} {} ARCADE (fee {}): {txid}", short(relay), coins(amount), coins(fee)));
@@ -1410,6 +1461,28 @@ pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What was sent through a relay this month outlives a restart (the bill is checked against it), and last month's
+    /// count doesn't carry into this one.
+    #[test]
+    fn bytes_sent_through_relays_survive_a_restart() {
+        let m = this_month();
+        let mut p = Paid { month: m.clone(), units: 56_000_000, ..Default::default() };
+        let mut before: HashMap<String, (String, u64)> = HashMap::new();
+        before.insert("ashburn".into(), (m.clone(), 6_500_000_000));
+        before.insert("old".into(), ("1999-01".into(), 9));
+        p.sent = sent_of(&before, &m);
+        assert_eq!(p.sent.len(), 1, "only this month's");
+        let back: Paid = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        // A fresh start: a few bytes counted since, then the saved count carried in.
+        let mut after: HashMap<String, (String, u64)> = HashMap::new();
+        after.insert("ashburn".into(), (m.clone(), 1_000));
+        carry_sent(&mut after, &back.sent, &m);
+        assert_eq!(after["ashburn"].1, 6_500_001_000);
+        // An old file (no "sent") still reads.
+        let old: Paid = serde_json::from_str(r#"{"month":"2026-12","units":56000000}"#).unwrap();
+        assert!(old.sent.is_empty());
+    }
 
     #[test]
     fn dialable_anywhere_leaves_out_home_addresses() {
