@@ -236,7 +236,9 @@ pub fn overview(node: &Node) -> Value {
     let hold = crate::shares::hold_frame(node).head;
     let mut mine = Vec::new();
     for (net, v) in hold["chains"].as_object().into_iter().flatten() {
-        let Some(p) = by_net(net) else { continue };
+        // The coins it keeps, and the ARCADE chain it runs (not among the coins: by_net doesn't know it, and the
+        // home tab left it off this arcade's own card although the hold names it and other arcades' cards show it).
+        let Some(p) = by_net(net).or_else(|| crate::arcsvc::defined().filter(|p| p.net == net.as_str())) else { continue };
         let copies: Vec<Value> = held.iter().filter(|c| c["net"] == *net).map(|c| json!({"fam": c["fam"], "cp": c["cp"], "bytes": c["bytes"]})).collect();
         mine.push(json!({"key": p.key, "name": p.name, "tip": v["h"], "mode": v["mode"], "home": p.chain_no == node.params.chain_no,
                          "indexes": v["ix"], "borrowed": crate::borrow::is_borrowed(p.key), "copies": copies}));
