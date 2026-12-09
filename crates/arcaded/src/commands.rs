@@ -103,6 +103,9 @@ cmds! {
     "mweb.pegin" Wallet "chain, amount, from?, send?" "Move the wallet's own Litecoin into its MWEB address (a peg-in): amount litoshis from the wallet's addresses on the chain (from: one of them), arriving less the MWEB fee. send: true signs and hands it to the chain's peers, otherwise it is only built and shown with its fees.";
     "mesh.name_set" Admin "name" "Set the public name other arcades may dial this arcade by (wss://host/mesh or host:port, a host name): shared with every link, so networks that reach only names can find it. \"\" clears it.";
     "mesh.relay" Read "" "Relayed links: whether this arcade relays links for others, its month's traffic limit and cap on links, what it has passed this month and today, the links it passes now, and this arcade's own links through relays.";
+    "mesh.upload" Read "" "The upload cap: megabits a second (default 8; 0 = no cap), what this arcade sent over the last minute to the internet and to the home network (not held to the cap), and how often bulk waited for it. Control traffic (acks, keepalives, pings, ARCADE tips and proofs: any frame up to 4.4 KB) is never held.";
+    "mesh.upload_set" Admin "mbit" "Set the upload cap in megabits a second (0 = no cap, else 0.25 to 100000), kept across restarts and in force at once: one cap over every mesh link and UDP path, lending and serving included. Bulk waits for it and UDP paths are paced; control traffic and the home network are never held. ARCADE_UPLOAD_MBIT overrides it.";
+    "mesh.traffic" Read "peer?" "Who takes the bandwidth: per linked arcade (node id prefix and @tag) and per frame kind (\"sh hold\", \"mp\", \"ac tip\", \"cr a\"...), kilobytes a second out and in over the last minute and megabytes since the start, biggest first; the kinds over all arcades; and mesh.upload. peer: only arcades whose id or @tag starts with it.";
     "mesh.relay_set" Admin "on?, limit_gb?, max_links?, price_per_gb?, free_mb?, pay_to?, pay_on?, pay_cap?" "Relay mesh links between arcades that can't reach each other (end-to-end encrypted: the relay sees only sealed bytes). Off by default; limit_gb is the month's traffic limit (default 50), max_links the links passed at once (default 32); price_per_gb (ARCADE, default 0: free) and free_mb (a month per arcade, default 100) are the usage fee, paid to pay_to (any ARCADE address; default this arcade's wallet, and no price without one). pay_on (on unless set false) and pay_cap (ARCADE a month, default 1) let this arcade pay relays that charge, so it keeps its relayed links past a relay's free allowance.";
     "svc.attach" Local "service" "API socket only: attach a helper program for a service; the connection then carries its requests (docs/MODELS-APP.md).";
     "svc.offers" Read "service?" "Services offered over the mesh: each arcade's offer, its @tag, public name, pay_to, link state and out_of_reach (couldn't be linked lately).";
@@ -768,6 +771,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("manifest", "string", "A manifest's id: a repository's git manifest blob (64 hex), or a matrix collection's manifest (the id of the item or inscription that holds it)."),
     ("map", "string", "A map name."),
     ("max_links", "integer", "Most links at once."),
+    ("mbit", "number", "Megabits a second (0 = no cap)."),
     ("mb", "integer|string", "Size in MB (0 or \"off\": none)."),
     ("me", "boolean", "Also say what this wallet did."),
     ("media", "array", "Media inscriptions."),

@@ -577,6 +577,20 @@
     <p class="warn" id="o-cpu-warn" hidden><b>Unthrottled</b> lets the arcade use every core, up to 100% of the CPU while chains sync. Recommended only for machines dedicated to running an arcade.</p>
     <p class="msg" id="o-cpu-msg"></p>
 
+    <h2 id="o-up">How much of your internet upload the arcade uses</h2>
+    <div class="grid">
+      <div class="card"><div class="k">Upload cap</div><div class="v" id="o-up-cap">—</div></div>
+      <div class="card"><div class="k">Sending now</div><div class="v" id="o-up-now">—</div></div>
+      <div class="card"><div class="k">To your home network</div><div class="v" id="o-up-lan">—</div></div>
+    </div>
+    <div class="row">At most <input type="number" id="o-up-mbit" min="0" step="0.5" style="width:6em"> Mbit/s <button id="o-up-set">Set</button>
+      <button class="small" id="o-up-off">No cap</button></div>
+    <p class="opt">One cap over everything the arcade sends to other arcades: links, lending blocks and chain copies, relaying. 8 Mbit/s by default. Set it to about half of your connection's upload speed (a speed test shows it) so the other people and devices on your router stay fast; 0 or No cap for a server. Small messages (acknowledgements, pings, ARCADE blocks' news) always go at once, and what goes to this computer or your home network isn't counted.</p>
+    <details id="o-up-who"><summary>Who takes the bandwidth</summary>
+      <ul class="opt" id="o-up-list"></ul>
+    </details>
+    <p class="msg" id="o-up-msg"></p>
+
     <details class="adv" id="o-adv">
     <summary>Advanced options <small>relays, welcomes, system info, browser access</small></summary>
     <h2>Relay links for other arcades</h2>

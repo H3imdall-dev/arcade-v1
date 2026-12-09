@@ -358,6 +358,40 @@ $("o-cpu-level").addEventListener("change", async (e) => {
   setTimeout(() => { delete $("o-cpu-msg").dataset.kept; refreshCpu(); }, 4000);
 });
 
+// The upload cap (mesh.upload / mesh.upload_set) and who takes the bandwidth (mesh.traffic), 2026-12-09.
+async function refreshUpload() {
+  let u;
+  try { u = await api("mesh.upload"); } catch (e) { say("o-up-msg", e.message, true); return; }
+  $("o-up-cap").textContent = u.capped ? `${u.cap_mbit} Mbit/s` : "no cap";
+  $("o-up-now").textContent = `${u.sent_mbit} Mbit/s` + (u.capped && u.held ? ", holding back" : "");
+  $("o-up-lan").textContent = `${u.sent_lan_mbit} Mbit/s`;
+  if (document.activeElement !== $("o-up-mbit")) $("o-up-mbit").value = u.cap_mbit;
+  if (u.from_env && !$("o-up-msg").dataset.kept) say("o-up-msg", "Set by ARCADE_UPLOAD_MBIT on this computer: a change here is kept for when that is unset.");
+  if ($("o-up-who").open) refreshTraffic();
+}
+async function refreshTraffic() {
+  let t;
+  try { t = await api("mesh.traffic"); } catch (e) { return; }
+  const rows = t.peers.filter((p) => p.out_kbps + p.in_kbps > 0).slice(0, 12).map((p) => {
+    const who = p.tag ? `@${p.tag}` : p.peer.slice(0, 12);
+    const top = p.kinds.slice(0, 3).filter((k) => k.out_kbps + k.in_kbps > 0).map((k) => `${k.kind} ${k.out_kbps}/${k.in_kbps}`).join(", ");
+    return h("li", {}, `${who}: ${p.out_kbps} KB/s out, ${p.in_kbps} KB/s in` + (top ? ` (${top})` : ""));
+  });
+  $("o-up-list").replaceChildren(...(rows.length ? rows : [h("li", {}, t.last_secs ? "Nothing sent or read in the last minute." : "Counting: look again in a minute.")]));
+}
+$("o-up-who").addEventListener("toggle", () => { if ($("o-up-who").open) refreshTraffic(); });
+async function setUpload(mbit) {
+  try {
+    const r = await api("mesh.upload_set", { mbit });
+    $("o-up-msg").dataset.kept = "1";
+    say("o-up-msg", r.from_env ? r.note : (mbit > 0 ? `Upload held to ${mbit} Mbit/s.` : "No upload cap."));
+  } catch (e) { say("o-up-msg", e.message, true); }
+  setTimeout(() => { delete $("o-up-msg").dataset.kept; }, 4000);
+  refreshUpload();
+}
+$("o-up-set").addEventListener("click", () => setUpload(Math.max(0, Number($("o-up-mbit").value) || 0)));
+$("o-up-off").addEventListener("click", () => setUpload(0));
+
 // Welcoming new arcades (faucet.newcomers / faucet.welcome_set): automatic welcomes and their amount.
 async function refreshWelcomeOpts() {
   try {
@@ -405,6 +439,7 @@ $("o-def-set").addEventListener("click", async () => {
 async function refreshOptions() {
   refreshDefaultCoin();
   refreshCpu();
+  refreshUpload();
   refreshScreening();
   refreshDisk();
   refreshRelay();

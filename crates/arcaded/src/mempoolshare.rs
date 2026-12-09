@@ -451,10 +451,15 @@ pub fn tick(node: &Node, peer: &str, link: &mut Link) -> Result<(), LinkError> {
         r.cursors.insert(peer.to_string(), (r.next, now));
         (fresh, out)
     });
+    // The chains the peer has, as its last hold says (None: no hold heard from it yet: every chain). A transaction of
+    // a chain it doesn't have is dropped there unread (on_frame: `keeps`), so it isn't sent (2026-12-09: every
+    // installed chain's transactions went to every link as hex).
+    let has: Option<Vec<String>> = node.holds.lock().unwrap().get(peer).map(|(_, v)| v.as_object().map(|o| o.keys().filter(|k| !k.starts_with('_')).cloned().collect()).unwrap_or_default());
+    let wanted = |net: &str| has.as_ref().is_none_or(|h| h.iter().any(|k| k == net));
     if fresh {
         let mut all: Vec<&'static ChainParams> = vec![node.params];
         all.extend(node.extra.lock().unwrap().values().map(|r| r.params));
-        for p in all.into_iter().filter(|p| keeps(node, p)) {
+        for p in all.into_iter().filter(|p| keeps(node, p) && wanted(p.net)) {
             let mut pool = node.chain.mempool(p.chain_no).unwrap_or_default();
             // Oldest first, so parents arrive before their children.
             pool.sort_by_key(|x| x.0);
@@ -463,7 +468,7 @@ pub fn tick(node: &Node, peer: &str, link: &mut Link) -> Result<(), LinkError> {
             }
         }
     }
-    for f in out {
+    for f in out.into_iter().filter(|f| wanted(f["net"].as_str().unwrap_or(""))) {
         link.send(&Frame::new(f))?;
     }
     Ok(())

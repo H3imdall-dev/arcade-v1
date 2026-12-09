@@ -21,6 +21,11 @@ pub trait Transport: Send {
     /// Wait up to `d` for something to read, without consuming it (so a later recv never
     /// starts mid-frame). The read timeout is left at `d`; the caller sets it back.
     fn wait_readable(&mut self, d: Duration) -> io::Result<bool>;
+    /// Whether what this transport sends is held to the upload cap further down (a UDP path's packets, a relayed
+    /// link's pieces on the relay's own link), so the link doesn't count it again (crate::pace).
+    fn paced(&self) -> bool {
+        false
+    }
 }
 
 fn peek_tcp(s: &TcpStream, d: Duration) -> io::Result<bool> {
