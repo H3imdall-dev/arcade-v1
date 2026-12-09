@@ -543,8 +543,54 @@ pub fn handle_with(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     }
     if let Ok(v) = out.as_mut() {
         pin(node, cmd, req, v);
+        if cmd == "explorer.address" && req["history"] != false {
+            settle_known(node, req, v);
+        }
     }
     out
+}
+
+/// explorer.address, whoever answered it: a balance given is known; none given (no Addresses index here or on the
+/// mesh, a lender not answering, rows still being built) is null, with `known: false` and why (crate::balknown),
+/// never a 0 or a missing field a client reads as one. tx_count likewise.
+pub(crate) fn settle_known(node: &Node, req: &Value, v: &mut Value) {
+    if !v.is_object() || v.get("address").is_none() {
+        return;
+    }
+    let p = match req["chain"].as_str() {
+        Some(k) => crate::chains::find(k),
+        None => Some(node.params),
+    };
+    if v["balance"].is_u64() {
+        v["known"] = json!(true);
+        if let Some(o) = v.as_object_mut() {
+            o.remove("unknown_code");
+            o.remove("unknown_why");
+        }
+        // Counted here as of a copy behind the network (paused, say): how far behind, beside its as_of.
+        if v["_mesh"].is_null() && v["mesh_parts"]["addresses"].is_null() {
+            if let Some(b) = p.and_then(|p| crate::balknown::of_wallet(node, p).fields().get("behind_by").cloned()) {
+                v["behind_by"] = b;
+            }
+        }
+        return;
+    }
+    v["balance"] = Value::Null;
+    if !v["tx_count"].is_u64() {
+        v["tx_count"] = Value::Null;
+    }
+    v["known"] = json!(false);
+    if v["unknown_why"].is_string() {
+        return;
+    }
+    let k = p.map(|p| crate::balknown::of_wallet(node, p)).and_then(|k| k.unknown);
+    let (code, why) = match k {
+        // The chain's own reason (paused, not installed, its index off...).
+        Some((code, why)) => (code.to_string(), why),
+        None => ("no_index".to_string(), v["note"].as_str().map(|n| n.trim_end_matches('.').to_string()).unwrap_or_else(|| "no Addresses index here or on the mesh answered for this address".into())),
+    };
+    v["unknown_code"] = json!(code);
+    v["unknown_why"] = json!(why);
 }
 
 /// The tip an answer on `p` was counted against, and where it came from (ARCADE #25): this arcade's own copy
@@ -2251,16 +2297,25 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
             let txid = x.node.chain.txids_by_t12(x.p, t12).ok().and_then(|v| v.first().copied());
             json!({"height": h, "time": block_time(x, u64::from(*h)), "txid": txid.map(|t| t.to_hex()), "received": recv, "sent": sent})
         }).collect();
-        v["balance"] = json!(x.node.chain.balance_for_script(c, &script).map_err(e)?);
+        // Rows still waiting to be built (a copy far behind, or the index just turned on): the balance and count aren't
+        // known (crate::balknown), so none is given: an arcade keeping the index is asked, else it shows as not known.
+        let building = x.node.chain.addresses_pending(c).unwrap_or(false) && !crate::borrow::is_borrowed(x.p.key);
+        if !building {
+            v["balance"] = json!(x.node.chain.balance_for_script(c, &script).map_err(e)?);
+        }
         // With the pool taken in, as the Wallet counts it (ARCADE #15): shown when the pool touches the address.
-        if let Some(f) = crate::sitesvc::wallet_figures(x.node, x.p, std::slice::from_ref(&script)).filter(|f| f.leaving > 0 || f.arriving > 0) {
+        if let Some(f) = crate::sitesvc::wallet_figures(x.node, x.p, std::slice::from_ref(&script)).filter(|f| !building && (f.leaving > 0 || f.arriving > 0)) {
             v["pending"] = json!({"balance": f.balance, "arriving": f.arriving, "leaving": f.leaving,
                                   "waiting": f.waiting.iter().map(|(id, r, s)| json!({"txid": id.to_hex(), "received": r, "spent": s})).collect::<Vec<_>>()});
         }
-        v["tx_count"] = json!(hist.len());
+        if !building {
+            v["tx_count"] = json!(hist.len());
+        }
         v["history"] = json!(rows);
-        if x.node.chain.addresses_pending(c).unwrap_or(false) {
-            v["note"] = json!(format!("The Addresses index for {} is still being built, so this history and balance may be incomplete.", x.p.name));
+        if building {
+            v["note"] = json!(format!("The Addresses index for {} is still being built, so this history may be incomplete and the balance isn't known yet.", x.p.name));
+            v["unknown_code"] = json!("index_building");
+            v["unknown_why"] = json!(format!("the Addresses index of {} is still being built here", x.p.name));
         }
     } else {
         v["note"] = json!(format!("Balance and history need the Addresses index for {}; add it in Chains & Coins.", x.p.name));
@@ -2474,7 +2529,8 @@ fn tag_page(x: &Ctx, t: &str, own_chain: bool) -> R {
     let mut addrs: Vec<(String, String)> = addrs.into_iter().map(|(a, w)| (a, w.to_string())).collect();
     addrs.extend(imported);
     let list: Vec<Value> = addrs.iter().map(|(a, why)| {
-        let bal = if x.has("addresses") { address::script_for_address(x.p, a).and_then(|sc| x.node.chain.balance_for_script(x.c(), &sc).ok()) } else { None };
+        // (Rows still being built: not known, null.)
+        let bal = if x.has("addresses") && !x.node.chain.addresses_pending(x.c()).unwrap_or(false) { address::script_for_address(x.p, a).and_then(|sc| x.node.chain.balance_for_script(x.c(), &sc).ok()) } else { None };
         json!({"address": a, "why": why, "balance": bal})
     }).collect();
     // "chain": the chain the tag is held on (its namespace), so an arcade asking about one chain's tag can tell.

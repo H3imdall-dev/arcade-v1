@@ -486,8 +486,8 @@ async function drawLinks(ch) {
   $("w-links").replaceChildren(...(links.length ? links : [null]).map((l) => {
     const tr = document.createElement("tr");
     if (!l) { const td = document.createElement("td"); td.colSpan = 4; td.className = "note"; td.textContent = "None on this chain yet."; tr.append(td); return tr; }
-    for (const [text, cls] of [[l.address], ["@" + l.tag], [l.balance == null ? "not installed" : coins(l.balance), "num"]]) {
-      const td = document.createElement("td"); td.textContent = text; if (cls) td.className = cls; tr.append(td);
+    for (const [text, cls] of [[l.address], ["@" + l.tag], [balKnown(l) ? coins(l.balance) : balNotKnown(l, ch.name), "num"]]) {
+      const td = document.createElement("td"); td.append(text); if (cls) td.className = cls; tr.append(td);
     }
     const td = document.createElement("td"); const b = document.createElement("button"); b.textContent = "Remove";
     b.addEventListener("click", async () => {
@@ -568,9 +568,12 @@ async function refreshWallet() {
       return { id: "own:" + k.index, own: true, index: k.index, address: ak ? ak.address : k.address, legacy: ak ? ak.legacy : k.legacy, tag: k.tag,
         balance: k.balance, pending: k.pending || 0, kinds, akind: ak || null,
         confirmed: k.confirmed, free: k.free, pendingCoins: k.pending_coins || 0, waiting: k.waiting || [], dropped: k.dropped || [],
+        // Not known (common.js balNotKnown): why, what to do, and what this arcade's own copy last read.
+        known: k.known, unknown_why: k.unknown_why, unknown_code: k.unknown_code, last_known: k.last_known, as_of: k.as_of, behind_by: k.behind_by,
         label: k.tag ? "@" + k.tag : k.index ? `This arcade's wallet · address ${k.index}` : "This arcade's wallet" };
     }),
     ...imps.filter((w) => w.chain === ch.key).map((w) => ({ id: "imp:" + w.address, own: false, address: w.address, balance: w.balance, name: w.name,
+      known: w.known, unknown_why: w.unknown_why, unknown_code: w.unknown_code,
       kind: w.kind, addr_kind: w.addr_kind, spendable: w.spendable_here !== false, kinds: [],
       label: `${w.name || "Imported"} · ${shortAddr(w.address)}` })),
   ];
@@ -655,8 +658,11 @@ function drawCard(ch) {
   const tk = TICKERS[ch.key] || ch.name;
   $("w-logo").replaceChildren(coinLogo(ch.key, ch.name, "span", "wl-logo"));
   $("w-who").textContent = w.own ? (w.tag ? "@" + w.tag : "This arcade's wallet") : `${w.name || "Imported wallet"} · imported ${w.kind === "phrase" ? "from words" : "key"}`;
-  $("w-bal").textContent = w.balance == null ? "—" : coinNum(w.balance);
-  $("w-unit").textContent = tk;
+  // Not known: "not known" in grey with why and what to do, never a 0 or a dash read as one.
+  const unknown = !balKnown(w);
+  if (unknown) $("w-bal").replaceChildren(balNotKnown(w, ch.name));
+  else $("w-bal").textContent = coinNum(w.balance);
+  $("w-unit").textContent = unknown ? "" : tk;
   // A borrowed chain: its trust colour beside the balance (red adds its note below), from the
   // status refreshWallet loaded. Kept here: a plain green dot; borrowed: its colour and count.
   const st = W.stKey === ch.key ? W.st : null;
@@ -666,7 +672,10 @@ function drawCard(ch) {
   const ddOn = w.own && w.index === 0 && isDD(ch.key) && W.dd && !W.dd.error && !W.dd.note;
   const sub = [];
   if (st && st.borrowed && st.trust === "red" && st.trust_note) sub.push(st.trust_note);
-  if (w.balance == null) sub.push(`${ch.name} isn't installed or borrowed with addresses here: add it in Chains & Coins to see balances.`);
+  if (unknown) {
+    sub.push(balWhy(w, ch.name));
+    if (w.last_known && w.last_known.balance != null) sub.push(`last read ${coinNum(w.last_known.balance)} ${tk} at block ${num(w.last_known.as_of)}`);
+  } else if (w.behind_by > 2) sub.push(`as of block ${num(w.as_of)} (${num(w.behind_by)} behind the network)`);
   // The balance follows the mempool (wallet.keys): the blocks' figure beside it when they differ.
   if (w.confirmed != null && w.confirmed !== w.balance) sub.push(`${coinNum(w.confirmed)} ${tk} confirmed`);
   if (w.pending > 0) sub.push(`${coinNum(w.pending)} ${tk} of it arriving (in the mempool)`);
@@ -691,7 +700,7 @@ function drawCard(ch) {
   // Send says which address type it spends from; the other types' coins only when asked.
   const others = ak ? w.kinds.filter((k) => k.id !== ak.id && k.balance > 0) : [];
   $("w-from").hidden = !ak;
-  if (ak) $("w-from").textContent = `Sends from your ${ak.label} address ${shortAddr(ak.address)} (${ak.balance == null ? "—" : coinNum(ak.balance)} ${tk}); change comes back to it.`;
+  if (ak) $("w-from").textContent = `Sends from your ${ak.label} address ${shortAddr(ak.address)} (${ak.balance == null ? "not known" : coinNum(ak.balance) + " " + tk}); change comes back to it.`;
   $("w-allkinds-row").hidden = !others.length;
   if (!others.length) $("w-allkinds").checked = false;
   // Coin control's list of coins follows the wallet, address type and chain picked (coinctl.js).
@@ -885,6 +894,8 @@ function drawPane(ch) {
       h("span", { class: "ic " + (t.dropped ? "" : t.net >= 0 ? "in" : "out") }, t.dropped ? "×" : t.net >= 0 ? "↓" : "↑"),
       h("div", { class: "mid" }, h("div", {}, (t.net >= 0 ? "Received" : "Sent") + (t.dropped ? " (didn't go through)" : "")), h("div", { class: "s" }, `${t.time ? new Date(t.time * 1000).toLocaleString() + " · " : ""}${where(t)} · ${t.txid}`)),
       h("span", { class: "amt " + (t.net >= 0 && !t.dropped ? "in" : "") }, t.dropped ? h("s", {}, (t.net >= 0 ? "+" : "−") + coins(Math.abs(t.net), ch.key)) : (t.net >= 0 ? "+" : "−") + coins(Math.abs(t.net), ch.key)))))
+      // Nothing read, and the address not known (a lender not answering, an index still being built): not "no activity".
+      : v.known === false ? h("div", { class: "x-empty" }, h("span", { class: "bal-unknown" }, "Activity not known yet"), h("span", { class: "bal-why" }, balWhy(v, ch.name)))
       : h("div", { class: "x-empty" }, v.history ? "No activity yet." : "Activity needs the Addresses index for this chain (Chains & Coins)."));
   } else if (W.tab === "tokens") {
     // Dogecoin: DRC-20 | Dunes (docs/DUNES.md), the choice kept while the app runs.
@@ -1670,7 +1681,11 @@ $("w-review").addEventListener("click", async () => {
   } catch (e) {
     // "not enough coins: have X, need Y" in satoshis -> in the coin.
     const m = e.message.match(/have (\d+), need (\d+)/);
-    const text = m ? `Not enough ${TICKERS[ch.key] || "coins"}: you have ${coins(+m[1], ch.key)}, this needs ${coins(+m[2], ch.key)} (the amount and its fee).` : e.message;
+    // The wallet's balance not known here: the coins it could read were too few, which isn't "you have too little".
+    const unk = !balKnown(w) || /can't tell your whole balance/.test(e.message);
+    const text = !m ? e.message
+      : unk ? `Can't tell whether you have enough ${TICKERS[ch.key] || "coins"}: this arcade reads only ${coins(+m[1], ch.key)} of yours now, and this needs ${coins(+m[2], ch.key)} (the amount and its fee). ${balWhy(w, ch.name)}`
+      : `Not enough ${TICKERS[ch.key] || "coins"}: you have ${coins(+m[1], ch.key)}, this needs ${coins(+m[2], ch.key)} (the amount and its fee).`;
     msg(sm, text + (dogeLike ? " Also: D... addresses look the same on DigiByte and Dogecoin, so make sure whoever you're paying uses DigiByte." : ""), "bad");
   }
 });

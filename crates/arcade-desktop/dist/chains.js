@@ -77,7 +77,13 @@
     // Red only: what the problem is (other levels say it in the dot's tooltip).
     if (borrowed && bc.trust === "red" && bc.trust_note) { const w = document.createElement("div"); w.className = "bw"; w.textContent = bc.trust_note; info.append(w); }
     else if (bc.mismatch) { const w = document.createElement("div"); w.className = "bw"; w.textContent = bc.mismatch; info.append(w); }
-    const bal = document.createElement("div"); bal.className = "bb"; bal.textContent = borrowed ? coinAmt(bc.balance, c.key) : "";
+    const bal = document.createElement("div"); bal.className = "bb";
+    // Not known (no lender answering, the coin scan not done...): grey "not known" and why, never a 0 (common.js).
+    if (borrowed && balKnown(bc)) bal.textContent = coinAmt(bc.balance, c.key);
+    else if (borrowed) {
+      bal.append(balNotKnown(bc, c.name));
+      const w = document.createElement("div"); w.className = "bal-why"; w.textContent = "Your balance: " + balWhy(bc, c.name); info.append(w);
+    }
     const act = document.createElement("div"); act.className = "ba";
     if (!c.installed && bc.key) {
       const sw = document.createElement("label"); sw.className = "sw";

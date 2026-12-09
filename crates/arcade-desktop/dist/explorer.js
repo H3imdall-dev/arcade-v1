@@ -682,9 +682,11 @@
       kv([["Address", h("span", { class: "mono" }, a.address)],
         a.pending ? ["Balance", h("span", {}, coins(a.pending.balance), h("span", { class: "faint" }, ` · ${coins(a.balance)} confirmed`
           + (a.pending.arriving ? ` · ${coins(a.pending.arriving)} arriving` : "") + (a.pending.leaving ? ` · ${coins(a.pending.leaving)} leaving` : "") + " (in the mempool)"))]
-          : a.balance != null && ["Balance", coins(a.balance)],
+          : a.balance != null ? ["Balance", a.behind_by > 2 ? h("span", {}, coins(a.balance), h("span", { class: "faint" }, ` · as of block ${fmt(a.as_of && a.as_of.height)}, ${fmt(a.behind_by)} behind the network`)) : coins(a.balance)]
+          // Not known (no Addresses index here or on the mesh, a lender not answering...): grey, why and what to do.
+          : a.known === false && ["Balance", balNotKnown(a, chain.name, true)],
         a.pending && ["Waiting transactions", h("span", {}, ...a.pending.waiting.flatMap((t, i) => [i ? ", " : "", link(short(t.txid, 8, 6), "tx", t.txid)]))],
-        a.tx_count != null && ["Transactions", fmt(a.tx_count)],
+        a.tx_count != null ? ["Transactions", fmt(a.tx_count)] : a.known === false && ["Transactions", balNotKnown(a, chain.name)],
         a.inscription_count != null && ["Inscriptions held", fmt(a.inscription_count)]]),
       a.tokens && a.tokens.length ? h("div", {}, h("h2", { class: "x-h2" }, "Tokens"), table([["Tick"], ["Balance", 1], ["Transferable", 1]],
         a.tokens.map((t) => ({ go: () => go("token", t.tick), cells: [[h("b", {}, t.tick)], [units(t.overall, t.dec), 1], [units(t.transferable, t.dec), 1]] })))) : "",
@@ -873,7 +875,7 @@
     const t = await xapi("explorer.tag", { chain: chain.key, tag: arg });
     const body = t.addresses.length
       ? table([["Address"], ["Why"], ["Balance", 1]], t.addresses.map((a) => ({ go: () => go("address", a.address),
-          cells: [[h("span", { class: "mono" }, a.address)], [a.why], [a.balance == null ? "—" : coins(a.balance), 1]] })))
+          cells: [[h("span", { class: "mono" }, a.address)], [a.why], [a.balance == null ? balNotKnown({ unknown_code: "no_index", unknown_why: `the Addresses index of ${chain.name} isn't read here` }, chain.name) : coins(a.balance), 1]] })))
       : h("div", { class: "x-empty" }, `@${t.tag} hasn't published any ${chain.name} address in their profile. Their @tag lives on Pepecoin testnet at ${t.home_address}.`);
     return h("div", {}, crumbs("@tags", "@" + t.tag), head("@" + t.tag, h("span", { class: "chip arc" }, `claimed at block ${fmt(t.claimed_at)}`)),
       t.profile && (t.profile.name || t.profile.bio) ? h("p", { class: "x-note" }, [t.profile.name, t.profile.bio, t.profile.url].filter(Boolean).join(" · ")) : "",

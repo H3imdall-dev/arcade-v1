@@ -254,6 +254,9 @@ pub struct Run {
     pub stop: AtomicBool,
     pub state: Mutex<String>,
     pub scan: Mutex<String>,
+    /// The coin scan covered the addresses watched now, at the floor followed now: the coins older than the floor are
+    /// read. Until then the wallet's figures on this chain are not known (crate::balknown), never a 0.
+    pub scan_done: AtomicBool,
 }
 
 #[derive(Default)]
@@ -955,7 +958,7 @@ fn tips_split(key: &str, ours: u64) -> Option<String> {
 
 /// About how many seconds a block of the chain takes, only to size the tip gaps below:
 /// 60 s unless the chain is known to be faster or slower.
-fn nominal_block_secs(key: &str) -> u64 {
+pub(crate) fn nominal_block_secs(key: &str) -> u64 {
     match key {
         "btc" | "btctest" => 600,
         "ltc" | "ltctest" | "ltcregtest" | "arc" => 150,
@@ -1698,6 +1701,16 @@ pub fn borrowed_keys() -> Vec<String> {
     ST.runs.lock().unwrap().keys().cloned().collect()
 }
 
+/// What a coin scan was made for: the scripts watched, in order.
+fn watched_digest(w: &[Watched]) -> String {
+    hex::encode(arcade_chain::hash::sha256d(&w.iter().flat_map(|x| x.script.clone()).collect::<Vec<u8>>()).0)
+}
+
+/// Whether the state's coin scan covers the scripts watched now (`digest`) at its floor now.
+fn scan_covers(st: &Value, digest: &str) -> bool {
+    st["scan"]["set"] == json!(digest) && st["scan"]["floor"] == st["floor"]
+}
+
 fn follow(node: Arc<Node>, p: &'static ChainParams, run: Arc<Run>) {
     let set = |s: String| *run.state.lock().unwrap() = s;
     // Chains start together: spread their first coin scans out a little.
@@ -1739,10 +1752,10 @@ fn follow(node: Arc<Node>, p: &'static ChainParams, run: Arc<Run>) {
             }
         }
         // Coins older than the floor: the lender's coin scan, once per watched set and floor.
+        let digest = watched_digest(&w);
         if !more && arcade_app::now() >= next_scan {
             if let Some(st) = state(&node, p.key) {
-                let digest = hex::encode(arcade_chain::hash::sha256d(&w.iter().flat_map(|x| x.script.clone()).collect::<Vec<u8>>()).0);
-                if st["scan"]["set"] != json!(digest) || st["scan"]["floor"] != st["floor"] {
+                if !scan_covers(&st, &digest) {
                     let note = match coinscan(&node, p, &w) {
                         Ok(Scan::Done(n)) => {
                             let mut st = state(&node, p.key).unwrap_or(st);
@@ -1763,6 +1776,7 @@ fn follow(node: Arc<Node>, p: &'static ChainParams, run: Arc<Run>) {
                 }
             }
         }
+        run.scan_done.store(state(&node, p.key).is_some_and(|st| scan_covers(&st, &digest)), Ordering::Relaxed);
         // Forget unconfirmed transactions nobody confirmed for a day.
         if let Some(m) = ST.pool.lock().unwrap().get_mut(p.key) {
             let cut = arcade_app::now().saturating_sub(86_400);
@@ -2363,12 +2377,77 @@ pub fn balance(node: &Node, p: &ChainParams, script: &[u8]) -> Option<u64> {
     if !is_borrowed(p.key) {
         return None;
     }
-    // Behind its headers with no lender's reading of the coins above the tip yet: not known (never a 0 it can't stand by).
-    if behind(node, p).is_some_and(|b| b["lent"] != true) {
+    // Behind its headers with no lender's reading of the coins above the tip yet, or the coins older than the floor not
+    // read yet (no coin scan, no lender answering): not known (never a 0 it can't stand by; crate::balknown says why).
+    if coins_unknown(node, p).is_some() {
         return None;
     }
     let hs = hex::encode(script);
     Some(seen_rows(node, p.key).iter().filter(|(_, c)| c["sp"].is_null() && c["s"] == hs.as_str()).map(|(_, c)| c["v"].as_u64().unwrap_or(0)).sum())
+}
+
+/// Why the wallet's coins on a borrowed chain aren't known now: (a short code, the words), None when they are (as far
+/// as the followed tip). Not known: nothing read yet, no lender answering, the coin scan of the coins older than the
+/// floor not done for the addresses watched now, or (the ARCADE chain) behind its headers with no lender's reading.
+pub fn coins_unknown(node: &Node, p: &ChainParams) -> Option<(&'static str, String)> {
+    let run = ST.runs.lock().unwrap().get(p.key).cloned()?;
+    // Every lender failing lately (or none at all): what the last one said. (Asked only when something isn't known.)
+    let failing = || {
+        let ls = lenders(node, p);
+        if ls.is_empty() {
+            Some(format!("no arcade lends {} now", p.name))
+        } else if ls.iter().all(|l| recent_fails(l) > 0) {
+            let last = ls.iter().find_map(|l| ST.health.lock().unwrap().get(l).map(|h| h.last_err.clone()).filter(|e| !e.is_empty()));
+            Some(format!("no lender answered{}", last.map(|e| format!(" ({e})")).unwrap_or_default()))
+        } else {
+            None
+        }
+    };
+    let Some(st) = state(node, p.key) else {
+        return Some(match failing() {
+            Some(f) => ("lender", f),
+            None => ("starting", "no block has been read from a lender yet".to_string()),
+        });
+    };
+    if let Some(b) = behind(node, p).filter(|b| b["lent"] != true) {
+        return Some(("behind", format!("its copy is at block {} of {} and no lender has read your coins above it yet", b["tip"], b["headers"])));
+    }
+    if !run.scan_done.load(Ordering::Relaxed) {
+        let note = run.scan.lock().unwrap().clone();
+        let floor = st["floor"].as_u64().map(|f| f.to_string()).unwrap_or_else(|| "?".into());
+        let said = if note.is_empty() { String::new() } else { format!(" ({note})") };
+        return Some(match failing() {
+            Some(f) => ("lender", format!("your coins older than block {floor} come from a lender's coin scan, and {f}{said}")),
+            None => ("scan", format!("your coins older than block {floor} come from a lender's coin scan, not done yet{said}")),
+        });
+    }
+    None
+}
+
+/// The best height lenders told of a borrowed chain lately (None: none told).
+pub fn told_top(key: &str) -> Option<u32> {
+    let cut = arcade_app::now().saturating_sub(3600);
+    ST.tips.lock().unwrap().get(key).and_then(|m| m.values().filter(|(_, at)| *at >= cut).map(|(h, _)| *h as u32).max())
+}
+
+/// Whether every lender of a borrowed chain failed lately (or none lends it).
+pub fn lenders_failing(node: &Node, p: &ChainParams) -> bool {
+    let ls = lenders(node, p);
+    ls.is_empty() || ls.iter().all(|l| recent_fails(l) > 0)
+}
+
+/// Tests: say whether the coin scan is done for a borrowed chain.
+#[cfg(test)]
+pub(crate) fn scan_done_for_test(key: &str, done: bool) {
+    if let Some(r) = ST.runs.lock().unwrap().get(key) {
+        r.scan_done.store(done, Ordering::Relaxed);
+    }
+}
+
+/// Tests: the borrow state of a chain (its floor and tip), as `connect` keeps it.
+#[cfg(test)]
+pub(crate) fn put_state_for_test(node: &Node, key: &str, st: &Value) {
+    node.app.store.write(|w| w.put(arcade_app::META, &k(key, "st"), st.to_string().as_bytes())).unwrap();
 }
 
 /// Coins a script can spend now on a borrowed chain: confirmed, mature, not spent by a waiting
@@ -2431,9 +2510,12 @@ pub fn coins(node: &Node, key: &str) -> R {
     let bal: u64 = rows.iter().filter(|c| c["spent_by"].is_null()).map(|c| c["value"].as_u64().unwrap_or(0)).sum();
     let t = trust_rec(node, p.key);
     let late = behind(node, p);
-    let bal = if late.as_ref().is_some_and(|b| b["lent"] != true) { Value::Null } else { json!(bal) };
-    Ok(json!({"chain": p.key, "balance": bal, "behind": late, "coins": rows, "unconfirmed": unconfirmed, "trust": t["trust"], "trust_note": t["note"], "trust_hosts": t["hosts"],
-              "addresses": w.iter().map(|x| x.address.clone()).collect::<Vec<_>>(), "unit": crate::explorer::unit(p)}))
+    // Not known now (crate::balknown: no lender answering, the coin scan not done, behind): null with the why.
+    let known = crate::balknown::of_wallet(node, p);
+    let mut v = json!({"chain": p.key, "balance": known.figure(Some(bal)), "behind": late, "coins": rows, "unconfirmed": unconfirmed, "trust": t["trust"], "trust_note": t["note"], "trust_hosts": t["hosts"],
+              "addresses": w.iter().map(|x| x.address.clone()).collect::<Vec<_>>(), "unit": crate::explorer::unit(p)});
+    known.put(&mut v, true);
+    Ok(v)
 }
 
 // ---------------- sending ----------------
@@ -2747,6 +2829,7 @@ pub fn status(node: &Node, key: &str) -> Option<Value> {
         }
     };
     let w = watched(node, p);
+    let known = crate::balknown::of_wallet(node, p);
     let bal: u64 = w.iter().filter_map(|x| balance(node, p, &x.script)).sum();
     // What a send can spend now (as ledger.write_chains counts it): confirmed, mature, not spent by a waiting
     // transaction; waiting change not counted (ARCADE #25: the two figures differed with no word why).
@@ -2777,7 +2860,10 @@ pub fn status(node: &Node, key: &str) -> Option<Value> {
     Some(json!({"key": p.key, "name": p.name, "installed": false, "borrowed": true, "home": false, "mode": "borrowed", "indexes": [],
                 "state": run.state.lock().unwrap().clone(), "overall": if top == 0 { 0.0 } else { (tip as f64 * 100.0 / top as f64).min(100.0) },
                 "stages": stages, "tip": tip, "floor": st["floor"], "trust": t["trust"], "trust_note": t["note"], "trust_hosts": t["hosts"], "lenders": lenders_v, "mismatch": mismatch, "scan": scan,
-                "balance": bal, "spendable": spendable_now,
+                // Not known now: null with the why (crate::balknown), never a 0.
+                "balance": known.figure(Some(bal)), "spendable": known.figure(Some(spendable_now)),
+                "known": known.known(), "unknown_code": known.unknown.as_ref().map(|u| u.0), "unknown_why": known.unknown.as_ref().map(|u| u.1.clone()),
+                "as_of": known.as_of, "behind_by": known.fields().get("behind_by").cloned(),
                 "balance_counts": "confirmed coins not yet spent in a block; waiting (mempool) transactions are not counted",
                 "spendable_counts": "confirmed, mature coins less those waiting transactions spend; waiting change not counted",
                 "source": if crate::arcsvc::defined().is_some_and(|d| d.chain_no == p.chain_no) && crate::arcsvc::runs(p) { "borrowed (installed copy catching up)" } else { "borrowed" },
@@ -2943,11 +3029,18 @@ fn x_addr(node: &Node, p: &'static ChainParams, a: &str) -> R {
                 Ok(v)
             }
             Err(why) => {
+                // No balance key: an arcade keeping the Addresses index is asked (crate::explorer), else it shows as not
+                // known with this why, never a 0.
                 v["note"] = json!(format!("{} is borrowed here and no lender's address index answered for this address ({why}).", p.name));
+                v["unknown_code"] = json!("lender");
+                v["unknown_why"] = json!(format!("{} is borrowed here and no lender's address index answered for this address ({why})", p.name));
                 Ok(v)
             }
         };
     }
+    // This wallet's own address, its coins not known now (no lender answering, the coin scan not done): no balance or
+    // count (an arcade keeping the index may give them), the history read so far, and why.
+    let known = crate::balknown::of_wallet(node, p);
     let hs = hex::encode(&script);
     let rows: Vec<(OutPoint, Value)> = seen_rows(node, p.key).into_iter().filter(|(_, c)| c["s"] == hs.as_str()).collect();
     let mut hist: Vec<Value> = Vec::new();
@@ -2958,8 +3051,13 @@ fn x_addr(node: &Node, p: &'static ChainParams, a: &str) -> R {
         }
     }
     hist.sort_by_key(|h| std::cmp::Reverse(h["height"].as_u64().unwrap_or(0)));
-    v["balance"] = json!(rows.iter().filter(|(_, c)| c["sp"].is_null()).map(|(_, c)| c["v"].as_u64().unwrap_or(0)).sum::<u64>());
-    v["tx_count"] = json!(hist.len());
+    if known.known() {
+        v["balance"] = json!(rows.iter().filter(|(_, c)| c["sp"].is_null()).map(|(_, c)| c["v"].as_u64().unwrap_or(0)).sum::<u64>());
+        v["tx_count"] = json!(hist.len());
+    } else if let Some((code, why)) = &known.unknown {
+        v["unknown_code"] = json!(code);
+        v["unknown_why"] = json!(why);
+    }
     v["history"] = json!(hist.into_iter().take(50).collect::<Vec<_>>());
     v["note"] = json!(format!("Borrowed: coins from block {} on as they arrive, older ones from a lender's coin scan (each checked).", state(node, p.key).map(|s| s["floor"].clone()).unwrap_or(Value::Null)));
     Ok(v)
@@ -3651,6 +3749,60 @@ mod tests {
             // A reorg takes both away.
             assert!(super::disconnect(&t.node, p).is_ok());
         }
+    }
+
+    /// Node 2, 12-09: Luckycoin borrowed, its one lender timing out, the coin scan never done: wallet.keys said 0 and
+    /// explorer.address 0 with tx_count 0. Not known now: null with why, until the scan is done.
+    #[test]
+    fn a_borrowed_wallet_is_not_known_until_read() {
+        use arcade_chain::{Hash256, OutPoint};
+        use serde_json::{json, Value};
+        let t = crate::sitesvc::tests::setup();
+        let p = super::by_key("lky").unwrap();
+        let addr = arcade_ledger::address::base58check(p.p2pkh_version, &[7; 20]);
+        let script = arcade_ledger::address::p2pkh_script(&[7; 20]);
+        std::env::set_var("ARCADE_BORROW_WATCH", format!("lky:{addr}"));
+        super::mark_for_test(p.key, true);
+        let run = || {
+            // Nothing read, nobody lending.
+            let (code, why) = super::coins_unknown(&t.node, p).unwrap();
+            assert_eq!(code, "lender", "{why}");
+            assert_eq!(super::balance(&t.node, p, &script), None);
+            let k = crate::balknown::of_wallet(&t.node, p);
+            assert!(k.unknown.as_ref().unwrap().1.starts_with("Luckycoin is borrowed here and no arcade lends Luckycoin"), "{k:?}");
+            // Blocks read from the floor on, one coin of ours in them; the coin scan of the older ones not done.
+            super::put_state_for_test(&t.node, p.key, &json!({"floor": 1_214_000, "tip": 1_214_020}));
+            let op = OutPoint { txid: Hash256([5; 32]), vout: 0 };
+            t.node.app.store.write(|w| w.put(arcade_app::META, &super::k_c(p.key, &op), json!({"v": 70_000_000u64, "s": hex::encode(&script), "a": addr, "h": 1_214_010, "cb": false, "sp": null}).to_string().as_bytes())).unwrap();
+            let (code, why) = super::coins_unknown(&t.node, p).unwrap();
+            assert_eq!(code, "lender");
+            assert!(why.contains("older than block 1214000 come from a lender's coin scan"), "{why}");
+            assert_eq!(super::balance(&t.node, p, &script), None, "a part read is not the balance");
+            assert_eq!(crate::sitesvc::wallet_figures(&t.node, p, std::slice::from_ref(&script)), None);
+            let x = super::x_addr(&t.node, p, &addr).unwrap();
+            assert!(x.get("balance").is_none() && x.get("tx_count").is_none(), "{x}");
+            assert_eq!(x["unknown_code"], "lender");
+            assert_eq!(x["history"].as_array().map(|a| a.len()), Some(1), "what was read still shows");
+            let st = super::status(&t.node, p.key).unwrap();
+            assert_eq!((st["balance"].clone(), st["spendable"].clone(), st["known"].clone()), (Value::Null, Value::Null, json!(false)));
+            assert!(st["unknown_why"].as_str().unwrap().contains("coin scan"));
+            assert_eq!(super::coins(&t.node, p.key).unwrap()["balance"], Value::Null);
+            // The scan done: known, the number as read.
+            super::scan_done_for_test(p.key, true);
+            assert_eq!(super::coins_unknown(&t.node, p), None);
+            assert_eq!(super::balance(&t.node, p, &script), Some(70_000_000));
+            let k = crate::balknown::of_wallet(&t.node, p);
+            assert!(k.known());
+            assert_eq!(k.as_of, Some(1_214_020));
+            let x = super::x_addr(&t.node, p, &addr).unwrap();
+            assert_eq!((x["balance"].clone(), x["tx_count"].clone()), (json!(70_000_000u64), json!(1)));
+            let st = super::status(&t.node, p.key).unwrap();
+            assert_eq!((st["balance"].clone(), st["known"].clone(), st["as_of"].clone()), (json!(70_000_000u64), json!(true), json!(1_214_020)));
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        super::mark_for_test(p.key, false);
+        std::env::remove_var("ARCADE_BORROW_WATCH");
+        r.unwrap();
     }
 
     #[test]

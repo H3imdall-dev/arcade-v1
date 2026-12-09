@@ -739,13 +739,17 @@ pub fn write_chains_status(node: &Node) -> Value {
         // This wallet's own key on that chain (its path scheme's), the one a write there signs with.
         let addr = signing_key(node, p).ok().map(|(a, _, _)| a);
         // From this arcade's own lists only (its copy, its borrowed copy): never a lender asked while a menu waits.
-        let bal = addr.as_ref().and_then(|a| arcade_ledger::address::script_for_address(p, a)).map(|sc| {
+        // Not known now (crate::balknown): null with the why, never a 0.
+        let known = crate::balknown::of_wallet(node, p);
+        let bal = addr.as_ref().and_then(|a| arcade_ledger::address::script_for_address(p, a)).filter(|_| known.known()).map(|sc| {
             let coins = if crate::arcsvc::usable(p) { crate::claims::arc_coins(node, p, &sc) } else { coins_on(node, p, &sc) };
             coins.iter().map(|c| c.value).sum::<u64>()
         });
-        json!({"key": p.key, "name": p.name, "unit": crate::explorer::unit(p), "default": p.chain_no == def.chain_no,
+        let mut v = json!({"key": p.key, "name": p.name, "unit": crate::explorer::unit(p), "default": p.chain_no == def.chain_no,
                "test": p.key.ends_with("test"), "stalled": crate::arcsvc::usable(p) && crate::arcsvc::stalled(), "address": addr, "balance": bal, "decimals": 8,
-               "balance_counts": "confirmed, mature coins less those waiting (mempool) transactions spend; waiting change not counted"})
+               "balance_counts": "confirmed, mature coins less those waiting (mempool) transactions spend; waiting change not counted"});
+        known.put(&mut v, false);
+        v
     }).collect::<Vec<_>>())
 }
 

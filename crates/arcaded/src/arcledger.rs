@@ -861,8 +861,11 @@ pub fn a_profile(node: &Node, req: &Value) -> Result<Value, String> {
         let (_, _, sk) = sender(node, p)?;
         let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
         let have: u64 = crate::claims::arc_coins(node, p, &arcade_wallet::keys::p2pkh_script_for(&pk)).iter().map(|u| u.value).sum();
-        v["spendable"] = json!(have);
-        v["can_publish"] = json!(have >= arcade_arc::params::DUST + 100_000);
+        // Not known now (crate::balknown): null with why, and publishing isn't held back on a figure it can't stand by.
+        let known = crate::balknown::of_wallet(node, p);
+        v["spendable"] = known.figure(Some(have));
+        v["can_publish"] = json!(have >= arcade_arc::params::DUST + 100_000 || !known.known());
+        known.put(&mut v, false);
     }
     Ok(v)
 }
