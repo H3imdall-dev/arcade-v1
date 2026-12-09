@@ -269,6 +269,10 @@ cmds! {
     "token20.send" Local "chain, tick, amount, to, from?, send?" "Send PRC-20 / DRC-20 tokens from this wallet (a job: inscribe the transfer, then send it), on a chain installed or borrowed here. from: the wallet's address holding them (any of its addresses and kinds; default key 0's Legacy one): the note is inscribed to it, paid from key 0's Legacy coins.";
     "dunes.send" Local "dune, to, amount, recipients?, all?, chain?, send?, client_ref?" "Send dunes (Dogecoin; docs/DUNES.md) from this wallet's address: dune is its id (BLOCK:TX) or name; to and amount (decimal, in the dune's divisibility), or recipients: [{to, amount}] (as many as fit the 83-byte OP_RETURN Dogecoin nodes relay: 20 at most, about 10 when each amount is like 12.5 of a dune with 8 decimals, fewer for longer amounts; a list that doesn't fit is refused, saying how many do); all: true sends every unit of it to one address. Coins holding the dune that are frozen in coin control, carry or may carry an inscription, wait in the pool or aren't read by the index yet are left out (left_out: [{coin, amount, why}]). client_ref (with send): as for ledger.item_open. Output 0 the dunestone, output 1 back to this wallet (the pointer: the rest, and any other dune on the coins), one output of 0.001 DOGE per recipient, DOGE change last; checked by the index's own rules before signing (no cenotaph, nothing burned, each recipient exactly its amount). Needs the Dunes index here. send: true broadcasts, otherwise it is built and shown with its fee.";
     "dunes.sends" Read "chain?, dune?" "This wallet's dune sends (Dogecoin; docs/DUNES.md), newest first, each pending (in the pool), confirmed (with its height) or not seen (dropped or replaced); dune: only that dune's.";
+    "dunes.name_check" Public "name, chain?" "Whether a dune of this name can be etched in the next block (Dogecoin): its spaced form, ok, and why not (too short for the height, with the shortest allowed; reserved; taken).";
+    "dunes.etch" Local "name, symbol?, divisibility?, premine?, amount?, cap?, height_start?, height_end?, offset_start?, offset_end?, chain?, send?, client_ref?" "Etch a dune (Dogecoin) from this wallet: one transaction, the dunestone first, this wallet's address second (it gets the premine). amount and cap: open minting (amount per mint, number of mints), with optional start and end blocks (height_*) or blocks after the etching (offset_*). Built and shown with its fee; sent with send: true.";
+    "dunes.mint" Local "dune, per_wallet?, to?, chain?, send?, client_ref?" "Mint a dune (Dogecoin): per_wallet mints (default 1) to each address in to (a list; default this wallet), as many as the dune's mints left allow. One mint goes as one transaction; several as a split transaction (one coin per mint) and, once a block holds it, all the mints at once. Shown with its cost; started with send: true (dunes.jobs follows it).";
+    "dunes.jobs" Read "chain?" "This wallet's dune etchings and mint jobs, newest first: sent, in blocks, mints left out (the dune's mints ran out), and the dune an etching made.";
     "token20.sends" Read "" "This wallet's PRC-20 / DRC-20 send jobs and where each stands.";
     "arc.cache" Admin "mb?, clear?" "The viewer cache of ARCADE blobs: its size limit (MB), what it holds, or clear it.";
     "ledger.announce" Wallet "client_ref?" "Publish this wallet's profile (messaging key under its @tag) on the ARCADE chain.";
@@ -937,6 +941,15 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("wif", "string", "A WIF private key."),
     ("with", "array", "Indexes to keep with a chain."),
     ("wrap", "string", "How a multisig vault is held: sh, wsh or sh-wsh."),
+    ("symbol", "string", "A dune's symbol: one character (an emoji or a letter)."),
+    ("divisibility", "integer", "A dune's decimals, 0 to 38."),
+    ("premine", "string", "Amount etched straight to this wallet (decimal, in the dune's decimals)."),
+    ("cap", "integer", "Number of mints a dune's open minting allows."),
+    ("height_start", "integer", "Block from which a dune can be minted."),
+    ("height_end", "integer", "Block from which a dune can no longer be minted."),
+    ("offset_start", "integer", "Blocks after the etching from which a dune can be minted."),
+    ("offset_end", "integer", "Blocks after the etching from which a dune can no longer be minted."),
+    ("per_wallet", "integer", "Mints to each wallet listed."),
 ];
 
 /// What one command says of one parameter: (command, parameter, allowed values (comma list, "" none), default (JSON,

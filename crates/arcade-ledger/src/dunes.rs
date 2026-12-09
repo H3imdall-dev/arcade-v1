@@ -1070,6 +1070,12 @@ fn stat(db: &ChainDb, c: u16, id: u128) -> (u64, u64) {
     stat_decode(rd_get(db, c, STAT, &ck(c, &id.to_be_bytes())).as_deref())
 }
 
+/// The dune etched by transaction `txid`, if it etched one (as the index read it).
+pub fn etched_by(db: &ChainDb, c: u16, txid: &Hash256) -> Option<u128> {
+    let v = rd_get(db, c, ETCH_TX, &ck(c, &txid.0))?;
+    Some(u128::from_be_bytes(v.get(..16)?.try_into().ok()?))
+}
+
 /// Holders of a dune: the count of coins holding it (kept with each block: one read).
 pub fn holder_count(db: &ChainDb, c: u16, id: u128) -> u64 {
     stat(db, c, id).0

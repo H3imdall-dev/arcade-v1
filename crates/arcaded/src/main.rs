@@ -105,6 +105,7 @@ mod marketsvc;
 mod swaps;
 mod richlist;
 mod tokensend;
+mod dunemint;
 mod dunesend;
 mod meshview;
 mod mempoolshare;
@@ -910,6 +911,10 @@ fn main() {
         // Inscriptions longer than a mempool chain: the rest goes out as earlier pieces confirm, including after a restart.
         let n = node.clone();
         std::thread::Builder::new().name("inscriptions".into()).spawn(move || inscqueue::run(n)).unwrap();
+        {
+            let n = node.clone();
+            std::thread::Builder::new().name("dune jobs".into()).spawn(move || dunemint::run(n)).unwrap();
+        }
     }
     {
         // Doginals (ord inscriptions in pieces): the reveals that didn't fit go out as blocks take the earlier ones.
