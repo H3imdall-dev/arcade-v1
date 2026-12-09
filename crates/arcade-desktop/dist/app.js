@@ -620,6 +620,10 @@ async function refreshWallet() {
         view.inscriptions = (view.inscriptions || []).concat(o.inscriptions.filter((i) => !seen.has(i.id)).map((i) => ({ ...i, other: true })));
         view.inscription_count = (view.inscription_count || 0) + (o.inscription_count || 0);
       }
+      if (o.names) {
+        const seen = new Set((view.names || []).map((i) => i.id));
+        view.names = (view.names || []).concat(o.names.filter((i) => !seen.has(i.id)));
+      }
       if (o.arcade_items) {
         const seen = new Set((view.arcade_items || []).map((i) => i.id));
         view.arcade_items = (view.arcade_items || []).concat(o.arcade_items.filter((i) => !seen.has(i.id)));
@@ -959,6 +963,18 @@ function drawPane(ch) {
     // The notice once, above the list (or above "No tokens").
     pane.replaceChildren(subs ? subBar() : "", note && !none ? h("p", { class: "note" }, note) : "",
       list.length ? h("div", { class: "wl-rows" }, list) : h("div", { class: "x-empty" }, none || lag ? note : "No tokens in this wallet."));
+  } else if (W.tab === "names") {
+    // Names (name.doge and the like) whose claim inscription this wallet holds: "Yours" when it is the first claim of
+    // the name (the one that counts), else who claimed it first.
+    const list = (v.names || []).slice().sort((a, b) => (b.first === true) - (a.first === true) || String(a.name).localeCompare(String(b.name)));
+    const note = !v.names ? `Names aren't shown: no arcade keeping ${ch.name}'s names index answered (add it in Chains & Coins).`
+      : v.mesh_parts && v.mesh_parts.names ? `Your ${ch.name} names are shown via the mesh, from an arcade keeping the names index.` : "";
+    pane.replaceChildren(note && v.names ? h("p", { class: "note" }, note) : "",
+      list.length ? h("div", { class: "wl-rows" }, list.map((n) => h("div", { class: "wl-row click", onclick: () => openExplorer("inscription", n.id) },
+        h("span", { class: "ic" }, "@"),
+        h("div", { class: "mid" }, h("div", {}, n.name), h("div", { class: "s" }, n.first ? `Yours: the first claim of ${n.name}` : `Claimed earlier by someone else${n.held_by ? ` (${n.held_by.slice(0, 12)}…)` : ""}: this claim doesn't count`)),
+        h("span", { class: "pill" + (n.first ? " ok" : " bad") }, n.first ? "Yours" : "Not first"))))
+      : h("div", { class: "x-empty" }, !v.names ? note : "No names in this wallet. Claim one under Inscribe → Names."));
   } else {
     const ins = v.inscriptions, lins = v.ledger_inscriptions || [], its = v.arcade_items || [];
     if (!ins && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, `No NFTs shown: ${ch.name} needs its ord index here (Chains & Coins).`)); return; }

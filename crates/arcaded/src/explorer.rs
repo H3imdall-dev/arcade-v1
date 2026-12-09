@@ -886,13 +886,15 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             if cmd == "explorer.address" && v.is_object() {
                 // What this arcade doesn't keep for the address, from an arcade that keeps it:
                 // its balance and history, NFTs, tokens, and arcade ledger holdings.
-                let parts: [(&str, &[&str]); 5] = [
+                let parts: [(&str, &[&str]); 6] = [
                     ("addresses", &["balance", "tx_count", "history"]),
                     ("ord", &["inscriptions", "inscription_count", "ord_indexed_to", "ord_tip", "ord_start"]),
                     ("tokens", &["tokens", "ord_indexed_to", "ord_tip", "ord_start"]),
                     ("ledger", &["ledger_tokens", "ledger_inscriptions", "ledger_inscription_count"]),
                     // Dunes (Dogecoin, docs/DUNES.md): balances from an arcade keeping the index.
                     ("dunes", &["dunes", "dunes_indexed_to", "dunes_tip", "dunes_start"]),
+                    // Names (the Wallet's Names): the claims it holds, from an arcade keeping the names index.
+                    ("names", &["names"]),
                 ];
                 for (ix, keys) in parts {
                     if ix == "dunes" && p.key != "doge" {
@@ -2358,6 +2360,11 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
             Some(i)
         }).collect::<Vec<_>>());
         v["inscription_count"] = json!(held.len());
+    }
+    // The name claims this address holds (the Wallet's Names): each with whether it is the first claim, the one that counts.
+    if x.has("names") && want("names") {
+        let held = ord::held_by(&x.node.chain, x.p, &script).map_err(e)?;
+        v["names"] = json!(names::claims_of(&x.node.chain, c, &held));
     }
     // Items minted from launches (ARCADE chain: arcade_ledger::arcnames) this address holds: the Wallet's NFTs.
     if arcade_ledger::arcnames::runs_on(x.p) && arcade_ledger::arcnames::shown(x.p) && want("inscriptions") {
