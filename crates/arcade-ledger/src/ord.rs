@@ -1487,6 +1487,10 @@ impl Bulk for OrdIndexer {
     fn slim(&self, p: &ChainParams) -> bool {
         dialect(p) != Dialect::Ord
     }
+    /// Bitcoin-kind ord places inscriptions by every input's value (`connect_ord` reads nothing else of a prevout).
+    fn whole_values(&self, p: &ChainParams) -> bool {
+        dialect(p) == Dialect::Ord
+    }
     fn connect_sparse(&self, ctx: &SparseCtx) -> Result<()> {
         let p = ctx.params;
         if dialect(p) == Dialect::Ord {
@@ -1496,7 +1500,9 @@ impl Bulk for OrdIndexer {
             if ctx.txs.is_empty() {
                 return self.connect_ord(ctx.l, p, ctx.height, &ctx.hash, &[], &[]);
             }
-            let (blk, prevouts) = (ctx.whole)()?;
+            // Only the spent values: `connect_ord` reads no prevout's script.
+            let (blk, values) = (ctx.values)()?;
+            let prevouts: Vec<Vec<Prevout>> = values.into_iter().map(|v| v.into_iter().map(|value| Prevout { value, script: Vec::new() }).collect()).collect();
             return self.connect_ord(ctx.l, p, ctx.height, &ctx.hash, &blk.txs, &prevouts);
         }
         self.mark_packs(ctx.l, p, ctx.height)?;
