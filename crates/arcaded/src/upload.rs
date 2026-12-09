@@ -37,7 +37,26 @@ fn from_env() -> Option<f64> {
 
 /// The cap kept in `home` (the default when none is kept).
 pub fn kept(home: &Path) -> f64 {
-    std::fs::read_to_string(file(home)).ok().and_then(|s| s.trim().parse::<f64>().ok()).filter(|m| m.is_finite() && *m >= 0.0).unwrap_or(DEFAULT_MBIT)
+    kept_file(home).unwrap_or(DEFAULT_MBIT)
+}
+
+/// The cap written in `home/upload`, if any (below 0.25 counts as 0.25, as mesh.upload_set allows no less).
+fn kept_file(home: &Path) -> Option<f64> {
+    std::fs::read_to_string(file(home)).ok().and_then(|s| s.trim().parse::<f64>().ok()).filter(|m| m.is_finite() && *m >= 0.0).map(|m| if m > 0.0 { m.max(0.25) } else { 0.0 })
+}
+
+/// A relay forwards other arcades' links (16 KB pieces, bulk): under the home default its relayed links would stall.
+/// So an arcade that relays has no cap unless one was set (Options, or ARCADE_UPLOAD_MBIT). Called as the relay
+/// setting is read (crate::relaysvc::round).
+pub fn relay_default(relaying: bool) {
+    let Some(home) = HOME.get() else { return };
+    if from_env().is_some() || kept_file(home).is_some() {
+        return;
+    }
+    let want = if relaying { 0.0 } else { DEFAULT_MBIT };
+    if (cap_mbit() - want).abs() > 1e-9 {
+        apply(want);
+    }
 }
 
 fn apply(mbit: f64) {

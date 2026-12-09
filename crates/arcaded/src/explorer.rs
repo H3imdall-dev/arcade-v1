@@ -904,6 +904,9 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                             if r.get(keys[0]).is_none() {
                                 continue; // that arcade doesn't answer this part (an older version)
                             }
+                            if ix == "addresses" && r[keys[0]].is_null() {
+                                continue; // it keeps the index but can't stand by a balance now (crate::balknown)
+                            }
                             for k in keys {
                                 if !r[*k].is_null() {
                                     v[*k] = r[*k].clone();

@@ -175,8 +175,12 @@ pub(crate) fn facts(node: &Node, p: &'static ChainParams) -> Facts {
     let kept = crate::chains::kept(node, p);
     let tip = if kept { node.chain.tip(c).ok().flatten().map(|t| t.height) } else { None };
     let best = node.chain.best_header(c).ok().flatten().and_then(|h| node.chain.header(c, &h).ok().flatten()).map(|r| r.height).unwrap_or(0);
-    let offers = node.offers_for(p.key).iter().map(|o| o.3 as u32).max().unwrap_or(0);
-    let top = best.max(offers).max(crate::borrow::told_top(p.key).unwrap_or(0));
+    // Offers are what each peer says of itself (not checked against work): one peer can't make a synced copy
+    // "behind". With a checked header, it decides; without one, the second-highest offer (two peers agree it's there).
+    let mut offered: Vec<u32> = node.offers_for(p.key).iter().map(|o| o.3.min(u32::MAX as u64) as u32).collect();
+    offered.sort_unstable_by(|a, b| b.cmp(a));
+    let offers = offered.get(1).copied().unwrap_or(0);
+    let top = if best > 0 { best } else { offers.max(crate::borrow::told_top(p.key).unwrap_or(0)) };
     let borrow_tip = if borrowed { crate::borrow::tip(node, p.key) } else { None };
     Facts {
         name: p.name.to_string(),
@@ -186,7 +190,7 @@ pub(crate) fn facts(node: &Node, p: &'static ChainParams) -> Facts {
         // (Asked only when the borrowed copy is far behind: it says which.)
         lenders_failing: borrow_tip.is_some_and(|t| top > t.saturating_add(slack(p))) && crate::borrow::lenders_failing(node, p),
         kept,
-        installing: kept && (node.chain.init_active(c) || crate::coreboot::job_info(p.key).is_some()),
+        installing: kept && (node.chain.init_active(c) || crate::coreboot::job_running(p.key)),
         tip,
         paused: kept && crate::chains::is_paused(node, p),
         index_on: kept && node.chain.addresses_on(c).unwrap_or(false),

@@ -968,6 +968,7 @@ fn needed_asks(st: &G, needed: &BTreeSet<String>, now: u64) -> Vec<(String, Stri
 
 /// Every so often: ask our relays for links to arcades we can't otherwise reach.
 pub fn round(node: &Node) {
+    crate::upload::relay_default(relay_on(node));
     {
         let mut st = g().lock().unwrap();
         if st.last_round.is_some_and(|t| t.elapsed() < ROUND_EVERY) {

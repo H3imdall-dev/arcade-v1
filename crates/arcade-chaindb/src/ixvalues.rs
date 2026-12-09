@@ -109,6 +109,12 @@ impl Values {
                 self.next = self.head();
                 continue;
             }
+            // (Lengths from the file: bit rot mustn't ask for gigabytes. A block's record is far below this.)
+            const RECORD_MAX: usize = 256 << 20;
+            if raw > RECORD_MAX || packed > RECORD_MAX {
+                self.next = None;
+                return None;
+            }
             let mut p = vec![0u8; packed];
             let ok = self.r.read_exact(&mut p).is_ok();
             self.next = if ok { self.head() } else { None };

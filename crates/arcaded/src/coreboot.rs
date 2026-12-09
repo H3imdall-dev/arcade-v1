@@ -981,6 +981,11 @@ pub fn set_local_manifest(key: &str, m: Value) {
 }
 
 /// Snapshot of what the importer needs.
+/// A job that is still running (not one that failed and waits to be cancelled).
+pub fn job_running(key: &str) -> bool {
+    st().jobs.get(key).is_some_and(|j| j.phase != "failed")
+}
+
 pub fn job_info(key: &str) -> Option<(Value, Option<Value>, String, PathBuf, Arc<AtomicBool>)> {
     st().jobs.get(key).map(|j| (j.sn.clone(), j.manifest.clone(), j.what.clone(), j.dir.clone(), j.cancel.clone()))
 }

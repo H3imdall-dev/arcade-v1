@@ -359,7 +359,7 @@ fn runs(held: impl Iterator<Item = u32>) -> Vec<[u32; 2]> {
 /// 2026-12-09 made a fresh hold for each of their links every two minutes, and every arcade passed each one to all its
 /// links: with ~20 links each, ~17 KB holds (the blob bloom) crossed every link a few times a second, ~35 KB/s per
 /// link for nothing new (node 2, measured). Holds are renewed every two minutes and forgotten after HOLD_AGE.
-const RELAY_HOLD_EVERY: Duration = Duration::from_secs(90);
+const RELAY_HOLD_EVERY: Duration = Duration::from_secs(60);
 
 /// Whether arcade `origin`'s hold may be passed on now; `mark`: note that it was.
 fn relay_due(me: &str, origin: &str, mark: bool) -> bool {

@@ -25,6 +25,9 @@ pub const DEPTH_SECS: f64 = 0.025;
 pub const DEPTH_MIN: f64 = 6.0 * 1200.0;
 /// Control traffic may put the bucket this many seconds of the cap in debt, no further (bulk then waits that long).
 pub const DEBT_SECS: f64 = 1.0;
+/// Bulk's own share: while control alone keeps the bucket empty (acks of a fast download at a low cap), bulk still
+/// goes at this part of the cap, so a path's queue (and the pings behind its bulk) never stops for good.
+pub const BULK_FLOOR: f64 = 0.1;
 /// A frame of at most this many bytes is control: never held (pings, tips, proofs, acks of asks, small notices).
 pub const CONTROL_MAX: usize = 4 * 1120;
 /// What a datagram costs beyond its payload (IPv4 + UDP headers).
@@ -35,12 +38,14 @@ pub const UDP_OVERHEAD: usize = 28;
 pub struct Bucket {
     rate: f64,
     tokens: f64,
+    /// Bulk's floor (BULK_FLOOR of the cap), spent only when `tokens` are gone.
+    floor: f64,
     last: Instant,
 }
 
 impl Bucket {
     pub fn new(rate_bytes_per_sec: f64, now: Instant) -> Bucket {
-        let mut b = Bucket { rate: 0.0, tokens: 0.0, last: now };
+        let mut b = Bucket { rate: 0.0, tokens: 0.0, floor: 0.0, last: now };
         b.set_rate(rate_bytes_per_sec, now);
         b
     }
@@ -57,6 +62,7 @@ impl Bucket {
         self.refill(now);
         self.rate = rate.max(0.0);
         self.tokens = self.depth();
+        self.floor = 0.0;
     }
 
     fn refill(&mut self, now: Instant) {
@@ -64,6 +70,7 @@ impl Bucket {
         self.last = self.last.max(now);
         if self.rate > 0.0 {
             self.tokens = (self.tokens + dt * self.rate).min(self.depth());
+            self.floor = (self.floor + dt * self.rate * BULK_FLOOR).min(self.depth());
         }
     }
 
@@ -83,11 +90,17 @@ impl Bucket {
             return true;
         }
         self.refill(now);
-        if self.tokens <= 0.0 {
-            return false;
+        if self.tokens > 0.0 {
+            self.tokens -= n as f64;
+            return true;
         }
-        self.tokens -= n as f64;
-        true
+        if self.floor > 0.0 {
+            // (Out of the cap as well, so with no control to speak of the total stays at the cap.)
+            self.floor -= n as f64;
+            self.tokens = (self.tokens - n as f64).max(-self.rate * DEBT_SECS);
+            return true;
+        }
+        false
     }
 
     /// How long until bulk may go again (zero when it may now).
@@ -96,10 +109,12 @@ impl Bucket {
             return Duration::ZERO;
         }
         self.refill(now);
-        if self.tokens > 0.0 {
+        if self.tokens > 0.0 || self.floor > 0.0 {
             Duration::ZERO
         } else {
-            Duration::from_secs_f64((-self.tokens + 1.0) / self.rate)
+            let main = (-self.tokens + 1.0) / self.rate;
+            let floor = (-self.floor + 1.0) / (self.rate * BULK_FLOOR);
+            Duration::from_secs_f64(main.min(floor))
         }
     }
 }
@@ -314,8 +329,25 @@ mod tests {
         assert!(b.tokens >= -100_000.0 * DEBT_SECS - 1.0);
         assert!(!b.try_take(1, t0), "bulk waits behind the control debt");
         let w = b.wait(t0);
-        assert!(w > Duration::from_millis(900) && w <= Duration::from_millis(1100), "{w:?}");
-        assert!(b.try_take(1, t0 + w), "and goes once it is paid");
+        assert!(w > Duration::ZERO && w <= Duration::from_millis(1100), "{w:?}");
+        assert!(b.try_take(1, t0 + w), "and goes once it is paid, or on its floor (BULK_FLOOR)");
+    }
+
+    #[test]
+    fn bulk_keeps_its_floor_when_control_fills_the_cap() {
+        let t0 = Instant::now();
+        let mut b = Bucket::new(100_000.0, t0);
+        let mut sent = 0usize;
+        // Ten seconds of control at twice the cap, bulk trying every millisecond.
+        for ms in 1..=10_000u64 {
+            let now = t0 + Duration::from_millis(ms);
+            b.charge(200, now);
+            if b.try_take(1200, now) {
+                sent += 1200;
+            }
+        }
+        let rate = sent as f64 / 10.0;
+        assert!(rate > 100_000.0 * BULK_FLOOR * 0.8 && rate < 100_000.0 * BULK_FLOOR * 1.5, "bulk went at {rate} B/s");
     }
 
     #[test]

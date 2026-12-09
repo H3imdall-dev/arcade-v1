@@ -1527,9 +1527,13 @@ impl ChainDb {
         // blocks read in order, instead of one or two reads at random per input in the pass.
         let whole_values = bulk.whole_values(params);
         let mut values = None;
-        if whole_values && self.ixbulk.values_join(|| self.store(c).reads_at_random()) {
+        // A values file already joined is used whatever the memory check says now (another reader's Streaming
+        // guard makes the file read ahead, and the check would say "fits").
+        if whole_values {
             values = crate::ixvalues::Values::open(&dir, from, to);
-            if values.is_none() {
+        }
+        if whole_values && values.is_none() && self.ixbulk.values_join(|| self.store(c).reads_at_random()) {
+            {
                 let line = format!("index init · {name}: joining the spent values of blocks {from}..={to} ahead of the pass (the blocks read in order, not each value at random)");
                 eprintln!("{} {line}", params.name);
                 note(line);
