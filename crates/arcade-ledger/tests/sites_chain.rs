@@ -14,8 +14,28 @@ fn push(v: &[u8]) -> Vec<u8> {
     s
 }
 
+/// `owner`'s key (compressed-key shaped; nothing here checks a signature, the chain store doesn't run scripts).
+fn key(owner: u8) -> Vec<u8> {
+    [vec![0x02], vec![owner; 32]].concat()
+}
+
+/// The P2PKH script of `owner`'s key.
+fn p2pkh(owner: u8) -> Vec<u8> {
+    [vec![0x76, 0xa9, 0x14], arcade_ledger::address::hash160(&key(owner)).to_vec(), vec![0x88, 0xac]].concat()
+}
+
+/// A Doginal lock's redeem script for `owner`'s key: `<key> OP_CHECKSIGVERIFY`, drops, `OP_TRUE`.
+fn redeem(owner: u8) -> Vec<u8> {
+    [vec![33], key(owner), vec![0xad, 0x75, 0x75, 0x75, 0x75, 0x75, 0x51]].concat()
+}
+
 /// One input (a coinbase's when `input` is None), one output paying the address of `owner`.
 fn tx(input: Option<(Hash256, Vec<u8>)>, value: u64, owner: u8, nonce: u32) -> Tx {
+    tx_to(input, value, &p2pkh(owner), nonce)
+}
+
+/// One input (a coinbase's when `input` is None), one output paying `script`.
+fn tx_to(input: Option<(Hash256, Vec<u8>)>, value: u64, script: &[u8], nonce: u32) -> Tx {
     let mut o = 1i32.to_le_bytes().to_vec();
     write_varint(&mut o, 1);
     match input {
@@ -35,9 +55,8 @@ fn tx(input: Option<(Hash256, Vec<u8>)>, value: u64, owner: u8, nonce: u32) -> T
     o.extend_from_slice(&u32::MAX.to_le_bytes());
     write_varint(&mut o, 1);
     o.extend_from_slice(&value.to_le_bytes());
-    let script = [vec![0x76, 0xa9, 0x14], vec![owner; 20], vec![0x88, 0xac]].concat();
     write_varint(&mut o, script.len() as u64);
-    o.extend_from_slice(&script);
+    o.extend_from_slice(script);
     o.extend_from_slice(&0u32.to_le_bytes());
     Tx::parse(&o).unwrap()
 }
@@ -89,17 +108,30 @@ impl Chain {
         self.tip = b.hash();
         self.coin = cb.txid;
     }
-    /// Inscribe `body` to `owner`'s address: the inscription id.
+    /// `owner` inscribes `body` to its own address: the inscription id.
     fn inscribe(&mut self, body: &str, owner: u8) -> String {
-        let script = [push(b"ord"), vec![0x51], push(b"application/json"), vec![0], push(body.as_bytes()), push(&[0x30; 71])].concat();
-        let t = tx(Some((self.coin, script)), 4000, owner, 0);
+        self.inscribe_to(body, owner, owner)
+    }
+    /// `maker` inscribes `body` to `to`'s address, as a Doginal is made: a commit paying the P2SH of `maker`'s lock,
+    /// then the reveal spending it by the envelope, the signature and the lock (its maker: ordlaunch::maker_of).
+    fn inscribe_to(&mut self, body: &str, maker: u8, to: u8) -> String {
+        let lock = arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(&redeem(maker)));
+        let commit = tx_to(Some((self.coin, push(&[0x30; 71]))), 4500, &lock, 0);
+        self.mine(&commit);
+        let sig = [vec![0x30; 70], vec![0x01]].concat();
+        let script = [push(b"ord"), vec![0x51], push(b"application/json"), vec![0], push(body.as_bytes()), push(&sig), push(&redeem(maker))].concat();
+        let t = tx(Some((commit.txid, script)), 4000, to, 0);
         self.mine(&t);
         format!("{}i0", t.txid.to_hex())
     }
-    /// Move the inscription sitting on `txid`'s output to `owner`'s address.
-    fn send(&mut self, txid: &str, owner: u8) {
+    /// Move the inscription sitting on `txid`'s output to `owner`'s address: the new txid.
+    fn send(&mut self, txid: &str, owner: u8) -> String {
         let t = tx(Some((Hash256::from_hex(txid).unwrap(), push(&[0x30; 71]))), 3000, owner, 0);
         self.mine(&t);
+        t.txid.to_hex()
+    }
+    fn addr(&self, owner: u8) -> String {
+        arcade_ledger::address::address_of(&p2pkh(owner), self.p).unwrap()
     }
     fn newest(&self) -> Vec<(u64, String)> {
         let mut r = sites::records(&self.db, self.p.chain_no, 0, ord::count(&self.db, self.p.chain_no));
@@ -264,7 +296,8 @@ fn a_deploy_counts_from_the_names_holder_or_its_keys() {
         c.owner(&probe)
     };
     c.inscribe(&format!(r#"{{"p":"deploy-key","name":"frog.dgb","key":"{key_at}","op":"add"}}"#), ann);
-    assert_eq!(sites::deploy_keys(&c.db, c.p, "frog.dgb", &c.owner(&claim), &c.newest()), vec![key_at.clone()]);
+    let since = sites::held_since(&c.db, c.p, &claim);
+    assert_eq!(sites::deploy_keys(&c.db, c.p, "frog.dgb", &c.owner(&claim), since, &c.newest()).unwrap(), vec![key_at.clone()]);
     let d2 = c.inscribe(&dep(3), key);
     assert_eq!(site(&c)["site"]["id"], d2.as_str());
     // Removed (the newest op wins): the key's deploy stops counting, ann's is the site again.
@@ -278,4 +311,99 @@ fn a_deploy_counts_from_the_names_holder_or_its_keys() {
     assert_eq!(site(&c)["site"]["id"], d3.as_str());
     let dir_all = sites::directory(&c.db, c.p, &c.newest(), false);
     assert_eq!(dir_all.iter().find(|n| n["name"] == "frog.dgb").unwrap()["page"], d3.as_str());
+}
+
+/// Holding is not making (review of PR 120, 2026-12-08): a deploy or a deploy key inscribed by eve *to* the holder's
+/// address doesn't count; the holder's own do. A key is dropped for good when the name moves, even when it comes back.
+#[test]
+fn a_gifted_deploy_or_key_never_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path());
+    let (ann, bob, eve) = (7u8, 9u8, 13u8);
+    let dep = |n: u32| format!(r#"{{"p":"deploy","v":2,"name":"frog.dgb","entry":"/index.html","map":{{"/index.html":"{}i0"}}}}"#, format!("{n:02x}").repeat(32));
+    let key_op = |k: &str, op: &str| format!(r#"{{"p":"deploy-key","name":"frog.dgb","key":"{k}","op":"{op}"}}"#);
+    let site = |c: &Chain| sites::site(&c.db, c.p, "frog.dgb", &c.newest());
+    let claim = c.inscribe(r#"{"p":"dns","op":"reg","name":"frog.dgb"}"#, ann);
+    let ann_at = c.owner(&claim);
+    assert_eq!(ann_at, c.addr(ann));
+    let mine = c.inscribe(&dep(1), ann);
+    assert_eq!(site(&c)["site"]["id"], mine.as_str(), "{}", site(&c));
+    assert_eq!(arcade_ledger::ordlaunch::maker_of(&c.db, c.p, &mine).unwrap(), Some(ann_at.clone()));
+
+    // Scenario A: eve inscribes a deploy to ann's address. It sits there, and it is the newest, but ann didn't make it.
+    let gift = c.inscribe_to(&dep(2), eve, ann);
+    assert_eq!(c.owner(&gift), ann_at);
+    let s = site(&c);
+    assert_eq!(s["site"]["id"], mine.as_str(), "{s}");
+    assert!(s["error"].is_null(), "{s}");
+    let dir_all = sites::directory(&c.db, c.p, &c.newest(), false);
+    assert_eq!(dir_all.iter().find(|n| n["name"] == "frog.dgb").unwrap()["page"], mine.as_str());
+
+    // Scenario B: eve inscribes a deploy key naming herself to ann's address: no key, and eve's own deploy doesn't count.
+    c.inscribe_to(&key_op(&c.addr(eve), "add"), eve, ann);
+    assert!(sites::deploy_keys(&c.db, c.p, "frog.dgb", &ann_at, sites::held_since(&c.db, c.p, &claim), &c.newest()).unwrap().is_empty());
+    let eves = c.inscribe(&dep(3), eve);
+    assert_eq!(site(&c)["site"]["id"], mine.as_str(), "{}", site(&c));
+    // ann's own key for bob does count, and so does bob's deploy (made by bob, held by bob).
+    c.inscribe(&key_op(&c.addr(bob), "add"), ann);
+    let bobs = c.inscribe(&dep(4), bob);
+    assert_eq!(site(&c)["site"]["id"], bobs.as_str());
+    // A deploy eve inscribes to bob's address (a key) doesn't count either.
+    c.inscribe_to(&dep(5), eve, bob);
+    assert_eq!(site(&c)["site"]["id"], bobs.as_str());
+    // eve gifting a newer "remove" of bob's key to ann changes nothing (only ann's own ops count).
+    c.inscribe_to(&key_op(&c.addr(bob), "remove"), eve, ann);
+    assert_eq!(site(&c)["site"]["id"], bobs.as_str());
+    // ann's own newest deploy is the site again.
+    let mine2 = c.inscribe(&dep(6), ann);
+    assert_eq!(site(&c)["site"]["id"], mine2.as_str());
+
+    // The name goes to eve (her own deploy, made and held by her, is its site) and comes back to ann: bob's key (made before) is dropped for good; ann's own deploys
+    // still count (she made them and holds them).
+    let at = c.send(&claim[..64], eve);
+    assert_eq!(c.owner(&claim), c.addr(eve));
+    assert_eq!(site(&c)["site"]["id"], eves.as_str(), "eve holds the name now: her own deploy counts");
+    c.send(&at, ann);
+    assert_eq!(c.owner(&claim), ann_at);
+    assert!(sites::deploy_keys(&c.db, c.p, "frog.dgb", &ann_at, sites::held_since(&c.db, c.p, &claim), &c.newest()).unwrap().is_empty());
+    assert_eq!(site(&c)["site"]["id"], mine2.as_str());
+    c.inscribe(&dep(7), bob);
+    assert_eq!(site(&c)["site"]["id"], mine2.as_str(), "the old key's holder deploys: doesn't count");
+}
+
+/// The maker is the key that signs the reveal: on a scriptSig chain its Legacy address, matched against the holder's
+/// P2PKH or P2WPKH address; on a Taproot chain an x-only key, matched against P2PKH, P2WPKH and key-path P2TR.
+#[test]
+fn a_maker_matches_the_addresses_of_its_key() {
+    use arcade_chain::params::LITECOIN_MAIN;
+    use arcade_ledger::address;
+    let dgb: &ChainParams = &DIGIBYTE_MAIN;
+    let k = key(5);
+    let legacy = address::base58check(dgb.p2pkh_version, &address::hash160(&k));
+    assert!(sites::made_by(dgb, &legacy, &legacy));
+    if let Some(hrp) = dgb.bech32_hrp {
+        assert!(sites::made_by(dgb, &legacy, &address::bech32::segwit_v0(hrp, &address::hash160(&k))));
+    }
+    assert!(!sites::made_by(dgb, &legacy, &address::base58check(dgb.p2pkh_version, &address::hash160(&key(6)))));
+    assert!(!sites::made_by(dgb, "", ""));
+    // Litecoin: an x-only key.
+    let ltc: &ChainParams = &LITECOIN_MAIN;
+    let sk = secp256k1::SecretKey::from_slice(&[9; 32]).unwrap();
+    let pk = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &sk);
+    let (x, _) = pk.x_only_public_key();
+    let maker = hex::encode(x.serialize());
+    let hrp = ltc.bech32_hrp.unwrap();
+    let wpkh = address::bech32::segwit_v0(hrp, &address::hash160(&pk.serialize()));
+    assert!(sites::made_by(ltc, &maker, &wpkh));
+    let tweak = {
+        use sha2::{Digest, Sha256};
+        let tag = Sha256::digest(b"TapTweak");
+        let t: [u8; 32] = Sha256::new().chain_update(tag).chain_update(tag).chain_update(x.serialize()).finalize().into();
+        x.add_tweak(secp256k1::SECP256K1, &secp256k1::Scalar::from_be_bytes(t).unwrap()).unwrap().0
+    };
+    let p2tr = address::bech32::encode_segwit(hrp, 1, &tweak.serialize());
+    assert!(sites::made_by(ltc, &maker, &p2tr));
+    // The untweaked key as a P2TR address is another address.
+    assert!(!sites::made_by(ltc, &maker, &address::bech32::encode_segwit(hrp, 1, &x.serialize())));
+    assert!(!sites::made_by(ltc, &maker, &address::bech32::segwit_v0(hrp, &address::hash160(&key(6)))));
 }

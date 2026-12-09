@@ -226,12 +226,31 @@ Pages bigger than 1,000 bytes are blobs: `arc.blob_publish` (class Permanent or 
 ## Deploys on coin chains (2026-12-07)
 
 Deploy v2 works on every chain with an ord index and names, read from ord inscriptions (`arcade_ledger::sites`), with
-the coin chains' own site rule: a deploy `{"p":"deploy","v":2,"name","entry","map","mount","sha256"}` counts while the
-address holding the deploy inscription holds the name's winning claim, or is a deploy key of it. A key is
-`{"p":"deploy-key","name","key":<address>,"op":"add"|"remove"}` held by the name's holder (the newest op per key wins).
+the coin chains' own site rule, made strict for deploys (review of PR 120, 2026-12-08):
+
+- A deploy `{"p":"deploy","v":2,"name","entry","map","mount","sha256"}` counts when its **maker** (the key that signed
+  its first reveal, `ordlaunch::maker_of`, as for launches) is the name's holder or one of its deploy keys, and the
+  deploy is held now by the holder or that key. Holding alone is not enough: anybody can inscribe a deploy *to* the
+  holder's address, and before this rule such a gift became the name's site.
+- A deploy key `{"p":"deploy-key","name","key":<address>,"op":"add"|"remove"}` counts when the holder made it, holds it,
+  and inscribed it since the holder came to hold the claim (the block of the coin the claim sits on now). The newest
+  such op per key wins. So a gifted key, or a gifted `remove`, means nothing, and when the name changes hands its keys
+  are dropped for good: they don't come back when the name does (as on ARCADE). A self-send of the claim (a new coin)
+  drops them too; add them again. A key op older than the newest `sites::SCAN` (400) records stops counting.
+- A maker is matched against an address by its key: on a Doginals chain the maker's Legacy address, or the P2WPKH
+  address of the same key; on Litecoin an x-only key, matched against its P2PKH, P2WPKH and key-path (BIP 86) P2TR
+  addresses. When a maker can't be read here (its reveal or the commit it spends isn't kept by this arcade), the name
+  has no deploy site here (the answer says why), never an older deploy.
+- **A coin-chain deploy is at most 64 KiB (65,536 bytes)**: the ord index reads a JSON inscription's `"p"` only up to
+  that size (`ord::protocol_of`), so a bigger deploy is never listed and never counts. The Inscribe tab refuses one; put
+  part of the files in a library and mount it. (ARCADE deploys may be up to 1 MiB.)
+- Records (`{"p":"mesh"}`) keep the existing arcades' rule: they count by where they are held, so a record can be gifted
+  to a holder and show as the name's site until a newer record or deploy of the holder's.
+
 Of the records and deploys that count, the newest is the site, served at `/site/<chain>/<name>/<path>` like ARCADE's.
-A name that changes hands has no site until its new holder holds a deploy of it; blocks and mounted deploys are read by
-id from the same chain, whoever holds them.
+A name that changes hands has no site until its new holder deploys; blocks and mounted deploys are read by id from the
+same chain, whoever holds them. An arcade's `ord.inscribe` signs the reveal with the wallet's own key, so a deploy sent
+from the wallet holding the name is made by its holder.
 
 ## Libraries: inscribe once, used by id (2026-12-07)
 

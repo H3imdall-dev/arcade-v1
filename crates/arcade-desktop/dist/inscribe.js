@@ -217,7 +217,7 @@ const INSC = (() => {
       ["What you need", "A name you hold on this chain (or claim one), and the site's folder: index.html and what it loads, linked by relative paths."],
       ["How it is laid out", "Blocks: each file one inscription. Deploy: {\"p\":\"deploy\",\"v\":2,\"name\",\"entry\",\"map\":{path: block id},\"mount\":{prefix: deploy id}}. Served at /site/<chain>/<name>/ by every arcade."],
       ["The footprint", "Only files whose bytes aren't on chain yet are inscribed; a new version is one new deploy plus the changed blocks. Libraries are mounted, not copied."],
-      ["Who counts", "A deploy counts from the name's holder (or a deploy key the holder added). A name that changes hands has no site until its new holder deploys; blocks and mounted libraries keep working by id."]],
+      ["Who counts", "A deploy counts when the name's holder made it (or a deploy key the holder added), not because it was sent to the holder's address; at most 64 KiB on a coin chain. A name that changes hands has no site until its new holder deploys; blocks and mounted libraries keep working by id."]],
     library: [
       ["What it is", "A block set: the files (a script, a stylesheet, a sprite sheet, a font) and one deploy that maps their paths. It needs no owner to be used: any site mounts it by its deploy id, pinned, so an update never breaks anyone."],
       ["A name, if you want one", "Claim a name and deploy the library under it, versions as paths (/1.0.0/lib.js), so people can find it and see its versions."],
@@ -254,6 +254,30 @@ const INSC = (() => {
     }
     return H.map((x) => x.toString(16).padStart(8, "0")).join("");
   }
+  // explorer.find_sha may be answered by another arcade on the mesh, and its byte check runs there (review of PR 120,
+  // M6): a found id is used only when this arcade's own /content/<id> gives bytes with that sha256, read from a chain
+  // here or agreed by arcades (X-Arcade-Trust green), never one arcade's word. A mismatch or a failed fetch: not found.
+  let contentHttp = null;
+  const contentBase = async () => {
+    if (contentHttp === null) {
+      try { contentHttp = typeof arcadeUrl === "function" ? arcadeUrl((await api("rpc.info")).url.replace(/\/rpc$/, "")) : ""; } catch { contentHttp = ""; }
+    }
+    return contentHttp;
+  };
+  async function holdsBytes(id, sha) {
+    try {
+      const r = await fetch(`${await contentBase()}/content/${encodeURIComponent(String(id))}`, { cache: "no-store" });
+      if (!r.ok) return false;
+      const trust = r.headers.get("X-Arcade-Trust");
+      if (trust && trust !== "green") return false;
+      return (await shaHex(new Uint8Array(await r.arrayBuffer()))) === sha;
+    } catch { return false; }
+  }
+  async function findSha(sha) {
+    const r = await api("explorer.find_sha", { chain: st.chain, sha256: sha });
+    if (r && r.found && !(await holdsBytes(r.id, sha))) return { ...r, found: false, id: null, unchecked: true };
+    return r;
+  }
   const kb = (n) => n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} kB`;
   const hs = { kind: null, files: [], busy: false, running: false, job: null };
 
@@ -276,7 +300,7 @@ const INSC = (() => {
     f.state = "checking";
     f.sha = await shaHex(f.bytes);
     try {
-      const r = await api("explorer.find_sha", { chain: st.chain, sha256: f.sha });
+      const r = await findSha(f.sha);
       f.found = r.found ? r : null;
       f.checked = r.checked || {};
       f.state = "done";
@@ -378,22 +402,55 @@ const INSC = (() => {
 
   // ---- Builders (2026-12-07): collections, websites/apps, libraries, tokens -----------------------------------------
   // Each one makes a job: inscriptions in order, a later one naming an earlier one's id (a manifest its sheet, a launch
-  // its manifest, a deploy its blocks). A step's body may hold @@N@@, filled with step N's id once it has one. Steps
-  // already on chain (found by their bytes) carry their id from the start and are never sent. The job is kept in this
-  // browser, so a closed window picks up where it stopped (Resume); each inscription, once started, finishes in the
-  // arcade on its own.
+  // its manifest, a deploy its blocks). A step's body is JSON text made by tplOf: where it takes step N's id is kept as
+  // a place in the JSON (s.refs), filled once step N has an id, never found by a pattern in the text (review of PR 120,
+  // L1: a title or path holding "@@0@@" was replaced). Steps already on chain (found by their bytes) carry their id from
+  // the start and are never sent. The job is kept in this browser, so a closed window picks up where it stopped
+  // (Resume, after the cost check again); each inscription, once started, finishes in the arcade on its own. A job stops
+  // at a step that was stopped or refused (nothing after it is paid for), and a deploy goes out only once this wallet
+  // holds its name (review of PR 120, M1/M2).
   const JOBKEY = "arcade.insc.helperjob";
+  // A job as this window builds it now (older ones held a check as a function, lost when kept, and @@N@@ in the text).
+  const JOBV = 2;
   const DUMMY = "0".repeat(64) + "i0";
+  // A coin-chain deploy is read only up to this many bytes (arcade_ledger::ord::protocol_of, sites::DEPLOY_MAX).
+  const DEPLOY_MOST = 65536;
   const enc = (t) => new TextEncoder().encode(t);
   const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-  const saveJob = (j) => { try { j ? localStorage.setItem(JOBKEY, JSON.stringify(j)) : localStorage.removeItem(JOBKEY); } catch { /* full or private */ } };
+  // Whether the job could be kept in this browser (full or private storage: it can't be resumed after a reload).
+  const saveJob = (j) => {
+    try { j ? localStorage.setItem(JOBKEY, JSON.stringify(j)) : localStorage.removeItem(JOBKEY); return true; } catch { return false; }
+  };
+  const keepJob = (j) => { j.unkept = false; j.unkept = !saveJob(j); return !j.unkept; };
   const loadJob = () => { try { return JSON.parse(localStorage.getItem(JOBKEY) || "null"); } catch { return null; } };
+  // Step N's id, at a place in a step's JSON body.
+  const REF = "\u0000ref";
+  const ref = (n) => ({ [REF]: n });
+  // {tpl, refs}: the JSON text of `obj` with DUMMY where a ref(n) is, and the place ([key, …], n) of each.
+  function tplOf(obj) {
+    const refs = [];
+    const walk = (v, path) => {
+      if (v && typeof v === "object" && Object.prototype.hasOwnProperty.call(v, REF)) { refs.push([path, v[REF]]); return DUMMY; }
+      if (Array.isArray(v)) return v.map((x, i) => walk(x, path.concat([i])));
+      if (v && typeof v === "object") { const o = {}; for (const k of Object.keys(v)) o[k] = walk(v[k], path.concat([k])); return o; }
+      return v;
+    };
+    const tpl = JSON.stringify(walk(obj, []));
+    return { tpl, refs, size: enc(tpl).length };
+  }
   // A step's bytes, with earlier ids filled in (or the dummy id of the same length, for a quote).
   function stepBytes(job, s, quote) {
     if (s.data) return fromB64(s.data);
-    const t = s.tpl.replace(/@@(\d+)@@/g, (_, n) => job.steps[Number(n)].id || (quote ? DUMMY : "@@" + n + "@@"));
-    if (!quote && /@@\d+@@/.test(t)) throw new Error(`${s.label} needs an earlier step's id first`);
-    return enc(t);
+    if (!s.refs || !s.refs.length) return enc(s.tpl);
+    const o = JSON.parse(s.tpl);
+    for (const [path, n] of s.refs) {
+      const id = (job.steps[Number(n)] || {}).id || (quote ? DUMMY : null);
+      if (!id || !path.length) throw new Error(`${s.label} needs an earlier step's id first`);
+      let t = o;
+      for (const k of path.slice(0, -1)) t = t[k];
+      t[path[path.length - 1]] = String(id);
+    }
+    return enc(JSON.stringify(o));
   }
   async function quoteJob(job) {
     let total = 0, fee = 0, bytes = 0, n = 0;
@@ -405,57 +462,108 @@ const INSC = (() => {
     }
     return { total, fee, bytes, n };
   }
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Stop the job at step s: its reason shown on it, nothing after it sent.
+  function stopAt(job, s, why, draw) { s.err = why; s.busy = false; s.wait = false; keepJob(job); draw(); throw new Error(why); }
+  // Wait until a block holds sent step s (`whole`: every transaction of it, as a name claim needs before its name is
+  // read). A stopped or refused step stops the job; a status that can't be read is asked again later, never passed.
+  async function waitStep(job, s, draw, whole) {
+    for (;;) {
+      let st2 = null;
+      try { st2 = await api("ord.inscribe_status", { id: s.id }); s.note = null; } catch (e) { s.note = `its status couldn't be read (${e.message || e}); asking again`; }
+      if (st2 && (st2.state === "stopped" || st2.state === "refused")) {
+        // Stopped before anything went out: nothing of it is anywhere, so Resume sends it anew.
+        const nothing = st2.state === "stopped" && Number(st2.sent || 0) === 0;
+        if (nothing) { s.id = null; s.sent = false; }
+        stopAt(job, s, `${st2.state === "stopped" ? "Stopped" : "Refused"}${st2.note ? ": " + st2.note : ""} The job stops here: nothing after it is sent.${nothing ? " Resume sends this step again." : " See Jobs."}`, draw);
+      }
+      if (st2 && (st2.state === "confirmed" || (!whole && Number(st2.in_blocks || 0) >= 1))) break;
+      s.wait = true; draw();
+      await pause(20000);
+    }
+    s.wait = false; s.note = null;
+  }
+  // Why a step can't go out now (null: it can). A claim: its name is still free (when this wallet holds it already, from
+  // before a reload, the claim is that one and isn't sent again); a deploy: this wallet holds its name.
+  async function stepBlocked(job, s, draw) {
+    if (s.check) {
+      if (!s.claimName) return "This step's name check can't run: stopped before paying.";
+      const ns = await nameState(job.chain, s.claimName);
+      if (ns.error) return `${s.claimName} couldn't be checked (${ns.error}): stopped before paying.`;
+      if (ns.taken) {
+        if (!ns.addr || !ns.id || !(await myAddresses(job.chain)).includes(ns.addr)) return `${s.claimName} was claimed by someone else first: stopped before paying.`;
+        s.id = String(ns.id); s.reused = true; s.sent = false;
+        return null;
+      }
+    }
+    if (s.holdName) {
+      const claim = job.steps.find((x) => x.claimName === s.holdName);
+      if (claim && claim.id && claim.sent) await waitStep(job, claim, draw, true);
+      // A claim just in a block may take the names index a moment.
+      for (let tries = 0; ; tries++) {
+        let r;
+        try { r = await api("explorer.site", { chain: job.chain, name: s.holdName }); } catch (e) { return `${s.holdName}'s holder couldn't be read here (${e.message || e}): stopped before paying for the deploy.`; }
+        const mine = await myAddresses(job.chain);
+        if (r.holder && mine.includes(r.holder)) return null;
+        if (r.holder || !claim || tries >= 15) return `${s.holdName} is ${r.holder ? "held by " + r.holder : "not held by anyone yet"}, not by this wallet: stopped before paying for the deploy.`;
+        s.wait = true; s.note = `waiting for ${s.holdName}'s claim to be read`; draw();
+        await pause(20000);
+      }
+    }
+    return null;
+  }
   // One step at a time: the next once a block holds the one before's commit (manifest before launch, and no row of
-  // waiting transactions past what the network takes).
+  // waiting transactions past what the network takes); a step naming `whole` waits for those steps wholly in blocks.
   async function runJob(job, draw) {
-    if (hs.running) return;
+    if (hs.running) throw new Error("A job is still sending here: wait for it.");
+    if (job.v !== JOBV) throw new Error("This job was kept by an older Inscribe tab and can't be resumed safely: Forget it and build it again (what it already sent goes on in the arcade).");
     hs.running = true;
     try {
       for (let i = 0; i < job.steps.length; i++) {
         const s = job.steps[i];
-        if (s.id && s.sent) {
-          for (;;) {
-            const st2 = await api("ord.inscribe_status", { id: s.id }).catch(() => null);
-            if (!st2 || st2.state === "stopped" || st2.state === "refused" || Number(st2.in_blocks || 0) >= 1 || st2.state === "confirmed") break;
-            s.wait = true; draw();
-            await new Promise((r) => setTimeout(r, 20000));
-          }
-          s.wait = false; continue;
-        }
+        if (s.id && s.sent) { await waitStep(job, s, draw, false); continue; }
         if (s.id) continue;
-        if (s.check) {
-          const why = await s.checkFn?.();
-          if (why) { s.err = why; draw(); throw new Error(why); }
-        }
+        for (const w of s.whole || []) { const ws = job.steps[w]; if (ws && ws.id && ws.sent) await waitStep(job, ws, draw, true); }
+        const why = await stepBlocked(job, s, draw);
+        s.wait = false; s.note = null;
+        if (why) stopAt(job, s, why, draw);
+        if (s.id) { keepJob(job); draw(); continue; } // a claim this wallet holds already
         s.err = null; s.busy = true; draw();
         try {
           const b = stepBytes(job, s, false);
           const r = await api("ord.inscribe", { chain: job.chain, data: b64(b), encoding: "base64", contenttype: s.type, to: s.to || undefined, name: s.label });
           s.id = r.id; s.sent = true; s.busy = false;
-          saveJob(job); draw();
+          keepJob(job); draw();
           i--; // wait for its commit before the next
-        } catch (e) { s.busy = false; s.err = e.message || String(e); saveJob(job); draw(); throw e; }
+        } catch (e) { s.busy = false; s.err = e.message || String(e); keepJob(job); draw(); throw e; }
       }
-      job.done = true; saveJob(job); draw();
+      job.done = true; keepJob(job); draw();
     } finally { hs.running = false; }
   }
   function jobCard(job, after) {
     const box = h("div", { class: "card insc-pad", id: "insc-job" });
+    const rv = h("div", {});
+    rv.hidden = true;
     const draw = () => {
       const left = job.steps.filter((s) => !s.id).length;
       box.replaceChildren(
         h("div", { class: "k" }, job.title),
-        h("ol", { class: "insc-steps" }, ...job.steps.map((s) => h("li", { class: s.id ? "ok" : s.err ? "bad" : s.busy ? "busy" : "" },
+        job.unkept ? h("p", { class: "note warn" }, "This browser couldn't keep this job (its storage is full or private): keep this window open until every step has gone out, it can't be resumed after a reload.") : "",
+        h("ol", { class: "insc-steps" }, ...job.steps.map((s) => h("li", { class: s.err ? "bad" : s.id ? "ok" : s.busy ? "busy" : "" },
           h("b", {}, s.label), " ",
           s.reused ? h("span", { class: "green" }, "already on chain, used by id") :
-          s.id ? h("span", {}, s.wait ? "sent; waiting for a block before the next…" : "sent", " ", h("code", {}, String(s.id).slice(0, 12) + "…")) :
+          s.err ? h("span", { class: "red" }, s.err) :
+          s.id ? h("span", {}, s.wait ? "sent; waiting for a block before the next…" : "sent", " ", h("code", {}, String(s.id).slice(0, 12) + "…"), s.note ? h("span", { class: "insc-hint" }, ` (${s.note})`) : "") :
           s.busy ? h("span", { class: "insc-hint" }, "sending…") :
-          s.err ? h("span", { class: "red" }, s.err) : h("span", { class: "insc-hint" }, `${s.size ? kb(s.size) + " · " : ""}waiting its turn`)))),
+          s.wait ? h("span", { class: "insc-hint" }, s.note || "waiting…") :
+          h("span", { class: "insc-hint" }, `${s.size ? kb(s.size) + " · " : ""}waiting its turn`)))),
         job.done ? h("div", {}, h("p", { class: "green" }, "Every step has gone out. Each one finishes on its own in the arcade (Jobs shows them)."), after ? after(job) : "",
           h("button", { onclick: () => { saveJob(null); hs.job = null; drawHelper(); } }, "Close"))
           : h("div", { class: "row" },
-              h("button", { class: "primary", disabled: hs.running, onclick: () => runJob(job, draw).catch((e) => say("insc-help-msg", e.message, true)) }, hs.running ? "Sending…" : left === job.steps.length ? "Start" : "Resume"),
-              hs.running ? "" : h("button", { onclick: () => { if (confirm("Forget this job here? Inscriptions already sent go on in the arcade.")) { saveJob(null); hs.job = null; drawHelper(); } } }, "Forget it")));
+              // Start or Resume: the cost and the mainnet warning first, every time (a kept job is checked again).
+              h("button", { class: "primary", disabled: hs.running, onclick: () => { rv.hidden = false; reviewJob(job, rv); } }, hs.running ? "Sending…" : left === job.steps.length ? "Start" : "Resume"),
+              hs.running ? "" : h("button", { onclick: () => { if (confirm("Forget this job here? Inscriptions already sent go on in the arcade.")) { saveJob(null); hs.job = null; drawHelper(); } } }, "Forget it")),
+        rv);
     };
     draw();
     return box;
@@ -464,6 +572,8 @@ const INSC = (() => {
   async function reviewJob(job, mount) {
     mount.replaceChildren(h("p", { class: "insc-hint" }, "Working out the cost…"));
     try {
+      job.v = job.v || JOBV;
+      if (job.v !== JOBV) throw new Error("This job was kept by an older Inscribe tab and can't be resumed safely: Forget it and build it again (what it already sent goes on in the arcade).");
       const q = await quoteJob(job);
       let free = null;
       try { const k = await api("wallet.keys", { chain: job.chain }); free = (k || []).reduce((a, x) => a + Number(x.free || 0), 0); } catch { /* no wallet */ }
@@ -483,7 +593,9 @@ const INSC = (() => {
         job.extra ? h("p", { class: "insc-hint" }, job.extra) : "",
         short ? h("p", { class: "note warn" }, `Not enough ${unit(job.chain)}: ${coins(q.total - free, job.chain)} more is needed.`) : "",
         h("div", { class: "row" }, h("button", { class: "primary", disabled: short, onclick: () => {
-          hs.job = job; saveJob(job); drawHelper();
+          // One job at a time: one still sending would keep saving itself over this one.
+          if (hs.running) { say("insc-help-msg", "A job is still sending here: wait for it to finish (or for its step to stop) first.", true); return; }
+          hs.job = job; keepJob(job); drawHelper();
           runJob(job, () => { const b = $("insc-job"); if (b) b.replaceWith(jobCard(job, job.after)); }).catch((e) => say("insc-help-msg", e.message, true));
         } }, `Yes, inscribe ${q.n} on ${CHAINS[job.chain]} for ${coins(q.total, job.chain)}${real ? " (real coins)" : ""}`)));
     } catch (e) { mount.replaceChildren(h("p", { class: "msg bad" }, e.message || String(e))); }
@@ -492,7 +604,7 @@ const INSC = (() => {
   async function fileStep(label, type, bytes, to) {
     const sha = await shaHex(bytes);
     let found = null;
-    try { const r = await api("explorer.find_sha", { chain: st.chain, sha256: sha }); if (r.found) found = r; } catch { /* lookup not here */ }
+    try { const r = await findSha(sha); if (r.found) found = r; } catch { /* lookup not here */ }
     return found ? { label, type, id: String(found.id), reused: true, size: bytes.length, sha }
       : { label, type, data: b64(bytes), size: bytes.length, sha, to };
   }
@@ -617,8 +729,11 @@ const INSC = (() => {
     let sheet, items;
     try { sheet = buildSheet(); items = makeItems(); } catch (e) { parts.push(h("p", { class: "note warn" }, e.message)); return parts; }
     const sheetUrl = "data:image/svg+xml;base64," + b64(sheet.bytes);
-    const manifestTxt = (sheetId) => JSON.stringify({ p: "matrix", v: 1, title: col.title.trim(), cell: col.cell, sheet: sheetId, cols: sheet.cols, sha256: "@@SHA@@", supply: items.length, layers: col.layers.map((l) => ({ name: l.name, traits: l.traits.map((t) => t.name) })) });
-    const tableTxt = (mId) => JSON.stringify({ p: "matrix-items", v: 1, c: mId, t: items });
+    // The sha256 is the sheet's (64 hex digits, as long as the "0" × 64 the size is worked out with).
+    const manifestObj = (sheetId, sha) => ({ p: "matrix", v: 1, title: col.title.trim(), cell: col.cell, sheet: sheetId, cols: sheet.cols, sha256: sha, supply: items.length, layers: col.layers.map((l) => ({ name: l.name, traits: l.traits.map((t) => t.name) })) });
+    const tableObj = (mId) => ({ p: "matrix-items", v: 1, c: mId, t: items });
+    const manifestTxt = (sheetId) => JSON.stringify(manifestObj(sheetId, "0".repeat(64)));
+    const tableTxt = (mId) => JSON.stringify(tableObj(mId));
     const one = col.layers.reduce((a, l) => a + l.traits.reduce((x, t) => x + t.bytes.length, 0) / l.traits.length, 0);
     const total = sheet.bytes.length + manifestTxt(DUMMY).length + tableTxt(DUMMY).length;
     parts.push(h("div", { class: "card insc-pad" }, h("div", { class: "k" }, `3. ${items.length} items, drawn from the parts`),
@@ -643,15 +758,15 @@ const INSC = (() => {
       const sheetSha = await shaHex(sheet.bytes);
       const s0 = await fileStep("Sheet (every trait once)", "image/svg+xml", sheet.bytes);
       const steps = [s0,
-        { label: "Manifest", type: "application/json", tpl: manifestTxt("@@0@@").replace("@@SHA@@", sheetSha) },
-        { label: `Items table (${items.length})`, type: "application/json", tpl: tableTxt("@@1@@") }];
+        { label: "Manifest", type: "application/json", ...tplOf(manifestObj(ref(0), sheetSha)) },
+        { label: `Items table (${items.length})`, type: "application/json", ...tplOf(tableObj(ref(1))) }];
       if (col.launch) {
-        const lb = { p: "launch", v: 1, c: "@@1@@", items: "@@2@@", supply: items.length, price, pay };
+        const lb = { p: "launch", v: 1, c: ref(1), items: ref(2), supply: items.length, price, pay };
         if (Number(col.per) > 0) lb.per = Number(col.per);
-        steps.push({ label: "Launch", type: "application/json", tpl: JSON.stringify(lb) });
+        // A launch counts only after its manifest: the manifest wholly in a block first.
+        steps.push({ label: "Launch", type: "application/json", ...tplOf(lb), whole: [1] });
       }
-      steps.forEach((s) => { if (!s.size && s.tpl) s.size = enc(s.tpl).length; });
-      const job = { chain, title: `${col.title.trim()} on ${CHAINS[chain]}`, steps,
+      const job = { v: JOBV, chain, title: `${col.title.trim()} on ${CHAINS[chain]}`, steps,
         extra: col.launch ? "The launch goes out after the manifest is in a block (a launch counts only after its manifest). People mint from the Browser's Mint panel once a name's site shows it." : "",
         after: null };
       rev.hidden = false;
@@ -691,7 +806,7 @@ const INSC = (() => {
     drawHelper();
     await Promise.all(site.files.filter((x) => x.state === "checking").map(async (x) => {
       x.sha = await shaHex(x.bytes);
-      try { const r = await api("explorer.find_sha", { chain: st.chain, sha256: x.sha }); x.found = r.found ? String(r.id) : null; } catch { x.found = null; }
+      try { const r = await findSha(x.sha); x.found = r.found ? String(r.id) : null; } catch { x.found = null; }
       x.state = "done";
     }));
     drawHelper();
@@ -753,7 +868,7 @@ const INSC = (() => {
     const drawShelf = () => shelfBox.replaceChildren(
       ...(site.shelf || []).slice(0, 12).map((l) => h("div", { class: "insc-lib" },
         h("b", {}, l.title || l.name || "untitled"), l.version ? ` ${l.version}` : "", l.license ? h("span", { class: "insc-hint" }, ` · ${l.license}`) : "",
-        h("span", { class: "insc-hint" }, ` · ${l.files} files · mounted by ${l.mounted_by}`),
+        h("span", { class: "insc-hint" }, ` · ${l.named && l.name ? "the site of " + l.name : "unnamed: anyone's deploy, check it before mounting"} · ${l.files} files · mounted by ${l.mounted_by} site${l.mounted_by === 1 ? "" : "s"}`),
         site.mounts.some((m) => m.id === l.id) ? h("span", { class: "green" }, " mounted") :
           h("button", { class: "insc-copy", onclick: () => { site.mounts.push({ prefix: `/lib/${String(l.title || l.name || "lib").toLowerCase().replace(/[^a-z0-9.-]+/g, "-")}/`, id: l.id }); drawHelper(); } }, "Mount"))),
       site.shelf && !site.shelf.length ? h("p", { class: "insc-hint" }, `No libraries on ${pickedName()} read here yet.`) : "");
@@ -776,24 +891,30 @@ const INSC = (() => {
       const chain = st.chain, name = site.name.trim().toLowerCase();
       const to = ns?.mine ? ns.holder : undefined;
       const steps = [];
-      if (name && ns?.free) steps.push({ label: `Claim ${name}`, type: "text/plain;charset=utf-8", data: b64(enc(name)), size: name.length, claimName: name, check: true, checkFn: async () => { const s = await nameState(chain, name); return s.taken ? `${name} was claimed by someone else first: stopped before paying.` : s.error ? `${name} couldn't be checked: ${s.error}` : null; } });
+      // The claim's check is made again just before it is sent (first claim wins), from its name, also after a reload.
+      if (name && ns?.free) steps.push({ label: `Claim ${name}`, type: "text/plain;charset=utf-8", data: b64(enc(name)), size: name.length, claimName: name, check: true });
       const pre = lib && site.version ? `/${site.version}` : "";
       const map = {}, sha = {};
       for (const x of site.files) {
         const path = pre + x.path;
         if (x.found) { map[path] = x.found; steps.push({ label: path, type: x.type, id: x.found, reused: true, size: x.bytes.length }); }
-        else { steps.push({ label: path, type: x.type, data: b64(x.bytes), size: x.bytes.length }); map[path] = `@@${steps.length - 1}@@`; }
+        else { steps.push({ label: path, type: x.type, data: b64(x.bytes), size: x.bytes.length }); map[path] = ref(steps.length - 1); }
         sha[path] = x.sha;
       }
       const d = { p: "deploy", v: 2, name: name || "", entry: pre + site.entry, map, sha256: sha };
       if (site.mounts.length) d.mount = Object.fromEntries(site.mounts.map((m) => [m.prefix, m.id]));
       if (site.prev && ns?.mine) d.prev = site.prev;
       if (lib) d.lib = { title: site.title.trim(), version: site.version || undefined, license: site.license.trim() || undefined };
-      steps.push({ label: "Deploy", type: "application/json", tpl: JSON.stringify(d), to, size: JSON.stringify(d).length });
-      const job = { chain, title: lib ? `Library ${site.title.trim()}${site.version ? " " + site.version : ""} on ${CHAINS[chain]}` : `${name} on ${CHAINS[chain]}`, steps,
+      // A deploy counts from the name's holder: it goes out once this wallet holds the name (its claim wholly in a block).
+      const dep = { label: "Deploy", type: "application/json", ...tplOf(d), to, holdName: name || undefined };
+      if (dep.size > DEPLOY_MOST) {
+        say("insc-help-msg", `This deploy is ${dep.size.toLocaleString()} bytes: a deploy on ${CHAINS[chain]} is read only up to ${DEPLOY_MOST.toLocaleString()} bytes (64 KiB), so it would be paid for and never count. Put part of the files in a library and mount it by its id, or use fewer files.`, true);
+        return;
+      }
+      steps.push(dep);
+      const job = { v: JOBV, chain, title: lib ? `Library ${site.title.trim()}${site.version ? " " + site.version : ""} on ${CHAINS[chain]}` : `${name} on ${CHAINS[chain]}`, steps,
         extra: name ? `Once its blocks are in, every arcade serves it at /site/${chain}/${name}/${lib ? ` and /lib/${chain}/${name}/` : ""}.` : "Once its blocks are in, every arcade serves it at /lib/<chain>/~<deploy id>/.",
         after: (j) => { const dep = j.steps[j.steps.length - 1].id; return h("p", {}, "Served at ", h("code", {}, name ? `/site/${chain}/${name}/` : `/lib/${chain}/~${dep}/`), lib ? [" · mount it by its id ", h("code", {}, dep)] : ""); } };
-      // The claim's check runs again just before it is sent (first claim wins).
       rev.hidden = false;
       reviewJob(job, rev);
     } }, "4. Check the cost")), rev);
@@ -839,7 +960,7 @@ const INSC = (() => {
         if (tok.op !== "deploy" && !exists) { out.replaceChildren(h("span", { class: "red" }, `${t} isn't deployed on ${pickedName()} (as read here).`)); return; }
         if (tok.op === "mint" && info.lim && Number(tok.amt) > Number(info.lim)) { out.replaceChildren(h("span", { class: "red" }, `One mint gives at most ${info.lim}.`)); return; }
         out.replaceChildren(h("code", {}, body()));
-        const job = { chain: st.chain, title: `${p} ${tok.op} ${t}`, steps: [{ label: `${tok.op} ${t}`, type: "text/plain;charset=utf-8", tpl: body(), size: body().length }], extra: "", after: null };
+        const job = { v: JOBV, chain: st.chain, title: `${p} ${tok.op} ${t}`, steps: [{ label: `${tok.op} ${t}`, type: "text/plain;charset=utf-8", tpl: body(), size: body().length }], extra: "", after: null };
         rev.hidden = false;
         reviewJob(job, rev);
       } }, "Check the cost"))), rev];
@@ -884,7 +1005,7 @@ const INSC = (() => {
     try {
       const r = await api("explorer.name", { chain, name });
       const w = (r.readings || [])[0];
-      return w ? { taken: true, owner: w.owner_tag ? "@" + w.owner_tag : w.owner, id: w.id } : { taken: false };
+      return w ? { taken: true, owner: w.owner_tag ? "@" + w.owner_tag : w.owner, addr: w.owner, id: w.id } : { taken: false };
     } catch (e) {
       if (/not claimed/i.test(e.message || "")) return { taken: false };
       return { error: e.message || String(e) };
