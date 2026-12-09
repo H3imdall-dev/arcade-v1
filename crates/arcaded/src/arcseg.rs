@@ -221,11 +221,41 @@ pub fn block_bytes(node: &Node, p: &ChainParams, h: u32) -> Option<Vec<u8>> {
     node.chain.block_raw(p.chain_no, &id).ok()?
 }
 
+/// The unit kind (never on the chain: cuts, roots and sums made here are kept under it) of a merge-mined chain's blocks
+/// in canonical form, each without its AuxPoW (rules version 10, docs/ARC-ROOTS.md, segment::canonical_block). Listed
+/// as family 0, its own family.
+pub const UNIT_CANON: u8 = 0x80;
+
+/// The units a family of `p` is cut, rooted and sealed in for the ARCADE block at `height`: [`UNIT_CANON`] for a
+/// merge-mined chain's blocks from rules version 10, the family itself otherwise.
+pub fn unit_kind(net: &Net, p: &ChainParams, family: u8, height: u64) -> u8 {
+    if segment::canonical_at(net, p.key, family, height) { UNIT_CANON } else { family }
+}
+
+/// The units a listed segment's root is over (catalog::Listed::canon, catalog::Candidate::canon).
+pub fn listed_kind(family: u8, canon: bool) -> u8 {
+    if canon && family == segment::FAMILY_BLOCKS { UNIT_CANON } else { family }
+}
+
+/// The format a unit of `kind` parses with: a canonical block (no AuxPoW) as a chain without merge mining.
+pub fn unit_format(p: &ChainParams, kind: u8) -> arcade_chain::Format {
+    if kind == UNIT_CANON { arcade_chain::Format { auxpow: false, ..p.format } } else { p.format }
+}
+
+/// Units made from the chain itself (as far as it is settled), not from an index's journal.
+fn from_chain(family: u8) -> bool {
+    matches!(family, segment::FAMILY_BLOCKS | UNIT_CANON | segment::FAMILY_COINS | segment::FAMILY_BLOBS | segment::FAMILY_BLOBS_TEMP)
+}
+
 /// Height `h`'s unit of a family's segments: the block, or its index journal record (the
-/// empty record before the index starts).
+/// empty record before the index starts); [`UNIT_CANON`]: the block without its AuxPoW.
 pub fn unit_bytes(node: &Node, p: &ChainParams, family: u8, h: u32) -> Option<Vec<u8>> {
     if family == segment::FAMILY_BLOCKS {
         return block_bytes(node, p, h);
+    }
+    if family == UNIT_CANON {
+        let raw = block_bytes(node, p, h)?;
+        return segment::canonical_block(&p.format, &raw).ok().map(|c| c.into_owned());
     }
     if family == segment::FAMILY_COINS {
         return coins_record(node, p, h);
@@ -428,7 +458,7 @@ pub fn families(node: &Node, p: &ChainParams, net: &Net, at: u64) -> Vec<u8> {
 }
 
 /// The families sealed here: [`families`], and the index families the catalog doesn't take yet whose journals run
-/// here from the index's start (dunes before rules version 10, docs/DUNES.md). Those are sealed and kept like
+/// here from the index's start (dunes before rules version 11, docs/DUNES.md). Those are sealed and kept like
 /// any other (their plain rows dropped); they are neither measured, offered nor registered until the catalog takes
 /// them ([`families`] is what those use).
 pub fn families_sealed(node: &Node, p: &ChainParams, net: &Net, at: u64) -> Vec<u8> {
@@ -476,13 +506,17 @@ fn tip_of(node: &Node, p: &ChainParams) -> u32 {
 /// Measure the ranges of a family of `p` not measured yet, up to `SETTLED` below its tip (and
 /// for an index, no further than it has journaled), a few at a time: every unit is read once.
 /// Whether some are left. Stops at `until` (mid-range too: the next call goes on where this one stopped).
-fn measure_until(node: &Node, p: &ChainParams, family: u8, most: usize, until: Option<Instant>) -> bool {
+///
+/// `from_range`: ranges before it are not measured (left as 0, never read): [`UNIT_CANON`] is cut on from where the
+/// listed segments of its family end (segment::cut_from), and measuring it from block 0 would read the whole chain
+/// again for nothing.
+fn measure_until(node: &Node, p: &ChainParams, family: u8, from_range: u64, most: usize, until: Option<Instant>) -> bool {
     let tip = tip_of(node, p);
     let mut settled = tip.saturating_sub(SETTLED) as u64;
     // Blocks, the coins they spend and the ARCADE chain's blobs are made from the chain itself: as far as it is settled.
     // An index journal no further than the index has journaled. (Until 2026-11-14 the coins family was measured as a
     // journal, found none, and was never cut.)
-    if !matches!(family, segment::FAMILY_BLOCKS | segment::FAMILY_COINS | segment::FAMILY_BLOBS | segment::FAMILY_BLOBS_TEMP) {
+    if !from_chain(family) {
         let Some((_, to)) = journal_span(node, p, family) else { return false };
         settled = settled.min(to as u64);
     }
@@ -491,6 +525,9 @@ fn measure_until(node: &Node, p: &ChainParams, family: u8, most: usize, until: O
     let (done, part) = {
         let mut cuts = CUTS.lock().unwrap();
         let cut = cuts.entry((p.chain_no, family)).or_default();
+        if cut.part.is_none() && (cut.ranges.len() as u64) < from_range {
+            cut.ranges.resize(from_range as usize, 0);
+        }
         (cut.ranges.len() as u64, cut.part)
     };
     // Ranges measured before (a restart): their sums are kept beside the roots (S2 in the 2026-11-27 scan; until then
@@ -533,7 +570,7 @@ fn measure_until(node: &Node, p: &ChainParams, family: u8, most: usize, until: O
 /// record), 0 for the families made from the chain. Part of a kept sum's key, so an index installed again from
 /// another height is measured again.
 fn journal_start(node: &Node, p: &ChainParams, family: u8) -> u32 {
-    if matches!(family, segment::FAMILY_BLOCKS | segment::FAMILY_COINS | segment::FAMILY_BLOBS | segment::FAMILY_BLOBS_TEMP) {
+    if from_chain(family) {
         return 0;
     }
     journal_span(node, p, family).map(|s| s.0).unwrap_or(0)
@@ -599,6 +636,12 @@ const MEASURE_BUDGET: Duration = Duration::from_secs(2);
 /// The segments a family of `p` is cut into so far, by the catalog's size.
 pub fn spans(c: u16, family: u8, full: u64) -> Vec<Span> {
     CUTS.lock().unwrap().get(&(c, family)).map(|cut| segment::cut(&cut.ranges, full)).unwrap_or_default()
+}
+
+/// [`spans`] from height `first` (a range's start) on: [`UNIT_CANON`] is cut on from where its family's listed segments
+/// end.
+pub fn spans_from(c: u16, family: u8, full: u64, first: u64) -> Vec<Span> {
+    CUTS.lock().unwrap().get(&(c, family)).map(|cut| segment::cut_from(&cut.ranges, (first / RANGE) as usize, full)).unwrap_or_default()
 }
 
 /// A segment's (bytes, root), made from the stored units (and kept).
@@ -726,10 +769,10 @@ pub fn kept(node: &Node, net: &Net, height: u64) -> Vec<&'static ChainParams> {
 /// While a chain installs (install_holding), neither sealing nor measuring starts: both read the disks
 /// hard, and an install comes first (S3 in the 2026-11-27 scan: load 70 on 8 cores, a timed install past its limit).
 /// A sealing run under way stops at its next batch. The round still attests and offers what it has.
-pub fn catalog_round(node: &Node, net: &Net, catalog: &Catalog, weight: u64, height: u64) {
+pub fn catalog_round(node: &Node, net: &Net, reg: &Registry, weight: u64, height: u64) {
     let hold = install_holding(node);
     STATE.lock().unwrap().install = hold.map(|p| p.name.to_string());
-    seal_then_measure(hold.is_some(), || auto_seal_with(node, net, catalog, height, true), |measuring| round(node, net, catalog, weight, height, measuring));
+    seal_then_measure(hold.is_some(), || auto_seal_with(node, net, reg.catalog(), height, true), |measuring| round(node, net, reg, weight, height, measuring));
 }
 
 /// The chain whose install holds sealing back (crate::chains::install_hold). The ARCADE chain only while it is really
@@ -777,14 +820,20 @@ fn seal_then_measure(held: bool, seal: impl FnOnce(), round: impl FnOnce(bool)) 
 /// One round: measure, then offer the next segment of each kept chain nobody offered, and
 /// attest every waiting entry this arcade made the same root for. `catalog` is the chain's
 /// now; `weight` this arcade's draw weight; `height` the next block's.
-pub fn round(node: &Node, net: &Net, catalog: &Catalog, weight: u64, height: u64, measuring_on: bool) {
+pub fn round(node: &Node, net: &Net, reg: &Registry, weight: u64, height: u64, measuring_on: bool) {
+    let catalog = reg.catalog();
     let me = node.identity.verifying_key().to_bytes();
     // Items the chain is past: an entry for heights already listed or no longer next, an
     // attestation of an entry that no longer waits (and isn't waiting here either).
     let stale: Vec<Item> = waiting()
         .into_iter()
         .filter(|i| match i {
-            Item::CatalogEntry(e) => catalog.next(&e.chain, e.family) > e.first && !catalog.all_waiting().any(|(_, o)| o.entry.chain == e.chain && o.entry.family == e.family && o.entry.first == e.first),
+            Item::CatalogEntry(e) => {
+                catalog.next(&e.chain, e.family) > e.first
+                    && !catalog.all_waiting().any(|(_, o)| o.entry.chain == e.chain && o.entry.family == e.family && o.entry.first == e.first)
+                    // An entry that would take a listed segment's place (rules version 10) waits while it still may.
+                    && !catalog.spans(&e.chain, e.family).any(|(f, l, x)| f == e.first && l == e.last && x.is_some_and(|x| x.id != e.segment(net) && reg.may_supersede(&x.id, height)))
+            }
             Item::Attest(a) => catalog.waiting(&a.segment).is_none() && !waiting().iter().any(|w| matches!(w, Item::CatalogEntry(e) if e.segment(net) == a.segment)),
             _ => true,
         })
@@ -803,42 +852,97 @@ pub fn round(node: &Node, net: &Net, catalog: &Catalog, weight: u64, height: u64
     let end = Instant::now() + MEASURE_BUDGET;
     for (k, &(p, family)) in todo.iter().enumerate() {
         let share = end.saturating_duration_since(Instant::now()) / (todo.len() - k) as u32;
-        if measuring_on && measure_until(node, p, family, usize::MAX, Some(Instant::now() + share)) {
+        // A merge-mined chain's blocks from rules version 10: canonical units, cut on from the listed segments' end.
+        let unit = unit_kind(net, p, family, height);
+        let next = catalog.next(p.key, family);
+        let from_range = if unit == UNIT_CANON { next / RANGE } else { 0 };
+        if measuring_on && measure_until(node, p, unit, from_range, usize::MAX, Some(Instant::now() + share)) {
             more = true;
             measuring.get_or_insert_with(|| format!("{} {}", p.name, family_name(family)));
         }
         if weight == 0 {
             continue;
         }
-        // Attest what matches our own root.
+        // Attest what matches our own root, made in the entry's own form.
         for (id, cand) in catalog.all_waiting() {
             let e = &cand.entry;
             if e.chain != p.key || e.family != family || cand.behind.contains(&me) {
                 continue;
             }
-            // Never behind two entries for the same heights.
-            if catalog.all_waiting().any(|(_, o)| o.entry.chain == e.chain && o.entry.family == e.family && o.entry.first == e.first && o.behind.contains(&me)) {
+            // A raw entry of a merge-mined chain's blocks from version 10 can't be confirmed any more.
+            if unit == UNIT_CANON && !cand.canon {
                 continue;
             }
-            if root_of(node, p, family, e.first, e.last) == Some((e.bytes, e.root)) {
+            // Never behind two entries for the same heights.
+            if catalog.all_waiting().any(|(_, o)| o.entry.chain == e.chain && o.entry.family == e.family && o.entry.first == e.first && o.behind.contains(&me) && (o.canon || unit != UNIT_CANON)) {
+                continue;
+            }
+            if root_of(node, p, listed_kind(family, cand.canon), e.first, e.last) == Some((e.bytes, e.root)) {
                 let mut a = Attest { segment: *id, attester: me, sig: [0; 64] };
                 a.sig = block::sign(&node.identity, &a.message(net));
                 add(Item::Attest(a));
             }
         }
+        // Rules version 10: a listing that another entry of its heights may take the place of (a raw merge-mined one no
+        // one holds), offered as this arcade makes it.
+        offer_replacements(node, net, reg, p, family, unit, &me, height);
         // Offer the next segment when nobody has.
-        let next = catalog.next(p.key, family);
-        if catalog.all_waiting().any(|(_, o)| o.entry.chain == p.key && o.entry.family == family && o.entry.first == next) {
+        if catalog.all_waiting().any(|(_, o)| o.entry.chain == p.key && o.entry.family == family && o.entry.first == next && (o.canon || unit != UNIT_CANON)) {
             continue;
         }
-        let Some(span) = spans(p.chain_no, family, catalog.segment_bytes()).into_iter().find(|s| s.first == next) else { continue };
-        let Some((bytes, root)) = root_of(node, p, family, span.first, span.last) else { continue };
+        let cut = if unit == UNIT_CANON { spans_from(p.chain_no, unit, catalog.segment_bytes(), next) } else { spans(p.chain_no, family, catalog.segment_bytes()) };
+        let Some(span) = cut.into_iter().find(|s| s.first == next) else { continue };
+        let Some((bytes, root)) = root_of(node, p, unit, span.first, span.last) else { continue };
         let mut e = CatalogEntry { chain: p.key.to_string(), family, first: span.first, last: span.last, bytes, manifest: [0; 32], root, poster: me, sig: [0; 64] };
         e.sig = block::sign(&node.identity, &e.message(net));
         add(Item::CatalogEntry(e));
     }
     BUSY.store(more, std::sync::atomic::Ordering::Relaxed);
     STATE.lock().unwrap().measuring = measuring;
+}
+
+/// Listings a replacement is offered for in one round, at most (each may be a root made from 16 MiB of units; the rest
+/// wait for the next rounds).
+const REPLACEMENTS_PER_ROUND: usize = 2;
+
+/// Rules version 10 (docs/ARC-ROOTS.md): for each listing of `family` of `p` that another entry of its heights may take
+/// the place of now (registry::Registry::may_supersede: a raw merge-mined one no one holds), the root of its heights
+/// as this arcade makes it (in `unit`s: canonical for a merge-mined chain's blocks), offered when it differs and no
+/// entry for those heights waits (one that does is attested above when it is ours). Listings whose root comes out the
+/// same are remembered and not made again.
+#[allow(clippy::too_many_arguments)]
+fn offer_replacements(node: &Node, net: &Net, reg: &Registry, p: &ChainParams, family: u8, unit: u8, me: &block::Key, height: u64) {
+    static SAME: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
+    let catalog = reg.catalog();
+    let mut offered = 0;
+    for (first, last, l) in catalog.spans(p.key, family) {
+        if offered >= REPLACEMENTS_PER_ROUND {
+            return;
+        }
+        let Some(l) = l else { continue };
+        if !reg.may_supersede(&l.id, height) || SAME.lock().unwrap().contains(&l.id) {
+            continue;
+        }
+        if catalog.all_waiting().any(|(_, o)| o.entry.chain == p.key && o.entry.family == family && o.entry.first == first && (o.canon || unit != UNIT_CANON)) {
+            continue;
+        }
+        // Ours waits for a block already.
+        if waiting().iter().any(|i| matches!(i, Item::CatalogEntry(e) if e.chain == p.key && e.family == family && e.first == first && e.poster == *me)) {
+            continue;
+        }
+        let Some((bytes, root)) = root_of(node, p, unit, first, last) else { continue };
+        if (bytes, root) == (l.entry.bytes, l.entry.root) {
+            SAME.lock().unwrap().insert(l.id);
+            continue;
+        }
+        let mut e = CatalogEntry { chain: p.key.to_string(), family, first, last, bytes, manifest: [0; 32], root, poster: *me, sig: [0; 64] };
+        e.sig = block::sign(&node.identity, &e.message(net));
+        if add(Item::CatalogEntry(e)) {
+            offered += 1;
+            let form = if unit == UNIT_CANON { " in canonical form" } else { "" };
+            eprintln!("arc: {} {} {first}..={last}: its listing may be replaced (rules version 10); offered{form} as made here", p.name, family_name(family));
+        }
+    }
 }
 
 /// Bytes free on the disk holding `path` (Linux, macOS and Windows alike).
@@ -1031,7 +1135,7 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
                 }
                 continue;
             }
-            match seal_on(&n, &net, p, family, full, yield_to_installs) {
+            match seal_on(&n, &net, p, family, full, height, yield_to_installs) {
                 Ok(true) => {}
                 // More left (time up, or an install came first); a failure stays shown.
                 Ok(false) => {
@@ -1066,7 +1170,7 @@ fn seal_work(node: &Node, net: &Net, p: &ChainParams, family: u8) -> Option<(u64
     let mut settled = tip.checked_sub(SETTLED.max(arcade_chaindb::db::UNDO_DEPTH) as u64)?;
     // An index family no further than its index has journaled; blocks and the coins they spend (made from the blocks)
     // as far as the chain is settled.
-    if !matches!(family, segment::FAMILY_BLOCKS | segment::FAMILY_COINS | segment::FAMILY_BLOBS | segment::FAMILY_BLOBS_TEMP) {
+    if !from_chain(family) {
         settled = settled.min(journal_span(node, p, family)?.1 as u64);
     }
     Some((next, settled))
@@ -1101,7 +1205,11 @@ const SEAL_BATCH_BYTES: usize = 1 << 30;
 
 /// Seal what is settled of a family into its open segment, closing segments as ranges fill them, until it's caught up
 /// (or a few minutes have passed: the next round goes on). Whether it caught up.
-fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u64, yield_to_installs: bool) -> Result<bool, String> {
+///
+/// A new open segment of a merge-mined chain's blocks is sealed in canonical form from rules version 10 (the ARCADE
+/// block at `height`, [`unit_kind`]); one open already goes on in the form it began in.
+#[allow(clippy::too_many_arguments)]
+fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u64, height: u64, yield_to_installs: bool) -> Result<bool, String> {
     let me = node.identity.verifying_key().to_bytes();
     let what = family_name(family);
     let t0 = std::time::Instant::now();
@@ -1120,7 +1228,11 @@ fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u6
         }
         let Some((next, settled)) = seal_work(node, net, p, family).filter(|(n, s)| n <= s) else { return Ok(true) };
         let closed = crate::arcseal::replicas(node, net).iter().filter(|r| r.chain == p.key && r.family == family).map(|r| r.last + 1).max().unwrap_or(0).max(crate::fogkeep::released_end(p.key, family));
-        let mut open = crate::arcseal::Open::start(node, net, p.key, family, closed)?;
+        let mut open = crate::arcseal::Open::start(node, net, p.key, family, closed, unit_kind(net, p, family, height) == UNIT_CANON)?;
+        let kind = listed_kind(family, open.canon);
+        if walk.family != kind {
+            walk = Units::new(node, p, kind);
+        }
         // A segment that ended at its range's end but whose close didn't go: closed again before anything is added.
         if open.is_full(RANGE, full) {
             close_then_prune(open, full, true, |o| o.close(node, net, &me), prune)?;
@@ -1441,6 +1553,28 @@ mod tests {
         assert!(off_note(&["Pepecoin".into(), "Dogecoin".into()]).unwrap().contains("Pepecoin, Dogecoin"));
     }
 
+    /// Rules version 10 (docs/ARC-ROOTS.md): a merge-mined chain's blocks are cut, rooted and sealed as canonical units
+    /// from the version's height (unit kind 0x80, never on the chain); a canonical block reads back as the same block
+    /// with the format its kind names, and is made whole again with the AuxPoW the block's meta keeps.
+    #[test]
+    fn merge_mined_blocks_are_canonical_units_from_rules_version_10() {
+        let net = Net { rules: &[(3, 0), (10, 500)], ..arcade_arc::params::TESTNET };
+        let flop = arcade_chain::params::by_key("flop").unwrap();
+        let ltc = arcade_chain::params::by_key("ltc").unwrap();
+        assert_eq!((unit_kind(&net, flop, 0, 499), unit_kind(&net, flop, 0, 500)), (0, UNIT_CANON));
+        assert_eq!(unit_kind(&net, flop, segment::FAMILY_COINS, 500), segment::FAMILY_COINS);
+        assert_eq!(unit_kind(&net, ltc, 0, 500), 0);
+        assert_eq!((listed_kind(0, true), listed_kind(0, false), listed_kind(segment::FAMILY_ORD, true)), (UNIT_CANON, 0, segment::FAMILY_ORD));
+        assert!(from_chain(UNIT_CANON) && !from_chain(segment::FAMILY_ORD));
+        let raw = include_bytes!("testdata/flop-335921.bin");
+        let b = arcade_chain::Block::parse_with(raw, &unit_format(flop, 0)).unwrap();
+        let canon = segment::canonical_block(&flop.format, raw).unwrap();
+        let c = arcade_chain::Block::parse_with(&canon, &unit_format(flop, UNIT_CANON)).unwrap();
+        assert!(c.auxpow.is_none() && b.auxpow.is_some());
+        assert_eq!((c.id, c.txs.iter().map(|t| t.txid).collect::<Vec<_>>()), (b.id, b.txs.iter().map(|t| t.txid).collect::<Vec<_>>()));
+        assert_eq!(segment::with_auxpow(&canon, &b.auxpow.unwrap().raw), raw.to_vec());
+    }
+
     #[test]
     fn dogefeed_is_a_journaled_family_collections_is_not() {
         use arcade_chaindb::journal::DOGEFEED;
@@ -1458,7 +1592,7 @@ mod tests {
     }
 
     #[test]
-    fn dunes_is_family_14_listed_from_rules_version_10() {
+    fn dunes_is_family_14_listed_from_rules_version_11() {
         use arcade_chaindb::journal::DUNES;
         assert_eq!(DUNES, segment::FAMILY_DUNES);
         assert_eq!(DUNES, 14);
@@ -1467,7 +1601,7 @@ mod tests {
         assert!(JOURNALED.contains(&(DUNES, arcade_ledger::dunes::INDEX)));
         assert_eq!(arcade_ledger::dunes::INDEX, "dune.v2");
         assert!(segment::FAMILIES.contains(&DUNES));
-        // No network schedules rules version 10 (RULES_DUNES) yet; 9 is ord packs: the catalog doesn't take it anywhere.
+        // No network schedules rules version 11 (RULES_DUNES) yet; 9 is ord packs, 10 arc roots: the catalog doesn't take it anywhere.
         assert!(!segment::family_at(&arcade_arc::params::MAINNET, DUNES, 10_000_000));
         assert!(!segment::family_at(&arcade_arc::params::TESTNET, DUNES, 10_000_000));
     }
@@ -1541,7 +1675,7 @@ mod tests {
 
     /// An open segment from height 0 under `arc` with `n` small units sealed.
     fn open_with(arc: &std::path::Path, owner: &[u8; 32], n: usize) -> crate::arcseal::Open {
-        let mut o = crate::arcseal::Open::start_at(arc, &params::TESTNET, "peptest", 0, 0, &mut |a, b| std::fs::rename(a, b)).unwrap();
+        let mut o = crate::arcseal::Open::start_at(arc, &params::TESTNET, "peptest", 0, 0, false, &mut |a, b| std::fs::rename(a, b)).unwrap();
         let units: Vec<Vec<u8>> = (0..n).map(|i| vec![i as u8; 40 + i % 7]).collect();
         o.append(owner, &units).unwrap();
         o
@@ -1671,7 +1805,7 @@ mod tests {
     /// A segment through its range's end with a full segment's bytes is one whose close is still owed.
     #[test]
     fn a_full_open_segment_is_known_as_owing_its_close() {
-        let mut o = crate::arcseal::Open { chain: "peptest".into(), family: 0, first: 0, through: Some(RANGE - 1), bytes: 100, mask: [0; 32], dir: std::path::PathBuf::new() };
+        let mut o = crate::arcseal::Open { chain: "peptest".into(), family: 0, canon: false, first: 0, through: Some(RANGE - 1), bytes: 100, mask: [0; 32], dir: std::path::PathBuf::new() };
         assert!(o.is_full(RANGE, 100));
         assert!(!o.is_full(RANGE, 101), "short of a full segment: goes on into the next range");
         o.through = Some(RANGE - 2);

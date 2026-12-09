@@ -459,6 +459,9 @@ impl catalog::Weights for Weights<'_> {
     fn total(&self) -> u128 {
         self.1
     }
+    fn holders(&self, segment: &Hash) -> u64 {
+        self.0.holders_of(segment)
+    }
 }
 
 /// The leaves a registration proof opens: the seed of the block `CHALLENGE_DELAY` after the
@@ -957,6 +960,12 @@ impl Registry {
         self.replicas.iter().map(|(id, r)| (*id, r.segment, r.owner, self.share(&r.segment))).collect()
     }
 
+    /// Whether an entry of the listed segment's heights, offered in the block at `height`, may take its place (rules
+    /// version 10, catalog::Catalog::may_supersede).
+    pub fn may_supersede(&self, segment: &Hash, height: u64) -> bool {
+        self.catalog.may_supersede(segment, height, &Weights(self, self.total()))
+    }
+
     /// Registered replicas of a segment.
     pub fn holders_of(&self, segment: &Hash) -> u64 {
         self.holders.get(segment).map_or(0, |h| h.0)
@@ -1014,6 +1023,14 @@ impl Registry {
         let before = std::mem::replace(&mut self.catalog, catalog);
         let pot_before = self.pot;
         let mut ops = Vec::new();
+        // Listings another entry of their heights superseded (rules version 10): their replicas go, as a removed
+        // segment's do.
+        for seg in cu.superseded() {
+            let gone: Vec<Hash> = self.replicas.iter().filter(|(_, r)| r.segment == seg).map(|(id, _)| *id).collect();
+            for id in gone {
+                self.put(Op::Replica(id, None), &mut ops);
+            }
+        }
         let mut stamped: Vec<(Lane, Payout, Hash)> = Vec::new();
         for item in items {
             let r = match item {

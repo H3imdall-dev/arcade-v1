@@ -9,7 +9,9 @@
 //!                  with the owner's key). Both are fixed by sealed.bin, so the per-leaf hash
 //!                  files are not kept: a proof rebuilds one chunk of them (merkle::SUBTREE_BLOCK
 //!                  leaves) and reads the rest from here.
-//!   replica.json   {chain, family, first, last, bytes, leaves, segment, root, replica_root, sealed_at}
+//!   replica.json   {chain, family, first, last, bytes, leaves, segment, root, replica_root, sealed_at, canon}
+//!                  (canon: true for a merge-mined chain's blocks in canonical form, rules version 10,
+//!                  docs/ARC-ROOTS.md: each block's AuxPoW left out, put back from the block's meta when read)
 //! A segment sealed earlier may still have sealed.hashes and data.hashes, one hash per leaf.
 //! Those are checked against replica.json, written out as tree.cache, read back, and only then
 //! removed. A file that doesn't match is left where it is.
@@ -44,6 +46,8 @@ pub struct Replica {
     /// The segment's place (block::slot): every leaf is sealed under it.
     pub mask: Hash,
     pub dir: PathBuf,
+    /// Its blocks are in canonical form (rules version 10, docs/ARC-ROOTS.md): no AuxPoW.
+    pub canon: bool,
 }
 
 /// What a sealing run is doing: (what, done, in all, which heights). `what` is the segment id hex (arc.seal) or a
@@ -125,6 +129,7 @@ fn read_replica(dir: &std::path::Path) -> Option<Replica> {
         // A replica sealed before leaves were masked by the segment's place has none: it isn't read (sealed again).
         mask: hash_hex(v["mask"].as_str()?)?,
         dir: dir.to_path_buf(),
+        canon: v["canon"].as_bool().unwrap_or(false),
     })
 }
 
@@ -186,14 +191,16 @@ pub fn sealing_at() -> Option<Busy> {
 /// Seal one segment (its catalog entry's fields) under this arcade's key. Blocks the caller
 /// for as long as it takes (run it on its own thread). The replica, or why not.
 #[allow(clippy::too_many_arguments)]
-pub fn seal(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: Hash, first: u64, last: u64, bytes: u64, root: Hash) -> Result<Replica, String> {
-    seal_with(node, net, p, family, segment, first, last, bytes, root, &mut |h| unit(node, p, family, h))
+/// `canon`: the listing's root is over its blocks' canonical form (catalog::Listed::canon), so they are sealed so.
+pub fn seal(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: Hash, first: u64, last: u64, bytes: u64, root: Hash, canon: bool) -> Result<Replica, String> {
+    let kind = if canon { crate::arcseg::UNIT_CANON } else { family };
+    seal_with(node, net, p, family, segment, first, last, bytes, root, canon, &mut |h| unit(node, p, kind, h))
 }
 
 /// [`seal`] with the units given (height -> bytes) instead of read from this arcade's chain: a merge-mined block's
 /// listed form taken over from the segment's holders (crate::arcfraud::adopt_listed).
 #[allow(clippy::too_many_arguments)]
-pub fn seal_with(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: Hash, first: u64, last: u64, bytes: u64, root: Hash,
+pub fn seal_with(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: Hash, first: u64, last: u64, bytes: u64, root: Hash, canon: bool,
                  units: &mut dyn FnMut(u64) -> Result<Vec<u8>, String>) -> Result<Replica, String> {
     let dir = dir_of(node, net, &segment);
     if let Some(r) = read_replica(&dir) {
@@ -206,7 +213,7 @@ pub fn seal_with(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: H
         }
         *s = Some((hex::encode(segment), 0, bytes.div_ceil(DATA_LEAF as u64), Some((p.key.to_string(), family, first, last))));
     }
-    let r = seal_into(node, p, family, &dir, segment, first, last, bytes, root, units);
+    let r = seal_into(node, p, family, &dir, segment, first, last, bytes, root, canon, units);
     *SEALING.lock().unwrap() = None;
     forget_cache();
     if r.is_err() {
@@ -216,7 +223,7 @@ pub fn seal_with(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: H
 }
 
 #[allow(clippy::too_many_arguments)]
-fn seal_into(node: &Node, p: &ChainParams, family: u8, dir: &std::path::Path, segment: Hash, first: u64, last: u64, bytes: u64, root: Hash,
+fn seal_into(node: &Node, p: &ChainParams, family: u8, dir: &std::path::Path, segment: Hash, first: u64, last: u64, bytes: u64, root: Hash, canon: bool,
              units: &mut dyn FnMut(u64) -> Result<Vec<u8>, String>) -> Result<Replica, String> {
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(dir).map_err(io)?;
@@ -319,7 +326,7 @@ fn seal_into(node: &Node, p: &ChainParams, family: u8, dir: &std::path::Path, se
     drop(data);
     std::fs::remove_file(&data_path).map_err(io)?;
     let v = json!({"chain": p.key, "family": family, "first": first, "last": last, "bytes": bytes, "leaves": leaves, "segment": hex::encode(segment),
-                   "root": hex::encode(root), "replica_root": hex::encode(replica_root), "mask": hex::encode(mask), "sealed_at": arcade_app::now()});
+                   "root": hex::encode(root), "replica_root": hex::encode(replica_root), "mask": hex::encode(mask), "sealed_at": arcade_app::now(), "canon": canon});
     std::fs::write(dir.join("replica.json"), v.to_string()).map_err(io)?;
     read_replica(dir).ok_or_else(|| "replica.json unreadable".into())
 }
@@ -684,12 +691,15 @@ pub fn reader(node: std::sync::Weak<Node>) -> arcade_chaindb::db::SealedReader {
             None => arcade_chain::params::ALL_CHAINS.iter().find(|p| p.chain_no == c)?.key,
         };
         let h = node.chain.header(c, hash).ok()??.height as u64;
-        let raw = sealed_unit(&node, &net, key, arcade_arc::segment::FAMILY_BLOCKS, h)?;
+        let (raw, canon) = sealed_unit_form(&node, &net, key, arcade_arc::segment::FAMILY_BLOCKS, h)?;
         match arcade {
             Some(_) => {
                 let b = arcade_arc::block::Block::decode(&raw).ok()?;
                 (b.id() == *hash).then(|| arcade_arc::store::stored_block(&b).encode())
             }
+            // A canonical replica (rules version 10) holds the block without its AuxPoW: put back from the block's
+            // meta, kept with its header when its body went (docs/ARC-ROOTS.md).
+            None if canon => Some(arcade_arc::segment::with_auxpow(&raw, &node.chain.block_auxpow(c, hash).ok()??)),
             None => Some(raw),
         }
     })
@@ -933,6 +943,9 @@ impl Replica {
 pub struct Open {
     pub chain: String,
     pub family: u8,
+    /// Its blocks are sealed in canonical form (rules version 10): fixed when it starts, so a segment open when the
+    /// version starts closes in the form it began in.
+    pub canon: bool,
     pub first: u64,
     /// The last height sealed (None: nothing yet).
     pub through: Option<u64>,
@@ -1071,7 +1084,8 @@ fn read_open(net: &Net, dir: &std::path::Path) -> Option<Open> {
     let chain = v["chain"].as_str()?.to_string();
     let family = v["family"].as_u64()? as u8;
     let first = v["first"].as_u64()?;
-    Some(Open { mask: arcade_arc::block::slot(net, &chain, family, first), chain, family, first, through: v["through"].as_u64(), bytes: v["bytes"].as_u64()?, dir: dir.to_path_buf() })
+    let canon = v["canon"].as_bool().unwrap_or(false);
+    Some(Open { mask: arcade_arc::block::slot(net, &chain, family, first), chain, family, canon, first, through: v["through"].as_u64(), bytes: v["bytes"].as_u64()?, dir: dir.to_path_buf() })
 }
 
 /// chains.remove: a coin's sealed replicas and open segments go with the rest of its data, on every network (they
@@ -1171,14 +1185,16 @@ fn seal_run(me: &[u8; 32], mask: &Hash, start: u64, data: &[u8], file: &std::fs:
 }
 
 impl Open {
-    /// A new open segment from height `first` (one there for another first height is started again).
+    /// A new open segment from height `first` (one there for another first height is started again), its blocks in
+    /// canonical form when `canon` (one there for the same first height goes on in its own form).
     /// A folder there that can't be used is never deleted while it holds sealed bytes: a close whose move didn't go is
     /// finished (and the caller asks again next round), anything else is set aside in quarantine/.
-    pub fn start(node: &Node, net: &Net, chain: &str, family: u8, first: u64) -> Result<Open, String> {
-        Self::start_at(&arc_dir(node, net), net, chain, family, first, &mut fs_rename)
+    pub fn start(node: &Node, net: &Net, chain: &str, family: u8, first: u64, canon: bool) -> Result<Open, String> {
+        Self::start_at(&arc_dir(node, net), net, chain, family, first, canon, &mut fs_rename)
     }
 
-    pub(crate) fn start_at(arc: &Path, net: &Net, chain: &str, family: u8, first: u64, rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>) -> Result<Open, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_at(arc: &Path, net: &Net, chain: &str, family: u8, first: u64, canon: bool, rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>) -> Result<Open, String> {
         let dir = open_dir_at(arc, chain, family);
         if let Some(o) = read_open(net, &dir).filter(|o| o.first == first) {
             return Ok(o);
@@ -1195,13 +1211,13 @@ impl Open {
             }
         }
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let o = Open { chain: chain.to_string(), family, first, through: None, bytes: 0, mask: arcade_arc::block::slot(net, chain, family, first), dir };
+        let o = Open { chain: chain.to_string(), family, canon, first, through: None, bytes: 0, mask: arcade_arc::block::slot(net, chain, family, first), dir };
         o.save()?;
         Ok(o)
     }
 
     fn save(&self) -> Result<(), String> {
-        let v = json!({"chain": self.chain, "family": self.family, "first": self.first, "through": self.through, "bytes": self.bytes});
+        let v = json!({"chain": self.chain, "family": self.family, "first": self.first, "through": self.through, "bytes": self.bytes, "canon": self.canon});
         let tmp = self.dir.join("open.json.tmp");
         std::fs::write(&tmp, v.to_string()).map_err(|e| e.to_string())?;
         rename_retrying(&tmp, &self.dir.join("open.json"), MOVE_TRIES, &mut fs_rename).map_err(|e| e.to_string())
@@ -1300,7 +1316,7 @@ impl Open {
         let segment = segment_id(net, &self.chain, self.family, self.first, last, bytes, root);
         let v = json!({"chain": self.chain, "family": self.family, "first": self.first, "last": last, "bytes": bytes, "leaves": leaves,
                        "segment": hex::encode(segment), "root": hex::encode(root), "replica_root": hex::encode(replica_root),
-                       "mask": hex::encode(self.mask), "sealed_at": arcade_app::now()});
+                       "mask": hex::encode(self.mask), "sealed_at": arcade_app::now(), "canon": self.canon});
         let tmp = self.dir.join("replica.json.tmp");
         std::fs::write(&tmp, v.to_string()).map_err(|e| e.to_string())?;
         rename_retrying(&tmp, &self.dir.join("replica.json"), MOVE_TRIES, &mut fs_rename).map_err(|e| e.to_string())?;
@@ -1348,11 +1364,17 @@ impl Open {
 
 /// A unit sealed here, closed or still open (for the readers).
 pub(crate) fn sealed_unit(node: &Node, net: &Net, chain: &str, family: u8, h: u64) -> Option<Vec<u8>> {
+    sealed_unit_form(node, net, chain, family, h).map(|u| u.0)
+}
+
+/// [`sealed_unit`], and whether it is in canonical form (a merge-mined block without its AuxPoW, rules version 10).
+pub(crate) fn sealed_unit_form(node: &Node, net: &Net, chain: &str, family: u8, h: u64) -> Option<(Vec<u8>, bool)> {
     let me = node.identity.verifying_key().to_bytes();
     if let Some(r) = replicas(node, net).into_iter().find(|r| r.chain == chain && r.family == family && r.first <= h && h <= r.last) {
-        return r.block(&me, h).ok();
+        return r.block(&me, h).ok().map(|u| (u, r.canon));
     }
-    opens(node, net).into_iter().find(|o| o.chain == chain && o.family == family && o.first <= h && o.through.is_some_and(|t| h <= t))?.unit(&me, h).ok()
+    let o = opens(node, net).into_iter().find(|o| o.chain == chain && o.family == family && o.first <= h && o.through.is_some_and(|t| h <= t))?;
+    o.unit(&me, h).ok().map(|u| (u, o.canon))
 }
 
 #[cfg(test)]
@@ -1430,7 +1452,7 @@ mod tests {
             })
             .collect();
         std::fs::write(dir.join("sealed.bin"), sealed).unwrap();
-        let r = Replica { chain: "peptest".into(), family: 0, first: 100, last: 104, bytes: seg.len() as u64, leaves, segment, root: [0; 32], replica_root: [0; 32], mask: segment, dir: dir.clone() };
+        let r = Replica { chain: "peptest".into(), family: 0, first: 100, last: 104, bytes: seg.len() as u64, leaves, segment, root: [0; 32], replica_root: [0; 32], mask: segment, dir: dir.clone(), canon: false };
         for (k, b) in blocks.iter().enumerate() {
             assert_eq!(&r.block(&owner, 100 + k as u64).unwrap(), b, "block {}", 100 + k);
         }
@@ -1456,7 +1478,7 @@ mod tests {
         std::fs::write(dir.join("data.hashes"), dh.concat()).unwrap();
         std::fs::write(dir.join("sealed.hashes"), sh.concat()).unwrap();
         let r = Replica { chain: "peptest".into(), family: 0, first: 0, last: 9, bytes: leaves * DATA_LEAF as u64, leaves, segment,
-                          root: merkle::root(&dh).unwrap(), replica_root: merkle::root(&sh).unwrap(), mask: segment, dir: dir.clone() };
+                          root: merkle::root(&dh).unwrap(), replica_root: merkle::root(&sh).unwrap(), mask: segment, dir: dir.clone(), canon: false };
         let opened = r.open(&owner, &[0, 5, 36]).unwrap();
         for (o, i) in opened.iter().zip([0u64, 5, 36]) {
             assert_eq!(o.data, data[i as usize]);
@@ -1476,7 +1498,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let owner = [5u8; 32];
-        let mut o = Open { chain: "peptest".into(), family: 0, first: 200, through: None, bytes: 0, mask: [6u8; 32], dir: dir.clone() };
+        let mut o = Open { chain: "peptest".into(), family: 0, canon: false, first: 200, through: None, bytes: 0, mask: [6u8; 32], dir: dir.clone() };
         let blocks: Vec<Vec<u8>> = [80usize, 1, 127, 300, 46, 0, 999, 128, 7].iter().enumerate().map(|(i, n)| (0..*n).map(|k| (i * 13 + k * 3) as u8).collect()).collect();
         let mut done = 0;
         for take in [1usize, 3, 2, 3] {
@@ -1514,7 +1536,7 @@ mod tests {
     /// An open segment from height 0 with `some_blocks` sealed into it.
     fn an_open_segment(arc: &Path, owner: &[u8; 32]) -> (Open, Vec<Vec<u8>>) {
         let net = arcade_arc::params::TESTNET;
-        let mut o = Open::start_at(arc, &net, "peptest", 0, 0, &mut fs_rename).unwrap();
+        let mut o = Open::start_at(arc, &net, "peptest", 0, 0, false, &mut fs_rename).unwrap();
         let blocks = some_blocks();
         o.append(owner, &blocks[..3]).unwrap();
         o.append(owner, &blocks[3..]).unwrap();
@@ -1617,7 +1639,7 @@ mod tests {
             assert_eq!(&again.unit(&owner, h as u64).unwrap(), b, "block {h} still reads from the open segment");
         }
         assert!(replicas_on_disk_at(&arc).is_empty());
-        let started = Open::start_at(&arc, &net, "peptest", 0, 0, &mut fs_rename).unwrap();
+        let started = Open::start_at(&arc, &net, "peptest", 0, 0, false, &mut fs_rename).unwrap();
         assert_eq!((started.through, started.bytes), (through, bytes), "start gives the same open segment back");
         let r = recover_at(&arc, "peptest", 0, &mut fs_rename).unwrap().expect("the pending move is finished");
         assert!(!dir.exists());
@@ -1638,7 +1660,7 @@ mod tests {
         let _ = o.close_at(&arc, &net, &owner, &mut |_, _| Err(other_error()));
         std::fs::remove_file(dir.join("open.json")).unwrap();
         std::fs::remove_file(dir.join("offsets.bin")).unwrap();
-        let e = Open::start_at(&arc, &net, "peptest", 0, 0, &mut fs_rename).unwrap_err();
+        let e = Open::start_at(&arc, &net, "peptest", 0, 0, false, &mut fs_rename).unwrap_err();
         assert!(e.contains("finished moving"), "{e}");
         let rs = replicas_on_disk_at(&arc);
         assert_eq!(rs.len(), 1);
@@ -1656,7 +1678,7 @@ mod tests {
         let (o, _) = an_open_segment(&arc, &owner);
         let sealed = std::fs::read(o.dir.join("sealed.bin")).unwrap();
         std::fs::remove_file(o.dir.join("open.json")).unwrap();
-        let fresh = Open::start_at(&arc, &net, "peptest", 0, 0, &mut fs_rename).unwrap();
+        let fresh = Open::start_at(&arc, &net, "peptest", 0, 0, false, &mut fs_rename).unwrap();
         assert_eq!((fresh.through, fresh.bytes), (None, 0));
         let q: Vec<PathBuf> = std::fs::read_dir(arc.join("quarantine")).unwrap().map(|e| e.unwrap().path()).collect();
         assert_eq!(q.len(), 1);
@@ -1664,7 +1686,7 @@ mod tests {
         // Another first height asked for while this one holds sealed bytes: set aside too.
         let mut o2 = fresh;
         o2.append(&owner, &some_blocks()[..2]).unwrap();
-        let next = Open::start_at(&arc, &net, "peptest", 0, 10_000, &mut fs_rename).unwrap();
+        let next = Open::start_at(&arc, &net, "peptest", 0, 10_000, false, &mut fs_rename).unwrap();
         assert_eq!(next.first, 10_000);
         assert_eq!(std::fs::read_dir(arc.join("quarantine")).unwrap().count(), 2);
         std::fs::remove_dir_all(&arc).unwrap();
@@ -1744,6 +1766,7 @@ mod tests {
             replica_root: merkle::root(&sh).unwrap(),
             mask: segment,
             dir: dir.clone(),
+            canon: false,
         };
         (dir, owner, r, data, dh, sh)
     }

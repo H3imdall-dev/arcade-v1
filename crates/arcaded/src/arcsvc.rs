@@ -2081,7 +2081,7 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
                 // Sealing first: it starts its own thread and doesn't need the measured cuts (seal_work), so a round
                 // with measuring left never holds it back (2026-11-27: installed at runtime, nothing sealed for 25+
                 // minutes while the first round measured).
-                crate::arcseg::catalog_round(&n, &s2.net, reg.catalog(), weight, next);
+                crate::arcseg::catalog_round(&n, &s2.net, &reg, weight, next);
                 // The CPU level's share (crate::cpu): a weak machine rests in proportion to the round's work.
                 let pace = crate::cpu::rest_for(began.elapsed());
                 std::thread::sleep(Duration::from_secs(if crate::arcseg::busy() { 2 } else { 60 }).max(pace));
@@ -3698,13 +3698,13 @@ pub fn seal(node: &Arc<Node>, req: &Value) -> Result<Value, String> {
     if let Some((id, _, _)) = crate::arcseal::sealing() {
         return Err(format!("segment {id} is being sealed"));
     }
-    let (n, net, id) = (node.clone(), svc.net, listed.id);
+    let (n, net, id, canon) = (node.clone(), svc.net, listed.id, listed.canon);
     std::thread::Builder::new()
         .name("arc sealing".into())
         .spawn(move || {
             crate::rulecheck::lowest_priority();
             let t0 = Instant::now();
-            match crate::arcseal::seal(&n, &net, p, e.family, id, e.first, e.last, e.bytes, e.root) {
+            match crate::arcseal::seal(&n, &net, p, e.family, id, e.first, e.last, e.bytes, e.root, canon) {
                 Ok(r) => eprintln!("arc: sealed {} {}..={} ({} leaves) in {:.0} s; replica root {}", r.chain, r.first, r.last, r.leaves, t0.elapsed().as_secs_f64(), hex::encode(r.replica_root)),
                 Err(why) => eprintln!("arc: sealing {}: {why}", hex::encode(id)),
             }
@@ -3896,7 +3896,7 @@ fn earn_view(node: &Node, p: &'static ChainParams) -> Result<Value, String> {
         .filter_map(|ix| match crate::arcseg::index_family(&ix) {
             None => Some(json!({"index": ix, "why": "not paid on this network: it has no journal family to seal"})),
             Some(f) if listing.is_some_and(|(net, at)| !arcade_arc::segment::family_at(&net, f, at)) => {
-                Some(json!({"index": ix, "why": if f == arcade_chaindb::journal::DUNES { "sealed and kept here, not paid on this network yet: the catalog takes the dunes family from rules version 10" } else { "not paid on this network yet: its journal family is listed from rules version 4" }}))
+                Some(json!({"index": ix, "why": if f == arcade_chaindb::journal::DUNES { "sealed and kept here, not paid on this network yet: the catalog takes the dunes family from rules version 11" } else { "not paid on this network yet: its journal family is listed from rules version 4" }}))
             }
             Some(f) if paid && !fams.contains(&f) => Some(json!({"index": ix, "why": "not sealed: its journals don't run here from the index's start (an index taken in as a copy)"})),
             _ => None,

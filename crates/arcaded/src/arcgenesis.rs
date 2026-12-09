@@ -480,7 +480,7 @@ static NOTE: Mutex<String> = Mutex::new(String::new());
 
 /// The replicas a genesis batch names: those of families block 0's catalog takes (`segment::family_at` at height 0,
 /// what `genesis::check_entry` asks of an entry). A family sealed and kept here before the catalog lists it (dunes,
-/// family 14, before rules version 10: docs/DUNES.md) is left out of the entries and of the commit alike. Its entry
+/// family 14, before rules version 11: docs/DUNES.md) is left out of the entries and of the commit alike. Its entry
 /// would be refused, and at assembly a commit naming a segment that isn't on the list strikes the owner's whole
 /// batch, the listed replicas with it.
 fn batch_replicas(net: &Net, replicas: Vec<crate::arcseal::Replica>) -> Vec<crate::arcseal::Replica> {
@@ -774,6 +774,7 @@ mod tests {
             replica_root: [family ^ 0x5a; 32],
             mask: [0; 32],
             dir: PathBuf::new(),
+            canon: false,
         };
         r.segment = entry_of(net, key, &r).segment(net);
         r

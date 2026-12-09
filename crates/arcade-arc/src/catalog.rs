@@ -21,6 +21,10 @@
 //!   window when it is less than half. On today's testnet (two genesis writers of 1 GiB each) one writer alone lists
 //!   an index segment; that is intended.
 //! - A removed entry is never taken again.
+//! - From rules version 10 (docs/ARC-ROOTS.md), a merge-mined chain's blocks entries offered from then on have a
+//!   **canonical** root (each block's AuxPoW left out, segment::canonical_block); one offered before can't be confirmed
+//!   any more. A raw-form listing of those with no registered replica may be **superseded** by an entry of the same
+//!   heights in canonical form, confirmed as any entry is; the old id is kept as superseded (not proved wrong).
 //!
 //! What this can't check is whether the root is the right one: that is what the attesters
 //! say, and what reveal demands and fraud proofs settle when they lie.
@@ -46,6 +50,11 @@ pub trait Weights {
     fn weight(&self, key: &Key) -> u64;
     /// All draw weight.
     fn total(&self) -> u128;
+    /// Registered replicas of a listed segment (rules version 10: a raw merge-mined listing with none may be
+    /// superseded by its canonical form). Without a registry behind it, taken as held.
+    fn holders(&self, _segment: &Hash) -> u64 {
+        1
+    }
 }
 
 /// A confirmed segment.
@@ -59,6 +68,8 @@ pub struct Listed {
     /// Confirmed with less than half of the draw weight (a tenth or more): in its challenge window until
     /// `height + CHALLENGE_WINDOW`.
     pub light: bool,
+    /// Its root is over the canonical form of its blocks (rules version 10, segment::canonical_at when it was offered).
+    pub canon: bool,
 }
 
 impl Listed {
@@ -74,6 +85,8 @@ pub struct Candidate {
     pub entry: CatalogEntry,
     /// The keys behind it: its poster, then the attesters in the order they came.
     pub behind: Vec<Key>,
+    /// Its root is over the canonical form of its blocks (segment::canonical_at at the block that offered it).
+    pub canon: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,14 +107,25 @@ fn line_of(e: &CatalogEntry) -> Line {
 enum Op {
     Offered(Hash),
     Attested(Hash),
-    /// `id` took its span; `dropped` is every entry that was offered for it, `id`'s too.
-    Confirmed { id: Hash, dropped: Vec<(Hash, Candidate)>, new_span: bool },
+    /// `id` took its span; `dropped` is every entry that was offered for it, `id`'s too; `replaced` the listing it
+    /// superseded there (rules version 10).
+    Confirmed { id: Hash, dropped: Vec<(Hash, Candidate)>, new_span: bool, replaced: Option<Listed> },
     Removed(Listed),
 }
 
 /// What one block did, for taking it back.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Undo(Vec<Op>);
+
+impl Undo {
+    /// The listings this block superseded (rules version 10): their replicas go with them.
+    pub fn superseded(&self) -> Vec<Hash> {
+        self.0.iter().filter_map(|op| match op {
+            Op::Confirmed { replaced: Some(old), .. } => Some(old.id),
+            _ => None,
+        }).collect()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Catalog {
@@ -113,6 +137,8 @@ pub struct Catalog {
     /// Where each confirmed segment is: its line and its span's place in it.
     listed: HashMap<Hash, (Line, usize)>,
     removed: HashSet<Hash>,
+    /// Listings another entry of the same heights took the place of (rules version 10), and the one that did.
+    superseded: HashMap<Hash, Hash>,
 }
 
 fn no(what: &'static str) -> BlockError {
@@ -121,7 +147,7 @@ fn no(what: &'static str) -> BlockError {
 
 impl Catalog {
     pub fn new(net: Net, full: u64) -> Self {
-        Catalog { net, full, lines: BTreeMap::new(), waiting: BTreeMap::new(), listed: HashMap::new(), removed: HashSet::new() }
+        Catalog { net, full, lines: BTreeMap::new(), waiting: BTreeMap::new(), listed: HashMap::new(), removed: HashSet::new(), superseded: HashMap::new() }
     }
 
     pub fn net(&self) -> Net {
@@ -169,6 +195,44 @@ impl Catalog {
         self.removed.contains(id)
     }
 
+    /// The listing that took this one's place, if another entry of its heights superseded it (rules version 10).
+    pub fn superseded_by(&self, id: &Hash) -> Option<Hash> {
+        self.superseded.get(id).copied()
+    }
+
+    /// The listing of the span of `line` starting at `first`, if it has one.
+    fn listing(&self, line: &Line, first: u64) -> Option<&Listed> {
+        let spans = self.lines.get(line)?;
+        let at = spans.binary_search_by_key(&first, |s| s.first).ok()?;
+        spans[at].listed.as_ref()
+    }
+
+    /// Whether `old`, listed, may be superseded at `height` by an entry of the same heights whose root is `canon`ical
+    /// (rules version 10): a raw-form listing of a merge-mined chain's blocks with no registered replica, by its
+    /// canonical form.
+    fn supersedable(&self, old: &Listed, canon: bool, height: u64, weights: &impl Weights) -> bool {
+        params::rules_v10(&self.net, height)
+            && canon
+            && !old.canon
+            && old.entry.family == segment::FAMILY_BLOCKS
+            && segment::merge_mined(&old.entry.chain)
+            && weights.holders(&old.id) == 0
+    }
+
+    /// Whether an entry of the listed segment `id`'s heights, offered at `height`, may take its place (rules version
+    /// 10): what an arcade asks before it offers one. Its confirmation is judged again at its block.
+    pub fn may_supersede(&self, id: &Hash, height: u64, weights: &impl Weights) -> bool {
+        let Some(old) = self.get(id) else { return false };
+        let canon = segment::canonical_at(&self.net, &old.entry.chain, old.entry.family, height);
+        self.supersedable(old, canon, height, weights)
+    }
+
+    /// A candidate in the raw form of a merge-mined chain's blocks once their canonical form applies (rules version
+    /// 10): it can't be confirmed, and its keys don't stand behind it.
+    fn stale(&self, c: &Candidate, height: u64) -> bool {
+        !c.canon && segment::canonical_at(&self.net, &c.entry.chain, c.entry.family, height)
+    }
+
     /// Take in a block's catalog entries and attestations, in the block's order. Other items
     /// are someone else's. On an error nothing has changed.
     pub fn apply(&mut self, items: &[Item], height: u64, weights: &impl Weights) -> Result<Undo, BlockError> {
@@ -187,21 +251,23 @@ impl Catalog {
         Ok(undo)
     }
 
-    /// May an entry be offered for `first..=last` of this line?
-    fn open(&self, line: &Line, first: u64, last: u64) -> bool {
+    /// May an entry be offered for `first..=last` of this line? The next span; a removed entry's; or, from rules
+    /// version 10, a listed one the entry may supersede ([`Catalog::supersedable`]).
+    fn open(&self, line: &Line, first: u64, last: u64, canon: bool, height: u64, weights: &impl Weights) -> bool {
         let spans = self.lines.get(line).map(Vec::as_slice).unwrap_or(&[]);
         if first == spans.last().map_or(0, |s| s.last + 1) {
             return true;
         }
         match spans.binary_search_by_key(&first, |s| s.first) {
-            Ok(at) => spans[at].listed.is_none() && spans[at].last == last,
+            Ok(at) => spans[at].last == last && spans[at].listed.as_ref().is_none_or(|old| self.supersedable(old, canon, height, weights)),
             Err(_) => false,
         }
     }
 
-    /// Does `key` stand behind an entry that waits for the span starting at `first`?
-    fn stands(&self, line: &Line, first: u64, key: &Key) -> bool {
-        self.waiting.values().any(|c| c.entry.first == first && c.entry.family == line.1 && c.entry.chain == line.0 && c.behind.contains(key))
+    /// Does `key` stand behind an entry that waits for the span starting at `first`? (Not one that can no longer be
+    /// confirmed, [`Catalog::stale`].)
+    fn stands(&self, line: &Line, first: u64, key: &Key, height: u64) -> bool {
+        self.waiting.values().any(|c| c.entry.first == first && c.entry.family == line.1 && c.entry.chain == line.0 && c.behind.contains(key) && !self.stale(c, height))
     }
 
     fn offer(&mut self, e: &CatalogEntry, height: u64, weights: &impl Weights, undo: &mut Undo) -> Result<(), BlockError> {
@@ -221,9 +287,13 @@ impl Catalog {
         if !segment::whole_ranges(e.first, e.last) {
             return Err(no("catalog entry: not whole ranges"));
         }
-        // The table, then at least a full segment of blocks.
+        let line = line_of(e);
+        let canon = segment::canonical_at(&self.net, &e.chain, e.family, height);
+        // The table, then at least a full segment of blocks; not asked of an entry that would supersede a listing
+        // (rules version 10): its span is fixed already, and its canonical form holds fewer bytes.
+        let replacing = params::rules_v10(&self.net, height) && self.listing(&line, e.first).is_some();
         let least = (e.last - e.first + 1).checked_mul(segment::ROW).and_then(|table| table.checked_add(self.full));
-        if least.map_or(true, |least| e.bytes < least) {
+        if !replacing && least.map_or(true, |least| e.bytes < least) {
             return Err(no("catalog entry: not a full segment"));
         }
         if !block::verify(&e.poster, &e.message(&self.net), &e.sig) {
@@ -239,14 +309,16 @@ impl Catalog {
         if self.waiting.contains_key(&id) {
             return Err(no("catalog entry: offered already"));
         }
-        let line = line_of(e);
-        if !self.open(&line, e.first, e.last) {
+        if self.listed.contains_key(&id) || self.superseded.contains_key(&id) {
+            return Err(no("catalog entry: listed already"));
+        }
+        if !self.open(&line, e.first, e.last, canon, height, weights) {
             return Err(no("catalog entry: not the next segment of its chain"));
         }
-        if self.stands(&line, e.first, &e.poster) {
+        if self.stands(&line, e.first, &e.poster, height) {
             return Err(no("catalog entry: its poster stands behind another for these heights"));
         }
-        self.waiting.insert(id, Candidate { entry: e.clone(), behind: vec![e.poster] });
+        self.waiting.insert(id, Candidate { entry: e.clone(), behind: vec![e.poster], canon });
         undo.0.push(Op::Offered(id));
         self.settle(&id, height, weights, undo);
         Ok(())
@@ -262,7 +334,7 @@ impl Catalog {
         if weights.weight(&a.attester) == 0 {
             return Err(no("attestation: its signer has no draw weight"));
         }
-        if self.stands(&line_of(&c.entry), c.entry.first, &a.attester) {
+        if self.stands(&line_of(&c.entry), c.entry.first, &a.attester, height) {
             return Err(no("attestation: its signer stands behind an entry for these heights already"));
         }
         self.waiting.get_mut(&a.segment).expect("found above").behind.push(a.attester);
@@ -275,6 +347,14 @@ impl Catalog {
     /// fraud proofs reach from rules version 3, and for every family from version 4).
     fn settle(&mut self, id: &Hash, height: u64, weights: &impl Weights, undo: &mut Undo) {
         let c = &self.waiting[id];
+        if self.stale(c, height) {
+            return;
+        }
+        // A listed span is taken only by an entry that may supersede its listing, judged again at this block.
+        let old = self.listing(&line_of(&c.entry), c.entry.first).cloned();
+        if old.as_ref().is_some_and(|old| old.entry.last != c.entry.last || !self.supersedable(old, c.canon, height, weights)) {
+            return;
+        }
         let behind: u128 = c.behind.iter().map(|key| weights.weight(key) as u128).sum();
         let half = behind * 2 > weights.total();
         let light = !half && light_family(&self.net, c.entry.family, height) && behind * 10 > weights.total();
@@ -284,8 +364,13 @@ impl Catalog {
         let (line, first, last) = (line_of(&c.entry), c.entry.first, c.entry.last);
         let rivals: Vec<Hash> = self.waiting.iter().filter(|(_, o)| o.entry.first == first && line_of(&o.entry) == line).map(|(id, _)| *id).collect();
         let dropped: Vec<(Hash, Candidate)> = rivals.into_iter().map(|id| (id, self.waiting.remove(&id).expect("just listed"))).collect();
-        let entry = dropped.iter().find(|(other, _)| other == id).expect("its own").1.entry.clone();
-        let listed = Some(Listed { id: *id, entry, height, light });
+        let own = &dropped.iter().find(|(other, _)| other == id).expect("its own").1;
+        let (entry, canon) = (own.entry.clone(), own.canon);
+        let listed = Some(Listed { id: *id, entry, height, light, canon });
+        if let Some(old) = &old {
+            self.listed.remove(&old.id);
+            self.superseded.insert(old.id, *id);
+        }
         let spans = self.lines.entry(line.clone()).or_default();
         let (at, new_span) = match spans.binary_search_by_key(&first, |s| s.first) {
             Ok(at) => {
@@ -298,7 +383,7 @@ impl Catalog {
             }
         };
         self.listed.insert(*id, (line, at));
-        undo.0.push(Op::Confirmed { id: *id, dropped, new_span });
+        undo.0.push(Op::Confirmed { id: *id, dropped, new_span, replaced: old });
     }
 
     /// Block 0's catalog (§10): the final genesis list's entries, confirmed at height 0 with no weight behind them yet
@@ -328,7 +413,8 @@ impl Catalog {
             if e.first != spans.last().map_or(0, |s| s.last + 1) || self.listed.contains_key(&id) {
                 return Err(no("genesis catalog: a chain's entries must run from 0 with no gap or overlap"));
             }
-            spans.push(Span { first: e.first, last: e.last, listed: Some(Listed { id, entry: e.clone(), height: 0, light: false }) });
+            let canon = segment::canonical_at(&self.net, &e.chain, e.family, 0);
+            spans.push(Span { first: e.first, last: e.last, listed: Some(Listed { id, entry: e.clone(), height: 0, light: false, canon }) });
             let at = spans.len() - 1;
             self.listed.insert(id, (line, at));
         }
@@ -355,7 +441,7 @@ impl Catalog {
                 Op::Attested(id) => {
                     self.waiting.get_mut(&id).expect("it waited").behind.pop();
                 }
-                Op::Confirmed { id, dropped, new_span } => {
+                Op::Confirmed { id, dropped, new_span, replaced } => {
                     let (line, at) = self.listed.remove(&id).expect("it was listed");
                     let spans = self.lines.get_mut(&line).expect("its line");
                     if new_span {
@@ -365,6 +451,11 @@ impl Catalog {
                         }
                     } else {
                         spans[at].listed = None;
+                    }
+                    if let Some(old) = replaced {
+                        self.superseded.remove(&old.id);
+                        self.listed.insert(old.id, (line.clone(), at));
+                        self.lines.get_mut(&line).expect("its line")[at].listed = Some(old);
                     }
                     self.waiting.extend(dropped);
                 }
@@ -476,7 +567,7 @@ pub(crate) mod tests {
         assert!(c.get(&id).is_none());
         let half = c.clone();
         let u3 = c.apply(&[Item::Attest(attest(2, id))], 7, &held()).unwrap();
-        assert_eq!(c.get(&id), Some(&Listed { id, entry: e.clone(), height: 7, light: false }));
+        assert_eq!(c.get(&id), Some(&Listed { id, entry: e.clone(), height: 7, light: false, canon: false }));
         assert!(c.waiting(&id).is_none());
         assert_eq!(c.next("doge", 0), RANGE);
         assert_eq!(c.spans("doge", 0).map(|(first, last, l)| (first, last, l.is_some())).collect::<Vec<_>>(), vec![(0, RANGE - 1, true)]);
@@ -608,8 +699,9 @@ pub(crate) mod tests {
         assert_ne!(offer(NET8, &ord(&NET8, "doge", first_packed - 1), 9), Err(packed()));
         assert_ne!(offer(NET8, &ord(&NET8, "pep", first_packed), 9), Err(packed()));
         assert!(offer(NET8, &ord(&NET8, "doge", 0), 9).is_ok(), "the first segment below it is taken as before");
-        // A release before this one knows version 8 at most: it stops at version 9's first block.
-        assert_eq!(params::RULES_KNOWN, 9);
+        // A release before this one knows version 8 at most: it stops at version 9's first block. (This one knows 10,
+        // arc roots.)
+        assert!(params::RULES_KNOWN >= 9);
     }
 
     /// On the testnet's own schedule (second review of #91: the rule had no height anywhere, so arcades with it
@@ -859,5 +951,101 @@ pub(crate) mod tests {
         let mut m = Catalog::new(main, FULL);
         let e = entry_on(&main, &secret(1), "shic", 0, 0, just_full(1), 1);
         assert_eq!(m.apply(&[Item::CatalogEntry(e)], 100, &held()).map(|_| ()), Err(no("catalog entry: not a listed chain")));
+    }
+
+    /// Weights with the registered replicas of some segments (the registry's count; 0 for any other).
+    struct HeldWith(Held, Vec<(Hash, u64)>);
+
+    impl Weights for HeldWith {
+        fn weight(&self, key: &Key) -> u64 {
+            self.0.weight(key)
+        }
+        fn total(&self) -> u128 {
+            self.0.total()
+        }
+        fn holders(&self, segment: &Hash) -> u64 {
+            self.1.iter().find(|(s, _)| s == segment).map_or(0, |x| x.1)
+        }
+    }
+
+    const NET10: Net = Net { rules: &[(3, 0), (4, 1), (10, 100)], ..TESTNET };
+
+    /// Rules version 10 (docs/ARC-ROOTS.md, the tester's 94 Dogecoin segments): a raw-form listing of a merge-mined
+    /// chain's blocks that no one holds is superseded by an entry of its heights in canonical form; one that is held,
+    /// one of another chain, and anything before version 10 stay as they are.
+    #[test]
+    fn from_rules_version_10_a_raw_merge_mined_listing_no_one_holds_is_superseded_by_its_canonical_form() {
+        let held_by = |n: u64, seg: Hash| HeldWith(Held(vec![(key(1), 60), (key(2), 40)]), vec![(seg, n)]);
+        let on = |chain: &str, who: u8, root: u8, bytes: u64| Item::CatalogEntry(entry_on(&NET10, &secret(who), chain, 0, 0, bytes, root));
+        let mut c = Catalog::new(NET10, FULL);
+        let raw = entry_on(&NET10, &secret(1), "doge", 0, 0, just_full(1), 1);
+        let raw_id = raw.segment(&NET10);
+        c.apply(&[Item::CatalogEntry(raw.clone())], 50, &held_by(0, raw_id)).unwrap();
+        assert!(!c.get(&raw_id).unwrap().canon);
+        let listed = c.clone();
+        // Its canonical form holds fewer bytes (no AuxPoW): under the size floor, which an entry for a span already
+        // listed isn't held to.
+        let canon_bytes = just_full(1) - 100;
+        let not_next = Err(no("catalog entry: not the next segment of its chain"));
+        // Before version 10, nothing takes a listed span, held or not (an entry under the floor is refused for that,
+        // as it always was); nor from it while the listing is held.
+        assert_eq!(c.apply(&[on("doge", 2, 2, canon_bytes)], 99, &held_by(0, raw_id)).map(|_| ()), Err(no("catalog entry: not a full segment")));
+        assert_eq!(c.apply(&[on("doge", 2, 2, just_full(1))], 99, &held_by(0, raw_id)).map(|_| ()), not_next);
+        assert_eq!(c.apply(&[on("doge", 2, 2, canon_bytes)], 100, &held_by(1, raw_id)).map(|_| ()), not_next);
+        assert_eq!(c, listed);
+        // From it, with no holder: 2's 40 is more than a tenth (blocks): the canonical entry takes the span.
+        let new = entry_on(&NET10, &secret(2), "doge", 0, 0, canon_bytes, 2);
+        let new_id = new.segment(&NET10);
+        let u = c.apply(&[Item::CatalogEntry(new.clone())], 100, &held_by(0, raw_id)).unwrap();
+        assert_eq!(u.superseded(), vec![raw_id]);
+        let l = c.get(&new_id).unwrap();
+        assert!(l.canon && l.light && l.height == 100);
+        assert!(c.get(&raw_id).is_none() && !c.was_removed(&raw_id));
+        assert_eq!(c.superseded_by(&raw_id), Some(new_id));
+        assert_eq!(c.spans("doge", 0).map(|(f, l, x)| (f, l, x.map(|x| x.id))).collect::<Vec<_>>(), vec![(0, RANGE - 1, Some(new_id))]);
+        assert_eq!((c.next("doge", 0), c.totals()), (RANGE, (1, canon_bytes)));
+        // The old one is never offered again; a canonical listing isn't superseded by another canonical one.
+        assert_eq!(c.apply(&[Item::CatalogEntry(raw)], 101, &held_by(0, new_id)).map(|_| ()), Err(no("catalog entry: listed already")));
+        assert_eq!(c.apply(&[on("doge", 1, 3, canon_bytes)], 101, &held_by(0, new_id)).map(|_| ()), not_next);
+        // Taken back: as it was.
+        c.undo(u);
+        assert_eq!(c, listed);
+
+        // Another chain (not merge-mined): its raw roots are its roots; nothing supersedes them.
+        let mut c = Catalog::new(NET10, FULL);
+        let ltc = entry_on(&NET10, &secret(1), "ltc", 0, 0, just_full(1), 1);
+        c.apply(&[Item::CatalogEntry(ltc.clone())], 50, &held_by(0, ltc.segment(&NET10))).unwrap();
+        assert!(!c.get(&ltc.segment(&NET10)).unwrap().canon);
+        assert_eq!(c.apply(&[on("ltc", 2, 2, canon_bytes)], 100, &held_by(0, ltc.segment(&NET10))).map(|_| ()), not_next);
+        // And a new ltc entry from version 10 is not canonical.
+        let next = entry_on(&NET10, &secret(1), "ltc", 1, 1, just_full(1), 3);
+        c.apply(&[Item::CatalogEntry(next.clone())], 100, &held_by(0, [0; 32])).unwrap();
+        assert!(!c.get(&next.segment(&NET10)).unwrap().canon);
+    }
+
+    /// A raw-form entry of a merge-mined chain's blocks offered before rules version 10 can't be confirmed from it (it
+    /// would be judged in the wrong form), and doesn't hold its keys: they offer and attest the canonical one.
+    #[test]
+    fn from_rules_version_10_a_raw_merge_mined_candidate_is_never_confirmed() {
+        let w = Held(vec![(key(1), 5), (key(2), 5), (key(3), 90)]);
+        let mut c = Catalog::new(NET10, FULL);
+        let raw = entry_on(&NET10, &secret(1), "doge", 0, 0, just_full(1), 1);
+        let raw_id = raw.segment(&NET10);
+        c.apply(&[Item::CatalogEntry(raw)], 99, &w).unwrap();
+        assert!(c.waiting(&raw_id).is_some_and(|x| !x.canon));
+        // 3's 90 behind it from block 100: still waiting.
+        c.apply(&[Item::Attest(attest_on(&NET10, &secret(3), raw_id))], 100, &w).unwrap();
+        assert!(c.get(&raw_id).is_none() && c.waiting(&raw_id).is_some());
+        // Its poster offers the canonical one, 3 attests it: listed, canonical; the raw one dropped with it.
+        let canon = entry_on(&NET10, &secret(1), "doge", 0, 0, just_full(1), 2);
+        let id = canon.segment(&NET10);
+        c.apply(&[Item::CatalogEntry(canon), Item::Attest(attest_on(&NET10, &secret(3), id))], 101, &w).unwrap();
+        assert!(c.get(&id).is_some_and(|l| l.canon && !l.light));
+        assert!(c.waiting(&raw_id).is_none());
+        // Before version 10 the same raw entry is confirmed as ever, not canonical.
+        let mut old = Catalog::new(NET10, FULL);
+        let raw = entry_on(&NET10, &secret(1), "doge", 0, 0, just_full(1), 1);
+        old.apply(&[Item::CatalogEntry(raw), Item::Attest(attest_on(&NET10, &secret(3), raw_id))], 99, &w).unwrap();
+        assert!(old.get(&raw_id).is_some_and(|l| !l.canon));
     }
 }

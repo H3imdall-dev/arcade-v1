@@ -1925,6 +1925,17 @@ impl ChainDb {
         Ok(self.header(c, hash)?.filter(|h| h.b != 0).and_then(|_| self.sealed_raw(c, hash)))
     }
 
+    /// A stored block's AuxPoW (empty: it has none), from its block meta, which stays when its body is pruned: what a
+    /// replica of its blocks in canonical form (no AuxPoW, ARCADE rules version 10) is made whole with again.
+    pub fn block_auxpow(&self, c: u16, hash: &Hash256) -> Result<Option<Vec<u8>>> {
+        let Some(h) = self.header(c, hash)? else { return Ok(None) };
+        if h.b == 0 {
+            return Ok(None);
+        }
+        let Some(m) = self.store(c).read(|r| r.get(BLOCK_META, &k_block(c, h.b)))? else { return Ok(None) };
+        Ok(Some(parse_meta(&m)?.auxpow))
+    }
+
     fn block_raw_plain(&self, c: u16, hash: &Hash256) -> Result<Option<Vec<u8>>> {
         let Some(h) = self.header(c, hash)? else { return Ok(None) };
         if h.b == 0 {
