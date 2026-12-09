@@ -116,7 +116,7 @@ fn load_key(node: &Node, p: &'static ChainParams, pk: PublicKey, key_index: u32)
     let mut whole = installed;
     if installed {
         if !node.chain.addresses_on(p.chain_no).map_err(|e| e.to_string())? {
-            return Err(format!("{} keeps no address index here, so DigiDollar coins can't be found", p.name));
+            return Err(format!("{} keeps no address index here, so DigiDollar coins can't be found. Received coins are safe; to see them, tick Addresses for {} under Chains & Coins (built once the chain has caught up)", p.name, p.name));
         }
         for (op, value, h) in node.chain.coins_for_script(p, &script).map_err(|e| e.to_string())? {
             if node.chain.mempool_spender(p.chain_no, &op).map_err(|e| e.to_string())?.is_some() {
