@@ -497,6 +497,8 @@ cmds! {
     "explorer.page" Public "chain?, path, query?" "A public page read (GET /r/...) answered on this chain, for an app opened at an arcade that does not keep its ledger.";
     "explorer.app_cards" Public "chain?" "The rows of a chain that may be app cards, for an arcade's App Store that borrows it: {rows}.";
     "explorer.ord_outpoints" Public "chain?, outpoints" "Which of these outpoints carry ord inscriptions (outpoints: [\"txid:vout\", ...]).";
+    "explorer.find_sha" Public "chain?, sha256" "The oldest inscription on this chain with exactly these bytes (sha256 hex), so a file already on chain is used, not inscribed again; checked says how much history is hashed so far.";
+    "explorer.libraries" Public "chain?" "The chain's library shelf: deploys marked as a library (\"lib\": {title, version, license}), most mounted first, with where every arcade serves them (/lib/<chain>/~<deploy id>/ and, when it is its name's site, /lib/<chain>/<name>/).";
     "explorer.dune_outpoints" Public "chain?, outpoints" "Which of these outpoints hold dunes (Dogecoin; outpoints: [\"txid:vout\", ...]): {held, free}, as this arcade's dunes index and pool know.";
     "explorer.token_note" Public "chain?, id" "The token note an inscription carries (PRC-20 / DRC-20): {id, note}.";
     "explorer.prize_rows" Public "chain?" "The prize pool rows of a chain's ledger: {rows}.";
@@ -856,6 +858,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("session", "string", "A session id."),
     ("set", "object", "Settings to set."),
     ("sha", "string", "A content's sha256 (64 hex characters), as this arcade serves it."),
+    ("sha256", "string", "The sha256 of a file's bytes (64 hex characters)."),
     ("short_only", "boolean", "Only what is short of its copy floor."),
     ("sig", "string", "A signature."),
     ("signal", "object", "A WebRTC signal."),

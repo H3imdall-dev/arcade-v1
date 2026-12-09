@@ -231,3 +231,51 @@ fn rules_match_the_existing_arcades() {
     }
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// Deploys on a coin chain (2026-12-07): a deploy v2 counts while its holder holds the name (or is a deploy key the
+/// name's holder holds a key inscription for); the newest of records and deploys that count is the site; a name that
+/// changes hands has no site until its new holder holds a deploy of it.
+#[test]
+fn a_deploy_counts_from_the_names_holder_or_its_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path());
+    let (ann, bob, key, eve) = (7u8, 9u8, 11u8, 13u8);
+    let dep = |n: u32| format!(r#"{{"p":"deploy","v":2,"name":"frog.dgb","entry":"/index.html","map":{{"/index.html":"{}i0"}}}}"#, format!("{n:02x}").repeat(32));
+    let claim = c.inscribe(r#"{"p":"dns","op":"reg","name":"frog.dgb"}"#, ann);
+    let rec = c.inscribe(r##"{"p":"mesh","name":"frog.dgb","pages":{"/":"# Hi"}}"##, ann);
+    let eves = c.inscribe(&dep(1), eve);
+    let site = |c: &Chain| sites::site(&c.db, c.p, "frog.dgb", &c.newest());
+    // eve's deploy doesn't count; ann's record is the site.
+    assert_eq!(site(&c)["page"]["id"], rec.as_str());
+    assert!(site(&c)["site"].is_null(), "{}", site(&c));
+    assert_eq!(c.newest().iter().filter(|r| r.1 == eves).count(), 1, "deploys are listed with the records");
+    // ann deploys: the newest that counts is her deploy.
+    let d1 = c.inscribe(&dep(2), ann);
+    let s = site(&c);
+    assert_eq!((s["site"]["kind"].as_str(), s["site"]["id"].as_str()), (Some("deploy"), Some(d1.as_str())));
+    assert!(s["page"].is_null());
+    // A version 1 deploy is no deploy.
+    c.inscribe(r#"{"p":"deploy","v":1,"name":"frog.dgb"}"#, ann);
+    assert_eq!(site(&c)["site"]["id"], d1.as_str());
+    // A key: ann (the holder) holds the key inscription; with it, the key's deploy counts. eve's key inscription doesn't.
+    c.inscribe(&format!(r#"{{"p":"deploy-key","name":"frog.dgb","key":"{}","op":"add"}}"#, c.owner(&eves)), eve);
+    let key_at = {
+        let probe = c.inscribe(r#"{"p":"x"}"#, key);
+        c.owner(&probe)
+    };
+    c.inscribe(&format!(r#"{{"p":"deploy-key","name":"frog.dgb","key":"{key_at}","op":"add"}}"#), ann);
+    assert_eq!(sites::deploy_keys(&c.db, c.p, "frog.dgb", &c.owner(&claim), &c.newest()), vec![key_at.clone()]);
+    let d2 = c.inscribe(&dep(3), key);
+    assert_eq!(site(&c)["site"]["id"], d2.as_str());
+    // Removed (the newest op wins): the key's deploy stops counting, ann's is the site again.
+    c.inscribe(&format!(r#"{{"p":"deploy-key","name":"frog.dgb","key":"{key_at}","op":"remove"}}"#), ann);
+    assert_eq!(site(&c)["site"]["id"], d1.as_str());
+    // The name goes to bob: ann's deploys and keys stop counting; no site until bob holds a deploy of it.
+    c.send(&claim[..64], bob);
+    let s = site(&c);
+    assert!(s["site"].is_null() && s["page"].is_null(), "{s}");
+    let d3 = c.inscribe(&dep(4), bob);
+    assert_eq!(site(&c)["site"]["id"], d3.as_str());
+    let dir_all = sites::directory(&c.db, c.p, &c.newest(), false);
+    assert_eq!(dir_all.iter().find(|n| n["name"] == "frog.dgb").unwrap()["page"], d3.as_str());
+}

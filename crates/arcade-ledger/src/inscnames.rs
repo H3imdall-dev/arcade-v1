@@ -26,7 +26,13 @@
 //! An inscription's id here is its txid (64 hex); "<txid>i0" is taken as the same id, so JSON written the ord way
 //! names it too.
 //!
-//! The index is `inscnames.v2` (tables `sites.in2.*`) since these rules; an arcade that kept v1 walks ARCADE again.
+//! The index is `inscnames.v3` (tables `sites.in3.*`) since a name changing hands empties its site (v2: since these
+//! rules); an arcade that kept an older one walks ARCADE again.
+//!
+//! **A name that changes hands has no site until its new holder deploys** (2026-12-07): the move is kept in the name's
+//! history as a `moved` row at its height and position, and the site is the newest row only when that row is a record
+//! or deploy. Blocks and mounted deploys are served by id whoever holds anything, so a library mounted by its deploy id
+//! keeps working through any sale.
 //!
 //! | Body | Rule |
 //! | --- | --- |
@@ -46,16 +52,16 @@ use arcade_chaindb::{BlockCtx, ChainDb, Indexer};
 use arcade_store::{KeyBuf, Result, TableDef};
 use serde_json::{json, Value};
 
-pub const INDEX: &str = "inscnames.v2";
-pub const CLAIM: &str = "sites.in2.claim"; // C|name -> claim id
-pub const NAME_OF: &str = "sites.in2.nameof"; // C|claim id -> name (the winning claims only)
-pub const OWN: &str = "sites.in2.own"; // C|id -> owner (claims and mints)
-pub const BORN: &str = "sites.in2.born"; // C|id -> {creator, ct, h, n} (every inscription: who made what)
-pub const SITE: &str = "sites.in2.site"; // C|name|h|pos -> {id, kind: "record"|"deploy"}
-pub const KEY: &str = "sites.in2.key"; // C|name|address -> the holder who added it (removed, or the name moved: no row)
-pub const LAUNCH: &str = "sites.in2.launch"; // C|'l'|id -> terms JSON + minted; C|'m'|manifest -> launch id
-pub const MINT: &str = "sites.in2.mint"; // C|'i'|id -> {l, n}; C|'n'|launch|n -> id; C|'a'|launch|addr -> count; C|'p'|launch|j -> item
-pub const HOLE: &str = "sites.in2.hole"; // C -> the first height not read (u32 BE): the index stopped there
+pub const INDEX: &str = "inscnames.v3";
+pub const CLAIM: &str = "sites.in3.claim"; // C|name -> claim id
+pub const NAME_OF: &str = "sites.in3.nameof"; // C|claim id -> name (the winning claims only)
+pub const OWN: &str = "sites.in3.own"; // C|id -> owner (claims and mints)
+pub const BORN: &str = "sites.in3.born"; // C|id -> {creator, ct, h, n} (every inscription: who made what)
+pub const SITE: &str = "sites.in3.site"; // C|name|h|pos -> {id, kind: "record"|"deploy"} or {kind: "moved", to}
+pub const KEY: &str = "sites.in3.key"; // C|name|address -> the holder who added it (removed, or the name moved: no row)
+pub const LAUNCH: &str = "sites.in3.launch"; // C|'l'|id -> terms JSON + minted; C|'m'|manifest -> launch id
+pub const MINT: &str = "sites.in3.mint"; // C|'i'|id -> {l, n}; C|'n'|launch|n -> id; C|'a'|launch|addr -> count; C|'p'|launch|j -> item
+pub const HOLE: &str = "sites.in3.hole"; // C -> the first height not read (u32 BE): the index stopped there
 const TABLES: [&str; 9] = [CLAIM, NAME_OF, OWN, BORN, SITE, KEY, LAUNCH, MINT, HOLE];
 /// The index and tables of before (v1: rows split into lines and believed). Nothing reads them; a start deletes them.
 pub const OLD: (&str, [&str; 7]) = ("inscnames.v1", ["sites.in1.claim", "sites.in1.own", "sites.in1.born", "sites.in1.site", "sites.in1.key", "sites.in1.launch", "sites.in1.mint"]);
@@ -127,7 +133,7 @@ pub struct Born {
 pub enum Event {
     Born(Born),
     /// An inscription went to a new owner.
-    Move { id: String, to: String },
+    Move { id: String, to: String, pos: u32 },
 }
 
 fn is_id(s: &str) -> bool {
@@ -167,7 +173,8 @@ pub fn events<E>(rows: &[u8], h: u32, insc: impl Fn(&str) -> std::result::Result
             if f.len() != 7 || !is_id(f[2]) || f[4].is_empty() {
                 return Ok(None);
             }
-            out.push(Event::Move { id: f[2].to_string(), to: f[4].to_string() });
+            let Ok(pos) = f[5].parse::<u32>() else { return Ok(None) };
+            out.push(Event::Move { id: f[2].to_string(), to: f[4].to_string(), pos });
         }
     }
     Ok(Some(out))
@@ -252,7 +259,7 @@ impl Indexer for InscNamesIndexer {
                     let Some(body) = body_in(p, ctx, &b) else { continue };
                     born(l, c, h, b.pos, &b.id, &b.creator, &b.ct, &body, ctx, p)?;
                 }
-                Event::Move { id, to } => {
+                Event::Move { id, to, pos } => {
                     let key = k(c).bytes(id.as_bytes()).done();
                     if l.get(OWN, &key)?.is_none() {
                         continue;
@@ -264,6 +271,8 @@ impl Indexer for InscNamesIndexer {
                         for (kk, _) in l.scan(KEY, &k(c).bytes(&name).u8(0).done())? {
                             l.del(KEY, &kk)?;
                         }
+                        // And its site goes dark until the new holder deploys (a deploy later in this block counts).
+                        l.put(SITE, &k(c).bytes(&name).u8(0).u32(h).u32(pos).done(), json!({"kind": "moved", "to": to}).to_string().as_bytes())?;
                     }
                 }
             }
@@ -405,9 +414,9 @@ pub fn history(db: &ChainDb, c: u16, name: &str) -> Vec<Value> {
     out
 }
 
-/// The name's site now: its newest counting deploy or record {id, kind, h}.
+/// The name's site now: its newest counting deploy or record {id, kind, h}; none when the name changed hands since.
 pub fn site(db: &ChainDb, c: u16, name: &str) -> Option<Value> {
-    history(db, c, name).into_iter().next()
+    history(db, c, name).into_iter().next().filter(|x| x["kind"] != "moved")
 }
 
 /// Every claimed name: [(name, claim id)].
@@ -527,7 +536,7 @@ mod tests {
         assert_eq!(evs.len(), 2, "{evs:?}");
         assert!(matches!(&evs[0], Event::Born(x) if x.id == a && x.creator == "eve" && x.ct == evil && x.pos == 1));
         // The one real move (a row of its own, after the birth) is read; the one inside the content type was not.
-        assert_eq!(evs[1], Event::Move { id: claim.clone(), to: "eve".into() });
+        assert_eq!(evs[1], Event::Move { id: claim.clone(), to: "eve".into(), pos: 3 });
         // Rows that don't read are never guessed at: a birth the ledger doesn't keep, one it keeps for another block
         // or with another creator, a move with a field too many, a row without its newline.
         let none = |rows: String, h: u32| assert_eq!(events(rows.as_bytes(), h, insc).unwrap(), None, "{rows:?}");

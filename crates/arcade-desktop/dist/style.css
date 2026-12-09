@@ -967,3 +967,37 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 #w-pane .x-ins .cap { flex-wrap: wrap; align-items: center; min-width: 0; }
 #w-pane .x-ins .cap b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #w-pane .x-ins .cap button { flex: none; }
+
+/* Inscribe helper ("Start here", 2026-12-07): what to put on chain, each kind's guide, files looked up by their bytes. */
+#inscribe .insc-kinds { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 10px; }
+#inscribe .insc-kind { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; text-align: left; padding: 12px;
+  border: 1px solid var(--line, rgba(127,127,127,.3)); border-radius: 10px; background: transparent; color: inherit; cursor: pointer; min-height: 120px; }
+#inscribe .insc-kind:hover, #inscribe .insc-kind.on { border-color: var(--ic, #ffcc00); box-shadow: 0 0 0 1px var(--ic, #ffcc00) inset; }
+#inscribe .insc-kind-i { font-size: 22px; line-height: 1; }
+#inscribe .insc-kind .insc-hint { white-space: normal; }
+#inscribe .insc-soon { margin-top: auto; font-size: 11px; opacity: .7; text-transform: uppercase; letter-spacing: .04em; }
+#inscribe .insc-guide-row { display: grid; grid-template-columns: 150px 1fr; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line, rgba(127,127,127,.2)); }
+#inscribe .insc-guide-row p { margin: 0; }
+#inscribe .insc-reused { opacity: .75; }
+@media (max-width: 640px) { #inscribe .insc-guide-row { grid-template-columns: 1fr; gap: 2px; } }
+/* Inscribe builders (2026-12-07): collection, website/app, library, token, and the step list of a job. */
+#inscribe .insc-grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+#inscribe .insc-field { display: flex; flex-direction: column; gap: 4px; }
+#inscribe .insc-field input, #inscribe .insc-field select { width: 100%; }
+#inscribe .insc-layer { border-top: 1px solid var(--line, rgba(127,127,127,.2)); padding: 8px 0; }
+#inscribe .insc-traits { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; }
+#inscribe .insc-trait { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; font-size: 11px; max-width: 72px; position: relative; }
+#inscribe .insc-trait img { width: 56px; height: 56px; object-fit: contain; background: repeating-conic-gradient(rgba(127,127,127,.15) 0 25%, transparent 0 50%) 0 0/12px 12px; border-radius: 6px; }
+#inscribe .insc-trait span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 72px; }
+#inscribe .insc-trait .insc-x { position: absolute; top: -6px; right: -6px; padding: 0 5px; }
+#inscribe .insc-items { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; margin: 8px 0; }
+#inscribe .insc-items figure { margin: 0; text-align: center; font-size: 11px; }
+#inscribe .insc-items img { width: 100%; aspect-ratio: 1; object-fit: contain; image-rendering: pixelated; border-radius: 8px; background: rgba(127,127,127,.08); }
+#inscribe .insc-steps { margin: 8px 0; padding-left: 22px; }
+#inscribe .insc-steps li { padding: 3px 0; }
+#inscribe .insc-steps li.ok::marker { color: var(--ok, #2e9d5b); }
+#inscribe .insc-steps li.bad::marker { color: var(--bad, #c0392b); }
+#inscribe .insc-lib { padding: 4px 0; }
+#inscribe .insc-map td:first-child { word-break: break-all; }
+#inscribe .insc-copy.on { border-color: var(--ic, #ffcc00); font-weight: 600; }
+#inscribe details.insc-guide summary { cursor: pointer; }

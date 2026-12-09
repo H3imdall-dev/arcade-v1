@@ -71,9 +71,12 @@ runs more sites by holding more names.
 ## Over Arcade inscriptions (since 2026-12-07)
 
 One kind of inscription per chain: on ARCADE that is the Arcade inscription (INSC), and names, sites, deploys,
-launches and mints are read from those by `arcade_ledger::inscnames` (index `inscnames.v2`, tables `sites.in2.*`). The
+launches and mints are read from those by `arcade_ledger::inscnames` (index `inscnames.v3`, tables `sites.in3.*`). The
 inline items above are retired: still read where a command says `retired`, never written or counted anew.
 
+- **A name that changes hands has no site until its new holder deploys** (v3). The move is kept in the name's history
+  (`kind: "moved"`), deploy keys go with it, and the old holder's deploys stop being the site at once. Blocks and
+  mounted deploys are served by id whoever holds anything: a library mounted by its deploy id keeps working.
 - **What it reads.** Each block's own ledger rows (births and moves of inscriptions), and the body of a one-piece
   text/plain or JSON inscription from the transaction that made it (its first `total` bytes). An id is the txid
   (`<txid>i0` is the same).
@@ -219,3 +222,25 @@ Pages bigger than 1,000 bytes are blobs: `arc.blob_publish` (class Permanent or 
   coins wait for its own copy).
 - Splitting a name off a coin worth more than DUST, or off a coin carrying other items (`arcade.name_send` refuses
   both today).
+
+## Deploys on coin chains (2026-12-07)
+
+Deploy v2 works on every chain with an ord index and names, read from ord inscriptions (`arcade_ledger::sites`), with
+the coin chains' own site rule: a deploy `{"p":"deploy","v":2,"name","entry","map","mount","sha256"}` counts while the
+address holding the deploy inscription holds the name's winning claim, or is a deploy key of it. A key is
+`{"p":"deploy-key","name","key":<address>,"op":"add"|"remove"}` held by the name's holder (the newest op per key wins).
+Of the records and deploys that count, the newest is the site, served at `/site/<chain>/<name>/<path>` like ARCADE's.
+A name that changes hands has no site until its new holder holds a deploy of it; blocks and mounted deploys are read by
+id from the same chain, whoever holds them.
+
+## Libraries: inscribe once, used by id (2026-12-07)
+
+A library is a block set: its files as inscriptions and one deploy that maps their paths, marked
+`"lib": {"title", "version", "license", "about"}`. It needs no owner to be used. Every arcade serves:
+
+- `/lib/<chain>/~<deploy id>/<path>`: the block set by its deploy's id, pinned (whoever holds anything);
+- `/lib/<chain>/<name>/<path>`: through a name, when that deploy is the name's site (versions as paths, `/1.2.0/x.js`).
+
+A site uses one with a pinned mount, `"mount": {"/lib/three/": "<deploy id>"}`, never a copy. `explorer.libraries {chain}`
+lists the deploys marked `lib`, most mounted first. Every file is looked up by its bytes first (`explorer.find_sha`), so
+the same file is never inscribed twice.

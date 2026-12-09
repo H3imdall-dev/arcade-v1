@@ -310,26 +310,34 @@ fn a_deploy_counts_from_the_holder_or_a_deploy_key_and_keys_go_for_good_when_the
     let d2 = c.json(key, deploy(3));
     c.mine(&[d2.clone()]);
     assert_eq!(c.site("frog.arcade"), Some(d2.txid.to_hex()));
-    // The name goes to bob: the key is dropped. bob's own deploys count, ann's and the key's don't.
+    // The name goes to bob: the key is dropped, and the site goes dark until bob deploys (2026-12-07: a name sold has
+    // no site until its new holder deploys). ann's and the key's deploys don't count; bob's does.
     let before_the_send = c.height();
     let to_bob = c.send(ann, &claim.txid, bob);
     c.mine(&[to_bob]);
     assert!(!ins::may_deploy(&c.db, ch, "frog.arcade", &c.addr(key)));
+    assert_eq!(c.site("frog.arcade"), None, "a sold name has no site until its new holder deploys");
+    assert_eq!(ins::history(&c.db, ch, "frog.arcade")[0]["kind"], "moved");
     let (d3, d4) = (c.json(key, deploy(4)), c.json(ann, deploy(5)));
     c.mine(&[d3, d4]);
-    assert_eq!(c.site("frog.arcade"), Some(d2.txid.to_hex()), "the site goes with the name; old hands add nothing");
+    assert_eq!(c.site("frog.arcade"), None, "old hands add nothing");
+    let b1 = c.json(bob, deploy(7));
+    c.mine(&[b1.clone()]);
+    assert_eq!(c.site("frog.arcade"), Some(b1.txid.to_hex()));
     // And back to ann: the key she added before does not come back (review of PR 116: it revived).
     let back = c.send(bob, &claim.txid, ann);
     c.mine(&[back]);
     assert_eq!(c.holder("frog.arcade"), Some(c.addr(ann)));
     assert!(!ins::may_deploy(&c.db, ch, "frog.arcade", &c.addr(key)), "a dropped deploy key stays dropped");
+    assert_eq!(c.site("frog.arcade"), None, "back with ann: dark again until she deploys");
     let d5 = c.json(key, deploy(6));
     c.mine(&[d5]);
-    assert_eq!(c.site("frog.arcade"), Some(d2.txid.to_hex()));
-    // A reorg of the send back and of the send away brings the key back as it was.
+    assert_eq!(c.site("frog.arcade"), None);
+    // A reorg of the send back and of the send away brings the key and the site back as they were.
     c.undo_to(before_the_send);
     assert_eq!(c.holder("frog.arcade"), Some(c.addr(ann)));
     assert!(ins::may_deploy(&c.db, ch, "frog.arcade", &c.addr(key)));
+    assert_eq!(c.site("frog.arcade"), Some(d2.txid.to_hex()));
     // Removed by the holder: gone.
     let rm = c.json(ann, json!({"p": "deploy-key", "name": "frog.arcade", "key": c.addr(key), "op": "remove"}));
     c.mine(&[rm]);
