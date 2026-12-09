@@ -318,7 +318,10 @@ fn deploy_site(node: &Node, chain: &str, name: &str) -> Option<(&'static ChainPa
     if !keeps(node, "names").iter().any(|k| k.chain_no == p.chain_no) || !keeps(node, "ord").iter().any(|k| k.chain_no == p.chain_no) {
         return None;
     }
-    let v = site_here(node, p, name).ok()?;
+    // Kept as explorer.site's answers are (KEEP seconds, per chain and name), so the any_site that follows when the
+    // name's site isn't a deploy, and every file of a page, don't read the name's site again (review of PR 120, M4).
+    let (_, v) = ask_sites_with(&[p], name, |p| site_here(node, p, name)).into_iter().next()?;
+    let v = v.ok()?;
     (v["site"]["kind"] == "deploy").then(|| Some((p, v["site"]["id"].as_str()?.to_string()))).flatten()
 }
 
@@ -409,30 +412,69 @@ fn deploy_reply(node: &Node, chain: &str, address: &str) -> Option<Reply> {
     serve_deploy(node, p, &site_id, &name, &path)
 }
 
+/// The most JSON Arcade inscriptions, newest first, whose bodies the ARCADE shelf reads.
+const LIB_SCAN: usize = 2_000;
+type Shelves = Mutex<HashMap<u16, (Instant, u64, Value)>>;
+static SHELVES: std::sync::OnceLock<Shelves> = std::sync::OnceLock::new();
+static SHELF_ONE: Mutex<()> = Mutex::new(());
+
+/// What a chain's shelf was read at: the ARCADE chain's tip, a coin chain's inscription count.
+fn shelf_mark(node: &Node, p: &ChainParams) -> u64 {
+    if arcade_ledger::inscnames::runs_on(p) {
+        node.chain.tip(p.chain_no).ok().flatten().map_or(0, |t| t.height as u64)
+    } else {
+        ord::count(&node.chain, p.chain_no)
+    }
+}
+
 /// The library shelf of a chain (`explorer.libraries`): deploys that call themselves a library (`"lib": {title,
-/// version, license}`), newest first, each with how many deploys read here mount it, and where every arcade serves it
-/// (/lib/<chain>/~<id>/, and /lib/<chain>/<name>/ when it is its name's site). On a coin chain from the newest
-/// records and deploys (sites::SCAN); on ARCADE from its JSON Arcade inscriptions.
+/// version, license}`), most mounted first, each with how many deploys that count mount it, and where every arcade
+/// serves it (/lib/<chain>/~<id>/, and /lib/<chain>/<name>/ when it is its name's site). On a coin chain from the newest
+/// records and deploys (sites::SCAN); on ARCADE from its newest LIB_SCAN JSON Arcade inscriptions. Read once per chain
+/// until its tip or index moves (at most KEEP seconds), one read at a time (review of PR 120, M4: it is public and
+/// forwardable, and every call read every body).
 pub fn libraries(node: &Node, p: &'static ChainParams) -> Result<Value, String> {
+    if !arcade_ledger::inscnames::runs_on(p) {
+        whole(node, p)?;
+    }
+    let kept = SHELVES.get_or_init(Default::default);
+    let fresh = |mark: u64| kept.lock().unwrap().get(&p.chain_no).filter(|(at, m, _)| *m == mark && at.elapsed().as_secs() < KEEP).map(|x| x.2.clone());
+    if let Some(v) = fresh(shelf_mark(node, p)) {
+        return Ok(v);
+    }
+    let _one = SHELF_ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mark = shelf_mark(node, p);
+    if let Some(v) = fresh(mark) {
+        return Ok(v);
+    }
+    let v = read_shelf(node, p)?;
+    kept.lock().unwrap().insert(p.chain_no, (Instant::now(), mark, v.clone()));
+    Ok(v)
+}
+
+fn read_shelf(node: &Node, p: &'static ChainParams) -> Result<Value, String> {
+    let norm = arcade_ledger::inscnames::norm;
     let mut deploys: Vec<(u64, String, Value)> = Vec::new();
-    let mut scanning = false;
+    let scanning;
     if arcade_ledger::inscnames::runs_on(p) {
         let c = p.chain_no;
         let pre = arcade_store::KeyBuf::new().u16(c).done();
         let rows = node.chain.store(c).read(|r| r.scan_prefix(arcade_ledger::engine::INSCRIPTION, &pre)).map_err(|e| e.to_string())?;
-        for (_, v) in rows {
-            let Ok(m) = serde_json::from_slice::<Value>(&v) else { continue };
+        let mut json_rows: Vec<(u64, String)> = rows.into_iter().filter_map(|(_, v)| {
+            let m = serde_json::from_slice::<Value>(&v).ok()?;
             if !m["content_type"].as_str().unwrap_or("").starts_with("application/json") {
-                continue;
+                return None;
             }
-            let Some(txid) = m["txid"].as_str() else { continue };
-            if let Some(d) = deploy_json(node, p, txid) {
-                deploys.push((m["number"].as_u64().unwrap_or(0), txid.to_string(), d));
+            Some((m["number"].as_u64().unwrap_or(0), m["txid"].as_str()?.to_string()))
+        }).collect();
+        json_rows.sort_by_key(|d| std::cmp::Reverse(d.0));
+        scanning = json_rows.len() > LIB_SCAN;
+        for (n, txid) in json_rows.into_iter().take(LIB_SCAN) {
+            if let Some(d) = deploy_json(node, p, &txid) {
+                deploys.push((n, txid, d));
             }
         }
-        deploys.sort_by_key(|d| std::cmp::Reverse(d.0));
     } else {
-        whole(node, p)?;
         let (recs, more) = newest(node, p);
         scanning = more;
         for (n, id) in recs {
@@ -441,26 +483,33 @@ pub fn libraries(node: &Node, p: &'static ChainParams) -> Result<Value, String> 
             }
         }
     }
+    // Each name's site, resolved once for the whole shelf.
+    let net = p.net;
+    let mut site_of: HashMap<String, Option<String>> = HashMap::new();
+    let mut counts = |name: Option<&str>, id: &str| -> bool {
+        let Some(nm) = name else { return false };
+        site_of.entry(nm.to_string()).or_insert_with(|| deploy_site(node, net, nm).map(|(_, sid)| norm(&sid))).as_deref() == Some(norm(id).as_str())
+    };
+    let named: Vec<bool> = deploys.iter().map(|(_, id, d)| counts(d["name"].as_str().filter(|n| !n.is_empty()), id)).collect();
+    // Mounts counted only from deploys that are some name's site: anybody can inscribe deploys that mount their own
+    // library, and the shelf is sorted by this.
     let mut mounts: HashMap<String, u64> = HashMap::new();
-    for (_, _, d) in &deploys {
+    for ((_, _, d), _) in deploys.iter().zip(&named).filter(|(_, n)| **n) {
         for v in d["mount"].as_object().into_iter().flat_map(|m| m.values()) {
             if let Some(id) = v.as_str() {
-                *mounts.entry(arcade_ledger::inscnames::norm(id)).or_default() += 1;
+                *mounts.entry(norm(id)).or_default() += 1;
             }
         }
     }
-    let net = p.net;
-    let shelf: Vec<Value> = deploys.iter().filter(|(_, _, d)| d["lib"].is_object()).map(|(n, id, d)| {
+    let mut shelf: Vec<Value> = deploys.iter().zip(&named).filter(|((_, _, d), _)| d["lib"].is_object()).map(|((n, id, d), named)| {
         let name = d["name"].as_str().filter(|n| !n.is_empty());
-        let site = name.and_then(|nm| deploy_site(node, net, nm)).filter(|(_, sid)| arcade_ledger::inscnames::norm(sid) == arcade_ledger::inscnames::norm(id));
         json!({"id": id, "number": n, "title": d["lib"]["title"], "version": d["lib"]["version"], "license": d["lib"]["license"],
-               "about": d["lib"]["about"], "name": name, "named": site.is_some(), "files": d["map"].as_object().map(|m| m.len()).unwrap_or(0),
+               "about": d["lib"]["about"], "name": name, "named": named, "files": d["map"].as_object().map(|m| m.len()).unwrap_or(0),
                "paths": d["map"].as_object().map(|m| m.keys().take(40).cloned().collect::<Vec<_>>()).unwrap_or_default(),
-               "mounted_by": mounts.get(&arcade_ledger::inscnames::norm(id)).copied().unwrap_or(0),
-               "url": format!("/lib/{}/~{}/", quote(net), arcade_ledger::inscnames::norm(id)),
-               "name_url": site.map(|_| format!("/lib/{}/{}/", quote(net), quote(name.unwrap_or(""))))})
+               "mounted_by": mounts.get(&norm(id)).copied().unwrap_or(0),
+               "url": format!("/lib/{}/~{}/", quote(net), norm(id)),
+               "name_url": named.then(|| format!("/lib/{}/{}/", quote(net), quote(name.unwrap_or(""))))})
     }).collect();
-    let mut shelf = shelf;
     shelf.sort_by_key(|v| std::cmp::Reverse(v["mounted_by"].as_u64().unwrap_or(0)));
     Ok(json!({"chain": p.key, "libraries": shelf, "deploys": deploys.len(), "scanning": scanning}))
 }

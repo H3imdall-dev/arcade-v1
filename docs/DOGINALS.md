@@ -2,8 +2,9 @@
 
 `ord.inscribe` writes an ord inscription the way Doginals do. It works on every chain the ord index reads by
 scriptSig: Dogecoin, Pepecoin (and its testnet), DigiByte, Flopcoin, Wojakcoin and Shibacoin (`arcade_ledger::ord`
-`dialect`, not `Ord`). On Litecoin (and its testnet) it writes the Taproot kind instead (see Litecoin below). Bitcoin
-ords are a later writer.
+`dialect`, not `Ord`). On Litecoin (and its testnet) it writes the Taproot kind instead (see Litecoin below), and on
+Bitcoin testnet4 the same way (Martin, 2026-12-08). Bitcoin itself and its regtest are refused with a reason
+(`doginals::TAPROOT_WRITES`): the commit and reveal are built with Litecoin's postage and fee floor, not Bitcoin's.
 
 ## How it's written
 

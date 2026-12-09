@@ -94,10 +94,22 @@ pub fn taproot(p: &ChainParams) -> bool {
     arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord && p.format.segwit
 }
 
-/// Whether `p` takes ord inscriptions from here: a scriptSig ord chain (Doginals), or Litecoin's Taproot kind.
+/// The Taproot (Ord dialect) chains inscriptions are written to from here: Litecoin (its main net, testnet and the
+/// tests' regtest) and Bitcoin testnet4 (Martin, 2026-12-08). Not Bitcoin itself, nor its regtest: the commit and reveal
+/// are built with Litecoin's postage and fee floor (review of PR 120, M5, and maya's follow-up on #65).
+pub const TAPROOT_WRITES: &[&str] = &["ltc", "ltctest", "ltcreg", "btctest"];
+
+/// Whether `p` takes ord inscriptions from here: a scriptSig ord chain (Doginals), or a Taproot chain of
+/// [`TAPROOT_WRITES`].
 fn writable(p: &ChainParams) -> Result<(), String> {
     if arcade_ledger::ord::ord_start(p).is_none() || (arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord && !taproot(p)) {
-        return Err(format!("{} has no ord inscriptions written here (Doginals chains and Litecoin)", p.name));
+        return Err(format!("{} has no ord inscriptions written here (Doginals chains, Litecoin and Bitcoin testnet4)", p.name));
+    }
+    if arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord && !TAPROOT_WRITES.contains(&p.net) {
+        return Err(format!(
+            "{} inscriptions aren't written here: only Doginals chains, Litecoin and Bitcoin testnet4 (Bitcoin's own fees and postage aren't built for)",
+            p.name
+        ));
     }
     Ok(())
 }
@@ -1154,6 +1166,27 @@ mod tests {
             assert!(e.contains("400000") && e.contains("at most about"), "{e}");
         }
         assert!(writable(arcade_chain::params::by_key("doge").unwrap()).is_ok());
+    }
+
+    /// ord.inscribe writes Taproot inscriptions on Litecoin and Bitcoin testnet4 only: Bitcoin itself and its regtest
+    /// are refused with a reason (review of PR 120, M5).
+    #[test]
+    fn bitcoin_is_refused_but_testnet4() {
+        let btc = arcade_chain::params::by_key("btc").unwrap();
+        assert!(taproot(btc));
+        let e = writable(btc).unwrap_err();
+        assert!(e.contains("aren't written here") && e.contains("Bitcoin testnet4"), "{e}");
+        let mut reg = btc.clone();
+        reg.net = "btcreg";
+        let reg: &'static ChainParams = Box::leak(Box::new(reg));
+        assert!(writable(reg).is_err(), "btcreg");
+        assert!(writable(arcade_chain::params::by_key("btctest").unwrap()).is_ok(), "Bitcoin testnet4");
+        for k in ["ltc", "ltctest"] {
+            assert!(writable(arcade_chain::params::by_key(k).unwrap()).is_ok(), "{k}");
+        }
+        let mut lreg = arcade_chain::params::by_key("ltc").unwrap().clone();
+        lreg.net = "ltcreg";
+        assert!(writable(Box::leak(Box::new(lreg))).is_ok(), "ltcreg");
     }
 
     /// JSON metadata as CBOR, byte for byte (RFC 8949 appendix A examples).
