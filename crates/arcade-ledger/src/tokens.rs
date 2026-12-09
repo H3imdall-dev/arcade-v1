@@ -30,7 +30,7 @@ const MAX_SUPPLY: u128 = u64::MAX as u128;
 pub fn protocol(p: &ChainParams) -> Option<(&'static str, bool)> {
     match p.net {
         "main" | "test" => Some(("prc-20", false)),
-        "doge" => Some(("drc-20", false)),
+        "doge" | "dogetest" => Some(("drc-20", false)),
         // DGB-20: DigiByte's DRC-20 under its own name ({"p":"dgb-20",...}, the notes on DigiByte since block
         // 20,673,796: deploys of digi, byte, frog and "digi " and their mints), so DRC-20 rules.
         "dgb" => Some(("dgb-20", false)),

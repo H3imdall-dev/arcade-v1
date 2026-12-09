@@ -72,6 +72,9 @@ pub fn ord_start(p: &ChainParams) -> Option<u32> {
         // DigiByte testnet (testnet26): from a recent height, before any inscription the arcades know of there; the names
         // index and names' sites ride on it (2026-12-06: on-chain test sites for the Browse tab).
         "dgbtest" => 750_000,
+        // Dogecoin testnet: from a recent height (its history is mostly empty min-difficulty blocks); launches, names
+        // and test sites read from here (2026-12-08). The same as its params' index_start.
+        "dogetest" => 68_100_000,
         "flop" => 18_295,
         "wjk" => 1,
         // Shibacoin: its first inscription (Doginals style) is in block 11,839 (tx 92901dab…), every block before it
@@ -83,6 +86,9 @@ pub fn ord_start(p: &ChainParams) -> Option<u32> {
         // Bitcoin: ord's own first inscription height (src/chain.rs `first_inscription_height`, mainnet), the block of
         // inscription #0 (6fb976ab…i0).
         "btc" => 767_430,
+        // Bitcoin testnet4: ord inscribes there from genesis (src/chain.rs, first_inscription_height 0); read from a recent
+        // height like the other test chains (2026-12-08), the same as its params' index_start.
+        "btctest" => 160_000,
         // Tests (ord-litecoin's and ord's regtests; a DigiByte-shaped chain read from its genesis).
         "ltcreg" | "btcreg" | "dgbreg" => 0,
         _ => return None,
@@ -95,6 +101,7 @@ pub fn jubilee(p: &ChainParams) -> u32 {
         "ltc" => 2_608_704,
         "ltctest" => 3_096_576,
         "btc" => 824_544,
+        "btctest" => 0,
         "ltcreg" | "btcreg" => 110,
         _ => u32::MAX,
     }
@@ -104,7 +111,7 @@ pub fn jubilee(p: &ChainParams) -> u32 {
 /// 840,000 blocks on Litecoin, every 210,000 on Bitcoin (150 on Bitcoin's regtest, as ord's tests run it).
 fn subsidy(p: &ChainParams, height: u32) -> u64 {
     let every = match p.net {
-        "btc" => 210_000,
+        "btc" | "btctest" => 210_000,
         "btcreg" => 150,
         _ => 840_000,
     };
@@ -115,7 +122,7 @@ fn subsidy(p: &ChainParams, height: u32) -> u64 {
 pub fn dialect(p: &ChainParams) -> Dialect {
     match p.net {
         "main" | "test" => Dialect::Pepecoin,
-        "ltc" | "ltctest" | "ltcreg" | "btc" | "btcreg" => Dialect::Ord,
+        "ltc" | "ltctest" | "ltcreg" | "btc" | "btctest" | "btcreg" => Dialect::Ord,
         _ => Dialect::Dogecoin,
     }
 }

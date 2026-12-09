@@ -65,10 +65,10 @@ pub(crate) fn random_hex(n: usize) -> String {
 pub(crate) fn chain_magic(chain: &str) -> Option<&'static str> {
     Some(match chain {
         "pep" | "peptest" | "pepregtest" | "arc" | "arctest" | "main" | "test" => ARCADE_MAGIC,
-        "doge" => "Dogecoin Signed Message:\n",
+        "doge" | "dogetest" => "Dogecoin Signed Message:\n",
         "dgb" | "dgbtest" => "DigiByte Signed Message:\n",
         "ltc" | "ltctest" | "ltcregtest" => "Litecoin Signed Message:\n",
-        "btc" => "Bitcoin Signed Message:\n",
+        "btc" | "btctest" => "Bitcoin Signed Message:\n",
         _ => return None,
     })
 }

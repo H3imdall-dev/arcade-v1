@@ -957,7 +957,7 @@ fn tips_split(key: &str, ours: u64) -> Option<String> {
 /// 60 s unless the chain is known to be faster or slower.
 fn nominal_block_secs(key: &str) -> u64 {
     match key {
-        "btc" => 600,
+        "btc" | "btctest" => 600,
         "ltc" | "ltctest" | "ltcregtest" | "arc" => 150,
         "dgb" | "dgbtest" => 15,
         _ => 60,
@@ -1898,7 +1898,7 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
         let why = format!("{} blocks behind", their - tip);
         return if arc { start_floor(&why) } else { floor_at(&why, their, hash_at(node, p, None, their)?, None) };
     }
-    let n = (their - tip).min(match p.key { "btc" | "ltc" => 3, _ => 20 });
+    let n = (their - tip).min(match p.key { "btc" | "btctest" | "ltc" => 3, _ => 20 });
     let hashes: Vec<Hash256> = if arc {
         (tip + 1..=tip + n).map(|h| hash_at(node, p, None, h)).collect::<Result<_, _>>()?
     } else {
