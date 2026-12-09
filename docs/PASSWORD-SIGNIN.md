@@ -127,7 +127,47 @@ After any of these, the site may offer "a password for this site on this device"
 (IndexedDB, encrypted with WebCrypto under that password, or a passkey where the browser has one). The site's server
 keeps only its normal session.
 
-## 5. Order of work
+## 5. Other websites must update too
+
+Every website that offers arcade sign-in (pepecoinarcade.com, txtok.app, any other portal) moves to the same scheme.
+Nothing here works for them unless they change their own site.
+
+**Where their vaults live today matters.** A site built on Arcade V1 keeps its password accounts' vaults *in its
+arcade* (`vault.put`, the `sitevault/` rows), not in its own database. Removing `vault.*` from the arcade would delete
+those accounts' only copy. So the arcade change waits until each site has moved them out.
+
+What each website does:
+
+1. **Keep its own vaults in its own database** and serve them only by section 3.3 (salt, login key, verifier, try
+   limits). For the move, the transition release adds `vault.export` (Local: this computer only), which hands
+   the site its arcade's `sitevault/` rows once, to import as v1 records.
+2. **Upgrade v1 records on sign-in** as in section 3.4.
+3. **Stop fetching vaults from anywhere else:** no `vault.get` without `here`, no `/signin/<tag>` from other sites, no
+   `/signin-import`, no open `/signin/<tag>/imported`.
+4. **Offer ARCADE ID, the device link and the 12 words** for accounts made elsewhere, and optionally "a password for
+   this site on this device".
+
+What we give them so they don't each build it:
+
+- **A shared browser module** (`signin-v2.js`, served at `/r/signin-v2.js` like the other page shims): the two keys,
+  sealing, the upgrade, "show my words", the device-local password. It's the same code DogecoinArcade.com uses.
+- **A reference server side**: DogecoinArcade.com's routes and tables, written up in docs/API.md "Sign-in for
+  websites" (salt, `POST /signin/<tag>`, verifier, limits, upgrade), with a test list to check their own against.
+- **A notice**: an Arcade Git issue on `@strawberry/arcade-v1` and a post on the feed, naming the release that
+  removes `vault.*` and the date it goes out.
+
+**The timeline:**
+
+1. **Release A (transition):** `vault.export` added; `vault.get` stops searching other arcades (`find_vault`) and
+   answers only `here`, so a site still works for its own accounts; the arcade logs each `vault.*` call, so we can
+   see who still uses them.
+2. **Notice period:** each website moves its vaults out and switches. Arcade Git issue + feed post at release A.
+3. **Release B (removal):** `vault.put`, `vault.get`, `vault.delete` and `account.signin`'s vault path go. It ships
+   only when the log shows no site still calling them, or when the notice period is over, whichever Martin picks.
+   `vault.export` stays, so a site that hadn't moved yet can still get its rows out.
+4. **Release C:** `vault.export` and the `sitevault/` rows go.
+
+## 6. Order of work
 
 1. **Website, v2 sign-in** (DogecoinArcade site): `/signin/<tag>/salt`, `POST /signin/<tag>`, the verifier table,
    the try limits, the upgrade route, signin.js / wallet.js (two keys, the upgrade, "show my words"). Old
@@ -136,11 +176,14 @@ keeps only its normal session.
    `/signin/<tag>/imported`; check Origin on the v1 route.
 3. **Other websites and the app:** sign-in pages offer ARCADE ID, the device link and the 12 words; "a password for
    this device" in the browser.
-4. **Arcade V1:** remove the `vault.*` commands, `find_vault`, `account.signin`'s vault path, the `sitevault/` rows;
-   docs/API.md "Sign-in for websites" rewritten. In one release, after step 2 is live (so no site still calls them).
-5. **Later:** the "make new words" step for exposed or weak accounts; a cut-off for v1 records if Martin wants one.
+4. **Arcade V1, release A:** `vault.export`, `vault.get` for `here` only, call log; `signin-v2.js` served;
+   docs/API.md "Sign-in for websites" rewritten; the notice to other websites (section 5).
+5. **Other websites switch** (their work; we answer questions and check their sites against the test list).
+6. **Arcade V1, release B:** remove `vault.put`/`get`/`delete`, `find_vault`, `account.signin`'s vault path
+   (`vault.export` stays). Release C: `vault.export` and the `sitevault/` rows go.
+7. **Later:** the "make new words" step for exposed or weak accounts; a cut-off for v1 records if Martin wants one.
 
-## 6. Tests
+## 7. Tests
 
 - A v2 vault is never in any answer before a right `loginKey` (every route, including `/imported`).
 - Wrong tries per name back off and are counted per name and per IP. A locked name still opens with ARCADE ID and the
@@ -148,14 +191,17 @@ keeps only its normal session.
 - An unknown name and a known one give salts that look the same; timings close.
 - v1 → v2 upgrade: needs both signatures, drops the v1 record, then the v1 route answers nothing for that name.
 - Another origin gets nothing from `/signin/*` (no CORS, Origin checked).
-- After step 4: an arcade answers `vault.get` as an unknown command, and no arcade's store has `sitevault/` rows.
+- Release A: `vault.get` never asks another arcade; `vault.export` answers this computer only.
+- Release B: an arcade answers `vault.get` as an unknown command. Release C: no `sitevault/` rows left.
 - In a visible browser: sign up, sign in, upgrade an old account, change the password, sign in elsewhere with ARCADE
   ID, the device link and the words.
 
-## 7. Open questions for Martin
+## 8. Open questions for Martin
 
 1. The tight v1 limit: 3 different visitors per name a day, or another number?
 2. A cut-off date for v1 records, or never?
 3. Should "make new words" be offered to every account whose v1 record was ever served to a stranger? The site's
    attempt log shows who fetched each record, for as long as it keeps those rows.
 4. Is a passkey wanted for "a password for this site on this device", or the password only to start with?
+5. How long a notice period other websites get before release B (for example 30 days), or "when the log shows
+   nobody calling `vault.*`"?
