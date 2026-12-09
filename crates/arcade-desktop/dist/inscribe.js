@@ -81,7 +81,7 @@ const INSC = (() => {
     const root = $("inscribe");
     root.replaceChildren(
       // The box at the top, in the picked chain's colours (paint()): what this is, the chain menu, the wallet's coins.
-      h("div", { class: "insc-hero" },
+      h("div", { class: "card insc-hero" },
         h("div", { class: "insc-hero-l" },
           h("span", { class: "insc-pill", id: "insc-pill" }, "Ordinals"),
           h("h1", {}, "Inscribe"),
@@ -121,29 +121,36 @@ const INSC = (() => {
   const pickedName = () => CHAINS[st.chain] || picked()?.name || st.chain || "this coin";
   const switchTo = (k) => { if (window.arcadeExplorer && window.arcadeExplorer.pickKey) window.arcadeExplorer.pickKey(k); };
 
-  // Each chain's colour for the top box, the view buttons and the drop area: its coin's own (accent, and the ink
-  // written on it).
+  // Each chain's colour, a marker only (the stripe down the top box, its pill, the art cards' edge): everything else
+  // follows the window's theme (style.css). [accent, the ink written on it].
   const TINTS = { doge: ["#ffcc00", "#111111"], pep: ["#3fbf5a", "#08200e"], peptest: ["#5fcf75", "#08200e"], ltc: ["#4f8fe6", "#ffffff"],
     ltctest: ["#7aa7ec", "#0b1730"], dgb: ["#2f8cff", "#ffffff"], dgbtest: ["#5aa4ff", "#0b1730"], flop: ["#f07a3a", "#1d0d03"],
     wjk: ["#e0b25a", "#1c1405"], shic: ["#f29a3d", "#1d0f02"] };
   const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ");
   function paint() {
     const root = $("inscribe");
-    const [c, ink] = TINTS[st.chain] || TINTS.doge;
-    root.style.setProperty("--ic", c);
-    root.style.setProperty("--ic-ink", ink);
-    root.style.setProperty("--ic-rgb", rgb(c));
+    const t = TINTS[st.chain];
+    // No inscribing chain picked: the theme's accent (style.css), never Dogecoin's yellow.
+    if (!t) { for (const v of ["--ic", "--ic-ink", "--ic-rgb"]) root.style.removeProperty(v); }
+    else { root.style.setProperty("--ic", t[0]); root.style.setProperty("--ic-ink", t[1]); root.style.setProperty("--ic-rgb", rgb(t[0])); }
     const pill = $("insc-pill");
     if (pill) pill.textContent = CHAINS[st.chain] ? `${CHAINS[st.chain]} · ${st.chain === "ltc" || st.chain === "ltctest" ? "Ordinals" : "Doginals"}` : "Ordinals";
   }
 
   // The chain menu in the top box: the coins that take inscriptions here, each with its icon, as the window's own
   // menu shows them; picking one picks it for the whole window.
+  // The app's 4-second tick calls this: drawn again only when the coin or the list changes, and never while the menu
+  // is open (a rebuild closed it under the pointer).
+  let pickerKey = "";
   async function drawPicker() {
     const box = $("insc-cs");
     if (!box) return;
     const have = await chainsHere();
     const cur = st.chain;
+    const key = cur + "|" + have.join(",");
+    const open = box.querySelector(".menu:not([hidden])");
+    if (open || (key === pickerKey && box.firstChild)) return;
+    pickerKey = key;
     const name = CHAINS[cur] || pickedName();
     const menu = h("div", { class: "menu", hidden: true });
     const btn = h("button", { "aria-haspopup": "true", "aria-expanded": "false", title: "Choose the chain to inscribe on",
@@ -1243,12 +1250,18 @@ const INSC = (() => {
       h("p", { id: "insc-jmsg", class: "msg" }));
   }
 
+  let mineSig = "";
   async function drawMine() {
     const box = $("insc-v-mine");
     const all = await mine();
-    if (!all.length) { box.replaceChildren(h("p", { class: "insc-hint" }, `Nothing inscribed on ${pickedName()} from here yet. Pick another coin at the top to see its inscriptions.`)); return; }
+    if (!all.length) { mineSig = ""; box.replaceChildren(h("p", { class: "insc-hint" }, `Nothing inscribed on ${pickedName()} from here yet. Pick another coin at the top to see its inscriptions.`)); return; }
     const badge = { confirmed: "inscribed", sent: "sent", waiting: "going out", retrying: "retrying", refused: "refused: stop it under Jobs", stopped: "stopped" };
     // A picture this arcade's own ord index doesn't hold yet (still being built, or not kept) came from an arcade keeping it.
+    // The 4-second tick: drawn again only when something on the cards changed, so a card being hovered or focused
+    // doesn't flicker and "Copied" stays.
+    const sig = st.chain + "|" + st.mesh + "|" + all.map((j) => [j.id, j.state, j.sent, j.name, st.pics.get(j.id) ? 1 : 0].join(":")).join(",");
+    if (sig === mineSig && box.querySelector(".insc-art")) return;
+    mineSig = sig;
     const note = st.mesh ? h("p", { class: "insc-hint" }, "Some pictures here come from other arcades on the mesh: this arcade's own inscription index doesn't hold them yet (still being built, or not kept here).") : "";
     // Each card is the art alone, edge to edge; its details and buttons come up over it on hover (or keyboard focus):
     // the state, the name, the chain and size, the inscription id on a line of its own, then Copy and View on explorer.
@@ -1263,8 +1276,9 @@ const INSC = (() => {
       return h("div", { class: "insc-cardi" + (j.state === "confirmed" ? " click" : ""), tabindex: "0", title: j.name || "",
         onclick: () => j.state === "confirmed" && openExplorer("inscription", j.id, j.chain) },
         h("div", { class: "insc-pic" }, img),
+        // The state always shows (a refused or stopped one needs seeing without a hover).
+        h("span", { class: "pill insc-state" + (j.state === "confirmed" ? " ok" : j.state === "stopped" || j.state === "refused" ? " bad" : "") }, badge[j.state] || j.state),
         h("div", { class: "insc-over" },
-          h("span", { class: "pill" + (j.state === "confirmed" ? " ok" : j.state === "stopped" || j.state === "refused" ? " bad" : "") }, badge[j.state] || j.state),
           h("strong", { class: "insc-oname" }, j.name || "inscription"),
           h("div", { class: "insc-ometa" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes`),
           h("code", { class: "insc-oid" }, j.id),
