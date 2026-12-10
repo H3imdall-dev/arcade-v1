@@ -1028,18 +1028,56 @@ const INSC = (() => {
     const num = (s) => /^[0-9]+(\.[0-9]+)?$/.test(s);
     const rev = h("div", { class: "card insc-pad" });
     rev.hidden = true;
-    return [h("div", { class: "card insc-pad" }, h("div", { class: "k" }, `A ${p} token on ${pickedName()}`),
+    // The ticker as typed, checked as the index reads it (arcade_ledger::tokens tick_ok): exactly 4 bytes, but 1 to 16
+    // characters on WJK-20. Then whether it is deployed, from the token index here or an arcade on the mesh keeping it.
+    const wide = p === "wjk-20";
+    const tickBad = (v) => {
+      if (wide) { const n = [...v].length; return n >= 1 && n <= 16 ? "" : `A ${p} ticker is 1 to 16 characters (${n} now).`; }
+      const n = enc(v).length;
+      return n === 4 ? "" : `A ${p} ticker is exactly 4 characters (${n === v.length ? n : n + " bytes"} now).`;
+    };
+    const tstate = h("div", { class: "insc-hint" });
+    const go = h("button", { class: "primary", disabled: true }, "Check the cost");
+    let tseq = 0, tt = null, tickOk = false;
+    const checkTick = async () => {
+      const v = tok.tick.trim();
+      tickOk = false; go.disabled = true; rev.hidden = true;
+      if (!v) { tstate.replaceChildren(); return; }
+      const bad = tickBad(v);
+      if (bad) { tstate.replaceChildren(h("span", { class: "red" }, bad)); return; }
+      const my = ++tseq;
+      tstate.replaceChildren(`Checking ${v}…`);
+      let info = null, err = null;
+      try { info = await api("explorer.token", { chain: st.chain, tick: v.toLowerCase() }); } catch (e) { if (!/no token/i.test(e.message || "")) err = e.message || String(e); }
+      if (my !== tseq) return;
+      const exists = info && (info.tick || info.max || info.deploy);
+      if (err) { tstate.replaceChildren(h("span", { class: "red" }, `Couldn't check ${v} here or on the mesh: ${err}`)); return; }
+      if (tok.op === "deploy") {
+        if (exists) { tstate.replaceChildren(h("span", { class: "red" }, `${info.shown || info.tick || v} is taken: the first deploy wins, try another ticker.`)); return; }
+        tstate.replaceChildren(h("span", { class: "green" }, `${v} is free on ${pickedName()}.`));
+      } else {
+        if (!exists) { tstate.replaceChildren(h("span", { class: "red" }, `${v} isn't deployed on ${pickedName()}.`)); return; }
+        tstate.replaceChildren(h("span", { class: "green" }, `${info.shown || info.tick || v} is deployed${info.lim ? `: at most ${info.lim} a mint` : ""}.`));
+      }
+      tickOk = true; go.disabled = false;
+    };
+    const tickIn = h("input", { type: "text", value: tok.tick, placeholder: wide ? "wojak" : "frog", maxlength: wide ? "16" : "4", autocomplete: "off", spellcheck: "false",
+      oninput: (e) => { tok.tick = e.target.value; clearTimeout(tt); tt = setTimeout(checkTick, 400); } });
+    if (tok.tick.trim()) setTimeout(checkTick, 0);
+    const view = [h("div", { class: "card insc-pad" }, h("div", { class: "k" }, `A ${p} token on ${pickedName()}`),
       only ? "" : h("div", { class: "row" }, ...["deploy", "mint", "transfer"].map((o) => h("button", { class: "insc-copy" + (tok.op === o ? " on" : ""), onclick: () => { tok.op = o; drawHelper(); } }, o))),
       h("div", { class: "insc-grid2" },
-        field("Ticker", h("input", { type: "text", value: tok.tick, placeholder: "frog", oninput: (e) => { tok.tick = e.target.value; } })),
+        field("Ticker", tickIn, wide ? "1 to 16 characters. Checked as you type." : "Exactly 4 characters. Checked as you type."),
         ...(tok.op === "deploy" ? [field("Most there will be", h("input", { type: "text", value: tok.max, placeholder: "21000000", oninput: (e) => { tok.max = e.target.value; } })),
           field("Most one mint gives", h("input", { type: "text", value: tok.lim, placeholder: "1000", oninput: (e) => { tok.lim = e.target.value; } }))]
           : [field("Amount", h("input", { type: "text", value: tok.amt, placeholder: "1000", oninput: (e) => { tok.amt = e.target.value; } }))])),
       tok.op === "transfer" ? h("p", { class: "insc-hint" }, "A transfer is two steps: this inscribes the transfer note to your own wallet; then send that inscription (Wallet → NFTs) to who gets the tokens.") : "",
-      out,
-      h("div", { class: "row" }, h("button", { class: "primary", onclick: async () => {
+      tstate, out,
+      h("div", { class: "row" }, go)), rev];
+    go.onclick = async () => {
         const t = tok.tick.trim().toLowerCase();
         if (!t) { say("insc-help-msg", "Give a ticker.", true); return; }
+        if (!tickOk || tickBad(tok.tick.trim())) { out.replaceChildren(h("span", { class: "red" }, tickBad(tok.tick.trim()) || "Wait for the ticker check.")); return; }
         if (tok.op === "deploy" ? !num(tok.max.trim()) || (tok.lim.trim() && !num(tok.lim.trim())) : !num(tok.amt.trim())) { say("insc-help-msg", "Amounts are plain numbers.", true); return; }
         let info = null;
         try { info = await api("explorer.token", { chain: st.chain, tick: t }); } catch (e) {
@@ -1054,7 +1092,8 @@ const INSC = (() => {
         const job = { v: JOBV, chain: st.chain, title: `${p} ${tok.op} ${t}`, steps: [{ label: `${tok.op} ${t}`, type: "text/plain;charset=utf-8", tpl: body(), size: body().length }], extra: "", after: null };
         rev.hidden = false;
         reviewJob(job, rev);
-      } }, "Check the cost"))), rev];
+    };
+    return view;
   }
 
 
