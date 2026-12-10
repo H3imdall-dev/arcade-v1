@@ -25,7 +25,7 @@ const INSC = (() => {
   const feedHere = () => FEEDS[st.chain];
   // mode: the Inscribe view's page (Files, Names, DRC-20 and Dunes on Dogecoin, Token on the other chains, Collection,
   // Website or app, Library, Post); Start here opens the one picked. drcSub / duneSub: the DRC-20 and Dunes sub-pages.
-  const st = { mesh: false, view: "helper", mode: "files", drcSub: "deploy", duneSub: "etch", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map(), feedNext: null, feedBusy: false, feedDrawn: null, toAddr: "" };
+  const st = { mesh: false, view: "helper", mode: "files", drcSub: "deploy", duneSub: "etch", tokSub: "deploy", files: [], chain: "", quotes: null, queue: [], running: false, confirm: false, list: [], pics: new Map(), feedNext: null, feedBusy: false, feedDrawn: null, toAddr: "" };
   // Pictures inscribed from this window, kept here (small ones in this browser too): a borrowed chain's index may
   // not be readable here, and the picture is the file that was sent.
   const OWN = "arcade.insc.pics";
@@ -212,6 +212,7 @@ const INSC = (() => {
     const subRow = (cur, list, set) => h("div", { class: "insc-subs" }, ...list.map(([k, t]) =>
       h("button", { class: "insc-subb" + (cur === k ? " on" : ""), onclick: () => { set(k); drawInscribe(); } }, t)));
     const sub = st.mode === "drc20" ? subRow(st.drcSub, [["deploy", "Deploy"], ["mint", "Mint"], ["transfer", "Transfer"]], (k) => { st.drcSub = k; })
+      : st.mode === "token" && TOKP[st.chain] ? subRow(st.tokSub, [["deploy", "Deploy"], ["mint", "Mint"], ["transfer", "Transfer"]], (k) => { st.tokSub = k; })
       : st.mode === "dunes" ? subRow(st.duneSub, [["etch", "Etch"], ["mint", "Mint"]], (k) => { st.duneSub = k; }) : "";
     const parts = [modeRow, sub, h("div", { id: "insc-flow" })];
     // Files: the files looked up by their bytes (above, in the flow), then the ones going out, where to, and the cost.
@@ -247,6 +248,7 @@ const INSC = (() => {
     st.mode = m;
     if (m === "drc20" && subKey) st.drcSub = subKey;
     if (m === "dunes" && subKey) st.duneSub = subKey;
+    if (m === "token" && subKey) st.tokSub = subKey;
     drawInscribe();
     show("inscribe");
   }
@@ -262,14 +264,14 @@ const INSC = (() => {
     const flow = $("insc-flow");
     if (!flow) return;
     const m = st.mode;
-    const again = ["files", "collection", "site", "library", "token"].includes(m) || (m === "drc20" && st.drcSub === "transfer");
+    const again = ["files", "collection", "site", "library"].includes(m) || (m === "drc20" && st.drcSub === "transfer") || (m === "token" && st.tokSub !== "mint");
     if (!force && !again) return;
     const kind = KINDS.find((x) => x.k === m);
     let parts = [];
     if (m === "files") parts = fileFlow();
     else if (m === "collection") parts = [...jobPart(), guide(kind), ...collectionFlow()];
     else if (m === "site" || m === "library") parts = [...jobPart(), guide(kind), ...siteFlow(m)];
-    else if (m === "token") parts = [...jobPart(), guide(kind), ...tokenFlow()];
+    else if (m === "token") parts = st.tokSub === "mint" && TOKP[st.chain] ? drcMint(st.chain) : [...jobPart(), guide(kind), ...tokenFlow(st.tokSub)];
     else if (m === "drc20") parts = st.drcSub === "deploy" ? drcDeploy() : st.drcSub === "mint" ? drcMint() : [...jobPart(), ...tokenFlow("transfer")];
     else if (m === "dunes") parts = st.duneSub === "etch" ? duneEtch() : duneMint();
     else if (m === "names") parts = names();
@@ -659,7 +661,7 @@ const INSC = (() => {
     try {
       job.v = job.v || JOBV;
       // The page it was built on, so Start here can open it again.
-      if (!job.kind) { job.kind = st.mode; job.sub = st.mode === "drc20" ? st.drcSub : undefined; }
+      if (!job.kind) { job.kind = st.mode; job.sub = st.mode === "drc20" ? st.drcSub : st.mode === "token" ? st.tokSub : undefined; }
       if (job.v !== JOBV) throw new Error("This job was kept by an older Inscribe tab and can't be resumed safely: Forget it and build it again (what it already sent goes on in the arcade).");
       const q = await quoteJob(job);
       const f = await freeOf(job.chain);
@@ -1178,18 +1180,19 @@ const INSC = (() => {
   };
 
   // Where mints go: this wallet; another wallet; or several (each listed wallet gets the same number of mints).
-  function destBox(onchange) {
+  function destBox(onchange, k = "doge") {
+    const D = k === "doge" ? "D… address" : `${CHAINS[k]} address`;
     const one = h("input", { type: "checkbox" }), many = h("input", { type: "checkbox" });
-    const addr = h("input", { type: "text", class: "insc-waddr", placeholder: "D… address of the other wallet" });
+    const addr = h("input", { type: "text", class: "insc-waddr", placeholder: `${D} of the other wallet` });
     const count = h("input", { type: "number", min: "1", max: "500", value: "2", class: "insc-num" });
     const countRow = h("label", { class: "insc-inline" }, "How many wallets? ", count);
     const list = h("div", { class: "insc-addrs" });
-    const mark = (inp) => inp.classList.toggle("bad", !!inp.value.trim() && !isAddr(inp.value.trim()));
+    const mark = (inp) => inp.classList.toggle("bad", !!inp.value.trim() && !addrOk(k, inp.value.trim()));
     const drawList = () => {
       const n = Math.max(1, Math.min(500, Math.floor(Number(count.value) || 1)));
       const old = [...list.querySelectorAll("input")].map((i) => i.value);
       list.replaceChildren(...Array.from({ length: n }, (_, i) => {
-        const inp = h("input", { type: "text", class: "insc-waddr", placeholder: `Wallet ${i + 1}: D… address` });
+        const inp = h("input", { type: "text", class: "insc-waddr", placeholder: `Wallet ${i + 1}: ${D}` });
         inp.value = old[i] || "";
         inp.oninput = () => { mark(inp); onchange(); };
         mark(inp);
@@ -1207,16 +1210,16 @@ const INSC = (() => {
       el: h("div", { class: "card insc-pad" },
         h("label", { class: "insc-check" }, one, " Inscribe to another wallet"), addr,
         h("label", { class: "insc-check" }, many, " Mint to several wallets"), countRow, list,
-        h("div", { class: "insc-hint" }, "Without either box ticked, everything goes to this arcade's Dogecoin wallet.")),
+        h("div", { class: "insc-hint" }, `Without either box ticked, everything goes to this arcade's ${CHAINS[k]} wallet.`)),
       // {list: addresses ([] = this wallet)} or {err}
       get: () => {
         if (one.checked) {
           const a = addr.value.trim();
-          return isAddr(a) ? { list: [a] } : { err: "Enter a valid Dogecoin address for the other wallet." };
+          return addrOk(k, a) ? { list: [a] } : { err: `Enter a valid ${CHAINS[k]} address for the other wallet.` };
         }
         if (many.checked) {
           const xs = [...list.querySelectorAll("input")].map((i) => i.value.trim());
-          return xs.every(isAddr) ? { list: xs } : { err: "Every wallet needs a valid Dogecoin address." };
+          return xs.every((x) => addrOk(k, x)) ? { list: xs } : { err: `Every wallet needs a valid ${CHAINS[k]} address.` };
         }
         return { list: [] };
       },
@@ -1303,7 +1306,9 @@ const INSC = (() => {
       h("p", { class: "insc-hint" }, "The deploy goes to this arcade's Dogecoin wallet."), h("div", { class: "row" }, btn)), review];
   }
 
-  function drcMint() {
+  // The open tokens of chain k (its -20 format, TOKP), to mint: DRC-20 on Dogecoin, PRC-20 on Pepecoin and so on.
+  function drcMint(k = "doge") {
+    const P = TOKP[k], PU = P.toUpperCase();
     const search = h("input", { type: "search", placeholder: "Search a ticker" });
     const list = h("div", { class: "insc-list" }), pager = h("div", { class: "row insc-pager" });
     const pick = h("div", { class: "card insc-pad", hidden: true }), review = h("div", { class: "card insc-pad", hidden: true });
@@ -1311,7 +1316,7 @@ const INSC = (() => {
     const load = async () => {
       list.replaceChildren(h("p", { class: "insc-hint" }, "Loading…"));
       try {
-        const r = await api("explorer.tokens", { chain: "doge", open: true, q: search.value.trim() || undefined, offset: page * 50, limit: 50 });
+        const r = await api("explorer.tokens", { chain: k, open: true, q: search.value.trim() || undefined, offset: page * 50, limit: 50 });
         const items = r.items || [];
         list.replaceChildren(...(items.length ? items.map((tok) => {
           const left = BigInt(tok.lim) > 0n ? (BigInt(tok.supply) - BigInt(tok.minted)) / BigInt(tok.lim) : 0n;
@@ -1329,7 +1334,7 @@ const INSC = (() => {
       const per = h("input", { type: "number", min: "1", value: "1", class: "insc-num" });
       const out = h("div", { class: "insc-hint" });
       const btn = h("button", { class: "primary" }, "Mint");
-      const dest = destBox(() => upd());
+      const dest = destBox(() => upd(), k);
       const upd = () => {
         review.hidden = true;
         const d = dest.get(), n = Math.floor(Number(per.value) || 0), wallets = d.list ? Math.max(1, d.list.length) : 1, total = n * wallets;
@@ -1341,11 +1346,11 @@ const INSC = (() => {
         const d = dest.get(), n = Math.floor(Number(per.value) || 0);
         if (d.err || n < 1) return;
         const wallets = d.list.length ? d.list : [""];
-        const text = JSON.stringify({ p: "drc-20", op: "mint", tick: tickS, amt });
+        const text = JSON.stringify({ p: P, op: "mint", tick: tickS, amt });
         const items = [];
         const N = n * wallets.length;
-        for (const w of wallets) for (let i = 0; i < n; i++) items.push({ name: `DRC-20 mint · ${tickS} (${items.length + 1} of ${N})`, text, to: w });
-        textReview(review, items, `Mint ${N}`);
+        for (const w of wallets) for (let i = 0; i < n; i++) items.push({ name: `${PU} mint · ${tickS} (${items.length + 1} of ${N})`, text, to: w });
+        textReview(review, items, `Mint ${N}`, k);
       };
       pick.hidden = false;
       pick.replaceChildren(h("div", { class: "k" }, `Mint ${tickS}`),
