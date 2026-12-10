@@ -748,6 +748,12 @@ pub fn run(node: &Node, p: &'static ChainParams, syncer: &Syncer, top: u32, on_p
             if stop.load(Ordering::Relaxed) || crate::coreboot::held(p.key) {
                 break Ok(());
             }
+            // Blocks waiting to be sealed at their limit, or the drive nearly full (crate::sealflow): this round ends,
+            // and the chain thread waits until sealing has caught up.
+            if let Some(why) = crate::sealflow::hold_blocks(c) {
+                on_progress(format!("block {} of {top} · {why}", node.chain.tip(c).ok().flatten().map(|t| t.height).unwrap_or(0)));
+                break Ok(());
+            }
             let ours = node.chain.tip(c).ok().flatten().map(|t| t.height).unwrap_or(0);
             if ours + 10 >= top {
                 break Ok(());

@@ -420,6 +420,9 @@ cmds! {
     "chains.drives" Read "" "Drives a chain's file can go on: this arcade's own, and other mounted disks (free space, whether the arcade can write there).";
     "chains.probe" Read "drive?, fresh?" "A quick look at a drive (from chains.drives; home = this arcade's own, the default) for the init-or-plain choice of a new install (docs/INITSYNC.md, \"The default\"): whether its disk spins (rotational; unknown on a virtual machine), random 4 KiB reads a second and MB/s in a row from a small test file written and removed there (under about 3 s), and the class it gives (hdd, ssd or unknown). Kept per drive until the arcade restarts; fresh: true measures again (at most once a minute).";
     "chains.move" Admin "key, drive" "Move an installed chain's file to another drive (drive from chains.drives; home = this arcade's own). Runs in the background; chains.status shows its progress.";
+    "chains.compact" Admin "key" "Write a compacted copy of an installed chain's file on this arcade's drive and switch to it (the free pages inside the file are dropped; it needs free space about the size of the live data). Runs in the background like chains.move; chains.status shows its progress.";
+    "seal.flow" Read "" "Seal as you go: the limit on data waiting to be sealed per chain and family (default an eighth of the RAM) and the drive floor (10 GB), each coin kept in full (database file and live size, blocks and journals waiting, sealed, what is held and why), the drives (free, used per hour, full in), the sealer, the segments sealed in the last hour, and the automatic compactions (the rule, and what each gave back and how long it took).";
+    "seal.flow_set" Admin "limit_gb?, floor_gb?, auto_compact?" "Set the limit on data waiting to be sealed (GB per chain and family; at it, the part that is ahead waits until sealing has brought it 5 GB under the limit, or to half of it when that is less), automatic compaction of a chain's file after large seals (auto_compact true/false, on by default) and the drive floor (GB free under which block downloads and indexing pause; they go on at 5 GB more). null or \"default\" puts one back to its default.";
     "chains.resume" Admin "key" "Resume a chain (by hand: a resume entry for it leaves the queue).";
     "chains.index_add" Admin "key, index" "Add an index to a chain.";
     "chains.index_remove" Admin "key, index" "Remove an index from a chain.";
@@ -646,6 +649,8 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("items", "string", "A matrix collection's items table id."),
     ("launch", "string", "A launch id (<txid>i<n>)."),
     ("for", "string", "An address the answer counts something for (explorer.launch: the mints of the launch that count for it)."),
+    ("floor_gb", "number", "Seal flow: the free space (GB) below which downloads pause."),
+    ("auto_compact", "boolean", "Seal flow: compact a chain's file on its own after large seals."),
     ("next", "string", "The next from the page before (absent: the first page)."),
     ("after", "integer|string", "Start after this key or position (exclusive)."),
     ("all", "boolean", "All of them, not only the newest or own."),

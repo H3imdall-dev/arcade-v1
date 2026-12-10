@@ -146,6 +146,7 @@ mod ringsvc;
 mod rtcsvc;
 mod rpc;
 mod sizes;
+mod sealflow;
 mod screening;
 mod stamping;
 mod screenmarks;
@@ -878,6 +879,8 @@ fn main() {
         let n = node.clone();
         std::thread::Builder::new().name("sizes".into()).spawn(move || sizes::run(n)).unwrap();
     }
+    // Seal as you go: limits on data waiting to be sealed, the drive floor, compaction.
+    sealflow::start(node.clone());
     {
         // This machine, told to the mesh when the operator shares it (off by default).
         let n = node.clone();

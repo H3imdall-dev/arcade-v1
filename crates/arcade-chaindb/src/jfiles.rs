@@ -2,7 +2,12 @@
 //! kept outside chain.mdbx, one file per index family and range of 10,000 heights, each record
 //! the same bytes as its `core.v1.journal` row, compressed with zstd.
 //!
-//! Where: `<chain's own folder>/journals/f<family>/<first height of the range, 10 digits>.jrn`.
+//! Where: `<chain's own folder>/journals/f<family>/<first height in the file, 10 digits>.jrn`. A range's
+//! records go to its first file, and to a new one (named by the height that starts it) each time the
+//! last fills past [`CHUNK`]: a range of giant ord moves is many files of about a GiB, not one of tens
+//! of GiB, and the files whose heights are all sealed into the open segment go as soon as they are
+//! ([`remove_sealed`]), not when the range's segment closes. A height's record is in the file with the
+//! highest first height at or below it in its range.
 //!
 //! A file is a log that is only added to: the header (8 bytes: `ARCJRN`, 0, version 1), then
 //! records, each: height u32 LE, raw length u32 LE, compressed length u32 LE, the first 8 bytes
@@ -47,6 +52,9 @@ const LEVEL: i32 = 3;
 /// block 5,823,131 moved several coins each carrying millions of inscriptions, and its ord record is 1.32 GB
 /// (before ord packs, docs/ORDPACKS.md, which a chain's ord index uses only from its scheduled height).
 const MAX_RAW: u32 = u32::MAX;
+/// A range's last file takes no more records past this size: the next height starts a new file
+/// (`ARCADE_JOURNAL_CHUNK_MB` sets it; 1 GiB by default).
+pub const CHUNK: u64 = 1 << 30;
 /// Files whose record offsets are kept in memory (80 KB each).
 const CACHED: usize = 64;
 /// The raw bytes one move takes from the table at most, whatever the rows asked for.
@@ -56,6 +64,11 @@ const MOVE_BYTES: usize = 16 << 20;
 /// every record stays a table row, as before). Files already written are read either way.
 pub fn on() -> bool {
     !std::env::var("ARCADE_JOURNAL_FILES").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "no" | "false"))
+}
+
+/// The size a range's last file grows to before the next height starts a new one.
+pub fn chunk_bytes() -> u64 {
+    std::env::var("ARCADE_JOURNAL_CHUNK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb > 0).map(|mb| mb << 20).unwrap_or(CHUNK)
 }
 
 fn io(path: &Path, e: impl std::fmt::Display) -> StoreError {
@@ -77,7 +90,7 @@ fn family_dir(dir: &Path, family: u8) -> PathBuf {
     dir.join(format!("f{family}"))
 }
 
-/// The file of the range starting at `first`.
+/// The file whose first height is `first` (a range's first file starts at the range's start).
 pub fn path_of(dir: &Path, family: u8, first: u32) -> PathBuf {
     family_dir(dir, family).join(format!("{first:010}.jrn"))
 }
@@ -94,12 +107,18 @@ fn files_of(dir: &Path, family: u8) -> Result<Vec<(u32, PathBuf)>> {
     for e in rd {
         let p = e.map_err(|e| io(&fdir, e))?.path();
         let first = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".jrn")).filter(|n| n.len() == 10).and_then(|n| n.parse::<u32>().ok());
-        if let Some(first) = first.filter(|f| f % RANGE == 0) {
+        if let Some(first) = first {
             v.push((first, p));
         }
     }
     v.sort_unstable();
     Ok(v)
+}
+
+/// The file holding `height`'s record, if any: the one with the highest first height at or below it in its range.
+fn chunk_for(dir: &Path, family: u8, height: u32) -> Result<Option<(u32, PathBuf)>> {
+    let r = range_first(height);
+    Ok(files_of(dir, family)?.into_iter().filter(|(f, _)| range_first(*f) == r && *f <= height).next_back())
 }
 
 #[derive(Clone, Copy)]
@@ -147,7 +166,7 @@ fn scan(path: &Path, f: &mut File, first: u32, from: u64, len: u64) -> Result<(V
         let b = rec_at(path, f, at)?;
         let le = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
         let r = Rec { height: le(0), off: at, raw: le(4), comp: le(8) };
-        if r.comp == 0 || r.height < first || r.height - first >= RANGE {
+        if r.comp == 0 || r.height < first || range_first(r.height) != range_first(first) {
             if b.iter().all(|x| *x == 0) {
                 break;
             }
@@ -168,8 +187,10 @@ struct Index {
     len: u64,
     /// Where its last whole record ends.
     end: u64,
-    /// By height less the range's first: the record's offset, 0 for none.
+    /// By height less the file's first: the record's offset, 0 for none.
     at: Vec<u64>,
+    /// The highest height with a record here.
+    max: Option<u32>,
 }
 
 static CACHE: Mutex<Option<HashMap<PathBuf, Arc<Index>>>> = Mutex::new(None);
@@ -202,7 +223,8 @@ fn index(path: &Path, first: u32) -> Result<Option<Arc<Index>>> {
     for r in recs {
         at[(r.height - first) as usize] = r.off;
     }
-    let i = Arc::new(Index { len, end, at });
+    let max = at.iter().rposition(|o| *o != 0).map(|i| first + i as u32);
+    let i = Arc::new(Index { len, end, at, max });
     let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(HashMap::new);
     if m.len() >= CACHED && !m.contains_key(path) {
@@ -215,8 +237,7 @@ fn index(path: &Path, first: u32) -> Result<Option<Arc<Index>>> {
 /// The record of `height` in a family's files under `dir`: its raw bytes, checked against its
 /// hash. None when no file holds one. A record that does not check is an error, never None.
 pub fn get(dir: &Path, family: u8, height: u32) -> Result<Option<Vec<u8>>> {
-    let first = range_first(height);
-    let path = path_of(dir, family, first);
+    let Some((first, path)) = chunk_for(dir, family, height)? else { return Ok(None) };
     let Some(ix) = index(&path, first)? else { return Ok(None) };
     let off = ix.at[(height - first) as usize];
     if off == 0 {
@@ -258,7 +279,11 @@ fn sync_dir(dir: &Path) {
 /// Adds records to a family's files: buffered, on disk once [`sync`](Writer::sync) returns.
 pub struct Writer {
     dir: PathBuf,
+    /// By (family, file's first height).
     open: HashMap<(u8, u32), (PathBuf, BufWriter<File>)>,
+    /// By (family, range): the file this writer last added to in the range, its size and highest height.
+    last: HashMap<(u8, u32), (u32, u64, Option<u32>)>,
+    chunk: u64,
     /// Raw and written (compressed, with the fixed parts) bytes since the writer was made.
     pub raw_bytes: u64,
     pub file_bytes: u64,
@@ -266,7 +291,33 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(dir: &Path) -> Writer {
-        Writer { dir: dir.to_path_buf(), open: HashMap::new(), raw_bytes: 0, file_bytes: 0 }
+        Self::with_chunk(dir, chunk_bytes())
+    }
+
+    /// A writer whose ranges start a new file past `chunk` bytes.
+    pub fn with_chunk(dir: &Path, chunk: u64) -> Writer {
+        Writer { dir: dir.to_path_buf(), open: HashMap::new(), last: HashMap::new(), chunk: chunk.max(1), raw_bytes: 0, file_bytes: 0 }
+    }
+
+    /// The file `height`'s record goes in: the one holding the heights around it, or a new one starting at it when
+    /// that is the range's last file, full, and `height` is past every height in it.
+    fn chunk_of(&self, family: u8, height: u32) -> Result<(u32, u64, Option<u32>)> {
+        let r = range_first(height);
+        if let Some(&(f, size, max)) = self.last.get(&(family, r)).filter(|l| l.0 <= height) {
+            if size >= self.chunk && max.is_some_and(|m| height > m) {
+                return Ok((height, 0, None));
+            }
+            return Ok((f, size, max));
+        }
+        let files: Vec<u32> = files_of(&self.dir, family)?.into_iter().map(|(f, _)| f).filter(|f| range_first(*f) == r).collect();
+        let Some(&f) = files.iter().rev().find(|f| **f <= height) else {
+            return Ok((if files.is_empty() { r } else { height }, 0, None));
+        };
+        let (size, max) = index(&path_of(&self.dir, family, f), f)?.map(|i| (i.end, i.max)).unwrap_or((0, None));
+        if files.last() == Some(&f) && size >= self.chunk && max.is_some_and(|m| height > m) {
+            return Ok((height, 0, None));
+        }
+        Ok((f, size, max))
     }
 
     /// The range's file, open to add to: made with its header when new, and cut back to its
@@ -300,7 +351,7 @@ impl Writer {
         if raw.len() as u64 > MAX_RAW as u64 {
             return Err(StoreError::Other(format!("block {height}'s journal record is {} bytes: too long for a journal file", raw.len())));
         }
-        let first = range_first(height);
+        let (first, size, max) = self.chunk_of(family, height)?;
         if !self.open.contains_key(&(family, first)) {
             let f = Self::file(&self.dir, family, first)?;
             self.open.insert((family, first), f);
@@ -316,6 +367,8 @@ impl Writer {
         head[8..12].copy_from_slice(&(z.len() as u32).to_le_bytes());
         head[12..20].copy_from_slice(&sha256(raw)[..8]);
         w.write_all(&head).and_then(|_| w.write_all(&z)).map_err(|e| io(path, e))?;
+        let size = size.max(HEAD) + REC + z.len() as u64;
+        self.last.insert((family, range_first(height)), (first, size, Some(max.map_or(height, |m| m.max(height)))));
         self.raw_bytes += raw.len() as u64;
         self.file_bytes += REC + z.len() as u64;
         Ok(())
@@ -364,7 +417,7 @@ pub fn truncate_from(dir: &Path, family: u8, from: u32) -> Result<u64> {
             dropped += 1;
             continue;
         }
-        if from - first >= RANGE {
+        if range_first(first) as u64 + RANGE as u64 <= from as u64 {
             continue;
         }
         let mut f = OpenOptions::new().read(true).write(true).open(&path).map_err(|e| io(&path, e))?;
@@ -406,7 +459,7 @@ pub fn truncate_from(dir: &Path, family: u8, from: u32) -> Result<u64> {
 pub fn remove_ranges(dir: &Path, family: u8, first: u32, last: u32) -> Result<u64> {
     let mut freed = 0u64;
     for (f, path) in files_of(dir, family)? {
-        if f >= first && f as u64 + RANGE as u64 - 1 <= last as u64 {
+        if f >= first && range_first(f) as u64 + RANGE as u64 - 1 <= last as u64 {
             let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             std::fs::remove_file(&path).map_err(|e| io(&path, e))?;
             forget(&path);
@@ -414,6 +467,51 @@ pub fn remove_ranges(dir: &Path, family: u8, first: u32, last: u32) -> Result<u6
         }
     }
     Ok(freed)
+}
+
+/// Delete a family's files from height `from` on whose heights all lie at or below `through`: sealed into the open
+/// segment (which answers for them from then on), they need no plain copy. A file's heights run to the height before
+/// the next file of its range, or to the range's end for its last file, so the file still being added to stays.
+/// Returns the bytes freed.
+pub fn remove_sealed(dir: &Path, family: u8, from: u32, through: u32) -> Result<u64> {
+    let files = files_of(dir, family)?;
+    let mut freed = 0u64;
+    for (i, (f, path)) in files.iter().enumerate() {
+        if *f < from {
+            continue;
+        }
+        let r = range_first(*f);
+        let end = files.get(i + 1).filter(|(n, _)| range_first(*n) == r).map_or(r as u64 + RANGE as u64 - 1, |(n, _)| *n as u64 - 1);
+        if end <= through as u64 {
+            let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            std::fs::remove_file(path).map_err(|e| io(path, e))?;
+            forget(path);
+            freed += len;
+        }
+    }
+    Ok(freed)
+}
+
+/// The size of each family's journal files under `dir`, in bytes (families with files only): what
+/// waits to be sealed per family (the seal flow's limits).
+pub fn family_bytes(dir: &Path) -> Vec<(u8, u64)> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut v: Vec<(u8, u64)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let fam = e.file_name().to_str()?.strip_prefix('f')?.parse::<u8>().ok()?;
+            let size: u64 = std::fs::read_dir(e.path())
+                .ok()?
+                .flatten()
+                .filter(|f| f.path().extension().is_some_and(|x| x == "jrn"))
+                .filter_map(|f| f.metadata().ok())
+                .map(|m| m.len())
+                .sum();
+            Some((fam, size))
+        })
+        .collect();
+    v.sort_unstable();
+    v
 }
 
 /// The size of every journal file under `dir` (all families), in bytes.
@@ -555,6 +653,69 @@ mod tests {
         let mut v = h.to_le_bytes().repeat(1 + (h % 50) as usize);
         v.extend_from_slice(b"journal");
         v
+    }
+
+    /// A range fills file after file past the chunk size; each height reads back from its file, the sealed files go
+    /// and the one still added to stays, and a cut and a write again land in the right file.
+    #[test]
+    fn a_range_splits_into_files_and_sealed_ones_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(DIR);
+        let rec = |h: u32| (h.to_le_bytes().repeat(64), h);
+        let mut w = Writer::with_chunk(&dir, 600);
+        for h in 10_000..10_040u32 {
+            w.add(1, h, &rec(h).0).unwrap();
+        }
+        w.sync().unwrap();
+        let files: Vec<u32> = files_of(&dir, 1).unwrap().into_iter().map(|(f, _)| f).collect();
+        assert!(files.len() >= 3 && files[0] == 10_000, "{files:?}");
+        for h in 10_000..10_040u32 {
+            assert_eq!(get(&dir, 1, h).unwrap(), Some(rec(h).0), "height {h}");
+        }
+        // Sealed through 10_025: the files wholly at or below it go, the rest stay and read.
+        let freed = remove_sealed(&dir, 1, 10_000, 10_025).unwrap();
+        assert!(freed > 0);
+        let left: Vec<u32> = files_of(&dir, 1).unwrap().into_iter().map(|(f, _)| f).collect();
+        assert!(left.first().is_some_and(|f| *f <= 10_026) && left.len() < files.len(), "{left:?}");
+        let kept_from = left[0];
+        for h in 10_000..kept_from {
+            assert_eq!(get(&dir, 1, h).unwrap(), None, "height {h} went with its file");
+        }
+        for h in kept_from..10_040 {
+            assert_eq!(get(&dir, 1, h).unwrap(), Some(rec(h).0), "height {h}");
+        }
+        // The last file is never taken while the range is open, however far the seal reaches into it.
+        remove_sealed(&dir, 1, 10_000, 10_039).unwrap();
+        assert!(get(&dir, 1, 10_039).unwrap().is_some());
+        // A cut after a stop, then the heights written again.
+        let last = *files_of(&dir, 1).unwrap().last().map(|(f, _)| f).unwrap();
+        truncate_from(&dir, 1, last + 1).unwrap();
+        assert_eq!(get(&dir, 1, last + 1).unwrap(), None);
+        let mut w = Writer::with_chunk(&dir, 600);
+        for h in last + 1..10_045 {
+            w.add(1, h, &rec(h).0).unwrap();
+        }
+        w.sync().unwrap();
+        for h in last..10_045 {
+            assert_eq!(get(&dir, 1, h).unwrap(), Some(rec(h).0), "height {h}");
+        }
+        // A range's close takes every file of it.
+        remove_ranges(&dir, 1, 10_000, 19_999).unwrap();
+        assert!(files_of(&dir, 1).unwrap().is_empty());
+    }
+
+    /// A record past 1 GiB (block 5823131's is 1.3 GB) goes in and comes back whole.
+    #[test]
+    fn a_record_past_a_gib_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(DIR);
+        let mut big = vec![0u8; (1usize << 30) + 4096];
+        for (i, b) in big.iter_mut().enumerate().step_by(4093) {
+            *b = (i % 251) as u8;
+        }
+        append(&dir, 1, [(5_823_131u32, big.as_slice())].into_iter()).unwrap();
+        assert!(get(&dir, 1, 5_823_131).unwrap().is_some_and(|v| v == big));
+        assert_eq!(get(&dir, 1, 5_823_130).unwrap(), None);
     }
 
     #[test]

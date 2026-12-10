@@ -1837,6 +1837,25 @@ impl ChainDb {
         self.store(c).read(|r| Ok(r.get(STATE, &crate::journal::from_key(c, family))?.map(|v| be_u32(&v, 0))))
     }
 
+    /// Plain data of chain `c` waiting to be sealed, in bytes on disk: (block bodies and their
+    /// meta in the table, journal rows still in the table, the journal files per family, crate::jfiles). Cheap: table
+    /// statistics and file sizes.
+    pub fn waiting_bytes(&self, c: u16) -> Result<(u64, u64, Vec<(u8, u64)>)> {
+        let sizes = self.store(c).table_sizes()?;
+        let of = |names: &[&str]| sizes.iter().filter(|(n, _, _)| names.contains(&n.as_str())).map(|(_, _, b)| *b).sum::<u64>();
+        Ok((of(&[BLOCK_TX, BLOCK_META]), of(&[JOURNAL]), crate::jfiles::family_bytes(&self.journal_dir(c))))
+    }
+
+    /// Bytes of chain `c`'s file in use by its tables (what a compacted copy would take, about).
+    pub fn live_bytes(&self, c: u16) -> Result<u64> {
+        Ok(self.store(c).table_sizes()?.iter().map(|t| t.2).sum())
+    }
+
+    /// The size of chain `c`'s own database file (0 when it lives in the shared file).
+    pub fn file_bytes(&self, c: u16) -> u64 {
+        std::fs::metadata(self.own_path(c)).map(|m| m.len()).unwrap_or(0)
+    }
+
     /// After a family's segment is sealed: its plain journal rows go, and the journal files
     /// whose whole range it covers (the sealed copy answers for them). Bytes freed.
     pub fn prune_journals(&self, c: u16, family: u8, first: u32, last: u32) -> Result<u64> {
@@ -1852,6 +1871,37 @@ impl ChainDb {
             Ok(freed)
         })?;
         Ok(rows + crate::jfiles::remove_ranges(&self.journal_dir(c), family, first, last)?)
+    }
+
+    /// After heights up to `through` of a journal family are sealed into its open segment (which starts at
+    /// `first`): their plain copies go without waiting for the segment to close. Table rows from `rows_from` on
+    /// (the caller's mark of what it dropped before), deleted without reading them (a walked giant ord move's row is
+    /// a GB), and the journal files from `first` on whose heights are all sealed. The open segment answers for them
+    /// from then on ([`Self::journal`], the sealed reader). Returns (rows deleted, file bytes freed).
+    pub fn prune_sealed_journals(&self, c: u16, family: u8, first: u32, rows_from: u32, through: u32) -> Result<(u64, u64)> {
+        let rows = if rows_from <= through {
+            self.wstore(c)?.write(|w| {
+                let mut n = 0u64;
+                for h in rows_from.max(first)..=through {
+                    if w.del(JOURNAL, &k_journal(c, family, h))? {
+                        n += 1;
+                    }
+                }
+                Ok(n)
+            })?
+        } else {
+            0
+        };
+        Ok((rows, crate::jfiles::remove_sealed(&self.journal_dir(c), family, first, through)?))
+    }
+
+    /// A journal family's files whose whole range lies below `below` (sealed and closed: the replicas answer for
+    /// those heights). Returns the bytes freed.
+    pub fn drop_closed_journal_files(&self, c: u16, family: u8, below: u32) -> Result<u64> {
+        if below == 0 {
+            return Ok(0);
+        }
+        crate::jfiles::remove_ranges(&self.journal_dir(c), family, 0, below - 1)
     }
 
     /// A pruned block's bytes from this arcade's sealed copy, checked against its hash.

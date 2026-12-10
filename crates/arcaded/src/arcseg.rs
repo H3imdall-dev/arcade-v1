@@ -362,6 +362,11 @@ const JOURNALED: &[(u8, &str)] = {
     &[(ORD, "ord.v1"), (LEDGER, "ledger.v1"), (PROFILES, "profiles.v1"), (MESSAGES, "messages.v1"), (NAMES, "ord.v1"), (TOKENS, "ord.v1"), (MAPS, "ord.v1"), (TAGS, "tags.v1"), (DOGEFEED, "dproto.v1"), (DUNES, "dune.v2")]
 };
 
+/// Every journaled family with the indexer it comes from (crate::sealflow moves their settled records into files).
+pub fn journaled() -> &'static [(u8, &'static str)] {
+    JOURNALED
+}
+
 /// The journal family of an index as Chains & Coins names it; None for an index with no journal (addresses,
 /// collections, ...), which is never sealed and earns nothing. Dogefeed's is listed from rules version 4 only
 /// ([`listing_at`], segment::family_at).
@@ -729,7 +734,26 @@ pub fn kept(node: &Node, net: &Net, height: u64) -> Vec<&'static ChainParams> {
 pub fn catalog_round(node: &Node, net: &Net, catalog: &Catalog, weight: u64, height: u64) {
     let hold = install_holding(node);
     STATE.lock().unwrap().install = hold.map(|p| p.name.to_string());
-    seal_then_measure(hold.is_some(), || auto_seal_with(node, net, catalog, height, true), |measuring| round(node, net, catalog, weight, height, measuring));
+    // Seal as you go: sealing always runs. While a chain installs or builds its
+    // indexes, only the journal families seal (auto_seal_with leaves the blocks and coins for later, as before:
+    // unsealing old blocks under an index build slowed it to a block a second); measuring still waits.
+    auto_seal_with(node, net, catalog, height, true);
+    round(node, net, catalog, weight, height, hold.is_none());
+}
+
+/// Wakes the "arc catalog" thread early: a segment's worth is ready to seal (crate::sealflow).
+static KICK: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+pub fn kick() {
+    *KICK.0.lock().unwrap() = true;
+    KICK.1.notify_all();
+}
+
+/// The catalog thread's rest between rounds: `d`, or less when kicked.
+pub fn nap(d: Duration) {
+    let g = KICK.0.lock().unwrap();
+    let (mut g, _) = KICK.1.wait_timeout_while(g, d, |k| !*k).unwrap();
+    *g = false;
 }
 
 /// The chain whose install holds sealing back (crate::chains::install_hold). The ARCADE chain only while it is really
@@ -737,6 +761,23 @@ pub fn catalog_round(node: &Node, net: &Net, catalog: &Catalog, weight: u64, hei
 /// seal (crate::arcsvc::answers, caught up or a moment ago).
 fn install_holding(node: &Node) -> Option<&'static ChainParams> {
     crate::chains::install_hold(node).filter(|(_, h)| *h != crate::chains::Hold::Arcade || crate::arcsvc::answers().is_none()).map(|h| h.0).or_else(|| extras_building(node))
+}
+
+/// Every chain installing or building its indexes now: only these chains' own blocks and
+/// coins wait for it; the other chains go on sealing in the background, at the lowest priority.
+fn holding_chains(node: &Node) -> Vec<u16> {
+    let mut v: Vec<u16> = crate::chains::install_hold(node)
+        .filter(|(_, h)| *h != crate::chains::Hold::Arcade || crate::arcsvc::answers().is_none())
+        .map(|h| h.0.chain_no)
+        .into_iter()
+        .collect();
+    v.extend(extras_building_all(node).iter().map(|p| p.chain_no));
+    v
+}
+
+/// Whether chain `c`'s blocks and coins wait for its own install or index build (crate::sealflow shows it).
+pub fn blocks_held(node: &Node, c: u16) -> bool {
+    holding_chains(node).contains(&c)
 }
 
 /// How far an index may be behind its chain's tip and still count as caught up (a few blocks arrive while it folds).
@@ -747,18 +788,25 @@ const EXTRAS_SLACK: u32 = 100;
 /// from the moment the blocks were in, and its ord build, reading old transactions back by unsealing them while
 /// sealing took every core, fell to one block a second (the same build without sealing: every extra in 3.05 h).
 fn extras_building(node: &Node) -> Option<&'static ChainParams> {
+    extras_building_all(node).into_iter().next()
+}
+
+/// Every kept coin whose indexes are still being built ([`extras_building`]'s, all of them).
+fn extras_building_all(node: &Node) -> Vec<&'static ChainParams> {
     let mut ps: Vec<&'static ChainParams> = node.extra.lock().unwrap().values().filter(|r| !r.paused.load(std::sync::atomic::Ordering::Relaxed)).map(|r| r.params).collect();
     if crate::homeinst::installed() {
         ps.push(node.params);
     }
-    ps.into_iter().find(|p| {
-        let c = p.chain_no;
-        if crate::ixinitsvc::building(c) {
-            return true;
-        }
-        let tip = node.chain.tip(c).ok().flatten().map(|t| t.height).unwrap_or(0);
-        node.chain.indexers_for(c).iter().any(|ix| behind(node.chain.indexed_to(c, ix).ok().flatten(), tip))
-    })
+    ps.into_iter()
+        .filter(|p| {
+            let c = p.chain_no;
+            if crate::ixinitsvc::building(c) {
+                return true;
+            }
+            let tip = node.chain.tip(c).ok().flatten().map(|t| t.height).unwrap_or(0);
+            node.chain.indexers_for(c).iter().any(|ix| behind(node.chain.indexed_to(c, ix).ok().flatten(), tip))
+        })
+        .collect()
 }
 
 /// Whether an index folded in to `at` (None: not started, so nothing to wait for) is behind a tip at `tip`.
@@ -767,6 +815,7 @@ fn behind(at: Option<u32>, tip: u32) -> bool {
 }
 
 /// A catalog round's order: sealing first, then the round (measuring too, unless `held` by an install).
+#[cfg_attr(not(test), allow(dead_code))]
 fn seal_then_measure(held: bool, seal: impl FnOnce(), round: impl FnOnce(bool)) {
     if !held {
         seal();
@@ -911,7 +960,7 @@ pub fn earn_state_for(on: bool, name: &str) -> serde_json::Value {
     let mut v = earn_state();
     if !on {
         v["code"] = "earn_off".into();
-        v["why"] = format!("Earn ARCADE is off for {name}: none of it is sealed or measured (arc.earn with on: true switches it on)").into();
+        v["why"] = format!("Earn ARCADE is off for {name}: its data is sealed and ready but not offered or paid for (arc.earn with on: true switches it on)").into();
     }
     v
 }
@@ -997,11 +1046,25 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
     // every round, and taking only the first with work starved the families after it.
     let kept_here = kept(node, net, height);
     STATE.lock().unwrap().off = kept_here.iter().filter(|p| !crate::arcsvc::runs(p) && !earn_on(node, p.key)).map(|p| p.name.to_string()).collect();
-    let work: Vec<(&'static ChainParams, u8)> = kept_here
+    // Seal as you go: every coin kept in full seals, Earn on or off (Earn only decides
+    // whether the sealed data is registered, offered and paid). While a chain installs or builds its indexes
+    // (holding_chains), its own blocks and coins wait as before and its journal families seal; the other chains seal
+    // everything meanwhile.
+    let holding: Vec<u16> = if yield_to_installs { holding_chains(node) } else { Vec::new() };
+    let holding = &holding;
+    let mut work: Vec<(&'static ChainParams, u8)> = kept_here
         .into_iter()
-        .filter(|p| crate::arcsvc::runs(p) || earn_on(node, p.key))
-        .flat_map(|p| families_sealed(node, p, net, height).into_iter().filter(|f| seal_work(node, net, p, *f).is_some_and(|(next, settled)| next <= settled)).map(move |f| (p, f)))
+        .flat_map(|p| {
+            families_sealed(node, p, net, height)
+                .into_iter()
+                .filter(move |f| !(blocks_like(*f) && holding.contains(&p.chain_no)))
+                .filter(|f| crate::sealflow::may_try(p.key, *f))
+                .filter(|f| seal_work(node, net, p, *f).is_some_and(|(next, settled)| next <= settled))
+                .map(move |f| (p, f))
+        })
         .collect();
+    // The family with the most data waiting first; coins still just before their blocks.
+    work.sort_by_key(|(p, f)| std::cmp::Reverse(crate::sealflow::waiting_of(p.key, *f)));
     let work = coins_first(work, |p| p.key);
     let Some(&(p0, f0)) = work.first() else {
         *SEAL_NOTE.lock().unwrap() = String::new();
@@ -1018,12 +1081,14 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
     let (n, net, full) = (node.self_arc(), *net, catalog.segment_bytes());
     crate::arcseal::set_sealing(Some((format!("{} {}", p0.key, family_name(f0)), 0, 0)));
     let _ = std::thread::Builder::new().name("arc sealing".into()).spawn(move || {
-        // Sealing takes every core; chain sync and the rest come first.
-        crate::rulecheck::lowest_priority();
         let mut after = Sealer::CaughtUp;
         // Coins whose coins family isn't caught up this run: their blocks wait (coins_first).
         let mut coins_behind: Vec<&str> = Vec::new();
         for (p, family) in work {
+            // Sealing takes the cores the CPU level allows, at the lowest priority so chain sync and the rest come
+            // first; at normal priority while data waiting to be sealed is over its limit. The threads a
+            // seal starts take this thread's priority.
+            crate::sealflow::set_seal_priority();
             let what = family_name(family);
             if family == segment::FAMILY_BLOCKS && coins_behind.contains(&p.key) {
                 if after != Sealer::Failed {
@@ -1032,9 +1097,10 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
                 continue;
             }
             match seal_on(&n, &net, p, family, full, yield_to_installs) {
-                Ok(true) => {}
+                Ok(true) => crate::sealflow::seal_ok(p.key, family),
                 // More left (time up, or an install came first); a failure stays shown.
                 Ok(false) => {
+                    crate::sealflow::seal_ok(p.key, family);
                     if family == segment::FAMILY_COINS {
                         coins_behind.push(p.key);
                     }
@@ -1043,15 +1109,27 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
                     }
                 }
                 Err(why) => {
-                    eprintln!("arc: sealing {} {what}: {why}", p.key);
-                    *SEAL_NOTE.lock().unwrap() = format!("sealing {} {what} failed: {why}", p.name);
+                    // Tried again after 1, 5, then 15 minutes; its plain copy stays meanwhile.
+                    let wait = crate::sealflow::seal_failed(p.key, family, &why);
+                    eprintln!("arc: sealing {} {what}: {why} (tried again in {} min)", p.key, wait.as_secs() / 60);
+                    *SEAL_NOTE.lock().unwrap() = format!("sealing {} {what} failed: {why} (tried again in {} min)", p.name, wait.as_secs() / 60);
                     after = Sealer::Failed;
                 }
             }
         }
         STATE.lock().unwrap().sealer = after;
         crate::arcseal::set_sealing(None);
+        // More settled already: the next round comes at once.
+        if after == Sealer::Queued {
+            kick();
+        }
     });
+}
+
+/// The families made from the blocks (blocks, the coins they spend, the ARCADE chain's blobs), as opposed to index
+/// journals: these wait while a chain installs or builds its indexes.
+fn blocks_like(family: u8) -> bool {
+    matches!(family, segment::FAMILY_BLOCKS | segment::FAMILY_COINS | segment::FAMILY_BLOBS | segment::FAMILY_BLOBS_TEMP)
 }
 
 /// The next height of a family to seal here, and the last that is settled (no further than its index has journaled);
@@ -1109,9 +1187,20 @@ fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u6
     let prune = |first: u64, last: u64| {
         prune_closed(node, p, family, first, last);
     };
+    // An index rebuilt from below its sealed height (the ord index removed and added again) writes journal files for
+    // ranges already sealed and closed: nothing seals them again, so they go here (the replicas answer for them).
+    if JOURNALED.iter().any(|(f, _)| *f == family) {
+        let closed = crate::arcseal::replicas(node, net).iter().filter(|r| r.chain == p.key && r.family == family).map(|r| r.last + 1).max().unwrap_or(0);
+        match node.chain.drop_closed_journal_files(p.chain_no, family, closed.min(u32::MAX as u64) as u32) {
+            Ok(freed) if freed >= 1 << 20 => eprintln!("arc: {} {what}: journal files below {closed} dropped, their ranges sealed and closed ({} MB)", p.key, freed >> 20),
+            Ok(_) => {}
+            Err(e) => eprintln!("arc: {} {what}: journal files below {closed} not dropped: {e}", p.key),
+        }
+    }
     while t0.elapsed().as_secs() < 300 {
-        // A chain began installing: it comes first (the next round, after it, goes on from here).
-        if yield_to_installs && install_holding(node).is_some() {
+        // A chain began installing or building its indexes: its blocks and coins wait for it (the next round, after
+        // it, goes on from here). Journal families go on.
+        if yield_to_installs && blocks_like(family) && holding_chains(node).contains(&p.chain_no) {
             return Ok(false);
         }
         // A close whose folder move didn't go (Windows refused it): finished first, then its plain copies go.
@@ -1132,6 +1221,8 @@ fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u6
         crate::arcseal::set_sealing_at(format!("{} {what} {next}..={to}", p.key), 0, to - next + 1, (p.key.to_string(), family, next, to));
         let mut units = Vec::with_capacity((to - next + 1) as usize);
         let mut bytes = 0usize;
+        // How much of what this batch reads comes from the drive rather than memory.
+        let disk0 = crate::sealflow::thread_read_bytes();
         for h in next..=to {
             if bytes >= SEAL_BATCH_BYTES {
                 break;
@@ -1141,15 +1232,39 @@ fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u6
             units.push(u);
         }
         let to = next + units.len() as u64 - 1;
+        crate::sealflow::note_read(bytes as u64, crate::sealflow::thread_read_bytes().saturating_sub(disk0));
         open.append(&me, &units)?;
         drop(units);
+        // Sealed and on disk: a journal family's plain copies of these heights go now, not when the range closes (a
+        // range of giant ord moves held tens of GB twice over until then, 2026-12-05). Blocks and blobs keep theirs.
+        if JOURNALED.iter().any(|(f, _)| *f == family) {
+            if let Some(t) = open.through {
+                // Table rows only from past what this run dropped before (a start checks the open segment's whole span once).
+                let key = (p.key.to_string(), family);
+                let rows_from = PRUNED_THROUGH.lock().unwrap().get(&key).filter(|d| **d >= open.first).map_or(open.first, |d| d + 1);
+                match node.chain.prune_sealed_journals(p.chain_no, family, open.first as u32, rows_from as u32, t as u32) {
+                    Ok((rows, bytes)) => {
+                        PRUNED_THROUGH.lock().unwrap().insert(key, t);
+                        // Families sealed block by block at the tip drop a small row each time: not worth a line.
+                        if bytes >= 1 << 20 || rows >= 50 {
+                            eprintln!("arc: {} {what}: plain copies through {t} dropped as sealed ({rows} table rows, {} MB of journal files)", p.key, bytes >> 20);
+                        }
+                    }
+                    Err(e) => eprintln!("arc: {} {what}: plain copies through {t} not dropped: {e}", p.key),
+                }
+            }
+        }
         let t1 = std::time::Instant::now();
         if let Some(r) = close_then_prune(open, full, to == range_end, |o| o.close(node, net, &me), prune)? {
             eprintln!("arc: sealed {} {what} {}..={} ({} leaves, {} bytes), block by block; closed in {:.1} s, then its plain copy pruned", r.chain, r.first, r.last, r.leaves, r.bytes, t1.elapsed().as_secs_f64());
+            crate::sealflow::note_close(&r.chain, family, r.bytes);
         }
     }
     Ok(false)
 }
+
+/// By (chain, family): the height through which this run dropped a journal family's sealed table rows.
+static PRUNED_THROUGH: std::sync::Mutex<std::collections::BTreeMap<(String, u8), u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// After sealing into an open segment: when its range ended (`range_ended`) with a full segment's bytes in, close it,
 /// and only once the close went (the segment is a replica in sealed/) do the plain copies of its heights go. Until
@@ -1225,6 +1340,19 @@ pub fn family_bytes(p: &ChainParams, family: u8, to: u64) -> (u64, u64) {
     let cuts = CUTS.lock().unwrap();
     let Some(cut) = cuts.get(&(p.chain_no, family)) else { return (0, 0) };
     bytes_below(&cut.ranges, cut.part, to)
+}
+
+/// A family's bytes from height `from` on, as the catalog has measured them per range (kept: a settled range doesn't
+/// change), all measured bytes, and the height the measuring has reached. None when nothing is measured.
+pub fn measured_from(p: &ChainParams, family: u8, from: u64) -> Option<(u64, u64, u64)> {
+    let cuts = CUTS.lock().unwrap();
+    let cut = cuts.get(&(p.chain_no, family))?;
+    let reached = cut.part.map(|x| x.0).unwrap_or(cut.ranges.len() as u64 * RANGE);
+    if reached == 0 {
+        return None;
+    }
+    let (below, all) = bytes_below(&cut.ranges, cut.part, from);
+    Some((all - below, all, reached))
 }
 
 fn bytes_below(ranges: &[u64], part: Option<(u64, u64)>, to: u64) -> (u64, u64) {

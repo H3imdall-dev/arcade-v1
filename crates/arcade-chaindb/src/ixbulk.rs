@@ -74,6 +74,24 @@ const FLUSH_MB: u64 = 4096;
 const VALUE_THREADS: usize = 32;
 const VALUE_WINDOW: u32 = if cfg!(test) { 7 } else { 5_000 };
 const CHECKPOINT: Duration = Duration::from_secs(15 * 60);
+
+/// Why a chain's bulk index build waits at its next save (set by the seal flow when the journal data waiting to be
+/// sealed is at its limit, or the drive is nearly full). None: it doesn't.
+static INDEX_HOLD: std::sync::Mutex<Vec<(u16, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Set (or clear, with None) why chain `c`'s bulk index build waits at its next save.
+pub fn set_index_hold(c: u16, why: Option<String>) {
+    let mut h = INDEX_HOLD.lock().unwrap();
+    h.retain(|x| x.0 != c);
+    if let Some(w) = why {
+        h.push((c, w));
+    }
+}
+
+/// Why chain `c`'s bulk index build waits now.
+pub fn index_hold(c: u16) -> Option<String> {
+    INDEX_HOLD.lock().unwrap().iter().find(|x| x.0 == c).map(|x| x.1.clone())
+}
 /// Threads reading ahead the pages a write of the overlay touches (ARCADE_INDEX_INIT_PREFETCH):
 /// about a spinning disk's command queue (NCQ, 32).
 const PREFETCH_THREADS: usize = 32;
@@ -2086,6 +2104,22 @@ impl ChainDb {
                         write_now!(h);
                     }
                     last_flush = Instant::now();
+                    // Data waiting to be sealed is at its limit (the seal flow): wait here,
+                    // right after a save (landed first), until sealing has brought it down. Nothing in memory is lost.
+                    if h <= to && index_hold(c).is_some() {
+                        land!(true);
+                        let mut held = false;
+                        while !stop.load(Ordering::Relaxed) {
+                            let Some(why) = index_hold(c) else { break };
+                            if !held {
+                                note(format!("index init · {name}: waiting at block {}: {why}", h - 1));
+                                eprintln!("{} index init · {name}: waiting at block {}: {why}", params.name, h - 1);
+                                held = true;
+                            }
+                            std::thread::sleep(Duration::from_secs(5));
+                        }
+                        last_flush = Instant::now();
+                    }
                     if !filled && over.tracking_full() {
                         filled = true;
                         let line = format!(
