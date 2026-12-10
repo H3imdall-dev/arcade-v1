@@ -219,14 +219,16 @@ const INSC = (() => {
     if (st.mode === "files") {
       const toOn = h("input", { type: "checkbox", id: "insc-to-on", onchange: (e) => { $("insc-to").hidden = !e.target.checked; price(); } });
       const to = h("input", { type: "text", id: "insc-to", hidden: true, placeholder: "An address or @tag on the same chain", onchange: price });
+      const toWrap = h("div", {}, to);
+      attachBook(to, () => st.chain);
       parts.push(
         h("div", { class: "card insc-pad", id: "insc-send", hidden: !st.files.length },
           h("div", { class: "k" }, "Ready to inscribe"),
           h("p", { class: "insc-hint" }, "Each file becomes one inscription. Named 1, 2, 3 …, they go in number order."),
           h("div", { id: "insc-files", class: "insc-files" }),
           h("div", { class: "insc-two" }, h("label", { class: "insc-check" }, toOn, " Inscribe to another address")),
-          to),
-        h("div", { class: "card insc-pad", id: "insc-review", hidden: true }));
+          toWrap),
+        h("div", { class: "card insc-pad closable", id: "insc-review", hidden: true }));
     }
     parts.push(h("p", { id: "insc-help-msg", class: "msg" }), h("p", { id: "insc-msg", class: "msg" }));
     box.replaceChildren(...parts);
@@ -838,7 +840,7 @@ const INSC = (() => {
         field(`Price (${unitK})`, h("input", { type: "text", value: col.price, placeholder: "0.5", oninput: (e) => { col.price = e.target.value; } })),
         field("Most per address", h("input", { type: "number", min: "1", value: col.per, oninput: (e) => { col.per = e.target.value; } })),
         field("Paid to", h("input", { type: "text", value: col.pay, placeholder: "this wallet's address", oninput: (e) => { col.pay = e.target.value; } }), "Leave empty to be paid at this wallet.")) : ""));
-    const rev = h("div", { class: "card insc-pad" });
+    const rev = h("div", { class: "card insc-pad closable" });
     parts.push(h("div", { class: "row" }, h("button", { class: "primary", onclick: async () => {
       const chain = st.chain;
       const price = col.launch ? Math.round(Number(col.price) * 1e8) : 0;
@@ -975,7 +977,7 @@ const INSC = (() => {
         site.mounts.push({ prefix: pre.endsWith("/") ? pre : pre + "/", id: id.endsWith("i0") ? id : id + "i0" }); drawHelper();
       } }, "Mount by id"))));
     // 4. Check + send.
-    const rev = h("div", { class: "card insc-pad" });
+    const rev = h("div", { class: "card insc-pad closable" });
     rev.hidden = true;
     const can = done.length === site.files.length && site.files.length && (lib || ns?.free || ns?.mine) && !(ns?.bad) && (!lib || site.title.trim());
     parts.push(h("div", { class: "row" }, h("button", { class: "primary", disabled: !can, onclick: async () => {
@@ -1028,7 +1030,7 @@ const INSC = (() => {
       return JSON.stringify(b);
     };
     const num = (s) => /^[0-9]+(\.[0-9]+)?$/.test(s);
-    const rev = h("div", { class: "card insc-pad" });
+    const rev = h("div", { class: "card insc-pad closable" });
     rev.hidden = true;
     // The ticker as typed, checked as the index reads it (arcade_ledger::tokens tick_ok): exactly 4 bytes, but 1 to 16
     // characters on WJK-20. Then whether it is deployed, from the token index here or an arcade on the mesh keeping it.
@@ -1196,8 +1198,9 @@ const INSC = (() => {
         inp.value = old[i] || "";
         inp.oninput = () => { mark(inp); onchange(); };
         mark(inp);
-        return inp;
+        return h("div", {}, inp);
       }));
+      list.querySelectorAll("input").forEach((inp) => attachBook(inp, () => k));
       onchange();
     };
     const sync = () => { addr.hidden = !one.checked; countRow.hidden = list.hidden = !many.checked; onchange(); };
@@ -1206,9 +1209,11 @@ const INSC = (() => {
     addr.oninput = () => { mark(addr); onchange(); };
     count.oninput = drawList;
     addr.hidden = true; countRow.hidden = true; list.hidden = true;
+    const addrWrap = h("div", {}, addr);
+    attachBook(addr, () => k);
     return {
       el: h("div", { class: "card insc-pad" },
-        h("label", { class: "insc-check" }, one, " Inscribe to another wallet"), addr,
+        h("label", { class: "insc-check" }, one, " Inscribe to another wallet"), addrWrap,
         h("label", { class: "insc-check" }, many, " Mint to several wallets"), countRow, list,
         h("div", { class: "insc-hint" }, `Without either box ticked, everything goes to this arcade's ${CHAINS[k]} wallet.`)),
       // {list: addresses ([] = this wallet)} or {err}
@@ -1267,7 +1272,7 @@ const INSC = (() => {
     const state = h("div", { class: "insc-hint" });
     const rest = h("fieldset", { class: "insc-fields", disabled: true },
       field("Total supply (max)", max), field("Most per mint (lim)", lim, "Empty: one mint can take the whole supply."));
-    const review = h("div", { class: "card insc-pad", hidden: true });
+    const review = h("div", { class: "card insc-pad closable", hidden: true });
     const btn = h("button", { class: "primary", disabled: true }, "Deploy");
     let free = false, t = null, seq = 0;
     const check = async () => {
@@ -1311,7 +1316,7 @@ const INSC = (() => {
     const P = TOKP[k], PU = P.toUpperCase();
     const search = h("input", { type: "search", placeholder: "Search a ticker" });
     const list = h("div", { class: "insc-list" }), pager = h("div", { class: "row insc-pager" });
-    const pick = h("div", { class: "card insc-pad", hidden: true }), review = h("div", { class: "card insc-pad", hidden: true });
+    const pick = h("div", { class: "card insc-pad closable", hidden: true }), review = h("div", { class: "card insc-pad closable", hidden: true });
     let page = 0, t = null;
     const load = async () => {
       list.replaceChildren(h("p", { class: "insc-hint" }, "Loading…"));
@@ -1395,7 +1400,7 @@ const INSC = (() => {
       field("Decimals (divisibility)", div, "0 to 38: how finely one dune can be split."),
       field("Premine", premine, "Etched straight to this arcade's Dogecoin wallet. Optional."),
       terms, adv, supply);
-    const review = h("div", { class: "card insc-pad", hidden: true });
+    const review = h("div", { class: "card insc-pad closable", hidden: true });
     const btn = h("button", { class: "primary", disabled: true }, "Etch");
     let ok = false, t = null, seq = 0;
     const check = async () => {
@@ -1475,7 +1480,7 @@ const INSC = (() => {
   function duneMint() {
     const search = h("input", { type: "search", placeholder: "Search a dune name" });
     const list = h("div", { class: "insc-list" }), pager = h("div", { class: "row insc-pager" });
-    const pick = h("div", { class: "card insc-pad", hidden: true }), review = h("div", { class: "card insc-pad", hidden: true });
+    const pick = h("div", { class: "card insc-pad closable", hidden: true }), review = h("div", { class: "card insc-pad closable", hidden: true });
     let page = 0, t = null;
     const load = async () => {
       list.replaceChildren(h("p", { class: "insc-hint" }, "Loading…"));
@@ -1573,7 +1578,7 @@ const INSC = (() => {
     const many = h("input", { type: "checkbox" }), other = h("input", { type: "checkbox" });
     const count = h("input", { type: "number", min: "1", max: "100", value: "2", class: "insc-num" });
     const countRow = h("label", { class: "insc-inline", hidden: true }, "How many wallets? ", count);
-    const review = h("div", { class: "card insc-pad", hidden: true });
+    const review = h("div", { class: "card insc-pad closable", hidden: true });
     const btn = h("button", { class: "primary", disabled: true }, "Inscribe");
     const rows = [];
     const recheck = () => {
@@ -1613,6 +1618,7 @@ const INSC = (() => {
       name.onfocus = () => { focus = r; };
       if (addr) addr.oninput = () => { addr.classList.toggle("bad", !!addr.value.trim() && !addrOk(k, addr.value.trim())); recheck(); };
       const r = { name, addr, state, check, el: h("div", { class: "insc-nrow" }, h("div", { class: "insc-name-row" }, name, addr || ""), state) };
+      if (addr) attachBook(addr, () => k);
       return r;
     };
     const draw = () => {
@@ -1817,18 +1823,27 @@ const INSC = (() => {
     } finally { st.running = false; }
   }
 
+  // Jobs (2026-12-10): Current (going out now) and Completed (every inscription made here that is all in blocks or was
+  // stopped, and every dune etching and mint that is done: kept for good, newest first, 20 a page).
+  st.jobsTab = "current"; st.jobsPage = 0;
+  let jobsSig = "";
+  const when = (t) => { const n = Number(t || 0); return n ? new Date(n > 1e12 ? n : n * 1000).toLocaleString() : ""; };
   async function drawJobs() {
     const box = $("insc-v-jobs");
+    const tabs = h("div", { class: "insc-subs" }, ...[["current", "Current jobs"], ["done", "Completed jobs"]].map(([k, t]) =>
+      h("button", { class: "insc-subb" + (st.jobsTab === k ? " on" : ""), onclick: () => { st.jobsTab = k; st.jobsPage = 0; jobsSig = ""; drawJobs(); } }, t)));
+    if (st.jobsTab === "done") return drawDone(box, tabs);
+    jobsSig = "";
     const all = await mine();
     // waiting: going out; retrying: its last try failed and the arcade tries again on its own; refused: the network
     // refused it for good, so it only waits to be stopped (its locked coins come back); sent: all out, not all in blocks.
     const open = all.filter((j) => ["waiting", "retrying", "refused", "sent"].includes(j.state));
     const queued = st.queue.filter((f) => f.chain === st.chain);
     const dunes = await duneJobCards(true);
-    box.replaceChildren(
+    box.replaceChildren(tabs,
       queued.length ? h("p", { class: "note" }, `${queued.length} file${queued.length === 1 ? "" : "s"} waiting to start: ${queued.map((f) => f.name).join(", ")}`) : "",
       ...dunes,
-      open.length || dunes.length ? "" : h("p", { class: "insc-hint" }, `Nothing is going out on ${pickedName()} now.`),
+      open.length || dunes.length ? "" : h("p", { class: "insc-hint" }, `Nothing is going out on ${pickedName()} now. Finished jobs are under Completed jobs.`),
       ...open.map((j) => {
         const sent = Number(j.sent || 0), total = Number(j.total || 1), mined = Number(j.in_blocks || 0);
         const stop = h("button", { class: j.state === "refused" ? "primary" : "", onclick: async () => {
@@ -1846,6 +1861,59 @@ const INSC = (() => {
       h("p", { id: "insc-jmsg", class: "msg" }));
   }
 
+  // Completed: every finished inscription on the picked coin (ord.inscribe_list pages, all of them) and its finished
+  // dune jobs, newest first, 20 a page. The 4-second tick draws it again only when something in it changed.
+  const PAGE_N = 20;
+  let doneAt = 0;
+  async function drawDone(box, tabs) {
+    const chain = st.chain;
+    // Read again at most every 30 s on the tick; a click (tab, page) clears jobsSig and reads it at once.
+    if (jobsSig && Date.now() - doneAt < 30000 && box.querySelector(".insc-done")) return;
+    doneAt = Date.now();
+    let rows = [];
+    for (let off = 0; ; off += 500) {
+      const r = await api("ord.inscribe_list", { chain, offset: off, limit: 500 });
+      rows = rows.concat((r.inscriptions || []).filter((j) => j.chain === chain));
+      // A node before chain/offset paging (no "offset" in its answer): its one list is all there is.
+      if (r.offset === undefined || off + 500 >= Number(r.total || 0)) break;
+    }
+    if (st.chain !== chain || st.jobsTab !== "done") return;
+    const done = rows.filter((j) => j.state === "confirmed" || j.state === "stopped").map((j) => ({ at: Number(j.at || 0), ord: j }));
+    if (chain === "doge") {
+      try { for (const d of (await api("dunes.jobs", { chain })).jobs || []) if (d.done === true) done.push({ at: Number(d.at || 0), dune: d }); } catch { /* no dunes here */ }
+    }
+    done.sort((a, b) => b.at - a.at);
+    const pages = Math.max(1, Math.ceil(done.length / PAGE_N));
+    st.jobsPage = Math.min(st.jobsPage, pages - 1);
+    const sig = chain + "|" + st.jobsPage + "|" + done.map((x) => x.ord ? x.ord.id + x.ord.state : x.dune.id + x.dune.confirmed).join(",");
+    if (sig === jobsSig && box.querySelector(".insc-done")) return;
+    jobsSig = sig;
+    const show = done.slice(st.jobsPage * PAGE_N, (st.jobsPage + 1) * PAGE_N);
+    const pager = () => pages > 1 ? h("div", { class: "row insc-pager" },
+      h("button", { disabled: st.jobsPage === 0, onclick: () => { st.jobsPage--; jobsSig = ""; drawJobs(); } }, "← Newer"),
+      h("span", { class: "insc-hint" }, `Page ${st.jobsPage + 1} of ${pages} · ${done.length.toLocaleString()} done`),
+      h("button", { disabled: st.jobsPage >= pages - 1, onclick: () => { st.jobsPage++; jobsSig = ""; drawJobs(); } }, "Older →")) : "";
+    box.replaceChildren(tabs,
+      done.length ? "" : h("p", { class: "insc-hint" }, `Nothing finished on ${pickedName()} from here yet.`),
+      pager(),
+      h("div", { class: "insc-done" }, ...show.map((x) => {
+        if (x.dune) {
+          const d = x.dune, etch = d.kind === "dune-etch";
+          return h("div", { class: "card insc-job" },
+            h("div", { class: "insc-jhead" }, h("strong", {}, etch ? `Dune etched · ${d.spaced_name || d.dune || ""}` : `Dune mint · ${d.spaced_name || d.dune || ""} (${Number(d.confirmed || 0)} of ${Number(d.total || d.sent || 0)})`),
+              h("span", { class: "pill ok" }, "done"), h("span", { class: "insc-hint" }, `Dogecoin · ${when(d.at)}`)),
+            h("div", { class: "insc-hint" }, [d.dune ? `dune ${d.dune}` : "", Number(d.skipped || 0) ? `${d.skipped} left out (the mints ran out)` : "", d.state || ""].filter(Boolean).join(" · ")));
+        }
+        const j = x.ord, ok = j.state === "confirmed";
+        return h("div", { class: "card insc-job" },
+          h("div", { class: "insc-jhead" }, h("strong", {}, j.name || j.id.slice(0, 16) + "…"), h("span", { class: "pill" + (ok ? " ok" : " bad") }, ok ? "inscribed" : "stopped"),
+            h("span", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes · ${when(j.at)}`)),
+          j.note ? h("div", { class: "insc-hint" }, j.note) : "",
+          h("div", { class: "row" }, ok ? viewOn(j) : "", h("code", {}, j.id)));
+      })),
+      pager());
+  }
+
   let mineSig = "";
   async function drawMine() {
     const box = $("insc-v-mine");
@@ -1855,7 +1923,7 @@ const INSC = (() => {
     // A picture this arcade's own ord index doesn't hold yet (still being built, or not kept) came from an arcade keeping it.
     // The 4-second tick: drawn again only when something on the cards changed, so a card being hovered or focused
     // doesn't flicker and "Copied" stays.
-    const sig = st.chain + "|" + st.mesh + "|" + all.map((j) => [j.id, j.state, j.sent, j.name, st.pics.get(j.id) ? 1 : 0].join(":")).join(",");
+    const sig = st.chain + "|" + st.mesh + "|" + all.map((j) => [j.id, j.state, j.sent, j.name, st.pics.get(j.id) ? 1 : 0, st.texts.has(j.id) ? 1 : 0].join(":")).join(",");
     if (sig === mineSig && box.querySelector(".insc-art")) return;
     mineSig = sig;
     const note = st.mesh ? h("p", { class: "insc-hint" }, "Some pictures here come from other arcades on the mesh: this arcade's own inscription index doesn't hold them yet (still being built, or not kept here).") : "";
@@ -1863,7 +1931,11 @@ const INSC = (() => {
     // the state, the name, the chain and size, the inscription id on a line of its own, then Copy and View on explorer.
     box.replaceChildren(note, h("div", { class: "insc-grid insc-art" }, ...all.map((j) => {
       const pic = st.pics.get(j.id) || own[j.id];
-      const img = pic ? h("img", { src: pic, alt: j.name || "inscription" }) : h("span", { class: "insc-tile big" }, String(j.content_type || "").split("/")[1]?.slice(0, 5) || "file");
+      // A name or a token: its card face (common.js textCard) from its text, read once it is on chain.
+      const isText = String(j.content_type || "").startsWith("text/plain") && Number(j.bytes || 0) <= 1000;
+      const face = isText ? (st.texts.has(j.id) ? textCard(st.texts.get(j.id)) : null) : null;
+      if (isText && !st.texts.has(j.id) && revealed(j)) loadText(j);
+      const img = face || (pic ? h("img", { src: pic, alt: j.name || "inscription" }) : h("span", { class: "insc-tile big" }, String(j.content_type || "").split("/")[1]?.slice(0, 5) || "file"));
       if (!pic && j.state === "confirmed" && String(j.content_type || "").startsWith("image/")) loadPic(j);
       const copy = h("button", { class: "insc-copy", onclick: (e) => {
         e.stopPropagation();
@@ -1893,6 +1965,19 @@ const INSC = (() => {
   // View on explorer: the Explorer tab, on the inscription's chain, at its page (until a block holds the first reveal,
   // the ord index may not know it yet).
   const viewOn = (j) => h("button", { class: "insc-copy", title: "Open this inscription in the Explorer tab", onclick: (e) => { e.stopPropagation(); openExplorer("inscription", j.id, j.chain); } }, "View on explorer");
+
+  // A small text inscription's text (a name, a token operation), for its card face.
+  st.texts = new Map();
+  const textBusy = new Set();
+  async function loadText(j) {
+    if (textBusy.has(j.id)) return;
+    textBusy.add(j.id);
+    try {
+      const r = await api("explorer.inscription", { chain: j.chain, id: j.id });
+      const c = (r && r.content) || {};
+      if (c.kind === "text" && typeof c.text === "string") { st.texts.set(j.id, c.text); if (st.view === "mine") drawMine(); }
+    } catch { /* not readable yet: asked again on a later draw */ } finally { setTimeout(() => textBusy.delete(j.id), 30000); }
+  }
 
   async function loadPic(j) {
     st.pics.set(j.id, "");
