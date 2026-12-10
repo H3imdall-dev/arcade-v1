@@ -1222,10 +1222,9 @@ const INSC = (() => {
     const tick = h("input", { type: "text", class: "insc-tick", placeholder: "4 characters", autocomplete: "off", spellcheck: "false" });
     const max = h("input", { type: "text", placeholder: "e.g. 21000000" });
     const lim = h("input", { type: "text", placeholder: "e.g. 1000" });
-    const dec = h("input", { type: "number", min: "0", max: "18", value: "18" });
     const state = h("div", { class: "insc-hint" });
     const rest = h("fieldset", { class: "insc-fields", disabled: true },
-      field("Total supply (max)", max), field("Most per mint (lim)", lim, "Empty: one mint can take the whole supply."), field("Decimals (dec)", dec, "0 to 18; DRC-20's default is 18."));
+      field("Total supply (max)", max), field("Most per mint (lim)", lim, "Empty: one mint can take the whole supply."));
     const review = h("div", { class: "card insc-pad", hidden: true });
     const btn = h("button", { class: "primary", disabled: true }, "Deploy");
     let free = false, t = null, seq = 0;
@@ -1248,16 +1247,16 @@ const INSC = (() => {
     };
     tick.oninput = () => { clearTimeout(t); t = setTimeout(check, 400); };
     const numOk = (s, d) => /^[0-9]+(\.[0-9]+)?$/.test(s) && (!s.includes(".") || s.split(".")[1].length <= d) && /[1-9]/.test(s);
+    // The deploy is the ticker, the total supply and the most per mint, nothing else: no "dec" (every indexer then
+    // takes DRC-20's default, 18).
     btn.onclick = () => {
-      const d = Number(dec.value);
+      const d = 18;
       if (!free) return;
-      if (!(Number.isInteger(d) && d >= 0 && d <= 18)) { review.hidden = false; review.replaceChildren(h("p", { class: "msg bad" }, "Decimals go from 0 to 18.")); return; }
       if (!numOk(max.value.trim(), d) || (lim.value.trim() && !numOk(lim.value.trim(), d))) {
-        review.hidden = false; review.replaceChildren(h("p", { class: "msg bad" }, `Enter the total supply and most per mint as numbers above 0, with at most ${d} decimals.`)); return;
+        review.hidden = false; review.replaceChildren(h("p", { class: "msg bad" }, "Enter the total supply and most per mint as numbers above 0.")); return;
       }
       const o = { p: "drc-20", op: "deploy", tick: tick.value, max: max.value.trim() };
       if (lim.value.trim()) o.lim = lim.value.trim();
-      if (d !== 18) o.dec = String(d);
       textReview(review, [{ name: `DRC-20 deploy · ${tick.value}`, text: JSON.stringify(o) }], "Deploy");
     };
     return [h("div", { class: "card insc-pad" },
@@ -1337,16 +1336,21 @@ const INSC = (() => {
     const hs = h("input", { type: "number", min: "0", placeholder: "block" }), he = h("input", { type: "number", min: "0", placeholder: "block" });
     const os = h("input", { type: "number", min: "0", placeholder: "blocks" }), oe = h("input", { type: "number", min: "0", placeholder: "blocks" });
     const supply = h("div", { class: "insc-hint" });
-    const terms = h("div", {}, field("Amount per mint", amount), field("Number of mints (cap)", cap),
-      h("details", { class: "insc-adv" }, h("summary", {}, "Advanced: when minting opens and closes"),
-        h("div", { class: "insc-two" }, field("Opens at block", hs), field("Closes at block", he)),
-        h("div", { class: "insc-two" }, field("Opens … blocks after the etch", os), field("Closes … blocks after the etch", oe)),
-        h("p", { class: "insc-hint" }, "All empty: minting is open from the etch until the cap is reached.")));
+    // Minting is open by default (anyone can mint): the amount and cap show; Advanced can turn it off (premine only)
+    // and set when minting opens and closes.
+    const terms = h("div", {}, field("Amount per mint", amount), field("Number of mints (cap)", cap));
+    const when = h("div", {},
+      h("div", { class: "insc-two" }, field("Opens at block", hs), field("Closes at block", he)),
+      h("div", { class: "insc-two" }, field("Opens … blocks after the etch", os), field("Closes … blocks after the etch", oe)),
+      h("p", { class: "insc-hint" }, "All empty: minting is open from the etch until the cap is reached."));
+    const adv = h("details", { class: "insc-adv" }, h("summary", {}, "Advanced: open minting, and when it opens and closes"),
+      h("label", { class: "insc-check" }, open, " Open minting (anyone can mint): on unless you turn it off, for a dune that is only its premine"),
+      when);
     const rest = h("fieldset", { class: "insc-fields", disabled: true },
       field("Symbol", h("div", { class: "insc-name-row" }, symbol), "One character: pick one below or type an emoji or a letter."), chips,
       field("Decimals (divisibility)", div, "0 to 38: how finely one dune can be split."),
       field("Premine", premine, "Etched straight to this arcade's Dogecoin wallet. Optional."),
-      h("label", { class: "insc-check" }, open, " Open minting (anyone can mint)"), terms, supply);
+      terms, adv, supply);
     const review = h("div", { class: "card insc-pad", hidden: true });
     const btn = h("button", { class: "primary", disabled: true }, "Etch");
     let ok = false, t = null, seq = 0;
@@ -1392,7 +1396,7 @@ const INSC = (() => {
       } catch { supply.replaceChildren(); }
     };
     for (const el of [div, premine, amount, cap]) el.oninput = total;
-    open.onchange = () => { terms.hidden = !open.checked; total(); };
+    open.onchange = () => { terms.hidden = when.hidden = !open.checked; total(); };
     btn.onclick = async () => {
       if (!ok) return;
       review.hidden = false;

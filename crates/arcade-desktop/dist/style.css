@@ -1099,3 +1099,9 @@ html[data-noinsc] [data-tab="inscribe"] { display: none !important; }
 #inscribe .insc-bar .m, #inscribe .insc-bar .s { background: var(--ic); }
 #inscribe .insc-kind:hover, #inscribe .insc-kind.on, #inscribe .insc-copy.on { border-color: var(--ic); }
 #inscribe .insc-kind.on { box-shadow: 0 0 0 1px var(--ic) inset; }
+
+/* Checks on the Inscribe pages (a ticker, a dune name, a name taken or free): red and green, also inside a grey hint. */
+#inscribe .red { color: var(--bad, #c62828); font-weight: 600; }
+#inscribe .green { color: var(--ok, #2e7d32); font-weight: 600; }
+/* Emoji: a colour emoji font first, over a theme's own font (which may have none). */
+#inscribe .insc-chip, #inscribe .insc-sym, #inscribe .insc-kind-i { font-family: "Segoe UI Emoji", "Noto Color Emoji", "Apple Color Emoji", "Twemoji Mozilla", "EmojiOne Color", sans-serif; }
