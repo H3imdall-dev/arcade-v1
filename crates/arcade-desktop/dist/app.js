@@ -1586,6 +1586,8 @@ $("w-forget").addEventListener("click", async () => {
 });
 $("w-copy").addEventListener("click", (e) => copyText($("w-addr").textContent, e.target));
 $("w-btn-send").addEventListener("click", () => { showPanel("w-send-panel"); if (!$("w-send-panel").hidden) $("w-to").focus(); });
+// The address book under the box: contacts and everyone on ARCADE, their address on the coin being sent (common.js).
+attachBook($("w-to"), () => picked().key);
 $("w-btn-recv").addEventListener("click", () => showPanel("w-recv-panel"));
 $("w-asset").addEventListener("change", () => { assetChanged(); $("w-confirm").hidden = true; pendingSend = null; });
 $("w-allkinds").addEventListener("change", () => { $("w-confirm").hidden = true; pendingSend = null; });

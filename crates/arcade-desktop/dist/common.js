@@ -407,3 +407,95 @@ function paintChainColour() {
 }
 window.addEventListener("arcade:chain", paintChainColour);
 window.addEventListener("load", paintChainColour);
+
+// Address book on the send forms (2026-12-10): focusing an address box shows a small "Address book" button; it opens
+// your contacts, then everyone holding an @tag on ARCADE (a.directory, A to Z, a page at a time), or those matching
+// a search (a.search). Each shows the wallet they published for the coin being sent (proven on ARCADE, or their tag's
+// own chain); a click puts that address in the box. Someone with no wallet published for that coin is shown greyed.
+function bookAddr(card, k) {
+  if (!card) return "";
+  if (card.home && card.home.key === k && card.address) return card.address;
+  const w = (card.wallets || []).find((x) => x.coin === k && x.verified !== false);
+  return w ? w.address : "";
+}
+function attachBook(input, keyOf) {
+  if (!input || input.dataset.book) return;
+  input.dataset.book = "1";
+  const btn = h("button", { type: "button", class: "small book-btn", hidden: true, title: "Pick someone from your contacts or the ARCADE directory" }, "📒 Address book");
+  input.after(btn);
+  input.addEventListener("focus", () => { btn.hidden = false; });
+  input.addEventListener("blur", () => setTimeout(() => { if (!document.querySelector(".book-pop")) btn.hidden = true; }, 300));
+  btn.addEventListener("mousedown", (e) => e.preventDefault());
+  btn.addEventListener("click", () => openBook(input, (keyOf && keyOf()) || "", () => { btn.hidden = true; }));
+}
+async function openBook(input, k, closed) {
+  const tick = (typeof TICKERS !== "undefined" && TICKERS[k]) || k.toUpperCase();
+  const list = h("div", { class: "book-list" }, h("p", { class: "s" }, "Loading…"));
+  const more = h("div", { class: "row" });
+  const q = h("input", { type: "search", placeholder: "Search a name or @tag", class: "book-q" });
+  const done = () => { pop.remove(); if (closed) closed(); input.focus(); };
+  const pick = (addr) => {
+    input.value = addr;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    done();
+  };
+  const row = (card, mark) => {
+    const a = bookAddr(card, k);
+    const name = card.profile && (card.profile.n || card.profile.name);
+    return h("button", { class: "tagpick-row book-row" + (a ? "" : " none"), disabled: !a, onclick: () => a && pick(a), title: a || `No ${tick} wallet published` },
+      h("b", {}, card.tag ? "@" + card.tag : (name || (card.address || "").slice(0, 12) + "…")), mark ? h("span", { class: "pill" }, mark) : "", " ",
+      name && card.tag && name !== card.tag ? h("span", {}, name + " ") : "",
+      h("span", { class: "s" }, a ? `${tick} ${a.slice(0, 10)}…${a.slice(-6)}` : `no ${tick} wallet published`));
+  };
+  const pop = h("div", { class: "tagpick book-pop", role: "dialog", "aria-label": "Address book",
+    onclick: (e) => { if (e.target === pop) done(); }, onkeydown: (e) => { if (e.key === "Escape") done(); } },
+    h("div", { class: "tagpick-card book-card" },
+      h("h3", {}, "Address book"),
+      h("p", { class: "s" }, `Your contacts, then everyone with an ARCADE ID. A click puts their ${tick} address in the box; greyed ones haven't published a ${tick} wallet.`),
+      q, list, more,
+      h("button", { class: "ghost", onclick: done }, "Close")));
+  document.body.append(pop);
+  q.focus();
+  let off = 0, seq = 0, shown = [];
+  const contacts = [];
+  try {
+    const c = (await api("a.contacts")).contacts || [];
+    for (const x of c) {
+      let card = null;
+      if (x.tag) { try { card = await api("a.profile", { tag: x.tag }); card.tag = card.tag || x.tag; } catch { /* not readable */ } }
+      contacts.push(card || { tag: x.tag, address: (x.addresses || {}).arcade, wallets: [], profile: { n: x.name } });
+    }
+  } catch { /* no address book yet */ }
+  const page = async (add) => {
+    const my = ++seq;
+    try {
+      const r = await api("a.directory", { offset: off, n: 50 });
+      if (my !== seq) return;
+      const cards = (r.results || []).filter((c) => !contacts.some((x) => x.tag && x.tag === c.tag));
+      shown = add ? shown.concat(cards) : cards;
+      list.replaceChildren(
+        contacts.length ? h("div", { class: "k" }, "Your contacts") : "", ...contacts.map((c) => row(c, "contact")),
+        h("div", { class: "k" }, `Everyone on ARCADE (${r.total})`), ...shown.map((c) => row(c)));
+      off += 50;
+      more.replaceChildren(off < r.total ? h("button", { onclick: () => page(true) }, "More") : "");
+    } catch (e) { if (my === seq) list.replaceChildren(...contacts.map((c) => row(c, "contact")), h("p", { class: "s" }, `The ARCADE directory isn't readable here: ${e.message}`)); }
+  };
+  let t = null;
+  q.oninput = () => {
+    clearTimeout(t);
+    t = setTimeout(async () => {
+      const v = q.value.trim();
+      if (v.replace(/^@/, "").length < 2) { off = 0; page(false); return; }
+      const my = ++seq;
+      try {
+        const r = await api("a.search", { q: v });
+        if (my !== seq) return;
+        const res = r.results || [];
+        list.replaceChildren(...(res.length ? res.map((c) => row(c)) : [h("p", { class: "s" }, `Nobody matches ${v}.`)]));
+        more.replaceChildren();
+      } catch (e) { if (my === seq) list.replaceChildren(h("p", { class: "s" }, e.message)); }
+    }, 300);
+  };
+  page(false);
+}
