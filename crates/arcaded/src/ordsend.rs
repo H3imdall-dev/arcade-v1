@@ -94,7 +94,8 @@ pub fn send(node: &Node, chain: Option<&str>, inscription: &str, to: &str, go: b
     if let Some(by) = pool_spender(node, p, &op) {
         return Err(format!("a waiting transaction already spends that inscription's coin ({})", by.to_hex()));
     }
-    let to = to.trim();
+    // An address of the chain, or an @tag: its holder's address there (crate::coinsend::inscribe_to, as a payment).
+    let to = &crate::coinsend::inscribe_to(node, p, to)?;
     let script = arcade_ledger::address::script_for_address(p, to).ok_or_else(|| format!("{to} is not a {} address", p.name))?;
     if crate::coinsend::own_scripts(node, p)?.iter().any(|(_, s)| *s == script) {
         return Err("that is this wallet's own address".into());
@@ -205,7 +206,8 @@ fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wan
     if arcade_ledger::ord::ord_start(p).is_none() {
         return Err(format!("{} has no ord inscriptions", p.name));
     }
-    let to = to.trim();
+    // An address of the chain, or an @tag: its holder's address there (crate::coinsend::inscribe_to, as a payment).
+    let to = &crate::coinsend::inscribe_to(node, p, to)?;
     let script = arcade_ledger::address::script_for_address(p, to).ok_or_else(|| format!("{to} is not a {} address", p.name))?;
     let mine = crate::coinsend::own_scripts(node, p)?;
     if mine.iter().any(|(_, s)| *s == script) {

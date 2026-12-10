@@ -319,7 +319,9 @@ pub fn mint(node: &Node, req: &Value) -> Result<Value, String> {
             return Err(format!("at most {MOST_WALLETS} wallets in one mint"));
         }
         for a in list {
-            let a = a.as_str().ok_or("to: a list of addresses")?.trim().to_string();
+            let a = a.as_str().ok_or("to: a list of addresses or @tags")?.trim().to_string();
+            // An @tag: its holder's address on this chain (as a payment).
+            let a = crate::coinsend::inscribe_to(node, p, &a)?;
             let script = arcade_ledger::address::script_for_address(p, &a).ok_or_else(|| format!("{a} is not a {} address", p.name))?;
             to.push((a, script));
         }
