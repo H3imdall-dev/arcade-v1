@@ -1032,7 +1032,8 @@ function drawPane(ch) {
         h("span", { class: "pill" + (n.first ? " ok" : " bad") }, n.first ? "Yours" : "Not first"))))
       : h("div", { class: "x-empty" }, !v.names ? note : "No names in this wallet. Claim one under Inscribe → Names."));
   } else {
-    const ins = v.inscriptions, lins = v.ledger_inscriptions || [], its = v.arcade_items || [];
+    // Token operations (DRC-20 and the other -20 formats) are left out: their balances are under Tokens.
+    const ins = v.inscriptions && v.inscriptions.filter((i) => !tokenOfText(i.content && i.content.text)), lins = v.ledger_inscriptions || [], its = v.arcade_items || [];
     if (!ins && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, `No NFTs shown: ${ch.name} needs its ord index here (Chains & Coins).`)); return; }
     const lag = ins ? ordLag(v) : null;
     const lagNote = !lag && v.mesh_parts && v.mesh_parts.ord ? `Your ${ch.name} NFTs are shown via the mesh, from an arcade keeping the whole NFT index.`
@@ -1041,7 +1042,8 @@ function drawPane(ch) {
     const thumb = (c, n) => {
       const t = h("div", { class: "x-thumb" });
       if (c.kind === "image") t.append(h("img", { src: c.data, alt: `inscription ${n}`, loading: "lazy" }));
-      else if (c.kind === "text") t.append(h("pre", {}, c.text.slice(0, 400)));
+      // A name claim or a token operation: its card face (common.js textCard); other text as it is.
+      else if (c.kind === "text") t.append(textCard(c.text) || h("pre", {}, c.text.slice(0, 400)));
       else t.append(h("div", { class: "x-ph" }, c.kind === "html" ? "HTML" : c.kind === "missing" ? "content not stored" : (c.type || "binary")));
       return t;
     };

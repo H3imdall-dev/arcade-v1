@@ -524,3 +524,39 @@ new MutationObserver((ms) => {
   }
 }).observe(document.documentElement, { childList: true, subtree: true });
 window.addEventListener("DOMContentLoaded", () => scanBoxes(document.body));
+
+// What a small text inscription is, for its card (2026-12-10): a -20 token operation ({"p":"drc-20","op":"mint",…},
+// any chain's -20 format) or a name claim (one line, name.ending), else null.
+function tokenOfText(text) {
+  const s = String(text || "").trim();
+  if (!s.startsWith("{") || s.length > 1000) return null;
+  try {
+    const o = JSON.parse(s);
+    if (o && typeof o.p === "string" && /-20$/i.test(o.p) && typeof o.op === "string" && o.tick != null) return o;
+  } catch { /* not JSON */ }
+  return null;
+}
+function nameOfText(text) {
+  const s = String(text || "").trim().toLowerCase();
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s) ? s : null;
+}
+const bigNum = (v) => { const s = String(v ?? ""); return /^\d+$/.test(s) && s.length < 16 ? Number(s).toLocaleString() : s; };
+// A card face for a name or a token inscription, drawn over the card (My inscriptions, the Wallet's NFTs): "DNS NAME"
+// and the name; "DRC-20 MINT" (the chain's own format) and the amount and ticker. null for any other text.
+function textCard(text) {
+  const t = tokenOfText(text);
+  if (t) {
+    const op = String(t.op).toLowerCase(), tick = String(t.tick);
+    const big = op === "deploy" ? tick : `${bigNum(t.amt)} ${tick}`;
+    const sub = op === "deploy" ? [t.max != null ? `max ${bigNum(t.max)}` : "", t.lim != null ? `${bigNum(t.lim)} a mint` : ""].filter(Boolean).join(" · ") : op === "transfer" ? "transfer note" : "";
+    return h("div", { class: "tcard tcard-token" }, h("span", { class: "tcard-k" }, `${String(t.p).toUpperCase()} ${op.toUpperCase()}`),
+      h("b", { class: "tcard-v" }, big), sub ? h("span", { class: "tcard-s" }, sub) : "");
+  }
+  const n = nameOfText(text);
+  if (n) {
+    const i = n.lastIndexOf(".");
+    return h("div", { class: "tcard tcard-name" }, h("span", { class: "tcard-k" }, "DNS NAME"),
+      h("b", { class: "tcard-v" }, n.slice(0, i), h("span", { class: "tcard-end" }, n.slice(i))));
+  }
+  return null;
+}
