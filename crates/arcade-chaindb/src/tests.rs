@@ -767,6 +767,35 @@ fn build(f: &Fixture) {
     }
 }
 
+/// Addresses built from blocks whose bodies are sealed (pruned here, read back through the sealed
+/// copy) match the live build: each spent coin's transaction comes from its parsed block, kept for
+/// the next spends of the same block.
+#[test]
+fn addresses_built_from_sealed_blocks_match_live() {
+    let live = fixture();
+    let blocks = busy_chain(&live.g, 40);
+    live.db.connect_blocks(live.p, &blocks).unwrap();
+    let want = address_tables(&live.db);
+    let c = live.p.chain_no;
+
+    let f = fixture();
+    f.db.set_addresses_off(c).unwrap();
+    f.db.connect_blocks(f.p, &blocks).unwrap();
+    let n = |h: &Block| f.db.header(c, &h.hash()).unwrap().unwrap().b;
+    f.db.prune_blocks(f.p, &blocks.iter().map(n).collect::<Vec<_>>()).unwrap();
+    let sealed: std::collections::HashMap<Hash256, Vec<u8>> = blocks.iter().map(|b| (b.hash(), b.encode())).collect();
+    f.db.set_sealed_reader(std::sync::Arc::new(move |_c, h| sealed.get(h).cloned()));
+    // Every transaction of every block, asked out of order, is the one stored.
+    for (i, b) in blocks.iter().enumerate().rev() {
+        for (p, t) in b.txs.iter().enumerate().rev() {
+            assert_eq!(f.db.tx_at(f.p, n(b), p as u32).unwrap().unwrap(), *t, "block {} tx {p}", i + 1);
+        }
+    }
+    f.db.set_addresses_on(c).unwrap();
+    build(&f);
+    assert_eq!(address_tables(&f.db), want, "built from sealed blocks");
+}
+
 #[test]
 fn addresses_built_later_match_live() {
     let live = fixture();
