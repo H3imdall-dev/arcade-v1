@@ -726,7 +726,7 @@ function drawCard(ch) {
   // An arcade inscription (a game item) picked with its Send button (pickLins): sent on its own.
   if (W.linsPick && W.linsPick.chain === ch.key && v && w.own) assets.push([`li:${W.linsPick.txid}`, `Arcade inscription #${num(W.linsPick.n)}`]);
   // An inscription picked with its Send button (pickOrd): sent on its own.
-  if (W.ordPick && W.ordPick.chain === ch.key && v && w.own) assets.push([`ord:${W.ordPick.id}`, `Inscription #${num(W.ordPick.n)}`]);
+  if (W.ordPick && W.ordPick.chain === ch.key && v && w.own) assets.push([`ord:${W.ordPick.id}`, W.ordPick.label || `Inscription #${num(W.ordPick.n)}`]);
   W.tokens = v || {};
   const was = $("w-asset").value;
   const asig = JSON.stringify(assets);
@@ -849,7 +849,7 @@ async function pickLins(i) {
 }
 
 async function pickOrd(i) {
-  W.ordPick = { chain: picked().key, id: i.id, n: i.n };
+  W.ordPick = { chain: picked().key, id: i.id, n: i.n, label: i.label };
   W.assetSig = "";
   await refreshWallet().catch(() => {});
   $("w-asset").value = `ord:${i.id}`;
@@ -1029,11 +1029,14 @@ function drawPane(ch) {
       list.length ? h("div", { class: "wl-rows" }, list.map((n) => h("div", { class: "wl-row click", onclick: () => openExplorer("inscription", n.id) },
         h("span", { class: "ic" }, "@"),
         h("div", { class: "mid" }, h("div", {}, n.name), h("div", { class: "s" }, n.first ? `Yours: the first claim of ${n.name}` : `Claimed earlier by someone else${n.held_by ? ` (${n.held_by.slice(0, 12)}…)` : ""}: this claim doesn't count`)),
-        h("span", { class: "pill" + (n.first ? " ok" : " bad") }, n.first ? "Yours" : "Not first"))))
+        h("span", { class: "pill" + (n.first ? " ok" : " bad") }, n.first ? "Yours" : "Not first"),
+        // Send: the inscription that holds the name, through the Send box (an address, an @tag or the address book).
+        w && w.own ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickOrd({ id: n.id, n: n.number, label: `Name ${n.name}` }); } }, "Send") : "")))
       : h("div", { class: "x-empty" }, !v.names ? note : "No names in this wallet. Claim one under Inscribe → Names."));
   } else {
     // Token operations (DRC-20 and the other -20 formats) are left out: their balances are under Tokens.
-    const ins = v.inscriptions && v.inscriptions.filter((i) => !tokenOfText(i.content && i.content.text)), lins = v.ledger_inscriptions || [], its = v.arcade_items || [];
+    // Name claims too: they are under Names, with their own Send.
+    const ins = v.inscriptions && v.inscriptions.filter((i) => !tokenOfText(i.content && i.content.text) && !nameOfText(i.content && i.content.text)), lins = v.ledger_inscriptions || [], its = v.arcade_items || [];
     if (!ins && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, `No NFTs shown: ${ch.name} needs its ord index here (Chains & Coins).`)); return; }
     const lag = ins ? ordLag(v) : null;
     const lagNote = !lag && v.mesh_parts && v.mesh_parts.ord ? `Your ${ch.name} NFTs are shown via the mesh, from an arcade keeping the whole NFT index.`
@@ -1689,7 +1692,7 @@ $("w-review").addEventListener("click", async () => {
       const r = await api("ord.send", { chain: ch.key, inscription, to, send: false });
       pendingSend = { cmd: "ord.send", args: { chain: ch.key, inscription, to } };
       $("w-confirm-text").replaceChildren(
-        h("div", {}, `Send inscription ${W.ordPick ? "#" + num(W.ordPick.n) : r.inscription} to ${r.to}`),
+        h("div", {}, `Send ${W.ordPick ? (W.ordPick.label || "inscription #" + num(W.ordPick.n)) : "inscription " + r.inscription} to ${r.to}`),
         h("div", { class: "s" }, `its coin (${coins(r.value, ch.key)}) goes with it · network fee ${coins(r.fee, ch.key)}${r.kind_label && r.kind !== "legacy" ? ` · from your ${r.kind_label} address` : ""}`),
         // (On Dogecoin: when nobody could check the coin for dunes, which would go with it. docs/DUNES.md)
         cautionLine(r.caution));
