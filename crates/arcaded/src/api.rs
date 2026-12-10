@@ -960,7 +960,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         }
         "ord.inscribe_status" => crate::doginals::status(node, s("id").as_deref()),
         "ord.inscribe_resume" => crate::doginals::resume(node, s("id").as_deref()),
-        "ord.inscribe_list" => Ok(crate::doginals::list(node, req["limit"].as_u64())),
+        "ord.inscribe_list" => Ok(crate::doginals::list(node, req["limit"].as_u64(), req["offset"].as_u64(), req["chain"].as_str())),
         "ord.inscribe_cancel" => crate::doginals::cancel(node, &s("id").ok_or("id required")?),
         "inscribe.resume" => crate::inscqueue::resume_req(node, req),
         "wallet.requests" => Ok(crate::walletsvc::requests(node, s("page").as_deref())),

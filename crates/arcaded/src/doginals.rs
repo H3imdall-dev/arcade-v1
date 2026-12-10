@@ -792,12 +792,17 @@ pub fn status(node: &Node, id: Option<&str>) -> Result<Value, String> {
     }
 }
 
-/// Every inscription made here, newest first (at most `limit`): the Inscribe tab's list.
-pub fn list(node: &Node, limit: Option<u64>) -> Value {
+/// Every inscription made here, newest first (at most `limit`, after `offset`; only chain `chain` when named): the
+/// Inscribe tab's list, and its Jobs → Completed pages (every one ever made stays listed).
+pub fn list(node: &Node, limit: Option<u64>, offset: Option<u64>, chain: Option<&str>) -> Value {
     let mut all = journals(node);
     all.reverse();
+    if let Some(c) = chain.filter(|c| !c.is_empty()) {
+        all.retain(|j| j["chain"].as_str() == Some(c));
+    }
     let n = limit.unwrap_or(100).clamp(1, 500) as usize;
-    json!({"inscriptions": all.iter().take(n).map(|j| view(node, j)).collect::<Vec<_>>(), "total": all.len()})
+    let off = offset.unwrap_or(0) as usize;
+    json!({"inscriptions": all.iter().skip(off).take(n).map(|j| view(node, j)).collect::<Vec<_>>(), "total": all.len(), "offset": off})
 }
 
 /// Stop an inscription that isn't all out: nothing more of it is sent and the coin its last sent transaction locked
