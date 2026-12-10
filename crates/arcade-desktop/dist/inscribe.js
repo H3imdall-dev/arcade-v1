@@ -137,6 +137,26 @@ const INSC = (() => {
     if (pill) pill.textContent = CHAINS[st.chain] ? `${CHAINS[st.chain]} · ${st.chain === "ltc" || st.chain === "ltctest" ? "Ordinals" : "Doginals"}` : "Ordinals";
   }
 
+  // An open menu kept whole inside what clips it (a theme's window, or the page): it opens from the button's left
+  // edge, moves left if it would run off the right, opens upward if there's more room above, and scrolls if it
+  // still doesn't fit.
+  function fitMenu(m) {
+    Object.assign(m.style, { left: "0", right: "auto", top: "", bottom: "", maxHeight: "", transform: "" });
+    let clip = m.parentElement?.parentElement;
+    while (clip && clip !== document.body && getComputedStyle(clip).overflow === "visible") clip = clip.parentElement;
+    const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
+    const c = clip && clip !== document.body ? clip.getBoundingClientRect() : { left: 0, top: 0, right: vw, bottom: vh };
+    const box = { left: Math.max(c.left, 0) + 8, top: Math.max(c.top, 0) + 8, right: Math.min(c.right, vw) - 8, bottom: Math.min(c.bottom, vh) - 8 };
+    const b = m.parentElement.getBoundingClientRect();
+    let r = m.getBoundingClientRect();
+    const over = r.right - box.right;
+    if (over > 0) m.style.transform = `translateX(${-Math.min(over, r.left - box.left)}px)`;
+    const below = box.bottom - b.bottom - 6, above = b.top - box.top - 6;
+    if (r.height > below && above > below) { m.style.top = "auto"; m.style.bottom = "calc(100% + 6px)"; m.style.maxHeight = `${Math.max(above, 120)}px`; }
+    else m.style.maxHeight = `${Math.max(below, 120)}px`;
+    m.style.overflowY = "auto";
+  }
+
   // The chain menu in the top box: the coins that take inscriptions here, each with its icon, as the window's own
   // menu shows them; picking one picks it for the whole window.
   // The app's 4-second tick calls this: drawn again only when the coin or the list changes, and never while the menu
@@ -154,7 +174,7 @@ const INSC = (() => {
     const name = CHAINS[cur] || pickedName();
     const menu = h("div", { class: "menu", hidden: true });
     const btn = h("button", { "aria-haspopup": "true", "aria-expanded": "false", title: "Choose the chain to inscribe on",
-      onclick: (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; btn.setAttribute("aria-expanded", String(!menu.hidden)); } },
+      onclick: (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; btn.setAttribute("aria-expanded", String(!menu.hidden)); if (!menu.hidden) fitMenu(menu); } },
       coinLogo(cur || "doge", name, "span", "coin"), h("span", { class: "nm" }, have.includes(cur) ? name : "Pick a chain"), h("span", { class: "caret" }));
     menu.replaceChildren(...have.map((k) => h("button", { class: k === cur ? "on" : "", onclick: (e) => { e.stopPropagation(); menu.hidden = true; switchTo(k); } },
       coinLogo(k, CHAINS[k], "span", "coin"), h("span", {}, CHAINS[k] + (realCoins(k) ? " · real coins" : "")))));
