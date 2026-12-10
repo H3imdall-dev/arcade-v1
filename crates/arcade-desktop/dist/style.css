@@ -1050,3 +1050,6 @@ html[data-cc] button:not(:disabled):hover { border-color: var(--cc); }
 .tcard-end { opacity: .75; font-weight: 700; }
 .tcard-s { font-size: 12px; opacity: .85; }
 .tcard-name .tcard-k { background: rgba(255,255,255,.14); }
+
+/* No Inscribe tab on a coin it doesn't write on (common.js paintInscTab): everywhere a tab shows. */
+html[data-noinsc] [data-tab="inscribe"] { display: none !important; }

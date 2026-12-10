@@ -560,3 +560,20 @@ function textCard(text) {
   }
   return null;
 }
+
+// The Inscribe tab only where inscribing is (2026-12-10): the coins Inscribe writes on (inscribe.js CHAINS) and ARCADE
+// (its Inscribe tab picks one of them). Picking Bitcoin or another coin hides it everywhere it shows (the tab bar and a
+// theme's menus, toolbar, dock, desktop icons, start menu and windows: html[data-noinsc] in style.css); a window on
+// Inscribe goes to the Wallet.
+const INSC_KEYS = new Set(["doge", "pep", "peptest", "dgb", "dgbtest", "flop", "wjk", "shic", "ltc", "ltctest", "arc", "arctest"]);
+const tabShown = (k) => !(k === "inscribe" && document.documentElement.dataset.noinsc);
+function paintInscTab() {
+  let key = "";
+  try { key = (window.arcadeChain && window.arcadeChain() || {}).key || ""; } catch { /* none yet */ }
+  const off = !!key && !INSC_KEYS.has(key);
+  const r = document.documentElement;
+  if (off) r.dataset.noinsc = "1"; else delete r.dataset.noinsc;
+  if (off && document.querySelector("nav button[data-tab].on")?.dataset.tab === "inscribe") document.querySelector('nav button[data-tab="wallet"]')?.click();
+}
+window.addEventListener("arcade:chain", paintInscTab);
+window.addEventListener("load", paintInscTab);
