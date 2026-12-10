@@ -1144,6 +1144,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "a.contacts" => crate::arcledger::a_contacts(node),
         "a.contact_save" => crate::arcledger::a_contact_save(node, &req),
         "a.search" => crate::arcledger::a_search(node, &s("q").unwrap_or_default()),
+        "a.directory" => crate::arcledger::a_directory(node, req["offset"].as_u64().unwrap_or(0) as usize, req["n"].as_u64().unwrap_or(50) as usize),
         "a.contact_add" => crate::arcledger::a_contact_add(node, &req),
         "a.contact_delete" => crate::arcledger::a_contact_delete(node, &s("id").ok_or("id required")?),
         "a.wallets" => crate::walletproofs::a_wallets(node, &req),

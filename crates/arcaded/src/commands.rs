@@ -308,6 +308,7 @@ cmds! {
     "a.contacts" Wallet "" "Your address book, opened with your key.";
     "a.contact_save" Wallet "id?, name, tag?, addresses, note?, client_ref?" "Save an address book entry (encrypted to your own key).";
     "a.search" Read "q" "Published profiles and @tags matching a name or @tag, for the address book.";
+    "a.directory" Read "offset?, n?" "Everyone holding an @tag on ARCADE (and the other chains' arcade ledgers read here), A to Z, a page at a time (n: 50, at most 200), each with the wallets they published per coin: the send forms' address book.";
     "a.contact_add" Wallet "tag | address, client_ref?" "Add someone to your address book from their published profile.";
     "a.contact_delete" Wallet "id, client_ref?" "Remove an address book entry.";
     "a.wallets" Read "tag? | address?" "The wallet addresses someone has proven they hold on the ARCADE chain (every coin; A:// op 7), yours when neither; for yours also what would be proven now.";
