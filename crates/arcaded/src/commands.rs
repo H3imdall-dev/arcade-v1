@@ -352,7 +352,7 @@ cmds! {
     "explorer.inscription" Public "chain?, id" "One inscription.";
     "explorer.tokens" Public "chain?, q?, open?, offset?, limit?" "Tokens, in tick order: q, those starting with it; open: true, only those still being minted (minted under supply).";
     "explorer.token" Public "chain?, tick, offset?, n?" "One token and a page of its holders, biggest first (n: 25, at most 100; total: how many hold it).";
-    "explorer.dunes" Public "chain?, q?, offset?, n?" "Dunes (Dogecoin), newest first, a page at a time (n: 25, at most 100): id, spaced name, symbol, divisibility, premine, minted, burned, supply, mints, mint terms and whether the mint is open, holders. q: one dune by id (BLOCK:TX) or name.";
+    "explorer.dunes" Public "chain?, q?, open?, offset?, n?" "Dunes (Dogecoin), newest first, a page at a time (n: 25, at most 100): id, spaced name, symbol, divisibility, premine, minted, burned, supply, mints, mint terms and whether the mint is open, holders. q: one dune by id (BLOCK:TX) or name. open: true, only those whose mint is open now, q then matching part of the name (open: how many).";
     "explorer.dune" Public "chain?, id | name" "One dune: its entry, mint terms (open or closed and why), holders count, and the inscription that etched it when the ord index is kept.";
     "explorer.dune_holders" Public "chain?, id, offset?, n?" "The coins holding a dune, with their owners and amounts (n: 25, at most 500).";
     "explorer.dune_events" Public "chain?, id, offset?, n?" "A dune's activity, newest first: etch, mint, transfer and burn, with amounts, heights and txids.";

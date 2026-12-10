@@ -1121,6 +1121,31 @@ pub fn list(db: &ChainDb, c: u16, offset: u64, n: usize, height: Option<u32>) ->
     out
 }
 
+/// The dunes whose mint is open in the block after `height`, newest first, whose name holds `q` (letters, spacers
+/// ignored; empty: all): a page of them from `offset`, and how many there are in all.
+pub fn list_open(db: &ChainDb, c: u16, height: u32, q: &str, offset: usize, n: usize) -> (Vec<Value>, usize) {
+    let want: String = q.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_uppercase()).collect();
+    let mut out = Vec::new();
+    let mut found = 0usize;
+    let mut i = count(db, c);
+    while i > 0 {
+        i -= 1;
+        let Some(v) = rd_get(db, c, NUM, &KeyBuf::new().u16(c).u64(i).done()) else { continue };
+        let Some(id) = v.get(..16).and_then(|b| b.try_into().ok()).map(u128::from_be_bytes) else { continue };
+        let Some(e) = entry(db, c, id) else { continue };
+        if e.mintable(height as u64 + 1).is_err() || (!want.is_empty() && !dune_name(e.dune).contains(&want)) {
+            continue;
+        }
+        if found >= offset && out.len() < n.min(200) {
+            let mut j = entry_json(id, &e, Some(height));
+            j["holders"] = json!(holder_count(db, c, id));
+            out.push(j);
+        }
+        found += 1;
+    }
+    (out, found)
+}
+
 /// The dunes on one coin: (id, amount).
 pub fn balances_on(db: &ChainDb, c: u16, op: &OutPoint) -> Vec<(u128, u128)> {
     rd_get(db, c, OUT, &out_key(c, op)).map(|v| balance_decode(&v)).unwrap_or_default()
