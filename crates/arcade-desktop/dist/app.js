@@ -787,9 +787,17 @@ async function reviewDune(ch, sm) {
   const asset = $("w-asset").value, id = asset.slice(5);
   const d = (W.tokens.dunes || []).find((x) => x.id === id) || { id, spaced_name: id };
   const raw = $("w-to").value.trim(), amount = $("w-amt").value.trim();
-  const pairs = raw.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean).map((s) => s.split(/\s+/));
-  const recipients = pairs.length > 1 || (pairs[0] && pairs[0].length > 1) ? pairs.map(([to, n]) => ({ to, amount: n || "" })) : [{ to: raw, amount }];
-  if (!raw) { msg(sm, "Enter the address to send to", "bad"); return; }
+  let recipients;
+  if (DM.on()) {
+    // Several wallets: one row each (DM), an address or @tag and its amount.
+    recipients = DM.get();
+    if (!recipients.length || recipients.some((r) => !r.to)) { msg(sm, "Enter an address (or @tag) in every wallet row", "bad"); return; }
+  } else {
+    // One wallet; "address amount" pairs split by commas still work, as before.
+    const pairs = raw.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean).map((s) => s.split(/\s+/));
+    recipients = pairs.length > 1 || (pairs[0] && pairs[0].length > 1) ? pairs.map(([to, n]) => ({ to, amount: n || "" })) : [{ to: raw, amount }];
+    if (!raw) { msg(sm, "Enter the address to send to", "bad"); return; }
+  }
   if (recipients.some((r) => !r.amount)) { msg(sm, "Enter an amount for each recipient, for example 12.5", "bad"); return; }
   try {
     const args = { chain: ch.key, dune: id, recipients };
@@ -850,6 +858,53 @@ async function pickOrd(i) {
   $("w-to").focus();
 }
 
+// A dune sent to several wallets at once (2026-12-10): "Send to several wallets", how many, and a row per wallet (an
+// address or @tag, with the address book, and its amount); rows can be added and removed. One transaction carries
+// them all: at most 20 (dunesend::MOST), fewer with long amounts (the 83-byte OP_RETURN; the review says how many fit).
+const DM = (() => {
+  const MOST = 20;
+  const on = h("input", { type: "checkbox" });
+  const count = h("input", { type: "number", min: "1", max: String(MOST), value: "2", class: "dm-n" });
+  const rows = h("div", { class: "dm-rows" });
+  const add = h("button", { type: "button", class: "small" }, "+ Add a wallet");
+  const body = h("div", { class: "dm-body", hidden: true },
+    h("label", { class: "wl-hint" }, "How many wallets? ", count), rows, add,
+    h("p", { class: "wl-hint" }, `One transaction for all of them: up to ${MOST} wallets, fewer with long amounts (the review says how many fit).`));
+  const box = h("div", { class: "dm", hidden: true }, h("label", { class: "wl-hint" }, on, " Send to several wallets"), body);
+  const mk = (a = "", n = "") => {
+    const to = h("input", { placeholder: "address or @tag", autocomplete: "off", class: "dm-to" });
+    const amt = h("input", { placeholder: "amount", inputmode: "decimal", autocomplete: "off", class: "dm-amt" });
+    to.value = a; amt.value = n;
+    const x = h("button", { type: "button", class: "small", title: "Remove this wallet" }, "×");
+    const r = h("div", { class: "row dm-row" }, h("div", { class: "dm-tow" }, to), amt, x);
+    x.onclick = () => { r.remove(); count.value = String(rows.children.length); };
+    attachBook(to, () => picked().key);
+    return r;
+  };
+  const draw = () => {
+    const n = Math.max(1, Math.min(MOST, Math.floor(Number(count.value) || 1)));
+    while (rows.children.length < n) rows.append(mk());
+    while (rows.children.length > n) rows.lastElementChild.remove();
+  };
+  count.oninput = draw;
+  add.onclick = () => { if (rows.children.length >= MOST) return; rows.append(mk()); count.value = String(rows.children.length); };
+  const sync = () => {
+    body.hidden = !on.checked;
+    $("w-to").hidden = on.checked;
+    $("w-amt").hidden = $("w-amt-unit").hidden = on.checked;
+    if (on.checked && !rows.children.length) { rows.append(mk($("w-to").value.trim(), $("w-amt").value.trim())); draw(); }
+  };
+  on.onchange = sync;
+  return {
+    box,
+    show(v) { box.hidden = !v; if (!v && on.checked) { on.checked = false; sync(); } },
+    on: () => on.checked && !box.hidden,
+    get: () => [...rows.children].map((r) => ({ to: r.querySelector(".dm-to").value.trim(), amount: r.querySelector(".dm-amt").value.trim() })),
+    reset() { rows.replaceChildren(); count.value = "2"; if (on.checked) { on.checked = false; sync(); } },
+  };
+})();
+$("w-send-panel").querySelector(".row").after(DM.box);
+
 function assetChanged() {
   const a = $("w-asset").value, dd = a === "dd";
   // An inscription goes whole: no amount.
@@ -858,7 +913,8 @@ function assetChanged() {
   const du = a.startsWith("dune:") && (W.tokens.dunes || []).find((d) => `dune:${d.id}` === a);
   $("w-amt-unit").textContent = dd ? "USD" : a.startsWith("t20:") ? a.slice(4) : lt ? (lt.name || "units") : du ? (du.spaced_name || du.id) : TICKERS[picked().key] || "";
   // (A dune's hint for several recipients was written here and then overwritten by the next line.)
-  $("w-to").placeholder = du ? `${picked().name} address (several: "address amount", one per comma)`
+  DM.show(!!du);
+  $("w-to").placeholder = du ? `${picked().name} address or @tag`
     : dd ? (picked().key === "dgbtest" ? "TD... address" : "DD... address") : `${picked().name} address`;
 }
 
@@ -1589,6 +1645,8 @@ $("w-btn-send").addEventListener("click", () => { showPanel("w-send-panel"); if 
 // The address book under the box: contacts and everyone on ARCADE, their address on the coin being sent (common.js).
 attachBook($("w-to"), () => picked().key);
 $("w-btn-recv").addEventListener("click", () => showPanel("w-recv-panel"));
+// The × on the Send box (common.js closable boxes): a send waiting for its Yes is dropped with it.
+$("w-send-panel").addEventListener("box:closed", () => { $("w-confirm").hidden = true; pendingSend = null; msg($("w-send-msg"), ""); DM.reset(); });
 $("w-asset").addEventListener("change", () => { assetChanged(); $("w-confirm").hidden = true; pendingSend = null; });
 $("w-allkinds").addEventListener("change", () => { $("w-confirm").hidden = true; pendingSend = null; });
 document.querySelectorAll(".wl-tabs button").forEach((b) => b.addEventListener("click", () => { W.tab = b.dataset.wt; drawPane(picked()); }));

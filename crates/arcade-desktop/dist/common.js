@@ -499,3 +499,28 @@ async function openBook(input, k, closed) {
   };
   page(false);
 }
+
+// A × at the top right of every box that opens for something to do (2026-12-10: a Send box stayed open under another
+// tab): the Wallet's panels and any element with class "closable" (Inscribe's pick and review boxes). It hides the
+// box and tells it ("box:closed"), so what it was about to do is dropped. Boxes refilled with replaceChildren get it
+// back at once.
+function addBoxX(el) {
+  if (!el || el.nodeType !== 1 || el.querySelector(":scope > .box-x")) return;
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "box-x"; b.title = "Close"; b.setAttribute("aria-label", "Close"); b.textContent = "×";
+  b.addEventListener("click", (e) => { e.stopPropagation(); el.hidden = true; el.dispatchEvent(new CustomEvent("box:closed")); });
+  el.prepend(b);
+}
+const BOX_SEL = ".wl-panel, .closable";
+function scanBoxes(root) {
+  if (!root || root.nodeType !== 1) return;
+  if (root.matches(BOX_SEL)) addBoxX(root);
+  root.querySelectorAll(BOX_SEL).forEach(addBoxX);
+}
+new MutationObserver((ms) => {
+  for (const m of ms) {
+    if (m.target.nodeType === 1 && m.target.matches(BOX_SEL)) addBoxX(m.target);
+    for (const n of m.addedNodes) scanBoxes(n);
+  }
+}).observe(document.documentElement, { childList: true, subtree: true });
+window.addEventListener("DOMContentLoaded", () => scanBoxes(document.body));

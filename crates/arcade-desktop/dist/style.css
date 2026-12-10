@@ -1023,3 +1023,17 @@ html[data-cc] button:not(:disabled):hover { border-color: var(--cc); }
 .book-row .s { margin-left: auto; font-family: var(--mono, ui-monospace, monospace); font-size: 12px; }
 .book-row.none { opacity: .5; cursor: not-allowed; }
 .book-row:not(.none):hover { border-color: var(--cc, var(--accent)); }
+
+/* The × at the top right of a box that opens for something to do (common.js addBoxX). */
+.wl-panel, .closable { position: relative; }
+.box-x { position: absolute; top: 6px; right: 8px; z-index: 2; border: 0; background: transparent; color: var(--muted); font-size: 20px; line-height: 1;
+  padding: 2px 7px; cursor: pointer; border-radius: 6px; }
+.box-x:hover { color: var(--ink); background: var(--panel-2, rgba(127,127,127,.15)); }
+.wl-panel > h2, .closable > .k { padding-right: 28px; }
+/* A dune to several wallets (Wallet → Send). */
+.dm { margin: 4px 0 8px; }
+.dm-row { align-items: flex-start; margin: 4px 0; }
+.dm-tow { flex: 1; min-width: 16em; }
+.dm-to { width: 100%; }
+.dm-amt { max-width: 9em; }
+.dm-n { width: 5em; }
