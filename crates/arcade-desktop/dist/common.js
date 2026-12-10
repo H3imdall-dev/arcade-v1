@@ -387,3 +387,23 @@ function askNotePermission() {
   try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {}); }
   catch { /* the notice in the window is enough */ }
 }
+
+// The picked chain's colour on the buttons of every tab (2026-12-10): primary buttons and the chosen tab or page button
+// take the coin's own colour (Dogecoin yellow, Pepecoin green …), as the Inscribe tab's pill does; ARCADE (and a coin
+// with no colour here) keeps the theme's accent. Only buttons: text in the accent (an "ok", an incoming amount) stays
+// the theme's. --cc, --cc-ink (text on it) and --cc-rgb on <html>, with html[data-cc] naming the chain.
+const CHAIN_TINT = { doge: ["#ffcc00", "#111111"], dogetest: ["#ffcc00", "#111111"], pep: ["#3fbf5a", "#08200e"], peptest: ["#5fcf75", "#08200e"],
+  ltc: ["#4f8fe6", "#ffffff"], ltctest: ["#7aa7ec", "#0b1730"], dgb: ["#2f8cff", "#ffffff"], dgbtest: ["#5aa4ff", "#0b1730"],
+  flop: ["#f07a3a", "#1d0d03"], wjk: ["#e0b25a", "#1c1405"], shic: ["#f29a3d", "#1d0f02"], bel: ["#c9a227", "#1c1405"],
+  btc: ["#f7931a", "#1d1102"], btctest: ["#f7b25a", "#1d1102"] };
+function paintChainColour() {
+  let key = "";
+  try { key = (window.arcadeChain && window.arcadeChain() || {}).key || ""; } catch { /* no chain picked yet */ }
+  const r = document.documentElement, t = CHAIN_TINT[key];
+  if (!t) { delete r.dataset.cc; for (const v of ["--cc", "--cc-ink", "--cc-rgb"]) r.style.removeProperty(v); return; }
+  r.dataset.cc = key;
+  r.style.setProperty("--cc", t[0]); r.style.setProperty("--cc-ink", t[1]);
+  r.style.setProperty("--cc-rgb", [1, 3, 5].map((i) => parseInt(t[0].slice(i, i + 2), 16)).join(", "));
+}
+window.addEventListener("arcade:chain", paintChainColour);
+window.addEventListener("load", paintChainColour);

@@ -1001,3 +1001,14 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 #inscribe .insc-map td:first-child { word-break: break-all; }
 #inscribe .insc-copy.on { border-color: var(--ic, #ffcc00); font-weight: 600; }
 #inscribe details.insc-guide summary { cursor: pointer; }
+
+/* The picked chain's colour on buttons, every tab (common.js paintChainColour): primary buttons and the chosen tab,
+   page or filter button. ARCADE keeps the theme's accent (no data-cc). */
+html[data-cc] button.primary, html[data-cc] .pg.on, html[data-cc] .chip-btn.on, html[data-cc] .pgr .slot.on,
+html[data-cc] .ap-cats button.on, html[data-cc] .pp-sub button.on, html[data-cc] .insc-view.on, html[data-cc] .badge {
+  background: var(--cc); color: var(--cc-ink); border-color: var(--cc); }
+html[data-cc] button.primary:disabled { opacity: .55; }
+html[data-cc] .wl-tabs button.on { border-bottom-color: var(--cc); }
+html[data-cc] .x-nav button.on, html[data-cc] .chip.on, html[data-cc] .fd-btn.on { border-color: var(--cc); }
+html[data-cc] .x-nav button.on { background: rgba(var(--cc-rgb), .18); }
+html[data-cc] button:not(:disabled):hover { border-color: var(--cc); }
