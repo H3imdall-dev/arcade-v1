@@ -175,6 +175,9 @@ pub struct Settings {
     pub clock: Clock,
     /// Blocks in an audit period (100 to the rule's 1,152); the rule's when not given. A local test chain sets fewer.
     pub audit_period: u64,
+    /// Audit periods without a holder before a listing may be replaced (rules version 10, 1 to 100); the rule's 4 when
+    /// not given (`orphan_periods`).
+    pub orphan_periods: u64,
     /// The rules versions and their first heights ([[1, 0], [2, 30]]); the network's when not given. A local test
     /// chain sets its own, so a test sees a rules switch in minutes.
     pub rules: Option<&'static [(u32, u64)]>,
@@ -283,6 +286,10 @@ impl Settings {
             Value::Null => params::AUDIT_PERIOD_BLOCKS,
             n => n.as_u64().filter(|b| (100..=params::AUDIT_PERIOD_BLOCKS).contains(b)).ok_or("settings: audit_period must be from 100 to the rule's 1,152")?,
         };
+        let orphan_periods = match &v["orphan_periods"] {
+            Value::Null => params::ORPHAN_PERIODS,
+            n => n.as_u64().filter(|p| (1..=100).contains(p)).ok_or("settings: orphan_periods must be from 1 to 100")?,
+        };
         let rules = match &v["rules"] {
             Value::Null => None,
             r => {
@@ -334,7 +341,7 @@ impl Settings {
             checkpoints.push((h, id));
         }
         let ledger_snapshot = v["ledger_snapshot"].as_str().map(std::path::PathBuf::from);
-        Ok(Settings { genesis, holders, steps_per_second, segment_bytes, block_seconds, clock, audit_period, rules, list, blob_window, blob_temporary, tag_expiry, checkpoints, ledger_snapshot })
+        Ok(Settings { genesis, holders, steps_per_second, segment_bytes, block_seconds, clock, audit_period, orphan_periods, rules, list, blob_window, blob_temporary, tag_expiry, checkpoints, ledger_snapshot })
     }
 }
 
@@ -1765,7 +1772,7 @@ fn undo_auto_btc(node: &Arc<Node>) {
 /// [`define`] from the settings' text (the built-in testnet's, or a file's).
 pub fn define_text(node: &Arc<Node>, text: &str) -> Result<(), String> {
     let s = Settings::parse(&params::TESTNET, text)?;
-    let net = Net { block_seconds: s.block_seconds, audit_period: s.audit_period, rules: s.rules.unwrap_or(params::TESTNET.rules), blob_window: s.blob_window, blob_temporary: s.blob_temporary, ..params::TESTNET };
+    let net = Net { block_seconds: s.block_seconds, audit_period: s.audit_period, orphan_periods: s.orphan_periods, rules: s.rules.unwrap_or(params::TESTNET.rules), blob_window: s.blob_window, blob_temporary: s.blob_temporary, ..params::TESTNET };
     registry_of(&net, &s)?;
     let genesis = s.genesis.id(&net);
     let def = Def { net, params: store::chain_params(&net, &genesis), genesis, settings: s };

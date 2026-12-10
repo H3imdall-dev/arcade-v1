@@ -25,6 +25,10 @@
 //!   **canonical** root (each block's AuxPoW left out, segment::canonical_block); one offered before can't be confirmed
 //!   any more. A raw-form listing of those with no registered replica may be **superseded** by an entry of the same
 //!   heights in canonical form, confirmed as any entry is; the old id is kept as superseded (not proved wrong).
+//! - From rules version 10 too, a listing (any chain, any family) that no registered replica but its poster's has held
+//!   for [`Net::orphan_periods`] audit periods is **orphaned**: another entry for its heights may be offered, and it
+//!   is confirmed only while the listing is still orphaned, by at least [`params::ORPHAN_MIN_BACKERS`] distinct keys
+//!   that backed it within the last audit period, whose weight alone passes the usual rule.
 //!
 //! What this can't check is whether the root is the right one: that is what the attesters
 //! say, and what reveal demands and fraud proofs settle when they lie.
@@ -54,6 +58,12 @@ pub trait Weights {
     /// superseded by its canonical form). Without a registry behind it, taken as held.
     fn holders(&self, _segment: &Hash) -> u64 {
         1
+    }
+    /// Since which block a listed segment has had no registered replica owned by any key but `poster` (0: never had
+    /// one), or None while it has one (rules version 10: an orphaned listing may be replaced). Without a registry
+    /// behind it, taken as held.
+    fn unheld_from(&self, _segment: &Hash, _poster: &Key) -> Option<u64> {
+        None
     }
 }
 
@@ -87,6 +97,8 @@ pub struct Candidate {
     pub behind: Vec<Key>,
     /// Its root is over the canonical form of its blocks (segment::canonical_at at the block that offered it).
     pub canon: bool,
+    /// The block each key of `behind` backed it in (its offer, then each attestation).
+    pub at: Vec<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,14 +221,43 @@ impl Catalog {
 
     /// Whether `old`, listed, may be superseded at `height` by an entry of the same heights whose root is `canon`ical
     /// (rules version 10): a raw-form listing of a merge-mined chain's blocks with no registered replica, by its
-    /// canonical form.
+    /// canonical form ([`Catalog::raw_unheld`]); or an orphaned listing ([`Catalog::orphaned`]), by any other entry.
     fn supersedable(&self, old: &Listed, canon: bool, height: u64, weights: &impl Weights) -> bool {
+        self.raw_unheld(old, canon, height, weights) || self.orphaned(old, height, weights)
+    }
+
+    /// A raw-form listing of a merge-mined chain's blocks no one holds, and a canonical entry for it (rules version 10).
+    fn raw_unheld(&self, old: &Listed, canon: bool, height: u64, weights: &impl Weights) -> bool {
         params::rules_v10(&self.net, height)
             && canon
             && !old.canon
             && old.entry.family == segment::FAMILY_BLOCKS
             && segment::merge_mined(&old.entry.chain)
             && weights.holders(&old.id) == 0
+    }
+
+    /// Whether a listing is orphaned at `height` (rules version 10): no registered replica of it owned by any key but
+    /// its poster's since the later of the block that confirmed it and the block the last such replica went, for
+    /// [`Net::orphan_periods`] audit periods.
+    pub fn orphaned(&self, old: &Listed, height: u64, weights: &impl Weights) -> bool {
+        let window = self.net.orphan_periods.saturating_mul(self.net.audit_period);
+        params::rules_v10(&self.net, height)
+            && weights.unheld_from(&old.id, &old.entry.poster).is_some_and(|from| height >= from.max(old.height).saturating_add(window))
+    }
+
+    /// The weight behind a candidate that counts at `height`: everyone's; for one that would replace an orphaned
+    /// listing, only the keys that backed it within the last audit period, and none unless there are at least
+    /// [`params::ORPHAN_MIN_BACKERS`] of them with draw weight.
+    fn counted(&self, c: &Candidate, recent_only: bool, height: u64, weights: &impl Weights) -> u128 {
+        if !recent_only {
+            return c.behind.iter().map(|key| weights.weight(key) as u128).sum();
+        }
+        let since = height.saturating_sub(self.net.audit_period);
+        let recent: Vec<u64> = c.behind.iter().zip(&c.at).filter(|(_, at)| **at >= since).map(|(key, _)| weights.weight(key)).filter(|w| *w > 0).collect();
+        if recent.len() < params::ORPHAN_MIN_BACKERS {
+            return 0;
+        }
+        recent.iter().map(|w| *w as u128).sum()
     }
 
     /// Whether an entry of the listed segment `id`'s heights, offered at `height`, may take its place (rules version
@@ -318,7 +359,7 @@ impl Catalog {
         if self.stands(&line, e.first, &e.poster, height) {
             return Err(no("catalog entry: its poster stands behind another for these heights"));
         }
-        self.waiting.insert(id, Candidate { entry: e.clone(), behind: vec![e.poster], canon });
+        self.waiting.insert(id, Candidate { entry: e.clone(), behind: vec![e.poster], canon, at: vec![height] });
         undo.0.push(Op::Offered(id));
         self.settle(&id, height, weights, undo);
         Ok(())
@@ -337,7 +378,9 @@ impl Catalog {
         if self.stands(&line_of(&c.entry), c.entry.first, &a.attester, height) {
             return Err(no("attestation: its signer stands behind an entry for these heights already"));
         }
-        self.waiting.get_mut(&a.segment).expect("found above").behind.push(a.attester);
+        let c = self.waiting.get_mut(&a.segment).expect("found above");
+        c.behind.push(a.attester);
+        c.at.push(height);
         undo.0.push(Op::Attested(a.segment));
         self.settle(&a.segment, height, weights, undo);
         Ok(())
@@ -355,7 +398,9 @@ impl Catalog {
         if old.as_ref().is_some_and(|old| old.entry.last != c.entry.last || !self.supersedable(old, c.canon, height, weights)) {
             return;
         }
-        let behind: u128 = c.behind.iter().map(|key| weights.weight(key) as u128).sum();
+        // Replacing an orphaned listing (not a raw merge-mined one by its canonical form): recent backers only, two or more.
+        let recent_only = old.as_ref().is_some_and(|old| !self.raw_unheld(old, c.canon, height, weights));
+        let behind = self.counted(c, recent_only, height, weights);
         let half = behind * 2 > weights.total();
         let light = !half && light_family(&self.net, c.entry.family, height) && behind * 10 > weights.total();
         if !half && !light {
@@ -439,7 +484,9 @@ impl Catalog {
                     self.waiting.remove(&id);
                 }
                 Op::Attested(id) => {
-                    self.waiting.get_mut(&id).expect("it waited").behind.pop();
+                    let c = self.waiting.get_mut(&id).expect("it waited");
+                    c.behind.pop();
+                    c.at.pop();
                 }
                 Op::Confirmed { id, dropped, new_span, replaced } => {
                     let (line, at) = self.listed.remove(&id).expect("it was listed");
@@ -1047,5 +1094,90 @@ pub(crate) mod tests {
         let raw = entry_on(&NET10, &secret(1), "doge", 0, 0, just_full(1), 1);
         old.apply(&[Item::CatalogEntry(raw), Item::Attest(attest_on(&NET10, &secret(3), raw_id))], 99, &w).unwrap();
         assert!(old.get(&raw_id).is_some_and(|l| !l.canon));
+    }
+
+    /// Weights with the registry's view of who holds what: for each segment, since when no one but its poster has
+    /// held it (None: someone does). Every segment counts as held (so only the orphan rule applies).
+    struct Unheld(Held, Vec<(Hash, Option<u64>)>);
+
+    impl Weights for Unheld {
+        fn weight(&self, key: &Key) -> u64 {
+            self.0.weight(key)
+        }
+        fn total(&self) -> u128 {
+            self.0.total()
+        }
+        fn unheld_from(&self, segment: &Hash, _poster: &Key) -> Option<u64> {
+            self.1.iter().find(|(s, _)| s == segment).and_then(|x| x.1)
+        }
+    }
+
+    /// Rules version 10, orphan listings (docs/ARC-ROOTS.md): a listing no one but its poster has held for
+    /// `orphan_periods` audit periods is replaced by another entry of its heights only with two or more recent backers
+    /// whose weight passes the rule; not with one, not while (or once) a holder is there, not before the window is
+    /// over, not with backing older than an audit period, and not before version 10. Any chain: Litecoin here.
+    #[test]
+    fn from_rules_version_10_an_orphan_listing_is_replaced_by_two_recent_backers() {
+        const NETC: Net = Net { rules: &[(3, 0), (4, 1), (10, 100)], audit_period: 100, orphan_periods: 4, ..TESTNET };
+        let w3 = |unheld: Option<u64>, seg: Hash| Unheld(Held(vec![(key(1), 50), (key(2), 25), (key(3), 25), (key(4), 25)]), vec![(seg, unheld)]);
+        let ltc = |who: u8, root: u8| entry_on(&NETC, &secret(who), "ltc", 0, 0, just_full(1), root);
+        let mut c = Catalog::new(NETC, FULL);
+        let old = ltc(1, 1);
+        let old_id = old.segment(&NETC);
+        // Listed at 50 by key 1 (50 of 125: over a tenth), never held by anyone else.
+        c.apply(&[Item::CatalogEntry(old.clone())], 50, &w3(Some(0), old_id)).unwrap();
+        assert!(c.get(&old_id).is_some());
+        let listed = c.clone();
+        let new = ltc(2, 2);
+        let new_id = new.segment(&NETC);
+        let not_next = Err(no("catalog entry: not the next segment of its chain"));
+        let offer = |c: &mut Catalog, h: u64, w: &Unheld| c.apply(&[Item::CatalogEntry(new.clone())], h, w).map(|_| ());
+        // The window: 4 periods of 100 from its listing (50): 450. Not before; not while someone else holds it.
+        assert_eq!(offer(&mut c, 449, &w3(Some(0), old_id)), not_next);
+        assert_eq!(offer(&mut c, 500, &w3(None, old_id)), not_next);
+        // A holder that went at 300: the window runs from there (700).
+        assert_eq!(offer(&mut c, 699, &w3(Some(300), old_id)), not_next);
+        assert_eq!(c, listed);
+        // At 450: offered by key 2 alone, 25 of 125 (over a tenth): one backer isn't enough.
+        let u1 = c.apply(&[Item::CatalogEntry(new.clone())], 450, &w3(Some(0), old_id)).unwrap();
+        assert!(c.get(&new_id).is_none() && c.waiting(&new_id).is_some_and(|x| x.at == vec![450]));
+        // A holder came meanwhile: key 3's attestation doesn't confirm it.
+        let held_again = c.clone();
+        c.apply(&[Item::Attest(attest_on(&NETC, &secret(3), new_id))], 460, &w3(None, old_id)).unwrap();
+        assert!(c.get(&new_id).is_none() && c.get(&old_id).is_some());
+        c = held_again;
+        // Still orphaned: key 3's attestation makes two recent backers (50 of 125): the old listing is replaced.
+        let u2 = c.apply(&[Item::Attest(attest_on(&NETC, &secret(3), new_id))], 460, &w3(Some(0), old_id)).unwrap();
+        assert_eq!(u2.superseded(), vec![old_id]);
+        assert_eq!(c.superseded_by(&old_id), Some(new_id));
+        assert!(c.get(&old_id).is_none() && c.get(&new_id).is_some_and(|l| l.height == 460 && !l.canon));
+        assert_eq!(c.spans("ltc", 0).map(|(f, l, x)| (f, l, x.map(|x| x.id))).collect::<Vec<_>>(), vec![(0, RANGE - 1, Some(new_id))]);
+        c.undo(u2);
+        c.undo(u1);
+        assert_eq!(c, listed);
+
+        // Backing older than an audit period doesn't count: key 2 at 450, key 3 at 551 (since 451) is one recent
+        // backer; key 4 at 552 makes two.
+        c.apply(&[Item::CatalogEntry(new.clone())], 450, &w3(Some(0), old_id)).unwrap();
+        c.apply(&[Item::Attest(attest_on(&NETC, &secret(3), new_id))], 551, &w3(Some(0), old_id)).unwrap();
+        assert!(c.get(&new_id).is_none());
+        c.apply(&[Item::Attest(attest_on(&NETC, &secret(4), new_id))], 552, &w3(Some(0), old_id)).unwrap();
+        assert!(c.get(&new_id).is_some() && c.get(&old_id).is_none());
+
+        // The poster alone can't keep it: its own entry for those heights is one more candidate, and two others list theirs.
+        let mut c = listed.clone();
+        let rival = ltc(1, 9);
+        c.apply(&[Item::CatalogEntry(rival.clone())], 450, &w3(Some(0), old_id)).unwrap();
+        c.apply(&[Item::CatalogEntry(new.clone()), Item::Attest(attest_on(&NETC, &secret(3), new_id))], 451, &w3(Some(0), old_id)).unwrap();
+        assert!(c.get(&new_id).is_some() && c.waiting(&rival.segment(&NETC)).is_none());
+
+        // Before version 10 nothing replaces a listing, however long no one has held it.
+        const NET9: Net = Net { rules: &[(3, 0), (4, 1), (10, 100_000)], ..NETC };
+        let mut c = Catalog::new(NET9, FULL);
+        let old = entry_on(&NET9, &secret(1), "ltc", 0, 0, just_full(1), 1);
+        let old_id = old.segment(&NET9);
+        c.apply(&[Item::CatalogEntry(old)], 50, &w3(Some(0), old_id)).unwrap();
+        let new = entry_on(&NET9, &secret(2), "ltc", 0, 0, just_full(1), 2);
+        assert_eq!(c.apply(&[Item::CatalogEntry(new)], 99_999, &w3(Some(0), old_id)).map(|_| ()), not_next);
     }
 }
