@@ -217,6 +217,7 @@
       row("Deploy", r.deploy ? h("span", {}, ilink(r.deploy, ck), (r.history || []).filter((x) => x.kind !== "moved").length > 1 ? ` · ${r.history.filter((x) => x.kind !== "moved").length} deploys so far` : "") : ""),
       row("This page", r.inscription ? ilink(r.inscription, ck) : r.kind ? h("span", {}, r.kind === "app" ? "an App Store app" : r.kind === "deploy" ? "a file of its deploy" : r.kind === "mirror" ? "a live mirror" : r.kind === "text" ? "text in the record" : "HTML in the record") : ""),
       r.inscription ? row("Bytes", trust(r.inscription)) : "",
+      piecesBox(r.inscription || r.deploy || r.page, ck, stale),
       pages.length ? h("div", { class: "b-pages" }, h("div", { class: "faint" }, "Other pages"), ...pages.map((p) => h("span", { class: "link mono", onclick: () => go(`${ck ? ck + ":" : ""}${r.name}${p === "/" ? "" : p}`) }, p))) : "",
       r.name ? h("button", { class: "small", onclick: explorerAt("name", r.name, ck) }, "Name in the Explorer") : "",
       r.launch && ck === "arctest" ? mintPanel(r.launch, stale) : "");
@@ -523,6 +524,24 @@
   }
 
   // ---------- home: every site, bookmarks, visited ----------
+  // "Built from N inscriptions": the tree of pieces a page is made of (explorer.pieces), each opening in the Explorer.
+  function piecesBox(root, ck, stale) {
+    if (!root) return "";
+    const box = h("div", { class: "b-pieces" }, h("div", { class: "faint" }, "Counting the inscriptions it is built from…"));
+    (async () => {
+      let p;
+      try { p = await api("explorer.pieces", { id: root }); } catch { if (!stale()) box.replaceChildren(); return; }
+      if (stale()) return;
+      const list = p.pieces || [];
+      const missing = list.filter((x) => x.missing).length;
+      const rows = h("div", { class: "b-piece-list", hidden: true }, ...list.map((x) => h("div", { class: "b-piece", style: `padding-left:${x.depth * 12}px` },
+        ilink(x.id, ck), " ", h("span", { class: "faint" }, x.missing ? "not found here" : `${x.content_type || "?"} · ${fmtN(x.bytes)} bytes${x.vouched === "mesh" ? " · from the mesh" : ""}`))));
+      const open = h("button", { class: "small", onclick: () => { rows.hidden = !rows.hidden; } }, `Built from ${fmtN(list.length)} inscription${list.length === 1 ? "" : "s"}${p.capped ? "+" : ""} → see them in Explorer`);
+      box.replaceChildren(open, missing ? h("div", { class: "faint" }, `${missing} not found here or on the mesh.`) : "", rows);
+    })();
+    return box;
+  }
+
   async function home(view, info, stale) {
     const placeList = (title, list, empty) => h("div", { class: "b-places" }, h("h3", {}, title),
       list.length ? h("div", {}, ...list.map((a) => h("div", { class: "b-place" }, h("span", { class: "link mono", onclick: () => go(a) }, a)))) : h("div", { class: "faint" }, empty));
@@ -559,6 +578,7 @@
     more.onclick = () => { if (next != null) load(false); };
     view.replaceChildren(h("div", { class: "b-home" },
       h("h2", { class: "x-h2" }, "Sites on chain names", count),
+      h("p", { class: "b-motto" }, "Explorer shows the pieces. Browser shows what they build."),
       h("p", { class: "faint" }, "Every name with a site, on every chain this arcade reads or asks on the mesh, newest first. A site's pages are inscriptions; an app among them loads its other parts from the chain too."),
       filter, grid, more));
     grid.replaceChildren(h("div", { class: "x-empty x-loading" }, "Asking every chain for its sites…"));

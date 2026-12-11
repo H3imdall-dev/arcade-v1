@@ -754,10 +754,19 @@
     // Marking needs the bytes on this arcade's own chain (what its pages serve).
     const markable = !(i._mesh || i.from_arcade) && ["image", "text"].includes(i.content?.kind);
     const markRowV = markable ? ["Screening", markRow(i)] : null;
+    // "Part of <name>": the sites of the Browser's directory whose pages name this inscription (explorer.part_of).
+    const partSpan = h("span", { class: "faint" }, "looking…");
+    const partRow = window.arcadeBrowse ? ["Part of", partSpan] : null;
+    if (partRow) xapi("explorer.part_of", { id: i.id }).then((r) => {
+      const s = r.sites || [];
+      partSpan.className = "";
+      partSpan.replaceChildren(...(s.length ? s.flatMap((x, k) => [k ? " · " : "", h("span", { class: "link", title: "Open in the Browser", onclick: () => window.arcadeBrowse.go(`${x.chain_key || x.chain}:${x.name}`) }, `${x.name} → open in Browser`)])
+        : [h("span", { class: "faint" }, r.partial ? "no site among the newest 200" : "no site names it")]));
+    }).catch(() => partSpan.replaceChildren(h("span", { class: "faint" }, "not known")));
     return h("div", {}, crumbs(link("Inscriptions", "inscriptions"), `#${fmt(i.n)}`),
       head(`Inscription #${fmt(i.n)}`, h("span", { class: "chip ins" }, ct || "no type"), i.burned != null ? pill("burned", false) : "", i.from_arcade || i._mesh ? "" : contentLink(`/content/${i.id}`, `Inscription #${fmt(i.n)}`)),
       h("div", { class: "x-split" }, preview(i, true),
-        kv([["Id", h("span", { class: "mono" }, i.id)], collRow, vouchRow, markRowV, ["Holder", i.owner ? addrLink(i.owner, i.owner_tag) : h("span", { class: "faint" }, i.burned != null ? `burned at ${fmt(i.burned)}` : "—")],
+        kv([["Id", h("span", { class: "mono" }, i.id)], collRow, partRow, vouchRow, markRowV, ["Holder", i.owner ? addrLink(i.owner, i.owner_tag) : h("span", { class: "faint" }, i.burned != null ? `burned at ${fmt(i.burned)}` : "—")],
           i.at && ["Location", link(short(i.at, 12, 10), "tx", i.at.split(":")[0], "mono")], ["Inscribed", h("span", {}, link(`block ${fmt(i.h)}`, "block", String(i.h)), i.time ? ` · ${when(i.time)}` : "")],
           ["Content type", i.ct || "—"], ["Size", `${fmt(i.size)} bytes · ${i.pieces} piece${i.pieces === 1 ? "" : "s"}`], i.proto && ["Protocol", i.proto],
           i.delegate && ["Delegate", link(short(i.delegate, 12, 6), "inscription", i.delegate, "mono")], i.parent && ["Parent", link(short(i.parent, 12, 6), "inscription", i.parent, "mono")],
