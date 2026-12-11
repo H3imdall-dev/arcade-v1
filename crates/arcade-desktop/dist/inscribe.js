@@ -214,8 +214,95 @@ const INSC = (() => {
     } catch { box.replaceChildren(); }
   }
 
+  // ---- ARCADE testnet's own inscriptions (docs/ARCADENAMES.md), written here rather than routed to a coin chain ----
+  // Files: up to 1,000 bytes as an inline item (arcade.inscribe), bigger as a Permanent blob (arc.blob_publish); a
+  // .arcade name (arcade.name_claim); a site record for a name this wallet holds (arcade.site_publish). Each one asks
+  // for the transaction first (no send: the fee), and sends only on the second click, with a client_ref so a retry
+  // never signs twice.
+  const arcSt = { mode: "file", file: null, name: "", site: "", pages: "", chains: "arctest", quote: null, done: null, busy: false, err: "" };
+  const ARC_INLINE = 1000;
+  const arcAmt = (u) => `${(Number(u || 0) / 1e8).toFixed(8).replace(/\.?0+$/, "")} ARCADE`;
+  const hexOf = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  function arcRequest() {
+    const a = arcSt;
+    if (a.mode === "file") {
+      if (!a.file) return null;
+      return a.file.bytes.length <= ARC_INLINE
+        ? ["arcade.inscribe", { content_type: a.file.type, hex: hexOf(a.file.bytes) }]
+        : ["arc.blob_publish", { hex: hexOf(a.file.bytes), type: a.file.type, class: 0 }];
+    }
+    if (a.mode === "name") {
+      const n = a.name.trim().toLowerCase();
+      return n ? ["arcade.name_claim", { name: n.endsWith(".arcade") ? n : `${n}.arcade` }] : null;
+    }
+    const n = a.site.trim().toLowerCase();
+    if (!n) return null;
+    let pages;
+    try { pages = JSON.parse(a.pages || "{}"); } catch { throw new Error("Pages must be JSON: {\"/\": {\"id\": \"<txid>i0\"}}"); }
+    const chains = a.chains.split(/[\s,]+/).filter(Boolean);
+    return ["arcade.site_publish", { name: n.endsWith(".arcade") ? n : `${n}.arcade`, pages, chains }];
+  }
+  async function arcAsk(send) {
+    const a = arcSt;
+    a.err = ""; a.busy = true; drawArcade($("insc-v-inscribe"));
+    try {
+      const r = arcRequest();
+      if (!r) throw new Error(a.mode === "file" ? "Pick a file first." : "Type a name first.");
+      const [cmd, args] = r;
+      if (send) {
+        a.done = await api(cmd, { ...args, send: true, client_ref: a.quote?.ref });
+        a.quote = null;
+      } else {
+        const q = await api(cmd, args);
+        a.quote = { cmd, q, ref: `insc-arc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` };
+      }
+    } catch (e) { a.err = String(e?.message || e); }
+    a.busy = false; drawArcade($("insc-v-inscribe"));
+  }
+  function drawArcade(box) {
+    const a = arcSt;
+    const tab = (k, t) => h("button", { class: "insc-mode" + (a.mode === k ? " on" : ""), onclick: () => { a.mode = k; a.quote = null; a.done = null; a.err = ""; drawArcade(box); } }, t);
+    const field = (label, el) => h("label", { class: "insc-field" }, h("span", { class: "k" }, label), el);
+    const reset = () => { a.quote = null; a.done = null; };
+    let body;
+    if (a.mode === "file") {
+      const input = h("input", { type: "file", onchange: async (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (!f) return;
+        a.file = { name: f.name, type: f.type || "application/octet-stream", bytes: new Uint8Array(await f.arrayBuffer()) };
+        reset(); drawArcade(box);
+      } });
+      body = [field("File", input),
+        a.file ? h("p", {}, `${a.file.name}, ${kb(a.file.bytes.length)}, ${a.file.type}: `,
+          a.file.bytes.length <= ARC_INLINE ? "an inline item (in the transaction itself)." : "a Permanent blob (its record in the transaction, its bytes kept by arcades).") : "",
+        h("p", { class: "insc-hint" }, "The id is <txid>i<n>, as on the coin chains: /content/<id> and recursion work the same.")];
+    } else if (a.mode === "name") {
+      body = [field("Name", h("input", { type: "text", placeholder: "frog.arcade", value: a.name, oninput: (e) => { a.name = e.target.value; reset(); } })),
+        h("p", { class: "insc-hint" }, "One label, then .arcade, ASCII only. The first claim in chain order wins, for good; the name is held by the coin its claim sits on.")];
+    } else {
+      body = [field("Name (held by this wallet)", h("input", { type: "text", placeholder: "frog.arcade", value: a.site, oninput: (e) => { a.site = e.target.value; reset(); } })),
+        field("Pages (JSON: path → {id} | {html} | text)", h("textarea", { rows: 5, placeholder: '{"/": {"id": "<txid>i0"}}', oninput: (e) => { a.pages = e.target.value; reset(); } }, a.pages)),
+        field("Chains its pages load from", h("input", { type: "text", value: a.chains, oninput: (e) => { a.chains = e.target.value; reset(); } })),
+        h("p", { class: "insc-hint" }, "Pages over 1,000 bytes go up as blobs first (Files), then are named here by their id. The newest record made by the name's holder is the site.")];
+    }
+    const q = a.quote?.q;
+    // A blob's fee already holds its blob fee (coinsend::arc_data_tx): the total is `fee`.
+    const fee = q ? q.fee || 0 : 0;
+    const actions = h("div", { class: "row" },
+      h("button", { disabled: a.busy, onclick: () => arcAsk(false) }, a.busy && !q ? "Asking…" : "What it costs"),
+      q ? h("button", { class: "primary", disabled: a.busy, onclick: () => arcAsk(true) }, `Send for ${arcAmt(fee)}`) : "");
+    box.replaceChildren(h("div", { class: "card insc-pad" },
+      h("p", {}, h("strong", {}, "ARCADE testnet's own inscriptions. "), "Written on the ARCADE chain itself (docs: .arcade names), not routed to a coin chain."),
+      h("div", { class: "insc-modes" }, tab("file", "Files"), tab("name", "Name"), tab("site", "Website or app")),
+      ...body, actions,
+      q ? h("p", { class: "note" }, `It would send ${q.txid ? q.txid.slice(0, 16) + "…" : "one transaction"}: fee ${arcAmt(q.fee)}${q.blob_fee ? ` (of which the blob fee ${arcAmt(q.blob_fee)})` : ""}. Nothing is sent until you press Send.`) : "",
+      a.done ? h("p", { class: "note ok" }, "Sent. ", a.done.id ? `Id ${a.done.id}` : `Id ${a.done.txid || ""}i0 (a blob's item is its transaction's first)`) : "",
+      a.err ? h("p", { class: "note warn" }, a.err) : ""));
+  }
+
   async function drawInscribe() {
     const box = $("insc-v-inscribe");
+    if (st.chain === "arctest") { drawArcade(box); return; }
     const have = await chainsHere();
     if (!have.length) {
       box.replaceChildren(h("p", { class: "note warn" }, "No chain that takes ord inscriptions from here is installed or borrowed. Add Dogecoin, Pepecoin, DigiByte, Flopcoin, Wojakcoin, Shibacoin or Litecoin under Chains & Coins."));
