@@ -1246,7 +1246,7 @@ const INSC = (() => {
       const go = h("button", { class: "primary", disabled: short }, verb);
       go.onclick = () => {
         if (go.dataset.sure !== "1") { go.dataset.sure = "1"; go.textContent = `Yes, ${verb.toLowerCase()} on ${CHAINS[k]} for ${coins(total, k)}${real ? " (real coins)" : ""}`; return; }
-        st.queue.push(...items.map((it) => ({ name: it.name, type: TEXT, bytes: enc(it.text), data: b64(enc(it.text)), pic: null, chain: k, to: it.to || "", claim: it.claim, fast: true, added: performance.now() + Math.random() })));
+        st.queue.push(...items.map((it) => ({ name: it.name, type: TEXT, bytes: enc(it.text), data: b64(enc(it.text)), pic: null, chain: k, to: it.to || "", claim: it.claim, nonce: it.nonce, fast: true, added: performance.now() + Math.random() })));
         box.replaceChildren(h("p", { class: "msg ok" }, `Started: ${items.length} going out. Follow them under Jobs; keep this window open until every one has started.`));
         run();
       };
@@ -1354,7 +1354,10 @@ const INSC = (() => {
         const text = JSON.stringify({ p: P, op: "mint", tick: tickS, amt });
         const items = [];
         const N = n * wallets.length;
-        for (const w of wallets) for (let i = 0; i < n; i++) items.push({ name: `${PU} mint · ${tickS} (${items.length + 1} of ${N})`, text, to: w });
+        // Each mint is its own inscription: the arcade keeps one job per body and address, so each carries its own
+        // nonce (this batch's id and its place in it). A retry of one sends the same nonce and finishes that one.
+        const batch = `drc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+        for (const w of wallets) for (let i = 0; i < n; i++) items.push({ name: `${PU} mint · ${tickS} (${items.length + 1} of ${N})`, text, to: w, nonce: `${batch}-${items.length}` });
         textReview(review, items, `Mint ${N}`, k);
       };
       pick.hidden = false;
@@ -1807,7 +1810,7 @@ const INSC = (() => {
           }
         }
         try {
-          const r = await api("ord.inscribe", { chain: f.chain, data: f.data, encoding: "base64", contenttype: f.type, to: f.to || undefined, name: f.name });
+          const r = await api("ord.inscribe", { chain: f.chain, data: f.data, encoding: "base64", contenttype: f.type, to: f.to || undefined, name: f.name, nonce: f.nonce || undefined, client_ref: f.nonce || undefined });
           last = r.id;
           lastFast = !!f.fast;
           if (f.claim) claimsSent.add(claimKey(f.chain, f.claim));
