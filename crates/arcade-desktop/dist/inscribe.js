@@ -109,7 +109,7 @@ const INSC = (() => {
         h("div", { class: "insc-hero-l" },
           h("span", { class: "insc-pill", id: "insc-pill" }, "Inscriptions"),
           h("h1", {}, "Inscribe"),
-          h("p", {}, "Put files on chain for good as ordinals from this arcade's wallet: the Doginals way, or on Litecoin the Taproot way. You see the full cost before anything is signed."),
+          h("p", {}, "Put files on chain for good as ordinals from this arcade's wallet: the Doginals way, or the Taproot way on Litecoin, Bitcoin and Junkcoin. You see the full cost before anything is signed."),
           h("div", { class: "chainsel insc-cs", id: "insc-cs" })),
         h("div", { class: "insc-hero-r", id: "insc-hero-r" })),
       h("div", { class: "insc-views" },
