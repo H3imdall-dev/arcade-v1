@@ -903,16 +903,21 @@ mod tests {
         node.chain.store(c).write(|w| w.put(ord::LOC, &key, &[])).unwrap();
     }
 
-    /// Bitcoin, Bells and the others whose inscriptions no index here reads (wallet-8): small
+    /// Kotia and the others whose inscriptions no index here reads (wallet-8): small
     /// coins stay out of sends, bigger ones go with a grey caution, and this arcade vouches for
     /// none of them to others.
     #[test]
     fn chains_with_unread_inscriptions_keep_small_coins_out() {
-        use arcade_chain::params::{BELLSCOIN_MAIN, BITCOIN_MAIN, DOGECOIN_MAIN};
+        use arcade_chain::params::{BITCOIN_MAIN, DOGECOIN_MAIN, KOTIA_MAIN};
         let t = crate::sitesvc::tests::setup();
-        let (b, bel) = (&BITCOIN_MAIN, &BELLSCOIN_MAIN);
+        let (b, bel) = (&BITCOIN_MAIN, &KOTIA_MAIN);
         // (Bitcoin has its ord index since v0.1.203: the ordinary rules there, with its own postage size.)
         assert!(!unread_by_ord(b) && unread_by_ord(bel));
+        // Bellscoin, Luckycoin and Junkcoin have their ord index since 2026-12-11; Kotia (no inscriptions anyone
+        // writes) keeps the rule.
+        for k in ["bel", "lky", "jkc"] {
+            assert!(!unread_by_ord(arcade_chain::params::by_key(k).unwrap()), "{k}");
+        }
         assert!(!unread_by_ord(&DOGECOIN_MAIN), "Dogecoin has its ord index: the ordinary rules");
         let coin = |vout: u32, value: u64| Utxo { outpoint: OutPoint { txid: arcade_chain::Hash256([7; 32]), vout }, value, script: vec![0x51] };
         let (postage, big) = (coin(0, BTC_POSTAGE_MAX), coin(1, BTC_POSTAGE_MAX + 1));
