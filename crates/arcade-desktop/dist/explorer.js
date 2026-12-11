@@ -122,6 +122,9 @@
     const c = i.content || {};
     const type = (c.type || i.ct || "").split(";")[0];
     if (c.kind === "image") {
+      // A picture is shown in its own shape (no box around it): its box takes the picture's height at full width,
+      // and on its page at most 75% of the window's height.
+      t.classList.add("pic");
       const img = h("img", { src: c.src && httpBase ? httpBase + c.src : c.data, alt: `inscription ${i.n}`, loading: "lazy", decoding: "async" });
       img.onerror = () => img.replaceWith(h("div", { class: "x-ph" }, "image not available"));
       t.append(img);
