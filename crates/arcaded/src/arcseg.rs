@@ -1345,12 +1345,13 @@ fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u6
         }
         let to = next + units.len() as u64 - 1;
         crate::sealflow::note_read(bytes as u64, crate::sealflow::thread_read_bytes().saturating_sub(disk0));
-        open.append(&me, &units)?;
+        let durable = append_batch(&mut open, &me, &units)?;
         drop(units);
-        // Sealed and on disk: a journal family's plain copies of these heights go now, not when the range closes (a
-        // range of giant ord moves held tens of GB twice over until then, 2026-12-05). Blocks and blobs keep theirs.
+        // Sealed and on disk: a journal family's plain copies go now, not when the range closes (a range of giant ord
+        // moves held tens of GB twice over until then, 2026-12-05), one batch behind: only the heights the open
+        // segment had saved before this batch. Blocks and blobs keep theirs.
         if JOURNALED.iter().any(|(f, _)| *f == family) {
-            if let Some(t) = open.through {
+            if let Some(t) = durable {
                 // Table rows only from past what this run dropped before (a start checks the open segment's whole span once).
                 let key = (p.key.to_string(), family);
                 let rows_from = PRUNED_THROUGH.lock().unwrap().get(&key).filter(|d| **d >= open.first).map_or(open.first, |d| d + 1);
@@ -1373,6 +1374,16 @@ fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u6
         }
     }
     Ok(false)
+}
+
+/// Seal a batch onto the open segment. Returns the height through which plain copies may go now: the one the open
+/// segment had saved on disk before this batch (read from open.json at the start, or saved, synced, by the batch
+/// before), never this batch's own heights. A crash anywhere in between leaves every height either in the plain copy
+/// or in the open segment as open.json says it is.
+fn append_batch(open: &mut crate::arcseal::Open, owner: &[u8; 32], units: &[Vec<u8>]) -> Result<Option<u64>, String> {
+    let durable = open.through;
+    open.append(owner, units)?;
+    Ok(durable)
 }
 
 /// By (chain, family): the height through which this run dropped a journal family's sealed table rows.
@@ -1835,6 +1846,52 @@ mod tests {
         let r = close_then_prune(o.clone(), o.bytes, true, |x| x.close_at(&arc, &net, &owner, &mut |a, b| std::fs::rename(a, b)), prune).unwrap().unwrap();
         assert_eq!(*pruned.borrow(), vec![(r.first, r.last)]);
         assert_eq!((r.first, r.last), (0, 19));
+        std::fs::remove_dir_all(&arc).unwrap();
+    }
+
+    /// A crash between a batch's seal and its prune, or one that loses the batch's open.json (the state as it was
+    /// before the batch comes back), leaves every height readable: from its plain copy or from the open segment as
+    /// open.json says it is. Plain copies go one batch behind (append_batch), never this batch's own heights.
+    #[test]
+    fn a_crash_between_seal_and_prune_loses_no_height() {
+        let arc = std::env::temp_dir().join(format!("arcseg-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&arc);
+        let owner = [5u8; 32];
+        let net = params::TESTNET;
+        let unit = |h: u64| vec![(h % 251) as u8; 30 + (h % 11) as usize];
+        let start = || crate::arcseal::Open::start_at(&arc, &net, "peptest", 3, 0, false, &mut |a, b| std::fs::rename(a, b)).unwrap();
+        let mut plain: std::collections::BTreeMap<u64, Vec<u8>> = (0..60u64).map(|h| (h, unit(h))).collect();
+        let readable = |plain: &std::collections::BTreeMap<u64, Vec<u8>>, o: &crate::arcseal::Open, h: u64| plain.get(&h).cloned().or_else(|| o.unit(&owner, h).ok());
+        let mut open = start();
+        for (batch, crash) in [(0u64, 0u8), (1, 1), (2, 2), (3, 1), (4, 0), (5, 2)] {
+            let dir = open.dir.clone();
+            let before = std::fs::read(dir.join("open.json")).unwrap();
+            let next = open.through.map_or(0, |t| t + 1);
+            let units: Vec<Vec<u8>> = (next..next + 7).map(|h| readable(&plain, &open, h).unwrap()).collect();
+            let durable = append_batch(&mut open, &owner, &units).unwrap();
+            match crash {
+                // Crash after the seal, before the prune.
+                1 => {}
+                // The prune went, then the crash lost this batch's open.json.
+                2 => {
+                    if let Some(t) = durable {
+                        plain.retain(|h, _| *h > t);
+                    }
+                    std::fs::write(dir.join("open.json"), &before).unwrap();
+                }
+                _ => {
+                    if let Some(t) = durable {
+                        plain.retain(|h, _| *h > t);
+                    }
+                }
+            }
+            // The restart: the open segment as open.json has it.
+            open = start();
+            for h in 0..60u64 {
+                assert_eq!(readable(&plain, &open, h), Some(unit(h)), "height {h} after batch {batch} (crash {crash})");
+            }
+        }
+        assert!(plain.len() < 60, "plain copies did go");
         std::fs::remove_dir_all(&arc).unwrap();
     }
 
