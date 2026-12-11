@@ -715,7 +715,23 @@
       const rows = h("div", { class: "b-piece-list", hidden: true }, ...list.map((x) => h("div", { class: "b-piece", style: `padding-left:${x.depth * 12}px` },
         ilink(x.id, ck), " ", h("span", { class: "faint" }, x.missing ? "not found here" : `${x.content_type || "?"} · ${fmtN(x.bytes)} bytes${x.vouched === "mesh" ? " · from the mesh" : ""}`))));
       const open = h("button", { class: "small", onclick: () => { rows.hidden = !rows.hidden; } }, `Built from ${fmtN(list.length)} inscription${list.length === 1 ? "" : "s"}${p.capped ? "+" : ""} → see them in Explorer`);
-      box.replaceChildren(open, missing ? h("div", { class: "faint" }, `${missing} not found here or on the mesh.`) : "", rows);
+      // Keep this site: its pieces read from their chain, held on this computer so it opens here even when its chain
+      // or the mesh can't answer (browse.keep_site).
+      const keepMsg = h("span", { class: "faint" });
+      const keepBtn = h("button", { class: "small" }, "Keep this site");
+      let kept = false;
+      const paintKeep = () => { keepBtn.textContent = kept ? "Kept here · let it go" : "Keep this site"; };
+      api("browse.kept_sites").then((k) => { kept = (k.sites || []).some((x) => x.root === root); paintKeep(); }).catch(() => {});
+      keepBtn.onclick = async () => {
+        keepBtn.disabled = true; keepMsg.textContent = kept ? "Letting it go…" : "Keeping its pieces…";
+        try {
+          const r = await api("browse.keep_site", { id: root, address: cur || "", on: !kept });
+          kept = !!r.kept;
+          keepMsg.textContent = r.kept ? `${fmtN(r.pieces)} pieces, ${fmtN(r.bytes)} bytes kept here${(r.left_out || []).length ? `; ${r.left_out.length} only from the mesh, not kept` : ""}.` : "Not kept here any more.";
+        } catch (e) { keepMsg.textContent = e.message || String(e); }
+        keepBtn.disabled = false; paintKeep();
+      };
+      box.replaceChildren(open, missing ? h("div", { class: "faint" }, `${missing} not found here or on the mesh.`) : "", rows, h("div", {}, keepBtn, " ", keepMsg));
     })();
     return box;
   }
