@@ -1212,12 +1212,17 @@ impl Open {
             return Ok(o);
         }
         if dir.exists() {
-            if holds_sealed(&dir) {
+            // Anything appended (sealed.bin, offsets.bin) may be the only copy of heights whose plain copies went
+            // (arcseg prunes journals as it seals): never deleted, set aside. Sealing starts again from `first` with
+            // the plain copies still here; heights with neither are named by arcseg::seal_on, once per family.
+            if holds_sealed(&dir) || dir.join("offsets.bin").exists() {
                 if let Some(r) = read_replica(&dir).filter(|r| r.chain == chain && r.family == family) {
                     let r = finish_move(arc, &dir, &r, rename)?;
                     return Err(format!("finished moving sealed {chain} {}..={} into place; sealing goes on next round", r.first, r.last));
                 }
-                quarantine(arc, &dir, rename)?;
+                let was = read_open(net, &dir).map(|o| format!("from {} through {:?}", o.first, o.through)).unwrap_or_else(|| "with no readable open.json".into());
+                let to = quarantine(arc, &dir, rename)?;
+                eprintln!("arc: {chain} family {family}: open segment {was} set aside in {} (asked to start at {first}); sealing starts again from {first} with the plain copies still here", to.display());
             } else {
                 let _ = std::fs::remove_dir_all(&dir);
             }
@@ -1709,6 +1714,13 @@ mod tests {
         let next = Open::start_at(&arc, &net, "peptest", 0, 10_000, false, &mut fs_rename).unwrap();
         assert_eq!(next.first, 10_000);
         assert_eq!(std::fs::read_dir(arc.join("quarantine")).unwrap().count(), 2);
+        // Offsets written but no sealed.bin and a torn open.json: set aside too, not deleted.
+        let dir = next.dir.clone();
+        std::fs::write(dir.join("offsets.bin"), [0u8; 8]).unwrap();
+        std::fs::write(dir.join("open.json"), b"{\"chain\": \"pep").unwrap();
+        let again = Open::start_at(&arc, &net, "peptest", 0, 10_000, false, &mut fs_rename).unwrap();
+        assert_eq!((again.first, again.through), (10_000, None));
+        assert_eq!(std::fs::read_dir(arc.join("quarantine")).unwrap().count(), 3);
         std::fs::remove_dir_all(&arc).unwrap();
     }
 

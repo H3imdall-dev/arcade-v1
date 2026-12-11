@@ -1339,7 +1339,10 @@ fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u6
             if bytes >= SEAL_BATCH_BYTES {
                 break;
             }
-            let u = walk.get(h as u32).ok_or_else(|| format!("{} {what} {h} isn't here", p.name))?;
+            let Some(u) = walk.get(h as u32) else {
+                missing_once(node, p, family, h);
+                return Err(format!("{} {what} {h} isn't here", p.name));
+            };
             bytes += u.len();
             units.push(u);
         }
@@ -1384,6 +1387,27 @@ fn append_batch(open: &mut crate::arcseal::Open, owner: &[u8; 32], units: &[Vec<
     let durable = open.through;
     open.append(owner, units)?;
     Ok(durable)
+}
+
+/// A height to seal that has neither its plain copy nor a readable open segment (one set aside in quarantine/ after
+/// its plain copies went, arcseal::Open::start_at): said clearly once per family and run, then only the short failure
+/// line each retry.
+fn missing_once(node: &Node, p: &ChainParams, family: u8, h: u64) {
+    static SAID: Mutex<std::collections::BTreeSet<(String, u8)>> = Mutex::new(std::collections::BTreeSet::new());
+    if !SAID.lock().unwrap().insert((p.key.to_string(), family)) {
+        return;
+    }
+    let what = family_name(family);
+    let line = if JOURNALED.iter().any(|(f, _)| *f == family) {
+        format!(
+            "{} {what}: height {h} has no plain copy here and is in no readable open segment (one set aside in arc/<net>/quarantine/ may hold it): it can't be sealed until the {what} index is rebuilt (remove it and add it again)",
+            p.name
+        )
+    } else {
+        format!("{} {what}: height {h} has no plain copy here to seal from; sealing this family waits until it is back", p.name)
+    };
+    eprintln!("arc: {line}");
+    let _ = node.app.event("chains", &format!("arc: {line}"));
 }
 
 /// By (chain, family): the height through which this run dropped a journal family's sealed table rows.
