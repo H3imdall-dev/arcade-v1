@@ -754,6 +754,13 @@
     return box;
   }
 
+  // Small apps made with arcade-builder (its own repo, as are the apps: arcade-starter-apps), on DigiByte testnet.
+  const STARTER_APPS = [
+    ["guestbook.dgb", "Guestbook", "sign it: a comment on DigiFeed testnet"], ["gallery.dgb", "Gallery", "a collection, item by item"],
+    ["names.dgb", "Name lookup", "who holds a name, its site and versions"], ["tip.dgb", "Tip jar", "a payment you review"],
+    ["pondhop.dgb", "Pond Hop", "a small game"], ["docs.dgb", "Docs", "how sites, pieces and names fit"],
+    ["pieces.dgb", "Pieces", "a page that shows its own inscriptions"],
+  ];
   async function home(view, info, stale) {
     const placeList = (title, list, empty) => h("div", { class: "b-places" }, h("h3", {}, title),
       list.length ? h("div", {}, ...list.map((a) => h("div", { class: "b-place" }, h("span", { class: "link mono", onclick: () => go(a) }, a)))) : h("div", { class: "faint" }, empty));
@@ -788,9 +795,14 @@
     let wait = null;
     filter.addEventListener("input", () => { clearTimeout(wait); wait = setTimeout(() => { q = filter.value.trim(); load(true); }, 300); });
     more.onclick = () => { if (next != null) load(false); };
+    // Apps: the starter apps by name until the Home index lists apps (they live on DigiByte testnet).
+    const apps = h("div", { class: "b-grid b-apps" }, ...STARTER_APPS.map(([name, title, what]) =>
+      h("button", { class: "b-card", onclick: () => go(`dgbtest:${name}`) }, h("b", {}, title), h("span", { class: "mono faint" }, name), h("span", { class: "faint" }, what))));
     view.replaceChildren(h("div", { class: "b-home" },
       h("h2", { class: "x-h2" }, "Sites on chain names", count),
       h("p", { class: "b-motto" }, "Explorer shows the pieces. Browser shows what they build."),
+      h("h3", {}, "Apps"), apps,
+      h("h3", {}, "Every site"),
       h("p", { class: "faint" }, "Every name with a site, on every chain this arcade reads or asks on the mesh, newest first. A site's pages are inscriptions; an app among them loads its other parts from the chain too."),
       filter, grid, more));
     grid.replaceChildren(h("div", { class: "x-empty x-loading" }, "Asking every chain for its sites…"));
