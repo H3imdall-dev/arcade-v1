@@ -104,8 +104,11 @@ form is fixed by the height of the block that **offered** it:
   registering, being audited and earning as before.
 - A raw listing of a merge-mined chain's blocks with **no registered replica at all** may be
   superseded by a canonical entry for exactly the same heights. The usual weight rule applies. The
-  size floor is not checked again, because the span is fixed and canonical bytes are fewer. This
-  frees the 94 stuck Dogecoin segments as soon as v10 starts.
+  full-segment floor is not asked again, because the span is fixed and canonical bytes are fewer,
+  but a replacement must still hold its table and 80 bytes (a header) per block (see "Size floor of
+  a replacement"). This frees the 94 stuck Dogecoin segments as soon as v10 starts.
+- A batch waiting for its proof that names the listing counts as a holder until its proof window
+  is over, so the listing isn't superseded under it (see "Batches waiting for their proof").
 - The superseded id is recorded as superseded, not as proved wrong, and can't be offered again.
 - A raw listing that **does** have holders stays, and the takeover keeps working for it. If its
   holders vanish, Option C applies.
@@ -144,10 +147,11 @@ replica of it, owned by any key other than its poster, has existed since block `
 - the block in which the last such replica went.
 
 The registry keeps `last_held` per segment, with each change journaled, so a block taken back
-restores it. While at least one non-poster replica is registered, the listing is not orphaned.
+restores it. While at least one non-poster replica is registered, or a batch of another key that
+names the listing waits for its proof (its window not over), the listing is not orphaned.
 
 **How a replacement is confirmed.** Once a listing is orphaned, a different entry for the same
-heights may be offered (the same first and last; no size floor). It is confirmed only at a block
+heights may be offered (the same first and last; the smaller size floor of a replacement, below). It is confirmed only at a block
 where all three of these hold:
 
 1. The old listing is still orphaned at that block.
@@ -183,6 +187,33 @@ as a removed segment's replicas do.
 - It is short enough that a stuck segment is free again within about a week.
 
 N is `Net::orphan_periods`. A local test chain can set it with the `orphan_periods` setting.
+
+## Fixes from #128's review
+
+**Size floor of a replacement.** An entry that would replace a listing isn't held to the
+full-segment floor (its span is fixed; its canonical form, or the honest bytes of heights an orphan
+claimed too much for, can be fewer), but it must hold at least its table and the least unit of its
+family per height (`segment::least_unit`): 80 bytes (a header) per block, 1 byte per index or blobs
+record. Without it a replacement could claim 1 byte: `bad_header_item` and `block_in` fail on an
+entry shorter than its table, and a reveal demand on it has one leaf its poster can always answer,
+so it could never be taken out.
+
+**Batches waiting for their proof.** A registration commit names segments; its proof comes
+`CHALLENGE_DELAY` to `CHALLENGE_DELAY + ANSWER_WINDOW` blocks later. Until that window is over the
+batch counts as holding each segment it names: for "no registered replica" (any owner) and for the
+orphan rule (any owner but the poster). If a segment of a batch is superseded all the same (an orphan
+whose poster committed it), the proof is still checked against the superseded entry (the catalog
+keeps it, `Catalog::superseded_entry`) and that segment is left out: the rest of the batch registers.
+A batch with every segment superseded registers nothing; its commit goes. Before v10 a missing
+segment fails the batch, as it always did.
+
+**Open challenges and demands.** When a listing is superseded, open transaction challenges and
+reveal demands on it close at once (nothing taken out, no one silenced), as at their expiry, so
+their arcades may post others.
+
+A known limit: a key that commits a batch naming a listing and never proves it keeps that listing
+from being orphaned for each proof window it commits in. It must mine a registration work stamp each
+time, and can commit again only after the window it left open is over.
 
 ## Rollout (Martin decides)
 

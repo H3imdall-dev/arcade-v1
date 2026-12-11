@@ -149,8 +149,9 @@ pub struct Catalog {
     /// Where each confirmed segment is: its line and its span's place in it.
     listed: HashMap<Hash, (Line, usize)>,
     removed: HashSet<Hash>,
-    /// Listings another entry of the same heights took the place of (rules version 10), and the one that did.
-    superseded: HashMap<Hash, Hash>,
+    /// Listings another entry of the same heights took the place of (rules version 10): the one that did, and the
+    /// superseded listing's own entry (a batch committed before still proves its replica against it, registry::proof_item).
+    superseded: HashMap<Hash, (Hash, CatalogEntry)>,
 }
 
 fn no(what: &'static str) -> BlockError {
@@ -209,7 +210,12 @@ impl Catalog {
 
     /// The listing that took this one's place, if another entry of its heights superseded it (rules version 10).
     pub fn superseded_by(&self, id: &Hash) -> Option<Hash> {
-        self.superseded.get(id).copied()
+        self.superseded.get(id).map(|x| x.0)
+    }
+
+    /// The entry of a listing another entry superseded (rules version 10).
+    pub fn superseded_entry(&self, id: &Hash) -> Option<&CatalogEntry> {
+        self.superseded.get(id).map(|x| &x.1)
     }
 
     /// The listing of the span of `line` starting at `first`, if it has one.
@@ -330,11 +336,16 @@ impl Catalog {
         }
         let line = line_of(e);
         let canon = segment::canonical_at(&self.net, &e.chain, e.family, height);
-        // The table, then at least a full segment of blocks; not asked of an entry that would supersede a listing
-        // (rules version 10): its span is fixed already, and its canonical form holds fewer bytes.
+        // The table, then at least a full segment of blocks. An entry that would supersede a listing (rules version 10)
+        // has its span fixed already, so it may hold fewer bytes than a full segment (its canonical form drops the
+        // AuxPoW; the listing it replaces may have claimed more than those heights hold), but never less than the
+        // table and the least a height's unit can be (`segment::least_unit`: a header for a block): a smaller one has
+        // nothing a fraud proof (registry::bad_header_item, block_in) or a reveal demand could take it out by.
         let replacing = params::rules_v10(&self.net, height) && self.listing(&line, e.first).is_some();
-        let least = (e.last - e.first + 1).checked_mul(segment::ROW).and_then(|table| table.checked_add(self.full));
-        if !replacing && least.map_or(true, |least| e.bytes < least) {
+        let heights = e.last - e.first + 1;
+        let units = if replacing { heights.checked_mul(segment::least_unit(e.family)) } else { Some(self.full) };
+        let least = heights.checked_mul(segment::ROW).zip(units).and_then(|(table, units)| table.checked_add(units));
+        if least.map_or(true, |least| e.bytes < least) {
             return Err(no("catalog entry: not a full segment"));
         }
         if !block::verify(&e.poster, &e.message(&self.net), &e.sig) {
@@ -414,7 +425,7 @@ impl Catalog {
         let listed = Some(Listed { id: *id, entry, height, light, canon });
         if let Some(old) = &old {
             self.listed.remove(&old.id);
-            self.superseded.insert(old.id, *id);
+            self.superseded.insert(old.id, (*id, old.entry.clone()));
         }
         let spans = self.lines.entry(line.clone()).or_default();
         let (at, new_span) = match spans.binary_search_by_key(&first, |s| s.first) {
@@ -1024,14 +1035,17 @@ pub(crate) mod tests {
     fn from_rules_version_10_a_raw_merge_mined_listing_no_one_holds_is_superseded_by_its_canonical_form() {
         let held_by = |n: u64, seg: Hash| HeldWith(Held(vec![(key(1), 60), (key(2), 40)]), vec![(seg, n)]);
         let on = |chain: &str, who: u8, root: u8, bytes: u64| Item::CatalogEntry(entry_on(&NET10, &secret(who), chain, 0, 0, bytes, root));
-        let mut c = Catalog::new(NET10, FULL);
+        // Segments of 1 MB of blocks here: a range's canonical form is at least its 10,000 headers (800 kB).
+        const BIG: u64 = 1_000_000;
+        let just_full = |ranges: u64| ranges * RANGE * segment::ROW + BIG;
+        let mut c = Catalog::new(NET10, BIG);
         let raw = entry_on(&NET10, &secret(1), "doge", 0, 0, just_full(1), 1);
         let raw_id = raw.segment(&NET10);
         c.apply(&[Item::CatalogEntry(raw.clone())], 50, &held_by(0, raw_id)).unwrap();
         assert!(!c.get(&raw_id).unwrap().canon);
         let listed = c.clone();
-        // Its canonical form holds fewer bytes (no AuxPoW): under the size floor, which an entry for a span already
-        // listed isn't held to.
+        // Its canonical form holds fewer bytes (no AuxPoW): under the size floor of a new span, but over the least an
+        // entry replacing a listing must hold (the table and a header per block).
         let canon_bytes = just_full(1) - 100;
         let not_next = Err(no("catalog entry: not the next segment of its chain"));
         // Before version 10, nothing takes a listed span, held or not (an entry under the floor is refused for that,
@@ -1048,6 +1062,7 @@ pub(crate) mod tests {
         let l = c.get(&new_id).unwrap();
         assert!(l.canon && l.light && l.height == 100);
         assert!(c.get(&raw_id).is_none() && !c.was_removed(&raw_id));
+        assert!(canon_bytes > RANGE * (segment::ROW + 80));
         assert_eq!(c.superseded_by(&raw_id), Some(new_id));
         assert_eq!(c.spans("doge", 0).map(|(f, l, x)| (f, l, x.map(|x| x.id))).collect::<Vec<_>>(), vec![(0, RANGE - 1, Some(new_id))]);
         assert_eq!((c.next("doge", 0), c.totals()), (RANGE, (1, canon_bytes)));
@@ -1059,7 +1074,7 @@ pub(crate) mod tests {
         assert_eq!(c, listed);
 
         // Another chain (not merge-mined): its raw roots are its roots; nothing supersedes them.
-        let mut c = Catalog::new(NET10, FULL);
+        let mut c = Catalog::new(NET10, BIG);
         let ltc = entry_on(&NET10, &secret(1), "ltc", 0, 0, just_full(1), 1);
         c.apply(&[Item::CatalogEntry(ltc.clone())], 50, &held_by(0, ltc.segment(&NET10))).unwrap();
         assert!(!c.get(&ltc.segment(&NET10)).unwrap().canon);
@@ -1068,6 +1083,50 @@ pub(crate) mod tests {
         let next = entry_on(&NET10, &secret(1), "ltc", 1, 1, just_full(1), 3);
         c.apply(&[Item::CatalogEntry(next.clone())], 100, &held_by(0, [0; 32])).unwrap();
         assert!(!c.get(&next.segment(&NET10)).unwrap().canon);
+    }
+
+    /// An entry that would replace a listing (rules version 10) still has a size floor: the table and the least unit
+    /// per height (a header per block, a byte per index record). Under it, it is refused: one claiming 1 byte, or
+    /// only its table, could never be taken out by a fraud proof or a reveal demand.
+    #[test]
+    fn from_rules_version_10_a_replacement_under_its_size_floor_is_refused() {
+        let held_by = |seg: Hash| HeldWith(Held(vec![(key(1), 60), (key(2), 40)]), vec![(seg, 0)]);
+        let table = RANGE * segment::ROW;
+        let floor = Err(no("catalog entry: not a full segment"));
+        // A raw Dogecoin listing no one holds, superseded by its canonical form.
+        let mut c = Catalog::new(NET10, FULL);
+        let raw = entry_on(&NET10, &secret(1), "doge", 0, 0, just_full(1), 1);
+        let raw_id = raw.segment(&NET10);
+        c.apply(&[Item::CatalogEntry(raw)], 50, &held_by(raw_id)).unwrap();
+        let listed = c.clone();
+        let canon = |bytes: u64| Item::CatalogEntry(entry_on(&NET10, &secret(2), "doge", 0, 0, bytes, 2));
+        for bytes in [1, table, table + 80 * RANGE - 1] {
+            assert_eq!(c.apply(&[canon(bytes)], 100, &held_by(raw_id)).map(|_| ()), floor);
+            assert_eq!(c, listed);
+        }
+        let u = c.apply(&[canon(table + 80 * RANGE)], 100, &held_by(raw_id)).unwrap();
+        assert_eq!(u.superseded(), vec![raw_id]);
+
+        // An orphaned index listing (family 2): the table and a byte per height.
+        const NETC: Net = Net { rules: &[(3, 0), (4, 1), (10, 100)], audit_period: 100, orphan_periods: 4, ..TESTNET };
+        let w = |seg: Hash| Unheld(Held(vec![(key(1), 50), (key(2), 25), (key(3), 25)]), vec![(seg, Some(0))]);
+        let index = |who: u8, bytes: u64, root: u8| CatalogEntry { family: 2, ..entry_on(&NETC, &secret(who), "ltc", 0, 0, bytes, root) };
+        let signed = |mut e: CatalogEntry, who: u8| {
+            e.sig = block::sign(&secret(who), &e.message(&NETC));
+            e
+        };
+        let mut c = Catalog::new(NETC, FULL);
+        let old = signed(index(1, just_full(1), 1), 1);
+        let old_id = old.segment(&NETC);
+        c.apply(&[Item::CatalogEntry(old)], 50, &w(old_id)).unwrap();
+        for bytes in [1, table, table + RANGE - 1] {
+            let e = signed(index(2, bytes, 2), 2);
+            assert_eq!(c.apply(&[Item::CatalogEntry(e)], 450, &w(old_id)).map(|_| ()), floor);
+        }
+        let new = signed(index(2, table + RANGE, 2), 2);
+        let new_id = new.segment(&NETC);
+        c.apply(&[Item::CatalogEntry(new), Item::Attest(attest_on(&NETC, &secret(3), new_id))], 450, &w(old_id)).unwrap();
+        assert_eq!(c.superseded_by(&old_id), Some(new_id));
     }
 
     /// A raw-form entry of a merge-mined chain's blocks offered before rules version 10 can't be confirmed from it (it
@@ -1120,7 +1179,8 @@ pub(crate) mod tests {
     fn from_rules_version_10_an_orphan_listing_is_replaced_by_two_recent_backers() {
         const NETC: Net = Net { rules: &[(3, 0), (4, 1), (10, 100)], audit_period: 100, orphan_periods: 4, ..TESTNET };
         let w3 = |unheld: Option<u64>, seg: Hash| Unheld(Held(vec![(key(1), 50), (key(2), 25), (key(3), 25), (key(4), 25)]), vec![(seg, unheld)]);
-        let ltc = |who: u8, root: u8| entry_on(&NETC, &secret(who), "ltc", 0, 0, just_full(1), root);
+        // A header per block over the table: what a replacement holds at least (FULL is smaller here).
+        let ltc = |who: u8, root: u8| entry_on(&NETC, &secret(who), "ltc", 0, 0, just_full(1) + 80 * RANGE, root);
         let mut c = Catalog::new(NETC, FULL);
         let old = ltc(1, 1);
         let old_id = old.segment(&NETC);

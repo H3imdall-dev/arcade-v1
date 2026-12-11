@@ -456,8 +456,8 @@ pub struct Undo {
     work: stamps::WorkUndo,
 }
 
-/// The weights as the catalog counts with them (taken before the block's own items).
-struct Weights<'a>(&'a Registry, u128);
+/// The weights as the catalog counts with them (taken before the block's own items), at the block at its height.
+struct Weights<'a>(&'a Registry, u128, u64);
 
 impl catalog::Weights for Weights<'_> {
     fn weight(&self, key: &Key) -> u64 {
@@ -466,11 +466,14 @@ impl catalog::Weights for Weights<'_> {
     fn total(&self) -> u128 {
         self.1
     }
+    // A batch waiting for its proof that names the segment holds it as a registered replica does (rules version 10, the
+    // only rules these are asked under): superseding the listing would cost its owner the whole batch.
     fn holders(&self, segment: &Hash) -> u64 {
-        self.0.holders_of(segment)
+        self.0.holders_of(segment) + self.0.committing(segment, self.2).count() as u64
     }
     fn unheld_from(&self, segment: &Hash, poster: &Key) -> Option<u64> {
-        (self.0.held_by_others(segment, poster) == 0).then(|| self.0.last_held.get(segment).copied().unwrap_or(0))
+        let pending = self.0.committing(segment, self.2).any(|owner| owner != poster);
+        (self.0.held_by_others(segment, poster) == 0 && !pending).then(|| self.0.last_held.get(segment).copied().unwrap_or(0))
     }
 }
 
@@ -1000,7 +1003,7 @@ impl Registry {
     /// Whether an entry of the listed segment's heights, offered in the block at `height`, may take its place (rules
     /// version 10, catalog::Catalog::may_supersede).
     pub fn may_supersede(&self, segment: &Hash, height: u64) -> bool {
-        self.catalog.may_supersede(segment, height, &Weights(self, self.total()))
+        self.catalog.may_supersede(segment, height, &Weights(self, self.total(), height))
     }
 
     /// The poster of a listed segment (its key; all zeros for one not listed).
@@ -1017,7 +1020,16 @@ impl Registry {
 
     /// Whether a listed segment is orphaned at `height` (rules version 10, catalog::Catalog::orphaned).
     pub fn orphaned(&self, segment: &Hash, height: u64) -> bool {
-        self.catalog.get(segment).is_some_and(|l| self.catalog.orphaned(l, height, &Weights(self, self.total())))
+        self.catalog.get(segment).is_some_and(|l| self.catalog.orphaned(l, height, &Weights(self, self.total(), height)))
+    }
+
+    /// Owners with a batch naming `segment` whose proof the block at `height` could still take (committed, its answer
+    /// window not over), in key order.
+    fn committing<'a>(&'a self, segment: &'a Hash, height: u64) -> impl Iterator<Item = &'a Key> + 'a {
+        self.commits
+            .iter()
+            .filter(move |(_, c)| height <= c.height + params::CHALLENGE_DELAY + params::ANSWER_WINDOW && c.replicas.iter().any(|(s, _)| s == segment))
+            .map(|(k, _)| k)
     }
 
     /// Registered replicas of a segment.
@@ -1070,7 +1082,7 @@ impl Registry {
     }
 
     fn items(&mut self, items: &[Item], height: u64) -> Result<(catalog::Undo, Vec<Op>), BlockError> {
-        let w = Weights(self, self.total());
+        let w = Weights(self, self.total(), height);
         let cat_items: Vec<Item> = items.iter().filter(|i| matches!(i, Item::CatalogEntry(_) | Item::Attest(_))).cloned().collect();
         let mut catalog = self.catalog.clone();
         let mut cu = catalog.apply(&cat_items, height, &w)?;
@@ -1083,6 +1095,16 @@ impl Registry {
             let gone: Vec<Hash> = self.replicas.iter().filter(|(_, r)| r.segment == seg).map(|(id, _)| *id).collect();
             for id in gone {
                 self.put(Op::Replica(id, None), &mut ops);
+            }
+            // Open challenges and reveal demands on it close, as at their expiry but with nothing taken out (it isn't
+            // listed any more) and no one silenced: their arcades may post others at once.
+            let challenges: Vec<Hash> = self.challenges.iter().filter(|(_, c)| c.segment == seg).map(|(id, _)| *id).collect();
+            for id in challenges {
+                self.put(Op::Challenge(id, None), &mut ops);
+            }
+            let demands: Vec<Hash> = self.demands.iter().filter(|(_, d)| d.segment == seg).map(|(id, _)| *id).collect();
+            for id in demands {
+                self.put(Op::Demand(id, None), &mut ops);
             }
         }
         let mut stamped: Vec<(Lane, Payout, Hash)> = Vec::new();
@@ -1206,9 +1228,21 @@ impl Registry {
             return Err(no("registration proof: not in its window"));
         }
         let (_, seed) = self.block_at(challenge).ok_or(no("registration proof: no challenge block"))?;
+        // From rules version 10 a segment of the batch another entry superseded since its commit is still proved, against
+        // the entry it was committed for, and then left out: the rest of the batch registers. Before it (and for a
+        // segment proved wrong) the batch fails, as it always did.
+        let v10 = params::rules_v10(&self.net, height);
         let mut entries = Vec::with_capacity(c.replicas.len());
-        for (seg, _) in &c.replicas {
-            entries.push(self.catalog.get(seg).ok_or(no("registration proof: a segment is no longer listed"))?.entry.clone());
+        let mut kept = Vec::with_capacity(c.replicas.len());
+        for r in &c.replicas {
+            if let Some(l) = self.catalog.get(&r.0) {
+                entries.push(l.entry.clone());
+                kept.push(*r);
+            } else if let Some(e) = self.catalog.superseded_entry(&r.0).filter(|_| v10) {
+                entries.push(e.clone());
+            } else {
+                return Err(no("registration proof: a segment is no longer listed"));
+            }
         }
         let roots: Vec<Hash> = c.replicas.iter().map(|r| r.1).collect();
         check_reg_proof(&self.net, &seed, &p.owner, &entries, &roots, &p.leaves)?;
@@ -1218,7 +1252,10 @@ impl Registry {
             }
         }
         self.put(Op::Committed(p.owner, None), ops);
-        self.put(Op::Proved(p.owner, Commit { height, ..c }, None), ops);
+        // Every segment of it superseded: nothing registers, and the owner may commit a new batch at once.
+        if !kept.is_empty() {
+            self.put(Op::Proved(p.owner, Commit { height, replicas: kept, ..c }, None), ops);
+        }
         Ok(())
     }
 
@@ -1921,8 +1958,13 @@ mod tests {
 
     /// A registry whose genesis holder (key 1) has listed `n` segments of 10,000 heights.
     fn listed(n: u64) -> (Registry, Vec<Seg>) {
+        listed_on(&NET, n)
+    }
+
+    /// [`listed`] on another network (the same tag: the entries' signatures are the same).
+    fn listed_on(net: &Net, n: u64) -> (Registry, Vec<Seg>) {
         let (s1, k1) = key(1);
-        let mut r = Registry::new(&NET, &[(k1, 1 << 30, pay(1))], 1).unwrap();
+        let mut r = Registry::new(net, &[(k1, 1 << 30, pay(1))], 1).unwrap();
         let mut segs = Vec::new();
         for s in 0..n {
             let data: Vec<u8> = (0..RANGE * 8 + 1_000 + s * 300).map(|i| (i * 7 + 3 + s) as u8).collect();
@@ -3068,7 +3110,7 @@ mod tests {
         let seg = r.replica(&rid).unwrap().0;
         let (poster, owner) = (key(1).1, key(2).1);
         assert_eq!((r.held_by_others(&seg, &poster), r.held_by_others(&seg, &owner)), (1, 0));
-        let unheld = |r: &Registry| catalog::Weights::unheld_from(&Weights(r, r.total()), &seg, &poster);
+        let unheld = |r: &Registry| catalog::Weights::unheld_from(&Weights(r, r.total(), r.blocks.len() as u64 + 1), &seg, &poster);
         assert_eq!(unheld(&r), None);
         grow(&mut r, 40);
         let mut ops = Vec::new();
@@ -3078,5 +3120,104 @@ mod tests {
         assert!(r.last_held.get(&seg).is_none() && r.registered(&rid) && unheld(&r).is_none());
         // Not before rules version 10 (this network has none): never orphaned.
         assert!(!r.orphaned(&seg, u64::MAX));
+    }
+
+    /// Rules version 10 from block 2: the segments [`listed_on`] lists at block 1 are raw-form peptest blocks.
+    const NET10: Net = Net { rules: &[(3, 0), (10, 2)], ..TESTNET };
+
+    /// A canonical entry by key 1 for `g`'s heights: the table and a header per block (the least a replacement holds).
+    fn canonical_of(g: &Seg) -> CatalogEntry {
+        let (s1, _) = key(1);
+        let mut e = CatalogEntry { bytes: RANGE * (crate::segment::ROW + 80), root: [7; 32], manifest: [7; 32], ..g.e.clone() };
+        e.sig = block::sign(&s1, &e.message(&NET10));
+        e
+    }
+
+    /// Rules version 10 (#128's review): a batch waiting for its proof holds the segments it names, so they aren't
+    /// superseded under it (a raw listing with no replica, or an orphan, would be); and a segment of a batch that is
+    /// superseded all the same (an orphan whose poster committed it) is proved and left out, the rest registering.
+    #[test]
+    fn from_rules_version_10_a_waiting_batch_holds_its_segments_and_loses_only_a_superseded_one() {
+        let (mut r, segs) = listed_on(&NET10, 2);
+        let (_, k2) = key(2);
+        let x: Vec<Sealed> = segs.iter().map(|g| seal(&k2, g)).collect();
+        let batch = [(&segs[0], &x[0]), (&segs[1], &x[1])];
+        let (seg0, seg1) = (segs[0].e.segment(&NET10), segs[1].e.segment(&NET10));
+        grow(&mut r, 5);
+        assert!(r.may_supersede(&seg0, 6), "raw, merge-mined, no replica");
+        r.items(&[Item::RegCommit(commit(&r, 2, &batch, 5, STAMP_BITS))], 6).unwrap();
+        // Key 2's batch holds seg0 until its proof window is over (6 + CHALLENGE_DELAY + ANSWER_WINDOW).
+        let open_until = 6 + params::CHALLENGE_DELAY + params::ANSWER_WINDOW;
+        assert!(!r.may_supersede(&seg0, 7) && !r.may_supersede(&seg0, open_until));
+        assert!(r.may_supersede(&seg0, open_until + 1));
+        assert!(r.items(&[Item::CatalogEntry(canonical_of(&segs[0]))], 7).is_err());
+        assert_eq!(catalog::Weights::unheld_from(&Weights(&r, r.total(), 7), &seg0, &key(1).1), None, "nor orphaned");
+        assert!(catalog::Weights::unheld_from(&Weights(&r, r.total(), open_until + 1), &seg0, &key(1).1).is_some());
+
+        // Superseded under the batch all the same (reached directly here: the catalog told no one holds it).
+        struct NoOne;
+        impl catalog::Weights for NoOne {
+            fn weight(&self, _: &Key) -> u64 {
+                1
+            }
+            fn total(&self) -> u128 {
+                1
+            }
+            fn holders(&self, _: &Hash) -> u64 {
+                0
+            }
+        }
+        let cu = r.catalog.apply(&[Item::CatalogEntry(canonical_of(&segs[0]))], 7, &NoOne).unwrap();
+        assert_eq!(cu.superseded(), vec![seg0]);
+        grow(&mut r, 16);
+        let p = proof(&r, 2, &batch, 16);
+        let before = r.clone();
+        let (_, ops) = r.items(&[Item::RegProof(p.clone())], 17).unwrap();
+        let ids = [block::replica_id(&NET10, &seg0, &k2), block::replica_id(&NET10, &seg1, &k2)];
+        assert!(!r.registered(&ids[0]) && r.registered(&ids[1]) && r.commit_of(&k2).is_none());
+        assert_eq!(r.pay_weight(&k2), segs[1].e.bytes);
+        r.take_back(ops);
+        assert!(!r.registered(&ids[1]) && r.commit_of(&k2).is_some());
+        // A forged proof still fails: the superseded segment's leaves are checked against its own entry.
+        let mut forged = p;
+        let at = picks(&NET10, &r.block_at(16).unwrap().1, &k2, &[segs[0].e.leaves(), segs[1].e.leaves()]).iter().position(|(at, _)| *at == 0).unwrap();
+        forged.leaves[at].data[0] ^= 1;
+        assert!(r.items(&[Item::RegProof(forged)], 17).is_err());
+        assert_eq!(format!("{:?}", r.commits), format!("{:?}", before.commits));
+        // A batch whose every segment was superseded: the commit goes, nothing registers.
+        let (mut r, segs) = listed_on(&NET10, 1);
+        let x0 = seal(&k2, &segs[0]);
+        grow(&mut r, 5);
+        r.items(&[Item::RegCommit(commit(&r, 2, &[(&segs[0], &x0)], 5, STAMP_BITS))], 6).unwrap();
+        r.catalog.apply(&[Item::CatalogEntry(canonical_of(&segs[0]))], 7, &NoOne).unwrap();
+        grow(&mut r, 16);
+        r.items(&[Item::RegProof(proof(&r, 2, &[(&segs[0], &x0)], 16))], 17).unwrap();
+        assert!(r.commit_of(&k2).is_none() && r.owners().is_empty() && r.last_batch(&k2) == 0);
+    }
+
+    /// Rules version 10: a reveal demand open on a listing that is superseded closes with it (nothing taken out, no one
+    /// silenced), so its demander may post another at once; a block taken back opens it again.
+    #[test]
+    fn from_rules_version_10_a_superseded_listings_open_demand_closes() {
+        let (mut r, segs) = listed_on(&NET10, 2);
+        let (seg0, seg1) = (segs[0].e.segment(&NET10), segs[1].e.segment(&NET10));
+        let demand = |seg: Hash| {
+            let (sk, k) = key(1);
+            let mut d = RevealDemand { segment: seg, first: 0, count: 1, demander: k, sig: [0; 64] };
+            d.sig = block::sign(&sk, &d.message(&NET10));
+            d
+        };
+        r.step(&[Item::RevealDemand(demand(seg0))], &at(2)).unwrap();
+        assert_eq!(r.demands_on(&seg0).len(), 1);
+        assert!(r.items(&[Item::RevealDemand(demand(seg1))], 3).is_err(), "one open per demander");
+        let u = r.step(&[Item::CatalogEntry(canonical_of(&segs[0]))], &at(3)).unwrap();
+        assert!(r.catalog.superseded_by(&seg0).is_some() && r.demands_on(&seg0).is_empty());
+        assert!(r.catalog.get(&seg1).is_some() && r.silenced_until(&key(1).1).is_none());
+        let mut later = r.clone();
+        later.step(&[Item::RevealDemand(demand(seg1))], &at(4)).unwrap();
+        assert_eq!(later.demands_on(&seg1).len(), 1);
+        r.undo(u);
+        assert_eq!(r.demands_on(&seg0).len(), 1);
+        assert!(r.catalog.get(&seg0).is_some());
     }
 }

@@ -116,6 +116,17 @@ pub fn with_auxpow(canonical: &[u8], auxpow: &[u8]) -> Vec<u8> {
 /// Bytes of one table row.
 pub const ROW: u64 = 8;
 
+/// The fewest bytes one height's unit of `family` can hold: a block is at least its 80-byte header (in any form); a
+/// journal or coins record at least its 4-byte count, a blobs record its count's byte (1 for every family but blocks).
+/// The size floor of an entry that replaces a listing (rules version 10, catalog::Catalog::offer).
+pub fn least_unit(family: u8) -> u64 {
+    if family == FAMILY_BLOCKS {
+        80
+    } else {
+        1
+    }
+}
+
 /// A run of whole ranges that makes one segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
