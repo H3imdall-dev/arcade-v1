@@ -27,7 +27,7 @@
   // Tabs: each its own address, Back and Forward; a private tab adds nothing to History.
   const tabs = [{ cur: null, back: [], fwd: [], priv: false }];
   let act = 0;
-  const PAGES = new Set(["history", "bookmarks", "permissions"]);
+  const PAGES = new Set(["history", "bookmarks", "permissions", "curator"]);
   // Per-site wallet permissions (the builder library's wallet.connect): which sites may see this wallet's address, on
   // which chain. Kept in this browser; each payment or mint is still its own review card.
   const PERMS = "arcade.browse.perms";
@@ -173,6 +173,7 @@
       item("History", () => go("history")),
       item("Bookmarks", () => go("bookmarks")),
       item("Site permissions", () => go("permissions")),
+      item(`Home curator: ${curator()}`, () => go("curator")),
       item("New tab", () => newTab(false)),
       item("New private tab (no history)", () => newTab(true)),
       item("Share this page", share, !here),
@@ -263,6 +264,43 @@
       io));
   }
 
+  // ---------- the Home curator: whose on-chain Home index (arcade-home) this Browser follows ----------
+  // An index lists sites and the ones it leaves off Home ("excluded", with a reason and an appeal). Left off, never
+  // blocked: opening such a site shows a red notice here and the page still opens.
+  const CURATOR = "arcade.browse.curator", CURATOR_DEFAULT = "arctest:home.arcade";
+  const curator = () => { try { return localStorage.getItem(CURATOR) || CURATOR_DEFAULT; } catch { return CURATOR_DEFAULT; } };
+  let curIx = { key: "", at: 0, p: null };
+  function curatorIndex() {
+    const key = curator();
+    if (curIx.key === key && Date.now() - curIx.at < 600000 && curIx.p) return curIx.p;
+    const [chain, name] = key.includes(":") ? key.split(":", 2) : ["", key];
+    const json = (id) => fetch(`${httpBase}/content/${id}`).then((x) => { if (!x.ok) throw new Error(String(x.status)); return x.json(); });
+    const p = api("explorer.browse", chain ? { address: name, chain } : { address: name })
+      .then((r) => { if (r.status !== 200 || !r.deploy) throw new Error("no deploy"); return json(r.deploy); })
+      .then((rec) => { const x = rec.pages && rec.pages["/index.json"]; const id = x && (x.id || x); if (!id) throw new Error("no index"); return json(id); })
+      .catch(() => null);
+    curIx = { key, at: Date.now(), p };
+    return p;
+  }
+  function curatorPage(view, info) {
+    info.replaceChildren(h("h3", {}, "Home curator"), h("p", { class: "faint" }, "Any arcade may publish a Home index. The one you pick decides which sites its Home leaves off, and this Browser says so when you open one. Nothing is blocked."));
+    const input = h("input", { class: "b-filter", value: curator(), spellcheck: "false", "aria-label": "Curator (chain:name)" });
+    const said = h("p", { class: "faint" });
+    const use = h("button", { class: "primary" }, "Use this curator");
+    use.onclick = () => {
+      const v = input.value.trim().toLowerCase();
+      if (!/^([a-z0-9]+:)?([a-z0-9-]+\.)+[a-z0-9-]+$/.test(v)) { said.textContent = "A name, like arctest:home.arcade"; return; }
+      try { localStorage.setItem(CURATOR, v); } catch { /* private */ }
+      curIx = { key: "", at: 0, p: null };
+      said.textContent = "Reading its index…";
+      curatorIndex().then((ix) => { said.textContent = ix ? `Its index lists ${(ix.newest || []).length} sites and leaves ${(ix.excluded || []).length} off Home (updated ${new Date((ix.at || 0) * 1000).toLocaleString()}).` : "Its index isn't readable here: not known."; });
+    };
+    const back = h("button", {}, "Back to ours");
+    back.onclick = () => { input.value = CURATOR_DEFAULT; use.onclick(); };
+    view.replaceChildren(h("div", { class: "b-home" }, h("h2", { class: "x-h2" }, "Home curator"),
+      h("p", {}, "Whose Home index this Browser follows. Ours (", h("span", { class: "mono" }, CURATOR_DEFAULT), ") is the default."),
+      input, h("div", { class: "b-mint-row" }, use, back), said));
+  }
   function permsPage(view, info) {
     info.replaceChildren(h("h3", {}, "Site permissions"), h("p", { class: "faint" }, "Sites you let see this wallet's address. Each payment or mint is still asked one at a time."));
     const keys = Object.keys(perms);
@@ -320,6 +358,7 @@
       else if (addr === "history") historyPage(view, info);
       else if (addr === "bookmarks") marksPage(view, info);
       else if (addr === "permissions") permsPage(view, info);
+      else if (addr === "curator") curatorPage(view, info);
       else if (addr.startsWith("@")) { openExplorer("tag", addr.slice(1)); view.replaceChildren(note(`${addr} opened in the Explorer.`)); }
       else if (IID.test(addr)) await inscription(addr.toLowerCase(), null, view, info, stale);
       else if ((m = addr.match(/^all:(.+)$/i))) await everyChain(m[1].trim(), view, info, stale);
@@ -389,6 +428,11 @@
       return;
     }
     pageSite = r.name ? { name: r.name, chain: ck || "" } : null;
+    if (r.name) curatorIndex().then((ix) => {
+      const x = ix && (ix.excluded || []).find((e) => e.name === r.name && (!e.chain || e.chain === ck));
+      if (!x || stale()) return;
+      $("b-info")?.prepend(h("div", { class: "b-mint-warn red" }, `${curator()} leaves this site off its Home: ${x.verdict}${x.reason ? ` (${x.reason})` : ""}. It opens anyway; nothing is blocked.`, x.appeal ? h("div", { class: "faint" }, x.appeal) : ""));
+    });
     // The side panel: what the Explorer knows of the name and its site.
     const pages = (r.paths || []).filter((p) => p !== r.path);
     info.replaceChildren(
