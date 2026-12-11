@@ -927,8 +927,8 @@ mod tests {
         assert_eq!(c["level"], "grey");
         let c = caution(&t.node, bel, &[big.outpoint]).expect("a caution");
         assert_eq!(c["level"], "grey");
-        assert!(c["note"].as_str().unwrap().contains("can't check Bellscoin coins"), "{c}");
-        // Bells: inscriptions sit on coins of 0.01 or less there too.
+        assert!(c["note"].as_str().unwrap().contains("can't check Kotia coins"), "{c}");
+        // Kotia: coins of 0.01 or less are kept out there too.
         assert!(keep_free(&t.node, bel, vec![coin(2, POSTAGE_MAX)]).is_empty());
         assert_eq!(keep_free(&t.node, bel, vec![coin(3, POSTAGE_MAX + 1)]).len(), 1);
         // Asked by another arcade: nothing vouched free.
