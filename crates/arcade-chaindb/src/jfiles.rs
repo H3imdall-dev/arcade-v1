@@ -243,7 +243,16 @@ pub fn get(dir: &Path, family: u8, height: u32) -> Result<Option<Vec<u8>>> {
     if off == 0 {
         return Ok(None);
     }
-    let mut f = File::open(&path).map_err(|e| io(&path, e))?;
+    let mut f = match File::open(&path) {
+        Ok(f) => f,
+        // Removed since its index was read (remove_sealed: sealed into the open segment just now): the sealed
+        // reader answers for it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            forget(&path);
+            return Ok(None);
+        }
+        Err(e) => return Err(io(&path, e)),
+    };
     let b = rec_at(&path, &mut f, off)?;
     let le = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
     if le(0) != height || le(8) == 0 {
@@ -313,6 +322,10 @@ impl Writer {
         let Some(&f) = files.iter().rev().find(|f| **f <= height) else {
             return Ok((if files.is_empty() { r } else { height }, 0, None));
         };
+        // Heights only go on past what is written: one below a later file of its range means a reorg or rebuild whose
+        // cut (truncate_from, which drops the later files) didn't come first, and its record would land in a file
+        // the reads past it don't look in for long.
+        debug_assert!(files.last() == Some(&f), "journal family {family}: height {height} written below the later file {:?} without a cut", files.last());
         let (size, max) = index(&path_of(&self.dir, family, f), f)?.map(|i| (i.end, i.max)).unwrap_or((0, None));
         if files.last() == Some(&f) && size >= self.chunk && max.is_some_and(|m| height > m) {
             return Ok((height, 0, None));
