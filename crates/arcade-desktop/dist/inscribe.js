@@ -1321,7 +1321,7 @@ const INSC = (() => {
     const load = async () => {
       list.replaceChildren(h("p", { class: "insc-hint" }, "Loading…"));
       try {
-        const r = await api("explorer.tokens", { chain: k, open: true, q: search.value.trim() || undefined, offset: page * 50, limit: 50 });
+        const r = await api("explorer.tokens", { chain: k, open: true, q: search.value.trim() || undefined, offset: page * 50, n: 50 });
         const items = r.items || [];
         list.replaceChildren(...(items.length ? items.map((tok) => {
           const left = BigInt(tok.lim) > 0n ? (BigInt(tok.supply) - BigInt(tok.minted)) / BigInt(tok.lim) : 0n;
