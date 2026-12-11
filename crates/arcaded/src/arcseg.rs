@@ -1162,6 +1162,9 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
             families_sealed(node, p, net, height)
                 .into_iter()
                 .filter(move |f| !(blocks_like(*f) && holding.contains(&p.chain_no)))
+                // A chain being moved or compacted seals nothing (its prunes would go to the old copy and come back
+                // with the new one).
+                .filter(|_| !crate::chaindrive::moving(p.key))
                 .filter(|f| crate::sealflow::may_try(p.key, *f))
                 .filter(|f| seal_work(node, net, p, *f).is_some_and(|(next, settled)| next <= settled))
                 .map(move |f| (p, f))
@@ -1200,7 +1203,10 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
                 }
                 continue;
             }
-            match seal_on(&n, &net, p, family, full, height, yield_to_installs) {
+            *IN_SEAL.lock().unwrap() = Some(p.key);
+            let sealed = seal_on(&n, &net, p, family, full, height, yield_to_installs);
+            *IN_SEAL.lock().unwrap() = None;
+            match sealed {
                 Ok(true) => crate::sealflow::seal_ok(p.key, family),
                 // More left (time up, or an install came first); a failure stays shown.
                 Ok(false) => {
@@ -1228,6 +1234,15 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
             kick();
         }
     });
+}
+
+/// The chain the sealing run is in now (seal_on), if any.
+static IN_SEAL: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// Whether the sealing run is sealing (or pruning) chain `key` now: a move or compaction waits for it to leave
+/// (crate::chaindrive).
+pub fn sealing_chain(key: &str) -> bool {
+    *IN_SEAL.lock().unwrap() == Some(key)
 }
 
 /// The families made from the blocks (blocks, the coins they spend, the ARCADE chain's blobs), as opposed to index
@@ -1309,6 +1324,11 @@ fn seal_on(node: &Node, net: &Net, p: &'static ChainParams, family: u8, full: u6
         // A chain began installing or building its indexes: its blocks and coins wait for it (the next round, after
         // it, goes on from here). Journal families go on.
         if yield_to_installs && blocks_like(family) && holding_chains(node).contains(&p.chain_no) {
+            return Ok(false);
+        }
+        // A move or compaction of the chain began: it waits for this run to leave (sealing_chain), and nothing is
+        // sealed or pruned on it until it is done.
+        if crate::chaindrive::moving(p.key) {
             return Ok(false);
         }
         // A close whose folder move didn't go (Windows refused it): finished first, then its plain copies go.

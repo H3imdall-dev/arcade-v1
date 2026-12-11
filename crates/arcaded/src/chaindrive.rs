@@ -375,6 +375,12 @@ pub fn start(node: &Arc<Node>, key: &str, id: &str) -> Result<Value, String> {
         while crate::addrsvc::building(c) || crate::ixinitsvc::building(c) {
             std::thread::sleep(Duration::from_millis(200));
         }
+        // A sealing run on this chain finishes its batch and leaves (arcseg::seal_on checks `moving` each batch;
+        // no sealing or pruning starts on it until the move is done): a prune during the copy would go to the old
+        // file and the copy would bring the rows back.
+        while crate::arcseg::sealing_chain(key) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
         set_phase(key, "copying");
         let r = match took {
             None => Err("the chain's sync didn't stop".to_string()),
