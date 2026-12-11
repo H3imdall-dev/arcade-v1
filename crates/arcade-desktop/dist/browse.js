@@ -8,6 +8,8 @@
 // inscriptions: sandboxed (an opaque origin, scripts only), loading only this arcade's /content/.
 // Beside the page, the Explorer's view of it: chain, holder, claim, record, how far its bytes are vouched for.
 // Home lists every name with a site on every chain, newest first, with bookmarks and the places visited.
+// Tabs (each its own Back/Forward; a private tab keeps no history), a homepage of your choice, History (clear the last
+// hour, day, one site, or all) and Bookmarks (folders, export and import) in ☰, kept in this browser only.
 "use strict";
 (() => {
   const root = $("browse");
@@ -16,6 +18,16 @@
   const load = (k) => { try { const v = JSON.parse(localStorage.getItem(k) || "[]"); return Array.isArray(v) ? v : []; } catch { return []; } };
   const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* full or private */ } };
   let marks = load(MARKS), seen = load(SEEN);
+  // Browser settings and folders, in this browser only: the homepage (an address; "" is the built-in Home), each
+  // bookmark's folder, the folders.
+  const HOMEPAGE = "arcade.browse.homepage", MARKMETA = "arcade.browse.markmeta", FOLDERS = "arcade.browse.folders";
+  const loadObj = (k) => { try { const v = JSON.parse(localStorage.getItem(k) || "{}"); return v && typeof v === "object" && !Array.isArray(v) ? v : {}; } catch { return {}; } };
+  const homepage = () => { try { return localStorage.getItem(HOMEPAGE) || ""; } catch { return ""; } };
+  let markMeta = loadObj(MARKMETA), folders = load(FOLDERS).filter((f) => typeof f === "string");
+  // Tabs: each its own address, Back and Forward; a private tab adds nothing to History.
+  const tabs = [{ cur: null, back: [], fwd: [], priv: false }];
+  let act = 0;
+  const PAGES = new Set(["history", "bookmarks"]);
   const back = [], fwd = [];
   let cur = null, httpBase = null, built = false, dir = null, dirAt = 0, seq = 0;
   // A page that asks to go somewhere else as it loads (postMessage arcadeBrowse within a second of its load, no click
@@ -44,6 +56,7 @@
     built = true;
     const btn = (id, label, title) => h("button", { id, class: "b-btn", title, "aria-label": title }, label);
     root.append(
+      h("div", { id: "b-tabs", class: "b-tabs" }),
       h("div", { class: "b-bar" },
         btn("b-back", "◀", "Back"), btn("b-fwd", "▶", "Forward"), btn("b-reload", "⟳", "Reload"), btn("b-home", "⌂", "Home: every site"),
         h("form", { id: "b-form", class: "b-addr" },
@@ -52,7 +65,10 @@
             h("option", { value: "" }, "Any chain"), h("option", { value: "all" }, "All chains")),
           h("input", { id: "b-q", placeholder: "a name (frog.doge), an inscription id, chain:number…", autocomplete: "off", spellcheck: "false", "aria-label": "Address" }),
           h("button", { class: "primary", type: "submit" }, "Go")),
-        btn("b-mark", "☆", "Bookmark this"), btn("b-win", "↗", "Open the page in its own window"), btn("b-side", "ⓘ", "Show or hide the details")),
+        h("span", { id: "b-trust", class: "b-trust", title: "" }),
+        btn("b-mark", "☆", "Bookmark this"), btn("b-win", "↗", "Open the page in its own window"), btn("b-side", "ⓘ", "Show or hide the details"),
+        btn("b-menu", "☰", "History, bookmarks, homepage, share, new tabs")),
+      h("div", { id: "b-menu-box", class: "b-menu", hidden: true }),
       h("div", { id: "b-body", class: "b-body" },
         h("div", { id: "b-view", class: "b-view" }),
         h("aside", { id: "b-info", class: "b-info" })));
@@ -70,10 +86,11 @@
     $("b-back").onclick = () => { if (back.length) { fwd.push(cur); show(back.pop()); } };
     $("b-fwd").onclick = () => { if (fwd.length) { back.push(cur); show(fwd.pop()); } };
     $("b-reload").onclick = () => { if (cur != null) { dirAt = 0; show(cur); } };
-    $("b-home").onclick = () => go("");
+    $("b-home").onclick = () => go(homepage());
+    $("b-menu").onclick = () => { const m = $("b-menu-box"); m.hidden = !m.hidden; if (!m.hidden) paintMenu(); };
     $("b-mark").onclick = () => {
       if (!cur) return;
-      marks = marks.includes(cur) ? marks.filter((m) => m !== cur) : [cur, ...marks].slice(0, 100);
+      marks = marks.includes(cur) ? marks.filter((m) => m !== cur) : [cur, ...marks].slice(0, 500);
       save(MARKS, marks); paintBar();
     };
     $("b-side").onclick = () => $("b-body").classList.toggle("noinfo");
@@ -108,6 +125,138 @@
     const w = $("b-win");
     w.disabled = !winPath || !httpBase;
     w.onclick = () => invoke("open_content", { url: httpBase + winPath, title: cur || "Browser" }).catch((e) => alert(String(e)));
+    paintTabs();
+  }
+
+  // ---------- tabs ----------
+  const tabLabel = (a) => !a || a === "home" ? "Home" : a.length > 22 ? a.slice(0, 20) + "…" : a;
+  function paintTabs() {
+    const bar = $("b-tabs");
+    if (!bar) return;
+    tabs[act].cur = cur;
+    bar.replaceChildren(...tabs.map((t, i) => h("span", { class: "b-tab" + (i === act ? " on" : "") + (t.priv ? " priv" : "") },
+      h("button", { class: "b-tab-go", title: (t.priv ? "Private: " : "") + (t.cur || "Home"), onclick: () => useTab(i) }, (t.priv ? "🕶 " : "") + tabLabel(t.cur)),
+      h("button", { class: "b-tab-x", title: "Close the tab", "aria-label": "Close the tab", onclick: () => closeTab(i) }, "×"))),
+      h("button", { class: "b-tab-new", title: "New tab", "aria-label": "New tab", onclick: () => newTab(false) }, "+"));
+  }
+  function saveTab() { const t = tabs[act]; t.cur = cur; t.back = back.slice(); t.fwd = fwd.slice(); }
+  function loadTab(i) {
+    act = i;
+    const t = tabs[i];
+    back.length = 0; back.push(...t.back); fwd.length = 0; fwd.push(...t.fwd);
+    return show(t.cur == null ? (t.priv ? "" : homepage()) : t.cur);
+  }
+  function useTab(i) { if (i !== act && tabs[i]) { saveTab(); loadTab(i); } }
+  function newTab(priv) { saveTab(); tabs.push({ cur: null, back: [], fwd: [], priv: !!priv }); loadTab(tabs.length - 1); }
+  function closeTab(i) {
+    saveTab();
+    if (tabs.length === 1) tabs[0] = { cur: null, back: [], fwd: [], priv: false };
+    else tabs.splice(i, 1);
+    if (i < act) { act--; paintTabs(); return; }
+    if (i > act) { paintTabs(); return; }
+    loadTab(Math.min(i, tabs.length - 1));
+  }
+
+  // ---------- the menu: history, bookmarks, homepage, share, new tabs ----------
+  function paintMenu() {
+    const m = $("b-menu-box");
+    const item = (label, fn, disabled) => h("button", { class: "b-menu-item", disabled: !!disabled, onclick: () => { m.hidden = true; fn(); } }, label);
+    const here = cur && !PAGES.has(cur) && cur !== "home";
+    const hp = homepage();
+    m.replaceChildren(
+      item("History", () => go("history")),
+      item("Bookmarks", () => go("bookmarks")),
+      item("New tab", () => newTab(false)),
+      item("New private tab (no history)", () => newTab(true)),
+      item("Share this page", share, !here),
+      item(hp && hp === cur ? "This page is the homepage" : "Make this page the homepage", () => { try { localStorage.setItem(HOMEPAGE, cur); } catch { /* private */ } }, !here || hp === cur),
+      item("Use the built-in Home as homepage", () => { try { localStorage.removeItem(HOMEPAGE); } catch { /* private */ } }, !hp));
+  }
+  function share() {
+    if (!cur || PAGES.has(cur)) return;
+    const link = `arcade://${cur}`;
+    const q = typeof qrImg === "function" ? qrImg(link) : null;
+    $("b-body")?.classList.remove("noinfo");
+    $("b-info").prepend(h("div", { class: "b-share" }, h("h4", {}, "Share this page"), h("div", { class: "mono b-share-link" }, link),
+      h("button", { class: "small", onclick: () => navigator.clipboard?.writeText(link).catch(() => {}) }, "Copy the link"), q || "",
+      h("p", { class: "faint" }, "Anyone with an arcade opens it in the Browser: the name is looked up on the chains their arcade reads.")));
+  }
+
+  // ---------- History and Bookmarks pages ----------
+  const siteOf = (a) => String(a || "").replace(/^[a-z0-9]+:/i, "").split("/")[0].toLowerCase();
+  function historyPage(view, info) {
+    info.replaceChildren(h("h3", {}, "History"), h("p", { class: "faint" }, "Kept in this browser only. Private tabs add nothing here."));
+    const clear = (keep) => { seen = seen.filter(keep); save(SEEN, seen); historyPage(view, info); };
+    const now = Date.now();
+    view.replaceChildren(h("div", { class: "b-home" }, h("h2", { class: "x-h2" }, "History"),
+      h("div", { class: "row" },
+        h("button", { onclick: () => clear((x) => (x.at || 0) < now - 3600e3) }, "Clear the last hour"),
+        h("button", { onclick: () => clear((x) => (x.at || 0) < now - 86400e3) }, "Clear the last day"),
+        h("button", { onclick: () => { if (confirm("Clear all of the history?")) clear(() => false); } }, "Clear all")),
+      seen.length ? h("div", { class: "b-hist" }, ...seen.map((x) => h("div", { class: "b-hist-row" },
+        h("span", { class: "faint" }, x.at ? new Date(x.at).toLocaleString() : ""),
+        h("span", { class: "link mono", onclick: () => go(x.a) }, x.a), x.t ? h("span", { class: "faint" }, x.t) : "",
+        h("button", { class: "small", title: "Forget every visit to this site", onclick: () => clear((y) => siteOf(y.a) !== siteOf(x.a)) }, "Forget this site"))))
+        : note("Nothing visited yet.")));
+  }
+  function marksPage(view, info) {
+    info.replaceChildren(h("h3", {}, "Bookmarks"), h("p", { class: "faint" }, "Kept in this browser only. Export them to take them to another."));
+    const meta = (a) => markMeta[a] || {};
+    const keep = () => { save(MARKS, marks); save(MARKMETA, markMeta); save(FOLDERS, folders); };
+    const setFolder = (a, f) => { markMeta[a] = { ...meta(a), folder: f }; keep(); };
+    const redraw = () => marksPage(view, info);
+    const groups = ["", ...folders];
+    const folderSel = (a) => h("select", { "aria-label": "Folder", onchange: (e) => { setFolder(a, e.target.value); redraw(); } },
+      ...groups.map((f) => h("option", { value: f, selected: (meta(a).folder || "") === f }, f || "No folder")));
+    const rowOf = (a) => h("div", { class: "b-hist-row" }, h("span", { class: "link mono", onclick: () => go(a) }, a), folderSel(a),
+      h("button", { class: "small", onclick: () => { marks = marks.filter((m) => m !== a); delete markMeta[a]; keep(); redraw(); } }, "Remove"));
+    const sections = groups.map((f) => {
+      const list = marks.filter((a) => (meta(a).folder || "") === f);
+      if (!list.length && !f) return "";
+      return h("div", { class: "b-places" }, h("h3", {}, f || "No folder", f ? h("button", { class: "small", onclick: () => {
+        folders = folders.filter((x) => x !== f);
+        for (const a of marks) if (meta(a).folder === f) markMeta[a] = { ...meta(a), folder: "" };
+        keep(); redraw();
+      } }, "Delete the folder") : ""), ...(list.length ? list.map(rowOf) : [h("div", { class: "faint" }, "Empty.")]));
+    });
+    const newF = h("input", { placeholder: "New folder", class: "b-filter", "aria-label": "New folder" });
+    const io = h("textarea", { rows: 6, class: "b-io", placeholder: "Export puts your bookmarks here as text; paste bookmarks here and press Import." });
+    const doImport = () => {
+      try {
+        const d = JSON.parse(io.value);
+        for (const f of d.folders || []) if (typeof f === "string" && f.trim() && !folders.includes(f.trim())) folders.push(f.trim());
+        for (const m of d.marks || []) {
+          const a = typeof m === "string" ? m : m && m.a;
+          if (typeof a !== "string" || !a.trim()) continue;
+          if (!marks.includes(a)) marks.push(a);
+          if (m && typeof m.folder === "string" && m.folder) { markMeta[a] = { ...meta(a), folder: m.folder }; if (!folders.includes(m.folder)) folders.push(m.folder); }
+        }
+        marks = marks.slice(0, 500);
+        keep(); redraw();
+      } catch (e) { alert(`Those aren't bookmarks: ${e.message || e}`); }
+    };
+    view.replaceChildren(h("div", { class: "b-home" }, h("h2", { class: "x-h2" }, "Bookmarks"),
+      h("div", { class: "row" }, newF, h("button", { onclick: () => { const n = newF.value.trim(); if (n && !folders.includes(n)) { folders.push(n); keep(); } redraw(); } }, "Add a folder")),
+      ...(marks.length || folders.length ? sections : [note("None yet: ☆ in the bar keeps a page here.")]),
+      h("h3", {}, "Export and import"),
+      h("div", { class: "row" },
+        h("button", { onclick: () => { io.value = JSON.stringify({ arcade_bookmarks: 1, folders, marks: marks.map((a) => ({ a, folder: meta(a).folder || "" })) }, null, 1); io.select(); } }, "Export"),
+        h("button", { onclick: doImport }, "Import")),
+      io));
+  }
+
+  // A site's earlier deploys: the newest is the site; an earlier one opens in place from /lib/<chain>/~<deploy>/.
+  function versions(r, view) {
+    const list = (r.history || []).filter((x) => x.kind === "deploy" && x.id);
+    if (list.length < 2) return "";
+    const sel = h("select", { "aria-label": "Version", onchange: (e) => {
+      const i = Number(e.target.value);
+      if (i === 0) { show(cur, true); return; }
+      const x = list[i];
+      view.replaceChildren(h("div", { class: "b-old" }, `An earlier version: deploy ${shortId(x.id)}${x.h ? `, block ${fmtN(x.h)}` : ""}. The newest is the site.`),
+        frame(`/lib/${encodeURIComponent(r.chain || "")}/~${x.id}/`, `${r.name} (an earlier version)`));
+    } }, ...list.map((x, i) => h("option", { value: i }, i === 0 ? "Newest" : `${shortId(x.id)}${x.h ? ` · block ${fmtN(x.h)}` : ""}`)));
+    return row("Version", sel);
   }
 
   // ---------- going somewhere ----------
@@ -134,7 +283,11 @@
     info.replaceChildren();
     try {
       let m;
+      const tr = $("b-trust");
+      if (tr) { tr.className = "b-trust"; tr.title = ""; }
       if (!addr || addr === "home") await home(view, info, stale);
+      else if (addr === "history") historyPage(view, info);
+      else if (addr === "bookmarks") marksPage(view, info);
       else if (addr.startsWith("@")) { openExplorer("tag", addr.slice(1)); view.replaceChildren(note(`${addr} opened in the Explorer.`)); }
       else if (IID.test(addr)) await inscription(addr.toLowerCase(), null, view, info, stale);
       else if ((m = addr.match(/^all:(.+)$/i))) await everyChain(m[1].trim(), view, info, stale);
@@ -153,7 +306,8 @@
   const note = (text, cls) => h("div", { class: "x-empty" + (cls ? " " + cls : "") }, text);
   function remember(addr, title) {
     if (quietSeq === seq) return;   // a page's own redirect at load: not a place the user went
-    seen = [{ a: addr, t: title || "", at: Date.now() }, ...seen.filter((s) => s.a !== addr)].slice(0, 30);
+    if (tabs[act]?.priv) return;    // a private tab keeps no history
+    seen = [{ a: addr, t: title || "", at: Date.now() }, ...seen.filter((s) => s.a !== addr)].slice(0, 500);
     save(SEEN, seen);
   }
   // The page itself: sandboxed as the Explorer runs an inscription (scripts only, an opaque origin, only /content/).
@@ -217,6 +371,7 @@
       row("Deploy", r.deploy ? h("span", {}, ilink(r.deploy, ck), (r.history || []).filter((x) => x.kind !== "moved").length > 1 ? ` · ${r.history.filter((x) => x.kind !== "moved").length} deploys so far` : "") : ""),
       row("This page", r.inscription ? ilink(r.inscription, ck) : r.kind ? h("span", {}, r.kind === "app" ? "an App Store app" : r.kind === "deploy" ? "a file of its deploy" : r.kind === "mirror" ? "a live mirror" : r.kind === "text" ? "text in the record" : "HTML in the record") : ""),
       r.inscription ? row("Bytes", trust(r.inscription)) : "",
+      versions(r, view),
       piecesBox(r.inscription || r.deploy || r.page, ck, stale),
       pages.length ? h("div", { class: "b-pages" }, h("div", { class: "faint" }, "Other pages"), ...pages.map((p) => h("span", { class: "link mono", onclick: () => go(`${ck ? ck + ":" : ""}${r.name}${p === "/" ? "" : p}`) }, p))) : "",
       r.name ? h("button", { class: "small", onclick: explorerAt("name", r.name, ck) }, "Name in the Explorer") : "",
@@ -534,6 +689,14 @@
       if (stale()) return;
       const list = p.pieces || [];
       const missing = list.filter((x) => x.missing).length;
+      // The page's trust colour from its pieces (feedback: colours, not refusals): green when every piece was read
+      // from its chain here, yellow when some came only from the mesh (one source), grey when some couldn't be had.
+      const level = missing ? "grey" : list.every((x) => x.vouched === "chain") ? "green" : "yellow";
+      const tr = $("b-trust");
+      if (tr) {
+        tr.className = `b-trust ${level}`;
+        tr.title = level === "green" ? "Every piece read from its chain here" : level === "yellow" ? "Some pieces only from arcades on the mesh (one source)" : "Some pieces couldn't be had here or on the mesh";
+      }
       const rows = h("div", { class: "b-piece-list", hidden: true }, ...list.map((x) => h("div", { class: "b-piece", style: `padding-left:${x.depth * 12}px` },
         ilink(x.id, ck), " ", h("span", { class: "faint" }, x.missing ? "not found here" : `${x.content_type || "?"} · ${fmtN(x.bytes)} bytes${x.vouched === "mesh" ? " · from the mesh" : ""}`))));
       const open = h("button", { class: "small", onclick: () => { rows.hidden = !rows.hidden; } }, `Built from ${fmtN(list.length)} inscription${list.length === 1 ? "" : "s"}${p.capped ? "+" : ""} → see them in Explorer`);
@@ -711,7 +874,8 @@
     go(next);
   });
 
-  // Opening the tab: home the first time, else where it was. Others open it at an address with window.arcadeBrowse.go.
-  document.querySelector('nav button[data-tab="browse"]')?.addEventListener("click", () => { if (cur === null) go(""); });
+  // Opening the tab: the homepage the first time (the built-in Home unless one is set), else where it was. Others open
+  // it at an address with window.arcadeBrowse.go.
+  document.querySelector('nav button[data-tab="browse"]')?.addEventListener("click", () => { if (cur === null) go(homepage()); });
   window.arcadeBrowse = { drawItem, go: (addr) => { document.querySelector('nav button[data-tab="browse"]')?.click(); return go(addr); } };
 })();
