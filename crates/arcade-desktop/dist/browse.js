@@ -799,10 +799,10 @@
     const apps = h("div", { class: "b-grid b-apps" }, ...STARTER_APPS.map(([name, title, what]) =>
       h("button", { class: "b-card", onclick: () => go(`dgbtest:${name}`) }, h("b", {}, title), h("span", { class: "mono faint" }, name), h("span", { class: "faint" }, what))));
     view.replaceChildren(h("div", { class: "b-home" },
-      h("h2", { class: "x-h2" }, "Sites on chain names", count),
+      h("h2", { class: "x-h2" }, "Apps and sites on chain names"),
       h("p", { class: "b-motto" }, "Explorer shows the pieces. Browser shows what they build."),
       h("h3", {}, "Apps"), apps,
-      h("h3", {}, "Every site"),
+      h("h3", {}, "Every site", count),
       h("p", { class: "faint" }, "Every name with a site, on every chain this arcade reads or asks on the mesh, newest first. A site's pages are inscriptions; an app among them loads its other parts from the chain too."),
       filter, grid, more));
     grid.replaceChildren(h("div", { class: "x-empty x-loading" }, "Asking every chain for its sites…"));
