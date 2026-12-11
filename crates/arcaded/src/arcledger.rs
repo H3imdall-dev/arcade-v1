@@ -1228,7 +1228,7 @@ fn directory_card(node: &Node, h: &[u8]) -> Option<Value> {
     let mut v = card(node, c, &arc_addr);
     v["key"] = json!(hex::encode(h));
     if !v["profile"].is_null() || !v["tag"].is_null() {
-        v["home"] = json!({"chain": p.name, "key": p.key, "via": if v["profile"].is_null() { "@tag" } else { "A://" }});
+        v["home"] = json!({"chain": p.name, "key": p.key, "via": if v["profile"].is_null() { "@tag" } else { "A://" }, "address": arc_addr});
         return Some(v);
     }
     for cp in ledger_chains(node) {
@@ -1250,14 +1250,15 @@ fn directory_card(node: &Node, h: &[u8]) -> Option<Value> {
         pv.insert("a".into(), json!({cp.key: a}));
         v["profile"] = Value::Object(pv);
         v["other_tag"] = json!(tag);
-        v["home"] = json!({"chain": cp.name, "key": cp.key, "via": if prof.is_some() { "profile" } else { "@tag" }});
+        // `address` (on the home chain) is the one whose tag or profile that ledger holds; `v["address"]` stays the ARCADE one.
+        v["home"] = json!({"chain": cp.name, "key": cp.key, "via": if prof.is_some() { "profile" } else { "@tag" }, "address": a});
         return Some(v);
     }
     let doge = crate::chains::find("doge")?;
     let da = arcade_ledger::address::base58check(doge.p2pkh_version, h);
     let name = crate::dproto::handle_of(node, &da)?;
     v["profile"] = json!({"n": name, "a": {"doge": da}});
-    v["home"] = json!({"chain": "Dogecoin", "key": "doge", "via": "DogeFeed"});
+    v["home"] = json!({"chain": "Dogecoin", "key": "doge", "via": "DogeFeed", "address": da});
     Some(v)
 }
 

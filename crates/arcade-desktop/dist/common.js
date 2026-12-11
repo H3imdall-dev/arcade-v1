@@ -412,9 +412,19 @@ window.addEventListener("load", paintChainColour);
 // your contacts, then everyone holding an @tag on ARCADE (a.directory, A to Z, a page at a time), or those matching
 // a search (a.search). Each shows the wallet they published for the coin being sent (proven on ARCADE, or their tag's
 // own chain); a click puts that address in the box. Someone with no wallet published for that coin is shown greyed.
+// The address to pay on chain k: on the card's home chain, the one whose @tag or profile that chain holds (home.address;
+// card.address is always the ARCADE one), else a wallet it has proven it holds. A card from an arcade before home.address
+// was sent: its ARCADE home is card.address; another chain's home is profile.a[k], which that arcade worked out from the
+// same key (never a profile's own unproven list).
 function bookAddr(card, k) {
   if (!card) return "";
-  if (card.home && card.home.key === k && card.address) return card.address;
+  const home = card.home;
+  if (home && home.key === k) {
+    if (home.address) return home.address;
+    const other = "other_tag" in card || home.via === "profile" || home.via === "DogeFeed";
+    const a = other ? card.profile && card.profile.a && card.profile.a[k] : card.address;
+    if (a) return a;
+  }
   const w = (card.wallets || []).find((x) => x.coin === k && x.verified !== false);
   return w ? w.address : "";
 }
@@ -443,9 +453,14 @@ async function openBook(input, k, closed) {
   const row = (card, mark) => {
     const a = bookAddr(card, k);
     const name = card.profile && (card.profile.n || card.profile.name);
+    // Bold only what the chain proves: the ARCADE @tag, the @tag on the card's home ledger, or a DogeFeed handle (a
+    // winning name the address holds). A profile's name is free text anyone can write, so it is shown plain beside it.
+    const tag = card.tag || card.other_tag;
+    const proven = tag ? "@" + tag : card.home && card.home.via === "DogeFeed" && name ? name : "";
+    const plain = name && name !== proven && name !== tag ? name : "";
     return h("button", { class: "tagpick-row book-row" + (a ? "" : " none"), disabled: !a, onclick: () => a && pick(a), title: a || `No ${tick} wallet published` },
-      h("b", {}, card.tag ? "@" + card.tag : (name || (card.address || "").slice(0, 12) + "…")), mark ? h("span", { class: "pill" }, mark) : "", " ",
-      name && card.tag && name !== card.tag ? h("span", {}, name + " ") : "",
+      h("b", {}, proven || (card.address || "").slice(0, 12) + "…"), mark ? h("span", { class: "pill" }, mark) : "", " ",
+      plain ? h("span", {}, plain + " ") : "",
       h("span", { class: "s" }, a ? `${tick} ${a.slice(0, 10)}…${a.slice(-6)}` : `no ${tick} wallet published`));
   };
   const pop = h("div", { class: "tagpick book-pop", role: "dialog", "aria-label": "Address book",
