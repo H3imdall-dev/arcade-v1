@@ -350,8 +350,10 @@ pub fn start(node: &Arc<Node>, key: &str, id: &str) -> Result<Value, String> {
     };
     let src = node.chain.own_path(c);
     let total = std::fs::metadata(&src).map(|m| m.len()).map_err(|_| format!("{} has no file of its own to move", p.name))?;
-    // A compacted copy holds only the live pages.
-    let need = if compact { node.chain.live_bytes(c).unwrap_or(total) } else { total };
+    // A compacted copy holds only the live pages. The chain's index files and journal files are copied beside it
+    // (ChainDb::relocate) before the old ones go, so they count too.
+    let beside = node.chain.journal_files_bytes(c) + crate::initsync::dir_bytes(&node.chain.own_dir(c).join(arcade_chaindb::ixset::DIR));
+    let need = if compact { node.chain.live_bytes(c).unwrap_or(total) } else { total } + beside;
     let dest_drive = to.clone().unwrap_or_else(|| node.home.clone());
     let probe = dest_drive.ancestors().find(|a| a.exists()).unwrap_or(Path::new("/")).to_path_buf();
     let free = free_bytes(&probe).map(|f| f.0).unwrap_or(0);

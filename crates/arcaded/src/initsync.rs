@@ -877,7 +877,7 @@ fn build_here(node: &Arc<Node>, run: &ChainRun, tail: u32) -> arcade_store::Resu
 }
 
 /// Bytes in the files of a folder (and its folders).
-fn dir_bytes(dir: &std::path::Path) -> u64 {
+pub(crate) fn dir_bytes(dir: &std::path::Path) -> u64 {
     std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()

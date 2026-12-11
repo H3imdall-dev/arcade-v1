@@ -128,6 +128,8 @@ struct View {
     files: Vec<(u8, u64)>,
     db_file: u64,
     live: u64,
+    /// The chain's index folder: copied with the file when it is moved or compacted.
+    index_files: u64,
     sealed: u64,
     tip: u64,
     best: u64,
@@ -381,6 +383,7 @@ fn pass(node: &Arc<Node>) {
         }
         v.db_file = node.chain.file_bytes(c);
         v.live = node.chain.live_bytes(c).unwrap_or(0);
+        v.index_files = crate::initsync::dir_bytes(&node.chain.own_dir(c).join(arcade_chaindb::ixset::DIR));
         v.sealed = replicas.iter().filter(|r| r.chain == key).map(|r| r.bytes).sum();
         v.blocks_wait = crate::arcseg::blocks_held(node, c);
         v.left = install_left(node, key, &run.indexes, v.db_file);
@@ -564,8 +567,10 @@ fn compact_check(f: &mut Flow, node: &Node, key: &str, v: &View, auto: bool, sta
         }
     }
     let free = f.drives.get(&v.drive).map(|d| d.free).unwrap_or(0);
-    if free < v.live + COMPACT_ROOM + floor(node) {
-        return format!("{:.1} GB of free pages inside the file, but the drive has {:.1} GB free and the compacted copy needs about {:.1} GB: waiting for room", gb(inside), gb(free), gb(v.live + COMPACT_ROOM));
+    // The copy is the live pages, and the journal and index files copied beside it (ChainDb::relocate).
+    let copy = v.live + v.files.iter().map(|x| x.1).sum::<u64>() + v.index_files;
+    if free < copy + COMPACT_ROOM + floor(node) {
+        return format!("{:.1} GB of free pages inside the file, but the drive has {:.1} GB free and the compacted copy needs about {:.1} GB: waiting for room", gb(inside), gb(free), gb(copy + COMPACT_ROOM));
     }
     // Not in the middle of sealing one of its segments: the next pass.
     if crate::arcseal::sealing().is_some_and(|s| s.0.starts_with(&format!("{key} "))) {
