@@ -182,6 +182,8 @@ fn asked_etching(node: &Node, p: &ChainParams, tip: u32, req: &Value) -> Result<
 pub fn etch(node: &Node, req: &Value) -> Result<Value, String> {
     let (p, _, tip) = doge_here(node, s(req, "chain").as_deref())?;
     let a = asked_etching(node, p, tip, req)?;
+    let name = a.e.dune.map(dunes::dune_name).unwrap_or_default();
+    etch_free_here(&load(node), p.key, &name)?;
     let script = dunes::etch_script(&a.e);
     if script.len() > MAX_OP_RETURN_RELAY {
         return Err(format!("this etching's dunestone is {} bytes and Dogecoin nodes relay at most {MAX_OP_RETURN_RELAY}: shorten the name, or leave out a mint window", script.len()));
@@ -205,11 +207,13 @@ pub fn etch(node: &Node, req: &Value) -> Result<Value, String> {
     });
     if req["send"] == true {
         let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        // Again under the gate: two etchings of one name asked at once both passed the check above.
+        etch_free_here(&load(node), p.key, &name)?;
         crate::receipts::signed(node, p.key, &tx.txid);
         let txid = crate::swaps::send(node, p, &tx)?;
         v["txid"] = json!(txid);
         v["sent"] = json!(true);
-        let job = json!({"id": format!("etch-{txid}"), "kind": "dune-etch", "chain": p.key, "spaced_name": a.spaced, "at": now(),
+        let job = json!({"id": format!("etch-{txid}"), "kind": "dune-etch", "chain": p.key, "spaced_name": a.spaced, "name": name, "at": now(),
                          "txs": [{"txid": txid, "raw": hex::encode(&tx.raw), "sent_at": now()}], "state": "sent", "total": 1});
         save_job(node, job);
         let _ = node.app.event("wallet", &format!("etched dune {} on {} ({txid})", a.spaced, p.name));
@@ -333,13 +337,7 @@ pub fn mint(node: &Node, req: &Value) -> Result<Value, String> {
     if total > MOST_MINTS {
         return Err(format!("at most {MOST_MINTS} mints in one go"));
     }
-    let pending = pending_mints(node, p.key, id);
-    if let Some(l) = left {
-        let free = l.saturating_sub(pending as u128);
-        if total as u128 > free {
-            return Err(format!("{spaced} has {free} mints left{}: ask for at most that many", if pending > 0 { format!(" (besides {pending} of yours on their way)") } else { String::new() }));
-        }
-    }
+    mints_fit(left, pending_mints(node, p.key, id), total, &spaced)?;
     let need = per_mint_value(node, p, &sk, &own, id, amount)?;
     let div = e.divisibility;
     let mut v = json!({
@@ -363,6 +361,8 @@ pub fn mint(node: &Node, req: &Value) -> Result<Value, String> {
         v["how"] = json!("one transaction");
         if req["send"] == true {
             let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+            // Again under the gate, where jobs are saved: two mints asked at once both passed the check above.
+            mints_fit(left, pending_mints(node, p.key, id), total, &spaced)?;
             crate::receipts::signed(node, p.key, &tx.txid);
             let txid = crate::swaps::send(node, p, &tx)?;
             v["txid"] = json!(txid);
@@ -389,6 +389,7 @@ pub fn mint(node: &Node, req: &Value) -> Result<Value, String> {
     v["split_txid"] = json!(split.txid.to_hex());
     if req["send"] == true {
         let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        mints_fit(left, pending_mints(node, p.key, id), total, &spaced)?;
         crate::receipts::signed(node, p.key, &split.txid);
         let txid = crate::swaps::send(node, p, &split)?;
         let ops: Vec<OutPoint> = (0..total as u32).map(|vout| OutPoint { txid: split.txid, vout }).collect();
@@ -453,6 +454,30 @@ fn pending_mints(node: &Node, chain: &str, id: u128) -> u64 {
         .filter(|j| j["chain"] == chain && j["kind"] == "dune-mint" && j["dune"] == idt.as_str() && j["done"] != true)
         .map(|j| j["slots"].as_array().map(|s| s.iter().filter(|x| x["confirmed"] != true && x["skipped"] != true).count() as u64).unwrap_or(0))
         .sum()
+}
+
+/// Whether `total` more mints fit the `left` the dune's cap allows, besides the `pending` of this wallet's on their way.
+fn mints_fit(left: Option<u128>, pending: u64, total: u64, spaced: &str) -> Result<(), String> {
+    if let Some(l) = left {
+        let free = l.saturating_sub(pending as u128);
+        if total as u128 > free {
+            return Err(format!("{spaced} has {free} mints left{}: ask for at most that many", if pending > 0 { format!(" (besides {pending} of yours on their way)") } else { String::new() }));
+        }
+    }
+    Ok(())
+}
+
+/// Refused when this wallet has an etching of the same name (no spacers) on `chain` not in a block yet: the name
+/// check reads blocks only, so a second etching would pay for a name the first one takes.
+fn etch_free_here(jobs: &[Value], chain: &str, name: &str) -> Result<(), String> {
+    let same = |j: &Value| {
+        let n = j["name"].as_str().map(String::from).unwrap_or_else(|| j["spaced_name"].as_str().unwrap_or("").replace('•', ""));
+        n == name
+    };
+    match jobs.iter().find(|j| j["chain"] == chain && j["kind"] == "dune-etch" && j["done"] != true && same(j)) {
+        Some(j) => Err(format!("an etching of {} from this wallet is on its way ({}): wait for its block under Jobs", j["spaced_name"].as_str().unwrap_or(name), j["txs"][0]["txid"].as_str().unwrap_or("?"))),
+        None => Ok(()),
+    }
 }
 
 fn confirmed(node: &Node, p: &ChainParams, txid: &str) -> bool {
@@ -661,5 +686,38 @@ pub fn run(node: Arc<Node>) {
         if load(&node).iter().any(|j| j["done"] != true) {
             pass(&node);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A second etching of a name this wallet's first etching hasn't got into a block yet is refused, by its name
+    /// with or without spacers (jobs saved before the name was kept are read by their spaced name); a done one, another
+    /// chain or another name is not in the way.
+    #[test]
+    fn an_unfinished_etching_holds_its_name() {
+        let jobs = vec![
+            json!({"kind": "dune-etch", "chain": "doge", "spaced_name": "DOGE•TO•THE•MOON", "txs": [{"txid": "aa"}], "state": "sent"}),
+            json!({"kind": "dune-etch", "chain": "doge", "spaced_name": "OLD•ONE", "name": "OLDONE", "done": true}),
+        ];
+        assert!(etch_free_here(&jobs, "doge", "DOGETOTHEMOON").unwrap_err().contains("aa"));
+        assert!(etch_free_here(&jobs, "doge", "OLDONE").is_ok());
+        assert!(etch_free_here(&jobs, "doge", "OTHERNAME").is_ok());
+        assert!(etch_free_here(&jobs, "dogetest", "DOGETOTHEMOON").is_ok());
+        let named = vec![json!({"kind": "dune-etch", "chain": "doge", "spaced_name": "A•B", "name": "AB"})];
+        assert!(etch_free_here(&named, "doge", "AB").is_err());
+    }
+
+    /// The cap counts this wallet's mints on their way: no cap is always room, and a cap is shared between them.
+    #[test]
+    fn mints_on_their_way_count_against_the_cap() {
+        assert!(mints_fit(None, 5, 2_000, "X").is_ok());
+        assert!(mints_fit(Some(10), 0, 10, "X").is_ok());
+        assert!(mints_fit(Some(10), 4, 6, "X").is_ok());
+        let e = mints_fit(Some(10), 4, 7, "X").unwrap_err();
+        assert!(e.contains("6 mints left") && e.contains("besides 4"), "{e}");
+        assert!(mints_fit(Some(3), 5, 1, "X").is_err());
     }
 }

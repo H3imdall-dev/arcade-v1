@@ -1455,14 +1455,20 @@ const INSC = (() => {
       review.replaceChildren(h("p", { class: "insc-hint" }, "Building the etching…"));
       try {
         const e = await api("dunes.etch", req());
-        const go = h("button", { class: "primary" }, "Etch");
+        // One client_ref for this etching, made once and sent again on a retry: a retry after a timeout answers the
+        // first send and nothing is signed twice (receipts.rs).
+        const ref = `ui-etch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`, sent = { ...req(), send: true, client_ref: ref };
+        const go = h("button", { class: "primary" }, "Etch"), fail = h("p", { class: "msg bad", hidden: true });
         go.onclick = async () => {
           if (go.dataset.sure !== "1") { go.dataset.sure = "1"; go.textContent = `Yes, etch ${e.spaced_name} for ${coins(e.cost, "doge")} (real DOGE)`; return; }
-          go.disabled = true;
+          go.disabled = true; fail.hidden = true;
           try {
-            const s = await api("dunes.etch", { ...req(), send: true });
+            const s = await api("dunes.etch", sent);
             review.replaceChildren(h("p", { class: "msg ok" }, `Sent: ${s.spaced_name} (${s.txid}). It counts once a block holds it; follow it under Jobs.`));
-          } catch (x) { review.replaceChildren(h("p", { class: "msg bad" }, x.message)); }
+          } catch (x) {
+            fail.hidden = false; fail.replaceChildren(`${x.message} `, h("span", { class: "insc-hint" }, "Etch again to retry this same etching: it is never sent twice."));
+            go.disabled = false;
+          }
         };
         review.replaceChildren(h("div", { class: "k" }, "Review"),
           h("table", { class: "insc-cost" },
@@ -1471,7 +1477,7 @@ const INSC = (() => {
               ["Dunestone", `${e.dunestone_bytes} bytes (Dogecoin relays up to 83)`], ["Network fee", coins(e.fee, "doge")],
               ["The coin it sits on", coins(e.postage, "doge")], ["Total", coins(e.cost, "doge")]].map(([a, b]) => h("tr", {}, h("td", {}, a), h("td", {}, String(b))))),
           h("p", { class: "note warn" }, h("strong", {}, "Dogecoin is a mainnet: this spends real DOGE, and the etching is permanent. "), e.note || ""),
-          h("div", { class: "row" }, go));
+          fail, h("div", { class: "row" }, go));
       } catch (x) { review.replaceChildren(h("p", { class: "msg bad" }, x.message)); }
     };
     total();
@@ -1522,14 +1528,19 @@ const INSC = (() => {
         review.replaceChildren(h("p", { class: "insc-hint" }, "Building the mints…"));
         try {
           const m = await api("dunes.mint", req());
-          const go = h("button", { class: "primary" }, `Mint ${m.mints}`);
+          // One client_ref for these mints, made once and sent again on a retry (as the etching's).
+          const ref = `ui-dmint-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`, sent = { ...req(), send: true, client_ref: ref };
+          const go = h("button", { class: "primary" }, `Mint ${m.mints}`), fail = h("p", { class: "msg bad", hidden: true });
           go.onclick = async () => {
             if (go.dataset.sure !== "1") { go.dataset.sure = "1"; go.textContent = `Yes, mint ${m.mints} for ${coins(m.cost, "doge")} (real DOGE)`; return; }
-            go.disabled = true;
+            go.disabled = true; fail.hidden = true;
             try {
-              const s = await api("dunes.mint", { ...req(), send: true });
+              const s = await api("dunes.mint", sent);
               review.replaceChildren(h("p", { class: "msg ok" }, `Started: ${s.mints} mint${s.mints === 1 ? "" : "s"} of ${s.spaced_name}. Follow it under Jobs.`));
-            } catch (x) { review.replaceChildren(h("p", { class: "msg bad" }, x.message)); }
+            } catch (x) {
+              fail.hidden = false; fail.replaceChildren(`${x.message} `, h("span", { class: "insc-hint" }, "Mint again to retry these same mints: they are never sent twice."));
+              go.disabled = false;
+            }
           };
           review.replaceChildren(h("div", { class: "k" }, "Review"),
             h("table", { class: "insc-cost" },
@@ -1538,7 +1549,7 @@ const INSC = (() => {
                 ["The coins they sit on", coins(Number(m.postage) * Number(m.mints), "doge")], ["Total", coins(m.cost, "doge")]].map(([a, b]) => h("tr", {}, h("td", {}, a), h("td", {}, String(b))))),
             h("p", { class: "insc-hint" }, m.how),
             h("p", { class: "note warn" }, h("strong", {}, "Dogecoin is a mainnet: this spends real DOGE. "), "If others mint the last ones first, the arcade sends only the mints still left and your coins for the rest stay in your wallet."),
-            h("div", { class: "row" }, go));
+            fail, h("div", { class: "row" }, go));
         } catch (x) { review.replaceChildren(h("p", { class: "msg bad" }, x.message)); }
       };
       pick.hidden = false;
