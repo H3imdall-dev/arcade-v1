@@ -28,6 +28,8 @@
   const tabs = [{ cur: null, back: [], fwd: [], priv: false }];
   let act = 0;
   const PAGES = new Set(["history", "bookmarks"]);
+  // The inscription the shown site is served from (its page, deploy or record) and its chain: what Report marks.
+  let pageRoot = null;
   const back = [], fwd = [];
   let cur = null, httpBase = null, built = false, dir = null, dirAt = 0, seq = 0;
   // A page that asks to go somewhere else as it loads (postMessage arcadeBrowse within a second of its load, no click
@@ -169,8 +171,19 @@
       item("New tab", () => newTab(false)),
       item("New private tab (no history)", () => newTab(true)),
       item("Share this page", share, !here),
+      item("Report this page (mark it sensitive)", report, !here || !pageRoot),
       item(hp && hp === cur ? "This page is the homepage" : "Make this page the homepage", () => { try { localStorage.setItem(HOMEPAGE, cur); } catch { /* private */ } }, !here || hp === cur),
       item("Use the built-in Home as homepage", () => { try { localStorage.removeItem(HOMEPAGE); } catch { /* private */ } }, !hp));
+  }
+  // Report: this arcade marks the page's inscription sensitive (screening.mark: covered behind click-to-show here, and
+  // other arcades are told), the same as the Explorer's screening mark. Nothing is blocked.
+  async function report() {
+    if (!pageRoot) return;
+    if (!confirm(`Mark ${cur} as sensitive? It is covered behind click-to-show here, and other arcades are told.`)) return;
+    const say = (t, cls) => $("b-info").prepend(h("p", { class: "note" + (cls ? " " + cls : "") }, t));
+    $("b-body")?.classList.remove("noinfo");
+    try { await api("screening.mark", { path: `/ord/${pageRoot.ck}/${pageRoot.id}` }); say("Marked sensitive. Screening covers it here and tells other arcades."); }
+    catch (e) { say(`Not marked: ${e.message || e}`, "warn"); }
   }
   function share() {
     if (!cur || PAGES.has(cur)) return;
@@ -285,6 +298,7 @@
       let m;
       const tr = $("b-trust");
       if (tr) { tr.className = "b-trust"; tr.title = ""; }
+      pageRoot = null;
       if (!addr || addr === "home") await home(view, info, stale);
       else if (addr === "history") historyPage(view, info);
       else if (addr === "bookmarks") marksPage(view, info);
@@ -681,6 +695,7 @@
   // ---------- home: every site, bookmarks, visited ----------
   // "Built from N inscriptions": the tree of pieces a page is made of (explorer.pieces), each opening in the Explorer.
   function piecesBox(root, ck, stale) {
+    pageRoot = root && ck ? { id: root, ck } : null;
     if (!root) return "";
     const box = h("div", { class: "b-pieces" }, h("div", { class: "faint" }, "Counting the inscriptions it is built from…"));
     (async () => {
