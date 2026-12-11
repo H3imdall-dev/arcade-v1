@@ -38,7 +38,7 @@ const HELP: &str = "arcade — Arcade V1.0
                        ord                             chains with inscriptions: pep, peptest, doge, dogetest, dgb, dgbtest, ltc, ltctest, btc, btctest, shic, flop, wjk, bel, lky, jkc
                        names, maps, collections        need ord (added with them)
                        tokens                          need ord; pep, peptest, doge, dgb, ltc, ltctest, shic, wjk
-                       dogefeed                        Dogecoin (doge)
+                       dogefeed                        doge, dgb, dgbtest, pep, peptest, flop, wjk, shic (DogeFeed, DigiFeed, PepeFeed, FlopFeed, WojakFeed, ShibaFeed)
                        messages                        Pepecoin testnet only (always on there)
                        dunes (Dogecoin), runes (Bitcoin)  coming
                      while another chain is still being installed, the add waits in the queue (checked first)

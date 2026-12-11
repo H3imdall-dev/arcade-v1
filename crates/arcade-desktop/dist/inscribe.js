@@ -7,7 +7,8 @@
 //                     other chains, Collection, Website or app, Library, Post;
 //   Jobs              inscriptions still going out (or retrying, or refused) or not all in blocks yet, with Stop;
 //   My inscriptions   everything inscribed from here, with a picture once a block holds it;
-//   Feed              D:// posts: DogeFeed on Dogecoin, DigiFeed on DigiByte (write, like, reply, tip; each costed first).
+//   Feed              D:// posts on the coin's feed: DogeFeed, DigiFeed, PepeFeed, FlopFeed, WojakFeed, ShibaFeed (write,
+//                     like, reply, tip; each costed first).
 // All four follow the coin picked at the top of the window (as the Wallet and Explorer do): the chain inscribed on, and
 // the jobs and inscriptions shown, are that coin's. The Chain menu here picks the window's coin.
 // Several files go one after another: the next starts once a block holds the one before's first transaction (its
@@ -39,8 +40,7 @@ const INSC = (() => {
   // D:// feeds, composed and read here on the coin picked at the top: DogeFeed on Dogecoin, DigiFeed (the same records,
   // written by arcades) on DigiByte and its testnet. arcaded's dogefeed.post / dogefeed.act / explorer.dogefeed take
   // the chain. On another coin the Feed view offers the ones here.
-  const FEEDS = { doge: { name: "DogeFeed", coin: "DOGE", chain: "Dogecoin" }, dgb: { name: "DigiFeed", coin: "DGB", chain: "DigiByte" },
-    dgbtest: { name: "DigiFeed", coin: "DGB", chain: "DigiByte testnet" } };
+  const FEEDS = FEED_INFO;
   const feedHere = () => FEEDS[st.chain];
   // mode: the Inscribe view's page (Files, Names, DRC-20 and Dunes on Dogecoin, Token on the other chains, Collection,
   // Website or app, Library, Post); Start here opens the one picked. drcSub / duneSub: the DRC-20 and Dunes sub-pages.
@@ -433,7 +433,7 @@ const INSC = (() => {
     { k: "name", icon: "@", t: "A name", d: "Claim names in this chain's own dns format (tiny text inscriptions), several at once if you like. The first claim wins." },
     { k: "library", icon: "⧉", t: "A library", d: "Code or art many people reuse: inscribed once as a block set (a deploy), mounted by its id by any site. Never inscribed twice." },
     { k: "token", icon: "◎", t: "A token", d: "Deploy, mint or send a token: on Dogecoin a DRC-20 or a Dune, elsewhere the chain's -20 format (prc-20, dgb-20, ltc-20 …)." },
-    { k: "post", icon: "✎", t: "A post", d: "A D:// post on DogeFeed or DigiFeed: write, reply, like, tip." },
+    { k: "post", icon: "✎", t: "A post", d: "A D:// post on the coin's feed (DogeFeed, DigiFeed, PepeFeed, FlopFeed, WojakFeed, ShibaFeed): write, reply, like, tip." },
   ];
   // What each kind not built here yet needs, and how it is laid out, so nobody inscribes it the heavy way meanwhile.
   const GUIDES = {
@@ -2303,7 +2303,7 @@ const INSC = (() => {
     } catch { /* not readable here yet */ }
   }
 
-  // ---- Feed (D:// / DogeFeed Protocol): Dogecoin, and DigiFeed on DigiByte ----
+  // ---- Feed (D:// / DogeFeed Protocol): DogeFeed on Dogecoin, and the same records written by arcades elsewhere ----
   // This arcade's HTTP base, for a post's media (/content/<id>); worked out once.
   let feedHttp = null;
   const feedBase = async () => {
@@ -2398,7 +2398,7 @@ const INSC = (() => {
       let have = [];
       try { const l = await api("chains.list"); have = (l.chains || l || []).filter((c) => FEEDS[c.key] && (c.installed || c.borrowed)).map((c) => c.key); } catch { /* none */ }
       box.replaceChildren(h("div", { class: "card insc-pad" },
-        h("p", {}, `${pickedName()} has no feed. D:// feeds are DogeFeed on Dogecoin and DigiFeed on DigiByte.`),
+        h("p", {}, `${pickedName()} has no feed. D:// feeds: ${Object.values(FEEDS).filter((x) => !/testnet$/.test(x.name)).map((x) => `${x.name} on ${x.chain}`).join(", ")}.`),
         have.length ? h("div", { class: "row" }, ...have.map((k) => h("button", { onclick: () => switchTo(k) }, `${FEEDS[k].name} (${FEEDS[k].chain})`)))
           : h("p", { class: "note" }, "Add Dogecoin or DigiByte under Chains & Coins to use a feed.")));
       return;

@@ -102,13 +102,26 @@ pub struct Feed {
     meta: &'static str,
 }
 
-pub static FEEDS: [Feed; 3] = [
+/// A feed written by arcades on a Doginals coin: the same records, its own app, alg and message magic (so a record
+/// signed for one coin is never good on another), every arcade its own registrar, DogeFeed's amounts in its coin.
+const fn ours(key: &'static str, name: &'static str, app: &'static str, alg: &'static str, magic: &'static str, coin: &'static str,
+              chain_name: &'static str, meta: &'static str) -> Feed {
+    Feed { key, name, app, alg, magic, coin, chain_name, dogefeed: false, meta }
+}
+
+/// Every feed (2026-12-11: PepeFeed, FlopFeed, WojakFeed and ShibaFeed join; a testnet's is "<name> testnet"). The
+/// magics of Flopcoin, Wojakcoin and Shibacoin are the chain's name in Core's form: only arcades sign and check these
+/// records, and a distinct magic keeps a signature from counting on another coin.
+pub static FEEDS: [Feed; 8] = [
     Feed { key: "doge", name: "DogeFeed", app: "dogefeed", alg: "DOGE_ECDSA", magic: MAGIC, coin: "DOGE",
            chain_name: "Dogecoin", dogefeed: true, meta: "" },
-    Feed { key: "dgb", name: "DigiFeed", app: "digifeed", alg: "DGB_ECDSA", magic: DGB_MAGIC, coin: "DGB",
-           chain_name: "DigiByte", dogefeed: false, meta: ":dgb" },
-    Feed { key: "dgbtest", name: "DigiFeed", app: "digifeed", alg: "DGB_ECDSA", magic: DGB_MAGIC, coin: "DGB",
-           chain_name: "DigiByte testnet", dogefeed: false, meta: ":dgbtest" },
+    ours("dgb", "DigiFeed", "digifeed", "DGB_ECDSA", DGB_MAGIC, "DGB", "DigiByte", ":dgb"),
+    ours("dgbtest", "DigiFeed testnet", "digifeed", "DGB_ECDSA", DGB_MAGIC, "DGB", "DigiByte testnet", ":dgbtest"),
+    ours("pep", "PepeFeed", "pepefeed", "PEP_ECDSA", arcade_wallet::keys::PEPECOIN_MAGIC, "PEP", "Pepecoin", ":pep"),
+    ours("peptest", "PepeFeed testnet", "pepefeed", "PEP_ECDSA", arcade_wallet::keys::PEPECOIN_MAGIC, "PEP", "Pepecoin testnet", ":peptest"),
+    ours("flop", "FlopFeed", "flopfeed", "FLOP_ECDSA", "Flopcoin Signed Message:\n", "FLOP", "Flopcoin", ":flop"),
+    ours("wjk", "WojakFeed", "wojakfeed", "WJK_ECDSA", "Wojakcoin Signed Message:\n", "WJK", "Wojakcoin", ":wjk"),
+    ours("shic", "ShibaFeed", "shibafeed", "SHIC_ECDSA", "Shibacoin Signed Message:\n", "SHIC", "Shibacoin", ":shic"),
 ];
 
 const DGB_MAGIC: &str = "DigiByte Signed Message:\n";
@@ -121,7 +134,10 @@ pub fn feed(key: &str) -> Option<&'static Feed> {
 /// The feed a request names by `chain` (Dogecoin when it names none).
 pub fn feed_of(req: &Value) -> Result<&'static Feed, String> {
     let k = req["chain"].as_str().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).unwrap_or_else(|| "doge".into());
-    feed(&k).ok_or_else(|| format!("D:// is DogeFeed on Dogecoin (chain doge) and DigiFeed on DigiByte (chain dgb or dgbtest), not on {k}"))
+    feed(&k).ok_or_else(|| {
+        let all: Vec<String> = FEEDS.iter().map(|f| format!("{} ({})", f.name, f.key)).collect();
+        format!("D:// feeds are {}; not on {k}", all.join(", "))
+    })
 }
 
 impl Feed {
@@ -1336,7 +1352,7 @@ mod tests {
     fn a_digifeed_record_is_signed_and_checked_as_digibyte_signs() {
         let (dgb, doge_f) = (feed("dgb").unwrap(), feed("doge").unwrap());
         assert_eq!((dgb.app, dgb.alg, dgb.name, dgb.coin), ("digifeed", "DGB_ECDSA", "DigiFeed", "DGB"));
-        assert!(feed("dgbtest").is_some() && feed("pep").is_none());
+        assert!(feed("dgbtest").is_some() && feed("ltc").is_none() && feed("kot").is_none());
         let p = dgb.params();
         let (ask, _, addr) = key_on(p, 21);
         let (rsk, rpk, raddr) = key_on(p, 22);
@@ -1357,7 +1373,34 @@ mod tests {
         // Requests name their feed by chain; Dogecoin when they name none; not other chains.
         assert_eq!(feed_of(&json!({})).unwrap().key, "doge");
         assert_eq!(feed_of(&json!({"chain": "DGB"})).unwrap().key, "dgb");
-        assert!(feed_of(&json!({"chain": "pep"})).unwrap_err().contains("DigiFeed"));
+        let e = feed_of(&json!({"chain": "ltc"})).unwrap_err();
+        assert!(e.contains("DigiFeed (dgb)") && e.contains("ShibaFeed (shic)"), "{e}");
+    }
+
+    /// The feeds arcades write on the other Doginals coins (2026-12-11): each its own app, alg and message magic, so a
+    /// record signed for one coin is checked as no other coin's; every chain's index start is set; testnets are named
+    /// "<name> testnet".
+    #[test]
+    fn every_feed_is_its_own_and_named_by_its_coin() {
+        let names: Vec<&str> = FEEDS.iter().map(|f| f.name).collect();
+        assert_eq!(names, ["DogeFeed", "DigiFeed", "DigiFeed testnet", "PepeFeed", "PepeFeed testnet", "FlopFeed", "WojakFeed", "ShibaFeed"]);
+        for f in FEEDS.iter() {
+            assert!(arcade_ledger::dproto::start_of(f.params().net).is_some(), "{}: index start", f.key);
+            assert_eq!(f.key.ends_with("test"), f.name.ends_with(" testnet"), "{}", f.key);
+        }
+        let (pep, shic) = (feed("pep").unwrap(), feed("shic").unwrap());
+        let (sk, _, addr) = key_on(pep.params(), 31);
+        let mut rec = json!({"p": "D://", "v": 1, "b": {"mime": "text/markdown", "text": "gm PepeFeed"},
+                             "map": {"app": "pepefeed", "type": "post", "ts": 1796000000000u64},
+                             "aip": {"alg": "PEP_ECDSA", "addr": addr}});
+        rec["aip"]["sig"] = json!(arcade_wallet::keys::signmessage(&sk, pep.magic, &signed_string(&rec)));
+        assert_eq!(shape_ok(pep, &rec).unwrap(), "post");
+        assert!(verify_msg(pep, &addr, rec["aip"]["sig"].as_str().unwrap(), &signed_string(&rec)));
+        for other in FEEDS.iter().filter(|f| f.key != "pep" && f.key != "peptest") {
+            assert!(shape_ok(other, &rec).is_err(), "a PepeFeed record is not {}'s", other.name);
+        }
+        let shic_sig = arcade_wallet::keys::signmessage(&sk, shic.magic, &signed_string(&rec));
+        assert!(!verify_msg(pep, &addr, &shic_sig, &signed_string(&rec)), "a ShibaFeed signature doesn't count on PepeFeed");
     }
 
     /// DigiFeed end to end on a DigiByte chain store: a post inscribed (the record in input 0's script, the registrar

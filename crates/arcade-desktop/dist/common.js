@@ -580,6 +580,15 @@ function textCard(text) {
 // (its Inscribe tab picks one of them). Picking Bitcoin or another coin hides it everywhere it shows (the tab bar and a
 // theme's menus, toolbar, dock, desktop icons, start menu and windows: html[data-noinsc] in style.css); a window on
 // Inscribe goes to the Wallet.
+// D:// feeds by chain (arcaded dproto::FEEDS): DogeFeed is dogefeed.app's; the others are the same records written by
+// arcades, named by their coin. One list for the Explore and Inscribe views.
+const FEED_INFO = {
+  doge: { name: "DogeFeed", coin: "DOGE", chain: "Dogecoin" },
+  dgb: { name: "DigiFeed", coin: "DGB", chain: "DigiByte" }, dgbtest: { name: "DigiFeed testnet", coin: "DGB", chain: "DigiByte testnet" },
+  pep: { name: "PepeFeed", coin: "PEP", chain: "Pepecoin" }, peptest: { name: "PepeFeed testnet", coin: "PEP", chain: "Pepecoin testnet" },
+  flop: { name: "FlopFeed", coin: "FLOP", chain: "Flopcoin" }, wjk: { name: "WojakFeed", coin: "WJK", chain: "Wojakcoin" },
+  shic: { name: "ShibaFeed", coin: "SHIC", chain: "Shibacoin" },
+};
 const INSC_KEYS = new Set(["doge", "dogetest", "pep", "peptest", "dgb", "dgbtest", "flop", "wjk", "shic", "ltc", "ltctest", "btc", "btctest",
   "bel", "lky", "jkc", "arc", "arctest"]);
 const tabShown = (k) => !(k === "inscribe" && document.documentElement.dataset.noinsc);

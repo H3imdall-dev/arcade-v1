@@ -130,9 +130,10 @@ fn normalize(p: &ChainParams, indexes: &[String], home: bool) -> Result<Vec<Stri
         if ix == "dunes" && p.key != "doge" {
             return Err("dunes are a Dogecoin protocol; they aren't on ".to_string() + p.name);
         }
-        // D:// is written on Dogecoin (DogeFeed) and on DigiByte and its testnet (DigiFeed).
+        // D:// is written on Dogecoin (DogeFeed) and, by arcades, on DigiByte, Pepecoin, Flopcoin, Wojakcoin and
+        // Shibacoin (DigiFeed, PepeFeed, FlopFeed, WojakFeed, ShibaFeed) and the DigiByte and Pepecoin testnets.
         if ix == "dogefeed" && arcade_ledger::dproto::start_of(p.net).is_none() {
-            return Err("D:// feeds are DogeFeed on Dogecoin and DigiFeed on DigiByte; they aren't on ".to_string() + p.name);
+            return Err("D:// feeds are on Dogecoin, DigiByte, Pepecoin, Flopcoin, Wojakcoin and Shibacoin (and the DigiByte and Pepecoin testnets); they aren't on ".to_string() + p.name);
         }
         if COMING.contains(&ix.as_str()) {
             return Err(format!("the {ix} index is coming; it is not available yet"));
@@ -2697,10 +2698,14 @@ mod home_queue_tests {
         assert_eq!(check(pep, "full", &all).unwrap(), all);
         assert_eq!(check(pep, "full", &with(&["names"])).unwrap(), with(&["ord", "names"]), "riders bring ord");
         assert!(check(pep, "full", &with(&["ledgr"])).unwrap_err().contains("unknown index ledgr"));
-        assert!(check(pep, "full", &with(&["dogefeed"])).unwrap_err().contains("Dogecoin"));
         assert!(check(doge, "full", &with(&["dogefeed"])).is_ok());
-        // DigiFeed: the same index on DigiByte and its testnet (2026-12-05).
-        for k in ["dgb", "dgbtest"] {
+        // The same index for DigiFeed (2026-12-05) and PepeFeed, FlopFeed, WojakFeed, ShibaFeed (2026-12-11); not on
+        // Litecoin or Bitcoin (Taproot inscriptions; no feed there yet).
+        for k in ["ltc", "btc", "kot"] {
+            let e = check(arcade_chain::params::by_key(k).unwrap(), "full", &with(&["dogefeed"])).unwrap_err();
+            assert!(e.contains("Dogecoin"), "{k}: {e}");
+        }
+        for k in ["dgb", "dgbtest", "pep", "peptest", "flop", "wjk", "shic"] {
             assert!(check(arcade_chain::params::by_key(k).unwrap(), "full", &with(&["dogefeed"])).is_ok(), "{k}");
         }
         // Posts and messages on Pepecoin, Dogecoin and DigiByte too (Martin 2026-11-17); not on other coins.

@@ -941,9 +941,11 @@
   const DF_OPS = ["all", "post", "comment", "quote", "like", "branch", "follow", "tip", "reveal", "delete", "edit", "keylink", "keyrevoke"];
   const DF_PLURAL = { all: "All", branch: "Branches", reveal: "Reveals", keylink: "Key links", keyrevoke: "Key revokes" };
   // DigiFeed: the same records on DigiByte (and its testnet), written by arcades, paid in DGB.
-  const dfDigi = () => !!chain && (chain.key === "dgb" || chain.key === "dgbtest");
-  const dfName = () => dfDigi() ? "DigiFeed" : "DogeFeed";
-  const dfCoin = () => dfDigi() ? "DGB" : "DOGE";
+  // DogeFeed on Dogecoin; the same records written by arcades elsewhere (FEED_INFO, common.js).
+  const dfInfo = () => (chain && FEED_INFO[chain.key]) || FEED_INFO.doge;
+  const dfDigi = () => !!chain && chain.key !== "doge" && !!FEED_INFO[chain.key];
+  const dfName = () => dfInfo().name;
+  const dfCoin = () => dfInfo().coin;
   const dfDoge = (k) => coinNum(k || 0, "en-US") + " " + dfCoin();
   const dfWhen = (ev) => ev.ts ? new Date(ev.ts).toLocaleString() : "";
   const contentUrl = (id) => (httpBase || "") + "/content/" + id;
@@ -1003,7 +1005,7 @@
     return h("div", {},
       sect(dfName(), null, h("div", {},
         h("p", { class: "x-note" }, dfDigi()
-          ? "DigiFeed: D:// on DigiByte, the same records as DogeFeed's written by arcades, checked the same way: the author's signature, a registrar's stamp, and the fees (in DGB). Registrars counted here: "
+          ? `${dfName()}: D:// on ${dfInfo().chain}, the same records as DogeFeed's written by arcades, checked the same way: the author's signature, a registrar's stamp, and the fees (in ${dfCoin()}). Registrars counted here: `
           : "D://, DogeFeed's social protocol on Dogecoin, checked here as DogeFeed's guide says: the author's signature, a registrar's stamp, and the fees. Registrars counted here: ", ...regs),
         chips, box, more)));
   }
