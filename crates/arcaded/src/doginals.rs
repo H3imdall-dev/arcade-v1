@@ -120,19 +120,20 @@ pub fn taproot(p: &ChainParams) -> bool {
 }
 
 /// The Taproot (Ord dialect) chains inscriptions are written to from here: Litecoin (its main net, testnet and the
-/// tests' regtest) and Bitcoin testnet4 (Martin, 2026-12-08). Not Bitcoin itself, nor its regtest: the commit and reveal
-/// are built with Litecoin's postage and fee floor (review of PR 120, M5, and maya's follow-up on #65).
-pub const TAPROOT_WRITES: &[&str] = &["ltc", "ltctest", "ltcreg", "btctest"];
+/// tests' regtest), Bitcoin testnet4 (Martin, 2026-12-08), Junkcoin (Junkinals, Taproot envelopes as junk-inscriber
+/// writes them) and Bitcoin itself, with ord's own 10,000-sat postage and Bitcoin's dust rule
+/// (arcade_wallet::ordtap::postage_on; review of PR 120, M5, asked for Bitcoin's own numbers before it was allowed).
+pub const TAPROOT_WRITES: &[&str] = &["ltc", "ltctest", "ltcreg", "btctest", "btc", "jkc"];
 
 /// Whether `p` takes ord inscriptions from here: a scriptSig ord chain (Doginals), or a Taproot chain of
 /// [`TAPROOT_WRITES`].
 fn writable(p: &ChainParams) -> Result<(), String> {
     if arcade_ledger::ord::ord_start(p).is_none() || (arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord && !taproot(p)) {
-        return Err(format!("{} has no ord inscriptions written here (Doginals chains, Litecoin and Bitcoin testnet4)", p.name));
+        return Err(format!("{} has no ord inscriptions written here (Doginals chains, Litecoin, Bitcoin and Junkcoin)", p.name));
     }
     if arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord && !TAPROOT_WRITES.contains(&p.net) {
         return Err(format!(
-            "{} inscriptions aren't written here: only Doginals chains, Litecoin and Bitcoin testnet4 (Bitcoin's own fees and postage aren't built for)",
+            "{} inscriptions aren't written here: only Doginals chains, Litecoin, Bitcoin and Junkcoin",
             p.name
         ));
     }
@@ -326,7 +327,7 @@ fn quote_tap(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) 
     let commit = arcade_wallet::tx::fee_for_size(p, 10 + 2 * 148 + 43 + 34, per_kb);
     let fee = commit + reveal;
     // To this wallet's Legacy address unless asked otherwise: Litecoin's dust limit there, 5,460 litoshis.
-    let postage = ordtap::postage_for(&[0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac]);
+    let postage = ordtap::postage_on(p, &[0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac]);
     Ok(json!({
         "chain": p.key,
         "unit": crate::explorer::unit(p),
@@ -459,7 +460,7 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         let now = arcade_app::now() as u32;
         // (commit, reveals, their txids, what the reveals pay, postage, format)
         let (commit, reveals, rtxids, rfees, postage, format) = if taproot(p) {
-            let postage = arcade_wallet::ordtap::postage_for(&to_script);
+            let postage = arcade_wallet::ordtap::postage_on(p, &to_script);
             let g = arcade_wallet::ordtap::inscribe(p, &sk, &keys, &coins, &change, &x.fields(ctype), body, &to_script, postage, per_kb, dust, now)?;
             (g.commit, vec![g.reveal], vec![g.txid], g.reveal_fee, postage, "ord")
         } else {
@@ -1274,25 +1275,32 @@ mod tests {
         assert!(writable(arcade_chain::params::by_key("doge").unwrap()).is_ok());
     }
 
-    /// ord.inscribe writes Taproot inscriptions on Litecoin and Bitcoin testnet4 only: Bitcoin itself and its regtest
-    /// are refused with a reason (review of PR 120, M5).
+    /// ord.inscribe writes Taproot inscriptions on Litecoin, Bitcoin (main net with ord's postage) and its testnet4, and
+    /// Junkcoin; Bitcoin's regtest is refused with a reason. Bellscoin, Luckycoin and Dogecoin testnet take Doginals.
+    /// Kotia has no inscriptions at all (no envelope standard anyone writes or reads there).
     #[test]
-    fn bitcoin_is_refused_but_testnet4() {
-        let btc = arcade_chain::params::by_key("btc").unwrap();
-        assert!(taproot(btc));
-        let e = writable(btc).unwrap_err();
-        assert!(e.contains("aren't written here") && e.contains("Bitcoin testnet4"), "{e}");
-        let mut reg = btc.clone();
+    fn which_chains_take_inscriptions_and_which_way() {
+        let by = |k: &str| arcade_chain::params::by_key(k).unwrap();
+        for k in ["btc", "btctest", "ltc", "ltctest", "jkc"] {
+            assert!(writable(by(k)).is_ok() && taproot(by(k)), "{k}: Taproot");
+        }
+        for k in ["doge", "dogetest", "pep", "peptest", "dgb", "dgbtest", "flop", "wjk", "shic", "bel", "lky"] {
+            assert!(writable(by(k)).is_ok() && !taproot(by(k)), "{k}: Doginals");
+        }
+        let e = writable(by("kot")).unwrap_err();
+        assert!(e.contains("no ord inscriptions"), "{e}");
+        let mut reg = by("btc").clone();
         reg.net = "btcreg";
         let reg: &'static ChainParams = Box::leak(Box::new(reg));
-        assert!(writable(reg).is_err(), "btcreg");
-        assert!(writable(arcade_chain::params::by_key("btctest").unwrap()).is_ok(), "Bitcoin testnet4");
-        for k in ["ltc", "ltctest"] {
-            assert!(writable(arcade_chain::params::by_key(k).unwrap()).is_ok(), "{k}");
-        }
-        let mut lreg = arcade_chain::params::by_key("ltc").unwrap().clone();
+        let e = writable(reg).unwrap_err();
+        assert!(e.contains("aren't written here"), "{e}");
+        let mut lreg = by("ltc").clone();
         lreg.net = "ltcreg";
         assert!(writable(Box::leak(Box::new(lreg))).is_ok(), "ltcreg");
+        // Bitcoin's quote pays ord's 10,000 sats of postage; Litecoin's and Junkcoin's its dust limit (5,460).
+        let x = Extra::default();
+        let q = |k: &str| quote_at(by(k), "text/plain", b"hi", &x, 1_000).unwrap()["postage"].as_u64().unwrap();
+        assert_eq!((q("btc"), q("ltc"), q("jkc")), (10_000, 5_460, 5_460));
     }
 
     /// JSON metadata as CBOR, byte for byte (RFC 8949 appendix A examples).

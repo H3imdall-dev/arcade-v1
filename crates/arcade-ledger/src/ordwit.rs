@@ -311,6 +311,29 @@ mod tests {
         assert!(!e[0].duplicate_field && !e[0].incomplete_field && !e[0].unrecognized_even_field);
     }
 
+    /// Junkinals as junk-inscriber (bitcoinjs) writes them: the content-type tag as OP_1 (a push number), the body in
+    /// 240-byte pushes. ord reads the tag the same (marked pushnum, which only curses before the jubilee) and joins the
+    /// pushes (Junkcoin's jubilee is 0 here, so none is cursed).
+    #[test]
+    fn a_junkinal_reads_with_its_push_number_tag_and_240_byte_pieces() {
+        // (Pieces of 80 here: this test's witness writer takes items under 256 bytes.)
+        let body: Vec<u8> = (0..200u32).map(|i| (i % 251) as u8).collect();
+        let mut s = vec![0x00, OP_IF];
+        s.extend(push(b"ord"));
+        s.extend([0x51, 0x51]);
+        s.extend(push(b"image/png"));
+        s.push(0x00);
+        for piece in body.chunks(80) {
+            s.extend(push(piece));
+        }
+        s.push(OP_ENDIF);
+        let e = envelopes(&tx_with(&[s]));
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].content_type.as_deref(), Some(&b"image/png"[..]));
+        assert_eq!(e[0].body.as_deref(), Some(&body[..]));
+        assert!(e[0].pushnum);
+    }
+
     #[test]
     fn fields_and_curses_are_told_apart() {
         // Two envelopes in input 0, one in input 1; a duplicate field, an incomplete one, an unknown even tag.

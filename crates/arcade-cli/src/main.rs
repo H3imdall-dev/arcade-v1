@@ -35,7 +35,7 @@ const HELP: &str = "arcade — Arcade V1.0
                      --core: you already run this chain's Core here: its folder is read in place instead (stop that Core first)
                      every index is opt-in (--mode chain: addresses only; light: none):
                        addresses, ledger, profiles     any chain
-                       ord                             chains with inscriptions: pep, peptest, doge, dgb, ltc, ltctest, shic, flop, wjk
+                       ord                             chains with inscriptions: pep, peptest, doge, dogetest, dgb, dgbtest, ltc, ltctest, btc, btctest, shic, flop, wjk, bel, lky, jkc
                        names, maps, collections        need ord (added with them)
                        tokens                          need ord; pep, peptest, doge, dgb, ltc, ltctest, shic, wjk
                        dogefeed                        Dogecoin (doge)

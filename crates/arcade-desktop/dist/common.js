@@ -580,7 +580,8 @@ function textCard(text) {
 // (its Inscribe tab picks one of them). Picking Bitcoin or another coin hides it everywhere it shows (the tab bar and a
 // theme's menus, toolbar, dock, desktop icons, start menu and windows: html[data-noinsc] in style.css); a window on
 // Inscribe goes to the Wallet.
-const INSC_KEYS = new Set(["doge", "pep", "peptest", "dgb", "dgbtest", "flop", "wjk", "shic", "ltc", "ltctest", "arc", "arctest"]);
+const INSC_KEYS = new Set(["doge", "dogetest", "pep", "peptest", "dgb", "dgbtest", "flop", "wjk", "shic", "ltc", "ltctest", "btc", "btctest",
+  "bel", "lky", "jkc", "arc", "arctest"]);
 const tabShown = (k) => !(k === "inscribe" && document.documentElement.dataset.noinsc);
 function paintInscTab() {
   let key = "";

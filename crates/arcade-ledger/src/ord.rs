@@ -89,6 +89,15 @@ pub fn ord_start(p: &ChainParams) -> Option<u32> {
         // Bitcoin testnet4: ord inscribes there from genesis (src/chain.rs, first_inscription_height 0); read from a recent
         // height like the other test chains (2026-12-08), the same as its params' index_start.
         "btctest" => 160_000,
+        // Bellscoin: Nintondo's ord (the Doginals kind) from its first inscription, 22,470 (the Legacy arcade's index
+        // and nintondo.io's agree on it).
+        "bel" => 22_470,
+        // Luckycoin: the first Doginals-kind envelope on the chain (no official indexer gives a height; found by a
+        // scan of the whole chain, 2026-10-22): 88,554.
+        "lky" => 88_554,
+        // Junkcoin ("Junkinals"): Taproot ord envelopes, as junk-inscriber (github.com/nodecattel/junk-inscriber)
+        // writes them, so none before Taproot's activation at 1,155,000.
+        "jkc" => 1_155_000,
         // Tests (ord-litecoin's and ord's regtests; a DigiByte-shaped chain read from its genesis).
         "ltcreg" | "btcreg" | "dgbreg" => 0,
         // A Dogecoin-shaped test chain with DRC-20 (tests/tokens_long.rs).
@@ -104,9 +113,27 @@ pub fn jubilee(p: &ChainParams) -> u32 {
         "ltctest" => 3_096_576,
         "btc" => 824_544,
         "btctest" => 0,
+        // Junkcoin's inscriptions began after ord's jubilee rules: none is cursed.
+        "jkc" => 0,
         "ltcreg" | "btcreg" => 110,
         _ => u32::MAX,
     }
+}
+
+/// The coinbase's subsidy as the Ord-kind index places sats in it. Junkcoin's schedule isn't Litecoin's: there it is
+/// what the coinbase pays out less the block's fees (the same number whenever the miner claims the whole subsidy).
+fn reward_of(p: &ChainParams, height: u32, block_txs: &[Tx], prevouts: &[Vec<Prevout>]) -> u64 {
+    if p.net != "jkc" {
+        return subsidy(p, height);
+    }
+    let paid: u64 = block_txs.iter().filter(|t| t.is_coinbase()).flat_map(|t| t.outputs.iter()).map(|o| o.value).sum();
+    let fees: u64 = block_txs
+        .iter()
+        .zip(prevouts.iter())
+        .filter(|(t, _)| !t.is_coinbase())
+        .map(|(t, ins)| ins.iter().map(|i| i.value).sum::<u64>().saturating_sub(t.outputs.iter().map(|o| o.value).sum()))
+        .sum();
+    paid.saturating_sub(fees)
 }
 
 /// A Bitcoin-kind chain's block subsidy (what a block's coinbase may claim before fees): 50 coins, halved every
@@ -124,7 +151,7 @@ fn subsidy(p: &ChainParams, height: u32) -> u64 {
 pub fn dialect(p: &ChainParams) -> Dialect {
     match p.net {
         "main" | "test" => Dialect::Pepecoin,
-        "ltc" | "ltctest" | "ltcreg" | "btc" | "btctest" | "btcreg" => Dialect::Ord,
+        "ltc" | "ltctest" | "ltcreg" | "btc" | "btctest" | "btcreg" | "jkc" => Dialect::Ord,
         _ => Dialect::Dogecoin,
     }
 }
@@ -613,7 +640,7 @@ impl OrdIndexer {
         let mut moves = String::new();
         // The coinbase's own value space: the subsidy first, then each transaction's fee in turn; inscriptions that
         // go to a fee wait here (ord's `self.flotsam`) for the coinbase, read after every other transaction.
-        let mut reward = subsidy(p, height);
+        let mut reward = reward_of(p, height, block_txs, prevouts);
         let mut to_coinbase: Vec<Flot> = Vec::new();
         for (pos, tx) in block_txs.iter().enumerate() {
             if tx.is_coinbase() {

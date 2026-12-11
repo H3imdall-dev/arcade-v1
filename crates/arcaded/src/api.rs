@@ -945,7 +945,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             let data = req["data"].as_str().unwrap_or("");
             let bytes = if req["encoding"] == "base64" { base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("data: {e}"))? } else { data.as_bytes().to_vec() };
             let ctype = s("contenttype").filter(|c| !c.is_empty()).unwrap_or_else(|| "text/plain;charset=utf-8".into());
-            let chain = s("chain").filter(|c| !c.is_empty()).ok_or("chain required (doge, pep, peptest, dgb, flop, wjk, shic, ltc, ltctest)")?;
+            let chain = s("chain").filter(|c| !c.is_empty()).ok_or("chain required (doge, dogetest, pep, peptest, dgb, dgbtest, flop, wjk, shic, bel, lky, ltc, ltctest, btc, btctest, jkc)")?;
             // Litecoin only: metadata (any JSON, written as CBOR) and a metaprotocol.
             let mut x = crate::doginals::Extra::of(&req);
             if !req["coins"].is_null() {
