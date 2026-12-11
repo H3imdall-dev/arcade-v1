@@ -27,7 +27,11 @@
   // Tabs: each its own address, Back and Forward; a private tab adds nothing to History.
   const tabs = [{ cur: null, back: [], fwd: [], priv: false }];
   let act = 0;
-  const PAGES = new Set(["history", "bookmarks"]);
+  const PAGES = new Set(["history", "bookmarks", "permissions"]);
+  // Per-site wallet permissions (the builder library's wallet.connect): which sites may see this wallet's address, on
+  // which chain. Kept in this browser; each payment or mint is still its own review card.
+  const PERMS = "arcade.browse.perms";
+  let perms = loadObj(PERMS);
   // The inscription the shown site is served from (its page, deploy or record) and its chain: what Report marks.
   let pageRoot = null;
   const back = [], fwd = [];
@@ -168,6 +172,7 @@
     m.replaceChildren(
       item("History", () => go("history")),
       item("Bookmarks", () => go("bookmarks")),
+      item("Site permissions", () => go("permissions")),
       item("New tab", () => newTab(false)),
       item("New private tab (no history)", () => newTab(true)),
       item("Share this page", share, !here),
@@ -258,6 +263,17 @@
       io));
   }
 
+  function permsPage(view, info) {
+    info.replaceChildren(h("h3", {}, "Site permissions"), h("p", { class: "faint" }, "Sites you let see this wallet's address. Each payment or mint is still asked one at a time."));
+    const keys = Object.keys(perms);
+    view.replaceChildren(h("div", { class: "b-home" }, h("h2", { class: "x-h2" }, "Site permissions"),
+      keys.length ? h("div", { class: "b-hist" }, ...keys.map((k) => h("div", { class: "b-hist-row" },
+        h("span", { class: "link mono", onclick: () => go(k) }, k),
+        h("span", { class: "faint" }, `sees your address on ${Object.keys(perms[k].chains || {}).join(", ") || "—"}`),
+        h("button", { class: "small", onclick: () => { delete perms[k]; save(PERMS, perms); permsPage(view, info); } }, "Remove"))))
+        : note("No site has asked yet.")));
+  }
+
   // A site's earlier deploys: the newest is the site; an earlier one opens in place from /lib/<chain>/~<deploy>/.
   function versions(r, view) {
     const list = (r.history || []).filter((x) => x.kind === "deploy" && x.id);
@@ -287,6 +303,7 @@
     loadedAt = 0;
     pageSite = null;
     dropProposal();
+    if (askCard) { askCard.remove(); askCard = null; }
     cur = addr;
     await base();
     paintBar(null);
@@ -302,6 +319,7 @@
       if (!addr || addr === "home") await home(view, info, stale);
       else if (addr === "history") historyPage(view, info);
       else if (addr === "bookmarks") marksPage(view, info);
+      else if (addr === "permissions") permsPage(view, info);
       else if (addr.startsWith("@")) { openExplorer("tag", addr.slice(1)); view.replaceChildren(note(`${addr} opened in the Explorer.`)); }
       else if (IID.test(addr)) await inscription(addr.toLowerCase(), null, view, info, stale);
       else if ((m = addr.match(/^all:(.+)$/i))) await everyChain(m[1].trim(), view, info, stale);
@@ -888,6 +906,81 @@
     if (prop && !prop.card.isConnected) prop = null;   // its panel was redrawn
     if (prop || Date.now() < propQuiet) { replyTo(ev.source, q.seq, false, "busy"); return; }
     proposalCard(ev.source, q);
+  });
+
+  // ---------- the builder library's bridge (arcade-builder: Arcade.names / latest / wallet) ----------
+  // {arcade: "ask", v: 1, seq, op} from the page shown here only; the answer goes back to that window only.
+  //   resolve {name, chain?}  a name's site: chain, holder, kind, page/deploy ids (what the chain says; no approval)
+  //   latest  {name, chain?}  the id of the name's newest deploy or page, and the earlier deploys
+  //   connect {chain}         this wallet's address on chain, once the person allows this site (remembered per site)
+  // Payments and mints stay {arcade: "propose"}: a review card each time.
+  const ASK_MAX = 20, ASK_WINDOW = 10000;
+  let askTimes = [], askCard = null;
+  function replyAsk(src, seq, ok, body) {
+    const f = root.querySelector("iframe.b-frame");
+    if (!f || f.contentWindow !== src) return;
+    try { src.postMessage(ok ? { arcade: "ask", seq, ok: true, ...body } : { arcade: "ask", seq, ok: false, error: String(body || "declined") }, "*"); } catch { /* gone */ }
+  }
+  const siteKey = () => pageSite && pageSite.name ? `${pageSite.chain ? pageSite.chain + ":" : ""}${pageSite.name}` : null;
+  async function answerAsk(src, d) {
+    const seq = d.seq;
+    const str = (x, max) => typeof x === "string" && x.length <= max ? x.trim() : "";
+    const chain = str(d.chain, 24).toLowerCase();
+    if (chain && !/^[a-z0-9]+$/.test(chain)) return replyAsk(src, seq, false, "bad chain");
+    if (d.op === "resolve" || d.op === "latest") {
+      const name = str(d.name, 120).toLowerCase();
+      if (!/^([a-z0-9-]+\.)+[a-z0-9-]+$/.test(name)) return replyAsk(src, seq, false, "bad name");
+      let r;
+      try { r = await api("explorer.browse", { address: name, chain }); } catch (e) { return replyAsk(src, seq, false, e.message || String(e)); }
+      if (r.status !== 200) return replyAsk(src, seq, false, r.detail || `no site (${r.status})`);
+      const site = { name, chain: r.chain_key || r.chain || "", holder: r.holder || null, kind: r.kind || null, page: r.inscription || r.page || null, deploy: r.deploy || null };
+      if (d.op === "resolve") return replyAsk(src, seq, true, { site });
+      const deploys = (r.history || []).filter((x) => x.kind === "deploy" && x.id).map((x) => ({ id: x.id, height: x.h ?? null }));
+      return replyAsk(src, seq, true, { id: r.deploy || r.inscription || r.page || null, deploys });
+    }
+    if (d.op === "connect") {
+      const key = siteKey();
+      if (!key) return replyAsk(src, seq, false, "only a site (a name) may connect, not a bare inscription");
+      if (!chain) return replyAsk(src, seq, false, "chain required");
+      const known = perms[key]?.chains?.[chain];
+      if (known) return replyAsk(src, seq, true, { address: known, chain });
+      if (askCard && askCard.isConnected) return replyAsk(src, seq, false, "busy");
+      return connectCard(src, seq, key, chain);
+    }
+    replyAsk(src, seq, false, "unknown op");
+  }
+  function connectCard(src, seq, key, chain) {
+    const card = h("div", { class: "b-mint b-prop" }, h("h4", {}, "The page asks to see your address"),
+      h("p", {}, h("b", {}, key), ` wants this wallet's address on ${chain}. It can then show your coins and ask for payments, each of which you still review here.`));
+    const yes = h("button", { class: "primary", disabled: true }, "Allow");
+    const no = h("button", {}, "Deny");
+    const close = () => { card.remove(); askCard = null; };
+    no.onclick = () => { close(); replyAsk(src, seq, false, "declined"); };
+    yes.onclick = async () => {
+      let addr = "";
+      try { const keys = (await api("wallet.keys", { chain })) || []; addr = (keys[0] && keys[0].address) || ""; } catch { /* none */ }
+      close();
+      if (!addr) return replyAsk(src, seq, false, `this wallet has no ${chain} address`);
+      perms[key] = { chains: { ...(perms[key]?.chains || {}), [chain]: addr }, at: Date.now() };
+      save(PERMS, perms);
+      replyAsk(src, seq, true, { address: addr, chain });
+    };
+    // As with payments: Allow wakes a second after the card shows, so no click aimed at the page lands on it.
+    setTimeout(() => { if (card.isConnected) yes.disabled = false; }, PROP_SEND_DELAY);
+    card.append(h("div", { class: "b-mint-row" }, yes, no));
+    askCard = card;
+    $("b-info").prepend(card);
+    $("b-body")?.classList.remove("noinfo");
+  }
+  window.addEventListener("message", (ev) => {
+    const f = root.querySelector("iframe.b-frame");
+    const d = ev.data;
+    if (!f || ev.source !== f.contentWindow || !d || typeof d !== "object" || d.arcade !== "ask" || d.v !== 1 || !Number.isSafeInteger(d.seq)) return;
+    const now = Date.now();
+    askTimes = askTimes.filter((t) => now - t < ASK_WINDOW);
+    if (askTimes.length >= ASK_MAX) { replyAsk(ev.source, d.seq, false, "too many asks"); return; }
+    askTimes.push(now);
+    answerAsk(ev.source, d);
   });
 
   // A site's own links (a kit like the .dgb sites' asks with postMessage({arcadeBrowse: "name.ending/path"})): only from
