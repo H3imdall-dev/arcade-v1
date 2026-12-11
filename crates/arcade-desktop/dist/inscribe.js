@@ -150,7 +150,7 @@ const INSC = (() => {
     const b = m.parentElement.getBoundingClientRect();
     let r = m.getBoundingClientRect();
     const over = r.right - box.right;
-    if (over > 0) m.style.transform = `translateX(${-Math.min(over, r.left - box.left)}px)`;
+    if (over > 0) m.style.transform = `translateX(${-Math.max(0, Math.min(over, r.left - box.left))}px)`;
     const below = box.bottom - b.bottom - 6, above = b.top - box.top - 6;
     if (r.height > below && above > below) { m.style.top = "auto"; m.style.bottom = "calc(100% + 6px)"; m.style.maxHeight = `${Math.max(above, 120)}px`; }
     else m.style.maxHeight = `${Math.max(below, 120)}px`;
