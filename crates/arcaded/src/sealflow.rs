@@ -200,6 +200,12 @@ struct View {
     last_compacted: Option<u64>,
     /// Earn ARCADE is on for it (the operator's switch, on by default): only then is it sealed, and held for sealing.
     earn: bool,
+    /// Read before the flow's lock is taken: by family that may be held, the height sealed through, and for a
+    /// journal family how far its index is.
+    progress: BTreeMap<u8, u64>,
+    indexed: BTreeMap<u8, u64>,
+    /// An address build or bulk index build runs on it.
+    building: bool,
     /// By family: the history that was waiting when seal as you go first saw the coin with Earn on, as sealing has
     /// worked it down (saved, [`backlog_now`]). Sealed at the lowest priority without holding anything; the limit
     /// holds apply to what waits past it.
@@ -485,6 +491,18 @@ fn pass(node: &Arc<Node>) {
             }
             v.backlog.insert(fam, b);
         }
+        // What deciding its holds needs from the disks, read here, outside the flow's lock: only for the families
+        // that may be over their limit.
+        for (fam, w) in std::iter::once((arcade_arc::segment::FAMILY_BLOCKS, v.blocks)).chain(v.files.iter().copied()) {
+            if counted(v.earn, w, v.backlog.get(&fam).copied().unwrap_or(0)) <= resume_at(lim) {
+                continue;
+            }
+            v.progress.insert(fam, net.as_ref().map(|n| crate::arcseg::family_progress(node, n, p, fam).0).unwrap_or(0));
+            if let Some(&(_, ix)) = crate::arcseg::journaled().iter().find(|j| j.0 == fam) {
+                v.indexed.insert(fam, node.chain.indexed_to(c, ix).ok().flatten().unwrap_or(0) as u64);
+            }
+        }
+        v.building = crate::addrsvc::building(c) || crate::ixinitsvc::building(c);
         if !v.earn {
             v.notes.push(format!("Earn ARCADE is off for {}: it isn't sealed here, and nothing waits for sealing (only a nearly full drive pauses it)", p.name));
         } else {
@@ -506,6 +524,14 @@ fn pass(node: &Arc<Node>) {
         views.insert(key.to_string(), (v, run.clone()));
     }
 
+    // Read before the flow's lock: the chain threads ask it every loop (hold_blocks), so it is held only to read
+    // and write its state; the disks, the store and the events are touched outside it.
+    let auto = auto_compact(node);
+    let earn_why = crate::arcseg::earn_state()["why"].as_str().unwrap_or("").to_string();
+    let sealing_now = crate::arcseal::sealing().map(|s| s.0);
+    let finished: Vec<(String, u16)> = FLOW.lock().unwrap().compactions.iter().filter(|(k, x)| x.running && !crate::chaindrive::moving(k)).map(|(k, x)| (k.clone(), x.c)).collect();
+    let after_sizes: BTreeMap<String, u64> = finished.into_iter().map(|(k, c)| (k, node.chain.file_bytes(c))).collect();
+    let mut events: Vec<String> = Vec::new();
     // Drives: free space, its trend, and the floor.
     let mut f = FLOW.lock().unwrap();
     let now = Instant::now();
@@ -525,19 +551,16 @@ fn pass(node: &Arc<Node>) {
                 format!("drive {id} has {:.1} GB free again: block downloads and indexing on it go on", gb(*free))
             };
             eprintln!("seal flow: {line}");
-            let _ = node.app.event("chains", &line);
+            events.push(line);
         }
     }
     let mut over_any = false;
     let mut waiting_all = 0u64;
-    let auto = auto_compact(node);
     let mut to_compact = Vec::new();
     // Automatic compactions that have finished: say what came back.
-    let done: Vec<String> = f.compactions.iter().filter(|(k, x)| x.running && !crate::chaindrive::moving(k)).map(|(k, _)| k.clone()).collect();
-    for k in done {
-        if let Some(x) = f.compactions.get_mut(&k) {
+    for (k, after) in after_sizes {
+        if let Some(x) = f.compactions.get_mut(&k).filter(|x| x.running) {
             x.running = false;
-            let after = node.chain.file_bytes(x.c);
             let took = x.started.elapsed().as_secs();
             let line = format!(
                 "{k}: automatic compaction done in {}h {:02}m: database file {:.1} GB (was {:.1} GB, {:.1} GB back)",
@@ -549,7 +572,7 @@ fn pass(node: &Arc<Node>) {
             );
             x.last = Some(line.clone());
             eprintln!("seal flow: {line}");
-            let _ = node.app.event("chains", &format!("seal flow: {line}"));
+            events.push(format!("seal flow: {line}"));
         }
     }
     for (key, (mut v, run)) in views {
@@ -580,12 +603,12 @@ fn pass(node: &Arc<Node>) {
         // near the height it follows, or the blocks can't be sealed yet (an install or index build first).
         let blocks_over = f.over.contains(&(c, arcade_arc::segment::FAMILY_BLOCKS));
         let near = v.tip + NEAR_TIP >= v.best;
-        let sealed_through = |fam: u8| net.as_ref().map(|n| crate::arcseg::family_progress(node, n, p, fam).0).unwrap_or(0);
+        let sealed_through = |fam: u8| v.progress.get(&fam).copied().unwrap_or(0);
         if blocks_over {
             if v.blocks_wait {
                 v.notes.push(format!("{:.1} GB of blocks wait to be sealed: they are sealed once {} has finished installing and building its indexes", gb(v.blocks), p.name));
             } else if !near {
-                if let Some(why) = hold_or_let_go(&mut f, node, (c, arcade_arc::segment::FAMILY_BLOCKS), sealed_through(arcade_arc::segment::FAMILY_BLOCKS), p.name, "blocks") {
+                if let Some(why) = hold_or_let_go(&mut f, &mut events, &earn_why, (c, arcade_arc::segment::FAMILY_BLOCKS), sealed_through(arcade_arc::segment::FAMILY_BLOCKS), p.name, "blocks") {
                     v.hold_blocks = Some(format!("paused: sealing catching up ({:.1} of {:.1} GB of new blocks waiting; goes on at {:.1} GB) {why}", gb(past_backlog(v.blocks, v.backlog.get(&arcade_arc::segment::FAMILY_BLOCKS).copied().unwrap_or(0))), gb(lim), gb(resume_at(lim))).trim_end().to_string());
                     over_any = true;
                 }
@@ -597,12 +620,12 @@ fn pass(node: &Arc<Node>) {
                 continue;
             }
             let Some(&(_, ix)) = crate::arcseg::journaled().iter().find(|j| j.0 == fam) else { continue };
-            let at = node.chain.indexed_to(c, ix).ok().flatten().unwrap_or(0) as u64;
+            let at = v.indexed.get(&fam).copied().unwrap_or(0);
             if at + NEAR_TIP >= v.tip {
                 continue;
             }
             let what = crate::arcseg::family_name(fam);
-            if let Some(why) = hold_or_let_go(&mut f, node, (c, fam), sealed_through(fam), p.name, what) {
+            if let Some(why) = hold_or_let_go(&mut f, &mut events, &earn_why, (c, fam), sealed_through(fam), p.name, what) {
                 v.hold_index.insert(ix.to_string(), format!("paused: sealing catching up ({:.1} of {:.1} GB of the {what} journal waiting; goes on at {:.1} GB) {why}", gb(past_backlog(w, v.backlog.get(&fam).copied().unwrap_or(0))), gb(lim), gb(resume_at(lim))).trim_end().to_string());
                 over_any = true;
             }
@@ -621,7 +644,7 @@ fn pass(node: &Arc<Node>) {
             v.hold_index.insert("ord.v1".into(), why);
         }
         // Compact the file on its own when sealing has left much of it free pages.
-        v.compact = compact_check(&mut f, node, &key, &v, auto, &mut to_compact);
+        v.compact = compact_check(&mut f, &key, &v, auto, fl, sealing_now.as_deref(), &mut to_compact);
         // A bulk index build (ixbulk) waits at its next save point.
         arcade_chaindb::ixbulk::set_index_hold(c, v.hold_index.get("ord.v1").cloned());
         for (k, why) in f.let_go.iter().filter(|(k, _)| k.0 == c) {
@@ -638,6 +661,9 @@ fn pass(node: &Arc<Node>) {
         f.waiting_at_kick = waiting_all;
     }
     drop(f);
+    for line in events {
+        let _ = node.app.event("chains", &line);
+    }
     start_compactions(node, to_compact);
     if kick && crate::arcseal::sealing().is_none() {
         crate::arcseg::kick();
@@ -647,7 +673,7 @@ fn pass(node: &Arc<Node>) {
 /// Start an automatic compaction of a chain's file when it is due, and what the Manage box says about it. Due
 /// when the free pages inside the file pass max(COMPACT_MIN_FREE, COMPACT_SHARE of the file), no install or index build
 /// runs on the chain, the drive has room for the compacted copy, and none ran on it for COMPACT_EVERY.
-fn compact_check(f: &mut Flow, node: &Node, key: &str, v: &View, auto: bool, start: &mut Vec<(String, u16, u64, u64)>) -> String {
+fn compact_check(f: &mut Flow, key: &str, v: &View, auto: bool, fl: u64, sealing_now: Option<&str>, start: &mut Vec<(String, u16, u64, u64)>) -> String {
     let inside = v.db_file.saturating_sub(v.live);
     let threshold = COMPACT_MIN_FREE.max((v.db_file as f64 * COMPACT_SHARE) as u64);
     if let Some(x) = f.compactions.get(key).filter(|x| x.running) {
@@ -660,7 +686,7 @@ fn compact_check(f: &mut Flow, node: &Node, key: &str, v: &View, auto: bool, sta
     if inside <= threshold || v.db_file == 0 {
         return when;
     }
-    if v.blocks_wait || crate::addrsvc::building(v.c) || crate::ixinitsvc::building(v.c) {
+    if v.blocks_wait || v.building {
         return format!("{:.1} GB of free pages inside the file: compacts automatically once its install and index builds are done", gb(inside));
     }
     // At most once per COMPACT_EVERY, across restarts too (the start is saved), and a refusal this run waits as long.
@@ -671,11 +697,11 @@ fn compact_check(f: &mut Flow, node: &Node, key: &str, v: &View, auto: bool, sta
     let free = f.drives.get(&v.drive).map(|d| d.free).unwrap_or(0);
     // The copy is the live pages, and the journal and index files copied beside it (ChainDb::relocate).
     let copy = v.live + v.files.iter().map(|x| x.1).sum::<u64>() + v.index_files;
-    if free < copy + COMPACT_ROOM + floor(node) {
+    if free < copy + COMPACT_ROOM + fl {
         return format!("{:.1} GB of free pages inside the file, but the drive has {:.1} GB free and the compacted copy needs about {:.1} GB: waiting for room", gb(inside), gb(free), gb(copy + COMPACT_ROOM));
     }
     // Not in the middle of sealing one of its segments: the next pass.
-    if crate::arcseal::sealing().is_some_and(|s| s.0.starts_with(&format!("{key} "))) {
+    if sealing_now.is_some_and(|s| s.starts_with(&format!("{key} "))) {
         return format!("{:.1} GB of free pages inside the file: compacts automatically once the segment being sealed is done", gb(inside));
     }
     start.push((key.to_string(), v.c, v.db_file, v.live));
@@ -724,7 +750,7 @@ fn blocks_waiting(node: &Node, net: &arcade_arc::params::Net, p: &arcade_chain::
 
 /// A family held for sealing: still held (Some, with a note), or let go because sealing hasn't moved it for
 /// GIVE_UP_HOLD (None; said once). A hold that sealing works off stays.
-fn hold_or_let_go(f: &mut Flow, node: &Node, k: (u16, u8), sealed: u64, name: &str, what: &str) -> Option<String> {
+fn hold_or_let_go(f: &mut Flow, events: &mut Vec<String>, earn_why: &str, k: (u16, u8), sealed: u64, name: &str, what: &str) -> Option<String> {
     if f.let_go.contains_key(&k) {
         return None;
     }
@@ -739,10 +765,10 @@ fn hold_or_let_go(f: &mut Flow, node: &Node, k: (u16, u8), sealed: u64, name: &s
     let why = format!(
         "sealing hasn't moved {name} {what} for {} minutes ({}): going on without the limit until it does",
         GIVE_UP_HOLD.as_secs() / 60,
-        crate::arcseg::earn_state()["why"].as_str().unwrap_or("")
+        earn_why
     );
     eprintln!("seal flow: {why}");
-    let _ = node.app.event("chains", &format!("seal flow: {why}"));
+    events.push(format!("seal flow: {why}"));
     f.let_go.insert(k, why);
     f.holding.remove(&k);
     None
@@ -758,10 +784,10 @@ fn install_left(node: &Node, key: &str, indexes: &[String], have: u64) -> u64 {
 }
 
 /// The installs' size left on a drive, and whether it fits with room to spare (the limit and the floor).
-fn left_on(f: &Flow, drive: &str, node: &Node) -> (u64, bool) {
+fn left_on(f: &Flow, drive: &str, lim: u64, fl: u64) -> (u64, bool) {
     let left: u64 = f.chains.values().filter(|v| v.drive == drive).map(|v| v.left).sum();
     let free = f.drives.get(drive).map(|d| d.free).unwrap_or(0);
-    (left, free > left + limit(node) + floor(node))
+    (left, free > left + lim + fl)
 }
 
 /// The mount point holding `p` (the drive), from /proc/mounts; the path itself elsewhere.
@@ -790,6 +816,7 @@ fn trend(d: &Drive) -> (Option<f64>, Option<f64>) {
 }
 
 fn summary(node: &Node) {
+    let (lim, fl) = (limit(node), floor(node));
     let mut f = FLOW.lock().unwrap();
     let now = Instant::now();
     let recent: Vec<&(Instant, String, u8, u64)> = f.closed.iter().filter(|c| now.duration_since(c.0) <= SUMMARY_EVERY).collect();
@@ -808,7 +835,7 @@ fn summary(node: &Node) {
         .drives
         .iter()
         .map(|(id, d)| {
-            let (left, fits) = left_on(&f, id, node);
+            let (left, fits) = left_on(&f, id, lim, fl);
             let installs = if left == 0 { String::new() } else if fits { format!(", installs need about {:.0} GB more: they fit", gb(left)) } else { format!(", installs need about {:.0} GB more: they won't fit", gb(left)) };
             match trend(d) {
                 (Some(r), Some(h)) if !(left > 0 && fits) => format!("{id} {:.0} GB free, {:.1} GB/h used, full in about {:.0} h at this rate{installs}", gb(d.free), r / (1u64 << 30) as f64, h),
@@ -822,7 +849,7 @@ fn summary(node: &Node) {
         recent.len(),
         if recent.len() == 1 { "" } else { "s" },
         gb(sealed),
-        gb(limit(node)),
+        gb(lim),
         if parts.is_empty() { "no coin kept in full".into() } else { parts.join("; ") },
         drives.join("; ")
     );
@@ -856,8 +883,8 @@ fn stalled(node: &Node) -> bool {
 
 /// seal.flow: the settings, each coin kept in full (database, waiting, sealed, holds), the drives, the sealer.
 pub fn status(node: &Node) -> Result<Value, String> {
+    let (lim, fl, auto) = (limit(node), floor(node), auto_compact(node));
     let f = FLOW.lock().unwrap();
-    let lim = limit(node);
     let chains: Vec<Value> = f
         .chains
         .iter()
@@ -886,7 +913,7 @@ pub fn status(node: &Node) -> Result<Value, String> {
         .iter()
         .map(|(id, d)| {
             let (rate, full_in) = trend(d);
-            let (left, fits) = left_on(&f, id, node);
+            let (left, fits) = left_on(&f, id, lim, fl);
             json!({"drive": id, "free": d.free, "total": d.total, "paused": d.paused, "used_per_hour": rate, "full_in_hours": full_in, "installs_left": left, "installs_fit": fits})
         })
         .collect();
@@ -902,7 +929,7 @@ pub fn status(node: &Node) -> Result<Value, String> {
     drop(f);
     Ok(json!({
         "limit": lim, "limit_default": default_limit(), "resume_at": resume_at(lim), "ram": mem,
-        "floor": floor(node), "floor_default": DEFAULT_FLOOR, "floor_resume": floor(node) + RESUME_MARGIN, "auto_compact": auto_compact(node),
+        "floor": fl, "floor_default": DEFAULT_FLOOR, "floor_resume": fl + RESUME_MARGIN, "auto_compact": auto,
         "note": "Data waiting to be sealed is kept in your RAM's cache so sealing reads it from memory. A larger limit seals in bigger batches but takes memory from the rest of your system: don't set more than your machine can spare.",
         "chains": chains,
         "drives": drives,
