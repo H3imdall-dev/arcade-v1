@@ -1029,6 +1029,18 @@ fn quarantine(arc: &Path, dir: &Path, rename: &mut dyn FnMut(&Path, &Path) -> st
     Ok(to)
 }
 
+/// Flush a folder's entries (a rename in it) to disk. Unix only: Windows can't open a folder as a file, and NTFS
+/// journals the rename itself.
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 /// Does a folder hold sealed bytes (or a finished replica) that must not be thrown away?
 fn holds_sealed(dir: &Path) -> bool {
     dir.join("sealed.bin").exists() || dir.join("replica.json").exists()
@@ -1219,8 +1231,16 @@ impl Open {
     fn save(&self) -> Result<(), String> {
         let v = json!({"chain": self.chain, "family": self.family, "first": self.first, "through": self.through, "bytes": self.bytes, "canon": self.canon});
         let tmp = self.dir.join("open.json.tmp");
-        std::fs::write(&tmp, v.to_string()).map_err(|e| e.to_string())?;
-        rename_retrying(&tmp, &self.dir.join("open.json"), MOVE_TRIES, &mut fs_rename).map_err(|e| e.to_string())
+        // On disk before the rename, and the rename on disk before this returns: the caller prunes plain copies
+        // against this state (arcseg::seal_on), so a crash must leave either the old open.json or this one.
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(v.to_string().as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        rename_retrying(&tmp, &self.dir.join("open.json"), MOVE_TRIES, &mut fs_rename).map_err(|e| e.to_string())?;
+        sync_dir(&self.dir)
     }
 
     fn file(&self) -> Result<std::fs::File, String> {
