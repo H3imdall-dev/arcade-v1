@@ -654,6 +654,8 @@ pub struct ChainDb {
     fetcher: std::sync::RwLock<Option<SealedReader>>,
     /// The last blocks read from a sealed copy or fetched (FETCHED_KEPT).
     fetched: std::sync::Mutex<std::collections::VecDeque<(u16, Hash256, Arc<Vec<u8>>)>>,
+    /// Sealed or fetched blocks parsed into their transactions, the oldest let go past its share of memory.
+    parsed: std::sync::Mutex<Parsed>,
     sealed_journal: std::sync::RwLock<Option<SealedJournalReader>>,
     /// Chains whose tip was wound back when the databases opened (a stop that left without
     /// writing the coin caches): chain -> (tip it had, height it was wound back to).
@@ -670,6 +672,62 @@ pub type SealedReader = Arc<dyn Fn(u16, &Hash256) -> Option<Vec<u8>> + Send + Sy
 /// Blocks read from a sealed copy or fetched, kept for the next asks (one reader of a block's
 /// transactions asks once per transaction).
 const FETCHED_KEPT: usize = 16;
+/// How much memory the parsed sealed blocks may take: a 32nd of the machine's, from 64 MiB to 1 GiB
+/// (4 GiB of memory assumed where it can't be read). A reader of spent coins (the address build, a
+/// bulk index build's read-ahead on up to 32 threads) asks for one transaction at a time, often
+/// thousands from the same blocks, and parsing the whole block for each was most of its time; the
+/// blocks those threads read at once come to about 100 MiB even in a busy stretch.
+fn parsed_cap(mem: Option<u64>) -> usize {
+    (mem.unwrap_or(4 << 30) / 32).clamp(64 << 20, 1 << 30) as usize
+}
+
+/// About the memory a parsed block's transactions take.
+fn parsed_size(txs: &[Tx]) -> usize {
+    txs.iter()
+        .map(|t| {
+            std::mem::size_of::<Tx>()
+                + t.raw.len()
+                + t.inputs.iter().map(|i| std::mem::size_of_val(i) + i.script_sig.len() + i.witness.iter().map(|w| w.len() + 24).sum::<usize>()).sum::<usize>()
+                + t.outputs.iter().map(|o| std::mem::size_of_val(o) + o.script_pubkey.len()).sum::<usize>()
+        })
+        .sum()
+}
+
+/// The parsed blocks kept: by (chain, block hash), with the order they came in and their size.
+struct Parsed {
+    blocks: std::collections::HashMap<(u16, Hash256), Arc<Vec<Tx>>>,
+    order: std::collections::VecDeque<((u16, Hash256), usize)>,
+    bytes: usize,
+    cap: usize,
+}
+
+impl Parsed {
+    fn new(cap: usize) -> Parsed {
+        Parsed { blocks: Default::default(), order: Default::default(), bytes: 0, cap }
+    }
+
+    fn get(&self, c: u16, hash: &Hash256) -> Option<Arc<Vec<Tx>>> {
+        self.blocks.get(&(c, *hash)).cloned()
+    }
+
+    fn put(&mut self, c: u16, hash: Hash256, txs: Arc<Vec<Tx>>) {
+        let size = parsed_size(&txs);
+        if self.blocks.insert((c, hash), txs).is_some() {
+            return;
+        }
+        self.order.push_back(((c, hash), size));
+        self.bytes += size;
+        while self.bytes > self.cap && self.order.len() > 1 {
+            let (k, n) = self.order.pop_front().unwrap();
+            self.blocks.remove(&k);
+            self.bytes -= n;
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Parsed::new(self.cap);
+    }
+}
 /// Reads a pruned index journal record (chain, family, height) from this arcade's sealed copy.
 pub type SealedJournalReader = Arc<dyn Fn(u16, u8, u32) -> Option<Vec<u8>> + Send + Sync>;
 
@@ -801,6 +859,7 @@ impl ChainDb {
             sealed: Default::default(),
             fetcher: Default::default(),
             fetched: Default::default(),
+            parsed: std::sync::Mutex::new(Parsed::new(parsed_cap(crate::initpass::mem_total()))),
             sealed_journal: Default::default(),
             recovered_at_start: Default::default(),
             ixsets: Default::default(),
@@ -838,6 +897,7 @@ impl ChainDb {
             sealed: Default::default(),
             fetcher: Default::default(),
             fetched: Default::default(),
+            parsed: std::sync::Mutex::new(Parsed::new(parsed_cap(crate::initpass::mem_total()))),
             sealed_journal: Default::default(),
             recovered_at_start: Default::default(),
             ixsets: Default::default(),
@@ -1799,6 +1859,7 @@ impl ChainDb {
     pub fn set_sealed_reader(&self, f: SealedReader) {
         *self.sealed.write().unwrap() = Some(f);
         self.fetched.lock().unwrap().clear();
+        self.parsed.lock().unwrap().clear();
     }
 
     /// Set where a block whose body isn't here (pruned, no sealed copy) is fetched from:
@@ -1807,6 +1868,7 @@ impl ChainDb {
     pub fn set_block_fetcher(&self, f: SealedReader) {
         *self.fetcher.write().unwrap() = Some(f);
         self.fetched.lock().unwrap().clear();
+        self.parsed.lock().unwrap().clear();
     }
 
     pub fn set_sealed_journal_reader(&self, f: SealedJournalReader) {
@@ -1910,9 +1972,18 @@ impl ChainDb {
         let c = params.chain_no;
         let m = self.store(c).read(|r| r.get(BLOCK_META, &k_block(c, b))).ok()??;
         let h80: [u8; 80] = m.get(..80)?.try_into().ok()?;
-        let raw = self.sealed_raw(c, &Header::parse(&h80).hash())?;
-        let block = arcade_chain::Block::parse_with(&raw, &params.format).ok()?;
-        block.txs.into_iter().nth(p as usize)
+        let hash = Header::parse(&h80).hash();
+        let kept = self.parsed.lock().unwrap().get(c, &hash);
+        let txs = match kept {
+            Some(txs) => txs,
+            None => {
+                let raw = self.sealed_raw(c, &hash)?;
+                let txs = Arc::new(arcade_chain::Block::parse_with(&raw, &params.format).ok()?.txs);
+                self.parsed.lock().unwrap().put(c, hash, txs.clone());
+                txs
+            }
+        };
+        txs.get(p as usize).cloned()
     }
 
     /// Raw block bytes, rebuilt exactly from the stored parts (a sealed block's from its
@@ -3289,6 +3360,44 @@ fn add_hist(l: &Logged, c: u16, sid: &[u8; 21], height: u32, t12: &[u8; 12], rec
     let mut v = (r0 + recv).to_be_bytes().to_vec();
     v.extend_from_slice(&(s0 + spent).to_be_bytes());
     l.put(SCRIPT_HIST, &k, &v)
+}
+
+#[cfg(test)]
+mod parsed_tests {
+    use super::*;
+
+    #[test]
+    fn the_parsed_blocks_take_a_32nd_of_memory_from_64_mib_to_1_gib() {
+        let gib = 1u64 << 30;
+        assert_eq!(parsed_cap(Some(gib)), 64 << 20);
+        assert_eq!(parsed_cap(Some(4 * gib)), 128 << 20);
+        assert_eq!(parsed_cap(Some(16 * gib)), 512 << 20);
+        assert_eq!(parsed_cap(Some(64 * gib)), 1 << 30);
+        assert_eq!(parsed_cap(None), 128 << 20, "4 GiB assumed where it can't be read");
+    }
+
+    /// Past its cap the oldest block goes first; the newest stays even when it alone is over.
+    #[test]
+    fn the_oldest_parsed_block_goes_first_past_the_cap() {
+        let tx = |n: u8| Tx { version: 1, time: None, inputs: vec![], outputs: vec![], lock_time: 0, txid: Hash256([n; 32]), raw: vec![n; 1000], hogex: false };
+        let one = parsed_size(&[tx(0)]);
+        let mut p = Parsed::new(2 * one);
+        let h = |n: u8| Hash256([n; 32]);
+        for n in 1..=3 {
+            p.put(1, h(n), Arc::new(vec![tx(n)]));
+        }
+        assert!(p.get(1, &h(1)).is_none(), "the oldest went");
+        assert_eq!(p.get(1, &h(2)).unwrap()[0].raw, vec![2; 1000]);
+        assert!(p.get(1, &h(3)).is_some());
+        assert!(p.get(2, &h(3)).is_none(), "by chain too");
+        assert_eq!(p.bytes, 2 * one);
+        let mut small = Parsed::new(10);
+        small.put(1, h(9), Arc::new(vec![tx(9)]));
+        assert!(small.get(1, &h(9)).is_some(), "one block over the cap is still kept");
+        small.clear();
+        assert!(small.get(1, &h(9)).is_none());
+        assert_eq!((small.bytes, small.cap), (0, 10));
+    }
 }
 
 #[cfg(test)]
