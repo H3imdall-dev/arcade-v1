@@ -1,8 +1,8 @@
 # Arc roots: canonical roots for merge-mined blocks, and orphan listings
 
-Status: on branch `team/arc-roots`, **rules version 10, scheduled on no network yet**. The testnet
-height is Martin's to pick (see "Rollout"). Dunes (docs/DUNES.md) is listed from version 10 too (Martin 2026-12-10: one version for both). Dunes was never
-scheduled anywhere, so the move changes nothing on any network.
+Status: **rules version 10, scheduled on the testnet from block 15,000** (`params::RULES_V10_HEIGHT`,
+Martin 2026-12-10); mainnet has no height for it. Dunes (docs/DUNES.md) is listed from version 10
+too (one version for both); it was never scheduled anywhere before.
 
 ## The problem
 
@@ -215,12 +215,18 @@ A known limit: a key that commits a batch naming a listing and never proves it k
 from being orphaned for each proof window it commits in. It must mine a registration work stamp each
 time, and can commit again only after the window it left open is over.
 
-## Rollout (Martin decides)
+## Rollout
 
-- **The testnet height for rules version 10.** Add `(10, RULES_V10_HEIGHT)` to `TESTNET.rules`
-  after `(9, 13_000)`. Follow v9's notes: the release must be out well before the height, the
-  height must not end in 80 to 99, and arcades that don't know v10 stop there. Mainnet has no
-  height yet.
+- **The testnet height: 15,000** (`RULES_V10_HEIGHT`, `(10, RULES_V10_HEIGHT)` in `TESTNET.rules`
+  after `(9, 13_000)`; Martin 2026-12-10). It doesn't end in 80 to 99. The release must be out well
+  before it:
+  - an arcade older than v0.1.221 doesn't know version 10: it refuses block 15,000 ("a block made
+    under newer rules than this arcade knows: update this arcade") and, from the schedule other
+    arcades tell the mesh, says "update it before block 15000" ahead of time;
+  - v0.1.221 and v0.1.222 know version 10 but have no height for it: they expect version 9 at
+    15,000, refuse the block (`ChainError::RulesVersion`) and stop following there too, **without**
+    the update notice (they know every version the mesh names). Their operators must be told.
+  Mainnet has no height yet.
 - **Defaults:** `ORPHAN_PERIODS` = 4, `ORPHAN_MIN_BACKERS` = 2, and the recent window of one audit
   period.
 - **Superseding raw listings that have holders.** Should a raw listing of a merge-mined chain that

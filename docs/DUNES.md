@@ -134,7 +134,7 @@ segments as for any journal family.
 
 The catalog takes family 14 only from rules version **10** (`params::RULES_DUNES`, `params::dunes_listed`), the
 version that also brings arc roots (docs/ARC-ROOTS.md). Before it, dune segments are sealed and kept here, unlisted and
-unpaid. Listing switches on at the height a network schedules version 10 at; no rebuild is needed: the segments
+unpaid. Listing switches on at the height a network schedules version 10 at (the testnet: block 15,000); no rebuild is needed: the segments
 sealed before it are offered, attested and registered from then on as any family's.
 
 Until then a dunes segment is named nowhere outside this arcade. It has no catalog entry, it is in no registration

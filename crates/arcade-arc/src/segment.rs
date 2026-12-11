@@ -311,15 +311,21 @@ impl Run {
 mod tests {
     use super::*;
 
-    /// Dunes segments are listed on no network yet: rules version 9 (ord packs, testnet from 13,000) doesn't take them.
+    /// Dunes segments come with rules version 10 (the testnet from 15,000), not with version 9 (ord packs, testnet from
+    /// 13,000); mainnet lists none.
     #[test]
-    fn dunes_are_not_listed_with_ord_packs() {
-        for net in [&params::TESTNET, &params::MAINNET] {
-            for h in [0, params::RULES_V9_HEIGHT, u64::MAX] {
-                assert!(!family_at(net, FAMILY_DUNES, h), "dunes listed at {h}");
-            }
+    fn dunes_are_listed_with_arc_roots_not_with_ord_packs() {
+        let (v9, v10) = (params::RULES_V9_HEIGHT, params::RULES_V10_HEIGHT);
+        for h in [0, v9, v10 - 1] {
+            assert!(!family_at(&params::TESTNET, FAMILY_DUNES, h), "dunes listed at {h}");
         }
-        assert!(family_at(&params::TESTNET, FAMILY_ORD, params::RULES_V9_HEIGHT));
+        for h in [v10, v10 + 1, u64::MAX] {
+            assert!(family_at(&params::TESTNET, FAMILY_DUNES, h), "dunes not listed at {h}");
+        }
+        for h in [0, v9, v10, u64::MAX] {
+            assert!(!family_at(&params::MAINNET, FAMILY_DUNES, h), "dunes listed on mainnet at {h}");
+        }
+        assert!(family_at(&params::TESTNET, FAMILY_ORD, v9));
     }
 
     #[test]
@@ -552,10 +558,12 @@ mod tests {
         for k in ["ltc", "ltctest", "btc", "dgb", "dgbtest", "kot", "arctest", "arc", "nosuchchain"] {
             assert!(!canonical_at(&net, k, FAMILY_BLOCKS, u64::MAX), "{k}");
         }
-        // Scheduled on no network yet.
-        for n in [&params::TESTNET, &params::MAINNET] {
-            assert!(!canonical_at(n, "doge", FAMILY_BLOCKS, u64::MAX));
-        }
+        // The testnet from its version 10 height; mainnet not at all.
+        let v10 = params::RULES_V10_HEIGHT;
+        assert!(!canonical_at(&params::TESTNET, "doge", FAMILY_BLOCKS, v10 - 1));
+        assert!(canonical_at(&params::TESTNET, "doge", FAMILY_BLOCKS, v10) && canonical_at(&params::TESTNET, "doge", FAMILY_BLOCKS, u64::MAX));
+        assert!(!canonical_at(&params::TESTNET, "ltc", FAMILY_BLOCKS, u64::MAX) && !canonical_at(&params::TESTNET, "doge", FAMILY_ORD, u64::MAX));
+        assert!([0, v10, u64::MAX].iter().all(|h| !canonical_at(&params::MAINNET, "doge", FAMILY_BLOCKS, *h)));
     }
 
     #[test]

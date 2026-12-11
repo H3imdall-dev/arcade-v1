@@ -1784,6 +1784,9 @@ mod tests {
         const V10: Net = Net { rules: &[(3, 0), (9, 50), (10, 100)], ..TESTNET };
         assert!(!segment::family_at(&V10, DUNES, 99));
         assert!(segment::family_at(&V10, DUNES, 100) && segment::family_at(&V10, DUNES, 10_000_000));
+        // The testnet: from RULES_V10_HEIGHT.
+        let h = arcade_arc::params::RULES_V10_HEIGHT;
+        assert!(!segment::family_at(&TESTNET, DUNES, h - 1) && segment::family_at(&TESTNET, DUNES, h) && segment::family_at(&TESTNET, DUNES, 10_000_000));
     }
 
     #[test]
