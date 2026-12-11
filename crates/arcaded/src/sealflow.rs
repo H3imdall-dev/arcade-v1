@@ -3,11 +3,14 @@
 //!
 //! The settled journal records leave the chain's database for the journal files (arcade_chaindb::jfiles, #441) on the
 //! chain's own thread (crate::chains), and sealing a range deletes its files (ChainDb::prune_journals). On top of that,
-//! the "seal flow" thread, every 15 s, for each coin kept in full:
+//! the "seal flow" thread, every 15 s, for each coin kept in full (sealing and its holds only for coins with Earn
+//! ARCADE on, the operator's switch, on by default; a coin switched off is only paused by a nearly full drive):
 //! - measures the plain data waiting to be sealed: the block bodies in the database and each family's journal files;
 //! - holds back the producer of a family at its limit (block download for the blocks, the index for its journals)
 //!   until sealing brings it to half the limit; never block download or an index within 1,000 blocks
-//!   of the height it follows. A hold that sealing can't work off (no progress for 15 minutes) is let go, said;
+//!   of the height it follows. History that was waiting when a coin was first seen here with Earn on is a backlog,
+//!   sealed at the lowest priority without holding anything: the limit counts only what waits past it. A hold
+//!   that sealing can't work off (no progress for 15 minutes) is let go, said;
 //! - holds back block download and indexing on a drive with less free space than the floor, until it has the floor
 //!   + 5 GB again; sealing goes on, as it frees space;
 //! - wakes the sealer when a segment's worth more is waiting; logs a summary every 10 minutes and a stall
@@ -54,6 +57,36 @@ const FLOOR_KEY: &[u8] = b"sealflow:floor";
 /// sealflow:compacted:<chain key>: when its last automatic compaction started (unix seconds), so a restart keeps to
 /// COMPACT_EVERY.
 const COMPACTED_KEY: &str = "sealflow:compacted:";
+/// sealflow:backlog:<chain key>:<family>: the history waiting from before seal as you go (bytes), [`backlog_now`].
+const BACKLOG_KEY: &str = "sealflow:backlog:";
+/// A backlog is saved again once sealing has brought it down by this much (or to nothing).
+const BACKLOG_STEP: u64 = 256 << 20;
+
+/// The backlog of a family now that `waiting` waits, from the one saved (`saved`; None the first time the coin is
+/// seen with Earn on): all of what waits the first time, then never more than what waits (sealing works it down,
+/// and it never grows back). Whether to save it again with it.
+fn backlog_now(saved: Option<u64>, waiting: u64) -> (u64, bool) {
+    match saved {
+        None => (waiting, true),
+        Some(b) if waiting < b => (waiting, b - waiting >= BACKLOG_STEP || waiting == 0),
+        Some(b) => (b, false),
+    }
+}
+
+/// What of `waiting` counts against the limit: what waits past the backlog.
+fn past_backlog(waiting: u64, backlog: u64) -> u64 {
+    waiting.saturating_sub(backlog)
+}
+
+/// What of a family's `waiting` counts against the limit: nothing when Earn ARCADE is off for its coin (it isn't
+/// sealed, so its producers are never held for sealing), else what waits past its backlog.
+fn counted(earn: bool, waiting: u64, backlog: u64) -> u64 {
+    if earn {
+        past_backlog(waiting, backlog)
+    } else {
+        0
+    }
+}
 
 fn last_compacted(node: &Node, key: &str) -> Option<u64> {
     read_u64(node, format!("{COMPACTED_KEY}{key}").as_bytes())
@@ -165,6 +198,12 @@ struct View {
     compact: String,
     /// When its last automatic compaction started (unix seconds, saved).
     last_compacted: Option<u64>,
+    /// Earn ARCADE is on for it (the operator's switch, on by default): only then is it sealed, and held for sealing.
+    earn: bool,
+    /// By family: the history that was waiting when seal as you go first saw the coin with Earn on, as sealing has
+    /// worked it down (saved, [`backlog_now`]). Sealed at the lowest priority without holding anything; the limit
+    /// holds apply to what waits past it.
+    backlog: BTreeMap<u8, u64>,
 }
 
 /// An automatic compaction started: when, the chain, and its file's size before.
@@ -406,6 +445,21 @@ fn pass(node: &Arc<Node>) {
         v.db_file = node.chain.file_bytes(c);
         v.live = node.chain.live_bytes(c).unwrap_or(0);
         v.last_compacted = last_compacted(node, key);
+        v.earn = crate::arcseg::earn_on(node, key);
+        let mut fams: Vec<(u8, u64)> = vec![(arcade_arc::segment::FAMILY_BLOCKS, 0)];
+        fams.extend(v.files.iter().copied());
+        for (fam, _) in fams {
+            let k = format!("{BACKLOG_KEY}{key}:{fam}");
+            if !v.earn {
+                // Switched off: switched on again later, what waits then is history again.
+                if read_u64(node, k.as_bytes()).is_some() {
+                    let _ = node.app.store.write(|w| w.del(arcade_app::META, k.as_bytes()).map(|_| ()));
+                }
+                continue;
+            }
+            // (The blocks' waiting bytes are measured below.)
+            v.backlog.insert(fam, read_u64(node, k.as_bytes()).unwrap_or(u64::MAX));
+        }
         v.index_files = crate::initsync::dir_bytes(&node.chain.own_dir(c).join(arcade_chaindb::ixset::DIR));
         v.sealed = replicas.iter().filter(|r| r.chain == key).map(|r| r.bytes).sum();
         v.blocks_wait = crate::arcseg::blocks_held(node, c);
@@ -417,6 +471,27 @@ fn pass(node: &Arc<Node>) {
         // measured yet at the measured part's average. Never more than the table.
         if let Some(n) = net.as_ref() {
             v.blocks = blocks_waiting(node, n, p, v.tip, v.blocks);
+        }
+        // The backlog as sealing has worked it down (saved when it moves).
+        let waiting: Vec<(u8, u64)> = std::iter::once((arcade_arc::segment::FAMILY_BLOCKS, v.blocks)).chain(v.files.iter().copied()).collect();
+        for (fam, w) in waiting {
+            let Some(saved) = v.backlog.get(&fam).copied() else { continue };
+            let (b, save) = backlog_now((saved != u64::MAX).then_some(saved), w);
+            if save {
+                let k = format!("{BACKLOG_KEY}{key}:{fam}");
+                if let Err(e) = node.app.store.write(|wr| wr.put(arcade_app::META, k.as_bytes(), b.to_string().as_bytes())) {
+                    eprintln!("seal flow: {key}: its backlog wasn't saved: {e}");
+                }
+            }
+            v.backlog.insert(fam, b);
+        }
+        if !v.earn {
+            v.notes.push(format!("Earn ARCADE is off for {}: it isn't sealed here, and nothing waits for sealing (only a nearly full drive pauses it)", p.name));
+        } else {
+            let history: u64 = v.backlog.values().sum();
+            if history >= 1 << 30 {
+                v.notes.push(format!("{:.1} GB of history from before seal as you go is sealed at the lowest priority without holding downloads or indexing; the limit holds what comes past it", gb(history)));
+            }
         }
         let header = node.chain.best_header(c).ok().flatten().and_then(|h| node.chain.header(c, &h).ok().flatten()).map(|r| r.height as u64).unwrap_or(0);
         let lent = node.offers_for(key).iter().map(|o| o.3).max().unwrap_or(0);
@@ -480,7 +555,9 @@ fn pass(node: &Arc<Node>) {
     for (key, (mut v, run)) in views {
         let p = run.params;
         let c = v.c;
-        waiting_all += v.blocks + v.files.iter().map(|x| x.1).sum::<u64>() + v.rows;
+        if v.earn {
+            waiting_all += v.blocks + v.files.iter().map(|x| x.1).sum::<u64>() + v.rows;
+        }
         let disk_paused = f.drives.get(&v.drive).is_some_and(|d| d.paused);
         // Families and their waiting data: the blocks, each journal family (its files, the table's rows with the biggest).
         let mut fams: Vec<(u8, u64)> = vec![(arcade_arc::segment::FAMILY_BLOCKS, v.blocks)];
@@ -488,6 +565,8 @@ fn pass(node: &Arc<Node>) {
         for (fam, w) in fams.clone() {
             let k = (c, fam);
             let was = f.over.contains(&k);
+            // Earn off: never held for sealing (it isn't sealed). The history from before counts for nothing.
+            let w = counted(v.earn, w, v.backlog.get(&fam).copied().unwrap_or(0));
             let now_over = if was { w > resume_at(lim) } else { w >= lim };
             if now_over {
                 f.over.insert(k);
@@ -507,7 +586,7 @@ fn pass(node: &Arc<Node>) {
                 v.notes.push(format!("{:.1} GB of blocks wait to be sealed: they are sealed once {} has finished installing and building its indexes", gb(v.blocks), p.name));
             } else if !near {
                 if let Some(why) = hold_or_let_go(&mut f, node, (c, arcade_arc::segment::FAMILY_BLOCKS), sealed_through(arcade_arc::segment::FAMILY_BLOCKS), p.name, "blocks") {
-                    v.hold_blocks = Some(format!("paused: sealing catching up ({:.1} of {:.1} GB of blocks waiting; goes on at {:.1} GB) {why}", gb(v.blocks), gb(lim), gb(resume_at(lim))).trim_end().to_string());
+                    v.hold_blocks = Some(format!("paused: sealing catching up ({:.1} of {:.1} GB of new blocks waiting; goes on at {:.1} GB) {why}", gb(past_backlog(v.blocks, v.backlog.get(&arcade_arc::segment::FAMILY_BLOCKS).copied().unwrap_or(0))), gb(lim), gb(resume_at(lim))).trim_end().to_string());
                     over_any = true;
                 }
             }
@@ -524,7 +603,7 @@ fn pass(node: &Arc<Node>) {
             }
             let what = crate::arcseg::family_name(fam);
             if let Some(why) = hold_or_let_go(&mut f, node, (c, fam), sealed_through(fam), p.name, what) {
-                v.hold_index.insert(ix.to_string(), format!("paused: sealing catching up ({:.1} of {:.1} GB of the {what} journal waiting; goes on at {:.1} GB) {why}", gb(w), gb(lim), gb(resume_at(lim))).trim_end().to_string());
+                v.hold_index.insert(ix.to_string(), format!("paused: sealing catching up ({:.1} of {:.1} GB of the {what} journal waiting; goes on at {:.1} GB) {why}", gb(past_backlog(w, v.backlog.get(&fam).copied().unwrap_or(0))), gb(lim), gb(resume_at(lim))).trim_end().to_string());
                 over_any = true;
             }
         }
@@ -754,7 +833,7 @@ fn summary(node: &Node) {
 /// Work waits and no segment has closed for STALL_AFTER: say why. Whether it said so.
 fn stalled(node: &Node) -> bool {
     let f = FLOW.lock().unwrap();
-    let waiting: u64 = f.chains.values().map(|v| v.blocks + v.files.iter().map(|x| x.1).sum::<u64>()).sum();
+    let waiting: u64 = f.chains.values().filter(|v| v.earn).map(|v| v.blocks + v.files.iter().map(|x| x.1).sum::<u64>()).sum();
     let since = f.last_close.or_else(|| STARTED.get().copied()).unwrap_or_else(Instant::now);
     if waiting < KICK_BYTES || since.elapsed() < STALL_AFTER || crate::arcseal::sealing().is_some() {
         return false;
@@ -856,6 +935,33 @@ mod tests {
         // A big machine (64 GB: 8 GB limit): 4 GB under it; a 16 GB limit: 5 GB under it.
         assert_eq!(resume_at(8 << 30), 4 << 30);
         assert_eq!(resume_at(16 << 30), 11 << 30);
+    }
+
+    /// An arcade updating with years of plain history isn't held at once: what waits the first time is backlog,
+    /// worked down by sealing and never grown back; the limit holds only what comes past it.
+    #[test]
+    fn history_from_before_is_backlog_and_only_new_data_is_held() {
+        let gb = 1u64 << 30;
+        let lim = 8 * gb;
+        // First seen with 400 GB waiting: all of it is backlog, nothing past it.
+        let (b, save) = backlog_now(None, 400 * gb);
+        assert!(save);
+        assert_eq!(past_backlog(400 * gb, b), 0);
+        // Sealing works it down to 300 GB: the backlog follows (saved).
+        let (b, save) = backlog_now(Some(b), 300 * gb);
+        assert_eq!((b, save), (300 * gb, true));
+        // A small step isn't saved each time, and the backlog never grows back.
+        assert_eq!(backlog_now(Some(b), 300 * gb - (1 << 20)), (300 * gb - (1 << 20), false));
+        assert_eq!(backlog_now(Some(b), 305 * gb), (300 * gb, false));
+        // New data past it: under the limit nothing holds, at it the producer waits.
+        assert!(past_backlog(305 * gb, b) < lim);
+        assert!(past_backlog(308 * gb, b) >= lim);
+        // Worked off to nothing: saved as 0, and the limit counts everything again.
+        assert_eq!(backlog_now(Some(b), 0), (0, true));
+        assert_eq!(past_backlog(9 * gb, 0), 9 * gb);
+        // Earn switched off by the operator: nothing of it counts, however much waits.
+        assert_eq!(counted(false, 900 * gb, 0), 0);
+        assert_eq!(counted(true, 9 * gb, 0), 9 * gb);
     }
 
     /// The 6-hour spacing of automatic compactions counts from the saved start, so a restart doesn't compact again.

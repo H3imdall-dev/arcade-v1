@@ -1064,7 +1064,7 @@ pub fn earn_state_for(on: bool, name: &str) -> serde_json::Value {
     let mut v = earn_state();
     if !on {
         v["code"] = "earn_off".into();
-        v["why"] = format!("Earn ARCADE is off for {name}: its data is sealed and ready but not offered or paid for (arc.earn with on: true switches it on)").into();
+        v["why"] = format!("Earn ARCADE is off for {name}: none of it is sealed or measured (arc.earn with on: true switches it on)").into();
     }
     v
 }
@@ -1150,14 +1150,15 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
     // every round, and taking only the first with work starved the families after it.
     let kept_here = kept(node, net, height);
     STATE.lock().unwrap().off = kept_here.iter().filter(|p| !crate::arcsvc::runs(p) && !earn_on(node, p.key)).map(|p| p.name.to_string()).collect();
-    // Seal as you go: every coin kept in full seals, Earn on or off (Earn only decides
-    // whether the sealed data is registered, offered and paid). While a chain installs or builds its indexes
-    // (holding_chains), its own blocks and coins wait as before and its journal families seal; the other chains seal
-    // everything meanwhile.
+    // Seal as you go, for every coin with Earn ARCADE on (on by default for every coin kept in full; the operator's
+    // switch turns it off per coin, and a coin switched off is neither sealed nor pruned for sealing here). While a
+    // chain installs or builds its indexes (holding_chains), its own blocks and coins wait as before and its journal
+    // families seal; the other chains seal everything meanwhile.
     let holding: Vec<u16> = if yield_to_installs { holding_chains(node) } else { Vec::new() };
     let holding = &holding;
     let mut work: Vec<(&'static ChainParams, u8)> = kept_here
         .into_iter()
+        .filter(|p| crate::arcsvc::runs(p) || earn_on(node, p.key))
         .flat_map(|p| {
             families_sealed(node, p, net, height)
                 .into_iter()
