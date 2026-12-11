@@ -1,7 +1,7 @@
 # Arc roots: canonical roots for merge-mined blocks, and orphan listings
 
 Status: on branch `team/arc-roots`, **rules version 10, scheduled on no network yet**. The testnet
-height is Martin's to pick (see "Rollout"). Dunes moves from rules version 10 to 11. Dunes was never
+height is Martin's to pick (see "Rollout"). Dunes (docs/DUNES.md) is listed from version 10 too (Martin 2026-12-10: one version for both). Dunes was never
 scheduled anywhere, so the move changes nothing on any network.
 
 ## The problem
@@ -226,7 +226,8 @@ time, and can commit again only after the window it left open is over.
 - **Superseding raw listings that have holders.** Should a raw listing of a merge-mined chain that
   *has* holders also be superseded by a canonical one? This branch says no: its holders would lose
   their replicas, and the takeover already reconciles held raw listings.
-- **Dunes moves from rules version 10 to 11.**
+- **Dunes is listed from rules version 10 too** (`params::RULES_DUNES` = 10, `params::dunes_listed`):
+  one version brings arc roots and the dunes family.
 
 ## Not in this branch
 

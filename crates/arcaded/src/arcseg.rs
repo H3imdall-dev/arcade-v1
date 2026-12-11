@@ -463,7 +463,7 @@ pub fn families(node: &Node, p: &ChainParams, net: &Net, at: u64) -> Vec<u8> {
 }
 
 /// The families sealed here: [`families`], and the index families the catalog doesn't take yet whose journals run
-/// here from the index's start (dunes before rules version 11, docs/DUNES.md). Those are sealed and kept like
+/// here from the index's start (dunes before rules version 10, docs/DUNES.md). Those are sealed and kept like
 /// any other (their plain rows dropped); they are neither measured, offered nor registered until the catalog takes
 /// them ([`families`] is what those use).
 pub fn families_sealed(node: &Node, p: &ChainParams, net: &Net, at: u64) -> Vec<u8> {
@@ -1768,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn dunes_is_family_14_listed_from_rules_version_11() {
+    fn dunes_is_family_14_listed_from_rules_version_10() {
         use arcade_chaindb::journal::DUNES;
         assert_eq!(DUNES, segment::FAMILY_DUNES);
         assert_eq!(DUNES, 14);
@@ -1777,9 +1777,13 @@ mod tests {
         assert!(JOURNALED.contains(&(DUNES, arcade_ledger::dunes::INDEX)));
         assert_eq!(arcade_ledger::dunes::INDEX, "dune.v2");
         assert!(segment::FAMILIES.contains(&DUNES));
-        // No network schedules rules version 11 (RULES_DUNES) yet; 9 is ord packs, 10 arc roots: the catalog doesn't take it anywhere.
-        assert!(!segment::family_at(&arcade_arc::params::MAINNET, DUNES, 10_000_000));
-        assert!(!segment::family_at(&arcade_arc::params::TESTNET, DUNES, 10_000_000));
+        // Rules version 10 (RULES_DUNES, with arc roots): taken from the height a network schedules it at; mainnet nowhere yet.
+        use arcade_arc::params::{Net, MAINNET, RULES_DUNES, TESTNET};
+        assert_eq!(RULES_DUNES, 10);
+        assert!(!segment::family_at(&MAINNET, DUNES, 10_000_000));
+        const V10: Net = Net { rules: &[(3, 0), (9, 50), (10, 100)], ..TESTNET };
+        assert!(!segment::family_at(&V10, DUNES, 99));
+        assert!(segment::family_at(&V10, DUNES, 100) && segment::family_at(&V10, DUNES, 10_000_000));
     }
 
     #[test]

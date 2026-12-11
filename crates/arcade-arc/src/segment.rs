@@ -53,7 +53,7 @@ pub const FAMILY_DOGEFEED: u8 = 12;
 /// on, [`FAMILY_BLOBS`] holds only Permanent and Release blobs, as before.
 pub const FAMILY_BLOBS_TEMP: u8 = 13;
 /// The dunes index's journals (arcade_chaindb::journal::DUNES, docs/DUNES.md), in the same layout as ord's: listed
-/// from rules version [`params::RULES_DUNES`] ([`params::dunes_listed`]: scheduled on no network yet); before that an
+/// from rules version [`params::RULES_DUNES`] (10, with arc roots: [`params::dunes_listed`]); before that an
 /// arcade seals and keeps them, and the catalog refuses them as an unknown family.
 pub const FAMILY_DUNES: u8 = 14;
 

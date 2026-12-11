@@ -132,9 +132,10 @@ A bulk build and a block-by-block walk write the same rows, journal records and 
 Dunes journals are family **14** (`journal::DUNES`, `segment::FAMILY_DUNES`). An arcade seals them and keeps the
 segments as for any journal family.
 
-The catalog takes family 14 only from rules version **11** (`params::RULES_DUNES`, `params::dunes_listed`). That
-version is scheduled on no network yet, so dune segments are sealed and kept here, unlisted and unpaid. Version 9 is
-ord packs and 10 is arc roots (docs/ARC-ROOTS.md). Listing switches on with a rules version that names its height; no rebuild is needed.
+The catalog takes family 14 only from rules version **10** (`params::RULES_DUNES`, `params::dunes_listed`), the
+version that also brings arc roots (docs/ARC-ROOTS.md). Before it, dune segments are sealed and kept here, unlisted and
+unpaid. Listing switches on at the height a network schedules version 10 at; no rebuild is needed: the segments
+sealed before it are offered, attested and registered from then on as any family's.
 
 Until then a dunes segment is named nowhere outside this arcade. It has no catalog entry, it is in no registration
 batch, and at a network's genesis it is left out of the entries and of the one commit (`arcgenesis::take_part`): a
