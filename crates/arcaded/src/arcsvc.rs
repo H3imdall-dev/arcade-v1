@@ -175,6 +175,9 @@ pub struct Settings {
     pub clock: Clock,
     /// Blocks in an audit period (100 to the rule's 1,152); the rule's when not given. A local test chain sets fewer.
     pub audit_period: u64,
+    /// Audit periods without a holder before a listing may be replaced (rules version 10, 1 to 100); the rule's 4 when
+    /// not given (`orphan_periods`).
+    pub orphan_periods: u64,
     /// The rules versions and their first heights ([[1, 0], [2, 30]]); the network's when not given. A local test
     /// chain sets its own, so a test sees a rules switch in minutes.
     pub rules: Option<&'static [(u32, u64)]>,
@@ -283,6 +286,10 @@ impl Settings {
             Value::Null => params::AUDIT_PERIOD_BLOCKS,
             n => n.as_u64().filter(|b| (100..=params::AUDIT_PERIOD_BLOCKS).contains(b)).ok_or("settings: audit_period must be from 100 to the rule's 1,152")?,
         };
+        let orphan_periods = match &v["orphan_periods"] {
+            Value::Null => params::ORPHAN_PERIODS,
+            n => n.as_u64().filter(|p| (1..=100).contains(p)).ok_or("settings: orphan_periods must be from 1 to 100")?,
+        };
         let rules = match &v["rules"] {
             Value::Null => None,
             r => {
@@ -334,7 +341,7 @@ impl Settings {
             checkpoints.push((h, id));
         }
         let ledger_snapshot = v["ledger_snapshot"].as_str().map(std::path::PathBuf::from);
-        Ok(Settings { genesis, holders, steps_per_second, segment_bytes, block_seconds, clock, audit_period, rules, list, blob_window, blob_temporary, tag_expiry, checkpoints, ledger_snapshot })
+        Ok(Settings { genesis, holders, steps_per_second, segment_bytes, block_seconds, clock, audit_period, orphan_periods, rules, list, blob_window, blob_temporary, tag_expiry, checkpoints, ledger_snapshot })
     }
 }
 
@@ -1765,7 +1772,7 @@ fn undo_auto_btc(node: &Arc<Node>) {
 /// [`define`] from the settings' text (the built-in testnet's, or a file's).
 pub fn define_text(node: &Arc<Node>, text: &str) -> Result<(), String> {
     let s = Settings::parse(&params::TESTNET, text)?;
-    let net = Net { block_seconds: s.block_seconds, audit_period: s.audit_period, rules: s.rules.unwrap_or(params::TESTNET.rules), blob_window: s.blob_window, blob_temporary: s.blob_temporary, ..params::TESTNET };
+    let net = Net { block_seconds: s.block_seconds, audit_period: s.audit_period, orphan_periods: s.orphan_periods, rules: s.rules.unwrap_or(params::TESTNET.rules), blob_window: s.blob_window, blob_temporary: s.blob_temporary, ..params::TESTNET };
     registry_of(&net, &s)?;
     let genesis = s.genesis.id(&net);
     let def = Def { net, params: store::chain_params(&net, &genesis), genesis, settings: s };
@@ -2081,7 +2088,7 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
                 // Sealing first: it starts its own thread and doesn't need the measured cuts (seal_work), so a round
                 // with measuring left never holds it back (2026-11-27: installed at runtime, nothing sealed for 25+
                 // minutes while the first round measured).
-                crate::arcseg::catalog_round(&n, &s2.net, reg.catalog(), weight, next);
+                crate::arcseg::catalog_round(&n, &s2.net, &reg, weight, next);
                 // The CPU level's share (crate::cpu): a weak machine rests in proportion to the round's work.
                 let pace = crate::cpu::rest_for(began.elapsed());
                 std::thread::sleep(Duration::from_secs(if crate::arcseg::busy() { 2 } else { 60 }).max(pace));
@@ -3698,13 +3705,13 @@ pub fn seal(node: &Arc<Node>, req: &Value) -> Result<Value, String> {
     if let Some((id, _, _)) = crate::arcseal::sealing() {
         return Err(format!("segment {id} is being sealed"));
     }
-    let (n, net, id) = (node.clone(), svc.net, listed.id);
+    let (n, net, id, canon) = (node.clone(), svc.net, listed.id, listed.canon);
     std::thread::Builder::new()
         .name("arc sealing".into())
         .spawn(move || {
             crate::rulecheck::lowest_priority();
             let t0 = Instant::now();
-            match crate::arcseal::seal(&n, &net, p, e.family, id, e.first, e.last, e.bytes, e.root) {
+            match crate::arcseal::seal(&n, &net, p, e.family, id, e.first, e.last, e.bytes, e.root, canon) {
                 Ok(r) => eprintln!("arc: sealed {} {}..={} ({} leaves) in {:.0} s; replica root {}", r.chain, r.first, r.last, r.leaves, t0.elapsed().as_secs_f64(), hex::encode(r.replica_root)),
                 Err(why) => eprintln!("arc: sealing {}: {why}", hex::encode(id)),
             }
@@ -3896,7 +3903,7 @@ fn earn_view(node: &Node, p: &'static ChainParams) -> Result<Value, String> {
         .filter_map(|ix| match crate::arcseg::index_family(&ix) {
             None => Some(json!({"index": ix, "why": "not paid on this network: it has no journal family to seal"})),
             Some(f) if listing.is_some_and(|(net, at)| !arcade_arc::segment::family_at(&net, f, at)) => {
-                Some(json!({"index": ix, "why": if f == arcade_chaindb::journal::DUNES { "sealed and kept here, not paid on this network yet: the catalog takes the dunes family from rules version 10" } else { "not paid on this network yet: its journal family is listed from rules version 4" }}))
+                Some(json!({"index": ix, "why": if f == arcade_chaindb::journal::DUNES { "sealed and kept here, not paid on this network yet: the catalog takes the dunes family from rules version 11" } else { "not paid on this network yet: its journal family is listed from rules version 4" }}))
             }
             Some(f) if paid && !fams.contains(&f) => Some(json!({"index": ix, "why": "not sealed: its journals don't run here from the index's start (an index taken in as a copy)"})),
             _ => None,

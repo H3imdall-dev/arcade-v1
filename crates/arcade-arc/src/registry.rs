@@ -383,6 +383,8 @@ enum Op {
     Demand(Hash, Option<Demand>),
     /// A key without draw weight until a height (its challenge was answered).
     Silenced(Key, Option<u64>),
+    /// The block a segment's last replica owned by any key but its poster's went in (rules version 10), set or cleared.
+    LastHeld(Hash, Option<u64>),
 }
 
 /// An open reveal demand: the segment, the leaves asked for, who asked, and when the answer is due.
@@ -440,6 +442,11 @@ pub struct Registry {
     demands: BTreeMap<Hash, Demand>,
     /// Work stamps (rules version 8, §14.27).
     work: stamps::Work,
+    /// Per segment: the block its last registered replica owned by any key but its listing's poster went in (rules
+    /// version 10: a listing no one but its poster has held for `Net::orphan_periods` audit periods may be replaced).
+    last_held: BTreeMap<Hash, u64>,
+    /// Ops are being taken back (take_back): a replica count reaching 0 then is not a replica going.
+    undoing: bool,
 }
 
 pub struct Undo {
@@ -458,6 +465,12 @@ impl catalog::Weights for Weights<'_> {
     }
     fn total(&self) -> u128 {
         self.1
+    }
+    fn holders(&self, segment: &Hash) -> u64 {
+        self.0.holders_of(segment)
+    }
+    fn unheld_from(&self, segment: &Hash, poster: &Key) -> Option<u64> {
+        (self.0.held_by_others(segment, poster) == 0).then(|| self.0.last_held.get(segment).copied().unwrap_or(0))
     }
 }
 
@@ -550,6 +563,8 @@ impl Registry {
             silenced: BTreeMap::new(),
             demands: BTreeMap::new(),
             work: stamps::Work::default(),
+            last_held: BTreeMap::new(),
+            undoing: false,
         })
     }
 
@@ -816,8 +831,16 @@ impl Registry {
                 Some(v) => self.audits.insert(k, v),
                 None => self.audits.remove(&k),
             }),
+            Op::LastHeld(seg, v) => Op::LastHeld(seg, match v {
+                Some(v) => self.last_held.insert(seg, v),
+                None => self.last_held.remove(&seg),
+            }),
             Op::Replica(id, v) => {
                 let prev = self.replicas.get(&id).cloned();
+                // Replicas of that segment held by others than its poster, before (rules version 10: when the last goes,
+                // the block is kept).
+                let watched = prev.as_ref().map(|p| (p.segment, self.poster_of(&p.segment)));
+                let others_before = watched.map(|(seg, poster)| self.held_by_others(&seg, &poster));
                 if let Some(p) = &prev {
                     if let Some(h) = self.holders.get_mut(&p.segment) {
                         h.0 -= 1;
@@ -837,7 +860,18 @@ impl Registry {
                     }
                     self.replicas.insert(id, r);
                 }
-                Op::Replica(id, prev)
+                if let (Some((seg, poster)), Some(before)) = (watched, others_before) {
+                    if before > 0 && self.held_by_others(&seg, &poster) == 0 && !self.undoing {
+                        let now = self.blocks.len() as u64 + 1;
+                        let was = self.last_held.insert(seg, now);
+                        journal.push(Op::Replica(id, prev));
+                        Op::LastHeld(seg, was)
+                    } else {
+                        Op::Replica(id, prev)
+                    }
+                } else {
+                    Op::Replica(id, prev)
+                }
             }
             Op::Committed(k, c) => Op::Committed(k, match c {
                 Some(c) => self.commits.insert(k, c),
@@ -866,6 +900,12 @@ impl Registry {
 
     /// Take back ops kept by [`Registry::put`], the last first.
     fn take_back(&mut self, journal: Vec<Op>) {
+        self.undoing = true;
+        self.take_back_ops(journal);
+        self.undoing = false;
+    }
+
+    fn take_back_ops(&mut self, journal: Vec<Op>) {
         for op in journal.into_iter().rev() {
             match op {
                 Op::Proved(k, c, prev) => {
@@ -957,6 +997,29 @@ impl Registry {
         self.replicas.iter().map(|(id, r)| (*id, r.segment, r.owner, self.share(&r.segment))).collect()
     }
 
+    /// Whether an entry of the listed segment's heights, offered in the block at `height`, may take its place (rules
+    /// version 10, catalog::Catalog::may_supersede).
+    pub fn may_supersede(&self, segment: &Hash, height: u64) -> bool {
+        self.catalog.may_supersede(segment, height, &Weights(self, self.total()))
+    }
+
+    /// The poster of a listed segment (its key; all zeros for one not listed).
+    fn poster_of(&self, segment: &Hash) -> Key {
+        self.catalog.get(segment).map_or([0; 32], |l| l.entry.poster)
+    }
+
+    /// Registered replicas of a segment owned by any key but `poster` (rules version 10: its own copy doesn't keep a
+    /// listing from being replaced).
+    pub fn held_by_others(&self, segment: &Hash, poster: &Key) -> u64 {
+        let own = self.replicas.contains_key(&block::replica_id(&self.net, segment, poster)) as u64;
+        self.holders_of(segment).saturating_sub(own)
+    }
+
+    /// Whether a listed segment is orphaned at `height` (rules version 10, catalog::Catalog::orphaned).
+    pub fn orphaned(&self, segment: &Hash, height: u64) -> bool {
+        self.catalog.get(segment).is_some_and(|l| self.catalog.orphaned(l, height, &Weights(self, self.total())))
+    }
+
     /// Registered replicas of a segment.
     pub fn holders_of(&self, segment: &Hash) -> u64 {
         self.holders.get(segment).map_or(0, |h| h.0)
@@ -1014,6 +1077,14 @@ impl Registry {
         let before = std::mem::replace(&mut self.catalog, catalog);
         let pot_before = self.pot;
         let mut ops = Vec::new();
+        // Listings another entry of their heights superseded (rules version 10): their replicas go, as a removed
+        // segment's do.
+        for seg in cu.superseded() {
+            let gone: Vec<Hash> = self.replicas.iter().filter(|(_, r)| r.segment == seg).map(|(id, _)| *id).collect();
+            for id in gone {
+                self.put(Op::Replica(id, None), &mut ops);
+            }
+        }
         let mut stamped: Vec<(Lane, Payout, Hash)> = Vec::new();
         for item in items {
             let r = match item {
@@ -2987,5 +3058,25 @@ mod tests {
             r2.step(&[], &at(n)).unwrap();
         }
         assert!(r2.catalog.get(&seg).is_none());
+    }
+
+    /// Rules version 10: the block in which a segment's last replica held by anyone but its poster went is kept, and a
+    /// block taken back takes it back; the poster's own replica doesn't count as a holder.
+    #[test]
+    fn the_last_replica_held_by_others_is_remembered_and_taken_back() {
+        let (mut r, rid) = registered();
+        let seg = r.replica(&rid).unwrap().0;
+        let (poster, owner) = (key(1).1, key(2).1);
+        assert_eq!((r.held_by_others(&seg, &poster), r.held_by_others(&seg, &owner)), (1, 0));
+        let unheld = |r: &Registry| catalog::Weights::unheld_from(&Weights(r, r.total()), &seg, &poster);
+        assert_eq!(unheld(&r), None);
+        grow(&mut r, 40);
+        let mut ops = Vec::new();
+        r.put(Op::Replica(rid, None), &mut ops);
+        assert_eq!((r.last_held.get(&seg), unheld(&r)), (Some(&41), Some(41)));
+        r.take_back(ops);
+        assert!(r.last_held.get(&seg).is_none() && r.registered(&rid) && unheld(&r).is_none());
+        // Not before rules version 10 (this network has none): never orphaned.
+        assert!(!r.orphaned(&seg, u64::MAX));
     }
 }

@@ -252,8 +252,23 @@ fn watch(node: &Node) -> Result<(), String> {
             if CHECKED.lock().unwrap().contains(&l.id) {
                 continue;
             }
-            let Some((bytes, root)) = crate::arcseg::root_of(node, p, segment::FAMILY_BLOCKS, first, last) else { continue };
+            // Each listing judged in its own form: a merge-mined chain's blocks listed from rules version 10 are
+            // canonical (no AuxPoW, docs/ARC-ROOTS.md).
+            let kind = crate::arcseg::listed_kind(segment::FAMILY_BLOCKS, l.canon);
+            let Some((bytes, root)) = crate::arcseg::root_of(node, p, kind, first, last) else { continue };
             if (bytes, root) == (l.entry.bytes, l.entry.root) {
+                // Ours is the listed root in canonical form, but held here only in raw form (sealed before rules
+                // version 10): sealed again in canonical form, the raw replica of the same heights set aside.
+                if l.canon && adopt_due(&l.id) {
+                    match reseal_canonical(node, &net, p, &l.entry, &l.id) {
+                        Ok(true) => eprintln!("arc: {} blocks {first}..={last}: sealed again in canonical form (rules version 10)", p.name),
+                        Ok(false) => {}
+                        Err(why) => {
+                            eprintln!("arc: {} blocks {first}..={last}: not sealed in canonical form yet: {why}", p.name);
+                            continue;
+                        }
+                    }
+                }
                 CHECKED.lock().unwrap().insert(l.id);
                 continue;
             }
@@ -271,7 +286,8 @@ fn watch(node: &Node) -> Result<(), String> {
             // agree byte for byte (Flopcoin 2026-12-06: blocks in 330000..=349999, 360000..=379999 and
             // 580000..=599999 differed between its P2P peers). The listed form is taken over when every differing
             // block is the same block (id, transactions) with a valid proof; ours, sealed already, is set aside.
-            if p.format.auxpow && reachable && adopt_due(&l.id) {
+            // Only a raw listing: a canonical one (rules version 10) can't differ from ours by AuxPoW.
+            if p.format.auxpow && !l.canon && reachable && adopt_due(&l.id) {
                 match adopt_listed(node, &net, p, &l.entry, &l.id, &holders) {
                     Ok(n) => {
                         if n > 0 {
@@ -300,7 +316,7 @@ fn watch(node: &Node) -> Result<(), String> {
                 continue;
             }
             for peer in holders {
-                match investigate(node, p, &l.entry, &l.id, &peer) {
+                match investigate(node, p, &l.entry, &l.id, &peer, kind) {
                     Some(proof) => {
                         eprintln!("arc: {} block {} in the listed segment isn't the source chain's: fraud proof posted", p.name, proof.height);
                         crate::arcseg::add(Item::BadHeader(Box::new(proof)));
@@ -589,7 +605,7 @@ fn adopt_listed(node: &Node, net: &arcade_arc::params::Net, p: &'static arcade_c
     if taken == 0 {
         return Err("no block differs (the roots made here are stale?)".into());
     }
-    let r = crate::arcseal::seal_with(node, net, p, segment::FAMILY_BLOCKS, *seg, e.first, e.last, e.bytes, e.root, &mut |h| {
+    let r = crate::arcseal::seal_with(node, net, p, segment::FAMILY_BLOCKS, *seg, e.first, e.last, e.bytes, e.root, false, &mut |h| {
         let (s, t) = span(h)?;
         Ok(data[s..t].to_vec())
     })?;
@@ -601,7 +617,35 @@ fn adopt_listed(node: &Node, net: &arcade_arc::params::Net, p: &'static arcade_c
 }
 
 /// From one holder: the proof that the segment holds a header that isn't the source chain's, if it does.
-fn investigate(node: &Node, p: &arcade_chain::params::ChainParams, e: &arcade_arc::block::CatalogEntry, seg: &Hash, peer: &str) -> Option<BadHeader> {
+/// `kind`: the units the listing's root is over (crate::arcseg::listed_kind: canonical merge-mined blocks from rules
+/// version 10).
+/// Rules version 10 (docs/ARC-ROOTS.md): a canonical listing whose root this arcade makes, held here only in raw form
+/// (a replica of the same heights sealed before the version, or a segment open across it): sealed again in canonical
+/// form from this arcade's own blocks (seal_with), and the raw replica of exactly those heights set aside (moved to
+/// quarantine/, never deleted). Whether it sealed one.
+fn reseal_canonical(node: &Node, net: &arcade_arc::params::Net, p: &'static arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash) -> Result<bool, String> {
+    let mine = crate::arcseal::replicas(node, net);
+    if mine.iter().any(|r| r.segment == *seg) {
+        return Ok(false);
+    }
+    let covered = |r: &crate::arcseal::Replica| r.chain == p.key && r.family == segment::FAMILY_BLOCKS && !r.canon && r.first <= e.last && e.first <= r.last;
+    if !mine.iter().any(covered) {
+        return Ok(false); // nothing of those heights sealed here: the sealing run takes them in canonical form
+    }
+    if crate::arcseal::sealing().is_some() {
+        return Err("a segment is being sealed: next round".into());
+    }
+    let r = crate::arcseal::seal_with(node, net, p, segment::FAMILY_BLOCKS, *seg, e.first, e.last, e.bytes, e.root, true, &mut |h| {
+        crate::arcseg::unit_bytes(node, p, crate::arcseg::UNIT_CANON, h as u32).ok_or_else(|| format!("block {h} isn't here"))
+    })?;
+    if let Some(raw) = mine.iter().find(|x| covered(x) && x.first == e.first && x.last == e.last) {
+        let aside = crate::arcseal::set_aside(node, net, raw)?;
+        eprintln!("arc: {} {}..={}: sealed in canonical form ({}); the raw form set aside in {}", p.name, r.first, r.last, hex::encode(&r.segment[..8]), aside.display());
+    }
+    Ok(true)
+}
+
+fn investigate(node: &Node, p: &arcade_chain::params::ChainParams, e: &arcade_arc::block::CatalogEntry, seg: &Hash, peer: &str, kind: u8) -> Option<BadHeader> {
     // Their leaf hashes, page by page, and ours: where they first differ.
     let n = e.bytes.div_ceil(DATA_LEAF as u64);
     let mut theirs: Vec<Hash> = Vec::with_capacity(n as usize);
@@ -618,7 +662,7 @@ fn investigate(node: &Node, p: &arcade_chain::params::ChainParams, e: &arcade_ar
     let mut data = Vec::new();
     let mut sizes = Vec::new();
     for h in e.first..=e.last {
-        let u = crate::arcseg::unit_bytes(node, p, segment::FAMILY_BLOCKS, h as u32)?;
+        let u = crate::arcseg::unit_bytes(node, p, kind, h as u32)?;
         sizes.push(u.len() as u64);
         data.extend(u);
     }
@@ -635,7 +679,7 @@ fn investigate(node: &Node, p: &arcade_chain::params::ChainParams, e: &arcade_ar
     let ours: Hash256 = node.chain.hash_at(p.chain_no, height as u32).ok()??;
     if arcade_chain::hash::sha256d(&h80) == ours {
         // The right header, other transactions: challenge the first that isn't in our block (second kind).
-        challenge(node, p, e, seg, peer, height, block_bytes);
+        challenge(node, p, e, seg, peer, height, block_bytes, kind);
         return None;
     }
     Some(BadHeader { segment: *seg, height, row: row_run, header })
@@ -644,7 +688,8 @@ fn investigate(node: &Node, p: &arcade_chain::params::ChainParams, e: &arcade_ar
 /// The second kind (§2.4): block `height` of the listed segment has the right header but holds a transaction our block
 /// doesn't. Its body is fetched from `peer`, read transaction by transaction, and the first one not in our block is
 /// challenged (posted as Item::TxChallenge, signed by this arcade).
-fn challenge(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, peer: &str, height: u64, block_bytes: u64) -> Option<()> {
+#[allow(clippy::too_many_arguments)]
+fn challenge(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, peer: &str, height: u64, block_bytes: u64, kind: u8) -> Option<()> {
     let rows_at = segment::row_at(block_bytes, e.first, height);
     let row = bytes_from(peer, seg, &e.root, e.bytes, rows_at, if height == e.last { segment::ROW } else { 2 * segment::ROW })?;
     let start = row.row(rows_at)?;
@@ -658,7 +703,7 @@ fn challenge(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::Cata
         body.extend(run.bytes(at, len)?);
         at += len;
     }
-    let theirs = arcade_chain::Block::parse_with(&body, &p.format).ok()?;
+    let theirs = arcade_chain::Block::parse_with(&body, &crate::arcseg::unit_format(p, kind)).ok()?;
     let raw_ours = crate::arcseg::unit_bytes(node, p, segment::FAMILY_BLOCKS, height as u32)?;
     let ours = arcade_chain::Block::parse_with(&raw_ours, &p.format).ok()?;
     let known: BTreeSet<Hash256> = ours.txs.iter().map(|t| t.txid).collect();
@@ -748,15 +793,16 @@ fn answer_one(node: &Node, p: &arcade_chain::params::ChainParams, r: &crate::arc
     // Our segment, as it is listed: the blocks, then the table.
     let mut data = Vec::new();
     let mut sizes = Vec::new();
+    let kind = crate::arcseg::listed_kind(r.family, r.canon);
     for h in r.first..=r.last {
-        let u = crate::arcseg::unit_bytes(node, p, r.family, h as u32)?;
+        let u = crate::arcseg::unit_bytes(node, p, kind, h as u32)?;
         sizes.push(u.len() as u64);
         data.extend(u);
     }
     let start: u64 = sizes[..(height - r.first) as usize].iter().sum();
     data.extend(segment::table(&sizes));
     let raw = &data[start as usize..(start + sizes[(height - r.first) as usize]) as usize];
-    let b = arcade_chain::Block::parse_with(raw, &p.format).ok()?;
+    let b = arcade_chain::Block::parse_with(raw, &crate::arcseg::unit_format(p, kind)).ok()?;
     let txs_bytes: u64 = b.txs.iter().map(|t| t.raw.len() as u64).sum();
     let mut off = start + raw.len() as u64 - txs_bytes;
     let ids: Vec<Hash256> = b.txs.iter().map(|t| t.txid).collect();
