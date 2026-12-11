@@ -331,16 +331,34 @@ pub fn start(node: &Arc<Node>, key: &str, id: &str) -> Result<Value, String> {
     if crate::refill::status(Some(key)).get("finished").is_some_and(|f| f.is_null()) {
         return Err(format!("{} is refilling blocks; move it when that is done", p.name));
     }
-    let to = folder(node, id, key)?;
+    // "compact" (chains.compact): a compacted copy on the same drive, made the way a
+    // move is (a packed copy without the free pages, then a switch): from the home folder into
+    // <home>/chains-compacted/<key>, and from there back home the next time.
+    let compact = id == "compact";
+    let compacted_dir = node.home.join("chains-compacted").join(key);
+    let to = if compact {
+        let now = node.chain.own_dir(c);
+        if now == compacted_dir {
+            None
+        } else if node.chain.placed_elsewhere(c) {
+            return Err(format!("{} is on another drive: compacting works on this arcade's own drive (move it home first)", p.name));
+        } else {
+            Some(compacted_dir)
+        }
+    } else {
+        folder(node, id, key)?
+    };
     let src = node.chain.own_path(c);
     let total = std::fs::metadata(&src).map(|m| m.len()).map_err(|_| format!("{} has no file of its own to move", p.name))?;
+    // A compacted copy holds only the live pages.
+    let need = if compact { node.chain.live_bytes(c).unwrap_or(total) } else { total };
     let dest_drive = to.clone().unwrap_or_else(|| node.home.clone());
     let probe = dest_drive.ancestors().find(|a| a.exists()).unwrap_or(Path::new("/")).to_path_buf();
     let free = free_bytes(&probe).map(|f| f.0).unwrap_or(0);
-    if free < total + KEEP_FREE {
-        return Err(format!("not enough room: {} needs {:.1} GB and {} has {:.1} GB free", p.name, (total + KEEP_FREE) as f64 / 1e9, if id.is_empty() { "home" } else { id }, free as f64 / 1e9));
+    if free < need + KEEP_FREE {
+        return Err(format!("not enough room: {} needs {:.1} GB and {} has {:.1} GB free", p.name, (need + KEEP_FREE) as f64 / 1e9, if id.is_empty() { "home" } else { id }, free as f64 / 1e9));
     }
-    let label = if to.is_none() { "this arcade's drive".to_string() } else { id.to_string() };
+    let label = if compact { "a compacted copy on this arcade's drive".to_string() } else if to.is_none() { "this arcade's drive".to_string() } else { id.to_string() };
     begin(key, p.name, Move { to: label.clone(), phase: "stopping", part: None, total, error: None, started: arcade_app::now(), finished: None })?;
     let n = node.clone();
     let spawned = std::thread::Builder::new().name(format!("move {key}")).spawn(move || {

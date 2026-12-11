@@ -1330,6 +1330,12 @@ pub fn remove_index(node: &Arc<Node>, key: &str, index: &str) -> Result<Value, S
             let _ = arcade_ledger::collreg::wipe(&n.chain, c);
             crate::knowncoll::wipe(&n, c);
         }
+        // Its journal files go too: nothing will seal them now.
+        for g in &gone {
+            if let Some(f) = crate::arcseg::index_family(g) {
+                let _ = arcade_chaindb::jfiles::truncate_from(&n.chain.journal_dir(c), f, 0);
+            }
+        }
         let _ = n.app.event("chains", &format!("removed the {label}"));
     });
     Ok(json!({"removed": index, "chain": key}))
@@ -2023,6 +2029,10 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
             if run.stop.load(Ordering::Relaxed) || run.paused.load(Ordering::Relaxed) || crate::coreboot::held(p.key) {
                 return;
             }
+            // Waiting for sealing to catch up, or a nearly full drive (crate::sealflow): the chain thread waits.
+            if crate::sealflow::hold_blocks(p.chain_no).is_some() {
+                return;
+            }
             set(format!("{doing} arcade {short} ({how}): block {} of {their}", ours()));
             run.peer_tip.fetch_max(their as u32, Ordering::Relaxed);
             syncer.known_top.set(syncer.known_top.get().max(their as u32));
@@ -2178,6 +2188,11 @@ fn walk_indexes(node: &Node, run: &ChainRun, max_batches: usize) -> Option<bool>
         // from where that build ends.
         if crate::ixinitsvc::holds(node, p, name) {
             note(name, Some("being built in bulk from the stored blocks (the Index init rows)".into()));
+            continue;
+        }
+        // Its journal waiting to be sealed is at its limit, or the drive is nearly full (crate::sealflow).
+        if let Some(why) = crate::sealflow::hold_index(p.chain_no, name) {
+            note(name, Some(why));
             continue;
         }
         let mut problem = None;
@@ -2343,6 +2358,7 @@ fn parallel_catch_up(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer, top: u64
     let (mut quick_fails, mut idle) = (0, 0);
     while !run.stop.load(Ordering::Relaxed) && !run.paused.load(Ordering::Relaxed) && !crate::coreboot::held(p.key)
         && ours() + parallel_behind() < top && quick_fails < 3 && idle < 2
+        && crate::sealflow::hold_blocks(p.chain_no).is_none()
     {
         let t = std::time::Instant::now();
         let before = ours();
@@ -2478,6 +2494,14 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                     continue 'outer;
                 }
             };
+            // Blocks waiting to be sealed at their limit, or the drive nearly full (crate::sealflow):
+            // no new blocks until sealing has caught up; the indexes still walk what is stored.
+            if let Some(why) = crate::sealflow::hold_blocks(p.chain_no) {
+                set(why);
+                walk_indexes(&node, &run, 40);
+                std::thread::sleep(Duration::from_secs(10));
+                continue;
+            }
             let b = match syncer.sync_blocks(&mut peer, 2000, 250) {
                 Ok(pr) => pr.blocks,
                 Err(e) => {
@@ -2741,7 +2765,9 @@ pub(crate) fn watch_obs(node: &Node, run: &ChainRun) -> Vec<crate::watchdog::Obs
         } else {
             turn_wait(busy.as_deref(), name, at, tip)
         };
-        v.push(Obs { stage: ix.clone(), at, working: !held && !far && running.contains(&name) && at < tip, waiting_on });
+        // An index waiting on another step (its bulk build, the extract, its turn) is waiting, not working.
+        let on_step = waiting_on.as_deref().is_some_and(crate::watchdog::waits_on_step);
+        v.push(Obs { stage: ix.clone(), at, working: !held && !far && !on_step && running.contains(&name) && at < tip, waiting_on });
     }
     if run.indexes.iter().any(|i| i == "addresses") && node.chain.addresses_pending(c).unwrap_or(false) {
         let note = crate::addrsvc::note(c);

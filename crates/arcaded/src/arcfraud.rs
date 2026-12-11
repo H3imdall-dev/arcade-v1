@@ -206,7 +206,9 @@ fn watch(node: &Node) -> Result<(), String> {
                 CHECKED.lock().unwrap().insert(l.id);
                 continue;
             }
-            eprintln!("arc: the listed {} coins segment {first}..={last} isn't the one this arcade makes: looking for the proof", p.name);
+            if crate::sealflow::mismatch(&format!("{} coins {first}", p.key)) {
+                eprintln!("arc: the listed {} coins segment {first}..={last} isn't the one this arcade makes: looking for the proof", p.name);
+            }
             let mut holders: Vec<String> = reg.all_replicas().iter().filter(|r| r.1 == l.id).map(|r| hex::encode(r.2)).collect();
             let poster = hex::encode(l.entry.poster);
             if !holders.contains(&poster) {
@@ -233,7 +235,9 @@ fn watch(node: &Node) -> Result<(), String> {
             if (bytes, root) == (l.entry.bytes, l.entry.root) {
                 continue;
             }
-            eprintln!("arc: the listed {} ord segment {first}..={last} isn't the one this arcade makes: looking for the proof", p.name);
+            if crate::sealflow::mismatch(&format!("{} ord {first}", p.key)) {
+                eprintln!("arc: the listed {} ord segment {first}..={last} isn't the one this arcade makes: looking for the proof", p.name);
+            }
             let mut holders: Vec<String> = reg.all_replicas().iter().filter(|r| r.1 == l.id).map(|r| hex::encode(r.2)).collect();
             let poster = hex::encode(l.entry.poster);
             if !holders.contains(&poster) {
@@ -272,7 +276,9 @@ fn watch(node: &Node) -> Result<(), String> {
                 CHECKED.lock().unwrap().insert(l.id);
                 continue;
             }
-            eprintln!("arc: the listed {} segment {first}..={last} isn't the one this arcade makes: looking for the proof", p.name);
+            if crate::sealflow::mismatch(&format!("{} blocks {first}", p.key)) {
+                eprintln!("arc: the listed {} segment {first}..={last} isn't the one this arcade makes: looking for the proof", p.name);
+            }
             // Its replicas' owners, and its poster: in its challenge window nobody is registered yet, but the poster
             // made the root from the data.
             let mut holders: Vec<String> = reg.all_replicas().iter().filter(|r| r.1 == l.id).map(|r| hex::encode(r.2)).collect();

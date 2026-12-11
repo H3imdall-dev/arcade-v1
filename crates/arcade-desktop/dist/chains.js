@@ -165,6 +165,7 @@
     $("c-show-hidden").hidden = !nHidden;
     $("c-show-hidden").textContent = showHidden ? `Leave hidden chains out (${nHidden})` : `Show hidden chains (${nHidden})`;
     $("c-list").replaceChildren(...chains.filter((c) => showHidden || !c.hidden).map((c) => coinRow(c, by[c.key], b.on)));
+    sealPanel();
     if (watching) {
       try { showProgress(await api("chains.status", { key: watching })); } catch (e) { msg(e.message, true); }
     }
@@ -197,6 +198,17 @@
       if (x) sum += mode === "shared" && x.shared_bytes != null ? x.shared_bytes : x.bytes; else unknown.push(i.dataset.k);
     }
     return `This install: about ${size(sum)}${unknown.length ? ` plus ${unknown.join(", ")} (not reported yet)` : ""}. Chains grow, so leave room.`;
+  }
+  // The same estimate in bytes (null when no arcade has reported the chain).
+  function totalBytes(c) {
+    const base = c.sizes?.modes?.[mode];
+    if (base == null) return null;
+    let sum = base;
+    for (const i of $("c-idx").querySelectorAll("input:checked")) {
+      const x = c.sizes?.indexes?.[i.dataset.k];
+      if (x) sum += mode === "shared" && x.shared_bytes != null ? x.shared_bytes : x.bytes;
+    }
+    return sum;
   }
 
   function choose(c) {
@@ -358,6 +370,16 @@
         if (!["full", "chain"].includes(mode)) { msg("Reading your Core's folder needs every block kept: pick Full or Chain storage.", true); return; }
         req.core_dir = dir;
       }
+      // Will it fit? The estimate from other arcades' sizes, plus room for data waiting
+      // to be sealed and the drive floor. A warning to confirm, not a refusal.
+      if (!open.arcade) {
+        const est = totalBytes(open);
+        const d = (await loadDrives()).find((x) => x.id === drive);
+        const f = sealFlow || await loadSealFlow();
+        const spare = (f?.limit || 0) + (f?.floor || 0);
+        if (est && d && d.free != null && est + spare > d.free
+          && !confirm(`${open.name} with what you picked is about ${size(est)}, and ${gib(spare)} should stay spare (data waiting to be sealed and the drive floor). The drive has ${gb(d.free)} free: it will likely fill before the install is done, and downloads then pause.\n\nInstall anyway?`)) return;
+      }
       const st = await api("chains.add", req);
       if (st.queued) {
         // Another chain is still being installed, or others wait: this one starts by itself at its turn (smallest first).
@@ -375,6 +397,106 @@
   async function manage(key) {
     watching = key; $("c-installer").hidden = false; $("c-choose").hidden = true; msg("");
     try { showProgress(await api("chains.status", { key })); } catch (e) { msg(e.message, true); }
+  }
+
+  // ---------- Seal as you go (seal.flow) ----------
+  // On the Chains & Coins page: the limit on data waiting to be sealed and the drive floor (settable, with the RAM
+  // note), each drive's free space and how fast it is going, and a banner when downloads are paused. In a chain's
+  // Manage panel: its database, what waits to be sealed, what is sealed, what is held and why, and Compact.
+  let sealFlow = null;
+  const gib = (b) => `${(Number(b || 0) / 1073741824).toFixed(b >= 10737418240 ? 0 : 1)} GB`;
+  async function loadSealFlow() {
+    try { sealFlow = await api("seal.flow"); } catch (e) { sealFlow = null; }
+    return sealFlow;
+  }
+  async function sealPanel() {
+    let box = document.getElementById("c-seal");
+    if (!box) { box = document.createElement("div"); box.id = "c-seal"; box.className = "addix"; $("c-borrow").before(box); }
+    const f = await loadSealFlow();
+    if (!f) { box.hidden = true; return; }
+    box.hidden = false;
+    // Not while the operator is typing a setting (the page refreshes every few seconds).
+    if (box.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
+    // One bubble: what it does, the drives, what the sealer is doing, then the settings along the bottom.
+    const card = document.createElement("div"); card.className = "addrow stack";
+    const paused = (f.drives || []).filter((d) => d.paused);
+    for (const d of paused) {
+      const w = document.createElement("p"); w.className = "bw";
+      w.textContent = `Paused: drive ${d.drive} almost full (${gib(d.free)} free). Block downloads and indexing on it wait until it has ${gib(f.floor_resume)} free; sealing goes on and frees space. Free some space or move a chain to another drive.`;
+      card.append(w);
+    }
+    const t = document.createElement("div"); t.innerHTML = "<b>Sealing and disk space</b><small></small>";
+    const ram = f.ram ? ` (an eighth of your ${gib(f.ram)} of RAM by default: ${gib(f.limit_default)})` : "";
+    t.querySelector("small").textContent = `Each chain keeps at most ${gib(f.limit)} of plain data per kind waiting to be sealed${ram}; at that, the part that is ahead waits until sealing brings it to ${gib(f.resume_at)}. Downloads and indexing pause when a drive has under ${gib(f.floor)} free. ${f.note}`;
+    card.append(t);
+    for (const d of f.drives || []) {
+      const p = document.createElement("small"); p.className = "line";
+      const rate = d.used_per_hour != null && d.used_per_hour > 0 ? ` · using ${gib(d.used_per_hour)} an hour` : d.used_per_hour != null && d.used_per_hour < 0 ? ` · freeing ${gib(-d.used_per_hour)} an hour` : "";
+      const full = d.full_in_hours != null ? ` · full in about ${d.full_in_hours < 48 ? Math.round(d.full_in_hours) + " hours" : Math.round(d.full_in_hours / 24) + " days"} at this rate` : "";
+      // Installs still coming in: whether they fit, so an install's early burst doesn't read as "full in N hours".
+      const left = d.installs_left > 0 ? (d.installs_fit ? ` · installs need about ${gib(d.installs_left)} more: they fit` : ` · installs need about ${gib(d.installs_left)} more: they won't fit`) : "";
+      p.textContent = `Drive ${d.drive}: ${gib(d.free)} free of ${gib(d.total)}${rate}${d.installs_left > 0 && d.installs_fit ? "" : full}${left}`;
+      card.append(p);
+    }
+    const s = document.createElement("small"); s.className = "line";
+    const busy = f.sealing ? `Sealing now: ${f.sealing.what}. ` : "";
+    const hour = (f.sealed_last_hour || []).length;
+    s.textContent = `${busy}${f.sealer?.why ? f.sealer.why.charAt(0).toUpperCase() + f.sealer.why.slice(1) + "." : ""} ${hour} segment${hour === 1 ? "" : "s"} sealed in the last hour.${f.listed_segments_differing ? ` ${f.listed_segments_differing} listed segment${f.listed_segments_differing === 1 ? "" : "s"} differ from this arcade's copy.` : ""}`;
+    card.append(s);
+    const ctl = document.createElement("div"); ctl.className = "ctlrow";
+    const num = (v, title) => { const i = document.createElement("input"); i.type = "number"; i.min = "0.5"; i.step = "0.5"; i.style.width = "6em"; i.value = (v / 1073741824).toFixed(1); i.title = title; return i; };
+    const li = num(f.limit, "GB of data waiting to be sealed per chain and kind before downloading or indexing waits");
+    const fi = num(f.floor, "GB free on a drive under which block downloads and indexing pause");
+    const save = document.createElement("button"); save.className = "small"; save.textContent = "Save";
+    save.onclick = async () => {
+      save.disabled = true;
+      try { await api("seal.flow_set", { limit_gb: Number(li.value), floor_gb: Number(fi.value) }); bmsg(`Sealing limit ${li.value} GB, drive floor ${fi.value} GB.`); } catch (e) { bmsg(e.message, true); }
+      save.disabled = false; sealPanel();
+    };
+    const lab = (txt, el) => { const l = document.createElement("label"); l.className = "small"; l.append(txt, " ", el, " GB "); return l; };
+    // Automatic compaction after large seals.
+    const ac = document.createElement("input"); ac.type = "checkbox"; ac.checked = f.auto_compact !== false;
+    ac.title = "Compact a chain's database on its own once sealing has left much of its file as free pages (needs room for the copy; at most once every 6 hours)";
+    ac.onchange = async () => {
+      try { await api("seal.flow_set", { auto_compact: ac.checked }); bmsg(`Automatic compaction ${ac.checked ? "on" : "off"}.`); } catch (e) { ac.checked = !ac.checked; bmsg(e.message, true); }
+    };
+    const acl = document.createElement("label"); acl.className = "small"; acl.append(ac, " Compact automatically ");
+    ctl.append(lab("Limit", li), lab("Drive floor", fi), save, acl);
+    card.append(ctl);
+    box.replaceChildren(card);
+  }
+  async function sealBox(st) {
+    let box = document.getElementById("c-sealc");
+    if (!box) { box = document.createElement("div"); box.id = "c-sealc"; box.className = "addix"; $("c-stages").before(box); }
+    const f = sealFlow || await loadSealFlow();
+    const v = (f?.chains || []).find((x) => x.key === st.key);
+    if (!v || st.arcade) { box.replaceChildren(); box.hidden = true; return; }
+    box.hidden = false;
+    const row = document.createElement("div"); row.className = "addrow";
+    const t = document.createElement("div"); t.innerHTML = "<b></b><small></small>";
+    const w = v.waiting || {};
+    const files = Object.entries(w.journal_files || {}).filter(([, b]) => b > 0).map(([k, b]) => `${k} ${gib(b)}`);
+    t.querySelector("b").textContent = `Database ${gib(v.db_file)} (${gib(v.db_live)} in use) · waiting to be sealed ${gib(w.total)} · sealed ${gib(v.sealed)}`;
+    const lines = [`Waiting: blocks ${gib(w.blocks)}, journals ${files.length ? files.join(", ") : "none"}${w.journal_rows ? ` (+ ${gib(w.journal_rows)} of recent rows in the database)` : ""}.`];
+    if (v.held?.blocks) lines.push(`Block download ${v.held.blocks.replace(/^paused/, "paused")}.`);
+    for (const [ix, why] of Object.entries(v.held?.indexes || {})) lines.push(`${ix.replace(/\.v1$/, "")} index ${why}.`);
+    for (const n of v.notes || []) lines.push(n.charAt(0).toUpperCase() + n.slice(1) + ".");
+    for (const x of v.failed || []) lines.push(`Sealing ${x.family} failed (${x.tries}×): ${x.why}; tried again in ${Math.ceil(x.next_try_s / 60)} min.`);
+    if (v.compact) lines.push(v.compact.charAt(0).toUpperCase() + v.compact.slice(1) + ".");
+    t.querySelector("small").textContent = lines.join(" ");
+    row.append(t);
+    // Compact (chains.compact): worth it when the file is much bigger than what is in use.
+    if (v.db_file > v.db_live * 1.25 && v.db_file - v.db_live > 2 * 1073741824) {
+      const b = document.createElement("button"); b.className = "small"; b.textContent = "Compact database";
+      b.title = `Write a compacted copy of ${st.name}'s file without its ${gib(v.db_file - v.db_live)} of free pages and switch to it. Needs about ${gib(v.db_live)} free; its sync pauses meanwhile.`;
+      b.onclick = async () => {
+        if (!confirm(`Compact ${st.name}'s database (${gib(v.db_file)}, ${gib(v.db_live)} in use)? A compacted copy is written beside it (about ${gib(v.db_live)}), then used; its sync pauses meanwhile.`)) return;
+        b.disabled = true;
+        try { await api("chains.compact", { key: st.key }); msg(`Compacting ${st.name}…`); refresh(); } catch (e) { b.disabled = false; msg(e.message, true); }
+      };
+      const ctl = document.createElement("div"); ctl.append(b); row.append(ctl);
+    }
+    box.replaceChildren(row);
   }
 
   // A Core-data copy (chains.copy_*): offered far behind, fetched only when the operator picks it.
@@ -627,6 +749,7 @@
     earnBox(st);
     earningBox(st);
     driveBox(st);
+    sealBox(st);
     // Indexes the chain doesn't have yet: a clear list at the top of the panel (opt-in, one at a time).
     let add = document.getElementById("c-addix");
     if (!add) { add = document.createElement("div"); add.id = "c-addix"; add.className = "addix"; $("c-stages").before(add); }

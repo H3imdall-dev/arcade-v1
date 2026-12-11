@@ -436,10 +436,28 @@ $("o-def-set").addEventListener("click", async () => {
   refreshDefaultCoin();
 });
 
+// Automatic compaction (seal.flow): the switch, the rule it follows, and the last ones run.
+async function refreshCompact() {
+  let f;
+  try { f = await api("seal.flow"); } catch { return; }
+  const box = $("o-compact");
+  if (document.activeElement !== box) box.checked = f.auto_compact !== false;
+  if (f.compact_rule) $("o-compact-rule").textContent = `Sealing moves a chain's data into segments and deletes its plain copy, which leaves free pages inside the chain's database file. Compaction writes a packed copy of the file without them and switches to it. ${f.compact_rule}`;
+  const done = (f.compactions || []).map((c) => c.running ? `${c.chain}: compacting now (started ${Math.round(c.started_ago_s / 60)} min ago)` : c.last).filter(Boolean);
+  $("o-compact-last").textContent = done.length ? `Last: ${done.join("; ")}.` : "";
+}
+$("o-compact").addEventListener("change", async () => {
+  const on = $("o-compact").checked;
+  try { await api("seal.flow_set", { auto_compact: on }); say("o-compact-msg", `Automatic compaction ${on ? "on" : "off"}.`); }
+  catch (e) { $("o-compact").checked = !on; say("o-compact-msg", e.message, true); }
+  refreshCompact();
+});
+
 async function refreshOptions() {
   refreshDefaultCoin();
   refreshCpu();
   refreshUpload();
+  refreshCompact();
   refreshScreening();
   refreshDisk();
   refreshRelay();

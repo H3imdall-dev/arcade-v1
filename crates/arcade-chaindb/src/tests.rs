@@ -418,6 +418,39 @@ fn indexes_walked_together_match_each_walked_alone() {
 /// Settled journal rows move from the table to the journal files (crate::jfiles) a few at a
 /// time, and every height answers the same bytes before, between and after; a sealed range's
 /// files go with its rows.
+/// Sealed heights' plain copies go as they seal: table rows from the mark on (no row read), files wholly sealed;
+/// what is gone answers from the sealed reader (the open segment), the rest from the table as before.
+#[test]
+fn sealed_journals_drop_their_plain_copies_and_answer_from_the_seal() {
+    let a = fixture();
+    let c = a.p.chain_no;
+    a.db.add_indexer(c, std::sync::Arc::new(JournaledCount)).unwrap();
+    let mut prev = a.g.hash();
+    let mut blocks = Vec::new();
+    for h in 1..=30u32 {
+        let b = block(prev, vec![tx(&[], &[(1000 + h as u64, p2pkh(h as u8))], h)], h + 1);
+        prev = b.hash();
+        blocks.push(b);
+    }
+    a.db.connect_blocks(a.p, &blocks).unwrap();
+    let want: Vec<Option<Vec<u8>>> = (0..=30).map(|h| a.db.journal(c, 7, h).unwrap()).collect();
+    let rows = |db: &ChainDb| -> Vec<u32> { db.scan_all("core.v1.journal").unwrap().iter().filter(|(k, _)| k[2] == 7).map(|(k, _)| u32::from_be_bytes(k[3..7].try_into().unwrap())).collect() };
+    // The seal holds 1..=12 (a stand-in for the open segment).
+    let sealed = want.clone();
+    a.db.set_sealed_journal_reader(std::sync::Arc::new(move |_, f, h| (f == 7 && (1..=12).contains(&h)).then(|| sealed[h as usize].clone()).flatten()));
+    let (n, _) = a.db.prune_sealed_journals(c, 7, 0, 0, 12).unwrap();
+    assert_eq!(n, 12);
+    assert_eq!(rows(&a.db), (13..=30).collect::<Vec<_>>());
+    // From the mark on: nothing again below it, the next sealed heights after it.
+    assert_eq!(a.db.prune_sealed_journals(c, 7, 0, 13, 12).unwrap().0, 0);
+    for h in 1..=30u32 {
+        assert_eq!(a.db.journal(c, 7, h).unwrap(), want[h as usize], "height {h}");
+    }
+    // Another family's rows stay.
+    assert_eq!(a.db.prune_sealed_journals(c, 5, 0, 0, 30).unwrap().0, 0);
+    assert_eq!(rows(&a.db), (13..=30).collect::<Vec<_>>());
+}
+
 #[test]
 fn settled_journals_move_to_files_and_answer_the_same() {
     let a = fixture();

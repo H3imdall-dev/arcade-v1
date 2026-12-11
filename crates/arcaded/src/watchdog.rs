@@ -161,6 +161,13 @@ pub fn fold(stages: &mut BTreeMap<String, StageWatch>, obs: &[Obs], now: u64, st
     (stalled, recovered)
 }
 
+/// Whether an index's wait is on another step that is itself watched: its bulk build, the shared extract
+/// it reads from, or its turn behind another index's walk. Such an index is waiting, not stalled: no stall note and no
+/// fix; the step it waits on is watched instead.
+pub fn waits_on_step(why: &str) -> bool {
+    ["being built in bulk", "waiting for the extract", "its turn", "index init"].iter().any(|w| why.contains(w))
+}
+
 /// The safe fix for a stall of `stage` that waits on `why`.
 pub fn choose_fix(stage: &str, why: &str) -> Fix {
     if why.contains("index copy") {
@@ -368,6 +375,13 @@ mod tests {
         // A removed stage is forgotten.
         fold(&mut st, &[o("blocks", 77, false, None)], t + 100, 240);
         assert!(!st.contains_key("addresses"));
+    }
+
+    #[test]
+    fn waits_on_another_step_are_not_stalls() {
+        assert!(waits_on_step("being built in bulk from the stored blocks (the Index init rows)"));
+        assert!(waits_on_step("its turn (the chain thread is walking ord.v1)"));
+        assert!(!waits_on_step("nothing it reports; it may be inside one long step"));
     }
 
     #[test]

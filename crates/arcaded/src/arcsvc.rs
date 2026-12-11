@@ -2091,7 +2091,8 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
                 crate::arcseg::catalog_round(&n, &s2.net, &reg, weight, next);
                 // The CPU level's share (crate::cpu): a weak machine rests in proportion to the round's work.
                 let pace = crate::cpu::rest_for(began.elapsed());
-                std::thread::sleep(Duration::from_secs(if crate::arcseg::busy() { 2 } else { 60 }).max(pace));
+                // Woken early when a segment's worth is ready to seal (crate::sealflow).
+                crate::arcseg::nap(Duration::from_secs(if crate::arcseg::busy() { 2 } else { 60 }).max(pace));
             })
             .map_err(|e| e.to_string())?;
     }

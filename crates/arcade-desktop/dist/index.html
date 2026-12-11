@@ -567,6 +567,10 @@
     <h2 id="o-storage">Storage</h2>
     <p class="opt">Storage settings (keep share, blob cache, what to keep) are in the ARCADE Storage app. <button class="small" id="o-storage-open">Open ARCADE Storage</button></p>
     <p class="msg" id="o-storage-msg"></p>
+    <div class="row"><label class="sw"><input type="checkbox" id="o-compact"> Compact chain databases automatically</label></div>
+    <p class="opt" id="o-compact-rule">Sealing moves a chain's data into segments and deletes its plain copy, which leaves free pages inside the chain's database file. Compaction writes a packed copy of the file without them and switches to it.</p>
+    <p class="opt" id="o-compact-last"></p>
+    <p class="msg" id="o-compact-msg"></p>
 
     <h2 id="o-cpu">How much of this computer the arcade uses</h2>
     <div class="row"><select id="o-cpu-level" title="How much of this computer the arcade takes">
