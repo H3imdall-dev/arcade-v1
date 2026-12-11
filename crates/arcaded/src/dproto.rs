@@ -1417,7 +1417,7 @@ mod tests {
         let store = db.wstore(p.chain_no).unwrap();
         db.add_indexer(p.chain_no, std::sync::Arc::new(dp::DprotoIndexer)).unwrap();
         assert_eq!(dp::DprotoIndexer.start_height(p), dp::START_DGB);
-        assert_eq!(dp::DprotoIndexer.start_height(by_key("pep").unwrap()), u32::MAX, "not on Pepecoin");
+        assert_eq!(dp::DprotoIndexer.start_height(by_key("ltc").unwrap()), u32::MAX, "not on Litecoin");
         let script = |a: &str| arcade_ledger::address::script_for_address(p, a).unwrap();
         let (ask, _, author) = key_on(p, 31);
         let (rsk, rpk, raddr) = key_on(p, 32);
