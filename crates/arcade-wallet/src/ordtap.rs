@@ -42,6 +42,34 @@ pub fn dust_of(script: &[u8]) -> u64 {
 pub fn postage_for(to: &[u8]) -> u64 {
     POSTAGE.max(dust_of(to))
 }
+/// Bitcoin (main net and its regtest): ord's own postage, 10,000 sats (TARGET_POSTAGE), and Bitcoin Core's dust relay
+/// fee, 3,000 sats per 1,000 bytes (a Legacy output's dust is 546 sats, Taproot's 330).
+pub const BTC_POSTAGE: u64 = 10_000;
+pub const BTC_DUST_RELAY_PER_KB: u64 = 3_000;
+
+fn bitcoin(p: &ChainParams) -> bool {
+    matches!(p.net, "btc" | "btcreg")
+}
+
+/// [`dust_of`] on `p`: Bitcoin's dust relay fee on Bitcoin, Litecoin's on every other Taproot chain (Litecoin, Bitcoin
+/// testnet4, Junkcoin), where it is the higher of the two.
+pub fn dust_on(p: &ChainParams, script: &[u8]) -> u64 {
+    if bitcoin(p) {
+        dust_of(script) * BTC_DUST_RELAY_PER_KB / DUST_RELAY_PER_KB
+    } else {
+        dust_of(script)
+    }
+}
+
+/// [`postage_for`] on `p`: [`BTC_POSTAGE`] on Bitcoin, [`POSTAGE`] elsewhere, raised to that chain's dust limit.
+pub fn postage_on(p: &ChainParams, to: &[u8]) -> u64 {
+    if bitcoin(p) {
+        BTC_POSTAGE.max(dust_on(p, to))
+    } else {
+        postage_for(to)
+    }
+}
+
 /// The least fee rate a reveal is sized at: 1 litoshi a vbyte (chikun.market's lowest), per 1,000 vbytes.
 pub const MIN_PER_KB: u64 = 1_000;
 const VERSION: i32 = 2;
@@ -269,6 +297,11 @@ mod tests {
         let p2tr = [&[0x51, 0x20][..], &[0; 32]].concat();
         assert_eq!((dust_of(&p2pkh), dust_of(&p2wpkh), dust_of(&p2tr)), (5_460, 2_940, 3_300));
         assert_eq!((postage_for(&p2pkh), postage_for(&p2wpkh), postage_for(&p2tr)), (5_460, 3_000, 3_300));
+        let btc = arcade_chain::params::by_key("btc").unwrap();
+        let ltc = arcade_chain::params::by_key("ltc").unwrap();
+        assert_eq!((dust_on(btc, &p2pkh), dust_on(btc, &p2wpkh), dust_on(btc, &p2tr)), (546, 294, 330));
+        assert_eq!((postage_on(btc, &p2pkh), postage_on(btc, &p2tr)), (10_000, 10_000));
+        assert_eq!((postage_on(ltc, &p2pkh), postage_on(ltc, &p2tr)), (5_460, 3_300));
     }
 
     fn wallet(key: &SecretKey, value: u64) -> (Vec<u8>, Vec<Utxo>) {

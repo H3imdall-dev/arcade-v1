@@ -15,7 +15,8 @@
 "use strict";
 const INSC = (() => {
   // Litecoin (and its testnet) is the Taproot ord kind: one commit, one reveal (docs/DOGINALS.md).
-  const CHAINS = { doge: "Dogecoin", pep: "Pepecoin", peptest: "Pepecoin testnet", dgb: "DigiByte", dgbtest: "DigiByte testnet", flop: "Flopcoin", wjk: "Wojakcoin", shic: "Shibacoin", ltc: "Litecoin", ltctest: "Litecoin testnet" };
+  const CHAINS = { doge: "Dogecoin", pep: "Pepecoin", peptest: "Pepecoin testnet", dgb: "DigiByte", dgbtest: "DigiByte testnet", flop: "Flopcoin", wjk: "Wojakcoin", shic: "Shibacoin", ltc: "Litecoin", ltctest: "Litecoin testnet",
+    dogetest: "Dogecoin testnet", btc: "Bitcoin", btctest: "Bitcoin testnet4", bel: "Bellscoin", lky: "Luckycoin", jkc: "Junkcoin" };
   const MAX = 400000;
   // D:// feeds, composed and read here on the coin picked at the top: DogeFeed on Dogecoin, DigiFeed (the same records,
   // written by arcades) on DigiByte and its testnet. arcaded's dogefeed.post / dogefeed.act / explorer.dogefeed take
@@ -130,7 +131,8 @@ const INSC = (() => {
   // follows the window's theme (style.css). [accent, the ink written on it].
   const TINTS = { doge: ["#ffcc00", "#111111"], pep: ["#3fbf5a", "#08200e"], peptest: ["#5fcf75", "#08200e"], ltc: ["#4f8fe6", "#ffffff"],
     ltctest: ["#7aa7ec", "#0b1730"], dgb: ["#2f8cff", "#ffffff"], dgbtest: ["#5aa4ff", "#0b1730"], flop: ["#f07a3a", "#1d0d03"],
-    wjk: ["#e0b25a", "#1c1405"], shic: ["#f29a3d", "#1d0f02"] };
+    wjk: ["#e0b25a", "#1c1405"], shic: ["#f29a3d", "#1d0f02"], dogetest: ["#ffcc00", "#111111"], btc: ["#f7931a", "#1d1102"],
+    btctest: ["#f7b25a", "#1d1102"], bel: ["#d4a62a", "#1a1302"], lky: ["#3cb371", "#04170b"], jkc: ["#9b8a6a", "#151109"] };
   const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ");
   function paint() {
     const root = $("inscribe");
@@ -141,7 +143,8 @@ const INSC = (() => {
     const pill = $("insc-pill");
     // Each chain's own word for its inscriptions where it has one (Doginals on Dogecoin, Pepinals on Pepecoin, Ordinals
     // on Litecoin), else plain "Inscriptions" (2026-12-09: every chain said Doginals).
-    const WORD = { doge: "Doginals", pep: "Pepinals", peptest: "Pepinals", ltc: "Ordinals", ltctest: "Ordinals" };
+    const WORD = { doge: "Doginals", dogetest: "Doginals", pep: "Pepinals", peptest: "Pepinals", ltc: "Ordinals", ltctest: "Ordinals",
+      btc: "Ordinals", btctest: "Ordinals", bel: "Bellinals", lky: "Luckinals", jkc: "Junkinals" };
     if (pill) pill.textContent = CHAINS[st.chain] ? `${CHAINS[st.chain]} · ${WORD[st.chain] || "Inscriptions"}` : "Inscriptions";
   }
 
