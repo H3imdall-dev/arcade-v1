@@ -1,6 +1,6 @@
 //! D://, the DogeFeed Protocol, on Dogecoin: social records written by DogeFeed (dogefeed.app) and by any
-//! arcade acting as a D:// registrar; and DigiFeed, the same records on DigiByte (and its testnet) written by
-//! arcades (map.app "digifeed"). This index keeps every CANDIDATE record, block by block in the chain's
+//! arcade acting as a D:// registrar; and the same records on other coins, written by arcades: DigiFeed on DigiByte
+//! (and its testnet, map.app "digifeed"), PepeFeed, FlopFeed, WojakFeed and ShibaFeed ([`STARTS_MORE`]). This index keeps every CANDIDATE record, block by block in the chain's
 //! own commit (so a reorg takes it back with the block), exactly as the chain holds it:
 //!
 //! * inscribed records: an `application/json` inscription whose body is a JSON object with `p == "D://"`
@@ -67,6 +67,16 @@ pub const START_DOGE: u32 = 6_300_000;
 /// 24,682,196 and DigiByte testnet's 750,442, so nothing older is read.
 pub const START_DGB: u32 = 24_680_000;
 pub const START_DGBTEST: u32 = 750_000;
+/// The other Doginals coins' feeds (PepeFeed, FlopFeed, WojakFeed, ShibaFeed and Pepecoin testnet's), written by
+/// arcades from 2026-12-11: each read from just below its tip that day, so the index walks a few thousand blocks.
+/// (By `net`: Pepecoin's is "main", its testnet's "test".)
+pub const STARTS_MORE: &[(&str, u32)] = &[
+    ("main", 1_327_000),
+    ("test", 1_594_000),
+    ("flop", 963_000),
+    ("wjk", 256_000),
+    ("shic", 990_000),
+];
 
 /// Where the index starts on a chain (by its `net`), or None where D:// isn't read: DogeFeed on Dogecoin,
 /// DigiFeed on DigiByte and its testnet.
@@ -75,7 +85,7 @@ pub fn start_of(net: &str) -> Option<u32> {
         "doge" => Some(START_DOGE),
         "dgb" => Some(START_DGB),
         "dgbtest" => Some(START_DGBTEST),
-        _ => None,
+        _ => STARTS_MORE.iter().find(|(n, _)| *n == net).map(|(_, h)| *h),
     }
 }
 /// A JSON body is at most 4 KB (the guide); anything bigger is not a record.
