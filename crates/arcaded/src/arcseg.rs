@@ -857,15 +857,6 @@ fn behind(at: Option<u32>, tip: u32) -> bool {
     at.is_some_and(|at| at.saturating_add(EXTRAS_SLACK) < tip)
 }
 
-/// A catalog round's order: sealing first, then the round (measuring too, unless `held` by an install).
-#[cfg_attr(not(test), allow(dead_code))]
-fn seal_then_measure(held: bool, seal: impl FnOnce(), round: impl FnOnce(bool)) {
-    if !held {
-        seal();
-    }
-    round(!held);
-}
-
 /// One round: measure, then offer the next segment of each kept chain nobody offered, and
 /// attest every waiting entry this arcade made the same root for. `catalog` is the chain's
 /// now; `weight` this arcade's draw weight; `height` the next block's.
@@ -1978,26 +1969,16 @@ mod tests {
         assert_eq!((t.ranges.len(), t.more), (2, true));
     }
 
-    /// With measuring left, a round still starts sealing first, and its measuring keeps to the round's time.
+    /// A round's measuring with years of ranges left keeps to the round's time.
     #[test]
-    fn a_round_with_measuring_left_still_starts_sealing() {
-        let order = std::cell::RefCell::new(Vec::new());
+    fn a_round_with_measuring_left_keeps_to_its_time() {
         let t0 = Instant::now();
-        seal_then_measure(
-            false,
-            || order.borrow_mut().push("seal"),
-            |measuring| {
-                assert!(measuring);
-                order.borrow_mut().push("measure");
-                // A family with years of ranges left, on a slow disk: the round's time stops it.
-                let t = tally(0, None, u64::MAX / 2, usize::MAX, Some(Instant::now() + MEASURE_BUDGET), |_| {
-                    std::thread::sleep(Duration::from_micros(100));
-                    Some(1)
-                });
-                assert!(t.more && t.part.is_some());
-            },
-        );
-        assert_eq!(*order.borrow(), vec!["seal", "measure"]);
+        // A family with years of ranges left, on a slow disk: the round's time stops it.
+        let t = tally(0, None, u64::MAX / 2, usize::MAX, Some(Instant::now() + MEASURE_BUDGET), |_| {
+            std::thread::sleep(Duration::from_micros(100));
+            Some(1)
+        });
+        assert!(t.more && t.part.is_some());
         assert!(t0.elapsed() < MEASURE_BUDGET + Duration::from_secs(1), "the round ends near its time, the next goes on");
     }
 
@@ -2018,13 +1999,9 @@ mod tests {
         assert_eq!(code(None, Sealer::CaughtUp, None), "idle");
     }
 
-    /// While a chain installs, a round starts no sealing and measures nothing (it still attests and offers), and the
-    /// state says what it waits for, over everything but a run finishing its batch.
+    /// While a chain installs, the state says what it waits for, over everything but a run finishing its batch.
     #[test]
-    fn an_install_holds_sealing_and_measuring_and_says_so() {
-        let order = std::cell::RefCell::new(Vec::new());
-        seal_then_measure(true, || order.borrow_mut().push("seal"), |measuring| order.borrow_mut().push(if measuring { "measure" } else { "round only" }));
-        assert_eq!(*order.borrow(), vec!["round only"]);
+    fn an_install_says_what_sealing_waits_for() {
         let (code, why) = state_of(None, Some("Litecoin"), Sealer::Queued, Some("Pepecoin coins"), "");
         assert_eq!(code, "waiting_install");
         assert!(why.contains("Litecoin"), "{why}");
