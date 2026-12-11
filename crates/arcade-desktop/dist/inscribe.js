@@ -1503,7 +1503,7 @@ const INSC = (() => {
         }) : [h("p", { class: "insc-hint" }, search.value.trim() ? "No open dune matches." : "No dune is open to mint.")]));
         const pages = r.open != null ? Math.max(1, Math.ceil(r.open / 50)) : null;
         pager.replaceChildren(page > 0 ? h("button", { onclick: () => { page--; load(); } }, "← Previous") : "",
-          h("span", { class: "insc-hint" }, `Page ${page + 1}${pages ? ` of ${pages}` : ""}${r.open != null ? ` · ${r.open} open` : ""}`), items.length === 50 ? h("button", { onclick: () => { page++; load(); } }, "Next →") : "");
+          h("span", { class: "insc-hint" }, `Page ${page + 1}${pages && !r.open_more ? ` of ${pages}` : ""}${r.open != null ? ` · ${r.open}${r.open_more ? "+" : ""} open` : ""}`), items.length === 50 ? h("button", { onclick: () => { page++; load(); } }, "Next →") : "");
       } catch (e) { list.replaceChildren(h("p", { class: "msg bad" }, e.message)); }
     };
     search.oninput = () => { clearTimeout(t); t = setTimeout(() => { page = 0; load(); }, 350); };

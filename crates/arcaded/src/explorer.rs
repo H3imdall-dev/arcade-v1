@@ -1284,8 +1284,9 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             let total = dunes::count(&x.node.chain, x.c());
             // Only those whose mint is open (the Inscribe tab's Mint list), q matching part of the name.
             if req["open"] == true {
-                let (items, open) = dunes::list_open(&x.node.chain, x.c(), h, &s("q").unwrap_or_default(), off as usize, want);
-                return Ok(json!({"total": total, "open": open, "offset": off, "items": items, "tip": h,
+                // `open_more`: older dunes than the newest dunes::OPEN_SCAN were not read, so `open` is a floor.
+                let (items, open, more) = dunes::list_open(&x.node.chain, x.c(), h, &s("q").unwrap_or_default(), off as usize, want);
+                return Ok(json!({"total": total, "open": open, "open_more": more, "offset": off, "items": items, "tip": h,
                                  "indexed_to": x.node.chain.indexed_to(x.c(), dunes::INDEX).ok().flatten(), "start": dunes::START_DOGE}));
             }
             let items: Vec<Value> = match s("q").map(|q| q.trim().to_string()).filter(|q| !q.is_empty()) {

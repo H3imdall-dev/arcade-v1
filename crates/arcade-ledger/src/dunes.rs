@@ -1121,14 +1121,20 @@ pub fn list(db: &ChainDb, c: u16, offset: u64, n: usize, height: Option<u32>) ->
     out
 }
 
+/// Most dunes [`list_open`] reads in one call (newest first): it answers a public command, so it never walks the
+/// whole table (as explorer.tokens' open list).
+pub const OPEN_SCAN: u64 = 20_000;
+
 /// The dunes whose mint is open in the block after `height`, newest first, whose name holds `q` (letters, spacers
-/// ignored; empty: all): a page of them from `offset`, and how many there are in all.
-pub fn list_open(db: &ChainDb, c: u16, height: u32, q: &str, offset: usize, n: usize) -> (Vec<Value>, usize) {
+/// ignored; empty: all): a page of them from `offset`, how many there are among the newest [`OPEN_SCAN`] dunes, and
+/// whether older ones were left unread (then that count is a floor).
+pub fn list_open(db: &ChainDb, c: u16, height: u32, q: &str, offset: usize, n: usize) -> (Vec<Value>, usize, bool) {
     let want: String = q.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_uppercase()).collect();
     let mut out = Vec::new();
     let mut found = 0usize;
     let mut i = count(db, c);
-    while i > 0 {
+    let stop = i.saturating_sub(OPEN_SCAN);
+    while i > stop {
         i -= 1;
         let Some(v) = rd_get(db, c, NUM, &KeyBuf::new().u16(c).u64(i).done()) else { continue };
         let Some(id) = v.get(..16).and_then(|b| b.try_into().ok()).map(u128::from_be_bytes) else { continue };
@@ -1143,7 +1149,7 @@ pub fn list_open(db: &ChainDb, c: u16, height: u32, q: &str, offset: usize, n: u
         }
         found += 1;
     }
-    (out, found)
+    (out, found, stop > 0)
 }
 
 /// The dunes on one coin: (id, amount).
