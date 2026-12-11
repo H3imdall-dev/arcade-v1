@@ -939,6 +939,14 @@ pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
         let id = req["id"].as_str().map(str::trim).filter(|i| is_iid(i)).ok_or("id required (<txid>i<n>)")?;
         return Ok(pieces(node, id));
     }
+    if cmd == "browse.keep_site" {
+        let root = req["id"].as_str().map(str::trim).filter(|i| is_iid(i)).ok_or("id required (the site's page, deploy or record)")?;
+        let address = req["address"].as_str().unwrap_or("").trim().to_string();
+        return keep_site(node, root, &address, req["on"] != false);
+    }
+    if cmd == "browse.kept_sites" {
+        return Ok(json!({"sites": kept_index(node)["sites"].clone(), "bytes": kept_bytes(node)}));
+    }
     if cmd == "explorer.part_of" {
         let id = req["id"].as_str().map(str::trim).filter(|i| is_iid(i)).ok_or("id required (<txid>i<n>)")?;
         return part_of(node, id);
@@ -1064,6 +1072,86 @@ fn vouched_word(v: &Vouched) -> &'static str {
         Vouched::Chain => "chain",
         _ => "mesh",
     }
+}
+
+// ---------------- "Keep this site": its pieces held on this computer ----------------
+
+/// Most bytes one kept site holds, and all kept sites together.
+const KEEP_SITE_MAX: u64 = 50 << 20;
+const KEEP_ALL_MAX: u64 = 500 << 20;
+static KEEP_LOCK: Mutex<()> = Mutex::new(());
+
+fn kept_dir(node: &Node) -> std::path::PathBuf {
+    node.home.join("kept-sites")
+}
+fn kept_index(node: &Node) -> Value {
+    std::fs::read(kept_dir(node).join("index.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({"sites": []}))
+}
+fn kept_bytes(node: &Node) -> u64 {
+    kept_index(node)["sites"].as_array().into_iter().flatten().map(|s| s["bytes"].as_u64().unwrap_or(0)).sum()
+}
+/// A kept piece: (content type, bytes), read from this computer. Only pieces read from their chain (each checked
+/// against its transaction) are kept, so a kept one is served as the chain's.
+fn kept_piece(node: &Node, id: &str) -> Option<(String, Vec<u8>)> {
+    if !is_iid(id) {
+        return None;
+    }
+    let d = kept_dir(node).join("pieces");
+    let ct = std::fs::read_to_string(d.join(format!("{id}.type"))).ok()?;
+    let b = std::fs::read(d.join(format!("{id}.bin"))).ok()?;
+    Some((ct, b))
+}
+
+/// Keep a site (explorer.keep_site {id, address, on}): its pieces (explorer.pieces) that were read from their chain
+/// are written under <home>/kept-sites, and /content serves them from there first, so the site opens here even when
+/// its chain or the mesh can't answer. Pieces only the mesh vouched for are left out (they'd be served as more than
+/// they are). `on: false` lets the site go (a piece another kept site uses stays).
+fn keep_site(node: &Node, root: &str, address: &str, on: bool) -> Result<Value, String> {
+    let _one = KEEP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = kept_dir(node);
+    let pdir = dir.join("pieces");
+    std::fs::create_dir_all(&pdir).map_err(|e| e.to_string())?;
+    let mut idx = kept_index(node);
+    let mut sites: Vec<Value> = idx["sites"].as_array().cloned().unwrap_or_default();
+    sites.retain(|s| s["root"] != root);
+    if !on {
+        let still: HashSet<String> = sites.iter().flat_map(|s| s["ids"].as_array().cloned().unwrap_or_default()).filter_map(|v| v.as_str().map(String::from)).collect();
+        for e in std::fs::read_dir(&pdir).map_err(|e| e.to_string())?.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let id = name.split('.').next().unwrap_or("").to_string();
+            if is_iid(&id) && !still.contains(&id) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        idx["sites"] = json!(sites);
+        std::fs::write(dir.join("index.json"), idx.to_string()).map_err(|e| e.to_string())?;
+        return Ok(json!({"kept": false, "root": root}));
+    }
+    let tree = pieces(node, root);
+    let others: u64 = sites.iter().map(|s| s["bytes"].as_u64().unwrap_or(0)).sum();
+    let (mut ids, mut bytes, mut left_out) = (Vec::new(), 0u64, Vec::new());
+    for x in tree["pieces"].as_array().into_iter().flatten() {
+        let Some(id) = x["id"].as_str() else { continue };
+        if x["missing"] == true || x["vouched"] != "chain" {
+            left_out.push(id.to_string());
+            continue;
+        }
+        let Some((ct, b, Vouched::Chain)) = content(node, id, true) else {
+            left_out.push(id.to_string());
+            continue;
+        };
+        if bytes + b.len() as u64 > KEEP_SITE_MAX || others + bytes + b.len() as u64 > KEEP_ALL_MAX {
+            return Err(format!("too big to keep: a site keeps at most {} MB here, all sites {} MB", KEEP_SITE_MAX >> 20, KEEP_ALL_MAX >> 20));
+        }
+        std::fs::write(pdir.join(format!("{id}.bin")), &b).map_err(|e| e.to_string())?;
+        std::fs::write(pdir.join(format!("{id}.type")), &ct).map_err(|e| e.to_string())?;
+        bytes += b.len() as u64;
+        ids.push(id.to_string());
+    }
+    sites.push(json!({"root": root, "address": address, "ids": ids, "bytes": bytes, "left_out": left_out, "at": now_ms()}));
+    idx["sites"] = json!(sites);
+    std::fs::write(dir.join("index.json"), idx.to_string()).map_err(|e| e.to_string())?;
+    Ok(json!({"kept": true, "root": root, "pieces": ids.len(), "bytes": bytes, "left_out": left_out, "capped": tree["capped"]}))
 }
 
 /// Sites read for the reverse lookup at most, and how long one lookup table is kept.
@@ -1748,6 +1836,10 @@ fn content_at(node: &Node, id: &str, ask: bool, depth: u32) -> Option<(String, V
             return Some((ct, b, Vouched::Holders(n)));
         }
     }
+    if let Some((ct, b)) = kept_piece(node, &id) {
+        used(&id, None);
+        return Some((ct, b, Vouched::Chain));
+    }
     let here = keeps(node, "ord");
     let mut from: Option<&'static ChainParams> = None;
     let mut got = match arcade_item(node, &id) {
@@ -1947,6 +2039,28 @@ mod tests {
 
     /// Pieces: inscription ids found in any text (a deploy's JSON, an HTML page's /content/<id>), each once, in order;
     /// a longer hex run or a txid without `i<n>` is no id.
+    #[test]
+    fn a_kept_site_serves_its_pieces_from_this_computer_and_lets_them_go() {
+        let t = crate::sitesvc::tests::setup();
+        let id = format!("{}i0", "ab".repeat(32));
+        // A page none of whose pieces can be had: kept with nothing, the page left out (never served as the chain's).
+        let r = keep_site(&t.node, &id, "x.doge", true).unwrap();
+        assert_eq!((r["kept"].as_bool(), r["pieces"].as_u64()), (Some(true), Some(0)));
+        assert_eq!(r["left_out"], json!([id.clone()]));
+        // A piece kept on this computer is what /content serves first.
+        let d = kept_dir(&t.node).join("pieces");
+        std::fs::write(d.join(format!("{id}.bin")), b"<p>kept</p>").unwrap();
+        std::fs::write(d.join(format!("{id}.type")), "text/html").unwrap();
+        let (ct, b, v) = content(&t.node, &id, false).expect("served from the kept copy");
+        assert_eq!((ct.as_str(), b.as_slice(), matches!(v, Vouched::Chain)), ("text/html", &b"<p>kept</p>"[..], true));
+        assert_eq!(kept_index(&t.node)["sites"].as_array().unwrap().len(), 1);
+        // Let go: the site leaves the list and its pieces go (none is another kept site's).
+        let r = keep_site(&t.node, &id, "x.doge", false).unwrap();
+        assert_eq!(r["kept"], false);
+        assert!(kept_piece(&t.node, &id).is_none() && kept_index(&t.node)["sites"].as_array().unwrap().is_empty());
+        assert!(kept_piece(&t.node, "../../etc/passwd").is_none(), "only inscription ids name a kept file");
+    }
+
     #[test]
     fn ids_are_found_in_records_and_pages() {
         let a = format!("{}i0", "ab".repeat(32));

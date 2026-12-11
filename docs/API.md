@@ -425,6 +425,8 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 | method | route | needs | params | what |
 |---|---|---|---|---|
 | `borrow.status` | `/api/v1/borrow/status` | read | — | Borrowed coins: the switches, and per chain its lenders, tip, floor, tip mismatch and your balance. |
+| `browse.keep_site` | `/api/v1/browse/keep_site` | admin | id, address?, on? | Keep a site on this computer (the Browser's Keep this site): the pieces of the page id (explorer.pieces) that were read from their chain are written under <home>/kept-sites, and /content serves them from there first. Pieces only the mesh vouched for are left out. At most 50 MB a site, 500 MB in all. on: false lets it go. Answers {kept, root, pieces, bytes, left_out, capped}. |
+| `browse.kept_sites` | `/api/v1/browse/kept_sites` | read | — | The sites kept on this computer: {sites: [{root, address, ids, bytes, left_out, at}], bytes}. |
 | `borrow.set` | `/api/v1/borrow/set` | admin | on, chain? | Turn borrowing on or off: for every coin (no chain) or for one chain (off removes its borrowed data). |
 | `borrow.coins` | `/api/v1/borrow/coins` | read | chain | Your coins on a borrowed chain (from blocks read since the floor, and the lender's coin scan). |
 | `borrow.send` | `/api/v1/borrow/send` | local | chain, to, amount, from?, kind?, all_kinds?, send?, client_ref? | Pay amount (satoshis) on a borrowed chain, signed here (kind, all_kinds: as wallet.send); send: true broadcasts to every lender, otherwise only built and shown. |
