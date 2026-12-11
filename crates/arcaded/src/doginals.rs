@@ -150,6 +150,10 @@ pub struct Extra {
     /// A payment the last reveal makes too, in its output 1: (address, amount). A launch's priced mint on a coin
     /// chain pays the price in the transaction that finishes it (arcade_ledger::ordlaunch). Doginals chains only.
     pub pay: Option<(String, u64)>,
+    /// A caller's own mark for one inscription of many alike (a "Mint N" batch item): it goes into the journal key
+    /// only, never on chain, so N identical bodies to one address are N inscriptions, and the same mark asked again
+    /// finishes the one it started. None: identical requests are one inscription, as before.
+    pub nonce: Option<String>,
 }
 
 impl Extra {
@@ -159,6 +163,7 @@ impl Extra {
             metadata: Some(&req["metadata"]).filter(|v| !v.is_null()).map(cbor),
             metaprotocol: req["metaprotocol"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
             pay: None,
+            nonce: req["nonce"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(String::from),
         }
     }
 
@@ -341,6 +346,9 @@ fn journal_key(sha: &str, chain: &str, ctype: &str, to: &str, x: &Extra) -> Stri
     if let Some((a, v)) = &x.pay {
         m.push_str(&format!("\npay {a} {v}"));
     }
+    if let Some(n) = &x.nonce {
+        m.push_str(&format!("\nnonce {n}"));
+    }
     let mix = hex::encode(&Sha256::digest(m.as_bytes())[..8]);
     format!("{sha}:{chain}:{mix}")
 }
@@ -359,6 +367,11 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         return Err(format!("a priced mint isn't built for {} here yet (Doginals chains only)", p.name));
     }
     price_ok(p, x)?;
+    if let Some(n) = &x.nonce {
+        if n.len() > 128 || !n.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("nonce: 1 to 128 printable characters, no spaces".into());
+        }
+    }
     let pay_to = match &x.pay {
         Some((a, v)) => Some((*v, arcade_ledger::address::script_for_address(p, a).ok_or_else(|| format!("the payee {a} is not a {} address", p.name))?)),
         None => None,
@@ -792,12 +805,17 @@ pub fn status(node: &Node, id: Option<&str>) -> Result<Value, String> {
     }
 }
 
-/// Every inscription made here, newest first (at most `limit`): the Inscribe tab's list.
-pub fn list(node: &Node, limit: Option<u64>) -> Value {
+/// Every inscription made here, newest first (at most `limit`, after `offset`; only chain `chain` when named): the
+/// Inscribe tab's list, and its Jobs → Completed pages (every one ever made stays listed).
+pub fn list(node: &Node, limit: Option<u64>, offset: Option<u64>, chain: Option<&str>) -> Value {
     let mut all = journals(node);
     all.reverse();
+    if let Some(c) = chain.filter(|c| !c.is_empty()) {
+        all.retain(|j| j["chain"].as_str() == Some(c));
+    }
     let n = limit.unwrap_or(100).clamp(1, 500) as usize;
-    json!({"inscriptions": all.iter().take(n).map(|j| view(node, j)).collect::<Vec<_>>(), "total": all.len()})
+    let off = offset.unwrap_or(0) as usize;
+    json!({"inscriptions": all.iter().skip(off).take(n).map(|j| view(node, j)).collect::<Vec<_>>(), "total": all.len(), "offset": off})
 }
 
 /// Stop an inscription that isn't all out: nothing more of it is sent and the coin its last sent transaction locked
@@ -1123,6 +1141,23 @@ mod tests {
         assert!(unpack(&[5, 0, 0, 0, 1]).is_none());
     }
 
+    /// A "Mint N" batch: N identical bodies to one address are N journal keys when each carries its own nonce, the
+    /// same nonce asked again is the same key (a retry finishes its inscription), and no nonce keeps the key as before.
+    #[test]
+    fn a_nonce_makes_identical_inscriptions_distinct() {
+        let none = Extra::default();
+        let n = |s: &str| Extra::of(&json!({ "nonce": s }));
+        let k = |x: &Extra| journal_key("ab", "doge", "text/plain;charset=utf-8", "DX", x);
+        assert_ne!(k(&n("b1-0")), k(&n("b1-1")));
+        assert_ne!(k(&n("b1-0")), k(&none));
+        assert_eq!(k(&n("b1-0")), k(&n("b1-0")));
+        assert_eq!(k(&Extra::of(&json!({}))), k(&none));
+        assert_eq!(k(&Extra::of(&json!({ "nonce": "  " }))), k(&none));
+        // The key without a nonce is the one written before nonces were taken (journals already on disk still match).
+        let mix = hex::encode(&Sha256::digest(b"text/plain;charset=utf-8\nDX")[..8]);
+        assert_eq!(k(&none), format!("ab:doge:{mix}"));
+    }
+
     /// The quote counts reveals as the writer builds them, and refuses the Taproot ord chains and oversize bodies.
     #[test]
     fn the_quote_follows_the_writer() {
@@ -1137,7 +1172,7 @@ mod tests {
         assert!(quote(p, "image/webp", &vec![0; MAX_BYTES + 1], &Extra::default()).is_err());
         let none = Extra::default();
         assert_ne!(journal_key("ab", "peptest", "image/png", "nX", &none), journal_key("ab", "peptest", "image/png", "nY", &none));
-        let meta = Extra { metadata: None, metaprotocol: Some("brc-20".into()), pay: None };
+        let meta = Extra { metadata: None, metaprotocol: Some("brc-20".into()), pay: None, nonce: None };
         assert_ne!(journal_key("ab", "ltc", "image/png", "nX", &none), journal_key("ab", "ltc", "image/png", "nX", &meta));
         assert!(quote(p, "image/webp", &body, &meta).is_err(), "no tags beyond the content type on a Doginal");
     }

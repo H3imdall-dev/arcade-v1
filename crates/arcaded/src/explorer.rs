@@ -280,8 +280,9 @@ fn shared_pool(node: &Node, p: &'static ChainParams, lent: Option<Value>, wait_m
 }
 
 /// Who answered from the mesh: {node, tag}.
-/// Blocks an index kept here may trail the chain before an address's part from it is also asked of the mesh.
-const ORD_LAG: u64 = 6;
+/// Blocks an index kept here may trail the chain before an address's part from it is also asked of the mesh: the
+/// same as for every other index (crate::chains::INDEX_BEHIND), so the wallet's parts switch to the mesh together.
+const ORD_LAG: u64 = crate::chains::INDEX_BEHIND as u64;
 /// How long explorer.address waits for that list before answering with this arcade's own.
 const ORD_MESH_WAIT_MS: u64 = 4000;
 
@@ -885,13 +886,15 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             if cmd == "explorer.address" && v.is_object() {
                 // What this arcade doesn't keep for the address, from an arcade that keeps it:
                 // its balance and history, NFTs, tokens, and arcade ledger holdings.
-                let parts: [(&str, &[&str]); 5] = [
+                let parts: [(&str, &[&str]); 6] = [
                     ("addresses", &["balance", "tx_count", "history"]),
                     ("ord", &["inscriptions", "inscription_count", "ord_indexed_to", "ord_tip", "ord_start"]),
                     ("tokens", &["tokens", "ord_indexed_to", "ord_tip", "ord_start"]),
                     ("ledger", &["ledger_tokens", "ledger_inscriptions", "ledger_inscription_count"]),
                     // Dunes (Dogecoin, docs/DUNES.md): balances from an arcade keeping the index.
                     ("dunes", &["dunes", "dunes_indexed_to", "dunes_tip", "dunes_start"]),
+                    // Names (the Wallet's Names): the claims it holds, from an arcade keeping the names index.
+                    ("names", &["names"]),
                 ];
                 for (ix, keys) in parts {
                     if ix == "dunes" && p.key != "doge" {
@@ -1279,6 +1282,13 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             let (off, want) = (req["offset"].as_u64().unwrap_or(0), n(25, 100) as usize);
             let h = tip(&x);
             let total = dunes::count(&x.node.chain, x.c());
+            // Only those whose mint is open (the Inscribe tab's Mint list), q matching part of the name.
+            if req["open"] == true {
+                // `open_more`: older dunes than the newest dunes::OPEN_SCAN were not read, so `open` is a floor.
+                let (items, open, more) = dunes::list_open(&x.node.chain, x.c(), h, &s("q").unwrap_or_default(), off as usize, want);
+                return Ok(json!({"total": total, "open": open, "open_more": more, "offset": off, "items": items, "tip": h,
+                                 "indexed_to": x.node.chain.indexed_to(x.c(), dunes::INDEX).ok().flatten(), "start": dunes::START_DOGE}));
+            }
             let items: Vec<Value> = match s("q").map(|q| q.trim().to_string()).filter(|q| !q.is_empty()) {
                 Some(q) => dunes::resolve(&x.node.chain, x.c(), &q)
                     .and_then(|id| Some((id, dunes::entry(&x.node.chain, x.c(), id)?)))
@@ -2357,6 +2367,11 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
             Some(i)
         }).collect::<Vec<_>>());
         v["inscription_count"] = json!(held.len());
+    }
+    // The name claims this address holds (the Wallet's Names): each with whether it is the first claim, the one that counts.
+    if x.has("names") && want("names") {
+        let held = ord::held_by(&x.node.chain, x.p, &script).map_err(e)?;
+        v["names"] = json!(names::claims_of(&x.node.chain, c, &held));
     }
     // Items minted from launches (ARCADE chain: arcade_ledger::arcnames) this address holds: the Wallet's NFTs.
     if arcade_ledger::arcnames::runs_on(x.p) && arcade_ledger::arcnames::shown(x.p) && want("inscriptions") {

@@ -81,6 +81,7 @@ pub fn serve(node: &Node, req: &Value) -> Result<Value, String> {
             a_posts_as(node, a, s("following_of").as_deref())
         }
         "a_search" => a_search_as(node, &s("q").unwrap_or_default(), s("me").as_deref()),
+        "a_directory" => a_directory_as(node, a["offset"].as_u64().unwrap_or(0) as usize, a["n"].as_u64().unwrap_or(50) as usize, s("me").as_deref()),
         "repo" => repo(node, &s("name").ok_or("name required")?),
         "repos" => repos(node, s("owner").as_deref()),
         "items" => items(node, a),
@@ -1227,7 +1228,7 @@ fn directory_card(node: &Node, h: &[u8]) -> Option<Value> {
     let mut v = card(node, c, &arc_addr);
     v["key"] = json!(hex::encode(h));
     if !v["profile"].is_null() || !v["tag"].is_null() {
-        v["home"] = json!({"chain": p.name, "key": p.key, "via": if v["profile"].is_null() { "@tag" } else { "A://" }});
+        v["home"] = json!({"chain": p.name, "key": p.key, "via": if v["profile"].is_null() { "@tag" } else { "A://" }, "address": arc_addr});
         return Some(v);
     }
     for cp in ledger_chains(node) {
@@ -1249,14 +1250,15 @@ fn directory_card(node: &Node, h: &[u8]) -> Option<Value> {
         pv.insert("a".into(), json!({cp.key: a}));
         v["profile"] = Value::Object(pv);
         v["other_tag"] = json!(tag);
-        v["home"] = json!({"chain": cp.name, "key": cp.key, "via": if prof.is_some() { "profile" } else { "@tag" }});
+        // `address` (on the home chain) is the one whose tag or profile that ledger holds; `v["address"]` stays the ARCADE one.
+        v["home"] = json!({"chain": cp.name, "key": cp.key, "via": if prof.is_some() { "profile" } else { "@tag" }, "address": a});
         return Some(v);
     }
     let doge = crate::chains::find("doge")?;
     let da = arcade_ledger::address::base58check(doge.p2pkh_version, h);
     let name = crate::dproto::handle_of(node, &da)?;
     v["profile"] = json!({"n": name, "a": {"doge": da}});
-    v["home"] = json!({"chain": "Dogecoin", "key": "doge", "via": "DogeFeed"});
+    v["home"] = json!({"chain": "Dogecoin", "key": "doge", "via": "DogeFeed", "address": da});
     Some(v)
 }
 
@@ -1311,6 +1313,38 @@ fn a_search_as(node: &Node, q: &str, me: Option<&str>) -> Result<Value, String> 
     let me = me.and_then(h160_of);
     let out: Vec<Value> = keys.iter().filter(|h| Some(*h) != me.as_ref()).take(25).filter_map(|h| directory_card(node, h)).collect();
     Ok(json!({"results": out}))
+}
+
+/// `a.directory {offset?, n?}`: everyone holding an @tag on ARCADE (and on the other chains' arcade ledgers read here),
+/// A to Z by tag, a page at a time (n: 50, at most 200), each as its directory card (name, @tag, the wallets they
+/// published per coin): the address book of the send forms.
+pub fn a_directory(node: &Node, offset: usize, n: usize) -> Result<Value, String> {
+    let me = sender(node, write_chain()?)?.0;
+    if let Some(v) = borrowed_read(node, "a_directory", json!({"offset": offset, "n": n, "me": me}))? {
+        return Ok(v);
+    }
+    a_directory_as(node, offset, n, Some(&me))
+}
+
+/// [`a_directory`] on this arcade's own tables, leaving out `me`.
+fn a_directory_as(node: &Node, offset: usize, n: usize, me: Option<&str>) -> Result<Value, String> {
+    let p = chain()?;
+    let n = n.clamp(1, 200);
+    let me = me.and_then(h160_of);
+    let mut rows: Vec<(String, Vec<u8>)> = Vec::new();
+    for cp in std::iter::once(p).chain(ledger_chains(node)) {
+        for (tag, row) in arcade_ledger::index::read_tags(&node.chain, cp.chain_no).unwrap_or_default() {
+            if let Some(h) = h160_of(&row.address) {
+                if me.as_ref() != Some(&h) && !rows.iter().any(|(_, x)| *x == h) {
+                    rows.push((tag, h));
+                }
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let total = rows.len();
+    let out: Vec<Value> = rows.iter().skip(offset).take(n).filter_map(|(_, h)| directory_card(node, h)).collect();
+    Ok(json!({"total": total, "offset": offset, "results": out}))
 }
 
 /// The key hash a call names: `key` (40 hex), an ARCADE or other chain's `address`, or an @`tag` on ARCADE.

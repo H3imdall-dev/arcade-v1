@@ -382,13 +382,13 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
       ["File", [["Backup (your 12 words)…", () => go("wallet")]]],
       ["Settings", [["Options…", () => go("options")], ["Coin control…", () => { go("options"); setTimeout(() => document.getElementById("o-chains")?.scrollIntoView(), 50); }], ["Theme…", () => { go("options"); setTimeout(() => document.getElementById("o-theme")?.scrollIntoView(), 50); }]]],
       ["Window", [["Activity", () => go("activity")], ["API", () => go("apitab")], ["Chains & Coins", () => go("chains")]]],
-      ["Go", TABS.map(([k, l]) => [l, () => go(k)])],
+      ["Go", () => TABS.filter(([k]) => tabShown(k)).map(([k, l]) => [l, () => go(k)])],
       ["View", null],
     ].map(([name, items]) => {
       const m = el("div", "mbitem"); const b = el("button", "", name); const list = el("div", "menu"); list.hidden = true;
       const fill = async () => {
         list.replaceChildren();
-        const rows = items || await viewItems();
+        const rows = (typeof items === "function" ? items() : items) || await viewItems();
         for (const r of rows) {
           if (!r) { list.append(el("div", "msep")); continue; }
           const i = el("button", "mitem" + (r[2] ? " check" : ""), (r[2] ? "✓ " : "") + r[0]);
@@ -574,14 +574,14 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
     // One app in the dock (once): opens or brings up its window.
     function dockItem(k) {
       if (!dockEl || dockOf[k]) return;
-      const b = el("button", "ditem"); b.title = label(k); b.append(iconEl(th, k, "icon-img")); b.onclick = () => openWin(k);
+      const b = el("button", "ditem"); b.dataset.tab = k; b.title = label(k); b.append(iconEl(th, k, "icon-img")); b.onclick = () => openWin(k);
       dockOf[k] = b; dockEl.append(b);
     }
     let n = 0;
     for (const [k, l] of TABS) {
       const sec = document.getElementById(k); if (!sec) continue;
       sec.slot = "w-" + k;
-      const w = el("div", "win"); w.hidden = true;
+      const w = el("div", "win"); w.hidden = true; w.dataset.tab = k;
       const p = places[k] || {};
       const W = desk.clientWidth || innerWidth, Hh = desk.clientHeight || innerHeight;
       w.style.left = (p.x ?? (D.icons ? 110 : 40) + (n % 6) * 28) + "px"; w.style.top = (p.y ?? 30 + (n % 6) * 26) + "px";
@@ -617,14 +617,14 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
     }
     if (D.icons) {
       const icons = el("div", "icons");
-      for (const [k, l] of TABS) { const i = el("button", "icon"); i.append(iconEl(th, k, "icon-img"), el("span", "icon-label", l)); i.ondblclick = () => openWin(k); i.onclick = (e) => { if (e.detail === 0 || compact || e.pointerType === "touch") openWin(k); }; icons.append(i); }
+      for (const [k, l] of TABS) { const i = el("button", "icon"); i.dataset.tab = k; i.append(iconEl(th, k, "icon-img"), el("span", "icon-label", l)); i.ondblclick = () => openWin(k); i.onclick = (e) => { if (e.detail === 0 || compact || e.pointerType === "touch") openWin(k); }; icons.append(i); }
       desk.prepend(icons);
     }
     // the start menu (or Activities): every screen, then the looks
     const sm = el("div", "startmenu"); sm.hidden = true;
     const fillStart = async () => {
       sm.replaceChildren(el("div", "smhead", th.brand || "Arcade"));
-      for (const [k, l] of TABS) { const i = el("button", "smitem"); i.append(iconEl(th, k, "ticn"), el("span", "", l)); i.onclick = () => { closeMenus(); openWin(k); }; sm.append(i); }
+      for (const [k, l] of TABS) { const i = el("button", "smitem"); i.dataset.tab = k; i.append(iconEl(th, k, "ticn"), el("span", "", l)); i.onclick = () => { closeMenus(); openWin(k); }; sm.append(i); }
       sm.append(el("div", "msep"));
       for (const r of await viewItems()) { const i = el("button", "smitem" + (r[2] ? " check" : ""), (r[2] ? "✓ " : "") + r[0]); i.onclick = () => { closeMenus(); r[1](); }; sm.append(i); }
     };

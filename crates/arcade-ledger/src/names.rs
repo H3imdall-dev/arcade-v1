@@ -191,6 +191,26 @@ pub fn lookup(db: &ChainDb, c: u16, name: &str) -> Vec<(String, u64, String)> {
     out
 }
 
+/// The name claims among inscriptions `ids` (those an address holds, as "<txid>i<n>"): for each claim its name (the
+/// "spec" reading, else "json", else "doge2023") and whether it is the first claim of that name, the one that
+/// counts (`first`), with the claim that holds the name otherwise (`held_by`: its inscription id).
+pub fn claims_of(db: &ChainDb, c: u16, ids: &[String]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for id in ids {
+        let Some(b) = crate::ord::parse_iid(id) else { continue };
+        let Ok(Some(row)) = db.store(c).read(|r| r.get(CLAIM, &KeyBuf::new().u16(c).bytes(&b).done())) else { continue };
+        let Ok(row) = serde_json::from_slice::<Value>(&row) else { continue };
+        let Some((i, rule)) = RULES.iter().enumerate().find(|(_, r)| row[**r].is_string()) else { continue };
+        let name = row[*rule].as_str().unwrap_or("").to_string();
+        let win = db.store(c).read(|r| r.get(WIN, &win_key(c, i, &name))).ok().flatten().filter(|v| v.len() == 44);
+        let holder = win.as_ref().map(|v| iid_str(&v[8..]));
+        out.push(json!({"id": id, "name": name, "number": row["n"], "reading": rule, "first": holder.as_deref() == Some(id.as_str()),
+                        "held_by": holder.filter(|h| h != id)}));
+    }
+    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    out
+}
+
 /// Number of winning names per reading.
 pub fn counts(db: &ChainDb, c: u16) -> [u64; 3] {
     let mut out = [0; 3];

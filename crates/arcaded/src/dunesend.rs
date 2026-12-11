@@ -215,6 +215,10 @@ pub fn send_on(node: &Node, p: &'static ChainParams, dune: &str, to: &[(String, 
     if to.is_empty() {
         return Err("to required (an address), or recipients".into());
     }
+    // Each recipient an address of the chain or an @tag: its holder's address there (crate::coinsend::inscribe_to, by
+    // the same rule as a payment: never guessed).
+    let named: Vec<(String, String)> = to.iter().map(|(a, n)| Ok((crate::coinsend::inscribe_to(node, p, a)?, n.clone()))).collect::<Result<_, String>>()?;
+    let to = &named[..];
     if to.len() > MOST {
         return Err(format!("at most {MOST} recipients in one send"));
     }

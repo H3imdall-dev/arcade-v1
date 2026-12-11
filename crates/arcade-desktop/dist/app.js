@@ -620,6 +620,10 @@ async function refreshWallet() {
         view.inscriptions = (view.inscriptions || []).concat(o.inscriptions.filter((i) => !seen.has(i.id)).map((i) => ({ ...i, other: true })));
         view.inscription_count = (view.inscription_count || 0) + (o.inscription_count || 0);
       }
+      if (o.names) {
+        const seen = new Set((view.names || []).map((i) => i.id));
+        view.names = (view.names || []).concat(o.names.filter((i) => !seen.has(i.id)));
+      }
       if (o.arcade_items) {
         const seen = new Set((view.arcade_items || []).map((i) => i.id));
         view.arcade_items = (view.arcade_items || []).concat(o.arcade_items.filter((i) => !seen.has(i.id)));
@@ -722,7 +726,7 @@ function drawCard(ch) {
   // An arcade inscription (a game item) picked with its Send button (pickLins): sent on its own.
   if (W.linsPick && W.linsPick.chain === ch.key && v && w.own) assets.push([`li:${W.linsPick.txid}`, `Arcade inscription #${num(W.linsPick.n)}`]);
   // An inscription picked with its Send button (pickOrd): sent on its own.
-  if (W.ordPick && W.ordPick.chain === ch.key && v && w.own) assets.push([`ord:${W.ordPick.id}`, `Inscription #${num(W.ordPick.n)}`]);
+  if (W.ordPick && W.ordPick.chain === ch.key && v && w.own) assets.push([`ord:${W.ordPick.id}`, W.ordPick.label || `Inscription #${num(W.ordPick.n)}`]);
   W.tokens = v || {};
   const was = $("w-asset").value;
   const asig = JSON.stringify(assets);
@@ -783,9 +787,17 @@ async function reviewDune(ch, sm) {
   const asset = $("w-asset").value, id = asset.slice(5);
   const d = (W.tokens.dunes || []).find((x) => x.id === id) || { id, spaced_name: id };
   const raw = $("w-to").value.trim(), amount = $("w-amt").value.trim();
-  const pairs = raw.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean).map((s) => s.split(/\s+/));
-  const recipients = pairs.length > 1 || (pairs[0] && pairs[0].length > 1) ? pairs.map(([to, n]) => ({ to, amount: n || "" })) : [{ to: raw, amount }];
-  if (!raw) { msg(sm, "Enter the address to send to", "bad"); return; }
+  let recipients;
+  if (DM.on()) {
+    // Several wallets: one row each (DM), an address or @tag and its amount.
+    recipients = DM.get();
+    if (!recipients.length || recipients.some((r) => !r.to)) { msg(sm, "Enter an address (or @tag) in every wallet row", "bad"); return; }
+  } else {
+    // One wallet; "address amount" pairs split by commas still work, as before.
+    const pairs = raw.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean).map((s) => s.split(/\s+/));
+    recipients = pairs.length > 1 || (pairs[0] && pairs[0].length > 1) ? pairs.map(([to, n]) => ({ to, amount: n || "" })) : [{ to: raw, amount }];
+    if (!raw) { msg(sm, "Enter the address to send to", "bad"); return; }
+  }
   if (recipients.some((r) => !r.amount)) { msg(sm, "Enter an amount for each recipient, for example 12.5", "bad"); return; }
   try {
     const args = { chain: ch.key, dune: id, recipients };
@@ -837,7 +849,7 @@ async function pickLins(i) {
 }
 
 async function pickOrd(i) {
-  W.ordPick = { chain: picked().key, id: i.id, n: i.n };
+  W.ordPick = { chain: picked().key, id: i.id, n: i.n, label: i.label };
   W.assetSig = "";
   await refreshWallet().catch(() => {});
   $("w-asset").value = `ord:${i.id}`;
@@ -845,6 +857,53 @@ async function pickOrd(i) {
   if ($("w-send-panel").hidden) showPanel("w-send-panel");
   $("w-to").focus();
 }
+
+// A dune sent to several wallets at once (2026-12-10): "Send to several wallets", how many, and a row per wallet (an
+// address or @tag, with the address book, and its amount); rows can be added and removed. One transaction carries
+// them all: at most 20 (dunesend::MOST), fewer with long amounts (the 83-byte OP_RETURN; the review says how many fit).
+const DM = (() => {
+  const MOST = 20;
+  const on = h("input", { type: "checkbox" });
+  const count = h("input", { type: "number", min: "1", max: String(MOST), value: "2", class: "dm-n" });
+  const rows = h("div", { class: "dm-rows" });
+  const add = h("button", { type: "button", class: "small" }, "+ Add a wallet");
+  const body = h("div", { class: "dm-body", hidden: true },
+    h("label", { class: "wl-hint" }, "How many wallets? ", count), rows, add,
+    h("p", { class: "wl-hint" }, `One transaction for all of them: up to ${MOST} wallets, fewer with long amounts (the review says how many fit).`));
+  const box = h("div", { class: "dm", hidden: true }, h("label", { class: "wl-hint" }, on, " Send to several wallets"), body);
+  const mk = (a = "", n = "") => {
+    const to = h("input", { placeholder: "address or @tag", autocomplete: "off", class: "dm-to" });
+    const amt = h("input", { placeholder: "amount", inputmode: "decimal", autocomplete: "off", class: "dm-amt" });
+    to.value = a; amt.value = n;
+    const x = h("button", { type: "button", class: "small", title: "Remove this wallet" }, "×");
+    const r = h("div", { class: "row dm-row" }, h("div", { class: "dm-tow" }, to), amt, x);
+    x.onclick = () => { r.remove(); count.value = String(rows.children.length); };
+    attachBook(to, () => picked().key);
+    return r;
+  };
+  const draw = () => {
+    const n = Math.max(1, Math.min(MOST, Math.floor(Number(count.value) || 1)));
+    while (rows.children.length < n) rows.append(mk());
+    while (rows.children.length > n) rows.lastElementChild.remove();
+  };
+  count.oninput = draw;
+  add.onclick = () => { if (rows.children.length >= MOST) return; rows.append(mk()); count.value = String(rows.children.length); };
+  const sync = () => {
+    body.hidden = !on.checked;
+    $("w-to").hidden = on.checked;
+    $("w-amt").hidden = $("w-amt-unit").hidden = on.checked;
+    if (on.checked && !rows.children.length) { rows.append(mk($("w-to").value.trim(), $("w-amt").value.trim())); draw(); }
+  };
+  on.onchange = sync;
+  return {
+    box,
+    show(v) { box.hidden = !v; if (!v && on.checked) { on.checked = false; sync(); } },
+    on: () => on.checked && !box.hidden,
+    get: () => [...rows.children].map((r) => ({ to: r.querySelector(".dm-to").value.trim(), amount: r.querySelector(".dm-amt").value.trim() })),
+    reset() { rows.replaceChildren(); count.value = "2"; if (on.checked) { on.checked = false; sync(); } },
+  };
+})();
+$("w-send-panel").querySelector(".row").after(DM.box);
 
 function assetChanged() {
   const a = $("w-asset").value, dd = a === "dd";
@@ -854,7 +913,8 @@ function assetChanged() {
   const du = a.startsWith("dune:") && (W.tokens.dunes || []).find((d) => `dune:${d.id}` === a);
   $("w-amt-unit").textContent = dd ? "USD" : a.startsWith("t20:") ? a.slice(4) : lt ? (lt.name || "units") : du ? (du.spaced_name || du.id) : TICKERS[picked().key] || "";
   // (A dune's hint for several recipients was written here and then overwritten by the next line.)
-  $("w-to").placeholder = du ? `${picked().name} address (several: "address amount", one per comma)`
+  DM.show(!!du);
+  $("w-to").placeholder = du ? `${picked().name} address or @tag`
     : dd ? (picked().key === "dgbtest" ? "TD... address" : "DD... address") : `${picked().name} address`;
 }
 
@@ -959,8 +1019,24 @@ function drawPane(ch) {
     // The notice once, above the list (or above "No tokens").
     pane.replaceChildren(subs ? subBar() : "", note && !none ? h("p", { class: "note" }, note) : "",
       list.length ? h("div", { class: "wl-rows" }, list) : h("div", { class: "x-empty" }, none || lag ? note : "No tokens in this wallet."));
+  } else if (W.tab === "names") {
+    // Names (name.doge and the like) whose claim inscription this wallet holds: "Yours" when it is the first claim of
+    // the name (the one that counts), else who claimed it first.
+    const list = (v.names || []).slice().sort((a, b) => (b.first === true) - (a.first === true) || String(a.name).localeCompare(String(b.name)));
+    const note = !v.names ? `Names aren't shown: no arcade keeping ${ch.name}'s names index answered (add it in Chains & Coins).`
+      : v.mesh_parts && v.mesh_parts.names ? `Your ${ch.name} names are shown via the mesh, from an arcade keeping the names index.` : "";
+    pane.replaceChildren(note && v.names ? h("p", { class: "note" }, note) : "",
+      list.length ? h("div", { class: "wl-rows" }, list.map((n) => h("div", { class: "wl-row click", onclick: () => openExplorer("inscription", n.id) },
+        h("span", { class: "ic" }, "@"),
+        h("div", { class: "mid" }, h("div", {}, n.name), h("div", { class: "s" }, n.first ? `Yours: the first claim of ${n.name}` : `Claimed earlier by someone else${n.held_by ? ` (${n.held_by.slice(0, 12)}…)` : ""}: this claim doesn't count`)),
+        h("span", { class: "pill" + (n.first ? " ok" : " bad") }, n.first ? "Yours" : "Not first"),
+        // Send: the inscription that holds the name, through the Send box (an address, an @tag or the address book).
+        w && w.own ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickOrd({ id: n.id, n: n.number, label: `Name ${n.name}` }); } }, "Send") : "")))
+      : h("div", { class: "x-empty" }, !v.names ? note : "No names in this wallet. Claim one under Inscribe → Names."));
   } else {
-    const ins = v.inscriptions, lins = v.ledger_inscriptions || [], its = v.arcade_items || [];
+    // Token operations (DRC-20 and the other -20 formats) are left out: their balances are under Tokens.
+    // Name claims too: they are under Names, with their own Send.
+    const ins = v.inscriptions && v.inscriptions.filter((i) => !tokenOfText(i.content && i.content.text) && !nameOfText(i.content && i.content.text)), lins = v.ledger_inscriptions || [], its = v.arcade_items || [];
     if (!ins && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, `No NFTs shown: ${ch.name} needs its ord index here (Chains & Coins).`)); return; }
     const lag = ins ? ordLag(v) : null;
     const lagNote = !lag && v.mesh_parts && v.mesh_parts.ord ? `Your ${ch.name} NFTs are shown via the mesh, from an arcade keeping the whole NFT index.`
@@ -969,7 +1045,8 @@ function drawPane(ch) {
     const thumb = (c, n) => {
       const t = h("div", { class: "x-thumb" });
       if (c.kind === "image") t.append(h("img", { src: c.data, alt: `inscription ${n}`, loading: "lazy" }));
-      else if (c.kind === "text") t.append(h("pre", {}, c.text.slice(0, 400)));
+      // A name claim or a token operation: its card face (common.js textCard); other text as it is.
+      else if (c.kind === "text") t.append(textCard(c.text) || h("pre", {}, c.text.slice(0, 400)));
       else t.append(h("div", { class: "x-ph" }, c.kind === "html" ? "HTML" : c.kind === "missing" ? "content not stored" : (c.type || "binary")));
       return t;
     };
@@ -1570,7 +1647,11 @@ $("w-forget").addEventListener("click", async () => {
 });
 $("w-copy").addEventListener("click", (e) => copyText($("w-addr").textContent, e.target));
 $("w-btn-send").addEventListener("click", () => { showPanel("w-send-panel"); if (!$("w-send-panel").hidden) $("w-to").focus(); });
+// The address book under the box: contacts and everyone on ARCADE, their address on the coin being sent (common.js).
+attachBook($("w-to"), () => picked().key);
 $("w-btn-recv").addEventListener("click", () => showPanel("w-recv-panel"));
+// The × on the Send box (common.js closable boxes): a send waiting for its Yes is dropped with it.
+$("w-send-panel").addEventListener("box:closed", () => { $("w-confirm").hidden = true; pendingSend = null; msg($("w-send-msg"), ""); DM.reset(); });
 $("w-asset").addEventListener("change", () => { assetChanged(); $("w-confirm").hidden = true; pendingSend = null; });
 $("w-allkinds").addEventListener("change", () => { $("w-confirm").hidden = true; pendingSend = null; });
 document.querySelectorAll(".wl-tabs button").forEach((b) => b.addEventListener("click", () => { W.tab = b.dataset.wt; drawPane(picked()); }));
@@ -1611,7 +1692,7 @@ $("w-review").addEventListener("click", async () => {
       const r = await api("ord.send", { chain: ch.key, inscription, to, send: false });
       pendingSend = { cmd: "ord.send", args: { chain: ch.key, inscription, to } };
       $("w-confirm-text").replaceChildren(
-        h("div", {}, `Send inscription ${W.ordPick ? "#" + num(W.ordPick.n) : r.inscription} to ${r.to}`),
+        h("div", {}, `Send ${W.ordPick ? (W.ordPick.label || "inscription #" + num(W.ordPick.n)) : "inscription " + r.inscription} to ${r.to}`),
         h("div", { class: "s" }, `its coin (${coins(r.value, ch.key)}) goes with it · network fee ${coins(r.fee, ch.key)}${r.kind_label && r.kind !== "legacy" ? ` · from your ${r.kind_label} address` : ""}`),
         // (On Dogecoin: when nobody could check the coin for dunes, which would go with it. docs/DUNES.md)
         cautionLine(r.caution));

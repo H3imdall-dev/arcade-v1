@@ -1070,6 +1070,12 @@ fn stat(db: &ChainDb, c: u16, id: u128) -> (u64, u64) {
     stat_decode(rd_get(db, c, STAT, &ck(c, &id.to_be_bytes())).as_deref())
 }
 
+/// The dune etched by transaction `txid`, if it etched one (as the index read it).
+pub fn etched_by(db: &ChainDb, c: u16, txid: &Hash256) -> Option<u128> {
+    let v = rd_get(db, c, ETCH_TX, &ck(c, &txid.0))?;
+    Some(u128::from_be_bytes(v.get(..16)?.try_into().ok()?))
+}
+
 /// Holders of a dune: the count of coins holding it (kept with each block: one read).
 pub fn holder_count(db: &ChainDb, c: u16, id: u128) -> u64 {
     stat(db, c, id).0
@@ -1113,6 +1119,37 @@ pub fn list(db: &ChainDb, c: u16, offset: u64, n: usize, height: Option<u32>) ->
         }
     }
     out
+}
+
+/// Most dunes [`list_open`] reads in one call (newest first): it answers a public command, so it never walks the
+/// whole table (as explorer.tokens' open list).
+pub const OPEN_SCAN: u64 = 20_000;
+
+/// The dunes whose mint is open in the block after `height`, newest first, whose name holds `q` (letters, spacers
+/// ignored; empty: all): a page of them from `offset`, how many there are among the newest [`OPEN_SCAN`] dunes, and
+/// whether older ones were left unread (then that count is a floor).
+pub fn list_open(db: &ChainDb, c: u16, height: u32, q: &str, offset: usize, n: usize) -> (Vec<Value>, usize, bool) {
+    let want: String = q.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_uppercase()).collect();
+    let mut out = Vec::new();
+    let mut found = 0usize;
+    let mut i = count(db, c);
+    let stop = i.saturating_sub(OPEN_SCAN);
+    while i > stop {
+        i -= 1;
+        let Some(v) = rd_get(db, c, NUM, &KeyBuf::new().u16(c).u64(i).done()) else { continue };
+        let Some(id) = v.get(..16).and_then(|b| b.try_into().ok()).map(u128::from_be_bytes) else { continue };
+        let Some(e) = entry(db, c, id) else { continue };
+        if e.mintable(height as u64 + 1).is_err() || (!want.is_empty() && !dune_name(e.dune).contains(&want)) {
+            continue;
+        }
+        if found >= offset && out.len() < n.min(200) {
+            let mut j = entry_json(id, &e, Some(height));
+            j["holders"] = json!(holder_count(db, c, id));
+            out.push(j);
+        }
+        found += 1;
+    }
+    (out, found, stop > 0)
 }
 
 /// The dunes on one coin: (id, amount).
@@ -1293,6 +1330,133 @@ fn push_data(o: &mut Vec<u8>, d: &[u8]) {
 /// The dunestone script of a transfer (reference `Dunestone::encipher`, as dunes-cli's
 /// `constructScript` uses it for a send): the pointer, then the body with the edicts sorted by id,
 /// each id as the delta from the one before. `edicts`: (id, amount, output).
+/// A dunestone's payload (its varints) as the output script: `OP_RETURN`, the push `"D"`, then the payload in pushes.
+fn stone_script(payload: &[u8]) -> Vec<u8> {
+    let mut s = vec![0x6a];
+    push_data(&mut s, b"D");
+    for ch in payload.chunks(MAX_PUSH) {
+        push_data(&mut s, ch);
+    }
+    s
+}
+
+/// The dunestone script of an etching (reference `Dunestone::encipher` with an etching): the flags (Etching, and
+/// Terms when it has mint terms, Turbo when asked), then each field it has. A premine is not an edict here: the
+/// parser makes it one to output 1 (so the etching transaction's output 1 receives it). Fields left at their default
+/// (no spacers, divisibility 0, no premine) are not written.
+pub fn etch_script(e: &Etching) -> Vec<u8> {
+    let mut p = Vec::new();
+    let mut put = |t: u128, v: u128| {
+        varint_put(t, &mut p);
+        varint_put(v, &mut p);
+    };
+    let mut flags = FLAG_ETCHING;
+    if e.terms.is_some() {
+        flags |= FLAG_TERMS;
+    }
+    if e.turbo {
+        flags |= FLAG_TURBO;
+    }
+    put(FLAGS, flags);
+    if let Some(d) = e.dune {
+        put(DUNE, d);
+    }
+    if let Some(s) = e.spacers.filter(|s| *s != 0) {
+        put(SPACERS, s as u128);
+    }
+    if let Some(c) = e.symbol {
+        put(SYMBOL, c as u128);
+    }
+    if let Some(d) = e.divisibility.filter(|d| *d != 0) {
+        put(DIVISIBILITY, d as u128);
+    }
+    if let Some(n) = e.premine.filter(|n| *n != 0) {
+        put(PREMINE, n);
+    }
+    if let Some(t) = e.terms {
+        if let Some(x) = t.limit {
+            put(LIMIT, x);
+        }
+        if let Some(x) = t.cap {
+            put(CAP, x);
+        }
+        if let Some(x) = t.height.0 {
+            put(HEIGHT_START, x as u128);
+        }
+        if let Some(x) = t.height.1 {
+            put(HEIGHT_END, x as u128);
+        }
+        if let Some(x) = t.offset.0 {
+            put(OFFSET_START, x as u128);
+        }
+        if let Some(x) = t.offset.1 {
+            put(OFFSET_END, x as u128);
+        }
+    }
+    stone_script(&p)
+}
+
+/// The dunestone script of one mint of dune `id` (reference: an edict whose id carries [`CLAIM_BIT`]): `amount` of
+/// it to output `output`. One mint per transaction: a dune's mint amount is claimed once in a transaction.
+pub fn mint_script(id: u128, amount: u128, output: u32) -> Vec<u8> {
+    transfer_script(&[(CLAIM_BIT | id, amount, output)], None)
+}
+
+/// A name typed for an etching: letters A to Z, with "•" (or "." or a space) between letters as spacers. Its number
+/// and spacers, or why it can't be one (empty, a spacer first, last or doubled, another character, too long).
+pub fn etch_name(s: &str) -> std::result::Result<(u128, u32), String> {
+    let mut letters = String::new();
+    let mut spacers = 0u32;
+    let mut last_spacer = false;
+    for ch in s.trim().chars() {
+        match ch {
+            '•' | '·' | '.' | ' ' => {
+                if letters.is_empty() || last_spacer {
+                    return Err("a spacer (•) goes only between two letters".into());
+                }
+                let i = letters.chars().count() - 1;
+                if i >= 27 {
+                    return Err("too many letters for spacers".into());
+                }
+                spacers |= 1 << i;
+                last_spacer = true;
+            }
+            c if c.is_ascii_alphabetic() => {
+                letters.push(c.to_ascii_uppercase());
+                last_spacer = false;
+            }
+            c => return Err(format!("{c:?} isn't a letter: a dune name is A to Z, with • between words")),
+        }
+    }
+    if letters.is_empty() {
+        return Err("type a name".into());
+    }
+    if last_spacer {
+        return Err("a spacer (•) goes only between two letters".into());
+    }
+    let v = name_value(&letters).ok_or("that name is too long")?;
+    Ok((v, spacers))
+}
+
+/// Whether a dune named `value` can be etched in a block at `height` here: not shorter than the minimum at that height,
+/// not in the reserved range, not etched already. Err: why not (as a person reads it).
+pub fn etch_name_free(db: &ChainDb, c: u16, value: u128, height: u32) -> std::result::Result<(), String> {
+    let min = minimum_at(height);
+    if value < min {
+        // The shortest names allowed now: every name longer than the minimum's, and those of its length from it on.
+        let m = dune_name(min);
+        let n = m.chars().count();
+        return Err(format!("too short for block {height}: names of {} letters or more can be etched now, and {n}-letter names from {m} on", n + 1));
+    }
+    if value >= RESERVED {
+        return Err("that name is in the reserved range (names given out to unnamed etchings)".into());
+    }
+    if rd_get(db, c, NAME, &ck(c, &value.to_be_bytes())).is_some() {
+        return Err("taken: a dune with this name was etched already".into());
+    }
+    Ok(())
+}
+
 pub fn transfer_script(edicts: &[(u128, u128, u32)], pointer: Option<u32>) -> Vec<u8> {
     let mut payload = Vec::new();
     if let Some(p) = pointer {
@@ -1311,12 +1475,7 @@ pub fn transfer_script(edicts: &[(u128, u128, u32)], pointer: Option<u32>) -> Ve
             last = id;
         }
     }
-    let mut s = vec![0x6a];
-    push_data(&mut s, b"D");
-    for ch in payload.chunks(MAX_PUSH) {
-        push_data(&mut s, ch);
-    }
-    s
+    stone_script(&payload)
 }
 
 #[cfg(test)]
@@ -1341,6 +1500,65 @@ mod tests {
     }
     fn tx_of(ints: &[u128], outputs: usize) -> Tx {
         tx_with(stone_script(ints), outputs)
+    }
+
+    /// An etching written by [`etch_script`] reads back, by the index's own parser, as exactly that etching, with its
+    /// premine as an edict to output 1; and one without terms, spacers or premine too.
+    #[test]
+    fn an_etching_written_reads_back_the_same() {
+        let (dune, spacers) = etch_name("DOGE•ON•MARS").unwrap();
+        let full = Etching {
+            divisibility: Some(8),
+            dune: Some(dune),
+            spacers: Some(spacers),
+            symbol: Some('🐕'),
+            terms: Some(Terms { cap: Some(21_000), limit: Some(1_000 * 100_000_000), height: (Some(6_500_000), Some(7_000_000)), offset: (None, Some(100_000)) }),
+            premine: Some(5_000 * 100_000_000),
+            turbo: false,
+        };
+        let script = etch_script(&full);
+        assert!(script.len() <= 83, "fits what Dogecoin nodes relay: {} bytes", script.len());
+        let stone = Dunestone::from_tx(&tx_with(script, 3)).unwrap();
+        assert!(!stone.cenotaph);
+        assert_eq!(stone.etching, Some(full));
+        assert_eq!(stone.edicts, vec![Edict { id: 0, amount: 5_000 * 100_000_000, output: 1 }]);
+        assert_eq!(spaced_name(dune, spacers), "DOGE•ON•MARS");
+
+        let plain = Etching { dune: Some(name_value("PLAINDUNE").unwrap()), symbol: Some('P'), ..Default::default() };
+        let stone = Dunestone::from_tx(&tx_with(etch_script(&plain), 2)).unwrap();
+        assert!(!stone.cenotaph);
+        assert_eq!(stone.etching, Some(Etching { divisibility: None, spacers: None, premine: None, ..plain }));
+        assert!(stone.edicts.is_empty());
+    }
+
+    /// A mint written by [`mint_script`] is one claim of the dune to output 1: by the index's rules the recipient's
+    /// output gets the mint amount, once, and nothing burns.
+    #[test]
+    fn a_mint_written_claims_the_mint_amount_to_output_1() {
+        let id = (5_100_000u128 << 16) | 42;
+        let tx = tx_with(mint_script(id, 1_000, 1), 3);
+        let stone = Dunestone::from_tx(&tx).unwrap();
+        assert!(!stone.cenotaph);
+        assert_eq!(stone.edicts, vec![Edict { id: CLAIM_BIT | id, amount: 1_000, output: 1 }]);
+        let mut mintable = BTreeMap::new();
+        mintable.insert(id, 1_000u128);
+        let out = apply(&tx, Some(&stone), BTreeMap::new(), mintable, None);
+        assert_eq!(out.minted.get(&id), Some(&1_000));
+        assert_eq!(out.allocated[1].get(&id), Some(&1_000));
+        assert!(out.burned.is_empty() && !out.cenotaph);
+        // A closed mint (not in `mintable`) claims nothing.
+        let out = apply(&tx, Some(&stone), BTreeMap::new(), BTreeMap::new(), None);
+        assert!(out.minted.is_empty() && out.allocated.iter().all(|m| m.is_empty()));
+    }
+
+    #[test]
+    fn etch_names_take_letters_and_inner_spacers_only() {
+        assert_eq!(etch_name("doge coin").unwrap(), (name_value("DOGECOIN").unwrap(), 1 << 3));
+        assert_eq!(etch_name("A·B.C").unwrap(), (name_value("ABC").unwrap(), 0b11));
+        assert_eq!(etch_name(" WOOF ").unwrap(), (name_value("WOOF").unwrap(), 0));
+        for bad in ["", "•DOGE", "DOGE•", "DO••GE", "DOGE1", "DOGE-COIN", "ÄBC"] {
+            assert!(etch_name(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

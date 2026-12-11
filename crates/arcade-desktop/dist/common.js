@@ -387,3 +387,208 @@ function askNotePermission() {
   try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {}); }
   catch { /* the notice in the window is enough */ }
 }
+
+// The picked chain's colour on the buttons of every tab (2026-12-10): primary buttons and the chosen tab or page button
+// take the coin's own colour (Dogecoin yellow, Pepecoin green …), as the Inscribe tab's pill does; ARCADE (and a coin
+// with no colour here) keeps the theme's accent. Only buttons: text in the accent (an "ok", an incoming amount) stays
+// the theme's. --cc, --cc-ink (text on it) and --cc-rgb on <html>, with html[data-cc] naming the chain.
+const CHAIN_TINT = { doge: ["#ffcc00", "#111111"], dogetest: ["#ffcc00", "#111111"], pep: ["#3fbf5a", "#08200e"], peptest: ["#5fcf75", "#08200e"],
+  ltc: ["#4f8fe6", "#ffffff"], ltctest: ["#7aa7ec", "#0b1730"], dgb: ["#2f8cff", "#ffffff"], dgbtest: ["#5aa4ff", "#0b1730"],
+  flop: ["#f07a3a", "#1d0d03"], wjk: ["#e0b25a", "#1c1405"], shic: ["#f29a3d", "#1d0f02"], bel: ["#c9a227", "#1c1405"],
+  btc: ["#f7931a", "#1d1102"], btctest: ["#f7b25a", "#1d1102"] };
+function paintChainColour() {
+  let key = "";
+  try { key = (window.arcadeChain && window.arcadeChain() || {}).key || ""; } catch { /* no chain picked yet */ }
+  const r = document.documentElement, t = CHAIN_TINT[key];
+  if (!t) { delete r.dataset.cc; for (const v of ["--cc", "--cc-ink", "--cc-rgb"]) r.style.removeProperty(v); return; }
+  r.dataset.cc = key;
+  r.style.setProperty("--cc", t[0]); r.style.setProperty("--cc-ink", t[1]);
+  r.style.setProperty("--cc-rgb", [1, 3, 5].map((i) => parseInt(t[0].slice(i, i + 2), 16)).join(", "));
+}
+window.addEventListener("arcade:chain", paintChainColour);
+window.addEventListener("load", paintChainColour);
+
+// Address book on the send forms (2026-12-10): focusing an address box shows a small "Address book" button; it opens
+// your contacts, then everyone holding an @tag on ARCADE (a.directory, A to Z, a page at a time), or those matching
+// a search (a.search). Each shows the wallet they published for the coin being sent (proven on ARCADE, or their tag's
+// own chain); a click puts that address in the box. Someone with no wallet published for that coin is shown greyed.
+// The address to pay on chain k: on the card's home chain, the one whose @tag or profile that chain holds (home.address;
+// card.address is always the ARCADE one), else a wallet it has proven it holds. A card from an arcade before home.address
+// was sent: its ARCADE home is card.address; another chain's home is profile.a[k], which that arcade worked out from the
+// same key (never a profile's own unproven list).
+function bookAddr(card, k) {
+  if (!card) return "";
+  const home = card.home;
+  if (home && home.key === k) {
+    if (home.address) return home.address;
+    const other = "other_tag" in card || home.via === "profile" || home.via === "DogeFeed";
+    const a = other ? card.profile && card.profile.a && card.profile.a[k] : card.address;
+    if (a) return a;
+  }
+  const w = (card.wallets || []).find((x) => x.coin === k && x.verified !== false);
+  return w ? w.address : "";
+}
+function attachBook(input, keyOf) {
+  if (!input || input.dataset.book) return;
+  input.dataset.book = "1";
+  const btn = h("button", { type: "button", class: "small book-btn", hidden: true, title: "Pick someone from your contacts or the ARCADE directory" }, "📒 Address book");
+  input.after(btn);
+  input.addEventListener("focus", () => { btn.hidden = false; });
+  input.addEventListener("blur", () => setTimeout(() => { if (!document.querySelector(".book-pop")) btn.hidden = true; }, 300));
+  btn.addEventListener("mousedown", (e) => e.preventDefault());
+  btn.addEventListener("click", () => openBook(input, (keyOf && keyOf()) || "", () => { btn.hidden = true; }));
+}
+async function openBook(input, k, closed) {
+  const tick = (typeof TICKERS !== "undefined" && TICKERS[k]) || k.toUpperCase();
+  const list = h("div", { class: "book-list" }, h("p", { class: "s" }, "Loading…"));
+  const more = h("div", { class: "row" });
+  const q = h("input", { type: "search", placeholder: "Search a name or @tag", class: "book-q" });
+  const done = () => { pop.remove(); if (closed) closed(); input.focus(); };
+  const pick = (addr) => {
+    input.value = addr;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    done();
+  };
+  const row = (card, mark) => {
+    const a = bookAddr(card, k);
+    const name = card.profile && (card.profile.n || card.profile.name);
+    // Bold only what the chain proves: the ARCADE @tag, the @tag on the card's home ledger, or a DogeFeed handle (a
+    // winning name the address holds). A profile's name is free text anyone can write, so it is shown plain beside it.
+    const tag = card.tag || card.other_tag;
+    const proven = tag ? "@" + tag : card.home && card.home.via === "DogeFeed" && name ? name : "";
+    const plain = name && name !== proven && name !== tag ? name : "";
+    return h("button", { class: "tagpick-row book-row" + (a ? "" : " none"), disabled: !a, onclick: () => a && pick(a), title: a || `No ${tick} wallet published` },
+      h("b", {}, proven || (card.address || "").slice(0, 12) + "…"), mark ? h("span", { class: "pill" }, mark) : "", " ",
+      plain ? h("span", {}, plain + " ") : "",
+      h("span", { class: "s" }, a ? `${tick} ${a.slice(0, 10)}…${a.slice(-6)}` : `no ${tick} wallet published`));
+  };
+  const pop = h("div", { class: "tagpick book-pop", role: "dialog", "aria-label": "Address book",
+    onclick: (e) => { if (e.target === pop) done(); }, onkeydown: (e) => { if (e.key === "Escape") done(); } },
+    h("div", { class: "tagpick-card book-card" },
+      h("h3", {}, "Address book"),
+      h("p", { class: "s" }, `Your contacts, then everyone with an ARCADE ID. A click puts their ${tick} address in the box; greyed ones haven't published a ${tick} wallet.`),
+      q, list, more,
+      h("button", { class: "ghost", onclick: done }, "Close")));
+  document.body.append(pop);
+  q.focus();
+  let off = 0, seq = 0, shown = [];
+  const contacts = [];
+  try {
+    const c = (await api("a.contacts")).contacts || [];
+    for (const x of c) {
+      let card = null;
+      if (x.tag) { try { card = await api("a.profile", { tag: x.tag }); card.tag = card.tag || x.tag; } catch { /* not readable */ } }
+      contacts.push(card || { tag: x.tag, address: (x.addresses || {}).arcade, wallets: [], profile: { n: x.name } });
+    }
+  } catch { /* no address book yet */ }
+  const page = async (add) => {
+    const my = ++seq;
+    try {
+      const r = await api("a.directory", { offset: off, n: 50 });
+      if (my !== seq) return;
+      const cards = (r.results || []).filter((c) => !contacts.some((x) => x.tag && x.tag === c.tag));
+      shown = add ? shown.concat(cards) : cards;
+      list.replaceChildren(
+        contacts.length ? h("div", { class: "k" }, "Your contacts") : "", ...contacts.map((c) => row(c, "contact")),
+        h("div", { class: "k" }, `Everyone on ARCADE (${r.total})`), ...shown.map((c) => row(c)));
+      off += 50;
+      more.replaceChildren(off < r.total ? h("button", { onclick: () => page(true) }, "More") : "");
+    } catch (e) { if (my === seq) list.replaceChildren(...contacts.map((c) => row(c, "contact")), h("p", { class: "s" }, `The ARCADE directory isn't readable here: ${e.message}`)); }
+  };
+  let t = null;
+  q.oninput = () => {
+    clearTimeout(t);
+    t = setTimeout(async () => {
+      const v = q.value.trim();
+      if (v.replace(/^@/, "").length < 2) { off = 0; page(false); return; }
+      const my = ++seq;
+      try {
+        const r = await api("a.search", { q: v });
+        if (my !== seq) return;
+        const res = r.results || [];
+        list.replaceChildren(...(res.length ? res.map((c) => row(c)) : [h("p", { class: "s" }, `Nobody matches ${v}.`)]));
+        more.replaceChildren();
+      } catch (e) { if (my === seq) list.replaceChildren(h("p", { class: "s" }, e.message)); }
+    }, 300);
+  };
+  page(false);
+}
+
+// A × at the top right of every box that opens for something to do (2026-12-10: a Send box stayed open under another
+// tab): the Wallet's panels and any element with class "closable" (Inscribe's pick and review boxes). It hides the
+// box and tells it ("box:closed"), so what it was about to do is dropped. Boxes refilled with replaceChildren get it
+// back at once.
+function addBoxX(el) {
+  if (!el || el.nodeType !== 1 || el.querySelector(":scope > .box-x")) return;
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "box-x"; b.title = "Close"; b.setAttribute("aria-label", "Close"); b.textContent = "×";
+  b.addEventListener("click", (e) => { e.stopPropagation(); el.hidden = true; el.dispatchEvent(new CustomEvent("box:closed")); });
+  el.prepend(b);
+}
+const BOX_SEL = ".wl-panel, .closable";
+function scanBoxes(root) {
+  if (!root || root.nodeType !== 1) return;
+  if (root.matches(BOX_SEL)) addBoxX(root);
+  root.querySelectorAll(BOX_SEL).forEach(addBoxX);
+}
+new MutationObserver((ms) => {
+  for (const m of ms) {
+    if (m.target.nodeType === 1 && m.target.matches(BOX_SEL)) addBoxX(m.target);
+    for (const n of m.addedNodes) scanBoxes(n);
+  }
+}).observe(document.documentElement, { childList: true, subtree: true });
+window.addEventListener("DOMContentLoaded", () => scanBoxes(document.body));
+
+// What a small text inscription is, for its card (2026-12-10): a -20 token operation ({"p":"drc-20","op":"mint",…},
+// any chain's -20 format) or a name claim (one line, name.ending), else null.
+function tokenOfText(text) {
+  const s = String(text || "").trim();
+  if (!s.startsWith("{") || s.length > 1000) return null;
+  try {
+    const o = JSON.parse(s);
+    if (o && typeof o.p === "string" && /-20$/i.test(o.p) && typeof o.op === "string" && o.tick != null) return o;
+  } catch { /* not JSON */ }
+  return null;
+}
+function nameOfText(text) {
+  const s = String(text || "").trim().toLowerCase();
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s) ? s : null;
+}
+const bigNum = (v) => { const s = String(v ?? ""); return /^\d+$/.test(s) && s.length < 16 ? Number(s).toLocaleString() : s; };
+// A card face for a name or a token inscription, drawn over the card (My inscriptions, the Wallet's NFTs): "DNS NAME"
+// and the name; "DRC-20 MINT" (the chain's own format) and the amount and ticker. null for any other text.
+function textCard(text) {
+  const t = tokenOfText(text);
+  if (t) {
+    const op = String(t.op).toLowerCase(), tick = String(t.tick);
+    const big = op === "deploy" ? tick : `${bigNum(t.amt)} ${tick}`;
+    const sub = op === "deploy" ? [t.max != null ? `max ${bigNum(t.max)}` : "", t.lim != null ? `${bigNum(t.lim)} a mint` : ""].filter(Boolean).join(" · ") : op === "transfer" ? "transfer note" : "";
+    return h("div", { class: "tcard tcard-token" }, h("span", { class: "tcard-k" }, `${String(t.p).toUpperCase()} ${op.toUpperCase()}`),
+      h("b", { class: "tcard-v" }, big), sub ? h("span", { class: "tcard-s" }, sub) : "");
+  }
+  const n = nameOfText(text);
+  if (n) {
+    const i = n.lastIndexOf(".");
+    return h("div", { class: "tcard tcard-name" }, h("span", { class: "tcard-k" }, "DNS NAME"),
+      h("b", { class: "tcard-v" }, n.slice(0, i), h("span", { class: "tcard-end" }, n.slice(i))));
+  }
+  return null;
+}
+
+// The Inscribe tab only where inscribing is (2026-12-10): the coins Inscribe writes on (inscribe.js CHAINS) and ARCADE
+// (its Inscribe tab picks one of them). Picking Bitcoin or another coin hides it everywhere it shows (the tab bar and a
+// theme's menus, toolbar, dock, desktop icons, start menu and windows: html[data-noinsc] in style.css); a window on
+// Inscribe goes to the Wallet.
+const INSC_KEYS = new Set(["doge", "pep", "peptest", "dgb", "dgbtest", "flop", "wjk", "shic", "ltc", "ltctest", "arc", "arctest"]);
+const tabShown = (k) => !(k === "inscribe" && document.documentElement.dataset.noinsc);
+function paintInscTab() {
+  let key = "";
+  try { key = (window.arcadeChain && window.arcadeChain() || {}).key || ""; } catch { /* none yet */ }
+  const off = !!key && !INSC_KEYS.has(key);
+  const r = document.documentElement;
+  if (off) r.dataset.noinsc = "1"; else delete r.dataset.noinsc;
+  if (off && document.querySelector("nav button[data-tab].on")?.dataset.tab === "inscribe") document.querySelector('nav button[data-tab="wallet"]')?.click();
+}
+window.addEventListener("arcade:chain", paintInscTab);
+window.addEventListener("load", paintInscTab);
