@@ -51,6 +51,26 @@ const COMPACT_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Room kept on the drive beyond the compacted copy's size.
 const COMPACT_ROOM: u64 = 10 << 30;
 const FLOOR_KEY: &[u8] = b"sealflow:floor";
+/// sealflow:compacted:<chain key>: when its last automatic compaction started (unix seconds), so a restart keeps to
+/// COMPACT_EVERY.
+const COMPACTED_KEY: &str = "sealflow:compacted:";
+
+fn last_compacted(node: &Node, key: &str) -> Option<u64> {
+    read_u64(node, format!("{COMPACTED_KEY}{key}").as_bytes())
+}
+
+fn note_compacted(node: &Node, key: &str, at: u64) {
+    let k = format!("{COMPACTED_KEY}{key}");
+    if let Err(e) = node.app.store.write(|w| w.put(arcade_app::META, k.as_bytes(), at.to_string().as_bytes())) {
+        eprintln!("seal flow: {key}: the time of its automatic compaction wasn't saved: {e}");
+    }
+}
+
+/// How long until chain `key` may be compacted automatically again, from the last start (unix seconds), at `now`.
+fn compact_wait(last: Option<u64>, now: u64) -> Option<Duration> {
+    let since = now.saturating_sub(last?);
+    (since < COMPACT_EVERY.as_secs()).then(|| Duration::from_secs(COMPACT_EVERY.as_secs() - since))
+}
 
 /// The default limit: an eighth of the RAM, so the data waiting stays in the page cache and is sealed from memory
 ///. 1 GB at least.
@@ -143,6 +163,8 @@ struct View {
     left: u64,
     /// Automatic compaction: what the Manage box says about it.
     compact: String,
+    /// When its last automatic compaction started (unix seconds, saved).
+    last_compacted: Option<u64>,
 }
 
 /// An automatic compaction started: when, the chain, and its file's size before.
@@ -383,6 +405,7 @@ fn pass(node: &Arc<Node>) {
         }
         v.db_file = node.chain.file_bytes(c);
         v.live = node.chain.live_bytes(c).unwrap_or(0);
+        v.last_compacted = last_compacted(node, key);
         v.index_files = crate::initsync::dir_bytes(&node.chain.own_dir(c).join(arcade_chaindb::ixset::DIR));
         v.sealed = replicas.iter().filter(|r| r.chain == key).map(|r| r.bytes).sum();
         v.blocks_wait = crate::arcseg::blocks_held(node, c);
@@ -561,10 +584,10 @@ fn compact_check(f: &mut Flow, node: &Node, key: &str, v: &View, auto: bool, sta
     if v.blocks_wait || crate::addrsvc::building(v.c) || crate::ixinitsvc::building(v.c) {
         return format!("{:.1} GB of free pages inside the file: compacts automatically once its install and index builds are done", gb(inside));
     }
-    if let Some(x) = f.compactions.get(key) {
-        if x.started.elapsed() < COMPACT_EVERY {
-            return format!("{:.1} GB of free pages inside the file: compacts again in {} min (at most once every 6 hours)", gb(inside), (COMPACT_EVERY - x.started.elapsed()).as_secs() / 60);
-        }
+    // At most once per COMPACT_EVERY, across restarts too (the start is saved), and a refusal this run waits as long.
+    let this_run = f.compactions.get(key).and_then(|x| COMPACT_EVERY.checked_sub(x.started.elapsed()));
+    if let Some(left) = this_run.max(compact_wait(v.last_compacted, arcade_app::now())) {
+        return format!("{:.1} GB of free pages inside the file: compacts again in {} min (at most once every 6 hours)", gb(inside), left.as_secs() / 60);
     }
     let free = f.drives.get(&v.drive).map(|d| d.free).unwrap_or(0);
     // The copy is the live pages, and the journal and index files copied beside it (ChainDb::relocate).
@@ -585,6 +608,9 @@ fn start_compactions(node: &Arc<Node>, start: Vec<(String, u16, u64, u64)>) {
     for (key, c, before, live) in start {
         let inside = before.saturating_sub(live);
         let r = crate::chaindrive::start(node, &key, "compact");
+        if r.is_ok() {
+            note_compacted(node, &key, arcade_app::now());
+        }
         let running = match &r {
             Ok(_) => {
                 let line = format!("{key}: automatic compaction: {:.1} GB of its {:.1} GB file is free pages after sealing; writing a compacted copy (about {:.1} GB)", gb(inside), gb(before), gb(live));
@@ -830,5 +856,16 @@ mod tests {
         // A big machine (64 GB: 8 GB limit): 4 GB under it; a 16 GB limit: 5 GB under it.
         assert_eq!(resume_at(8 << 30), 4 << 30);
         assert_eq!(resume_at(16 << 30), 11 << 30);
+    }
+
+    /// The 6-hour spacing of automatic compactions counts from the saved start, so a restart doesn't compact again.
+    #[test]
+    fn a_compaction_waits_its_hours_from_the_saved_start() {
+        let every = COMPACT_EVERY.as_secs();
+        assert_eq!(compact_wait(None, 1_000_000), None, "never compacted: due");
+        assert_eq!(compact_wait(Some(1_000_000), 1_000_000 + 60), Some(Duration::from_secs(every - 60)));
+        assert_eq!(compact_wait(Some(1_000_000), 1_000_000 + every), None);
+        // A clock set back doesn't make it wait longer than the spacing.
+        assert_eq!(compact_wait(Some(1_000_000), 999_000), Some(COMPACT_EVERY));
     }
 }
