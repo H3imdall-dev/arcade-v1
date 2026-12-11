@@ -95,8 +95,8 @@ pub fn taproot(p: &ChainParams) -> bool {
 }
 
 /// The Taproot (Ord dialect) chains inscriptions are written to from here: Litecoin (its main net, testnet and the
-/// tests' regtest), Bitcoin testnet4 (Martin, 2026-12-08), Junkcoin (Junkinals, Taproot envelopes as junk-inscriber
-/// writes them) and Bitcoin itself, with ord's own 10,000-sat postage and Bitcoin's dust rule
+/// tests' regtest), Bitcoin testnet4 (Martin, 2026-12-08), Junkcoin (Junkinals: ord's Taproot envelope, as
+/// junk-inscriber writes it) and Bitcoin itself, with ord's own 10,000-sat postage and Bitcoin's dust rule
 /// (arcade_wallet::ordtap::postage_on; review of PR 120, M5, asked for Bitcoin's own numbers before it was allowed).
 pub const TAPROOT_WRITES: &[&str] = &["ltc", "ltctest", "ltcreg", "btctest", "btc", "jkc"];
 

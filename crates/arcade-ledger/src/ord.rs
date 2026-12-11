@@ -111,7 +111,7 @@ pub fn jubilee(p: &ChainParams) -> u32 {
         "ltctest" => 3_096_576,
         "btc" => 824_544,
         "btctest" => 0,
-        // Junkcoin's inscriptions began after ord's jubilee rules: none is cursed.
+        // Junkcoin's inscriptions began long after ord's jubilee (Taproot came to it in 2026): none is cursed.
         "jkc" => 0,
         "ltcreg" | "btcreg" => 110,
         _ => u32::MAX,
