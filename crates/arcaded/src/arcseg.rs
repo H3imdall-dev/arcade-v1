@@ -1189,14 +1189,15 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
     let (n, net, full) = (node.self_arc(), *net, catalog.segment_bytes());
     crate::arcseal::set_sealing(Some((format!("{} {}", p0.key, family_name(f0)), 0, 0)));
     let _ = std::thread::Builder::new().name("arc sealing".into()).spawn(move || {
+        // Sealing takes the cores the CPU level allows, at the lowest priority so chain sync and the rest come first
+        // (the threads a seal starts take this thread's priority). It stays there: an unprivileged process can't
+        // raise it back, so a family over its limit is helped by holding its producer (crate::sealflow), not by
+        // a higher priority.
+        crate::rulecheck::lowest_priority();
         let mut after = Sealer::CaughtUp;
         // Coins whose coins family isn't caught up this run: their blocks wait (coins_first).
         let mut coins_behind: Vec<&str> = Vec::new();
         for (p, family) in work {
-            // Sealing takes the cores the CPU level allows, at the lowest priority so chain sync and the rest come
-            // first; at normal priority while data waiting to be sealed is over its limit. The threads a
-            // seal starts take this thread's priority.
-            crate::sealflow::set_seal_priority();
             let what = family_name(family);
             if family == segment::FAMILY_BLOCKS && coins_behind.contains(&p.key) {
                 if after != Sealer::Failed {

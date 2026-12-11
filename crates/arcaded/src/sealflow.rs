@@ -16,8 +16,9 @@
 //! - wakes the sealer when a segment's worth more is waiting; logs a summary every 10 minutes and a stall
 //!   when work waits and no segment has closed for 30 minutes.
 //!
-//! The sealer (crate::arcseg) asks here which family to seal first, whether a family may be tried again after a
-//! failure, and at which priority to run.
+//! The sealer (crate::arcseg) asks here which family to seal first and whether a family may be tried again after a
+//! failure. It runs at the lowest priority throughout (an unprivileged process can't raise a thread's priority back
+//! once lowered); a hold for sealing makes room for it by pausing the producer instead.
 
 use crate::node::Node;
 use serde_json::{json, Value};
@@ -254,7 +255,6 @@ struct Flow {
     read_disk: u64,
     /// Listed segments that differ from this arcade's copy (crate::arcfraud): when each was last logged.
     mismatches: BTreeMap<String, Instant>,
-    over_any: bool,
     waiting_at_kick: u64,
     compactions: BTreeMap<String, Compaction>,
 }
@@ -271,7 +271,6 @@ static FLOW: Mutex<Flow> = Mutex::new(Flow {
     read_units: 0,
     read_disk: 0,
     mismatches: BTreeMap::new(),
-    over_any: false,
     waiting_at_kick: 0,
     compactions: BTreeMap::new(),
 });
@@ -321,26 +320,6 @@ pub fn seal_failed(key: &str, family: u8, why: &str) -> Duration {
     e.until = Instant::now() + wait;
     e.why = why.to_string();
     wait
-}
-
-/// The sealing thread's priority: the lowest, or the CPU level's own while data waiting to be sealed is over its
-/// limit somewhere. The cores it takes are the CPU level's either way (crate::cpu::cores).
-pub fn set_seal_priority() {
-    if !FLOW.lock().unwrap().over_any {
-        crate::rulecheck::lowest_priority();
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let tid = crate::rulecheck::thread_id();
-        if tid > 0 {
-            unsafe {
-                libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, crate::cpu::level().nice());
-                // ioprio_set(IOPRIO_WHO_PROCESS, tid, IOPRIO_CLASS_BE << 13 | 4): the normal class.
-                libc::syscall(libc::SYS_ioprio_set, 1, tid as libc::c_long, ((2 << 13) | 4) as libc::c_long);
-            }
-        }
-    }
 }
 
 /// Bytes this thread has read from the drive so far (Linux; 0 elsewhere).
@@ -652,7 +631,6 @@ fn pass(node: &Arc<Node>) {
         }
         f.chains.insert(key, v);
     }
-    f.over_any = over_any;
     // Chains no longer kept (a chain moving keeps its last view).
     f.chains.retain(|k, _| keep.contains(k));
     // Wake the sealer when a segment's worth more is waiting, or anything is held for it.
