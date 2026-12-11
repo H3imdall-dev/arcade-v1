@@ -935,6 +935,14 @@ pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
     if cmd == "explorer.browse_used" {
         return Ok(json!({"chains": used_since(num("since", 0)), "now": now_ms()}));
     }
+    if cmd == "explorer.pieces" {
+        let id = req["id"].as_str().map(str::trim).filter(|i| is_iid(i)).ok_or("id required (<txid>i<n>)")?;
+        return Ok(pieces(node, id));
+    }
+    if cmd == "explorer.part_of" {
+        let id = req["id"].as_str().map(str::trim).filter(|i| is_iid(i)).ok_or("id required (<txid>i<n>)")?;
+        return part_of(node, id);
+    }
     if cmd == "explorer.mx_check" {
         let id = req["id"].as_str().ok_or("id required (a matrix collection's items table or manifest)")?;
         return Ok(mx_check(node, id));
@@ -973,6 +981,148 @@ pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
         }
     }
     Ok(keyed(out))
+}
+
+// ---------------- pieces: what a page is built from, and which sites an inscription is part of ----------------
+
+/// Whether `s` is an inscription id, `<64 hex>i<n>`.
+fn is_iid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 65 && b.len() <= 75 && b[..64].iter().all(u8::is_ascii_hexdigit) && b[64] == b'i' && b[65..].iter().all(u8::is_ascii_digit)
+}
+
+/// Every inscription id named in `bytes` (a record, a deploy, an HTML page's /content/<id>), once each, in order.
+fn ids_in(bytes: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i + 65 < bytes.len() {
+        let hex = bytes[i..i + 64].iter().all(u8::is_ascii_hexdigit) && (i == 0 || !bytes[i - 1].is_ascii_hexdigit());
+        if hex && bytes[i + 64] == b'i' {
+            let mut j = i + 65;
+            while j < bytes.len() && bytes[j].is_ascii_digit() && j - i < 75 {
+                j += 1;
+            }
+            if j > i + 65 {
+                let id = String::from_utf8_lossy(&bytes[i..j]).to_lowercase();
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Kinds of content whose text may name other inscriptions (followed when building the tree of pieces).
+fn names_pieces(ctype: &str) -> bool {
+    let t = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    t.starts_with("text/") || t.ends_with("json") || t.ends_with("javascript") || t == "image/svg+xml"
+}
+
+/// Most pieces followed for one page; deeper than this, a piece's own pieces aren't read.
+const PIECES_MAX: usize = 300;
+const PIECES_DEPTH: usize = 4;
+
+/// The tree of inscriptions `id` is built from (explorer.pieces): each piece once, with the piece that names it,
+/// its depth, content type and size; `missing` where its bytes couldn't be had here or on the mesh.
+pub fn pieces(node: &Node, id: &str) -> Value {
+    let mut seen: Vec<String> = vec![id.to_string()];
+    let mut out = Vec::new();
+    let mut queue: std::collections::VecDeque<(String, Option<String>, usize)> = [(id.to_string(), None, 0)].into();
+    let mut capped = false;
+    while let Some((cur, from, depth)) = queue.pop_front() {
+        let got = content(node, &cur, true);
+        let row = match &got {
+            Some((ct, bytes, v)) => json!({"id": cur, "from": from, "depth": depth, "content_type": ct, "bytes": bytes.len(), "vouched": vouched_word(v)}),
+            None => json!({"id": cur, "from": from, "depth": depth, "missing": true}),
+        };
+        out.push(row);
+        let Some((ct, bytes, _)) = got else { continue };
+        if depth >= PIECES_DEPTH || !names_pieces(&ct) {
+            continue;
+        }
+        for next in ids_in(&bytes) {
+            if seen.contains(&next) {
+                continue;
+            }
+            if seen.len() >= PIECES_MAX {
+                capped = true;
+                break;
+            }
+            seen.push(next.clone());
+            queue.push_back((next, Some(cur.clone()), depth + 1));
+        }
+    }
+    json!({"id": id, "pieces": out, "total": seen.len(), "capped": capped})
+}
+
+fn vouched_word(v: &Vouched) -> &'static str {
+    match v {
+        Vouched::Chain => "chain",
+        _ => "mesh",
+    }
+}
+
+/// Sites read for the reverse lookup at most, and how long one lookup table is kept.
+const PART_SITES_MAX: usize = 200;
+const PART_KEEP: u64 = 600;
+type PartTable = HashMap<String, Vec<(String, String)>>;
+static PARTS: Mutex<Option<(Instant, PartTable, usize, bool)>> = Mutex::new(None);
+
+/// Which sites `id` is part of (explorer.part_of): every site of the Browse directory whose page (record or deploy)
+/// names it, directly or through its pieces (two levels down). The table is built once every ten minutes, from the
+/// newest [`PART_SITES_MAX`] sites (`partial` when there were more).
+fn part_of(node: &Node, id: &str) -> Result<Value, String> {
+    // One build at a time: a second asker waits for the first's table.
+    static BUILDING: Mutex<()> = Mutex::new(());
+    let _one = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = PARTS.lock().unwrap().as_ref().is_some_and(|(at, ..)| at.elapsed().as_secs() < PART_KEEP);
+    if !fresh {
+        let sites = all_sites(node)?;
+        let mut table: PartTable = HashMap::new();
+        let partial = sites.len() > PART_SITES_MAX;
+        for s in sites.iter().take(PART_SITES_MAX) {
+            let (Some(name), Some(page)) = (s["name"].as_str(), s["page"].as_str()) else { continue };
+            let chain = s["chain"].as_str().unwrap_or("").to_string();
+            let mut ids = vec![page.to_string()];
+            let mut level = vec![page.to_string()];
+            for _ in 0..2 {
+                let mut next = Vec::new();
+                for x in &level {
+                    let Some((ct, bytes, _)) = content(node, x, true) else { continue };
+                    if !names_pieces(&ct) {
+                        continue;
+                    }
+                    for y in ids_in(&bytes) {
+                        if !ids.contains(&y) && ids.len() < PIECES_MAX {
+                            ids.push(y.clone());
+                            next.push(y);
+                        }
+                    }
+                }
+                level = next;
+            }
+            for x in ids {
+                let e = table.entry(x).or_default();
+                if !e.iter().any(|(n, c)| n == name && *c == chain) {
+                    e.push((name.to_string(), chain.clone()));
+                }
+            }
+        }
+        *PARTS.lock().unwrap() = Some((Instant::now(), table, sites.len().min(PART_SITES_MAX), partial));
+    }
+    let g = PARTS.lock().unwrap();
+    let (_, table, read, partial) = g.as_ref().expect("built above");
+    let sites: Vec<Value> = table
+        .get(&id.to_lowercase())
+        .into_iter()
+        .flatten()
+        .map(|(name, chain)| keyed(json!({"name": name, "chain": chain})))
+        .collect();
+    Ok(json!({"id": id, "sites": sites, "sites_read": read, "partial": partial}))
 }
 
 /// An answer naming its chain by network (`chain`, as /r/site says it) with the chain's key too (`chain_key`, as
@@ -1793,6 +1943,19 @@ mod tests {
         // 5 MB in 240-byte pieces, six to a reveal: well within the pieces a record may name.
         let reveals = crate::doginals::DOGE_MAX_BYTES.div_ceil(arcade_wallet::ordwrite::PIECE).div_ceil(6);
         assert!(reveals < REBUILD_PIECES, "{reveals}");
+    }
+
+    /// Pieces: inscription ids found in any text (a deploy's JSON, an HTML page's /content/<id>), each once, in order;
+    /// a longer hex run or a txid without `i<n>` is no id.
+    #[test]
+    fn ids_are_found_in_records_and_pages() {
+        let a = format!("{}i0", "ab".repeat(32));
+        let b = format!("{}i12", "0c".repeat(32));
+        let page = format!(r#"<img src="/content/{a}"><script src="/content/{b}"></script>{{"id":"{a}"}} {} f{}i3"#, "ee".repeat(32), "dd".repeat(32));
+        assert_eq!(ids_in(page.as_bytes()), [a.clone(), b.clone()]);
+        assert!(is_iid(&a) && is_iid(&b) && !is_iid(&"ab".repeat(32)) && !is_iid(&format!("{}i", "ab".repeat(32))));
+        assert!(names_pieces("text/html;charset=utf-8") && names_pieces("application/json") && names_pieces("image/svg+xml"));
+        assert!(!names_pieces("image/png") && !names_pieces("application/octet-stream"));
     }
 
     /// Deploys by id, as deploy_lookup fetches a mounted one. Ids are 64 hex, as inscnames::norm keeps them.

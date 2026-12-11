@@ -525,7 +525,7 @@ pub fn handle_with(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     match cmd {
         "explorer.omni" | "explorer.omni_property" | "explorer.omni_tx" | "explorer.omni_block" | "explorer.omni_address" => return crate::omnisvc::answer(node, cmd, req),
         // The Browse tab's names and sites (namesites.rs): every chain asked at once, so no one chain's context.
-        "explorer.browse" | "explorer.browse_sites" | "explorer.browse_used" | "explorer.browse_live" | "explorer.mx_check" => return crate::namesites::browse(node, cmd, req),
+        "explorer.browse" | "explorer.browse_sites" | "explorer.browse_used" | "explorer.browse_live" | "explorer.mx_check" | "explorer.pieces" | "explorer.part_of" => return crate::namesites::browse(node, cmd, req),
         _ => {}
     }
     let mut out = answer(node, cmd, req, img_links);

@@ -893,6 +893,10 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 .b-app .note.warn { margin: 10px 0; }
 .b-pages, .b-places { margin-top: 10px; display: flex; flex-direction: column; gap: 3px; }
 .b-places + .b-places { margin-top: 16px; }
+.b-pieces { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }
+.b-piece-list { display: flex; flex-direction: column; gap: 2px; max-height: 320px; overflow: auto; }
+.b-piece { font-size: 12px; overflow-wrap: anywhere; }
+.b-motto { margin: 2px 0 10px; font-weight: 600; opacity: 0.85; }
 .b-home, .b-choices { padding: 16px; }
 .b-filter { width: 100%; max-width: 420px; height: 34px; padding: 0 12px; border-radius: 10px; margin: 4px 0 14px; }
 .b-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
