@@ -813,13 +813,19 @@
     if (d.kind === "mint" && typeof d.launch === "string" && IID.test(d.launch)) return { seq: d.seq, kind: "mint", chain, launch: d.launch.toLowerCase(), label };
     if (d.kind === "pay" && str(d.to, 120) && /^[A-Za-z0-9]+$/.test(d.to) && typeof d.amount === "string" && coinStr.test(d.amount) && toSats(d.amount) !== "0")
       return { seq: d.seq, kind: "pay", chain, to: d.to, amount: d.amount, sats: toSats(d.amount), label };
+    // A D:// post or a comment on one (arcade-builder's Arcade.feed.post), on a chain with a feed here.
+    if (d.kind === "post" && FEED_INFO[chain] && typeof d.text === "string" && d.text.trim() && d.text.length <= 2000
+        && (d.reply == null || (typeof d.reply === "string" && IID.test(d.reply))))
+      return { seq: d.seq, kind: "post", chain, text: d.text, reply: d.reply ? d.reply.toLowerCase() : null, label };
     return null;
   }
   // The reply: only to the window that asked, only while it is still the page shown, and only these fields.
-  function replyTo(src, seq, ok, txidOrError) {
+  function replyTo(src, seq, ok, txidOrError, id) {
     const f = root.querySelector("iframe.b-frame");
     if (!f || f.contentWindow !== src) return;
-    try { src.postMessage(ok ? { arcade: "propose", seq, ok: true, txid: String(txidOrError || "") } : { arcade: "propose", seq, ok: false, error: String(txidOrError || "declined") }, "*"); } catch { /* gone */ }
+    const yes = { arcade: "propose", seq, ok: true, txid: String(txidOrError || "") };
+    if (id) yes.id = String(id);
+    try { src.postMessage(ok ? yes : { arcade: "propose", seq, ok: false, error: String(txidOrError || "declined") }, "*"); } catch { /* gone */ }
   }
   // Every close starts the quiet time (declined, sent, an error card closed, the Browser gone elsewhere): no page
   // puts card after card up to wear the person down, or follows a payment with another at once.
@@ -830,6 +836,7 @@
     propQuiet = Date.now() + PROP_QUIET;
   }
   function proposalCard(src, q) {
+    if (q.kind === "post") return postCard(src, q);
     const card = h("div", { class: "b-mint b-prop" }, h("h4", {}, q.kind === "mint" ? "The page asks you to mint" : "The page asks you to pay"),
       h("p", { class: "faint" }, "Checking it against the chain…"));
     const me = { card, src, seq: q.seq };
@@ -898,6 +905,63 @@
         h("div", { class: "b-mint-row" }, send, no), msg].flat());
     })();
   }
+  // A post or comment on the chain's D:// feed, from this arcade's wallet. The card shows the whole text that would be
+  // inscribed, what it costs (the registrar's fee, a comment's payout to the post's author, the network fees) and the
+  // feed's cautions, all from dogefeed.post without send; only the person's click sends it.
+  function postCard(src, q) {
+    const feed = FEED_INFO[q.chain] || {};
+    const card = h("div", { class: "b-mint b-prop" }, h("h4", {}, q.reply ? `The page asks you to comment on ${feed.name || "the feed"}` : `The page asks you to post on ${feed.name || "the feed"}`),
+      h("p", { class: "faint" }, "Building it from this wallet…"));
+    const me = { card, src, seq: q.seq };
+    prop = me;
+    const done = (ok, what) => { if (prop !== me) return; replyTo(src, q.seq, ok, what); dropProposal(); };
+    const req = { chain: q.chain, type: q.reply ? "comment" : "post", text: q.text };
+    if (q.reply) req.reply = q.reply;
+    $("b-info").prepend(card);
+    $("b-body")?.classList.remove("noinfo");
+    (async () => {
+      let r;
+      try { r = await api("dogefeed.post", req); } catch (e) {
+        if (prop !== me) return;
+        const close = h("button", {}, "Close");
+        close.onclick = () => done(false, "refused");
+        card.replaceChildren(card.firstChild, h("p", {}, e.message || String(e)), h("div", { class: "b-mint-row" }, close));
+        return;
+      }
+      if (prop !== me) return;
+      const unit = feed.coin || q.chain;
+      const amt = (v) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${unit}`;
+      const send = h("button", { class: "primary", disabled: true }, q.reply ? "Comment" : "Post");
+      const no = h("button", {}, "Decline");
+      const msg = h("p", { class: "faint" });
+      no.onclick = () => done(false, "declined");
+      setTimeout(() => { if (prop === me) send.disabled = false; }, PROP_SEND_DELAY);
+      send.onclick = async () => {
+        send.disabled = no.disabled = true; msg.textContent = "Signing with this arcade's wallet…";
+        try {
+          const s = await api("dogefeed.post", { ...req, send: true, client_ref: "post-" + Math.random().toString(36).slice(2, 12) + Date.now().toString(36) });
+          if (prop !== me) return;
+          replyTo(src, q.seq, true, s.commit || "", s.inscription || "");
+          card.replaceChildren(card.firstChild, h("div", {}, "Sent: ", h("span", { class: "mono", title: s.inscription || "" }, shortId(s.inscription || "")), ". It shows once a block takes it."));
+          prop = null;
+          propQuiet = Date.now() + PROP_QUIET;
+          setTimeout(() => card.remove(), 15000);
+        } catch (e) { if (prop !== me) return; msg.textContent = e.message || String(e); replyTo(src, q.seq, false, "failed"); no.disabled = false; no.textContent = "Close"; no.onclick = () => dropProposal(); }
+      };
+      const c = r.caution && (r.caution.text || r.caution.why || (typeof r.caution === "string" ? r.caution : ""));
+      card.replaceChildren(...[card.firstChild,
+        h("div", { class: "faint" }, "Who asks"),
+        pageSite && pageSite.name ? h("div", {}, h("b", {}, pageSite.name), pageSite.chain ? [" on ", h("span", { class: "chip" }, pageSite.chain)] : "") : h("div", { class: "faint" }, "Not known: a bare inscription."),
+        h("div", { class: "faint" }, "The text, inscribed as written:"),
+        h("pre", { class: "b-prop-text" }, q.text),
+        q.reply ? h("div", {}, "In reply to ", h("span", { class: "mono", title: q.reply }, shortId(q.reply))) : "",
+        h("div", { class: "b-prop-out" }, `${amt(r.fee)} — the feed's registrar (this arcade)`),
+        r.payout ? h("div", { class: "b-prop-out" }, `${amt(r.payout.value)} — the post's author`, h("div", { class: "mono faint b-prop-addr" }, r.payout.address)) : "",
+        h("div", { class: "faint" }, `Network fees about ${amt(r.network_fee)} · in all ${amt(r.cost)}`),
+        c ? h("div", { class: "b-mint-warn" }, c) : "",
+        h("div", { class: "b-mint-row" }, send, no), msg].flat());
+    })();
+  }
   window.addEventListener("message", (ev) => {
     const f = root.querySelector("iframe.b-frame");
     if (!f || ev.source !== f.contentWindow || !ev.data || ev.data.arcade !== "propose") return;
@@ -913,6 +977,9 @@
   //   resolve {name, chain?}  a name's site: chain, holder, kind, page/deploy ids (what the chain says; no approval)
   //   latest  {name, chain?}  the id of the name's newest deploy or page, and the earlier deploys
   //   connect {chain}         this wallet's address on chain, once the person allows this site (remembered per site)
+  //   feed    {chain, type?, limit?, cursor?}       the chain's D:// feed, newest first (explorer.dogefeed)
+  //   thread  {chain, id, type?, limit?, cursor?}   a post and what answers it (explorer.dogefeed_inscription)
+  //   collection {id}         a matrix collection, checked (explorer.mx_check)
   // Payments and mints stay {arcade: "propose"}: a review card each time.
   const ASK_MAX = 20, ASK_WINDOW = 10000;
   let askTimes = [], askCard = null;
@@ -937,6 +1004,27 @@
       if (d.op === "resolve") return replyAsk(src, seq, true, { site });
       const deploys = (r.history || []).filter((x) => x.kind === "deploy" && x.id).map((x) => ({ id: x.id, height: x.h ?? null }));
       return replyAsk(src, seq, true, { id: r.deploy || r.inscription || r.page || null, deploys });
+    }
+    if (d.op === "feed" || d.op === "thread") {
+      if (!FEED_INFO[chain]) return replyAsk(src, seq, false, `no D:// feed on ${chain || "that chain"}`);
+      const limit = Number.isSafeInteger(d.limit) ? Math.min(Math.max(d.limit, 1), 50) : 20;
+      const q = { chain, limit };
+      const type = str(d.type, 80);
+      if (type) { if (!/^[a-z,]+$/.test(type)) return replyAsk(src, seq, false, "bad type"); q.type = type; }
+      const cursor = d.cursor == null ? "" : String(d.cursor).slice(0, 200);
+      if (cursor) q.cursor = cursor;
+      let cmd = "explorer.dogefeed";
+      if (d.op === "thread") {
+        const id = str(d.id, 80).toLowerCase();
+        if (!IID.test(id)) return replyAsk(src, seq, false, "not an inscription id");
+        q.id = id; q.activity = true; cmd = "explorer.dogefeed_inscription";
+      }
+      try { return replyAsk(src, seq, true, { feed: await api(cmd, q) }); } catch (e) { return replyAsk(src, seq, false, e.message || String(e)); }
+    }
+    if (d.op === "collection") {
+      const id = str(d.id, 80).toLowerCase();
+      if (!IID.test(id)) return replyAsk(src, seq, false, "not an inscription id");
+      try { return replyAsk(src, seq, true, { collection: await api("explorer.mx_check", { id }) }); } catch (e) { return replyAsk(src, seq, false, e.message || String(e)); }
     }
     if (d.op === "connect") {
       const key = siteKey();
