@@ -211,9 +211,13 @@ segment fails the batch, as it always did.
 reveal demands on it close at once (nothing taken out, no one silenced), as at their expiry, so
 their arcades may post others.
 
-A known limit: a key that commits a batch naming a listing and never proves it keeps that listing
-from being orphaned for each proof window it commits in. It must mine a registration work stamp each
-time, and can commit again only after the window it left open is over.
+A waiting batch counts only while its owner has draw weight. A commit costs a work stamp and a fee
+but nothing once it lapses unproved, so without that a key with no weight could commit and never
+prove, window after window, and keep a listing from ever being orphaned or superseded. A known
+limit remains: an owner with draw weight can still do it, mining a registration work stamp each
+time, and can commit again only after the window it left open is over. A newcomer's first batch
+(no weight yet) doesn't hold its segments; if one is superseded under it, only that segment is
+left out of the batch.
 
 ## Rollout
 

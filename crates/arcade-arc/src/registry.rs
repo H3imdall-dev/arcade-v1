@@ -1023,12 +1023,16 @@ impl Registry {
         self.catalog.get(segment).is_some_and(|l| self.catalog.orphaned(l, height, &Weights(self, self.total(), height)))
     }
 
-    /// Owners with a batch naming `segment` whose proof the block at `height` could still take (committed, its answer
-    /// window not over), in key order.
+    /// Owners with draw weight and a batch naming `segment` whose proof the block at `height` could still take
+    /// (committed, its answer window not over), in key order. Only owners with draw weight count: a commit costs a
+    /// stamp and a fee but nothing after it lapses unproved, so a key with no weight could otherwise keep a listing
+    /// from ever being orphaned or superseded by committing and never proving.
     fn committing<'a>(&'a self, segment: &'a Hash, height: u64) -> impl Iterator<Item = &'a Key> + 'a {
         self.commits
             .iter()
-            .filter(move |(_, c)| height <= c.height + params::CHALLENGE_DELAY + params::ANSWER_WINDOW && c.replicas.iter().any(|(s, _)| s == segment))
+            .filter(move |(k, c)| {
+                height <= c.height + params::CHALLENGE_DELAY + params::ANSWER_WINDOW && c.replicas.iter().any(|(s, _)| s == segment) && self.weight(k) > 0
+            })
             .map(|(k, _)| k)
     }
 
@@ -3146,6 +3150,11 @@ mod tests {
         grow(&mut r, 5);
         assert!(r.may_supersede(&seg0, 6), "raw, merge-mined, no replica");
         r.items(&[Item::RegCommit(commit(&r, 2, &batch, 5, STAMP_BITS))], 6).unwrap();
+        // A batch counts as holding only while its owner has draw weight: with none, key 2's commit holds nothing (a
+        // weightless key committing and never proving can't keep a listing from being superseded or orphaned).
+        assert!(r.may_supersede(&seg0, 7), "a weightless owner's waiting batch holds nothing");
+        assert!(catalog::Weights::unheld_from(&Weights(&r, r.total(), 7), &seg0, &key(1).1).is_some());
+        r.genesis.insert(k2, (1 << 20, pay(2)));
         // Key 2's batch holds seg0 until its proof window is over (6 + CHALLENGE_DELAY + ANSWER_WINDOW).
         let open_until = 6 + params::CHALLENGE_DELAY + params::ANSWER_WINDOW;
         assert!(!r.may_supersede(&seg0, 7) && !r.may_supersede(&seg0, open_until));
@@ -3167,6 +3176,8 @@ mod tests {
                 0
             }
         }
+        // (Key 2's stand-in weight served only the holding checks above; its pay weight below is its batch's.)
+        r.genesis.remove(&k2);
         let cu = r.catalog.apply(&[Item::CatalogEntry(canonical_of(&segs[0]))], 7, &NoOne).unwrap();
         assert_eq!(cu.superseded(), vec![seg0]);
         grow(&mut r, 16);
