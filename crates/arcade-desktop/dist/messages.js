@@ -173,6 +173,8 @@
 
   async function drawThread() {
     const head = $("mx-head"), body = $("mx-thread");
+    // The tip box belongs to one conversation: another one, a group or a new message closes it.
+    if (tipFor && (tipFor !== open || composing)) closeTip();
     if (open && open.startsWith("g:")) return drawGroup(open.slice(2));
     if (composing === "group") return newGroup();
     if (composing || !open) {
@@ -190,7 +192,11 @@
     const mute = h("button", { class: "small" }, "Mute");
     mute.disabled = !w.address;
     mute.onclick = async () => { await api("mute.add", { address: w.address }); note(`Muted ${nameOf(w)}. Unmute from Contacts.`); open = null; draw(); };
-    head.replaceChildren(h("div", {}, h("b", {}, nameOf(w)), h("div", { class: "s" }, sub(w) + (w.address ? " · " + w.address : ""))), h("div", { class: "mx-acts" }, add, mute));
+    const tip = h("button", { class: "small mx-tipbtn", type: "button", title: w.tag || w.address ? `Send ${nameOf(w)} coins from your wallet` : "No @tag or address known for them yet" }, "Send a tip");
+    tip.disabled = !w.tag && !w.address;
+    const peer = open;
+    tip.onclick = () => (tipFor === peer && !$("mx-tip").hidden ? closeTip() : openTip(peer, w));
+    head.replaceChildren(h("div", {}, h("b", {}, nameOf(w)), h("div", { class: "s" }, sub(w) + (w.address ? " · " + w.address : ""))), h("div", { class: "mx-acts" }, tip, add, mute));
     const rows = [];
     for (const m of t.messages) {
       const mine = m.dir !== "in";
@@ -204,6 +210,107 @@
     $("mx-to-row").hidden = true;
     $("mx-compose").hidden = false;
     if (t.messages.some((m) => m.unread)) { await api("msg.read", { peer: open }); refreshBadge(); }
+  }
+
+  // Send a tip from an open conversation (2026-12-12): their @tag (or address) already in To, a coin and an amount.
+  // "Review tip" quotes it with its fee through the Wallet's own Send (wallet.send, send: false); nothing is signed or
+  // sent until "Send tip". After that a short note for them is put in the message box, sent only if you press Send
+  // (an ordinary message, with its own fee), so no new kind of message is needed.
+  let tipFor = null, tipQuote = null;
+  // The coin's ticker; a test chain the table lacks (dogetest) as its coin's with "test" (DOGEtest).
+  const tipTick = (k) => TICKERS[k] || (TICKERS[k.replace(/test$/, "")] ? TICKERS[k.replace(/test$/, "")] + "test" : k.toUpperCase());
+  const tipAmt = (sats, k) => coinNum(sats) + " " + tipTick(k);
+  const tipSats = (t) => {
+    const m = String(t).trim().match(/^(\d+)(?:\.(\d{1,8}))?$/);
+    return m ? Number(m[1]) * 1e8 + Number((m[2] || "").padEnd(8, "0")) : null;
+  };
+  function closeTip() { tipFor = null; tipQuote = null; $("mx-tip").hidden = true; $("mx-tip").replaceChildren(); }
+  $("mx-tip").addEventListener("box:closed", () => { tipFor = null; tipQuote = null; });
+
+  async function openTip(peer, w) {
+    const box = $("mx-tip"), who = nameOf(w);
+    tipFor = peer; tipQuote = null;
+    const to = h("input", { value: w.tag ? "@" + w.tag : w.address || "", "aria-label": "Tip to", autocomplete: "off", class: "mx-tip-to" });
+    const coin = h("select", { "aria-label": "Coin", class: "mx-tip-coin" });
+    const amount = h("input", { class: "mx-tip-amt", placeholder: "Amount", inputmode: "decimal", "aria-label": "Amount", autocomplete: "off" });
+    const review = h("button", { class: "primary", type: "button" }, "Review tip");
+    const line = h("p", { class: "msg" });
+    const confirm = h("div", { class: "warn mx-tip-confirm", hidden: true });
+    const say2 = (text, kind) => { line.textContent = text; line.className = "msg " + (kind || ""); };
+    const drop = () => { tipQuote = null; confirm.hidden = true; confirm.replaceChildren(); };
+    box.replaceChildren(
+      h("div", { class: "k" }, `Send a tip to ${who}`),
+      h("div", { class: "row" }, h("span", { class: "s" }, "To"), to),
+      h("div", { class: "row" }, coin, amount, review),
+      line, confirm);
+    box.hidden = false;
+    attachBook(to, () => coin.value);
+    [to, coin, amount].forEach((el) => el.addEventListener("input", drop));
+    coin.addEventListener("change", drop);
+    // Every coin this arcade can send (installed or borrowed, not hidden); the one the window has picked first.
+    let list = [];
+    try { list = (await api("chains.list")).filter((c) => (c.installed || c.borrowed) && !c.hidden); } catch (e) { say2(e.message, "bad"); }
+    if (tipFor !== peer) return;
+    coin.replaceChildren(...list.map((c) => h("option", { value: c.key }, `${c.name} (${tipTick(c.key)})${/test$/.test(c.key) ? "" : " · real coins"}`)));
+    const now = ((window.arcadeChain && window.arcadeChain()) || {}).key;
+    coin.value = [now, DEFAULT.key, "arctest"].find((k) => k && list.some((c) => c.key === k)) || (list[0] || {}).key || "";
+    if (!list.length) { say2("No coin to tip with: install or borrow a chain first (Chains tab).", "bad"); review.disabled = true; return; }
+    amount.focus();
+
+    review.onclick = async () => {
+      drop();
+      const key = coin.value;
+      const sats = tipSats(amount.value);
+      if (!sats) { say2("Enter an amount, for example 5 or 0.25", "bad"); return; }
+      // A plain @name held by different people on several chains: which one (tags per chain, common.js).
+      const dest = await pickTag(to.value.trim());
+      if (dest === null) return;
+      if (!dest) { say2("Who to? A @tag or an address on that coin.", "bad"); return; }
+      if (dest !== to.value.trim()) to.value = dest;
+      review.disabled = true; say2("Working out the fee…");
+      try {
+        const args = { chain: key, to: dest, amount: sats };
+        const r = await api("wallet.send", { ...args, send: false });
+        if (tipFor !== peer) return;
+        // One client_ref for this tip: pressing Send again after a timeout answers the first send (receipts.rs).
+        tipQuote = { args: { ...args, client_ref: `ui-tip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}` }, key, dest };
+        const send = h("button", { class: "primary", type: "button" }, "Send tip");
+        const cancel = h("button", { type: "button" }, "Cancel");
+        cancel.onclick = () => { drop(); say2(""); };
+        send.onclick = async () => {
+          const q = tipQuote;
+          if (!q) return;
+          send.disabled = cancel.disabled = true; say2("Sending…");
+          try {
+            const s = await api("wallet.send", { ...q.args, send: true });
+            tipQuote = null;
+            const what = tipAmt(s.amount ?? q.args.amount, q.key);
+            followTx(s.chain || q.key, s.txid, `Your tip to ${who}`);
+            note(`You tipped ${q.dest} ${what} (transaction ${String(s.txid || "").slice(0, 12)}…).`);
+            // The note for them, ready to send as any message (only if the box is empty: never over what you wrote).
+            if (!$("mx-text").value.trim() && open === peer) {
+              $("mx-text").value = `I sent you a tip: ${what} (transaction ${s.txid})`;
+              $("mx-text").focus();
+            }
+            closeTip();
+          } catch (e) { say2(e.message, "bad"); send.disabled = cancel.disabled = false; }
+        };
+        const real = !/test$/.test(key);
+        confirm.replaceChildren(
+          h("div", {}, h("b", {}, `Tip ${tipAmt(r.amount, key)} to ${dest}`), r.to && r.to !== dest ? ` (${r.to})` : ""),
+          h("div", { class: "s" }, `fee ${tipAmt(r.fee, key)} · from ${r.from}${r.kind_label ? ` (${r.kind_label})` : ""}${real ? " · real coins" : ""}`),
+          r.warning ? h("p", { class: "msg bad" }, r.warning) : "",
+          r.caution && r.caution.note && r.caution.level !== "green" ? h("p", { class: "caution " + r.caution.level, role: "alert" }, r.caution.note) : "",
+          h("div", { class: "row" }, send, cancel));
+        confirm.hidden = false; say2("");
+      } catch (e) {
+        // "not enough coins: have X, need Y" in satoshis -> in the coin. A balance not known here is said as such.
+        const m = e.message.match(/have (\d+), need (\d+)/), why = e.message.match(/can't tell your whole balance on [^(]*\((.*)\)/);
+        say2(!m ? e.message
+          : why ? `Can't tell whether you have enough ${tipTick(key)}: this arcade reads only ${tipAmt(+m[1], key)} of yours now (${why[1]}), and this needs ${tipAmt(+m[2], key)} (the tip and its fee).`
+          : `Not enough ${tipTick(key)}: you have ${tipAmt(+m[1], key)}, this needs ${tipAmt(+m[2], key)} (the tip and its fee).`, "bad");
+      } finally { review.disabled = false; }
+    };
   }
 
   async function draw() {
