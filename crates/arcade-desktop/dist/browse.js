@@ -274,10 +274,15 @@
     const key = curator();
     if (curIx.key === key && Date.now() - curIx.at < 600000 && curIx.p) return curIx.p;
     const [chain, name] = key.includes(":") ? key.split(":", 2) : ["", key];
-    const json = (id) => fetch(`${httpBase}/content/${id}`).then((x) => { if (!x.ok) throw new Error(String(x.status)); return x.json(); });
-    const p = api("explorer.browse", chain ? { address: name, chain } : { address: name })
+    const get = (url) => fetch(url).then((x) => { if (!x.ok) throw new Error(String(x.status)); return x.json(); });
+    const json = (id) => get(`${httpBase}/content/${id}`);
+    // The site's own /index.json (a deploy v2 on ARCADE maps it by path; a coin chain's record names it as a page);
+    // else, by the record's pages, as before deploys were served by path.
+    const byRecord = () => api("explorer.browse", chain ? { address: name, chain } : { address: name })
       .then((r) => { if (r.status !== 200 || !r.deploy) throw new Error("no deploy"); return json(r.deploy); })
-      .then((rec) => { const x = rec.pages && rec.pages["/index.json"]; const id = x && (x.id || x); if (!id) throw new Error("no index"); return json(id); })
+      .then((rec) => { const x = rec.pages && rec.pages["/index.json"]; const id = x && (x.id || x); if (!id) throw new Error("no index"); return json(id); });
+    const p = (chain ? get(`${httpBase}/site/${chain}/${name}/index.json`).catch(byRecord) : byRecord())
+      .then((ix) => (ix && ix.p === "arcade-home" ? ix : null))
       .catch(() => null);
     curIx = { key, at: Date.now(), p };
     return p;
