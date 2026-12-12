@@ -1115,3 +1115,7 @@ html[data-noinsc] [data-tab="inscribe"] { display: none !important; }
 #inscribe .green { color: var(--ok, #2e7d32); font-weight: 600; }
 /* Emoji: a colour emoji font first, over a theme's own font (which may have none). */
 #inscribe .insc-chip, #inscribe .insc-sym, #inscribe .insc-kind-i { font-family: "Segoe UI Emoji", "Noto Color Emoji", "Apple Color Emoji", "Twemoji Mozilla", "EmojiOne Color", sans-serif; }
+
+/* DRC-20 Mint: the ticker-length buttons (All 1 2 3 4 5 6) */
+#inscribe .insc-lens { gap: 4px; margin: 8px 0; align-items: center; flex-wrap: wrap; }
+#inscribe .insc-lens .insc-copy { min-width: 34px; }

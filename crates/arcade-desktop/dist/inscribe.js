@@ -1053,11 +1053,16 @@ const INSC = (() => {
     const rev = h("div", { class: "card insc-pad closable" });
     rev.hidden = true;
     // The ticker as typed, checked as the index reads it (arcade_ledger::tokens tick_ok): exactly 4 bytes, but 1 to 16
-    // characters on WJK-20. Then whether it is deployed, from the token index here or an arcade on the mesh keeping it.
-    const wide = p === "wjk-20";
+    // characters on WJK-20, and 1 to 6 bytes without "|" on Dogecoin's DRC-20 from block 6,495,900 (DRC20_EXTENDED_TICK_HEIGHT).
+    // Then whether it is deployed, from the token index here or an arcade on the mesh keeping it.
+    const wide = p === "wjk-20", ext = p === "drc-20" && st.chain === "doge";
     const tickBad = (v) => {
       if (wide) { const n = [...v].length; return n >= 1 && n <= 16 ? "" : `A ${p} ticker is 1 to 16 characters (${n} now).`; }
       const n = enc(v).length;
+      if (ext) {
+        if (v.includes("|")) return `A ${p} ticker can't have "|" in it.`;
+        return n >= 1 && n <= 6 ? "" : `A ${p} ticker is 1 to 6 bytes (${n} now${n === v.length ? "" : ": some characters take more than one"}).`;
+      }
       return n === 4 ? "" : `A ${p} ticker is exactly 4 characters (${n === v.length ? n : n + " bytes"} now).`;
     };
     const tstate = h("div", { class: "insc-hint" });
@@ -1085,13 +1090,13 @@ const INSC = (() => {
       }
       tickOk = true; go.disabled = false;
     };
-    const tickIn = h("input", { type: "text", value: tok.tick, placeholder: wide ? "wojak" : "frog", maxlength: wide ? "16" : "4", autocomplete: "off", spellcheck: "false",
+    const tickIn = h("input", { type: "text", value: tok.tick, placeholder: wide ? "wojak" : "frog", maxlength: wide ? "16" : ext ? "6" : "4", autocomplete: "off", spellcheck: "false",
       oninput: (e) => { tok.tick = e.target.value; clearTimeout(tt); tt = setTimeout(checkTick, 400); } });
     if (tok.tick.trim()) setTimeout(checkTick, 0);
     const view = [h("div", { class: "card insc-pad" }, h("div", { class: "k" }, `A ${p} token on ${pickedName()}`),
       only ? "" : h("div", { class: "row" }, ...["deploy", "mint", "transfer"].map((o) => h("button", { class: "insc-copy" + (tok.op === o ? " on" : ""), onclick: () => { tok.op = o; drawHelper(); } }, o))),
       h("div", { class: "insc-grid2" },
-        field("Ticker", tickIn, wide ? "1 to 16 characters. Checked as you type." : "Exactly 4 characters. Checked as you type."),
+        field("Ticker", tickIn, wide ? "1 to 16 characters. Checked as you type." : ext ? "1 to 6 bytes (1, 2, 3, 5 and 6 byte tickers count from block 6,495,900). Checked as you type." : "Exactly 4 characters. Checked as you type."),
         ...(tok.op === "deploy" ? [field("Most there will be", h("input", { type: "text", value: tok.max, placeholder: "21000000", oninput: (e) => { tok.max = e.target.value; } })),
           field("Most one mint gives", h("input", { type: "text", value: tok.lim, placeholder: "1000", oninput: (e) => { tok.lim = e.target.value; } }))]
           : [field("Amount", h("input", { type: "text", value: tok.amt, placeholder: "1000", oninput: (e) => { tok.amt = e.target.value; } }))])),
@@ -1337,18 +1342,24 @@ const INSC = (() => {
     const search = h("input", { type: "search", placeholder: "Search a ticker" });
     const list = h("div", { class: "insc-list" }), pager = h("div", { class: "row insc-pager" });
     const pick = h("div", { class: "card insc-pad closable", hidden: true }), review = h("div", { class: "card insc-pad closable", hidden: true });
-    let page = 0, t = null;
+    let page = 0, t = null, len = 0;
+    // Dogecoin's DRC-20 has tickers of 1 to 6 bytes (from block 6,495,900): All, or one length at a time.
+    const lens = TOKP[k] === "drc-20" && k === "doge" ? h("div", { class: "row insc-lens" }) : null;
+    const drawLens = () => lens && lens.replaceChildren(h("span", { class: "insc-hint" }, "Ticker length: "),
+      ...[0, 1, 2, 3, 4, 5, 6].map((n) => h("button", { class: "insc-copy" + (len === n ? " on" : ""), title: n ? `${n}-byte tickers` : "Every length",
+        onclick: () => { len = n; page = 0; drawLens(); load(); } }, n ? String(n) : "All")));
+    drawLens();
     const load = async () => {
       list.replaceChildren(h("p", { class: "insc-hint" }, "Loading…"));
       try {
-        const r = await api("explorer.tokens", { chain: k, open: true, q: search.value.trim() || undefined, offset: page * 50, n: 50 });
+        const r = await api("explorer.tokens", { chain: k, open: true, q: search.value.trim() || undefined, bytes: len || undefined, offset: page * 50, n: 50 });
         const items = r.items || [];
         list.replaceChildren(...(items.length ? items.map((tok) => {
           const left = BigInt(tok.lim) > 0n ? (BigInt(tok.supply) - BigInt(tok.minted)) / BigInt(tok.lim) : 0n;
           const pct = Number((BigInt(tok.minted) * 1000n) / (BigInt(tok.supply) || 1n)) / 10;
           return h("button", { class: "insc-item", onclick: () => choose(tok, left) },
             h("strong", {}, tok.shown || tok.tick), h("span", { class: "insc-hint" }, `${human(tok.lim, tok.dec)} a mint · ${left.toLocaleString()} mints left · ${pct}% minted`));
-        }) : [h("p", { class: "insc-hint" }, search.value.trim() ? "No open token matches that ticker." : "No token is open to mint.")]));
+        }) : [h("p", { class: "insc-hint" }, search.value.trim() ? "No open token matches that ticker." : len ? `No ${len}-byte token is open to mint.` : "No token is open to mint.")]));
         pager.replaceChildren(page > 0 ? h("button", { onclick: () => { page--; load(); } }, "← Previous") : "",
           h("span", { class: "insc-hint" }, `Page ${page + 1}`), items.length === 50 ? h("button", { onclick: () => { page++; load(); } }, "Next →") : "");
       } catch (e) { list.replaceChildren(h("p", { class: "msg bad" }, e.message)); }
@@ -1390,7 +1401,7 @@ const INSC = (() => {
       pick.scrollIntoView({ behavior: "smooth", block: "nearest" });
     };
     load();
-    return [h("div", { class: "card insc-pad" }, search, list, pager), pick, review];
+    return [h("div", { class: "card insc-pad" }, search, lens || "", list, pager), pick, review];
   }
 
   // ---- Dunes ----
