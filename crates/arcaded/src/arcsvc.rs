@@ -411,6 +411,11 @@ fn outdated_at(update: Option<(u32, u64)>, height: u64) -> bool {
 }
 
 /// Whether what `p` told us says our copy is behind: a tip we lack, unless that tip's branch broke the rules here.
+/// Whether a linked arcade's told height (if any) is past ours: one that told none yet still counts.
+fn tells_past(told: Option<(u64, Instant)>, ours: u64) -> bool {
+    told.is_none_or(|(h, _)| h > ours)
+}
+
 fn says_behind(wants: Option<Hash256>, refused: Option<Hash256>) -> bool {
     wants.is_some() && wants != refused
 }
@@ -461,7 +466,10 @@ impl Svc {
         // tick slowly under load still isn't caught up: it neither lends nor stops borrowing; Kiko 2026-11-25, love at
         // 4098 of 6000 read her wallet from her own copy).
         let ours = TIP_HEIGHT.load(Ordering::Relaxed);
-        let behind = peers.values().any(|p| says_behind(p.wants, p.refused) && p.seen.is_some_and(|t| t.elapsed() < LINKED))
+        // A block it names counts only while the height it tells is past ours: an arcade left on old rules keeps
+        // naming the blocks of its own fork below our tip, and each was "a block we lack" (2026-12-11: fea588ab on
+        // rules 9 at 15,016 kept every v0.1.223 arcade "catching up", none began the draw seed, block 15,300 waited).
+        let behind = peers.values().any(|p| says_behind(p.wants, p.refused) && p.seen.is_some_and(|t| t.elapsed() < LINKED) && tells_past(p.told_height, ours))
             || told_past(peers.values().filter(|p| p.wants.is_none() || says_behind(p.wants, p.refused)).filter_map(|p| p.told_height), ours, Instant::now());
         let up = !behind && (peers.values().any(|p| p.heard) || self.started.elapsed() > ALONE_AFTER);
         drop(peers);
@@ -4708,6 +4716,12 @@ mod tests {
         assert!(!says_behind(Some(a), Some(a)));
         assert!(says_behind(Some(b), Some(a)), "a new tip of its is asked for again");
         assert!(!says_behind(None, Some(a)));
+        // An arcade below our tip (left on old rules, writing its own fork) names blocks we lack: not ahead of us.
+        let now = Instant::now();
+        assert!(!tells_past(Some((15_016, now)), 15_299));
+        assert!(!tells_past(Some((15_299, now)), 15_299));
+        assert!(tells_past(Some((15_300, now)), 15_299));
+        assert!(tells_past(None, 15_299), "no height told yet: its named block still counts");
         // This arcade the one left behind: a refused block past the rules height it doesn't know isn't "theirs".
         assert!(outdated_at(Some((10, 14_000)), 14_000));
         assert!(!outdated_at(Some((10, 14_000)), 13_999));
