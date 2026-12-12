@@ -105,16 +105,32 @@ pub enum Op {
     Transfer { tick: String, amt: String },
 }
 
+/// Dogecoin height from which DRC-20 ticks of 1, 2, 3, 5 and 6 bytes count
+/// (github.com/thedoginalsexplorer/drc-20 SPEC.md §3.1, EXTENDED_TICK_ACTIVATION_HEIGHT).
+/// Below it only 4-byte ticks do, as before.
+pub const DRC20_EXTENDED_TICK_HEIGHT: u32 = 6_495_900;
+
+/// Whether DRC-20 ticks of 1 to 6 bytes count on chain `net` at `height` (Dogecoin mainnet only).
+pub fn drc20_extended(net: &str, height: u32) -> bool {
+    net == "doge" && height >= DRC20_EXTENDED_TICK_HEIGHT
+}
+
 /// A tick's length: 4 bytes for PRC-20 and DRC-20; WJK-20 ticks are 1 to 16 characters
 /// (its deploys use 3 to 8: wojak, awojak, ananwojk, wjk, ...; Martin 2026-11-10).
-fn tick_ok(proto: &str, tick: &str) -> bool {
+/// DRC-20 on Dogecoin from [`DRC20_EXTENDED_TICK_HEIGHT`]: 1 to 6 bytes as inscribed (before case
+/// folding), without `|` (the spec's key separator). A deploy, mint or transfer of another length
+/// below that height stays invalid and reserves nothing, so the tick can be deployed after it.
+fn tick_ok(proto: &str, net: &str, height: u32, tick: &str) -> bool {
     match proto {
         "wjk-20" => (1..=16).contains(&tick.chars().count()),
+        "drc-20" if drc20_extended(net, height) => (1..=6).contains(&tick.len()) && !tick.contains('|'),
         _ => tick.len() == 4,
     }
 }
 
-pub fn token_op(proto: &str, brc: bool, ctype: &str, body: &[u8]) -> Option<Op> {
+/// The token operation an inscription carries on chain `net` at `height` (the height matters for
+/// DRC-20's longer and shorter ticks, [`DRC20_EXTENDED_TICK_HEIGHT`]).
+pub fn token_op(proto: &str, brc: bool, net: &str, height: u32, ctype: &str, body: &[u8]) -> Option<Op> {
     let text = std::str::from_utf8(body).ok()?;
     if text.chars().count() < 40 && !brc {
         return None;
@@ -128,7 +144,7 @@ pub fn token_op(proto: &str, brc: bool, ctype: &str, body: &[u8]) -> Option<Op> 
         return None;
     }
     let tick = o.get("tick")?.as_str()?;
-    if !tick_ok(proto, tick) {
+    if !tick_ok(proto, net, height, tick) {
         return None;
     }
     let tick = tick.to_string();
@@ -269,7 +285,7 @@ impl OrdHook for TokensHook {
             return Ok(());
         }
         let Some((proto, brc)) = protocol(b.params) else { return Ok(()) };
-        match token_op(proto, brc, b.ctype, b.body) {
+        match token_op(proto, brc, b.params.net, b.height, b.ctype, b.body) {
             Some(op) if self.groups.as_ref().is_none_or(|g| g.contains(&tick_group(op_tick(&op)))) => self.apply(l, c, b, owner, op),
             _ => Ok(()),
         }
@@ -340,17 +356,44 @@ mod tests {
         // a DRC-20 note there is not DigiByte's protocol.
         let dgb = arcade_chain::params::by_key("dgb").unwrap();
         assert_eq!(protocol(dgb), Some(("dgb-20", false)));
-        assert!(matches!(token_op("dgb-20", false, "text/plain;charset=utf-8", br#"{"p":"dgb-20","op":"mint","tick":"Digi","amt":"1000"}"#), Some(Op::Mint { .. })));
-        assert!(matches!(token_op("dgb-20", false, "text/plain", br#"{"p":"dgb-20","op":"deploy","tick":"byte","max":"21000000","lim":"1000"}"#), Some(Op::Deploy { .. })));
-        assert!(token_op("dgb-20", false, "text/plain", br#"{"p":"drc-20","op":"mint","tick":"DIGI","amt":"1000"}"#).is_none());
+        assert!(matches!(token_op("dgb-20", false, "x", 0, "text/plain;charset=utf-8", br#"{"p":"dgb-20","op":"mint","tick":"Digi","amt":"1000"}"#), Some(Op::Mint { .. })));
+        assert!(matches!(token_op("dgb-20", false, "x", 0, "text/plain", br#"{"p":"dgb-20","op":"deploy","tick":"byte","max":"21000000","lim":"1000"}"#), Some(Op::Deploy { .. })));
+        assert!(token_op("dgb-20", false, "x", 0, "text/plain", br#"{"p":"drc-20","op":"mint","tick":"DIGI","amt":"1000"}"#).is_none());
         let body = br#"{"p":"prc-20","op":"deploy","tick":"lord","max":"69","lim":"1"}"#;
-        assert!(matches!(token_op("prc-20", false, "text/plain;charset=utf-8", body), Some(Op::Deploy { .. })));
+        assert!(matches!(token_op("prc-20", false, "x", 0, "text/plain;charset=utf-8", body), Some(Op::Deploy { .. })));
         // WJK-20: ticks of 1 to 16 characters; PRC-20 keeps 4.
         let mint = br#"{"p":"wjk-20","op":"mint","tick":"wojak","amt":"1000"}"#;
-        assert!(matches!(token_op("wjk-20", false, "text/plain", mint), Some(Op::Mint { .. })));
+        assert!(matches!(token_op("wjk-20", false, "x", 0, "text/plain", mint), Some(Op::Mint { .. })));
         let deploy = b"{\n  \"p\": \"wjk-20\",\n  \"op\": \"deploy\",\n  \"tick\": \"ananwojk\",\n  \"max\": \"44400000\",\n  \"lim\": \"111\"\n}";
-        assert!(matches!(token_op("wjk-20", false, "text/plain", deploy), Some(Op::Deploy { .. })));
-        assert!(token_op("wjk-20", false, "text/plain", br#"{"p":"wjk-20","op":"mint","tick":"abcdefghijklmnopq","amt":"1"}"#).is_none());
-        assert!(token_op("prc-20", false, "text/plain", br#"{"p":"prc-20","op":"mint","tick":"wojak","amt":"1000"}"#).is_none());
+        assert!(matches!(token_op("wjk-20", false, "x", 0, "text/plain", deploy), Some(Op::Deploy { .. })));
+        assert!(token_op("wjk-20", false, "x", 0, "text/plain", br#"{"p":"wjk-20","op":"mint","tick":"abcdefghijklmnopq","amt":"1"}"#).is_none());
+        assert!(token_op("prc-20", false, "x", 0, "text/plain", br#"{"p":"prc-20","op":"mint","tick":"wojak","amt":"1000"}"#).is_none());
+    }
+
+    #[test]
+    fn drc20_ticks_of_1_to_6_bytes_count_from_the_activation_height() {
+        let op = |tick: &str, net: &str, h: u32| {
+            let body = format!(r#"{{"p":"drc-20","op":"deploy","tick":"{tick}","max":"21000000","lim":"1000"}}"#);
+            token_op("drc-20", false, net, h, "text/plain", body.as_bytes()).is_some()
+        };
+        let a = DRC20_EXTENDED_TICK_HEIGHT;
+        // 4 bytes: before and after.
+        assert!(op("doge", "doge", a - 1) && op("doge", "doge", a));
+        // 1, 2, 3, 5 and 6 bytes: only from the height (below it invalid, reserving nothing).
+        for t in ["d", "do", "dog", "dogex", "dogexx"] {
+            assert!(!op(t, "doge", a - 1), "{t} before");
+            assert!(op(t, "doge", a), "{t} at");
+        }
+        // Counted in bytes as inscribed: "Ð" is 2 bytes, so "ÐOGE" is 5 and "ÐÐÐ" 6.
+        assert!(op("ÐOGE", "doge", a) && op("ÐÐÐ", "doge", a) && !op("ÐOGE", "doge", a - 1));
+        // 7 bytes and more never; `|` never from the height; an empty tick never.
+        assert!(!op("dogexxx", "doge", a) && !op("do|g", "doge", a) && !op("|", "doge", a) && !op("", "doge", a));
+        // Only Dogecoin mainnet: its testnet, DigiByte's dgb-20 and Shibacoin's shc-20 keep 4 bytes.
+        assert!(!op("dogex", "dogetest", a) && op("doge", "dogetest", a));
+        let other = |proto: &str, net: &str| {
+            let body = format!(r#"{{"p":"{proto}","op":"deploy","tick":"dogex","max":"21000000","lim":"1000"}}"#);
+            token_op(proto, false, net, a, "text/plain", body.as_bytes()).is_some()
+        };
+        assert!(!other("dgb-20", "dgb") && !other("shc-20", "shic") && !other("prc-20", "main"));
     }
 }

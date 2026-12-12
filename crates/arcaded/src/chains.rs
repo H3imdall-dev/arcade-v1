@@ -302,6 +302,7 @@ fn launch(node: &Arc<Node>, key: &str, mode: &str, mut indexes: Vec<String>, add
     } else if !on {
         indexes.retain(|i| i != "addresses");
     }
+    drc20_catch_up(node, p, &indexes);
     register_shared(node, p, &indexes, &share)?;
     let run = Arc::new(ChainRun {
         params: p,
@@ -322,6 +323,51 @@ fn launch(node: &Arc<Node>, key: &str, mode: &str, mut indexes: Vec<String>, add
     let n = node.clone();
     std::thread::Builder::new().name(format!("chain {key}")).spawn(move || follow(n, run)).unwrap();
     Ok(())
+}
+
+/// DRC-20 ticks of 1, 2, 3, 5 and 6 bytes count from Dogecoin block 6,495,900
+/// (arcade_ledger::tokens::DRC20_EXTENDED_TICK_HEIGHT). An arcade whose tokens index already read past that
+/// height under the 4-byte rule reads that stretch once more, at the first start of a build that has the rule:
+/// while it is within the undo depth, the chain winds back to just below the height with each block's undo
+/// record, as a reorg does, and those blocks connect again (from this arcade's peers) with the rule in force.
+/// Deeper than that, the stretch is left as read and the arcade says how to rebuild it (the ord index again).
+/// Runs before the chain's indexers and threads start; done once per chain (META drc20_ticks:<key>).
+fn drc20_catch_up(node: &Node, p: &ChainParams, indexes: &[String]) {
+    use arcade_ledger::tokens::DRC20_EXTENDED_TICK_HEIGHT as AT;
+    if p.net != "doge" || !indexes.iter().any(|i| i == "tokens") {
+        return;
+    }
+    let flag = format!("drc20_ticks:{}", p.key);
+    if node.app.store.read(|r| r.get(arcade_app::META, flag.as_bytes())).ok().flatten().is_some() {
+        return;
+    }
+    let done = |how: &str| {
+        let _ = node.app.store.write(|w| w.put(arcade_app::META, flag.as_bytes(), how.as_bytes()));
+    };
+    let c = p.chain_no;
+    let read_to = node.chain.indexed_to(c, arcade_chaindb::ixord::INDEXER).ok().flatten();
+    let Some(tip) = node.chain.tip(c).ok().flatten() else { return done("no tip") };
+    if read_to.is_none_or(|h| h < AT) || tip.height < AT {
+        return done("nothing read past the height");
+    }
+    let back = tip.height - (AT - 1);
+    if back >= arcade_chaindb::db::UNDO_DEPTH {
+        let _ = node.app.event("index", &format!("tokens: DRC-20 ticks of 1 to 6 bytes count from block {AT}; this arcade read {back} blocks past it             under the 4-byte rule, deeper than a wind-back reaches. They count from here on; to read that stretch again, remove and add the             tokens index (arcade chain index remove {k} tokens, then add): the ord index is rebuilt.", k = p.key));
+        return done("too deep");
+    }
+    let t0 = std::time::Instant::now();
+    let mut h = tip.height;
+    while h >= AT {
+        match node.chain.disconnect_tip(c) {
+            Ok(t) => h = t.height,
+            Err(e) => {
+                let _ = node.app.event("index", &format!("tokens: winding {} back to block {} for DRC-20's 1 to 6 byte ticks stopped at {h}: {e}", p.name, AT - 1));
+                break;
+            }
+        }
+    }
+    let _ = node.app.event("index", &format!("tokens: DRC-20 ticks of 1 to 6 bytes count from block {AT}: {} wound back {} blocks to {h} in {:.1} s;         they connect again with the rule in force", p.name, tip.height - h, t0.elapsed().as_secs_f64()));
+    done(&format!("wound back from {} to {h}", tip.height));
 }
 
 // ---------------- one install at a time (Martin): the others wait in a queue ----------------
