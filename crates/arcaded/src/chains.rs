@@ -176,6 +176,22 @@ fn dunes_starts_over(node: &Node, p: &ChainParams) {
     }
 }
 
+/// DRC-20's long ticks (1 to 6 bytes, Dogecoin from block 6,495,900; arcade_ledger::tokens::DRC20_LONG_TICKS_FROM):
+/// an ord index that read past that height under the 4-byte rule reads the stretch again for them, once, before
+/// it runs again (arcade_ledger::tokens::catch_up_long_ticks).
+fn long_ticks_catch_up(node: &Node, p: &ChainParams, tok_groups: Option<Vec<u8>>) {
+    let t = std::time::Instant::now();
+    match arcade_ledger::tokens::catch_up_long_ticks(&node.chain, p, tok_groups) {
+        Ok(Some(r)) => {
+            let _ = node.app.event("chains", &format!(
+                "{}: DRC-20 ticks of 1 to 6 bytes count from block {}; the ord index had read to block {} without them, so that stretch was read again for them: {} operations ({} transfers moved since), {} inscriptions not here to read, in {:.1} s",
+                p.name, arcade_ledger::tokens::long_ticks_from(p).unwrap_or(0), r.upto, r.ops, r.moved, r.missing, t.elapsed().as_secs_f64()));
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("chains: {}: reading DRC-20 long ticks again: {e}", p.name),
+    }
+}
+
 fn register_shared(node: &Node, p: &'static ChainParams, indexes: &[String], share: &Value) -> Result<(), String> {
     let c = p.chain_no;
     for ix in indexes {
@@ -191,6 +207,9 @@ fn register_shared(node: &Node, p: &'static ChainParams, indexes: &[String], sha
             "ord" => {
                 let riders: Vec<&str> = indexes.iter().map(|s| s.as_str()).filter(|i| is_rider(i)).collect();
                 node.chain.remove_indexer(c, "ord.v1");
+                if riders.contains(&"tokens") {
+                    long_ticks_catch_up(node, p, crate::shares::groups_of(&share["tok"]));
+                }
                 node.chain.add_indexer(c, Arc::new(OrdIndexer::shared(&riders, crate::shares::groups_of(&share["ord"]), crate::shares::groups_of(&share["tok"]))))
             }
             _ => Ok(()),
