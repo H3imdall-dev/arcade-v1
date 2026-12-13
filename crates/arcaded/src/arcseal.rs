@@ -977,8 +977,10 @@ pub fn set_aside(node: &Node, net: &Net, r: &Replica) -> Result<PathBuf, String>
 /// everything, as before). Rules version 10's canonical re-seal sets aside every raw block replica it replaces, so
 /// without a cap the folder grows by the size of all of them (150 GB and more on a Dogecoin arcade).
 pub const QUARANTINE_CAP_GB: u64 = 20;
-/// A set-aside replica is kept at least this long whatever the cap, so a fresh one can still be looked at.
-pub const QUARANTINE_MIN_AGE_SECS: u64 = 3600;
+/// A set-aside replica is kept at least this long whatever the cap: longer than the deepest reorg the chain takes
+/// (REORG_LIMIT blocks at BLOCK_SECONDS, about 4.2 hours), so a reorg that registers it again finds it still here.
+pub const QUARANTINE_MIN_AGE_SECS: u64 = 6 * 3600;
+const _: () = assert!(QUARANTINE_MIN_AGE_SECS > arcade_arc::params::REORG_LIMIT * arcade_arc::params::BLOCK_SECONDS);
 
 /// The quarantine cap now, in bytes (decimal GB, as drives are sold and `df -H` shows them; None: no cap).
 pub fn quarantine_cap() -> Option<u64> {
@@ -1093,7 +1095,7 @@ pub fn quarantine_round(node: &Node, net: &Net, registered: &dyn Fn(&Hash) -> bo
     }
     let left = p.before - p.freed;
     if left > cap && p.kept_registered + p.kept_other > 0 {
-        eprintln!("arc: quarantine still {:.1} GB, over its {} GB cap: kept {} still registered on the chain, {} not a sealed replica, {} set aside under an hour ago", left as f64 / 1e9, cap / 1_000_000_000, p.kept_registered, p.kept_other, p.kept_young);
+        eprintln!("arc: quarantine still {:.1} GB, over its {} GB cap: kept {} still registered on the chain, {} not a sealed replica, {} set aside under 6 hours ago", left as f64 / 1e9, cap / 1_000_000_000, p.kept_registered, p.kept_other, p.kept_young);
     }
 }
 

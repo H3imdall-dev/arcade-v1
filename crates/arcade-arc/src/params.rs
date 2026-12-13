@@ -169,7 +169,7 @@ pub const RULES_V10_HEIGHT: u64 = 15_000;
 /// The testnet height rules version 11 ([`rules_v11`]) starts at (CONSENSUS, Martin 2026-12-12: set ahead of the tip
 /// in the release that ships it). An arcade that doesn't know version 11 (before v0.1.227) stops at this block. Not
 /// next to an epoch's end. [`TESTNET`]'s schedule reads it; nothing else names the number. Mainnet: no version 11.
-pub const RULES_V11_HEIGHT: u64 = 16_300;
+pub const RULES_V11_HEIGHT: u64 = 16_700;
 
 /// Whether rules version 4 applies to the block at `height` (testnet only so far; the height is set in the release
 /// that ships it, about a day ahead): Shibacoin, Bellscoin, Luckycoin and Junkcoin listed and the
