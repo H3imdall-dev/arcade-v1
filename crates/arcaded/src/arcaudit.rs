@@ -85,7 +85,15 @@ pub fn round(node: &Node, net: &Net, reg: &Registry, tip: u64) {
         return;
     }
     for p in picks {
-        let Some((segment, _, _)) = reg.replica(&p.replica) else { continue };
+        let Some((segment, _, _)) = reg.replica(&p.replica) else {
+            // The chain removed the replica (a superseded or delisted listing) after it was picked: it takes no answer
+            // for it. From rules version 11 a superseded one's pick goes with it; before, or for another removal, the
+            // turn counts it as missed.
+            if p.commit.is_none() && tip >= p.at && tip < p.at + params::ANSWER_WINDOW {
+                note(p.at, &p.replica, "the chain no longer has this replica: the audit can't be answered".into());
+            }
+            continue;
+        };
         let Some(r) = mine.iter().find(|r| r.segment == segment) else {
             if p.commit.is_none() && tip >= p.at && tip < p.at + params::ANSWER_WINDOW {
                 note(p.at, &p.replica, "the sealed copy isn't here: the audit will be missed".into());

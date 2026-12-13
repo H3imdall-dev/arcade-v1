@@ -264,9 +264,15 @@ fn watch(node: &Node) -> Result<(), String> {
                 // Ours is the listed root in canonical form, but held here only in raw form (sealed before rules
                 // version 10): sealed again in canonical form, the raw replica of the same heights set aside.
                 if l.canon && adopt_due(&l.id) {
-                    match reseal_canonical(node, &net, p, &l.entry, &l.id) {
-                        Ok(true) => eprintln!("arc: {} blocks {first}..={last}: sealed again in canonical form (rules version 10)", p.name),
-                        Ok(false) => {}
+                    match reseal_canonical(node, &net, &reg, p, &l.entry, &l.id) {
+                        Ok(Resealed { sealed, raw_kept }) => {
+                            if sealed {
+                                eprintln!("arc: {} blocks {first}..={last}: sealed again in canonical form (rules version 10)", p.name);
+                            }
+                            if raw_kept {
+                                continue; // looked at again next round, until the chain lets the raw replica go
+                            }
+                        }
                         Err(why) => {
                             eprintln!("arc: {} blocks {first}..={last}: not sealed in canonical form yet: {why}", p.name);
                             continue;
@@ -625,18 +631,37 @@ fn adopt_listed(node: &Node, net: &arcade_arc::params::Net, p: &'static arcade_c
 /// From one holder: the proof that the segment holds a header that isn't the source chain's, if it does.
 /// `kind`: the units the listing's root is over (crate::arcseg::listed_kind: canonical merge-mined blocks from rules
 /// version 10).
+/// What [`reseal_canonical`] did: whether it sealed the canonical form, and whether a raw replica of exactly those
+/// heights is still kept because the chain still has it registered.
+struct Resealed {
+    sealed: bool,
+    raw_kept: bool,
+}
+
 /// Rules version 10 (docs/ARC-ROOTS.md): a canonical listing whose root this arcade makes, held here only in raw form
 /// (a replica of the same heights sealed before the version, or a segment open across it): sealed again in canonical
-/// form from this arcade's own blocks (seal_with), and the raw replica of exactly those heights set aside (moved to
-/// quarantine/, never deleted). Whether it sealed one.
-fn reseal_canonical(node: &Node, net: &arcade_arc::params::Net, p: &'static arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash) -> Result<bool, String> {
+/// form from this arcade's own blocks (seal_with). The raw replica of exactly those heights is set aside (moved to
+/// quarantine/, never deleted) only once the chain no longer has it registered: until then an audit may pick it, and
+/// it must be here to answer (the_wizard, testnet block 15,796: set aside while registered, picked, missed).
+fn reseal_canonical(node: &Node, net: &arcade_arc::params::Net, reg: &arcade_arc::registry::Registry, p: &'static arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash) -> Result<Resealed, String> {
     let mine = crate::arcseal::replicas(node, net);
-    if mine.iter().any(|r| r.segment == *seg) {
-        return Ok(false);
-    }
+    let me = node.identity.verifying_key().to_bytes();
     let covered = |r: &crate::arcseal::Replica| r.chain == p.key && r.family == segment::FAMILY_BLOCKS && !r.canon && r.first <= e.last && e.first <= r.last;
+    // The raw replica of exactly these heights: set aside if the chain let it go, else kept (whether it is kept).
+    let settle_raw = |mine: &[crate::arcseal::Replica]| -> Result<bool, String> {
+        let Some(raw) = mine.iter().find(|x| covered(x) && x.first == e.first && x.last == e.last) else { return Ok(false) };
+        if reg.registered(&block::replica_id(net, &raw.segment, &me)) {
+            return Ok(true);
+        }
+        let aside = crate::arcseal::set_aside(node, net, raw)?;
+        eprintln!("arc: {} {}..={}: the raw form, no longer registered, set aside in {}", p.name, raw.first, raw.last, aside.display());
+        Ok(false)
+    };
+    if mine.iter().any(|r| r.segment == *seg) {
+        return Ok(Resealed { sealed: false, raw_kept: settle_raw(&mine)? });
+    }
     if !mine.iter().any(covered) {
-        return Ok(false); // nothing of those heights sealed here: the sealing run takes them in canonical form
+        return Ok(Resealed { sealed: false, raw_kept: false }); // nothing of those heights sealed here: the sealing run takes them in canonical form
     }
     if crate::arcseal::sealing().is_some() {
         return Err("a segment is being sealed: next round".into());
@@ -644,11 +669,12 @@ fn reseal_canonical(node: &Node, net: &arcade_arc::params::Net, p: &'static arca
     let r = crate::arcseal::seal_with(node, net, p, segment::FAMILY_BLOCKS, *seg, e.first, e.last, e.bytes, e.root, true, &mut |h| {
         crate::arcseg::unit_bytes(node, p, crate::arcseg::UNIT_CANON, h as u32).ok_or_else(|| format!("block {h} isn't here"))
     })?;
-    if let Some(raw) = mine.iter().find(|x| covered(x) && x.first == e.first && x.last == e.last) {
-        let aside = crate::arcseal::set_aside(node, net, raw)?;
-        eprintln!("arc: {} {}..={}: sealed in canonical form ({}); the raw form set aside in {}", p.name, r.first, r.last, hex::encode(&r.segment[..8]), aside.display());
+    eprintln!("arc: {} {}..={}: sealed in canonical form ({})", p.name, r.first, r.last, hex::encode(&r.segment[..8]));
+    let raw_kept = settle_raw(&mine)?;
+    if raw_kept {
+        eprintln!("arc: {} {}..={}: the raw form stays while the chain has it registered (an audit may pick it)", p.name, e.first, e.last);
     }
-    Ok(true)
+    Ok(Resealed { sealed: true, raw_kept })
 }
 
 fn investigate(node: &Node, p: &arcade_chain::params::ChainParams, e: &arcade_arc::block::CatalogEntry, seg: &Hash, peer: &str, kind: u8) -> Option<BadHeader> {
