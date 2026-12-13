@@ -92,6 +92,28 @@ mod tests {
         assert!(s.contains("window.__TAURI__ ?") && s.contains("\"/rpc\""), "common.js falls back to /rpc outside the app");
     }
 
+    /// Messages' "Send a tip" (2026-12-12) is in the window the app and /ui/ both show: the box under the
+    /// conversation's head, a quote first (the Wallet's own wallet.send with send: false, its fee shown), and
+    /// the tip sent only from "Send tip", with one client_ref so a retry never pays twice. No new kind of message:
+    /// the note to them is left in the message box for an ordinary Send.
+    #[test]
+    fn messages_tip_quotes_then_sends_through_the_wallet() {
+        let html = String::from_utf8_lossy(file("index.html").unwrap().1).into_owned();
+        let js = String::from_utf8_lossy(file("messages.js").unwrap().1).into_owned();
+        let head = html.find("id=\"mx-head\"").expect("conversation head");
+        let tip = html.find("id=\"mx-tip\"").expect("tip box in the window");
+        assert!(head < tip && tip < html.find("id=\"mx-thread\"").unwrap(), "the tip box sits under the conversation's head");
+        assert!(js.contains("\"Send a tip\"") && js.contains("openTip(peer, w)"), "a Send a tip button in the conversation");
+        let quote = js.find("api(\"wallet.send\", { ...args, send: false })").expect("quoted first, nothing signed");
+        let send = js.find("api(\"wallet.send\", { ...q.args, send: true })").expect("sent from Send tip");
+        assert!(quote < send);
+        assert!(js.contains("client_ref: `ui-tip-"), "one client_ref per tip");
+        assert!(!js.contains("\"msg.tip\""), "no new message kind");
+        for cmd in ["wallet.send", "chains.list"] {
+            assert!(crate::commands::find(cmd).is_some(), "{cmd} is on /rpc too");
+        }
+    }
+
     /// Every command the window names is one /rpc takes (crate::commands), or the browser would
     /// lack what the app has. A name like "a.b" in the window's scripts that arcaded answers on
     /// its socket must be listed.
