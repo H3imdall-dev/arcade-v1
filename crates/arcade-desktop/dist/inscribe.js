@@ -1258,12 +1258,16 @@ const INSC = (() => {
 
   // The review of a batch of text inscriptions (DRC-20 and Names): one is priced, the batch is that times the count;
   // Inscribe asks once more, then puts them in the queue.
-  async function textReview(box, items, verb, k = "doge") {
+  // job: a token mint batch (same body each time) goes as one node mint job (ord.mint_job): one coin split off for the
+  // whole job, the mints 12 at a time from it, the rest of the wallet left free.
+  async function textReview(box, items, verb, k = "doge", job = null) {
     box.hidden = false;
     box.replaceChildren(h("p", { class: "insc-hint" }, "Working out the cost…"));
     try {
       const q = await api("ord.inscribe_estimate", { chain: k, data: b64(enc(items[0].text)), encoding: "base64", contenttype: TEXT, to: items[0].to || undefined });
       const each = Number(q.total || 0), total = each * items.length;
+      // What the job splits off (crate::mintjob::need_for): every mint, a tenth more, and one mint more.
+      const jobNeed = job ? each * items.length + Math.floor(each * items.length / 10) + each : 0;
       const f = await freeOf(k);
       // Short only when the whole wallet is known; a part known and too small can't tell (more may be there).
       const short = !!f && f.all && f.sum < total, unsure = !!f && !f.all && f.sum < total;
@@ -1271,12 +1275,23 @@ const INSC = (() => {
       const go = h("button", { class: "primary", disabled: short }, verb);
       go.onclick = () => {
         if (go.dataset.sure !== "1") { go.dataset.sure = "1"; go.textContent = `Yes, ${verb.toLowerCase()} on ${CHAINS[k]} for ${coins(total, k)}${real ? " (real coins)" : ""}`; return; }
+        if (job) {
+          go.disabled = true;
+          api("ord.mint_job", { chain: k, data: b64(enc(items[0].text)), encoding: "base64", contenttype: TEXT, to: items.map((it) => it.to || ""), count: items.length, name: job.name })
+            .then(() => {
+              box.replaceChildren(h("p", { class: "msg ok" }, `Started: ${coins(jobNeed, k)} is being split off for these ${items.length} mints. They go out 12 at a time once a block holds it; the rest of your wallet stays free. Follow it under Jobs.`));
+              st.jobsTab = "current";
+            })
+            .catch((e) => { go.disabled = false; box.append(h("p", { class: "msg bad" }, e.message)); });
+          return;
+        }
         st.queue.push(...items.map((it) => ({ name: it.name, type: TEXT, bytes: enc(it.text), data: b64(enc(it.text)), pic: null, chain: k, to: it.to || "", claim: it.claim, nonce: it.nonce, fast: true, added: performance.now() + Math.random() })));
         box.replaceChildren(h("p", { class: "msg ok" }, `Started: ${items.length} going out. Follow them under Jobs; keep this window open until every one has started.`));
         run();
       };
       const rows = [["Inscriptions", String(items.length)], ["Network fees", coins(Number(q.fee || 0) * items.length, k)],
         [`The coin each one sits on (${items.length} ×)`, coins(Number(q.postage || 0) * items.length, k)], ["Total", coins(total, k)]];
+      if (job) rows.push(["Split off for this job (the rest comes back)", coins(jobNeed, k)]);
       if (f) rows.push(["In your wallet", freeText(f, k)]);
       box.replaceChildren(
         h("div", { class: "k" }, "Review"),
@@ -1408,7 +1423,7 @@ const INSC = (() => {
         // nonce (this batch's id and its place in it). A retry of one sends the same nonce and finishes that one.
         const batch = `drc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
         for (const w of wallets) for (let i = 0; i < n; i++) items.push({ name: `${PU} mint · ${tickS} (${items.length + 1} of ${N})`, text, to: w, nonce: `${batch}-${items.length}` });
-        textReview(review, items, `Mint ${N}`, k);
+        textReview(review, items, `Mint ${N}`, k, { name: `${PU} mint · ${tickS}` });
       };
       pick.hidden = false; requestAnimationFrame(() => pick.scrollIntoView({ block: "nearest", behavior: "smooth" }));
       pick.replaceChildren(h("div", { class: "k" }, `Mint ${tickS}`),
@@ -1745,6 +1760,26 @@ const INSC = (() => {
   }
 
   // Dune jobs for the Jobs view (dunes.jobs), as cards: "Dune etched · NAME", "Dune mint · NAME (n of N)".
+  // Token mint jobs (ord.mint_jobs): one card each, filling as its mints go out and into blocks, with Stop while it runs.
+  async function mintJobCards() {
+    let jobs = [];
+    try { jobs = ((await api("ord.mint_jobs", { chain: st.chain })).jobs || []); } catch { return { cards: [], ids: [] }; }
+    const ids = jobs.flatMap((j) => j.ids || []);
+    const cards = jobs.filter((j) => j.active).map((j) => {
+      const total = Number(j.count || 1), conf = Number(j.confirmed || 0), sent = Number(j.started || 0);
+      const stop = h("button", { onclick: async () => {
+        if (stop.dataset.sure !== "1") { stop.dataset.sure = "1"; stop.textContent = "Stop this job? Click again"; return; }
+        try { const r = await api("ord.mint_job_stop", { id: j.id }); say("insc-jmsg", r.note || "Stopped."); } catch (e) { say("insc-jmsg", e.message, true); }
+        refresh();
+      } }, "Stop mint");
+      return h("div", { class: "card insc-job" },
+        h("div", { class: "insc-jhead" }, h("strong", {}, `${j.name || "Mint"} · ${sent} of ${total}`), h("span", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${conf} in blocks`)),
+        h("div", { class: "insc-bar" }, h("i", { class: "m", style: `width:${100 * conf / total}%` }), h("i", { class: "s", style: `width:${100 * Math.max(0, sent - conf) / total}%` })),
+        h("div", { class: "insc-hint" }, j.note || ""),
+        h("div", { class: "row" }, stop));
+    });
+    return { cards, ids };
+  }
   async function duneJobCards(open) {
     if (st.chain !== "doge") return [];
     let jobs = [];
@@ -1755,7 +1790,15 @@ const INSC = (() => {
       return h("div", { class: "card insc-job" },
         h("div", { class: "insc-jhead" }, h("strong", {}, title), h("span", { class: "insc-hint" }, `Dogecoin · ${j.dune || ""}`)),
         h("div", { class: "insc-bar" }, h("i", { class: "m", style: `width:${100 * conf / total}%` }), h("i", { class: "s", style: `width:${100 * Math.max(0, sent - conf) / total}%` })),
-        h("div", { class: "insc-hint" }, j.state || ""));
+        h("div", { class: "insc-hint" }, j.state || ""),
+        j.kind === "dune-mint" && j.done !== true && j.stopped !== true ? h("div", { class: "row" }, (() => {
+          const b = h("button", { onclick: async () => {
+            if (b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = "Stop this job? Click again"; return; }
+            try { const r = await api("dunes.job_stop", { id: j.id }); say("insc-jmsg", r.note || "Stopped."); } catch (e) { say("insc-jmsg", e.message, true); }
+            refresh();
+          } }, "Stop mint");
+          return b;
+        })()) : "");
     });
   }
 
@@ -1917,13 +1960,23 @@ const INSC = (() => {
     const all = await mine();
     // waiting: going out; retrying: its last try failed and the arcade tries again on its own; refused: the network
     // refused it for good, so it only waits to be stopped (its locked coins come back); sent: all out, not all in blocks.
-    const open = all.filter((j) => ["waiting", "retrying", "refused", "sent"].includes(j.state));
+    const mints = await mintJobCards();
+    // A mint job's own inscriptions show on its card, not one by one.
+    const inJob = new Set(mints.ids);
+    const open = all.filter((j) => ["waiting", "retrying", "refused", "sent"].includes(j.state) && !inJob.has(j.id));
     const queued = st.queue.filter((f) => f.chain === st.chain);
     const dunes = await duneJobCards(true);
+    // Files still to start: one card that fills as they start (no list of names).
+    const qCard = queued.length ? h("div", { class: "card insc-job" },
+      h("div", { class: "insc-jhead" }, h("strong", {}, `${queued.length} waiting to start`), h("span", { class: "insc-hint" }, pickedName())),
+      h("div", { class: "insc-bar" }, h("i", { class: "s", style: `width:${100 * (1 - queued.length / Math.max(queued.length, st.queueBig || queued.length))}%` })),
+      h("div", { class: "insc-hint" }, "They start one after another; keep this window open until every one has.")) : "";
+    if (!queued.length) st.queueBig = 0; else st.queueBig = Math.max(st.queueBig || 0, queued.length);
     box.replaceChildren(tabs,
-      queued.length ? h("p", { class: "note" }, `${queued.length} file${queued.length === 1 ? "" : "s"} waiting to start: ${queued.map((f) => f.name).join(", ")}`) : "",
+      qCard,
+      ...mints.cards,
       ...dunes,
-      open.length || dunes.length ? "" : h("p", { class: "insc-hint" }, `Nothing is going out on ${pickedName()} now. Finished jobs are under Completed jobs.`),
+      open.length || dunes.length || mints.cards.length || queued.length ? "" : h("p", { class: "insc-hint" }, `Nothing is going out on ${pickedName()} now. Finished jobs are under Completed jobs.`),
       ...open.map((j) => {
         const sent = Number(j.sent || 0), total = Number(j.total || 1), mined = Number(j.in_blocks || 0);
         const stop = h("button", { class: j.state === "refused" ? "primary" : "", onclick: async () => {
