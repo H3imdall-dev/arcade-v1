@@ -175,7 +175,8 @@ main:has(#explorer.on) { max-width: 1240px; }
 .x-ins:hover { border-color: var(--accent); }
 .x-thumb, .x-big { aspect-ratio: 1; max-width: 100%; display: grid; place-items: center; background: var(--panel-2); overflow: hidden; position: relative; }
 .x-big { border: 1px solid var(--line); border-radius: 14px; }
-.x-thumb.pic, .x-big.pic { aspect-ratio: auto; display: block; background: none; align-self: start; }
+/* width: 100% so a small picture still fills its tile (in a tile's flex column, align-self: start alone shrank the box to the picture's own pixels). */
+.x-thumb.pic, .x-big.pic { aspect-ratio: auto; display: block; background: none; align-self: start; width: 100%; }
 .x-thumb.pic img, .x-big.pic img { height: auto; display: block; }
 .x-big.pic img { max-height: 75vh; }
 /* A thumbnail keeps its picture's shape, but a tall narrow one stops at 320px, and one not loaded yet holds a row's height. */
