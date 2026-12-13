@@ -956,7 +956,8 @@ pub struct Open {
 }
 
 /// A replica of ours replaced by another of the same heights (crate::arcfraud::adopt_listed): its folder is moved to
-/// <arc>/quarantine/ (never deleted), and the replica list is read again.
+/// <arc>/quarantine/, and the replica list is read again. Kept there until the quarantine cap needs the room and the
+/// chain no longer holds it (prune_quarantine).
 pub fn set_aside(node: &Node, net: &Net, r: &Replica) -> Result<PathBuf, String> {
     let q = arc_dir(node, net).join("quarantine");
     std::fs::create_dir_all(&q).map_err(|e| format!("{}: {e}", q.display()))?;
@@ -970,6 +971,130 @@ pub fn set_aside(node: &Node, net: &Net, r: &Replica) -> Result<PathBuf, String>
     rename_retrying(&r.dir, &to, MOVE_TRIES, &mut fs_rename).map_err(|e| format!("setting {} aside: {e}", r.dir.display()))?;
     forget_cache();
     Ok(to)
+}
+
+/// The most the quarantine folder keeps of set-aside replicas, unless ARCADE_QUARANTINE_CAP_GB says otherwise (0: keep
+/// everything, as before). Rules version 10's canonical re-seal sets aside every raw block replica it replaces, so
+/// without a cap the folder grows by the size of all of them (150 GB and more on a Dogecoin arcade).
+pub const QUARANTINE_CAP_GB: u64 = 20;
+/// A set-aside replica is kept at least this long whatever the cap, so a fresh one can still be looked at.
+pub const QUARANTINE_MIN_AGE_SECS: u64 = 3600;
+
+/// The quarantine cap now, in bytes (decimal GB, as drives are sold and `df -H` shows them; None: no cap).
+pub fn quarantine_cap() -> Option<u64> {
+    let gb = std::env::var("ARCADE_QUARANTINE_CAP_GB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(QUARANTINE_CAP_GB);
+    (gb > 0).then(|| gb.saturating_mul(1_000_000_000))
+}
+
+/// What one quarantine pass did.
+#[derive(Debug, Default, PartialEq)]
+pub struct QuarantinePass {
+    /// Bytes in quarantine/ before the pass.
+    pub before: u64,
+    /// The folders deleted (names) and the bytes they held.
+    pub deleted: Vec<String>,
+    pub freed: u64,
+    /// Folders kept that the cap alone would have deleted: still registered on the chain, too young, or not a sealed
+    /// replica (an open segment set aside, whose plain heights may be needed: crate::arcseg).
+    pub kept_registered: usize,
+    pub kept_young: usize,
+    pub kept_other: usize,
+}
+
+fn dir_bytes(d: &Path) -> u64 {
+    std::fs::read_dir(d).map(|it| it.flatten().map(|e| match e.metadata() {
+        Ok(m) if m.is_dir() => dir_bytes(&e.path()),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }).sum()).unwrap_or(0)
+}
+
+/// When a quarantine folder was set aside: the time in its name (<name>-<unix>[-n]), else its modification time.
+fn set_aside_at(d: &Path, name: &str) -> u64 {
+    let mut parts = name.rsplit('-');
+    let last = parts.next().and_then(|x| x.parse::<u64>().ok());
+    let before = parts.next().and_then(|x| x.parse::<u64>().ok());
+    // "-<unix>-<n>": the time is the part before the counter (a counter is small, a time is not).
+    match (last, before) {
+        (Some(n), Some(t)) if n < 1_000_000 && t > 1_000_000_000 => t,
+        (Some(t), _) if t > 1_000_000_000 => t,
+        _ => d.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_secs()),
+    }
+}
+
+/// Keep <arc>/quarantine/ under `cap` bytes: the oldest set-aside **sealed replicas** go first, and only those that
+/// can never be needed again: a replica.json naming its segment, a replica id (`replica_id(segment)`, this arcade's)
+/// that `registered` says the chain no longer holds, and set aside at least `min_age` seconds before `now`. Nothing
+/// else is touched: a folder without a replica.json (an open segment set aside, whose plain heights may still be
+/// needed) or a replica the chain still has registered stays whatever its size. Audits and serving read only
+/// sealed/, so what goes here changes neither; a replica the chain dropped earns nothing and is asked for nothing.
+pub fn prune_quarantine(arc: &Path, cap: u64, now: u64, min_age: u64, replica_id: &dyn Fn(&Hash) -> Hash, registered: &dyn Fn(&Hash) -> bool) -> QuarantinePass {
+    let q = arc.join("quarantine");
+    let mut pass = QuarantinePass::default();
+    let Ok(rd) = std::fs::read_dir(&q) else { return pass };
+    // (set aside at, name, bytes, segment if it is a sealed replica)
+    let mut all: Vec<(u64, String, u64, Option<Hash>)> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let bytes = dir_bytes(&p);
+        let seg = std::fs::read(p.join("replica.json")).ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["segment"].as_str().and_then(|h| hex::decode(h).ok()))
+            .and_then(|b| <Hash>::try_from(b.as_slice()).ok());
+        all.push((set_aside_at(&p, &name), name, bytes, seg));
+    }
+    pass.before = all.iter().map(|a| a.2).sum();
+    if pass.before <= cap {
+        return pass;
+    }
+    all.sort();
+    let mut total = pass.before;
+    for (at, name, bytes, seg) in all {
+        if total <= cap {
+            break;
+        }
+        let Some(seg) = seg else {
+            pass.kept_other += 1;
+            continue;
+        };
+        if registered(&replica_id(&seg)) {
+            pass.kept_registered += 1;
+            continue;
+        }
+        if now < at.saturating_add(min_age) {
+            pass.kept_young += 1;
+            continue;
+        }
+        match std::fs::remove_dir_all(q.join(&name)) {
+            Ok(()) => {
+                total = total.saturating_sub(bytes);
+                pass.freed += bytes;
+                pass.deleted.push(name);
+            }
+            Err(e) => eprintln!("arc: quarantine: {name} couldn't be deleted: {e}"),
+        }
+    }
+    pass
+}
+
+/// One quarantine pass for this arcade (the "arc quarantine" thread, crate::arcsvc), with the cap, the chain's
+/// registered replicas and this arcade's key. Logged when it deleted something or kept more than the cap.
+pub fn quarantine_round(node: &Node, net: &Net, registered: &dyn Fn(&Hash) -> bool) {
+    let Some(cap) = quarantine_cap() else { return };
+    let me = node.identity.verifying_key().to_bytes();
+    let rid = |seg: &Hash| arcade_arc::block::replica_id(net, seg, &me);
+    let p = prune_quarantine(&arc_dir(node, net), cap, arcade_app::now(), QUARANTINE_MIN_AGE_SECS, &rid, registered);
+    if !p.deleted.is_empty() {
+        eprintln!("arc: quarantine over {} GB ({:.1} GB): deleted {} set-aside replica(s) the chain no longer holds ({:.1} GB freed)", cap / 1_000_000_000, p.before as f64 / 1e9, p.deleted.len(), p.freed as f64 / 1e9);
+    }
+    let left = p.before - p.freed;
+    if left > cap && p.kept_registered + p.kept_other > 0 {
+        eprintln!("arc: quarantine still {:.1} GB, over its {} GB cap: kept {} still registered on the chain, {} not a sealed replica, {} set aside under an hour ago", left as f64 / 1e9, cap / 1_000_000_000, p.kept_registered, p.kept_other, p.kept_young);
+    }
 }
 
 /// <home>/arc/<net>: open/, sealed/ and quarantine/ are under it.
@@ -1451,6 +1576,61 @@ mod tests {
     }
 
     use super::*;
+
+    fn qdir(root: &Path, name: &str, seg: Option<u8>, bytes: usize) {
+        let d = root.join("quarantine").join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("sealed.bin"), vec![7u8; bytes]).unwrap();
+        if let Some(b) = seg {
+            std::fs::write(d.join("replica.json"), format!(r#"{{"segment":"{}","first":0,"last":9}}"#, hex::encode([b; 32]))).unwrap();
+        }
+    }
+
+    /// The quarantine cap: oldest first, only sealed replicas the chain no longer holds and set aside over an hour
+    /// ago; an open segment set aside, a replica still registered and a fresh one stay; under the cap nothing goes.
+    #[test]
+    fn the_quarantine_keeps_under_its_cap_without_what_may_still_be_needed() {
+        let root = std::env::temp_dir().join(format!("arcseal-quar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let now = 1_797_200_000u64;
+        // Oldest to newest: an open segment (no replica.json), a registered replica, three dropped ones, a fresh one.
+        qdir(&root, &format!("pep-0-{}", now - 90_000), None, 400);
+        qdir(&root, &format!("{}-{}", "aa", now - 80_000), Some(1), 300);
+        qdir(&root, &format!("{}-{}", "bb", now - 70_000), Some(2), 300);
+        qdir(&root, &format!("{}-{}-1", "cc", now - 60_000), Some(3), 300);
+        qdir(&root, &format!("{}-{}", "dd", now - 50_000), Some(4), 300);
+        qdir(&root, &format!("{}-{}", "ee", now - 60), Some(5), 300);
+        let rid = |seg: &Hash| { let mut h = *seg; h[0] ^= 0xff; h };
+        let reg = |id: &Hash| id[1] == 1; // segment 1's replica is still registered
+        let cap = 1_200;
+        // Under the cap: nothing.
+        let p = prune_quarantine(&root, 10_000, now, 3600, &rid, &reg);
+        assert!(p.deleted.is_empty() && p.before >= 2_200, "{p:?}");
+        // Over it: the open segment and the registered replica stay; the oldest dropped ones go until it fits.
+        let p = prune_quarantine(&root, cap, now, 3600, &rid, &reg);
+        assert_eq!(p.deleted, vec![format!("bb-{}", now - 70_000), format!("cc-{}-1", now - 60_000), format!("dd-{}", now - 50_000)], "{p:?}");
+        assert_eq!((p.kept_other, p.kept_registered), (1, 1), "{p:?}");
+        assert!(root.join("quarantine").join(format!("pep-0-{}", now - 90_000)).exists());
+        assert!(root.join("quarantine").join(format!("aa-{}", now - 80_000)).exists());
+        assert!(root.join("quarantine").join(format!("ee-{}", now - 60)).exists());
+        // Still over a smaller cap: the fresh one waits for its hour, then goes.
+        let p = prune_quarantine(&root, 100, now, 3600, &rid, &reg);
+        assert!(p.deleted.is_empty() && p.kept_young == 1, "{p:?}");
+        let p = prune_quarantine(&root, 100, now + 3600, 3600, &rid, &reg);
+        assert_eq!(p.deleted, vec![format!("ee-{}", now - 60)], "{p:?}");
+        // A missing quarantine folder is no error.
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(prune_quarantine(&root, 0, now, 0, &rid, &reg), QuarantinePass::default());
+    }
+
+    #[test]
+    fn a_quarantine_folders_time_comes_from_its_name() {
+        let d = std::env::temp_dir();
+        assert_eq!(set_aside_at(&d, "b9e4cd3c-1797037624"), 1797037624);
+        assert_eq!(set_aside_at(&d, "b9e4cd3c-1797037624-2"), 1797037624);
+        assert_eq!(set_aside_at(&d, "pep-0-1797017207"), 1797017207);
+        assert!(set_aside_at(&d, "replica") > 0); // its modification time
+    }
 
     /// A block reads back from a sealed segment through its table row, unsealing only its leaves.
     #[test]
