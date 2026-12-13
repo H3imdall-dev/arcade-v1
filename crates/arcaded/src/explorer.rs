@@ -1214,24 +1214,29 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                 return Err("a tick is at most 32 characters".into());
             }
             let open = req["open"] == true;
+            // `bytes`: only ticks of that many bytes as deployed (DRC-20's 1 to 6 byte ticks; the Token Minter's
+            // All 1 2 3 4 5 6 buttons).
+            let bytes = req["bytes"].as_u64().filter(|b| (1..=32).contains(b)).map(|b| b as usize);
             let pre = KeyBuf::new().u16(x.c()).bytes(q.as_bytes()).done();
-            // With `open` the closed ones are skipped, so read further (bounded) to fill the page.
-            let scan = if open { (off + want).saturating_mul(20).min(20_000) } else { off + want };
-            // Newest first (by deploy inscription number) when listing them all; a tick search (q), open mints and
-            // order "name" stay alphabetical.
-            let newest = q.is_empty() && !open && req["order"] != "name";
+            // With `open` or `bytes` the others are skipped, so read further (bounded) to fill the page.
+            let scan = if open || bytes.is_some() { (off + want).saturating_mul(20).min(20_000) } else { off + want };
+            // Newest first (by deploy inscription number) when listing them all; a tick search (q), open mints, a
+            // length and order "name" stay alphabetical.
+            let newest = q.is_empty() && !open && bytes.is_none() && req["order"] != "name";
             // `rows` is this page's rows, already past `off` either way (for open mints, `off` counts open ones).
             let rows: Vec<(Vec<u8>, Vec<u8>)> = if newest {
                 newest_page(&x, tokens::TICK, pre.clone(), num_tick, off, want)
             } else {
                 let all = x.node.chain.store(x.c()).read(|r| r.scan_prefix_limit(tokens::TICK, &pre, scan)).map_err(e)?;
-                all.into_iter().filter(|(_, v)| {
-                    if !open {
+                all.into_iter().filter(|(k, v)| {
+                    if !open && bytes.is_none() {
                         return true;
                     }
                     let v: Value = serde_json::from_slice(v).unwrap_or(Value::Null);
+                    // A tick's length as deployed (`shown`), not as folded into the key.
+                    let len = v["shown"].as_str().map(str::len).unwrap_or(k.len().saturating_sub(2));
                     let big = |k: &str| v[k].as_str().and_then(|x| x.parse::<u128>().ok()).unwrap_or(0);
-                    big("minted") < big("supply")
+                    (!open || big("minted") < big("supply")) && bytes.is_none_or(|b| len == b)
                 }).skip(off).collect()
             };
             Ok(json!({"protocol": tokens::protocol(x.p).map(|t| t.0).unwrap_or("tokens"), "total": tokens::tick_count(&x.node.chain, x.c()),
@@ -3107,6 +3112,17 @@ mod tests {
         assert_eq!(ticks(json!({"n": 10, "q": "a"})), ["aaaa", "abcd"]);
         assert_eq!(ticks(json!({"n": 1, "q": "a", "offset": 1})), ["abcd"]);
         assert_eq!(ticks(json!({"n": 1, "open": true, "offset": 2})), ["bbbb"], "open mints page alphabetically, the offset counting open ones");
+        // DRC-20's 1 to 6 byte ticks: `bytes` lists one length, by the tick as deployed.
+        t.node.chain.store(c).write(|w| {
+            for (tick, shown, n) in [("dog", "DOG", 120u64), ("dogex", "DogeX", 121), ("ðð", "ÐÐ", 122)] {
+                w.put(tokens::TICK, &KeyBuf::new().u16(c).bytes(tick.as_bytes()).done(), json!({"n": n, "shown": shown, "supply": "2", "minted": "1"}).to_string().as_bytes())?;
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(ticks(json!({"n": 10, "bytes": 3})), ["dog"]);
+        assert_eq!(ticks(json!({"n": 10, "bytes": 5})), ["dogex"]);
+        assert_eq!(ticks(json!({"n": 10, "bytes": 4, "open": true})), ["aaaa", "abcd", "bbbb", "ðð"], "ÐÐ is 4 bytes as deployed");
+        assert_eq!(ticks(json!({"n": 10, "bytes": 6})), Vec::<String>::new());
         let sum = handle_here(&t.node, "explorer.summary", &json!({}), false).unwrap();
         assert_eq!(sum["tokens"][0]["tick"], "bbbb", "the overview shows the newest tokens too");
         assert_eq!(sum["name_rows"][0]["name"], "zebra.doge", "the overview shows the newest names too");
