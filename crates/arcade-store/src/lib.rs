@@ -11,14 +11,16 @@
 
 pub mod key;
 mod stream;
+pub mod vlog;
 
 pub use stream::Streaming;
+pub use vlog::VLog;
 
 use libmdbx::{
     Database, DatabaseOptions, Mode, NoWriteMap, ReadWriteOptions, SyncMode, TableFlags,
     Transaction, WriteFlags, RO, RW,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use key::KeyBuf;
 
@@ -122,6 +124,8 @@ pub struct Store {
     id: usize,
     /// The file, as the process's memory map lists it (crate::stream).
     path: std::path::PathBuf,
+    /// Block bodies kept in flat files beside the file (crate::vlog), when this file uses them.
+    vlog: Option<VLog>,
 }
 
 /// libmdbx's page-operation counters (see [`Store::page_ops`]).
@@ -179,6 +183,13 @@ impl Store {
     /// commit: safe against the program crashing, while a power cut can lose the last commits.
     /// Right for a database that can be rebuilt (chain.mdbx), never for arcade.mdbx.
     pub fn open_sync(path: impl AsRef<Path>, schema: &'static Schema, durable: bool) -> Result<Store> {
+        Self::open_bodies(path, schema, durable, None)
+    }
+
+    /// Like [`Store::open_sync`], choosing whether a chain file keeps its block bodies in flat files
+    /// (crate::vlog): `None` follows `ARCADE_FLAT_BODIES`, `Some(None)` beside the file, `Some(Some(dir))`
+    /// in that folder. A file that already uses body files keeps using them either way.
+    pub fn open_bodies(path: impl AsRef<Path>, schema: &'static Schema, durable: bool, bodies: Option<Option<PathBuf>>) -> Result<Store> {
         let opts = DatabaseOptions {
             max_tables: Some(schema.tables.len() as u64 + 1 + ADDON_TABLE_SLOTS),
             max_readers: Some(MAX_READERS),
@@ -206,7 +217,9 @@ impl Store {
         if rc != 0 {
             return Err(StoreError::Other(format!("mdbx: setting page splits failed ({rc})")));
         }
-        let store = Store { db, schema, id: next_id(), path: std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf()) };
+        let canon = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
+        let vlog = vlog_setup(&db, &canon, schema, false, bodies)?;
+        let store = Store { db, schema, id: next_id(), path: canon, vlog };
         store.init()?;
         Ok(store)
     }
@@ -222,7 +235,9 @@ impl Store {
             ..Default::default()
         };
         let db = Database::open_with_options(path.as_ref(), opts)?;
-        let store = Store { db, schema, id: next_id(), path: std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf()) };
+        let canon = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
+        let vlog = vlog_setup(&db, &canon, schema, true, None)?;
+        let store = Store { db, schema, id: next_id(), path: canon, vlog };
         let txn = store.db.begin_ro_txn()?;
         let meta = txn.open_table(Some(META))?;
         let name: Option<Vec<u8>> = txn.get(&meta, META_SCHEMA)?;
@@ -282,7 +297,7 @@ impl Store {
                 .iter()
                 .find(|m| m.to == to)
                 .ok_or(StoreError::MissingMigration(to))?;
-            let w = WriteTxn { txn: self.db.begin_rw_txn()?, schema: self.schema, id: self.id };
+            let w = self.begin_write()?;
             // Tables declared now but missing in the file are created before the migration runs.
             for t in self.schema.tables {
                 w.txn.create_table(Some(t.name), flags(t))?;
@@ -291,7 +306,7 @@ impl Store {
             let meta = w.txn.open_table(Some(META))?;
             w.txn.put(&meta, META_VERSION, to.to_be_bytes(), WriteFlags::UPSERT)?;
             drop(meta);
-            w.txn.commit()?;
+            w.commit()?;
             ver = to;
         }
         // Tables declared by this version but missing from an older file (added without a
@@ -326,15 +341,15 @@ impl Store {
     }
 
     pub fn read<T>(&self, f: impl FnOnce(&ReadTxn) -> Result<T>) -> Result<T> {
-        let r = ReadTxn { txn: self.db.begin_ro_txn()?, schema: self.schema, id: self.id };
+        let r = ReadTxn { txn: self.db.begin_ro_txn()?, schema: self.schema, id: self.id, vlog: self.vlog.as_ref() };
         f(&r)
     }
 
     /// Run `f` in a write transaction. Commits if `f` returns Ok, aborts otherwise.
     pub fn write<T>(&self, f: impl FnOnce(&WriteTxn) -> Result<T>) -> Result<T> {
-        let w = WriteTxn { txn: self.db.begin_rw_txn()?, schema: self.schema, id: self.id };
+        let w = self.begin_write()?;
         let out = f(&w)?;
-        w.txn.commit()?;
+        w.commit()?;
         Ok(out)
     }
 
@@ -348,7 +363,13 @@ impl Store {
     /// A write transaction committed by hand ([`WriteTxn::commit`]); dropped uncommitted,
     /// it is aborted. For copies too big for one transaction.
     pub fn begin_write(&self) -> Result<WriteTxn<'_>> {
-        Ok(WriteTxn { txn: self.db.begin_rw_txn()?, schema: self.schema, id: self.id })
+        let vlog = self.vlog.as_ref();
+        Ok(WriteTxn { txn: self.db.begin_rw_txn()?, schema: self.schema, id: self.id, vlog, guard: Guard { vlog, armed: std::cell::Cell::new(true) } })
+    }
+
+    /// The flat body files this database uses, if any (crate::vlog).
+    pub fn vlog(&self) -> Option<&VLog> {
+        self.vlog.as_ref()
     }
 
     /// Add-on tables present in this file, with whether each is a dup table.
@@ -440,9 +461,19 @@ impl Store {
     pub fn compact_copy(&self, dest: impl AsRef<Path>) -> Result<()> {
         let c = std::ffi::CString::new(dest.as_ref().as_os_str().as_encoded_bytes())
             .map_err(|_| StoreError::Other("bad path".into()))?;
+        if let Some(v) = &self.vlog {
+            if !v.default_dir {
+                return Err(StoreError::Other("copying a database whose body files are in another folder isn't supported yet".into()));
+            }
+        }
         let rc = unsafe { mdbx_sys::mdbx_env_copy(self.db.ptr().0, c.as_ptr(), mdbx_sys::MDBX_CP_COMPACT as _) };
         if rc != 0 {
             return Err(StoreError::Other(format!("mdbx_env_copy failed: {rc}")));
+        }
+        // After the snapshot: the files only grow past what it points at, and the copy's first
+        // open cuts off anything past its recorded end.
+        if let Some(v) = &self.vlog {
+            v.copy_to(&vlog::default_dir(dest.as_ref()))?;
         }
         Ok(())
     }
@@ -480,7 +511,20 @@ macro_rules! read_methods {
         pub fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
             check(self.schema, table)?;
             let t = self.txn.open_table(Some(table))?;
-            Ok(self.txn.get(&t, key)?)
+            let v: Option<Vec<u8>> = self.txn.get(&t, key)?;
+            v.map(|v| self.res(table, v)).transpose()
+        }
+
+        /// A row's value as stored, or the bytes its body-file pointer stands for (crate::vlog).
+        fn res(&self, table: &str, v: Vec<u8>) -> Result<Vec<u8>> {
+            match self.vlog {
+                Some(l) if vlog::is_ptr(&v) && vlog::TABLES.contains(&table) => l.resolve(table, &v),
+                _ => Ok(v),
+            }
+        }
+
+        fn stored_len(&self, table: &str, v: &[u8]) -> usize {
+            if self.vlog.is_some() && vlog::is_ptr(v) && vlog::TABLES.contains(&table) { vlog::ptr_len(v) as usize } else { v.len() }
         }
 
         pub fn contains(&self, table: &str, key: &[u8]) -> Result<bool> {
@@ -508,7 +552,7 @@ macro_rules! read_methods {
                 if !k.starts_with(prefix) || out.len() >= limit {
                     break;
                 }
-                out.push((k, v));
+                out.push((k, self.res(table, v)?));
                 cur = c.next()?;
             }
             Ok(out)
@@ -539,7 +583,7 @@ macro_rules! read_methods {
                     return Ok((rows, bytes, None));
                 }
                 rows += 1;
-                bytes += (k.len() + v.len()) as u64;
+                bytes += (k.len() + self.stored_len(table, &v)) as u64;
                 if rows as usize >= limit {
                     last = Some(k.to_vec());
                     break;
@@ -572,7 +616,7 @@ macro_rules! read_methods {
                 if !k.starts_with(prefix) || out.len() >= limit {
                     break;
                 }
-                out.push((k, v));
+                out.push((k, self.res(table, v)?));
                 cur = c.next()?;
             }
             Ok(out)
@@ -587,7 +631,15 @@ macro_rules! read_methods {
             let mut c = self.txn.cursor(&t)?;
             let mut cur: Option<(std::borrow::Cow<[u8]>, std::borrow::Cow<[u8]>)> = c.set_range(prefix)?;
             while let Some((k, v)) = cur {
-                if !k.starts_with(prefix) || !f(&k, &v)? {
+                if !k.starts_with(prefix) {
+                    break;
+                }
+                let go = if self.vlog.is_some() && vlog::is_ptr(&v) && vlog::TABLES.contains(&table) {
+                    f(&k, &self.res(table, v.to_vec())?)?
+                } else {
+                    f(&k, &v)?
+                };
+                if !go {
                     break;
                 }
                 cur = c.next()?;
@@ -615,7 +667,7 @@ macro_rules! read_methods {
                     }
                 }
             };
-            Ok(found.filter(|(k, _)| k.starts_with(prefix)))
+            found.filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| Ok((k, self.res(table, v)?))).transpose()
         }
     };
 }
@@ -624,6 +676,7 @@ pub struct ReadTxn<'db> {
     txn: Transaction<'db, RO, NoWriteMap>,
     schema: &'static Schema,
     id: usize,
+    vlog: Option<&'db VLog>,
 }
 
 impl ReadTxn<'_> {
@@ -634,6 +687,63 @@ pub struct WriteTxn<'db> {
     txn: Transaction<'db, RW, NoWriteMap>,
     schema: &'static Schema,
     id: usize,
+    vlog: Option<&'db VLog>,
+    /// Cuts this transaction's body bytes off again unless it commits.
+    guard: Guard<'db>,
+}
+
+struct Guard<'db> {
+    vlog: Option<&'db VLog>,
+    armed: std::cell::Cell<bool>,
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        if let (true, Some(v)) = (self.armed.get(), self.vlog) {
+            v.rollback();
+        }
+    }
+}
+
+/// Open the body files of a database that uses them, or start them for a chain file when
+/// `ARCADE_FLAT_BODIES` is set (`1`: beside the file; a folder: `<folder>/<chain folder name>`).
+fn vlog_setup(db: &Database<NoWriteMap>, path: &Path, schema: &Schema, read_only: bool, want: Option<Option<PathBuf>>) -> Result<Option<VLog>> {
+    if !schema.tables.iter().any(|t| vlog::TABLES.contains(&t.name)) {
+        return Ok(None);
+    }
+    let (end, dir) = {
+        let txn = db.begin_ro_txn()?;
+        match txn.open_table(Some(META)) {
+            Ok(meta) => {
+                let end: Option<Vec<u8>> = txn.get(&meta, vlog::END_KEY)?;
+                let dir: Option<Vec<u8>> = txn.get(&meta, vlog::DIR_KEY)?;
+                (end.and_then(|b| vlog::decode_end(&b)), dir.map(|d| PathBuf::from(String::from_utf8_lossy(&d).into_owned())))
+            }
+            Err(_) => (None, None),
+        }
+    };
+    if let Some(end) = end {
+        let default = dir.is_none();
+        let dir = dir.unwrap_or_else(|| vlog::default_dir(path));
+        return Ok(Some(VLog::open(dir, default, Some(end), read_only)?));
+    }
+    if read_only {
+        return Ok(None);
+    }
+    if let Some(want) = want {
+        return Ok(Some(match want {
+            None => VLog::open(vlog::default_dir(path), true, None, false)?,
+            Some(d) => VLog::open(d, false, None, false)?,
+        }));
+    }
+    match std::env::var("ARCADE_FLAT_BODIES").ok().filter(|v| !v.is_empty() && v != "0") {
+        None => Ok(None),
+        Some(v) if v == "1" => Ok(Some(VLog::open(vlog::default_dir(path), true, None, false)?)),
+        Some(v) => {
+            let name = path.parent().and_then(|p| p.file_name()).map(|n| n.to_os_string()).unwrap_or_else(|| "chain".into());
+            Ok(Some(VLog::open(PathBuf::from(v).join(name), false, None, false)?))
+        }
+    }
 }
 
 impl WriteTxn<'_> {
@@ -642,6 +752,8 @@ impl WriteTxn<'_> {
     /// Insert or replace (for dup tables: add `value` to the key's set).
     pub fn put(&self, table: &str, key: &[u8], value: &[u8]) -> Result<()> {
         check(self.schema, table)?;
+        let p = self.body(table, value)?;
+        let value = p.as_ref().map_or(value, |p| &p[..]);
         let t = self.txn.open_table(Some(table))?;
         self.txn.put(&t, key, value, WriteFlags::UPSERT)?;
         Ok(())
@@ -651,6 +763,8 @@ impl WriteTxn<'_> {
     /// filled and never split). Falls back to an ordinary put for a key that isn't past the end.
     pub fn append(&self, table: &str, key: &[u8], value: &[u8]) -> Result<()> {
         check(self.schema, table)?;
+        let p = self.body(table, value)?;
+        let value = p.as_ref().map_or(value, |p| &p[..]);
         let t = self.txn.open_table(Some(table))?;
         match self.txn.put(&t, key, value, WriteFlags::APPEND) {
             Ok(()) => Ok(()),
@@ -676,9 +790,34 @@ impl WriteTxn<'_> {
         }
     }
 
-    /// Commit a transaction from [`Store::begin_write`].
+    /// A long value of a body table goes to the body files; the pointer to keep instead.
+    fn body(&self, table: &str, value: &[u8]) -> Result<Option<[u8; vlog::PTR_LEN]>> {
+        match self.vlog {
+            Some(l) if VLog::applies(table, value) => Ok(Some(l.append(value)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Commit a transaction from [`Store::begin_write`]. With body files: the bodies first (written
+    /// and synced), then the pointers and the log's new end in one mdbx commit.
     pub fn commit(self) -> Result<()> {
-        self.txn.commit()?;
+        let WriteTxn { txn, vlog, guard, .. } = self;
+        if let Some(v) = vlog {
+            if let Some(end) = v.prepare_commit()? {
+                let meta = txn.open_table(Some(META))?;
+                txn.put(&meta, vlog::END_KEY, vlog::encode_end(end), WriteFlags::UPSERT)?;
+                if !v.default_dir {
+                    txn.put(&meta, vlog::DIR_KEY, v.dir().as_os_str().as_encoded_bytes(), WriteFlags::UPSERT)?;
+                }
+                drop(meta);
+                txn.commit()?;
+                v.committed(end);
+                guard.armed.set(false);
+                return Ok(());
+            }
+        }
+        txn.commit()?;
+        guard.armed.set(false);
         Ok(())
     }
 
@@ -686,6 +825,13 @@ impl WriteTxn<'_> {
     pub fn insert_new(&self, table: &str, key: &[u8], value: &[u8]) -> Result<bool> {
         check(self.schema, table)?;
         let t = self.txn.open_table(Some(table))?;
+        if self.vlog.is_some() && VLog::applies(table, value) {
+            if self.txn.get::<Vec<u8>>(&t, key)?.is_some() {
+                return Ok(false);
+            }
+            self.put(table, key, value)?;
+            return Ok(true);
+        }
         match self.txn.put(&t, key, value, WriteFlags::NO_OVERWRITE) {
             Ok(()) => Ok(true),
             Err(libmdbx::Error::KeyExist) => Ok(false),
@@ -911,5 +1057,191 @@ mod tests {
         let s = Store::open(&p, &SCHEMA_V1).unwrap();
         assert_eq!(s.read(|r| r.get("t.v1.a", b"k")).unwrap(), Some(b"v".to_vec()));
         assert!(p.is_file(), "single-file database");
+    }
+}
+
+#[cfg(test)]
+mod vlog_tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
+
+    static TABLES: &[TableDef] = &[TableDef::plain("core.v1.block_tx"), TableDef::plain("t.v1.other")];
+    static SCHEMA: Schema = Schema { name: "chain", version: 1, tables: TABLES, migrations: &[], max_size: 1 << 30 };
+    const T: &str = "core.v1.block_tx";
+
+    fn val(i: u32, len: usize) -> Vec<u8> {
+        (0..len).map(|j| (i as usize * 31 + j) as u8).collect()
+    }
+    fn dir_bytes(d: &Path) -> u64 {
+        std::fs::read_dir(d).unwrap().flatten().map(|e| e.metadata().unwrap().len()).sum()
+    }
+    fn open(p: &Path) -> Store {
+        Store::open_bodies(p, &SCHEMA, true, Some(None)).unwrap()
+    }
+
+    #[test]
+    fn long_values_move_out_and_read_back() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("chain.mdbx");
+        let s = open(&p);
+        s.write(|w| {
+            w.put(T, b"k1", &val(1, 10))?; // short: stays in the row
+            w.put(T, b"k2", &val(2, 500))?;
+            w.append(T, b"k3", &val(3, 300))?;
+            assert!(w.insert_new(T, b"k4", &val(4, 200))?);
+            assert!(!w.insert_new(T, b"k4", &val(5, 200))?);
+            w.put("t.v1.other", b"o", &val(6, 500))?; // not a body table
+            // Read back inside the same transaction (from the buffer).
+            assert_eq!(w.get(T, b"k2")?.unwrap(), val(2, 500));
+            Ok(())
+        })
+        .unwrap();
+        let bdir = vlog::default_dir(&std::fs::canonicalize(&p).unwrap());
+        assert_eq!(dir_bytes(&bdir), 500 + 300 + 200);
+        s.read(|r| {
+            assert_eq!(r.get(T, b"k1")?.unwrap(), val(1, 10));
+            assert_eq!(r.get(T, b"k4")?.unwrap(), val(4, 200));
+            let rows = r.scan_prefix(T, b"k")?;
+            assert_eq!(rows.iter().map(|(_, v)| v.len()).collect::<Vec<_>>(), vec![10, 500, 300, 200]);
+            assert_eq!(r.scan_after(T, b"k", Some(b"k2"), 10)?[0].1, val(3, 300));
+            assert_eq!(r.last_with_prefix(T, b"k")?.unwrap().1, val(4, 200));
+            let mut seen = Vec::new();
+            r.for_each_prefix(T, b"k", |_, v| {
+                seen.push(v.to_vec());
+                Ok(true)
+            })?;
+            assert_eq!(seen[1], val(2, 500));
+            let (rows, bytes, _) = r.sum_prefix(T, b"k", None, 100)?;
+            assert_eq!((rows, bytes), (4, 8 + 10 + 500 + 300 + 200));
+            assert_eq!(r.get("t.v1.other", b"o")?.unwrap(), val(6, 500));
+            Ok(())
+        })
+        .unwrap();
+        drop(s);
+        // Kept on reopen without asking, and read-only opens resolve too.
+        let s = Store::open(&p, &SCHEMA).unwrap();
+        assert!(s.vlog().is_some());
+        assert_eq!(s.read(|r| r.get(T, b"k3")).unwrap().unwrap(), val(3, 300));
+        drop(s);
+        let ro = Store::open_readonly(&p, &SCHEMA).unwrap();
+        assert_eq!(ro.read(|r| r.get(T, b"k2")).unwrap().unwrap(), val(2, 500));
+    }
+
+    #[test]
+    fn an_aborted_write_leaves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("chain.mdbx");
+        let s = open(&p);
+        s.write(|w| w.put(T, b"a", &val(1, 100))).unwrap();
+        let bdir = s.vlog().unwrap().dir().to_path_buf();
+        let r: Result<()> = s.write(|w| {
+            w.put(T, b"b", &val(2, 3000))?;
+            w.put(T, b"c", &val(3, 3000))?; // rolls into a second file (FILE_MAX 4096 in tests)
+            Err(StoreError::Other("no".into()))
+        });
+        assert!(r.is_err());
+        assert_eq!(dir_bytes(&bdir), 100);
+        assert_eq!(std::fs::read_dir(&bdir).unwrap().count(), 1);
+        assert!(s.read(|r| r.get(T, b"b")).unwrap().is_none());
+        // A begin_write dropped uncommitted rolls back too.
+        {
+            let w = s.begin_write().unwrap();
+            w.put(T, b"d", &val(4, 700)).unwrap();
+        }
+        assert_eq!(dir_bytes(&bdir), 100);
+        s.write(|w| w.put(T, b"e", &val(5, 100))).unwrap();
+        assert_eq!(s.read(|r| r.get(T, b"e")).unwrap().unwrap(), val(5, 100));
+        assert_eq!(s.read(|r| r.get(T, b"a")).unwrap().unwrap(), val(1, 100));
+    }
+
+    #[test]
+    fn a_crash_after_the_body_write_is_cut_off_on_open() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("chain.mdbx");
+        let s = open(&p);
+        s.write(|w| w.put(T, b"a", &val(1, 900))).unwrap();
+        let bdir = s.vlog().unwrap().dir().to_path_buf();
+        drop(s);
+        // Bytes that reached the file but whose commit never happened (and a stray later file).
+        let mut f = OpenOptions::new().append(true).open(bdir.join("00000001.dat")).unwrap();
+        f.write_all(&[7u8; 1234]).unwrap();
+        std::fs::write(bdir.join("00000002.dat"), [9u8; 50]).unwrap();
+        let s = Store::open(&p, &SCHEMA).unwrap();
+        assert_eq!(dir_bytes(&bdir), 900);
+        assert!(!bdir.join("00000002.dat").exists());
+        assert_eq!(s.read(|r| r.get(T, b"a")).unwrap().unwrap(), val(1, 900));
+        s.write(|w| w.put(T, b"b", &val(2, 900))).unwrap();
+        assert_eq!(s.read(|r| r.get(T, b"b")).unwrap().unwrap(), val(2, 900));
+    }
+
+    #[test]
+    fn files_shorter_than_the_database_says_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("chain.mdbx");
+        let s = open(&p);
+        s.write(|w| w.put(T, b"a", &val(1, 900))).unwrap();
+        let bdir = s.vlog().unwrap().dir().to_path_buf();
+        drop(s);
+        OpenOptions::new().write(true).open(bdir.join("00000001.dat")).unwrap().set_len(100).unwrap();
+        assert!(Store::open(&p, &SCHEMA).is_err());
+    }
+
+    #[test]
+    fn damaged_bytes_are_reported_not_served() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("chain.mdbx");
+        let s = open(&p);
+        s.write(|w| w.put(T, b"a", &val(1, 900))).unwrap();
+        let f = OpenOptions::new().write(true).open(s.vlog().unwrap().dir().join("00000001.dat")).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&f, &[0xaa], 10).unwrap();
+        assert!(s.read(|r| r.get(T, b"a")).is_err());
+    }
+
+    #[test]
+    fn many_files_reopen_and_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("chain.mdbx");
+        let s = open(&p);
+        for b in 0..5u32 {
+            s.write(|w| {
+                for i in 0..10u32 {
+                    w.put(T, &(b * 100 + i).to_be_bytes(), &val(b * 100 + i, 700 + i as usize))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        let bdir = s.vlog().unwrap().dir().to_path_buf();
+        assert!(std::fs::read_dir(&bdir).unwrap().count() > 5);
+        let check = |s: &Store| {
+            for b in 0..5u32 {
+                for i in 0..10u32 {
+                    let k = b * 100 + i;
+                    assert_eq!(s.read(|r| r.get(T, &k.to_be_bytes())).unwrap().unwrap(), val(k, 700 + i as usize));
+                }
+            }
+        };
+        check(&s);
+        let copy = d.path().join("copy.mdbx");
+        s.compact_copy(&copy).unwrap();
+        drop(s);
+        check(&Store::open(&p, &SCHEMA).unwrap());
+        check(&Store::open(&copy, &SCHEMA).unwrap());
+    }
+
+    #[test]
+    fn bodies_in_another_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let big = tempfile::tempdir().unwrap();
+        let p = d.path().join("chain.mdbx");
+        let s = Store::open_bodies(&p, &SCHEMA, false, Some(Some(big.path().join("ltc")))).unwrap();
+        s.write(|w| w.put(T, b"a", &val(1, 900))).unwrap();
+        assert_eq!(dir_bytes(&big.path().join("ltc")), 900);
+        assert!(s.compact_copy(d.path().join("copy.mdbx")).is_err());
+        drop(s);
+        let s = Store::open(&p, &SCHEMA).unwrap();
+        assert_eq!(s.vlog().unwrap().dir(), big.path().join("ltc"));
+        assert_eq!(s.read(|r| r.get(T, b"a")).unwrap().unwrap(), val(1, 900));
     }
 }
