@@ -80,6 +80,18 @@ fn frozen_key(p: &ChainParams) -> Vec<u8> {
 
 /// The coins frozen on chain `p`.
 pub fn frozen(node: &Node, p: &ChainParams) -> Vec<OutPoint> {
+    // Those frozen by hand, and the coins running mint jobs hold (crate::mintjob): no send takes either.
+    let mut v = frozen_by_hand(node, p);
+    for op in crate::mintjob::held(node, p) {
+        if !v.contains(&op) {
+            v.push(op);
+        }
+    }
+    v
+}
+
+/// The coins frozen by hand (wallet.freeze) only.
+fn frozen_by_hand(node: &Node, p: &ChainParams) -> Vec<OutPoint> {
     read_json(node, &frozen_key(p))
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default()
@@ -125,7 +137,7 @@ fn freeze_on(node: &Node, p: &ChainParams, ops: &[OutPoint], on: bool) -> R {
     if ops.is_empty() {
         return Err("coins required (a list of \"txid:vout\")".into());
     }
-    let mut list = frozen(node, p);
+    let mut list = frozen_by_hand(node, p);
     for op in ops {
         let at = list.iter().position(|x| x == op);
         match (on, at) {

@@ -942,7 +942,10 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             let ctype = s("contenttype").filter(|c| !c.is_empty()).unwrap_or_else(|| "text/plain;charset=utf-8".into());
             let chain = s("chain").filter(|c| !c.is_empty()).ok_or("chain required (doge, pep, peptest, dgb, flop, wjk, shic, ltc, ltctest)")?;
             // Litecoin only: metadata (any JSON, written as CBOR) and a metaprotocol.
-            let x = crate::doginals::Extra::of(&req);
+            let mut x = crate::doginals::Extra::of(&req);
+            if !req["coins"].is_null() {
+                x.coins = Some(crate::coinctl::parse_coins(&req["coins"])?);
+            }
             // `to`: an address, or an @tag whose holder's address on this chain it goes to (resolved once, here).
             let to = match s("to").filter(|t| !t.trim().is_empty()) {
                 Some(t) => Some(crate::coinsend::inscribe_to(node, crate::doginals::chain(node, &chain)?, &t)?),
@@ -962,6 +965,25 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "ord.inscribe_resume" => crate::doginals::resume(node, s("id").as_deref()),
         "ord.inscribe_list" => Ok(crate::doginals::list(node, req["limit"].as_u64(), req["offset"].as_u64(), req["chain"].as_str())),
         "ord.inscribe_cancel" => crate::doginals::cancel(node, &s("id").ok_or("id required")?),
+        "ord.mint_job" => {
+            use base64::Engine;
+            let data = req["data"].as_str().unwrap_or("");
+            let body = if req["encoding"] == "base64" { base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("data: {e}"))? } else { data.as_bytes().to_vec() };
+            if body.is_empty() {
+                return Err("data required: the mint's text".into());
+            }
+            let ctype = s("contenttype").filter(|c| !c.is_empty()).unwrap_or_else(|| "text/plain;charset=utf-8".into());
+            let chain = s("chain").filter(|c| !c.is_empty()).ok_or("chain required")?;
+            let to: Vec<String> = match &req["to"] {
+                Value::Array(a) => a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect(),
+                Value::String(t) if !t.trim().is_empty() => vec![t.clone()],
+                _ => Vec::new(),
+            };
+            let count = req["count"].as_u64().unwrap_or(1) as usize;
+            crate::mintjob::start(node, &chain, &ctype, &body, &to, count, s("name").as_deref())
+        }
+        "ord.mint_jobs" => Ok(crate::mintjob::list(node, req["chain"].as_str().filter(|c| !c.is_empty()))),
+        "ord.mint_job_stop" => crate::mintjob::stop(node, &s("id").ok_or("id required")?),
         "inscribe.resume" => crate::inscqueue::resume_req(node, req),
         "wallet.requests" => Ok(crate::walletsvc::requests(node, s("page").as_deref())),
         "wallet.preview" => crate::walletsvc::preview(node, &s("id").ok_or("id required")?),
@@ -1463,6 +1485,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "dunes.name_check" => crate::dunemint::name_check(node, req),
         "dunes.etch" => crate::dunemint::etch(node, req),
         "dunes.mint" => crate::dunemint::mint(node, req),
+        "dunes.job_stop" => crate::dunemint::job_stop(node, req),
         "dunes.jobs" => crate::dunemint::jobs(node, req),
         "ord.send" => crate::ordsend::send(node, s("chain").as_deref(), &s("inscription").ok_or("inscription required")?, &s("to").ok_or("to required")?, req["send"] == true, req["with_dunes"] == true),
         "swap.place" => crate::swaps::place(node, &req["give"], &req["get"], &req),
