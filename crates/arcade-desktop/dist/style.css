@@ -1115,3 +1115,12 @@ html[data-noinsc] [data-tab="inscribe"] { display: none !important; }
 #inscribe .green { color: var(--ok, #2e7d32); font-weight: 600; }
 /* Emoji: a colour emoji font first, over a theme's own font (which may have none). */
 #inscribe .insc-chip, #inscribe .insc-sym, #inscribe .insc-kind-i { font-family: "Segoe UI Emoji", "Noto Color Emoji", "Apple Color Emoji", "Twemoji Mozilla", "EmojiOne Color", sans-serif; }
+
+/* Options → Back up: the 12 words behind a box to click */
+.o-backup { margin: 10px 0; }
+.o-bk-btn { margin-right: 6px; }
+.o-bk-cover { display: block; width: 100%; min-height: 96px; margin: 10px 0; border: 2px dashed var(--line); border-radius: 10px; background: var(--panel-2, var(--panel)); color: var(--muted); font-weight: 600; cursor: pointer; }
+.o-bk-cover:hover { border-color: var(--accent); color: var(--ink); }
+.o-bk-words { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; margin: 10px 0; }
+.o-bk-word { display: flex; gap: 8px; align-items: baseline; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-family: ui-monospace, monospace; font-size: 15px; user-select: all; }
+.o-bk-word i { font-style: normal; color: var(--muted); font-size: 12px; min-width: 16px; }

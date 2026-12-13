@@ -443,6 +443,52 @@ function drawMesh(ov) {
 }
 
 // The accounts table (Wallet → Accounts, and Options); redrawn only when the list changes.
+// Options → Your arcade account → Back up: the account in use's 12 words, behind a box to click, with Copy and Close.
+// The words are asked of the arcade (wallet.phrase, local only) only when the box is clicked, kept nowhere but on the
+// screen, and cleared on Close or when another tab opens.
+function closeBackup() {
+  const p = $("o-backup");
+  if (!p) return;
+  p.replaceChildren();
+  p.hidden = true;
+}
+function openBackup() {
+  const p = $("o-backup");
+  if (!p) return;
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+  const close = el("button", "", "Close");
+  close.addEventListener("click", closeBackup);
+  const warn = el("p", "warn", "");
+  warn.append(el("b", "", "Your 12 words are your whole account. "), "Anyone who sees them can take every coin and your @handle, on every chain. Write them down on paper, in order, and keep it somewhere safe. Never type them into a website or send them to anyone: no one from Arcade will ever ask for them. Make sure nobody can see your screen.");
+  const box = el("button", "o-bk-cover", "Click to reveal your 12 words");
+  const words = el("div", "o-bk-words");
+  words.hidden = true;
+  const note = el("p", "opt", "");
+  const msgP = el("p", "msg", "");
+  const copy = el("button", "", "Copy");
+  copy.hidden = true;
+  let phrase = "";
+  box.addEventListener("click", async () => {
+    box.disabled = true;
+    try {
+      const r = await api("wallet.phrase");
+      phrase = String(r.phrase || "").trim();
+      const list = phrase.split(/\s+/).filter(Boolean);
+      words.replaceChildren(...list.map((w, i) => { const c = el("span", "o-bk-word"); c.append(el("i", "", String(i + 1)), w); return c; }));
+      words.hidden = false; box.hidden = true; copy.hidden = false;
+      if (r.paths_note) note.textContent = r.paths_note;
+    } catch (e) { box.disabled = false; msg(msgP, e.message, "bad"); }
+  });
+  copy.addEventListener("click", () => { if (phrase) copyText(phrase, copy); });
+  const row = el("div", "row");
+  row.append(copy, close);
+  p.replaceChildren(el("div", "k", "Back up this account"), warn, box, words, note, row, msgP);
+  p.hidden = false;
+  p.scrollIntoView({ block: "nearest" });
+}
+// Leaving Options clears the words from the screen.
+document.addEventListener("click", (e) => { const b = e.target.closest && e.target.closest("nav button[data-tab]"); if (b && b.dataset.tab !== "options") closeBackup(); });
+
 async function drawAccounts(tb = $("w-accs"), m = $("w-msg"), force = true) {
   const accs = await api("account.list").catch(() => []);
   const sig = JSON.stringify(accs);
@@ -455,6 +501,14 @@ async function drawAccounts(tb = $("w-accs"), m = $("w-msg"), force = true) {
       const td = document.createElement("td"); td.textContent = t; tr.append(td);
     }
     const td = document.createElement("td");
+    // Options, the account in use: Back up shows its 12 words, in the desktop app only (wallet.phrase is a local
+    // command: the web API never answers it, so a browser or another computer can't ask for them).
+    if (a.active && tb.id === "o-accs" && !IN_BROWSER) {
+      const k = document.createElement("button"); k.textContent = "Back up"; k.className = "o-bk-btn";
+      k.title = "See this account's 12 words, to write them down";
+      k.addEventListener("click", () => openBackup());
+      td.append(k);
+    }
     if (!a.active) {
       const u = document.createElement("button"); u.textContent = "Use";
       u.addEventListener("click", async () => {
