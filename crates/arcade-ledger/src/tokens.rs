@@ -30,7 +30,8 @@ const MAX_SUPPLY: u128 = u64::MAX as u128;
 pub fn protocol(p: &ChainParams) -> Option<(&'static str, bool)> {
     match p.net {
         "main" | "test" => Some(("prc-20", false)),
-        "doge" | "dogetest" => Some(("drc-20", false)),
+        // dogereg: a Dogecoin-shaped test chain (tests/tokens_long.rs).
+        "doge" | "dogetest" | "dogereg" => Some(("drc-20", false)),
         // DGB-20: DigiByte's DRC-20 under its own name ({"p":"dgb-20",...}, the notes on DigiByte since block
         // 20,673,796: deploys of digi, byte, frog and "digi " and their mints), so DRC-20 rules.
         "dgb" => Some(("dgb-20", false)),
@@ -105,16 +106,53 @@ pub enum Op {
     Transfer { tick: String, amt: String },
 }
 
-/// A tick's length: 4 bytes for PRC-20 and DRC-20; WJK-20 ticks are 1 to 16 characters
-/// (its deploys use 3 to 8: wojak, awojak, ananwojk, wjk, ...; Martin 2026-11-10).
-fn tick_ok(proto: &str, tick: &str) -> bool {
-    match proto {
-        "wjk-20" => (1..=16).contains(&tick.chars().count()),
-        _ => tick.len() == 4,
+/// DRC-20's extended ticks on Dogecoin (github.com/thedoginalsexplorer/drc-20 SPEC.md, its reference indexer's
+/// EXTENDED_TICK_ACTIVATION_HEIGHT; announced by DPAY 2026-12-12): a tick of 1, 2, 3, 5 or 6 bytes counts in an
+/// inscription from this block on; one at a lower height is not an operation at all. 4-byte ticks count as always.
+pub const DRC20_LONG_TICKS_FROM: u32 = 6_495_900;
+
+/// The block from which chain `p`'s DRC-20 reads ticks of 1 to 6 bytes; None where it never does.
+pub fn long_ticks_from(p: &ChainParams) -> Option<u32> {
+    match p.net {
+        "doge" => Some(DRC20_LONG_TICKS_FROM),
+        // The Dogecoin-shaped test chain (tests/tokens_long.rs).
+        "dogereg" => Some(5),
+        _ => None,
     }
 }
 
+/// Whether an inscription at `height` on chain `p` may name a DRC-20 tick of 1 to 6 bytes.
+pub fn long_ticks(p: &ChainParams, height: u32) -> bool {
+    long_ticks_from(p).is_some_and(|h| height >= h)
+}
+
+/// A tick's length: 4 bytes for PRC-20 and DRC-20; WJK-20 ticks are 1 to 16 characters
+/// (its deploys use 3 to 8: wojak, awojak, ananwojk, wjk, ...; Martin 2026-11-10). With `long` (DRC-20 on
+/// Dogecoin from [`DRC20_LONG_TICKS_FROM`]) a DRC-20 tick is 1 to 6 bytes as inscribed (counted before case
+/// folding) and holds no "|" (SPEC.md); a 4-byte one is read as before.
+fn tick_ok(proto: &str, long: bool, tick: &str) -> bool {
+    match proto {
+        "wjk-20" => (1..=16).contains(&tick.chars().count()),
+        _ if tick.len() == 4 => true,
+        "drc-20" if long => (1..=6).contains(&tick.len()) && !tick.contains('|'),
+        _ => false,
+    }
+}
+
+/// Whether a DRC-20 tick counts only under the long-tick rule: the ones an arcade on the 4-byte rule left out
+/// ([`catch_up_long_ticks`]).
+fn long_only(tick: &str) -> bool {
+    tick.len() != 4
+}
+
+/// [`token_op_at`] under the 4-byte rule.
 pub fn token_op(proto: &str, brc: bool, ctype: &str, body: &[u8]) -> Option<Op> {
+    token_op_at(proto, brc, false, ctype, body)
+}
+
+/// The token operation an inscription's body is, if any; `long`: DRC-20 ticks of 1 to 6 bytes count
+/// ([`long_ticks`] at the inscription's height).
+pub fn token_op_at(proto: &str, brc: bool, long: bool, ctype: &str, body: &[u8]) -> Option<Op> {
     let text = std::str::from_utf8(body).ok()?;
     if text.chars().count() < 40 && !brc {
         return None;
@@ -128,7 +166,7 @@ pub fn token_op(proto: &str, brc: bool, ctype: &str, body: &[u8]) -> Option<Op> 
         return None;
     }
     let tick = o.get("tick")?.as_str()?;
-    if !tick_ok(proto, tick) {
+    if !tick_ok(proto, long, tick) {
         return None;
     }
     let tick = tick.to_string();
@@ -269,7 +307,12 @@ impl OrdHook for TokensHook {
             return Ok(());
         }
         let Some((proto, brc)) = protocol(b.params) else { return Ok(()) };
-        match token_op(proto, brc, b.ctype, b.body) {
+        let long = long_ticks(b.params, b.height);
+        if long && l.get(crate::ord::STATE, &long_mark_key(c))?.is_none() {
+            // Read with the long-tick rule from here: never read again (catch_up_long_ticks).
+            l.put(crate::ord::STATE, &long_mark_key(c), &b.height.to_be_bytes())?;
+        }
+        match token_op_at(proto, brc, long, b.ctype, b.body) {
             Some(op) if self.groups.as_ref().is_none_or(|g| g.contains(&tick_group(op_tick(&op)))) => self.apply(l, c, b, owner, op),
             _ => Ok(()),
         }
@@ -324,6 +367,138 @@ pub fn balances(db: &ChainDb, c: u16, owner: &str) -> Vec<(String, String, Strin
 pub fn tick_count(db: &ChainDb, c: u16) -> u64 {
     // Counted with the cursor alone: no row is copied out.
     db.store(c).read(|r| r.sum_prefix(TICK, &KeyBuf::new().u16(c).done(), None, usize::MAX)).map(|(n, _, _)| n).unwrap_or(0)
+}
+
+// ---------------- long ticks on an index already past their height ----------------
+
+/// That an arcade's tokens rider has DRC-20's long ticks, in the ord state table (so it goes with the ord index,
+/// and with a copy of it): written by the rider at the first inscription it reads from [`long_ticks_from`] on, or by
+/// [`catch_up_long_ticks`] when it read the stretch again; the height (u32) where that happened. Without it an ord
+/// index past the height was read under the 4-byte rule.
+const LONG_MARK: &[u8] = b"tok-long";
+
+fn long_mark_key(c: u16) -> Vec<u8> {
+    KeyBuf::new().u16(c).bytes(LONG_MARK).done()
+}
+
+/// What [`catch_up_long_ticks`] did.
+#[derive(Debug, Default, PartialEq)]
+pub struct LongCatchUp {
+    /// The ord index's height when it ran (the stretch re-read ends there).
+    pub upto: u32,
+    /// Long-tick operations applied (deploys, mints, transfer notes).
+    pub ops: u64,
+    /// Transfer notes among them already moved by then, their move applied too.
+    pub moved: u64,
+    /// Inscriptions in the stretch whose record or bytes weren't here (Shared storage, a copied index): left out.
+    pub missing: u64,
+}
+
+/// An arcade whose ord index (with the tokens rider) already read past [`long_ticks_from`] under the 4-byte rule left
+/// out every DRC-20 operation on a 1-to-6-byte tick in that stretch. Before the ord index runs again, read the
+/// stretch's inscriptions for those operations alone, in block order (births by number; a transfer note's first
+/// move, when it is in the stretch, after the births of its block), and apply them as the rider would have. Done
+/// once: the mark records it (as the rider's own does on an index that reached the height with the rule). Nothing to
+/// do when the index hasn't reached the height. Call it with the ord indexer not registered (the stretch must not
+/// grow while it runs).
+pub fn catch_up_long_ticks(db: &ChainDb, p: &ChainParams, groups: Option<Vec<u8>>) -> Result<Option<LongCatchUp>> {
+    let c = p.chain_no;
+    let Some(from) = long_ticks_from(p) else { return Ok(None) };
+    let Some((proto, brc)) = protocol(p) else { return Ok(None) };
+    // No ord index yet, or one not there yet: the rider reads the long ticks itself as it gets there.
+    let Some(upto) = db.indexed_to(c, "ord.v1").ok().flatten().filter(|&h| h >= from) else { return Ok(None) };
+    if db.store(c).read(|r| r.get(crate::ord::STATE, &long_mark_key(c))).ok().flatten().is_some() {
+        return Ok(None);
+    }
+    let hook = TokensHook { groups };
+    let mut out = LongCatchUp { upto, ..Default::default() };
+    // The stretch's inscriptions: numbers down from the newest while their height is in it.
+    let next = crate::ord::count(db, c);
+    let tx_of = |h: &arcade_chain::Hash256| db.tx_raw(p, h).ok().flatten().and_then(|(raw, _)| arcade_chain::Tx::parse_with(&raw, &p.format).ok());
+    // (height, 0 = birth / 1 = first move, number) -> what to apply.
+    enum Ev {
+        Born { iid: [u8; 36], number: u64, height: u32, ctype: String, body: Vec<u8>, txid: arcade_chain::Hash256, landed: Option<String> },
+        Moved { iid: [u8; 36], from: arcade_chain::Hash256, txid: arcade_chain::Hash256, to: Option<String> },
+    }
+    let mut evs: Vec<((u32, u8, u64), Ev)> = Vec::new();
+    let mut n = next;
+    while n > 1 {
+        n -= 1;
+        let Some(iid) = db.ord_read(c, |o| o.num(n))? else { out.missing += 1; continue };
+        let Ok(iid) = <[u8; 36]>::try_from(iid.as_slice()) else { continue };
+        let Some(rec) = db.ord_read(c, |o| o.insc(&iid))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()) else {
+            out.missing += 1;
+            continue;
+        };
+        let h = rec["h"].as_u64().unwrap_or(0) as u32;
+        if h < from {
+            break;
+        }
+        if h > upto {
+            continue; // read by the rider itself
+        }
+        // As the rider: one piece, not a Dogecoin reinscription, text or JSON, small.
+        let ct = rec["ct"].as_str().unwrap_or("").to_string();
+        if rec["pieces"].as_u64().unwrap_or(1) != 1 || rec["re"].is_number() || rec["size"].as_u64().unwrap_or(0) > 4096
+            || !(ct.starts_with("text/plain") || ct.starts_with("application/json"))
+        {
+            continue;
+        }
+        let Ok(body) = crate::ord::body_of(p, &rec, &tx_of) else { out.missing += 1; continue };
+        let Some(op) = token_op_at(proto, brc, true, &ct, &body) else { continue };
+        if !long_only(op_tick(&op)) {
+            continue; // the 4-byte rule read it already
+        }
+        let Some(txid) = rec["txs"].get(0).and_then(|t| t.as_str()).and_then(|t| arcade_chain::Hash256::from_hex(t).ok()) else { continue };
+        let Some(reveal) = tx_of(&txid) else { out.missing += 1; continue };
+        // Where it landed: sat 0 of the reveal's first input, at the start of its first output with a value.
+        let landing = reveal.outputs.iter().position(|o| o.value > 0);
+        let landed = landing.map(|v| crate::ord::holder(p, &reveal.outputs[v].script_pubkey));
+        if let (Op::Transfer { .. }, Some(v)) = (&op, landing) {
+            // A transfer note's first move, if it is in the stretch: where offset 0 of that coin goes.
+            let op_out = arcade_chain::OutPoint { txid, vout: v as u32 };
+            if let Some((b, pos, vin)) = db.spender(p, &op_out).ok().flatten() {
+                let mh = db.block_height_of(c, b).ok().flatten().unwrap_or(u32::MAX);
+                if mh <= upto {
+                    let Some(spend) = db.tx_at(p, b, pos).ok().flatten() else { out.missing += 1; continue };
+                    let mut at = 0u64;
+                    for i in spend.inputs.iter().take(vin as usize) {
+                        at += tx_of(&i.prevout.txid).and_then(|t| t.outputs.get(i.prevout.vout as usize).map(|o| o.value)).unwrap_or(0);
+                    }
+                    let mut end = 0u64;
+                    let mut to = None;
+                    for o in &spend.outputs {
+                        end += o.value;
+                        if at < end {
+                            to = Some(crate::ord::holder(p, &o.script_pubkey));
+                            break;
+                        }
+                    }
+                    evs.push(((mh, 1, n), Ev::Moved { iid, from: txid, txid: spend.txid, to }));
+                }
+            }
+        }
+        evs.push(((h, 0, n), Ev::Born { iid, number: n, height: h, ctype: ct, body, txid, landed }));
+    }
+    evs.sort_by_key(|(k, _)| *k);
+    db.store(c).write(|w| {
+        let l = Logged::new(w);
+        for (_, ev) in &evs {
+            match ev {
+                Ev::Born { iid, number, height, ctype, body, txid, landed } => {
+                    let b = Born { params: p, iid, number: *number, height: *height, ctype, body, pieces: 1, txid, landed: landed.clone(), reinscription: false };
+                    hook.born(&l, c, &b)?;
+                    out.ops += 1;
+                }
+                Ev::Moved { iid, from, txid, to } => {
+                    hook.moved(&l, c, &Moved { params: p, iid, from_txid: from, txid, to: to.clone() })?;
+                    out.moved += 1;
+                }
+            }
+        }
+        w.put(crate::ord::STATE, &long_mark_key(c), &upto.to_be_bytes())
+    })?;
+    Ok(Some(out))
 }
 
 #[cfg(test)]

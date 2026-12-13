@@ -91,6 +91,8 @@ pub fn ord_start(p: &ChainParams) -> Option<u32> {
         "btctest" => 160_000,
         // Tests (ord-litecoin's and ord's regtests; a DigiByte-shaped chain read from its genesis).
         "ltcreg" | "btcreg" | "dgbreg" => 0,
+        // A Dogecoin-shaped test chain with DRC-20 (tests/tokens_long.rs).
+        "dogereg" => 0,
         _ => return None,
     })
 }
