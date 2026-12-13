@@ -831,6 +831,12 @@ fn find(node: &Node, id: &str) -> Option<Value> {
 }
 
 /// One inscription (its id "<txid>i0", journal key, or any of its txids), or every unfinished one.
+/// The ids of this arcade's inscriptions whose every transaction a block holds: one read of the journal (for a mint
+/// job's count in blocks, crate::mintjob).
+pub fn confirmed_ids(node: &Node) -> std::collections::HashSet<String> {
+    journals(node).into_iter().filter(|j| j["confirmed"] == true && j["stopped"] != true).filter_map(|j| j["id"].as_str().map(str::to_string)).collect()
+}
+
 pub fn status(node: &Node, id: Option<&str>) -> Result<Value, String> {
     match id.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(json!({"jobs": journals(node).iter().filter(|j| j["done"] != true).map(|j| view(node, j)).collect::<Vec<_>>()})),

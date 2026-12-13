@@ -1270,7 +1270,9 @@ const INSC = (() => {
       const jobNeed = job ? each * items.length + Math.floor(each * items.length / 10) + each : 0;
       const f = await freeOf(k);
       // Short only when the whole wallet is known; a part known and too small can't tell (more may be there).
-      const short = !!f && f.all && f.sum < total, unsure = !!f && !f.all && f.sum < total;
+      // A job needs its whole split free (every mint, the margin and one more), not only what the mints cost.
+      const needed = job ? jobNeed : total;
+      const short = !!f && f.all && f.sum < needed, unsure = !!f && !f.all && f.sum < needed;
       const real = realCoins(k);
       const go = h("button", { class: "primary", disabled: short }, verb);
       go.onclick = () => {
@@ -1764,8 +1766,9 @@ const INSC = (() => {
   async function mintJobCards() {
     let jobs = [];
     try { jobs = ((await api("ord.mint_jobs", { chain: st.chain })).jobs || []); } catch { return { cards: [], ids: [] }; }
-    const ids = jobs.flatMap((j) => j.ids || []);
-    const cards = jobs.filter((j) => j.active).map((j) => {
+    // A running job's mints show on its card, not one by one (a refused one still shows, with its own Stop).
+    const ids = jobs.filter((j) => j.active).flatMap((j) => [...(j.ids || []), ...(j.current ? [j.current] : [])]);
+    const cards = jobs.filter((j) => j.shown || j.active).map((j) => {
       const total = Number(j.count || 1), conf = Number(j.confirmed || 0), sent = Number(j.started || 0);
       const stop = h("button", { onclick: async () => {
         if (stop.dataset.sure !== "1") { stop.dataset.sure = "1"; stop.textContent = "Stop this job? Click again"; return; }
@@ -1775,8 +1778,9 @@ const INSC = (() => {
       return h("div", { class: "card insc-job" },
         h("div", { class: "insc-jhead" }, h("strong", {}, `${j.name || "Mint"} · ${sent} of ${total}`), h("span", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${conf} in blocks`)),
         h("div", { class: "insc-bar" }, h("i", { class: "m", style: `width:${100 * conf / total}%` }), h("i", { class: "s", style: `width:${100 * Math.max(0, sent - conf) / total}%` })),
-        h("div", { class: "insc-hint" }, j.note || ""),
-        h("div", { class: "row" }, stop));
+        h("div", { class: j.state === "failed" ? "insc-hint red" : "insc-hint" }, j.note || ""),
+        j.retrying ? h("div", { class: "insc-hint red" }, `Retrying: ${j.retrying}`) : "",
+        j.active ? h("div", { class: "row" }, stop) : "");
     });
     return { cards, ids };
   }
@@ -1963,7 +1967,7 @@ const INSC = (() => {
     const mints = await mintJobCards();
     // A mint job's own inscriptions show on its card, not one by one.
     const inJob = new Set(mints.ids);
-    const open = all.filter((j) => ["waiting", "retrying", "refused", "sent"].includes(j.state) && !inJob.has(j.id));
+    const open = all.filter((j) => ["waiting", "retrying", "refused", "sent"].includes(j.state) && !(inJob.has(j.id) && ["waiting", "sent"].includes(j.state)));
     const queued = st.queue.filter((f) => f.chain === st.chain);
     const dunes = await duneJobCards(true);
     // Files still to start: one card that fills as they start (no list of names).
