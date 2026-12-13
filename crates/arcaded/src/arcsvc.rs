@@ -2155,6 +2155,22 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
             })
             .map_err(|e| e.to_string())?;
     }
+    // The quarantine cap (crate::arcseal::prune_quarantine): set-aside replicas the chain no longer holds go, oldest
+    // first, once quarantine/ is over its cap (20 GB unless ARCADE_QUARANTINE_CAP_GB says; 0 keeps everything).
+    {
+        let (n, svc2) = (node.clone(), svc.clone());
+        std::thread::Builder::new()
+            .name("arc quarantine".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(600));
+                if svc2.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let reg = svc2.st.lock().unwrap().chain.storage().clone();
+                crate::arcseal::quarantine_round(&n, &svc2.net, &|id| reg.registered(id));
+            })
+            .map_err(|e| e.to_string())?;
+    }
     // The time keeper (crate::arckeep): one thread for the arcade's life, idle unless turned on.
     static KEEPER: std::sync::Once = std::sync::Once::new();
     KEEPER.call_once(|| {
