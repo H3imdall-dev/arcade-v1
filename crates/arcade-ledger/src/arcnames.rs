@@ -157,6 +157,33 @@ pub fn claim_name(ct: &str, body: &[u8]) -> Option<String> {
     name.ends_with(ENDING).then_some(name)
 }
 
+/// A .arcade name an Arcade inscription claims (inscnames, from v4): `label.arcade` as [`claim_name`] reads it, or one
+/// subname `sub.label.arcade` (the user's rule of 2026-12-13: a subname counts only while the wallet holding it also
+/// holds `label.arcade`; inscnames applies that). Read the same way as [`claim_name`], ASCII only, one label more.
+pub fn insc_claim_name(ct: &str, body: &[u8]) -> Option<String> {
+    if let Some(name) = claim_name(ct, body) {
+        return Some(name);
+    }
+    if !ct.is_ascii() {
+        return None;
+    }
+    let (kind, raw) = names::name_claim(ct, body)?;
+    if !raw.is_ascii() {
+        return None;
+    }
+    let raw = raw.to_ascii_lowercase();
+    let (sub, rest) = raw.split_once('.')?;
+    let parent = names::normalise("spec", kind, rest)?;
+    (parent.ends_with(ENDING) && names::spec_label(sub)).then(|| format!("{sub}.{parent}"))
+}
+
+/// The parent of a subname (`docs.frog.arcade` → `frog.arcade`); none for a name of one label.
+pub fn parent_name(name: &str) -> Option<&str> {
+    let rest = name.strip_suffix(ENDING)?;
+    let (sub, parent_label) = rest.split_once('.')?;
+    (!parent_label.contains('.')).then(|| &name[sub.len() + 1..])
+}
+
 /// A site record of a .arcade name an inline item's body makes, if any: sites.rs `parse`, the name as written ASCII
 /// only (as [`claim_name`]).
 pub fn record_of(body: &[u8]) -> Option<sites::Record> {
@@ -559,6 +586,23 @@ pub fn names_of(db: &ChainDb, c: u16, address: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_arcade_inscription_may_claim_one_subname() {
+        // A name of one label reads as claim_name reads it; one more label is a subname; claim_name still refuses it.
+        assert_eq!(insc_claim_name("text/plain", b"frog.arcade").as_deref(), Some("frog.arcade"));
+        assert_eq!(insc_claim_name("text/plain;charset=utf-8", b"  Docs.FROG.arcade ").as_deref(), Some("docs.frog.arcade"));
+        assert_eq!(insc_claim_name("application/json", br#"{"p":"dns","op":"reg","name":"blog-2.frog.arcade"}"#).as_deref(), Some("blog-2.frog.arcade"));
+        assert_eq!(claim_name("text/plain", b"docs.frog.arcade"), None);
+        for no in ["a.b.frog.arcade", "-x.frog.arcade", "x-.frog.arcade", ".frog.arcade", "docs..arcade", "docs.frog.doge", "d\u{f6}cs.frog.arcade", "docs.fr_og.arcade"] {
+            assert_eq!(insc_claim_name("text/plain", no.as_bytes()), None, "{no}");
+        }
+        assert_eq!(insc_claim_name("image/png", b"docs.frog.arcade"), None);
+        assert_eq!(parent_name("docs.frog.arcade"), Some("frog.arcade"));
+        assert_eq!(parent_name("frog.arcade"), None);
+        assert_eq!(parent_name("a.b.frog.arcade"), None);
+        assert_eq!(parent_name("docs.frog.doge"), None);
+    }
 
     #[test]
     fn a_mints_key_gives_its_id_back() {

@@ -26,8 +26,20 @@
 //! An inscription's id here is its txid (64 hex); "<txid>i0" is taken as the same id, so JSON written the ord way
 //! names it too.
 //!
-//! The index is `inscnames.v3` (tables `sites.in3.*`) since a name changing hands empties its site (v2: since these
-//! rules); an arcade that kept an older one walks ARCADE again.
+//! The index is `inscnames.v4` (tables `sites.in4.*`) since subnames can be claimed (v3: a name changing hands empties
+//! its site; v2: since these rules); an arcade that kept an older one walks ARCADE again.
+//!
+//! **Subnames** (the user's rules, 2026-12-13: "subdomains should take claims but only are valid if the wallet also
+//! hold the main domain"; and a new holder of the domain who inscribes a subdomain again gets it, so a sale never
+//! depends on every subdomain inscription being sent along). `sub.frog.arcade`:
+//! - **is claimed only by the holder of `frog.arcade`** at the time; a claim by anyone else is nothing. The parent's
+//!   holder may claim it again to take it over from another wallet: the claim is the newest such one, the subname's
+//!   deploy keys are dropped, and its site is dark (a `moved` row) until its new holder deploys. A new holder can
+//!   deploy the previous map exactly: blocks are served by id whoever holds them;
+//! - **counts only while the wallet holding it also holds `frog.arcade`**: a deploy, record or deploy key for it counts
+//!   only when its maker held both then (a key's deploys: when the key's adder held both then), and its site is shown
+//!   only while one wallet holds both now. When the parent moves, its subnames go dark at once; when one wallet holds
+//!   both again, the subname's own last site is back, unless it changed hands since. One level only.
 //!
 //! **A name that changes hands has no site until its new holder deploys** (2026-12-07): the move is kept in the name's
 //! history as a `moved` row at its height and position, and the site is the newest row only when that row is a record
@@ -52,16 +64,16 @@ use arcade_chaindb::{BlockCtx, ChainDb, Indexer};
 use arcade_store::{KeyBuf, Result, TableDef};
 use serde_json::{json, Value};
 
-pub const INDEX: &str = "inscnames.v3";
-pub const CLAIM: &str = "sites.in3.claim"; // C|name -> claim id
-pub const NAME_OF: &str = "sites.in3.nameof"; // C|claim id -> name (the winning claims only)
-pub const OWN: &str = "sites.in3.own"; // C|id -> owner (claims and mints)
-pub const BORN: &str = "sites.in3.born"; // C|id -> {creator, ct, h, n} (every inscription: who made what)
-pub const SITE: &str = "sites.in3.site"; // C|name|h|pos -> {id, kind: "record"|"deploy"} or {kind: "moved", to}
-pub const KEY: &str = "sites.in3.key"; // C|name|address -> the holder who added it (removed, or the name moved: no row)
-pub const LAUNCH: &str = "sites.in3.launch"; // C|'l'|id -> terms JSON + minted; C|'m'|manifest -> launch id
-pub const MINT: &str = "sites.in3.mint"; // C|'i'|id -> {l, n}; C|'n'|launch|n -> id; C|'a'|launch|addr -> count; C|'p'|launch|j -> item
-pub const HOLE: &str = "sites.in3.hole"; // C -> the first height not read (u32 BE): the index stopped there
+pub const INDEX: &str = "inscnames.v4";
+pub const CLAIM: &str = "sites.in4.claim"; // C|name -> claim id
+pub const NAME_OF: &str = "sites.in4.nameof"; // C|claim id -> name (the winning claims only)
+pub const OWN: &str = "sites.in4.own"; // C|id -> owner (claims and mints)
+pub const BORN: &str = "sites.in4.born"; // C|id -> {creator, ct, h, n} (every inscription: who made what)
+pub const SITE: &str = "sites.in4.site"; // C|name|h|pos -> {id, kind: "record"|"deploy"} or {kind: "moved", to}
+pub const KEY: &str = "sites.in4.key"; // C|name|address -> the holder who added it (removed, or the name moved: no row)
+pub const LAUNCH: &str = "sites.in4.launch"; // C|'l'|id -> terms JSON + minted; C|'m'|manifest -> launch id
+pub const MINT: &str = "sites.in4.mint"; // C|'i'|id -> {l, n}; C|'n'|launch|n -> id; C|'a'|launch|addr -> count; C|'p'|launch|j -> item
+pub const HOLE: &str = "sites.in4.hole"; // C -> the first height not read (u32 BE): the index stopped there
 const TABLES: [&str; 9] = [CLAIM, NAME_OF, OWN, BORN, SITE, KEY, LAUNCH, MINT, HOLE];
 /// The index and tables of before (v1: rows split into lines and believed). Nothing reads them; a start deletes them.
 pub const OLD: (&str, [&str; 7]) = ("inscnames.v1", ["sites.in1.claim", "sites.in1.own", "sites.in1.born", "sites.in1.site", "sites.in1.key", "sites.in1.launch", "sites.in1.mint"]);
@@ -188,6 +200,14 @@ fn owner_of(l: &Logged, c: u16, id: &str) -> Result<Option<String>> {
     Ok(l.get(OWN, &k(c).bytes(id.as_bytes()).done())?.and_then(|b| String::from_utf8(b).ok()))
 }
 
+/// Whether `who` holds a subname's parent too (always true for a name of one label): the subname rule above.
+fn parent_held(l: &Logged, c: u16, name: &str, who: &str) -> Result<bool> {
+    match arcnames::parent_name(name) {
+        Some(parent) => Ok(holder_of(l, c, parent)?.as_deref() == Some(who)),
+        None => Ok(true),
+    }
+}
+
 fn holder_of(l: &Logged, c: u16, name: &str) -> Result<Option<String>> {
     match l.get(CLAIM, &k(c).bytes(name.as_bytes()).done())?.and_then(|b| String::from_utf8(b).ok()) {
         Some(cid) => owner_of(l, c, &cid),
@@ -284,18 +304,44 @@ impl Indexer for InscNamesIndexer {
 #[allow(clippy::too_many_arguments)]
 fn born(l: &Logged, c: u16, h: u32, pos: usize, id: &str, creator: &str, ct: &str, body: &[u8], ctx: &BlockCtx, p: &ChainParams) -> Result<()> {
     // A claim.
-    if let Some(name) = arcnames::claim_name(ct, body) {
+    if let Some(name) = arcnames::insc_claim_name(ct, body) {
         let key = k(c).bytes(name.as_bytes()).done();
-        if l.get(CLAIM, &key)?.is_none() {
+        let claim_it = |l: &Logged| -> Result<()> {
             l.put(CLAIM, &key, id.as_bytes())?;
             l.put(NAME_OF, &k(c).bytes(id.as_bytes()).done(), name.as_bytes())?;
-            l.put(OWN, &k(c).bytes(id.as_bytes()).done(), creator.as_bytes())?;
+            l.put(OWN, &k(c).bytes(id.as_bytes()).done(), creator.as_bytes())
+        };
+        let Some(parent) = arcnames::parent_name(&name) else {
+            // A name: the first claim in chain order wins, for good.
+            if l.get(CLAIM, &key)?.is_none() {
+                claim_it(l)?;
+            }
+            return Ok(());
+        };
+        // A subname is the parent's: only the parent's holder claims one, and the parent's holder may claim it again
+        // to take it over (a parent sold without its subnames' inscriptions loses nothing). The subname taken over
+        // goes as a sent name does: its deploy keys are dropped and its site is dark until its new holder deploys.
+        if holder_of(l, c, parent)?.as_deref() != Some(creator) {
+            return Ok(());
         }
+        if let Some(old) = l.get(CLAIM, &key)?.and_then(|b| String::from_utf8(b).ok()) {
+            if owner_of(l, c, &old)?.as_deref() == Some(creator) {
+                return Ok(()); // already this wallet's
+            }
+            l.del(NAME_OF, &k(c).bytes(old.as_bytes()).done())?;
+            l.del(OWN, &k(c).bytes(old.as_bytes()).done())?;
+            for (kk, _) in l.scan(KEY, &k(c).bytes(name.as_bytes()).u8(0).done())? {
+                l.del(KEY, &kk)?;
+            }
+            l.put(SITE, &k(c).bytes(name.as_bytes()).u8(0).u32(h).u32(pos as u32).done(), json!({"kind": "moved", "to": creator, "claim": id}).to_string().as_bytes())?;
+        }
+        claim_it(l)?;
         return Ok(());
     }
     let Ok(v) = serde_json::from_slice::<Value>(body) else { return Ok(()) };
     let name = || v["name"].as_str().map(|n| n.trim().to_ascii_lowercase()).filter(|n| n.ends_with(arcnames::ENDING));
-    let holds = |name: &str| -> Result<bool> { Ok(holder_of(l, c, name)?.as_deref() == Some(creator)) };
+    // The holder (of a subname: who also holds its parent then).
+    let holds = |name: &str| -> Result<bool> { Ok(holder_of(l, c, name)?.as_deref() == Some(creator) && parent_held(l, c, name, creator)?) };
     let site_row = |name: &str, kind: &str| -> Result<()> {
         l.put(SITE, &k(c).bytes(name.as_bytes()).u8(0).u32(h).u32(pos as u32).done(), json!({"id": id, "kind": kind}).to_string().as_bytes())
     };
@@ -310,7 +356,10 @@ fn born(l: &Logged, c: u16, h: u32, pos: usize, id: &str, creator: &str, ct: &st
             // A deploy key is the holder's who added it: its row goes when the name moves (the check that the adder
             // still holds the name stays as a second lock).
             let added_by = l.get(KEY, &k(c).bytes(n.as_bytes()).u8(0).bytes(creator.as_bytes()).done())?;
-            let keyed = added_by.is_some() && added_by == holder_of(l, c, &n)?.map(String::into_bytes);
+            let keyed = match holder_of(l, c, &n)? {
+                Some(h) => added_by.as_deref() == Some(h.as_bytes()) && parent_held(l, c, &n, &h)?,
+                None => false,
+            };
             if holds(&n)? || keyed {
                 site_row(&n, "deploy")?;
             }
@@ -414,9 +463,35 @@ pub fn history(db: &ChainDb, c: u16, name: &str) -> Vec<Value> {
     out
 }
 
-/// The name's site now: its newest counting deploy or record {id, kind, h}; none when the name changed hands since.
+/// The name's site now: its newest counting deploy or record {id, kind, h}; none when the name changed hands since, and
+/// none for a subname whose holder doesn't hold its parent now.
 pub fn site(db: &ChainDb, c: u16, name: &str) -> Option<Value> {
+    if !counts_now(db, c, name) {
+        return None;
+    }
     history(db, c, name).into_iter().next().filter(|x| x["kind"] != "moved")
+}
+
+/// Whether a name counts now: a name of one label whenever it is claimed; a subname only while the wallet holding it
+/// also holds its parent.
+pub fn counts_now(db: &ChainDb, c: u16, name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    match arcnames::parent_name(&name) {
+        None => true,
+        Some(parent) => {
+            let holder = claim(db, c, &name).and_then(|x| x.1);
+            holder.is_some() && holder == claim(db, c, parent).and_then(|x| x.1)
+        }
+    }
+}
+
+/// For a subname, its parent: {name, claimed, holder, counts} (counts: one wallet holds both now). None for a name of
+/// one label.
+pub fn parent_of(db: &ChainDb, c: u16, name: &str) -> Option<Value> {
+    let name = name.to_ascii_lowercase();
+    let parent = arcnames::parent_name(&name)?;
+    let pc = claim(db, c, parent);
+    Some(json!({"name": parent, "claimed": pc.is_some(), "holder": pc.and_then(|x| x.1), "counts": counts_now(db, c, &name)}))
 }
 
 /// Every claimed name: [(name, claim id)].
@@ -438,6 +513,9 @@ pub fn names_of(db: &ChainDb, c: u16, address: &str) -> Vec<String> {
 /// Whether `address` may deploy for `name` now (its holder or one of its deploy keys).
 pub fn may_deploy(db: &ChainDb, c: u16, name: &str, address: &str) -> bool {
     let name = name.to_ascii_lowercase();
+    if !counts_now(db, c, &name) {
+        return false;
+    }
     let holder = claim(db, c, &name).and_then(|(_, o)| o);
     holder.as_deref() == Some(address)
         || (holder.is_some() && rget(db, c, KEY, &k(c).bytes(name.as_bytes()).u8(0).bytes(address.as_bytes()).done()) == holder.map(String::into_bytes))

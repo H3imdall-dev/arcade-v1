@@ -921,8 +921,13 @@
       kv([["Claim", link(short(r.id, 12, 8), "tx", txid(r.id), "mono")],
         ["Claimed at block", r.height == null ? "—" : link(fmt(r.height), "block", String(r.height))],
         ["Holder", r.owner ? addrLink(r.owner, r.owner_tag) : "nobody (the claim coin is spent without carrying it)"],
+        ...(n.parent ? [["Parent", h("span", {}, link(n.parent.name, "name", n.parent.name, "mono"),
+          n.parent.counts ? " · held by the same wallet: this subname counts"
+            : !n.parent.claimed ? " · not claimed: this subname counts once one wallet holds both"
+            : " · held by another wallet: this subname doesn't count until one wallet holds both")]] : []),
         ["Site record", n.page && n.page.id ? h("span", {}, link(short(n.page.id, 12, 8), "tx", txid(n.page.id), "mono"), n.page.height != null ? ` · block ${fmt(n.page.height)}` : "") : "none that counts"]]),
-      h("p", { class: "x-note" }, "The first claim of a name in chain order wins. Whoever can spend the coin the claim sits on holds the name, and a site record counts only when its maker held the name when it was made."));
+      h("p", { class: "x-note" }, "The first claim of a name in chain order wins. Whoever can spend the coin the claim sits on holds the name, and a site record counts only when its maker held the name when it was made." +
+        (n.parent ? ` A subname counts only while the wallet holding it also holds ${n.parent.name}.` : "")));
   }
   async function vMap() {
     const m = await xapi("explorer.map", { chain: chain.key, claim: arg });

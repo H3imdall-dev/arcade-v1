@@ -1440,7 +1440,7 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                 let Some(claim) = v["claim"].as_str() else { return Err(format!("{q} is not claimed on {}", x.p.name)) };
                 let born = arcade_ledger::inscnames::born_of(&x.node.chain, x.c(), claim).unwrap_or_default();
                 // `page` is the name `site` had before the names moved onto Arcade inscriptions: kept beside it.
-                return Ok(json!({"name": v["name"], "arcade": true, "site": v["site"], "page": v["page"], "readings": [{"rule": ".arcade", "number": born["n"],
+                return Ok(json!({"name": v["name"], "arcade": true, "site": v["site"], "page": v["page"], "parent": v["parent"], "readings": [{"rule": ".arcade", "number": born["n"],
                     "id": claim, "height": born["h"], "owner": v["holder"], "owner_tag": v["holder_tag"]}]}));
             }
             let r = names::lookup(&x.node.chain, x.c(), &q);
@@ -1930,8 +1930,13 @@ fn insc_site(x: &Ctx, name: &str) -> Value {
         let born = s["id"].as_str().and_then(|id| ins::born_of(&x.node.chain, c, id)).unwrap_or_default();
         json!({"id": s["id"], "kind": s["kind"], "height": s["h"], "number": born["n"]})
     });
+    // A subname counts only while its holder also holds its parent (inscnames: the subname rule): say which, and why not.
+    let parent = ins::parent_of(&x.node.chain, c, &name).map(|mut p| {
+        p["holder_tag"] = json!(p["holder"].as_str().and_then(|o| tag_of(x, o)));
+        p
+    });
     json!({"name": name, "claim": claim, "holder": holder, "holder_tag": holder.as_deref().and_then(|o| tag_of(x, o)),
-           "site": now, "page": page, "history": hist, "format": "arcade inscriptions", "scanning": insc_scanning(x)})
+           "site": now, "page": page, "history": hist, "parent": parent, "format": "arcade inscriptions", "scanning": insc_scanning(x)})
 }
 
 /// A mint of a launch (arcade_ledger::ordlaunch) gets `item`: which collection item it is, so a preview draws the

@@ -71,9 +71,25 @@ runs more sites by holding more names.
 ## Over Arcade inscriptions (since 2026-12-07)
 
 One kind of inscription per chain: on ARCADE that is the Arcade inscription (INSC), and names, sites, deploys,
-launches and mints are read from those by `arcade_ledger::inscnames` (index `inscnames.v3`, tables `sites.in3.*`). The
+launches and mints are read from those by `arcade_ledger::inscnames` (index `inscnames.v4`, tables `sites.in4.*`). The
 inline items above are retired: still read where a command says `retired`, never written or counted anew.
 
+- **Subnames** (v4, the user's rules of 2026-12-13: "subdomains should take claims but only are valid if the wallet
+  also hold the main domain"; and a new holder of the domain who inscribes a subdomain again gets it, so a sale of the
+  domain and its site never depends on every subdomain inscription being sent along). `docs.frog.arcade`:
+  - **is claimed only by the holder of `frog.arcade`** at the time (the claim text or dns JSON, as for names); a claim
+    by anyone else is nothing. The parent's holder may claim it again to take it over from another wallet: the
+    subname's deploy keys are dropped and its site is dark (a `moved` row) until its new holder deploys. Provenance is
+    the deploys': the new holder can deploy the previous map exactly, since blocks are served by id whoever holds them.
+    The old claim inscription then moves no name;
+  - **counts only while the wallet holding it also holds `frog.arcade`**: a deploy, v1 record or deploy key for it
+    counts only when its maker held both then (a key's deploys: when the key's adder held both then), and its site
+    (Browser, `/site/`, directory) and `may_deploy` answer only while one wallet holds both now;
+  - when the parent moves, its subnames go dark at once (they don't move with it); when one wallet holds both again,
+    the subname's own last site is back, unless it changed hands or was taken over since;
+  - one level only (`a.b.frog.arcade` is no claim); each label as for names (letters, digits, dashes, ASCII).
+  `explorer.name` / `explorer.site` answer `parent: {name, claimed, holder, holder_tag, counts}` for a subname, and the
+  Explorer's name page shows it.
 - **A name that changes hands has no site until its new holder deploys** (v3). The move is kept in the name's history
   (`kind: "moved"`), deploy keys go with it, and the old holder's deploys stop being the site at once. Blocks and
   mounted deploys are served by id whoever holds anything: a library mounted by its deploy id keeps working.

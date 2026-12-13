@@ -345,6 +345,85 @@ fn a_deploy_counts_from_the_holder_or_a_deploy_key_and_keys_go_for_good_when_the
     c.walked_later(dir.path(), &["frog.arcade"], &[claim.txid.to_hex(), d2.txid.to_hex()]);
 }
 
+/// The user's rules (2026-12-13): "subdomains should take claims but only are valid if the wallet also hold the main
+/// domain", and a new holder of the domain who inscribes a subdomain again gets it (a sale never depends on every
+/// subdomain inscription being sent along; provenance is the deploys').
+#[test]
+fn a_subname_is_the_parents_holders_and_counts_only_while_one_wallet_holds_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path());
+    let (ann, bob, key) = (1u8, 2u8, 5u8);
+    let ch = c.p.chain_no;
+    let deploy = |name: &str, n: u32| json!({"p": "deploy", "v": 2, "name": name, "entry": "/", "map": {"/": n}});
+    // A subname claimed by somebody who doesn't hold the parent (here: nobody does yet) is no claim.
+    let early = c.insc(bob, "text/plain", "docs.frog.arcade");
+    c.mine(&[early.clone()]);
+    assert_eq!(c.holder("docs.frog.arcade"), None);
+    // ann claims the parent, then two subnames; a name of four labels is no claim.
+    let frog = c.insc(ann, "application/json", FROG);
+    c.mine(&[frog.clone()]);
+    let (docs, blog, deep) = (c.insc(ann, "text/plain", "docs.frog.arcade"), c.insc(ann, "text/plain", "blog.frog.arcade"), c.insc(ann, "text/plain", "a.b.frog.arcade"));
+    c.mine(&[docs.clone(), blog.clone(), deep]);
+    assert_eq!(c.holder("docs.frog.arcade"), Some(c.addr(ann)));
+    assert_eq!(c.holder("a.b.frog.arcade"), None);
+    // A claim of a taken subname by somebody who doesn't hold the parent means nothing.
+    let late = c.insc(bob, "text/plain", "docs.frog.arcade");
+    c.mine(&[late]);
+    assert_eq!(c.holder("docs.frog.arcade"), Some(c.addr(ann)));
+    // ann's deploys and a deploy key count; bob's don't.
+    let (ad1, bd0) = (c.json(ann, deploy("docs.frog.arcade", 1)), c.json(bob, deploy("docs.frog.arcade", 9)));
+    let add = c.json(ann, json!({"p": "deploy-key", "name": "blog.frog.arcade", "key": c.addr(key), "op": "add"}));
+    c.mine(&[ad1.clone(), bd0, add]);
+    let kd = c.json(key, deploy("blog.frog.arcade", 2));
+    c.mine(&[kd.clone()]);
+    assert_eq!(c.site("docs.frog.arcade"), Some(ad1.txid.to_hex()));
+    assert_eq!(c.site("blog.frog.arcade"), Some(kd.txid.to_hex()));
+    // frog.arcade goes to bob without its subnames' inscriptions: both go dark (ann holds them, not the parent).
+    let before = c.height();
+    let to_bob = c.send(ann, &frog.txid, bob);
+    c.mine(&[to_bob]);
+    assert_eq!((c.site("docs.frog.arcade"), c.site("blog.frog.arcade")), (None, None));
+    assert!(!ins::may_deploy(&c.db, ch, "blog.frog.arcade", &c.addr(key)));
+    assert_eq!(ins::parent_of(&c.db, ch, "docs.frog.arcade").unwrap()["counts"], false);
+    // ann can't deploy them now, nor claim them again.
+    let (ad2, again) = (c.json(ann, deploy("docs.frog.arcade", 3)), c.insc(ann, "text/plain", "docs.frog.arcade"));
+    c.mine(&[ad2, again]);
+    assert_eq!(c.holder("docs.frog.arcade"), Some(c.addr(ann)));
+    assert_eq!(c.site("docs.frog.arcade"), None);
+    // bob inscribes docs.frog.arcade again: it is his now, dark until he deploys; his deploy of the same map as ann's
+    // makes the same site.
+    let retake = c.insc(bob, "text/plain", "docs.frog.arcade");
+    c.mine(&[retake.clone()]);
+    assert_eq!(ins::claim(&c.db, ch, "docs.frog.arcade"), Some((retake.txid.to_hex(), Some(c.addr(bob)))));
+    assert_eq!(c.site("docs.frog.arcade"), None, "taken over: dark until the new holder deploys");
+    assert_eq!(ins::history(&c.db, ch, "docs.frog.arcade")[0]["kind"], "moved");
+    let bd1 = c.json(bob, deploy("docs.frog.arcade", 1));
+    c.mine(&[bd1.clone()]);
+    assert_eq!(c.site("docs.frog.arcade"), Some(bd1.txid.to_hex()));
+    // ann's old claim inscription is nothing now: sending it to bob or back moves no name.
+    let old_to_bob = c.send(ann, &docs.txid, bob);
+    c.mine(&[old_to_bob]);
+    assert_eq!(c.holder("docs.frog.arcade"), Some(c.addr(bob)));
+    assert_eq!(c.site("docs.frog.arcade"), Some(bd1.txid.to_hex()));
+    // frog.arcade back to ann: blog (still ann's, never taken over) is back with its key; docs (bob's) goes dark,
+    // and ann takes it back the same way.
+    let back = c.send(bob, &frog.txid, ann);
+    c.mine(&[back]);
+    assert_eq!(c.site("blog.frog.arcade"), Some(kd.txid.to_hex()));
+    assert!(ins::may_deploy(&c.db, ch, "blog.frog.arcade", &c.addr(key)));
+    assert_eq!(c.site("docs.frog.arcade"), None);
+    let retake2 = c.insc(ann, "application/json", r#"{"p":"dns","op":"reg","name":"docs.frog.arcade"}"#);
+    c.mine(&[retake2.clone()]);
+    assert_eq!(c.holder("docs.frog.arcade"), Some(c.addr(ann)));
+    assert_eq!(c.site("docs.frog.arcade"), None);
+    // A reorg back to before the parent moved brings everything back as it was.
+    c.undo_to(before);
+    assert_eq!(ins::claim(&c.db, ch, "docs.frog.arcade"), Some((docs.txid.to_hex(), Some(c.addr(ann)))));
+    assert_eq!(c.site("docs.frog.arcade"), Some(ad1.txid.to_hex()));
+    assert_eq!(c.site("blog.frog.arcade"), Some(kd.txid.to_hex()));
+    c.walked_later(dir.path(), &["frog.arcade", "docs.frog.arcade", "blog.frog.arcade", "a.b.frog.arcade"], &[docs.txid.to_hex(), retake.txid.to_hex(), kd.txid.to_hex()]);
+}
+
 #[test]
 fn launches_and_mints_follow_the_launch_rules() {
     let dir = tempfile::tempdir().unwrap();
