@@ -2249,6 +2249,22 @@ fn tx(x: &Ctx, id: &str) -> R {
               "inputs": inputs, "outputs": outputs, "genesis": born, "unit": unit(x.p), "dunestone": dunestone}))
 }
 
+/// The .arcade names an address holds on ARCADE testnet (inscnames), each row shaped as `names::claims_of`'s: the claim
+/// that holds a name is the one that counts, so `first` is true and `held_by` null.
+fn insc_names_of(db: &arcade_chaindb::ChainDb, c: u16, a: &str) -> Vec<Value> {
+    let mut rows: Vec<Value> = arcade_ledger::inscnames::names_of(db, c, a)
+        .into_iter()
+        .filter_map(|n| {
+            let (id, _) = arcade_ledger::inscnames::claim(db, c, &n)?;
+            let number = arcade_ledger::inscnames::born_of(db, c, &id).map(|b| b["n"].clone()).unwrap_or(Value::Null);
+            let id = if id.len() == 64 { format!("{id}i0") } else { id };
+            Some(json!({"id": id, "name": n, "number": number, "reading": ".arcade", "first": true, "held_by": null}))
+        })
+        .collect();
+    rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    rows
+}
+
 /// `explorer.held {address, offset?, limit?, order?}`: the ord inscriptions an address holds, a
 /// page at a time by inscription number (order old, the default, or new), without content: what
 /// a wallet lists. limit 100 by default, at most 500.
@@ -2370,8 +2386,14 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
     }
     // The name claims this address holds (the Wallet's Names): each with whether it is the first claim, the one that counts.
     if x.has("names") && want("names") {
-        let held = ord::held_by(&x.node.chain, x.p, &script).map_err(e)?;
-        v["names"] = json!(names::claims_of(&x.node.chain, c, &held));
+        if arcade_ledger::inscnames::runs_on(x.p) {
+            // ARCADE testnet: names live over Arcade inscriptions (inscnames); there is no ord index to ask (#143:
+            // ord::held_by failed with MDBX_NOTFOUND and took the whole address answer with it). Rows as claims_of's.
+            v["names"] = json!(insc_names_of(&x.node.chain, c, a));
+        } else {
+            let held = ord::held_by(&x.node.chain, x.p, &script).map_err(e)?;
+            v["names"] = json!(names::claims_of(&x.node.chain, c, &held));
+        }
     }
     // Items minted from launches (ARCADE chain: arcade_ledger::arcnames) this address holds: the Wallet's NFTs.
     if arcade_ledger::arcnames::runs_on(x.p) && arcade_ledger::arcnames::shown(x.p) && want("inscriptions") {
@@ -2949,6 +2971,35 @@ fn every_index_read_names_its_index() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #143: on ARCADE testnet an address's names come from inscnames (no ord index there), shaped as claims_of's rows:
+    /// only the names it holds now, by name, ids the ord way.
+    #[test]
+    fn arcade_testnet_names_come_from_inscnames_not_ord() {
+        use arcade_ledger::inscnames::{InscNamesIndexer, BORN, CLAIM, OWN};
+        let dir = tempfile::tempdir().unwrap();
+        let db = arcade_chaindb::ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+        let c = arcade_arc::params::TESTNET.chain_no; // ARCADE testnet's chain number (1001)
+        db.add_indexer(c, std::sync::Arc::new(InscNamesIndexer)).unwrap();
+        let (zed, abe, other) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
+        let key = |s: &str| arcade_store::KeyBuf::new().u16(c).bytes(s.as_bytes()).done();
+        db.store(c)
+            .write(|w| {
+                for (name, id, owner, n) in [("zed", &zed, "ann", 7), ("abe", &abe, "ann", 3), ("bob", &other, "bob", 9)] {
+                    w.put(CLAIM, &key(name), id.as_bytes())?;
+                    w.put(OWN, &key(id), owner.as_bytes())?;
+                    w.put(BORN, &key(id), json!({"creator": owner, "ct": "text/plain", "h": 1, "n": n}).to_string().as_bytes())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let rows = insc_names_of(&db, c, "ann");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0], json!({"id": format!("{abe}i0"), "name": "abe", "number": 3, "reading": ".arcade", "first": true, "held_by": null}));
+        assert_eq!(rows[1]["name"], "zed");
+        assert_eq!(rows[1]["number"], 7);
+        assert!(insc_names_of(&db, c, "nobody").is_empty());
+    }
 
     /// explorer.address: the balance with the mempool taken in, beside the blocks' figure, as the Wallet shows it.
     #[test]
