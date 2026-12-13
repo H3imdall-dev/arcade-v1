@@ -1119,3 +1119,8 @@ html[data-noinsc] [data-tab="inscribe"] { display: none !important; }
 /* DRC-20 Mint: the ticker-length buttons (All 1 2 3 4 5 6) */
 #inscribe .insc-lens { gap: 4px; margin: 8px 0; align-items: center; flex-wrap: wrap; }
 #inscribe .insc-lens .insc-copy { min-width: 34px; }
+
+/* Explorer: DRC-20 ticker-length chips and Mint buttons */
+.x-lens { align-items: center; }
+.x-mint { padding: 2px 12px; font-size: 12px; }
+.x-dhead .x-mint { margin-left: 8px; padding: 4px 16px; font-size: 13px; }

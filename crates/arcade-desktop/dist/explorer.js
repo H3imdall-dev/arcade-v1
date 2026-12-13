@@ -361,11 +361,20 @@
         has("ord") ? sect("Latest inscriptions", "inscriptions", insGrid(sum.latest || [])) : ""),
       lower.length ? h("div", { class: `x-cols3 n${lower.length}` }, lower) : "");
   }
+  // A Mint button for a token or dune with mints left: Inscribe opens on Mint with it picked (inscribe.js mintFrom).
+  function mintBtn(kind, id) {
+    if (typeof INSC === "undefined" || !INSC.canMint || !INSC.canMint(chain.key, kind)) return "";
+    return h("button", { type: "button", class: "primary x-mint", onclick: (e) => { e.stopPropagation(); INSC.mintFrom(chain.key, kind, id); } }, "Mint");
+  }
+  // A ticker as deployed, its spaces shown (␣): "   d" is a 4-byte ticker, not a 1-letter one.
+  const visTick = (t) => (/ /.test(t || "") ? t.replace(/ /g, "\u2423") : t);
   function tokTable(list) {
-    if (!list.length) return h("div", { class: "x-empty" }, "No tokens deployed yet.");
-    return table([["Tick"], ["Minted"], ["Supply", 1]], list.map((t) => {
+    if (!list.length) return h("div", { class: "x-empty" }, tokLen ? `No ${tokLen}-byte token on this page.` : "No tokens deployed yet.");
+    return table([["Tick"], ["Minted"], ["Supply", 1], ["Mint"]], list.map((t) => {
       const pct = Number(BigInt(t.minted || "0") * 1000n / (BigInt(t.supply || "1") || 1n)) / 10;
-      return { go: () => go("token", t.tick), cells: [[h("b", {}, t.shown || t.tick)], [h("div", { class: "x-meter", title: `${pct}%` }, h("i", { style: `width:${Math.max(1, pct)}%` }))], [units(t.supply, t.dec), 1]] };
+      const open = BigInt(t.minted || "0") < BigInt(t.supply || "0");
+      return { go: () => go("token", t.tick), cells: [[h("b", {}, visTick(t.shown || t.tick))], [h("div", { class: "x-meter", title: `${pct}%` }, h("i", { style: `width:${Math.max(1, pct)}%` }))], [units(t.supply, t.dec), 1],
+        [open ? mintBtn("token", t.shown || t.tick) : h("span", { class: "faint" }, "minted out")]] };
     }));
   }
   async function vBlocks() {
@@ -479,8 +488,20 @@
     // Dogecoin with only the Dunes index: Tokens is its dunes.
     if (!has("tokens") && has("dunes")) return vDunes();
     const size = 50, page = pageOf();
-    const r = await xapi("explorer.tokens", { chain: chain.key, offset: (page - 1) * size, n: size });
-    return sect(`${r.protocol.toUpperCase()} tokens · ${fmt(r.total)}`, null, h("div", {}, tokSwitch("tokens"), pager(r.total, size, page, "tokens"), tokTable(r.items), pager(r.total, size, page, "tokens")));
+    const r = await xapi("explorer.tokens", { chain: chain.key, offset: (page - 1) * size, n: size, bytes: tokLen || undefined });
+    // One length only (Dogecoin's DRC-20 has 1 to 6 byte tickers from block 6,495,900): the index lists that length
+    // (explorer.tokens bytes); kept here too for an arcade that doesn't yet. Its count isn't known, so the pager goes
+    // a page further while pages come back full.
+    const items = tokLen ? r.items.filter((t) => new TextEncoder().encode(t.shown || t.tick).length === tokLen) : r.items;
+    const total = tokLen ? (page - 1) * size + items.length + (r.items.length === size ? 1 : 0) : r.total;
+    return sect(`${r.protocol.toUpperCase()} tokens · ${fmt(r.total)}`, null, h("div", {}, tokSwitch("tokens"), tokLens(r.protocol), pager(total, size, page, "tokens"), tokTable(items), pager(total, size, page, "tokens")));
+  }
+  // DRC-20 on Dogecoin: All 1 2 3 4 5 6 (ticker length in bytes), under the DRC-20 / Dunes buttons, above the pages.
+  let tokLen = 0;
+  function tokLens(proto) {
+    if (!(chain && chain.key === "doge" && proto === "drc-20")) return "";
+    return h("div", { class: "x-types x-lens" }, h("span", { class: "faint" }, "Ticker length "), ...[0, 1, 2, 3, 4, 5, 6].map((n) =>
+      h("button", { type: "button", class: "chip-btn" + (tokLen === n ? " on" : ""), title: n ? `${n}-byte tickers` : "Every length", onclick: () => { tokLen = n; go("tokens", null); } }, n ? String(n) : "All")));
   }
   // ---------- dunes (Dogecoin, docs/DUNES.md) ----------
   // Tokens on Dogecoin: DRC-20 | Dunes.
@@ -499,7 +520,7 @@
     return table([["Dune"], ["Id"], ["Supply", 1], ["Mints", 1], ["Coins holding it", 1], ["Mint"]], list.map((d) => ({ go: () => go("dune", d.id),
       cells: [[h("b", {}, duneName(d))], [h("span", { class: "mono faint" }, d.id)], [units(d.supply, d.divisibility), 1],
         [d.terms && d.terms.cap ? `${fmt(Number(d.mints))} / ${d.terms.cap}` : fmt(Number(d.mints)), 1], [d.holders != null ? fmt(d.holders) : "", 1],
-        [d.mint_open ? h("span", { class: "chip" }, "open") : h("span", { class: "faint" }, d.terms ? "closed" : "—")]] })));
+        [d.mint_open ? (mintBtn("dune", d.id) || h("span", { class: "chip" }, "open")) : h("span", { class: "faint" }, d.terms ? "closed" : "—")]] })));
   }
   function duneSearch() {
     const err = h("span", { class: "faint" });
@@ -551,7 +572,7 @@
     }
     const win = t ? `${d.mint_start != null ? "from block " + fmt(d.mint_start) : "from its etching"}${d.mint_end != null ? " until block " + fmt(d.mint_end) : ", no end"}` : null;
     return h("div", {}, crumbs(link("Tokens", "tokens"), link("Dunes", "dunes"), d.spaced_name),
-      head(duneName(d), d.mint_open ? pill("mint open", true) : pill(t ? "mint closed" : "no open mint")),
+      head(duneName(d), d.mint_open ? pill("mint open", true) : pill(t ? "mint closed" : "no open mint"), d.mint_open ? mintBtn("dune", d.id) : ""),
       kv([["Id", h("span", { class: "mono" }, d.id)], ["Number", `#${fmt(d.number)}`], ["Supply", amt(d.supply)], ["Premine", amt(d.premine)], ["Minted", amt(d.minted)],
         ["Burned", amt(d.burned)], ["Circulating", amt(d.circulating)], ["Mints", t && t.cap ? `${fmt(Number(d.mints))} of ${t.cap}` : fmt(Number(d.mints))],
         t && t.limit && ["Per mint", amt(t.limit)], win && ["Mint window", win], d.mint_why && ["Mint now", d.mint_why], ["Divisibility", String(d.divisibility)],
@@ -772,7 +793,7 @@
     const hpager = () => total > size ? pager(total, size, hpage, "token", null, null, (p) => (p > 1 ? `${tick}|p${p}` : tick)) : "";
     const pct = Number(BigInt(t.minted || "0") * 1000n / (BigInt(t.supply || "1") || 1n)) / 10;
     return h("div", {}, crumbs(link("Tokens", "tokens"), t.shown || t.tick),
-      head(t.shown || t.tick, pct >= 100 ? pill("minted out") : pill(`${pct}% minted`, true)),
+      head(visTick(t.shown || t.tick), pct >= 100 ? pill("minted out") : pill(`${pct}% minted`, true), pct < 100 ? mintBtn("token", t.shown || t.tick) : ""),
       kv([["Supply", units(t.supply, t.dec)], ["Minted", units(t.minted, t.dec)], ["Mint limit", units(t.lim, t.dec)], ["Decimals", String(t.dec)],
         ["Deploy", link(`inscription #${fmt(t.n)}`, "inscription", t.id)], ["Deployer", addrLink(t.deployer)], ["Holders", t.holders]]),
       h("h2", { class: "x-h2" }, "Holders"),

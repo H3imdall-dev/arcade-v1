@@ -1061,7 +1061,7 @@ const INSC = (() => {
       const n = enc(v).length;
       if (ext) {
         if (v.includes("|")) return `A ${p} ticker can't have "|" in it.`;
-        return n >= 1 && n <= 6 ? "" : `A ${p} ticker is 1 to 6 bytes (${n} now${n === v.length ? "" : ": some characters take more than one"}).`;
+        return n >= 1 && n <= 6 ? "" : `A ${p} ticker is 1 to 6 characters (${n === v.length ? n : n + " bytes: an emoji or symbol takes 2 to 4"} now).`;
       }
       return n === 4 ? "" : `A ${p} ticker is exactly 4 characters (${n === v.length ? n : n + " bytes"} now).`;
     };
@@ -1090,13 +1090,13 @@ const INSC = (() => {
       }
       tickOk = true; go.disabled = false;
     };
-    const tickIn = h("input", { type: "text", value: tok.tick, placeholder: wide ? "wojak" : "frog", maxlength: wide ? "16" : ext ? "6" : "4", autocomplete: "off", spellcheck: "false",
+    const tickIn = h("input", { type: "text", value: tok.tick, placeholder: wide ? "wojak" : ext ? "1 to 6 characters" : "frog", maxlength: wide ? "16" : ext ? "6" : "4", autocomplete: "off", spellcheck: "false",
       oninput: (e) => { tok.tick = e.target.value; clearTimeout(tt); tt = setTimeout(checkTick, 400); } });
     if (tok.tick.trim()) setTimeout(checkTick, 0);
     const view = [h("div", { class: "card insc-pad" }, h("div", { class: "k" }, `A ${p} token on ${pickedName()}`),
       only ? "" : h("div", { class: "row" }, ...["deploy", "mint", "transfer"].map((o) => h("button", { class: "insc-copy" + (tok.op === o ? " on" : ""), onclick: () => { tok.op = o; drawHelper(); } }, o))),
       h("div", { class: "insc-grid2" },
-        field("Ticker", tickIn, wide ? "1 to 16 characters. Checked as you type." : ext ? "1 to 6 bytes (1, 2, 3, 5 and 6 byte tickers count from block 6,495,900). Checked as you type." : "Exactly 4 characters. Checked as you type."),
+        field("Ticker", tickIn, wide ? "1 to 16 characters. Checked as you type." : ext ? "1 to 6 characters (an emoji or symbol takes 2 to 4 of the 6 bytes; 1, 2, 3, 5 and 6 byte tickers count from block 6,495,900). Spaces count. Checked as you type." : "Exactly 4 characters. Checked as you type."),
         ...(tok.op === "deploy" ? [field("Most there will be", h("input", { type: "text", value: tok.max, placeholder: "21000000", oninput: (e) => { tok.max = e.target.value; } })),
           field("Most one mint gives", h("input", { type: "text", value: tok.lim, placeholder: "1000", oninput: (e) => { tok.lim = e.target.value; } }))]
           : [field("Amount", h("input", { type: "text", value: tok.amt, placeholder: "1000", oninput: (e) => { tok.amt = e.target.value; } }))])),
@@ -1291,7 +1291,7 @@ const INSC = (() => {
 
   // ---- DRC-20 ----
   function drcDeploy() {
-    const tick = h("input", { type: "text", class: "insc-tick", placeholder: "4 characters", autocomplete: "off", spellcheck: "false" });
+    const tick = h("input", { type: "text", class: "insc-tick", placeholder: "1 to 6 characters", maxlength: "6", autocomplete: "off", spellcheck: "false" });
     const max = h("input", { type: "text", placeholder: "e.g. 21000000" });
     const lim = h("input", { type: "text", placeholder: "e.g. 1000" });
     const state = h("div", { class: "insc-hint" });
@@ -1304,7 +1304,9 @@ const INSC = (() => {
       const v = tick.value, n = enc(v).length;
       free = false; rest.disabled = true; btn.disabled = true; review.hidden = true;
       if (!v) { state.replaceChildren(); return; }
-      if (n !== 4) { state.replaceChildren(h("span", { class: "red" }, `A DRC-20 ticker is exactly 4 characters (${n} now).`)); return; }
+      // 1 to 6 bytes without "|" (arcade_ledger::tokens tick_ok: Dogecoin's DRC-20 from block 6,495,900).
+      if (v.includes("|")) { state.replaceChildren(h("span", { class: "red" }, `A DRC-20 ticker can't have "|" in it.`)); return; }
+      if (n < 1 || n > 6) { state.replaceChildren(h("span", { class: "red" }, `A DRC-20 ticker is 1 to 6 characters (${n === v.length ? n : n + " bytes: an emoji or symbol takes 2 to 4"} now).`)); return; }
       const my = ++seq;
       state.replaceChildren(`Checking ${v}…`);
       try {
@@ -1332,11 +1334,13 @@ const INSC = (() => {
       textReview(review, [{ name: `DRC-20 deploy · ${tick.value}`, text: JSON.stringify(o) }], "Deploy");
     };
     return [h("div", { class: "card insc-pad" },
-      field("Ticker", tick, "Exactly 4 characters. The first deploy of a ticker wins; it's checked here as you type."), state, rest,
+      field("Ticker", tick, "1 to 6 characters (an emoji or symbol takes 2 to 4 of the 6 bytes; spaces count). 1, 2, 3, 5 and 6 character tickers count from block 6,495,900. The first deploy of a ticker wins; it's checked here as you type."), state, rest,
       h("p", { class: "insc-hint" }, "The deploy goes to this arcade's Dogecoin wallet."), h("div", { class: "row" }, btn)), review];
   }
 
   // The open tokens of chain k (its -20 format, TOKP), to mint: DRC-20 on Dogecoin, PRC-20 on Pepecoin and so on.
+  // A ticker as deployed, its spaces shown (␣): "   d" is a 4-byte ticker, not a 1-letter one.
+  const visTick = (t) => (/ /.test(t) ? t.replace(/ /g, "␣") : t);
   function drcMint(k = "doge") {
     const P = TOKP[k], PU = P.toUpperCase();
     const search = h("input", { type: "search", placeholder: "Search a ticker" });
@@ -1353,18 +1357,33 @@ const INSC = (() => {
       list.replaceChildren(h("p", { class: "insc-hint" }, "Loading…"));
       try {
         const r = await api("explorer.tokens", { chain: k, open: true, q: search.value.trim() || undefined, bytes: len || undefined, offset: page * 50, n: 50 });
-        const items = r.items || [];
+        // One length only: the index lists that length (explorer.tokens bytes); kept here too for an arcade that doesn't yet.
+        const items = (r.items || []).filter((tok) => !len || enc(tok.shown || tok.tick).length === len);
         list.replaceChildren(...(items.length ? items.map((tok) => {
           const left = BigInt(tok.lim) > 0n ? (BigInt(tok.supply) - BigInt(tok.minted)) / BigInt(tok.lim) : 0n;
           const pct = Number((BigInt(tok.minted) * 1000n) / (BigInt(tok.supply) || 1n)) / 10;
           return h("button", { class: "insc-item", onclick: () => choose(tok, left) },
-            h("strong", {}, tok.shown || tok.tick), h("span", { class: "insc-hint" }, `${human(tok.lim, tok.dec)} a mint · ${left.toLocaleString()} mints left · ${pct}% minted`));
+            h("strong", {}, visTick(tok.shown || tok.tick)), h("span", { class: "insc-hint" }, `${lens ? `${enc(tok.shown || tok.tick).length} bytes · ` : ""}${human(tok.lim, tok.dec)} a mint · ${left.toLocaleString()} mints left · ${pct}% minted`));
         }) : [h("p", { class: "insc-hint" }, search.value.trim() ? "No open token matches that ticker." : len ? `No ${len}-byte token is open to mint.` : "No token is open to mint.")]));
         pager.replaceChildren(page > 0 ? h("button", { onclick: () => { page--; load(); } }, "← Previous") : "",
           h("span", { class: "insc-hint" }, `Page ${page + 1}`), items.length === 50 ? h("button", { onclick: () => { page++; load(); } }, "Next →") : "");
       } catch (e) { list.replaceChildren(h("p", { class: "msg bad" }, e.message)); }
     };
     search.oninput = () => { clearTimeout(t); t = setTimeout(() => { page = 0; load(); }, 350); };
+    // Opened from the Explorer's Mint button: that token picked at once.
+    const asked = st.pickMint && st.pickMint.kind === "token" && st.pickMint.k === k ? st.pickMint.id : null;
+    if (asked) {
+      st.pickMint = null;
+      setTimeout(async () => {
+        try {
+          const tok = await api("explorer.token", { chain: k, tick: asked.toLowerCase(), n: 1 });
+          const left = BigInt(tok.lim) > 0n ? (BigInt(tok.supply) - BigInt(tok.minted)) / BigInt(tok.lim) : 0n;
+          search.value = tok.shown || tok.tick || asked; page = 0; load();
+          choose({ ...tok, tick: tok.tick || asked }, left);
+          pick.scrollIntoView({ block: "nearest" });
+        } catch (e) { pick.hidden = false; pick.replaceChildren(h("p", { class: "msg bad" }, `${asked}: ${e.message}`)); }
+      }, 0);
+    }
     const choose = (tok, left) => {
       const tickS = tok.shown || tok.tick, amt = human(tok.lim, tok.dec);
       const per = h("input", { type: "number", min: "1", value: "1", class: "insc-num" });
@@ -1391,7 +1410,7 @@ const INSC = (() => {
         for (const w of wallets) for (let i = 0; i < n; i++) items.push({ name: `${PU} mint · ${tickS} (${items.length + 1} of ${N})`, text, to: w, nonce: `${batch}-${items.length}` });
         textReview(review, items, `Mint ${N}`, k);
       };
-      pick.hidden = false;
+      pick.hidden = false; requestAnimationFrame(() => pick.scrollIntoView({ block: "nearest", behavior: "smooth" }));
       pick.replaceChildren(h("div", { class: "k" }, `Mint ${tickS}`),
         h("table", { class: "insc-cost" }, h("tr", {}, h("td", {}, "Amount per mint (lim)"), h("td", {}, `${amt} ${tickS}`)), h("tr", {}, h("td", {}, "Mints left"), h("td", {}, left.toLocaleString()))),
         field("Mints per wallet", per), dest.el, out,
@@ -1401,7 +1420,8 @@ const INSC = (() => {
       pick.scrollIntoView({ behavior: "smooth", block: "nearest" });
     };
     load();
-    return [h("div", { class: "card insc-pad" }, search, lens || "", list, pager), pick, review];
+    // The picked token's mint box (and its review) sit above the list, under the Deploy / Mint / Transfer buttons: always at the top.
+    return [pick, review, h("div", { class: "card insc-pad" }, search, lens || "", list, pager)];
   }
 
   // ---- Dunes ----
@@ -1538,6 +1558,20 @@ const INSC = (() => {
       } catch (e) { list.replaceChildren(h("p", { class: "msg bad" }, e.message)); }
     };
     search.oninput = () => { clearTimeout(t); t = setTimeout(() => { page = 0; load(); }, 350); };
+    // Opened from the Explorer's Mint button: that dune picked at once.
+    const asked = st.pickMint && st.pickMint.kind === "dune" ? st.pickMint.id : null;
+    if (asked) {
+      st.pickMint = null;
+      setTimeout(async () => {
+        try {
+          const d = await api("explorer.dune", { chain: "doge", id: asked });
+          const cap = d.terms && d.terms.cap != null ? BigInt(d.terms.cap) : null;
+          search.value = d.spaced_name || asked; page = 0; load();
+          choose(d, cap === null ? null : cap - BigInt(d.mints || 0));
+          pick.scrollIntoView({ block: "nearest" });
+        } catch (e) { pick.hidden = false; pick.replaceChildren(h("p", { class: "msg bad" }, `${asked}: ${e.message}`)); }
+      }, 0);
+    }
     const choose = (d, left) => {
       const per = h("input", { type: "number", min: "1", value: "1", class: "insc-num" });
       const out = h("div", { class: "insc-hint" });
@@ -1583,7 +1617,7 @@ const INSC = (() => {
             fail, h("div", { class: "row" }, go));
         } catch (x) { review.replaceChildren(h("p", { class: "msg bad" }, x.message)); }
       };
-      pick.hidden = false;
+      pick.hidden = false; requestAnimationFrame(() => pick.scrollIntoView({ block: "nearest", behavior: "smooth" }));
       pick.replaceChildren(h("div", { class: "k" }, `Mint ${d.symbol || ""} ${d.spaced_name}`),
         h("table", { class: "insc-cost" }, h("tr", {}, h("td", {}, "Amount per mint"), h("td", {}, amt)), h("tr", {}, h("td", {}, "Mints left"), h("td", {}, left === null ? "no cap" : left.toLocaleString()))),
         field("Mints per wallet", per), dest.el, out, h("div", { class: "row" }, btn));
@@ -1591,7 +1625,8 @@ const INSC = (() => {
       pick.scrollIntoView({ behavior: "smooth", block: "nearest" });
     };
     load();
-    return [h("div", { class: "card insc-pad" }, search, list, pager), pick, review];
+    // The picked dune's mint box (and its review) sit above the list, under the Etch / Mint buttons: always at the top.
+    return [pick, review, h("div", { class: "card insc-pad" }, search, list, pager)];
   }
 
   // ---- Names (every chain) ----
@@ -2209,7 +2244,15 @@ const INSC = (() => {
   // Another coin picked (the top of the window, ArcadeCore's Balances, the Chain menu here): the tab redraws for it.
   window.addEventListener("arcade:chain", () => { if (document.querySelector(".tab.on")?.id === "inscribe") refresh(); });
 
-  return { refresh };
+  // From the Explorer's Mint buttons: Inscribe opens on Mint with that token (or dune) picked, its amount (the most one
+  // mint gives) filled in, so Mint is the next click. canMint: whether this chain's tokens (or dunes) can be minted here.
+  function canMint(k, kind) { return kind === "dune" ? k === "doge" : !!TOKP[k]; }
+  function mintFrom(k, kind, id) {
+    st.pickMint = { k, kind, id };
+    if (kind === "dune") goMode("dunes", "mint"); else if (k === "doge") goMode("drc20", "mint"); else goMode("token", "mint");
+    if (typeof goTab === "function") goTab("inscribe");
+  }
+  return { refresh, canMint, mintFrom };
 })();
 
 async function refreshInscribe() { await INSC.refresh(); }
