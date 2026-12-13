@@ -1218,8 +1218,6 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             // All 1 2 3 4 5 6 buttons).
             let bytes = req["bytes"].as_u64().filter(|b| (1..=32).contains(b)).map(|b| b as usize);
             let pre = KeyBuf::new().u16(x.c()).bytes(q.as_bytes()).done();
-            // With `open` or `bytes` the others are skipped, so read further (bounded) to fill the page.
-            let scan = if open || bytes.is_some() { (off + want).saturating_mul(20).min(20_000) } else { off + want };
             // Newest first (by deploy inscription number) when listing them all; a tick search (q), open mints, a
             // length and order "name" stay alphabetical.
             let newest = q.is_empty() && !open && bytes.is_none() && req["order"] != "name";
@@ -1227,17 +1225,34 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             let rows: Vec<(Vec<u8>, Vec<u8>)> = if newest {
                 newest_page(&x, tokens::TICK, pre.clone(), num_tick, off, want)
             } else {
-                let all = x.node.chain.store(x.c()).read(|r| r.scan_prefix_limit(tokens::TICK, &pre, scan)).map_err(e)?;
-                all.into_iter().filter(|(k, v)| {
-                    if !open && bytes.is_none() {
-                        return true;
+                // Every tick under the prefix is walked until the page is full (2026-12-13: a bound of 20,000 rows read
+                // alphabetically never reached the 5 and 6 byte ticks among Dogecoin's 71,766: "no 5 byte token" while
+                // billy was open). A length rules a row out by its key first (the folded tick: lower case keeps an
+                // ASCII tick's length, so only a tick within a few bytes of it is read), so a length walks the keys
+                // and reads few values.
+                let mut rows = Vec::new();
+                let mut passed = 0usize;
+                x.node.chain.store(x.c()).read(|r| r.for_each_prefix(tokens::TICK, &pre, |k, v| {
+                    let klen = k.len().saturating_sub(2);
+                    if bytes.is_some_and(|b| klen.abs_diff(b) > 3) {
+                        return Ok(true);
                     }
-                    let v: Value = serde_json::from_slice(v).unwrap_or(Value::Null);
-                    // A tick's length as deployed (`shown`), not as folded into the key.
-                    let len = v["shown"].as_str().map(str::len).unwrap_or(k.len().saturating_sub(2));
-                    let big = |k: &str| v[k].as_str().and_then(|x| x.parse::<u128>().ok()).unwrap_or(0);
-                    (!open || big("minted") < big("supply")) && bytes.is_none_or(|b| len == b)
-                }).skip(off).collect()
+                    if open || bytes.is_some() {
+                        let v: Value = serde_json::from_slice(v).unwrap_or(Value::Null);
+                        // A tick's length as deployed (`shown`), not as folded into the key.
+                        let len = v["shown"].as_str().map(str::len).unwrap_or(klen);
+                        let big = |k: &str| v[k].as_str().and_then(|x| x.parse::<u128>().ok()).unwrap_or(0);
+                        if !((!open || big("minted") < big("supply")) && bytes.is_none_or(|b| len == b)) {
+                            return Ok(true);
+                        }
+                    }
+                    passed += 1;
+                    if passed > off {
+                        rows.push((k.to_vec(), v.to_vec()));
+                    }
+                    Ok(rows.len() < want)
+                })).map_err(e)?;
+                rows
             };
             Ok(json!({"protocol": tokens::protocol(x.p).map(|t| t.0).unwrap_or("tokens"), "total": tokens::tick_count(&x.node.chain, x.c()),
                 "offset": off, "items": rows.into_iter().take(want).filter_map(|(k, v)| {
@@ -3123,6 +3138,23 @@ mod tests {
         assert_eq!(ticks(json!({"n": 10, "bytes": 5})), ["dogex"]);
         assert_eq!(ticks(json!({"n": 10, "bytes": 4, "open": true})), ["aaaa", "abcd", "bbbb", "ðð"], "ÐÐ is 4 bytes as deployed");
         assert_eq!(ticks(json!({"n": 10, "bytes": 6})), Vec::<String>::new());
+        // 2026-12-13: past 20,000 shorter ticks alphabetically (Dogecoin has some 70,000 of 4 bytes), a 5 and a 6 byte
+        // tick and an open one late in the alphabet still list.
+        t.node.chain.store(c).write(|w| {
+            for i in 0..25_000u32 {
+                let tick = format!("{:04}", i % 10_000) + ["", "a", "b"][(i / 10_000) as usize];
+                let tick = &tick[..tick.len().min(4)];
+                w.put(tokens::TICK, &KeyBuf::new().u16(c).bytes(format!("{tick}").as_bytes()).done(), json!({"n": 1000 + i, "supply": "1", "minted": "1"}).to_string().as_bytes())?;
+            }
+            for (tick, n) in [("billy", 9001u64), ("kabosu", 9002), ("zzzz", 9003)] {
+                w.put(tokens::TICK, &KeyBuf::new().u16(c).bytes(tick.as_bytes()).done(), json!({"n": n, "shown": tick, "supply": "5", "minted": "1"}).to_string().as_bytes())?;
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(ticks(json!({"n": 10, "bytes": 5})), ["billy", "dogex"]);
+        assert_eq!(ticks(json!({"n": 10, "bytes": 6, "open": true})), ["kabosu"]);
+        let open_late = ticks(json!({"n": 200, "open": true}));
+        assert!(open_late.contains(&"zzzz".to_string()) && open_late.contains(&"kabosu".to_string()), "{open_late:?}");
         let sum = handle_here(&t.node, "explorer.summary", &json!({}), false).unwrap();
         assert_eq!(sum["tokens"][0]["tick"], "bbbb", "the overview shows the newest tokens too");
         assert_eq!(sum["name_rows"][0]["name"], "zebra.doge", "the overview shows the newest names too");
