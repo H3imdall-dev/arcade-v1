@@ -811,7 +811,7 @@ fn is_corrupt(e: &StoreError) -> bool {
 fn set_aside(file: &Path, why: &StoreError) -> Result<std::path::PathBuf> {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let aside = file.with_file_name(format!("chain.mdbx.corrupt-{secs}"));
-    std::fs::rename(file, &aside).map_err(|e| other(format!("{} is damaged ({why}) and couldn't be set aside: {e}", file.display())))?;
+    arcade_store::rename_db(file, &aside).map_err(|e| other(format!("{} is damaged ({why}) and couldn't be set aside: {e}", file.display())))?;
     let _ = std::fs::remove_file(file.with_file_name("chain.mdbx-lck"));
     eprintln!(
         "chain files: {} is damaged ({why}): moved to {}; this chain starts over and syncs again, the others are as they were (delete the copy when it isn't wanted)",
@@ -979,7 +979,7 @@ impl ChainDb {
         }
         std::fs::create_dir_all(&staging).map_err(|e| other(format!("{}: {e}", staging.display())))?;
         let part = staging.join("chain.mdbx.part");
-        let _ = std::fs::remove_file(&part);
+        let _ = arcade_store::remove_db(&part);
         // Left by an older arcade's move cut short after its switch: a copy already replaced.
         let _ = std::fs::remove_dir_all(self.dir.join(format!(".{name}.old")));
         let lock = self.batch_of(&src);
@@ -987,15 +987,15 @@ impl ChainDb {
         self.flush_coins(c)?;
         progress(&part);
         if let Err(e) = src.compact_copy(&part) {
-            let _ = std::fs::remove_file(&part);
+            let _ = arcade_store::remove_db(&part);
             return Err(e);
         }
         let file = staging.join("chain.mdbx");
-        std::fs::rename(&part, &file).map_err(other)?;
+        arcade_store::rename_db(&part, &file).map_err(other)?;
         let new = match Store::open_sync(&file, &CHAIN_SCHEMA, false) {
             Ok(s) => Arc::new(s),
             Err(e) => {
-                let _ = std::fs::remove_file(&file);
+                let _ = arcade_store::remove_db(&file);
                 return Err(e);
             }
         };

@@ -103,6 +103,7 @@ pub fn split_chain(shared: &Store, own: &Path, c: u16, say: &dyn Fn(&str)) -> Re
             std::fs::remove_file(&p).map_err(|e| other(format!("{}: {e}", p.display())))?;
         }
     }
+    let _ = arcade_store::remove_db(&part);
     let pre = k_chain(c);
     let tables = tables_of(shared, c)?;
     let mut copies = Vec::new();
@@ -165,7 +166,7 @@ pub fn split_chain(shared: &Store, own: &Path, c: u16, say: &dyn Fn(&str)) -> Re
             return Err(other(format!("STATE differs in the copy ({} rows read, {} copied)", a.len(), b.len())));
         }
     }
-    std::fs::rename(&part, own).map_err(|e| other(format!("{} -> {}: {e}", part.display(), own.display())))?;
+    arcade_store::rename_db(&part, own).map_err(|e| other(format!("{} -> {}: {e}", part.display(), own.display())))?;
     let _ = std::fs::remove_file(lck_of(&part));
     let file_bytes = std::fs::metadata(own).map(|m| m.len()).unwrap_or(0);
     Ok(SplitReport { chain: c, tables: copies, secs: t0.elapsed().as_secs_f64(), file_bytes })

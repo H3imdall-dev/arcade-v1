@@ -2022,7 +2022,7 @@ fn a_damaged_chain_file_is_set_aside_not_fatal() {
     let db = ChainDb::open(dir.path().join("chain.mdbx")).expect("opens with the damaged file set aside");
     assert!(!db.has_own_file(c) && !own.exists(), "the damaged file is out of the way");
     let aside: Vec<_> = std::fs::read_dir(own.parent().unwrap()).unwrap().flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("chain.mdbx.corrupt-")).collect();
+        .filter(|e| e.file_name().to_string_lossy().starts_with("chain.mdbx.corrupt-") && e.path().is_file()).collect();
     assert_eq!(aside.len(), 1, "kept, not deleted");
     assert_eq!(std::fs::read(aside[0].path()).unwrap(), vec![0xA5u8; 1 << 16]);
     assert!(dump_chain(&db, c).iter().all(|(_, rows)| rows.is_empty()), "the chain starts over empty");

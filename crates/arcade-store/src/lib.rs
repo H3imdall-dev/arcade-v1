@@ -705,6 +705,29 @@ impl Drop for Guard<'_> {
     }
 }
 
+/// Rename a database file and, when it keeps block bodies beside it (crate::vlog), its body folder too.
+pub fn rename_db(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)?;
+    let (fb, tb) = (vlog::default_dir(from), vlog::default_dir(to));
+    if fb.exists() {
+        if tb.exists() {
+            std::fs::remove_dir_all(&tb)?;
+        }
+        std::fs::rename(fb, tb)?;
+    }
+    Ok(())
+}
+
+/// Delete a database file and the body folder beside it, if any.
+pub fn remove_db(path: &Path) -> std::io::Result<()> {
+    let r = std::fs::remove_file(path);
+    let b = vlog::default_dir(path);
+    if b.exists() {
+        std::fs::remove_dir_all(b)?;
+    }
+    r
+}
+
 /// Open the body files of a database that uses them, or start them for a chain file when
 /// `ARCADE_FLAT_BODIES` is set (`1`: beside the file; a folder: `<folder>/<chain folder name>`).
 fn vlog_setup(db: &Database<NoWriteMap>, path: &Path, schema: &Schema, read_only: bool, want: Option<Option<PathBuf>>) -> Result<Option<VLog>> {
