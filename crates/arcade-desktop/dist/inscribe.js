@@ -890,7 +890,29 @@ const INSC = (() => {
   }
 
   // ---- A website or app, and a library: blocks + one deploy (docs/ARCADENAMES.md) ----
-  const site = { kind: "site", name: "", files: [], entry: "/index.html", mounts: [], title: "", version: "", license: "", about: "", state: null, shelf: null };
+  const site = { kind: "site", name: "", files: [], entry: "/index.html", mounts: [], title: "", version: "", license: "", about: "", state: null, shelf: null, legacy: false, lid: "", lstate: null };
+  // A website already on chain (one self-contained HTML inscription) linked to a name: the deploy maps /index.html to
+  // its id; nothing of it is inscribed again. Any inscription may be linked (the site rules ask only that the deploy's
+  // maker holds the name), so the check is that it is there and is HTML; who holds it is shown, not required.
+  async function checkLegacy() {
+    const raw = site.lid.trim().replace(/^#/, "");
+    site.lstate = null;
+    if (!raw) return drawHelper();
+    const id = /^[0-9a-fA-F]{64}$/.test(raw) ? raw.toLowerCase() + "i0" : raw;
+    site.lstate = { checking: true };
+    drawHelper();
+    try {
+      const v = await api("explorer.inscription", { chain: st.chain, id });
+      // An HTML page: by its content type (text/html, any parameters, any case) or by how the arcade read it.
+      const ct = String(v.ct || v.content_type || (v.content && v.content.type) || "");
+      const html = /^\s*text\/html\b/i.test(ct) || (v.content && v.content.kind === "html");
+      if (!html) { site.lstate = { bad: `${v.id || id} is ${ct ? `"${ct}"` : "of a type this arcade couldn't read"}, not an HTML page.` }; return drawHelper(); }
+      // No sha256 for it: the inscription id already pins its content, which can't change on chain.
+      const mine = (await myAddresses(st.chain)).includes(v.owner);
+      site.lstate = { ok: true, id: String(v.id), n: v.n, size: Number(v.size || 0), owner: v.owner || "", tag: v.owner_tag, mine };
+    } catch (e) { site.lstate = { bad: `Couldn't find ${id} on ${pickedName()}: ${e.message || e}` }; }
+    drawHelper();
+  }
   async function readEntry(entry, path, out) {
     if (entry.isFile) {
       const f = await new Promise((ok, no) => entry.file(ok, no));
@@ -942,7 +964,7 @@ const INSC = (() => {
   }
   function siteFlow(kind) {
     if (!CHAINS[st.chain]) return [notHere()];
-    if (site.kind !== kind) Object.assign(site, { kind, files: [], mounts: [], state: null, name: "" });
+    if (site.kind !== kind) Object.assign(site, { kind, files: [], mounts: [], state: null, name: "", legacy: false, lid: "", lstate: null });
     const lib = kind === "library";
     const parts = [];
     // 1. Name.
@@ -969,7 +991,21 @@ const INSC = (() => {
       h("span", { class: "insc-hint" }, "Pages link to each other by relative paths. Every file is looked up by its bytes: what's already on chain is used, not inscribed again."));
     const done = site.files.filter((x) => x.state === "done");
     const fresh = done.filter((x) => !x.found), reused = done.filter((x) => x.found);
-    parts.push(h("div", { class: "card insc-pad" }, drop, dirIn,
+    // 2. The files: a folder dropped, or (a website) one already on chain, linked by its id.
+    const linked = !lib && site.legacy;
+    const head2 = h("div", {}, h("div", { class: "k" }, "2. The files"),
+      lib ? "" : h("label", { class: "insc-check" }, h("input", { type: "checkbox", checked: site.legacy, onchange: (e) => { site.legacy = e.target.checked; drawHelper(); } }),
+        " Link an on-chain website inscription"));
+    const ls = site.lstate;
+    const lid = h("input", { type: "text", value: site.lid, placeholder: "the inscription id (…i0) of a self-contained HTML page",
+      oninput: (e) => { site.lid = e.target.value; site.lstate = null; }, onkeydown: (e) => { if (e.key === "Enter") checkLegacy(); } });
+    if (linked) parts.push(h("div", { class: "card insc-pad" }, head2,
+      h("div", { class: "row" }, lid, h("button", { class: "insc-copy", onclick: checkLegacy }, "Check")),
+      h("p", { class: "insc-hint" }, "For self-contained pages: inline CSS and JS, and links to other inscriptions as /content/<id>. Relative links won't load."),
+      ls?.checking ? h("p", { class: "insc-hint" }, "Looking it up…") : "",
+      ls?.bad ? h("p", { class: "red" }, ls.bad) : "",
+      ls?.ok ? h("p", { class: "green" }, `Inscription #${ls.n} · HTML · ${kb(ls.size)} · held by ${ls.mine ? "this wallet" : (ls.tag ? "@" + ls.tag : ls.owner)}. The name opens it at /index.html.`) : ""));
+    else parts.push(h("div", { class: "card insc-pad" }, head2, drop, dirIn,
       site.files.length ? h("table", { class: "insc-cost insc-map" }, ...site.files.sort((a, b) => a.path.localeCompare(b.path)).map((x) => h("tr", {},
         h("td", {}, h("code", {}, (lib && site.version ? `/${site.version}` : "") + x.path)),
         h("td", {}, x.state !== "done" ? "looking it up…" : x.found ? h("span", { class: "green" }, "on chain, used by id") : `new · ${kb(x.bytes.length)}`),
@@ -996,10 +1032,12 @@ const INSC = (() => {
         if (!/^[0-9a-f]{64}(i0)?$/.test(id) || !/^\/[a-z0-9._/-]*$/.test(pre)) { say("insc-help-msg", "A mount is a path like /lib/name/ and a deploy id.", true); return; }
         site.mounts.push({ prefix: pre.endsWith("/") ? pre : pre + "/", id: id.endsWith("i0") ? id : id + "i0" }); drawHelper();
       } }, "Mount by id"))));
+    // A linked page loads what it needs by /content/<id>: no libraries are mounted for it.
+    if (linked) parts.pop();
     // 4. Check + send.
     const rev = h("div", { class: "card insc-pad closable" });
     rev.hidden = true;
-    const can = done.length === site.files.length && site.files.length && (lib || ns?.free || ns?.mine) && !(ns?.bad) && (!lib || site.title.trim());
+    const can = (linked ? !!ls?.ok : done.length === site.files.length && site.files.length) && (lib || ns?.free || ns?.mine) && !(ns?.bad) && (!lib || site.title.trim());
     parts.push(h("div", { class: "row" }, h("button", { class: "primary", disabled: !can, onclick: async () => {
       const chain = st.chain, name = site.name.trim().toLowerCase();
       const to = ns?.mine ? ns.holder : undefined;
@@ -1008,13 +1046,18 @@ const INSC = (() => {
       if (name && ns?.free) steps.push({ label: `Claim ${name}`, type: "text/plain;charset=utf-8", data: b64(enc(name)), size: name.length, claimName: name, check: true });
       const pre = lib && site.version ? `/${site.version}` : "";
       const map = {}, sha = {};
-      for (const x of site.files) {
+      if (linked) {
+        map["/index.html"] = ls.id;
+        steps.push({ label: "/index.html", type: "text/html", id: ls.id, reused: true, size: ls.size });
+      }
+      for (const x of linked ? [] : site.files) {
         const path = pre + x.path;
         if (x.found) { map[path] = x.found; steps.push({ label: path, type: x.type, id: x.found, reused: true, size: x.bytes.length }); }
         else { steps.push({ label: path, type: x.type, data: b64(x.bytes), size: x.bytes.length }); map[path] = ref(steps.length - 1); }
         sha[path] = x.sha;
       }
-      const d = { p: "deploy", v: 2, name: name || "", entry: pre + site.entry, map, sha256: sha };
+      const d = { p: "deploy", v: 2, name: name || "", entry: linked ? "/index.html" : pre + site.entry, map };
+      if (Object.keys(sha).length) d.sha256 = sha;
       if (site.mounts.length) d.mount = Object.fromEntries(site.mounts.map((m) => [m.prefix, m.id]));
       if (site.prev && ns?.mine) d.prev = site.prev;
       if (lib) d.lib = { title: site.title.trim(), version: site.version || undefined, license: site.license.trim() || undefined };

@@ -134,6 +134,9 @@ header #conn { margin-left: auto; }
 /* ---- explorer ---- */
 .tab.wide { max-width: 1200px; }
 main:has(#explorer.on) { max-width: 1240px; }
+/* The Browser fills the window (maximised too): the page as wide as the window allows, the info panel kept on the right. */
+main:has(#browse.on) { max-width: none; padding-bottom: 16px; }
+#browse.tab.wide { max-width: none; }
 .x-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
 .x-nav { display: flex; gap: 2px; flex-wrap: wrap; }
 .x-nav button { border: 0; background: none; padding: 7px 11px; border-radius: 9px; color: var(--muted); font-weight: 600; font-size: 13.5px; }
@@ -868,12 +871,12 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 .b-addr { flex: 1; display: flex; gap: 6px; min-width: 240px; }
 .b-addr input { flex: 1; height: 36px; padding: 0 12px; border-radius: 10px; font-family: var(--mono); font-size: 13.5px; }
 .b-addr input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
-.b-body { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 14px; align-items: start; }
+.b-body { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 14px; align-items: start; }
 .b-body.noinfo { grid-template-columns: minmax(0, 1fr); }
 .b-body.noinfo .b-info { display: none; }
-.b-view { min-height: 70vh; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
-.b-frame { display: block; width: 100%; height: 75vh; border: 0; background: #fff; }
-.b-info { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; font-size: 13px; overflow-wrap: anywhere; }
+.b-view { min-height: max(420px, calc(100vh - 170px)); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.b-frame { display: block; width: 100%; height: max(420px, calc(100vh - 170px)); border: 0; background: #fff; }
+.b-info { position: sticky; top: 12px; max-height: calc(100vh - 170px); overflow-y: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; font-size: 13px; overflow-wrap: anywhere; }
 .b-info h3 { margin: 0 0 8px; font-size: 15px; }
 .b-info button.small { margin: 10px 0 0; }
 .b-kv { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--line); }
