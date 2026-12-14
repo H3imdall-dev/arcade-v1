@@ -1817,7 +1817,6 @@ fn media_link(x: &Ctx, rec: &Value, id: &str) -> Option<Value> {
     Some(json!({"type": ct, "kind": kind, "src": format!("/content/{id}"), "size": size, "recursive": recursive}))
 }
 
-/// Types shown as text: text/*, JSON and JavaScript sent as application/*, and XML.
 /// What a held inscription is, for the Wallet's tabs: "token" (a -20 operation: under Tokens), "name" (a bare name
 /// such as heimy.doge: under Names), "nft" (a picture or an HTML page) or "other" (JSON, code, text, media...). A record
 /// this arcade doesn't keep (Shared storage) counts as "nft", as the list showed it before.
@@ -1866,6 +1865,7 @@ fn name_text(t: &str) -> bool {
     matches!(t.split_once('.'), Some((a, b)) if label(a) && label(b))
 }
 
+/// Types shown as text: text/*, JSON and JavaScript sent as application/*, and XML.
 pub fn is_text(ct: &str) -> bool {
     let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     base.starts_with("text/")
@@ -2438,8 +2438,11 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
         // coin order (12-07: a new Digi was past the cut).
         let mut held = held;
         held.sort_by_cached_key(|id| std::cmp::Reverse(ord::parse_iid(id).and_then(|b| ord::number_of(&x.node.chain, c, &b)).unwrap_or(0)));
-        // How many: `ins_limit` (60 by default, at most 500; the Wallet's Show more).
-        let limit = req["ins_limit"].as_u64().unwrap_or(60).clamp(1, 500) as usize;
+        // How many: `ins_limit` (60 by default; the Wallet's Show more). Up to 500 only for this computer's own UI,
+        // whose pictures come as links; an ask from elsewhere carries each preview's bytes (up to 64 KB), so it stays
+        // at 60 a list.
+        let most = if x.img_links { 500 } else { 60 };
+        let limit = req["ins_limit"].as_u64().unwrap_or(60).clamp(1, most) as usize;
         let show = |id: &String| {
             let mut i = match ord::inscription(&x.node.chain, x.p, id) {
                 Some(i) => i,

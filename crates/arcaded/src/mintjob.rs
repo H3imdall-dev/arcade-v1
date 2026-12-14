@@ -288,7 +288,11 @@ fn step(node: &Node, mut j: Value) -> Result<(), String> {
     let now = arcade_app::now();
     match j["state"].as_str() {
         Some("split") if !confirmed(node, p, &op) => return split_check(node, p, &mut j, now),
-        Some("wait") if !confirmed(node, p, &op) => return Ok(()),
+        // A mint the row turned away (`current`, nothing of it out when asked) may have gone out since on the
+        // inscriber's own pass, spending the coin before a block showed it unspent: ask for it again (same nonce,
+        // same journal), so the job takes its change instead of waiting for that coin forever.
+        Some("wait") if !confirmed(node, p, &op) && j["current"].is_null() => return Ok(()),
+        Some("wait") if !confirmed(node, p, &op) => {}
         Some("split" | "wait") => {
             j["state"] = json!("mint");
             j["batch"] = json!(0);
@@ -347,6 +351,7 @@ fn step(node: &Node, mut j: Value) -> Result<(), String> {
             Turn::Row => {
                 j["state"] = json!("wait");
                 j["retrying"] = Value::Null;
+                j["retry_since"] = Value::Null;
                 return save(node, &j);
             }
             Turn::Retry(e) => {

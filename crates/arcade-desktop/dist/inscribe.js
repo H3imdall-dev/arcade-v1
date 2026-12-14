@@ -1047,8 +1047,11 @@ const INSC = (() => {
       const pre = lib && site.version ? `/${site.version}` : "";
       const map = {}, sha = {};
       if (linked) {
-        map["/index.html"] = ls.id;
-        steps.push({ label: "/index.html", type: "text/html", id: ls.id, reused: true, size: ls.size });
+        // The id checked now (an edit after Check clears it): never one checked before and since changed.
+        const now = site.lstate;
+        if (!now?.ok) { say("insc-help-msg", "The id changed since Check: press Check again.", true); return; }
+        map["/index.html"] = now.id;
+        steps.push({ label: "/index.html", type: "text/html", id: now.id, reused: true, size: now.size });
       }
       for (const x of linked ? [] : site.files) {
         const path = pre + x.path;
@@ -1058,7 +1061,7 @@ const INSC = (() => {
       }
       const d = { p: "deploy", v: 2, name: name || "", entry: linked ? "/index.html" : pre + site.entry, map };
       if (Object.keys(sha).length) d.sha256 = sha;
-      if (site.mounts.length) d.mount = Object.fromEntries(site.mounts.map((m) => [m.prefix, m.id]));
+      if (site.mounts.length && !linked) d.mount = Object.fromEntries(site.mounts.map((m) => [m.prefix, m.id]));
       if (site.prev && ns?.mine) d.prev = site.prev;
       if (lib) d.lib = { title: site.title.trim(), version: site.version || undefined, license: site.license.trim() || undefined };
       // A deploy counts from the name's holder: it goes out once this wallet holds the name (its claim wholly in a block).

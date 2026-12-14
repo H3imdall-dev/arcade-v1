@@ -369,7 +369,7 @@ fn born(l: &Logged, c: u16, h: u32, pos: usize, id: &str, creator: &str, ct: &st
         Some("deploy") if v["v"] == 2 => {
             let Some(n) = name() else { return Ok(()) };
             // Adopt: the new holder of a name that changed hands brings back its site and its subnames' sites.
-            if v.get("adopt").is_some() {
+            if v["adopt"].as_str().is_some_and(|a| !a.trim().is_empty()) {
                 if arcnames::parent_name(&n).is_none() && holds(&n)? {
                     adopt(l, c, &n, &v, id, &site_row)?;
                 }
