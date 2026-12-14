@@ -9,6 +9,7 @@ pub mod coreimport;
 pub mod cpushare;
 pub mod copyout;
 pub mod db;
+pub mod flatmove;
 pub mod indexer;
 pub mod initsync;
 pub mod ixconv;

@@ -792,7 +792,7 @@ fn chains_dir(shared: &Path) -> std::path::PathBuf {
 }
 
 /// Write a place file (through a temporary file, so it is whole or absent).
-fn write_place(chains: &Path, file: &Path, dir: &Path) -> Result<()> {
+pub(crate) fn write_place(chains: &Path, file: &Path, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(chains).map_err(other)?;
     let tmp = file.with_extension("place.tmp");
     std::fs::write(&tmp, format!("{}\n", dir.display())).map_err(other)?;
@@ -3385,7 +3385,7 @@ fn connect_one(
 }
 
 /// Copy a folder and everything in it.
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
         let e = e?;

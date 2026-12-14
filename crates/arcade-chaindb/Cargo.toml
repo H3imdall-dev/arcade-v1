@@ -14,6 +14,10 @@ secp256k1 = { version = "0.29", features = ["global-context"] }
 thiserror = "1"
 zstd = { version = "0.13", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+# Free space on the drive a chain's bodies move to (crate::flatmove).
+libc = "0.2"
+
 [features]
 # Tests of other crates (arcade-ledger's): index files cut by small layouts, as this crate's own
 # tests cut them (docs/INDEXFILES.md §3). Never for a build that runs a chain.

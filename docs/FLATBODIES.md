@@ -55,13 +55,111 @@ Without the bodies the file would be about 63 GB: small enough for an SSD beside
 
 ### Not done yet
 
-- **Compaction.** Bytes of rows later deleted or replaced (a reorg, a pruned or sealed body) stay in the files. A
-  compactor would rewrite live bodies into new files and swap the pointers, one file at a time.
-- **Moving an existing chain.** Node 2's 310 GB would need a mover: read inline rows in key order, append them,
-  swap the rows for pointers in batches, then compact-copy chain.mdbx to give the space back.
+- **Compaction of the body files.** Bytes of rows later deleted or replaced (a reorg, a pruned or sealed body) stay
+  in the files. A compactor would rewrite live bodies into new files and swap the pointers, one file at a time.
+  (Moving an existing chain, below, does compact chain.mdbx itself.)
+- **A body folder that isn't there at start** (a drive not mounted) is refused: the arcade doesn't start and says
+  which folder is missing (the file isn't set aside as damaged, and nothing is made on the empty mount point).
+  Opening the chain's other chains meanwhile, as a missing chain drive allows, would be kinder.
 - **Sealing reads the chunks directly** (TIERED.md Q4). Today it reads bodies through the store, which works.
 - **The app:** a "Fast drive / Big drive" choice per chain (TIERED.md §2.5), and sizes that count the bodies.
 - **Measured on a real hard drive** and on a full chain: so far only an emulated drive and 2 GB of real blocks.
+
+## Moving an existing chain: `arcaded chain-flatten`
+
+A chain installed before this (all of them) keeps its bodies in the rows. `arcaded chain-flatten` moves them out
+and gives the space back. It runs **with the arcade stopped**: it takes the arcade's lock (`arcaded.lock`) for the
+whole run, so the arcade can't start and change the file meanwhile. There is no per-chain pause in arcaded that
+closes one chain's file while the others run (a chain move keeps the file open and copies a snapshot), so
+offline is the safe choice.
+
+```sh
+systemctl --user stop arcaded            # or however the arcade runs
+arcaded chain-flatten --home ~/.local/share/arcade --chain ltc            # copy + check, then stop
+arcaded chain-flatten --home ~/.local/share/arcade --chain ltc --swap     # (again) switch to the new file
+systemctl --user start arcaded
+```
+
+| Option | Meaning |
+|---|---|
+| `--chain KEY` | the chain (`ltc`, `doge`, ...) |
+| `--home DIR` | the arcade's folder (default `$ARCADE_HOME`, else the usual place) |
+| `--db-dir DIR` | where the new `chain.mdbx` goes (default: the chain's folder now). Another folder becomes the chain's folder (CHAINDRIVES.md): its `index/` and `journals/` are copied there and the place file `chains/<key>.place` points at it after the switch |
+| `--bodies-dir DIR` | where the body files go: `DIR/<key>/` (default `<db dir>/chain.mdbx.bodies/`, beside the file) |
+| `--swap` | after the check, switch the chain to the new file. Without it the run stops when the new file is ready |
+| `--samples N` | rows read from both files and compared at the end of the check (default 4,000) |
+
+### What it does
+
+1. **Checks first.** The arcade is stopped (its lock), the chain has its own file at this arcaded's chain-file
+   version, the file holds that chain's rows, it doesn't use body files already, the body folder is empty, and
+   there's room: up to block_tx's size for the bodies, the other tables plus a pointer row per body for the
+   database (and the index and journal folders with `--db-dir` elsewhere), summed when both are on one drive.
+2. **Copy** (arcade-store `flatten::copy`). The original is opened **read-only**. Every table (from mdbx's own
+   list, so add-on tables too, and `_meta` with its add-on registry) is copied in key order with appends into
+   `<db dir>/chain.mdbx.flat-part`. Each block_tx value of 64 bytes or more is appended to the body files and the
+   row gets its pointer, exactly as a sync writes them now. Appending in key order fills pages densely: **this is
+   the compaction**: free pages and half-full pages are left behind with the old file.
+3. **Check** (`flatten::verify`). The whole new file is read back:
+   - each table's row count against the original's (mdbx's counts) and the copy's;
+   - every row, bodies read from their files and each checked against its length and CRC, into a per-table
+     digest (the sum of a BLAKE3 hash of every row: table, key, value) that the copy took of the original's
+     rows: equal or the check fails;
+   - the body files hold exactly the bytes the pointers point at;
+   - a random sample of rows (half block bodies) read from both files and compared byte for byte.
+4. **Swap** (`--swap`). With the database in the chain's folder: the original is hard-linked as
+   `chain.mdbx.inline-<unix time>` (the same file under a second name), then the new file is renamed over
+   `chain.mdbx`. A rename is atomic, so `chain.mdbx` is always one whole file, old or new. With `--db-dir`
+   elsewhere: the new file is renamed to `chain.mdbx` there, `index/` and `journals/` are copied beside it, and the
+   place file is rewritten (through a temporary file and a rename). The original folder is not touched.
+5. **Rollback** is printed and written to `chain.mdbx.rollback.txt` beside the new file, for example:
+
+   ```
+   Rollback (with arcaded stopped), back to the original file exactly as it was:
+     mv -f '/mnt/hdd8/arcade-chains/ltc/chain.mdbx.inline-1797261272' '/mnt/hdd8/arcade-chains/ltc/chain.mdbx'
+     rm -f '/mnt/hdd8/arcade-chains/ltc/chain.mdbx-lck'
+     rm -rf '/mnt/hdd8/arcade-chains/ltc/chain.mdbx.bodies'
+     rm -f '/mnt/hdd8/arcade-chains/ltc/chain.mdbx.rollback.txt'
+   Once the new file is good, free the original's space:
+     rm '/mnt/hdd8/arcade-chains/ltc/chain.mdbx.inline-1797261272'
+   ```
+
+   The original keeps its space until the operator deletes it. Rolling back after the arcade has run on the new
+   file goes back to the original's tip (the arcade syncs forward again); in the same folder, the `index/` and
+   `journals/` folders are shared and keep what the arcade wrote to them since.
+
+### Stops, resumes, a changed original
+
+- Each write transaction of the copy (256 MB of rows, or 15 s) also records the position reached and the
+  per-table digests in the new file's `_meta` (`flatten.*`), committed with the rows; the bodies are written before
+  the pointers, as in every write. The new file is flushed (bodies first) every two minutes.
+- **Run the same command again after any stop** (Ctrl-C, kill -9, a power cut): it opens the part file for writing
+  (mdbx finishes recovering a kill there, which a read-only open refuses), cuts off body bytes past the last commit,
+  and goes on from the last committed row. A stop during the check starts the check over; a stop during the
+  switch finishes it (a leftover hard link is reused).
+- The original's identity (inode, size, last mdbx transaction) is recorded when the copy starts. If the original
+  changed since (the arcade ran), the part file and its body files are deleted and the copy starts over. A switch
+  is only made to a copy of the file as it is.
+- A rerun with another `--bodies-dir` than the copy in progress uses is refused.
+- The original is only ever opened read-only. If its last writer was killed, mdbx refuses a read-only open: start
+  and stop the arcade once, then run again.
+
+### After the switch: staying flat
+
+Nothing to set. The new file records the end of its body log in `_meta` (`vlog.end`, and `vlog.dir` when the bodies
+are in another folder), and **a file that has body files always opens with them**, with or without
+`ARCADE_FLAT_BODIES`. New blocks of the moved chain go to its body files. `ARCADE_FLAT_BODIES=1` (or `=<folder>`)
+in the arcade's environment is only needed for chains **installed after**, to start them flat too.
+
+Caveats:
+- **Only a build with flat bodies can open a moved chain.** An older arcaded would read the 21-byte pointers as
+  transactions. Keep the original (or roll back) until every arcaded that may open this folder has this code.
+- A moved chain whose bodies are in another folder can't be moved with **Move to [drive]** yet (the compact copy
+  refuses); one with its bodies beside the file can.
+- A body folder on another drive must be mounted when the arcade starts, or the arcade doesn't start (it says
+  which folder is missing; nothing is lost or set aside).
+
+MEASURED_PLACEHOLDER
 
 ## Tests
 

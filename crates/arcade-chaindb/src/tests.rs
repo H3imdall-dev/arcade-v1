@@ -2620,3 +2620,84 @@ fn addr_coins_timing() {
         eprintln!("fast {fast}: step 4 median {med:.2} s, {:.0} rows/s (runs {s:?}); {} address coins kept", v[0].2 as f64 / med, tables[fast].0);
     }
 }
+
+/// `arcaded chain-flatten` (docs/FLATBODIES.md): a chain's bodies move out of its file into body files, the original is
+/// only read until the switch and kept after it, the chain reads the same and syncs on flat, and the printed
+/// rollback brings the original back as it was. Then the same into another folder for the file and the bodies.
+#[test]
+fn chain_flatten_moves_bodies_out_switches_and_rolls_back() {
+    let Fixture { _dir: dir, db, p, g } = fixture();
+    let c = p.chain_no;
+    let blocks = busy_chain(&g, 30);
+    db.connect_blocks(p, &blocks[..20]).unwrap();
+    let all = |db: &ChainDb| {
+        let mut d = dump_chain(db, c);
+        d.push((BLOCK_TX.into(), db.store(c).read(|r| r.scan_prefix(BLOCK_TX, &k_chain(c))).unwrap()));
+        d
+    };
+    let before = all(&db);
+    let home = dir.path().to_path_buf();
+    let cdir = db.own_dir(c);
+    let orig = cdir.join("chain.mdbx");
+    let flat_already = db.store(c).vlog().is_some();
+    drop(db);
+    let key = p.key.to_string();
+    let args = |extra: &[&str]| -> Vec<String> { ["--chain", &key, "--home", home.to_str().unwrap()].iter().chain(extra).map(|s| s.to_string()).collect() };
+    if flat_already {
+        // ARCADE_FLAT_BODIES made the file flat from the start: nothing to move.
+        assert_eq!(crate::flatmove::cli(&args(&[]), home.clone()), 0);
+        return;
+    }
+    // Refused while the arcade runs (its lock is held).
+    {
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(home.join("arcaded.lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(crate::flatmove::cli(&args(&[]), home.clone()), 1);
+    }
+    let modified = std::fs::metadata(&orig).unwrap().modified().unwrap();
+    assert_eq!(crate::flatmove::cli(&args(&[]), home.clone()), 0, "copy and check");
+    assert!(cdir.join("chain.mdbx.flat-part").is_file());
+    assert_eq!(std::fs::metadata(&orig).unwrap().modified().unwrap(), modified, "the original is only read");
+    assert_eq!(crate::flatmove::cli(&args(&["--swap"]), home.clone()), 0, "switch");
+    let kept: Vec<_> = std::fs::read_dir(&cdir).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("chain.mdbx.inline-")).collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(std::fs::metadata(&kept[0]).unwrap().modified().unwrap(), modified);
+    let db = ChainDb::open(home.join("chain.mdbx")).unwrap();
+    assert!(db.store(c).vlog().is_some(), "flat after the switch, without ARCADE_FLAT_BODIES");
+    assert_eq!(all(&db), before);
+    for b in &blocks[..20] {
+        assert_eq!(db.block_raw(c, &b.hash()).unwrap().unwrap(), b.encode());
+    }
+    db.connect_blocks(p, &blocks[20..]).unwrap();
+    assert_eq!(db.tip(c).unwrap().unwrap().height, 30);
+    let synced = all(&db);
+    drop(db);
+    assert_eq!(crate::flatmove::cli(&args(&[]), home.clone()), 0, "already flat: nothing to do");
+    // The rollback as printed: the original exactly as it was.
+    let rb = std::fs::read_to_string(cdir.join("chain.mdbx.rollback.txt")).unwrap();
+    assert!(rb.contains("mv -f"));
+    std::fs::rename(&kept[0], &orig).unwrap();
+    let _ = std::fs::remove_file(cdir.join("chain.mdbx-lck"));
+    std::fs::remove_dir_all(cdir.join("chain.mdbx.bodies")).unwrap();
+    let db = ChainDb::open(home.join("chain.mdbx")).unwrap();
+    assert!(db.store(c).vlog().is_none());
+    assert_eq!(all(&db), before);
+    db.connect_blocks(p, &blocks[20..]).unwrap();
+    assert_eq!(all(&db), synced, "syncs on the same either way");
+    drop(db);
+
+    // Into another folder for the file and another for the bodies: the place file moves the chain there.
+    let (ssd, hdd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let to = ssd.path().join("x");
+    std::fs::create_dir_all(cdir.join("index")).unwrap();
+    std::fs::write(cdir.join("index").join("f"), b"index file").unwrap();
+    let a = args(&["--db-dir", to.to_str().unwrap(), "--bodies-dir", hdd.path().to_str().unwrap(), "--swap"]);
+    assert_eq!(crate::flatmove::cli(&a, home.clone()), 0);
+    assert!(hdd.path().join(&key).join("00000001.dat").is_file());
+    assert_eq!(std::fs::read(to.join("index").join("f")).unwrap(), b"index file");
+    let db = ChainDb::open(home.join("chain.mdbx")).unwrap();
+    assert!(db.placed_elsewhere(c) && db.own_dir(c) == std::fs::canonicalize(&to).unwrap());
+    assert_eq!(all(&db), synced);
+    drop(db);
+    assert!(orig.is_file(), "the original folder isn't touched");
+}

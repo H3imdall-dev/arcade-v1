@@ -481,6 +481,10 @@ usage: arcaded [options]
                         arcade keeps its node id; only into a new home (or one with the same key)
   --help, --version     print this or the version and exit
 
+  arcaded chain-flatten --chain KEY [--home DIR] [--db-dir DIR] [--bodies-dir DIR] [--swap]
+                        with the arcade stopped: move a chain's block bodies into flat body files
+                        and compact its chain.mdbx (docs/FLATBODIES.md; --help there for more)
+
 exit codes:
   0    stopped cleanly (\"arcaded: stopped\"): the coin caches were written
   1    couldn't start: the line before says why (another arcaded in this folder, a bad option, ...)
@@ -572,6 +576,10 @@ fn main() {
     more_open_files();
     be_polite();
     let args: Vec<String> = std::env::args().collect();
+    // An offline tool, run with the arcade stopped: a chain's block bodies into flat files (docs/FLATBODIES.md).
+    if args.get(1).map(String::as_str) == Some("chain-flatten") {
+        std::process::exit(arcade_chaindb::flatmove::cli(&args[2..], arcade_local::default_home()));
+    }
     // Asking what it is never starts one (a bare run starts the service in the default home).
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{USAGE}");
