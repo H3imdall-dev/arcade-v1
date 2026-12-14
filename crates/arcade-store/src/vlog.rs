@@ -22,7 +22,6 @@
 use crate::{Result, StoreError};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -44,6 +43,54 @@ pub(crate) const END_KEY: &[u8] = b"vlog.end";
 pub(crate) const DIR_KEY: &[u8] = b"vlog.dir";
 /// Buffered appends are written out once this many bytes wait.
 const BUF_MAX: usize = 8 << 20;
+
+/// Read exactly `buf.len()` bytes at `off` (pread on Unix, seek_read on Windows).
+fn read_at(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(f, buf, off)
+    }
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = std::os::windows::fs::FileExt::seek_read(f, &mut buf[done..], off + done as u64)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+fn write_at(f: &File, buf: &[u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::write_all_at(f, buf, off)
+    }
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            done += std::os::windows::fs::FileExt::seek_write(f, &buf[done..], off + done as u64)?;
+        }
+        Ok(())
+    }
+}
+
+/// A new file's name reaches the disk (fsync of the folder; Windows has no such call and needs none).
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
 
 pub(crate) fn is_ptr(v: &[u8]) -> bool {
     v.len() == PTR_LEN && v[0] == TAG
@@ -94,12 +141,16 @@ pub struct VLog {
     flushed: AtomicU64,
     flushed_no: AtomicU64,
     read_only: bool,
+    /// The database doesn't flush each commit (SafeNoSync): the bodies aren't either; they are synced
+    /// before every flush the database does ([`VLog::sync`]), so the last steady state a power cut rolls
+    /// back to always has its bodies on disk. A program crash loses nothing either way.
+    lazy: bool,
 }
 
 impl VLog {
     /// Open the log at `dir`, cutting off whatever lies past `end` (a crash between the body write
     /// and the commit). `end` is None for a log no commit has used yet.
-    pub(crate) fn open(dir: PathBuf, default_dir: bool, end: Option<(u32, u64)>, read_only: bool) -> Result<VLog> {
+    pub(crate) fn open(dir: PathBuf, default_dir: bool, end: Option<(u32, u64)>, read_only: bool, lazy: bool) -> Result<VLog> {
         if !read_only {
             std::fs::create_dir_all(&dir).map_err(other)?;
         }
@@ -127,7 +178,7 @@ impl VLog {
                 f.set_len(pos).map_err(other)?;
             }
             f.sync_data().map_err(other)?;
-            File::open(&dir).and_then(|d| d.sync_all()).map_err(other)?;
+            sync_dir(&dir).map_err(other)?;
         }
         Ok(VLog {
             dir,
@@ -137,6 +188,7 @@ impl VLog {
             flushed: AtomicU64::new(pos),
             flushed_no: AtomicU64::new(no as u64),
             read_only,
+            lazy,
         })
     }
 
@@ -200,7 +252,7 @@ impl VLog {
         self.current(w)?;
         let at = w.buf_at;
         let buf = std::mem::take(&mut w.buf);
-        w.file.as_ref().unwrap().write_all_at(&buf, at).map_err(other)?;
+        write_at(w.file.as_ref().unwrap(), &buf, at).map_err(other)?;
         w.buf_at = at + buf.len() as u64;
         if !w.unsynced.contains(&w.no) {
             let n = w.no;
@@ -218,18 +270,35 @@ impl VLog {
             return Ok(None);
         }
         self.write_out(&mut w)?;
+        if !self.lazy {
+            self.sync_locked(&mut w)?;
+        }
+        Ok(Some((w.no, w.pos)))
+    }
+
+    /// Every body written so far is on disk (before the database flushes its commits).
+    pub(crate) fn sync(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        let mut w = self.w.lock().unwrap();
+        self.write_out(&mut w)?;
+        self.sync_locked(&mut w)
+    }
+
+    fn sync_locked(&self, w: &mut Writer) -> Result<()> {
         for n in std::mem::take(&mut w.unsynced) {
             if n == w.no {
-                self.current(&mut w)?;
+                self.current(w)?;
                 w.file.as_ref().unwrap().sync_data().map_err(other)?;
             } else {
                 File::open(file_path(&self.dir, n)).and_then(|f| f.sync_data()).map_err(other)?;
             }
         }
         if std::mem::take(&mut w.new_file) {
-            File::open(&self.dir).and_then(|d| d.sync_all()).map_err(other)?;
+            sync_dir(&self.dir).map_err(other)?;
         }
-        Ok(Some((w.no, w.pos)))
+        Ok(())
     }
 
     /// After the commit that recorded `end`.
@@ -283,7 +352,7 @@ impl VLog {
         let on_disk = (no as u64) < self.flushed_no.load(Ordering::Acquire)
             || off + len as u64 <= self.flushed.load(Ordering::Acquire);
         if on_disk {
-            self.reader(no)?.read_exact_at(&mut v, off).map_err(other)?;
+            read_at(&*self.reader(no)?, &mut v, off).map_err(other)?;
         } else {
             // Appended in this write transaction and still in the buffer.
             let w = self.w.lock().unwrap();
@@ -292,7 +361,7 @@ impl VLog {
                 v.copy_from_slice(&w.buf[s..s + len]);
             } else {
                 drop(w);
-                self.reader(no)?.read_exact_at(&mut v, off).map_err(other)?;
+                read_at(&*self.reader(no)?, &mut v, off).map_err(other)?;
             }
         }
         if crc32fast::hash(&v) != crc {

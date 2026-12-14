@@ -1,5 +1,5 @@
 //! Block bodies in the B-tree vs in flat files (crate::vlog): the same real blocks, both ways.
-//!   bodybench build <src chain.mdbx> <dst dir> inline|flat <max body GB>
+//!   bodybench build <src chain.mdbx (a copy: it is opened for writing)> <dst dir> inline|flat <max body GB>
 //!       Copies a chain's raw transactions (core.v1.block_tx, in block order) into a new file the way a
 //!       sync lays them down: per transaction also a locator row at a random key (core.v1.txs) and a coin
 //!       row (core.v2.outputs), with older coins spent (deleted) as it goes, a commit every 50 blocks. The
@@ -36,7 +36,7 @@ fn txkey(b: u32, p: u32) -> [u8; 12] {
 fn open(dir: &std::path::Path, flat: Option<bool>) -> Store {
     let p = dir.join("chain.mdbx");
     match flat {
-        Some(true) => Store::open_bodies(&p, &SCHEMA, false, Some(None)).unwrap(),
+        Some(true) => Store::open_bodies(&p, &SCHEMA, false, Some(std::env::var_os("BODIES_DIR").map(std::path::PathBuf::from))).unwrap(),
         _ => Store::open_bodies(&p, &SCHEMA, false, None).unwrap(),
     }
 }
@@ -57,7 +57,8 @@ fn main() {
             std::fs::create_dir_all(&dir).unwrap();
             let s = open(&dir, Some(a[4] == "flat"));
             let max = (a[5].parse::<f64>().unwrap() * 1e9) as u64;
-            let opts = DatabaseOptions { no_sub_dir: true, max_tables: Some(256), mode: Mode::ReadOnly, ..Default::default() };
+            // Opened for writing so a file left unsynced is recovered: give it a copy, not a live file.
+            let opts = DatabaseOptions { no_sub_dir: true, max_tables: Some(256), mode: Mode::ReadWrite(Default::default()), ..Default::default() };
             let src = Database::<NoWriteMap>::open_with_options(&a[2], opts).unwrap();
             let txn = src.begin_ro_txn().unwrap();
             let t = txn.open_table(Some(BT)).unwrap();

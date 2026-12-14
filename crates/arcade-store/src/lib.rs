@@ -128,6 +128,17 @@ pub struct Store {
     vlog: Option<VLog>,
 }
 
+impl Drop for Store {
+    /// libmdbx flushes a SafeNoSync file when it closes: its bodies go to disk first.
+    fn drop(&mut self) {
+        if let Some(v) = &self.vlog {
+            if let Err(e) = v.sync() {
+                eprintln!("{}: syncing its body files on close: {e}", self.path.display());
+            }
+        }
+    }
+}
+
 /// libmdbx's page-operation counters (see [`Store::page_ops`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PageOps {
@@ -218,7 +229,7 @@ impl Store {
             return Err(StoreError::Other(format!("mdbx: setting page splits failed ({rc})")));
         }
         let canon = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
-        let vlog = vlog_setup(&db, &canon, schema, false, bodies)?;
+        let vlog = vlog_setup(&db, &canon, schema, false, bodies, !durable)?;
         let store = Store { db, schema, id: next_id(), path: canon, vlog };
         store.init()?;
         Ok(store)
@@ -236,7 +247,7 @@ impl Store {
         };
         let db = Database::open_with_options(path.as_ref(), opts)?;
         let canon = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
-        let vlog = vlog_setup(&db, &canon, schema, true, None)?;
+        let vlog = vlog_setup(&db, &canon, schema, true, None, false)?;
         let store = Store { db, schema, id: next_id(), path: canon, vlog };
         let txn = store.db.begin_ro_txn()?;
         let meta = txn.open_table(Some(META))?;
@@ -356,6 +367,9 @@ impl Store {
     /// Flush every commit to disk now (a SafeNoSync file's last commits included), so the next
     /// open, read-only ones too, finds a steady state with nothing to recover.
     pub fn sync(&self) -> Result<()> {
+        if let Some(v) = &self.vlog {
+            v.sync()?;
+        }
         self.db.sync(true)?;
         Ok(())
     }
@@ -730,7 +744,7 @@ pub fn remove_db(path: &Path) -> std::io::Result<()> {
 
 /// Open the body files of a database that uses them, or start them for a chain file when
 /// `ARCADE_FLAT_BODIES` is set (`1`: beside the file; a folder: `<folder>/<chain folder name>`).
-fn vlog_setup(db: &Database<NoWriteMap>, path: &Path, schema: &Schema, read_only: bool, want: Option<Option<PathBuf>>) -> Result<Option<VLog>> {
+fn vlog_setup(db: &Database<NoWriteMap>, path: &Path, schema: &Schema, read_only: bool, want: Option<Option<PathBuf>>, lazy: bool) -> Result<Option<VLog>> {
     if !schema.tables.iter().any(|t| vlog::TABLES.contains(&t.name)) {
         return Ok(None);
     }
@@ -748,23 +762,23 @@ fn vlog_setup(db: &Database<NoWriteMap>, path: &Path, schema: &Schema, read_only
     if let Some(end) = end {
         let default = dir.is_none();
         let dir = dir.unwrap_or_else(|| vlog::default_dir(path));
-        return Ok(Some(VLog::open(dir, default, Some(end), read_only)?));
+        return Ok(Some(VLog::open(dir, default, Some(end), read_only, lazy)?));
     }
     if read_only {
         return Ok(None);
     }
     if let Some(want) = want {
         return Ok(Some(match want {
-            None => VLog::open(vlog::default_dir(path), true, None, false)?,
-            Some(d) => VLog::open(d, false, None, false)?,
+            None => VLog::open(vlog::default_dir(path), true, None, false, lazy)?,
+            Some(d) => VLog::open(d, false, None, false, lazy)?,
         }));
     }
     match std::env::var("ARCADE_FLAT_BODIES").ok().filter(|v| !v.is_empty() && v != "0") {
         None => Ok(None),
-        Some(v) if v == "1" => Ok(Some(VLog::open(vlog::default_dir(path), true, None, false)?)),
+        Some(v) if v == "1" => Ok(Some(VLog::open(vlog::default_dir(path), true, None, false, lazy)?)),
         Some(v) => {
             let name = path.parent().and_then(|p| p.file_name()).map(|n| n.to_os_string()).unwrap_or_else(|| "chain".into());
-            Ok(Some(VLog::open(PathBuf::from(v).join(name), false, None, false)?))
+            Ok(Some(VLog::open(PathBuf::from(v).join(name), false, None, false, lazy)?))
         }
     }
 }
@@ -1216,8 +1230,9 @@ mod vlog_tests {
         let p = d.path().join("chain.mdbx");
         let s = open(&p);
         s.write(|w| w.put(T, b"a", &val(1, 900))).unwrap();
-        let f = OpenOptions::new().write(true).open(s.vlog().unwrap().dir().join("00000001.dat")).unwrap();
-        std::os::unix::fs::FileExt::write_all_at(&f, &[0xaa], 10).unwrap();
+        let mut f = OpenOptions::new().write(true).open(s.vlog().unwrap().dir().join("00000001.dat")).unwrap();
+        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(10)).unwrap();
+        f.write_all(&[0xaa]).unwrap();
         assert!(s.read(|r| r.get(T, b"a")).is_err());
     }
 
