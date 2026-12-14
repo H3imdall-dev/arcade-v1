@@ -903,15 +903,13 @@ const INSC = (() => {
     drawHelper();
     try {
       const v = await api("explorer.inscription", { chain: st.chain, id });
-      const ct = String(v.ct || v.content_type || "");
-      if (!/^text\/html/i.test(ct)) { site.lstate = { bad: `${v.id || id} is ${ct || "not readable"}, not an HTML page.` }; return drawHelper(); }
-      let sha = null;
-      try {
-        const r = await fetch(`${await contentBase()}/content/${encodeURIComponent(String(v.id))}`, { cache: "no-store" });
-        if (r.ok) sha = await shaHex(new Uint8Array(await r.arrayBuffer()));
-      } catch { /* served without a pinned hash */ }
+      // An HTML page: by its content type (text/html, any parameters, any case) or by how the arcade read it.
+      const ct = String(v.ct || v.content_type || (v.content && v.content.type) || "");
+      const html = /^\s*text\/html\b/i.test(ct) || (v.content && v.content.kind === "html");
+      if (!html) { site.lstate = { bad: `${v.id || id} is ${ct ? `"${ct}"` : "of a type this arcade couldn't read"}, not an HTML page.` }; return drawHelper(); }
+      // No sha256 for it: the inscription id already pins its content, which can't change on chain.
       const mine = (await myAddresses(st.chain)).includes(v.owner);
-      site.lstate = { ok: true, id: String(v.id), n: v.n, size: Number(v.size || 0), owner: v.owner || "", tag: v.owner_tag, mine, sha };
+      site.lstate = { ok: true, id: String(v.id), n: v.n, size: Number(v.size || 0), owner: v.owner || "", tag: v.owner_tag, mine };
     } catch (e) { site.lstate = { bad: `Couldn't find ${id} on ${pickedName()}: ${e.message || e}` }; }
     drawHelper();
   }
@@ -1050,7 +1048,6 @@ const INSC = (() => {
       const map = {}, sha = {};
       if (linked) {
         map["/index.html"] = ls.id;
-        if (ls.sha) sha["/index.html"] = ls.sha;
         steps.push({ label: "/index.html", type: "text/html", id: ls.id, reused: true, size: ls.size });
       }
       for (const x of linked ? [] : site.files) {
@@ -1059,7 +1056,8 @@ const INSC = (() => {
         else { steps.push({ label: path, type: x.type, data: b64(x.bytes), size: x.bytes.length }); map[path] = ref(steps.length - 1); }
         sha[path] = x.sha;
       }
-      const d = { p: "deploy", v: 2, name: name || "", entry: linked ? "/index.html" : pre + site.entry, map, sha256: sha };
+      const d = { p: "deploy", v: 2, name: name || "", entry: linked ? "/index.html" : pre + site.entry, map };
+      if (Object.keys(sha).length) d.sha256 = sha;
       if (site.mounts.length) d.mount = Object.fromEntries(site.mounts.map((m) => [m.prefix, m.id]));
       if (site.prev && ns?.mine) d.prev = site.prev;
       if (lib) d.lib = { title: site.title.trim(), version: site.version || undefined, license: site.license.trim() || undefined };
