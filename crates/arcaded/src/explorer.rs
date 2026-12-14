@@ -1440,7 +1440,7 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                 let Some(claim) = v["claim"].as_str() else { return Err(format!("{q} is not claimed on {}", x.p.name)) };
                 let born = arcade_ledger::inscnames::born_of(&x.node.chain, x.c(), claim).unwrap_or_default();
                 // `page` is the name `site` had before the names moved onto Arcade inscriptions: kept beside it.
-                return Ok(json!({"name": v["name"], "arcade": true, "site": v["site"], "page": v["page"], "readings": [{"rule": ".arcade", "number": born["n"],
+                return Ok(json!({"name": v["name"], "arcade": true, "site": v["site"], "page": v["page"], "parent": v["parent"], "subs": v["subs"], "readings": [{"rule": ".arcade", "number": born["n"],
                     "id": claim, "height": born["h"], "owner": v["holder"], "owner_tag": v["holder_tag"]}]}));
             }
             let r = names::lookup(&x.node.chain, x.c(), &q);
@@ -1922,16 +1922,27 @@ fn insc_site(x: &Ctx, name: &str) -> Value {
     use arcade_ledger::inscnames as ins;
     let name = name.trim().to_ascii_lowercase();
     let c = x.c();
-    let (claim, holder) = ins::claim(&x.node.chain, c, &name).map(|(i, o)| (Some(i), o)).unwrap_or((None, None));
     let hist = ins::history(&x.node.chain, c, &name);
+    // A subname has no claim of its own: it is its parent's (held by the parent's claim), once deployed.
+    let parent_name = arcade_ledger::arcnames::parent_name(&name);
+    let (claim, holder) = match ins::claim(&x.node.chain, c, parent_name.unwrap_or(&name)) {
+        Some((i, o)) if parent_name.is_none_or(|p| !hist.is_empty() || ins::subnames(&x.node.chain, c, p).contains(&name)) => (Some(i), o),
+        _ => (None, None),
+    };
     // A name that changed hands since its last deploy has no site until its new holder deploys ("moved" is newest).
     let now = ins::site(&x.node.chain, c, &name);
     let page = now.as_ref().map(|s| {
         let born = s["id"].as_str().and_then(|id| ins::born_of(&x.node.chain, c, id)).unwrap_or_default();
         json!({"id": s["id"], "kind": s["kind"], "height": s["h"], "number": born["n"]})
     });
+    // A subname is its parent's: name it, and its holder. A name lists its subnames.
+    let subs = if parent_name.is_none() { json!(ins::subnames(&x.node.chain, c, &name)) } else { Value::Null };
+    let parent = ins::parent_of(&x.node.chain, c, &name).map(|mut p| {
+        p["holder_tag"] = json!(p["holder"].as_str().and_then(|o| tag_of(x, o)));
+        p
+    });
     json!({"name": name, "claim": claim, "holder": holder, "holder_tag": holder.as_deref().and_then(|o| tag_of(x, o)),
-           "site": now, "page": page, "history": hist, "format": "arcade inscriptions", "scanning": insc_scanning(x)})
+           "site": now, "page": page, "history": hist, "parent": parent, "subs": subs, "format": "arcade inscriptions", "scanning": insc_scanning(x)})
 }
 
 /// A mint of a launch (arcade_ledger::ordlaunch) gets `item`: which collection item it is, so a preview draws the

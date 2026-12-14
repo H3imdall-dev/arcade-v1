@@ -345,6 +345,101 @@ fn a_deploy_counts_from_the_holder_or_a_deploy_key_and_keys_go_for_good_when_the
     c.walked_later(dir.path(), &["frog.arcade"], &[claim.txid.to_hex(), d2.txid.to_hex()]);
 }
 
+/// The user's rules (2026-12-13): a subdomain is valid only while its wallet holds the main domain, and a sale of the
+/// domain transfers the rights to everything assembled under the name: a subname is its parent's (no claim of its
+/// own), goes dark with it when it changes hands, and the new holder keeps the whole site with one adopt.
+#[test]
+fn a_subname_is_its_parents_and_a_new_holder_adopts_the_whole_site_with_one_inscription() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path());
+    let (ann, bob, eve, kblog, kall) = (1u8, 2u8, 9u8, 5u8, 6u8);
+    let ch = c.p.chain_no;
+    let deploy = |name: &str, n: u32| json!({"p": "deploy", "v": 2, "name": name, "entry": "/", "map": {"/": n}});
+    let site = |c: &Chain, n: &str| ins::site(&c.db, ch, n);
+    // Before frog.arcade is claimed, a deploy of a subname is nobody's.
+    let early = c.json(bob, deploy("docs.frog.arcade", 9));
+    c.mine(&[early]);
+    let frog = c.insc(ann, "application/json", FROG);
+    c.mine(&[frog.clone()]);
+    assert_eq!(c.site("docs.frog.arcade"), None);
+    // A subname claim inscription is nothing, from anybody: a subname has no claim of its own.
+    let (cl1, cl2) = (c.insc(ann, "text/plain", "docs.frog.arcade"), c.insc(bob, "application/json", r#"{"p":"dns","op":"reg","name":"docs.frog.arcade"}"#));
+    c.mine(&[cl1, cl2]);
+    assert_eq!(ins::claim(&c.db, ch, "docs.frog.arcade"), None);
+    assert_eq!(ins::holder(&c.db, ch, "docs.frog.arcade"), Some(c.addr(ann)));
+    // ann deploys frog and three subnames; a key for blog only, a key for all of frog. Somebody else's deploy, the
+    // blog key's deploy of anything but blog, and a name of four labels count for nothing.
+    let (f1, d1, s1) = (c.json(ann, deploy("frog.arcade", 1)), c.json(ann, deploy("docs.frog.arcade", 2)), c.json(ann, deploy("shop.frog.arcade", 3)));
+    let (k1, k2) = (
+        c.json(ann, json!({"p": "deploy-key", "name": "blog.frog.arcade", "key": c.addr(kblog), "op": "add"})),
+        c.json(ann, json!({"p": "deploy-key", "name": "frog.arcade", "key": c.addr(kall), "op": "add"})),
+    );
+    let (deep, ed) = (c.json(ann, deploy("a.b.frog.arcade", 4)), c.json(eve, deploy("docs.frog.arcade", 5)));
+    c.mine(&[f1.clone(), d1, s1.clone(), k1, k2, deep, ed]);
+    let (b1, kf, kd) = (c.json(kblog, deploy("blog.frog.arcade", 6)), c.json(kblog, deploy("frog.arcade", 7)), c.json(kblog, deploy("docs.frog.arcade", 8)));
+    let d2 = c.json(kall, deploy("docs.frog.arcade", 10));
+    c.mine(&[b1.clone(), kf, kd, d2.clone()]);
+    assert_eq!(c.site("frog.arcade"), Some(f1.txid.to_hex()));
+    assert_eq!(c.site("docs.frog.arcade"), Some(d2.txid.to_hex()), "the parent's key deploys its subnames too");
+    assert_eq!(c.site("blog.frog.arcade"), Some(b1.txid.to_hex()));
+    assert_eq!(c.site("a.b.frog.arcade"), None);
+    assert_eq!(ins::subnames(&c.db, ch, "frog.arcade"), vec!["blog.frog.arcade", "docs.frog.arcade", "shop.frog.arcade"]);
+    assert!(ins::may_deploy(&c.db, ch, "blog.frog.arcade", &c.addr(kblog)) && !ins::may_deploy(&c.db, ch, "frog.arcade", &c.addr(kblog)));
+    assert!(ins::may_deploy(&c.db, ch, "docs.frog.arcade", &c.addr(kall)) && ins::may_deploy(&c.db, ch, "docs.frog.arcade", &c.addr(ann)));
+    // frog.arcade is sold to bob: the name, its site and every subname go dark together, and every key is dropped.
+    let before = c.height();
+    let to_bob = c.send(ann, &frog.txid, bob);
+    c.mine(&[to_bob]);
+    for n in ["frog.arcade", "docs.frog.arcade", "blog.frog.arcade", "shop.frog.arcade"] {
+        assert_eq!(c.site(n), None, "{n} is dark until bob deploys or adopts");
+    }
+    assert_eq!(ins::holder(&c.db, ch, "docs.frog.arcade"), Some(c.addr(bob)));
+    assert!(!ins::may_deploy(&c.db, ch, "blog.frog.arcade", &c.addr(kblog)) && !ins::may_deploy(&c.db, ch, "docs.frog.arcade", &c.addr(kall)));
+    // Old hands add nothing; an adopt naming anything but the site frog had, or from anybody but bob, is nothing.
+    let (ad, kb) = (c.json(ann, deploy("docs.frog.arcade", 11)), c.json(kblog, deploy("blog.frog.arcade", 12)));
+    let (wrong, not_bob) = (
+        c.json(bob, json!({"p": "deploy", "v": 2, "name": "frog.arcade", "adopt": d2.txid.to_hex()})),
+        c.json(ann, json!({"p": "deploy", "v": 2, "name": "frog.arcade", "adopt": f1.txid.to_hex()})),
+    );
+    c.mine(&[ad, kb, wrong, not_bob]);
+    assert_eq!(c.site("frog.arcade"), None);
+    // bob deploys docs of his own, then adopts the rest in one inscription, dropping blog: frog and shop are back as
+    // they were (rows of his adopt), docs keeps his own deploy, blog stays dark.
+    let bd = c.json(bob, deploy("docs.frog.arcade", 13));
+    c.mine(&[bd.clone()]);
+    let adopt = c.json(bob, json!({"p": "deploy", "v": 2, "name": "frog.arcade", "adopt": format!("{}i0", f1.txid.to_hex()), "drop": ["Blog"]}));
+    c.mine(&[adopt.clone()]);
+    assert_eq!(c.site("frog.arcade"), Some(f1.txid.to_hex()));
+    assert_eq!(site(&c, "frog.arcade").unwrap()["adopted"], adopt.txid.to_hex());
+    assert_eq!(c.site("shop.frog.arcade"), Some(s1.txid.to_hex()));
+    assert_eq!(site(&c, "shop.frog.arcade").unwrap()["adopted"], adopt.txid.to_hex());
+    assert_eq!(c.site("docs.frog.arcade"), Some(bd.txid.to_hex()));
+    assert_eq!(c.site("blog.frog.arcade"), None);
+    // Adopting again while the site is live is nothing.
+    let again = c.json(bob, json!({"p": "deploy", "v": 2, "name": "frog.arcade", "adopt": f1.txid.to_hex()}));
+    c.mine(&[again]);
+    assert_eq!(site(&c, "frog.arcade").unwrap()["adopted"], adopt.txid.to_hex());
+    // frog.arcade on to eve: she adopts the site as bob left it. blog, dropped by bob, stays dropped; the blog key
+    // ann added stays dropped.
+    let to_eve = c.send(bob, &frog.txid, eve);
+    c.mine(&[to_eve]);
+    let eve_adopt = c.json(eve, json!({"p": "deploy", "v": 2, "name": "frog.arcade", "adopt": f1.txid.to_hex()}));
+    c.mine(&[eve_adopt.clone()]);
+    assert_eq!(c.site("frog.arcade"), Some(f1.txid.to_hex()));
+    assert_eq!(c.site("docs.frog.arcade"), Some(bd.txid.to_hex()));
+    assert_eq!(c.site("shop.frog.arcade"), Some(s1.txid.to_hex()));
+    assert_eq!(site(&c, "docs.frog.arcade").unwrap()["adopted"], eve_adopt.txid.to_hex());
+    assert_eq!(c.site("blog.frog.arcade"), None);
+    assert!(!ins::may_deploy(&c.db, ch, "blog.frog.arcade", &c.addr(kblog)));
+    // A reorg back to before the sale brings everything back as it was, keys too.
+    c.undo_to(before);
+    assert_eq!(ins::holder(&c.db, ch, "docs.frog.arcade"), Some(c.addr(ann)));
+    assert_eq!(c.site("docs.frog.arcade"), Some(d2.txid.to_hex()));
+    assert_eq!(c.site("blog.frog.arcade"), Some(b1.txid.to_hex()));
+    assert!(ins::may_deploy(&c.db, ch, "blog.frog.arcade", &c.addr(kblog)));
+    c.walked_later(dir.path(), &["frog.arcade", "docs.frog.arcade", "blog.frog.arcade", "shop.frog.arcade", "a.b.frog.arcade"], &[frog.txid.to_hex(), f1.txid.to_hex(), b1.txid.to_hex()]);
+}
+
 #[test]
 fn launches_and_mints_follow_the_launch_rules() {
     let dir = tempfile::tempdir().unwrap();

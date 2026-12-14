@@ -26,8 +26,25 @@
 //! An inscription's id here is its txid (64 hex); "<txid>i0" is taken as the same id, so JSON written the ord way
 //! names it too.
 //!
-//! The index is `inscnames.v3` (tables `sites.in3.*`) since a name changing hands empties its site (v2: since these
-//! rules); an arcade that kept an older one walks ARCADE again.
+//! The index is `inscnames.v4` (tables `sites.in4.*`) since subnames (v3: a name changing hands empties its site; v2:
+//! since these rules); an arcade that kept an older one walks ARCADE again.
+//!
+//! **Subnames are their parent's** (the user's rules, 2026-12-13: a subdomain is valid only while its wallet holds the
+//! main domain; a sale of the domain transfers the rights to the content assembled under the name, and its new owner
+//! must be able to keep the site exactly as it was without every subdomain inscription being sent along).
+//! `docs.frog.arcade` has no claim of its own: it is part of `frog.arcade`, its holder is `frog.arcade`'s holder, and
+//! it moves with it.
+//! - **A subname exists when the parent's side deploys it**: a deploy (or record) named `docs.frog.arcade` counts when
+//!   its maker held `frog.arcade` then, or was a deploy key of `frog.arcade`, or a deploy key of that subname only
+//!   (added by the parent's holder). One level only; a claim inscription of a subname is nothing.
+//! - **When the parent changes hands**, the parent and every subname go dark (a `moved` row each) and every deploy key
+//!   of them is dropped, as for any name.
+//! - **Adopt: the new holder keeps the whole site with one inscription.** `{"p":"deploy","v":2,"name":"frog.arcade",
+//!   "adopt":"<the deploy that was the site when it moved>","drop"?:["blog"]}` from the parent's holder (not a key)
+//!   brings back the parent's last site and each dark subname's last site (those in `drop` stay dark), as rows of its own
+//!   (`adopted`: the adopt's id). Files and deploys are served by id whoever made them; the adopt is the new holder
+//!   saying they stand behind them, so the Explorer shows who made each deploy and who adopted it. An adopt naming
+//!   anything else counts for nothing; a subname the new holder already deployed keeps its own deploy.
 //!
 //! **A name that changes hands has no site until its new holder deploys** (2026-12-07): the move is kept in the name's
 //! history as a `moved` row at its height and position, and the site is the newest row only when that row is a record
@@ -52,17 +69,18 @@ use arcade_chaindb::{BlockCtx, ChainDb, Indexer};
 use arcade_store::{KeyBuf, Result, TableDef};
 use serde_json::{json, Value};
 
-pub const INDEX: &str = "inscnames.v3";
-pub const CLAIM: &str = "sites.in3.claim"; // C|name -> claim id
-pub const NAME_OF: &str = "sites.in3.nameof"; // C|claim id -> name (the winning claims only)
-pub const OWN: &str = "sites.in3.own"; // C|id -> owner (claims and mints)
-pub const BORN: &str = "sites.in3.born"; // C|id -> {creator, ct, h, n} (every inscription: who made what)
-pub const SITE: &str = "sites.in3.site"; // C|name|h|pos -> {id, kind: "record"|"deploy"} or {kind: "moved", to}
-pub const KEY: &str = "sites.in3.key"; // C|name|address -> the holder who added it (removed, or the name moved: no row)
-pub const LAUNCH: &str = "sites.in3.launch"; // C|'l'|id -> terms JSON + minted; C|'m'|manifest -> launch id
-pub const MINT: &str = "sites.in3.mint"; // C|'i'|id -> {l, n}; C|'n'|launch|n -> id; C|'a'|launch|addr -> count; C|'p'|launch|j -> item
-pub const HOLE: &str = "sites.in3.hole"; // C -> the first height not read (u32 BE): the index stopped there
-const TABLES: [&str; 9] = [CLAIM, NAME_OF, OWN, BORN, SITE, KEY, LAUNCH, MINT, HOLE];
+pub const INDEX: &str = "inscnames.v4";
+pub const CLAIM: &str = "sites.in4.claim"; // C|name -> claim id
+pub const NAME_OF: &str = "sites.in4.nameof"; // C|claim id -> name (the winning claims only)
+pub const OWN: &str = "sites.in4.own"; // C|id -> owner (claims and mints)
+pub const BORN: &str = "sites.in4.born"; // C|id -> {creator, ct, h, n} (every inscription: who made what)
+pub const SITE: &str = "sites.in4.site"; // C|name|h|pos -> {id, kind: "record"|"deploy", adopted?} or {kind: "moved", to} or {kind: "dropped", by}
+pub const KEY: &str = "sites.in4.key"; // C|name|address -> the holder who added it (removed, or the name moved: no row)
+pub const SUBS: &str = "sites.in4.subs"; // C|parent|0|label -> "" (every subname that has had a site row or deploy key)
+pub const LAUNCH: &str = "sites.in4.launch"; // C|'l'|id -> terms JSON + minted; C|'m'|manifest -> launch id
+pub const MINT: &str = "sites.in4.mint"; // C|'i'|id -> {l, n}; C|'n'|launch|n -> id; C|'a'|launch|addr -> count; C|'p'|launch|j -> item
+pub const HOLE: &str = "sites.in4.hole"; // C -> the first height not read (u32 BE): the index stopped there
+const TABLES: [&str; 10] = [CLAIM, NAME_OF, OWN, BORN, SITE, KEY, SUBS, LAUNCH, MINT, HOLE];
 /// The index and tables of before (v1: rows split into lines and believed). Nothing reads them; a start deletes them.
 pub const OLD: (&str, [&str; 7]) = ("inscnames.v1", ["sites.in1.claim", "sites.in1.own", "sites.in1.born", "sites.in1.site", "sites.in1.key", "sites.in1.launch", "sites.in1.mint"]);
 /// The most one piece of an INSC inscription holds (engine: capacity 7,646 − 18).
@@ -188,6 +206,36 @@ fn owner_of(l: &Logged, c: u16, id: &str) -> Result<Option<String>> {
     Ok(l.get(OWN, &k(c).bytes(id.as_bytes()).done())?.and_then(|b| String::from_utf8(b).ok()))
 }
 
+/// The name that holds `name`: its parent for a subname, else itself.
+fn top(name: &str) -> &str {
+    arcnames::parent_name(name).unwrap_or(name)
+}
+
+/// The labels of a parent's subnames that have had a site row or a deploy key.
+fn subs_in(l: &Logged, c: u16, parent: &str) -> Result<Vec<String>> {
+    let pre = k(c).bytes(parent.as_bytes()).u8(0).done();
+    Ok(l.scan(SUBS, &pre)?.into_iter().filter_map(|(kk, _)| String::from_utf8(kk.get(pre.len()..)?.to_vec()).ok()).collect())
+}
+
+/// A name goes dark: its deploy keys are dropped for good and a `moved` row is its newest.
+fn go_dark(l: &Logged, c: u16, name: &str, h: u32, pos: u32, to: &str) -> Result<()> {
+    for (kk, _) in l.scan(KEY, &k(c).bytes(name.as_bytes()).u8(0).done())? {
+        l.del(KEY, &kk)?;
+    }
+    l.put(SITE, &k(c).bytes(name.as_bytes()).u8(0).u32(h).u32(pos).done(), json!({"kind": "moved", "to": to}).to_string().as_bytes())
+}
+
+/// The site a dark name had before it went dark: its newest row is `moved`, and this is the newest row before the
+/// `moved` rows in a row. None when it isn't dark, had no site, or an adopt dropped it.
+fn before_dark(l: &Logged, c: u16, name: &str) -> Result<Option<Value>> {
+    let rows = l.scan(SITE, &k(c).bytes(name.as_bytes()).u8(0).done())?;
+    let mut newest_first = rows.iter().rev().filter_map(|(_, v)| serde_json::from_slice::<Value>(v).ok());
+    match newest_first.next() {
+        Some(x) if x["kind"] == "moved" => Ok(newest_first.find(|x| x["kind"] != "moved").filter(|x| x["kind"] != "dropped")),
+        _ => Ok(None),
+    }
+}
+
 fn holder_of(l: &Logged, c: u16, name: &str) -> Result<Option<String>> {
     match l.get(CLAIM, &k(c).bytes(name.as_bytes()).done())?.and_then(|b| String::from_utf8(b).ok()) {
         Some(cid) => owner_of(l, c, &cid),
@@ -267,12 +315,13 @@ impl Indexer for InscNamesIndexer {
                     l.put(OWN, &key, to.as_bytes())?;
                     // A name that changes hands loses its deploy keys for good: the new holder never added them, and
                     // they don't come back if the name returns to the holder who did.
-                    if let Some(name) = l.get(NAME_OF, &key)? {
-                        for (kk, _) in l.scan(KEY, &k(c).bytes(&name).u8(0).done())? {
-                            l.del(KEY, &kk)?;
+                    // And its site goes dark until the new holder deploys or adopts it (later in this block counts), and
+                    // so does every subname of it: they are the name's and move with it.
+                    if let Some(name) = l.get(NAME_OF, &key)?.and_then(|b| String::from_utf8(b).ok()) {
+                        go_dark(l, c, &name, h, pos, &to)?;
+                        for label in subs_in(l, c, &name)? {
+                            go_dark(l, c, &format!("{label}.{name}"), h, pos, &to)?;
                         }
-                        // And its site goes dark until the new holder deploys (a deploy later in this block counts).
-                        l.put(SITE, &k(c).bytes(&name).u8(0).u32(h).u32(pos).done(), json!({"kind": "moved", "to": to}).to_string().as_bytes())?;
                     }
                 }
             }
@@ -283,7 +332,7 @@ impl Indexer for InscNamesIndexer {
 
 #[allow(clippy::too_many_arguments)]
 fn born(l: &Logged, c: u16, h: u32, pos: usize, id: &str, creator: &str, ct: &str, body: &[u8], ctx: &BlockCtx, p: &ChainParams) -> Result<()> {
-    // A claim.
+    // A claim: the first in chain order wins, for good. (A subname has no claim: it is its parent's.)
     if let Some(name) = arcnames::claim_name(ct, body) {
         let key = k(c).bytes(name.as_bytes()).done();
         if l.get(CLAIM, &key)?.is_none() {
@@ -294,25 +343,47 @@ fn born(l: &Logged, c: u16, h: u32, pos: usize, id: &str, creator: &str, ct: &st
         return Ok(());
     }
     let Ok(v) = serde_json::from_slice::<Value>(body) else { return Ok(()) };
-    let name = || v["name"].as_str().map(|n| n.trim().to_ascii_lowercase()).filter(|n| n.ends_with(arcnames::ENDING));
-    let holds = |name: &str| -> Result<bool> { Ok(holder_of(l, c, name)?.as_deref() == Some(creator)) };
-    let site_row = |name: &str, kind: &str| -> Result<()> {
-        l.put(SITE, &k(c).bytes(name.as_bytes()).u8(0).u32(h).u32(pos as u32).done(), json!({"id": id, "kind": kind}).to_string().as_bytes())
+    // A name of one label, or a subname of one (`docs.frog.arcade`).
+    let name = || {
+        let n = v["name"].as_str()?.trim().to_ascii_lowercase();
+        let ok = match arcnames::parent_name(&n) {
+            Some(parent) => arcnames::claim_name("text/plain", parent.as_bytes()).as_deref() == Some(parent) && arcnames::sub_label(&n[..n.len() - parent.len() - 1]),
+            None => n.ends_with(arcnames::ENDING),
+        };
+        ok.then_some(n)
+    };
+    // The holder of the name (of a subname: of its parent).
+    let holds = |name: &str| -> Result<bool> { Ok(holder_of(l, c, top(name))?.as_deref() == Some(creator)) };
+    let site_row = |name: &str, row: Value| -> Result<()> {
+        if let Some(parent) = arcnames::parent_name(name) {
+            l.put(SUBS, &k(c).bytes(parent.as_bytes()).u8(0).bytes(name[..name.len() - parent.len() - 1].as_bytes()).done(), b"")?;
+        }
+        l.put(SITE, &k(c).bytes(name.as_bytes()).u8(0).u32(h).u32(pos as u32).done(), row.to_string().as_bytes())
     };
     match v["p"].as_str() {
         Some("mesh") => {
             if let Some(n) = name().filter(|n| holds(n).unwrap_or(false)) {
-                site_row(&n, "record")?;
+                site_row(&n, json!({"id": id, "kind": "record"}))?;
             }
         }
         Some("deploy") if v["v"] == 2 => {
             let Some(n) = name() else { return Ok(()) };
+            // Adopt: the new holder of a name that changed hands brings back its site and its subnames' sites.
+            if v.get("adopt").is_some() {
+                if arcnames::parent_name(&n).is_none() && holds(&n)? {
+                    adopt(l, c, &n, &v, id, &site_row)?;
+                }
+                return Ok(());
+            }
             // A deploy key is the holder's who added it: its row goes when the name moves (the check that the adder
-            // still holds the name stays as a second lock).
-            let added_by = l.get(KEY, &k(c).bytes(n.as_bytes()).u8(0).bytes(creator.as_bytes()).done())?;
-            let keyed = added_by.is_some() && added_by == holder_of(l, c, &n)?.map(String::into_bytes);
-            if holds(&n)? || keyed {
-                site_row(&n, "deploy")?;
+            // still holds the name stays as a second lock). A subname also takes its parent's keys.
+            let holder = holder_of(l, c, top(&n))?;
+            let key_of = |name: &str| -> Result<bool> {
+                let added_by = l.get(KEY, &k(c).bytes(name.as_bytes()).u8(0).bytes(creator.as_bytes()).done())?;
+                Ok(holder.is_some() && added_by.as_deref() == holder.as_deref().map(str::as_bytes))
+            };
+            if holds(&n)? || key_of(&n)? || (n != top(&n) && key_of(top(&n))?) {
+                site_row(&n, json!({"id": id, "kind": "deploy"}))?;
             }
         }
         Some("deploy-key") => {
@@ -321,6 +392,10 @@ fn born(l: &Logged, c: u16, h: u32, pos: usize, id: &str, creator: &str, ct: &st
                 return Ok(());
             }
             let kk = k(c).bytes(n.as_bytes()).u8(0).bytes(key.trim().as_bytes()).done();
+            // A subname's key is dropped when its parent moves: the parent knows its subname from here on.
+            if let Some(parent) = arcnames::parent_name(&n) {
+                l.put(SUBS, &k(c).bytes(parent.as_bytes()).u8(0).bytes(n[..n.len() - parent.len() - 1].as_bytes()).done(), b"")?;
+            }
             match v["op"].as_str() {
                 Some("remove") => l.del(KEY, &kk)?,
                 _ => l.put(KEY, &kk, creator.as_bytes())?,
@@ -336,6 +411,28 @@ fn born(l: &Logged, c: u16, h: u32, pos: usize, id: &str, creator: &str, ct: &st
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// An adopt by `name`'s holder: when `name` is dark and the site it had then is `adopt`, that site is back, and so is
+/// each dark subname's, as rows of this adopt's; those in `drop` get a `dropped` row and stay dark. Anything else:
+/// nothing.
+fn adopt(l: &Logged, c: u16, name: &str, v: &Value, id: &str, site_row: &dyn Fn(&str, Value) -> Result<()>) -> Result<()> {
+    let Some(want) = v["adopt"].as_str().map(norm) else { return Ok(()) };
+    let Some(was) = before_dark(l, c, name)? else { return Ok(()) };
+    if was["id"].as_str().map(norm).as_deref() != Some(want.as_str()) {
+        return Ok(());
+    }
+    let back = |x: &Value| json!({"id": x["id"], "kind": x["kind"], "adopted": id});
+    site_row(name, back(&was))?;
+    let drop: Vec<String> = v["drop"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase())).collect()).unwrap_or_default();
+    for label in subs_in(l, c, name)? {
+        let sub = format!("{label}.{name}");
+        if let Some(x) = before_dark(l, c, &sub)? {
+            // Dropped: it stays dark, and a later adopt of this site doesn't bring it back either.
+            site_row(&sub, if drop.contains(&label) { json!({"kind": "dropped", "by": id}) } else { back(&x) })?;
+        }
     }
     Ok(())
 }
@@ -414,9 +511,46 @@ pub fn history(db: &ChainDb, c: u16, name: &str) -> Vec<Value> {
     out
 }
 
-/// The name's site now: its newest counting deploy or record {id, kind, h}; none when the name changed hands since.
+/// The name's site now: its newest counting deploy or record {id, kind, h, adopted?}; none when the name changed hands
+/// since (until its new holder deploys or adopts), and none for a subname whose parent isn't claimed.
 pub fn site(db: &ChainDb, c: u16, name: &str) -> Option<Value> {
-    history(db, c, name).into_iter().next().filter(|x| x["kind"] != "moved")
+    if !counts_now(db, c, name) {
+        return None;
+    }
+    history(db, c, name).into_iter().next().filter(|x| x["kind"] != "moved" && x["kind"] != "dropped")
+}
+
+/// Whether a name counts now: a name of one label whenever it is claimed; a subname whenever its parent is (its holder
+/// is the parent's holder).
+pub fn counts_now(db: &ChainDb, c: u16, name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    claim(db, c, arcnames::parent_name(&name).unwrap_or(&name)).is_some()
+}
+
+/// Who holds a name now: of a subname, its parent's holder.
+pub fn holder(db: &ChainDb, c: u16, name: &str) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    claim(db, c, arcnames::parent_name(&name).unwrap_or(&name)).and_then(|x| x.1)
+}
+
+/// For a subname, its parent: {name, claimed, holder}. None for a name of one label.
+pub fn parent_of(db: &ChainDb, c: u16, name: &str) -> Option<Value> {
+    let name = name.to_ascii_lowercase();
+    let parent = arcnames::parent_name(&name)?;
+    let pc = claim(db, c, parent);
+    Some(json!({"name": parent, "claimed": pc.is_some(), "holder": pc.and_then(|x| x.1)}))
+}
+
+/// The subnames of a name that have had a site or a deploy key, by label: ["blog.frog.arcade", "docs.frog.arcade"].
+pub fn subnames(db: &ChainDb, c: u16, name: &str) -> Vec<String> {
+    let name = name.to_ascii_lowercase();
+    let pre = k(c).bytes(name.as_bytes()).u8(0).done();
+    db.store(c)
+        .read(|r| r.scan_prefix(SUBS, &pre))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(key, _)| Some(format!("{}.{name}", String::from_utf8(key.get(pre.len()..)?.to_vec()).ok()?)))
+        .collect()
 }
 
 /// Every claimed name: [(name, claim id)].
@@ -435,12 +569,13 @@ pub fn names_of(db: &ChainDb, c: u16, address: &str) -> Vec<String> {
     names(db, c).into_iter().filter(|(_, id)| rget(db, c, OWN, &k(c).bytes(id.as_bytes()).done()).as_deref() == Some(address.as_bytes())).map(|(n, _)| n).collect()
 }
 
-/// Whether `address` may deploy for `name` now (its holder or one of its deploy keys).
+/// Whether `address` may deploy for `name` now: its holder (a subname's: its parent's), one of its deploy keys, or (for a
+/// subname) one of its parent's.
 pub fn may_deploy(db: &ChainDb, c: u16, name: &str, address: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    let holder = claim(db, c, &name).and_then(|(_, o)| o);
-    holder.as_deref() == Some(address)
-        || (holder.is_some() && rget(db, c, KEY, &k(c).bytes(name.as_bytes()).u8(0).bytes(address.as_bytes()).done()) == holder.map(String::into_bytes))
+    let Some(holder) = holder(db, c, &name) else { return false };
+    let key_of = |n: &str| rget(db, c, KEY, &k(c).bytes(n.as_bytes()).u8(0).bytes(address.as_bytes()).done()).as_deref() == Some(holder.as_bytes());
+    holder == address || key_of(&name) || arcnames::parent_name(&name).is_some_and(key_of)
 }
 
 /// A launch's row (terms, by, h, minted) and id.

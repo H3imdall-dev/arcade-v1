@@ -157,6 +157,18 @@ pub fn claim_name(ct: &str, body: &[u8]) -> Option<String> {
     name.ends_with(ENDING).then_some(name)
 }
 
+/// One label of a subname (`docs` of `docs.frog.arcade`): the label rule of names, ASCII only (inscnames, from v4).
+pub fn sub_label(label: &str) -> bool {
+    label.is_ascii() && names::spec_label(label)
+}
+
+/// The parent of a subname (`docs.frog.arcade` → `frog.arcade`); none for a name of one label.
+pub fn parent_name(name: &str) -> Option<&str> {
+    let rest = name.strip_suffix(ENDING)?;
+    let (sub, parent_label) = rest.split_once('.')?;
+    (!parent_label.contains('.')).then(|| &name[sub.len() + 1..])
+}
+
 /// A site record of a .arcade name an inline item's body makes, if any: sites.rs `parse`, the name as written ASCII
 /// only (as [`claim_name`]).
 pub fn record_of(body: &[u8]) -> Option<sites::Record> {
@@ -559,6 +571,20 @@ pub fn names_of(db: &ChainDb, c: u16, address: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subname_has_one_label_more() {
+        assert_eq!(parent_name("docs.frog.arcade"), Some("frog.arcade"));
+        assert_eq!(parent_name("frog.arcade"), None);
+        assert_eq!(parent_name("a.b.frog.arcade"), None);
+        assert_eq!(parent_name("docs.frog.doge"), None);
+        assert!(sub_label("docs") && sub_label("blog-2"));
+        for no in ["", "-x", "x-", "fr_og", "d\u{f6}cs", "a.b"] {
+            assert!(!sub_label(no), "{no}");
+        }
+        // A subname is never a claim.
+        assert_eq!(claim_name("text/plain", b"docs.frog.arcade"), None);
+    }
 
     #[test]
     fn a_mints_key_gives_its_id_back() {
