@@ -1818,6 +1818,54 @@ fn media_link(x: &Ctx, rec: &Value, id: &str) -> Option<Value> {
 }
 
 /// Types shown as text: text/*, JSON and JavaScript sent as application/*, and XML.
+/// What a held inscription is, for the Wallet's tabs: "token" (a -20 operation: under Tokens), "name" (a bare name
+/// such as heimy.doge: under Names), "nft" (a picture or an HTML page) or "other" (JSON, code, text, media...). A record
+/// this arcade doesn't keep (Shared storage) counts as "nft", as the list showed it before.
+fn ins_class(x: &Ctx, id: &str) -> &'static str {
+    let Some(m) = ord::inscription(&x.node.chain, x.p, id) else { return "nft" };
+    if m["proto"].as_str().is_some_and(|p| p.to_ascii_lowercase().ends_with("-20")) {
+        return "token";
+    }
+    let ct = m["ct"].as_str().unwrap_or("");
+    let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if base.starts_with("image/") || base == "text/html" {
+        return "nft";
+    }
+    if is_text(ct) && m["size"].as_u64().is_some_and(|n| n <= 1000) {
+        if let Ok((_, b)) = ord::content(&x.node.chain, x.p, id) {
+            let t = String::from_utf8_lossy(&b);
+            if token_text(&t) {
+                return "token";
+            }
+            if name_text(&t) {
+                return "name";
+            }
+        }
+    }
+    "other"
+}
+
+/// A -20 token operation, as the Wallet reads one (common.js tokenOfText): JSON with p "...-20", an op and a tick.
+fn token_text(t: &str) -> bool {
+    let t = t.trim();
+    t.starts_with('{')
+        && serde_json::from_str::<Value>(t).is_ok_and(|o| {
+            o["p"].as_str().is_some_and(|p| p.to_ascii_lowercase().ends_with("-20")) && o["op"].is_string() && !o["tick"].is_null()
+        })
+}
+
+/// A bare name, label.label (common.js nameOfText).
+fn name_text(t: &str) -> bool {
+    let t = t.trim().to_ascii_lowercase();
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    matches!(t.split_once('.'), Some((a, b)) if label(a) && label(b))
+}
+
 pub fn is_text(ct: &str) -> bool {
     let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     base.starts_with("text/")
@@ -2390,7 +2438,9 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
         // coin order (12-07: a new Digi was past the cut).
         let mut held = held;
         held.sort_by_cached_key(|id| std::cmp::Reverse(ord::parse_iid(id).and_then(|b| ord::number_of(&x.node.chain, c, &b)).unwrap_or(0)));
-        v["inscriptions"] = json!(held.iter().take(60).filter_map(|id| {
+        // How many: `ins_limit` (60 by default, at most 500; the Wallet's Show more).
+        let limit = req["ins_limit"].as_u64().unwrap_or(60).clamp(1, 500) as usize;
+        let show = |id: &String| {
             let mut i = match ord::inscription(&x.node.chain, x.p, id) {
                 Some(i) => i,
                 None => {
@@ -2412,8 +2462,33 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
             i.as_object_mut()?.remove("txs");
             with_item(x, &mut i);
             Some(i)
-        }).collect::<Vec<_>>());
-        v["inscription_count"] = json!(held.len());
+        };
+        if req["split"] == true {
+            // The Wallet's NFTs and Other inscriptions (2026-12-13): a wallet of 400 DRC-20 mints showed "1 of 473",
+            // the newest 60 being token operations the page then left out. Sorted here, over everything held:
+            // `inscriptions` pictures and HTML pages, `other_inscriptions` the rest (JSON, code, text, media);
+            // token operations (under Tokens) and name claims (under Names) are only counted.
+            let names: std::collections::HashSet<String> =
+                names::claims_of(&x.node.chain, c, &held).into_iter().filter_map(|n| n["id"].as_str().map(String::from)).collect();
+            let (mut nft, mut other, mut tokens, mut named) = (Vec::new(), Vec::new(), 0usize, 0usize);
+            for id in &held {
+                match if names.contains(id) { "name" } else { ins_class(x, id) } {
+                    "nft" => nft.push(id.clone()),
+                    "token" => tokens += 1,
+                    "name" => named += 1,
+                    _ => other.push(id.clone()),
+                }
+            }
+            v["inscriptions"] = json!(nft.iter().take(limit).filter_map(show).collect::<Vec<_>>());
+            v["other_inscriptions"] = json!(other.iter().take(limit).filter_map(show).collect::<Vec<_>>());
+            v["inscription_count"] = json!(nft.len());
+            v["other_count"] = json!(other.len());
+            v["inscription_counts"] = json!({"nft": nft.len(), "other": other.len(), "token": tokens, "name": named, "all": held.len()});
+            v["split"] = json!(true);
+        } else {
+            v["inscriptions"] = json!(held.iter().take(limit).filter_map(show).collect::<Vec<_>>());
+            v["inscription_count"] = json!(held.len());
+        }
     }
     // The name claims this address holds (the Wallet's Names): each with whether it is the first claim, the one that counts.
     if x.has("names") && want("names") {
@@ -3090,8 +3165,27 @@ mod tests {
         assert!(lean["inscriptions"][0].get("content").is_none());
         let bare = handle_here(&t.node, "explorer.address", &json!({"address": a, "history": false, "inscriptions": false}), false).unwrap();
         assert!(bare.get("inscriptions").is_none() && bare.get("inscription_count").is_none());
+        // Split (the Wallet's NFTs and Other inscriptions): all five are image/png, #12 a drc-20 operation.
+        let split = handle_here(&t.node, "explorer.address", &json!({"address": a, "history": false, "content": false, "split": true}), false).unwrap();
+        assert_eq!(split["inscription_count"], 4);
+        assert_eq!(split["inscription_counts"]["token"], 1);
+        assert_eq!(split["other_count"], 0);
+        assert_eq!(split["inscriptions"].as_array().unwrap().iter().map(|i| i["n"].as_u64().unwrap()).collect::<Vec<_>>(), vec![300, 99, 40, 7]);
+        let two = handle_here(&t.node, "explorer.address", &json!({"address": a, "history": false, "content": false, "split": true, "ins_limit": 2}), false).unwrap();
+        assert_eq!(two["inscriptions"].as_array().unwrap().len(), 2);
+        assert_eq!(two["inscription_count"], 4);
         // How far the ord index has read rides along, so a wallet can tell "none" from "not read yet".
         assert!(lean.get("ord_indexed_to").is_some() && lean["ord_tip"].as_u64().is_some() && lean.get("ord_start").is_some());
+    }
+
+    #[test]
+    fn wallet_texts_read_as_tokens_or_names() {
+        assert!(super::token_text(r#" {"p":"drc-20","op":"mint","tick":"doge","amt":"1"}"#));
+        assert!(!super::token_text(r#"{"p":"deploy","v":2,"name":"a.doge"}"#));
+        assert!(!super::token_text("hello"));
+        assert!(super::name_text("heimy.doge"));
+        assert!(super::name_text(" Heimy.Doge\n"));
+        assert!(!super::name_text("-a.doge") && !super::name_text("a.b.c") && !super::name_text("hello world"));
     }
 
     /// Names and block maps list newest first (by inscription number); order "name" keeps the alphabetical pages.
