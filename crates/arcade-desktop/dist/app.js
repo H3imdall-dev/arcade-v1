@@ -557,7 +557,7 @@ async function drawLinks(ch) {
 // wallet's Activity, Tokens and NFTs underneath.
 const usd = (c) => "$" + (c / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const isDD = (k) => k === "dgb" || k === "dgbtest";
-const W = { chain: null, sel: null, list: [], pickSig: "", tab: "activity", view: null, viewKey: "", viewAt: 0, dd: null, ddAt: 0 };
+const W = { chain: null, sel: null, list: [], pickSig: "", tab: "activity", view: null, viewKey: "", viewAt: 0, dd: null, ddAt: 0, insN: 60 };
 const cur = () => W.list.find((w) => w.id === W.sel) || W.list[0];
 const shortAddr = (a) => (a && a.length > 20 ? a.slice(0, 10) + "…" + a.slice(-6) : a || "");
 // Base units ("1234500", 3 decimals) as "1,234.5".
@@ -660,11 +660,11 @@ async function refreshWallet() {
     if (left) W.viewAt = 0; else if (key === W.viewKey) drawPane(ch);
   }
   if (w && (key !== W.viewKey || Date.now() - W.viewAt > 30000)) {
-    if (key !== W.viewKey) { W.view = null; drawPane(ch); }
+    if (key !== W.viewKey) { W.view = null; W.insN = 60; drawPane(ch); }
     W.viewKey = key; W.viewAt = Date.now();
     const links = window.arcadeExplorer?.links ? await window.arcadeExplorer.links() : {};
     const [view, ...others] = await Promise.all([w.address, ...(w.own ? w.kinds.filter((k) => k.address !== w.address).map((k) => k.address) : [])]
-      .map((a) => api("explorer.address", { chain: ch.key, address: a, ...links }).catch((e) => ({ error: e.message }))));
+      .map((a) => api("explorer.address", { chain: ch.key, address: a, ...links, split: true, ins_limit: W.insN }).catch((e) => ({ error: e.message }))));
     // Activity and NFTs of every address type of this wallet, in one list (tokens: the address shown).
     for (const o of others) {
       if (!o || o.error) continue;
@@ -673,6 +673,11 @@ async function refreshWallet() {
         const seen = new Set((view.inscriptions || []).map((i) => i.id));
         view.inscriptions = (view.inscriptions || []).concat(o.inscriptions.filter((i) => !seen.has(i.id)).map((i) => ({ ...i, other: true })));
         view.inscription_count = (view.inscription_count || 0) + (o.inscription_count || 0);
+      }
+      if (o.other_inscriptions) {
+        const seen = new Set((view.other_inscriptions || []).map((i) => i.id));
+        view.other_inscriptions = (view.other_inscriptions || []).concat(o.other_inscriptions.filter((i) => !seen.has(i.id)).map((i) => ({ ...i, other: true })));
+        view.other_count = (view.other_count || 0) + (o.other_count || 0);
       }
       if (o.names) {
         const seen = new Set((view.names || []).map((i) => i.id));
@@ -1090,12 +1095,19 @@ function drawPane(ch) {
   } else {
     // Token operations (DRC-20 and the other -20 formats) are left out: their balances are under Tokens.
     // Name claims too: they are under Names, with their own Send.
-    const ins = v.inscriptions && v.inscriptions.filter((i) => !tokenOfText(i.content && i.content.text) && !nameOfText(i.content && i.content.text)), lins = v.ledger_inscriptions || [], its = v.arcade_items || [];
+    // NFTs are pictures and HTML pages; everything else (JSON, code, text, media) is under Other inscriptions
+    // (2026-12-13). The arcade sorts them (split); an older arcade's mixed list is sorted here by its content.
+    const otherTab = W.tab === "other";
+    const isNft = (i) => { const c = i.content || {}; return !c.kind || c.kind === "image" || c.kind === "html" || /^(image\/|text\/html)/i.test(c.type || i.ct || ""); };
+    const raw = v.inscriptions && v.inscriptions.filter((i) => !tokenOfText(i.content && i.content.text) && !nameOfText(i.content && i.content.text));
+    const ins = raw && (otherTab ? [...(v.other_inscriptions || []), ...raw.filter((i) => !isNft(i))] : raw.filter(isNft));
+    const insTotal = v.split ? (otherTab ? v.other_count : v.inscription_count) : null;
+    const lins = otherTab ? [] : v.ledger_inscriptions || [], its = otherTab ? [] : v.arcade_items || [];
     if (!ins && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, `No NFTs shown: ${ch.name} needs its ord index here (Chains & Coins).`)); return; }
     const lag = ins ? ordLag(v) : null;
     const lagNote = !lag && v.mesh_parts && v.mesh_parts.ord ? `Your ${ch.name} NFTs are shown via the mesh, from an arcade keeping the whole NFT index.`
       : lag ? `${ch.name}'s NFT index is still catching up (block ${num(lag.to)} of ${num(lag.tip)}), so NFTs you hold may not show yet.` : "";
-    if (!(ins || []).length && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, lagNote || "No NFTs in this wallet.")); return; }
+    if (!(ins || []).length && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, lagNote || (otherTab ? "No other inscriptions in this wallet: pictures and HTML pages are under NFTs, token operations under Tokens, names under Names." : "No NFTs in this wallet."))); return; }
     const thumb = (c, n) => {
       const t = h("div", { class: "x-thumb" });
       if (c.kind === "image") t.append(h("img", { src: c.data, alt: `inscription ${n}`, loading: "lazy" }));
@@ -1133,7 +1145,8 @@ function drawPane(ch) {
         }))) : "",
       ins && ins.filter(keep).length ? h("div", {},
         both ? h("h3", {}, "Inscriptions") : "",
-        v.inscription_count > ins.length ? h("p", { class: "note" }, `Showing ${ins.length} of ${num(v.inscription_count)}.`) : "",
+        insTotal > ins.length ? h("p", { class: "note" }, `Showing ${ins.length} of ${num(insTotal)}. `,
+          h("button", { class: "small", onclick: () => { W.insN = Math.min(500, W.insN + 60); W.viewAt = 0; refreshWallet(); } }, "Show more")) : "",
         h("div", { class: "x-grid" }, ins.filter(keep).map((i) => {
           // Send (2026-11-12, ord.send): the coin whole to the recipient, signed by whichever of this wallet's
           // addresses holds it (any address type, any slot: 2026-12-05).
