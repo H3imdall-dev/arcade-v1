@@ -161,6 +161,10 @@ fn handle(node: Arc<Node>, s: UnixStream) {
             if req["cmd"] == "svc.attach" {
                 return crate::svcmesh::attach(node, &mut lines, w, &req);
             }
+            // A stream (crate::svcstream): this connection becomes it.
+            if req["cmd"] == "svc.open" {
+                return crate::svcstream::open_socket(node, &mut lines, w, &req);
+            }
             if req["cmd"] == "svc.ask" && req["stream"] == true {
                 let mut ww = match w.try_clone() {
                     Ok(x) => x,
@@ -558,6 +562,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "svc.pay" => crate::svcmesh::pay(node, req),
         "svc.paid" => crate::svcmesh::paid(node, req),
         "svc.attach" => Err("svc.attach is for the API socket only (it keeps the connection)".into()),
+        "svc.open" => Err("svc.open is for the API socket only (the connection becomes the stream)".into()),
         "mesh.dials" => Ok(crate::meshsvc::dials_status()),
         "mesh.name" => Ok(json!({"name": crate::meshsvc::public_name(node)})),
         "mesh.name_set" => crate::meshsvc::set_public_name(node, req["name"].as_str().ok_or("name required (\"\" clears it)")?),

@@ -13,6 +13,7 @@
 //! - **Offers.** `svc.offers {service?}`: every arcade's offer, with its @tag, public name, pay_to and link state;
 //!   `out_of_reach` when an ask here couldn't link it in the last 15 minutes (those go last). An offer from an arcade
 //!   with no public name carries `via`: relays it can be reached through, each with an address anyone can dial.
+//! - **Streams.** `svc.open`: a long-lived two-way byte stream to a helper (crate::svcstream).
 //! - **Paying.** `svc.pay {to, amount, memo}` (ARCADE, a memo of up to 80 bytes) and `svc.paid {txid, memo?}` (is it in
 //!   a block, what it paid this arcade's address, whether the memo is in it).
 //!
@@ -137,10 +138,15 @@ pub fn attach(node: Arc<Node>, lines: &mut dyn Iterator<Item = std::io::Result<S
         Ok(x) => x,
         Err(_) => return detach(&node, &service, gen),
     };
+    let n2 = node.clone();
     let writer = std::thread::Builder::new().name(format!("svc {service} out")).spawn(move || {
         for v in rx {
             if writeln!(ww, "{v}").is_err() {
                 break;
+            }
+            // A stream's bytes the helper took (crate::svcstream: its flow control counts what was written).
+            if let (Some(id), Some(b)) = (v["data"]["id"].as_u64(), v["data"]["b64"].as_str()) {
+                crate::svcstream::delivered(&n2, id, crate::svcstream::b64_len(b));
             }
         }
     });
@@ -149,7 +155,12 @@ pub fn attach(node: Arc<Node>, lines: &mut dyn Iterator<Item = std::io::Result<S
             let _ = tx.send(json!({"error": "a line that isn't JSON"}));
             continue;
         };
-        if let Some(o) = v.get("out") {
+        if let Some(r) = crate::svcstream::helper_line(&node, &service, gen, &v) {
+            // a stream's accept, refuse, data or close (crate::svcstream)
+            if let Err(e) = r {
+                let _ = tx.send(json!({"error": e, "id": v.as_object().and_then(|o| o.values().next()).map(|o| o["id"].clone())}));
+            }
+        } else if let Some(o) = v.get("out") {
             if let Err(e) = helper_out(&service, gen, o) {
                 let _ = tx.send(json!({"error": e, "id": o["id"]}));
             }
@@ -163,7 +174,7 @@ pub fn attach(node: Arc<Node>, lines: &mut dyn Iterator<Item = std::io::Result<S
                 }
             }
         } else {
-            let _ = tx.send(json!({"error": "a helper writes {\"out\": ...} or {\"offer\": ...}"}));
+            let _ = tx.send(json!({"error": "a helper writes {\"out\": ...}, {\"offer\": ...}, or a stream's {\"accept\"|\"refuse\"|\"data\"|\"close\": ...}"}));
         }
     }
     let _ = w.shutdown(std::net::Shutdown::Both);
@@ -186,6 +197,7 @@ fn detach(node: &Node, service: &str, gen: u64) {
     for (_, o) in open {
         finish_err(o.target, "the service stopped on that arcade");
     }
+    crate::svcstream::helper_gone(node, service, gen);
     if had_offer {
         // Said with no body: others drop it at once instead of after OFFER_KEEP.
         say_offer(node, service, None);
@@ -317,8 +329,37 @@ fn deliver(node: &Node, service: &str, from: &str, who: Option<String>, body: Va
     let id = s.next;
     s.helpers.get_mut(service).unwrap().open.insert(id, Open { target, at: Instant::now() });
     drop(s);
-    let tag = crate::arcledger::chain().ok().and_then(|p| who.as_deref().and_then(|a| arcade_ledger::index::tag_of(&node.chain, p.chain_no, a).ok().flatten()));
+    let tag = tag_of(node, who.as_deref());
     let _ = tx.send(json!({"in": {"id": id, "from": from, "who": who, "tag": tag, "body": body}}));
+}
+
+/// The @tag of an asker's ARCADE address.
+pub(crate) fn tag_of(node: &Node, who: Option<&str>) -> Option<String> {
+    crate::arcledger::chain().ok().and_then(|p| who.and_then(|a| arcade_ledger::index::tag_of(&node.chain, p.chain_no, a).ok().flatten()))
+}
+
+/// The helper attached for `service`: its attachment and its lines (crate::svcstream).
+pub(crate) fn helper_of(service: &str) -> Option<(u64, Sender<Value>)> {
+    st().lock().unwrap().helpers.get(service).map(|h| (h.gen, h.tx.clone()))
+}
+
+/// Tests elsewhere (crate::svcstream): a helper attached without a socket, and gone again.
+#[cfg(test)]
+pub(crate) fn test_attach(service: &str, tx: Sender<Value>) -> u64 {
+    let mut s = st().lock().unwrap();
+    s.next += 1;
+    let gen = s.next;
+    s.helpers.insert(service.to_string(), Helper { gen, tx, open: HashMap::new(), offer: None, said: None });
+    gen
+}
+
+#[cfg(test)]
+pub(crate) fn test_detach(service: &str, gen: u64) {
+    let had = st().lock().unwrap().helpers.get(service).is_some_and(|h| h.gen == gen);
+    if had {
+        st().lock().unwrap().helpers.remove(service);
+        crate::svcstream::helper_gone(&crate::sitesvc::tests::shared().node, service, gen);
+    }
 }
 
 // ---------------------------------------------------------------- offers
@@ -425,7 +466,7 @@ pub fn list_offers(node: &Node, req: &Value) -> Result<Value, String> {
 /// `svc.services`: the helpers attached here, with their offers and open requests.
 pub fn services() -> Value {
     let s = st().lock().unwrap();
-    json!(s.helpers.iter().map(|(k, h)| json!({"service": k, "offer": h.offer, "open": h.open.len()})).collect::<Vec<_>>())
+    json!(s.helpers.iter().map(|(k, h)| json!({"service": k, "offer": h.offer, "open": h.open.len(), "streams": crate::svcstream::count(k)})).collect::<Vec<_>>())
 }
 
 // ---------------------------------------------------------------- frames from links
@@ -448,6 +489,8 @@ pub fn on_frame(node: &Node, peer: &str, f: &Frame) {
     match f.head["op"].as_str().unwrap_or("") {
         "offer" => on_offer(node, peer, &f.head),
         "q" => on_piece(node, peer, f),
+        // streams (crate::svcstream)
+        op if crate::svcstream::OPS.contains(&op) => crate::svcstream::on_frame(node, peer, f),
         "lane" => crate::svclane::peer_takes(peer, f.head["can"] != false, f.head["sh"] == true, f.head["bulk"] == true),
         _ => {}
     }
@@ -520,7 +563,7 @@ fn grant_words(service: &str, arcade: &str, address: &str, expires: u64) -> Stri
 }
 
 /// The address a grant proves for `service` at this arcade (`me`), or why not.
-fn grant_ok(g: &Value, service: &str, me: &str) -> Result<String, String> {
+pub(crate) fn grant_ok(g: &Value, service: &str, me: &str) -> Result<String, String> {
     let address = g["address"].as_str().filter(|a| (20..=64).contains(&a.len())).ok_or("a grant with no address")?;
     let expires = g["expires"].as_u64().unwrap_or(0);
     let now = now_s();
@@ -540,7 +583,7 @@ fn grant_ok(g: &Value, service: &str, me: &str) -> Result<String, String> {
 /// Signed with this arcade's ARCADE key whether ARCADE is installed here or only borrowed (Martin 2026-11-21:
 /// "identifying a buyer needs ARCADE installed locally should not be. it should work borrowed"): a grant needs the key
 /// and the chain's params, not its ledger tables.
-fn my_grant(node: &Node, service: &str, arcade: &str) -> Option<Value> {
+pub(crate) fn my_grant(node: &Node, service: &str, arcade: &str) -> Option<Value> {
     let p = crate::arcledger::write_chain().ok()?;
     let (address, _, sk) = crate::arcledger::sender(node, p).ok()?;
     let key = format!("svc_grant:{service}:{arcade}");
@@ -593,7 +636,7 @@ fn out_of_reach(arcade: &str) -> bool {
 /// Make sure there is a mesh link to `arcade`: its public name from any offer of its, every address we know it by
 /// (peer book, its "hi"), a relay that lists it, a relay its offer names (dialed first, then asked), a UDP
 /// introduction, all at once, up to REACH_WAIT (RELAY_WAIT when a relay is on the way: its link takes longer).
-fn reach(node: &Node, arcade: &str) -> Result<(), String> {
+pub(crate) fn reach(node: &Node, arcade: &str) -> Result<(), String> {
     if crate::crvia::linked(arcade) {
         unreached().remove(arcade);
         return Ok(());
@@ -823,6 +866,7 @@ pub fn run(node: Arc<Node>) {
         for (k, o) in due {
             say_offer(&node, &k, Some(&o));
         }
+        crate::svcstream::sweep(&node);
     }
 }
 
@@ -834,6 +878,7 @@ pub fn link_down(peer: &str) {
     if crate::crvia::linked(peer) {
         return;
     }
+    crate::svcstream::link_down(peer);
     let mut gone: Vec<(Sender<Value>, u64)> = Vec::new();
     {
         let mut s = st().lock().unwrap();

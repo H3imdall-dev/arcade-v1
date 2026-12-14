@@ -24,7 +24,7 @@
 //!   auth `"lane": "bulk"`, for service streams marked `"bulk": true` (an OS update's parts, a package: `bulk_service`),
 //!   so a 300 MB download never shares a connection with a voice turn. Said as `"bulk": true` in the lane hello; with
 //!   an arcade that didn't say it, bulk frames take the service lane as before.
-//! - A lane carries only `sv` `q` and `a` frames and pings, and Explorer questions and answers (`sh` `q`/`a`) between
+//! - A lane carries only `sv` `q` and `a` frames, streams' frames (svcstream.rs) and pings, and Explorer questions and answers (`sh` `q`/`a`) between
 //!   arcades that both said `"sh": true` in their lane hello (older arcades ignore `sh` frames on a lane). It ends with the mesh link (or when its own connection
 //!   does); frames it had not sent go back to the mesh link.
 
@@ -215,7 +215,7 @@ fn start_dial(c: Class, peer: &str, addr: String) {
 
 /// Whether a frame belongs on a lane: a service request's or answer's piece.
 fn rides(f: &Frame) -> bool {
-    f.kind() == "sv" && matches!(f.head["op"].as_str(), Some("q") | Some("a"))
+    f.kind() == "sv" && f.head["op"].as_str().is_some_and(|op| op == "q" || op == "a" || crate::svcstream::OPS.contains(&op))
 }
 
 /// An Explorer question or answer (`sh` `q`/`a`) for `peer`'s lane, when it has one and said its lanes carry them:
@@ -426,7 +426,8 @@ fn run(c: Class, node: &Node, link: &mut Link, peer: &str, id: u64) -> Result<()
             "ping" => link.send(&Frame::pong(&f))?,
             "sv" if rides(&f) => {
                 busy = Instant::now();
-                if !crate::crvia::on_answer(peer, &f) && f.head["op"] == "q" {
+                // an ask's piece, or a stream's frame (crate::svcstream)
+                if !crate::crvia::on_answer(peer, &f) && f.head["op"] != "a" {
                     crate::svcmesh::on_frame(node, peer, &f);
                 }
             }
@@ -465,6 +466,7 @@ mod tests {
     #[test]
     fn only_request_and_answer_pieces_ride() {
         assert!(rides(&sv("q", 0)) && rides(&sv("a", 3)));
+        assert!(rides(&sv("d", 0)) && rides(&sv("o", 0)) && rides(&sv("dk", 0)) && rides(&sv("k", 0)));
         assert!(!rides(&sv("offer", 0)) && !rides(&sv("lane", 0)));
         assert!(!rides(&Frame::new(json!({"t": "cr", "op": "a", "id": 1}))));
     }

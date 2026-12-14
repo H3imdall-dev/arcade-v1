@@ -162,6 +162,7 @@ mod relaysvc;
 mod samerouter;
 mod svclane;
 mod svcmesh;
+mod svcstream;
 mod walletproofs;
 mod turnsvc;
 mod v1copy;

@@ -111,6 +111,7 @@ cmds! {
     "svc.offers" Read "service?" "Services offered over the mesh: each arcade's offer, its @tag, public name, pay_to, link state and out_of_reach (couldn't be linked lately).";
     "svc.services" Read "" "The service helpers attached to this arcade, with their offers and open requests.";
     "svc.ask" Local "to, service, body, timeout?, stream?" "Ask a service at an arcade (node id, or \"self\" for this one) over the mesh; answers collected (bytes as base64), or streamed line by line on the socket.";
+    "svc.open" Local "to, service, body" "API socket only: open a long-lived two-way byte stream to a service at an arcade (node id, or \"self\"); once the helper accepts, the connection carries {\"data\": base64} lines both ways and ends with {\"close\": ...} (docs/SVC.md, Streams).";
     "svc.pay" Tip "to, amount, memo, client_ref?" "Pay ARCADE to an address with a memo of up to 80 bytes (a service's credit).";
     "svc.paid" Read "txid, memo?" "Whether a payment is in a block, what it paid this arcade's address, and whether the memo is in it.";
     "events" Read "n?, kind?" "Recent activity (newest first), optionally of one kind. events.since follows the log with a cursor.";
