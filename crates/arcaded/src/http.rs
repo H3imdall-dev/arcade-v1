@@ -954,13 +954,14 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
         return respond(&mut s, st, "application/json", &cors, body.as_bytes());
     }
     // A name's page on its own (sites on names, namesites.rs), and a library's files (/lib/): sandboxed as an
-    // inscription is.
+    // inscription is (site_csp: inline CSS and scripts, /content/ parts, and the site's own files).
     if path.starts_with("/site/") || path.starts_with("/lib/") {
         if !is_local {
             return respond(&mut s, "403 Forbidden", "text/plain", &[], b"this arcade's pages answer only this computer\n");
         }
         if let Some(a) = crate::namesites::route(node, &path, &query_fields(&r.query)) {
-            let mut extra = vec![("Content-Security-Policy", CONTENT_CSP.to_string()), ("Cache-Control", "no-store".to_string())];
+            let csp = site_csp(port(node), r.headers.get("host").and_then(|v| v.as_str()));
+            let mut extra = vec![("Content-Security-Policy", csp), ("Cache-Control", "no-store".to_string())];
             if let Some(to) = a.location {
                 extra.push(("Location", to));
             }
@@ -1226,6 +1227,21 @@ fn ins_csp(port: u16, host: Option<&str>) -> String {
         }
     }
     format!("sandbox allow-scripts allow-pointer-lock; default-src {c} data: blob:; script-src {c} 'unsafe-inline' 'unsafe-eval' data: blob:; style-src {c} 'unsafe-inline' data:; img-src {c} data: blob:; media-src {c} data: blob:; font-src {c} data:; connect-src {c} data: blob:; frame-src {c}; object-src 'none'; base-uri 'none'; form-action 'none'")
+}
+
+/// How a name's page (/site/) and a library's files (/lib/) are served: as an ord inscription is (ins_csp), plus 'self'
+/// for the site's own files. It was CONTENT_CSP (the arcade ledger's: no inline style or script, no fetch), so a
+/// self-contained HTML inscription linked to a name loaded at /content/<id> but lost its CSS and scripts by name.
+fn site_csp(port: u16, host: Option<&str>) -> String {
+    let c = ins_csp(port, host);
+    let mut out = Vec::new();
+    for d in c.split("; ") {
+        match d.split_once(' ') {
+            Some((k, v)) if k.ends_with("-src") && !v.contains("'none'") => out.push(format!("{k} 'self' {v}")),
+            _ => out.push(d.to_string()),
+        }
+    }
+    out.join("; ")
 }
 
 fn ord_content(node: &Node, id: &str) -> Option<(String, Vec<u8>)> {
@@ -1571,6 +1587,21 @@ pub(crate) mod tests {
     }
 
     use super::*;
+
+    /// A name's page loads as its inscription does: inline CSS and scripts, /content/ parts, its own files; still
+    /// sandboxed (no same origin, no forms, no plugins, no base).
+    #[test]
+    fn a_site_page_loads_as_its_inscription_does() {
+        let c = site_csp(8420, None);
+        assert!(c.starts_with("sandbox allow-scripts allow-pointer-lock; "), "{c}");
+        assert!(!c.contains("allow-same-origin"), "{c}");
+        for d in ["script-src 'self' http://127.0.0.1:8420/content/ 'unsafe-inline'", "style-src 'self' http://127.0.0.1:8420/content/ 'unsafe-inline'",
+                  "connect-src 'self' http://127.0.0.1:8420/content/", "frame-src 'self' http://127.0.0.1:8420/content/",
+                  "default-src 'self' http://127.0.0.1:8420/content/", "object-src 'none'", "base-uri 'none'", "form-action 'none'"] {
+            assert!(c.contains(d), "{d} in {c}");
+        }
+        assert!(!c.contains("object-src 'self'"), "{c}");
+    }
 
     /// A content type or header value with a line break can't end the head early: the CSP after it is still sent, and
     /// nothing the value carries becomes a header or the body.
