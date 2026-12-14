@@ -663,6 +663,8 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("next", "string", "The next from the page before (absent: the first page)."),
     ("after", "integer|string", "Start after this key or position (exclusive)."),
     ("all", "boolean", "All of them, not only the newest or own."),
+    ("split", "boolean", "explorer.address: sort held inscriptions into pictures and HTML pages (inscriptions) and the rest (other_inscriptions), token operations and name claims only counted."),
+    ("ins_limit", "integer", "explorer.address: how many inscriptions a list holds (60 by default; at most 500 from this computer's window, 60 otherwise)."),
     ("all_kinds", "boolean", "Also spend the wallet's other address types' coins."),
     ("amount", "integer|string", "An amount in the chain's smallest unit (satoshis; 8 decimals unless the answer says otherwise)."),
     ("arcade", "string", "An arcade's mesh node id (64 hex)."),
