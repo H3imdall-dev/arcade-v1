@@ -639,6 +639,41 @@ fn mint_pass(node: &Node, p: &'static ChainParams, j: &mut Value) {
     }
 }
 
+/// `dunes.job_stop {id}`: stop a dune mint job. Its mints not sent yet are left out and their coins (from the split)
+/// are let go to the wallet again; mints already out finish and are watched into blocks as before.
+pub fn job_stop(node: &Node, req: &Value) -> Result<Value, String> {
+    let id = s(req, "id").ok_or("id required")?;
+    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut jobs = load(node);
+    let j = jobs.iter_mut().find(|j| j["id"] == id.as_str()).ok_or("no such dune job")?;
+    if j["kind"] != "dune-mint" {
+        return Err("an etching is one transaction: there is nothing of it to stop".into());
+    }
+    if j["done"] == true {
+        return Ok(json!({"id": id, "stopped": 0, "note": "That job is done already."}));
+    }
+    let p = j["chain"].as_str().and_then(crate::chains::find).ok_or("unknown chain")?;
+    let split = Hash256::from_hex(j["split"]["txid"].as_str().unwrap_or("")).ok();
+    let total = j["slots"].as_array().map(|s| s.len()).unwrap_or(0);
+    let mut let_go = Vec::new();
+    for i in 0..total {
+        if j["slots"][i]["txid"].is_null() && j["slots"][i]["skipped"] != true {
+            j["slots"][i]["skipped"] = json!(true);
+            j["slots"][i]["why"] = json!("stopped: its coin goes back to the wallet");
+            if let Some(t) = split {
+                let_go.push(OutPoint { txid: t, vout: i as u32 });
+            }
+        }
+    }
+    j["stopped"] = json!(true);
+    let n = let_go.len();
+    if !let_go.is_empty() {
+        let _ = crate::coinctl::freeze(node, p.key, &let_go, false);
+    }
+    store(node, &jobs);
+    Ok(json!({"id": id, "stopped": n, "note": format!("Stopped: {n} mints not sent are left out and their coins are the wallet's again; mints already out finish.")}))
+}
+
 /// `dunes.jobs {chain?}`: this wallet's etchings and mint jobs, newest first, with their progress (no raw bytes).
 pub fn jobs(node: &Node, req: &Value) -> Result<Value, String> {
     let chain = s(req, "chain");

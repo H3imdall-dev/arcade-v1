@@ -26,6 +26,7 @@ mod announce;
 mod api;
 mod apikeys;
 mod arcaudit;
+mod mintjob;
 mod arcearn;
 mod arcfraud;
 mod arcborrow;
@@ -923,6 +924,11 @@ fn main() {
         // Doginals (ord inscriptions in pieces): the reveals that didn't fit go out as blocks take the earlier ones.
         let n = node.clone();
         std::thread::Builder::new().name("doginals".into()).spawn(move || doginals::run(n)).unwrap();
+    }
+    {
+        // Token mint jobs: each from its own split-off coin, 12 mints at a time (crate::mintjob).
+        let n = node.clone();
+        std::thread::Builder::new().name("mint jobs".into()).spawn(move || mintjob::run(n)).unwrap();
     }
     {
         // "cb" Core-data copies: asking, fetching, taking in, re-checking.

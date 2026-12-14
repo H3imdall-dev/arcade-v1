@@ -154,6 +154,11 @@ pub struct Extra {
     /// only, never on chain, so N identical bodies to one address are N inscriptions, and the same mark asked again
     /// finishes the one it started. None: identical requests are one inscription, as before.
     pub nonce: Option<String>,
+    /// Coin control (`ord.inscribe` coins): the commit spends exactly these of the wallet's free coins and no other.
+    pub coins: Option<Vec<arcade_chain::OutPoint>>,
+    /// A mint job's own coin (crate::mintjob): the commit spends exactly it (a confirmed coin of the job, or the change
+    /// of the job's last commit, still waiting), change back to the same address. Never from a request.
+    pub utxos: Option<Vec<Utxo>>,
 }
 
 impl Extra {
@@ -164,6 +169,8 @@ impl Extra {
             metaprotocol: req["metaprotocol"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
             pay: None,
             nonce: req["nonce"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(String::from),
+            coins: None,
+            utxos: None,
         }
     }
 
@@ -402,7 +409,25 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
             }
         }
         let (per_kb, dust) = rates_at(node, p);
-        let (keys, change, coins) = wallet_coins(node, p)?;
+        let (keys, change, coins) = match (&x.utxos, &x.coins) {
+            // A mint job's coin: its own key's address, change back there for the job's next mint.
+            (Some(u), _) => (vec![sk], own.clone(), u.clone()),
+            // Coin control: exactly the coins asked, each a free coin of this wallet (none frozen, none holding an
+            // inscription, tokens or dunes, none a mint job's).
+            (None, Some(ops)) => {
+                let (keys, change, free) = wallet_coins(node, p)?;
+                let mut picked = Vec::with_capacity(ops.len());
+                for op in ops {
+                    let c = free.iter().find(|c| c.outpoint == *op).ok_or_else(|| format!("coin {}:{} can't be spent here: not this wallet's, spent, frozen, held for a job or holding an inscription, tokens or dunes", op.txid.to_hex(), op.vout))?;
+                    picked.push(c.clone());
+                }
+                if picked.is_empty() {
+                    return Err("coins: give at least one".into());
+                }
+                (keys, change, picked)
+            }
+            _ => wallet_coins(node, p)?,
+        };
         let now = arcade_app::now() as u32;
         // (commit, reveals, their txids, what the reveals pay, postage, format)
         let (commit, reveals, rtxids, rfees, postage, format) = if taproot(p) {
@@ -434,6 +459,11 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
             "at": arcade_app::now(), "name": name.map(|n| n.chars().take(120).collect::<String>()), "format": format,
             "metaprotocol": x.metaprotocol, "metadata_bytes": x.metadata.as_ref().map(Vec::len),
         });
+        // The commit's change (what a mint job spends next, crate::mintjob): its output to the change address.
+        if let Some(v) = commit.outputs.iter().enumerate().skip(1).find(|(_, o)| o.script_pubkey == change).map(|(i, _)| i) {
+            j["change"] = json!(format!("{}:{v}", commit.txid.to_hex()));
+            j["change_value"] = json!(commit.outputs[v].value);
+        }
         save(node, &j)?;
         advance(node, &mut j, FIRST)
     })
@@ -511,6 +541,8 @@ fn wallet_coins(node: &Node, p: &'static ChainParams) -> Result<(Vec<arcade_wall
     let used = own_spent(node, p);
     let void = void_txids(node, p);
     let coins = o.coins.into_iter().filter(|c| !used.contains(&c.outpoint) && !void.contains(&c.outpoint.txid)).collect();
+    // Frozen coins and those a mint job holds (crate::coinctl::frozen) stay out, as from every send.
+    let coins = crate::coinctl::unfrozen(node, p, coins, |c: &Utxo| c.outpoint);
     Ok((o.keys, o.change.1, crate::ordsafe::keep_free(node, p, coins)))
 }
 
@@ -790,6 +822,7 @@ fn view(node: &Node, j: &Value) -> Value {
         "to": j["to"], "txids": j["txids"], "sent": sent, "total": total, "transactions": total, "fee": j["fee"], "postage": j["postage"],
         "state": state, "note": note, "format": j["format"].as_str().unwrap_or("doginals"),
         "in_blocks": j["mined"].as_u64().unwrap_or(0), "retry_at": j["retry_at"], "settled": j["settled"] == true,
+        "change": j["change"], "change_value": j["change_value"],
     })
 }
 
@@ -798,6 +831,12 @@ fn find(node: &Node, id: &str) -> Option<Value> {
 }
 
 /// One inscription (its id "<txid>i0", journal key, or any of its txids), or every unfinished one.
+/// The ids of this arcade's inscriptions whose every transaction a block holds: one read of the journal (for a mint
+/// job's count in blocks, crate::mintjob).
+pub fn confirmed_ids(node: &Node) -> std::collections::HashSet<String> {
+    journals(node).into_iter().filter(|j| j["confirmed"] == true && j["stopped"] != true).filter_map(|j| j["id"].as_str().map(str::to_string)).collect()
+}
+
 pub fn status(node: &Node, id: Option<&str>) -> Result<Value, String> {
     match id.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(json!({"jobs": journals(node).iter().filter(|j| j["done"] != true).map(|j| view(node, j)).collect::<Vec<_>>()})),
@@ -1172,7 +1211,7 @@ mod tests {
         assert!(quote(p, "image/webp", &vec![0; MAX_BYTES + 1], &Extra::default()).is_err());
         let none = Extra::default();
         assert_ne!(journal_key("ab", "peptest", "image/png", "nX", &none), journal_key("ab", "peptest", "image/png", "nY", &none));
-        let meta = Extra { metadata: None, metaprotocol: Some("brc-20".into()), pay: None, nonce: None };
+        let meta = Extra { metadata: None, metaprotocol: Some("brc-20".into()), ..Default::default() };
         assert_ne!(journal_key("ab", "ltc", "image/png", "nX", &none), journal_key("ab", "ltc", "image/png", "nX", &meta));
         assert!(quote(p, "image/webp", &body, &meta).is_err(), "no tags beyond the content type on a Doginal");
     }

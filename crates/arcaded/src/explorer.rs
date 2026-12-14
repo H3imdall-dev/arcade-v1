@@ -3142,8 +3142,9 @@ mod tests {
         // tick and an open one late in the alphabet still list.
         t.node.chain.store(c).write(|w| {
             for i in 0..25_000u32 {
-                let tick = format!("{:04}", i % 10_000) + ["", "a", "b"][(i / 10_000) as usize];
-                let tick = &tick[..tick.len().min(4)];
+                // 25,000 distinct 4-byte ticks ("0" and three base-36 digits), all before the letters.
+                let d = |n: u32| char::from_digit(n % 36, 36).unwrap();
+                let tick = format!("0{}{}{}", d(i / 1296), d(i / 36), d(i));
                 w.put(tokens::TICK, &KeyBuf::new().u16(c).bytes(format!("{tick}").as_bytes()).done(), json!({"n": 1000 + i, "supply": "1", "minted": "1"}).to_string().as_bytes())?;
             }
             for (tick, n) in [("billy", 9001u64), ("kabosu", 9002), ("zzzz", 9003)] {
