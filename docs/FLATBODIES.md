@@ -159,7 +159,54 @@ Caveats:
 - A body folder on another drive must be mounted when the arcade starts, or the arcade doesn't start (it says
   which folder is missing; nothing is lost or set aside).
 
-MEASURED_PLACEHOLDER
+### Measured (the mini, a real Pepecoin chain file)
+
+A copy of a test arcade's Pepecoin chain file: 30.06 GB, tip 1,318,773, 138.9 M rows in 40 tables, 28.3 M block
+bodies (10.87 GB).
+
+| On the mini's NVMe, cold cache | |
+|---|---|
+| Copy | 1 m 45 s: 17.59 GB of rows, **166 MB/s** (CPU-bound: 113 s user) |
+| Check (every row and body read back) | 41 s, **420 MB/s** |
+| Whole run | 2 m 28 s |
+| Size | 30.06 GB → **9.13 GB** chain.mdbx + 10.87 GB body files (20.0 GB: 33% less, the free and half-full pages stay behind) |
+| A pass over all 1,318,774 blocks by height through ChainDb (`examples/flatpass`), and 3,000 random blocks | the same digests before, after the switch, and after the rollback |
+
+- **kill -9** three times (copy at 42%, copy again, the check): each rerun went on from the last commit (or started
+  the check over); the result checked equal and the switch, the pass digests and the rollback were as above.
+- **Two folders** (`--db-dir` + `--bodies-dir`): the place file moved the chain, `index/` and `journals/` were copied
+  and compared, the pass digests were equal, the rollback (the place file removed) gave the original back.
+
+**On an emulated hard drive** (the bench's dm-delay: 8 ms per read, 4 ms per write, every I/O; cold cache; the run
+capped at 4 GB of memory, page cache included), the same file:
+
+| | One drive (all on the HDD) | New chain.mdbx on the NVMe, source and bodies on the HDD |
+|---|---|---|
+| Copy | 50 m 30 s (5.8 MB/s) | 49 m 58 s (5.9 MB/s) |
+| Check | 8 m 15 s (35.5 MB/s) | **2 m 42 s** (108.5 MB/s) |
+| Drive reads | 574,100 I/Os, 61.8 GB | 503,063 I/Os, 52.7 GB |
+
+- **The copy is bound by reading the original**: its B-tree in key order, page by page (block_meta's and the
+  index tables' pages are scattered). Where the new file goes makes no difference to it.
+- The check reads the new layout: the body files front to back in 16 MiB pieces, the database's pages in order.
+  With the database on another drive the body reads stay sequential.
+- This emulation charges every I/O a seek, sequential ones too, so it is the slow bound. On the NVMe the copy is
+  CPU-bound at 166 MB/s.
+
+**Node 2's Litecoin (373.5 GB, 8 TB WD Purple, 62 GB of memory), estimated from these:**
+
+| | Copy | Check | Total |
+|---|---|---|---|
+| Emulated-HDD rates (slow bound) | ~10.5 h | ~2.6 h | **~13 h** |
+| With chain.mdbx on an SSD | ~10.5 h | ~50 min | **~11.5 h** |
+| If the original reads mostly in order (~120 MB/s read while writing to the same drive) | ~1 h | ~45 min | ~2 h |
+| CPU floor (the mini's NVMe rates) | ~35 min | ~15 min | ~50 min |
+
+The copy's real rate on the 8 TB drive is the open number: it lies between the first row and the third, depending
+on how scattered the original's pages are. The progress lines give the rate and an ETA after a few minutes, and a
+stop costs at most the last 15 s. Space needed on that drive: ~373 GB more (63 + 310 GB) until the original is
+deleted. The SSD layout doesn't fit node 2 today: its SSD has 62 GB free, and `--db-dir` there also needs room for
+the chain's `index/` (29 GB) and `journals/` (52 GB).
 
 ## Tests
 
@@ -172,6 +219,15 @@ MEASURED_PLACEHOLDER
   - a damaged byte reported;
   - many files with reopen and copy;
   - bodies in another folder.
+- **The mover** (`arcaded chain-flatten`): 3 arcade-store tests (copy, check, finish and reopen at the final name;
+  a copy stopped three times goes on, a changed source is stale, the state reads back after a stop; the check
+  finds a damaged body byte, a missing row and a changed row) and a chaindb test (copy, refused while the arcade's
+  lock is held, original untouched, switch, every block reads the same, syncs on flat without the variable,
+  already-flat rerun, rollback, then the same into another folder for the file and the bodies). On a real chain:
+  see "Moving an existing chain", Measured.
+- **The whole workspace** on `team/flat-move` (node 2's v0.1.228 build plus this): 1,755 passed, 0 failed, 9 ignored
+  with `--test-threads 4`. With the default thread count, 75 chaindb tests fail with `Mdbx(OutOfMemory)` on the
+  mini; node 2's v0.1.228 build without these commits fails the same 75 the same way.
 - **The whole chaindb + ledger + store suite** with `ARCADE_FLAT_BODIES=1`: 183 passed, 0 failed, the same as
   without. That covers connect, reorg and disconnect, coin-cache crashes, pruning and sealing, init sync, Core
   import, address builds, index files, chain moves and splits.
