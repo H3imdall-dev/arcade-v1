@@ -45,7 +45,7 @@ pub(crate) const DIR_KEY: &[u8] = b"vlog.dir";
 const BUF_MAX: usize = 8 << 20;
 
 /// Read exactly `buf.len()` bytes at `off` (pread on Unix, seek_read on Windows).
-fn read_at(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+pub(crate) fn read_at(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::FileExt::read_exact_at(f, buf, off)
@@ -152,6 +152,11 @@ impl VLog {
     /// and the commit). `end` is None for a log no commit has used yet.
     pub(crate) fn open(dir: PathBuf, default_dir: bool, end: Option<(u32, u64)>, read_only: bool, lazy: bool) -> Result<VLog> {
         if !read_only {
+            // A log that has been written to must find its folder: one on another drive that isn't
+            // mounted is refused, never started again on the empty mount point.
+            if end.is_some() && !dir.is_dir() {
+                return Err(StoreError::Other(format!("body files: the folder {} isn't there (a drive not mounted?)", dir.display())));
+            }
             std::fs::create_dir_all(&dir).map_err(other)?;
         }
         let (no, pos) = end.unwrap_or((1, 0));

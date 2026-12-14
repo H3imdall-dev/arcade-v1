@@ -9,6 +9,7 @@
 //!   migrations, each in one write transaction; a newer version is refused.
 //! - All writes go through [`Store::write`], one transaction, committed or not at all.
 
+pub mod flatten;
 pub mod key;
 mod stream;
 pub mod vlog;
@@ -201,7 +202,22 @@ impl Store {
     /// (crate::vlog): `None` follows `ARCADE_FLAT_BODIES`, `Some(None)` beside the file, `Some(Some(dir))`
     /// in that folder. A file that already uses body files keeps using them either way.
     pub fn open_bodies(path: impl AsRef<Path>, schema: &'static Schema, durable: bool, bodies: Option<Option<PathBuf>>) -> Result<Store> {
-        let opts = DatabaseOptions {
+        let db = Database::open_with_options(path.as_ref(), Self::rw_options(schema, durable))?;
+        Self::open_db(db, path.as_ref(), schema, durable, bodies)
+    }
+
+    /// Read some `_meta` values of a file (no body files set up, no schema change). Opened for writing,
+    /// so libmdbx can finish what a stop left (a SafeNoSync file after a kill), which a read-only open
+    /// refuses. For tools that must know a file's state before opening it properly (crate::flatten).
+    pub fn probe_meta(path: impl AsRef<Path>, schema: &'static Schema, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
+        let db: Database<NoWriteMap> = Database::open_with_options(path.as_ref(), Self::rw_options(schema, false))?;
+        let txn = db.begin_ro_txn()?;
+        let meta = txn.open_table(Some(META))?;
+        keys.iter().map(|k| Ok(txn.get(&meta, k)?)).collect()
+    }
+
+    fn rw_options(schema: &Schema, durable: bool) -> DatabaseOptions {
+        DatabaseOptions {
             max_tables: Some(schema.tables.len() as u64 + 1 + ADDON_TABLE_SLOTS),
             max_readers: Some(MAX_READERS),
             no_sub_dir: true,
@@ -215,8 +231,10 @@ impl Store {
                 ..Default::default()
             }),
             ..Default::default()
-        };
-        let db = Database::open_with_options(path.as_ref(), opts)?;
+        }
+    }
+
+    fn open_db(db: Database<NoWriteMap>, path: &Path, schema: &'static Schema, durable: bool, bodies: Option<Option<PathBuf>>) -> Result<Store> {
         // Split a full page in the middle, not where the new key lands. libmdbx 0.14 defaults to
         // splitting at the insertion point (fewer pages written per commit), which leaves tables
         // written in random key order (address history, spends, coins, the tx index) half-full
@@ -228,7 +246,7 @@ impl Store {
         if rc != 0 {
             return Err(StoreError::Other(format!("mdbx: setting page splits failed ({rc})")));
         }
-        let canon = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let vlog = vlog_setup(&db, &canon, schema, false, bodies, !durable)?;
         let store = Store { db, schema, id: next_id(), path: canon, vlog };
         store.init()?;
