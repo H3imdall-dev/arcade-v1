@@ -86,7 +86,8 @@ fn is_letter(g: G) -> bool {
     matches!(g, G::UppercaseLetter | G::LowercaseLetter | G::TitlecaseLetter | G::ModifierLetter | G::OtherLetter)
 }
 
-/// One label of a name under the "spec" rule (1–63 letters, digits or dashes, not starting or ending with a dash).
+/// One label of a name under the "spec" rule (1–63 letters, digits or dashes, not starting or ending with a dash; letters
+/// of one script).
 pub(crate) fn spec_label(part: &str) -> bool {
     spec_part(part)
 }

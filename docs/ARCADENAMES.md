@@ -74,23 +74,28 @@ One kind of inscription per chain: on ARCADE that is the Arcade inscription (INS
 launches and mints are read from those by `arcade_ledger::inscnames` (index `inscnames.v4`, tables `sites.in4.*`). The
 inline items above are retired: still read where a command says `retired`, never written or counted anew.
 
-- **Subnames** (v4, the user's rules of 2026-12-13: "subdomains should take claims but only are valid if the wallet
-  also hold the main domain"; and a new holder of the domain who inscribes a subdomain again gets it, so a sale of the
-  domain and its site never depends on every subdomain inscription being sent along). `docs.frog.arcade`:
-  - **is claimed only by the holder of `frog.arcade`** at the time (the claim text or dns JSON, as for names); a claim
-    by anyone else is nothing. The parent's holder may claim it again to take it over from another wallet: the
-    subname's deploy keys are dropped and its site is dark (a `moved` row) until its new holder deploys. Provenance is
-    the deploys': the new holder can deploy the previous map exactly, since blocks are served by id whoever holds them.
-    The old claim inscription then moves no name;
-  - **counts only while the wallet holding it also holds `frog.arcade`**: a deploy, v1 record or deploy key for it
-    counts only when its maker held both then (a key's deploys: when the key's adder held both then), and its site
-    (Browser, `/site/`, directory) and `may_deploy` answer only while one wallet holds both now;
-  - when the parent moves, its subnames go dark at once (they don't move with it); when one wallet holds both again,
-    the subname's own last site is back, unless it changed hands or was taken over since;
-  - one level only (`a.b.frog.arcade` is no claim); each label as for names (letters, digits, dashes, ASCII).
-  `explorer.name` / `explorer.site` answer `parent: {name, claimed, holder, holder_tag, counts}` for a subname, and the
-  Explorer's name page shows it.
-- **A name that changes hands has no site until its new holder deploys** (v3). The move is kept in the name's history
+- **Subnames are their parent's** (v4, the user's rules of 2026-12-13: a subdomain is valid only while its wallet
+  holds the main domain, and selling the domain transfers the rights to the content assembled under the name, so the
+  new owner keeps the site exactly as it was without every subdomain inscription being sent along). `docs.frog.arcade`:
+  - **has no claim of its own.** It is part of `frog.arcade`: its holder is `frog.arcade`'s holder, and it moves with
+    it. A subname claim inscription is nothing, from anybody;
+  - **exists once the parent's side deploys it**: a deploy (or v1 record) named `docs.frog.arcade` counts when its
+    maker held `frog.arcade` then, or was a deploy key of `frog.arcade` (a parent's key deploys every subname), or a
+    deploy key of that subname only (`{"p":"deploy-key","name":"docs.frog.arcade",…}`, added by the parent's holder);
+  - **goes dark with its parent**: when `frog.arcade` changes hands, it and every subname get a `moved` row and every
+    deploy key of them is dropped for good;
+  - one level only (`a.b.frog.arcade` is nothing); each label as for names (letters, digits, dashes, ASCII).
+- **Adopt: the whole site with one inscription.** `{"p":"deploy","v":2,"name":"frog.arcade","adopt":"<id>",
+  "drop"?:["blog"]}` from the holder (not a deploy key), while the name is dark, where `<id>` is the deploy that was
+  its site when it went dark: that site is back, and so is each dark subname's last site, as rows of the adopt
+  (`adopted: <adopt id>`). Subnames in `drop` get a `dropped` row and stay dark, also through later adopts. A subname
+  the new holder deployed since keeps that deploy. An adopt naming anything else, or made while the site is live,
+  counts for nothing. Files and deploys are served by id whoever made them; the adopt is the holder standing behind
+  them, so the history shows who made each deploy and who adopted it.
+  `explorer.name` / `explorer.site` answer `parent: {name, claimed, holder, holder_tag}` for a subname (its claim and
+  holder are the parent's) and `subs` (the subnames with a site or key) for a name; the Explorer's name page shows
+  both, and "adopted by" on a site that came back by an adopt.
+- **A name that changes hands has no site until its new holder deploys or adopts it** (v3; adopt v4). The move is kept in the name's history
   (`kind: "moved"`), deploy keys go with it, and the old holder's deploys stop being the site at once. Blocks and
   mounted deploys are served by id whoever holds anything: a library mounted by its deploy id keeps working.
 - **What it reads.** Each block's own ledger rows (births and moves of inscriptions), and the body of a one-piece
