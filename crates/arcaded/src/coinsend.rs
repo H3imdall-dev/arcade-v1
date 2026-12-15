@@ -43,9 +43,10 @@ pub fn fee_policy(p: &ChainParams) -> FeePolicy {
         // (34 + 148) x 30 = 5,460 sat is dust.
         "jkc" => FeePolicy { fallback_per_kb: 200_000, floor_per_kb: 10_000, dust: 5_460 },
         // Bitcoin Core (policy.h, review of #137): minimum relay fee 1 sat/vB; dust relay fee 3,000 sat/kB, so a Legacy
-        // change output under 546 sats is dust. Fallback 10 sat/vB, used only when no estimate comes back (an installed
-        // chain's own pool, [`pool_rate`]; a borrowed one's lenders, crate::borrow::fee_rate).
-        "btc" | "btctest" => FeePolicy { fallback_per_kb: 10_000, floor_per_kb: 1_000, dust: 546 },
+        // change output under 546 sats is dust. Fallback 20 sat/vB (what Bitcoin paid before, and what swaps on it are built
+        // around), used for inscriptions only when no estimate comes back (an installed chain's own pool, [`pool_rate`];
+        // a borrowed one's lenders, crate::borrow::fee_rate).
+        "btc" | "btctest" => FeePolicy { fallback_per_kb: 20_000, floor_per_kb: 1_000, dust: 546 },
         _ => FeePolicy { fallback_per_kb: 20_000, floor_per_kb: 1_000, dust: 1_000 },
     }
 }
@@ -741,13 +742,13 @@ pub fn upgrade_blob(node: &Node, id: &arcade_arc::merkle::Hash, send: bool) -> R
 #[cfg(test)]
 mod tests {
 
-    /// Bitcoin's own fee rules (review of #137): 1 sat/vB floor, 10 sat/vB only as the fallback, 546-sat dust, and an
+    /// Bitcoin's own fee rules (review of #137): 1 sat/vB floor, 20 sat/vB only as the fallback, 546-sat dust, and an
     /// estimate never above 500 sat/vB; a pool's estimate is the rate where one block's worth of it ends.
     #[test]
     fn bitcoin_fees_follow_the_pool() {
         let btc = arcade_chain::params::by_key("btc").unwrap();
         let fp = super::fee_policy(btc);
-        assert_eq!((fp.floor_per_kb, fp.fallback_per_kb, fp.dust), (1_000, 10_000, 546));
+        assert_eq!((fp.floor_per_kb, fp.fallback_per_kb, fp.dust), (1_000, 20_000, 546));
         assert_eq!(super::ceiling_per_kb(btc), 500_000);
         let doge = arcade_chain::params::by_key("doge").unwrap();
         assert_eq!(super::ceiling_per_kb(doge), crate::claims::FEE_PER_KB, "the Doge family as before");

@@ -1599,7 +1599,8 @@ mod tests {
             let v = estimate(node, k, "image/png", &[], &Extra::default()).unwrap();
             assert_eq!((v["chain"].as_str(), v["max_file_bytes"].as_u64()), (Some(k), Some(most)), "{v}");
         }
-        assert!(estimate(node, "btc", "image/png", &[], &Extra::default()).is_err(), "a chain not written here says so");
+        // (Bitcoin is written since #137; Kotia has no inscriptions at all.)
+        assert!(estimate(node, "kot", "image/png", &[], &Extra::default()).is_err(), "a chain not written here says so");
     }
 
     /// Issue #162: a 5 MB Doginal signed whole (about 3,500 reveals, each a standard scriptSig) reads back byte for byte
