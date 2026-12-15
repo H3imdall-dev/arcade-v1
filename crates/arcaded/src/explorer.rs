@@ -156,7 +156,7 @@ pub const FORWARDABLE: &[&str] = &[
     "explorer.arc_storage_summary", "explorer.arc_segments", "explorer.arc_holders", "explorer.arc_payouts",
     "explorer.arc_ledger", "explorer.token_note", "explorer.prize_rows", "explorer.arc_blobs", "explorer.arc_fog_nodes",
     "explorer.richlist", "explorer.dunes", "explorer.dune", "explorer.dune_holders", "explorer.dune_events", "explorer.dune_outpoints",
-    "explorer.launch", "explorer.mint_of",
+    "explorer.launch", "explorer.mint_of", "explorer.raw_txs",
 ];
 
 /// What apps may read through the page API (GET /r/explorer/<name>?args=<json>, `page_read`): the public
@@ -1112,6 +1112,10 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                 r => r,
             }
         }
+        // Transactions as raw hex, by txid (up to RAW_TXS_MOST): what an arcade without the chain, or a light client,
+        // rebuilds an inscription from (namesites::txs_of), each checked against its txid by whoever reads it. Chain
+        // data: an arcade that doesn't keep the chain asks one that does (answer's forwarding).
+        "explorer.raw_txs" => raw_txs(&x, req),
         "explorer.address" => addr(&x, &s("address").ok_or("give an address")?, req),
         // The biggest holders (crate::richlist): made here from this arcade's own address index.
         "explorer.richlist" => {
@@ -2169,6 +2173,25 @@ fn parse_block(x: &Ctx, hash: &Hash256) -> Result<Block, String> {
 }
 
 /// A transaction: stored here, or from its (fetched) block when this arcade doesn't hold it.
+/// Most txids one explorer.raw_txs names (a Dogecoin inscription's pieces are about 1.5 kB each: 64 of them is about
+/// 200 kB of hex in one answer).
+pub const RAW_TXS_MOST: usize = 64;
+
+/// explorer.raw_txs {chain, txids: [..]}: {txs: [{txid, hex}]}, in the order asked; every one must be found.
+fn raw_txs(x: &Ctx, req: &Value) -> R {
+    let ids: Vec<&str> = req["txids"].as_array().ok_or("give txids: a list of txids")?.iter().filter_map(|v| v.as_str()).collect();
+    if ids.is_empty() || ids.len() > RAW_TXS_MOST {
+        return Err(format!("give 1 to {RAW_TXS_MOST} txids"));
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let h = Hash256::from_hex(id.trim()).map_err(|_| format!("{id} is not a txid"))?;
+        let (t, _) = tx_any(x, &h).ok_or_else(|| format!("no transaction {id} on {}", x.p.name))?;
+        out.push(json!({"txid": h.to_hex(), "hex": hex::encode(&t.raw)}));
+    }
+    Ok(json!({"txs": out}))
+}
+
 fn tx_any(x: &Ctx, txid: &Hash256) -> Option<(Tx, Option<u32>)> {
     if let Ok(Some((raw, b))) = x.node.chain.tx_raw(x.p, txid) {
         return Some((Tx::parse_with(&raw, &x.p.format).ok()?, x.node.chain.block_at(x.p, b).ok().flatten().map(|b| b.1)));
@@ -3123,6 +3146,30 @@ mod tests {
         assert_eq!(rows[1]["name"], "zed");
         assert_eq!(rows[1]["number"], 7);
         assert!(insc_names_of(&db, c, "nobody").is_empty());
+    }
+
+    /// explorer.raw_txs: transactions by txid as raw hex, in the order asked, each the bytes of its own txid; chain data
+    /// (no index, not gated), asked of an arcade keeping the chain when it isn't kept here, as explorer.tx is.
+    #[test]
+    fn raw_transactions_by_txid() {
+        use crate::sitesvc::tests::setup;
+        let t = setup();
+        let (a, b) = (t.spend.txid.to_hex(), t.cb1.txid.to_hex());
+        let v = handle_here(&t.node, "explorer.raw_txs", &json!({"txids": [a, b]}), false).unwrap();
+        let txs = v["txs"].as_array().unwrap();
+        assert_eq!(txs.len(), 2);
+        for (got, want) in txs.iter().zip([&t.spend, &t.cb1]) {
+            assert_eq!(got["txid"], want.txid.to_hex());
+            let raw = hex::decode(got["hex"].as_str().unwrap()).unwrap();
+            assert_eq!(Tx::parse_with(&raw, &t.p.format).unwrap().txid, want.txid);
+        }
+        assert!(handle_here(&t.node, "explorer.raw_txs", &json!({"txids": ["00".repeat(32)]}), false).is_err(), "every one must be found");
+        assert!(handle_here(&t.node, "explorer.raw_txs", &json!({"txids": []}), false).is_err());
+        assert!(handle_here(&t.node, "explorer.raw_txs", &json!({"txids": vec![a.clone(); RAW_TXS_MOST + 1]}), false).is_err());
+        assert!(handle_here(&t.node, "explorer.raw_txs", &json!({"txids": ["xyz"]}), false).is_err());
+        assert!(FORWARDABLE.contains(&"explorer.raw_txs"));
+        assert_eq!(needed_index("explorer.raw_txs", &json!({})), None);
+        assert!(!crate::handlegate::is_gated_read("explorer.raw_txs"));
     }
 
     /// explorer.address: the balance with the mempool taken in, beside the blocks' figure, as the Wallet shows it.
