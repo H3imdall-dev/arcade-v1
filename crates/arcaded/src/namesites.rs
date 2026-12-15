@@ -282,7 +282,12 @@ const DEPLOY_MOST: usize = 1 << 20;
 
 /// A deploy's JSON (an Arcade inscription, by id).
 fn deploy_json(node: &Node, p: &ChainParams, id: &str) -> Option<Value> {
-    let (_, bytes) = block_of(node, p, id)?;
+    deploy_json_at(node, p, id, false)
+}
+
+/// [`deploy_json`]; `mesh`: its chain isn't kept here, and the deploy is read as /content reads an inscription.
+fn deploy_json_at(node: &Node, p: &ChainParams, id: &str, mesh: bool) -> Option<Value> {
+    let (_, bytes) = block_at(node, p, id, mesh)?;
     if bytes.len() > DEPLOY_MOST {
         eprintln!("deploy {id}: {} bytes, more than the {DEPLOY_MOST} a deploy may be: not served", bytes.len());
         return None;
@@ -307,22 +312,34 @@ fn block_of(node: &Node, p: &ChainParams, id: &str) -> Option<(String, Vec<u8>)>
     arcade_ledger::ord::content(&node.chain, p, &ord_id(id)).ok()
 }
 
-/// The chain a /site/ address names and the id of its name's deploy, when its site is a deploy (ARCADE: inscnames; a
-/// coin chain: its sites, read here).
-fn deploy_site(node: &Node, chain: &str, name: &str) -> Option<(&'static ChainParams, String)> {
+/// A block of a deploy, read here, else (`mesh`: a coin chain not kept here) as /content reads an inscription: from an
+/// arcade keeping the chain, rebuilt from its transactions where it can be.
+fn block_at(node: &Node, p: &ChainParams, id: &str, mesh: bool) -> Option<(String, Vec<u8>)> {
+    block_of(node, p, id).or_else(|| {
+        if !mesh || arcade_ledger::inscnames::runs_on(p) {
+            return None;
+        }
+        content(node, &ord_id(id), true).map(|(ct, b, _)| (ct, b))
+    })
+}
+
+/// The chain a /site/ address names, the id of its name's deploy when its site is a deploy (ARCADE: inscnames; a coin
+/// chain: its sites, read here), and whether it is read over the mesh: a coin chain whose names or inscriptions aren't
+/// kept here has its site asked of arcades keeping them, and the deploy's blocks then too (before, such an arcade
+/// answered a deploy with an empty page).
+fn deploy_site(node: &Node, chain: &str, name: &str) -> Option<(&'static ChainParams, String, bool)> {
     if let Some(p) = crate::arcsvc::defined().filter(|p| arcade_ledger::inscnames::runs_on(p) && crate::arcsvc::runs(p) && (chain == p.key || chain == p.net)) {
         let site = arcade_ledger::inscnames::site(&node.chain, p.chain_no, name)?;
-        return (site["kind"] == "deploy").then(|| Some((p, site["id"].as_str()?.to_string()))).flatten();
+        return (site["kind"] == "deploy").then(|| Some((p, site["id"].as_str()?.to_string(), false))).flatten();
     }
     let p = crate::chains::find_net(chain).or_else(|| crate::chains::find(chain))?;
-    if !keeps(node, "names").iter().any(|k| k.chain_no == p.chain_no) || !keeps(node, "ord").iter().any(|k| k.chain_no == p.chain_no) {
-        return None;
-    }
+    let here = keeps(node, "names").iter().any(|k| k.chain_no == p.chain_no) && keeps(node, "ord").iter().any(|k| k.chain_no == p.chain_no);
     // Kept as explorer.site's answers are (KEEP seconds, per chain and name), so the any_site that follows when the
     // name's site isn't a deploy, and every file of a page, don't read the name's site again (review of PR 120, M4).
-    let (_, v) = ask_sites_with(&[p], name, |p| site_here(node, p, name)).into_iter().next()?;
+    let found = if here { ask_sites_with(&[p], name, |p| site_here(node, p, name)) } else { ask_sites(node, &[p], name) };
+    let (_, v) = found.into_iter().next()?;
     let v = v.ok()?;
-    (v["site"]["kind"] == "deploy").then(|| Some((p, v["site"]["id"].as_str()?.to_string()))).flatten()
+    (v["site"]["kind"] == "deploy").then(|| Some((p, v["site"]["id"].as_str()?.to_string(), !here))).flatten()
 }
 
 /// What a path means in a deploy: the block to serve, the map entry it was found under (in the deploy that holds it:
@@ -408,8 +425,8 @@ fn deploy_reply(node: &Node, chain: &str, address: &str) -> Option<Reply> {
         Some((n, rest)) => (n.to_ascii_lowercase(), format!("/{rest}")),
         None => (address.to_ascii_lowercase(), "/".to_string()),
     };
-    let (p, site_id) = deploy_site(node, chain, &name)?;
-    serve_deploy(node, p, &site_id, &name, &path)
+    let (p, site_id, mesh) = deploy_site(node, chain, &name)?;
+    serve_deploy(node, p, &site_id, &name, &path, mesh)
 }
 
 /// The most JSON Arcade inscriptions, newest first, whose bodies the ARCADE shelf reads.
@@ -488,7 +505,7 @@ fn read_shelf(node: &Node, p: &'static ChainParams) -> Result<Value, String> {
     let mut site_of: HashMap<String, Option<String>> = HashMap::new();
     let mut counts = |name: Option<&str>, id: &str| -> bool {
         let Some(nm) = name else { return false };
-        site_of.entry(nm.to_string()).or_insert_with(|| deploy_site(node, net, nm).map(|(_, sid)| norm(&sid))).as_deref() == Some(norm(id).as_str())
+        site_of.entry(nm.to_string()).or_insert_with(|| deploy_site(node, net, nm).map(|(_, sid, _)| norm(&sid))).as_deref() == Some(norm(id).as_str())
     };
     let named: Vec<bool> = deploys.iter().map(|(_, id, d)| counts(d["name"].as_str().filter(|n| !n.is_empty()), id)).collect();
     // Mounts counted only from deploys that are some name's site: anybody can inscribe deploys that mount their own
@@ -536,24 +553,26 @@ fn lib_reply(node: &Node, chain: &str, address: &str) -> Reply {
         if !arcade_ledger::sites::is_inscription_id(&ord_id(id)) && !(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
             return missing("~ takes a deploy's inscription id");
         }
-        return serve_deploy(node, p, id, &format!("deploy {}", &id[..id.len().min(12)]), &path).unwrap_or_else(|| missing("no such deploy here"));
+        // A coin chain whose inscriptions aren't kept here: the deploy and its blocks from the mesh.
+        let mesh = !arcade_ledger::inscnames::runs_on(p) && !keeps(node, "ord").iter().any(|k| k.chain_no == p.chain_no);
+        return serve_deploy(node, p, id, &format!("deploy {}", &id[..id.len().min(12)]), &path, mesh).unwrap_or_else(|| missing("no such deploy here"));
     }
     deploy_reply(node, chain, address).unwrap_or_else(|| missing(&format!("{first} has no deploy on {chain} that counts")))
 }
 
 /// Serve `path` from deploy `site_id` on `p` (its map, then its mounts). `label`: what the messages call it.
-fn serve_deploy(node: &Node, p: &'static ChainParams, site_id: &str, label: &str, path: &str) -> Option<Reply> {
+fn serve_deploy(node: &Node, p: &'static ChainParams, site_id: &str, label: &str, path: &str, mesh: bool) -> Option<Reply> {
     let name = label.to_string();
     let path = path.to_string();
-    let Some(d) = deploy_json(node, p, site_id) else {
+    let Some(d) = deploy_json_at(node, p, site_id, mesh) else {
         return Some(reply_html(503, format!("<!doctype html><meta charset=utf-8><p>{}'s deploy can't be read here yet.</p>", esc(&name))));
     };
     let mut seen = vec![arcade_ledger::inscnames::norm(site_id)];
-    let Some(Found { id, entry, sha256 }) = deploy_lookup(&|did| deploy_json(node, p, did), &d, &path, &mut seen) else {
+    let Some(Found { id, entry, sha256 }) = deploy_lookup(&|did| deploy_json_at(node, p, did, mesh), &d, &path, &mut seen) else {
         return Some(reply_html(404, format!("<!doctype html><meta charset=utf-8><p>{} has no {} in its deploy.</p>", esc(&name), esc(&path))));
     };
     // The block: an inscription of this chain (by id), else on ARCADE a blob (by its id).
-    let (ct, bytes) = match block_of(node, p, &id) {
+    let (ct, bytes) = match block_at(node, p, &id, mesh) {
         Some(c) => c,
         None if !arcade_ledger::inscnames::runs_on(p) => return Some(reply_html(502, format!("<!doctype html><meta charset=utf-8><p>{} ({}) isn't readable here yet.</p>", esc(&path), esc(&id)))),
         None => {
@@ -2049,10 +2068,38 @@ fn txs_of(node: &Node, p: &'static ChainParams, txids: &[arcade_chain::Hash256])
         }
     }
     if !want.is_empty() {
-        if !crate::borrow::is_borrowed(p.key) {
+        if crate::borrow::is_borrowed(p.key) {
+            out.extend(crate::borrow::raw_txs(node, p, &want).ok()?);
+        } else {
+            // Not kept nor borrowed here: from an arcade keeping the chain (explorer.raw_txs), each checked against its
+            // txid, so it doesn't matter which arcade sent it. An arcade without Dogecoin can then show a Dogecoin
+            // inscription too big to come whole in an Explorer preview (a page of more than a few kB).
+            out.extend(mesh_raw_txs(node, p, &want)?);
+        }
+    }
+    Some(out)
+}
+
+/// A transaction another arcade sent as hex, when it is the one asked for (its txid is `want`).
+fn raw_tx_checked(p: &ChainParams, want: &arcade_chain::Hash256, hex_tx: &Value) -> Option<arcade_chain::Tx> {
+    let raw = hex::decode(hex_tx.as_str()?).ok()?;
+    arcade_chain::Tx::parse_with(&raw, &p.format).ok().filter(|t| t.txid == *want)
+}
+
+/// `txids` of chain `p` from an arcade on the mesh keeping it, RAW_TXS_MOST at a time, each checked against its txid.
+/// None when any can't be had or doesn't match.
+fn mesh_raw_txs(node: &Node, p: &'static ChainParams, txids: &[arcade_chain::Hash256]) -> Option<HashMap<arcade_chain::Hash256, arcade_chain::Tx>> {
+    let mut out = HashMap::new();
+    for part in txids.chunks(crate::explorer::RAW_TXS_MOST) {
+        let ids: Vec<String> = part.iter().map(|t| t.to_hex()).collect();
+        let (v, _) = crate::explorer::mesh_ask(node, p, "", "explorer.raw_txs", &json!({"chain": p.key, "txids": ids, "local": true})).ok()?;
+        let txs = v["txs"].as_array()?;
+        if txs.len() != part.len() {
             return None;
         }
-        out.extend(crate::borrow::raw_txs(node, p, &want).ok()?);
+        for (want, got) in part.iter().zip(txs) {
+            out.insert(*want, raw_tx_checked(p, want, &got["hex"])?);
+        }
     }
     Some(out)
 }
@@ -2132,6 +2179,32 @@ fn compared(node: &Node, id: &str, answers: &[(&'static ChainParams, Value)], de
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain neither kept nor borrowed here has an inscription's transactions from another arcade (explorer.raw_txs):
+    /// each is taken only when its bytes are the txid asked for, so which arcade sent it doesn't matter.
+    #[test]
+    fn a_transaction_from_another_arcade_is_taken_only_as_the_one_asked_for() {
+        use crate::sitesvc::tests::setup;
+        let t = setup();
+        let raw = json!(hex::encode(&t.spend.raw));
+        assert_eq!(raw_tx_checked(t.p, &t.spend.txid, &raw).map(|x| x.txid), Some(t.spend.txid));
+        // Another transaction's bytes under this txid, or not a transaction at all: refused.
+        assert!(raw_tx_checked(t.p, &t.cb1.txid, &raw).is_none());
+        assert!(raw_tx_checked(t.p, &t.spend.txid, &json!("00ff")).is_none());
+        assert!(raw_tx_checked(t.p, &t.spend.txid, &json!("not hex")).is_none());
+        assert!(raw_tx_checked(t.p, &t.spend.txid, &Value::Null).is_none());
+    }
+
+    /// A chain's own copy only, unless asked to read over the mesh (a coin chain not kept here): the library shelf and
+    /// an arcade keeping the chain never ask the mesh for a deploy's blocks.
+    #[test]
+    fn deploy_blocks_come_from_the_mesh_only_when_asked() {
+        use crate::sitesvc::tests::setup;
+        let t = setup();
+        let id = format!("{}i0", "ab".repeat(32));
+        assert!(block_at(&t.node, t.p, &id, false).is_none());
+        assert!(deploy_json_at(&t.node, t.p, &id, false).is_none());
+    }
 
     /// A borrowed chain's inscription is read from its transactions for /content up to 4 MB, and on Dogecoin (and its
     /// testnet) up to the 5 MB an arcade inscribes there in about 3,500 transactions (issue #162).
