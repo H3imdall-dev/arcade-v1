@@ -313,13 +313,15 @@ fn block_of(node: &Node, p: &ChainParams, id: &str) -> Option<(String, Vec<u8>)>
 }
 
 /// A block of a deploy, read here, else (`mesh`: a coin chain not kept here) as /content reads an inscription: from an
-/// arcade keeping the chain, rebuilt from its transactions where it can be.
+/// arcade keeping the chain, rebuilt from its transactions (only then: never another arcade's preview alone).
 fn block_at(node: &Node, p: &ChainParams, id: &str, mesh: bool) -> Option<(String, Vec<u8>)> {
     block_of(node, p, id).or_else(|| {
         if !mesh || arcade_ledger::inscnames::runs_on(p) {
             return None;
         }
-        content(node, &ord_id(id), true).map(|(ct, b, _)| (ct, b))
+        // Only as read from its own transactions (Vouched::Chain): what one arcade's preview says isn't a site's file (a
+        // deploy needn't give a file's sha256, and nothing checks the deploy's own bytes).
+        content(node, &ord_id(id), true).filter(|(_, _, v)| matches!(v, Vouched::Chain)).map(|(ct, b, _)| (ct, b))
     })
 }
 
