@@ -22,6 +22,11 @@ const FIRST: u64 = 5 * 60;
 const EVERY: u64 = 15 * 60;
 const GIVE_UP: u64 = 3 * 86_400;
 
+/// One load-change-save of the rows at a time: send() runs on whichever thread sends (an inscription's
+/// pieces from crate::doginals' loop), due() on the home chain's sync loop, and either saving a map read
+/// before the other's save would drop a row (a piece never sent again).
+static ROWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn load(node: &Node) -> Map<String, Value> {
     node.app.store.read(|r| r.get(arcade_app::META, OWN.as_bytes())).ok().flatten()
         .and_then(|v| serde_json::from_slice::<Value>(&v).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
@@ -45,6 +50,7 @@ pub fn send(node: &Node, p: &ChainParams, tx: &Tx) {
         crate::ownwait::note(node, node.params, tx);
     }
     let now = arcade_app::now();
+    let _rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = load(node);
     // In the order sent, within one second too ("n"): a parent goes again before its child.
     let n = m.values().filter_map(|v| v["n"].as_u64()).max().map_or(0, |n| n + 1);
@@ -61,6 +67,7 @@ pub fn again(node: &Node, raw: &[u8]) {
 /// the home chain's into the outbox, another chain's to its own peers. Called by the home chain's
 /// sync loop each round. Returns how many went.
 pub fn due(node: &Node, now: u64) -> usize {
+    let _rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = load(node);
     if m.is_empty() {
         return 0;
