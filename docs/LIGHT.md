@@ -24,6 +24,8 @@ An arcade from before this change ignores the kind, so the client hears nothing 
 
 An arcade serving `MAX_LIGHT` (512) light links answers `{"t":"lc","op":"hi","err":"…"}`.
 
+Each arcade lists the light clients linked to it in `mesh.overview` under `light_clients`, by what they said they are (`app` and `v`, e.g. "Arcade Browser 0.1.0"), with their proven @handle.
+
 A light link is never:
 - a holder;
 - named to other arcades (`op me` links);

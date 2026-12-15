@@ -110,6 +110,8 @@ pub fn overview(node: &Node) -> Value {
     ids.extend(lx.iter().filter(|x| x.1 + FRESH >= now).map(|x| x.0.clone()));
     ids.extend(dx.iter().filter(|x| x.2 + FRESH >= now).map(|x| x.0.clone()));
     ids.remove(&node.id_hex());
+    // Light clients (lightsvc.rs: the Arcade Browser, wallets) aren't arcades: they're listed apart, below.
+    ids.retain(|id| !crate::lightsvc::is_light(id));
 
     // Our own ledger fingerprints at each checkpoint asked about, worked out once.
     let mut ours: BTreeMap<(String, u64), Option<String>> = BTreeMap::new();
@@ -268,5 +270,6 @@ pub fn overview(node: &Node) -> Value {
                "handle_proven": crate::handlegate::have_handle(node)},
         "mesh": {"linked": arcades.iter().filter(|a| a["linked"] == true).count(), "heard": arcades.iter().filter(|a| a["linked"] != true).count(), "chains": avail},
         "arcades": arcades,
+        "light_clients": crate::lightsvc::list(),
     })
 }

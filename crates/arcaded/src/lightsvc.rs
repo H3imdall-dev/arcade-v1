@@ -45,6 +45,9 @@ const SLICE: usize = 60 * 1024;
 const MAX_HEX: usize = 48 * 1024;
 
 struct Light {
+    /// What it said it is ("Arcade Browser 0.1.0"), shown in mesh.overview.
+    app: String,
+    since: u64,
     window: Instant,
     asks: u32,
     /// A question arriving in slices: (id, head, bytes so far).
@@ -59,6 +62,16 @@ fn lights() -> std::sync::MutexGuard<'static, HashMap<String, Light>> {
 /// Whether the link to `peer` is a light client's.
 pub fn is_light(peer: &str) -> bool {
     lights().contains_key(peer)
+}
+
+/// Light clients linked here now, for mesh.overview: what each said it is, since when, and its proven @handle.
+pub fn list() -> Vec<Value> {
+    let mut v: Vec<Value> = lights()
+        .iter()
+        .map(|(id, l)| json!({"node": id, "app": l.app, "since": l.since, "tag": crate::handlegate::proven(id)}))
+        .collect();
+    v.sort_by_key(|x| x["since"].as_u64().unwrap_or(0));
+    v
 }
 
 /// The link to `peer` ended.
@@ -97,8 +110,9 @@ pub fn on_frame(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError
             let app: String = f.head["app"].as_str().unwrap_or("light client").chars().filter(|c| !c.is_control()).take(64).collect();
             let v: String = f.head["v"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(32).collect();
             if !l.contains_key(&peer) {
-                l.insert(peer.clone(), Light { window: Instant::now(), asks: 0, partial: None });
-                eprintln!("mesh: light client {} linked ({})", &peer[..peer.len().min(16)], format!("{app} {v}").trim());
+                let what = format!("{app} {v}").trim().to_string();
+                eprintln!("mesh: light client {} linked ({what})", &peer[..peer.len().min(16)]);
+                l.insert(peer.clone(), Light { app: what, since: arcade_app::now(), window: Instant::now(), asks: 0, partial: None });
             }
             drop(l);
             link.send(&Frame::new(json!({"t": "lc", "op": "hi", "chains": chains(node), "name": crate::meshsvc::public_name(node), "v": env!("CARGO_PKG_VERSION")})))
@@ -318,13 +332,14 @@ mod tests {
     #[test]
     fn a_light_link_is_held_to_its_allowance() {
         let peer = "test-light-allowance";
-        lights().insert(peer.into(), Light { window: Instant::now(), asks: 0, partial: None });
+        lights().insert(peer.into(), Light { app: "Arcade Browser 0.1.0".into(), since: 1, window: Instant::now(), asks: 0, partial: None });
         for _ in 0..ASKS_PER_WINDOW {
             assert!(take_turn(peer));
         }
         assert!(!take_turn(peer), "one more in the same window is refused");
         lights().get_mut(peer).unwrap().window = Instant::now() - WINDOW;
         assert!(take_turn(peer), "a new window starts over");
+        assert!(list().iter().any(|c| c["node"] == peer && c["app"] == "Arcade Browser 0.1.0"), "listed by what it said it is");
         link_down(peer);
         assert!(!is_light(peer));
         assert!(!take_turn(peer), "no hi, no questions");
