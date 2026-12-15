@@ -899,7 +899,7 @@
     const t = await xapi("explorer.tag", { chain: chain.key, tag: arg });
     const body = t.addresses.length
       ? table([["Address"], ["Why"], ["Balance", 1]], t.addresses.map((a) => ({ go: () => go("address", a.address),
-          cells: [[h("span", { class: "mono" }, a.address)], [a.why], [a.balance == null ? balNotKnown({ unknown_code: "no_index", unknown_why: `the Addresses index of ${chain.name} isn't read here` }, chain.name) : coins(a.balance), 1]] })))
+          cells: [[h("span", { class: "mono" }, a.address)], [a.why], [a.balance == null ? balNotKnown({ unknown_code: "no_index", unknown_why: `the “Addresses and balances” index of ${chain.name} isn't read here` }, chain.name) : coins(a.balance), 1]] })))
       : h("div", { class: "x-empty" }, `@${t.tag} hasn't published any ${chain.name} address in their profile. Their @tag lives on Pepecoin testnet at ${t.home_address}.`);
     return h("div", {}, crumbs("@tags", "@" + t.tag), head("@" + t.tag, h("span", { class: "chip arc" }, `claimed at block ${fmt(t.claimed_at)}`)),
       t.profile && (t.profile.name || t.profile.bio) ? h("p", { class: "x-note" }, [t.profile.name, t.profile.bio, t.profile.url].filter(Boolean).join(" · ")) : "",

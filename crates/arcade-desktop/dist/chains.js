@@ -10,7 +10,7 @@
   // Every index is opt-in. Names, maps and tokens ride on the ord index (ticking one ticks ord);
   // collections needs ord too but is read from it afterwards.
   const INDEXES = [
-    ["addresses", "Addresses", "every address's history and balance, and where each coin went (address pages, balances); built after catching up", true],
+    ["addresses", "Addresses and balances", "turn this on to see your wallet's balance on this chain: every address's history and balance, and where each coin went (address pages, balances); built after catching up", true],
     ["ledger", "Arcade ledger", "arcade tokens, exchange, arcade NFTs, @tags", true],
     ["profiles", "Profiles", "published keys, names and linked wallets", true],
     ["ord", "Ord index", "inscriptions (Pepinals, Doginals, ...), content served from the chain", true, "ord"],

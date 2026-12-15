@@ -178,8 +178,8 @@ const BAL_FIX = {
   scan: "wait a few minutes for the lender's coin scan",
   starting: "wait a minute while it reads its first blocks from a lender",
   installing: "wait for the install to finish (Chains & Coins shows how far it is)",
-  index_building: "wait for the Addresses index to be built (Chains & Coins shows how far it is)",
-  no_index: "turn the Addresses index on under Chains & Coins",
+  index_building: "wait for the “Addresses and balances” index to be built (Chains & Coins shows how far it is)",
+  no_index: "turn the “Addresses and balances” index on under Chains & Coins",
   not_kept: "install or borrow it under Chains & Coins",
 };
 // Whether a row's figure (`f`, default balance) is known: a number, and not said to be unknown.

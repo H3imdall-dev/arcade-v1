@@ -1021,7 +1021,7 @@ function drawPane(ch) {
       h("span", { class: "amt " + (t.net >= 0 && !t.dropped ? "in" : "") }, t.dropped ? h("s", {}, (t.net >= 0 ? "+" : "−") + coins(Math.abs(t.net), ch.key)) : (t.net >= 0 ? "+" : "−") + coins(Math.abs(t.net), ch.key)))))
       // Nothing read, and the address not known (a lender not answering, an index still being built): not "no activity".
       : v.known === false ? h("div", { class: "x-empty" }, h("span", { class: "bal-unknown" }, "Activity not known yet"), h("span", { class: "bal-why" }, balWhy(v, ch.name)))
-      : h("div", { class: "x-empty" }, v.history ? "No activity yet." : "Activity needs the Addresses index for this chain (Chains & Coins)."));
+      : h("div", { class: "x-empty" }, v.history ? "No activity yet." : "Activity needs the “Addresses and balances” index for this chain (Chains & Coins)."));
   } else if (W.tab === "tokens") {
     // Dogecoin: DRC-20 | Dunes (docs/DUNES.md), the choice kept while the app runs.
     const subs = ch.key === "doge";
