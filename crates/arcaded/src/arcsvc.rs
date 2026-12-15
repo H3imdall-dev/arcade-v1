@@ -466,12 +466,7 @@ impl Svc {
         // tick slowly under load still isn't caught up: it neither lends nor stops borrowing; Kiko 2026-11-25, love at
         // 4098 of 6000 read her wallet from her own copy).
         let ours = TIP_HEIGHT.load(Ordering::Relaxed);
-        // A block it names counts only while the height it tells is past ours: an arcade left on old rules keeps
-        // naming the blocks of its own fork below our tip, and each was "a block we lack" (2026-12-11: fea588ab on
-        // rules 9 at 15,016 kept every v0.1.223 arcade "catching up", none began the draw seed, block 15,300 waited).
-        let behind = peers.values().any(|p| says_behind(p.wants, p.refused) && p.seen.is_some_and(|t| t.elapsed() < LINKED) && tells_past(p.told_height, ours))
-            || told_past(peers.values().filter(|p| p.wants.is_none() || says_behind(p.wants, p.refused)).filter_map(|p| p.told_height), ours, Instant::now());
-        let up = !behind && (peers.values().any(|p| p.heard) || self.started.elapsed() > ALONE_AFTER);
+        let up = !peers_say_behind(&peers, ours, Instant::now()) && (peers.values().any(|p| p.heard) || self.started.elapsed() > ALONE_AFTER);
         drop(peers);
         if up {
             *self.last_up.lock().unwrap() = Some(Instant::now());
@@ -483,6 +478,35 @@ impl Svc {
     fn answers(&self) -> bool {
         self.caught_up() || still_answers(*self.last_up.lock().unwrap(), Instant::now())
     }
+
+    /// Whether this copy holds installs and sealing back (crate::chains::install_hold): [`holds_back`].
+    fn syncing(&self) -> bool {
+        let peers = self.peers.lock().unwrap();
+        holds_back(&peers, TIP_HEIGHT.load(Ordering::Relaxed), self.started.elapsed() > ALONE_AFTER, Instant::now())
+    }
+}
+
+/// Whether what linked arcades told says this copy is behind (crate::arcsvc's caught-up test, without the "heard
+/// from one, or alone" part): a linked arcade names a block we lack and tells a height past ours (or none yet), or
+/// one tells a height well past ours (TOLD_AHEAD) lately.
+fn peers_say_behind(peers: &HashMap<String, Peer>, ours: u64, now: Instant) -> bool {
+    // A block it names counts only while the height it tells is past ours: an arcade left on old rules keeps
+    // naming the blocks of its own fork below our tip, and each was "a block we lack" (2026-12-11: fea588ab on
+    // rules 9 at 15,016 kept every v0.1.223 arcade "catching up", none began the draw seed, block 15,300 waited).
+    peers.values().any(|p| says_behind(p.wants, p.refused) && p.seen.is_some_and(|t| now.saturating_duration_since(t) < LINKED) && tells_past(p.told_height, ours))
+        || told_past(peers.values().filter(|p| p.wants.is_none() || says_behind(p.wants, p.refused)).filter_map(|p| p.told_height), ours, now)
+}
+
+/// Whether the copy here, at height `ours`, holds installs and sealing back as a chain still catching up
+/// (`alone`: no other arcade heard from since the start, for ALONE_AFTER): until one is heard from (or it is alone),
+/// then only while a linked arcade tells a height well past ours lately (TOLD_AHEAD, TOLD_FOR), as chains.status
+/// counts it "behind". Not the caught-up test ([`Svc::caught_up`]): there a block a linked arcade names and we lack
+/// counts too, and an arcade that keeps naming one we never take (its own fork, telling a height below ours or none)
+/// held every install and all sealing for days (issue #142, v0.1.223; 2026-12-07 at block 13000 before it). A block
+/// just written and not fetched yet isn't an install's worth of work either.
+fn holds_back(peers: &HashMap<String, Peer>, ours: u64, alone: bool, now: Instant) -> bool {
+    let told = peers.values().filter(|p| p.wants.is_none() || says_behind(p.wants, p.refused)).filter_map(|p| p.told_height);
+    !(peers.values().any(|p| p.heard) || alone) || told_past(told, ours, now)
 }
 
 /// The running chain's tip height, kept beside the chain's lock so a check that may run under it needn't take it.
@@ -3278,6 +3302,12 @@ pub fn ready() -> bool {
     svc().is_some_and(|s| s.caught_up())
 }
 
+/// Whether the ARCADE chain runs here and is still catching up, as installs and sealing wait for it
+/// (crate::chains::install_hold): [`holds_back`].
+pub fn syncing() -> bool {
+    svc().is_some_and(|s| s.syncing())
+}
+
 pub fn send_raw(raw: &[u8]) -> Result<(Hash256, u64), String> {
     let svc = svc().ok_or("the ARCADE chain isn't running here")?;
     take_tx(&svc, raw).map_err(|e| e.to_string())
@@ -4723,6 +4753,27 @@ mod tests {
         let old = now.checked_sub(TOLD_FOR + Duration::from_secs(1)).unwrap();
         assert!(!told_past([(6000, old)].into_iter(), 4098, now));
         assert!(!told_past(std::iter::empty(), 4098, now));
+    }
+
+    /// Issue #142: installs and sealing wait for the ARCADE chain only while the heights linked arcades tell say it is
+    /// really catching up. A linked arcade naming a block we lack without telling a height past ours (one left on old
+    /// rules naming its fork, one on an old build that tells no height, a block just written and not fetched yet) left
+    /// it "catching up" for days with sealing held (v0.1.223, ARCADE testnet 15,200 = best known 15,200).
+    #[test]
+    fn only_a_height_told_past_ours_holds_installs_and_sealing() {
+        let now = Instant::now();
+        let peer = |wants: Option<Hash256>, told: Option<u64>| Peer { wants, heard: true, seen: Some(now), told_height: told.map(|h| (h, now)), ..Default::default() };
+        let peers = |v: Vec<Peer>| v.into_iter().enumerate().map(|(i, p)| (format!("peer{i}"), p)).collect::<HashMap<String, Peer>>();
+        let fork = Some(Hash256([9; 32]));
+        // At the tip as far as any height told says: nothing holds.
+        assert!(!holds_back(&peers(vec![peer(None, Some(15_200)), peer(fork, Some(15_011))]), 15_200, false, now), "an arcade on its own fork below us");
+        assert!(!holds_back(&peers(vec![peer(None, Some(15_200)), peer(fork, None)]), 15_200, false, now), "an arcade naming a block but telling no height");
+        assert!(!holds_back(&peers(vec![peer(fork, Some(15_201))]), 15_200, false, now), "a block just written, not fetched yet");
+        // Really behind, or nobody heard yet just after the start: installs and sealing wait.
+        assert!(holds_back(&peers(vec![peer(fork, Some(15_900))]), 15_200, false, now));
+        assert!(holds_back(&peers(vec![peer(None, Some(15_900))]), 15_200, false, now));
+        assert!(holds_back(&peers(vec![]), 15_200, false, now), "nobody heard from yet");
+        assert!(!holds_back(&peers(vec![]), 15_200, true, now), "alone for a good while: this copy is the chain");
     }
 
     #[test]

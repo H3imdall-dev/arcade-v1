@@ -449,7 +449,7 @@ fn blocked_now(node: &Node, skip: &str, ahead: usize) -> Value {
 
 /// The ARCADE chain, when it is installed here and hasn't caught up yet.
 fn arcade_syncing() -> Option<&'static ChainParams> {
-    crate::arcsvc::defined().filter(|p| crate::arcsvc::runs(p) && !crate::arcsvc::ready())
+    crate::arcsvc::defined().filter(|p| crate::arcsvc::runs(p) && crate::arcsvc::syncing())
 }
 
 /// Installed chains that run (not paused) and haven't caught up yet.
