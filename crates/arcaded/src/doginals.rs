@@ -30,8 +30,33 @@ const JOURNAL: &str = "dogij:";
 /// round trip per transaction (25 of them held the answer for minutes).
 const FIRST: usize = 2;
 const RAWS: &str = "dogiraw:";
-/// The largest body inscribed here: about 280 reveals, 12 rounds of 25 on Dogecoin.
+/// The largest body inscribed here on every chain but Dogecoin: about 280 reveals, 12 rounds of 25.
 pub const MAX_BYTES: usize = 400_000;
+/// The largest body inscribed here on Dogecoin and its testnet (issue #162): about 3,500 reveals of ~1,440 bytes, 140
+/// rounds of 25, as many blocks (about two and a half hours at Dogecoin's minute). The journal keeps every signed
+/// transaction and the background pass sends them as blocks take the earlier ones, after a restart too. The testnet
+/// follows so a job that long can be tried there before real coins pay for it.
+pub const DOGE_MAX_BYTES: usize = 5_000_000;
+
+/// The largest body one inscription carries on `p`: [`DOGE_MAX_BYTES`] on Dogecoin and its testnet, [`MAX_BYTES`]
+/// everywhere else.
+pub fn max_bytes(p: &ChainParams) -> usize {
+    if matches!(p.key, "doge" | "dogetest") { DOGE_MAX_BYTES } else { MAX_BYTES }
+}
+
+/// What `p` takes, for a window before it has a file: {chain, unit, format, max_file_bytes}.
+fn limits(p: &ChainParams) -> Value {
+    json!({"chain": p.key, "unit": crate::explorer::unit(p), "format": if taproot(p) { "ord" } else { "doginals" }, "max_file_bytes": max_bytes(p)})
+}
+
+/// A body over `p`'s [`max_bytes`] is refused before anything is built or signed.
+fn size_ok(p: &ChainParams, body: &[u8]) -> Result<(), String> {
+    let most = max_bytes(p);
+    if body.len() > most {
+        return Err(format!("at most {most} bytes are inscribed at once on {} here (this is {})", p.name, body.len()));
+    }
+    Ok(())
+}
 
 static GATE: Mutex<()> = Mutex::new(());
 
@@ -255,9 +280,7 @@ pub fn quote(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra) -> Result<Val
 
 /// [`quote`] at fee rate `per_kb`.
 fn quote_at(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) -> Result<Value, String> {
-    if body.len() > MAX_BYTES {
-        return Err(format!("at most {MAX_BYTES} bytes are inscribed at once here (this is {})", body.len()));
-    }
+    size_ok(p, body)?;
     if taproot(p) {
         return quote_tap(p, ctype, body, x, per_kb);
     }
@@ -289,6 +312,7 @@ fn quote_at(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) -
         "fee_per_kb": per_kb,
         "rounds": txs.div_ceil(crate::chainlimit::LIMIT),
         "format": "doginals",
+        "max_file_bytes": max_bytes(p),
     }))
 }
 
@@ -321,6 +345,7 @@ fn quote_tap(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) 
         "max_bytes": ordtap::max_body(p, &f),
         "rounds": 1,
         "format": "ord",
+        "max_file_bytes": max_bytes(p),
     }))
 }
 
@@ -337,10 +362,15 @@ pub fn least_price(p: &ChainParams) -> u64 {
     rates(p).1
 }
 
-/// The quote for a request: {chain, data, encoding?, contenttype, metadata?, metaprotocol?}.
+/// The quote for a request: {chain, data, encoding?, contenttype, metadata?, metaprotocol?}. With no data, only what
+/// the chain takes: {chain, unit, format, max_file_bytes}, so a window learns the most one file inscribes at on that
+/// chain before it reads (or sends) one.
 pub fn estimate(node: &Node, chain_key: &str, ctype: &str, body: &[u8], x: &Extra) -> Result<Value, String> {
     let p = crate::chains::find(chain_key.trim()).ok_or_else(|| format!("unknown chain {chain_key}"))?;
     writable(p)?;
+    if body.is_empty() {
+        return Ok(limits(p));
+    }
     quote_at(p, ctype, body, x, rates_at(node, p).0)
 }
 
@@ -364,9 +394,7 @@ fn journal_key(sha: &str, chain: &str, ctype: &str, to: &str, x: &Extra) -> Stri
 /// `name`: the file's name, kept here for the Inscribe tab's list only (never on chain).
 pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Option<&str>, name: Option<&str>, x: &Extra) -> Result<Value, String> {
     let p = chain(node, chain_key)?;
-    if body.len() > MAX_BYTES {
-        return Err(format!("at most {MAX_BYTES} bytes are inscribed at once here (this is {})", body.len()));
-    }
+    size_ok(p, body)?;
     if !taproot(p) && !x.is_empty() {
         return Err("metadata and a metaprotocol are written on Litecoin only: a Doginal carries its content type alone".into());
     }
@@ -982,7 +1010,11 @@ fn heal(node: &Node, j: &mut Value) -> Result<(), String> {
     let raws = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).ok_or("the inscription's signed transactions are no longer kept")?;
     let mut mined = j["mined"].as_u64().unwrap_or(0) as usize;
     let start = mined;
-    while mined < raws.len() && mined < start + crate::chainlimit::LIMIT {
+    // A borrowed chain's lookups are a lender round trip each: 25 a pass there. An installed chain's are local and cheap:
+    // all of them, so a 5 MB Dogecoin inscription (about 3,500 transactions, issue #162) is counted in one pass rather
+    // than 25 every 2 minutes (nearly five hours behind the blocks).
+    let most = if crate::borrow::is_borrowed(p.key) { crate::chainlimit::LIMIT } else { raws.len() };
+    while mined < raws.len() && mined < start + most {
         let tx = Tx::parse_with(&raws[mined], &p.format).map_err(|e| e.to_string())?;
         // A borrowed chain's own record of what was sent here (borrow::pool_txs) can outlast the block that took
         // it: asked of the lenders' blocks directly.
@@ -1288,6 +1320,16 @@ mod tests {
         answers: std::cell::RefCell<std::collections::VecDeque<Result<(), String>>>,
         relayed: std::cell::RefCell<Vec<arcade_chain::Hash256>>,
         swept: std::cell::RefCell<Vec<usize>>,
+        /// Whether rows count: each relayed transaction waits in a row until [`Fake::block`] (else every row is 1).
+        rows: std::cell::Cell<bool>,
+        waiting: std::cell::Cell<usize>,
+    }
+
+    impl Fake {
+        /// A block takes every waiting transaction.
+        fn block(&self) {
+            self.waiting.set(0);
+        }
     }
 
     impl Net for Fake {
@@ -1302,11 +1344,12 @@ mod tests {
             if a.is_ok() {
                 self.held.borrow_mut().insert(tx.txid);
                 self.relayed.borrow_mut().push(tx.txid);
+                self.waiting.set(self.waiting.get() + 1);
             }
             a
         }
         fn row(&self, _: &'static ChainParams, _: &Tx) -> usize {
-            1
+            if self.rows.get() { self.waiting.get() + 1 } else { 1 }
         }
         fn dead(&self, _: &'static ChainParams, _: &Tx) -> bool {
             false
@@ -1501,5 +1544,139 @@ mod tests {
             assert_eq!(q["content_type"], ct);
             assert_eq!(q["pieces"], 3, "{ct}");
         }
+    }
+    /// Issue #162: Dogecoin (and its testnet) takes a body of 5,000,000 bytes, quoted with its reveals, fees and rounds;
+    /// every other chain still refuses one over 400,000. With no data the estimate answers only the chain's limit.
+    #[test]
+    fn dogecoin_takes_5_mb_the_others_400_kb() {
+        let by = |k| arcade_chain::params::by_key(k).unwrap();
+        for k in ["doge", "dogetest"] {
+            assert_eq!(max_bytes(by(k)), 5_000_000, "{k}");
+        }
+        for k in ["pep", "peptest", "dgb", "dgbtest", "flop", "wjk", "shic", "ltc", "ltctest", "btctest", "kot", "bel", "lky", "jkc"] {
+            assert_eq!(max_bytes(by(k)), 400_000, "{k}");
+        }
+        let doge = by("doge");
+        let q = quote(doge, "image/png", &vec![0x5a; DOGE_MAX_BYTES], &Extra::default()).unwrap();
+        let (reveals, rounds) = (q["reveals"].as_u64().unwrap(), q["rounds"].as_u64().unwrap());
+        println!("5 MB on Dogecoin: {reveals} reveals, {rounds} rounds, fee {} koinu, total {}", q["fee"], q["total"]);
+        assert!((3_400..3_600).contains(&reveals), "{reveals}");
+        assert_eq!(rounds, (reveals + 1).div_ceil(crate::chainlimit::LIMIT as u64));
+        assert!(q["fee"].as_u64().unwrap() > 0 && q["total"].as_u64().unwrap() > q["fee"].as_u64().unwrap());
+        assert_eq!(q["max_file_bytes"], 5_000_000);
+        let e = quote(doge, "image/png", &vec![0; DOGE_MAX_BYTES + 1], &Extra::default()).unwrap_err();
+        assert!(e.contains("5000000") && e.contains("Dogecoin"), "{e}");
+        // The other Doginals chains: 400,000 is quoted, a byte more is refused.
+        for k in ["pep", "peptest", "dgb", "flop"] {
+            let p = by(k);
+            let q = quote(p, "image/png", &vec![0x5a; MAX_BYTES], &Extra::default()).unwrap();
+            assert_eq!(q["max_file_bytes"], 400_000, "{k}");
+            let e = quote(p, "image/png", &vec![0; MAX_BYTES + 1], &Extra::default()).unwrap_err();
+            assert!(e.contains("400000"), "{k}: {e}");
+        }
+        // Litecoin: over 400,000 refused by the same limit (one reveal takes less anyway).
+        let e = quote(by("ltc"), "image/png", &vec![0; MAX_BYTES + 1], &Extra::default()).unwrap_err();
+        assert!(e.contains("at most 400000 bytes"), "{e}");
+        // The window asks with no data first: the chain's limit alone.
+        let node = &crate::sitesvc::tests::shared().node;
+        for (k, most) in [("doge", 5_000_000), ("dogetest", 5_000_000), ("pep", 400_000), ("ltc", 400_000)] {
+            let v = estimate(node, k, "image/png", &[], &Extra::default()).unwrap();
+            assert_eq!((v["chain"].as_str(), v["max_file_bytes"].as_u64()), (Some(k), Some(most)), "{v}");
+        }
+        assert!(estimate(node, "btc", "image/png", &[], &Extra::default()).is_err(), "a chain not written here says so");
+    }
+
+    /// Issue #162: a 5 MB Doginal signed whole (about 3,500 reveals, each a standard scriptSig) reads back byte for byte
+    /// as the ord index reads it; its journal goes out 25 at a time over about 140 blocks, and a restart partway (the
+    /// journal read back from the store, one transaction out that the journal never counted) finishes it with every
+    /// transaction sent once, in order.
+    #[test]
+    fn a_5_mb_doginal_goes_out_over_many_blocks_and_a_restart() {
+        let node = &crate::sitesvc::tests::shared().node;
+        let p = arcade_chain::params::by_key("doge").unwrap();
+        let sk = arcade_wallet::SecretKey::from_slice(&[3; 32]).unwrap();
+        let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
+        let own = crate::swaps::p2pkh_of(&pk);
+        let coin = Utxo { outpoint: arcade_chain::OutPoint { txid: arcade_chain::Hash256([0x62; 32]), vout: 0 }, value: 10_000 * 100_000_000, script: own.clone() };
+        let body: Vec<u8> = (0..DOGE_MAX_BYTES).map(|i| (i * 7 + i / 251) as u8).collect();
+        let (per_kb, dust) = rates(p);
+        let g = arcade_wallet::ordwrite::doginal(p, &sk, &[coin], "image/png", &body, &own, crate::swaps::POSTAGE, per_kb, dust, 1_700_000_000).unwrap();
+        let q = quote(p, "image/png", &body, &Extra::default()).unwrap();
+        assert_eq!(q["reveals"].as_u64().unwrap() as usize, g.reveals.len());
+        // The commit pays every reveal's fee and the postage from one coin: what the quote said, but for the commit's own.
+        assert_eq!(g.fees.iter().sum::<u64>() + crate::swaps::POSTAGE, g.commit.outputs[0].value);
+        let reveals: std::collections::HashMap<arcade_chain::Hash256, Tx> = g.reveals.iter().map(|r| {
+            assert!(r.len() < 100_000, "a standard transaction");
+            let t = Tx::parse_with(r, &p.format).unwrap();
+            assert!(t.inputs[0].script_sig.len() <= arcade_wallet::ordwrite::MAX_SCRIPT_SIG);
+            (t.txid, t)
+        }).collect();
+        let id = format!("{}i0", g.txids[0].to_hex());
+        let read = arcade_ledger::ord::read_from_txs(p, &id, &g.txids, &|h| reveals.get(h).cloned()).unwrap();
+        assert_eq!(read.ctype, "image/png");
+        assert!(read.body == body, "the index reads back the 5 MB body whole");
+
+        // The journal, as ord.inscribe writes it (all signed, nothing out yet).
+        let key = "test-doge-5mb".to_string();
+        let mut raws = vec![g.commit.raw.clone()];
+        raws.extend(g.reveals.iter().cloned());
+        let total = raws.len();
+        put(node, &format!("{RAWS}{key}"), &pack(&raws)).unwrap();
+        let txids: Vec<arcade_chain::Hash256> = std::iter::once(g.commit.txid).chain(g.txids.iter().copied()).collect();
+        let mut j = json!({"key": key, "chain": "doge", "content_type": "image/png", "bytes": body.len(), "id": id,
+            "txids": txids.iter().map(|t| t.to_hex()).collect::<Vec<_>>(), "total": total, "sent": 0, "waiting": 0, "done": false,
+            "error": null, "at": arcade_app::now(), "format": "doginals"});
+        save(node, &j).unwrap();
+        let net = Fake::default();
+        net.rows.set(true);
+        // ord.inscribe sends the first two; then the background pass, 5 a turn, until the row is full; then a block.
+        advance_with(node, &net, &mut j, FIRST).unwrap();
+        let mut blocks = 0;
+        let mut restarted = false;
+        let mut pre_out = None;
+        loop {
+            let before = j["sent"].as_u64().unwrap();
+            let v = advance_with(node, &net, &mut j, 5).unwrap();
+            if v["state"] == "sent" {
+                break;
+            }
+            if j["sent"].as_u64().unwrap() == before {
+                // The row is full (25 waiting): nothing more until a block.
+                assert_eq!(j["waiting"].as_u64(), Some(crate::chainlimit::LIMIT as u64), "{v}");
+                assert!(v["note"].as_str().is_some_and(|n| !n.is_empty()));
+                net.block();
+                blocks += 1;
+            }
+            if blocks == 70 && !restarted {
+                // A restart halfway: the next transaction went out but arcaded stopped before the journal said so.
+                restarted = true;
+                let sent = j["sent"].as_u64().unwrap() as usize;
+                assert!(sent > 1_000 && sent < total - 1_000, "{sent}");
+                net.held.borrow_mut().insert(txids[sent]);
+                pre_out = Some(txids[sent]);
+                net.waiting.set(net.waiting.get() + 1);
+                j = journal(node, &key).expect("the journal outlives the process");
+                assert_eq!(j["sent"].as_u64(), Some(sent as u64));
+                assert!(due(&j, arcade_app::now()), "the background pass takes it up again");
+            }
+        }
+        assert!(restarted);
+        let k = kept(node, &j);
+        assert_eq!((k["sent"].as_u64(), k["done"].as_bool()), (Some(total as u64), Some(true)));
+        // Every transaction once, in order: the one out before the restart was found, not sent again.
+        let relayed = net.relayed.borrow();
+        assert_eq!(relayed.len(), total - 1);
+        let missing: Vec<_> = txids.iter().filter(|t| !relayed.contains(t)).copied().collect();
+        assert_eq!(missing, vec![pre_out.unwrap()], "only the one already out");
+        let order: Vec<_> = txids.iter().filter(|t| relayed.contains(t)).copied().collect();
+        assert_eq!(*relayed, order, "in order");
+        println!("{total} transactions in {} blocks", blocks + 1);
+        assert!((total.div_ceil(crate::chainlimit::LIMIT)..=total.div_ceil(crate::chainlimit::LIMIT) + 2).contains(&(blocks + 1)), "{blocks}");
+        // Asked again (the same bytes): already inscribed, nothing sent again.
+        let n = net.relayed.borrow().len();
+        drop(relayed);
+        let mut again = journal(node, &key).unwrap();
+        assert_eq!(advance_with(node, &net, &mut again, usize::MAX).unwrap()["note"], "already inscribed: nothing was sent again");
+        assert_eq!(net.relayed.borrow().len(), n);
     }
 }

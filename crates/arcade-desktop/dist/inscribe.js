@@ -1,4 +1,5 @@
-// Inscribe tab: ord inscriptions of any size (up to 400 kB a file) from this arcade's wallet: the Doginals way on a
+// Inscribe tab: ord inscriptions of any size (up to 400 kB a file; 5 MB on Dogecoin and its testnet, as the arcade's
+// ord.inscribe_estimate answers each chain's max_file_bytes) from this arcade's wallet: the Doginals way on a
 // chain the ord index reads by scriptSig, the Taproot way on Litecoin (docs/DOGINALS.md). The views:
 //   Start here        what to put on chain: each kind opens its page in the Inscribe view;
 //   Inscribe          its pages: Files (looked up by their bytes, then the cost and a yes), Names (several at once,
@@ -16,7 +17,24 @@
 const INSC = (() => {
   // Litecoin (and its testnet) is the Taproot ord kind: one commit, one reveal (docs/DOGINALS.md).
   const CHAINS = { doge: "Dogecoin", pep: "Pepecoin", peptest: "Pepecoin testnet", dgb: "DigiByte", dgbtest: "DigiByte testnet", flop: "Flopcoin", wjk: "Wojakcoin", shic: "Shibacoin", ltc: "Litecoin", ltctest: "Litecoin testnet" };
-  const MAX = 400000;
+  // The most one file inscribes at on each coin, as the arcade answers it (ord.inscribe_estimate with no data:
+  // max_file_bytes): 5,000,000 bytes on Dogecoin and its testnet, 400,000 on the others. 400,000 until it has said.
+  const MAX_DEFAULT = 400000;
+  const maxes = {}, maxAsk = {};
+  const maxFor = (k) => maxes[k] || MAX_DEFAULT;
+  function loadMax(k) {
+    if (!k || maxes[k]) return Promise.resolve(maxFor(k));
+    // One ask at a time per coin (a file dropped while it is out waits for it); after a failed one (a coin not inscribed
+    // here, the arcade starting) not again within a minute.
+    const a = maxAsk[k];
+    if (a && (a.p || Date.now() - a.at < 60000)) return a.p || Promise.resolve(maxFor(k));
+    const entry = { at: Date.now(), p: null };
+    entry.p = api("ord.inscribe_estimate", { chain: k })
+      .then((r) => { if (r && Number(r.max_file_bytes) > 0) maxes[k] = Number(r.max_file_bytes); }, () => {})
+      .then(() => { entry.p = null; return maxFor(k); });
+    maxAsk[k] = entry;
+    return entry.p;
+  }
   // D:// feeds, composed and read here on the coin picked at the top: DogeFeed on Dogecoin, DigiFeed (the same records,
   // written by arcades) on DigiByte and its testnet. arcaded's dogefeed.post / dogefeed.act / explorer.dogefeed take
   // the chain. On another coin the Feed view offers the ones here.
@@ -418,7 +436,10 @@ const INSC = (() => {
   }
 
   async function helpAdd(list) {
-    for (const file of Array.from(list || [])) {
+    // The files taken before waiting on the limit (a drop's list is the event's).
+    const files = Array.from(list || []);
+    const MAX = await loadMax(st.chain);
+    for (const file of files) {
       if (file.size > MAX) { say("insc-help-msg", `${file.name} is ${file.size.toLocaleString()} bytes: at most ${MAX.toLocaleString()} a file.`, true); continue; }
       const bytes = new Uint8Array(await file.arrayBuffer());
       const type = typeOf(file.name, file.type);
@@ -476,7 +497,7 @@ const INSC = (() => {
       ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); }, ondragleave: () => drop.classList.remove("over"),
       ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); helpAdd(e.dataTransfer.files); } },
       h("strong", {}, "1. Drop your files here"), " or click to choose them", h("br"),
-      h("span", { class: "insc-hint" }, `Up to ${MAX.toLocaleString()} bytes a file. Each is looked up on ${pickedName()} by its bytes before anything is paid.`));
+      h("span", { class: "insc-hint" }, `Up to ${maxFor(st.chain).toLocaleString()} bytes a file. Each is looked up on ${pickedName()} by its bytes before anything is paid.`));
     const done = hs.files.filter((f) => f.state === "done" && !f.dup);
     const send = done.filter((f) => f.use), reused = done.filter((f) => f.found && !f.use);
     const saved = reused.reduce((a, f) => a + f.bytes.length, 0);
@@ -929,6 +950,7 @@ const INSC = (() => {
   async function addSiteFiles(list) {
     // Paths relative to the folder dropped (its own name taken off).
     const strip = (p) => { const parts = p.split("/").filter(Boolean); return "/" + (parts.length > 1 ? parts.slice(1) : parts).join("/"); };
+    const MAX = await loadMax(st.chain);
     for (const { f, path } of list) {
       if (f.size > MAX) { say("insc-help-msg", `${path}: ${f.size.toLocaleString()} bytes, more than ${MAX.toLocaleString()} a block.`, true); continue; }
       if (/(^|\/)\.[^/]/.test(path)) continue; // .git, .DS_Store …
@@ -1853,7 +1875,9 @@ const INSC = (() => {
   }
 
   async function add(list) {
-    for (const f of Array.from(list || [])) {
+    const files = Array.from(list || []);
+    const MAX = await loadMax(st.chain);
+    for (const f of files) {
       if (f.size > MAX) { say("insc-msg", `${f.name} is ${f.size.toLocaleString()} bytes: at most ${MAX.toLocaleString()} a file.`, true); continue; }
       const bytes = new Uint8Array(await f.arrayBuffer());
       const type = typeOf(f.name, f.type);
@@ -2335,6 +2359,8 @@ const INSC = (() => {
     drawWallet();
     // Another coin since the Inscribe view was drawn (build draws it once): drawn again for it.
     if (st.drawn !== st.chain) { st.drawn = st.chain; hs.files = []; drawInscribe(); drawHelper(); }
+    // The coin's file limit, asked once: the Files page's hint is drawn again with it.
+    if (st.chain && !maxes[st.chain]) loadMax(st.chain).then(() => { if (maxes[st.chain] && maxes[st.chain] !== MAX_DEFAULT) drawFlow(false); });
     try {
       if (st.view === "jobs") await drawJobs();
       if (st.view === "mine") await drawMine();

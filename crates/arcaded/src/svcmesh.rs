@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 /// Request and answer pieces.
 const PIECE: usize = 48 * 1024;
 /// The largest request (inflated).
-const MAX_REQUEST: usize = 8 << 20;
+pub(crate) const MAX_REQUEST: usize = 8 << 20;
 /// The longest an ask may take, and the longest between two answers.
 const ASK_TIME: Duration = Duration::from_secs(1200);
 const GAP_TIME: Duration = Duration::from_secs(180);

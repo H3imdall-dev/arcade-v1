@@ -105,7 +105,8 @@
     return s;
   }
 
-  // An ord inscription (Doginals, or Litecoin's Taproot kind; any size up to 400 kB) on a chain the page names: the cost
+  // An ord inscription (Doginals, or Litecoin's Taproot kind; any size up to 400 kB, 5 MB on Dogecoin and its testnet:
+  // the chain's max_file_bytes, as ord.inscribe_estimate answers it) on a chain the page names: the cost
   // first, on a card. Litecoin also takes `metadata` (JSON, written as CBOR) and `metaprotocol`.
   async function inscribeOrd(m) {
     if (!(await walletGate("inscribe something as yours"))) throw new Error("Cancelled.");
@@ -115,7 +116,10 @@
     const data = typeof m.data === "string" ? m.data : JSON.stringify(m.data);
     const ctype = String(m.contenttype || "text/plain;charset=utf-8").slice(0, 255);
     const size = encoding ? Math.floor(data.length * 3 / 4) : new TextEncoder().encode(data).length;
-    if (size > 400000) throw new Error("too large: an ord inscription here is at most 400,000 bytes");
+    // The chain's limit from the arcade (no data: max_file_bytes alone), before the file goes to it.
+    const lim = await api("ord.inscribe_estimate", { chain }).catch(() => null);
+    const max = Number(lim && lim.max_file_bytes) || 400000;
+    if (size > max) throw new Error(`too large: an ord inscription on ${chain} here is at most ${max.toLocaleString()} bytes`);
     const to = m.to ? String(m.to).trim() : "";
     const extra = ordExtra(m);
     const est = await api("ord.inscribe_estimate", { chain, data, encoding, contenttype: ctype, ...extra });

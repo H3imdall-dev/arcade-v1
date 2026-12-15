@@ -134,7 +134,9 @@ a borrowed chain, `/content` asks an arcade on the mesh for a part it doesn't ke
 ## For apps
 
 `arcade.inscribe({format: "ord", chain, data, encoding?, contenttype?, to?, note?, metadata?, metaprotocol?})` shows the cost on a card
-(transactions, fees, postage, the rounds it takes) and inscribes on Yes, up to 400,000 bytes. It answers `{id, txids,
+(transactions, fees, postage, the rounds it takes) and inscribes on Yes, up to 400,000 bytes (5,000,000 on Dogecoin and
+its testnet: about 3,500 reveals over about 140 blocks; `ord.inscribe_estimate` with no data answers a chain's
+`max_file_bytes`). It answers `{id, txids,
 sent, total, state, note}`. `arcade.inscribe({op: "status", id})` follows it (an app window sees only the
 inscriptions it started; with no id, all of those), and `arcade.inscribe({op: "estimate", chain, data, encoding?, contenttype?})` gives the price first (no card). An ord inscription names its chain on the card, so it isn't held to the app's own chain.
 

@@ -1670,9 +1670,15 @@ fn content_at(node: &Node, id: &str, ask: bool, depth: u32) -> Option<(String, V
 }
 
 /// Largest inscription read from a borrowed chain's transactions for /content, and the most piece
-/// transactions a record may name for it.
+/// transactions a record may name for it. On Dogecoin (and its testnet) at least what is inscribed there from an
+/// arcade ([`rebuild_most`]: 5,000,000 bytes in about 3,500 transactions, issue #162).
 const REBUILD_MOST: u64 = 4 << 20;
 const REBUILD_PIECES: usize = 5_000;
+
+/// [`REBUILD_MOST`] on `p`, or the most an arcade inscribes there (crate::doginals::max_bytes) when that is more.
+fn rebuild_most(p: &ChainParams) -> u64 {
+    REBUILD_MOST.max(crate::doginals::max_bytes(p) as u64)
+}
 
 /// Transactions of chain `p` by txid: this arcade's own copies, the rest from the chain's lenders, each
 /// checked against its txid. None when a piece can't be had.
@@ -1703,12 +1709,13 @@ fn txs_of(node: &Node, p: &'static ChainParams, txids: &[arcade_chain::Hash256])
 /// can't be read here or aren't the inscription's.
 fn checked(node: &Node, p: &'static ChainParams, id: &str, rec: &Value, depth: u32) -> Option<(String, Vec<u8>, Vouched)> {
     let txids: Vec<arcade_chain::Hash256> = rec["txs"].as_array()?.iter().filter_map(|t| arcade_chain::Hash256::from_hex(t.as_str()?).ok()).collect();
-    if txids.is_empty() || txids.len() > REBUILD_PIECES || rec["size"].as_u64().is_some_and(|s| s > REBUILD_MOST) {
+    let most = rebuild_most(p);
+    if txids.is_empty() || txids.len() > REBUILD_PIECES || rec["size"].as_u64().is_some_and(|s| s > most) {
         return None;
     }
     let txs = txs_of(node, p, &txids)?;
     let got = ord::read_from_txs(p, id, &txids, &|h| txs.get(h).cloned()).ok()?;
-    if got.body.len() as u64 > REBUILD_MOST {
+    if got.body.len() as u64 > most {
         return None;
     }
     if got.body.is_empty() && depth < 4 {
@@ -1771,6 +1778,22 @@ fn compared(node: &Node, id: &str, answers: &[(&'static ChainParams, Value)], de
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A borrowed chain's inscription is read from its transactions for /content up to 4 MB, and on Dogecoin (and its
+    /// testnet) up to the 5 MB an arcade inscribes there in about 3,500 transactions (issue #162).
+    #[test]
+    fn content_rebuilt_up_to_what_is_inscribed() {
+        let by = |k| arcade_chain::params::by_key(k).unwrap();
+        for k in ["doge", "dogetest"] {
+            assert_eq!(rebuild_most(by(k)), crate::doginals::DOGE_MAX_BYTES as u64, "{k}");
+        }
+        for k in ["pep", "peptest", "dgb", "ltc"] {
+            assert_eq!(rebuild_most(by(k)), REBUILD_MOST, "{k}");
+        }
+        // 5 MB in 240-byte pieces, six to a reveal: well within the pieces a record may name.
+        let reveals = crate::doginals::DOGE_MAX_BYTES.div_ceil(arcade_wallet::ordwrite::PIECE).div_ceil(6);
+        assert!(reveals < REBUILD_PIECES, "{reveals}");
+    }
 
     /// Deploys by id, as deploy_lookup fetches a mounted one. Ids are 64 hex, as inscnames::norm keeps them.
     fn did(n: u8) -> String {

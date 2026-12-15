@@ -45,8 +45,10 @@ const KEY: &[u8] = b"screening";
 const VPREFIX: &str = "scr:";
 /// Text sent to the model, at most (characters).
 const TEXT_MAX: usize = 4000;
-/// A picture larger than this isn't sent (it would not fit a mesh request); it counts as not checked.
-const PICTURE_MAX: usize = 4 << 20;
+/// A picture larger than this isn't sent (it would not fit a mesh request); it counts as not checked. As large as the
+/// largest inscription written from an arcade (a 5 MB Doginal, issue #162): as base64 in a chat request it still fits
+/// one mesh request (crate::svcmesh::MAX_REQUEST, 8 MB).
+const PICTURE_MAX: usize = crate::doginals::DOGE_MAX_BYTES;
 /// How long a page request waits for a check it started before showing the "checking" cover.
 const WAIT: Duration = Duration::from_millis(2500);
 /// Waiting checks, at most, and their bytes.
@@ -997,6 +999,18 @@ pub fn topup(node: &Node, req: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The largest picture checked is a 5 MB Doginal (issue #162), and as the chat request a screener is asked it still
+    /// fits one mesh request.
+    #[test]
+    fn a_5_mb_picture_fits_a_mesh_request() {
+        assert!(PICTURE_MAX >= crate::doginals::DOGE_MAX_BYTES);
+        let content = content_for(Kind::Picture, "image/png", &vec![0xa5; PICTURE_MAX]);
+        let msgs = json!([{"role": "system", "content": PROMPT}, {"role": "user", "content": content}]);
+        let body = json!({"what": "chat", "body": {"model": "some-vision-model", "temperature": 0, "max_tokens": 80, "messages": msgs}});
+        let len = body.to_string().len();
+        assert!(len < crate::svcmesh::MAX_REQUEST, "{len}");
+    }
 
     #[test]
     fn what_is_checked() {

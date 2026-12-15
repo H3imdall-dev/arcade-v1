@@ -539,7 +539,8 @@ pub fn handle_with(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     }
     if img_links {
         if let Ok(v) = out.as_mut() {
-            link_previews(v);
+            let p = req["chain"].as_str().and_then(crate::chains::find).unwrap_or(node.params);
+            link_previews(v, link_max(p));
         }
     }
     if let Ok(v) = out.as_mut() {
@@ -769,9 +770,9 @@ fn blocks_page(node: &Node, req: &Value, img_links: bool) -> R {
 /// /content/<id> instead, which fetches the inscription from the mesh when it isn't kept here
 /// (pictures up to 4 MB, whole pages up to 64 KB), as the previews it makes itself. SVG, video
 /// and audio load from there too (see [`media_kind`]).
-fn link_previews(v: &mut Value) {
+fn link_previews(v: &mut Value, most: u64) {
     match v {
-        Value::Array(a) => a.iter_mut().for_each(link_previews),
+        Value::Array(a) => a.iter_mut().for_each(|x| link_previews(x, most)),
         Value::Object(o) => {
             let id = o.get("id").and_then(|i| i.as_str()).filter(|i| arcade_ledger::sites::is_inscription_id(&i.to_lowercase())).map(String::from);
             if let (Some(id), Some(Value::Object(c))) = (id, o.get_mut("content")) {
@@ -788,13 +789,13 @@ fn link_previews(v: &mut Value) {
                 } else if c.get("src").is_none() {
                     if kind == "html" {
                         c.insert("src".into(), json!(format!("/content/{id}")));
-                    } else if kind == "other" && base.starts_with("image/") && size > 0 && size <= LINK_MAX {
+                    } else if kind == "other" && base.starts_with("image/") && size > 0 && size <= most {
                         c.insert("kind".into(), json!("image"));
                         c.insert("src".into(), json!(format!("/content/{id}")));
                     }
                 }
             }
-            o.values_mut().for_each(link_previews);
+            o.values_mut().for_each(|x| link_previews(x, most));
         }
         _ => {}
     }
@@ -1735,6 +1736,12 @@ fn blocks(x: &Ctx, before: u32, n: u32) -> Vec<Value> {
 /// shows as well as a small one (Martin 2026-11-11). Also what /content asks another arcade for.
 const LINK_MAX: u64 = 4 << 20;
 
+/// [`LINK_MAX`] on `p`, or the most an arcade inscribes there (crate::doginals::max_bytes: a 5 MB Dogecoin picture,
+/// issue #162) when that is more.
+fn link_max(p: &ChainParams) -> u64 {
+    LINK_MAX.max(crate::doginals::max_bytes(p) as u64)
+}
+
 /// An image's or an HTML page's preview as a link to it on this arcade, from its record alone
 /// (no read of the chain), when the UI asked for links: images with their own body up to
 /// [`LINK_MAX`] (/ord/<chain>/<id>), HTML (/content/<id>, run in a sandboxed frame; Martin
@@ -1752,7 +1759,7 @@ fn image_link(x: &Ctx, rec: &Value, id: &str) -> Option<Value> {
     if let Some(v) = media_link(x, rec, id) {
         return Some(v);
     }
-    if !base.starts_with("image/") || size == 0 || size > LINK_MAX {
+    if !base.starts_with("image/") || size == 0 || size > link_max(x.p) {
         return None;
     }
     Some(json!({"type": ct, "kind": "image", "src": format!("/ord/{}/{id}", x.p.key), "size": size}))
@@ -2953,7 +2960,7 @@ fn search(x: &Ctx, q: &str) -> R {
 
 #[cfg(test)]
 mod type_tests {
-    use super::{link_previews, type_matches, LINK_MAX};
+    use super::{link_max, link_previews, type_matches, LINK_MAX};
     use serde_json::json;
 
     #[test]
@@ -2970,7 +2977,7 @@ mod type_tests {
             {"id": id, "content": {"type": "audio/mpeg", "kind": "other", "size": 10}},
             {"id": id, "content": {"type": "application/pdf", "kind": "other", "size": 10}},
         ]});
-        link_previews(&mut v);
+        link_previews(&mut v, LINK_MAX);
         let it = &v["items"];
         assert_eq!(it[0]["content"]["src"], format!("/content/{id}"));
         assert_eq!(it[0]["content"]["kind"], "html");
@@ -2989,8 +2996,16 @@ mod type_tests {
         assert!(it[8]["content"]["src"].is_null());
         // A single inscription's page (explorer.inscription from another arcade).
         let mut one = json!({"id": id, "content": {"type": "text/html", "kind": "html", "text": "x", "size": 1}});
-        link_previews(&mut one);
+        link_previews(&mut one, LINK_MAX);
         assert_eq!(one["content"]["src"], format!("/content/{id}"));
+        // A 5 MB Dogecoin picture (issue #162) links on Dogecoin and its testnet, not past 4 MB elsewhere.
+        let by = |k| arcade_chain::params::by_key(k).unwrap();
+        assert_eq!((link_max(by("doge")), link_max(by("dogetest")), link_max(by("pep"))), (5_000_000, 5_000_000, LINK_MAX));
+        for (k, linked) in [("doge", true), ("pep", false)] {
+            let mut big = json!({"id": id, "content": {"type": "image/png", "kind": "other", "size": 5_000_000}});
+            link_previews(&mut big, link_max(by(k)));
+            assert_eq!(big["content"]["kind"] == "image", linked, "{k}");
+        }
     }
 
     #[test]
