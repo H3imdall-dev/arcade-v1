@@ -861,6 +861,17 @@ fn relay_tx_with(node: &Node, p: &'static arcade_chain::params::ChainParams, tx:
         return Ok(0);
     }
     if !crate::mempoolshare::add(node, p, tx) {
+        // Already in this pool (sent before, and asked to go again: crate::doginals' heal of a stalled inscription):
+        // out again, as a coin node's sendrawtransaction does, rather than refused. Before 2026-12-15 the heal's
+        // pieces stopped here, and never reached a peer.
+        if node.chain.mempool_tx(p.chain_no, &tx.txid).ok().flatten().is_some() {
+            if p.chain_no == node.params.chain_no {
+                crate::resend::again(node, &tx.raw);
+            } else {
+                crate::mempoolshare::to_peers(node, p, tx.raw.clone());
+            }
+            return Ok(0);
+        }
         return Err("the transaction was refused (its coins are spent by another waiting transaction)".into());
     }
     crate::claims::mark_spent(node, tx);
