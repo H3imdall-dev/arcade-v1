@@ -85,7 +85,7 @@ Function .onInit
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   ; The verifier is part of this stub, not part of the release payload.
-  File "/oname=$PLUGINSDIR\Verify-Payload.ps1" "scripts\windows\Verify-Payload.ps1"
+  File "/oname=$PLUGINSDIR\Verify-Payload.ps1" "${__FILEDIR__}\Verify-Payload.ps1"
 FunctionEnd
 
 VIProductVersion "0.0.0.0"
