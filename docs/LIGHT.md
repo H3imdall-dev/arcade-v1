@@ -22,14 +22,26 @@ says what it is:
 
 An arcade from before this change ignores the kind, so the client hears nothing back and tries another arcade.
 
-An arcade serving `MAX_LIGHT` (512) light links answers `{"t":"lc","op":"hi","err":"…"}`.
+`hi` is refused with `{"t":"lc","op":"hi","err":"…"}` (no `id`) when the arcade already serves `MAX_LIGHT` (128)
+light links, or `MAX_LIGHT_PER_IP` (16) from the client's address. A light client always links in: `hi` on a link the
+arcade dialed is refused too.
+
+Light clients have a pool of their own. A link's place among the arcade's inbound links (256 in all, 32 per address)
+is given back as soon as it says `hi`, so light clients never take the places other arcades link into.
+
+A chain whose first install is still running isn't listed in `chains`.
 
 Each arcade lists the light clients linked to it in `mesh.overview` under `light_clients`, by what they said they are (`app` and `v`, e.g. "Arcade Browser 0.1.0"), with their proven @handle.
 
-A light link is never:
-- a holder;
+After `hi` the link is served by a loop of its own. It takes only `lc` questions, the `op me` proof (below) and pings,
+ignores every other kind of frame, and is sent none of the arcades' traffic (gossip, holds, rooms). So a light link
+is never:
+- a holder, or dialed back;
 - named to other arcades (`op me` links);
-- listed as an operator.
+- listed as an operator or as an arcade in `mesh.overview`, even if it sent `op me` before `hi`.
+
+A question sent before `hi` is answered `say lc hi first`. The arcade pings every 15 seconds; a link with nothing
+heard for 2 minutes ends.
 
 ## Questions
 
@@ -74,9 +86,34 @@ chain <net>
 
 Here `<client id>` is the client's mesh id: the hex of its ed25519 public key.
 
+## Answered here first
+
+- `x` is answered from what this arcade holds (`local`, as for arcades' own forwarded reads). Only if that fails is it
+  asked of other arcades.
+- `content` is served if held here; otherwise it is looked for on the mesh.
+- Every `site` read may reach the mesh.
+
+Those three draw on one budget shared by all light clients: `MESH_PER_WINDOW` (40) per 10 seconds. Past it, `x`
+gives the local answer (or its error), and `content` and `site` answer "try again in a few seconds". So an arcade
+serving light clients can't be used to flood the rest of the mesh.
+
 ## Limits
 
-- 60 questions per 10 seconds per light link.
-- 1 MB per question.
-- 16 MB per answer.
-- The inbound link caps per IP and in all apply as for any link.
+Per light link, every 10 seconds:
+- 60 question frames (each slice of a sliced question counts);
+- 16 MB of answers.
+
+For all light links together, every 10 seconds:
+- 64 MB of answers;
+- 40 questions asked on of the mesh (above).
+
+Each question:
+- at most 256 KB when sent in slices;
+- at most 48 KB of hex when the transaction is in the question itself.
+
+Each answer: at most 16 MB.
+
+Past an allowance, the answer is an error with a short reason ("too many questions", "… try again in a few
+seconds"); the link stays up.
+
+Answers are made on the link's own thread, so a slow lookup holds up only that client.

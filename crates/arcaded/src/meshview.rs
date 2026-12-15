@@ -25,6 +25,11 @@ pub fn on_op_me(peer: &str, head: &Value) {
     ops().insert(peer.to_string(), (arcade_app::now(), keep));
 }
 
+/// A link that said `op me` turned out to be a light client's (lightsvc.rs): it isn't an arcade, so not listed.
+pub fn forget(peer: &str) {
+    ops().remove(peer);
+}
+
 /// The operator's @tag of an arcade, as its "op me" said (None if not heard).
 pub fn tag_of(peer: &str) -> Option<String> {
     ops().get(peer).and_then(|(_, v)| v["tag"].as_str().map(String::from))

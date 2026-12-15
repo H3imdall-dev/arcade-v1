@@ -1010,11 +1010,23 @@ const MAX_INBOUND_LINKS: usize = 256;
 /// laptops already held the 8, 2026-11-27).
 const MAX_INBOUND_LINKS_PER_IP: usize = 32;
 
-/// An established inbound link's place, given back when dropped (see MAX_INBOUND_LINKS).
-struct LinkSlot(std::net::IpAddr);
+/// An established inbound link's place, given back when dropped (see MAX_INBOUND_LINKS). A link that turns out to be
+/// a light client's (lightsvc.rs) hands its place back at once (`slot_to_light`): light clients have a pool of their
+/// own, so browsers can't fill the places other arcades link into.
+struct LinkSlot {
+    ip: std::net::IpAddr,
+    peer: String,
+    moved: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The inbound links holding a place, by peer: (address, handed back already).
+fn slot_owners() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, (std::net::IpAddr, std::sync::Arc<std::sync::atomic::AtomicBool>)>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (std::net::IpAddr, std::sync::Arc<std::sync::atomic::AtomicBool>)>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap()
+}
 
 impl LinkSlot {
-    fn take(ip: std::net::IpAddr) -> Option<LinkSlot> {
+    fn take(ip: std::net::IpAddr, peer: &str) -> Option<LinkSlot> {
         let mut h = inbound_links();
         let n = h.by_ip.get(&ip).copied().unwrap_or(0);
         if h.all >= MAX_INBOUND_LINKS || n >= MAX_INBOUND_LINKS_PER_IP {
@@ -1022,13 +1034,37 @@ impl LinkSlot {
         }
         h.all += 1;
         h.by_ip.insert(ip, n + 1);
-        Some(LinkSlot(ip))
+        drop(h);
+        let moved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        slot_owners().insert(peer.to_string(), (ip, moved.clone()));
+        Some(LinkSlot { ip, peer: peer.to_string(), moved })
     }
 }
 
 impl Drop for LinkSlot {
     fn drop(&mut self) {
-        inbound_links().give(self.0);
+        let mut o = slot_owners();
+        if o.get(&self.peer).is_some_and(|(_, m)| std::sync::Arc::ptr_eq(m, &self.moved)) {
+            o.remove(&self.peer);
+        }
+        drop(o);
+        if !self.moved.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            inbound_links().give(self.ip);
+        }
+    }
+}
+
+/// The address an inbound link to `peer` came from (None: not an inbound link holding a place).
+pub fn inbound_ip(peer: &str) -> Option<std::net::IpAddr> {
+    slot_owners().get(peer).filter(|(_, m)| !m.load(std::sync::atomic::Ordering::SeqCst)).map(|(ip, _)| *ip)
+}
+
+/// The inbound link to `peer` is a light client's: its place among the arcades' links is given back now (it is
+/// counted in lightsvc's own pool instead).
+pub fn slot_to_light(peer: &str) {
+    let Some((ip, moved)) = slot_owners().get(peer).cloned() else { return };
+    if !moved.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        inbound_links().give(ip);
     }
 }
 
@@ -1080,7 +1116,7 @@ fn accept(node: Arc<Node>, l: std::net::TcpListener) {
             done.store(true, std::sync::atomic::Ordering::Relaxed);
             drop(slot);
             let Ok(mut link) = r else { return };
-            let Some(_held) = LinkSlot::take(ip) else {
+            let Some(_held) = LinkSlot::take(ip, &link.peer_id) else {
                 over_cap(ip, &link.peer_id);
                 return;
             };
@@ -1131,7 +1167,7 @@ pub fn accept_ws(node: Arc<Node>, s: std::net::TcpStream, ip: std::net::IpAddr, 
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         drop(slot);
         let Ok(mut link) = r else { return };
-        let Some(_held) = LinkSlot::take(ip) else {
+        let Some(_held) = LinkSlot::take(ip, &link.peer_id) else {
             over_cap(ip, &link.peer_id);
             return;
         };
@@ -1447,11 +1483,7 @@ fn serve_loop(
             "wl" => crate::faucet::on_welcome(node, &f.head),
             "af" => crate::arcfaucet::on_frame(node, &f.head),
             "op" if f.head["op"] == "me" => {
-                // A light client proves its user's @handle the same way, for index reads (lightsvc.rs); it runs no
-                // arcade, so it isn't listed as one.
-                if !crate::lightsvc::is_light(&link.peer_id) {
-                    crate::meshview::on_op_me(&link.peer_id, &f.head);
-                }
+                crate::meshview::on_op_me(&link.peer_id, &f.head);
                 crate::handlegate::on_op_me(node, &link.peer_id, &f.head);
             }
             "lk" => crate::links::on_lk(node, &f.head),
@@ -1461,8 +1493,14 @@ fn serve_loop(
             "mp" => crate::mempoolshare::queue_frame(node, f.head.clone()),
             "sh" if f.head["op"] == "hold" => crate::shares::on_hold(node, &link.peer_id, &f.head),
             "sh" if f.head["op"] == "q" => crate::shares::answer(node, link, &f.head)?,
-            // A light client's hello and questions (the Arcade Browser, lightsvc.rs).
-            "lc" => crate::lightsvc::on_frame(node, link, &f)?,
+            // A light client's hello (the Arcade Browser, lightsvc.rs): from then on the link is served by lightsvc's
+            // own loop, which takes only its questions, its @handle proof and pings (none of the arcades' traffic).
+            "lc" => {
+                if crate::lightsvc::on_hi(node, link, &f, inbound_ip(peer))? {
+                    slot_to_light(peer);
+                    return crate::lightsvc::serve(node, link);
+                }
+            }
             "sh" if f.head["op"] == "a" => crate::shares::on_answer(&link.peer_id, &f),
             // An answer to blocks we asked for over this link (a serving check, crvia), else serve.
             "bk" if crate::crvia::on_answer(peer, &f) => {}
@@ -2043,10 +2081,18 @@ mod link_cap_tests {
     #[test]
     fn inbound_links_are_capped() {
         let ip: std::net::IpAddr = "203.0.113.9".parse().unwrap();
-        let held: Vec<LinkSlot> = (0..MAX_INBOUND_LINKS_PER_IP).map(|_| LinkSlot::take(ip).expect("under the cap")).collect();
-        assert!(LinkSlot::take(ip).is_none(), "one IP holds at most MAX_INBOUND_LINKS_PER_IP");
+        let held: Vec<LinkSlot> = (0..MAX_INBOUND_LINKS_PER_IP).map(|i| LinkSlot::take(ip, &format!("capped-{i}")).expect("under the cap")).collect();
+        assert!(LinkSlot::take(ip, "capped-x").is_none(), "one IP holds at most MAX_INBOUND_LINKS_PER_IP");
+        // A light client's link hands its place back at once, and its end doesn't give it back twice.
+        assert_eq!(inbound_ip("capped-0"), Some(ip));
+        slot_to_light("capped-0");
+        assert_eq!(inbound_ip("capped-0"), None);
+        let one_more = LinkSlot::take(ip, "capped-y").expect("the light client's place is free again");
+        assert!(LinkSlot::take(ip, "capped-z").is_none(), "and only that one");
         drop(held);
-        let again = LinkSlot::take(ip);
-        assert!(again.is_some(), "places come back when links end");
+        drop(one_more);
+        let all: Vec<LinkSlot> = (0..MAX_INBOUND_LINKS_PER_IP).map(|i| LinkSlot::take(ip, &format!("again-{i}")).expect("places come back when links end")).collect();
+        assert!(LinkSlot::take(ip, "again-x").is_none(), "no place given back twice");
+        drop(all);
     }
 }

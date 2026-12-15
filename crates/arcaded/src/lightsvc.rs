@@ -20,23 +20,46 @@
 //!   fee     {chain}                     the chain's fee rate and dust (sitesvc::fee)
 //!   send    {chain, hex | blob}         broadcast a signed transaction (sitesvc::broadcast: checked, then relayed)
 //!
-//! A light link is never a holder, never dialed back and never named to other arcades. Each one may ask at most
-//! ASKS_PER_WINDOW questions per WINDOW, and at most MAX_LIGHT light links are served at once.
+//! After `lc hi` the link is served by this file's own loop (`serve`): it takes only `lc` questions, the `op me`
+//! @handle proof and pings, and is sent none of the arcades' traffic (gossip, holds, rooms). So a light link is never
+//! a holder, never dialed back and never named to other arcades. Its place among the arcades' inbound links is given
+//! back (meshsvc::slot_to_light): light clients have their own pool, MAX_LIGHT in all and MAX_LIGHT_PER_IP from one
+//! address, so browsers can't fill the places other arcades link into.
+//!
+//! Limits, per link: ASKS_PER_WINDOW frames (each slice of a question counts) and BYTES_PER_WINDOW of answers per
+//! WINDOW. For all light clients together: LIGHT_BYTES_PER_WINDOW of answers, and MESH_PER_WINDOW questions that may
+//! be asked on of other arcades (an Explorer read this arcade can't answer itself, content or a site it doesn't
+//! hold); beyond that budget a question is answered from what this arcade holds, or refused for a few seconds. So an
+//! arcade serving light clients can't be turned into an amplifier aimed at the rest of the mesh.
+//!
+//! Answers are made on the link's own thread: a slow lookup holds up only that client's link.
 
 use crate::node::Node;
 use arcade_mesh::link::{Frame, Link, LinkError};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Light links served at once (beyond: told so, and closed by the client).
-pub const MAX_LIGHT: usize = 512;
-/// Questions one light link may ask per WINDOW.
+/// Light links served at once (beyond: told so, and closed by the client). Their own pool, apart from the arcades'
+/// MAX_INBOUND_LINKS (meshsvc.rs).
+pub const MAX_LIGHT: usize = 128;
+/// Light links from one address.
+pub const MAX_LIGHT_PER_IP: usize = 16;
+/// Frames of questions one light link may send per WINDOW (each slice of a sliced question counts).
 pub const ASKS_PER_WINDOW: u32 = 60;
 pub const WINDOW: Duration = Duration::from_secs(10);
+/// Answer bytes one light link may be sent per WINDOW (an answer as big as MAX_ANSWER fits).
+pub const BYTES_PER_WINDOW: usize = 16 << 20;
+/// Answer bytes all light links together may be sent per WINDOW.
+pub const LIGHT_BYTES_PER_WINDOW: usize = 64 << 20;
+/// Questions from all light links together that may be asked on of other arcades per WINDOW.
+pub const MESH_PER_WINDOW: u32 = 40;
 /// A question sent in slices (a raw transaction): at most this many bytes in all.
-pub const MAX_ASK_BLOB: usize = 1 << 20;
+pub const MAX_ASK_BLOB: usize = 256 << 10;
+/// Nothing heard from a light link for this long: it ends (it pings, or is pinged every 15 s).
+const SILENT: Duration = Duration::from_secs(120);
 /// An answer: at most this many bytes (JSON after zlib, or content).
 pub const MAX_ANSWER: usize = 16 << 20;
 /// One answer slice (a frame is at most 64 KiB with its head).
@@ -48,8 +71,10 @@ struct Light {
     /// What it said it is ("Arcade Browser 0.1.0"), shown in mesh.overview.
     app: String,
     since: u64,
+    ip: Option<IpAddr>,
     window: Instant,
     asks: u32,
+    bytes: usize,
     /// A question arriving in slices: (id, head, bytes so far).
     partial: Option<(Value, Value, Vec<u8>)>,
 }
@@ -57,6 +82,44 @@ struct Light {
 fn lights() -> std::sync::MutexGuard<'static, HashMap<String, Light>> {
     static L: OnceLock<Mutex<HashMap<String, Light>>> = OnceLock::new();
     L.get_or_init(Default::default).lock().unwrap()
+}
+
+/// The budgets all light links share: (window start, mesh questions, answer bytes).
+fn shared() -> std::sync::MutexGuard<'static, (Instant, u32, usize)> {
+    static S: OnceLock<Mutex<(Instant, u32, usize)>> = OnceLock::new();
+    let mut g = S.get_or_init(|| Mutex::new((Instant::now(), 0, 0))).lock().unwrap();
+    if g.0.elapsed() >= WINDOW {
+        *g = (Instant::now(), 0, 0);
+    }
+    g
+}
+
+/// One question of a light client may be asked on of other arcades (false: the shared budget is spent).
+fn mesh_turn() -> bool {
+    let mut g = shared();
+    if g.1 >= MESH_PER_WINDOW {
+        return false;
+    }
+    g.1 += 1;
+    true
+}
+
+/// `n` answer bytes may go to `peer` now: its own allowance and the shared one (both counted when true).
+fn take_bytes(peer: &str, n: usize) -> bool {
+    let mut l = lights();
+    let Some(me) = l.get_mut(peer) else { return false };
+    if me.window.elapsed() >= WINDOW {
+        me.window = Instant::now();
+        me.asks = 0;
+        me.bytes = 0;
+    }
+    let mut g = shared();
+    if me.bytes + n > BYTES_PER_WINDOW || g.2 + n > LIGHT_BYTES_PER_WINDOW {
+        return false;
+    }
+    me.bytes += n;
+    g.2 += n;
+    true
 }
 
 /// Whether the link to `peer` is a light client's.
@@ -97,72 +160,119 @@ fn chains(node: &Node) -> Value {
     json!(v)
 }
 
-/// A frame of kind "lc" on a link.
-pub fn on_frame(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError> {
+/// An `lc` frame on an arcade's link (meshsvc's loop): `hi` makes it a light link (true: hand the link to `serve`);
+/// anything else before `hi` is answered "say lc hi first". `ip`: where the inbound link came from (None: not an
+/// inbound link, and a light client always links in).
+pub fn on_hi(node: &Node, link: &mut Link, f: &Frame, ip: Option<IpAddr>) -> Result<bool, LinkError> {
+    if f.head["op"] != "hi" {
+        if f.head["op"] == "q" {
+            answer(link, &f.head["id"], Err("say lc hi first".into()))?;
+        }
+        return Ok(false);
+    }
+    let refuse = |link: &mut Link, why: &str| link.send(&Frame::new(json!({"t": "lc", "op": "hi", "err": why}))).map(|_| false);
+    let Some(ip) = ip else { return refuse(link, "light clients link in to an arcade") };
     let peer = link.peer_id.clone();
-    match f.head["op"].as_str().unwrap_or("") {
-        "hi" => {
-            let mut l = lights();
-            if !l.contains_key(&peer) && l.len() >= MAX_LIGHT {
-                drop(l);
-                return link.send(&Frame::new(json!({"t": "lc", "op": "hi", "err": "this arcade serves as many light clients as it can right now: try another"})));
-            }
-            let app: String = f.head["app"].as_str().unwrap_or("light client").chars().filter(|c| !c.is_control()).take(64).collect();
-            let v: String = f.head["v"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(32).collect();
-            if !l.contains_key(&peer) {
-                let what = format!("{app} {v}").trim().to_string();
-                eprintln!("mesh: light client {} linked ({what})", &peer[..peer.len().min(16)]);
-                l.insert(peer.clone(), Light { app: what, since: arcade_app::now(), window: Instant::now(), asks: 0, partial: None });
-            }
+    {
+        let mut l = lights();
+        if l.len() >= MAX_LIGHT {
             drop(l);
-            link.send(&Frame::new(json!({"t": "lc", "op": "hi", "chains": chains(node), "name": crate::meshsvc::public_name(node), "v": env!("CARGO_PKG_VERSION")})))
+            return refuse(link, "this arcade serves as many light clients as it can right now: try another");
         }
-        "q" => {
-            let id = f.head["id"].clone();
-            // A question in slices: gathered first.
-            let whole = {
-                let mut l = lights();
-                let Some(me) = l.get_mut(&peer) else {
-                    drop(l);
-                    return answer(link, &id, Err("say lc hi first".into()), None);
-                };
-                if f.head["seq"].is_u64() {
-                    let first = f.head["seq"] == 0;
-                    let same = me.partial.as_ref().is_some_and(|p| p.0 == id);
-                    if first {
-                        me.partial = Some((id.clone(), f.head["ask"].clone(), Vec::new()));
-                    } else if !same {
-                        drop(l);
-                        return answer(link, &id, Err("a slice of a question not begun".into()), None);
-                    }
-                    let p = me.partial.as_mut().unwrap();
-                    if p.2.len() + f.blob.len() > MAX_ASK_BLOB {
-                        me.partial = None;
-                        drop(l);
-                        return answer(link, &id, Err("the question is too big".into()), None);
-                    }
-                    p.2.extend_from_slice(&f.blob);
-                    if f.head["end"] != true {
-                        return Ok(());
-                    }
-                    let (_, ask, blob) = me.partial.take().unwrap();
-                    Some((ask, blob))
-                } else {
-                    Some((f.head["ask"].clone(), f.blob.clone()))
-                }
-            };
-            let Some((ask, blob)) = whole else { return Ok(()) };
-            if !take_turn(&peer) {
-                return answer(link, &id, Err("too many questions: wait a few seconds".into()), None);
-            }
-            let r = ask_once(node, &peer, &ask, &blob);
-            match r {
-                Ok(Answer::Json(v)) => answer(link, &id, Ok(v), None),
-                Ok(Answer::Bytes { ctype, bytes, more }) => answer_bytes(link, &id, &ctype, &bytes, more),
-                Err(e) => answer(link, &id, Err(e), None),
-            }
+        if l.values().filter(|x| x.ip == Some(ip)).count() >= MAX_LIGHT_PER_IP {
+            drop(l);
+            return refuse(link, "too many light clients from your address here: try another arcade");
         }
-        _ => Ok(()),
+        let app: String = f.head["app"].as_str().unwrap_or("light client").chars().filter(|c| !c.is_control()).take(64).collect();
+        let v: String = f.head["v"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(32).collect();
+        let what = format!("{app} {v}").trim().to_string();
+        eprintln!("mesh: light client {} linked ({what})", &peer[..peer.len().min(16)]);
+        l.insert(peer.clone(), Light { app: what, since: arcade_app::now(), ip: Some(ip), window: Instant::now(), asks: 0, bytes: 0, partial: None });
+    }
+    // If it proved its @handle before saying hi, it was taken for an arcade: not one.
+    crate::meshview::forget(&peer);
+    link.send(&Frame::new(json!({"t": "lc", "op": "hi", "chains": chains(node), "name": crate::meshsvc::public_name(node), "v": env!("CARGO_PKG_VERSION")})))?;
+    Ok(true)
+}
+
+/// A light link after its `hi`, until it ends: its questions, its @handle proof (`op me`, as arcades send it) and
+/// pings; every other kind of frame is ignored, and nothing of the arcades' own traffic is sent to it.
+pub fn serve(node: &Node, link: &mut Link) -> Result<(), LinkError> {
+    let peer = link.peer_id.clone();
+    let mut heard = Instant::now();
+    let mut pinged = Instant::now();
+    loop {
+        if pinged.elapsed() > Duration::from_secs(15) {
+            link.send(&Frame::new(json!({"t": "ping", "n": "lc"})))?;
+            pinged = Instant::now();
+        }
+        if !link.ready(Duration::from_millis(500))? {
+            if heard.elapsed() > SILENT {
+                return Err(LinkError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("nothing heard for {} s", SILENT.as_secs()))));
+            }
+            continue;
+        }
+        let f = match link.recv() {
+            Ok(f) => f,
+            Err(LinkError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+            Err(e) => return Err(e),
+        };
+        heard = Instant::now();
+        match f.kind() {
+            "ping" => link.send(&Frame::pong(&f))?,
+            "op" if f.head["op"] == "me" => crate::handlegate::on_op_me(node, &peer, &f.head),
+            "lc" if f.head["op"] == "q" => question(node, link, &f)?,
+            _ => {}
+        }
+    }
+}
+
+/// A question frame (or a slice of one) from light link `link`.
+fn question(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError> {
+    let peer = link.peer_id.clone();
+    let id = f.head["id"].clone();
+    if !take_turn(&peer) {
+        if let Some(me) = lights().get_mut(&peer) {
+            me.partial = None;
+        }
+        return answer(link, &id, Err("too many questions: wait a few seconds".into()));
+    }
+    // A question in slices: gathered first.
+    let (ask, blob) = {
+        let mut l = lights();
+        let Some(me) = l.get_mut(&peer) else {
+            drop(l);
+            return answer(link, &id, Err("say lc hi first".into()));
+        };
+        if f.head["seq"].is_u64() {
+            let first = f.head["seq"] == 0;
+            let same = me.partial.as_ref().is_some_and(|p| p.0 == id);
+            if first {
+                me.partial = Some((id.clone(), f.head["ask"].clone(), Vec::new()));
+            } else if !same {
+                drop(l);
+                return answer(link, &id, Err("a slice of a question not begun".into()));
+            }
+            let p = me.partial.as_mut().unwrap();
+            if p.2.len() + f.blob.len() > MAX_ASK_BLOB {
+                me.partial = None;
+                drop(l);
+                return answer(link, &id, Err("the question is too big".into()));
+            }
+            p.2.extend_from_slice(&f.blob);
+            if f.head["end"] != true {
+                return Ok(());
+            }
+            let (_, ask, blob) = me.partial.take().unwrap();
+            (ask, blob)
+        } else {
+            (f.head["ask"].clone(), f.blob.clone())
+        }
+    };
+    match ask_once(node, &peer, &ask, &blob) {
+        Ok(Answer::Json(v)) => answer_for(link, &peer, &id, Ok(v)),
+        Ok(Answer::Bytes { ctype, bytes, more }) => answer_bytes(link, &peer, &id, &ctype, &bytes, more),
+        Err(e) => answer(link, &id, Err(e)),
     }
 }
 
@@ -173,6 +283,7 @@ fn take_turn(peer: &str) -> bool {
     if me.window.elapsed() >= WINDOW {
         me.window = Instant::now();
         me.asks = 0;
+        me.bytes = 0;
     }
     me.asks += 1;
     me.asks <= ASKS_PER_WINDOW
@@ -201,14 +312,29 @@ pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Ans
             }
             // Pictures as links (/content ids), never inlined: the client fetches what it shows (explorer::addr).
             req["img"] = json!("links");
-            crate::explorer::handle(node, cmd, &req).map(Answer::Json)
+            // Answered from what this arcade holds, as arcades' own forwarded reads are (shares.rs `x`); asked on of
+            // other arcades only when that fails, within the budget all light clients share.
+            req["local"] = json!(true);
+            match crate::explorer::handle(node, cmd, &req) {
+                Err(e) if mesh_turn() => {
+                    req["local"] = json!(false);
+                    crate::explorer::handle(node, cmd, &req).map_err(|_| e)
+                }
+                r => r,
+            }
+            .map(Answer::Json)
         }
         "content" => {
             let id = ask["id"].as_str().unwrap_or("").trim().to_lowercase();
             if id.is_empty() || id.len() > 80 {
                 return Err("id required (an inscription id)".into());
             }
-            let (ctype, bytes, vouched) = crate::namesites::content(node, &id, true).ok_or("no arcade on the mesh has that inscription")?;
+            // Held here, else asked on of the mesh within the shared budget.
+            let (ctype, bytes, vouched) = match crate::namesites::content(node, &id, false) {
+                Some(c) => c,
+                None if mesh_turn() => crate::namesites::content(node, &id, true).ok_or("no arcade on the mesh has that inscription")?,
+                None => return Err("not held here, and this arcade is asking the mesh for as much as it can: try again in a few seconds".into()),
+            };
             let vouched = format!("{vouched:?}");
             screen(node, &ctype, bytes, json!({"vouched": vouched}))
         }
@@ -218,6 +344,10 @@ pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Ans
                 return Err("path must be /site/<name>/... or /lib/...".into());
             }
             let q = ask["query"].as_object().cloned().unwrap_or_default();
+            // A site's files may come from the mesh: each counts against the shared budget.
+            if !mesh_turn() {
+                return Err("this arcade is asking the mesh for as much as it can: try again in a few seconds".into());
+            }
             let r = crate::namesites::route(node, path, &q).ok_or("no such site")?;
             let more = json!({"code": r.code, "location": r.location});
             if r.code >= 300 {
@@ -272,13 +402,27 @@ fn screen(node: &Node, ctype: &str, bytes: Vec<u8>, mut more: Value) -> Result<A
     }
 }
 
-fn answer(link: &mut Link, id: &Value, r: Result<Value, String>, _more: Option<Value>) -> Result<(), LinkError> {
+/// An error answer (or a short one: no byte budget is counted for an error).
+fn answer(link: &mut Link, id: &Value, r: Result<Value, String>) -> Result<(), LinkError> {
+    match r {
+        Err(e) => link.send(&Frame::new(json!({"t": "lc", "op": "a", "id": id, "err": e}))),
+        Ok(v) => link.send(&Frame::new(json!({"t": "lc", "op": "a", "id": id, "result": v}))),
+    }
+}
+
+const BUSY: &str = "this arcade has sent you (or light clients) as much as it can for now: try again in a few seconds";
+
+/// A JSON answer to light link `peer`, counted against its byte budgets.
+fn answer_for(link: &mut Link, peer: &str, id: &Value, r: Result<Value, String>) -> Result<(), LinkError> {
     let v = match r {
-        Err(e) => return link.send(&Frame::new(json!({"t": "lc", "op": "a", "id": id, "err": e}))),
+        Err(e) => return answer(link, id, Err(e)),
         Ok(v) => v,
     };
     let text = v.to_string();
     if text.len() <= 40 * 1024 {
+        if !take_bytes(peer, text.len()) {
+            return answer(link, id, Err(BUSY.into()));
+        }
         return link.send(&Frame::new(json!({"t": "lc", "op": "a", "id": id, "result": v})));
     }
     // Big: zlib JSON in slices.
@@ -286,14 +430,20 @@ fn answer(link: &mut Link, id: &Value, r: Result<Value, String>, _more: Option<V
     std::io::Write::write_all(&mut z, text.as_bytes()).map_err(LinkError::Io)?;
     let data = z.finish().map_err(LinkError::Io)?;
     if data.len() > MAX_ANSWER {
-        return link.send(&Frame::new(json!({"t": "lc", "op": "a", "id": id, "err": "the answer is too big"})));
+        return answer(link, id, Err("the answer is too big".into()));
+    }
+    if !take_bytes(peer, data.len()) {
+        return answer(link, id, Err(BUSY.into()));
     }
     slices(link, id, &data, json!({"z": true}))
 }
 
-fn answer_bytes(link: &mut Link, id: &Value, ctype: &str, bytes: &[u8], more: Value) -> Result<(), LinkError> {
+fn answer_bytes(link: &mut Link, peer: &str, id: &Value, ctype: &str, bytes: &[u8], more: Value) -> Result<(), LinkError> {
     if bytes.len() > MAX_ANSWER {
-        return link.send(&Frame::new(json!({"t": "lc", "op": "a", "id": id, "err": "the content is too big"})));
+        return answer(link, id, Err("the content is too big".into()));
+    }
+    if !take_bytes(peer, bytes.len()) {
+        return answer(link, id, Err(BUSY.into()));
     }
     let mut first = json!({"ctype": ctype, "len": bytes.len()});
     if let (Value::Object(m), Value::Object(a)) = (more, &mut first) {
@@ -328,21 +478,42 @@ fn slices(link: &mut Link, id: &Value, data: &[u8], first: Value) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcade_mesh::link::Link;
+    use ed25519_dalek::SigningKey;
+
+    fn fresh(peer: &str, ip: &str) -> Light {
+        let _ = peer;
+        Light { app: "Arcade Browser 0.1.0".into(), since: 1, ip: Some(ip.parse().unwrap()), window: Instant::now(), asks: 0, bytes: 0, partial: None }
+    }
 
     #[test]
     fn a_light_link_is_held_to_its_allowance() {
         let peer = "test-light-allowance";
-        lights().insert(peer.into(), Light { app: "Arcade Browser 0.1.0".into(), since: 1, window: Instant::now(), asks: 0, partial: None });
+        lights().insert(peer.into(), fresh(peer, "203.0.113.50"));
         for _ in 0..ASKS_PER_WINDOW {
             assert!(take_turn(peer));
         }
         assert!(!take_turn(peer), "one more in the same window is refused");
         lights().get_mut(peer).unwrap().window = Instant::now() - WINDOW;
         assert!(take_turn(peer), "a new window starts over");
+        assert!(take_bytes(peer, BYTES_PER_WINDOW), "a whole allowance of bytes");
+        assert!(!take_bytes(peer, 1), "and not a byte more in that window");
         assert!(list().iter().any(|c| c["node"] == peer && c["app"] == "Arcade Browser 0.1.0"), "listed by what it said it is");
         link_down(peer);
         assert!(!is_light(peer));
         assert!(!take_turn(peer), "no hi, no questions");
+    }
+
+    #[test]
+    fn the_mesh_budget_is_shared_by_all_light_clients() {
+        let mut n = 0;
+        while mesh_turn() {
+            n += 1;
+            assert!(n <= MESH_PER_WINDOW, "the budget ends");
+        }
+        assert!(!mesh_turn());
+        shared().0 = Instant::now() - WINDOW;
+        assert!(mesh_turn(), "a new window starts over");
     }
 
     #[test]
@@ -351,5 +522,155 @@ mod tests {
         assert!(crate::handlegate::is_gated_read("explorer.inscriptions"));
         assert!(!crate::handlegate::is_gated_read("explorer.address"));
         assert!(crate::explorer::FORWARDABLE.contains(&"explorer.site"));
+    }
+
+    /// Reads one answer to question `id` (slices gathered): Ok(result or bytes) or Err(err).
+    fn read_answer(link: &mut Link, id: u64) -> Result<(Value, Vec<u8>), String> {
+        let mut what = Value::Null;
+        let mut bytes = Vec::new();
+        loop {
+            let f = link.recv().unwrap();
+            if f.kind() == "ping" {
+                link.send(&Frame::pong(&f)).unwrap();
+                continue;
+            }
+            if f.kind() != "lc" || f.head["op"] != "a" || f.head["id"] != id {
+                continue;
+            }
+            if let Some(e) = f.head["err"].as_str() {
+                return Err(e.to_string());
+            }
+            if !f.head["seq"].is_u64() {
+                return Ok((f.head["result"].clone(), Vec::new()));
+            }
+            if f.head["seq"] == 0 {
+                what = f.head["what"].clone();
+            }
+            bytes.extend_from_slice(&f.blob);
+            if f.head["end"] == true {
+                return Ok((what, bytes));
+            }
+        }
+    }
+
+    /// A light client over a real link: hi, a chain read, an index read refused without a proven handle, a sliced
+    /// question, the per-link allowance, and arcade frames from it ignored (the link stays up and answers pings).
+    #[test]
+    fn a_light_client_over_a_link() {
+        let t = crate::sitesvc::tests::setup();
+        let net = t.p.net;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let (s, from) = l.accept().unwrap();
+                let mut link = Link::handshake(s, net, &SigningKey::from_bytes(&[3; 32]), false, None).unwrap();
+                // As meshsvc's loop does: frames before hi are answered "say lc hi first", hi hands the link over.
+                loop {
+                    let f = link.recv().unwrap();
+                    if f.kind() == "lc" && on_hi(&t.node, &mut link, &f, Some(from.ip())).unwrap() {
+                        break;
+                    }
+                }
+                let _ = serve(&t.node, &mut link);
+                link_down(&link.peer_id);
+            });
+            let mut c = Link::dial(&addr, net, &SigningKey::from_bytes(&[4; 32]), None).unwrap();
+            // Before hi: refused.
+            c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 1, "ask": {"do": "chains"}}))).unwrap();
+            assert_eq!(read_answer(&mut c, 1).unwrap_err(), "say lc hi first");
+            c.send(&Frame::new(json!({"t": "lc", "op": "hi", "app": "Arcade Browser", "v": "0.1.0"}))).unwrap();
+            let hi = loop {
+                let f = c.recv().unwrap();
+                if f.kind() == "lc" && f.head["op"] == "hi" {
+                    break f;
+                }
+            };
+            assert!(hi.head["err"].is_null(), "{}", hi.head);
+            assert!(hi.head["chains"].as_array().is_some_and(|a| !a.is_empty()), "the home chain at least: {}", hi.head);
+            let me = SigningKey::from_bytes(&[4; 32]);
+            let me_id = hex::encode(me.verifying_key().to_bytes());
+            assert!(list().iter().any(|x| x["node"] == me_id.as_str() && x["app"] == "Arcade Browser 0.1.0"), "listed in mesh.overview's light_clients");
+            // Arcade traffic from a light link is ignored; the link stays and answers.
+            c.send(&Frame::new(json!({"t": "sh", "op": "hold", "nets": {}}))).unwrap();
+            c.send(&Frame::new(json!({"t": "ping", "n": "x"}))).unwrap();
+            let pong = loop {
+                let f = c.recv().unwrap();
+                if f.kind() == "pong" {
+                    break f;
+                }
+            };
+            assert_eq!(pong.head["n"], "x");
+            // A chain read and the fee, answered.
+            c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 2, "ask": {"do": "chains"}}))).unwrap();
+            assert!(read_answer(&mut c, 2).unwrap().0.is_array());
+            // An index read with no proven @handle: refused as for arcades.
+            c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 3, "ask": {"do": "x", "cmd": "explorer.inscriptions", "chain": t.p.key, "req": {}}}))).unwrap();
+            assert_eq!(read_answer(&mut c, 3).unwrap_err(), crate::handlegate::NEED);
+            // Not an explorer read at all.
+            c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 4, "ask": {"do": "x", "cmd": "wallet.send", "req": {}}}))).unwrap();
+            assert_eq!(read_answer(&mut c, 4).unwrap_err(), "not an explorer read");
+            // A transaction sent as a blob in two slices (not a valid one: the broadcast check answers).
+            let mut f = Frame::new(json!({"t": "lc", "op": "q", "id": 5, "seq": 0, "ask": {"do": "send", "chain": t.p.key}}));
+            f.blob = vec![1, 2, 3];
+            c.send(&f).unwrap();
+            let mut f = Frame::new(json!({"t": "lc", "op": "q", "id": 5, "seq": 1, "end": true}));
+            f.blob = vec![4, 5];
+            c.send(&f).unwrap();
+            assert!(read_answer(&mut c, 5).is_err(), "a bad transaction is refused by the broadcast check");
+            // Too big a sliced question.
+            let mut f = Frame::new(json!({"t": "lc", "op": "q", "id": 6, "seq": 0, "ask": {"do": "send", "chain": t.p.key}}));
+            f.blob = vec![0; 60 * 1024];
+            c.send(&f).unwrap();
+            for k in 1..6u64 {
+                let mut f = Frame::new(json!({"t": "lc", "op": "q", "id": 6, "seq": k, "end": k == 5}));
+                f.blob = vec![0; 60 * 1024];
+                c.send(&f).unwrap();
+            }
+            assert_eq!(read_answer(&mut c, 6).unwrap_err(), "the question is too big");
+            // The allowance: every frame counts, so a burst runs out.
+            let mut refused = false;
+            for i in 0..ASKS_PER_WINDOW as u64 {
+                c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 100 + i, "ask": {"do": "chains"}}))).unwrap();
+            }
+            for i in 0..ASKS_PER_WINDOW as u64 {
+                if read_answer(&mut c, 100 + i).is_err_and(|e| e.contains("too many questions")) {
+                    refused = true;
+                }
+            }
+            assert!(refused, "a burst past ASKS_PER_WINDOW is refused");
+            drop(c);
+        });
+    }
+
+    #[test]
+    fn hi_is_refused_without_an_inbound_place_and_past_the_caps() {
+        let t = crate::sitesvc::tests::setup();
+        let net = t.p.net;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                for ip in [None, Some("198.51.100.7")] {
+                    let (s, _) = l.accept().unwrap();
+                    let mut link = Link::handshake(s, net, &SigningKey::from_bytes(&[5; 32]), false, None).unwrap();
+                    let f = link.recv().unwrap();
+                    assert!(!on_hi(&t.node, &mut link, &f, ip.map(|x| x.parse().unwrap())).unwrap());
+                }
+            });
+            // Fill one address's light places.
+            for i in 0..MAX_LIGHT_PER_IP {
+                lights().insert(format!("cap-test-{i}"), fresh("", "198.51.100.7"));
+            }
+            for (k, want) in [(6u8, "light clients link in to an arcade"), (7, "too many light clients from your address here")] {
+                let mut c = Link::dial(&addr, net, &SigningKey::from_bytes(&[k; 32]), None).unwrap();
+                c.send(&Frame::new(json!({"t": "lc", "op": "hi", "app": "x"}))).unwrap();
+                let f = c.recv().unwrap();
+                assert!(f.head["err"].as_str().is_some_and(|e| e.starts_with(want)), "{}", f.head);
+            }
+            for i in 0..MAX_LIGHT_PER_IP {
+                link_down(&format!("cap-test-{i}"));
+            }
+        });
     }
 }
