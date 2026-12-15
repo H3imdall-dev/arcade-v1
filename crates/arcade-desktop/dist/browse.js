@@ -830,7 +830,8 @@
   async function home(view, info, stale) {
     const placeList = (title, list, empty) => h("div", { class: "b-places" }, h("h3", {}, title),
       list.length ? h("div", {}, ...list.map((a) => h("div", { class: "b-place" }, h("span", { class: "link mono", onclick: () => go(a) }, a)))) : h("div", { class: "faint" }, empty));
-    info.replaceChildren(placeList("Bookmarks", marks, "None yet: ☆ keeps a page here."), placeList("Visited", seen.map((s) => s.a), "Nothing yet."));
+    // The newest 30 of each (History and Bookmarks in ☰ keep up to 500 and show them all).
+    info.replaceChildren(placeList("Bookmarks", marks.slice(0, 30), "None yet: ☆ keeps a page here."), placeList("Visited", seen.slice(0, 30).map((s) => s.a), "Nothing yet."));
     // A page of the directory at a time, filtered by the arcade (never the whole list here: there may be thousands).
     const PER = 48;
     const filter = h("input", { class: "b-filter", placeholder: "Filter sites…", autocomplete: "off", spellcheck: "false" });
