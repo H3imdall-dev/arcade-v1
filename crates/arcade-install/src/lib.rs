@@ -643,6 +643,12 @@ mod tests {
 
     #[test]
     fn python_trailer_matches_rust_and_release_check() {
+        // The release scripts are Python; a builder without python3 (a Windows PC whose `python3` is only the
+        // Microsoft Store alias, 2026-12-14) can't run them, and that says nothing about the installer.
+        if !Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("python3 not found here: the trailer check against the Python script is skipped");
+            return;
+        }
         let payload = store_zip(&[("bin/hello.txt", b"checked")]);
         let (image, hash) = installer_with(&payload);
         let from_python = python_append(&marked_stub(&hash), &payload);
