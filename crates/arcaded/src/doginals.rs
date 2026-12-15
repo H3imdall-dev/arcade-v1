@@ -1008,8 +1008,11 @@ pub fn resume(node: &Node, id: Option<&str>) -> Result<Value, String> {
     })
 }
 
-/// After every transaction is out, until every one is in a block: count the ones a block holds, in order, and send
-/// the first that isn't (and the ones after it, in order) again when it has waited [`HEAL_AFTER`] seconds. A borrowed
+/// From the first transaction out until every one is in a block: count the ones a block holds, in order, and send
+/// the first that isn't (and the ones after it that are out, in order) again when it has waited [`HEAL_AFTER`]
+/// seconds. While the rest is still going out too: a long Dogecoin inscription sends 25 at a time for hours, and a
+/// piece the coin's peers dropped (sent before its parent reached them) held the whole job (2026-12-15: 1,779
+/// pieces, stopped at 97 for 45 blocks, then again at 147). A borrowed
 /// chain's lenders keep a transaction only in their own pools, and nothing here sent one twice before.
 const HEAL_AFTER: u64 = 600;
 
@@ -1017,13 +1020,15 @@ fn heal(node: &Node, j: &mut Value) -> Result<(), String> {
     let key = j["key"].as_str().unwrap_or("").to_string();
     let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
     let raws = get(node, &format!("{RAWS}{key}")).and_then(|b| unpack(&b)).ok_or("the inscription's signed transactions are no longer kept")?;
-    let mut mined = j["mined"].as_u64().unwrap_or(0) as usize;
+    // Still going out: only what is out so far.
+    let out = if j["done"] == true { raws.len() } else { (j["sent"].as_u64().unwrap_or(0) as usize).min(raws.len()) };
+    let mut mined = (j["mined"].as_u64().unwrap_or(0) as usize).min(out);
     let start = mined;
     // A borrowed chain's lookups are a lender round trip each: 25 a pass there. An installed chain's are local and cheap:
     // all of them, so a 5 MB Dogecoin inscription (about 3,500 transactions, issue #162) is counted in one pass rather
     // than 25 every 2 minutes (nearly five hours behind the blocks).
     let most = if crate::borrow::is_borrowed(p.key) { crate::chainlimit::LIMIT } else { raws.len() };
-    while mined < raws.len() && mined < start + most {
+    while mined < out && mined < start + most {
         let tx = Tx::parse_with(&raws[mined], &p.format).map_err(|e| e.to_string())?;
         // A borrowed chain's own record of what was sent here (borrow::pool_txs) can outlast the block that took
         // it: asked of the lenders' blocks directly.
@@ -1061,7 +1066,7 @@ fn heal(node: &Node, j: &mut Value) -> Result<(), String> {
         && now.saturating_sub(j["healed_at"].as_u64().unwrap_or(0)) >= HEAL_AFTER
     {
         let mut again = 0;
-        for raw in raws.iter().skip(mined).take(crate::chainlimit::LIMIT) {
+        for raw in raws[..out].iter().skip(mined).take(crate::chainlimit::LIMIT) {
             let tx = Tx::parse_with(raw, &p.format).map_err(|e| e.to_string())?;
             if crate::msgsvc::relay_tx_first(node, p, &tx).is_ok() {
                 again += 1;
@@ -1167,7 +1172,7 @@ pub fn run(node: Arc<Node>) {
             }
             // Sent, not all in blocks: every 2 minutes (a lender round trip per transaction counted).
             if tick % 8 == 0 {
-                for mut j in journals(&node).into_iter().filter(|j| j["done"] == true && j["confirmed"] != true && j["stopped"] != true) {
+                for mut j in journals(&node).into_iter().filter(|j| (j["done"] == true || j["sent"].as_u64().unwrap_or(0) > 0) && j["confirmed"] != true && j["stopped"] != true) {
                     let _ = heal(&node, &mut j);
                 }
                 // Confirmed, not settled: ten a turn (one lookup each), so a wallet with many older ones settles them over a few turns.
@@ -1397,6 +1402,25 @@ mod tests {
 
     fn kept(node: &Node, j: &Value) -> Value {
         journal(node, j["key"].as_str().unwrap()).unwrap()
+    }
+
+    /// A job still going out is healed too, over what is out only (2026-12-15: a 1,779-piece Dogecoin inscription held
+    /// at piece 97 for 45 blocks, as heal looked only at jobs with everything out).
+    #[test]
+    fn a_job_still_going_out_is_healed_over_what_is_out() {
+        let node = &crate::sitesvc::tests::shared().node;
+        let (mut j, _) = job(node, "heal-while-sending", 6, 3, false);
+        j["at"] = json!(arcade_app::now() - HEAL_AFTER - 1);
+        heal(node, &mut j).unwrap();
+        let k = kept(node, &j);
+        assert!(k["healed_at"].as_u64().is_some(), "looked at and sent again: {k}");
+        assert_ne!(k["confirmed"], true, "none in a block");
+        assert!(k["mined"].as_u64().unwrap_or(0) <= 3);
+        // Nothing out: nothing to heal, and nothing counted.
+        let (mut none, _) = job(node, "heal-nothing-out", 4, 0, false);
+        none["at"] = json!(arcade_app::now() - HEAL_AFTER - 1);
+        heal(node, &mut none).unwrap();
+        assert_ne!(kept(node, &none)["confirmed"], true);
     }
 
     /// Stop with nothing counted out while the commit is already out: the commit is counted, its lock swept back,

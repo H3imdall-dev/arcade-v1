@@ -46,7 +46,9 @@ pub fn send(node: &Node, p: &ChainParams, tx: &Tx) {
     }
     let now = arcade_app::now();
     let mut m = load(node);
-    m.entry(tx.txid.to_hex()).or_insert_with(|| if home { json!({"first": now, "last": now}) } else { json!({"first": now, "last": now, "chain": p.key}) });
+    // In the order sent, within one second too ("n"): a parent goes again before its child.
+    let n = m.values().filter_map(|v| v["n"].as_u64()).max().map_or(0, |n| n + 1);
+    m.entry(tx.txid.to_hex()).or_insert_with(|| if home { json!({"first": now, "last": now, "n": n}) } else { json!({"first": now, "last": now, "n": n, "chain": p.key}) });
     save(node, &m);
 }
 
@@ -63,12 +65,13 @@ pub fn due(node: &Node, now: u64) -> usize {
     if m.is_empty() {
         return 0;
     }
-    let mut rows: Vec<(String, u64, u64, Value)> = m.iter()
-        .map(|(k, v)| (k.clone(), v["first"].as_u64().unwrap_or(now), v["last"].as_u64().unwrap_or(now), v["chain"].clone()))
+    let mut rows: Vec<(String, u64, u64, Value, u64)> = m.iter()
+        .map(|(k, v)| (k.clone(), v["first"].as_u64().unwrap_or(now), v["last"].as_u64().unwrap_or(now), v["chain"].clone(), v["n"].as_u64().unwrap_or(0)))
         .collect();
-    rows.sort_by_key(|r| r.1);
+    // Oldest first, and in the order sent within one second (the rows are kept by txid).
+    rows.sort_by_key(|r| (r.1, r.4));
     let (mut sent, mut changed) = (0, false);
-    for (id, first, last, chain) in rows {
+    for (id, first, last, chain, n) in rows {
         // The chain it is on: none written, the home chain; one no longer found here (removed), forgotten.
         let p: Option<&'static ChainParams> = match chain.as_str() {
             None => Some(node.params),
@@ -95,7 +98,7 @@ pub fn due(node: &Node, now: u64) -> usize {
             } else {
                 crate::mempoolshare::to_peers(node, p, raw);
             }
-            let mut row = json!({"first": first, "last": now});
+            let mut row = json!({"first": first, "last": now, "n": n});
             if !home {
                 row["chain"] = json!(p.key);
             }
@@ -186,6 +189,31 @@ mod tests {
         assert_eq!(due(&t.node, first + FIRST), 0);
         assert_eq!(waiting(&t.node), 0);
         assert!(t.node.tx_outbox.lock().unwrap().is_empty(), "another chain's transaction never goes to the home chain's outbox from here");
+    }
+
+    /// Sent within one second: due in the order sent, not by txid (a child before its parent is an orphan to a peer).
+    #[test]
+    fn rows_sent_in_one_second_go_again_in_the_order_sent() {
+        let (t, a) = pooled_spend();
+        let (_, coins) = crate::mempoolshare::tests::funded();
+        let key = crate::mempoolshare::tests::key();
+        let mut m = Map::new();
+        // Two rows of one second, the later-sent one with the smaller txid.
+        let b = sign_keyhash(t.p, 1, &coins[1..], &[TxOutSpec { value: 1100, script: p2pkh(6) }], &key, 0).unwrap();
+        let (first, second) = if a.txid.to_hex() > b.txid.to_hex() { (a, b) } else { (b, a) };
+        assert!(crate::mempoolshare::add(&t.node, t.p, &first));
+        m.insert(first.txid.to_hex(), json!({"first": 5, "last": 5, "n": 0}));
+        m.insert(second.txid.to_hex(), json!({"first": 5, "last": 5, "n": 1}));
+        save(&t.node, &m);
+        send(&t.node, t.p, &second);
+        assert_eq!(load(&t.node)[&second.txid.to_hex()]["n"], 1, "a row already kept keeps its place");
+        let (t2, c) = pooled_spend();
+        send(&t2.node, t2.p, &c);
+        assert_eq!(load(&t2.node)[&c.txid.to_hex()]["n"], 0);
+        // The sort due() uses.
+        let mut rows: Vec<(String, u64, u64)> = load(&t.node).iter().map(|(k, v)| (k.clone(), v["first"].as_u64().unwrap(), v["n"].as_u64().unwrap())).collect();
+        rows.sort_by_key(|r| (r.1, r.2));
+        assert_eq!(rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>(), vec![first.txid.to_hex(), second.txid.to_hex()]);
     }
 
     #[test]
