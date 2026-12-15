@@ -1,10 +1,14 @@
-//! This arcade's own transactions on its home chain are sent again until a block has them, as a
-//! coin node's wallet does. A coin peer may drop one without a word: sent before its parent was in
+//! This arcade's own transactions are sent again until a block has them, as a coin node's wallet
+//! does: on its home chain into the outbox for its coin peer, on another installed coin chain to a
+//! few of that chain's own P2P peers (mempoolshare::to_peers). (2026-12-15: a 1,779-piece Dogecoin
+//! inscription stopped at piece 97 for 45 blocks: pieces 97 to 121 were in this pool only, the
+//! coin's peers had dropped them, and only the home chain's were ever sent again.) A coin peer may drop one without a word: sent before its parent was in
 //! a block (an orphan to that peer), or over a link that broke just then. It would otherwise wait in
 //! our pool for good, shown as sent, its coins held behind it. (2026-11-14: the fourth of four
 //! inscriptions sent in a row stayed unconfirmed for an hour; the coin's own nodes had never seen it.)
 //!
-//! Kept in the arcade's META under OWN, so a restart doesn't forget them: txid -> {first, last}.
+//! Kept in the arcade's META under OWN, so a restart doesn't forget them: txid -> {first, last, chain?}
+//! (no chain: the home chain, as rows written before 2026-12-15 are).
 //! A transaction leaves the list once a block has it, once our pool no longer holds it (replaced,
 //! or its coins spent otherwise), or after GIVE_UP.
 
@@ -29,16 +33,20 @@ fn save(node: &Node, m: &Map<String, Value>) {
 }
 
 /// Send one of this arcade's own transactions on chain `p`: into the outbox for the coin peer now,
-/// and, on the home chain, remembered so it goes again until a block has it.
+/// and remembered so it goes again until a block has it: on the home chain, and on another coin
+/// chain installed here (a borrowed one's lenders are asked again by crate::ownwait instead).
 pub fn send(node: &Node, p: &ChainParams, tx: &Tx) {
     node.tx_outbox.lock().unwrap().push(tx.raw.clone());
-    if p.chain_no != node.params.chain_no {
+    let home = p.chain_no == node.params.chain_no;
+    if !home && (crate::borrow::is_borrowed(p.key) || crate::chains::find(p.key).is_none()) {
         return;
     }
-    crate::ownwait::note(node, node.params, tx);
+    if home {
+        crate::ownwait::note(node, node.params, tx);
+    }
     let now = arcade_app::now();
     let mut m = load(node);
-    m.entry(tx.txid.to_hex()).or_insert_with(|| json!({"first": now, "last": now}));
+    m.entry(tx.txid.to_hex()).or_insert_with(|| if home { json!({"first": now, "last": now}) } else { json!({"first": now, "last": now, "chain": p.key}) });
     save(node, &m);
 }
 
@@ -47,36 +55,51 @@ pub fn again(node: &Node, raw: &[u8]) {
     node.tx_outbox.lock().unwrap().push(raw.to_vec());
 }
 
-/// Into the outbox: every remembered transaction that is due again, oldest first (a parent before
-/// its child). Called by the home chain's sync loop each round. Returns how many went.
+/// Out again: every remembered transaction that is due, oldest first (a parent before its child),
+/// the home chain's into the outbox, another chain's to its own peers. Called by the home chain's
+/// sync loop each round. Returns how many went.
 pub fn due(node: &Node, now: u64) -> usize {
     let mut m = load(node);
     if m.is_empty() {
         return 0;
     }
-    let c = node.params.chain_no;
-    let mut rows: Vec<(String, u64, u64)> = m.iter()
-        .map(|(k, v)| (k.clone(), v["first"].as_u64().unwrap_or(now), v["last"].as_u64().unwrap_or(now)))
+    let mut rows: Vec<(String, u64, u64, Value)> = m.iter()
+        .map(|(k, v)| (k.clone(), v["first"].as_u64().unwrap_or(now), v["last"].as_u64().unwrap_or(now), v["chain"].clone()))
         .collect();
     rows.sort_by_key(|r| r.1);
     let (mut sent, mut changed) = (0, false);
-    for (id, first, last) in rows {
-        let Ok(txid) = Hash256::from_hex(&id) else {
+    for (id, first, last, chain) in rows {
+        // The chain it is on: none written, the home chain; one no longer found here (removed), forgotten.
+        let p: Option<&'static ChainParams> = match chain.as_str() {
+            None => Some(node.params),
+            Some(k) => crate::chains::find(k),
+        };
+        let (Ok(txid), Some(p)) = (Hash256::from_hex(&id), p) else {
             m.remove(&id);
             changed = true;
             continue;
         };
-        let in_block = node.chain.tx_raw(node.params, &txid).ok().flatten().is_some();
-        let pooled = node.chain.mempool_tx(c, &txid).ok().flatten();
-        if in_block || pooled.is_none() || now.saturating_sub(first) > GIVE_UP {
+        let home = p.chain_no == node.params.chain_no;
+        let in_block = node.chain.tx_raw(p, &txid).ok().flatten().is_some();
+        let pooled = node.chain.mempool_tx(p.chain_no, &txid).ok().flatten();
+        if in_block || pooled.is_none() || now.saturating_sub(first) > GIVE_UP || (!home && crate::borrow::is_borrowed(p.key)) {
             m.remove(&id);
             changed = true;
             continue;
         }
         let wait = if last == first { FIRST } else { EVERY };
         if now.saturating_sub(last) >= wait {
-            node.tx_outbox.lock().unwrap().push(pooled.unwrap());
-            m.insert(id.clone(), json!({"first": first, "last": now}));
+            let raw = pooled.unwrap();
+            if home {
+                node.tx_outbox.lock().unwrap().push(raw);
+            } else {
+                crate::mempoolshare::to_peers(node, p, raw);
+            }
+            let mut row = json!({"first": first, "last": now});
+            if !home {
+                row["chain"] = json!(p.key);
+            }
+            m.insert(id.clone(), row);
             changed = true;
             sent += 1;
         }
@@ -140,6 +163,56 @@ mod tests {
         t.node.tx_outbox.lock().unwrap().clear();
         assert_eq!(due(&t.node, now + 10 * EVERY), 0);
         assert_eq!(waiting(&t.node), 0);
+    }
+
+    /// 2026-12-15: a Dogecoin inscription's pieces dropped by the coin's peers were never sent again: only the home
+    /// chain's own transactions were remembered. Another coin chain's are now, by chain; a borrowed or unknown
+    /// chain's are not (crate::ownwait asks a borrowed chain's lenders again).
+    #[test]
+    fn another_chains_own_transaction_is_remembered_with_its_chain() {
+        let (t, tx) = pooled_spend();
+        let doge = crate::chains::find("doge").unwrap();
+        assert_ne!(doge.chain_no, t.node.params.chain_no);
+        send(&t.node, doge, &tx);
+        let row = load(&t.node)[&tx.txid.to_hex()].clone();
+        assert_eq!(row["chain"], "doge", "{row}");
+        // Rows written before carry no chain: the home chain's, as before.
+        let (t2, tx2) = pooled_spend();
+        send(&t2.node, t2.p, &tx2);
+        assert!(load(&t2.node)[&tx2.txid.to_hex()].get("chain").is_none());
+        // Not in that chain's pool here (no Dogecoin pool in this test): forgotten when due, not sent anywhere.
+        t.node.tx_outbox.lock().unwrap().clear();
+        let first = row["first"].as_u64().unwrap();
+        assert_eq!(due(&t.node, first + FIRST), 0);
+        assert_eq!(waiting(&t.node), 0);
+        assert!(t.node.tx_outbox.lock().unwrap().is_empty(), "another chain's transaction never goes to the home chain's outbox from here");
+    }
+
+    #[test]
+    fn a_row_on_a_chain_not_known_here_is_forgotten() {
+        let (t, tx) = pooled_spend();
+        assert!(crate::mempoolshare::add(&t.node, t.p, &tx));
+        let mut m = Map::new();
+        m.insert(tx.txid.to_hex(), json!({"first": 1, "last": 1, "chain": "nochain"}));
+        save(&t.node, &m);
+        assert_eq!(due(&t.node, 1 + FIRST), 0);
+        assert_eq!(waiting(&t.node), 0);
+    }
+
+    /// A transaction already in this pool, asked to go out again (crate::doginals' heal of a stalled inscription):
+    /// sent again, not refused. Before 2026-12-15 relay_tx answered "refused" and the heal never reached a peer.
+    #[test]
+    fn relaying_a_pooled_transaction_again_sends_it_again() {
+        let (t, tx) = pooled_spend();
+        assert_eq!(crate::msgsvc::relay_tx(&t.node, t.p, &tx), Ok(0));
+        t.node.tx_outbox.lock().unwrap().clear();
+        assert_eq!(crate::msgsvc::relay_tx(&t.node, t.p, &tx), Ok(0), "already pooled: out again, not refused");
+        assert_eq!(t.node.tx_outbox.lock().unwrap().as_slice(), &[tx.raw.clone()]);
+        // Another transaction spending the same coin is still refused.
+        let (_, coins) = crate::mempoolshare::tests::funded();
+        let other = sign_keyhash(t.p, 1, &coins[1..], &[TxOutSpec { value: 1200, script: p2pkh(5) }], &crate::mempoolshare::tests::key(), 0).unwrap();
+        assert_ne!(other.txid, tx.txid);
+        assert!(crate::msgsvc::relay_tx(&t.node, t.p, &other).is_err());
     }
 
     #[test]
