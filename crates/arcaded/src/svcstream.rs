@@ -192,6 +192,8 @@ struct State {
     phase: Phase,
     /// The opener heard from the far arcade (it takes streams).
     seen: bool,
+    /// The helper accepted (the stream was live, even if it has ended since).
+    accepted: bool,
     /// Why it was refused or closed.
     why: Option<String>,
     out: VecDeque<u8>,
@@ -227,7 +229,7 @@ impl Strm {
         let now = Instant::now();
         Arc::new(Strm {
             lid, peer: peer.to_string(), wid, opener, service: service.to_string(), helper, sink,
-            m: Mutex::new(State { phase: Phase::Opening, seen: false, why: None, out: VecDeque::new(), out_seq: 0, in_seq: 0,
+            m: Mutex::new(State { phase: Phase::Opening, seen: false, accepted: false, why: None, out: VecDeque::new(), out_seq: 0, in_seq: 0,
                                   ahead: BTreeMap::new(), flow: Flow::default(), heard: now, said: now, at: now }),
             cv: Condvar::new(),
         })
@@ -466,6 +468,7 @@ pub fn on_frame(node: &Node, peer: &str, f: &Frame) {
             g.seen = true;
             if g.phase == Phase::Opening {
                 g.phase = Phase::Live;
+                g.accepted = true;
             }
             drop(g);
             s.cv.notify_all();
@@ -539,6 +542,7 @@ fn in_order(node: &Node, s: &Strm, seq: u64, w: W) {
                         // Data from the helper's side means it accepted (its accept may come over another link).
                         if g.phase == Phase::Opening && s.opener {
                             g.phase = Phase::Live;
+                            g.accepted = true;
                         }
                         let _ = s.sink.send(s.data_line(&bytes));
                     }
@@ -712,6 +716,9 @@ fn open(node: &Node, to: &str, service: &str, body: Value, sink: Sender<Value>, 
     loop {
         match g.phase {
             Phase::Live => break,
+            // Accepted, then closed before this woke (a quick service: accept, write, close): the stream is the
+            // asker's all the same; its data and the close line are already in the sink.
+            Phase::Done if g.accepted => return Ok(s.clone()),
             Phase::Done => return Err(g.why.clone().unwrap_or_else(|| "refused".into())),
             _ => {}
         }
@@ -1001,6 +1008,11 @@ mod tests {
         let c = read_until(&orx, &mut Vec::new(), Some(s.lid), &|v, _| v.get("close").is_some());
         assert_eq!(c["close"]["why"], "the service stopped on that arcade");
         assert!(by_lid(s.lid).is_none());
+        // The helper's side sends its close, then unregisters: the asker can hear it a moment before that.
+        let end = Instant::now() + Duration::from_secs(2);
+        while count(service) != 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(count(service), 0);
         // Lines about streams that aren't the helper's are refused.
         assert!(helper_line(n, service, gen, &json!({"data": {"id": s.lid, "b64": ""}})).unwrap().is_err());
