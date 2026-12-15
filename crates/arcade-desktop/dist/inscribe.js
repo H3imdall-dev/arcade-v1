@@ -326,7 +326,8 @@ const INSC = (() => {
       h("div", { class: "insc-modes" }, tab("file", "Files"), tab("name", "Name"), tab("site", "Website or app")),
       ...body, actions,
       q ? h("p", { class: "note" }, `It would send ${q.transactions || 1} transaction${Number(q.transactions || 1) === 1 ? "" : "s"} (${kb(q.bytes || 0)}): fee ${arcAmt(q.fee)}${q.locked ? `, and ${arcAmt(q.locked)} stays in the inscription's coin (still yours)` : ""}. Nothing is sent until you press Send.`) : "",
-      a.done ? h("p", { class: "note ok" }, `Sent. Id ${a.done.txid || ""}i0. It shows once its transaction is in a block.`) : "",
+      // The id inscribe answers with: its first transaction's txid (an Arcade inscription's id; <txid>i0 names it too).
+      a.done ? h("p", { class: "note ok" }, a.done.txid ? `Sent. Its id is ${a.done.txid}. It shows once its transaction is in a block.` : (a.done.note || "Sent.")) : "",
       a.err ? h("p", { class: "note warn" }, a.err) : ""));
   }
 
