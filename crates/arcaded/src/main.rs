@@ -157,6 +157,7 @@ mod mwebsvc;
 mod mwebsend;
 mod mwebwallet;
 mod linkrtt;
+mod lightsvc;
 mod udpsvc;
 mod relaysvc;
 mod samerouter;

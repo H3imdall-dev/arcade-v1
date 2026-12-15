@@ -1254,6 +1254,7 @@ pub fn serve(node: &Node, link: &mut Link, addr: &str) -> Result<(), LinkError> 
     }
     link_dropped(node, &peer, addr);
     crate::linkrtt::link_down(&peer);
+    crate::lightsvc::link_down(&peer);
     crate::svcmesh::link_down(&peer);
     crate::relaysvc::link_ended(node, link);
     crate::udpsvc::link_down(&peer, link.session_keys());
@@ -1446,7 +1447,11 @@ fn serve_loop(
             "wl" => crate::faucet::on_welcome(node, &f.head),
             "af" => crate::arcfaucet::on_frame(node, &f.head),
             "op" if f.head["op"] == "me" => {
-                crate::meshview::on_op_me(&link.peer_id, &f.head);
+                // A light client proves its user's @handle the same way, for index reads (lightsvc.rs); it runs no
+                // arcade, so it isn't listed as one.
+                if !crate::lightsvc::is_light(&link.peer_id) {
+                    crate::meshview::on_op_me(&link.peer_id, &f.head);
+                }
                 crate::handlegate::on_op_me(node, &link.peer_id, &f.head);
             }
             "lk" => crate::links::on_lk(node, &f.head),
@@ -1456,6 +1461,8 @@ fn serve_loop(
             "mp" => crate::mempoolshare::queue_frame(node, f.head.clone()),
             "sh" if f.head["op"] == "hold" => crate::shares::on_hold(node, &link.peer_id, &f.head),
             "sh" if f.head["op"] == "q" => crate::shares::answer(node, link, &f.head)?,
+            // A light client's hello and questions (the Arcade Browser, lightsvc.rs).
+            "lc" => crate::lightsvc::on_frame(node, link, &f)?,
             "sh" if f.head["op"] == "a" => crate::shares::on_answer(&link.peer_id, &f),
             // An answer to blocks we asked for over this link (a serving check, crvia), else serve.
             "bk" if crate::crvia::on_answer(peer, &f) => {}
@@ -1655,6 +1662,8 @@ fn operator_me(node: &Node) -> Value {
         .lock()
         .unwrap()
         .values()
+        // Light clients (lightsvc.rs) link here but run no arcade.
+        .filter(|l| !crate::lightsvc::is_light(&l.node_id))
         .take(100)
         .map(|l| {
             // The original accepts host names and IPv4 "a.b.c.d:port" only (no IPv6 brackets).
