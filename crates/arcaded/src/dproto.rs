@@ -1385,7 +1385,7 @@ mod tests {
         let names: Vec<&str> = FEEDS.iter().map(|f| f.name).collect();
         assert_eq!(names, ["DogeFeed", "DigiFeed", "DigiFeed testnet", "PepeFeed", "PepeFeed testnet", "FlopFeed", "WojakFeed", "ShibaFeed"]);
         for f in FEEDS.iter() {
-            assert!(arcade_ledger::dproto::start_of(f.params().net).is_some(), "{}: index start", f.key);
+            assert!(arcade_ledger::dproto::start_of(f.params()).is_some(), "{}: index start", f.key);
             assert_eq!(f.key.ends_with("test"), f.name.ends_with(" testnet"), "{}", f.key);
         }
         let (pep, shic) = (feed("pep").unwrap(), feed("shic").unwrap());

@@ -68,24 +68,25 @@ pub const START_DOGE: u32 = 6_300_000;
 pub const START_DGB: u32 = 24_680_000;
 pub const START_DGBTEST: u32 = 750_000;
 /// The other Doginals coins' feeds (PepeFeed, FlopFeed, WojakFeed, ShibaFeed and Pepecoin testnet's), written by
-/// arcades from 2026-12-11: each read from just below its tip that day, so the index walks a few thousand blocks.
-/// (By `net`: Pepecoin's is "main", its testnet's "test".)
+/// arcades from 2026-12-11: each read from just below its tip that day, so the index walks a few thousand blocks. By
+/// chain key (review of #139: Pepecoin's nets are "main" and "test", names other chains could use too). These heights
+/// fix what the index's sealed journal segments hold: never change one once arcades have sealed from it.
 pub const STARTS_MORE: &[(&str, u32)] = &[
-    ("main", 1_327_000),
-    ("test", 1_594_000),
+    ("pep", 1_327_000),
+    ("peptest", 1_594_000),
     ("flop", 963_000),
     ("wjk", 256_000),
     ("shic", 990_000),
 ];
 
-/// Where the index starts on a chain (by its `net`), or None where D:// isn't read: DogeFeed on Dogecoin,
-/// DigiFeed on DigiByte and its testnet.
-pub fn start_of(net: &str) -> Option<u32> {
-    match net {
+/// Where the index starts on chain `p`, or None where D:// isn't read: DogeFeed on Dogecoin, DigiFeed on DigiByte and
+/// its testnet (by `net`, as before), and the feeds of [`STARTS_MORE`] (by key).
+pub fn start_of(p: &ChainParams) -> Option<u32> {
+    match p.net {
         "doge" => Some(START_DOGE),
         "dgb" => Some(START_DGB),
         "dgbtest" => Some(START_DGBTEST),
-        _ => STARTS_MORE.iter().find(|(n, _)| *n == net).map(|(_, h)| *h),
+        _ => STARTS_MORE.iter().find(|(k, _)| *k == p.key).map(|(_, h)| *h),
     }
 }
 /// A JSON body is at most 4 KB (the guide); anything bigger is not a record.
@@ -198,11 +199,11 @@ impl Indexer for DprotoIndexer {
         tables().into_iter().map(TableDef::plain).collect()
     }
     fn start_height(&self, p: &ChainParams) -> u32 {
-        start_of(p.net).unwrap_or(u32::MAX)
+        start_of(p).unwrap_or(u32::MAX)
     }
     fn connect(&self, ctx: &BlockCtx) -> Result<()> {
         let p = ctx.params;
-        if start_of(p.net).is_none() {
+        if start_of(p).is_none() {
             return Ok(());
         }
         let c = p.chain_no;

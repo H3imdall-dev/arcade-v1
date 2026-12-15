@@ -2401,7 +2401,7 @@ const INSC = (() => {
       box.replaceChildren(h("div", { class: "card insc-pad" },
         h("p", {}, `${pickedName()} has no feed. D:// feeds: ${Object.values(FEEDS).filter((x) => !/testnet$/.test(x.name)).map((x) => `${x.name} on ${x.chain}`).join(", ")}.`),
         have.length ? h("div", { class: "row" }, ...have.map((k) => h("button", { onclick: () => switchTo(k) }, `${FEEDS[k].name} (${FEEDS[k].chain})`)))
-          : h("p", { class: "note" }, "Add Dogecoin or DigiByte under Chains & Coins to use a feed.")));
+          : h("p", { class: "note" }, `Add one of ${Object.values(FEEDS).filter((x) => !/testnet$/.test(x.name)).map((x) => x.chain).join(", ")} under Chains & Coins to use a feed.`)));
       return;
     }
     const chain = st.chain;
