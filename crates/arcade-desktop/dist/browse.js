@@ -32,8 +32,8 @@
   // which chain. Kept in this browser; each payment or mint is still its own review card.
   const PERMS = "arcade.browse.perms";
   let perms = loadObj(PERMS);
-  // The inscription the shown site is served from (its page, deploy or record) and its chain: what Report marks.
-  let pageRoot = null;
+  // The page the shown site's frame was given (its path on this arcade): what Report marks, by the bytes served there.
+  let shownPath = null;
   const back = [], fwd = [];
   let cur = null, httpBase = null, built = false, dir = null, dirAt = 0, seq = 0;
   // A page that asks to go somewhere else as it loads (postMessage arcadeBrowse within a second of its load, no click
@@ -177,28 +177,39 @@
       item("New tab", () => newTab(false)),
       item("New private tab (no history)", () => newTab(true)),
       item("Share this page", share, !here),
-      item("Report this page (mark it sensitive)", report, !here || !pageRoot),
+      item("Report this page (mark it sensitive)", report, !here || !shownPath || !pageSite),
       item(hp && hp === cur ? "This page is the homepage" : "Make this page the homepage", () => { try { localStorage.setItem(HOMEPAGE, cur); } catch { /* private */ } }, !here || hp === cur),
       item("Use the built-in Home as homepage", () => { try { localStorage.removeItem(HOMEPAGE); } catch { /* private */ } }, !hp));
   }
-  // Report: this arcade marks the page's inscription sensitive (screening.mark: covered behind click-to-show here, and
-  // other arcades are told), the same as the Explorer's screening mark. Nothing is blocked.
+  // Report: this arcade marks the page shown sensitive (screening.mark by its sha256: covered behind click-to-show here,
+  // and other arcades are told), the same as the Explorer's screening mark. Nothing is blocked. What is marked is the
+  // content the frame was given (the site's entry file, as this arcade serves it), read again here and hashed, never
+  // the site's record or deploy; once the frame has gone to another page (pageSite null) there is nothing to report.
   async function report() {
-    if (!pageRoot) return;
+    const path = shownPath, site = pageSite, at = seq;
+    if (!path || !site) return;
     if (!confirm(`Mark ${cur} as sensitive? It is covered behind click-to-show here, and other arcades are told.`)) return;
     const say = (t, cls) => $("b-info").prepend(h("p", { class: "note" + (cls ? " " + cls : "") }, t));
     $("b-body")?.classList.remove("noinfo");
-    try { await api("screening.mark", { path: `/ord/${pageRoot.ck}/${pageRoot.id}` }); say("Marked sensitive. Screening covers it here and tells other arcades."); }
-    catch (e) { say(`Not marked: ${e.message || e}`, "warn"); }
+    try {
+      const res = await fetch(httpBase + path);
+      if (!res.ok) throw new Error(`the page isn't served here now (${res.status})`);
+      const digest = await crypto.subtle.digest("SHA-256", await res.arrayBuffer());
+      if (at !== seq || pageSite !== site) throw new Error("the Browser went to another page meanwhile");
+      const sha = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      await api("screening.mark", { sha });
+      say("Marked sensitive. Screening covers it here and tells other arcades.");
+    } catch (e) { say(`Not marked: ${e.message || e}`, "warn"); }
   }
+  // Share: the address as typed in the Browser's bar (no arcade:// link: nothing opens that scheme).
   function share() {
     if (!cur || PAGES.has(cur)) return;
-    const link = `arcade://${cur}`;
+    const link = cur;
     const q = typeof qrImg === "function" ? qrImg(link) : null;
     $("b-body")?.classList.remove("noinfo");
     $("b-info").prepend(h("div", { class: "b-share" }, h("h4", {}, "Share this page"), h("div", { class: "mono b-share-link" }, link),
-      h("button", { class: "small", onclick: () => navigator.clipboard?.writeText(link).catch(() => {}) }, "Copy the link"), q || "",
-      h("p", { class: "faint" }, "Anyone with an arcade opens it in the Browser: the name is looked up on the chains their arcade reads.")));
+      h("button", { class: "small", onclick: () => navigator.clipboard?.writeText(link).catch(() => {}) }, "Copy the address"), q || "",
+      h("p", { class: "faint" }, "Anyone with an arcade types it in the Browser's address bar: the name is looked up on the chains their arcade reads.")));
   }
 
   // ---------- History and Bookmarks pages ----------
@@ -358,7 +369,7 @@
       let m;
       const tr = $("b-trust");
       if (tr) { tr.className = "b-trust"; tr.title = ""; }
-      pageRoot = null;
+      shownPath = null;
       if (!addr || addr === "home") await home(view, info, stale);
       else if (addr === "history") historyPage(view, info);
       else if (addr === "bookmarks") marksPage(view, info);
@@ -397,7 +408,7 @@
     f.addEventListener("load", () => {
       if (!f.isConnected) return;
       loadedAt = Date.now();
-      if (++loads > 1) { pageSite = null; dropProposal(); }
+      if (++loads > 1) { pageSite = null; shownPath = null; dropProposal(); }
     });
     return f;
   }
@@ -498,6 +509,8 @@
       return;
     }
     const f = frame(path, r.title || r.name);
+    // What Report marks (a live mirror is the web, not something this arcade serves from a chain: not reported here).
+    shownPath = r.kind === "mirror" ? null : path;
     const n = chainNotice(r, ck);
     view.replaceChildren(...(n ? [n.box] : []), f);
     if (n) {
@@ -762,7 +775,6 @@
   // ---------- home: every site, bookmarks, visited ----------
   // "Built from N inscriptions": the tree of pieces a page is made of (explorer.pieces), each opening in the Explorer.
   function piecesBox(root, ck, stale) {
-    pageRoot = root && ck ? { id: root, ck } : null;
     if (!root) return "";
     const box = h("div", { class: "b-pieces" }, h("div", { class: "faint" }, "Counting the inscriptions it is built from…"));
     (async () => {
@@ -777,11 +789,11 @@
       const tr = $("b-trust");
       if (tr) {
         tr.className = `b-trust ${level}`;
-        tr.title = level === "green" ? "Every piece read from its chain here" : level === "yellow" ? "Some pieces only from arcades on the mesh (one source)" : "Some pieces couldn't be had here or on the mesh";
+        tr.title = level === "green" ? "Every piece read from its chain here" : level === "yellow" ? "Some pieces only from arcades on the mesh (one source)" : "Some pieces couldn't be read here (the pieces below a page are read only from what this arcade has)";
       }
       const rows = h("div", { class: "b-piece-list", hidden: true }, ...list.map((x) => h("div", { class: "b-piece", style: `padding-left:${x.depth * 12}px` },
-        ilink(x.id, ck), " ", h("span", { class: "faint" }, x.missing ? "not found here" : `${x.content_type || "?"} · ${fmtN(x.bytes)} bytes${x.vouched === "mesh" ? " · from the mesh" : ""}`))));
-      const open = h("button", { class: "small", onclick: () => { rows.hidden = !rows.hidden; } }, `Built from ${fmtN(list.length)} inscription${list.length === 1 ? "" : "s"}${p.capped ? "+" : ""} → see them in Explorer`);
+        ilink(x.id, ck), " ", h("span", { class: "faint" }, x.missing ? "not read here" : `${x.content_type || "?"} · ${fmtN(x.bytes)} bytes${x.vouched === "mesh" ? " · from the mesh" : ""}`))));
+      const open = h("button", { class: "small", onclick: () => { rows.hidden = !rows.hidden; } }, `Built from ${fmtN(list.length)} inscription${list.length === 1 ? "" : "s"}${p.capped || p.timed_out ? "+" : ""} → see them in Explorer`);
       // Keep this site: its pieces read from their chain, held on this computer so it opens here even when its chain
       // or the mesh can't answer (browse.keep_site).
       const keepMsg = h("span", { class: "faint" });
@@ -798,7 +810,7 @@
         } catch (e) { keepMsg.textContent = e.message || String(e); }
         keepBtn.disabled = false; paintKeep();
       };
-      box.replaceChildren(open, missing ? h("div", { class: "faint" }, `${missing} not found here or on the mesh.`) : "", rows, h("div", {}, keepBtn, " ", keepMsg));
+      box.replaceChildren(open, missing ? h("div", { class: "faint" }, `${missing} not read here (only the page itself is asked of the mesh).`) : "", rows, h("div", {}, keepBtn, " ", keepMsg));
     })();
     return box;
   }

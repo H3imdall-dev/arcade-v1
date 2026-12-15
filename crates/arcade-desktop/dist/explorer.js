@@ -782,7 +782,7 @@
       const s = r.sites || [];
       partSpan.className = "";
       partSpan.replaceChildren(...(s.length ? s.flatMap((x, k) => [k ? " · " : "", h("span", { class: "link", title: "Open in the Browser", onclick: () => window.arcadeBrowse.go(`${x.chain_key || x.chain}:${x.name}`) }, `${x.name} → open in Browser`)])
-        : [h("span", { class: "faint" }, r.partial ? "no site among the newest 200" : "no site names it")]));
+        : [h("span", { class: "faint" }, r.building && !r.sites_read ? "still reading the sites: look again in a minute" : r.partial ? "no site among the newest 200" : "no site names it")]));
     }).catch(() => partSpan.replaceChildren(h("span", { class: "faint" }, "not known")));
     return h("div", {}, crumbs(link("Inscriptions", "inscriptions"), `#${fmt(i.n)}`),
       head(`Inscription #${fmt(i.n)}`, h("span", { class: "chip ins" }, ct || "no type"), i.burned != null ? pill("burned", false) : "", i.from_arcade || i._mesh ? "" : contentLink(`/content/${i.id}`, `Inscription #${fmt(i.n)}`)),

@@ -936,20 +936,20 @@ pub fn browse(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
         return Ok(json!({"chains": used_since(num("since", 0)), "now": now_ms()}));
     }
     if cmd == "explorer.pieces" {
-        let id = req["id"].as_str().map(str::trim).filter(|i| is_iid(i)).ok_or("id required (<txid>i<n>)")?;
-        return Ok(pieces(node, id));
+        let id = req["id"].as_str().and_then(piece_id).ok_or("id required (<txid>i<n>, or an ARCADE inscription's txid)")?;
+        return Ok(pieces(node, &id));
     }
     if cmd == "browse.keep_site" {
-        let root = req["id"].as_str().map(str::trim).filter(|i| is_iid(i)).ok_or("id required (the site's page, deploy or record)")?;
-        let address = req["address"].as_str().unwrap_or("").trim().to_string();
-        return keep_site(node, root, &address, req["on"] != false);
+        let root = req["id"].as_str().and_then(piece_id).ok_or("id required (the site's page, deploy or record)")?;
+        let address: String = req["address"].as_str().unwrap_or("").trim().chars().take(200).collect();
+        return keep_site(node, &root, &address, req["on"] != false);
     }
     if cmd == "browse.kept_sites" {
         return Ok(json!({"sites": kept_index(node)["sites"].clone(), "bytes": kept_bytes(node)}));
     }
     if cmd == "explorer.part_of" {
-        let id = req["id"].as_str().map(str::trim).filter(|i| is_iid(i)).ok_or("id required (<txid>i<n>)")?;
-        return part_of(node, id);
+        let id = req["id"].as_str().and_then(piece_id).ok_or("id required (<txid>i<n>, or an ARCADE inscription's txid)")?;
+        return part_of(node, &id);
     }
     if cmd == "explorer.mx_check" {
         let id = req["id"].as_str().ok_or("id required (a matrix collection's items table or manifest)")?;
@@ -999,7 +999,20 @@ fn is_iid(s: &str) -> bool {
     b.len() > 65 && b.len() <= 75 && b[..64].iter().all(u8::is_ascii_hexdigit) && b[64] == b'i' && b[65..].iter().all(u8::is_ascii_digit)
 }
 
-/// Every inscription id named in `bytes` (a record, a deploy, an HTML page's /content/<id>), once each, in order.
+/// An id as pieces, Keep this site and part_of take it: `<txid>i<n>`, or a bare txid, which is how ARCADE names an
+/// Arcade inscription (inscnames::norm strips "i0", and a deploy's map and mounts name its blocks so), read as
+/// `<txid>i0` (review of #140: an ARCADE site's root was refused as "id required").
+fn piece_id(s: &str) -> Option<String> {
+    let s = s.trim().to_ascii_lowercase();
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("{s}i0"));
+    }
+    is_iid(&s).then_some(s)
+}
+
+/// Every inscription id named in `bytes` (a record, a deploy, an HTML page's /content/<id>), once each, in order. Only
+/// `<txid>i<n>` in free text: a bare 64-hex run there may be any hash (a deploy's sha256 values), so bare ids are read
+/// only where a deploy names its blocks ([`deploy_ids`]).
 fn ids_in(bytes: &[u8]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
@@ -1024,35 +1037,90 @@ fn ids_in(bytes: &[u8]) -> Vec<String> {
     out
 }
 
+/// A deploy v2's blocks and mounted deploys (its `map` and `mount` values, bare txids or `<txid>i<n>`), as ids.
+fn deploy_ids(bytes: &[u8]) -> Vec<String> {
+    let Ok(v) = serde_json::from_slice::<Value>(bytes) else { return Vec::new() };
+    if v["p"] != "deploy" || v["v"] != 2 {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for k in ["map", "mount"] {
+        for x in v[k].as_object().into_iter().flat_map(|m| m.values()) {
+            if let Some(id) = x.as_str().and_then(piece_id) {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The pieces one piece names: a deploy's blocks and mounts, then every `<txid>i<n>` in its text.
+fn named_by(ct: &str, bytes: &[u8]) -> Vec<String> {
+    if !names_pieces(ct) {
+        return Vec::new();
+    }
+    let mut out = deploy_ids(bytes);
+    for id in ids_in(bytes) {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// Kinds of content whose text may name other inscriptions (followed when building the tree of pieces).
 fn names_pieces(ctype: &str) -> bool {
     let t = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     t.starts_with("text/") || t.ends_with("json") || t.ends_with("javascript") || t == "image/svg+xml"
 }
 
+/// One piece's (content type, bytes, how it is vouched for): an Arcade inscription from this arcade's own ARCADE ledger
+/// first (a `<txid>i0`), else [`content`]. `ask`: whether the chains' lenders and the mesh may be asked when it isn't
+/// here.
+fn piece(node: &Node, id: &str, ask: bool) -> Option<(String, Vec<u8>, Vouched)> {
+    if let (Some(p), Some(t)) = (insc_names_chain(), id.strip_suffix("i0").filter(|t| t.len() == 64)) {
+        if let Ok(c) = arcade_ledger::content::content(&node.chain, p, t) {
+            return Some((c.content_type, c.bytes, Vouched::Chain));
+        }
+    }
+    content(node, id, ask)
+}
+
 /// Most pieces followed for one page; deeper than this, a piece's own pieces aren't read.
 const PIECES_MAX: usize = 300;
 const PIECES_DEPTH: usize = 4;
+/// The most time one explorer.pieces (or one Keep this site) spends reading pieces; what isn't read by then is left.
+const PIECES_BUDGET_MS: u128 = 4_000;
 
 /// The tree of inscriptions `id` is built from (explorer.pieces): each piece once, with the piece that names it,
-/// its depth, content type and size; `missing` where its bytes couldn't be had here or on the mesh.
+/// its depth, content type and size; `missing` where its bytes couldn't be had. Review of #140: this is a Public read
+/// a page or a mesh peer can ask for, so only the root may be asked of the lenders and the mesh; every piece below is
+/// read from what this arcade has (its own chains, its kept and cached copies), and the whole walk stops after
+/// [`PIECES_BUDGET_MS`] (`timed_out`) or [`PIECES_MAX`] pieces (`capped`).
 pub fn pieces(node: &Node, id: &str) -> Value {
+    let started = Instant::now();
     let mut seen: Vec<String> = vec![id.to_string()];
     let mut out = Vec::new();
     let mut queue: std::collections::VecDeque<(String, Option<String>, usize)> = [(id.to_string(), None, 0)].into();
-    let mut capped = false;
+    let (mut capped, mut timed_out) = (false, false);
     while let Some((cur, from, depth)) = queue.pop_front() {
-        let got = content(node, &cur, true);
+        if started.elapsed().as_millis() > PIECES_BUDGET_MS {
+            timed_out = true;
+            break;
+        }
+        let got = piece(node, &cur, depth == 0);
         let row = match &got {
             Some((ct, bytes, v)) => json!({"id": cur, "from": from, "depth": depth, "content_type": ct, "bytes": bytes.len(), "vouched": vouched_word(v)}),
             None => json!({"id": cur, "from": from, "depth": depth, "missing": true}),
         };
         out.push(row);
         let Some((ct, bytes, _)) = got else { continue };
-        if depth >= PIECES_DEPTH || !names_pieces(&ct) {
+        if depth >= PIECES_DEPTH {
             continue;
         }
-        for next in ids_in(&bytes) {
+        for next in named_by(&ct, &bytes) {
             if seen.contains(&next) {
                 continue;
             }
@@ -1064,7 +1132,7 @@ pub fn pieces(node: &Node, id: &str) -> Value {
             queue.push_back((next, Some(cur.clone()), depth + 1));
         }
     }
-    json!({"id": id, "pieces": out, "total": seen.len(), "capped": capped})
+    json!({"id": id, "pieces": out, "total": seen.len(), "capped": capped, "timed_out": timed_out})
 }
 
 fn vouched_word(v: &Vouched) -> &'static str {
@@ -1102,10 +1170,24 @@ fn kept_piece(node: &Node, id: &str) -> Option<(String, Vec<u8>)> {
     Some((ct, b))
 }
 
-/// Keep a site (explorer.keep_site {id, address, on}): its pieces (explorer.pieces) that were read from their chain
+/// Removes every kept piece file no site of `sites` names (a site let go, an earlier keep of the same site, a keep that
+/// stopped half way), so what is on disk is always what the index counts.
+fn kept_gc(pdir: &std::path::Path, sites: &[Value]) {
+    let still: HashSet<String> = sites.iter().flat_map(|s| s["ids"].as_array().cloned().unwrap_or_default()).filter_map(|v| v.as_str().map(String::from)).collect();
+    for e in std::fs::read_dir(pdir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let id = name.split('.').next().unwrap_or("").to_string();
+        if is_iid(&id) && !still.contains(&id) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Keep a site (browse.keep_site {id, address, on}): its pieces (explorer.pieces) that were read from their chain
 /// are written under <home>/kept-sites, and /content serves them from there first, so the site opens here even when
 /// its chain or the mesh can't answer. Pieces only the mesh vouched for are left out (they'd be served as more than
-/// they are). `on: false` lets the site go (a piece another kept site uses stays).
+/// they are). `on: false` lets the site go (a piece another kept site uses stays). The sizes are checked before
+/// anything is written, and pieces no kept site names any more are removed (review of #141).
 fn keep_site(node: &Node, root: &str, address: &str, on: bool) -> Result<Value, String> {
     let _one = KEEP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = kept_dir(node);
@@ -1113,104 +1195,134 @@ fn keep_site(node: &Node, root: &str, address: &str, on: bool) -> Result<Value, 
     std::fs::create_dir_all(&pdir).map_err(|e| e.to_string())?;
     let mut idx = kept_index(node);
     let mut sites: Vec<Value> = idx["sites"].as_array().cloned().unwrap_or_default();
-    sites.retain(|s| s["root"] != root);
     if !on {
-        let still: HashSet<String> = sites.iter().flat_map(|s| s["ids"].as_array().cloned().unwrap_or_default()).filter_map(|v| v.as_str().map(String::from)).collect();
-        for e in std::fs::read_dir(&pdir).map_err(|e| e.to_string())?.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            let id = name.split('.').next().unwrap_or("").to_string();
-            if is_iid(&id) && !still.contains(&id) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
+        sites.retain(|s| s["root"] != root);
         idx["sites"] = json!(sites);
         std::fs::write(dir.join("index.json"), idx.to_string()).map_err(|e| e.to_string())?;
+        kept_gc(&pdir, &sites);
         return Ok(json!({"kept": false, "root": root}));
     }
     let tree = pieces(node, root);
-    let others: u64 = sites.iter().map(|s| s["bytes"].as_u64().unwrap_or(0)).sum();
-    let (mut ids, mut bytes, mut left_out) = (Vec::new(), 0u64, Vec::new());
+    // Read and sized first: nothing is written unless the whole site fits.
+    let others: u64 = sites.iter().filter(|s| s["root"] != root).map(|s| s["bytes"].as_u64().unwrap_or(0)).sum();
+    let (mut keep, mut bytes, mut left_out) = (Vec::new(), 0u64, Vec::new());
     for x in tree["pieces"].as_array().into_iter().flatten() {
         let Some(id) = x["id"].as_str() else { continue };
         if x["missing"] == true || x["vouched"] != "chain" {
             left_out.push(id.to_string());
             continue;
         }
-        let Some((ct, b, Vouched::Chain)) = content(node, id, true) else {
+        let Some((ct, b, Vouched::Chain)) = piece(node, id, false) else {
             left_out.push(id.to_string());
             continue;
         };
-        if bytes + b.len() as u64 > KEEP_SITE_MAX || others + bytes + b.len() as u64 > KEEP_ALL_MAX {
+        bytes += b.len() as u64;
+        if bytes > KEEP_SITE_MAX || others + bytes > KEEP_ALL_MAX {
             return Err(format!("too big to keep: a site keeps at most {} MB here, all sites {} MB", KEEP_SITE_MAX >> 20, KEEP_ALL_MAX >> 20));
         }
-        std::fs::write(pdir.join(format!("{id}.bin")), &b).map_err(|e| e.to_string())?;
-        std::fs::write(pdir.join(format!("{id}.type")), &ct).map_err(|e| e.to_string())?;
-        bytes += b.len() as u64;
-        ids.push(id.to_string());
+        keep.push((id.to_string(), ct, b));
     }
+    let ids: Vec<String> = keep.iter().map(|k| k.0.clone()).collect();
+    sites.retain(|s| s["root"] != root);
     sites.push(json!({"root": root, "address": address, "ids": ids, "bytes": bytes, "left_out": left_out, "at": now_ms()}));
+    let wrote = (|| -> Result<(), String> {
+        for (id, ct, b) in &keep {
+            std::fs::write(pdir.join(format!("{id}.bin")), b).map_err(|e| e.to_string())?;
+            std::fs::write(pdir.join(format!("{id}.type")), ct).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = wrote {
+        // Half written: the site isn't kept, and what it wrote goes.
+        sites.retain(|s| s["root"] != root);
+        kept_gc(&pdir, &sites);
+        return Err(e);
+    }
     idx["sites"] = json!(sites);
     std::fs::write(dir.join("index.json"), idx.to_string()).map_err(|e| e.to_string())?;
-    Ok(json!({"kept": true, "root": root, "pieces": ids.len(), "bytes": bytes, "left_out": left_out, "capped": tree["capped"]}))
+    kept_gc(&pdir, &sites);
+    Ok(json!({"kept": true, "root": root, "pieces": ids.len(), "bytes": bytes, "left_out": left_out, "capped": tree["capped"], "timed_out": tree["timed_out"]}))
 }
 
 /// Sites read for the reverse lookup at most, and how long one lookup table is kept.
 const PART_SITES_MAX: usize = 200;
 const PART_KEEP: u64 = 600;
 type PartTable = HashMap<String, Vec<(String, String)>>;
+/// The last table built: (when, the table, sites read, more sites than were read).
 static PARTS: Mutex<Option<(Instant, PartTable, usize, bool)>> = Mutex::new(None);
+static PART_BUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Which sites `id` is part of (explorer.part_of): every site of the Browse directory whose page (record or deploy)
-/// names it, directly or through its pieces (two levels down). The table is built once every ten minutes, from the
-/// newest [`PART_SITES_MAX`] sites (`partial` when there were more).
-fn part_of(node: &Node, id: &str) -> Result<Value, String> {
-    // One build at a time: a second asker waits for the first's table.
-    static BUILDING: Mutex<()> = Mutex::new(());
-    let _one = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
-    let fresh = PARTS.lock().unwrap().as_ref().is_some_and(|(at, ..)| at.elapsed().as_secs() < PART_KEEP);
-    if !fresh {
-        let sites = all_sites(node)?;
-        let mut table: PartTable = HashMap::new();
-        let partial = sites.len() > PART_SITES_MAX;
-        for s in sites.iter().take(PART_SITES_MAX) {
-            let (Some(name), Some(page)) = (s["name"].as_str(), s["page"].as_str()) else { continue };
-            let chain = s["chain"].as_str().unwrap_or("").to_string();
-            let mut ids = vec![page.to_string()];
-            let mut level = vec![page.to_string()];
-            for _ in 0..2 {
-                let mut next = Vec::new();
-                for x in &level {
-                    let Some((ct, bytes, _)) = content(node, x, true) else { continue };
-                    if !names_pieces(&ct) {
-                        continue;
-                    }
-                    for y in ids_in(&bytes) {
-                        if !ids.contains(&y) && ids.len() < PIECES_MAX {
-                            ids.push(y.clone());
-                            next.push(y);
-                        }
+/// The reverse table: every piece of the newest [`PART_SITES_MAX`] sites (their page, and what it names two levels
+/// down), each with the sites it is part of. Read only from what this arcade has (nothing asked of the mesh).
+fn part_table(node: &Node) -> Result<(PartTable, usize, bool), String> {
+    let sites = all_sites(node)?;
+    let mut table: PartTable = HashMap::new();
+    let partial = sites.len() > PART_SITES_MAX;
+    for s in sites.iter().take(PART_SITES_MAX) {
+        let (Some(name), Some(page)) = (s["name"].as_str(), s["page"].as_str().and_then(piece_id)) else { continue };
+        let chain = s["chain"].as_str().unwrap_or("").to_string();
+        let mut ids = vec![page.clone()];
+        let mut level = vec![page];
+        for _ in 0..2 {
+            let mut next = Vec::new();
+            for x in &level {
+                let Some((ct, bytes, _)) = piece(node, x, false) else { continue };
+                for y in named_by(&ct, &bytes) {
+                    if !ids.contains(&y) && ids.len() < PIECES_MAX {
+                        ids.push(y.clone());
+                        next.push(y);
                     }
                 }
-                level = next;
             }
-            for x in ids {
-                let e = table.entry(x).or_default();
-                if !e.iter().any(|(n, c)| n == name && *c == chain) {
-                    e.push((name.to_string(), chain.clone()));
-                }
+            level = next;
+        }
+        for x in ids {
+            let e = table.entry(x).or_default();
+            if !e.iter().any(|(n, c)| n == name && *c == chain) {
+                e.push((name.to_string(), chain.clone()));
             }
         }
-        *PARTS.lock().unwrap() = Some((Instant::now(), table, sites.len().min(PART_SITES_MAX), partial));
+    }
+    Ok((table, sites.len().min(PART_SITES_MAX), partial))
+}
+
+/// Which sites `id` is part of (explorer.part_of): every site of the Browse directory whose page (record or deploy)
+/// names it, directly or through its pieces (two levels down), from the newest [`PART_SITES_MAX`] sites (`partial`
+/// when there were more). Answered at once from the last table (review of #140: no caller waits for a build); a table
+/// older than ten minutes, or none yet, is built again in the background, one build at a time (`building`).
+fn part_of(node: &Node, id: &str) -> Result<Value, String> {
+    let fresh = PARTS.lock().unwrap().as_ref().is_some_and(|(at, ..)| at.elapsed().as_secs() < PART_KEEP);
+    let building = !fresh && !PART_BUILDING.swap(true, std::sync::atomic::Ordering::SeqCst);
+    if building {
+        let build = |node: &Node| {
+            match part_table(node) {
+                Ok((table, read, partial)) => *PARTS.lock().unwrap() = Some((Instant::now(), table, read, partial)),
+                Err(e) => eprintln!("explorer.part_of: the table wasn't built: {e}"),
+            }
+            PART_BUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        };
+        match node.me.get().and_then(|w| w.upgrade()) {
+            Some(arc) => {
+                if let Err(e) = std::thread::Builder::new().name("part_of".into()).spawn(move || build(&arc)) {
+                    PART_BUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return Err(e.to_string());
+                }
+            }
+            // (A node not started as the daemon starts it, as in tests: built here.)
+            None => build(node),
+        }
     }
     let g = PARTS.lock().unwrap();
-    let (_, table, read, partial) = g.as_ref().expect("built above");
+    let Some((_, table, read, partial)) = g.as_ref() else {
+        return Ok(json!({"id": id, "sites": [], "sites_read": 0, "partial": true, "building": true}));
+    };
     let sites: Vec<Value> = table
-        .get(&id.to_lowercase())
+        .get(id)
         .into_iter()
         .flatten()
         .map(|(name, chain)| keyed(json!({"name": name, "chain": chain})))
         .collect();
-    Ok(json!({"id": id, "sites": sites, "sites_read": read, "partial": partial}))
+    Ok(json!({"id": id, "sites": sites, "sites_read": read, "partial": partial, "building": PART_BUILDING.load(std::sync::atomic::Ordering::SeqCst)}))
 }
 
 /// An answer naming its chain by network (`chain`, as /r/site says it) with the chain's key too (`chain_key`, as
@@ -2037,8 +2149,8 @@ mod tests {
         assert!(reveals < REBUILD_PIECES, "{reveals}");
     }
 
-    /// Pieces: inscription ids found in any text (a deploy's JSON, an HTML page's /content/<id>), each once, in order;
-    /// a longer hex run or a txid without `i<n>` is no id.
+    /// Keep this site: a kept piece is what /content serves first; letting the site go (or keeping it again with other
+    /// pieces) removes the files no kept site names.
     #[test]
     fn a_kept_site_serves_its_pieces_from_this_computer_and_lets_them_go() {
         let t = crate::sitesvc::tests::setup();
@@ -2059,8 +2171,18 @@ mod tests {
         assert_eq!(r["kept"], false);
         assert!(kept_piece(&t.node, &id).is_none() && kept_index(&t.node)["sites"].as_array().unwrap().is_empty());
         assert!(kept_piece(&t.node, "../../etc/passwd").is_none(), "only inscription ids name a kept file");
+        // A file no kept site names (an earlier keep's piece, a keep stopped half way) goes at the next keep.
+        let stray = format!("{}i0", "cd".repeat(32));
+        std::fs::write(d.join(format!("{stray}.bin")), b"old").unwrap();
+        std::fs::write(d.join(format!("{stray}.type")), "text/plain").unwrap();
+        keep_site(&t.node, &id, "x.doge", true).unwrap();
+        assert!(kept_piece(&t.node, &stray).is_none(), "a piece no kept site names is removed");
+        keep_site(&t.node, &id, "x.doge", false).unwrap();
     }
 
+    /// Pieces: inscription ids found in any text (a deploy's JSON, an HTML page's /content/<id>), each once, in order;
+    /// a longer hex run or a txid without `i<n>` is no id. A deploy v2 names its blocks and mounts by bare txids (as
+    /// ARCADE does): those are read from its map and mount only, never from any hex run (its sha256 values).
     #[test]
     fn ids_are_found_in_records_and_pages() {
         let a = format!("{}i0", "ab".repeat(32));
@@ -2070,6 +2192,30 @@ mod tests {
         assert!(is_iid(&a) && is_iid(&b) && !is_iid(&"ab".repeat(32)) && !is_iid(&format!("{}i", "ab".repeat(32))));
         assert!(names_pieces("text/html;charset=utf-8") && names_pieces("application/json") && names_pieces("image/svg+xml"));
         assert!(!names_pieces("image/png") && !names_pieces("application/octet-stream"));
+        // Bare txids are ARCADE's ids: read as <txid>i0; anything else isn't an id.
+        let bare = "ab".repeat(32);
+        assert_eq!(piece_id(&bare.to_uppercase()), Some(a.clone()));
+        assert_eq!(piece_id(&b), Some(b.clone()));
+        assert_eq!(piece_id("frog.arcade"), None);
+        let deploy = format!(r#"{{"p":"deploy","v":2,"name":"x.arcade","map":{{"/index.html":"{bare}","/a.png":"{b}"}},"mount":{{"/lib":"{}"}},"sha256":{{"/index.html":"{}"}}}}"#, "0d".repeat(32), "ee".repeat(32));
+        // (A map's paths in order: /a.png, then /index.html.)
+        assert_eq!(named_by("application/json", deploy.as_bytes()), [b.clone(), a.clone(), format!("{}i0", "0d".repeat(32))]);
+        assert!(deploy_ids(br#"{"p":"mesh","map":{"/":"abab"}}"#).is_empty(), "only a deploy v2 names bare ids");
+    }
+
+    /// explorer.pieces on an id nobody has: the root alone, missing; nothing below it is asked of anyone. part_of with
+    /// no sites: an empty answer (its table built, here at once since the test node isn't the daemon's).
+    #[test]
+    fn pieces_and_part_of_stay_small() {
+        let t = crate::sitesvc::tests::setup();
+        let id = format!("{}i0", "9a".repeat(32));
+        let p = pieces(&t.node, &id);
+        assert_eq!(p["pieces"].as_array().unwrap().len(), 1);
+        assert_eq!(p["pieces"][0]["missing"], true);
+        assert_eq!((p["capped"].as_bool(), p["timed_out"].as_bool()), (Some(false), Some(false)));
+        let r = browse(&t.node, "explorer.part_of", &json!({"id": "9a".repeat(32)})).unwrap();
+        assert_eq!(r["id"], json!(id));
+        assert!(r["sites"].as_array().is_some_and(|s| s.is_empty()), "{r}");
     }
 
     /// Deploys by id, as deploy_lookup fetches a mounted one. Ids are 64 hex, as inscnames::norm keeps them.
