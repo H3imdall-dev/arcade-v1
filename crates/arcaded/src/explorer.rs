@@ -2172,26 +2172,71 @@ fn parse_block(x: &Ctx, hash: &Hash256) -> Result<Block, String> {
     }
 }
 
-/// A transaction: stored here, or from its (fetched) block when this arcade doesn't hold it.
 /// Most txids one explorer.raw_txs names (a Dogecoin inscription's pieces are about 1.5 kB each: 64 of them is about
 /// 200 kB of hex in one answer).
 pub const RAW_TXS_MOST: usize = 64;
+/// Most transaction bytes in one explorer.raw_txs answer (hex is twice this): the first transaction always comes (a
+/// Bitcoin reveal can be ~4 MB alone), then as many more as fit. The rest are asked again (`more`).
+pub const RAW_TXS_BYTES: usize = 4 << 20;
+/// Most blocks one explorer.raw_txs fetches from elsewhere for transactions whose bodies aren't stored here (shared
+/// storage): beyond that the read fails, and the asker goes to an arcade that has them.
+const RAW_TXS_BLOCKS: usize = 4;
 
-/// explorer.raw_txs {chain, txids: [..]}: {txs: [{txid, hex}]}, in the order asked; every one must be found.
+/// explorer.raw_txs {chain, txids: [..]}: {txs: [{txid, hex}], more}, in the order asked; every one must be found. An
+/// answer stops before RAW_TXS_BYTES of transactions (at least one comes): `more` is then true, and the asker asks
+/// again for those after the last one sent.
 fn raw_txs(x: &Ctx, req: &Value) -> R {
-    let ids: Vec<&str> = req["txids"].as_array().ok_or("give txids: a list of txids")?.iter().filter_map(|v| v.as_str()).collect();
-    if ids.is_empty() || ids.len() > RAW_TXS_MOST {
-        return Err(format!("give 1 to {RAW_TXS_MOST} txids"));
-    }
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        let h = Hash256::from_hex(id.trim()).map_err(|_| format!("{id} is not a txid"))?;
-        let (t, _) = tx_any(x, &h).ok_or_else(|| format!("no transaction {id} on {}", x.p.name))?;
-        out.push(json!({"txid": h.to_hex(), "hex": hex::encode(&t.raw)}));
-    }
-    Ok(json!({"txs": out}))
+    raw_txs_within(x, req, RAW_TXS_BYTES)
 }
 
+fn raw_txs_within(x: &Ctx, req: &Value, most_bytes: usize) -> R {
+    let list = req["txids"].as_array().ok_or("give txids: a list of txids")?;
+    if list.is_empty() || list.len() > RAW_TXS_MOST {
+        return Err(format!("give 1 to {RAW_TXS_MOST} txids"));
+    }
+    let mut ids = Vec::with_capacity(list.len());
+    for v in list {
+        let id = v.as_str().ok_or("a txid is text")?;
+        ids.push(Hash256::from_hex(id.trim()).map_err(|_| format!("{id} is not a txid"))?);
+    }
+    // Stored here first; the others from their blocks, each block fetched once, and only a few (each is a whole block).
+    let mut raws: Vec<Option<Vec<u8>>> = ids.iter().map(|h| x.node.chain.tx_raw(x.p, h).ok().flatten().map(|(raw, _)| raw)).collect();
+    let mut at: Vec<(usize, Hash256, u32)> = Vec::new();
+    for (i, h) in ids.iter().enumerate().filter(|(i, _)| raws[*i].is_none()) {
+        let (b, pos) = x.node.chain.tx_location(x.p, h).ok().flatten().ok_or_else(|| format!("no transaction {} on {}", h.to_hex(), x.p.name))?;
+        let (hdr, _, _) = x.node.chain.block_at(x.p, b).ok().flatten().ok_or_else(|| format!("no transaction {} on {}", h.to_hex(), x.p.name))?;
+        at.push((i, x.p.block_id(&hdr), pos));
+    }
+    if !at.is_empty() {
+        let mut blocks: Vec<Hash256> = Vec::new();
+        for (_, b, _) in &at {
+            if !blocks.contains(b) {
+                blocks.push(*b);
+            }
+        }
+        if blocks.len() > RAW_TXS_BLOCKS {
+            return Err(format!("those transactions are in {} blocks not stored here: ask an arcade keeping them", blocks.len()));
+        }
+        let got = crate::shares::fetch_blocks(x.node, x.p, &blocks)?;
+        for (i, b, pos) in at {
+            let blk = blocks.iter().position(|h| *h == b).and_then(|k| got.get(k)).ok_or("a block couldn't be fetched")?;
+            raws[i] = Some(blk.txs.get(pos as usize).ok_or("a block couldn't be read")?.raw.clone());
+        }
+    }
+    let (mut out, mut bytes, mut more) = (Vec::with_capacity(ids.len()), 0usize, false);
+    for (h, raw) in ids.iter().zip(raws) {
+        let raw = raw.ok_or_else(|| format!("no transaction {} on {}", h.to_hex(), x.p.name))?;
+        if !out.is_empty() && bytes + raw.len() > most_bytes {
+            more = true;
+            break;
+        }
+        bytes += raw.len();
+        out.push(json!({"txid": h.to_hex(), "hex": hex::encode(&raw)}));
+    }
+    Ok(json!({"txs": out, "more": more}))
+}
+
+/// A transaction: stored here, or from its (fetched) block when this arcade doesn't hold it.
 fn tx_any(x: &Ctx, txid: &Hash256) -> Option<(Tx, Option<u32>)> {
     if let Ok(Some((raw, b))) = x.node.chain.tx_raw(x.p, txid) {
         return Some((Tx::parse_with(&raw, &x.p.format).ok()?, x.node.chain.block_at(x.p, b).ok().flatten().map(|b| b.1)));
@@ -3167,6 +3212,12 @@ mod tests {
         assert!(handle_here(&t.node, "explorer.raw_txs", &json!({"txids": []}), false).is_err());
         assert!(handle_here(&t.node, "explorer.raw_txs", &json!({"txids": vec![a.clone(); RAW_TXS_MOST + 1]}), false).is_err());
         assert!(handle_here(&t.node, "explorer.raw_txs", &json!({"txids": ["xyz"]}), false).is_err());
+        assert_eq!(v["more"], false);
+        // Bounded by bytes: the first always comes, the next only while they fit; `more` says the rest is to be asked.
+        let x = ctx(&t.node, &json!({})).unwrap();
+        let cut = raw_txs_within(&x, &json!({"txids": [a, b]}), 1).unwrap();
+        assert_eq!(cut["txs"].as_array().unwrap().len(), 1);
+        assert_eq!((cut["txs"][0]["txid"].as_str(), &cut["more"]), (Some(a.as_str()), &json!(true)));
         assert!(FORWARDABLE.contains(&"explorer.raw_txs"));
         assert_eq!(needed_index("explorer.raw_txs", &json!({})), None);
         assert!(!crate::handlegate::is_gated_read("explorer.raw_txs"));
