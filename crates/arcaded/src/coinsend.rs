@@ -42,8 +42,105 @@ pub fn fee_policy(p: &ChainParams) -> FeePolicy {
         // 10,000 and fallback 200,000 sat/kB (wallet.h); dust relay fee 30,000 sat/kB, so a P2PKH output under
         // (34 + 148) x 30 = 5,460 sat is dust.
         "jkc" => FeePolicy { fallback_per_kb: 200_000, floor_per_kb: 10_000, dust: 5_460 },
+        // Bitcoin Core (policy.h, review of #137): minimum relay fee 1 sat/vB; dust relay fee 3,000 sat/kB, so a Legacy
+        // change output under 546 sats is dust. Fallback 10 sat/vB, used only when no estimate comes back (an installed
+        // chain's own pool, [`pool_rate`]; a borrowed one's lenders, crate::borrow::fee_rate).
+        "btc" | "btctest" => FeePolicy { fallback_per_kb: 10_000, floor_per_kb: 1_000, dust: 546 },
         _ => FeePolicy { fallback_per_kb: 20_000, floor_per_kb: 1_000, dust: 1_000 },
     }
+}
+
+/// The most an estimate may set the rate to on `p` (a lender's answer, or this arcade's own pool): on Bitcoin 500 sat/vB
+/// (an arcade lending Bitcoin used to answer 0.01 BTC/kB, its Doge-family rule, which a borrower then paid); elsewhere
+/// the Doge family's 1 coin/kB rule or the chain's fallback, whichever is higher, as before.
+pub fn ceiling_per_kb(p: &ChainParams) -> u64 {
+    let fp = fee_policy(p);
+    match p.key {
+        "btc" | "btctest" => 500_000,
+        _ => crate::claims::FEE_PER_KB.max(fp.fallback_per_kb.max(fp.floor_per_kb)),
+    }
+}
+
+/// At most this many pooled transactions are read for an estimate, however big the pool is.
+const POOL_SAMPLE: usize = 4_000;
+/// Fewer transactions (in the pool, or whose fee could be worked out) than this give no estimate: the fallback is used.
+const POOL_LEAST: usize = 50;
+/// An estimate is kept this long (seconds) per chain.
+const POOL_KEEP: u64 = 60;
+static POOL_RATES: std::sync::Mutex<Option<std::collections::HashMap<u16, (u64, Option<u64>)>>> = std::sync::Mutex::new(None);
+
+/// What an installed chain's own pool says a transaction should pay now (sat/kB), within the chain's floor and
+/// [`ceiling_per_kb`]: the rate where one block's worth of the pool's best-paying transactions ends ([`rate_at_block`]),
+/// or, when the whole pool fits in a block, the median rate paid. None on a borrowed or not-kept chain, or with fewer
+/// than [`POOL_LEAST`] transactions to go by (a pool not filled from the network yet): the caller's fallback then.
+/// Reads at most [`POOL_SAMPLE`] pooled transactions; kept for [`POOL_KEEP`] seconds.
+pub fn pool_rate(node: &Node, p: &ChainParams) -> Option<u64> {
+    if crate::borrow::is_borrowed(p.key) || !crate::chains::kept(node, p) {
+        return None;
+    }
+    let now = arcade_app::now();
+    if let Some((at, v)) = POOL_RATES.lock().unwrap().as_ref().and_then(|m| m.get(&p.chain_no).copied()) {
+        if now.saturating_sub(at) < POOL_KEEP {
+            return v;
+        }
+    }
+    let v = pool_rate_now(node, p);
+    POOL_RATES.lock().unwrap().get_or_insert_with(Default::default).insert(p.chain_no, (now, v));
+    v
+}
+
+fn pool_rate_now(node: &Node, p: &ChainParams) -> Option<u64> {
+    use arcade_chain::Tx;
+    let c = p.chain_no;
+    let (count, bytes) = node.chain.mempool_size(c).ok()?;
+    if (count as usize) < POOL_LEAST {
+        return None;
+    }
+    let txs: Vec<Tx> = node.chain.mempool_sample(c, POOL_SAMPLE).ok()?.iter().filter_map(|r| Tx::parse_with(r, &p.format).ok()).collect();
+    let by_id: std::collections::HashMap<arcade_chain::Hash256, &Tx> = txs.iter().map(|t| (t.txid, t)).collect();
+    let mut rated: Vec<(u64, u64)> = Vec::with_capacity(txs.len());
+    'tx: for t in &txs {
+        let mut ins = 0u64;
+        for i in &t.inputs {
+            let v = match node.chain.coin(p, &i.prevout).ok().flatten() {
+                Some(coin) => coin.value,
+                None => match by_id.get(&i.prevout.txid).and_then(|pt| pt.outputs.get(i.prevout.vout as usize)) {
+                    Some(o) => o.value,
+                    None => continue 'tx, // a parent outside the sample: its fee isn't known
+                },
+            };
+            ins = ins.saturating_add(v);
+        }
+        let outs: u64 = t.outputs.iter().map(|o| o.value).sum();
+        let vsize = if t.has_witness() { (t.encode_legacy().len() as u64 * 3 + t.raw.len() as u64).div_ceil(4) } else { t.raw.len() as u64 };
+        if ins < outs || vsize == 0 {
+            continue;
+        }
+        rated.push(((ins - outs) * 1_000 / vsize, vsize));
+    }
+    if rated.len() < POOL_LEAST {
+        return None;
+    }
+    let block = p.block_rules.as_ref().map_or(1_000_000, |r| (r.max_block_weight / 4).max(1)) as u64;
+    let fp = fee_policy(p);
+    Some(rate_at_block(&mut rated, bytes, block).clamp(fp.floor_per_kb, ceiling_per_kb(p)))
+}
+
+/// From a sample of the pool, (rate per kB, vsize) each: the rate where one block's worth of its best-paying
+/// transactions ends. `pool_bytes` is the whole pool's size (witness bytes counted in full, so a little over its vsize:
+/// the share a block takes comes out small, and the rate errs high). A pool that fits in one block: the median rate.
+pub(crate) fn rate_at_block(rated: &mut [(u64, u64)], pool_bytes: u64, block_vbytes: u64) -> u64 {
+    rated.sort_by(|a, b| b.0.cmp(&a.0));
+    let total: u64 = rated.iter().map(|r| r.1).sum();
+    let reach = if pool_bytes <= block_vbytes { total / 2 } else { (total as u128 * block_vbytes as u128 / pool_bytes.max(1) as u128) as u64 };
+    let mut sum = 0u64;
+    for (rate, vsize) in rated.iter() {
+        sum += vsize;
+        if sum >= reach.max(1) {
+            return *rate;
+        }
+    }
+    rated.last().map_or(0, |r| r.0)
 }
 
 /// Chains where the wallet receives at a native SegWit (bech32) address. DigiByte's "D..."
@@ -643,6 +740,25 @@ pub fn upgrade_blob(node: &Node, id: &arcade_arc::merkle::Hash, send: bool) -> R
 
 #[cfg(test)]
 mod tests {
+
+    /// Bitcoin's own fee rules (review of #137): 1 sat/vB floor, 10 sat/vB only as the fallback, 546-sat dust, and an
+    /// estimate never above 500 sat/vB; a pool's estimate is the rate where one block's worth of it ends.
+    #[test]
+    fn bitcoin_fees_follow_the_pool() {
+        let btc = arcade_chain::params::by_key("btc").unwrap();
+        let fp = super::fee_policy(btc);
+        assert_eq!((fp.floor_per_kb, fp.fallback_per_kb, fp.dust), (1_000, 10_000, 546));
+        assert_eq!(super::ceiling_per_kb(btc), 500_000);
+        let doge = arcade_chain::params::by_key("doge").unwrap();
+        assert_eq!(super::ceiling_per_kb(doge), crate::claims::FEE_PER_KB, "the Doge family as before");
+        // 10 transactions of 100 kvB at 1..=10 sat/vB (a 1 MvB pool) and room for 300 kvB a block: the top three.
+        let mut rated: Vec<(u64, u64)> = (1..=10).map(|r| (r * 1_000, 100_000)).collect();
+        assert_eq!(super::rate_at_block(&mut rated, 1_000_000, 300_000), 8_000);
+        // The same pool where it fits in a block: the median.
+        assert_eq!(super::rate_at_block(&mut rated, 1_000_000, 4_000_000), 6_000);
+        // A pool twice the sample's size (the sample read part of it): the block reaches half as deep into the sample.
+        assert_eq!(super::rate_at_block(&mut rated, 2_000_000, 300_000), 9_000);
+    }
 
     #[test]
     fn a_pegout_waits_its_maturity() {

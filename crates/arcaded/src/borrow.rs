@@ -2525,7 +2525,7 @@ pub fn fee_rate(node: &Node, p: &ChainParams) -> u64 {
     let fp = crate::coinsend::fee_policy(p);
     let fallback = fp.fallback_per_kb.max(fp.floor_per_kb);
     match call_any(node, p, json!([["estimatesmartfee", [6]]])) {
-        Ok((_, a)) => r(&a[0]).ok().and_then(|v| v["feerate"].as_f64()).filter(|f| *f > 0.0).map(|f| (f * 1e8) as u64).map(|s| s.clamp(fp.floor_per_kb, crate::claims::FEE_PER_KB.max(fallback))).unwrap_or(fallback),
+        Ok((_, a)) => r(&a[0]).ok().and_then(|v| v["feerate"].as_f64()).filter(|f| *f > 0.0).map(|f| (f * 1e8) as u64).map(|s| s.clamp(fp.floor_per_kb, crate::coinsend::ceiling_per_kb(p))).unwrap_or(fallback),
         Err(_) => fallback,
     }
 }

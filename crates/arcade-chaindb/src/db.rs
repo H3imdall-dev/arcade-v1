@@ -2656,6 +2656,19 @@ impl ChainDb {
             .collect())
     }
 
+    /// Up to `most` pooled transactions' raw bytes, in key (txid) order: a sample of the pool that costs at most `most`
+    /// copies however big the pool is (a fee estimate, arcaded coinsend::pool_rate).
+    pub fn mempool_sample(&self, c: u16, most: usize) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        self.store(c).read(|r| {
+            r.for_each_prefix(MEMPOOL, &k_chain(c), |_, v| {
+                out.push(v[8..].to_vec());
+                Ok(out.len() < most)
+            })
+        })?;
+        Ok(out)
+    }
+
     /// How many transactions are pooled for a chain, and their bytes (no copies made).
     pub fn mempool_size(&self, c: u16) -> Result<(u64, u64)> {
         let (mut n, mut bytes) = (0u64, 0u64);

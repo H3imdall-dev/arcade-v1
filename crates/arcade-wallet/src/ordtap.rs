@@ -70,7 +70,8 @@ pub fn postage_on(p: &ChainParams, to: &[u8]) -> u64 {
     }
 }
 
-/// The least fee rate a reveal is sized at: 1 litoshi a vbyte (chikun.market's lowest), per 1,000 vbytes.
+/// The least fee rate a reveal is sized at: 1 satoshi (litoshi) a vbyte, per 1,000 vbytes: chikun.market's lowest on
+/// Litecoin, and Bitcoin Core's minimum relay fee.
 pub const MIN_PER_KB: u64 = 1_000;
 const VERSION: i32 = 2;
 const SEQUENCE: u32 = 0xffff_ffff;

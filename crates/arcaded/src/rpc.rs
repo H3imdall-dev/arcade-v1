@@ -312,7 +312,14 @@ pub fn call_on(node: &Node, p: &'static arcade_chain::params::ChainParams, metho
             "relayfee": coins(crate::claims::FEE_PER_KB), "incrementalfee": coins(crate::claims::FEE_PER_KB),
         })),
         "estimatefee" | "estimatesmartfee" => {
-            let rate = if arc { crate::coinsend::fee_policy(p).fallback_per_kb } else { crate::claims::FEE_PER_KB };
+            // Bitcoin: what this arcade's own pool of it says (else Core's fallback), never the Doge family's 0.01 a kB,
+            // which a borrower would pay (review of #137).
+            let rate = if arc || matches!(p.key, "btc" | "btctest") {
+                let fp = crate::coinsend::fee_policy(p);
+                if arc { fp.fallback_per_kb } else { crate::coinsend::pool_rate(node, p).unwrap_or(fp.fallback_per_kb) }
+            } else {
+                crate::claims::FEE_PER_KB
+            };
             Ok(if method == "estimatefee" { json!(coins(rate)) } else { json!({"feerate": coins(rate), "blocks": 2}) })
         }
         "decoderawtransaction" => {

@@ -23,10 +23,12 @@
 //! sends, which only ever spend free coins, among them).
 //!
 //! Chains without ord inscriptions (`ord_start` None) are not checked, except those where
-//! inscriptions are known to be made but this arcade keeps no ord index for them yet (Bitcoin's
-//! ordinals, Bellinals, Luckinals, Junkcoin and Kotia inscriptions: [`unread_by_ord`]): there
-//! every coin is unknown, so small ones stay out of sends (on Bitcoin up to 10,000 satoshis,
-//! ord's postage) and a send's preview says its coins could not be checked.
+//! inscriptions are known to be made but no ord index here reads them (Kotia: [`unread_by_ord`]):
+//! there every coin is unknown, so small ones stay out of sends and a send's preview says its
+//! coins could not be checked. On Bitcoin a coin nobody can check is held back up to 10,000
+//! satoshis (ord's postage). Bellscoin and Junkcoin have an ord index that reads one of their two
+//! envelope kinds: there a coin the index finds an inscription on is held, and every other coin
+//! is unknown, as above ([`half_read`]).
 //!
 //! **.arcade items** (ARCADE testnet: arcade_ledger::arcnames) are held the same way: a name sits on a coin, and
 //! spending that coin as money gives the name to whoever is paid first, or to nobody. Review of PR 98 (2026-12-06):
@@ -65,6 +67,16 @@ pub const BTC_POSTAGE_MAX: u64 = 10_000;
 /// unknown. Once a chain gets its ord index (`ord_start`), the ordinary rules apply.
 pub fn unread_by_ord(p: &ChainParams) -> bool {
     ord::ord_start(p).is_none() && matches!(p.key, "btc" | "bel" | "lky" | "jkc" | "kot")
+}
+
+/// Chains whose inscriptions come in two envelope kinds while the ord index here reads only one (review of #137,
+/// 2026-12-14): Bellscoin's index reads the Doginals (scriptSig) envelope, but Bellscoin has SegWit and Taproot from
+/// 144,000 and may carry ord's witness envelope too; Junkcoin's reads ord's witness envelope from Taproot (1,155,000),
+/// but Doginals-style Junkinals may sit on older coins. There an index's "carries one" is believed, its "carries none"
+/// is not: such a coin counts as unknown, so a small one (0.01 or less) stays out of sends and a bigger one goes with
+/// a grey caution, as on a chain nobody reads ([`unread_by_ord`]). Nor does this arcade vouch for those coins to others.
+pub fn half_read(p: &ChainParams) -> bool {
+    matches!(p.key, "bel" | "jkc")
 }
 
 /// The biggest coin that may carry an inscription unseen on `p` (see [`free_to_spend_on`]).
@@ -415,8 +427,9 @@ pub fn answer(node: &Node, p: &ChainParams, req: &Value) -> Result<Value, String
                     on.insert(s.to_string(), json!(list.into_iter().map(|(id, offset, n)| json!({"id": id, "offset": offset, "number": n})).collect::<Vec<_>>()));
                 }
             }
-            Held::No => free.push(s),
-            Held::Unknown => {}
+            // (Where only one envelope kind is read, this arcade vouches for no coin: see [`half_read`].)
+            Held::No if !half_read(p) => free.push(s),
+            Held::No | Held::Unknown => {}
         }
     }
     Ok(json!({"held": held, "free": free, "on": on}))
@@ -807,6 +820,12 @@ pub(crate) fn ord_verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo])
         ask_mesh(node, p, &ask);
         from_heard(&mut verdicts);
     }
+    // Only one of the chain's envelope kinds is read: "none" isn't known (see [`half_read`]).
+    if half_read(p) {
+        for v in verdicts.iter_mut().filter(|v| **v == Held::No) {
+            *v = Held::Unknown;
+        }
+    }
     verdicts
 }
 
@@ -833,6 +852,12 @@ fn ord_caution(node: &Node, p: &ChainParams, spent: &[OutPoint]) -> Option<Value
         return Some(crate::shares::caution(
             Trust::Grey,
             &format!("This arcade can't check {} coins for inscriptions yet; coins small enough to carry one are kept out, and these are bigger. If this wallet holds inscriptions on {}, double-check before sending.", p.name, p.name),
+        ));
+    }
+    if half_read(p) && !spent.is_empty() {
+        return Some(crate::shares::caution(
+            Trust::Grey,
+            &format!("This arcade reads only one of the two ways inscriptions are written on {}, so it can't be sure these coins carry none; coins small enough to carry one are kept out, and these are bigger. If this wallet holds inscriptions on {}, double-check before sending.", p.name, p.name),
         ));
     }
     let start = ord::ord_start(p)?;
@@ -934,6 +959,18 @@ mod tests {
         // Asked by another arcade: nothing vouched free.
         let a = answer(&t.node, bel, &json!({"outpoints": [format!("{}:0", arcade_chain::Hash256([7; 32]))]})).unwrap();
         assert_eq!(a["free"], json!([]));
+        // Bellscoin and Junkcoin: their ord index reads one envelope kind of two (review of #137), so small coins stay
+        // out of sends and bigger ones go with a grey caution that says why; Luckycoin (Doginals only) doesn't.
+        for k in ["bel", "jkc"] {
+            let c = arcade_chain::params::by_key(k).unwrap();
+            assert!(half_read(c), "{k}");
+            assert!(keep_free(&t.node, c, vec![coin(4, POSTAGE_MAX)]).is_empty(), "{k}: a small coin stays out");
+            assert_eq!(keep_free(&t.node, c, vec![coin(5, POSTAGE_MAX + 1)]).len(), 1, "{k}");
+            let n = caution(&t.node, c, &[coin(5, POSTAGE_MAX + 1).outpoint]).expect("a caution");
+            assert_eq!(n["level"], "grey");
+            assert!(n["note"].as_str().unwrap().contains("only one of the two ways"), "{n}");
+        }
+        assert!(!half_read(arcade_chain::params::by_key("lky").unwrap()) && !half_read(&DOGECOIN_MAIN));
     }
 
     #[test]

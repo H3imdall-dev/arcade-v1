@@ -335,7 +335,7 @@ const INSC = (() => {
     if (st.chain === "arctest") { drawArcade(box); return; }
     const have = await chainsHere();
     if (!have.length) {
-      box.replaceChildren(h("p", { class: "note warn" }, "No chain that takes ord inscriptions from here is installed or borrowed. Add Dogecoin, Pepecoin, DigiByte, Flopcoin, Wojakcoin, Shibacoin or Litecoin under Chains & Coins."));
+      box.replaceChildren(h("p", { class: "note warn" }, "No chain that takes ord inscriptions from here is installed or borrowed. Add Dogecoin, Pepecoin, DigiByte, Flopcoin, Wojakcoin, Shibacoin, Bellscoin, Luckycoin, Litecoin, Bitcoin or Junkcoin under Chains & Coins."));
       return;
     }
     // The picked coin takes no inscriptions from here (Bitcoin, ARCADE, a chain not installed or borrowed): say so, and offer the ones that do.

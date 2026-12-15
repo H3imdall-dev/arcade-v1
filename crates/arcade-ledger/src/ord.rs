@@ -120,20 +120,14 @@ pub fn jubilee(p: &ChainParams) -> u32 {
     }
 }
 
-/// The coinbase's subsidy as the Ord-kind index places sats in it. Junkcoin's schedule isn't Litecoin's: there it is
-/// what the coinbase pays out less the block's fees (the same number whenever the miner claims the whole subsidy).
-fn reward_of(p: &ChainParams, height: u32, block_txs: &[Tx], prevouts: &[Vec<Prevout>]) -> u64 {
-    if p.net != "jkc" {
-        return subsidy(p, height);
+/// The coinbase's subsidy as the Ord-kind index places sats in it. Junkcoin's schedule isn't Litecoin's: a reward table
+/// by height with deterministic draws (Junkcoin Core's GetBlockSubsidy, arcade_chain::altcoins::junkcoin_subsidy), the
+/// same whatever the block's transactions and fees are.
+fn reward_of(p: &ChainParams, height: u32) -> u64 {
+    if p.net == "jkc" {
+        return arcade_chain::altcoins::junkcoin_subsidy(height);
     }
-    let paid: u64 = block_txs.iter().filter(|t| t.is_coinbase()).flat_map(|t| t.outputs.iter()).map(|o| o.value).sum();
-    let fees: u64 = block_txs
-        .iter()
-        .zip(prevouts.iter())
-        .filter(|(t, _)| !t.is_coinbase())
-        .map(|(t, ins)| ins.iter().map(|i| i.value).sum::<u64>().saturating_sub(t.outputs.iter().map(|o| o.value).sum()))
-        .sum();
-    paid.saturating_sub(fees)
+    subsidy(p, height)
 }
 
 /// A Bitcoin-kind chain's block subsidy (what a block's coinbase may claim before fees): 50 coins, halved every
@@ -640,7 +634,7 @@ impl OrdIndexer {
         let mut moves = String::new();
         // The coinbase's own value space: the subsidy first, then each transaction's fee in turn; inscriptions that
         // go to a fee wait here (ord's `self.flotsam`) for the coinbase, read after every other transaction.
-        let mut reward = reward_of(p, height, block_txs, prevouts);
+        let mut reward = reward_of(p, height);
         let mut to_coinbase: Vec<Flot> = Vec::new();
         for (pos, tx) in block_txs.iter().enumerate() {
             if tx.is_coinbase() {

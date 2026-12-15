@@ -158,12 +158,19 @@ fn rates(p: &ChainParams) -> (u64, u64) {
     (if taproot(p) { rate.max(arcade_wallet::ordtap::MIN_PER_KB) } else { rate }, fp.dust)
 }
 
-/// [`rates`], except that Litecoin borrowed here pays what its lenders estimate (as a send does, and as chikun.market
-/// takes the network's recommended rate), never under 1 litoshi a vbyte.
+/// [`rates`], except that a Taproot chain (Litecoin, Bitcoin, Junkcoin) pays what the network asks now, never under 1
+/// satoshi a vbyte: borrowed, what its lenders estimate (as a send does, and as chikun.market takes the network's
+/// recommended rate); installed, what this arcade's own pool of that chain says (crate::coinsend::pool_rate), the
+/// chain's fallback rate only when the pool gives no estimate (review of #137: Bitcoin paid a fixed 20 sat/vB).
 fn rates_at(node: &Node, p: &ChainParams) -> (u64, u64) {
     let (rate, dust) = rates(p);
     if taproot(p) && crate::borrow::is_borrowed(p.key) {
         return (crate::borrow::fee_rate(node, p).max(arcade_wallet::ordtap::MIN_PER_KB), dust);
+    }
+    if taproot(p) {
+        if let Some(r) = crate::coinsend::pool_rate(node, p) {
+            return (r.max(arcade_wallet::ordtap::MIN_PER_KB), dust);
+        }
     }
     (rate, dust)
 }
@@ -326,7 +333,8 @@ fn quote_tap(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) 
     // The commit: two coins in (Legacy at their largest), the lock (P2TR) and the change out.
     let commit = arcade_wallet::tx::fee_for_size(p, 10 + 2 * 148 + 43 + 34, per_kb);
     let fee = commit + reveal;
-    // To this wallet's Legacy address unless asked otherwise: Litecoin's dust limit there, 5,460 litoshis.
+    // To this wallet's Legacy address unless asked otherwise: the chain's postage there (ord's 10,000 sats on Bitcoin; on
+    // Litecoin and Junkcoin their dust limit, 5,460).
     let postage = ordtap::postage_on(p, &[0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac]);
     Ok(json!({
         "chain": p.key,
