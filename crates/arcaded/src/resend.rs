@@ -67,6 +67,14 @@ pub fn again(node: &Node, raw: &[u8]) {
 /// the home chain's into the outbox, another chain's to its own peers. Called by the home chain's
 /// sync loop each round. Returns how many went.
 pub fn due(node: &Node, now: u64) -> usize {
+    due_at_most(node, now, PER_PASS)
+}
+
+/// How many remembered transactions go again in one round at most (a few inscriptions' pools, each held to the
+/// chain's 25-deep mempool chain).
+const PER_PASS: usize = 100;
+
+fn due_at_most(node: &Node, now: u64, most: usize) -> usize {
     let _rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = load(node);
     if m.is_empty() {
@@ -90,15 +98,19 @@ pub fn due(node: &Node, now: u64) -> usize {
             continue;
         };
         let home = p.chain_no == node.params.chain_no;
-        let in_block = node.chain.tx_raw(p, &txid).ok().flatten().is_some();
+        // The pool first: a row it no longer holds is forgotten without a block lookup. Then the tx index tables
+        // only (never the index files), as the mempool's own "in a block yet" checks do: asked every round, for
+        // every row, on a Dogecoin-sized chain too.
         let pooled = node.chain.mempool_tx(p.chain_no, &txid).ok().flatten();
+        let in_block = pooled.is_some() && node.chain.tx_raw_tables(p, &txid).ok().flatten().is_some();
         if in_block || pooled.is_none() || now.saturating_sub(first) > GIVE_UP || (!home && crate::borrow::is_borrowed(p.key)) {
             m.remove(&id);
             changed = true;
             continue;
         }
         let wait = if last == first { FIRST } else { EVERY };
-        if now.saturating_sub(last) >= wait {
+        // At most `most` a pass, oldest first: the rest are still due next round (seconds later), after their parents.
+        if sent < most && now.saturating_sub(last) >= wait {
             let raw = pooled.unwrap();
             if home {
                 node.tx_outbox.lock().unwrap().push(raw);
@@ -221,6 +233,20 @@ mod tests {
         let mut rows: Vec<(String, u64, u64)> = load(&t.node).iter().map(|(k, v)| (k.clone(), v["first"].as_u64().unwrap(), v["n"].as_u64().unwrap())).collect();
         rows.sort_by_key(|r| (r.1, r.2));
         assert_eq!(rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>(), vec![first.txid.to_hex(), second.txid.to_hex()]);
+    }
+
+    /// Past the most a pass, a due row waits for the next round, kept and still due.
+    #[test]
+    fn a_pass_sends_at_most_its_share() {
+        let (t, tx) = pooled_spend();
+        assert!(crate::mempoolshare::add(&t.node, t.p, &tx));
+        send(&t.node, t.p, &tx);
+        let first = load(&t.node)[&tx.txid.to_hex()]["first"].as_u64().unwrap();
+        t.node.tx_outbox.lock().unwrap().clear();
+        assert_eq!(due_at_most(&t.node, first + FIRST, 0), 0);
+        assert!(t.node.tx_outbox.lock().unwrap().is_empty());
+        assert_eq!(waiting(&t.node), 1, "kept");
+        assert_eq!(due(&t.node, first + FIRST), 1, "and due the next round");
     }
 
     #[test]
