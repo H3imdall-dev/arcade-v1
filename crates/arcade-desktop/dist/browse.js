@@ -408,7 +408,7 @@
     f.addEventListener("load", () => {
       if (!f.isConnected) return;
       loadedAt = Date.now();
-      if (++loads > 1) { pageSite = null; shownPath = null; dropProposal(); }
+      if (++loads > 1) { pageSite = null; shownPath = null; dropProposal(); if (askCard) { askCard.remove(); askCard = null; } }
     });
     return f;
   }
@@ -443,7 +443,7 @@
           h("b", {}, c.chain_key || c.chain), h("span", { class: "faint mono" }, " held by " + shortId(c.holder || "")), lookedUp(c.looked_up_by)))));
       return;
     }
-    pageSite = r.name ? { name: r.name, chain: ck || "" } : null;
+    pageSite = r.name ? { name: r.name, chain: ck || "", holder: r.holder || "" } : null;
     if (r.name) curatorIndex().then((ix) => {
       const x = ix && (ix.excluded || []).find((e) => e.name === r.name && (!e.chain || e.chain === ck));
       if (!x || stale()) return;
@@ -1103,27 +1103,39 @@
       const key = siteKey();
       if (!key) return replyAsk(src, seq, false, "only a site (a name) may connect, not a bare inscription");
       if (!chain) return replyAsk(src, seq, false, "chain required");
-      const known = perms[key]?.chains?.[chain];
+      // Remembered for the name while the same address holds it (review of #138): a name that changed hands asks again.
+      const holder = pageSite.holder || "";
+      const known = holder && perms[key]?.holder === holder ? perms[key]?.chains?.[chain] : null;
       if (known) return replyAsk(src, seq, true, { address: known, chain });
       if (askCard && askCard.isConnected) return replyAsk(src, seq, false, "busy");
-      return connectCard(src, seq, key, chain);
+      return connectCard(src, seq, key, chain, holder);
     }
     replyAsk(src, seq, false, "unknown op");
   }
-  function connectCard(src, seq, key, chain) {
+  function connectCard(src, seq, key, chain, holder) {
     const card = h("div", { class: "b-mint b-prop" }, h("h4", {}, "The page asks to see your address"),
       h("p", {}, h("b", {}, key), ` wants this wallet's address on ${chain}. It can then show your coins and ask for payments, each of which you still review here.`));
     const yes = h("button", { class: "primary", disabled: true }, "Allow");
     const no = h("button", {}, "Deny");
     const close = () => { card.remove(); askCard = null; };
     no.onclick = () => { close(); replyAsk(src, seq, false, "declined"); };
+    // Only while this card is the one up for the site it was asked for: the frame going to another page, or the
+    // Browser to another address, takes the card down (and pageSite with it), and nothing is answered.
+    const current = () => askCard === card && card.isConnected && siteKey() === key;
     yes.onclick = async () => {
+      if (!current()) return;
+      yes.disabled = no.disabled = true;
       let addr = "";
       try { const keys = (await api("wallet.keys", { chain })) || []; addr = (keys[0] && keys[0].address) || ""; } catch { /* none */ }
+      if (!current()) return;
       close();
       if (!addr) return replyAsk(src, seq, false, `this wallet has no ${chain} address`);
-      perms[key] = { chains: { ...(perms[key]?.chains || {}), [chain]: addr }, at: Date.now() };
-      save(PERMS, perms);
+      // Remembered with the name's holder only when it is known; else asked again next time.
+      if (holder) {
+        const same = perms[key]?.holder === holder;
+        perms[key] = { chains: { ...(same ? perms[key].chains || {} : {}), [chain]: addr }, holder, at: Date.now() };
+        save(PERMS, perms);
+      }
       replyAsk(src, seq, true, { address: addr, chain });
     };
     // As with payments: Allow wakes a second after the card shows, so no click aimed at the page lands on it.
