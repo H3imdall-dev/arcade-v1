@@ -22,7 +22,7 @@ use base64::Engine as _;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The newest inscriptions, read live on every ask.
 const TAIL: u64 = 4096;
@@ -1950,6 +1950,37 @@ pub fn mx_check(node: &Node, id: &str) -> Value {
     out
 }
 
+/// An inscription being looked up on the mesh here ([`content_at`]): while one is, another lookup of it waits (at most
+/// MESH_RAW_SECS and a little more, then goes on anyway).
+struct OneAtATime(String);
+
+fn busy() -> &'static (Mutex<HashSet<String>>, std::sync::Condvar) {
+    static B: std::sync::OnceLock<(Mutex<HashSet<String>>, std::sync::Condvar)> = std::sync::OnceLock::new();
+    B.get_or_init(Default::default)
+}
+
+impl OneAtATime {
+    fn take(id: &str) -> OneAtATime {
+        let (m, cv) = busy();
+        let until = Instant::now() + Duration::from_secs(MESH_RAW_SECS + 30);
+        let mut g = m.lock().unwrap();
+        while g.contains(id) {
+            let Some(left) = until.checked_duration_since(Instant::now()) else { break };
+            g = cv.wait_timeout(g, left).unwrap().0;
+        }
+        g.insert(id.to_string());
+        OneAtATime(id.to_string())
+    }
+}
+
+impl Drop for OneAtATime {
+    fn drop(&mut self) {
+        let (m, cv) = busy();
+        m.lock().unwrap().remove(&self.0);
+        cv.notify_all();
+    }
+}
+
 fn content_at(node: &Node, id: &str, ask: bool, depth: u32) -> Option<(String, Vec<u8>, Vouched)> {
     let id = id.to_lowercase();
     if !sites::is_inscription_id(&id) {
@@ -1970,6 +2001,21 @@ fn content_at(node: &Node, id: &str, ask: bool, depth: u32) -> Option<(String, V
     if let Some((ct, b)) = kept_piece(node, &id) {
         used(&id, None);
         return Some((ct, b, Vouched::Chain));
+    }
+    // Asked of the mesh: one lookup per inscription at a time (a page's files, or several frames, asking for the same
+    // big inscription at once would each rebuild it); the others wait for it and take what it kept.
+    let _one = (ask && depth == 0).then(|| OneAtATime::take(&id));
+    if _one.is_some() {
+        if let Some((ct, b)) = KEPT.lock().unwrap().as_ref().and_then(|k| k.1.get(&id).cloned()) {
+            used(&id, None);
+            return Some((ct, b, Vouched::Chain));
+        }
+        if let Some((at, ct, b, n)) = SAID.lock().unwrap().as_ref().and_then(|k| k.1.get(&id).cloned()) {
+            if at.elapsed().as_secs() < SAID_SECS {
+                used(&id, None);
+                return Some((ct, b, Vouched::Holders(n)));
+            }
+        }
     }
     let here = keeps(node, "ord");
     let mut from: Option<&'static ChainParams> = None;
@@ -2086,22 +2132,98 @@ fn raw_tx_checked(p: &ChainParams, want: &arcade_chain::Hash256, hex_tx: &Value)
     arcade_chain::Tx::parse_with(&raw, &p.format).ok().filter(|t| t.txid == *want)
 }
 
+/// explorer.raw_txs asks all mesh rebuilds here may make together per MESH_RAW_WINDOW (each at most RAW_TXS_MOST
+/// transactions and about RAW_TXS_BYTES): a 5 MB Doginal is about 55 asks, a 256 kB page 3. A page, a light client's
+/// question or a Browser frame can't make this arcade ask the mesh for more than this, however many it sends.
+const MESH_RAW_ASKS: u32 = 240;
+const MESH_RAW_WINDOW: Duration = Duration::from_secs(60);
+/// One rebuild's transactions from the mesh: at most this long in all.
+const MESH_RAW_SECS: u64 = 120;
+/// A rebuild that failed isn't tried again for this long (content_at asks each record it gets, compared() three more).
+const MESH_RAW_FAILED_SECS: u64 = 60;
+
+/// `n` explorer.raw_txs asks from the shared allowance, all or none.
+fn mesh_raw_turns(n: u32) -> bool {
+    static W: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    let mut g = W.lock().unwrap();
+    let w = g.get_or_insert_with(|| (Instant::now(), 0));
+    if w.0.elapsed() >= MESH_RAW_WINDOW {
+        *w = (Instant::now(), 0);
+    }
+    if w.1 + n > MESH_RAW_ASKS {
+        return false;
+    }
+    w.1 += n;
+    true
+}
+
 /// `txids` of chain `p` from an arcade on the mesh keeping it, RAW_TXS_MOST at a time, each checked against its txid.
-/// None when any can't be had or doesn't match.
+/// None when any can't be had or doesn't match, when the shared allowance can't cover it, or past MESH_RAW_SECS.
+/// Answers aren't kept by mesh_ask's cache (they are big); the rebuilt inscription is kept by content_at.
 fn mesh_raw_txs(node: &Node, p: &'static ChainParams, txids: &[arcade_chain::Hash256]) -> Option<HashMap<arcade_chain::Hash256, arcade_chain::Tx>> {
-    let mut out = HashMap::new();
-    for part in txids.chunks(crate::explorer::RAW_TXS_MOST) {
-        let ids: Vec<String> = part.iter().map(|t| t.to_hex()).collect();
-        let (v, _) = crate::explorer::mesh_ask(node, p, "", "explorer.raw_txs", &json!({"chain": p.key, "txids": ids, "local": true})).ok()?;
-        let txs = v["txs"].as_array()?;
-        if txs.len() != part.len() {
+    use sha2::Digest;
+    static FAILED: Mutex<Option<HashMap<[u8; 32], Instant>>> = Mutex::new(None);
+    let mut k = sha2::Sha256::new();
+    k.update(p.key.as_bytes());
+    for t in txids {
+        k.update(t.to_hex().as_bytes());
+    }
+    let key: [u8; 32] = k.finalize().into();
+    {
+        let mut g = FAILED.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        m.retain(|_, at| at.elapsed().as_secs() < MESH_RAW_FAILED_SECS);
+        if m.contains_key(&key) {
             return None;
         }
+    }
+    let failed = || {
+        let mut g = FAILED.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() < 10_000 {
+            m.insert(key, Instant::now());
+        }
+        None
+    };
+    // The asks it needs when every answer is whole; an answer cut by size takes another turn as it goes.
+    if !mesh_raw_turns(txids.len().div_ceil(crate::explorer::RAW_TXS_MOST) as u32) {
+        return None;
+    }
+    let until = Instant::now() + Duration::from_secs(MESH_RAW_SECS);
+    let got = raw_txs_by(p, txids, until, |ids| crate::shares::ask_explorer(node, p, "", "explorer.raw_txs", &json!({"chain": p.key, "txids": ids, "local": true})).map(|(v, _)| v));
+    match got {
+        Ok(m) => Some(m),
+        Err(true) => failed(),
+        Err(false) => None,
+    }
+}
+
+/// [`mesh_raw_txs`]'s asks (`ask`: one explorer.raw_txs, by txids): all of `txids` each checked, else Err(true) (a
+/// failure worth remembering) or Err(false) (the shared allowance ran out).
+fn raw_txs_by(p: &ChainParams, txids: &[arcade_chain::Hash256], until: Instant, mut ask: impl FnMut(Vec<String>) -> Result<Value, String>) -> Result<HashMap<arcade_chain::Hash256, arcade_chain::Tx>, bool> {
+    let mut out = HashMap::new();
+    let mut rest = txids;
+    while !rest.is_empty() {
+        if Instant::now() > until {
+            return Err(true);
+        }
+        let part = &rest[..rest.len().min(crate::explorer::RAW_TXS_MOST)];
+        let v = ask(part.iter().map(|t| t.to_hex()).collect()).map_err(|_| true)?;
+        let txs = v["txs"].as_array().ok_or(true)?;
+        // In the order asked: all of them, or (`more`, cut by size) at least one; never more than asked.
+        if txs.is_empty() || txs.len() > part.len() || (txs.len() < part.len() && v["more"] != true) {
+            return Err(true);
+        }
         for (want, got) in part.iter().zip(txs) {
-            out.insert(*want, raw_tx_checked(p, want, &got["hex"])?);
+            out.insert(*want, raw_tx_checked(p, want, &got["hex"]).ok_or(true)?);
+        }
+        rest = &rest[txs.len()..];
+        // A cut answer: the next ask of this part wasn't counted up front.
+        if txs.len() < part.len() && !mesh_raw_turns(1) {
+            return Err(false);
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// An inscription's (content type, bytes) read from its own transactions, which another arcade's
@@ -2193,6 +2315,51 @@ mod tests {
         assert!(raw_tx_checked(t.p, &t.spend.txid, &json!("00ff")).is_none());
         assert!(raw_tx_checked(t.p, &t.spend.txid, &json!("not hex")).is_none());
         assert!(raw_tx_checked(t.p, &t.spend.txid, &Value::Null).is_none());
+    }
+
+    /// Rebuilds from the mesh share one allowance of asks, taken all or none (a 5 MB Doginal's ~55 asks fit; more than
+    /// the whole allowance never does), and one inscription is looked up on the mesh by one caller at a time.
+    #[test]
+    fn mesh_rebuilds_are_bounded() {
+        assert!(!mesh_raw_turns(MESH_RAW_ASKS + 1), "more than the whole allowance");
+        assert!(5_000_000usize.div_ceil(1_430).div_ceil(crate::explorer::RAW_TXS_MOST) as u32 <= MESH_RAW_ASKS / 4);
+        let id = format!("{}i9", "cd".repeat(32));
+        let first = OneAtATime::take(&id);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id2 = id.clone();
+        let h = std::thread::spawn(move || {
+            let _second = OneAtATime::take(&id2);
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "waits while the first looks it up");
+        drop(first);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "goes on once it is done");
+        h.join().unwrap();
+    }
+
+    /// Transactions from the mesh by explorer.raw_txs: an answer cut by size (`more`) is asked on from where it stopped;
+    /// a short answer that doesn't say so, an empty one, one with more than asked, or another transaction's bytes fail.
+    #[test]
+    fn raw_txs_from_the_mesh_follow_cut_answers() {
+        use crate::sitesvc::tests::setup;
+        let t = setup();
+        let ids = [t.spend.txid, t.cb1.txid];
+        let hex_of = |h: &str| if h == t.spend.txid.to_hex() { hex::encode(&t.spend.raw) } else { hex::encode(&t.cb1.raw) };
+        let later = Instant::now() + Duration::from_secs(5);
+        let mut asked: Vec<usize> = Vec::new();
+        let got = raw_txs_by(t.p, &ids, later, |ids| {
+            asked.push(ids.len());
+            Ok(json!({"txs": [{"txid": ids[0], "hex": hex_of(&ids[0])}], "more": ids.len() > 1}))
+        })
+        .unwrap();
+        assert_eq!((got.len(), asked), (2, vec![2, 1]));
+        let one = |v: Value| raw_txs_by(t.p, &ids, later, move |_| Ok(v.clone())).err();
+        assert_eq!(one(json!({"txs": [{"hex": hex::encode(&t.spend.raw)}]})), Some(true), "short, without more");
+        assert_eq!(one(json!({"txs": [], "more": true})), Some(true), "empty");
+        assert_eq!(one(json!({"txs": [{"hex": hex::encode(&t.cb1.raw)}, {"hex": hex::encode(&t.spend.raw)}]})), Some(true), "swapped");
+        let all = json!({"txs": [{"hex": hex::encode(&t.spend.raw)}, {"hex": hex::encode(&t.cb1.raw)}, {"hex": "00"}]});
+        assert_eq!(one(all), Some(true), "more than asked");
+        assert!(raw_txs_by(t.p, &ids, Instant::now() - Duration::from_secs(1), |_| unreachable!()).is_err(), "past its time");
     }
 
     /// A chain's own copy only, unless asked to read over the mesh (a coin chain not kept here): the library shelf and
