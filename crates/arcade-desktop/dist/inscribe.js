@@ -6,7 +6,8 @@
 //                     each checked), DRC-20 (deploy, mint, transfer) and Dunes (etch, mint) on Dogecoin, Token on the
 //                     other chains, Collection, Website or app, Library, Post;
 //   Jobs              inscriptions still going out (or retrying, or refused) or not all in blocks yet, with Stop;
-//   My inscriptions   everything inscribed from here, with a picture once a block holds it;
+//   My inscriptions   everything inscribed from here, in the Wallet's tabs: NFTs (with a picture once a block holds it),
+//                     Tokens (totals, a row a ticker), Names, Other inscriptions;
 //   Feed              D:// posts on the coin's feed: DogeFeed, DigiFeed, PepeFeed, FlopFeed, WojakFeed, ShibaFeed (write,
 //                     like, reply, tip; each costed first).
 // All four follow the coin picked at the top of the window (as the Wallet and Explorer do): the chain inscribed on, and
@@ -2224,50 +2225,142 @@ const INSC = (() => {
       pager());
   }
 
+  // My inscriptions, sorted as the Wallet sorts what it holds (NFTs, Tokens, Names, Other inscriptions), each tab with its
+  // count. Tokens are totals, a row a ticker (how many mints, how much), never a card for every mint.
+  const MINE_TABS = [["nfts", "NFTs"], ["tokens", "Tokens"], ["names", "Names"], ["other", "Other inscriptions"]];
+  const MINE_EMPTY = { nfts: "No pictures or pages inscribed from here yet.", tokens: "No token deploys, mints or transfers inscribed from here yet.",
+    names: "No names claimed from here yet.", other: "Nothing else inscribed from here yet." };
+  const textOf = (j) => (typeof j.text === "string" ? j.text : st.texts.get(j.id));
+  // A name claimed as plain text (name.doge) or as a name record ({"p":"dns","op":"reg","name":"name.doge"}).
+  const nameIn = (text) => {
+    const n = nameOfText(text);
+    if (n) return n;
+    try { const o = JSON.parse(text); return o && /^reg(ister)?$/i.test(o.op) && !/-20$/i.test(o.p) ? nameOfText(o.name) : null; } catch { return null; }
+  };
+  const mineKind = (j) => {
+    const t = textOf(j);
+    if (t !== undefined && tokenOfText(t)) return "tokens";
+    if (t !== undefined && nameIn(t)) return "names";
+    return /^(image\/|text\/html)/i.test(j.content_type || "") ? "nfts" : "other";
+  };
+  // Token amounts are decimal strings of any size: added as whole numbers of 18 decimals.
+  const ONE18 = 10n ** 18n;
+  const dec18 = (v) => { const m = /^(\d{1,40})(?:\.(\d{1,18}))?$/.exec(String(v ?? "").trim()); return m ? BigInt(m[1]) * ONE18 + BigInt((m[2] || "").padEnd(18, "0")) : 0n; };
+  const show18 = (n) => { const f = (n % ONE18).toString().padStart(18, "0").replace(/0+$/, ""); return (n / ONE18).toLocaleString() + (f ? "." + f : ""); };
+  const many = (n, one, more) => `${n.toLocaleString()} ${n === 1 ? one : more || one + "s"}`;
+
   let mineSig = "";
   async function drawMine() {
-    const box = $("insc-v-mine");
-    const all = await mine();
-    if (!all.length) { mineSig = ""; box.replaceChildren(h("p", { class: "insc-hint" }, `Nothing inscribed on ${pickedName()} from here yet. Pick another coin at the top to see its inscriptions.`)); return; }
-    const badge = { confirmed: "inscribed", sent: "sent", waiting: "going out", retrying: "retrying", refused: "refused: stop it under Jobs", stopped: "stopped" };
-    // A picture this arcade's own ord index doesn't hold yet (still being built, or not kept) came from an arcade keeping it.
-    // The 4-second tick: drawn again only when something on the cards changed, so a card being hovered or focused
-    // doesn't flicker and "Copied" stays.
-    const sig = st.chain + "|" + st.mesh + "|" + all.map((j) => [j.id, j.state, j.sent, j.name, st.pics.get(j.id) ? 1 : 0, st.texts.has(j.id) ? 1 : 0].join(":")).join(",");
-    if (sig === mineSig && box.querySelector(".insc-art")) return;
+    const box = $("insc-v-mine"), chain = st.chain;
+    const rows = await mine(true);
+    if (st.chain !== chain || st.view !== "mine") return;
+    // One stopped was never inscribed: it stays under Jobs, Completed jobs.
+    const all = rows.filter((j) => j.state !== "stopped"), stopped = rows.length - all.length;
+    if (!rows.length) { mineSig = ""; box.replaceChildren(h("p", { class: "insc-hint" }, `Nothing inscribed on ${pickedName()} from here yet. Pick another coin at the top to see its inscriptions.`)); return; }
+    // A small text this arcade didn't give (an older one, or one it no longer keeps): read from the chain.
+    for (const j of all) if (textOf(j) === undefined && /^(text\/plain|application\/json)/.test(j.content_type || "") && Number(j.bytes || 0) <= 1000 && revealed(j)) loadText(j);
+    const by = { nfts: [], tokens: [], names: [], other: [] };
+    for (const j of all) by[mineKind(j)].push(j);
+    const tab = st.mineTab || MINE_TABS.map((t) => t[0]).find((k) => by[k].length) || "nfts";
+    // The 4-second tick: drawn again only when something shown changed, so a card being hovered or focused doesn't
+    // flicker and "Copied" stays.
+    const sig = [chain, tab, st.mesh, stopped, MINE_TABS.map(([k]) => by[k].length)].join("|") + "|" + by[tab].map((j) => [j.id, j.state, j.sent, j.name, st.pics.get(j.id) ? 1 : 0].join(":")).join(",");
+    if (sig === mineSig && box.querySelector(".insc-mine")) return;
     mineSig = sig;
-    const note = st.mesh ? h("p", { class: "insc-hint" }, "Some pictures here come from other arcades on the mesh: this arcade's own inscription index doesn't hold them yet (still being built, or not kept here).") : "";
-    // Each card is the art alone, edge to edge; its details and buttons come up over it on hover (or keyboard focus):
-    // the state, the name, the chain and size, the inscription id on a line of its own, then Copy and View on explorer.
-    box.replaceChildren(note, h("div", { class: "insc-grid insc-art" }, ...all.map((j) => {
-      const pic = st.pics.get(j.id) || own[j.id];
-      // A name or a token: its card face (common.js textCard) from its text, read once it is on chain.
-      const isText = String(j.content_type || "").startsWith("text/plain") && Number(j.bytes || 0) <= 1000;
-      const face = isText ? (st.texts.has(j.id) ? textCard(st.texts.get(j.id)) : null) : null;
-      if (isText && !st.texts.has(j.id) && revealed(j)) loadText(j);
-      const img = face || (pic ? h("img", { src: pic, alt: j.name || "inscription" }) : h("span", { class: "insc-tile big" }, String(j.content_type || "").split("/")[1]?.slice(0, 5) || "file"));
-      if (!pic && j.state === "confirmed" && String(j.content_type || "").startsWith("image/")) loadPic(j);
-      const copy = h("button", { class: "insc-copy", onclick: (e) => {
-        e.stopPropagation();
-        if (navigator.clipboard) navigator.clipboard.writeText(j.id).then(() => { copy.textContent = "Copied"; setTimeout(() => { copy.textContent = "Copy ID"; }, 1500); }, () => {});
-      } }, "Copy ID");
-      return h("div", { class: "insc-cardi" + (j.state === "confirmed" ? " click" : ""), tabindex: "0", title: j.name || "",
-        onclick: () => j.state === "confirmed" && openExplorer("inscription", j.id, j.chain) },
-        h("div", { class: "insc-pic" }, img),
-        // The state always shows (a refused or stopped one needs seeing without a hover).
-        h("span", { class: "pill insc-state" + (j.state === "confirmed" ? " ok" : j.state === "stopped" || j.state === "refused" ? " bad" : "") }, badge[j.state] || j.state),
-        h("div", { class: "insc-over" },
-          h("strong", { class: "insc-oname" }, j.name || "inscription"),
-          h("div", { class: "insc-ometa" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes`),
-          h("code", { class: "insc-oid" }, j.id),
-          h("div", { class: "insc-obtns" }, copy, revealed(j) ? viewOn(j) : "")));
-    })));
+    const going = by[tab].filter((j) => j.state !== "confirmed").length;
+    const sum = (...parts) => h("p", { class: "insc-hint insc-sum" }, [...parts, going ? `${going.toLocaleString()} still going out` : ""].filter(Boolean).join(" · "));
+    box.replaceChildren(
+      h("div", { class: "wl-tabs insc-mine", role: "tablist" }, ...MINE_TABS.map(([k, t]) =>
+        h("button", { type: "button", role: "tab", "aria-selected": String(k === tab), class: k === tab ? "on" : "", onclick: () => { st.mineTab = k; drawMine().catch((e) => say("insc-msg", e.message, true)); } },
+          t, " ", h("span", { class: "insc-n" }, by[k].length.toLocaleString())))),
+      ...(!by[tab].length ? [h("p", { class: "insc-hint" }, MINE_EMPTY[tab])]
+        : tab === "tokens" ? mineTokens(by.tokens, sum) : tab === "names" ? mineNames(by.names, sum) : mineArt(by[tab], tab, sum)),
+      h("p", { class: "insc-hint" }, `${many(all.length, "inscription")} made here on ${pickedName()}.`, stopped ? ` ${stopped.toLocaleString()} stopped before finishing: under Jobs, Completed jobs.` : ""));
   }
 
-  // The inscriptions made here on the picked coin, newest first.
-  async function mine() {
-    const all = (await api("ord.inscribe_list", { limit: 500 })).inscriptions || [];
-    return all.filter((j) => j.chain === st.chain);
+  // A row for each ticker: what was inscribed for it from here. A mint past a token's cap gives nothing and what was
+  // minted may have been sent on, so the balance is the Wallet's to say.
+  function mineTokens(list, sum) {
+    const by = new Map();
+    const n = { mint: 0, deploy: 0, transfer: 0 };
+    for (const j of list) {
+      const t = tokenOfText(textOf(j)), op = String(t.op).toLowerCase(), tick = String(t.tick), key = `${String(t.p).toUpperCase()} ${tick.toLowerCase()}`;
+      if (!by.has(key)) by.set(key, { p: String(t.p).toUpperCase(), tick, mint: 0, deploy: 0, transfer: 0, amount: 0n, going: 0 });
+      const r = by.get(key);
+      if (!(op in n)) continue;
+      n[op]++; r[op]++;
+      if (op === "mint") r.amount += dec18(t.amt);
+      if (j.state !== "confirmed") r.going++;
+    }
+    const rows = [...by.values()].sort((a, b) => b.mint - a.mint || a.tick.localeCompare(b.tick));
+    return [
+      sum(many(rows.length, "token"), many(n.mint, "mint"), many(n.deploy, "deploy"), n.transfer ? many(n.transfer, "transfer note") : ""),
+      h("div", { class: "wl-rows" }, ...rows.map((r) => h("div", { class: "wl-row click", tabindex: "0", title: `Open ${r.tick} in the Explorer tab`, onclick: () => openExplorer("token", r.tick, st.chain) },
+        h("span", { class: "ic" }, (r.tick.trim() || "?")[0].toUpperCase()),
+        h("div", { class: "mid" }, h("div", {}, r.tick), h("div", { class: "s" },
+          [r.p, r.mint ? many(r.mint, "mint") : "", r.deploy ? "deployed from here" : "", r.transfer ? many(r.transfer, "transfer note") : "", r.going ? `${r.going.toLocaleString()} still going out` : ""].filter(Boolean).join(" · "))),
+        r.mint ? h("span", { class: "amt" }, `${show18(r.amount)} in mints`) : ""))),
+      h("p", { class: "insc-hint" }, "The totals of what was inscribed from here. Your balances are in the Wallet, under Tokens."),
+    ];
+  }
+
+  function mineNames(list, sum) {
+    return [sum(many(list.length, "name")),
+      h("div", { class: "wl-rows" }, ...list.map((j) => h("div", { class: "wl-row click", tabindex: "0", title: j.id, onclick: () => revealed(j) && openExplorer("inscription", j.id, j.chain) },
+        h("span", { class: "ic" }, "@"),
+        h("div", { class: "mid" }, h("div", {}, nameIn(textOf(j))), h("div", { class: "s" }, [when(j.at), j.id].filter(Boolean).join(" · "))),
+        h("span", { class: "pill" + (j.state === "confirmed" ? " ok" : j.state === "refused" ? " bad" : "") }, MINE_STATE[j.state] || j.state))))];
+  }
+
+  const MINE_STATE = { confirmed: "inscribed", sent: "sent", waiting: "going out", retrying: "retrying", refused: "refused: stop it under Jobs" };
+  // NFTs and the rest: each card is the art alone, edge to edge; its details and buttons come up over it on hover (or
+  // keyboard focus): the state, the name, the chain and size, the inscription id on a line of its own, then Copy and View
+  // on explorer.
+  function mineArt(list, tab, sum) {
+    const bytes = list.reduce((n, j) => n + Number(j.bytes || 0), 0);
+    const size = bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1000)).toLocaleString()} KB`;
+    const pages = list.filter((j) => /^text\/html/i.test(j.content_type || "")).length, pics = list.length - pages;
+    return [
+      tab === "nfts" ? sum(pics ? many(pics, "picture") : "", pages ? many(pages, "page") : "", `${size} in all`) : sum(many(list.length, "file"), `${size} in all`),
+      // A picture this arcade's own ord index doesn't hold yet (still being built, or not kept) came from an arcade keeping it.
+      st.mesh && tab === "nfts" ? h("p", { class: "insc-hint" }, "Some pictures here come from other arcades on the mesh: this arcade's own inscription index doesn't hold them yet (still being built, or not kept here).") : "",
+      h("div", { class: "insc-grid insc-art" }, ...list.map((j) => {
+        const pic = st.pics.get(j.id) || own[j.id];
+        const img = pic ? h("img", { src: pic, alt: j.name || "inscription" }) : h("span", { class: "insc-tile big" }, String(j.content_type || "").split("/")[1]?.split(";")[0].slice(0, 5) || "file");
+        if (!pic && j.state === "confirmed" && String(j.content_type || "").startsWith("image/")) loadPic(j);
+        const copy = h("button", { class: "insc-copy", onclick: (e) => {
+          e.stopPropagation();
+          if (navigator.clipboard) navigator.clipboard.writeText(j.id).then(() => { copy.textContent = "Copied"; setTimeout(() => { copy.textContent = "Copy ID"; }, 1500); }, () => {});
+        } }, "Copy ID");
+        return h("div", { class: "insc-cardi" + (j.state === "confirmed" ? " click" : ""), tabindex: "0", title: j.name || "",
+          onclick: () => j.state === "confirmed" && openExplorer("inscription", j.id, j.chain) },
+          h("div", { class: "insc-pic" }, img),
+          // The state always shows (a refused one needs seeing without a hover).
+          h("span", { class: "pill insc-state" + (j.state === "confirmed" ? " ok" : j.state === "refused" ? " bad" : "") }, MINE_STATE[j.state] || j.state),
+          h("div", { class: "insc-over" },
+            h("strong", { class: "insc-oname" }, j.name || "inscription"),
+            h("div", { class: "insc-ometa" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes`),
+            h("code", { class: "insc-oid" }, j.id),
+            h("div", { class: "insc-obtns" }, copy, revealed(j) ? viewOn(j) : "")));
+      })),
+    ];
+  }
+
+  // Every inscription made here on the picked coin, newest first. `kept`: a long list (more than a page) read in the last
+  // 20 seconds will do.
+  let mineKept = null;
+  async function mine(kept) {
+    const chain = st.chain;
+    if (kept && mineKept && mineKept.chain === chain && mineKept.rows.length > 500 && Date.now() - mineKept.at < 20000) return mineKept.rows;
+    let rows = [];
+    for (let off = 0; ; off += 500) {
+      const r = await api("ord.inscribe_list", { chain, offset: off, limit: 500 });
+      rows = rows.concat((r.inscriptions || []).filter((j) => j.chain === chain));
+      // A node before chain/offset paging (no "offset" in its answer): its one list is all there is.
+      if (r.offset === undefined || off + 500 >= Number(r.total || 0)) break;
+    }
+    mineKept = { chain, rows, at: Date.now() };
+    return rows;
   }
 
   // The first reveal is out (the commit and it: two sent), so the inscription has its id on the chain.
@@ -2276,7 +2369,14 @@ const INSC = (() => {
   // the ord index may not know it yet).
   const viewOn = (j) => h("button", { class: "insc-copy", title: "Open this inscription in the Explorer tab", onclick: (e) => { e.stopPropagation(); openExplorer("inscription", j.id, j.chain); } }, "View on explorer");
 
-  // A small text inscription's text (a name, a token operation), for its card face.
+  // A text or a picture came: My inscriptions drawn again once for all that come together.
+  let redraw = 0;
+  function redrawMine() {
+    if (redraw || st.view !== "mine") return;
+    redraw = setTimeout(() => { redraw = 0; if (st.view === "mine") drawMine().catch(() => {}); }, 300);
+  }
+
+  // A small text inscription's text (a name, a token operation), read from the chain when the list didn't give it.
   st.texts = new Map();
   const textBusy = new Set();
   async function loadText(j) {
@@ -2285,7 +2385,7 @@ const INSC = (() => {
     try {
       const r = await api("explorer.inscription", { chain: j.chain, id: j.id });
       const c = (r && r.content) || {};
-      if (c.kind === "text" && typeof c.text === "string") { st.texts.set(j.id, c.text); if (st.view === "mine") drawMine(); }
+      if (c.kind === "text" && typeof c.text === "string") { st.texts.set(j.id, c.text); redrawMine(); }
     } catch { /* not readable yet: asked again on a later draw */ } finally { setTimeout(() => textBusy.delete(j.id), 30000); }
   }
 
@@ -2299,7 +2399,7 @@ const INSC = (() => {
       if (d) {
         st.pics.set(j.id, d);
         if (r._mesh) st.mesh = true;
-        if (st.view === "mine") drawMine();
+        redrawMine();
       }
     } catch { /* not readable here yet */ }
   }

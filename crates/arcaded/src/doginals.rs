@@ -816,11 +816,42 @@ fn advance_with(node: &Node, net: &dyn Net, j: &mut Value, max: usize) -> Result
     Ok(view(node, j))
 }
 
+/// A small text inscription's text (a name, a token operation), from its signed transactions: what the Inscribe tab
+/// sorts My inscriptions by without reading each from the chain. Read once, then kept while the arcade runs.
+fn small_text(node: &Node, j: &Value) -> Option<String> {
+    static KEPT: std::sync::Mutex<std::collections::BTreeMap<String, Option<String>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let ct = j["content_type"].as_str().unwrap_or("").to_ascii_lowercase();
+    if !(ct.starts_with("text/plain") || ct.starts_with("application/json")) || j["bytes"].as_u64().unwrap_or(u64::MAX) > SMALL_TEXT {
+        return None;
+    }
+    let key = j["key"].as_str()?;
+    if let Some(t) = KEPT.lock().unwrap().get(key) {
+        return t.clone();
+    }
+    let read = || {
+        let p = crate::chains::find(j["chain"].as_str()?)?;
+        let raws = unpack(&get(node, &format!("{RAWS}{key}"))?)?;
+        let tx = Tx::parse_with(raws.get(1)?, &p.format).ok()?;
+        let body = if j["format"] == "ord" {
+            arcade_ledger::ordwit::envelopes(&tx).into_iter().next()?.body?
+        } else {
+            arcade_ledger::dproto::envelope_body(&tx.inputs.first()?.script_sig)?.1
+        };
+        // (A text in more than one piece isn't a name or a token operation.)
+        (body.len() as u64 == j["bytes"].as_u64()?).then(|| String::from_utf8(body).ok()).flatten()
+    };
+    let t = read();
+    KEPT.lock().unwrap().insert(key.to_string(), t.clone());
+    t
+}
+
+/// The longest text `view` gives whole (common.js tokenOfText reads no longer one either).
+const SMALL_TEXT: u64 = 1000;
+
 fn view(node: &Node, j: &Value) -> Value {
     let (sent, total) = (j["sent"].as_u64().unwrap_or(0) as usize, j["total"].as_u64().unwrap_or(0) as usize);
     let done = j["done"] == true;
     let unit = crate::chains::find(j["chain"].as_str().unwrap_or("")).map(|p| crate::explorer::unit(p).to_string()).unwrap_or_default();
-    let _ = node;
     let mined = j["mined"].as_u64().unwrap_or(0);
     let note = if j["void"] == true {
         j["error"].as_str().unwrap_or("Not inscribed.").to_string()
@@ -859,7 +890,7 @@ fn view(node: &Node, j: &Value) -> Value {
         "to": j["to"], "txids": j["txids"], "sent": sent, "total": total, "transactions": total, "fee": j["fee"], "postage": j["postage"],
         "state": state, "note": note, "format": j["format"].as_str().unwrap_or("doginals"),
         "in_blocks": j["mined"].as_u64().unwrap_or(0), "retry_at": j["retry_at"], "settled": j["settled"] == true,
-        "change": j["change"], "change_value": j["change_value"],
+        "change": j["change"], "change_value": j["change_value"], "text": small_text(node, j),
     })
 }
 
@@ -1625,6 +1656,42 @@ mod tests {
         }
         // (Bitcoin is written since #137; Kotia has no inscriptions at all.)
         assert!(estimate(node, "kot", "image/png", &[], &Extra::default()).is_err(), "a chain not written here says so");
+    }
+
+    /// My inscriptions sorts by the text ord.inscribe_list gives: a small text's, read back from the signed transactions
+    /// of either way to inscribe; null for anything else.
+    #[test]
+    fn a_small_text_is_listed_with_its_text() {
+        let node = &crate::sitesvc::tests::shared().node;
+        let sk = arcade_wallet::SecretKey::from_slice(&[5; 32]).unwrap();
+        let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
+        let own = crate::swaps::p2pkh_of(&pk);
+        let coin = Utxo { outpoint: arcade_chain::OutPoint { txid: arcade_chain::Hash256([0x63; 32]), vout: 0 }, value: 1_000 * 100_000_000, script: own.clone() };
+        let mint = r#"{"p":"drc-20","op":"mint","tick":"dogi","amt":"1000"}"#;
+        let long = "a".repeat(SMALL_TEXT as usize + 1);
+        for (i, (chain, ctype, body, want)) in [
+            ("doge", "text/plain;charset=utf-8", mint, Some(mint)),
+            ("doge", "text/plain", "wizard.doge", Some("wizard.doge")),
+            ("ltc", "application/json", mint, Some(mint)),
+            ("doge", "text/plain", long.as_str(), None),
+            ("doge", "image/svg+xml", "<svg/>", None),
+        ].into_iter().enumerate() {
+            let p = arcade_chain::params::by_key(chain).unwrap();
+            let (per_kb, dust) = rates(p);
+            let ord = chain == "ltc";
+            let raws = if ord {
+                let f = arcade_wallet::ordtap::Fields { content_type: ctype.as_bytes(), metadata: None, metaprotocol: None };
+                let o = arcade_wallet::ordtap::inscribe(p, &sk, &[sk], &[coin.clone()], &own, &f, body.as_bytes(), &own, 10_000, per_kb, dust, 1_700_000_000).unwrap();
+                vec![o.commit.raw.clone(), o.reveal]
+            } else {
+                let g = arcade_wallet::ordwrite::doginal(p, &sk, &[coin.clone()], ctype, body.as_bytes(), &own, crate::swaps::POSTAGE, per_kb, dust, 1_700_000_000).unwrap();
+                std::iter::once(g.commit.raw.clone()).chain(g.reveals).collect()
+            };
+            let key = format!("test-small-text-{i}");
+            put(node, &format!("{RAWS}{key}"), &pack(&raws)).unwrap();
+            let j = json!({"key": key, "chain": chain, "content_type": ctype, "bytes": body.len(), "format": if ord { "ord" } else { "doginals" }});
+            assert_eq!(view(node, &j)["text"].as_str(), want, "{chain} {ctype}");
+        }
     }
 
     /// Issue #162: a 5 MB Doginal signed whole (about 3,500 reveals, each a standard scriptSig) reads back byte for byte
