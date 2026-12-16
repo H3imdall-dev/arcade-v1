@@ -18,6 +18,9 @@
 //!   coins   {chain, addresses}          the spendable coins of up to sitesvc's limit of addresses, coins carrying an
 //!                                       inscription held back (sitesvc::coins, as website wallets get them)
 //!   fee     {chain}                     the chain's fee rate and dust (sitesvc::fee)
+//!   git     {path, query, from}         a read of the ARCADE chain's repositories (/r/git/..., arcgit::page_read), its
+//!                                       bytes from `from` on, GIT_PART at most: a pack can be bigger than an answer
+//!   blobs   {ids}                       many small blobs of them at once (a repository's pack indexes), those held here
 //!   send    {chain, hex | blob}         broadcast a signed transaction (sitesvc::broadcast: checked, then relayed)
 //!
 //! After `lc hi` the link is served by this file's own loop (`serve`): it takes only `lc` questions, the `op me`
@@ -62,6 +65,11 @@ pub const MAX_ASK_BLOB: usize = 256 << 10;
 const SILENT: Duration = Duration::from_secs(120);
 /// An answer: at most this many bytes (JSON after zlib, or content).
 pub const MAX_ANSWER: usize = 16 << 20;
+/// Bytes of a repository read (`git`) in one answer; the client asks again from where it ended.
+pub const GIT_PART: usize = 4 << 20;
+/// Blobs one `blobs` question may name, the biggest it sends, and the bytes in all.
+const BLOBS: usize = 256;
+const BLOB_SMALL: usize = 512 << 10;
 /// One answer slice (a frame is at most 64 KiB with its head).
 const SLICE: usize = 60 * 1024;
 /// A transaction's hex in the question itself (bigger ones come as a blob).
@@ -368,6 +376,32 @@ pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Ans
             }
             screen(node, &ctype, c.2.clone(), json!({}))
         }
+        "git" => {
+            let path = ask["path"].as_str().unwrap_or("");
+            if !path.starts_with("/r/git/") || path.len() > 2048 {
+                return Err("path must be /r/git/...".into());
+            }
+            let q = ask["query"].as_object().cloned().unwrap_or_default();
+            let from = ask["from"].as_u64().unwrap_or(0);
+            let a = crate::arcgit::part(node, path, &q, from, GIT_PART, mesh_turn)?;
+            // A release's files are read from disk whole for each part of them, so each part counts as 1 MB at least.
+            let floor = if path.starts_with("/r/git/release-file/") || path.starts_with("/r/git/blob/release-") { (a.size / 16).max(1 << 20) as usize } else { 0 };
+            if floor > a.body.len() && !take_bytes(peer, floor - a.body.len()) {
+                return Err(BUSY.into());
+            }
+            Ok(Answer::Bytes { ctype: a.ctype.to_string(), bytes: a.body, more: json!({"code": a.code, "gzip": a.gzip, "size": a.size, "from": from}) })
+        }
+        "blobs" => {
+            let ids = ask["ids"].as_array().filter(|a| a.len() <= BLOBS).ok_or("ids required, 256 at most")?;
+            let (mut sizes, mut bytes) = (Vec::new(), Vec::new());
+            for id in ids {
+                // null: not here, too big or no room left. The client asks for it by itself (git).
+                let b = id.as_str().and_then(|id| crate::arcgit::small_blob(id, BLOB_SMALL.min(GIT_PART - bytes.len())));
+                sizes.push(b.as_ref().map_or(Value::Null, |b| json!(b.len())));
+                bytes.extend(b.unwrap_or_default());
+            }
+            Ok(Answer::Bytes { ctype: "application/octet-stream".into(), bytes, more: json!({"sizes": sizes}) })
+        }
         "coins" => {
             let chain = ask["chain"].as_str().ok_or("chain required")?;
             crate::sitesvc::coins(node, &json!({"chain": chain, "addresses": ask["addresses"]})).map(Answer::Json)
@@ -610,6 +644,16 @@ mod tests {
             // Not an explorer read at all.
             c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 4, "ask": {"do": "x", "cmd": "wallet.send", "req": {}}}))).unwrap();
             assert_eq!(read_answer(&mut c, 4).unwrap_err(), "not an explorer read");
+            // Repositories: only /r/git/ reads; many small blobs at once, null for those not here.
+            c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 40, "ask": {"do": "git", "path": "/r/wallet"}}))).unwrap();
+            assert_eq!(read_answer(&mut c, 40).unwrap_err(), "path must be /r/git/...");
+            c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 41, "ask": {"do": "git", "path": "/r/git/nothing"}}))).unwrap();
+            let (what, body) = read_answer(&mut c, 41).unwrap();
+            assert_eq!((what["code"].as_u64(), what["size"].as_u64()), (Some(404), Some(body.len() as u64)));
+            c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 42, "ask": {"do": "git", "path": "/r/git/nothing", "from": 10}}))).unwrap();
+            assert_eq!(read_answer(&mut c, 42).unwrap().1, body[10..], "from where it ended");
+            c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 43, "ask": {"do": "blobs", "ids": ["00".repeat(32), "x"]}}))).unwrap();
+            assert_eq!(read_answer(&mut c, 43).unwrap().0["sizes"], json!([null, null]));
             // A transaction sent as a blob in two slices (not a valid one: the broadcast check answers).
             let mut f = Frame::new(json!({"t": "lc", "op": "q", "id": 5, "seq": 0, "ask": {"do": "send", "chain": t.p.key}}));
             f.blob = vec![1, 2, 3];
