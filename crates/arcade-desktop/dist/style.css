@@ -1109,6 +1109,11 @@ html[data-noinsc] [data-tab="inscribe"] { display: none !important; }
 .insc-mode.on, .insc-subb.on { background: var(--ic, var(--accent)); color: var(--ic-ink, var(--accent-ink)); border-color: var(--ic, var(--accent)); }
 .insc-subs { display: flex; gap: 6px; margin: 0 0 12px; }
 .insc-subb { border-radius: 999px; padding: 5px 14px; }
+/* My inscriptions: the Wallet's tabs, each with its count. */
+#inscribe .insc-mine { flex-wrap: wrap; }
+#inscribe .insc-mine button.on { border-bottom-color: var(--ic, var(--accent)); }
+.insc-n { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; margin-left: 3px; }
+.insc-sum { font-variant-numeric: tabular-nums; }
 .insc-field { display: grid; gap: 4px; margin: 8px 0; }
 .insc-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
 .insc-fields:disabled { opacity: .45; }
