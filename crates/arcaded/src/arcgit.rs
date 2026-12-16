@@ -168,6 +168,67 @@ pub struct PageAnswer {
     pub body: Vec<u8>,
 }
 
+/// Part of a git read's answer: at most some bytes of it from a place on, and how long it is whole.
+pub struct Part {
+    pub code: u16,
+    pub ctype: &'static str,
+    pub gzip: bool,
+    pub size: u64,
+    pub body: Vec<u8>,
+}
+
+/// The git read `path` (/r/git/...) for a light client (crate::lightsvc): `most` bytes of its answer from `from` on,
+/// since a pack may be bigger than one answer. Of a file manifest only the parts asked for are read. `turn`: whether
+/// other arcades may be asked now (a blob that isn't here, or any read while the ARCADE chain is only borrowed).
+pub fn part(node: &crate::node::Node, path: &str, q: &serde_json::Map<String, Value>, from: u64, most: usize, turn: impl Fn() -> bool) -> Result<Part, String> {
+    const LATER: &str = "this arcade is asking the mesh for as much as it can: try again in a few seconds";
+    let cut = |a: PageAnswer| {
+        let size = a.body.len() as u64;
+        let at = from.min(size) as usize;
+        let end = (at + most).min(a.body.len());
+        Part { code: a.code, ctype: a.ctype, gzip: a.gzip, size, body: a.body[at..end].to_vec() }
+    };
+    if crate::arcsvc::defined().is_some_and(|p| !crate::arcsvc::runs(p)) {
+        if !turn() {
+            return Err(LATER.into());
+        }
+        return lent(node, path, q).map(cut).ok_or_else(|| "not a git read".into());
+    }
+    let id: Option<[u8; 32]> = path.strip_prefix("/r/git/blob/").and_then(|h| hex::decode(h).ok()).and_then(|b| b.try_into().ok());
+    if let Some(id) = id.filter(crate::arcsvc::holds_blob) {
+        if !crate::arcblob::bytes_here(&id) && !turn() {
+            return Err(LATER.into());
+        }
+        if let Some(f) = crate::arcblob::file_manifest(&id).filter(|f| f.size <= MAX_JOINED) {
+            let (at, end) = (from.min(f.size), from.saturating_add(most as u64).min(f.size));
+            let mut body = Vec::with_capacity((end - at) as usize);
+            if end > at {
+                for (i, ..) in crate::largeblob::ranges(&f.parts, at, end - 1) {
+                    if !crate::arcblob::bytes_here(&f.parts[i].0) && !turn() {
+                        return Err(LATER.into());
+                    }
+                }
+                if !crate::arcblob::file_range(&f, at, end - 1, |b| { body.extend_from_slice(b); true }) {
+                    return Err("a part of that file isn't at this arcade or those linked to it".into());
+                }
+            }
+            return Ok(Part { code: 200, ctype: "application/octet-stream", gzip: false, size: f.size, body });
+        }
+    }
+    page_read(node, path, q).map(cut).ok_or_else(|| "not a git read".into())
+}
+
+/// A blob the ARCADE chain holds, when it is stored here, `most` bytes at most, plain and no file manifest: what a light
+/// client may be sent many of at once (a repository's pack indexes). A bigger one isn't read, and none is fetched.
+pub fn small_blob(id: &str, most: usize) -> Option<Vec<u8>> {
+    let id: [u8; 32] = hex::decode(id).ok()?.try_into().ok()?;
+    let size = crate::arcblob::size_here(&id);
+    if size == 0 || size > most as u64 || !crate::arcsvc::holds_blob(&id) || crate::arcblob::gzipped(&id) || crate::arcblob::file_manifest(&id).is_some() {
+        return None;
+    }
+    crate::arcblob::view(&id)
+}
+
 fn json_answer(r: Result<Value, String>) -> PageAnswer {
     let (code, v) = match r {
         Ok(v) => (200, serde_json::json!({"ok": true, "result": v})),

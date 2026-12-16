@@ -64,6 +64,8 @@ A big question, such as a transaction over 48 KB of hex, comes in slices:
 | `content` | `id` | an inscription's bytes (`namesites::content`), screened as `/content` is |
 | `site` | `path` (`/site/<name>/…` or `/lib/…`), `query` | a name site's file (`namesites::route`), screened; `what` has `code` and `location` |
 | `app` | `chain`, `id` | an app from that chain's arcade ledger (`pagechain::content`); app pages are code, so not screened, and anything else is |
+| `git` | `path` (`/r/git/…`), `query`, `from` | a read of the ARCADE chain's repositories (`arcgit::page_read`: `repos`, `repo`, `items`, `releases`, `blob/<id>`, `release-file/…`), up to 4 MB from byte `from`; `what` has `code`, `gzip`, `size` (of the whole) and `from` |
+| `blobs` | `ids` (256 at most) | the small blobs among them held here, one after another; `what.sizes` has each one's length, null for one to ask for with `git` |
 | `coins` | `chain`, `addresses` | spendable coins (`sitesvc::coins`); coins holding inscriptions are held back |
 | `fee` | `chain` | the fee rate and dust (`sitesvc::fee`) |
 | `send` | `chain`, `hex` (or the blob) | broadcast (`sitesvc::broadcast`): checked first, then relayed |
@@ -93,9 +95,20 @@ Here `<client id>` is the client's mesh id: the hex of its ed25519 public key.
 - `content` is served if held here; otherwise it is looked for on the mesh.
 - Every `site` read may reach the mesh.
 
-Those three draw on one budget shared by all light clients: `MESH_PER_WINDOW` (40) per 10 seconds. Past it, `x`
-gives the local answer (or its error), and `content` and `site` answer "try again in a few seconds". So an arcade
+- `git` is answered here; only a blob that isn't here, or any read while this arcade borrows the ARCADE chain, reaches
+  the mesh. `blobs` never does.
+
+Those four draw on one budget shared by all light clients: `MESH_PER_WINDOW` (40) per 10 seconds. Past it, `x`
+gives the local answer (or its error), and `content`, `site` and `git` answer "try again in a few seconds". So an arcade
 serving light clients can't be used to flood the rest of the mesh.
+
+## Repositories
+
+A repository's `repo` answer names its manifest, a blob listing its packs and their indexes. So a client reads `repo`,
+the manifest (`git`, `/r/git/blob/<manifest>`), every index at once (`blobs`), then the packs the files it shows are
+in. Git objects are named by their own hash, so a client can check every file it was sent.
+
+A pack may be bigger than an answer: ask again with `from` at the end of what came, until `size` is reached.
 
 ## Limits
 
