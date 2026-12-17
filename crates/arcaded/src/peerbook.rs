@@ -133,10 +133,13 @@ fn note_fail(e: &mut Entry, t: u64) {
     e.fails = e.fails.saturating_add(1);
 }
 
-fn note_stall(e: &mut Entry, t: u64) {
+/// `proven`: the network was shown to be ahead (crate::chains::stall_proven). An unproven stall
+/// rests the peer the first time's length and no longer, so a lying height from one peer can't
+/// push every honest peer to 12 h rests.
+fn note_stall(e: &mut Entry, t: u64, proven: bool) {
     e.tried = t;
     e.stalled = t;
-    e.stalls = e.stalls.saturating_add(1);
+    e.stalls = if proven { e.stalls.saturating_add(1) } else { e.stalls.max(1) };
 }
 
 /// Whether anything changed (written at most once a minute while blocks keep coming).
@@ -168,9 +171,9 @@ pub fn fail(node: &Node, net: &str, addr: &str) {
 /// This peer sent no new blocks for a stall period while the network moved on (the sync
 /// watchdog dropped it). It rests, ranks below working peers until it sends blocks again, and
 /// the address book is refreshed now (seeds asked again, a few peers tried) rather than within the minute.
-pub fn stalled(node: &Node, net: &str, addr: &str) {
+pub fn stalled(node: &Node, net: &str, addr: &str, proven: bool) {
     with(node, net, |b| {
-        note_stall(used(b, addr), now());
+        note_stall(used(b, addr), now(), proven);
         ((), true)
     });
     kicked().insert(net.to_string());
@@ -387,14 +390,14 @@ fn a_stalled_peer_rests_ranks_low_and_comes_back_when_it_sends_blocks() {
         ("new:33874", Entry { seen: t, src: "mesh".into(), ..Default::default() }),
     ]);
     assert_eq!(rank(&b, t)[0], "stuck:33874", "sent blocks most recently, so first");
-    note_stall(b.get_mut("stuck:33874").unwrap(), t);
+    note_stall(b.get_mut("stuck:33874").unwrap(), t, true);
     assert_eq!(rank(&b, t), vec!["other:33874", "new:33874"], "rests: not tried at all");
     // After its rest a handshake works again: still below working and new peers.
     note_ok(b.get_mut("stuck:33874").unwrap(), t + 700);
     assert_eq!(rank(&b, t + 700), vec!["other:33874", "new:33874", "stuck:33874"]);
     assert!(!working(&b["stuck:33874"], t + 700), "not shared with other arcades as working");
     // A second stall rests it longer.
-    note_stall(b.get_mut("stuck:33874").unwrap(), t + 800);
+    note_stall(b.get_mut("stuck:33874").unwrap(), t + 800, true);
     assert!(resting(&b["stuck:33874"], t + 800 + 1199) && !resting(&b["stuck:33874"], t + 800 + 1200));
     // It sends blocks again: working, and first.
     assert!(note_blocks(b.get_mut("stuck:33874").unwrap(), t + 2100));
@@ -412,9 +415,26 @@ fn stall_rests_double_up_to_12_hours_and_never_ban() {
     assert_eq!(stall_rest(50), 12 * 3600);
     let mut e = Entry::default();
     for i in 0..50 {
-        note_stall(&mut e, 1000 + i);
+        note_stall(&mut e, 1000 + i, true);
     }
     assert!(!resting(&e, 1049 + 12 * 3600), "back after at most 12 h");
+}
+
+#[cfg(test)]
+#[test]
+fn stalls_only_another_peer_claims_dont_grow_the_rest() {
+    // A slow testnet at its tip, and one peer once claimed a height far past it: every honest peer
+    // "stalls" in turn. Each rests the first time's length, never longer.
+    let mut e = Entry::default();
+    for i in 0..20 {
+        note_stall(&mut e, 1000 + i, false);
+    }
+    assert_eq!(e.stalls, 1);
+    assert!(!resting(&e, 1019 + 600));
+    // A proven stall after them doubles as usual.
+    note_stall(&mut e, 2000, true);
+    assert_eq!(e.stalls, 2);
+    assert!(resting(&e, 2000 + 1199));
 }
 
 #[cfg(test)]

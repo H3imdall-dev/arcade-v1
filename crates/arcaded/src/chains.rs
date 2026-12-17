@@ -2503,7 +2503,14 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
             // going, and the watchdog asks again a stall period later if blocks still don't come.
             if crate::watchdog::take_redial(p.key) && stall_is_this_peers(dialed.elapsed(), crate::watchdog::stall_secs()) {
                 // A stall, not a failed dial: it rests and ranks low until it sends blocks again.
-                crate::peerbook::stalled(&node, p.net, &peer.addr.to_string());
+                // Its rests grow only when the network is shown to be ahead (headers checked by
+                // proof of work, an arcade's offer, or the peer's own word); another peer's word
+                // alone (kept in peer_tip until a restart) could be a lie that would rest every honest peer.
+                let tip = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64).unwrap_or(0);
+                let best = node.chain.best_header(p.chain_no).ok().flatten().and_then(|h| node.chain.header(p.chain_no, &h).ok().flatten()).map(|r| r.height as u64).unwrap_or(0);
+                let offered = node.offers_for(p.key).iter().map(|o| o.3).max().unwrap_or(0);
+                let proven = stall_proven(tip, best, offered, peer.version.start_height.max(0) as u64);
+                crate::peerbook::stalled(&node, p.net, &peer.addr.to_string(), proven);
                 set(format!("dialing another {} peer (no new blocks from {})", p.name, peer.addr));
                 continue 'outer;
             }
@@ -2598,6 +2605,13 @@ fn far_ahead_on_mesh(node: &Node, p: &ChainParams, since_mesh: Duration) -> bool
 /// ran; the next peer dialed must not take the blame (and a rest that a handshake doesn't clear).
 fn stall_is_this_peers(connected: Duration, stall_secs: u64) -> bool {
     connected >= Duration::from_secs(stall_secs)
+}
+
+/// Whether a stall shows the peer behind the network: our best header (checked by proof of
+/// work) or an arcade's offer is past our tip, or the peer itself said it had more blocks than
+/// we do and didn't send them. Otherwise only another peer's unchecked word says the network moved.
+fn stall_proven(tip: u64, best: u64, offered: u64, own_claim: u64) -> bool {
+    best > tip || offered > tip || own_claim > tip
 }
 
 fn ahead_by(offers: &[(String, String, &'static str, u64)], ours: u64, gap: u64) -> bool {
@@ -2754,6 +2768,17 @@ mod far_ahead_tests {
         // Connected the whole stall period without a new block: its stall.
         assert!(super::stall_is_this_peers(Duration::from_secs(240), 240));
         assert!(super::stall_is_this_peers(Duration::from_secs(5000), 240));
+    }
+
+    #[test]
+    fn a_stall_is_proven_only_by_checked_headers_an_offer_or_the_peers_own_word() {
+        use super::stall_proven;
+        // Only some other peer's version message said the network is ahead (it may lie).
+        assert!(!stall_proven(1000, 1000, 0, 1000));
+        assert!(!stall_proven(1000, 990, 900, 0));
+        assert!(stall_proven(1000, 1001, 0, 1000), "headers past our tip");
+        assert!(stall_proven(1000, 1000, 1005, 1000), "an arcade offers more");
+        assert!(stall_proven(1000, 1000, 0, 1200), "the peer said it had more and sent none");
     }
 
     #[test]
