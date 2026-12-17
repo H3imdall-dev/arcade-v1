@@ -54,6 +54,9 @@ use std::time::{Duration, Instant};
 pub const MAX_LIGHT: usize = 128;
 /// Light links from one address.
 pub const MAX_LIGHT_PER_IP: usize = 16;
+/// Links of one light client at once (one ending, the next begun). Its own links aren't counted against MAX_LIGHT or
+/// MAX_LIGHT_PER_IP (one entry each), so without this one key could hold any number of links, each a thread here.
+const MAX_LINKS_PER_LIGHT: u32 = 2;
 /// Frames of questions one light link may send per WINDOW (each slice of a sliced question counts).
 pub const ASKS_PER_WINDOW: u32 = 60;
 pub const WINDOW: Duration = Duration::from_secs(10);
@@ -211,6 +214,10 @@ pub fn on_hi(node: &Node, link: &mut Link, f: &Frame, ip: Option<IpAddr>) -> Res
         if l.values().filter(|x| x.ip == Some(ip)).count() >= MAX_LIGHT_PER_IP {
             drop(l);
             return refuse(link, "too many light clients from your address here: try another arcade");
+        }
+        if l.get(&peer).is_some_and(|x| x.links >= MAX_LINKS_PER_LIGHT) {
+            drop(l);
+            return refuse(link, "this light client is linked here twice already");
         }
         let app: String = f.head["app"].as_str().unwrap_or("light client").chars().filter(|c| !c.is_control()).take(64).collect();
         let v: String = f.head["v"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(32).collect();
@@ -841,7 +848,7 @@ mod tests {
         let addr = l.local_addr().unwrap().to_string();
         std::thread::scope(|sc| {
             sc.spawn(|| {
-                for ip in [None, Some("198.51.100.7")] {
+                for ip in [None, Some("198.51.100.7"), Some("198.51.100.8")] {
                     let (s, _) = l.accept().unwrap();
                     let mut link = Link::handshake(s, net, &SigningKey::from_bytes(&[5; 32]), false, None).unwrap();
                     let f = link.recv().unwrap();
@@ -852,7 +859,10 @@ mod tests {
             for i in 0..MAX_LIGHT_PER_IP {
                 lights().insert(format!("cap-test-{i}"), fresh("", "198.51.100.7"));
             }
-            for (k, want) in [(6u8, "light clients link in to an arcade"), (7, "too many light clients from your address here")] {
+            // One client linked twice already: not a third time.
+            let twice = hex::encode(SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes());
+            lights().insert(twice.clone(), Light { links: MAX_LINKS_PER_LIGHT, ..fresh("", "198.51.100.8") });
+            for (k, want) in [(6u8, "light clients link in to an arcade"), (7, "too many light clients from your address here"), (8, "this light client is linked here twice already")] {
                 let mut c = Link::dial(&addr, net, &SigningKey::from_bytes(&[k; 32]), None).unwrap();
                 c.send(&Frame::new(json!({"t": "lc", "op": "hi", "app": "x"}))).unwrap();
                 let f = c.recv().unwrap();
@@ -861,6 +871,7 @@ mod tests {
             for i in 0..MAX_LIGHT_PER_IP {
                 link_down(&format!("cap-test-{i}"));
             }
+            lights().remove(&twice);
         });
     }
 }
