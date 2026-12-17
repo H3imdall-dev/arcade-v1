@@ -129,9 +129,10 @@ unshare -Urn sh -c 'ip link set lo up; python3 tests/regtest/lightblobnet.py tar
 
 ## Browsers on the mesh (`browsernet.py`)
 
-Three arcades in a row on a closed network (docs/LIGHT.md, "Who is on the mesh"). A browser links to the first: all three
-list it once, through that arcade, with no address; it is refused chain data without an @handle; when it leaves, it goes
-from all three. About 6 minutes.
+Three arcades in a row on a closed network (docs/LIGHT.md, "Who is on the mesh"). Two browsers link to the first, one with no
+@handle and one that asks to be unlisted: none of the three lists either, all three count 2 new users through that
+arcade, and neither's mesh id shows anywhere; a browser is refused chain data without an @handle; when they leave, the
+count goes from all three. About 6 minutes.
 
 ```
 unshare -Urn sh -c 'ip link set lo up; python3 tests/regtest/browsernet.py target/debug/arcaded /tmp/browsernet <arcaded test program>'
