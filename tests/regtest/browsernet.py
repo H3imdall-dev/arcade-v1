@@ -4,7 +4,7 @@
 - Nobody has browsers at first.
 - The browser links to A: A, B (linked to A) and C (not linked to A) each list it once in mesh.overview's `browsers`,
   through A, with no @handle and no address. It is none of their arcades.
-- It is told the chains A serves.
+- Without an @handle it is refused chain data, and told the chains A serves.
 - It leaves: gone everywhere.
 
 TESTS is arcaded's test program (cargo test -p arcaded --no-run), which plays the browser.
@@ -111,7 +111,7 @@ def main():
 
     print("3. it leaves")
     out = p.communicate(timeout=200)[0]
-    check("told the chains", '{"err":null,"id":1}' in out)
+    check("refused chain data, told the chains", '"err":"index data is only shared' in out and '{"err":null,"id":1}' in out)
     t = time.time()
     for n in "ABC":
         check(f"{n}: gone", wait(f"{n} drops it", lambda: not browsers(n), 180))

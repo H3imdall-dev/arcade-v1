@@ -120,7 +120,7 @@ It prints `RESULT: PASS` (exit 0) or the failed steps. It takes about 10 minutes
 ## Browsers on the mesh (`browsernet.py`)
 
 Three arcades in a row on a closed network (docs/LIGHT.md, "Who is on the mesh"). A browser links to the first: all three
-list it once, through that arcade, with no address; when it leaves, it goes
+list it once, through that arcade, with no address; it is refused chain data without an @handle; when it leaves, it goes
 from all three. About 6 minutes.
 
 ```

@@ -145,6 +145,12 @@ pub fn proven(peer: &str) -> Option<String> {
     proven_map().get(peer).cloned()
 }
 
+/// Tests: `peer` proved @`tag`.
+#[cfg(test)]
+pub fn set_proven(peer: &str, tag: &str) {
+    proven_map().insert(peer.to_string(), tag.to_string());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
