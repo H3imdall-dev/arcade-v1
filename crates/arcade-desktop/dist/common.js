@@ -437,6 +437,109 @@ function attachBook(input, keyOf) {
   input.addEventListener("blur", () => setTimeout(() => { if (!document.querySelector(".book-pop")) btn.hidden = true; }, 300));
   btn.addEventListener("mousedown", (e) => e.preventDefault());
   btn.addEventListener("click", () => openBook(input, (keyOf && keyOf()) || "", () => { btn.hidden = true; }));
+  attachSuggest(input, keyOf);
+}
+
+// Type-ahead under the same boxes (2026-12-17): typing "@" and a few letters lists matching people, your contacts first
+// (matched here) then everyone on ARCADE (a.search, from two letters). Arrow keys move, Enter or a click picks, Escape
+// closes. Picking puts that person's wallet for the coin being sent in the box (the same address the Address book
+// gives, bookAddr: the send forms take addresses) and says whose it is under the box. Someone with no wallet
+// published for that coin is listed greyed and can't be picked.
+let suggestContacts = null;
+async function suggestContactCards() {
+  if (suggestContacts) return suggestContacts;
+  const out = [];
+  try {
+    for (const x of (await api("a.contacts")).contacts || []) {
+      let card = null;
+      if (x.tag) { try { card = await api("a.profile", { tag: x.tag }); card.tag = card.tag || x.tag; } catch { /* not readable */ } }
+      out.push(card || { tag: x.tag, address: (x.addresses || {}).arcade, wallets: [], profile: { n: x.name } });
+    }
+  } catch { /* no address book yet */ }
+  suggestContacts = out;
+  setTimeout(() => { suggestContacts = null; }, 120000);
+  return out;
+}
+function attachSuggest(input, keyOf) {
+  const box = h("div", { class: "tag-suggest", role: "listbox", hidden: true });
+  const note = h("div", { class: "tag-suggest-note s", hidden: true });
+  document.body.append(box);
+  (input.nextElementSibling && input.nextElementSibling.classList.contains("book-btn") ? input.nextElementSibling : input).after(note);
+  let rows = [], at = -1, seq = 0, timer = null, picked = "";
+  const close = () => { box.hidden = true; rows = []; at = -1; };
+  const place = () => {
+    const r = input.getBoundingClientRect();
+    Object.assign(box.style, { left: r.left + "px", top: r.bottom + 2 + "px", width: Math.max(r.width, 280) + "px" });
+  };
+  const mark = () => rows.forEach((b, i) => b.classList.toggle("on", i === at));
+  const pick = (card, addr) => {
+    picked = addr;
+    input.value = addr;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    const k = (keyOf && keyOf()) || "";
+    const tick = (typeof TICKERS !== "undefined" && TICKERS[k]) || k.toUpperCase();
+    note.textContent = `@${card.tag || card.other_tag} · their ${tick} wallet`;
+    note.hidden = false;
+    close();
+  };
+  const draw = (cards, q) => {
+    const k = (keyOf && keyOf()) || "";
+    const tick = (typeof TICKERS !== "undefined" && TICKERS[k]) || k.toUpperCase();
+    rows = [];
+    const els = cards.slice(0, 8).map(({ card, contact }) => {
+      const a = bookAddr(card, k);
+      const name = card.profile && (card.profile.n || card.profile.name);
+      const tag = card.tag || card.other_tag;
+      const b = h("button", { type: "button", class: "tag-suggest-row" + (a ? "" : " none"), disabled: !a, role: "option",
+        title: a || `No ${tick} wallet published`, onmousedown: (e) => e.preventDefault(), onclick: () => a && pick(card, a) },
+        h("b", {}, "@" + tag), contact ? h("span", { class: "pill" }, "contact") : "",
+        name && name !== tag ? h("span", {}, name) : "",
+        h("span", { class: "s" }, a ? `${tick} ${a.slice(0, 8)}…${a.slice(-4)}` : `no ${tick} wallet`));
+      if (a) rows.push(b);
+      return b;
+    });
+    if (!els.length) { box.replaceChildren(h("div", { class: "s tag-suggest-empty" }, `Nobody matches ${q}`)); }
+    else box.replaceChildren(...els);
+    at = rows.length ? 0 : -1; mark(); place(); box.hidden = false;
+  };
+  input.addEventListener("input", () => {
+    const v = input.value.trim();
+    if (v !== picked) { note.hidden = true; picked = ""; }
+    clearTimeout(timer);
+    const m = /^@([a-z0-9._-]+)$/i.exec(v);
+    if (!m) { close(); return; }
+    const q = m[1].toLowerCase(), my = ++seq;
+    timer = setTimeout(async () => {
+      const mine = (await suggestContactCards()).filter((c) => c.tag && c.tag.toLowerCase().includes(q))
+        .sort((a, b) => a.tag.toLowerCase().indexOf(q) - b.tag.toLowerCase().indexOf(q));
+      if (my !== seq) return;
+      const cards = mine.map((card) => ({ card, contact: true }));
+      draw(cards, v);
+      if (q.length < 2) return;
+      try {
+        const r = await api("a.search", { q: v });
+        if (my !== seq) return;
+        const seen = new Set(mine.map((c) => c.tag));
+        const more = (r.results || []).filter((c) => (c.tag || c.other_tag) && !seen.has(c.tag))
+          .sort((a, b) => ((a.tag || a.other_tag).toLowerCase().startsWith(q) ? 0 : 1) - ((b.tag || b.other_tag).toLowerCase().startsWith(q) ? 0 : 1));
+        draw(cards.concat(more.map((card) => ({ card }))), v);
+      } catch { /* the directory isn't readable here: contacts only */ }
+    }, 200);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (box.hidden) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (!rows.length) return;
+      e.preventDefault();
+      at = (at + (e.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length; mark();
+      rows[at].scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter" && at >= 0) { e.preventDefault(); rows[at].click(); }
+    else if (e.key === "Escape") { e.preventDefault(); close(); }
+  });
+  input.addEventListener("blur", () => setTimeout(close, 150));
+  window.addEventListener("scroll", () => { if (!box.hidden) place(); }, true);
+  window.addEventListener("resize", () => { if (!box.hidden) place(); });
 }
 async function openBook(input, k, closed) {
   const tick = (typeof TICKERS !== "undefined" && TICKERS[k]) || k.toUpperCase();
