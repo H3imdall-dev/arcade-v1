@@ -2544,7 +2544,9 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                     continue 'outer;
                 }
             };
-            if h > 0 || b > 0 {
+            // Blocks, not headers: a peer that hands out headers but no blocks would otherwise
+            // clear its stalls on every visit and be first again.
+            if b > 0 {
                 crate::peerbook::delivered(&node, p.net, &peer.addr.to_string());
             }
             let Some(more) = walk_indexes(&node, &run, usize::MAX) else {
