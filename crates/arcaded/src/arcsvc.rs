@@ -4047,6 +4047,17 @@ pub fn submit(req: &Value) -> Result<Value, String> {
     Ok(json!({"id": id.to_hex(), "fee": fee}))
 }
 
+/// A waiting blob's bytes go unless a waiting transaction brings them (crate::lightsvc's `send` with a blob, after the
+/// pool refused its transaction): checked under the pool's lock, so the bytes another transaction just took the same
+/// blob in with stay.
+pub fn let_go_unless_pooled(id: &arcade_arc::merkle::Hash) {
+    let Some(svc) = svc() else { return crate::arcblob::let_go(id) };
+    let st = svc.st.lock().unwrap();
+    if !st.pool.iter().any(|w| w.blobs.iter().any(|b| b.0 == *id)) {
+        crate::arcblob::let_go(id);
+    }
+}
+
 /// `arc.pool`: the transactions waiting here, in order of arrival.
 /// The waiting transactions as they are, in the order they came (at most `max`).
 /// Outputs paying `script` of transactions waiting in the pool that no other waiting transaction spends: a wallet's

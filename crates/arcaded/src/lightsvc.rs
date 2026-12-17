@@ -389,7 +389,8 @@ fn send_bringing(node: &Node, chain: &str, hex_tx: &str, bytes: &[u8]) -> Result
     let had = crate::arcblob::here(&id);
     let sent = crate::arcsvc::submit(&json!({"hex": hex_tx.trim(), "blobs": [hex::encode(bytes)]}));
     if sent.is_err() && !had {
-        crate::arcblob::let_go(&id);
+        // (Not when another transaction brought the same bytes in the meantime: it waits with them.)
+        crate::arcsvc::let_go_unless_pooled(&id);
     }
     let r = sent.map_err(|e| format!("refused: {e}"))?;
     let _ = node.app.event("wallet", &format!("pooled ARCADE transaction {} and its blob ({} bytes) for a light client", tx.txid.to_hex(), bytes.len()));
