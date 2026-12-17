@@ -49,12 +49,14 @@ on from arcade to arcade.
 - `id` is the client's id for the UTC day: the first 8 bytes, in hex, of sha256("arcade-browser-id" || the day
   (seconds / 86400, 8 bytes big-endian) || its mesh id's 32 bytes). Every arcade it links to that day lists it by the
   same id, so it shows once; the next day's id has nothing to do with it, and no id is the mesh id or a part of it, so
-  a browser can't be followed from day to day by its id. `tag` its @handle when that arcade checked the proof (left out
-  otherwise). Never an address, nor anything the client asked for.
+  a browser can't be followed from day to day by its id. `tag` its @handle when that arcade checked the proof. Only a
+  browser whose user proved a registered @handle is listed by itself; the others are only counted (`anon`). Never an
+  address, nor anything the client asked for.
 - It goes out when the list changes (2 minutes apart at least) and every 10 minutes while there are any. A list is
   dropped 25 minutes after its `at`, so an arcade that went away takes its list with it.
-- `n` counts every light client linked to that arcade; `anon` those it only counts and doesn't list: the ones that
-  asked not to be listed (`unlisted` in `hi`). A record without `anon` counts none.
+- `n` counts every light client linked to that arcade; `anon` those it only counts and doesn't list: those with no
+  proven @handle and the ones that asked not to be listed (`unlisted` in `hi`). A record without `anon` counts none (an
+  entry with no `tag` in it is counted, not listed).
 - `mesh.overview` has them under `browsers`, each once, with the arcades it links to (`via`), and under `new_users`
   how many each arcade only counts (`[{node, count}]`; the Home tab shows "N new users" for it).
 - It is shown only: an arcade reports its own clients, and nothing that pays, weighs or opens a read uses it.

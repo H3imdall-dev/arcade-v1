@@ -441,8 +441,9 @@ function arcadeDetail(a) {
       : h("div", { class: "meta" }, "offers nothing to other arcades"));
 }
 
-// One browser: who uses it (its proven @handle, else a new user by the browser's own id), and the arcades it links to.
-const browserName = (b) => (b.tag ? "@" + b.tag : "New user " + b.id.slice(0, 8));
+// One browser: who uses it (its proven @handle: only those with one are listed; the rest are "new users", counted per
+// arcade), and the arcades it links to.
+const browserName = (b) => (b.tag ? "@" + b.tag : "browser " + String(b.id || "").slice(0, 8));
 function browserVia(b) {
   const ov = MESHV.ov, me = ov.me || {};
   return (b.via || []).map((n) => {
@@ -454,7 +455,7 @@ function browserVia(b) {
 function browserPanel(b) {
   const via = browserVia(b);
   return meshPanel("b:" + b.id, [
-    h("span", { class: "mt-name" }, h("i", { class: "mt-dot" }), b.tag ? h("b", { translate: "no" }, "@" + b.tag) : h("b", {}, h("span", {}, "New user"), " ", h("span", { translate: "no" }, b.id.slice(0, 8)))),
+    h("span", { class: "mt-name" }, h("i", { class: "mt-dot" }), h("b", { translate: "no" }, browserName(b))),
     h("span", { class: "mt-sub", translate: "no" }, b.app || "browser"),
     h("span", { class: "mt-sub" }, h("span", {}, "through"), " ", h("span", { translate: "no" }, via[0] + (via.length > 1 ? ` +${via.length - 1}` : "")))]);
 }
@@ -466,7 +467,7 @@ function browserDetail(b) {
       h("span", { class: "pill ok" }, `linked ${ago(b.since)}`), closeMesh()),
     h("div", { class: "meta" }, h("span", {}, "Today's id"), " ", h("code", { translate: "no" }, b.id)),
     h("div", { class: "meta" }, h("span", {}, "Linked through:"), " ", h("span", { translate: "no" }, browserVia(b).join(", "))),
-    h("div", { class: "meta" }, b.tag ? "Its @handle is registered and checked by the arcade it links to." : "No registered @handle yet: it can't read the chains until it has one."));
+    h("div", { class: "meta" }, "Its @handle is registered, as the arcade it links to checked."));
 }
 
 function meOwnCard(me) {

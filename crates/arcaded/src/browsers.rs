@@ -1,11 +1,12 @@
 //! Browsers on the mesh: the light clients (lightsvc.rs: the Arcade Browser and the like) linked to each arcade, told
 //! across the mesh, so every arcade's Home tab shows who is on it and not only those linked to itself.
 //!
-//! - **The record** (`{t:"lb", v:1, node, at, n, list:[{id, app, since, tag?}], sig}`): the light clients one arcade
-//!   serves now, signed with its mesh key. `id` is a day's id for the client ([`browser_id`]: 16 hex of a hash of the UTC
+//! - **The record** (`{t:"lb", v:1, node, at, n, anon, list:[{id, app, since, tag}], sig}`): the light clients one
+//!   arcade serves now, signed with its mesh key. Listed by itself only one whose user proved a registered @handle and
+//!   didn't ask not to be (`unlisted` in its `lc hi`); the others only counted (`anon`). `id` is a day's id for the client ([`browser_id`]: 16 hex of a hash of the UTC
 //!   day and its mesh id), the same at every arcade it links to that day, new the next, and never its mesh id or a part
 //!   of it: a browser can't be followed from day to day by its id. `app` what it said it is, `tag` its @handle when that arcade checked the proof
-//!   (handlegate.rs). `n` counts them all. Never an IP address, nor anything a client asked for.
+//!   (handlegate.rs). `n` counts them all, `anon` those only counted. Never an IP address, nor anything a client asked for.
 //! - **How it travels:** as the shared system info does (sysinfo.rs): on every link at link-up, passed on when it is
 //!   newer than what an arcade had, with per-arcade and per-link limits. Sent when the list changes (CHANGE_GAP apart
 //!   at least) and every EVERY while there are any; an empty list once, when the last one left. Newest `at` wins; a
@@ -63,19 +64,17 @@ pub fn browser_id(node: &str, day: u64) -> String {
 }
 
 /// The light clients linked here (lightsvc::list) as the record lists them on `now`'s day, and how many it only counts
-/// (`anon`): those that asked not to be listed (`unlisted` in their `lc hi`), and any past LIST_MAX.
+/// (`anon`): those with no proven @handle, those that asked not to be listed (`unlisted` in their `lc hi`), and any
+/// past LIST_MAX. Only a browser whose user proved a registered @handle is listed by itself.
 fn entries(lights: &[Value], now: u64) -> (Vec<Value>, u64) {
     let mut v: Vec<Value> = lights
         .iter()
         .filter(|l| l["unlisted"] != true)
         .filter_map(|l| {
+            let tag = l["tag"].as_str().filter(|t| tag_ok(t))?;
             let id = browser_id(l["node"].as_str()?, now / 86_400);
             let app: String = l["app"].as_str().unwrap_or("").chars().filter(|c| app_char(*c)).take(APP_MAX).collect();
-            let mut e = json!({"id": id, "app": app.trim(), "since": l["since"].as_u64().unwrap_or(0)});
-            if let Some(t) = l["tag"].as_str().filter(|t| tag_ok(t)) {
-                e["tag"] = json!(t);
-            }
-            Some(e)
+            Some(json!({"id": id, "app": app.trim(), "since": l["since"].as_u64().unwrap_or(0), "tag": tag}))
         })
         .collect();
     v.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -189,7 +188,9 @@ impl Heard {
             v.push(json!({"node": me, "count": own}));
         }
         for (node, x) in self.recs.iter().filter(|(_, x)| x.at + KEEP >= now) {
-            let c = x.rec["anon"].as_u64().unwrap_or(0);
+            // (An entry with no @handle, as the first records had: counted, not listed.)
+            let untagged = x.rec["list"].as_array().map_or(0, |l| l.iter().filter(|e| !e["tag"].is_string()).count() as u64);
+            let c = x.rec["anon"].as_u64().unwrap_or(0).saturating_add(untagged);
             if c > 0 {
                 v.push(json!({"node": node, "count": c}));
             }
@@ -202,12 +203,13 @@ impl Heard {
     }
 
     /// Every browser once, longest on first: `own` are those linked to `me`. `via`: the arcades it is linked to.
-    /// A tag is each arcade's own word: ours wins; two other arcades naming the same browser differently name none.
+    /// Only those with an @handle. A tag is each arcade's own word: ours wins; two other arcades naming the same browser differently name none.
     fn all(&self, me: &str, own: &[Value], now: u64) -> Vec<Value> {
         let mut out: BTreeMap<String, Value> = BTreeMap::new();
         let (mut sure, mut disputed) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         let mut add = |node: &str, e: &Value| {
-            let Some(id) = e["id"].as_str() else { return };
+            // Only a browser with a proven @handle is listed by itself (the rest are counted: `counts`).
+            let (Some(id), true) = (e["id"].as_str(), e["tag"].is_string()) else { return };
             let b = out.entry(id.to_string()).or_insert_with(|| json!({"id": id, "app": e["app"], "since": e["since"], "tag": null, "via": []}));
             if e["tag"].is_string() && !sure.contains(id) && !disputed.contains(id) {
                 if b["tag"].is_null() {
@@ -231,7 +233,8 @@ impl Heard {
         for (node, x) in self.recs.iter().filter(|(_, x)| x.at + KEEP >= now) {
             x.rec["list"].as_array().into_iter().flatten().for_each(|e| add(node, e));
         }
-        let mut v: Vec<Value> = out.into_values().collect();
+        // (Two arcades naming it differently: no name, so not listed.)
+        let mut v: Vec<Value> = out.into_values().filter(|b| b["tag"].is_string()).collect();
         v.sort_by_key(|b| b["since"].as_u64().unwrap_or(0));
         v
     }
@@ -344,12 +347,30 @@ mod tests {
         assert_eq!(h.take("me", "l1", &a, NOW), Ok(()));
         assert_eq!(h.take("me", "l1", &b, NOW), Ok(()));
         let v = h.all("me", &entries(&[light("c", Some("here"), 60)], NOW).0, NOW);
-        assert_eq!(v.len(), 3, "{v:?}");
+        assert_eq!(v.len(), 2, "{v:?}");
         let one = v.iter().find(|x| x["id"] == bid("a")).unwrap();
-        assert_eq!((one["tag"].as_str(), one["since"].as_u64(), one["via"].as_array().unwrap().len()), (Some("somebody"), Some(30), 2));
-        assert!(v.iter().any(|x| x["id"] == bid("b") && x["tag"].is_null()), "one without a name is listed by its id");
+        assert_eq!((one["tag"].as_str(), one["since"].as_u64(), one["via"].as_array().unwrap().len()), (Some("somebody"), Some(50), 1));
+        assert!(!v.iter().any(|x| x["id"] == bid("b")), "one without a name isn't listed");
+        assert_eq!(a["anon"], json!(1));
+        let c = h.counts("me", 0, NOW);
+        assert!(c.len() == 2 && c.iter().all(|x| x["count"] == 1), "counted where they link: {c:?}");
         assert!(v.iter().any(|x| x["tag"] == "here" && x["via"] == json!(["me"])), "our own too");
         assert!(h.all("me", &[], NOW + KEEP + 1).is_empty(), "gone with the arcade that told of them");
+    }
+
+    #[test]
+    fn a_browser_without_a_handle_is_only_counted() {
+        let (list, anon) = entries(&[light("a", None, 5), light("b", Some("bob"), 5)], NOW);
+        assert_eq!((list.len(), anon), (1, 1));
+        assert_eq!(list[0]["tag"], json!("bob"));
+        // A record from before (an entry with no @handle): counted, not listed.
+        let mut h = Heard::default();
+        let k = SigningKey::from_bytes(&[9; 32]);
+        let mut old = json!({"t": "lb", "v": 1, "node": hex::encode(k.verifying_key().to_bytes()), "at": NOW, "n": 1, "list": [{"id": bid("z"), "app": "x", "since": 1}]});
+        arcade_mesh::canon::sign_json(&k, &mut old, &["sig"], b"");
+        assert_eq!(h.take("me", "l", &old, NOW), Ok(()));
+        assert!(h.all("me", &[], NOW).is_empty());
+        assert_eq!(h.counts("me", 0, NOW), vec![json!({"node": old["node"], "count": 1})]);
     }
 
     #[test]
@@ -379,13 +400,13 @@ mod tests {
         let v = h.all("me", &entries(&[light("a", Some("alice"), 5)], NOW).0, NOW);
         let tag = |id: &str| v.iter().find(|x| x["id"] == bid(id)).unwrap()["tag"].clone();
         assert_eq!(tag("a"), json!("alice"), "ours wins");
-        assert_eq!(tag("b"), Value::Null, "two others disagree: no name");
+        assert!(!v.iter().any(|x| x["id"] == bid("b")), "two others disagree: no name, not listed");
     }
 
     #[test]
     fn only_newer_signed_records_in_form_are_taken() {
         let mut h = Heard::default();
-        let a = rec(1, NOW, &[light("a", None, 1)]);
+        let a = rec(1, NOW, &[light("a", Some("ann"), 1)]);
         let me = a["node"].as_str().unwrap().to_string();
         assert_eq!(h.take(&me, "l", &a, NOW), Err("our own"));
         assert_eq!(h.take("me", "l", &rec(1, NOW + FUTURE + 1, &[]), NOW), Err("from the future"));
@@ -419,7 +440,7 @@ mod tests {
 
     #[test]
     fn told_on_a_change_and_now_and_then_never_while_empty() {
-        let one = entries(&[light("a", None, 1)], NOW).0;
+        let one = entries(&[light("a", Some("ann"), 1)], NOW).0;
         assert!(!due(None, &[], 0, 0, NOW), "nothing to say");
         assert!(due(None, &one, 0, 1, NOW));
         assert!(due(None, &[], 1, 1, NOW), "one only counted is told too");
