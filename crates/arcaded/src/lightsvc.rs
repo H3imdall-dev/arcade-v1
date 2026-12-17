@@ -20,7 +20,9 @@
 //!   git     {path, query, from}         a read of the ARCADE chain's repositories (/r/git/..., arcgit::page_read), its
 //!                                       bytes from `from` on, GIT_PART at most: a pack can be bigger than an answer
 //!   blobs   {ids}                       many small blobs of them at once (a repository's pack indexes), those held here
-//!   send    {chain, hex | blob}         broadcast a signed transaction (sitesvc::broadcast: checked, then relayed)
+//!   send    {chain, hex | blob}         broadcast a signed transaction (sitesvc::broadcast: checked, then relayed); hex
+//!                                       *and* a blob: an ARCADE transaction and the bytes of the blob it brings (a
+//!                                       profile's picture), MAX_ASK_BLOB at most (send_bringing)
 //!
 //! Only a client whose user has a registered @handle is answered (handlegate.rs: it sends the same `op me` proof as
 //! arcades do), but for what it takes to get one: `chains`, `coins`, `fee`, `send` and the explorer.tag read.
@@ -61,7 +63,7 @@ pub const BYTES_PER_WINDOW: usize = 16 << 20;
 pub const LIGHT_BYTES_PER_WINDOW: usize = 64 << 20;
 /// Questions from all light links together that may be asked on of other arcades per WINDOW.
 pub const MESH_PER_WINDOW: u32 = 40;
-/// A question sent in slices (a raw transaction): at most this many bytes in all.
+/// A question sent in slices (a raw transaction, or the blob a transaction brings): at most this many bytes in all.
 pub const MAX_ASK_BLOB: usize = 256 << 10;
 /// Nothing heard from a light link for this long: it ends (it pings, or is pinged every 15 s).
 const SILENT: Duration = Duration::from_secs(120);
@@ -338,6 +340,32 @@ fn open_to_all(ask: &Value) -> bool {
     }
 }
 
+/// `send` of an ARCADE transaction together with the bytes of the blob it brings: a light client keeps no blobs of its own,
+/// so without them every arcade refuses the transaction ("a blob it brings isn't here"). The bytes must be the ones a
+/// record of the transaction names; they are held as any waiting blob is, and let go at once when the pool doesn't take
+/// the transaction, so nobody can leave bytes here without paying for them.
+fn send_bringing(node: &Node, chain: &str, hex_tx: &str, bytes: &[u8]) -> Result<Value, String> {
+    let p = crate::chains::find(chain).ok_or_else(|| format!("unknown chain {chain}"))?;
+    let net = crate::arcsvc::svc_net().filter(|_| crate::arcsvc::own(p)).ok_or("refused: a transaction that brings a blob goes through an arcade that keeps the ARCADE chain itself")?;
+    let raw = hex::decode(hex_tx.trim()).map_err(|_| "hex is not hex".to_string())?;
+    let tx = arcade_chain::Tx::parse_with(&raw, &p.format).map_err(|e| format!("not a {} transaction: {e}", p.name))?;
+    let id = brings(&net, &tx, bytes).ok_or("refused: those bytes aren't a blob this transaction brings")?;
+    let had = crate::arcblob::here(&id);
+    let sent = crate::arcsvc::submit(&json!({"hex": hex_tx.trim(), "blobs": [hex::encode(bytes)]}));
+    if sent.is_err() && !had {
+        crate::arcblob::let_go(&id);
+    }
+    let r = sent.map_err(|e| format!("refused: {e}"))?;
+    let _ = node.app.event("wallet", &format!("pooled ARCADE transaction {} and its blob ({} bytes) for a light client", tx.txid.to_hex(), bytes.len()));
+    Ok(json!({"txid": tx.txid.to_hex(), "fee": r["fee"], "size": raw.len(), "pooled": true, "blob": hex::encode(id)}))
+}
+
+/// The id of `bytes` when a blob record of `tx` names them.
+fn brings(net: &arcade_arc::params::Net, tx: &arcade_chain::Tx, bytes: &[u8]) -> Option<arcade_arc::merkle::Hash> {
+    let id = arcade_arc::blob::id_of_bytes(net, bytes);
+    arcade_arc::blob::records(tx).iter().any(|r| r.id(net) == id).then_some(id)
+}
+
 /// One question from light client `peer` (`blob`: what came with it).
 pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Answer, String> {
     if !open_to_all(ask) && crate::handlegate::proven(peer).is_none() {
@@ -449,6 +477,7 @@ pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Ans
         "send" => {
             let chain = ask["chain"].as_str().ok_or("chain required")?;
             let hex_tx = match ask["hex"].as_str() {
+                Some(h) if h.len() <= MAX_HEX && !blob.is_empty() => return send_bringing(node, chain, h, blob).map(Answer::Json),
                 Some(h) if h.len() <= MAX_HEX => h.to_string(),
                 Some(_) => return Err("a big transaction comes as a blob".into()),
                 None if !blob.is_empty() => hex::encode(blob),
@@ -736,6 +765,43 @@ mod tests {
             assert!(refused, "a burst past ASKS_PER_WINDOW is refused");
             drop(c);
         });
+    }
+
+    /// Sends the ARCADE transaction LIGHT_HEX with the blob in the file LIGHT_BLOB, in slices, to the arcade at LIGHT_ADDR, as a
+    /// browser does, for tests/regtest/lightblobnet.py.
+    #[test]
+    #[ignore]
+    fn a_browser_sends_a_blob_for_a_net_test() {
+        let var = |k: &str| std::env::var(k).unwrap();
+        let mut c = Link::dial(&var("LIGHT_ADDR"), "arcade-main", &SigningKey::from_bytes(&[0x5b; 32]), None).unwrap();
+        c.send(&Frame::new(json!({"t": "lc", "op": "hi", "app": "Arcade Browser", "v": "9.9.9"}))).unwrap();
+        let blob = std::fs::read(var("LIGHT_BLOB")).unwrap();
+        let mut ask = json!({"do": "send", "chain": "arctest", "hex": var("LIGHT_HEX")});
+        let slices: Vec<&[u8]> = blob.chunks(60 * 1024).collect();
+        for (k, s) in slices.iter().enumerate() {
+            let mut head = json!({"t": "lc", "op": "q", "id": 1, "seq": k, "end": k + 1 == slices.len()});
+            if k == 0 {
+                head["ask"] = ask.take();
+            }
+            let mut f = Frame::new(head);
+            f.blob = s.to_vec();
+            c.send(&f).unwrap();
+        }
+        println!("answer {}", match read_answer(&mut c, 1) { Ok((v, _)) => v, Err(e) => json!({"err": e}) });
+    }
+
+    #[test]
+    fn only_the_bytes_a_transaction_brings_go_with_it() {
+        use arcade_arc::blob::{id_of_bytes, Class, Encoding, Record};
+        let net = arcade_arc::params::TESTNET;
+        let picture = vec![7u8; 5_000];
+        let k = arcade_wallet::SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let script = arcade_wallet::keys::p2pkh_script_for(&arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &k));
+        let coin = arcade_wallet::tx::Utxo { outpoint: arcade_chain::OutPoint { txid: arcade_chain::Hash256([9; 32]), vout: 0 }, value: 100_000_000, script };
+        let record = Record::of(&picture, Class::Permanent, Encoding::Plain, "image/webp").script();
+        let tx = arcade_wallet::tx::sign_p2pkh(&arcade_chain::params::DOGECOIN_MAIN, &[coin], &[arcade_wallet::tx::TxOutSpec { value: 0, script: record }], &k, 1);
+        assert_eq!(brings(&net, &tx, &picture), Some(id_of_bytes(&net, &picture)));
+        assert_eq!(brings(&net, &tx, &picture[1..]), None, "other bytes are not held for it");
     }
 
     /// A browser linked to an arcade at LIGHT_ADDR for LIGHT_SECS, for tests/regtest/browsernet.py.

@@ -117,6 +117,16 @@ unshare -Urn sh -c 'ip link set lo up; python3 tests/regtest/borrownet.py target
 
 It prints `RESULT: PASS` (exit 0) or the failed steps. It takes about 10 minutes.
 
+## A browser brings a blob (`lightblobnet.py`)
+
+Two arcades on a closed ARCADE chain. A builds a transaction with a picture's blob and doesn't send it; a light client
+hands it and the bytes to B. Without the bytes, or with others, B refuses it; with them B pools it, a block brings it, and
+both arcades have the picture.
+
+```
+unshare -Urn sh -c 'ip link set lo up; python3 tests/regtest/lightblobnet.py target/debug/arcaded /tmp/lightblobnet <arcaded test program>'
+```
+
 ## Browsers on the mesh (`browsernet.py`)
 
 Three arcades in a row on a closed network (docs/LIGHT.md, "Who is on the mesh"). A browser links to the first: all three
