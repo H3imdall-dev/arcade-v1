@@ -100,6 +100,8 @@ A big question, such as a transaction over 48 KB of hex, comes in slices:
 | `fee` | `chain` | the fee rate and dust (`sitesvc::fee`) |
 | `send` | `chain`, `hex` (or the blob) | broadcast (`sitesvc::broadcast`): checked first, then relayed |
 | `send` | `chain`, `hex` *and* a blob | an ARCADE transaction and the bytes of the blob it brings (a profile's picture), 256 kB at most: the bytes must be the ones its blob record names, and are let go when the transaction is refused |
+| `stamp` | `chain`, `record` | this arcade's D:// registrar stamp on a post, comment or quote its author signed (`dproto::stamp`, as `dogefeed.stamp`), and the address its 0.1 coin fee goes to |
+| `act_stamp` | `chain`, `op`, `target`, `inputs`, `recipient`, `fee` | the same for a like, follow or tip the client builds (`dproto::sign_action`): the 80 bytes to put in it |
 
 **Only a client whose user has a registered @handle is answered.** Without one, what it takes to get one is open:
 `chains`, `coins`, `fee`, `send`, and `x` for `explorer.tag` (is a name taken, and by whom). So a new user can make a
