@@ -50,7 +50,8 @@ fn key_of_net(net: &str) -> String {
 }
 
 fn name_of(key: &str) -> String {
-    by_key(key).map(|p| p.name.to_string()).unwrap_or_else(|| key.to_string())
+    // (The ARCADE chain isn't among the coins: by_key doesn't know it.)
+    by_key(key).or_else(|| crate::arcsvc::defined().filter(|p| p.key == key)).map(|p| p.name.to_string()).unwrap_or_else(|| key.to_string())
 }
 
 /// Every other arcade linked or heard from lately (offers, chain copies, index copies, hold reports): the arcades
@@ -276,5 +277,7 @@ pub fn overview(node: &Node) -> Value {
         "mesh": {"linked": arcades.iter().filter(|a| a["linked"] == true).count(), "heard": arcades.iter().filter(|a| a["linked"] != true).count(), "chains": avail},
         "arcades": arcades,
         "light_clients": crate::lightsvc::list(),
+        // Every browser on the mesh, as the arcades they link to tell (browsers.rs).
+        "browsers": crate::browsers::list(node),
     })
 }
