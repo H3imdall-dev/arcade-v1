@@ -459,6 +459,8 @@ button.mt-box:hover, .mt:hover { border-color: var(--accent); }
 .mt-dot.slow { background: var(--trust-yellow); }
 .mt-dot.off { background: var(--trust-grey); }
 .mt-sub { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+#h-anon { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+#h-anon[hidden] { display: none; }
 .mt-coins { display: flex; align-items: center; gap: 4px; min-height: 18px; color: var(--muted); font-size: 11px; }
 :is(.mt-coins, .mt-chain) .logo { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 9px; font-weight: 700; color: #fff; flex: none; overflow: hidden; }
 :is(.mt-coins, .mt-chain) .logo img { width: 100%; height: 100%; }

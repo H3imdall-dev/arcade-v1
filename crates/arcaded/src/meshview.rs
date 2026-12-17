@@ -94,6 +94,7 @@ pub fn ledger_digest(node: &Node, c: u16, floor: u32, at: u32) -> Option<String>
 
 pub fn overview(node: &Node) -> Value {
     let now = arcade_app::now();
+    let (browsers, new_users) = crate::browsers::list(node);
     // Links are kept by address; here they're looked up by node.
     let links: BTreeMap<String, crate::node::LinkInfo> =
         node.links.lock().unwrap().values().map(|l| (l.node_id.clone(), l.clone())).collect();
@@ -277,7 +278,8 @@ pub fn overview(node: &Node) -> Value {
         "mesh": {"linked": arcades.iter().filter(|a| a["linked"] == true).count(), "heard": arcades.iter().filter(|a| a["linked"] != true).count(), "chains": avail},
         "arcades": arcades,
         "light_clients": crate::lightsvc::list(),
-        // Every browser on the mesh, as the arcades they link to tell (browsers.rs).
-        "browsers": crate::browsers::list(node),
+        // Every browser on the mesh, as the arcades they link to tell (browsers.rs), and per arcade those only counted.
+        "browsers": browsers,
+        "new_users": new_users,
     })
 }

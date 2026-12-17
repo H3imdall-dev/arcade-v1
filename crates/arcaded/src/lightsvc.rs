@@ -3,7 +3,8 @@
 //! port, say what they are, and then ask; this arcade answers from what it holds or finds on the mesh, as it answers
 //! its own window. Existing arcades ignore the kind, so a light client simply gets no answer from them.
 //!
-//!   lc hi   {app, v}                                  "I am a light client" (answered with lc hi: chains, tips)
+//!   lc hi   {app, v, unlisted?}                       "I am a light client" (answered with lc hi: chains, tips);
+//!                                                     unlisted: only counted in the browsers told to the mesh
 //!   lc q    {id, ask, [seq, end]} [+ blob slice]      a question; a big one (a raw transaction) in slices of a blob
 //!   lc a    {id, result | err, [seq, end, ctype]}     the answer; big JSON as zlib slices, bytes as raw slices
 //!
@@ -92,6 +93,8 @@ struct Light {
     /// What it said it is ("Arcade Browser 0.1.0"), shown in mesh.overview.
     app: String,
     since: u64,
+    /// It asked not to be listed to other arcades (`unlisted` in its `lc hi`): browsers.rs only counts it.
+    unlisted: bool,
     ip: Option<IpAddr>,
     window: Instant,
     asks: u32,
@@ -152,7 +155,7 @@ pub fn is_light(peer: &str) -> bool {
 pub fn list() -> Vec<Value> {
     let mut v: Vec<Value> = lights()
         .iter()
-        .map(|(id, l)| json!({"node": id, "app": l.app, "since": l.since, "tag": crate::handlegate::proven(id)}))
+        .map(|(id, l)| json!({"node": id, "app": l.app, "since": l.since, "tag": crate::handlegate::proven(id), "unlisted": l.unlisted}))
         .collect();
     v.sort_by_key(|x| x["since"].as_u64().unwrap_or(0));
     v
@@ -228,9 +231,10 @@ pub fn on_hi(node: &Node, link: &mut Link, f: &Frame, ip: Option<IpAddr>) -> Res
         let what = format!("{app} {v}").trim().to_string();
         eprintln!("mesh: light client {} linked ({what})", &peer[..peer.len().min(16)]);
         // (Another link of one here already keeps its allowance and since when.)
-        let me = l.entry(peer.clone()).or_insert_with(|| Light { links: 0, app: String::new(), since: arcade_app::now(), ip: None, window: Instant::now(), asks: 0, bytes: 0, partial: None });
+        let me = l.entry(peer.clone()).or_insert_with(|| Light { links: 0, app: String::new(), since: arcade_app::now(), unlisted: false, ip: None, window: Instant::now(), asks: 0, bytes: 0, partial: None });
         me.links += 1;
         me.app = what;
+        me.unlisted = f.head["unlisted"] == true;
         me.ip = Some(ip);
     }
     // If it proved its @handle before saying hi, it was taken for an arcade: not one.
@@ -622,7 +626,7 @@ mod tests {
 
     fn fresh(peer: &str, ip: &str) -> Light {
         let _ = peer;
-        Light { links: 1, app: "Arcade Browser 0.1.0".into(), since: 1, ip: Some(ip.parse().unwrap()), window: Instant::now(), asks: 0, bytes: 0, partial: None }
+        Light { links: 1, app: "Arcade Browser 0.1.0".into(), since: 1, unlisted: false, ip: Some(ip.parse().unwrap()), window: Instant::now(), asks: 0, bytes: 0, partial: None }
     }
 
     #[test]
@@ -858,9 +862,15 @@ mod tests {
     #[ignore]
     fn a_browser_for_a_net_test() {
         let (addr, secs) = (std::env::var("LIGHT_ADDR").unwrap(), std::env::var("LIGHT_SECS").unwrap().parse().unwrap());
-        let mut c = Link::dial(&addr, "arcade-main", &SigningKey::from_bytes(&[0x5a; 32]), None).unwrap();
-        c.send(&Frame::new(json!({"t": "lc", "op": "hi", "app": "Arcade Browser", "v": "9.9.9"}))).unwrap();
-        println!("id {}", hex::encode(SigningKey::from_bytes(&[0x5a; 32]).verifying_key().to_bytes()));
+        // LIGHT_KEY: another browser (a byte of its key); LIGHT_UNLISTED: it asks not to be listed.
+        let key = SigningKey::from_bytes(&[std::env::var("LIGHT_KEY").ok().and_then(|k| k.parse().ok()).unwrap_or(0x5a); 32]);
+        let mut c = Link::dial(&addr, "arcade-main", &key, None).unwrap();
+        let mut hi = json!({"t": "lc", "op": "hi", "app": "Arcade Browser", "v": "9.9.9"});
+        if std::env::var("LIGHT_UNLISTED").is_ok() {
+            hi["unlisted"] = json!(true);
+        }
+        c.send(&Frame::new(hi)).unwrap();
+        println!("id {}", hex::encode(key.verifying_key().to_bytes()));
         let until = Instant::now() + Duration::from_secs(secs);
         let mut asked = false;
         while Instant::now() < until {

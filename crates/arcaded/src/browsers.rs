@@ -62,10 +62,12 @@ pub fn browser_id(node: &str, day: u64) -> String {
     hex::encode(&h[..ID_LEN / 2])
 }
 
-/// The light clients linked here (lightsvc::list) as the record lists them on `now`'s day.
-fn entries(lights: &[Value], now: u64) -> Vec<Value> {
+/// The light clients linked here (lightsvc::list) as the record lists them on `now`'s day, and how many it only counts
+/// (`anon`): those that asked not to be listed (`unlisted` in their `lc hi`), and any past LIST_MAX.
+fn entries(lights: &[Value], now: u64) -> (Vec<Value>, u64) {
     let mut v: Vec<Value> = lights
         .iter()
+        .filter(|l| l["unlisted"] != true)
         .filter_map(|l| {
             let id = browser_id(l["node"].as_str()?, now / 86_400);
             let app: String = l["app"].as_str().unwrap_or("").chars().filter(|c| app_char(*c)).take(APP_MAX).collect();
@@ -78,20 +80,23 @@ fn entries(lights: &[Value], now: u64) -> Vec<Value> {
         .collect();
     v.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     v.truncate(LIST_MAX);
-    v
+    let anon = lights.len().saturating_sub(v.len()) as u64;
+    (v, anon)
 }
 
 /// Whether a record as heard is one an arcade would have made. Anything else is dropped whole.
 fn well_formed(r: &Value) -> Result<(), &'static str> {
     let o = r.as_object().ok_or("not an object")?;
-    if r["t"] != "lb" || r["v"] != 1 || o.keys().any(|k| !matches!(k.as_str(), "t" | "v" | "node" | "at" | "n" | "list" | "sig")) {
+    if r["t"] != "lb" || r["v"] != 1 || o.keys().any(|k| !matches!(k.as_str(), "t" | "v" | "node" | "at" | "n" | "anon" | "list" | "sig")) {
         return Err("not a v1 record");
     }
     if !r["node"].as_str().is_some_and(|n| is_hex(n, 64)) || !r["sig"].as_str().is_some_and(|s| is_hex(s, 128)) || r["at"].as_u64().is_none() {
         return Err("no node, time or signature");
     }
     let list = r["list"].as_array().filter(|l| l.len() <= LIST_MAX).ok_or("no list")?;
-    if !r["n"].as_u64().is_some_and(|n| n >= list.len() as u64 && n <= 65_536) {
+    // `anon` (those only counted) may be left out: none.
+    let anon = if o.contains_key("anon") { r["anon"].as_u64().ok_or("a count out of form")? } else { 0 };
+    if !r["n"].as_u64().is_some_and(|n| n >= (list.len() as u64).saturating_add(anon) && n <= 65_536) {
         return Err("a count out of form");
     }
     let ok = |e: &Value| {
@@ -177,6 +182,21 @@ impl Heard {
         Ok(())
     }
 
+    /// Per arcade (`me` with `own`, then each heard), how many browsers its record only counts: `[{node, count}]`.
+    fn counts(&self, me: &str, own: u64, now: u64) -> Vec<Value> {
+        let mut v = Vec::new();
+        if own > 0 {
+            v.push(json!({"node": me, "count": own}));
+        }
+        for (node, x) in self.recs.iter().filter(|(_, x)| x.at + KEEP >= now) {
+            let c = x.rec["anon"].as_u64().unwrap_or(0);
+            if c > 0 {
+                v.push(json!({"node": node, "count": c}));
+            }
+        }
+        v
+    }
+
     fn expire(&mut self, now: u64) {
         self.recs.retain(|_, e| e.at + KEEP >= now);
     }
@@ -228,16 +248,16 @@ fn mine() -> MutexGuard<'static, Option<Value>> {
     M.get_or_init(Default::default).lock().unwrap()
 }
 
-/// Whether the list goes out now: `last` the record sent last, `list` what it would say.
-fn due(last: Option<&Value>, list: &[Value], n: usize, now: u64) -> bool {
-    let Some(last) = last else { return !list.is_empty() };
+/// Whether the list goes out now: `last` the record sent last, `list` and `anon` what it would say, `n` of them all.
+fn due(last: Option<&Value>, list: &[Value], anon: u64, n: usize, now: u64) -> bool {
+    let Some(last) = last else { return n > 0 };
     let at = last["at"].as_u64().unwrap_or(0);
-    let changed = last["list"].as_array().map(Vec::as_slice) != Some(list) || last["n"] != json!(n);
-    (changed && at + CHANGE_GAP <= now) || (!list.is_empty() && at + EVERY <= now)
+    let changed = last["list"].as_array().map(Vec::as_slice) != Some(list) || last["n"] != json!(n) || last["anon"].as_u64().unwrap_or(0) != anon;
+    (changed && at + CHANGE_GAP <= now) || (n > 0 && at + EVERY <= now)
 }
 
-fn record(node: &Node, list: Vec<Value>, n: usize, at: u64) -> Value {
-    let mut r = json!({"t": "lb", "v": 1, "node": node.id_hex(), "at": at, "n": n, "list": list});
+fn record(node: &Node, list: Vec<Value>, anon: u64, n: usize, at: u64) -> Value {
+    let mut r = json!({"t": "lb", "v": 1, "node": node.id_hex(), "at": at, "n": n, "anon": anon, "list": list});
     arcade_mesh::canon::sign_json(&node.identity, &mut r, &["sig"], b"");
     r
 }
@@ -254,10 +274,13 @@ pub fn on_frame(node: &Node, from: &str, h: &Value) {
     }
 }
 
-/// The browsers on the mesh, for mesh.overview.
-pub fn list(node: &Node) -> Vec<Value> {
-    let own = entries(&crate::lightsvc::list(), arcade_app::now());
-    heard().all(&node.id_hex(), &own, arcade_app::now())
+/// The browsers on the mesh, for mesh.overview: those listed, and per arcade how many it only counts
+/// (`[{node, count}]`, ours first).
+pub fn list(node: &Node) -> (Vec<Value>, Vec<Value>) {
+    let now = arcade_app::now();
+    let (own, anon) = entries(&crate::lightsvc::list(), now);
+    let h = heard();
+    (h.all(&node.id_hex(), &own, now), h.counts(&node.id_hex(), anon, now))
 }
 
 /// Background: tells the mesh which light clients are linked here.
@@ -267,10 +290,10 @@ pub fn run(node: std::sync::Arc<Node>) {
         let now = arcade_app::now();
         heard().expire(now);
         let lights = crate::lightsvc::list();
-        let list = entries(&lights, now);
+        let (list, anon) = entries(&lights, now);
         let last = mine().clone();
-        if due(last.as_ref(), &list, lights.len(), now) {
-            let r = record(&node, list, lights.len(), now);
+        if due(last.as_ref(), &list, anon, lights.len(), now) {
+            let r = record(&node, list, anon, lights.len(), now);
             *mine() = Some(r.clone());
             node.mesh_outbox.lock().unwrap().push(r);
         }
@@ -303,13 +326,13 @@ mod tests {
         assert_ne!(today, browser_id(&mesh, NOW / 86_400 + 1), "a new one the next day");
         assert_ne!(today, browser_id(&"cd".repeat(32), NOW / 86_400));
         assert!(!mesh.contains(&today), "no part of the mesh id");
-        let e = entries(&[json!({"node": mesh, "app": "x", "since": 1, "tag": "someone"})], NOW);
+        let (e, _) = entries(&[json!({"node": mesh, "app": "x", "since": 1, "tag": "someone"})], NOW);
         assert_eq!(e[0]["id"], json!(today));
     }
 
     fn rec(key: u8, at: u64, lights: &[Value]) -> Value {
         let k = SigningKey::from_bytes(&[key; 32]);
-        let mut r = json!({"t": "lb", "v": 1, "node": hex::encode(k.verifying_key().to_bytes()), "at": at, "n": lights.len(), "list": entries(lights, at)});
+        let mut r = json!({"t": "lb", "v": 1, "node": hex::encode(k.verifying_key().to_bytes()), "at": at, "n": lights.len(), "anon": entries(lights, at).1, "list": entries(lights, at).0});
         arcade_mesh::canon::sign_json(&k, &mut r, &["sig"], b"");
         r
     }
@@ -320,7 +343,7 @@ mod tests {
         let (a, b) = (rec(1, NOW, &[light("a", Some("somebody"), 50), light("b", None, 40)]), rec(2, NOW, &[light("a", None, 30)]));
         assert_eq!(h.take("me", "l1", &a, NOW), Ok(()));
         assert_eq!(h.take("me", "l1", &b, NOW), Ok(()));
-        let v = h.all("me", &entries(&[light("c", Some("here"), 60)], NOW), NOW);
+        let v = h.all("me", &entries(&[light("c", Some("here"), 60)], NOW).0, NOW);
         assert_eq!(v.len(), 3, "{v:?}");
         let one = v.iter().find(|x| x["id"] == bid("a")).unwrap();
         assert_eq!((one["tag"].as_str(), one["since"].as_u64(), one["via"].as_array().unwrap().len()), (Some("somebody"), Some(30), 2));
@@ -330,12 +353,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unlisted_browser_is_only_counted() {
+        let mut quiet = light("q", Some("quiet"), 5);
+        quiet["unlisted"] = json!(true);
+        let (list, anon) = entries(&[light("a", Some("alice"), 5), quiet.clone()], NOW);
+        assert_eq!((list.len(), anon), (1, 1));
+        assert!(!serde_json::to_string(&list).unwrap().contains("quiet") && list[0]["id"] != json!(bid("q")));
+        let mut h = Heard::default();
+        let r = rec(1, NOW, &[light("a", Some("alice"), 5), quiet]);
+        assert_eq!((r["n"].as_u64(), r["anon"].as_u64()), (Some(2), Some(1)));
+        assert_eq!(h.take("me", "l", &r, NOW), Ok(()));
+        assert_eq!(h.all("me", &[], NOW).len(), 1);
+        assert_eq!(h.counts("me", 2, NOW), vec![json!({"node": "me", "count": 2}), json!({"node": r["node"], "count": 1})]);
+        let mut lie = r.clone();
+        lie["anon"] = json!(5);
+        assert_eq!(well_formed(&lie), Err("a count out of form"), "more counted than it has");
+    }
+
+    #[test]
     fn another_arcade_cannot_name_a_browser_differently() {
         let mut h = Heard::default();
         let (a, b) = (rec(1, NOW, &[light("a", Some("alice"), 5), light("b", Some("bob"), 5)]), rec(2, NOW, &[light("a", Some("mallory"), 5), light("b", Some("mallory"), 5)]));
         assert_eq!(h.take("me", "l1", &a, NOW), Ok(()));
         assert_eq!(h.take("me", "l1", &b, NOW), Ok(()));
-        let v = h.all("me", &entries(&[light("a", Some("alice"), 5)], NOW), NOW);
+        let v = h.all("me", &entries(&[light("a", Some("alice"), 5)], NOW).0, NOW);
         let tag = |id: &str| v.iter().find(|x| x["id"] == bid(id)).unwrap()["tag"].clone();
         assert_eq!(tag("a"), json!("alice"), "ours wins");
         assert_eq!(tag("b"), Value::Null, "two others disagree: no name");
@@ -378,15 +419,17 @@ mod tests {
 
     #[test]
     fn told_on_a_change_and_now_and_then_never_while_empty() {
-        let one = entries(&[light("a", None, 1)], NOW);
-        assert!(!due(None, &[], 0, NOW), "nothing to say");
-        assert!(due(None, &one, 1, NOW));
-        let last = json!({"at": NOW, "n": 1, "list": one});
-        assert!(!due(Some(&last), &one, 1, NOW + EVERY - 1));
-        assert!(due(Some(&last), &one, 1, NOW + EVERY));
-        assert!(!due(Some(&last), &[], 0, NOW + CHANGE_GAP - 1));
-        assert!(due(Some(&last), &[], 0, NOW + CHANGE_GAP), "the last one left");
-        assert!(!due(Some(&json!({"at": NOW, "n": 0, "list": []})), &[], 0, NOW + 10 * EVERY));
+        let one = entries(&[light("a", None, 1)], NOW).0;
+        assert!(!due(None, &[], 0, 0, NOW), "nothing to say");
+        assert!(due(None, &one, 0, 1, NOW));
+        assert!(due(None, &[], 1, 1, NOW), "one only counted is told too");
+        let last = json!({"at": NOW, "n": 1, "anon": 0, "list": one});
+        assert!(!due(Some(&last), &one, 0, 1, NOW + EVERY - 1));
+        assert!(due(Some(&last), &one, 0, 1, NOW + EVERY));
+        assert!(!due(Some(&last), &[], 0, 0, NOW + CHANGE_GAP - 1));
+        assert!(due(Some(&last), &[], 0, 0, NOW + CHANGE_GAP), "the last one left");
+        assert!(due(Some(&last), &[], 1, 1, NOW + CHANGE_GAP), "it asked not to be listed");
+        assert!(!due(Some(&json!({"at": NOW, "n": 0, "list": []})), &[], 0, 0, NOW + 10 * EVERY));
     }
 
     /// The fullest record fits, and is in form.
@@ -396,5 +439,6 @@ mod tests {
         let r = rec(5, NOW, &many);
         assert_eq!(well_formed(&r), Ok(()));
         assert_eq!(r["list"].as_array().unwrap().len(), LIST_MAX);
+        assert_eq!(r["anon"], json!(9), "those past the most listed are counted");
     }
 }

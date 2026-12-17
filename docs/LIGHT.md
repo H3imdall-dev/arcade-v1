@@ -22,6 +22,9 @@ says what it is:
 
 An arcade from before this change ignores the kind, so the client hears nothing back and tries another arcade.
 
+`hi` may carry `"unlisted": true`: the arcade then leaves this client out of the list of browsers it tells the mesh
+("Who is on the mesh") and only counts it. A client that doesn't send it (every older one) is listed as before.
+
 `hi` is refused with `{"t":"lc","op":"hi","err":"…"}` (no `id`) when the arcade already serves `MAX_LIGHT` (128)
 light links, or `MAX_LIGHT_PER_IP` (16) from the client's address. A light client always links in: `hi` on a link the
 arcade dialed is refused too.
@@ -40,7 +43,7 @@ the list of the light clients linked to it and tells it as it tells its shared s
 on from arcade to arcade.
 
 ```
-{"t":"lb","v":1,"node":"<arcade>","at":1800000000,"n":2,"list":[{"id":"3fa9c1d2e4b50718","app":"Arcade Browser 0.1.0","since":1799999000,"tag":"name"},…],"sig":"…"}
+{"t":"lb","v":1,"node":"<arcade>","at":1800000000,"n":3,"anon":1,"list":[{"id":"3fa9c1d2e4b50718","app":"Arcade Browser 0.1.0","since":1799999000,"tag":"name"},…],"sig":"…"}
 ```
 
 - `id` is the client's id for the UTC day: the first 8 bytes, in hex, of sha256("arcade-browser-id" || the day
@@ -50,7 +53,10 @@ on from arcade to arcade.
   otherwise). Never an address, nor anything the client asked for.
 - It goes out when the list changes (2 minutes apart at least) and every 10 minutes while there are any. A list is
   dropped 25 minutes after its `at`, so an arcade that went away takes its list with it.
-- `mesh.overview` has them under `browsers`, each once, with the arcades it links to (`via`).
+- `n` counts every light client linked to that arcade; `anon` those it only counts and doesn't list: the ones that
+  asked not to be listed (`unlisted` in `hi`). A record without `anon` counts none.
+- `mesh.overview` has them under `browsers`, each once, with the arcades it links to (`via`), and under `new_users`
+  how many each arcade only counts (`[{node, count}]`; the Home tab shows "N new users" for it).
 - It is shown only: an arcade reports its own clients, and nothing that pays, weighs or opens a read uses it.
 
 ## The link

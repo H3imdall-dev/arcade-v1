@@ -421,8 +421,11 @@ function arcadePanel(a) {
       h("span", {}, !a.linked ? "heard, not linked" : a.ping_ms == null ? "—" : `${a.ping_ms < 10 ? a.ping_ms.toFixed(1) : Math.round(a.ping_ms)} ms`)),
     coinRow(chains)], !a.linked);
 }
+// Browsers an arcade only counts (no proven @handle, or asked not to be listed): "N new users".
+const newUsersOf = (node) => (MESHV.ov.new_users || []).filter((x) => x.node === node).reduce((n, x) => n + (Number(x.count) || 0), 0);
+const newUsersText = (n) => `${num(n)} new user${n === 1 ? "" : "s"}`;
 function arcadeDetail(a) {
-  const chains = arcadeChains(a);
+  const chains = arcadeChains(a), fresh = newUsersOf(a.node);
   const browsers = (MESHV.ov.browsers || []).filter((b) => (b.via || []).includes(a.node));
   return meshDetail(
     h("div", { class: "top" },
@@ -433,6 +436,7 @@ function arcadeDetail(a) {
     h("div", { class: "meta" }, `node ${short(a.node, 16)}${a.addr ? " · " + a.addr : ""}`),
     machineLine(a.machine),
     browsers.length ? h("div", { class: "meta" }, h("span", {}, "Browsers linked to it:"), " ", h("span", { translate: "no" }, browsers.map(browserName).join(", "))) : null,
+    fresh ? h("div", { class: "meta" }, `${newUsersText(fresh)} linked to it`) : null,
     chains.length ? h("div", { class: "lines" }, ...chains.map((c) => chainLine(c, ...chainChips(c))))
       : h("div", { class: "meta" }, "offers nothing to other arcades"));
 }
@@ -500,6 +504,7 @@ function drawMesh(ov) {
   MESHV.ov = ov; MESHV.late = false;
   const held = document.activeElement && document.activeElement.closest("#h-mesh [data-mesh], #h-mesh [data-chain], #h-mesh [data-mesh-me]");
   const me = ov.me || {}, arcades = ov.arcades || [], browsers = ov.browsers || [], mesh = ov.mesh || {};
+  const fresh = (ov.new_users || []).filter((x) => Number(x.count) > 0), freshAll = fresh.reduce((n, x) => n + Number(x.count), 0);
   const linked = arcades.filter((a) => a.linked).length;
   const kept = (mesh.chains || []).map((c) => ({ ...c, n: arcades.filter((a) => arcadeChains(a).some((x) => x.key === c.key)).length })).filter((c) => c.n).sort((a, b) => b.n - a.n);
   const box = (k, v, sub) => h("div", { class: "mt-box" }, h("span", { class: "k" }, k), h("b", {}, v), sub ? h("span", { class: "mt-sub" }, sub) : null);
@@ -508,13 +513,13 @@ function drawMesh(ov) {
       h("span", { class: "k" }, me.tag ? h("span", {}, "This arcade") : "Your arcade", me.version ? h("span", { translate: "no" }, " · " + me.version) : null),
       h("b", { translate: me.tag ? "no" : null }, me.tag ? "@" + me.tag : "This arcade"), coinRow(me.chains || [], 9)),
     box("Arcades", num(arcades.length), `${linked} linked`),
-    box("Browsers", num(browsers.length), null),
+    box("Browsers", num(browsers.length + freshAll), freshAll ? newUsersText(freshAll) : null),
     box("Chains", num(kept.length), null));
   $("h-me").replaceChildren(...(MESHV.me ? [meOwnCard(me)] : []));
   document.querySelectorAll("#h-tabs button").forEach((b) => {
     const t = b.dataset.meshTab;
     b.classList.toggle("on", t === MESHV.tab); b.setAttribute("aria-pressed", t === MESHV.tab ? "true" : "false");
-    b.querySelector("i").textContent = num((t === "browsers" ? browsers : arcades).length);
+    b.querySelector("i").textContent = num(t === "browsers" ? browsers.length + freshAll : arcades.length);
   });
   const onArcades = MESHV.tab === "arcades";
   $("h-sort").hidden = !onArcades;
@@ -533,7 +538,12 @@ function drawMesh(ov) {
     const p = onArcades ? arcadePanel(x) : browserPanel(x);
     return MESHV.open === id(x) ? [p, onArcades ? arcadeDetail(x) : browserDetail(x)] : [p];
   }));
-  $("h-none").hidden = list.length > 0;
+  // Browsers only counted: a line per arcade, not a row each.
+  const arcadeLabel = (n) => { if (n === me.node) return me.tag ? "@" + me.tag : "this arcade"; const a = arcades.find((x) => x.node === n); return a ? arcadeName(a) : "arcade " + short(n, 8); };
+  const freshShown = !onArcades && !MESHV.q && fresh.length > 0;
+  $("h-anon").hidden = !freshShown;
+  $("h-anon").replaceChildren(...(freshShown ? fresh.map((x) => h("span", { class: "mt-anon" }, newUsersText(Number(x.count)), " ", h("span", {}, "through"), " ", h("span", { translate: "no" }, arcadeLabel(x.node)))) : []));
+  $("h-none").hidden = list.length > 0 || freshShown;
   $("h-none").textContent = MESHV.q || MESHV.chain ? "Nothing matches." : onArcades ? "No other arcades yet." : "No browsers yet. They show here as the arcades they link to run a version that tells the mesh about them.";
   $("h-more").hidden = list.length <= show.length;
   $("h-more").textContent = `Show more (${num(list.length - show.length)} left)`;
