@@ -64,9 +64,20 @@
       <p class="msg" id="h-welcome-msg"></p>
     </div>
     <h1>Arcade mesh</h1>
-    <div class="arcades" id="h-top"><div class="arcade"><div class="meta">Asking the mesh…</div></div></div>
-    <h2>Other arcades</h2>
-    <div class="arcades" id="h-arcades"></div>
+    <div id="h-mesh">
+      <div class="mt-sum" id="h-top"><div class="mt-box"><span class="mt-sub">Asking the mesh…</span></div></div>
+      <div id="h-me"></div>
+      <div class="mt-tools">
+        <div class="mt-tabs" id="h-tabs"><button type="button" data-mesh-tab="arcades" class="on"><span>Arcades</span> <i></i></button><button type="button" data-mesh-tab="browsers"><span>Browsers</span> <i></i></button></div>
+        <input id="h-find" type="search" placeholder="Find an arcade or @handle" autocomplete="off" spellcheck="false">
+        <select id="h-sort" aria-label="Sort by"><option value="chains">Most chains</option><option value="ping">Fastest</option><option value="name">Name</option></select>
+      </div>
+      <div class="mt-chains" id="h-chains" hidden></div>
+      <div class="chips" id="h-picked" hidden></div>
+      <div class="mt-grid" id="h-arcades"></div>
+      <p class="hint" id="h-none" hidden></p>
+      <button class="mt-more" id="h-more" type="button" hidden>Show more</button>
+    </div>
     <div id="h-welcomers" hidden>
       <h2>Welcomers high scores</h2>
       <p class="hint">Who welcomed new arcades first: the first payment of 1 ARCADE or more to a new arcade's wallet, as the chain shows it, gets the point.</p>

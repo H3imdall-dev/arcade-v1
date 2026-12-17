@@ -431,6 +431,45 @@ button.linkish { border: 0; background: none; padding: 0; font-size: 11px; color
 .arcade .logo { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 10px; font-weight: 700; color: #fff; flex: none; overflow: hidden; }
 .arcade .logo.img img { width: 100%; height: 100%; }
 .arcade .cn { font-size: 13px; line-height: 20px; }
+/* Home: a small panel per arcade or browser; the open one's details take the row under it. */
+.mt-sum { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 10px; }
+.mt-box { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; display: flex; flex-direction: column; gap: 2px; min-width: 0; text-align: start; color: var(--ink); font: inherit; }
+.mt-box .k { color: var(--muted); font-size: 12px; }
+.mt-box b { font-size: 18px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; }
+button.mt-box { cursor: pointer; }
+button.mt-box:hover, .mt:hover { border-color: var(--accent); }
+#h-me:not(:empty) { margin-top: 10px; }
+.mt-tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 16px 0 10px; }
+.mt-tools input { flex: 1; min-width: 160px; }
+.mt-tools select { width: auto; flex: none; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--ink); font: inherit; }
+.mt-tabs { display: inline-flex; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 3px; gap: 2px; }
+.mt-tabs button { background: none; border: 0; border-radius: 8px; padding: 5px 14px; color: var(--muted); font: inherit; cursor: pointer; }
+.mt-tabs button.on { background: var(--accent); color: var(--accent-ink); font-weight: 650; }
+.mt-tabs i { font-style: normal; opacity: .8; }
+.mt-chains { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.mt-chain { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 5px; }
+#h-picked { margin-bottom: 10px; }
+.mt-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; grid-auto-flow: row dense; }
+.mt { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 5px; min-width: 0; text-align: start; color: var(--ink); font: inherit; cursor: pointer; }
+.mt.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.mt.heard { border-style: dashed; opacity: .8; }
+.mt-name { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.mt-name b { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mt-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.mt-dot.slow { background: var(--trust-yellow); }
+.mt-dot.off { background: var(--trust-grey); }
+.mt-sub { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.mt-coins { display: flex; align-items: center; gap: 4px; min-height: 18px; color: var(--muted); font-size: 11px; }
+:is(.mt-coins, .mt-chain) .logo { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 9px; font-weight: 700; color: #fff; flex: none; overflow: hidden; }
+:is(.mt-coins, .mt-chain) .logo img { width: 100%; height: 100%; }
+.mt-detail { border-color: var(--accent); }
+.mt-grid .mt-detail { grid-column: 1 / -1; }
+.mt-detail.fresh { animation: mt-open .16s; }
+.arcade .top .mt-close { margin-inline-start: auto; }
+.mt-more { display: block; margin: 14px auto 0; }
+@keyframes mt-open { from { opacity: 0; transform: translateY(-6px); } }
+@media (prefers-reduced-motion: reduce) { .mt-detail.fresh { animation: none; } }
+@media (max-width: 640px) { .mt-sum { grid-template-columns: 1fr 1fr; } .mt-grid { grid-template-columns: 1fr 1fr; } .arcade.mt-detail .line { grid-template-columns: 20px 1fr; } .arcade.mt-detail .line .chips { grid-column: 1 / -1; } }
 .chips { display: flex; gap: 6px; flex-wrap: wrap; }
 .chip { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
 .chip.on { color: var(--accent); border-color: var(--accent); }

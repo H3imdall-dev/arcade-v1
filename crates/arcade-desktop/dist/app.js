@@ -387,59 +387,183 @@ function machineLine(m) {
   return h("div", { class: "meta machine", title: tip || null }, ...kids);
 }
 
-function drawMesh(ov) {
-  const all = ov.arcades || [];
-  const linked = all.filter((a) => a.linked).length;
-  // 1. This arcade: its chains and the indexes it shares. 2. The mesh at a glance.
-  const me = ov.me || {}, mesh = ov.mesh || { linked, heard: all.length - linked, chains: [] };
-  const ixChips = (ix) => (ix || []).map((x) => chip(IX_NAMES[x] || x, "on"));
-  const meCard = h("div", { class: "arcade me" },
+// The mesh on the Home tab (mesh.overview): this arcade, then a small panel per arcade or browser. A click on a panel
+// opens its details under its row. Searched, narrowed to a chain, sorted, and shown a part at a time, so it stays
+// readable however many there are.
+const MESH_PAGE = 24;
+const MESHV = { ov: null, tab: "arcades", open: null, me: false, q: "", chain: "", sort: "chains", shown: MESH_PAGE, fresh: false, down: false, late: false };
+const arcadeName = (a) => (a.tag ? "@" + a.tag : a.name || "arcade " + short(a.node, 8));
+const arcadeVersion = (a) => a.release || a.version || "older version";
+const arcadeChains = (a) => (a.chains || []).filter((c) => chainChips(c).length);
+// Coins of a panel, as small pictures: the first few and how many more.
+function coinRow(chains, most = 7) {
+  return h("span", { class: "mt-coins" }, ...chains.slice(0, most).map((c) => { const l = coinLogo(c.key, c.name, "span", "logo"); l.title = c.name; return l; }),
+    chains.length > most ? h("span", {}, `+${chains.length - most}`) : null);
+}
+function chainLine(c, ...chips) {
+  return h("div", { class: "line" }, coinLogo(c.key, c.name, "span", "logo"), h("span", { class: "cn" }, c.name), h("span", { class: "chips" }, ...chips));
+}
+function meshPanel(id, kids, off) {
+  const on = MESHV.open === id;
+  return h("button", { class: "mt" + (on ? " on" : "") + (off ? " heard" : ""), type: "button", "data-mesh": id, "aria-expanded": on ? "true" : "false" }, ...kids);
+}
+function meshDetail(...kids) {
+  return h("div", { class: "arcade mt-detail" + (MESHV.fresh ? " fresh" : "") }, ...kids);
+}
+const closeMesh = () => h("button", { class: "small mt-close", type: "button", "data-mesh-close": "1" }, "Close");
+
+// One arcade: its panel, and its details when open.
+function arcadePanel(a) {
+  const chains = arcadeChains(a), dot = !a.linked ? "off" : a.ping_ms > 150 ? "slow" : "";
+  return meshPanel(a.node, [
+    h("span", { class: "mt-name" }, h("i", { class: "mt-dot " + dot }), h("b", { translate: a.tag || a.name ? "no" : null }, arcadeName(a))),
+    h("span", { class: "mt-sub" }, h("span", { translate: a.release || a.version ? "no" : null }, arcadeVersion(a)), " · ",
+      h("span", {}, !a.linked ? "heard, not linked" : a.ping_ms == null ? "—" : `${a.ping_ms < 10 ? a.ping_ms.toFixed(1) : Math.round(a.ping_ms)} ms`)),
+    coinRow(chains)], !a.linked);
+}
+function arcadeDetail(a) {
+  const chains = arcadeChains(a);
+  const browsers = (MESHV.ov.browsers || []).filter((b) => (b.via || []).includes(a.node));
+  return meshDetail(
     h("div", { class: "top" },
-      h("span", { class: "who" }, me.tag ? "@" + me.tag : "This arcade"),
-      h("span", { class: "pill ok" }, "this arcade"),
+      h("span", { class: "who", translate: a.tag || a.name ? "no" : null }, arcadeName(a)),
+      h("span", { class: "pill" }, arcadeVersion(a)),
+      h("span", { class: "pill " + (a.linked ? "ok" : "") }, a.linked ? `linked ${ago(a.since)}` : "heard, not linked"),
+      pingPill(a), closeMesh()),
+    h("div", { class: "meta" }, `node ${short(a.node, 16)}${a.addr ? " · " + a.addr : ""}`),
+    machineLine(a.machine),
+    browsers.length ? h("div", { class: "meta" }, h("span", {}, "Browsers linked to it:"), " ", h("span", { translate: "no" }, browsers.map(browserName).join(", "))) : null,
+    chains.length ? h("div", { class: "lines" }, ...chains.map((c) => chainLine(c, ...chainChips(c))))
+      : h("div", { class: "meta" }, "offers nothing to other arcades"));
+}
+
+// One browser: who uses it (its proven @handle, else a new user by the browser's own id), and the arcades it links to.
+const browserName = (b) => (b.tag ? "@" + b.tag : "New user " + b.id.slice(0, 8));
+function browserVia(b) {
+  const ov = MESHV.ov, me = ov.me || {};
+  return (b.via || []).map((n) => {
+    if (n === me.node) return me.tag ? "@" + me.tag : "this arcade";
+    const a = (ov.arcades || []).find((x) => x.node === n);
+    return a ? arcadeName(a) : "arcade " + short(n, 8);
+  });
+}
+function browserPanel(b) {
+  const via = browserVia(b);
+  return meshPanel("b:" + b.id, [
+    h("span", { class: "mt-name" }, h("i", { class: "mt-dot" }), b.tag ? h("b", { translate: "no" }, "@" + b.tag) : h("b", {}, h("span", {}, "New user"), " ", h("span", { translate: "no" }, b.id.slice(0, 8)))),
+    h("span", { class: "mt-sub", translate: "no" }, b.app || "browser"),
+    h("span", { class: "mt-sub" }, h("span", {}, "through"), " ", h("span", { translate: "no" }, via[0] + (via.length > 1 ? ` +${via.length - 1}` : "")))]);
+}
+function browserDetail(b) {
+  return meshDetail(
+    h("div", { class: "top" },
+      h("span", { class: "who", translate: "no" }, browserName(b)),
+      h("span", { class: "pill", translate: "no" }, b.app || "browser"),
+      h("span", { class: "pill ok" }, `linked ${ago(b.since)}`), closeMesh()),
+    h("div", { class: "meta" }, h("span", {}, "Device id"), " ", h("code", { translate: "no" }, b.id)),
+    h("div", { class: "meta" }, h("span", {}, "Linked through:"), " ", h("span", { translate: "no" }, browserVia(b).join(", "))),
+    h("div", { class: "meta" }, b.tag ? "Its @handle is registered and checked by the arcade it links to." : "No registered @handle yet: it can't read the chains until it has one."));
+}
+
+function meOwnCard(me) {
+  return h("div", { class: "arcade mt-detail" },
+    h("div", { class: "top" },
+      h("span", { class: "who" }, me.tag ? "@" + me.tag : "This arcade"), h("span", { class: "pill ok" }, "this arcade"),
       me.version ? h("span", { class: "pill" }, me.version) : null),
     h("div", { class: "meta" }, `node ${short(me.node || "", 16)} · ${me.links ?? 0} link${me.links === 1 ? "" : "s"}`),
     (me.chains || []).length
-      ? h("div", { class: "lines" }, ...me.chains.map((c) => h("div", { class: "line" },
-          coinLogo(c.key, c.name, "span", "logo"), h("span", { class: "cn" }, c.name),
-          h("span", { class: "chips" },
-            c.home ? chip("built in") : null,
-            c.borrowed ? chip("syncing; borrowed meanwhile", "off") : chip(`block ${num(c.tip)}`),
-            c.mode === "shared" ? chip("shared storage") : null,
-            ...ixChips(c.indexes),
-            ...(c.copies || []).map((k) => chip(`copy: ${k.fam} · block ${num(k.cp)}${k.bytes ? " · " + gb(k.bytes) : ""}`, "on"))))))
+      ? h("div", { class: "lines" }, ...me.chains.map((c) => chainLine(c,
+          c.home ? chip("built in") : null,
+          c.borrowed ? chip("syncing; borrowed meanwhile", "off") : chip(`block ${num(c.tip)}`),
+          c.mode === "shared" ? chip("shared storage") : null,
+          ...ixChips(c.indexes),
+          ...(c.copies || []).map((k) => chip(`copy: ${k.fam} · block ${num(k.cp)}${k.bytes ? " · " + gb(k.bytes) : ""}`, "on")))))
       : h("div", { class: "meta" }, "No chains yet."));
-  const meshCard = h("div", { class: "arcade" },
-    h("div", { class: "top" },
-      h("span", { class: "who" }, "The mesh"),
-      h("span", { class: "pill " + (mesh.linked ? "ok" : "") }, `${mesh.linked} linked arcade${mesh.linked === 1 ? "" : "s"}`),
-      mesh.heard ? h("span", { class: "pill" }, `${mesh.heard} more heard`) : null),
-    h("div", { class: "meta" }, "Coins and indexes other arcades share; the Explorer and Chains & Coins use them."),
-    (mesh.chains || []).length
-      ? h("div", { class: "lines" }, ...mesh.chains.map((c) => h("div", { class: "line" },
-          coinLogo(c.key, c.name, "span", "logo"), h("span", { class: "cn" }, c.name),
-          h("span", { class: "chips" },
-            c.arcades ? chip(`kept by ${c.arcades} arcade${c.arcades === 1 ? "" : "s"}`) : null,
-            c.lends ? chip("lends blocks") : null,
-            ...ixChips(c.indexes)))))
-      : h("div", { class: "meta" }, "Nothing shared yet."));
-  $("h-top").replaceChildren(meCard, meshCard);
-  $("h-arcades").replaceChildren(...all.map((a) => {
-    const who = a.tag ? "@" + a.tag : "arcade " + short(a.node, 8);
-    const chains = (a.chains || []).filter((c) => chainChips(c).length);
-    return h("div", { class: "arcade" + (a.linked ? "" : " heard") },
-      h("div", { class: "top" },
-        h("span", { class: "who" }, who),
-        a.version ? h("span", { class: "pill" }, a.version) : null,
-        h("span", { class: "pill " + (a.linked ? "ok" : "") }, a.linked ? `linked ${ago(a.since)}` : "heard, not linked"),
-        pingPill(a)),
-      h("div", { class: "meta" }, `node ${short(a.node, 16)}${a.addr ? " · " + a.addr : ""}`),
-      machineLine(a.machine),
-      chains.length
-        ? h("div", { class: "lines" }, ...chains.map((c) => h("div", { class: "line" },
-            coinLogo(c.key, c.name, "span", "logo"), h("span", { class: "cn" }, c.name), h("span", { class: "chips" }, ...chainChips(c)))))
-        : h("div", { class: "meta" }, "offers nothing to other arcades"));
+}
+const ixChips = (ix) => (ix || []).map((x) => chip(IX_NAMES[x] || x, "on"));
+
+// The panels that pass the search, the chain picked and the sort.
+function meshList(ov) {
+  const q = MESHV.q.trim().toLowerCase().replace(/^@/, ""), has = (...t) => !q || t.some((s) => String(s || "").toLowerCase().includes(q));
+  if (MESHV.tab === "browsers") return (ov.browsers || []).filter((b) => has(browserName(b), b.id, b.app, ...browserVia(b)));
+  const l = (ov.arcades || []).filter((a) => has(a.tag, a.name, a.node, a.release, a.version) && (!MESHV.chain || arcadeChains(a).some((c) => c.key === MESHV.chain)));
+  // (Linked ones first, as the arcade gives them; those with the most chains is its own order.)
+  if (MESHV.sort === "ping") l.sort((x, y) => (x.ping_ms ?? 1e9) - (y.ping_ms ?? 1e9));
+  if (MESHV.sort === "name") l.sort((x, y) => (y.tag || y.name ? 1 : 0) - (x.tag || x.name ? 1 : 0) || arcadeName(x).localeCompare(arcadeName(y)));
+  return l;
+}
+
+function drawMesh(ov) {
+  // Not while a panel is being pressed or text in it is selected: the page under the pointer would change.
+  const sel = document.getSelection();
+  if (MESHV.down || (sel && !sel.isCollapsed && $("h-mesh").contains(sel.anchorNode))) { MESHV.ov = ov; MESHV.late = true; return; }
+  MESHV.ov = ov; MESHV.late = false;
+  const held = document.activeElement && document.activeElement.closest("#h-mesh [data-mesh], #h-mesh [data-chain], #h-mesh [data-mesh-me]");
+  const me = ov.me || {}, arcades = ov.arcades || [], browsers = ov.browsers || [], mesh = ov.mesh || {};
+  const linked = arcades.filter((a) => a.linked).length;
+  const kept = (mesh.chains || []).map((c) => ({ ...c, n: arcades.filter((a) => arcadeChains(a).some((x) => x.key === c.key)).length })).filter((c) => c.n).sort((a, b) => b.n - a.n);
+  const box = (k, v, sub) => h("div", { class: "mt-box" }, h("span", { class: "k" }, k), h("b", {}, v), sub ? h("span", { class: "mt-sub" }, sub) : null);
+  $("h-top").replaceChildren(
+    h("button", { class: "mt-box me", type: "button", "data-mesh-me": "1", "aria-expanded": MESHV.me ? "true" : "false" },
+      h("span", { class: "k" }, me.tag ? h("span", {}, "This arcade") : "Your arcade", me.version ? h("span", { translate: "no" }, " · " + me.version) : null),
+      h("b", { translate: me.tag ? "no" : null }, me.tag ? "@" + me.tag : "This arcade"), coinRow(me.chains || [], 9)),
+    box("Arcades", num(arcades.length), `${linked} linked`),
+    box("Browsers", num(browsers.length), null),
+    box("Chains", num(kept.length), null));
+  $("h-me").replaceChildren(...(MESHV.me ? [meOwnCard(me)] : []));
+  document.querySelectorAll("#h-tabs button").forEach((b) => {
+    const t = b.dataset.meshTab;
+    b.classList.toggle("on", t === MESHV.tab); b.setAttribute("aria-pressed", t === MESHV.tab ? "true" : "false");
+    b.querySelector("i").textContent = num((t === "browsers" ? browsers : arcades).length);
+  });
+  const onArcades = MESHV.tab === "arcades";
+  $("h-sort").hidden = !onArcades;
+  // The chains on the mesh, most kept first; the one picked says what it can be read for.
+  if (MESHV.chain && !kept.some((c) => c.key === MESHV.chain)) MESHV.chain = "";
+  $("h-chains").hidden = !onArcades || !kept.length;
+  $("h-chains").replaceChildren(
+    h("button", { class: "chip-btn" + (MESHV.chain ? "" : " on"), type: "button", "data-chain": "" }, "All"),
+    ...kept.map((c) => h("button", { class: "chip-btn mt-chain" + (MESHV.chain === c.key ? " on" : ""), type: "button", "data-chain": c.key }, coinLogo(c.key, c.name, "span", "logo"), h("span", {}, c.name), h("span", {}, num(c.n)))));
+  const picked = kept.find((c) => c.key === MESHV.chain);
+  $("h-picked").hidden = !onArcades || !picked;
+  $("h-picked").replaceChildren(...(picked ? [picked.lends ? chip("lends blocks") : null, ...ixChips(picked.indexes)].filter(Boolean) : []));
+  const list = meshList(ov), id = (x) => (onArcades ? x.node : "b:" + x.id);
+  const show = list.slice(0, MESHV.shown);
+  $("h-arcades").replaceChildren(...show.flatMap((x) => {
+    const p = onArcades ? arcadePanel(x) : browserPanel(x);
+    return MESHV.open === id(x) ? [p, onArcades ? arcadeDetail(x) : browserDetail(x)] : [p];
   }));
+  $("h-none").hidden = list.length > 0;
+  $("h-none").textContent = MESHV.q || MESHV.chain ? "Nothing matches." : onArcades ? "No other arcades yet." : "No browsers yet. They show here as the arcades they link to run a version that tells the mesh about them.";
+  $("h-more").hidden = list.length <= show.length;
+  $("h-more").textContent = `Show more (${num(list.length - show.length)} left)`;
+  MESHV.fresh = false;
+  if (held && !held.isConnected) {
+    const d = held.dataset, same = [...$("h-mesh").querySelectorAll("[data-mesh], [data-chain], [data-mesh-me]")].find((b) => b.dataset.mesh === d.mesh && b.dataset.chain === d.chain && b.dataset.meshMe === d.meshMe);
+    if (same) same.focus({ preventScroll: true });
+  }
+}
+{
+  const box = $("h-mesh"), again = () => { if (MESHV.ov) drawMesh(MESHV.ov); };
+  box.addEventListener("pointerdown", () => { MESHV.down = true; });
+  // (After the click that a release makes.)
+  for (const e of ["pointerup", "pointercancel"]) window.addEventListener(e, () => setTimeout(() => { MESHV.down = false; if (MESHV.late) again(); }, 0));
+  box.addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    const d = b.dataset;
+    MESHV.down = false;
+    if (d.meshMe) MESHV.me = !MESHV.me;
+    else if (d.meshTab) Object.assign(MESHV, { tab: d.meshTab, open: null, shown: MESH_PAGE });
+    else if (d.chain !== undefined) Object.assign(MESHV, { chain: d.chain, shown: MESH_PAGE });
+    else if (d.mesh) { MESHV.open = MESHV.open === d.mesh ? null : d.mesh; MESHV.fresh = true; }
+    else if (d.meshClose) MESHV.open = null;
+    else if (b.id === "h-more") MESHV.shown += MESH_PAGE * 2;
+    else return;
+    again();
+  });
+  $("h-find").addEventListener("input", (e) => { MESHV.q = e.target.value; MESHV.shown = MESH_PAGE; again(); });
+  $("h-sort").addEventListener("change", (e) => { MESHV.sort = e.target.value; again(); });
 }
 
 // The accounts table (Wallet → Accounts, and Options); redrawn only when the list changes.
