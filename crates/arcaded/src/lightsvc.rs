@@ -74,6 +74,10 @@ const SILENT: Duration = Duration::from_secs(120);
 pub const MAX_ANSWER: usize = 16 << 20;
 /// Bytes of a repository read (`git`) in one answer; the client asks again from where it ended.
 pub const GIT_PART: usize = 4 << 20;
+/// `git` reads that load a whole file to send a part of it (a release's program or bundle, or any read while the
+/// ARCADE chain is only borrowed) running at once for all light clients: the bytes are counted only after the read, so
+/// without this every light link could hold a file of tens of MB in memory at the same moment.
+const WHOLE_READS: usize = 2;
 /// Blobs one `blobs` question may name, the biggest it sends, and the bytes in all.
 const BLOBS: usize = 256;
 const BLOB_SMALL: usize = 512 << 10;
@@ -337,6 +341,31 @@ pub enum Answer {
     Bytes { ctype: String, bytes: Vec<u8>, more: Value },
 }
 
+/// A place among the WHOLE_READS, given back when dropped.
+struct WholeRead;
+
+static WHOLE_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl WholeRead {
+    fn take() -> Option<WholeRead> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut n = WHOLE_NOW.load(SeqCst);
+        while n < WHOLE_READS {
+            match WHOLE_NOW.compare_exchange(n, n + 1, SeqCst, SeqCst) {
+                Ok(_) => return Some(WholeRead),
+                Err(now) => n = now,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for WholeRead {
+    fn drop(&mut self) {
+        WHOLE_NOW.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Questions a light client may ask before it proved an @handle: what it takes to get one. Its wallet's coins, the fee
 /// and sending the claim, and whether a name is taken. Everything else needs the proof (handlegate.rs).
 fn open_to_all(ask: &Value) -> bool {
@@ -454,9 +483,12 @@ pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Ans
             }
             let q = ask["query"].as_object().cloned().unwrap_or_default();
             let from = ask["from"].as_u64().unwrap_or(0);
+            let release = path.starts_with("/r/git/release-file/") || path.starts_with("/r/git/blob/release-");
+            let whole = release || crate::arcsvc::defined().is_some_and(|p| !crate::arcsvc::runs(p));
+            let _slot = if whole { Some(WholeRead::take().ok_or("this arcade is reading as many whole files for light clients as it can: try again in a few seconds")?) } else { None };
             let a = crate::arcgit::part(node, path, &q, from, GIT_PART, mesh_turn)?;
             // A release's files are read from disk whole for each part of them, so each part counts as 1 MB at least.
-            let floor = if path.starts_with("/r/git/release-file/") || path.starts_with("/r/git/blob/release-") { (a.size / 16).max(1 << 20) as usize } else { 0 };
+            let floor = if release { (a.size / 16).max(1 << 20) as usize } else { 0 };
             if floor > a.body.len() && !take_bytes(peer, floor - a.body.len()) {
                 return Err(BUSY.into());
             }
@@ -630,6 +662,15 @@ mod tests {
         for ask in [json!({"do": "x", "cmd": "explorer.summary"}), json!({"do": "x", "cmd": "explorer.inscriptions"}), json!({"do": "x"}), json!({"do": "content"}), json!({"do": "site"}), json!({"do": "app"}), json!({"do": "git"}), json!({"do": "blobs"}), json!({})] {
             assert!(!open_to_all(&ask), "{ask}");
         }
+    }
+
+    #[test]
+    fn whole_file_reads_run_two_at_a_time() {
+        let (a, b) = (WholeRead::take(), WholeRead::take());
+        assert!(a.is_some() && b.is_some());
+        assert!(WholeRead::take().is_none(), "a third waits");
+        drop(a);
+        assert!(WholeRead::take().is_some(), "its place given back");
     }
 
     #[test]
