@@ -499,7 +499,11 @@ pub fn auxpow_parent_algo(params: &ChainParams, h: &Header, height: u32) -> Opti
 /// under the chain's id, and its parent's work (hashed with [`auxpow_parent_algo`]) meets the
 /// header's own target. Every place that takes an AuxPoW header checks it here.
 pub fn check_auxpow_proof(params: &ChainParams, h: &Header, id: Hash256, a: &crate::auxpow::AuxPow, height: u32) -> Result<(), String> {
-    let chain_id = params.auxpow_chain_id.unwrap_or(h.chain_id());
+    // Core checks the proof under the block's own chain id (CheckAuxPowProofOfWork passes
+    // block.GetChainId()). Where the chain id isn't enforced (fStrictChainId false, e.g. Dogecoin
+    // testnet) a block may carry another id: Dogecoin testnet 7,856,101 is merge-mined under id 1,
+    // and its proof's index is the one for id 1, not 98.
+    let chain_id = if params.auxpow_strict_chain_id { params.auxpow_chain_id.unwrap_or(h.chain_id()) } else { h.chain_id() };
     a.check(id, chain_id, params.auxpow_strict_chain_id).map_err(|x| x.to_string())?;
     let algo = auxpow_parent_algo(params, h, height).ok_or("AuxPoW on a chain without a single work algorithm here")?;
     let ph = try_pow_hash(algo, &a.parent.encode()).ok_or("AuxPoW parent: its work algorithm isn't implemented")?;
@@ -2042,6 +2046,23 @@ mod tests {
         assert!(p.checkpoints.iter().any(|c| *c == p.init_checkpoint.unwrap()));
         assert!(p.min_difficulty_blocks && p.bip44_coin_type == 1);
         assert!(ALL_CHAINS.iter().filter(|c| c.chain_no == p.chain_no).count() == 1);
+    }
+
+    #[test]
+    fn dogecoin_testnet_auxpow_under_the_block_s_own_chain_id() {
+        // Dogecoin testnet 7,856,101 (headers message entry, as a peer sends it): merge-mined under chain id 1, not 98.
+        // fStrictChainId is false there, so Core checks the proof under the block's own id; its chain index (1) is the
+        // one for id 1. Checking it under 98 (index 0) stopped every arcade's header sync at 7,856,100.
+        let p = by_key("dogetest").unwrap();
+        let raw = hex::decode(include_str!("../testdata/dogetest-7856101.hex").trim()).unwrap();
+        let e = &crate::p2p::parse_headers(&[&[1u8][..], &raw].concat(), &p.format).unwrap()[0];
+        let id = e.header.hash();
+        assert_eq!(id.to_string(), "d345c81f7e43c37a995c6a048d759b61ae2e7960c2efe396ab1b246549bedabb");
+        assert_eq!(e.header.chain_id(), 1);
+        let aux = e.auxpow.as_ref().expect("an AuxPoW header");
+        assert!(aux.check(id, 98, false).is_err(), "under 98 the index doesn't match");
+        assert!(aux.check(id, 1, false).is_ok());
+        check_auxpow_proof(p, &e.header, id, aux, 7_856_101).unwrap();
     }
 
     #[test]
