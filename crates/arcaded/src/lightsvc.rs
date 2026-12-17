@@ -9,8 +9,7 @@
 //!
 //! Questions (`ask.do`):
 //!   chains                              the chains this arcade serves, with their tips
-//!   x       {chain, cmd, req}           an Explorer read (explorer::FORWARDABLE); index reads need a proven @handle,
-//!                                       as for arcades (handlegate.rs: the client sends the same `op me` proof)
+//!   x       {chain, cmd, req}           an Explorer read (explorer::FORWARDABLE)
 //!   content {id}                        an inscription's bytes (namesites::content), screened as /content is
 //!   site    {path, query}               a name's website file (/site/<name>/<path>, namesites::route), screened
 //!   app     {chain, id}                 an app from that chain's arcade ledger (pagechain::content), as /app/ serves it:
@@ -22,6 +21,9 @@
 //!                                       bytes from `from` on, GIT_PART at most: a pack can be bigger than an answer
 //!   blobs   {ids}                       many small blobs of them at once (a repository's pack indexes), those held here
 //!   send    {chain, hex | blob}         broadcast a signed transaction (sitesvc::broadcast: checked, then relayed)
+//!
+//! Only a client whose user has a registered @handle is answered (handlegate.rs: it sends the same `op me` proof as
+//! arcades do), but for what it takes to get one: `chains`, `coins`, `fee`, `send` and the explorer.tag read.
 //!
 //! After `lc hi` the link is served by this file's own loop (`serve`): it takes only `lc` questions, the `op me`
 //! @handle proof and pings, and is sent none of the arcades' traffic (gossip, holds, rooms). So a light link is never
@@ -326,17 +328,27 @@ pub enum Answer {
     Bytes { ctype: String, bytes: Vec<u8>, more: Value },
 }
 
+/// Questions a light client may ask before it proved an @handle: what it takes to get one. Its wallet's coins, the fee
+/// and sending the claim, and whether a name is taken. Everything else needs the proof (handlegate.rs).
+fn open_to_all(ask: &Value) -> bool {
+    match ask["do"].as_str().unwrap_or("") {
+        "chains" | "coins" | "fee" | "send" => true,
+        "x" => ask["cmd"] == "explorer.tag",
+        _ => false,
+    }
+}
+
 /// One question from light client `peer` (`blob`: what came with it).
 pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Answer, String> {
+    if !open_to_all(ask) && crate::handlegate::proven(peer).is_none() {
+        return Err(crate::handlegate::NEED.to_string());
+    }
     match ask["do"].as_str().unwrap_or("") {
         "chains" => Ok(Answer::Json(chains(node))),
         "x" => {
             let cmd = ask["cmd"].as_str().unwrap_or("");
             if !crate::explorer::FORWARDABLE.contains(&cmd) {
                 return Err("not an explorer read".into());
-            }
-            if crate::handlegate::is_gated_read(cmd) && crate::handlegate::proven(peer).is_none() {
-                return Err(crate::handlegate::NEED.to_string());
             }
             let mut req = if ask["req"].is_object() { ask["req"].clone() } else { json!({}) };
             if let Some(c) = ask["chain"].as_str() {
@@ -575,11 +587,13 @@ mod tests {
     }
 
     #[test]
-    fn index_reads_are_gated_for_light_clients_as_for_arcades() {
-        // The gate is the arcades' own: a light client without a proven @handle reads chain data only.
-        assert!(crate::handlegate::is_gated_read("explorer.inscriptions"));
-        assert!(!crate::handlegate::is_gated_read("explorer.address"));
-        assert!(crate::explorer::FORWARDABLE.contains(&"explorer.site"));
+    fn without_a_handle_only_what_it_takes_to_get_one_is_open() {
+        for ask in [json!({"do": "chains"}), json!({"do": "coins"}), json!({"do": "fee"}), json!({"do": "send"}), json!({"do": "x", "cmd": "explorer.tag"})] {
+            assert!(open_to_all(&ask), "{ask}");
+        }
+        for ask in [json!({"do": "x", "cmd": "explorer.summary"}), json!({"do": "x", "cmd": "explorer.inscriptions"}), json!({"do": "x"}), json!({"do": "content"}), json!({"do": "site"}), json!({"do": "app"}), json!({"do": "git"}), json!({"do": "blobs"}), json!({})] {
+            assert!(!open_to_all(&ask), "{ask}");
+        }
     }
 
     #[test]
@@ -674,6 +688,10 @@ mod tests {
             // An index read with no proven @handle: refused as for arcades.
             c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 3, "ask": {"do": "x", "cmd": "explorer.inscriptions", "chain": t.p.key, "req": {}}}))).unwrap();
             assert_eq!(read_answer(&mut c, 3).unwrap_err(), crate::handlegate::NEED);
+            c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 30, "ask": {"do": "x", "cmd": "explorer.summary", "chain": t.p.key, "req": {}}}))).unwrap();
+            assert_eq!(read_answer(&mut c, 30).unwrap_err(), crate::handlegate::NEED);
+            // The rest with one.
+            crate::handlegate::set_proven(&me_id, "tester");
             // Not an explorer read at all.
             c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 4, "ask": {"do": "x", "cmd": "wallet.send", "req": {}}}))).unwrap();
             assert_eq!(read_answer(&mut c, 4).unwrap_err(), "not an explorer read");

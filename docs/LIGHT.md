@@ -89,8 +89,10 @@ A big question, such as a transaction over 48 KB of hex, comes in slices:
 | `fee` | `chain` | the fee rate and dust (`sitesvc::fee`) |
 | `send` | `chain`, `hex` (or the blob) | broadcast (`sitesvc::broadcast`): checked first, then relayed |
 
-**Index reads need a proven @handle, as for arcades.** These are the reads in `handlegate::GATED_READS`: inscriptions,
-tokens, names and the like. The client proves the handle with the same `op me` frame an arcade sends:
+**Only a client whose user has a registered @handle is answered.** Without one, what it takes to get one is open:
+`chains`, `coins`, `fee`, `send`, and `x` for `explorer.tag` (is a name taken, and by whom). So a new user can make a
+wallet, receive a little ARCADE and claim a name. Anything else answers "index data is only shared with arcades whose
+operator has a published @handle…" (`handlegate::NEED`). The client proves the handle with the same `op me` frame an arcade sends:
 
 ```
 {"t":"op","op":"me","tag":"name","proof":{"net":"arctest","addr":"<home address>","sig":"<signmessage>"}}
