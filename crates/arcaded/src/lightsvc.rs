@@ -25,7 +25,7 @@
 //!
 //! After `lc hi` the link is served by this file's own loop (`serve`): it takes only `lc` questions, the `op me`
 //! @handle proof and pings, and is sent none of the arcades' traffic (gossip, holds, rooms). So a light link is never
-//! a holder, never dialed back and never named to other arcades. Its place among the arcades' inbound links is given
+//! a holder and never dialed back; other arcades are told it is here (browsers.rs), never its address. Its place among the arcades' inbound links is given
 //! back (meshsvc::slot_to_light): light clients have their own pool, MAX_LIGHT in all and MAX_LIGHT_PER_IP from one
 //! address, so browsers can't fill the places other arcades link into.
 //!
@@ -76,6 +76,8 @@ const SLICE: usize = 60 * 1024;
 const MAX_HEX: usize = 48 * 1024;
 
 struct Light {
+    /// Its links here: a client may hold two at once (one ending, the next begun).
+    links: u32,
     /// What it said it is ("Arcade Browser 0.1.0"), shown in mesh.overview.
     app: String,
     since: u64,
@@ -145,9 +147,24 @@ pub fn list() -> Vec<Value> {
     v
 }
 
-/// The link to `peer` ended.
-pub fn link_down(peer: &str) {
-    lights().remove(peer);
+/// One light link of `peer` ended: it stays a light client while it has another.
+fn link_down(peer: &str) {
+    let mut l = lights();
+    if let Some(me) = l.get_mut(peer) {
+        me.links = me.links.saturating_sub(1);
+        if me.links == 0 {
+            l.remove(peer);
+        }
+    }
+}
+
+/// Ends the light link of its peer when dropped, however the link ended.
+struct Up(String);
+
+impl Drop for Up {
+    fn drop(&mut self) {
+        link_down(&self.0);
+    }
 }
 
 /// The chains this arcade serves a light client, with their tips.
@@ -195,11 +212,17 @@ pub fn on_hi(node: &Node, link: &mut Link, f: &Frame, ip: Option<IpAddr>) -> Res
         let v: String = f.head["v"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(32).collect();
         let what = format!("{app} {v}").trim().to_string();
         eprintln!("mesh: light client {} linked ({what})", &peer[..peer.len().min(16)]);
-        l.insert(peer.clone(), Light { app: what, since: arcade_app::now(), ip: Some(ip), window: Instant::now(), asks: 0, bytes: 0, partial: None });
+        // (Another link of one here already keeps its allowance and since when.)
+        let me = l.entry(peer.clone()).or_insert_with(|| Light { links: 0, app: String::new(), since: arcade_app::now(), ip: None, window: Instant::now(), asks: 0, bytes: 0, partial: None });
+        me.links += 1;
+        me.app = what;
+        me.ip = Some(ip);
     }
     // If it proved its @handle before saying hi, it was taken for an arcade: not one.
     crate::meshview::forget(&peer);
-    link.send(&Frame::new(json!({"t": "lc", "op": "hi", "chains": chains(node), "name": crate::meshsvc::public_name(node), "v": env!("CARGO_PKG_VERSION")})))?;
+    // (`serve` ends it.)
+    let hi = json!({"t": "lc", "op": "hi", "chains": chains(node), "name": crate::meshsvc::public_name(node), "v": env!("CARGO_PKG_VERSION")});
+    link.send(&Frame::new(hi)).inspect_err(|_| link_down(&peer))?;
     Ok(true)
 }
 
@@ -207,6 +230,7 @@ pub fn on_hi(node: &Node, link: &mut Link, f: &Frame, ip: Option<IpAddr>) -> Res
 /// pings; every other kind of frame is ignored, and nothing of the arcades' own traffic is sent to it.
 pub fn serve(node: &Node, link: &mut Link) -> Result<(), LinkError> {
     let peer = link.peer_id.clone();
+    let _up = Up(peer.clone());
     let mut heard = Instant::now();
     let mut pinged = Instant::now();
     loop {
@@ -517,7 +541,7 @@ mod tests {
 
     fn fresh(peer: &str, ip: &str) -> Light {
         let _ = peer;
-        Light { app: "Arcade Browser 0.1.0".into(), since: 1, ip: Some(ip.parse().unwrap()), window: Instant::now(), asks: 0, bytes: 0, partial: None }
+        Light { links: 1, app: "Arcade Browser 0.1.0".into(), since: 1, ip: Some(ip.parse().unwrap()), window: Instant::now(), asks: 0, bytes: 0, partial: None }
     }
 
     #[test]
@@ -556,6 +580,16 @@ mod tests {
         assert!(crate::handlegate::is_gated_read("explorer.inscriptions"));
         assert!(!crate::handlegate::is_gated_read("explorer.address"));
         assert!(crate::explorer::FORWARDABLE.contains(&"explorer.site"));
+    }
+
+    #[test]
+    fn a_client_stays_while_it_has_another_link() {
+        let peer = "test-light-two-links";
+        lights().insert(peer.into(), Light { links: 2, ..fresh(peer, "203.0.113.51") });
+        link_down(peer);
+        assert!(is_light(peer) && take_turn(peer), "its other link is still served");
+        link_down(peer);
+        assert!(!is_light(peer));
     }
 
     /// Reads one answer to question `id` (slices gathered): Ok(result or bytes) or Err(err).
@@ -607,7 +641,6 @@ mod tests {
                     }
                 }
                 let _ = serve(&t.node, &mut link);
-                link_down(&link.peer_id);
             });
             let mut c = Link::dial(&addr, net, &SigningKey::from_bytes(&[4; 32]), None).unwrap();
             // Before hi: refused.
@@ -685,6 +718,35 @@ mod tests {
             assert!(refused, "a burst past ASKS_PER_WINDOW is refused");
             drop(c);
         });
+    }
+
+    /// A browser linked to an arcade at LIGHT_ADDR for LIGHT_SECS, for tests/regtest/browsernet.py.
+    #[test]
+    #[ignore]
+    fn a_browser_for_a_net_test() {
+        let (addr, secs) = (std::env::var("LIGHT_ADDR").unwrap(), std::env::var("LIGHT_SECS").unwrap().parse().unwrap());
+        let mut c = Link::dial(&addr, "arcade-main", &SigningKey::from_bytes(&[0x5a; 32]), None).unwrap();
+        c.send(&Frame::new(json!({"t": "lc", "op": "hi", "app": "Arcade Browser", "v": "9.9.9"}))).unwrap();
+        println!("id {}", hex::encode(SigningKey::from_bytes(&[0x5a; 32]).verifying_key().to_bytes()));
+        let until = Instant::now() + Duration::from_secs(secs);
+        let mut asked = false;
+        while Instant::now() < until {
+            if !c.ready(Duration::from_millis(250)).unwrap() {
+                continue;
+            }
+            let f = c.recv().unwrap();
+            match f.kind() {
+                "ping" => c.send(&Frame::pong(&f)).unwrap(),
+                "lc" if f.head["op"] == "hi" && !asked => {
+                    asked = true;
+                    for (id, ask) in [json!({"do": "x", "cmd": "explorer.summary", "chain": "peptest", "req": {}}), json!({"do": "chains"})].into_iter().enumerate() {
+                        c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": id, "ask": ask}))).unwrap();
+                    }
+                }
+                "lc" if f.head["op"] == "a" => println!("answer {}", json!({"id": f.head["id"], "err": f.head["err"]})),
+                _ => {}
+            }
+        }
     }
 
     #[test]

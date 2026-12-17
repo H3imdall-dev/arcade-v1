@@ -117,6 +117,16 @@ unshare -Urn sh -c 'ip link set lo up; python3 tests/regtest/borrownet.py target
 
 It prints `RESULT: PASS` (exit 0) or the failed steps. It takes about 10 minutes.
 
+## Browsers on the mesh (`browsernet.py`)
+
+Three arcades in a row on a closed network (docs/LIGHT.md, "Who is on the mesh"). A browser links to the first: all three
+list it once, through that arcade, with no address; when it leaves, it goes
+from all three. About 6 minutes.
+
+```
+unshare -Urn sh -c 'ip link set lo up; python3 tests/regtest/browsernet.py target/debug/arcaded /tmp/browsernet <arcaded test program>'
+```
+
 ## Shared system info and ping (`sysinfonet.py`)
 
 Three arcades on a closed network, B linked to A and C. A shares its system info (`sysinfo.set`), C doesn't. B's

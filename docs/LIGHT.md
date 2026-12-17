@@ -33,11 +33,30 @@ A chain whose first install is still running isn't listed in `chains`.
 
 Each arcade lists the light clients linked to it in `mesh.overview` under `light_clients`, by what they said they are (`app` and `v`, e.g. "Arcade Browser 0.1.0"), with their proven @handle.
 
+## Who is on the mesh
+
+Every arcade shows the browsers on the whole mesh, not only its own (`crates/arcaded/src/browsers.rs`). An arcade signs
+the list of the light clients linked to it and tells it as it tells its shared system info: to each new link, and passed
+on from arcade to arcade.
+
+```
+{"t":"lb","v":1,"node":"<arcade>","at":1800000000,"n":2,"list":[{"id":"3fa9c1d2e4b50718","app":"Arcade Browser 0.1.0","since":1799999000,"tag":"name"},…],"sig":"…"}
+```
+
+- `id` is the first 16 hex of the client's mesh id, `tag` its @handle when that arcade checked the proof (left out
+  otherwise). Never an address, nor anything the client asked for.
+- It goes out when the list changes (2 minutes apart at least) and every 10 minutes while there are any. A list is
+  dropped 25 minutes after its `at`, so an arcade that went away takes its list with it.
+- `mesh.overview` has them under `browsers`, each once, with the arcades it links to (`via`).
+- It is shown only: an arcade reports its own clients, and nothing that pays, weighs or opens a read uses it.
+
+## The link
+
 After `hi` the link is served by a loop of its own. It takes only `lc` questions, the `op me` proof (below) and pings,
 ignores every other kind of frame, and is sent none of the arcades' traffic (gossip, holds, rooms). So a light link
 is never:
 - a holder, or dialed back;
-- named to other arcades (`op me` links);
+- counted as an arcade to the others (`op me` links): they are told it is here, as above;
 - listed as an operator or as an arcade in `mesh.overview`, even if it sent `op me` before `hi`.
 
 A question sent before `hi` is answered `say lc hi first`. The arcade pings every 15 seconds; a link with nothing

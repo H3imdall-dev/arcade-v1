@@ -158,6 +158,7 @@ mod mwebsend;
 mod mwebwallet;
 mod linkrtt;
 mod lightsvc;
+mod browsers;
 mod udpsvc;
 mod relaysvc;
 mod samerouter;
@@ -885,6 +886,11 @@ fn main() {
     }
     // Seal as you go: limits on data waiting to be sealed, the drive floor, compaction.
     sealflow::start(node.clone());
+    {
+        // The browsers linked here, told to the mesh.
+        let n = node.clone();
+        std::thread::Builder::new().name("browsers".into()).spawn(move || browsers::run(n)).unwrap();
+    }
     {
         // This machine, told to the mesh when the operator shares it (off by default).
         let n = node.clone();

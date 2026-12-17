@@ -1247,6 +1247,10 @@ pub fn serve(node: &Node, link: &mut Link, addr: &str) -> Result<(), LinkError> 
     if let Some(sm) = crate::screenmarks::link_frame() {
         link.send(&Frame::new(sm))?;
     }
+    // V1.0: the browsers linked to this arcade (browsers.rs; existing arcades ignore it).
+    if let Some(lb) = crate::browsers::link_frame() {
+        link.send(&Frame::new(lb))?;
+    }
     let mut cr_reqs = crate::coreshare::Requests::default();
     // The first ping goes at once (then every 15 s), so the Home tab has this link's round trip soon (linkrtt.rs).
     let mut last_ping = std::time::Instant::now().checked_sub(Duration::from_secs(16)).unwrap_or_else(std::time::Instant::now);
@@ -1290,7 +1294,6 @@ pub fn serve(node: &Node, link: &mut Link, addr: &str) -> Result<(), LinkError> 
     }
     link_dropped(node, &peer, addr);
     crate::linkrtt::link_down(&peer);
-    crate::lightsvc::link_down(&peer);
     crate::svcmesh::link_down(&peer);
     crate::relaysvc::link_ended(node, link);
     crate::udpsvc::link_down(&peer, link.session_keys());
@@ -1458,6 +1461,7 @@ fn serve_loop(
             "pong" => crate::linkrtt::on_pong(peer, f.head["n"].as_str().unwrap_or(""), crate::relaysvc::is_relayed(link)),
             "si" => crate::sysinfo::on_frame(node, peer, &f.head),
             "sm" => crate::screenmarks::on_frame(node, peer, &f.head),
+            "lb" => crate::browsers::on_frame(node, peer, &f.head),
             #[cfg(feature = "oldimport")]
             "ix" if f.head["op"] == "a" => crate::lxfetch::on_ix(&link.peer_id, &f.head),
             "ix" if f.head["op"] == "tip" => {
