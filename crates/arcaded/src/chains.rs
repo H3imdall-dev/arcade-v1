@@ -2473,6 +2473,7 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
         syncer.known_top.set(syncer.known_top.get().max(peer.version.start_height.max(0) as u32));
         *run.source.lock().unwrap() = format!("{} P2P peer {} ({})", p.name, peer.addr, peer.version.user_agent.trim_matches('/'));
         node.note_coin_peer(p.net, &peer.addr.to_string());
+        let dialed = std::time::Instant::now();
         if let Err(e) = syncer.ensure_genesis(&mut peer) {
             set(format!("genesis: {e}"));
             std::thread::sleep(Duration::from_secs(10));
@@ -2497,7 +2498,10 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                 continue 'outer;
             }
             // The watchdog saw no new blocks from this peer for a stall period: another one.
-            if crate::watchdog::take_redial(p.key) {
+            // A flag raised before this peer had a whole stall period (it was set while no peer
+            // answered, or during the mesh or many-peer download) is not this peer's stall: it keeps
+            // going, and the watchdog asks again a stall period later if blocks still don't come.
+            if crate::watchdog::take_redial(p.key) && stall_is_this_peers(dialed.elapsed(), crate::watchdog::stall_secs()) {
                 // A stall, not a failed dial: it rests and ranks low until it sends blocks again.
                 crate::peerbook::stalled(&node, p.net, &peer.addr.to_string());
                 set(format!("dialing another {} peer (no new blocks from {})", p.name, peer.addr));
@@ -2589,6 +2593,13 @@ fn far_ahead_on_mesh(node: &Node, p: &ChainParams, since_mesh: Duration) -> bool
 }
 
 /// Does any offer's tip exceed `ours + gap`?
+/// Whether the watchdog's stall is the connected peer's: it was connected for a whole stall
+/// period. The flag can be raised while no peer answered or while the mesh or many-peer download
+/// ran; the next peer dialed must not take the blame (and a rest that a handshake doesn't clear).
+fn stall_is_this_peers(connected: Duration, stall_secs: u64) -> bool {
+    connected >= Duration::from_secs(stall_secs)
+}
+
 fn ahead_by(offers: &[(String, String, &'static str, u64)], ours: u64, gap: u64) -> bool {
     offers.iter().any(|o| o.3 > ours + gap)
 }
@@ -2732,6 +2743,17 @@ mod far_ahead_tests {
 
     fn offer(tip: u64) -> (String, String, &'static str, u64) {
         ("n".into(), "a".into(), "cr", tip)
+    }
+
+    #[test]
+    fn a_stall_flag_raised_before_the_peer_was_dialed_is_not_its_stall() {
+        use std::time::Duration;
+        // The flag was raised while no peer answered: the peer dialed next has had seconds.
+        assert!(!super::stall_is_this_peers(Duration::from_secs(3), 240));
+        assert!(!super::stall_is_this_peers(Duration::from_secs(239), 240));
+        // Connected the whole stall period without a new block: its stall.
+        assert!(super::stall_is_this_peers(Duration::from_secs(240), 240));
+        assert!(super::stall_is_this_peers(Duration::from_secs(5000), 240));
     }
 
     #[test]
