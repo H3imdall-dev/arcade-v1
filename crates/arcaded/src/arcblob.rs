@@ -71,6 +71,17 @@ pub fn hold(net: &Net, bytes: Vec<u8>) -> Option<Hash> {
     })
 }
 
+/// Let a waiting blob's bytes go: the transaction that came with them wasn't taken. (One another waiting transaction
+/// brings was here before, and its holder doesn't call this.)
+pub fn let_go(id: &Hash) {
+    with(|w| {
+        if let Some(b) = w.blobs.remove(id) {
+            w.bytes -= b.len();
+        }
+        w.since.remove(id);
+    });
+}
+
 /// What the store knows of a blob it was brought (kept beside its bytes, and after they go): its class, type, the
 /// height and time of the block that brought it, and its release line (its type and its publisher's script).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

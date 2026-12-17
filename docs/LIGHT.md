@@ -88,6 +88,7 @@ A big question, such as a transaction over 48 KB of hex, comes in slices:
 | `coins` | `chain`, `addresses` | spendable coins (`sitesvc::coins`); coins holding inscriptions are held back |
 | `fee` | `chain` | the fee rate and dust (`sitesvc::fee`) |
 | `send` | `chain`, `hex` (or the blob) | broadcast (`sitesvc::broadcast`): checked first, then relayed |
+| `send` | `chain`, `hex` *and* a blob | an ARCADE transaction and the bytes of the blob it brings (a profile's picture), 256 kB at most: the bytes must be the ones its blob record names, and are let go when the transaction is refused |
 
 **Only a client whose user has a registered @handle is answered.** Without one, what it takes to get one is open:
 `chains`, `coins`, `fee`, `send`, and `x` for `explorer.tag` (is a name taken, and by whom). So a new user can make a
