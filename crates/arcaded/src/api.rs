@@ -1478,6 +1478,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         // This arcade's ARCADE pay and Earn progress, read only (arc.earn without the switch).
         "explorer.earn" => crate::arcsvc::earn_read(node, &req),
         // Keep this site (the Browser): this computer's own, never a mesh peer's (explorer.* is what peers ask).
+        c @ ("browse.saves" | "browse.saves_set" | "browse.saves_pass" | "browse.saves_put" | "browse.saves_delete") => crate::sitesaves::command(node, c, &req),
         c @ ("browse.keep_site" | "browse.kept_sites") => crate::namesites::browse(node, c, &req),
         c if c.starts_with("explorer.") => crate::explorer::handle_with(node, c, &req, req["img"] == "links"),
         c @ ("ledger.book" | "ledger.trades" | "ledger.pairs" | "market.holdings") => crate::marketsvc::handle(node, c, &req),

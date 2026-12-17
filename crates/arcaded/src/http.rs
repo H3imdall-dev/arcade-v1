@@ -304,7 +304,15 @@ fn body_cap(node: &Node, r: &Req, is_local: bool) -> usize {
 fn screened(node: &Node, s: &mut TcpStream, r: &Req, is_local: bool, ctype: &str, head: &[(&str, String)], bytes: &[u8]) {
     let reveal = r.query.split('&').any(|kv| kv == "show=1");
     match crate::screening::gate(node, is_local, reveal, ctype, bytes) {
-        crate::screening::Gate::Show => respond(s, "200 OK", ctype, head, if r.method == "HEAD" { &[] } else { bytes }),
+        // A site in the Browser, with what it saved (crate::sitesaves): this arcade's own page now, never cached.
+        crate::screening::Gate::Show => match is_local.then(|| crate::sitesaves::dress(node, &r.query, ctype, bytes)).flatten() {
+            Some((ctype, body)) => {
+                let mut h: Vec<(&str, String)> = head.iter().filter(|(k, _)| !matches!(*k, "ETag" | "Cache-Control")).cloned().collect();
+                h.push(("Cache-Control", "no-store".into()));
+                respond(s, "200 OK", &ctype, &h, if r.method == "HEAD" { &[] } else { &body })
+            }
+            None => respond(s, "200 OK", ctype, head, if r.method == "HEAD" { &[] } else { bytes }),
+        },
         crate::screening::Gate::Cover { ctype, body, why } => {
             let mut h: Vec<(&str, String)> = head.iter().filter(|(k, _)| !matches!(*k, "ETag" | "Cache-Control")).cloned().collect();
             h.push(("Cache-Control", "no-store".into()));
@@ -474,7 +482,7 @@ pub(crate) fn page_key(node: &Node, chain: &str, txid: &str) -> String {
 }
 
 /// Two macs alike, compared in the same time wherever they differ.
-fn same_mac(a: &str, b: &str) -> bool {
+pub(crate) fn same_mac(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
@@ -484,15 +492,24 @@ fn asks_with_key(node: &Node, r: &Req, chain: &str, txid: &str) -> bool {
 }
 
 fn page_mac(node: &Node, chain: &str, txid: &str) -> String {
+    mac_of(node, b"arcade page pass\0", &format!("{chain}/{txid}"))
+}
+
+/// The mac in a site's pass to what it saved here (crate::sitesaves).
+pub(crate) fn saves_mac(node: &Node, site: &str) -> String {
+    mac_of(node, b"arcade site saves\0", site)
+}
+
+/// HMAC-SHA256 of `what` under a key of its own for each `label`, made from the identity key.
+fn mac_of(node: &Node, label: &[u8], what: &str) -> String {
     use sha2::{Digest, Sha256};
-    // HMAC-SHA256 under a key of its own, made from the identity key.
-    let key = Sha256::digest([b"arcade page pass\0".as_slice(), node.identity.to_bytes().as_slice()].concat());
+    let key = Sha256::digest([label, node.identity.to_bytes().as_slice()].concat());
     let mut k = [0u8; 64];
     k[..32].copy_from_slice(&key);
     let (mut inner, mut outer) = (Sha256::new(), Sha256::new());
     inner.update(k.map(|b| b ^ 0x36));
     outer.update(k.map(|b| b ^ 0x5c));
-    inner.update(format!("{chain}/{txid}").as_bytes());
+    inner.update(what.as_bytes());
     outer.update(inner.finalize());
     hex::encode(&outer.finalize()[..16])
 }
@@ -513,7 +530,12 @@ fn page_of(node: &Node, r: &Req) -> Option<(&'static arcade_chain::params::Chain
 /// The pass as the first thing in an app's HTML page (after its doctype, so the page keeps its
 /// mode): a script that adds it to the page's own requests to /r/ here (shims/page.js).
 fn with_pass(html: &[u8], pass: &str) -> Vec<u8> {
-    let script = format!("<script>{}</script>", include_str!("shims/page.js").replace("__PASS__", pass));
+    script_first(html, &include_str!("shims/page.js").replace("__PASS__", pass))
+}
+
+/// `script` as the first thing in an HTML page, after its doctype.
+pub(crate) fn script_first(html: &[u8], script: &str) -> Vec<u8> {
+    let script = format!("<script>{script}</script>");
     let mut at = if html.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
     let rest = &html[at..];
     let lead = rest.iter().take_while(|b| b.is_ascii_whitespace()).count();
@@ -964,6 +986,10 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
             let mut extra = vec![("Content-Security-Policy", csp), ("Cache-Control", "no-store".to_string())];
             if let Some(to) = a.location {
                 extra.push(("Location", to));
+            }
+            // A site in the Browser, with what it saved (crate::sitesaves).
+            if let Some((ctype, body)) = (a.code == 200 && path.starts_with("/site/")).then(|| crate::sitesaves::dress(node, &r.query, a.ctype, &a.body)).flatten() {
+                return respond(&mut s, status_line(a.code), &ctype, &extra, if r.method == "HEAD" { &[] } else { &body });
             }
             return respond(&mut s, status_line(a.code), a.ctype, &extra, if r.method == "HEAD" { &[] } else { &a.body });
         }
@@ -1704,6 +1730,68 @@ pub(crate) mod tests {
         assert!(warn.contains("0.0.0.0") && warn.contains("--i-understand-remote-api"));
         // The flag is not required for loopback, and it does not mark a loopback bind as remote.
         assert!(!resolve_http_bind(Some("127.0.0.1"), true).unwrap().remote);
+    }
+
+    /// What a site saved goes only to the page the Browser asked for with that site's pass, and only its pass adds to it.
+    #[test]
+    fn a_sites_saves_reach_its_own_page_only() {
+        use crate::sitesaves::command;
+        let (_one, t) = crate::http::tests::node();
+        let (pet, other) = (format!("{}i0", "ab".repeat(32)), format!("{}i0", "cd".repeat(32)));
+        let html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Pet</title></head><body>é</body></html>";
+        // (Two kept pieces: served as inscriptions read from their chain.)
+        let d = t.node.home.join("kept-sites").join("pieces");
+        std::fs::create_dir_all(&d).unwrap();
+        for id in [&pet, &other] {
+            std::fs::write(d.join(format!("{id}.type")), "text/html").unwrap();
+            std::fs::write(d.join(format!("{id}.bin")), html).unwrap();
+        }
+        let page = |id: &str, pass: &str| ask(&t.node, &conf(), &get(&format!("/content/{id}{pass}"), ""));
+        let pass = |site: &str| command(&t.node, "browse.saves_pass", &json!({"site": site})).unwrap()["pass"].as_str().map(String::from);
+        let put = |pass: &str, saved: Value| command(&t.node, "browse.saves_put", &json!({"pass": pass, "saved": saved, "title": "Pet\n"}));
+        let list = || command(&t.node, "browse.saves", &json!({})).unwrap();
+
+        // Off until the operator turns it on: no pass, and no page with saves.
+        assert!(pass(&format!("insc/{pet}")).is_none() && list() == json!({"on": false, "sites": []}));
+        command(&t.node, "browse.saves_set", &json!({"on": true})).unwrap();
+        let (mine, theirs) = (pass(&format!("insc/{pet}")).unwrap(), pass("doge/Other.doge").unwrap());
+        assert_ne!(mine, theirs);
+        assert_eq!(pass("doge/other.doge").as_deref(), Some(theirs.as_str()), "a name is the same in capitals");
+        for bad in ["", "doge", "doge/", "/x.doge", "doge/a/b", "doge/a b"] {
+            assert!(command(&t.node, "browse.saves_pass", &json!({"site": bad})).is_err(), "{bad}");
+        }
+
+        // Asked for by anyone else, the page is the chain's, kept by the browser as before; with the pass it has its shelf.
+        let plain = page(&pet, "");
+        assert!(plain.ends_with(html) && plain.contains("immutable") && !plain.contains("<script>"));
+        for forged in ["?saves=", "?saves=00.00", &format!("?saves={}.{}", theirs.split('.').next().unwrap(), mine.split('.').nth(1).unwrap())] {
+            assert!(page(&pet, forged).ends_with(html), "{forged}");
+        }
+        put(&mine, json!({"hb.pet": "</script>é", "gone": "x"})).unwrap();
+        put(&mine, json!({"gone": null})).unwrap();
+        let own = page(&pet, &format!("?saves={mine}"));
+        assert!(own.contains("<!DOCTYPE html><script>") && own.matches("</script>").count() == 1, "{own}");
+        assert!(own.contains("\"hb.pet\":\"\\u003c/script\\u003e\\u00e9\"") && !own.contains("\"gone\""));
+        assert!(own.contains("Cache-Control: no-store") && !own.contains("immutable") && own.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(own.contains("Content-Security-Policy: sandbox allow-scripts allow-pointer-lock;"), "the sandbox stays");
+        let seen = page(&other, &format!("?saves={theirs}"));
+        assert!(seen.contains("<script>") && !seen.contains("hb.pet"), "another site's shelf");
+
+        // A forged pass adds nothing, too much is refused whole, and a site is deleted by key or in all.
+        assert!(put("00.00", json!({"a": "b"})).is_err() && put(&mine, json!({"a": 1})).is_err());
+        let many: Map<String, Value> = (0..17).map(|n| (n.to_string(), json!("x".repeat(65_536)))).collect();
+        assert!(put(&mine, Value::Object(many)).is_err());
+        put(&mine, json!({"score": "7"})).unwrap();
+        let l = list();
+        assert_eq!((l["sites"].as_array().unwrap().len(), &l["sites"][0]["title"], l["sites"][0]["items"].as_array().unwrap().len()), (1, &json!("Pet"), 2));
+        let del = |key: Option<&str>| command(&t.node, "browse.saves_delete", &json!({"site": format!("insc/{pet}"), "key": key})).unwrap();
+        del(Some("score"));
+        assert_eq!(list()["sites"][0]["items"].as_array().unwrap().len(), 1);
+        del(None);
+        assert_eq!(list()["sites"], json!([]));
+        // Off again: a page still open saves nothing, and is served as the chain has it.
+        command(&t.node, "browse.saves_set", &json!({"on": false})).unwrap();
+        assert!(put(&mine, json!({"a": "b"})).is_err() && page(&pet, &format!("?saves={mine}")).ends_with(html));
     }
 
     #[test]

@@ -79,6 +79,11 @@ progressive image shows them first). Split by use, not by kind: everything the f
 - Absolute `/content/<id>` paths, never relative ones (a page can be served from more than one place).
 - No outside fetches: sandboxed pages can't reach the web, and that keeps them working when the web is gone.
 - Pin ids; don't fetch "latest" at load time unless that is the point (a record already says what is current).
+- **Saving** (a pet, a high score, a setting): use `localStorage` as on any site, inside `try`/`catch`. It is there in
+  the Browser when its user turned on "Use local storage for games" (off by default); otherwise reading
+  `window.localStorage` throws, as it does in any sandbox. Every page of a name shares one store, kept on that computer
+  only: at most 1000 keys, 65,536 characters a value, 1,048,576 in all (past that `setItem` throws
+  `QuotaExceededError`). Save when something changes, not only as the page closes. `sessionStorage` lasts as long as the page.
 
 ## 8. Holders, keys and safety
 

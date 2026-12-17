@@ -513,6 +513,11 @@ cmds! {
     "explorer.pieces" Public "id" "The tree of inscriptions a page is built from: from id, every inscription its text names (a record's or deploy's ids, an HTML page's /content/<id>), followed four levels down and at most 300: {id, pieces: [{id, from, depth, content_type, bytes, vouched (chain | mesh)} | {id, from, depth, missing}], total, capped}.";
     "browse.keep_site" Admin "id, address?, on?" "Keep a site on this computer (the Browser's Keep this site): the pieces of the page id (explorer.pieces) that were read from their chain are written under <home>/kept-sites, and /content serves them from there first. Pieces only the mesh vouched for are left out. At most 50 MB a site, 500 MB in all. on: false lets it go. Answers {kept, root, pieces, bytes, left_out, capped}.";
     "browse.kept_sites" Read "" "The sites kept on this computer: {sites: [{root, address, ids, bytes, left_out, at}], bytes}.";
+    "browse.saves" Local "" "What sites and games on a chain saved on this computer (their localStorage, sitesaves.rs), the latest first: {on, sites: [{site, title, at, size, items: [{key, size, text: the value's first 160 characters}]}]}; on: whether they may save (off by default).";
+    "browse.saves_set" Local "on" "Let sites and games shown in the Browser save on this computer (on: true) or stop (on: false; what is saved stays until it is deleted).";
+    "browse.saves_pass" Local "site" "The Browser's pass for a site it is about to show (<chain>/<name>, or insc/<inscription id>): {on, pass}. /content and /site pages asked for with ?saves=<pass> carry that site's saves; pass is null while saving is off.";
+    "browse.saves_put" Local "pass, saved, title?" "What a site shown in the Browser saved, handed on by its window: saved {key: value, or null to remove it}, kept on the shelf its pass opens. At most 1000 keys, 65,536 characters a value and 1,048,576 in all.";
+    "browse.saves_delete" Local "site, key?" "Delete what a site saved on this computer: one key, or everything of that site.";
     "explorer.part_of" Public "id" "Which sites of the Browse directory an inscription is part of (named by a site's page or its pieces, two levels down): {id, sites: [{name, chain, chain_key}], sites_read, partial}. Built every ten minutes from the newest 200 sites.";
     "explorer.mx_check" Public "id" "A matrix collection checked (the site kit's docs/MATRIX.md): its items table (or manifest) id on any chain read here; answers trust green (sheet hash, pictures-only sheet, every item in range and distinct, supply) or yellow (a piece only from the mesh) or red, with the problems, title, supply, layers, license.";
     "explorer.browse_sites" Public "offset?, limit?, q?, chains_only?" "The Browse tab's directory (q: only names or titles containing it; chains_only: only the chains, at once): every name with a site, every chain, newest first, a page at a time: {names: [{name, chain, chain_key, page, number, height, title}], total, offset, limit, next, chains: [{key, net, name}]} (limit: 50, at most 200; next: the offset of the next page, null after the last).";
@@ -669,6 +674,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("next", "string", "The next from the page before (absent: the first page)."),
     ("after", "integer|string", "Start after this key or position (exclusive)."),
     ("all", "boolean", "All of them, not only the newest or own."),
+    ("saved", "object", "What a site saved: {key: value, or null to remove it}."),
     ("split", "boolean", "explorer.address: sort held inscriptions into pictures and HTML pages (inscriptions) and the rest (other_inscriptions), token operations and name claims only counted."),
     ("ins_limit", "integer", "explorer.address: how many inscriptions a list holds (60 by default; at most 500 from this computer's window, 60 otherwise)."),
     ("all_kinds", "boolean", "Also spend the wallet's other address types' coins."),
@@ -842,6 +848,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("recipients", "array", "Recipients [{to, amount}]: an address and a decimal amount each."),
     ("owner", "string", "An owner: @tag, address or node id."),
     ("page", "string", "An app page (chain:txid)."),
+    ("pass", "string", "The Browser's pass for what a site saved here (browse.saves_pass)."),
     ("password", "string", "The account's password."),
     ("path", "string", "A path: a file on this computer (socket and cookie RPC only), or a URL path, as the command says."),
     ("paths", "string", "Address path scheme: shared (words from ARCADE: coin type 3 for every coin but Bitcoin) or standard (words from another wallet: each coin's SLIP-0044 coin type); absent: found from the chains."),
@@ -1280,7 +1287,7 @@ mod tests {
         for c in ["arcade.mint", "arcade.launch", "proposal.send"] {
             assert_eq!(find(c).unwrap().perm, Perm::Local, "{c}");
         }
-        for c in ["explorer.browse_used", "explorer.browse_live"] {
+        for c in ["explorer.browse_used", "explorer.browse_live", "browse.saves", "browse.saves_set", "browse.saves_pass", "browse.saves_put", "browse.saves_delete"] {
             assert_eq!(find(c).unwrap().perm, Perm::Local, "{c}");
         }
     }
