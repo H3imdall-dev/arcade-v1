@@ -529,6 +529,10 @@ pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Ans
             };
             crate::sitesvc::broadcast(node, &json!({"chain": chain, "hex": hex_tx})).map(Answer::Json)
         }
+        // This arcade's registrar stamp on a D:// record its author signed, or on a paid action the client builds: what
+        // dogefeed.stamp and dogefeed.sign_action answer a website. Both pay this arcade's fee address.
+        "stamp" => crate::dproto::stamp(node, &json!({"chain": ask["chain"], "record": ask["record"]})).map(Answer::Json),
+        "act_stamp" => crate::dproto::sign_action(node, ask).map(Answer::Json),
         _ => Err("unknown question".into()),
     }
 }
@@ -657,6 +661,42 @@ mod tests {
         assert!(!mesh_turn());
         shared().0 = Instant::now() - WINDOW;
         assert!(mesh_turn(), "a new window starts over");
+    }
+
+    /// A browser's post is stamped as a website's is: only with the author's own signature on it, and only for a client
+    /// with a registered @handle.
+    #[test]
+    fn a_light_client_gets_a_post_stamped() {
+        // (Its own arcade: the shared one has no wallet, and other tests count on that.)
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        node.app.create_wallet(None).unwrap();
+        let f = crate::dproto::feed("doge").unwrap();
+        let sk = arcade_wallet::SecretKey::from_slice(&[7; 32]).unwrap();
+        let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
+        let addr = arcade_ledger::address::base58check(f.params().p2pkh_version, &arcade_ledger::address::hash160(&pk.serialize()));
+        let mut rec = json!({"p": "D://", "v": 1, "b": {"mime": "text/markdown", "text": "gm"}, "map": {"app": f.app, "type": "post", "ts": 1_800_000_000_000u64}, "aip": {"alg": f.alg, "addr": addr}});
+        rec["aip"]["sig"] = json!(arcade_wallet::keys::signmessage(&sk, f.magic, &crate::dproto::signed_string(&rec)));
+        let ask = json!({"do": "stamp", "chain": "doge", "record": rec});
+        let peer = "5a".repeat(32);
+        assert!(ask_once(node, &peer, &ask, &[]).is_err_and(|e| e == crate::handlegate::NEED));
+        crate::handlegate::set_proven(&peer, "poster");
+        let stamped = |ask: &Value| match ask_once(node, &peer, ask, &[]) {
+            Ok(Answer::Json(v)) => v,
+            Ok(_) => panic!("not JSON"),
+            Err(e) => panic!("{e}"),
+        };
+        let v = stamped(&ask);
+        let (own, _) = crate::dproto::own(node, f).unwrap();
+        assert!(v["att"]["kid"] == own.kid && v["fee_address"] == own.fee_address);
+        assert!(arcade_wallet::keys::verifymessage(&own.address, v["att"]["sig"].as_str().unwrap(), f.magic, &crate::dproto::att_message(&v["record"])));
+        let mut other = ask.clone();
+        other["record"]["b"]["text"] = json!("gm, changed");
+        assert!(ask_once(node, &peer, &other, &[]).is_err(), "not what its author signed");
+        let like = json!({"do": "act_stamp", "chain": "doge", "op": "like", "target": format!("{}i0", "ab".repeat(32)), "inputs": [{"txid": "cd".repeat(32), "vout": 1}],
+            "recipient": {"address": addr, "value": 80_000_000}, "fee": {"value": 10_000_000}});
+        let v = stamped(&like);
+        assert!(v["data"].as_str().is_some_and(|d| d.len() == 160 && d.starts_with("443a2f2f11")) && v["fee_address"] == own.fee_address);
     }
 
     #[test]
