@@ -951,6 +951,10 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 .b-trust { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin: 0 4px; }
 .b-trust.green { background: var(--trust-green); } .b-trust.yellow { background: var(--trust-yellow); } .b-trust.grey { background: var(--trust-grey); } .b-trust.red { background: var(--trust-red); }
 .b-hist { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+.b-save { border: 1px solid var(--line, #333); border-radius: 10px; padding: 10px 12px; margin-top: 10px; overflow-wrap: anywhere; }
+.b-save summary { cursor: pointer; }
+.b-save .chip { margin-inline-end: 4px; }
+.b-save-text { flex: 1 1 200px; min-width: 0; }
 .b-hist-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; overflow-wrap: anywhere; }
 .b-io { width: 100%; font-family: monospace; font-size: 12px; }
 .b-share { border: 1px solid var(--line); border-radius: 6px; padding: 8px; margin-bottom: 10px; }

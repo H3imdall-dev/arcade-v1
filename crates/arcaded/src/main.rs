@@ -120,6 +120,7 @@ mod ordsha;
 mod staker;
 mod sitesvc;
 mod siteid;
+mod sitesaves;
 mod sitesign;
 mod psbtbuild;
 mod psbt;

@@ -9,7 +9,8 @@
 // Beside the page, the Explorer's view of it: chain, holder, claim, record, how far its bytes are vouched for.
 // Home lists every name with a site on every chain, newest first, with bookmarks and the places visited.
 // Tabs (each its own Back/Forward; a private tab keeps no history), a homepage of your choice, History (clear the last
-// hour, day, one site, or all) and Bookmarks (folders, export and import) in ☰, kept in this browser only.
+// hour, day, one site, or all) and Bookmarks (folders, export and import) in ☰, kept in this browser only. Saved games and
+// sites there too: what a site's localStorage holds, kept by the arcade when the operator turned it on.
 "use strict";
 (() => {
   const root = $("browse");
@@ -27,7 +28,7 @@
   // Tabs: each its own address, Back and Forward; a private tab adds nothing to History.
   const tabs = [{ cur: null, back: [], fwd: [], priv: false }];
   let act = 0;
-  const PAGES = new Set(["history", "bookmarks", "permissions", "curator"]);
+  const PAGES = new Set(["history", "bookmarks", "permissions", "curator", "saves"]);
   // Per-site wallet permissions (the builder library's wallet.connect): which sites may see this wallet's address, on
   // which chain. Kept in this browser; each payment or mint is still its own review card.
   const PERMS = "arcade.browse.perms";
@@ -173,6 +174,7 @@
       item("History", () => go("history")),
       item("Bookmarks", () => go("bookmarks")),
       item("Site permissions", () => go("permissions")),
+      item("Saved games and sites", () => go("saves")),
       item(`Home curator: ${curator() || "none"}`, () => go("curator")),
       item("New tab", () => newTab(false)),
       item("New private tab (no history)", () => newTab(true)),
@@ -333,6 +335,72 @@
         : note("No site has asked yet.")));
   }
 
+  // ---------- what sites and games saved here (sitesaves.rs) ----------
+  // The sandbox gives a site no localStorage, so the arcade puts one in its page, asked for with the site's pass: never in
+  // a private tab, nor for a live mirror (a website). What the page saves comes here as a message and is handed on.
+  async function withSaves(path, site) {
+    if (tabs[act]?.priv || !site) return path;
+    try {
+      await Promise.all([...saving.values()].map((s) => s.done)); // (what it saved just now, first)
+      const r = await api("browse.saves_pass", { site }); return r.pass ? `${path}${path.includes("?") ? "&" : "?"}saves=${r.pass}` : path;
+    } catch { return path; }
+  }
+  // A site about to be left is closed before its frame is taken away: many save only then, and a frame taken away isn't heard.
+  // (Its last words come just after the blank page that takes its place.)
+  async function closeSite(view) {
+    const f = view.querySelector('iframe[src*="saves="]');
+    if (!f) return;
+    await new Promise((done) => { f.onload = () => setTimeout(done, 80); setTimeout(done, 400); try { f.contentWindow.location.replace("about:blank"); } catch { done(); } });
+  }
+  // One save at a time for each site; what it saves meanwhile goes together in the next. (The pass says whose it is, and the
+  // arcade checks it: a page that has just closed has no window to compare.)
+  const saving = new Map();
+  window.addEventListener("message", (ev) => {
+    const d = ev.data;
+    if (!d || typeof d !== "object" || d.arcade !== "saves" || d.v !== 1 || typeof d.pass !== "string" || d.pass.length > 1000 || !d.items || typeof d.items !== "object") return;
+    const s = saving.get(d.pass) || { items: {}, busy: false };
+    saving.set(d.pass, s);
+    for (const k of Object.keys(d.items)) Object.defineProperty(s.items, k, { value: d.items[k], enumerable: true, configurable: true, writable: true });
+    s.title = typeof d.title === "string" ? d.title.slice(0, 120) : "";
+    if (!s.busy) s.done = putSaves(d.pass, s);
+  });
+  async function putSaves(pass, s) {
+    s.busy = true;
+    while (Object.keys(s.items).length) {
+      const items = s.items;
+      s.items = {};
+      try { await api("browse.saves_put", { pass, saved: items, title: s.title }); } catch { /* refused (too much, or turned off): the page keeps its own copy */ }
+    }
+    saving.delete(pass);
+  }
+  // What a key seems to hold, by its name: a site names its keys as it likes.
+  const saveKind = (k) => /pet|tama|creature/i.test(k) ? "Chain pet" : /(^|[._-])(hs|hi|best|top)([._-]|$)|score/i.test(k) ? "High score"
+    : /mute|sound|sfx|vol|music|theme|lang|setting|option|pref/i.test(k) ? "Setting" : /lvl|level|save|progress|state|game/i.test(k) ? "Game progress" : "Saved data";
+  async function savesPage(view, info, stale) {
+    info.replaceChildren(h("h3", {}, "Saved games and sites"), h("p", { class: "faint" }, "Kept on this computer only. Each site sees only what it saved itself. Private tabs save nothing."));
+    const d = await api("browse.saves");
+    if (stale()) return;
+    const again = () => savesPage(view, info, stale).catch((e) => alert(e.message || String(e)));
+    const box = h("input", { type: "checkbox", id: "b-saves-on", checked: d.on });
+    box.onchange = async () => { try { await api("browse.saves_set", { on: box.checked }); } catch (e) { alert(e.message || String(e)); } if (!stale()) again(); };
+    const del = async (site, key) => { try { await api("browse.saves_delete", key === undefined ? { site } : { site, key }); } catch (e) { alert(e.message || String(e)); } if (!stale()) again(); };
+    const size = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} kB` : `${(n / 1048576).toFixed(1)} MB`;
+    const one = (s) => {
+      const i = s.site.indexOf("/"), chain = s.site.slice(0, i), name = s.site.slice(i + 1), insc = chain === "insc";
+      const kinds = [...new Set(s.items.map((x) => saveKind(x.key)))];
+      return h("details", { class: "b-save" },
+        h("summary", {}, h("b", { translate: "no" }, s.title || (insc ? shortId(name) : name)), " ", h("span", { class: "faint mono" }, insc ? shortId(name) : `${chain}:${name}`), " ",
+          ...kinds.map((k) => h("span", { class: "chip" }, k)), h("span", { class: "faint" }, ` ${size(s.size)} · ${new Date(s.at * 1000).toLocaleString()}`)),
+        h("div", { class: "b-hist" }, ...s.items.map((x) => h("div", { class: "b-hist-row" }, h("b", {}, saveKind(x.key)), h("span", { class: "mono" }, x.key),
+          h("span", { class: "faint mono b-save-text" }, x.text + (x.size > [...x.text].length ? "…" : "")), h("button", { class: "small", onclick: () => del(s.site, x.key) }, "Delete")))),
+        h("div", { class: "row" }, h("button", { onclick: () => go(insc ? name : `${chain}:${name}`) }, "Open"),
+          h("button", { onclick: () => { if (confirm("Delete everything this site saved here? A pet or a score in it is gone for good.")) del(s.site); } }, "Delete all of this site")));
+    };
+    view.replaceChildren(h("div", { class: "b-home" }, h("h2", { class: "x-h2" }, "Saved games and sites"),
+      h("label", { class: "sw" }, box, " Use local storage for games: let games, pets and sites on chain save here"),
+      d.sites.length ? h("div", {}, ...d.sites.map(one)) : note("Nothing is saved yet.")));
+  }
+
   // A site's earlier deploys: the newest is the site; an earlier one opens in place from /lib/<chain>/~<deploy>/.
   function versions(r, view) {
     const list = (r.history || []).filter((x) => x.kind === "deploy" && x.id);
@@ -368,6 +436,8 @@
     paintBar(null);
     const view = $("b-view"), info = $("b-info");
     const stale = () => my !== seq;
+    await closeSite(view);
+    if (stale()) return;
     view.replaceChildren(h("div", { class: "x-empty x-loading" }, addr ? `Opening ${addr}…` : "Loading every site…"));
     info.replaceChildren();
     try {
@@ -379,6 +449,7 @@
       else if (addr === "history") historyPage(view, info);
       else if (addr === "bookmarks") marksPage(view, info);
       else if (addr === "permissions") permsPage(view, info);
+      else if (addr === "saves") await savesPage(view, info, stale);
       else if (addr === "curator") curatorPage(view, info);
       else if (addr.startsWith("@")) { openExplorer("tag", addr.slice(1)); view.replaceChildren(note(`${addr} opened in the Explorer.`)); }
       else if (IID.test(addr)) await inscription(addr.toLowerCase(), null, view, info, stale);
@@ -513,7 +584,10 @@
       remember(cur, r.title || r.name);
       return;
     }
-    const f = frame(path, r.title || r.name);
+    const shelf = r.kind !== "mirror" && r.name && (ck || r.chain) ? `${ck || r.chain}/${r.name}` : null;
+    const src = await withSaves(path, shelf);
+    if (stale()) return;
+    const f = frame(src, r.title || r.name);
     // What Report marks (a live mirror is the web, not something this arcade serves from a chain: not reported here).
     shownPath = r.kind === "mirror" ? null : path;
     const n = chainNotice(r, ck);
@@ -763,7 +837,9 @@
 
   // ---------- an inscription on its own ----------
   async function inscription(id, chainKey, view, info, stale, known) {
-    view.replaceChildren(frame(`/content/${id}`, id));
+    const src = await withSaves(`/content/${id}`, `insc/${id}`);
+    if (stale()) return;
+    view.replaceChildren(frame(src, id));
     paintBar(`/content/${id}`);
     remember(cur, "");
     info.replaceChildren(h("h3", {}, "Inscription"),

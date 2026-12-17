@@ -453,7 +453,19 @@ $("o-compact").addEventListener("change", async () => {
   refreshCompact();
 });
 
+// What sites and games in the Browser may save here (browse.saves, sitesaves.rs).
+async function refreshSaves() {
+  try { const r = await api("browse.saves"); if (document.activeElement !== $("o-saves")) $("o-saves").checked = r.on; } catch { /* an arcade from before it */ }
+}
+$("o-saves").addEventListener("change", async () => {
+  const on = $("o-saves").checked;
+  try { await api("browse.saves_set", { on }); say("o-saves-msg", on ? "Games and sites can save here. Open again one that is open now." : "Saving is off. What is saved stays until you delete it."); }
+  catch (e) { $("o-saves").checked = !on; say("o-saves-msg", e.message, true); }
+});
+$("o-saves-open").addEventListener("click", () => window.arcadeBrowse.go("saves"));
+
 async function refreshOptions() {
+  refreshSaves();
   refreshDefaultCoin();
   refreshCpu();
   refreshUpload();
