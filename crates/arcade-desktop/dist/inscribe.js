@@ -1071,18 +1071,26 @@ const INSC = (() => {
     }));
     drawHelper();
   }
+  // Asked for with the Check button (or Enter), not while the name is being typed: half a name was looked up, and the page
+  // drawn again under the typing.
   async function checkSiteName() {
-    const n = site.name.trim().toLowerCase();
+    const n = site.name.trim().toLowerCase(), chain = st.chain;
     site.state = null;
     if (!n) return drawHelper();
     if (!nameOk(n)) { site.state = { bad: `${n} isn't a name the names index takes.` }; return drawHelper(); }
-    const s = await nameState(st.chain, n);
+    const asked = site.state = { checking: true };
+    drawHelper();
+    const s = await nameState(chain, n);
+    // Typed on, or another chain picked, while this was asked: not the answer for what is there now.
+    if (site.state !== asked || st.chain !== chain) return;
     if (s.error) site.state = { bad: `Couldn't check ${n}: ${s.error}` };
     else if (!s.taken) site.state = { free: true };
     else {
-      const mine = await myAddresses(st.chain);
-      let holder = null;
-      try { const r = await api("explorer.site", { chain: st.chain, name: n }); holder = r.holder || null; site.prev = r.site?.id || null; } catch { /* sites not read here */ }
+      const mine = await myAddresses(chain);
+      let holder = null, prev = null;
+      try { const r = await api("explorer.site", { chain, name: n }); holder = r.holder || null; prev = r.site?.id || null; } catch { /* sites not read here */ }
+      if (site.state !== asked || st.chain !== chain) return;
+      site.prev = prev;
       site.state = holder && mine.includes(holder) ? { mine: true, holder } : { bad: `${n} is held by ${s.owner || holder || "someone else"}.` };
     }
     drawHelper();
@@ -1094,15 +1102,25 @@ const INSC = (() => {
     const parts = [];
     // 1. Name.
     const nm = h("input", { type: "text", value: site.name, placeholder: lib ? "optional, e.g. three.dgb" : `yours.${endingsOf(st.chain)[0]}`,
-      oninput: (e) => { site.name = e.target.value; clearTimeout(site.t); site.t = setTimeout(checkSiteName, 500); } });
+      onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); checkSiteName(); } },
+      // An edit after Check clears its answer: nothing is sent for a name that wasn't checked.
+      oninput: (e) => { site.name = e.target.value; site.state = null; nsay.replaceChildren(...nameSays()); cost.disabled = !can(); } });
     const ns = site.state;
+    const nsay = h("div", {});
+    const nameSays = () => {
+      const x = site.state, n = site.name.trim().toLowerCase();
+      return [x?.checking ? h("p", { class: "insc-hint" }, `Checking ${n}…`) : x?.bad ? h("p", { class: "red" }, x.bad) : x?.free ? h("p", { class: "green" }, `${n} is free: it is claimed as the first step.`)
+        : x?.mine ? h("p", { class: "green" }, "You hold it: the deploy goes to the address holding it.") : n ? h("p", { class: "insc-hint" }, "Press Check when the whole name is typed.") : ""];
+    };
+    nsay.replaceChildren(...nameSays());
+    const nrow = h("span", { class: "insc-ask" }, nm, h("button", { type: "button", disabled: !!ns?.checking, onclick: checkSiteName }, "Check"));
     parts.push(h("div", { class: "card insc-pad" }, h("div", { class: "k" }, lib ? "1. What it is" : "1. The name"),
       lib ? h("div", { class: "insc-grid2" },
         field("Title", h("input", { type: "text", value: site.title, placeholder: "three.js", oninput: (e) => { site.title = e.target.value; } })),
         field("Version", h("input", { type: "text", value: site.version, placeholder: "1.0.0", oninput: (e) => { site.version = e.target.value.trim(); } }), "Its files go under /<version>/, so later versions sit beside it."),
         field("License", h("input", { type: "text", value: site.license, placeholder: "MIT", oninput: (e) => { site.license = e.target.value; } })),
-        field("Name (optional)", nm, "Without a name it is used by its deploy id; with one, people find it by name.")) : field("Name", nm),
-      ns?.bad ? h("p", { class: "red" }, ns.bad) : ns?.free ? h("p", { class: "green" }, `${site.name.trim().toLowerCase()} is free: it is claimed as the first step.`) : ns?.mine ? h("p", { class: "green" }, "You hold it: the deploy goes to the address holding it.") : ""));
+        field("Name (optional)", nrow, "Without a name it is used by its deploy id; with one, people find it by name.")) : field("Name", nrow),
+      nsay));
     // 2. Files.
     const dirIn = h("input", { type: "file", multiple: true, hidden: true, webkitdirectory: true, onchange: (e) => addSiteFiles(Array.from(e.target.files).map((f) => ({ f, path: f.webkitRelativePath || f.name }))) });
     const drop = h("div", { class: "insc-drop", tabindex: "0", role: "button", onclick: () => dirIn.click(),
@@ -1162,8 +1180,9 @@ const INSC = (() => {
     // 4. Check + send.
     const rev = h("div", { class: "card insc-pad closable" });
     rev.hidden = true;
-    const can = (linked ? !!ls?.ok : done.length === site.files.length && site.files.length) && (lib || ns?.free || ns?.mine) && !(ns?.bad) && (!lib || site.title.trim());
-    parts.push(h("div", { class: "row" }, h("button", { class: "primary", disabled: !can, onclick: async () => {
+    // A name must have been checked (a library may go without one).
+    const can = () => (linked ? !!ls?.ok : done.length === site.files.length && site.files.length) && (site.name.trim() ? site.state?.free || site.state?.mine : lib) && (!lib || site.title.trim());
+    const cost = h("button", { class: "primary", disabled: !can(), onclick: async () => {
       const chain = st.chain, name = site.name.trim().toLowerCase();
       const to = ns?.mine ? ns.holder : undefined;
       const steps = [];
@@ -1201,7 +1220,8 @@ const INSC = (() => {
         after: (j) => { const dep = j.steps[j.steps.length - 1].id; return h("p", {}, "Served at ", h("code", {}, name ? `/site/${chain}/${name}/` : `/lib/${chain}/~${dep}/`), lib ? [" · mount it by its id ", h("code", {}, dep)] : ""); } };
       rev.hidden = false;
       reviewJob(job, rev);
-    } }, "4. Check the cost")), rev);
+    } }, "4. Check the cost");
+    parts.push(h("div", { class: "row" }, cost), rev);
     return parts;
   }
 

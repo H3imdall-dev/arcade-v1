@@ -1027,6 +1027,9 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 #inscribe .insc-reused { opacity: .75; }
 @media (max-width: 640px) { #inscribe .insc-guide-row { grid-template-columns: 1fr; gap: 2px; } }
 /* Inscribe builders (2026-12-07): collection, website/app, library, token, and the step list of a job. */
+/* A box with its Check button beside it. */
+#inscribe .insc-ask { display: flex; gap: 8px; }
+#inscribe .insc-ask input { flex: 1; min-width: 0; }
 #inscribe .insc-grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
 #inscribe .insc-field { display: flex; flex-direction: column; gap: 4px; }
 #inscribe .insc-field input, #inscribe .insc-field select { width: 100%; }
