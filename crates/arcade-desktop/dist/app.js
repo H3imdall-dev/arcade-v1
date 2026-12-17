@@ -460,7 +460,7 @@ function browserDetail(b) {
       h("span", { class: "who", translate: "no" }, browserName(b)),
       h("span", { class: "pill", translate: "no" }, b.app || "browser"),
       h("span", { class: "pill ok" }, `linked ${ago(b.since)}`), closeMesh()),
-    h("div", { class: "meta" }, h("span", {}, "Device id"), " ", h("code", { translate: "no" }, b.id)),
+    h("div", { class: "meta" }, h("span", {}, "Today's id"), " ", h("code", { translate: "no" }, b.id)),
     h("div", { class: "meta" }, h("span", {}, "Linked through:"), " ", h("span", { translate: "no" }, browserVia(b).join(", "))),
     h("div", { class: "meta" }, b.tag ? "Its @handle is registered and checked by the arcade it links to." : "No registered @handle yet: it can't read the chains until it has one."));
 }

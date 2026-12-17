@@ -43,7 +43,10 @@ on from arcade to arcade.
 {"t":"lb","v":1,"node":"<arcade>","at":1800000000,"n":2,"list":[{"id":"3fa9c1d2e4b50718","app":"Arcade Browser 0.1.0","since":1799999000,"tag":"name"},…],"sig":"…"}
 ```
 
-- `id` is the first 16 hex of the client's mesh id, `tag` its @handle when that arcade checked the proof (left out
+- `id` is the client's id for the UTC day: the first 8 bytes, in hex, of sha256("arcade-browser-id" || the day
+  (seconds / 86400, 8 bytes big-endian) || its mesh id's 32 bytes). Every arcade it links to that day lists it by the
+  same id, so it shows once; the next day's id has nothing to do with it, and no id is the mesh id or a part of it, so
+  a browser can't be followed from day to day by its id. `tag` its @handle when that arcade checked the proof (left out
   otherwise). Never an address, nor anything the client asked for.
 - It goes out when the list changes (2 minutes apart at least) and every 10 minutes while there are any. A list is
   dropped 25 minutes after its `at`, so an arcade that went away takes its list with it.

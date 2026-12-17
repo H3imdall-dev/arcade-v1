@@ -2,8 +2,9 @@
 //! across the mesh, so every arcade's Home tab shows who is on it and not only those linked to itself.
 //!
 //! - **The record** (`{t:"lb", v:1, node, at, n, list:[{id, app, since, tag?}], sig}`): the light clients one arcade
-//!   serves now, signed with its mesh key. `id` is the first 16 hex of the client's mesh id (a device id: a key the
-//!   program made for itself), `app` what it said it is, `tag` its @handle when that arcade checked the proof
+//!   serves now, signed with its mesh key. `id` is a day's id for the client ([`browser_id`]: 16 hex of a hash of the UTC
+//!   day and its mesh id), the same at every arcade it links to that day, new the next, and never its mesh id or a part
+//!   of it: a browser can't be followed from day to day by its id. `app` what it said it is, `tag` its @handle when that arcade checked the proof
 //!   (handlegate.rs). `n` counts them all. Never an IP address, nor anything a client asked for.
 //! - **How it travels:** as the shared system info does (sysinfo.rs): on every link at link-up, passed on when it is
 //!   newer than what an arcade had, with per-arcade and per-link limits. Sent when the list changes (CHANGE_GAP apart
@@ -51,12 +52,22 @@ fn tag_ok(t: &str) -> bool {
     !t.is_empty() && t.len() <= 64 && t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-/// The light clients linked here (lightsvc::list) as the record lists them.
-fn entries(lights: &[Value]) -> Vec<Value> {
+/// The id a browser with mesh id `node` (hex) is listed by on UTC day `day` (seconds / 86400): the first 8 bytes of
+/// sha256("arcade-browser-id" || day as 8 bytes big-endian || the mesh id's 32 bytes), in hex. Every arcade it links to
+/// that day lists it by the same id; the next day's has nothing to do with it, nor with the mesh id.
+pub fn browser_id(node: &str, day: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let key = hex::decode(node).unwrap_or_else(|_| node.as_bytes().to_vec());
+    let h = Sha256::new().chain_update(b"arcade-browser-id").chain_update(day.to_be_bytes()).chain_update(&key).finalize();
+    hex::encode(&h[..ID_LEN / 2])
+}
+
+/// The light clients linked here (lightsvc::list) as the record lists them on `now`'s day.
+fn entries(lights: &[Value], now: u64) -> Vec<Value> {
     let mut v: Vec<Value> = lights
         .iter()
         .filter_map(|l| {
-            let id = l["node"].as_str()?.get(..ID_LEN)?.to_string();
+            let id = browser_id(l["node"].as_str()?, now / 86_400);
             let app: String = l["app"].as_str().unwrap_or("").chars().filter(|c| app_char(*c)).take(APP_MAX).collect();
             let mut e = json!({"id": id, "app": app.trim(), "since": l["since"].as_u64().unwrap_or(0)});
             if let Some(t) = l["tag"].as_str().filter(|t| tag_ok(t)) {
@@ -245,7 +256,7 @@ pub fn on_frame(node: &Node, from: &str, h: &Value) {
 
 /// The browsers on the mesh, for mesh.overview.
 pub fn list(node: &Node) -> Vec<Value> {
-    let own = entries(&crate::lightsvc::list());
+    let own = entries(&crate::lightsvc::list(), arcade_app::now());
     heard().all(&node.id_hex(), &own, arcade_app::now())
 }
 
@@ -256,7 +267,7 @@ pub fn run(node: std::sync::Arc<Node>) {
         let now = arcade_app::now();
         heard().expire(now);
         let lights = crate::lightsvc::list();
-        let list = entries(&lights);
+        let list = entries(&lights, now);
         let last = mine().clone();
         if due(last.as_ref(), &list, lights.len(), now) {
             let r = record(&node, list, lights.len(), now);
@@ -277,9 +288,28 @@ mod tests {
         json!({"node": id.repeat(64), "app": "Arcade Browser 0.1.0", "since": since, "tag": tag})
     }
 
+    /// Light client `id`'s day id on NOW's day.
+    fn bid(id: &str) -> String {
+        browser_id(&id.repeat(64), NOW / 86_400)
+    }
+
+    #[test]
+    fn a_browser_s_id_is_the_day_s_and_not_its_mesh_id() {
+        let mesh = "ab".repeat(32);
+        let today = browser_id(&mesh, NOW / 86_400);
+        assert_eq!(today.len(), ID_LEN);
+        assert!(is_hex(&today, ID_LEN));
+        assert_eq!(today, browser_id(&mesh, NOW / 86_400), "the same all day, at every arcade");
+        assert_ne!(today, browser_id(&mesh, NOW / 86_400 + 1), "a new one the next day");
+        assert_ne!(today, browser_id(&"cd".repeat(32), NOW / 86_400));
+        assert!(!mesh.contains(&today), "no part of the mesh id");
+        let e = entries(&[json!({"node": mesh, "app": "x", "since": 1, "tag": "someone"})], NOW);
+        assert_eq!(e[0]["id"], json!(today));
+    }
+
     fn rec(key: u8, at: u64, lights: &[Value]) -> Value {
         let k = SigningKey::from_bytes(&[key; 32]);
-        let mut r = json!({"t": "lb", "v": 1, "node": hex::encode(k.verifying_key().to_bytes()), "at": at, "n": lights.len(), "list": entries(lights)});
+        let mut r = json!({"t": "lb", "v": 1, "node": hex::encode(k.verifying_key().to_bytes()), "at": at, "n": lights.len(), "list": entries(lights, at)});
         arcade_mesh::canon::sign_json(&k, &mut r, &["sig"], b"");
         r
     }
@@ -290,11 +320,11 @@ mod tests {
         let (a, b) = (rec(1, NOW, &[light("a", Some("somebody"), 50), light("b", None, 40)]), rec(2, NOW, &[light("a", None, 30)]));
         assert_eq!(h.take("me", "l1", &a, NOW), Ok(()));
         assert_eq!(h.take("me", "l1", &b, NOW), Ok(()));
-        let v = h.all("me", &entries(&[light("c", Some("here"), 60)]), NOW);
+        let v = h.all("me", &entries(&[light("c", Some("here"), 60)], NOW), NOW);
         assert_eq!(v.len(), 3, "{v:?}");
-        let one = v.iter().find(|x| x["id"] == "a".repeat(16)).unwrap();
+        let one = v.iter().find(|x| x["id"] == bid("a")).unwrap();
         assert_eq!((one["tag"].as_str(), one["since"].as_u64(), one["via"].as_array().unwrap().len()), (Some("somebody"), Some(30), 2));
-        assert!(v.iter().any(|x| x["id"] == "b".repeat(16) && x["tag"].is_null()), "one without a name is listed by its id");
+        assert!(v.iter().any(|x| x["id"] == bid("b") && x["tag"].is_null()), "one without a name is listed by its id");
         assert!(v.iter().any(|x| x["tag"] == "here" && x["via"] == json!(["me"])), "our own too");
         assert!(h.all("me", &[], NOW + KEEP + 1).is_empty(), "gone with the arcade that told of them");
     }
@@ -305,8 +335,8 @@ mod tests {
         let (a, b) = (rec(1, NOW, &[light("a", Some("alice"), 5), light("b", Some("bob"), 5)]), rec(2, NOW, &[light("a", Some("mallory"), 5), light("b", Some("mallory"), 5)]));
         assert_eq!(h.take("me", "l1", &a, NOW), Ok(()));
         assert_eq!(h.take("me", "l1", &b, NOW), Ok(()));
-        let v = h.all("me", &entries(&[light("a", Some("alice"), 5)]), NOW);
-        let tag = |id: &str| v.iter().find(|x| x["id"] == id.repeat(16)).unwrap()["tag"].clone();
+        let v = h.all("me", &entries(&[light("a", Some("alice"), 5)], NOW), NOW);
+        let tag = |id: &str| v.iter().find(|x| x["id"] == bid(id)).unwrap()["tag"].clone();
         assert_eq!(tag("a"), json!("alice"), "ours wins");
         assert_eq!(tag("b"), Value::Null, "two others disagree: no name");
     }
@@ -348,7 +378,7 @@ mod tests {
 
     #[test]
     fn told_on_a_change_and_now_and_then_never_while_empty() {
-        let one = entries(&[light("a", None, 1)]);
+        let one = entries(&[light("a", None, 1)], NOW);
         assert!(!due(None, &[], 0, NOW), "nothing to say");
         assert!(due(None, &one, 1, NOW));
         let last = json!({"at": NOW, "n": 1, "list": one});
