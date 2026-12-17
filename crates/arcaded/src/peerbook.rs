@@ -255,7 +255,16 @@ fn rank(b: &Book, t: u64) -> Vec<String> {
     stalled.sort_by(|x, y| x.1.stalls.cmp(&y.1.stalls).then(y.1.ok.cmp(&x.1.ok)));
     let mut retry: Vec<(&String, &Entry)> = b.iter().filter(|(_, e)| e.fails > 0 && !resting(e, t)).collect();
     retry.sort_by(|x, y| y.1.ok.cmp(&x.1.ok).then(x.1.fails.cmp(&y.1.fails)));
-    good.into_iter().chain(fresh).chain(stalled).chain(retry).map(|(k, _)| k.clone()).collect()
+    let v: Vec<String> = good.into_iter().chain(fresh).chain(stalled).chain(retry).map(|(k, _)| k.clone()).collect();
+    if !v.is_empty() {
+        return v;
+    }
+    // Nothing else to try (one peer, a few fixed peers, regtest): a peer resting after a stall is
+    // still better than none, or the chain waits up to 12 h on a peer that may have caught up.
+    // Those resting after failed dials still rest. The longest-resting first.
+    let mut rested: Vec<(&String, &Entry)> = b.iter().filter(|(_, e)| e.stalls > 0 && !(e.fails > 0 && t < e.tried + rest(e.fails))).collect();
+    rested.sort_by(|x, y| x.1.stalled.cmp(&y.1.stalled).then(x.1.stalls.cmp(&y.1.stalls)));
+    rested.into_iter().map(|(k, _)| k.clone()).collect()
 }
 
 /// Working: a handshake in the last day, no failure or stall since.
@@ -418,6 +427,27 @@ fn stall_rests_double_up_to_12_hours_and_never_ban() {
         note_stall(&mut e, 1000 + i, true);
     }
     assert!(!resting(&e, 1049 + 12 * 3600), "back after at most 12 h");
+}
+
+#[cfg(test)]
+#[test]
+fn a_chain_with_only_stalled_peers_still_has_one_to_try() {
+    // One fixed peer that stalled: resting, but nothing else is known, so it is tried anyway.
+    let t = 1_000_000;
+    let mut b = book(&[("only:1", Entry { ok: t - 10, tried: t - 10, seen: t, src: "fixed".into(), ..Default::default() })]);
+    for i in 0..6 {
+        note_stall(b.get_mut("only:1").unwrap(), t + i, true);
+    }
+    assert!(resting(&b["only:1"], t + 60));
+    assert_eq!(rank(&b, t + 60), vec!["only:1"]);
+    // Another peer that works: the stalled one rests again.
+    b.insert("other:1".into(), Entry { ok: t + 50, tried: t + 50, seen: t + 50, ..Default::default() });
+    assert_eq!(rank(&b, t + 60), vec!["other:1"]);
+    // A peer resting after failed dials is not tried early.
+    let mut f = book(&[("down:1", Entry { ok: t - 10, tried: t - 10, seen: t, ..Default::default() })]);
+    note_stall(f.get_mut("down:1").unwrap(), t, true);
+    note_fail(f.get_mut("down:1").unwrap(), t + 1);
+    assert!(rank(&f, t + 2).is_empty());
 }
 
 #[cfg(test)]
