@@ -171,13 +171,23 @@ impl Heard {
     }
 
     /// Every browser once, longest on first: `own` are those linked to `me`. `via`: the arcades it is linked to.
+    /// A tag is each arcade's own word: ours wins; two other arcades naming the same browser differently name none.
     fn all(&self, me: &str, own: &[Value], now: u64) -> Vec<Value> {
         let mut out: BTreeMap<String, Value> = BTreeMap::new();
+        let (mut sure, mut disputed) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         let mut add = |node: &str, e: &Value| {
             let Some(id) = e["id"].as_str() else { return };
             let b = out.entry(id.to_string()).or_insert_with(|| json!({"id": id, "app": e["app"], "since": e["since"], "tag": null, "via": []}));
-            if b["tag"].is_null() && e["tag"].is_string() {
-                b["tag"] = e["tag"].clone();
+            if e["tag"].is_string() && !sure.contains(id) && !disputed.contains(id) {
+                if b["tag"].is_null() {
+                    b["tag"] = e["tag"].clone();
+                    if node == me {
+                        sure.insert(id.to_string());
+                    }
+                } else if b["tag"] != e["tag"] {
+                    b["tag"] = Value::Null;
+                    disputed.insert(id.to_string());
+                }
             }
             if e["since"].as_u64() < b["since"].as_u64() {
                 b["since"] = e["since"].clone();
@@ -287,6 +297,18 @@ mod tests {
         assert!(v.iter().any(|x| x["id"] == "b".repeat(16) && x["tag"].is_null()), "one without a name is listed by its id");
         assert!(v.iter().any(|x| x["tag"] == "here" && x["via"] == json!(["me"])), "our own too");
         assert!(h.all("me", &[], NOW + KEEP + 1).is_empty(), "gone with the arcade that told of them");
+    }
+
+    #[test]
+    fn another_arcade_cannot_name_a_browser_differently() {
+        let mut h = Heard::default();
+        let (a, b) = (rec(1, NOW, &[light("a", Some("alice"), 5), light("b", Some("bob"), 5)]), rec(2, NOW, &[light("a", Some("mallory"), 5), light("b", Some("mallory"), 5)]));
+        assert_eq!(h.take("me", "l1", &a, NOW), Ok(()));
+        assert_eq!(h.take("me", "l1", &b, NOW), Ok(()));
+        let v = h.all("me", &entries(&[light("a", Some("alice"), 5)]), NOW);
+        let tag = |id: &str| v.iter().find(|x| x["id"] == id.repeat(16)).unwrap()["tag"].clone();
+        assert_eq!(tag("a"), json!("alice"), "ours wins");
+        assert_eq!(tag("b"), Value::Null, "two others disagree: no name");
     }
 
     #[test]
