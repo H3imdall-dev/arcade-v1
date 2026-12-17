@@ -2350,7 +2350,10 @@ fn follow_headers(node: &Node, run: &ChainRun, syncer: &Syncer) {
                     set(format!("headers only · at header {} (the network's tip)", height()));
                     std::thread::sleep(Duration::from_secs(30));
                 }
-                Ok(_) => set(format!("headers only · header {} of {}", height(), run.peer_tip.load(Ordering::Relaxed))),
+                Ok(_) => {
+                    crate::peerbook::delivered(node, p.net, &peer.addr.to_string());
+                    set(format!("headers only · header {} of {}", height(), run.peer_tip.load(Ordering::Relaxed)))
+                }
                 Err(e) => {
                     set(format!("headers: {e}"));
                     crate::peerbook::fail(node, p.net, &peer.addr.to_string());
@@ -2495,7 +2498,8 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
             }
             // The watchdog saw no new blocks from this peer for a stall period: another one.
             if crate::watchdog::take_redial(p.key) {
-                crate::peerbook::fail(&node, p.net, &peer.addr.to_string());
+                // A stall, not a failed dial: it rests and ranks low until it sends blocks again.
+                crate::peerbook::stalled(&node, p.net, &peer.addr.to_string());
                 set(format!("dialing another {} peer (no new blocks from {})", p.name, peer.addr));
                 continue 'outer;
             }
@@ -2529,6 +2533,9 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                     continue 'outer;
                 }
             };
+            if h > 0 || b > 0 {
+                crate::peerbook::delivered(&node, p.net, &peer.addr.to_string());
+            }
             let Some(more) = walk_indexes(&node, &run, usize::MAX) else {
                 continue 'outer;
             };
