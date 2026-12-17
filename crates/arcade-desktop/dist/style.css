@@ -1068,6 +1068,14 @@ html[data-cc] button:not(:disabled):hover { border-color: var(--cc); }
 .book-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; margin: 4px 0; padding: 8px 10px; }
 .book-row .s { margin-left: auto; font-family: var(--mono, ui-monospace, monospace); font-size: 12px; }
 .book-row.none { opacity: .5; cursor: not-allowed; }
+.tag-suggest { position: fixed; z-index: 60; max-height: 320px; overflow-y: auto; padding: 4px; border-radius: 8px;
+  background: var(--panel, var(--bg, #1b1b1f)); border: 1px solid var(--line, rgba(127,127,127,.35)); box-shadow: 0 6px 20px rgba(0,0,0,.35); }
+.tag-suggest-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; width: 100%; text-align: left; margin: 2px 0; padding: 6px 8px; border-radius: 6px; }
+.tag-suggest-row .s { margin-left: auto; font-family: var(--mono, ui-monospace, monospace); font-size: 12px; }
+.tag-suggest-row.none { opacity: .5; cursor: not-allowed; }
+.tag-suggest-row.on, .tag-suggest-row:not(.none):hover { border-color: var(--cc, var(--accent)); outline: 1px solid var(--cc, var(--accent)); }
+.tag-suggest-empty { padding: 6px 8px; }
+.tag-suggest-note { margin: 2px 0 4px; flex-basis: 100%; width: 100%; }
 .book-row:not(.none):hover { border-color: var(--cc, var(--accent)); }
 
 /* The × at the top right of a box that opens for something to do (common.js addBoxX). */
