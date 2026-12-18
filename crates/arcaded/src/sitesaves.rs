@@ -125,11 +125,18 @@ pub fn dress(node: &Node, query: &str, ctype: &str, html: &[u8]) -> Option<(Stri
     if !on(node) {
         return None;
     }
+    // A UTF-16 page (its byte order mark first) can't take a script in ASCII before it: served as it is.
+    if html.starts_with(b"\xFF\xFE") || html.starts_with(b"\xFE\xFF") {
+        return None;
+    }
     let init = in_script(&json!({"pass": pass, "items": items_of(node, &site)}));
     let script = format!("{}({init});", include_str!("shims/localstorage.js").trim_end());
     // The page's own word on its encoding may come too late to be read after the script: told with the type.
     let head = String::from_utf8_lossy(&html[..html.len().min(1024)]).to_ascii_lowercase().replace(['"', '\'', ' '], "");
-    let ctype = if !lower.contains("charset") && head.contains("charset=utf-8") { "text/html; charset=utf-8".into() } else { ctype.to_string() };
+    let label: String = head.split_once("charset=").map(|(_, r)| r.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')).collect()).unwrap_or_default();
+    // (A page that says UTF-16 in its bytes is read as UTF-8, as a browser does.)
+    let label = if label.starts_with("utf-16") { "utf-8".to_string() } else { label };
+    let ctype = if !lower.contains("charset") && !label.is_empty() { format!("text/html; charset={label}") } else { ctype.to_string() };
     Some((ctype, crate::http::script_first(html, &script)))
 }
 
@@ -236,5 +243,27 @@ pub fn command(node: &Node, cmd: &str, req: &Value) -> Result<Value, String> {
         "browse.saves_put" => put(node, s("pass"), &req["saved"], s("title")),
         "browse.saves_delete" => delete(node, &site_ok(s("site")).ok_or("site required")?, req["key"].as_str()),
         _ => Err("unknown command".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page's encoding, said in its bytes, goes with the type (the script put first may push it past what a
+    /// browser reads before it starts), and a UTF-16 page is served as it is.
+    #[test]
+    fn a_dressed_page_keeps_its_encoding() {
+        let (_one, t) = crate::http::tests::node();
+        command(&t.node, "browse.saves_set", &json!({"on": true})).unwrap();
+        let p = command(&t.node, "browse.saves_pass", &json!({"site": "doge/pet.doge"})).unwrap()["pass"].as_str().unwrap().to_string();
+        let q = format!("saves={p}");
+        let ct = |html: &[u8], ctype: &str| dress(&t.node, &q, ctype, html).map(|(c, _)| c);
+        assert_eq!(ct(b"<!doctype html><meta charset='Shift_JIS'><p>x", "text/html").as_deref(), Some("text/html; charset=shift_jis"));
+        assert_eq!(ct(b"<meta http-equiv=content-type content=\"text/html; charset=UTF-8\">", "text/html").as_deref(), Some("text/html; charset=utf-8"));
+        assert_eq!(ct(b"<meta charset=utf-16le>", "text/html").as_deref(), Some("text/html; charset=utf-8"));
+        assert_eq!(ct(b"<p>x", "text/html").as_deref(), Some("text/html"));
+        assert_eq!(ct(b"<meta charset=gbk>", "text/html; charset=windows-1252").as_deref(), Some("text/html; charset=windows-1252"));
+        assert!(ct(b"\xFF\xFE<\0h\0", "text/html").is_none() && ct(b"<p>x", "text/plain").is_none());
     }
 }
