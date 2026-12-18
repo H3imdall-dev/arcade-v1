@@ -486,6 +486,24 @@ function meOwnCard(me) {
       : h("div", { class: "meta" }, "No chains yet."));
 }
 const ixChips = (ix) => (ix || []).map((x) => chip(IX_NAMES[x] || x, "on"));
+// The chain picked on the Home tab's mesh: what the arcades offering it answer for, each with how many of them do
+// (not every arcade that keeps a chain keeps every index, or lends its blocks). Counted as mesh.overview's own
+// mesh.chains is: an index from each arcade's "holds", lending from its "lends" or "blocks".
+function pickedChips(key, arcades) {
+  const with_ = arcades.map((a) => (a.chains || []).find((c) => c.key === key)).filter((c) => c && chainChips(c).length);
+  const total = with_.length, ix = new Map();
+  let lends = 0;
+  for (const c of with_) {
+    if (c.lends != null || c.blocks != null) lends++;
+    for (const x of new Set(c.holds?.ix || [])) ix.set(x, (ix.get(x) || 0) + 1);
+  }
+  const tip = (n, what) => `${num(n)} of the ${num(total)} arcade${total === 1 ? "" : "s"} offering this chain ${what}`;
+  const rows = [...ix].map(([x, n]) => [IX_NAMES[x] || x, n]).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return [
+    lends ? chip(`lends blocks · ${num(lends)}`, "", tip(lends, "lend its blocks")) : null,
+    ...rows.map(([name, n]) => chip(`${name} · ${num(n)}`, "on", tip(n, `answer from ${name}`))),
+  ].filter(Boolean);
+}
 
 // The panels that pass the search, the chain picked and the sort.
 function meshList(ov) {
@@ -532,7 +550,7 @@ function drawMesh(ov) {
     ...kept.map((c) => h("button", { class: "chip-btn mt-chain" + (MESHV.chain === c.key ? " on" : ""), type: "button", "data-chain": c.key }, coinLogo(c.key, c.name, "span", "logo"), h("span", {}, c.name), h("span", {}, num(c.n)))));
   const picked = kept.find((c) => c.key === MESHV.chain);
   $("h-picked").hidden = !onArcades || !picked;
-  $("h-picked").replaceChildren(...(picked ? [picked.lends ? chip("lends blocks") : null, ...ixChips(picked.indexes)].filter(Boolean) : []));
+  $("h-picked").replaceChildren(...(picked ? pickedChips(picked.key, arcades) : []));
   const list = meshList(ov), id = (x) => (onArcades ? x.node : "b:" + x.id);
   const show = list.slice(0, MESHV.shown);
   $("h-arcades").replaceChildren(...show.flatMap((x) => {
