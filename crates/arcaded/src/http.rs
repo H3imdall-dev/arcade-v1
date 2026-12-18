@@ -307,8 +307,11 @@ fn screened(node: &Node, s: &mut TcpStream, r: &Req, is_local: bool, ctype: &str
         // A site in the Browser, with what it saved (crate::sitesaves): this arcade's own page now, never cached.
         crate::screening::Gate::Show => match is_local.then(|| crate::sitesaves::dress(node, &r.query, ctype, bytes)).flatten() {
             Some((ctype, body)) => {
-                let mut h: Vec<(&str, String)> = head.iter().filter(|(k, _)| !matches!(*k, "ETag" | "Cache-Control")).cloned().collect();
+                // Its pass is in its address: no other page may read it (no CORS) or hear it (no Referer, no
+                // document.referrer in a page it frames or goes to).
+                let mut h: Vec<(&str, String)> = head.iter().filter(|(k, _)| !matches!(*k, "ETag" | "Cache-Control" | "Access-Control-Allow-Origin" | "Access-Control-Expose-Headers" | "Referrer-Policy")).cloned().collect();
                 h.push(("Cache-Control", "no-store".into()));
+                h.push(("Referrer-Policy", "no-referrer".into()));
                 respond(s, "200 OK", &ctype, &h, if r.method == "HEAD" { &[] } else { &body })
             }
             None => respond(s, "200 OK", ctype, head, if r.method == "HEAD" { &[] } else { bytes }),
@@ -989,6 +992,7 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
             }
             // A site in the Browser, with what it saved (crate::sitesaves).
             if let Some((ctype, body)) = (a.code == 200 && path.starts_with("/site/")).then(|| crate::sitesaves::dress(node, &r.query, a.ctype, &a.body)).flatten() {
+                extra.push(("Referrer-Policy", "no-referrer".into()));
                 return respond(&mut s, status_line(a.code), &ctype, &extra, if r.method == "HEAD" { &[] } else { &body });
             }
             return respond(&mut s, status_line(a.code), a.ctype, &extra, if r.method == "HEAD" { &[] } else { &a.body });
@@ -1774,6 +1778,9 @@ pub(crate) mod tests {
         assert!(own.contains("\"hb.pet\":\"\\u003c/script\\u003e\\u00e9\"") && !own.contains("\"gone\""));
         assert!(own.contains("Cache-Control: no-store") && !own.contains("immutable") && own.contains("Content-Type: text/html; charset=utf-8"));
         assert!(own.contains("Content-Security-Policy: sandbox allow-scripts allow-pointer-lock;"), "the sandbox stays");
+        // Its pass is in its address: told to no page it frames or goes to, and readable by no other page.
+        assert!(own.contains("Referrer-Policy: no-referrer") && !own.contains("Access-Control-Allow-Origin"), "{own}");
+        assert!(plain.contains("Access-Control-Allow-Origin: *"));
         let seen = page(&other, &format!("?saves={theirs}"));
         assert!(seen.contains("<script>") && !seen.contains("hb.pet"), "another site's shelf");
 
