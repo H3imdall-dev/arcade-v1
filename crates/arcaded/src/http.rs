@@ -1790,6 +1790,11 @@ pub(crate) mod tests {
         let many: Map<String, Value> = (0..17).map(|n| (n.to_string(), json!("x".repeat(65_536)))).collect();
         assert!(put(&mine, Value::Object(many)).is_err());
         put(&mine, json!({"score": "7"})).unwrap();
+        // A page that saves without pause is paced: one write of a shelf at most every 300 ms.
+        let t0 = std::time::Instant::now();
+        put(&mine, json!({"score": "8"})).unwrap();
+        put(&mine, json!({"score": "7"})).unwrap();
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(550), "{:?}", t0.elapsed());
         let l = list();
         assert_eq!((l["sites"].as_array().unwrap().len(), &l["sites"][0]["title"], l["sites"][0]["items"].as_array().unwrap().len()), (1, &json!("Pet"), 2));
         let del = |key: Option<&str>| command(&t.node, "browse.saves_delete", &json!({"site": format!("insc/{pet}"), "key": key})).unwrap();

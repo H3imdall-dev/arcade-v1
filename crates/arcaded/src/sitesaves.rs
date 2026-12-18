@@ -26,6 +26,26 @@ const INDEX: &str = "sitesaves";
 
 /// One writer at a time (a put reads the shelf first).
 static WRITE: Mutex<()> = Mutex::new(());
+/// The least time between two writes of one site's shelf: each is the whole shelf (up to a MiB or so), and a page
+/// that saves without pause would otherwise keep the store writing. (The window gathers what comes meanwhile.)
+const GAP: std::time::Duration = std::time::Duration::from_millis(300);
+static LAST: Mutex<Option<std::collections::HashMap<String, std::time::Instant>>> = Mutex::new(None);
+
+/// Waits until `site` may be written again, and marks it written now.
+fn pace(site: &str) {
+    let wait = {
+        let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Default::default);
+        let now = std::time::Instant::now();
+        if m.len() > 1000 {
+            m.retain(|_, at| *at > now);
+        }
+        let at = m.get(site).map_or(now, |last| (*last + GAP).max(now));
+        m.insert(site.to_string(), at);
+        at - now
+    };
+    std::thread::sleep(wait);
+}
 
 fn meta_get(node: &Node, k: &str) -> Value {
     node.app.store.read(|r| r.get(arcade_app::META, k.as_bytes())).ok().flatten().and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or(Value::Null)
@@ -120,6 +140,7 @@ fn size(items: &Map<String, Value>) -> usize {
 /// What a page saved: `items` {key: value, or null for one removed}. All of it, or an error and nothing.
 fn put(node: &Node, pass: &str, items: &Value, title: &str) -> Result<Value, String> {
     let site = site_of(node, pass).ok_or("no such pass")?;
+    pace(&site);
     let _one = WRITE.lock().unwrap();
     let mut ix = index(node);
     if ix["on"] != json!(true) {

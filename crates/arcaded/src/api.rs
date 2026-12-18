@@ -281,7 +281,7 @@ pub fn dispatch(node: &Node, req: &Value) -> Result<Value, String> {
     let out = dispatch_inner(node, req);
     // A command that can change a chain or the wallet: chains.list's copy is made again.
     use crate::commands::Perm;
-    if crate::commands::find(cmd).is_some_and(|c| matches!(c.perm, Perm::Admin | Perm::Wallet | Perm::Local)) && cmd != "ui.link" {
+    if crate::commands::find(cmd).is_some_and(|c| matches!(c.perm, Perm::Admin | Perm::Wallet | Perm::Local)) && cmd != "ui.link" && !cmd.starts_with("browse.saves") {
         crate::chains::list_changed(node);
     }
     out
