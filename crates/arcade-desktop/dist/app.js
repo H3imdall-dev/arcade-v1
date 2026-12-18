@@ -665,7 +665,7 @@ async function drawAccounts(tb = $("w-accs"), m = $("w-msg"), force = true) {
     if (!a.active) {
       const u = document.createElement("button"); u.textContent = "Use";
       u.addEventListener("click", async () => {
-        try { await api("account.switch", { id: a.id }); W.opDone = false; msg(m, `Now using ${name.replace(" (in use)", "")}.`, "ok"); refresh(); }
+        try { await api("account.switch", { id: a.id }); W.opDone = false; W.ptDone = false; msg(m, `Now using ${name.replace(" (in use)", "")}.`, "ok"); refresh(); }
         catch (e) { msg(m, e.message, "bad"); }
       });
       td.append(u);
@@ -759,6 +759,7 @@ async function refreshWallet() {
     if (!W.opDone) { W.opDone = true; drawPathScheme(); drawOtherPaths(); }
   }
   if (!state.wallet) return;
+  if (!W.ptDone) { W.ptDone = true; drawPathsBadge(); }
   if (W.chain !== ch.key) {
     Object.assign(W, { chain: ch.key, sel: null, view: null, viewKey: "", dd: null, ddAt: 0 });
     for (const p of ["w-send-panel", "w-recv-panel", "w-imp-panel"]) $(p).hidden = true;
@@ -1492,10 +1493,17 @@ async function drawOtherPaths() {
         } catch (e) { msg(m, e.message, "bad"); mv.disabled = false; }
       } }, "Move");
       return h("tr", {}, h("td", {}, TICKERS[f.chain] || f.chain), h("td", { class: "s" }, f.address),
-        h("td", { class: "s", title: f.why === "home_key" ? "your home key's address on this coin: where a payment by the old same-key rule lands" : f.path }, f.why === "home_key" ? "home key" : "other type"),
+        h("td", { class: "s", title: f.why === "home_key" ? "your home key's address on this coin: where a payment by the old same-key rule lands" : f.path }, f.why === "home_key" ? "home key" : (OP.otherName || "other type")),
         h("td", { class: "num" }, coins(f.balance, f.chain)), h("td", {}, mv));
     }));
     $("w-op-table").hidden = !r.found.length;
+    $("w-op-box").hidden = !r.found.length;
+    // A standard account with coins still at its old shared addresses: the badge says so too.
+    const pb = $("w-paths-badge");
+    if (r.found.length && OP.otherName === "old shared" && pb.classList.contains("ok")) {
+      pb.className = "pill paths-pill todo"; pb.textContent = "Standard · coins left at shared addresses";
+      pb.title = "Coins are still at this account's old shared addresses: open to move them to your standard addresses.";
+    }
     $("w-op-all").hidden = r.found.length < 2;
     const unread = r.unread && r.unread.length ? ` Not read here (install or borrow them to look): ${r.unread.join(", ")}.` : "";
     msg(m, (r.found.length ? `Found coins at ${r.found.length} address${r.found.length === 1 ? "" : "es"}.` : `No coins at your other addresses (${r.looked} looked at).`) + unread, r.found.length ? "ok" : "");
@@ -1549,66 +1557,101 @@ const PATHS_SAYS = {
   shared: "One key for most coins, as ARCADE accounts were made before. Other wallets find these coins only when set to coin type 3 (Dogecoin's) for every coin except Bitcoin.",
   standard: "Each coin's own address, as most other wallets make them from the same 12 words: restore the words there and the coins are found.",
 };
+// The type, by the wallet picker, for every account without being asked: standard is shown as done; shared (or two
+// arcades on these words that disagree) as something to look at, and a click opens the switch under Functions.
+async function drawPathsBadge() {
+  const b = $("w-paths-badge");
+  try {
+    const r = await api("wallet.paths");
+    if (!r.has_wallet) { b.hidden = true; return; }
+    const std = r.paths === "standard", odd = !!r.proofs_conflict;
+    b.className = "pill paths-pill " + (odd || !std ? "todo" : "ok");
+    b.textContent = odd ? "Address types disagree" : std ? "Standard addresses ✓" : "Shared addresses · switch to standard";
+    b.title = odd ? "Another arcade with these words uses the other type: open to settle it"
+      : std ? `${PATHS_SAYS.standard} Nothing to switch.` : `${PATHS_SAYS.shared} Open to see what switching to standard changes.`;
+    b.onclick = () => {
+      document.querySelector('.wl-tabs button[data-wt="functions"]')?.click();
+      setTimeout(() => $("w-at-h").scrollIntoView({ block: "start", behavior: "smooth" }), 50);
+    };
+    b.hidden = false;
+  } catch { b.hidden = true; }
+}
+// The panel under Functions (wallet.paths {check}). Switching goes one way only, shared → standard:
+// - standard: shown as done, nothing to press; coins left at old shared addresses show below with Move all, and a
+//   proof conflict (another arcade with these words still on shared) offers only "show this arcade's standard";
+// - shared: each coin's address now and under standard, then the switch plan (what is in the way, what changes,
+//   what stays) and one Switch now; a conflict (another arcade already on standard) offers only "switch here too".
 async function drawPathScheme() {
   const m = $("w-at-msg"), open = $("w-at-open");
   $("w-at-plan").hidden = true;
   try {
     const r = await api("wallet.paths", { check: true });
-    if (!r.has_wallet) { $("w-at-now").textContent = "No wallet in this account yet."; open.hidden = true; return; }
-    const other = r.paths === "shared" ? "standard" : "shared";
-    $("w-at-now").replaceChildren(h("b", {}, `This account uses ${PATHS_NAME[r.paths]}.`), ` ${PATHS_SAYS[r.paths]}`,
-      ...(r.differs ? [h("br"), `The chains point at ${PATHS_NAME[other]} for these words (${r.detected.why}).`] : []));
-    // Proof conflict: another arcade with these words proved its addresses under the other type.
+    if (!r.has_wallet) { $("w-at-now").textContent = "No wallet in this account yet."; open.hidden = true; $("w-at-coins-box").hidden = true; return; }
+    const std = r.paths === "standard";
+    OP.otherName = std ? "old shared" : "standard";
+    $("w-op-h").textContent = std ? "Coins left at your old shared addresses" : "Coins at your standard addresses";
+    $("w-op-note").textContent = std
+      ? "Coins sent to this account's shared addresses (from before the switch, or by someone using an old address) are found here. Move all brings them to your standard addresses."
+      : "Coins sent to this account's standard addresses are found here. After you switch to standard they are already yours; until then Move brings them to your current address.";
+    $("w-at-now").replaceChildren(
+      ...(std ? [h("b", {}, "✓ This account uses standard addresses."), ` ${PATHS_SAYS.standard} Nothing to switch.`]
+        : [h("b", {}, "This account uses ARCADE addresses (shared)."), ` ${PATHS_SAYS.shared} Switching to standard lets other wallets find your coins with their usual settings.`]),
+      ...(r.differs && !std ? [h("br"), `The chains already show standard addresses for these words (${r.detected.why}).`] : []));
+    // Proof conflict: another arcade with these words proved its addresses under the other type. Only the way
+    // towards standard is offered.
     $("w-at-conflict").hidden = !r.proofs_conflict;
+    $("w-at-follow").hidden = std; $("w-at-replace").hidden = !std;
     if (r.proofs_conflict) {
       $("w-at-conflict-text").replaceChildren(h("b", {}, "Two arcades with these words use different address types. "),
-        `The ARCADE chain shows your addresses as ${PATHS_NAME[other]}, from another arcade; this one uses ${PATHS_NAME[r.paths]}. Pick one, so people paying your @handle reach the wallet you use.`,
+        std ? "The ARCADE chain still shows your shared addresses, from another arcade. Show this arcade's standard addresses instead, and switch that arcade to standard too (Wallet → Functions there), so people paying your @handle reach the wallet you use."
+          : "Another arcade with these words already switched to standard addresses, and the ARCADE chain shows those. Switch this arcade to standard too, so both agree.",
         h("p", { class: "note" }, r.proofs_conflict));
-      $("w-at-follow").textContent = `Switch this arcade to ${PATHS_NAME[other]} too`;
-      $("w-at-follow").onclick = () => showPlan(r, other);
-      $("w-at-replace").textContent = `Show this arcade's ${PATHS_NAME[r.paths]} instead`;
+      $("w-at-follow").textContent = "Switch this arcade to standard too";
+      $("w-at-follow").onclick = () => showPlan(r);
+      $("w-at-replace").textContent = "Show this arcade's standard addresses";
       $("w-at-replace").onclick = async () => {
         const b = $("w-at-replace"); b.disabled = true;
-        try { await api("a.wallets_publish", { replace: true }); msg(m, `Sent: the chain will show this arcade's ${PATHS_NAME[r.paths]} once a block holds it. Switch the other arcade too, or it keeps asking.`, "ok"); $("w-at-conflict").hidden = true; }
+        try { await api("a.wallets_publish", { replace: true }); msg(m, "Sent: the chain will show this arcade's standard addresses once a block holds it. Switch the other arcade to standard too, or it keeps asking.", "ok"); $("w-at-conflict").hidden = true; W.ptDone = false; }
         catch (e) { msg(m, e.message, "bad"); }
         finally { b.disabled = false; }
       };
     }
-    const rows = (r.coins || []).slice().sort((a, b) => (b.changes - a.changes) || a.name.localeCompare(b.name));
+    // Shared only: each coin's address now and under standard, coins that change first.
+    const rows = std ? [] : (r.coins || []).slice().sort((a, b) => (b.changes - a.changes) || a.name.localeCompare(b.name));
     $("w-at-coins").replaceChildren(...rows.map((c) => h("tr", {}, h("td", {}, c.name), h("td", { class: "s" }, c.now || "—"),
       h("td", { class: "s" }, c.changes ? (c.other || "—") : "the same"), h("td", {}, c.changes ? "changes" : ""))));
     $("w-at-coins-box").hidden = !rows.length;
-    open.textContent = `Switch to ${PATHS_NAME[other]}…`;
-    open.hidden = false;
-    open.onclick = () => showPlan(r, other);
+    open.textContent = "Switch to standard addresses…";
+    open.hidden = std;
+    open.onclick = () => showPlan(r);
     msg(m, "");
   } catch (e) { msg(m, e.message, "bad"); }
 }
-// The switch plan: what is in the way (each with what to do), what changes, what stays, then Switch now.
-function showPlan(r, other) {
+// The switch plan (shared → standard): what is in the way (each with what to do), what changes, what stays, then Switch now.
+function showPlan(r) {
   const box = $("w-at-plan"), go = $("w-at-go"), blk = r.blockers || [];
   const changes = (r.coins || []).filter((c) => c.changes).map((c) => c.name);
   const same = (r.coins || []).filter((c) => !c.changes).map((c) => c.name);
   const goDd = h("button", { class: "small", onclick: () => document.querySelector('.wl-tabs button[data-wt="digidollar"]')?.click() }, "Open DigiDollar");
   $("w-at-plan-text").replaceChildren(
-    h("p", {}, h("b", {}, `Switch this account to ${PATHS_NAME[other]}`), `: ${PATHS_SAYS[other]}`),
+    h("p", {}, h("b", {}, "Switch this account to standard addresses"), `: ${PATHS_SAYS.standard}`),
     ...(blk.length ? [h("p", {}, h("b", {}, "First, finish these:")),
       h("ul", {}, ...blk.map((b) => h("li", {}, `✗ ${b.what}: ${b.todo}. `, ...(b.kind === "dd_order" ? [goDd] : []))))] : []),
     h("ul", {},
       h("li", {}, changes.length ? `New addresses on ${changes.join(", ")}.` : "No coin's address changes."),
       ...(same.length ? [h("li", {}, `The same addresses on ${same.join(", ")}.`)] : []),
       h("li", {}, "Your @handles on ARCADE, Dogecoin and the test chains keep working: their key is the same under both types."),
-      h("li", {}, "Coins already at your current addresses stay there. After the switch they show below, under Coins at your other addresses, and Move all brings them over (one small fee per address)."),
-      h("li", {}, "You can switch back the same way. Plan to claim a handle on Pepecoin or DigiByte mainnet? Switch first: a handle there stays with the type it was claimed under.")));
+      h("li", {}, "Coins already at your shared addresses stay there. After the switch they show here, under Coins left at your old shared addresses, and Move all brings them over (one small fee per address)."),
+      h("li", {}, "Plan to claim a handle on Pepecoin or DigiByte mainnet? Switch first: a handle there stays with the type it was claimed under.")));
   go.disabled = blk.length > 0;
   go.textContent = blk.length ? "Switch now (finish the above first)" : "Switch now";
   go.onclick = async () => {
     go.disabled = true;
     try {
-      await api("wallet.paths_set", { paths: other });
+      await api("wallet.paths_set", { paths: "standard" });
       box.hidden = true;
-      msg($("w-at-msg"), `Switched to ${PATHS_NAME[other]}. Coins at your old addresses show below; Move all brings them over.`, "ok");
-      W.opDone = false; refresh();
+      msg($("w-at-msg"), "Switched to standard addresses. Coins at your old shared addresses show below; Move all brings them over.", "ok");
+      W.opDone = false; W.ptDone = false; refresh();
     } catch (e) { msg($("w-at-msg"), e.message, "bad"); go.disabled = false; }
   };
   box.hidden = false;

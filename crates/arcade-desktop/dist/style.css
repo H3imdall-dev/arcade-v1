@@ -1231,3 +1231,6 @@ html[data-noinsc] [data-tab="inscribe"] { display: none !important; }
 .o-bk-word { display: flex; gap: 8px; align-items: baseline; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-family: ui-monospace, monospace; font-size: 15px; user-select: all; }
 .o-bk-word i { font-style: normal; color: var(--muted); font-size: 12px; min-width: 16px; }
 .cp-earn { display: flex; gap: 8px; align-items: center; margin: 4px 0; }
+/* Wallet: which addresses the account uses (standard or shared), by the wallet picker. */
+.paths-pill { background: none; cursor: pointer; margin-left: 6px; white-space: nowrap; }
+.paths-pill.todo { color: var(--gold); border-color: var(--gold); }

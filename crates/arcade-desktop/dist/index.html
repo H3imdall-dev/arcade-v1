@@ -116,6 +116,7 @@
           <span id="w-logo"></span>
           <span class="wl-who" id="w-who"></span>
           <select id="w-pick" title="Which wallet"></select>
+          <button class="pill paths-pill" id="w-paths-badge" hidden></button>
           <button class="small aid-open" id="w-aid-open" title="ARCADE ID: sign in to sites, open your account in a new browser, approve what a site asks you to sign">ARCADE ID<span class="aid-dot" id="w-aid-dot" hidden></span></button>
         </div>
         <div class="wl-bal"><span id="w-trust"></span><span id="w-bal">—</span> <span class="wl-unit" id="w-unit"></span></div>
@@ -241,15 +242,15 @@
             <button class="primary" id="w-signin">Sign in</button>
           </div>
         </details>
-        <h2>Address type</h2>
-        <p class="note" id="w-at-now">Looking at this account's address type…</p>
+        <h2 id="w-at-h">Standard or shared addresses</h2>
+        <p class="note" id="w-at-now">Looking at which addresses this account uses…</p>
         <div id="w-at-conflict" class="warn" hidden>
           <div id="w-at-conflict-text"></div>
           <div class="row"><button id="w-at-follow"></button><button id="w-at-replace"></button></div>
         </div>
         <details id="w-at-coins-box" hidden>
-          <summary>Your address on each coin, now and with the other type</summary>
-          <table><thead><tr><th>Coin</th><th>Now</th><th>With the other type</th><th></th></tr></thead><tbody id="w-at-coins"></tbody></table>
+          <summary>Your address on each coin, now and with standard addresses</summary>
+          <table><thead><tr><th>Coin</th><th>Now (shared)</th><th>Standard</th><th></th></tr></thead><tbody id="w-at-coins"></tbody></table>
         </details>
         <div class="row"><button id="w-at-open" hidden></button></div>
         <div id="w-at-plan" class="warn" hidden>
@@ -257,8 +258,9 @@
           <div class="row"><button class="primary" id="w-at-go">Switch now</button><button id="w-at-cancel">Cancel</button></div>
         </div>
         <p class="msg" id="w-at-msg"></p>
-        <h3>Coins at your other addresses</h3>
-        <p class="note">The same 12 words also give addresses of the other type (and, after a switch, your old ones). Coins sent there are found here, and Move brings them to this wallet's own address.</p>
+        <div id="w-op-box" hidden>
+        <h3 id="w-op-h">Coins at your other addresses</h3>
+        <p class="note" id="w-op-note">The same 12 words also give addresses of the other type. Coins sent there are found here, and Move brings them to this wallet's own address.</p>
         <div class="row"><button id="w-op-look">Look again</button><button id="w-op-all" hidden>Move all</button></div>
         <div id="w-op-allbox" class="warn" hidden>
           <div id="w-op-alltext"></div>
@@ -266,6 +268,7 @@
         </div>
         <table id="w-op-table" hidden><thead><tr><th>Coin</th><th>Address</th><th>Type</th><th class="num">Balance</th><th></th></tr></thead><tbody id="w-op-rows"></tbody></table>
         <p class="msg" id="w-op-msg"></p>
+        </div>
         <h2>Linked wallets</h2>
         <p class="note">Attach another wallet on this chain to your @tag. The wallet's key and your @tag's key both sign the link, so other arcades can check it. The key is kept here, encrypted.</p>
         <table><thead><tr><th>Address</th><th>Tag</th><th class="num">Balance</th><th></th></tr></thead><tbody id="w-links"></tbody></table>
