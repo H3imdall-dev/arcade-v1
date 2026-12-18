@@ -341,7 +341,8 @@
   async function withSaves(path, site) {
     if (tabs[act]?.priv || !site) return path;
     try {
-      await Promise.all([...saving.values()].map((s) => s.done)); // (what it saved just now, first)
+      // (What it saved just now, first; not waited on for long.)
+      await Promise.race([Promise.all([...saving.values()].map((s) => s.done)), new Promise((ok) => setTimeout(ok, 3000))]);
       const r = await api("browse.saves_pass", { site }); return r.pass ? `${path}${path.includes("?") ? "&" : "?"}saves=${r.pass}` : path;
     } catch { return path; }
   }
@@ -352,12 +353,17 @@
     if (!f) return;
     await new Promise((done) => { f.onload = () => setTimeout(done, 80); setTimeout(done, 400); try { f.contentWindow.location.replace("about:blank"); } catch { done(); } });
   }
-  // One save at a time for each site; what it saves meanwhile goes together in the next. (The pass says whose it is, and the
-  // arcade checks it: a page that has just closed has no window to compare.)
+  // Which frame each pass went to. Every sandboxed page's origin is "null", so a message is told by its window: only the
+  // frame given a pass may save with it (not a page that frame framed, nor another frame that learned the pass). A frame's
+  // window stays the same while it goes from page to page and as it closes, so its last words still count.
+  const given = new WeakMap();
+  const hand = (f, src) => { const m = /[?&]saves=([^&#]+)/.exec(src); if (m && f.contentWindow) given.set(f.contentWindow, m[1]); };
+  // One save at a time for each site; what it saves meanwhile goes together in the next. (The arcade checks the pass too.)
   const saving = new Map();
   window.addEventListener("message", (ev) => {
     const d = ev.data;
     if (!d || typeof d !== "object" || d.arcade !== "saves" || d.v !== 1 || typeof d.pass !== "string" || d.pass.length > 1000 || !d.items || typeof d.items !== "object") return;
+    if (!ev.source || given.get(ev.source) !== d.pass) return;
     const s = saving.get(d.pass) || { items: {}, busy: false };
     saving.set(d.pass, s);
     for (const k of Object.keys(d.items)) Object.defineProperty(s.items, k, { value: d.items[k], enumerable: true, configurable: true, writable: true });
@@ -592,6 +598,7 @@
     shownPath = r.kind === "mirror" ? null : path;
     const n = chainNotice(r, ck);
     view.replaceChildren(...(n ? [n.box] : []), f);
+    hand(f, src);
     if (n) {
       // What the page loads, as the arcade serves it: asked a few times while it loads.
       for (const ms of [1500, 4000, 10000]) setTimeout(() => { if (!stale()) n.used(); }, ms);
@@ -839,7 +846,9 @@
   async function inscription(id, chainKey, view, info, stale, known) {
     const src = await withSaves(`/content/${id}`, `insc/${id}`);
     if (stale()) return;
-    view.replaceChildren(frame(src, id));
+    const f = frame(src, id);
+    view.replaceChildren(f);
+    hand(f, src);
     paintBar(`/content/${id}`);
     remember(cur, "");
     info.replaceChildren(h("h3", {}, "Inscription"),
