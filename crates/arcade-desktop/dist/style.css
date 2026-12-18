@@ -1226,3 +1226,4 @@ html[data-noinsc] [data-tab="inscribe"] { display: none !important; }
 .o-bk-words { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; margin: 10px 0; }
 .o-bk-word { display: flex; gap: 8px; align-items: baseline; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-family: ui-monospace, monospace; font-size: 15px; user-select: all; }
 .o-bk-word i { font-style: normal; color: var(--muted); font-size: 12px; min-width: 16px; }
+.cp-earn { display: flex; gap: 8px; align-items: center; margin: 4px 0; }

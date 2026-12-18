@@ -1100,14 +1100,46 @@ fn earn_key(chain: &str) -> Vec<u8> {
     format!("arc_earn:{chain}").into_bytes()
 }
 
-/// Whether Earn ARCADE is on for this coin: on by default for every coin kept here in full (Martin 2026-11-15: "make
-/// earn on by default for every chain we keep"); off only when the operator switched it off.
+/// Whether Earn ARCADE is on for this coin: off until the operator switches it on (SadFrog 2026-12-17: "default sealing
+/// should be off and be easy to turn on when/if ready - this would be kinder to smaller computers"). It was on by default
+/// for every coin kept in full from 2026-11-15; arcades from then keep what they had ([`keep_earn_as_it_was`]).
 pub fn earn_on(node: &Node, chain: &str) -> bool {
-    node.app.store.read(|r| r.get(arcade_app::META, &earn_key(chain))).ok().flatten().is_none_or(|v| v == b"1")
+    node.app.store.read(|r| r.get(arcade_app::META, &earn_key(chain))).ok().flatten().is_some_and(|v| v == b"1")
 }
 
-/// chains.remove: the coin's Earn ARCADE switch goes with it, so installing it again starts at the default (on). A
-/// switch left off by an earlier install had a new one wait for sealing that never started (2026-11-28).
+/// Set once [`keep_earn_as_it_was`] has run on this arcade.
+const EARN_DEFAULT_OFF: &[u8] = b"arc_earn_default_off";
+
+/// Once, at the first start of a version with Earn ARCADE off by default: every coin this arcade already keeps in full
+/// with its switch never touched was earning under the old default (on), so it is switched on by name and goes on
+/// sealing as before. Coins installed from then on start off. A new arcade keeps nothing yet, so nothing is switched on.
+/// `saved`: the installed chains' keys and modes (chains::saved), read before any of them starts.
+pub fn keep_earn_as_it_was(node: &Node, saved: &[(String, String)]) {
+    if node.app.store.read(|r| r.get(arcade_app::META, EARN_DEFAULT_OFF)).ok().flatten().is_some() {
+        return;
+    }
+    let untouched = |k: &str| node.app.store.read(|r| r.get(arcade_app::META, &earn_key(k))).ok().flatten().is_none();
+    let home = (crate::homeinst::installed() && node.home_mode == "full").then_some(node.params.key);
+    let kept = earned_before(saved, home, untouched);
+    for k in &kept {
+        let _ = set_earn(node, k, true);
+    }
+    let _ = node.app.store.write(|w| w.put(arcade_app::META, EARN_DEFAULT_OFF, b"1"));
+    if !kept.is_empty() {
+        let _ = node.app.event("chains", &format!("Earn ARCADE is now off by default for coins installed from here on; kept on for {} (on before)", kept.join(", ")));
+    }
+}
+
+/// The coins that were earning under the old default: kept in full (the saved chains, and the home chain when it is
+/// installed in full, `home`), their switch never touched.
+fn earned_before(saved: &[(String, String)], home: Option<&str>, untouched: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut kept: Vec<String> = saved.iter().filter(|(_, m)| m == "full").map(|(k, _)| k.clone()).chain(home.map(String::from)).collect();
+    kept.dedup();
+    kept.retain(|k| untouched(k));
+    kept
+}
+
+/// chains.remove: the coin's Earn ARCADE switch goes with it, so installing it again starts at the default (off).
 pub fn forget_earn(node: &Node, chain: &str) {
     let _ = node.app.store.write(|w| w.del(arcade_app::META, &earn_key(chain)));
 }
@@ -1141,8 +1173,7 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
     // every round, and taking only the first with work starved the families after it.
     let kept_here = kept(node, net, height);
     STATE.lock().unwrap().off = kept_here.iter().filter(|p| !crate::arcsvc::runs(p) && !earn_on(node, p.key)).map(|p| p.name.to_string()).collect();
-    // Seal as you go, for every coin with Earn ARCADE on (on by default for every coin kept in full; the operator's
-    // switch turns it off per coin, and a coin switched off is neither sealed nor pruned for sealing here). While a
+    // Seal as you go, for every coin with Earn ARCADE on (off by default: the operator's switch turns it on per coin, and a coin switched off is neither sealed nor pruned for sealing here). While a
     // chain installs or builds its indexes (holding_chains), its own blocks and coins wait as before and its journal
     // families seal; the other chains seal everything meanwhile.
     let holding: Vec<u16> = if yield_to_installs { holding_chains(node) } else { Vec::new() };
@@ -1656,6 +1687,20 @@ mod tests {
 
     fn entry(first: u64, poster: u8) -> Item {
         Item::CatalogEntry(CatalogEntry { chain: "peptest".into(), family: 0, first, last: first + RANGE - 1, bytes: 9, manifest: [0; 32], root: [poster; 32], poster: [poster; 32], sig: [0; 64] })
+    }
+
+    /// Earn ARCADE off by default (2026-12-17): an arcade from before keeps earning on the coins it kept in full with
+    /// the switch untouched; a coin switched off stays off; shared and chain-only coins never earned; a new arcade
+    /// (nothing saved, home chain borrowed) switches nothing on.
+    #[test]
+    fn earn_stays_on_only_where_it_was_earning() {
+        let saved = |v: &[(&str, &str)]| v.iter().map(|(k, m)| (k.to_string(), m.to_string())).collect::<Vec<_>>();
+        let all = |_: &str| true;
+        assert!(earned_before(&[], None, all).is_empty(), "a new arcade");
+        let s = saved(&[("doge", "full"), ("pep", "full"), ("ltc", "shared"), ("dgb", "chain")]);
+        assert_eq!(earned_before(&s, Some("peptest"), all), ["doge", "pep", "peptest"]);
+        assert_eq!(earned_before(&s, None, |k| k != "pep"), ["doge"], "pep was switched (off or on) by hand: left as it is");
+        assert!(earned_before(&saved(&[("ltc", "shared")]), None, all).is_empty());
     }
 
     /// A journal file holds one segment range: a sealed segment covers whole files (prune_closed).

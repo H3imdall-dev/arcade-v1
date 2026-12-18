@@ -4,7 +4,7 @@
 //! The settled journal records leave the chain's database for the journal files (arcade_chaindb::jfiles, #441) on the
 //! chain's own thread (crate::chains), and sealing a range deletes its files (ChainDb::prune_journals). On top of that,
 //! the "seal flow" thread, every 15 s, for each coin kept in full (sealing and its holds only for coins with Earn
-//! ARCADE on, the operator's switch, on by default; a coin switched off is only paused by a nearly full drive):
+//! ARCADE on, the operator's switch, off by default; a coin switched off is only paused by a nearly full drive):
 //! - measures the plain data waiting to be sealed: the block bodies in the database and each family's journal files;
 //! - holds back the producer of a family at its limit (block download for the blocks, the index for its journals)
 //!   until sealing brings it to half the limit; never block download or an index within 1,000 blocks
@@ -199,7 +199,7 @@ struct View {
     compact: String,
     /// When its last automatic compaction started (unix seconds, saved).
     last_compacted: Option<u64>,
-    /// Earn ARCADE is on for it (the operator's switch, on by default): only then is it sealed, and held for sealing.
+    /// Earn ARCADE is on for it (the operator's switch, off by default): only then is it sealed, and held for sealing.
     earn: bool,
     /// Read before the flow's lock is taken: by family that may be held, the height sealed through, and for a
     /// journal family how far its index is.

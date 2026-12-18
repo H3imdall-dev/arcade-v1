@@ -579,8 +579,8 @@
     let pct = 0, famRows = [];
     if (!paid) line.textContent = `Not paid on this network: the ARCADE chain doesn't list ${st.name}, so its data earns nothing.`;
     else if (!full) line.textContent = `Needs ${st.name} kept in full: its whole database is sealed.`;
-    else if (!e.on) line.textContent = `Seal ${st.name}'s whole database (one sealed copy, read by unsealing) and earn ARCADE for holding it.`;
-    // On (the default for a coin kept in full), but no ARCADE chain runs here: nothing can be sealed or measured yet
+    else if (!e.on) line.textContent = `Off. Switch it on when this computer is ready: it seals ${st.name}'s whole database (one sealed copy, read by unsealing) and earns ARCADE for holding it.`;
+    // On (switched on by the operator), but no ARCADE chain runs here: nothing can be sealed or measured yet
     // (2026-11-28: a new arcade read "on" with no numbers at all).
     else if (e.running === false) line.textContent = `Earn ARCADE is on for ${st.name}, but the ARCADE chain isn't running on this arcade, so nothing is sealed yet. Install the ARCADE chain in Chains & Coins: sealing starts once it runs and every install and index build here is done.`;
     else {
@@ -898,7 +898,9 @@
     try {
       const core_dirs = {};
       if (planCore) for (const k of planTicked) if ((planDirs[k] || "").trim()) core_dirs[k] = planDirs[k].trim();
-      const r = await api("chains.plan", { keys: [...planTicked], mode: planMode, core_dirs });
+      // Earn ARCADE: off unless ticked here (2026-12-17); ticked, it is switched on for the ticked chains kept in full.
+      const earn = !!($("cp-earn") && $("cp-earn").checked) && planMode === "full";
+      const r = await api("chains.plan", { keys: [...planTicked], mode: planMode, core_dirs, earn });
       const def = $("cp-def") && $("cp-def").value;
       if (def && def !== DEFAULT.key) { try { await api("chains.default_set", { key: def }); await loadDefault(true); } catch (e) { /* kept as it was; Options can set it */ } }
       closePlan();

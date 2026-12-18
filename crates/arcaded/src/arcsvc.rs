@@ -3945,7 +3945,7 @@ pub fn earn_read(node: &Node, req: &Value) -> Result<Value, String> {
 fn earn_view(node: &Node, p: &'static ChainParams) -> Result<Value, String> {
     let key = p.key;
     let paid = paid_here(p);
-    // On by default for a coin kept in full; a coin kept otherwise can't be sealed, and one the network doesn't list
+    // Off until the operator switches it on, for a coin kept in full; a coin kept otherwise can't be sealed, and one the network doesn't list
     // isn't paid: both show off.
     let on = paid && crate::arcseg::earn_on(node, key) && node.mode_of(key).as_deref() == Some("full");
     // The indexes kept here that are never sealed: no journal family (addresses, collections), one the catalog doesn't

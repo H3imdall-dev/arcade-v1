@@ -302,6 +302,8 @@ pub fn reregister(node: &Node, p: &'static ChainParams) -> Result<(), String> {
 
 /// Start every chain the user installed earlier.
 pub fn start_saved(node: &Arc<Node>) {
+    let kept: Vec<(String, String)> = saved(node).iter().filter_map(|c| Some((c["key"].as_str()?.to_string(), c["mode"].as_str()?.to_string()))).collect();
+    crate::arcseg::keep_earn_as_it_was(node, &kept);
     run_queue(node.clone());
     for c in saved(node) {
         let (Some(key), Some(mode)) = (c["key"].as_str(), c["mode"].as_str()) else { continue };

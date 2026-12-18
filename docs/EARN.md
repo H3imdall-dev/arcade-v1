@@ -12,8 +12,10 @@ Blocks come every 150 seconds: 24 an hour, 576 a day, 1,152 (one **audit period*
 
 ## In short
 
-1. Earn ARCADE is on by default for every listed coin kept in full. The arcade seals that coin from block 0 up, a
-   16 MiB segment at a time.
+1. Earn ARCADE is off until the operator switches it on (per coin in Chains & Coins, or the startup chooser's Earn
+   ARCADE tick), for a listed coin kept in full. Switched on, the arcade seals that coin from block 0 up, a 16 MiB
+   segment at a time. (On by default from 2026-11-15 to 2026-12-17: an arcade from then keeps earning on the coins it
+   kept in full and never switched.)
 2. A sealed segment can register only once it is **listed** in the ARCADE chain's catalog, and the arcade registers
    **one batch an audit period**.
 3. From the block that holds the batch's proof, the replicas have **pay weight**: each epoch (100 blocks) the pot is
@@ -221,7 +223,7 @@ its turns are blocks 345, 1,497, 2,649, ...). Hours are at 150 s a block.
 
 | Block | What happens | Why |
 |---|---|---|
-| ~400 | The operator installs Pepecoin testnet in full. Earn ARCADE is on by default; the ARCADE chain installs and syncs. | `arc.earn`, §14.17 |
+| ~400 | The operator installs Pepecoin testnet in full and switches Earn ARCADE on; the ARCADE chain installs and syncs. | `arc.earn`, §14.17 |
 | 400 to ~520 | Sealing runs from block 0 up, block by block, 100 blocks below the coin's tip; each segment closes when its 10,000-height range ends with 16 MiB in it. | `arcseg::auto_seal` |
 | ~520 | The first 12 block segments are sealed. They were listed long ago (blocks 25 to 53) by the genesis writers, whose windows are over. | `catalog.rs` |
 | 545 | The batch's commit goes in (a minute after the last segment closed). | `arcseg::register` |

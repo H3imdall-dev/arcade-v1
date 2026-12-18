@@ -1749,7 +1749,15 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             // core_dirs: {key: folder} for chains the operator already runs a Core for (the chooser asks).
             let cores: std::collections::BTreeMap<String, String> =
                 req["core_dirs"].as_object().map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|d| (k.clone(), d.to_string()))).collect()).unwrap_or_default();
-            crate::chains::plan(&node.self_arc(), &keys, &s("mode").unwrap_or_else(|| "full".into()), req["skip"] == true, &cores)
+            let mode = s("mode").unwrap_or_else(|| "full".into());
+            let r = crate::chains::plan(&node.self_arc(), &keys, &mode, req["skip"] == true, &cores)?;
+            // earn: the chooser's Earn ARCADE tick (off unless ticked): switched on for the chosen chains kept in full.
+            if req["earn"] == true && mode == "full" && req["skip"] != true {
+                for k in &keys {
+                    crate::arcseg::set_earn(node, k, true)?;
+                }
+            }
+            Ok(r)
         }
         // By hand: a resume entry in the queue for the chain is dropped (chains::pause_by_hand).
         "chains.pause" => crate::chains::pause_by_hand(node, &s("key").ok_or("key required")?, true),

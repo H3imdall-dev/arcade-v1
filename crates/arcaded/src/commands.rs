@@ -422,7 +422,7 @@ cmds! {
     "chains.default" Read "" "The default coin: the chain the window opens on and Activity files this arcade's own events under. ARCADE testnet unless the operator picked another." => "{key, name, picked, standard}";
     "chains.default_set" Admin "key" "Make another chain the default coin (key; \"\" for ARCADE testnet again). Display and defaults only: fees, posts and messages still go where they always do." => "{key, name, picked, standard}";
     "chains.hide" Admin "key, hidden?" "Leave a chain out of the Coins & chains list (hidden: true, the default) or show it again (false). Display only, any chain alike: an installed chain keeps running; nothing is removed or paused.";
-    "chains.plan" Admin "keys?, mode?, skip?, core_dirs?" "The startup chooser: keys = the chains to use; core_dirs = {key: folder} for chains whose Core already runs on this computer (read in place at their turn instead of an init install; checked now). Every other chain is hidden; the chosen ones not installed or queued yet are queued, smallest reported size for mode (full, shared or chain; default full) first, unknown sizes last, with no indexes. The ARCADE chain (arctest) is installed when it is among keys and syncs first; left out, it stays borrowed from arcades that keep it. Never removes a chain. skip: true only marks the chooser as answered.";
+    "chains.plan" Admin "keys?, mode?, skip?, core_dirs?, earn?" "The startup chooser: keys = the chains to use; earn: true switches Earn ARCADE on for them (mode full only; off by default); core_dirs = {key: folder} for chains whose Core already runs on this computer (read in place at their turn instead of an init install; checked now). Every other chain is hidden; the chosen ones not installed or queued yet are queued, smallest reported size for mode (full, shared or chain; default full) first, unknown sizes last, with no indexes. The ARCADE chain (arctest) is installed when it is among keys and syncs first; left out, it stays borrowed from arcades that keep it. Never removes a chain. skip: true only marks the chooser as answered.";
     "chains.pause" Admin "key" "Pause a chain (by hand: the queue never resumes it).";
     "ui.link" Local "" "The link that opens the app's window in a browser (/ui/, with this start's key) and the SSH tunnel command for another computer (docs/WEBUI.md).";
     "chains.drives" Read "" "Drives a chain's file can go on: this arcade's own, and other mounted disks (free space, whether the arcade can write there).";
@@ -725,6 +725,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("drive", "string", "A drive from chains.drives (home = this arcade's own)."),
     ("fresh", "boolean", "Measure again instead of answering with the result kept from earlier."),
     ("drop", "string", "A peer id prefix."),
+    ("earn", "boolean", "Switch Earn ARCADE on for the chosen chains (mode full only; off unless given)."),
     ("encoding", "string", "text or base64."),
     ("expect", "object", "The terms agreed: {give, take}."),
     ("fam", "string", "A chain part: blocks, coins, ord, tokens, names, maps, ledger, profiles, messages."),
