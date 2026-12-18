@@ -50,14 +50,19 @@ no chain yet, say), **nothing is guessed**: the request is refused with code `pa
 "Words from ARCADE" or "Words from another wallet". Signing in with a password (`account.signin`) checks the words
 against the @tag's address and finds the scheme the same way (or takes `paths`).
 
-**Switching.** `wallet.paths_set {paths}` (Wallet → Functions → Coins at other paths → Switch) moves the account in use
+**Switching.** `wallet.paths_set {paths}` (Wallet → Functions → Address type → Switch to …, then Switch now) moves the account in use
 to the other scheme: the same words, the other scheme's addresses from then on. An @tag on ARCADE, a test chain,
 Bitcoin or Dogecoin stays (its key is the same under both). The switch is refused, saying what is open, while the
 account has work that needs the old scheme's keys: a swap still running (its claim or refund is signed with the key
 its lock names), an open swap or DigiDollar order, an @tag claim on its way on a chain where the schemes differ, or an
 @tag held on such a chain (it would drop out of the wallet). Words, scheme and the forgotten address rows change in
 one write. `wallet.paths {check: true}` reads the chains again and says when they point at the other scheme
-(`differs`). The Functions tab does both, and looks for coins at the other paths, once per window.
+(`differs`), each mainnet coin's first address under both schemes (`coins`) and what is in the way of a switch
+(`blockers`: kind, what, todo). Wallet → Functions → Address type shows the scheme in plain words (ARCADE addresses
+(shared) or standard addresses), the per-coin table, and the switch as a plan first: the checklist of what is in the
+way (Switch now stays off until it is empty), which coins get new addresses and which stay, then one Switch now. A
+proof conflict shows there with its two ways out: switch this arcade too, or `a.wallets_publish {replace: true}`. It
+looks again, and for coins at the other addresses, once per window and after a switch.
 
 **Wallet proofs of the other scheme.** When the chain's proof set for this account names its addresses under the other
 scheme (another arcade with the same words uses the other one), the proofs are not replaced by themselves: the two
@@ -73,9 +78,10 @@ block; or they can't be read here (with why). The first-run screen keeps the nam
 and the one with coins is imported (or the one `paths` names). With coins at neither (or both), `paths_unknown`: the
 error lists both addresses, and the caller says which.
 
-**Coins at other paths** (`wallet.other_paths`, Wallet → Coins at other paths): the active account's addresses at the
-other scheme's coin type, and for a standard account its home key's address on each coin, with their coins;
-`wallet.other_paths_move` sends one address's coins to the account's own address.
+**Coins at other paths** (`wallet.other_paths`, Wallet → Functions → Address type → Coins at your other addresses):
+the active account's addresses at the other scheme's coin type, and for a standard account its home key's address on
+each coin, with their coins; `wallet.other_paths_move` sends one address's coins to the account's own address. Move all
+asks for every move first (`send: false`), shows the totals and fees per coin, then sends them one by one.
 
 ### @tag payments across chains
 

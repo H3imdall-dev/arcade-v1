@@ -1471,14 +1471,16 @@ $("w-pubaddr").addEventListener("click", async () => {
   finally { b.disabled = false; }
 });
 $("w-pubaddr-cancel").addEventListener("click", () => { $("w-pubaddr-confirm").hidden = true; });
-// Coins at other paths (wallet.other_paths): the same words' addresses at the other path scheme's coin type (and a
-// standard account's home key on each coin), with coins; Move sends one address's coins to this wallet's own address.
+// Coins at the account's other addresses (wallet.other_paths): the same words' addresses under the other address type
+// (and a standard account's home key on each coin), with coins. Move sends one address's coins to this wallet's own
+// address; Move all does every one, after one look at the totals and fees.
+const OP = { found: [] };
 async function drawOtherPaths() {
   const m = $("w-op-msg"), b = $("w-op-look");
-  b.disabled = true; msg(m, "Looking on every chain read here…");
+  b.disabled = true; $("w-op-allbox").hidden = true; msg(m, "Looking on every chain read here…");
   try {
     const r = await api("wallet.other_paths");
-    $("w-op-scheme").textContent = `This account uses ${r.paths === "shared" ? "ARCADE's shared paths" : "standard paths"}. ${r.note || ""}`;
+    OP.found = r.found;
     $("w-op-rows").replaceChildren(...r.found.map((f) => {
       const mv = h("button", { class: "small", onclick: async () => {
         mv.disabled = true;
@@ -1489,42 +1491,130 @@ async function drawOtherPaths() {
           msg(m, `Moved: ${s.txid}. It shows in your balance once the chain has it.`, "ok");
         } catch (e) { msg(m, e.message, "bad"); mv.disabled = false; }
       } }, "Move");
-      return h("tr", {}, h("td", {}, f.chain), h("td", { class: "s" }, f.address), h("td", { class: "s", title: f.why === "home_key" ? "your home key's address on this coin: where a payment by the old same-key rule lands" : "the other path scheme" }, f.path),
+      return h("tr", {}, h("td", {}, TICKERS[f.chain] || f.chain), h("td", { class: "s" }, f.address),
+        h("td", { class: "s", title: f.why === "home_key" ? "your home key's address on this coin: where a payment by the old same-key rule lands" : f.path }, f.why === "home_key" ? "home key" : "other type"),
         h("td", { class: "num" }, coins(f.balance, f.chain)), h("td", {}, mv));
     }));
     $("w-op-table").hidden = !r.found.length;
+    $("w-op-all").hidden = r.found.length < 2;
     const unread = r.unread && r.unread.length ? ` Not read here (install or borrow them to look): ${r.unread.join(", ")}.` : "";
-    msg(m, (r.found.length ? `Found coins at ${r.found.length} address${r.found.length === 1 ? "" : "es"}.` : `No coins at other paths (${r.looked} addresses looked at).`) + unread, r.found.length ? "ok" : "");
+    msg(m, (r.found.length ? `Found coins at ${r.found.length} address${r.found.length === 1 ? "" : "es"}.` : `No coins at your other addresses (${r.looked} looked at).`) + unread, r.found.length ? "ok" : "");
   } catch (e) { msg(m, e.message, "bad"); }
   finally { b.disabled = false; }
 }
 $("w-op-look").addEventListener("click", drawOtherPaths);
-// The account's path scheme, what the chains point at now, a proof conflict with another arcade, and the switch.
+// Move all: every found address's move asked for first (nothing sent), the totals per coin shown, then sent one by one.
+$("w-op-all").addEventListener("click", async () => {
+  const b = $("w-op-all"), m = $("w-op-msg");
+  b.disabled = true; msg(m, "Working out each move…");
+  try {
+    const plans = [], per = new Map(), skipped = [];
+    for (const f of OP.found) {
+      try {
+        const p = await api("wallet.other_paths_move", { chain: f.chain, address: f.address, send: false });
+        plans.push(f);
+        const t = per.get(f.chain) || { amount: 0, fee: 0, n: 0 };
+        t.amount += p.amount; t.fee += p.fee; t.n++; per.set(f.chain, t);
+      } catch (e) { skipped.push(`${f.chain} ${f.address}: ${e.message}`); }
+    }
+    OP.plans = plans;
+    $("w-op-alltext").replaceChildren(
+      h("p", {}, plans.length ? `Move ${plans.length} address${plans.length === 1 ? "" : "es"} to this wallet's own addresses:` : "Nothing can be moved now."),
+      h("ul", {}, ...[...per].map(([c, t]) => h("li", {}, `${coins(t.amount, c)} from ${t.n} address${t.n === 1 ? "" : "es"}, fees ${coins(t.fee, c)}`))),
+      ...(skipped.length ? [h("p", { class: "note" }, `Left out: ${skipped.join("; ")}`)] : []));
+    $("w-op-allgo").disabled = !plans.length;
+    $("w-op-allbox").hidden = false; msg(m, "");
+  } catch (e) { msg(m, e.message, "bad"); }
+  finally { b.disabled = false; }
+});
+$("w-op-allcancel").addEventListener("click", () => { $("w-op-allbox").hidden = true; });
+$("w-op-allgo").addEventListener("click", async () => {
+  const b = $("w-op-allgo"), m = $("w-op-msg");
+  b.disabled = true;
+  const sent = [], failed = [];
+  for (const f of OP.plans || []) {
+    msg(m, `Moving ${sent.length + failed.length + 1} of ${OP.plans.length}…`);
+    try { const s = await api("wallet.other_paths_move", { chain: f.chain, address: f.address, send: true }); sent.push(s.txid); }
+    catch (e) { failed.push(`${f.chain} ${f.address}: ${e.message}`); }
+  }
+  $("w-op-allbox").hidden = true; b.disabled = false;
+  msg(m, `Moved ${sent.length} of ${(OP.plans || []).length}; they show in your balance once the chains have them.` + (failed.length ? ` Not moved: ${failed.join("; ")}` : ""), failed.length ? "bad" : "ok");
+});
+
+// The account's address type (wallet.paths {check}): what it is in plain words, each coin's address under both types,
+// a proof conflict with another arcade on the same words (and the two ways out), and the switch: first a plan (what
+// is in the way, what changes and what stays), then one Switch now.
+const PATHS_NAME = { shared: "ARCADE addresses (shared)", standard: "standard addresses" };
+const PATHS_SAYS = {
+  shared: "One key for most coins, as ARCADE accounts were made before. Other wallets find these coins only when set to coin type 3 (Dogecoin's) for every coin except Bitcoin.",
+  standard: "Each coin's own address, as most other wallets make them from the same 12 words: restore the words there and the coins are found.",
+};
 async function drawPathScheme() {
-  const c = $("w-op-check"), b = $("w-op-switch");
+  const m = $("w-at-msg"), open = $("w-at-open");
+  $("w-at-plan").hidden = true;
   try {
     const r = await api("wallet.paths", { check: true });
+    if (!r.has_wallet) { $("w-at-now").textContent = "No wallet in this account yet."; open.hidden = true; return; }
     const other = r.paths === "shared" ? "standard" : "shared";
-    const name = (s) => s === "shared" ? "ARCADE's shared paths" : "standard paths";
-    $("w-op-scheme").textContent = `This account uses ${name(r.paths)}. ${r.paths_note || ""}`;
-    const bits = [];
-    if (r.differs) bits.push(`The chains point at ${name(other)} for these words (${r.detected.why}).`);
-    if (r.proofs_conflict) bits.push(r.proofs_conflict);
-    msg(c, bits.join(" "), bits.length ? "bad" : "");
-    b.textContent = `Switch this account to ${name(other)}`;
-    b.hidden = false;
-    b.onclick = async () => {
-      if (b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = `Switch to ${name(other)}: sure? The same words, other addresses on most coins. Not while a swap, an order or a claim is open`; setTimeout(() => { b.dataset.sure = ""; b.textContent = `Switch this account to ${name(other)}`; }, 6000); return; }
-      b.dataset.sure = ""; b.disabled = true;
-      try {
-        await api("wallet.paths_set", { paths: other });
-        msg(c, `Switched to ${name(other)}. Coins left at the old addresses show below; Move brings them over.`, "ok");
-        W.opDone = false; refresh();
-      } catch (e) { msg(c, e.message, "bad"); }
-      finally { b.disabled = false; }
-    };
-  } catch (e) { msg(c, e.message, "bad"); }
+    $("w-at-now").replaceChildren(h("b", {}, `This account uses ${PATHS_NAME[r.paths]}.`), ` ${PATHS_SAYS[r.paths]}`,
+      ...(r.differs ? [h("br"), `The chains point at ${PATHS_NAME[other]} for these words (${r.detected.why}).`] : []));
+    // Proof conflict: another arcade with these words proved its addresses under the other type.
+    $("w-at-conflict").hidden = !r.proofs_conflict;
+    if (r.proofs_conflict) {
+      $("w-at-conflict-text").replaceChildren(h("b", {}, "Two arcades with these words use different address types. "),
+        `The ARCADE chain shows your addresses as ${PATHS_NAME[other]}, from another arcade; this one uses ${PATHS_NAME[r.paths]}. Pick one, so people paying your @handle reach the wallet you use.`,
+        h("p", { class: "note" }, r.proofs_conflict));
+      $("w-at-follow").textContent = `Switch this arcade to ${PATHS_NAME[other]} too`;
+      $("w-at-follow").onclick = () => showPlan(r, other);
+      $("w-at-replace").textContent = `Show this arcade's ${PATHS_NAME[r.paths]} instead`;
+      $("w-at-replace").onclick = async () => {
+        const b = $("w-at-replace"); b.disabled = true;
+        try { await api("a.wallets_publish", { replace: true }); msg(m, `Sent: the chain will show this arcade's ${PATHS_NAME[r.paths]} once a block holds it. Switch the other arcade too, or it keeps asking.`, "ok"); $("w-at-conflict").hidden = true; }
+        catch (e) { msg(m, e.message, "bad"); }
+        finally { b.disabled = false; }
+      };
+    }
+    const rows = (r.coins || []).slice().sort((a, b) => (b.changes - a.changes) || a.name.localeCompare(b.name));
+    $("w-at-coins").replaceChildren(...rows.map((c) => h("tr", {}, h("td", {}, c.name), h("td", { class: "s" }, c.now || "—"),
+      h("td", { class: "s" }, c.changes ? (c.other || "—") : "the same"), h("td", {}, c.changes ? "changes" : ""))));
+    $("w-at-coins-box").hidden = !rows.length;
+    open.textContent = `Switch to ${PATHS_NAME[other]}…`;
+    open.hidden = false;
+    open.onclick = () => showPlan(r, other);
+    msg(m, "");
+  } catch (e) { msg(m, e.message, "bad"); }
 }
+// The switch plan: what is in the way (each with what to do), what changes, what stays, then Switch now.
+function showPlan(r, other) {
+  const box = $("w-at-plan"), go = $("w-at-go"), blk = r.blockers || [];
+  const changes = (r.coins || []).filter((c) => c.changes).map((c) => c.name);
+  const same = (r.coins || []).filter((c) => !c.changes).map((c) => c.name);
+  const goDd = h("button", { class: "small", onclick: () => document.querySelector('.wl-tabs button[data-wt="digidollar"]')?.click() }, "Open DigiDollar");
+  $("w-at-plan-text").replaceChildren(
+    h("p", {}, h("b", {}, `Switch this account to ${PATHS_NAME[other]}`), `: ${PATHS_SAYS[other]}`),
+    ...(blk.length ? [h("p", {}, h("b", {}, "First, finish these:")),
+      h("ul", {}, ...blk.map((b) => h("li", {}, `✗ ${b.what}: ${b.todo}. `, ...(b.kind === "dd_order" ? [goDd] : []))))] : []),
+    h("ul", {},
+      h("li", {}, changes.length ? `New addresses on ${changes.join(", ")}.` : "No coin's address changes."),
+      ...(same.length ? [h("li", {}, `The same addresses on ${same.join(", ")}.`)] : []),
+      h("li", {}, "Your @handles on ARCADE, Dogecoin and the test chains keep working: their key is the same under both types."),
+      h("li", {}, "Coins already at your current addresses stay there. After the switch they show below, under Coins at your other addresses, and Move all brings them over (one small fee per address)."),
+      h("li", {}, "You can switch back the same way. Plan to claim a handle on Pepecoin or DigiByte mainnet? Switch first: a handle there stays with the type it was claimed under.")));
+  go.disabled = blk.length > 0;
+  go.textContent = blk.length ? "Switch now (finish the above first)" : "Switch now";
+  go.onclick = async () => {
+    go.disabled = true;
+    try {
+      await api("wallet.paths_set", { paths: other });
+      box.hidden = true;
+      msg($("w-at-msg"), `Switched to ${PATHS_NAME[other]}. Coins at your old addresses show below; Move all brings them over.`, "ok");
+      W.opDone = false; refresh();
+    } catch (e) { msg($("w-at-msg"), e.message, "bad"); go.disabled = false; }
+  };
+  box.hidden = false;
+  box.scrollIntoView({ block: "nearest" });
+}
+$("w-at-cancel").addEventListener("click", () => { $("w-at-plan").hidden = true; });
 $("w-pubaddr-send").addEventListener("click", async () => {
   const b = $("w-pubaddr-send"); b.disabled = true;
   try {
