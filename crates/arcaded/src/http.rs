@@ -990,8 +990,9 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
             if let Some(to) = a.location {
                 extra.push(("Location", to));
             }
-            // A site in the Browser, with what it saved (crate::sitesaves).
-            if let Some((ctype, body)) = (a.code == 200 && path.starts_with("/site/")).then(|| crate::sitesaves::dress(node, &r.query, a.ctype, &a.body)).flatten() {
+            // A site in the Browser, with what it saved (crate::sitesaves): its pages from a chain, never a live mirror's
+            // (the web's page now, whatever its host serves).
+            if let Some((ctype, body)) = (a.code == 200 && !a.live && path.starts_with("/site/")).then(|| crate::sitesaves::dress(node, &r.query, a.ctype, &a.body)).flatten() {
                 extra.push(("Referrer-Policy", "no-referrer".into()));
                 return respond(&mut s, status_line(a.code), &ctype, &extra, if r.method == "HEAD" { &[] } else { &body });
             }

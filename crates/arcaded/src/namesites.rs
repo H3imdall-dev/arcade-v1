@@ -593,7 +593,7 @@ fn serve_deploy(node: &Node, p: &'static ChainParams, site_id: &str, label: &str
         return Some(reply_html(502, format!("<!doctype html><meta charset=utf-8><p>{} doesn't match the hash its deploy gives.</p>", esc(&path))));
     }
     // The type by the entry found ("/" is served as its index.html is).
-    Some(Reply { code: 200, ctype: served_type(&ct, &entry), location: None, body: bytes })
+    Some(Reply { code: 200, ctype: served_type(&ct, &entry), location: None, body: bytes, live: false })
 }
 
 /// The most a gzipped blob item may undo to (review of PR 98, 2026-12-06: a few kB of zeros gzipped undo to
@@ -1502,14 +1502,16 @@ pub struct Reply {
     pub ctype: &'static str,
     pub location: Option<String>,
     pub body: Vec<u8>,
+    /// A live mirror's page: the web's, fetched now, not the chain's (never given a site's saves, crate::sitesaves).
+    pub live: bool,
 }
 
 fn reply_json(code: u16, v: &Value) -> Reply {
-    Reply { code, ctype: "application/json", location: None, body: v.to_string().into_bytes() }
+    Reply { code, ctype: "application/json", location: None, body: v.to_string().into_bytes(), live: false }
 }
 
 fn reply_html(code: u16, body: String) -> Reply {
-    Reply { code, ctype: "text/html; charset=utf-8", location: None, body: body.into_bytes() }
+    Reply { code, ctype: "text/html; charset=utf-8", location: None, body: body.into_bytes(), live: false }
 }
 
 fn unavailable(e: String) -> Reply {
@@ -1586,16 +1588,16 @@ pub fn route(node: &Node, path: &str, q: &Map<String, Value>) -> Option<Reply> {
                 // viewer's address, by linking or redirecting here (review of PR 98).
                 let allowed = mirror_allowed(&url);
                 match allowed.then(|| mirror_fetch(&url, &raw_path, &base)).flatten() {
-                    Some((ctype, body)) => Reply { code: 200, ctype, location: None, body },
+                    Some((ctype, body)) => Reply { code: 200, ctype, location: None, body, live: true },
                     None => match id {
-                        Some(id) => Reply { code: 307, ctype: "text/plain", location: Some(format!("/content/{}", quote(&id))), body: Vec::new() },
+                        Some(id) => Reply { code: 307, ctype: "text/plain", location: Some(format!("/content/{}", quote(&id))), body: Vec::new(), live: false },
                         None if !allowed => reply_html(200, format!("{head}<p>This page is a live mirror of {} (the web, not the chain) and has no inscribed copy. Open it in the Browser tab and choose to load it live.</p>", esc(&mirror_host(&url)))),
                         None => reply_html(502, format!("{head}<p>{} didn't answer, and this page has no inscribed copy.</p>", esc(&url))),
                     },
                 }
             }
             Some(sites::Page::App { id: None, .. }) => reply_html(200, format!("{head}<p>{}</p>", esc(out["detail"].as_str().unwrap_or("")))),
-            Some(sites::Page::Id(id) | sites::Page::App { id: Some(id), .. }) => Reply { code: 307, ctype: "text/plain", location: Some(format!("/content/{}", quote(&id))), body: Vec::new() },
+            Some(sites::Page::Id(id) | sites::Page::App { id: Some(id), .. }) => Reply { code: 307, ctype: "text/plain", location: Some(format!("/content/{}", quote(&id))), body: Vec::new(), live: false },
             Some(sites::Page::Html(html)) => reply_html(200, html),
             Some(sites::Page::Text(body)) => {
                 let name = out["name"].as_str().unwrap_or("");
