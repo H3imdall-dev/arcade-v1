@@ -463,15 +463,11 @@ impl Node {
     /// list: they answer with nodes that are up now, where a fixed list goes stale (Shibacoin's
     /// had 9 of 10 gone, 2026-11-11).
     pub fn coin_candidates_static(&self, p: &arcade_chain::params::ChainParams) -> Vec<String> {
-        use std::net::ToSocketAddrs;
         let mut v: Vec<String> = self.coin_peers.lock().unwrap().get(p.net).map(|s| s.iter().cloned().collect()).unwrap_or_default();
         for d in p.dns_seeds {
-            let mut found: Vec<String> = (*d, p.p2p_port).to_socket_addrs().into_iter().flatten().map(|a| a.to_string()).collect();
-            if found.is_empty() {
-                // The system resolver gave nothing: ask public resolvers ourselves.
-                found = arcade_chain::dns::resolve_a(d).into_iter().map(|ip| format!("{ip}:{}", p.p2p_port)).collect();
-            }
-            for s in found {
+            // Kept 10 minutes (an empty answer 1): this runs on every peer search, and asking
+            // the seeds each time flooded node 9's resolver (arcade_chain::dns::seed_addrs).
+            for s in arcade_chain::dns::seed_addrs(d, p.p2p_port).into_iter().map(|a| a.to_string()) {
                 if !v.contains(&s) {
                     v.push(s);
                 }

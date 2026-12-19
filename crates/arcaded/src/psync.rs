@@ -666,6 +666,7 @@ fn spawn_recruiter<'scope, 'env>(sc: &'scope std::thread::Scope<'scope, 'env>, n
     sc.spawn(move || {
         let mut resting: HashMap<String, Instant> = HashMap::new();
         let mut busy: std::collections::HashSet<String> = Default::default();
+        let mut fails = 0u32; // failed recruits in a row
         while !pool_r.stop.load(Ordering::Relaxed) {
             let p2p_now = pool_r.s.lock().unwrap().p2p;
             if p2p_now < P2P_WANT {
@@ -681,6 +682,7 @@ fn spawn_recruiter<'scope, 'env>(sc: &'scope std::thread::Scope<'scope, 'env>, n
                 match cand {
                     Some(a) => match arcade_chain::p2p::Peer::connect(p, &a, Duration::from_secs(8)) {
                         Ok(peer) if (peer.version.start_height.max(0) as u32) >= min_h => {
+                            fails = 0;
                             node.note_coin_peer(p.net, &a);
                             {
                                 let mut st = pool_r.s.lock().unwrap();
@@ -696,6 +698,10 @@ fn spawn_recruiter<'scope, 'env>(sc: &'scope std::thread::Scope<'scope, 'env>, n
                         }
                         _ => {
                             resting.insert(a, Instant::now());
+                            // Not straight on to the next: a list of dead peers was dialed back to
+                            // back, with a peer search (and its seed lookups) each time.
+                            fails += 1;
+                            nap(&pool_r.stop, recruit_wait(fails));
                         }
                     },
                     None => {
@@ -709,6 +715,23 @@ fn spawn_recruiter<'scope, 'env>(sc: &'scope std::thread::Scope<'scope, 'env>, n
             }
         }
     });
+}
+
+/// The wait after `fails` failed recruits in a row: 0.5 s, doubling each time, at most 30 s.
+fn recruit_wait(fails: u32) -> Duration {
+    Duration::from_millis((500u64 << fails.saturating_sub(1).min(6)).min(30_000))
+}
+
+/// Sleep `d`, waking early when `stop` is set.
+fn nap(stop: &AtomicBool, d: Duration) {
+    let end = Instant::now() + d;
+    while !stop.load(Ordering::Relaxed) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(250)));
+    }
 }
 
 /// Bring a chain up to `top` from every source at once. Returns blocks connected.
@@ -943,6 +966,21 @@ pub(crate) fn store_round_in<'a>(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn recruit_wait_doubles_to_thirty_seconds() {
+        let w: Vec<u64> = (1..=9).map(|n| super::recruit_wait(n).as_millis() as u64).collect();
+        assert_eq!(w, [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+        assert_eq!(super::recruit_wait(u32::MAX).as_millis(), 30000);
+    }
+
+    #[test]
+    fn nap_wakes_on_stop() {
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let t = std::time::Instant::now();
+        super::nap(&stop, std::time::Duration::from_secs(30));
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    }
+
     use super::*;
     use arcade_chain::encode::write_varint;
     use arcade_chain::hash::merkle_root;
