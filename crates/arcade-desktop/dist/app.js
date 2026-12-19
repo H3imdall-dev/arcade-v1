@@ -1472,29 +1472,72 @@ $("w-pubaddr").addEventListener("click", async () => {
 });
 $("w-pubaddr-cancel").addEventListener("click", () => { $("w-pubaddr-confirm").hidden = true; });
 // Coins at other paths (wallet.other_paths): the same words' addresses at the other path scheme's coin type (and a
-// standard account's home key on each coin), with coins; Move sends one address's coins to this wallet's own address.
+// standard account's home key on each coin), with coins or tokens. Move sends one address's everything to the same
+// kind of address under this account's scheme: each coin carrying an inscription (or dunes) whole, plain coins as one
+// sum; tokens held by the address stay there, with a small coin kept to pay for moving them. Move all does each in turn.
+const opWhat = (f) => {
+  const bits = [], c = f.carried || [], t = f.tokens || {};
+  const ins = c.reduce((n, x) => n + (x.inscriptions || []).length, 0);
+  if (c.length) bits.push(ins ? `${ins} inscription${ins === 1 ? "" : "s"} on ${c.length} coin${c.length === 1 ? "" : "s"}` : `${c.length} coin${c.length === 1 ? "" : "s"} that may carry an inscription`);
+  if (c.some((x) => x.dunes_held)) bits.push("dunes");
+  const toks = [...(t.ticks || []).map((x) => x.tick), ...(t.ledger || []).map((x) => `token #${x.propertyid}`), ...(t.omni || []).map((x) => `Omni #${x.propertyid}`)];
+  if (toks.length) bits.push(`tokens: ${toks.join(", ")}`);
+  if (f.frozen && f.frozen.coins) bits.push(`${f.frozen.coins} frozen`);
+  return bits.join(" · ") || "plain coins";
+};
+const opPreview = (p) => {
+  const c = p.carried || [];
+  const lines = [`From ${p.from} to ${p.to}:`];
+  if (c.length) lines.push(`• ${c.length} coin${c.length === 1 ? "" : "s"} carrying ${c.map((x) => (x.inscriptions || []).length ? x.inscriptions.join(", ") : "maybe an inscription").join("; ")}: each moved whole, so what is on it goes along`);
+  lines.push(`• ${coins(p.amount, p.chain)} lands on your address (fee ${coins(p.fee, p.chain)}${p.fee_from_wallet ? ", paid partly from your wallet's own coins" : ""})`);
+  for (const s of p.stays || []) lines.push(`• Stays at the old address: ${s}`);
+  return lines.join("\n");
+};
 async function drawOtherPaths() {
-  const m = $("w-op-msg"), b = $("w-op-look");
-  b.disabled = true; msg(m, "Looking on every chain read here…");
+  const m = $("w-op-msg"), b = $("w-op-look"), all = $("w-op-all");
+  b.disabled = true; all.hidden = true; msg(m, "Looking on every chain read here…");
   try {
     const r = await api("wallet.other_paths");
     $("w-op-scheme").textContent = `This account uses ${r.paths === "shared" ? "ARCADE's shared paths" : "standard paths"}. ${r.note || ""}`;
+    const movable = r.found.filter((f) => f.balance > 0);
     $("w-op-rows").replaceChildren(...r.found.map((f) => {
       const mv = h("button", { class: "small", onclick: async () => {
         mv.disabled = true;
         try {
           const p = await api("wallet.other_paths_move", { chain: f.chain, address: f.address, send: false });
-          if (!confirm(`Move ${coins(p.amount, f.chain)} (fee ${coins(p.fee, f.chain)}) from ${f.address} to ${p.to}?`)) { mv.disabled = false; return; }
+          if (!confirm(`Move this?\n\n${opPreview(p)}`)) { mv.disabled = false; return; }
           const s = await api("wallet.other_paths_move", { chain: f.chain, address: f.address, send: true });
           msg(m, `Moved: ${s.txid}. It shows in your balance once the chain has it.`, "ok");
         } catch (e) { msg(m, e.message, "bad"); mv.disabled = false; }
       } }, "Move");
+      if (!(f.balance > 0)) mv.disabled = true;
       return h("tr", {}, h("td", {}, f.chain), h("td", { class: "s" }, f.address), h("td", { class: "s", title: f.why === "home_key" ? "your home key's address on this coin: where a payment by the old same-key rule lands" : "the other path scheme" }, f.path),
-        h("td", { class: "num" }, coins(f.balance, f.chain)), h("td", {}, mv));
+        h("td", { class: "num" }, coins(f.balance, f.chain)), h("td", { class: "s" }, opWhat(f)), h("td", {}, mv));
     }));
     $("w-op-table").hidden = !r.found.length;
+    all.hidden = movable.length < 2;
+    all.onclick = async () => {
+      all.disabled = true;
+      try {
+        const previews = [];
+        for (const f of movable) {
+          try { previews.push([f, await api("wallet.other_paths_move", { chain: f.chain, address: f.address, send: false })]); }
+          catch (e) { previews.push([f, null, e.message]); }
+        }
+        const ok = previews.filter((x) => x[1]);
+        if (!ok.length) { msg(m, previews.map((x) => `${x[0].address}: ${x[2]}`).join(" "), "bad"); return; }
+        const skipped = previews.filter((x) => !x[1]).map((x) => `\n\nNot moved, ${x[0].address}: ${x[2]}`).join("");
+        if (!confirm(`Move all of these?\n\n${ok.map((x) => `${x[1].chain}: ${opPreview(x[1])}`).join("\n\n")}${skipped}`)) return;
+        const done = [];
+        for (const [f] of ok) {
+          try { done.push((await api("wallet.other_paths_move", { chain: f.chain, address: f.address, send: true })).txid); }
+          catch (e) { done.push(`${f.address}: ${e.message}`); }
+        }
+        msg(m, `Moved ${ok.length} address${ok.length === 1 ? "" : "es"}: ${done.join(", ")}. They show in your balance once the chains have them.`, "ok");
+      } finally { all.disabled = false; }
+    };
     const unread = r.unread && r.unread.length ? ` Not read here (install or borrow them to look): ${r.unread.join(", ")}.` : "";
-    msg(m, (r.found.length ? `Found coins at ${r.found.length} address${r.found.length === 1 ? "" : "es"}.` : `No coins at other paths (${r.looked} addresses looked at).`) + unread, r.found.length ? "ok" : "");
+    msg(m, (r.found.length ? `Found coins or tokens at ${r.found.length} address${r.found.length === 1 ? "" : "es"}.` : `No coins at other paths (${r.looked} addresses looked at).`) + unread, r.found.length ? "ok" : "");
   } catch (e) { msg(m, e.message, "bad"); }
   finally { b.disabled = false; }
 }
@@ -1518,8 +1561,8 @@ async function drawPathScheme() {
       b.dataset.sure = ""; b.disabled = true;
       try {
         await api("wallet.paths_set", { paths: other });
-        msg(c, `Switched to ${name(other)}. Coins left at the old addresses show below; Move brings them over.`, "ok");
-        W.opDone = false; refresh();
+        msg(c, `Switched to ${name(other)}. What is at the old addresses (coins, inscriptions, tokens) shows below; Move brings it over.`, "ok");
+        W.opDone = false; refresh(); drawOtherPaths();
       } catch (e) { msg(c, e.message, "bad"); }
       finally { b.disabled = false; }
     };

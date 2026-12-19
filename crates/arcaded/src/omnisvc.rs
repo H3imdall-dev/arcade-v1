@@ -96,6 +96,17 @@ fn network_of(chain: &str) -> &'static str {
     }
 }
 
+/// An address's Omni balances on `chain`, from its sidecar: None when no sidecar is named or it can't be asked (an
+/// address with no Omni balance is an error to OmniLite, "Address not found": an empty list then).
+pub fn address_balances(node: &Node, chain: &str, address: &str) -> Option<Vec<Value>> {
+    let sc = sidecar(node, chain)?;
+    match call(&sc, "omni_getallbalancesforaddress", json!([address])) {
+        Ok(b) => Some(b.as_array().cloned().unwrap_or_default()),
+        Err(e) if e.contains("not found") => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
 /// One read call to the sidecar `sc` ({url, cookie}).
 fn call(sc: &Value, method: &str, params: Value) -> Result<Value, String> {
     if !READS.contains(&method) {

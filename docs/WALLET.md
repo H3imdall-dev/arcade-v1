@@ -74,8 +74,25 @@ and the one with coins is imported (or the one `paths` names). With coins at nei
 error lists both addresses, and the caller says which.
 
 **Coins at other paths** (`wallet.other_paths`, Wallet → Coins at other paths): the active account's addresses at the
-other scheme's coin type, and for a standard account its home key's address on each coin, with their coins;
-`wallet.other_paths_move` sends one address's coins to the account's own address.
+other scheme's coin type, and for a standard account its home key's address on each coin, with their coins and
+tokens: for each, the plain sum, the coins carrying something (with the inscriptions this arcade's ord index reads on
+them, and dunes on Dogecoin), frozen coins, and tokens the address itself holds (DRC-20 style ticks, arcade tokens,
+Omni with a sidecar).
+
+`wallet.other_paths_move` (Move; Move all does each address in turn) moves everything of one address to the account's
+own address of the same kind and slot, in one transaction:
+
+- each coin carrying (or maybe carrying) an inscription, a .arcade item or dunes goes **whole**: it is an input in
+  order, first, and its own output of the same value, so every sat on it, an inscription at any offset included,
+  lands on the new address. Nothing on such a coin is ever spent as fee or change;
+- plain coins pay the fee, and the rest lands there too; only when the old address has none to spare do the wallet's
+  own plain coins pay;
+- tokens held by the address itself don't move with coins (they move by their own transfers, signed with the old
+  key): they stay, and so does one small coin (three token transfers' fees plus dust) to pay for those transfers;
+- frozen coins (coin control, mint jobs) stay. On Dogecoin, several carried coins where dunes may be among them are
+  refused (dunes with no dunestone would all land on one coin): send the dunes first.
+
+The preview (`send: false`) says what moves, what stays and why, before anything is signed for the network.
 
 ### @tag payments across chains
 
