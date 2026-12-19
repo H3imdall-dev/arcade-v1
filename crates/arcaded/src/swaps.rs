@@ -1787,7 +1787,28 @@ pub fn public(s: &Value) -> Value {
 }
 
 pub fn swaps(node: &Node) -> Vec<Value> {
-    list(node, "swap").iter().map(public).collect()
+    list(node, "swap")
+        .iter()
+        .map(|s| {
+            let mut v = public(s);
+            if !settled(s) {
+                v["progress"] = progress(node, s);
+            }
+            v
+        })
+        .collect()
+}
+
+/// A running swap's locks as this arcade counts them for a claim: each sent lock's confirmations (money_depth: under
+/// work it checked) and how many it needs (ChainParams::lock_confirms), keyed "maker_lock" / "taker_lock". What
+/// Swap's progress bar shows as "n of needed blocks" (2026-12-19), read fresh at each ask; never kept in the record.
+fn progress(node: &Node, s: &Value) -> Value {
+    let mut out = json!({});
+    for (lock, leg) in [("maker_lock", &s["order"]["give"]), ("taker_lock", &s["order"]["get"])] {
+        let (Ok(txid), Ok(p)) = (h256(&s[lock]["txid"]), leg_ok(node, leg)) else { continue };
+        out[lock] = json!({"depth": money_depth(node, p, &txid), "needs": p.lock_confirms()});
+    }
+    out
 }
 
 /// How many swaps still running and open orders belong to `account`.
@@ -2915,5 +2936,30 @@ mod address_kind_tests {
         // A key that isn't the account's swap key: the same.
         let nw = pay_with(node, p, None, Some(""), &(other, PublicKey::from_secret_key(SECP256K1, &other)));
         assert_eq!(nw.keys, vec![other]);
+    }
+
+    /// A running swap's list entry says how far each sent lock is (confirmations, of how many a claim needs); a
+    /// finished one doesn't, and the secret never shows.
+    #[test]
+    fn a_running_swap_lists_its_locks_confirmations() {
+        use crate::sitesvc::tests::setup;
+        let t = setup();
+        let (node, p) = (&t.node, t.p);
+        let leg = json!({"chain": p.key, "kind": "coin", "asset": "", "amount": "1000"});
+        let s = json!({"id": "s1", "step": "waiting", "role": "taker", "secret": "00", "order": {"give": leg, "get": leg},
+                       "taker_lock": {"step": "locked", "txid": t.spend.txid.to_hex(), "vout": 0}, "maker_lock": {"step": "start"}});
+        let v = progress(node, &s);
+        assert_eq!(v["taker_lock"]["needs"], json!(p.lock_confirms()));
+        assert_eq!(v["taker_lock"]["depth"], json!(money_depth(node, p, &t.spend.txid)));
+        assert!(v["maker_lock"].is_null(), "no lock sent yet: nothing said");
+        put(node, "swap", &s);
+        let mut done = s.clone();
+        done["id"] = json!("s2");
+        done["step"] = json!("claimed");
+        put(node, "swap", &done);
+        let all = swaps(node);
+        let one = |id: &str| all.iter().find(|x| x["id"] == id).unwrap().clone();
+        assert!(one("s1")["progress"]["taker_lock"].is_object() && one("s2")["progress"].is_null());
+        assert!(all.iter().all(|x| x.get("secret").is_none()));
     }
 }
