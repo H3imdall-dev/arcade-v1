@@ -476,7 +476,7 @@ fn mine(node: &Node) -> Value {
             v
         })
         .collect();
-    json!({"orders": mine, "swaps": swaps, "dd": dd, "listings": [], "offers": []})
+    json!({"orders": mine, "swaps": swaps, "dd": dd, "listings": [], "offers": [], "account": node.app.active_account()})
 }
 
 /// What this wallet can pay with, per market: the home coin and tokens (free units), and on an installed
