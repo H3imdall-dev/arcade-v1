@@ -661,7 +661,19 @@ impl AppDb {
     /// is the tag key, and the others are worked out again when needed.
     pub fn kind_keys(&self, p: &arcade_wallet::ChainParams, kinds: &[arcade_wallet::keys::AddrKind], index: u32) -> Result<Vec<arcade_wallet::SecretKey>> {
         let (phrase, paths) = self.words()?;
-        let seed = arcade_wallet::keys::seed_from_phrase(&phrase).map_err(|e| AppError::Other(e.to_string()))?;
+        Self::kind_keys_of(&phrase, paths, p, kinds, index)
+    }
+
+    /// As [`Self::kind_keys`] for account `id` ("" = this arcade's own wallet), whichever account is active now: a
+    /// swap pays from the account that placed or took it, never the one switched to since. NoWallet when that
+    /// account is not here.
+    pub fn account_kind_keys(&self, id: &str, p: &arcade_wallet::ChainParams, kinds: &[arcade_wallet::keys::AddrKind], index: u32) -> Result<Vec<arcade_wallet::SecretKey>> {
+        let (phrase, paths) = self.stored_words(&Self::phrase_name_of(id))?.ok_or(AppError::NoWallet)?;
+        Self::kind_keys_of(&phrase, paths, p, kinds, index)
+    }
+
+    fn kind_keys_of(phrase: &str, paths: arcade_wallet::keys::Paths, p: &arcade_wallet::ChainParams, kinds: &[arcade_wallet::keys::AddrKind], index: u32) -> Result<Vec<arcade_wallet::SecretKey>> {
+        let seed = arcade_wallet::keys::seed_from_phrase(phrase).map_err(|e| AppError::Other(e.to_string()))?;
         let ct = arcade_wallet::keys::coin_type(p, paths);
         kinds
             .iter()

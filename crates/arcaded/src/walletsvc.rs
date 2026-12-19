@@ -302,7 +302,11 @@ pub fn wallet(node: &Node) -> Value {
     // (2026-11-21).
     let mut page_addrs: Vec<String> = Vec::new();
     if !home {
-        if let Ok((_, pk)) = crate::swaps::wallet_key(node, p) {
+        // Every address kind (Legacy, SegWit, Taproot) of the account in use, as Swap reads it.
+        if let Ok(ac) = crate::swaps::account_coins(node, p, &node.app.active_account()) {
+            spendable = ac.coins.iter().map(|u| u.value).sum::<u64>();
+            page_addrs = ac.scripts.into_iter().map(|(a, _)| a).collect();
+        } else if let Ok((_, pk)) = crate::swaps::wallet_key(node, p) {
             spendable = crate::swaps::coins(node, p, &pk).iter().map(|u| u.value).sum::<u64>();
             page_addrs = crate::coinsend::key_scripts(p, &pk).into_iter().map(|(a, _)| a).collect();
         }

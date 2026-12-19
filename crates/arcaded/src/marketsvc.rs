@@ -457,9 +457,26 @@ fn mine(node: &Node) -> Value {
         .filter(|o| ours.contains(&o.address))
         .map(|o| json!({"order": o.txid, "address": o.address, "give": {"asset": o.sale_property, "amount": o.sale_amount},
                         "get": {"asset": o.want_property, "amount": o.want_amount}, "pending": o.pending,
-                        "taking": pool.taking.get(&o.txid).copied().unwrap_or(0), "status": "open"}))
+                        "taking": pool.taking.get(&o.txid).copied().unwrap_or(0), "status": "open",
+                        "venue": "ledger", "chain": node.params.key, "account": node.app.active_account()}))
         .collect();
-    json!({"orders": mine, "swaps": [], "listings": [], "offers": []})
+    // Every other open order of this arcade's, on every market and chain, whatever account placed it (2026-12-19:
+    // "see exactly what orders they have posted so they can later cancel them"): the swap orders (any leg for any
+    // leg) and the DigiDollar orders, each with its venue, chain, account and when it was placed. Before, an order
+    // showed only on its own market's book.
+    let swaps: Vec<Value> = crate::swaps::own_orders_all(node);
+    let dd: Vec<Value> = crate::ddmarket::orders(node, None, false)
+        .iter()
+        .map(|o| {
+            let mut v = crate::ddmarket::public(o);
+            v["venue"] = json!("dd");
+            v["created"] = o["created"].clone();
+            v["account"] = json!(o["account"].as_str().unwrap_or(""));
+            v["filled"] = json!(o["cents"].as_i64().unwrap_or(0) - o["left"].as_i64().unwrap_or(0));
+            v
+        })
+        .collect();
+    json!({"orders": mine, "swaps": swaps, "dd": dd, "listings": [], "offers": [], "account": node.app.active_account()})
 }
 
 /// What this wallet can pay with, per market: the home coin and tokens (free units), and on an installed
@@ -586,12 +603,18 @@ fn chain_holdings(node: &Node, p: &'static arcade_chain::params::ChainParams) ->
             return out;
         }
     }
-    let sum: u64 = crate::swaps::coins(node, p, &pk).iter().map(|u| u.value).sum();
+    // Every address kind of the account in use (crate::swaps::account_coins: Legacy, SegWit, Taproot), what a swap
+    // order on it can spend; the Legacy key's own addresses alone when that can't be read.
+    let ac = crate::swaps::account_coins(node, p, &node.app.active_account()).ok();
+    let (sum, addrs): (u64, Vec<String>) = match &ac {
+        Some(ac) => (ac.coins.iter().map(|u| u.value).sum(), ac.scripts.iter().map(|(a, _)| a.clone()).collect()),
+        None => (crate::swaps::coins(node, p, &pk).iter().map(|u| u.value).sum(), crate::coinsend::key_scripts(p, &pk).into_iter().map(|(a, _)| a).collect()),
+    };
     out.push(json!({"network": p.key, "kind": "coin", "asset": unit, "name": unit, "amount": sum}));
     let tokens_here = node.extra.lock().unwrap().get(p.key).is_some_and(|r| r.indexes.iter().any(|i| i == "tokens"));
     if tokens_here {
         let mut ticks: std::collections::BTreeMap<String, u128> = Default::default();
-        for (a, _) in crate::coinsend::key_scripts(p, &pk) {
+        for a in addrs {
             for (tick, overall, transferable) in arcade_ledger::tokens::balances(&node.chain, p.chain_no, &a) {
                 let free = overall.parse::<u128>().unwrap_or(0).saturating_sub(transferable.parse::<u128>().unwrap_or(0));
                 *ticks.entry(tick).or_default() += free;
