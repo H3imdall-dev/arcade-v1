@@ -14,7 +14,9 @@
 //!
 //! `wallet.other_paths` lists coins of the active account sitting at the other scheme's paths (and, for a Standard
 //! account, at its home key's hash on each chain, where a payment made by the old same-key rule would land);
-//! `wallet.other_paths_move` sends one such address's coins to the account's own address.
+//! `wallet.other_paths_move` moves everything of one such address to the account's own address of the same kind: plain
+//! coins as one sum, and each coin carrying an inscription, a .arcade item or dunes whole, so what is on it goes along;
+//! tokens held by the address itself stay, with a small coin kept there for their transfers.
 
 use crate::node::Node;
 use arcade_chain::params::ChainParams;
@@ -418,7 +420,9 @@ pub fn set(node: &Node, paths: Paths) -> R {
 
 // ---------------------------------------------------------------- coins at other paths
 
-/// One address of the active account's words outside its own scheme: where it is and the key that spends it.
+/// One address of the active account's words outside its own scheme: where it is, the key that spends it, and which
+/// address it stands for (`kind`, tag slot `idx`, `pos` in [`crate::coinsend::kind_scripts`]'s list), so what is moved
+/// lands on the same kind of address under the account's own scheme.
 struct Find {
     p: &'static ChainParams,
     address: String,
@@ -426,6 +430,9 @@ struct Find {
     key: SecretKey,
     path: String,
     why: &'static str,
+    kind: AddrKind,
+    idx: u32,
+    pos: usize,
 }
 
 /// Every address worth looking at on `p` for the account in use: each tag slot's (at least slot 0) of every kind under
@@ -436,9 +443,9 @@ fn finds_on(node: &Node, seed: &[u8], paths: Paths, p: &'static ChainParams) -> 
     let other_ct = coin_type(p, paths.other());
     let own: Vec<Vec<u8>> = crate::coinsend::own_scripts(node, p).unwrap_or_default().into_iter().map(|(_, s)| s).collect();
     let mut out: Vec<Find> = Vec::new();
-    let push = |out: &mut Vec<Find>, address: String, script: Vec<u8>, key: SecretKey, path: String, why: &'static str| {
-        if !own.contains(&script) && !out.iter().any(|f| f.script == script) {
-            out.push(Find { p, address, script, key, path, why });
+    let mut push = |f: Find| {
+        if !own.contains(&f.script) && !out.iter().any(|x| x.script == f.script) {
+            out.push(f);
         }
     };
     if other_ct != own_ct {
@@ -446,8 +453,8 @@ fn finds_on(node: &Node, seed: &[u8], paths: Paths, p: &'static ChainParams) -> 
         for idx in 0..slots {
             for &kind in kinds_for(p) {
                 let Ok(x) = kind_key(seed, kind, other_ct, idx) else { continue };
-                for (a, sc) in crate::coinsend::kind_scripts(p, kind, &x.public()) {
-                    push(&mut out, a, sc, x.key, kind.path(other_ct, idx), "other_scheme");
+                for (pos, (address, script)) in crate::coinsend::kind_scripts(p, kind, &x.public()).into_iter().enumerate() {
+                    push(Find { p, address, script, key: x.key, path: kind.path(other_ct, idx), why: "other_scheme", kind, idx, pos });
                 }
             }
         }
@@ -457,13 +464,31 @@ fn finds_on(node: &Node, seed: &[u8], paths: Paths, p: &'static ChainParams) -> 
         let home_ct = coin_type(home, paths);
         if home_ct != own_ct {
             if let Ok(x) = tag_key(seed, home_ct, 0) {
-                for (a, sc) in crate::coinsend::key_scripts(p, &x.public()) {
-                    push(&mut out, a, sc, x.key, AddrKind::Legacy.path(home_ct, 0), "home_key");
+                for (pos, (address, script)) in crate::coinsend::key_scripts(p, &x.public()).into_iter().enumerate() {
+                    push(Find { p, address, script, key: x.key, path: AddrKind::Legacy.path(home_ct, 0), why: "home_key", kind: AddrKind::Legacy, idx: 0, pos });
                 }
             }
         }
     }
     out
+}
+
+/// Where a find's coins go: the same kind of address, same tag slot, under the account's own scheme (a Taproot
+/// address's to its Taproot address); a home-key find's to slot 0's. Always one of the wallet's own addresses: when
+/// the same-kind one isn't (yet) among them, slot 0's receiving address, as before.
+fn destination(node: &Node, seed: &[u8], paths: Paths, f: &Find) -> Result<(String, Vec<u8>), String> {
+    let p = f.p;
+    let own = crate::coinsend::own_scripts(node, p)?;
+    let same: Option<(String, Vec<u8>)> = if f.why == "home_key" {
+        node.app.tag_key(p, 0).ok().and_then(|(_, sk)| crate::coinsend::key_scripts(p, &pubkey(&sk)).into_iter().nth(f.pos))
+    } else {
+        kind_key(seed, f.kind, coin_type(p, paths), f.idx).ok().and_then(|x| crate::coinsend::kind_scripts(p, f.kind, &x.public()).into_iter().nth(f.pos))
+    };
+    if let Some(d) = same.filter(|d| own.iter().any(|(_, s)| *s == d.1)) {
+        return Ok(d);
+    }
+    let (_, sk) = node.app.tag_key(p, 0).map_err(|e| e.to_string())?;
+    crate::coinsend::key_scripts(p, &pubkey(&sk)).into_iter().next().ok_or_else(|| "no receiving address".into())
 }
 
 /// The active account's seed and path scheme, from one read of its words.
@@ -473,7 +498,7 @@ fn seed(node: &Node) -> Result<(impl std::ops::Deref<Target = [u8; 64]>, Paths),
 }
 
 /// `wallet.other_paths {chain?}`: per chain read here, the active account's addresses at the other scheme's paths
-/// (and a Standard account's home-key addresses) that hold coins.
+/// (and a Standard account's home-key addresses) that hold coins or tokens, each with what is on it ([`contents`]).
 pub fn other_paths(node: &Node, chain: Option<&str>) -> R {
     let chains: Vec<&'static ChainParams> = match chain.filter(|c| !c.is_empty()) {
         Some(k) => vec![arcade_chain::params::by_key(k).ok_or_else(|| format!("unknown chain {k}"))?],
@@ -509,16 +534,28 @@ fn other_paths_on(node: &Node, chains: &[&'static ChainParams]) -> R {
             finds.iter().map(|f| script_balance(node, p, &f.script)).collect()
         };
         for (f, b) in finds.iter().zip(balances) {
-            if let Some(b) = b.filter(|b| *b > 0) {
-                found.push(json!({"chain": p.key, "address": f.address, "path": f.path, "why": f.why, "balance": b, "unit": crate::explorer::unit(p)}));
+            let b = b.unwrap_or(0);
+            let toks = tokens_at(node, p, &f.address, b > 0);
+            if b == 0 && !toks.any() {
+                continue;
             }
+            let mut row = json!({"chain": p.key, "address": f.address, "path": f.path, "why": f.why, "balance": b, "unit": crate::explorer::unit(p),
+                                 "tokens": toks.json()});
+            if b > 0 {
+                match coins_of(node, f) {
+                    Ok(coins) => contents(node, p, &split(node, p, coins), &mut row),
+                    Err(e) => row["coins_error"] = json!(e),
+                }
+            }
+            found.push(row);
         }
     }
     Ok(json!({"paths": paths.id(), "other": paths.other().id(), "found": found, "looked": looked, "unread": unread,
               "note": other_wallets_note(paths)}))
 }
 
-/// The spendable coins of one find: confirmed, mature, not spent by a waiting transaction, no inscription on them.
+/// Every spendable coin of one find: confirmed, mature, not spent by a waiting transaction. What each carries is
+/// sorted out by [`split`].
 fn coins_of(node: &Node, f: &Find) -> Result<Vec<Utxo>, String> {
     let p = f.p;
     let mut coins = Vec::new();
@@ -549,12 +586,111 @@ fn coins_of(node: &Node, f: &Find) -> Result<Vec<Utxo>, String> {
     } else {
         return Err(format!("{} is neither kept with its address index nor borrowed here", p.name));
     }
-    Ok(crate::ordsafe::keep_free(node, p, coins))
+    Ok(coins)
 }
 
-/// `wallet.other_paths_move {chain, address, broadcast?}`: every coin of one address [`other_paths`] found, to the
-/// account's own receiving address on that chain, signed here like an ordinary send (broadcast false: built and shown,
-/// nothing sent).
+/// One find's coins, sorted for a move:
+/// - `free`: plain coins (crate::ordsafe::keep_free): they pay the fee, and the rest goes as one sum;
+/// - `carried`: coins carrying, or maybe carrying, an inscription, a .arcade item or dunes (or nobody can tell and
+///   they are small): each goes WHOLE to the new address, as its own output of the same value, so whatever sits on
+///   it (at any offset) lands there;
+/// - `frozen`: coins the owner froze or a mint job holds (crate::coinctl): left where they are.
+struct Split {
+    free: Vec<Utxo>,
+    carried: Vec<Utxo>,
+    frozen: Vec<Utxo>,
+}
+
+fn split(node: &Node, p: &'static ChainParams, coins: Vec<Utxo>) -> Split {
+    let held = crate::coinctl::frozen(node, p);
+    let (frozen, rest): (Vec<Utxo>, Vec<Utxo>) = coins.into_iter().partition(|u| held.contains(&u.outpoint));
+    let free = crate::ordsafe::ord_free(node, p, rest.clone());
+    let carried = rest.into_iter().filter(|u| !free.iter().any(|x| x.outpoint == u.outpoint)).collect();
+    Split { free, carried, frozen }
+}
+
+/// What is on a find's coins, into `row`: `plain` (the free coins' sum), `carried` (each coin with the inscriptions
+/// this arcade's ord index reads on it and, on Dogecoin, its dunes), `frozen` (how many, and their sum).
+fn contents(node: &Node, p: &'static ChainParams, s: &Split, row: &mut Value) {
+    row["plain"] = json!(s.free.iter().map(|u| u.value).sum::<u64>());
+    row["carried"] = json!(s.carried.iter().map(|u| carried_json(node, p, u)).collect::<Vec<_>>());
+    row["frozen"] = json!({"coins": s.frozen.len(), "value": s.frozen.iter().map(|u| u.value).sum::<u64>()});
+}
+
+fn carried_json(node: &Node, p: &'static ChainParams, u: &Utxo) -> Value {
+    let mut v = json!({"coin": format!("{}:{}", u.outpoint.txid.to_hex(), u.outpoint.vout), "value": u.value,
+                       "inscriptions": arcade_ledger::ord::on_coin(&node.chain, p, &u.outpoint)});
+    if p.net == "doge" {
+        let (view, names) = crate::ordsafe::dunes_on(node, p, u);
+        v["dunes"] = json!(names);
+        v["dunes_held"] = json!(view.held != crate::ordsafe::Held::No);
+    }
+    v
+}
+
+/// Tokens held by an address itself rather than by one of its coins: DRC-20 / LTC-20 / PRC-20 style balances (the
+/// ord index's, and other arcades' tick groups when `ask_mesh`), arcade ledger tokens, and Omni balances (Litecoin,
+/// when an Omni sidecar is named). Moving coins doesn't move them: they move by their own transfers, signed with the
+/// old address's key and paid from a coin there, so a move keeps one small coin at that address ([`reserve`]).
+struct Toks {
+    ticks: Vec<Value>,
+    ledger: Vec<Value>,
+    omni: Vec<Value>,
+    /// Omni is on for the chain but its sidecar didn't answer: whether the address has Omni tokens is not known.
+    omni_unread: bool,
+}
+
+impl Toks {
+    fn any(&self) -> bool {
+        !self.ticks.is_empty() || !self.ledger.is_empty() || !self.omni.is_empty()
+    }
+    fn json(&self) -> Value {
+        json!({"ticks": self.ticks, "ledger": self.ledger, "omni": self.omni, "omni_unread": self.omni_unread})
+    }
+}
+
+fn tokens_at(node: &Node, p: &'static ChainParams, address: &str, ask_mesh: bool) -> Toks {
+    let c = p.chain_no;
+    let mut ticks: Vec<Value> = arcade_ledger::tokens::balances(&node.chain, c, address)
+        .into_iter()
+        .filter(|(_, o, _)| nonzero(o))
+        .map(|(t, o, tr)| json!({"tick": t, "overall": o, "transferable": tr}))
+        .collect();
+    if ask_mesh {
+        for (t, o, tr, from) in crate::shares::foreign_balances(node, p, address, 4) {
+            ticks.push(json!({"tick": t, "overall": o, "transferable": tr, "from_arcade": from}));
+        }
+    }
+    let ledger = arcade_ledger::engine::holdings(&node.chain, c, address).into_iter().map(|(pid, units)| json!({"propertyid": pid, "units": units})).collect();
+    let (omni, omni_unread) = if crate::omnisvc::on(node, p.key) {
+        match crate::omnisvc::address_balances(node, p.key, address) {
+            Some(b) => (b.into_iter().filter(|x| x["balance"].as_str().is_none_or(nonzero)).collect(), false),
+            None => (Vec::new(), true),
+        }
+    } else {
+        (Vec::new(), false)
+    };
+    Toks { ticks, ledger, omni, omni_unread }
+}
+
+/// What a move keeps at an old address holding tokens: enough for three token transfers from there (each paid at the
+/// chain's own fee for a kilobyte, or its least fee), plus dust.
+fn reserve(p: &ChainParams) -> u64 {
+    let fp = crate::coinsend::fee_policy(p);
+    let one = arcade_wallet::tx::fee_for_size(p, 1000, fp.fallback_per_kb.max(fp.floor_per_kb)).max(crate::swaps::fee_floor(p));
+    3 * one + fp.dust
+}
+
+/// `wallet.other_paths_move {chain, address, send?}`: everything of one address [`other_paths`] found, moved to the
+/// account's own address of the same kind and slot, signed here like an ordinary send (send false: built and shown,
+/// nothing sent). One transaction:
+/// - inputs: the coins carrying something first, in order, then the plain coins (and, only when those can't pay the
+///   fee, plain coins of the wallet's own);
+/// - outputs: each carried coin's value, alone, to the new address (so input i's sats are output i's, and an
+///   inscription anywhere on the coin lands on the new address); then, when the address holds tokens, one small coin
+///   back to it ([`reserve`]) for their transfers; then the rest to the new address.
+///
+/// Left where they are, and said: frozen coins, coins still waiting, and the tokens themselves.
 pub fn other_paths_move(node: &Node, chain: &str, address: &str, broadcast: bool) -> R {
     let p = arcade_chain::params::by_key(chain).ok_or_else(|| format!("unknown chain {chain}"))?;
     move_on(node, p, address, broadcast)
@@ -564,24 +700,76 @@ fn move_on(node: &Node, p: &'static ChainParams, address: &str, broadcast: bool)
     let (seed, paths) = seed(node)?;
     let address = address.trim();
     let f = finds_on(node, &seed[..], paths, p).into_iter().find(|f| f.address == address).ok_or("that address is not one of this account's addresses at other paths on that chain")?;
-    let coins = coins_of(node, &f)?;
-    if coins.is_empty() {
-        return Err(format!("{address} has no coins that can be moved now (none, still waiting, or carrying an inscription)"));
+    let s = split(node, p, coins_of(node, &f)?);
+    let toks = tokens_at(node, p, address, true);
+    let keep = toks.any() || toks.omni_unread;
+    if s.free.is_empty() && s.carried.is_empty() {
+        let why = if s.frozen.is_empty() { "none, or still waiting" } else { "its coins are frozen (coin control) or held by a mint job" };
+        return Err(format!("{address} has no coins that can be moved now ({why})"));
     }
-    let (_, sk) = node.app.tag_key(p, 0).map_err(|e| e.to_string())?;
-    let (to, to_script) = crate::coinsend::key_scripts(p, &pubkey(&sk)).into_iter().next().ok_or("no receiving address")?;
-    let fp = crate::coinsend::fee_policy(p);
-    let rate = fp.fallback_per_kb.max(fp.floor_per_kb);
-    let total: u64 = coins.iter().map(|c| c.value).sum();
-    let vsize = arcade_wallet::tx::estimate_vsize_coins(&coins, &[to_script.len()]) as u64;
-    let fee = arcade_wallet::tx::fee_for_size(p, vsize, rate);
-    let amount = total.checked_sub(fee).filter(|a| *a >= fp.dust).ok_or_else(|| format!("{address} holds less than the fee and dust ({} smallest units)", fee + fp.dust))?;
-    let outs = vec![arcade_wallet::tx::TxOutSpec { value: amount, script: to_script }];
-    let tx = arcade_wallet::tx::sign_keys(p, if p.format.segwit { 2 } else { 1 }, &coins, &outs, std::slice::from_ref(&f.key), arcade_app::now() as u32)?;
-    if !arcade_wallet::tx::verify_keyhash(p, &tx, &coins) {
-        return Err("the signed transaction didn't verify".into());
+    if p.net == "doge" && s.carried.len() > 1 && s.carried.iter().any(|u| crate::ordsafe::dunes_on(node, p, u).0.held != crate::ordsafe::Held::No) {
+        // Dunes with no dunestone all go to the first output: they would pile onto one coin.
+        return Err(format!("{address} has {} coins carrying something, and dunes are (or may be) among them: moved together the dunes would all land on one coin. Send the dunes first (dunes.send), then move", s.carried.len()));
     }
-    let mut out = json!({"chain": p.key, "from": address, "path": f.path, "to": to, "amount": amount, "fee": fee, "inputs": coins.len(),
+    let (to, to_script) = destination(node, &seed[..], paths, &f)?;
+    let kept = if keep { reserve(p) } else { 0 };
+    let mut outs: Vec<arcade_wallet::tx::TxOutSpec> = s.carried.iter().map(|u| arcade_wallet::tx::TxOutSpec { value: u.value, script: to_script.clone() }).collect();
+    if kept > 0 {
+        outs.push(arcade_wallet::tx::TxOutSpec { value: kept, script: f.script.clone() });
+    }
+    let mut first: Vec<Utxo> = s.carried.clone();
+    first.extend(s.free.iter().cloned());
+    let mut keys = vec![f.key];
+    // The wallet's own plain coins, offered only if the old address's can't pay (build_keys takes them last).
+    let mut extra: Vec<Utxo> = Vec::new();
+    let free_sum: u64 = s.free.iter().map(|u| u.value).sum();
+    if !s.carried.is_empty() || kept > 0 {
+        let probe = crate::swaps::build_keys(node, p, &keys, first.clone(), Vec::new(), outs.clone(), &to_script);
+        if probe.is_err() {
+            if let Ok(Some(own)) = crate::coinsend::own_spend(node, p, None, None, true, |sc| Ok(crate::ordsafe::keep_free(node, p, crate::swaps::script_coins(node, p, sc, &[]))))
+            {
+                extra = own.coins;
+                keys.extend(own.keys);
+            }
+        }
+    }
+    let tx = crate::swaps::build_keys(node, p, &keys, first, extra.clone(), outs.clone(), &to_script).map_err(|e| {
+        if s.carried.is_empty() && kept > 0 {
+            format!("{address} holds tokens, so a coin of {} smallest units stays there for their transfers, and it has too little beside it to move: {e}", kept)
+        } else {
+            e
+        }
+    })?;
+    if tx.outputs.is_empty() || outs.is_empty() && tx.outputs.len() != 1 {
+        return Err(format!("{address} holds less than the fee and dust: nothing to move"));
+    }
+    // What makes the move safe: input i is carried coin i, and output i its whole value, to the new address.
+    for (i, u) in s.carried.iter().enumerate() {
+        if tx.inputs.get(i).map(|x| x.prevout) != Some(u.outpoint) || tx.outputs.get(i).map(|o| (o.value, &o.script_pubkey)) != Some((u.value, &to_script)) {
+            return Err("the transaction built does not carry each coin whole to the new address: nothing sent".into());
+        }
+    }
+    let spent: Vec<Utxo> = tx.inputs.iter().filter_map(|x| s.carried.iter().chain(&s.free).chain(&extra).find(|u| u.outpoint == x.prevout).cloned()).collect();
+    let total_in: u64 = spent.iter().map(|u| u.value).sum();
+    let fee = total_in.saturating_sub(tx.outputs.iter().map(|o| o.value).sum());
+    let from_wallet: u64 = spent.iter().filter(|u| extra.iter().any(|x| x.outpoint == u.outpoint)).map(|u| u.value).sum();
+    // What lands on the new address (the carried coins' values among it).
+    let amount: u64 = tx.outputs.iter().filter(|o| o.script_pubkey == to_script).map(|o| o.value).sum();
+    let carried: Vec<Value> = s.carried.iter().map(|u| carried_json(node, p, u)).collect();
+    let mut stays: Vec<String> = Vec::new();
+    if kept > 0 {
+        stays.push(if toks.any() {
+            format!("its tokens ({}), with a coin of {} kept there to pay for moving them", toks_names(&toks), amt(p, kept))
+        } else {
+            format!("a coin of {} (the Omni sidecar didn't answer, so whether Omni tokens are there isn't known)", amt(p, kept))
+        });
+    }
+    if !s.frozen.is_empty() {
+        stays.push(format!("{} frozen coin{} ({} in all)", s.frozen.len(), if s.frozen.len() == 1 { "" } else { "s" }, amt(p, s.frozen.iter().map(|u| u.value).sum())));
+    }
+    let mut out = json!({"chain": p.key, "from": address, "path": f.path, "to": to, "amount": amount, "plain": free_sum, "fee": fee,
+                         "inputs": tx.inputs.len(), "carried": carried, "kept": kept, "tokens": toks.json(), "stays": stays,
+                         "fee_from_wallet": from_wallet > 0,
                          "txid": tx.txid.to_hex(), "size": tx.raw.len(), "sent": false, "hex": hex::encode(&tx.raw)});
     if broadcast {
         crate::receipts::signed(node, p.key, &tx.txid);
@@ -592,9 +780,25 @@ fn move_on(node: &Node, p: &'static ChainParams, address: &str, broadcast: bool)
         };
         out["sent"] = json!(true);
         out["broadcast"] = r;
-        let _ = node.app.event("wallet", &format!("moved {} {} from {address} ({}) to {to}", amount as f64 / 1e8, p.name, f.path));
+        let _ = node.app.event("wallet", &format!("moved {} {} and {} coin(s) carrying inscriptions or more from {address} ({}) to {to}",
+                                                  amount as f64 / 1e8, p.name, s.carried.len(), f.path));
     }
     Ok(out)
+}
+
+fn nonzero(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_digit() && c != '0')
+}
+
+fn amt(p: &ChainParams, v: u64) -> String {
+    format!("{} {}", v as f64 / 1e8, crate::explorer::unit(p))
+}
+
+fn toks_names(t: &Toks) -> String {
+    let mut v: Vec<String> = t.ticks.iter().filter_map(|x| x["tick"].as_str().map(str::to_string)).collect();
+    v.extend(t.ledger.iter().map(|x| format!("arcade token #{}", x["propertyid"])));
+    v.extend(t.omni.iter().map(|x| format!("Omni #{}", x["propertyid"])));
+    v.join(", ")
 }
 
 #[cfg(test)]
@@ -801,5 +1005,108 @@ mod tests {
         assert_eq!(m["sent"], false);
         // Not one of its other-path addresses: refused.
         assert!(move_on(node, p, &own, false).is_err());
+    }
+
+    /// Review 2026-12-19 (the user: "is it inscription aware? We want to make sure everything we've built is accounted
+    /// for"): an old-path address with two coins carrying inscriptions (one of them 300 sats into its coin) and a plain
+    /// coin. The listing names them; the move sends each inscribed coin WHOLE, first and in order, to the same kind of
+    /// address under the account's own scheme, and the plain coin pays the fee, the rest landing there too. The
+    /// inscriptions are never offered as fee or change.
+    #[test]
+    fn inscribed_coins_at_the_other_scheme_move_whole() {
+        use crate::sitesvc::tests::{block, p2pkh, setup_with, tx};
+        let t = setup_with(|p| {
+            p.slip44_coin_type = 2;
+            p.key = "ltcregtest";
+            p.net = "dgbreg";
+            p.format.segwit = true;
+            p.bech32_hrp = Some("rltc");
+            p.p2sh_version = 58;
+        });
+        let (node, p) = (&t.node, t.p);
+        node.app.create_wallet_with(Some(ABOUT), Paths::Standard).unwrap();
+        let seed = arcade_wallet::keys::seed_from_phrase(ABOUT).unwrap();
+        let old = tag_key(&seed[..], p.bip44_coin_type, 0).unwrap().public();
+        let (old_addr, old_script) = (p2pkh_address(&old, p.p2pkh_version), arcade_wallet::keys::p2pkh_script_for(&old));
+        let (own, own_script) = { let k = node.app.tag_key(p, 0).unwrap().0; (k.address.clone(), arcade_ledger::address::script_for_address(p, &k.address).unwrap()) };
+        let outs = vec![(100_000u64, old_script.clone()), (200_000_000, old_script.clone()), (50_000, old_script.clone())];
+        let fund = tx(&[(t.spend.txid, 0)], &outs, 0);
+        let tip = node.chain.tip(p.chain_no).unwrap().unwrap();
+        node.chain.connect_blocks(p, &[block(tip.hash, vec![tx(&[], &[(5000, p2pkh(3))], 4), fund.clone()], 4)]).unwrap();
+        // The ord index's rows: an inscription at the start of coin 0, and one 300 sats into coin 2.
+        let c = p.chain_no;
+        node.chain.add_indexer(c, std::sync::Arc::new(arcade_ledger::ord::OrdIndexer::new(&[]))).unwrap();
+        let iid = |n: u8| arcade_ledger::ord::iid_bytes(&arcade_chain::Hash256([0x50 + n; 32]), 0);
+        node.chain.store(c).write(|w| {
+            for (vout, off) in [(0u32, 0u64), (2, 300)] {
+                let mut at = fund.txid.0.to_vec();
+                at.extend_from_slice(&vout.to_be_bytes());
+                at.extend_from_slice(&off.to_be_bytes());
+                w.put(arcade_ledger::ord::AT, &arcade_store::KeyBuf::new().u16(c).bytes(&iid(vout as u8)).done(), &at)?;
+                w.put(arcade_ledger::ord::LOC, &arcade_store::KeyBuf::new().u16(c).bytes(&fund.txid.0).u32(vout).u64(off).bytes(&iid(vout as u8)).done(), &[])?;
+            }
+            Ok(())
+        }).unwrap();
+        let r = other_paths_on(node, &[p]).unwrap();
+        let row = &r["found"][0];
+        assert_eq!((row["balance"].as_u64(), row["plain"].as_u64()), (Some(200_150_000), Some(200_000_000)), "{r}");
+        let carried = row["carried"].as_array().unwrap();
+        assert_eq!(carried.len(), 2, "{r}");
+        assert_eq!(carried[0]["inscriptions"][0], arcade_ledger::ord::iid_str(&iid(0)));
+        assert_eq!(carried[1]["inscriptions"][0], arcade_ledger::ord::iid_str(&iid(2)));
+        let m = move_on(node, p, &old_addr, false).unwrap();
+        assert_eq!(m["to"], own.as_str(), "{m}");
+        assert_eq!((m["carried"].as_array().unwrap().len(), m["kept"].as_u64()), (2, Some(0)), "{m}");
+        let txn = arcade_chain::Tx::parse_with(&hex::decode(m["hex"].as_str().unwrap()).unwrap(), &p.format).unwrap();
+        let op = |vout: u32| arcade_chain::OutPoint { txid: fund.txid, vout };
+        assert_eq!(txn.inputs.iter().map(|x| x.prevout).collect::<Vec<_>>(), vec![op(0), op(2), op(1)], "inscribed coins first, in order");
+        assert_eq!((txn.outputs[0].value, &txn.outputs[0].script_pubkey), (100_000, &own_script), "coin 0 whole");
+        assert_eq!((txn.outputs[1].value, &txn.outputs[1].script_pubkey), (50_000, &own_script), "coin 2 whole: its sat 300 stays inside");
+        assert_eq!(txn.outputs.len(), 3);
+        assert_eq!(txn.outputs[2].script_pubkey, own_script);
+        assert_eq!(txn.outputs.iter().map(|o| o.value).sum::<u64>() + m["fee"].as_u64().unwrap(), 200_150_000);
+        let spent: Vec<Utxo> = txn.inputs.iter().map(|x| Utxo { outpoint: x.prevout, value: outs[x.prevout.vout as usize].0, script: old_script.clone() }).collect();
+        assert_eq!(arcade_wallet::verify::all(p, &txn, &spent), Ok(()));
+    }
+
+    /// An old-path address holding only inscribed coins: the fee comes from the wallet's own plain coins, and the
+    /// inscribed coin still goes whole as output 0.
+    #[test]
+    fn the_wallet_pays_when_the_old_address_has_only_inscriptions() {
+        use crate::sitesvc::tests::{block, p2pkh, setup_with, tx};
+        let t = setup_with(|p| {
+            p.slip44_coin_type = 2;
+            p.key = "ltcregtest";
+            p.net = "dgbreg";
+            p.format.segwit = true;
+            p.bech32_hrp = Some("rltc");
+            p.p2sh_version = 58;
+        });
+        let (node, p) = (&t.node, t.p);
+        node.app.create_wallet_with(Some(ABOUT), Paths::Standard).unwrap();
+        let seed = arcade_wallet::keys::seed_from_phrase(ABOUT).unwrap();
+        let old = tag_key(&seed[..], p.bip44_coin_type, 0).unwrap().public();
+        let (old_addr, old_script) = (p2pkh_address(&old, p.p2pkh_version), arcade_wallet::keys::p2pkh_script_for(&old));
+        let own_script = arcade_ledger::address::script_for_address(p, &node.app.tag_key(p, 0).unwrap().0.address).unwrap();
+        let fund = tx(&[(t.spend.txid, 0)], &[(100_000, old_script.clone()), (300_000_000, own_script.clone())], 0);
+        let tip = node.chain.tip(p.chain_no).unwrap().unwrap();
+        node.chain.connect_blocks(p, &[block(tip.hash, vec![tx(&[], &[(5000, p2pkh(3))], 4), fund.clone()], 4)]).unwrap();
+        let c = p.chain_no;
+        node.chain.add_indexer(c, std::sync::Arc::new(arcade_ledger::ord::OrdIndexer::new(&[]))).unwrap();
+        let iid = arcade_ledger::ord::iid_bytes(&arcade_chain::Hash256([0x61; 32]), 0);
+        node.chain.store(c).write(|w| {
+            let mut at = fund.txid.0.to_vec();
+            at.extend_from_slice(&0u32.to_be_bytes());
+            at.extend_from_slice(&0u64.to_be_bytes());
+            w.put(arcade_ledger::ord::AT, &arcade_store::KeyBuf::new().u16(c).bytes(&iid).done(), &at)?;
+            w.put(arcade_ledger::ord::LOC, &arcade_store::KeyBuf::new().u16(c).bytes(&fund.txid.0).u32(0).u64(0).bytes(&iid).done(), &[])
+        }).unwrap();
+        let m = move_on(node, p, &old_addr, false).unwrap();
+        assert_eq!(m["fee_from_wallet"], true, "{m}");
+        let txn = arcade_chain::Tx::parse_with(&hex::decode(m["hex"].as_str().unwrap()).unwrap(), &p.format).unwrap();
+        assert_eq!(txn.inputs[0].prevout, arcade_chain::OutPoint { txid: fund.txid, vout: 0 });
+        assert_eq!((txn.outputs[0].value, &txn.outputs[0].script_pubkey), (100_000, &own_script));
+        let spent: Vec<Utxo> = txn.inputs.iter().map(|x| if x.prevout.vout == 0 { Utxo { outpoint: x.prevout, value: 100_000, script: old_script.clone() } } else { Utxo { outpoint: x.prevout, value: 300_000_000, script: own_script.clone() } }).collect();
+        assert_eq!(arcade_wallet::verify::all(p, &txn, &spent), Ok(()));
     }
 }

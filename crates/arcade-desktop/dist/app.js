@@ -1476,6 +1476,24 @@ $("w-pubaddr-cancel").addEventListener("click", () => { $("w-pubaddr-confirm").h
 // (and a standard account's home key on each coin), with coins. Move sends one address's coins to this wallet's own
 // address; Move all does every one, after one look at the totals and fees.
 const OP = { found: [] };
+const opWhat = (f) => {
+  const bits = [], c = f.carried || [], t = f.tokens || {};
+  const ins = c.reduce((n, x) => n + (x.inscriptions || []).length, 0);
+  if (c.length) bits.push(ins ? `${ins} inscription${ins === 1 ? "" : "s"} on ${c.length} coin${c.length === 1 ? "" : "s"}` : `${c.length} coin${c.length === 1 ? "" : "s"} that may carry an inscription`);
+  if (c.some((x) => x.dunes_held)) bits.push("dunes");
+  const toks = [...(t.ticks || []).map((x) => x.tick), ...(t.ledger || []).map((x) => `token #${x.propertyid}`), ...(t.omni || []).map((x) => `Omni #${x.propertyid}`)];
+  if (toks.length) bits.push(`tokens: ${toks.join(", ")}`);
+  if (f.frozen && f.frozen.coins) bits.push(`${f.frozen.coins} frozen`);
+  return bits.join(" · ") || "plain coins";
+};
+const opPreview = (p) => {
+  const c = p.carried || [];
+  const lines = [`From ${p.from} to ${p.to}:`];
+  if (c.length) lines.push(`• ${c.length} coin${c.length === 1 ? "" : "s"} carrying ${c.map((x) => (x.inscriptions || []).length ? x.inscriptions.join(", ") : "maybe an inscription").join("; ")}: each moved whole, so what is on it goes along`);
+  lines.push(`• ${coins(p.amount, p.chain)} lands on your address (fee ${coins(p.fee, p.chain)}${p.fee_from_wallet ? ", paid partly from your wallet's own coins" : ""})`);
+  for (const s of p.stays || []) lines.push(`• Stays at the old address: ${s}`);
+  return lines.join("\n");
+};
 async function drawOtherPaths() {
   const m = $("w-op-msg"), b = $("w-op-look");
   b.disabled = true; $("w-op-allbox").hidden = true; msg(m, "Looking on every chain read here…");
@@ -1487,14 +1505,14 @@ async function drawOtherPaths() {
         mv.disabled = true;
         try {
           const p = await api("wallet.other_paths_move", { chain: f.chain, address: f.address, send: false });
-          if (!confirm(`Move ${coins(p.amount, f.chain)} (fee ${coins(p.fee, f.chain)}) from ${f.address} to ${p.to}?`)) { mv.disabled = false; return; }
+          if (!confirm(`Move this?\n\n${opPreview(p)}`)) { mv.disabled = false; return; }
           const s = await api("wallet.other_paths_move", { chain: f.chain, address: f.address, send: true });
           msg(m, `Moved: ${s.txid}. It shows in your balance once the chain has it.`, "ok");
         } catch (e) { msg(m, e.message, "bad"); mv.disabled = false; }
       } }, "Move");
       return h("tr", {}, h("td", {}, TICKERS[f.chain] || f.chain), h("td", { class: "s" }, f.address),
         h("td", { class: "s", title: f.why === "home_key" ? "your home key's address on this coin: where a payment by the old same-key rule lands" : f.path }, f.why === "home_key" ? "home key" : (OP.otherName || "other type")),
-        h("td", { class: "num" }, coins(f.balance, f.chain)), h("td", {}, mv));
+        h("td", { class: "num" }, coins(f.balance, f.chain)), h("td", { class: "s" }, opWhat(f)), h("td", {}, mv));
     }));
     $("w-op-table").hidden = !r.found.length;
     $("w-op-box").hidden = !r.found.length;
@@ -1506,7 +1524,7 @@ async function drawOtherPaths() {
     }
     $("w-op-all").hidden = r.found.length < 2;
     const unread = r.unread && r.unread.length ? ` Not read here (install or borrow them to look): ${r.unread.join(", ")}.` : "";
-    msg(m, (r.found.length ? `Found coins at ${r.found.length} address${r.found.length === 1 ? "" : "es"}.` : `No coins at your other addresses (${r.looked} looked at).`) + unread, r.found.length ? "ok" : "");
+    msg(m, (r.found.length ? `Found coins or tokens at ${r.found.length} address${r.found.length === 1 ? "" : "es"}.` : `No coins or tokens at your other addresses (${r.looked} looked at).`) + unread, r.found.length ? "ok" : "");
   } catch (e) { msg(m, e.message, "bad"); }
   finally { b.disabled = false; }
 }
@@ -1516,11 +1534,12 @@ $("w-op-all").addEventListener("click", async () => {
   const b = $("w-op-all"), m = $("w-op-msg");
   b.disabled = true; msg(m, "Working out each move…");
   try {
-    const plans = [], per = new Map(), skipped = [];
+    const plans = [], per = new Map(), skipped = [], notes = [];
     for (const f of OP.found) {
       try {
         const p = await api("wallet.other_paths_move", { chain: f.chain, address: f.address, send: false });
         plans.push(f);
+        if ((p.carried || []).length || (p.stays || []).length) notes.push(`${TICKERS[f.chain] || f.chain}: ${opPreview(p)}`);
         const t = per.get(f.chain) || { amount: 0, fee: 0, n: 0 };
         t.amount += p.amount; t.fee += p.fee; t.n++; per.set(f.chain, t);
       } catch (e) { skipped.push(`${f.chain} ${f.address}: ${e.message}`); }
@@ -1529,6 +1548,7 @@ $("w-op-all").addEventListener("click", async () => {
     $("w-op-alltext").replaceChildren(
       h("p", {}, plans.length ? `Move ${plans.length} address${plans.length === 1 ? "" : "es"} to this wallet's own addresses:` : "Nothing can be moved now."),
       h("ul", {}, ...[...per].map(([c, t]) => h("li", {}, `${coins(t.amount, c)} from ${t.n} address${t.n === 1 ? "" : "es"}, fees ${coins(t.fee, c)}`))),
+      ...notes.map((n) => h("p", { class: "note", style: "white-space:pre-line" }, n)),
       ...(skipped.length ? [h("p", { class: "note" }, `Left out: ${skipped.join("; ")}`)] : []));
     $("w-op-allgo").disabled = !plans.length;
     $("w-op-allbox").hidden = false; msg(m, "");
