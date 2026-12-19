@@ -2481,6 +2481,21 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
             std::thread::sleep(Duration::from_secs(10));
             continue;
         }
+        // A peer far behind this arcade's own tip (a node stuck on an old fork or never synced) has no new blocks to
+        // give: its empty header answers read as "synced" at a tip that no longer moves, until the watchdog's stall
+        // period. It rests as a proven stall and another is dialed now. Node 9's Junkcoin, 2026-12-15..19: half its
+        // "good" peers sat at 1,148,490 (/Node:0.18.0/, /JKC:3.1.1/) while Junkcoin Core was at 1,268,962; the chain
+        // stood still for hours between stalls and every re-dial re-resolved the DNS seeds.
+        {
+            let ours = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64).unwrap_or(0);
+            let theirs = peer.version.start_height.max(0) as u64;
+            if peer_far_behind(theirs, ours) {
+                crate::peerbook::stalled(&node, p.net, &peer.addr.to_string(), true);
+                set(format!("dialing another {} peer ({} is at {theirs}, {} blocks behind this arcade)", p.name, peer.addr, ours - theirs));
+                std::thread::sleep(Duration::from_secs(1));
+                continue 'outer;
+            }
+        }
         // Far behind the coin's network with no arcade far ahead to bootstrap from (Bitcoin for
         // now, or any chain the mesh doesn't carry yet): many P2P peers at once, as from the mesh.
         // One peer at a time ran Bitcoin's first sync at a few thousand blocks an hour.
@@ -2614,6 +2629,15 @@ fn stall_is_this_peers(connected: Duration, stall_secs: u64) -> bool {
 /// Whether a stall shows the peer behind the network: our best header (checked by proof of
 /// work) or an arcade's offer is past our tip, or the peer itself said it had more blocks than
 /// we do and didn't send them. Otherwise only another peer's unchecked word says the network moved.
+/// How far behind this arcade's tip a coin peer may start and still be followed (its own height, from its version
+/// message): further behind, it can't send a block this arcade lacks.
+const PEER_BEHIND_GAP: u64 = 1000;
+
+/// Whether a coin peer that starts at `theirs` is too far behind this arcade's tip `ours` to follow.
+fn peer_far_behind(theirs: u64, ours: u64) -> bool {
+    ours > theirs.saturating_add(PEER_BEHIND_GAP)
+}
+
 fn stall_proven(tip: u64, best: u64, offered: u64, own_claim: u64) -> bool {
     best > tip || offered > tip || own_claim > tip
 }
@@ -2783,6 +2807,20 @@ mod far_ahead_tests {
         assert!(stall_proven(1000, 1001, 0, 1000), "headers past our tip");
         assert!(stall_proven(1000, 1000, 1005, 1000), "an arcade offers more");
         assert!(stall_proven(1000, 1000, 0, 1200), "the peer said it had more and sent none");
+    }
+
+    #[test]
+    fn a_peer_far_behind_our_tip_is_not_followed() {
+        use super::peer_far_behind;
+        // Node 9's Junkcoin, 2026-12-19: peers stuck at 1,148,490 while this arcade was at 1,268,962.
+        assert!(peer_far_behind(1_148_490, 1_268_962));
+        // A peer a little behind (still catching the last blocks), level, or ahead is followed.
+        assert!(!peer_far_behind(1_268_000, 1_268_962));
+        assert!(!peer_far_behind(1_268_962, 1_268_962));
+        assert!(!peer_far_behind(1_268_970, 1_268_962));
+        // An arcade still at the start of its own sync follows anyone.
+        assert!(!peer_far_behind(0, 500));
+        assert!(!peer_far_behind(u64::MAX, 1));
     }
 
     #[test]
