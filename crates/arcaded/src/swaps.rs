@@ -479,6 +479,69 @@ pub(crate) fn coins(node: &Node, p: &'static ChainParams, pk: &PublicKey) -> Vec
     crate::ordsafe::keep_free(node, p, out)
 }
 
+/// What account `account` ("" = this arcade's own wallet) can pay with on `p`, over every address kind the chain
+/// offers (Legacy, nested and native SegWit, Taproot: each kind has its own key, BIP-44/49/84/86): the clean coins
+/// (none spent in the pool, none inscribed), the keys that sign them, and the addresses read. Tag slot 0, the one a
+/// swap's locks name, and for the active account its other tag slots too, as the Wallet's balance counts them. The
+/// first key is slot 0's Legacy key, the account's swap key. Before (2026-12-19, "the swap app is only seeing legacy
+/// addresses"), Swap read only that key's own addresses: coins on the others were neither shown nor spent.
+pub(crate) struct AccountCoins {
+    pub coins: Vec<Utxo>,
+    pub keys: Vec<arcade_wallet::SecretKey>,
+    pub scripts: Vec<(String, Vec<u8>)>,
+}
+
+pub(crate) fn account_coins(node: &Node, p: &'static ChainParams, account: &str) -> Result<AccountCoins, String> {
+    let kinds = arcade_wallet::keys::kinds_for(p);
+    let mut slots = vec![0u32];
+    if account == node.app.active_account() {
+        slots.extend(node.app.tag_keys(p.chain_no).unwrap_or_default().iter().map(|k| k.index));
+    }
+    slots.sort_unstable();
+    slots.dedup();
+    let (mut keys, mut scripts) = (Vec::new(), Vec::<(String, Vec<u8>)>::new());
+    for slot in slots {
+        let sks = match node.app.account_kind_keys(account, p, kinds, slot) {
+            Ok(k) => k,
+            Err(arcade_app::AppError::NoWallet) => return Err(account_gone(account)),
+            Err(e) => return Err(e.to_string()),
+        };
+        for (&kd, sk) in kinds.iter().zip(&sks) {
+            for s in crate::coinsend::kind_scripts(p, kd, &PublicKey::from_secret_key(SECP256K1, sk)) {
+                if !scripts.iter().any(|x| x.1 == s.1) {
+                    scripts.push(s);
+                }
+            }
+        }
+        keys.extend(sks);
+    }
+    let legacy0 = p2pkh_of(&PublicKey::from_secret_key(SECP256K1, &keys[0]));
+    let mut out: Vec<Utxo> = Vec::new();
+    for (_, sc) in &scripts {
+        for u in script_coins(node, p, sc, &legacy0) {
+            if !out.iter().any(|x| x.outpoint == u.outpoint) {
+                out.push(u);
+            }
+        }
+    }
+    Ok(AccountCoins { coins: crate::ordsafe::keep_free(node, p, out), keys, scripts })
+}
+
+/// The coins and keys one side of a swap pays its lock and fees with on `p`: its account's every address kind
+/// ([`account_coins`]) when `key` is that account's swap key; an order's own key (delegated orders), or a key that
+/// isn't the account's, pays from that key's own addresses alone, as before.
+fn pay_with(node: &Node, p: &'static ChainParams, o: Option<&Value>, account: Option<&str>, key: &(arcade_wallet::SecretKey, PublicKey)) -> AccountCoins {
+    let own_key = o.is_some_and(|o| o["own"]["keys"][p.key].is_string());
+    if let (false, Some(a)) = (own_key, account) {
+        if let Ok(ac) = account_coins(node, p, a) {
+            if ac.keys.first() == Some(&key.0) {
+                return ac;
+            }
+        }
+    }
+    AccountCoins { coins: coins(node, p, &key.1), keys: vec![key.0], scripts: crate::coinsend::key_scripts(p, &key.1) }
+}
+
 /// The coins on one of this wallet's scripts a send may spend: none spent in the pool, no young coinbase or peg-out;
 /// on a borrowed chain the ones a lender names (each checked against its block). `legacy0` is the wallet's own
 /// key-0 Legacy script, whose home chain coins come from crate::claims. Inscribed coins are NOT taken out here.
@@ -763,9 +826,14 @@ fn units(leg: &Value) -> u64 {
 /// lender, checked against its block; every keeper that answers must agree, crate::ordsend::locate).
 fn own_ord_coin(node: &Node, p: &'static ChainParams, pk: &PublicKey, id: &str) -> Result<Utxo, String> {
     let scripts: Vec<Vec<u8>> = crate::coinsend::key_scripts(p, pk).into_iter().map(|(_, s)| s).chain(std::iter::once(p2pkh_of(pk))).collect();
+    ord_coin_on(node, p, &scripts, id)
+}
+
+/// Inscription `id`'s coin when it sits on one of `scripts` (this side's addresses, of any kind), at its first unit.
+fn ord_coin_on(node: &Node, p: &'static ChainParams, scripts: &[Vec<u8>], id: &str) -> Result<Utxo, String> {
     if lent(p) {
         let mut held: Vec<Utxo> = Vec::new();
-        for s in &scripts {
+        for s in scripts {
             for u in crate::borrow::own_coins(node, p, s) {
                 if !held.iter().any(|h| h.outpoint == u.outpoint) {
                     held.push(u);
@@ -839,9 +907,11 @@ fn agreed_note(answers: &[(Value, String)]) -> Result<Option<Value>, String> {
 
 /// One step of locking `leg` under `spec` with `key` (this side's, [`signer`]); `st` is the lock's own record. Done
 /// when st.step is "locked".
-fn lock_step(node: &Node, leg: &Value, spec: &Spec, st: &mut Value, o: Option<&Value>, key: &(arcade_wallet::SecretKey, PublicKey)) -> Result<(), String> {
+fn lock_step(node: &Node, leg: &Value, spec: &Spec, st: &mut Value, o: Option<&Value>, account: Option<&str>, key: &(arcade_wallet::SecretKey, PublicKey)) -> Result<(), String> {
     let p = leg_ok(node, leg)?;
     let (sk, pk) = *key;
+    // What this side pays with: its account's every address kind (pay_with), the lock's key unchanged.
+    let pay = || pay_with(node, p, o, account, key);
     let own = crate::coinsend::key_scripts(p, &pk)[0].1.clone();
     let kind = leg["kind"].as_str().unwrap_or("");
     let script = spec.script(kind)?;
@@ -852,7 +922,8 @@ fn lock_step(node: &Node, leg: &Value, spec: &Spec, st: &mut Value, o: Option<&V
             if let Some((fee, to)) = maker_fee(p, o, units(leg), spec.dust) {
                 outs.push(TxOutSpec { value: fee, script: to });
             }
-            let tx = build(node, p, &sk, vec![], coins(node, p, &pk), outs, &own)?;
+            let w = pay();
+            let tx = build_keys(node, p, &w.keys, vec![], w.coins, outs, &own)?;
             st["txid"] = json!(send(node, p, &tx)?);
             st["vout"] = json!(0);
             st["step"] = json!("locked");
@@ -895,13 +966,16 @@ fn lock_step(node: &Node, leg: &Value, spec: &Spec, st: &mut Value, o: Option<&V
             st["step"] = json!("locked");
         }
         ("ord", "start") => {
-            let coin = own_ord_coin(node, p, &pk, leg["asset"].as_str().unwrap_or(""))?;
+            let w = pay();
+            let mut scripts: Vec<Vec<u8>> = w.scripts.iter().map(|(_, s)| s.clone()).collect();
+            scripts.push(p2pkh_of(&pk));
+            let coin = ord_coin_on(node, p, &scripts, leg["asset"].as_str().unwrap_or(""))?;
             // A coin that also holds dunes (Dogecoin): the lock, and then the other side, would take them with the
             // inscription, unsaid (review of PR 105, 2026-12-07; crate::ordsend::dunes_check). Not locked.
             crate::ordsend::dunes_check(node, p, &coin, false).map_err(|e| e.replace("; to send the inscription and its dunes together, give with_dunes: true", ": it is not locked for a swap"))?;
             let value = coin.value;
-            let fee_coins: Vec<Utxo> = coins(node, p, &pk).into_iter().filter(|u| u.outpoint != coin.outpoint).collect();
-            let tx = build(node, p, &sk, vec![coin], fee_coins, vec![TxOutSpec { value, script: script.clone() }, TxOutSpec { value: spec.reserve, script: script.clone() }], &own)?;
+            let fee_coins: Vec<Utxo> = w.coins.into_iter().filter(|u| u.outpoint != coin.outpoint).collect();
+            let tx = build_keys(node, p, &w.keys, vec![coin], fee_coins, vec![TxOutSpec { value, script: script.clone() }, TxOutSpec { value: spec.reserve, script: script.clone() }], &own)?;
             st["txid"] = json!(send(node, p, &tx)?);
             st["vout"] = json!(0);
             st["step"] = json!("locked");
@@ -931,7 +1005,8 @@ fn lock_step(node: &Node, leg: &Value, spec: &Spec, st: &mut Value, o: Option<&V
                     let note1 = OutPoint { txid: h256(&st["note1"])?, vout: 0 };
                     let (commit, _) = arcade_wallet::ordwrite::commit_lock(&pk, CTYPE, note.as_bytes());
                     let first = vec![Utxo { outpoint: note1, value: POSTAGE, script: own.clone() }];
-                    let tx = build(node, p, &sk, first, coins(node, p, &pk), vec![TxOutSpec { value: POSTAGE, script: script.clone() }, TxOutSpec { value: POSTAGE + RESERVE + STEP_FEE, script: commit }], &own)?;
+                    let w = pay();
+                    let tx = build_keys(node, p, &w.keys, first, w.coins, vec![TxOutSpec { value: POSTAGE, script: script.clone() }, TxOutSpec { value: POSTAGE + RESERVE + STEP_FEE, script: commit }], &own)?;
                     st["fund"] = json!(send(node, p, &tx)?);
                     st["step"] = json!("funded");
                 }
@@ -1768,7 +1843,8 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
             "locking" => {
                 let k = signer(node, leg_ok(node, &get_leg)?, s, None)?;
                 let mut st = s["taker_lock"].clone();
-                lock_step(node, &get_leg, &tspec, &mut st, None, &k)?;
+                let account = s["account"].as_str().map(String::from);
+                lock_step(node, &get_leg, &tspec, &mut st, None, account.as_deref(), &k)?;
                 s["taker_lock"] = st;
                 if s["taker_lock"]["step"] == "locked" {
                     s["step"] = json!("telling");
@@ -1828,7 +1904,8 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
         "locking" => {
             let k = signer(node, leg_ok(node, &give)?, s, o)?;
             let mut st = s["maker_lock"].clone();
-            lock_step(node, &give, &mspec, &mut st, o, &k)?;
+            let account = s["account"].as_str().map(String::from);
+            lock_step(node, &give, &mspec, &mut st, o, account.as_deref(), &k)?;
             if st["step"] == "locked" {
                 // The lock's end as its script has it: a height on the ARCADE chain, else a clock time.
                 st["time"] = json!(mspec.time);
@@ -2770,5 +2847,73 @@ mod quote_time_tests {
             let r = take_quoted(&t.node, "maker", None, &quote(&t, secs.clone()));
             assert!(r.as_ref().err().is_none_or(|e| !e.contains("at most 24 h")), "{secs}: {r:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod address_kind_tests {
+    use super::*;
+    use arcade_wallet::keys::AddrKind;
+
+    /// Swap reads and spends every address kind of the wallet (2026-12-19: "the swap app is only seeing legacy
+    /// addresses"): a coin on each of Legacy, nested and native SegWit and Taproot is counted, a lock bigger than any
+    /// one of them spends several, each input signed by its own kind's key, change back to the Legacy address. An
+    /// order's own key still pays from its own addresses alone.
+    #[test]
+    fn swap_pays_from_every_address_kind() {
+        use crate::sitesvc::tests::{block, setup_with, tx};
+        let t = setup_with(|p| {
+            p.key = "ltcregtest";
+            p.net = "dgbreg";
+            p.format.segwit = true;
+            p.bech32_hrp = Some("rltc");
+            p.p2sh_version = 58;
+        });
+        let (node, p) = (&t.node, t.p);
+        node.app.create_wallet(Some("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about")).unwrap();
+        let k0 = node.app.tag_key(p, 0).unwrap().0;
+        let addrs = crate::coinsend::own_addresses(node, p, &k0);
+        let addr = |kd: AddrKind| addrs.iter().find(|(k, _)| *k == kd).unwrap().1[0].clone();
+        // 0.3 on each kind's receiving address.
+        let outs: Vec<(u64, Vec<u8>)> = AddrKind::ALL.iter().map(|&kd| (30_000_000, addr(kd).1)).collect();
+        let fund = tx(&[(t.spend.txid, 0)], &outs, 0);
+        let tip = node.chain.tip(p.chain_no).unwrap().unwrap();
+        node.chain.connect_blocks(p, &[block(tip.hash, vec![tx(&[], &[(5000, crate::sitesvc::tests::p2pkh(3))], 4), fund.clone()], 4)]).unwrap();
+
+        let ac = account_coins(node, p, "").unwrap();
+        let mut seen: Vec<u32> = ac.coins.iter().filter(|u| u.outpoint.txid == fund.txid).map(|u| u.outpoint.vout).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2, 3], "every kind's coin is read");
+        assert_eq!(ac.keys.len(), AddrKind::ALL.len());
+        for kd in AddrKind::ALL {
+            assert!(ac.scripts.iter().any(|(a, _)| *a == addr(kd).0), "{kd:?}'s address is listed");
+        }
+        // Before: the Legacy key's own addresses only (its P2PKH and P2WPKH), so 1 of the 4.
+        let (sk, pk) = wallet_key(node, p).unwrap();
+        assert_eq!(ac.keys[0], sk, "slot 0's Legacy key first: the swap key");
+        assert_eq!(coins(node, p, &pk).iter().filter(|u| u.outpoint.txid == fund.txid).count(), 1);
+
+        // A lock of 1 coin: more than any one kind holds, so it spends several kinds, each input verified.
+        let w = pay_with(node, p, None, Some(""), &(sk, pk));
+        assert_eq!(w.keys.len(), AddrKind::ALL.len());
+        let own = crate::coinsend::key_scripts(p, &pk)[0].1.clone();
+        let mut lock = vec![0xa9, 0x14];
+        lock.extend_from_slice(&[3; 20]);
+        lock.push(0x87);
+        let tx = build_keys(node, p, &w.keys, vec![], w.coins.clone(), vec![TxOutSpec { value: 100_000_000, script: lock.clone() }], &own).unwrap();
+        let spent: Vec<Utxo> = tx.inputs.iter().map(|i| w.coins.iter().find(|u| u.outpoint == i.prevout).unwrap().clone()).collect();
+        let kinds_spent = spent.iter().filter(|u| u.outpoint.txid == fund.txid).count();
+        assert!(kinds_spent >= 2, "spent {kinds_spent} of the kinds' coins");
+        assert_eq!(arcade_wallet::verify::all(p, &tx, &spent), Ok(()));
+        assert_eq!(tx.outputs[0].script_pubkey, lock);
+
+        // An order with its own key pays from that key's addresses alone.
+        let other = arcade_wallet::SecretKey::from_slice(&[5; 32]).unwrap();
+        let o = json!({"own": {"keys": {p.key: hex::encode(other.secret_bytes())}}});
+        let ow = pay_with(node, p, Some(&o), Some(""), &(other, PublicKey::from_secret_key(SECP256K1, &other)));
+        assert_eq!((ow.keys.len(), ow.coins.len()), (1, 0));
+        // A key that isn't the account's swap key: the same.
+        let nw = pay_with(node, p, None, Some(""), &(other, PublicKey::from_secret_key(SECP256K1, &other)));
+        assert_eq!(nw.keys, vec![other]);
     }
 }

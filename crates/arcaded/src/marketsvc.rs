@@ -586,12 +586,18 @@ fn chain_holdings(node: &Node, p: &'static arcade_chain::params::ChainParams) ->
             return out;
         }
     }
-    let sum: u64 = crate::swaps::coins(node, p, &pk).iter().map(|u| u.value).sum();
+    // Every address kind of the account in use (crate::swaps::account_coins: Legacy, SegWit, Taproot), what a swap
+    // order on it can spend; the Legacy key's own addresses alone when that can't be read.
+    let ac = crate::swaps::account_coins(node, p, &node.app.active_account()).ok();
+    let (sum, addrs): (u64, Vec<String>) = match &ac {
+        Some(ac) => (ac.coins.iter().map(|u| u.value).sum(), ac.scripts.iter().map(|(a, _)| a.clone()).collect()),
+        None => (crate::swaps::coins(node, p, &pk).iter().map(|u| u.value).sum(), crate::coinsend::key_scripts(p, &pk).into_iter().map(|(a, _)| a).collect()),
+    };
     out.push(json!({"network": p.key, "kind": "coin", "asset": unit, "name": unit, "amount": sum}));
     let tokens_here = node.extra.lock().unwrap().get(p.key).is_some_and(|r| r.indexes.iter().any(|i| i == "tokens"));
     if tokens_here {
         let mut ticks: std::collections::BTreeMap<String, u128> = Default::default();
-        for (a, _) in crate::coinsend::key_scripts(p, &pk) {
+        for a in addrs {
             for (tick, overall, transferable) in arcade_ledger::tokens::balances(&node.chain, p.chain_no, &a) {
                 let free = overall.parse::<u128>().unwrap_or(0).saturating_sub(transferable.parse::<u128>().unwrap_or(0));
                 *ticks.entry(tick).or_default() += free;
