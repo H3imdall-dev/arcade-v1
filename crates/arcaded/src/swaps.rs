@@ -1399,6 +1399,21 @@ pub fn own_orders(node: &Node) -> Vec<Value> {
     list(node, "sorder").into_iter().filter(|o| o["status"] == "open").map(|o| public_order(&o)).collect()
 }
 
+/// As [`own_orders`], each with the account that placed it ("" = this arcade's own wallet; [`order_account`]) and
+/// venue "swap": for the Swap app's My orders, which lists every account's and filters them.
+pub fn own_orders_all(node: &Node) -> Vec<Value> {
+    list(node, "sorder")
+        .into_iter()
+        .filter(|o| o["status"] == "open")
+        .map(|o| {
+            let mut v = public_order(&o);
+            v["account"] = json!(order_account(node, &o));
+            v["venue"] = json!("swap");
+            v
+        })
+        .collect()
+}
+
 /// Linked arcades' open orders as each last answered: peer -> (when, orders).
 static PEER_BOOKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (u32, Vec<Value>)>>> =
     std::sync::LazyLock::new(Default::default);
@@ -2961,5 +2976,26 @@ mod address_kind_tests {
         let one = |id: &str| all.iter().find(|x| x["id"] == id).unwrap().clone();
         assert!(one("s1")["progress"]["taker_lock"].is_object() && one("s2")["progress"].is_null());
         assert!(all.iter().all(|x| x.get("secret").is_none()));
+    }
+
+    /// My orders lists every open swap order with its account and venue; taken, cancelled and released ones don't.
+    #[test]
+    fn my_orders_list_every_open_swap_order_with_its_account() {
+        use crate::sitesvc::tests::setup;
+        let t = setup();
+        let node = &t.node;
+        let leg = json!({"chain": t.p.key, "kind": "coin", "asset": "", "amount": "1000"});
+        for (id, st, acct) in [("o1", "open", Some("acct2")), ("o2", "open", None), ("o3", "cancelled", None)] {
+            let mut o = json!({"id": id, "give": leg, "get": leg, "status": st, "created": 1, "own": {"keys": {}}});
+            if let Some(a) = acct {
+                o["account"] = json!(a);
+            }
+            put(node, "sorder", &o);
+        }
+        let all = own_orders_all(node);
+        let ids: Vec<&str> = all.iter().map(|o| o["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["o1", "o2"]);
+        assert_eq!((all[0]["account"].as_str(), all[1]["account"].as_str()), (Some("acct2"), Some(node.app.active_account().as_str())));
+        assert!(all.iter().all(|o| o["venue"] == "swap" && o.get("own").is_none()));
     }
 }

@@ -457,9 +457,26 @@ fn mine(node: &Node) -> Value {
         .filter(|o| ours.contains(&o.address))
         .map(|o| json!({"order": o.txid, "address": o.address, "give": {"asset": o.sale_property, "amount": o.sale_amount},
                         "get": {"asset": o.want_property, "amount": o.want_amount}, "pending": o.pending,
-                        "taking": pool.taking.get(&o.txid).copied().unwrap_or(0), "status": "open"}))
+                        "taking": pool.taking.get(&o.txid).copied().unwrap_or(0), "status": "open",
+                        "venue": "ledger", "chain": node.params.key, "account": node.app.active_account()}))
         .collect();
-    json!({"orders": mine, "swaps": [], "listings": [], "offers": []})
+    // Every other open order of this arcade's, on every market and chain, whatever account placed it (2026-12-19:
+    // "see exactly what orders they have posted so they can later cancel them"): the swap orders (any leg for any
+    // leg) and the DigiDollar orders, each with its venue, chain, account and when it was placed. Before, an order
+    // showed only on its own market's book.
+    let swaps: Vec<Value> = crate::swaps::own_orders_all(node);
+    let dd: Vec<Value> = crate::ddmarket::orders(node, None, false)
+        .iter()
+        .map(|o| {
+            let mut v = crate::ddmarket::public(o);
+            v["venue"] = json!("dd");
+            v["created"] = o["created"].clone();
+            v["account"] = json!(o["account"].as_str().unwrap_or(""));
+            v["filled"] = json!(o["cents"].as_i64().unwrap_or(0) - o["left"].as_i64().unwrap_or(0));
+            v
+        })
+        .collect();
+    json!({"orders": mine, "swaps": swaps, "dd": dd, "listings": [], "offers": []})
 }
 
 /// What this wallet can pay with, per market: the home coin and tokens (free units), and on an installed
