@@ -606,15 +606,17 @@ fn chain_holdings(node: &Node, p: &'static arcade_chain::params::ChainParams) ->
     // Every address kind of the account in use (crate::swaps::account_coins: Legacy, SegWit, Taproot), what a swap
     // order on it can spend; the Legacy key's own addresses alone when that can't be read.
     let ac = crate::swaps::account_coins(node, p, &node.app.active_account()).ok();
-    let (sum, addrs): (u64, Vec<String>) = match &ac {
-        Some(ac) => (ac.coins.iter().map(|u| u.value).sum(), ac.scripts.iter().map(|(a, _)| a.clone()).collect()),
-        None => (crate::swaps::coins(node, p, &pk).iter().map(|u| u.value).sum(), crate::coinsend::key_scripts(p, &pk).into_iter().map(|(a, _)| a).collect()),
+    let sum: u64 = match &ac {
+        Some(ac) => ac.coins.iter().map(|u| u.value).sum(),
+        None => crate::swaps::coins(node, p, &pk).iter().map(|u| u.value).sum(),
     };
     out.push(json!({"network": p.key, "kind": "coin", "asset": unit, "name": unit, "amount": sum}));
     let tokens_here = node.extra.lock().unwrap().get(p.key).is_some_and(|r| r.indexes.iter().any(|i| i == "tokens"));
     if tokens_here {
         let mut ticks: std::collections::BTreeMap<String, u128> = Default::default();
-        for a in addrs {
+        // Tokens on the swap key's own addresses only: a token lock writes its transfer note from there, so tokens
+        // on another kind or tag slot can't be sold by a swap (review of PR 182). Coins above count every kind.
+        for a in crate::coinsend::key_scripts(p, &pk).into_iter().map(|(a, _)| a) {
             for (tick, overall, transferable) in arcade_ledger::tokens::balances(&node.chain, p.chain_no, &a) {
                 let free = overall.parse::<u128>().unwrap_or(0).saturating_sub(transferable.parse::<u128>().unwrap_or(0));
                 *ticks.entry(tick).or_default() += free;
@@ -725,7 +727,12 @@ pub fn route(node: &Node, path: &str, q: &Map<String, Value>) -> Option<(u16, St
             None => (404, json!({"error": "no such token"}).to_string()),
         }),
         ["market", name] => Some(match read(node, name, q) {
-            Ok(v) => (200, json!({"ok": true, "result": v}).to_string()),
+            Ok(mut v) => {
+                if *name == "mine" {
+                    page_accounts(node, &mut v);
+                }
+                (200, json!({"ok": true, "result": v}).to_string())
+            }
             Err(e) => (400, json!({"ok": false, "error": e}).to_string()),
         }),
         // The ord marketplace (ordmarket.rs): collections, pieces, and the book's ord asks and bids.
@@ -734,6 +741,22 @@ pub fn route(node: &Node, path: &str, q: &Map<String, Value>) -> Option<(u16, St
             Err(e) => (400, json!({"ok": false, "error": e}).to_string()),
         }),
         _ => None,
+    }
+}
+
+/// market.mine as a page on this computer reads it (/r/market/mine, an inscription included): the account in use keeps
+/// its id, every other account's order says only "other". The ids are @handles, and a page must not learn which
+/// handles share this arcade (review of PR 182). The socket API and the desktop keep the ids.
+fn page_accounts(node: &Node, v: &mut Value) {
+    let active = node.app.active_account();
+    for list in ["orders", "swaps", "dd"] {
+        if let Some(a) = v.get_mut(list).and_then(|l| l.as_array_mut()) {
+            for o in a {
+                if o.get("account").and_then(|x| x.as_str()).is_some_and(|x| x != active) {
+                    o["account"] = json!("other");
+                }
+            }
+        }
     }
 }
 

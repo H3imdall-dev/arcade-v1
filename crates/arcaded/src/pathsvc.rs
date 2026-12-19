@@ -720,10 +720,12 @@ fn move_on(node: &Node, p: &'static ChainParams, address: &str, broadcast: bool)
     let mut first: Vec<Utxo> = s.carried.clone();
     first.extend(s.free.iter().cloned());
     let mut keys = vec![f.key];
-    // The wallet's own plain coins, offered only if the old address's can't pay (build_keys takes them last).
+    // The wallet's own plain coins, offered only if the old address's can't pay (build_keys takes them last), and
+    // only for carried coins: an address holding just tokens and their kept coin would otherwise stay on the list
+    // and cost a fee on every Move, the wallet's coins going in and its change coming back (review of PR 184).
     let mut extra: Vec<Utxo> = Vec::new();
     let free_sum: u64 = s.free.iter().map(|u| u.value).sum();
-    if !s.carried.is_empty() || kept > 0 {
+    if !s.carried.is_empty() {
         let probe = crate::swaps::build_keys(node, p, &keys, first.clone(), Vec::new(), outs.clone(), &to_script);
         if probe.is_err() {
             if let Ok(Some(own)) = crate::coinsend::own_spend(node, p, None, None, true, |sc| Ok(crate::ordsafe::keep_free(node, p, crate::swaps::script_coins(node, p, sc, &[]))))
@@ -742,6 +744,10 @@ fn move_on(node: &Node, p: &'static ChainParams, address: &str, broadcast: bool)
     })?;
     if tx.outputs.is_empty() || outs.is_empty() && tx.outputs.len() != 1 {
         return Err(format!("{address} holds less than the fee and dust: nothing to move"));
+    }
+    if s.carried.is_empty() && !tx.outputs.iter().any(|o| o.script_pubkey == to_script) {
+        // Only the kept coin would come back to the old address: a fee for nothing.
+        return Err(format!("{address} holds tokens, so a coin of {kept} smallest units stays there for their transfers, and what is beside it is under the fee and dust: nothing to move"));
     }
     // What makes the move safe: input i is carried coin i, and output i its whole value, to the new address.
     for (i, u) in s.carried.iter().enumerate() {
