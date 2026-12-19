@@ -286,6 +286,25 @@ const ORD_LAG: u64 = crate::chains::INDEX_BEHIND as u64;
 /// How long explorer.address waits for that list before answering with this arcade's own.
 const ORD_MESH_WAIT_MS: u64 = 4000;
 
+/// What explorer.address takes from an arcade keeping an index this arcade doesn't keep, by index: its fields of
+/// the answer. The ord part carries the Wallet's split lists too (`split`: NFTs in `inscriptions`, the rest in
+/// `other_inscriptions`, with their counts): without them a wallet on an arcade not keeping the ord index showed
+/// the NFTs and an always empty Other inscriptions (2026-12-19, DigiByte and DGB testnet mints). Test
+/// `an_address_lists_all_it_holds_a_page_at_a_time`.
+const ADDRESS_MESH_PARTS: [(&str, &[&str]); 6] = [
+    ("addresses", &["balance", "tx_count", "history"]),
+    (
+        "ord",
+        &["inscriptions", "inscription_count", "other_inscriptions", "other_count", "inscription_counts", "split", "ord_indexed_to", "ord_tip", "ord_start"],
+    ),
+    ("tokens", &["tokens", "ord_indexed_to", "ord_tip", "ord_start"]),
+    ("ledger", &["ledger_tokens", "ledger_inscriptions", "ledger_inscription_count"]),
+    // Dunes (Dogecoin, docs/DUNES.md): balances from an arcade keeping the index.
+    ("dunes", &["dunes", "dunes_indexed_to", "dunes_tip", "dunes_start"]),
+    // Names (the Wallet's Names): the claims it holds, from an arcade keeping the names index.
+    ("names", &["names"]),
+];
+
 /// explorer.address with the dunes index kept here but still catching up (docs/DUNES.md): the dune
 /// balances come from an arcade on the mesh whose dunes index has read further (`dunes_mesh` {indexed_to, tip},
 /// `mesh_parts.dunes`), waited on for at most [`ORD_MESH_WAIT_MS`]. An arcade that doesn't know dunes gives no
@@ -887,17 +906,7 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             if cmd == "explorer.address" && v.is_object() {
                 // What this arcade doesn't keep for the address, from an arcade that keeps it:
                 // its balance and history, NFTs, tokens, and arcade ledger holdings.
-                let parts: [(&str, &[&str]); 6] = [
-                    ("addresses", &["balance", "tx_count", "history"]),
-                    ("ord", &["inscriptions", "inscription_count", "ord_indexed_to", "ord_tip", "ord_start"]),
-                    ("tokens", &["tokens", "ord_indexed_to", "ord_tip", "ord_start"]),
-                    ("ledger", &["ledger_tokens", "ledger_inscriptions", "ledger_inscription_count"]),
-                    // Dunes (Dogecoin, docs/DUNES.md): balances from an arcade keeping the index.
-                    ("dunes", &["dunes", "dunes_indexed_to", "dunes_tip", "dunes_start"]),
-                    // Names (the Wallet's Names): the claims it holds, from an arcade keeping the names index.
-                    ("names", &["names"]),
-                ];
-                for (ix, keys) in parts {
+                for (ix, keys) in ADDRESS_MESH_PARTS {
                     if ix == "dunes" && p.key != "doge" {
                         continue;
                     }
@@ -928,10 +937,10 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                 // A part whose index is being built here and that no arcade answered after all (the keeper is listed
                 // but didn't answer in time): as far as this arcade has read, as before PR 111, instead of a pane
                 // saying the index isn't here.
-                let unfilled: Vec<&str> = parts.iter().filter(|(ix, keys)| v.get(keys[0]).is_none() && answered_here(node, p, ix).is_err()).map(|(ix, _)| *ix).collect();
+                let unfilled: Vec<&str> = ADDRESS_MESH_PARTS.iter().filter(|(ix, keys)| v.get(keys[0]).is_none() && answered_here(node, p, ix).is_err()).map(|(ix, _)| *ix).collect();
                 if !unfilled.is_empty() {
                     if let Ok(r) = as_far_as_read(|| handle_here(node, cmd, req, img_links)) {
-                        for (ix, keys) in parts {
+                        for (ix, keys) in ADDRESS_MESH_PARTS {
                             if unfilled.contains(&ix) {
                                 for k in keys {
                                     if v[*k].is_null() && !r[*k].is_null() {
@@ -3292,6 +3301,13 @@ mod tests {
         assert_eq!(two["inscription_count"], 4);
         // How far the ord index has read rides along, so a wallet can tell "none" from "not read yet".
         assert!(lean.get("ord_indexed_to").is_some() && lean["ord_tip"].as_u64().is_some() && lean.get("ord_start").is_some());
+        // Every field a split answer's ord part sets is one an arcade not keeping the ord index takes over the mesh.
+        let ord: &[&str] = ADDRESS_MESH_PARTS.iter().find(|(ix, _)| *ix == "ord").unwrap().1;
+        for k in ["inscriptions", "inscription_count", "other_inscriptions", "other_count", "inscription_counts", "split", "ord_indexed_to", "ord_tip", "ord_start"] {
+            assert!(split.get(k).is_some(), "a split answer has {k}");
+            assert!(ord.contains(&k), "the ord mesh part carries {k}");
+        }
+        assert!(lean.get("other_inscriptions").is_none(), "an unsplit answer leaves the split lists out");
     }
 
     #[test]
