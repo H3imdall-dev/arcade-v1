@@ -300,7 +300,8 @@ pub fn for_restore(node: &Node, phrase: &str, asked: Option<Paths>) -> Result<(P
 }
 
 /// `wallet.paths {check?}`: the active account's scheme and what other wallets need; with `check`, what the chains
-/// read here point at now (`detected`), and `differs` when that is the other scheme (Options offers the switch).
+/// read here point at now (`detected`), and `differs` when that is the other scheme (Wallet offers the switch); also
+/// each coin's first address under both schemes (`coins`) and what stands in the way of a switch (`blockers`).
 pub fn status(node: &Node, check: bool) -> R {
     let paths = node.app.paths().map_err(|e| e.to_string())?;
     let mut out = json!({"paths": paths.id(), "paths_note": other_wallets_note(paths), "has_wallet": node.app.has_wallet().unwrap_or(false),
@@ -310,6 +311,8 @@ pub fn status(node: &Node, check: bool) -> R {
         let (found, ev) = detect(node, &phrase)?;
         out["differs"] = json!(found.is_some_and(|f| f != paths));
         out["detected"] = ev;
+        out["coins"] = coins_both(node)?;
+        out["blockers"] = json!(blockers(node)?.iter().map(|b| json!({"kind": b.kind, "what": b.what, "todo": b.todo})).collect::<Vec<_>>());
     }
     Ok(out)
 }
@@ -325,35 +328,68 @@ pub fn status(node: &Node, check: bool) -> R {
 /// An @tag already held on such a chain is refused by the switch itself (arcade_app::AppDb::set_paths, inside its one
 /// write); it is named here too, so the owner hears of everything at once.
 fn switch_blocked(node: &Node) -> Result<Option<String>, String> {
+    let open = blockers(node)?;
+    if open.is_empty() {
+        return Ok(None);
+    }
+    let open: Vec<String> = open.iter().map(|b| format!("{} ({})", b.what, b.todo)).collect();
+    Ok(Some(format!("not switched: this account still has {}. Their keys are this scheme's: after a switch they could not be signed for. Nothing was changed", open.join("; "))))
+}
+
+/// One thing in the way of a switch ([`switch_blocked`]): its kind (swap, order, dd_order, claim, tag), what it is and
+/// what to do about it, in words. `wallet.paths` lists them so Wallet can show a checklist before the switch is asked.
+struct Blocker {
+    kind: &'static str,
+    what: String,
+    todo: &'static str,
+}
+
+fn blockers(node: &Node) -> Result<Vec<Blocker>, String> {
     let account = node.app.active_account();
-    let mut open: Vec<String> = Vec::new();
+    let mut open: Vec<Blocker> = Vec::new();
     let n = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let (swaps, orders) = crate::swaps::open_for(node, &account);
     if swaps > 0 {
-        open.push(format!("{} (it finishes or is refunded by itself: see Swaps)", n(swaps, "swap still running", "swaps still running")));
+        open.push(Blocker { kind: "swap", what: n(swaps, "swap still running", "swaps still running"), todo: "it finishes or is refunded by itself: see Swaps" });
     }
     if orders > 0 {
-        open.push(format!("{} (cancel it, or wait until it is taken and finished)", n(orders, "open swap order", "open swap orders")));
+        open.push(Blocker { kind: "order", what: n(orders, "open swap order", "open swap orders"), todo: "cancel it, or wait until it is taken and finished" });
     }
     let dd = crate::ddmarket::orders(node, None, false).iter().filter(|o| o["account"].as_str().is_none_or(|a| a == account)).count();
     if dd > 0 {
-        open.push(format!("{} (cancel it, or wait until it is filled)", n(dd, "open DigiDollar order", "open DigiDollar orders")));
+        open.push(Blocker { kind: "dd_order", what: n(dd, "open DigiDollar order", "open DigiDollar orders"), todo: "cancel it, or wait until it is filled" });
     }
     // Claims are kept per arcade and signed by the account in use (crate::claims::advance_one).
     for c in node.app.claims().map_err(|e| e.to_string())? {
         if matches!(c.status, arcade_app::ClaimStatus::Checking | arcade_app::ClaimStatus::Funding | arcade_app::ClaimStatus::Sent) && arcade_app::schemes_differ(c.chain) {
             let on = arcade_chain::params::ALL_CHAINS.iter().find(|p| p.chain_no == c.chain).map_or("another chain", |p| p.name);
-            open.push(format!("the claim for @{} on {on} (wait until it is confirmed or has failed)", c.tag));
+            open.push(Blocker { kind: "claim", what: format!("the claim for @{} on {on}", c.tag), todo: "wait until it is confirmed or has failed" });
         }
     }
     for (chain, tag) in node.app.tags_on_differing_chains().map_err(|e| e.to_string())? {
         let on = arcade_chain::params::ALL_CHAINS.iter().find(|p| p.chain_no == chain).map_or("another chain", |p| p.name);
-        open.push(format!("@{tag} held on {on}, where the two schemes give different keys (this wallet would no longer hold its key)"));
+        open.push(Blocker {
+            kind: "tag",
+            what: format!("@{tag} held on {on}, where the two schemes give different keys"),
+            todo: "this wallet would no longer hold its key: keep this scheme while you hold it",
+        });
     }
-    if open.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(format!("not switched: this account still has {}. Their keys are this scheme's: after a switch they could not be signed for. Nothing was changed", open.join("; "))))
+    Ok(open)
+}
+
+/// Per mainnet coin, this account's first address under each scheme and whether a switch changes it (Wallet's Address
+/// type table): every coin, so the owner sees which stay the same as well as which change.
+fn coins_both(node: &Node) -> Result<Value, String> {
+    let (seed, paths) = seed(node)?;
+    let rows: Vec<Value> = arcade_chain::params::ALL_CHAINS
+        .iter()
+        .filter(|p| p.bip44_coin_type != 1 || p.slip44_coin_type != 1)
+        .map(|p| {
+            json!({"key": p.key, "name": p.name, "changes": p.bip44_coin_type != p.slip44_coin_type,
+                   "now": first_address(&seed[..], p, paths), "other": first_address(&seed[..], p, paths.other())})
+        })
+        .collect();
+    Ok(json!(rows))
 }
 
 /// `wallet.paths_set {paths}`: switch the active account to the other scheme (the same words; the other scheme's
@@ -678,6 +714,33 @@ mod tests {
         assert!(set(node, Paths::Shared).unwrap_err().contains("1 swap still running"));
         // Asking for the scheme it has is not a switch: nothing to refuse.
         assert_eq!(set(node, Paths::Standard).unwrap()["changed"], false);
+    }
+
+    /// Wallet's Address type table and switch checklist (`wallet.paths {check}`): every mainnet coin with its address
+    /// now and under the other scheme, marked where they differ (test chains left out); what is in the way as a list
+    /// with its kind; and after a switch the table turns round.
+    #[test]
+    fn the_address_type_table_and_checklist() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        node.app.create_wallet_with(Some(ABOUT), Paths::Shared).unwrap();
+        let rows = coins_both(node).unwrap();
+        let row = |rows: &Value, k: &str| rows.as_array().unwrap().iter().find(|r| r["key"] == k).cloned().unwrap_or_else(|| panic!("{k} listed"));
+        let ltc = row(&rows, "ltc");
+        assert_eq!((ltc["changes"].as_bool(), ltc["now"].as_str()), (Some(true), Some(ltc_address(node).as_str())));
+        assert_ne!(ltc["now"], ltc["other"]);
+        let doge = row(&rows, "doge");
+        assert_eq!((doge["changes"].as_bool(), &doge["now"]), (Some(false), &doge["other"]));
+        assert!(rows.as_array().unwrap().iter().all(|r| r["key"] != "dgbtest" && r["key"] != "peptest"), "test chains are left out: {rows}");
+        assert!(blockers(node).unwrap().is_empty());
+        meta(node, "ddorder:d1", Some(json!({"id": "d1", "account": "", "status": "open", "chain": "dgb"})));
+        let b = blockers(node).unwrap();
+        assert_eq!((b.len(), b[0].kind, b[0].what.as_str()), (1, "dd_order", "1 open DigiDollar order"));
+        assert!(set(node, Paths::Standard).unwrap_err().contains("1 open DigiDollar order (cancel it, or wait until it is filled)"), "the refusal still names it");
+        meta(node, "ddorder:d1", Some(json!({"id": "d1", "account": "", "status": "closed", "chain": "dgb"})));
+        set(node, Paths::Standard).unwrap();
+        let after = row(&coins_both(node).unwrap(), "ltc");
+        assert_eq!((&after["now"], &after["other"]), (&ltc["other"], &ltc["now"]));
     }
 
     /// History at one scheme's addresses names that scheme only when the other side is known to be empty: the wallet
