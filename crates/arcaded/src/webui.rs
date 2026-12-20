@@ -136,4 +136,31 @@ mod tests {
         missing.dedup();
         assert!(missing.is_empty(), "add to commands.rs: {missing:?}");
     }
+
+    /// The Terminal (2026-12-19) is in the window the app and /ui/ both show, opened from the View menu (a theme's
+    /// menu bar), Options and Ctrl+`, never from the tab bar; it reads every command from rpc.help, quotes a send
+    /// first (send: false) and signs only after yes, with one client_ref, and asks before sign, danger and secret.
+    #[test]
+    fn terminal_runs_every_command_and_asks_before_spending() {
+        let html = String::from_utf8_lossy(file("index.html").unwrap().1).into_owned();
+        let js = String::from_utf8_lossy(file("terminal.js").expect("terminal.js is served").1).into_owned();
+        let theme = String::from_utf8_lossy(file("theme.js").unwrap().1).into_owned();
+        assert!(html.contains("<script src=\"terminal.js\"></script>") && html.contains("<section id=\"terminal\" class=\"tab\">"));
+        assert!(html.contains("<button data-tab=\"terminal\" hidden>"), "a screen, but not on the tab bar");
+        assert!(html.contains("id=\"o-terminal\""), "Options opens it in the default look (no menu bar there)");
+        assert!(theme.contains("VIEW_ONLY = new Set([\"terminal\"])") && theme.contains("[\"Terminal\", () =>"), "in the View menu, not Go or the toolbar");
+        assert!(js.contains("api(\"rpc.help\")"), "the commands come from the one table");
+        let quote = js.find("api(c.method, { ...args, send: false })").expect("a send is built and shown first");
+        let asked = js.find("ask(`Sign and send this").expect("then asked");
+        let sent = js.find("const a = { ...args, send: true }").expect("then sent");
+        assert!(quote < asked && asked < sent);
+        assert!(js.contains("a.client_ref = clientRef()"), "one client_ref per send: a retry never signs twice");
+        assert!(js.contains("c.confirm === \"sign\" || c.confirm === \"danger\" || c.confirm === \"secret\""));
+        assert!(js.contains("c.confirm === \"secret\") || SECRET_WORDS.test(line)) return;"), "secrets never kept in the history");
+        // what the window's Terminal asks is what the table says
+        for (n, c) in [("wallet.send", "quote"), ("a.tip", "sign"), ("chains.remove", "danger"), ("wallet.phrase", "secret")] {
+            assert_eq!(crate::commands::confirm_of(crate::commands::find(n).unwrap()), c, "{n}");
+        }
+    }
+
 }

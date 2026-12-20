@@ -36,7 +36,8 @@ curl -s -u "$(cat <home>/.cookie)" -X POST http://127.0.0.1:8420/rpc \
 
 Named parameters only (`params` is an object). Batches work. Errors: `-32700` parse, `-32600` bad
 request, `-32601` unknown method, `-32602` bad params, `-32000` the command's own error (message says why).
-`rpc.help` lists every method; `{"method": "tx.wait"}` or `{"prefix": "tx."}` lists only those.
+`rpc.help` lists every method; `{"method": "tx.wait"}` or `{"prefix": "tx."}` lists only those. Each row also says its
+`area` and `confirm` (what the Terminal asks first: docs/TERMINAL.md).
 
 ## Web API
 
@@ -510,7 +511,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 
 | method | route | needs | params | what |
 |---|---|---|---|---|
-| `rpc.help` | `/api/v1/rpc/help` | public | method?, prefix? | Every command, its parameters and what it needs. method (one exact command name) or prefix (the start of command names, e.g. tx. or ledger.item) answers only the matching ones. |
+| `rpc.help` | `/api/v1/rpc/help` | public | method?, prefix? | Every command, its parameters and what it needs. method (one exact command name) or prefix (the start of command names, e.g. tx. or ledger.item) answers only the matching ones. Each also says its area (how help groups commands: the Terminal, arcade help) and confirm (what the Terminal and arcade call ask before running it: quote, sign, danger, secret, or empty for nothing) |
 | `arc.status` | `/api/v1/arc/status` | public | — | The ARCADE chain run here: height, tip, rules {now, known, protocol, update_needed, outdated_peers}, the pool, storage weights, owners, genesis earners and this arcade's pay (all from the chain). {on: false} when it doesn't run here. |
 | `rpc.info` | `/api/v1/rpc/info` | local | — | Where the RPC and the web API are, and the cookie file. |
 | `rpc.openapi` | `/api/v1/rpc/openapi` | public | prefix? | The OpenAPI 3.1 document of the web API (also GET /api/v1/openapi.json): every command, its typed parameters and result shape. prefix (the start of command names, e.g. tx. or ledger.item) keeps only those commands' paths; components stay whole. |
