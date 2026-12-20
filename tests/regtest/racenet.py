@@ -142,22 +142,22 @@ def main():
     sp = os.path.join(WORK, "settings.json")
     json.dump(settings, open(sp, "w"))
     start("A", settings=sp, env=ENV_1)
+    check("unset, it is on at the balanced CPU level", call("A", "arc.race")["on"] is True)
     call("A", "chains.add", key="arctest")
     for n in "BC":
         start(n, peer="A", settings=sp, env=ENV_1)
+        if n == "B":
+            call("B", "cpu.set", level="low")
+            check("and off at low", call("B", "arc.race")["on"] is False)
+            call("B", "cpu.set", level="balanced")
+        # turned off before the chain is added, so it never starts a proof
+        call(n, "arc.race", on=False)
         call(n, "chains.add", key="arctest")
 
     print("1. Only A races", flush=True)
-    check("unset, it is on at the balanced CPU level", all(call(n, "arc.race")["on"] is True for n in "ABC"))
-    call("B", "cpu.set", level="low")
-    check("and off at low", call("B", "arc.race")["on"] is False)
-    check("arc.status shows it", call("B", "arc.status")["race"]["on"] is False)
-    call("B", "cpu.set", level="balanced")
-    for n in "BC":
-        call(n, "arc.race", on=False)
     check("B and C turned it off", all(call(n, "arc.race")["on"] is False for n in "BC"))
-    call("A", "arc.race", on=True)
-    check("A turned it on", call("A", "arc.race")["on"] is True)
+    check("arc.status shows it", call("B", "arc.status")["race"]["on"] is False)
+    check("A's is on", call("A", "arc.race")["on"] is True)
     seen = {"B": 0, "C": 0}
 
     def moved():
