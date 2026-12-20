@@ -1070,6 +1070,8 @@ nav button .nav-dot { display: inline-block; width: 8px; height: 8px; border-rad
 #inscribe .insc-guide-row { display: grid; grid-template-columns: 150px 1fr; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line, rgba(127,127,127,.2)); }
 #inscribe .insc-guide-row p { margin: 0; }
 #inscribe .insc-reused { opacity: .75; }
+#inscribe .insc-again { margin: 10px 0; padding: 8px 10px; border: 1px dashed var(--line, #888); border-radius: 6px; }
+#inscribe .insc-again .insc-steps li { margin: 4px 0; }
 @media (max-width: 640px) { #inscribe .insc-guide-row { grid-template-columns: 1fr; gap: 2px; } }
 /* Inscribe builders (2026-12-07): collection, website/app, library, token, and the step list of a job. */
 /* A box with its Check button beside it. */
