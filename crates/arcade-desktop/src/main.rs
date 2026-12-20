@@ -29,7 +29,7 @@ const APP_WINDOW_COMMANDS: &[&str] = &[
     "mute.add", "mute.remove", "start.status",
     // arcade.social (A:// reacts, replies and tips on any transaction): reads, and writes behind the app's Feed switch.
     "a.follow", "a.react", "a.reactions", "a.replies", "a.reply", "a.tip", "a.unfollow",
-    "group.add", "group.app_list", "group.app_read", "group.create", "group.leave", "group.open", "group.say", "group.seal",
+    "group.add", "group.app_list", "group.app_read", "group.create", "group.leave", "group.open", "group.remove", "group.say", "group.seal",
     "inscribe", "inscribe.estimate", "prize.claim", "prize.seed",
     // arcade.mine (the Mine app, 2026-11-28): reads are free; start, stop and staking go out only after a yes on the
     // window's card. Left out until 2026-12-07, so the Mine app in its own window got "not one of its doors" for all.
