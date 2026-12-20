@@ -51,12 +51,18 @@
     if (any) outw.push(cur);
     return outw;
   }
-  // "1.5PEP" -> 150000000 (8 decimals, exact), or null.
-  function coinAmount(s) {
+  // "1.5PEP" -> 150000000 (8 decimals, exact), or null. With a chain, the unit must be that chain's ticker or key
+  // (1.5PEP on pep or peptest, 2ARCADE on arctest); a unit that names another coin is an error, never converted.
+  const tickerOf = (ch) => String((typeof TICKERS !== "undefined" && TICKERS[ch]) || "").toLowerCase();
+  function coinAmount(s, chain) {
     const m = /^\s*(\d*)(?:\.(\d*))?\s*([A-Za-z]+)\s*$/.exec(s);
     if (!m || (!m[1] && !m[2])) return null;
     const unit = m[3].toLowerCase();
-    if (!chainKeys().includes(unit) && !["arcade", "arcadetest", "coin", "coins"].includes(unit)) return null;
+    if (chain !== undefined) {
+      if (!chain) throw new Error(`a coin amount (${s}) needs chain= (or the chain key first)`);
+      const ok = [chain, tickerOf(chain), chain.replace(/test$/, ""), ...(chain.startsWith("arc") ? ["arcade"] : [])].filter(Boolean);
+      if (!ok.includes(unit)) throw new Error(`${s} is not ${chain}'s coin (${tickerOf(chain) || chain})`);
+    }
     const frac = m[2] || "";
     if (frac.length > 8) return null;
     const n = BigInt(m[1] || "0") * 100000000n + BigInt((frac + "00000000").slice(0, 8));
@@ -66,7 +72,7 @@
     const types = String(ty || "string").split("|");
     const b = { true: true, yes: true, on: true, 1: true, false: false, no: false, off: false, 0: false }[s.toLowerCase()];
     if (types.includes("boolean") && b !== undefined) return b;
-    if (types.includes("integer")) { if (/^-?\d+$/.test(s)) return Number(s); const c = coinAmount(s); if (c !== null) return c; }
+    if (types.includes("integer") && /^-?\d+$/.test(s)) { const n = Number(s); if (!Number.isSafeInteger(n)) throw new Error(`${s} is too large`); return n; }
     if (types.includes("number") && s.trim() !== "" && !isNaN(Number(s))) return Number(s);
     if (types.includes("array") || types.includes("object")) {
       if (/^[[{]/.test(s)) { try { return JSON.parse(s); } catch { throw new Error(`${s} is not valid JSON`); } }
@@ -96,6 +102,12 @@
     if (bare.length && of("chain") && !("chain" in args) && chainKeys().includes(bare[0])) { args.chain = bare.shift(); order = order.filter((p) => p.name !== "chain"); }
     if (bare.length > order.length) throw new Error(`${c.method} takes ${order.length} bare value${order.length === 1 ? "" : "s"} here, not ${bare.length} (help ${c.method})`);
     bare.forEach((v, i) => { const p = order[i]; try { args[p.name] = valueOf(v, p.type); } catch (e) { throw new Error(`${p.name}: ${e.message}`); } });
+    // a coin amount (rpc.help schema coin: the chain's own coin in satoshis): 1.5PEP, once the chain is known
+    for (const p of schema) if (p.coin && typeof args[p.name] === "string" && !/^\d+$/.test(args[p.name])) {
+      const n = coinAmount(args[p.name], typeof args.chain === "string" ? args.chain : null);
+      if (n === null) throw new Error(`${p.name}: ${args[p.name]} is not an amount (satoshis, or coins with the ticker: 1.5PEP)`);
+      args[p.name] = n;
+    }
     const missing = schema.filter((p) => p.required === true && !(p.name in args)).map((p) => p.name);
     if (missing.length) throw new Error(`${c.method} needs ${missing.join(", ")} (help ${c.method})`);
     return args;
@@ -112,7 +124,7 @@
     if (typeof v === "object") return "{…}";
     return String(v);
   }
-  function readable(v, depth = 0, chain = null) {
+  function readable(v, depth = 0, chain = null, coinAmt = false) {
     const pad = "  ".repeat(depth);
     if (v === null || v === undefined) return pad + "(nothing)\n";
     if (Array.isArray(v)) {
@@ -139,12 +151,12 @@
       let s = "";
       for (const k of ks) {
         const x = v[k];
-        if (x && typeof x === "object" && !Array.isArray(x) && Object.keys(x).length && depth < 3) s += `${pad}${k}:\n` + readable(x, depth + 1, ch);
-        else if (Array.isArray(x) && x.some((y) => y && typeof y === "object") && depth < 3) s += `${pad}${k}: (${x.length})\n` + readable(x, depth + 1, ch);
+        if (x && typeof x === "object" && !Array.isArray(x) && Object.keys(x).length && depth < 3) s += `${pad}${k}:\n` + readable(x, depth + 1, ch, coinAmt);
+        else if (Array.isArray(x) && x.some((y) => y && typeof y === "object") && depth < 3) s += `${pad}${k}: (${x.length})\n` + readable(x, depth + 1, ch, coinAmt);
         else {
           let t = typeof x === "string" ? x : cell(x);
           // satoshis also in coins, where the answer says its chain (the quote before a send)
-          if (ch && COINISH.has(k) && Number.isInteger(x)) t += `  (${coinNum(x)} ${TICKERS[ch] || ch})`;
+          if (ch && COINISH.has(k) && (coinAmt || !["amount", "value", "total", "sum"].includes(k)) && Number.isInteger(x)) t += `  (${coinNum(x)} ${TICKERS[ch] || ch})`;
           s += `${pad}${k.padEnd(w)}  ${t}\n`;
         }
       }
@@ -226,21 +238,28 @@
   }
   const clientRef = () => "term-" + Date.now().toString(16) + "-" + Math.random().toString(16).slice(2, 10);
   const shown = (a) => Object.entries(a).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`).join(" ");
-  const show = (v, json, chain) => block(json ? JSON.stringify(v, null, 2) : readable(v, 0, chain), Array.isArray(v) && !json ? "tbl" : "");
+  const show = (v, json, chain, coinAmt) => block(json ? JSON.stringify(v, null, 2) : readable(v, 0, chain, coinAmt), Array.isArray(v) && !json ? "tbl" : "");
 
   async function runCommand(c, words, json) {
     const args = buildArgs(c, words);
     const takes = (k) => (c.schema || []).some((p) => p.name === k);
     const chain = typeof args.chain === "string" ? args.chain : null;
+    const coinAmt = (c.schema || []).some((p) => p.coin);
+    // a send's client_ref, shown before it goes: if the answer doesn't come (a timeout), the same ref tells whether it went
+    const sending = async (a) => {
+      if (a.client_ref) print(`client_ref ${a.client_ref} (if no answer comes: tx.status client_ref=${a.client_ref}; repeating the line makes a new one)`, "dim");
+      try { return await api(c.method, a); }
+      catch (e) { if (a.client_ref) e.message = `${e.message || e}\nIt may still have gone through: tx.status client_ref=${a.client_ref} (or run ${c.method} again with client_ref=${a.client_ref}: it never pays twice).`; throw e; }
+    };
     if (c.confirm === "quote") {
       const q = await api(c.method, { ...args, send: false });
       print("Built, not signed:", "dim");
-      show(q, json, chain || q?.chain);
+      show(q, json, chain || q?.chain, coinAmt);
       if (!(await ask(`Sign and send this (${c.method})?`))) { print("Not sent.", "warn"); return; }
       const a = { ...args, send: true };
       if (takes("client_ref") && !a.client_ref) a.client_ref = clientRef();
-      const r = await api(c.method, a);
-      show(r, json, chain || r?.chain);
+      const r = await sending(a);
+      show(r, json, chain || r?.chain, coinAmt);
       print(r?.txid ? `Sent: ${r.txid}` : "Done.", "ok");
       return;
     }
@@ -249,8 +268,9 @@
       const what = c.confirm === "secret" ? c.method : `${c.method} ${shown(args)}`;
       if (!(await ask(`${what} ${why}.`))) { print("Not done.", "warn"); return; }
       if (c.confirm === "sign" && takes("client_ref") && !args.client_ref) args.client_ref = clientRef();
+      if (c.confirm === "sign") { show(await sending(args), json, chain, coinAmt); return; }
     }
-    show(await api(c.method, args), json, chain);
+    show(await api(c.method, args), json, chain, coinAmt);
   }
 
   // --- the window, steered (view ...) -----------------------------------------------------------------------------
@@ -276,7 +296,7 @@
     ["view read [n]", "the shown tab's text (first n lines, 120)"],
     ["view buttons", "the shown tab's buttons, numbered"],
     ["view fields", "the shown tab's fields and their values"],
-    ["view click <n | #id | text>", "click a button (asked first for sends, removes, …)"],
+    ["view click <n | #id | text>", "click a button (asked first, every time)"],
     ["view fill <n | #id | label> <value>", "type into a field"],
     ["view scroll <top | bottom | #id>", "scroll the shown tab"],
     ["dock / undock", "the Terminal under the window, or as a tab"],
@@ -352,7 +372,8 @@
     if (sub === "click") {
       const q = rest.join(" "); if (!q) throw new Error("view click <n | #id | text>");
       const e = pickEl(buttons(), q, textOf); if (!e) throw new Error(`no button ${q} on this tab (view buttons)`);
-      if (RISKY.test(textOf(e)) && !(await ask(`Click "${textOf(e)}"?`))) return print("Not clicked.", "warn");
+      // Every click asks (a button may pay, show a key or remove something whatever its text says); RISKY ones say so.
+      if (!(await ask(`Click "${textOf(e)}"${e.id ? " (#" + e.id + ")" : ""} on ${onTab()}?${RISKY.test(textOf(e)) ? " It may spend, sign or remove something." : ""}`))) return print("Not clicked.", "warn");
       flash(e); e.click(); return print(`Clicked "${cut(textOf(e), 60)}".`, "ok");
     }
     if (sub === "fill") {
@@ -408,7 +429,7 @@
   $("t-clear").onclick = () => { out.replaceChildren(); inp.focus(); };
 
   // --- one line ----------------------------------------------------------------------------------------------------
-  const SECRET_WORDS = /\b(phrase|wif|words|secret|password|login|blob|signature|key)=/i;
+  const SECRET_WORDS = /\b(phrase|wif|words|secret|password|pass|pin|login|blob|signature|key|cred|qr|token|seed|mnemonic|priv\w*)=/i;
   async function run(line) {
     line = line.trim();
     if (!line || line.startsWith("#")) return true;
@@ -417,10 +438,14 @@
     try { words = tokenize(line); } catch (e) { print(e.message, "bad"); return false; }
     let json = jsonDefault;
     words = words.filter((w) => (w === "--json" ? ((json = true), false) : true));
+    if (words.some((w) => w === "--yes" || w === "-y")) { print("--yes is for the arcade command line; the window always asks.", "bad"); return false; }
     const [name, ...rest] = words;
     const keep = () => {
       const c = BY.get(name);
-      if ((c && c.confirm === "secret") || SECRET_WORDS.test(line)) return;
+      // Never kept: a secret command, a command that takes a secret (rpc.help schema secret) however it was typed,
+      // anything typed into a field (it may be a password), and any line that names a secret.
+      if ((c && (c.confirm === "secret" || (c.schema || []).some((p) => p.secret))) || SECRET_WORDS.test(line)) return;
+      if ((name === "view" || name === "open") && rest[0] === "fill") return;
       if (hist[hist.length - 1] !== line) { hist.push(line); if (hist.length > 500) hist = hist.slice(-500); store.set(HIST, hist); }
     };
     try {

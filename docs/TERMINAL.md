@@ -17,8 +17,10 @@ API (`rpc.help`): a command added to arcaded is in the Terminal at once.
     wallet.send pep @frog 1.5PEP                      bare, in the order `help wallet.send` lists them
 
 - A chain key typed first goes to `chain`.
-- Values follow each parameter's type: amounts in satoshis, or in coins with the chain's ticker (`1.5PEP`,
-  `2arcade`: 8 decimals, exact); `true/false/yes/no/on/off`; lists as JSON or `a,b,c`; quotes keep spaces.
+- Values follow each parameter's type: amounts in satoshis. Where `rpc.help` marks an amount `coin` (it is the
+  chain's own coin: wallet.send, borrow.send, a.tip, mweb.*, psbt.send, proposal.*), also in coins with that chain's
+  ticker (`1.5PEP` on pep, `2arcade` on arctest: 8 decimals, exact); the chain must be given and the ticker must be its
+  coin. A token's, dune's or app allowance's amount is always in its own units, never converted; `true/false/yes/no/on/off`; lists as JSON or `a,b,c`; quotes keep spaces.
 - `--json` shows the raw answer (`json on` makes it the default in the window); otherwise objects read as
   `key value` lines and lists as tables.
 - `help` lists the areas; `help <area>`, `help <command>`, `help <prefix>` (`help wallet.`), `help all`, `help view`.
@@ -36,7 +38,14 @@ API (`rpc.help`): a command added to arcaded is in the Terminal at once.
 | `danger` | it drops or changes something not easily undone (chains.remove, apps.uninstall, account.switch, update.now, …) | `yes` first |
 | `secret` | its arguments or answer hold secrets (wallet.phrase, wallet.create, wallet.link, …) | `yes` first; the line is never kept in the history |
 
-On the command line a script is never asked: it stops instead, unless `--yes` is given.
+A line is also kept out of the history when its command takes a parameter `rpc.help` marks `secret` (a phrase, key,
+login, pin, …), when it names one (`phrase=`, `wif=`, `pass=`, …), and for every `view fill`.
+
+Before a send or a signing command goes, its `client_ref` is shown. If no answer comes (a timeout), `tx.status
+client_ref=…` says whether it went, and running it again with that same `client_ref` never pays twice.
+
+On the command line a script is never asked: it stops instead, unless `arcade run --yes <file>` is given. A `--yes`
+written on a line of the file doesn't count. At the `arcade terminal` prompt the question is asked on the terminal.
 
 ## Steering the window (`view`)
 
@@ -52,7 +61,7 @@ On the command line a script is never asked: it stops instead, unless `--yes` is
 | `view look <theme or default>` | wear an installed theme (the window reloads) |
 | `view read [n]` | the shown tab's text |
 | `view buttons`, `view fields` | the shown tab's buttons and fields, numbered, with their ids |
-| `view click <n or #id or text>` | click a button (a send, remove, publish, … button is asked first) |
+| `view click <n or #id or text>` | click a button (always asked first: a button may pay or show a key whatever its text) |
 | `view fill <n or #id or label> <value>` | type into a field |
 | `view scroll <top or bottom or #id>` | scroll |
 | `dock`, `undock`, `close` | the Terminal under the window, as a tab, or away |

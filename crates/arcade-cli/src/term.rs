@@ -5,8 +5,8 @@
 //!   wallet.send to=@frog amount=1.5PEP chain=pep     named arguments (key=value)
 //!   wallet.send pep @frog 1.5PEP                      or bare, in the order help lists them (a chain key first goes to chain)
 //!
-//! Values are read by each parameter's type (rpc.help's schema): an amount may be written in coins with the chain's
-//! ticker (1.5PEP, 2arcade: 8 decimals) instead of satoshis; booleans as true/false/yes/no/on/off; lists as JSON or
+//! Values are read by each parameter's type (rpc.help's schema): an amount the schema marks `coin` (the chain's own coin
+//! in satoshis) may be written in coins with that chain's ticker (1.5PEP on pep, 2arcade on arctest: 8 decimals); booleans as true/false/yes/no/on/off; lists as JSON or
 //! a,b,c. Before a command that spends, signs, drops something or shows secrets (rpc.help's confirm) it asks:
 //! a send is built and shown first (send: false), then signed only after `yes` (--yes in a script).
 
@@ -71,12 +71,21 @@ pub fn tokenize(line: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The units a coin amount on `chain` may be written in: its key, its ticker (the key without "test"; ARCADE for arc).
+fn units_of(chain: &str) -> Vec<String> {
+    let mut v = vec![chain.to_string(), chain.trim_end_matches("test").to_string()];
+    if chain.starts_with("arc") {
+        v.extend(["arcade".to_string(), "arcadetest".to_string()]);
+    }
+    v
+}
+
 /// "1.5PEP", "2 arcade", "0.001doge" as satoshis (8 decimals, exact); None when it isn't a coin amount.
 pub fn coin_amount(s: &str) -> Option<u64> {
     let s = s.trim();
     let i = s.find(|c: char| c.is_ascii_alphabetic())?;
     let (num, unit) = (s[..i].trim(), s[i..].trim().to_ascii_lowercase());
-    if !(CHAIN_KEYS.contains(&unit.as_str()) || matches!(unit.as_str(), "arcade" | "arcadetest" | "coin" | "coins")) {
+    if !(CHAIN_KEYS.contains(&unit.as_str()) || matches!(unit.as_str(), "arcade" | "arcadetest")) {
         return None;
     }
     let (whole, frac) = num.split_once('.').unwrap_or((num, ""));
@@ -88,6 +97,18 @@ pub fn coin_amount(s: &str) -> Option<u64> {
     w.checked_mul(100_000_000)?.checked_add(f)
 }
 
+/// A coin amount for `chain`: its unit must be that chain's (1.5PEP on pep or peptest), never another coin's.
+pub fn coin_amount_on(s: &str, chain: Option<&str>) -> Result<u64, String> {
+    let chain = chain.ok_or_else(|| format!("a coin amount ({s}) needs chain= (or the chain key first)"))?;
+    let n = coin_amount(s).ok_or_else(|| format!("{s} is not an amount (satoshis, or coins with the ticker: 1.5PEP)"))?;
+    let i = s.trim().find(|c: char| c.is_ascii_alphabetic()).unwrap_or(0);
+    let unit = s.trim()[i..].trim().to_ascii_lowercase();
+    if !units_of(chain).contains(&unit) {
+        return Err(format!("{s} is not {chain}'s coin"));
+    }
+    Ok(n)
+}
+
 /// A typed value for a parameter of JSON type `ty` (rpc.help's schema "type").
 pub fn value_of(s: &str, ty: &str) -> Result<Value, String> {
     let json_like = |s: &str| serde_json::from_str::<Value>(s).ok();
@@ -96,7 +117,7 @@ pub fn value_of(s: &str, ty: &str) -> Result<Value, String> {
         "false" | "no" | "off" | "0" => Some(false),
         _ => None,
     };
-    let int_of = |s: &str| s.parse::<i64>().ok().map(Value::from).or_else(|| coin_amount(s).map(Value::from));
+    let int_of = |s: &str| s.parse::<i64>().ok().map(Value::from);
     let types: Vec<&str> = ty.split('|').collect();
     if types.contains(&"boolean") {
         if let Some(b) = bool_of(s) {
@@ -176,6 +197,14 @@ pub fn build_args(entry: &Value, words: &[String]) -> Result<Map<String, Value>,
         let k = p["name"].as_str().unwrap_or("");
         let ty = p["type"].as_str().unwrap_or("string");
         args.insert(k.to_string(), value_of(v, ty).map_err(|e| format!("{k}: {e}"))?);
+    }
+    // A coin amount (schema coin: the chain's own coin in satoshis), once the chain is known.
+    for p in schema.iter().filter(|p| p["coin"] == true) {
+        let k = p["name"].as_str().unwrap_or("");
+        if let Some(Value::String(v)) = args.get(k).cloned() {
+            let n = coin_amount_on(&v, args.get("chain").and_then(Value::as_str)).map_err(|e| format!("{k}: {e}"))?;
+            args.insert(k.to_string(), json!(n));
+        }
     }
     let missing: Vec<&str> = schema.iter().filter(|p| p["required"] == true).filter_map(|p| p["name"].as_str()).filter(|k| !args.contains_key(*k)).collect();
     if !missing.is_empty() {
@@ -434,7 +463,8 @@ pub fn run_words(call: &dyn Fn(Value) -> Result<Value, String>, words: &[String]
         r
     };
     let takes = |k: &str| entry["schema"].as_array().is_some_and(|s| s.iter().any(|p| p["name"] == k));
-    match entry["confirm"].as_str().unwrap_or("") {
+    let confirm = entry["confirm"].as_str().unwrap_or("");
+    match confirm {
         "quote" => {
             args.insert("send".into(), json!(false));
             let quote = call(req(&args))?;
@@ -455,7 +485,15 @@ pub fn run_words(call: &dyn Fn(Value) -> Result<Value, String>, words: &[String]
         "secret" => agree(opts, &format!("{name} shows or takes secrets (12 words, keys)"))?,
         _ => {}
     }
-    call(req(&args))
+    // A send's client_ref, said before it goes: if no answer comes, the same ref tells whether it went.
+    let cref = matches!(confirm, "quote" | "sign").then(|| args.get("client_ref").and_then(Value::as_str).map(str::to_string)).flatten();
+    if let Some(r) = &cref {
+        eprintln!("client_ref {r} (if no answer comes: arcade tx.status client_ref={r}; the same line again makes a new one)");
+    }
+    call(req(&args)).map_err(|e| match &cref {
+        Some(r) => format!("{e}\nIt may still have gone through: arcade tx.status client_ref={r} (or run it again with client_ref={r}: it never pays twice)"),
+        None => e,
+    })
 }
 
 /// Print an answer as text, or JSON with --json.
@@ -485,14 +523,19 @@ pub fn take_flags(words: &mut Vec<String>) -> Opts {
 }
 
 /// One line of a script or the prompt: blank and # lines skipped. Ok(false) when it asked to stop (exit, quit).
-pub fn run_line(call: &dyn Fn(Value) -> Result<Value, String>, line: &str, base: Opts) -> Result<bool, String> {
+/// `line_yes`: a --yes on the line itself counts (typed at the prompt by the person); in a file only `arcade run --yes`
+/// does, so a script can't approve its own sends.
+pub fn run_line(call: &dyn Fn(Value) -> Result<Value, String>, line: &str, base: Opts, line_yes: bool) -> Result<bool, String> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return Ok(true);
     }
     let mut words = tokenize(line)?;
     let o = take_flags(&mut words);
-    let opts = Opts { json: base.json || o.json, yes: base.yes || o.yes };
+    if o.yes && !line_yes && !base.yes {
+        return Err("--yes on a line of a file doesn't count: give it to arcade run (arcade run --yes <file>) to go on without asking".into());
+    }
+    let opts = Opts { json: base.json || o.json, yes: base.yes || (o.yes && line_yes) };
     match words.first().map(String::as_str) {
         Some("exit" | "quit") => return Ok(false),
         Some("help") => {
@@ -506,24 +549,36 @@ pub fn run_line(call: &dyn Fn(Value) -> Result<Value, String>, line: &str, base:
     Ok(true)
 }
 
-/// `arcade run <file>` (one command a line, # comments; stops at the first error) and `arcade terminal` (a prompt).
-pub fn run_lines(call: &dyn Fn(Value) -> Result<Value, String>, input: impl BufRead, opts: Opts, prompt: bool) -> Result<(), String> {
-    let mut lines = input.lines();
-    loop {
-        if prompt {
-            print!("arcade> ");
-            std::io::stdout().flush().ok();
-        }
-        let Some(line) = lines.next() else { break };
+/// `arcade run <file>`: one command a line, # comments; stops at the first error.
+pub fn run_lines(call: &dyn Fn(Value) -> Result<Value, String>, input: impl BufRead, opts: Opts) -> Result<(), String> {
+    for line in input.lines() {
         let line = line.map_err(|e| e.to_string())?;
-        match run_line(call, &line, opts) {
+        match run_line(call, &line, opts, false) {
             Ok(true) => {}
             Ok(false) => break,
-            Err(e) if prompt => eprintln!("error: {e}"),
             Err(e) => return Err(format!("{}: {e}", line.trim())),
         }
     }
     Ok(())
+}
+
+/// `arcade terminal`: a prompt. Each line is read on its own (no lock held on stdin), so a question a command asks
+/// (`agree`) reads its answer from the same terminal (2026-12-20: holding the lock hung at the first question).
+pub fn run_prompt(call: &dyn Fn(Value) -> Result<Value, String>, opts: Opts) {
+    loop {
+        print!("arcade> ");
+        std::io::stdout().flush().ok();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        match run_line(call, &line, opts, true) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => eprintln!("error: {e}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -534,7 +589,7 @@ mod tests {
         json!({"method": "wallet.send", "confirm": "quote", "area": "Wallet & sends", "schema": [
             {"name": "chain", "type": "string", "required": false},
             {"name": "to", "type": "string|array", "required": true},
-            {"name": "amount", "type": "integer|string", "required": true},
+            {"name": "amount", "type": "integer|string", "required": true, "coin": true},
             {"name": "from", "type": "string", "required": false},
             {"name": "coins", "type": "array", "required": false},
             {"name": "send", "type": "boolean", "required": false, "default": false},
@@ -559,6 +614,33 @@ mod tests {
         assert_eq!(coin_amount("1.5xyz"), None);
         assert_eq!(coin_amount("150000"), None);
         assert_eq!(coin_amount("PEP"), None);
+        assert_eq!(coin_amount("5coins"), None, "no coin/coins unit");
+    }
+
+    #[test]
+    fn a_coin_amount_must_be_the_chains_coin() {
+        assert_eq!(coin_amount_on("1.5PEP", Some("pep")), Ok(150_000_000));
+        assert_eq!(coin_amount_on("1.5PEP", Some("peptest")), Ok(150_000_000));
+        assert_eq!(coin_amount_on("2arcade", Some("arctest")), Ok(200_000_000));
+        assert!(coin_amount_on("1DOGE", Some("pep")).unwrap_err().contains("not pep's coin"));
+        assert!(coin_amount_on("1PEP", None).unwrap_err().contains("needs chain"));
+        let r = send_row();
+        assert!(build_args(&r, &["chain=pep".into(), "to=@frog".into(), "amount=1DOGE".into()]).unwrap_err().contains("not pep's coin"));
+        assert!(build_args(&r, &["@frog".into(), "1PEP".into()]).unwrap_err().contains("needs chain"));
+        // only a parameter the schema marks coin: a token's amount stays as typed (the server refuses "5DOGE")
+        let tok = json!({"method": "token20.send", "schema": [{"name": "chain", "type": "string"}, {"name": "amount", "type": "integer|string", "required": true}]});
+        assert_eq!(build_args(&tok, &["chain=doge".into(), "amount=5DOGE".into()]).unwrap()["amount"], "5DOGE");
+    }
+
+    #[test]
+    fn a_files_own_yes_does_not_count() {
+        let call = |req: Value| -> Result<Value, String> {
+            if req["cmd"] == "rpc.help" {
+                return Ok(json!([send_row()]));
+            }
+            Ok(json!({"txid": "ab"}))
+        };
+        assert!(run_line(&call, "wallet.send pep @frog 1PEP --yes", Opts::default(), false).unwrap_err().contains("doesn't count"));
     }
 
     #[test]
@@ -618,7 +700,7 @@ mod tests {
             }
             Ok(json!({"txid": "ab", "fee": 1}))
         };
-        let words: Vec<String> = ["wallet.send", "@frog", "1PEP"].iter().map(|s| s.to_string()).collect();
+        let words: Vec<String> = ["wallet.send", "pep", "@frog", "1PEP"].iter().map(|s| s.to_string()).collect();
         // a script without --yes: the quote, then no send
         assert!(run_words(&call, &words, Opts::default()).unwrap_err().contains("--yes"));
         assert_eq!(seen.borrow().len(), 2);

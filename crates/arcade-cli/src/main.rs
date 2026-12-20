@@ -590,14 +590,14 @@ fn main() {
         Some("run") => {
             let Some(f) = words.get(1) else { fail("arcade run <file>".into()) };
             let file = std::fs::File::open(f).unwrap_or_else(|e| fail(format!("{f}: {e}")));
-            if let Err(e) = term::run_lines(&tcall, std::io::BufReader::new(file), opts, false) {
+            if let Err(e) = term::run_lines(&tcall, std::io::BufReader::new(file), opts) {
                 fail(e);
             }
             return;
         }
         Some("terminal") => {
             println!("Arcade terminal: help lists every command, exit leaves.");
-            let _ = term::run_lines(&tcall, std::io::stdin().lock(), opts, true);
+            term::run_prompt(&tcall, opts);
             return;
         }
         _ => {}

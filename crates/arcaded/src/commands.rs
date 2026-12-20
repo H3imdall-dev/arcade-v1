@@ -1117,6 +1117,15 @@ pub fn params_of(c: &Cmd) -> Vec<serde_json::Value> {
                     v["maximum"] = json!(r.4);
                 }
             }
+            // The Terminal and `arcade` take these in coins with the chain's ticker (1.5PEP): only where the amount is the
+            // chain's own coin in satoshis (a token's units or a dune's amount are not), and the ticker must match chain.
+            if name == "amount" && COIN_AMOUNTS.contains(&c.name) {
+                v["coin"] = json!(true);
+            }
+            // A value that is a secret (words, a key, a login): the Terminal keeps no line that has one in its history.
+            if SECRET_PARAMS.contains(&name.as_str()) || SECRET_PARAM_OF.contains(&(c.name, name.as_str())) {
+                v["secret"] = json!(true);
+            }
             if name == "send" && v["default"].is_null() {
                 v["default"] = json!(false);
             }
@@ -1201,10 +1210,18 @@ const DANGER: &[&str] = &[
     "account.switch", "chains.move", "chains.compact", "update.now", "update.set", "folder.write", "swap.place", "swap.take",
     "swap.release", "swap.letgo", "trade.open", "trade.fill", "trade.leg", "apps.publish", "multisig.finalize", "wallet.approve",
     "wallet.paths_set", "wallet.other_paths_move", "id.sign_decide", "id.answer", "fog.keep", "screening.set", "chains.default_set",
-    "multisig.sign", "multisig.share", "swap.quote", "swap.told",
+    "multisig.sign", "multisig.share", "swap.quote", "swap.told", "faucet.welcome_set", "mesh.relay_set",
 ];
+/// Commands whose `amount` is the chain's own coin in satoshis (rpc.help's schema "coin": the Terminal and `arcade` take
+/// it as 1.5PEP too, the ticker matching the chain).
+pub const COIN_AMOUNTS: &[&str] =
+    &["wallet.send", "borrow.send", "mweb.send", "mweb.pegin", "psbt.send", "a.tip", "proposal.review", "proposal.send"];
+/// Parameters that hold a secret wherever they appear (rpc.help's schema "secret").
+const SECRET_PARAMS: &[&str] = &["blob", "cred", "login", "pass", "password", "phrase", "pin", "qr", "secret", "wif", "words", "token"];
+/// And these, only in these commands (`key` is a chain or a setting's key elsewhere).
+const SECRET_PARAM_OF: &[(&str, &str)] = &[("screening.set", "key"), ("swap.place", "key"), ("id.answer", "code"), ("id.link_send", "sealed")];
 /// Commands that pay or broadcast with neither send nor client_ref: asked as a send ("sign").
-const PAYS: &[&str] = &["screening.topup", "ord.mint_job", "inscribe.resume", "tx.broadcast", "arc.submit"];
+const PAYS: &[&str] = &["screening.topup", "ord.mint_job", "inscribe.resume", "tx.broadcast", "arc.submit", "apps.allowance_use", "dogefeed.sign_action"];
 /// Commands whose arguments or answer hold secrets (12 words, private keys, sealed logins): asked before, and the
 /// Terminal never keeps their line in its history.
 const SECRET: &[&str] = &[
@@ -1331,6 +1348,23 @@ mod tests {
     }
 
     /// 2026-11-21 (ARCADE #13): rpc.help's method and prefix filters answer a strict subset holding what was asked.
+    #[test]
+    fn coin_amounts_and_secrets_are_marked() {
+        let h = help_for(Some("wallet.send"), None);
+        let amt = h[0]["schema"].as_array().unwrap().iter().find(|p| p["name"] == "amount").unwrap().clone();
+        assert_eq!(amt["coin"], true);
+        let h = help_for(Some("dunes.send"), None);
+        let amt = h[0]["schema"].as_array().unwrap().iter().find(|p| p["name"] == "amount").unwrap().clone();
+        assert!(amt["coin"].is_null(), "a dune's amount is not the chain's coin");
+        for n in COIN_AMOUNTS {
+            assert!(COMMANDS.iter().any(|c| c.name == *n && params_of(c).iter().any(|p| p["name"] == "amount")), "{n} takes amount");
+        }
+        let h = help_for(Some("screening.set"), None);
+        assert!(h[0]["schema"].as_array().unwrap().iter().any(|p| p["name"] == "key" && p["secret"] == true));
+        let h = help_for(Some("chains.status"), None);
+        assert!(h[0]["schema"].as_array().unwrap().iter().all(|p| p["secret"].is_null()));
+    }
+
     #[test]
     fn help_filters_by_method_or_prefix() {
         let all = help();
