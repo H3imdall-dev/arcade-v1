@@ -1493,6 +1493,8 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
     let mut alone_said: Option<Instant> = None;
     // The tip our draw was announced late on, or found not to need it (docs/BLOCKGAPS.md A).
     let mut late_for: Option<Hash256> = None;
+    // The tip the stall guard of the block race switch was said for (crate::arcrace).
+    let mut race_said: Option<Hash256> = None;
     let mut written: Option<Block> = None;
     // The VDF's proofs of time made in the background, by the parent they are for: None while running. Kept for the
     // tip and the parent raced on (if any).
@@ -1519,7 +1521,9 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
             // Only once this copy is as far as the arcades it is linked to: while it catches up after a start the tip
             // runs through the last blocks of one old epoch after another, and each began a seed's proof nobody
             // needs (2026-11-29: ten of them after every restart of a laptop, 20 to 100 minutes each).
-            if svc.caught_up() {
+            // With the block race off (crate::arcrace) the draw seed's proof is left to the arcades that race, unless the
+            // tip has waited the stall time.
+            if svc.caught_up() && crate::arcrace::may_prove(&node, st.since) {
                 warm_seed(&st.chain, &node.home);
             }
             // A new tip, or an epoch's first block still waiting for its draw seed's proof: draw (again).
@@ -1659,6 +1663,15 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
                             continue;
                         }
                         None => {
+                            // The block race off (crate::arcrace): no proof of our own, unless the tip has waited the
+                            // stall time. A time keeper's proof for our count (above) still writes our block.
+                            if !crate::arcrace::may_prove(&node, st.since) {
+                                continue;
+                            }
+                            if !crate::arcrace::on(&node) && race_said != Some(tip) {
+                                race_said = Some(tip);
+                                eprintln!("arc: the block race is off here, but the tip has waited {} s: racing for this block", st.since.elapsed().as_secs());
+                            }
                             // At most PROOF_THREADS of our own proofs at once (2026-11-21: on slower x86 arcades a piece
                             // took longer than a block, each new tip started one more while the old ones were still in
                             // a piece: 28 threads and 10.8 GB on txtok.app, OOM kills on a ThinkPad). The ones whose tip
@@ -2957,6 +2970,7 @@ pub fn status(node: &Node) -> Result<Value, String> {
         "stored": node.chain.tip(svc.params.chain_no).map_err(db_err)?.map(|s| s.height),
         "serving_checks": crate::arcserve::status(),
         "keeper": crate::arckeep::status(node),
+        "race": crate::arcrace::status(node),
         "gaps": gap_stats(&st.chain, GAP_BLOCKS),
         "audits": crate::arcaudit::status(node, st.chain.storage()),
         // The rules (§14.21): the version now, what this arcade knows, and an update the mesh says is needed.

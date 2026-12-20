@@ -1587,6 +1587,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             Ok(serde_json::json!({"blocks": hashes.len(), "via": how, "outcome": format!("{outcome:?}"), "seconds": t.elapsed().as_secs_f64()}))
         }
         "arc.keeper" => crate::arckeep::api(node, req),
+        "arc.race" => crate::arcrace::api(node, req),
         "arc.genesis" => crate::arcgenesis::status(node),
         "arc.blob" => crate::arcsvc::blob(req),
         // .arcade names (ARCADE testnet only: crate::arcnamesvc).

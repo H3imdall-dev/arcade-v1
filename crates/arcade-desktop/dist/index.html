@@ -30,7 +30,6 @@
   <button data-tab="explorer">Explorer</button>
   <button data-tab="browse">Browser</button>
   <button data-tab="chains">Chains &amp; Coins</button>
-  <button data-tab="mine">Mine</button>
   <button data-tab="activity">Activity</button>
   <button data-tab="apitab">API</button>
   <button data-tab="options">Options</button>
@@ -482,31 +481,6 @@
   <!-- Mine -->
   <section id="inscribe" class="tab wide"></section>
 
-  <section id="mine" class="tab">
-    <h1>Mine testnet</h1>
-    <p class="note" id="m-note" hidden></p>
-    <div id="m-body">
-    <p>Mines Pepecoin testnet blocks on this PC and pays your wallet. Mined coins can be spent after 240 blocks (about 4 hours).</p>
-    <div class="grid">
-      <div class="card"><div class="k">State</div><div class="v" id="m-state">—</div></div>
-      <div class="card"><div class="k">Hash rate</div><div class="v" id="m-rate">—</div></div>
-      <div class="card"><div class="k">Blocks found</div><div class="v" id="m-found">—</div></div>
-    </div>
-    <div class="row"><button class="primary" id="m-start">Start</button><button id="m-stop">Stop</button></div>
-    </div>
-    <div id="k-body" hidden>
-    <p>Stakes this wallet's Kotia on this PC: every 16 seconds each coin with 20 confirmations gets a chance to make the next block, in proportion to its size. A staked block pays 20 KOT back to the same address, with the coin. Coins never leave your address. A block the network refuses changes nothing.</p>
-    <div class="grid">
-      <div class="card"><div class="k">State</div><div class="v" id="k-state">—</div></div>
-      <div class="card"><div class="k">Staking</div><div class="v" id="k-coins">—</div></div>
-      <div class="card"><div class="k">Blocks staked</div><div class="v" id="k-found">—</div></div>
-    </div>
-    <p class="hint" id="k-addr"></p>
-    <p class="hint" id="k-check"></p>
-    <div class="row"><button class="primary" id="k-start">Start staking</button><button id="k-stop">Stop</button><button id="k-recheck">Check the stake rules</button></div>
-    <ul class="list" id="k-list"></ul>
-    </div>
-  </section>
 
   <!-- Options -->
   <section id="options" class="tab">
@@ -613,6 +587,37 @@
     <div class="row"><label class="sw"><input type="checkbox" id="o-saves"> Use local storage for games: let games, pets and sites on chain save here</label> <button class="small" id="o-saves-open">See what is saved</button></div>
     <p class="opt">Off, a game or a pet opened in the Browser starts again each time. On, what it saves is kept on this computer only, at most about 1 MB a site. Each site sees only what it saved itself, and private tabs save nothing.</p>
     <p class="msg" id="o-saves-msg"></p>
+
+    <div id="mine">
+    <h2 id="o-mine">Mine</h2>
+    <h3>Race for ARCADE blocks</h3>
+    <div class="row"><label class="sw"><input type="checkbox" id="o-race"> Race for ARCADE blocks with this computer's CPU</label></div>
+    <p class="opt">Off (the default), this arcade runs no proofs of time of its own, which saves up to two cores. Your storage pay goes on as before (49 of each block's 50 ARCADE are shared by storage). It still writes a block when a time keeper sends it the proof, and it races after all if the ARCADE chain has had no block for 25 minutes, so the chain keeps moving. On, it races for every block it draws for, for the writer's 1 ARCADE.</p>
+    <p class="msg" id="o-race-msg"></p>
+    <h3 id="m-h">Mine Pepecoin testnet</h3>
+    <div id="m-body">
+    <p>Mines Pepecoin testnet blocks on this PC and pays your wallet. Mined coins can be spent after 240 blocks (about 4 hours).</p>
+    <div class="grid">
+      <div class="card"><div class="k">State</div><div class="v" id="m-state">—</div></div>
+      <div class="card"><div class="k">Hash rate</div><div class="v" id="m-rate">—</div></div>
+      <div class="card"><div class="k">Blocks found</div><div class="v" id="m-found">—</div></div>
+    </div>
+    <div class="row"><button class="primary" id="m-start">Start</button><button id="m-stop">Stop</button></div>
+    </div>
+    <h3 id="k-h">Stake Kotia</h3>
+    <div id="k-body">
+    <p>Stakes this wallet's Kotia on this PC: every 16 seconds each coin with 20 confirmations gets a chance to make the next block, in proportion to its size. A staked block pays 20 KOT back to the same address, with the coin. Coins never leave your address. A block the network refuses changes nothing.</p>
+    <div class="grid">
+      <div class="card"><div class="k">State</div><div class="v" id="k-state">—</div></div>
+      <div class="card"><div class="k">Staking</div><div class="v" id="k-coins">—</div></div>
+      <div class="card"><div class="k">Blocks staked</div><div class="v" id="k-found">—</div></div>
+    </div>
+    <p class="hint" id="k-addr"></p>
+    <p class="hint" id="k-check"></p>
+    <div class="row"><button class="primary" id="k-start">Start staking</button><button id="k-stop">Stop</button><button id="k-recheck">Check the stake rules</button></div>
+    <ul class="list" id="k-list"></ul>
+    </div>
+    </div>
 
     <h2 id="o-cpu">How much of this computer the arcade uses</h2>
     <div class="row"><select id="o-cpu-level" title="How much of this computer the arcade takes">

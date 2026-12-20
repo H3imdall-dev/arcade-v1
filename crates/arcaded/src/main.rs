@@ -53,6 +53,7 @@ mod arecord;
 mod arccode;
 mod arcgenesis;
 mod arckeep;
+mod arcrace;
 mod arcsvc;
 mod borrow;
 mod balknown;

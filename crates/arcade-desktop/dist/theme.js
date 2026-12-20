@@ -28,7 +28,7 @@ const THEME = (() => {
     const nav = [...document.querySelectorAll("nav button[data-tab]")].map((b) => [b.dataset.tab, b.textContent.trim()]);
     return nav.length ? nav : [
       ["home", "Home"], ["wallet", "Wallet"], ["messages", "Messages"], ["feed", "Feed"], ["people", "People"], ["apps", "Apps"],
-      ["explorer", "Explorer"], ["browse", "Browser"], ["chains", "Chains & Coins"], ["mine", "Mine"], ["activity", "Activity"],
+      ["explorer", "Explorer"], ["browse", "Browser"], ["chains", "Chains & Coins"], ["activity", "Activity"],
       ["apitab", "API"], ["options", "Options"],
     ];
   })();
@@ -452,7 +452,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
    * the balance follows the mempool, "arriving" is the part not in a block yet). Kept in this browser per account so
    * a reload shows the last list at once (greyed until read again); read one chain at a time, so no two borrowed
    * chains are asked together, again every few minutes while the window is in view. A row opens that chain's wallet. */
-  const COIN_TABS = new Set(["wallet", "explorer", "activity", "mine", "inscribe"]);
+  const COIN_TABS = new Set(["wallet", "explorer", "activity", "inscribe"]);
   const BAL = "arcade.balances:", FRESH = 2 * 60 * 1000, EVERY = 5 * 60 * 1000;
   function balancesSide() {
     const box = el("aside"); box.id = "bal-side"; box.slot = "balances";

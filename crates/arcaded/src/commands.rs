@@ -494,6 +494,7 @@ cmds! {
     "arc.reveal" Admin "segment, first?, count?" "A reveal demand by hand: the holders of a listed segment must show these leaves on the ARCADE chain.";
     "arc.serve_check" Admin "owner, chain, first? | hashes?, count?" "A serving check by hand, no verdict posted: does the arcade `owner` (64 hex) hand out these blocks of chain?";
     "arc.keeper" Admin "on?" "This arcade's time keeper: on: true or false turns it on or off (it starts or stops within a block); its state.";
+    "arc.race" Admin "on?" "This arcade's block race (docs/proposals/ARCADE-CPU.md): on: true or false. On, it runs its own proof of time for each ARCADE block it draws for (up to two cores while a block is open) and for draw seeds. Off (the default on a new arcade; one that already raced keeps it on), it runs none: storage pay goes on, a time keeper's proof still writes its block, and it races after all when the chain has had no block for the stall time (25 minutes). Applies from the next block.";
     "arc.archive" Admin "on?" "Keep every blob's plain copy (an archive node; on: true) or let the classes drop them.";
     "arc.blob_publish_many" Wallet "files, send?, client_ref?" "Several blobs in one ARCADE transaction: files [{hex | path, type, class?, gzip?}] (path: this computer's socket or cookie RPC only); without send, only what it would cost.";
     "code.status" Public "" "The releases known here and which of their files are held.";
