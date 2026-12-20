@@ -786,6 +786,7 @@ const INSC = (() => {
         h("ol", { class: "insc-steps" }, ...job.steps.map((s) => h("li", { class: s.err ? "bad" : s.id ? "ok" : s.busy ? "busy" : "" },
           h("b", {}, s.label), " ",
           s.reused ? h("span", { class: "green" }, "already on chain, used by id") :
+          s.again && !s.id && !s.busy && !s.err && !s.wait ? h("span", { class: "insc-hint" }, `on chain already; a new copy · ${kb(s.size || 0)} · waiting its turn`) :
           s.err ? h("span", { class: "red" }, s.err) :
           s.id ? h("span", {}, s.wait ? "sent; waiting for a block before the next…" : "sent", " ", h("code", {}, String(s.id).slice(0, 12) + "…"), s.note ? h("span", { class: "insc-hint" }, ` (${s.note})`) : "") :
           s.busy ? h("span", { class: "insc-hint" }, "sending…") :
@@ -795,15 +796,42 @@ const INSC = (() => {
           h("button", { onclick: () => { saveJob(null); hs.job = null; drawHelper(); } }, "Close"))
           : h("div", { class: "row" },
               // Start or Resume: the cost and the mainnet warning first, every time (a kept job is checked again).
-              h("button", { class: "primary", disabled: hs.running, onclick: () => { rv.hidden = false; reviewJob(job, rv); } }, hs.running ? "Sending…" : left === job.steps.length ? "Start" : "Resume"),
+              h("button", { class: "primary", disabled: hs.running, onclick: () => { rv.hidden = false; reviewJob(job, rv, draw); } }, hs.running ? "Sending…" : left === job.steps.length ? "Start" : "Resume"),
               hs.running ? "" : h("button", { onclick: () => { if (confirm("Forget this job here? Inscriptions already sent go on in the arcade.")) { saveJob(null); hs.job = null; drawHelper(); } } }, "Forget it")),
         rv);
     };
     draw();
     return box;
   }
-  // Review a job (cost, what's reused, the mainnet warning), then save it and show its steps.
-  async function reviewJob(job, mount) {
+  // A step already on chain by its bytes: used by its id, or (again) inscribed as a new copy. Only before the job has
+  // sent anything: a later step may already name the id on chain.
+  const canAgain = (s) => !!(s.found && s.data);
+  const jobStarted = (job) => job.steps.some((s) => s.sent);
+  function setAgain(s, on) {
+    if (!canAgain(s) || s.sent) return;
+    s.again = !!on; s.id = on ? null : s.found; s.reused = !on;
+  }
+  // The check's list of steps already on chain, each with its "inscribe again" box (and one for all of them).
+  function againPart(job, redo) {
+    const found = job.steps.filter(canAgain);
+    if (!found.length) return "";
+    const locked = jobStarted(job) || hs.running;
+    const all = found.every((s) => s.again);
+    const flip = (on, list) => { for (const s of list) setAgain(s, on); redo(); };
+    const row = (s) => h("li", {}, h("b", {}, s.label), " ",
+      s.again ? h("span", {}, "a new copy is inscribed; the one on chain is ") : h("span", { class: "green" }, `on chain${s.number != null ? " as #" + Number(s.number).toLocaleString() : ""}, used by id `),
+      h("code", {}, String(s.found).slice(0, 12) + "…"), " ",
+      h("label", { class: "insc-check" }, h("input", { type: "checkbox", checked: !!s.again, disabled: locked, onchange: (e) => flip(e.target.checked, [s]) }), " inscribe again"));
+    return h("div", { class: "insc-again" },
+      h("div", { class: "k" }, "Already on chain"),
+      h("p", { class: "insc-hint" }, "These are on chain already, byte for byte. Using one by its id costs nothing, but it stays where it is (whoever holds it). Inscribing it again makes a new copy of your own, at your address, and costs its fee."),
+      found.length > 1 ? h("label", { class: "insc-check" }, h("input", { type: "checkbox", checked: all, disabled: locked, onchange: (e) => flip(e.target.checked, found) }), ` inscribe all ${found.length} again`) : "",
+      h("ul", { class: "insc-steps" }, ...found.map(row)),
+      locked ? h("p", { class: "insc-hint" }, "This job has started: what it uses can't change now.") : "");
+  }
+  // Review a job (cost, what's reused, the mainnet warning), then save it and show its steps. `changed` redraws a
+  // job card around the check when the steps it uses change.
+  async function reviewJob(job, mount, changed) {
     mount.replaceChildren(h("p", { class: "insc-hint" }, "Working out the cost…"));
     try {
       job.v = job.v || JOBV;
@@ -813,6 +841,8 @@ const INSC = (() => {
       const q = await quoteJob(job);
       const f = await freeOf(job.chain);
       const reused = job.steps.filter((s) => s.reused);
+      const again = job.steps.filter((s) => s.again && !s.sent);
+      const redo = () => { if (changed) changed(); reviewJob(job, mount, changed); };
       // Short only when the whole wallet is known; a part known and too small can't tell (more may be there).
       const short = !!f && f.all && f.sum < q.total;
       const unsure = !!f && !f.all && f.sum < q.total;
@@ -824,9 +854,11 @@ const INSC = (() => {
           h("tr", {}, h("td", {}, "Inscriptions to send"), h("td", {}, String(q.n))),
           h("tr", {}, h("td", {}, "New bytes"), h("td", {}, kb(q.bytes))),
           reused.length ? h("tr", {}, h("td", {}, "Already on chain (used by id)"), h("td", {}, `${reused.length} · ${kb(reused.reduce((a, s) => a + (s.size || 0), 0))} not paid again`)) : "",
+          again.length ? h("tr", {}, h("td", {}, "On chain, inscribed again"), h("td", {}, `${again.length} · ${kb(again.reduce((a, s) => a + (s.size || 0), 0))}`)) : "",
           h("tr", {}, h("td", {}, "Network fees"), h("td", {}, coins(q.fee, job.chain))),
           h("tr", {}, h("td", {}, "Total"), h("td", {}, coins(q.total, job.chain))),
           f ? h("tr", {}, h("td", {}, "In your wallet"), h("td", {}, freeText(f, job.chain))) : ""),
+        againPart(job, redo),
         job.extra ? h("p", { class: "insc-hint" }, job.extra) : "",
         short ? h("p", { class: "note warn" }, `Not enough ${unit(job.chain)}: ${coins(q.total - f.sum, job.chain)} more is needed.`) : "",
         unsure ? cantTell(f, job.chain) : "",
@@ -838,12 +870,13 @@ const INSC = (() => {
         } }, `Yes, inscribe ${q.n} on ${CHAINS[job.chain]} for ${coins(q.total, job.chain)}${real ? " (real coins)" : ""}`)));
     } catch (e) { mount.replaceChildren(h("p", { class: "msg bad" }, e.message || String(e))); }
   }
-  // A file as a step: looked up by its bytes first (used by id when it is on chain).
+  // A file as a step: looked up by its bytes first (used by id when it is on chain). Its bytes are kept either way, so
+  // the check can have it inscribed again instead (s.found: the id on chain; s.again: a new copy is sent).
   async function fileStep(label, type, bytes, to) {
     const sha = await shaHex(bytes);
     let found = null;
     try { const r = await findSha(sha); if (r.found) found = r; } catch { /* lookup not here */ }
-    return found ? { label, type, id: String(found.id), reused: true, size: bytes.length, sha }
+    return found ? { label, type, data: b64(bytes), id: String(found.id), found: String(found.id), number: found.number, reused: true, size: bytes.length, sha, to }
       : { label, type, data: b64(bytes), size: bytes.length, sha, to };
   }
   const myAddresses = async (k) => { try { return (await api("wallet.keys", { chain: k })).map((x) => x.address).filter(Boolean); } catch { return []; } };
@@ -1152,7 +1185,7 @@ const INSC = (() => {
     else parts.push(h("div", { class: "card insc-pad" }, head2, drop, dirIn,
       site.files.length ? h("table", { class: "insc-cost insc-map" }, ...site.files.sort((a, b) => a.path.localeCompare(b.path)).map((x) => h("tr", {},
         h("td", {}, h("code", {}, (lib && site.version ? `/${site.version}` : "") + x.path)),
-        h("td", {}, x.state !== "done" ? "looking it up…" : x.found ? h("span", { class: "green" }, "on chain, used by id") : `new · ${kb(x.bytes.length)}`),
+        h("td", {}, x.state !== "done" ? "looking it up…" : x.found ? h("span", { class: "green" }, "on chain, used by id (the cost check can inscribe it again)") : `new · ${kb(x.bytes.length)}`),
         h("td", {}, h("button", { class: "insc-x", onclick: () => { site.files = site.files.filter((y) => y !== x); drawHelper(); } }, "×"))))) : "",
       site.files.length ? field("Opens at", h("select", { onchange: (e) => { site.entry = e.target.value; } },
         ...site.files.filter((x) => x.type.startsWith("text/html")).map((x) => h("option", { value: x.path, selected: x.path === site.entry }, x.path)))) : ""));
@@ -1200,8 +1233,11 @@ const INSC = (() => {
       }
       for (const x of linked ? [] : site.files) {
         const path = pre + x.path;
-        if (x.found) { map[path] = x.found; steps.push({ label: path, type: x.type, id: x.found, reused: true, size: x.bytes.length }); }
-        else { steps.push({ label: path, type: x.type, data: b64(x.bytes), size: x.bytes.length }); map[path] = ref(steps.length - 1); }
+        // A block already on chain is used by its id unless the check has it inscribed again; the deploy names it by
+        // its step either way, so it gets whichever id the step ends with.
+        if (x.found) steps.push({ label: path, type: x.type, data: b64(x.bytes), id: x.found, found: x.found, reused: true, size: x.bytes.length });
+        else steps.push({ label: path, type: x.type, data: b64(x.bytes), size: x.bytes.length });
+        map[path] = ref(steps.length - 1);
         sha[path] = x.sha;
       }
       const d = { p: "deploy", v: 2, name: name || "", entry: linked ? "/index.html" : pre + site.entry, map };
