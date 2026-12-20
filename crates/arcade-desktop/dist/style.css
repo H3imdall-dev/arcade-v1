@@ -1272,3 +1272,11 @@ body[data-termdock]:not([data-themed]) { padding-bottom: var(--term-h, 38vh); }
    frame's own fixed box fit its host). */
 body[data-termdock] #theme-frame { position: fixed; top: 0; left: 0; right: 0; height: calc(100vh - var(--term-h, 38vh)); transform: translateZ(0); }
 .term-flash { outline: 3px solid #e8c26a !important; outline-offset: 2px; transition: outline-color .6s; }
+
+/* A @tag's page: one card per chain with what the person's published addresses hold. */
+.x-tagcards { display: flex; flex-direction: column; gap: 12px; margin-top: 10px; }
+.x-tagcard { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.x-taghead { display: flex; align-items: center; gap: 8px; font-size: 15px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.x-tagaddr { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.x-tagaddr .num { margin-left: auto; }
+.x-tagchips { display: flex; flex-wrap: wrap; gap: 6px; }
