@@ -33,6 +33,8 @@
   <button data-tab="activity">Activity</button>
   <button data-tab="apitab">API</button>
   <button data-tab="options">Options</button>
+  <!-- The Terminal: opened from View (a theme's menu bar), Options → Look or Ctrl+`, not from this bar. -->
+  <button data-tab="terminal" hidden>Terminal</button>
 </nav>
 
 <main>
@@ -511,7 +513,7 @@
     <p class="msg" id="o-def-msg"></p>
     <h2 id="o-theme">Look</h2>
     <div class="row"><select id="o-look" title="How this window looks"><option value="">Default look</option></select>
-      <button id="o-look-store">Find themes…</button></div>
+      <button id="o-look-store">Find themes…</button><button id="o-terminal" title="Every command by name, and the window steered by typing (also View → Terminal in a theme with menus, or Ctrl+`)">Terminal…</button></div>
     <p class="opt">Themes are apps from the App Store's Themes category. One changes how this window looks and is laid out (an application window with menus, or a desktop with windows and a taskbar), never what it does: every screen is still this one's. It is checked before it is worn: its text must be readable, and its style can only reach its own frame. This window keeps its own choice; the desktop app and each browser choose for themselves.</p>
     <p class="msg" id="o-look-msg"></p>
     <h2 id="o-screen">Content screening</h2>
@@ -709,6 +711,22 @@
     <h1>Activity</h1>
     <ul class="events" id="a-list"><li>Loading…</li></ul>
   </section>
+  <!-- Terminal: every command the arcade answers, typed (terminal.js), and the window itself steered (view ...) -->
+  <section id="terminal" class="tab">
+    <div id="t-box" class="term">
+      <div class="term-bar">
+        <b>Terminal</b>
+        <span class="term-tip">help lists every command · Tab completes · ↑ ↓ history · view steers the window</span>
+        <span class="grow"></span>
+        <button class="small" id="t-dock" title="Keep the Terminal under the window, so you see what view does">Dock under the window</button>
+        <button class="small" id="t-clear" title="Clear the screen (Ctrl+L)">Clear</button>
+      </div>
+      <div id="t-out" class="term-out" role="log" aria-live="polite" translate="no"></div>
+      <div class="term-line"><span class="term-ps" id="t-ps">arcade&gt;</span><input id="t-in" autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="Command" translate="no"></div>
+      <div id="t-hint" class="term-hint" translate="no"></div>
+    </div>
+    <p class="term-docked hint" id="t-docked" hidden>The Terminal is docked under the window. <button class="small" id="t-undock">Bring it back here</button></p>
+  </section>
 </main>
 <!-- Which chains to use (chains.plan): on first start, and from Chains & Coins' "Choose chains…". -->
 <div id="cp-modal" class="cp-modal" hidden>
@@ -755,5 +773,6 @@
 <script src="apps.js"></script>
 <script src="rings.js"></script>
 <script src="options.js"></script>
+<script src="terminal.js"></script>
 </body>
 </html>

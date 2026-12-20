@@ -1236,3 +1236,39 @@ html[data-noinsc] [data-tab="inscribe"] { display: none !important; }
 /* Wallet: which addresses the account uses (standard or shared), by the wallet picker. */
 .paths-pill { background: none; cursor: pointer; margin-left: 6px; white-space: nowrap; }
 .paths-pill.todo { color: var(--gold); border-color: var(--gold); }
+
+main:has(> #terminal.on) { max-width: none; }
+/* Terminal (terminal.js): a tab, or docked under the window (#t-dockpane). Its own dark colours in every look. */
+.term { --t-bg: #0e1210; --t-ink: #d7e3da; --t-dim: #7f8d84; --t-ok: #6fd08a; --t-bad: #ff7b72; --t-warn: #e8c26a; --t-cmd: #8ab4f8;
+  display: flex; flex-direction: column; height: calc(100vh - 190px); min-height: 320px; background: var(--t-bg); color: var(--t-ink);
+  border: 1px solid #26302a; border-radius: 10px; overflow: hidden; font: 13px/1.45 ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace; }
+body[data-themed] .term { height: calc(100% - 4px); min-height: 300px; }
+body[data-themed] #terminal.on { height: 100%; }
+.term-bar { display: flex; align-items: center; gap: 10px; padding: 6px 10px; background: #161c18; border-bottom: 1px solid #26302a; font-family: system-ui, sans-serif; }
+.term-bar b { color: var(--t-ink); }
+.term-bar .term-tip { color: var(--t-dim); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.term-bar .grow { flex: 1; }
+.term-bar button.small { padding: 3px 10px; font-size: 12px; background: #1f2722; color: var(--t-ink); border-color: #2f3a33; }
+.term-out { flex: 1; overflow: auto; padding: 8px 12px; white-space: pre-wrap; word-break: break-word; user-select: text; }
+.term-out div { min-height: 1.45em; }
+.term-out .cmd { color: var(--t-cmd); }
+.term-out .ok { color: var(--t-ok); }
+.term-out .bad { color: var(--t-bad); }
+.term-out .warn { color: var(--t-warn); }
+.term-out .dim { color: var(--t-dim); }
+.term-out .ask { color: var(--t-warn); font-weight: 600; }
+.term-out pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-x: auto; }
+.term-out pre.tbl { white-space: pre; }
+.term-line { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-top: 1px solid #26302a; background: #111613; }
+.term-ps { color: var(--t-ok); white-space: nowrap; }
+.term-ps.asking { color: var(--t-warn); }
+.term-line input { flex: 1; background: transparent; border: 0; outline: 0; color: var(--t-ink); font: inherit; padding: 2px 0; border-radius: 0; }
+.term-hint { min-height: 1.45em; padding: 2px 12px 6px; color: var(--t-dim); font-size: 12px; background: #111613; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#t-dockpane { position: fixed; left: 0; right: 0; bottom: 0; height: var(--term-h, 38vh); z-index: 70; display: flex; flex-direction: column; box-shadow: 0 -10px 30px -12px rgb(0 0 0 / .5); }
+#t-dockpane .term { height: auto; flex: 1; min-height: 0; border-radius: 0; border-width: 1px 0 0; }
+#t-dockpane .t-grip { height: 6px; cursor: ns-resize; background: #26302a; flex: none; }
+body[data-termdock]:not([data-themed]) { padding-bottom: var(--term-h, 38vh); }
+/* A theme's frame is fixed to the whole window: given the space above the docked Terminal (the transform makes the
+   frame's own fixed box fit its host). */
+body[data-termdock] #theme-frame { position: fixed; top: 0; left: 0; right: 0; height: calc(100vh - var(--term-h, 38vh)); transform: translateZ(0); }
+.term-flash { outline: 3px solid #e8c26a !important; outline-offset: 2px; transition: outline-color .6s; }

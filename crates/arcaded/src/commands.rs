@@ -632,7 +632,7 @@ cmds! {
     "apikey.list" Local "" "API keys (not their secrets).";
     "apikey.create" Local "name, perms, tip_limit?" "Make an API key; the secret is shown once.";
     "apikey.revoke" Local "id" "Revoke an API key.";
-    "rpc.help" Public "method?, prefix?" "Every command, its parameters and what it needs. method (one exact command name) or prefix (the start of command names, e.g. tx. or ledger.item) answers only the matching ones.";
+    "rpc.help" Public "method?, prefix?" "Every command, its parameters and what it needs. method (one exact command name) or prefix (the start of command names, e.g. tx. or ledger.item) answers only the matching ones. Each also says its area (how help groups commands: the Terminal, arcade help) and confirm (what the Terminal and arcade call ask before running it: quote, sign, danger, secret, or empty for nothing)";
     "arc.status" Public "" "The ARCADE chain run here: height, tip, rules {now, known, protocol, update_needed, outdated_peers}, the pool, storage weights, owners, genesis earners and this arcade's pay (all from the chain). {on: false} when it doesn't run here.";
     "tx.status" Read "chain, txid | client_ref" "Where a transaction stands as this arcade can tell: state confirmed {height, block, confirmations}, accepted_local (in its pool; on the ARCADE chain broadcast {peers_linked, peers_sent, peers_holding, peers_acked, peers_refused}), broadcast_failed (refused here or by every peer that answered: broadcast.refusals [{peer, code, error}], code fee_too_low, conflict, missing_coin, dust, not_yet_valid, blob_missing, pool_full, invalid, rules or unreachable), signed (signed here: the receipt is written the moment it is signed, before any network step; in no pool or block yet), dropped (signed here, gone 30 min later) or unknown; ever_signed_here, error (what the send answered, when it failed after signing), and code not_found when this arcade never signed it." => "{chain, txid, state, ever_signed_here, signed_at, client_ref, cmd, confirmed?, broadcast?, error?, as_of?}";
     "tx.wait" Read "chain, txid | client_ref, until?, timeout?" "tx.status, answered once the transaction reaches until (accepted_local, broadcast_ok, seen_in_peer_mempool, confirmed; default confirmed) or is dropped or broadcast_failed, or after timeout seconds (default 60, at most 300: keep it under your client's socket timeout) with timed_out: true; reached (the milestone itself, not a failure first) and ended (until, broadcast_failed, dropped or timeout). Every tx.status answer carries milestones [{name, reached, by}] in order and milestone, the furthest reached." => "tx.status's answer + {timed_out, reached, ended}";
@@ -1162,6 +1162,82 @@ pub fn route_of(name: &str) -> String {
     format!("/api/v1/{}", name.replace('.', "/"))
 }
 
+/// Where the Terminal's `help` and `arcade help` file each command: (area, the command-name prefixes in it). A name's
+/// first part (`wallet` of wallet.send) picks its area; a whole name listed (`market.holdings`) wins over its prefix.
+/// `every_command_has_an_area` (tests) keeps a new prefix from landing in no area.
+pub const AREAS: &[(&str, &[&str])] = &[
+    ("Wallet & sends", &["wallet", "tx", "psbt", "faucet", "mweb", "market.holdings", "start"]),
+    ("Inscriptions & tokens", &["ord", "inscribe", "token", "tokens", "token20", "linsc", "dunes", "collections", "map", "name"]),
+    ("Swaps & trade", &["swap", "trade", "market"]),
+    ("Multisig", &["multisig"]),
+    ("Borrow & DigiDollar", &["borrow", "dd"]),
+    ("Chains & indexes", &["chains", "share", "seal", "omni", "fog"]),
+    ("Earn & mining", &["mine", "stake", "stamps", "cpu", "prize", "referee", "arc.earn", "arc.seal", "arc.reveal", "arc.keeper", "arc.keep"]),
+    ("ARCADE chain", &["arc", "ledger", "proposal", "code"]),
+    ("Web3: sites, names, feeds", &["arcade", "browse", "dogefeed"]),
+    ("Apps & services", &["apps", "svc", "folder", "ring", "realtime"]),
+    ("People & messages", &["a", "msg", "group", "contacts", "mute", "follow", "follows", "feed", "profile", "tag"]),
+    ("Accounts & sign-in", &["account", "id", "vault"]),
+    ("Explorer", &["explorer"]),
+    ("Mesh & network", &["mesh", "peers", "events", "mempool", "status", "sysinfo"]),
+    ("Options & API", &["update", "ui", "apikey", "rpc", "screening"]),
+];
+
+/// The area a command is filed under in `help` ([`AREAS`]).
+pub fn area_of(name: &str) -> &'static str {
+    let head = name.split('.').next().unwrap_or(name);
+    AREAS
+        .iter()
+        .find(|(_, p)| p.contains(&name))
+        .or_else(|| AREAS.iter().find(|(_, p)| p.contains(&head)))
+        .map(|a| a.0)
+        .unwrap_or("Other")
+}
+
+/// Commands that change or drop something that isn't a send and isn't easily put back: the Terminal and `arcade call`
+/// ask before each ([`confirm_of`] "danger"). Every name with remove, delete, uninstall, revoke, forget, drop, unlink,
+/// signout, withdraw or transfer in its action is one too.
+const DANGER: &[&str] = &[
+    "account.switch", "chains.move", "chains.compact", "update.now", "update.set", "folder.write", "swap.place", "swap.take",
+    "swap.release", "swap.letgo", "trade.open", "trade.fill", "trade.leg", "apps.publish", "multisig.finalize", "wallet.approve",
+    "wallet.paths_set", "wallet.other_paths_move", "id.sign_decide", "id.answer", "fog.keep", "screening.set", "chains.default_set",
+    "multisig.sign", "multisig.share", "swap.quote", "swap.told",
+];
+/// Commands that pay or broadcast with neither send nor client_ref: asked as a send ("sign").
+const PAYS: &[&str] = &["screening.topup", "ord.mint_job", "inscribe.resume", "tx.broadcast", "arc.submit"];
+/// Commands whose arguments or answer hold secrets (12 words, private keys, sealed logins): asked before, and the
+/// Terminal never keeps their line in its history.
+const SECRET: &[&str] = &[
+    "wallet.create", "wallet.phrase", "wallet.import", "wallet.link", "account.add", "account.signin", "vault.put", "vault.open",
+    "vault.get", "vault.login", "vault.salt", "multisig.key", "ui.link", "apikey.create",
+];
+
+/// What the Terminal and `arcade call` do before running a command (rpc.help's confirm):
+/// - "quote": it takes send: run it first without send (built and shown, nothing signed), then ask, then send: true;
+/// - "sign": it signs and broadcasts at once (it takes client_ref with no quote step, needs Tip, or is in [`PAYS`]): ask first,
+///   showing its arguments;
+/// - "danger": it changes or drops something not easily put back ([`DANGER`]): ask first;
+/// - "secret": its arguments or answer hold secrets ([`SECRET`]): ask first, keep it out of the history;
+/// - "": nothing to ask (reads, and changes that are easily put back).
+pub fn confirm_of(c: &Cmd) -> &'static str {
+    let action = c.name.rsplit('.').next().unwrap_or(c.name);
+    if SECRET.contains(&c.name) {
+        return "secret";
+    }
+    if signs_only_with_send(c) {
+        return "quote";
+    }
+    // A Tip command pays (faucet.welcome takes no client_ref): always asked.
+    if is_send(c) && !matches!(c.perm, Perm::Read | Perm::Public) || c.perm == Perm::Tip || PAYS.contains(&c.name) {
+        return "sign";
+    }
+    const VERBS: &[&str] = &["remove", "delete", "uninstall", "revoke", "forget", "drop", "unlink", "signout", "withdraw", "transfer"];
+    if DANGER.contains(&c.name) || VERBS.iter().any(|v| action.contains(v)) {
+        return "danger";
+    }
+    ""
+}
+
 pub fn help() -> serde_json::Value {
     help_for(None, None)
 }
@@ -1179,7 +1255,8 @@ pub fn help_for(method: Option<&str>, prefix: Option<&str>) -> serde_json::Value
         .iter()
         .filter(|c| matches(c, method, prefix))
         .map(|c| serde_json::json!({"method": c.name, "route": route_of(c.name), "needs": c.perm.name(), "params": c.params,
-                                    "summary": c.summary, "schema": params_of(c), "result": result_of(c), "sends": is_send(c)}))
+                                    "summary": c.summary, "schema": params_of(c), "result": result_of(c), "sends": is_send(c),
+                                    "area": area_of(c.name), "confirm": confirm_of(c)}))
         .collect::<Vec<_>>())
 }
 
@@ -1188,7 +1265,8 @@ pub fn routes() -> serde_json::Value {
     serde_json::json!(COMMANDS
         .iter()
         .map(|c| serde_json::json!({"route": route_of(c.name), "method": c.name, "needs": c.perm.name(), "params": c.params,
-                                    "summary": c.summary, "schema": params_of(c), "result": result_of(c), "sends": is_send(c)}))
+                                    "summary": c.summary, "schema": params_of(c), "result": result_of(c), "sends": is_send(c),
+                                    "area": area_of(c.name), "confirm": confirm_of(c)}))
         .collect::<Vec<_>>())
 }
 
@@ -1320,4 +1398,53 @@ mod tests {
         assert_eq!(h.as_array().unwrap().len(), COMMANDS.len());
         assert!(h[0]["schema"].is_array() && h[0]["result"]["shape"].is_string());
     }
+
+    /// Every command is filed in a named area of help (a new prefix must be added to AREAS).
+    #[test]
+    fn every_command_has_an_area() {
+        let lost: Vec<&str> = COMMANDS.iter().map(|c| c.name).filter(|n| area_of(n) == "Other").collect();
+        assert!(lost.is_empty(), "no area in AREAS for: {lost:?}");
+        assert_eq!(area_of("market.holdings"), "Wallet & sends", "a whole name wins over its prefix");
+        assert_eq!(area_of("market.list"), "Swaps & trade");
+        assert_eq!(area_of("arc.earn"), "Earn & mining");
+        assert_eq!(area_of("arc.blob_publish"), "ARCADE chain");
+    }
+
+    /// What the Terminal asks before a command: every coin send is quoted or asked, secrets and drops are asked,
+    /// reads never.
+    #[test]
+    fn spends_and_drops_are_confirmed() {
+        let conf = |n: &str| confirm_of(find(n).unwrap_or_else(|| panic!("{n} not in the table")));
+        for n in ["wallet.send", "ord.send", "token.send", "dunes.send", "dd.mint", "borrow.send", "mweb.send", "arcade.name_send", "arc.blob_publish"] {
+            assert_eq!(conf(n), "quote", "{n}");
+        }
+        for n in ["a.tip", "svc.pay", "ledger.send", "tag.claim", "inscribe", "ord.inscribe", "a.post", "proposal.send"] {
+            assert_eq!(conf(n), "sign", "{n}");
+        }
+        for n in ["chains.remove", "apps.uninstall", "apikey.revoke", "account.switch", "update.now", "wallet.unlink", "multisig.drop"] {
+            assert_eq!(conf(n), "danger", "{n}");
+        }
+        for n in ["wallet.phrase", "wallet.create", "account.add", "wallet.link", "ui.link"] {
+            assert_eq!(conf(n), "secret", "{n}");
+        }
+        for n in ["status", "tx.status", "tx.wait", "wallet.keys", "explorer.block", "chains.list", "rpc.help"] {
+            assert_eq!(conf(n), "", "{n}");
+        }
+        // every name in the lists is a command (a renamed one would silently stop being asked)
+        for n in ["faucet.welcome", "screening.topup", "ord.mint_job", "tx.broadcast", "arc.submit"] {
+            assert_eq!(conf(n), "sign", "{n} pays or broadcasts");
+        }
+        assert_eq!(conf("multisig.sign"), "danger");
+        for n in DANGER.iter().chain(SECRET).chain(PAYS) {
+            assert!(find(n).is_some(), "{n} is listed in DANGER/SECRET/PAYS but isn't a command");
+        }
+        // anything a key with only Tip may call that moves coins is asked
+        for c in COMMANDS.iter().filter(|c| c.perm == Perm::Tip) {
+            assert!(matches!(confirm_of(c), "quote" | "sign"), "{} pays and isn't confirmed", c.name);
+        }
+        let h = help_for(Some("wallet.send"), None);
+        assert_eq!(h[0]["area"], "Wallet & sends");
+        assert_eq!(h[0]["confirm"], "quote");
+    }
+
 }

@@ -6,6 +6,11 @@ use std::io::{BufRead, BufReader, Write};
 
 const HELP: &str = "arcade — Arcade V1.0
 
+  arcade help [area|cmd|prefix]  every command the arcade answers, by area (help all: the whole list)
+  arcade <cmd> [args] [--json]   run any command by its name: arcade wallet.send to=@frog amount=1.5PEP chain=pep
+  arcade call <cmd> [args]       the same; sends are shown first and signed only after yes (--yes in scripts)
+  arcade run <file>              one command a line (# comments), stops at the first error
+  arcade terminal                a prompt: type commands one after another (exit to leave)
   arcade setup                   first-run setup (mesh, chain, wallet, handle)
   arcade status                  sync, tag index, mesh links
   arcade web                     the link that opens the app's window in a browser (here, or through an SSH tunnel)
@@ -551,6 +556,52 @@ fn main() {
         }
     }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Every command by its name (term.rs): help, call, run, terminal, and a command's own name below (the last arm).
+    let mut words: Vec<String> = args.clone();
+    let opts = term::take_flags(&mut words);
+    if let Some(k) = &chain {
+        if !words.iter().any(|w| w.starts_with("chain=")) && words.len() > 1 {
+            words.push(format!("chain={k}"));
+        }
+    }
+    let tcall = |req: Value| call(&sock, req);
+    let fail = |e: String| -> ! {
+        eprintln!("error: {e}");
+        std::process::exit(if e.starts_with("arcaded is not running") { 2 } else { 1 });
+    };
+    match words.first().map(String::as_str) {
+        Some("help") => {
+            if words.len() == 1 {
+                println!("{HELP}");
+            }
+            match tcall(json!({"cmd": "rpc.help"})) {
+                Ok(all) => print!("{}", term::help_text(all.as_array().map(Vec::as_slice).unwrap_or(&[]), words.get(1).map(String::as_str))),
+                Err(e) => fail(e),
+            }
+            return;
+        }
+        Some("call") => {
+            match term::run_words(&tcall, &words[1..], opts) {
+                Ok(v) => term::print(&v, opts),
+                Err(e) => fail(e),
+            }
+            return;
+        }
+        Some("run") => {
+            let Some(f) = words.get(1) else { fail("arcade run <file>".into()) };
+            let file = std::fs::File::open(f).unwrap_or_else(|e| fail(format!("{f}: {e}")));
+            if let Err(e) = term::run_lines(&tcall, std::io::BufReader::new(file), opts, false) {
+                fail(e);
+            }
+            return;
+        }
+        Some("terminal") => {
+            println!("Arcade terminal: help lists every command, exit leaves.");
+            let _ = term::run_lines(&tcall, std::io::stdin().lock(), opts, true);
+            return;
+        }
+        _ => {}
+    }
     if a.as_slice() == ["setup"] {
         setup(&sock);
         return;
@@ -702,7 +753,19 @@ fn main() {
         ["mine", "stop"] => json!({"cmd": "mine.stop"}),
         ["mine"] | ["mine", "status"] => json!({"cmd": "mine.status"}),
         _ => {
-            println!("{HELP}");
+            // Any command by its own name: arcade wallet.keys chain=pep, arcade status --json.
+            if words.is_empty() {
+                println!("{HELP}");
+                return;
+            }
+            match term::run_words(&tcall, &words, opts) {
+                Ok(v) => term::print(&v, opts),
+                Err(e) if e.starts_with("no command") => {
+                    println!("{HELP}");
+                    fail(e)
+                }
+                Err(e) => fail(e),
+            }
             return;
         }
     };
@@ -921,3 +984,4 @@ mod tests {
 
 #[cfg(test)]
 mod install_warning;
+mod term;

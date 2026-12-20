@@ -32,6 +32,10 @@ const THEME = (() => {
       ["apitab", "API"], ["options", "Options"],
     ];
   })();
+  // Screens opened from the View menu only (and the start menu's looks part), never from the toolbar, Go, the desktop's
+  // icons or dock: the Terminal. They still get a window in the desktop layout, as every screen does.
+  const VIEW_ONLY = new Set(["terminal"]);
+  const SHOWN = TABS.filter(([k]) => !VIEW_ONLY.has(k));
   const COLOURS = ["bg", "panel", "panel-2", "ink", "muted", "line", "accent", "accent-ink", "accent-soft",
     "warn-bg", "warn-line", "bad", "faint"];
   // Pairs that must read: [text, background, least contrast].
@@ -365,7 +369,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
     messages: "M4 5h16v11H9l-5 4z", feed: "M5 5h14M5 10h14M5 15h9M5 20h6",
     people: "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM3 20c0-3.5 2.7-6 6-6s6 2.5 6 6M16 4.5a3.5 3.5 0 0 1 0 6.5M18 14c2 .7 3 2.8 3 6", apps: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
     explorer: "M10 4a6 6 0 1 1 0 12 6 6 0 0 1 0-12zM15 15l5 5", chains: "M9 8h-3a4 4 0 0 0 0 8h3M15 8h3a4 4 0 0 1 0 8h-3M8 12h8",
-    mine: "M5 20 15 10M13 4l7 7M11 6l7 7", activity: "M3 12h4l3-7 4 14 3-7h4", apitab: "M8 7l-5 5 5 5M16 7l5 5-5 5",
+    mine: "M5 20 15 10M13 4l7 7M11 6l7 7", activity: "M3 12h4l3-7 4 14 3-7h4", apitab: "M8 7l-5 5 5 5M16 7l5 5-5 5", terminal: "M3 5h18v14H3zM7 9l3 3-3 3M12 15h5",
     options: "M12 8a4 4 0 1 1 0 8 4 4 0 0 1 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2",
   };
   const svg = (k) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${ICONS[k] || ICONS.apps}"/></svg>`;
@@ -382,7 +386,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
       ["File", [["Backup (your 12 words)…", () => go("wallet")]]],
       ["Settings", [["Options…", () => go("options")], ["Coin control…", () => { go("options"); setTimeout(() => document.getElementById("o-chains")?.scrollIntoView(), 50); }], ["Theme…", () => { go("options"); setTimeout(() => document.getElementById("o-theme")?.scrollIntoView(), 50); }]]],
       ["Window", [["Activity", () => go("activity")], ["API", () => go("apitab")], ["Chains & Coins", () => go("chains")]]],
-      ["Go", () => TABS.filter(([k]) => tabShown(k)).map(([k, l]) => [l, () => go(k)])],
+      ["Go", () => SHOWN.filter(([k]) => tabShown(k)).map(([k, l]) => [l, () => go(k)])],
       ["View", null],
     ].map(([name, items]) => {
       const m = el("div", "mbitem"); const b = el("button", "", name); const list = el("div", "menu"); list.hidden = true;
@@ -403,7 +407,11 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
     });
   }
   async function viewItems() {
-    const rows = [["Default look", () => clear(), !current]];
+    // The Terminal (terminal.js): as a screen, or docked under the window so `view` can be watched steering it.
+    const term = window.arcadeTerminal;
+    const rows = term ? [["Terminal", () => { if (term.docked()) term.undock(); else term.open(); }, document.querySelector("section.tab.on")?.id === "terminal" && !term.docked()],
+      ["Terminal under the window", () => { if (term.docked()) term.undock(); else term.dock(); }, term.docked()], null] : [];
+    rows.push(["Default look", () => clear(), !current]);
     try {
       for (const a of await installedThemes()) rows.push([a.card.name, () => use(a), current?.id === a.id]);
     } catch {}
@@ -433,7 +441,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
     if (th.brand) bar.append(el("span", "brand", th.brand));
     bar.append(...menus(th));
     const tb = el("div", "toolbar");
-    const items = TABS.map(([k, l]) => { const b = el("button", "tbitem"); b.dataset.tab = k; b.append(iconEl(th, k, "ticon"), el("span", "", l)); b.onclick = () => go(k); return b; });
+    const items = SHOWN.map(([k, l]) => { const b = el("button", "tbitem"); b.dataset.tab = k; b.append(iconEl(th, k, "ticon"), el("span", "", l)); b.onclick = () => go(k); return b; });
     tb.append(...items);
     const body = el("div", "wbody"); const all = document.createElement("slot"); all.name = "screens"; body.append(all);
     const status = el("div", "statusbar"); status.append(...statusParts());
@@ -617,16 +625,16 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
     }
     if (D.icons) {
       const icons = el("div", "icons");
-      for (const [k, l] of TABS) { const i = el("button", "icon"); i.dataset.tab = k; i.append(iconEl(th, k, "icon-img"), el("span", "icon-label", l)); i.ondblclick = () => openWin(k); i.onclick = (e) => { if (e.detail === 0 || compact || e.pointerType === "touch") openWin(k); }; icons.append(i); }
+      for (const [k, l] of SHOWN) { const i = el("button", "icon"); i.dataset.tab = k; i.append(iconEl(th, k, "icon-img"), el("span", "icon-label", l)); i.ondblclick = () => openWin(k); i.onclick = (e) => { if (e.detail === 0 || compact || e.pointerType === "touch") openWin(k); }; icons.append(i); }
       desk.prepend(icons);
     }
     // the start menu (or Activities): every screen, then the looks
     const sm = el("div", "startmenu"); sm.hidden = true;
     const fillStart = async () => {
       sm.replaceChildren(el("div", "smhead", th.brand || "Arcade"));
-      for (const [k, l] of TABS) { const i = el("button", "smitem"); i.dataset.tab = k; i.append(iconEl(th, k, "ticn"), el("span", "", l)); i.onclick = () => { closeMenus(); openWin(k); }; sm.append(i); }
+      for (const [k, l] of SHOWN) { const i = el("button", "smitem"); i.dataset.tab = k; i.append(iconEl(th, k, "ticn"), el("span", "", l)); i.onclick = () => { closeMenus(); openWin(k); }; sm.append(i); }
       sm.append(el("div", "msep"));
-      for (const r of await viewItems()) { const i = el("button", "smitem" + (r[2] ? " check" : ""), (r[2] ? "✓ " : "") + r[0]); i.onclick = () => { closeMenus(); r[1](); }; sm.append(i); }
+      for (const r of await viewItems()) { if (!r) { sm.append(el("div", "msep")); continue; } const i = el("button", "smitem" + (r[2] ? " check" : ""), (r[2] ? "✓ " : "") + r[0]); i.onclick = () => { closeMenus(); r[1](); }; sm.append(i); }
     };
     const startBtn = (txt) => {
       const b = el("button", "start"); if (th.icons.start) { const i = document.createElement("img"); i.src = th.icons.start; i.alt = ""; i.className = "ticn"; b.append(i); }
@@ -647,7 +655,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
     }
     if (D.dock !== "none") {
       const dock = dockEl = el("div", "dock dock-" + D.dock);
-      for (const k of pinned || TABS.map(([t]) => t)) dockItem(k);
+      for (const k of pinned || SHOWN.map(([t]) => t)) dockItem(k);
       if (D.dock === "left") { middle.append(dock, desk); } else { middle.append(desk); }
       frame.append(middle);
       if (D.dock === "bottom") frame.append(dock);
