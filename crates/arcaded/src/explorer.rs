@@ -2695,6 +2695,28 @@ fn imported_lists(tag: &str) -> Vec<(String, serde_json::Map<String, Value>)> {
     out
 }
 
+/// An address's type, by the script it pays to: 0 Legacy, 1 P2SH (Nested SegWit), 2 Native SegWit, 3 Taproot, 4 other.
+fn proof_kind_rank(p: &ChainParams, a: &str) -> u8 {
+    match address::script_for_address(p, a).as_deref() {
+        Some([0x76, ..]) => 0,
+        Some([0xa9, ..]) => 1,
+        Some([0x00, ..]) => 2,
+        Some([0x51, ..]) => 3,
+        _ => 4,
+    }
+}
+
+/// Why a proven address shows on an @tag page, with its type.
+fn proof_kind_why(p: &ChainParams, a: &str) -> &'static str {
+    match proof_kind_rank(p, a) {
+        0 => "a proven Legacy address",
+        1 => "a proven P2SH (Nested SegWit) address",
+        2 => "a proven Native SegWit address",
+        3 => "a proven Taproot address",
+        _ => "a proven address",
+    }
+}
+
 /// An @tag on the picked chain: the tag lives on Pepecoin testnet; its owner's addresses on
 /// this chain are the ones their published profile lists (there can be several).
 fn tag_page(x: &Ctx, t: &str, own_chain: bool) -> R {
@@ -2717,11 +2739,26 @@ fn tag_page(x: &Ctx, t: &str, own_chain: bool) -> R {
     if x.p.chain_no == home.chain_no {
         addrs.push((row.address.clone(), "the @tag's address"));
     } else if let Some((a, proven)) = crate::hometag::person_on_how(x.node, home, &row.address, x.p)
-        .filter(|(_, proven)| *proven || x.p.chain_no == x.node.ledger_home().chain_no || x.p.chain_no == x.node.params.chain_no || crate::arcsvc::runs(x.p))
+        .filter(|(_, proven)| *proven || x.p.chain_no == x.node.ledger_home().chain_no || x.p.chain_no == x.node.params.chain_no || crate::arcsvc::runs(x.p)
+            || crate::hometag::same_keys(x.p, home))
     {
-        // The holder's wallet proof for this chain, or the same key (one key, one wallet on ARCADE and the ledger home)
-        // where the identity rule allows it (crate::hometag::person_on).
+        // The holder's wallet proof for this chain, or the same key (one key, one wallet on ARCADE and the ledger home,
+        // and on chains that derive the same key under both path schemes, as the test chains do) where the identity
+        // rule allows it (crate::hometag::person_on).
         addrs.push((a, if proven { "the @tag's proven address on this chain" } else { "the @tag's key on this chain" }));
+    }
+    // Every other address their wallet proofs name on this chain: the slot's other address types (SegWit, Taproot) and
+    // imported wallets, each checked by its own key on ARCADE.
+    if x.p.chain_no != home.chain_no {
+        if let crate::hometag::Proofs::Set { set, .. } = crate::hometag::proofs_for(x.node, home, &row.address) {
+            let mut more: Vec<&String> = set.iter().filter(|(c, ..)| c == x.p.key).map(|(_, a, _)| a).collect();
+            more.sort_by_key(|a| (proof_kind_rank(x.p, a), a.as_str()));
+            for a in more {
+                if !addrs.iter().any(|(b, _)| b == a) {
+                    addrs.push((a.clone(), proof_kind_why(x.p, a)));
+                }
+            }
+        }
     }
     for l in prof.as_ref().and_then(|v| v["linked"].as_array().cloned()).unwrap_or_default() {
         if l["chain"] == x.p.net {

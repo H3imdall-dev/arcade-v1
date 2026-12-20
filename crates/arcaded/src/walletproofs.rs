@@ -30,6 +30,17 @@ pub fn known_from(net: &str) -> Option<u64> {
     }
 }
 
+/// The height on each ARCADE network from which a wallet proof may name a Taproot address (BIP86, the wallet's m/86'
+/// key). Off on the shared networks until a height is agreed (Martin's call): a record naming one is refused by every
+/// arcade before it, so this wallet leaves its Taproot addresses out of its set until the chain takes them.
+pub fn taproot_known_from(net: &str) -> Option<u64> {
+    if crate::arcsvc::local() {
+        return Some(0);
+    }
+    let _ = net;
+    None
+}
+
 /// What was sent last for each owner (the ARCADE address the proofs belong to), and when: owner -> (the set, at).
 /// Per owner: an arcade holds several accounts, and one account's "sent already" says nothing about another's.
 static SENT: Mutex<BTreeMap<String, (BTreeSet<(String, String)>, Instant)>> = Mutex::new(BTreeMap::new());
@@ -217,8 +228,21 @@ pub fn set_card_address(node: &Node, coin: &str, address: &str, show: bool) -> R
     Ok(json!({"coin": coin, "address": address, "shown": show, "published": sent}))
 }
 
+/// Whether the ARCADE chain's next block takes Taproot proofs.
+fn taproot_now(node: &Node) -> bool {
+    crate::arcledger::write_chain().is_ok_and(|p| aproto::taproot_proofs_known(p.chain_no, crate::arcledger::tip_height(node, p) + 1))
+}
+
 /// Every address this wallet could prove, before the owner's removals.
 fn every_signer(node: &Node) -> Vec<(String, String, arcade_wallet::SecretKey, bool)> {
+    every_signer_with(node, taproot_now(node))
+}
+
+/// [`every_signer`]: on each coin the tag slot's Legacy address, then the same slot's other address types the coin
+/// offers (Nested and Native SegWit, each from its own m/49' and m/84' key; Taproot's m/86' key only with `taproot`),
+/// so coins sent to any of them show under the @tag.
+fn every_signer_with(node: &Node, taproot: bool) -> Vec<(String, String, arcade_wallet::SecretKey, bool)> {
+    use arcade_wallet::keys::AddrKind;
     let mut out: Vec<(String, String, arcade_wallet::SecretKey, bool)> = Vec::new();
     if !node.app.has_wallet().unwrap_or(false) {
         return out;
@@ -228,12 +252,20 @@ fn every_signer(node: &Node) -> Vec<(String, String, arcade_wallet::SecretKey, b
             continue;
         }
         let k = node.app.tag_keys(cp.chain_no).ok().and_then(|ks| ks.into_iter().find(|k| k.tag.is_some()));
-        let got = match k {
-            Some(k) => node.app.tag_key(cp, k.index).ok(),
-            None => node.app.tag_key(cp, 0).ok(),
-        };
-        if let Some((k, sk)) = got {
-            out.push((cp.key.to_string(), k.address, sk, true));
+        let index = k.as_ref().map_or(0, |k| k.index);
+        let Some((k, sk)) = node.app.tag_key(cp, index).ok() else { continue };
+        out.push((cp.key.to_string(), k.address, sk, true));
+        let kinds: Vec<AddrKind> = arcade_wallet::keys::kinds_for(cp).iter().copied()
+            .filter(|k| *k != AddrKind::Legacy && (taproot || *k != AddrKind::Taproot)).collect();
+        if kinds.is_empty() {
+            continue;
+        }
+        let Ok(keys) = node.app.kind_keys(cp, &kinds, index) else { continue };
+        for (kind, sk) in kinds.into_iter().zip(keys) {
+            let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
+            if let Some(a) = arcade_wallet::keys::kind_address(cp, kind, &pk) {
+                out.push((cp.key.to_string(), a, sk, true));
+            }
         }
     }
     for e in crate::importsvc::list_raw(node) {
@@ -533,6 +565,38 @@ mod tests {
         // The first arcade sees no conflict in its own set, and "now" sends when the owner changed their card.
         assert_eq!(other_scheme_proofs(&first.node, &have), None);
         assert_eq!(held_back(&first.node, owner, Paths::Shared, &set(&[("ltc", &l1)]), &have, How::Now), None);
+    }
+
+    /// Each coin's other address types go in the set beside Legacy (SegWit always, Taproot only once the chain takes it),
+    /// each signed by its own key so the ledger's check passes, and a payment to the @tag still goes to Legacy.
+    #[test]
+    fn segwit_and_taproot_addresses_are_proven_by_their_own_keys() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        node.app.create_wallet_with(Some(ABOUT), Paths::Standard).unwrap();
+        let owner = "aRiSc8VhEManoNumdVhVyyg4LFAqaCKQya";
+        let on = |all: &[(String, String, arcade_wallet::SecretKey, bool)], coin: &str| all.iter().filter(|(c, ..)| c == coin).map(|(_, a, ..)| a.clone()).collect::<Vec<_>>();
+        let plain = every_signer_with(node, false);
+        let ltc = on(&plain, "ltc");
+        assert_eq!(ltc.len(), 3, "{ltc:?}");
+        assert!(ltc[0].starts_with('L') && ltc[1].starts_with('M') && ltc[2].starts_with("ltc1q"), "{ltc:?}");
+        assert_eq!(on(&plain, "doge").len(), 1, "Dogecoin has Legacy alone");
+        for (coin, a, sk, c) in &plain {
+            let w = WalletProof { coin: coin.clone(), address: a.clone(), sig: aproto::sign_wallet_proof(sk, *c, owner, coin, a) };
+            assert!(aproto::wallet_proof_ok(owner, &w), "{coin} {a}");
+        }
+        let tr = every_signer_with(node, true);
+        let ltc_tr = on(&tr, "ltc");
+        assert_eq!(ltc_tr.len(), 4, "{ltc_tr:?}");
+        assert!(ltc_tr[3].starts_with("ltc1p"), "{ltc_tr:?}");
+        // The wallet's own Taproot address (wallet.keys shows the same one).
+        let k = node.app.kind_keys(&LITECOIN_MAIN, &[arcade_wallet::keys::AddrKind::Taproot], 0).unwrap();
+        let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &k[0]);
+        assert_eq!(arcade_wallet::keys::kind_address(&LITECOIN_MAIN, arcade_wallet::keys::AddrKind::Taproot, &pk).as_deref(), Some(ltc_tr[3].as_str()));
+        let (coin, a, sk, c) = tr.iter().find(|(c, a, ..)| c == "ltc" && a.starts_with("ltc1p")).unwrap();
+        let w = WalletProof { coin: coin.clone(), address: a.clone(), sig: aproto::sign_wallet_proof(sk, *c, owner, coin, a) };
+        assert!(!aproto::wallet_proof_ok(owner, &w), "not before the chain takes Taproot proofs");
+        assert!(aproto::wallet_proof_ok_at(owner, &w, true));
     }
 
     /// What is noted about one account's proofs (a conflict, a set sent and waiting) is that account's: another

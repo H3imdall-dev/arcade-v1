@@ -286,6 +286,37 @@ pub fn wallets_known(c: u16, height: u64) -> bool {
     WALLETS_FROM.read().unwrap().get(&c).is_some_and(|from| height >= *from)
 }
 
+static TAPROOT_PROOFS_FROM: std::sync::RwLock<std::collections::BTreeMap<u16, u64>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// The height from which chain `c` takes wallet proofs of Taproot addresses (BIP86: the proving key's x-only key
+/// tweaked with TapTweak, no script tree); None = never. Before it, a record naming one is not valid, as it always was:
+/// arcades must agree on which records count, so this starts at one height on every arcade (set as `set_wallets_from`).
+pub fn set_taproot_proofs_from(c: u16, from: Option<u64>) {
+    let mut m = TAPROOT_PROOFS_FROM.write().unwrap();
+    match from {
+        Some(h) => m.insert(c, h),
+        None => m.remove(&c),
+    };
+}
+
+/// Whether chain `c`'s block at `height` takes Taproot wallet proofs.
+pub fn taproot_proofs_known(c: u16, height: u64) -> bool {
+    TAPROOT_PROOFS_FROM.read().unwrap().get(&c).is_some_and(|from| height >= *from)
+}
+
+/// The BIP86 output key (x-only, 32 bytes) of `pk`: its x lifted to the even point, plus TapTweak(x) x G.
+fn taproot_output(pk: &secp256k1::PublicKey) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let (x, _) = pk.x_only_public_key();
+    let tag = Sha256::digest(b"TapTweak");
+    let mut h = Sha256::new();
+    h.update(tag);
+    h.update(tag);
+    h.update(x.serialize());
+    let t = secp256k1::Scalar::from_be_bytes(h.finalize().into()).ok()?;
+    Some(x.add_tweak(secp256k1::SECP256K1, &t).ok()?.0.serialize())
+}
+
 /// What an address's key signs to prove it belongs to the A:// author `owner` (its ARCADE address).
 pub fn wallet_proof_message(owner: &str, coin: &str, address: &str) -> String {
     format!("ARCADE wallet proof: {owner} holds {coin} {address}")
@@ -313,8 +344,15 @@ pub fn sign_wallet_proof(key: &secp256k1::SecretKey, compressed: bool, owner: &s
 }
 
 /// Whether `w` is a good proof for `owner`: its coin is one this arcade knows, and the key the signature recovers
-/// pays to its address there (P2PKH, P2SH-P2WPKH or P2WPKH, as imported wallets come).
+/// pays to its address there (P2PKH, P2SH-P2WPKH or P2WPKH, as imported wallets come). No Taproot: see
+/// [`wallet_proof_ok_at`].
 pub fn wallet_proof_ok(owner: &str, w: &WalletProof) -> bool {
+    wallet_proof_ok_at(owner, w, false)
+}
+
+/// [`wallet_proof_ok`], and with `taproot` (the block's height takes them, [`taproot_proofs_known`]) also the key's
+/// BIP86 Taproot address: the key signing is the address's internal key, as the wallet's m/86' keys are.
+pub fn wallet_proof_ok_at(owner: &str, w: &WalletProof, taproot: bool) -> bool {
     use crate::address::{hash160, p2pkh_script, p2sh_script, script_for_address, segwit_script};
     let Some(p) = arcade_chain::params::by_key(&w.coin) else { return false };
     let Some(want) = script_for_address(p, &w.address) else { return false };
@@ -331,6 +369,9 @@ pub fn wallet_proof_ok(owner: &str, w: &WalletProof) -> bool {
     if compressed {
         let wpkh = segwit_script(0, &h);
         ok = ok || want == wpkh || want == p2sh_script(&hash160(&wpkh));
+        if taproot && !ok {
+            ok = taproot_output(&pk).is_some_and(|q| want == segwit_script(1, &q));
+        }
     }
     ok
 }
@@ -672,6 +713,19 @@ mod tests {
         let mut cut = wallets_body(9, &proofs[..1]);
         cut.pop();
         assert!(matches!(parse(&payload(OP_WALLETS, &cut)), Some(Err(_))));
+        // Taproot (BIP86 of the signing key): only where the block takes them; never another key's.
+        let q = taproot_output(&pk).unwrap();
+        let tr = crate::address::bech32::encode_segwit("ltc", 1, &q);
+        let w = WalletProof { coin: "ltc".into(), address: tr.clone(), sig: sign_wallet_proof(&sk, true, owner, "ltc", &tr) };
+        assert!(!wallet_proof_ok(owner, &w) && !wallet_proof_ok_at(owner, &w, false));
+        assert!(wallet_proof_ok_at(owner, &w, true));
+        assert!(!wallet_proof_ok_at(owner, &WalletProof { sig: sign_wallet_proof(&other, true, owner, "ltc", &tr), ..w.clone() }, true), "someone else's key");
+        assert!(!wallet_proof_ok_at("aXeV2c4YTSXLHVHRP5EdfYqeRX9oU4et2e", &w, true));
+        // The same tweak the wallet's Taproot addresses use (BIP86 test vector: m/86'/0'/0'/0/0 of the BIP's words).
+        let ik = secp256k1::PublicKey::from_slice(&hex::decode("03cc8a4bc64d897bddc5fbc2f670f7a8ba0b386779106cf1223c6fc5d7cd6fc115").unwrap()).unwrap();
+        assert_eq!(hex::encode(taproot_output(&ik).unwrap()), "a60869f0dbcf1dc659c9cecbaf8050135ea9e8cdc487053f1dc6880949dc684c");
+        set_taproot_proofs_from(1000, Some(60));
+        assert!(!taproot_proofs_known(1000, 59) && taproot_proofs_known(1000, 60) && !taproot_proofs_known(1001, 99));
         // Known only from its height.
         set_wallets_from(1000, Some(50));
         assert!(!wallets_known(1000, 49) && wallets_known(1000, 50) && !wallets_known(1001, 99));

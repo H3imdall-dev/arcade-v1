@@ -957,6 +957,7 @@
         const parts = [h("div", { class: "x-tagaddr" }, h("span", { class: "link mono", onclick: () => open("address", a.address) }, short(a.address, 12, 8)),
           h("span", { class: "faint" }, ` · ${a.why}`), h("b", { class: "num" }, bal))];
         parts.held = !!held;
+        parts.address = a.address;
         if (!d) { parts.push(h("p", { class: "faint" }, "Its holdings couldn't be read here.")); return parts; }
         const chips = [];
         for (const k of d.tokens || []) chips.push(h("span", { class: "chip link", onclick: () => open("token", k.tick) }, `${units(k.overall, k.dec)} ${k.tick}`));
@@ -982,7 +983,11 @@
         return parts;
       }));
       if (!rows.some((r) => r.held)) { box.remove(); onEmpty(c, t.addresses.map((a) => a.address)); return; }
-      box.replaceChildren(top(h("b", { class: "link", onclick: () => open("tag", tag) }, c.name)), ...rows.flat());
+      // Addresses holding nothing (a slot's other address types, mostly) fold into one line under the rest.
+      const idle = rows.filter((r) => !r.held);
+      const tail = idle.length ? [h("p", { class: "faint" }, `Also theirs, holding nothing now: `,
+        ...idle.flatMap((r, i) => [i ? ", " : "", h("span", { class: "link mono", onclick: () => open("address", r.address) }, short(r.address, 10, 6))]))] : [];
+      box.replaceChildren(top(h("b", { class: "link", onclick: () => open("tag", tag) }, c.name)), ...rows.filter((r) => r.held).flat(), ...tail);
     })();
     return box;
   }

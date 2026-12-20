@@ -404,14 +404,17 @@ pub(crate) fn identity_on(target: &ChainParams, on: &ChainParams, holder: &str, 
 /// set came in (a keeper's copy, this arcade's own tables):
 /// - the same key's address on `coin`, when the set names it: a holder on the shared scheme proves that very address
 ///   among others (an imported wallet's), and is found and paid where they were before proofs counted;
-/// - else the newest proof; of several from one block, the greatest address (what this arcade's own tables, read in
-///   key order, always answered).
+/// - else a Legacy (P2PKH) address when the set names one: a set names each address type of a slot (SegWit, Taproot),
+///   and a payment goes where every sender can pay;
+/// - of those, the newest proof; of several from one block, the greatest address (what this arcade's own tables, read
+///   in key order, always answered).
 fn proven_address(set: &[(String, String, u64)], coin: &ChainParams, holder: &str) -> Option<String> {
     let on_coin = || set.iter().filter(|(c, ..)| c == coin.key);
     if let Some(same) = address_on(coin, holder).filter(|s| on_coin().any(|(_, a, _)| a == s)) {
         return Some(same);
     }
-    on_coin().max_by(|x, y| (x.2, &x.1).cmp(&(y.2, &y.1))).map(|(_, a, _)| a.clone())
+    let legacy = |a: &str| decode_base58check(a).is_some_and(|(v, h)| v == coin.p2pkh_version && h.len() == 20);
+    on_coin().max_by(|x, y| (legacy(&x.1), x.2, &x.1).cmp(&(legacy(&y.1), y.2, &y.1))).map(|(_, a, _)| a.clone())
 }
 
 /// The person holding `holder` on chain `on`: their address on `target` (see the identity rule above).
@@ -919,6 +922,25 @@ pub(crate) mod tests {
         let own = crate::walletproofs::proven(&t.node, t.p.chain_no, "aOwner");
         assert_eq!(own.iter().filter(|(c, ..)| c == "ltc").max_by_key(|(.., h)| *h).map(|(_, a, _)| a.as_str()), Some("LzzzTwo"), "v0.1.212's proven_on");
         assert_eq!(proven_address(&own, ltc, &holder).as_deref(), Some("LzzzTwo"));
+    }
+
+    /// A set naming a slot's every address type pays to its Legacy address, whatever sorts last.
+    #[test]
+    fn a_payment_goes_to_the_proven_legacy_address() {
+        use arcade_chain::params::*;
+        let (ltc, doge) = (&LITECOIN_MAIN, &DOGECOIN_MAIN);
+        let holder = base58check(doge.p2pkh_version, &[5; 20]);
+        let legacy = base58check(ltc.p2pkh_version, &[6; 20]);
+        let nested = base58check(ltc.p2sh_version, &[7; 20]);
+        let native = arcade_ledger::address::bech32::encode_segwit("ltc", 0, &[6; 20]);
+        let rows = [(legacy.clone(), 7u64), (nested, 7), (native, 7)];
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let set: Vec<(String, String, u64)> = order.iter().map(|i| ("ltc".to_string(), rows[*i].0.clone(), rows[*i].1)).collect();
+            assert_eq!(proven_address(&set, ltc, &holder).as_deref(), Some(legacy.as_str()), "{order:?}");
+        }
+        // No Legacy proof: the newest, then the greatest, as before.
+        let set = vec![("ltc".to_string(), rows[1].0.clone(), 7), ("ltc".to_string(), rows[2].0.clone(), 7)];
+        assert_eq!(proven_address(&set, ltc, &holder), Some(rows[2].0.clone()));
     }
 
     #[test]

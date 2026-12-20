@@ -1825,6 +1825,7 @@ pub fn define_text(node: &Arc<Node>, text: &str) -> Result<(), String> {
     // The A:// ops' heights, known whether the chain runs here or is borrowed: an arcade that only borrows it writes
     // records too, and checks them against these (`run` sets them again, the same).
     arcade_ledger::aproto::set_wallets_from(def.params.chain_no, crate::walletproofs::known_from(def.params.net));
+    arcade_ledger::aproto::set_taproot_proofs_from(def.params.chain_no, crate::walletproofs::taproot_known_from(def.params.net));
     arcade_ledger::aproto::set_social_from(def.params.chain_no, crate::asocial::known_from(def.params.net));
     arcade_ledger::aproto::set_app_from(def.params.chain_no, crate::arecord::known_from(def.params.net));
     // The blob store and its viewer's cache, whether the chain runs here or is borrowed: a borrowing arcade keeps the
@@ -1972,6 +1973,8 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
     arcade_ledger::repos::set_base_check_from(p.chain_no, params::rules_v4_from(&net));
     // A:// op 7, wallet proofs (crate::walletproofs), known from one height on each network.
     arcade_ledger::aproto::set_wallets_from(p.chain_no, crate::walletproofs::known_from(p.net));
+    // Wallet proofs of Taproot addresses, likewise (crate::walletproofs::taproot_known_from).
+    arcade_ledger::aproto::set_taproot_proofs_from(p.chain_no, crate::walletproofs::taproot_known_from(p.net));
     // A:// ops 8 to 10, reacts, replies and tips (crate::asocial), likewise.
     arcade_ledger::aproto::set_social_from(p.chain_no, crate::asocial::known_from(p.net));
     // A:// op 11, app records (crate::arecord), at its own height.
