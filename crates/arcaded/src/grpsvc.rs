@@ -308,7 +308,8 @@ pub fn remove(node: &Node, id: &str, keys: &[String]) -> Result<Value, String> {
         v1["admins"] = json!(a.iter().filter(|x| !keys.iter().any(|k| *x == k.as_str())).cloned().collect::<Vec<_>>());
     }
     let ng = json!({
-        "id": nid, "root": g["root"], "name": g["name"], "secret": hex::encode(sk.to_bytes()), "public": hex::encode(pk),
+        // a group from before roots were kept has none: its id then is the root, as app_list shows it
+        "id": nid, "root": if g["root"].is_string() { g["root"].clone() } else { json!(id) }, "name": g["name"], "secret": hex::encode(sk.to_bytes()), "public": hex::encode(pk),
         "members": members, "creator": g["creator"], "rotated_from": id, "created": g["created"], "invited": now, "v1": v1,
     });
     let (txids, fee) = send_invites(node, &ng)?;
