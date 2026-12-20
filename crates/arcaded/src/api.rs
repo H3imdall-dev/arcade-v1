@@ -1588,6 +1588,8 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         }
         "arc.keeper" => crate::arckeep::api(node, req),
         "arc.race" => crate::arcrace::api(node, req),
+        "arc.parent" => crate::arcparent::api(node, req),
+        "arc.children" => crate::arcparent::children(node),
         "arc.genesis" => crate::arcgenesis::status(node),
         "arc.blob" => crate::arcsvc::blob(req),
         // .arcade names (ARCADE testnet only: crate::arcnamesvc).

@@ -1651,8 +1651,13 @@ pub fn register(node: &Node, net: &Net, p: &ChainParams, reg: &Registry, tip: u6
     add(Item::RegCommit(c));
 }
 
-/// This arcade's address on the chain (its wallet's first key), as a payout.
+/// Where this arcade registers its pay: its parent's address when it has one (crate::arcparent), else its own.
 pub(crate) fn payout_of(node: &Node, net: &Net, p: &ChainParams) -> Option<block::Payout> {
+    crate::arcparent::payout(node, net).or_else(|| own_payout(node, net, p))
+}
+
+/// This arcade's address on the chain (its wallet's first key), as a payout.
+pub(crate) fn own_payout(node: &Node, net: &Net, p: &ChainParams) -> Option<block::Payout> {
     let (k, _) = node.app.tag_key(p, 0).ok()?;
     let pk = hex::decode(&k.pubkey).ok()?;
     let mut out = [0u8; 21];
