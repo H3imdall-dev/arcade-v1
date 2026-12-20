@@ -29,6 +29,7 @@
     open: function (id, sealed) { return ask({ op: 'open', group: id, sealed: sealed }).then(function (r) { return r.text; }); },
     people: function () { return ask({ op: 'people' }).then(function (r) { return r.people; }); },
     add: function (id, members) { return ask({ op: 'add', group: id, members: members }, 600000).then(function (r) { return r.group; }); },
+    remove: function (id, members) { return ask({ op: 'remove', group: id, members: members }, 600000).then(function (r) { return r.group; }); },
     create: function (name, members) { return ask({ op: 'create', name: name, members: members }, 600000).then(function (r) { return r.group; }); },
     save: function (name, bytes) {                       // the frame cannot save a file: the arcade window does
       var data = bytes && bytes.buffer ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) : bytes;

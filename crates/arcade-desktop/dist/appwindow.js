@@ -448,6 +448,18 @@
         case "open": return await api("group.open", { id: m.group, sealed: String(m.sealed || "") });
         case "people": return { people: (await api("contacts.list")).map((c) => ({ address: c.address, tag: c.tag })) };
         case "add": return await api("group.add", { id: m.group, members: (m.members || []).slice(0, 50).map((x) => typeof x === "string" ? x : (x.tag ? "@" + x.tag : x.address)) });
+        case "remove": {
+          // A removal gives everyone left a new group key (and the group a new id): the window asks every time.
+          const who = (m.members || []).slice(0, 50).map((x) => typeof x === "string" ? x : (x.tag ? "@" + x.tag : x.address)).filter(Boolean);
+          if (!who.length) throw new Error("nobody to remove");
+          const g = (await api("group.app_list")).groups.find((x) => x.id === m.group);
+          if (!g) throw new Error("not a group of yours");
+          const yes = await oneCard(() => card(`Remove from ${g.name}?`, [
+            `${appName} wants to remove ${who.join(", ")} from the group “${g.name}”. Everyone left gets a new group key; a fee is paid for each of them.`], "Remove"));
+          if (!yes) throw new Error("declined");
+          const r = await api("group.remove", { id: m.group, members: who });
+          return { group: (await api("group.app_list")).groups.find((x) => x.id === r.id) || { id: r.id, root: g.root, name: g.name } };
+        }
         case "create": {
           const name = String(m.name || "").slice(0, 60);
           const members = (m.members || []).slice(0, 50).map((x) => typeof x === "string" ? x : (x.tag ? "@" + x.tag : x.address));
@@ -456,7 +468,7 @@
           return { group: (await api("group.app_list")).groups.find((g) => g.id === r.id) || { id: r.id, name } };
         }
         case "save": return await saveFile(m);
-        default: throw new Error("groups ops are list, read, send, leave, seal, open, people, add, create and save");
+        default: throw new Error("groups ops are list, read, send, leave, seal, open, people, add, remove, create and save");
       }
     },
     // The public feed (arcade.feed): reads for any app; posts, acts, follows and mutes only with its Feed switch on

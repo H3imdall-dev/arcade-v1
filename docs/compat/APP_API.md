@@ -248,6 +248,10 @@ The apps on this arcade, for any app that lists or opens other apps (an assistan
   [{txid, when, height, mine, from, text}] (after 0, limit 200); send(id, text) → {txid, fee}; leave(id) (600 s) →
   {left: root id}; seal(id, text) → sealed (for a realtime room); open(id, sealed) → text|null; people() →
   [{address, tag}]; add(id, members) → group; create(name, members) → group; save(name, bytes) → {saved}.
+- V1.0 (2026-12-20): each group in list() also has root (its first id: the same through every new key, where id
+  changes when someone is removed) and admin (whether this account can remove members); remove(id, members) (600 s)
+  → group (the new one): admins only, members as "@tag", address or {tag, address}; the window asks every time
+  ("Remove from <group>?"). Sealed text still opens under the id it was sealed for.
 - Account only (operator: "operator: group chats are an account's"; guest "sign in first").
 - Needs a card with Group chats on ("no card: only an app with a card can open group chats"; "off: turn on Group
   chats on this app's card"); send: not blank ("nothing to send"), ≤ 2000 chars ("too long: at most 2000
