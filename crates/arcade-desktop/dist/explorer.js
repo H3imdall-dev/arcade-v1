@@ -947,7 +947,8 @@
       const img = await imgArgs();
       const rows = await Promise.all(t.addresses.map(async (a) => {
         let d = null;
-        try { d = await api("explorer.address", { chain: c.key, address: a.address, history: false, ins_limit: TAG_INS, ...img }); } catch { /* shown as unread */ }
+        // split: pictures and pages first; token operations and name claims only counted (they'd fill the grid).
+        try { d = await api("explorer.address", { chain: c.key, address: a.address, history: false, split: true, ins_limit: TAG_INS, ...img }); } catch { /* shown as unread */ }
         // Without its history the address page leaves the balance out: the @tag page's own figure stands in.
         const sats = d && d.balance != null ? d.balance : a.balance;
         const held = !d || sats == null || sats > 0 || (d.tokens || []).length || (d.dunes || []).length || (d.ledger_tokens || []).length
@@ -961,12 +962,22 @@
         for (const k of d.tokens || []) chips.push(h("span", { class: "chip link", onclick: () => open("token", k.tick) }, `${units(k.overall, k.dec)} ${k.tick}`));
         for (const k of d.dunes || []) chips.push(h("span", { class: "chip link", onclick: () => open("dune", k.id) }, duneAmt(k.amount, k)));
         for (const k of d.ledger_tokens || []) chips.push(h("span", { class: "chip link", onclick: () => open("ltoken", String(k.propertyid)) }, `${k.balance} ${k.name || "#" + k.propertyid}`));
+        for (const n of d.names || []) { const nm = typeof n === "string" ? n : n.name; if (nm) chips.push(h("span", { class: "chip link", onclick: () => open("name", nm) }, nm)); }
+        // Many tokens: the first ten, then the rest on a click.
+        if (chips.length > 10) {
+          const rest = chips.splice(10);
+          const more = h("span", { class: "chip link", onclick: () => more.replaceWith(...rest) }, `+${rest.length} more`);
+          chips.push(more);
+        }
         if (chips.length) parts.push(h("div", { class: "x-tagchips" }, ...chips));
         const ins = (d.inscriptions || []).filter(shown);
-        const count = d.inscription_count != null ? d.inscription_count : ins.length;
+        const ic = d.inscription_counts || {};
+        const count = ic.nft != null ? ic.nft : d.inscription_count != null ? d.inscription_count : ins.length;
         if (ins.length) parts.push(h("div", { class: "x-grid" }, ...ins.slice(0, TAG_INS).map((i) => h("div", { class: "x-ins", onclick: () => open("inscription", i.id) }, preview(i),
           h("div", { class: "cap" }, h("b", {}, `#${fmt(i.n)}`))))));
-        if (count > Math.min(ins.length, TAG_INS)) parts.push(h("span", { class: "link", onclick: () => open("address", a.address) }, `All ${fmt(count)} inscriptions →`));
+        if (count > Math.min(ins.length, TAG_INS)) parts.push(h("span", { class: "link", onclick: () => open("address", a.address) }, `All ${fmt(count)} pictures and pages →`));
+        const ops = [[ic.token, "token"], [ic.name, "name"], [ic.other, "other"]].filter(([n]) => n > 0);
+        if (ops.length) parts.push(h("span", { class: "link faint", onclick: () => open("address", a.address) }, `${ops.map(([n, k]) => `${fmt(n)} ${k}`).join(", ")} inscriptions →`));
         if (d.ledger_inscription_count) parts.push(h("span", { class: "link", onclick: () => open("address", a.address) }, `${fmt(d.ledger_inscription_count)} Arcade inscriptions →`));
         return parts;
       }));
