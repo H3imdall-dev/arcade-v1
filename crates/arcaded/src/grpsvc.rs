@@ -284,12 +284,19 @@ pub fn update(node: &Node, id: &str, changes: &Value) -> Result<Value, String> {
     Ok(r)
 }
 
-/// Admin: remove members (by messaging key): a new key pair for everyone else.
+/// Admin: remove members (by messaging key, "@tag" or address): a new key pair for everyone else.
 pub fn remove(node: &Node, id: &str, keys: &[String]) -> Result<Value, String> {
     let g = get(node, id).ok_or("no such group")?;
     let me = hex::encode(crate::msgsvc::keys(node)?.public_bytes());
     if !is_admin(&g, &me) {
         return Err("only the group's admins can remove members".into());
+    }
+    let keys = &member_keys(&g, keys);
+    if keys.is_empty() {
+        return Err("nobody named is in this group".into());
+    }
+    if keys.iter().any(|k| *k == me) {
+        return Err("to go yourself, leave the group".into());
     }
     let members: Vec<Value> = g["members"].as_array().cloned().unwrap_or_default().into_iter().filter(|m| !keys.iter().any(|k| m["key"] == k.as_str())).collect();
     let sk = crypto_box::SecretKey::generate(&mut rand_core::OsRng);
@@ -313,6 +320,31 @@ pub fn remove(node: &Node, id: &str, keys: &[String]) -> Result<Value, String> {
     kept["left"] = json!([]);
     put(node, &kept)?;
     Ok(json!({"id": nid, "txids": txids, "fee": fee}))
+}
+
+/// The messaging keys of the members named by key, "@tag" or address (apps know members by tag and address).
+fn member_keys(g: &Value, names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in g["members"].as_array().into_iter().flatten() {
+        let Some(key) = m["key"].as_str() else { continue };
+        let named = names.iter().any(|n| {
+            n == key || m["address"] == n.as_str() || n.strip_prefix('@').is_some_and(|t| m["tag"].as_str().is_some_and(|mt| mt.eq_ignore_ascii_case(t)))
+        });
+        if named && !out.iter().any(|k| k == key) {
+            out.push(key.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn members_are_named_by_key_tag_or_address() {
+    let g = json!({"members": [{"tag": "Ann", "key": "aa", "address": "A1"}, {"tag": null, "key": "bb", "address": "B1"}, {"tag": "cy", "key": "cc", "address": "C1"}]});
+    let k = |n: &[&str]| member_keys(&g, &n.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(k(&["@ann", "B1"]), ["aa", "bb"]);
+    assert_eq!(k(&["cc", "@cy", "C1"]), ["cc"]);
+    assert!(k(&["@nobody", "ann", ""]).is_empty());
 }
 
 /// Groups for the Messages tab: current ones, with their last line and unread count.
@@ -387,12 +419,16 @@ fn live(secret: &[u8], label: &str, n: usize) -> Vec<u8> {
 
 pub fn app_list(node: &Node) -> Result<Value, String> {
     let (me, _, _) = crate::msgsvc::sender_key(node)?;
+    let my_key = crate::msgsvc::keys(node).map(|k| hex::encode(k.public_bytes())).unwrap_or_default();
     let gs: Vec<Value> = all(node)
         .into_iter()
         .filter(|g| g["current"] == true)
         .filter_map(|g| {
             let s = secret_of(&g)?;
-            Some(json!({"id": g["id"], "name": g["name"], "room": hex::encode(live(&s, "arcade-group-room/1\n", 16)),
+            // root: the group's first id, the same through every new key (a removal gives the group a new id);
+            // admin: whether we can remove members.
+            Some(json!({"id": g["id"], "root": if g["root"].is_string() { g["root"].clone() } else { g["id"].clone() }, "admin": is_admin(&g, &my_key),
+                        "name": g["name"], "room": hex::encode(live(&s, "arcade-group-room/1\n", 16)),
                         "members": g["members"].as_array().cloned().unwrap_or_default().iter().map(|m| json!({"tag": m["tag"], "address": m["address"]})).collect::<Vec<_>>()}))
         })
         .collect();

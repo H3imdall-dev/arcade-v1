@@ -244,13 +244,13 @@ cmds! {
     "group.read" Message "id" "Mark a group read.";
     "group.say" Message "id, text?, file?" "Write to a group.";
     "group.leave" Message "id" "Leave a group.";
-    "group.app_list" Read "" "Your groups as apps see them: id, name, live room, members.";
+    "group.app_list" Read "" "Your groups as apps see them: id, root (the same through every new key), admin, name, live room, members.";
     "group.app_read" Read "id, after?, limit?" "A group's lines for an app (oldest first).";
     "group.seal" Read "id, text" "Seal text for a group's live room (the original's group live key).";
     "group.open" Read "id, sealed" "Open text sealed for a group's live room (null if not this group's).";
     "group.add" Message "id, members" "Add members to a group (they get its key).";
     "group.update" Message "id, changes" "Admins: change admins, description, picture or pinned message.";
-    "group.remove" Message "id, members" "Admins: remove members (gives everyone else a new group key).";
+    "group.remove" Message "id, members" "Admins: remove members by messaging key, @tag or address (gives everyone else a new group key).";
     // Feed
     "feed" Public "order?, channel?, tag?, author?, txid?, limit?, offset?" "Public posts (popular, new, friends or following) with replies, counts and tips.";
     "feed.channels" Public "" "Channels and how many posts each has.";
