@@ -2,7 +2,7 @@
 """The block race switch (arc.race, crate::arcrace; docs/proposals/ARCADE-CPU.md part 3) on a closed ARCADE chain with
 the real proof of time (Chia's VDF). Three holders of equal weight; no time keeper.
 
-1. A new arcade has the switch off. A turns it on; B and C leave it off: the chain moves on A's blocks, and B and C
+1. Unset, the switch follows the CPU level (on at balanced, off at low). A keeps it on; B and C turn it off: the chain moves on A's blocks, and B and C
    never run a proof of time of their own (no "arc proof of time" thread seen, no proof started or stopped).
 2. A turns it off too: nobody races until the tip has waited the stall time (ARCADE_ARC_RACE_STALL_S, 20 s here), then
    they race after all ("racing for this block"), and the chain still moves, every gap at least the stall time.
@@ -148,8 +148,14 @@ def main():
         call(n, "chains.add", key="arctest")
 
     print("1. Only A races", flush=True)
-    check("a new arcade has the race off", all(call(n, "arc.race")["on"] is False for n in "ABC"))
+    check("unset, it is on at the balanced CPU level", all(call(n, "arc.race")["on"] is True for n in "ABC"))
+    call("B", "cpu.set", level="low")
+    check("and off at low", call("B", "arc.race")["on"] is False)
     check("arc.status shows it", call("B", "arc.status")["race"]["on"] is False)
+    call("B", "cpu.set", level="balanced")
+    for n in "BC":
+        call(n, "arc.race", on=False)
+    check("B and C turned it off", all(call(n, "arc.race")["on"] is False for n in "BC"))
     call("A", "arc.race", on=True)
     check("A turned it on", call("A", "arc.race")["on"] is True)
     seen = {"B": 0, "C": 0}

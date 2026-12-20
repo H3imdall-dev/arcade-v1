@@ -157,14 +157,14 @@ arcade writes.
 
 `arc.race {on?}` (Options → Mine → *Race for ARCADE blocks*):
 
-- **Off** (the default on a new arcade): no proof of time of its own, for blocks or draw seeds. Its draws are still
+- **Off**: no proof of time of its own, for blocks or draw seeds. Its draws are still
   made and, when one could win, announced to the time keepers; a keeper's proof for its count still writes its block
   (no CPU here). Replicas, audits and storage pay are unchanged.
 - **Stall guard:** with the switch off, an arcade races after all once the tip has waited 25 minutes (10 blocks'
   time; `ARCADE_ARC_RACE_STALL_S` in tests), so a network where most arcades turned it off still moves.
-- **On:** it races for every block it draws for, as before. An arcade that raced before the switch existed (it has
-  written blocks or holds sealed copies) keeps it on when it updates; the choice is written once, the first time
-  it is read.
+- **On:** it races for every block it draws for, as before.
+- **Default:** until the operator sets it, the switch follows the CPU level (Options → CPU): **off at low**, on at
+  balanced and full. Nothing is stored until it is set, so changing the CPU level later moves the default too.
 - It changes only when an arcade runs a proof, never what makes a block valid: no rules version, and arcades with the
   switch on and off agree on every block. Tested: `tests/regtest/racenet.py`.
 

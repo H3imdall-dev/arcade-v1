@@ -45,7 +45,7 @@ Sealed copies are never sent between arcades: a copy sealed under one key is use
 - Test: the existing keeper net (`ARCADE_ARC_TEST_NO_OWN_PROOF`), plus a case where the keeper goes away mid-height.
 
 ### 3. "Earn storage pay, don't write blocks" option
-*Built (2026-12-19, team/arc-write): `arc.race`, Options → Mine; off by default on a new arcade; a time keeper's proof still writes its block; docs/EARN.md "Racing for blocks".*
+*Built (2026-12-19, team/arc-write): `arc.race`, Options → Mine; off by default at the low CPU level, on at balanced and full (Martin); a time keeper's proof still writes its block; docs/EARN.md "Racing for blocks".*
 - Storage pay (49 of each block's 50, plus fees) comes from passing audits (§7). Writing only earns the writer's 1 ARCADE.
 - Proposal: an operator switch next to Earn ARCADE: **Write ARCADE blocks** (on by default for Full, off for Low). With it off, the arcade keeps its replicas, passes audits and gets paid, but runs no proofs of time and announces no draws.
 - Its weight still counts in the network total, so the best score among the arcades that do write is a little worse and blocks come a little later until the next retarget brings them back to 150 s. Only the writer's share goes to others.

@@ -15,8 +15,9 @@
 //!
 //! What makes a block valid doesn't change: only when this arcade bothers to run a proof. So no rules version.
 //!
-//! Off by default for a new arcade. An arcade that already raced before this switch existed (it has written blocks or
-//! holds sealed copies) keeps it on when it updates; the choice is written once, the first time it is asked.
+//! Default (Martin 2026-12-19, ARCADE-CPU.md part 3: "Write ARCADE blocks" off for Low): until the operator sets the
+//! switch, it follows the CPU level (crate::cpu): off at low, on at balanced and full. Nothing is stored until the
+//! operator sets it, so moving the CPU level later moves the default with it.
 
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ use serde_json::{json, Value};
 
 use crate::node::Node;
 
-/// The META key of the switch: "1" on, "0" off; missing until the first time it is asked.
+/// The META key of the switch: "1" on, "0" off; missing until the operator sets it.
 const SETTING: &[u8] = b"arc_race";
 
 /// How long the tip may wait before an arcade with the switch off races after all: ten blocks' time.
@@ -33,24 +34,16 @@ pub fn stall_after() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Whether this arcade raced before the switch existed: it wrote a block, or it holds a sealed copy, on any ARCADE net.
-fn raced_before(home: &std::path::Path) -> bool {
-    let nonempty = |d: std::path::PathBuf| std::fs::read_dir(d).is_ok_and(|mut r| r.next().is_some());
-    std::fs::read_dir(home.join("arc")).is_ok_and(|nets| {
-        nets.flatten().any(|n| nonempty(n.path().join("wrote-blocks")) || nonempty(n.path().join("sealed")))
-    })
+/// The default while the operator hasn't set the switch: off at the low CPU level, on above it.
+fn default_for(level: crate::cpu::Level) -> bool {
+    level != crate::cpu::Level::Low
 }
 
-/// The switch. The first time it is asked with nothing stored, the default is decided and written: on for an arcade
-/// that raced before (see the module notes), off for a new one.
+/// The switch: the operator's choice, or the default for the CPU level in force.
 pub fn on(node: &Node) -> bool {
     match node.app.store.read(|r| r.get(arcade_app::META, SETTING)).ok().flatten() {
         Some(v) => v == b"1",
-        None => {
-            let on = raced_before(&node.home);
-            let _ = node.app.store.write(|w| w.put(arcade_app::META, SETTING, if on { b"1" } else { b"0" }));
-            on
-        }
+        None => default_for(crate::cpu::level()),
     }
 }
 
@@ -76,7 +69,7 @@ pub fn status(node: &Node) -> Value {
         "note": if on {
             "This arcade races for ARCADE blocks with its own proofs of time (up to two cores while a block is open)."
         } else {
-            "This arcade runs no proofs of time of its own: storage pay goes on; it writes a block only with a time keeper's proof, or when the chain has had no block for the stall time."
+            "This arcade runs no proofs of time of its own (the default at the low CPU level): storage pay goes on; it writes a block only with a time keeper's proof, or when the chain has had no block for the stall time."
         },
     })
 }
@@ -92,21 +85,13 @@ mod tests {
         d
     }
 
-    /// A new arcade has raced nowhere; one with a written block or a sealed copy on any net has.
+    /// Off at the low CPU level only.
     #[test]
-    fn the_default_follows_what_the_arcade_did_before() {
-        let h = home("new");
-        assert!(!raced_before(&h), "nothing at all: a new arcade");
-        std::fs::create_dir_all(h.join("arc/arctest/wrote-blocks")).unwrap();
-        std::fs::create_dir_all(h.join("arc/arctest/sealed")).unwrap();
-        assert!(!raced_before(&h), "empty folders are not a race");
-        std::fs::write(h.join("arc/arctest/wrote-blocks/ab"), b"x").unwrap();
-        assert!(raced_before(&h), "a written block");
-        let h2 = home("sealed");
-        std::fs::create_dir_all(h2.join("arc/arc/sealed/cd")).unwrap();
-        assert!(raced_before(&h2), "a sealed copy on another net");
-        let _ = std::fs::remove_dir_all(&h);
-        let _ = std::fs::remove_dir_all(&h2);
+    fn the_default_follows_the_cpu_level() {
+        use crate::cpu::Level;
+        assert!(!default_for(Level::Low));
+        assert!(default_for(Level::Balanced));
+        assert!(default_for(Level::Full));
     }
 
     #[test]
