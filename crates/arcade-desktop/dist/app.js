@@ -1334,20 +1334,33 @@ function copyText(text, btn) {
   navigator.clipboard.writeText(text).then(() => { const o = btn.textContent; btn.textContent = "Copied"; setTimeout(() => { btn.textContent = o; }, 1200); }).catch(() => {});
 }
 
+// Mine, under Options (2026-12-19: moved from its own tab): the ARCADE block race switch (arc.race), Pepecoin testnet
+// mining and Kotia staking, each read on its own so one that fails doesn't hide the others.
 async function refreshMine() {
-  const ch = picked();
-  const kot = ch.key === "kot";
-  $("k-body").hidden = !kot;
-  $("m-note").hidden = ch.home || kot; $("m-body").hidden = !ch.home;
-  $("m-note").textContent = ch.home || kot ? "" : `Mining here is for Pepecoin testnet only, and staking for Kotia. ${ch.name} is mined by its own miners and pools.`;
-  document.querySelector("#mine h1").textContent = kot ? "Stake Kotia" : "Mine testnet";
-  if (kot) return refreshStake();
-  if (!ch.home) return;
+  refreshRace();
+  refreshStake().catch(() => {});
   const m = await api("mine.status");
   $("m-state").textContent = m.running ? `mining (${m.threads} threads)` : "stopped";
   $("m-rate").textContent = m.hash_rate ? Math.round(m.hash_rate).toLocaleString() + " H/s" : "—";
   $("m-found").textContent = m.found;
 }
+async function refreshRace() {
+  let r;
+  try { r = await api("arc.race"); } catch (e) { msg($("o-race-msg"), e.message, "bad"); return; }
+  if (document.activeElement !== $("o-race")) $("o-race").checked = !!r.on;
+  if (!$("o-race-msg").dataset.kept) msg($("o-race-msg"), "");
+}
+let raceKept = 0;
+$("o-race").addEventListener("change", async (e) => {
+  const on = e.target.checked;
+  try {
+    const r = await api("arc.race", { on });
+    $("o-race-msg").dataset.kept = "1";
+    msg($("o-race-msg"), r.on ? "On: racing from the next block." : "Off: no proofs of time here from the next block.", "ok");
+  } catch (err) { e.target.checked = !on; msg($("o-race-msg"), err.message, "bad"); }
+  clearTimeout(raceKept);
+  raceKept = setTimeout(() => { delete $("o-race-msg").dataset.kept; refreshRace(); }, 4000);
+});
 
 async function refreshStake() {
   const k = await api("stake.status");
@@ -1404,10 +1417,9 @@ async function refreshOnce() {
     await refreshHome();
     const tab = document.querySelector(".tab.on").id;
     if (tab === "wallet") await refreshWallet();
-    if (tab === "mine") await refreshMine();
     if (tab === "inscribe") await refreshInscribe();
     if (tab === "activity") await refreshActivity();
-    if (tab === "options") { refreshWebUi(); await refreshOptions(); drawAccounts($("o-accs"), $("o-acc-msg"), false); }
+    if (tab === "options") { refreshWebUi(); refreshMine().catch(() => {}); await refreshOptions(); drawAccounts($("o-accs"), $("o-acc-msg"), false); }
   } catch (e) {
     $("conn").textContent = e && e.starting ? "starting the service…" : "service not running"; $("conn").className = "pill bad";
   }

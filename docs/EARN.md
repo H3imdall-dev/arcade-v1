@@ -147,6 +147,27 @@ Two weights, kept apart on purpose:
 A new arcade therefore has pay weight but **draw weight 0** until its first audit passes and 200 more blocks go by. Until
 then it can't post or attest catalog entries: it depends on arcades with draw weight to list what it keeps.
 
+## Racing for blocks: the block race switch
+
+Draw weight gives an arcade a draw for every ARCADE block, and a draw writes a block only with a proof of time
+(ARCADECHAIN.md §6.2). Running that proof is the arcade's biggest steady CPU cost: up to two cores while a block is
+open, and most draws lose (measured 2026-12-19: two full cores all the time on an 8-core arcade). The writer gets
+1 ARCADE of the block's 50; the other 49 and the fees are storage pay, shared by pay weight whether or not this
+arcade writes.
+
+`arc.race {on?}` (Options → Mine → *Race for ARCADE blocks*):
+
+- **Off** (the default on a new arcade): no proof of time of its own, for blocks or draw seeds. Its draws are still
+  made and, when one could win, announced to the time keepers; a keeper's proof for its count still writes its block
+  (no CPU here). Replicas, audits and storage pay are unchanged.
+- **Stall guard:** with the switch off, an arcade races after all once the tip has waited 25 minutes (10 blocks'
+  time; `ARCADE_ARC_RACE_STALL_S` in tests), so a network where most arcades turned it off still moves.
+- **On:** it races for every block it draws for, as before. An arcade that raced before the switch existed (it has
+  written blocks or holds sealed copies) keeps it on when it updates; the choice is written once, the first time
+  it is read.
+- It changes only when an arcade runs a proof, never what makes a block valid: no rules version, and arcades with the
+  switch on and off agree on every block. Tested: `tests/regtest/racenet.py`.
+
 ## What can earn
 
 ### Chains
