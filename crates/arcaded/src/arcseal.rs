@@ -169,47 +169,6 @@ pub fn adopt(node: &Node, from: &Net, to: &Net, take: impl Fn(&Replica) -> bool,
     n
 }
 
-/// The other arcade folder whose sealed copies this one shares (`--sealed-share`): the testnet arcade beside a mainnet
-/// one, or the other way round, on the same drive.
-static SHARE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-static SHARED_AT: AtomicU64 = AtomicU64::new(0);
-
-pub fn set_share(other_home: PathBuf) {
-    let _ = SHARE.set(other_home);
-}
-
-/// A segment's id on `net` from a replica's fields (block::CatalogEntry::segment: the poster and manifest aren't in it).
-pub fn segment_on(net: &Net, r: &Replica) -> Hash {
-    arcade_arc::block::CatalogEntry { chain: r.chain.clone(), family: r.family, first: r.first, last: r.last, bytes: r.bytes, manifest: [0; 32], root: r.root, poster: [0; 32], sig: [0; 64] }
-        .segment(net)
-}
-
-/// Take over the sealed copies the `--sealed-share` arcade made on its own network (its replicas under
-/// `<other>/arc/<its net>/sealed`) that `take` accepts for `net`, by hard link ([`adopt`]'s way): two arcades side by
-/// side, each a chain of its own, seal each segment once between them, and each still holds its copy if the other
-/// stops or deletes its own. Looked over every two minutes at most. How many were taken.
-pub fn share_from(node: &Node, net: &Net, take: impl Fn(&Replica) -> bool) -> usize {
-    let Some(other) = SHARE.get() else { return 0 };
-    let now = arcade_app::now();
-    if now < SHARED_AT.load(Ordering::Relaxed) + 120 {
-        return 0;
-    }
-    SHARED_AT.store(now, Ordering::Relaxed);
-    let to = node.home.join("arc").join(net.key).join("sealed");
-    let mut n = 0;
-    for from_net in [arcade_arc::params::TESTNET, arcade_arc::params::MAINNET] {
-        if from_net.key == net.key || from_net.seal_tag != net.seal_tag {
-            continue;
-        }
-        n += adopt_dirs(&other.join("arc").join(from_net.key).join("sealed"), &to, net, &take, |r| segment_on(net, r));
-    }
-    if n > 0 {
-        forget_cache();
-        eprintln!("arc: took over {n} sealed copies from {} (--sealed-share)", other.display());
-    }
-    n
-}
-
 fn adopt_dirs(from_base: &Path, to_base: &Path, to: &Net, take: &dyn Fn(&Replica) -> bool, segment: impl Fn(&Replica) -> Hash) -> usize {
     let Ok(rd) = std::fs::read_dir(from_base) else { return 0 };
     let mut n = 0;

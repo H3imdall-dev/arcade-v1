@@ -1823,8 +1823,10 @@ pub fn define_text(node: &Arc<Node>, text: &str) -> Result<(), String> {
 
 /// `--arc-main <block0.json>`: ARCADE mainnet as this arcade's chain, from the block 0 settings its genesis list wrote
 /// (crate::arcgenesis, checked against the assembler's signed final list there). Its rules, timings and tag are the
-/// code's own ([`params::MAINNET`]), never the file's. Mainnet runs in an arcade of its own (its own --home, ports and
-/// wallet) beside the testnet one, a chain of its own; `--sealed-share` points the two at each other's sealed copies.
+/// code's own ([`params::MAINNET`]), never the file's. Started in the arcade's own folder, it takes the place of the
+/// testnet there, with the same identity key, so the replicas carried over to mainnet's list (crate::arcgenesis) are
+/// this arcade's own. (A second arcade beside the testnet one would have a key of its own, and the replicas sealed
+/// under the first key wouldn't open for it: the mesh knows an arcade by that key, so two can't share it.)
 pub fn define_main(node: &Arc<Node>, text: &str) -> Result<(), String> {
     let s = Settings::parse(&params::MAINNET, text)?;
     if s.genesis.time != params::MAINNET.genesis_time.unwrap_or(0) {

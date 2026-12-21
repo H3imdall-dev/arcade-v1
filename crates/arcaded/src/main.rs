@@ -468,8 +468,6 @@ usage: arcaded [options]
   --p2p-only            sync from coin peers only, no mesh bootstrap
   --arc-main FILE        run ARCADE mainnet from this block 0 settings file (the block0.json its genesis
                         list wrote), in an arcade folder of its own beside the testnet one
-  --sealed-share DIR    another arcade's folder on this machine (same drive): take over its sealed
-                        copies by hard link instead of sealing them again, both ways
   --no-arc-genesis      stay out of mainnet's genesis list (built in: an arcade on the ARCADE
                         testnet takes part with the replicas it already sealed there, sealing
                         nothing new for it)
@@ -794,11 +792,6 @@ fn main() {
         if let Err(e) = arcgenesis::start_text(&node, arcgenesis::MAINNET_SETTINGS, true) {
             eprintln!("arcaded: mainnet's genesis list: {e}");
         }
-    }
-    // Another arcade's folder on this machine (the testnet one beside a mainnet one, or the other way round) whose
-    // sealed copies this one takes over by hard link instead of sealing them again (crate::arcseal::share_from).
-    if let Some(other) = opt("--sealed-share") {
-        arcseal::set_share(std::path::PathBuf::from(other));
     }
     // Pepecoin testnet installed here, or borrowed until someone installs it (crate::homeinst).
     homeinst::init(&node);
