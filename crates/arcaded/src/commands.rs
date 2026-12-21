@@ -398,6 +398,7 @@ cmds! {
     "explorer.name" Public "chain?, name" "One name.";
     "explorer.maps" Public "chain?" "Maps.";
     "explorer.map" Public "chain?, map" "One map.";
+    "explorer.map_picture" Public "chain?, map" "A block map's picture (dogemap-mondrian/1, SVG): map is a claim (4200000.dogemap) or a block height.";
     "explorer.mempool" Public "chain?" "Waiting transactions.";
     "explorer.ledger" Public "chain?" "Arcade ledger summary.";
     "explorer.ledger_tokens" Public "chain?, offset?, limit?" "Arcade ledger tokens.";

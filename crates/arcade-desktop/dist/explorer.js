@@ -940,7 +940,10 @@
   }
   async function vMap() {
     const m = await xapi("explorer.map", { chain: chain.key, claim: arg });
+    // Its picture: its block's transactions as squares (explorer.map_picture), drawn by this arcade from the block.
+    const pic = await xapi("explorer.map_picture", { chain: chain.key, map: m.claim }).catch(() => null);
     return h("div", {}, crumbs(link("Maps", "maps"), m.claim), head(m.claim),
+      pic && pic.svg ? h("img", { class: "x-mappic", src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(pic.svg), alt: `The picture of block ${pic.height}`, title: `${fmt(pic.txs)} transactions, one square each (${pic.version})`, style: "width:min(288px,100%);height:auto;display:block;margin:8px 0;border-radius:6px" }) : "",
       kv([["Winning inscription", link(`#${fmt(m.number)}`, "inscription", m.id)], ["Holder", m.owner ? addrLink(m.owner, m.owner_tag) : "—"], ["Block", link(m.claim.split(".")[0], "block", m.claim.split(".")[0])]]));
   }
 

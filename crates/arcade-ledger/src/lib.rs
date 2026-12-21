@@ -18,6 +18,7 @@ pub mod index;
 pub mod inscnames;
 pub mod launchpad;
 pub mod maps;
+pub mod mappic;
 pub mod market;
 pub mod messages;
 pub mod names;
