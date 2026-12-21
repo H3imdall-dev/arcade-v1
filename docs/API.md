@@ -350,6 +350,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 | `explorer.maps` | `/api/v1/explorer/maps` | public | chain? | Maps. |
 | `explorer.map` | `/api/v1/explorer/map` | public | chain?, map | One map. |
 | `explorer.maps_held` | `/api/v1/explorer/maps_held` | public | chain?, address, namespace?, q?, offset?, n? | The map claims an address holds now. |
+| `explorer.map_picture` | `/api/v1/explorer/map_picture` | public | chain?, map | A block map's picture (dogemap-mondrian/1, SVG): map is a claim (4200000.dogemap) or a block height. |
 | `explorer.mempool` | `/api/v1/explorer/mempool` | public | chain? | Waiting transactions. |
 | `explorer.ledger` | `/api/v1/explorer/ledger` | public | chain? | Arcade ledger summary. |
 | `explorer.ledger_tokens` | `/api/v1/explorer/ledger_tokens` | public | chain?, offset?, limit? | Arcade ledger tokens. |

@@ -147,7 +147,7 @@ pub const MAX_LENT_FILE: usize = 4 << 20;
 pub const FORWARDABLE: &[&str] = &[
     "explorer.summary", "explorer.blocks", "explorer.block", "explorer.tx", "explorer.address", "explorer.inscriptions",
     "explorer.inscription", "explorer.tokens", "explorer.token", "explorer.names", "explorer.name", "explorer.maps",
-    "explorer.map", "explorer.maps_held", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens", "explorer.ledger_token",
+    "explorer.map", "explorer.maps_held", "explorer.map_picture", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens", "explorer.ledger_token",
     "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag", "explorer.search",
     "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription", "explorer.dogefeed_address",
     "explorer.inscription_types", "explorer.site", "explorer.sites", "explorer.ledger_bytes", "explorer.page", "explorer.app_cards",
@@ -166,7 +166,7 @@ pub const PAGE_READS: &[&str] = &[
     "chains.list", "explorer.summary", "explorer.blocks", "explorer.block", "explorer.tx", "explorer.address",
     "explorer.inscriptions", "explorer.inscription", "explorer.inscription_types", "explorer.tokens", "explorer.token",
     "explorer.collections", "explorer.collection", "explorer.collection_of", "explorer.held", "explorer.names",
-    "explorer.name", "explorer.maps", "explorer.map", "explorer.maps_held", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens",
+    "explorer.name", "explorer.maps", "explorer.map", "explorer.maps_held", "explorer.map_picture", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens",
     "explorer.ledger_token", "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag",
     "explorer.search", "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription",
     "explorer.dogefeed_address", "explorer.dogefeed_keys", "explorer.earn", "explorer.a_reactions", "explorer.a_replies", "explorer.a_records",
@@ -1497,6 +1497,22 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             let items: Vec<Value> = list.iter().skip(off).take(n(100, 500) as usize)
                 .map(|m| json!({"claim": format!("{}.{}", m.n, m.ns), "n": m.n, "id": m.iid, "number": m.number})).collect();
             Ok(json!({"address": a.trim(), "chain": x.p.key, "namespace": ns, "total": list.len(), "offset": off, "complete": maps::filled(&x.node.chain, x.c()), "items": items}))
+        }
+        // A block map's picture (arcade_ledger::mappic, dogemap-mondrian/1): drawn from its block, which every keeper of
+        // the chain has; `map` a claim ("4200000.dogemap") or a height. Its squares in the chain's colour.
+        "explorer.map_picture" => {
+            let m = s("map").ok_or("give a map (4200000.dogemap) or a block height")?;
+            let m = m.trim().to_ascii_lowercase();
+            let (n, ns) = m.split_once('.').map(|(n, ns)| (n, Some(ns))).unwrap_or((m.as_str(), None));
+            if ns.is_some_and(|ns| !arcade_ledger::names::is_block_map(ns)) {
+                return Err(format!("{m} is not a block map"));
+            }
+            let h: u32 = n.parse().map_err(|_| format!("{m} is not a block map or a height"))?;
+            let hash = x.node.chain.hash_at(x.c(), h).map_err(e)?.ok_or_else(|| format!("no block {h} on {} yet", x.p.name))?;
+            let blk = parse_block(&x, &hash)?;
+            let values: Vec<u128> = blk.txs.iter().map(|t| t.outputs.iter().map(|o| o.value as u128).sum()).collect();
+            Ok(json!({"height": h, "hash": hash.to_hex(), "chain": x.p.key, "version": arcade_ledger::mappic::VERSION, "txs": values.len(),
+                      "svg": arcade_ledger::mappic::picture(x.p.key, &values)}))
         }
         "explorer.map" => {
             x.need("maps")?;
