@@ -59,6 +59,23 @@ pub struct Settings {
     /// nothing new for it, so no operator's disk or CPU is spent on mainnet by surprise. `--arc-genesis <file>` (the
     /// assembler, or an operator who wants to seal for mainnet too) keeps the full behaviour.
     pub carry_only: bool,
+    /// The launch decisions still open (`"launch_open"`, one line each, "key: what to decide"): while any is left,
+    /// mainnet's block 0 isn't written ([`launch_hold`]). The list itself still opens, takes commits and closes;
+    /// only block 0 waits. Martin takes a line out once he has set or confirmed its value.
+    pub launch_open: Vec<String>,
+}
+
+/// Why mainnet's block 0 can't be written yet, if it can't: the settings don't name the first code release (§15 step
+/// 17), or launch decisions are still open ([`Settings::launch_open`]). Other networks (the testnet, a rehearsal) never wait.
+pub fn launch_hold(s: &Settings) -> Option<String> {
+    if s.net != params::MAINNET {
+        return None;
+    }
+    if s.block_0.as_ref().is_some_and(|b| b["code"].as_str().is_none_or(|c| c.len() != 64)) {
+        return Some("block 0 isn't written: the settings' block_0.code doesn't name the first code release".into());
+    }
+    let n = s.launch_open.len();
+    (n > 0).then(|| format!("block 0 isn't written: {n} launch decision{} still open, first: {}", if n == 1 { "" } else { "s" }, s.launch_open[0]))
 }
 
 /// Mainnet's genesis list (docs/ARCADECHAIN.md §10), built in: every arcade keeps its bulletin and takes part from the
@@ -82,6 +99,11 @@ impl Settings {
         let t = |k: &str| v[k].as_u64().ok_or(format!("genesis settings: {k} (UTC seconds) missing"));
         let s = Settings {
             carry_only: v["carry_only"].as_bool().unwrap_or(false),
+            launch_open: match &v["launch_open"] {
+                Value::Null => vec![],
+                Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string).ok_or("genesis settings: launch_open is a list of lines")).collect::<Result<_, _>>()?,
+                _ => return Err("genesis settings: launch_open is a list of lines".into()),
+            },
             block_0: v.get("block_0").filter(|b| b.is_object()).cloned(),
             net,
             assembler: hex32(&v["assembler"]).ok_or("genesis settings: assembler must be an arcade id")?,
@@ -669,16 +691,20 @@ fn take_part(node: &Arc<Node>) {
             }
             let dir = board_dir(node, &net);
             let out = dir.join("final.json");
-            if !out.exists() {
+            // final.json is written once; block0.json as soon as nothing holds it (launch_hold), so a release that
+            // fills in the last launch values still writes it after final.json.
+            if !dir.join("block0.json").exists() {
                 if let Some((list, struck)) = final_list(node) {
                     let fj = final_json(&net, &list, &struck);
-                    let _ = std::fs::write(&out, fj.to_string());
-                    // Mainnet starts from a named code release only (§15 step 17).
-                    let code_missing = net == params::MAINNET && s.block_0.as_ref().is_some_and(|b| b["code"].as_str().is_none_or(|c| c.len() != 64));
-                    if code_missing {
-                        *NOTE.lock().unwrap() = "block 0 isn't written: the settings' block_0.code doesn't name the first code release".into();
+                    if !out.exists() {
+                        let _ = std::fs::write(&out, fj.to_string());
+                        eprintln!("arc genesis: final list {} ({} owners, {} entries, {} struck) written to {}", hex::encode(list.hash(&net)), list.owners.len(), list.entries.len(), struck.len(), out.display());
                     }
-                    if let (Some(b0), (Some(b1), Some(b2)), false) = (&s.block_0, beacons(node), code_missing) {
+                    let hold = launch_hold(s);
+                    if let Some(h) = &hold {
+                        *NOTE.lock().unwrap() = h.clone();
+                    }
+                    if let (Some(b0), (Some(b1), Some(b2)), None) = (&s.block_0, beacons(node), hold) {
                         let closed = closed_hash(&net);
                         let mut chain = b0.clone();
                         chain["net"] = json!(net.key);
@@ -699,8 +725,8 @@ fn take_part(node: &Arc<Node>) {
                             };
                         }
                         let _ = std::fs::write(dir.join("block0.json"), chain.to_string());
+                        eprintln!("arc genesis: block 0 written to {}", dir.join("block0.json").display());
                     }
-                    eprintln!("arc genesis: final list {} ({} owners, {} entries, {} struck) written to {}", hex::encode(list.hash(&net)), list.owners.len(), list.entries.len(), struck.len(), out.display());
                 }
             }
         }
@@ -929,6 +955,9 @@ pub fn start_text(node: &Arc<Node>, text: &str, carry_only: bool) -> Result<(), 
     }
     BOARD.get().file = Some(file);
     eprintln!("arc genesis: bulletin of {} with {n} records", SET.get().expect("set").net.key);
+    if let Some(h) = launch_hold(SET.get().expect("set")) {
+        eprintln!("arc genesis: {h}");
+    }
     let node = node.clone();
     std::thread::Builder::new()
         .name("arc genesis".into())
@@ -1006,6 +1035,8 @@ pub fn status(node: &Node) -> Result<Value, String> {
         "note": NOTE.lock().unwrap().clone(),
         // The built-in list (mainnet's, no flag): taking part with carried-over testnet replicas only.
         "carry_only": s.carry_only,
+        // Mainnet's launch decisions still open; block 0 waits for them (launch_hold).
+        "launch_open": s.launch_open, "launch_hold": launch_hold(&s),
         "carried": crate::arcseal::replicas(node, &s.net).len(),
         "final_assembler": assembler_final,
         // Block 0 here is the one the assembler signed (agreed_block0): what a release may start the network from.
@@ -1019,6 +1050,31 @@ mod tests {
     use super::*;
 
     /// The assembler's final hash travels as its own record and reads back as one.
+    #[test]
+    fn mainnet_block_0_waits_for_the_launch_sign_off() {
+        let mut v: Value = serde_json::from_str(MAINNET_SETTINGS).unwrap();
+        // Released as posted: the decisions are open, so block 0 waits.
+        let s = Settings::parse(&v.to_string()).unwrap();
+        assert!(!s.launch_open.is_empty() && launch_hold(&s).is_some(), "mainnet's list ships waiting for the launch sign-off");
+        assert!(s.launch_open.iter().all(|l| l.contains(": ")), "each open line is \"key: what to decide\"");
+        // The code release named but decisions left: still waits, naming the first one.
+        v["block_0"]["code"] = json!("ab".repeat(32));
+        let s = Settings::parse(&v.to_string()).unwrap();
+        assert!(launch_hold(&s).unwrap().contains(&s.launch_open[0]));
+        // Every decision taken out: block 0 can be written.
+        v["launch_open"] = json!([]);
+        assert_eq!(launch_hold(&Settings::parse(&v.to_string()).unwrap()), None);
+        // No code release: waits even with nothing open.
+        v["block_0"]["code"] = Value::Null;
+        assert!(launch_hold(&Settings::parse(&v.to_string()).unwrap()).unwrap().contains("block_0.code"));
+        // The testnet (and a rehearsal) never waits on it.
+        v["net"] = json!("arctest");
+        v["launch_open"] = json!(["x: y"]);
+        assert_eq!(launch_hold(&Settings::parse(&v.to_string()).unwrap()), None);
+        v["launch_open"] = json!("not a list");
+        assert!(Settings::parse(&v.to_string()).is_err());
+    }
+
     #[test]
     fn final_record_round_trips() {
         let recs = vec![Record::Closed([1; 32], [2; 64]), Record::Final([3; 32], [4; 64]), Record::Receipt([5; 32], [6; 64])];

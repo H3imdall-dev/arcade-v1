@@ -1,6 +1,16 @@
 {
  "net": "arc",
  "_note": "Mainnet genesis (docs/ARCADECHAIN.md \u00a710, \u00a715 step 17). Run with --arc-genesis on the assembler and every arcade taking part. Before 2026-12-22: set block_0.code to the first code release's id (scripts/code-publish.py) and block_0.difficulty from the expected list weight (the testnet's restart rule); both are named in block 0, so they can't change after.",
+ "launch_open": [
+  "code: block_0.code = the first code release's id (scripts/code-publish.py), named in block 0 for good",
+  "difficulty: block_0.difficulty from the expected list weight (the testnet's restart rule); 55819391973383240 is the 11-14 value",
+  "steps_per_second: block_0.steps_per_second = 250000, the testnet's proof-of-time speed; confirm or change",
+  "ledger: @tags and balances start fresh (no genesis.ledger), or carry the testnet's snapshot (the welcome text changes with it)",
+  "seal_tag: testnet seals count on mainnet (one seal domain, ARCADE/arctest), so no arcade seals twice; confirm",
+  "assembler: b2c3efb8... (the GX10) assembles mainnet's list; confirm the key",
+  "times: commits open 2026-12-22 00:00 UTC, the list closes 12-28, beacons 12-28 12:00 and 12-30 00:00, block 0 2027-01-01 00:00 UTC; confirm"
+ ],
+ "_launch_open": "Martin's sign-off: block 0 isn't written while any line is left (arcgenesis::launch_hold). The list still opens, takes commits and closes on its times; only block 0 waits. Take a line out once its value is set or confirmed.",
  "assembler": "b2c3efb8060c4ec479dffa1353f97ad1cf575fac558d72dc1cfa20a6092e634d",
  "_assembler": "the GX10",
  "segment_bytes": 16777216,
