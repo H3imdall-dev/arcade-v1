@@ -467,17 +467,18 @@ impl OrdIndexer {
         ix
     }
 
-    /// Whether the block at `height` records packs (crate::ordpack). Bitcoin-kind ord never does yet.
-    /// The block packs start at marks the index as recording them (crate::ordpack::MARKER), in its own journal.
+    /// The block packs (crate::ordpack) start at marks the index as recording them (crate::ordpack::MARKER), in its
+    /// own journal: scriptSig ord and Bitcoin-kind ord alike.
     fn mark_packs(&self, l: &Logged, p: &ChainParams, height: u32) -> Result<()> {
-        if dialect(p) != Dialect::Ord && self.packs_from.or_else(|| crate::ordpack::packs_from(p)) == Some(height) {
+        if self.packs_from.or_else(|| crate::ordpack::packs_from(p)) == Some(height) {
             l.put(STATE, &k(p.chain_no, crate::ordpack::MARKER), &height.to_be_bytes())?;
         }
         Ok(())
     }
 
+    /// Whether the block at `height` records packs (crate::ordpack).
     fn packs_at(&self, p: &ChainParams, height: u32) -> bool {
-        dialect(p) != Dialect::Ord && self.packs_from.or_else(|| crate::ordpack::packs_from(p)).is_some_and(|h| height >= h)
+        self.packs_from.or_else(|| crate::ordpack::packs_from(p)).is_some_and(|h| height >= h)
     }
 
     fn keeps(&self, number: u64) -> bool {
@@ -624,6 +625,8 @@ impl OrdIndexer {
     /// jubilee a cursed one is numbered -1, -2, ...; after, it is "vindicated" and numbered as any other.
     fn connect_ord(&self, l: &Logged, p: &ChainParams, height: u32, hash: &Hash256, block_txs: &[Tx], prevouts: &[Vec<Prevout>]) -> Result<()> {
         let c = p.chain_no;
+        self.mark_packs(l, p, height)?;
+        let packing = self.packs_at(p, height);
         let jubilant = height >= jubilee(p);
         let mut blessed = l.get(STATE, &k(c, b"next"))?.map(|v| be_u64(&v, 0)).unwrap_or(0);
         let mut cursed_n = l.get(STATE, &k(c, b"cursed"))?.map(|v| be_u64(&v, 0)).unwrap_or(0);
@@ -631,11 +634,15 @@ impl OrdIndexer {
         let mut types = crate::ordtypes::trim(l, c, blessed)?;
         let mut typed = false;
         let mut lines = String::new();
-        let mut moves = String::new();
+        // The block's move lines, hashed as they come (the same hash as of them all as one string).
+        let mut moves = Moves::new();
         // The coinbase's own value space: the subsidy first, then each transaction's fee in turn; inscriptions that
         // go to a fee wait here (ord's `self.flotsam`) for the coinbase, read after every other transaction.
         let mut reward = reward_of(p, height);
         let mut to_coinbase: Vec<Flot> = Vec::new();
+        // Packs (crate::ordpack) sent to a fee whole, on to the coinbase as one: (pack id, its row, where its `rel` 0
+        // sits in the coinbase's value space, the coin it came from).
+        let mut fee_packs: Vec<([u8; 36], Pack, i128)> = Vec::new();
         for (pos, tx) in block_txs.iter().enumerate() {
             if tx.is_coinbase() {
                 continue;
@@ -648,7 +655,11 @@ impl OrdIndexer {
             }
             let total_out: u64 = tx.outputs.iter().map(|o| o.value).sum();
             let mut floating: Vec<Flot> = Vec::new();
-            let mut inscribed: std::collections::BTreeMap<u64, ([u8; 36], u32)> = std::collections::BTreeMap::new();
+            // What sits at each place of the transaction's value so far: the first one there (by when it came: its
+            // input, carried before revealed, then id) and how many. Packed members are asked for apart ([`seen_at`]).
+            let mut inscribed: Inscribed = std::collections::BTreeMap::new();
+            // The packs the inputs carry: (input, where it starts in the transaction's value, pack id, its row).
+            let mut packs_in: Vec<(usize, u64, [u8; 36], Pack)> = Vec::new();
             let mut total_in = 0u64;
             let mut counter = 0u32;
             let mut envs_iter = envs.into_iter().peekable();
@@ -661,12 +672,18 @@ impl OrdIndexer {
                     let mut iid = [0u8; 36];
                     iid.copy_from_slice(&key[kn - 36..]);
                     l.del(LOC, &key)?;
+                    if off == ANCHOR_OFF {
+                        if let Some(pk) = l.get(PACK, &pack_key(c, &iid))?.and_then(|v| Pack::decode(&v)) {
+                            packs_in.push((j, total_in, iid, pk));
+                        }
+                        continue;
+                    }
                     carried.push((off, iid));
                 }
                 for (off, iid) in carried {
                     let offset = total_in + off;
                     floating.push(Flot { offset, iid, new: None, from: Some(input.prevout.txid), fee: false });
-                    inscribed.entry(offset).or_insert((iid, 0)).1 += 1;
+                    inscribed.entry(offset).or_insert((iid, 0, (j, 0))).1 += 1;
                 }
                 let offset = total_in;
                 let in_value = prevouts[pos].get(j).map(|x| x.value).unwrap_or(0);
@@ -675,6 +692,7 @@ impl OrdIndexer {
                 while envs_iter.peek().is_some_and(|e| e.input == j as u32) {
                     let env = envs_iter.next().unwrap();
                     let iid = iid_bytes(&txid, counter);
+                    let there = seen_at(l, c, &inscribed, &packs_in, offset)?;
                     let curse = env.unrecognized_even_field
                         || env.duplicate_field
                         || env.incomplete_field
@@ -683,11 +701,11 @@ impl OrdIndexer {
                         || env.pointer.is_some()
                         || env.pushnum
                         || env.stutter
-                        || match inscribed.get(&offset) {
-                            Some((_, count)) if *count > 1 => true,
+                        || match there {
+                            Some((_, count)) if count > 1 => true,
                             Some((first, _)) => {
                                 // A reinscription is cursed unless the first inscription there was cursed or vindicated.
-                                let row = l.get(INSC, &k(c, first))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok());
+                                let row = l.get(INSC, &k(c, &first))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok());
                                 !row.is_some_and(|r| r["n"].as_i64().is_some_and(|n| n < 0) || r["vindicated"] == true)
                             }
                             None => false,
@@ -699,13 +717,14 @@ impl OrdIndexer {
                         .filter_map(|v| crate::ordwit::id_value(v))
                         .map(|(t, i)| iid_bytes(&t, i))
                         .collect();
+                    let reinscription = if to == offset { there.is_some() } else { seen_at(l, c, &inscribed, &packs_in, to)?.is_some() };
                     floating.push(Flot {
                         offset: to,
                         iid,
                         from: None,
                         fee: false,
                         new: Some(NewIns {
-                            reinscription: inscribed.contains_key(&to),
+                            reinscription,
                             unbound: in_value == 0 || env.unrecognized_even_field,
                             cursed: curse && !jubilant,
                             vindicated: curse && jubilant,
@@ -716,7 +735,7 @@ impl OrdIndexer {
                             parents,
                         }),
                     });
-                    inscribed.entry(to).or_insert((iid, 0)).1 += 1;
+                    inscribed.entry(to).or_insert((iid, 0, (j, 1))).1 += 1;
                     counter += 1;
                 }
             }
@@ -729,6 +748,30 @@ impl OrdIndexer {
                 }
             }
             floating.sort_by_key(|f| f.offset);
+            let ends: Vec<u64> = tx.outputs.iter().scan(0u64, |e, o| { *e += o.value; Some(*e) }).collect();
+            let burns: Vec<bool> = tx.outputs.iter().map(|o| o.script_pubkey.first() == Some(&0x6a)).collect();
+            // The packs: one whose span lands in one output moves as one row; one wholly past the outputs goes to the
+            // fee as one (on to the coinbase); a split one gives up the members that don't land with most of them,
+            // and those are placed below as loose ones, after the loose ones at the same place.
+            let mut leavers: Vec<Flot> = Vec::new();
+            for (_, start, id, mut pk) in packs_in {
+                if pk.count == 0 {
+                    l.del(PACK, &pack_key(c, &id))?;
+                    continue;
+                }
+                let shift = start as i128 + pk.base as i128;
+                let lo = (shift + pk.lo as i128).max(0) as u64;
+                if lo >= total_out {
+                    fee_packs.push((id, pk, reward as i128 + shift - total_out as i128));
+                    continue;
+                }
+                let stay = self.pack_lands(l, c, &id, &mut pk, shift, &ends, &burns, false, &mut leavers)?;
+                self.pack_stays(l, c, &id, pk, stay, shift, &txid, &ends, &mut moves)?;
+            }
+            floating.extend(leavers);
+            floating.sort_by_key(|f| f.offset); // stable: the loose ones, then the leavers, at one place
+            // New packs: an output that gets at least PACK_MIN carried inscriptions (not new ones) packs them.
+            let forming = if packing { forming(&floating, &ends) } else { std::collections::BTreeMap::new() };
             let mut out_start = 0u64;
             let mut rest = floating.into_iter().peekable();
             for (vout, o) in tx.outputs.iter().enumerate() {
@@ -736,11 +779,12 @@ impl OrdIndexer {
                 while rest.peek().is_some_and(|f| f.offset < end) {
                     let f = rest.next().unwrap();
                     let off = f.offset - out_start;
-                    let burned = o.script_pubkey.first() == Some(&0x6a);
-                    self.land(l, p, height, f, Some((&txid, vout as u32, off, &o.script_pubkey)), burned, &mut blessed, &mut cursed_n, &mut moves, &mut types, &mut typed)?;
+                    let into = forming.get(&(vout as u32)).filter(|_| f.new.is_none()).map(|(base, _, _)| (iid_bytes(&txid, vout as u32), *base));
+                    self.land(l, p, height, f, Some((&txid, vout as u32, off, &o.script_pubkey)), burns[vout], into, &mut blessed, &mut cursed_n, &mut moves, &mut types, &mut typed)?;
                 }
                 out_start = end;
             }
+            formed(l, c, &txid, forming, &mut moves)?;
             // To the fee: into the coinbase's value space, after what came before.
             for f in rest {
                 to_coinbase.push(Flot { offset: reward + f.offset - out_start, fee: true, ..f });
@@ -750,6 +794,16 @@ impl OrdIndexer {
         // The coinbase, last: what went to fees lands in its outputs, or is lost past them.
         if let Some(cb) = block_txs.first().filter(|t| t.is_coinbase()) {
             let cbid = cb.txid;
+            let ends: Vec<u64> = cb.outputs.iter().scan(0u64, |e, o| { *e += o.value; Some(*e) }).collect();
+            let burns: Vec<bool> = cb.outputs.iter().map(|o| o.script_pubkey.first() == Some(&0x6a)).collect();
+            let mut leavers: Vec<Flot> = Vec::new();
+            for (id, mut pk, shift) in fee_packs {
+                let stay = self.pack_lands(l, c, &id, &mut pk, shift, &ends, &burns, true, &mut leavers)?;
+                self.pack_stays(l, c, &id, pk, stay, shift, &cbid, &ends, &mut moves)?;
+            }
+            to_coinbase.extend(leavers);
+            to_coinbase.sort_by_key(|f| f.offset); // stable; what came from the transactions is in order already
+            let forming = if packing { forming(&to_coinbase, &ends) } else { std::collections::BTreeMap::new() };
             let mut out_start = 0u64;
             let mut rest = to_coinbase.into_iter().peekable();
             for (vout, o) in cb.outputs.iter().enumerate() {
@@ -757,13 +811,14 @@ impl OrdIndexer {
                 while rest.peek().is_some_and(|f| f.offset < end) {
                     let f = rest.next().unwrap();
                     let off = f.offset - out_start;
-                    let burned = o.script_pubkey.first() == Some(&0x6a);
-                    self.land(l, p, height, f, Some((&cbid, vout as u32, off, &o.script_pubkey)), burned, &mut blessed, &mut cursed_n, &mut moves, &mut types, &mut typed)?;
+                    let into = forming.get(&(vout as u32)).filter(|_| f.new.is_none()).map(|(base, _, _)| (iid_bytes(&cbid, vout as u32), *base));
+                    self.land(l, p, height, f, Some((&cbid, vout as u32, off, &o.script_pubkey)), burns[vout], into, &mut blessed, &mut cursed_n, &mut moves, &mut types, &mut typed)?;
                 }
                 out_start = end;
             }
+            formed(l, c, &cbid, forming, &mut moves)?;
             for f in rest {
-                self.land(l, p, height, f, None, false, &mut blessed, &mut cursed_n, &mut moves, &mut types, &mut typed)?;
+                self.land(l, p, height, f, None, false, None, &mut blessed, &mut cursed_n, &mut moves, &mut types, &mut typed)?;
             }
         }
         if (blessed, cursed_n) != start {
@@ -774,7 +829,7 @@ impl OrdIndexer {
             crate::ordtypes::save(l, c, m)?;
         }
         let line: [u8; 32] = Sha256::digest(format!("{}\n{lines}", hash.to_hex()).as_bytes()).into();
-        let mv: [u8; 32] = Sha256::digest(moves.as_bytes()).into();
+        let mv: [u8; 32] = moves.hash.finalize().into();
         let mut v = line.to_vec();
         v.extend_from_slice(&mv);
         v.extend_from_slice(&(lines.lines().count() as u32).to_be_bytes());
@@ -782,7 +837,83 @@ impl OrdIndexer {
         Ok(())
     }
 
-    /// One inscription lands (or is lost: `at` None): an old one moves, a new one gets its number and row.
+    /// A Bitcoin-kind pack whose span is (partly) in a transaction's outputs: where it lands. `shift`: where its `rel`
+    /// 0 sits in the transaction's value; `ends`: where each output ends; `burns`: which outputs are burns. When the
+    /// whole span lands in one output that isn't a burn, the pack keeps every member there. Otherwise its members are
+    /// counted, a page at a time: the output (not a burn) that gets the most of them keeps the pack, narrowed to them,
+    /// and every other member leaves it as a loose one (`leavers`, in member order, which is their order in the
+    /// transaction), to land as a loose one would: in another output, a burn (marked burned, each), the fee (`fee`:
+    /// these come from the coinbase's value space) or nowhere. The output that keeps it, if one does.
+    #[allow(clippy::too_many_arguments)]
+    fn pack_lands(&self, l: &Logged, c: u16, id: &[u8; 36], pk: &mut Pack, shift: i128, ends: &[u64], burns: &[bool], fee: bool, leavers: &mut Vec<Flot>) -> Result<Option<usize>> {
+        let place = |pos: u64| ends.iter().position(|end| pos < *end);
+        let at = |rel: u64| (shift + rel as i128).max(0) as u64;
+        if let (Some(a), Some(b)) = (place(at(pk.lo)), place(at(pk.hi))) {
+            if a == b && !burns[a] {
+                return Ok(Some(a));
+            }
+        }
+        let pre = member_prefix(c, id);
+        // Output -> (count, lowest rel, highest rel).
+        let mut per: std::collections::BTreeMap<usize, (u64, u64, u64)> = std::collections::BTreeMap::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let (rows, next) = l.scan_page(MEMBER, &pre, after.as_deref(), self.member_page)?;
+            for (key, _) in &rows {
+                if let Some((rel, _)) = member_of(key) {
+                    if let Some(o) = place(at(rel)).filter(|o| !burns[*o]) {
+                        let s = per.entry(o).or_insert((0, u64::MAX, 0));
+                        s.0 += 1;
+                        s.1 = s.1.min(rel);
+                        s.2 = s.2.max(rel);
+                    }
+                }
+            }
+            match next {
+                Some(n) => after = Some(n),
+                None => break,
+            }
+        }
+        // The output with the most members keeps the pack (the first such, by output order).
+        let stay = per.iter().max_by(|a, b| a.1 .0.cmp(&b.1 .0).then(b.0.cmp(a.0))).map(|(o, _)| *o);
+        (pk.lo, pk.hi, pk.count) = stay.and_then(|o| per.get(&o)).map(|(n, lo, hi)| (*lo, *hi, *n)).unwrap_or((u64::MAX, 0, 0));
+        let from = pk.txid;
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let (rows, next) = l.scan_page(MEMBER, &pre, after.as_deref(), self.member_page)?;
+            for (key, _) in &rows {
+                let Some((rel, iid)) = member_of(key) else { continue };
+                let pos = at(rel);
+                if stay.is_none() || place(pos) != stay {
+                    l.del(MEMBER, key)?;
+                    leavers.push(Flot { offset: pos, iid, new: None, from: Some(from), fee });
+                }
+            }
+            match next {
+                Some(n) => after = Some(n),
+                None => break,
+            }
+        }
+        Ok(stay)
+    }
+
+    /// Where [`OrdIndexer::pack_lands`] left a pack: in output `stay` of `txid` (its row and anchor there, a `P` move
+    /// line), or gone.
+    #[allow(clippy::too_many_arguments)]
+    fn pack_stays(&self, l: &Logged, c: u16, id: &[u8; 36], mut pk: Pack, stay: Option<usize>, shift: i128, txid: &Hash256, ends: &[u64], moves: &mut Moves) -> Result<()> {
+        let Some(vout) = stay else { return l.del(PACK, &pack_key(c, id)) };
+        let start = if vout == 0 { 0 } else { ends[vout - 1] };
+        pk.base = (shift - start as i128) as i64;
+        pk.txid = *txid;
+        pk.vout = vout as u32;
+        l.put(PACK, &pack_key(c, id), &pk.encode())?;
+        l.put(LOC, &loc_key(c, txid, vout as u32, ANCHOR_OFF, id), &[])?;
+        moves.push(&format!("P {} {}:{vout}:{} {} {}\n", iid_str(id), txid.to_hex(), pk.base, pk.lo, pk.hi));
+        Ok(())
+    }
+
+    /// One inscription lands (or is lost: `at` None): an old one moves, a new one gets its number and row. `into`: an
+    /// old one landing in an output that forms a pack (crate::ordpack) joins it: (pack id, its base).
     #[allow(clippy::too_many_arguments)]
     fn land(
         &self,
@@ -792,9 +923,10 @@ impl OrdIndexer {
         f: Flot,
         at: Option<(&Hash256, u32, u64, &[u8])>,
         burned: bool,
+        into: Option<([u8; 36], u64)>,
         blessed: &mut u64,
         cursed_n: &mut u64,
-        moves: &mut String,
+        moves: &mut Moves,
         types: &mut Option<crate::ordtypes::Meta>,
         typed: &mut bool,
     ) -> Result<()> {
@@ -805,9 +937,17 @@ impl OrdIndexer {
             // An old one moves.
             match at {
                 Some((txid, vout, off, script)) => {
-                    l.put(LOC, &loc_key(c, txid, vout, off, &iid), &[])?;
-                    l.put(AT, &k(c, &iid), &at_val(txid, vout, off))?;
-                    moves.push_str(&format!("M {s} {}:{vout}:{off}\n", txid.to_hex()));
+                    match into {
+                        Some((id, base)) => {
+                            l.put(MEMBER, &member_key(c, &id, off - base, &iid), &[])?;
+                            l.put(AT, &k(c, &iid), &at_packed(&id, off - base))?;
+                        }
+                        None => {
+                            l.put(LOC, &loc_key(c, txid, vout, off, &iid), &[])?;
+                            l.put(AT, &k(c, &iid), &at_val(txid, vout, off))?;
+                        }
+                    }
+                    moves.push(&format!("M {s} {}:{vout}:{off}\n", txid.to_hex()));
                     if burned {
                         if let Some(mut row) = l.get(INSC, &k(c, &iid))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()) {
                             row["burned"] = json!(height);
@@ -823,7 +963,7 @@ impl OrdIndexer {
                 }
                 None => {
                     l.del(AT, &k(c, &iid))?;
-                    moves.push_str(&format!("X {s}\n"));
+                    moves.push(&format!("X {s}\n"));
                     if let Some(mut row) = l.get(INSC, &k(c, &iid))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()) {
                         row["lost"] = json!(height);
                         l.put(INSC, &k(c, &iid), row.to_string().as_bytes())?;
@@ -876,13 +1016,13 @@ impl OrdIndexer {
         let mut landed = None;
         if n.unbound {
             row["unbound"] = json!(true);
-            moves.push_str(&format!("U {s}\n"));
+            moves.push(&format!("U {s}\n"));
         } else {
             match at {
                 Some((txid, vout, off, script)) => {
                     l.put(LOC, &loc_key(c, txid, vout, off, &iid), &[])?;
                     l.put(AT, &k(c, &iid), &at_val(txid, vout, off))?;
-                    moves.push_str(&format!("B {s} {}:{vout}:{off}\n", txid.to_hex()));
+                    moves.push(&format!("B {s} {}:{vout}:{off}\n", txid.to_hex()));
                     landed = Some(holder(p, script));
                     if burned {
                         row["burned"] = json!(height);
@@ -890,7 +1030,7 @@ impl OrdIndexer {
                 }
                 None => {
                     row["lost"] = json!(height);
-                    moves.push_str(&format!("X {s}\n"));
+                    moves.push(&format!("X {s}\n"));
                 }
             }
         }
@@ -1472,6 +1612,79 @@ fn any_row(l: &Logged, table: &str, prefix: &[u8]) -> Result<bool> {
     }
 }
 
+/// What sits at each place of a Bitcoin-kind transaction's value as its inputs are read (ord's `inscribed_offsets`):
+/// place -> (the first inscription there, how many, (the input it came with, 0 carried or 1 revealed)). Packed members
+/// aren't in it: [`seen_at`] asks their packs.
+type Inscribed = std::collections::BTreeMap<u64, ([u8; 36], u32, (usize, u8))>;
+
+/// What sits at place `x` of a Bitcoin-kind transaction's value, as the per-inscription index's `inscribed` map has it
+/// at this point: (the first one there, how many, two at most from a pack). A pack's members at one place are read by
+/// that place's `rel` (up to two rows), never all of them. The first one is the one that came first: from the earlier
+/// input; from one input, the carried before the revealed and, among the carried (which are at one place in one coin),
+/// the lowest id, as the coin's rows are read.
+fn seen_at(l: &Logged, c: u16, inscribed: &Inscribed, packs: &[(usize, u64, [u8; 36], Pack)], x: u64) -> Result<Option<([u8; 36], u32)>> {
+    let mut best: Option<((usize, u8, [u8; 36]), u32)> = inscribed.get(&x).map(|(iid, n, (j, ph))| ((*j, *ph, *iid), *n));
+    for (j, start, id, pk) in packs {
+        let rel = x as i128 - (*start as i128 + pk.base as i128);
+        if rel < pk.lo as i128 || rel > pk.hi as i128 {
+            continue;
+        }
+        let pre = KeyBuf::new().u16(c).bytes(id).u64(rel as u64).done();
+        let rows = first_rows(l, MEMBER, &pre, 2)?;
+        let Some(first) = rows.first().and_then(|k| member_of(k)).map(|(_, iid)| iid) else { continue };
+        let cand = (*j, 0u8, first);
+        best = Some(match best {
+            None => (cand, rows.len() as u32),
+            Some((b, n)) => (b.min(cand), n + rows.len() as u32),
+        });
+    }
+    Ok(best.map(|((_, _, iid), n)| (iid, n)))
+}
+
+/// The first `n` keys under `prefix` (pages of a bulk build's overlay can be empty and not the last: see [`any_row`]).
+fn first_rows(l: &Logged, table: &str, prefix: &[u8], n: usize) -> Result<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let (rows, next) = l.scan_page(table, prefix, after.as_deref(), n)?;
+        out.extend(rows.into_iter().map(|(k, _)| k).take(n - out.len()));
+        match next {
+            Some(nx) if out.len() < n => after = Some(nx),
+            _ => return Ok(out),
+        }
+    }
+}
+
+/// The packs a Bitcoin-kind transaction (or the coinbase) forms: each output that at least [`PACK_MIN`] carried
+/// inscriptions (none new) land in. Output -> (the lowest offset there: the pack's base, the highest, how many).
+fn forming(flots: &[Flot], ends: &[u64]) -> std::collections::BTreeMap<u32, (u64, u64, u64)> {
+    let mut m: std::collections::BTreeMap<u32, (u64, u64, u64)> = std::collections::BTreeMap::new();
+    for f in flots.iter().filter(|f| f.new.is_none()) {
+        if let Some(o) = ends.iter().position(|end| f.offset < *end) {
+            let off = f.offset - if o == 0 { 0 } else { ends[o - 1] };
+            let s = m.entry(o as u32).or_insert((u64::MAX, 0, 0));
+            s.0 = s.0.min(off);
+            s.1 = s.1.max(off);
+            s.2 += 1;
+        }
+    }
+    m.retain(|_, s| s.2 >= PACK_MIN as u64);
+    m
+}
+
+/// The rows of the packs [`forming`] found, once their members have landed: each one's row, its anchor and an `F` move
+/// line (as scriptSig ord writes them).
+fn formed(l: &Logged, c: u16, txid: &Hash256, forming: std::collections::BTreeMap<u32, (u64, u64, u64)>, moves: &mut Moves) -> Result<()> {
+    for (vout, (base, top, count)) in forming {
+        let id = iid_bytes(txid, vout);
+        let pk = Pack { txid: *txid, vout, base: base as i64, lo: 0, hi: top - base, count };
+        l.put(PACK, &pack_key(c, &id), &pk.encode())?;
+        l.put(LOC, &loc_key(c, txid, vout, ANCHOR_OFF, &id), &[])?;
+        moves.push(&format!("F {} {}:{vout}:{base} {count}\n", iid_str(&id), txid.to_hex()));
+    }
+    Ok(())
+}
+
 /// Whether a transaction's input 0 can be an envelope piece of a scriptSig-ord chain: a genesis piece ("ord", count,
 /// content type, ...) or a later piece (its first push is the countdown number, at most 8 bytes). Wider than what
 /// [`start`], [`genesis_ctype`] and [`more`] accept, never narrower.
@@ -1822,7 +2035,7 @@ pub fn location(db: &ChainDb, p: &ChainParams, id: &str) -> Option<(arcade_chain
 /// one, so it must not seal, offer or judge ord segments there until its ord index is rebuilt from the height.
 pub fn packed_rows_ok(db: &ChainDb, p: &ChainParams, last: u64) -> bool {
     let Some(h) = crate::ordpack::packs_from(p) else { return true };
-    if last < h as u64 || dialect(p) == Dialect::Ord {
+    if last < h as u64 {
         return true;
     }
     let c = p.chain_no;

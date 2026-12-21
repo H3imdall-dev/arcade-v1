@@ -2003,12 +2003,51 @@ pub fn by_net(net: &str) -> Option<&'static ChainParams> {
 
 /// CONSENSUS: the height (of that chain) each chain's ord index records packs from, by chain key (crate docs of
 /// `arcade_ledger::ordpack`, which reads it as `PACKS_FROM`). Here so the ARCADE network's catalog rules
-/// (`arcade_arc`) and the ord index name the same heights.
-pub const ORD_PACKS_FROM: &[(&str, u32)] = &[("doge", 5_780_000)];
+/// (`arcade_arc`) and the ord index name the same heights. Every height is a whole ord segment's first (a multiple of
+/// 10,000): a segment is either all per-inscription or all packed.
+///
+/// Dogecoin from 5,780,000 (ARCADE rules version 9). Every other chain with an ord index from ARCADE rules version 12
+/// ([`ord_packs_rules`]), placed 2026-12-21 so that nothing the ARCADE testnet lists or waits on changes form:
+/// - Bitcoin-kind ord (Taproot envelopes: Litecoin, Bitcoin, their testnets, Junkcoin) and Dogecoin's testnet, where no
+///   ord segment is listed or waiting: from the first segment of their ord index, so the piles inscribed so far are
+///   packed too (Litecoin's ord journals ran to about 12.5 MB a block past block 2,930,000, nearly all of it moves of
+///   a few coins carrying tens of thousands of inscriptions each). An arcade that indexed one of them past its height
+///   with an older release seals no ord segment of it from there until it rebuilds that ord index ([`crate`] docs of
+///   `arcade_ledger::ord::packed_rows_ok`).
+/// - The other scriptSig-ord chains, whose ord indexes are built and listed: from the first segment past about two
+///   weeks beyond the tip of that day, so no arcade has to rebuild anything (Bellscoin: from its tip as last seen, about
+///   1,370,000 on that day).
+pub const ORD_PACKS_FROM: &[(&str, u32)] = &[
+    ("doge", 5_780_000),
+    // Bitcoin-kind and Dogecoin's testnet: from the start of their ord index.
+    ("ltc", 2_420_000),
+    ("ltctest", 2_740_000),
+    ("btc", 760_000),
+    ("btctest", 160_000),
+    ("jkc", 1_150_000),
+    ("dogetest", 68_100_000),
+    // The rest: ahead of the tip (2026-12-21: pep 1,344,603; peptest 1,601,119; dgb 24,777,730; dgbtest 833,860;
+    // flop 979,888; shic 1,007,874; wjk 266,168; lky 1,232,271).
+    ("pep", 1_370_000),
+    ("peptest", 1_630_000),
+    ("dgb", 24_860_000),
+    ("dgbtest", 920_000),
+    ("flop", 1_010_000),
+    ("shic", 1_030_000),
+    ("wjk", 290_000),
+    ("lky", 1_240_000),
+    ("bel", 1_400_000),
+];
 
 /// The height chain `key`'s ord index records packs from, if scheduled ([`ORD_PACKS_FROM`]).
 pub fn ord_packs_from(key: &str) -> Option<u32> {
     ORD_PACKS_FROM.iter().find(|(k, _)| *k == key).map(|(_, h)| *h)
+}
+
+/// CONSENSUS: the ARCADE rules version from which the catalog lists chain `key`'s packed ord segments (those from
+/// [`ord_packs_from`]): 9 for Dogecoin, 12 for every chain packs were scheduled on with it.
+pub fn ord_packs_rules(key: &str) -> u32 {
+    if key == "doge" { 9 } else { 12 }
 }
 
 /// A chain by its key, any capitalisation ("DOGE", "PEPtest"); the old mesh names
