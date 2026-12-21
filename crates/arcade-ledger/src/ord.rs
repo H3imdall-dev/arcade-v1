@@ -400,6 +400,8 @@ pub struct Born<'a> {
     pub txid: &'a Hash256,
     /// Holder of the output it landed in; None when it went to the fee.
     pub landed: Option<String>,
+    /// The output and offset it landed at (None: the fee, or a dialect that doesn't say).
+    pub at: Option<(u32, u64)>,
     pub reinscription: bool,
 }
 
@@ -412,6 +414,13 @@ pub struct Moved<'a> {
     pub txid: &'a Hash256,
     /// Holder of the output it moved to; None when it went to the fee.
     pub to: Option<String>,
+    /// The block it moved in.
+    pub height: u32,
+    /// The transaction it moved in, when the dialect hands it over (the scriptSig chains do; riders that judge the
+    /// whole transaction, such as crate::dogecraft's sales, need it).
+    pub tx: Option<&'a Tx>,
+    /// The output and offset it moved to (None: the fee).
+    pub at: Option<(u32, u64)>,
 }
 
 /// Rides on the ord index, in the same commit: births in number order, moves as they happen.
@@ -444,7 +453,11 @@ impl OrdIndexer {
         for r in riders {
             match *r {
                 "names" => hooks.push(Box::new(crate::names::NamesHook)),
-                "maps" => hooks.push(Box::new(crate::maps::MapsHook)),
+                "maps" => {
+                    hooks.push(Box::new(crate::maps::MapsHook));
+                    // Dogecraft is a Dogemaps game: its saves and crates ride with the maps (crate::dogecraft).
+                    hooks.push(Box::new(crate::dogecraft::DogecraftHook));
+                }
                 "tokens" => hooks.push(Box::new(crate::tokens::TokensHook { groups: None })),
                 _ => {}
             }
@@ -817,7 +830,7 @@ impl OrdIndexer {
                     if let (false, Some(ft)) = (self.hooks.is_empty(), f.from) {
                         let who = (!f.fee).then(|| holder(p, script));
                         for h in &self.hooks {
-                            h.moved(l, c, &Moved { params: p, iid: &iid, from_txid: &ft, txid, to: who.clone() })?;
+                            h.moved(l, c, &Moved { params: p, iid: &iid, from_txid: &ft, txid, to: who.clone(), height, tx: None, at: Some((vout, off)) })?;
                         }
                     }
                 }
@@ -830,7 +843,7 @@ impl OrdIndexer {
                     }
                     if let Some(ft) = f.from {
                         for h in &self.hooks {
-                            h.moved(l, c, &Moved { params: p, iid: &iid, from_txid: &ft, txid: &ft, to: None })?;
+                            h.moved(l, c, &Moved { params: p, iid: &iid, from_txid: &ft, txid: &ft, to: None, height, tx: None, at: None })?;
                         }
                     }
                 }
@@ -912,7 +925,7 @@ impl OrdIndexer {
         if number > 0 {
             for h in &self.hooks {
                 h.born(l, c, &Born { params: p, iid: &iid, number: number as u64, height: height, ctype: &ct, body: &body,
-                                     pieces: 1, txid: &n.txid, landed: landed.clone(), reinscription: n.reinscription })?;
+                                     pieces: 1, txid: &n.txid, landed: landed.clone(), at: None, reinscription: n.reinscription })?;
             }
         }
         Ok(())
@@ -1321,6 +1334,7 @@ impl OrdIndexer {
             heap.push(std::cmp::Reverse((0, birth_src, iid)));
         }
         let mut landed: Option<String> = None;
+        let mut landed_at: Option<(u32, u64)> = None;
         while let Some(std::cmp::Reverse((pp, src, iid))) = heap.pop() {
             let iid = &iid;
             // Where it came from: a loose one's own coin, a leaver's pack's coin (one for the whole pack, not a
@@ -1359,9 +1373,10 @@ impl OrdIndexer {
                         let who = holder(p, &tx.outputs[vout as usize].script_pubkey);
                         if is_birth {
                             landed = Some(who);
+                            landed_at = Some((vout, off));
                         } else if let Some(ft) = &ft {
                             for h in &self.hooks {
-                                h.moved(l, c, &Moved { params: p, iid, from_txid: ft, txid: &txid, to: Some(who.clone()) })?;
+                                h.moved(l, c, &Moved { params: p, iid, from_txid: ft, txid: &txid, to: Some(who.clone()), height, tx: Some(tx), at: Some((vout, off)) })?;
                             }
                         }
                     }
@@ -1378,7 +1393,7 @@ impl OrdIndexer {
                     if !is_birth {
                         if let Some(ft) = &ft {
                             for h in &self.hooks {
-                                h.moved(l, c, &Moved { params: p, iid, from_txid: ft, txid: &txid, to: None })?;
+                                h.moved(l, c, &Moved { params: p, iid, from_txid: ft, txid: &txid, to: None, height, tx: Some(tx), at: None })?;
                             }
                         }
                     }
@@ -1430,7 +1445,7 @@ impl OrdIndexer {
             }
             for h in &self.hooks {
                 h.born(l, c, &Born { params: p, iid: &iid, number, height: height, ctype: &ct, body: &cm.p.body,
-                                     pieces: cm.p.pieces, txid: &txid, landed: landed.clone(), reinscription: row.get("re").is_some() })?;
+                                     pieces: cm.p.pieces, txid: &txid, landed: landed.clone(), at: landed_at, reinscription: row.get("re").is_some() })?;
             }
         }
         Ok(())

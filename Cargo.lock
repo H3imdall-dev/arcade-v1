@@ -218,6 +218,7 @@ dependencies = [
  "arcade-chaindb",
  "arcade-msg",
  "arcade-store",
+ "base64 0.23.1",
  "bs58",
  "hex",
  "regex",

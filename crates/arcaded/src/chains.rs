@@ -101,7 +101,7 @@ pub(crate) fn tables_of(index: &str) -> Vec<String> {
         "messages" => s(arcade_ledger::messages::TABLES),
         "ord" => s(&[arcade_ledger::ord::TABLES, arcade_ledger::ord::DERIVED].concat()),
         "names" => s(&[arcade_ledger::names::CLAIM, arcade_ledger::names::WIN]),
-        "maps" => s(&[arcade_ledger::maps::MAP, arcade_ledger::maps::BY_IID]),
+        "maps" => [s(&[arcade_ledger::maps::MAP, arcade_ledger::maps::BY_IID]), s(arcade_ledger::dogecraft::TABLES)].concat(),
         "tokens" => s(&[arcade_ledger::tokens::TICK, arcade_ledger::tokens::BAL, arcade_ledger::tokens::HOLDER, arcade_ledger::tokens::XFER]),
         "collections" => s(arcade_ledger::collreg::TABLES),
         "dogefeed" => s(&arcade_ledger::dproto::tables()),

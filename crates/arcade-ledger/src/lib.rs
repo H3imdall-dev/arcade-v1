@@ -10,6 +10,7 @@ pub mod collreg;
 pub mod cards;
 pub mod content;
 pub mod digidollar;
+pub mod dogecraft;
 pub mod dproto;
 pub mod dunes;
 pub mod engine;

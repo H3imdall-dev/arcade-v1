@@ -363,6 +363,13 @@ from the arcade's own lookups, never from the page's words:
 | `explorer.maps` | `/api/v1/explorer/maps` | public | chain? | Maps. |
 | `explorer.map` | `/api/v1/explorer/map` | public | chain?, map | One map. |
 | `explorer.maps_held` | `/api/v1/explorer/maps_held` | public | chain?, address, namespace?, q?, offset?, n? | The map claims an address holds now. |
+| `explorer.dogecraft` | `/api/v1/explorer/dogecraft` | public | chain? | Dogecraft on this chain: its creator, the blocks its saves and crates are read from, the block its real crate list began. |
+| `explorer.dogecraft_saves` | `/api/v1/explorer/dogecraft_saves` | public | chain?, map?, offset?, n? | Dogecraft's built maps, each with the save that counts (newest first), or one map's. |
+| `explorer.dogecraft_crates` | `/api/v1/explorer/dogecraft_crates` | public | chain?, address | The Dogecraft crates an address holds now. |
+| `explorer.dogecraft_crate` | `/api/v1/explorer/dogecraft_crate` | public | chain?, id | One Dogecraft crate: kind, tier, holder, whether it is opened (its receipt), its live listing, a market fee it owes. |
+| `explorer.dogecraft_opened` | `/api/v1/explorer/dogecraft_opened` | public | chain?, address | The Dogecraft crates an address opened. |
+| `explorer.dogecraft_listings` | `/api/v1/explorer/dogecraft_listings` | public | chain?, kind?, tier?, opened?, character?, seller?, sort?, offset?, n? | One page of live Dogecraft crate listings. |
+| `explorer.dogecraft_sales` | `/api/v1/explorer/dogecraft_sales` | public | chain?, crate?, address? | Past Dogecraft crate sales of a crate, or by or to an address. |
 | `explorer.map_picture` | `/api/v1/explorer/map_picture` | public | chain?, map | A block map's picture (dogemap-mondrian/1, SVG): map is a claim (4200000.dogemap) or a block height. |
 | `explorer.mempool` | `/api/v1/explorer/mempool` | public | chain? | Waiting transactions. |
 | `explorer.ledger` | `/api/v1/explorer/ledger` | public | chain? | Arcade ledger summary. |

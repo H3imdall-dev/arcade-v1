@@ -401,6 +401,13 @@ cmds! {
     "explorer.maps" Public "chain?" "Maps.";
     "explorer.map" Public "chain?, map" "One map.";
     "explorer.maps_held" Public "chain?, address, namespace?, q?, offset?, n?" "The map claims an address holds now.";
+    "explorer.dogecraft" Public "chain?" "Dogecraft on this chain: its creator, the blocks its saves and crates are read from, the block its real crate list began.";
+    "explorer.dogecraft_saves" Public "chain?, map?, offset?, n?" "Dogecraft's built maps, each with the save that counts (newest first), or one map's.";
+    "explorer.dogecraft_crates" Public "chain?, address" "The Dogecraft crates an address holds now.";
+    "explorer.dogecraft_crate" Public "chain?, id" "One Dogecraft crate: kind, tier, holder, whether it is opened (its receipt), its live listing, a market fee it owes.";
+    "explorer.dogecraft_opened" Public "chain?, address" "The Dogecraft crates an address opened.";
+    "explorer.dogecraft_listings" Public "chain?, kind?, tier?, opened?, character?, seller?, sort?, offset?, n?" "One page of live Dogecraft crate listings.";
+    "explorer.dogecraft_sales" Public "chain?, crate?, address?" "Past Dogecraft crate sales of a crate, or by or to an address.";
     "explorer.map_picture" Public "chain?, map" "A block map's picture (dogemap-mondrian/1, SVG): map is a claim (4200000.dogemap) or a block height.";
     "explorer.mempool" Public "chain?" "Waiting transactions.";
     "explorer.ledger" Public "chain?" "Arcade ledger summary.";
@@ -797,6 +804,10 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("keys", "array", "Chain keys."),
     ("kid", "string", "A registrar key id."),
     ("kind", "string", "A kind: what it is depends on the command (see its allowed values)."),
+    ("opened", "boolean", "Dogecraft listings: true opened crates only, false unopened only."),
+    ("character", "string", "A Dogecraft character (billy, dead, briggimus, punk, minidoge, heimdall)."),
+    ("seller", "string", "The address that listed it."),
+    ("crate", "string", "A Dogecraft crate's inscription id."),
     ("kinds", "array|string", "Kinds to keep (an array, or a comma list)."),
     ("login", "string", "A password login key: PBKDF2-SHA512 of the password under vault.salt's salt (32 bytes, hex)."),
     ("salt", "string", "A login key's salt (16 bytes, hex), as vault.salt gave it."),

@@ -148,6 +148,7 @@ pub const FORWARDABLE: &[&str] = &[
     "explorer.summary", "explorer.blocks", "explorer.block", "explorer.tx", "explorer.address", "explorer.inscriptions",
     "explorer.inscription", "explorer.tokens", "explorer.token", "explorer.names", "explorer.name", "explorer.maps",
     "explorer.map", "explorer.maps_held", "explorer.map_picture", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens", "explorer.ledger_token",
+    "explorer.dogecraft", "explorer.dogecraft_saves", "explorer.dogecraft_crates", "explorer.dogecraft_crate", "explorer.dogecraft_opened", "explorer.dogecraft_listings", "explorer.dogecraft_sales",
     "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag", "explorer.search",
     "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription", "explorer.dogefeed_address",
     "explorer.inscription_types", "explorer.site", "explorer.sites", "explorer.ledger_bytes", "explorer.page", "explorer.app_cards",
@@ -167,6 +168,7 @@ pub const PAGE_READS: &[&str] = &[
     "explorer.inscriptions", "explorer.inscription", "explorer.inscription_types", "explorer.tokens", "explorer.token",
     "explorer.collections", "explorer.collection", "explorer.collection_of", "explorer.held", "explorer.names",
     "explorer.name", "explorer.maps", "explorer.map", "explorer.maps_held", "explorer.map_picture", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens",
+    "explorer.dogecraft", "explorer.dogecraft_saves", "explorer.dogecraft_crates", "explorer.dogecraft_crate", "explorer.dogecraft_opened", "explorer.dogecraft_listings", "explorer.dogecraft_sales",
     "explorer.ledger_token", "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag",
     "explorer.search", "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription",
     "explorer.dogefeed_address", "explorer.dogefeed_keys", "explorer.earn", "explorer.a_reactions", "explorer.a_replies", "explorer.a_records",
@@ -363,6 +365,7 @@ fn needed_index(cmd: &str, req: &Value) -> Option<&'static str> {
         "explorer.tokens" | "explorer.token" | "explorer.token_note" => "tokens",
         "explorer.names" | "explorer.name" | "explorer.site" | "explorer.sites" => "names",
         "explorer.maps" | "explorer.map" | "explorer.maps_held" => "maps",
+        c if c.starts_with("explorer.dogecraft") => "maps",
         "explorer.collections" | "explorer.collection" | "explorer.collection_of" => "collections",
         "explorer.dogefeed" | "explorer.dogefeed_tx" | "explorer.dogefeed_inscription" | "explorer.dogefeed_address" => "dogefeed",
         "explorer.msg_file" => "messages",
@@ -1534,6 +1537,9 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             let owner = ord::inscription(&x.node.chain, x.p, &id).and_then(|v| v["owner"].as_str().map(String::from));
             Ok(json!({"claim": q, "number": num, "id": id, "owner": owner, "owner_tag": owner.as_deref().and_then(|o| tag_of(&x, o))}))
         }
+        // Dogecraft, the Dogemaps game (arcade_ledger::dogecraft): its saves, crates and their market, read over the maps
+        // index on Dogecoin.
+        c if c.starts_with("explorer.dogecraft") => dogecraft_read(&x, c, req),
         "explorer.mempool" => mempool(&x),
         // tx.activity's history of up to 500 addresses, from an arcade keeping the chain's Addresses index: what an
         // arcade that only borrows the chain reads instead (crate::sitesvc::activity).
@@ -3608,5 +3614,53 @@ mod op_return_tests {
         assert_eq!(op_return_view(&script(&other)).1["record"], "arcade");
         // Not an OP_RETURN script at all.
         assert_eq!(op_return_view(&[0x76, 0xa9]).0, None);
+    }
+}
+
+/// `explorer.dogecraft*`: Dogecraft's saves and crates (arcade_ledger::dogecraft; docs/DOGECRAFT.md).
+fn dogecraft_read(x: &Ctx, cmd: &str, req: &Value) -> Result<Value, String> {
+    use arcade_ledger::dogecraft;
+    x.need("maps")?;
+    x.need("ord")?;
+    let cf = dogecraft::cfg(x.p).ok_or_else(|| format!("Dogecraft isn't read on {}", x.p.name))?;
+    let (db, p, c) = (&x.node.chain, x.p, x.c());
+    let s = |k: &str| req[k].as_str().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let address = || -> Result<String, String> {
+        let a = s("address").ok_or("give an address")?;
+        crate::ddsvc::lookup_script(p, &a).ok_or_else(|| format!("{a} is not a {} address", p.name))?;
+        Ok(a)
+    };
+    match cmd {
+        "explorer.dogecraft" => Ok(json!({"chain": p.key, "creator": cf.creator, "saves_from": cf.saves_from, "crates_from": cf.crates_from,
+                                          "real_from": dogecraft::real_height(db, c), "saves_complete": dogecraft::filled(db, c)})),
+        "explorer.dogecraft_saves" => {
+            let map = match s("map") {
+                Some(m) => Some(dogecraft::map_n(&m).ok_or("map: a claim such as 6505258.dogemap")?),
+                None => None,
+            };
+            let n = req["n"].as_u64().unwrap_or(20).clamp(1, 500) as usize;
+            Ok(dogecraft::saves(db, p, map, req["offset"].as_u64().unwrap_or(0) as usize, n))
+        }
+        "explorer.dogecraft_crates" => {
+            let a = address()?;
+            Ok(json!({"address": a, "real_from": dogecraft::real_height(db, c), "items": dogecraft::crates_of(db, p, &a)}))
+        }
+        "explorer.dogecraft_opened" => {
+            let a = address()?;
+            Ok(json!({"address": a, "items": dogecraft::opened_by(db, p, &a)}))
+        }
+        "explorer.dogecraft_crate" => {
+            let id = s("id").or_else(|| s("crate")).ok_or("give a crate's inscription id")?;
+            dogecraft::crate_info(db, p, &id).ok_or_else(|| format!("{id} is not a Dogecraft crate"))
+        }
+        "explorer.dogecraft_listings" => Ok(dogecraft::listings(db, p, req)),
+        "explorer.dogecraft_sales" => {
+            let (cr, a) = (s("crate"), s("address"));
+            if cr.is_none() && a.is_none() {
+                return Err("give a crate or an address".into());
+            }
+            Ok(json!({"items": dogecraft::sales(db, p, cr.as_deref(), a.as_deref())}))
+        }
+        _ => Err(format!("unknown command {cmd}")),
     }
 }

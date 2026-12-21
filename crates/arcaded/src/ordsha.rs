@@ -126,6 +126,23 @@ pub fn run(node: Arc<Node>) {
                 std::thread::sleep(PAUSE);
             }
         }
+        // Dogecraft's saves from before this arcade kept them (arcade_ledger::dogecraft::fill), with the maps.
+        for p in ord_chains(&node).into_iter().filter(|p| arcade_ledger::dogecraft::cfg(p).is_some() && crate::chains::indexes_of(&node, p).iter().any(|i| i == "maps")) {
+            loop {
+                if crate::chains::installing_now(&node).is_some() {
+                    break;
+                }
+                match arcade_ledger::dogecraft::fill(&node.chain, p, BATCH as usize) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("dogecraft {}: {e} (tries again later)", p.key);
+                        break;
+                    }
+                }
+                std::thread::sleep(PAUSE);
+            }
+        }
         std::thread::sleep(Duration::from_secs(120));
     }
 }
