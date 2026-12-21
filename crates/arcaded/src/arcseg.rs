@@ -1827,10 +1827,10 @@ mod tests {
         assert!(JOURNALED.contains(&(DUNES, arcade_ledger::dunes::INDEX)));
         assert_eq!(arcade_ledger::dunes::INDEX, "dune.v2");
         assert!(segment::FAMILIES.contains(&DUNES));
-        // Rules version 10 (RULES_DUNES, with arc roots): taken from the height a network schedules it at; mainnet nowhere yet.
+        // Rules version 10 (RULES_DUNES, with arc roots): taken from the height a network schedules it at; mainnet from block 0.
         use arcade_arc::params::{Net, MAINNET, RULES_DUNES, TESTNET};
         assert_eq!(RULES_DUNES, 10);
-        assert!(!segment::family_at(&MAINNET, DUNES, 10_000_000));
+        assert!(segment::family_at(&MAINNET, DUNES, 0) && segment::family_at(&MAINNET, DUNES, 10_000_000));
         const V10: Net = Net { rules: &[(3, 0), (9, 50), (10, 100)], ..TESTNET };
         assert!(!segment::family_at(&V10, DUNES, 99));
         assert!(segment::family_at(&V10, DUNES, 100) && segment::family_at(&V10, DUNES, 10_000_000));

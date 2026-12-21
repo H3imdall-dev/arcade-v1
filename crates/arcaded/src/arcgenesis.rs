@@ -405,7 +405,7 @@ fn beacons(node: &Node) -> (Option<Hash>, Option<Hash>) {
         return ((now >= s.beacon_1).then_some(a), (now >= s.beacon_2).then_some(b));
     }
     let Some(p) = arcade_chain::params::by_key(&s.beacon_chain) else { return (None, None) };
-    let Ok(Some(tip)) = node.chain.tip(p.chain_no) else { return (None, None) };
+    let Ok(Some(tip)) = node.chain.tip(p.chain_no) else { return borrowed_beacons(node, s, p) };
     let time_at = |h: u32| -> Option<u64> {
         let id = node.chain.hash_at(p.chain_no, h).ok().flatten()?;
         Some(node.chain.header(p.chain_no, &id).ok().flatten()?.header.time as u64)
@@ -430,6 +430,37 @@ fn beacons(node: &Node) -> (Option<Hash>, Option<Hash>) {
     };
     let now = arcade_app::now();
     ((now >= s.beacon_1).then(|| find(s.beacon_1)).flatten(), (now >= s.beacon_2).then(|| find(s.beacon_2)).flatten())
+}
+
+/// Easiest target a lent beacon header may have: Bitcoin's difficulty 1 divided by ten trillion (its difficulty is
+/// over a hundred trillion now), so a made-up header costs about a tenth of a Bitcoin block's work, and the beacon
+/// takes seven of them.
+fn easiest_beacon_target() -> arcade_chain::pow::U256 {
+    arcade_chain::pow::target_from_bits(0x1d00ffff).expect("difficulty 1").div_u64(10_000_000_000_000)
+}
+
+/// The beacons for an arcade without the beacon chain (no Bitcoin here): from its lenders, checked
+/// (crate::borrow::beacon_from_lenders). Each is looked up once found, and tried at most once a minute until then.
+fn borrowed_beacons(node: &Node, s: &Settings, p: &'static arcade_chain::params::ChainParams) -> (Option<Hash>, Option<Hash>) {
+    static FOUND: Mutex<[Option<Hash>; 2]> = Mutex::new([None, None]);
+    static TRIED: Mutex<[u64; 2]> = Mutex::new([0, 0]);
+    let now = arcade_app::now();
+    let mut out = *FOUND.lock().unwrap();
+    for (k, t) in [s.beacon_1, s.beacon_2].into_iter().enumerate() {
+        if out[k].is_some() || now < t || now < TRIED.lock().unwrap()[k] + 60 {
+            continue;
+        }
+        TRIED.lock().unwrap()[k] = now;
+        match crate::borrow::beacon_from_lenders(node, p, t, s.beacon_depth, &easiest_beacon_target()) {
+            Ok(id) => {
+                eprintln!("arc genesis: beacon {} from lenders of {}: {}", k + 1, p.name, id.to_hex());
+                out[k] = Some(id.0);
+                FOUND.lock().unwrap()[k] = Some(id.0);
+            }
+            Err(e) => *NOTE.lock().unwrap() = format!("beacon {} from lenders of {}: {e}", k + 1, p.name),
+        }
+    }
+    (out[0], out[1])
 }
 
 fn current_phase(node: &Node) -> Phase {
@@ -885,6 +916,16 @@ mod tests {
         assert_eq!(Record::decode_all(&blob), recs);
     }
 
+    /// A lent beacon header must carry real work: Bitcoin's headers of 2025-26 pass, an easy made-up one doesn't.
+    #[test]
+    fn lent_beacon_headers_need_real_work() {
+        let easiest = easiest_beacon_target();
+        let today = arcade_chain::pow::target_from_bits(0x1702_3a04).unwrap(); // a Bitcoin block of late 2025
+        assert!(today <= easiest);
+        assert!(arcade_chain::pow::target_from_bits(0x1d00ffff).unwrap() > easiest);
+        assert!(arcade_chain::pow::target_from_bits(0x1b00ffff).unwrap() > easiest, "difficulty 65,536 is far too easy");
+    }
+
     /// The built-in list is mainnet's, parses, and is kept until a week after its block 0.
     #[test]
     fn builtin_list_is_mainnets() {
@@ -921,7 +962,10 @@ mod tests {
     #[test]
     fn a_sealed_family_the_catalog_does_not_take_is_left_out_of_the_genesis_batch() {
         let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-        for net in [params::TESTNET, params::MAINNET] {
+        // Mainnet lists dunes from block 0 now (rules version 10 there): a mainnet-like network without version 10 keeps
+        // an unlisted family to test.
+        const MAIN_BEFORE_V10: Net = Net { rules: &[(2, 0)], ..params::MAINNET };
+        for net in [params::TESTNET, MAIN_BEFORE_V10] {
             let listed = vec![replica(&net, &key, segment::FAMILY_BLOCKS, 0), replica(&net, &key, segment::FAMILY_ORD, 0), replica(&net, &key, segment::FAMILY_BLOCKS, params::RANGE)];
             let mut with_dunes = listed.clone();
             // Among the others, as arcseal::replicas sorts them (chain, family, first).

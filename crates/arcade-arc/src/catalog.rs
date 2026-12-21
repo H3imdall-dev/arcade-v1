@@ -725,12 +725,12 @@ pub(crate) mod tests {
         let mut c = Catalog::new(NET4, FULL);
         c.apply(&[Item::CatalogEntry(b)], 10, &over).unwrap();
         assert!(c.get(&bid).is_some_and(|l| l.light));
-        // Which families a tenth lists, by version; mainnet has no version 4, so its index families need half.
+        // Which families a tenth lists, by version; mainnet runs version 4 from block 0, so a tenth lists them all there.
         for f in segment::FAMILIES.iter().copied() {
             let raw = f == segment::FAMILY_BLOCKS || f == segment::FAMILY_COINS;
             assert_eq!(light_family(&NET4, f, 9), raw);
             assert!(light_family(&NET4, f, 10));
-            assert!((0..1_000_000).step_by(997).all(|h| !light_family(&MAINNET, f, h) || raw));
+            assert!((0..1_000_000).step_by(997).all(|h| light_family(&MAINNET, f, h)));
         }
     }
 
@@ -804,12 +804,12 @@ pub(crate) mod tests {
             assert_eq!(offer(&pep, at), Ok(()));
             assert_eq!(offer(&blocks, at), Ok(()));
         }
-        // Mainnet has no version 9: it lists no packed ord rows at any height.
+        // Mainnet runs version 9 from block 0 (with the testnet's other versions): it lists packed ord rows at every height.
         let mut main = entry_on(&MAINNET, &secret(1), "doge", 0, last_plain + 1, just_full(last_plain + 2), 1);
         main.family = segment::FAMILY_ORD;
         main.sig = block::sign(&secret(1), &main.message(&MAINNET));
         for at in [1, v9, params::MAINNET_V8_HEIGHT, params::MAINNET_V8_HEIGHT + 1_000_000] {
-            assert_eq!(Catalog::new(MAINNET, FULL).apply(&[Item::CatalogEntry(main.clone())], at, &held()).map(|_| ()), Err(packed()), "mainnet at block {at}");
+            assert_eq!(Catalog::new(MAINNET, FULL).apply(&[Item::CatalogEntry(main.clone())], at, &held()).map(|_| ()), Ok(()), "mainnet at block {at}");
         }
     }
 
@@ -831,11 +831,11 @@ pub(crate) mod tests {
             }
             r
         };
-        // Below version 4 (and on mainnet, which has none): refused as an unknown family is (13 is one).
+        // Below version 4: refused as an unknown family is (13 is one). Mainnet runs version 4 from block 0: taken.
         let d = of(&NET4, segment::FAMILY_DOGEFEED);
         assert_eq!(offer(&mut Catalog::new(NET4, FULL), &d, 9), Err(unknown()));
         assert_eq!(offer(&mut Catalog::new(NET4, FULL), &of(&NET4, 13), 9), Err(unknown()));
-        assert_eq!(offer(&mut Catalog::new(MAINNET, FULL), &of(&MAINNET, segment::FAMILY_DOGEFEED), 500_000), Err(unknown()));
+        assert_ne!(offer(&mut Catalog::new(MAINNET, FULL), &of(&MAINNET, segment::FAMILY_DOGEFEED), 500_000), Err(unknown()));
         assert!(Catalog::new(NET4, FULL).list_at_genesis(&[d.clone()]).is_err(), "nor in block 0's list");
         // From version 4: taken as any family; an unknown family and collections (11, kept, not listed) still aren't.
         let mut c = Catalog::new(NET4, FULL);

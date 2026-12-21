@@ -312,7 +312,7 @@ mod tests {
     use super::*;
 
     /// Dunes segments come with rules version 10 (the testnet from 15,000), not with version 9 (ord packs, testnet from
-    /// 13,000); mainnet lists none.
+    /// 13,000); mainnet from block 0.
     #[test]
     fn dunes_are_listed_with_arc_roots_not_with_ord_packs() {
         let (v9, v10) = (params::RULES_V9_HEIGHT, params::RULES_V10_HEIGHT);
@@ -322,8 +322,9 @@ mod tests {
         for h in [v10, v10 + 1, u64::MAX] {
             assert!(family_at(&params::TESTNET, FAMILY_DUNES, h), "dunes not listed at {h}");
         }
+        // Mainnet runs version 10 from block 0: dunes listed from the start.
         for h in [0, v9, v10, u64::MAX] {
-            assert!(!family_at(&params::MAINNET, FAMILY_DUNES, h), "dunes listed on mainnet at {h}");
+            assert!(family_at(&params::MAINNET, FAMILY_DUNES, h), "dunes not listed on mainnet at {h}");
         }
         assert!(family_at(&params::TESTNET, FAMILY_ORD, v9));
     }
@@ -563,7 +564,8 @@ mod tests {
         assert!(!canonical_at(&params::TESTNET, "doge", FAMILY_BLOCKS, v10 - 1));
         assert!(canonical_at(&params::TESTNET, "doge", FAMILY_BLOCKS, v10) && canonical_at(&params::TESTNET, "doge", FAMILY_BLOCKS, u64::MAX));
         assert!(!canonical_at(&params::TESTNET, "ltc", FAMILY_BLOCKS, u64::MAX) && !canonical_at(&params::TESTNET, "doge", FAMILY_ORD, u64::MAX));
-        assert!([0, v10, u64::MAX].iter().all(|h| !canonical_at(&params::MAINNET, "doge", FAMILY_BLOCKS, *h)));
+        // Mainnet runs version 10 from block 0: merge-mined blocks are listed in canonical form from the start.
+        assert!([0, v10, u64::MAX].iter().all(|h| canonical_at(&params::MAINNET, "doge", FAMILY_BLOCKS, *h)));
     }
 
     #[test]
