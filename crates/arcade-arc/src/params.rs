@@ -95,6 +95,11 @@ pub struct Net {
     pub wif_version: u8,
     /// Mixed into every hash and signature, so nothing made for one network is valid on the other.
     pub tag: &'static [u8],
+    /// Mixed into a segment's place ([`crate::block::slot`]), the mask every sealed leaf is made from, and nothing
+    /// else. The same on the testnet and mainnet ([`SEAL_TAG`]), so a sealed copy made on the testnet is a replica on
+    /// mainnet as it stands: no arcade seals again for mainnet's genesis list. Catalog entries, segment ids, commits,
+    /// proofs, openings and signatures all stay under `tag`, so nothing made on one network counts as an act on the other.
+    pub seal_tag: &'static [u8],
     /// Block 0's time (seconds since 1970, UTC). `None` until the testnet's date is set.
     pub genesis_time: Option<u64>,
     /// The listed chains (§2.3), by V1.0's keys: only their segments can be in the catalog. Consensus reads them at a
@@ -360,6 +365,10 @@ impl Net {
     }
 }
 
+/// The seal domain the testnet and mainnet share ([`Net::seal_tag`]): the testnet's own tag, so every replica already
+/// sealed on the testnet keeps its mask.
+pub const SEAL_TAG: &[u8] = b"ARCADE/arctest";
+
 pub const MAINNET: Net = Net {
     key: "arc",
     chain_no: 1000,
@@ -367,6 +376,7 @@ pub const MAINNET: Net = Net {
     p2sh_version: 0x1c,
     wif_version: 0x97,
     tag: b"ARCADE/arc",
+    seal_tag: SEAL_TAG,
     // 2027-01-01 00:00:00 UTC.
     genesis_time: Some(1_798_761_600),
     listed: &["arc", "pep", "peptest", "doge", "dgb", "flop", "wjk", "kot", "ltc", "btc"],
@@ -389,6 +399,7 @@ pub const TESTNET: Net = Net {
     p2sh_version: 0x57,
     wif_version: 0xd3,
     tag: b"ARCADE/arctest",
+    seal_tag: SEAL_TAG,
     genesis_time: None,
     // The main network's, and the other test chains: small, so cheap to try things on.
     listed: &["arctest", "pep", "peptest", "doge", "dgb", "dgbtest", "flop", "wjk", "kot", "ltc", "ltctest", "btc"],

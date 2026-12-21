@@ -466,6 +466,9 @@ usage: arcaded [options]
   --no-mesh             no mesh links at all
   --no-seeds            don't dial the seed arcades
   --p2p-only            sync from coin peers only, no mesh bootstrap
+  --no-arc-genesis      stay out of mainnet's genesis list (built in: an arcade on the ARCADE
+                        testnet takes part with the replicas it already sealed there, sealing
+                        nothing new for it)
   --stun-port N|0       STUN port (default 3478; 0: none). Binding requests, so a peer can learn
                         its public address, and call media when the relay is on. Not the wallet,
                         and not the HTTP API
@@ -773,6 +776,12 @@ fn main() {
         if let Err(e) = arcgenesis::start(&node, std::path::Path::new(&settings)) {
             eprintln!("arcaded: --arc-genesis: {e}");
             std::process::exit(1);
+        }
+    } else if opt("--arc-local").is_none() && !args.iter().any(|a| a == "--no-arc-genesis") && arcgenesis::builtin_wanted(arcade_app::now()) {
+        // Mainnet's genesis list, built in: every arcade on the testnet takes part with the replicas it already sealed
+        // there (carried over, no sealing again), with no flag. `--no-arc-genesis` keeps it out.
+        if let Err(e) = arcgenesis::start_text(&node, arcgenesis::MAINNET_SETTINGS, true) {
+            eprintln!("arcaded: mainnet's genesis list: {e}");
         }
     }
     // Pepecoin testnet installed here, or borrowed until someone installs it (crate::homeinst).

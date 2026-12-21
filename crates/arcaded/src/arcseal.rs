@@ -133,21 +133,77 @@ fn read_replica(dir: &std::path::Path) -> Option<Replica> {
     })
 }
 
-/// Every finished replica this arcade holds on `net` (kept in memory; read again after a seal).
+/// Every finished replica this arcade holds on `net` (kept in memory per network; read again after a seal). An arcade
+/// on the testnet that takes part in mainnet's genesis list asks for both, so each network has its own list.
 pub fn replicas(node: &Node, net: &Net) -> Vec<Replica> {
-    if let Some(v) = CACHE.lock().unwrap().clone() {
-        return v;
+    if let Some((_, v)) = CACHE.lock().unwrap().iter().find(|(k, _)| *k == net.key) {
+        return v.clone();
     }
     let v = replicas_on_disk(node, net);
-    *CACHE.lock().unwrap() = Some(v.clone());
+    let mut c = CACHE.lock().unwrap();
+    c.retain(|(k, _)| *k != net.key);
+    c.push((net.key, v.clone()));
     v
 }
 
-static CACHE: Mutex<Option<Vec<Replica>>> = Mutex::new(None);
+static CACHE: Mutex<Vec<(&'static str, Vec<Replica>)>> = Mutex::new(Vec::new());
 
 /// The replica list changed (a seal finished, a chain was removed).
 pub fn forget_cache() {
-    *CACHE.lock().unwrap() = None;
+    CACHE.lock().unwrap().clear();
+}
+
+/// Take the replicas sealed on `from` over to `to` where one sealed copy serves both (the same seal domain,
+/// params::Net::seal_tag): each one `take` accepts gets a folder on `to` named by `to`'s segment id (`segment`), its
+/// sealed leaves hard-linked (no second copy on disk) and its replica.json written with that id. The mask is checked to
+/// be `to`'s own for the place, so a replica that wouldn't open on `to` is never taken. Already taken: left as is.
+/// Returns how many were taken this time.
+pub fn adopt(node: &Node, from: &Net, to: &Net, take: impl Fn(&Replica) -> bool, segment: impl Fn(&Replica) -> Hash) -> usize {
+    if from.key == to.key || from.seal_tag != to.seal_tag {
+        return 0;
+    }
+    let n = adopt_dirs(&node.home.join("arc").join(from.key).join("sealed"), &node.home.join("arc").join(to.key).join("sealed"), to, take, segment);
+    if n > 0 {
+        forget_cache();
+    }
+    n
+}
+
+fn adopt_dirs(from_base: &Path, to_base: &Path, to: &Net, take: impl Fn(&Replica) -> bool, segment: impl Fn(&Replica) -> Hash) -> usize {
+    let Ok(rd) = std::fs::read_dir(from_base) else { return 0 };
+    let mut n = 0;
+    for r in rd.filter_map(|e| read_replica(&e.ok()?.path())) {
+        if !take(&r) || r.mask != arcade_arc::block::slot(to, &r.chain, r.family, r.first) {
+            continue;
+        }
+        let seg = segment(&r);
+        let dir = to_base.join(hex::encode(seg));
+        if dir.join("replica.json").exists() {
+            continue;
+        }
+        let Ok(mut v) = std::fs::read(r.dir.join("replica.json")).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ())) else { continue };
+        let done = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(&dir)?;
+            // One copy on disk: a hard link, never a second sealed.bin. A drive that can't link (another file system)
+            // is skipped, so the operator's disk never fills by surprise.
+            std::fs::hard_link(r.dir.join("sealed.bin"), dir.join("sealed.bin"))?;
+            if r.dir.join("tree.cache").exists() {
+                std::fs::copy(r.dir.join("tree.cache"), dir.join("tree.cache"))?;
+            }
+            v["segment"] = json!(hex::encode(seg));
+            v["carried_from"] = json!({"net": r.dir.parent().and_then(|p| p.parent()).and_then(|p| p.file_name()).and_then(|f| f.to_str()), "segment": hex::encode(r.segment)});
+            // replica.json last: a folder without it is no replica (read_replica), so a run cut short is retried whole.
+            std::fs::write(dir.join("replica.json"), v.to_string())
+        })();
+        match done {
+            Ok(()) => n += 1,
+            Err(e) => {
+                eprintln!("arc: {} {} {}..{} not carried over to {}: {e}", r.chain, r.family, r.first, r.last, to.key);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+    n
 }
 
 fn replicas_on_disk(node: &Node, net: &Net) -> Vec<Replica> {
@@ -213,7 +269,7 @@ pub fn seal_with(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: H
         }
         *s = Some((hex::encode(segment), 0, bytes.div_ceil(DATA_LEAF as u64), Some((p.key.to_string(), family, first, last))));
     }
-    let r = seal_into(node, p, family, &dir, segment, first, last, bytes, root, canon, units);
+    let r = seal_into(node, net, p, family, &dir, segment, first, last, bytes, root, canon, units);
     *SEALING.lock().unwrap() = None;
     forget_cache();
     if r.is_err() {
@@ -223,11 +279,12 @@ pub fn seal_with(node: &Node, net: &Net, p: &ChainParams, family: u8, segment: H
 }
 
 #[allow(clippy::too_many_arguments)]
-fn seal_into(node: &Node, p: &ChainParams, family: u8, dir: &std::path::Path, segment: Hash, first: u64, last: u64, bytes: u64, root: Hash, canon: bool,
+fn seal_into(node: &Node, net: &Net, p: &ChainParams, family: u8, dir: &std::path::Path, segment: Hash, first: u64, last: u64, bytes: u64, root: Hash, canon: bool,
              units: &mut dyn FnMut(u64) -> Result<Vec<u8>, String>) -> Result<Replica, String> {
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(dir).map_err(io)?;
-    let mask = arcade_arc::block::slot(&crate::arcsvc::defined_net().map(|d| d.0).ok_or("no ARCADE chain here")?, p.key, family, first);
+    // The place on the network it is sealed for (a genesis list's, while this arcade runs another chain).
+    let mask = arcade_arc::block::slot(net, p.key, family, first);
     // 1. The segment's bytes as one file (blocks, then the table), checked against the root.
     let data_path = dir.join("data.bin");
     {
@@ -1531,6 +1588,47 @@ pub(crate) fn sealed_unit_form(node: &Node, net: &Net, chain: &str, family: u8, 
 
 #[cfg(test)]
 mod tests {
+    /// A testnet replica is carried over to mainnet as a hard link (one copy on disk) under mainnet's segment id, once;
+    /// one whose mask isn't mainnet's for its place, or that `take` refuses, stays where it is.
+    #[test]
+    fn testnet_replicas_carry_over_to_mainnet_without_a_second_copy() {
+        use arcade_arc::params::{MAINNET, TESTNET};
+        let root = std::env::temp_dir().join(format!("arcseal-carry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to) = (root.join("arctest").join("sealed"), root.join("arc").join("sealed"));
+        let mk = |name: &str, chain: &str, first: u64, mask: [u8; 32]| {
+            let d = from.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("sealed.bin"), vec![7u8; 256]).unwrap();
+            std::fs::write(d.join("tree.cache"), b"roots").unwrap();
+            let v = serde_json::json!({"chain": chain, "family": 0, "first": first, "last": first + 99, "bytes": 200, "leaves": 2,
+                "segment": hex::encode([1u8; 32]), "root": hex::encode([2u8; 32]), "replica_root": hex::encode([3u8; 32]),
+                "mask": hex::encode(mask), "sealed_at": 1, "canon": false});
+            std::fs::write(d.join("replica.json"), v.to_string()).unwrap();
+        };
+        mk("good", "pep", 0, arcade_arc::block::slot(&TESTNET, "pep", 0, 0));
+        mk("badmask", "pep", 100, [9u8; 32]);
+        mk("refused", "dgb", 0, arcade_arc::block::slot(&TESTNET, "dgb", 0, 0));
+        let seg = |r: &super::Replica| { let mut h = [0u8; 32]; h[0] = r.first as u8; h[1] = r.chain.as_bytes()[0]; h };
+        assert_eq!(super::adopt_dirs(&from, &to, &MAINNET, |r| r.chain != "dgb", seg), 1);
+        let dir = to.join(hex::encode(seg(&super::read_replica(&from.join("good")).unwrap())));
+        let r = super::read_replica(&dir).expect("carried over");
+        assert_eq!((r.chain.as_str(), r.first, r.replica_root), ("pep", 0, [3u8; 32]));
+        assert_eq!(r.segment, seg(&r), "named by mainnet's segment id");
+        assert_eq!(r.mask, arcade_arc::block::slot(&MAINNET, "pep", 0, 0));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(dir.join("sealed.bin")).unwrap().ino(), std::fs::metadata(from.join("good").join("sealed.bin")).unwrap().ino(), "a hard link, not a copy");
+        }
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 1, "the bad mask and the refused one stay behind");
+        assert_eq!(super::adopt_dirs(&from, &to, &MAINNET, |_| true, seg), 1, "only dgb is new the second time");
+        // The testnet's copy going (a chain removed) leaves mainnet's whole.
+        std::fs::remove_dir_all(from.join("good")).unwrap();
+        assert_eq!(std::fs::read(dir.join("sealed.bin")).unwrap(), vec![7u8; 256]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn remove_chain_takes_only_that_coins_seals() {
         let root = std::env::temp_dir().join(format!("arcseal-rm-{}", std::process::id()));
