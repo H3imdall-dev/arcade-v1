@@ -996,6 +996,7 @@ pub fn newcomers(node: &Node) -> Value {
     open.sort_by(|a, b| b["at"].as_u64().cmp(&a["at"].as_u64()));
     let can = chain().is_ok() && crate::arcsvc::lends().is_some() && node.app.has_wallet().unwrap_or(false);
     json!({"open": open, "auto": auto_on(node), "amount": welcome_amount(node), "day_cap": welcome_day_cap(node), "day_cap_max": NODE_DAILY_CAP, "head_start": HEAD_START_SECS,
+           "light": light_on(node), "light_cap": light_day_cap(node), "light_cap_max": LIGHT_DAILY_MAX,
            "min": WELCOME_MIN, "max": WELCOME_MAX, "can_send": can, "scores": scores(node)})
 }
 

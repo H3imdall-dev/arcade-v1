@@ -399,6 +399,10 @@ async function refreshWelcomeOpts() {
     if (document.activeElement !== $("o-wel-auto")) $("o-wel-auto").checked = !!w.auto;
     if (document.activeElement !== $("o-wel-amount")) $("o-wel-amount").value = w.amount / 1e8;
     if (document.activeElement !== $("o-wel-cap")) { $("o-wel-cap").value = w.day_cap || 100; $("o-wel-cap").max = w.day_cap_max || 100; }
+    const hasLight = w.light !== undefined;
+    $("o-wel-light").disabled = !hasLight; $("o-wel-light-cap").disabled = !hasLight; $("o-wel-light-cap-set").disabled = !hasLight;
+    if (document.activeElement !== $("o-wel-light")) $("o-wel-light").checked = !!w.light;
+    if (document.activeElement !== $("o-wel-light-cap")) { $("o-wel-light-cap").value = w.light_cap || 10; $("o-wel-light-cap").max = w.light_cap_max || 100; }
   } catch (e) { /* not on this arcade */ }
 }
 $("o-wel-auto").addEventListener("change", async (e) => {
@@ -415,6 +419,18 @@ $("o-wel-set").addEventListener("click", async () => {
 
 $("o-wel-cap-set").addEventListener("click", async () => {
   try { const r = await api("faucet.welcome_set", { day_cap: Math.round(Number($("o-wel-cap").value)) }); say("o-wel-msg", r.day_cap ? `This arcade welcomes at most ${r.day_cap} new arcades a day by itself.` : "This arcade's version has no daily cap yet: it comes with the next update.", !r.day_cap); }
+  catch (e) { say("o-wel-msg", e.message, true); }
+  refreshWelcomeOpts();
+});
+
+// Browser users' first ARCADE (faucet.welcome_set light / light_cap): off unless the operator turns it on.
+$("o-wel-light").addEventListener("change", async (e) => {
+  try { await api("faucet.welcome_set", { light: e.target.checked }); say("o-wel-msg", e.target.checked ? "Browser users who ask get their first 1 ARCADE from this arcade (at most 3 a day for users one arcade asked for)." : "Browser gifts off: this arcade pays no browser users."); }
+  catch (err) { say("o-wel-msg", err.message, true); }
+  refreshWelcomeOpts();
+});
+$("o-wel-light-cap-set").addEventListener("click", async () => {
+  try { const r = await api("faucet.welcome_set", { light_cap: Math.round(Number($("o-wel-light-cap").value)) }); say("o-wel-msg", `This arcade gives at most ${r.light_cap} browser users their first ARCADE a day.`); }
   catch (e) { say("o-wel-msg", e.message, true); }
   refreshWelcomeOpts();
 });
