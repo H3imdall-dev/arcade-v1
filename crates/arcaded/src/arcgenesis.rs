@@ -81,7 +81,7 @@ impl Settings {
         };
         let t = |k: &str| v[k].as_u64().ok_or(format!("genesis settings: {k} (UTC seconds) missing"));
         let s = Settings {
-            carry_only: false,
+            carry_only: v["carry_only"].as_bool().unwrap_or(false),
             block_0: v.get("block_0").filter(|b| b.is_object()).cloned(),
             net,
             assembler: hex32(&v["assembler"]).ok_or("genesis settings: assembler must be an arcade id")?,
@@ -99,6 +99,11 @@ impl Settings {
                 b => Some((hex32(&b[0]).ok_or("genesis settings: fixed_beacons are two hashes")?, hex32(&b[1]).ok_or("genesis settings: fixed_beacons are two hashes")?)),
             },
         };
+        // block_0 becomes the chain's settings (block0.json): the proof of time's speed must be in it, or no arcade can
+        // start the chain from it (a rehearsal found mainnet's list without it).
+        if s.block_0.as_ref().is_some_and(|b| b["steps_per_second"].as_u64().is_none_or(|v| v < 1)) {
+            return Err("genesis settings: block_0.steps_per_second (the proof of time's steps a second) missing".into());
+        }
         let order = [s.opens, s.closes, s.beacon_1, s.answers_1_by, s.beacon_2, s.answers_2_by];
         if order.windows(2).any(|w| w[1] <= w[0]) {
             return Err("genesis settings: the times must rise: opens, closes, beacon_1, answers_1_by, beacon_2, answers_2_by".into());
@@ -755,6 +760,21 @@ pub fn agreed_block0(node: &Node) -> Result<PathBuf, String> {
     }
 }
 
+/// `ARCADE_GENESIS_REHEARSAL=1`: a rehearsal of the list and the move on a closed network (arcades with --no-seeds):
+/// block 0's time is the one the list's block0.json names instead of mainnet's 2027-01-01, so it can happen now.
+pub fn rehearsal() -> bool {
+    std::env::var_os("ARCADE_GENESIS_REHEARSAL").is_some_and(|v| v == "1")
+}
+
+/// Block 0's time the move waits for: mainnet's, or in a rehearsal the agreed block0.json's.
+fn main_time(dir: &std::path::Path) -> Option<u64> {
+    if rehearsal() {
+        let v: Value = serde_json::from_slice(&std::fs::read(dir.join("block0.json")).ok()?).ok()?;
+        return v["genesis"]["time"].as_u64();
+    }
+    params::MAINNET.genesis_time
+}
+
 /// `--stay-on-testnet`: this arcade doesn't move to mainnet at block 0 (it keeps taking part in the list).
 pub static STAY_ON_TESTNET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -763,6 +783,19 @@ pub static STAY_ON_TESTNET: std::sync::atomic::AtomicBool = std::sync::atomic::A
 const AGREED: &str = "agreed";
 /// Written once the welcome to mainnet was shown ([`welcome`]).
 const WELCOMED: &str = "welcomed";
+/// Written when mainnet couldn't start from the agreed block 0 ([`move_failed`]): the arcade stays on the testnet and
+/// doesn't restart for the move again (each start would fail the same way) until the file is gone.
+const MOVE_FAILED: &str = "move-failed";
+
+/// The move to mainnet failed at this start: say so, once, and keep the arcade from restarting for it again.
+pub fn move_failed(node: &Node, why: &str) {
+    let dir = main_board(&node.home);
+    let first = !dir.join(MOVE_FAILED).exists();
+    let _ = std::fs::write(dir.join(MOVE_FAILED), why);
+    if first {
+        let _ = node.app.event("arcade", &format!("ARCADE mainnet couldn't start here ({why}): this arcade stays on the testnet; an update with the fix moves it"));
+    }
+}
 
 fn main_board(home: &std::path::Path) -> PathBuf {
     home.join("arc").join(format!("genesis-{}", params::MAINNET.key))
@@ -772,7 +805,7 @@ fn main_board(home: &std::path::Path) -> PathBuf {
 /// assembler's ([`AGREED`]) and block 0's time has come. Read from the folder alone (no list loaded yet).
 pub fn mainnet_at_start(home: &std::path::Path) -> Option<String> {
     let dir = main_board(home);
-    if !dir.join(AGREED).exists() || arcade_app::now() < params::MAINNET.genesis_time? {
+    if !dir.join(AGREED).exists() || dir.join(MOVE_FAILED).exists() || arcade_app::now() < main_time(&dir)? {
         return None;
     }
     std::fs::read_to_string(dir.join("block0.json")).ok()
@@ -792,7 +825,7 @@ fn switch_check(node: &Node) {
             let fin = BOARD.get().final_hash.map(|x| hex::encode(x.0)).unwrap_or_default();
             if std::fs::write(dir.join(AGREED), fin).is_ok() {
                 eprintln!("arc genesis: block 0 agreed with the assembler's final list: this arcade moves to mainnet at block 0");
-                let _ = node.app.event("arcade", "ARCADE mainnet's block 0 is agreed: this arcade moves to mainnet at 2027-01-01 00:00 UTC by itself (same folder, keys and sealed copies; start it with --stay-on-testnet to stay)");
+                let _ = node.app.event("arcade", "ARCADE mainnet's block 0 is agreed: this arcade moves to mainnet at block 0's time (2027-01-01 00:00 UTC) by itself, with the same folder, keys and sealed copies; start it with --stay-on-testnet to stay");
             }
         }
         return;
@@ -800,8 +833,9 @@ fn switch_check(node: &Node) {
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let on_testnet = crate::arcsvc::defined_net().is_some_and(|d| d.0.key == params::TESTNET.key);
     if on_testnet
+        && !dir.join(MOVE_FAILED).exists()
         && !STAY_ON_TESTNET.load(std::sync::atomic::Ordering::Relaxed)
-        && params::MAINNET.genesis_time.is_some_and(|t| arcade_app::now() >= t)
+        && main_time(&dir).is_some_and(|t| arcade_app::now() >= t)
         && !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst)
     {
         eprintln!("arc genesis: block 0's time: restarting onto ARCADE mainnet");

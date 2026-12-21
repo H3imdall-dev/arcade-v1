@@ -16,6 +16,8 @@
   "time": 1798761600,
   "difficulty": "55819391973383240",
   "clock": "vdf",
+  "steps_per_second": 250000,
+  "_steps_per_second": "the proof of time's steps a second, as on the testnet (arctest.json); block0.json can't start a chain without it",
   "code": null,
   "_times": "2026-12-22 commits open (moved a day from 12-21, SadFrog 2026-12-20: more time to prepare the launch); 12-28 the list closes; beacons 12-28 12:00 and 12-30 00:00; answers by 12-29 12:00 and 12-31 00:00; 12-31 the final list (corrected from receipts) is public; block 0 2027-01-01 00:00 UTC"
  }

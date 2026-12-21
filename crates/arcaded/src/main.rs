@@ -786,6 +786,7 @@ fn main() {
             Ok(()) => arcgenesis::welcome(&node),
             Err(e) => {
                 eprintln!("arcaded: ARCADE mainnet from the agreed block 0: {e}; staying on the testnet");
+                arcgenesis::move_failed(&node, &e);
                 if let Err(e) = arcsvc::define_text(&node, arcsvc::TESTNET_SETTINGS) {
                     eprintln!("arcaded: the built-in ARCADE testnet: {e}");
                 }

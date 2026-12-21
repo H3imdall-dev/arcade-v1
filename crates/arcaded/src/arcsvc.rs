@@ -1829,10 +1829,18 @@ pub fn define_text(node: &Arc<Node>, text: &str) -> Result<(), String> {
 /// under the first key wouldn't open for it: the mesh knows an arcade by that key, so two can't share it.)
 pub fn define_main(node: &Arc<Node>, text: &str) -> Result<(), String> {
     let s = Settings::parse(&params::MAINNET, text)?;
-    if s.genesis.time != params::MAINNET.genesis_time.unwrap_or(0) {
+    // A rehearsal on a closed network (crate::arcgenesis::rehearsal): mainnet's rules and tag with block 0 at the
+    // rehearsal's own time. Never on the public mesh: the rehearsal's arcades run with --no-seeds.
+    let net = if crate::arcgenesis::rehearsal() { Net { genesis_time: None, ..params::MAINNET } } else { params::MAINNET };
+    if net.genesis_time.is_some_and(|t| s.genesis.time != t) {
         return Err("settings: block 0's time isn't mainnet's".into());
     }
-    define_with(node, params::MAINNET, s)
+    // An arcade that ran the testnet itself runs mainnet itself after the move (not only borrowing it).
+    let ran_testnet = node.app.store.read(|r| r.get(arcade_app::META, &installed_key(&params::TESTNET))).map_err(db_err)?.is_some();
+    if ran_testnet {
+        node.app.store.write(|w| w.put(arcade_app::META, &installed_key(&net), b"1")).map_err(db_err)?;
+    }
+    define_with(node, net, s)
 }
 
 fn define_with(node: &Arc<Node>, net: Net, s: Settings) -> Result<(), String> {
