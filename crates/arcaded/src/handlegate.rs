@@ -33,7 +33,7 @@ const CHAIN_FAMILIES: &[&str] = &["blocks", "coins"];
 /// Explorer reads that show index data.
 pub const GATED_READS: &[&str] = &[
     "explorer.inscriptions", "explorer.inscription", "explorer.inscription_types", "explorer.tokens", "explorer.token",
-    "explorer.names", "explorer.name", "explorer.maps", "explorer.map", "explorer.ledger", "explorer.ledger_tokens",
+    "explorer.names", "explorer.name", "explorer.maps", "explorer.map", "explorer.maps_held", "explorer.ledger", "explorer.ledger_tokens",
     "explorer.ledger_token", "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.ledger_bytes",
     "explorer.search", "explorer.collections", "explorer.collection", "explorer.collection_of",
     "explorer.held", "explorer.token_note", "explorer.prize_rows",

@@ -1,6 +1,9 @@
 //! Finding a file on chain by its bytes (arcade_ledger::ordsha): `explorer.find_sha` for the Inscribe helper's
 //! "already on chain?" step, and the background pass that hashes the inscriptions from before the table.
 //!
+//! The same thread fills each chain's maps.v1.iid from its maps.v1.map once (arcade_ledger::maps::fill: the map claims
+//! by inscription, for `explorer.maps_held`); the maps index adds new claims to it with each block.
+//!
 //! The pass waits while any chain installs or the ARCADE chain catches up, and goes a few thousand inscriptions at a
 //! time with a pause between, so it never competes with syncing; the ord index hashes new inscriptions itself.
 
@@ -95,6 +98,28 @@ pub fn run(node: Arc<Node>) {
                     }
                     Err(e) => {
                         eprintln!("ord sha {}: {e} (tries again later)", p.key);
+                        break;
+                    }
+                }
+                std::thread::sleep(PAUSE);
+            }
+        }
+        for p in ord_chains(&node).into_iter().filter(|p| crate::chains::indexes_of(&node, p).iter().any(|i| i == "maps")) {
+            let mut added = 0u64;
+            loop {
+                if crate::chains::installing_now(&node).is_some() {
+                    break;
+                }
+                match arcade_ledger::maps::fill(&node.chain, p.chain_no, BATCH as usize) {
+                    Ok(true) => {
+                        if added > 0 {
+                            eprintln!("maps {}: claims by inscription filled in ({added} more)", p.key);
+                        }
+                        break;
+                    }
+                    Ok(false) => added += BATCH,
+                    Err(e) => {
+                        eprintln!("maps {}: {e} (tries again later)", p.key);
                         break;
                     }
                 }

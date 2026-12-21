@@ -48,7 +48,7 @@ pub const PENDING_BODY: &str = "ord.v1.pending_body";
 pub const PENDING_TXS: &str = "ord.v1.pending_txs";
 pub const TABLES: &[&str] = &[INSC, NUM, PENDING, AT, LOC, BLOCK, STATE, IDS, PENDING_BODY, PENDING_TXS, PACK, MEMBER];
 /// Tables each arcade derives from the others itself (index copies leave them out).
-pub const DERIVED: &[&str] = &[crate::ordtypes::TYPES, crate::ordsha::SHA];
+pub const DERIVED: &[&str] = &[crate::ordtypes::TYPES, crate::ordsha::SHA, crate::maps::BY_IID];
 pub const GROUPS: u64 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
