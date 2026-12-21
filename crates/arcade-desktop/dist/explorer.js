@@ -58,7 +58,8 @@
     return r;
   };
   const link = (text, p, a, extra) => h("span", { class: "link" + (extra ? " " + extra : ""), onclick: (ev) => { ev.stopPropagation(); go(p, a); } }, text);
-  const addrLink = (a, tag) => a ? h("span", {}, link(short(a, 10, 6), "address", a, "mono"), tag ? h("span", { class: "chip arc" }, "@" + tag) : "") : h("span", { class: "faint" }, "no address");
+  const tagChip = (tag) => h("span", { class: "chip arc link", title: `@${tag}'s page: what they hold on every chain`, onclick: (ev) => { ev.stopPropagation(); go("tag", tag); } }, "@" + tag);
+  const addrLink = (a, tag) => a ? h("span", {}, link(short(a, 10, 6), "address", a, "mono"), tag ? tagChip(tag) : "") : h("span", { class: "faint" }, "no address");
 
   // ---------- chain selector ----------
   async function loadChains() {
@@ -700,7 +701,7 @@
   async function vAddress() {
     const a = await xapi("explorer.address", { chain: chain.key, address: arg, ...(await imgArgs()) });
     return h("div", {}, crumbs("Address"),
-      head(short(a.address, 14, 8), a.tag ? h("span", { class: "chip arc" }, "@" + a.tag) : ""),
+      head(short(a.address, 14, 8), a.tag ? tagChip(a.tag) : ""),
       a.note ? h("p", { class: "note" }, a.note) : "",
       // With waiting transactions: the balance as the mempool leaves it, the blocks' figure beside it.
       kv([["Address", h("span", { class: "mono" }, a.address)],
@@ -904,15 +905,91 @@
     return sect(across ? `Results for "${r.id}"` : `Results for "${r.id}" on ${chain.name}`, null, table([["Match"], ["What"]], r.items.map((it) => ({ go: () => { onChain(it.chain); go(it.kind, it.id); },
       cells: [[h("span", { class: "mono" }, it.label)], [it.what]] }))));
   }
+  // A @tag's public page (2026-12-20): the profile, then what the person holds on every chain open here, read from
+  // each chain's public index exactly as its address page reads it (explorer.tag, then explorer.address per address).
+  // Only addresses the person published (their proven, linked and imported ones) are shown: nothing is guessed.
+  // The chain picked comes first; each chain's card fills in on its own, so a slow or borrowed one holds no other.
+  const TAG_INS = 12;
   async function vTag() {
     const t = await xapi("explorer.tag", { chain: chain.key, tag: arg });
-    const body = t.addresses.length
-      ? table([["Address"], ["Why"], ["Balance", 1]], t.addresses.map((a) => ({ go: () => go("address", a.address),
-          cells: [[h("span", { class: "mono" }, a.address)], [a.why], [a.balance == null ? balNotKnown({ unknown_code: "no_index", unknown_why: `the “Addresses and balances” index of ${chain.name} isn't read here` }, chain.name) : coins(a.balance), 1]] })))
-      : h("div", { class: "x-empty" }, `@${t.tag} hasn't published any ${chain.name} address in their profile. Their @tag lives on Pepecoin testnet at ${t.home_address}.`);
-    return h("div", {}, crumbs("@tags", "@" + t.tag), head("@" + t.tag, h("span", { class: "chip arc" }, `claimed at block ${fmt(t.claimed_at)}`)),
-      t.profile && (t.profile.name || t.profile.bio) ? h("p", { class: "x-note" }, [t.profile.name, t.profile.bio, t.profile.url].filter(Boolean).join(" · ")) : "",
-      h("h2", { class: "x-h2" }, `Addresses on ${chain.name}`), body);
+    const tag = t.tag, here = chains.filter((c) => c.installed || c.borrowed);
+    const order = [chain, ...here.filter((c) => c.key !== chain.key)];
+    // Chains where they published nothing, and where what they published holds nothing: one line each, not a card.
+    const none = h("p", { class: "x-note faint", hidden: true }), empty = h("p", { class: "x-note", hidden: true });
+    const missing = [], holdsNone = [];
+    const cards = h("div", { class: "x-tagcards" }, ...order.map((c) => tagCard(c, tag, c.key === chain.key ? t : null, (name) => {
+      missing.push(name);
+      none.hidden = false;
+      none.textContent = `No address published on ${missing.join(", ")}.`;
+    }, (c2, addrs) => {
+      holdsNone.push(h("span", { class: "link", title: addrs.join(", "), onclick: () => openOn(c2.key, "address", addrs[0]) }, c2.name));
+      empty.hidden = false;
+      empty.replaceChildren("Published, holding nothing now: ", ...holdsNone.flatMap((x, i) => (i ? [", ", x] : [x])), ".");
+    })));
+    return h("div", {}, crumbs("@tags", "@" + tag), head("@" + tag, h("span", { class: "chip arc" }, `claimed at block ${fmt(t.claimed_at)}`)),
+      t.profile && (t.profile.name || t.profile.bio || t.profile.url) ? h("p", { class: "x-note" }, [t.profile.name, t.profile.bio, t.profile.url].filter(Boolean).join(" · ")) : "",
+      h("p", { class: "x-note faint" }, `Their @tag lives on ARCADE at ${t.home_address}. Below: what the addresses they published hold, on every chain this arcade reads. Anyone can see this; it's read from each chain.`),
+      cards, empty, none);
+  }
+  // One chain's card on a @tag page: each published address, its balance, tokens, dunes, Arcade tokens and the first
+  // inscriptions; a click opens that address, token or inscription on its own chain.
+  function tagCard(c, tag, given, onNone, onEmpty) {
+    const top = (...more) => h("div", { class: "x-taghead" }, coinEl(c), ...more);
+    const box = h("div", { class: "x-tagcard" }, top(h("b", {}, c.name), h("span", { class: "faint" }, " · reading…")));
+    const open = (p, a) => openOn(c.key, p, a);
+    (async () => {
+      let t = given;
+      try { if (!t) t = await api("explorer.tag", { chain: c.key, tag }); }
+      catch (e) { box.replaceChildren(top(h("b", {}, c.name), h("span", { class: "faint", title: String(e.message || e) }, c.borrowed ? " · borrowed here: install it to read who holds what" : ` · couldn't read: ${String(e.message || e).split(/[:.]/)[0]}`))); return; }
+      if (!t.addresses || !t.addresses.length) { box.remove(); onNone(c.name); return; }
+      const unit = t.unit || SUMS[c.key]?.v?.unit || "";
+      const amt = (sats) => coinNum(sats, "en-US") + " " + unit;
+      const img = await imgArgs();
+      const rows = await Promise.all(t.addresses.map(async (a) => {
+        let d = null;
+        // split: pictures and pages first; token operations and name claims only counted (they'd fill the grid).
+        try { d = await api("explorer.address", { chain: c.key, address: a.address, history: false, split: true, ins_limit: TAG_INS, ...img }); } catch { /* shown as unread */ }
+        // Without its history the address page leaves the balance out: the @tag page's own figure stands in.
+        const sats = d && d.balance != null ? d.balance : a.balance;
+        const held = !d || sats == null || sats > 0 || (d.tokens || []).length || (d.dunes || []).length || (d.ledger_tokens || []).length
+          || d.inscription_count > 0 || (d.inscriptions || []).length || d.ledger_inscription_count > 0;
+        const bal = sats != null ? amt(sats) : "balance not known here";
+        const parts = [h("div", { class: "x-tagaddr" }, h("span", { class: "link mono", onclick: () => open("address", a.address) }, short(a.address, 12, 8)),
+          h("span", { class: "faint" }, ` · ${a.why}`), h("b", { class: "num" }, bal))];
+        parts.held = !!held;
+        parts.address = a.address;
+        if (!d) { parts.push(h("p", { class: "faint" }, "Its holdings couldn't be read here.")); return parts; }
+        const chips = [];
+        for (const k of d.tokens || []) chips.push(h("span", { class: "chip link", onclick: () => open("token", k.tick) }, `${units(k.overall, k.dec)} ${k.tick}`));
+        for (const k of d.dunes || []) chips.push(h("span", { class: "chip link", onclick: () => open("dune", k.id) }, duneAmt(k.amount, k)));
+        for (const k of d.ledger_tokens || []) chips.push(h("span", { class: "chip link", onclick: () => open("ltoken", String(k.propertyid)) }, `${k.balance} ${k.name || "#" + k.propertyid}`));
+        for (const n of d.names || []) { const nm = typeof n === "string" ? n : n.name; if (nm) chips.push(h("span", { class: "chip link", onclick: () => open("name", nm) }, nm)); }
+        // Many tokens: the first ten, then the rest on a click.
+        if (chips.length > 10) {
+          const rest = chips.splice(10);
+          const more = h("span", { class: "chip link", onclick: () => more.replaceWith(...rest) }, `+${rest.length} more`);
+          chips.push(more);
+        }
+        if (chips.length) parts.push(h("div", { class: "x-tagchips" }, ...chips));
+        const ins = (d.inscriptions || []).filter(shown);
+        const ic = d.inscription_counts || {};
+        const count = ic.nft != null ? ic.nft : d.inscription_count != null ? d.inscription_count : ins.length;
+        if (ins.length) parts.push(h("div", { class: "x-grid" }, ...ins.slice(0, TAG_INS).map((i) => h("div", { class: "x-ins", onclick: () => open("inscription", i.id) }, preview(i),
+          h("div", { class: "cap" }, h("b", {}, `#${fmt(i.n)}`))))));
+        if (count > Math.min(ins.length, TAG_INS)) parts.push(h("span", { class: "link", onclick: () => open("address", a.address) }, `All ${fmt(count)} pictures and pages →`));
+        const ops = [[ic.token, "token"], [ic.name, "name"], [ic.other, "other"]].filter(([n]) => n > 0);
+        if (ops.length) parts.push(h("span", { class: "link faint", onclick: () => open("address", a.address) }, `${ops.map(([n, k]) => `${fmt(n)} ${k}`).join(", ")} inscriptions →`));
+        if (d.ledger_inscription_count) parts.push(h("span", { class: "link", onclick: () => open("address", a.address) }, `${fmt(d.ledger_inscription_count)} Arcade inscriptions →`));
+        return parts;
+      }));
+      if (!rows.some((r) => r.held)) { box.remove(); onEmpty(c, t.addresses.map((a) => a.address)); return; }
+      // Addresses holding nothing (a slot's other address types, mostly) fold into one line under the rest.
+      const idle = rows.filter((r) => !r.held);
+      const tail = idle.length ? [h("p", { class: "faint" }, `Also theirs, holding nothing now: `,
+        ...idle.flatMap((r, i) => [i ? ", " : "", h("span", { class: "link mono", onclick: () => open("address", r.address) }, short(r.address, 10, 6))]))] : [];
+      box.replaceChildren(top(h("b", { class: "link", onclick: () => open("tag", tag) }, c.name)), ...rows.filter((r) => r.held).flat(), ...tail);
+    })();
+    return box;
   }
   async function vName() {
     const n = await xapi("explorer.name", { chain: chain.key, name: arg });

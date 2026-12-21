@@ -30,6 +30,17 @@ pub fn known_from(net: &str) -> Option<u64> {
     }
 }
 
+/// The height on each ARCADE network from which a wallet proof may name a Taproot address (BIP86, the wallet's m/86'
+/// key). Off on the shared networks until a height is agreed (Martin's call): a record naming one is refused by every
+/// arcade before it, so this wallet leaves its Taproot addresses out of its set until the chain takes them.
+pub fn taproot_known_from(net: &str) -> Option<u64> {
+    if crate::arcsvc::local() {
+        return Some(0);
+    }
+    let _ = net;
+    None
+}
+
 /// What was sent last for each owner (the ARCADE address the proofs belong to), and when: owner -> (the set, at).
 /// Per owner: an arcade holds several accounts, and one account's "sent already" says nothing about another's.
 static SENT: Mutex<BTreeMap<String, (BTreeSet<(String, String)>, Instant)>> = Mutex::new(BTreeMap::new());
@@ -194,10 +205,16 @@ pub fn card_addresses(node: &Node) -> Result<Value, String> {
     let hidden = hidden(node);
     let owner = crate::arcledger::write_chain().ok().and_then(|p| crate::arcledger::sender(node, p).ok().map(|s| (p, s.0)));
     let on_chain: BTreeSet<(String, String)> = owner.as_ref().map(|(p, o)| proven(node, p.chain_no, o).into_iter().map(|(c, a, _)| (c, a)).collect()).unwrap_or_default();
-    let rows: Vec<Value> = every_signer(node).into_iter().map(|(c, a, ..)| {
+    let chosen = owner.as_ref().map(|(p, o)| pay_choice_of(node, p, o)).unwrap_or_default();
+    let all = every_signer(node);
+    // Where a payment to the @tag lands on each coin: the chosen address, else the coin's first (its Legacy one).
+    let pay_at = |c: &str| chosen.iter().find(|(k, a)| k == c && all.iter().any(|(x, b, ..)| x == c && b == a)).map(|(_, a)| a.clone())
+        .or_else(|| all.iter().find(|(x, ..)| x == c).map(|(_, a, ..)| a.clone()));
+    let rows: Vec<Value> = all.iter().map(|(c, a, ..)| {
         let key = (c.clone(), a.clone());
         let state = if hidden.contains(&key) { "removed" } else if on_chain.contains(&key) { "verified" } else { "waiting" };
-        json!({"coin": c, "address": a, "state": state})
+        let kinds = all.iter().filter(|(x, ..)| x == c).count();
+        json!({"coin": c, "address": a, "state": state, "pay": kinds > 1 && pay_at(c).as_deref() == Some(a.as_str()), "choice": kinds > 1})
     }).collect();
     Ok(json!({"addresses": rows}))
 }
@@ -217,8 +234,21 @@ pub fn set_card_address(node: &Node, coin: &str, address: &str, show: bool) -> R
     Ok(json!({"coin": coin, "address": address, "shown": show, "published": sent}))
 }
 
+/// Whether the ARCADE chain's next block takes Taproot proofs.
+fn taproot_now(node: &Node) -> bool {
+    crate::arcledger::write_chain().is_ok_and(|p| aproto::taproot_proofs_known(p.chain_no, crate::arcledger::tip_height(node, p) + 1))
+}
+
 /// Every address this wallet could prove, before the owner's removals.
 fn every_signer(node: &Node) -> Vec<(String, String, arcade_wallet::SecretKey, bool)> {
+    every_signer_with(node, taproot_now(node))
+}
+
+/// [`every_signer`]: on each coin the tag slot's Legacy address, then the same slot's other address types the coin
+/// offers (Nested and Native SegWit, each from its own m/49' and m/84' key; Taproot's m/86' key only with `taproot`),
+/// so coins sent to any of them show under the @tag.
+fn every_signer_with(node: &Node, taproot: bool) -> Vec<(String, String, arcade_wallet::SecretKey, bool)> {
+    use arcade_wallet::keys::AddrKind;
     let mut out: Vec<(String, String, arcade_wallet::SecretKey, bool)> = Vec::new();
     if !node.app.has_wallet().unwrap_or(false) {
         return out;
@@ -228,12 +258,20 @@ fn every_signer(node: &Node) -> Vec<(String, String, arcade_wallet::SecretKey, b
             continue;
         }
         let k = node.app.tag_keys(cp.chain_no).ok().and_then(|ks| ks.into_iter().find(|k| k.tag.is_some()));
-        let got = match k {
-            Some(k) => node.app.tag_key(cp, k.index).ok(),
-            None => node.app.tag_key(cp, 0).ok(),
-        };
-        if let Some((k, sk)) = got {
-            out.push((cp.key.to_string(), k.address, sk, true));
+        let index = k.as_ref().map_or(0, |k| k.index);
+        let Some((k, sk)) = node.app.tag_key(cp, index).ok() else { continue };
+        out.push((cp.key.to_string(), k.address, sk, true));
+        let kinds: Vec<AddrKind> = arcade_wallet::keys::kinds_for(cp).iter().copied()
+            .filter(|k| *k != AddrKind::Legacy && (taproot || *k != AddrKind::Taproot)).collect();
+        if kinds.is_empty() {
+            continue;
+        }
+        let Ok(keys) = node.app.kind_keys(cp, &kinds, index) else { continue };
+        for (kind, sk) in kinds.into_iter().zip(keys) {
+            let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
+            if let Some(a) = arcade_wallet::keys::kind_address(cp, kind, &pk) {
+                out.push((cp.key.to_string(), a, sk, true));
+            }
         }
     }
     for e in crate::importsvc::list_raw(node) {
@@ -412,6 +450,84 @@ pub fn proofs_of(node: &Node, arc: &arcade_chain::params::ChainParams, owner: &s
     got
 }
 
+/// Where an owner chose to be paid on a coin (Legacy unless they chose another of their proven addresses): an app record
+/// (A:// op 11) from their ARCADE key, `{coin: address}` for each coin not on its default; the newest counts. The pay
+/// rule (crate::hometag::proven_address) takes an address from it only when the owner's proofs name it, so a record
+/// can't send anyone's payment anywhere but to an address their own key proved.
+pub const PAY_APP: &str = "arcade";
+pub const PAY_KIND: &str = "payto";
+
+/// The newest pay-to record's choices in `data` (a JSON object of coin -> address); bad entries are skipped.
+fn parse_pay(data: &[u8]) -> Vec<(String, String)> {
+    let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(data) else { return vec![] };
+    m.into_iter().filter_map(|(c, a)| Some((c, a.as_str()?.to_string()))).filter(|(c, a)| !c.is_empty() && !a.is_empty() && a.len() <= 100).collect()
+}
+
+/// `owner`'s pay-to choices on the ARCADE chain `arc` (newest record), read like [`proofs_of`]: this arcade's own
+/// tables, else a keeper's copy, kept a minute. Empty when there are none or they can't be read.
+pub fn pay_choice_of(node: &Node, arc: &arcade_chain::params::ChainParams, owner: &str) -> Vec<(String, String)> {
+    type Cache = std::collections::HashMap<String, (Instant, Vec<(String, String)>)>;
+    static ASKED: Mutex<Option<Cache>> = Mutex::new(None);
+    let own = crate::arcsvc::own(arc) || cfg!(test);
+    if !own {
+        if let Some((at, v)) = ASKED.lock().unwrap().get_or_insert_with(Default::default).get(owner) {
+            if at.elapsed() < CACHE_FOR {
+                return v.clone();
+            }
+        }
+    }
+    let mut q = json!({"chain": arc.key, "app": PAY_APP, "kind": PAY_KIND, "author": owner, "limit": 500});
+    let mut newest: Option<String> = None;
+    for _ in 0..20 {
+        let page = if own { crate::arecord::ledger_records(node, arc.chain_no, &q) } else { crate::explorer::handle(node, "explorer.a_records", &q) };
+        let Ok(page) = page else { break };
+        if let Some(d) = page["records"].as_array().and_then(|r| r.last()).and_then(|r| r["data_hex"].as_str()) {
+            newest = Some(d.to_string());
+        }
+        match page["next"].as_str() {
+            Some(n) => q["next"] = json!(n),
+            None => break,
+        }
+    }
+    let got = newest.and_then(|h| hex::decode(h).ok()).map(|d| parse_pay(&d)).unwrap_or_default();
+    if !own {
+        let mut g = ASKED.lock().unwrap();
+        let m = g.get_or_insert_with(Default::default);
+        if m.len() > 10_000 {
+            m.clear();
+        }
+        m.insert(owner.to_string(), (Instant::now(), got.clone()));
+    }
+    got
+}
+
+/// `a.pay_to {coin, address}`: be paid at `address` on `coin` (one of this wallet's addresses there; its Legacy one is
+/// the default, and choosing it drops the coin from the record). Sends the new record from the ARCADE key; payments
+/// follow once it is in a block and the address's proof is too.
+pub fn set_pay_to(node: &Node, coin: &str, address: &str) -> Result<Value, String> {
+    let mine: Vec<(String, String)> = every_signer(node).into_iter().map(|(c, a, ..)| (c, a)).collect();
+    if !mine.iter().any(|(c, a)| c == coin && a == address) {
+        return Err(format!("{address} is not one of this wallet's {coin} addresses that can be proven"));
+    }
+    let p = crate::arcledger::write_chain()?;
+    let owner = crate::arcledger::sender(node, p)?.0;
+    let legacy = mine.iter().find(|(c, _)| c == coin).map(|(_, a)| a.clone());
+    let mut now: BTreeMap<String, String> = pay_choice_of(node, p, &owner).into_iter().collect();
+    let before = now.get(coin).cloned();
+    if legacy.as_deref() == Some(address) {
+        now.remove(coin);
+    } else {
+        now.insert(coin.to_string(), address.to_string());
+    }
+    if now.get(coin) == before.as_ref() {
+        return Ok(json!({"coin": coin, "address": address, "sent": false, "why": "already where you're paid"}));
+    }
+    let data = serde_json::to_vec(&now).map_err(|e| e.to_string())?;
+    let sent = crate::arecord::record(node, &json!({"app": PAY_APP, "kind": PAY_KIND, "data_hex": hex::encode(&data)}))?;
+    let _ = node.app.event("profile", &format!("you're now paid at {address} on {coin}"));
+    Ok(json!({"coin": coin, "address": address, "sent": true, "txid": sent["txid"], "fee": sent["fee"]}))
+}
+
 /// How long proofs read from a keeper, and the index of who proved what, are kept before being read again.
 const CACHE_FOR: Duration = Duration::from_secs(60);
 
@@ -533,6 +649,61 @@ mod tests {
         // The first arcade sees no conflict in its own set, and "now" sends when the owner changed their card.
         assert_eq!(other_scheme_proofs(&first.node, &have), None);
         assert_eq!(held_back(&first.node, owner, Paths::Shared, &set(&[("ltc", &l1)]), &have, How::Now), None);
+    }
+
+    /// Each coin's other address types go in the set beside Legacy (SegWit always, Taproot only once the chain takes it),
+    /// each signed by its own key so the ledger's check passes, and a payment to the @tag still goes to Legacy.
+    #[test]
+    fn segwit_and_taproot_addresses_are_proven_by_their_own_keys() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        node.app.create_wallet_with(Some(ABOUT), Paths::Standard).unwrap();
+        let owner = "aRiSc8VhEManoNumdVhVyyg4LFAqaCKQya";
+        let on = |all: &[(String, String, arcade_wallet::SecretKey, bool)], coin: &str| all.iter().filter(|(c, ..)| c == coin).map(|(_, a, ..)| a.clone()).collect::<Vec<_>>();
+        let plain = every_signer_with(node, false);
+        let ltc = on(&plain, "ltc");
+        assert_eq!(ltc.len(), 3, "{ltc:?}");
+        assert!(ltc[0].starts_with('L') && ltc[1].starts_with('M') && ltc[2].starts_with("ltc1q"), "{ltc:?}");
+        assert_eq!(on(&plain, "doge").len(), 1, "Dogecoin has Legacy alone");
+        for (coin, a, sk, c) in &plain {
+            let w = WalletProof { coin: coin.clone(), address: a.clone(), sig: aproto::sign_wallet_proof(sk, *c, owner, coin, a) };
+            assert!(aproto::wallet_proof_ok(owner, &w), "{coin} {a}");
+        }
+        let tr = every_signer_with(node, true);
+        let ltc_tr = on(&tr, "ltc");
+        assert_eq!(ltc_tr.len(), 4, "{ltc_tr:?}");
+        assert!(ltc_tr[3].starts_with("ltc1p"), "{ltc_tr:?}");
+        // The wallet's own Taproot address (wallet.keys shows the same one).
+        let k = node.app.kind_keys(&LITECOIN_MAIN, &[arcade_wallet::keys::AddrKind::Taproot], 0).unwrap();
+        let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &k[0]);
+        assert_eq!(arcade_wallet::keys::kind_address(&LITECOIN_MAIN, arcade_wallet::keys::AddrKind::Taproot, &pk).as_deref(), Some(ltc_tr[3].as_str()));
+        let (coin, a, sk, c) = tr.iter().find(|(c, a, ..)| c == "ltc" && a.starts_with("ltc1p")).unwrap();
+        let w = WalletProof { coin: coin.clone(), address: a.clone(), sig: aproto::sign_wallet_proof(sk, *c, owner, coin, a) };
+        assert!(!aproto::wallet_proof_ok(owner, &w), "not before the chain takes Taproot proofs");
+        assert!(aproto::wallet_proof_ok_at(owner, &w, true));
+    }
+
+    /// The owner's pay-to choice is their newest record's; bad entries are skipped; another author's record counts not.
+    #[test]
+    fn the_newest_pay_to_record_counts() {
+        use arcade_ledger::engine::{A_APP, A_APP_BY};
+        let t = crate::sitesvc::tests::setup();
+        let c = t.p.chain_no;
+        let _ = t.node.chain.add_indexer(c, std::sync::Arc::new(arcade_ledger::engine::LedgerIndexer));
+        let row = |who: &str, h: u32, data: &str| {
+            let ak = aproto::app_key(PAY_APP, PAY_KIND);
+            let v = json!({"a": who, "d": hex::encode(data), "txid": format!("{:064x}", h)});
+            t.node.chain.store(c).write(|w| {
+                w.put(A_APP, &arcade_store::KeyBuf::new().u16(c).bytes(&ak).u32(h).u32(0).done(), v.to_string().as_bytes())?;
+                w.put(A_APP_BY, &arcade_store::KeyBuf::new().u16(c).bytes(&ak).bytes(who.as_bytes()).u8(0).u32(h).u32(0).done(), v.to_string().as_bytes())
+            }).unwrap();
+        };
+        assert!(pay_choice_of(&t.node, t.p, "aOwner").is_empty(), "none: Legacy everywhere");
+        row("aOwner", 10, r#"{"ltc":"ltc1qold"}"#);
+        row("aOwner", 12, r#"{"ltc":"ltc1qnew","dgb":7,"":"x"}"#);
+        row("aSomeoneElse", 20, r#"{"ltc":"ltc1qtheirs"}"#);
+        assert_eq!(pay_choice_of(&t.node, t.p, "aOwner"), vec![("ltc".to_string(), "ltc1qnew".to_string())]);
+        assert!(parse_pay(b"not json").is_empty() && parse_pay(b"[1,2]").is_empty());
     }
 
     /// What is noted about one account's proofs (a conflict, a set sent and waiting) is that account's: another

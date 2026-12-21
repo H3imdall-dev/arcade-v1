@@ -6,6 +6,8 @@
   const CHAINS = [["pep", "Pepecoin"], ["doge", "Dogecoin"], ["ltc", "Litecoin"], ["dgb", "DigiByte"], ["btc", "Bitcoin"]];
   const NAMES = { pep: "Pepecoin", peptest: "Pepecoin testnet", doge: "Dogecoin", ltc: "Litecoin", ltctest: "Litecoin testnet", dgb: "DigiByte", dgbtest: "DigiByte testnet", btc: "Bitcoin", flop: "Flopcoin", wjk: "Wojakcoin", kot: "Kotia", jkc: "Junkcoin", shic: "Shibacoin", lky: "Luckycoin" };
   // Where a name was published: ARCADE, another chain's arcade ledger, or DogeFeed on Dogecoin.
+  // A @tag that opens the person's public page in the Explorer (what they hold on every chain).
+  const tagLink = (tag) => h("span", { class: "pp-tag link", title: `@${tag}'s page: what they hold on every chain`, onclick: (ev) => { ev.stopPropagation(); openExplorer("tag", tag); } }, "@" + tag);
   const homePill = (home) => !home ? "" : h("span", { class: "pill pp-home" + (home.key === "arctest" || home.key === "arc" ? " ok" : ""), title: `Published ${home.via === "DogeFeed" ? "as a DogeFeed name" : home.via === "A://" ? "as an A:// profile" : home.via === "profile" ? "as a profile" : "as an @tag"} on ${home.chain}` },
     home.via === "DogeFeed" ? "DogeFeed · Dogecoin" : home.chain);
   const label = (k) => { const [c, n] = k.split("-"); return (NAMES[c] || c) + (n ? " " + n : ""); };
@@ -89,7 +91,20 @@
         cardAddrList(holder);
       };
       const st = r.state === "verified" ? h("span", { class: "pp-ok" }, "✓ verified") : r.state === "waiting" ? h("span", { class: "s" }, "waiting for its proof") : h("span", { class: "pp-no" }, "removed from card");
-      return h("div", { class: "pp-addr" }, h("span", { class: "k" }, label(r.coin)), h("span", { class: "mono" }, r.address), st, btn);
+      // Coins with several address types: which one a payment to your @tag lands on (Legacy unless you pick another).
+      let pay = "";
+      if (r.choice && r.pay) pay = h("span", { class: "pp-pay", title: "A payment to your @tag in this coin lands here" }, "★ paid here");
+      else if (r.choice && r.state !== "removed") {
+        pay = h("button", { class: "small", title: "Payments to your @tag in this coin go to this address instead (a small ARCADE record)" }, "Get paid here");
+        pay.onclick = async () => {
+          if (!confirm(`Payments to your @tag in ${label(r.coin)} will go to\n${r.address}\n\nThis sends a small record on ARCADE. Some older wallets and exchanges can't pay SegWit or Taproot addresses.`)) return;
+          pay.disabled = true;
+          try { const x = await api("a.pay_to", { coin: r.coin, address: r.address }); if (!x.sent) alert(x.why || "Nothing to change."); }
+          catch (e) { alert(e.message); }
+          cardAddrList(holder);
+        };
+      }
+      return h("div", { class: "pp-addr" }, h("span", { class: "k" }, label(r.coin)), h("span", { class: "mono" }, r.address), st, pay, btn);
     }));
   }
   function addrInputs(holder, values) {
@@ -141,7 +156,7 @@
     $("pp-nfollowing").textContent = String(f.following.length);
     $("pp-nfollowers").textContent = String(f.followers.length);
     const row = (p, action) => h("div", { class: "pp-person" }, avatar(p, true),
-      h("div", { style: "min-width:0" }, h("div", { class: "row", style: "margin:0;gap:6px" }, h("b", {}, p.profile?.n || (p.tag ? "@" + p.tag : p.address.slice(0, 12) + "…")), homePill(p.home)), h("div", { class: "s" }, p.tag ? h("span", { class: "pp-tag" }, "@" + p.tag) : "", ` · since block ${p.since}`)), action);
+      h("div", { style: "min-width:0" }, h("div", { class: "row", style: "margin:0;gap:6px" }, h("b", {}, p.profile?.n || (p.tag ? "@" + p.tag : p.address.slice(0, 12) + "…")), homePill(p.home)), h("div", { class: "s" }, p.tag ? tagLink(p.tag) : "", ` · since block ${p.since}`)), action);
     const btn = (label, fn, primary) => { const b = h("button", { class: primary ? "primary" : "" }, label); b.onclick = fn; return b; };
     $("pp-following").replaceChildren(...(f.following.length ? f.following.map((p) => row(p, btn("Unfollow", () => follow((p.follow_key || p.tag).replace(/^#/, ""), false)))) : [h("p", { class: "s" }, "Nobody yet. Follow an @tag above.")]));
     $("pp-followers").replaceChildren(...(f.followers.length ? f.followers.map((p) => row(p, p.you_follow ? h("span", { class: "pill ok" }, "You follow") : btn("Follow back", () => follow(p.tag || p.key, true), true))) : [h("p", { class: "s" }, "No followers yet.")]));
@@ -170,7 +185,7 @@
         if (!del.dataset.sure) { del.dataset.sure = 1; del.textContent = "Delete: sure?"; return; }
         try { const r = await api("a.contact_delete", { id: c.id }); note(`Deleting ${c.name} (fee ${ARC(r.fee)}); gone once it's in a block.`); setTimeout(draw, 4000); } catch (e) { note(e.message, true); }
       };
-      return h("tr", {}, h("td", {}, h("b", {}, c.name), h("div", {}, homePill(c.home))), h("td", { class: "pp-tag" }, c.tag ? "@" + c.tag : ""),
+      return h("tr", {}, h("td", {}, h("b", {}, c.name), h("div", {}, homePill(c.home))), h("td", {}, c.tag ? tagLink(c.tag) : ""),
         h("td", {}, ...Object.entries(c.addresses || {}).map(([k, v]) => h("div", { class: "mono" }, `${k} ${v}`))),
         h("td", { class: "s" }, c.note || ""), h("td", {}, h("div", { class: "row", style: "margin:0" }, send, del)));
     }));
@@ -238,7 +253,7 @@
     }
     return h("div", { class: "pp-hit" }, avatar(p, true),
       h("div", { style: "min-width:0" }, h("div", { class: "row", style: "margin:0;gap:6px" }, h("b", {}, pr.n || "@" + p.tag), homePill(p.home)),
-        h("div", { class: "s" }, p.tag ? h("span", { class: "pp-tag" }, "@" + p.tag) : (p.other_tag ? "@" + p.other_tag : ""), pr.b ? " · " + pr.b : "", ` · ${p.followers} followers`)), b);
+        h("div", { class: "s" }, p.tag ? tagLink(p.tag) : (p.other_tag ? "@" + p.other_tag : ""), pr.b ? " · " + pr.b : "", ` · ${p.followers} followers`)), b);
   }
   search($("pp-fsearch"), $("pp-fresults"), "follow");
   search($("pp-search"), $("pp-cresults"), "add");

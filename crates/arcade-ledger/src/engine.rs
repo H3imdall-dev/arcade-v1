@@ -483,7 +483,8 @@ impl Engine<'_, '_, '_> {
                 self.l.del(A_CONTACT, &key)?;
             }
             AOp::Wallets { set, proofs } => {
-                if let Some(bad) = proofs.iter().find(|w| !crate::aproto::wallet_proof_ok(me, w)) {
+                let taproot = crate::aproto::taproot_proofs_known(self.c, self.h as u64);
+                if let Some(bad) = proofs.iter().find(|w| !crate::aproto::wallet_proof_ok_at(me, w, taproot)) {
                     return Ok(Err(format!("A:// record not valid: the proof of {} {} doesn't check", bad.coin, bad.address)));
                 }
                 let pre = k(self.c).bytes(me.as_bytes()).u8(0).done();

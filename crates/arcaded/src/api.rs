@@ -1180,6 +1180,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             crate::walletproofs::publish(node, if req["replace"] == true { How::Replace } else if req["force"] == true { How::Now } else { How::Look })
         }
         "a.card_addresses" => crate::walletproofs::card_addresses(node),
+        "a.pay_to" => crate::walletproofs::set_pay_to(node, &s("coin").ok_or("coin required")?, &s("address").ok_or("address required")?),
         "a.card_address" => crate::walletproofs::set_card_address(node, &s("coin").ok_or("coin required")?, &s("address").ok_or("address required")?, req["show"] != false),
         "a.post" => crate::arcledger::a_post(node, &s("text").ok_or("text required")?),
         "a.reactions" => crate::asocial::reactions(node, &req),
