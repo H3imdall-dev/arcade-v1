@@ -755,6 +755,81 @@ pub fn agreed_block0(node: &Node) -> Result<PathBuf, String> {
     }
 }
 
+/// `--stay-on-testnet`: this arcade doesn't move to mainnet at block 0 (it keeps taking part in the list).
+pub static STAY_ON_TESTNET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Written beside `block0.json` once this arcade's final list is the one the assembler signed ([`agreed_block0`]):
+/// from block 0's time on, the arcade starts on mainnet ([`mainnet_at_start`]).
+const AGREED: &str = "agreed";
+/// Written once the welcome to mainnet was shown ([`welcome`]).
+const WELCOMED: &str = "welcomed";
+
+fn main_board(home: &std::path::Path) -> PathBuf {
+    home.join("arc").join(format!("genesis-{}", params::MAINNET.key))
+}
+
+/// The block 0 settings to start this arcade on mainnet from, at its start: once its final list was agreed with the
+/// assembler's ([`AGREED`]) and block 0's time has come. Read from the folder alone (no list loaded yet).
+pub fn mainnet_at_start(home: &std::path::Path) -> Option<String> {
+    let dir = main_board(home);
+    if !dir.join(AGREED).exists() || arcade_app::now() < params::MAINNET.genesis_time? {
+        return None;
+    }
+    std::fs::read_to_string(dir.join("block0.json")).ok()
+}
+
+/// Every round of the list: mark the agreed block 0, and at block 0's time move this arcade from the testnet to
+/// mainnet: the clean stop and start an update makes (crate::request_restart), after which [`mainnet_at_start`]
+/// picks mainnet. Same folder, same key, same sealed copies, same coin data: nothing is copied or sealed again.
+fn switch_check(node: &Node) {
+    let s = SET.get().expect("set");
+    if s.net != params::MAINNET {
+        return;
+    }
+    let dir = board_dir(node, &s.net);
+    if !dir.join(AGREED).exists() {
+        if let Ok(_b0) = agreed_block0(node) {
+            let fin = BOARD.get().final_hash.map(|x| hex::encode(x.0)).unwrap_or_default();
+            if std::fs::write(dir.join(AGREED), fin).is_ok() {
+                eprintln!("arc genesis: block 0 agreed with the assembler's final list: this arcade moves to mainnet at block 0");
+                let _ = node.app.event("arcade", "ARCADE mainnet's block 0 is agreed: this arcade moves to mainnet at 2027-01-01 00:00 UTC by itself (same folder, keys and sealed copies; start it with --stay-on-testnet to stay)");
+            }
+        }
+        return;
+    }
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let on_testnet = crate::arcsvc::defined_net().is_some_and(|d| d.0.key == params::TESTNET.key);
+    if on_testnet
+        && !STAY_ON_TESTNET.load(std::sync::atomic::Ordering::Relaxed)
+        && params::MAINNET.genesis_time.is_some_and(|t| arcade_app::now() >= t)
+        && !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        eprintln!("arc genesis: block 0's time: restarting onto ARCADE mainnet");
+        let _ = node.app.event("arcade", "ARCADE mainnet has started: this arcade is restarting onto it");
+        crate::request_restart();
+    }
+}
+
+/// What an operator does on mainnet first, shown once after the move (the ledger starts fresh there: no @tag, profile
+/// or arcade record carries over from the testnet).
+pub const WELCOME: &str = "Welcome to ARCADE mainnet. Your arcade moved over by itself with its keys, sealed copies and coin data, \
+and it keeps earning. Your name and pages start fresh here, so publish them again once your first ARCADE has come in: \
+1) claim your @tag on ARCADE mainnet (the Claim @tag screen; tag.claim); \
+2) publish your profile under it (People, Publish profile; ledger.announce); \
+3) inscribe your arcade's pages and .arcade names again (Inscribe; the testnet's stay on the testnet). \
+The testnet keeps running on arcades that stayed on it.";
+
+/// After this arcade started on mainnet: the welcome, once (an event the app shows, and the log).
+pub fn welcome(node: &Node) {
+    let dir = main_board(&node.home);
+    if dir.join(WELCOMED).exists() {
+        return;
+    }
+    let _ = node.app.event("arcade", WELCOME);
+    eprintln!("arcade: {WELCOME}");
+    let _ = std::fs::write(dir.join(WELCOMED), b"1");
+}
+
 /// Whether the built-in list ([`MAINNET_SETTINGS`]) is kept at `now`: from now until a week after its block 0.
 pub fn builtin_wanted(now: u64) -> bool {
     Settings::parse(MAINNET_SETTINGS).ok().and_then(|s| s.block_0?["time"].as_u64()).is_some_and(|t| now < t + 7 * 24 * 3600)
@@ -826,6 +901,7 @@ pub fn start_text(node: &Arc<Node>, text: &str, carry_only: bool) -> Result<(), 
         .spawn(move || loop {
             assemble(&node);
             take_part(&node);
+            switch_check(&node);
             std::thread::sleep(Duration::from_secs(2));
         })
         .map_err(|e| e.to_string())?;
@@ -924,6 +1000,21 @@ mod tests {
         assert!(today <= easiest);
         assert!(arcade_chain::pow::target_from_bits(0x1d00ffff).unwrap() > easiest);
         assert!(arcade_chain::pow::target_from_bits(0x1b00ffff).unwrap() > easiest, "difficulty 65,536 is far too easy");
+    }
+
+    /// An arcade starts on mainnet only with an agreed block 0 and only from block 0's time.
+    #[test]
+    fn mainnet_only_from_an_agreed_block_0_at_its_time() {
+        let home = std::env::temp_dir().join(format!("arcgenesis-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = main_board(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("block0.json"), "{}").unwrap();
+        assert_eq!(mainnet_at_start(&home), None, "no agreed block 0");
+        std::fs::write(dir.join(AGREED), "ab").unwrap();
+        let due = arcade_app::now() >= params::MAINNET.genesis_time.unwrap();
+        assert_eq!(mainnet_at_start(&home).is_some(), due, "from block 0's time only");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// The built-in list is mainnet's, parses, and is kept until a week after its block 0.

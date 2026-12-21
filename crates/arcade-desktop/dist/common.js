@@ -246,7 +246,11 @@ const chainFee = (sel, sats) => { const opt = sel && sel.selectedOptions[0]; con
 async function loadHome() {
   if (HOME.known) return HOME;
   try {
-    const c = ((await api("chains.list")) || []).find((x) => x.home);
+    const all = (await api("chains.list")) || [];
+    // Which ARCADE network this arcade runs (its `arcade` row): mainnet wears its own colour, the testnet a TESTNET badge.
+    const arc = all.find((x) => x.arcade);
+    if (arc) document.documentElement.dataset.net = arc.key === "arc" ? "main" : "test";
+    const c = all.find((x) => x.home);
     if (c) {
       Object.assign(HOME, { key: c.key, name: c.name, known: true });
       document.querySelectorAll(".home-ticker").forEach((e) => { e.textContent = homeTicker(); });
