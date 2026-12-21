@@ -962,6 +962,8 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("pin", "string", "One offer to use only: \"model@<arcade id>\"; \"\" for none."),
     ("unchecked", "string", "What happens to content not checked yet: show_here or cover."),
     ("day_cap", "integer", "A daily spending cap, in ARCADE base units."),
+    ("light", "boolean", "Pay browser users (light clients) their first 1 ARCADE: on or off."),
+    ("light_cap", "integer", "Browser users paid their first ARCADE in a day, 1 to 100."),
     ("descriptor", "string", "An output descriptor with its checksum (sh/wsh/sh(wsh(sortedmulti(...))))."),
     ("lenders", "boolean", "Also ask a lender of a borrowed chain (slower)."),
     ("place", "integer", "A place in a list, from 0 (a multisig vault's co-signer keys)."),
