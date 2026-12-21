@@ -466,6 +466,10 @@ usage: arcaded [options]
   --no-mesh             no mesh links at all
   --no-seeds            don't dial the seed arcades
   --p2p-only            sync from coin peers only, no mesh bootstrap
+  --arc-main FILE        run ARCADE mainnet from this block 0 settings file (the block0.json its genesis
+                        list wrote), in an arcade folder of its own beside the testnet one
+  --sealed-share DIR    another arcade's folder on this machine (same drive): take over its sealed
+                        copies by hard link instead of sealing them again, both ways
   --no-arc-genesis      stay out of mainnet's genesis list (built in: an arcade on the ARCADE
                         testnet takes part with the replicas it already sealed there, sealing
                         nothing new for it)
@@ -765,6 +769,13 @@ fn main() {
             eprintln!("arcaded: --arc-local: {e}");
             std::process::exit(1);
         }
+    } else if let Some(settings) = opt("--arc-main") {
+        // ARCADE mainnet, in an arcade of its own beside the testnet one (crate::arcsvc::define_main).
+        let started = std::fs::read_to_string(&settings).map_err(|e| format!("{settings}: {e}")).and_then(|t| arcsvc::define_main(&node, &t));
+        if let Err(e) = started {
+            eprintln!("arcaded: --arc-main: {e}");
+            std::process::exit(1);
+        }
     } else if let Err(e) = arcsvc::define_text(&node, arcsvc::TESTNET_SETTINGS) {
         eprintln!("arcaded: the built-in ARCADE testnet: {e}");
     }
@@ -777,12 +788,17 @@ fn main() {
             eprintln!("arcaded: --arc-genesis: {e}");
             std::process::exit(1);
         }
-    } else if opt("--arc-local").is_none() && !args.iter().any(|a| a == "--no-arc-genesis") && arcgenesis::builtin_wanted(arcade_app::now()) {
+    } else if opt("--arc-local").is_none() && opt("--arc-main").is_none() && !args.iter().any(|a| a == "--no-arc-genesis") && arcgenesis::builtin_wanted(arcade_app::now()) {
         // Mainnet's genesis list, built in: every arcade on the testnet takes part with the replicas it already sealed
         // there (carried over, no sealing again), with no flag. `--no-arc-genesis` keeps it out.
         if let Err(e) = arcgenesis::start_text(&node, arcgenesis::MAINNET_SETTINGS, true) {
             eprintln!("arcaded: mainnet's genesis list: {e}");
         }
+    }
+    // Another arcade's folder on this machine (the testnet one beside a mainnet one, or the other way round) whose
+    // sealed copies this one takes over by hard link instead of sealing them again (crate::arcseal::share_from).
+    if let Some(other) = opt("--sealed-share") {
+        arcseal::set_share(std::path::PathBuf::from(other));
     }
     // Pepecoin testnet installed here, or borrowed until someone installs it (crate::homeinst).
     homeinst::init(&node);

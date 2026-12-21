@@ -1818,6 +1818,22 @@ fn undo_auto_btc(node: &Arc<Node>) {
 pub fn define_text(node: &Arc<Node>, text: &str) -> Result<(), String> {
     let s = Settings::parse(&params::TESTNET, text)?;
     let net = Net { block_seconds: s.block_seconds, audit_period: s.audit_period, orphan_periods: s.orphan_periods, rules: s.rules.unwrap_or(params::TESTNET.rules), blob_window: s.blob_window, blob_temporary: s.blob_temporary, ..params::TESTNET };
+    define_with(node, net, s)
+}
+
+/// `--arc-main <block0.json>`: ARCADE mainnet as this arcade's chain, from the block 0 settings its genesis list wrote
+/// (crate::arcgenesis, checked against the assembler's signed final list there). Its rules, timings and tag are the
+/// code's own ([`params::MAINNET`]), never the file's. Mainnet runs in an arcade of its own (its own --home, ports and
+/// wallet) beside the testnet one, a chain of its own; `--sealed-share` points the two at each other's sealed copies.
+pub fn define_main(node: &Arc<Node>, text: &str) -> Result<(), String> {
+    let s = Settings::parse(&params::MAINNET, text)?;
+    if s.genesis.time != params::MAINNET.genesis_time.unwrap_or(0) {
+        return Err("settings: block 0's time isn't mainnet's".into());
+    }
+    define_with(node, params::MAINNET, s)
+}
+
+fn define_with(node: &Arc<Node>, net: Net, s: Settings) -> Result<(), String> {
     registry_of(&net, &s)?;
     let genesis = s.genesis.id(&net);
     let def = Def { net, params: store::chain_params(&net, &genesis), genesis, settings: s };
@@ -1839,7 +1855,7 @@ pub fn define_text(node: &Arc<Node>, text: &str) -> Result<(), String> {
         // Not installed: borrowed from the arcades that keep it until the operator installs it (Martin 2026-11-18: "all
         // chains are only borrowed until someone installs them, including arcade"). It is the home chain either way
         // (crate::node::Node::ledger_home): @tags, profiles, posts and messages are read and written through lenders.
-        eprintln!("arc: the ARCADE test chain {} (block 0 {genesis}) is not installed here: borrowed from arcades that keep it", net.key);
+        eprintln!("arc: the ARCADE chain {} (block 0 {genesis}) is not installed here: borrowed from arcades that keep it", net.key);
     }
     Ok(())
 }

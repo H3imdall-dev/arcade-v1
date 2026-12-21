@@ -1169,6 +1169,14 @@ fn auto_seal_with(node: &Node, net: &Net, catalog: &Catalog, height: u64, yield_
     if crate::arcseal::sealing().is_some() {
         return;
     }
+    // An arcade beside this one (--sealed-share: the testnet one beside mainnet's, or the other way round) may have
+    // sealed these segments already: its copies are taken over by hard link, so neither seals what the other has.
+    crate::arcseal::share_from(node, net, |r| {
+        earn_on(node, &r.chain)
+            && net.is_listed_at(&r.chain, height)
+            && segment::family_at(net, r.family, height)
+            && r.canon == segment::canonical_at(net, &r.chain, r.family, height)
+    });
     // Every chain and family with work this round, each in turn: the ARCADE chain has newly settled blocks almost
     // every round, and taking only the first with work starved the families after it.
     let kept_here = kept(node, net, height);

@@ -162,14 +162,55 @@ pub fn adopt(node: &Node, from: &Net, to: &Net, take: impl Fn(&Replica) -> bool,
     if from.key == to.key || from.seal_tag != to.seal_tag {
         return 0;
     }
-    let n = adopt_dirs(&node.home.join("arc").join(from.key).join("sealed"), &node.home.join("arc").join(to.key).join("sealed"), to, take, segment);
+    let n = adopt_dirs(&node.home.join("arc").join(from.key).join("sealed"), &node.home.join("arc").join(to.key).join("sealed"), to, &take, segment);
     if n > 0 {
         forget_cache();
     }
     n
 }
 
-fn adopt_dirs(from_base: &Path, to_base: &Path, to: &Net, take: impl Fn(&Replica) -> bool, segment: impl Fn(&Replica) -> Hash) -> usize {
+/// The other arcade folder whose sealed copies this one shares (`--sealed-share`): the testnet arcade beside a mainnet
+/// one, or the other way round, on the same drive.
+static SHARE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static SHARED_AT: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_share(other_home: PathBuf) {
+    let _ = SHARE.set(other_home);
+}
+
+/// A segment's id on `net` from a replica's fields (block::CatalogEntry::segment: the poster and manifest aren't in it).
+pub fn segment_on(net: &Net, r: &Replica) -> Hash {
+    arcade_arc::block::CatalogEntry { chain: r.chain.clone(), family: r.family, first: r.first, last: r.last, bytes: r.bytes, manifest: [0; 32], root: r.root, poster: [0; 32], sig: [0; 64] }
+        .segment(net)
+}
+
+/// Take over the sealed copies the `--sealed-share` arcade made on its own network (its replicas under
+/// `<other>/arc/<its net>/sealed`) that `take` accepts for `net`, by hard link ([`adopt`]'s way): two arcades side by
+/// side, each a chain of its own, seal each segment once between them, and each still holds its copy if the other
+/// stops or deletes its own. Looked over every two minutes at most. How many were taken.
+pub fn share_from(node: &Node, net: &Net, take: impl Fn(&Replica) -> bool) -> usize {
+    let Some(other) = SHARE.get() else { return 0 };
+    let now = arcade_app::now();
+    if now < SHARED_AT.load(Ordering::Relaxed) + 120 {
+        return 0;
+    }
+    SHARED_AT.store(now, Ordering::Relaxed);
+    let to = node.home.join("arc").join(net.key).join("sealed");
+    let mut n = 0;
+    for from_net in [arcade_arc::params::TESTNET, arcade_arc::params::MAINNET] {
+        if from_net.key == net.key || from_net.seal_tag != net.seal_tag {
+            continue;
+        }
+        n += adopt_dirs(&other.join("arc").join(from_net.key).join("sealed"), &to, net, &take, |r| segment_on(net, r));
+    }
+    if n > 0 {
+        forget_cache();
+        eprintln!("arc: took over {n} sealed copies from {} (--sealed-share)", other.display());
+    }
+    n
+}
+
+fn adopt_dirs(from_base: &Path, to_base: &Path, to: &Net, take: &dyn Fn(&Replica) -> bool, segment: impl Fn(&Replica) -> Hash) -> usize {
     let Ok(rd) = std::fs::read_dir(from_base) else { return 0 };
     let mut n = 0;
     for r in rd.filter_map(|e| read_replica(&e.ok()?.path())) {
@@ -1610,7 +1651,7 @@ mod tests {
         mk("badmask", "pep", 100, [9u8; 32]);
         mk("refused", "dgb", 0, arcade_arc::block::slot(&TESTNET, "dgb", 0, 0));
         let seg = |r: &super::Replica| { let mut h = [0u8; 32]; h[0] = r.first as u8; h[1] = r.chain.as_bytes()[0]; h };
-        assert_eq!(super::adopt_dirs(&from, &to, &MAINNET, |r| r.chain != "dgb", seg), 1);
+        assert_eq!(super::adopt_dirs(&from, &to, &MAINNET, &|r: &super::Replica| r.chain != "dgb", seg), 1);
         let dir = to.join(hex::encode(seg(&super::read_replica(&from.join("good")).unwrap())));
         let r = super::read_replica(&dir).expect("carried over");
         assert_eq!((r.chain.as_str(), r.first, r.replica_root), ("pep", 0, [3u8; 32]));
@@ -1622,7 +1663,7 @@ mod tests {
             assert_eq!(std::fs::metadata(dir.join("sealed.bin")).unwrap().ino(), std::fs::metadata(from.join("good").join("sealed.bin")).unwrap().ino(), "a hard link, not a copy");
         }
         assert_eq!(std::fs::read_dir(&to).unwrap().count(), 1, "the bad mask and the refused one stay behind");
-        assert_eq!(super::adopt_dirs(&from, &to, &MAINNET, |_| true, seg), 1, "only dgb is new the second time");
+        assert_eq!(super::adopt_dirs(&from, &to, &MAINNET, &|_: &super::Replica| true, seg), 1, "only dgb is new the second time");
         // The testnet's copy going (a chain removed) leaves mainnet's whole.
         std::fs::remove_dir_all(from.join("good")).unwrap();
         assert_eq!(std::fs::read(dir.join("sealed.bin")).unwrap(), vec![7u8; 256]);
