@@ -148,7 +148,7 @@ pub const FORWARDABLE: &[&str] = &[
     "explorer.summary", "explorer.blocks", "explorer.block", "explorer.tx", "explorer.address", "explorer.inscriptions",
     "explorer.inscription", "explorer.tokens", "explorer.token", "explorer.names", "explorer.name", "explorer.maps",
     "explorer.map", "explorer.maps_held", "explorer.map_picture", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens", "explorer.ledger_token",
-    "explorer.dogecraft", "explorer.dogecraft_saves", "explorer.dogecraft_crates", "explorer.dogecraft_crate", "explorer.dogecraft_opened", "explorer.dogecraft_listings", "explorer.dogecraft_sales",
+    "explorer.dogecraft", "explorer.dogecraft_saves", "explorer.dogecraft_crates", "explorer.dogecraft_crate", "explorer.dogecraft_opened", "explorer.dogecraft_listings", "explorer.dogecraft_sales", "explorer.dogecraft_mint", "explorer.dogecraft_pick",
     "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag", "explorer.search",
     "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription", "explorer.dogefeed_address",
     "explorer.inscription_types", "explorer.site", "explorer.sites", "explorer.ledger_bytes", "explorer.page", "explorer.app_cards",
@@ -168,7 +168,7 @@ pub const PAGE_READS: &[&str] = &[
     "explorer.inscriptions", "explorer.inscription", "explorer.inscription_types", "explorer.tokens", "explorer.token",
     "explorer.collections", "explorer.collection", "explorer.collection_of", "explorer.held", "explorer.names",
     "explorer.name", "explorer.maps", "explorer.map", "explorer.maps_held", "explorer.map_picture", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens",
-    "explorer.dogecraft", "explorer.dogecraft_saves", "explorer.dogecraft_crates", "explorer.dogecraft_crate", "explorer.dogecraft_opened", "explorer.dogecraft_listings", "explorer.dogecraft_sales",
+    "explorer.dogecraft", "explorer.dogecraft_saves", "explorer.dogecraft_crates", "explorer.dogecraft_crate", "explorer.dogecraft_opened", "explorer.dogecraft_listings", "explorer.dogecraft_sales", "explorer.dogecraft_mint", "explorer.dogecraft_pick",
     "explorer.ledger_token", "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag",
     "explorer.search", "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription",
     "explorer.dogefeed_address", "explorer.dogefeed_keys", "explorer.earn", "explorer.a_reactions", "explorer.a_replies", "explorer.a_records",
@@ -3619,6 +3619,7 @@ mod op_return_tests {
 
 /// `explorer.dogecraft*`: Dogecraft's saves and crates (arcade_ledger::dogecraft; docs/DOGECRAFT.md).
 fn dogecraft_read(x: &Ctx, cmd: &str, req: &Value) -> Result<Value, String> {
+    use std::hash::BuildHasher;
     use arcade_ledger::dogecraft;
     x.need("maps")?;
     x.need("ord")?;
@@ -3654,6 +3655,18 @@ fn dogecraft_read(x: &Ctx, cmd: &str, req: &Value) -> Result<Value, String> {
             dogecraft::crate_info(db, p, &id).ok_or_else(|| format!("{id} is not a Dogecraft crate"))
         }
         "explorer.dogecraft_listings" => Ok(dogecraft::listings(db, p, req)),
+        "explorer.dogecraft_mint" => {
+            let spent = |op: &arcade_chain::OutPoint| crate::swaps::pool_spender(x.node, p, op).is_some();
+            Ok(dogecraft::mint_state(db, p, &spent))
+        }
+        "explorer.dogecraft_pick" => {
+            let kind = s("kind").ok_or("give a kind (supply or character)")?;
+            let tier = req["tier"].as_u64().ok_or("give a tier")?;
+            let spent = |op: &arcade_chain::OutPoint| crate::swaps::pool_spender(x.node, p, op).is_some();
+            // Random enough to spread buyers over the free crates (who gets one is whoever's mint reaches the mempool first).
+            let seed = std::collections::hash_map::RandomState::new().hash_one(std::time::SystemTime::now());
+            dogecraft::mint_pick(db, p, &kind, tier, seed, &spent).ok_or_else(|| "SOLD_OUT: that crate tier has sold out".to_string())
+        }
         "explorer.dogecraft_sales" => {
             let (cr, a) = (s("crate"), s("address"));
             if cr.is_none() && a.is_none() {

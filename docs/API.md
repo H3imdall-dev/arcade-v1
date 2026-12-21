@@ -370,6 +370,8 @@ from the arcade's own lookups, never from the page's words:
 | `explorer.dogecraft_opened` | `/api/v1/explorer/dogecraft_opened` | public | chain?, address | The Dogecraft crates an address opened. |
 | `explorer.dogecraft_listings` | `/api/v1/explorer/dogecraft_listings` | public | chain?, kind?, tier?, opened?, character?, seller?, sort?, offset?, n? | One page of live Dogecraft crate listings. |
 | `explorer.dogecraft_sales` | `/api/v1/explorer/dogecraft_sales` | public | chain?, crate?, address? | Past Dogecraft crate sales of a crate, or by or to an address. |
+| `explorer.dogecraft_mint` | `/api/v1/explorer/dogecraft_mint` | public | chain? | Dogecraft's crate mint: whether it is open, its creator, and each tier's price, how many are left and how many there were. |
+| `explorer.dogecraft_pick` | `/api/v1/explorer/dogecraft_pick` | public | chain?, kind, tier | A Dogecraft crate of that kind and tier that can be minted now, picked at random, with its signed offer (SOLD_OUT when none is left). |
 | `explorer.map_picture` | `/api/v1/explorer/map_picture` | public | chain?, map | A block map's picture (dogemap-mondrian/1, SVG): map is a claim (4200000.dogemap) or a block height. |
 | `explorer.mempool` | `/api/v1/explorer/mempool` | public | chain? | Waiting transactions. |
 | `explorer.ledger` | `/api/v1/explorer/ledger` | public | chain? | Arcade ledger summary. |

@@ -38,3 +38,25 @@ index came are filled in from the ord rows the first time it runs (`saves_comple
   output 2. What reaches the creator (other than output 1) pays the fee; what is short is owed (`feeOwed`), and the
   crate can't be opened or listed until a later move of it to its holder pays the creator the rest.
 - Any other move of a listed crate ends its listing (delisting is sending it to oneself).
+
+## The crate mint
+
+The creator sells crates straight from the creator address with offers signed in advance, put in a crate list:
+
+```json
+{"p":"dogecraft","op":"crates","v":1,"test":true,"mint":{"to":"<the creator>"},
+ "crates":[{"id":"<id>i0","n":"00001","kind":"supply","tier":1,"price":500000000,"psbt":"<offer>"}]}
+```
+
+- An offer is a listing's offer with the creator as seller: input 1 the crate's coin (alone at its start, on the
+  creator's address), output 1 paying the creator at least `price`, input 1 signed SIGHASH_SINGLE|ANYONECANPAY. Its
+  previous transaction may be left out (about 500 bytes a crate). A list may be up to 512 KB.
+- The newest counted list's offer for a crate counts. It is dead as soon as the coin moves any other way (the
+  creator cancels or reprices by moving the crate, then lists it again).
+- A mint is the crate's coin spent by its offer's signature: a sale from the creator (`mint: true`), with no market
+  fee owed. The buyer lays it out as a market buy without the fee output: input 0 a buyer's coin worth more than the
+  price, input 1 the crate; outputs 0 the rest of input 0, 1 the creator's payment, 2 the crate, then change.
+- `explorer.dogecraft_mint`: each tier's price, how many are left and how many there were. `explorer.dogecraft_pick`:
+  a free crate of a tier, at random, with its offer. A crate is free while its offer is live and no transaction in
+  the arcade's mempool spends its coin. Nothing is reserved: whoever's mint reaches the mempool first has the crate.
+- Crates and lists made before an arcade kept this index are filled in from the ord rows, with the saves.

@@ -407,6 +407,8 @@ cmds! {
     "explorer.dogecraft_crate" Public "chain?, id" "One Dogecraft crate: kind, tier, holder, whether it is opened (its receipt), its live listing, a market fee it owes.";
     "explorer.dogecraft_opened" Public "chain?, address" "The Dogecraft crates an address opened.";
     "explorer.dogecraft_listings" Public "chain?, kind?, tier?, opened?, character?, seller?, sort?, offset?, n?" "One page of live Dogecraft crate listings.";
+    "explorer.dogecraft_mint" Public "chain?" "Dogecraft's crate mint: whether it is open, its creator, and each tier's price, how many are left and how many there were.";
+    "explorer.dogecraft_pick" Public "chain?, kind, tier" "A Dogecraft crate of that kind and tier that can be minted now, picked at random, with its signed offer (SOLD_OUT when none is left).";
     "explorer.dogecraft_sales" Public "chain?, crate?, address?" "Past Dogecraft crate sales of a crate, or by or to an address.";
     "explorer.map_picture" Public "chain?, map" "A block map's picture (dogemap-mondrian/1, SVG): map is a claim (4200000.dogemap) or a block height.";
     "explorer.mempool" Public "chain?" "Waiting transactions.";

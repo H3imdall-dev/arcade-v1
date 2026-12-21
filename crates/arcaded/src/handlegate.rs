@@ -38,7 +38,7 @@ pub const GATED_READS: &[&str] = &[
     "explorer.search", "explorer.collections", "explorer.collection", "explorer.collection_of",
     "explorer.held", "explorer.token_note", "explorer.prize_rows",
     // Dogecraft's saves and crates (arcade_ledger::dogecraft), read over the maps index.
-    "explorer.dogecraft", "explorer.dogecraft_saves", "explorer.dogecraft_crates", "explorer.dogecraft_crate", "explorer.dogecraft_opened", "explorer.dogecraft_listings", "explorer.dogecraft_sales",
+    "explorer.dogecraft", "explorer.dogecraft_saves", "explorer.dogecraft_crates", "explorer.dogecraft_crate", "explorer.dogecraft_opened", "explorer.dogecraft_listings", "explorer.dogecraft_sales", "explorer.dogecraft_mint", "explorer.dogecraft_pick",
     // Posts, acts, message candidates and profiles, read by an arcade whose own copy is borrowed or catching up.
     "explorer.msg_rows", "explorer.msg_file",
     // DogeFeed's D:// records (the dogefeed index), as the other indexes; its registrar keys are public setup, not

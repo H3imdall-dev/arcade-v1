@@ -176,9 +176,10 @@ impl Chain {
     }
 }
 
-/// The seller's offer for the crate on `coin` (prev tx `prev`): input 1 the crate, output 1 the seller's payment,
-/// signed SIGHASH_SINGLE|ANYONECANPAY. Input 0 and output 0 are the buyer's to fill. Base64 PSBT.
-fn offer(p: &ChainParams, seller: &Key, coin: Coin, prev: &Tx, pay: u64) -> (String, Vec<u8>) {
+/// The seller's offer for the crate on `coin` (prev tx `prev`, or none: a mint offer is small): input 1 the crate,
+/// output 1 the seller's payment, signed SIGHASH_SINGLE|ANYONECANPAY. Input 0 and output 0 are the buyer's to fill.
+/// Base64 PSBT.
+fn offer(p: &ChainParams, seller: &Key, coin: Coin, prev: Option<&Tx>, pay: u64) -> (String, Vec<u8>) {
     let unsigned = txn(&[(Hash256::ZERO, 0, vec![]), (coin.0, coin.1, vec![])], &[(0, vec![]), (pay, seller.script())], 0);
     let digest = dc::sighash_single_acp(&unsigned, 1, &seller.script(), 0x83).unwrap();
     let mut sig = SECP256K1.sign_ecdsa(&secp256k1::Message::from_digest(digest), &seller.sk).serialize_der().to_vec();
@@ -193,7 +194,9 @@ fn offer(p: &ChainParams, seller: &Key, coin: Coin, prev: &Tx, pay: u64) -> (Str
     kv(&mut b, &[0], &unsigned.encode_legacy());
     b.push(0);
     b.push(0); // input 0: the buyer's
-    kv(&mut b, &[0], &prev.raw);
+    if let Some(prev) = prev {
+        kv(&mut b, &[0], &prev.raw);
+    }
     kv(&mut b, &[[2u8].as_slice(), &seller.pk].concat(), &sig);
     b.push(0);
     b.push(0);
@@ -287,12 +290,12 @@ fn crates_open_list_sell_and_pay_their_fee() {
     let a_prev = ch.db.tx_raw(p, &a_coin.0).unwrap().unwrap().0;
     let a_prev = Tx::parse_with(&a_prev, &p.format).unwrap();
     let (price, fee) = (2_500_000_000u64, 25_000_000u64);
-    let (psbt, sig) = offer(p, &seller, a_coin, &a_prev, price - fee);
+    let (psbt, sig) = offer(p, &seller, a_coin, Some(&a_prev), price - fee);
     // Refused: a fee under 1%, paying the seller less than price - fee, signed by another key, or listed by another.
     ch.json(json!({"p": "dogecraft", "op": "list", "v": 1, "crate": a_id, "n": 1, "price": price, "fee": fee - 1, "seller": s_addr, "psbt": psbt}), &seller);
-    let (cheap, _) = offer(p, &seller, a_coin, &a_prev, price - fee - 1);
+    let (cheap, _) = offer(p, &seller, a_coin, Some(&a_prev), price - fee - 1);
     ch.json(json!({"p": "dogecraft", "op": "list", "v": 1, "crate": a_id, "n": 1, "price": price, "fee": fee, "seller": s_addr, "psbt": cheap}), &seller);
-    let (forged, _) = offer(p, &stranger, a_coin, &a_prev, price - fee);
+    let (forged, _) = offer(p, &stranger, a_coin, Some(&a_prev), price - fee);
     ch.json(json!({"p": "dogecraft", "op": "list", "v": 1, "crate": a_id, "n": 1, "price": price, "fee": fee, "seller": s_addr, "psbt": forged}), &seller);
     ch.json(json!({"p": "dogecraft", "op": "list", "v": 1, "crate": a_id, "n": 1, "price": price, "fee": fee, "seller": s_addr, "psbt": psbt}), &stranger);
     assert!(ch.info(&a_id)["listing"].is_null(), "{}", ch.info(&a_id));
@@ -343,7 +346,7 @@ fn crates_open_list_sell_and_pay_their_fee() {
     // ---- a character crate, sold with its fee, then opened
     let b_prev = Tx::parse_with(&ch.db.tx_raw(p, &b_coin.0).unwrap().unwrap().0, &p.format).unwrap();
     let (price2, fee2) = (50_000_000u64, 1_000_000u64);
-    let (psbt2, sig2) = offer(p, &seller, b_coin, &b_prev, price2 - fee2);
+    let (psbt2, sig2) = offer(p, &seller, b_coin, Some(&b_prev), price2 - fee2);
     ch.json(json!({"p": "dogecraft", "op": "list", "v": 1, "crate": b_id, "n": 2, "price": price2, "fee": fee2, "seller": s_addr, "psbt": psbt2}), &seller);
     assert_eq!(dc::listings(&ch.db, p, &json!({"kind": "character", "opened": false}))["total"], 1);
     let pay2 = ch.coin(100_000_000, &buyer.script());
@@ -405,4 +408,116 @@ fn saves_from_before_the_index_are_filled_in() {
     assert!(dc::filled(&ch.db, c));
     let after = dc::saves(&ch.db, p, None, 0, 50);
     assert_eq!(after["items"], before["items"], "{after}");
+}
+
+/// The creator's mint: offers in a crate list, crates from before the index filled in, a mint (a sale from the creator
+/// with no fee owed), an offer dead once the creator moves its crate and given again by a later list, the mempool
+/// counted, and test offers ending with the first real list.
+#[test]
+fn the_mint_sells_from_the_creator() {
+    let creator = Key::new(1);
+    let (buyer, stranger) = (Key::new(6), Key::new(7));
+    let mut ch = Chain::new();
+    let p = ch.p;
+    let c = p.chain_no;
+    std::env::set_var("ARCADE_DOGECRAFT_CREATOR", creator.addr(p));
+    let (c_addr, b_addr) = (creator.addr(p), buyer.addr(p));
+    let none = |_: &arcade_chain::OutPoint| false;
+    ch.inscribe("text/plain;charset=utf-8", b"5.dogemap", &buyer.script());
+
+    // ---- crates and a list from before this index: wiped, then filled in
+    let png = |n: u8| [b"\x89PNG mint ".as_slice(), &[n]].concat();
+    let (z_id, _) = ch.inscribe("image/png", &png(0), &creator.script());
+    let (m1, m1c) = ch.inscribe("image/png", &png(1), &creator.script());
+    let (m2, m2c) = ch.inscribe("image/png", &png(2), &creator.script());
+    let (m3, m3c) = ch.inscribe("image/png", &png(3), &creator.script());
+    ch.json(json!({"p": "dogecraft", "op": "crates", "v": 1, "test": true, "crates": [{"id": z_id, "n": "00099", "kind": "supply", "tier": 3}]}), &creator);
+    assert!(dc::crate_info(&ch.db, p, &z_id).is_some());
+    let pre = arcade_store::KeyBuf::new().u16(c).done();
+    ch.db.wstore(c).unwrap().write(|w| {
+        for t in dc::TABLES {
+            for (k, _) in w.scan_prefix(t, &pre)? {
+                w.del(t, &k)?;
+            }
+        }
+        Ok(())
+    }).unwrap();
+    assert!(dc::crate_info(&ch.db, p, &z_id).is_none());
+    while !dc::fill(&ch.db, p, 3).unwrap() {}
+    let z = ch.info(&z_id);
+    assert_eq!((z["n"].as_str(), z["holder"].as_str()), (Some("00099"), Some(c_addr.as_str())), "a list from before is filled in: {z}");
+
+    // ---- a test list with mint offers (small: no previous transaction)
+    let (p1, p3) = (500_000_000u64, 2_500_000_000u64);
+    let (o1, sig1) = offer(p, &creator, m1c, None, p1);
+    let (bad, _) = offer(p, &stranger, m2c, None, p1);
+    let (o3, _) = offer(p, &creator, m3c, None, p3);
+    let (cheap, _) = offer(p, &creator, m2c, None, p1 - 1);
+    ch.json(json!({"p": "dogecraft", "op": "crates", "v": 1, "test": true, "mint": {"to": c_addr, "prices": {"supply1": p1}}, "crates": [
+        {"id": m1, "n": "00001", "kind": "supply", "tier": 1, "price": p1, "psbt": o1},
+        {"id": m2, "n": "00002", "kind": "supply", "tier": 1, "price": p1, "psbt": bad},
+        {"id": m3, "n": "00003", "kind": "character", "tier": 1, "price": p3, "psbt": o3}]}), &creator);
+    let st = dc::mint_state(&ch.db, p, &none);
+    assert_eq!((st["open"].as_bool(), st["test"].as_bool(), st["to"].as_str()), (Some(true), Some(true), Some(c_addr.as_str())), "{st}");
+    let tier = |st: &Value, kind: &str, t: u64| st["tiers"].as_array().unwrap().iter().find(|x| x["kind"] == kind && x["tier"] == t).cloned().unwrap_or(Value::Null);
+    assert_eq!((tier(&st, "supply", 1)["left"].as_u64(), tier(&st, "supply", 1)["total"].as_u64(), tier(&st, "supply", 1)["price"].as_u64()), (Some(1), Some(1), Some(p1)), "a forged offer doesn't count: {st}");
+    assert_eq!(tier(&st, "character", 1)["left"], 1);
+    // A later list's offer paying less than its price: still not counted.
+    ch.json(json!({"p": "dogecraft", "op": "crates", "v": 1, "test": true, "mint": {"to": c_addr}, "crates": [{"id": m2, "n": "00002", "kind": "supply", "tier": 1, "price": p1, "psbt": cheap}]}), &creator);
+    assert_eq!(tier(&dc::mint_state(&ch.db, p, &none), "supply", 1)["left"], 1);
+    // Waiting in the mempool already: not handed out.
+    let busy = |op: &arcade_chain::OutPoint| op.txid == m1c.0;
+    assert_eq!(tier(&dc::mint_state(&ch.db, p, &busy), "supply", 1)["left"], 0);
+    assert!(dc::mint_pick(&ch.db, p, "supply", 1, 7, &busy).is_none());
+    let pick = dc::mint_pick(&ch.db, p, "supply", 1, 7, &none).unwrap();
+    assert_eq!((pick["id"].as_str(), pick["psbt"].as_str(), pick["price"].as_u64()), (Some(m1.as_str()), Some(o1.as_str()), Some(p1)), "{pick}");
+    assert_eq!(ch.info(&m1)["mint"]["price"], p1);
+
+    // ---- minted, in the one-coin layout with no fee output
+    let pay = ch.coin(1_000_000_000, &buyer.script());
+    let more = ch.coin(10_000_000, &buyer.script());
+    ch.nonce += 1;
+    let mint = txn(
+        &[(pay.0, pay.1, push(&[0x30; 71])), (m1c.0, m1c.1, [push(&sig1), push(&creator.pk)].concat()), (more.0, more.1, push(&[0x30; 71]))],
+        &[(pay.2 - p1, buyer.script()), (p1, creator.script()), (m1c.2, buyer.script()), (9_000_000, buyer.script())],
+        ch.nonce,
+    );
+    ch.mine(vec![mint]);
+    let m = ch.info(&m1);
+    assert_eq!((m["holder"].as_str(), m["minted"].as_bool(), m["feeUnpaid"].as_bool()), (Some(b_addr.as_str()), Some(true), Some(false)), "{m}");
+    assert!(m["mint"].is_null());
+    let sold = dc::sales(&ch.db, p, Some(&m1), None);
+    assert_eq!((sold.len(), sold[0]["mint"].as_bool(), sold[0]["paid"].as_bool(), sold[0]["price"].as_u64()), (1, Some(true), Some(true), Some(p1)), "{sold:?}");
+    assert_eq!(dc::sales(&ch.db, p, None, Some(&b_addr)).len(), 1);
+    let st = dc::mint_state(&ch.db, p, &none);
+    assert_eq!((tier(&st, "supply", 1)["left"].as_u64(), tier(&st, "supply", 1)["total"].as_u64()), (Some(0), Some(1)), "{st}");
+    assert!(dc::mint_pick(&ch.db, p, "supply", 1, 1, &none).is_none(), "SOLD_OUT");
+    assert_eq!(dc::crates_of(&ch.db, p, &b_addr).len(), 1);
+    // The buyer opens it like any crate.
+    ch.json(json!({"p": "dogecraft", "op": "open", "v": 1, "crate": m1, "n": "00001", "map": "5.dogemap", "by": b_addr}), &buyer);
+    assert_eq!(ch.info(&m1)["opened"], true);
+
+    // ---- the creator moves a crate: its offer is dead, and a later list's offer counts
+    let m3c = ch.send(m3c, &creator.script());
+    assert!(tier(&dc::mint_state(&ch.db, p, &none), "character", 1).is_null(), "no character crate can be minted now");
+    assert!(dc::mint_pick(&ch.db, p, "character", 1, 0, &none).is_none());
+    let (o3b, _) = offer(p, &creator, m3c, None, p3 * 2);
+    ch.json(json!({"p": "dogecraft", "op": "crates", "v": 1, "test": true, "mint": {"to": c_addr}, "crates": [{"id": m3, "n": "00003", "kind": "character", "tier": 1, "price": p3 * 2, "psbt": o3b}]}), &creator);
+    let st = dc::mint_state(&ch.db, p, &none);
+    assert_eq!((tier(&st, "character", 1)["left"].as_u64(), tier(&st, "character", 1)["price"].as_u64()), (Some(1), Some(p3 * 2)), "{st}");
+    // The old offer can't be used: it isn't the crate's coin any more.
+    assert_eq!(dc::mint_pick(&ch.db, p, "character", 1, 0, &none).unwrap()["psbt"], o3b.as_str());
+
+    // ---- the first real list: test crates and their offers stop counting
+    let (r1, r1c) = ch.inscribe("image/png", &png(9), &creator.script());
+    let (or1, _) = offer(p, &creator, r1c, None, p1);
+    ch.json(json!({"p": "dogecraft", "op": "crates", "v": 1, "mint": {"to": c_addr}, "crates": [{"id": r1, "n": 1, "kind": "supply", "tier": 2, "price": p1, "psbt": or1}]}), &creator);
+    let st = dc::mint_state(&ch.db, p, &none);
+    assert_eq!(st["test"], false);
+    assert_eq!(st["tiers"].as_array().map(|t| t.len()), Some(1), "only the real crate: {st}");
+    assert_eq!(tier(&st, "supply", 2)["left"], 1);
+    assert!(dc::mint_pick(&ch.db, p, "character", 1, 0, &none).is_none());
+    // A reorg takes the real list back: the test offers count again.
+    ch.undo();
+    assert_eq!(tier(&dc::mint_state(&ch.db, p, &none), "character", 1)["left"], 1);
 }

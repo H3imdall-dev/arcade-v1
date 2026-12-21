@@ -19,6 +19,12 @@
 //!   least `price - fee`; `fee` at least 1% of `price` and 0.01 DOGE. The newest such listing counts; it is dead once
 //!   the crate's coin moves.
 //!
+//! - Mint offers: a crate list may carry `"mint": {"to": <the creator>}` and, per crate, `price` and `psbt`: the
+//!   creator's offer for the crate, as a listing's (input 1 the crate's coin, alone at its start, signed
+//!   SIGHASH_SINGLE|ANYONECANPAY by the creator's key; output 1 paying the creator at least `price`), with or without
+//!   the coin's previous transaction. The newest counted list's offer for a crate counts; it is dead once the coin moves
+//!   any other way. A mint is a sale from the creator: no market fee is owed.
+//!
 //! Sales: a transaction spending the crate's coin with a live listing's own signature. Its market fee is paid when an
 //! output other than the seller's pays the creator at least `fee`; else the crate owes it. A crate's holder pays what
 //! it owes by sending the crate to their own address with the fee to the creator in the same transaction.
@@ -37,6 +43,7 @@
 //!   maps.dogecraft.v1.sale     C|crate iid|h u32|txid   -> {buyer, seller, price, fee, paid, h, txid, listing}
 //!   maps.dogecraft.v1.sale_by  C|address (var)|crate iid|h u32|txid -> ()
 //!   maps.dogecraft.v1.fee      C|crate iid              -> {owed, sold_for, h}
+//!   maps.dogecraft.v1.mint     C|crate iid              -> {price, pay, sig, pk, t, v, psbt, list, h; sold txid, buyer, sh once minted}
 
 use crate::ord::{iid_str, parse_iid, Born, Moved, OrdHook};
 use arcade_chain::encode::write_varint;
@@ -61,7 +68,8 @@ pub const LISTING: &str = "maps.dogecraft.v1.listing";
 pub const SALE: &str = "maps.dogecraft.v1.sale";
 pub const SALE_BY: &str = "maps.dogecraft.v1.sale_by";
 pub const FEE: &str = "maps.dogecraft.v1.fee";
-pub const TABLES: &[&str] = &[CAND, SAVE, LIST, CRATE, HELD, STATE, OPEN, OPENED, LISTING, SALE, SALE_BY, FEE];
+pub const MINT: &str = "maps.dogecraft.v1.mint";
+pub const TABLES: &[&str] = &[CAND, SAVE, LIST, CRATE, HELD, STATE, OPEN, OPENED, LISTING, SALE, SALE_BY, FEE, MINT];
 
 /// The creator of Dogecraft's crates on Dogecoin (@the_wizard): its crate lists are the only ones that count, and
 /// the 1% market fee is paid to it.
@@ -74,8 +82,8 @@ pub const DOGE_CRATES_FROM: u32 = 6_508_000;
 pub const SAVE_MOST: usize = 8192;
 pub const OPEN_MOST: usize = 1024;
 pub const LIST_MOST: usize = 4096;
-/// Largest crate list.
-pub const LISTS_MOST: usize = 65_536;
+/// Largest crate list (with its mint offers: about 500 bytes a crate).
+pub const LISTS_MOST: usize = 524_288;
 /// Smallest market fee: 0.01 DOGE (never dust).
 pub const LEAST_FEE: u64 = 1_000_000;
 /// The characters a Character Crate gives, in order, with their weights (the game's CrateTables.CHARACTERS).
@@ -241,7 +249,7 @@ fn read_map(b: &[u8], i: &mut usize) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     }
 }
 
-/// A listing's signed offer, checked: it spends coin (`txid` internal bytes, `vout`) as input 1, signed with
+/// A listing's (or a mint's) signed offer, checked: it spends coin (`txid` internal bytes, `vout`) as input 1, signed with
 /// SIGHASH_SINGLE|ANYONECANPAY by the key of `seller_script` (P2PKH), and its output 1 pays `seller_script`.
 /// (signature with its hash type, public key, output 1's value).
 pub fn offer(p: &ChainParams, psbt_b64: &str, txid: &[u8; 32], vout: u32, seller_script: &[u8]) -> std::result::Result<(Vec<u8>, Vec<u8>, u64), String> {
@@ -266,10 +274,13 @@ pub fn offer(p: &ChainParams, psbt_b64: &str, txid: &[u8; 32], vout: u32, seller
         return Err("the offer's input 1 isn't the crate's coin".into());
     }
     let m = &maps[1];
-    let prev_raw = m.iter().find(|(k, _)| k.as_slice() == [0u8]).map(|x| x.1.clone()).ok_or("psbt: input 1 has no previous transaction")?;
-    let prev = Tx::parse_with(&prev_raw, &p.format).map_err(|_| "psbt: bad previous transaction")?;
-    if prev.txid != inp.prevout.txid || prev.outputs.get(vout as usize).map(|o| o.script_pubkey.as_slice()) != Some(seller_script) {
-        return Err("the crate's coin isn't the seller's".into());
+    // (Its previous transaction may be left out: a legacy signature doesn't cover the coin's value, and the callers
+    // know the coin is the seller's. When it is there, it must be the coin's.)
+    if let Some((_, prev_raw)) = m.iter().find(|(k, _)| k.as_slice() == [0u8]) {
+        let prev = Tx::parse_with(prev_raw, &p.format).map_err(|_| "psbt: bad previous transaction")?;
+        if prev.txid != inp.prevout.txid || prev.outputs.get(vout as usize).map(|o| o.script_pubkey.as_slice()) != Some(seller_script) {
+            return Err("the crate's coin isn't the seller's".into());
+        }
     }
     let (key, sig) = m.iter().find(|(k, _)| k.first() == Some(&2)).ok_or("the offer isn't signed")?;
     let pk = key[1..].to_vec();
@@ -341,7 +352,7 @@ impl OrdHook for DogecraftHook {
                 let key = KeyBuf::new().u16(c).u64(n).u64(b.number).done();
                 jput(l, SAVE, &key, &json!({"i": iid_str(b.iid), "r": rev, "m": maker, "h": b.height}))
             }
-            Some("crates") if b.height >= cf.crates_from && maker == cf.creator => crates_born(l, c, b, &v),
+            Some("crates") if b.height >= cf.crates_from && maker == cf.creator => crates_born(l, c, b.params, b.number, b.height, b.iid, &v, &cf.creator),
             Some("open") if b.height >= cf.crates_from && b.body.len() <= OPEN_MOST => open_born(l, c, b, &v, &maker, &cf),
             Some("list") if b.height >= cf.crates_from && b.body.len() <= LIST_MOST => list_born(l, c, b, &v, &maker, &cf),
             _ => Ok(()),
@@ -355,22 +366,45 @@ impl OrdHook for DogecraftHook {
         let was = cand["h"].as_str().unwrap_or("").to_string();
         if jget(l, CRATE, &ck)?.is_some() {
             let listing = jget(l, LISTING, &ck)?.filter(|x| x["t"] == cand["t"] && x["v"] == cand["v"]);
+            let mint = jget(l, MINT, &ck)?.filter(|x| x["sold"].is_null() && x["t"] == cand["t"] && x["v"] == cand["v"]);
+            let mut minted = false;
             if let Some(tx) = m.tx {
                 let creator = crate::address::script_for_address(m.params, &cf.creator).unwrap_or_default();
                 let fee_row = jget(l, FEE, &ck)?;
                 let mut owed = fee_row.as_ref().and_then(|f| f["owed"].as_u64()).unwrap_or(0);
                 let mut sold_for = fee_row.as_ref().and_then(|f| f["sold_for"].as_u64()).unwrap_or(0);
-                let sale = listing.as_ref().filter(|x| {
+                // Spent as input 1 with an offer's own signature.
+                let by_offer = |x: &Value| {
                     tx.inputs.get(1).is_some_and(|i| {
                         hex::encode(i.prevout.txid.0) == x["t"].as_str().unwrap_or("")
                             && Some(i.prevout.vout as u64) == x["v"].as_u64()
                             && pushes(&i.script_sig).is_some_and(|p| p.len() == 2 && hex::encode(&p[0]) == x["sig"].as_str().unwrap_or("") && hex::encode(&p[1]) == x["pk"].as_str().unwrap_or(""))
                     })
-                });
+                };
+                let sale = listing.as_ref().filter(|x| by_offer(x));
+                let mint_sale = mint.as_ref().filter(|x| by_offer(x));
                 let to_creator = |skip_one: bool| -> u64 {
                     tx.outputs.iter().enumerate().filter(|(j, o)| !(skip_one && *j == 1) && !creator.is_empty() && o.script_pubkey == creator).map(|(_, o)| o.value).sum()
                 };
-                if let Some(x) = sale {
+                if let Some(x) = mint_sale {
+                    // A mint: a sale from the creator, paid in full (no market fee).
+                    let price = x["price"].as_u64().unwrap_or(0);
+                    let txid = m.txid.0;
+                    let row = json!({"buyer": to, "seller": cf.creator, "price": price, "fee": 0, "paid": true, "h": m.height,
+                                     "txid": m.txid.to_hex(), "mint": true});
+                    jput(l, SALE, &KeyBuf::new().u16(c).bytes(m.iid).u32(m.height).bytes(&txid).done(), &row)?;
+                    for who in [to.as_str(), cf.creator.as_str()] {
+                        if !who.is_empty() {
+                            l.put(SALE_BY, &KeyBuf::new().u16(c).var(who.as_bytes()).bytes(m.iid).u32(m.height).bytes(&txid).done(), &[])?;
+                        }
+                    }
+                    let mut sold = x.clone();
+                    sold["sold"] = json!(m.txid.to_hex());
+                    sold["buyer"] = json!(to);
+                    sold["sh"] = json!(m.height);
+                    jput(l, MINT, &ck, &sold)?;
+                    minted = true;
+                } else if let Some(x) = sale {
                     let (price, fee) = (x["price"].as_u64().unwrap_or(0), x["fee"].as_u64().unwrap_or(0));
                     let paid = to_creator(true);
                     let txid = m.txid.0;
@@ -396,6 +430,10 @@ impl OrdHook for DogecraftHook {
             if l.get(LISTING, &ck)?.is_some() {
                 l.del(LISTING, &ck)?;
             }
+            // Moved any other way: its mint offer is dead.
+            if mint.is_some() && !minted {
+                l.del(MINT, &ck)?;
+            }
             if !was.is_empty() {
                 l.del(HELD, &kv(c, &was, m.iid))?;
             }
@@ -409,49 +447,71 @@ impl OrdHook for DogecraftHook {
     }
 }
 
-/// A crate list from the creator.
-fn crates_born(l: &Logged, c: u16, b: &Born, v: &Value) -> Result<()> {
+/// A crate list from the creator (inscription `iid`, number `number`, block `height`), with its mint offers.
+#[allow(clippy::too_many_arguments)]
+fn crates_born(l: &Logged, c: u16, p: &ChainParams, number: u64, height: u32, iid: &[u8], v: &Value, creator: &str) -> Result<()> {
     let test = v["test"] == true;
     let real = real_at(l, c)?;
     if test && real.is_some() {
         return Ok(());
     }
     let Some(list) = v["crates"].as_array() else { return Ok(()) };
+    let creator_script = if v["mint"]["to"].as_str() == Some(creator) { crate::address::script_for_address(p, creator) } else { None };
     let mut added = 0u32;
     for e in list.iter().take(10_000) {
         let Some(id) = e["id"].as_str().and_then(parse_iid) else { continue };
-        let kind = match e["kind"].as_str() {
-            Some("supply") => "supply",
-            Some("character") => "character",
-            _ => continue,
-        };
-        let tier = e["tier"].as_u64().unwrap_or(1);
-        if !(1..=3).contains(&tier) {
-            continue;
-        }
-        let n = &e["n"];
-        let n_ok = n.as_u64().is_some_and(|x| x > 0) || n.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|c| c.is_ascii_digit()));
-        if !n_ok {
-            continue;
-        }
         let ck = k(c, &id);
         let Some(cand) = jget(l, CAND, &ck)? else { continue };
-        if l.get(CRATE, &ck)?.is_some() {
-            continue;
+        if l.get(CRATE, &ck)?.is_none() {
+            let kind = match e["kind"].as_str() {
+                Some("supply") => "supply",
+                Some("character") => "character",
+                _ => continue,
+            };
+            let tier = e["tier"].as_u64().unwrap_or(1);
+            if !(1..=3).contains(&tier) {
+                continue;
+            }
+            let n = &e["n"];
+            let n_ok = n.as_u64().is_some_and(|x| x > 0) || n.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|c| c.is_ascii_digit()));
+            if !n_ok {
+                continue;
+            }
+            jput(l, CRATE, &ck, &json!({"n": n, "kind": kind, "tier": tier, "test": test, "list": number, "h": height}))?;
+            if let Some(h) = cand["h"].as_str().filter(|h| !h.is_empty()) {
+                l.put(HELD, &kv(c, h, &id), &[])?;
+            }
+            added += 1;
         }
-        jput(l, CRATE, &ck, &json!({"n": n, "kind": kind, "tier": tier, "test": test, "list": b.number, "h": b.height}))?;
-        if let Some(h) = cand["h"].as_str().filter(|h| !h.is_empty()) {
-            l.put(HELD, &kv(c, h, &id), &[])?;
+        if let Some(cs) = &creator_script {
+            mint_offer(l, &ck, &cand, e, p, creator, cs, number, height)?;
         }
-        added += 1;
     }
     if added > 0 {
-        jput(l, LIST, &KeyBuf::new().u16(c).u64(b.number).done(), &json!({"i": iid_str(b.iid), "test": test, "h": b.height, "count": added}))?;
+        jput(l, LIST, &KeyBuf::new().u16(c).u64(number).done(), &json!({"i": iid_str(iid), "test": test, "h": height, "count": added}))?;
         if !test && real.is_none() {
-            l.put(STATE, &state_key(c, b"real"), &b.height.to_be_bytes())?;
+            l.put(STATE, &state_key(c, b"real"), &height.to_be_bytes())?;
         }
     }
     Ok(())
+}
+
+/// A crate list's mint offer for one crate (`e`: {price, psbt}): kept when the crate is on the creator's address, alone
+/// at its coin's start, and the offer spends that coin signed by the creator and pays the creator at least `price`.
+#[allow(clippy::too_many_arguments)]
+fn mint_offer(l: &Logged, ck: &[u8], cand: &Value, e: &Value, p: &ChainParams, creator: &str, creator_script: &[u8], number: u64, height: u32) -> Result<()> {
+    let Some(price) = e["price"].as_u64().filter(|x| *x > 0) else { return Ok(()) };
+    if cand["h"].as_str() != Some(creator) || cand["o"] != 0 {
+        return Ok(());
+    }
+    let Some(t) = cand["t"].as_str().and_then(|t| hex::decode(t).ok()).and_then(|t| <[u8; 32]>::try_from(t).ok()) else { return Ok(()) };
+    let vout = cand["v"].as_u64().unwrap_or(0) as u32;
+    let Ok((sig, pk, pay)) = offer(p, e["psbt"].as_str().unwrap_or(""), &t, vout, creator_script) else { return Ok(()) };
+    if pay < price {
+        return Ok(());
+    }
+    jput(l, MINT, ck, &json!({"price": price, "pay": pay, "sig": hex::encode(sig), "pk": hex::encode(pk), "t": cand["t"], "v": vout,
+                              "psbt": e["psbt"], "list": number, "h": height}))
 }
 
 /// The crate a receipt or listing names, when it counts and `n` matches: (key, crate, its place now).
@@ -570,12 +630,74 @@ pub fn crate_info(db: &ChainDb, p: &ChainParams, id: &str) -> Option<Value> {
         .filter(|x| x["t"] == cand["t"] && x["v"] == cand["v"] && real && (!opened || cr["kind"] == "character"))
         .map(|x| json!({"listingId": x["id"], "price": x["price"], "fee": x["fee"], "seller": x["seller"], "height": x["h"], "pay": x["pay"], "psbt": x["psbt"]}));
     let fee = rget(db, c, FEE, &ck);
+    let mint_row = rget(db, c, MINT, &ck);
+    let mint = mint_row.as_ref().filter(|x| real && x["sold"].is_null() && x["t"] == cand["t"] && x["v"] == cand["v"]).map(|x| json!({"price": x["price"], "psbt": x["psbt"]}));
+    let minted = mint_row.as_ref().is_some_and(|x| !x["sold"].is_null());
     Some(json!({
         "id": id, "n": cr["n"], "kind": cr["kind"], "tier": cr["tier"], "test": cr["test"], "real": real,
         "holder": cand["h"], "opened": opened, "open": open, "character": character, "listing": listing,
         "feeUnpaid": fee.is_some(), "feeOwed": fee.as_ref().map(|f| f["owed"].clone()).unwrap_or(json!(0)),
         "soldFor": fee.as_ref().map(|f| f["sold_for"].clone()).unwrap_or(json!(0)),
+        "mint": mint, "minted": minted,
     }))
+}
+
+/// The crates with a mint offer that counts, each with whether it can still be minted (`spent`: whether a waiting
+/// transaction spends a coin already, as the arcade's mempool has it): (crate, its offer, free).
+fn mint_rows(db: &ChainDb, p: &ChainParams, spent: &dyn Fn(&arcade_chain::OutPoint) -> bool) -> Vec<(Value, Value, bool)> {
+    let c = p.chain_no;
+    rscan(db, c, MINT, &KeyBuf::new().u16(c).done())
+        .into_iter()
+        .filter_map(|(key, v)| {
+            let row: Value = serde_json::from_slice(&v).ok()?;
+            let info = crate_info(db, p, &iid_str(&key[2..]))?;
+            if info["real"] != true {
+                return None;
+            }
+            let op = mint_coin(&row)?;
+            let free = row["sold"].is_null() && info["mint"].is_object() && !spent(&op);
+            Some((info, row, free))
+        })
+        .collect()
+}
+
+fn mint_coin(row: &Value) -> Option<arcade_chain::OutPoint> {
+    let t = <[u8; 32]>::try_from(hex::decode(row["t"].as_str()?).ok()?).ok()?;
+    Some(arcade_chain::OutPoint { txid: Hash256(t), vout: row["v"].as_u64()? as u32 })
+}
+
+/// The mint, as the game shows it: {open, test, to, tiers: [{kind, tier, price, left, total}]}.
+pub fn mint_state(db: &ChainDb, p: &ChainParams, spent: &dyn Fn(&arcade_chain::OutPoint) -> bool) -> Value {
+    let Some(cf) = cfg(p) else { return json!({"open": false, "tiers": []}) };
+    let mut tiers: std::collections::BTreeMap<(String, u64), (u64, u64, u64, u64)> = std::collections::BTreeMap::new();
+    for (info, row, free) in mint_rows(db, p, spent) {
+        let key = (info["kind"].as_str().unwrap_or("").to_string(), info["tier"].as_u64().unwrap_or(0));
+        let price = row["price"].as_u64().unwrap_or(0);
+        let e = tiers.entry(key).or_insert((u64::MAX, u64::MAX, 0, 0));
+        e.0 = e.0.min(price);
+        if free {
+            e.1 = e.1.min(price);
+            e.2 += 1;
+        }
+        e.3 += 1;
+    }
+    let list: Vec<Value> = tiers
+        .into_iter()
+        .map(|((kind, tier), (least, least_free, left, total))| json!({"kind": kind, "tier": tier, "price": if left > 0 { least_free } else { least }, "left": left, "total": total}))
+        .collect();
+    json!({"open": !list.is_empty(), "test": real_height(db, p.chain_no).is_none(), "to": cf.creator, "tiers": list})
+}
+
+/// A crate of `kind` and `tier` that can be minted now, picked at random (`seed`): {id, n, kind, tier, price, psbt, coin}.
+pub fn mint_pick(db: &ChainDb, p: &ChainParams, kind: &str, tier: u64, seed: u64, spent: &dyn Fn(&arcade_chain::OutPoint) -> bool) -> Option<Value> {
+    let free: Vec<(Value, Value)> = mint_rows(db, p, spent).into_iter().filter(|(i, _, f)| *f && i["kind"] == kind && i["tier"] == tier).map(|(i, r, _)| (i, r)).collect();
+    if free.is_empty() {
+        return None;
+    }
+    let (info, row) = &free[(seed % free.len() as u64) as usize];
+    let op = mint_coin(row)?;
+    Some(json!({"id": info["id"], "n": info["n"], "kind": info["kind"], "tier": info["tier"], "price": row["price"], "psbt": row["psbt"],
+                "coin": format!("{}:{}", op.txid.to_hex(), op.vout)}))
 }
 
 /// The crates `address` holds now.
@@ -705,7 +827,7 @@ pub fn saves(db: &ChainDb, p: &ChainParams, map: Option<u64>, offset: usize, n: 
 
 // ---------------------------------------------------------------- the saves from before this index
 
-/// Whether the saves from before this arcade kept this index are all in (the background [`fill`] is done).
+/// Whether the saves and crates from before this arcade kept this index are all in (the background [`fill`] is done).
 pub fn filled(db: &ChainDb, c: u16) -> bool {
     db.store(c).read(|r| r.get(STATE, &state_key(c, b"fill"))).ok().flatten().as_deref() == Some(&b"done"[..])
 }
@@ -727,21 +849,36 @@ pub fn fill(db: &ChainDb, p: &ChainParams, most: usize) -> Result<bool> {
         Some(v) if v.len() == 16 => (u64::from_be_bytes(v[..8].try_into().unwrap()), u64::from_be_bytes(v[8..].try_into().unwrap())),
         _ => {
             let end = crate::ord::count(db, c);
-            (first_number_at(db, c, cf.saves_from, end), end)
+            (first_number_at(db, c, cf.saves_from.min(cf.crates_from), end), end)
         }
     };
     let mut rows: Vec<(Vec<u8>, Value)> = Vec::new();
+    let mut crates: Vec<Old> = Vec::new();
     let stop = (next + most.max(1) as u64).min(end);
     while next < stop {
         if let Some(found) = save_of_number(db, p, &cf, next) {
             rows.push(found);
         }
+        crates.extend(crate_of_number(db, p, &cf, next));
         next += 1;
     }
     let done = next >= end;
     store.write(|w| {
         for (key, v) in &rows {
             w.put(SAVE, key, v.to_string().as_bytes())?;
+        }
+        // Crates and lists from before: in number order, so a list finds the crates made before it. (Through the undo
+        // log's view, kept nowhere: these blocks are long settled.)
+        let l = Logged::new(w);
+        for o in &crates {
+            match o {
+                Old::Cand(key, v) => {
+                    if l.get(CAND, key)?.is_none() {
+                        jput(&l, CAND, key, v)?;
+                    }
+                }
+                Old::List { number, height, iid, v } => crates_born(&l, c, p, *number, *height, iid, v, &cf.creator)?,
+            }
         }
         if done {
             w.put(STATE, &fk, b"done")
@@ -750,6 +887,41 @@ pub fn fill(db: &ChainDb, p: &ChainParams, most: usize) -> Result<bool> {
         }
     })?;
     Ok(done)
+}
+
+/// What the fill finds of the crates from before this index ran.
+enum Old {
+    /// Something first sent to the creator: where it is now.
+    Cand(Vec<u8>, Value),
+    /// A crate list from the creator.
+    List { number: u64, height: u32, iid: Vec<u8>, v: Value },
+}
+
+/// Number `n`, when it was first sent to the creator from the chain's `crates_from` on: where it is now, and its list
+/// when it is one.
+fn crate_of_number(db: &ChainDb, p: &ChainParams, cf: &Cfg, n: u64) -> Vec<Old> {
+    let c = p.chain_no;
+    let mut out = Vec::new();
+    let Some((id, row)) = row_of(db, c, n) else { return out };
+    let Some(h) = row["h"].as_u64().map(|h| h as u32) else { return out };
+    if h < cf.crates_from || first_holder(db, p, &row).as_deref() != Some(cf.creator.as_str()) {
+        return out;
+    }
+    let Some(iid) = parse_iid(&id) else { return out };
+    if let Some((op, off)) = crate::ord::location(db, p, &id) {
+        if let Some(coin) = db.coin(p, &op).ok().flatten() {
+            let holder = crate::address::address_of(&coin.script, p).unwrap_or_default();
+            out.push(Old::Cand(k(c, &iid), json!({"h": holder, "t": hex::encode(op.txid.0), "v": op.vout, "o": off, "at": coin.height})));
+        }
+    }
+    if row["proto"] == P && is_json(row["ct"].as_str().unwrap_or("")) && row["size"].as_u64().unwrap_or(u64::MAX) <= LISTS_MOST as u64 {
+        if let Some(v) = crate::ord::content(db, p, &id).ok().and_then(|(_, b)| serde_json::from_slice::<Value>(&b).ok()) {
+            if v["p"] == P && v["op"] == "crates" {
+                out.push(Old::List { number: n, height: h, iid: iid.to_vec(), v });
+            }
+        }
+    }
+    out
 }
 
 /// The inscription row of number `n`.
