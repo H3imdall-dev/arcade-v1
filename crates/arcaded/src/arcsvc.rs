@@ -3049,6 +3049,8 @@ pub fn earning(node: &Node) -> Result<Value, String> {
     let Some(svc) = svc() else {
         return Ok(json!({"on": false, "light": "grey", "why": "The ARCADE chain isn't installed here."}));
     };
+    // Before the chain's lock: it reads the registry through that lock itself.
+    let parent = crate::arcparent::status(node);
     let st = svc.st.lock().unwrap();
     let reg = st.chain.storage();
     let tip = st.chain.tip();
@@ -3117,6 +3119,7 @@ pub fn earning(node: &Node) -> Result<Value, String> {
         "next_turn": next_turn,
         "next_turn_eta_secs": next_turn.and_then(eta),
         "payout": {"address": address, "account": account, "balance": at_address},
+        "parent": parent,
         "serving": {"served": served, "not_served": not_served, "held": held, "held_times": held_times},
         "draw": {"weight": reg.weight(&me), "from": draw_from, "from_eta_secs": draw_from.and_then(eta)},
         "silenced_until": silenced,

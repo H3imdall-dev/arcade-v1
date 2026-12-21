@@ -2128,6 +2128,38 @@ mod tests {
         assert!(r.items(&[Item::RegProof(p2)], 17 + P + params::CHALLENGE_DELAY + params::ANSWER_WINDOW + 1).is_err());
     }
 
+    /// A child arcade (crate arcaded's arcparent) pays its parent by naming the parent's address in its next batch: the
+    /// owner's payout is the newest proved batch's, whatever address of the network it names.
+    #[test]
+    fn an_owner_is_paid_where_its_newest_batch_says() {
+        let (mut r, segs) = listed(3);
+        let (s2, k2) = key(2);
+        let x: Vec<Sealed> = segs.iter().map(|g| seal(&k2, g)).collect();
+        let to = |r: &Registry, batch: &[(&Seg, &Sealed)], anchor: u64, payout: Payout| {
+            let (aid, _) = r.block_at(anchor).unwrap();
+            let mut c = RegCommit { owner: k2, payout, replicas: batch.iter().map(|(g, x)| (g.e.segment(&NET), x.root)).collect(), anchor, nonce: 0, sig: [0; 64] };
+            c.finish(&NET, &aid, STAMP_BITS, &s2);
+            c
+        };
+        grow(&mut r, 5);
+        let first = [(&segs[0], &x[0])];
+        r.items(&[Item::RegCommit(to(&r, &first, 5, pay(2)))], 6).unwrap();
+        grow(&mut r, 16);
+        r.items(&[Item::RegProof(proof(&r, 2, &first, 16))], 17).unwrap();
+        assert_eq!(r.payout_of(&k2), Some(pay(2)), "its own address");
+        // The parent's address (9: no owner, no genesis holder) in the next audit period's batch.
+        grow(&mut r, 17 + P);
+        let second = [(&segs[1], &x[1])];
+        let c = to(&r, &second, 17 + P - 1, pay(9));
+        r.items(&[Item::RegCommit(c)], 17 + P).unwrap();
+        assert_eq!(r.payout_of(&k2), Some(pay(2)), "a commit alone doesn't move it");
+        let challenge = 17 + P + params::CHALLENGE_DELAY;
+        grow(&mut r, challenge);
+        r.items(&[Item::RegProof(proof(&r, 2, &second, challenge))], challenge + 1).unwrap();
+        assert_eq!(r.payout_of(&k2), Some(pay(9)), "the proved batch moves the whole owner's pay");
+        assert_eq!(r.pay_weight(&k2), segs[0].e.bytes + segs[1].e.bytes, "both batches still earn");
+    }
+
     /// Three genesis holders with these weights (keys and addresses 1, 2, 3).
     fn three(w: [u64; 3]) -> Registry {
         let hs: Vec<(Key, u64, Payout)> = (0..3).map(|i| (key(i as u8 + 1).1, w[i], pay(i as u8 + 1))).collect();

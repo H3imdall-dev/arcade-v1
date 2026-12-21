@@ -237,6 +237,31 @@ chain (ARCADECHAIN.md §2.4) isn't built.
   proof, or not at all; a commit whose window passed can be made again.
 - Pay is sent to this arcade's wallet's first address on the ARCADE chain, as named in the commit.
 
+## Paying a parent arcade
+
+Storage pay goes to the payout address an arcade's latest registration names (the registry keeps the newest proved
+batch's). Every arcade names its own wallet's first address, but the chain takes any address of the network, so an
+operator running several arcades can have them all pay one account: each **child** names its **parent**.
+
+- **On a child**, Options → Mine → "Pay a parent arcade", or `arc.parent {tag}` (or `{address}`): the parent's @tag
+  is looked up on the ARCADE chain once and its address kept with it, so a later change of who holds the tag never
+  moves the pay. `arc.parent {tag: ""}` (the "Pay this arcade again" button) goes back to the arcade's own wallet. An
+  address of one of the arcade's own accounts is refused (its pay already comes there).
+- **When it takes effect:** at the child's next registration of new sealed copies, at most one batch an audit period
+  (about 1.8 days on testnet; sooner while chains are being sealed). A batch with no new copy registers nothing, so
+  an arcade with nothing new to seal keeps its old payout until it has. Pay built up and not yet released goes to
+  whichever address is registered at the child's turn. Until then `arc.parent` and `arc.earning` (`parent`) say it is
+  switching.
+- **On the parent**, `arc.children` (and the "Child arcades" table under Options → Mine): every arcade on the chain
+  whose registered payout is one of this arcade's accounts, with its bytes, pay built up and next turn.
+- **Who can set it:** only the child's operator. A registration is signed with the child arcade's own key, so nobody
+  can make an arcade pay them.
+- **Not moved:** the writer's share (1 ARCADE when the child writes a block) and a genesis holder's pay stay with the
+  child.
+
+Nothing about what makes a block or a registration valid changes, so no rules version: arcades with and without it
+agree on every block.
+
 ## A worked example: switch-on to first coin
 
 One arcade joining the testnet; a Pepecoin testnet node kept in full, turn **345** (its owner key hashes to 345, so

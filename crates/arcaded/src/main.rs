@@ -53,6 +53,7 @@ mod arecord;
 mod arccode;
 mod arcgenesis;
 mod arckeep;
+mod arcparent;
 mod arcrace;
 mod arcsvc;
 mod borrow;

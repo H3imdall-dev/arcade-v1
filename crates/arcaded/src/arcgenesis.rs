@@ -634,7 +634,7 @@ fn my_commit(me: &Key) -> Option<RegCommit> {
 
 /// This arcade's address on the network (its wallet's first key on the home chain), as a payout.
 fn payout(node: &Node, net: &Net) -> Option<block::Payout> {
-    crate::arcseg::payout_of(node, net, node.params)
+    crate::arcseg::own_payout(node, net, node.params)
 }
 
 fn final_json(net: &Net, list: &FinalList, struck: &[Struck]) -> Value {

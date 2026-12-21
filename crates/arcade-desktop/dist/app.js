@@ -1338,12 +1338,58 @@ function copyText(text, btn) {
 // mining and Kotia staking, each read on its own so one that fails doesn't hide the others.
 async function refreshMine() {
   refreshRace();
+  refreshParent().catch(() => {});
   refreshStake().catch(() => {});
   const m = await api("mine.status");
   $("m-state").textContent = m.running ? `mining (${m.threads} threads)` : "stopped";
   $("m-rate").textContent = m.hash_rate ? Math.round(m.hash_rate).toLocaleString() + " H/s" : "—";
   $("m-found").textContent = m.found;
 }
+// Pay a parent arcade (arc.parent) and the arcades paying this one (arc.children).
+async function refreshParent() {
+  let r;
+  try { r = await api("arc.parent"); } catch (e) { $("o-parent-state").textContent = e.message; return; }
+  const p = r.parent;
+  const pname = (x) => (x.tag ? "@" + x.tag : x.address);
+  if (document.activeElement !== $("o-parent-tag")) $("o-parent-tag").value = p ? pname(p) : "";
+  $("o-parent-clear").hidden = !p;
+  $("o-parent-state").textContent = (p ? `Parent: ${pname(p)}${p.tag ? ` (${p.address})` : ""}. ` : "") + (r.note || "");
+  let c;
+  try { c = await api("arc.children"); } catch { $("o-children-box").hidden = true; return; }
+  const rows = c.children || [];
+  $("o-children-box").hidden = rows.length === 0;
+  const tb = $("o-children");
+  tb.textContent = "";
+  for (const k of rows) {
+    const tr = document.createElement("tr");
+    const cell = (t, cls) => { const td = document.createElement("td"); td.textContent = t; if (cls) td.className = cls; tr.appendChild(td); };
+    cell(k.tag ? "@" + k.tag : k.node + "…");
+    cell((k.bytes / 1e9).toLocaleString(undefined, { maximumFractionDigits: 1 }) + " GB", "num");
+    cell(ARC(k.accrued || 0) + " ARCADE", "num");
+    cell(k.next_turn != null ? "block " + Number(k.next_turn).toLocaleString() : "—");
+    cell(k.account && k.account.tag ? "@" + k.account.tag : k.paid_to);
+    tb.appendChild(tr);
+  }
+}
+async function setParent(t) {
+  const btns = [$("o-parent-save"), $("o-parent-clear")];
+  btns.forEach((b) => (b.disabled = true));
+  // An ARCADE address as it is, else an @tag.
+  const req = !t.startsWith("@") && /^[1-9A-HJ-NP-Za-km-z]{30,40}$/.test(t) ? { address: t } : { tag: t };
+  try {
+    const r = await api("arc.parent", req);
+    const p = r.parent;
+    msg($("o-parent-msg"), p ? `Saved: storage pay goes to ${p.tag ? "@" + p.tag + " (" + p.address + ")" : p.address} from the next registration.` : "Saved: storage pay goes to this arcade's own wallet from the next registration.", "ok");
+    await refreshParent();
+  } catch (e) { msg($("o-parent-msg"), e.message, "bad"); }
+  btns.forEach((b) => (b.disabled = false));
+}
+$("o-parent-save").addEventListener("click", () => {
+  const t = $("o-parent-tag").value.trim();
+  if (!t) { msg($("o-parent-msg"), "Type the parent arcade's @tag first.", "bad"); return; }
+  setParent(t);
+});
+$("o-parent-clear").addEventListener("click", () => setParent(""));
 async function refreshRace() {
   let r;
   try { r = await api("arc.race"); } catch (e) { msg($("o-race-msg"), e.message, "bad"); return; }

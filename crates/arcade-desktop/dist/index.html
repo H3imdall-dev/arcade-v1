@@ -596,6 +596,16 @@
     <div class="row"><label class="sw"><input type="checkbox" id="o-race"> Race for ARCADE blocks with this computer's CPU</label></div>
     <p class="opt">Off (the default at the Low CPU level; on at Balanced and Full until you set it), this arcade runs no proofs of time of its own, which saves up to two cores. Your storage pay goes on as before (49 of each block's 50 ARCADE are shared by storage). It still writes a block when a time keeper sends it the proof, and it races after all if the ARCADE chain has had no block for 25 minutes, so the chain keeps moving. On, it races for every block it draws for, for the writer's 1 ARCADE.</p>
     <p class="msg" id="o-race-msg"></p>
+    <h3>Pay a parent arcade</h3>
+    <p class="opt">Run several arcades? Give each one the @tag of the arcade you want all their storage pay to go to (its parent), and the pay lands there with no sends. The @tag is looked up on the ARCADE chain once and its address kept. It takes effect at this arcade's next registration of new sealed copies (at most one about every 1.8 days). Only this arcade can set it: its registrations are signed with its own key.</p>
+    <div class="row"><input id="o-parent-tag" placeholder="@tag or ARCADE address of the parent arcade" autocomplete="off" spellcheck="false"> <button id="o-parent-save">Save</button> <button id="o-parent-clear">Pay this arcade again</button></div>
+    <p class="opt" id="o-parent-state"></p>
+    <p class="msg" id="o-parent-msg"></p>
+    <div id="o-children-box" hidden>
+      <h3>Child arcades</h3>
+      <p class="opt">Arcades paying their storage pay to an account here.</p>
+      <table><thead><tr><th>Arcade</th><th class="num">Stored</th><th class="num">Pay built up</th><th>Next turn</th><th>Paid to</th></tr></thead><tbody id="o-children"></tbody></table>
+    </div>
     <h3 id="m-h">Mine Pepecoin testnet</h3>
     <div id="m-body">
     <p>Mines Pepecoin testnet blocks on this PC and pays your wallet. Mined coins can be spent after 240 blocks (about 4 hours).</p>
