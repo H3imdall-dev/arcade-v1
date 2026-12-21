@@ -256,8 +256,9 @@ operator running several arcades can have them all pay one account: each **child
   whose registered payout is one of this arcade's accounts, with its bytes, pay built up and next turn.
 - **Who can set it:** only the child's operator. A registration is signed with the child arcade's own key, so nobody
   can make an arcade pay them.
-- **Not moved:** the writer's share (1 ARCADE when the child writes a block) and a genesis holder's pay stay with the
-  child.
+- **Also moved:** the writer's share (1 ARCADE when the child writes a block): a block's coinbase pays its writer at
+  the writer's registered payout (`registry.rs` `writer_payout`), so once the parent is registered it goes there too.
+- **Not moved:** a genesis holder's genesis pay stays with the child.
 
 Nothing about what makes a block or a registration valid changes, so no rules version: arcades with and without it
 agree on every block.

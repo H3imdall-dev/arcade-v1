@@ -15,7 +15,8 @@
 //!   accounts' addresses, with its bytes, pay built up and next turn.
 //!
 //! Only the child's operator can set it: a registration is signed with the child arcade's own key. The writer's share
-//! (1 ARCADE when the child writes a block) and the genesis list are not changed by it.
+//! (1 ARCADE when the child writes a block) follows too, since a coinbase pays the writer at its registered payout
+//! (arcade_arc registry `writer_payout`); the genesis list's pay is not changed by it.
 //!
 //! What makes a block or a registration valid doesn't change, so no rules version.
 
