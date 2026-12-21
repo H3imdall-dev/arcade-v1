@@ -11,10 +11,11 @@
 //!
 //! The browser faucet (Arcade Browser, 2026-12-21): a person using a light client (lightsvc.rs, no node of their own)
 //! presses "Get my first ARCADE" once their wallet is set up; their browser asks the arcade it is linked to
-//! (`lc q {do: "faucet", address}`), which signs the ask as its own and spreads it. Any arcade whose welcomes are on pays
-//! it, as it pays a node gift: LIGHT_GIFT in two coins, once per address, to an address that never received more than
-//! top-ups, within the payer's welcome day cap (node gifts and browser gifts together). Enough for an @handle claim and
-//! a profile with its picture.
+//! (`lc q {do: "faucet", address}`), which signs the ask as its own and spreads it (at most LIGHT_ASKS_PER_HOUR new
+//! ones an hour per arcade). Any arcade whose operator turned browser gifts on (`faucet.welcome_set {light: true}`, off
+//! unless set) pays it, as it pays a node gift: LIGHT_GIFT in two coins, once per address, to an address that never
+//! received more than top-ups, within the payer's own browser-gift cap (LIGHT_DAILY_CAP unless set, LIGHT_PER_ASKER of
+//! them for one asking arcade; node gifts have their own cap). Enough for an @handle claim and a profile with its picture.
 //!
 //! Mesh frame `t:"af"`, a kind of its own (not the welcome protocol's `wl`, which old arcades
 //! answer with test PEP). Records are Ed25519-signed by the arcade's node key `a`, as `wl`'s:
@@ -55,6 +56,18 @@ pub const LIGHT_GIFT: u64 = NODE_GIFT;
 /// A browser's ask for one address is signed and spread again no sooner than this (asked again meanwhile, it is told
 /// where it stands): the browser asks every few minutes until the coins come.
 const LIGHT_ASK_EVERY: u64 = NODE_ASK_EVERY;
+/// Browser gifts one arcade pays per UTC day unless its operator sets another cap (1 to LIGHT_DAILY_MAX). Browser gifts
+/// have their own switch and cap, off unless the operator turns them on: an address costs nothing to make, so these are
+/// the operator's own giveaway, and they never use up the node-welcome cap (review of #198, 2026-12-21).
+pub const LIGHT_DAILY_CAP: usize = 10;
+pub const LIGHT_DAILY_MAX: usize = 100;
+/// Of a payer's browser gifts in a day, at most this many for browser users one arcade asked for.
+pub const LIGHT_PER_ASKER: usize = 3;
+/// New browser asks one arcade signs and spreads in an hour (lc faucet): past it the browser is told to try later.
+const LIGHT_ASKS_PER_HOUR: usize = 30;
+/// Most open browser asks kept (stale ones are dropped first), and of them from one asking arcade.
+const MAX_LIGHTS: usize = 2_000;
+const MAX_LIGHTS_PER_ASKER: usize = 50;
 /// Never given away: kept for the payer's own a:// records.
 pub const KEEP: u64 = 100_000_000;
 /// Kept back for the payment's own fee.
@@ -215,10 +228,15 @@ pub fn light_ask(node: &Node, addr: &str) -> Result<Value, String> {
         return Ok(v);
     }
     let first = !st.lights.contains_key(addr);
-    if first && st.lights.len() >= MAX_ADDRS {
-        return Err("too many asks for first ARCADE just now: try again later".into());
+    let me = node.id_hex();
+    if first {
+        prune_lights(&mut st.lights, now);
+        let mine_lately = st.lights.values().filter(|r| r["a"].as_str() == Some(me.as_str()) && now.saturating_sub(r["at"].as_u64().unwrap_or(0)) < 3600).count();
+        if mine_lately >= LIGHT_ASKS_PER_HOUR || !room_for_light(&st.lights, &me) {
+            return Err("too many asks for first ARCADE through this arcade just now: try again in an hour".into());
+        }
     }
-    let rec = arcade_mesh::welcome::sign(json!({"a": node.id_hex(), "addr": addr, "at": now, "k": "light"}), &node.identity);
+    let rec = arcade_mesh::welcome::sign(json!({"a": me, "addr": addr, "at": now, "k": "light"}), &node.identity);
     st.lights.insert(addr.to_string(), rec.clone());
     drop(st);
     node.mesh_outbox.lock().unwrap().push(frame(rec));
@@ -327,6 +345,17 @@ fn two_coins(amount: u64) -> Vec<u64> {
     }
 }
 
+/// Browser asks: drop the stale ones.
+fn prune_lights(lights: &mut HashMap<String, Value>, now: u64) {
+    lights.retain(|_, r| r["at"].as_u64().is_some_and(|t| fresh(t, now)));
+}
+
+/// Whether one more browser ask from arcade `a` is kept: MAX_LIGHTS in all, MAX_LIGHTS_PER_ASKER from one arcade, so
+/// one arcade (or one browser script behind it) can't fill the table for everyone else.
+fn room_for_light(lights: &HashMap<String, Value>, a: &str) -> bool {
+    lights.len() < MAX_LIGHTS && lights.values().filter(|r| r["a"].as_str() == Some(a)).count() < MAX_LIGHTS_PER_ASKER
+}
+
 fn fresh(at: u64, now: u64) -> bool {
     at <= now + SKEW_SECS && now.saturating_sub(at) < ASK_SECS
 }
@@ -361,8 +390,11 @@ pub fn on_frame(node: &Node, head: &Value) {
                     newer
                 }
                 Some("light") => {
-                    if !st.lights.contains_key(addr) && st.lights.len() >= MAX_ADDRS {
-                        continue;
+                    if !st.lights.contains_key(addr) {
+                        prune_lights(&mut st.lights, now);
+                        if !room_for_light(&st.lights, r["a"].as_str().unwrap_or("")) {
+                            continue;
+                        }
                     }
                     let newer = st.lights.get(addr).map(|o| o["at"].as_u64() < Some(at)).unwrap_or(true);
                     if newer {
@@ -660,19 +692,19 @@ fn pay_node_gift(node: &Node, p: &ChainParams) -> bool {
 /// too. Each payer waits its own delay after the ask (no head start: there is no button for these), so the first to
 /// pay is any of them; the others see the payment notice or the coins and send nothing. Whether it paid.
 fn pay_light_gift(node: &Node, p: &ChainParams) -> bool {
-    if !auto_on(node) {
+    if !light_on(node) {
         return false;
     }
     let now = arcade_app::now();
     let me = node.id_hex();
     let key = day_key("arc_light_paid_day", now);
     let paid_today = read_list(node, &key); // [[addr, asking arcade], ...]
-    if paid_today.len() + read_list(node, &day_key("arc_node_paid_day", now)).len() >= welcome_day_cap(node) {
+    if paid_today.len() >= light_day_cap(node) {
         return false;
     }
     let candidates: Vec<(String, String)> = {
         let mut st = state().lock().unwrap();
-        st.lights.retain(|_, r| r["at"].as_u64().is_some_and(|t| fresh(t, now)));
+        prune_lights(&mut st.lights, now);
         st.lights
             .iter()
             .filter_map(|(addr, r)| {
@@ -686,11 +718,11 @@ fn pay_light_gift(node: &Node, p: &ChainParams) -> bool {
     };
     let have_spare = spendable(node, p).saturating_sub(KEEP + FEE_MARGIN);
     for (addr, asker) in candidates {
-        if paid_today.iter().any(|e| e[0] == addr.as_str()) {
+        if paid_today.iter().any(|e| e[0] == addr.as_str()) || paid_today.iter().filter(|e| e[1] == asker.as_str()).count() >= LIGHT_PER_ASKER {
             continue;
         }
         if let Err(why) = gift_open(node, p, &addr, None, now) {
-            let _ = node.app.event("faucet", &format!("a browser user's first ARCADE at {addr} not paid here: {why}"));
+            skipped(node, "browser", &addr, &why);
             continue;
         }
         if LIGHT_GIFT > have_spare {
@@ -756,6 +788,16 @@ pub fn auto_on(node: &Node) -> bool {
     welcome_cfg(node)["auto"].as_bool().unwrap_or(true)
 }
 
+/// Whether this arcade pays browser users their first ARCADE (off unless its operator turned it on).
+pub fn light_on(node: &Node) -> bool {
+    welcome_cfg(node)["light"].as_bool().unwrap_or(false)
+}
+
+/// How many browser users this arcade pays a first ARCADE in a day (the operator's cap, LIGHT_DAILY_CAP unless set).
+pub fn light_day_cap(node: &Node) -> usize {
+    welcome_cfg(node)["light_cap"].as_u64().filter(|n| (1..=LIGHT_DAILY_MAX as u64).contains(n)).map(|n| n as usize).unwrap_or(LIGHT_DAILY_CAP)
+}
+
 /// What this arcade gives a new arcade (1 ARCADE unless its operator set more).
 pub fn welcome_amount(node: &Node) -> u64 {
     welcome_cfg(node)["amount"].as_u64().filter(|a| (WELCOME_MIN..=WELCOME_MAX).contains(a)).unwrap_or(NODE_GIFT)
@@ -788,10 +830,19 @@ pub fn welcome_set(node: &Node, req: &Value) -> Result<Value, String> {
         let n = d.as_u64().or_else(|| d.as_str().and_then(|s| s.trim().parse().ok())).filter(|n| (1..=NODE_DAILY_CAP as u64).contains(n));
         c["day_cap"] = json!(n.ok_or(format!("day_cap: 1 to {NODE_DAILY_CAP} new arcades a day"))?);
     }
+    if let Some(on) = req["light"].as_bool() {
+        c["light"] = json!(on);
+    }
+    if let Some(d) = req.get("light_cap").filter(|v| !v.is_null()) {
+        let n = d.as_u64().or_else(|| d.as_str().and_then(|s| s.trim().parse().ok())).filter(|n| (1..=LIGHT_DAILY_MAX as u64).contains(n));
+        c["light_cap"] = json!(n.ok_or(format!("light_cap: 1 to {LIGHT_DAILY_MAX} browser users a day"))?);
+    }
     node.app.store.write(|w| w.put(arcade_app::META, b"arc_welcome", &serde_json::to_vec(&c).unwrap())).map_err(|e| e.to_string())?;
     let (auto, amount, cap) = (auto_on(node), welcome_amount(node), welcome_day_cap(node));
-    let _ = node.app.event("faucet", &format!("welcomes: automatic {}, {} ARCADE each, at most {cap} a day", if auto { "on" } else { "off" }, amount as f64 / 1e8));
-    Ok(json!({"auto": auto, "amount": amount, "day_cap": cap}))
+    let (light, light_cap) = (light_on(node), light_day_cap(node));
+    let _ = node.app.event("faucet", &format!("welcomes: automatic {}, {} ARCADE each, at most {cap} a day; browser users' first ARCADE {}, at most {light_cap} a day",
+        if auto { "on" } else { "off" }, amount as f64 / 1e8, if light { "on" } else { "off" }));
+    Ok(json!({"auto": auto, "amount": amount, "day_cap": cap, "light": light, "light_cap": light_cap}))
 }
 
 /// `faucet.welcome {node, amount?}` (Wallet): welcome a new arcade now, from this wallet ("Welcome to the arcade").
@@ -973,7 +1024,7 @@ pub fn status(node: &Node) -> Value {
     let light_today = read_list(node, &day_key("arc_light_paid_day", now)).len();
     let paid_known = paid_nodes(node, &mut state().lock().unwrap()).len();
     json!({"node_faucet": {"gift": NODE_GIFT, "daily_cap": NODE_DAILY_CAP, "asks": node_asks, "paid_today": node_gifts_today, "nodes_paid_known": paid_known, "this_arcade": own},
-           "light_faucet": {"gift": LIGHT_GIFT, "asks": light_asks, "paid_today": light_today, "day_cap": welcome_day_cap(node), "auto": auto_on(node)},
+           "light_faucet": {"gift": LIGHT_GIFT, "open_asks": light_asks.len(), "asks": light_asks.into_iter().take(200).collect::<Vec<_>>(), "paid_today": light_today, "day_cap": light_day_cap(node), "day_cap_max": LIGHT_DAILY_MAX, "per_asker": LIGHT_PER_ASKER, "on": light_on(node)},
            "target": TARGET, "daily_cap": DAILY_CAP, "per_asker": PER_ASKER, "keep": KEEP,
            "running": chain().is_ok(), "caught_up": crate::arcsvc::lends().is_some(),
            "asks": asks, "paid_today": paid.len(), "askers_paid_today": askers.len()})
@@ -1062,6 +1113,41 @@ mod tests {
         for bad in [json!(NODE_GIFT / 2), json!(0), json!(101 * NODE_GIFT), json!(-1), json!(1.5), json!("1 ARCADE")] {
             assert!(amount_of(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn browser_asks_have_room_per_asker_and_in_all() {
+        let now = 1_800_000_000;
+        let mut lights = HashMap::new();
+        for i in 0..MAX_LIGHTS_PER_ASKER {
+            lights.insert(format!("x{i}"), json!({"a": "flood", "at": now}));
+        }
+        assert!(!room_for_light(&lights, "flood"), "one arcade's asks stop at MAX_LIGHTS_PER_ASKER");
+        assert!(room_for_light(&lights, "other"), "another arcade's still fit");
+        for i in 0..10 {
+            lights.insert(format!("old{i}"), json!({"a": "other", "at": now - ASK_SECS - 1}));
+        }
+        prune_lights(&mut lights, now);
+        assert_eq!(lights.len(), MAX_LIGHTS_PER_ASKER, "stale asks are dropped");
+        for i in 0..MAX_LIGHTS {
+            lights.insert(format!("y{i}"), json!({"a": format!("a{}", i % 1000), "at": now}));
+        }
+        assert!(!room_for_light(&lights, "new"), "the table stops at MAX_LIGHTS");
+    }
+
+    #[test]
+    fn browser_gifts_are_off_unless_turned_on() {
+        let (_g, t) = crate::http::tests::node();
+        assert!(!light_on(&t.node), "off unless the operator turns them on");
+        assert_eq!(light_day_cap(&t.node), LIGHT_DAILY_CAP);
+        let r = welcome_set(&t.node, &json!({"light": true, "light_cap": 4})).unwrap();
+        assert_eq!((r["light"].clone(), r["light_cap"].clone()), (json!(true), json!(4)));
+        assert!(light_on(&t.node) && auto_on(&t.node), "node welcomes keep their own switch");
+        for bad in [json!(0), json!(101), json!("x")] {
+            assert!(welcome_set(&t.node, &json!({"light_cap": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(light_day_cap(&t.node), 4);
+        assert_eq!(welcome_day_cap(&t.node), NODE_DAILY_CAP, "the node-welcome cap is its own");
     }
 
     #[test]

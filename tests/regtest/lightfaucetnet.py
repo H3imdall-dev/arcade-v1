@@ -169,7 +169,15 @@ def main():
     check("B holds 5 ARCADE or more", wait("B's coins", lambda: balance("B", b_arc) >= 5 * ARC, 300, show=lambda: f"B holds {balance('B', b_arc)}"))
     first_a, first_b = light("A"), light("B")
     print("    A:", first_a, "\n    B:", first_b)
-    check("welcomes are on at both (the default)", first_a["auto"] and first_b["auto"])
+    check("browser gifts are off at both (the default)", first_a["on"] is False and first_b["on"] is False)
+    for n in "AB":
+        r = call(n, "faucet.welcome_set", light=True)
+        check(f"{n}: browser gifts on, 10 a day unless set", r["light"] is True and r["light_cap"] == 10)
+    try:
+        call("A", "faucet.welcome_set", light_cap=0)
+        check("light_cap 0 refused", False)
+    except RuntimeError:
+        check("light_cap 0 refused", True)
 
     print("2. a browser with no @handle asks B for its first ARCADE")
     x = new_addr(rng)
@@ -208,15 +216,15 @@ def main():
     time.sleep(75)
     check("nobody paid it", balance("B", y) == ARC // 5)
 
-    print("5. welcomes off at both: nobody pays; on at A: A pays")
+    print("5. browser gifts off at both: nobody pays; on at A: A pays")
     for n in "AB":
-        call(n, "faucet.welcome_set", auto=False)
+        call(n, "faucet.welcome_set", light=False)
     z = new_addr(rng)
     check("asked", browser(z).get("state") == "asked")
     time.sleep(90)
-    check("nobody paid it with welcomes off", balance("B", z) == 0 and browser(z).get("state") in ("asked",))
+    check("nobody paid it with browser gifts off", balance("B", z) == 0 and browser(z).get("state") in ("asked",))
     paid_a = light("A")["paid_today"]
-    call("A", "faucet.welcome_set", auto=True)
+    call("A", "faucet.welcome_set", light=True)
     check("on at A: it arrives", wait("z arrives", lambda: browser(z).get("state") == "arrived", 200))
     check("A paid it", light("A")["paid_today"] == paid_a + 1)
 
