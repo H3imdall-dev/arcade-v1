@@ -91,7 +91,20 @@
         cardAddrList(holder);
       };
       const st = r.state === "verified" ? h("span", { class: "pp-ok" }, "✓ verified") : r.state === "waiting" ? h("span", { class: "s" }, "waiting for its proof") : h("span", { class: "pp-no" }, "removed from card");
-      return h("div", { class: "pp-addr" }, h("span", { class: "k" }, label(r.coin)), h("span", { class: "mono" }, r.address), st, btn);
+      // Coins with several address types: which one a payment to your @tag lands on (Legacy unless you pick another).
+      let pay = "";
+      if (r.choice && r.pay) pay = h("span", { class: "pp-pay", title: "A payment to your @tag in this coin lands here" }, "★ paid here");
+      else if (r.choice && r.state !== "removed") {
+        pay = h("button", { class: "small", title: "Payments to your @tag in this coin go to this address instead (a small ARCADE record)" }, "Get paid here");
+        pay.onclick = async () => {
+          if (!confirm(`Payments to your @tag in ${label(r.coin)} will go to\n${r.address}\n\nThis sends a small record on ARCADE. Some older wallets and exchanges can't pay SegWit or Taproot addresses.`)) return;
+          pay.disabled = true;
+          try { const x = await api("a.pay_to", { coin: r.coin, address: r.address }); if (!x.sent) alert(x.why || "Nothing to change."); }
+          catch (e) { alert(e.message); }
+          cardAddrList(holder);
+        };
+      }
+      return h("div", { class: "pp-addr" }, h("span", { class: "k" }, label(r.coin)), h("span", { class: "mono" }, r.address), st, pay, btn);
     }));
   }
   function addrInputs(holder, values) {

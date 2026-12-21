@@ -1280,3 +1280,6 @@ body[data-termdock] #theme-frame { position: fixed; top: 0; left: 0; right: 0; h
 .x-tagaddr { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 .x-tagaddr .num { margin-left: auto; }
 .x-tagchips { display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* Where a payment to your @tag lands on a coin with several address types (People, your card). */
+.pp-addr .pp-pay { color: var(--accent); font-size: 12px; white-space: nowrap; }

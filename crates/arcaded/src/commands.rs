@@ -303,6 +303,7 @@ cmds! {
     "a.profile" Read "tag? | address?" "A profile card on the ARCADE chain (yours when neither), with follower counts.";
     "a.profile_set" Wallet "name?, bio?, url?, picture?, client_ref?" "Publish your profile on the ARCADE chain (A://). Its addresses are only its wallet proofs, published by themselves: see a.card_addresses.";
     "a.card_addresses" Read "" "Every address of this wallet (each coin here, each imported wallet) and what your card shows for it: verified (proven on the chain), waiting (proof on its way) or removed.";
+    "a.pay_to" Wallet "coin, address" "Be paid at another of your addresses on a coin (its SegWit or Taproot one; your Legacy one is the default): a payment to your @tag in that coin goes there once the record and the address's proof are in a block. a.card_addresses marks where you're paid (pay).";
     "a.card_address" Wallet "coin, address, show" "Take one of your addresses off your card (show: false) or put it back (true); the new proof set is published at once.";
     "a.follow" Wallet "tag, client_ref?" "Follow an @tag on the ARCADE chain.";
     "a.unfollow" Wallet "tag, client_ref?" "Stop following an @tag.";

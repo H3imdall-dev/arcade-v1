@@ -369,7 +369,10 @@ pub(crate) fn proofs_for(node: &Node, on: &ChainParams, holder: &str) -> Proofs 
     let candidates = by_key.into_iter().chain(crate::walletproofs::owner_of_proven(node, arc.chain_no, on.key, holder));
     for owner in candidates {
         match crate::walletproofs::proofs_of(node, arc, &owner) {
-            Some(set) if !set.is_empty() => return Proofs::Set { arc_chain: arc.chain_no, owner, set },
+            Some(set) if !set.is_empty() => {
+                let pay = crate::walletproofs::pay_choice_of(node, arc, &owner);
+                return Proofs::Set { arc_chain: arc.chain_no, owner, set, pay };
+            }
             Some(_) => {}
             None => return Proofs::Unreadable(String::new()),
         }
@@ -390,11 +393,11 @@ pub(crate) fn identity_on(target: &ChainParams, on: &ChainParams, holder: &str, 
         return address_on(target, holder).map(|a| (a, false));
     }
     match proofs {
-        Proofs::Set { arc_chain, owner, set } => {
+        Proofs::Set { arc_chain, owner, set, pay } => {
             if target.chain_no == *arc_chain {
                 return Some((owner.clone(), true));
             }
-            proven_address(set, target, holder).map(|a| (a, true))
+            proven_address(set, target, holder, pay).map(|a| (a, true))
         }
         Proofs::None | Proofs::Unreadable(_) => address_on(target, holder).map(|a| (a, false)),
     }
@@ -402,14 +405,18 @@ pub(crate) fn identity_on(target: &ChainParams, on: &ChainParams, holder: &str, 
 
 /// The address a proof set names on `coin` for the person holding `holder` elsewhere, one answer whatever order the
 /// set came in (a keeper's copy, this arcade's own tables):
+/// - the one its owner chose to be paid at on `coin` (`pay`), when the set names it;
 /// - the same key's address on `coin`, when the set names it: a holder on the shared scheme proves that very address
 ///   among others (an imported wallet's), and is found and paid where they were before proofs counted;
 /// - else a Legacy (P2PKH) address when the set names one: a set names each address type of a slot (SegWit, Taproot),
 ///   and a payment goes where every sender can pay;
 /// - of those, the newest proof; of several from one block, the greatest address (what this arcade's own tables, read
 ///   in key order, always answered).
-fn proven_address(set: &[(String, String, u64)], coin: &ChainParams, holder: &str) -> Option<String> {
+pub(crate) fn proven_address(set: &[(String, String, u64)], coin: &ChainParams, holder: &str, pay: &[(String, String)]) -> Option<String> {
     let on_coin = || set.iter().filter(|(c, ..)| c == coin.key);
+    if let Some((_, chosen)) = pay.iter().find(|(c, a)| c == coin.key && on_coin().any(|(_, b, _)| b == a)) {
+        return Some(chosen.clone());
+    }
     if let Some(same) = address_on(coin, holder).filter(|s| on_coin().any(|(_, a, _)| a == s)) {
         return Some(same);
     }
@@ -504,8 +511,9 @@ pub(crate) enum Proofs {
     Unreadable(String),
     /// None published.
     None,
-    /// The set the ARCADE owner `owner` published: (coin, address, height).
-    Set { arc_chain: u16, owner: String, set: Vec<(String, String, u64)> },
+    /// The set the ARCADE owner `owner` published: (coin, address, height), and where they chose to be paid on each
+    /// coin that isn't the default (coin, address: crate::walletproofs::pay_choice_of).
+    Set { arc_chain: u16, owner: String, set: Vec<(String, String, u64)>, pay: Vec<(String, String)> },
 }
 
 /// [`pay_address`]'s rule, given what is known of the holder's proofs.
@@ -518,11 +526,11 @@ pub(crate) fn pay_rule(coin: &'static ChainParams, on: &'static ChainParams, who
         return same_key();
     }
     match proofs {
-        Proofs::Set { arc_chain, owner, set } => {
+        Proofs::Set { arc_chain, owner, set, pay } => {
             if coin.chain_no == arc_chain {
                 return Ok(owner);
             }
-            if let Some(a) = proven_address(&set, coin, holder) {
+            if let Some(a) = proven_address(&set, coin, holder, &pay) {
                 return Ok(a);
             }
             Err(format!("{who} has proven addresses on other coins but none on {} (wallet proofs): paste their address, or ask them to publish one", coin.name))
@@ -701,7 +709,7 @@ pub(crate) mod tests {
         put_proof(node, p.chain_no, "aOwner", "ltc", "LOne", 7);
         let set = crate::walletproofs::proofs_of(node, p, "aOwner").unwrap();
         let doge = arcade_chain::params::by_key("doge").unwrap();
-        let proofs = Proofs::Set { arc_chain: p.chain_no, owner: "aOwner".into(), set };
+        let proofs = Proofs::Set { arc_chain: p.chain_no, owner: "aOwner".into(), set, pay: vec![] };
         assert_eq!(identity_on(doge, p, &alice, &proofs), Some(("DNew".to_string(), true)), "the newest proof");
         assert_eq!(identity_on(arcade_chain::params::by_key("dgb").unwrap(), p, &alice, &proofs), None, "none for DigiByte: nothing guessed");
         assert_eq!(crate::walletproofs::owner_of_proven(node, p.chain_no, "ltc", "LOne").as_deref(), Some("aOwner"));
@@ -716,7 +724,7 @@ pub(crate) mod tests {
         use arcade_chain::params::*;
         let (peptest, ltc, doge, pep) = (&PEPECOIN_TEST, &LITECOIN_MAIN, &DOGECOIN_MAIN, &PEPECOIN_MAIN);
         let holder = base58check(doge.p2pkh_version, &[5; 20]);
-        let set = |v: &[(&str, &str, u64)]| Proofs::Set { arc_chain: 999, owner: "aOwner".into(), set: v.iter().map(|(c, a, h)| (c.to_string(), a.to_string(), *h)).collect() };
+        let set = |v: &[(&str, &str, u64)]| Proofs::Set { arc_chain: 999, owner: "aOwner".into(), set: v.iter().map(|(c, a, h)| (c.to_string(), a.to_string(), *h)).collect(), pay: vec![] };
         // (a) proven: the newest proven address on that coin.
         assert_eq!(pay_rule(ltc, doge, "@bob", &holder, set(&[("ltc", "LOld", 1), ("ltc", "LNew", 9), ("dgb", "DGB", 3)])).unwrap(), "LNew");
         // (b) proofs, none on Litecoin: refused (Litecoin's standard key isn't Dogecoin's) ...
@@ -731,7 +739,7 @@ pub(crate) mod tests {
         assert!(pay_rule(ltc, doge, "@bob", &holder, Proofs::Unreadable("no".into())).is_err());
         assert_eq!(pay_rule(peptest, &LITECOIN_TEST, "@bob", &holder, Proofs::Unreadable("no".into())).unwrap(), address_on(peptest, &holder).unwrap());
         // ARCADE itself: the proofs' owner.
-        let on_arc = Proofs::Set { arc_chain: peptest.chain_no, owner: "aOwner".into(), set: vec![("ltc".into(), "L".into(), 1)] };
+        let on_arc = Proofs::Set { arc_chain: peptest.chain_no, owner: "aOwner".into(), set: vec![("ltc".into(), "L".into(), 1)], pay: vec![] };
         assert_eq!(pay_rule(peptest, doge, "@bob", &holder, on_arc).unwrap(), "aOwner");
     }
 
@@ -883,7 +891,7 @@ pub(crate) mod tests {
         // The rule itself, between mainnet chains sharing keys under both schemes (Dogecoin beside Kotia), and when the
         // coin is the chain the proofs are on: the same key, never the proofs' pick.
         let holder = base58check(doge.p2pkh_version, &[5; 20]);
-        let set = |v: &[(&str, String, u64)]| Proofs::Set { arc_chain: kot.chain_no, owner: "aOwner".into(), set: v.iter().map(|(c, a, h)| (c.to_string(), a.clone(), *h)).collect() };
+        let set = |v: &[(&str, String, u64)]| Proofs::Set { arc_chain: kot.chain_no, owner: "aOwner".into(), set: v.iter().map(|(c, a, h)| (c.to_string(), a.clone(), *h)).collect(), pay: vec![] };
         let other = base58check(kot.p2pkh_version, &[33; 20]);
         let same = address_on(kot, &holder).unwrap();
         assert_eq!(pay_rule(kot, doge, "@bob", &holder, set(&[("kot", other.clone(), 9)])).unwrap(), same);
@@ -908,7 +916,7 @@ pub(crate) mod tests {
         let (ltc, doge) = (&LITECOIN_MAIN, &DOGECOIN_MAIN);
         let holder = base58check(doge.p2pkh_version, &[5; 20]);
         let rows = [("ltc", "LaaaOne", 7u64), ("ltc", "LzzzTwo", 7), ("ltc", "LmmmOld", 3), ("dgb", "DGB", 9)];
-        let set = |order: &[usize]| Proofs::Set { arc_chain: 999, owner: "aOwner".into(), set: order.iter().map(|i| (rows[*i].0.to_string(), rows[*i].1.to_string(), rows[*i].2)).collect() };
+        let set = |order: &[usize]| Proofs::Set { arc_chain: 999, owner: "aOwner".into(), set: order.iter().map(|i| (rows[*i].0.to_string(), rows[*i].1.to_string(), rows[*i].2)).collect(), pay: vec![] };
         for order in [[0, 1, 2, 3], [1, 0, 2, 3], [3, 2, 1, 0], [2, 1, 3, 0]] {
             assert_eq!(pay_rule(ltc, doge, "@bob", &holder, set(&order)).unwrap(), "LzzzTwo", "{order:?}");
             assert_eq!(identity_on(ltc, doge, &holder, &set(&order)), Some(("LzzzTwo".to_string(), true)), "{order:?}");
@@ -921,7 +929,7 @@ pub(crate) mod tests {
         }
         let own = crate::walletproofs::proven(&t.node, t.p.chain_no, "aOwner");
         assert_eq!(own.iter().filter(|(c, ..)| c == "ltc").max_by_key(|(.., h)| *h).map(|(_, a, _)| a.as_str()), Some("LzzzTwo"), "v0.1.212's proven_on");
-        assert_eq!(proven_address(&own, ltc, &holder).as_deref(), Some("LzzzTwo"));
+        assert_eq!(proven_address(&own, ltc, &holder, &[]).as_deref(), Some("LzzzTwo"));
     }
 
     /// A set naming a slot's every address type pays to its Legacy address, whatever sorts last.
@@ -936,11 +944,16 @@ pub(crate) mod tests {
         let rows = [(legacy.clone(), 7u64), (nested, 7), (native, 7)];
         for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
             let set: Vec<(String, String, u64)> = order.iter().map(|i| ("ltc".to_string(), rows[*i].0.clone(), rows[*i].1)).collect();
-            assert_eq!(proven_address(&set, ltc, &holder).as_deref(), Some(legacy.as_str()), "{order:?}");
+            assert_eq!(proven_address(&set, ltc, &holder, &[]).as_deref(), Some(legacy.as_str()), "{order:?}");
+            // The owner chose Native SegWit: paid there; a choice the set doesn't prove, or on another coin, counts not.
+            let chose = |a: &str, c: &str| vec![(c.to_string(), a.to_string())];
+            assert_eq!(proven_address(&set, ltc, &holder, &chose(&rows[2].0, "ltc")), Some(rows[2].0.clone()), "{order:?}");
+            assert_eq!(proven_address(&set, ltc, &holder, &chose("ltc1qnotproven", "ltc")).as_deref(), Some(legacy.as_str()));
+            assert_eq!(proven_address(&set, ltc, &holder, &chose(&rows[2].0, "dgb")).as_deref(), Some(legacy.as_str()));
         }
         // No Legacy proof: the newest, then the greatest, as before.
         let set = vec![("ltc".to_string(), rows[1].0.clone(), 7), ("ltc".to_string(), rows[2].0.clone(), 7)];
-        assert_eq!(proven_address(&set, ltc, &holder), Some(rows[2].0.clone()));
+        assert_eq!(proven_address(&set, ltc, &holder, &[]), Some(rows[2].0.clone()));
     }
 
     #[test]

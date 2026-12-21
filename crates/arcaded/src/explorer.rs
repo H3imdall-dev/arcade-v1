@@ -2745,7 +2745,7 @@ fn tag_page(x: &Ctx, t: &str, own_chain: bool) -> R {
         // The holder's wallet proof for this chain, or the same key (one key, one wallet on ARCADE and the ledger home,
         // and on chains that derive the same key under both path schemes, as the test chains do) where the identity
         // rule allows it (crate::hometag::person_on).
-        addrs.push((a, if proven { "the @tag's proven address on this chain" } else { "the @tag's key on this chain" }));
+        addrs.push((a, if proven { "the @tag's proven address on this chain, where payments to the @tag go" } else { "the @tag's key on this chain" }));
     }
     // Every other address their wallet proofs name on this chain: the slot's other address types (SegWit, Taproot) and
     // imported wallets, each checked by its own key on ARCADE.
