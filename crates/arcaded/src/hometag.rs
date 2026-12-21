@@ -386,6 +386,14 @@ pub(crate) fn identity_on(target: &ChainParams, on: &ChainParams, holder: &str, 
     if target.chain_no == on.chain_no {
         return Some((holder.to_string(), false));
     }
+    // The owner's own pay-to choice comes first, also on a coin that shares keys (2026-12-20, #193 review M1: on test
+    // chains every coin shares keys, so the choice never counted while the card said "paid here"). Safe: it must name an
+    // address the owner proved, and only the owner writes it.
+    if let Proofs::Set { set, pay, .. } = proofs {
+        if let Some(a) = chosen(set, target, pay) {
+            return Some((a, true));
+        }
+    }
     // Chains that share keys under both schemes: the same key, whatever the proofs say. It is the holder's key there
     // under either scheme, and what every holder was known by before proofs counted (v0.1.212). A proof on that
     // coin (an imported wallet's, say) must not move them (PR 97 re-review, F2).
@@ -412,10 +420,15 @@ pub(crate) fn identity_on(target: &ChainParams, on: &ChainParams, holder: &str, 
 ///   and a payment goes where every sender can pay;
 /// - of those, the newest proof; of several from one block, the greatest address (what this arcade's own tables, read
 ///   in key order, always answered).
+/// The address the owner chose to be paid at on `coin`, when their proof set names it.
+pub(crate) fn chosen(set: &[(String, String, u64)], coin: &ChainParams, pay: &[(String, String)]) -> Option<String> {
+    pay.iter().find(|(c, a)| c == coin.key && set.iter().any(|(sc, b, _)| sc == coin.key && b == a)).map(|(_, a)| a.clone())
+}
+
 pub(crate) fn proven_address(set: &[(String, String, u64)], coin: &ChainParams, holder: &str, pay: &[(String, String)]) -> Option<String> {
     let on_coin = || set.iter().filter(|(c, ..)| c == coin.key);
-    if let Some((_, chosen)) = pay.iter().find(|(c, a)| c == coin.key && on_coin().any(|(_, b, _)| b == a)) {
-        return Some(chosen.clone());
+    if let Some(a) = chosen(set, coin, pay) {
+        return Some(a);
     }
     if let Some(same) = address_on(coin, holder).filter(|s| on_coin().any(|(_, a, _)| a == s)) {
         return Some(same);
@@ -519,6 +532,12 @@ pub(crate) enum Proofs {
 /// [`pay_address`]'s rule, given what is known of the holder's proofs.
 pub(crate) fn pay_rule(coin: &'static ChainParams, on: &'static ChainParams, who: &str, holder: &str, proofs: Proofs) -> Result<String, String> {
     let same_key = || address_on(coin, holder).ok_or_else(|| format!("{who}'s address doesn't read"));
+    // The owner's own choice first, on any coin (see identity_on).
+    if let Proofs::Set { set, pay, .. } = &proofs {
+        if let Some(a) = chosen(set, coin, pay) {
+            return Ok(a);
+        }
+    }
     // Chains that share keys under both schemes pay the same key, as before proofs counted (v0.1.212): the holder's
     // wallet watches it whatever its scheme, and a proof on that coin (an imported wallet's) must not move the
     // payment (PR 97 re-review, F2). Proofs decide only where the keys can differ.
@@ -738,6 +757,12 @@ pub(crate) mod tests {
         // Proofs that can't be read: only where both schemes agree.
         assert!(pay_rule(ltc, doge, "@bob", &holder, Proofs::Unreadable("no".into())).is_err());
         assert_eq!(pay_rule(peptest, &LITECOIN_TEST, "@bob", &holder, Proofs::Unreadable("no".into())).unwrap(), address_on(peptest, &holder).unwrap());
+        // The owner's own choice counts even where the chains share keys (test chains: #193 review M1), but only when
+        // the set proves the chosen address.
+        let chose = |pay: &str| Proofs::Set { arc_chain: 999, owner: "aOwner".into(), set: vec![("kot".into(), "KSeg".into(), 4)], pay: vec![("kot".into(), pay.into())] };
+        assert_eq!(pay_rule(&KOTIA_MAIN, doge, "@bob", &holder, chose("KSeg")).unwrap(), "KSeg");
+        assert_eq!(identity_on(&KOTIA_MAIN, doge, &holder, &chose("KSeg")), Some(("KSeg".to_string(), true)));
+        assert_eq!(pay_rule(&KOTIA_MAIN, doge, "@bob", &holder, chose("KNotProven")).unwrap(), address_on(&KOTIA_MAIN, &holder).unwrap());
         // ARCADE itself: the proofs' owner.
         let on_arc = Proofs::Set { arc_chain: peptest.chain_no, owner: "aOwner".into(), set: vec![("ltc".into(), "L".into(), 1)], pay: vec![] };
         assert_eq!(pay_rule(peptest, doge, "@bob", &holder, on_arc).unwrap(), "aOwner");
