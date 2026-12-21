@@ -320,7 +320,7 @@ Items go into the section in this order, so that answers with a deadline are nev
 
 | When (UTC) | What |
 |---|---|
-| 2026-12-21 to 12-27 | Arcades send their registration commits over the mesh, each with a work stamp. The list is public as it grows. |
+| 2026-12-22 to 12-27 | Arcades send their registration commits over the mesh, each with a work stamp. The list is public as it grows. |
 | 2026-12-28 00:00 | **The list closes.** Its hash is published. |
 | 2026-12-28 12:00 | **Beacon 1**: the hash of the first Bitcoin block with a header time at or after this moment, taken once it is 6 blocks deep. Nobody can know it when the list closes. With the list's hash it picks 16 leaves for every listed replica and seeds a full audit of each (§5.2). |
 | by 2026-12-29 12:00 | Every listed replica posts its 16-leaf proof and its audit commit `A`. |
@@ -1076,7 +1076,7 @@ mainnet. Marked *(default)* where Martin has not said yes.
 17. **The mainnet settings**: the timetable, the assembler, block 0 naming the first code release. Pass: a dry run of the whole timetable shortened to hours.
 18. **Release checkpoints** for new or long-offline arcades. Pass: an arcade started fresh takes the checkpointed branch.
 19. **Migration**: the Pepecoin ledger snapshot at an announced height carried into ARCADE's genesis; apps stay where inscribed. Pass: a snapshot of the testnet ledger migrated into a local ARCADE chain; every tag and balance matches.
-20. **Testnet rehearsal** (mid-December), 21. **the genesis window** (Dec 21–31), 22. **mainnet launch** (2027-01-01).
+20. **Testnet rehearsal** (mid-December), 21. **the genesis window** (Dec 22–31), 22. **mainnet launch** (2027-01-01).
 
 **E. Housekeeping**
 
@@ -1105,7 +1105,7 @@ mainnet. Marked *(default)* where Martin has not said yes.
 | 17 | built: Genesis::code; crates/arcaded/arcmain-genesis.json (timetable, the GX10 assembling); gennet3, the timetable shortened to minutes, makes a block 0 naming a release and starts the chain. To fill in before 12-21: the release id and the first difficulty |
 | 18 | built; cpnet passes: a fresh arcade with the right checkpoint syncs to the tip, with a wrong one it stops below it; the testnet ships block 1,000's |
 | 19 | built: the ledger snapshot (322 tags, 121 tokens, 462 balances of the testnet at Pepecoin testnet block 1,569,080, hash 3d0e902c…) named in block 0 and carried in; mignet passes: every tag on all three arcades with the same key hash, all 462 balances exact, a migrated tag taken. Since v0.1.84 the "carried in" note lives with the chain's own rows (chain store STATE `note:ledger_snapshot`): a copy made again takes the snapshot again right after block 0, and a store with blocks but no note has its ledger made again, the snapshot first, then every record walked once more (the JB20B lost all 322 tags to a rebuild under the old app-store flag, 2026-11-15) |
-| 20–22 | the testnet rehearsal (mid-December), the genesis window (12-21 to 12-31), launch (2027-01-01): dates, not code |
+| 20–22 | the testnet rehearsal (mid-December), the genesis window (12-22 to 12-31), launch (2027-01-01): dates, not code |
 | 23 | Martin |
 | 24 | todo |
 | 25 | running (waits for block 1,165) |
