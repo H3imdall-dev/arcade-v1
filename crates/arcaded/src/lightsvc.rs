@@ -21,12 +21,14 @@
 //!   git     {path, query, from}         a read of the ARCADE chain's repositories (/r/git/..., arcgit::page_read), its
 //!                                       bytes from `from` on, GIT_PART at most: a pack can be bigger than an answer
 //!   blobs   {ids}                       many small blobs of them at once (a repository's pack indexes), those held here
+//!   faucet  {address}                   a browser user's first ARCADE (arcfaucet::light_ask): asked of the mesh once
+//!                                       for an ARCADE address that never had any; answers where it stands
 //!   send    {chain, hex | blob}         broadcast a signed transaction (sitesvc::broadcast: checked, then relayed); hex
 //!                                       *and* a blob: an ARCADE transaction and the bytes of the blob it brings (a
 //!                                       profile's picture), MAX_ASK_BLOB at most (send_bringing)
 //!
 //! Only a client whose user has a registered @handle is answered (handlegate.rs: it sends the same `op me` proof as
-//! arcades do), but for what it takes to get one: `chains`, `coins`, `fee`, `send` and the explorer.tag read.
+//! arcades do), but for what it takes to get one: `chains`, `coins`, `fee`, `faucet`, `send` and the explorer.tag read.
 //!
 //! After `lc hi` the link is served by this file's own loop (`serve`): it takes only `lc` questions, the `op me`
 //! @handle proof and pings, and is sent none of the arcades' traffic (gossip, holds, rooms). So a light link is never
@@ -371,10 +373,11 @@ impl Drop for WholeRead {
 }
 
 /// Questions a light client may ask before it proved an @handle: what it takes to get one. Its wallet's coins, the fee
-/// and sending the claim, and whether a name is taken. Everything else needs the proof (handlegate.rs).
+/// and sending the claim, its first ARCADE to pay for it, and whether a name is taken. Everything else needs the proof
+/// (handlegate.rs).
 fn open_to_all(ask: &Value) -> bool {
     match ask["do"].as_str().unwrap_or("") {
-        "chains" | "coins" | "fee" | "send" => true,
+        "chains" | "coins" | "fee" | "faucet" | "send" => true,
         "x" => ask["cmd"] == "explorer.tag",
         _ => false,
     }
@@ -518,6 +521,7 @@ pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Ans
             let chain = ask["chain"].as_str().ok_or("chain required")?;
             crate::sitesvc::fee(node, &json!({"chain": chain})).map(Answer::Json)
         }
+        "faucet" => crate::arcfaucet::light_ask(node, ask["address"].as_str().ok_or("address required (the ARCADE address)")?).map(Answer::Json),
         "send" => {
             let chain = ask["chain"].as_str().ok_or("chain required")?;
             let hex_tx = match ask["hex"].as_str() {
@@ -701,7 +705,7 @@ mod tests {
 
     #[test]
     fn without_a_handle_only_what_it_takes_to_get_one_is_open() {
-        for ask in [json!({"do": "chains"}), json!({"do": "coins"}), json!({"do": "fee"}), json!({"do": "send"}), json!({"do": "x", "cmd": "explorer.tag"})] {
+        for ask in [json!({"do": "chains"}), json!({"do": "coins"}), json!({"do": "fee"}), json!({"do": "faucet"}), json!({"do": "send"}), json!({"do": "x", "cmd": "explorer.tag"})] {
             assert!(open_to_all(&ask), "{ask}");
         }
         for ask in [json!({"do": "x", "cmd": "explorer.summary"}), json!({"do": "x", "cmd": "explorer.inscriptions"}), json!({"do": "x"}), json!({"do": "content"}), json!({"do": "site"}), json!({"do": "app"}), json!({"do": "git"}), json!({"do": "blobs"}), json!({})] {
@@ -895,6 +899,18 @@ mod tests {
         let tx = arcade_wallet::tx::sign_p2pkh(&arcade_chain::params::DOGECOIN_MAIN, &[coin], &[arcade_wallet::tx::TxOutSpec { value: 0, script: record }], &k, 1);
         assert_eq!(brings(&net, &tx, &picture), Some(id_of_bytes(&net, &picture)));
         assert_eq!(brings(&net, &tx, &picture[1..]), None, "other bytes are not held for it");
+    }
+
+    /// A browser with no @handle asks the arcade at LIGHT_ADDR for its first ARCADE at LIGHT_FAUCET, for
+    /// tests/regtest/lightfaucetnet.py: prints the answer.
+    #[test]
+    #[ignore]
+    fn a_browser_asks_for_its_first_arcade_for_a_net_test() {
+        let var = |k: &str| std::env::var(k).unwrap();
+        let mut c = Link::dial(&var("LIGHT_ADDR"), "arcade-main", &SigningKey::from_bytes(&[0x5c; 32]), None).unwrap();
+        c.send(&Frame::new(json!({"t": "lc", "op": "hi", "app": "Arcade Browser", "v": "9.9.9"}))).unwrap();
+        c.send(&Frame::new(json!({"t": "lc", "op": "q", "id": 1, "ask": {"do": "faucet", "address": var("LIGHT_FAUCET")}}))).unwrap();
+        println!("answer {}", match read_answer(&mut c, 1) { Ok((v, _)) => v, Err(e) => json!({"err": e}) });
     }
 
     /// A browser linked to an arcade at LIGHT_ADDR for LIGHT_SECS, for tests/regtest/browsernet.py.

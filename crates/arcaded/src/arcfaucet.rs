@@ -9,10 +9,19 @@
 //! the network from the start and then earn its own. Once per node ID and per address: a payer pays an address that
 //! received no more than top-ups (TARGET in all), from a node no payer has paid (payment notices name the node).
 //!
+//! The browser faucet (Arcade Browser, 2026-12-21): a person using a light client (lightsvc.rs, no node of their own)
+//! presses "Get my first ARCADE" once their wallet is set up; their browser asks the arcade it is linked to
+//! (`lc q {do: "faucet", address}`), which signs the ask as its own and spreads it. Any arcade whose welcomes are on pays
+//! it, as it pays a node gift: LIGHT_GIFT in two coins, once per address, to an address that never received more than
+//! top-ups, within the payer's welcome day cap (node gifts and browser gifts together). Enough for an @handle claim and
+//! a profile with its picture.
+//!
 //! Mesh frame `t:"af"`, a kind of its own (not the welcome protocol's `wl`, which old arcades
 //! answer with test PEP). Records are Ed25519-signed by the arcade's node key `a`, as `wl`'s:
 //!   ask  {a, addr, at, k:"ask"}               top `addr` up to TARGET, please (one per address a day)
 //!   node {a, addr, at, k:"node"}              node `a` asks NODE_GIFT for its wallet's `addr`, once
+//!   light {a, addr, at, k:"light"}            arcade `a` asks LIGHT_GIFT for a browser user's `addr`, once
+//!                                             (an arcade older than this kind neither keeps nor passes it on)
 //!   sent {a, addr, at, k:"sent", txid[, node]} paid it in `txid` (`node`: the node faucet's payment to that node)
 //! Asks are kept per address, so one arcade (a website with many users) may ask for many.
 //!
@@ -41,6 +50,11 @@ pub const NODE_DAILY_CAP: usize = 100;
 const NODE_ASK_EVERY: u64 = 300;
 /// Most nodes kept as paid.
 const MAX_NODES: usize = 20_000;
+/// What a browser user gets once (the browser faucet): 1 ARCADE, in two coins.
+pub const LIGHT_GIFT: u64 = NODE_GIFT;
+/// A browser's ask for one address is signed and spread again no sooner than this (asked again meanwhile, it is told
+/// where it stands): the browser asks every few minutes until the coins come.
+const LIGHT_ASK_EVERY: u64 = NODE_ASK_EVERY;
 /// Never given away: kept for the payer's own a:// records.
 pub const KEEP: u64 = 100_000_000;
 /// Kept back for the payment's own fee.
@@ -78,6 +92,8 @@ struct State {
     own_ask: Option<Value>,
     /// This arcade has its node gift: it stops asking.
     node_done: bool,
+    /// The newest browser-gift ask per address.
+    lights: HashMap<String, Value>,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -147,6 +163,71 @@ pub fn ask(node: &Node, addr: &str) -> Result<Value, String> {
     write_list(node, &key, &asked);
     let _ = node.app.event("faucet", &format!("asked the mesh to top {addr} up to 0.05 ARCADE"));
     Ok(json!({"asked": true, "address": addr, "target": TARGET}))
+}
+
+/// Where a browser user's first ARCADE stands for an address that `received` in all and holds `have` (None: not known
+/// here): "arrived" once it holds half a gift or more, "used" when it received more than top-ups and holds less (its
+/// first ARCADE came and went, or other coins did: no gift), else None (it may be asked).
+fn light_state(received: Option<u64>, have: Option<u64>) -> Option<&'static str> {
+    if have.is_some_and(|h| h >= LIGHT_GIFT / 2) {
+        Some("arrived")
+    } else if received.is_some_and(|r| r > TARGET) {
+        Some("used")
+    } else {
+        None
+    }
+}
+
+/// `lc q {do: "faucet", address}` (lightsvc.rs): a browser user's first ARCADE, asked through this arcade. Answers where
+/// it stands, so the browser can show it: {state: "arrived", balance}, "used" (this address had ARCADE before), "sending"
+/// {txid} (an arcade said it paid; the coins are on their way), or "asked" {at} (signed and spread; asked again within
+/// LIGHT_ASK_EVERY it isn't spread again).
+pub fn light_ask(node: &Node, addr: &str) -> Result<Value, String> {
+    let addr = addr.trim();
+    let now = arcade_app::now();
+    let p = crate::arcsvc::defined().ok_or("this arcade doesn't know the ARCADE chain")?;
+    script_of(p, addr)?;
+    // On this arcade's own copy: what it received in all, and holds (the pool counted); borrowed: what it holds.
+    let (received, have) = match chain() {
+        Ok(c) => {
+            let script = script_of(c, addr)?;
+            (node.chain.history_for_script(c.chain_no, &script).ok().map(|h| h.iter().map(|x| x.2).sum::<u64>()), balance(node, c, addr))
+        }
+        Err(_) => (None, balance(node, p, addr)),
+    };
+    let base = |state: &str| json!({"state": state, "address": addr, "gift": LIGHT_GIFT, "balance": have});
+    if let Some(s) = light_state(received, have) {
+        let mut v = base(s);
+        if s == "used" {
+            v["why"] = json!("this address has had ARCADE before: the first ARCADE is for a new address");
+        }
+        return Ok(v);
+    }
+    let mut st = state().lock().unwrap();
+    if let Some((txid, _)) = st.sent.get(addr).and_then(|l| l.iter().rev().find(|(_, t)| now.saturating_sub(*t) < ASK_SECS)) {
+        let mut v = base("sending");
+        v["txid"] = json!(txid);
+        return Ok(v);
+    }
+    if let Some(at) = st.lights.get(addr).and_then(|r| r["at"].as_u64()).filter(|t| now.saturating_sub(*t) < LIGHT_ASK_EVERY) {
+        let mut v = base("asked");
+        v["at"] = json!(at);
+        return Ok(v);
+    }
+    let first = !st.lights.contains_key(addr);
+    if first && st.lights.len() >= MAX_ADDRS {
+        return Err("too many asks for first ARCADE just now: try again later".into());
+    }
+    let rec = arcade_mesh::welcome::sign(json!({"a": node.id_hex(), "addr": addr, "at": now, "k": "light"}), &node.identity);
+    st.lights.insert(addr.to_string(), rec.clone());
+    drop(st);
+    node.mesh_outbox.lock().unwrap().push(frame(rec));
+    if first {
+        let _ = node.app.event("faucet", &format!("asked the mesh for a browser user's first ARCADE at {addr}"));
+    }
+    let mut v = base("asked");
+    v["at"] = json!(now);
+    Ok(v)
 }
 
 /// The nodes paid a node gift, loaded from the store on first use.
@@ -279,6 +360,16 @@ pub fn on_frame(node: &Node, head: &Value) {
                     }
                     newer
                 }
+                Some("light") => {
+                    if !st.lights.contains_key(addr) && st.lights.len() >= MAX_ADDRS {
+                        continue;
+                    }
+                    let newer = st.lights.get(addr).map(|o| o["at"].as_u64() < Some(at)).unwrap_or(true);
+                    if newer {
+                        st.lights.insert(addr.to_string(), r.clone());
+                    }
+                    newer
+                }
                 Some("node") => {
                     let Some(id) = r["a"].as_str() else { continue };
                     if !st.nodes.contains_key(id) && st.nodes.len() >= MAX_ADDRS {
@@ -359,7 +450,7 @@ pub fn pay(node: &Node) {
         return;
     }
     resolve_welcomes(node, p);
-    if pay_node_gift(node, p) {
+    if pay_node_gift(node, p) || pay_light_gift(node, p) {
         return; // one payment per pass
     }
     let now = arcade_app::now();
@@ -560,6 +651,76 @@ fn pay_node_gift(node: &Node, p: &ChainParams) -> bool {
                 false
             }
         };
+    }
+    false
+}
+
+/// The browser faucet, paying side: one open browser-gift ask, if this arcade's welcomes are on and it can. LIGHT_GIFT in
+/// two coins to an address past no gift (as a node gift's), within the welcome day cap that node gifts count against
+/// too. Each payer waits its own delay after the ask (no head start: there is no button for these), so the first to
+/// pay is any of them; the others see the payment notice or the coins and send nothing. Whether it paid.
+fn pay_light_gift(node: &Node, p: &ChainParams) -> bool {
+    if !auto_on(node) {
+        return false;
+    }
+    let now = arcade_app::now();
+    let me = node.id_hex();
+    let key = day_key("arc_light_paid_day", now);
+    let paid_today = read_list(node, &key); // [[addr, asking arcade], ...]
+    if paid_today.len() + read_list(node, &day_key("arc_node_paid_day", now)).len() >= welcome_day_cap(node) {
+        return false;
+    }
+    let candidates: Vec<(String, String)> = {
+        let mut st = state().lock().unwrap();
+        st.lights.retain(|_, r| r["at"].as_u64().is_some_and(|t| fresh(t, now)));
+        st.lights
+            .iter()
+            .filter_map(|(addr, r)| {
+                if st.gifted.contains(addr) || st.sent.get(addr).is_some_and(|l| l.iter().any(|(_, t)| now.saturating_sub(*t) < SENT_HOLD)) {
+                    return None;
+                }
+                let at = r["at"].as_u64()?;
+                (now >= at + delay(&me, addr)).then(|| (addr.clone(), r["a"].as_str().unwrap_or("").to_string()))
+            })
+            .collect()
+    };
+    let have_spare = spendable(node, p).saturating_sub(KEEP + FEE_MARGIN);
+    for (addr, asker) in candidates {
+        if paid_today.iter().any(|e| e[0] == addr.as_str()) {
+            continue;
+        }
+        if let Err(why) = gift_open(node, p, &addr, None, now) {
+            let _ = node.app.event("faucet", &format!("a browser user's first ARCADE at {addr} not paid here: {why}"));
+            continue;
+        }
+        if LIGHT_GIFT > have_spare {
+            skipped(node, "browser", &addr, &format!("this wallet has {} ARCADE to spare, less than a browser user's first ARCADE", have_spare as f64 / 1e8));
+            return false; // nothing to spare: someone else pays
+        }
+        let _one = SENDING.lock().unwrap();
+        if state().lock().unwrap().gifted.contains(&addr) {
+            continue;
+        }
+        let r = match crate::coinsend::send_parts(node, Some(p.key), &addr, &two_coins(LIGHT_GIFT), None, None, false, true) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = node.app.event("faucet", &format!("could not give a browser user its first ARCADE at {addr}: {e}"));
+                return false;
+            }
+        };
+        let txid = r["broadcast"]["txid"].as_str().or(r["txid"].as_str()).unwrap_or("").to_string();
+        let sent = arcade_mesh::welcome::sign(json!({"a": me, "addr": addr, "at": now, "k": "sent", "txid": txid, "light": true}), &node.identity);
+        node.mesh_outbox.lock().unwrap().push(frame(sent));
+        {
+            let mut st = state().lock().unwrap();
+            st.gifted.insert(addr.clone());
+            st.sent.entry(addr.clone()).or_default().push((txid.clone(), now));
+        }
+        let mut list = paid_today;
+        list.push(json!([addr, asker]));
+        write_list(node, &key, &list);
+        let _ = node.app.event("faucet", &format!("gave a browser user its first {} ARCADE (two coins) at {addr} in {txid}", LIGHT_GIFT as f64 / 1e8));
+        return true;
     }
     false
 }
@@ -807,9 +968,12 @@ pub fn status(node: &Node) -> Value {
     let node_asks: Vec<Value> = st.nodes.iter().map(|(id, r)| json!({"node": id, "address": r["addr"], "at": r["at"], "gifted": r["addr"].as_str().is_some_and(|a| st.gifted.contains(a))})).collect();
     let node_gifts_today = read_list(node, &day_key("arc_node_paid_day", now)).len();
     let own = json!({"asking": st.own_ask.as_ref().map(|r| r["addr"].clone()), "done": st.node_done});
+    let light_asks: Vec<Value> = st.lights.iter().map(|(a, r)| json!({"address": a, "asker": r["a"], "at": r["at"], "gifted": st.gifted.contains(a), "notices": st.sent.get(a).map(|l| l.len()).unwrap_or(0)})).collect();
     drop(st);
+    let light_today = read_list(node, &day_key("arc_light_paid_day", now)).len();
     let paid_known = paid_nodes(node, &mut state().lock().unwrap()).len();
     json!({"node_faucet": {"gift": NODE_GIFT, "daily_cap": NODE_DAILY_CAP, "asks": node_asks, "paid_today": node_gifts_today, "nodes_paid_known": paid_known, "this_arcade": own},
+           "light_faucet": {"gift": LIGHT_GIFT, "asks": light_asks, "paid_today": light_today, "day_cap": welcome_day_cap(node), "auto": auto_on(node)},
            "target": TARGET, "daily_cap": DAILY_CAP, "per_asker": PER_ASKER, "keep": KEEP,
            "running": chain().is_ok(), "caught_up": crate::arcsvc::lends().is_some(),
            "asks": asks, "paid_today": paid.len(), "askers_paid_today": askers.len()})
@@ -818,6 +982,23 @@ pub fn status(node: &Node) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_users_first_arcade_is_for_a_new_address() {
+        // Never had anything, or only top-ups: it may be asked.
+        assert_eq!(light_state(Some(0), Some(0)), None);
+        assert_eq!(light_state(Some(TARGET), Some(TARGET)), None);
+        assert_eq!(light_state(None, None), None);
+        assert_eq!(light_state(None, Some(0)), None);
+        // It came (in two coins, the first may land alone): arrived.
+        assert_eq!(light_state(Some(LIGHT_GIFT / 2), Some(LIGHT_GIFT / 2)), Some("arrived"));
+        assert_eq!(light_state(Some(LIGHT_GIFT), Some(LIGHT_GIFT - 2_000_000)), Some("arrived"));
+        // Spent down after it came, or other coins came before: no gift.
+        assert_eq!(light_state(Some(LIGHT_GIFT), Some(LIGHT_GIFT / 2 - 1)), Some("used"));
+        assert_eq!(light_state(Some(TARGET + 1), Some(0)), Some("used"));
+        // 1 ARCADE in two coins of half each.
+        assert_eq!(two_coins(LIGHT_GIFT), vec![LIGHT_GIFT / 2, LIGHT_GIFT / 2]);
+    }
 
     #[test]
     fn tops_up_to_the_target() {
