@@ -1509,10 +1509,23 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             }
             let h: u32 = n.parse().map_err(|_| format!("{m} is not a block map or a height"))?;
             let hash = x.node.chain.hash_at(x.c(), h).map_err(e)?.ok_or_else(|| format!("no block {h} on {} yet", x.p.name))?;
+            // A block's picture never changes: the last 64 drawn are kept by (chain, block hash), so a public,
+            // forwardable read can't make this arcade parse and pack the same big block again and again.
+            static PICS: std::sync::Mutex<std::collections::VecDeque<((&'static str, String), Value)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+            let key = (x.p.key, hash.to_hex());
+            if let Some((_, v)) = PICS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(k, _)| *k == key) {
+                return Ok(v.clone());
+            }
             let blk = parse_block(&x, &hash)?;
             let values: Vec<u128> = blk.txs.iter().map(|t| t.outputs.iter().map(|o| o.value as u128).sum()).collect();
-            Ok(json!({"height": h, "hash": hash.to_hex(), "chain": x.p.key, "version": arcade_ledger::mappic::VERSION, "txs": values.len(),
-                      "svg": arcade_ledger::mappic::picture(x.p.key, &values)}))
+            let v = json!({"height": h, "hash": hash.to_hex(), "chain": x.p.key, "version": arcade_ledger::mappic::VERSION, "txs": values.len(),
+                      "svg": arcade_ledger::mappic::picture(x.p.key, &values)});
+            let mut pics = PICS.lock().unwrap_or_else(|p| p.into_inner());
+            if pics.len() >= 64 {
+                pics.pop_front();
+            }
+            pics.push_back((key, v.clone()));
+            Ok(v)
         }
         "explorer.map" => {
             x.need("maps")?;
