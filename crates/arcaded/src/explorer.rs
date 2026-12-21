@@ -147,7 +147,7 @@ pub const MAX_LENT_FILE: usize = 4 << 20;
 pub const FORWARDABLE: &[&str] = &[
     "explorer.summary", "explorer.blocks", "explorer.block", "explorer.tx", "explorer.address", "explorer.inscriptions",
     "explorer.inscription", "explorer.tokens", "explorer.token", "explorer.names", "explorer.name", "explorer.maps",
-    "explorer.map", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens", "explorer.ledger_token",
+    "explorer.map", "explorer.maps_held", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens", "explorer.ledger_token",
     "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag", "explorer.search",
     "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription", "explorer.dogefeed_address",
     "explorer.inscription_types", "explorer.site", "explorer.sites", "explorer.ledger_bytes", "explorer.page", "explorer.app_cards",
@@ -166,7 +166,7 @@ pub const PAGE_READS: &[&str] = &[
     "chains.list", "explorer.summary", "explorer.blocks", "explorer.block", "explorer.tx", "explorer.address",
     "explorer.inscriptions", "explorer.inscription", "explorer.inscription_types", "explorer.tokens", "explorer.token",
     "explorer.collections", "explorer.collection", "explorer.collection_of", "explorer.held", "explorer.names",
-    "explorer.name", "explorer.maps", "explorer.map", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens",
+    "explorer.name", "explorer.maps", "explorer.map", "explorer.maps_held", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens",
     "explorer.ledger_token", "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag",
     "explorer.search", "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription",
     "explorer.dogefeed_address", "explorer.dogefeed_keys", "explorer.earn", "explorer.a_reactions", "explorer.a_replies", "explorer.a_records",
@@ -362,7 +362,7 @@ fn needed_index(cmd: &str, req: &Value) -> Option<&'static str> {
         "explorer.launch" | "explorer.mint_of" => "ord",
         "explorer.tokens" | "explorer.token" | "explorer.token_note" => "tokens",
         "explorer.names" | "explorer.name" | "explorer.site" | "explorer.sites" => "names",
-        "explorer.maps" | "explorer.map" => "maps",
+        "explorer.maps" | "explorer.map" | "explorer.maps_held" => "maps",
         "explorer.collections" | "explorer.collection" | "explorer.collection_of" => "collections",
         "explorer.dogefeed" | "explorer.dogefeed_tx" | "explorer.dogefeed_inscription" | "explorer.dogefeed_address" => "dogefeed",
         "explorer.msg_file" => "messages",
@@ -1480,6 +1480,23 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             };
             // (counts: claims per namespace, as the `map` command gives them, for an arcade asking for them.)
             Ok(json!({"total": total, "counts": counts, "offset": off, "items": rows.iter().map(|(k, v)| map_row(k, v)).collect::<Vec<_>>()}))
+        }
+        // The map claims an address holds now (arcade_ledger::maps::held): who holds one is read from the address's coins,
+        // so a map sent away leaves the list in the block that moves it. `complete`: the claims from before this arcade's
+        // maps.v1.iid table are all in it (the background fill, crate::ordsha::run).
+        "explorer.maps_held" => {
+            x.need("maps")?;
+            x.need("ord")?;
+            let a = s("address").ok_or("give an address")?;
+            let script = crate::ddsvc::lookup_script(x.p, a.trim()).ok_or_else(|| format!("{a} is not a {} address", x.p.name))?;
+            let ns = s("namespace").map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty());
+            let search: String = s("q").unwrap_or_default().chars().filter(|c| c.is_ascii_digit()).take(10).collect();
+            let all = maps::held(&x.node.chain, x.p, &script).map_err(e)?;
+            let list: Vec<_> = all.into_iter().filter(|m| ns.as_deref().is_none_or(|n| m.ns == n) && (search.is_empty() || m.n.to_string().starts_with(&search))).collect();
+            let off = req["offset"].as_u64().unwrap_or(0) as usize;
+            let items: Vec<Value> = list.iter().skip(off).take(n(100, 500) as usize)
+                .map(|m| json!({"claim": format!("{}.{}", m.n, m.ns), "n": m.n, "id": m.iid, "number": m.number})).collect();
+            Ok(json!({"address": a.trim(), "chain": x.p.key, "namespace": ns, "total": list.len(), "offset": off, "complete": maps::filled(&x.node.chain, x.c()), "items": items}))
         }
         "explorer.map" => {
             x.need("maps")?;

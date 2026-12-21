@@ -398,6 +398,7 @@ cmds! {
     "explorer.name" Public "chain?, name" "One name.";
     "explorer.maps" Public "chain?" "Maps.";
     "explorer.map" Public "chain?, map" "One map.";
+    "explorer.maps_held" Public "chain?, address, namespace?, q?, offset?, n?" "The map claims an address holds now.";
     "explorer.mempool" Public "chain?" "Waiting transactions.";
     "explorer.ledger" Public "chain?" "Arcade ledger summary.";
     "explorer.ledger_tokens" Public "chain?, offset?, limit?" "Arcade ledger tokens.";
@@ -809,6 +810,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("maker_fee", "object", "{bps (<= 500), to: {chain: address}}."),
     ("manifest", "string", "A manifest's id: a repository's git manifest blob (64 hex), or a matrix collection's manifest (the id of the item or inscription that holds it)."),
     ("map", "string", "A map name."),
+    ("namespace", "string", "A map namespace (dogemap; the part after the dot of a map claim)."),
     ("max_links", "integer", "Most links at once."),
     ("mbit", "number", "Megabits a second (0 = no cap)."),
     ("mb", "integer|string", "Size in MB (0 or \"off\": none)."),
