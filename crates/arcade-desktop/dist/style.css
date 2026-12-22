@@ -21,6 +21,13 @@ html:lang(ar) body { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sa
 header { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
 .brand { font-weight: 700; font-size: 17px; display: flex; align-items: center; gap: 8px; }
 .brand small { color: var(--muted); font-weight: 500; }
+/* ARCADE mainnet's own accent: ARCADE's coin colour (common.js COLORS.arc), set by data-net on <html> (common.js
+   loadHome). The testnet keeps the green and shows a TESTNET badge. Trust colours (--trust-*) don't change. */
+:root[data-net="main"] { --accent: #b0228c; --accent-ink: #ffffff; }
+@media (prefers-color-scheme: dark) { :root[data-net="main"] { --accent: #e27ac9; --accent-ink: #1a0614; } }
+.netbadge { display: none; font-size: 11px; font-weight: 700; letter-spacing: .06em; padding: 1px 6px; border-radius: 4px;
+  background: #e8c56a; color: #241c00; vertical-align: middle; }
+:root[data-net="test"] .netbadge { display: inline-block; }
 .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--accent); display: inline-block; }
 .pill { font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
 .pill.ok { color: var(--accent); border-color: var(--accent); }

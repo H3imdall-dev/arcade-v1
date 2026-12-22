@@ -1248,6 +1248,64 @@ pub fn ask_each(node: &Node, p: &ChainParams, method: &str, params: Value, most:
     out
 }
 
+/// A genesis-list beacon (crate::arcgenesis) for an arcade that doesn't keep the beacon chain: the first block whose
+/// header time is at or after `t`, once `depth` blocks are on it, as lenders of the chain say and checked here, so no
+/// operator has to keep Bitcoin to take part. Every header read is the block it is named as, meets its own target (a
+/// chain whose proof of work is its block id: Bitcoin), and at no easier a target than `easiest` (so a lender can't
+/// make up a cheap one); the headers from it to `depth` link; and lenders in two network buckets name the same block
+/// at its height (a trust colour's green: two sources agree). A few dozen calls, made once per beacon.
+pub fn beacon_from_lenders(node: &Node, p: &ChainParams, t: u64, depth: u32, easiest: &arcade_chain::pow::U256) -> Result<Hash256, String> {
+    let ls = lenders(node, p);
+    let lender = ls.first().ok_or_else(|| format!("no arcade on the mesh lends {} right now", p.name))?.clone();
+    let header_at = |h: u32| -> Result<(Hash256, Header), String> {
+        let id = hash_at(node, p, Some(&lender), h)?;
+        let a = call(node, &lender, p, json!([["getblockheader", [id.to_hex(), false]]]))?;
+        let raw = hex::decode(r(a.first().ok_or("no answer")?)?.as_str().ok_or("bad header")?).map_err(e)?;
+        let h80: [u8; 80] = raw.get(..80).ok_or("short header")?.try_into().unwrap();
+        let hd = Header::parse(&h80);
+        let worked = arcade_chain::pow::meets_target(&hd.hash(), hd.bits) && target_from_bits(hd.bits).is_some_and(|tg| tg <= *easiest);
+        if hd.hash() != id || !worked {
+            return Err(format!("{}: a header at {h} isn't {} with its proof of work", lender, p.name));
+        }
+        Ok((id, hd))
+    };
+    let a = call(node, &lender, p, json!([["getblockcount", []]]))?;
+    let tip = r(a.first().ok_or("no answer")?)?.as_u64().ok_or("bad block count")? as u32;
+    if (header_at(tip)?.1.time as u64) < t {
+        return Err("not mined yet".into());
+    }
+    // Search a window behind the tip wide enough for the time since `t` (two minutes a block at the fastest, and some).
+    let back = (arcade_app::now().saturating_sub(t) / 120 + 200).min(tip as u64) as u32;
+    let (mut lo, mut hi) = (tip - back, tip);
+    if header_at(lo)?.1.time as u64 >= t {
+        return Err("the beacon's moment is too far back to look up".into());
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if header_at(mid)?.1.time as u64 >= t { hi = mid } else { lo = mid + 1 }
+    }
+    while lo > 0 && header_at(lo - 1)?.1.time as u64 >= t {
+        lo -= 1;
+    }
+    if tip < lo + depth {
+        return Err(format!("waiting for {depth} blocks on the beacon"));
+    }
+    let (id, _) = header_at(lo)?;
+    let mut prev = id;
+    for h in lo + 1..=lo + depth {
+        let (next, hd) = header_at(h)?;
+        if hd.prev != prev {
+            return Err(format!("{lender}: the headers after the beacon don't link"));
+        }
+        prev = next;
+    }
+    let named: Vec<Hash256> = ask_each(node, p, "getblockhash", json!([lo]), 2).into_iter().filter_map(|(_, x)| x.ok()?.as_str().and_then(|h| Hash256::from_hex(h).ok())).collect();
+    if named.len() < 2 || named.iter().any(|h| *h != id) {
+        return Err(format!("two lenders in different networks don't name the same {} block at {lo} yet", p.name));
+    }
+    Ok(id)
+}
+
 /// A block as a lender sent it, read without checking it.
 fn parse_block(p: &ChainParams, raw: &[u8]) -> Result<Block, String> {
     if crate::arcborrow::is(p) {

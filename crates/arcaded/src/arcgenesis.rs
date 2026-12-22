@@ -54,7 +54,33 @@ pub struct Settings {
     /// Block 0's time and first difficulty, its `clock` ("vdf"), and the rest of the chain settings (`"block_0"`): with them the final step
     /// also writes `block0.json`, chain settings to start the network from (`--arc-local`, or built into a release).
     pub block_0: Option<Value>,
+    /// The list built into this release (mainnet's, [`MAINNET_SETTINGS`]), kept by every arcade with no flag: it takes
+    /// part only with the replicas it already sealed on the testnet (carried over, crate::arcseal::adopt) and seals
+    /// nothing new for it, so no operator's disk or CPU is spent on mainnet by surprise. `--arc-genesis <file>` (the
+    /// assembler, or an operator who wants to seal for mainnet too) keeps the full behaviour.
+    pub carry_only: bool,
+    /// The launch decisions still open (`"launch_open"`, one line each, "key: what to decide"): while any is left,
+    /// mainnet's block 0 isn't written ([`launch_hold`]). The list itself still opens, takes commits and closes;
+    /// only block 0 waits. Martin takes a line out once he has set or confirmed its value.
+    pub launch_open: Vec<String>,
 }
+
+/// Why mainnet's block 0 can't be written yet, if it can't: the settings don't name the first code release (§15 step
+/// 17), or launch decisions are still open ([`Settings::launch_open`]). Other networks (the testnet, a rehearsal) never wait.
+pub fn launch_hold(s: &Settings) -> Option<String> {
+    if s.net != params::MAINNET {
+        return None;
+    }
+    if s.block_0.as_ref().is_some_and(|b| b["code"].as_str().is_none_or(|c| c.len() != 64)) {
+        return Some("block 0 isn't written: the settings' block_0.code doesn't name the first code release".into());
+    }
+    let n = s.launch_open.len();
+    (n > 0).then(|| format!("block 0 isn't written: {n} launch decision{} still open, first: {}", if n == 1 { "" } else { "s" }, s.launch_open[0]))
+}
+
+/// Mainnet's genesis list (docs/ARCADECHAIN.md §10), built in: every arcade keeps its bulletin and takes part from the
+/// testnet replicas it holds, with no flag and no update (`--no-arc-genesis` turns it off).
+pub const MAINNET_SETTINGS: &str = include_str!("../arcmain-genesis.json");
 
 static SET: OnceLock<Settings> = OnceLock::new();
 
@@ -72,6 +98,12 @@ impl Settings {
         };
         let t = |k: &str| v[k].as_u64().ok_or(format!("genesis settings: {k} (UTC seconds) missing"));
         let s = Settings {
+            carry_only: v["carry_only"].as_bool().unwrap_or(false),
+            launch_open: match &v["launch_open"] {
+                Value::Null => vec![],
+                Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string).ok_or("genesis settings: launch_open is a list of lines")).collect::<Result<_, _>>()?,
+                _ => return Err("genesis settings: launch_open is a list of lines".into()),
+            },
             block_0: v.get("block_0").filter(|b| b.is_object()).cloned(),
             net,
             assembler: hex32(&v["assembler"]).ok_or("genesis settings: assembler must be an arcade id")?,
@@ -89,6 +121,11 @@ impl Settings {
                 b => Some((hex32(&b[0]).ok_or("genesis settings: fixed_beacons are two hashes")?, hex32(&b[1]).ok_or("genesis settings: fixed_beacons are two hashes")?)),
             },
         };
+        // block_0 becomes the chain's settings (block0.json): the proof of time's speed must be in it, or no arcade can
+        // start the chain from it (a rehearsal found mainnet's list without it).
+        if s.block_0.as_ref().is_some_and(|b| b["steps_per_second"].as_u64().is_none_or(|v| v < 1)) {
+            return Err("genesis settings: block_0.steps_per_second (the proof of time's steps a second) missing".into());
+        }
         let order = [s.opens, s.closes, s.beacon_1, s.answers_1_by, s.beacon_2, s.answers_2_by];
         if order.windows(2).any(|w| w[1] <= w[0]) {
             return Err("genesis settings: the times must rise: opens, closes, beacon_1, answers_1_by, beacon_2, answers_2_by".into());
@@ -135,11 +172,15 @@ enum Record {
     Receipt(Hash, Sig),
     /// The assembler's closed hash.
     Closed(Hash, Sig),
+    /// The assembler's final list hash: what an arcade checks its own final list against before it starts the network
+    /// from it by itself ([`agreed_block0`]), so an arcade whose bulletin missed records never starts a block 0 of its own.
+    Final(Hash, Sig),
 }
 
 const R_ITEM: u8 = 0;
 const R_RECEIPT: u8 = 1;
 const R_CLOSED: u8 = 2;
+const R_FINAL: u8 = 3;
 
 impl Record {
     fn encode(&self) -> Vec<u8> {
@@ -159,6 +200,11 @@ impl Record {
                 body.extend_from_slice(sig);
                 R_CLOSED
             }
+            Record::Final(h, sig) => {
+                body.extend_from_slice(h);
+                body.extend_from_slice(sig);
+                R_FINAL
+            }
         };
         let mut out = vec![kind];
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -177,9 +223,13 @@ impl Record {
             at += 5 + len;
             let r = match kind {
                 R_ITEM => Item::decode(&mut Reader::new(body)).ok().map(Record::Item),
-                R_RECEIPT | R_CLOSED if body.len() == 96 => {
+                R_RECEIPT | R_CLOSED | R_FINAL if body.len() == 96 => {
                     let (h, s): ([u8; 32], [u8; 64]) = (body[..32].try_into().expect("32"), body[32..].try_into().expect("64"));
-                    Some(if kind == R_RECEIPT { Record::Receipt(h, s) } else { Record::Closed(h, s) })
+                    Some(match kind {
+                        R_RECEIPT => Record::Receipt(h, s),
+                        R_CLOSED => Record::Closed(h, s),
+                        _ => Record::Final(h, s),
+                    })
                 }
                 _ => None,
             };
@@ -207,6 +257,10 @@ fn closed_message(net: &Net, h: &Hash) -> Vec<u8> {
     tagged::message(net, "genesis closed", &[h])
 }
 
+fn final_message(net: &Net, h: &Hash) -> Vec<u8> {
+    tagged::message(net, "genesis final", &[h])
+}
+
 #[derive(Default)]
 struct Board {
     /// Every record, in the order it was taken in (each link is sent the ones after the last it got).
@@ -215,6 +269,7 @@ struct Board {
     items: BTreeMap<Hash, Item>,
     receipts: HashMap<Hash, Sig>,
     closed: Option<(Hash, Sig)>,
+    final_hash: Option<(Hash, Sig)>,
     told: HashMap<String, usize>,
     file: Option<PathBuf>,
 }
@@ -244,6 +299,7 @@ fn take(rec: Record) -> bool {
         },
         Record::Receipt(id, sig) => block::verify(&s.assembler, &receipt_message(net, id), sig),
         Record::Closed(h, sig) => block::verify(&s.assembler, &closed_message(net, h), sig),
+        Record::Final(h, sig) => block::verify(&s.assembler, &final_message(net, h), sig),
     };
     if !ok {
         return false;
@@ -261,6 +317,7 @@ fn take(rec: Record) -> bool {
             b.receipts.insert(*id, *sig);
         }
         Record::Closed(h, sig) => b.closed = Some((*h, *sig)),
+        Record::Final(h, sig) => b.final_hash = Some((*h, *sig)),
     }
     if let Some(f) = &b.file {
         if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
@@ -275,6 +332,10 @@ fn check_entry(s: &Settings, e: &CatalogEntry) -> bool {
     let least = (e.last - e.first + 1).checked_mul(arcade_arc::segment::ROW).and_then(|t| t.checked_add(s.segment_bytes));
     s.net.is_listed_at(&e.chain, 0)
         && arcade_arc::segment::family_at(&s.net, e.family, 0)
+        // As the catalog: packed ord rows only from rules version 9 (arcade_arc::catalog, `offer`).
+        && !(e.family == arcade_arc::segment::FAMILY_ORD
+            && !params::rules_v9(&s.net, 0)
+            && arcade_chain::params::ord_packs_from(&e.chain).is_some_and(|h| e.last >= h as u64))
         && arcade_arc::segment::whole_ranges(e.first, e.last)
         && least.is_some_and(|l| e.bytes >= l)
         && block::verify(&e.poster, &e.message(&s.net), &e.sig)
@@ -371,7 +432,7 @@ fn beacons(node: &Node) -> (Option<Hash>, Option<Hash>) {
         return ((now >= s.beacon_1).then_some(a), (now >= s.beacon_2).then_some(b));
     }
     let Some(p) = arcade_chain::params::by_key(&s.beacon_chain) else { return (None, None) };
-    let Ok(Some(tip)) = node.chain.tip(p.chain_no) else { return (None, None) };
+    let Ok(Some(tip)) = node.chain.tip(p.chain_no) else { return borrowed_beacons(node, s, p) };
     let time_at = |h: u32| -> Option<u64> {
         let id = node.chain.hash_at(p.chain_no, h).ok().flatten()?;
         Some(node.chain.header(p.chain_no, &id).ok().flatten()?.header.time as u64)
@@ -396,6 +457,37 @@ fn beacons(node: &Node) -> (Option<Hash>, Option<Hash>) {
     };
     let now = arcade_app::now();
     ((now >= s.beacon_1).then(|| find(s.beacon_1)).flatten(), (now >= s.beacon_2).then(|| find(s.beacon_2)).flatten())
+}
+
+/// Easiest target a lent beacon header may have: Bitcoin's difficulty 1 divided by ten trillion (its difficulty is
+/// over a hundred trillion now), so a made-up header costs about a tenth of a Bitcoin block's work, and the beacon
+/// takes seven of them.
+fn easiest_beacon_target() -> arcade_chain::pow::U256 {
+    arcade_chain::pow::target_from_bits(0x1d00ffff).expect("difficulty 1").div_u64(10_000_000_000_000)
+}
+
+/// The beacons for an arcade without the beacon chain (no Bitcoin here): from its lenders, checked
+/// (crate::borrow::beacon_from_lenders). Each is looked up once found, and tried at most once a minute until then.
+fn borrowed_beacons(node: &Node, s: &Settings, p: &'static arcade_chain::params::ChainParams) -> (Option<Hash>, Option<Hash>) {
+    static FOUND: Mutex<[Option<Hash>; 2]> = Mutex::new([None, None]);
+    static TRIED: Mutex<[u64; 2]> = Mutex::new([0, 0]);
+    let now = arcade_app::now();
+    let mut out = *FOUND.lock().unwrap();
+    for (k, t) in [s.beacon_1, s.beacon_2].into_iter().enumerate() {
+        if out[k].is_some() || now < t || now < TRIED.lock().unwrap()[k] + 60 {
+            continue;
+        }
+        TRIED.lock().unwrap()[k] = now;
+        match crate::borrow::beacon_from_lenders(node, p, t, s.beacon_depth, &easiest_beacon_target()) {
+            Ok(id) => {
+                eprintln!("arc genesis: beacon {} from lenders of {}: {}", k + 1, p.name, id.to_hex());
+                out[k] = Some(id.0);
+                FOUND.lock().unwrap()[k] = Some(id.0);
+            }
+            Err(e) => *NOTE.lock().unwrap() = format!("beacon {} from lenders of {}: {e}", k + 1, p.name),
+        }
+    }
+    (out[0], out[1])
 }
 
 fn current_phase(node: &Node) -> Phase {
@@ -506,9 +598,15 @@ fn take_part(node: &Arc<Node>) {
     let ph = current_phase(node);
     let mut guard = MINE.lock().unwrap();
     let mine = guard.get_or_insert_with(Mine::default);
-    // Seal what Earn ARCADE is on for, before the list closes (the same sealing as on the chain; block 0's listed chains).
+    // Before the list closes: carry over the replicas this arcade already sealed on the chain it runs (the testnet),
+    // which are replicas here as they stand (one seal domain, params::Net::seal_tag), then seal what Earn ARCADE is on
+    // for (the same sealing as on the chain; block 0's listed chains), unless this is the built-in list, which only
+    // carries over.
     if matches!(ph, Phase::Before | Phase::Open) {
-        crate::arcseg::auto_seal(node, &net, &Catalog::new(net, s.segment_bytes), 0);
+        carry_over(node, &net);
+        if !s.carry_only {
+            crate::arcseg::auto_seal(node, &net, &Catalog::new(net, s.segment_bytes), 0);
+        }
     }
     let replicas = batch_replicas(&net, crate::arcseal::replicas(node, &net).into_iter().filter(|r| crate::arcseg::earn_on(node, &r.chain)).collect());
     match ph {
@@ -583,18 +681,30 @@ fn take_part(node: &Arc<Node>) {
             mine.answered_2 = true;
         }
         Phase::Final => {
+            // The assembler signs the final list it made, for every arcade to check its own against (agreed_block0).
+            if me == s.assembler && BOARD.get().final_hash.is_none() {
+                if let Some((list, _)) = final_list(node) {
+                    let h = list.hash(&net);
+                    take(Record::Final(h, block::sign(&node.identity, &final_message(&net, &h))));
+                    eprintln!("arc genesis: signed the final list {}", hex::encode(h));
+                }
+            }
             let dir = board_dir(node, &net);
             let out = dir.join("final.json");
-            if !out.exists() {
+            // final.json is written once; block0.json as soon as nothing holds it (launch_hold), so a release that
+            // fills in the last launch values still writes it after final.json.
+            if !dir.join("block0.json").exists() {
                 if let Some((list, struck)) = final_list(node) {
                     let fj = final_json(&net, &list, &struck);
-                    let _ = std::fs::write(&out, fj.to_string());
-                    // Mainnet starts from a named code release only (§15 step 17).
-                    let code_missing = net == params::MAINNET && s.block_0.as_ref().is_some_and(|b| b["code"].as_str().is_none_or(|c| c.len() != 64));
-                    if code_missing {
-                        *NOTE.lock().unwrap() = "block 0 isn't written: the settings' block_0.code doesn't name the first code release".into();
+                    if !out.exists() {
+                        let _ = std::fs::write(&out, fj.to_string());
+                        eprintln!("arc genesis: final list {} ({} owners, {} entries, {} struck) written to {}", hex::encode(list.hash(&net)), list.owners.len(), list.entries.len(), struck.len(), out.display());
                     }
-                    if let (Some(b0), (Some(b1), Some(b2)), false) = (&s.block_0, beacons(node), code_missing) {
+                    let hold = launch_hold(s);
+                    if let Some(h) = &hold {
+                        *NOTE.lock().unwrap() = h.clone();
+                    }
+                    if let (Some(b0), (Some(b1), Some(b2)), None) = (&s.block_0, beacons(node), hold) {
                         let closed = closed_hash(&net);
                         let mut chain = b0.clone();
                         chain["net"] = json!(net.key);
@@ -615,13 +725,174 @@ fn take_part(node: &Arc<Node>) {
                             };
                         }
                         let _ = std::fs::write(dir.join("block0.json"), chain.to_string());
+                        eprintln!("arc genesis: block 0 written to {}", dir.join("block0.json").display());
                     }
-                    eprintln!("arc genesis: final list {} ({} owners, {} entries, {} struck) written to {}", hex::encode(list.hash(&net)), list.owners.len(), list.entries.len(), struck.len(), out.display());
                 }
             }
         }
         _ => {}
     }
+}
+
+/// How often the testnet's sealed folders are looked over for replicas to carry over (each seal on the testnet adds one).
+const CARRY_EVERY: u64 = 120;
+static CARRIED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Carry over to this list's network the replicas sealed on the chain this arcade runs (crate::arcseal::adopt): those
+/// of a chain Earn ARCADE is on for, listed at block 0, of a family block 0 takes, in the form block 0 lists them in
+/// (a merge-mined chain's canonical form only where `net` lists it so, rules version 10), and whose entry would pass
+/// this list's checks. A merge-mined chain whose form differs (mainnet before version 10) isn't carried: it would be
+/// sealed again, so it waits for the operator (`--arc-genesis`) or for block 0's rules to take the canonical form.
+fn carry_over(node: &Node, net: &Net) {
+    let now = arcade_app::now();
+    if now < CARRIED_AT.load(std::sync::atomic::Ordering::Relaxed) + CARRY_EVERY {
+        return;
+    }
+    let Some((from, _, _)) = crate::arcsvc::defined_net() else { return };
+    CARRIED_AT.store(now, std::sync::atomic::Ordering::Relaxed);
+    let s = SET.get().expect("set");
+    let n = crate::arcseal::adopt(
+        node,
+        &from,
+        net,
+        |r| {
+            crate::arcseg::earn_on(node, &r.chain)
+                && r.canon == arcade_arc::segment::canonical_at(net, &r.chain, r.family, 0)
+                && check_entry(s, &entry_of(net, &node.identity, r))
+        },
+        |r| entry_of(net, &node.identity, r).segment(net),
+    );
+    if n > 0 {
+        eprintln!("arc genesis: carried {n} replicas over from {} to {}", from.key, net.key);
+    }
+}
+
+/// Block 0's chain settings once this arcade's own final list is the one the assembler signed: the path of
+/// `block0.json`, to start the network from with no release (main.rs, at the next start from block 0's time on).
+/// Refused while the lists differ, so an arcade whose bulletin missed records never starts a chain of its own.
+pub fn agreed_block0(node: &Node) -> Result<PathBuf, String> {
+    let s = SET.get().ok_or("no genesis list here")?;
+    let dir = board_dir(node, &s.net);
+    let b0 = dir.join("block0.json");
+    if !b0.exists() {
+        return Err("block 0 isn't written here yet".into());
+    }
+    let fj: Value = serde_json::from_slice(&std::fs::read(dir.join("final.json")).map_err(|e| format!("final.json: {e}"))?).map_err(|e| format!("final.json: {e}"))?;
+    let own = fj["final_list"].as_str().and_then(|h| hex::decode(h).ok()).ok_or("final.json names no final list")?;
+    match BOARD.get().final_hash {
+        Some((h, _)) if h[..] == own[..] => Ok(b0),
+        Some((h, _)) => Err(format!("this arcade's final list {} isn't the assembler's {}: not starting block 0 from it", hex::encode(&own[..8]), hex::encode(&h[..8]))),
+        None => Err("the assembler hasn't signed the final list yet".into()),
+    }
+}
+
+/// `ARCADE_GENESIS_REHEARSAL=1`: a rehearsal of the list and the move on a closed network (arcades with --no-seeds):
+/// block 0's time is the one the list's block0.json names instead of mainnet's 2027-01-01, so it can happen now.
+pub fn rehearsal() -> bool {
+    std::env::var_os("ARCADE_GENESIS_REHEARSAL").is_some_and(|v| v == "1")
+}
+
+/// Block 0's time the move waits for: mainnet's, or in a rehearsal the agreed block0.json's.
+fn main_time(dir: &std::path::Path) -> Option<u64> {
+    if rehearsal() {
+        let v: Value = serde_json::from_slice(&std::fs::read(dir.join("block0.json")).ok()?).ok()?;
+        return v["genesis"]["time"].as_u64();
+    }
+    params::MAINNET.genesis_time
+}
+
+/// `--stay-on-testnet`: this arcade doesn't move to mainnet at block 0 (it keeps taking part in the list).
+pub static STAY_ON_TESTNET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Written beside `block0.json` once this arcade's final list is the one the assembler signed ([`agreed_block0`]):
+/// from block 0's time on, the arcade starts on mainnet ([`mainnet_at_start`]).
+const AGREED: &str = "agreed";
+/// Written once the welcome to mainnet was shown ([`welcome`]).
+const WELCOMED: &str = "welcomed";
+/// Written when mainnet couldn't start from the agreed block 0 ([`move_failed`]): the arcade stays on the testnet and
+/// doesn't restart for the move again (each start would fail the same way) until the file is gone.
+const MOVE_FAILED: &str = "move-failed";
+
+/// The move to mainnet failed at this start: say so, once, and keep the arcade from restarting for it again.
+pub fn move_failed(node: &Node, why: &str) {
+    let dir = main_board(&node.home);
+    let first = !dir.join(MOVE_FAILED).exists();
+    let _ = std::fs::write(dir.join(MOVE_FAILED), why);
+    if first {
+        let _ = node.app.event("arcade", &format!("ARCADE mainnet couldn't start here ({why}): this arcade stays on the testnet; an update with the fix moves it"));
+    }
+}
+
+fn main_board(home: &std::path::Path) -> PathBuf {
+    home.join("arc").join(format!("genesis-{}", params::MAINNET.key))
+}
+
+/// The block 0 settings to start this arcade on mainnet from, at its start: once its final list was agreed with the
+/// assembler's ([`AGREED`]) and block 0's time has come. Read from the folder alone (no list loaded yet).
+pub fn mainnet_at_start(home: &std::path::Path) -> Option<String> {
+    let dir = main_board(home);
+    if !dir.join(AGREED).exists() || dir.join(MOVE_FAILED).exists() || arcade_app::now() < main_time(&dir)? {
+        return None;
+    }
+    std::fs::read_to_string(dir.join("block0.json")).ok()
+}
+
+/// Every round of the list: mark the agreed block 0, and at block 0's time move this arcade from the testnet to
+/// mainnet: the clean stop and start an update makes (crate::request_restart), after which [`mainnet_at_start`]
+/// picks mainnet. Same folder, same key, same sealed copies, same coin data: nothing is copied or sealed again.
+fn switch_check(node: &Node) {
+    let s = SET.get().expect("set");
+    if s.net != params::MAINNET {
+        return;
+    }
+    let dir = board_dir(node, &s.net);
+    if !dir.join(AGREED).exists() {
+        if let Ok(_b0) = agreed_block0(node) {
+            let fin = BOARD.get().final_hash.map(|x| hex::encode(x.0)).unwrap_or_default();
+            if std::fs::write(dir.join(AGREED), fin).is_ok() {
+                eprintln!("arc genesis: block 0 agreed with the assembler's final list: this arcade moves to mainnet at block 0");
+                let _ = node.app.event("arcade", "ARCADE mainnet's block 0 is agreed: this arcade moves to mainnet at block 0's time (2027-01-01 00:00 UTC) by itself, with the same folder, keys and sealed copies; start it with --stay-on-testnet to stay");
+            }
+        }
+        return;
+    }
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let on_testnet = crate::arcsvc::defined_net().is_some_and(|d| d.0.key == params::TESTNET.key);
+    if on_testnet
+        && !dir.join(MOVE_FAILED).exists()
+        && !STAY_ON_TESTNET.load(std::sync::atomic::Ordering::Relaxed)
+        && main_time(&dir).is_some_and(|t| arcade_app::now() >= t)
+        && !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        eprintln!("arc genesis: block 0's time: restarting onto ARCADE mainnet");
+        let _ = node.app.event("arcade", "ARCADE mainnet has started: this arcade is restarting onto it");
+        crate::request_restart();
+    }
+}
+
+/// What an operator does on mainnet first, shown once after the move (the ledger starts fresh there: no @tag, profile
+/// or arcade record carries over from the testnet).
+pub const WELCOME: &str = "Welcome to ARCADE mainnet. Your arcade moved over by itself with its keys, sealed copies and coin data, \
+and it keeps earning. Your name and pages start fresh here, so publish them again once your first ARCADE has come in: \
+1) claim your @tag on ARCADE mainnet (the Claim @tag screen; tag.claim); \
+2) publish your profile under it (People, Publish profile; ledger.announce); \
+3) inscribe your arcade's pages and .arcade names again (Inscribe; the testnet's stay on the testnet). \
+The testnet keeps running on arcades that stayed on it.";
+
+/// After this arcade started on mainnet: the welcome, once (an event the app shows, and the log).
+pub fn welcome(node: &Node) {
+    let dir = main_board(&node.home);
+    if dir.join(WELCOMED).exists() {
+        return;
+    }
+    let _ = node.app.event("arcade", WELCOME);
+    eprintln!("arcade: {WELCOME}");
+    let _ = std::fs::write(dir.join(WELCOMED), b"1");
+}
+
+/// Whether the built-in list ([`MAINNET_SETTINGS`]) is kept at `now`: from now until a week after its block 0.
+pub fn builtin_wanted(now: u64) -> bool {
+    Settings::parse(MAINNET_SETTINGS).ok().and_then(|s| s.block_0?["time"].as_u64()).is_some_and(|t| now < t + 7 * 24 * 3600)
 }
 
 fn my_commit(me: &Key) -> Option<RegCommit> {
@@ -684,7 +955,13 @@ static HELD: OnceLock<&'static str> = OnceLock::new();
 /// `--arc-genesis <settings>`: keep the bulletin of that list, and take part in it.
 pub fn start(node: &Arc<Node>, settings: &std::path::Path) -> Result<(), String> {
     let text = std::fs::read_to_string(settings).map_err(|e| format!("{}: {e}", settings.display()))?;
-    let s = Settings::parse(&text)?;
+    start_text(node, &text, false)
+}
+
+/// Keep and take part in the list `text` names; `carry_only`: the built-in one ([`Settings::carry_only`]).
+pub fn start_text(node: &Arc<Node>, text: &str, carry_only: bool) -> Result<(), String> {
+    let mut s = Settings::parse(text)?;
+    s.carry_only = carry_only;
     let dir = board_dir(node, &s.net);
     // Not an error: the arcade runs on without the list (an assembler's service would otherwise restart for ever).
     if let Some(why) = held(&s.net, std::env::var("ARCADE_GENESIS_REHEARSAL").is_ok_and(|v| v == "1")) {
@@ -703,12 +980,16 @@ pub fn start(node: &Arc<Node>, settings: &std::path::Path) -> Result<(), String>
     }
     BOARD.get().file = Some(file);
     eprintln!("arc genesis: bulletin of {} with {n} records", SET.get().expect("set").net.key);
+    if let Some(h) = launch_hold(SET.get().expect("set")) {
+        eprintln!("arc genesis: {h}");
+    }
     let node = node.clone();
     std::thread::Builder::new()
         .name("arc genesis".into())
         .spawn(move || loop {
             assemble(&node);
             take_part(&node);
+            switch_check(&node);
             std::thread::sleep(Duration::from_secs(2));
         })
         .map_err(|e| e.to_string())?;
@@ -764,6 +1045,7 @@ pub fn status(node: &Node) -> Result<Value, String> {
     let b = BOARD.get();
     let mine_receipted = b.items.iter().filter(|(id, i)| b.receipts.contains_key(*id) && matches!(i, Item::RegCommit(c) if c.owner == me)).count();
     let assembler_closed = b.closed.map(|x| hex::encode(x.0));
+    let assembler_final = b.final_hash.map(|x| hex::encode(x.0));
     let (records, items, receipts) = (b.records.len(), b.items.len(), b.receipts.len());
     drop(b);
     let fin = (ph == Phase::Final).then(|| final_list(node)).flatten();
@@ -776,6 +1058,14 @@ pub fn status(node: &Node) -> Result<Value, String> {
         "beacons": [b1.map(hex::encode), b2.map(hex::encode)],
         "my_commit_receipted": mine_receipted > 0,
         "note": NOTE.lock().unwrap().clone(),
+        // The built-in list (mainnet's, no flag): taking part with carried-over testnet replicas only.
+        "carry_only": s.carry_only,
+        // Mainnet's launch decisions still open; block 0 waits for them (launch_hold).
+        "launch_open": s.launch_open, "launch_hold": launch_hold(&s),
+        "carried": crate::arcseal::replicas(node, &s.net).len(),
+        "final_assembler": assembler_final,
+        // Block 0 here is the one the assembler signed (agreed_block0): what a release may start the network from.
+        "block0_agreed": agreed_block0(node).map(|p| p.display().to_string()).map_err(|e| e),
         "final": fin.map(|(l, st)| json!({"hash": hex::encode(l.hash(&s.net)), "owners": l.owners.len(), "entries": l.entries.len(), "struck": st.len()})),
     }))
 }
@@ -783,6 +1073,74 @@ pub fn status(node: &Node) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The assembler's final hash travels as its own record and reads back as one.
+    #[test]
+    fn mainnet_block_0_waits_for_the_launch_sign_off() {
+        let mut v: Value = serde_json::from_str(MAINNET_SETTINGS).unwrap();
+        // Released as posted: the decisions are open, so block 0 waits.
+        let s = Settings::parse(&v.to_string()).unwrap();
+        assert!(!s.launch_open.is_empty() && launch_hold(&s).is_some(), "mainnet's list ships waiting for the launch sign-off");
+        assert!(s.launch_open.iter().all(|l| l.contains(": ")), "each open line is \"key: what to decide\"");
+        // The code release named but decisions left: still waits, naming the first one.
+        v["block_0"]["code"] = json!("ab".repeat(32));
+        let s = Settings::parse(&v.to_string()).unwrap();
+        assert!(launch_hold(&s).unwrap().contains(&s.launch_open[0]));
+        // Every decision taken out: block 0 can be written.
+        v["launch_open"] = json!([]);
+        assert_eq!(launch_hold(&Settings::parse(&v.to_string()).unwrap()), None);
+        // No code release: waits even with nothing open.
+        v["block_0"]["code"] = Value::Null;
+        assert!(launch_hold(&Settings::parse(&v.to_string()).unwrap()).unwrap().contains("block_0.code"));
+        // The testnet (and a rehearsal) never waits on it.
+        v["net"] = json!("arctest");
+        v["launch_open"] = json!(["x: y"]);
+        assert_eq!(launch_hold(&Settings::parse(&v.to_string()).unwrap()), None);
+        v["launch_open"] = json!("not a list");
+        assert!(Settings::parse(&v.to_string()).is_err());
+    }
+
+    #[test]
+    fn final_record_round_trips() {
+        let recs = vec![Record::Closed([1; 32], [2; 64]), Record::Final([3; 32], [4; 64]), Record::Receipt([5; 32], [6; 64])];
+        let blob: Vec<u8> = recs.iter().flat_map(|r| r.encode()).collect();
+        assert_eq!(Record::decode_all(&blob), recs);
+    }
+
+    /// A lent beacon header must carry real work: Bitcoin's headers of 2025-26 pass, an easy made-up one doesn't.
+    #[test]
+    fn lent_beacon_headers_need_real_work() {
+        let easiest = easiest_beacon_target();
+        let today = arcade_chain::pow::target_from_bits(0x1702_3a04).unwrap(); // a Bitcoin block of late 2025
+        assert!(today <= easiest);
+        assert!(arcade_chain::pow::target_from_bits(0x1d00ffff).unwrap() > easiest);
+        assert!(arcade_chain::pow::target_from_bits(0x1b00ffff).unwrap() > easiest, "difficulty 65,536 is far too easy");
+    }
+
+    /// An arcade starts on mainnet only with an agreed block 0 and only from block 0's time.
+    #[test]
+    fn mainnet_only_from_an_agreed_block_0_at_its_time() {
+        let home = std::env::temp_dir().join(format!("arcgenesis-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = main_board(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("block0.json"), "{}").unwrap();
+        assert_eq!(mainnet_at_start(&home), None, "no agreed block 0");
+        std::fs::write(dir.join(AGREED), "ab").unwrap();
+        let due = arcade_app::now() >= params::MAINNET.genesis_time.unwrap();
+        assert_eq!(mainnet_at_start(&home).is_some(), due, "from block 0's time only");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The built-in list is mainnet's, parses, and is kept until a week after its block 0.
+    #[test]
+    fn builtin_list_is_mainnets() {
+        let s = Settings::parse(MAINNET_SETTINGS).expect("arcmain-genesis.json parses");
+        assert_eq!(s.net, params::MAINNET);
+        assert!(!s.carry_only, "parsed settings are the full kind; the built-in start sets carry_only");
+        let t = s.block_0.as_ref().and_then(|b| b["time"].as_u64()).unwrap();
+        assert!(builtin_wanted(s.opens - 1) && builtin_wanted(t) && !builtin_wanted(t + 7 * 24 * 3600));
+    }
     use arcade_arc::segment;
     use crate::arcseal::Replica;
 
@@ -819,7 +1177,10 @@ mod tests {
     #[test]
     fn a_sealed_family_the_catalog_does_not_take_is_left_out_of_the_genesis_batch() {
         let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-        for net in [params::TESTNET, params::MAINNET] {
+        // Mainnet lists dunes from block 0 now (rules version 10 there): a mainnet-like network without version 10 keeps
+        // an unlisted family to test.
+        const MAIN_BEFORE_V10: Net = Net { rules: &[(2, 0)], ..params::MAINNET };
+        for net in [params::TESTNET, MAIN_BEFORE_V10] {
             let listed = vec![replica(&net, &key, segment::FAMILY_BLOCKS, 0), replica(&net, &key, segment::FAMILY_ORD, 0), replica(&net, &key, segment::FAMILY_BLOCKS, params::RANGE)];
             let mut with_dunes = listed.clone();
             // Among the others, as arcseal::replicas sorts them (chain, family, first).

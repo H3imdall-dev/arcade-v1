@@ -466,6 +466,13 @@ usage: arcaded [options]
   --no-mesh             no mesh links at all
   --no-seeds            don't dial the seed arcades
   --p2p-only            sync from coin peers only, no mesh bootstrap
+  --arc-main FILE       run ARCADE mainnet from this block 0 settings file (the block0.json its genesis
+                        list wrote). Not needed normally: at block 0 an arcade whose list agreed with
+                        the assembler's moves to mainnet by itself
+  --stay-on-testnet     don't move to ARCADE mainnet at block 0; keep running the testnet
+  --no-arc-genesis      stay out of mainnet's genesis list (built in: an arcade on the ARCADE
+                        testnet takes part with the replicas it already sealed there, sealing
+                        nothing new for it)
   --stun-port N|0       STUN port (default 3478; 0: none). Binding requests, so a peer can learn
                         its public address, and call media when the relay is on. Not the wallet,
                         and not the HTTP API
@@ -757,10 +764,33 @@ fn main() {
     chains::start_home(&node).unwrap_or_else(|e| fail_start(&format!("the indexes of {}: {e}", node.params.name)));
     // A local ARCADE test chain (stand-in rules; closed test networks only), which this
     // arcade can then install in Chains & Coins: crate::arcsvc.
+    // `--stay-on-testnet`: no move to mainnet at block 0 (crate::arcgenesis::switch_check).
+    let stay_on_testnet = args.iter().any(|a| a == "--stay-on-testnet");
+    arcgenesis::STAY_ON_TESTNET.store(stay_on_testnet, std::sync::atomic::Ordering::Relaxed);
     if let Some(settings) = opt("--arc-local") {
         if let Err(e) = arcsvc::define(&node, std::path::Path::new(&settings)) {
             eprintln!("arcaded: --arc-local: {e}");
             std::process::exit(1);
+        }
+    } else if let Some(settings) = opt("--arc-main") {
+        // ARCADE mainnet, in an arcade of its own beside the testnet one (crate::arcsvc::define_main).
+        let started = std::fs::read_to_string(&settings).map_err(|e| format!("{settings}: {e}")).and_then(|t| arcsvc::define_main(&node, &t));
+        if let Err(e) = started {
+            eprintln!("arcaded: --arc-main: {e}");
+            std::process::exit(1);
+        }
+    } else if let Some(text) = (!stay_on_testnet).then(|| arcgenesis::mainnet_at_start(&node.home)).flatten() {
+        // Block 0's time has come and this arcade's block 0 is the agreed one: it runs ARCADE mainnet now, in this
+        // folder with its own keys and sealed copies (crate::arcgenesis::switch_check restarted it here).
+        match arcsvc::define_main(&node, &text) {
+            Ok(()) => arcgenesis::welcome(&node),
+            Err(e) => {
+                eprintln!("arcaded: ARCADE mainnet from the agreed block 0: {e}; staying on the testnet");
+                arcgenesis::move_failed(&node, &e);
+                if let Err(e) = arcsvc::define_text(&node, arcsvc::TESTNET_SETTINGS) {
+                    eprintln!("arcaded: the built-in ARCADE testnet: {e}");
+                }
+            }
         }
     } else if let Err(e) = arcsvc::define_text(&node, arcsvc::TESTNET_SETTINGS) {
         eprintln!("arcaded: the built-in ARCADE testnet: {e}");
@@ -773,6 +803,12 @@ fn main() {
         if let Err(e) = arcgenesis::start(&node, std::path::Path::new(&settings)) {
             eprintln!("arcaded: --arc-genesis: {e}");
             std::process::exit(1);
+        }
+    } else if opt("--arc-local").is_none() && opt("--arc-main").is_none() && !args.iter().any(|a| a == "--no-arc-genesis") && arcgenesis::builtin_wanted(arcade_app::now()) {
+        // Mainnet's genesis list, built in: every arcade on the testnet takes part with the replicas it already sealed
+        // there (carried over, no sealing again), with no flag. `--no-arc-genesis` keeps it out.
+        if let Err(e) = arcgenesis::start_text(&node, arcgenesis::MAINNET_SETTINGS, true) {
+            eprintln!("arcaded: mainnet's genesis list: {e}");
         }
     }
     // Pepecoin testnet installed here, or borrowed until someone installs it (crate::homeinst).

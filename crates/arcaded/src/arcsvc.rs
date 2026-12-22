@@ -1818,6 +1818,32 @@ fn undo_auto_btc(node: &Arc<Node>) {
 pub fn define_text(node: &Arc<Node>, text: &str) -> Result<(), String> {
     let s = Settings::parse(&params::TESTNET, text)?;
     let net = Net { block_seconds: s.block_seconds, audit_period: s.audit_period, orphan_periods: s.orphan_periods, rules: s.rules.unwrap_or(params::TESTNET.rules), blob_window: s.blob_window, blob_temporary: s.blob_temporary, ..params::TESTNET };
+    define_with(node, net, s)
+}
+
+/// `--arc-main <block0.json>`: ARCADE mainnet as this arcade's chain, from the block 0 settings its genesis list wrote
+/// (crate::arcgenesis, checked against the assembler's signed final list there). Its rules, timings and tag are the
+/// code's own ([`params::MAINNET`]), never the file's. Started in the arcade's own folder, it takes the place of the
+/// testnet there, with the same identity key, so the replicas carried over to mainnet's list (crate::arcgenesis) are
+/// this arcade's own. (A second arcade beside the testnet one would have a key of its own, and the replicas sealed
+/// under the first key wouldn't open for it: the mesh knows an arcade by that key, so two can't share it.)
+pub fn define_main(node: &Arc<Node>, text: &str) -> Result<(), String> {
+    let s = Settings::parse(&params::MAINNET, text)?;
+    // A rehearsal on a closed network (crate::arcgenesis::rehearsal): mainnet's rules and tag with block 0 at the
+    // rehearsal's own time. Never on the public mesh: the rehearsal's arcades run with --no-seeds.
+    let net = if crate::arcgenesis::rehearsal() { Net { genesis_time: None, ..params::MAINNET } } else { params::MAINNET };
+    if net.genesis_time.is_some_and(|t| s.genesis.time != t) {
+        return Err("settings: block 0's time isn't mainnet's".into());
+    }
+    // An arcade that ran the testnet itself runs mainnet itself after the move (not only borrowing it).
+    let ran_testnet = node.app.store.read(|r| r.get(arcade_app::META, &installed_key(&params::TESTNET))).map_err(db_err)?.is_some();
+    if ran_testnet {
+        node.app.store.write(|w| w.put(arcade_app::META, &installed_key(&net), b"1")).map_err(db_err)?;
+    }
+    define_with(node, net, s)
+}
+
+fn define_with(node: &Arc<Node>, net: Net, s: Settings) -> Result<(), String> {
     registry_of(&net, &s)?;
     let genesis = s.genesis.id(&net);
     let def = Def { net, params: store::chain_params(&net, &genesis), genesis, settings: s };
@@ -1839,7 +1865,7 @@ pub fn define_text(node: &Arc<Node>, text: &str) -> Result<(), String> {
         // Not installed: borrowed from the arcades that keep it until the operator installs it (Martin 2026-11-18: "all
         // chains are only borrowed until someone installs them, including arcade"). It is the home chain either way
         // (crate::node::Node::ledger_home): @tags, profiles, posts and messages are read and written through lenders.
-        eprintln!("arc: the ARCADE test chain {} (block 0 {genesis}) is not installed here: borrowed from arcades that keep it", net.key);
+        eprintln!("arc: the ARCADE chain {} (block 0 {genesis}) is not installed here: borrowed from arcades that keep it", net.key);
     }
     Ok(())
 }
