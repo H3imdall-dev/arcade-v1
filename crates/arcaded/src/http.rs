@@ -770,7 +770,11 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
         // as /content does, from this computer only.
         let got = arcade_ledger::ord::content(&node.chain, cp, id).or_else(|e| {
             if is_local {
-                crate::namesites::content(node, id, true).map(|(ct, b, _)| (ct, b)).ok_or(e)
+                crate::namesites::content(node, id, true)
+                    .map(|(ct, b, _)| (ct, b))
+                    // A monOS arcade's (crate::monosord): its bytes checked against the inscription's own transaction.
+                    .or_else(|| crate::monosord::content(node, cp, id).ok().map(|(ct, b, _)| (ct, b)))
+                    .ok_or(e)
             } else {
                 Err(e)
             }

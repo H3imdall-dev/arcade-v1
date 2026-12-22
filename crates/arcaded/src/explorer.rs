@@ -387,7 +387,7 @@ pub fn answered_here(node: &Node, p: &ChainParams, ix: &str) -> Result<(), Strin
         return Ok(());
     }
     match crate::chains::index_building(node, p, ix) {
-        Some((at, tip)) if !crate::shares::index_holders(node, p.net, ix).is_empty() => Err(format!(
+        Some((at, tip)) if !crate::shares::index_holders(node, p.net, ix).is_empty() || (ix == "ord" && monos_answers(node, p)) => Err(format!(
             "the {ix} index is not on {} yet: {BEING_BUILT} (at block {} of {tip}); an arcade keeping it answers",
             p.name,
             at.map_or_else(|| "none".to_string(), |a| a.to_string())
@@ -397,6 +397,17 @@ pub fn answered_here(node: &Node, p: &ChainParams, ix: &str) -> Result<(), Strin
 }
 
 const BEING_BUILT: &str = "it is being built here";
+
+/// Whether this arcade can't answer a chain's ord reads itself: it doesn't keep the index, or it is still being built
+/// and another arcade answers.
+fn ord_not_answered_here(node: &Node, p: &ChainParams) -> bool {
+    !crate::chains::indexes_of(node, p).iter().any(|i| i == "ord") || answered_here(node, p, "ord").is_err()
+}
+
+/// Whether a monOS arcade answers this chain's ord reads (crate::monosord), for a chain the node knows by its params.
+fn monos_answers(node: &Node, p: &ChainParams) -> bool {
+    arcade_chain::params::by_key(p.key).is_some_and(|sp| crate::monosord::available(node, sp))
+}
 
 thread_local! {
     /// Set while an index still being built answers as far as it has read ([`as_far_as_read`]).
@@ -901,6 +912,12 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                         }
                     }
                 }
+                // No V1.0 arcade keeps the ord index, but a monOS arcade answers its reads (crate::monosord): the
+                // Inscriptions section is there, its pages asked of that arcade.
+                if !ours.iter().any(|o| o == "ord") && !more.iter().any(|m| m == "ord") && crate::monosord::available(node, p) {
+                    more.push("ord".to_string());
+                    v["monos_ord"] = json!(true);
+                }
                 v["mesh_indexes"] = json!(more);
             }
             if cmd == "explorer.address" && v.is_object() {
@@ -934,6 +951,18 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
                     }
                 }
                 dunes_from_mesh_while_behind(node, p, req, &mut v);
+                // No arcade filled the ord part and this arcade can't: a monOS arcade's (crate::monosord).
+                if v.get("inscriptions").is_none() && req["inscriptions"] != false && ord_not_answered_here(node, p) {
+                    if let Some(part) = req["address"].as_str().and_then(|a| crate::monosord::address_part(node, p, a.trim(), req, img_links || req["img"] == "links")) {
+                        for (k, val) in part.as_object().into_iter().flatten() {
+                            if k == "ord_mesh" {
+                                v["mesh_parts"]["ord"] = val.clone();
+                            } else {
+                                v[k.as_str()] = val.clone();
+                            }
+                        }
+                    }
+                }
                 // A part whose index is being built here and that no arcade answered after all (the keeper is listed
                 // but didn't answer in time): as far as this arcade has read, as before PR 111, instead of a pane
                 // saying the index isn't here.
@@ -962,6 +991,12 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             // the question needs (any arcade keeping the chain for chain data).
             let ix = missing_index(&e).or_else(|| needed_index(cmd, req).map(String::from)).unwrap_or_default();
             if crate::shares::index_holders(node, p.net, &ix).is_empty() {
+                // No V1.0 arcade keeps it: a monOS arcade's ord index, when one answers (crate::monosord).
+                if ix == "ord" {
+                    if let Some(r) = crate::monosord::explorer(node, p, cmd, req, img_links) {
+                        return r;
+                    }
+                }
                 return Err(e);
             }
             let mut q = req.clone();
