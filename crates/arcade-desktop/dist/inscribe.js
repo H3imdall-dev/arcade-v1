@@ -101,14 +101,16 @@ const INSC = (() => {
 
   // Files with a five-digit number always go first, lowest number first; the others after them, in the list's order
   // (moved with ↑ ↓; a batch whose names all have a number comes in in number order).
-  function ordered() {
-    const n = st.files.filter((x) => five(x.name) !== null).sort((a, b) => five(a.name) - five(b.name) || a.added - b.added);
-    return n.concat(st.files.filter((x) => five(x.name) === null));
+  function ordered() { return byFive(st.files); }
+  // `list` with its five-digit-numbered files first, lowest first (in list order for the same number), then the rest.
+  function byFive(list) {
+    const n = list.map((x, i) => [x, i]).filter(([x]) => five(x.name) !== null).sort((a, b) => five(a[0].name) - five(b[0].name) || a[1] - b[1]).map(([x]) => x);
+    return n.concat(list.filter((x) => five(x.name) === null));
   }
 
   // What stops numbered files going out: a number missing between the lowest and the highest, or one used twice.
-  function numberGaps() {
-    const ns = st.files.map((x) => five(x.name)).filter((x) => x !== null).sort((a, b) => a - b);
+  function numberGaps(list = st.files) {
+    const ns = list.map((x) => five(x.name)).filter((x) => x !== null).sort((a, b) => a - b);
     if (!ns.length) return null;
     const pad = (x) => String(x).padStart(5, "0");
     const twice = [...new Set(ns.filter((x, i) => i && ns[i - 1] === x))];
@@ -124,14 +126,20 @@ const INSC = (() => {
 
   // ↑ ↓ for a file without a five-digit number: it changes places with the next such file up or down.
   function moveFile(f, d) {
-    const free = st.files.filter((x) => five(x.name) === null);
-    const i = free.indexOf(f), j = i + d;
-    if (i < 0 || j < 0 || j >= free.length) return;
-    [free[i], free[j]] = [free[j], free[i]];
-    st.files = st.files.filter((x) => five(x.name) !== null).concat(free);
+    const moved = movedIn(st.files, f, d);
+    if (!moved) return;
+    st.files = moved;
     st.confirm = false;
     drawFiles();
     price();
+  }
+  // `list` with `f` (a file without a five-digit number) changed places with the next such file up (-1) or down (1).
+  function movedIn(list, f, d) {
+    const free = list.filter((x) => five(x.name) === null);
+    const i = free.indexOf(f), j = i + d;
+    if (i < 0 || j < 0 || j >= free.length) return null;
+    [free[i], free[j]] = [free[j], free[i]];
+    return list.filter((x) => five(x.name) !== null).concat(free);
   }
 
   function build() {
@@ -587,6 +595,7 @@ const INSC = (() => {
       if (hs.files.some((x) => x.name === f.name && x.bytes.length === f.bytes.length)) continue;
       hs.files.push(f);
     }
+    hs.files = byFive(hs.files);
     drawHelper();
     await Promise.all(hs.files.filter((f) => f.state === "checking").map(look));
     // The same bytes twice in the list: the second is the first.
@@ -623,8 +632,14 @@ const INSC = (() => {
         } }, "Make a smaller WebP copy"));
       } else if (big) what.push(h("span", { class: "insc-hint" }, " Large: every byte is paid for and kept by every node. A smaller copy costs less."));
     }
-    return h("div", { class: "insc-file" + (f.found && !f.use ? " insc-reused" : "") }, tile,
-      h("div", { class: "insc-fname" }, h("div", {}, f.name), h("div", { class: "insc-hint" }, ...what)),
+    const free = hs.files.filter((x) => five(x.name) === null);
+    const n = five(f.name), at = hs.files.indexOf(f) + 1;
+    const mv = (d) => () => { const m = movedIn(hs.files, f, d); if (m) { hs.files = m; drawHelper(); } };
+    return h("div", { class: "insc-file" + (f.found && !f.use ? " insc-reused" : "") }, h("span", { class: "insc-n" }, String(at)), tile,
+      h("div", { class: "insc-fname" }, h("div", {}, f.name, n !== null ? h("span", { class: "insc-hint" }, ` · number ${String(n).padStart(5, "0")}`) : ""), h("div", { class: "insc-hint" }, ...what)),
+      n === null && free.length > 1 ? h("span", { class: "insc-move" },
+        h("button", { class: "insc-x", title: "Move up", disabled: free[0] === f, onclick: mv(-1) }, "↑"),
+        h("button", { class: "insc-x", title: "Move down", disabled: free[free.length - 1] === f, onclick: mv(1) }, "↓")) : "",
       h("button", { class: "insc-x", title: "Remove", onclick: () => { hs.files = hs.files.filter((x) => x !== f); drawHelper(); } }, "×"));
   }
 
@@ -636,12 +651,16 @@ const INSC = (() => {
       ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); helpAdd(e.dataTransfer.files); } },
       h("strong", {}, "1. Drop your files here"), " or click to choose them", h("br"),
       h("span", { class: "insc-hint" }, `Up to ${maxFor(st.chain).toLocaleString()} bytes a file. Each is looked up on ${pickedName()} by its bytes before anything is paid.`));
+    hs.files = byFive(hs.files);
+    const gaps = numberGaps(hs.files.filter((f) => !f.dup));
     const done = hs.files.filter((f) => f.state === "done" && !f.dup);
     const send = done.filter((f) => f.use), reused = done.filter((f) => f.found && !f.use);
     const saved = reused.reduce((a, f) => a + f.bytes.length, 0);
     const sizes = hs.files.filter((f) => f.dims).map((f) => f.dims.join("x"));
     const sameSize = sizes.length >= 4 && sizes.every((s) => s === sizes[0]);
-    const parts = [h("div", { class: "card insc-pad" }, drop, fileIn, h("div", { class: "insc-files" }, ...hs.files.map(fileRow)))];
+    const parts = [h("div", { class: "card insc-pad" }, drop, fileIn,
+      gaps ? h("p", { class: gaps.ok ? "insc-hint" : "note warn" }, gaps.ok ? `Numbered files go out in number order, ${gaps.range}; any others after them, in the order shown (↑ ↓ to move them).` : gaps.why) : "",
+      h("div", { class: "insc-files" }, ...hs.files.map(fileRow)))];
     if (sameSize) parts.push(h("p", { class: "note" }, h("strong", {}, `These ${sizes.length} pictures are all ${sizes[0]}: `),
       "if they are items of a set, a collection is far smaller (one sheet of parts and a table, each item drawn from them). ",
       h("button", { class: "insc-copy", onclick: () => goMode("collection") }, "How a collection is laid out")));
@@ -652,8 +671,8 @@ const INSC = (() => {
       // ARCADE's own inscriptions aren't sent from this tab (the Inscribe view is ord on coin chains): say where.
       !CHAINS[st.chain] && send.length ? h("p", { class: "note" }, `${pickedName()} takes its own Arcade inscriptions from Apps (publish), not from this tab. The lookup above still tells you what is already there.`) : "",
       h("div", { class: "row" },
-        h("button", { class: "primary", disabled: !send.length || !CHAINS[st.chain] || hs.files.some((f) => f.state === "checking"), onclick: () => {
-          for (const f of send) st.files.push({ name: f.name, type: f.type, bytes: f.bytes, data: b64(f.bytes), pic: f.pic, added: performance.now() + Math.random() });
+        h("button", { class: "primary", disabled: !send.length || !CHAINS[st.chain] || hs.files.some((f) => f.state === "checking") || (gaps && !gaps.ok), onclick: () => {
+          for (const f of byFive(send)) st.files.push({ name: f.name, type: f.type, bytes: f.bytes, data: b64(f.bytes), pic: f.pic, added: performance.now() + Math.random() });
           hs.files = []; st.confirm = false; drawFlow(); drawFiles(); price();
         } }, "3. Add them to the list below"),
         h("button", { onclick: () => { hs.files = []; drawHelper(); } }, "Clear"))));
