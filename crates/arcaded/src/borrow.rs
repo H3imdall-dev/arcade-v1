@@ -412,8 +412,9 @@ fn on_push(addr: &str, f: &Frame) {
                 let Some(set) = w.get(p.key) else { return };
                 tx.outputs.iter().any(|o| set.contains(&o.script_pubkey))
             };
-            if ours || spends_ours(p, &tx) {
-                ST.pool.lock().unwrap().entry(p.key.to_string()).or_default().insert(tx.txid, (f.blob.clone(), arcade_app::now()));
+            // (When first seen stays: a lender pushing it again doesn't keep it from the day's limit.)
+            if (ours || spends_ours(p, &tx)) && !known_mined(p, &tx.txid) {
+                ST.pool.lock().unwrap().entry(p.key.to_string()).or_default().entry(tx.txid).or_insert_with(|| (f.blob.clone(), arcade_app::now()));
             }
         }
         "gone" => {
@@ -1397,10 +1398,83 @@ pub fn mined(node: &Node, p: &ChainParams, tx: &Tx) -> bool {
         || tx.inputs.iter().any(|i| coin(node, p, &i.prevout).is_some_and(|c| c["sp"].as_str() == Some(id.as_str())))
 }
 
-/// A transaction sent from here that a lender already holds: waiting here again (after a restart).
+/// A transaction sent from here that a lender already holds: waiting here again (after a restart). Seen when first
+/// put back, so a day later it goes (as any the blocks never take).
 pub fn keep_waiting(p: &ChainParams, tx: &Tx) {
-    ST.pool.lock().unwrap().entry(p.key.to_string()).or_default().insert(tx.txid, (tx.raw.clone(), arcade_app::now()));
+    if known_mined(p, &tx.txid) {
+        return;
+    }
+    ST.pool.lock().unwrap().entry(p.key.to_string()).or_default().entry(tx.txid).or_insert_with(|| (tx.raw.clone(), arcade_app::now()));
 }
+
+/// Whether lenders answered a send that the transaction is in a block already (Core: "transaction already in block
+/// chain", newer ones "transaction outputs already in utxo set"). Not "already known" or "already in mempool": that
+/// one still waits.
+pub fn says_mined(answers: &Value) -> bool {
+    let a = answers.to_string().to_ascii_lowercase();
+    a.contains("already in block chain") || a.contains("already in the block chain") || a.contains("already in utxo set")
+}
+
+/// Whether a block has it, checked the way `depth` checks (the block a lender names, against our headers), asked at
+/// most once each ASK_MINED_EVERY per transaction. (A borrowed chain's coin rows are this wallet's only, so `mined`
+/// can't see a block take a transaction for another wallet, such as a browser's sent through here, or one whose
+/// outputs were all spent since: put back after a restart, it waited for ever, and tx.coins listed its spent change
+/// as unconfirmed. 22 Dec 2026, 52 DOGE.)
+pub fn checked_mined(node: &Node, p: &ChainParams, txid: &Hash256) -> bool {
+    if known_mined(p, txid) {
+        return true;
+    }
+    {
+        let now = arcade_app::now();
+        let mut asked = ASKED_MINED.lock().unwrap();
+        if asked.len() >= 10_000 {
+            asked.clear();
+        }
+        let k = (p.key.to_string(), *txid);
+        if asked.get(&k).is_some_and(|t| now.saturating_sub(*t) < ASK_MINED_EVERY) {
+            return false;
+        }
+        asked.insert(k, now);
+    }
+    if depth(node, p, txid) > 0 {
+        note_mined(p, txid);
+        return true;
+    }
+    false
+}
+
+/// How long a transaction waits in the pool here before a lender is asked whether a block has it.
+pub const WAITED_BEFORE_ASKING: u64 = 600;
+/// A transaction's block is asked for at most this often.
+const ASK_MINED_EVERY: u64 = 600;
+/// (chain key, txid) -> when a lender was last asked for its block (`checked_mined`).
+static ASKED_MINED: LazyLock<Mutex<HashMap<(String, Hash256), u64>>> = LazyLock::new(Default::default);
+
+/// How long a transaction has waited in the pool here (from when first seen).
+pub fn pooled_for(p: &ChainParams, txid: &Hash256) -> Option<u64> {
+    ST.pool.lock().unwrap().get(p.key).and_then(|m| m.get(txid)).map(|v| arcade_app::now().saturating_sub(v.1))
+}
+
+/// Mined (`checked_mined`): out of the pool here, and never waiting again this run.
+pub fn note_mined(p: &ChainParams, txid: &Hash256) {
+    if let Some(m) = ST.pool.lock().unwrap().get_mut(p.key) {
+        m.remove(txid);
+    }
+    let mut s = SAID_MINED.lock().unwrap();
+    let set = s.entry(p.key.to_string()).or_default();
+    if set.len() >= 10_000 {
+        set.clear();
+    }
+    set.insert(*txid);
+}
+
+/// Whether a lender said this transaction is in a block (`note_mined`).
+pub fn known_mined(p: &ChainParams, txid: &Hash256) -> bool {
+    SAID_MINED.lock().unwrap().get(p.key).is_some_and(|s| s.contains(txid))
+}
+
+/// chain key -> transactions lenders said are in a block (this run).
+static SAID_MINED: Mutex<BTreeMap<String, HashSet<Hash256>>> = Mutex::new(BTreeMap::new());
 
 /// The transactions waiting on a borrowed chain (sent from here, held until a lender's block has them).
 pub fn pool_txs(p: &ChainParams) -> Vec<Tx> {
