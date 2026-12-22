@@ -662,11 +662,36 @@ pub fn active() -> bool {
     SET.get().is_some()
 }
 
+/// **The mainnet launch is on hold** (no launch date yet): while this is true no arcade keeps, joins or assembles
+/// mainnet's genesis list, whatever the settings' dates say and whether or not they were given with `--arc-genesis`.
+/// Without a list there is no final list and no block 0.
+///
+/// To lift it: set every date in `arcmain-genesis.json` for the new launch, move `genesis-arc` out of the assembler's
+/// `<home>/arc` if a list was begun on the old dates (its board would be read back into the new list), then make this
+/// false in the same release.
+pub const MAINNET_ON_HOLD: bool = true;
+
+/// Why `net`'s genesis list isn't kept, if it isn't ([`MAINNET_ON_HOLD`]). The testnet is never held, nor is a
+/// rehearsal on a closed network (`ARCADE_GENESIS_REHEARSAL=1`).
+fn held(net: &Net, rehearsal: bool) -> Option<&'static str> {
+    (MAINNET_ON_HOLD && net.key == params::MAINNET.key && !rehearsal)
+        .then_some("the ARCADE mainnet launch is on hold until a new date is set: mainnet's genesis list isn't open")
+}
+
+/// Set when a list was asked for here and [`held`] kept it shut, for `arc.genesis` to say so.
+static HELD: OnceLock<&'static str> = OnceLock::new();
+
 /// `--arc-genesis <settings>`: keep the bulletin of that list, and take part in it.
 pub fn start(node: &Arc<Node>, settings: &std::path::Path) -> Result<(), String> {
     let text = std::fs::read_to_string(settings).map_err(|e| format!("{}: {e}", settings.display()))?;
     let s = Settings::parse(&text)?;
     let dir = board_dir(node, &s.net);
+    // Not an error: the arcade runs on without the list (an assembler's service would otherwise restart for ever).
+    if let Some(why) = held(&s.net, std::env::var("ARCADE_GENESIS_REHEARSAL").is_ok_and(|v| v == "1")) {
+        eprintln!("arc genesis: {why}");
+        let _ = HELD.set(why);
+        return Ok(());
+    }
     let _ = SET.set(s);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join("board.bin");
@@ -731,7 +756,7 @@ pub fn on_frame(node: &Node, f: &Frame) {
 
 /// `arc.genesis`: where the list stands here.
 pub fn status(node: &Node) -> Result<Value, String> {
-    let s = SET.get().ok_or("no genesis list here (start with --arc-genesis)")?;
+    let s = SET.get().ok_or_else(|| HELD.get().copied().unwrap_or("no genesis list here (start with --arc-genesis)"))?;
     let (b1, b2) = beacons(node);
     let ph = current_phase(node);
     let me = node.identity.verifying_key().to_bytes();
@@ -760,6 +785,15 @@ mod tests {
     use super::*;
     use arcade_arc::segment;
     use crate::arcseal::Replica;
+
+    #[test]
+    fn mainnets_list_is_held_and_no_other() {
+        // The settings Martin's assembler starts from, whatever their dates.
+        let main = Settings::parse(include_str!("../arcmain-genesis.json")).unwrap();
+        assert_eq!(held(&main.net, false).is_some(), MAINNET_ON_HOLD);
+        assert!(held(&main.net, true).is_none(), "a closed rehearsal can still run");
+        assert!(held(&params::TESTNET, false).is_none(), "the testnet is never held");
+    }
 
     fn replica(net: &Net, key: &ed25519_dalek::SigningKey, family: u8, first: u64) -> Replica {
         let mut r = Replica {

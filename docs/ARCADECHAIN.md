@@ -890,6 +890,8 @@ The list of §10 runs the chain's own checks with the seeds of the list in place
   Earn ARCADE on for a kept listed chain seals it, posts its entries and one commit, answers beacon 1 (proof and an audit
   commit per replica) and beacon 2 (openings) by itself, and writes `final.json` once the last window closes.
   `arc.genesis` shows where it stands. Before block 0, `arc.earn` only marks the coin (it doesn't install a chain).
+- **On hold (2026-12-21):** the mainnet launch waits for a new date. While `arcgenesis::MAINNET_ON_HOLD` is true no
+  arcade keeps or assembles mainnet's list, whatever the settings' dates say; the testnet isn't affected.
 - **Beacons:** the first block of `beacon_chain` (Bitcoin on mainnet) with a header time at or after the beacon's moment,
   `beacon_depth` deep; closed test networks give fixed ones.
 - **Not built yet:** block 0 from `final.json` (settings that name a final list instead of genesis holders), the
