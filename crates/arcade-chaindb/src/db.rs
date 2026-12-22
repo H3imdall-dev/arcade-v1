@@ -2709,6 +2709,24 @@ impl ChainDb {
         })
     }
 
+    /// Drop these pooled transactions in one write (a pool cut back to its cap). How many were there.
+    pub fn mempool_remove_many(&self, params: &ChainParams, txids: &[Hash256]) -> Result<u32> {
+        let c = params.chain_no;
+        self.wstore(c)?.write(|w| {
+            let mut n = 0;
+            for txid in txids {
+                let k = k_txs(c, &txid.t12());
+                let Some(v) = w.get(MEMPOOL, &k)? else { continue };
+                if let Ok(tx) = Tx::parse_with(&v[8..], &params.format) {
+                    remove_pooled(w, c, &tx)?;
+                }
+                w.del(MEMPOOL, &k)?;
+                n += 1;
+            }
+            Ok(n)
+        })
+    }
+
     /// Drop pooled transactions older than `max_age` seconds.
     pub fn mempool_expire(&self, params: &ChainParams, now: u64, max_age: u64) -> Result<u32> {
         let c = params.chain_no;

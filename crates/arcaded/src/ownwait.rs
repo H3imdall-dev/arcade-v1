@@ -95,6 +95,11 @@ pub fn note(node: &Node, p: &'static ChainParams, tx: &Tx) {
     save(node, &m);
 }
 
+/// The txids of this arcade's own transactions remembered on chain `p` (the pool's cap never cuts them).
+pub fn waiting(node: &Node, p: &ChainParams) -> HashSet<Hash256> {
+    load(node).get(p.key).and_then(|v| v.as_object()).into_iter().flat_map(|l| l.keys()).filter_map(|id| Hash256::from_hex(id).ok()).collect()
+}
+
 /// An ARCADE transaction of this arcade's own: into the chain's pool, and remembered.
 /// Borrowed (not installed, or installed and still catching up): to the lenders, which take it into their pools.
 pub fn send_arc(node: &Node, tx: &Tx) -> Result<(Hash256, u64), String> {
@@ -682,5 +687,47 @@ mod tests {
         sweep(&t.node, now + MISSING_FOR + 1);
         assert!(dropped(&t.node, t.p, |s| s == p2pkh(1)).is_empty());
         assert_eq!(remembered(&t.node)[t.p.key], 1);
+    }
+
+    /// The coin's own peers filled the pool past what it takes from other arcades (POOL_TXS). This arcade's
+    /// own waiting transaction, the oldest there, stays through the re-check and is never shown dropped, and a
+    /// new send is still taken (2026-12-03: it was refused as "the pool is full", and the re-check dropped the
+    /// oldest ones, our own included, though the coin's network held them).
+    #[test]
+    fn a_pool_the_coins_peers_filled_keeps_and_takes_our_own() {
+        use arcade_wallet::tx::{sign_keyhash, sign_p2pkh, TxOutSpec, Utxo};
+        let (t, coins) = crate::mempoolshare::tests::funded();
+        let key = crate::mempoolshare::tests::key();
+        let n = crate::mempoolshare::POOL_TXS as usize;
+        // A block pays the test key n small coins; the coin's peers then announce one valid spend of each.
+        let k = coins[1].script.clone();
+        let many = tx(&[(t.spend.txid, 1)], &vec![(10, k.clone()); n], 7);
+        let tip = t.node.chain.tip(t.p.chain_no).unwrap().unwrap();
+        t.node.chain.connect_blocks(t.p, &[block(tip.hash, vec![tx(&[], &[(5000, p2pkh(3))], 8), many.clone()], 8)]).unwrap();
+        let ours = sign_keyhash(t.p, 1, &coins[1..], &[TxOutSpec { value: 1300, script: p2pkh(1) }], &key, 0).unwrap();
+        assert!(t.node.chain.mempool_add(t.p, &ours, arcade_app::now() - 10).unwrap());
+        note(&t.node, t.p, &ours);
+        for vout in 0..n as u32 {
+            let coin = Utxo { outpoint: OutPoint { txid: many.txid, vout }, value: 10, script: k.clone() };
+            let theirs = sign_p2pkh(t.p, &[coin], &[TxOutSpec { value: 9, script: p2pkh(6) }], &key, 0);
+            if vout == 0 {
+                assert_eq!(crate::mempoolshare::check(&t.node, t.p, &theirs), Ok(()));
+            }
+            assert!(crate::mempoolshare::add(&t.node, t.p, &theirs));
+        }
+        // A send (tx.broadcast; a wallet send on an installed chain goes the same way) is taken.
+        let send = sign_keyhash(t.p, 1, &coins[..1], &[TxOutSpec { value: 1400, script: p2pkh(2) }], &key, 0).unwrap();
+        let sent = crate::sitesvc::broadcast(&t.node, &json!({"hex": hex::encode(&send.raw)}));
+        assert!(sent.is_ok(), "{sent:?}");
+        // The re-check drops nothing: every one of them is valid.
+        let gone = crate::mempoolshare::recheck(&t.node, t.p);
+        assert!(gone.is_empty(), "{} dropped, first {:?}", gone.len(), gone.first());
+        // As after a restart: ours is in the pool, so it is neither put back nor marked dropped.
+        forget_tried(&ours.txid);
+        let now = arcade_app::now();
+        sweep(&t.node, now);
+        sweep(&t.node, now + MISSING_FOR);
+        assert!(dropped(&t.node, t.p, |_| true).is_empty());
+        assert_eq!(t.node.chain.mempool_spender(t.p.chain_no, &coins[1].outpoint).unwrap(), Some(ours.txid));
     }
 }

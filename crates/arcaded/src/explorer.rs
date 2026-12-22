@@ -2318,7 +2318,7 @@ fn block(x: &Ctx, id: &str) -> R {
     let txs: Vec<Value> = blk.txs.iter().take(500).map(|tx| {
         json!({"txid": tx.txid.to_hex(), "coinbase": tx.is_coinbase(), "inputs": tx.inputs.len(), "outputs": tx.outputs.len(),
                "out": tx.outputs.iter().map(|o| o.value).sum::<u64>(), "size": tx.raw.len(),
-               "inscription": x.has("ord") && !tx.is_coinbase() && ord::genesis_ctype(&tx.inputs[0].script_sig, d).is_some()})
+               "inscription": x.has("ord") && !tx.is_coinbase() && tx.inputs.first().is_some_and(|i| ord::genesis_ctype(&i.script_sig, d).is_some())})
     }).collect();
     let mut v = json!({"height": rec.height, "hash": hash.to_hex(), "prev": rec.header.prev.to_hex(), "next": x.node.chain.hash_at(c, rec.height + 1).ok().flatten().filter(|_| best).map(|h| h.to_hex()),
               "time": rec.header.time, "bits": format!("{:08x}", rec.header.bits), "nonce": rec.header.nonce, "version": rec.header.version,
@@ -2450,7 +2450,7 @@ fn tx(x: &Ctx, id: &str) -> R {
         }
     }
     let out: u64 = t.outputs.iter().map(|o| o.value).sum();
-    let born = if x.has("ord") && !t.is_coinbase() { ord::genesis_ctype(&t.inputs[0].script_sig, ord::dialect(x.p)).map(|ct| String::from_utf8_lossy(&ct).into_owned()) } else { None };
+    let born = if x.has("ord") && !t.is_coinbase() { t.inputs.first().and_then(|i| ord::genesis_ctype(&i.script_sig, ord::dialect(x.p))).map(|ct| String::from_utf8_lossy(&ct).into_owned()) } else { None };
     let block = height.and_then(|h| x.node.chain.hash_at(x.c(), h).ok().flatten()).map(|b| b.to_hex());
     Ok(json!({"txid": txid.to_hex(), "height": height, "block": block, "time": time, "seen": seen, "confirmations": height.map(|h| tip(x).saturating_sub(h) + 1).unwrap_or(0),
               "coinbase": t.is_coinbase(), "size": t.raw.len(), "rbf": t.inputs.iter().any(|i| i.sequence < 0xffff_fffe),
@@ -2703,7 +2703,8 @@ fn mempool(x: &Ctx) -> R {
     let arc = crate::arcsvc::runs(x.p);
     let d = ord::dialect(x.p);
     let txs: Vec<Value> = pool.iter().filter_map(|(seen, raw)| Tx::parse_with(raw, &x.p.format).ok().map(|t| (seen, t))).map(|(seen, t)| {
-        let kind = if x.has("ord") && ord::genesis_ctype(&t.inputs[0].script_sig, d).is_some() { "inscription" }
+        // A transaction with no inputs (a Litecoin MWEB-only one in the pool) has no scriptSig to read: never an inscription.
+        let kind = if x.has("ord") && t.inputs.first().is_some_and(|i| ord::genesis_ctype(&i.script_sig, d).is_some()) { "inscription" }
             else if t.outputs.iter().any(|o| o.script_pubkey.first() == Some(&0x6a)) { "data" } else { "payment" };
         json!({"txid": t.txid.to_hex(), "seen": seen, "size": t.raw.len(), "out": t.outputs.iter().map(|o| o.value).sum::<u64>(),
                "rbf": !arc && t.inputs.iter().any(|i| i.sequence < 0xffff_fffe), "kind": kind})

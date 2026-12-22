@@ -11,10 +11,19 @@
 //! between arcades.
 //!
 //! Checks before pooling (a peer can't fill others' pools with junk): parses on that chain, not
-//! a coinbase, at most MAX_TX bytes, not already known, room in the pool (POOL_TXS, POOL_BYTES),
-//! every input spends an unspent coin or a pooled output, no input already spent in the pool, at
+//! a coinbase, at most MAX_TX bytes, not already known, every input spends an unspent coin or a
+//! pooled output, no input already spent in the pool, at
 //! most MAX_ANCESTORS waiting ancestors, inputs cover the outputs, and every input's signature
 //! verifies (arcade_wallet::verify). The pool itself still drops what blocks confirm or replace.
+//!
+//! How much a pool holds, by where a transaction comes from:
+//!   another arcade (an `mp` frame)   taken only while the pool is under POOL_TXS and POOL_BYTES (`room`);
+//!   the coin's own peers             pooled as announced; after each listen the pool is cut back to
+//!                                    PEER_POOL_TXS and PEER_POOL_BYTES, the oldest first (`trim`);
+//!   this arcade (a send, a claim, a website's or a borrower's transaction, one put back)
+//!                                    the checks above only, never refused for room, and never cut
+//!                                    while it is on the own-waiting list (ownwait).
+//! The hourly re-check (`recheck`) checks validity only: a full pool drops nothing by itself.
 
 use crate::node::Node;
 use arcade_chain::params::{by_net, ChainParams};
@@ -25,10 +34,16 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 const MAX_TX: usize = 100_000;
-/// The most transactions, and bytes, a pool takes from others (the coin's own peers and this
-/// arcade's own transactions are not held to it).
+/// The most transactions, and bytes, a pool may hold for one from another arcade to be taken
+/// (`room`, asked in `on_frame` only: the coin's own peers and this arcade's own transactions are
+/// not held to it).
 pub const POOL_TXS: u64 = 5_000;
 pub const POOL_BYTES: u64 = 20 << 20;
+/// The most a pool keeps of what the coin's own peers announce (`trim`). Ten times the room for
+/// other arcades: a few hours of Bitcoin's traffic, and more than the other coins' pools hold on
+/// a busy day. About 100 MB on the chain's drive at the most; the pool is not kept in memory.
+pub const PEER_POOL_TXS: u64 = 50_000;
+pub const PEER_POOL_BYTES: u64 = 100 << 20;
 /// Waiting ancestors a transaction from others may have (as a coin node's default limit), so
 /// a chain of children can't grow without end.
 pub const MAX_ANCESTORS: usize = 25;
@@ -235,7 +250,7 @@ pub fn on_frame(node: &Node, head: &Value) {
     }
     let Some(raw) = head["tx"].as_str().filter(|h| h.len() <= MAX_TX * 2).and_then(|h| hex::decode(h).ok()) else { return };
     let Ok(tx) = Tx::parse_with(&raw, &p.format) else { return };
-    if check(node, p, &tx).is_ok() && add(node, p, &tx) {
+    if room(node, p, &tx).is_ok() && check(node, p, &tx).is_ok() && add(node, p, &tx) {
         to_network(node, p, raw);
     }
 }
@@ -278,33 +293,83 @@ fn to_network(node: &Node, p: &'static ChainParams, raw: Vec<u8>) {
     });
 }
 
-/// Check every pooled transaction again, oldest first, as a new one is checked: one the
-/// coin's network would refuse (a bad signature, a mining reward spent too early: taken in by
-/// an arcade version without those checks, or a reward whose block a reorg moved) goes, with
-/// the transactions that spend its outputs. Returns the txids dropped and why.
+/// Check every pooled transaction again where it is, oldest first, as a new one is checked
+/// (validity only, not room): one the coin's network would refuse (a bad signature, a mining
+/// reward spent too early: taken in by an arcade version without those checks, or a reward whose
+/// block a reorg moved) goes, with the transactions that spend its outputs. Returns the txids
+/// dropped and why.
 pub fn recheck(node: &Node, p: &ChainParams) -> Vec<(String, String)> {
     let c = p.chain_no;
     let mut pooled = node.chain.mempool(c).unwrap_or_default();
     pooled.sort_by_key(|x| x.0);
     let mut dropped = Vec::new();
-    for (seen, raw) in pooled {
+    for (_, raw) in pooled {
         let Ok(tx) = Tx::parse_with(&raw, &p.format) else { continue };
-        if node.chain.mempool_remove(p, &tx.txid).ok() != Some(true) {
+        // Gone meanwhile (a block took it): nothing to check.
+        if node.chain.mempool_tx(c, &tx.txid).ok().flatten().is_none() {
             continue;
         }
-        let why = match sort(node, p, &tx) {
-            Ok(None) => None,
-            Ok(Some((n, e))) => Some(format!("input {n} can't be checked here ({e})")),
-            Err(e) => Some(e),
+        let why = match sort_as(node, p, &tx, true) {
+            Ok(None) => continue,
+            // A block confirmed it between the two reads: the block's own clean-up drops it.
+            Err(e) if e == "known" => continue,
+            Ok(Some((n, e))) => format!("input {n} can't be checked here ({e})"),
+            Err(e) => e,
         };
-        match why {
-            None => {
-                let _ = node.chain.mempool_add(p, &tx, seen);
-            }
-            Some(e) => dropped.push((tx.txid.to_hex(), e)),
+        if node.chain.mempool_remove(p, &tx.txid).ok() == Some(true) {
+            dropped.push((tx.txid.to_hex(), why));
         }
     }
     dropped
+}
+
+/// Is there room in the pool for one more from another arcade (POOL_TXS, POOL_BYTES)?
+pub fn room(node: &Node, p: &ChainParams, tx: &Tx) -> Result<(), String> {
+    let (n, bytes) = node.chain.mempool_size(p.chain_no).map_err(|e| e.to_string())?;
+    if n >= POOL_TXS || bytes + tx.raw.len() as u64 > POOL_BYTES {
+        return Err("the pool is full".into());
+    }
+    Ok(())
+}
+
+/// Cut the pool back once the coin's own peers filled it past PEER_POOL_TXS or PEER_POOL_BYTES.
+/// Returns how many went.
+pub fn trim(node: &Node, p: &'static ChainParams) -> usize {
+    trim_to(node, p, PEER_POOL_TXS, PEER_POOL_BYTES)
+}
+
+/// Past `max_txs` or `max_bytes`, the oldest go until the pool is a tenth under both (so the whole
+/// pool isn't read again at every listen). Never this arcade's own waiting transactions (ownwait),
+/// nor the pooled ones they spend from. No wallet event is written: these are other people's.
+fn trim_to(node: &Node, p: &'static ChainParams, max_txs: u64, max_bytes: u64) -> usize {
+    let c = p.chain_no;
+    let Ok((mut n, mut bytes)) = node.chain.mempool_size(c) else { return 0 };
+    if n <= max_txs && bytes <= max_bytes {
+        return 0;
+    }
+    let mut pooled: Vec<(u64, Tx)> = node.chain.mempool(c).unwrap_or_default().into_iter()
+        .filter_map(|(seen, raw)| Tx::parse_with(&raw, &p.format).ok().map(|t| (seen, t))).collect();
+    pooled.sort_by_key(|x| x.0);
+    let mut keep = crate::ownwait::waiting(node, p);
+    loop {
+        let before = keep.len();
+        for (_, t) in pooled.iter().rev().filter(|x| keep.contains(&x.1.txid)).collect::<Vec<_>>() {
+            keep.extend(t.inputs.iter().map(|i| i.prevout.txid));
+        }
+        if keep.len() == before {
+            break;
+        }
+    }
+    let mut go = Vec::new();
+    for (_, t) in pooled.iter().filter(|x| !keep.contains(&x.1.txid)) {
+        if n <= max_txs / 10 * 9 && bytes <= max_bytes / 10 * 9 {
+            break;
+        }
+        n -= 1;
+        bytes = bytes.saturating_sub(t.raw.len() as u64);
+        go.push(t.txid);
+    }
+    node.chain.mempool_remove_many(p, &go).unwrap_or(0) as usize
 }
 
 /// Whether a coin is a mining reward too young to spend at a chain height of `tip` (as the
@@ -329,7 +394,16 @@ pub fn check(node: &Node, p: &ChainParams, tx: &Tx) -> Result<(), String> {
 /// when every input checked out (fit for the pool), Ok(Some(that input)) when everything else is
 /// in order but some input couldn't be checked. Such a transaction may be passed on to the
 /// coin's own peers, whose nodes check every script (`pass_on`), but is never pooled or shared.
+///
+/// Validity only: how full the pool is doesn't count here (`room` is asked for a transaction from
+/// another arcade, in `on_frame`).
 pub fn sort(node: &Node, p: &ChainParams, tx: &Tx) -> Result<Option<(usize, arcade_wallet::verify::Refused)>, String> {
+    sort_as(node, p, tx, false)
+}
+
+/// [`sort`]; `pooled`: the transaction is in the pool already and is checked where it is (`recheck`),
+/// so being there, and holding its own coins there, is no refusal.
+fn sort_as(node: &Node, p: &ChainParams, tx: &Tx, pooled: bool) -> Result<Option<(usize, arcade_wallet::verify::Refused)>, String> {
     let c = p.chain_no;
     if tx.is_coinbase() {
         return Err("coinbase".into());
@@ -337,12 +411,8 @@ pub fn sort(node: &Node, p: &ChainParams, tx: &Tx) -> Result<Option<(usize, arca
     if tx.raw.len() > MAX_TX {
         return Err(format!("larger than {MAX_TX} bytes"));
     }
-    if node.chain.mempool_tx(c, &tx.txid).map_err(|e| e.to_string())?.is_some() || node.chain.tx_raw_tables(p, &tx.txid).map_err(|e| e.to_string())?.is_some() {
+    if (!pooled && node.chain.mempool_tx(c, &tx.txid).map_err(|e| e.to_string())?.is_some()) || node.chain.tx_raw_tables(p, &tx.txid).map_err(|e| e.to_string())?.is_some() {
         return Err("known".into());
-    }
-    let (n, bytes) = node.chain.mempool_size(c).map_err(|e| e.to_string())?;
-    if n >= POOL_TXS || bytes + tx.raw.len() as u64 > POOL_BYTES {
-        return Err("the pool is full".into());
     }
     let mut utxos = Vec::with_capacity(tx.inputs.len());
     let mut parents = Vec::new();
@@ -350,7 +420,8 @@ pub fn sort(node: &Node, p: &ChainParams, tx: &Tx) -> Result<Option<(usize, arca
     // passed on too (its parent was never checked here), not pooled.
     let mut unchecked_parent: Option<usize> = None;
     for (n, i) in tx.inputs.iter().enumerate() {
-        if node.chain.mempool_spender(c, &i.prevout).map_err(|e| e.to_string())?.is_some() || passed_spender(p, &i.prevout, &tx.txid) {
+        let other = node.chain.mempool_spender(c, &i.prevout).map_err(|e| e.to_string())?.is_some_and(|by| !(pooled && by == tx.txid));
+        if other || passed_spender(p, &i.prevout, &tx.txid) {
             return Err("spends a pooled coin twice".into());
         }
         let (value, script) = match node.chain.coin(p, &i.prevout).map_err(|e| e.to_string())? {
@@ -705,6 +776,9 @@ pub(crate) mod tests {
         assert_eq!(n, 3, "three of ~30 kB fit under 101 kvB, a fourth doesn't");
     }
 
+    /// The room check is for transactions from other arcades only (`on_frame`): a pool at POOL_TXS takes
+    /// nothing more from them, while the validity check (`check`, used for this arcade's own sends, website
+    /// sends and the re-check) doesn't count the pool.
     #[test]
     fn a_full_pool_takes_nothing_more_from_others() {
         let (t, coins) = funded();
@@ -714,7 +788,39 @@ pub(crate) mod tests {
             assert!(t.node.chain.mempool_add(t.p, &tx(&[(Hash256(h), 0)], &[(1, p2pkh(7))], 0), 1).unwrap());
         }
         let good = sign_keyhash(t.p, 1, &coins, &[TxOutSpec { value: 2800, script: p2pkh(5) }], &key(), 0).unwrap();
-        assert_eq!(check(&t.node, t.p, &good), Err("the pool is full".into()));
+        on_frame(&t.node, &json!({"t": "mp", "net": t.p.net, "tx": hex::encode(&good.raw)}));
+        assert!(t.node.chain.mempool_tx(t.p.chain_no, &good.txid).unwrap().is_none(), "from another arcade: refused");
+        assert!(t.node.tx_outbox.lock().unwrap().is_empty());
+        assert_eq!(check(&t.node, t.p, &good), Ok(()), "the validity check doesn't count the pool");
+    }
+
+    /// Past the cap for what the coin's own peers announce, the oldest go first: never this arcade's own
+    /// waiting transaction, nor the pooled one it spends from.
+    #[test]
+    fn the_peer_pool_cap_cuts_the_oldest_but_never_our_own() {
+        let (t, coins) = funded();
+        let filler = |n: u32| {
+            let mut h = [0xeeu8; 32];
+            h[..4].copy_from_slice(&n.to_le_bytes());
+            tx(&[(Hash256(h), 0)], &[(1, p2pkh(7))], 0)
+        };
+        // The two oldest: a peer's payment to us, and our own spend of it.
+        let parent = sign_keyhash(t.p, 1, &coins[1..], &[TxOutSpec { value: 1300, script: coins[1].script.clone() }], &key(), 0).unwrap();
+        let ours = tx(&[(parent.txid, 0)], &[(1200, p2pkh(4))], 1);
+        assert!(t.node.chain.mempool_add(t.p, &parent, 1).unwrap() && t.node.chain.mempool_add(t.p, &ours, 2).unwrap());
+        crate::ownwait::note(&t.node, t.p, &ours);
+        for n in 0..20 {
+            assert!(t.node.chain.mempool_add(t.p, &filler(n), 10 + n as u64).unwrap());
+        }
+        let has = |x: &Tx| t.node.chain.mempool_tx(t.p.chain_no, &x.txid).unwrap().is_some();
+        assert_eq!(trim_to(&t.node, t.p, 22, u64::MAX), 0, "at the cap: nothing goes");
+        assert_eq!(trim_to(&t.node, t.p, 10, u64::MAX), 13, "22 pooled, down to 9");
+        assert!(has(&parent) && has(&ours) && !has(&filler(12)) && has(&filler(13)));
+        assert!(t.node.chain.mempool_spender(t.p.chain_no, &filler(12).inputs[0].prevout).unwrap().is_none(), "its coin is free");
+        // The byte cap alone, set under what our two take: every other one goes, ours stay.
+        assert_eq!(trim_to(&t.node, t.p, u64::MAX, 1), 7);
+        assert!(has(&parent) && has(&ours));
+        assert_eq!(t.node.chain.mempool_size(t.p.chain_no).unwrap().0, 2);
     }
 }
 

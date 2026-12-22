@@ -417,6 +417,24 @@ pub(crate) fn tip_script(node: &Node, coin: &'static arcade_chain::params::Chain
     arcade_ledger::address::script_for_address(coin, &at).ok_or_else(|| format!("the author's address {at} doesn't read"))
 }
 
+/// `feed.tip_to`: what a tip on `target` would pay with and whom, as feed.act would do it right now (the same author
+/// lookup, the same write chain: run under the same `chain`). The window asks this before it shows a tip's card, so the
+/// card names the coin (and whether it is a real one) and the person paid: an app picks both the post and the chain.
+pub fn tip_to(node: &Node, target: &str) -> Result<Value, String> {
+    if hex::decode(target).map(|b| b.len()) != Ok(32) {
+        return Err("target is a post's txid".into());
+    }
+    let author = tip_author(node, target)?;
+    let p = crate::msgsvc::active_write_chain(node);
+    let unit = crate::explorer::unit(p);
+    if unit.is_empty() {
+        return Err(format!("{}'s coin has no name here: a tip there can't be shown, so it isn't sent", p.name));
+    }
+    // The author's key in the paying chain's own address form (the coins go to that key there).
+    let to = crate::hometag::address_on(p, &author).unwrap_or_else(|| author.clone());
+    Ok(json!({"to": to, "tag": crate::hometag::of_address(node, &author), "chain": p.key, "name": p.name, "unit": unit, "test": p.key.ends_with("test")}))
+}
+
 /// A feed act on a post or reply. Tips pay `amount` (satoshis) to the post's author in the same transaction.
 pub fn act(node: &Node, kind: &str, target: &str, text: &str, amount: u64) -> Result<Value, String> {
     let act = act_kind(kind)?;
@@ -476,4 +494,35 @@ fn lent_file(node: &Node, p: &'static arcade_chain::params::ChainParams, txid: &
         kept.remove(0);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tip_to_tests {
+    use super::*;
+    use crate::sitesvc::tests::{addr, setup};
+    use arcade_store::KeyBuf;
+
+    /// What the tip card is built from: the coin of the chain the tip is written on and the post's author. No post, or
+    /// a chain this arcade can't write to: an error, so the window shows no card and sends nothing.
+    #[test]
+    fn a_tip_names_its_coin_and_who_is_paid() {
+        let t = setup();
+        let (n, c) = (&t.node, t.p.chain_no);
+        let (post, author) = ("ab".repeat(32), addr(&t, 2));
+        let _ = n.chain.add_indexer(c, std::sync::Arc::new(m::MessageIndexer));
+        let key = KeyBuf::new().u16(c).bytes(&hex::decode(&post).unwrap()).done();
+        n.chain.store(c).write(|w| {
+            w.put(m::POST_TX, &key, b"k1")?;
+            w.put(m::POST, b"k1", json!({"txid": post, "from": author, "channel": "", "text": "hi", "h": 2}).to_string().as_bytes())
+        }).unwrap();
+        let v = tip_to(n, &post).unwrap();
+        assert_eq!((v["to"].as_str(), v["unit"].as_str(), v["chain"].as_str(), v["test"].as_bool()), (Some(author.as_str()), Some("PEPtest"), Some("peptest"), Some(true)), "{v}");
+        assert_eq!(v["name"], t.p.name);
+        // As the API runs it for `chain`: one this arcade can't write to is refused before any card.
+        let on = |k: &str| crate::msgsvc::with_write_on(n, Some(k), || tip_to(n, &post));
+        assert_eq!(on("peptest").unwrap()["unit"], "PEPtest");
+        assert!(on("doge").is_err(), "Dogecoin isn't kept or borrowed in this fixture");
+        assert!(tip_to(n, &"cd".repeat(32)).is_err(), "no such post: no author to name");
+        assert!(tip_to(n, "nonsense").is_err());
+    }
 }

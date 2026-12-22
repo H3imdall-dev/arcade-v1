@@ -293,6 +293,8 @@ why, txid}})
 ## B7. /r/owner.js → arcade.owner (60 s)
 - identity() → {ok, owner:bool, creator, holder, network}; send({kind:'coins'|'token'|'inscription', to, amount,
   propertyid, inscription, from, label, note}) → {ok, txid, request, what, fee}.
+  (Arcade V1: `amount` is digits with at most one dot, a comma is refused; `what` is the amount sent in the chain's
+  own unit, e.g. "1.5 PEPtest": docs/API.md, "What an approval card says".)
 - v1: always asks. send() files a normal request and the person sees the same approval card as arcade.send /
   POST /r/send, on every network, own page or not (the card says when the page is their own). The answer keeps the
   old shape {ok, txid, request, what, fee} after Approve; Refuse fails it with "declined". identity() is unchanged.
