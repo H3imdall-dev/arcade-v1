@@ -92,6 +92,7 @@ mod crvia;
 mod explorer;
 mod faucet;
 mod arcfaucet;
+mod opfaucet;
 mod http;
 mod importsvc;
 mod pathsvc;

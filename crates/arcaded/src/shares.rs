@@ -429,6 +429,10 @@ pub fn hold_frame(node: &Node) -> Frame {
         if let Some(sz) = crate::sizes::hold_part(node, p.net) {
             v["sz"] = sz;
         }
+        // Its operator's faucet on this chain, while it can pay a claim (crate::opfaucet).
+        if let Some(fc) = crate::opfaucet::hold_part(node, p) {
+            v["fc"] = fc;
+        }
         if let Some(w) = node.chain.rule_watch(p.chain_no).ok().flatten() {
             v["rw"] = crate::rulecheck::watch_json(&w);
         }
@@ -849,6 +853,8 @@ pub fn answer(node: &Node, link: &mut Link, h: &Value) -> Result<(), LinkError> 
             "mk" => crate::ddmarket::answer(node, &link.peer_id, arg),
             // A login on this arcade's media relay for one of the asker's players (turnsvc.rs).
             // Lent per host of the asking link (node ids cost nothing to make).
+            // A claim from this arcade's faucet for the asker's user (crate::opfaucet).
+            "fc" => crate::opfaucet::answer(node, &link.peer_id, p, arg),
             "tu" => crate::turnsvc::answer_tu(&link.peer_id, &holder_host(node, &link.peer_id).unwrap_or_else(|| format!("node {}", link.peer_id)), arg),
             _ => Err("unknown question".to_string()),
         }
@@ -933,6 +939,9 @@ pub fn on_hold(node: &Node, from: &str, h: &Value) {
             }
             if let Some(sz) = crate::sizes::clean_hold(&v["sz"]) {
                 e["sz"] = sz;
+            }
+            if let Some(fc) = crate::opfaucet::clean(&v["fc"]) {
+                e["fc"] = fc;
             }
             clean.insert(k.clone(), e);
         }

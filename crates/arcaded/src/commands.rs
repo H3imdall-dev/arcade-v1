@@ -216,6 +216,10 @@ cmds! {
     "faucet.newcomers" Read "" "New arcades waiting for their welcome (1 ARCADE, so they can claim a @handle at once), this arcade's welcome settings, whether it can send one now, and the welcomers' high scores (who welcomed each new arcade first, read from the chain).";
     "faucet.welcome" Tip "node, amount?" "Welcome a new arcade now from this wallet (\"Welcome to the arcade\"): this arcade's welcome amount, or amount (1 to 100 ARCADE, in satoshis). Refused once any arcade has welcomed it; the first payment on the chain gets the high-score point.";
     "faucet.welcome_set" Admin "auto?, amount?, day_cap?, light?, light_cap?" "Welcome new arcades automatically (on unless turned off; after a 3-minute head start for people pressing the button), the amount each gets (in satoshis: 1 to 100 ARCADE, 1 ARCADE unless set) and day_cap, how many it welcomes by itself in a day (1 to 100, 100 unless set). light: pay browser users (Arcade Browser, phone wallets) their first 1 ARCADE (off unless turned on); light_cap: how many a day (1 to 100, 10 unless set; at most 3 a day for users one arcade asked for).";
+    "faucet.offers" Read "chain?" "Faucets on the mesh (other arcades' operators offering coins of a chain, main or test) and this arcade's own: amount, how often one user may claim (every, seconds; per_day), claims left today, note, and this user's last claim from each with when they may claim again (next).";
+    "faucet.claim" Wallet "chain, node, address?" "Claim from another arcade's faucet (faucet.offers): its operator's limits count per @handle, node and address, so this arcade's operator needs a published @handle. Paid to address, or this wallet's Legacy address on the chain. txid, amount and when the next claim may be made (next).";
+    "faucet.op" Read "chain?" "This arcade's own faucets, per chain it keeps: settings, whether it is offered now (or why not: ready), what the wallet can spend, claims left and paid today, and the latest claims (who, where, how much, transaction).";
+    "faucet.op_set" Admin "chain, on?, amount?, every?, per_day?, day_cap?, keep?, note?" "Offer coins of a chain this arcade keeps as a faucet for arcade users (off until turned on): amount per claim (satoshis), every (seconds one user waits between claims: 3600 unless set, 60 to 2592000), per_day (claims per user a day, 0: only every), day_cap (claims paid in all a day: 100 unless set, up to 10000), keep (satoshis the wallet keeps on that chain), note (up to 140 characters). Main-network coins are offered as any other: they have a price.";
     // Messaging
     "msg.me" Read "" "Your messaging key, fingerprint and whether it is published.";
     "msg.stats" Public "" "How many message candidates, posts, acts and machine records the ARCADE chain holds (Pepecoin testnet's when ARCADE can't be used here).";
@@ -965,6 +969,9 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("day_cap", "integer", "A daily spending cap, in ARCADE base units."),
     ("light", "boolean", "Pay browser users (light clients) their first 1 ARCADE: on or off."),
     ("light_cap", "integer", "Browser users paid their first ARCADE in a day, 1 to 100."),
+    ("every", "integer", "Seconds one user waits between faucet claims (faucet.op_set: 60 to 2592000; 3600 unless set)."),
+    ("per_day", "integer", "Faucet claims one user may make in a UTC day (faucet.op_set: 0 to 1000; 0, only every limits them)."),
+    ("keep", "integer|string", "Satoshis the wallet keeps for itself on a chain: no faucet claim is paid below it."),
     ("descriptor", "string", "An output descriptor with its checksum (sh/wsh/sh(wsh(sortedmulti(...))))."),
     ("lenders", "boolean", "Also ask a lender of a borrowed chain (slower)."),
     ("place", "integer", "A place in a list, from 0 (a multisig vault's co-signer keys)."),
@@ -1222,7 +1229,7 @@ const DANGER: &[&str] = &[
     "account.switch", "chains.move", "chains.compact", "update.now", "update.set", "folder.write", "swap.place", "swap.take",
     "swap.release", "swap.letgo", "trade.open", "trade.fill", "trade.leg", "apps.publish", "multisig.finalize", "wallet.approve",
     "wallet.paths_set", "wallet.other_paths_move", "id.sign_decide", "id.answer", "fog.keep", "screening.set", "chains.default_set",
-    "multisig.sign", "multisig.share", "swap.quote", "swap.told", "faucet.welcome_set", "mesh.relay_set",
+    "multisig.sign", "multisig.share", "swap.quote", "swap.told", "faucet.welcome_set", "faucet.op_set", "mesh.relay_set",
 ];
 /// Commands whose `amount` is the chain's own coin in satoshis (rpc.help's schema "coin": the Terminal and `arcade` take
 /// it as 1.5PEP too, the ticker matching the chain).

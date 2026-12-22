@@ -490,6 +490,7 @@ async function refreshOptions() {
   refreshDisk();
   refreshRelay();
   refreshWelcomeOpts();
+  refreshFaucetOpts();
   refreshSysinfo();
   refreshChainOpts();
   const u = await api("update.status");
@@ -596,3 +597,61 @@ $("o-link-show").addEventListener("click", () => { WEBUI.shown = !WEBUI.shown; r
   document.querySelector('nav button[data-tab="options"]')?.addEventListener("click", fill);
   fill();
 })();
+
+// Faucets this arcade offers (faucet.op / faucet.op_set, crate::opfaucet): per coin it keeps, off until turned on.
+const FC = { rows: [], drawn: "" };
+function fcRow() { return FC.rows.find((r) => r.chain === $("o-fc-chain").value) || FC.rows[0]; }
+function fcCoins(sat) { return (sat / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8, useGrouping: false }); }
+async function refreshFaucetOpts() {
+  const r = await api("faucet.op").catch(() => null);
+  if (!r) return;
+  FC.rows = r.chains || [];
+  const sel = $("o-fc-chain");
+  const sig = FC.rows.map((x) => x.chain).join(",");
+  if (sig !== FC.drawn && document.activeElement !== sel) {
+    const was = sel.value;
+    sel.replaceChildren(...FC.rows.map((x) => h("option", { value: x.chain }, `${x.name}${x.settings.on ? " · on" : ""}`)));
+    if (FC.rows.some((x) => x.chain === was)) sel.value = was;
+    else { const on = FC.rows.find((x) => x.settings.on) || FC.rows.find((x) => x.test) || FC.rows[0]; if (on) sel.value = on.chain; }
+    FC.drawn = sig;
+  }
+  drawFaucetOpts(false);
+}
+function drawFaucetOpts(fill) {
+  const x = fcRow(); if (!x) return;
+  const c = x.settings;
+  for (const u of document.querySelectorAll(".o-fc-unit")) u.textContent = x.unit;
+  const editing = ["o-fc-on", "o-fc-amount", "o-fc-every", "o-fc-every-unit", "o-fc-perday", "o-fc-daycap", "o-fc-keep", "o-fc-note"].some((id) => document.activeElement === $(id));
+  if (fill || !editing) {
+    $("o-fc-on").checked = !!c.on;
+    $("o-fc-amount").value = c.amount ? fcCoins(c.amount) : "";
+    const unit = c.every % 86400 === 0 ? 86400 : c.every % 3600 === 0 ? 3600 : 60;
+    $("o-fc-every-unit").value = String(unit); $("o-fc-every").value = c.every / unit;
+    $("o-fc-perday").value = c.per_day; $("o-fc-daycap").value = c.day_cap;
+    $("o-fc-keep").value = c.keep ? fcCoins(c.keep) : "0";
+    $("o-fc-note").value = c.note || "";
+  }
+  const state = x.offered ? `offered on the mesh · ${x.left_today} claims left today · ${x.paid_today} paid today · ${fcCoins(x.spendable)} ${x.unit} to pay from`
+    : c.on ? `on, not offered now: ${x.ready === true ? "the wallet can't pay a claim (amount, fee and what it keeps)" : x.ready}`
+    : `off · ${fcCoins(x.spendable)} ${x.unit} in this wallet`;
+  $("o-fc-state").textContent = state;
+  $("o-fc-main").hidden = !!x.test;
+  $("o-fc-main").textContent = x.test ? "" : `This is main-network ${x.name}: every claim pays coins that have a price. Give only what you are glad to give away, and keep the limits tight (a @handle costs little, so one person can hold several).`;
+  $("o-fc-recent").replaceChildren(...(x.recent || []).slice(0, 10).map((p) =>
+    h("li", {}, `${new Date(p.at * 1000).toLocaleString()} · @${p.tag} · ${fcCoins(p.amount)} ${x.unit} to `, h("code", {}, p.address), ` · ${p.txid.slice(0, 12)}…`)));
+}
+$("o-fc-chain").addEventListener("change", () => { drawFaucetOpts(true); say("o-fc-msg", ""); });
+$("o-fc-save").addEventListener("click", async () => {
+  const x = fcRow(); if (!x) return;
+  const sat = (id) => Math.round(Number($(id).value || 0) * 1e8);
+  const every = Math.round(Number($("o-fc-every").value || 0) * Number($("o-fc-every-unit").value));
+  const on = $("o-fc-on").checked;
+  if (on && !x.test && !x.settings.on && !confirm(`Offer main-network ${x.name} as a faucet? Each claim pays ${$("o-fc-amount").value} ${x.unit} from this wallet.`)) return;
+  try {
+    const r = await api("faucet.op_set", { chain: x.chain, on, amount: sat("o-fc-amount") || null, every, per_day: Math.round(Number($("o-fc-perday").value || 0)),
+      day_cap: Math.round(Number($("o-fc-daycap").value || 0)) || null, keep: sat("o-fc-keep"), note: $("o-fc-note").value });
+    const c = r.settings;
+    say("o-fc-msg", c.on ? `${x.name} faucet on: ${fcCoins(c.amount)} ${x.unit} a claim, one per user every ${c.every % 3600 ? Math.ceil(c.every / 60) + " minutes" : c.every / 3600 + " hour" + (c.every === 3600 ? "" : "s")}, at most ${c.day_cap} a day.` : `${x.name} faucet off.`);
+  } catch (e) { say("o-fc-msg", e.message, true); }
+  FC.drawn = ""; await refreshFaucetOpts(); drawFaucetOpts(true);
+});
