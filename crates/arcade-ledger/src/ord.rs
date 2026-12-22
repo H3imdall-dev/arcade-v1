@@ -2037,7 +2037,8 @@ pub fn location(db: &ChainDb, p: &ChainParams, id: &str) -> Option<(arcade_chain
 /// one, so it must not seal, offer or judge ord segments there until its ord index is rebuilt from the height.
 pub fn packed_rows_ok(db: &ChainDb, p: &ChainParams, last: u64) -> bool {
     let Some(h) = crate::ordpack::packs_from(p) else { return true };
-    if last < h as u64 {
+    // Nothing is read below the index's first block, so an index that hasn't reached it lacks no mark.
+    if last < h.max(ord_start(p).unwrap_or(0)) as u64 {
         return true;
     }
     let c = p.chain_no;
@@ -2103,6 +2104,7 @@ mod tests {
             };
             assert_eq!(marked(first), Some(from.to_be_bytes().to_vec()), "{key}");
             assert_eq!((marked(first - 1), marked(first + 1)), (None, None), "{key}");
+            assert!(packed_rows_ok(&db, p, first as u64 - 1), "{key}: nothing read yet");
             assert!(!packed_rows_ok(&db, p, first as u64), "{key}: not marked yet");
             db.store(p.chain_no).write(|w| w.put(STATE, &k(p.chain_no, crate::ordpack::MARKER), &marked(first).unwrap())).unwrap();
             assert!(packed_rows_ok(&db, p, first as u64), "{key}");
