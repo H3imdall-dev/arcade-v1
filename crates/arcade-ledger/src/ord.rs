@@ -467,11 +467,13 @@ impl OrdIndexer {
         ix
     }
 
-    /// The block packs (crate::ordpack) start at marks the index as recording them (crate::ordpack::MARKER), in its
-    /// own journal: scriptSig ord and Bitcoin-kind ord alike.
+    /// The first block read with packs (crate::ordpack) marks the index as recording them (crate::ordpack::MARKER, the
+    /// pack height), in its own journal: scriptSig ord and Bitcoin-kind ord alike. That is the pack height, or the
+    /// index's first block on a chain whose packs start below it (Litecoin, Bitcoin, Junkcoin).
     fn mark_packs(&self, l: &Logged, p: &ChainParams, height: u32) -> Result<()> {
-        if self.packs_from.or_else(|| crate::ordpack::packs_from(p)) == Some(height) {
-            l.put(STATE, &k(p.chain_no, crate::ordpack::MARKER), &height.to_be_bytes())?;
+        let Some(from) = self.packs_from.or_else(|| crate::ordpack::packs_from(p)) else { return Ok(()) };
+        if height == from.max(ord_start(p).unwrap_or(0)) {
+            l.put(STATE, &k(p.chain_no, crate::ordpack::MARKER), &from.to_be_bytes())?;
         }
         Ok(())
     }
@@ -2030,7 +2032,7 @@ pub fn location(db: &ChainDb, p: &ChainParams, id: &str) -> Option<(arcade_chain
 
 /// Whether this arcade's ord rows up to height `last` are in the form the chain's schedule says
 /// (crate::ordpack::PACKS_FROM): always below the pack height; from it, only when the index recorded packs from
-/// that very height ([`crate::ordpack::MARKER`]). An index an older release carried past the height holds
+/// that very height, or from its first block above it ([`crate::ordpack::MARKER`]). An index an older release carried past the height holds
 /// per-inscription rows there; it answers right, but its journals from the height differ from every packed
 /// one, so it must not seal, offer or judge ord segments there until its ord index is rebuilt from the height.
 pub fn packed_rows_ok(db: &ChainDb, p: &ChainParams, last: u64) -> bool {
@@ -2076,6 +2078,36 @@ pub fn held_by(db: &ChainDb, p: &ChainParams, script: &[u8]) -> Result<Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every chain with packs marks its index at the first packed block that index reads, with the pack height: the
+    /// height itself, or the index's first block where packs start below it (a Junkcoin index made with packs from
+    /// its first block said "made before ord packs", 2026-12-21). An index marked so may seal; no other block marks.
+    #[test]
+    fn a_fresh_index_is_marked_on_every_chain_with_packs() {
+        for (key, from) in crate::ordpack::PACKS_FROM {
+            let p = arcade_chain::params::by_key(key).unwrap();
+            let first = (*from).max(ord_start(p).unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+            db.add_indexer(p.chain_no, std::sync::Arc::new(OrdIndexer::new(&[]))).unwrap();
+            let ix = OrdIndexer::new(&[]);
+            let marked = |h: u32| {
+                db.store(p.chain_no)
+                    .read(|r| {
+                        let over = arcade_chaindb::undo::Overlay::new();
+                        let l = Logged::over(r, &over);
+                        ix.mark_packs(&l, p, h)?;
+                        l.get(STATE, &k(p.chain_no, crate::ordpack::MARKER))
+                    })
+                    .unwrap()
+            };
+            assert_eq!(marked(first), Some(from.to_be_bytes().to_vec()), "{key}");
+            assert_eq!((marked(first - 1), marked(first + 1)), (None, None), "{key}");
+            assert!(!packed_rows_ok(&db, p, first as u64), "{key}: not marked yet");
+            db.store(p.chain_no).write(|w| w.put(STATE, &k(p.chain_no, crate::ordpack::MARKER), &marked(first).unwrap())).unwrap();
+            assert!(packed_rows_ok(&db, p, first as u64), "{key}");
+        }
+    }
 
     fn push(v: &[u8]) -> Vec<u8> {
         let mut s = vec![v.len() as u8];

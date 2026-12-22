@@ -83,7 +83,8 @@ pub const PACK_MIN: usize = 1_000;
 pub const PACKS_FROM: &[(&str, u32)] = arcade_chain::params::ORD_PACKS_FROM;
 
 /// The `ord.v1.state` row that says this index recorded packs from the chain's height (its value: that height,
-/// u32 BE). It is written by the block at that height, so an index an older release carried past the height
+/// u32 BE). It is written by the block at that height (by the index's first block where packs start below it:
+/// Litecoin, Bitcoin, Junkcoin), so an index an older release carried past the height
 /// (per-inscription rows there) has none: [`crate::ord::packed_rows_ok`] tells, and such an arcade seals no ord
 /// segment from the height until it rebuilds its ord index from there (review of #91, point 5).
 pub const MARKER: &[u8] = b"packs";

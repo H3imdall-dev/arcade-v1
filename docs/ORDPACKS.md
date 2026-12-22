@@ -124,7 +124,8 @@ Rows before that height are unchanged, so segments already sealed stay valid.
   5,780,000; every arcade that had the index when packs were released) still answers right after it
   updates: its loose rows form packs the next time their coin moves. But its rows and journals from
   5,780,000 to its update are one per inscription where every packed index has packs, so:
-  - The block at the pack height writes a marker (`ord.v1.state` `packs`); an index carried past the
+  - The block at the pack height (the index's first block where packs start below it: Litecoin, Bitcoin,
+    Junkcoin) writes a marker (`ord.v1.state` `packs`); an index carried past the
     height by an older release has none (`ord::packed_rows_ok`).
   - Without the marker the arcade makes no root of an ord segment from the height
     (`arcseg::root_of`): it neither seals, offers nor checks those segments.
