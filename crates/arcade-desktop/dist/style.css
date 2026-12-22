@@ -857,6 +857,8 @@ details.adv > summary small { font-weight: 400; margin-left: 6px; }
 .insc-n { width: 22px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
 .insc-fname { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .insc-x { padding: 2px 9px; }
+.insc-move { display: flex; gap: 4px; margin-left: auto; }
+.insc-move + .insc-x { margin-left: 0; }
 .insc-two { display: flex; gap: 16px; align-items: end; flex-wrap: wrap; }
 .insc-two label { display: grid; gap: 4px; }
 .insc-name-row { display: flex; gap: 6px; align-items: center; }

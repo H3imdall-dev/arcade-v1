@@ -92,12 +92,46 @@ const INSC = (() => {
     glb: "model/gltf-binary", gltf: "model/gltf+json", pdf: "application/pdf" };
   const typeOf = (name, browser) => TYPES[(name.includes(".") ? name.split(".").pop() : "").toLowerCase()] || browser || "application/octet-stream";
   const num = (name) => { const m = name.match(/\d+/); return m ? Number(m[0]) : null; };
+  // A five-digit number at the start or the end of a name (its ending aside): 00001-box.png, character-crate-00040.html.
+  const five = (name) => {
+    const b = String(name).replace(/\.[^.]*$/, "");
+    const m = b.match(/^(\d{5})(?!\d)/) || b.match(/(?<!\d)(\d{5})$/);
+    return m ? Number(m[1]) : null;
+  };
 
-  // Number order when every name has a number (1, 2, 10), else the order they were added.
+  // Files with a five-digit number always go first, lowest number first; the others after them, in the list's order
+  // (moved with ↑ ↓; a batch whose names all have a number comes in in number order).
   function ordered() {
-    const f = st.files.slice();
-    if (f.length > 1 && f.every((x) => num(x.name) !== null)) f.sort((a, b) => num(a.name) - num(b.name) || a.added - b.added);
-    return f;
+    const n = st.files.filter((x) => five(x.name) !== null).sort((a, b) => five(a.name) - five(b.name) || a.added - b.added);
+    return n.concat(st.files.filter((x) => five(x.name) === null));
+  }
+
+  // What stops numbered files going out: a number missing between the lowest and the highest, or one used twice.
+  function numberGaps() {
+    const ns = st.files.map((x) => five(x.name)).filter((x) => x !== null).sort((a, b) => a - b);
+    if (!ns.length) return null;
+    const pad = (x) => String(x).padStart(5, "0");
+    const twice = [...new Set(ns.filter((x, i) => i && ns[i - 1] === x))];
+    const missing = [];
+    for (let i = 1; i < ns.length && missing.length < 21; i++) for (let x = ns[i - 1] + 1; x < ns[i] && missing.length < 21; x++) missing.push(x);
+    const range = `${pad(ns[0])} to ${pad(ns[ns.length - 1])}`;
+    if (!twice.length && !missing.length) return { ok: true, range };
+    const parts = [];
+    if (missing.length) parts.push(`missing ${missing.slice(0, 20).map(pad).join(", ")}${missing.length > 20 ? "…" : ""}`);
+    if (twice.length) parts.push(`more than one file numbered ${twice.slice(0, 20).map(pad).join(", ")}`);
+    return { ok: false, range, why: `The numbered files go out in order, ${range}, with none skipped: ${parts.join("; ")}. Add or remove files so every number is there once.` };
+  }
+
+  // ↑ ↓ for a file without a five-digit number: it changes places with the next such file up or down.
+  function moveFile(f, d) {
+    const free = st.files.filter((x) => five(x.name) === null);
+    const i = free.indexOf(f), j = i + d;
+    if (i < 0 || j < 0 || j >= free.length) return;
+    [free[i], free[j]] = [free[j], free[i]];
+    st.files = st.files.filter((x) => five(x.name) !== null).concat(free);
+    st.confirm = false;
+    drawFiles();
+    price();
   }
 
   function build() {
@@ -2036,6 +2070,8 @@ const INSC = (() => {
 
   async function add(list) {
     const files = Array.from(list || []);
+    // (A batch whose names all have a number comes in in number order: 1, 2, 10.)
+    if (files.length > 1 && files.every((x) => num(x.name) !== null)) files.sort((a, b) => num(a.name) - num(b.name));
     const MAX = await loadMax(st.chain);
     for (const f of files) {
       if (f.size > MAX) { say("insc-msg", `${f.name} is ${f.size.toLocaleString()} bytes: at most ${MAX.toLocaleString()} a file.`, true); continue; }
@@ -2055,10 +2091,17 @@ const INSC = (() => {
     if (!box) return;
     const card = $("insc-send");
     if (card) card.hidden = !st.files.length;
-    box.replaceChildren(...ordered().map((f, i) => h("div", { class: "insc-file" },
+    const free = st.files.filter((x) => five(x.name) === null);
+    const g = numberGaps();
+    box.replaceChildren(
+      g ? h("p", { class: g.ok ? "insc-hint" : "note warn" }, g.ok ? `Numbered files go out in number order, ${g.range}; the rest after them, in the order shown (↑ ↓ to move them).` : g.why) : "",
+      ...ordered().map((f, i) => h("div", { class: "insc-file" },
       h("span", { class: "insc-n" }, String(i + 1)),
       f.pic ? h("img", { src: f.pic, alt: "" }) : h("span", { class: "insc-tile" }, (f.type.split("/")[1] || "file").slice(0, 5)),
-      h("div", { class: "insc-fname" }, h("div", {}, f.name), h("div", { class: "insc-hint" }, `${f.bytes.length.toLocaleString()} bytes · ${f.type}`)),
+      h("div", { class: "insc-fname" }, h("div", {}, f.name), h("div", { class: "insc-hint" }, `${f.bytes.length.toLocaleString()} bytes · ${f.type}${five(f.name) !== null ? ` · number ${String(five(f.name)).padStart(5, "0")}` : ""}`)),
+      five(f.name) === null && free.length > 1 ? h("span", { class: "insc-move" },
+        h("button", { class: "insc-x", title: "Move up", disabled: free.indexOf(f) === 0, onclick: () => moveFile(f, -1) }, "↑"),
+        h("button", { class: "insc-x", title: "Move down", disabled: free.indexOf(f) === free.length - 1, onclick: () => moveFile(f, 1) }, "↓")) : "",
       h("button", { class: "insc-x", title: "Remove", onclick: () => { st.files = st.files.filter((x) => x !== f); st.confirm = false; drawFiles(); price(); } }, "×"))));
   }
 
@@ -2095,6 +2138,7 @@ const INSC = (() => {
       const short = !!f && f.all && f.sum < total;
       const unsure = !!f && !f.all && f.sum < total;
       const real = realCoins(st.chain), testKey = st.chain + "test";
+      const gaps = numberGaps(), gapped = !!gaps && !gaps.ok;
       box.replaceChildren(
         h("div", { class: "k" }, "Review"),
         real ? h("p", { class: "note warn" }, h("strong", {}, `${pickedName()} is a mainnet: this spends real ${unit(st.chain)}, and the inscription is permanent.`),
@@ -2109,12 +2153,14 @@ const INSC = (() => {
           ? h("div", { class: "row" },
               h("button", { class: "primary", onclick: go }, `Yes, inscribe ${qs.length} file${qs.length === 1 ? "" : "s"} on ${pickedName()} for ${coins(total, st.chain)}${real ? " (real coins)" : ""}`),
               h("button", { onclick: () => { st.confirm = false; price(); } }, "Not now"))
-          : h("div", { class: "row" }, h("button", { class: "primary", disabled: short || st.running, onclick: () => { st.confirm = true; price(); } }, st.running ? "Inscribing…" : "Inscribe")));
+          : h("div", { class: "row" }, h("button", { class: "primary", disabled: short || st.running || gapped, onclick: () => { st.confirm = true; price(); } }, st.running ? "Inscribing…" : gapped ? "Fix the numbers first" : "Inscribe")));
     } catch (e) { box.replaceChildren(h("p", { class: "msg bad" }, e.message)); }
   }
 
   // One file after another: the next once a block holds the one before's commit.
   async function go() {
+    const gaps = numberGaps();
+    if (gaps && !gaps.ok) { st.confirm = false; price(); return say("insc-msg", gaps.why, true); }
     const to = st.toAddr;
     st.queue.push(...ordered().map((f) => ({ ...f, chain: st.chain, to })));
     st.files = []; st.confirm = false;
