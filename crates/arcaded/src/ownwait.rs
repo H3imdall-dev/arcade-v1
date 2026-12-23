@@ -207,7 +207,17 @@ pub(crate) enum Where {
 
 pub(crate) fn where_is(node: &Node, p: &'static ChainParams, tx: &Tx) -> Where {
     if crate::borrow::is_borrowed(p.key) {
-        return if crate::borrow::pooled(p, &tx.txid) { Where::Pool } else if crate::borrow::mined(node, p, tx) { Where::Block } else { Where::Neither };
+        // (A block's, first: a mined one put back in the pool here waited there for ever. One waiting a while is
+        // asked of a lender, its block checked against our headers.)
+        let long = crate::borrow::pooled_for(p, &tx.txid).is_some_and(|s| s >= crate::borrow::WAITED_BEFORE_ASKING);
+        return if crate::borrow::known_mined(p, &tx.txid) || crate::borrow::mined(node, p, tx) || (long && crate::borrow::checked_mined(node, p, &tx.txid)) {
+            crate::borrow::note_mined(p, &tx.txid);
+            Where::Block
+        } else if crate::borrow::pooled(p, &tx.txid) {
+            Where::Pool
+        } else {
+            Where::Neither
+        };
     }
     let pooled = if crate::arcsvc::runs(p) { crate::arcsvc::pooled(&tx.txid) } else { node.chain.mempool_tx(p.chain_no, &tx.txid).ok().flatten().is_some() };
     if pooled {
@@ -235,6 +245,12 @@ fn put_back(node: &Node, p: &'static ChainParams, tx: &Tx) -> Option<bool> {
         }
         return Some(match crate::borrow::broadcast_tx(node, p, tx) {
             Ok(_) => true,
+            // In a block already, as a lender says and its block shows: not waiting (where_is says Block from now on).
+            // Said but not shown: not put back either (it isn't in their pool).
+            Err((_, answers)) if crate::borrow::says_mined(&answers) => {
+                crate::borrow::checked_mined(node, p, &tx.txid);
+                false
+            }
             // A lender's node still holds it: it waits here again.
             Err((_, answers)) if answers.to_string().contains("already") => {
                 crate::borrow::keep_waiting(p, tx);
@@ -289,6 +305,8 @@ pub fn sweep(node: &Node, now: u64) -> usize {
                         if taken {
                             back += 1;
                             w = Where::Pool;
+                        } else {
+                            w = where_is(node, p, &tx);
                         }
                     }
                     None => continue, // asked again next round
@@ -408,6 +426,7 @@ fn rebroadcast(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<&'static
         }
         return match crate::borrow::broadcast_tx(node, p, tx) {
             Ok(_) => Ok("lenders"),
+            Err((_, answers)) if crate::borrow::says_mined(&answers) && crate::borrow::checked_mined(node, p, &tx.txid) => Ok("in_block"),
             // A lender's node still holds it: it waits here again.
             Err((_, answers)) if answers.to_string().to_ascii_lowercase().contains("already") => {
                 crate::borrow::keep_waiting(p, tx);
@@ -549,6 +568,29 @@ mod tests {
         t.node.chain.connect_blocks(t.p, &[block(tip.hash, vec![tx(&[], &[(5000, p2pkh(3))], 12), ours.clone()], 12)]).unwrap();
         sweep(&t.node, now + 1);
         assert!(remembered(&t.node).is_empty());
+    }
+
+    /// Borrowed: a lender's "already in block chain" is a block, not a wait ("already known" still waits); a mined one
+    /// put back is out of the pool, isn't put back again, and its change isn't listed as unconfirmed.
+    #[test]
+    fn a_borrowed_transaction_a_lender_says_is_mined_stops_waiting() {
+        let said = |e: &str| json!([{"error": e}]);
+        assert!(crate::borrow::says_mined(&said("transaction already in block chain (code -27)")));
+        assert!(crate::borrow::says_mined(&said("Transaction outputs already in utxo set")));
+        assert!(!crate::borrow::says_mined(&said("txn-already-known")));
+        assert!(!crate::borrow::says_mined(&said("txn-already-in-mempool")));
+        assert!(!crate::borrow::says_mined(&said("bad-txns-inputs-missingorspent")));
+
+        let p = arcade_chain::params::by_key("dogetest").expect("dogetest");
+        let raw = |n: u8| Tx { txid: Hash256([n; 32]), ..tx(&[], &[(900, p2pkh(n))], n as u32) };
+        let t = raw(0xd1);
+        crate::borrow::keep_waiting(p, &t);
+        assert!(crate::borrow::pooled(p, &t.txid));
+        crate::borrow::note_mined(p, &t.txid);
+        assert!(!crate::borrow::pooled(p, &t.txid), "out of the pool");
+        crate::borrow::keep_waiting(p, &t);
+        assert!(!crate::borrow::pooled(p, &t.txid), "never put back");
+        assert!(crate::borrow::waiting_to(p, &p2pkh(0xd1)).is_empty(), "its change isn't listed as unconfirmed");
     }
 
     /// Which way a send leaves: the ARCADE chain its own way, anything borrowed through the lenders (the home chain
