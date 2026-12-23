@@ -2191,18 +2191,17 @@ const INSC = (() => {
   async function run() {
     if (st.running) return;
     st.running = true;
-    let last = null, lastFast = false;
+    let last = null;
     try {
       while (st.queue.length) {
         if (last) {
-          // Wait for a block to hold the last file's first transaction. A small text inscription (a DRC-20 op, a name)
-          // that is all out lets the next one start at once: the arcade's queue holds back any transaction past the
-          // network's row of 25 waiting, and the coins the last one spent are already in the pool.
+          // Wait until the last file's first transaction (its commit) is out: the next one pays from its change, so a
+          // run's files are one row in this order, as the Arcade Browser sends them. The network takes 25 waiting in
+          // a row: the arcade refuses a commit past that ("after the next block"), and it is tried again below.
           for (;;) {
             const s = await api("ord.inscribe_status", { id: last }).catch(() => null);
-            if (!s || s.state === "stopped" || s.state === "refused" || Number(s.in_blocks || 0) >= 1 || s.state === "confirmed") break;
-            if (lastFast && st.queue[0] && st.queue[0].fast && s.state === "sent") break;
-            await new Promise((r) => setTimeout(r, 20000));
+            if (!s || s.state === "stopped" || s.state === "refused" || Number(s.sent || 0) >= 1 || Number(s.in_blocks || 0) >= 1 || s.state === "confirmed") break;
+            await new Promise((r) => setTimeout(r, 3000));
           }
         }
         const f = st.queue[0];
@@ -2231,13 +2230,14 @@ const INSC = (() => {
         try {
           const r = await api("ord.inscribe", { chain: f.chain, data: f.data, encoding: "base64", contenttype: f.type, to: f.to || undefined, name: f.name, nonce: f.nonce || undefined, client_ref: f.nonce || undefined });
           last = r.id;
-          lastFast = !!f.fast;
           if (f.claim) claimsSent.add(claimKey(f.chain, f.claim));
           if (f.pic) { st.pics.set(r.id, f.pic); keepPic(r.id, f.pic); }
           st.queue.shift();
         } catch (e) {
-          say("insc-msg", `${f.name}: ${e.message} (trying again in a minute)`, true);
-          await new Promise((r) => setTimeout(r, 60000));
+          // The row is full (24 of this wallet's waiting): the rest go after the next block, not an error.
+          const full = /waiting in a row/.test(e.message);
+          say("insc-msg", full ? `${st.queue.length} file${st.queue.length === 1 ? "" : "s"} wait for the next block (24 of this wallet's transactions are waiting in a row); they go on by themselves.` : `${f.name}: ${e.message} (trying again in a minute)`, !full);
+          await new Promise((r) => setTimeout(r, full ? 20000 : 60000));
         }
         if (st.view !== "inscribe") refresh();
       }
