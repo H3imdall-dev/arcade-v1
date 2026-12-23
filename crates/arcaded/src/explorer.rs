@@ -795,6 +795,35 @@ fn blocks_page(node: &Node, req: &Value, img_links: bool) -> R {
               "next": next, "chain": p.key, "as_of": as_of, "source": source}))
 }
 
+/// The pictures a list links to /content/ (unique, at most crate::screening::AHEAD_MAX), in list order.
+fn ahead_ids(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    ahead_ids_into(v, &mut out);
+    out
+}
+
+fn ahead_ids_into(v: &Value, out: &mut Vec<String>) {
+    if out.len() >= crate::screening::AHEAD_MAX {
+        return;
+    }
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| ahead_ids_into(x, out)),
+        Value::Object(o) => {
+            // A map's missing key is no Null (indexing one panics): read with get.
+            let c = o.get("content");
+            if c.and_then(|c| c.get("kind")).is_some_and(|k| k == "image") {
+                if let Some(id) = c.and_then(|c| c.get("src")).and_then(|s| s.as_str()).and_then(|s| s.strip_prefix("/content/")) {
+                    if !out.iter().any(|x| x == id) {
+                        out.push(id.to_string());
+                    }
+                }
+            }
+            o.values().for_each(|x| ahead_ids_into(x, out));
+        }
+        _ => {}
+    }
+}
+
 /// A list's pictures (as [`link_previews`] linked them, kept here) checked by this arcade's screening before the
 /// page asks for each (crate::screening::ahead): a page of 36 is then checked side by side, not as the browser
 /// happens to ask for them six at a time. The newest list goes first (one turned past is not looked at).
@@ -802,27 +831,7 @@ fn check_ahead(node: &Node, v: &Value) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static BUSY: AtomicBool = AtomicBool::new(false);
     static NEXT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    fn ids(v: &Value, out: &mut Vec<String>) {
-        if out.len() >= crate::screening::AHEAD_MAX {
-            return;
-        }
-        match v {
-            Value::Array(a) => a.iter().for_each(|x| ids(x, out)),
-            Value::Object(o) => {
-                if o["content"]["kind"] == "image" {
-                    if let Some(id) = o["content"]["src"].as_str().and_then(|s| s.strip_prefix("/content/")) {
-                        if !out.iter().any(|x| x == id) {
-                            out.push(id.to_string());
-                        }
-                    }
-                }
-                o.values().for_each(|x| ids(x, out));
-            }
-            _ => {}
-        }
-    }
-    let mut list = Vec::new();
-    ids(v, &mut list);
+    let mut list = ahead_ids(v);
     let Some(node) = node.try_arc().filter(|_| !list.is_empty()) else { return };
     list.reverse();
     *NEXT.lock().unwrap() = list;
@@ -3346,6 +3355,13 @@ fn every_index_read_names_its_index() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ahead_ids_skip_items_without_content() {
+        let v = json!({"items": [{"id": "a"}, {"content": {"kind": "image", "src": "/content/x1i0"}}, {"content": "text"},
+            {"content": {"kind": "html", "src": "/content/x2i0"}}, {"content": {"kind": "image", "src": "/content/x1i0"}}, 7]});
+        assert_eq!(ahead_ids(&v), vec!["x1i0".to_string()]);
+    }
+
     /// #143: on ARCADE testnet an address's names come from inscnames (no ord index there), shaped as claims_of's rows:
     /// only the names it holds now, by name, ids the ord way.
     #[test]
@@ -3698,4 +3714,5 @@ mod op_return_tests {
         // Not an OP_RETURN script at all.
         assert_eq!(op_return_view(&[0x76, 0xa9]).0, None);
     }
+
 }
