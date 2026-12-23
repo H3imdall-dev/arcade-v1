@@ -57,6 +57,7 @@ mod arcparent;
 mod arcrace;
 mod arcsvc;
 mod borrow;
+mod monosord;
 mod balknown;
 mod appsvc;
 mod foldersvc;

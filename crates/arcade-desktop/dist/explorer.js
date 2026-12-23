@@ -463,7 +463,7 @@
       render();
     } }, `Show older (looked down to #${fmt(oldNext)})`)) : h("p", { class: "x-note" }, "That's all of them.");
     return sect(`${label} · ${fmt(oldAcc.length)} found so far, newest first`, null, h("div", {}, typeChips(),
-      h("p", { class: "x-note" }, "Answered by an arcade on an older version, which can't count them by type; it looks back a part at a time."),
+      r._mesh?.monos ? monosNote(r._mesh) : h("p", { class: "x-note" }, "Answered by an arcade on an older version, which can't count them by type; it looks back a part at a time."),
       oldAcc.length ? insGrid(oldAcc) : h("div", { class: "x-empty" }, oldNext != null ? "None in the newest ones looked at yet." : "None."), more));
   }
   async function vInscriptions() {
@@ -483,7 +483,7 @@
     }
     const r = await xapi("explorer.inscriptions", { chain: chain.key, before: Math.max(0, total - (page - 1) * size), n: size, ...(await imgArgs()) });
     const toPage = (num) => Math.floor((total - 1 - num) / size) + 1;
-    return sect(`Inscriptions · ${fmt(total)}`, null, h("div", {}, typeChips(), pager(total, size, page, "inscriptions", "inscription #", toPage), insGrid(r.items), pager(total, size, page, "inscriptions", "inscription #", toPage)));
+    return sect(`Inscriptions · ${fmt(total)}`, null, h("div", {}, typeChips(), monosNote(r._mesh), pager(total, size, page, "inscriptions", "inscription #", toPage), insGrid(r.items), pager(total, size, page, "inscriptions", "inscription #", toPage)));
   }
   async function vTokens() {
     // Dogecoin with only the Dunes index: Tokens is its dunes.
@@ -717,7 +717,7 @@
         a.tokens.map((t) => ({ go: () => go("token", t.tick), cells: [[h("b", {}, t.tick)], [units(t.overall, t.dec), 1], [units(t.transferable, t.dec), 1]] })))) : "",
       a.dunes && a.dunes.length ? h("div", {}, h("h2", { class: "x-h2" }, "Dunes"), table([["Dune"], ["Id"], ["Coins", 1], ["Balance", 1]],
         a.dunes.map((d) => ({ go: () => go("dune", d.id), cells: [[h("b", {}, d.spaced_name || d.id)], [h("span", { class: "mono faint" }, d.id)], [fmt(d.coins), 1], [duneAmt(d.amount, d), 1]] })))) : "",
-      a.inscriptions && a.inscriptions.length ? h("div", {}, h("h2", { class: "x-h2" }, "Inscriptions"), insGrid(a.inscriptions)) : "",
+      a.inscriptions && a.inscriptions.length ? h("div", {}, h("h2", { class: "x-h2" }, "Inscriptions"), monosNote(a.mesh_parts?.ord), insGrid(a.inscriptions)) : "",
       // The arcade ledger: arcade tokens and arcade inscriptions this address holds.
       a.ledger_tokens && a.ledger_tokens.length ? h("div", {}, h("h2", { class: "x-h2" }, "Arcade tokens"), table([["Token"], ["Id", 1], ["Balance", 1]],
         a.ledger_tokens.map((t) => ({ go: () => go("ltoken", String(t.propertyid)), cells: [[h("b", {}, t.name || `#${t.propertyid}`)], [fmt(t.propertyid), 1], [t.balance, 1]] })))) : "",
@@ -728,6 +728,12 @@
       !a.history ? "" : a.history.length ? table([["Block"], ["Time"], ["Txid"], ["Received", 1], ["Sent", 1]], a.history.map((r) => ({ go: r.txid ? () => go("tx", r.txid) : null,
         cells: [[fmt(r.height)], [h("span", { class: "faint" }, stamp(r.time))], [h("span", { class: "mono" }, short(r.txid || "", 16, 8))], [r.received ? coins(r.received) : "", 1], [r.sent ? coins(r.sent) : "", 1]] })))
         : h("div", { class: "x-empty" }, "No transactions."));
+  }
+  /** A note under what a monOS arcade's ord index answered (arcaded monosord.rs): one arcade's word, yellow. */
+  function monosNote(from) {
+    if (!from || !from.monos) return "";
+    const who = from.tag ? `@${from.tag}'s` : "a";
+    return h("p", { class: "x-note" }, vouchLine("yellow", `From ${who} monOS arcade's ord index: its word for numbers, holders and places. Pictures and pages are checked against each inscription's own transaction.`));
   }
   function contentVouch(id) {
     const out = h("span", { class: "faint" }, "checking…");
@@ -773,6 +779,7 @@
     const collRow = inColl.length ? ["In collection", h("span", {}, ...inColl.flatMap((x, k) => [k ? " · " : "", link(x.number != null ? `${x.name} #${fmt(x.number)}` : x.name, "collection", x.kind === "known" ? `known:${x.slug}` : x.id)]))] : null;
     // From another arcade: whether this arcade's /content could read its bytes from the chain (namesites.rs Vouched).
     const vouchRow = i._mesh || i.from_arcade ? ["Content", contentVouch(i.id)] : null;
+    const monosRow = i._mesh?.monos ? ["Source", monosNote(i._mesh)] : null;
     // Marking needs the bytes on this arcade's own chain (what its pages serve).
     const markable = !(i._mesh || i.from_arcade) && ["image", "text"].includes(i.content?.kind);
     const markRowV = markable ? ["Screening", markRow(i)] : null;
@@ -788,7 +795,7 @@
     return h("div", {}, crumbs(link("Inscriptions", "inscriptions"), `#${fmt(i.n)}`),
       head(`Inscription #${fmt(i.n)}`, h("span", { class: "chip ins" }, ct || "no type"), i.burned != null ? pill("burned", false) : "", i.from_arcade || i._mesh ? "" : contentLink(`/content/${i.id}`, `Inscription #${fmt(i.n)}`)),
       h("div", { class: "x-split" }, preview(i, true),
-        kv([["Id", h("span", { class: "mono" }, i.id)], collRow, partRow, vouchRow, markRowV, ["Holder", i.owner ? addrLink(i.owner, i.owner_tag) : h("span", { class: "faint" }, i.burned != null ? `burned at ${fmt(i.burned)}` : "—")],
+        kv([["Id", h("span", { class: "mono" }, i.id)], monosRow, collRow, partRow, vouchRow, markRowV, ["Holder", i.owner ? addrLink(i.owner, i.owner_tag) : h("span", { class: "faint" }, i.burned != null ? `burned at ${fmt(i.burned)}` : "—")],
           i.at && ["Location", link(short(i.at, 12, 10), "tx", i.at.split(":")[0], "mono")], ["Inscribed", h("span", {}, link(`block ${fmt(i.h)}`, "block", String(i.h)), i.time ? ` · ${when(i.time)}` : "")],
           ["Content type", i.ct || "—"], ["Size", `${fmt(i.size)} bytes · ${i.pieces} piece${i.pieces === 1 ? "" : "s"}`], i.proto && ["Protocol", i.proto],
           i.delegate && ["Delegate", link(short(i.delegate, 12, 6), "inscription", i.delegate, "mono")], i.parent && ["Parent", link(short(i.parent, 12, 6), "inscription", i.parent, "mono")],

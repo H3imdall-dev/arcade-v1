@@ -2034,6 +2034,17 @@ fn content_at(node: &Node, id: &str, ask: bool, depth: u32) -> Option<(String, V
         }),
     }
     .map(|(ct, b)| (ct, b, Vouched::Chain));
+    // A chain whose ord reads a monOS arcade answers (crate::monosord): the bytes read from the inscription's own
+    // transaction there, checked against its txid, are the chain's.
+    if got.is_none() && ask {
+        for p in ALL_CHAINS.iter().copied().filter(|p| crate::monosord::available(node, p)) {
+            if let Ok((ct, b, true)) = crate::monosord::content(node, p, &id) {
+                from = Some(p);
+                got = Some((ct, b, Vouched::Chain));
+                break;
+            }
+        }
+    }
     if got.is_none() && ask {
         let seen = SEEN.lock().unwrap().as_ref().and_then(|m| m.get(&id).copied());
         let mut list: Vec<&'static ChainParams> = seen.into_iter().collect();

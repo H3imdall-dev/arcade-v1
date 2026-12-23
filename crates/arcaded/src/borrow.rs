@@ -596,6 +596,12 @@ fn r(v: &Value) -> Result<&Value, String> {
     crate::crsource::result(v, "lender:")
 }
 
+/// One batch of calls on one lender (an address [`lenders`] gives), paced as borrowing's own: what crate::monosord asks
+/// a monOS arcade's chaind (its ord_* reads).
+pub fn call_on(node: &Node, addr: &str, p: &ChainParams, calls: Value) -> Result<Vec<Value>, String> {
+    call(node, addr, p, calls)
+}
+
 /// One call on the best lender of a chain that answers: its result. What crate::arcgit asks of an arcade lending the
 /// ARCADE chain, whose git repositories aren't read here while the chain is only borrowed.
 pub fn ask_lender(node: &Node, p: &ChainParams, method: &str, params: Value) -> Result<Value, String> {
