@@ -463,7 +463,20 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
                 }
                 (keys, change, picked)
             }
-            _ => wallet_coins(node, p)?,
+            _ => {
+                let (keys, change, mut free) = wallet_coins(node, p)?;
+                let waiting = waiting_change(node, p, &change);
+                // Enough for this one (its quote, and a margin for a rate that rose): only it, so the files of a run
+                // are one row in the order sent. Otherwise every coin, that change too.
+                let need = quote_at(p, ctype, body, x, per_kb).ok().and_then(|q| q["total"].as_u64()).map(|t| t + t / 4 + 1_000_000);
+                match (need, waiting.last()) {
+                    (Some(n), Some(c)) if c.value >= n => (keys, change, vec![c.clone()]),
+                    _ => {
+                        free.extend(waiting);
+                        (keys, change, free)
+                    }
+                }
+            }
         };
         let now = arcade_app::now() as u32;
         // (commit, reveals, their txids, what the reveals pay, postage, format)
@@ -581,6 +594,32 @@ fn wallet_coins(node: &Node, p: &'static ChainParams) -> Result<(Vec<arcade_wall
     // Frozen coins and those a mint job holds (crate::coinctl::frozen) stay out, as from every send.
     let coins = crate::coinctl::unfrozen(node, p, coins, |c: &Utxo| c.outpoint);
     Ok((o.keys, o.change.1, crate::ordsafe::keep_free(node, p, coins)))
+}
+
+/// The change of this arcade's inscription commits on `p` that are waiting for a block (in the pool, nothing spending
+/// them), oldest first: a run's next file pays from the last one, so the files go out as one row (the row's limit,
+/// crate::chainlimit, holds the rest for the next block). Never a coin another commit of ours spends.
+fn waiting_change(node: &Node, p: &ChainParams, change: &[u8]) -> Vec<Utxo> {
+    if crate::arcsvc::own(p) {
+        return Vec::new();
+    }
+    let borrowed = crate::borrow::is_borrowed(p.key);
+    let used = own_spent(node, p);
+    let spent = if borrowed { crate::borrow::waiting_spent(p.key) } else { Default::default() };
+    let mut out = Vec::new();
+    for j in journals(node).into_iter().filter(|j| j["chain"] == p.key && j["void"] != true && j["stopped"] != true && j["sent"].as_u64().unwrap_or(0) > 0) {
+        let Some((txid, vout)) = j["change"].as_str().and_then(|c| c.split_once(':')) else { continue };
+        let (Ok(txid), Ok(vout)) = (arcade_chain::Hash256::from_hex(txid), vout.parse::<u32>()) else { continue };
+        let op = arcade_chain::OutPoint { txid, vout };
+        let pooled = if borrowed { crate::borrow::pooled(p, &txid) } else { node.chain.mempool_tx(p.chain_no, &txid).ok().flatten().is_some() };
+        let free = if borrowed { !spent.contains(&op) } else { node.chain.mempool_spender(p.chain_no, &op).ok().flatten().is_none() };
+        if pooled && free && !used.contains(&op) && !node.pending_spent.lock().unwrap().contains(&op) {
+            if let Some(v) = j["change_value"].as_u64() {
+                out.push(Utxo { outpoint: op, value: v, script: change.to_vec() });
+            }
+        }
+    }
+    out
 }
 
 /// The coins the commits of this arcade's inscriptions on `p` spend, for every one that went out (void ones too: their
@@ -1692,6 +1731,32 @@ mod tests {
             let j = json!({"key": key, "chain": chain, "content_type": ctype, "bytes": body.len(), "format": if ord { "ord" } else { "doginals" }});
             assert_eq!(view(node, &j)["text"].as_str(), want, "{chain} {ctype}");
         }
+    }
+
+    /// A run's next file pays from the last commit's change while it waits in the pool (one row, as the Arcade
+    /// Browser's jobs); not once something spends it, nor once the commit has left the pool.
+    #[test]
+    fn the_next_file_pays_from_the_last_commits_waiting_change() {
+        use crate::sitesvc::tests::{p2pkh, setup, tx};
+        let t = setup();
+        let (node, p) = (&t.node, t.p);
+        // A commit of ours out in the pool: the lock, and 1000 change back to the wallet (tag 1).
+        let commit = tx(&[(t.spend.txid, 1)], &[(800, p2pkh(9)), (1000, p2pkh(1))], 7);
+        assert!(node.chain.mempool_add(p, &commit, arcade_app::now()).unwrap());
+        let j = json!({"key": "test-chain-1", "chain": p.key, "sent": 1, "total": 2, "at": arcade_app::now(),
+            "change": format!("{}:1", commit.txid.to_hex()), "change_value": 1000});
+        save(node, &j).unwrap();
+        let got = waiting_change(node, p, &p2pkh(1));
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].outpoint, got[0].value), (arcade_chain::OutPoint { txid: commit.txid, vout: 1 }, 1000));
+        // Spent by a waiting transaction (the next file's commit): not offered again.
+        let next = tx(&[(commit.txid, 1)], &[(900, p2pkh(1))], 8);
+        assert!(node.chain.mempool_add(p, &next, arcade_app::now()).unwrap());
+        assert!(waiting_change(node, p, &p2pkh(1)).is_empty());
+        // A commit no longer in the pool (a block has it, or it left): its change is the wallet's own coin, or none.
+        assert!(node.chain.mempool_remove(p, &next.txid).unwrap());
+        assert!(node.chain.mempool_remove(p, &commit.txid).unwrap());
+        assert!(waiting_change(node, p, &p2pkh(1)).is_empty());
     }
 
     /// Issue #162: a 5 MB Doginal signed whole (about 3,500 reveals, each a standard scriptSig) reads back byte for byte
