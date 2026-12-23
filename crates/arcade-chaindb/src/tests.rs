@@ -2664,6 +2664,9 @@ fn chain_flatten_moves_bodies_out_switches_and_rolls_back() {
     assert_eq!(std::fs::metadata(&kept[0]).unwrap().modified().unwrap(), modified);
     let db = ChainDb::open(home.join("chain.mdbx")).unwrap();
     assert!(db.store(c).vlog().is_some(), "flat after the switch, without ARCADE_FLAT_BODIES");
+    let bodies: u64 = std::fs::read_dir(cdir.join("chain.mdbx.bodies")).unwrap().flatten().map(|e| e.metadata().unwrap().len()).sum();
+    assert!(bodies > 0 && db.body_bytes(c) == bodies, "the bodies count in the chain's size");
+    assert_eq!(db.chain_bytes(c), db.file_bytes(c) + bodies);
     assert_eq!(all(&db), before);
     for b in &blocks[..20] {
         assert_eq!(db.block_raw(c, &b.hash()).unwrap().unwrap(), b.encode());
@@ -2682,6 +2685,7 @@ fn chain_flatten_moves_bodies_out_switches_and_rolls_back() {
     let db = ChainDb::open(home.join("chain.mdbx")).unwrap();
     assert!(db.store(c).vlog().is_none());
     assert_eq!(all(&db), before);
+    assert_eq!(db.chain_bytes(c), db.file_bytes(c), "bodies in the file: its size alone");
     db.connect_blocks(p, &blocks[20..]).unwrap();
     assert_eq!(all(&db), synced, "syncs on the same either way");
     drop(db);

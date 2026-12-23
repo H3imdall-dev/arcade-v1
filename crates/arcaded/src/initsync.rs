@@ -853,7 +853,7 @@ fn build_here(node: &Arc<Node>, run: &ChainRun, tail: u32) -> arcade_store::Resu
     let budget = coins_budget();
     // Enough room for the scratch first: a full drive would stop the chain's own writes (and
     // every other file on it) half way.
-    let chain_bytes = std::fs::metadata(node.chain.own_dir(c).join("chain.mdbx")).map(|m| m.len()).unwrap_or(0);
+    let chain_bytes = node.chain.chain_bytes(c);
     let need = scratch_need(chain_bytes, &node.chain.init_built(c), budget, node.chain.init_join_on() && node.chain.init_one_pass_on());
     if let Some((free, _)) = crate::chaindrive::free_bytes(&tmp) {
         // The scratch of an earlier run is removed when the build starts: it counts as free.
@@ -934,7 +934,7 @@ pub fn stages(node: &Node, c: u16, best: u64, peer: u64) -> Option<Vec<Value>> {
     let steps = ["main", "txs", "coins", "rules"];
     // The build: how far through the step it is in (crate::progress), by what the steps cost;
     // without a count (the older build paths), the steps done of four.
-    let chain_bytes = if now == 2 { std::fs::metadata(node.chain.own_dir(c).join("chain.mdbx")).map(|m| m.len()).unwrap_or(0) } else { 0 };
+    let chain_bytes = if now == 2 { node.chain.chain_bytes(c) } else { 0 };
     let (upct, step) = match arcade_chaindb::initprog::get(c).filter(|_| now == 2) {
         Some(at) => crate::progress::build(&at, !coins_in_memory(chain_bytes, coins_budget() as u64)),
         None => (built.iter().filter(|s| steps.contains(&s.as_str())).count() as f64 * 100.0 / steps.len() as f64, serde_json::Value::Null),

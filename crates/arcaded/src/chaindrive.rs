@@ -246,7 +246,7 @@ fn install_at(node: &Node, c: u16, dir: Option<&Path>, add: impl FnOnce() -> Res
 pub fn place(node: &Node, c: u16) -> Value {
     let dir = node.chain.own_dir(c);
     let real = plain(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()));
-    let size = std::fs::metadata(dir.join("chain.mdbx")).map(|m| m.len()).unwrap_or(0);
+    let size = node.chain.chain_bytes(c);
     let home = dev_of(&real).is_some() && dev_of(&real) == dev_of(&node.home);
     // chains.status polls this: the drive is found in the mount list, no drive is measured or written to.
     let id = if home { "home".to_string() } else {
@@ -272,7 +272,8 @@ static MOVES: Mutex<BTreeMap<String, Move>> = Mutex::new(BTreeMap::new());
 pub fn status(key: &str) -> Value {
     let Some(m) = MOVES.lock().unwrap().get(key).cloned() else { return Value::Null };
     let done = if m.finished.is_some() && m.error.is_none() { m.total } else {
-        m.part.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|x| x.len()).unwrap_or(0)
+        // Block bodies in flat files are copied beside the part file (arcade_store::vlog).
+        m.part.as_ref().and_then(|p| std::fs::metadata(p).ok().map(|x| x.len() + crate::initsync::dir_bytes(&arcade_store::vlog::default_dir(p)))).unwrap_or(0)
     };
     json!({"to": m.to, "phase": m.phase, "bytes": m.total, "bytes_done": done.min(m.total),
            "pct": if m.total == 0 { 0.0 } else { (done as f64 * 100.0 / m.total as f64).min(if m.finished.is_some() { 100.0 } else { 99.0 }) },
@@ -349,11 +350,12 @@ pub fn start(node: &Arc<Node>, key: &str, id: &str) -> Result<Value, String> {
         folder(node, id, key)?
     };
     let src = node.chain.own_path(c);
-    let total = std::fs::metadata(&src).map(|m| m.len()).map_err(|_| format!("{} has no file of its own to move", p.name))?;
+    let bodies = node.chain.body_bytes(c);
+    let total = std::fs::metadata(&src).map(|m| m.len()).map_err(|_| format!("{} has no file of its own to move", p.name))? + bodies;
     // A compacted copy holds only the live pages. The chain's index files and journal files are copied beside it
     // (ChainDb::relocate) before the old ones go, so they count too.
     let beside = node.chain.journal_files_bytes(c) + crate::initsync::dir_bytes(&node.chain.own_dir(c).join(arcade_chaindb::ixset::DIR));
-    let need = if compact { node.chain.live_bytes(c).unwrap_or(total) } else { total } + beside;
+    let need = if compact { node.chain.live_bytes(c).map(|b| b + bodies).unwrap_or(total) } else { total } + beside;
     let dest_drive = to.clone().unwrap_or_else(|| node.home.clone());
     let probe = dest_drive.ancestors().find(|a| a.exists()).unwrap_or(Path::new("/")).to_path_buf();
     let free = free_bytes(&probe).map(|f| f.0).unwrap_or(0);

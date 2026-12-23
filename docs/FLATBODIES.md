@@ -1,18 +1,19 @@
 # Block bodies in flat files
 
-Status: **prototype, for Martin's review** (branch `team/flat-blocks`). It builds step 4 of TIERED.md ("cold block
-bodies") in its simplest form: the bodies leave the B-tree for append-only files, and nothing else changes.
+Status: **off by default, for review.** It builds step 4 of TIERED.md ("cold block bodies") in its simplest form:
+the bodies leave the B-tree for append-only files, and nothing else changes. One arcade runs a whole Litecoin
+install on it (see "A full Litecoin install").
 
 ## Why
 
-On node 2, Litecoin's `chain.mdbx` is 373.5 GB, and **309.9 GB of it is `core.v1.block_tx`**: the raw
+On one arcade, Litecoin's `chain.mdbx` was 373.5 GB, and **309.9 GB of it is `core.v1.block_tx`**: the raw
 transactions, 84% of the file (read-only table stats, 2026-12-13). The bodies are written once and then read
 back in big sweeps by passes (ord / index init, address builds, sealing). Inside one copy-on-write file they share
 pages, page cache and seeks with the hot tables (coins, the tx locator, ord), and on a hard drive every page that
 isn't cached is a seek. Over half the block_tx pages are overflow pages (29.8 M of 75.2 M), each a separate
 place in the file.
 
-| Litecoin, node 2 | GB |
+| Litecoin, all in one file | GB |
 |---|---|
 | core.v1.block_tx (raw transactions) | 309.88 |
 | core.v1.txs (tx locator) | 25.91 |
@@ -63,7 +64,8 @@ Without the bodies the file would be about 63 GB: small enough for an SSD beside
   Opening the chain's other chains meanwhile, as a missing chain drive allows, would be kinder.
 - **Sealing reads the chunks directly** (TIERED.md Q4). Today it reads bodies through the store, which works.
 - **The app:** a "Fast drive / Big drive" choice per chain (TIERED.md §2.5), and sizes that count the bodies.
-- **Measured on a real hard drive** and on a full chain: so far only an emulated drive and 2 GB of real blocks.
+- **A full chain measured on a real hard drive.** The full install below was on a SATA SSD; the hard-drive numbers are
+  from an emulated drive and 2 GB of real blocks.
 
 ## Moving an existing chain: `arcaded chain-flatten`
 
@@ -116,12 +118,12 @@ systemctl --user start arcaded
 
    ```
    Rollback (with arcaded stopped), back to the original file exactly as it was:
-     mv -f '/mnt/hdd8/arcade-chains/ltc/chain.mdbx.inline-1797261272' '/mnt/hdd8/arcade-chains/ltc/chain.mdbx'
-     rm -f '/mnt/hdd8/arcade-chains/ltc/chain.mdbx-lck'
-     rm -rf '/mnt/hdd8/arcade-chains/ltc/chain.mdbx.bodies'
-     rm -f '/mnt/hdd8/arcade-chains/ltc/chain.mdbx.rollback.txt'
+     mv -f '/mnt/chains/ltc/chain.mdbx.inline-1797261272' '/mnt/chains/ltc/chain.mdbx'
+     rm -f '/mnt/chains/ltc/chain.mdbx-lck'
+     rm -rf '/mnt/chains/ltc/chain.mdbx.bodies'
+     rm -f '/mnt/chains/ltc/chain.mdbx.rollback.txt'
    Once the new file is good, free the original's space:
-     rm '/mnt/hdd8/arcade-chains/ltc/chain.mdbx.inline-1797261272'
+     rm '/mnt/chains/ltc/chain.mdbx.inline-1797261272'
    ```
 
    The original keeps its space until the operator deletes it. Rolling back after the arcade has run on the new
@@ -193,20 +195,25 @@ capped at 4 GB of memory, page cache included), the same file:
 - This emulation charges every I/O a seek, sequential ones too, so it is the slow bound. On the NVMe the copy is
   CPU-bound at 166 MB/s.
 
-**Node 2's Litecoin (373.5 GB, 8 TB WD Purple, 62 GB of memory), estimated from these:**
+**On a real hard drive the move is not practical for a big chain.** Moving a 373.5 GB Litecoin file on one 8 TB
+drive (source, new file and bodies all on it) ran at about 0.5 MB/s, far below the emulated bound above, and was
+stopped: the original's pages were scattered, so nearly every read was a seek. Installing the chain again with
+`ARCADE_FLAT_BODIES=1` was the better way there. Use `chain-flatten` for a chain on an SSD, or a small one.
 
-| | Copy | Check | Total |
-|---|---|---|---|
-| Emulated-HDD rates (slow bound) | ~10.5 h | ~2.6 h | **~13 h** |
-| With chain.mdbx on an SSD | ~10.5 h | ~50 min | **~11.5 h** |
-| If the original reads mostly in order (~120 MB/s read while writing to the same drive) | ~1 h | ~45 min | ~2 h |
-| CPU floor (the mini's NVMe rates) | ~35 min | ~15 min | ~50 min |
+### A full Litecoin install
 
-The copy's real rate on the 8 TB drive is the open number: it lies between the first row and the third, depending
-on how scattered the original's pages are. The progress lines give the rate and an ETA after a few minutes, and a
-stop costs at most the last 15 s. Space needed on that drive: ~373 GB more (63 + 310 GB) until the original is
-deleted. The SSD layout doesn't fit node 2 today: its SSD has 62 GB free, and `--db-dir` there also needs room for
-the chain's `index/` (29 GB) and `journals/` (52 GB).
+Installed from nothing with `ARCADE_FLAT_BODIES=1` on a SATA SSD (init install, then the inscription index with
+names, maps and tokens, packed), at the tip since 2026-12-23:
+
+| | GB |
+|---|---|
+| chain.mdbx | 97 |
+| chain.mdbx.bodies/ | 242 |
+| journals/ | 47 |
+| index/ | 34 |
+
+Its inscription index was compared with an older one built with the bodies in the file, up to block 2,803,321: the
+map and name claims equal, and 65,898 inscriptions sampled, none missing or different.
 
 ## Tests
 
@@ -225,11 +232,16 @@ the chain's `index/` (29 GB) and `journals/` (52 GB).
   lock is held, original untouched, switch, every block reads the same, syncs on flat without the variable,
   already-flat rerun, rollback, then the same into another folder for the file and the bodies). On a real chain:
   see "Moving an existing chain", Measured.
-- **The whole workspace** on `team/flat-move` (node 2's v0.1.228 build plus this): 1,755 passed, 0 failed, 9 ignored
-  with `--test-threads 4`. With the default thread count, 75 chaindb tests fail with `Mdbx(OutOfMemory)` on the
-  mini; node 2's v0.1.228 build without these commits fails the same 75 the same way.
-- **The whole chaindb + ledger + store suite** with `ARCADE_FLAT_BODIES=1`: 183 passed, 0 failed, the same as
-  without. That covers connect, reorg and disconnect, coin-cache crashes, pruning and sealing, init sync, Core
+- **The whole workspace** (all crates but arcade-desktop, `--test-threads=2`), on main 8bfc128a5: with
+  `ARCADE_FLAT_BODIES=1`, 1,859 passed, 0 failed; without it, 1,858 passed and one timing test
+  (`http::tests::a_sites_saves_reach_its_own_page_only`) failed on a busy machine and passed when run again.
+- **One arcade installing from another:** arcade A installed Wojakcoin (267,534 blocks, with the ord index) with body
+  files. Arcade B, without them and with A as its only source, installed the same chain over the mesh. 1,502 blocks,
+  their 1,972 transactions as raw bytes and the inscription totals (7,090) were the same on both. A stayed on body
+  files when started without the variable.
+- **Serving on the live network:** `examples/servecheck` asked an arcade that keeps Litecoin in body files for 120 random
+  blocks as a stranger: all right, 9.4 MB in 0.3 s.
+- **What the suite with body files on covers:** connect, reorg and disconnect, coin-cache crashes, pruning and sealing, init sync, Core
   import, address builds, index files, chain moves and splits.
   - One test changed: the set-aside test now counts only files, since the body folder is set aside too.
 - **kill -9:** `examples/vlogcrash`. A writer commits 40-row batches, every fifth one aborted, and is killed at a

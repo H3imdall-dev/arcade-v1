@@ -1918,6 +1918,17 @@ impl ChainDb {
         std::fs::metadata(self.own_path(c)).map(|m| m.len()).unwrap_or(0)
     }
 
+    /// Bytes of chain `c`'s block bodies kept in flat files (arcade_store::vlog; 0 when they are in its file).
+    pub fn body_bytes(&self, c: u16) -> u64 {
+        self.store(c).vlog().map(|v| v.bytes()).unwrap_or(0)
+    }
+
+    /// Chain `c`'s database with its block bodies, wherever they are kept: what a size estimated from
+    /// "the chain file" means (the room a build or a move needs).
+    pub fn chain_bytes(&self, c: u16) -> u64 {
+        self.file_bytes(c) + self.body_bytes(c)
+    }
+
     /// After a family's segment is sealed: its plain journal rows go, and the journal files
     /// whose whole range it covers (the sealed copy answers for them). Bytes freed.
     pub fn prune_journals(&self, c: u16, family: u8, first: u32, last: u32) -> Result<u64> {
