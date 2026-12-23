@@ -795,7 +795,12 @@ fn blocks_page(node: &Node, req: &Value, img_links: bool) -> R {
               "next": next, "chain": p.key, "as_of": as_of, "source": source}))
 }
 
-/// The pictures a list links to /content/ (unique, at most crate::screening::AHEAD_MAX), in list order.
+/// The inscription a preview link names: /content/<id> or /ord/<chain>/<id> (as [`image_link`] makes them).
+fn linked_id(src: &str) -> Option<&str> {
+    src.strip_prefix("/content/").or_else(|| src.strip_prefix("/ord/").and_then(|r| r.split_once('/')).map(|(_, id)| id))
+}
+
+/// The pictures a list links to (unique, at most crate::screening::AHEAD_MAX), in list order.
 fn ahead_ids(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
     ahead_ids_into(v, &mut out);
@@ -812,7 +817,7 @@ fn ahead_ids_into(v: &Value, out: &mut Vec<String>) {
             // A map's missing key is no Null (indexing one panics): read with get.
             let c = o.get("content");
             if c.and_then(|c| c.get("kind")).is_some_and(|k| k == "image") {
-                if let Some(id) = c.and_then(|c| c.get("src")).and_then(|s| s.as_str()).and_then(|s| s.strip_prefix("/content/")) {
+                if let Some(id) = c.and_then(|c| c.get("src")).and_then(|s| s.as_str()).and_then(linked_id) {
                     if !out.iter().any(|x| x == id) {
                         out.push(id.to_string());
                     }
@@ -3360,6 +3365,8 @@ mod tests {
         let v = json!({"items": [{"id": "a"}, {"content": {"kind": "image", "src": "/content/x1i0"}}, {"content": "text"},
             {"content": {"kind": "html", "src": "/content/x2i0"}}, {"content": {"kind": "image", "src": "/content/x1i0"}}, 7]});
         assert_eq!(ahead_ids(&v), vec!["x1i0".to_string()]);
+        let v = json!([{"content": {"kind": "image", "src": "/ord/ltc/y1i0"}}, {"content": {"kind": "image", "src": "/content/x1i0"}}]);
+        assert_eq!(ahead_ids(&v), vec!["y1i0".to_string(), "x1i0".to_string()]);
     }
 
     /// #143: on ARCADE testnet an address's names come from inscnames (no ord index there), shaped as claims_of's rows:
