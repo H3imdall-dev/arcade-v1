@@ -820,12 +820,12 @@ pub(crate) mod tests {
     }
 
     /// Rules version 12: every other chain's packed ord rows (Litecoin's here, Taproot ord from its pack height) are
-    /// refused on the testnet up to block 23,999 and taken from 24,000; Dogecoin's stay with version 9; rows ending
+    /// refused on the testnet up to block 24,999 and taken from 25,000; Dogecoin's stay with version 9; rows ending
     /// below a chain's pack height are taken at any height; mainnet (no version 12) refuses them at every height.
     #[test]
-    fn the_testnet_lists_every_chains_packed_ord_segments_from_block_24_000() {
+    fn the_testnet_lists_every_chains_packed_ord_segments_from_block_25_000() {
         let v12 = params::RULES_V12_HEIGHT;
-        assert_eq!(v12, 24_000);
+        assert_eq!(v12, 25_000);
         let packed = || no("catalog entry: packed ord rows of this chain are listed from rules version 12");
         let offer = |net: Net, e: &CatalogEntry, at: u64| Catalog::new(net, FULL).apply(&[Item::CatalogEntry(e.clone())], at, &held()).map(|_| ());
         let ord = |net: &Net, chain: &str, to: u64| {

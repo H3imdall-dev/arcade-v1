@@ -1,7 +1,7 @@
 # Ord packs: a coin's move recorded once
 
 Status: in arcade-ledger `ordpack.rs`, **scheduled on Dogecoin from block 5,780,000** (ARCADE rules
-version 9) and **on every other ord chain** (ARCADE rules version 12, testnet block 24,000), Taproot ord
+version 9) and **on every other ord chain** (ARCADE rules version 12, testnet block 25,000), Taproot ord
 (Litecoin, Bitcoin, Junkcoin) included (`ordpack::PACKS_FROM`). Scheduling it is a consensus change:
 see "Rollout" and "Every chain (rules version 12)".
 
@@ -195,7 +195,7 @@ testnet lists or waits on changes form):
 | Flopcoin | 1,010,000 | ahead of the tip (979,888) |
 | Shibacoin | 1,030,000 | ahead of the tip (1,007,874) |
 | Wojak | 290,000 | ahead of the tip (266,168) |
-| Luckycoin | 1,240,000 | ahead of the tip (1,232,271) |
+| Luckycoin | 1,260,000 | ahead of the tip (1,234,921 on 2026-12-23) |
 | Bellscoin | 1,400,000 | ahead of its tip as last seen (about 1,370,000) |
 | Dogecoin | 5,780,000 | unchanged (rules version 9) |
 
@@ -210,8 +210,8 @@ built start ahead of their tips, so nobody rebuilds anything.
 reaching its pack height until the version its packs came with is in force (9 for Dogecoin, 12 for
 the rest). Releases before this one know 11 at most and stop at version 12's first block.
 
-- **Testnet:** from ARCADE block **24,000** (`params::RULES_V12_HEIGHT`; the tip was 20,893 on
-  2026-12-21, about five days ahead).
+- **Testnet:** from ARCADE block **25,000** (`params::RULES_V12_HEIGHT`; the tip was 22,028 on
+  2026-12-23, about five days ahead).
 - **Mainnet:** not scheduled here. A mainnet that starts at a later rules version (the launch
   branches start it at 11 from block 0) should start at 12, so every chain's packed ord segments
   can be listed there from the start.

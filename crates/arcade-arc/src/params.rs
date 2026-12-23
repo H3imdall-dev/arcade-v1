@@ -178,11 +178,11 @@ pub const RULES_V10_HEIGHT: u64 = 15_000;
 pub const RULES_V11_HEIGHT: u64 = 16_700;
 
 /// The testnet height rules version 12 (ord packs on every chain, [`rules_v12`]) starts at (CONSENSUS): set ahead of
-/// the tip, which was 20,893 on 2026-12-21 (about five days of blocks ahead). The release that ships it must be out well
+/// the tip, which was 22,028 on 2026-12-23 (about five days of blocks ahead). The release that ships it must be out well
 /// before this height: an arcade that doesn't know version 12 stops at this block. Not next to an epoch's end.
 /// [`TESTNET`]'s schedule reads it; nothing else names the number. Mainnet: not scheduled here (a mainnet that starts
 /// at a later version starts at 12).
-pub const RULES_V12_HEIGHT: u64 = 24_000;
+pub const RULES_V12_HEIGHT: u64 = 25_000;
 
 /// Whether rules version 4 applies to the block at `height` (testnet only so far; the height is set in the release
 /// that ships it, about a day ahead): Shibacoin, Bellscoin, Luckycoin and Junkcoin listed and the
