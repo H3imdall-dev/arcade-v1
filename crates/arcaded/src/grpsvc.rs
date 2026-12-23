@@ -229,6 +229,33 @@ pub fn say(node: &Node, id: &str, text: &str, file: Option<arcade_msg::content::
     say_with(node, id, text, file, serde_json::Map::new())
 }
 
+/// The key in a line's sealed extras for what the app that wrote it says about it.
+const META_KEY: &str = "app";
+/// Its most, as JSON: a line is paid by the byte, and this is a note beside the words, not a second message.
+const META_MOST: usize = 1024;
+
+/// What an app says beside a line (send's meta): any small JSON object. The arcade carries it sealed with the line and
+/// hands it back as it was (app_read), and never reads it: what it means is between the app's own readers. The words
+/// stay the line for everything else, Messages and older arcades among them.
+fn meta_of(meta: &Value) -> Result<serde_json::Map<String, Value>, String> {
+    let mut extra = serde_json::Map::new();
+    match meta {
+        Value::Null => {}
+        Value::Object(o) if o.is_empty() => {}
+        Value::Object(_) if meta.to_string().len() <= META_MOST => {
+            extra.insert(META_KEY.into(), meta.clone());
+        }
+        Value::Object(_) => return Err(format!("meta is at most {META_MOST} bytes of JSON")),
+        _ => return Err("meta is a JSON object".into()),
+    }
+    Ok(extra)
+}
+
+/// A line from an app, with its meta.
+pub fn app_say(node: &Node, id: &str, text: &str, file: Option<arcade_msg::content::File>, meta: &Value) -> Result<Value, String> {
+    say_with(node, id, text, file, meta_of(meta)?)
+}
+
 fn say_with(node: &Node, id: &str, text: &str, file: Option<arcade_msg::content::File>, extra: serde_json::Map<String, Value>) -> Result<Value, String> {
     let g = get(node, id).ok_or("no such group")?;
     let k = crate::msgsvc::keys(node)?;
@@ -429,11 +456,40 @@ pub fn app_list(node: &Node) -> Result<Value, String> {
             // root: the group's first id, the same through every new key (a removal gives the group a new id);
             // admin: whether we can remove members.
             Some(json!({"id": g["id"], "root": if g["root"].is_string() { g["root"].clone() } else { g["id"].clone() }, "admin": is_admin(&g, &my_key),
+                        "description": g["v1"]["description"], "picture": g["v1"]["picture"], "pinned": g["v1"]["pinned"],
                         "name": g["name"], "room": hex::encode(live(&s, "arcade-group-room/1\n", 16)),
                         "members": g["members"].as_array().cloned().unwrap_or_default().iter().map(|m| json!({"tag": m["tag"], "address": m["address"]})).collect::<Vec<_>>()}))
         })
         .collect();
     Ok(json!({"me": me, "groups": gs}))
+}
+
+/// A kept line as apps read it; meta only when its writer gave one.
+fn app_line(l: Value) -> Value {
+    let mut v = json!({"txid": l["id"], "when": l["at"], "height": l["height"], "mine": l["dir"] != "in", "from": l["peer_address"], "text": l["text"]});
+    if l["extra"][META_KEY].is_object() {
+        v["meta"] = l["extra"][META_KEY].clone();
+    }
+    v
+}
+
+#[cfg(test)]
+#[test]
+fn an_apps_meta_goes_round_and_nothing_else_does() {
+    let m = json!({"any": ["thing", 1], "n": {"x": null}});
+    let mut body = Body::text("words");
+    body.extra = meta_of(&m).unwrap();
+    // As it goes on the chain and comes back.
+    let back = Body::parse(&body.encode());
+    assert_eq!(back.text, "words");
+    let line = app_line(json!({"id": "t", "at": 5, "height": 1, "dir": "in", "peer_address": "A1", "text": back.text, "extra": Value::Object(back.extra)}));
+    assert_eq!((&line["meta"], &line["text"], &line["mine"]), (&m, &json!("words"), &json!(false)));
+    // The arcade's own extras (members added) are not the app's, and a line without meta is as it was.
+    let plain = app_line(json!({"id": "t", "at": 5, "height": 1, "dir": "out", "peer_address": "A1", "text": "x", "extra": {"added": [1]}}));
+    assert!(plain.get("meta").is_none() && plain["mine"] == true);
+    assert!(meta_of(&Value::Null).unwrap().is_empty() && meta_of(&json!({})).unwrap().is_empty());
+    assert!(meta_of(&json!("text")).is_err() && meta_of(&json!([1])).is_err());
+    assert!(meta_of(&json!({"x": "y".repeat(META_MOST)})).is_err());
 }
 
 pub fn app_read(node: &Node, id: &str, after: u64, limit: usize) -> Result<Value, String> {
@@ -445,7 +501,7 @@ pub fn app_read(node: &Node, id: &str, after: u64, limit: usize) -> Result<Value
         .into_iter()
         .filter(|l| l["at"].as_u64().unwrap_or(0) > after)
         .take(limit.clamp(1, 1000))
-        .map(|l| json!({"txid": l["id"], "when": l["at"], "height": l["height"], "mine": l["dir"] != "in", "from": l["peer_address"], "text": l["text"]}))
+        .map(app_line)
         .collect();
     Ok(json!({"lines": lines}))
 }

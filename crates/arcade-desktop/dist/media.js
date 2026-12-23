@@ -13,6 +13,11 @@
    Nothing is sent until the page names a player (share), and nobody's sound plays until the page
    names them (hear). While anything is open the window shows so, with a Stop the page cannot cover.
 
+   Pictures follow the connection (2026-12-23): once a second a viewer tells who it watches how much of the camera and
+   the screen was lost and how late they run (a note, {vq}), and the sender's bitrate follows its worst viewer: down at
+   once, up slowly (nextRate), with fewer pictures a second once it is low. An older window sends no such note and
+   ignores it, and gets the full rate as before; so does a website's viewer (WebRTC). Sound is never lowered.
+
    A piece on the wire: 0xA1, kind (1 camera, 2 microphone, 3 screen, 4 screen sound, 5 the camera's mask,
    9 a note), flags (1: key frame), seq (u32), time (u32, ms), part, parts, width (u16), height (u16), bytes.
 
@@ -32,10 +37,28 @@
   const HEAD = 17, PIECE = 48000, LOUDEST = 4, TILES = 16;
   const CAM = { most: 640, fps: 20, bitrate: 600000 }, SCR = { most: 1280, fps: 10, bitrate: 1500000 };
   const KEY_EVERY = 2000, GONE_AFTER = 3000, SPEAK_ON = 0.04, SPEAK_HOLD = 600, OUT_MOST = 80;
+  const LEAST_RATE = 0.2;                                 // the least share of the full bitrate: 120 kbps camera, 300 kbps screen
   const FRAME_MAX_W = 1920, FRAME_MAX_H = 1080, FRAME_MAX_FPS = 30;
   // Drawn media: the canvas at most this big and this fast; sound played this far ahead (a little jitter buffer),
   // at most this long a piece and this much queued.
   const DRAWN_MOST = 1280, DRAWN_FPS = 24, DRAWN_LEAD = 0.08, DRAWN_PIECE_S = 10, DRAWN_QUEUE_S = 20;
+
+  // The share of a kind's full bitrate to send at next. st: {rate, downAt, goodAt}; seen: the worst viewer's {loss (%),
+  // lag (ms behind its quickest)}, or null when nobody says; now in ms.
+  function nextRate(st, seen, now, least) {
+    const s = { rate: st.rate, downAt: st.downAt || 0, goodAt: st.goodAt || 0, loss: st.loss || 0 };
+    if (!seen) { s.goodAt = 0; return s; }
+    // Loss is taken over a few seconds: a radio that drops one in twenty is not a full link, and fewer bits would not help it.
+    s.loss += (seen.loss - s.loss) * 0.35;
+    if (s.loss > 12 || seen.lag > 350) {
+      s.goodAt = 0;
+      if (now - s.downAt >= 2000) { s.rate = Math.max(least, s.rate * 0.7); s.downAt = now; }
+    } else if (s.loss < 6 && seen.lag < 120) {
+      if (!s.goodAt) s.goodAt = now;
+      else if (now - s.goodAt >= 4000) { s.rate = Math.min(1, s.rate * 1.12); s.goodAt = now; }
+    } else s.goodAt = 0;
+    return s;
+  }
 
   window.ArcadeMedia = function (env) {
     const { api, push, perms } = env;
@@ -100,7 +123,7 @@
       if (!s.media) {
         s.media = { stream: null, xstream: null, video: false, audio: false, screen: false, share: {}, hear: {}, volume: {},
                     place: {}, muted: { video: false, audio: false, sound: false }, tiles: {}, enc: {}, rx: {}, out: [], busy: false,
-                    frames: {}, levels: null, spatial: null, speaking: {}, kfAsked: {}, cut: null, drawn: null, drawnSound: null };
+                    frames: {}, levels: null, spatial: null, speaking: {}, kfAsked: {}, vq: {}, asked: 0, cut: null, drawn: null, drawnSound: null };
         seats.add(s);
         s.media.watch = setInterval(() => watch(s), 150);
       }
@@ -144,7 +167,7 @@
       // Behind: the pictures waiting go (a key frame comes next), sound and notes stay.
       if (md.out.length > OUT_MOST) {
         md.out = md.out.filter((x) => x.kind === KIND.mic || x.kind === KIND.snd || x.kind === KIND.note);
-        for (const k of ["cam", "scr"]) if (md.enc[k]) md.enc[k].wantKey = true;
+        for (const k of ["cam", "scr"]) if (md.enc[k]) { md.enc[k].wantKey = true; setRate(md.enc[k], nextRate(md.enc[k].q, { loss: 100, lag: 0 }, Date.now(), LEAST_RATE)); }
       }
       pump(s);
     }
@@ -161,12 +184,45 @@
       sendPiece(s, KIND.note, false, 0, 0, new TextEncoder().encode(JSON.stringify(o)), 0, 0, to);
     }
 
+    function setRate(e, q) {
+      const was = e.q.rate; e.q = q;
+      if (q.rate === was || !e.enc || e.enc.state !== "configured") return;
+      try { e.enc.configure(e.config()); } catch (err) { e.wantKey = true; }
+    }
+    // Once a second: what we heard of each player's pictures goes to them, and our own bitrates follow what ours said.
+    function quality(s) {
+      const md = s.media, now = Date.now();
+      for (const id in md.rx) {
+        const rx = md.rx[id], vq = {};
+        for (const slot in rx.q || {}) {
+          const q = rx.q[slot], due = q.top - q.told;
+          if (due <= 0 || due > 600) { q.told = q.top; q.got = 0; q.lags = []; continue; }
+          const mean = q.lags.length ? q.lags.reduce((a, b) => a + b, 0) / q.lags.length : 0;
+          vq[slot] = [Math.round(100 * Math.max(0, due - q.got) / due), Math.round(Math.max(0, mean - q.least))];
+          q.told = q.top; q.got = 0; q.lags = [];
+          q.least += 2;                                   // the clocks drift apart: the quickest is found again, slowly
+        }
+        if (Object.keys(vq).length && direct(s, id)) note(s, [id], { vq });
+      }
+      for (const slot of ["cam", "scr"]) {
+        const e = md.enc[slot];
+        if (!e) continue;
+        let worst = null;
+        for (const id of targets(s, slot === "cam" ? KIND.cam : KIND.scr)) {
+          const v = md.vq[id], x = v && now - v.at < 3500 && v[slot];
+          if (x) worst = { loss: Math.max(x[0], worst ? worst.loss : 0), lag: Math.max(x[1], worst ? worst.lag : 0) };
+        }
+        setRate(e, nextRate(e.q, worst, now, LEAST_RATE));
+      }
+    }
+
     // Pictures: a stream's video drawn into a canvas at its fps, each frame encoded.
     function startVideo(s, slot, kind, stream, opt) {
       const md = s.media, v = document.createElement("video");
       v.muted = true; v.playsInline = true; v.srcObject = stream; v.play().catch(() => {});
       const c = document.createElement("canvas"), g = c.getContext("2d");
-      const e = (md.enc[slot] = { v, c, seq: 0, wantKey: true, lastKey: 0, w: 0, h: 0, enc: null, stream });
+      const e = (md.enc[slot] = { v, c, seq: 0, wantKey: true, lastKey: 0, w: 0, h: 0, enc: null, stream, q: { rate: 1, downAt: 0, goodAt: 0 }, tick: 0 });
+      e.config = () => ({ codec: "vp8", width: e.w, height: e.h, bitrate: Math.round(opt.bitrate * e.q.rate), framerate: e.q.rate < 0.5 ? opt.fps / 2 : opt.fps, latencyMode: "realtime" });
       const make = (w, h) => {
         try { if (e.enc) e.enc.close(); } catch (err) {}
         e.enc = new VideoEncoder({
@@ -176,8 +232,8 @@
           },
           error: () => { e.enc = null; e.wantKey = true; },
         });
-        e.enc.configure({ codec: "vp8", width: w, height: h, bitrate: opt.bitrate, framerate: opt.fps, latencyMode: "realtime" });
         e.w = w; e.h = h; e.wantKey = true;
+        e.enc.configure(e.config());
       };
       e.timer = setInterval(() => {
         // The camera through the cutter: its canvas is the picture (already at most CAM.most).
@@ -192,6 +248,7 @@
         const scale = Math.min(1, opt.most / Math.max(sw, sh));
         const w = Math.max(2, Math.round(sw * scale / 2) * 2), h = Math.max(2, Math.round(sh * scale / 2) * 2);
         if (!e.enc || e.enc.state === "closed" || w !== e.w || h !== e.h) make(w, h);
+        if (e.q.rate < 0.5 && ++e.tick % 2) return;                           // a slow viewer: half the pictures, each a good one
         if (e.enc.encodeQueueSize > 4) return;                                // the encoder is behind: skip a frame
         if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
         g.drawImage(src, 0, 0, w, h);
@@ -219,7 +276,10 @@
         },
         error: () => {},
       });
-      e.enc.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1, bitrate: kind === KIND.snd ? 96000 : 32000 });
+      const opus = { codec: "opus", sampleRate: 48000, numberOfChannels: 1, bitrate: kind === KIND.snd ? 96000 : 32000 };
+      // A voice carries a small copy of the piece before it, which a website's viewer (WebRTC) mends a lost one from.
+      try { e.enc.configure(kind === KIND.mic ? { ...opus, opus: { useinbandfec: true, packetlossperc: 5 } } : opus); }
+      catch (err) { e.enc.configure(opus); }
       let t0 = performance.now() * 1000, sent = 0;
       cap.port.onmessage = (ev) => {
         const block = ev.data;
@@ -284,7 +344,7 @@
       }
       if (kind === KIND.note) { heardNote(s, p, body); return; }
       if (kind === KIND.mask) { heardMask(s, p, t, body, w, h); return; }
-      if (kind === KIND.cam || kind === KIND.scr) heardVideo(s, p, kind, key, t, body, w, h);
+      if (kind === KIND.cam || kind === KIND.scr) heardVideo(s, p, kind, key, t, body, w, h, seq);
       else if (kind === KIND.mic || kind === KIND.snd) heardAudio(s, p, kind, t, body);
     }
     // A mask for their camera's picture of time t: kept with the last few, and their pictures drawn through it.
@@ -302,6 +362,10 @@
       let o; try { o = JSON.parse(new TextDecoder().decode(body)); } catch (err) { return; }
       const md = s.media, rx = rxOf(s, p.id);
       if (o.kf) for (const slot of ["cam", "scr"]) if (md.enc[slot]) md.enc[slot].wantKey = true;
+      if (o.vq && typeof o.vq === "object") {
+        const n = (v, hi) => Math.min(hi, Math.max(0, Number(v) || 0)), pair = (a) => (Array.isArray(a) ? [n(a[0], 100), n(a[1], 10000)] : null);
+        md.vq[p.id] = { at: Date.now(), cam: pair(o.vq.cam), scr: pair(o.vq.scr) };
+      }
       if (o.off) { rx.last = {}; said(s, p.id); drawAll(s); }
       if (o.screenOff) { delete rx.last.scr; drawAll(s); }
     }
@@ -311,10 +375,13 @@
       md.kfAsked[id] = now;
       note(s, [id], { kf: 1 });
     }
-    function heardVideo(s, p, kind, key, t, body, w, h) {
+    function heardVideo(s, p, kind, key, t, body, w, h, seq) {
       const md = s.media, rx = rxOf(s, p.id), slot = kind === KIND.cam ? "cam" : "scr", tileKey = slot === "cam" ? p.id : p.id + "#screen";
+      const gap = counted(rx, slot, seq, t);
       rx.last[slot] = Date.now();
       let d = rx.dec[slot];
+      // A picture is missing: those after it are drawn on a wrong one. Ask for a whole one now, not at the next turn.
+      if (gap && d && !key) askKey(s, p.id);
       if (!d || d.dec.state === "closed" || (key && (d.w !== w || d.h !== h))) {
         if (!key) { askKey(s, p.id); return; }
         try { if (d) d.dec.close(); } catch (err) {}
@@ -335,12 +402,21 @@
       catch (err) { d.broken = true; askKey(s, p.id); }
       said(s, p.id);
     }
+    // One picture of a kind came: counted for the note to its sender. True when some before it did not.
+    function counted(rx, slot, seq, t) {
+      const all = rx.q || (rx.q = {}), late = performance.now() - t;
+      let q = all[slot];
+      if (!q || seq < q.top - 100 || Math.abs(late - q.least) > 60000) q = all[slot] = { top: seq, told: seq - 1, got: 0, lags: [], least: late };     // the first, or they began again
+      const gap = seq > q.top + 1;
+      q.got++; q.top = Math.max(q.top, seq); q.lags.push(late); q.least = Math.min(q.least, late);
+      return gap;
+    }
     function heardAudio(s, p, kind, t, body) {
       const md = s.media, rx = rxOf(s, p.id), slot = kind === KIND.mic ? "mic" : "snd", key = slot === "mic" ? p.id : p.id + "#screen";
       rx.last[slot] = Date.now();
       let d = rx.dec[slot];
       if (!d) {
-        d = rx.dec[slot] = { dec: null, out: null };
+        d = rx.dec[slot] = { dec: null, out: null, ts: [] };
         audio().then((c) => {
           if (rx.dec[slot] !== d) return;
           const node = new AudioWorkletNode(c, "arcade-play", { outputChannelCount: [1] });
@@ -354,17 +430,21 @@
           output: (a) => {
             const buf = new Float32Array(a.numberOfFrames);
             try { a.copyTo(buf, { planeIndex: 0, format: "f32-planar" }); } catch (err) { a.close(); return; }
+            // Which piece this is (some decoders give the time back, all give the pieces back in turn).
+            let k = d.ts.findIndex((x) => Math.abs(x * 1000 - a.timestamp) < 1500);
+            const at = d.ts[k < 0 ? 0 : k];
+            d.ts.splice(0, (k < 0 ? 0 : k) + 1);
             a.close();
             let sum = 0; for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
             rx.level[slot] = Math.max((rx.level[slot] || 0) * 0.9, Math.sqrt(sum / buf.length) * 1.5);
-            if (d.out) d.out.node.port.postMessage(buf, [buf.buffer]);
+            if (d.out && at !== undefined) d.out.node.port.postMessage({ t: at, pcm: buf }, [buf.buffer]);
           },
           error: () => { try { d.dec.close(); } catch (err) {} delete rx.dec[slot]; if (d.out) d.out.node.disconnect(); },
         });
         d.dec.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1 });
       }
       if (d.dec.state !== "configured") return;
-      try { d.dec.decode(new EncodedAudioChunk({ type: "key", timestamp: t * 1000, data: body })); } catch (err) {}
+      try { d.dec.decode(new EncodedAudioChunk({ type: "key", timestamp: t * 1000, data: body })); d.ts.push(t); if (d.ts.length > 100) d.ts.shift(); } catch (err) {}
       said(s, p.id);
     }
     // What the page is told of a player: 'media' {video, audio} while they send, 'media-off'.
@@ -486,6 +566,7 @@
       const md = s.media;
       if (!md) return;
       const now = Date.now();
+      if (now - md.asked >= 1000) { md.asked = now; quality(s); }
       for (const id in md.rx) said(s, id);
       const level = (id, lv, p) => {
         const st = md.speaking[id] || (md.speaking[id] = { on: false, at: 0 });
@@ -889,6 +970,7 @@
           if (rx.said && peer) say(s, { type: "media-off", member: peer.p });
           delete md.rx[id];
         }
+        delete md.vq[id];
         delete md.share[id]; delete md.hear[id]; delete md.place[id]; delete md.place[id + "#screen"];
         drawAll(s);
       },
@@ -905,4 +987,5 @@
       },
     };
   };
+  window.ArcadeMedia.nextRate = nextRate;                 // for its test
 })();

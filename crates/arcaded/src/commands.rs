@@ -242,7 +242,7 @@ cmds! {
     "group.create" Message "name, members, description?" "Make a private group (members: @tags or addresses) and invite them.";
     "group.thread" Read "id" "A group's lines, members and extras.";
     "group.read" Message "id" "Mark a group read.";
-    "group.say" Message "id, text?, file?" "Write to a group.";
+    "group.say" Message "id, text?, file?, meta?" "Write to a group. meta: a small JSON object an app says beside the words (1024 bytes at most), sealed with them; the arcade never reads it, group.app_read gives it back.";
     "group.leave" Message "id" "Leave a group.";
     "group.app_list" Read "" "Your groups as apps see them: id, root (the same through every new key), admin, name, live room, members.";
     "group.app_read" Read "id, after?, limit?" "A group's lines for an app (oldest first).";
@@ -706,6 +706,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("max_collateral", "integer", "The most DGB units a mint may lock (what its review showed): more is refused."),
     ("chain", "string", "A chain key (arctest, arc, peptest, pep, doge, dgb, ...). Absent: the command's default, Pepecoin testnet for most (the answer's chain says which)."),
     ("changes", "object", "The changes to make."),
+    ("meta", "object", "A small JSON object an app says beside the words."),
     ("channel", "string", "A feed channel."),
     ("check", "boolean", "Look again (read the chains now) instead of answering from what is kept."),
     ("class", "integer", "Blob class: 0 permanent, 1 release, 2 temporary, 3 boost."),

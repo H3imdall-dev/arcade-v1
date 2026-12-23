@@ -252,6 +252,11 @@ The apps on this arcade, for any app that lists or opens other apps (an assistan
   changes when someone is removed) and admin (whether this account can remove members); remove(id, members) (600 s)
   → group (the new one): admins only, members as "@tag", address or {tag, address}; the window asks every time
   ("Remove from <group>?"). Sealed text still opens under the id it was sealed for.
+- V1.0 (2026-12-23): send(id, text, {meta}): meta is any JSON object of at most 1024 bytes. It is sealed with the line,
+  read() gives it back as line.meta, and the arcade never reads it: apps use it for what a line is about (an answer to
+  another line, a mark on it, a newer wording). Write words that make sense alone: Messages and older arcades show only
+  those. groups.meta is true where meta is carried (an older arcade drops it). update(id, {description, picture,
+  pinned}) → {txid, fee}: the group's admins only ("only the group's admins can change it"); list() gives the three back.
 - Account only (operator: "operator: group chats are an account's"; guest "sign in first").
 - Needs a card with Group chats on ("no card: only an app with a card can open group chats"; "off: turn on Group
   chats on this app's card"); send: not blank ("nothing to send"), ≤ 2000 chars ("too long: at most 2000

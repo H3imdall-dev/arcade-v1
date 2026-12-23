@@ -867,7 +867,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                 }
                 None => None,
             };
-            crate::grpsvc::say(node, &s("id").ok_or("id required")?, &s("text").unwrap_or_default(), file)
+            crate::grpsvc::app_say(node, &s("id").ok_or("id required")?, &s("text").unwrap_or_default(), file, &req["meta"])
         }
         "group.app_list" => crate::grpsvc::app_list(node),
         "group.app_read" => crate::grpsvc::app_read(node, &s("id").ok_or("id required")?, req["after"].as_u64().unwrap_or(0), req["limit"].as_u64().unwrap_or(200) as usize),

@@ -23,7 +23,12 @@
   window.arcade.groups = {
     list: function () { return ask({ op: 'list' }); },
     read: function (id, o) { o = o || {}; return ask({ op: 'read', group: id, after: o.after || 0, limit: o.limit || 200 }).then(function (r) { return r.lines; }); },
-    send: function (id, text) { return ask({ op: 'send', group: id, text: text }); },
+    // o.meta: a small JSON object beside the words (1024 bytes at most), sealed with them; read() gives it back as
+    // line.meta. The arcade never reads it. `meta: true` here says this arcade carries it.
+    meta: true,
+    send: function (id, text, o) { return ask({ op: 'send', group: id, text: text, meta: (o && o.meta) || undefined }); },
+    // Admins only: {description, picture (a small data: URL), pinned (a line's txid, or '' for none)}.
+    update: function (id, changes) { return ask({ op: 'update', group: id, changes: changes }); },
     leave: function (id) { return ask({ op: 'leave', group: id }, 600000); },
     seal: function (id, text) { return ask({ op: 'seal', group: id, text: text }).then(function (r) { return r.sealed; }); },
     open: function (id, sealed) { return ask({ op: 'open', group: id, sealed: sealed }).then(function (r) { return r.text; }); },

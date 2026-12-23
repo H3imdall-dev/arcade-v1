@@ -440,7 +440,15 @@
           if (text.length > 2000) throw new Error("too long: at most 2000 characters");
           if (Date.now() - lastSend < 400) throw new Error("busy: wait a moment");
           lastSend = Date.now();
-          const r = await api("group.say", { id: m.group, text });
+          const r = await api("group.say", { id: m.group, text, ...(m.meta && typeof m.meta === "object" ? { meta: m.meta } : {}) });
+          return { txid: r.id, fee: r.fee };
+        }
+        // The group's own card, by its admins (the arcade checks): never who the admins are.
+        case "update": {
+          const changes = {};
+          for (const k of ["description", "picture", "pinned"]) if (m.changes && typeof m.changes[k] === "string") changes[k] = m.changes[k].slice(0, k === "description" ? 500 : 6000);
+          if (!Object.keys(changes).length) throw new Error("nothing to change: description, picture or pinned");
+          const r = await api("group.update", { id: m.group, changes });
           return { txid: r.id, fee: r.fee };
         }
         case "leave": { await api("group.leave", { id: m.group }); return { left: m.group }; }
@@ -468,7 +476,7 @@
           return { group: (await api("group.app_list")).groups.find((g) => g.id === r.id) || { id: r.id, name } };
         }
         case "save": return await saveFile(m);
-        default: throw new Error("groups ops are list, read, send, leave, seal, open, people, add, remove, create and save");
+        default: throw new Error("groups ops are list, read, send, update, leave, seal, open, people, add, remove, create and save");
       }
     },
     // The public feed (arcade.feed): reads for any app; posts, acts, follows and mutes only with its Feed switch on
