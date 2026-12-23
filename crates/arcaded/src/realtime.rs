@@ -2,7 +2,11 @@
 //! (mesh/node.py, web/realtime.py; docs/compat/APP_API.md A2).
 //!
 //! - `sub` frames say which rooms (blake2b-8 of "<game>/<room>") an arcade has players in. They
-//!   flood the mesh; the link a sub first came in on is the route back to its arcade.
+//!   flood the mesh; the link a sub first came in on is the route back to its arcade. That arcade
+//!   may pass subs on and nothing else (an old one, a tunnel that drops), so the other links the
+//!   sub came in on are kept too: a link something from there really came in on is the route, and
+//!   until there is one our own frames go by two of the others as well (2026-12-23). A direct link
+//!   to an arcade is always the way to it. None of this changes a frame.
 //! - `pub` frames (msg, join, leave, here) travel those routes. Each is Ed25519-signed by the
 //!   arcade it starts at, over the canonical JSON of its header (minus sig, hops, d) + payload.
 //! - A player is vouched by a cert: their address signs "arcade-realtime\n<net>\n<node>\n<address>
@@ -36,6 +40,12 @@ const SUB_EVERY: Duration = Duration::from_secs(30);
 const ROUTE_LIFE: u64 = 105;
 /// Room routes (room, origin) kept in all; a sub past this adds no new ones.
 const MAX_ROUTES: usize = 16384;
+/// Links kept per arcade as ways to it, and how many of them (beside the route) our frames also take while none has
+/// brought anything from there.
+const MAX_WAYS: usize = 8;
+const EXTRA_WAYS: usize = 2;
+/// A link that brought a room frame of an arcade is the way to it for this long (its players' beat is 8 s).
+const PROVEN_LIFE: u64 = 30;
 /// Arcades whose sub we remember hearing.
 const MAX_HEARD: usize = 4096;
 /// Subs taken from one link: 30 a second, 120 at once (every arcade's sub passes each link
@@ -130,6 +140,12 @@ struct St {
     /// origin -> (link its sub came in on, when): the way back to that arcade (node._via),
     /// used to route introductions (crate::udpsvc).
     heard: HashMap<String, (String, u64)>,
+    /// origin -> every link its subs came in on lately, with when.
+    ways: HashMap<String, BTreeMap<String, u64>>,
+    /// origin -> the link a room frame of its own last came in on, with when.
+    proven: HashMap<String, (String, u64)>,
+    /// Turns the extra ways round, so each gets its turn.
+    turn: usize,
     /// origin -> the fast lane to that arcade (fastlane.rs).
     lanes: HashMap<String, fast::Lane>,
     /// "origin:q" of fx frames taken lately (each is taken once), with when (seconds).
@@ -359,6 +375,58 @@ fn queue(st: &mut St, link: &str, f: Frame) {
 
 /// Send a pub along the routes to the arcades with players in its room (never back where it
 /// came from), one copy per next hop with "d" naming whom that copy is for.
+/// `hop` brought a sub of `origin`: one more way to it.
+fn way_seen(st: &mut St, origin: &str, hop: &str, now: u64) {
+    if !st.heard.contains_key(origin) {
+        return;
+    }
+    let w = st.ways.entry(origin.to_string()).or_default();
+    if w.len() < MAX_WAYS || w.contains_key(hop) {
+        w.insert(hop.to_string(), now);
+    } else if let Some(old) = w.iter().filter(|(_, at)| now.saturating_sub(**at) > ROUTE_LIFE).map(|(h, _)| h.clone()).next() {
+        w.remove(&old);
+        w.insert(hop.to_string(), now);
+    }
+}
+
+/// The link that has really brought something from `origin` lately.
+fn proven_hop(st: &St, origin: &str, now: u64) -> Option<String> {
+    st.proven.get(origin).filter(|(_, at)| now.saturating_sub(*at) <= PROVEN_LIFE).map(|(h, _)| h.clone())
+}
+
+/// A room frame of `origin` came in on `hop`, before any other copy of it: that way works. It becomes the route unless
+/// another proven one is in use (two good ways don't take turns).
+fn way_works(st: &mut St, origin: &str, hop: &str, now: u64) {
+    match proven_hop(st, origin, now) {
+        Some(h) if h != hop => return,
+        _ => {}
+    }
+    if st.proven.len() >= MAX_HEARD && !st.proven.contains_key(origin) {
+        return;
+    }
+    st.proven.insert(origin.to_string(), (hop.to_string(), now));
+    for r in st.routes.values_mut() {
+        if let Some(x) = r.get_mut(origin) {
+            x.0 = hop.to_string();
+        }
+    }
+}
+
+/// The links frames for `origin` leave on, its route being `route`: its own when there is one, else the route, and while
+/// nothing has come from there, for frames of ours (`own`), a couple of the other ways too.
+fn hops_for(st: &St, origin: &str, route: &str, live: &HashSet<String>, own: bool, now: u64) -> Vec<String> {
+    if live.contains(origin) {
+        return vec![origin.to_string()];
+    }
+    let mut out: Vec<String> = live.contains(route).then(|| route.to_string()).into_iter().collect();
+    if own && proven_hop(st, origin, now).is_none() || out.is_empty() {
+        let others: Vec<&String> = st.ways.get(origin).into_iter().flatten().filter(|(h, at)| h.as_str() != route && live.contains(*h) && now.saturating_sub(**at) < ROUTE_LIFE).map(|(h, _)| h).collect();
+        let n = if own { EXTRA_WAYS } else { 1 }.min(others.len());
+        out.extend((0..n).map(|i| others[(st.turn + i) % others.len()].clone()));
+    }
+    out
+}
+
 fn forward_pub(node: &Node, st: &mut St, h: &Value, blob: &[u8], came_from: Option<&str>) {
     let rid = room_id(h["r"].as_str().unwrap_or(""));
     let origin = h["o"].as_str().unwrap_or("").to_string();
@@ -369,15 +437,22 @@ fn forward_pub(node: &Node, st: &mut St, h: &Value, blob: &[u8], came_from: Opti
     let mut by_hop: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if let Some(r) = st.routes.get(&rid) {
         for (o, (hop, exp)) in r {
-            if *exp < now || *o == origin || *o == me || Some(hop.as_str()) == came_from || !live.contains(hop) {
+            if *exp < now || *o == origin || *o == me {
                 continue;
             }
             let short = o[..SHORT.min(o.len())].to_string();
             if only.as_ref().is_some_and(|s| !s.contains(&short)) {
                 continue;
             }
-            by_hop.entry(hop.clone()).or_default().push(short);
+            for h in hops_for(st, o, hop, &live, came_from.is_none(), now) {
+                if Some(h.as_str()) != came_from {
+                    by_hop.entry(h).or_default().push(short.clone());
+                }
+            }
         }
+    }
+    if came_from.is_none() {
+        st.turn = st.turn.wrapping_add(1);
     }
     for (hop, mut shorts) in by_hop {
         shorts.sort();
@@ -458,7 +533,13 @@ fn fresh(h: &Value) -> Option<String> {
 
 fn on_sub(node: &Node, st: &mut St, from: &str, h: &Value) {
     let Some(key) = fresh(h) else { return };
-    if st.seen.contains_key(&key) || h["hops"].as_u64().unwrap_or(99) >= MAX_HOPS {
+    if st.seen.contains_key(&key) {
+        // The same word by another link: another way there.
+        let origin = h["o"].as_str().unwrap_or("").to_string();
+        way_seen(st, &origin, from, now_s());
+        return;
+    }
+    if h["hops"].as_u64().unwrap_or(99) >= MAX_HOPS {
         return;
     }
     if !allow(st, format!("sublink|{from}"), SUB_LINK_RATE, SUB_LINK_BURST) {
@@ -479,6 +560,10 @@ fn on_sub(node: &Node, st: &mut St, from: &str, h: &Value) {
     if st.heard.len() < MAX_HEARD || st.heard.contains_key(&origin) {
         st.heard.insert(origin.clone(), (from.to_string(), now_s()));
     }
+    way_seen(st, &origin, from, now_s());
+    // A way that works stays the route, whichever link was quickest with this.
+    let live: HashSet<String> = link_ids(node).into_iter().collect();
+    let hop = proven_hop(st, &origin, now_s()).filter(|h| live.contains(h)).unwrap_or_else(|| from.to_string());
     let exp = now_s() + ROUTE_LIFE;
     let wanted: HashSet<String> = rooms.iter().filter_map(|r| r.as_str().map(String::from)).collect();
     for (rid, r) in st.routes.iter_mut() {
@@ -497,7 +582,7 @@ fn on_sub(node: &Node, st: &mut St, from: &str, h: &Value) {
         let r = st.routes.entry(rid.clone()).or_default();
         let new = !known;
         total += new as usize;
-        r.insert(origin.clone(), (from.to_string(), exp));
+        r.insert(origin.clone(), (hop.clone(), exp));
         if new {
             if let Some(room) = ours.get(rid) {
                 if let Some(l) = st.locals.get_mut(room) {
@@ -545,6 +630,7 @@ fn on_pub(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]) {
         return;
     }
     st.seen.insert(key, now_s());
+    way_works(st, &origin, from, now_s());
     if kind == "msg" && !allow(st, format!("fw|{origin}|{member}"), 10.0, 20.0) {
         return;
     }
@@ -654,7 +740,7 @@ pub fn routes(origin: Option<&str>) -> Value {
             continue;
         }
         let rooms: Vec<&String> = st.routes.iter().filter(|(_, r)| r.contains_key(o)).map(|(rid, _)| rid).collect();
-        out.push(json!({"origin": o, "sub_via": via, "heard_s_ago": now.saturating_sub(*at), "conns": st.conns.get(o), "carrier": carrier(&st, o),
+        out.push(json!({"origin": o, "sub_via": via, "heard_s_ago": now.saturating_sub(*at), "conns": st.conns.get(o), "carrier": carrier(&st, o), "ways": st.ways.get(o).map(|w| w.keys().cloned().collect::<Vec<_>>()), "works": proven_hop(&st, o, now),
                         "queued": st.outq.get(o).map(|q| q.len()).unwrap_or(0), "rooms": rooms}));
     }
     let mine: Vec<Value> = st.locals.keys().map(|r| json!({"room": r, "id": room_id(r)})).collect();
@@ -719,9 +805,66 @@ fn drop_conn(st: &mut St, peer: &str, conn: u64) {
     st.conns.remove(peer);
     st.via_conn.remove(peer);
     st.outq.remove(peer);
-    for r in st.routes.values_mut() {
-        r.retain(|_, (hop, _)| hop != peer);
+    for w in st.ways.values_mut() {
+        w.remove(peer);
     }
+    st.proven.retain(|_, (hop, _)| hop != peer);
+    // What went by it goes by another way there, when one is known.
+    let (now, ways) = (now_s(), &st.ways);
+    for r in st.routes.values_mut() {
+        r.retain(|o, (hop, _)| {
+            if hop == peer {
+                match ways.get(o).and_then(|w| w.iter().filter(|(_, at)| now.saturating_sub(**at) < ROUTE_LIFE).max_by_key(|(_, at)| **at)) {
+                    Some((h, _)) => *hop = h.clone(),
+                    None => return false,
+                }
+            }
+            true
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_way_that_only_repeats_subs_is_not_the_only_way() {
+    let mut st = St::default();
+    let live: HashSet<String> = ["hole", "good", "other"].iter().map(|s| s.to_string()).collect();
+    let now = 1000;
+    st.heard.insert("far".into(), ("hole".into(), now));
+    st.routes.entry("room".into()).or_default().insert("far".into(), ("hole".into(), now + 100));
+    for h in ["hole", "good", "other"] {
+        way_seen(&mut st, "far", h, now);
+    }
+    // Nothing came from there yet: ours go by the others too; what we pass on for somebody else takes the route alone.
+    let mut h = hops_for(&st, "far", "hole", &live, true, now);
+    h.sort();
+    assert_eq!(h, ["good", "hole", "other"]);
+    assert_eq!(hops_for(&st, "far", "hole", &live, false, now), ["hole"]);
+    // Something came by "good": that is the way, for ours and for others', and a quicker one doesn't take over.
+    way_works(&mut st, "far", "good", now);
+    assert_eq!(st.routes["room"]["far"].0, "good");
+    assert_eq!(hops_for(&st, "far", "good", &live, true, now), ["good"]);
+    way_works(&mut st, "far", "other", now + 5);
+    assert_eq!(proven_hop(&st, "far", now + 5).as_deref(), Some("good"));
+    // Quiet for too long: the others are tried again, and one that works takes over.
+    assert_eq!(hops_for(&st, "far", "good", &live, true, now + PROVEN_LIFE + 1).len(), 3);
+    way_works(&mut st, "far", "other", now + PROVEN_LIFE + 1);
+    assert_eq!(st.routes["room"]["far"].0, "other");
+    // Its own link is always the way; an unknown arcade has no other.
+    let mut near = live.clone();
+    near.insert("far".into());
+    assert_eq!(hops_for(&st, "far", "other", &near, true, now), ["far"]);
+    way_seen(&mut st, "stranger", "good", now);
+    assert!(!st.ways.contains_key("stranger"));
+    // The link it goes by ends: another way at once, not at the next sub.
+    let now = now_s();
+    st.ways.insert("far".into(), [("hole".to_string(), now - 9), ("other".to_string(), now)].into());
+    st.conns.insert("other".into(), vec![7]);
+    drop_conn(&mut st, "other", 7);
+    assert_eq!(st.routes["room"]["far"].0, "hole");
+    st.conns.insert("hole".into(), vec![8]);
+    drop_conn(&mut st, "hole", 8);
+    assert!(!st.routes["room"].contains_key("far"));
 }
 
 // ---------------- the beat ----------------
@@ -789,6 +932,9 @@ pub fn run(node: Arc<Node>) {
         // Housekeeping.
         st.seen.retain(|_, at| now.saturating_sub(*at) < 180);
         st.heard.retain(|_, (_, at)| now.saturating_sub(*at) < 600);
+        let St { heard, ways, proven, .. } = &mut *st;
+        ways.retain(|o, _| heard.contains_key(o));
+        proven.retain(|_, (_, at)| now.saturating_sub(*at) <= PROVEN_LIFE);
         st.vetted.retain(|_, (_, until)| *until > now);
         st.buckets.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(60));
         for r in st.routes.values_mut() {

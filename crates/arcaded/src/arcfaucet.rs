@@ -360,6 +360,74 @@ fn fresh(at: u64, now: u64) -> bool {
     at <= now + SKEW_SECS && now.saturating_sub(at) < ASK_SECS
 }
 
+/// Whether ask `r` comes after `o`, the one kept: by when it was made, and of two made in the same second by address.
+/// Every arcade must order them alike. An ask that also counted as new for naming another address than the one kept (until
+/// v0.1.242) let two asks of one arcade replace each other for ever, each time passed on to the whole mesh: 80,000 frames
+/// a minute on one link (2026-12-23).
+fn later(r: &Value, o: &Value) -> bool {
+    let key = |v: &Value| (v["at"].as_u64().unwrap_or(0), v["addr"].as_str().unwrap_or("").to_string());
+    key(r) > key(o)
+}
+
+/// Payment notices kept per address.
+const MAX_SENT: usize = 8;
+
+/// Keep notice (`txid`, `at`) of a payment among the newest [`MAX_SENT`] of its address. True when it is new; one older than
+/// all of a full list isn't, or it and the one it pushed out would take turns being new.
+fn keep_notice(list: &mut Vec<(String, u64)>, txid: &str, at: u64) -> bool {
+    if list.iter().any(|(t, _)| t == txid) {
+        return false;
+    }
+    let oldest = (0..list.len()).min_by(|a, b| (list[*a].1, &list[*a].0).cmp(&(list[*b].1, &list[*b].0)));
+    if list.len() >= MAX_SENT {
+        let i = oldest.unwrap();
+        if (at, txid) <= (list[i].1, list[i].0.as_str()) {
+            return false;
+        }
+        list.remove(i);
+    }
+    list.push((txid.to_string(), at));
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn records_going_round_the_mesh_come_to_rest() {
+    // Five arcades in a ring, each passing on what is new to it to both sides; `start` is set going at arcade 0 and 2.
+    fn frames<R: Clone, S: Clone>(start: &[(usize, R)], empty: S, mut take: impl FnMut(&mut S, &R) -> bool) -> usize {
+        let mut at = vec![empty; 5];
+        let mut going: std::collections::VecDeque<(usize, R)> = start.iter().cloned().collect();
+        let mut n = 0;
+        while let Some((i, r)) = going.pop_front() {
+            n += 1;
+            if n > 10_000 {
+                return n;
+            }
+            if take(&mut at[i], &r) {
+                going.push_back(((i + 1) % 5, r.clone()));
+                going.push_back(((i + 4) % 5, r));
+            }
+        }
+        n
+    }
+    // One arcade's two asks, for its first account's address and the next one's.
+    let ask = |addr: &str, at: u64| json!({"a": "n", "addr": addr, "at": at, "k": "node"});
+    for (a, b) in [(ask("B1", 100), ask("A2", 200)), (ask("A2", 200), ask("B1", 100)), (ask("A", 100), ask("B", 100))] {
+        let n = frames(&[(0, a), (2, b)], None::<Value>, |kept, r| {
+            let new = kept.as_ref().is_none_or(|o| later(r, o));
+            if new {
+                *kept = Some(r.clone());
+            }
+            new
+        });
+        assert!(n < 40, "{n} frames");
+    }
+    // More payments to one address than are kept.
+    let sent: Vec<(usize, (String, u64))> = (0..30).map(|i| (i % 5, (format!("tx{i:02}"), 100 + (i as u64 * 7) % 13))).collect();
+    let n = frames(&sent, Vec::new(), |list, (t, at)| keep_notice(list, t, *at));
+    assert!(n < 500, "{n} frames");
+}
+
 /// An `af` frame arrived: keep asks and payment notices; pass each new one on once.
 pub fn on_frame(node: &Node, head: &Value) {
     let now = arcade_app::now();
@@ -407,8 +475,9 @@ pub fn on_frame(node: &Node, head: &Value) {
                     if !st.nodes.contains_key(id) && st.nodes.len() >= MAX_ADDRS {
                         continue;
                     }
-                    // The same signed ask said again is passed on once only.
-                    let newer = st.nodes.get(id).map(|o| o["at"].as_u64() < Some(at) || o["addr"] != r["addr"]).unwrap_or(true);
+                    // The same signed ask said again is passed on once only, and an older one never, whatever address it
+                    // names: an arcade that switched accounts has two asks going round.
+                    let newer = st.nodes.get(id).is_none_or(|o| later(r, o));
                     if newer {
                         st.nodes.insert(id.to_string(), r.clone());
                         drop(st);
@@ -421,14 +490,7 @@ pub fn on_frame(node: &Node, head: &Value) {
                     if !st.sent.contains_key(addr) && st.sent.len() >= MAX_ADDRS {
                         continue;
                     }
-                    let list = st.sent.entry(addr.to_string()).or_default();
-                    let new = !list.iter().any(|(t, _)| t == txid);
-                    if new {
-                        list.push((txid.to_string(), at));
-                        if list.len() > 8 {
-                            list.remove(0);
-                        }
-                    }
+                    let new = keep_notice(st.sent.entry(addr.to_string()).or_default(), txid, at);
                     if new {
                         if let Some(id) = r["node"].as_str() {
                             drop(st);
