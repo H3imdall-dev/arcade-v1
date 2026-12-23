@@ -110,6 +110,23 @@
   // ---------- pieces ----------
   const bytes = (n) => n == null ? "" : n < 1024 ? `${fmt(n)} bytes` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} kB` : `${(n / 1048576).toFixed(1)} MB`;
   const placeholder = (text, c) => h("div", { class: "x-ph" }, text, c && c.size != null ? h("div", { class: "faint" }, bytes(c.size)) : "");
+  // A picture this arcade's screening is still checking comes as its 320×320 "checking" cover (never cached). Its
+  // HEAD waits for the check a moment: then the picture is loaded again (the picture, or the cover screening chose),
+  // or, still checking, a little later (at most 12 times).
+  function recheck(img, src) {
+    let tries = 0;
+    const load = () => { if (img.isConnected) img.src = `${src}${src.includes("?") ? "&" : "?"}again=${tries}`; };
+    img.addEventListener("load", function again() {
+      if (img.naturalWidth !== 320 || img.naturalHeight !== 320 || tries >= 12) return;
+      tries += 1;
+      fetch(src, { method: "HEAD", cache: "no-store" }).then((r) => {
+        if (r.headers.get("X-Arcade-Screening") === "checking") return setTimeout(load, Math.min(600 * tries, 5000));
+        // Checked: shown once more, as screening says (a 320×320 picture is not asked about again).
+        img.removeEventListener("load", again);
+        load();
+      }).catch(() => {});
+    });
+  }
   function preview(i, big) {
     const t = h("div", { class: big ? "x-big" : "x-thumb" });
     // A launch's mint is drawn as the collection item it got (the launch index says which), not as its JSON.
@@ -128,6 +145,7 @@
       t.classList.add("pic");
       const img = h("img", { src: c.src && httpBase ? httpBase + c.src : c.data, alt: `inscription ${i.n}`, loading: "lazy", decoding: "async" });
       img.onerror = () => img.replaceWith(h("div", { class: "x-ph" }, "image not available"));
+      if (c.src && httpBase) recheck(img, httpBase + c.src);
       t.append(img);
     }
     else if ((c.kind === "html" || c.kind === "svg") && c.src && httpBase) {

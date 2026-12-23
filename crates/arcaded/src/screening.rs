@@ -54,8 +54,10 @@ const WAIT: Duration = Duration::from_millis(2500);
 /// Waiting checks, at most, and their bytes.
 const QUEUE_MAX: usize = 256;
 const QUEUE_BYTES: usize = 64 << 20;
-/// Checks at once.
-const WORKERS: usize = 2;
+/// Checks at once (the screening models on offer answer two to four at once: more in flight keeps them busy).
+const WORKERS: usize = 4;
+/// A list's pictures checked ahead of the page asking for them (crate::explorer): at most this many a list.
+pub const AHEAD_MAX: usize = 48;
 /// Verdicts kept in memory (the rest are read from the store).
 const MEM_MAX: usize = 20_000;
 /// Offers looked at, the one in use tested again, a passed test trusted for.
@@ -376,6 +378,23 @@ pub fn gate(node: &Node, local: bool, reveal: bool, ctype: &str, bytes: &[u8]) -
     gate_with(local, reveal, ctype, bytes, &|sha| stored(node, sha), &marks)
 }
 
+/// Check content ahead of a page asking for it (a list's pictures, crate::explorer): queued when this arcade's
+/// screener answers and nothing decided it yet; never waits. The operator's own marks need no check.
+pub fn ahead(node: &Node, ctype: &str, bytes: &[u8]) {
+    if bytes.is_empty() || !working() {
+        return;
+    }
+    let Some(kind) = kind_of(ctype, bytes) else { return };
+    if kind == Kind::Picture && bytes.len() > PICTURE_MAX {
+        return;
+    }
+    let sha = hex::encode(Sha256::digest(bytes));
+    if crate::screenmarks::own_word(&sha).is_some() || stored(node, &sha).is_some() {
+        return;
+    }
+    enqueue(Job { sha, content: content_for(kind, ctype, bytes), size: bytes.len() });
+}
+
 /// Marks (crate::screenmarks) as the gate reads them: whether the operator marked or allowed anything, the operator's
 /// word on one item, and other arcades' marks of it.
 struct Marks<'a> {
@@ -476,12 +495,20 @@ fn cover(kind: Kind, why: &'static str) -> Gate {
             let svg = format!(
                 "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"320\" height=\"320\" viewBox=\"0 0 320 320\"><rect width=\"320\" height=\"320\" fill=\"#2b2f36\"/>\
                  <text x=\"160\" y=\"150\" fill=\"#e8e8e8\" font-family=\"sans-serif\" font-size=\"22\" text-anchor=\"middle\">{title}</text>\
-                 <text x=\"160\" y=\"182\" fill=\"#a8adb5\" font-family=\"sans-serif\" font-size=\"12\" text-anchor=\"middle\">{}</text></svg>",
+                 <text x=\"160\" y=\"182\" fill=\"#a8adb5\" font-family=\"sans-serif\" font-size=\"12\" text-anchor=\"middle\">{}</text>{}</svg>",
                 match why {
                     "sensitive" => "screening hid it",
                     "marked" => "other arcades marked it",
                     "checking" => "screening it now",
                     _ => "screening is off-line",
+                },
+                // Checking: a bar runs along the bottom while the check is under way (the Explorer loads it again).
+                if why == "checking" {
+                    "<rect x=\"40\" y=\"214\" width=\"240\" height=\"4\" rx=\"2\" fill=\"#3a3f48\"/>\
+                     <rect x=\"40\" y=\"214\" width=\"60\" height=\"4\" rx=\"2\" fill=\"#8fb3ff\">\
+                     <animate attributeName=\"x\" values=\"40;220;40\" dur=\"1.6s\" repeatCount=\"indefinite\"/></rect>"
+                } else {
+                    ""
                 }
             );
             Gate::Cover { ctype: "image/svg+xml", body: svg.into_bytes(), why }
@@ -1038,6 +1065,20 @@ mod tests {
         let mut v = vec![o("screen-b", "b", 5, false, true), o("screen-a", "a", 1, false, false), o("screen-c", "c", 9, true, true), o("screen-d", "d", 1, false, true)];
         order(&mut v);
         assert_eq!(v.iter().map(|x| x.model.as_str()).collect::<Vec<_>>(), ["screen-c", "screen-d", "screen-a", "screen-b"]);
+    }
+
+    #[test]
+    fn checking_cover_runs_a_bar() {
+        let body = |why| match cover(Kind::Picture, why) {
+            Gate::Cover { body, ctype, .. } => {
+                assert_eq!(ctype, "image/svg+xml");
+                String::from_utf8(body).unwrap()
+            }
+            _ => panic!("a cover"),
+        };
+        // 320×320: the Explorer knows it by its size before asking again.
+        assert!(body("checking").contains("width=\"320\" height=\"320\"") && body("checking").contains("<animate"));
+        assert!(!body("sensitive").contains("<animate"));
     }
 
     #[test]

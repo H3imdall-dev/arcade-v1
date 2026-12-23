@@ -320,6 +320,12 @@ fn screened(node: &Node, s: &mut TcpStream, r: &Req, is_local: bool, ctype: &str
             let mut h: Vec<(&str, String)> = head.iter().filter(|(k, _)| !matches!(*k, "ETag" | "Cache-Control")).cloned().collect();
             h.push(("Cache-Control", "no-store".into()));
             h.push(("X-Arcade-Screening", why.into()));
+            // The Explorer (another origin in the desktop app) reads it to load a "checking" cover again.
+            if let Some(e) = h.iter_mut().find(|(k, _)| *k == "Access-Control-Expose-Headers") {
+                e.1.push_str(", X-Arcade-Screening");
+            } else if h.iter().any(|(k, _)| *k == "Access-Control-Allow-Origin") {
+                h.push(("Access-Control-Expose-Headers", "X-Arcade-Screening".into()));
+            }
             respond(s, "200 OK", ctype, &h, if r.method == "HEAD" { &[] } else { &body })
         }
         crate::screening::Gate::Refuse => respond(

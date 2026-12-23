@@ -571,6 +571,7 @@ pub fn handle_with(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
         if let Ok(v) = out.as_mut() {
             let p = req["chain"].as_str().and_then(crate::chains::find).unwrap_or(node.params);
             link_previews(v, link_max(p));
+            check_ahead(node, v);
         }
     }
     if let Ok(v) = out.as_mut() {
@@ -792,6 +793,59 @@ fn blocks_page(node: &Node, req: &Value, img_links: bool) -> R {
     };
     Ok(json!({"items": items, "offset": offset, "limit": limit, "limit_applied": (asked > limit).then_some(limit),
               "next": next, "chain": p.key, "as_of": as_of, "source": source}))
+}
+
+/// A list's pictures (as [`link_previews`] linked them, kept here) checked by this arcade's screening before the
+/// page asks for each (crate::screening::ahead): a page of 36 is then checked side by side, not as the browser
+/// happens to ask for them six at a time. The newest list goes first (one turned past is not looked at).
+fn check_ahead(node: &Node, v: &Value) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static NEXT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn ids(v: &Value, out: &mut Vec<String>) {
+        if out.len() >= crate::screening::AHEAD_MAX {
+            return;
+        }
+        match v {
+            Value::Array(a) => a.iter().for_each(|x| ids(x, out)),
+            Value::Object(o) => {
+                if o["content"]["kind"] == "image" {
+                    if let Some(id) = o["content"]["src"].as_str().and_then(|s| s.strip_prefix("/content/")) {
+                        if !out.iter().any(|x| x == id) {
+                            out.push(id.to_string());
+                        }
+                    }
+                }
+                o.values().for_each(|x| ids(x, out));
+            }
+            _ => {}
+        }
+    }
+    let mut list = Vec::new();
+    ids(v, &mut list);
+    let Some(node) = node.try_arc().filter(|_| !list.is_empty()) else { return };
+    list.reverse();
+    *NEXT.lock().unwrap() = list;
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("screening ahead".into()).spawn(move || loop {
+        let Some(id) = NEXT.lock().unwrap().pop() else {
+            BUSY.store(false, Ordering::Release);
+            // A list that came in as this one ended: looked at too.
+            if NEXT.lock().unwrap().is_empty() || BUSY.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            continue;
+        };
+        // Kept here only (`ask` false): nothing is fetched from the mesh for a look ahead.
+        if let Some((ct, bytes, _)) = crate::namesites::content(&node, &id, false) {
+            crate::screening::ahead(&node, &ct, &bytes);
+        }
+    });
+    if spawned.is_err() {
+        BUSY.store(false, Ordering::Release);
+    }
 }
 
 /// Previews another arcade made (a borrowed chain, or an index asked on the mesh) carry an
