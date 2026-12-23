@@ -964,7 +964,13 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                 }
                 Ok(v)
             } else {
-                crate::doginals::inscribe(node, &chain, &ctype, &bytes, to.as_deref(), s("name").as_deref(), &x)
+                let r = crate::doginals::inscribe(node, &chain, &ctype, &bytes, to.as_deref(), s("name").as_deref(), &x)?;
+                // A run of files sent together (the window's queue): its id, its name, the file's place in it, kept
+                // with the job so Jobs can download the run's ids in order.
+                if let Some(run) = s("run").filter(|r| !r.is_empty() && r.len() <= 80) {
+                    crate::doginals::set_run(node, &r, &run, s("run_name").as_deref(), req["run_n"].as_u64());
+                }
+                Ok(r)
             }
         }
         "ord.inscribe_status" => crate::doginals::status(node, s("id").as_deref()),

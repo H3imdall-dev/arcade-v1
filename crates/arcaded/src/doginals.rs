@@ -887,6 +887,19 @@ fn small_text(node: &Node, j: &Value) -> Option<String> {
 /// The longest text `view` gives whole (common.js tokenOfText reads no longer one either).
 const SMALL_TEXT: u64 = 1000;
 
+/// The run a job belongs to (crate::api ord.inscribe `run`): kept with its journal, shown by ord.inscribe_list.
+pub fn set_run(node: &Node, r: &Value, run: &str, name: Option<&str>, n: Option<u64>) {
+    let Some(key) = r["key"].as_str() else { return };
+    if let Some(mut j) = journal(node, key) {
+        if j["run"].is_null() {
+            j["run"] = json!(run);
+            j["run_name"] = json!(name.map(|n| n.chars().take(120).collect::<String>()));
+            j["run_n"] = json!(n);
+            let _ = save(node, &j);
+        }
+    }
+}
+
 fn view(node: &Node, j: &Value) -> Value {
     let (sent, total) = (j["sent"].as_u64().unwrap_or(0) as usize, j["total"].as_u64().unwrap_or(0) as usize);
     let done = j["done"] == true;
@@ -930,6 +943,7 @@ fn view(node: &Node, j: &Value) -> Value {
         "state": state, "note": note, "format": j["format"].as_str().unwrap_or("doginals"),
         "in_blocks": j["mined"].as_u64().unwrap_or(0), "retry_at": j["retry_at"], "settled": j["settled"] == true,
         "change": j["change"], "change_value": j["change_value"], "text": small_text(node, j),
+        "run": j["run"], "run_name": j["run_name"], "run_n": j["run_n"],
     })
 }
 
