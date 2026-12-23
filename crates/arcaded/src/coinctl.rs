@@ -133,7 +133,7 @@ pub fn freeze(node: &Node, key: &str, ops: &[OutPoint], on: bool) -> R {
     freeze_on(node, crate::chains::find(key).ok_or_else(|| format!("unknown chain {key}"))?, ops, on)
 }
 
-fn freeze_on(node: &Node, p: &ChainParams, ops: &[OutPoint], on: bool) -> R {
+pub(crate) fn freeze_on(node: &Node, p: &ChainParams, ops: &[OutPoint], on: bool) -> R {
     if ops.is_empty() {
         return Err("coins required (a list of \"txid:vout\")".into());
     }

@@ -598,7 +598,9 @@ fn wallet_coins(node: &Node, p: &'static ChainParams) -> Result<(Vec<arcade_wall
 
 /// The change of this arcade's inscription commits on `p` that are waiting for a block (in the pool, nothing spending
 /// them), oldest first: a run's next file pays from the last one, so the files go out as one row (the row's limit,
-/// crate::chainlimit, holds the rest for the next block). Never a coin another commit of ours spends.
+/// crate::chainlimit, holds the rest for the next block). Never a coin another commit of ours spends, one frozen by hand
+/// or held by a mint job (crate::coinctl::frozen: that change is the job's next mint), nor change to another address
+/// than `change` (made under another account or address type: this wallet's keys in use don't sign for it).
 fn waiting_change(node: &Node, p: &ChainParams, change: &[u8]) -> Vec<Utxo> {
     if crate::arcsvc::own(p) {
         return Vec::new();
@@ -606,17 +608,22 @@ fn waiting_change(node: &Node, p: &ChainParams, change: &[u8]) -> Vec<Utxo> {
     let borrowed = crate::borrow::is_borrowed(p.key);
     let used = own_spent(node, p);
     let spent = if borrowed { crate::borrow::waiting_spent(p.key) } else { Default::default() };
+    let pool = if borrowed { crate::borrow::pool_txs(p) } else { Vec::new() };
+    let frozen = crate::coinctl::frozen(node, p);
     let mut out = Vec::new();
     for j in journals(node).into_iter().filter(|j| j["chain"] == p.key && j["void"] != true && j["stopped"] != true && j["sent"].as_u64().unwrap_or(0) > 0) {
         let Some((txid, vout)) = j["change"].as_str().and_then(|c| c.split_once(':')) else { continue };
         let (Ok(txid), Ok(vout)) = (arcade_chain::Hash256::from_hex(txid), vout.parse::<u32>()) else { continue };
         let op = arcade_chain::OutPoint { txid, vout };
-        let pooled = if borrowed { crate::borrow::pooled(p, &txid) } else { node.chain.mempool_tx(p.chain_no, &txid).ok().flatten().is_some() };
+        let commit = if borrowed {
+            pool.iter().find(|t| t.txid == txid).cloned()
+        } else {
+            node.chain.mempool_tx(p.chain_no, &txid).ok().flatten().and_then(|raw| Tx::parse_with(&raw, &p.format).ok())
+        };
+        let Some(coin) = commit.and_then(|t| t.outputs.get(vout as usize).cloned()).filter(|o| o.script_pubkey == change) else { continue };
         let free = if borrowed { !spent.contains(&op) } else { node.chain.mempool_spender(p.chain_no, &op).ok().flatten().is_none() };
-        if pooled && free && !used.contains(&op) && !node.pending_spent.lock().unwrap().contains(&op) {
-            if let Some(v) = j["change_value"].as_u64() {
-                out.push(Utxo { outpoint: op, value: v, script: change.to_vec() });
-            }
+        if free && !used.contains(&op) && !frozen.contains(&op) && !node.pending_spent.lock().unwrap().contains(&op) {
+            out.push(Utxo { outpoint: op, value: coin.value, script: coin.script_pubkey });
         }
     }
     out
@@ -888,16 +895,18 @@ fn small_text(node: &Node, j: &Value) -> Option<String> {
 const SMALL_TEXT: u64 = 1000;
 
 /// The run a job belongs to (crate::api ord.inscribe `run`): kept with its journal, shown by ord.inscribe_list.
+/// Under the jobs' lock: the background pass saves what it sent to the same journal.
 pub fn set_run(node: &Node, r: &Value, run: &str, name: Option<&str>, n: Option<u64>) {
     let Some(key) = r["key"].as_str() else { return };
-    if let Some(mut j) = journal(node, key) {
-        if j["run"].is_null() {
+    let _ = locked(|| {
+        if let Some(mut j) = journal(node, key).filter(|j| j["run"].is_null()) {
             j["run"] = json!(run);
             j["run_name"] = json!(name.map(|n| n.chars().take(120).collect::<String>()));
             j["run_n"] = json!(n);
-            let _ = save(node, &j);
+            save(node, &j)?;
         }
-    }
+        Ok(())
+    });
 }
 
 fn view(node: &Node, j: &Value) -> Value {
@@ -1762,7 +1771,15 @@ mod tests {
         save(node, &j).unwrap();
         let got = waiting_change(node, p, &p2pkh(1));
         assert_eq!(got.len(), 1);
-        assert_eq!((got[0].outpoint, got[0].value), (arcade_chain::OutPoint { txid: commit.txid, vout: 1 }, 1000));
+        let op = arcade_chain::OutPoint { txid: commit.txid, vout: 1 };
+        assert_eq!((got[0].outpoint, got[0].value), (op, 1000));
+        // The wallet's change goes to another address now (another account, another address type): not its coin to sign.
+        assert!(waiting_change(node, p, &p2pkh(2)).is_empty());
+        // Frozen, by hand or by a mint job that spends it next: left alone, and offered again once let go.
+        crate::coinctl::freeze_on(node, p, &[op], true).unwrap();
+        assert!(waiting_change(node, p, &p2pkh(1)).is_empty());
+        crate::coinctl::freeze_on(node, p, &[op], false).unwrap();
+        assert_eq!(waiting_change(node, p, &p2pkh(1)).len(), 1);
         // Spent by a waiting transaction (the next file's commit): not offered again.
         let next = tx(&[(commit.txid, 1)], &[(900, p2pkh(1))], 8);
         assert!(node.chain.mempool_add(p, &next, arcade_app::now()).unwrap());

@@ -2283,8 +2283,9 @@ const INSC = (() => {
       open.length || dunes.length || mints.cards.length || queued.length ? "" : h("p", { class: "insc-hint" }, `Nothing is going out on ${pickedName()} now. Finished jobs are under Completed jobs.`),
       ...groupJobs(open).flatMap((g) => {
         const waitingHere = g.run ? queued.filter((f) => f.run === g.run).length : 0;
-        if (g.files.length === 1 && !waitingHere && g.kind === "Files" && !g.run) return [oneJob(g.files[0])];
         const runAll = g.run ? all.filter((j) => j.run === g.run) : g.files;
+        // One file on its own: its own card, with its Stop button in sight.
+        if (runAll.length === 1 && !waitingHere && g.kind === "Files") return [oneJob(g.files[0])];
         const n = runAll.length + waitingHere, done = runAll.filter((j) => j.state === "confirmed").length, out = runAll.length;
         const bad = g.files.filter((j) => j.state === "refused" || j.state === "retrying").length;
         return [h("div", { class: "card insc-job" },
@@ -2419,10 +2420,14 @@ const INSC = (() => {
     document.body.append(a); a.click(); a.remove();
   }
   const idsButton = (g) => g.kind === "Files" ? h("button", { class: "insc-ids", onclick: () => downloadRun(g) }, "Download ids") : "";
-  // Each file of a job, under "Show the files": its name, state and id.
+  // Each file of a job, under "Show the files": its name, state and id. Left open when the list is drawn again (Jobs is
+  // drawn every few seconds).
+  const filesOpen = new Set();
   function filesList(g, each) {
     const d = h("details", { class: "insc-jfiles" }, h("summary", {}, `Show the ${g.files.length} ${g.kind === "Files" ? "files" : "inscriptions"}`));
-    d.addEventListener("toggle", () => { if (d.open && d.children.length === 1) d.append(...g.files.map(each)); }, { once: false });
+    const fill = () => { if (d.children.length === 1) d.append(...g.files.map(each)); };
+    if (filesOpen.has(g.key)) { d.open = true; fill(); }
+    d.addEventListener("toggle", () => { if (d.open) { filesOpen.add(g.key); fill(); } else if (d.isConnected) filesOpen.delete(g.key); });
     return d;
   }
 
