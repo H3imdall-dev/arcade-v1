@@ -2181,7 +2181,10 @@ const INSC = (() => {
     const gaps = numberGaps();
     if (gaps && !gaps.ok) { st.confirm = false; price(); return say("insc-msg", gaps.why, true); }
     const to = st.toAddr;
-    st.queue.push(...ordered().map((f) => ({ ...f, chain: st.chain, to })));
+    // (runId, not run: run() below sends the queue.)
+    const files = ordered(), runId = "run-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 7);
+    const runName = files.length > 1 ? `${stemOf(files[0].name)} × ${files.length}` : files[0] ? files[0].name : "";
+    st.queue.push(...files.map((f, i) => ({ ...f, chain: st.chain, to, run: runId, runName, runN: i + 1 })));
     st.files = []; st.confirm = false;
     drawFiles(); price();
     say("insc-msg", "Started. Follow it under Jobs; keep this window open until every file has started.");
@@ -2228,7 +2231,7 @@ const INSC = (() => {
           }
         }
         try {
-          const r = await api("ord.inscribe", { chain: f.chain, data: f.data, encoding: "base64", contenttype: f.type, to: f.to || undefined, name: f.name, nonce: f.nonce || undefined, client_ref: f.nonce || undefined });
+          const r = await api("ord.inscribe", { chain: f.chain, data: f.data, encoding: "base64", contenttype: f.type, to: f.to || undefined, name: f.name, nonce: f.nonce || undefined, client_ref: f.nonce || undefined, run: f.run || undefined, run_name: f.runName || undefined, run_n: f.runN || undefined });
           last = r.id;
           if (f.claim) claimsSent.add(claimKey(f.chain, f.claim));
           if (f.pic) { st.pics.set(r.id, f.pic); keepPic(r.id, f.pic); }
@@ -2266,8 +2269,10 @@ const INSC = (() => {
     const queued = st.queue.filter((f) => f.chain === st.chain);
     const dunes = await duneJobCards(true);
     // Files still to start: one card that fills as they start (no list of names).
-    const qCard = queued.length ? h("div", { class: "card insc-job" },
-      h("div", { class: "insc-jhead" }, h("strong", {}, `${queued.length} waiting to start`), h("span", { class: "insc-hint" }, pickedName())),
+    const outRuns = new Set(open.map((j) => j.run).filter(Boolean));
+    const alone = queued.filter((f) => !f.run || !outRuns.has(f.run));
+    const qCard = alone.length ? h("div", { class: "card insc-job" },
+      h("div", { class: "insc-jhead" }, h("strong", {}, alone[0].runName ? `${alone[0].runName.replace(/ × \d+$/, "")}: ${alone.length} waiting to start` : `${alone.length} waiting to start`), h("span", { class: "insc-hint" }, pickedName())),
       h("div", { class: "insc-bar" }, h("i", { class: "s", style: `width:${100 * (1 - queued.length / Math.max(queued.length, st.queueBig || queued.length))}%` })),
       h("div", { class: "insc-hint" }, "They start one after another; keep this window open until every one has.")) : "";
     if (!queued.length) st.queueBig = 0; else st.queueBig = Math.max(st.queueBig || 0, queued.length);
@@ -2276,7 +2281,20 @@ const INSC = (() => {
       ...mints.cards,
       ...dunes,
       open.length || dunes.length || mints.cards.length || queued.length ? "" : h("p", { class: "insc-hint" }, `Nothing is going out on ${pickedName()} now. Finished jobs are under Completed jobs.`),
-      ...open.map((j) => {
+      ...groupJobs(open).flatMap((g) => {
+        const waitingHere = g.run ? queued.filter((f) => f.run === g.run).length : 0;
+        if (g.files.length === 1 && !waitingHere && g.kind === "Files" && !g.run) return [oneJob(g.files[0])];
+        const runAll = g.run ? all.filter((j) => j.run === g.run) : g.files;
+        const n = runAll.length + waitingHere, done = runAll.filter((j) => j.state === "confirmed").length, out = runAll.length;
+        const bad = g.files.filter((j) => j.state === "refused" || j.state === "retrying").length;
+        return [h("div", { class: "card insc-job" },
+          h("div", { class: "insc-jhead" }, h("strong", {}, groupTitle(g, n)), bad ? h("span", { class: "pill bad" }, `${bad} need${bad === 1 ? "s" : ""} a look`) : "", h("span", { class: "insc-hint" }, `${CHAINS[g.chain] || g.chain}`), h("span", { class: "insc-jright" }, idsButton({ ...g, files: runAll }))),
+          h("div", { class: "insc-bar" }, h("i", { class: "m", style: `width:${100 * done / n}%` }), h("i", { class: "s", style: `width:${100 * Math.max(0, out - done) / n}%` })),
+          h("div", { class: "insc-hint" }, `${done} of ${n} inscribed · ${out - done} going out${waitingHere ? ` · ${waitingHere} waiting to start (keep this window open)` : ""}`),
+          filesList({ ...g, files: g.files }, oneJob))];
+      }),
+      h("p", { id: "insc-jmsg", class: "msg" }));
+    function oneJob(j) {
         const sent = Number(j.sent || 0), total = Number(j.total || 1), mined = Number(j.in_blocks || 0);
         const stop = h("button", { class: j.state === "refused" ? "primary" : "", onclick: async () => {
           if (stop.dataset.sure !== "1") { stop.dataset.sure = "1"; stop.textContent = "Stop it? Click again"; return; }
@@ -2289,8 +2307,7 @@ const INSC = (() => {
           h("div", { class: "insc-bar" }, h("i", { class: "m", style: `width:${100 * mined / total}%` }), h("i", { class: "s", style: `width:${100 * Math.max(0, sent - mined) / total}%` })),
           h("div", { class: "insc-hint" }, `${mined} of ${total} in blocks · ${sent} sent · ${j.note || ""}`),
           h("div", { class: "row" }, j.state === "waiting" || j.state === "retrying" || j.state === "refused" ? stop : "", revealed(j) ? viewOn(j) : "", h("code", {}, j.id)));
-      }),
-      h("p", { id: "insc-jmsg", class: "msg" }));
+    }
   }
 
   // Completed: every finished inscription on the picked coin (ord.inscribe_list pages, all of them) and its finished
@@ -2310,14 +2327,17 @@ const INSC = (() => {
       if (r.offset === undefined || off + 500 >= Number(r.total || 0)) break;
     }
     if (st.chain !== chain || st.jobsTab !== "done") return;
-    const done = rows.filter((j) => j.state === "confirmed" || j.state === "stopped").map((j) => ({ at: Number(j.at || 0), ord: j }));
+    // A job is done when none of its files is still going out (nor waiting to start in this window).
+    const busyRuns = new Set([...rows.filter((j) => !["confirmed", "stopped"].includes(j.state) && j.run).map((j) => j.run), ...st.queue.map((f) => f.run).filter(Boolean)]);
+    const done = groupJobs(rows.filter((j) => j.state === "confirmed" || j.state === "stopped")).filter((g) => !g.run || !busyRuns.has(g.run)).map((g) => ({ at: g.at, group: g }));
     if (chain === "doge") {
       try { for (const d of (await api("dunes.jobs", { chain })).jobs || []) if (d.done === true) done.push({ at: Number(d.at || 0), dune: d }); } catch { /* no dunes here */ }
     }
     done.sort((a, b) => b.at - a.at);
     const pages = Math.max(1, Math.ceil(done.length / PAGE_N));
+    // (A page counts jobs, not files.)
     st.jobsPage = Math.min(st.jobsPage, pages - 1);
-    const sig = chain + "|" + st.jobsPage + "|" + done.map((x) => x.ord ? x.ord.id + x.ord.state : x.dune.id + x.dune.confirmed).join(",");
+    const sig = chain + "|" + st.jobsPage + "|" + done.map((x) => x.group ? x.group.key + x.group.files.length : x.dune.id + x.dune.confirmed).join(",");
     if (sig === jobsSig && box.querySelector(".insc-done")) return;
     jobsSig = sig;
     const show = done.slice(st.jobsPage * PAGE_N, (st.jobsPage + 1) * PAGE_N);
@@ -2336,14 +2356,74 @@ const INSC = (() => {
               h("span", { class: "pill ok" }, "done"), h("span", { class: "insc-hint" }, `Dogecoin · ${when(d.at)}`)),
             h("div", { class: "insc-hint" }, [d.dune ? `dune ${d.dune}` : "", Number(d.skipped || 0) ? `${d.skipped} left out (the mints ran out)` : "", d.state || ""].filter(Boolean).join(" · ")));
         }
-        const j = x.ord, ok = j.state === "confirmed";
+        const g = x.group, n = g.files.length, ok = g.files.filter((j) => j.state === "confirmed").length;
+        const bytes = g.files.reduce((t, j) => t + Number(j.bytes || 0), 0);
+        if (n === 1 && g.kind === "Files") {
+          const j = g.files[0];
+          return h("div", { class: "card insc-job" },
+            h("div", { class: "insc-jhead" }, h("strong", {}, groupTitle(g)), h("span", { class: "pill" + (ok ? " ok" : " bad") }, ok ? "inscribed" : "stopped"),
+              h("span", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${bytes.toLocaleString()} bytes · ${when(j.at)}`), h("span", { class: "insc-jright" }, idsButton(g))),
+            j.note && !ok ? h("div", { class: "insc-hint" }, j.note) : "",
+            h("div", { class: "row" }, ok ? viewOn(j) : "", h("code", {}, j.id)));
+        }
         return h("div", { class: "card insc-job" },
-          h("div", { class: "insc-jhead" }, h("strong", {}, j.name || j.id.slice(0, 16) + "…"), h("span", { class: "pill" + (ok ? " ok" : " bad") }, ok ? "inscribed" : "stopped"),
-            h("span", { class: "insc-hint" }, `${CHAINS[j.chain] || j.chain} · ${Number(j.bytes || 0).toLocaleString()} bytes · ${when(j.at)}`)),
-          j.note ? h("div", { class: "insc-hint" }, j.note) : "",
-          h("div", { class: "row" }, ok ? viewOn(j) : "", h("code", {}, j.id)));
+          h("div", { class: "insc-jhead" }, h("strong", {}, groupTitle(g)), h("span", { class: "pill" + (ok === n ? " ok" : ok ? "" : " bad") }, ok === n ? "inscribed" : ok ? `${ok} of ${n} inscribed` : "stopped"),
+            h("span", { class: "insc-hint" }, `${CHAINS[g.chain] || g.chain} · ${bytes.toLocaleString()} bytes · ${when(g.at)}`), h("span", { class: "insc-jright" }, idsButton(g))),
+          filesList(g, (j) => h("div", { class: "row insc-frow" }, h("span", {}, j.name || ""), h("span", { class: "insc-hint" }, j.state === "confirmed" ? "inscribed" : "stopped"), j.state === "confirmed" ? viewOn(j) : "", h("code", {}, j.id))));
       })),
       pager());
+  }
+
+  // Download ids (2026-12-23): each run of files sent together (one Start) as one JSON file, its files in order: name,
+  // inscription id, type, size, state. Runs from before runs were kept are put together by their file names (the
+  // same name but for its five-digit number, sent within six hours of each other). Plain files only: no tokens, names
+  // or map claims (small texts).
+  const stemOf = (n) => String(n || "").replace(/\.[a-z0-9]{1,6}$/i, "").replace(/[-_ .]*\d{5}$|^\d{5}[-_ .]*/, "").trim() || String(n || "");
+  // What a job is, for its card: "Files", "DRC-20 mint" (the chain's own format), "Names", "Maps".
+  function jobKind(j) {
+    const t = typeof j.text === "string" ? j.text : null;
+    if (t) {
+      const o = tokenOfText(t);
+      if (o) return `${String(o.p).toUpperCase()} ${o.op}${o.tick != null ? " " + o.tick : ""}`;
+      if (/^\d+\.[a-z]*(map|maps|mep)$/.test(t.trim())) return "Maps";
+      if (nameOfText(t)) return "Names";
+      return "Texts";
+    }
+    return "Files";
+  }
+  // The jobs as the user started them: every file of one Start is one job (its run). Older ones, from before runs were
+  // kept, are put together by kind and name (files: the same name but for the five-digit number; texts: the same
+  // kind), sent within six hours of each other. Newest first.
+  function groupJobs(rows) {
+    const out = new Map();
+    for (const j of rows.slice().sort((a, b) => Number(a.at || 0) - Number(b.at || 0))) {
+      const kind = jobKind(j), stem = kind === "Files" ? stemOf(j.name) : kind;
+      let k = j.run;
+      if (!k) {
+        const last = [...out.values()].reverse().find((g) => !g.run && g.kind === kind && g.stem === stem && g.chain === j.chain && Number(j.at || 0) - g.at < 6 * 3600);
+        k = last ? last.key : `old-${kind}-${stem}-${j.at}-${j.id}`;
+      }
+      if (!out.has(k)) out.set(k, { key: k, run: j.run || null, kind, stem, chain: j.chain, name: j.run_name || "", at: Number(j.at || 0), files: [] });
+      const g = out.get(k);
+      g.files.push(j);
+      g.at = Math.max(g.at, Number(j.at || 0));
+    }
+    const groups = [...out.values()];
+    for (const g of groups) g.files.sort((a, b) => (a.run_n != null && b.run_n != null ? a.run_n - b.run_n : Number(a.at || 0) - Number(b.at || 0)));
+    return groups.sort((a, b) => b.at - a.at);
+  }
+  const groupTitle = (g, n = g.files.length) => (n > 1 || g.kind !== "Files" ? `${g.kind} × ${n}` : g.files[0].name || g.files[0].id.slice(0, 16) + "…");
+  function downloadRun(g) {
+    const doc = { run: g.name || groupTitle(g), kind: g.kind, chain: g.chain, files: g.files.map((j, i) => ({ n: j.run_n || i + 1, file: j.name || "", id: j.id, type: j.content_type || "", bytes: Number(j.bytes || 0), state: j.state })) };
+    const a = h("a", { href: URL.createObjectURL(new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" })), download: `${(g.name || g.stem || "files").replace(/[^\w.-]+/g, "-").replace(/-+/g, "-")}-ids.json` });
+    document.body.append(a); a.click(); a.remove();
+  }
+  const idsButton = (g) => g.kind === "Files" ? h("button", { class: "insc-ids", onclick: () => downloadRun(g) }, "Download ids") : "";
+  // Each file of a job, under "Show the files": its name, state and id.
+  function filesList(g, each) {
+    const d = h("details", { class: "insc-jfiles" }, h("summary", {}, `Show the ${g.files.length} ${g.kind === "Files" ? "files" : "inscriptions"}`));
+    d.addEventListener("toggle", () => { if (d.open && d.children.length === 1) d.append(...g.files.map(each)); }, { once: false });
+    return d;
   }
 
   // My inscriptions, sorted as the Wallet sorts what it holds (NFTs, Tokens, Names, Other inscriptions), each tab with its

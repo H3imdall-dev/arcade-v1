@@ -1292,3 +1292,9 @@ body[data-termdock] #theme-frame { position: fixed; top: 0; left: 0; right: 0; h
 
 /* Where a payment to your @tag lands on a coin with several address types (People, your card). */
 .pp-addr .pp-pay { color: var(--accent); font-size: 12px; white-space: nowrap; }
+/* One card per job (each Start): Download ids on the right, its files under Show the files. */
+.insc-jright { margin-left: auto; }
+.insc-jfiles { margin-top: 8px; }
+.insc-jfiles > summary { cursor: pointer; color: var(--muted, #9aa); font-size: 13px; }
+.insc-jfiles .insc-frow { gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.insc-jfiles .insc-frow code { font-size: 11px; overflow-wrap: anywhere; }
