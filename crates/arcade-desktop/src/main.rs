@@ -347,9 +347,10 @@ fn content_url_ok(url: &str) -> bool {
 }
 
 /// Open an inscription's content (or a name's site page, /site/...) full size in its own window (the Explorer's ↗; Martin
-/// 2026-11-10): the page straight from this arcade's server, which serves it sandboxed (an
-/// opaque origin, scripts only). The window has no access to the arcade API (only the main
-/// window and app windows do). One window per address; opening it again brings it forward.
+/// 2026-11-10): our own page (content.html) with the content in a sandboxed frame (an opaque origin, scripts only), as an
+/// app window holds its app. Never the content as the window's own page: Tauri runs its scripts in every page a window
+/// shows, whatever its address. The window has no access to the arcade API (only the main window and app windows do).
+/// One window per address; opening it again brings it forward.
 #[tauri::command]
 fn open_content(app: tauri::AppHandle, url: String, title: String) -> Result<(), String> {
     use std::hash::{Hash, Hasher};
@@ -365,14 +366,38 @@ fn open_content(app: tauri::AppHandle, url: String, title: String) -> Result<(),
         let _ = w.unminimize();
         return w.set_focus().map_err(|e| e.to_string());
     }
-    let u: tauri::Url = url.parse().map_err(|e| format!("{e}"))?;
-    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(u))
+    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App(format!("content.html?page={}", pct(&url)).into()))
         .title(&title)
         .inner_size(900.0, 900.0)
         .min_inner_size(240.0, 240.0)
         .build()
         .map(|w| heal(&w))
         .map_err(|e| e.to_string())
+}
+
+/// Where a page may go in any window of this app, itself or a frame in it: this app's own pages, this machine's arcade,
+/// and what a page makes itself. No window here is a web browser.
+fn may_go(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" if url.host_str() == Some("tauri.localhost") => true,
+        "http" => url.host_str() == Some("127.0.0.1"),
+        "about" | "blob" | "data" => true,
+        _ => false,
+    }
+}
+
+/// may_go for every window, the main one too.
+fn stay_here<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("stay-here")
+        .on_navigation(|w, url| {
+            let ok = may_go(url);
+            if !ok {
+                eprintln!("arcade-desktop: a page in {} asked to go to {}: not followed", w.label(), url.host_str().unwrap_or(url.scheme()));
+            }
+            ok
+        })
+        .build()
 }
 
 /// A file name with nothing that could leave the folder or hide the file.
@@ -437,6 +462,25 @@ mod tests {
             assert!(!at(bad), "{bad}");
         }
         assert!(!content_url_ok("http://evil.example/content/abc") && !content_url_ok("http://127.0.0.1:x/content/abc"));
+    }
+
+    #[test]
+    fn a_window_s_own_page_is_always_ours() {
+        // Content and apps run in a frame of our page, sandboxed; no window is opened on another address.
+        let src = include_str!("main.rs");
+        assert!(!src.contains(concat!("WebviewUrl::", "External")) && src.matches(concat!("WebviewUrl::", "App(")).count() == 2);
+        for page in [include_str!("../dist/content.html"), include_str!("../dist/appwindow.html")] {
+            assert!(page.contains("sandbox=\"allow-scripts allow-pointer-lock\"") && !page.contains("allow-same-origin") && !page.contains("allow-top-navigation"));
+        }
+        let go = |u: &str| may_go(&u.parse().unwrap());
+        for ok in ["tauri://localhost/index.html", "http://tauri.localhost/content.html?page=x", "http://127.0.0.1:8430/content/abc", "about:blank", "about:srcdoc",
+                   "blob:tauri://localhost/1-2", "data:text/html,x"] {
+            assert!(go(ok), "{ok}");
+        }
+        for bad in ["https://evil.example/", "http://evil.example/", "http://127.0.0.1.evil.example/", "http://127.0.0.1@evil.example/", "https://127.0.0.1/", "tauri://evil/",
+                    "file:///etc/passwd", "javascript:alert(1)", "ftp://127.0.0.1/"] {
+            assert!(!go(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -703,6 +747,7 @@ fn allow_media(w: &tauri::WebviewWindow) {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(stay_here())
         .setup(|app| {
             {
                 use tauri::Manager;
