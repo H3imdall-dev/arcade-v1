@@ -93,10 +93,30 @@ pub fn on_invite(node: &Node, sender: &str, text: &str) -> Option<String> {
     Some(id)
 }
 
+/// Whether two addresses are one person's as groups name people: the same address, or the same key's written for another
+/// chain. A member writes on the chain they have coins on (ARCADE, or Pepecoin testnet: a website's user, or anyone while
+/// ARCADE is stalled), and is named in the group by the address of either. Only key-hash addresses (20 bytes) of one key.
+fn same_person(a: &str, b: &str) -> bool {
+    if a == b {
+        return !a.is_empty();
+    }
+    let hash = |x: &str| arcade_ledger::address::decode_base58check(x).map(|(_, h)| h).filter(|h| h.len() == 20);
+    matches!((hash(a), hash(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[cfg(test)]
+#[test]
+fn a_member_is_one_person_on_every_chain() {
+    let (arc, pep) = ("achnf6NhwsVzJESoZRsxzUxJQd5cfQ9vic", "ngqtCMKMFHQGqEdQJ1sXYF7uHkouup59cQ");
+    assert!(same_person(arc, pep) && same_person(pep, arc) && same_person(arc, arc));
+    assert!(!same_person(arc, "njxt8TyzxjHkfGEq4wMQp7vTuLaKievh9Y") && !same_person("", "") && !same_person("x", "y"));
+    assert!(!same_person("ngqtCMKMFHQGqEdQJ1sXYF7uHkouup59cR", pep), "a wrong checksum is nobody's");
+}
+
 /// A line opened with a group's key: what kind of row it makes.
 pub fn line_kind(node: &Node, id: &str, from_address: &str, sender: &str, text: &str, extra: &Value) -> &'static str {
     let Some(mut g) = get(node, id) else { return "group" };
-    let member = g["members"].as_array().is_some_and(|m| m.iter().any(|x| x["address"] == from_address));
+    let member = g["members"].as_array().is_some_and(|m| m.iter().any(|x| same_person(x["address"].as_str().unwrap_or(""), from_address)));
     // A member added people: the line names them (the invite went to them alone).
     if let Some(added) = extra.get(ADDED_KEY).and_then(|a| a.as_array()) {
         if member {
