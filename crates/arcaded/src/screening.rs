@@ -67,6 +67,10 @@ const RETEST_EVERY: u64 = 6 * 3600;
 const RETRY_EVERY: u64 = 600;
 /// Candidates tested in one look at the offers, at most (each test is a few paid checks).
 const TESTS_PER_SCAN: usize = 3;
+/// Content a screener answered about, but without a verdict (a picture in a format its model can't open, say), is not
+/// asked about again for this long: a page asking again by itself must not pay for it again, nor count one picture as
+/// [`DROP_AFTER`] failures and take the screener out of use.
+const NO_VERDICT_FOR: u64 = 600;
 /// Failures in a row that make the screener in use count as dropped.
 const DROP_AFTER: u32 = 3;
 /// The default daily budget for borrowed checks: 1 ARCADE.
@@ -242,9 +246,13 @@ struct St {
     spent: (u64, u64),
     counts: [u64; 3],
     queue: VecDeque<Job>,
+    /// The newest list's pictures, looked at ahead of being asked for ([`ahead`]): only when nothing in `queue` waits.
+    ahead: VecDeque<Job>,
     queued: HashSet<String>,
     queued_bytes: usize,
     mem: HashMap<String, (String, String)>,
+    /// Content answered without a verdict, and until when it is not asked about again ([`NO_VERDICT_FOR`]).
+    no_verdict: HashMap<String, u64>,
     /// Asked to look again now (settings changed, a test asked for).
     rescan: bool,
 }
@@ -316,6 +324,9 @@ fn content_for(kind: Kind, ctype: &str, bytes: &[u8]) -> Value {
     }
 }
 
+/// In the error when a model answered, but gave no verdict.
+const ODD: &str = "answered oddly";
+
 /// {"verdict", "reason"} out of what a model said.
 fn parse_verdict(said: &str) -> Option<(String, String)> {
     let a = said.find('{')?;
@@ -379,7 +390,8 @@ pub fn gate(node: &Node, local: bool, reveal: bool, ctype: &str, bytes: &[u8]) -
 }
 
 /// Check content ahead of a page asking for it (a list's pictures, crate::explorer): queued when this arcade's
-/// screener answers and nothing decided it yet; never waits. The operator's own marks need no check.
+/// screener answers and nothing decided it yet, behind everything a page is waiting for; never waits. The operator's
+/// own marks need no check.
 pub fn ahead(node: &Node, ctype: &str, bytes: &[u8]) {
     if bytes.is_empty() || !working() {
         return;
@@ -389,10 +401,45 @@ pub fn ahead(node: &Node, ctype: &str, bytes: &[u8]) {
         return;
     }
     let sha = hex::encode(Sha256::digest(bytes));
-    if crate::screenmarks::own_word(&sha).is_some() || stored(node, &sha).is_some() {
+    if crate::screenmarks::own_word(&sha).is_some() || stored(node, &sha).is_some() || no_verdict(&sha) {
         return;
     }
-    enqueue(Job { sha, content: content_for(kind, ctype, bytes), size: bytes.len() });
+    queue_ahead(Job { sha, content: content_for(kind, ctype, bytes), size: bytes.len() });
+}
+
+/// A new list is looked at: what the one before it still had waiting is let go (a page turned past is neither waited
+/// behind nor paid for; what a page asks for itself is in the other queue).
+pub fn ahead_anew() {
+    let mut s = st().0.lock().unwrap();
+    while drop_ahead(&mut s) {}
+}
+
+fn drop_ahead(s: &mut St) -> bool {
+    let Some(j) = s.ahead.pop_back() else { return false };
+    s.queued.remove(&j.sha);
+    s.queued_bytes = s.queued_bytes.saturating_sub(j.size);
+    true
+}
+
+fn full(s: &St, more: usize) -> bool {
+    s.queue.len() + s.ahead.len() >= QUEUE_MAX || s.queued_bytes + more > QUEUE_BYTES
+}
+
+fn queue_ahead(j: Job) {
+    let (m, cv) = st();
+    if place_ahead(&mut m.lock().unwrap(), j) {
+        cv.notify_all();
+    }
+}
+
+fn place_ahead(s: &mut St, j: Job) -> bool {
+    if s.queued.contains(&j.sha) || full(s, j.size) {
+        return false;
+    }
+    s.queued.insert(j.sha.clone());
+    s.queued_bytes += j.size;
+    s.ahead.push_back(j);
+    true
 }
 
 /// Marks (crate::screenmarks) as the gate reads them: whether the operator marked or allowed anything, the operator's
@@ -437,7 +484,7 @@ fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn 
             Some(v) if refused(&v) => Gate::Refuse,
             Some(_) => Gate::Show,
             None => {
-                if checkable {
+                if checkable && !no_verdict(&sha) {
                     enqueue(job());
                 }
                 Gate::Show
@@ -458,6 +505,10 @@ fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn 
         // Other arcades' marks alone never hide it: it is as any content not checked.
         return unchecked();
     }
+    if no_verdict(&sha) {
+        // The screener could not say: covered, on this computer too (it isn't known to be fine), and not asked again yet.
+        return cover(kind, "unchecked");
+    }
     if others.sealing > 0 {
         // A sealing arcade marked it, not judged here yet: covered while it waits for this arcade's screener, and
         // checked before the rest. Not queued (the queue is full): as any content not checked.
@@ -474,6 +525,9 @@ fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn 
         if let Some(v) = s.mem.get(&sha).cloned() {
             drop(s);
             return decided(&v);
+        }
+        if s.no_verdict.contains_key(&sha) {
+            return cover(kind, "unchecked");
         }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -517,6 +571,13 @@ fn cover(kind: Kind, why: &'static str) -> Gate {
     }
 }
 
+fn no_verdict(sha: &str) -> bool {
+    let mut s = st().0.lock().unwrap();
+    let t = now();
+    s.no_verdict.retain(|_, until| *until > t);
+    s.no_verdict.contains_key(sha)
+}
+
 fn enqueue(j: Job) {
     queue_job(j, false);
 }
@@ -529,21 +590,31 @@ fn enqueue_first(j: Job) -> bool {
 /// Queue a check: whether it waits for one now (queued, or already was).
 fn queue_job(j: Job, first: bool) -> bool {
     let (m, cv) = st();
-    let mut s = m.lock().unwrap();
-    if s.queued.contains(&j.sha) {
+    let waits = place(&mut m.lock().unwrap(), j, first);
+    cv.notify_all();
+    waits
+}
+
+fn place(s: &mut St, j: Job, first: bool) -> bool {
+    if let Some(i) = s.ahead.iter().position(|x| x.sha == j.sha) {
+        // Looked at ahead, and now a page waits for it: in line with the others a page waits for.
+        s.ahead.remove(i);
+    } else if s.queued.contains(&j.sha) {
         return true;
+    } else {
+        // No room: looks ahead give way.
+        while full(s, j.size) && drop_ahead(s) {}
+        if full(s, j.size) {
+            return false;
+        }
+        s.queued.insert(j.sha.clone());
+        s.queued_bytes += j.size;
     }
-    if s.queue.len() >= QUEUE_MAX || s.queued_bytes + j.size > QUEUE_BYTES {
-        return false;
-    }
-    s.queued.insert(j.sha.clone());
-    s.queued_bytes += j.size;
     if first {
         s.queue.push_front(j);
     } else {
         s.queue.push_back(j);
     }
-    cv.notify_all();
     true
 }
 
@@ -601,7 +672,7 @@ fn ask(node: &Node, cfg: &Cfg, with: Option<&Offer>, content: &Value) -> Result<
             s.credit.insert(o.id(), left);
         }
     }
-    parse_verdict(&said).ok_or_else(|| "the screening model answered oddly".to_string())
+    parse_verdict(&said).ok_or_else(|| format!("the screening model {ODD}"))
 }
 
 fn chunk_text(ev: &Value) -> &str {
@@ -631,7 +702,7 @@ fn ask_own(cfg: &Cfg, msgs: &Value) -> Result<(String, String), String> {
         Err(ureq::Error::Status(code, _)) => return Err(format!("your model's server answered {code}")),
         Err(e) => return Err(format!("can't reach your model's server: {}", e.kind())),
     };
-    parse_verdict(chunk_text(&v)).ok_or_else(|| "your model answered oddly (it should answer the JSON verdict)".to_string())
+    parse_verdict(chunk_text(&v)).ok_or_else(|| format!("your model {ODD} (it should answer the JSON verdict)"))
 }
 
 /// The built-in test on one screener (`with`; None: the operator's own model).
@@ -807,6 +878,11 @@ pub fn run(node: std::sync::Arc<Node>) {
     }
 }
 
+/// What is checked next: what a page waits for, then the looks ahead.
+fn next_job(s: &mut St) -> Option<Job> {
+    s.queue.pop_front().or_else(|| s.ahead.pop_front())
+}
+
 fn worker(node: &Node) {
     let (m, cv) = st();
     loop {
@@ -814,12 +890,13 @@ fn worker(node: &Node) {
             let mut s = m.lock().unwrap();
             loop {
                 if working_in(&s) {
-                    if let Some(j) = s.queue.pop_front() {
+                    if let Some(j) = next_job(&mut s) {
                         break j;
                     }
-                } else if !s.queue.is_empty() {
+                } else if !s.queue.is_empty() || !s.ahead.is_empty() {
                     // Nobody answers: the waiting content is asked for again when it is next shown.
                     s.queue.clear();
+                    s.ahead.clear();
                     s.queued.clear();
                     s.queued_bytes = 0;
                     cv.notify_all();
@@ -846,6 +923,9 @@ fn worker(node: &Node) {
                 Err(e) => {
                     s.fails_in_row += 1;
                     s.last_error = e.clone();
+                    if e.contains(ODD) {
+                        s.no_verdict.insert(job.sha.clone(), now() + NO_VERDICT_FOR);
+                    }
                     if s.fails_in_row >= DROP_AFTER {
                         s.rescan = true;
                     }
@@ -905,7 +985,7 @@ pub fn status(_node: &Node) -> Value {
             "top_up": cheapest_needing_credit.or(s.current.as_ref().filter(|o| !o.here)).map(|o| json!({"model": o.model, "arcade": o.arcade, "who": o.who(), "pay_to": o.pay_to})),
         },
         "own": {"url": s.cfg.url, "model": s.cfg.model, "key_set": !s.cfg.key.is_empty(), "test": s.own_test.as_ref().map(Test::json)},
-        "checked": {"ok": s.counts[0], "sensitive": s.counts[1], "illegal": s.counts[2], "waiting": s.queue.len()},
+        "checked": {"ok": s.counts[0], "sensitive": s.counts[1], "illegal": s.counts[2], "waiting": s.queue.len() + s.ahead.len()},
         "last_ok": s.last_ok, "last_error": s.last_error,
     })
 }
@@ -958,6 +1038,7 @@ pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
         if changed {
             s.fails_in_row = 0;
             s.own_test = None;
+            s.no_verdict.clear(); // another model may be able to say
             if !s.cfg.pin.is_empty() && s.current.as_ref().is_some_and(|c| c.id() != s.cfg.pin) {
                 s.current = None;
             }
@@ -1067,6 +1148,38 @@ mod tests {
         assert_eq!(v.iter().map(|x| x.model.as_str()).collect::<Vec<_>>(), ["screen-c", "screen-d", "screen-a", "screen-b"]);
     }
 
+    /// What a page waits for is checked before the looks ahead, a look ahead a page then asks for moves up, looks
+    /// ahead give way when the queue is full, and the bytes counted come out even.
+    #[test]
+    fn looks_ahead_wait_behind_what_a_page_asks_for() {
+        let job = |n: &str, size: usize| Job { sha: n.into(), content: Value::Null, size };
+        let mut s = St::default();
+        for n in ["a1", "a2", "a3"] {
+            assert!(place_ahead(&mut s, job(n, 10)));
+        }
+        assert!(!place_ahead(&mut s, job("a1", 10)), "once");
+        assert!(place(&mut s, job("page", 5), false));
+        assert!(place(&mut s, job("a3", 10), false), "asked for now");
+        assert!(place(&mut s, job("a3", 10), false) && s.queue.len() == 2 && s.ahead.len() == 2, "still once");
+        assert_eq!(s.queued_bytes, 35);
+        let order: Vec<String> = std::iter::from_fn(|| next_job(&mut s)).map(|j| j.sha).collect();
+        assert_eq!(order, ["page", "a3", "a1", "a2"]);
+
+        // Full of looks ahead: they give way, the last ones first; full of a page's own: nothing gives way.
+        let mut s = St::default();
+        assert!(place_ahead(&mut s, job("b1", QUEUE_BYTES / 2)) && place_ahead(&mut s, job("b2", QUEUE_BYTES / 2)));
+        assert!(!place_ahead(&mut s, job("b3", 1)));
+        assert!(place(&mut s, job("p1", QUEUE_BYTES / 2), false));
+        assert!(s.ahead.len() == 1 && s.ahead[0].sha == "b1" && !s.queued.contains("b2") && s.queued_bytes == QUEUE_BYTES / 2 * 2);
+        assert!(place(&mut s, job("p2", QUEUE_BYTES / 2), true) && s.ahead.is_empty() && s.queue[0].sha == "p2");
+        assert!(!place(&mut s, job("p3", 1), false));
+        // The next list: the older looks go, a page's own stay.
+        let mut s = St::default();
+        assert!(place(&mut s, job("p", 3), false) && place_ahead(&mut s, job("old", 4)));
+        while drop_ahead(&mut s) {}
+        assert!(s.queued.len() == 1 && s.queued_bytes == 3 && s.queue.len() == 1);
+    }
+
     #[test]
     fn checking_cover_runs_a_bar() {
         let body = |why| match cover(Kind::Picture, why) {
@@ -1125,6 +1238,15 @@ mod tests {
         assert_eq!(st().0.lock().unwrap().queue.len(), 1);
         assert_eq!(why(gate_with(true, false, "image/png", pic, &look, &none)), "checking");
         assert_eq!(st().0.lock().unwrap().queue.len(), 1, "asked once");
+        // Answered without a verdict: covered everywhere (on this computer too), neither waited for nor asked again until
+        // its time is over.
+        st().0.lock().unwrap().no_verdict.insert(sha(b"\x89PNG\r\n\x1a\n-no-verdict"), now() + 60);
+        for local in [true, false] {
+            assert_eq!(why(gate_with(local, false, "image/png", b"\x89PNG\r\n\x1a\n-no-verdict", &look, &none)), "unchecked");
+        }
+        assert_eq!(st().0.lock().unwrap().queue.len(), 1, "not asked again");
+        st().0.lock().unwrap().no_verdict.insert(sha(b"\x89PNG\r\n\x1a\n-no-verdict"), now() - 1);
+        assert!(!no_verdict(&sha(b"\x89PNG\r\n\x1a\n-no-verdict")), "asked again later");
         // No screener working: shown on this computer, covered for others; everywhere covered when the operator says so.
         set(Mode::Borrow, true, false);
         assert_eq!(why(gate_with(true, false, "text/plain", b"something new", &look, &none)), "show");

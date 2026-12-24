@@ -16,6 +16,12 @@ app), `/ord/<chain>/<id>` (the Explorer's previews) and `/app/<chain>/<id>` when
   never served (451). Each verdict is kept per content (its sha256) with the prompt it answered, so each picture is
   checked once.
 - Content not checked yet: the request waits up to 2.5 s for its check, then gets a "checking" cover (never cached).
+  The Explorer asks for it again by itself until the check is done.
+- The pictures of a list open on this computer are checked ahead (up to 48, the newest list only), four checks at once.
+  What a page is waiting for always goes first, and a page turned past is dropped. Borrowed checks made ahead are paid
+  and count towards the day's budget like any other.
+- Content the model answers about without a verdict (a picture format it can't open, say) stays covered as not checked,
+  on this computer too, and is asked about again after 10 minutes at the earliest.
 - When no screener works: content not checked yet is covered for other computers and shown on this one (`unchecked:
   show_here`, the default), or covered everywhere (`unchecked: cover`).
 

@@ -840,6 +840,7 @@ fn check_ahead(node: &Node, v: &Value) {
     let Some(node) = node.try_arc().filter(|_| !list.is_empty()) else { return };
     list.reverse();
     *NEXT.lock().unwrap() = list;
+    crate::screening::ahead_anew();
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -853,9 +854,12 @@ fn check_ahead(node: &Node, v: &Value) {
             continue;
         };
         // Kept here only (`ask` false): nothing is fetched from the mesh for a look ahead.
-        if let Some((ct, bytes, _)) = crate::namesites::content(&node, &id, false) {
-            crate::screening::ahead(&node, &ct, &bytes);
-        }
+        // A picture that can't be read must not end the looks ahead for good (BUSY would stay set).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some((ct, bytes, _)) = crate::namesites::content(&node, &id, false) {
+                crate::screening::ahead(&node, &ct, &bytes);
+            }
+        }));
     });
     if spawned.is_err() {
         BUSY.store(false, Ordering::Release);
@@ -3721,5 +3725,4 @@ mod op_return_tests {
         // Not an OP_RETURN script at all.
         assert_eq!(op_return_view(&[0x76, 0xa9]).0, None);
     }
-
 }
