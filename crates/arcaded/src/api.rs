@@ -696,9 +696,10 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             r.map_err(|e| crate::balknown::not_enough_note(node, s("chain").as_deref(), e))
         }
         "wallet.split" => {
-            let picked = crate::coinctl::parse_coins(&json!([req["coin"].clone()]))?;
+            // One coin (coin) or several joined (coins).
+            let picked = if req["coins"].is_null() { crate::coinctl::parse_coins(&json!([req["coin"].clone()]))? } else { crate::coinctl::parse_coins(&req["coins"])? };
             let n = req["n"].as_u64().ok_or(format!("n required: how many coins, 2 to {}", crate::coinsend::SPLIT_MOST))?;
-            crate::coinsend::split(node, s("chain").as_deref(), &picked[0], n, req["send"] == true)
+            crate::coinsend::split(node, s("chain").as_deref(), &picked, n, req["send"] == true)
         }
         "wallet.coins" => crate::coinctl::coins(node, s("chain").as_deref(), s("from").as_deref(), s("kind").as_deref(), req["all_kinds"] == true),
         "wallet.freeze" => crate::coinctl::freeze(node, &s("chain").ok_or("chain required")?, &crate::coinctl::parse_coins(&req["coins"])?, req["frozen"] != false),

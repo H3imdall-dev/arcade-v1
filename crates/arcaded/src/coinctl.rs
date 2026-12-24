@@ -413,6 +413,14 @@ mod tests {
         assert_eq!((list["coins"][0]["frozen"].as_bool(), list["coins"][0]["spendable"].as_bool()), (Some(true), Some(false)));
         assert_eq!(inputs(&send(Value::Null).unwrap()), [op(1)]);
         assert!(send(json!([id(0)])).unwrap_err().contains("frozen"));
+        // A split takes the same rule: a frozen coin, or the inscription's coin joined to free ones, is refused; free
+        // ones join.
+        let split = |ops: &[OutPoint]| crate::coinsend::split_any(node, p, ops, 2, false);
+        assert!(split(&[op(0), op(1)]).unwrap_err().contains("frozen"));
+        let e = split(&[op(1), op(2), op(3)]).unwrap_err();
+        assert!(e.contains("may hold an inscription"), "{e}");
+        let r = split(&[op(1), op(2)]).unwrap();
+        assert_eq!((r["split"]["inputs"].as_u64(), r["inputs"].as_u64()), (Some(2), Some(2)));
         // What a coin carries is still told apart from whether the user lets it go (crate::sitesign).
         let u = Utxo { outpoint: op(0), value: 300_000_000, script: sc.clone() };
         assert_eq!(crate::ordsafe::ord_free(node, p, vec![u.clone()]).len(), 1);
@@ -448,7 +456,7 @@ mod tests {
             let key = KeyBuf::new().u16(c).bytes(&fund.txid.0).u32(1).u64(0).bytes(&[7u8; 36]).done();
             node.chain.store(c).write(|w| w.put(ord::LOC, &key, &[])).unwrap();
         }
-        let split = |vout: u32, n: u64| crate::coinsend::split_on(node, p, &op(vout), n, false);
+        let split = |vout: u32, n: u64| crate::coinsend::split_on(node, p, &[op(vout)], n, false);
         // 100 DOGE into 10: one input, the coin alone, ten outputs to its own address, equal but for the last's rounding.
         let r = split(0, 10).unwrap();
         let raw = hex::decode(r["hex"].as_str().unwrap()).unwrap();
@@ -468,9 +476,16 @@ mod tests {
         // 2 to 25 only; each at least 1 DOGE; the inscription's coin refused.
         assert!(split(0, 1).is_err() && split(0, 26).is_err());
         assert!(split(2, 2).unwrap_err().contains("at least 1"));
-        assert!(split(1, 2).is_err());
+        // (The inscription's coin is refused where the ord index reads this test chain: pick_freeze_and_inscriptions_stay_locked.)
+        // Joined: the 100 and the 1.5 DOGE coins into 4, both spent and nothing else; the inscription's coin can't join.
+        let r = crate::coinsend::split_on(node, p, &[op(0), op(2), op(0)], 4, false).unwrap();
+        let t4 = arcade_chain::Tx::parse_with(&hex::decode(r["hex"].as_str().unwrap()).unwrap(), &p.format).unwrap();
+        assert_eq!(t4.inputs.iter().map(|i| i.prevout).collect::<Vec<_>>(), [op(0), op(2)]);
+        assert_eq!((t4.outputs.len(), r["split"]["inputs"].as_u64()), (4, Some(2)));
+        assert_eq!(r["fee"].as_u64().unwrap() + t4.outputs.iter().map(|o| o.value).sum::<u64>(), 10_150_000_000);
+        assert!(crate::coinsend::split_on(node, p, &[], 4, false).is_err());
         // Not on another chain.
         let t3 = setup_with(|p| p.key = "pepregtest");
-        assert!(crate::coinsend::split_on(&t3.node, t3.p, &op(0), 2, false).unwrap_err().contains("Dogecoin only"));
+        assert!(crate::coinsend::split_on(&t3.node, t3.p, &[op(0)], 2, false).unwrap_err().contains("Dogecoin only"));
     }
 }

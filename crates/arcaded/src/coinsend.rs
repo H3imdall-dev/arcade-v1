@@ -522,43 +522,68 @@ pub fn send_picked(node: &Node, key: Option<&str>, to: &str, parts: &[u64], from
 pub const SPLIT_MOST: u64 = 25;
 /// The least each split coin may be: 1 coin (1 DOGE; smaller ones cost more in fees than they're worth to a game).
 pub const SPLIT_LEAST: u64 = 100_000_000;
+/// The most coins one wallet.split joins.
+pub const SPLIT_INPUTS_MOST: usize = 20;
 
 /// Whether a chain's coins may be split here: Dogecoin (and its test chain) for now.
 pub fn splits(p: &ChainParams) -> bool {
     matches!(p.net, "doge" | "dogetest")
 }
 
-/// wallet.split: one coin of this wallet (`coin`, from wallet.coins) into `n` (2 to 25) coins of about the same value,
-/// all back to the coin's own address, so a game can spend several at once without waiting for change. Built as a
-/// wallet.send of that coin alone (coin control: refused when it is frozen, kept back for an inscription, token or
-/// dunes, or spent): n - 1 coins and the change, which is the last. The fee comes out of the coin. Without `send`,
-/// only what it would be. Dogecoin only for now.
-pub fn split(node: &Node, key: Option<&str>, coin: &arcade_chain::OutPoint, n: u64, broadcast: bool) -> R {
+/// wallet.split: coins of this wallet (`coins`, from wallet.coins: one, or up to 20 on one address, joined) into `n`
+/// (2 to 25) coins of about the same value, all back to that address, so a game can spend several at once without
+/// waiting for change. Built as a wallet.send of exactly those coins (coin control: refused when one is frozen, kept
+/// back for an inscription, token or dunes, or spent): n - 1 coins and the change, which is the last. The fee comes
+/// out of them. Without `send`, a dry run. Dogecoin only for now.
+pub fn split(node: &Node, key: Option<&str>, coins: &[arcade_chain::OutPoint], n: u64, broadcast: bool) -> R {
     let p: &'static ChainParams = match key.filter(|k| !k.is_empty()) {
         Some(k) => crate::chains::find(k).ok_or_else(|| format!("unknown chain {k}"))?,
         None => node.params,
     };
-    split_on(node, p, coin, n, broadcast)
+    split_on(node, p, coins, n, broadcast)
 }
 
-pub(crate) fn split_on(node: &Node, p: &'static ChainParams, coin: &arcade_chain::OutPoint, n: u64, broadcast: bool) -> R {
+pub(crate) fn split_on(node: &Node, p: &'static ChainParams, coins: &[arcade_chain::OutPoint], n: u64, broadcast: bool) -> R {
     if !splits(p) {
         return Err(format!("coins can be split on Dogecoin only for now, not {}", p.name));
     }
+    split_any(node, p, coins, n, broadcast)
+}
+
+/// [`split_on`] on any chain this wallet sends on (tests reach it on chains whose ord index runs from block 0).
+pub(crate) fn split_any(node: &Node, p: &'static ChainParams, coins: &[arcade_chain::OutPoint], n: u64, broadcast: bool) -> R {
     if !(2..=SPLIT_MOST).contains(&n) {
         return Err(format!("split into 2 to {SPLIT_MOST} coins"));
     }
     if crate::borrow::is_borrowed(p.key) {
         return Err(format!("{} is borrowed here: splitting a coin needs the chain kept here", p.name));
     }
-    let c = node.chain.coin(p, coin).map_err(|e| e.to_string())?.ok_or("that coin isn't unspent in a block here")?;
-    let from = arcade_ledger::address::wallet_address_of(&c.script, p).ok_or("that coin's address isn't one a wallet sends from")?;
+    let mut picked: Vec<arcade_chain::OutPoint> = Vec::new();
+    for o in coins {
+        if !picked.contains(o) {
+            picked.push(*o);
+        }
+    }
+    if picked.is_empty() || picked.len() > SPLIT_INPUTS_MOST {
+        return Err(format!("pick 1 to {SPLIT_INPUTS_MOST} coins to split"));
+    }
+    let (mut value, mut script) = (0u64, None::<Vec<u8>>);
+    for o in &picked {
+        let c = node.chain.coin(p, o).map_err(|e| e.to_string())?.ok_or_else(|| format!("the coin {}:{} isn't unspent in a block here", o.txid.to_hex(), o.vout))?;
+        match &script {
+            Some(s) if *s != c.script => return Err("the coins split together must all be on one address".into()),
+            _ => script = Some(c.script.clone()),
+        }
+        value += c.value;
+    }
+    let script = script.unwrap_or_default();
+    let from = arcade_ledger::address::wallet_address_of(&script, p).ok_or("that coin's address isn't one a wallet sends from")?;
     let fp = fee_policy(p);
     let per_kb = fp.fallback_per_kb.max(fp.floor_per_kb);
-    // One input, n outputs to the same address (the last of them the change).
-    let size = arcade_wallet::tx::estimate_size(1, &vec![c.script.len(); n as usize]) as u64;
+    // The coins in, n outputs to the same address (the last of them the change).
+    let size = arcade_wallet::tx::estimate_size(picked.len(), &vec![script.len(); n as usize]) as u64;
     let fee = arcade_wallet::tx::fee_for_size(p, size, per_kb);
-    let each = c.value.saturating_sub(fee) / n;
+    let each = value.saturating_sub(fee) / n;
     if each < SPLIT_LEAST {
         let amt = |v: u64| format!("{} {}", (format!("{}.{:08}", v / 100_000_000, v % 100_000_000)).trim_end_matches('0').trim_end_matches('.'), crate::explorer::unit(p));
         return Err(format!("each coin would be {}: split it into fewer, so each is at least {}", amt(each), amt(SPLIT_LEAST)));
@@ -566,8 +591,9 @@ pub(crate) fn split_on(node: &Node, p: &'static ChainParams, coin: &arcade_chain
     let parts = vec![each; n as usize - 1];
     // (The node's own chain by none: send_picked looks other chains up by key.)
     let key = if p.key == node.params.key { None } else { Some(p.key) };
-    let mut v = send_picked(node, key, &from, &parts, Some(&from), None, false, broadcast, &[*coin])?;
-    v["split"] = json!({"coin": format!("{}:{}", coin.txid.to_hex(), coin.vout), "value": c.value, "n": n, "each": each});
+    let mut v = send_picked(node, key, &from, &parts, Some(&from), None, false, broadcast, &picked)?;
+    let names: Vec<String> = picked.iter().map(|o| format!("{}:{}", o.txid.to_hex(), o.vout)).collect();
+    v["split"] = json!({"coin": names[0], "coins": names, "inputs": picked.len(), "value": value, "n": n, "each": each});
     Ok(v)
 }
 
