@@ -80,7 +80,7 @@ fn follow_transfers(mut by: BTreeMap<(String, String), Vec<Ver>>) -> Vec<(String
     let mut starts: Vec<(String, String)> = by.keys().filter(|k| !targets.contains(*k)).cloned().collect();
     // A group only ever handed over is followed from its giver; one left over (its giver's chain went elsewhere) stands alone.
     let mut out = Vec::new();
-    let mut walk = |by: &mut BTreeMap<(String, String), Vec<Ver>>, start: (String, String)| -> Option<(String, String, Vec<Ver>)> {
+    let walk = |by: &mut BTreeMap<(String, String), Vec<Ver>>, start: (String, String)| -> Option<(String, String, Vec<Ver>)> {
         let mut vs_all = Vec::new();
         let (mut cur, mut after) = (start.clone(), (0u64, 0u64));
         let mut owner = start.0.clone();
@@ -579,31 +579,7 @@ fn gather_now(node: &Node) -> Vec<App> {
     }
     chains.extend(borrowed_card_rows(node, &kept));
     for (p, rows) in chains {
-        let mut by: BTreeMap<(String, String), Vec<Ver>> = BTreeMap::new();
-        for v in rows {
-            let j = v["json"].as_str().unwrap_or("");
-            let Some(card) = cards::parse(j) else { continue };
-            let Some((trust, holders, checked)) = vouched(&v) else {
-                // Arcades disagree on it, or it isn't what its transaction says: not offered.
-                let txid = v["txid"].as_str().unwrap_or("");
-                crate::vouch::alert_once(node, &format!("card:{}:{txid}", p.key), "apps", &format!(
-                    "An app card on {} ({}, {txid}) is not listed: {}", p.name, card.name, v["why"].as_str().unwrap_or("arcades disagree on it")));
-                continue;
-            };
-            let creator = v["creator"].as_str().unwrap_or("").to_string();
-            by.entry((creator.clone(), card.key())).or_default().push(Ver {
-                txid: v["txid"].as_str().unwrap_or("").to_string(),
-                number: v["number"].as_u64().unwrap_or(0),
-                creator,
-                height: v["block_height"].as_u64().unwrap_or(0),
-                position: v["position"].as_u64().unwrap_or(0),
-                card,
-                trust,
-                holders,
-                checked,
-            });
-        }
-        for (root, owner, mut vs) in follow_transfers(by) {
+        for (root, owner, mut vs) in follow_transfers(by_creator(node, p, rows)) {
             vs.sort_by(|a, b| (b.height, b.position).cmp(&(a.height, a.position)));
             let Some((vs, withdrawn)) = resolve(vs) else { continue };
             let newest = &vs[0];
@@ -614,6 +590,46 @@ fn gather_now(node: &Node) -> Vec<App> {
         }
     }
     apps
+}
+
+/// A chain's card rows as versions, by (creator, app): without those not offered, and without an unchecked card that would
+/// change somebody's app.
+fn by_creator(node: &Node, p: &'static ChainParams, rows: Vec<Value>) -> BTreeMap<(String, String), Vec<Ver>> {
+    let mut by: BTreeMap<(String, String), Vec<Ver>> = BTreeMap::new();
+    for v in rows {
+        let j = v["json"].as_str().unwrap_or("");
+        let Some(card) = cards::parse(j) else { continue };
+        let Some((trust, holders, checked)) = vouched(&v) else {
+            // Arcades disagree on it, or it isn't what its transaction says: not offered.
+            let txid = v["txid"].as_str().unwrap_or("");
+            crate::vouch::alert_once(node, &format!("card:{}:{txid}", p.key), "apps", &format!(
+                "An app card on {} ({}, {txid}) is not listed: {}", p.name, card.name, v["why"].as_str().unwrap_or("arcades disagree on it")));
+            continue;
+        };
+        // A transfer or a withdrawal changes an app its publisher has already put out, and is never shown itself: one
+        // that couldn't be checked against its transaction here (another arcade's word alone) changes nothing.
+        if moves_an_app(&card) && !checked {
+            continue;
+        }
+        let creator = v["creator"].as_str().unwrap_or("").to_string();
+        by.entry((creator.clone(), card.key())).or_default().push(Ver {
+            txid: v["txid"].as_str().unwrap_or("").to_string(),
+            number: v["number"].as_u64().unwrap_or(0),
+            creator,
+            height: v["block_height"].as_u64().unwrap_or(0),
+            position: v["position"].as_u64().unwrap_or(0),
+            card,
+            trust,
+            holders,
+            checked,
+        });
+    }
+    by
+}
+
+/// Whether a card is not a version but a change to the app: a transfer to another owner, or a withdrawal.
+fn moves_an_app(c: &cards::Card) -> bool {
+    c.withdraw.is_some() || !c.transfer_to.is_empty()
 }
 
 /// A card row's (trust, holders, checked): this arcade's own rows carry no `holders` (green, checked); a
@@ -1732,6 +1748,25 @@ mod trust_tests {
         assert_eq!(vouched(&cc), None);
         // This arcade's own ledger rows carry no holders: green, checked.
         assert_eq!(vouched(&row("dd", "Dreal", 1)), Some((Level::Green, 0, true)));
+    }
+
+    /// One arcade's word can't hand somebody's app to another, nor withdraw it: only a card checked against its transaction.
+    #[test]
+    fn an_unchecked_transfer_changes_nothing() {
+        let t = crate::sitesvc::tests::setup();
+        let card = |txid: &str, by: &str, h: u64, json: &str, checked: Value| {
+            json!({"txid": txid, "number": h, "creator": by, "json": json, "block_height": h, "position": 0, "holders": 1, "checked": checked})
+        };
+        let app = r#"{"app":{"name":"Frogger"}}"#;
+        let to_m = r#"{"app":{"name":"Frogger","transfer_to":"M"}}"#;
+        let gone = r#"{"app":{"name":"Frogger","withdrawn":true,"reason":"gone"}}"#;
+        assert!(cards::parse(gone).unwrap().withdraw.is_some());
+        let rows = |how: Value| vec![card("aa", "P", 10, app, json!(true)), card("bb", "P", 20, to_m, how.clone()), card("dd", "P", 25, gone, how), card("cc", "M", 30, app, json!(true))];
+        let of_p = |how: Value| follow_transfers(by_creator(&t.node, t.p, rows(how))).into_iter().find(|x| x.0 == "P").unwrap();
+        let (_, owner, vs) = of_p(Value::Null);
+        assert_eq!((owner.as_str(), vs.len()), ("P", 1), "P's app stays P's, as it was");
+        let (_, owner, vs) = of_p(json!(true));
+        assert_eq!((owner.as_str(), vs.iter().any(|v| v.txid == "cc")), ("M", true), "a checked one still counts");
     }
 
     #[test]

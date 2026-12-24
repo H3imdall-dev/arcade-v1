@@ -99,8 +99,8 @@ fn releases_from(mut rels: Vec<crate::arccode::Release>, held: &dyn Fn(&str) -> 
     json!({"repo": format!("@{FULL}"), "latest": latest, "count": list.len(), "releases": list})
 }
 
-/// A release file's bytes by its download name, when held here and still matching the sha256 its signed record names.
-pub fn release_file(version: &str, name: &str) -> Result<Vec<u8>, String> {
+/// A release file by its download name: (its name in the signed record, the sha256 that names).
+pub fn signed_file(version: &str, name: &str) -> Result<(String, String), String> {
     let r = crate::arccode::releases_of(crate::arccode::ARCADE_V1)
         .into_iter()
         .find(|r| r.version == version)
@@ -110,10 +110,33 @@ pub fn release_file(version: &str, name: &str) -> Result<Vec<u8>, String> {
         .iter()
         .find(|(n, _)| (crate::arccode::Release::is_program(n) || n.as_str() == BUNDLE) && download_name(version, n) == name)
         .ok_or_else(|| format!("{version} has no {name}"))?;
-    let path = crate::arccode::held_path(sha).ok_or_else(|| format!("this arcade doesn't hold {version}'s {file} (it keeps the newest releases' programs)"))?;
+    Ok((file.clone(), sha.clone()))
+}
+
+/// Whether a git read (`/git/...` or `/r/git/...`) is of the releases' repository: its files, its refs, its list of
+/// releases or its downloads. All of them come from the signed releases kept here, so an arcade that only borrows the
+/// ARCADE chain answers these itself.
+pub fn is_read_of(path: &str, q: &serde_json::Map<String, Value>) -> bool {
+    let named = |k: &str| q.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| plain(s) == FULL);
+    if let Some(rest) = path.strip_prefix("/git/") {
+        let Some(rest) = rest.strip_prefix('@').or_else(|| rest.strip_prefix("%40")) else { return rest.starts_with("release-") };
+        return plain(&rest.splitn(3, '/').take(2).collect::<Vec<_>>().join("/")) == FULL;
+    }
+    match path.strip_prefix("/r/git/").unwrap_or("") {
+        "repo" => named("name") == Some(true),
+        "items" => named("repo") == Some(true),
+        "releases" => named("repo") != Some(false),
+        r => r.starts_with("release-file/") || r.starts_with("blob/release-"),
+    }
+}
+
+/// A release file's bytes by its download name, when held here and still matching the sha256 its signed record names.
+pub fn release_file(version: &str, name: &str) -> Result<Vec<u8>, String> {
+    let (file, sha) = signed_file(version, name)?;
+    let path = crate::arccode::held_path(&sha).ok_or_else(|| format!("this arcade doesn't hold {version}'s {file} (it keeps the newest releases' programs)"))?;
     let bytes = std::fs::read(&path).map_err(|e| format!("{file}: {e}"))?;
     let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
-    if &got != sha {
+    if got != sha {
         return Err(format!("{file} here doesn't match its signed sha256"));
     }
     Ok(bytes)

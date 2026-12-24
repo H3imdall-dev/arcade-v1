@@ -114,14 +114,18 @@ pub fn here(node: &crate::node::Node, path: &str, q: &serde_json::Map<String, Va
 }
 
 /// A git read on an arcade that only borrows the ARCADE chain (crate::arcborrow): it holds no ledger and no blobs, so
-/// the read is asked of an arcade lending the chain (rpc.rs "arcade_git"), which answers from its own copy. That
-/// arcade's word, as a borrowed chain's blocks are before their headers check them; git checks every object it
-/// clones by its hash. Packs, indexes and blobs never change: kept here a while (BORROWED_CACHE bytes in all).
+/// the read is asked of an arcade lending the chain (rpc.rs "arcade_git"), which answers from its own copy. What can be
+/// checked is: Arcade V1.0's own code and downloads against the signed releases held here (never asked for when they are
+/// here), a blob against its id. Which commit another repository is at is that arcade's word, as the borrowed ledger is.
+/// Packs, indexes and blobs never change: those that checked out are kept here a while (BORROWED_CACHE bytes in all).
 /// None while the chain runs here (or isn't defined), and for paths that aren't git reads.
 pub fn lent(node: &crate::node::Node, path: &str, q: &serde_json::Map<String, Value>) -> Option<PageAnswer> {
     let p = crate::arcsvc::defined()?;
     if crate::arcsvc::runs(p) || !(path.starts_with("/r/git/") || path.starts_with("/git/")) {
         return None;
+    }
+    if crate::relrepo::is_read_of(path, q) {
+        return Some(lent_release(node, p, path, q));
     }
     let fixed = path.starts_with("/r/git/blob/") || path.contains("/objects/pack/pack-");
     type Cache = std::collections::VecDeque<(String, PageAnswer)>;
@@ -131,23 +135,17 @@ pub fn lent(node: &crate::node::Node, path: &str, q: &serde_json::Map<String, Va
             return Some(PageAnswer { code: a.code, ctype: a.ctype, gzip: a.gzip, body: a.body.clone() });
         }
     }
-    let a = match crate::borrow::ask_lender(node, p, "arcade_git", serde_json::json!([path, q])) {
-        Ok(v) => {
-            use base64::Engine;
-            let ctype = match v["ctype"].as_str().unwrap_or("") {
-                "application/json" => "application/json",
-                "text/plain" => "text/plain",
-                _ => "application/octet-stream",
-            };
-            let body = base64::engine::general_purpose::STANDARD.decode(v["b64"].as_str().unwrap_or("")).unwrap_or_default();
-            PageAnswer { code: v["code"].as_u64().unwrap_or(502) as u16, ctype, gzip: v["gzip"] == true, body }
-        }
-        Err(e) => {
-            let body = if path.starts_with("/r/git/") { serde_json::json!({"ok": false, "error": format!("this arcade borrows the ARCADE chain; asking an arcade that lends it: {e}")}).to_string() } else { format!("this arcade borrows the ARCADE chain; asking an arcade that lends it: {e}\n") };
-            return Some(PageAnswer { code: 502, ctype: if path.starts_with("/r/git/") { "application/json" } else { "text/plain" }, gzip: false, body: body.into_bytes() });
-        }
+    let a = match from_lender(node, p, path, q) {
+        Ok(a) => a,
+        Err(e) => return Some(not_lent(path, &e)),
     };
-    if fixed && a.code == 200 {
+    if let (200, Some(id)) = (a.code, path.strip_prefix("/r/git/blob/")) {
+        if !is_blob(id, &a.body) {
+            return Some(not_lent(path, "it sent other bytes than that blob's"));
+        }
+    }
+    let sound = path.rsplit_once("/objects/pack/pack-").is_none_or(|(_, leaf)| is_pack(leaf, &a.body));
+    if fixed && sound && a.code == 200 {
         let mut c = C.lock().unwrap();
         c.push_back((path.to_string(), PageAnswer { code: a.code, ctype: a.ctype, gzip: a.gzip, body: a.body.clone() }));
         while c.iter().map(|(_, x)| x.body.len()).sum::<usize>() > BORROWED_CACHE {
@@ -155,6 +153,77 @@ pub fn lent(node: &crate::node::Node, path: &str, q: &serde_json::Map<String, Va
         }
     }
     Some(a)
+}
+
+/// One git read asked of a lender, as it answers.
+fn from_lender(node: &crate::node::Node, p: &arcade_chain::params::ChainParams, path: &str, q: &serde_json::Map<String, Value>) -> Result<PageAnswer, String> {
+    use base64::Engine;
+    let v = crate::borrow::ask_lender(node, p, "arcade_git", serde_json::json!([path, q]))?;
+    let ctype = match v["ctype"].as_str().unwrap_or("") {
+        "application/json" => "application/json",
+        "text/plain" => "text/plain",
+        _ => "application/octet-stream",
+    };
+    let body = base64::engine::general_purpose::STANDARD.decode(v["b64"].as_str().unwrap_or("")).unwrap_or_default();
+    Ok(PageAnswer { code: v["code"].as_u64().unwrap_or(502) as u16, ctype, gzip: v["gzip"] == true, body })
+}
+
+fn not_lent(path: &str, e: &str) -> PageAnswer {
+    let e = format!("this arcade borrows the ARCADE chain; asking an arcade that lends it: {e}");
+    let (ctype, body) = if path.starts_with("/r/git/") { ("application/json", serde_json::json!({"ok": false, "error": e}).to_string()) } else { ("text/plain", e + "\n") };
+    PageAnswer { code: 502, ctype, gzip: false, body: body.into_bytes() }
+}
+
+/// A read of Arcade V1.0's own repository on an arcade borrowing the ARCADE chain: from the signed releases held here.
+/// Only a download whose file isn't kept here (an older release's program) is asked of a lender, and it must be what the
+/// signed record says.
+fn lent_release(node: &crate::node::Node, p: &arcade_chain::params::ChainParams, path: &str, q: &serde_json::Map<String, Value>) -> PageAnswer {
+    let own = here(node, path, q).unwrap_or_else(|| not_lent(path, "not a git read"));
+    let Some((version, name)) = path.strip_prefix("/r/git/release-file/").and_then(|r| r.split_once('/')).filter(|_| own.code != 200) else { return own };
+    let Ok((file, sha)) = crate::relrepo::signed_file(version, name) else { return own };
+    match from_lender(node, p, path, q) {
+        Ok(a) if a.code == 200 && hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&a.body)) == sha => PageAnswer { code: 200, ctype: "application/octet-stream", gzip: false, body: a.body },
+        Ok(a) if a.code == 200 => not_lent(path, &format!("what it sent isn't the signed {file} of {version}")),
+        _ => own,
+    }
+}
+
+/// Whether `body` is blob `id`: the blob itself, or the whole file when the blob lists a file's parts.
+fn is_blob(id: &str, body: &[u8]) -> bool {
+    let Some(id) = hex::decode(id).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else { return false };
+    let Some((net, ..)) = crate::arcsvc::defined_net() else { return false };
+    // (The list is fetched and checked against its id by `view`.)
+    arcade_arc::blob::id_of_bytes(&net, body) == id || crate::arcblob::view(&id).and_then(|m| crate::largeblob::Manifest::parse(&m)).is_some_and(|m| is_file_of(&net, &m.parts, body))
+}
+
+fn is_file_of(net: &arcade_arc::params::Net, parts: &[(arcade_arc::merkle::Hash, u64)], body: &[u8]) -> bool {
+    let mut rest = body;
+    for (id, len) in parts {
+        let Some((part, after)) = usize::try_from(*len).ok().and_then(|n| rest.split_at_checked(n)) else { return false };
+        if arcade_arc::blob::id_of_bytes(net, part) != *id {
+            return false;
+        }
+        rest = after;
+    }
+    rest.is_empty() && !parts.is_empty()
+}
+
+/// Whether a pack or index is whole and the one its name says (`<sha1>.pack` ends in its own SHA-1, its name; `<sha1>.idx`
+/// names its pack's before its own).
+fn is_pack(leaf: &str, body: &[u8]) -> bool {
+    use sha1::{Digest, Sha1};
+    let Some((name, ext)) = leaf.rsplit_once('.') else { return false };
+    let Some(cut) = body.len().checked_sub(20) else { return false };
+    let (data, sum) = body.split_at(cut);
+    if Sha1::digest(data)[..] != *sum {
+        return false;
+    }
+    let names = match ext {
+        "pack" => Some(sum),
+        "idx" => data.len().checked_sub(20).map(|n| &data[n..]),
+        _ => None,
+    };
+    names.is_some_and(|s| hex::encode(s) == name)
 }
 
 /// Bytes of packs, indexes and blobs an arcade borrowing the ARCADE chain keeps from its lender (crate::arcgit::lent).
@@ -321,4 +390,48 @@ pub fn page_read(node: &crate::node::Node, path: &str, q: &serde_json::Map<Strin
         }
         _ => PageAnswer { code: 404, ctype: "application/json", gzip: false, body: br#"{"ok":false,"error":"no such git read"}"#.to_vec() },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lent_file_is_its_parts() {
+        let net = &arcade_arc::params::TESTNET;
+        let id = |b: &[u8]| arcade_arc::blob::id_of_bytes(net, b);
+        let parts = [(id(b"abc"), 3), (id(b"de"), 2)];
+        assert!(is_file_of(net, &parts, b"abcde"));
+        for bad in [&b"abcdX"[..], b"abcd", b"abcdef", b""] {
+            assert!(!is_file_of(net, &parts, bad));
+        }
+        assert!(!is_file_of(net, &[], b""));
+    }
+
+    #[test]
+    fn a_pack_is_the_one_its_name_says() {
+        use sha1::{Digest, Sha1};
+        let sealed = |b: &[u8]| [b, &Sha1::digest(b)[..]].concat();
+        let pack = sealed(b"PACK...");
+        let name = hex::encode(&pack[pack.len() - 20..]);
+        let idx = sealed(&[b"index", &pack[pack.len() - 20..]].concat());
+        assert!(is_pack(&format!("{name}.pack"), &pack) && is_pack(&format!("{name}.idx"), &idx));
+        let other = sealed(b"PACK of another");
+        assert!(!is_pack(&format!("{name}.pack"), &other) && !is_pack(&format!("{name}.idx"), &sealed(b"index")));
+        assert!(!is_pack(&format!("{name}.pack"), b"short") && !is_pack(&format!("{name}.txt"), &pack));
+    }
+
+    #[test]
+    fn the_releases_repository_is_never_a_lenders() {
+        let q = |k: &str, v: &str| serde_json::json!({k: v}).as_object().unwrap().clone();
+        let none = serde_json::Map::new();
+        for own in ["/git/@arcade/arcade-v1/info/refs", "/git/%40Arcade/arcade-v1.git/HEAD", "/git/release-ab/HEAD", "/r/git/releases", "/r/git/release-file/v0.1.1/x.tar.gz", "/r/git/blob/release-ab"] {
+            assert!(crate::relrepo::is_read_of(own, &none), "{own}");
+        }
+        assert!(crate::relrepo::is_read_of("/r/git/repo", &q("name", "@arcade/arcade-v1")) && crate::relrepo::is_read_of("/r/git/items", &q("repo", "arcade/arcade-v1")));
+        assert!(!crate::relrepo::is_read_of("/r/git/repo", &q("name", "@frog/pond")) && !crate::relrepo::is_read_of("/r/git/releases", &q("repo", "@frog/pond")));
+        for lent in ["/git/@frog/pond/info/refs", "/r/git/repos", "/r/git/items", "/r/git/repo"] {
+            assert!(!crate::relrepo::is_read_of(lent, &none), "{lent}");
+        }
+    }
 }
