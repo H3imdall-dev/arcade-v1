@@ -1025,6 +1025,30 @@ fn lock_step(node: &Node, leg: &Value, spec: &Spec, st: &mut Value, o: Option<&V
     Ok(())
 }
 
+/// The DGB beside a dollar lock's dollars, for its claim or refund: the largest coin at the lock.
+fn dd_reserve(tx: &Tx, script: &[u8]) -> Option<(u32, u64)> {
+    tx.outputs.iter().enumerate().filter(|(_, o)| o.value > 0 && o.script_pubkey == script).max_by_key(|(_, o)| o.value).map(|(i, o)| (i as u32, o.value))
+}
+
+/// Whether a lock's transaction holds what taking the leg out of it needs: the lock at the output a claim spends, and
+/// beside the leg enough of the chain's coin to pay for that claim (an arcade's own lock always does: lock_step).
+fn lock_pays(kind: &str, units: u64, spec: &Spec, tx: &Tx, vout: usize, script: &[u8]) -> Result<(), String> {
+    let at = |i: usize| tx.outputs.get(i).filter(|o| o.script_pubkey == script).map(|o| o.value);
+    let here = at(vout).ok_or("that transaction doesn't pay the lock computed here")?;
+    let short = || Err("the lock doesn't hold enough to pay for taking it".to_string());
+    match kind {
+        "coin" if here < units.saturating_add(spec.fee) => Err("the lock holds less than agreed".into()),
+        "dd" if dd_reserve(tx, script).is_none_or(|(_, v)| v < ddlock::RESERVE) => short(),
+        "token" if here < LEDGER_COIN => short(),
+        // The inscribed coin is output 0 and the claim's fee output 1, always.
+        "ord" | "token20" if vout != 0 => Err("the lock is not the transaction's first output".into()),
+        "ord" if at(1).is_none_or(|v| v < spec.reserve) => short(),
+        // (A token lock's reserve is RESERVE on every chain.)
+        "token20" if at(1).is_none_or(|v| v < spec.reserve.min(RESERVE)) => short(),
+        _ => Ok(()),
+    }
+}
+
 /// Whether the other side's lock of `leg` under `spec` is there as agreed, read on this arcade's own copy of the
 /// chain: Ok(true) good and mined, Ok(false) not yet, Err wrong (never claimed against).
 fn seen(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Result<bool, String> {
@@ -1039,19 +1063,12 @@ fn seen(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Result<bool, Strin
     }
     let script = spec.script(kind)?;
     let vout = st["vout"].as_u64().unwrap_or(0) as usize;
-    if tx.outputs.get(vout).map(|o| &o.script_pubkey) != Some(&script) {
-        return Err("that transaction doesn't pay the lock computed here".into());
-    }
+    lock_pays(kind, units(leg), spec, &tx, vout, &script)?;
     match kind {
-        "coin" => {
-            if tx.outputs[vout].value < units(leg) + spec.fee {
-                return Err("the lock holds less than agreed".into());
-            }
-        }
         "dd" => {
             let rec = arcade_ledger::digidollar::read(&tx).ok_or("not a DigiDollar transaction")?;
             let cents: i64 = rec.outputs.iter().filter(|o| o.0 as usize == vout).map(|o| o.2).sum();
-            if cents != units(leg) as i64 || !tx.outputs.iter().any(|o| o.value > 0 && o.script_pubkey == script) {
+            if cents != units(leg) as i64 {
                 return Err(format!("the dollar lock holds {cents} cents, not {}", units(leg)));
             }
         }
@@ -1066,7 +1083,7 @@ fn seen(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Result<bool, Strin
         }
         "ord" => {
             let Some((at, off)) = ord_at(node, p, leg["asset"].as_str().unwrap_or(""), &OutPoint { txid, vout: 0 })? else { return Ok(false) };
-            if at != (OutPoint { txid, vout: 0 }) || off != 0 || tx.outputs.get(1).map(|o| &o.script_pubkey) != Some(&script) {
+            if at != (OutPoint { txid, vout: 0 }) || off != 0 {
                 return Err("the inscription is not at the lock's first coin".into());
             }
         }
@@ -1075,7 +1092,7 @@ fn seen(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Result<bool, Strin
             let want = arcade_ledger::tokens::num(leg["amount"].as_str().unwrap_or("")).and_then(|n| n.units(18)).map(|u| u.to_string());
             let addr = spec.htlc().address(p);
             let ok = note.as_ref().is_some_and(|n| n["tick"] == leg["asset"].as_str().unwrap_or("").to_lowercase() && n["owner"] == addr.as_str() && n["amt"].as_str().map(String::from) == want);
-            if !ok || tx.outputs.get(1).map(|o| &o.script_pubkey) != Some(&script) {
+            if !ok {
                 return Ok(false); // the token index may not have read it yet
             }
         }
@@ -1113,7 +1130,7 @@ fn spend(node: &Node, leg: &Value, spec: &Spec, st: &Value, secret: Option<&[u8]
         // An own-key order's dollars go to its payout's DigiDollar address (`payout` names it on this chain as "dd").
         let mine = arcade_wallet::taproot::p2tr_script(&arcade_wallet::taproot::output_key(&pk).ok_or("tweak")?);
         let to = o.and_then(|o| o["own"]["payout_dd"][p.key].as_str()).and_then(|a| crate::ddsvc::dd_script_of(p, a)).unwrap_or(mine);
-        let reserve = tx.outputs.iter().position(|o| o.value > 0 && o.script_pubkey == lock.script()).ok_or("no reserve")? as u32;
+        let (reserve, _) = dd_reserve(&tx, &lock.script()).ok_or("no reserve")?;
         let d = Utxo { outpoint: cs[0].0, value: 0, script: lock.script() };
         let r = Utxo { outpoint: OutPoint { txid: tx.txid, vout: reserve }, value: tx.outputs[reserve as usize].value, script: lock.script() };
         let secret: Option<[u8; 32]> = match secret {
@@ -2997,5 +3014,35 @@ mod address_kind_tests {
         assert_eq!(ids, vec!["o1", "o2"]);
         assert_eq!((all[0]["account"].as_str(), all[1]["account"].as_str()), (Some("acct2"), Some(node.app.active_account().as_str())));
         assert!(all.iter().all(|o| o["venue"] == "swap" && o.get("own").is_none()));
+    }
+
+    /// A lock that couldn't pay for its own claim is refused before this side locks anything.
+    #[test]
+    fn a_lock_too_small_to_claim_is_refused() {
+        use crate::sitesvc::tests::{p2pkh, tx};
+        let (lock, other) = (p2pkh(8), p2pkh(9));
+        let spec = |reserve: u64| Spec { hash: [1; 32], claimer: vec![2; 33], refunder: vec![3; 33], time: 0, sized: false, fee: htlc::SPEND_FEE, dust: htlc::DUST, reserve };
+        let t = |outs: &[(u64, &Vec<u8>)]| tx(&[(Hash256([7; 32]), 0)], &outs.iter().map(|(v, s)| (*v, (*s).clone())).collect::<Vec<_>>(), 0);
+        let ok = |kind: &str, vout: usize, outs: &[(u64, &Vec<u8>)]| lock_pays(kind, 1_000, &spec(RESERVE), &t(outs), vout, &lock).is_ok();
+        // Dollars: the reserve an arcade locks, whichever output it is; the largest is what a claim spends.
+        assert!(ok("dd", 0, &[(0, &lock), (ddlock::RESERVE, &lock)]));
+        assert!(!ok("dd", 0, &[(0, &lock), (21_000_000, &lock)]));
+        assert!(!ok("dd", 0, &[(0, &lock), (ddlock::RESERVE, &other)]));
+        let two = t(&[(0, &lock), (1_000, &lock), (ddlock::RESERVE, &lock)]);
+        assert_eq!(dd_reserve(&two, &lock), Some((2, ddlock::RESERVE)));
+        // An inscription or a token note: first output, with the claim's fee beside it.
+        for kind in ["ord", "token20"] {
+            assert!(ok(kind, 0, &[(POSTAGE, &lock), (RESERVE, &lock)]));
+            assert!(!ok(kind, 0, &[(POSTAGE, &lock), (POSTAGE, &lock)]));
+            assert!(!ok(kind, 0, &[(POSTAGE, &lock)]));
+            assert!(!ok(kind, 1, &[(POSTAGE, &lock), (RESERVE, &lock)]), "{kind}: another output named as the lock");
+        }
+        // A chain whose fee isn't fixed: an inscription lock holds the swap's own reserve.
+        assert!(lock_pays("ord", 1, &spec(4_000), &t(&[(546, &lock), (4_000, &lock)]), 0, &lock).is_ok());
+        assert!(lock_pays("ord", 1, &spec(4_000), &t(&[(546, &lock), (3_999, &lock)]), 0, &lock).is_err());
+        // A ledger token's coin, and a coin leg's fee.
+        assert!(ok("token", 0, &[(LEDGER_COIN, &lock)]) && !ok("token", 0, &[(LEDGER_COIN - 1, &lock)]));
+        assert!(ok("coin", 0, &[(1_000 + htlc::SPEND_FEE, &lock)]) && !ok("coin", 0, &[(1_000, &lock)]));
+        assert!(!ok("coin", 0, &[(9_000_000, &other)]) && !ok("coin", 5, &[(9_000_000, &lock)]));
     }
 }

@@ -172,7 +172,8 @@ fn unsigned_tx(p: &ChainParams, u: &Unsigned) -> Result<Tx, String> {
 }
 
 /// What a side checks before it signs: the transaction gives it what was agreed and takes no more than
-/// agreed. `mine` are the coins this side put in; `my_change` where its DGB change may go.
+/// agreed. `mine` are the coins this side offered, from its own records (never the other side's copy of them);
+/// `my_change` where its DGB change may go.
 pub fn check(p: &ChainParams, u: &Unsigned, deal: &Deal, role: Role, mine: &[Utxo], my_change: &[u8], fee_by: Role) -> Result<(), String> {
     let tx = unsigned_tx(p, u)?;
     let dd = arcade_ledger::digidollar::read(&tx).ok_or("that is not a DigiDollar transaction")?;
@@ -189,26 +190,38 @@ pub fn check(p: &ChainParams, u: &Unsigned, deal: &Deal, role: Role, mine: &[Utx
     if dd.outputs.iter().any(|(_, k, _)| *k != to_key && *k != seller_key) {
         return Err("the record pays dollars to somebody else".into());
     }
-    let dollars_in: i64 = u.utxos.iter().filter(|x| x.script == deal.seller_dd).count() as i64; // counted below by role
-    let _ = dollars_in;
     let out_dgb = |script: &[u8]| -> u64 { u.outs.iter().filter(|o| o.value > 0 && o.script == script).map(|o| o.value).sum() };
-    let mine_in: u64 = u.utxos.iter().filter(|x| mine.iter().any(|m| m.outpoint == x.outpoint)).map(|x| x.value).sum();
-    // Every coin of mine in it is one I offered, and none I offered is missing from my side's count.
+    // What this side puts in, by its own records: a coin of its own stated at another value or script is refused (a
+    // P2PKH signature doesn't cover the value, so the signature alone would not catch it).
+    let mut mine_in = 0u64;
+    for x in &u.utxos {
+        if let Some(m) = mine.iter().find(|m| m.outpoint == x.outpoint) {
+            if m.value != x.value || m.script != x.script {
+                return Err("the transaction states one of this side's coins wrongly".into());
+            }
+            mine_in += m.value;
+        }
+    }
+    let fee = u.utxos.iter().map(|x| x.value).sum::<u64>().saturating_sub(u.outs.iter().map(|o| o.value).sum());
     match role {
         Role::Seller => {
             if out_dgb(&deal.price_to) < deal.price {
                 return Err("the transaction pays less than the price".into());
             }
+            // The price is what this side ends up with beyond its own coins, less the network fee when it pays it: the
+            // price and its DGB change may be one script, so what is paid there is not all the buyer's.
+            let mut got = out_dgb(&deal.price_to);
+            if my_change != deal.price_to {
+                got += out_dgb(my_change);
+            }
+            let fee_part = if fee_by == Role::Seller { fee } else { 0 };
+            if got.saturating_add(fee_part) < mine_in.saturating_add(deal.price) {
+                return Err("the transaction doesn't pay the price beyond this side's own coins".into());
+            }
             // The seller's dollar change is what its dollar inputs held less the fill (the record's own count).
             let back: i64 = dd.outputs.iter().filter(|(_, k, _)| *k == seller_key).map(|(_, _, c)| *c).sum();
             if back < 0 {
                 return Err("bad change".into());
-            }
-            if fee_by == Role::Seller {
-                let spent = mine_in.saturating_sub(out_dgb(my_change));
-                if spent > MAX_FEE {
-                    return Err("the fee is more than a DigiDollar transaction needs".into());
-                }
             }
         }
         Role::Buyer => {
@@ -220,7 +233,6 @@ pub fn check(p: &ChainParams, u: &Unsigned, deal: &Deal, role: Role, mine: &[Utx
             }
         }
     }
-    let fee = u.utxos.iter().map(|x| x.value).sum::<u64>().saturating_sub(u.outs.iter().map(|o| o.value).sum());
     if fee < LEAST_FEE || fee > MAX_FEE {
         return Err(format!("a network fee of {fee} is outside DigiDollar's range"));
     }
@@ -230,8 +242,9 @@ pub fn check(p: &ChainParams, u: &Unsigned, deal: &Deal, role: Role, mine: &[Utx
 /// One side's signatures: (input index, scriptSig, witness) for the inputs this key can sign.
 pub type Part = Vec<(usize, Vec<u8>, Vec<Vec<u8>>)>;
 
-/// Sign the inputs `key` owns (its P2PKH, P2WPKH and own Taproot key path), over all outputs.
-pub fn sign_mine(p: &ChainParams, u: &Unsigned, key: &SecretKey) -> Result<Part, String> {
+/// Sign the inputs `key` owns (its P2PKH, P2WPKH and own Taproot key path), over all outputs. Only coins this side
+/// offered (`mine`, as [`check`] counted them) are signed: another coin of the key's among the inputs is refused.
+pub fn sign_mine(p: &ChainParams, u: &Unsigned, key: &SecretKey, mine: &[Utxo]) -> Result<Part, String> {
     let pk = PublicKey::from_secret_key(SECP256K1, key);
     let h = arcade_ledger::address::hash160(&pk.serialize());
     let p2pkh = arcade_ledger::address::p2pkh_script(&h);
@@ -241,6 +254,10 @@ pub fn sign_mine(p: &ChainParams, u: &Unsigned, key: &SecretKey) -> Result<Part,
     let spent: Vec<crate::taproot::SpentInput> = u.utxos.iter().map(|x| crate::taproot::SpentInput { outpoint: x.outpoint, sequence: u32::MAX, amount: x.value, script: &x.script }).collect();
     let mut part = Vec::new();
     for (i, x) in u.utxos.iter().enumerate() {
+        let own = x.script == p2pkh || x.script == p2wpkh || Some(&x.script) == p2tr.as_ref();
+        if own && !mine.iter().any(|m| m.outpoint == x.outpoint && m.value == x.value && m.script == x.script) {
+            return Err("the transaction spends a coin of this wallet's that it didn't offer".into());
+        }
         if x.script == p2pkh {
             let ins: Vec<(OutPoint, Vec<u8>)> = u.utxos.iter().enumerate().map(|(j, y)| (y.outpoint, if i == j { y.script.clone() } else { vec![] })).collect();
             let mut pre = crate::tx::serialize(p, SEND_VERSION, 0, &ins, &u.outs);
@@ -347,8 +364,8 @@ mod tests {
             let s_mine: Vec<Utxo> = seller.dd.iter().map(|h| h.coin.clone()).chain(seller.dgb.clone()).collect();
             check(&DIGIBYTE_TEST, &u, &deal, Role::Seller, &s_mine, &seller.dgb_change, fee_by).unwrap();
             check(&DIGIBYTE_TEST, &u, &deal, Role::Buyer, &buyer.dgb, &buyer.dgb_change, fee_by).unwrap();
-            let a = sign_mine(&DIGIBYTE_TEST, &u, &bk).unwrap();
-            let b = sign_mine(&DIGIBYTE_TEST, &u, &sk).unwrap();
+            let a = sign_mine(&DIGIBYTE_TEST, &u, &bk, &buyer.dgb).unwrap();
+            let b = sign_mine(&DIGIBYTE_TEST, &u, &sk, &s_mine).unwrap();
             let tx = assemble(&DIGIBYTE_TEST, &u, &[&a, &b]).unwrap();
             let dd = arcade_ledger::digidollar::read(&tx).unwrap();
             let cents: Vec<i64> = dd.outputs.iter().map(|o| o.2).collect();
@@ -371,6 +388,52 @@ mod tests {
         u.outs[last].script = record(1999, 3001);
         assert!(check(&DIGIBYTE_TEST, &u, &deal, Role::Buyer, &buyer2.dgb, &buyer2.dgb_change, Role::Buyer).is_err());
         let _ = buyer;
+    }
+
+    /// The price is what the seller gains, not what comes back to its own script.
+    #[test]
+    fn the_sellers_own_coins_are_not_the_price() {
+        for fee_by in [Role::Seller, Role::Buyer] {
+            let (mut u, mut deal, seller, _, _, _) = setup(fee_by);
+            deal.price = 50_000_000;
+            let own = &seller.dgb[0];
+            let s_mine: Vec<Utxo> = seller.dd.iter().map(|h| h.coin.clone()).chain(seller.dgb.clone()).collect();
+            u.utxos = s_mine.clone();
+            let rec = u.outs.last().unwrap().clone();
+            u.outs = vec![
+                TxOutSpec { value: 0, script: deal.dollars_to.clone() },
+                TxOutSpec { value: 0, script: deal.seller_dd.clone() },
+                TxOutSpec { value: own.value - LEAST_FEE, script: deal.price_to.clone() },
+                rec,
+            ];
+            assert!(check(&DIGIBYTE_TEST, &u, &deal, Role::Seller, &s_mine, &seller.dgb_change, fee_by).unwrap_err().contains("beyond this side's own coins"));
+        }
+        // With the change at another script of its own, a real fill still reads as paid.
+        let (sk2, _, other) = key(0x33);
+        let _ = sk2;
+        let (_, deal, mut seller, buyer, _, _) = setup(Role::Seller);
+        seller.dgb_change = other;
+        let u = layout(&seller, &buyer, &deal, Role::Seller).unwrap();
+        let s_mine: Vec<Utxo> = seller.dd.iter().map(|h| h.coin.clone()).chain(seller.dgb.clone()).collect();
+        check(&DIGIBYTE_TEST, &u, &deal, Role::Seller, &s_mine, &seller.dgb_change, Role::Seller).unwrap();
+    }
+
+    /// Only coins a side offered are signed, at the values it knows.
+    #[test]
+    fn a_coin_not_offered_or_stated_wrongly_is_refused() {
+        let (u, deal, _, buyer, sk, bk) = setup(Role::Buyer);
+        // The seller's part names a coin of its key's that it didn't offer.
+        let mut more = u.clone();
+        let dd: Vec<Utxo> = u.utxos.iter().filter(|x| x.script == deal.seller_dd).cloned().collect();
+        more.utxos.push(coin(9, 7_000_000, &deal.price_to));
+        assert!(sign_mine(&DIGIBYTE_TEST, &more, &sk, &dd).is_err());
+        assert!(sign_mine(&DIGIBYTE_TEST, &u, &sk, &dd).is_ok());
+        // The buyer's coin stated at less than it holds.
+        let mut less = u.clone();
+        let at = less.utxos.iter().position(|x| x.outpoint == buyer.dgb[0].outpoint).unwrap();
+        less.utxos[at].value -= 1;
+        assert!(check(&DIGIBYTE_TEST, &less, &deal, Role::Buyer, &buyer.dgb, &buyer.dgb_change, Role::Buyer).unwrap_err().contains("wrongly"));
+        assert!(sign_mine(&DIGIBYTE_TEST, &less, &bk, &buyer.dgb).is_err());
     }
 
     #[test]

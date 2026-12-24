@@ -302,6 +302,15 @@ fn lay_out(node: &Node, p: &'static ChainParams, peer: &str, q: &Value) -> Resul
     let t_dgb: Vec<Utxo> = t["dgb"].as_array().map(|a| a.iter().filter_map(utxo_of).collect()).unwrap_or_default();
     let t_change = hex::decode(t["dgb_change"].as_str().unwrap_or("")).map_err(|_| "bad change script")?;
     let t_dd_script = hex::decode(t["dd_script"].as_str().unwrap_or("")).map_err(|_| "bad DigiDollar script")?;
+    // The taker's side is the taker's: none of its coins or scripts is this order's own.
+    let own: Vec<Vec<u8>> = crate::coinsend::key_scripts(p, &arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &maker_key))
+        .into_iter()
+        .map(|(_, s)| s)
+        .chain([dd_script.clone(), change.clone()])
+        .collect();
+    if t_dgb.iter().any(|u| own.contains(&u.script)) || own.contains(&t_change) || own.contains(&t_dd_script) {
+        return Err("those are this order's own coins or addresses".into());
+    }
     if t_dd_script.len() != 34 || t_dd_script[0] != 0x51 {
         return Err("the taker's DigiDollar output is not a Taproot one".into());
     }
@@ -358,7 +367,7 @@ fn finish(node: &Node, p: &'static ChainParams, q: &Value) -> Result<Value, Stri
         return Err("those signatures name this arcade's own coins".into());
     }
     // Signed with the key the fill was laid out with: the order's account's, whichever account is active now.
-    let mine = ddtrade::sign_mine(p, &f.unsigned, &f.maker_key)?;
+    let mine = ddtrade::sign_mine(p, &f.unsigned, &f.maker_key, &f.maker_mine)?;
     let tx = ddtrade::assemble(p, &f.unsigned, &[&theirs, &mine])?;
     let mut o = get(node, &f.order).ok_or("the order is gone")?;
     let left = o["left"].as_i64().unwrap_or(0);
@@ -475,7 +484,8 @@ pub fn ask_fill(node: &Node, chain: &str, maker: &str, order: &str, cents: i64, 
     if !taker_buys && (deal.price_to != change || deal.seller_dd != dd_script) {
         return Err("the maker would pay the DGB somewhere else".into());
     }
-    let mine: Vec<Utxo> = u.utxos.iter().filter(|x| dgb.iter().any(|c| c.outpoint == x.outpoint) || held.iter().any(|h| h.coin.outpoint == x.outpoint)).cloned().collect();
+    // This side's coins as its own wallet has them, not as the maker's answer states them.
+    let mine: Vec<Utxo> = dgb.iter().chain(held.iter().map(|h| &h.coin)).filter(|c| u.utxos.iter().any(|x| x.outpoint == c.outpoint)).cloned().collect();
     let fee_by = if taker_buys { Role::Buyer } else { Role::Seller };
     ddtrade::check(p, &u, &deal, role, &mine, &change, fee_by)?;
     Ok((a, u, deal, role, mine, change))
@@ -484,9 +494,9 @@ pub fn ask_fill(node: &Node, chain: &str, maker: &str, order: &str, cents: i64, 
 /// The taker signs its inputs and hands them to the maker, who signs last and broadcasts: the sent tx.
 pub fn take(node: &Node, chain: &str, maker: &str, order: &str, cents: i64, price: u64) -> Result<(Tx, u64), String> {
     let p = dd_chain(chain).ok_or("DigiDollar trades on dgb or dgbtest")?;
-    let (a, u, ..) = ask_fill(node, chain, maker, order, cents, price, true)?;
+    let (a, u, _, _, mine, _) = ask_fill(node, chain, maker, order, cents, price, true)?;
     let (sk, ..) = crate::ddsvc::trade_coins(node, p)?;
-    let part = ddtrade::sign_mine(p, &u, &sk)?;
+    let part = ddtrade::sign_mine(p, &u, &sk, &mine)?;
     let q = json!({"op": "sign", "chain": p.key, "fill": a["fill"], "part": part_json(&part)});
     let done = if maker == node.id_hex() { answer(node, maker, &q.to_string())? } else {
         crate::shares::ask_linked(maker, json!({"what": "mk", "net": p.net, "arg": q.to_string()}))?
