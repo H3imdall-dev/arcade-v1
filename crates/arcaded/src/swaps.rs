@@ -1025,9 +1025,10 @@ fn lock_step(node: &Node, leg: &Value, spec: &Spec, st: &mut Value, o: Option<&V
     Ok(())
 }
 
-/// The DGB beside a dollar lock's dollars, for its claim or refund: the largest coin at the lock.
-fn dd_reserve(tx: &Tx, script: &[u8]) -> Option<(u32, u64)> {
-    tx.outputs.iter().enumerate().filter(|(_, o)| o.value > 0 && o.script_pubkey == script).max_by_key(|(_, o)| o.value).map(|(i, o)| (i as u32, o.value))
+/// The DGB beside a dollar lock's dollars (output `dollars`), for its claim or refund: the largest other coin at the
+/// lock. (A dollar output that holds DGB itself is no reserve: a claim can't spend one coin twice.)
+fn dd_reserve(tx: &Tx, script: &[u8], dollars: usize) -> Option<(u32, u64)> {
+    tx.outputs.iter().enumerate().filter(|(i, o)| *i != dollars && o.value > 0 && o.script_pubkey == script).max_by_key(|(_, o)| o.value).map(|(i, o)| (i as u32, o.value))
 }
 
 /// Whether a lock's transaction holds what taking the leg out of it needs: the lock at the output a claim spends, and
@@ -1038,7 +1039,7 @@ fn lock_pays(kind: &str, units: u64, spec: &Spec, tx: &Tx, vout: usize, script: 
     let short = || Err("the lock doesn't hold enough to pay for taking it".to_string());
     match kind {
         "coin" if here < units.saturating_add(spec.fee) => Err("the lock holds less than agreed".into()),
-        "dd" if dd_reserve(tx, script).is_none_or(|(_, v)| v < ddlock::RESERVE) => short(),
+        "dd" if dd_reserve(tx, script, vout).is_none_or(|(_, v)| v < ddlock::RESERVE) => short(),
         "token" if here < LEDGER_COIN => short(),
         // The inscribed coin is output 0 and the claim's fee output 1, always.
         "ord" | "token20" if vout != 0 => Err("the lock is not the transaction's first output".into()),
@@ -1130,7 +1131,7 @@ fn spend(node: &Node, leg: &Value, spec: &Spec, st: &Value, secret: Option<&[u8]
         // An own-key order's dollars go to its payout's DigiDollar address (`payout` names it on this chain as "dd").
         let mine = arcade_wallet::taproot::p2tr_script(&arcade_wallet::taproot::output_key(&pk).ok_or("tweak")?);
         let to = o.and_then(|o| o["own"]["payout_dd"][p.key].as_str()).and_then(|a| crate::ddsvc::dd_script_of(p, a)).unwrap_or(mine);
-        let (reserve, _) = dd_reserve(&tx, &lock.script()).ok_or("no reserve")?;
+        let (reserve, _) = dd_reserve(&tx, &lock.script(), cs[0].0.vout as usize).ok_or("no reserve")?;
         let d = Utxo { outpoint: cs[0].0, value: 0, script: lock.script() };
         let r = Utxo { outpoint: OutPoint { txid: tx.txid, vout: reserve }, value: tx.outputs[reserve as usize].value, script: lock.script() };
         let secret: Option<[u8; 32]> = match secret {
@@ -3029,7 +3030,11 @@ mod address_kind_tests {
         assert!(!ok("dd", 0, &[(0, &lock), (21_000_000, &lock)]));
         assert!(!ok("dd", 0, &[(0, &lock), (ddlock::RESERVE, &other)]));
         let two = t(&[(0, &lock), (1_000, &lock), (ddlock::RESERVE, &lock)]);
-        assert_eq!(dd_reserve(&two, &lock), Some((2, ddlock::RESERVE)));
+        assert_eq!(dd_reserve(&two, &lock, 0), Some((2, ddlock::RESERVE)));
+        // The dollar output's own DGB doesn't count as the reserve, even when it is the larger.
+        assert!(!ok("dd", 0, &[(ddlock::RESERVE, &lock)]));
+        assert!(!ok("dd", 1, &[(1_000, &lock), (ddlock::RESERVE, &lock)]));
+        assert_eq!(dd_reserve(&t(&[(2 * ddlock::RESERVE, &lock), (ddlock::RESERVE, &lock)]), &lock, 0), Some((1, ddlock::RESERVE)));
         // An inscription or a token note: first output, with the claim's fee beside it.
         for kind in ["ord", "token20"] {
             assert!(ok(kind, 0, &[(POSTAGE, &lock), (RESERVE, &lock)]));
