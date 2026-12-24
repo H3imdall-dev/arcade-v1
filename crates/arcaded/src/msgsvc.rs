@@ -281,14 +281,43 @@ pub fn scan(node: &Node) -> Result<usize, String> {
             node.app.store.write(|w| w.put(arcade_app::META, &ck, &v)).map_err(|e| e.to_string())?;
         }
     }
-    // Waiting in the mempool: shown at once (single-transaction messages; chunks wait for blocks).
+    // Waiting in the mempool: shown at once. A long message's pieces too, once every one of them waits there (or is
+    // in a block already: a piece mined first is in MAIL_PARTS); the block scan later finds it under the same id
+    // (the first piece's txid) and only adds its height.
+    let mut pieces: BTreeMap<(String, [u8; 8]), Vec<(u16, String, Vec<u8>)>> = BTreeMap::new();
     for (tx, atx) in crate::claims::pending_arcade(node) {
         let Some(a) = arcade_ledger::messages::arcm_of(&atx.payload) else { continue };
-        if !matches!(a.get(5), Some(&env::SINGLE) | Some(&env::API)) {
-            continue;
+        match a.get(5) {
+            Some(&env::SINGLE) | Some(&env::API) => {
+                if let Some((o, g)) = open_any(&k.secret, &groups, |s| env::open_single(s, a)) {
+                    let cand = json!({"txid": tx.txid.to_hex(), "from": atx.sender});
+                    if take(node, &me, &o, g, &cand, 0, arcade_app::now())? {
+                        opened += 1;
+                    }
+                }
+            }
+            Some(&env::CHUNK) => {
+                if let Some((id, cd, piece)) = env::chunk_parts(a) {
+                    pieces.entry((atx.sender.clone(), id)).or_default().push((cd, tx.txid.to_hex(), piece));
+                }
+            }
+            _ => {}
         }
-        if let Some((o, g)) = open_any(&k.secret, &groups, |s| env::open_single(s, a)) {
-            let cand = json!({"txid": tx.txid.to_hex(), "from": atx.sender});
+    }
+    for ((from, id), mut got) in pieces {
+        // Pieces of this message already mined (kept by the block scan until the rest come).
+        let base = KeyBuf::new().bytes(from.as_bytes()).u8(0).bytes(&id).done();
+        for (key, v) in node.app.store.read(|r| r.scan_prefix(arcade_app::MAIL_PARTS, &base)).map_err(|e| e.to_string())? {
+            let cd = u16::from_be_bytes([key[key.len() - 2], key[key.len() - 1]]);
+            let Ok(v) = serde_json::from_slice::<Value>(&v) else { continue };
+            if !got.iter().any(|g| g.0 == cd) {
+                got.push((cd, v["txid"].as_str().unwrap_or("").to_string(), hex::decode(v["piece"].as_str().unwrap_or("")).unwrap_or_default()));
+            }
+        }
+        let Some(first) = whole_message(&mut got) else { continue };
+        let parts: Vec<(u16, Vec<u8>)> = got.iter().map(|g| (g.0, g.2.clone())).collect();
+        if let Some((o, g)) = open_any(&k.secret, &groups, |s| env::open_chunks(s, id, &mut parts.clone())) {
+            let cand = json!({"txid": first, "txids": got.iter().map(|g| g.1.clone()).collect::<Vec<_>>(), "from": from});
             if take(node, &me, &o, g, &cand, 0, arcade_app::now())? {
                 opened += 1;
             }
@@ -298,6 +327,15 @@ pub fn scan(node: &Node) -> Result<usize, String> {
         let _ = node.app.event("messages", &format!("{opened} new message{}", if opened == 1 { "" } else { "s" }));
     }
     Ok(opened)
+}
+
+/// A long message's pieces (countdown, txid, piece), put in order, highest countdown first: the first piece's txid
+/// (the message's id) when every piece from the highest countdown down to 0 is there, once each; else None.
+fn whole_message(got: &mut Vec<(u16, String, Vec<u8>)>) -> Option<String> {
+    got.sort_by(|a, b| b.0.cmp(&a.0));
+    got.dedup_by_key(|g| g.0);
+    let top = got.first()?.0 as usize;
+    (got.len() == top + 1 && got.last()?.0 == 0).then(|| got[0].1.clone())
 }
 
 /// Message candidates of one ledger chain after `after`: this arcade's own, or, where it can't read the chain for
@@ -1377,6 +1415,19 @@ mod tests {
     fn key_on(p: &arcade_chain::params::ChainParams) -> arcade_wallet::secp256k1::PublicKey {
         let seed = arcade_wallet::keys::seed_from_phrase(PHRASE).unwrap();
         arcade_wallet::keys::tag_key(&seed[..], p.bip44_coin_type, 0).unwrap().public()
+    }
+
+    #[test]
+    fn whole_message_needs_every_piece_once() {
+        let p = |cd: u16, t: &str| (cd, t.to_string(), vec![cd as u8]);
+        // In any order, a piece heard twice (pool and block) counted once: the first piece's txid is the id.
+        let mut got = vec![p(0, "b"), p(2, "first"), p(1, "a"), p(0, "b")];
+        assert_eq!(whole_message(&mut got).as_deref(), Some("first"));
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [2, 1, 0]);
+        // One missing, or the last not yet come: not whole.
+        assert_eq!(whole_message(&mut vec![p(2, "first"), p(0, "b")]), None);
+        assert_eq!(whole_message(&mut vec![p(1, "first")]), None);
+        assert_eq!(whole_message(&mut vec![]), None);
     }
 
     #[test]
