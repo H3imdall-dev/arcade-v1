@@ -255,12 +255,20 @@ const RUN_BY_NAME: &[&str] = &[
     "makefile", "gnumakefile", "justfile", "cmakelists.txt", "build.rs", "cargo.toml", "package.json", "gruntfile.js", "gulpfile.js", "conftest.py", "setup.py",
     "pyproject.toml", "sitecustomize.py", "usercustomize.py", "rakefile", "gemfile", "composer.json", "vagrantfile", "dockerfile", "docker-compose.yml", "docker-compose.yaml",
     "compose.yml", "compose.yaml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "pom.xml", "directory.build.props", "directory.build.targets",
-    "autorun.inf", "desktop.ini",
+    "autorun.inf", "desktop.ini", "activate", "activate_this.py",
 ];
 /// Kinds of files that start as programs when opened.
 const RUN_BY_KIND: &[&str] = &["exe", "com", "scr", "msi", "bat", "cmd", "ps1", "vbs", "lnk", "reg", "sh", "bash", "zsh", "command", "desktop",
     "plist", "psm1", "psd1", "vbe", "jse", "wsf", "wsh", "hta", "pif", "cpl", "msc", "jar", "url", "fish", "ksh", "csh", "scpt", "applescript", "workflow", "service", "timer",
+    "dll", "ocx", "xll", "so", "dylib", "node", "asar", "pth", "msix", "appx", "appinstaller", "appref-ms", "application", "gadget", "inf", "scf", "sct", "wsc",
 ];
+
+/// A name as the systems that ignore case compare it: without the dots and spaces Windows drops at its end or the marks
+/// that don't show, and with letters that share a capital (\u{17f} and s, \u{131} and i) made one.
+fn same_name(n: &str) -> String {
+    let shown: String = n.chars().filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{ad}')).collect();
+    shown.trim_end_matches(['.', ' ']).to_uppercase().to_lowercase()
+}
 
 /// Whether an app may change what this path names (`full`, from [`resolve`]). Not anything under a name that starts with
 /// a dot (`.git/config`, `.vscode`, `.envrc`: programs on this computer run what those say), nor a file run by name or
@@ -274,13 +282,15 @@ fn may_change(root: &Path, rel: &str, full: &Path) -> Result<(), String> {
     names.extend(full.strip_prefix(root).ok().into_iter().flat_map(|p| p.components()).map(|c| c.as_os_str().to_string_lossy().into_owned()));
     for n in &names {
         // (Windows drops dots and spaces at a name's end, and has a short name, GIT~1, for some.)
-        let n = n.trim_end_matches(['.', ' ']).to_lowercase();
+        let n = same_name(n);
         if n.starts_with('.') || (cfg!(windows) && n.contains('~')) {
             return Err("path: an app can't change hidden files or folders here".into());
         }
     }
-    let last = names.last().map(|n| n.trim_end_matches(['.', ' ']).to_lowercase()).unwrap_or_default();
-    if RUN_BY_NAME.contains(&last.as_str()) || last.rsplit_once('.').is_some_and(|(_, k)| RUN_BY_KIND.contains(&k)) {
+    let last = names.last().map(|n| same_name(n)).unwrap_or_default();
+    // (Windows runs a plain .js file too, when it is opened.)
+    let kind = |k: &str| RUN_BY_KIND.contains(&k) || (cfg!(windows) && k == "js");
+    if RUN_BY_NAME.contains(&last.as_str()) || last.rsplit_once('.').is_some_and(|(_, k)| kind(k)) {
         return Err("path: an app can't change files that build or start programs here".into());
     }
     Ok(())
@@ -506,32 +516,35 @@ pub fn op(node: &Node, id: &str, op: &str, args: &Value) -> Result<Value, String
     }
 }
 
-/// Write a file without following a symlink at its last part (one swapped in after resolve() looked).
+/// Write a file: made beside the old one, then put in its place, so nothing else changes by it: not what a link at its
+/// last part leads to (one is refused), nor a file that shares its bytes under another name (a hard link).
 fn write_file(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut o = std::fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW);
-    }
-    // Windows: FILE_FLAG_OPEN_REPARSE_POINT opens a link itself, not what it points to; one found
-    // is refused before anything is cut or written.
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        o.write(true).create(true).truncate(false).custom_flags(0x0020_0000);
-    }
-    let mut f = o.open(p)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if f.metadata()?.file_attributes() & 0x400 != 0 {
-            return Err(std::io::Error::other("the file is a link"));
+    let no = |why: &str| Err(std::io::Error::other(why.to_string()));
+    let old = std::fs::symlink_metadata(p).ok();
+    if let Some(m) = &old {
+        if !m.is_file() {
+            return no("the file is a link");
         }
-        f.set_len(0)?;
+        if m.permissions().readonly() {
+            return no("the file is read-only");
+        }
     }
-    f.write_all(bytes)
+    let Some(dir) = p.parent() else { return no("it has no folder") };
+    let new = dir.join(format!(".arcade-write-{:016x}", rand_core::RngCore::next_u64(&mut rand_core::OsRng)));
+    let made = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&new)?;
+        f.write_all(bytes)?;
+        if let Some(m) = &old {
+            f.set_permissions(m.permissions())?;
+        }
+        drop(f);
+        std::fs::rename(&new, p)
+    })();
+    if made.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    made
 }
 
 #[cfg(test)]
@@ -543,6 +556,43 @@ mod tests {
         let root = std::fs::canonicalize(d.path()).unwrap().join("work");
         std::fs::create_dir(&root).unwrap();
         (d, std::fs::canonicalize(root).unwrap())
+    }
+
+    #[test]
+    fn a_name_is_judged_as_the_system_reads_it() {
+        let (_d, root) = tmp();
+        for bad in ["\u{17f}etup.py", "makef\u{131}le", "run.\u{17f}h", "Setup.py. ", ".g\u{200c}it", "\u{200b}.git", "x.DLL", "lib.asar", "venv/bin/activate"] {
+            assert!(may_change(&root, bad, &root.join(bad)).is_err(), "{bad}");
+        }
+        for ok in ["notes.txt", "stra\u{df}e.txt", "save 1.json", "activate.txt", "makefile.txt"] {
+            assert!(may_change(&root, ok, &root.join(ok)).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn a_write_changes_only_the_file_it_names() {
+        let (d, root) = tmp();
+        let (outside, shared) = (d.path().join("outside.txt"), root.join("shared.txt"));
+        std::fs::write(&outside, "theirs").unwrap();
+        std::fs::hard_link(&outside, &shared).unwrap();
+        write_file(&shared, b"mine").unwrap();
+        assert_eq!((std::fs::read_to_string(&shared).unwrap(), std::fs::read_to_string(&outside).unwrap()), ("mine".into(), "theirs".into()));
+        write_file(&root.join("new.txt"), b"a").unwrap();
+        write_file(&root.join("new.txt"), b"b").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("new.txt")).unwrap(), "b");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+            assert!(write_file(&root.join("link"), b"x").is_err());
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o640)).unwrap();
+            write_file(&shared, b"again").unwrap();
+            assert_eq!(std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777, 0o640);
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o440)).unwrap();
+            assert!(write_file(&shared, b"x").is_err(), "read-only stays as it is");
+        }
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "theirs");
+        assert!(std::fs::read_dir(&root).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".arcade-write")), "nothing left behind");
     }
 
     #[test]
