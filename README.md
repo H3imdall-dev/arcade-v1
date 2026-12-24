@@ -69,17 +69,17 @@ sha256sum -c "$name.tar.gz.sha256"
 
 Stop if that check fails. Do not unpack the archive.
 
-When the release also has a detached signature, check it before you unpack. Until a signing key is configured for CI, the release has the `.sha256` and not the signature. The checksum above is the check that always runs.
+That shows the download isn't damaged. The checksum comes from the same place as the file, so it doesn't show who made it.
+
+When the release also has a detached signature, check it before you unpack. Use a public key you got from somewhere other than the release itself, and keep it for the next time: one downloaded beside the file proves nothing about the file. Until a signing key is configured for CI, the release has the `.sha256` and not the signature.
 
 ```sh
-# minisign, when $name.tar.gz.minisig is on the release (public key: arcade-v1-minisign.pub)
+# minisign, when $name.tar.gz.minisig is on the release (arcade-v1-minisign.pub: the public key you already have)
 curl -fL -o "$name.tar.gz.minisig" "$base/$name.tar.gz.minisig"
-curl -fL -o arcade-v1-minisign.pub "$base/arcade-v1-minisign.pub"
 minisign -V -p arcade-v1-minisign.pub -m "$name.tar.gz"
 
-# or GPG, when $name.tar.gz.asc is on the release (public key: arcade-v1-gpg.pub.asc)
+# or GPG, when $name.tar.gz.asc is on the release (arcade-v1-gpg.pub.asc: the public key you already have)
 # curl -fL -o "$name.tar.gz.asc" "$base/$name.tar.gz.asc"
-# curl -fL -o arcade-v1-gpg.pub.asc "$base/arcade-v1-gpg.pub.asc"
 # gpg --import arcade-v1-gpg.pub.asc
 # gpg --verify "$name.tar.gz.asc" "$name.tar.gz"
 ```
@@ -130,13 +130,21 @@ The service connects to the mesh and syncs Pepecoin testnet by itself.
 
 ### Update
 
-Run the download, checksum and install steps again with the newest release. Your wallet, its 12 words, your @handle, messages and chains are kept: only the programs and the service file are replaced. The service is stopped first (it finishes what it was writing) and started again on the new version. If the app was open, close it and open it again.
+The arcade you have updates itself:
 
-The one-line updater does that same download and sha256 check:
+```sh
+arcade call update.now
+```
+
+It takes the newest release from the other arcades, checks that the release key built into it signed that release and that the archive is the one the signature names, installs it and restarts when it isn't in the middle of something. `arcade call update.status` shows how it goes. With automatic updates on in Options it does this by itself. Your wallet, its 12 words, your @handle, messages and chains are kept: only the programs are replaced. If the app was open, close it and open it again.
+
+The one-line updater asks the arcade to do the same:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/martinseeger2002/arcade-v1/main/scripts/update.sh | bash
 ```
+
+If the arcade can't start or can't update itself, run the download, checksum and install steps above again with the newest release, or the one-line updater with `| ARCADE_FROM_GITHUB=1 bash`. Neither checks the release key.
 
 ### Options
 

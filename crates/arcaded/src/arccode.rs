@@ -21,7 +21,7 @@ use arcade_mesh::link::{Frame, Link, LinkError};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -225,6 +225,15 @@ struct State {
     last_holder: HashMap<String, String>,
     /// Files logged as having no holder left (logged once, until one is found again).
     no_holder_logged: HashSet<String>,
+    /// Who sent the pieces in a file's `.part` ("" for a part from before this start).
+    wrote: HashMap<String, BTreeSet<String>>,
+    /// Files whose pieces from several holders made another file: from then on taken from one holder at a time, since
+    /// nothing says which of them sent the wrong piece.
+    alone: HashSet<String>,
+    /// How often a holder by itself sent another file than the one asked for: (file, peer).
+    wrong: HashMap<(String, String), u32>,
+    /// The holders that sent a whole right file since the start: asked first.
+    served: HashSet<String>,
 }
 
 /// Files fetched at once, each from a different holder.
@@ -236,16 +245,33 @@ fn backoff(n: u32) -> Duration {
     Duration::from_secs(secs.min(600))
 }
 
+/// How often a holder may send, by itself, another file than the one asked for before it is left out for that file (until
+/// a restart). Twice, so one fault of this computer's own disk doesn't rule out the only holder there is.
+const WRONG_MOST: u32 = 2;
+
+/// Starts the error of a file that arrived whole and isn't the one asked for.
+const WRONG_FILE: &str = "not the file asked for";
+
+/// A try that gets less than this from its holder (bytes a second, once SLOW_AFTER has gone by) ends, so a holder that
+/// sends a piece now and then can't keep the others from being asked.
+const SLOW_RATE: u64 = 8 * 1024;
+const SLOW_AFTER: Duration = Duration::from_secs(120);
+
+fn too_slow(got: u64, took: Duration) -> bool {
+    took > SLOW_AFTER && got / took.as_secs().max(1) < SLOW_RATE
+}
+
 /// Whether a holder is still in its backoff for a file.
 fn resting(fails: &HashMap<(String, String), (Instant, u32)>, sha: &str, peer: &str, now: Instant) -> bool {
     fails.get(&(sha.to_string(), peer.to_string())).is_some_and(|(at, n)| now < *at + backoff(*n))
 }
 
 /// The holder to fetch a file from, of `holders` (each linked holder of the file and whether its link is direct):
-/// none busy with another file here, none still in its backoff for this file; of those, the fewest failed tries first (so
-/// an overloaded holder is passed over while others have not failed), then a direct link, then the one that failed
-/// longest ago (so failures rotate through the holders), then by id.
-fn pick_holder(sha: &str, holders: &[(String, bool)], fails: &HashMap<(String, String), (Instant, u32)>, busy: &HashSet<String>, now: Instant) -> Option<String> {
+/// none busy with another file here, none still in its backoff for this file; of those, one that sent a whole right file
+/// before (`served`), then the fewest failed tries (so an overloaded holder is passed over while others have not failed),
+/// then a direct link, then the one that failed longest ago (so failures rotate through the holders), then by id. That a
+/// peer holds a file is only its word: a new one never comes before one that has shown it.
+fn pick_holder(sha: &str, holders: &[(String, bool)], fails: &HashMap<(String, String), (Instant, u32)>, busy: &HashSet<String>, served: &HashSet<String>, now: Instant) -> Option<String> {
     let mut ok: Vec<(&String, bool, u32, Option<Instant>)> = holders
         .iter()
         .filter(|(p, _)| !busy.contains(p) && !resting(fails, sha, p, now))
@@ -254,7 +280,7 @@ fn pick_holder(sha: &str, holders: &[(String, bool)], fails: &HashMap<(String, S
             (p, *direct, f.map_or(0, |x| x.1), f.map(|x| x.0))
         })
         .collect();
-    ok.sort_by(|a, b| a.2.cmp(&b.2).then(b.1.cmp(&a.1)).then(a.3.cmp(&b.3)).then(a.0.cmp(b.0)));
+    ok.sort_by(|a, b| served.contains(b.0).cmp(&served.contains(a.0)).then(a.2.cmp(&b.2)).then(b.1.cmp(&a.1)).then(a.3.cmp(&b.3)).then(a.0.cmp(b.0)));
     ok.first().map(|x| x.0.clone())
 }
 
@@ -279,9 +305,14 @@ fn plan(s: &mut State, now: Instant, link: &dyn Fn(&str) -> Option<bool>) -> (Ve
         if s.have.contains(&sha) || s.fetching.contains_key(&sha) {
             continue;
         }
-        let mut holders: Vec<(String, bool)> = s.peer_has.iter().filter(|(_, has)| has.contains(&sha)).filter_map(|(p, _)| Some((p.clone(), link(p)?))).collect();
+        let mut holders: Vec<(String, bool)> = s
+            .peer_has
+            .iter()
+            .filter(|(p, has)| has.contains(&sha) && s.wrong.get(&(sha.clone(), p.to_string())).is_none_or(|n| *n < WRONG_MOST))
+            .filter_map(|(p, _)| Some((p.clone(), link(p)?)))
+            .collect();
         holders.sort();
-        let Some(peer) = pick_holder(&sha, &holders, &s.fails, &busy, now) else {
+        let Some(peer) = pick_holder(&sha, &holders, &s.fails, &busy, &s.served, now) else {
             // Every free holder of it busy with another file here is only a wait; no holder at all, or every one
             // in its backoff, is logged once.
             let all_resting = holders.iter().all(|(p, _)| resting(&s.fails, &sha, p, now));
@@ -306,8 +337,27 @@ fn plan(s: &mut State, now: Instant, link: &dyn Fn(&str) -> Option<bool>) -> (Ve
     (jobs, logs)
 }
 
+/// Before a try: whether to start the file over instead of going on from the `part` bytes already here, which is when they
+/// came from another holder and the file is taken from one at a time. Whose pieces the part holds is noted.
+fn begin(s: &mut State, job: &Job, part: u64) -> bool {
+    let me: BTreeSet<String> = [job.peer.clone()].into();
+    if part < CHUNK {
+        s.wrote.insert(job.sha.clone(), me);
+        return false;
+    }
+    let by = s.wrote.entry(job.sha.clone()).or_insert_with(|| [String::new()].into());
+    if s.alone.contains(&job.sha) && *by != me {
+        *by = me;
+        return true;
+    }
+    by.insert(job.peer.clone());
+    false
+}
+
 /// A fetch ended: the file is no longer fetching; a failure starts (or lengthens) that holder's backoff for the file,
-/// a success forgets the file's failures. A holder that says it doesn't hold the file is taken off its holders.
+/// a success forgets the file's failures. A holder that says it doesn't hold the file is taken off its holders. A whole
+/// file that isn't the one asked for is laid to every holder that sent pieces of it, not to the last one: one holder by
+/// itself is counted (`wrong`); of several, each is tried by itself next.
 fn finish(s: &mut State, job: &Job, r: &Result<(), String>, now: Instant) {
     s.fetching.remove(&job.sha);
     match r {
@@ -316,10 +366,28 @@ fn finish(s: &mut State, job: &Job, r: &Result<(), String>, now: Instant) {
             s.fails.retain(|(f, _), _| *f != job.sha);
             s.last_holder.remove(&job.sha);
             s.no_holder_logged.remove(&job.sha);
+            if s.wrote.remove(&job.sha).is_some_and(|by| by.len() == 1 && by.contains(&job.peer)) {
+                s.served.insert(job.peer.clone());
+            }
+            s.alone.remove(&job.sha);
+            s.wrong.retain(|(f, _), _| *f != job.sha);
         }
         Err(e) => {
-            let n = s.fails.get(&(job.sha.clone(), job.peer.clone())).map_or(0, |x| x.1);
-            s.fails.insert((job.sha.clone(), job.peer.clone()), (now, n.saturating_add(1)));
+            let mut blamed: BTreeSet<String> = [job.peer.clone()].into();
+            if e.starts_with(WRONG_FILE) {
+                let by = s.wrote.remove(&job.sha).unwrap_or_default();
+                if by.len() == 1 && by.contains(&job.peer) {
+                    *s.wrong.entry((job.sha.clone(), job.peer.clone())).or_default() += 1;
+                    s.served.remove(&job.peer);
+                } else {
+                    s.alone.insert(job.sha.clone());
+                }
+                blamed.extend(by.into_iter().filter(|p| !p.is_empty()));
+            }
+            for p in blamed {
+                let n = s.fails.get(&(job.sha.clone(), p.clone())).map_or(0, |x| x.1);
+                s.fails.insert((job.sha.clone(), p), (now, n.saturating_add(1)));
+            }
             s.fetch_err.insert(job.sha.clone(), (arcade_app::now(), format!("from {}: {e}", short(&job.peer))));
             if e.contains("not held here") {
                 if let Some(h) = s.peer_has.get_mut(&job.peer) {
@@ -462,7 +530,7 @@ fn keep_file(sha: &str, src: &Path) -> Result<(), String> {
         h.update(&buf[..n]);
     }
     if hex::encode(h.finalize()) != sha {
-        return Err(format!("{} isn't the file {sha}", src.display()));
+        return Err(format!("{WRONG_FILE}: {} isn't {sha}", src.display()));
     }
     std::fs::create_dir_all(dir().join("files")).map_err(|e| e.to_string())?;
     std::fs::copy(src, file_path(sha).with_extension("in")).map_err(|e| e.to_string())?;
@@ -555,7 +623,12 @@ fn run(job: Job) {
         }
     }
     let mut done = Done(Some(job.clone()));
-    let from = std::fs::metadata(file_path(&job.sha).with_extension("part")).map(|m| m.len()).unwrap_or(0);
+    let part = file_path(&job.sha).with_extension("part");
+    let mut from = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if begin(&mut st(), &job, from) {
+        let _ = std::fs::remove_file(&part);
+        from = 0;
+    }
     let t0 = Instant::now();
     let r = fetch(|| crate::crvia::Via::open(&job.peer).map(|v| (v.id, v)), &job.sha, job.bytes);
     match &r {
@@ -567,7 +640,8 @@ fn run(job: Job) {
 }
 
 /// A file from one holder: `open` gives a pipe to the holder and the id its answers carry. The pieces go into
-/// `<sha>.part`, which stays when a try fails, so the next try (from any holder) goes on from the last whole piece.
+/// `<sha>.part`, which stays when a try fails, so the next try (from any holder, unless [`begin`] says otherwise) goes on
+/// from the last whole piece.
 fn fetch<P: crate::crsource::Pipe>(mut open: impl FnMut() -> Result<(u64, P), String>, sha: &str, bytes: u64) -> Result<(), String> {
     std::fs::create_dir_all(dir().join("files")).map_err(|e| e.to_string())?;
     let part = file_path(sha).with_extension("part");
@@ -581,7 +655,11 @@ fn fetch<P: crate::crsource::Pipe>(mut open: impl FnMut() -> Result<(u64, P), St
     // resumes from the last whole piece written).
     let mut asked: std::collections::VecDeque<(u64, P)> = std::collections::VecDeque::new();
     let mut next = at;
+    let (start, t0) = (at, Instant::now());
     while at < bytes {
+        if too_slow(at - start, t0.elapsed()) {
+            return Err(format!("too slow: {} bytes in {} s", at - start, t0.elapsed().as_secs()));
+        }
         while asked.len() < WINDOW && next < bytes {
             let (id, mut via) = open()?;
             via.send(&Frame::new(json!({"t": "co", "op": "g", "id": id, "f": sha, "at": next})))?;
@@ -892,23 +970,90 @@ mod fetch_tests {
         let holders = vec![(a.clone(), false), (b.clone(), true), (c.clone(), false)];
         let mut fails = HashMap::new();
         let none = HashSet::new();
-        assert_eq!(pick_holder(&f, &holders, &fails, &none, now), Some(b.clone()), "a direct link first");
+        assert_eq!(pick_holder(&f, &holders, &fails, &none, &none, now), Some(b.clone()), "a direct link first");
         fails.insert((f.clone(), b.clone()), (now, 1));
-        assert_eq!(pick_holder(&f, &holders, &fails, &none, now), Some(a.clone()), "the direct one is resting: next by id");
+        assert_eq!(pick_holder(&f, &holders, &fails, &none, &none, now), Some(a.clone()), "the direct one is resting: next by id");
         let busy: HashSet<String> = [a.clone()].into();
-        assert_eq!(pick_holder(&f, &holders, &fails, &busy, now), Some(c.clone()), "one busy with another file is skipped");
+        assert_eq!(pick_holder(&f, &holders, &fails, &busy, &none, now), Some(c.clone()), "one busy with another file is skipped");
         let busy: HashSet<String> = [a.clone(), c.clone()].into();
-        assert_eq!(pick_holder(&f, &holders, &fails, &busy, now), None);
+        assert_eq!(pick_holder(&f, &holders, &fails, &busy, &none, now), None);
         // After its backoff the direct one is back, but one that never failed comes before it.
         let later = now + Duration::from_secs(31);
-        assert_eq!(pick_holder(&f, &holders, &fails, &none, later), Some(a.clone()));
+        assert_eq!(pick_holder(&f, &holders, &fails, &none, &none, later), Some(a.clone()));
         // All failed once: the one that failed longest ago first.
         fails.insert((f.clone(), a.clone()), (now + Duration::from_secs(2), 1));
         fails.insert((f.clone(), c.clone()), (now + Duration::from_secs(1), 1));
         let late = now + Duration::from_secs(60);
-        assert_eq!(pick_holder(&f, &[(a.clone(), false), (c.clone(), false)], &fails, &none, late), Some(c.clone()));
+        assert_eq!(pick_holder(&f, &[(a.clone(), false), (c.clone(), false)], &fails, &none, &none, late), Some(c.clone()));
         // A failure counts for that file only.
-        assert_eq!(pick_holder(&id('g'), &holders, &fails, &none, now), Some(b));
+        assert_eq!(pick_holder(&id('g'), &holders, &fails, &none, &none, now), Some(b.clone()));
+        // One that sent a whole right file before is asked before any that only says it holds one, unless it is resting.
+        let served: HashSet<String> = [c.clone()].into();
+        assert_eq!(pick_holder(&id('g'), &holders, &fails, &none, &served, now), Some(c.clone()));
+        fails.insert((id('g'), c), (now, 1));
+        assert_eq!(pick_holder(&id('g'), &holders, &fails, &none, &served, now), Some(b));
+    }
+
+    #[test]
+    fn a_holder_that_only_drips_is_left() {
+        assert!(!too_slow(0, Duration::from_secs(60)), "a slow start isn't judged yet");
+        assert!(too_slow(5 * CHUNK, Duration::from_secs(150)));
+        assert!(!too_slow(40 * CHUNK, Duration::from_secs(150)));
+    }
+
+    /// One holder sends wrong pieces and stops; another ends the file, which then isn't the right one. Both are
+    /// passed over for a while, the file is started over with one holder at a time, and it arrives. The one that sends
+    /// a wrong file by itself is left out for good.
+    #[test]
+    fn a_file_with_wrong_pieces_is_taken_from_one_holder_at_a_time() {
+        let f = id('f');
+        let (bad, good) = (id('a'), id('b'));
+        let mut s = state(&[(&f, 10 * CHUNK, &[&bad, &good])]);
+        let link = |_: &str| Some(false);
+        let mut now = Instant::now();
+        let (mut part, mut junk) = (0u64, false);
+        let mut tries = Vec::new();
+        for _ in 0..400 {
+            for job in plan(&mut s, now, &link).0 {
+                if begin(&mut s, &job, part) {
+                    (part, junk) = (0, false);
+                }
+                let r = if job.peer == bad {
+                    (part, junk) = (part.max(CHUNK), true);
+                    Err("peer: busy".to_string())
+                } else {
+                    let r = if junk { Err(format!("{WRONG_FILE}: x")) } else { Ok(()) };
+                    (part, junk) = (0, false);
+                    r
+                };
+                tries.push((job.peer == good, r.is_ok()));
+                if r.is_ok() {
+                    s.have.insert(f.clone());
+                }
+                finish(&mut s, &job, &r, now);
+            }
+            now += Duration::from_secs(3);
+        }
+        assert!(s.have.contains(&f), "{tries:?}");
+        assert!(tries.len() <= 4, "{tries:?}");
+        assert!(s.served.contains(&good) && s.alone.is_empty() && s.wrong.is_empty() && s.fails.is_empty());
+
+        // By itself: a whole wrong file, twice, and it isn't asked for that file again.
+        let mut s = state(&[(&f, 10, &[&bad])]);
+        for n in 1..=2 {
+            let (jobs, _) = plan(&mut s, now, &link);
+            assert!(!begin(&mut s, &jobs[0], 0));
+            finish(&mut s, &jobs[0], &Err(format!("{WRONG_FILE}: x")), now);
+            assert_eq!(s.wrong[&(f.clone(), bad.clone())], n);
+            now += Duration::from_secs(700);
+        }
+        assert!(plan(&mut s, now, &link).0.is_empty());
+        // Pieces from before a start are nobody's here: no holder answers for them alone.
+        let mut s = state(&[(&f, 10 * CHUNK, &[&good])]);
+        let (jobs, _) = plan(&mut s, now, &link);
+        assert!(!begin(&mut s, &jobs[0], 3 * CHUNK));
+        finish(&mut s, &jobs[0], &Err(format!("{WRONG_FILE}: x")), now);
+        assert!(s.wrong.is_empty() && s.alone.contains(&f));
     }
 
     #[test]
