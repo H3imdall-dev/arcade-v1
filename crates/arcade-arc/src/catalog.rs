@@ -159,9 +159,11 @@ pub struct Catalog {
 /// Whether `e`, offered or confirmed in the block at `made`, is an ord entry that reaches its chain's pack height from
 /// before the rules version its packed rows are listed from ([`arcade_chain::params::ord_packs_rules`]), read at
 /// `height`, where that version is in force: its rows may be one for each inscription, which no arcade with packs can
-/// make or check. It can't be confirmed any more, and a listing of it gives way to an entry offered since.
+/// make or check. It can't be confirmed any more, and a listing of it gives way to an entry offered since. Only on the
+/// chains rules version 12 schedules packs on: Dogecoin's, from version 9, were judged without this and still are.
 fn before_packs(net: &Net, e: &CatalogEntry, made: u64, height: u64) -> bool {
-    segment::ord_rows_wait(net, &e.chain, e.family, e.last, made) && !segment::ord_rows_wait(net, &e.chain, e.family, e.last, height)
+    arcade_chain::params::ord_packs_rules(&e.chain) == 12
+        && segment::ord_rows_wait(net, &e.chain, e.family, e.last, made) && !segment::ord_rows_wait(net, &e.chain, e.family, e.last, height)
 }
 
 fn no(what: &'static str) -> BlockError {
@@ -930,6 +932,12 @@ pub(crate) mod tests {
         assert!(!c.may_supersede(&new_id, v12 + 1, &w));
         c.undo(u);
         assert_eq!(c, before);
+        // Dogecoin's rows are packed from rules version 9: a listing from before it isn't touched, by any version.
+        let early = TESTNET.rules.iter().find(|r| r.0 == 9).unwrap().1 - 1;
+        let doge = ord_entry(&net, 3, "doge", arcade_chain::params::ord_packs_from("doge").unwrap() as u64 / RANGE, 1);
+        assert!(segment::ord_rows_wait(&net, "doge", segment::FAMILY_ORD, doge.last, early));
+        assert!([early + 1, v12 - 1, v12].iter().all(|h| !before_packs(&net, &doge, early, *h)));
+        assert!(before_packs(&net, &old, early, v12));
         // One that ends below the pack height stays as well, and so does another family's.
         let below = ord_entry(&net, 3, "ltc", to - 1, 1);
         let blocks = entry_on(&net, &secret(3), "ltc", 0, to, just_full(to + 1), 1);
