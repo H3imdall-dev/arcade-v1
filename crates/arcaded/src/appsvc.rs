@@ -624,7 +624,21 @@ fn by_creator(node: &Node, p: &'static ChainParams, rows: Vec<Value>) -> BTreeMa
             checked,
         });
     }
-    by
+    // A version that couldn't be checked against its transaction may not be its publisher's: it never joins an app. Beside
+    // a checked card of the same app it isn't offered; with none it stands alone, under a key no card has (a card's is in
+    // lower case), so no transfer leads to it either.
+    let mut out = BTreeMap::new();
+    for ((creator, key), vs) in by {
+        let (sure, unsure): (Vec<Ver>, Vec<Ver>) = vs.into_iter().partition(|v| v.checked);
+        if !sure.is_empty() {
+            out.insert((creator, key), sure);
+            continue;
+        }
+        for v in unsure {
+            out.insert((creator.clone(), format!("UNCHECKED {} {key}", v.txid)), vec![v]);
+        }
+    }
+    out
 }
 
 /// Whether a card is not a version but a change to the app: a transfer to another owner, or a withdrawal.
@@ -1767,6 +1781,28 @@ mod trust_tests {
         assert_eq!((owner.as_str(), vs.len()), ("P", 1), "P's app stays P's, as it was");
         let (_, owner, vs) = of_p(json!(true));
         assert_eq!((owner.as_str(), vs.iter().any(|v| v.txid == "cc")), ("M", true), "a checked one still counts");
+    }
+
+    /// Nor put a version of its own into it: an unchecked one stands alone, and not beside a checked one.
+    #[test]
+    fn an_unchecked_version_joins_no_app() {
+        let t = crate::sitesvc::tests::setup();
+        let card = |txid: &str, by: &str, h: u64, json: &str, checked: Value| {
+            json!({"txid": txid, "number": h, "creator": by, "json": json, "block_height": h, "position": 0, "holders": 2, "checked": checked})
+        };
+        let (app, to_m) = (r#"{"app":{"name":"Frogger"}}"#, r#"{"app":{"name":"Frogger","transfer_to":"M"}}"#);
+        let of = |rows: Vec<Value>| {
+            let mut v: Vec<(String, Vec<String>)> = follow_transfers(by_creator(&t.node, t.p, rows)).into_iter().map(|(root, _, vs)| (root, vs.into_iter().map(|v| v.txid).collect())).collect();
+            v.sort();
+            v
+        };
+        let p = |ids: &[&str]| ("P".to_string(), ids.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(of(vec![card("aa", "P", 10, app, json!(true)), card("ff", "P", 20, app, Value::Null)]), vec![p(&["aa"])]);
+        assert_eq!(of(vec![card("aa", "P", 10, app, Value::Null), card("ff", "P", 20, app, Value::Null)]), vec![p(&["aa"]), p(&["ff"])], "listed, each alone");
+        assert_eq!(of(vec![card("aa", "P", 10, app, json!(true)), card("cc", "P", 20, app, json!(true))]), vec![p(&["aa", "cc"])]);
+        // P handed it to M: a version said to be M's, unchecked, doesn't follow on.
+        let got = of(vec![card("aa", "P", 10, app, json!(true)), card("bb", "P", 20, to_m, json!(true)), card("ff", "M", 30, app, Value::Null)]);
+        assert_eq!(got, vec![("M".to_string(), vec!["ff".to_string()]), p(&["aa", "bb"])]);
     }
 
     #[test]

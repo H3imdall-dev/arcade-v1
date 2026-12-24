@@ -609,16 +609,26 @@ pub fn ask_lender(node: &Node, p: &ChainParams, method: &str, params: Value) -> 
     r(&a[0]).cloned()
 }
 
-/// The same batch on the best lender that answers (up to three tried).
+/// The same batch on the best lender that answers (up to three tried). An answer with an error in it is held while the
+/// next is asked: one lender's "no such transaction" doesn't speak for them all. The one with the fewest errors counts.
 fn call_any(node: &Node, p: &ChainParams, calls: Value) -> Result<(String, Vec<Value>), String> {
     let ls = lenders(node, p);
     if ls.is_empty() {
         return Err(format!("no arcade on the mesh lends {} right now", p.name));
     }
     let mut last = String::new();
+    let mut held: Option<(usize, String, Vec<Value>)> = None;
     for a in ls.iter().take(3) {
         match call(node, a, p, calls.clone()) {
-            Ok(v) if v.len() == calls.as_array().map(|x| x.len()).unwrap_or(0) => return Ok((a.clone(), v)),
+            Ok(v) if v.len() == calls.as_array().map(|x| x.len()).unwrap_or(0) => {
+                let errors = v.iter().filter(|x| r(x).is_err()).count();
+                if errors == 0 {
+                    return Ok((a.clone(), v));
+                }
+                if held.as_ref().is_none_or(|h| errors < h.0) {
+                    held = Some((errors, a.clone(), v));
+                }
+            }
             Ok(_) => {
                 fail(a, "short answer");
                 last = format!("{a}: short answer");
@@ -626,7 +636,7 @@ fn call_any(node: &Node, p: &ChainParams, calls: Value) -> Result<(String, Vec<V
             Err(x) => last = x,
         }
     }
-    Err(last)
+    held.map(|(_, a, v)| (a, v)).ok_or(last)
 }
 
 // ---------------- agreement between lenders ----------------
