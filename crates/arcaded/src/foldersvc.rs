@@ -134,7 +134,34 @@ pub fn grant(node: &Node, id: &str, path: &str, roots: &[PathBuf]) -> Result<Val
     if p.strip_prefix(root).unwrap().components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
         return Err("path: a hidden folder can't be given to an app".into());
     }
+    if starts_programs(&p) || p.strip_prefix(root).unwrap().components().next().is_some_and(|c| SYSTEM_IN_HOME.contains(&lower(c).as_str())) {
+        return Err("path: this computer starts programs from that folder, so it can't be given to an app".into());
+    }
     grant_unchecked(node, id, &p)
+}
+
+/// Folders of the home folder that hold programs and what starts them, not a person's files (lower case).
+const SYSTEM_IN_HOME: &[&str] = if cfg!(target_os = "macos") {
+    &["library", "applications", "bin", "sbin"]
+} else if cfg!(windows) {
+    &["appdata", "application data", "local settings", "start menu", "bin"]
+} else {
+    &["bin", "sbin"]
+};
+/// Folders whose files the desktop starts at login, wherever they are.
+const STARTS_AT_LOGIN: &[&str] = &["launchagents", "launchdaemons", "startupitems", "autostart", "start menu"];
+
+fn lower(c: std::path::Component) -> String {
+    c.as_os_str().to_string_lossy().to_lowercase()
+}
+
+/// `p` is, or is inside, a folder this computer starts programs from: at login, or by name (the PATH).
+fn starts_programs(p: &Path) -> bool {
+    p.components().any(|c| STARTS_AT_LOGIN.contains(&lower(c).as_str())) || on_path(p, std::env::var_os("PATH").unwrap_or_default().as_os_str())
+}
+
+fn on_path(p: &Path, path: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(path).filter(|d| d.is_absolute()).filter_map(|d| std::fs::canonicalize(d).ok()).any(|d| p.starts_with(d))
 }
 
 /// The grant itself, for a folder already checked (and for the tests, whose folders are in the temp dir).
@@ -231,13 +258,18 @@ const RUN_BY_NAME: &[&str] = &[
     "autorun.inf", "desktop.ini",
 ];
 /// Kinds of files that start as programs when opened.
-const RUN_BY_KIND: &[&str] = &["exe", "com", "scr", "msi", "bat", "cmd", "ps1", "vbs", "lnk", "reg", "sh", "bash", "zsh", "command", "desktop"];
+const RUN_BY_KIND: &[&str] = &["exe", "com", "scr", "msi", "bat", "cmd", "ps1", "vbs", "lnk", "reg", "sh", "bash", "zsh", "command", "desktop",
+    "plist", "psm1", "psd1", "vbe", "jse", "wsf", "wsh", "hta", "pif", "cpl", "msc", "jar", "url", "fish", "ksh", "csh", "scpt", "applescript", "workflow", "service", "timer",
+];
 
 /// Whether an app may change what this path names (`full`, from [`resolve`]). Not anything under a name that starts with
 /// a dot (`.git/config`, `.vscode`, `.envrc`: programs on this computer run what those say), nor a file run by name or
 /// by kind. Reading them stays allowed. Judged on the real path too, so a link or a Windows short name inside the
 /// folder can't stand for one.
 fn may_change(root: &Path, rel: &str, full: &Path) -> Result<(), String> {
+    if starts_programs(full) {
+        return Err("path: this computer starts programs from that folder, so an app can't change it".into());
+    }
     let mut names = parts(rel)?;
     names.extend(full.strip_prefix(root).ok().into_iter().flat_map(|p| p.components()).map(|c| c.as_os_str().to_string_lossy().into_owned()));
     for n in &names {
@@ -410,6 +442,11 @@ pub fn op(node: &Node, id: &str, op: &str, args: &Value) -> Result<Value, String
             may_change(&root, &rel, &p)?;
             let old = match std::fs::metadata(&p) {
                 Ok(m) if m.is_dir() => return Err("that is a folder".into()),
+                // It would keep the mark that lets it run.
+                #[cfg(unix)]
+                Ok(m) if std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0 => {
+                    return Err("path: an app can't change a program here".into());
+                }
                 Ok(m) => m.len(),
                 Err(_) => 0,
             };
@@ -595,7 +632,7 @@ mod tests {
         // Nothing this computer's own programs run: a repository's settings and hooks, an editor's tasks, build files.
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::write(root.join(".git/config"), b"[core]").unwrap();
-        for bad in [".git/config", ".git/hooks/pre-commit", ".envrc", "Makefile", "notes/build.rs", "run.SH", "Makefile.", "x.desktop"] {
+        for bad in [".git/config", ".git/hooks/pre-commit", ".envrc", "Makefile", "notes/build.rs", "run.SH", "Makefile.", "x.desktop", "x.plist", "x.hta"] {
             assert!(op(n, id, "write", &json!({"path": bad, "data": "x"})).unwrap_err().contains("an app can't change"), "{bad}");
         }
         assert!(op(n, id, "mkdir", &json!({"path": ".vscode"})).is_err() && op(n, id, "mkdir", &json!({"path": "a/.b/c"})).is_err());
@@ -639,6 +676,28 @@ mod tests {
         assert_eq!(crate::appsvc::perms(n, id)["folder"]["granted"], false);
         assert!(op(n, id, "read", &json!({"path": "c"})).is_err());
         assert!(root.join("c").exists());
+        // Nor is one this computer starts programs from; a person's own folders are.
+        let home = root.join("home");
+        for (dir, given) in [("bin", false), ("work/LaunchAgents", false), ("work/autostart/x", false), ("work/bin", true), ("notes", true)] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+            assert_eq!(grant(n, id, &home.join(dir).to_string_lossy(), &[home.clone()]).is_ok(), given, "{dir}");
+        }
+        for bad in ["LaunchAgents", "a/Autostart"] {
+            assert!(op(n, id, "mkdir", &json!({"path": bad})).is_err(), "{bad}");
+        }
+        let dirs = std::env::join_paths([home.join("work/bin"), PathBuf::from("rel")]).unwrap();
+        assert!(on_path(&home.join("work/bin/x"), &dirs) && !on_path(&home.join("work"), &dirs));
+        // A program already there isn't written over; a plain file is.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let f = home.join("notes/tool");
+            std::fs::write(&f, b"old").unwrap();
+            assert!(op(n, id, "write", &json!({"path": "tool", "data": "x"})).is_ok());
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(op(n, id, "write", &json!({"path": "tool", "data": "new"})).is_err());
+            assert_eq!(std::fs::read(&f).unwrap(), b"x");
+        }
         // The arcade's own folder is never given.
         assert!(grant_unchecked(n, id, &n.home).is_err());
     }
