@@ -420,4 +420,57 @@ mod tests {
         assert_eq!(fz(false)["frozen"], json!([]));
         assert_eq!(inputs(&send(Value::Null).unwrap()), [op(0)]);
     }
+
+    /// wallet.split: one coin into n about equal coins back to its own address, the fee out of the coin; Dogecoin only,
+    /// 2 to 25, at least 1 DOGE each; a coin carrying an inscription is refused.
+    #[test]
+    fn a_coin_splits_into_equal_coins_on_dogecoin() {
+        use crate::sitesvc::tests::{block, p2pkh, setup_with, tx};
+        use arcade_ledger::ord;
+        let t = setup_with(|p| {
+            p.key = "dogeregtest";
+            p.net = "dogetest";
+        });
+        let (node, p) = (&t.node, t.p);
+        let c = p.chain_no;
+        node.app.create_wallet(Some("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about")).unwrap();
+        let k0 = node.app.tag_key(p, 0).unwrap().0;
+        let (me, sc) = crate::coinsend::own_addresses(node, p, &k0)[0].1[0].clone();
+        let fund = tx(&[(t.spend.txid, 0)], &[(10_000_000_000, sc.clone()), (100_000, sc.clone()), (150_000_000, sc.clone())], 0);
+        let tip = node.chain.tip(c).unwrap().unwrap();
+        node.chain.connect_blocks(p, &[block(tip.hash, vec![tx(&[], &[(5000, p2pkh(3))], 4), fund.clone()], 4)]).unwrap();
+        node.app.store.write(|w| w.put(arcade_app::META, b"home_indexes", br#"["addresses","messages","ord"]"#)).unwrap();
+        node.chain.add_indexer(c, std::sync::Arc::new(ord::OrdIndexer::new(&[]))).unwrap();
+        node.chain.set_indexed_to(c, "ord.v1", Some(3)).unwrap();
+        let op = |vout: u32| OutPoint { txid: fund.txid, vout };
+        {
+            use arcade_store::KeyBuf;
+            let key = KeyBuf::new().u16(c).bytes(&fund.txid.0).u32(1).u64(0).bytes(&[7u8; 36]).done();
+            node.chain.store(c).write(|w| w.put(ord::LOC, &key, &[])).unwrap();
+        }
+        let split = |vout: u32, n: u64| crate::coinsend::split_on(node, p, &op(vout), n, false);
+        // 100 DOGE into 10: one input, the coin alone, ten outputs to its own address, equal but for the last's rounding.
+        let r = split(0, 10).unwrap();
+        let raw = hex::decode(r["hex"].as_str().unwrap()).unwrap();
+        let t2 = arcade_chain::Tx::parse_with(&raw, &p.format).unwrap();
+        assert_eq!(t2.inputs.iter().map(|i| i.prevout).collect::<Vec<_>>(), [op(0)]);
+        assert_eq!(t2.outputs.len(), 10);
+        assert!(t2.outputs.iter().all(|o| o.script_pubkey == sc), "all back to {me}");
+        let each = r["split"]["each"].as_u64().unwrap();
+        assert!(t2.outputs[..9].iter().all(|o| o.value == each));
+        let last = t2.outputs[9].value;
+        assert!(last >= each && last - each < 10, "{last} {each}");
+        let fee = r["fee"].as_u64().unwrap();
+        assert_eq!(fee + t2.outputs.iter().map(|o| o.value).sum::<u64>(), 10_000_000_000);
+        assert!(fee > 0 && fee < 10_000_000, "{fee}");
+        assert_eq!((r["sent"].as_bool(), r["split"]["n"].as_u64()), (Some(false), Some(10)));
+        assert_eq!(split(0, 25).unwrap()["split"]["n"], 25);
+        // 2 to 25 only; each at least 1 DOGE; the inscription's coin refused.
+        assert!(split(0, 1).is_err() && split(0, 26).is_err());
+        assert!(split(2, 2).unwrap_err().contains("at least 1"));
+        assert!(split(1, 2).is_err());
+        // Not on another chain.
+        let t3 = setup_with(|p| p.key = "pepregtest");
+        assert!(crate::coinsend::split_on(&t3.node, t3.p, &op(0), 2, false).unwrap_err().contains("Dogecoin only"));
+    }
 }

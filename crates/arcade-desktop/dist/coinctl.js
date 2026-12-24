@@ -3,7 +3,7 @@
 // (wallet.freeze). Tick nothing and the wallet picks, as always. Coins holding an inscription or token can't be ticked.
 // A how-to tip shows the first times until "Don't show this again"; the "?" brings it back. The setting and the tip's
 // choice are kept per account by the arcade, so the desktop app and the browser /ui/ agree.
-const CC = { prefs: null, on: false, list: null, key: "", picked: new Set(), err: "", tipShown: false };
+const CC = { prefs: null, on: false, list: null, key: "", picked: new Set(), err: "", tipShown: false, split: null };
 
 // The setting, read (or changed with `set`) at the arcade; the Options switches follow it.
 async function ccPrefs(set) {
@@ -75,7 +75,9 @@ function ccRow(c) {
   else if (c.status === "unchecked") badges.push(h("span", { class: "cc-badge ins", title: "A small coin nobody could check for an inscription yet (inscriptions travel on coins of 0.01 or less): kept back to be safe." }, "may hold an inscription · locked"));
   if (c.frozen) badges.push(h("span", { class: "cc-badge ice", title: "Frozen: no payment spends it until you unfreeze it." }, "frozen"));
   const fz = c.status === "free"
-    ? h("button", { class: "small", title: c.frozen ? "Let payments spend this coin again" : "Keep this coin: no payment spends it until you unfreeze it", onclick: () => ccFreeze(c, !c.frozen) }, c.frozen ? "Unfreeze" : "Freeze")
+    ? h("span", {},
+        h("button", { class: "small", title: c.frozen ? "Let payments spend this coin again" : "Keep this coin: no payment spends it until you unfreeze it", onclick: () => ccFreeze(c, !c.frozen) }, c.frozen ? "Unfreeze" : "Freeze"),
+        ccSplits(c) ? h("button", { class: "small", title: "Split this coin into smaller ones (2 to 25), all back to this address, so games can do several things at once", onclick: () => { CC.split = CC.split && CC.split.id === c.id ? null : { id: c.id, value: c.value, n: Math.min(5, ccSplitMost(c)), plan: null, err: "" }; ccDraw(); } }, "Split") : null)
     : h("span");
   return h("div", { class: "cc-row" + (on ? " on" : "") + (c.spendable ? "" : " locked"), title: `${c.address || ""}\n${c.id}` },
     box,
@@ -85,6 +87,44 @@ function ccRow(c) {
     fz);
 }
 
+// Split a coin (wallet.split, Dogecoin): 2 to 25 coins of at least 1 DOGE each, back to the coin's own address.
+const SPLIT_LEAST = 100000000;
+const ccSplitMost = (c) => Math.max(0, Math.min(25, Math.floor((c.value - 2000000) / SPLIT_LEAST)));
+const ccSplits = (c) => ["doge", "dogetest"].includes(picked().key) && c.spendable && ccSplitMost(c) >= 2;
+
+function ccSplitBox() {
+  const sp = CC.split, ch = picked();
+  const c = (CC.list && CC.list.coins || []).find((x) => x.id === sp.id && x.spendable);
+  if (!c) { CC.split = null; return null; }
+  const most = ccSplitMost(c);
+  const label = h("b", {}, String(sp.n));
+  const range = h("input", { type: "range", min: "2", max: String(most), step: "1", value: String(sp.n), "aria-label": "How many coins", style: "width:100%" });
+  range.addEventListener("input", () => { label.textContent = range.value; });
+  range.addEventListener("change", () => { sp.n = Number(range.value); sp.plan = null; sp.err = ""; ccDraw(); });
+  const est = Math.floor((c.value - 2000000) / sp.n);
+  const line = sp.plan
+    ? h("div", {}, `${sp.n} coins of about `, h("b", {}, coins(sp.plan.split.each, ch.key)), ` each · network fee ${coins(sp.plan.fee, ch.key)} · all back to ${shortAddr(sp.plan.from)}`)
+    : h("div", { class: "muted" }, `About ${coins(est, ch.key)} each. Review shows the exact fee.`);
+  const review = h("button", { class: "small", onclick: async () => {
+    try { sp.plan = await api("wallet.split", { chain: ch.key, coin: sp.id, n: sp.n }); sp.err = ""; } catch (e) { sp.err = e.message; }
+    ccDraw();
+  } }, "Review");
+  const go = h("button", { class: "primary small", disabled: !sp.plan, onclick: async () => {
+    go.disabled = true;
+    try {
+      const r = await api("wallet.split", { chain: ch.key, coin: sp.id, n: sp.n, send: true });
+      CC.split = null;
+      msg($("w-send-msg"), `Split into ${r.split.n} coins (${String(r.txid).slice(0, 12)}…). They can be spent once it is in a block.`, "ok");
+      ccRefresh(true);
+    } catch (e) { sp.err = e.message; ccDraw(); }
+  } }, "Split");
+  return h("div", { class: "cc-split", style: "padding:8px 10px;border-bottom:1px solid var(--line);background:var(--accent-soft)" },
+    h("div", {}, `Split ${coins(c.value, ch.key)} into `, label, " coins"),
+    range, line,
+    sp.err ? h("div", { class: "bad" }, sp.err) : null,
+    h("div", { class: "row" }, review, go, h("button", { class: "small", onclick: () => { CC.split = null; ccDraw(); } }, "Cancel")));
+}
+
 function ccDraw() {
   const list = $("w-cc-list");
   $("w-cc-clear").hidden = !CC.picked.size;
@@ -92,7 +132,7 @@ function ccDraw() {
   if (CC.err) { list.replaceChildren(h("div", { class: "x-empty bad" }, CC.err)); $("w-cc-sum").replaceChildren(); return; }
   if (!CC.list) { list.replaceChildren(h("div", { class: "x-empty" }, "Reading your coins…")); $("w-cc-sum").replaceChildren(); return; }
   const cs = CC.list.coins || [];
-  list.replaceChildren(...(cs.length ? cs.map(ccRow) : [h("div", { class: "x-empty" }, "No coins to spend on this address yet.")]));
+  list.replaceChildren(...(cs.length ? cs.flatMap((c) => { const row = ccRow(c); const box = CC.split && CC.split.id === c.id ? ccSplitBox() : null; return box ? [row, box] : [row]; }) : [h("div", { class: "x-empty" }, "No coins to spend on this address yet.")]));
   ccSum();
 }
 
