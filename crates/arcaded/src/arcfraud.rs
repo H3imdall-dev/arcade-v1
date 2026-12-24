@@ -206,6 +206,9 @@ fn watch(node: &Node) -> Result<(), String> {
                 CHECKED.lock().unwrap().insert(l.id);
                 continue;
             }
+            if demand_oversized(node, &net, p, &l.entry, &l.id, bytes) {
+                continue;
+            }
             if crate::sealflow::mismatch(&format!("{} coins {first}", p.key)) {
                 eprintln!("arc: the listed {} coins segment {first}..={last} isn't the one this arcade makes: looking for the proof", p.name);
             }
@@ -233,6 +236,9 @@ fn watch(node: &Node) -> Result<(), String> {
             let Some((bytes, root)) = crate::arcseg::root_of(node, p, segment::FAMILY_ORD, first, last) else { continue };
             CHECKED.lock().unwrap().insert(l.id);
             if (bytes, root) == (l.entry.bytes, l.entry.root) {
+                continue;
+            }
+            if demand_oversized(node, &net, p, &l.entry, &l.id, bytes) {
                 continue;
             }
             if crate::sealflow::mismatch(&format!("{} ord {first}", p.key)) {
@@ -282,6 +288,9 @@ fn watch(node: &Node) -> Result<(), String> {
                 CHECKED.lock().unwrap().insert(l.id);
                 continue;
             }
+            if demand_oversized(node, &net, p, &l.entry, &l.id, bytes) {
+                continue;
+            }
             if crate::sealflow::mismatch(&format!("{} blocks {first}", p.key)) {
                 eprintln!("arc: the listed {} segment {first}..={last} isn't the one this arcade makes: looking for the proof", p.name);
             }
@@ -323,7 +332,7 @@ fn watch(node: &Node) -> Result<(), String> {
             }
             if !reachable {
                 eprintln!("arc: no holder of the listed {} segment {first}..={last} hands out its leaves: demanding them on the chain", p.name);
-                let _ = demand(node, &net, &l.id, 0, 16);
+                let _ = demand(node, &net, &l.id, 0, DEMAND_LEAVES);
                 CHECKED.lock().unwrap().insert(l.id);
                 continue;
             }
@@ -370,9 +379,16 @@ struct Differing {
     ours: Vec<u8>,
 }
 
-fn differing_record(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, peer: &str, family: u8) -> Option<Differing> {
+/// The leaf hashes of a listed segment from `peer`, page by page: only of one near the size ours has here (`kind`: the
+/// form its units are made in), since the size it was listed with is its poster's word.
+fn their_hashes(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, peer: &str, kind: u8) -> Option<Vec<Hash>> {
+    let (ours, _) = crate::arcseg::root_of(node, p, kind, e.first, e.last)?;
+    if !near_size(e.bytes, ours) {
+        eprintln!("arc: the listed {} segment {}..={} says {} bytes where ours has {ours}: not fetched", p.name, e.first, e.last, e.bytes);
+        return None;
+    }
     let n = e.bytes.div_ceil(DATA_LEAF as u64);
-    let mut theirs: Vec<Hash> = Vec::with_capacity(n as usize);
+    let mut theirs: Vec<Hash> = Vec::new();
     while (theirs.len() as u64) < n {
         let (_, blob) = ask(peer, json!({"seg": hex::encode(seg), "kind": "h", "first": theirs.len(), "count": HASHES_PER_PAGE}))?;
         if blob.is_empty() || blob.len() % 32 != 0 {
@@ -380,6 +396,47 @@ fn differing_record(node: &Node, p: &arcade_chain::params::ChainParams, e: &bloc
         }
         theirs.extend(blob.chunks_exact(32).map(|c| <Hash>::try_from(c).expect("32 bytes")));
     }
+    Some(theirs)
+}
+
+/// A listing far bigger than the segment made here (`ours` bytes) isn't fetched to be compared: some of its leaves are
+/// demanded on the chain instead, at a place its poster can't know before. Whether it was such a one.
+fn demand_oversized(node: &Node, net: &Net, p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, ours: u64) -> bool {
+    if near_size(e.bytes, ours) {
+        return false;
+    }
+    let first = demand_place(e.leaves(), rand_core::RngCore::next_u64(&mut rand_core::OsRng));
+    eprintln!("arc: the listed {} segment {}..={} says {} bytes where ours has {ours}: demanding leaves {first}..{} on the chain", p.name, e.first, e.last, e.bytes, first + DEMAND_LEAVES);
+    let _ = demand(node, net, seg, first, DEMAND_LEAVES);
+    CHECKED.lock().unwrap().insert(*seg);
+    true
+}
+
+/// Leaves demanded of a segment nobody could compare.
+const DEMAND_LEAVES: u64 = 16;
+
+/// Where among `leaves` a demand starts, for the random `at`.
+fn demand_place(leaves: u64, at: u64) -> u64 {
+    at % (leaves.saturating_sub(DEMAND_LEAVES) + 1)
+}
+
+/// Whether a listed size is one worth comparing with ours: at most twice as much, and some.
+fn near_size(listed: u64, ours: u64) -> bool {
+    listed <= ours.saturating_mul(2).saturating_add(MAX_BODY)
+}
+
+/// The most bytes one block of a segment is fetched for.
+const MAX_BODY: u64 = 64 << 20;
+
+/// The bytes of a unit from `start` to `end` of a segment whose units end at `units_end`, as its own table says: None
+/// when they can't be a unit's (that table is its poster's word, too).
+fn unit_span(start: u64, end: u64, units_end: u64, least: u64) -> Option<u64> {
+    let n = end.checked_sub(start)?;
+    (end <= units_end && (least..=MAX_BODY).contains(&n)).then_some(n)
+}
+
+fn differing_record(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, peer: &str, family: u8) -> Option<Differing> {
+    let theirs = their_hashes(node, p, e, seg, peer, family)?;
     if merkle::root(&theirs).ok()? != e.root {
         return None;
     }
@@ -402,7 +459,7 @@ fn differing_record(node: &Node, p: &arcade_chain::params::ChainParams, e: &bloc
     let start = row_run.row(rows_at)?;
     let end = if height == e.last { data_bytes } else { row_run.row(rows_at + segment::ROW)? };
     let most = (block::MAX_COINS_PROOF_LEAVES as u64 - 2) * DATA_LEAF as u64;
-    let take = (end - start).min(most);
+    let take = unit_span(start, end, data_bytes, 1)?.min(most);
     let rec_run = bytes_from(peer, seg, &e.root, e.bytes, start, take)?;
     let theirs_rec = rec_run.bytes(start, take)?;
     Some(Differing { height, row_run, start, theirs: theirs_rec, ours: ours_by_h[(height - e.first) as usize].clone() })
@@ -592,6 +649,9 @@ fn adopt_listed(node: &Node, net: &arcade_arc::params::Net, p: &'static arcade_c
     if crate::arcseal::sealing().is_some() {
         return Err("a segment is being sealed: next round".into());
     }
+    if !near_size(e.bytes, ours.leaves.saturating_mul(DATA_LEAF as u64)) {
+        return Err(format!("it is listed as {} bytes, far more than ours", e.bytes));
+    }
     let data = listed_bytes(e, seg, holders)?;
     let count = e.last - e.first + 1;
     let block_bytes = e.bytes.checked_sub(segment::table_bytes(count)).ok_or("a listed segment smaller than its table")?;
@@ -679,15 +739,7 @@ fn reseal_canonical(node: &Node, net: &arcade_arc::params::Net, reg: &arcade_arc
 
 fn investigate(node: &Node, p: &arcade_chain::params::ChainParams, e: &arcade_arc::block::CatalogEntry, seg: &Hash, peer: &str, kind: u8) -> Option<BadHeader> {
     // Their leaf hashes, page by page, and ours: where they first differ.
-    let n = e.bytes.div_ceil(DATA_LEAF as u64);
-    let mut theirs: Vec<Hash> = Vec::with_capacity(n as usize);
-    while (theirs.len() as u64) < n {
-        let (_, blob) = ask(peer, json!({"seg": hex::encode(seg), "kind": "h", "first": theirs.len(), "count": HASHES_PER_PAGE}))?;
-        if blob.is_empty() || blob.len() % 32 != 0 {
-            return None;
-        }
-        theirs.extend(blob.chunks_exact(32).map(|c| <Hash>::try_from(c).expect("32 bytes")));
-    }
+    let theirs = their_hashes(node, p, e, seg, peer, kind)?;
     if merkle::root(&theirs).ok()? != e.root {
         return None; // not this segment's leaves
     }
@@ -727,7 +779,11 @@ fn challenge(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::Cata
     let start = row.row(rows_at)?;
     let end = if height == e.last { block_bytes } else { row.row(rows_at + segment::ROW)? };
     // Their block, fetched a run at a time.
-    let mut body = Vec::with_capacity((end - start) as usize);
+    if unit_span(start, end, block_bytes, 80).is_none() {
+        eprintln!("arc: {} block {height} in the listed segment is said to be at {start}..{end} of {block_bytes}: not fetched", p.name);
+        return None;
+    }
+    let mut body = Vec::new();
     let mut at = start;
     while at < end {
         let len = (end - at).min(LEAVES_PER_RUN * DATA_LEAF as u64 - DATA_LEAF as u64);
@@ -868,6 +924,21 @@ pub fn merkle_path(ids: &[Hash256], mut i: usize) -> Vec<Hash> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sizes and places a listing claims are held against ours before anything is fetched for them.
+    #[test]
+    fn claimed_sizes_are_bounded() {
+        assert!(near_size(1_000, 1_000) && near_size(3 << 30, 2 << 30));
+        assert!(!near_size(1 << 60, 2 << 30) && !near_size(u64::MAX, 2 << 30) && !near_size(1 << 40, 0));
+        for (leaves, at) in [(17u64, 5u64), (1 << 53, u64::MAX), (1_000, 984), (1_000, 985)] {
+            assert!(demand_place(leaves, at) + DEMAND_LEAVES <= leaves);
+        }
+        assert_eq!(unit_span(100, 400, 1_000, 80), Some(300));
+        assert_eq!(unit_span(100, 100 + (1 << 62), u64::MAX, 80), None);
+        assert_eq!(unit_span(100, 1_001, 1_000, 80), None, "past the units");
+        assert_eq!(unit_span(400, 100, 1_000, 80), None, "backwards");
+        assert_eq!(unit_span(100, 150, 1_000, 80), None, "no room for a header");
+    }
 
     #[test]
     fn the_block_holding_a_byte_is_found_by_the_table() {

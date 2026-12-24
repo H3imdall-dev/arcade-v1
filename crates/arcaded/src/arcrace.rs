@@ -53,6 +53,13 @@ pub fn may_prove(node: &Node, since: Instant) -> bool {
     on(node) || since.elapsed() >= stall_after()
 }
 
+/// Whether the next epoch's draw seed's proof is begun now: with the race on, once this copy is as far as the others or
+/// its tip is recent (`tip_age`); and in any case once the tip has waited [`stall_after`] (`waited`). A copy running
+/// through old blocks after a start has neither, and begins none for the epochs it passes.
+pub fn seed_due(race: bool, caught_up: bool, tip_age: Duration, waited: Duration) -> bool {
+    waited >= stall_after() || (race && (caught_up || tip_age < stall_after()))
+}
+
 /// `arc.race {on?}`: turn this arcade's block race on or off (it applies from the next tip); its state.
 pub fn api(node: &Node, req: &Value) -> Result<Value, String> {
     if let Some(on) = req["on"].as_bool() {
@@ -92,6 +99,18 @@ mod tests {
         assert!(!default_for(Level::Low));
         assert!(default_for(Level::Balanced));
         assert!(default_for(Level::Full));
+    }
+
+    /// The draw seed's proof waits for nobody's word once the tip is recent or has waited; a copy still running through
+    /// old blocks begins none.
+    #[test]
+    fn the_draw_seed_waits_for_no_word_of_others() {
+        let (new, old, stalled) = (Duration::from_secs(60), Duration::from_secs(90 * 86_400), stall_after());
+        assert!(seed_due(true, true, old, new));
+        assert!(seed_due(true, false, new, new), "a recent tip, whatever others tell");
+        assert!(!seed_due(true, false, old, new), "catching up after a start");
+        assert!(seed_due(true, false, old, stalled) && seed_due(false, false, old, stalled));
+        assert!(!seed_due(false, true, new, new), "race off: left to those that race until the tip has waited");
     }
 
     #[test]

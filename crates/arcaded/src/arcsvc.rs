@@ -403,6 +403,61 @@ struct Peer {
     /// tip, its branch isn't one we are behind on (an arcade left on old rules past a rules height kept this one
     /// "catching up" for good, and with it every install and all sealing, 2026-12-07 at ARCADE testnet 13000).
     refused: Option<Hash256>,
+    /// The block it named that our ask brought nothing of in time (marked only while our own tip is recent): its word
+    /// that we are behind doesn't count for that one.
+    undelivered: Option<Hash256>,
+    /// When it named blocks it then brought nothing of, within the hour and since it last brought one we took.
+    empty_names: VecDeque<Instant>,
+    /// Since when it owes what we asked it for: from the first ask until it brings a block we take.
+    owes: Option<Instant>,
+}
+
+/// So many blocks named and not brought within an hour, and none an arcade names counts until it brings one.
+const EMPTY_NAMES: usize = 3;
+/// How long a block an arcade names may be owed from our first ask, whatever else it sends meanwhile.
+const OWED: Duration = Duration::from_secs(30);
+/// How old our tip may be for a block not brought to stop counting (a copy further behind waits for slow arcades).
+const TIP_RECENT_SECS: u64 = 3_600;
+
+impl Peer {
+    /// Our ask of it ran out and brought nothing: remembered once for each block it names.
+    fn brought_nothing(&mut self, now: Instant) {
+        if self.wants.is_none() || self.undelivered == self.wants {
+            return;
+        }
+        self.undelivered = self.wants;
+        self.count_empty(now);
+    }
+
+    fn count_empty(&mut self, now: Instant) {
+        self.empty_names.push_back(now);
+        while self.empty_names.len() > EMPTY_NAMES {
+            self.empty_names.pop_front();
+        }
+    }
+
+    /// Our asks looked over: one that ran out, or a block owed for too long though answers keep coming, brought nothing.
+    fn look_over(&mut self, now: Instant) {
+        let past = |t: Option<Instant>, most: Duration| t.is_some_and(|t| now.saturating_duration_since(t) > most);
+        let streaming = self.parts.is_some() && !past(self.answer_at, ASK_AGAIN) && self.answer_at.is_some();
+        if past(self.owes, OWED) {
+            // Counted also when it has turned to a block we have meanwhile: that brought nothing either.
+            if self.wants.is_none() {
+                self.count_empty(now);
+            }
+            self.brought_nothing(now);
+            self.owes = None;
+        } else if self.wants.is_some() && !streaming && past(self.asked, ASK_AGAIN) {
+            self.brought_nothing(now);
+            self.owes = None;
+        }
+    }
+
+    /// Whether the block it names says we are behind: one we lack, not refused here, that it hasn't failed to bring.
+    fn leads(&self, now: Instant) -> bool {
+        let empty = self.empty_names.iter().filter(|t| now.saturating_duration_since(**t) < Duration::from_secs(3_600)).count();
+        says_behind(self.wants, self.refused) && self.wants != self.undelivered && empty < EMPTY_NAMES
+    }
 }
 
 /// Whether a block at `height` is past a rules version this arcade doesn't know (`update`: [`UPDATE`]).
@@ -412,8 +467,9 @@ fn outdated_at(update: Option<(u32, u64)>, height: u64) -> bool {
 
 /// Whether what `p` told us says our copy is behind: a tip we lack, unless that tip's branch broke the rules here.
 /// Whether a linked arcade's told height (if any) is past ours: one that told none yet still counts.
-fn tells_past(told: Option<(u64, Instant)>, ours: u64) -> bool {
-    told.is_none_or(|(h, _)| h > ours)
+/// One told longer than TOLD_FOR ago no longer does.
+fn tells_past(told: Option<(u64, Instant)>, ours: u64, now: Instant) -> bool {
+    told.is_none_or(|(h, at)| h > ours && now.saturating_duration_since(at) < TOLD_FOR)
 }
 
 fn says_behind(wants: Option<Hash256>, refused: Option<Hash256>) -> bool {
@@ -493,8 +549,18 @@ fn peers_say_behind(peers: &HashMap<String, Peer>, ours: u64, now: Instant) -> b
     // A block it names counts only while the height it tells is past ours: an arcade left on old rules keeps
     // naming the blocks of its own fork below our tip, and each was "a block we lack" (2026-12-11: fea588ab on
     // rules 9 at 15,016 kept every v0.1.223 arcade "catching up", none began the draw seed, block 15,300 waited).
-    peers.values().any(|p| says_behind(p.wants, p.refused) && p.seen.is_some_and(|t| now.saturating_duration_since(t) < LINKED) && tells_past(p.told_height, ours))
-        || told_past(peers.values().filter(|p| p.wants.is_none() || says_behind(p.wants, p.refused)).filter_map(|p| p.told_height), ours, now)
+    peers.values().any(|p| p.leads(now) && p.seen.is_some_and(|t| now.saturating_duration_since(t) < LINKED) && tells_past(p.told_height, ours, now))
+        || told_past(told_by_linked(peers, now), ours, now)
+}
+
+/// The heights told by arcades whose links were alive within TOLD_LINKED: one that left says nothing any more.
+/// Longer than LINKED, since the links of a busy copy tick slowly.
+fn told_by_linked(peers: &HashMap<String, Peer>, now: Instant) -> impl Iterator<Item = (u64, Instant)> + '_ {
+    peers
+        .values()
+        .filter(move |p| p.seen.is_some_and(|t| now.saturating_duration_since(t) < TOLD_LINKED))
+        .filter(move |p| p.wants.is_none() || p.leads(now))
+        .filter_map(|p| p.told_height)
 }
 
 /// Whether the copy here, at height `ours`, holds installs and sealing back as a chain still catching up
@@ -505,8 +571,7 @@ fn peers_say_behind(peers: &HashMap<String, Peer>, ours: u64, now: Instant) -> b
 /// held every install and all sealing for days (issue #142, v0.1.223; 2026-12-07 at block 13000 before it). A block
 /// just written and not fetched yet isn't an install's worth of work either.
 fn holds_back(peers: &HashMap<String, Peer>, ours: u64, alone: bool, now: Instant) -> bool {
-    let told = peers.values().filter(|p| p.wants.is_none() || says_behind(p.wants, p.refused)).filter_map(|p| p.told_height);
-    !(peers.values().any(|p| p.heard) || alone) || told_past(told, ours, now)
+    !(peers.values().any(|p| p.heard) || alone) || told_past(told_by_linked(peers, now), ours, now)
 }
 
 /// The running chain's tip height, kept beside the chain's lock so a check that may run under it needn't take it.
@@ -514,6 +579,7 @@ static TIP_HEIGHT: AtomicU64 = AtomicU64::new(0);
 /// How far past our tip a height told by a linked arcade (within TOLD_FOR) means this copy is behind.
 const TOLD_AHEAD: u64 = 3;
 const TOLD_FOR: Duration = Duration::from_secs(600);
+const TOLD_LINKED: Duration = Duration::from_secs(120);
 
 /// Whether any of `told` (height, when told) is recent and more than TOLD_AHEAD past `ours`.
 fn told_past(told: impl Iterator<Item = (u64, Instant)>, ours: u64, now: Instant) -> bool {
@@ -1522,8 +1588,10 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
             // runs through the last blocks of one old epoch after another, and each began a seed's proof nobody
             // needs (2026-11-29: ten of them after every restart of a laptop, 20 to 100 minutes each).
             // With the block race off (crate::arcrace) the draw seed's proof is left to the arcades that race, unless the
-            // tip has waited the stall time.
-            if svc.caught_up() && crate::arcrace::may_prove(&node, st.since) {
+            // tip has waited the stall time. What others tell never holds it back alone: a recent tip, or one that waited
+            // the stall time, is enough, since no block follows an epoch's last without this proof.
+            let tip_age = arcade_app::now().saturating_sub(st.chain.tip().time);
+            if crate::arcrace::seed_due(crate::arcrace::on(&node), svc.caught_up(), Duration::from_secs(tip_age), st.since.elapsed()) {
                 warm_seed(&st.chain, &node.home);
             }
             // A new tip, or an epoch's first block still waiting for its draw seed's proof: draw (again).
@@ -2393,6 +2461,7 @@ fn ask(svc: &Svc, link: &mut Link) -> Result<(), LinkError> {
         let p = peers.entry(link.peer_id.clone()).or_default();
         p.ask_id += 1;
         p.asked = Some(Instant::now());
+        p.owes.get_or_insert_with(Instant::now);
         p.answer_at = None;
         p.parts = Some((0, Vec::new()));
         p.ask_id
@@ -2511,7 +2580,7 @@ fn on_answer(node: &Node, svc: &Svc, link: &mut Link, f: &Frame) -> Result<(), L
         let mut peers = svc.peers.lock().unwrap();
         let p = peers.entry(link.peer_id.clone()).or_default();
         if p.wants.is_some_and(|w| st.chain.entry(&w).is_some()) {
-            p.wants = None;
+            (p.wants, p.owes) = (None, None);
         }
         // The next ask goes on from the last block this answer brought, on whatever branch.
         let moved = reached.is_some_and(|r| p.reached != Some(r));
@@ -2521,6 +2590,11 @@ fn on_answer(node: &Node, svc: &Svc, link: &mut Link, f: &Frame) -> Result<(), L
         // An answer that brought something: the next ask needn't wait. So too one that
         // brought nothing new because another arcade was quicker with the same blocks. Only
         // a peer that named a block and didn't bring us nearer it is asked again after a while.
+        if gained {
+            p.undelivered = None;
+            p.empty_names.clear();
+            p.owes = None;
+        }
         if gained || moved || p.wants.is_none() {
             p.asked = None;
         }
@@ -2559,7 +2633,9 @@ pub fn on_frame(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError
     match f.head["op"].as_str().unwrap_or("") {
         "tip" => {
             let Some(id) = id_of(&f.head["id"]) else { return Ok(()) };
-            let have = svc.st.lock().unwrap().chain.entry(&id).is_some();
+            // A block we have is at the height it has here, whatever the frame says beside it.
+            let ours = svc.st.lock().unwrap().chain.entry(&id).map(|e| e.height);
+            let have = ours.is_some();
             let ask_now = {
                 let mut peers = svc.peers.lock().unwrap();
                 let p = peers.entry(link.peer_id.clone()).or_default();
@@ -2568,7 +2644,7 @@ pub fn on_frame(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError
                 }
                 p.heard = true;
                 p.wants = (!have).then_some(id);
-                if let Some(h) = f.head["h"].as_u64() {
+                if let Some(h) = ours.or(f.head["h"].as_u64()) {
                     p.told_height = Some((h, Instant::now()));
                 }
                 // While an ask is out, its answer decides whether to ask again.
@@ -2615,7 +2691,7 @@ pub fn on_frame(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError
         "la" => crate::arcfraud::on_answer(&f.head, &f.blob),
         // Time keepers (crate::arckeep): a writer's draw, and a proof of time for one.
         "cand" => crate::arckeep::on_cand(f),
-        "tp" => crate::arckeep::on_tp(f),
+        "tp" => crate::arckeep::on_tp(&link.peer_id, f),
         // A draw seed's proof another arcade made (on_seed).
         "sp" => on_seed(svc, &link.peer_id, f),
         _ => {}
@@ -2824,10 +2900,16 @@ fn on_txs(svc: &Svc, link: &mut Link, f: &Frame) -> Result<(), LinkError> {
 pub fn tick(_node: &Node, link: &mut Link) -> Result<(), LinkError> {
     let Some(svc) = svc() else { return Ok(()) };
     let svc = &*svc;
-    let (id, height, total) = {
+    let (id, height, total, recent) = {
         let st = svc.st.lock().unwrap();
+        // The block it named may have come from another arcade since.
+        if let Some(p) = svc.peers.lock().unwrap().get_mut(&link.peer_id) {
+            if p.wants.is_some_and(|w| st.chain.entry(&w).is_some()) {
+                (p.wants, p.owes) = (None, None);
+            }
+        }
         let t = st.chain.tip();
-        (t.id, t.height, t.total_difficulty.to_string())
+        (t.id, t.height, t.total_difficulty.to_string(), arcade_app::now().saturating_sub(t.time) < TIP_RECENT_SECS)
     };
     let (say, first, ask_again) = {
         let mut peers = svc.peers.lock().unwrap();
@@ -2838,6 +2920,10 @@ pub fn tick(_node: &Node, link: &mut Link) -> Result<(), LinkError> {
         let first = say && !p.greeted;
         p.greeted |= say;
         let streaming = p.parts.is_some() && p.answer_at.is_some_and(|t| t.elapsed() <= ASK_AGAIN);
+        // Only while our tip is recent: a copy really far behind keeps counting a slow arcade's word.
+        if recent {
+            p.look_over(Instant::now());
+        }
         (say, first, p.wants.is_some() && !streaming && p.asked.is_none_or(|t| t.elapsed() > ASK_AGAIN))
     };
     let mut t = Instant::now();
@@ -4833,6 +4919,63 @@ mod tests {
         assert!(!holds_back(&peers(vec![]), 15_200, true, now), "alone for a good while: this copy is the chain");
     }
 
+    /// The height an arcade told counts only while it is linked.
+    #[test]
+    fn an_arcade_that_left_tells_no_height() {
+        let now = Instant::now();
+        let peers = |seen: Option<Instant>| HashMap::from([("a".to_string(), Peer { heard: true, seen, told_height: Some((9_000, now)), ..Default::default() })]);
+        let (here, left) = (peers(Some(now)), peers(now.checked_sub(TOLD_LINKED + Duration::from_secs(1))));
+        assert!(peers_say_behind(&here, 4_000, now) && holds_back(&here, 4_000, false, now));
+        assert!(!peers_say_behind(&left, 4_000, now) && !holds_back(&left, 4_000, false, now));
+        assert!(!peers_say_behind(&peers(None), 4_000, now));
+    }
+
+    /// A block an arcade names and doesn't bring stops counting, and after a few of them any it names.
+    #[test]
+    fn a_block_named_and_never_brought_doesnt_hold_us_back() {
+        let now = Instant::now();
+        let mut p = Peer { heard: true, seen: Some(now), told_height: Some((9_000, now)), ..Default::default() };
+        let behind = |p: Peer| {
+            let peers = HashMap::from([("a".to_string(), p)]);
+            (peers_say_behind(&peers, 4_000, now), holds_back(&peers, 4_000, false, now))
+        };
+        let again = |p: &Peer| Peer { heard: true, seen: p.seen, told_height: p.told_height, wants: p.wants, undelivered: p.undelivered, empty_names: p.empty_names.clone(), ..Default::default() };
+        for n in 1..=EMPTY_NAMES as u8 {
+            p.wants = Some(Hash256([n; 32]));
+            assert_eq!(behind(again(&p)), (true, true), "a new name counts until our ask runs out");
+            p.brought_nothing(now);
+            p.brought_nothing(now);
+            assert_eq!((behind(again(&p)), p.empty_names.len()), ((false, false), n as usize));
+        }
+        p.wants = Some(Hash256([99; 32]));
+        assert_eq!(behind(again(&p)), (false, false), "too many");
+        // It brought one we took (as on_answer clears it).
+        p.undelivered = None;
+        p.empty_names.clear();
+        assert_eq!(behind(p), (true, true));
+    }
+
+    /// Answers that never end, or that bring only what we have, don't put it off.
+    #[test]
+    fn a_block_is_owed_only_so_long() {
+        let now = Instant::now();
+        let ago = |s: u64| now.checked_sub(Duration::from_secs(s));
+        let x = Some(Hash256([7; 32]));
+        let peer = |owes, asked, answer_at| Peer { wants: x, owes, asked, answer_at, parts: Some((900, Vec::new())), ..Default::default() };
+        let after = |mut p: Peer| {
+            p.look_over(now);
+            p.undelivered == x
+        };
+        assert!(!after(peer(ago(20), ago(20), ago(1))), "an answer still coming in");
+        assert!(after(peer(ago(31), ago(31), ago(1))), "parts for ever");
+        assert!(after(peer(ago(31), ago(1), None)), "asked over and over for what we have");
+        assert!(after(peer(ago(11), ago(11), None)), "silence");
+        assert!(!after(peer(ago(5), ago(5), None)));
+        let mut turned = Peer { owes: ago(31), ..Default::default() };
+        turned.look_over(now);
+        assert_eq!((turned.empty_names.len(), turned.owes), (1, None), "named one we have in between");
+    }
+
     #[test]
     fn a_branch_that_broke_the_rules_doesnt_hold_us_back() {
         let (a, b) = (Hash256([1; 32]), Hash256([2; 32]));
@@ -4842,10 +4985,10 @@ mod tests {
         assert!(!says_behind(None, Some(a)));
         // An arcade below our tip (left on old rules, writing its own fork) names blocks we lack: not ahead of us.
         let now = Instant::now();
-        assert!(!tells_past(Some((15_016, now)), 15_299));
-        assert!(!tells_past(Some((15_299, now)), 15_299));
-        assert!(tells_past(Some((15_300, now)), 15_299));
-        assert!(tells_past(None, 15_299), "no height told yet: its named block still counts");
+        assert!(!tells_past(Some((15_016, now)), 15_299, now));
+        assert!(!tells_past(Some((15_299, now)), 15_299, now));
+        assert!(tells_past(Some((15_300, now)), 15_299, now));
+        assert!(tells_past(None, 15_299, now), "no height told yet: its named block still counts");
         // This arcade the one left behind: a refused block past the rules height it doesn't know isn't "theirs".
         assert!(outdated_at(Some((10, 14_000)), 14_000));
         assert!(!outdated_at(Some((10, 14_000)), 13_999));
