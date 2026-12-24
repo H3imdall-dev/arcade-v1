@@ -113,6 +113,11 @@ fn remember_passed(p: &ChainParams, tx: &Tx) {
     });
 }
 
+/// Forget a passed-on transaction of this arcade's own that a better-paying one is about to replace.
+pub fn forget_passed(p: &ChainParams, txid: &arcade_chain::Hash256) {
+    passed(|m| m.forget(p, txid));
+}
+
 /// A passed-on transaction still remembered (and not yet in a block).
 fn passed_tx(node: &Node, p: &ChainParams, txid: &arcade_chain::Hash256) -> Option<Tx> {
     let raw = passed(|m| m.txs.get(&(p.chain_no, *txid)).map(|v| v.1.clone()))?;

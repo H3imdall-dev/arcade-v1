@@ -14,8 +14,9 @@
 //! puts the secret on that chain; the maker's arcade reads it there and claims the taker's lock. Each refunds after
 //! its own time. Nothing is anybody else's to sign, and a secret is believed only when its SHA-256 is the hash.
 //!
-//! A swap's steps (swap.list, and "step" in the sstatus answer). Taker: locking, telling, waiting, then claimed.
-//! Maker: locking, locked, then claimed. Either side after its lock's time: refunding (the refund is sent, the lock
+//! A swap's steps (swap.list, and "step" in the sstatus answer). Taker: locking, telling, waiting, claiming, then
+//! claimed. Maker: locking, locked, claiming, then claimed. claiming: the claim is sent and watched until a block
+//! holds it (the sstatus answer calls it claimed, as arcades before this step did). Either side after its lock's time: refunding (the refund is sent, the lock
 //! is still watched), then refunded once a block holds the refund. A maker at "refunding" whose lock is claimed
 //! after all reads the secret off that claim and claims the taker's lock: claimed. failed: nothing more is done.
 //!
@@ -661,8 +662,9 @@ fn spend_dust(p: &ChainParams) -> u64 {
 /// maker's quote, echoed by the taker when it tells of its lock) says. Both sides lock, check and spend by these
 /// numbers, kept in the swap's record (`spend`), so a later change of a chain's fee policy on one side can't part
 /// them. Refused when a chain's fee isn't named (the other arcade is older than v0.1.208 and would lock and check
-/// 0.01 coin) or is under the chain's relay floor or over ten times what this arcade would name. With `named` None:
-/// what this arcade names itself.
+/// 0.01 coin) or is under the chain's own rate here (coinsend::fee_policy's fallback: a claim that pays only the relay
+/// floor can wait until the other side's refund opens) or over ten times what this arcade would name. With `named`
+/// None: what this arcade names itself.
 fn spend_term(node: &Node, o: &Value, named: Option<&Value>) -> Result<Value, String> {
     let mut out = serde_json::Map::new();
     for leg in [&o["give"], &o["get"]] {
@@ -675,7 +677,8 @@ fn spend_term(node: &Node, o: &Value, named: Option<&Value>) -> Result<Value, St
             None => own,
             Some(n) => {
                 let f = n[p.key].as_u64().ok_or_else(|| format!("the other arcade didn't name the fee its {} lock holds for its claim: it runs a version before v0.1.208, which would hold a fixed 0.01 {} there. Nothing was locked", p.name, crate::explorer::unit(p)))?;
-                let least = arcade_wallet::tx::fee_for_size(p, SPEND_SIZE, crate::coinsend::fee_policy(p).floor_per_kb);
+                let rate = crate::coinsend::fee_policy(p);
+                let least = arcade_wallet::tx::fee_for_size(p, SPEND_SIZE, rate.fallback_per_kb.max(rate.floor_per_kb)).min(own);
                 if f < least || f > 10 * own {
                     return Err(format!("the fee named for a {} lock's claim ({f}) is not one this arcade takes ({least} to {}). Nothing was locked", p.name, 10 * own));
                 }
@@ -1593,7 +1596,8 @@ pub fn answer(node: &Node, peer: &str, q: &Value) -> Result<Value, String> {
         }
         "sstatus" => {
             let s = get(node, "swap", q["hash"].as_str().unwrap_or("")).ok_or("no such swap here")?;
-            Ok(json!({"step": s["step"], "maker_lock": s["maker_lock"], "last": s["last"]}))
+            let step = if s["step"] == "claiming" { json!("claimed") } else { s["step"].clone() };
+            Ok(json!({"step": step, "maker_lock": s["maker_lock"], "last": s["last"]}))
         }
         _ => Err("unknown swap question".into()),
     }
@@ -1655,7 +1659,12 @@ fn maker_begin(node: &Node, q: &Value) -> Result<Value, String> {
                        "taker_lock": q["taker_lock"], "maker_lock": {"step": "start"}, "step": "locking", "at": arcade_app::now(),
                        "sized": sized});
     // The fee term the taker locked by: this maker's quote, echoed (spend_term checks it; none where every fee is fixed).
+    // Another number than the quote's is refused: a lower one would be this side's claim's fee, a higher one more of
+    // this side's coins in its own lock.
     s["spend"] = spend_term(node, &o, Some(&q["spend"]))?;
+    if s["spend"] != spend_term(node, &o, None)? {
+        return Err("the claim fee named is not the one this order was quoted with".into());
+    }
     // On the ARCADE chain: the taker's height must last 3 times the order's time even with blocks twice as fast as
     // lately; this side's own lock ends at the height of 1 time (see by_height).
     let gp = leg_ok(node, &o["get"])?;
@@ -1668,6 +1677,12 @@ fn maker_begin(node: &Node, q: &Value) -> Result<Value, String> {
     }
     let gv = leg_ok(node, &o["give"])?;
     if by_height(gv) {
+        // This side's lock ends by blocks and the taker's by the clock: the taker's must last 3 times the order's time
+        // from now (an honest one makes it 4), so a slow stretch of ARCADE blocks can't open the taker's refund while
+        // this side's lock still takes the secret.
+        if !by_height(gp) && taker_time < now() + 3 * maker_secs() {
+            return Err("that lock ends too soon".into());
+        }
         s["maker_height"] = json!(height_for(node, gv, maker_secs()));
     }
     let (tspec, _) = specs(&s)?;
@@ -1860,10 +1875,127 @@ pub(crate) fn open_for(node: &Node, account: &str) -> (usize, usize) {
     (list(node, "swap").iter().filter(|s| of(s) && !settled(s)).count(), list(node, "sorder").iter().filter(|o| of(o) && o["status"] == "open").count())
 }
 
-/// Whether a swap is over, with nothing left to watch or send: claimed, refunded (its refund is in a block) or failed.
-/// "refunding" (the refund is sent, no block holds it yet) is not: the lock is still watched.
+/// Whether a swap is over, with nothing left to watch or send: claimed (its claim is in a block), refunded (its refund
+/// is in a block) or failed. "claiming" and "refunding" (sent, no block holds it yet) are not: the lock is still watched.
 fn settled(s: &Value) -> bool {
     matches!(s["step"].as_str(), Some("claimed" | "refunded" | "failed"))
+}
+
+/// How long a claim waits for a block before it is sent again paying more, where a payment can be replaced.
+const RAISE_SECS: u64 = 30 * 60;
+
+/// Whether this chain's nodes let a waiting transaction be replaced by a better-paying one that spends the same coin,
+/// though it never said it could be (Bitcoin Core from v28). Elsewhere the first one seen stays, a refund can't push a
+/// claim out either, and the claim is only sent again as it is. (A claim doesn't ask to be replaceable: that would let
+/// the other side's refund replace it everywhere.)
+fn replaces(p: &ChainParams) -> bool {
+    matches!(p.key, "btc" | "btctest")
+}
+
+/// The fee a claim that no block took should pay next: half as much again, or what the pool says a transaction pays
+/// now if that is more; never over the chain's ceiling rate or a quarter of what the lock pays. None: no more to give.
+fn raised_fee(p: &ChainParams, amount: u64, fee: u64, pool_rate: Option<u64>) -> Option<u64> {
+    let of = |rate: u64| arcade_wallet::tx::fee_for_size(p, SPEND_SIZE, rate);
+    let most = of(crate::coinsend::ceiling_per_kb(p)).min(amount / 4);
+    let next = (fee + fee.div_ceil(2)).max(pool_rate.map_or(0, of)).min(most);
+    // (A replacement has to pay for its own bytes on top: 1 sat a byte.)
+    (next >= fee + of(1_000)).then_some(next)
+}
+
+/// Send the claim of the other side's lock (`lock`: "maker_lock" or "taker_lock") paying `fee`, and watch it from now.
+fn send_claim(node: &Node, s: &mut Value, leg: &Value, spec: &Spec, lock: &str, secret: &[u8], o: Option<&Value>, fee: u64) -> Result<(), String> {
+    let k = signer(node, leg_ok(node, leg)?, s, o)?;
+    let paying = Spec { fee, ..spec.clone() };
+    let txid = spend(node, leg, &paying, &s[lock], Some(secret), o, &k)?;
+    let t = json!(arcade_app::now());
+    if s["claim_fee"] != fee || s["claim_fee_at"].is_null() {
+        s["claim_fee"] = json!(fee);
+        s["claim_fee_at"] = t.clone();
+    }
+    s["claim_tx"] = json!(txid);
+    s["claim_at"] = t;
+    // (The maker's comes off the chain, from a claim that may still drop out of the pool. Never shown: `public`.)
+    s["secret"] = json!(hex::encode(secret));
+    s["step"] = json!("claiming");
+    Ok(())
+}
+
+/// A sent claim until a block holds it. Sent isn't got: once the lock's time is up the other side's refund can take the
+/// same coin, and until 2026-12 a swap was "claimed" the moment its claim was sent and never looked at again. One that
+/// dropped out is sent again, one no block takes pays more (where that can replace it), and a refund that won is said:
+/// `claim_lost`, back at the step (`lost`) that looks after this side's own lock.
+fn watch_claim(node: &Node, s: &mut Value, leg: &Value, spec: &Spec, lock: &str, lost: &str, o: Option<&Value>) -> Result<(), String> {
+    let p = leg_ok(node, leg)?;
+    let secret = hex::decode(s["secret"].as_str().unwrap_or("")).ok().filter(|x| !x.is_empty()).ok_or("no secret")?;
+    let found = lock_spend(node, leg, spec, &s[lock])?;
+    // Only this side's key claims this lock: whatever spends it with the secret is this side's claim (an earlier one
+    // too), and whatever spends it without is the other side's refund.
+    let rival = match &found {
+        Some((txid, Some(_))) => {
+            if money_depth(node, p, txid) >= p.lock_confirms() {
+                s["claim_tx"] = json!(txid.to_hex());
+                s["claim_mined"] = json!(true);
+                s["step"] = json!("claimed");
+                s["last"] = Value::Null;
+                return Ok(());
+            }
+            if depth(node, p, txid) >= 1 {
+                return Ok(());
+            }
+            false
+        }
+        Some((txid, None)) => {
+            if depth(node, p, txid) >= 1 {
+                s["claim_lost"] = json!(true);
+                s["last"] = json!("the other side took its lock back before this side's claim got into a block");
+                s["step"] = json!(lost);
+                return Ok(());
+            }
+            s["last"] = json!("the other side is taking its lock back while this side's claim waits for a block");
+            true
+        }
+        None => false,
+    };
+    let t = arcade_app::now();
+    let since = |k: &str| t.saturating_sub(s[k].as_u64().unwrap_or(0));
+    let fee = s["claim_fee"].as_u64().unwrap_or(spec.fee);
+    // (Lenders keep the first one they saw: a borrowed chain's claim can't be replaced through them.)
+    let can = leg["kind"] == "coin" && replaces(p) && !lent(p);
+    if can && since("claim_fee_at") >= if rival { RESEND_SECS } else { RAISE_SECS } {
+        if let Some(more) = raised_fee(p, units(leg), fee, crate::coinsend::pool_rate(node, p)) {
+            let old = s["claim_tx"].as_str().and_then(|x| Hash256::from_hex(x).ok());
+            // What spends the lock now goes too; only this side's claim (it has the secret) is ever sent again.
+            let mine = old.as_ref().and_then(|id| let_go(node, p, id));
+            let there = found.as_ref().filter(|f| Some(&f.0) != old.as_ref()).and_then(|f| let_go(node, p, &f.0).filter(|_| f.1.is_some()));
+            let sent = send_claim(node, s, leg, spec, lock, &secret, o, more);
+            if sent.is_err() {
+                // Refused: the one there was stays, and is raised again after as long.
+                if let Some(tx) = mine.or(there) {
+                    let _ = send(node, p, &tx);
+                }
+                s["claim_fee_at"] = json!(t);
+            }
+            return sent;
+        }
+    }
+    if (found.is_none() || rival) && since("claim_at") >= RESEND_SECS {
+        s["claim_at"] = json!(t);
+        return send_claim(node, s, leg, spec, lock, &secret, o, fee);
+    }
+    Ok(())
+}
+
+/// Take a waiting transaction out of what this arcade holds (its pool, what it passed on, what it sends again), so
+/// another that spends the same coin can go out; what it was.
+fn let_go(node: &Node, p: &ChainParams, txid: &Hash256) -> Option<Tx> {
+    let key = format!("swapsend:{}:{}", p.key, txid.to_hex());
+    let sent = node.app.store.read(|r| r.get(arcade_app::META, key.as_bytes())).ok().flatten();
+    let tx = sent.and_then(|v| Tx::parse_with(v.get(4..)?, &p.format).ok()).or_else(|| tx_of(node, p, txid));
+    let _ = node.app.store.write(|w| w.del(arcade_app::META, key.as_bytes()));
+    let _ = node.chain.mempool_remove(p, txid);
+    crate::mempoolshare::forget_passed(p, txid);
+    crate::ownwait::forget(node, p, txid);
+    tx
 }
 
 fn step(node: &Node, s: &mut Value) -> Result<(), String> {
@@ -1871,6 +2003,9 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
     let (give, get_leg) = (s["order"]["give"].clone(), s["order"]["get"].clone());
     let t = now();
     if s["role"] == "taker" {
+        if s["step"] == "claiming" {
+            return watch_claim(node, s, &give, &mspec, "maker_lock", "waiting", None);
+        }
         // The taker's own lock comes back after its time if the swap never finished. Sent is "refunding"; it is
         // "refunded" once a block holds the refund (the maker's arm below says why).
         if s["step"] != "claimed" && s["taker_lock"]["step"] == "locked" && ended(node, leg_ok(node, &get_leg)?, tspec.time) {
@@ -1885,7 +2020,7 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
                 }
                 Some((txid, None)) if depth(node, gp, &txid) >= 1 => s["step"] = json!("refunded"),
                 // The maker's claim got in ahead of the refund this side sent: the record says so, not "refunded".
-                Some((_, Some(_))) if s["step"] == "refunding" => {
+                Some((_, Some(_))) if s["step"] == "refunding" || s["claim_lost"] == true => {
                     s["step"] = json!("failed");
                     s["last"] = json!("the other side claimed this side's lock before the refund got into a block");
                 }
@@ -1916,6 +2051,16 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
                     Err(e) => s["last"] = json!(e),
                 }
             }
+            // Its claim lost to the maker's refund: only its own lock is left to look after (its refund, above, once
+            // its time is up), unless the maker claims that with the secret.
+            "waiting" if s["claim_lost"] == true => {
+                let gp = leg_ok(node, &get_leg)?;
+                if let Some((txid, Some(_))) = lock_spend(node, &get_leg, &tspec, &s["taker_lock"])? {
+                    if depth(node, gp, &txid) >= 1 {
+                        s["step"] = json!("failed");
+                    }
+                }
+            }
             "waiting" => {
                 let a = ask(node, s["peer"].as_str().unwrap_or(""), json!({"op": "sstatus", "chain": "dgbtest", "hash": s["id"]}))?;
                 s["maker_lock"] = a["maker_lock"].clone();
@@ -1934,9 +2079,7 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
                 match seen(node, &give, &mspec, &s["maker_lock"]) {
                     Ok(true) => {
                         let secret = hex::decode(s["secret"].as_str().unwrap_or("")).map_err(|_| "no secret")?;
-                        let k = signer(node, gv, s, None)?;
-                        s["claim_tx"] = json!(spend(node, &give, &mspec, &s["maker_lock"], Some(&secret), None, &k)?);
-                        s["step"] = json!("claimed");
+                        send_claim(node, s, &give, &mspec, "maker_lock", &secret, None, mspec.fee)?;
                     }
                     Ok(false) => {}
                     Err(e) => s["last"] = json!(format!("the maker's lock is wrong, not claimed: {e}")),
@@ -1973,11 +2116,13 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
         // there to claim with it. Until 2026-12 a swap was "refunded" the moment its refund was sent and never looked
         // at again: a taker whose late claim won kept both sides.
         "locked" | "refunding" => match lock_spend(node, &give, &mspec, &s["maker_lock"])? {
-            Some((_, Some(secret))) => {
-                let k = signer(node, leg_ok(node, &get_leg)?, s, o)?;
-                s["claim_tx"] = json!(spend(node, &get_leg, &tspec, &s["taker_lock"], Some(&secret), o, &k)?);
-                s["step"] = json!("claimed");
+            // The taker's lock is gone (its refund is in a block): nothing to claim with the secret any more.
+            Some((txid, Some(_))) if s["claim_lost"] == true => {
+                if depth(node, leg_ok(node, &give)?, &txid) >= 1 {
+                    s["step"] = json!("failed");
+                }
             }
+            Some((_, Some(secret))) => send_claim(node, s, &get_leg, &tspec, "taker_lock", &secret, o, tspec.fee)?,
             // Spent without the secret: this side's refund. Waiting in the pool, it is sent again by relay().
             Some((txid, None)) => s["step"] = json!(if depth(node, leg_ok(node, &give)?, &txid) >= 1 { "refunded" } else { "refunding" }),
             // Its time is up and nothing spends it (a refund that dropped out of the pool too): sent, or sent again.
@@ -1989,6 +2134,15 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
             }
             None => {}
         },
+        "claiming" => {
+            // (One reopened at start, `rewatch`: the secret is still on the taker's claim.)
+            if s["secret"].as_str().is_none_or(str::is_empty) {
+                if let Some((_, Some(secret))) = lock_spend(node, &give, &mspec, &s["maker_lock"])? {
+                    s["secret"] = json!(hex::encode(secret));
+                }
+            }
+            watch_claim(node, s, &get_leg, &tspec, "taker_lock", "locked", o)?;
+        }
         _ => {}
     }
     Ok(())
@@ -2047,19 +2201,22 @@ fn resend_due(s: &Value) -> bool {
     s["refund_at"].as_u64().is_none_or(|at| at + RESEND_SECS <= arcade_app::now())
 }
 
-/// Once at start: swaps of the last week stored as "refunded" whose refund no block holds go back to "refunding".
+/// Once at start: swaps of the last week stored as "refunded" whose refund no block holds go back to "refunding", and
+/// those an older build stored as "claimed" when their claim was only sent (no `claim_mined`) back to "claiming".
 /// Before the "refunding" step a swap was "refunded" as soon as its refund was sent; one caught at that point by an
 /// update is watched again (a claim that won is answered, a refund that dropped out is sent again). One whose refund
 /// is in a block stays as it is.
 fn rewatch(node: &Node) {
     for mut s in list(node, "swap") {
-        if s["step"] != "refunded" || s["at"].as_u64().unwrap_or(0) + REWATCH_SECS < arcade_app::now() {
+        let claimed = s["step"] == "claimed" && s["claim_mined"] != true;
+        if !(claimed || s["step"] == "refunded") || s["at"].as_u64().unwrap_or(0) + REWATCH_SECS < arcade_app::now() {
             continue;
         }
-        let leg = &s["order"][if s["role"] == "taker" { "get" } else { "give" }];
-        let (Ok(p), Ok(txid)) = (leg_ok(node, leg), h256(&s["refund_tx"])) else { continue };
+        // A refund spends this side's own lock, a claim the other side's.
+        let leg = &s["order"][if (s["role"] == "taker") != claimed { "get" } else { "give" }];
+        let (Ok(p), Ok(txid)) = (leg_ok(node, leg), h256(&s[if claimed { "claim_tx" } else { "refund_tx" }])) else { continue };
         if depth(node, p, &txid) == 0 {
-            s["step"] = json!("refunding");
+            s["step"] = json!(if claimed { "claiming" } else { "refunding" });
             put(node, "swap", &s);
         }
     }
@@ -2608,6 +2765,9 @@ mod fee_tests {
                 q["spend"] = json!({"ltc": bad});
                 assert!(take_quoted(&t.node, "maker", None, &q).unwrap_err().contains("is not one this arcade takes"), "{bad}");
             }
+            // The relay floor is enough to be passed on, not to be mined before a refund opens.
+            q["spend"] = json!({"ltc": 6_999});
+            assert!(take_quoted(&t.node, "maker", None, &q).unwrap_err().contains("is not one this arcade takes"));
             assert!(list(&t.node, "swap").is_empty());
             // The term as the maker checks it when the taker tells of its lock.
             assert_eq!(spend_term(&t.node, &o, Some(&json!({"ltc": 9_000})))?, json!({"ltc": 9_000}));
@@ -2736,7 +2896,7 @@ mod refund_watch_tests {
         mine(&t, &b3, vec![taker_claim(&t, &s, &tsk)]);
         assert_eq!(depth(&t.node, t.p, &h256(&s["refund_tx"]).unwrap()), 0, "the refund lost");
         step(&t.node, &mut s).unwrap();
-        assert_eq!(s["step"], "claimed", "{s}");
+        assert_eq!(s["step"], "claiming", "{s}");
         // The maker's claim spends the taker's lock with the secret from the chain.
         let claim = tx_of(&t.node, t.p, &h256(&s["claim_tx"]).unwrap()).unwrap();
         assert_eq!(claim.inputs[0].prevout, OutPoint { txid: h256(&s["taker_lock"]["txid"]).unwrap(), vout: 1 });
@@ -2760,7 +2920,7 @@ mod refund_watch_tests {
         claim.inputs[0].script_sig = odd;
         mine(&t, &b3, vec![claim]);
         step(&t.node, &mut s).unwrap();
-        assert_eq!(s["step"], "claimed", "{s}");
+        assert_eq!(s["step"], "claiming", "{s}");
     }
 
     /// The refund itself gets into a block: only then is the swap "refunded".
@@ -2791,9 +2951,61 @@ mod refund_watch_tests {
         mine(&t, &b3, vec![taker_claim(&t, &s, &tsk)]);
         tick(&t.node);
         let kept = get(&t.node, "swap", id).unwrap();
-        assert_eq!(kept["step"], "claimed", "{kept}");
-        assert!(kept["claim_tx"].is_string());
+        assert_eq!(kept["step"], "claiming", "{kept}");
+        assert_eq!(running_for(&t.node, ""), 1, "sent is not yet claimed");
+        mine_claim(&t, &kept);
+        tick(&t.node);
+        assert_eq!(get(&t.node, "swap", id).unwrap()["step"], "claimed");
         assert_eq!(running_for(&t.node, ""), 0);
+    }
+
+    /// A block holding the claim `s` sent, on the tip.
+    fn mine_claim(t: &T, s: &Value) {
+        let claim = tx_of(&t.node, t.p, &h256(&s["claim_tx"]).unwrap()).unwrap();
+        let tip = t.node.chain.tip(t.p.chain_no).unwrap().unwrap().hash;
+        t.node.chain.connect_blocks(t.p, &[block(tip, vec![tx(&[], &[(5000, p2pkh(3))], 9), claim], now())]).unwrap();
+    }
+
+    /// The maker's claim is sent and the taker's refund gets into a block instead: the swap says so and stops, never
+    /// "swap done" (it was "claimed" from the moment the claim was sent).
+    #[test]
+    fn a_claim_that_loses_to_a_refund_is_not_a_done_swap() {
+        let t = setup();
+        let (mut s, b3, tsk) = ended_swap(&t);
+        // The taker's own lock has ended too.
+        mine(&t, &b3, vec![taker_claim(&t, &s, &tsk)]);
+        step(&t.node, &mut s).unwrap();
+        assert_eq!(s["step"], "claiming", "{s}");
+        let sent = s["claim_tx"].clone();
+        step(&t.node, &mut s).unwrap();
+        assert_eq!((&s["step"], &s["claim_tx"]), (&json!("claiming"), &sent), "waits for its block");
+        let (tspec, _) = specs(&s).unwrap();
+        let coins = [(OutPoint { txid: h256(&s["taker_lock"]["txid"]).unwrap(), vout: 1 }, 100_000_000u64)];
+        let outs = htlc::pay_out(&coins, &p2pkh(8), htlc::SPEND_FEE).unwrap();
+        let refund = Tx::parse_with(&htlc::refund(t.p, &tspec.htlc(), &coins, outs, &tsk).unwrap(), &t.p.format).unwrap();
+        let tip = t.node.chain.tip(t.p.chain_no).unwrap().unwrap().hash;
+        let after = tspec.time + 1; // (a block past the taker's lock)
+        t.node.chain.connect_blocks(t.p, &[block(tip, vec![tx(&[], &[(5000, p2pkh(3))], 9), refund], after)]).unwrap();
+        for _ in 0..2 {
+            step(&t.node, &mut s).unwrap();
+        }
+        assert_eq!(s["step"], "failed", "{s}");
+        assert!(s["last"].as_str().unwrap().contains("took its lock back"), "{s}");
+    }
+
+    /// What a claim no block takes pays next.
+    #[test]
+    fn a_waiting_claim_pays_more_within_bounds() {
+        let p = crate::chains::find("btc").unwrap();
+        assert!(replaces(p) && !replaces(crate::chains::find("ltc").unwrap()));
+        assert_eq!(raised_fee(p, 10_000_000, 7_000, None), Some(10_500));
+        // What the pool pays now, when that is more: 100 sat/vB.
+        assert_eq!(raised_fee(p, 10_000_000, 7_000, Some(100_000)), Some(35_000));
+        // Never over 500 sat/vB or a quarter of the swap, and not again once there.
+        assert_eq!(raised_fee(p, 10_000_000, 170_000, Some(900_000)), Some(175_000));
+        assert_eq!(raised_fee(p, 10_000_000, 175_000, Some(900_000)), None);
+        assert_eq!(raised_fee(p, 40_000, 7_000, Some(100_000)), Some(10_000));
+        assert_eq!(raised_fee(p, 40_000, 10_000, None), None);
     }
 
     /// A swap an older build stored as "refunded" when its refund was only sent is watched again from the start; one
@@ -2818,7 +3030,20 @@ mod refund_watch_tests {
         // The taker's claim won meanwhile: answered on the next round.
         mine(&t, &b3, vec![taker_claim(&t, &s, &tsk)]);
         tick(&t.node);
+        let kept = get(&t.node, "swap", id).unwrap();
+        assert_eq!(kept["step"], "claiming");
+        // An older build called it claimed here: watched again from the start, until a block holds the claim.
+        let mut old = kept.clone();
+        old["step"] = json!("claimed");
+        old.as_object_mut().unwrap().remove("secret");
+        put(&t.node, "swap", &old);
+        rewatch(&t.node);
+        assert_eq!(get(&t.node, "swap", id).unwrap()["step"], "claiming");
+        mine_claim(&t, &kept);
+        tick(&t.node);
         assert_eq!(get(&t.node, "swap", id).unwrap()["step"], "claimed");
+        rewatch(&t.node);
+        assert_eq!(get(&t.node, "swap", id).unwrap()["step"], "claimed", "in a block: left alone");
         // Over: the event log says so, once (the window's notice comes from it).
         let swaps: Vec<String> = t.node.app.events_after(None, 2000).unwrap().into_iter().filter(|(_, e)| e.kind == "swaps").map(|(_, e)| e.text).collect();
         assert_eq!(swaps.len(), 1, "{swaps:?}");

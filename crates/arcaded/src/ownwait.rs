@@ -95,6 +95,14 @@ pub fn note(node: &Node, p: &'static ChainParams, tx: &Tx) {
     save(node, &m);
 }
 
+/// No longer waited for: a better-paying transaction of this arcade's own took its place.
+pub fn forget(node: &Node, p: &ChainParams, txid: &Hash256) {
+    let mut m = load(node);
+    if m.get_mut(p.key).and_then(|c| c.as_object_mut()).is_some_and(|c| c.remove(&txid.to_hex()).is_some()) {
+        save(node, &m);
+    }
+}
+
 /// The txids of this arcade's own transactions remembered on chain `p` (the pool's cap never cuts them).
 pub fn waiting(node: &Node, p: &ChainParams) -> HashSet<Hash256> {
     load(node).get(p.key).and_then(|v| v.as_object()).into_iter().flat_map(|l| l.keys()).filter_map(|id| Hash256::from_hex(id).ok()).collect()
