@@ -40,8 +40,9 @@
 //!   Every coin it signs must be that chain's: where this arcade keeps or borrows the chain, each must be unspent
 //!   there (green), else it is refused; the home chain is always checked so. Where it can't read the chain it is
 //!   refused (chains on one coin type share a key, so a site could name a chain nobody here reads while the PSBT
-//!   spends a sibling chain's coins). Dogecoin alone keeps old sites working, as it always signed: not read here,
-//!   yellow "can't check" on the card; read here, a coin not found is red on the card, not refused.
+//!   spends a sibling chain's coins), Dogecoin too: a request that names no chain means that one. A coin of another
+//!   chain read here is refused as well. A coin of a transaction still to be sent, of this account's own coins there,
+//!   is yellow.
 //! The app takes its paired sites' request boxes every few seconds, shows each one, and `id.sign_decide {id, ok}`
 //! signs it and answers ({..., chain}), or says no.
 //!
@@ -667,16 +668,56 @@ fn batch_signer(req: &Value, home: &'static ChainParams) -> Result<&'static Chai
 /// Whether `op` is an unspent coin of chain `p` paying `script` `value` (in a block, or an output of a waiting
 /// transaction), as this arcade sees it (its own copy, or a borrowed one).
 fn on_chain(node: &Node, p: &'static ChainParams, op: &arcade_chain::OutPoint, script: &[u8], value: u64) -> bool {
-    let in_pool = |txs: Vec<arcade_chain::Tx>| txs.iter().any(|t| t.txid == op.txid && t.outputs.get(op.vout as usize).is_some_and(|o| o.script_pubkey == script && o.value == value));
+    if in_blocks(node, p, op, script, value) {
+        return true;
+    }
+    let pool = if crate::borrow::is_borrowed(p.key) { crate::borrow::pool_txs(p) } else { crate::sitesvc::pool(node, p).into_iter().map(|(_, t)| t).collect() };
+    pool.iter().any(|t| t.txid == op.txid && t.outputs.get(op.vout as usize).is_some_and(|o| o.script_pubkey == script && o.value == value))
+}
+
+/// The same, of the coins in blocks only.
+fn in_blocks(node: &Node, p: &'static ChainParams, op: &arcade_chain::OutPoint, script: &[u8], value: u64) -> bool {
+    coin_of(node, p, op).is_some_and(|(s, v)| s == script && v == value)
+}
+
+/// What the unspent coin `op` of chain `p` pays, and to which script, as this arcade's own copy has it, or a borrowed
+/// one.
+fn coin_of(node: &Node, p: &'static ChainParams, op: &arcade_chain::OutPoint) -> Option<(Vec<u8>, u64)> {
     if crate::borrow::is_borrowed(p.key) {
-        return crate::borrow::unspent_coin(node, p, op).is_some_and(|(s, v)| s == script && v == value) || in_pool(crate::borrow::pool_txs(p));
+        return crate::borrow::unspent_coin(node, p, op);
     }
     // The ARCADE chain's own copy: its coin set itself (the store copy follows a block a moment later).
     if crate::arcsvc::own(p) {
-        return crate::arcsvc::coin_and_tx(op).is_some_and(|(s, v, _)| s == script && v == value) || in_pool(crate::sitesvc::pool(node, p).into_iter().map(|(_, t)| t).collect());
+        return crate::arcsvc::coin_and_tx(op).map(|(s, v, _)| (s, v));
     }
-    node.chain.coin(p, op).ok().flatten().is_some_and(|c| c.script == script && c.value == value) || in_pool(crate::sitesvc::pool(node, p).into_iter().map(|(_, t)| t).collect())
+    node.chain.coin(p, op).ok().flatten().map(|c| (c.script, c.value))
 }
+
+/// Whether this arcade can say which coins of `p` are unspent: its home chain, one it keeps, or one it borrows.
+fn reads(node: &Node, p: &ChainParams) -> bool {
+    p.key == node.ledger_home().key || crate::chains::kept(node, p) || crate::borrow::is_borrowed(p.key) || crate::arcsvc::own(p)
+}
+
+/// What the card says of the coin of input `i`, asked for as one of the chain `name`: green, unspent there; yellow, an
+/// output of `prev`, a transaction not there yet that can only be one of that chain, since everything it spends is an
+/// unspent coin in a block there, and nowhere else (`coin`), paying `mine`. Any other coin, and one that is a coin of another chain (`elsewhere`), is
+/// refused.
+fn coin_level(i: usize, name: &str, elsewhere: Option<&str>, there: bool, prev: Option<&arcade_chain::Tx>, mine: &[u8], coin: impl Fn(&arcade_chain::OutPoint) -> Option<(Vec<u8>, u64)>) -> Result<&'static str, String> {
+    if let Some(c) = elsewhere {
+        return Err(format!("input {i} is a coin of {c}, and the site asked for a {name} signature: not signed"));
+    }
+    if there {
+        return Ok("green");
+    }
+    let to_be_sent = |t: &arcade_chain::Tx| !t.inputs.is_empty() && t.inputs.len() <= MOST_SPENT && t.inputs.iter().all(|x| coin(&x.prevout).is_some_and(|(s, _)| s == mine));
+    if prev.is_some_and(to_be_sent) {
+        return Ok("yellow");
+    }
+    Err(format!("input {i} isn't an unspent coin of {name} as this arcade sees it (spent, another chain's, or newer than its copy: try again when it has caught up)"))
+}
+
+/// Most coins such a transaction is looked up for.
+const MOST_SPENT: usize = 200;
 
 /// Most PSBTs one request may ask for together.
 const MOST_IN_BATCH: usize = 50;
@@ -687,36 +728,24 @@ fn psbt_preview(node: &Node, p: &Value, req: &Value, chain: &'static ChainParams
     let mine = arcade_ledger::address::p2pkh_script_for_address(chain, &paired_address(node, p, chain)?).ok_or("a broken pairing")?;
     let list = plan(&ps, req, &mine)?;
     // Every coin it signs must be this chain's: a transaction of another chain shown in this one's units would mislead
-    // (two chains on the same coin type share a key). Where this arcade keeps or borrows the chain it checks each coin
-    // is unspent there (green) and refuses one that isn't; the home chain is always checked, as before. Where it can't
-    // read the chain it refuses (review of PRs 108-116, 2026-12-07: a site could name a test chain nobody here reads
-    // while the PSBT spends a sibling chain's coins, held by the same key). Dogecoin keeps its old way for old sites:
-    // not read here, yellow on the card (it was never checked before); read here, a coin not found is red, not refused.
-    let home = node.ledger_home();
-    let readable = chain.key == home.key || crate::chains::kept(node, chain) || crate::borrow::is_borrowed(chain.key) || crate::arcsvc::own(chain);
-    if !readable && chain.key != DOGECOIN_MAIN.key {
+    // (chains on one coin type share a key, and a signature says nothing of the chain it is for). So a chain this
+    // arcade can't read is refused, Dogecoin too, and so is a coin that isn't an unspent one there, or that is one of
+    // another chain read here. The one coin that may not be there yet: an output of a transaction still to be sent
+    // that spends this wallet's own coins of this chain (a site has the next one signed before it sends the first).
+    if !reads(node, chain) {
         return Err(format!("this arcade doesn't keep or borrow {0}, so it can't check that the coins this asks you to sign are {0} coins (another chain's coins can be held by the same key): not signed. Install or borrow {0} in the Chains tab, then ask the site again.", chain.name));
     }
+    let others: Vec<&'static ChainParams> = arcade_chain::params::ALL_CHAINS.iter().copied().filter(|c| c.key != chain.key && reads(node, c)).collect();
     let mut checks: Vec<(usize, &'static str)> = Vec::new();
     for (i, _, _) in &list {
         let v = ps.input(*i);
         let (value, script) = v.coin.clone().ok_or(format!("input {i} doesn't carry its previous transaction"))?;
-        let level = if !readable {
-            "yellow"
-        } else if on_chain(node, chain, &v.prevout, &script, value) {
-            "green"
-        } else if chain.key == DOGECOIN_MAIN.key && chain.key != home.key {
-            "red"
-        } else {
-            return Err(format!("input {i} isn't an unspent coin of {} as this arcade sees it (spent, another chain's, or newer than its copy: try again when it has caught up)", chain.name));
-        };
-        checks.push((*i, level));
+        let elsewhere = others.iter().find(|c| in_blocks(node, c, &v.prevout, &script, value)).map(|c| c.name);
+        let there = on_chain(node, chain, &v.prevout, &script, value);
+        checks.push((*i, coin_level(*i, chain.name, elsewhere, there, ps.previous(*i).as_ref(), &mine, |op| coin_of(node, chain, op).filter(|(s, v)| !others.iter().any(|c| in_blocks(node, c, op, s, *v))))?));
     }
-    let site = p["host"].as_str().unwrap_or("the site");
-    let caution = if checks.iter().any(|(_, l)| *l == "red") {
-        json!({"level": "red", "note": format!("{} of the coins you sign isn't an unspent {} coin as this arcade sees it (spent, another chain's, or newer than its copy). Don't sign unless you know why.", checks.iter().filter(|(_, l)| *l == "red").count(), chain.name)})
-    } else if checks.iter().any(|(_, l)| *l == "yellow") {
-        json!({"level": "yellow", "note": format!("This arcade doesn't keep or borrow {}: it can't check that the coins you sign are unspent {} coins. Sign only if you trust {site}.", chain.name, chain.name)})
+    let caution = if checks.iter().any(|(_, l)| *l == "yellow") {
+        json!({"level": "yellow", "note": "This spends a transaction of yours that isn't on the network yet: it counts only once that one is sent."})
     } else {
         json!({"level": "green", "note": format!("Every coin you sign is an unspent {} coin here.", chain.name)})
     };
@@ -1114,9 +1143,50 @@ mod tests {
         one["type"] = json!("psbt");
         one["chain"] = json!("dgbtest");
         assert_eq!(preview(&t.node, &pairing, &one).unwrap_err(), e);
+        // The same of Dogecoin, which a request that names no chain means.
+        let mut unnamed = req(&b, None);
+        unnamed["type"] = json!("psbt");
+        let e = preview(&t.node, &json!({"host": "shop.example", "address": k.doge.2}), &{
+            let doge = psbt::p2pkh(&k.doge.1);
+            let prev = tx_bytes(&[([1u8; 32], 0, &[])], &[(500_000_000, doge.clone())]);
+            let id = arcade_chain::Tx::parse(&prev).unwrap().txid.0;
+            let mut b = b"psbt\xff".to_vec();
+            kv(&mut b, &[0x00], &tx_bytes(&[(id, 0, &[])], &[(490_000_000, doge)]));
+            b.push(0);
+            kv(&mut b, &[0x00], &prev);
+            b.push(0);
+            b.push(0);
+            unnamed["psbt"] = req(&b, None)["psbt"].clone();
+            unnamed
+        }).unwrap_err();
+        assert!(e.contains("doesn't keep or borrow Dogecoin"), "{e}");
         // The home chain is read here: the same PSBT gets as far as the coin check (the coin isn't one of its coins).
         let e = psbt_preview(&t.node, &pairing, &req(&b, None), t.p).unwrap_err();
         assert!(!e.contains("doesn't keep or borrow"), "{e}");
+    }
+
+    #[test]
+    fn a_coin_is_signed_only_as_one_of_the_chain_shown() {
+        use crate::sitesvc::tests::{p2pkh, tx};
+        use arcade_chain::{Hash256, OutPoint};
+        let mine = p2pkh(1);
+        let own = OutPoint { txid: Hash256([7; 32]), vout: 0 };
+        let coin = |op: &OutPoint| match op.txid.0[0] {
+            7 => Some((p2pkh(1), 900u64)),
+            8 => Some((p2pkh(2), 900)),
+            _ => None,
+        };
+        let level = |elsewhere: Option<&str>, there: bool, prev: Option<&arcade_chain::Tx>| coin_level(0, "Dogecoin", elsewhere, there, prev, &mine, coin);
+        assert_eq!(level(None, true, None), Ok("green"));
+        assert!(level(None, false, None).unwrap_err().contains("isn't an unspent coin of Dogecoin"));
+        // One of another chain: refused, whatever was said of it on this one.
+        assert!(level(Some("Litecoin"), true, None).unwrap_err().contains("is a coin of Litecoin"));
+        // A transaction still to be sent: only of this wallet's own coins of that chain.
+        let out = [(800u64, p2pkh(1))];
+        assert_eq!(level(None, false, Some(&tx(&[(own.txid, 0)], &out, 0))), Ok("yellow"));
+        assert!(level(None, false, Some(&tx(&[(own.txid, 0), (Hash256([9; 32]), 0)], &out, 0))).is_err(), "one it doesn't know");
+        assert!(level(None, false, Some(&tx(&[(Hash256([8; 32]), 0)], &out, 0))).is_err(), "someone else's");
+        assert!(level(None, false, Some(&tx(&[], &out, 0))).is_err(), "a coinbase");
     }
 
     #[test]
