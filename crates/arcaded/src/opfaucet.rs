@@ -111,7 +111,15 @@ fn kept_chains(node: &Node) -> Vec<&'static ChainParams> {
     all
 }
 
-/// `faucet.op_set {chain, on?, amount?, every?, per_day?, day_cap?, keep?, note?}` (Admin).
+/// Whether `faucet.op_set` with `req` may come over an API key: always for test coins; for coins with a price only what
+/// can't pay anyone more (turning the faucet off, its note).
+pub fn key_may_set(node: &Node, req: &Value) -> bool {
+    let p = req["chain"].as_str().and_then(|k| node.chain_params(k.trim()));
+    let given = |k: &str| req.get(k).is_some_and(|v| !v.is_null());
+    p.is_some_and(is_test) || !(given("on") && req["on"] != false || ["amount", "every", "per_day", "day_cap", "keep"].into_iter().any(given))
+}
+
+/// `faucet.op_set {chain, on?, amount?, every?, per_day?, day_cap?, keep?, note?}` (Admin; [`key_may_set`] over an API key).
 pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
     let key = req["chain"].as_str().map(str::trim).filter(|k| !k.is_empty()).ok_or("chain: which coin's faucet (dgbtest, doge, ...)")?;
     let p = node.chain_params(key).ok_or_else(|| format!("{key} is not installed here: a faucet pays from this arcade's own copy of the chain"))?;
