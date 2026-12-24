@@ -55,6 +55,12 @@ const SUB_LINK_BURST: f64 = 120.0;
 /// A window that stops polling for this long has left its rooms.
 const SEAT_LIFE: Duration = Duration::from_secs(30);
 const OUTQ_MAX: usize = 4000;
+/// And in bytes (a frame counts FRAME_COST beside its payload): a link that reads slowly holds no more than this here.
+const OUTQ_BYTES: usize = 8 << 20;
+const FRAME_COST: usize = 512;
+/// Room frames taken from one link, in bytes: 1 MB a second, 6 MB at once.
+const PUB_LINK_RATE: f64 = 1e6;
+const PUB_LINK_BURST: f64 = 6e6;
 const SHORT: usize = 8;
 
 use arcade_app::now as now_s;
@@ -128,6 +134,8 @@ struct St {
     /// room id -> origin -> (link it came in on, expires)
     routes: HashMap<String, HashMap<String, (String, u64)>>,
     outq: HashMap<String, VecDeque<Frame>>,
+    /// "origin:q" of somebody else's pub -> the arcades (short ids) a copy was passed on for: one each.
+    passed: HashMap<String, HashSet<String>>,
     locals: BTreeMap<String, LocalRoom>,
     sessions: HashMap<String, Session>,
     /// room -> origin -> member -> what we know
@@ -367,8 +375,10 @@ fn link_ids(node: &Node) -> Vec<String> {
 
 fn queue(st: &mut St, link: &str, f: Frame) {
     let q = st.outq.entry(link.to_string()).or_default();
-    if q.len() >= OUTQ_MAX {
-        q.pop_front();
+    let cost = |f: &Frame| f.blob.len() + FRAME_COST;
+    let mut held: usize = q.iter().map(cost).sum::<usize>() + cost(&f);
+    while !q.is_empty() && (q.len() >= OUTQ_MAX || held > OUTQ_BYTES) {
+        held -= q.pop_front().map_or(0, |old| cost(&old));
     }
     q.push_back(f);
 }
@@ -435,13 +445,16 @@ fn forward_pub(node: &Node, st: &mut St, h: &Value, blob: &[u8], came_from: Opti
     let only: Option<HashSet<String>> = h["d"].as_array().map(|d| d.iter().filter_map(|x| x.as_str().map(String::from)).collect());
     let live: HashSet<String> = link_ids(node).into_iter().collect();
     let mut by_hop: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Somebody else's: each arcade gets one copy from here, however many come in.
+    let key = came_from.map(|_| format!("{origin}:{}", h["q"]));
+    let mut passed = key.as_ref().and_then(|k| st.passed.remove(k)).unwrap_or_default();
     if let Some(r) = st.routes.get(&rid) {
         for (o, (hop, exp)) in r {
             if *exp < now || *o == origin || *o == me {
                 continue;
             }
             let short = o[..SHORT.min(o.len())].to_string();
-            if only.as_ref().is_some_and(|s| !s.contains(&short)) {
+            if only.as_ref().is_some_and(|s| !s.contains(&short)) || passed.contains(&short) {
                 continue;
             }
             for h in hops_for(st, o, hop, &live, came_from.is_none(), now) {
@@ -450,6 +463,10 @@ fn forward_pub(node: &Node, st: &mut St, h: &Value, blob: &[u8], came_from: Opti
                 }
             }
         }
+    }
+    if let Some(k) = key {
+        passed.extend(by_hop.values().flatten().cloned());
+        st.passed.insert(k, passed);
     }
     if came_from.is_none() {
         st.turn = st.turn.wrapping_add(1);
@@ -619,9 +636,13 @@ fn on_pub(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]) {
     }
     let mut fwd = h.clone();
     fwd["hops"] = json!(hops + 1);
+    if !allow_cost(st, format!("publink|{from}"), PUB_LINK_RATE, PUB_LINK_BURST, (blob.len() + FRAME_COST) as f64) {
+        return;
+    }
     if st.seen.contains_key(&key) {
-        // A copy already seen goes on only toward the arcades it names.
-        if h.get("d").is_some() && hops + 1 < MAX_HOPS {
+        // A copy already seen goes on only toward the arcades it names, and only as its origin signed it: the same
+        // origin and number over another room or payload is somebody else's.
+        if h.get("d").is_some() && hops + 1 < MAX_HOPS && verify(h, blob) {
             forward_pub(node, st, &fwd, blob, Some(from));
         }
         return;
@@ -867,6 +888,65 @@ fn a_way_that_only_repeats_subs_is_not_the_only_way() {
     assert!(!st.routes["room"].contains_key("far"));
 }
 
+/// A copy of a pub already seen is passed on only as it was signed, once for each arcade; a queue is capped in bytes.
+#[cfg(test)]
+#[test]
+fn copies_are_passed_on_as_signed_and_once() {
+    let t = crate::sitesvc::tests::setup();
+    let node = &t.node;
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[0x51; 32]);
+    let pubf = |q: u64, blob: &[u8]| {
+        let mut h = json!({"t": "pub", "r": "g/one", "o": hex::encode(sk.verifying_key().to_bytes()), "q": q, "m": "-", "k": "here", "hops": 0});
+        arcade_mesh::canon::sign_json(&sk, &mut h, STRIP, blob);
+        h
+    };
+    let mut st = St::default();
+    let (far, near) = ("fa".repeat(32), "ab".repeat(32));
+    let exp = now_s() + ROUTE_LIFE;
+    for room in ["g/one", "g/two"] {
+        st.routes.entry(room_id(room)).or_default().extend([(far.clone(), (far.clone(), exp)), (near.clone(), (near.clone(), exp))]);
+    }
+    for id in [&far, &near] {
+        crate::node::link_add(&node.links, "127.0.0.1:1", id, 0);
+    }
+    let q = now_us();
+    let mut h = pubf(q, b"[]");
+    let short = |s: &str| s[..SHORT].to_string();
+    let queued = |st: &St, id: &str| st.outq.get(id).map_or(0, |q| q.len());
+    h["d"] = json!([short(&near)]);
+    on_pub(node, &mut st, "link-a", &h, b"[]");
+    assert_eq!((queued(&st, &near), queued(&st, &far)), (1, 0));
+    // The same again: not a second time. For the other arcade: once.
+    on_pub(node, &mut st, "link-b", &h, b"[]");
+    h["d"] = json!([short(&near), short(&far)]);
+    for _ in 0..5 {
+        on_pub(node, &mut st, "link-b", &h, b"[]");
+    }
+    assert_eq!((queued(&st, &near), queued(&st, &far)), (1, 1));
+    // Under the same number, another payload or another room: nobody signed that.
+    let q2 = now_us();
+    let mut h = pubf(q2, b"[]");
+    h["d"] = json!(["nobody00"]);
+    on_pub(node, &mut st, "link-a", &h, b"[]");
+    h["d"] = json!([short(&near), short(&far)]);
+    on_pub(node, &mut st, "link-a", &h, &[b'x'; 50_000]);
+    let mut other = h.clone();
+    other["r"] = json!("g/two");
+    on_pub(node, &mut st, "link-a", &other, b"[]");
+    assert_eq!((queued(&st, &near), queued(&st, &far)), (1, 1));
+    on_pub(node, &mut st, "link-a", &h, b"[]");
+    assert_eq!((queued(&st, &near), queued(&st, &far)), (2, 2), "as signed it goes on");
+    // A link that never reads: its queue stays under the cap, the oldest going first.
+    for _ in 0..400 {
+        queue(&mut st, "slow", Frame { head: json!({"t": "pub"}), blob: vec![0; MAX_HERE] });
+    }
+    let held: usize = st.outq["slow"].iter().map(|f| f.blob.len() + FRAME_COST).sum();
+    assert!(held <= OUTQ_BYTES && held > OUTQ_BYTES - 2 * MAX_HERE, "{held}");
+    // One link's share of room frames.
+    let took = (0..400).filter(|_| allow_cost(&mut st, "publink|x".into(), PUB_LINK_RATE, PUB_LINK_BURST, MAX_HERE as f64)).count();
+    assert!((97..250).contains(&took), "{took}");
+}
+
 // ---------------- the beat ----------------
 
 pub fn run(node: Arc<Node>) {
@@ -931,6 +1011,8 @@ pub fn run(node: Arc<Node>) {
         }
         // Housekeeping.
         st.seen.retain(|_, at| now.saturating_sub(*at) < 180);
+        let St { passed, seen, .. } = &mut *st;
+        passed.retain(|k, _| seen.contains_key(k));
         st.heard.retain(|_, (_, at)| now.saturating_sub(*at) < 600);
         let St { heard, ways, proven, .. } = &mut *st;
         ways.retain(|o, _| heard.contains_key(o));
