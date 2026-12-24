@@ -77,6 +77,17 @@
     // Red only: what the problem is (other levels say it in the dot's tooltip).
     if (borrowed && bc.trust === "red" && bc.trust_note) { const w = document.createElement("div"); w.className = "bw"; w.textContent = bc.trust_note; info.append(w); }
     else if (bc.mismatch) { const w = document.createElement("div"); w.className = "bw"; w.textContent = bc.mismatch; info.append(w); }
+    // Arcades this person lets vouch alone for this coin's payments in swaps (said yes to on a swap's card): taken back here.
+    for (const id of bc.alone || []) {
+      const w = document.createElement("div"); w.className = "bl alone";
+      const t = document.createElement("span"); t.textContent = `You trust arcade ${id.slice(0, 16)}… to vouch alone for ${c.name} payments in swaps. `;
+      const b = document.createElement("button"); b.className = "linkish"; b.textContent = "Stop trusting it";
+      b.onclick = async () => {
+        b.disabled = true;
+        try { await api("borrow.trust", { chain: c.key, node: id, on: false }); bmsg(`That arcade can no longer vouch alone for ${c.name}.`); refresh(); } catch (e) { b.disabled = false; bmsg(e.message, true); }
+      };
+      w.append(t, b); info.append(w);
+    }
     const bal = document.createElement("div"); bal.className = "bb";
     // Not known (no lender answering, the coin scan not done...): grey "not known" and why, never a 0 (common.js).
     if (borrowed && balKnown(bc)) bal.textContent = coinAmt(bc.balance, c.key);

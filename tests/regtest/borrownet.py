@@ -35,6 +35,9 @@ def home(n):
     return os.path.join(WORK, n)
 
 
+CLAIM_BY = {}
+
+
 def call(n, cmd, **p):
     p["cmd"] = cmd
     s = socket.socket(socket.AF_UNIX)
@@ -43,6 +46,10 @@ def call(n, cmd, **p):
     s.sendall((json.dumps(p) + "\n").encode())
     r = json.loads(s.makefile().readline())
     s.close()
+    # A new wallet's addresses go on the chain before its first @handle: the claim waits for their block.
+    if cmd == "tag.claim" and str(r.get("error")).startswith("proofs_wait") and time.time() < CLAIM_BY.setdefault(n, time.time() + 180):
+        time.sleep(3)
+        return call(n, **p)
     if not r.get("ok"):
         raise RuntimeError(f"{n} {cmd}: {r.get('error')}")
     return r["result"]

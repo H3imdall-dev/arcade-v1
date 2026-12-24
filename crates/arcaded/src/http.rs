@@ -2056,7 +2056,7 @@ pub(crate) mod tests {
         assert_eq!(crate::arcblob::cache_limit(), before, "refused: unchanged");
         let a = ask(&t.node, &conf(), &post("/r/fog/cache", &format!(r#"{{"mb":{want}}}"#), &from_page));
         let id = serde_json::from_str::<Value>(a.split("\r\n\r\n").nth(1).unwrap()).unwrap()["id"].as_str().unwrap().to_string();
-        assert_eq!(crate::walletsvc::approve(&t.node, &id).unwrap()["status"], "sent");
+        assert_eq!(crate::walletsvc::approve(&t.node, &id, &json!(null)).unwrap()["status"], "sent");
         assert_eq!(crate::arcblob::cache_limit(), want << 20, "approved: set");
         let a = ask(&t.node, &conf(), &get(&format!("/r/fog/req/{id}"), &from_page));
         assert!(a.contains(r#""status":"sent""#), "{a}");

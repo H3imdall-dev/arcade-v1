@@ -237,7 +237,7 @@ pub(crate) fn money_depth(node: &Node, p: &ChainParams, txid: &Hash256) -> u32 {
     // here, every one of them checked by the chain's rules as it came (crate::borrow). Not a staked chain: a staked
     // block's stake can't be checked without the chain in full (confirmable_on).
     if lent(p) {
-        return if p.staked_from().is_some() { 0 } else { crate::borrow::depth(node, p, txid) };
+        return if p.staked_from().is_some() { 0 } else { crate::borrow::money_depth(node, p, txid) };
     }
     let Ok(Some((b, _))) = node.chain.tx_location(p, txid) else { return 0 };
     let Some((_, h, _)) = node.chain.block_at(p, b).ok().flatten() else { return 0 };
@@ -253,6 +253,12 @@ fn confirmable(node: &Node, leg: &Value) -> Result<(), String> {
     }
 }
 fn confirmable_on(node: &Node, p: &ChainParams) -> Result<(), String> {
+    // A chain only one arcade lends: this person decides first whether that arcade may vouch alone (borrow::trust_alone).
+    if lent(p) {
+        if let Some(one) = crate::borrow::only_holder(node, p) {
+            return Err(format!("{} Or trust that arcade for {}, and try again.", one["note"].as_str().unwrap_or(""), p.name));
+        }
+    }
     // A staked chain: each block's stake is checked here as it connects (arcade_chaindb::stake), which needs the chain
     // in full (its coins and stake modifiers); a borrower can't check one.
     if let Some(from) = p.staked_from() {
