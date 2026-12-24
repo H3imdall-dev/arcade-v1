@@ -1039,7 +1039,10 @@ fn main() {
         if !no_seeds {
             meshsvc::prune_peers(&node);
             // By the address each last linked on and by its name too (ARCADE #12: names are looked up on every dial).
-            for p in node.app.peers().unwrap_or_default() {
+            // In a random order: there may be more than there is room to dial.
+            let mut known = node.app.peers().unwrap_or_default();
+            meshsvc::shuffle(&mut known);
+            for p in known {
                 for a in meshsvc::peer_dials(&p) {
                     if !seeds.contains(&a) && !extra_peers.contains(&a) && !heard.iter().any(|(x, _)| *x == a) {
                         heard.push((a, if p.source == "chain" { "chain" } else { "gossip" }));

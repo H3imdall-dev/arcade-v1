@@ -34,6 +34,12 @@ pub const MAX_OUTBOUND: usize = 48; // the original's EVERYONE_MAX
 /// Of those, most dialing addresses we only heard of (other arcades' "addrs", announcements
 /// on chain, peers remembered from them): seeds and --peer always have room.
 const MAX_HEARD_DIALS: usize = 32;
+/// Of those, most to one host (an IPv4 address or an IPv6 /64), to one network (an IPv4 /16, an IPv6 /32), to the names
+/// of one domain, and to names in all: one server on many ports, or one wildcard domain, can't take them all.
+const HEARD_PER_HOST: usize = 2;
+const HEARD_PER_NET: usize = 8;
+const HEARD_PER_DOMAIN: usize = 8;
+const HEARD_NAMES: usize = 20;
 /// A heard address is dialed this many times in a row quickly; after that it is parked (its
 /// thread and slots freed) and tried again once every HEARD_RETRY, for up to HEARD_KEEP of
 /// failing, before it is let go (heard again, it starts over). Some networks refuse an IP
@@ -178,6 +184,82 @@ fn lookup_failed(err: &str) -> bool {
         .any(|m| e.contains(m))
 }
 
+/// What a heard dial is counted by: its host and network, or for a name its domain (its last two labels).
+#[derive(PartialEq)]
+enum Place {
+    Ip { host: String, net: String },
+    Name { domain: String },
+}
+
+fn place(addr: &str) -> Place {
+    let host = crate::refill::host_group(addr);
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        let o = v4.octets();
+        return Place::Ip { host, net: format!("{}.{}", o[0], o[1]) };
+    }
+    if let Some(v6) = host.strip_suffix("::/64") {
+        let net = v6.split(':').take(2).collect::<Vec<_>>().join(":");
+        return Place::Ip { host: host.clone(), net };
+    }
+    let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
+    Place::Name { domain: labels[labels.len().saturating_sub(2)..].join(".") }
+}
+
+/// Whether there is room for `addr` among the heard addresses being dialed.
+fn heard_room(dialing: &std::collections::BTreeSet<String>, addr: &str) -> bool {
+    if dialing.len() >= MAX_HEARD_DIALS {
+        return false;
+    }
+    let there: Vec<Place> = dialing.iter().map(|a| place(a)).collect();
+    let count = |f: &dyn Fn(&Place) -> bool| there.iter().filter(|p| f(p)).count();
+    match place(addr) {
+        Place::Ip { host, net } => {
+            count(&|p| matches!(p, Place::Ip { host: h, .. } if *h == host)) < HEARD_PER_HOST
+                && count(&|p| matches!(p, Place::Ip { net: n, .. } if *n == net)) < HEARD_PER_NET
+        }
+        Place::Name { domain } => {
+            count(&|p| matches!(p, Place::Name { domain: d } if *d == domain)) < HEARD_PER_DOMAIN
+                && count(&|p| matches!(p, Place::Name { .. })) < HEARD_NAMES
+        }
+    }
+}
+
+/// In no order anybody else can choose (the peer list comes sorted by node id, which its owner picks).
+pub fn shuffle<T>(v: &mut [T]) {
+    for i in (1..v.len()).rev() {
+        v.swap(i, (rand_core::RngCore::next_u64(&mut rand_core::OsRng) % (i as u64 + 1)) as usize);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn one_server_or_domain_cannot_take_the_heard_dials() {
+    let mut d = std::collections::BTreeSet::new();
+    let take = |d: &mut std::collections::BTreeSet<String>, all: Vec<String>| {
+        let before = d.len();
+        for a in all {
+            if heard_room(d, &a) {
+                d.insert(a);
+            }
+        }
+        d.len() - before
+    };
+    assert_eq!(take(&mut d, (0..64).map(|i| format!("51.15.0.1:{}", 20_000 + i)).collect()), HEARD_PER_HOST);
+    assert_eq!(take(&mut d, (0..64).map(|i| format!("[2a01:4f8:1:2::{:x}]:8421", i + 1)).collect()), HEARD_PER_HOST);
+    assert_eq!(take(&mut d, (2..64).map(|i| format!("51.15.{i}.9:8421")).collect()), HEARD_PER_NET - HEARD_PER_HOST);
+    assert_eq!(take(&mut d, (0..64).map(|i| format!("wss://n{i}.evil.example/mesh")).collect()), HEARD_PER_DOMAIN);
+    assert_eq!(take(&mut d, (0..64).map(|i| format!("n{i}.evil.example:{}", 8000 + i)).collect()), 0, "the same domain, however it is written");
+    // Other servers still get theirs.
+    assert_eq!(take(&mut d, (0..10).map(|i| format!("{}.7.7.7:8421", 60 + i)).collect()), 10);
+    assert!(d.len() <= MAX_HEARD_DIALS);
+    assert_eq!(take(&mut d, (0..64).map(|i| format!("{}.9.9.9:8421", 80 + i)).collect()), MAX_HEARD_DIALS - HEARD_PER_NET - HEARD_PER_HOST - HEARD_PER_DOMAIN - 10);
+    let mut v: Vec<u32> = (0..200).collect();
+    shuffle(&mut v);
+    assert_ne!(v, (0..200).collect::<Vec<_>>());
+    v.sort();
+    assert_eq!(v, (0..200).collect::<Vec<_>>());
+}
+
 /// Parked addresses due again at `at` (they stay parked until a dial links or gives up).
 fn due(at: u64) -> Vec<(String, &'static str)> {
     parked().iter().filter(|(_, x)| x.next <= at).map(|(a, x)| (a.clone(), x.src)).collect()
@@ -223,7 +305,8 @@ pub fn dial(node: &Arc<Node>, addr: String) {
 }
 
 /// Dial an address we heard of (`src`: "gossip" from another arcade, "chain" from an
-/// announcement): public addresses only, at most MAX_HEARD_DIALS at once; parked after
+/// announcement): public addresses only, at most MAX_HEARD_DIALS at once and few of them in one place (`heard_room`);
+/// parked after
 /// HEARD_TRIES failures in a row (see HEARD_RETRY).
 pub fn dial_heard(node: &Arc<Node>, addr: String, src: &'static str) {
     dial_heard_as(node, addr, src, false);
@@ -238,7 +321,8 @@ fn dial_heard_as(node: &Arc<Node>, addr: String, src: &'static str, redial: bool
     {
         let mut d = node.dialing.lock().unwrap();
         let mut h = heard_dials();
-        if d.contains(&addr) || d.len() >= MAX_OUTBOUND || h.len() >= MAX_HEARD_DIALS {
+        let room = if src == LAN { h.len() < MAX_HEARD_DIALS } else { heard_room(&h, &addr) };
+        if d.contains(&addr) || d.len() >= MAX_OUTBOUND || !room {
             return;
         }
         d.insert(addr.clone());
@@ -425,7 +509,8 @@ pub fn link_dropped(node: &Node, peer: &str, addr: &str) {
 
 /// What we share on every link: arcades we know and coin peers that work.
 fn share(node: &Node, link: &mut Link) -> Result<(), LinkError> {
-    let peers = node.app.peers().unwrap_or_default();
+    let mut peers = node.app.peers().unwrap_or_default();
+    shuffle(&mut peers);
     // Each arcade by the address it last linked on and, when that was a bare IP, by its name too: a network that
     // reaches only names can still find it (ARCADE #12).
     let a: Vec<Value> = peers
