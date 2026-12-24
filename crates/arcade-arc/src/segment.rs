@@ -65,6 +65,16 @@ pub fn family_at(net: &params::Net, family: u8, height: u64) -> bool {
         && (family != FAMILY_DUNES || params::dunes_listed(net, height))
 }
 
+/// Whether an ord segment of `chain` ending at `last` reaches the height its rows are packed from
+/// ([`arcade_chain::params::ord_packs_from`]) while the ARCADE block at `height` is still below the rules version they
+/// are listed from ([`arcade_chain::params::ord_packs_rules`]). An arcade with packs neither offers nor attests such a
+/// segment; the catalog still takes one from a release that knows no packs there (catalog::Catalog, `offer`).
+pub fn ord_rows_wait(net: &params::Net, chain: &str, family: u8, last: u64, height: u64) -> bool {
+    family == FAMILY_ORD
+        && arcade_chain::params::ord_packs_from(chain).is_some_and(|h| last >= h as u64)
+        && net.rules_at(height) < arcade_chain::params::ord_packs_rules(chain)
+}
+
 /// Is `chain` (V1.0's key) merge-mined: may its blocks carry AuxPoW (`Format::auxpow`)? Only these have a canonical
 /// form that differs from the bytes as the chain sends them (docs/ARC-ROOTS.md).
 pub fn merge_mined(chain: &str) -> bool {

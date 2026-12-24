@@ -909,12 +909,14 @@ pub fn round(node: &Node, net: &Net, reg: &Registry, weight: u64, height: u64, m
             if e.chain != p.key || e.family != family || cand.behind.contains(&me) {
                 continue;
             }
-            // A raw entry of a merge-mined chain's blocks from version 10 can't be confirmed any more.
-            if unit == UNIT_CANON && !cand.canon {
+            // One that can't be confirmed any more: a raw entry of a merge-mined chain's blocks from version 10, an ord
+            // entry from before its chain's packed rows were listed from version 12. Nor one with packed rows before
+            // they are listed (segment::ord_rows_wait).
+            if catalog.stale(cand, height) || segment::ord_rows_wait(net, p.key, family, e.last, height) {
                 continue;
             }
             // Never behind two entries for the same heights.
-            if catalog.all_waiting().any(|(_, o)| o.entry.chain == e.chain && o.entry.family == e.family && o.entry.first == e.first && o.behind.contains(&me) && (o.canon || unit != UNIT_CANON)) {
+            if catalog.all_waiting().any(|(_, o)| o.entry.chain == e.chain && o.entry.family == e.family && o.entry.first == e.first && o.behind.contains(&me) && !catalog.stale(o, height)) {
                 continue;
             }
             if root_of(node, p, listed_kind(family, cand.canon), e.first, e.last) == Some((e.bytes, e.root)) {
@@ -927,11 +929,18 @@ pub fn round(node: &Node, net: &Net, reg: &Registry, weight: u64, height: u64, m
         // one holds), offered as this arcade makes it.
         offer_replacements(node, net, reg, p, family, unit, &me, height);
         // Offer the next segment when nobody has.
-        if catalog.all_waiting().any(|(_, o)| o.entry.chain == p.key && o.entry.family == family && o.entry.first == next && (o.canon || unit != UNIT_CANON)) {
+        if catalog.all_waiting().any(|(_, o)| o.entry.chain == p.key && o.entry.family == family && o.entry.first == next && !catalog.stale(o, height)) {
             continue;
         }
-        let cut = if unit == UNIT_CANON { spans_from(p.chain_no, unit, catalog.segment_bytes(), next) } else { spans(p.chain_no, family, catalog.segment_bytes()) };
+        // An ord line with packs is cut on from its listed segments too: one listed before its packed rows were (rules
+        // version 12) keeps its heights when it is replaced, and those needn't be where a cut from block 0 ends.
+        let on = unit == UNIT_CANON || family == segment::FAMILY_ORD && arcade_chain::params::ord_packs_from(p.key).is_some();
+        let cut = if on { spans_from(p.chain_no, unit, catalog.segment_bytes(), next) } else { spans(p.chain_no, family, catalog.segment_bytes()) };
         let Some(span) = cut.into_iter().find(|s| s.first == next) else { continue };
+        // Packed rows wait for the rules version they are listed from.
+        if segment::ord_rows_wait(net, p.key, family, span.last, height) {
+            continue;
+        }
         let Some((bytes, root)) = root_of(node, p, unit, span.first, span.last) else { continue };
         let mut e = CatalogEntry { chain: p.key.to_string(), family, first: span.first, last: span.last, bytes, manifest: [0; 32], root, poster: me, sig: [0; 64] };
         e.sig = block::sign(&node.identity, &e.message(net));
@@ -946,7 +955,8 @@ pub fn round(node: &Node, net: &Net, reg: &Registry, weight: u64, height: u64, m
 const REPLACEMENTS_PER_ROUND: usize = 2;
 
 /// Rules version 10 (docs/ARC-ROOTS.md): for each listing of `family` of `p` that another entry of its heights may take
-/// the place of now (registry::Registry::may_supersede: a raw merge-mined one no one holds), the root of its heights
+/// the place of now (registry::Registry::may_supersede: a raw merge-mined one no one holds; from rules version 12 an ord
+/// one from before its chain's packed rows were listed), the root of its heights
 /// as this arcade makes it (in `unit`s: canonical for a merge-mined chain's blocks), offered when it differs and no
 /// entry for those heights waits (one that does is attested above when it is ours). Listings whose root comes out the
 /// same are remembered and not made again.
@@ -963,7 +973,7 @@ fn offer_replacements(node: &Node, net: &Net, reg: &Registry, p: &ChainParams, f
         if !reg.may_supersede(&l.id, height) || SAME.lock().unwrap().contains(&l.id) {
             continue;
         }
-        if catalog.all_waiting().any(|(_, o)| o.entry.chain == p.key && o.entry.family == family && o.entry.first == first && (o.canon || unit != UNIT_CANON)) {
+        if catalog.all_waiting().any(|(_, o)| o.entry.chain == p.key && o.entry.family == family && o.entry.first == first && !catalog.stale(o, height)) {
             continue;
         }
         // Ours waits for a block already.
@@ -980,7 +990,7 @@ fn offer_replacements(node: &Node, net: &Net, reg: &Registry, p: &ChainParams, f
         if add(Item::CatalogEntry(e)) {
             offered += 1;
             let form = if unit == UNIT_CANON { " in canonical form" } else { "" };
-            eprintln!("arc: {} {} {first}..={last}: its listing may be replaced (rules version 10); offered{form} as made here", p.name, family_name(family));
+            eprintln!("arc: {} {} {first}..={last}: its listing may be replaced; offered{form} as made here", p.name, family_name(family));
         }
     }
 }

@@ -206,9 +206,20 @@ its ord segments from the height until it does. The chains whose ord indexes are
 built start ahead of their tips, so nobody rebuilds anything.
 
 **The ARCADE chain lists them from rules version 12** (`params::rules_v12`,
-`arcade_chain::params::ord_packs_rules`; `RULES_KNOWN = 12`): the catalog refuses a chain's ord entry
-reaching its pack height until the version its packs came with is in force (9 for Dogecoin, 12 for
-the rest). Releases before this one know 11 at most and stop at version 12's first block.
+`arcade_chain::params::ord_packs_rules`; `RULES_KNOWN = 12`). Releases before this one know 11 at most
+and stop at version 12's first block. Until then they and this release share one chain, and they take an
+ord entry of these chains at any height, so this one takes it too (a refusal would split the chain
+between releases). What changes is what an arcade with packs does and what holds from version 12:
+
+- **Before version 12** it neither offers nor attests an ord segment that reaches a chain's pack height
+  (`segment::ord_rows_wait`).
+- **From version 12** an entry offered before it that reaches the pack height can't be confirmed any
+  more, and a listing of one gives way to an entry of the same heights offered since, whether or not
+  someone holds it: its rows may be one for each inscription, which no arcade with packs can make or
+  check. The same bytes may be offered again from then on. The line goes on from where its listed
+  segments end.
+
+Dogecoin's entries stay refused below version 9, as in every release.
 
 - **Testnet:** from ARCADE block **25,000** (`params::RULES_V12_HEIGHT`; the tip was 22,028 on
   2026-12-23, about five days ahead).

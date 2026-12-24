@@ -259,8 +259,9 @@ pub fn rules_v11(net: &Net, height: u64) -> bool {
 /// Whether rules version 12 applies to the block at `height` (ord packs on every chain, arcade_ledger::ordpack): ord
 /// segments of the chains `arcade_chain::params::ORD_PACKS_FROM` lists with Dogecoin (Litecoin, Bitcoin, Junkcoin,
 /// Pepecoin, DigiByte, the others and their testnets), from their pack heights, are listed from here
-/// (`arcade_chain::params::ord_packs_rules`); before it the catalog refuses them, as an arcade that doesn't know packs
-/// on that chain would. The testnet: from [`RULES_V12_HEIGHT`]. Mainnet: not scheduled.
+/// (`arcade_chain::params::ord_packs_rules`). Before it an arcade with packs offers none (`segment::ord_rows_wait`), but
+/// the catalog still takes the entry of a release that knows no packs there, as that release does; from here such a
+/// listing gives way to one offered since. The testnet: from [`RULES_V12_HEIGHT`]. Mainnet: not scheduled.
 pub fn rules_v12(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= 12
 }
