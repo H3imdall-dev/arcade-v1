@@ -738,6 +738,8 @@ struct Pick {
     hosts: usize,
     /// Some host named another block.
     split: bool,
+    /// How many hosts named another.
+    others: usize,
 }
 
 impl Agreement {
@@ -756,7 +758,7 @@ impl Agreement {
         let top = by.iter().map(|x| x.1.len()).max()?;
         let tied: Vec<Hash256> = by.iter().filter(|x| x.1.len() == top).map(|x| x.0).collect();
         let hash = current.filter(|c| tied.contains(c)).unwrap_or(tied[0]);
-        Some(Pick { height: self.height, hash, hosts: top, split: by.len() > 1 })
+        Some(Pick { height: self.height, hash, hosts: top, split: by.len() > 1, others: by.iter().filter(|x| x.0 != hash).map(|x| x.1.len()).sum() })
     }
 }
 
@@ -842,6 +844,7 @@ fn agree_now(node: &Node, p: &ChainParams) -> Result<Agreement, String> {
 //   cheap_from, ok_run        the first block far easier than the reference, and the blocks in
 //                             a row since that met it
 //   split_seen, split_note    when hosts last named different blocks, and where
+//   split_money               when that last left no clear answer for the block kept here (money waits)
 //   tips_seen, tips_note      when lenders' tips were last far apart
 
 fn trust_rec(node: &Node, key: &str) -> Value {
@@ -883,6 +886,11 @@ fn trust_block(rec: &mut Value, height: u32, cheap: bool) -> bool {
 fn trust_compared(rec: &mut Value, pk: &Pick, ours: Option<Hash256>, name: &str, at: u64) -> bool {
     if pk.split || ours.is_some_and(|o| o != pk.hash) {
         rec["split_seen"] = json!(at);
+        // Money waits too, unless two hosts or more, and more than say otherwise, name the block kept here: one lender
+        // that says something else turns the light red but can't stop payments.
+        if ours != Some(pk.hash) || pk.hosts < AGREE || pk.hosts <= pk.others {
+            rec["split_money"] = json!(at);
+        }
         rec["split_note"] = json!(if pk.split {
             format!("Lenders of {name} name different blocks at height {}.", pk.height)
         } else {
@@ -1277,7 +1285,7 @@ fn proven_blocks(min: U256, usual: &[U256], above: &[U256]) -> u32 {
 /// The highest block that counts for money by the chain's colour record: none while lenders name different blocks, and
 /// none from a far easier block on.
 fn counts_to(rec: &Value, tip: u32, now: u64) -> Option<u32> {
-    if rec["split_seen"].as_u64().is_some_and(|t| now < t + RED_HOLD) {
+    if rec["split_money"].as_u64().is_some_and(|t| now < t + RED_HOLD) {
         return None;
     }
     match rec["cheap_from"].as_u64() {
@@ -4691,8 +4699,23 @@ mod tests {
         let now = 10_000;
         assert_eq!(super::counts_to(&json!({}), 50, now), Some(50));
         assert_eq!(super::counts_to(&json!({"cheap_from": 40}), 50, now), Some(39));
-        assert_eq!(super::counts_to(&json!({"split_seen": now - 1}), 50, now), None);
-        assert_eq!(super::counts_to(&json!({"split_seen": now - RED_HOLD}), 50, now), Some(50));
+        assert_eq!(super::counts_to(&json!({"split_money": now - 1}), 50, now), None);
+        assert_eq!(super::counts_to(&json!({"split_money": now - RED_HOLD}), 50, now), Some(50));
+        // One lender that names another block doesn't stop payments the others confirm; a tie, a lone lender against
+        // another, or most hosts against the block kept here do.
+        let ask = |a: &[(&str, u8)], ours: Option<u8>| {
+            let ag = super::Agreement { height: 9, at: now, answers: a.iter().map(|(h, x)| (h.to_string(), Hash256([*x; 32]))).collect() };
+            let ours = ours.map(|x| Hash256([x; 32]));
+            let mut rec = json!({});
+            super::trust_compared(&mut rec, &ag.pick(ours).unwrap(), ours, "Dogecoin", now);
+            assert_eq!(rec["split_seen"].as_u64(), Some(now), "shown in every case");
+            super::counts_to(&rec, 50, now)
+        };
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2)], Some(1)), Some(50));
+        assert_eq!(ask(&[("a", 1), ("x", 2)], Some(1)), None);
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2), ("y", 2)], Some(1)), None);
+        assert_eq!(ask(&[("a", 2), ("b", 2), ("x", 1)], Some(1)), None);
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2)], None), None, "nothing kept here at that block to compare");
     }
 
     #[test]
