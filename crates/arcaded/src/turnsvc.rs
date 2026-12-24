@@ -772,14 +772,19 @@ fn to_peer(t: &mut Turn, client: SocketAddr, data: &[u8], peer: SocketAddrV4) {
 // ---------------------------------------------------------------- logins for players
 
 /// Media passed on for other arcades (fastlane.rs, app windows' pictures and sound): allowed
-/// while the relay is on and under its month's limit, and counted in it (and in the total rate).
-pub fn charge(bytes: usize) -> bool {
+/// while the relay is on and under its month's limit, and counted in it (and in the total rate). `host`, where the link
+/// it came on is from, has the share a lent login's has (HOST_SHARE, HOST_RATE).
+pub fn charge(bytes: usize, host: &str) -> bool {
     let mut g = st().lock().unwrap();
     let Some(t) = g.as_mut() else { return false };
     t.new_month();
-    if t.over_limit() || !t.total.take(bytes) {
+    if t.host_rate.len() > HOSTS_KEPT {
+        t.host_rate.clear();
+    }
+    if t.over_limit() || t.host_over(host) || !t.host_rate.entry(host.into()).or_insert_with(|| Bucket::new(HOST_RATE)).take(bytes) || !t.total.take(bytes) {
         return false;
     }
+    *t.host_bytes.entry(host.into()).or_default() += bytes as u64;
     t.bytes += bytes as u64;
     if t.saved_at.elapsed() > SAVE_EVERY {
         t.save();
