@@ -59,7 +59,7 @@
   }
   // Only one arcade holds a swap's chain: install it (the safest), trust that arcade for it, or don't swap.
   function holderCard(from, o) {
-    const title = `Only one arcade holds ${o.name}`;
+    const title = o.arcades > 1 ? `${o.name} rests on one arcade's word` : `Only one arcade holds ${o.name}`;
     cardState(title);
     return new Promise((resolve) => {
       const ov = document.createElement("div"); ov.className = "ov";

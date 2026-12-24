@@ -162,7 +162,7 @@ pub fn trust_alone(node: &Node, key: &str, id: &str, on: bool) -> R {
     Ok(json!({"chain": p.key, "alone": trusted_alone(node, p.key)}))
 }
 
-/// Whether money may rest on the lender hosts there are now (one lender on each: [`one_per_host`]): two or more, whose
+/// Whether money may rest on the lender hosts there are now (one lender on each: [`answering`]): two or more, whose
 /// words are compared ([`backed`]), or one arcade that this person lets vouch alone.
 fn may_rest(hosts: &[(String, String)], may_alone: impl Fn(&str) -> bool) -> bool {
     match hosts {
@@ -172,25 +172,47 @@ fn may_rest(hosts: &[(String, String)], may_alone: impl Fn(&str) -> bool) -> boo
     }
 }
 
+/// Who a borrowed chain rests on, for a card: `who` speaks for its host, which `n` arcades count as.
+fn held_by(name: &str, who: &str, n: usize) -> String {
+    match n {
+        0 | 1 => format!("Only one arcade ({who}) holds {name} right now."),
+        n => format!("{n} arcades hold {name} right now, but all of them are reached in one place, so they may be one person's. This rests on one of them ({who})."),
+    }
+}
+
 /// The one arcade a borrowed chain rests on, when nobody else lends it and this person hasn't let it vouch alone:
 /// {chain, name, node, tag, note}. What a card shows before a swap there. None: nothing to warn about.
 pub fn only_holder(node: &Node, p: &ChainParams) -> Option<Value> {
     if !is_borrowed(p.key) || crate::arcborrow::is(p) {
         return None;
     }
-    let [(l, _)] = &one_per_host(node, p)[..] else { return None };
-    if lender_key(l).is_none() {
-        // Not dialled yet: its key is known once it answered.
-        let _ = call(node, l, p, json!([["getblockcount", []]]));
+    let listed = one_per_host(node, p);
+    if answering(node, p).len() < AGREE {
+        // Those not dialled yet: whether they are there, and their keys, is known once they answered.
+        std::thread::scope(|s| {
+            for (l, _) in listed.iter().filter(|x| lender_key(&x.0).is_none()) {
+                s.spawn(move || call(node, l, p, json!([["getblockcount", []]])));
+            }
+        });
     }
+    let there = answering(node, p);
+    let (l, host) = match &there[..] {
+        [] => listed.first()?,
+        [one] => one,
+        _ => return None,
+    };
     let id = lender_key(l);
     if id.as_ref().is_some_and(|k| trusted_alone(node, p.key).contains(k)) {
         return None;
     }
     let tag = id.as_deref().and_then(crate::handlegate::proven);
     let who = tag.as_ref().map(|t| format!("@{t}")).or(id.as_ref().map(|k| format!("arcade {}", &k[..16]))).unwrap_or("one arcade".into());
-    Some(json!({"chain": p.key, "name": p.name, "node": id, "tag": tag,
-        "note": format!("Only one arcade ({who}) holds {} right now. If it is wrong about a payment, you could lose what you put into this swap. For the most security, install {} on this computer first.", p.name, p.name)}))
+    // Others that count as the same host (reached through one relay, or beside one another): they may be one person's.
+    let ids = dial_ids(node, p);
+    let beside: BTreeSet<String> = lender_host_list(node, p, &all_lenders(node, p)).into_iter().filter(|x| x.1 == *host && lender_key(&x.0).is_some())
+        .map(|(l, _)| crate::crvia::peer_of(&l).map(String::from).or_else(|| ids.get(&l).cloned()).unwrap_or(l)).collect();
+    Some(json!({"chain": p.key, "name": p.name, "node": id, "tag": tag, "arcades": beside.len(),
+        "note": format!("{} If it is wrong about a payment, you could lose what you put into this swap. For the most security, install {} on this computer first.", held_by(p.name, &who, beside.len()), p.name)}))
 }
 
 // ---------------- the wallet's scripts ----------------
@@ -754,25 +776,47 @@ fn bucket(addr: &str) -> Option<String> {
     ip.map(ip_bucket)
 }
 
+/// The arcade behind each address offered for a chain: the key it proved when dialled; until then, one that offers it
+/// (rather one linked directly: through a relay, the address is only what the relay said).
+fn dial_ids(node: &Node, p: &ChainParams) -> BTreeMap<String, String> {
+    let mut ids: BTreeMap<String, String> = BTreeMap::new();
+    for (id, addr, _, _) in node.offers_for(p.key) {
+        if !ids.contains_key(&addr) || crate::relaysvc::relay_of(&id).is_none() {
+            ids.insert(addr, id);
+        }
+    }
+    let proved = ST.proved.lock().unwrap();
+    for (addr, id) in ids.iter_mut() {
+        if let Some(k) = proved.get(addr) {
+            *id = k.clone();
+        }
+    }
+    ids
+}
+
 /// Lenders with the host each counts as: one over its mesh link by the remote address of that
 /// link, one dialled directly by the address it is dialled at. An arcade offered both ways
 /// counts as one host (the first listed); a lender with no address is left out. One linked through
-/// a relay counts as that relay's host: the address it has here is only what the relay said.
+/// a relay counts as that relay's host, with the relay's own lending: they may all be one person's.
 fn lender_host_list(node: &Node, p: &ChainParams, ls: &[String]) -> Vec<(String, String)> {
-    let ids: BTreeMap<String, String> = node.offers_for(p.key).into_iter().map(|(id, addr, _, _)| (addr, id)).collect();
+    let ids = dial_ids(node, p);
+    let proved = |l: &str| ST.proved.lock().unwrap().contains_key(l);
     let links: Vec<(String, String)> = node.links.lock().unwrap().values().map(|x| (x.node_id.clone(), x.addr.clone())).collect();
+    // Where a link ends: for one over UDP, where it sends now.
+    let far = |id: &str| links.iter().find(|x| x.0 == id).map(|x| crate::udpsvc::far_end(id).map_or_else(|| x.1.clone(), |a| a.to_string()));
     let mut of_node: BTreeMap<String, String> = BTreeMap::new();
     let mut out = Vec::new();
     for l in ls {
         let (id, addr) = match crate::crvia::peer_of(l) {
-            Some(id) => match links.iter().find(|x| x.0 == id) {
-                Some(x) => (Some(id.to_string()), crate::udpsvc::far_end(id).map_or_else(|| x.1.clone(), |a| a.to_string())),
+            Some(id) => match far(id) {
+                Some(a) => (Some(id.to_string()), a),
                 None => continue,
             },
             None => (ids.get(l).cloned(), l.clone()),
         };
-        let host = match id.as_deref().and_then(crate::relaysvc::relay_of) {
-            Some(relay) => links.iter().find(|x| x.0 == relay).and_then(|x| bucket(&x.1)).unwrap_or_else(|| format!("relay {relay}")),
+        // (An address that answered when dialled is reached without a relay.)
+        let host = match id.as_deref().filter(|_| !proved(l)).and_then(crate::relaysvc::relay_of) {
+            Some(relay) => far(&relay).and_then(|a| bucket(&a)).unwrap_or_else(|| format!("relay {relay}")),
             None => match bucket(&addr) {
                 Some(host) => host,
                 None => continue,
@@ -798,13 +842,21 @@ fn one_per_host(node: &Node, p: &ChainParams) -> Vec<(String, String)> {
     lender_host_list(node, p, &all_lenders(node, p)).into_iter().filter(|x| seen.insert(x.1.clone())).take(AGREE_ASK).collect()
 }
 
+/// [`one_per_host`] of the lenders known to be there: linked now, or answered where they are dialled. An offer is only
+/// a claim: one arcade could put up a second that never says anything.
+fn answering(node: &Node, p: &ChainParams) -> Vec<(String, String)> {
+    let ls: Vec<String> = all_lenders(node, p).into_iter().filter(|l| lender_key(l).is_some()).collect();
+    let mut seen = BTreeSet::new();
+    lender_host_list(node, p, &ls).into_iter().filter(|x| seen.insert(x.1.clone())).take(AGREE_ASK).collect()
+}
+
 /// What lenders named as the block at `height` (asked at `at`): (host, hash) per lender that
 /// answered.
 #[derive(Debug, Clone)]
 struct Agreement {
     height: u32,
     at: u64,
-    /// Hosts asked that said how far they are.
+    /// Hosts that answered anything: how far they are, or the block.
     asked: usize,
     answers: Vec<(String, Hash256)>,
 }
@@ -877,6 +929,12 @@ fn named_at(node: &Node, p: &ChainParams, ls: &[(String, String)], heights: &[u3
     out
 }
 
+/// Hosts that told their tip or named a block. (One that names a block but keeps its tip to itself counts too: else a
+/// few of those lower what a majority is.)
+fn answered(tips: &[(String, u32)], named: &[(String, Hash256)]) -> usize {
+    tips.iter().map(|x| &x.0).chain(named.iter().map(|x| &x.0)).collect::<BTreeSet<_>>().len()
+}
+
 /// Ask one lender on each host (up to AGREE_ASK hosts) for the block at `height`, or, with None,
 /// at the height `agree_height` picks from their tips.
 fn agree(node: &Node, p: &ChainParams, height: Option<u32>) -> Result<Agreement, String> {
@@ -884,7 +942,7 @@ fn agree(node: &Node, p: &ChainParams, height: Option<u32>) -> Result<Agreement,
     if ls.is_empty() {
         return Err(format!("no arcade on the mesh lends {} right now", p.name));
     }
-    let mut asked = ls.len();
+    let mut told = None;
     let height = match height {
         Some(h) => h,
         None => {
@@ -895,12 +953,13 @@ fn agree(node: &Node, p: &ChainParams, height: Option<u32>) -> Result<Agreement,
                     tips.push((host.clone(), t as u32));
                 }
             }
-            asked = tips.len();
-            agree_height(&tips).ok_or_else(|| format!("no lender of {} told its tip", p.name))?
+            let h = agree_height(&tips).ok_or_else(|| format!("no lender of {} told its tip", p.name))?;
+            told = Some(tips);
+            h
         }
     };
     let a = named_at(node, p, &ls, &[height]).remove(&height).ok_or_else(|| "no answer".to_string())?;
-    Ok(Agreement { asked, ..a })
+    Ok(Agreement { asked: told.map_or(ls.len(), |t| answered(&t, &a.answers)), ..a })
 }
 
 /// What lenders named a few blocks under their tips (`agree`), asked at most once per
@@ -4048,7 +4107,7 @@ pub fn money_depth(node: &Node, p: &ChainParams, txid: &Hash256) -> u32 {
             // One arcade's word alone counts only with this person's say (its card: `only_holder`), also when it was not
             // the only one as the swap began.
             let trusted = trusted_alone(node, p.key);
-            if !crate::arcborrow::is(p) && !may_rest(&one_per_host(node, p), |l| lender_key(l).is_some_and(|k| trusted.contains(&k))) {
+            if !crate::arcborrow::is(p) && !may_rest(&answering(node, p), |l| lender_key(l).is_some_and(|k| trusted.contains(&k))) {
                 say_alone(node, p);
                 return 0;
             }
@@ -4662,6 +4721,12 @@ mod tests {
     }
 
     #[test]
+    fn a_card_says_how_many_hold_a_chain() {
+        assert!(super::held_by("Dogecoin", "@leek", 1).starts_with("Only one arcade (@leek) holds Dogecoin"));
+        assert!(super::held_by("Dogecoin", "@leek", 3).starts_with("3 arcades hold Dogecoin right now, but all"));
+    }
+
+    #[test]
     fn relayed_lenders_count_as_their_relays_host() {
         let t = crate::sitesvc::tests::setup();
         let id = |n: u8| hex::encode([n; 32]);
@@ -4677,6 +4742,23 @@ mod tests {
         let ls: Vec<String> = [0xe1, 0xe2, 0xe3].map(|n| crate::crvia::name(&id(n))).to_vec();
         let hosts: Vec<String> = super::lender_host_list(&t.node, t.node.params, &ls).into_iter().map(|x| x.1).collect();
         assert_eq!(hosts, ["203.0.113.0/24", "203.0.113.0/24", "198.51.100.0/24"], "whatever addresses the relay gave them");
+        // An address counts where it is, also when one behind the relay says it is its own.
+        let p = t.node.params;
+        let offer = |n: u8, addr: &str, tip: u64| {
+            t.node.offers.lock().unwrap().insert(id(n), crate::node::Offer { addr: addr.into(), at: arcade_app::now(), cr: [(p.net.to_string(), tip)].into(), ..Default::default() });
+        };
+        offer(0xe4, "192.0.2.77:8421", 500);
+        offer(0xe1, "192.0.2.77:8421", 400);
+        offer(0xe2, "192.0.2.200:8421", 400);
+        let at = |a: &str| super::lender_host_list(&t.node, p, &[a.to_string()]).remove(0).1;
+        assert_eq!(at("192.0.2.77:8421"), "192.0.2.0/24", "a direct one offers it too");
+        assert_eq!(at("192.0.2.200:8421"), "203.0.113.0/24", "only the relay's word so far");
+        super::ST.proved.lock().unwrap().insert("192.0.2.200:8421".into(), id(0xe2));
+        assert_eq!(at("192.0.2.200:8421"), "192.0.2.0/24", "it answered there");
+        // What never answered is no second arcade for money.
+        let there = |a: &str| super::answering(&t.node, p).iter().any(|x| x.0 == a);
+        assert!(there("192.0.2.200:8421") && !there("192.0.2.77:8421"));
+        super::ST.proved.lock().unwrap().remove("192.0.2.200:8421");
     }
 
     #[test]
@@ -4688,6 +4770,9 @@ mod tests {
         assert_eq!(agree_height(&far(2)), Some(1_000_000 - FLOOR_DEPTH), "two far ones beside three");
         assert_eq!(agree_height(&far(3)), Some(1_000_000 - FLOOR_DEPTH), "nor as many as the others");
         assert_eq!(agree_height(&[]), None);
+        // Nor do some that name a block without a tip: two of four hosts are no majority.
+        let named: Vec<(String, Hash256)> = ["quiet 1", "quiet 2", "here 0", "here 1"].map(|h| (h.to_string(), hash(1))).to_vec();
+        assert_eq!(super::answered(&far(0)[..2], &named), 4);
         assert_eq!(agree_height(&[("203.0.113.5".to_string(), 3)]), Some(0));
     }
 
