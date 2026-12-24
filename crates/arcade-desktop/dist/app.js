@@ -1924,8 +1924,9 @@ function aidPsbtLines(r, unit, inBatch) {
   if (r.label) body.push(h("div", { class: "aid-sub" }, `The site calls it: “${r.label}”`));
   const net = Number(r.to_you || 0) - Number(r.from_you || 0);
   body.push(h("div", {}, `Spends ${amt(r.from_you)} of your coins; ${amt(r.to_you)} comes back to you; fee ${r.fee == null ? "unknown (not every coin's transaction is given)" : amt(r.fee)}. You ${net < 0 ? "pay " + amt(-net) : "receive " + amt(net)} in all.`));
+  if (r.listing) body.push(h("div", { class: "aid-sub" }, "The fee is up to whoever completes it."));
   if (r.inscriptions) body.push(h("div", { class: "msg bad" }, `${r.inscriptions} of the coins you sign carries an inscription (or no arcade could tell it doesn't). Only go on if this is meant to move or list it: a name or Doginal sent by mistake can't be taken back.`));
-  const rows = r.outputs.map((o) => h("tr", {}, h("td", {}, String(o.index)), h("td", { class: "mono" }, o.to + (o.mine ? " (you)" : "")), h("td", { class: "num" }, amt(o.value))));
+  const rows = r.outputs.map((o) => h("tr", {}, h("td", {}, String(o.index)), h("td", { class: "mono" }, o.to + (o.mine ? " (you)" : "") + (o.held === false ? " (can be changed)" : "")), h("td", { class: "num" }, amt(o.value))));
   body.push(h("table", { class: "aid-outs" }, h("thead", {}, h("tr", {}, h("th", {}, "#"), h("th", {}, "Pays to"), h("th", { class: "num" }, "Amount"))), h("tbody", {}, rows)));
   const signs = r.inputs.filter((i) => i.sign).map((i) => `#${i.index} ${amt(i.value)} (${i.hash_type})`).join(", ");
   body.push(h("div", { class: "aid-sub" }, `Signs your coin${r.inputs.filter((i) => i.sign).length === 1 ? "" : "s"} ${signs}.${r.finalize ? "" : " The site finishes the transaction."}`));
@@ -1950,13 +1951,17 @@ function aidCard(r) {
     body.push(...aidCaution(r.caution));
     const net = Number(r.to_you || 0) - Number(r.from_you || 0);
     body.push(h("div", {}, `${r.items.length} transactions, signed together with one yes. In all: spends ${amt(r.from_you)} of your coins; ${amt(r.to_you)} comes back to you; fees ${r.fee == null ? "unknown" : amt(r.fee)}. You ${net < 0 ? "pay " + amt(-net) : "receive " + amt(net)} in all.`));
+    if (Number(r.alone || 0) > Math.max(0, -net)) body.push(h("div", { class: "msg caution red bad", role: "alert" }, `⚠ Each of these stands on its own: the site can use some and leave the others out. If it uses only the ones that cost you, you pay ${amt(r.alone)}.`));
     if (r.inscriptions) body.push(h("div", { class: "msg bad" }, `${r.inscriptions} of the coins you sign carry an inscription. Only go on if these are meant to move or be listed.`));
     r.items.forEach((it, n) => body.push(h("details", { class: "aid-item" }, h("summary", {}, `${n + 1}. ${it.label || "Transaction " + (n + 1)}${it.inscriptions ? " · inscription" : ""}`), aidPsbtLines(it, r.unit, true))));
   } else {
     body.push(...aidPsbtLines(r, r.unit));
   }
   const out = h("p", { class: "msg" });
+  // The panel opens by itself when a site asks: a click already on its way isn't an answer to it.
+  let quiet = performance.now() + 1000;
   const go = (ok) => async (ev) => {
+    if (ok && performance.now() < quiet) { quiet = performance.now() + 1000; return; }
     ev.target.disabled = true;
     try { await api("id.sign_decide", { id: r.id, ok }); msg(out, ok ? "Signed and sent to the site." : "Refused: the site was told no.", ok ? "ok" : ""); setTimeout(aidPending, 1500); }
     catch (e) { msg(out, e.message, "bad"); ev.target.disabled = false; }

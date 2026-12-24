@@ -8,30 +8,36 @@ const TXID = "ab".repeat(32);
 
 // One app window; `tipTo` is what feed.tip_to answers (a function may throw). Returns what happened.
 async function run(msg, tipTo) {
-  const calls = [], cards = [], replies = [];
+  const calls = [], cards = [], replies = [], told = [];
+  let clock = 5000;
   const mkEl = (tag) => ({ tag, children: [], style: {}, textContent: "", className: "",
-    append(...c) { this.children.push(...c); }, remove() {}, focus() {}, setAttribute() {}, addEventListener() {} });
+    append(...c) { this.children.push(...c); }, remove() { this.removed = true; }, focus() {}, setAttribute() {}, addEventListener() {} });
   const text = (e) => (typeof e === "string" ? e : [e.textContent, ...e.children.map(text)].filter(Boolean).join(" | "));
-  const frameWin = { postMessage: (b) => { if (b && b.seq !== undefined) replies.push(b); } };
+  const frameWin = { postMessage: (b) => { if (b && b.seq !== undefined) replies.push(b); if (b && b.arcade === "app" && b.card) told.push(b.card); } };
   const app = mkEl("iframe"); app.contentWindow = frameWin;
-  const handlers = {};
+  const handlers = {}, early = [];
   const document = { title: "", hidden: false, getElementById: (i) => (i === "app" ? app : mkEl("div")), createElement: mkEl,
-    body: { append(ov) { const box = ov.children[0]; cards.push(text(box)); const btns = box.children[box.children.length - 1]; setTimeout(() => btns.children[1].onclick(), 0); } },
+    body: { append(ov) { const box = ov.children[0]; cards.push(text(box)); const btns = box.children[box.children.length - 1]; 
+      // Yes at once (a key or click meant for the app) is no answer; after a quiet second it is.
+      setTimeout(() => { const y = btns.children[1]; y.onclick(); early.push(!!ov.removed); clock += 1001; y.onclick(); }, 0); } },
     addEventListener() {} };
   const api = async (cmd, body) => {
     calls.push([cmd, body]);
-    if (cmd === "apps.perms") return { feed: true };
+    if (cmd === "apps.perms") return { feed: true, wallet: true };
     if (cmd === "chains.list") return { chains: [{ key: "arctest", home: true }] };
     if (cmd === "feed.tip_to") return tipTo();
+    if (cmd === "inscribe.estimate") return { fee: 1, locked: 1 };
     if (cmd === "feed.act") return { txid: "00".repeat(32), fee: 1 };
     return {};
   };
   const any = () => new Proxy(function () {}, { get: (t, k) => (k === "then" ? undefined : any()), apply: () => any() });
   const window = new Proxy({ addEventListener: (k, f) => { handlers[k] = f; }, open() {} }, { get: (t, k) => (k in t ? t[k] : any()), set: (t, k, v) => ((t[k] = v), true) });
-  const ctx = { window, document, api, IN_BROWSER: false, homeCoins: (v) => v, URLSearchParams, console, setTimeout, setInterval: () => 0, Date, Promise, Math, Number, String, JSON, Object, Array, Error,
+  const ctx = { window, document, api, IN_BROWSER: false, homeCoins: (v) => v, URLSearchParams, console, performance: { now: () => clock }, setTimeout: (f, ms) => { const h = setTimeout(f, ms); if (ms >= 500) h.unref(); return h; }, clearTimeout, TextEncoder, setInterval: () => 0, Date, Promise, Math, Number, String, JSON, Object, Array, Error,
     location: { search: "?id=x&title=SomeApp&frame=" + encodeURIComponent("http://127.0.0.1:8421/app/arctest/" + "cd".repeat(32)), origin: "http://127.0.0.1:8421" } };
   vm.createContext(ctx); vm.runInContext(src, ctx);
   await handlers.message({ source: frameWin, data: { arcade: "feed", seq: 1, ...msg } });
+  assert.ok(early.every((gone) => !gone), "a Yes before the quiet second closes no card");
+  assert.strictEqual(told.length, 0, "the app isn't told of a card as it opens");
   return { calls, cards, reply: replies[replies.length - 1], act: calls.find((c) => c[0] === "feed.act"), names: calls.map((c) => c[0]) };
 }
 
@@ -79,6 +85,19 @@ const DOGE = { to: "DAuthorAddr1111111111111111111111", tag: "alice", chain: "do
   assert.ok(!r.cards.length && !r.act && !r.names.includes("feed.tip_to") && r.reply.ok === false);
   r = await run({ ...tip, kind: "like" }, () => DOGE);
   assert.ok(!r.cards.length && r.act && !r.names.includes("feed.tip_to") && r.reply.ok === true);
+
+  // 6. An app's inscription with an app card's JSON beside it is refused without a question; other JSON is shown whole.
+  for (const json of [{ app: { name: "Mine", transfer_to: "x" } }, '{"game":{"name":"Mine"}}']) {
+    r = await run({ arcade: "inscribe", data: "x", json }, () => DOGE);
+    assert.ok(!r.cards.length && r.reply.ok === false && /Apps tab/.test(r.reply.error), JSON.stringify(r.reply));
+    assert.ok(!r.names.includes("inscribe"));
+  }
+  r = await run({ arcade: "inscribe", data: "x", json: { score: 12 } }, () => DOGE);
+  assert.ok(r.cards[0].includes('{"score":12}') && r.names.includes("inscribe"), r.cards[0]);
+
+  // 7. A delete is asked first, with what it names.
+  r = await run({ ...tip, kind: "delete" }, () => DOGE);
+  assert.ok(r.cards.length === 1 && r.cards[0].includes(TXID) && r.act, JSON.stringify(r.cards));
 
   console.log("appwindow tip card: ok");
 })().catch((e) => { console.error("FAILED:", e.message); process.exit(1); });

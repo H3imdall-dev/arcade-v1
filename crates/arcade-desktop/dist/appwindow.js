@@ -37,9 +37,35 @@
   // The app hears when a card waits on the person and when it is answered (arcade.app's state: card = its title, or
   // null), so it can say "answer the card" instead of looking stuck (2026-11-22: a page waiting on a card in a window
   // nobody watched looked like a hang).
+  // Not at once: the moment a card shows is no news to an app that counts on the next key or click landing on it.
+  const CARD_TOLD_AFTER = 3000;
+  let cardTold = 0;
   function cardState(title) {
-    appState = { ...appState, card: title };
-    el.contentWindow?.postMessage({ arcade: "app", event: true, ...appState }, "*");
+    clearTimeout(cardTold);
+    const say = () => {
+      appState = { ...appState, card: title };
+      el.contentWindow?.postMessage({ arcade: "app", event: true, ...appState }, "*");
+    };
+    if (title) cardTold = setTimeout(say, CARD_TOLD_AFTER);
+    else if (appState.card) say();
+  }
+  // A card's Yes counts only after a quiet second: keys or clicks meant for the app (a game, a typing box) run on into
+  // a card that opens under them, and each one starts the second again. Yes has no focus of its own either.
+  const QUIET = 1000;
+  function guardYes(box, y) {
+    let ready = 0, timer = 0;
+    const wait = () => {
+      ready = performance.now() + QUIET;
+      y.setAttribute("aria-disabled", "true"); y.style.opacity = ".5";
+      clearTimeout(timer);
+      timer = setTimeout(() => { y.removeAttribute("aria-disabled"); y.style.opacity = ""; }, QUIET);
+    };
+    const settled = () => performance.now() >= ready;
+    // (Enter or Space on Yes itself, once it is ready, is an answer; held down, or before that, it isn't.)
+    box.addEventListener("keydown", (e) => { if (e.repeat || !(e.target === y && settled())) wait(); });
+    box.addEventListener("pointerdown", (e) => { if (e.target === y && !settled()) wait(); });
+    wait();
+    return () => { if (settled()) return true; wait(); return false; };
   }
   function card(title, lines, yes, no = "No") {
     cardState(title);
@@ -52,9 +78,14 @@
       const n = document.createElement("button"); n.textContent = no;
       const y = document.createElement("button"); y.textContent = yes; y.className = "yes";
       const done = (v) => { ov.remove(); cardState(null); resolve(v); };
-      n.onclick = () => done(false); y.onclick = () => done(true);
-      row.append(n, y); box.append(row); ov.append(box); document.body.append(ov);
-      y.focus();
+      const meant = guardYes(box, y);
+      n.onclick = () => done(false); y.onclick = () => { if (meant()) done(true); };
+      row.append(n, y); box.append(row); ov.append(box);
+      // The card takes the keys from the app, neither button does.
+      box.tabIndex = -1; box.style.outline = "none";
+      box.setAttribute("role", "dialog"); box.setAttribute("aria-label", title);
+      document.body.append(ov);
+      box.focus();
     });
   }
   async function oneCard(fn) {
@@ -345,10 +376,23 @@
       const data = typeof m.data === "string" ? m.data : JSON.stringify(m.data);
       const ctype = String(m.contenttype || "text/plain").slice(0, 255);
       const json = m.json && typeof m.json === "object" ? JSON.stringify(m.json) : (typeof m.json === "string" ? m.json : undefined);
+      // JSON beside the data can be an app card (arcade-ledger cards.rs): from this wallet it would be a new version of
+      // its own app, or give the app away. Those are published from the Apps tab only.
+      if (json !== undefined) {
+        let o;
+        try { o = JSON.parse(json); } catch { throw new Error("json: not JSON"); }
+        if (o && typeof o === "object" && ("app" in o || "game" in o)) throw new Error("json: an app card is published from the Apps tab, not by an app");
+      }
       const size = encoding ? Math.floor(data.length * 3 / 4) : new TextEncoder().encode(data).length;
       if (size > 7000) throw new Error("too large: a page may inscribe up to 7,000 bytes (one transaction)");
       const est = await api("inscribe.estimate", { data, encoding, contenttype: ctype, json });
       const lines = [`${appName} asks to inscribe ${size.toLocaleString()} bytes of ${ctype} as yours, on the chain for good.`];
+      if (json !== undefined) {
+        lines.push("With this JSON beside it:");
+        const j = document.createElement("div"); j.className = "caution grey"; j.textContent = json;
+        j.style.cssText = "max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:monospace;font-size:12px";
+        lines.push(j);
+      }
       if (m.note) lines.push(`“${String(m.note).slice(0, 200)}”`);
       lines.push(`Network fee about ${pep(est.fee)}, and ${pep(est.locked)} kept in its data outputs (yours, spendable later).`);
       const yes = await oneCard(() => card("Inscribe this?", lines, "Inscribe"));
@@ -530,6 +574,11 @@
             const yes = await oneCard(() => card(`Tip from ${appName}?`, lines, "Send tip"));
             if (!yes) throw new Error("declined");
           }
+          // A delete also takes an app card of this wallet's off the store, on every arcade: asked, with what it names.
+          if (m.kind === "delete") {
+            const yes = await oneCard(() => card("Delete this?", [`${appName} asks to delete something you published (a post, or an app of yours): ${m.target}`, "Every arcade stops showing it."], "Delete"));
+            if (!yes) throw new Error("declined");
+          }
           return { result: await api("feed.act", { kind: m.kind, target: m.target, text: String(m.text || "").slice(0, 4000), amount, chain: chain(m.chain) }) };
         }
         case "follow": return { result: await api("follow", { who: String(m.who || ""), on: m.on !== false }) };
@@ -665,6 +714,8 @@
       const p = document.createElement("p"); p.textContent = why || "It gives no reason.";
       const note = document.createElement("p"); note.className = "caution grey";
       note.textContent = "It can read, change and remove files in the folder you pick, and nowhere else. You can take it away in Apps, Details.";
+      const limits = document.createElement("p"); limits.className = "caution grey";
+      limits.textContent = "Hidden files, and files that build or start programs, it can read but not change.";
       const crumbs = document.createElement("div"); crumbs.style.cssText = "display:flex;flex-wrap:wrap;gap:2px;margin:8px 0 4px;font-size:13px";
       const list = document.createElement("div");
       list.style.cssText = "max-height:240px;overflow:auto;border:1px solid #ddd;border-radius:8px;padding:4px";
@@ -707,7 +758,7 @@
         yes.title = b.is_root ? "Pick a folder inside your home folder" : "";
       }
       row.append(no, yes);
-      box.append(h, p, note, crumbs, list, err, row); ov.append(box); document.body.append(ov);
+      box.append(h, p, note, limits, crumbs, list, err, row); ov.append(box); document.body.append(ov);
       go("");
     });
   }

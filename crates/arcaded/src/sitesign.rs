@@ -523,7 +523,8 @@ fn hash_name(t: u32) -> &'static str {
 
 /// Which inputs to sign, with which hash type, and whether each is an inscription reveal: those named
 /// (each must be this wallet's coin, or a reveal locked to its key), or every input of this wallet's.
-/// A reveal is signed only when named, and only with ALL.
+/// A reveal is signed only when named, and only with ALL. An input signed SINGLE|ANYONECANPAY can be used apart from the
+/// rest of the transaction, so it isn't signed together with ones that are: one card couldn't say what both come to.
 fn plan(ps: &Psbt, req: &Value, mine: &[u8]) -> Result<Vec<(usize, u32, bool)>, String> {
     let named = req["inputToSign"].as_array();
     let list: Vec<(usize, u32)> = match named {
@@ -543,10 +544,20 @@ fn plan(ps: &Psbt, req: &Value, mine: &[u8]) -> Result<Vec<(usize, u32, bool)>, 
     if list.is_empty() {
         return Err("there's nothing of this wallet's to sign in it".into());
     }
-    let mut out = Vec::new();
+    let single = |h: u32| h == arcade_wallet::legacy::SINGLE_ANYONECANPAY;
+    if list.iter().any(|(_, h)| single(*h)) && !list.iter().all(|(_, h)| single(*h)) {
+        return Err("a listing (SINGLE|ANYONECANPAY) is signed on its own, not together with inputs of another hash type".into());
+    }
+    let mut out: Vec<(usize, u32, bool)> = Vec::new();
     for (i, h) in list {
         if i >= ps.inputs.len() {
             return Err(format!("there is no input {i}"));
+        }
+        if out.iter().any(|(x, _, _)| *x == i) {
+            return Err(format!("input {i} is named twice"));
+        }
+        if single(h) && i >= ps.tx.outputs.len() {
+            return Err(format!("input {i} is a listing with no output beside it: its signature would hold no payment"));
         }
         let coin = ps.input(i).coin;
         if coin.as_ref().map(|(_, s)| s.as_slice()) == Some(mine) {
@@ -635,6 +646,8 @@ fn preview(node: &Node, p: &Value, req: &Value) -> Result<Value, String> {
             v["to_you"] = json!(sum("to_you"));
             v["inscriptions"] = json!(sum("inscriptions"));
             v["fee"] = json!(items.iter().map(|i| i["fee"].as_u64()).sum::<Option<u64>>());
+            // The site can use some of them and leave the others out: what the ones that cost take if only they are used.
+            v["alone"] = json!(items.iter().map(|i| i["from_you"].as_u64().unwrap_or(0).saturating_sub(i["to_you"].as_u64().unwrap_or(0))).sum::<u64>());
             // The batch's caution: its worst item's.
             let rank = |l: &str| match l { "red" => 2, "yellow" => 1, _ => 0 };
             if let Some(w) = items.iter().map(|i| i["caution"].clone()).max_by_key(|c| rank(c["level"].as_str().unwrap_or(""))) {
@@ -721,6 +734,11 @@ fn psbt_preview(node: &Node, p: &Value, req: &Value, chain: &'static ChainParams
         json!({"level": "green", "note": format!("Every coin you sign is an unspent {} coin here.", chain.name)})
     };
     let signed: Vec<usize> = list.iter().map(|(i, _, _)| *i).collect();
+    // A SINGLE|ANYONECANPAY signature holds its own input and the output at the same place, nothing else: whoever has it
+    // can put them in another transaction. Only those outputs count as coming back (`plan`: all of them or none).
+    let listing = list.iter().any(|(_, h, _)| *h == arcade_wallet::legacy::SINGLE_ANYONECANPAY);
+    let held = |n: usize| !listing || signed.contains(&n);
+    let caution = if listing { listing_caution(caution, &ps, &signed, &mine, crate::explorer::unit(chain)) } else { caution };
     // Signed coins that carry an inscription (this arcade's ord index, else the mesh's).
     let coins: Vec<arcade_wallet::tx::Utxo> = signed.iter().filter_map(|i| ps.input(*i).coin.map(|(value, script)| arcade_wallet::tx::Utxo { outpoint: ps.input(*i).prevout, value, script })).collect();
     let free: Vec<arcade_chain::OutPoint> = crate::ordsafe::ord_free(node, chain, coins.clone()).into_iter().map(|u| u.outpoint).collect();
@@ -736,12 +754,12 @@ fn psbt_preview(node: &Node, p: &Value, req: &Value, chain: &'static ChainParams
         })
         .collect();
     let outputs: Vec<Value> = ps.tx.outputs.iter().enumerate().map(|(n, o)| {
-        json!({"index": n, "value": o.value, "to": arcade_ledger::address::address_of(&o.script_pubkey, chain).unwrap_or_else(|| if o.script_pubkey.first() == Some(&0x6a) { "data (OP_RETURN)".into() } else { format!("script {}", hex::encode(&o.script_pubkey)) }), "mine": o.script_pubkey == mine})
+        json!({"index": n, "value": o.value, "to": arcade_ledger::address::address_of(&o.script_pubkey, chain).unwrap_or_else(|| if o.script_pubkey.first() == Some(&0x6a) { "data (OP_RETURN)".into() } else { format!("script {}", hex::encode(&o.script_pubkey)) }), "mine": o.script_pubkey == mine, "held": held(n)})
     }).collect();
     let known: Option<u64> = (0..ps.inputs.len()).map(|i| ps.input(i).coin.map(|c| c.0)).sum();
     let out_total: u64 = ps.tx.outputs.iter().map(|o| o.value).sum();
     let from_you: u64 = coins.iter().map(|c| c.value).sum();
-    let to_you: u64 = ps.tx.outputs.iter().filter(|o| o.script_pubkey == mine).map(|o| o.value).sum();
+    let to_you: u64 = ps.tx.outputs.iter().enumerate().filter(|(n, o)| o.script_pubkey == mine && held(*n)).map(|(_, o)| o.value).sum();
     let mut v = json!({});
     v["kind"] = json!("psbt");
     v["chain"] = json!(chain.key);
@@ -751,7 +769,8 @@ fn psbt_preview(node: &Node, p: &Value, req: &Value, chain: &'static ChainParams
     }
     v["inputs"] = json!(inputs);
     v["outputs"] = json!(outputs);
-    v["fee"] = json!(known.and_then(|k| k.checked_sub(out_total)));
+    v["fee"] = json!(known.filter(|_| !listing).and_then(|k| k.checked_sub(out_total)));
+    v["listing"] = json!(listing);
     v["from_you"] = json!(from_you);
     v["to_you"] = json!(to_you);
     v["inscriptions"] = json!(inputs.iter().filter(|x| x["inscription"] == true).count());
@@ -759,6 +778,21 @@ fn psbt_preview(node: &Node, p: &Value, req: &Value, chain: &'static ChainParams
     v["finalize"] = json!(req["finalize"] == true || req["autoFinalize"] == true);
     v["caution"] = caution;
     Ok(v)
+}
+
+/// The caution on a card whose signatures hold one output each: yellow when each of them pays this wallet, red when one
+/// doesn't (its coin can go for nothing, whatever else the request shows). A worse caution already there stays, after it.
+fn listing_caution(was: Value, ps: &Psbt, signed: &[usize], mine: &[u8], unit: &str) -> Value {
+    let amount = |v: u64| format!("{} {unit}", arcade_ledger::amount::trimmed8(v));
+    let paid = |n: &usize| ps.tx.outputs.get(*n).filter(|o| o.script_pubkey == mine).map(|o| o.value);
+    let unpaid = signed.iter().filter(|n| paid(n).is_none()).count();
+    let (level, note) = if unpaid > 0 {
+        ("red", format!("Whoever holds this signature can take {} and pay you nothing: only the output beside each signed coin is held by it, and that one doesn't pay you. Everything else shown can be changed.", if unpaid == 1 { "your coin".to_string() } else { format!("{unpaid} of your coins") }))
+    } else {
+        ("yellow", format!("This is a listing: you are sure of {} for what you sign, and everything else shown can be changed after you sign.", amount(signed.iter().filter_map(paid).sum())))
+    };
+    let old = was["note"].as_str().filter(|_| was["level"] != "green").map(|n| format!(" {n}")).unwrap_or_default();
+    json!({"level": if was["level"] == "red" { "red" } else { level }, "note": note + &old})
 }
 
 /// id.sign_pending: what paired websites are asking this app to sign, each with what it does.
@@ -1117,6 +1151,60 @@ mod tests {
         // The home chain is read here: the same PSBT gets as far as the coin check (the coin isn't one of its coins).
         let e = psbt_preview(&t.node, &pairing, &req(&b, None), t.p).unwrap_err();
         assert!(!e.contains("doesn't keep or borrow"), "{e}");
+    }
+
+    /// A listing signature holds one output: a card counts only that one as coming back, whatever else the request
+    /// shows as paying this wallet, and says so.
+    #[test]
+    fn a_listing_card_counts_only_what_its_signature_holds() {
+        let t = crate::sitesvc::tests::setup();
+        let k = keys_of(WORDS, t.p, arcade_app::Paths::Shared).unwrap();
+        let mine = psbt::p2pkh(&k.doge.1);
+        let site = psbt::p2pkh(&[2u8; 33]);
+        let prev = tx_bytes(&[([1u8; 32], 0, &[])], &[(100_000_000_000, mine.clone()), (200_000_000_000, site.clone())]);
+        let ptxid = arcade_chain::Tx::parse(&prev).unwrap().txid.0;
+        let psbt = |outs: &[(u64, Vec<u8>)]| {
+            let mut b = b"psbt\xff".to_vec();
+            kv(&mut b, &[0x00], &tx_bytes(&[(ptxid, 0, &[]), (ptxid, 1, &[])], outs));
+            b.push(0);
+            for _ in 0..2 {
+                kv(&mut b, &[0x00], &prev);
+                b.push(0);
+            }
+            for _ in outs {
+                b.push(0);
+            }
+            b
+        };
+        let pairing = json!({"host": "shop.example", "v": 2, "address": k.doge.2, "home": {"chain": t.p.key, "address": k.home.2}});
+        let card = |b: &[u8], h: u32| psbt_preview(&t.node, &pairing, &req(b, Some(json!([{"inputIndex": 0, "sighashType": h}]))), &DOGECOIN_MAIN);
+        // The site's own output beside the coin, a large one to this wallet further down.
+        let b = psbt(&[(99_900_000_000, site.clone()), (199_900_000_000, mine.clone())]);
+        let v = card(&b, 0x83).unwrap();
+        assert_eq!((&v["from_you"], &v["to_you"], &v["fee"]), (&json!(100_000_000_000u64), &json!(0), &Value::Null), "{v}");
+        assert_eq!(v["caution"]["level"], "red");
+        assert!(v["caution"]["note"].as_str().unwrap().contains("pay you nothing"), "{v}");
+        assert_eq!((&v["outputs"][0]["held"], &v["outputs"][1]["held"]), (&json!(true), &json!(false)));
+        // Signed for the whole transaction, all of it counts.
+        assert_eq!(card(&b, 1).unwrap()["to_you"], json!(199_900_000_000u64));
+        // A real listing: the output beside the coin pays this wallet.
+        let b = psbt(&[(150_000_000_000, mine.clone()), (1_000, site.clone())]);
+        let v = card(&b, 0x83).unwrap();
+        assert_eq!((&v["to_you"], &v["caution"]["level"]), (&json!(150_000_000_000u64), &json!("yellow")), "{v}");
+        assert!(v["caution"]["note"].as_str().unwrap().contains("you are sure of 1500 DOGE"), "{v}");
+        // Not together with another kind of signature, not twice, and not without an output beside it.
+        let b = psbt(&[(1_000, mine.clone())]);
+        let ps = Psbt::parse(&b).unwrap();
+        for bad in [json!([{"inputIndex": 0, "sighashType": 0x83}, {"inputIndex": 1, "sighashType": 1}]), json!([{"inputIndex": 0}, {"inputIndex": 0}])] {
+            assert!(plan(&ps, &req(&b, Some(bad)), &mine).is_err());
+        }
+        assert!(plan(&ps, &req(&b, Some(json!([{"inputIndex": 1, "sighashType": 0x83}]))), &site).unwrap_err().contains("no output beside it"));
+        // In a batch each stands alone: one that costs isn't covered by one that pays.
+        let cost = psbt(&[(99_900_000_000, site.clone())]);
+        let gain = psbt(&[(299_000_000_000, mine.clone())]);
+        let one = |b: &[u8]| req(b, Some(json!([{"inputIndex": 0, "sighashType": 1}])));
+        let v = preview(&t.node, &pairing, &json!({"type": "psbts", "psbts": [one(&cost), one(&gain)]})).unwrap();
+        assert_eq!((&v["to_you"], &v["alone"]), (&json!(299_000_000_000u64), &json!(100_000_000_000u64)), "{v}");
     }
 
     #[test]

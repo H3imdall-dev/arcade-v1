@@ -223,6 +223,37 @@ pub fn parts(rel: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Files that a build, a test run, an editor or the desktop runs by itself when it finds them (lower case).
+const RUN_BY_NAME: &[&str] = &[
+    "makefile", "gnumakefile", "justfile", "cmakelists.txt", "build.rs", "cargo.toml", "package.json", "gruntfile.js", "gulpfile.js", "conftest.py", "setup.py",
+    "pyproject.toml", "sitecustomize.py", "usercustomize.py", "rakefile", "gemfile", "composer.json", "vagrantfile", "dockerfile", "docker-compose.yml", "docker-compose.yaml",
+    "compose.yml", "compose.yaml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "pom.xml", "directory.build.props", "directory.build.targets",
+    "autorun.inf", "desktop.ini",
+];
+/// Kinds of files that start as programs when opened.
+const RUN_BY_KIND: &[&str] = &["exe", "com", "scr", "msi", "bat", "cmd", "ps1", "vbs", "lnk", "reg", "sh", "bash", "zsh", "command", "desktop"];
+
+/// Whether an app may change what this path names (`full`, from [`resolve`]). Not anything under a name that starts with
+/// a dot (`.git/config`, `.vscode`, `.envrc`: programs on this computer run what those say), nor a file run by name or
+/// by kind. Reading them stays allowed. Judged on the real path too, so a link or a Windows short name inside the
+/// folder can't stand for one.
+fn may_change(root: &Path, rel: &str, full: &Path) -> Result<(), String> {
+    let mut names = parts(rel)?;
+    names.extend(full.strip_prefix(root).ok().into_iter().flat_map(|p| p.components()).map(|c| c.as_os_str().to_string_lossy().into_owned()));
+    for n in &names {
+        // (Windows drops dots and spaces at a name's end, and has a short name, GIT~1, for some.)
+        let n = n.trim_end_matches(['.', ' ']).to_lowercase();
+        if n.starts_with('.') || (cfg!(windows) && n.contains('~')) {
+            return Err("path: an app can't change hidden files or folders here".into());
+        }
+    }
+    let last = names.last().map(|n| n.trim_end_matches(['.', ' ']).to_lowercase()).unwrap_or_default();
+    if RUN_BY_NAME.contains(&last.as_str()) || last.rsplit_once('.').is_some_and(|(_, k)| RUN_BY_KIND.contains(&k)) {
+        return Err("path: an app can't change files that build or start programs here".into());
+    }
+    Ok(())
+}
+
 /// The place a path names inside `root` (canonical): the parent folder, canonical and inside the root, joined with the
 /// last part (not followed). For the root itself: the root. A last part that exists and is a symlink must lead inside
 /// the root too.
@@ -376,6 +407,7 @@ pub fn op(node: &Node, id: &str, op: &str, args: &Value) -> Result<Value, String
             }
             let _one = CHANGING.lock().unwrap();
             let p = resolve(&root, &rel)?;
+            may_change(&root, &rel, &p)?;
             let old = match std::fs::metadata(&p) {
                 Ok(m) if m.is_dir() => return Err("that is a folder".into()),
                 Ok(m) => m.len(),
@@ -398,7 +430,9 @@ pub fn op(node: &Node, id: &str, op: &str, args: &Value) -> Result<Value, String
             // One level at a time, each checked as it is made.
             let mut made = false;
             for i in 1..=ps.len() {
-                let p = resolve(&root, &ps[..i].join("/"))?;
+                let at = ps[..i].join("/");
+                let p = resolve(&root, &at)?;
+                may_change(&root, &at, &p)?;
                 match std::fs::symlink_metadata(&p) {
                     Ok(m) if m.is_dir() || (m.file_type().is_symlink() && p.is_dir()) => continue,
                     Ok(_) => return Err("a file is in the way".into()),
@@ -419,6 +453,7 @@ pub fn op(node: &Node, id: &str, op: &str, args: &Value) -> Result<Value, String
             }
             let _one = CHANGING.lock().unwrap();
             let p = resolve(&root, &rel)?;
+            may_change(&root, &rel, &p)?;
             // The entry itself, never what a link leads to.
             let m = std::fs::symlink_metadata(&p).map_err(|_| "no such file in the folder".to_string())?;
             let bytes = if m.is_file() { m.len() } else { 0 };
@@ -557,6 +592,22 @@ mod tests {
         op(n, id, "remove", &json!({"path": "notes/2026/a.txt"})).unwrap();
         op(n, id, "remove", &json!({"path": "notes/2026"})).unwrap();
         assert!(op(n, id, "write", &json!({"path": "../x", "data": "x"})).is_err());
+        // Nothing this computer's own programs run: a repository's settings and hooks, an editor's tasks, build files.
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::write(root.join(".git/config"), b"[core]").unwrap();
+        for bad in [".git/config", ".git/hooks/pre-commit", ".envrc", "Makefile", "notes/build.rs", "run.SH", "Makefile.", "x.desktop"] {
+            assert!(op(n, id, "write", &json!({"path": bad, "data": "x"})).unwrap_err().contains("an app can't change"), "{bad}");
+        }
+        assert!(op(n, id, "mkdir", &json!({"path": ".vscode"})).is_err() && op(n, id, "mkdir", &json!({"path": "a/.b/c"})).is_err());
+        assert!(op(n, id, "remove", &json!({"path": ".git/config"})).is_err());
+        assert_eq!(op(n, id, "read", &json!({"path": ".git/config"})).unwrap()["data"], "[core]", "reading stays");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join(".git"), root.join("plain")).unwrap();
+            assert!(op(n, id, "write", &json!({"path": "plain/config", "data": "x"})).is_err(), "through a link inside the folder");
+            std::fs::remove_file(root.join("plain")).unwrap();
+        }
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
 
         // One write at most 8 MB; the folder at most 200 MB in all.
         let big = "x".repeat(MAX_IO + 1);
