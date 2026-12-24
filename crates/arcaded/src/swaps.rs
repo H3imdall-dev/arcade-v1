@@ -272,7 +272,7 @@ fn confirmable_on(node: &Node, p: &ChainParams) -> Result<(), String> {
     }
     Ok(())
 }
-fn tx_of(node: &Node, p: &ChainParams, txid: &Hash256) -> Option<Tx> {
+pub(crate) fn tx_of(node: &Node, p: &ChainParams, txid: &Hash256) -> Option<Tx> {
     // Borrowed: one sent from here and still waiting, else the lender's, checked against its txid.
     if lent(p) {
         return crate::borrow::pool_txs(p).into_iter().find(|t| &t.txid == txid).or_else(|| crate::borrow::raw_tx(node, p, txid).ok());

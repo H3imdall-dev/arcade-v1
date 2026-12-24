@@ -2,8 +2,8 @@
 //! other arcade users, with limits the operator sets per chain.
 //!
 //! **Who may claim.** An arcade user: the claim comes over a mesh link from an arcade whose operator has a proven
-//! @handle (crate::handlegate: its `op me` proof, checked every minute). The limits count per @handle, so one person
-//! with several arcades claims once, and per address and per node too.
+//! @handle (crate::handlegate: its `op me` proof, checked every minute). The limits count per @handle, per address and
+//! per node. A @handle costs little, so one person may hold several and claim with each: `day_cap` is what bounds a day.
 //!
 //! **The operator's settings** (`faucet.op_set`, Options → Faucets), one set per chain:
 //!   on        offered or not (off until turned on)
@@ -22,6 +22,9 @@
 //! answered with `{txid, amount, next}` or why not (`next`: when this user may claim again). The paying arcade checks
 //! everything itself: its settings, the asker's proven handle, the limits, its coins. Payments leave coins that carry
 //! inscriptions alone (crate::coinsend sends through crate::ordsafe).
+//!
+//! **What the claiming side is told is the faucet's word**: its name shows only while its @handle is proven here, and
+//! a claim counts as sent once the transaction it named is seen here paying the address.
 
 use crate::node::Node;
 use arcade_chain::params::ChainParams;
@@ -34,12 +37,13 @@ const EVERY_MIN: u64 = 60;
 const EVERY_MAX: u64 = 30 * 86_400;
 /// Default and largest number of claims paid in a day.
 pub const DAY_CAP: u64 = 100;
-const DAY_CAP_MAX: u64 = 10_000;
+const DAY_CAP_MAX: u64 = LOG_MAX as u64;
 const PER_DAY_MAX: u64 = 1_000;
 const NOTE_MAX: usize = 140;
 /// The most an amount or reserve may be: 100 billion coins (Dogecoin's supply is below it).
 const MAX_SAT: u64 = 100_000_000_000 * 100_000_000;
-/// Claims kept in the log per chain (newest), and for how long.
+/// Claims kept in the log per chain, and for how long. One a limit still needs is never dropped for room: with the log
+/// full of those, the faucet pays no more until the oldest is past ([`make_room`]).
 const LOG_MAX: usize = 5_000;
 const LOG_DAYS: u64 = 31;
 /// At most this many blocks behind the headers to pay or offer.
@@ -220,17 +224,25 @@ fn read_log(node: &Node, key: &str) -> Vec<Paid> {
         .collect()
 }
 
-fn write_log(node: &Node, key: &str, log: &[Paid]) {
+fn write_log(node: &Node, key: &str, log: &[Paid]) -> Result<(), String> {
     let v: Vec<Value> = log.iter().map(|p| json!([p.at, p.tag, p.node, p.addr, p.amount, p.txid])).collect();
-    let _ = node.app.store.write(|w| w.put(arcade_app::META, &log_key(key), &serde_json::to_vec(&v).unwrap()));
+    node.app.store.write(|w| w.put(arcade_app::META, &log_key(key), &serde_json::to_vec(&v).unwrap())).map_err(|e| e.to_string())
 }
 
-fn prune(log: &mut Vec<Paid>, now: u64) {
+/// Drop what is too old, then the oldest claims no limit of `c` needs any more, so one more fits in the log. Err (when
+/// there is room again): every claim in it still counts for one.
+fn make_room(log: &mut Vec<Paid>, c: &Cfg, now: u64) -> Result<(), u64> {
     log.retain(|p| p.at + LOG_DAYS * 86_400 > now);
-    if log.len() > LOG_MAX {
-        let cut = log.len() - LOG_MAX;
-        log.drain(..cut);
+    let needed_to = |p: &Paid| (p.at + c.every).max((p.at / 86_400 + 1) * 86_400);
+    while log.len() >= LOG_MAX {
+        match log.iter().position(|p| needed_to(p) <= now) {
+            Some(i) => {
+                log.remove(i);
+            }
+            None => return Err(log.iter().map(needed_to).min().unwrap_or(now)),
+        }
     }
+    Ok(())
 }
 
 fn same_day(a: u64, b: u64) -> bool {
@@ -331,17 +343,18 @@ pub fn answer(node: &Node, peer: &str, p: &'static ChainParams, addr: &str) -> R
         return Err(format!("this arcade offers no {} faucet", p.name));
     }
     let tag = crate::handlegate::proven(peer).ok_or("faucet claims are for arcade users: the claiming arcade's operator needs a published @handle (claim yours in the Wallet)")?;
-    let addr = addr.trim();
-    if addr.is_empty() || addr.len() > 120 {
-        return Err("name the address to pay".into());
-    }
+    // An address, not a @name: and one address in one form, whatever way it was written (the limit per address).
+    let addr = Some(addr.trim()).filter(|a| a.len() <= 120).and_then(|a| arcade_ledger::address::script_for_address(p, a));
+    let addr = &addr.and_then(|s| arcade_ledger::address::wallet_address_of(&s, p)).ok_or_else(|| format!("name the {} address to pay", p.name))?;
     current(node, p)?;
     let _one = PAYING.lock().unwrap_or_else(|e| e.into_inner());
     let now = arcade_app::now();
     let mut log = read_log(node, p.key);
-    prune(&mut log, now);
     if let Err((why, next)) = may_claim(&c, &log, &tag, peer, addr, now) {
         return Err(if next > 0 { format!("{why}: next claim {}", next_text(next, now)) } else { why });
+    }
+    if let Err(next) = make_room(&mut log, &c, now) {
+        return Err(format!("this faucet paid as many claims as it can keep count of: next claim {}", next_text(next, now)));
     }
     // Built first, not sent: the fee is known, and the coins left must still cover what the operator keeps.
     let built = crate::coinsend::send(node, Some(p.key), addr, c.amount, None, None, true, false, &[])?;
@@ -350,13 +363,20 @@ pub fn answer(node: &Node, peer: &str, p: &'static ChainParams, addr: &str) -> R
     if have < c.amount + fee + c.keep {
         return Err(format!("this {} faucet is empty for now", p.name));
     }
-    let sent = crate::coinsend::send(node, Some(p.key), addr, c.amount, None, None, true, true, &[])?;
-    let txid = sent["txid"].as_str().unwrap_or("").to_string();
+    // Written down before it is paid: a claim that can't be written down isn't paid (the limits would forget it).
+    log.push(Paid { at: now, tag: tag.clone(), node: peer.to_string(), addr: addr.to_string(), amount: c.amount, txid: String::new() });
+    write_log(node, p.key, &log)?;
+    let sent = crate::coinsend::send(node, Some(p.key), addr, c.amount, None, None, true, true, &[]);
+    let txid = sent.as_ref().ok().and_then(|s| s["txid"].as_str()).unwrap_or("").to_string();
     if txid.is_empty() {
-        return Err("the payment wasn't sent".into());
+        log.pop();
+        let _ = write_log(node, p.key, &log);
+        return Err(sent.err().unwrap_or_else(|| "the payment wasn't sent".into()));
     }
-    log.push(Paid { at: now, tag: tag.clone(), node: peer.to_string(), addr: addr.to_string(), amount: c.amount, txid: txid.clone() });
-    write_log(node, p.key, &log);
+    if let Some(l) = log.last_mut() {
+        l.txid = txid.clone();
+    }
+    let _ = write_log(node, p.key, &log);
     let _ = node.app.event("faucet", &format!("{} faucet: paid @{tag} {} {} at {addr} in {txid}", p.name, coins(c.amount), unit(p)));
     Ok(json!({"txid": txid, "amount": c.amount, "chain": p.key, "next": now + c.every, "tag": tag}))
 }
@@ -418,9 +438,25 @@ fn note_mine(node: &Node, k: &str, v: Value) {
     let _ = node.app.store.write(|w| w.put(arcade_app::META, mine_key(), &serde_json::to_vec(&m).unwrap()));
 }
 
+/// The faucet's operator: its @handle once proven here (what an arcade merely says of itself is anybody's to say).
 fn label(id: &str) -> String {
-    crate::meshview::tag_of(id).map(|t| format!("@{t}")).unwrap_or_else(|| format!("arcade {}", &id[..id.len().min(8)]))
+    crate::handlegate::proven(id).map(|t| format!("@{t}")).unwrap_or_else(|| format!("arcade {}", &id[..id.len().min(8)]))
 }
+
+/// What transaction `t` pays `script`, in all.
+fn pays(t: &arcade_chain::Tx, script: &[u8]) -> u64 {
+    t.outputs.iter().filter(|o| o.script_pubkey == script).map(|o| o.value).sum()
+}
+
+/// What a claim's transaction, as this arcade sees it on the chain or waiting for a block, pays `addr` (None: not seen).
+fn seen_paying(node: &Node, p: &ChainParams, txid: &str, addr: &str) -> Option<u64> {
+    let script = arcade_ledger::address::script_for_address(p, addr)?;
+    let t = crate::swaps::tx_of(node, p, &arcade_chain::Hash256::from_hex(txid).ok()?)?;
+    Some(pays(&t, &script)).filter(|v| *v > 0)
+}
+
+/// How long a claim's transaction is looked for.
+const LOOK_FOR: u64 = 86_400;
 
 /// `faucet.offers {chain?}` (Read): the faucets on the mesh (and this arcade's own), per chain, with this user's last
 /// claim from each and when they may claim again.
@@ -432,7 +468,7 @@ pub fn offers(node: &Node, req: &Value) -> Result<Value, String> {
     };
     let now = arcade_app::now();
     let me = node.id_hex();
-    let mine = my_claims(node);
+    let mut mine = my_claims(node);
     let mut rows = Vec::new();
     let holds: Vec<(String, u64, Value)> = node.holds.lock().unwrap().iter().filter(|(_, (at, _))| *at + 600 >= now).map(|(id, (at, v))| (id.clone(), *at, v.clone())).collect();
     for (id, _, v) in holds {
@@ -443,10 +479,19 @@ pub fn offers(node: &Node, req: &Value) -> Result<Value, String> {
             if only_p.is_some_and(|o| o.key != p.key) {
                 continue;
             }
-            let last = mine.get(&format!("{id}:{}", p.key)).cloned().unwrap_or(Value::Null);
+            let k = format!("{id}:{}", p.key);
+            let mut last = mine.get(&k).cloned().unwrap_or(Value::Null);
+            // A claim whose transaction wasn't seen yet: look again (the chain asked about only).
+            if only_p.is_some() && last.is_object() && last["seen"].is_null() && last["at"].as_u64().is_some_and(|at| now < at + LOOK_FOR) {
+                if let Some(v) = seen_paying(node, p, last["txid"].as_str().unwrap_or(""), last["address"].as_str().unwrap_or("")) {
+                    last["seen"] = json!(v);
+                    note_mine(node, &k, last.clone());
+                    mine.insert(k, last.clone());
+                }
+            }
             let next = last["next"].as_u64().filter(|n| *n > now);
             rows.push(json!({
-                "node": id, "by": label(&id), "chain": p.key, "name": p.name, "unit": unit(p), "test": is_test(p),
+                "node": id, "by": label(&id), "proven": crate::handlegate::proven(&id).is_some(), "chain": p.key, "name": p.name, "unit": unit(p), "test": is_test(p),
                 "amount": fc["a"], "every": fc["e"], "per_day": fc["u"], "left": fc["l"], "note": fc["n"],
                 "linked": crate::shares::is_linked(node, &id), "last": last, "next": next,
             }));
@@ -469,7 +514,8 @@ pub fn offers(node: &Node, req: &Value) -> Result<Value, String> {
 }
 
 /// `faucet.claim {chain, node, address?}` (Wallet): claim from that arcade's faucet, to `address` or this wallet's
-/// Legacy address on the chain (any wallet can receive there).
+/// Legacy address on the chain (any wallet can receive there). The answer is the faucet's word; `seen`: what its
+/// transaction pays the address, once this arcade sees it (null until then: faucet.offers looks again).
 pub fn claim(node: &Node, req: &Value) -> Result<Value, String> {
     let key = req["chain"].as_str().map(str::trim).filter(|k| !k.is_empty()).ok_or("chain: which coin")?;
     let p = crate::chains::find(key).ok_or_else(|| format!("unknown chain {key}"))?;
@@ -491,12 +537,16 @@ pub fn claim(node: &Node, req: &Value) -> Result<Value, String> {
     let q = json!({"net": p.net, "what": "fc", "arg": addr});
     let r = crate::shares::ask_linked(id, q)?;
     let now = arcade_app::now();
-    let txid = r["txid"].as_str().unwrap_or("").to_string();
-    let amount = r["amount"].as_u64().unwrap_or(0);
-    let next = r["next"].as_u64().unwrap_or(now);
-    note_mine(node, &format!("{id}:{}", p.key), json!({"at": now, "txid": txid, "amount": amount, "address": addr, "next": next}));
-    let _ = node.app.event("faucet", &format!("claimed {} {} from {}'s {} faucet at {addr} in {txid}", coins(amount), unit(p), label(id), p.name));
-    Ok(json!({"txid": txid, "amount": amount, "address": addr, "chain": p.key, "next": next, "from": label(id)}))
+    let txid = r["txid"].as_str().filter(|t| crate::udpsvc::is_hex(t, 64)).ok_or_else(|| format!("{} named no transaction", label(id)))?.to_string();
+    let amount = r["amount"].as_u64().unwrap_or(0).min(MAX_SAT);
+    let next = r["next"].as_u64().unwrap_or(now).clamp(now, now + EVERY_MAX);
+    let seen = seen_paying(node, p, &txid, &addr);
+    note_mine(node, &format!("{id}:{}", p.key), json!({"at": now, "txid": txid, "amount": amount, "address": addr, "next": next, "seen": seen}));
+    let _ = node.app.event("faucet", &match seen {
+        Some(v) => format!("claimed {} {} from {}'s {} faucet at {addr} in {txid}", coins(v), unit(p), label(id), p.name),
+        None => format!("claimed from {}'s {} faucet at {addr}: it says it sent {} {} in {txid} (not seen here yet)", label(id), p.name, coins(amount), unit(p)),
+    });
+    Ok(json!({"txid": txid, "amount": amount, "address": addr, "chain": p.key, "next": next, "from": label(id), "seen": seen}))
 }
 
 /// `faucet.op {chain?}` (Read): this arcade's faucet settings per chain it keeps, what it can pay, and its latest claims.
@@ -509,8 +559,7 @@ pub fn op(node: &Node, req: &Value) -> Result<Value, String> {
             continue;
         }
         let c = cfg(node, p.key);
-        let mut log = read_log(node, p.key);
-        prune(&mut log, now);
+        let log = read_log(node, p.key);
         let today = log.iter().filter(|x| same_day(x.at, now)).count();
         let recent: Vec<Value> = log.iter().rev().take(20).map(|x| json!({"at": x.at, "tag": x.tag, "address": x.addr, "amount": x.amount, "txid": x.txid})).collect();
         rows.push(json!({
@@ -577,6 +626,52 @@ mod tests {
         c.per_day = 0;
         c.day_cap = 2;
         assert!(may_claim(&c, &log, "bob", "n2", "b1", day + 1_000).unwrap_err().0.contains("for today"));
+    }
+
+    /// The log keeps every claim a limit still needs: with it full of those, no more is paid.
+    #[test]
+    fn a_full_log_forgets_no_limit() {
+        let mut c = cfg_hourly();
+        let day = 86_400 * 100;
+        let full = |at: u64| -> Vec<Paid> { (0..LOG_MAX).map(|i| paid(at + i as u64, &format!("u{i}"), &format!("n{i}"), &format!("a{i}"))).collect() };
+        // All of today: the day's cap must see each one.
+        let mut log = full(day);
+        assert_eq!(make_room(&mut log, &c, day + 50_000), Err(day + 86_400));
+        assert_eq!(log.len(), LOG_MAX);
+        c.day_cap = DAY_CAP_MAX;
+        assert!(may_claim(&c, &log, "new", "n", "a", day + 50_000).is_err());
+        // The next day the oldest makes room.
+        assert_eq!(make_room(&mut log, &c, day + 90_000), Ok(()));
+        assert_eq!(log.len(), LOG_MAX - 1);
+        // A week between claims: a claim of three days ago is still needed.
+        c.every = 7 * 86_400;
+        let mut log = full(day);
+        assert_eq!(make_room(&mut log, &c, day + 3 * 86_400), Err(day + 7 * 86_400));
+        // Room to spare: nothing is dropped but what is a month old.
+        let mut log = vec![paid(day, "a", "n", "x"), paid(day + 40 * 86_400, "b", "m", "y")];
+        assert_eq!(make_room(&mut log, &c, day + 40 * 86_400), Ok(()));
+        assert_eq!(log.len(), 1);
+        assert_eq!(Cfg::of(&json!({"day_cap": DAY_CAP_MAX + 1})).day_cap, DAY_CAP);
+    }
+
+    /// A faucet shows under a @handle only once it is proven, whatever its `op me` said.
+    #[test]
+    fn an_unproven_handle_is_not_shown() {
+        let id = "fa".repeat(32);
+        crate::meshview::on_op_me(&id, &json!({"tag": "wellknown"}));
+        assert_eq!(label(&id), "arcade fafafafa");
+        crate::handlegate::set_proven(&id, "radish");
+        assert_eq!(label(&id), "@radish");
+        crate::meshview::forget(&id);
+    }
+
+    #[test]
+    fn a_claim_is_seen_by_what_it_pays() {
+        use arcade_chain::{Hash256, Tx, TxOut};
+        let out = |value: u64, s: u8| TxOut { value, script_pubkey: vec![s] };
+        let t = Tx { version: 1, time: None, lock_time: 0, txid: Hash256([1; 32]), raw: vec![], hogex: false, inputs: vec![], outputs: vec![out(5, 1), out(7, 2), out(6, 1)] };
+        assert_eq!(pays(&t, &[1]), 11);
+        assert_eq!(pays(&t, &[3]), 0);
     }
 
     #[test]

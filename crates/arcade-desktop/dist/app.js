@@ -2262,25 +2262,29 @@ async function refreshFaucets(force) {
   const coin = (o, sat) => `${(sat / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${o.unit}`;
   const wait = (s) => s % 86400 === 0 ? `${s / 86400} day${s === 86400 ? "" : "s"}` : s % 3600 === 0 ? `${s / 3600} hour${s === 3600 ? "" : "s"}` : `${Math.ceil(s / 60)} minutes`;
   const until = (t) => { const s = Math.max(0, t - Date.now() / 1000); return s < 90 ? "in a minute" : s < 5400 ? `in ${Math.ceil(s / 60)} minutes` : s < 172800 ? `in ${Math.ceil(s / 3600)} hours` : `in ${Math.ceil(s / 86400)} days`; };
+  // What the faucet answered is its word: "on its way" only once this arcade sees the transaction paying the address.
+  const claimed = (o, c) => c.seen ? `${coin(o, c.seen)} on its way (${c.txid.slice(0, 12)}…).`
+    : `${o.by} says it sent ${coin(o, c.amount)} (${(c.txid || "").slice(0, 12)}…). Not seen on the network yet.`;
   const row = (o) => {
     const out = h("span", { class: "msg" });
+    if (o.last && o.last.txid && o.last.at * 1000 > Date.now() - 86400000) out.textContent = claimed(o, o.last);
     const waiting = o.next && o.next * 1000 > Date.now();
     const empty = !o.left;
     const btn = h("button", { class: "small", disabled: waiting || empty || !r.have_handle, onclick: async () => {
       btn.disabled = true; out.textContent = "Asking…"; out.className = "msg";
       try {
         const c = await api("faucet.claim", { chain, node: o.node, address: W.recvAddr });
-        out.textContent = `${coin(o, c.amount)} on its way (${c.txid.slice(0, 12)}…). Next claim ${until(c.next)}.`; out.className = "msg ok";
-        if (typeof followTx === "function") followTx(chain, c.txid, `Faucet claim from ${o.by}`);
-        W.fcAt = 0;
+        out.textContent = `${claimed(o, c)} Next claim ${until(c.next)}.`; out.className = c.seen ? "msg ok" : "msg";
+        if (c.seen && typeof followTx === "function") followTx(chain, c.txid, `Faucet claim from ${o.by}`);
       } catch (e) { out.textContent = e.message; out.className = "msg bad"; btn.disabled = false; }
     } }, waiting ? `Next claim ${until(o.next)}` : empty ? "Empty for today" : "Claim");
     const limits = `${coin(o, o.amount)} a claim · one every ${wait(o.every)}${o.per_day ? ` · ${o.per_day} a day` : ""} · ${o.left} left today`;
-    return h("div", { class: "wl-recv" }, h("span", { class: "lbl" }, `${o.by}'s faucet`),
+    return h("div", { class: "wl-recv" }, h("span", { class: o.proven ? "lbl" : "lbl note", title: o.proven ? "" : "This arcade's operator has no @handle proven here" }, `${o.by}'s faucet`),
       h("div", {}, limits, o.note ? h("div", { class: "note" }, o.note) : null, h("div", {}, btn, " ", out)));
   };
   box.replaceChildren(...[h("h3", {}, `Faucets for ${rows[0] ? rows[0].name : "this coin"}`),
     !r.have_handle && rows.length ? h("p", { class: "note warn" }, "Faucets pay arcade users: claim your @handle (Wallet → Functions) to claim from them.") : null,
+    rows.length && r.have_handle ? h("p", { class: "note" }, `A claim is paid to the address above. The faucet's arcade learns your @handle, your internet address and that address. Never send coins to a faucet.`) : null,
     rows.length ? null : h("p", { class: "note" }, "No arcade offers a faucet for this coin right now. Operators turn one on in Options → Faucets."),
     ...rows.map(row)].filter(Boolean));
 }
