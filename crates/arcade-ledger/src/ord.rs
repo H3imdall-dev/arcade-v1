@@ -406,6 +406,10 @@ pub struct Born<'a> {
     /// The address of the key its reveal was signed with (crate::hdplay::signer_of), when its lock script starts with
     /// one; None on the dialects that don't say.
     pub signer: Option<String>,
+    /// Born cursed after the jubilee and so numbered as any other ("vindicated"); BRC-20 still leaves it out.
+    pub vindicated: bool,
+    /// Its parent, when one is in its transaction (the first, as ord's index keeps it).
+    pub parent: Option<[u8; 36]>,
 }
 
 /// An existing inscription moving in a transaction.
@@ -1048,7 +1052,8 @@ impl OrdIndexer {
         if number > 0 {
             for h in &self.hooks {
                 h.born(l, c, &Born { params: p, iid: &iid, number: number as u64, height: height, ctype: &ct, body: &body,
-                                     pieces: 1, txid: &n.txid, landed: landed.clone(), at: None, reinscription: n.reinscription, signer: None })?;
+                                     pieces: 1, txid: &n.txid, landed: landed.clone(), at: None, reinscription: n.reinscription, signer: None,
+                                     vindicated: n.vindicated, parent: n.parents.first().copied() })?;
             }
         }
         Ok(())
@@ -1678,7 +1683,8 @@ impl OrdIndexer {
             for h in &self.hooks {
                 h.born(l, c, &Born { params: p, iid: &iid, number, height: height, ctype: &ct, body: &cm.p.body,
                                      pieces: cm.p.pieces, txid: &txid, landed: landed.clone(), at: landed_at, reinscription: row.get("re").is_some(),
-                                     signer: signer.clone() })?;
+                                     signer: signer.clone(),
+                                     vindicated: false, parent: None })?;
             }
         }
         Ok(())

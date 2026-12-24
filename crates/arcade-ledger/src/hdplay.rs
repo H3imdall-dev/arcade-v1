@@ -2678,7 +2678,7 @@ pub fn fill(db: &ChainDb, p: &ChainParams, most: usize) -> Result<bool> {
                 }
                 Old::Op { number, height, iid, ct, body, txid, landed, signer } => {
                     let b = Born { params: p, iid, number: *number, height: *height, ctype: ct, body, pieces: 1, txid, landed: landed.clone(), at: None,
-                                   reinscription: false, signer: signer.clone() };
+                                   reinscription: false, signer: signer.clone(), vindicated: false, parent: None };
                     op_born(&l, c, &b, true)?;
                 }
             }

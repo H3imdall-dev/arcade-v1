@@ -41,8 +41,21 @@ pub fn protocol(p: &ChainParams) -> Option<(&'static str, bool)> {
         "shic" => Some(("shc-20", false)),
         // LTC-20: Litecoin's fork of BRC-20 (ord20-indexer, github.com/ynohtna92/ord20-indexer): read as BRC-20 is.
         "ltc" | "ltctest" | "ltcreg" => Some(("ltc-20", true)),
+        // BRC-20 on Bitcoin, as the OPI indexer (github.com/bestinslot-xyz/OPI) reads it: LTC-20's rules, plus
+        // [`BRC20_SELF_MINT_FROM`] and no vindicated inscription.
+        "btc" | "btctest" => Some(("brc-20", true)),
         _ => None,
     }
+}
+
+/// BRC-20's 5-byte ticks: from this Bitcoin block on, a deploy of a 5-byte tick with "self_mint": "true" counts, and
+/// only inscriptions whose parent is that deploy inscription mint it ("max" or "lim" "0": as much as a u64 holds).
+/// A 5-byte tick at a lower height, or without self_mint, is not an operation.
+pub const BRC20_SELF_MINT_FROM: u32 = 837_090;
+
+/// Whether a BRC-20 inscription at `height` may name a 5-byte tick.
+pub fn brc20_five(proto: &str, height: u32) -> bool {
+    proto == "brc-20" && height >= BRC20_SELF_MINT_FROM
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,7 +114,8 @@ impl Num {
 }
 
 pub enum Op {
-    Deploy { tick: String, max: String, lim: Option<String>, dec: Option<String> },
+    /// `self_mint`: "self_mint": "true" (BRC-20's 5-byte ticks; read on no other protocol).
+    Deploy { tick: String, max: String, lim: Option<String>, dec: Option<String>, self_mint: bool },
     Mint { tick: String, amt: String },
     Transfer { tick: String, amt: String },
 }
@@ -135,6 +149,8 @@ fn tick_ok(proto: &str, long: bool, tick: &str) -> bool {
         "wjk-20" => (1..=16).contains(&tick.chars().count()),
         _ if tick.len() == 4 => true,
         "drc-20" if long => (1..=6).contains(&tick.len()) && !tick.contains('|'),
+        // With `long` = [`brc20_five`]: whether the 5-byte tick was deployed self_mint is the deploy's to say.
+        "brc-20" if long => tick.len() == 5,
         _ => false,
     }
 }
@@ -178,7 +194,13 @@ pub fn token_op_at(proto: &str, brc: bool, long: bool, ctype: &str, body: &[u8])
         }
     };
     match o.get("op")?.as_str()? {
-        "deploy" => Some(Op::Deploy { tick, max: o.get("max")?.as_str()?.to_string(), lim: opt("lim")?, dec: opt("dec")? }),
+        "deploy" => {
+            let self_mint = proto == "brc-20" && o.get("self_mint").and_then(|v| v.as_str()) == Some("true");
+            if proto == "brc-20" && tick.len() == 5 && !self_mint {
+                return None;
+            }
+            Some(Op::Deploy { tick, max: o.get("max")?.as_str()?.to_string(), lim: opt("lim")?, dec: opt("dec")?, self_mint })
+        }
         "mint" => Some(Op::Mint { tick, amt: o.get("amt")?.as_str()?.to_string() }),
         "transfer" => Some(Op::Transfer { tick, amt: o.get("amt")?.as_str()?.to_string() }),
         _ => None,
@@ -244,7 +266,7 @@ impl TokensHook {
     fn apply(&self, l: &Logged, c: u16, b: &Born, owner: &str, op: Op) -> Result<()> {
         let tick_of = |t: &str| t.to_lowercase();
         match op {
-            Op::Deploy { tick, max, lim, dec } => {
+            Op::Deploy { tick, max, lim, dec, self_mint } => {
                 let t = tick_of(&tick);
                 if l.get(TICK, &k_tick(c, &t))?.is_some() {
                     return Ok(()); // duplicate tick
@@ -255,17 +277,28 @@ impl TokensHook {
                     return Ok(());
                 }
                 let dec = d.whole() as u32;
-                let Some(supply) = num(&max) else { return Ok(()) };
+                let Some(mut supply) = num(&max) else { return Ok(()) };
                 let lim_s = lim.filter(|x| !x.is_empty()).unwrap_or(max.clone());
-                let Some(limit) = num(&lim_s) else { return Ok(()) };
+                let Some(mut limit) = num(&lim_s) else { return Ok(()) };
+                // A self_mint deploy's "0": as much as a u64 holds.
+                let all = Num { m: MAX_SUPPLY, scale: 0 };
+                if self_mint && supply.m == 0 {
+                    supply = all;
+                }
+                if self_mint && limit.m == 0 {
+                    limit = supply;
+                }
                 for x in [&supply, &limit] {
                     if x.m == 0 || !x.le_int(MAX_SUPPLY) {
                         return Ok(());
                     }
                 }
                 let (Some(su), Some(li)) = (supply.units(dec), limit.units(dec)) else { return Ok(()) };
-                let row = json!({"shown": tick, "id": iid_str(b.iid), "n": b.number, "supply": su.to_string(), "lim": li.to_string(),
+                let mut row = json!({"shown": tick, "id": iid_str(b.iid), "n": b.number, "supply": su.to_string(), "lim": li.to_string(),
                                  "dec": dec, "minted": "0", "deployer": owner, "h": b.height});
+                if self_mint {
+                    row["self_mint"] = json!(true);
+                }
                 l.put(TICK, &k_tick(c, &t), row.to_string().as_bytes())
             }
             op => {
@@ -284,6 +317,10 @@ impl TokensHook {
                 let supply = big(&info["supply"]);
                 let (o, tr) = bal(l, c, owner, &t)?;
                 if mint {
+                    // A self_mint tick: minted only by a child of its deploy inscription.
+                    if info["self_mint"] == true && b.parent.map(|p| iid_str(&p)).as_deref() != info["id"].as_str() {
+                        return Ok(());
+                    }
                     let minted = big(&info["minted"]);
                     if units == 0 || units > big(&info["lim"]) || minted >= supply {
                         return Ok(());
@@ -318,12 +355,16 @@ impl OrdHook for TokensHook {
             return Ok(());
         }
         let Some((proto, brc)) = protocol(b.params) else { return Ok(()) };
+        // BRC-20 leaves out inscriptions born cursed and numbered after the jubilee (OPI's cursed_for_brc20).
+        if proto == "brc-20" && b.vindicated {
+            return Ok(());
+        }
         let long = long_ticks(b.params, b.height);
         if long && l.get(crate::ord::STATE, &long_mark_key(c))?.is_none() {
             // Read with the long-tick rule from here: never read again (catch_up_long_ticks).
             l.put(crate::ord::STATE, &long_mark_key(c), &b.height.to_be_bytes())?;
         }
-        match token_op_at(proto, brc, long, b.ctype, b.body) {
+        match token_op_at(proto, brc, long || brc20_five(proto, b.height), b.ctype, b.body) {
             Some(op) if self.groups.as_ref().is_none_or(|g| g.contains(&tick_group(op_tick(&op)))) => self.apply(l, c, b, owner, op),
             _ => Ok(()),
         }
@@ -497,7 +538,8 @@ pub fn catch_up_long_ticks(db: &ChainDb, p: &ChainParams, groups: Option<Vec<u8>
         for (_, ev) in &evs {
             match ev {
                 Ev::Born { iid, number, height, ctype, body, txid, landed } => {
-                    let b = Born { params: p, iid, number: *number, height: *height, ctype, body, pieces: 1, txid, landed: landed.clone(), at: None, reinscription: false, signer: None };
+                    let b = Born { params: p, iid, number: *number, height: *height, ctype, body, pieces: 1, txid, landed: landed.clone(), at: None, reinscription: false, signer: None,
+                                   vindicated: false, parent: None };
                     hook.born(&l, c, &b)?;
                     out.ops += 1;
                 }
@@ -538,5 +580,57 @@ mod tests {
         assert!(matches!(token_op("wjk-20", false, "text/plain", deploy), Some(Op::Deploy { .. })));
         assert!(token_op("wjk-20", false, "text/plain", br#"{"p":"wjk-20","op":"mint","tick":"abcdefghijklmnopq","amt":"1"}"#).is_none());
         assert!(token_op("prc-20", false, "text/plain", br#"{"p":"prc-20","op":"mint","tick":"wojak","amt":"1000"}"#).is_none());
+    }
+
+    /// BRC-20 on Bitcoin: 4-byte ticks as LTC-20; a vindicated inscription counts for nothing; 5-byte ticks only from
+    /// BRC20_SELF_MINT_FROM, only deployed self_mint ("0" = a u64's worth), and minted only by the deploy's children.
+    #[test]
+    fn brc20_ticks_self_mint_and_vindicated() {
+        let p = arcade_chain::params::by_key("btc").unwrap();
+        assert_eq!(protocol(p), Some(("brc-20", true)));
+        let ltc = arcade_chain::params::by_key("ltc").unwrap();
+        assert_eq!(protocol(ltc), Some(("ltc-20", true)), "LTC-20 unchanged");
+        let dir = tempfile::tempdir().unwrap();
+        let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+        let c = p.chain_no;
+        db.add_indexer(c, std::sync::Arc::new(crate::ord::OrdIndexer::new(&["tokens"]))).unwrap();
+        let hook = TokensHook { groups: None };
+        let txid = arcade_chain::Hash256::ZERO;
+        let mut n = 0u64;
+        let mut go = |height: u32, who: &str, body: &str, vindicated: bool, parent: Option<[u8; 36]>| -> [u8; 36] {
+            n += 1;
+            let mut iid = [0u8; 36];
+            iid[..8].copy_from_slice(&n.to_be_bytes());
+            let b = Born { params: p, iid: &iid, number: n, height, ctype: "text/plain;charset=utf-8", body: body.as_bytes(), pieces: 1,
+                           txid: &txid, landed: Some(who.into()), at: None, reinscription: false, signer: None, vindicated, parent };
+            db.store(c).write(|w| hook.born(&Logged::new(w), c, &b)).unwrap();
+            iid
+        };
+        let e18 = |x: u128| (x * 10u128.pow(18)).to_string();
+        let bal = |who: &str, t: &str| balances(&db, c, who).into_iter().find(|b| b.0 == t).map(|b| b.1);
+
+        go(779_832, "A", r#"{"p":"brc-20","op":"deploy","tick":"ordi","max":"21000000","lim":"1000"}"#, false, None);
+        go(779_900, "A", r#"{"p":"brc-20","op":"mint","tick":"ordi","amt":"1000"}"#, false, None);
+        go(824_600, "A", r#"{"p":"brc-20","op":"mint","tick":"ordi","amt":"1000"}"#, true, None);
+        assert_eq!(bal("A", "ordi"), Some(e18(1000)), "the vindicated mint counts for nothing");
+        assert!(go(800_000, "B", r#"{"p":"ltc-20","op":"mint","tick":"ordi","amt":"1"}"#, false, None) != [0; 36]);
+        assert_eq!(bal("B", "ordi"), None, "another protocol's note");
+
+        go(837_000, "A", r#"{"p":"brc-20","op":"deploy","tick":"early","max":"0","self_mint":"true"}"#, false, None);
+        assert!(tick(&db, c, "early").is_none(), "5-byte before the height");
+        go(840_000, "A", r#"{"p":"brc-20","op":"deploy","tick":"plain","max":"100","lim":"10"}"#, false, None);
+        assert!(tick(&db, c, "plain").is_none(), "5-byte without self_mint");
+        let dep = go(840_000, "A", r#"{"p":"brc-20","op":"deploy","tick":"Dummy","max":"0","self_mint":"true"}"#, false, None);
+        let row = tick(&db, c, "dummy").unwrap();
+        assert_eq!(row["supply"], json!(e18(u64::MAX as u128)), "max 0: a u64's worth");
+        assert_eq!(row["lim"], row["supply"]);
+        go(840_001, "B", r#"{"p":"brc-20","op":"mint","tick":"dummy","amt":"5"}"#, false, None);
+        go(840_001, "B", r#"{"p":"brc-20","op":"mint","tick":"dummy","amt":"5"}"#, false, Some([9; 36]));
+        assert_eq!(bal("B", "dummy"), None, "no parent, or another parent: no mint");
+        go(840_002, "A", r#"{"p":"brc-20","op":"mint","tick":"dummy","amt":"5"}"#, false, Some(dep));
+        assert_eq!(bal("A", "dummy"), Some(e18(5)), "a child of the deploy mints");
+        // 4-byte ticks never need self_mint, and a 6-byte one is not BRC-20.
+        go(840_003, "A", r#"{"p":"brc-20","op":"deploy","tick":"sixsix","max":"0","self_mint":"true"}"#, false, None);
+        assert!(tick(&db, c, "sixsix").is_none());
     }
 }
