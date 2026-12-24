@@ -246,7 +246,7 @@ fn listen(node: &Node, peer: &mut Peer, dur: Duration) -> Result<(), String> {
 }
 
 /// [`listen`] for chain `p` (the home chain or an installed one, whose peer was dialed with relay on): announced
-/// transactions go into its mempool (and to the mesh, crate::mempoolshare); back early when a block is announced or
+/// transactions go into its mempool once checked (and to the mesh, crate::mempoolshare); back early when a block is announced or
 /// `back()` says so. Installed chains slept between rounds instead, so their pools held only the arcades' own
 /// transactions and a lender shared an empty one (Kiko 2026-11-25: the mempool "rain" was dry).
 pub(crate) fn listen_chain(node: &Node, p: &'static arcade_chain::params::ChainParams, peer: &mut Peer, dur: Duration, back: impl Fn() -> bool) -> Result<(), String> {
@@ -293,7 +293,7 @@ pub(crate) fn listen_chain(node: &Node, p: &'static arcade_chain::params::ChainP
                 "headers" => return Ok(()),
                 "tx" => {
                     if let Ok(tx) = arcade_chain::Tx::parse_with(&m.payload, &p.format) {
-                        let _ = crate::mempoolshare::add(node, p, &tx);
+                        crate::mempoolshare::queue_peer_tx(node, p, tx);
                     }
                 }
                 _ => {}
@@ -344,6 +344,12 @@ mod tests {
         let outs = vec![TxOutSpec { value: 1400, script: crate::sitesvc::tests::p2pkh(5) }];
         let good = sign_keyhash(t.p, 1, &coins[..1], &outs, &crate::mempoolshare::tests::key(), 0).unwrap();
         let (raw, txid) = (good.raw.clone(), good.txid);
+        // Before it, two nobody asked for: a spend of another coin its owner never signed, and a payment
+        // from a coin that doesn't exist.
+        let own = &coins[1].outpoint;
+        let forged = crate::sitesvc::tests::tx(&[(own.txid, own.vout)], &[(1300, crate::sitesvc::tests::p2pkh(6))], 0).raw;
+        let made_up = crate::sitesvc::tests::tx(&[(arcade_chain::Hash256([0xee; 32]), 0)], &[(100_000_000, crate::sitesvc::tests::p2pkh(5))], 0).raw;
+        let junk = [forged, made_up];
         let p = t.p;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
@@ -352,6 +358,9 @@ mod tests {
             let _ = read_message(&mut s, p.magic).unwrap();
             s.write_all(&encode_message(p.magic, "version", &version_payload(p, None, 1, true))).unwrap();
             s.write_all(&encode_message(p.magic, "verack", &[])).unwrap();
+            for j in &junk {
+                s.write_all(&encode_message(p.magic, "tx", j)).unwrap();
+            }
             s.write_all(&encode_message(p.magic, "inv", &getdata_payload(1, &[txid]))).unwrap();
             loop {
                 let Ok(m) = read_message(&mut s, p.magic) else { return };
@@ -366,7 +375,8 @@ mod tests {
         listen_chain(&t.node, p, &mut peer, Duration::from_secs(20), || false).unwrap();
         assert!(started.elapsed() < Duration::from_secs(10), "back on the block announcement");
         let pool = t.node.chain.mempool(p.chain_no).unwrap();
-        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.len(), 1, "the one that checks out, neither of the others");
         assert_eq!(pool[0].1, good.raw);
+        assert!(t.node.chain.mempool_spender(p.chain_no, &coins[1].outpoint).unwrap().is_none(), "nobody else's word hides a coin");
     }
 }

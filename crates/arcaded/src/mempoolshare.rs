@@ -245,6 +245,49 @@ pub fn queue_frame(node: &Node, head: Value) {
     qs.insert(id, tx);
 }
 
+/// A transaction one of the coin's own peers sent, for the pool: checked as another arcade's is (`check`), off the
+/// thread that listens for blocks. A coin peer is anybody: a made-up spend of somebody's coins would hide them from
+/// their own sends here, and a made-up payment would show as waiting. Past QUEUED_FRAMES waiting, new ones are dropped
+/// (a block brings them).
+pub fn queue_peer_tx(node: &Node, p: &'static ChainParams, tx: Tx) {
+    use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+    use std::sync::{Mutex, OnceLock};
+    type Q = SyncSender<(&'static ChainParams, Tx)>;
+    let Some(me) = node.try_arc() else {
+        on_peer_tx(node, p, &tx); // (a bare node in a test: no thread can hold it)
+        return;
+    };
+    // One checker per node, apart from the links' (a peer sending many can't crowd other arcades' out).
+    static QS: OnceLock<Mutex<HashMap<String, Q>>> = OnceLock::new();
+    let id = node.id_hex();
+    let mut qs = QS.get_or_init(Default::default).lock().unwrap();
+    let item = match qs.get(&id) {
+        Some(q) => match q.try_send((p, tx)) {
+            Ok(()) | Err(TrySendError::Full(_)) => return,
+            Err(TrySendError::Disconnected(item)) => item,
+        },
+        None => (p, tx),
+    };
+    let (send, rx) = sync_channel::<(&'static ChainParams, Tx)>(QUEUED_FRAMES);
+    let weak = std::sync::Arc::downgrade(&me);
+    let spawned = std::thread::Builder::new().name("coin peer pool".into()).spawn(move || {
+        for (p, tx) in rx {
+            let Some(n) = weak.upgrade() else { return };
+            on_peer_tx(&n, p, &tx);
+        }
+    });
+    // (No thread to be had: this one is left out, never pooled unchecked.)
+    if spawned.is_ok() {
+        let _ = send.try_send(item);
+        qs.insert(id, send);
+    }
+}
+
+/// Pool a coin peer's transaction if it checks out; whether it was pooled.
+fn on_peer_tx(node: &Node, p: &ChainParams, tx: &Tx) -> bool {
+    check(node, p, tx).is_ok() && add(node, p, tx)
+}
+
 /// An `mp` frame from a link.
 pub fn on_frame(node: &Node, head: &Value) {
     // The home chain as this arcade runs it (its own parameters), any other by its network name.
