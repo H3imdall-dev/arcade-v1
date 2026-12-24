@@ -411,6 +411,10 @@ pub struct Challenge {
     merkle_root: Hash256,
 }
 
+/// Items a block being made may lose to the check of all of them together before it goes without any
+/// ([`Registry::fitting`]).
+const FITTING_DROPS: usize = 8;
+
 #[derive(Clone, Debug)]
 pub struct Registry {
     net: Net,
@@ -434,9 +438,6 @@ pub struct Registry {
     punished: BTreeSet<Key>,
     /// This arcade's source chain headers, for fraud proofs.
     sources: SourceView,
-    /// Blocks this arcade took before join again (a move to another branch failed): what their fraud proofs said of a
-    /// source chain was judged then and isn't asked again of headers that may have changed since.
-    rejoining: bool,
     /// Open fraud challenges (second kind), by id.
     challenges: BTreeMap<Hash, Challenge>,
     /// Keys without draw weight until a height: their challenge or demand was answered.
@@ -448,6 +449,9 @@ pub struct Registry {
     /// Per segment: the block its last registered replica owned by any key but its listing's poster went in (rules
     /// version 10: a listing no one but its poster has held for `Net::orphan_periods` audit periods may be replaced).
     last_held: BTreeMap<Hash, u64>,
+    /// Blocks this arcade joined before are joined again ([`Storage::trust`]): what their items say of the source chains
+    /// was judged when they first were.
+    again: bool,
     /// Ops are being taken back (take_back): a replica count reaching 0 then is not a replica going.
     undoing: bool,
 }
@@ -565,7 +569,7 @@ impl Registry {
             audits: BTreeMap::new(),
             punished: BTreeSet::new(),
             sources: SourceView::default(),
-            rejoining: false,
+            again: false,
             challenges: BTreeMap::new(),
             silenced: BTreeMap::new(),
             demands: BTreeMap::new(),
@@ -1084,50 +1088,89 @@ impl Registry {
         at >= 1 && at < height && height - at <= params::VERDICT_WINDOW && last_turn(&self.net, &Earner::Owner(*owner), height).is_none_or(|t| at >= t)
     }
 
-    /// Of `items`, in order, the ones the next block (at `height`) can carry.
+    /// The state the items of the block at `height` are judged in: this one after what the block does first (its turn's
+    /// release, `step`).
+    pub fn at_items(&self, height: u64) -> Registry {
+        let mut r = self.clone();
+        let mut ops = Vec::new();
+        for op in r.release_at(height).ops {
+            r.put(op, &mut ops);
+        }
+        r
+    }
+
+    /// Whether a block at `height` could carry `item` on its own, on a state made by [`Registry::at_items`] for that
+    /// height. The state is left as it was.
+    pub fn takes(&mut self, item: &Item, height: u64) -> Result<(), BlockError> {
+        let (pot, work) = (self.pot, self.work.clone());
+        let (cu, ops) = self.items(std::slice::from_ref(item), height)?;
+        self.take_back(ops);
+        self.catalog.undo(cu);
+        self.pot = pot;
+        self.work = work;
+        Ok(())
+    }
+
+    /// Of `items`, in order, the ones the next block (at `height`) can carry: together, judged exactly as the block is
+    /// (`step`: the turn's release, then the catalog's items, then the rest in their order). A block refused for one
+    /// item is a block lost, and with it its writer's turn at that height.
     pub fn fitting(&self, items: &[Item], height: u64) -> Vec<Item> {
-        // As a block's step does it: the turn's release first, then the catalog items, then the others in order.
-        let mut start = self.clone();
-        for op in self.release_at(height).ops {
-            start.put(op, &mut Vec::new());
-        }
-        let listing = |i: &Item| matches!(i, Item::CatalogEntry(_) | Item::Attest(_));
-        let mut copy = start.clone();
-        let mut fits = vec![false; items.len()];
-        for pass in [true, false] {
-            for (n, i) in items.iter().enumerate().filter(|(_, i)| listing(i) == pass) {
-                // Keep the effect so later items are checked after it.
-                fits[n] = copy.items(std::slice::from_ref(i), height).is_ok();
+        let base = self.at_items(height);
+        // The order they are judged in: the catalog's first.
+        let of_catalog = |i: &usize| matches!(items[*i], Item::CatalogEntry(_) | Item::Attest(_));
+        let mut order: Vec<usize> = (0..items.len()).filter(of_catalog).collect();
+        order.extend((0..items.len()).filter(|i| !of_catalog(i)));
+        // One after another, each after the effects of the ones kept.
+        let mut copy = base.clone();
+        order.retain(|&i| copy.items(std::slice::from_ref(&items[i]), height).is_ok());
+        // Then all at once, as the block has them: one that only fitted on its own goes (the longest run that passes
+        // ends right before it).
+        let whole = |of: &[usize]| base.clone().items(&of.iter().map(|&i| items[i].clone()).collect::<Vec<_>>(), height).is_ok();
+        for _ in 0..FITTING_DROPS {
+            if order.is_empty() || whole(&order) {
+                order.sort_unstable();
+                return order.into_iter().map(|i| items[i].clone()).collect();
             }
+            let (mut good, mut bad) = (0, order.len());
+            while bad - good > 1 {
+                let mid = (good + bad) / 2;
+                if whole(&order[..mid]) {
+                    good = mid;
+                } else {
+                    bad = mid;
+                }
+            }
+            order.remove(good);
         }
-        let mut out: Vec<Item> = items.iter().zip(&fits).filter(|(_, f)| **f).map(|(i, _)| i.clone()).collect();
-        // The whole list as the block will hold it: a writer signs one block on a parent and never a second, so it must
-        // be one the rules take. One item too many costs the later ones, not the block.
-        while !out.is_empty() && start.clone().items(&out, height).is_err() {
-            let keep = out.len() / 2;
-            out.truncate(keep);
+        Vec::new()
+    }
+
+    /// The source chain's header at `at`, as this arcade follows it, once `deep` (the height that must be) is
+    /// FRAUD_DEPTH under the tip there. None while blocks judged before join again ([`Storage::trust`]).
+    fn source_header(&self, chain: &str, deep: u64, at: u64) -> Result<Option<Hash256>, BlockError> {
+        if self.again {
+            return Ok(None);
         }
-        out
+        let src = self.sources.0.as_ref().ok_or(BlockError::Waiting("this arcade doesn't follow the source chain's headers"))?;
+        let tip = src.tip(chain).ok_or(BlockError::Waiting("this arcade doesn't follow that source chain"))?;
+        if tip < deep.saturating_add(FRAUD_DEPTH) {
+            return Err(BlockError::Waiting("this arcade's source headers aren't that deep yet"));
+        }
+        src.hash_at(chain, at).map(Some).ok_or(BlockError::Waiting("this arcade doesn't have that source header yet"))
+    }
+
+    /// Whether `key` has something on this chain that costs to have: draw weight, registered replicas, or pay it is
+    /// owed. Any number of other keys can be made for nothing.
+    pub fn knows(&self, key: &Key) -> bool {
+        Storage::weight(self, key) > 0
+            || self.owners.get(key).is_some_and(|o| !o.replicas.is_empty())
+            || self.accrued.contains_key(&(turn(&self.net, &Earner::Owner(*key)), Earner::Owner(*key)))
     }
 
     /// Apply storage items in order; on an error nothing is changed.
     /// Give the registry this arcade's source chain headers (fraud proofs are judged with them).
     pub fn set_sources(&mut self, s: std::sync::Arc<dyn Sources>) {
         self.sources = SourceView(Some(s));
-    }
-
-    /// The source chain's header at `at`, as this arcade follows it, once it is FRAUD_DEPTH under the tip there (`deep`:
-    /// the height that must be). None while blocks taken before join again: judged when they were taken.
-    fn source_header(&self, chain: &str, deep: u64, at: u64) -> Result<Option<Hash256>, BlockError> {
-        if self.rejoining {
-            return Ok(None);
-        }
-        let src = self.sources.0.clone().ok_or(BlockError::Waiting("this arcade doesn't follow the source chain's headers"))?;
-        let tip = src.tip(chain).ok_or(BlockError::Waiting("this arcade doesn't follow that source chain"))?;
-        if tip < deep + FRAUD_DEPTH {
-            return Err(BlockError::Waiting("this arcade's source headers aren't that deep yet"));
-        }
-        src.hash_at(chain, at).map(Some).ok_or(BlockError::Waiting("this arcade doesn't have that source header yet"))
     }
 
     fn items(&mut self, items: &[Item], height: u64) -> Result<(catalog::Undo, Vec<Op>), BlockError> {
@@ -1213,6 +1256,9 @@ impl Registry {
         }
         if self.work.in_block(height, s.lane) + before.iter().filter(|b| b.0 == s.lane).count() >= params::MAX_STAMPS_PER_LANE {
             return Err(no("stamp: its lane's places in the block are taken"));
+        }
+        if self.again {
+            return Ok((s.lane, s.payout(), id));
         }
         // Out of memory for RandomX's cache is this arcade's trouble, not the block's: wait instead of refusing it.
         let h = s.hash(&self.rx_key(height)).ok_or(BlockError::Waiting("RandomX couldn't run here"))?;
@@ -1565,8 +1611,7 @@ impl Registry {
         let at = f.row.row(crate::segment::row_at(block_bytes, e.first, f.height)).ok_or(no("fraud proof: the run doesn't hold that table row"))?;
         let h80 = f.header.bytes(at, 80).ok_or(no("fraud proof: the run doesn't hold that block's header"))?;
         let theirs = arcade_chain::hash::sha256d(&h80);
-        let ours = self.source_header(&e.chain, f.height, f.height)?;
-        if ours == Some(theirs) {
+        if self.source_header(&e.chain, f.height, f.height)? == Some(theirs) {
             return Err(no("fraud proof: that header is the source chain's"));
         }
         self.catalog.remove(&f.segment, cu);
@@ -1594,27 +1639,29 @@ impl Registry {
             return Err(no("ord proof: not an inscription's row"));
         }
         let val = val.ok_or(no("ord proof: that row is a removal"))?;
-        let src = self.sources.0.clone().ok_or(BlockError::Waiting("this arcade doesn't follow the source chain's headers"))?;
-        let claim = src.ord_claim(&val).ok_or(no("ord proof: not a one-piece inscription's row"))?;
-        let p = arcade_chain::params::by_key(&e.chain).ok_or(no("ord proof: not a chain this arcade knows"))?;
-        let tx = arcade_chain::Tx::parse_with(&f.tx, &p.format).map_err(|_| no("ord proof: not one whole transaction"))?;
-        if tx.txid.0 != claim.txid || f.header.len() != 80 {
-            return Err(no("ord proof: that isn't the inscription's transaction, or not a header"));
-        }
-        let path: Vec<Hash256> = f.path.iter().map(|h| Hash256(*h)).collect();
-        let root: [u8; 32] = f.header[36..68].try_into().expect("80 bytes");
-        let index = u32::try_from(f.index).map_err(|_| no("ord proof: no such position"))?;
-        if arcade_chain::hash::merkle_branch_root(tx.txid, &path, index).0 != root {
-            return Err(no("ord proof: the transaction isn't in that block"));
-        }
-        let ours = self.source_header(&e.chain, f.at.max(f.height), f.at)?;
-        if ours.is_some_and(|o| o != arcade_chain::hash::sha256d(&f.header)) {
-            return Err(no("ord proof: that header isn't the source chain's"));
-        }
-        let env = src.envelope(&e.chain, &f.tx, claim.e).ok_or(BlockError::Waiting("this arcade can't read that chain's envelopes"))?;
-        let right = f.at == claim.height && env == Some((claim.content_type.clone(), claim.size));
-        if right {
-            return Err(no("ord proof: that row is right"));
+        if !self.again {
+            let src = self.sources.0.clone().ok_or(BlockError::Waiting("this arcade doesn't follow the source chain's headers"))?;
+            let claim = src.ord_claim(&val).ok_or(no("ord proof: not a one-piece inscription's row"))?;
+            let p = arcade_chain::params::by_key(&e.chain).ok_or(no("ord proof: not a chain this arcade knows"))?;
+            let tx = arcade_chain::Tx::parse_with(&f.tx, &p.format).map_err(|_| no("ord proof: not one whole transaction"))?;
+            if tx.txid.0 != claim.txid || f.header.len() != 80 {
+                return Err(no("ord proof: that isn't the inscription's transaction, or not a header"));
+            }
+            let path: Vec<Hash256> = f.path.iter().map(|h| Hash256(*h)).collect();
+            let root: [u8; 32] = f.header[36..68].try_into().expect("80 bytes");
+            let index = u32::try_from(f.index).map_err(|_| no("ord proof: no such position"))?;
+            if arcade_chain::hash::merkle_branch_root(tx.txid, &path, index).0 != root {
+                return Err(no("ord proof: the transaction isn't in that block"));
+            }
+            let ours = self.source_header(&e.chain, f.at.max(f.height), f.at)?;
+            if ours != Some(arcade_chain::hash::sha256d(&f.header)) {
+                return Err(no("ord proof: that header isn't the source chain's"));
+            }
+            let env = src.envelope(&e.chain, &f.tx, claim.e).ok_or(BlockError::Waiting("this arcade can't read that chain's envelopes"))?;
+            let right = f.at == claim.height && env == Some((claim.content_type.clone(), claim.size));
+            if right {
+                return Err(no("ord proof: that row is right"));
+            }
         }
         self.catalog.remove(&f.segment, cu);
         let gone: Vec<Hash> = self.replicas.iter().filter(|(_, r)| r.segment == f.segment).map(|(id, _)| *id).collect();
@@ -1893,10 +1940,6 @@ impl Storage for Registry {
         self.release_at(height).paid.into_iter().filter_map(|(pay, amount)| Some((amount, script::pay_to(&self.net, &pay)?))).collect()
     }
 
-    fn rejoining(&mut self, on: bool) {
-        self.rejoining = on;
-    }
-
     /// An owner is paid at the address its registration named; a genesis holder at its genesis address.
     fn writer_payout(&self, writer: &Key) -> Option<Vec<u8>> {
         let pay = self.owners.get(writer).map(|o| o.payout).or_else(|| self.genesis.get(writer).map(|g| g.1))?;
@@ -1907,6 +1950,10 @@ impl Storage for Registry {
     /// epoch's end the settlement of the pot, then its reward and fees into the pot.
     fn apply(&mut self, block: &Block, at: &Applied) -> Result<Self::Undo, BlockError> {
         self.step(&block.items, at)
+    }
+
+    fn trust(&mut self, on: bool) {
+        self.again = on;
     }
 
     fn undo(&mut self, u: Self::Undo) {
@@ -2757,6 +2804,58 @@ mod tests {
         assert!(r.pay_weight(&k2) > 0);
     }
 
+    /// What a block takes is judged after its turn's release: a writer that asked before it wrote blocks nobody took.
+    #[test]
+    fn a_block_is_made_of_items_it_can_carry_after_its_release() {
+        let (mut r, id) = registered();
+        let (s2, k2) = key(2);
+        assert!(r.knows(&k2) && !r.knows(&key(77).1), "an owner is known; a key just made isn't");
+        let t = turn(&NET, &Earner::Owner(k2));
+        let ask = |r: &Registry, h: u64| {
+            let mut q = Reaudit { replica: id, missed: h - 1, sig: [0; 64] };
+            q.sig = block::sign(&s2, &q.message(&NET, &r.block_at(h - 1).unwrap().0));
+            Item::Reaudit(q)
+        };
+        // Its audits pass unanswered, turn after turn, until its replica is removed: in the release of that turn.
+        let mut h = (18..).find(|h| h % P == t).unwrap();
+        let gone = (0..20).any(|_| {
+            run_to(&mut r, h - 1);
+            let items = [ask(&r, h)];
+            let fit = r.fitting(&items, h);
+            let mut next = r.clone();
+            next.step(&fit, &at(h)).expect("a block of the items that fit is taken");
+            let mut empty = r.clone();
+            empty.step(&[], &at(h)).unwrap();
+            let removed = !empty.registered(&id);
+            if removed {
+                assert!(r.clone().items(&items, h).is_ok(), "on the state before the release it still fits");
+                assert!(r.clone().step(&items, &at(h)).is_err(), "and the block is refused");
+                assert!(fit.is_empty());
+            }
+            h += P;
+            removed
+        });
+        assert!(gone);
+    }
+
+    #[test]
+    fn items_judged_for_the_next_block_leave_the_state_as_it_was() {
+        let (r, _) = registered();
+        let mut next = r.at_items(20);
+        let before = format!("{next:?}");
+        let good = Item::Equivocation(Box::new(two_blocks(2, 4)));
+        let again = Item::Equivocation(Box::new(two_blocks(2, 5)));
+        next.takes(&good, 20).unwrap();
+        assert_eq!(format!("{next:?}"), before);
+        // One nobody can answer to: an audit commit for a pick there isn't.
+        assert!(next.takes(&Item::AuditCommit(AuditCommit { replica: [9; 32], pick: 3, root: [1; 32], sig: [0; 64] }), 20).is_err());
+        assert_eq!(format!("{next:?}"), before);
+        // Both fit alone; in one block only the first.
+        assert_eq!(r.fitting(&[good.clone(), again.clone()], 20), [good.clone()]);
+        assert_eq!(r.fitting(&[again.clone(), good], 20), [again]);
+        assert!(r.fitting(&[], 20).is_empty());
+    }
+
     /// The source headers a test arcade knows: `tip`, and the hash of `real` header bytes at `at` (others unknown).
     struct Src {
         chain: &'static str,
@@ -2820,12 +2919,13 @@ mod tests {
         let id = block::replica_id(&NET, &seg, &k2);
         r.put(Op::Proved(k2, Commit { payout: pay(2), replicas: vec![(seg, [5; 32])], height: 2 }, None), &mut Vec::new());
         assert!(r.registered(&id));
-        // A block with that proof, taken before, joins again whatever the source headers say by now.
-        let mut again = r.clone();
-        again.set_sources(std::sync::Arc::new(Src { chain: "peptest", tip: 1, at: h, hash: header_hash }));
-        assert!(again.items(&[item()], 3).is_err());
-        again.rejoining(true);
-        again.items(&[item()], 3).unwrap();
+        // A block that held it, joined again on an arcade whose source headers have moved since (or are gone): as before.
+        let mut back = r.clone();
+        back.sources = SourceView::default();
+        assert!(waits(&mut back));
+        back.trust(true);
+        back.items(&[item()], 3).unwrap();
+        assert!(back.catalog.was_removed(&seg));
         r.items(&[item()], 3).unwrap();
         assert!(r.catalog.get(&seg).is_none() && r.catalog.was_removed(&seg));
         assert!(!r.registered(&id) && r.pay_weight(&k2) == 0);

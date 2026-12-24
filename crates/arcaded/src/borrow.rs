@@ -642,7 +642,7 @@ fn host_part(addr: &str) -> &str {
 
 /// Lenders are counted by IPv4 /24 and IPv6 /64: machines one operator runs side by side in one
 /// block of addresses count once.
-fn ip_bucket(ip: std::net::IpAddr) -> String {
+pub(crate) fn ip_bucket(ip: std::net::IpAddr) -> String {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();

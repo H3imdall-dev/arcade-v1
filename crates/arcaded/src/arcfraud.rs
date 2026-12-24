@@ -19,7 +19,7 @@ use arcade_arc::sloth::DATA_LEAF;
 use arcade_chain::Hash256;
 use arcade_mesh::link::{Frame, Link, LinkError};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -38,6 +38,9 @@ static OUTBOX: Mutex<Option<HashMap<String, VecDeque<Value>>>> = Mutex::new(None
 static INBOX: Mutex<Option<HashMap<u64, (Value, Vec<u8>)>>> = Mutex::new(None);
 /// Segments checked against our own root: right, or dealt with.
 static CHECKED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
+/// Ord segments that aren't ours, with no proof found yet: when each was last looked into, and how often that is.
+static ORD_LOOKED: Mutex<BTreeMap<Hash, Instant>> = Mutex::new(BTreeMap::new());
+const ORD_AGAIN: Duration = Duration::from_secs(3600);
 /// Challenges this arcade couldn't answer (said once).
 static UNANSWERED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
 /// Merge-mined segments left undemanded (logged once each).
@@ -217,8 +220,9 @@ fn watch(node: &Node) -> Result<(), String> {
             for peer in holders {
                 if let Some(proof) = investigate_coins(node, p, &l.entry, &l.id, &peer) {
                     eprintln!("arc: {} coins record of block {} is wrong (entry {}): fraud proof posted", p.name, proof.height, proof.entry);
-                    crate::arcseg::add(Item::BadCoins(Box::new(proof)));
-                    CHECKED.lock().unwrap().insert(l.id);
+                    if crate::arcseg::post(Item::BadCoins(Box::new(proof))) {
+                        CHECKED.lock().unwrap().insert(l.id);
+                    }
                     break;
                 }
             }
@@ -227,14 +231,17 @@ fn watch(node: &Node) -> Result<(), String> {
         // inscription's.
         for (first, last, l) in reg.catalog().spans(p.key, segment::FAMILY_ORD) {
             let Some(l) = l else { continue };
-            if CHECKED.lock().unwrap().contains(&l.id) {
+            // One that isn't ours is looked into again every ORD_AGAIN until its proof is found: its holders may have
+            // been away.
+            if CHECKED.lock().unwrap().contains(&l.id) || ORD_LOOKED.lock().unwrap().get(&l.id).is_some_and(|t| t.elapsed() < ORD_AGAIN) {
                 continue;
             }
             let Some((bytes, root)) = crate::arcseg::root_of(node, p, segment::FAMILY_ORD, first, last) else { continue };
-            CHECKED.lock().unwrap().insert(l.id);
             if (bytes, root) == (l.entry.bytes, l.entry.root) {
+                CHECKED.lock().unwrap().insert(l.id);
                 continue;
             }
+            ORD_LOOKED.lock().unwrap().insert(l.id, Instant::now());
             if crate::sealflow::mismatch(&format!("{} ord {first}", p.key)) {
                 eprintln!("arc: the listed {} ord segment {first}..={last} isn't the one this arcade makes: looking for the proof", p.name);
             }
@@ -246,7 +253,9 @@ fn watch(node: &Node) -> Result<(), String> {
             for peer in holders {
                 if let Some(proof) = investigate_ord(node, p, &l.entry, &l.id, &peer) {
                     eprintln!("arc: {} ord record of block {} is wrong (row {}): fraud proof posted", p.name, proof.height, proof.entry);
-                    crate::arcseg::add(Item::BadOrd(Box::new(proof)));
+                    if crate::arcseg::post(Item::BadOrd(Box::new(proof))) {
+                        CHECKED.lock().unwrap().insert(l.id);
+                    }
                     break;
                 }
             }
@@ -323,16 +332,18 @@ fn watch(node: &Node) -> Result<(), String> {
             }
             if !reachable {
                 eprintln!("arc: no holder of the listed {} segment {first}..={last} hands out its leaves: demanding them on the chain", p.name);
-                let _ = demand(node, &net, &l.id, 0, 16);
-                CHECKED.lock().unwrap().insert(l.id);
+                if demand(node, &net, &l.id, 0, 16).is_ok() {
+                    CHECKED.lock().unwrap().insert(l.id);
+                }
                 continue;
             }
             for peer in holders {
                 match investigate(node, p, &l.entry, &l.id, &peer, kind) {
                     Some(proof) => {
                         eprintln!("arc: {} block {} in the listed segment isn't the source chain's: fraud proof posted", p.name, proof.height);
-                        crate::arcseg::add(Item::BadHeader(Box::new(proof)));
-                        CHECKED.lock().unwrap().insert(l.id);
+                        if crate::arcseg::post(Item::BadHeader(Box::new(proof))) {
+                            CHECKED.lock().unwrap().insert(l.id);
+                        }
                         break;
                     }
                     None => continue,
@@ -768,7 +779,9 @@ pub fn demand(node: &Node, net: &Net, segment: &Hash, first: u64, count: u64) ->
     let mut d = RevealDemand { segment: *segment, first, count, demander: node.identity.verifying_key().to_bytes(), sig: [0; 64] };
     d.sig = block::sign(&node.identity, &d.message(net));
     let id = d.id(net);
-    crate::arcseg::add(Item::RevealDemand(d));
+    if !crate::arcseg::post(Item::RevealDemand(d)) {
+        return Err("too many of this arcade's items wait for a block already".into());
+    }
     Ok(id)
 }
 

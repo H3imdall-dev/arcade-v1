@@ -826,6 +826,11 @@ fn start_end(node: &Node, relay: &str, ch: u64, peer: &str, ip: &str, dialer: bo
     let _ = std::thread::Builder::new().name(format!("mesh relayed {}", short(peer))).spawn(move || run_end(n, e, ip, dialer));
 }
 
+/// Whether the link with `peer` goes through a relay (its address is the relay's word then).
+pub fn is_up(peer: &str) -> bool {
+    g().lock().unwrap().up.contains_key(peer)
+}
+
 fn run_end(node: Arc<Node>, e: Arc<End>, ip: String, dialer: bool) {
     let stream = RelayStream { e: e.clone(), buf: Vec::new(), timeout: Duration::from_secs(45) };
     let r = Link::handshake_over(Box::new(stream), crate::meshsvc::NET, &node.identity, dialer, node.mesh_port);
