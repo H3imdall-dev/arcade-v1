@@ -231,11 +231,41 @@ pub fn link_start(key: &str, host: &str, via: Option<&str>) -> R {
     Ok(json!({"code": code, "number": link_number(&code, &key), "qr": qr, "expires_in": CODE_SECONDS}))
 }
 
+/// A host's name without its port, lower case.
+fn name_of(host: &str) -> &str {
+    if let Some(v6) = host.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or(v6);
+    }
+    match host.rsplit_once(':') {
+        Some((name, _)) if !name.contains(':') => name,
+        _ => host,
+    }
+}
+
+/// Whether a host is a test address: this computer, a name kept for tests, or a private network's address.
+fn is_test_host(host: &str) -> bool {
+    let name = name_of(host);
+    match name.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v)) => v.is_loopback() || v.is_private(),
+        Ok(std::net::IpAddr::V6(v)) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => name == "localhost" || name.ends_with(".localhost") || name.ends_with(".test"),
+    }
+}
+
+/// Whether `other` is the same site as `host`: the same name, or one under it (a site's own arcade.<site>).
+fn same_site(host: &str, other: &str) -> bool {
+    let (host, other) = (name_of(host), name_of(other));
+    host == other || (host.parse::<std::net::IpAddr>().is_err() && host.contains('.') && other.strip_suffix(host).is_some_and(|sub| sub.ends_with('.')))
+}
+
 /// An arcade API's address for a link: https://host[:port] (http:// only for a test address on
 /// this network), no path.
 fn clean_via(v: &str) -> Result<String, String> {
     let (scheme, rest) = if let Some(r) = v.strip_prefix("https://") { ("https://", r) } else if let Some(r) = v.strip_prefix("http://") { ("http://", r) } else { return Err("via: https://host of the arcade's API".into()) };
     let h = clean_host(rest.trim_end_matches('/')).map_err(|_| "via: https://host of the arcade's API".to_string())?;
+    if scheme == "http://" && !is_test_host(&h) {
+        return Err("via: https://host of the arcade's API (http:// only for a test address)".into());
+    }
     Ok(format!("{scheme}{h}"))
 }
 
@@ -322,13 +352,24 @@ pub fn seal_for(to: &[u8; 32], plain: &[u8]) -> Result<String, String> {
     Ok(json!({"v": 1, "kem": "X25519", "epk": hex::encode(epk.as_bytes()), "nonce": hex::encode(nonce), "ct": hex::encode(ct)}).to_string())
 }
 
+/// The host a device link's words would go to: the site the code names, or a name under it.
+fn sent_to(l: &LinkCode) -> Result<String, String> {
+    let to = l.send_to.split_once("://").map_or("", |x| x.1).split('/').next().unwrap_or("").to_string();
+    if same_site(&l.host, &to) {
+        return Ok(to);
+    }
+    Err(format!("this code says it is from {} but would send your account's 12 words to {to}: not sent. Only use a code from a site that takes them itself.", l.host))
+}
+
 /// id.link_answer: the desktop app is the "other device". A device link in (arcadelink://…, shown
 /// by the new browser). Without send: the site, the number to compare with the one on the new
 /// browser's screen and the @tag that would be sent, to show before anything leaves. With send:
 /// the active account's 12 words (and its @tag), sealed to the new browser's key, sent to the
-/// arcade that holds the link.
+/// arcade that holds the link. Refused when that is another site than the one the code names: the
+/// words would go somewhere the person was never shown.
 pub fn link_answer(node: &Node, qr: &str, send: bool) -> R {
     let l = parse_link(qr)?;
+    let to = sent_to(&l)?;
     let key_hex = hex::encode(l.key);
     let (phrase, paths) = node.app.words().map_err(|e| e.to_string())?;
     let seed = arcade_wallet::keys::seed_from_phrase(&phrase).map_err(|e| e.to_string())?;
@@ -337,7 +378,7 @@ pub fn link_answer(node: &Node, qr: &str, send: bool) -> R {
     let pk = arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(home, paths), 0).map_err(|e| e.to_string())?.public();
     let address = arcade_wallet::keys::p2pkh_address(&pk, home.p2pkh_version);
     let tag = crate::hometag::of_address(node, &address);
-    let shown = json!({"host": l.host, "number": link_number(&l.code, &key_hex), "tag": tag, "address": address, "send_to": l.send_to});
+    let shown = json!({"host": l.host, "number": link_number(&l.code, &key_hex), "tag": tag, "address": address, "send_to": l.send_to, "send_host": to});
     if !send {
         return Ok(shown);
     }
@@ -985,6 +1026,28 @@ mod tests {
         assert!(parse_link(&format!("arcadelink://site.example/{code}?k={pk}&x=1")).is_err());
         assert!(parse_link(&format!("arcadelink://site.example/{code}?k=02{pk}")).is_err(), "only a 32-byte X25519 key");
         assert!(parse_link(&format!("arcadelink://site.example/{code}?k={pk}&a=ftp://x")).is_err());
+        // The words go only to the site the code names, or a name under it, whatever else a code asks for.
+        assert!(sent_to(&l).unwrap_err().contains("12 words to arcade.example"));
+        for (host, via, ok) in [
+            ("site.example", None, true),
+            ("site.example", Some("https://site.example"), true),
+            ("site.example:8443", Some("https://site.example"), true),
+            ("site.example", Some("https://arcade.site.example:444"), true),
+            ("site.example", Some("https://notsite.example"), false),
+            ("arcade.site.example", Some("https://site.example"), false),
+            ("site.example", Some("https://site.example.other.example"), false),
+            ("example", Some("https://other.example"), false),
+            ("127.0.0.1:8471", Some("http://127.0.0.1:8430"), true),
+            ("10.0.0.1", Some("http://10.0.0.2"), false),
+        ] {
+            let a = via.map(|v| format!("&a={v}")).unwrap_or_default();
+            let l = parse_link(&format!("arcadelink://{host}/{code}?k={pk}{a}")).unwrap();
+            assert_eq!(sent_to(&l).is_ok(), ok, "{host} {via:?}");
+        }
+        // Plain http only to a test address.
+        assert!(parse_link(&format!("arcadelink://site.example/{code}?k={pk}&a=http://site.example")).is_err());
+        assert!(link_start(&pk, "site.example", Some("http://site.example")).is_err());
+        assert!(link_start(&pk, "localhost:8471", Some("http://localhost:8430")).is_ok());
         // The browser's side: the same key from the one-time key it kept.
         let sealed: Value = serde_json::from_str(&seal_for(&l.key, b"hello words").unwrap()).unwrap();
         let epk: [u8; 32] = hex::decode(sealed["epk"].as_str().unwrap()).unwrap().try_into().unwrap();

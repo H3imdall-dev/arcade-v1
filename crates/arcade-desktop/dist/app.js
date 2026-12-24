@@ -1761,8 +1761,8 @@ $("w-aid-check").addEventListener("click", async () => {
     const kind = aidKind(), code = $("w-aid-code").value;
     if (kind === "link") {
       const r = await api("id.link_answer", { qr: code });
-      $("w-aid-text").textContent = `Open ${r.tag ? "@" + r.tag : "this account"} in a new browser on ${r.host}? Only if that screen shows ${r.number}. Anyone you send this to can spend this account's coins, so only send it to your own browser.`;
-      $("w-aid-send").textContent = `The number is ${r.number}: send`;
+      $("w-aid-text").textContent = `This sends the 12 words of ${r.tag ? "@" + r.tag : "this account"} to a browser page of ${r.send_host}. Whoever has them owns everything in this account, on every chain, for good. Only go on if it is your own browser, you opened ${r.host} yourself and trust it with the whole account, and its screen shows ${r.number}. To sign in to a site you never need this.`;
+      $("w-aid-send").textContent = `The number is ${r.number}: send my 12 words`;
     } else if (kind === "sign") {
       const r = await api("id.sign_pair", { qr: code });
       const home = r.home && r.home.address ? `${r.home.name || r.home.chain} ${r.home.address} and ` : "";
