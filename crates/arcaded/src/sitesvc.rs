@@ -326,13 +326,15 @@ fn borrowed_coins(node: &Node, p: &'static ChainParams, req: &Value) -> R {
     let tip = crate::borrow::tip(node, p.key).unwrap_or(0);
     let names: Vec<String> = want.iter().map(|(a, _)| a.clone()).collect();
     let lent = crate::borrow::lender_coins(node, p, &names)?;
+    // As they count for money (crate::borrow::money_depths).
+    let depths = crate::borrow::money_depths(node, p, &lent.iter().map(|c| c.height).collect::<Vec<_>>());
     let mut out = serde_json::Map::new();
     for (a, script) in &want {
         let mut total = 0u64;
         let mut confirmed = Vec::new();
         for c in lent.iter().filter(|c| &c.address == a) {
             total += c.value;
-            confirmed.push(json!({"txid": c.op.txid.to_hex(), "vout": c.op.vout, "value": c.value, "height": c.height, "confirmations": tip.max(c.height) - c.height + 1}));
+            confirmed.push(json!({"txid": c.op.txid.to_hex(), "vout": c.op.vout, "value": c.value, "height": c.height, "confirmations": depths.get(&c.height).copied().unwrap_or(0)}));
         }
         let mut unconfirmed = Vec::new();
         for (op, value, rbf) in crate::borrow::waiting_to(p, script) {

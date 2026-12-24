@@ -1468,6 +1468,20 @@ fn intro_paths(node: &Node) {
     }
 }
 
+/// Where the UDP-only link with `peer` sends now. (The address kept with the link is the one its last handshake packet
+/// came from, which a sender can make up; one it goes on answering from can't be.)
+pub fn far_end(peer: &str) -> Option<std::net::SocketAddr> {
+    let cell = {
+        let st = g().lock().unwrap();
+        if !st.udp_links.contains(peer) {
+            return None;
+        }
+        st.pend.get(peer)?.cell.clone()?
+    };
+    let at = cell.p.lock().unwrap().current;
+    at
+}
+
 fn run_intro_link(node: Arc<Node>, peer: String, cell: Arc<Cell>) {
     let Some(hb) = g().lock().unwrap().hub.clone() else { return };
     let stream = udp::Stream::new(hb.clone(), cell.clone());
@@ -1476,7 +1490,7 @@ fn run_intro_link(node: Arc<Node>, peer: String, cell: Arc<Cell>) {
     match r {
         Ok(mut link) if link.peer_id == peer && !linked(&node, &peer) => {
             let ip = cell.p.lock().unwrap().current.map(|a| a.ip().to_string()).unwrap_or_default();
-            let addr = format!("{ip}:{}", link.peer_listen.unwrap_or(0));
+            let addr = crate::node::host_port(&ip, link.peer_listen);
             g().lock().unwrap().udp_links.insert(peer.clone());
             let key = crate::node::link_add(&node.links, &addr, &peer, now_s());
             let _ = node.app.event("mesh", &format!("udp-only link to {} ({addr})", short(&peer)));

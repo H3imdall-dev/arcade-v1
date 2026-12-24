@@ -39,6 +39,15 @@ pub struct LinkInfo {
     pub since: u64,
 }
 
+/// "ip:port" of a link's far end, an IPv6 address in brackets; port 0 when it doesn't listen.
+pub fn host_port(ip: &str, listen: Option<u16>) -> String {
+    let (ip, port) = (ip.trim_start_matches('[').trim_end_matches(']'), listen.unwrap_or(0));
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip.to_canonical(), port).to_string(),
+        Err(_) => format!("{ip}:{port}"),
+    }
+}
+
 /// Each live link has an entry of its own: two arcades behind one public address (one router,
 /// the same mesh port) are two links, and one closing leaves the other listed. The key is the
 /// address and a number for this link; `LinkInfo.addr` stays the address.

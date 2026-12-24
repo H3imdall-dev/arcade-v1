@@ -826,12 +826,22 @@ fn start_end(node: &Node, relay: &str, ch: u64, peer: &str, ip: &str, dialer: bo
     let _ = std::thread::Builder::new().name(format!("mesh relayed {}", short(peer))).spawn(move || run_end(n, e, ip, dialer));
 }
 
+/// The relay the link with `peer` goes through, when it does. Its address in the list of links is that relay's word.
+pub fn relay_of(peer: &str) -> Option<String> {
+    g().lock().unwrap().up.get(peer).cloned()
+}
+
+#[cfg(test)]
+pub fn relayed_for_test(peer: &str, relay: &str) {
+    g().lock().unwrap().up.insert(peer.into(), relay.into());
+}
+
 fn run_end(node: Arc<Node>, e: Arc<End>, ip: String, dialer: bool) {
     let stream = RelayStream { e: e.clone(), buf: Vec::new(), timeout: Duration::from_secs(45) };
     let r = Link::handshake_over(Box::new(stream), crate::meshsvc::NET, &node.identity, dialer, node.mesh_port);
     let how = match r {
         Ok(mut link) if link.peer_id == e.peer && !linked(&node, &e.peer) => {
-            let addr = format!("{ip}:{}", link.peer_listen.unwrap_or(0));
+            let addr = crate::node::host_port(&ip, link.peer_listen);
             {
                 let mut st = g().lock().unwrap();
                 st.up.insert(e.peer.clone(), e.relay.clone());
