@@ -26,12 +26,14 @@ use arcade_arc::params::{Net, RANGE};
 use arcade_arc::segment::{self, Rooter, Span};
 use arcade_chain::Reader;
 use arcade_chain::params::ChainParams;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Most items kept waiting here.
+/// Most items of other arcades kept waiting here.
 const MAX_ITEMS: usize = 500;
+/// Most items of this arcade's own: it makes a handful a round, so this only bounds a mistake.
+const MAX_OWN: usize = 2_000;
 /// Each peer is sent the waiting items this often (and when there are new ones).
 /// Every waiting item goes to each peer again this often (new ones go at once): a peer that lost some (a link that
 /// ended mid-send) gets them back.
@@ -41,6 +43,10 @@ const SETTLED: u32 = 100;
 
 struct Pool {
     items: Vec<(Vec<u8>, Item)>,
+    /// Those of this arcade's own making: they have their own room and go out first.
+    own: HashSet<Hash>,
+    /// The link each of the others came by.
+    from: HashMap<Hash, String>,
     /// The items' hashes, for telling a new one from one kept (was a byte compare with every item, under this lock).
     keys: BTreeSet<Hash>,
     /// Bumped on every new item: a peer told an older number is sent what it hasn't had.
@@ -55,7 +61,7 @@ struct Told {
     sent: HashSet<Hash>,
 }
 
-static POOL: Mutex<Pool> = Mutex::new(Pool { items: Vec::new(), keys: BTreeSet::new(), version: 0, told: BTreeMap::new() });
+static POOL: std::sync::LazyLock<Mutex<Pool>> = std::sync::LazyLock::new(|| Mutex::new(Pool::new()));
 
 fn key(e: &[u8]) -> Hash {
     arcade_arc::merkle::leaf_hash(e)
@@ -67,23 +73,82 @@ fn encoded(item: &Item) -> Vec<u8> {
     v
 }
 
-/// Keep `item` until a block holds it. Whether it was new.
-pub fn add(item: Item) -> bool {
-    let e = encoded(&item);
-    let k = key(&e);
-    let mut p = POOL.lock().unwrap();
-    if p.keys.contains(&k) || p.items.len() >= MAX_ITEMS {
-        return false;
+impl Pool {
+    fn new() -> Pool {
+        Pool { items: Vec::new(), own: HashSet::new(), from: HashMap::new(), keys: BTreeSet::new(), version: 0, told: BTreeMap::new() }
     }
-    p.keys.insert(k);
-    p.items.push((e, item));
-    p.version += 1;
-    true
+
+    fn drop_key(&mut self, k: &Hash) {
+        self.items.retain(|(e, _)| key(e) != *k);
+        self.keys.remove(k);
+        self.own.remove(k);
+        self.from.remove(k);
+    }
+
+    /// Keep an item: `from` the link it came by, None for this arcade's own. Whether it was new here.
+    fn add(&mut self, item: Item, from: Option<&str>) -> bool {
+        let e = encoded(&item);
+        let k = key(&e);
+        let known = self.keys.contains(&k);
+        let Some(peer) = from else {
+            if self.own.contains(&k) || self.own.len() >= MAX_OWN {
+                return false;
+            }
+            // One a peer sent back before (after a restart): this arcade's own from now on.
+            self.from.remove(&k);
+            self.own.insert(k);
+            if !known {
+                self.keys.insert(k);
+                self.items.push((e, item));
+                self.version += 1;
+            }
+            return true;
+        };
+        if known {
+            return false;
+        }
+        if self.from.len() >= MAX_ITEMS {
+            // Full: the link with the most here makes room with its newest, unless that is the one asking.
+            let mut held: HashMap<&str, usize> = HashMap::new();
+            for p in self.from.values() {
+                *held.entry(p).or_default() += 1;
+            }
+            let mine = held.get(peer).copied().unwrap_or(0);
+            let Some((most, n)) = held.into_iter().max_by_key(|(p, n)| (*n, p.to_string())).map(|(p, n)| (p.to_string(), n)) else { return false };
+            if mine + 1 >= n {
+                return false;
+            }
+            let Some(out) = self.items.iter().rev().map(|(e, _)| key(e)).find(|k| self.from.get(k) == Some(&most)) else { return false };
+            self.drop_key(&out);
+        }
+        self.keys.insert(k);
+        self.from.insert(k, peer.to_string());
+        self.items.push((e, item));
+        self.version += 1;
+        true
+    }
+
+    /// This arcade's own first, then the others, each oldest first.
+    fn in_order(&self) -> impl Iterator<Item = &(Vec<u8>, Item)> {
+        let own = |x: &&(Vec<u8>, Item)| self.own.contains(&key(&x.0));
+        self.items.iter().filter(own).chain(self.items.iter().filter(move |x| !own(x)))
+    }
 }
 
-/// The waiting items, oldest first.
+/// Keep an item this arcade made until a block holds it. Whether it was new.
+pub fn add(item: Item) -> bool {
+    POOL.lock().unwrap().add(item, None)
+}
+
+/// The waiting items: this arcade's own first, each part oldest first.
 pub fn waiting() -> Vec<Item> {
-    POOL.lock().unwrap().items.iter().map(|(_, i)| i.clone()).collect()
+    POOL.lock().unwrap().in_order().map(|(_, i)| i.clone()).collect()
+}
+
+/// This arcade's own waiting items: what it has answered or asked already.
+pub fn own() -> Vec<Item> {
+    let p = POOL.lock().unwrap();
+    p.items.iter().filter(|(e, _)| p.own.contains(&key(e))).map(|(_, i)| i.clone()).collect()
 }
 
 /// A block holds these, or the chain will never take them: they stop waiting.
@@ -92,6 +157,8 @@ pub fn forget(gone: &[Item]) {
     let mut p = POOL.lock().unwrap();
     p.items.retain(|(e, _)| !gone.contains(&key(e)));
     p.keys.retain(|k| !gone.contains(k));
+    p.own.retain(|k| !gone.contains(k));
+    p.from.retain(|k, _| !gone.contains(k));
 }
 
 /// The most item bytes in one "it" frame: under the mesh's 64 KB frame limit with room for the frame's head. One
@@ -131,7 +198,7 @@ pub fn due_for(peer: &str) -> Vec<Vec<u8>> {
     let (mut bytes, mut more) = (0usize, false);
     {
         let sent = &p.told[peer].sent;
-        for (e, _) in p.items.iter() {
+        for (e, _) in p.in_order() {
             let k = key(e);
             if sent.contains(&k) {
                 continue;
@@ -160,14 +227,24 @@ pub fn due_for(peer: &str) -> Vec<Vec<u8>> {
     out
 }
 
-/// Items a peer sent: each kept when its signature is right (the chain checks the rest).
-pub fn on_items(net: &Net, blob: &[u8]) -> usize {
+/// How far past a line's last heights (listed, or waiting for attestations) an entry may start and still be kept here:
+/// the next segment and a few after it, on arcades a little ahead. One for heights far ahead can go into no block.
+const ENTRIES_AHEAD: u64 = 4;
+
+/// Whether an entry could soon go into a block: at or before the line's next heights, or a few segments on.
+fn soon(next: u64, e: &CatalogEntry) -> bool {
+    e.first <= next || (e.first - next) / (e.last.saturating_sub(e.first) + 1) < ENTRIES_AHEAD
+}
+
+/// Items `peer` sent: each kept when its signature is right (the chain checks the rest) and `next` (a line's next height,
+/// by chain and family) says an entry could go into a block soon.
+pub fn on_items(net: &Net, peer: &str, blob: &[u8], next: &dyn Fn(&str, u8) -> u64) -> usize {
     let mut r = Reader::new(blob);
     let mut n = 0;
     while !r.is_empty() {
         let Ok(item) = Item::decode(&mut r) else { break };
         let signed = match &item {
-            Item::CatalogEntry(e) => block::verify(&e.poster, &e.message(net), &e.sig),
+            Item::CatalogEntry(e) => e.first <= e.last && soon(next(&e.chain, e.family), e) && block::verify(&e.poster, &e.message(net), &e.sig),
             Item::Attest(a) => block::verify(&a.attester, &a.message(net), &a.sig),
             // Checked by the chain (a commit's or a verdict's signature covers a block's id): a
             // writer carries only what the next block can.
@@ -183,7 +260,7 @@ pub fn on_items(net: &Net, blob: &[u8]) -> usize {
             // Its work, on a block of this arcade's branch (crate::stamping): a peer can't fill the pool with junk.
             Item::Stamp(s) => crate::stamping::usable(s),
         };
-        if signed && add(item) {
+        if signed && POOL.lock().unwrap().add(item, Some(peer)) {
             n += 1;
         }
     }
@@ -1599,7 +1676,7 @@ pub fn register(node: &Node, net: &Net, p: &ChainParams, reg: &Registry, tip: u6
     let mine = crate::arcseal::replicas(node, net);
     if let Some((pairs, hc)) = live {
         let challenge = hc + CHALLENGE_DELAY;
-        if tip < challenge || waiting().iter().any(|i| matches!(i, Item::RegProof(x) if x.owner == me)) {
+        if tip < challenge || own().iter().any(|i| matches!(i, Item::RegProof(x) if x.owner == me)) {
             return;
         }
         let Some((_, seed)) = reg.block_at(challenge) else { return };
@@ -1641,7 +1718,7 @@ pub fn register(node: &Node, net: &Net, p: &ChainParams, reg: &Registry, tip: u6
         return;
     }
     let last = reg.last_batch(&me);
-    if tip == 0 || (last > 0 && tip + 1 < last + net.audit_period) || waiting().iter().any(|i| matches!(i, Item::RegCommit(c) if c.owner == me)) {
+    if tip == 0 || (last > 0 && tip + 1 < last + net.audit_period) || own().iter().any(|i| matches!(i, Item::RegCommit(c) if c.owner == me)) {
         return;
     }
     let Some((anchor_id, _)) = reg.block_at(tip) else { return };
@@ -1697,6 +1774,46 @@ mod tests {
     /// Earn ARCADE off by default (2026-12-17): an arcade from before keeps earning on the coins it kept in full with
     /// the switch untouched; a coin switched off stays off; shared and chain-only coins never earned; a new arcade
     /// (nothing saved, home chain borrowed) switches nothing on.
+    #[test]
+    fn the_list_is_shared_between_links() {
+        let mut p = Pool::new();
+        for n in 0..MAX_ITEMS as u64 + 200 {
+            p.add(entry(n, 1), Some("busy"));
+        }
+        assert_eq!(p.items.len(), MAX_ITEMS);
+        assert!(p.add(entry(1, 2), Some("honest")), "another link's item gets in");
+        assert!(!p.add(entry(9_999, 1), Some("busy")), "the link with the most waits");
+        assert_eq!(p.items.len(), MAX_ITEMS);
+        for n in 0..50 {
+            assert!(p.add(entry(n, 3), None), "this arcade's own always do");
+        }
+        assert_eq!(p.items.len(), MAX_ITEMS + 50);
+        assert!(p.in_order().take(50).all(|(e, _)| p.own.contains(&key(e))), "and go first");
+        // Two links with many share it; neither pushes the third out.
+        for n in 0..2_000 {
+            p.add(entry(10_000 + n, 4), Some("busy2"));
+        }
+        assert!(p.from.values().any(|x| x == "honest"));
+        assert_eq!((p.keys.len(), p.own.len() + p.from.len()), (p.items.len(), p.items.len()));
+    }
+
+    #[test]
+    fn own_items_are_told_from_others() {
+        let mut p = Pool::new();
+        assert!(p.add(entry(1, 1), Some("x")));
+        assert!(p.own.is_empty());
+        assert!(p.add(entry(1, 1), None), "its own, though a peer sent the same one back");
+        assert_eq!((p.items.len(), p.own.len(), p.from.len()), (1, 1, 0));
+        assert!(!p.add(entry(1, 1), None));
+    }
+
+    #[test]
+    fn an_entry_far_ahead_isnt_kept() {
+        let e = |first: u64, last: u64| CatalogEntry { chain: "peptest".into(), family: 0, first, last, bytes: 1, manifest: [0; 32], root: [0; 32], poster: [0; 32], sig: [0; 64] };
+        assert!(soon(1_000, &e(1_000, 1_999)) && soon(1_000, &e(0, 999)) && soon(1_000, &e(3_000, 3_999)));
+        assert!(!soon(1_000, &e(9_000, 9_999)) && !soon(0, &e(u64::MAX - 10, u64::MAX - 1)));
+    }
+
     #[test]
     fn earn_stays_on_only_where_it_was_earning() {
         let saved = |v: &[(&str, &str)]| v.iter().map(|(k, m)| (k.to_string(), m.to_string())).collect::<Vec<_>>();
@@ -1872,7 +1989,7 @@ mod tests {
         // Unsigned items from a peer are not kept.
         let mut blob = Vec::new();
         a.encode(&mut blob);
-        assert_eq!(on_items(&params::TESTNET, &blob), 0);
+        assert_eq!(on_items(&params::TESTNET, "x", &blob, &|_, _| 0), 0);
     }
     #[test]
     fn a_pool_over_a_frame_goes_out_in_several_frames_and_comes_back_whole() {

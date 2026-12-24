@@ -776,7 +776,8 @@ pub fn demand(node: &Node, net: &Net, segment: &Hash, first: u64, count: u64) ->
 /// transaction of its own block that covers the challenged byte, with its Merkle path; for a demand, the leaves from
 /// its sealed copy with their path.
 pub fn answer(node: &Node, net: &Net, reg: &arcade_arc::registry::Registry) {
-    let waiting = crate::arcseg::waiting();
+    // Its own answers.
+    let waiting = crate::arcseg::own();
     let me = node.identity.verifying_key().to_bytes();
     for r in crate::arcseal::replicas(node, net) {
         for (id, first, count) in reg.demands_on(&r.segment) {

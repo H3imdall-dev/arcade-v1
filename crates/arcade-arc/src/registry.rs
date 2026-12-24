@@ -434,6 +434,9 @@ pub struct Registry {
     punished: BTreeSet<Key>,
     /// This arcade's source chain headers, for fraud proofs.
     sources: SourceView,
+    /// Blocks this arcade took before join again (a move to another branch failed): what their fraud proofs said of a
+    /// source chain was judged then and isn't asked again of headers that may have changed since.
+    rejoining: bool,
     /// Open fraud challenges (second kind), by id.
     challenges: BTreeMap<Hash, Challenge>,
     /// Keys without draw weight until a height: their challenge or demand was answered.
@@ -562,6 +565,7 @@ impl Registry {
             audits: BTreeMap::new(),
             punished: BTreeSet::new(),
             sources: SourceView::default(),
+            rejoining: false,
             challenges: BTreeMap::new(),
             silenced: BTreeMap::new(),
             demands: BTreeMap::new(),
@@ -1082,13 +1086,26 @@ impl Registry {
 
     /// Of `items`, in order, the ones the next block (at `height`) can carry.
     pub fn fitting(&self, items: &[Item], height: u64) -> Vec<Item> {
-        let mut copy = self.clone();
-        let mut out = Vec::new();
-        for i in items {
-            if copy.items(std::slice::from_ref(i), height).is_ok() {
+        // As a block's step does it: the turn's release first, then the catalog items, then the others in order.
+        let mut start = self.clone();
+        for op in self.release_at(height).ops {
+            start.put(op, &mut Vec::new());
+        }
+        let listing = |i: &Item| matches!(i, Item::CatalogEntry(_) | Item::Attest(_));
+        let mut copy = start.clone();
+        let mut fits = vec![false; items.len()];
+        for pass in [true, false] {
+            for (n, i) in items.iter().enumerate().filter(|(_, i)| listing(i) == pass) {
                 // Keep the effect so later items are checked after it.
-                out.push(i.clone());
+                fits[n] = copy.items(std::slice::from_ref(i), height).is_ok();
             }
+        }
+        let mut out: Vec<Item> = items.iter().zip(&fits).filter(|(_, f)| **f).map(|(i, _)| i.clone()).collect();
+        // The whole list as the block will hold it: a writer signs one block on a parent and never a second, so it must
+        // be one the rules take. One item too many costs the later ones, not the block.
+        while !out.is_empty() && start.clone().items(&out, height).is_err() {
+            let keep = out.len() / 2;
+            out.truncate(keep);
         }
         out
     }
@@ -1097,6 +1114,20 @@ impl Registry {
     /// Give the registry this arcade's source chain headers (fraud proofs are judged with them).
     pub fn set_sources(&mut self, s: std::sync::Arc<dyn Sources>) {
         self.sources = SourceView(Some(s));
+    }
+
+    /// The source chain's header at `at`, as this arcade follows it, once it is FRAUD_DEPTH under the tip there (`deep`:
+    /// the height that must be). None while blocks taken before join again: judged when they were taken.
+    fn source_header(&self, chain: &str, deep: u64, at: u64) -> Result<Option<Hash256>, BlockError> {
+        if self.rejoining {
+            return Ok(None);
+        }
+        let src = self.sources.0.clone().ok_or(BlockError::Waiting("this arcade doesn't follow the source chain's headers"))?;
+        let tip = src.tip(chain).ok_or(BlockError::Waiting("this arcade doesn't follow that source chain"))?;
+        if tip < deep + FRAUD_DEPTH {
+            return Err(BlockError::Waiting("this arcade's source headers aren't that deep yet"));
+        }
+        src.hash_at(chain, at).map(Some).ok_or(BlockError::Waiting("this arcade doesn't have that source header yet"))
     }
 
     fn items(&mut self, items: &[Item], height: u64) -> Result<(catalog::Undo, Vec<Op>), BlockError> {
@@ -1534,13 +1565,8 @@ impl Registry {
         let at = f.row.row(crate::segment::row_at(block_bytes, e.first, f.height)).ok_or(no("fraud proof: the run doesn't hold that table row"))?;
         let h80 = f.header.bytes(at, 80).ok_or(no("fraud proof: the run doesn't hold that block's header"))?;
         let theirs = arcade_chain::hash::sha256d(&h80);
-        let src = self.sources.0.clone().ok_or(BlockError::Waiting("this arcade doesn't follow the source chain's headers"))?;
-        let tip = src.tip(&e.chain).ok_or(BlockError::Waiting("this arcade doesn't follow that source chain"))?;
-        if tip < f.height + FRAUD_DEPTH {
-            return Err(BlockError::Waiting("this arcade's source headers aren't that deep yet"));
-        }
-        let ours = src.hash_at(&e.chain, f.height).ok_or(BlockError::Waiting("this arcade doesn't have that source header yet"))?;
-        if ours == theirs {
+        let ours = self.source_header(&e.chain, f.height, f.height)?;
+        if ours == Some(theirs) {
             return Err(no("fraud proof: that header is the source chain's"));
         }
         self.catalog.remove(&f.segment, cu);
@@ -1581,12 +1607,8 @@ impl Registry {
         if arcade_chain::hash::merkle_branch_root(tx.txid, &path, index).0 != root {
             return Err(no("ord proof: the transaction isn't in that block"));
         }
-        let tip = src.tip(&e.chain).ok_or(BlockError::Waiting("this arcade doesn't follow that source chain"))?;
-        if tip < f.at.max(f.height) + FRAUD_DEPTH {
-            return Err(BlockError::Waiting("this arcade's source headers aren't that deep yet"));
-        }
-        let ours = src.hash_at(&e.chain, f.at).ok_or(BlockError::Waiting("this arcade doesn't have that source header yet"))?;
-        if ours != arcade_chain::hash::sha256d(&f.header) {
+        let ours = self.source_header(&e.chain, f.at.max(f.height), f.at)?;
+        if ours.is_some_and(|o| o != arcade_chain::hash::sha256d(&f.header)) {
             return Err(no("ord proof: that header isn't the source chain's"));
         }
         let env = src.envelope(&e.chain, &f.tx, claim.e).ok_or(BlockError::Waiting("this arcade can't read that chain's envelopes"))?;
@@ -1630,13 +1652,8 @@ impl Registry {
         if arcade_chain::hash::merkle_branch_root(tx.txid, &path, index).0 != root {
             return Err(no("coins proof: the transaction isn't in that block"));
         }
-        let src = self.sources.0.clone().ok_or(BlockError::Waiting("this arcade doesn't follow the source chain's headers"))?;
-        let tip = src.tip(&e.chain).ok_or(BlockError::Waiting("this arcade doesn't follow that source chain"))?;
-        if tip < f.at.max(f.height) + FRAUD_DEPTH {
-            return Err(BlockError::Waiting("this arcade's source headers aren't that deep yet"));
-        }
-        let ours = src.hash_at(&e.chain, f.at).ok_or(BlockError::Waiting("this arcade doesn't have that source header yet"))?;
-        if ours != arcade_chain::hash::sha256d(&f.header) {
+        let ours = self.source_header(&e.chain, f.at.max(f.height), f.at)?;
+        if ours.is_some_and(|o| o != arcade_chain::hash::sha256d(&f.header)) {
             return Err(no("coins proof: that header isn't the source chain's"));
         }
         let out = tx.outputs.get(entry.vout as usize);
@@ -1704,13 +1721,8 @@ impl Registry {
         }
         Self::tx_at(&e.chain, &c.tx, c.at, c.len)?;
         // The header is the source chain's (else a BadHeader proof is the one to post): judged as fraud proofs are.
-        let src = self.sources.0.clone().ok_or(BlockError::Waiting("this arcade doesn't follow the source chain's headers"))?;
-        let tip = src.tip(&e.chain).ok_or(BlockError::Waiting("this arcade doesn't follow that source chain"))?;
-        if tip < c.height + FRAUD_DEPTH {
-            return Err(BlockError::Waiting("this arcade's source headers aren't that deep yet"));
-        }
-        let ours = src.hash_at(&e.chain, c.height).ok_or(BlockError::Waiting("this arcade doesn't have that source header yet"))?;
-        if arcade_chain::hash::sha256d(&h80) != ours {
+        let ours = self.source_header(&e.chain, c.height, c.height)?;
+        if ours.is_some_and(|o| o != arcade_chain::hash::sha256d(&h80)) {
             return Err(no("challenge: that block's header isn't the source chain's: post a BadHeader proof instead"));
         }
         let merkle_root = arcade_chain::header::Header::parse(&h80).merkle_root;
@@ -1879,6 +1891,10 @@ impl Storage for Registry {
 
     fn payouts(&self, height: u64) -> Vec<(u64, Vec<u8>)> {
         self.release_at(height).paid.into_iter().filter_map(|(pay, amount)| Some((amount, script::pay_to(&self.net, &pay)?))).collect()
+    }
+
+    fn rejoining(&mut self, on: bool) {
+        self.rejoining = on;
     }
 
     /// An owner is paid at the address its registration named; a genesis holder at its genesis address.
@@ -2804,6 +2820,12 @@ mod tests {
         let id = block::replica_id(&NET, &seg, &k2);
         r.put(Op::Proved(k2, Commit { payout: pay(2), replicas: vec![(seg, [5; 32])], height: 2 }, None), &mut Vec::new());
         assert!(r.registered(&id));
+        // A block with that proof, taken before, joins again whatever the source headers say by now.
+        let mut again = r.clone();
+        again.set_sources(std::sync::Arc::new(Src { chain: "peptest", tip: 1, at: h, hash: header_hash }));
+        assert!(again.items(&[item()], 3).is_err());
+        again.rejoining(true);
+        again.items(&[item()], 3).unwrap();
         r.items(&[item()], 3).unwrap();
         assert!(r.catalog.get(&seg).is_none() && r.catalog.was_removed(&seg));
         assert!(!r.registered(&id) && r.pay_weight(&k2) == 0);
@@ -3283,6 +3305,22 @@ mod tests {
         r.undo(u);
         assert_eq!(r.demands_on(&seg0).len(), 1);
         assert!(r.catalog.get(&seg0).is_some());
+    }
+
+    /// A writer picks what the whole block can hold, in the order a block takes it (catalog items first).
+    #[test]
+    fn what_fits_is_what_a_block_takes() {
+        let (r, segs) = listed_on(&NET10, 2);
+        let (sk, k) = key(1);
+        let mut d = RevealDemand { segment: segs[0].e.segment(&NET10), first: 0, count: 1, demander: k, sig: [0; 64] };
+        d.sig = block::sign(&sk, &d.message(&NET10));
+        let waiting = [Item::RevealDemand(d.clone()), Item::CatalogEntry(canonical_of(&segs[0]))];
+        assert!(r.clone().step(&waiting, &at(2)).is_err(), "together they are refused");
+        let fits = r.fitting(&waiting, 2);
+        assert_eq!(fits.len(), 1);
+        assert!(matches!(fits[0], Item::CatalogEntry(_)));
+        assert!(r.clone().step(&fits, &at(2)).is_ok());
+        assert_eq!(r.fitting(&waiting[..1], 2).len(), 1, "alone the demand fits");
     }
 
     /// Rules version 11 (the_wizard, testnet block 15,796): a pick of a replica that went with a superseded listing

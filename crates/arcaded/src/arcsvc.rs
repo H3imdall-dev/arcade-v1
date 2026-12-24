@@ -2608,7 +2608,10 @@ pub fn on_frame(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError
         // A blob piece asked of this arcade (a viewer's arcade fetching it, crate::arcblob::view).
         "bq" => crate::arcblob::serve_piece(link, &f.head)?,
         "it" => {
-            crate::arcseg::on_items(&svc.net, &f.blob);
+            // Each line's next heights, read once a line under the chain's lock.
+            let known = std::cell::RefCell::new(HashMap::new());
+            let next = |chain: &str, family: u8| *known.borrow_mut().entry((chain.to_string(), family)).or_insert_with(|| svc.st.lock().unwrap().chain.storage().catalog().next(chain, family));
+            crate::arcseg::on_items(&svc.net, &link.peer_id, &f.blob, &next);
         }
         // Fraud proofs (crate::arcfraud): a segment's leaf hashes or a run of its leaves, asked of its holders.
         "lq" => crate::arcfraud::serve(node, &svc.net, link, &f.head, |op, head| frame(svc, op, head))?,

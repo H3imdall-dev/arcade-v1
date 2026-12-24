@@ -253,6 +253,12 @@ pub trait Storage {
 
     /// Take back the block last applied.
     fn undo(&mut self, undo: Self::Undo);
+
+    /// On while blocks that were on the branch before join it again: what was judged by things outside the chain when
+    /// they were taken stands.
+    fn rejoining(&mut self, on: bool) {
+        let _ = on;
+    }
 }
 
 /// What became of a block handed to [`Chain::accept`].
@@ -706,8 +712,19 @@ impl<T: TimeProofs, S: Storage> Chain<T, S> {
                 for _ in 0..done {
                     self.leave();
                 }
+                self.storage.rejoining(true);
+                let mut back = Ok(());
                 for id in undone.iter().rev() {
-                    self.join(id).expect("a block that was on the branch before joins it again");
+                    back = self.join(id);
+                    if back.is_err() {
+                        break;
+                    }
+                }
+                self.storage.rejoining(false);
+                // Never seen, and never a stop: the chain stands on the part that joined, and the rest is tried again.
+                if let Err(e) = back {
+                    eprintln!("arc: a block this arcade had taken didn't join again ({e}): on block {} for now, trying again", self.tip().height);
+                    self.waiting = undone.first().copied();
                 }
                 return Err(error);
             }

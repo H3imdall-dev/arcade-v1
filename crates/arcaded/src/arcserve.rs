@@ -225,6 +225,10 @@ pub fn forget_stale(reg: &Registry, tip: u64) {
             Item::BadHeader(f) => reg.catalog().get(&f.segment).is_none(),
             Item::BadCoins(f) => reg.catalog().get(&f.segment).is_none(),
             Item::BadOrd(f) => reg.catalog().get(&f.segment).is_none(),
+            // A registration whose anchor is too old for any block, or ahead of the chain; the proof of a batch the
+            // chain doesn't hold (any more).
+            Item::RegCommit(c) => tip > c.anchor + arcade_arc::registry::ANCHOR_AGE || c.anchor > tip + arcade_arc::registry::ANCHOR_AGE,
+            Item::RegProof(p) => reg.commit_of(&p.owner).is_none(),
             _ => false,
         })
         .collect();
