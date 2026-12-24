@@ -431,8 +431,11 @@ fn lender_tips(node: &Node, p: &ChainParams) -> BTreeMap<String, u64> {
 fn note_named(key: &str, ag: &Agreement, hash: Hash256) {
     let mut m = ST.named.lock().unwrap();
     let e = m.entry(key.to_string()).or_default();
-    for (host, h) in &ag.answers {
-        e.insert(host.clone(), (*h == hash, ag.at));
+    // (Where several answers stand for one host, one that names another block is what is kept.)
+    for same in [true, false] {
+        for (host, _) in ag.answers.iter().filter(|x| (x.1 == hash) == same) {
+            e.insert(host.clone(), (same, ag.at));
+        }
     }
 }
 
@@ -843,8 +846,17 @@ fn lender_host_list(node: &Node, p: &ChainParams, ls: &[String]) -> Vec<(String,
 /// The host of every lender reached only through a relay.
 const RELAYED: &str = "relayed";
 
-/// The first lender on each host, in the order given. Relayed ones count only where nobody is reached directly: beside
-/// a direct lender they may be that one's own.
+/// Relayed lenders asked when blocks are compared.
+const RELAYED_ASK: usize = 3;
+
+/// How many hosts a set of them counts as. Relayed ones count (as one) only where nobody is reached directly: beside a
+/// direct lender they may be that one's own, so they add nothing to what it says. What they say against it is heard.
+fn voices<'a>(hosts: impl Iterator<Item = &'a str>) -> usize {
+    let hosts: BTreeSet<&str> = hosts.collect();
+    hosts.len() - usize::from(hosts.len() > 1 && hosts.contains(RELAYED))
+}
+
+/// The first lender on each host that counts ([`voices`]), in the order given.
 fn one_each(list: Vec<(String, String)>) -> Vec<(String, String)> {
     let direct = list.iter().any(|x| x.1 != RELAYED);
     let mut seen = BTreeSet::new();
@@ -856,14 +868,21 @@ fn lender_hosts(node: &Node, p: &ChainParams) -> usize {
     one_each(lender_host_list(node, p, &all_lenders(node, p))).len()
 }
 
-/// One lender on each host, up to AGREE_ASK hosts: (lender, host).
+/// The lenders asked when blocks are compared: one on each host reached directly, up to AGREE_ASK hosts, and up to
+/// RELAYED_ASK of those reached through relays: (lender, host). How many they count as: [`voices`].
 fn one_per_host(node: &Node, p: &ChainParams) -> Vec<(String, String)> {
-    let mut v = one_each(lender_host_list(node, p, &all_lenders(node, p)));
+    to_compare(lender_host_list(node, p, &all_lenders(node, p)))
+}
+
+fn to_compare(list: Vec<(String, String)>) -> Vec<(String, String)> {
+    let (relayed, direct): (Vec<_>, Vec<_>) = list.into_iter().partition(|x| x.1 == RELAYED);
+    let mut v = one_each(direct);
     v.truncate(AGREE_ASK);
+    v.extend(relayed.into_iter().take(RELAYED_ASK));
     v
 }
 
-/// [`one_per_host`] of the lenders known to be there: linked now, or answered where they are dialled. An offer is only
+/// One on each host that counts ([`one_each`]), of the lenders known to be there: linked now, or answered where they are dialled. An offer is only
 /// a claim: one arcade could put up a second that never says anything.
 fn answering(node: &Node, p: &ChainParams) -> Vec<(String, String)> {
     let ls: Vec<String> = all_lenders(node, p).into_iter().filter(|l| lender_key(l).is_some()).collect();
@@ -888,7 +907,7 @@ struct Agreement {
 struct Pick {
     height: u32,
     hash: Hash256,
-    /// Hosts that named it.
+    /// Hosts that named it, as [`voices`] counts them.
     hosts: usize,
     /// Some host named another block.
     split: bool,
@@ -909,8 +928,11 @@ impl Agreement {
                 None => by.push((*h, BTreeSet::from([host.as_str()]))),
             }
         }
-        let top = by.iter().map(|x| x.1.len()).max()?;
-        let tied: Vec<Hash256> = by.iter().filter(|x| x.1.len() == top).map(|x| x.0).collect();
+        // Beside hosts reached directly, a block only relayed lenders name isn't picked; that they name another shows.
+        let direct = self.answers.iter().any(|x| x.0 != RELAYED);
+        let count = |hosts: &BTreeSet<&str>| hosts.iter().filter(|h| !direct || **h != RELAYED).count();
+        let top = by.iter().map(|x| count(&x.1)).max()?;
+        let tied: Vec<Hash256> = by.iter().filter(|x| count(&x.1) == top).map(|x| x.0).collect();
         let hash = current.filter(|c| tied.contains(c)).unwrap_or(tied[0]);
         Some(Pick { height: self.height, hash, hosts: top, split: by.len() > 1, others: by.iter().filter(|x| x.0 != hash).map(|x| x.1.len()).sum() })
     }
@@ -921,7 +943,8 @@ impl Agreement {
 /// higher one don't move it to where the others can't answer.
 fn agree_height(tips: &[(String, u32)]) -> Option<u32> {
     let mut best: BTreeMap<&str, u32> = BTreeMap::new();
-    for (host, t) in tips {
+    let direct = tips.iter().any(|x| x.0 != RELAYED);
+    for (host, t) in tips.iter().filter(|x| !direct || x.0 != RELAYED) {
         let e = best.entry(host).or_insert(*t);
         *e = (*e).max(*t);
     }
@@ -954,7 +977,7 @@ fn named_at(node: &Node, p: &ChainParams, ls: &[(String, String)], heights: &[u3
 /// Hosts that told their tip or named a block. (One that names a block but keeps its tip to itself counts too: else a
 /// few of those lower what a majority is.)
 fn answered(tips: &[(String, u32)], named: &[(String, Hash256)]) -> usize {
-    tips.iter().map(|x| &x.0).chain(named.iter().map(|x| &x.0)).collect::<BTreeSet<_>>().len()
+    voices(tips.iter().map(|x| x.0.as_str()).chain(named.iter().map(|x| x.0.as_str())))
 }
 
 /// Ask one lender on each host (up to AGREE_ASK hosts) for the block at `height`, or, with None,
@@ -981,7 +1004,7 @@ fn agree(node: &Node, p: &ChainParams, height: Option<u32>) -> Result<Agreement,
         }
     };
     let a = named_at(node, p, &ls, &[height]).remove(&height).ok_or_else(|| "no answer".to_string())?;
-    Ok(Agreement { asked: told.map_or(ls.len(), |t| answered(&t, &a.answers)), ..a })
+    Ok(Agreement { asked: told.map_or(voices(ls.iter().map(|x| x.1.as_str())), |t| answered(&t, &a.answers)), ..a })
 }
 
 /// What lenders named a few blocks under their tips (`agree`), asked at most once per
@@ -1351,14 +1374,13 @@ fn stand_kept(node: &Node, p: &ChainParams, floor: u32, tip: u32, height: u32, i
     Some(if ours { Stand::Followed } else { Stand::No })
 }
 
-/// How lenders' answers at a height settle `id` there (`hosts`: lender hosts there are).
-fn stand_named(ag: Option<&Agreement>, hosts: usize, id: &Hash256) -> Stand {
-    let (Some(pk), true) = (ag.and_then(|a| a.pick(Some(*id))), hosts >= AGREE) else { return Stand::OneHost };
-    let answered: usize = ag.map(|a| a.answers.iter().map(|x| &x.0).collect::<BTreeSet<_>>().len()).unwrap_or(0);
-    match (pk.hash == *id, pk.hosts >= AGREE, answered >= AGREE) {
-        (true, true, _) => Stand::Named,
-        (_, _, false) => Stand::OneHost,
-        _ => Stand::No,
+/// How lenders' answers at a height settle `id` there: named by AGREE hosts it stands; one named against it, by anyone
+/// asked, and it doesn't. Else it has at most one host's word.
+fn stand_named(ag: Option<&Agreement>, id: &Hash256) -> Stand {
+    match ag.and_then(|a| a.pick(Some(*id))) {
+        Some(pk) if pk.hash == *id && pk.hosts >= AGREE => Stand::Named,
+        Some(pk) if pk.hash != *id || pk.split => Stand::No,
+        _ => Stand::OneHost,
     }
 }
 
@@ -1387,9 +1409,9 @@ fn stand_all(node: &Node, p: &ChainParams, blocks: &[(u32, Hash256)]) -> Vec<Sta
     let deep: Vec<u32> = blocks.iter().zip(&out).filter(|(_, o)| o.is_none()).map(|(b, _)| b.0).collect::<BTreeSet<_>>().into_iter().collect();
     if !deep.is_empty() {
         let hosts = one_per_host(node, p);
-        let named = if hosts.len() >= AGREE { named_at(node, p, &hosts, &deep) } else { BTreeMap::new() };
+        let named = if hosts.len() >= 2 { named_at(node, p, &hosts, &deep) } else { BTreeMap::new() };
         for ((h, id), o) in blocks.iter().zip(out.iter_mut()).filter(|(_, o)| o.is_none()) {
-            *o = Some(stand_named(named.get(h), hosts.len(), id));
+            *o = Some(stand_named(named.get(h), id));
         }
     }
     out.into_iter().map(|o| o.unwrap_or(Stand::No)).collect()
@@ -1521,7 +1543,7 @@ const ALONE_EXTRA: u32 = 3;
 /// Whether the block at `height` counts with the lenders there are now: with one lender host its word stands (the chain
 /// shows yellow); with more, one of the others must name the same block, or stay silent while ALONE_EXTRA more blocks come.
 fn backed(ag: Option<&Agreement>, hosts: usize, id: &Hash256, n: u32) -> bool {
-    match stand_named(ag, hosts, id) {
+    match stand_named(ag, id) {
         Stand::Named => true,
         Stand::OneHost => hosts < AGREE || n > ALONE_EXTRA,
         _ => false,
@@ -1787,6 +1809,31 @@ fn coin(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<Value> {
 pub fn unspent_coin(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<(Vec<u8>, u64)> {
     let c = coin_seen(node, p, op).filter(|c| c["sp"].is_null())?;
     Some((hex::decode(c["s"].as_str()?).ok()?, c["v"].as_u64()?))
+}
+
+/// What stands behind the block of a coin here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backing {
+    /// Read from a block followed here, tied to the headers followed here, or named by lenders on AGREE or more hosts.
+    Settled,
+    /// One lender host's word: read from a coin scan, in a block too deep under those headers to be tied to them, that no
+    /// second host named. (One kept before this was written down: so too.)
+    OneWord,
+    /// Lenders name different blocks there, or the one they name doesn't have this coin.
+    Disputed,
+}
+
+/// What stands behind the coin `op` here (None: no such coin).
+pub fn backing(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<Backing> {
+    coin(node, p, op).map(|c| backing_of(&c))
+}
+
+fn backing_of(row: &Value) -> Backing {
+    match row["w"].as_str() {
+        Some("split") => Backing::Disputed,
+        None if row["src"] == "scan" => Backing::OneWord,
+        _ => Backing::Settled,
+    }
 }
 
 /// Whether a transaction waits in the borrowed pool here.
@@ -2416,7 +2463,7 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
     // block, it goes into the chain's level only: a different one shows red, and the chain keeps
     // following its own blocks. Far behind it, borrowing starts again there; one lender claiming a
     // tip the others don't have moves nothing (it reads on from our tip).
-    let looked = if !arc && (lender_hosts(node, p) >= AGREE || their.saturating_sub(tip) > MAX_GAP) { agree_now(node, p).ok() } else { None };
+    let looked = if !arc && (one_per_host(node, p).len() >= 2 || their.saturating_sub(tip) > MAX_GAP) { agree_now(node, p).ok() } else { None };
     let mut compared = false;
     if let Some(ag) = looked {
         let ours = stored_header(node, p, ag.height).map(|x| x.0);
@@ -2436,7 +2483,7 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
                 if rec != before {
                     put_trust(node, key, &rec);
                 }
-            } else if pk.height > tip + MAX_GAP && pk.hosts * 2 > ag.asked {
+            } else if pk.height > tip + MAX_GAP && pk.hosts * 2 > ag.asked && pk.hosts > pk.others {
                 // (Named by fewer: it reads on from our tip.)
                 return floor_at(&format!("{} blocks behind", pk.height - tip), pk.height, pk.hash, Some((pk, ag.at)));
             }
@@ -2774,20 +2821,34 @@ fn coinscan(node: &Node, p: &'static ChainParams, w: &[Watched]) -> Result<Scan,
     };
     let floor = state(node, p.key).and_then(|s| s["floor"].as_u64()).unwrap_or(0) as u32;
     // From the floor on, the blocks we read ourselves are what counts.
-    let todo: Vec<Found> = found.into_iter().filter(|c| c.height > 0 && c.height < floor && coin(node, p, &c.op).is_none()).take(SCAN_MAX_COINS).collect();
+    // One already here is looked at again while its block isn't settled and a second host could settle it; new ones first.
+    let hosts = if crate::arcborrow::is(p) { Vec::new() } else { one_per_host(node, p) };
+    let unsettled = |c: &Value| c["sp"].is_null() && backing_of(c) != Backing::Settled;
+    let mut todo: Vec<Found> = found.into_iter().filter(|c| c.height > 0 && c.height < floor && coin(node, p, &c.op).is_none_or(|k| hosts.len() >= 2 && unsettled(&k))).collect();
+    todo.sort_by_key(|c| coin(node, p, &c.op).is_some());
+    todo.truncate(SCAN_MAX_COINS);
     if todo.is_empty() {
         return Ok(Scan::Done(0));
     }
     // With lenders on several hosts, an older coin's block is the one most of them name there:
     // one lender per host is asked for every height at once (AGREE_BATCH hashes a call).
-    let named: BTreeMap<u32, Agreement> = if !crate::arcborrow::is(p) && lender_hosts(node, p) >= AGREE {
+    let named: BTreeMap<u32, Agreement> = if hosts.len() >= 2 {
         let heights: Vec<u32> = todo.iter().map(|c| c.height).collect::<BTreeSet<_>>().into_iter().collect();
-        named_at(node, p, &one_per_host(node, p), &heights)
+        named_at(node, p, &hosts, &heights)
     } else {
         BTreeMap::new()
     };
+    // The block that stands at its height doesn't have it: one already here is disputed, a new one isn't kept.
+    let dispute = |op: &OutPoint| -> Result<(), String> {
+        let Some(mut row) = coin(node, p, op).filter(|c| unsettled(c)) else { return Ok(()) };
+        row["w"] = json!("split");
+        node.app.store.write(|wr| wr.put(arcade_app::META, &k_c(p.key, op), row.to_string().as_bytes())).map_err(e)
+    };
     let mut checked: Vec<(&Found, Value)> = Vec::new();
     let mut blocks: HashMap<u32, Block> = HashMap::new();
+    // What the block at a height rests on, where that is more than one host's word: "headers" (tied to those followed
+    // here), "hosts" (named by AGREE of them); "split": they name different ones.
+    let mut backed_by: BTreeMap<u32, &str> = BTreeMap::new();
     for c in &todo {
         let Some(wt) = addrs.iter().find(|x| x.address == c.address) else { continue };
         if !blocks.contains_key(&c.height) {
@@ -2810,18 +2871,31 @@ fn coinscan(node: &Node, p: &'static ChainParams, w: &[Watched]) -> Result<Scan,
             let (b, h, _) = fetch_checked(node, p, &bh)?;
             // Near the floor, the block must be the one its header goes back to.
             if h != c.height || (floor - h <= WALK && stand(node, p, h, &bh) == Stand::No) {
+                dispute(&c.op)?;
                 continue;
+            }
+            if floor - h <= WALK && stand(node, p, h, &bh) == Stand::Followed {
+                backed_by.insert(h, "headers");
+            } else {
+                match stand_named(ag, &bh) {
+                    Stand::Named => backed_by.insert(h, "hosts"),
+                    Stand::No => backed_by.insert(h, "split"),
+                    _ => None,
+                };
             }
             blocks.insert(c.height, b);
         }
         let b = &blocks[&c.height];
-        let Some(tx) = b.txs.iter().find(|t| t.txid == c.op.txid) else { continue };
+        let Some(tx) = b.txs.iter().find(|t| t.txid == c.op.txid) else {
+            dispute(&c.op)?;
+            continue;
+        };
         let Some(out) = tx.outputs.get(c.op.vout as usize) else { continue };
         if out.script_pubkey != wt.script || out.value != c.value {
             let _ = node.app.event("borrow", &format!("{}: a coin the lender named does not match its block {}", p.name, c.height));
             continue;
         }
-        checked.push((c, json!({"v": out.value, "s": hex::encode(&out.script_pubkey), "a": wt.address, "h": c.height, "cb": tx.is_coinbase(), "sp": null, "sh": null, "src": "scan"})));
+        checked.push((c, json!({"v": out.value, "s": hex::encode(&out.script_pubkey), "a": wt.address, "h": c.height, "cb": tx.is_coinbase(), "sp": null, "sh": null, "src": "scan", "w": backed_by.get(&c.height)})));
     }
     if checked.is_empty() {
         return Ok(Scan::Done(0));
@@ -2834,8 +2908,13 @@ fn coinscan(node: &Node, p: &'static ChainParams, w: &[Watched]) -> Result<Scan,
         if r(o).map(|v| v.is_null()).unwrap_or(true) {
             continue;
         }
+        // One already here may have been spent, or settled, meanwhile.
+        let had = coin(node, p, &c.op);
+        if had.as_ref().is_some_and(|h| !unsettled(h)) {
+            continue;
+        }
         node.app.store.write(|wr| wr.put(arcade_app::META, &k_c(p.key, &c.op), row.to_string().as_bytes())).map_err(e)?;
-        kept += 1;
+        kept += had.is_none() as usize;
     }
     Ok(Scan::Done(kept))
 }
@@ -4167,10 +4246,11 @@ pub fn money_depths(node: &Node, p: &ChainParams, heights: &[u32]) -> HashMap<u3
     let ask: Vec<u32> = out.iter().filter(|(h, n)| **h > floor && **n > 0 && **n < ASK_BACKED).map(|(h, _)| *h).collect();
     if !ask.is_empty() {
         let hosts = one_per_host(node, p);
-        let named = if hosts.len() >= AGREE { named_at(node, p, &hosts, &ask) } else { BTreeMap::new() };
+        let named = if hosts.len() >= 2 { named_at(node, p, &hosts, &ask) } else { BTreeMap::new() };
+        let count = voices(hosts.iter().map(|x| x.1.as_str()));
         for h in ask {
             let n = out[&h];
-            if !header_id(node, p, h).is_some_and(|id| backed(named.get(&h), hosts.len(), &id, n)) {
+            if !header_id(node, p, h).is_some_and(|id| backed(named.get(&h), count, &id, n)) {
                 out.insert(h, 0);
             }
         }
@@ -4996,11 +5076,11 @@ mod tests {
         let apart = ag(60, &[("203.0.113.5:1", 1), ("192.0.2.9:1", 2)]);
         let other = ag(60, &[("203.0.113.5:1", 2), ("192.0.2.9:1", 2)]);
         let alone = ag(60, &[("203.0.113.5:1", 1)]);
-        assert_eq!(super::stand_named(Some(&two), 2, &two.answers[0].1), Stand::Named);
-        assert_eq!(super::stand_named(Some(&other), 2, &two.answers[0].1), Stand::No);
-        assert_eq!(super::stand_named(Some(&apart), 2, &two.answers[0].1), Stand::No);
-        assert_eq!(super::stand_named(Some(&alone), 2, &two.answers[0].1), Stand::OneHost, "the other said nothing");
-        assert_eq!(super::stand_named(None, 1, &id), Stand::OneHost);
+        assert_eq!(super::stand_named(Some(&two), &two.answers[0].1), Stand::Named);
+        assert_eq!(super::stand_named(Some(&other), &two.answers[0].1), Stand::No);
+        assert_eq!(super::stand_named(Some(&apart), &two.answers[0].1), Stand::No);
+        assert_eq!(super::stand_named(Some(&alone), &two.answers[0].1), Stand::OneHost, "the other said nothing");
+        assert_eq!(super::stand_named(None, &id), Stand::OneHost);
         // A new block: one lender host alone is enough where it is the only one.
         let mine = two.answers[0].1;
         assert!(super::backed(None, 1, &mine, 1));
@@ -5008,6 +5088,50 @@ mod tests {
         assert!(!super::backed(Some(&alone), 2, &mine, 1));
         assert!(super::backed(Some(&alone), 2, &mine, super::ALONE_EXTRA + 1));
         assert!(!super::backed(Some(&other), 2, &mine, 50));
+    }
+
+    #[test]
+    fn an_old_coin_says_whose_word_it_rests_on() {
+        use super::Backing::{Disputed, OneWord, Settled};
+        let of = |w: Value| super::backing_of(&json!({"src": "scan", "w": w}));
+        assert_eq!((of(json!(null)), super::backing_of(&json!({"src": "scan"}))), (OneWord, OneWord));
+        assert_eq!((of(json!("headers")), of(json!("hosts")), of(json!("split"))), (Settled, Settled, Disputed));
+        assert_eq!(super::backing_of(&json!({"src": "block"})), Settled);
+    }
+
+    /// Lenders behind relays add nothing to what a direct one says, but what they say against it is heard.
+    #[test]
+    fn relayed_lenders_can_object_but_not_vouch() {
+        let r = super::RELAYED;
+        let list = |hosts: &[&str]| hosts.iter().enumerate().map(|(i, h)| (format!("l{i}"), h.to_string())).collect::<Vec<_>>();
+        let asked = |hosts: &[&str]| super::to_compare(list(hosts)).into_iter().map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(asked(&[r, "a", "a", r, "b", r, r]), ["a", "b", r, r, r]);
+        assert_eq!(asked(&[r, r]), [r, r], "all of them when nobody is reached directly");
+        for (hosts, n) in [(&["a", r][..], 1), (&["a", "b", r, r], 2), (&[r, r], 1), (&["a"], 1), (&[], 0)] {
+            assert_eq!(super::voices(hosts.iter().copied()), n, "{hosts:?}");
+        }
+        let said = |v: &[(&str, u8)]| super::Agreement { height: 60, at: 0, asked: v.len(), answers: v.iter().map(|(h, b)| (h.to_string(), arcade_chain::Hash256([*b; 32]))).collect() };
+        let (mine, theirs) = (arcade_chain::Hash256([1; 32]), arcade_chain::Hash256([2; 32]));
+        let pk = said(&[("a", 1), (r, 1), (r, 1)]).pick(Some(mine)).unwrap();
+        assert_eq!((pk.hash, pk.hosts, pk.split), (mine, 1, false), "one host's word still");
+        let ag = said(&[("a", 1), (r, 2), (r, 2)]);
+        let pk = ag.pick(Some(theirs)).unwrap();
+        assert_eq!((pk.hash, pk.hosts, pk.split, pk.others), (mine, 1, true, 1), "never the relayed ones' block over a direct one's");
+        assert_eq!(super::stand_named(Some(&ag), &mine), Stand::No);
+        assert!(!super::backed(Some(&ag), 1, &mine, 50), "money waits");
+        let mut rec = json!({});
+        super::trust_compared(&mut rec, &pk, Some(mine), "Dogecoin", 1_000);
+        assert_eq!((rec["split_seen"].as_u64(), rec["split_money"].as_u64()), (Some(1_000), Some(1_000)));
+        // Two direct ones outweigh them; the light still shows it.
+        let ag = said(&[("a", 1), ("b", 1), (r, 2)]);
+        assert!(super::backed(Some(&ag), 2, &mine, 1));
+        let mut rec = json!({});
+        super::trust_compared(&mut rec, &ag.pick(Some(mine)).unwrap(), Some(mine), "Dogecoin", 1_000);
+        assert_eq!((rec["split_seen"].as_u64(), rec["split_money"].as_u64()), (Some(1_000), None));
+        // Only relayed ones: any that differ are heard, not just the quickest.
+        assert_eq!(super::stand_named(Some(&said(&[(r, 1), (r, 2)])), &mine), Stand::No);
+        assert!(super::backed(Some(&said(&[(r, 1), (r, 1)])), 1, &mine, 1));
+        assert_eq!(super::agree_height(&[("a".into(), 1_000_000), (r.into(), 5)]), Some(1_000_000 - super::FLOOR_DEPTH), "nor do they move where it looks");
     }
 
     #[test]
