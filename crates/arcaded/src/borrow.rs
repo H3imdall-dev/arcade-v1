@@ -176,7 +176,7 @@ fn may_rest(hosts: &[(String, String)], may_alone: impl Fn(&str) -> bool) -> boo
 fn held_by(name: &str, who: &str, n: usize) -> String {
     match n {
         0 | 1 => format!("Only one arcade ({who}) holds {name} right now."),
-        n => format!("{n} arcades hold {name} right now, but all of them are reached in one place, so they may be one person's. This rests on one of them ({who})."),
+        n => format!("{n} arcades hold {name} right now, but they may all be one person's: they share an address, or are reached only through other arcades. This rests on one of them ({who})."),
     }
 }
 
@@ -207,9 +207,9 @@ pub fn only_holder(node: &Node, p: &ChainParams) -> Option<Value> {
     }
     let tag = id.as_deref().and_then(crate::handlegate::proven);
     let who = tag.as_ref().map(|t| format!("@{t}")).or(id.as_ref().map(|k| format!("arcade {}", &k[..16]))).unwrap_or("one arcade".into());
-    // Others that count as the same host (reached through one relay, or beside one another): they may be one person's.
+    // Others that count as no second host (reached through relays, or beside one another): they may be one person's.
     let ids = dial_ids(node, p);
-    let beside: BTreeSet<String> = lender_host_list(node, p, &all_lenders(node, p)).into_iter().filter(|x| x.1 == *host && lender_key(&x.0).is_some())
+    let beside: BTreeSet<String> = lender_host_list(node, p, &all_lenders(node, p)).into_iter().filter(|x| (x.1 == *host || x.1 == RELAYED) && lender_key(&x.0).is_some())
         .map(|(l, _)| crate::crvia::peer_of(&l).map(String::from).or_else(|| ids.get(&l).cloned()).unwrap_or(l)).collect();
     Some(json!({"chain": p.key, "name": p.name, "node": id, "tag": tag, "arcades": beside.len(),
         "note": format!("{} If it is wrong about a payment, you could lose what you put into this swap. For the most security, install {} on this computer first.", held_by(p.name, &who, beside.len()), p.name)}))
@@ -588,7 +588,6 @@ fn call(node: &Node, addr: &str, p: &ChainParams, calls: Value) -> Result<Vec<Va
     let r = (|| {
         if c.link.is_none() {
             let link = Link::dial_asking(addr, crate::meshsvc::NET, &borrower_key(node), None, Duration::from_secs(30))?;
-            ST.proved.lock().unwrap().insert(addr.to_string(), link.peer_id.clone());
             c.link = Some(link);
             c.subbed.clear();
         }
@@ -604,8 +603,15 @@ fn call(node: &Node, addr: &str, p: &ChainParams, calls: Value) -> Result<Vec<Va
         let a = addr.to_string();
         crate::crsource::ask(c.link.as_mut().unwrap(), addr, p.net, id, &calls, &mut |f| on_push(&a, f))
     })();
-    if r.is_err() {
-        c.link = None;
+    // Who answers there, for as long as it does: an address that failed is no lender's until it answers again.
+    match (&r, &c.link) {
+        (Ok(_), Some(link)) => {
+            ST.proved.lock().unwrap().insert(addr.to_string(), link.peer_id.clone());
+        }
+        _ => {
+            ST.proved.lock().unwrap().remove(addr);
+            c.link = None;
+        }
     }
     paced(addr, t0, &r);
     r
@@ -796,8 +802,9 @@ fn dial_ids(node: &Node, p: &ChainParams) -> BTreeMap<String, String> {
 
 /// Lenders with the host each counts as: one over its mesh link by the remote address of that
 /// link, one dialled directly by the address it is dialled at. An arcade offered both ways
-/// counts as one host (the first listed); a lender with no address is left out. One linked through
-/// a relay counts as that relay's host, with the relay's own lending: they may all be one person's.
+/// counts as one host (where it is reached directly, else the first listed); a lender with no address is left out.
+/// Those reached only through relays are all one host ([`RELAYED`]): any relay links whoever asks it to, so they may
+/// all be one person's, whatever relays they come through.
 fn lender_host_list(node: &Node, p: &ChainParams, ls: &[String]) -> Vec<(String, String)> {
     let ids = dial_ids(node, p);
     let proved = |l: &str| ST.proved.lock().unwrap().contains_key(l);
@@ -805,7 +812,7 @@ fn lender_host_list(node: &Node, p: &ChainParams, ls: &[String]) -> Vec<(String,
     // Where a link ends: for one over UDP, where it sends now.
     let far = |id: &str| links.iter().find(|x| x.0 == id).map(|x| crate::udpsvc::far_end(id).map_or_else(|| x.1.clone(), |a| a.to_string()));
     let mut of_node: BTreeMap<String, String> = BTreeMap::new();
-    let mut out = Vec::new();
+    let mut found: Vec<(String, Option<String>, String)> = Vec::new();
     for l in ls {
         let (id, addr) = match crate::crvia::peer_of(l) {
             Some(id) => match far(id) {
@@ -816,38 +823,53 @@ fn lender_host_list(node: &Node, p: &ChainParams, ls: &[String]) -> Vec<(String,
         };
         // (An address that answered when dialled is reached without a relay.)
         let host = match id.as_deref().filter(|_| !proved(l)).and_then(crate::relaysvc::relay_of) {
-            Some(relay) => far(&relay).and_then(|a| bucket(&a)).unwrap_or_else(|| format!("relay {relay}")),
+            Some(_) => RELAYED.to_string(),
             None => match bucket(&addr) {
                 Some(host) => host,
                 None => continue,
             },
         };
-        let host = match id {
-            Some(id) => of_node.entry(id).or_insert(host).clone(),
-            None => host,
-        };
-        out.push((l.clone(), host));
+        if let Some(id) = &id {
+            let known = of_node.entry(id.clone()).or_insert_with(|| host.clone());
+            if known == RELAYED {
+                *known = host.clone();
+            }
+        }
+        found.push((l.clone(), id, host));
     }
-    out
+    found.into_iter().map(|(l, id, host)| (l, id.and_then(|i| of_node.get(&i).cloned()).unwrap_or(host))).collect()
+}
+
+/// The host of every lender reached only through a relay.
+const RELAYED: &str = "relayed";
+
+/// The first lender on each host, in the order given. Relayed ones count only where nobody is reached directly: beside
+/// a direct lender they may be that one's own.
+fn one_each(list: Vec<(String, String)>) -> Vec<(String, String)> {
+    let direct = list.iter().any(|x| x.1 != RELAYED);
+    let mut seen = BTreeSet::new();
+    list.into_iter().filter(|x| !(direct && x.1 == RELAYED) && seen.insert(x.1.clone())).collect()
 }
 
 /// Lenders of a chain on different hosts.
 fn lender_hosts(node: &Node, p: &ChainParams) -> usize {
-    lender_host_list(node, p, &all_lenders(node, p)).into_iter().map(|x| x.1).collect::<BTreeSet<_>>().len()
+    one_each(lender_host_list(node, p, &all_lenders(node, p))).len()
 }
 
 /// One lender on each host, up to AGREE_ASK hosts: (lender, host).
 fn one_per_host(node: &Node, p: &ChainParams) -> Vec<(String, String)> {
-    let mut seen = BTreeSet::new();
-    lender_host_list(node, p, &all_lenders(node, p)).into_iter().filter(|x| seen.insert(x.1.clone())).take(AGREE_ASK).collect()
+    let mut v = one_each(lender_host_list(node, p, &all_lenders(node, p)));
+    v.truncate(AGREE_ASK);
+    v
 }
 
 /// [`one_per_host`] of the lenders known to be there: linked now, or answered where they are dialled. An offer is only
 /// a claim: one arcade could put up a second that never says anything.
 fn answering(node: &Node, p: &ChainParams) -> Vec<(String, String)> {
     let ls: Vec<String> = all_lenders(node, p).into_iter().filter(|l| lender_key(l).is_some()).collect();
-    let mut seen = BTreeSet::new();
-    lender_host_list(node, p, &ls).into_iter().filter(|x| seen.insert(x.1.clone())).take(AGREE_ASK).collect()
+    let mut v = one_each(lender_host_list(node, p, &ls));
+    v.truncate(AGREE_ASK);
+    v
 }
 
 /// What lenders named as the block at `height` (asked at `at`): (host, hash) per lender that
@@ -4723,11 +4745,11 @@ mod tests {
     #[test]
     fn a_card_says_how_many_hold_a_chain() {
         assert!(super::held_by("Dogecoin", "@leek", 1).starts_with("Only one arcade (@leek) holds Dogecoin"));
-        assert!(super::held_by("Dogecoin", "@leek", 3).starts_with("3 arcades hold Dogecoin right now, but all"));
+        assert!(super::held_by("Dogecoin", "@leek", 3).starts_with("3 arcades hold Dogecoin right now, but they may all"));
     }
 
     #[test]
-    fn relayed_lenders_count_as_their_relays_host() {
+    fn relayed_lenders_are_no_second_host() {
         let t = crate::sitesvc::tests::setup();
         let id = |n: u8| hex::encode([n; 32]);
         let link = |n: u8, addr: &str| {
@@ -4741,7 +4763,11 @@ mod tests {
         link(0xe3, "198.51.100.8:0");
         let ls: Vec<String> = [0xe1, 0xe2, 0xe3].map(|n| crate::crvia::name(&id(n))).to_vec();
         let hosts: Vec<String> = super::lender_host_list(&t.node, t.node.params, &ls).into_iter().map(|x| x.1).collect();
-        assert_eq!(hosts, ["203.0.113.0/24", "203.0.113.0/24", "198.51.100.0/24"], "whatever addresses the relay gave them");
+        assert_eq!(hosts, [super::RELAYED, super::RELAYED, "198.51.100.0/24"], "whatever addresses the relay gave them");
+        // Beside a direct lender they add no host; with none reached directly they are one together.
+        let each = |ls: &[String]| super::one_each(super::lender_host_list(&t.node, t.node.params, ls));
+        assert_eq!(each(&ls), [(ls[2].clone(), "198.51.100.0/24".to_string())]);
+        assert_eq!(each(&ls[..2]), [(ls[0].clone(), super::RELAYED.to_string())]);
         // An address counts where it is, also when one behind the relay says it is its own.
         let p = t.node.params;
         let offer = |n: u8, addr: &str, tip: u64| {
@@ -4752,9 +4778,11 @@ mod tests {
         offer(0xe2, "192.0.2.200:8421", 400);
         let at = |a: &str| super::lender_host_list(&t.node, p, &[a.to_string()]).remove(0).1;
         assert_eq!(at("192.0.2.77:8421"), "192.0.2.0/24", "a direct one offers it too");
-        assert_eq!(at("192.0.2.200:8421"), "203.0.113.0/24", "only the relay's word so far");
+        assert_eq!(at("192.0.2.200:8421"), super::RELAYED, "only the relay's word so far");
         super::ST.proved.lock().unwrap().insert("192.0.2.200:8421".into(), id(0xe2));
         assert_eq!(at("192.0.2.200:8421"), "192.0.2.0/24", "it answered there");
+        let both = super::lender_host_list(&t.node, p, &[ls[1].clone(), "192.0.2.200:8421".to_string()]);
+        assert!(both.iter().all(|x| x.1 == "192.0.2.0/24"), "reached both ways: where it answered");
         // What never answered is no second arcade for money.
         let there = |a: &str| super::answering(&t.node, p).iter().any(|x| x.0 == a);
         assert!(there("192.0.2.200:8421") && !there("192.0.2.77:8421"));
