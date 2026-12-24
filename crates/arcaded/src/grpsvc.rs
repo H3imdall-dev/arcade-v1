@@ -10,7 +10,8 @@
 //!   address belongs to a current member.
 //! - Leave: a line "\u0000arcade-group-left/1\n" + {"at"}, honored only from the member's own address.
 //! - Remove: a new key pair with rotated_from, sent to the remaining members (V1.0: only an
-//!   admin's rotation is accepted). Update (V1.0): "\u0000arcade-group-v1/1\n" + extras, from an admin.
+//!   admin's rotation is accepted, and from then on lines under the old key only from who is still a member).
+//!   Update (V1.0): "\u0000arcade-group-v1/1\n" + extras, from an admin's own address.
 
 use crate::node::Node;
 use arcade_msg::content::Body;
@@ -63,6 +64,43 @@ fn is_admin(g: &Value, key: &str) -> bool {
     g["creator"] == key || g["v1"]["admins"].as_array().is_some_and(|a| a.iter().any(|x| x == key))
 }
 
+/// Whether a line's writer is an admin: the member whose own address paid for it holds an admin's key. The sender key
+/// inside alone says nothing, as every member can write another's there.
+fn admin_wrote(g: &Value, from_address: &str, sender: &str) -> bool {
+    is_admin(g, sender) && g["members"].as_array().is_some_and(|m| m.iter().any(|x| x["address"] == from_address && x["key"] == sender))
+}
+
+/// Every newer key of group `id` among `gs` (someone was removed), and of those.
+fn newer<'a>(gs: &'a [Value], id: &str) -> Vec<&'a Value> {
+    let mut out: Vec<&Value> = Vec::new();
+    let mut from = vec![id.to_string()];
+    while let Some(f) = from.pop() {
+        for g in gs.iter().filter(|g| g["rotated_from"] == f.as_str()) {
+            if g["id"] != id && !out.iter().any(|o| o["id"] == g["id"]) {
+                from.push(g["id"].as_str().unwrap_or("").to_string());
+                out.push(g);
+            }
+        }
+    }
+    out
+}
+
+/// A person a line adds, as this arcade keeps them: under the @tag their address holds (never the one the line says),
+/// not with a key the address doesn't publish, and never under an admin's key or in another member's place.
+fn newcomer(node: &Node, g: &Value, members: &[Value], m: &Value) -> Option<Value> {
+    let (key, address) = (m["key"].as_str()?, m["address"].as_str()?);
+    if key.len() != 64 || hex::decode(key).is_err() || is_admin(g, key) || members.iter().any(|x| x["key"] == key || x["address"] == address) {
+        return None;
+    }
+    let tag = match crate::msgsvc::who(node, address) {
+        Ok(w) if w["key"] == key => w["tag"].clone(),
+        Ok(_) => return None,
+        // Nothing published there that this arcade can read (yet): by the address alone.
+        Err(_) => Value::Null,
+    };
+    Some(json!({"tag": tag, "key": key, "address": address}))
+}
+
 /// An invite opened from someone (sender = their messaging key). Returns the group id when kept.
 pub fn on_invite(node: &Node, sender: &str, text: &str) -> Option<String> {
     let g: Value = serde_json::from_str(text.strip_prefix(INVITE)?).ok()?;
@@ -77,15 +115,20 @@ pub fn on_invite(node: &Node, sender: &str, text: &str) -> Option<String> {
         return Some(id);
     }
     // A new key for a group we're in (someone was removed): only from an admin of the old one.
+    let mut g = g;
     if let Some(prev) = g["rotated_from"].as_str().and_then(|p| get(node, p)) {
-        if !is_admin(&prev, sender) {
+        // And of every newer one: an admin who was removed since makes no more keys for it.
+        if !is_admin(&prev, sender) || newer(&all(node), prev["id"].as_str().unwrap_or("")).iter().any(|n| !is_admin(n, sender)) {
             return None;
         }
+        // Still the same group: its first id, and its creator unless it was them who was removed.
+        g["root"] = if prev["root"].is_string() { prev["root"].clone() } else { prev["id"].clone() };
+        let stays = g["members"].as_array().is_some_and(|m| m.iter().any(|x| x["key"] == prev["creator"]));
+        g["creator"] = if stays { prev["creator"].clone() } else { json!(sender) };
         let mut prev = prev;
         prev["current"] = json!(false);
         let _ = put(node, &prev);
     }
-    let mut g = g;
     g["current"] = json!(true);
     g["left"] = json!([]);
     put(node, &g).ok()?;
@@ -93,18 +136,19 @@ pub fn on_invite(node: &Node, sender: &str, text: &str) -> Option<String> {
     Some(id)
 }
 
-/// A line opened with a group's key: what kind of row it makes.
-pub fn line_kind(node: &Node, id: &str, from_address: &str, sender: &str, text: &str, extra: &Value) -> &'static str {
+/// A line opened with a group's key, written at `at`: what kind of row it makes.
+pub fn line_kind(node: &Node, id: &str, from_address: &str, sender: &str, text: &str, extra: &Value, at: u64) -> &'static str {
     let Some(mut g) = get(node, id) else { return "group" };
-    let member = g["members"].as_array().is_some_and(|m| m.iter().any(|x| x["address"] == from_address));
+    let in_it = |g: &Value| g["members"].as_array().is_some_and(|m| m.iter().any(|x| x["address"] == from_address));
+    // Under a key the group has replaced since: only who is still a member (whoever was removed holds it for ever).
+    let member = in_it(&g) && newer(&all(node), id).iter().all(|n| n["invited"].as_u64().is_some_and(|t| at < t) || in_it(n));
     // A member added people: the line names them (the invite went to them alone).
     if let Some(added) = extra.get(ADDED_KEY).and_then(|a| a.as_array()) {
         if member {
             let mut members = g["members"].as_array().cloned().unwrap_or_default();
             for m in added.iter().take(50) {
-                let ok = m["key"].as_str().is_some_and(|k| k.len() == 64 && hex::decode(k).is_ok()) && m["address"].is_string();
-                if ok && !members.iter().any(|x| x["key"] == m["key"]) {
-                    members.push(json!({"tag": m["tag"], "key": m["key"], "address": m["address"]}));
+                if let Some(m) = newcomer(node, &g, &members, m) {
+                    members.push(m);
                 }
             }
             g["members"] = json!(members);
@@ -125,7 +169,7 @@ pub fn line_kind(node: &Node, id: &str, from_address: &str, sender: &str, text: 
         return "group_left";
     }
     if let Some(u) = text.strip_prefix(UPDATE) {
-        if member && is_admin(&g, sender) {
+        if member && admin_wrote(&g, from_address, sender) {
             if let Ok(v) = serde_json::from_str::<Value>(u) {
                 for k in ["admins", "description", "picture", "pinned"] {
                     if !v[k].is_null() {
@@ -337,7 +381,7 @@ pub fn remove(node: &Node, id: &str, keys: &[String]) -> Result<Value, String> {
     let ng = json!({
         // a group from before roots were kept has none: its id then is the root, as app_list shows it
         "id": nid, "root": if g["root"].is_string() { g["root"].clone() } else { json!(id) }, "name": g["name"], "secret": hex::encode(sk.to_bytes()), "public": hex::encode(pk),
-        "members": members, "creator": g["creator"], "rotated_from": id, "created": g["created"], "invited": now, "v1": v1,
+        "members": members, "creator": if keys.iter().any(|k| g["creator"] == k.as_str()) { json!(me) } else { g["creator"].clone() }, "rotated_from": id, "created": g["created"], "invited": now, "v1": v1,
     });
     let (txids, fee) = send_invites(node, &ng)?;
     let mut old = g;
@@ -373,6 +417,58 @@ fn members_are_named_by_key_tag_or_address() {
     assert_eq!(k(&["@ann", "B1"]), ["aa", "bb"]);
     assert_eq!(k(&["cc", "@cy", "C1"]), ["cc"]);
     assert!(k(&["@nobody", "ann", ""]).is_empty());
+}
+
+/// Who may change a group: an admin from their own address; nobody by writing an admin's key into a line; and a removed
+/// member not at all.
+#[cfg(test)]
+#[test]
+fn only_admins_change_a_group_and_removed_members_are_out() {
+    let t = crate::sitesvc::tests::setup();
+    let node = &t.node;
+    let pair = |b: u8| {
+        let sk = crypto_box::SecretKey::from([b; 32]);
+        (hex::encode(sk.to_bytes()), hex::encode(sk.public_key().as_bytes()), gid(sk.public_key().as_bytes()))
+    };
+    let (ann, bob, cat, puppet) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32), "dd".repeat(32));
+    let who = |k: &str, a: &str| json!({"tag": null, "key": k, "address": a});
+    let group = |b: u8, from: Value, members: Value, creator: &str, invited: u64| {
+        let (secret, public, id) = pair(b);
+        (id.clone(), format!("{INVITE}{}", json!({"id": id, "root": "made up", "name": "G", "secret": secret, "public": public, "members": members, "creator": creator, "rotated_from": from, "created": 1, "invited": invited, "v1": {"admins": [creator]}})))
+    };
+    let (g0, text) = group(1, Value::Null, json!([who(&ann, "A"), who(&bob, "B"), who(&cat, "C")]), &ann, 100);
+    assert_eq!(on_invite(node, &ann, &text), Some(g0.clone()));
+    let admins = || get(node, &g0).unwrap()["v1"]["admins"].clone();
+    let line = |id: &str, from: &str, key: &str, text: &str, extra: Value, at: u64| line_kind(node, id, from, key, text, &extra, at);
+    // Bob writes Ann's key into a line of his own: nothing changes. Ann's own line does.
+    let up = |a: &[&str]| format!("{UPDATE}{}", json!({"admins": a}));
+    line(&g0, "B", &ann, &up(&[&bob]), json!({}), 110);
+    assert_eq!(admins(), json!([ann]));
+    line(&g0, "A", &ann, &up(&[&ann, &cat]), json!({}), 111);
+    assert_eq!(admins(), json!([ann, cat]));
+    // Bob adds people: under no tag he picks, not in Ann's place, not under her key.
+    let added = json!({ADDED_KEY: [{"tag": "ann", "key": puppet, "address": "P"}, {"tag": "x", "key": "ee".repeat(32), "address": "A"}, {"tag": "x", "key": ann, "address": "B2"}]});
+    assert_eq!(line(&g0, "B", &bob, "B added", added, 112), "group_added");
+    let m = get(node, &g0).unwrap()["members"].clone();
+    assert_eq!((m.as_array().unwrap().len(), &m[3]), (4, &who(&puppet, "P")));
+    // Bob is no admin: his new key for the group isn't taken. Cat's is, with the group's own root and creator.
+    let (_, text) = group(2, json!(g0), json!([who(&bob, "B")]), &bob, 200);
+    assert_eq!(on_invite(node, &bob, &text), None);
+    let (g1, text) = group(3, json!(g0), json!([who(&ann, "A"), who(&cat, "C")]), &cat, 200);
+    assert_eq!(on_invite(node, &cat, &text), Some(g1.clone()));
+    let g = get(node, &g1).unwrap();
+    assert_eq!((&g["creator"], &g["root"]), (&json!(ann), &json!("made up")));
+    // Bob still holds the old key: what he wrote before stands, what he writes now is a stranger's. Ann, who hasn't
+    // seen the new key yet, is still heard.
+    assert_eq!(line(&g0, "B", &bob, "hi", json!({}), 199), "group");
+    assert_eq!(line(&g0, "B", &bob, "hi", json!({}), 201), "group_stranger");
+    assert_eq!(line(&g0, "B", &bob, "add", json!({ADDED_KEY: [who(&"ff".repeat(32), "F")]}), 201), "group_stranger");
+    assert_eq!(line(&g0, "A", &ann, "hi", json!({}), 201), "group");
+    // Cat's key had Cat as its only admin: Ann, its creator, removes Cat, and Cat makes no key from the first one again.
+    let (g2, text) = group(4, json!(g1), json!([who(&ann, "A")]), &ann, 300);
+    assert_eq!(on_invite(node, &ann, &text), Some(g2));
+    let (_, text) = group(5, json!(g0), json!([who(&cat, "C"), who(&ann, "A")]), &cat, 400);
+    assert_eq!(on_invite(node, &cat, &text), None);
 }
 
 /// Groups for the Messages tab: current ones, with their last line and unread count.
