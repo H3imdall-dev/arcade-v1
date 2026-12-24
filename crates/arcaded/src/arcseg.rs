@@ -27,6 +27,7 @@ use arcade_arc::segment::{self, Rooter, Span};
 use arcade_chain::Reader;
 use arcade_chain::params::ChainParams;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -68,20 +69,29 @@ impl Room {
 pub struct Sender {
     name: String,
     known: bool,
+    /// The node at the other end of the link: what it sends that fails counts against it alone.
+    link: String,
 }
 
 /// The [`Sender`] behind the link of node `peer`.
 pub fn sender(node: &Node, svc: &crate::arcsvc::Svc, peer: &str) -> Sender {
     let key: Option<[u8; 32]> = hex::decode(peer).ok().and_then(|k| k.try_into().ok());
     if key.is_some_and(|k| with_judge(svc, |j| j.reg.knows(&k))) {
-        return Sender { name: peer.to_string(), known: true };
+        return Sender { name: peer.to_string(), known: true, link: peer.to_string() };
     }
-    // A relayed link's address is the relay's word: they all share one name.
-    let addr = (!crate::relaysvc::is_up(peer)).then(|| node.links.lock().unwrap().values().find(|l| l.node_id == peer).map(|l| l.addr.clone())).flatten();
-    Sender { name: addr.and_then(|a| address_block(&a)).unwrap_or_else(|| "(others)".into()), known: false }
+    let block = |id: &str| {
+        let addr = node.links.lock().unwrap().values().find(|l| l.node_id == id).map(|l| l.addr.clone());
+        addr.and_then(|a| address_block(&a).or_else(|| crate::borrow::bucket(&a)))
+    };
+    // A relayed link's address is the relay's word: those through one relay share a name.
+    let name = match crate::relaysvc::relay_of(peer) {
+        Some(relay) => block(&relay).map(|b| format!("through {b}")),
+        None => block(peer),
+    };
+    Sender { name: name.unwrap_or_else(|| "(others)".into()), known: false, link: peer.to_string() }
 }
 
-/// The IPv4 /24 or IPv6 /64 of an "address:port"; None for a name.
+/// The IPv4 /24 or IPv6 /48 of an "address:port"; None for a name.
 fn address_block(addr: &str) -> Option<String> {
     let ip = |h: &str| h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().ok();
     addr.rsplit_once(':').and_then(|(h, _)| ip(h)).or_else(|| ip(addr)).map(|x| crate::borrow::ip_bucket(x.to_canonical()))
@@ -233,7 +243,14 @@ fn add_from(sender: &Sender, item: Item, fate: Fate) -> bool {
         // The one with the least work of the sender with the most here (its newest, where none has work) makes place,
         // unless that sender is the one asking; then, of the new owners, whoever did less work than this one.
         let least = |of: &mut dyn Iterator<Item = usize>| of.min_by_key(|&i| (p.items[i].work, std::cmp::Reverse(i)));
-        let out = if mine + 1 < n { least(&mut here.iter().copied().filter(|&i| name(i) == most)) } else { least(&mut here.iter().copied()).filter(|&i| p.items[i].work < work) };
+        let out = if mine + 1 < n {
+            least(&mut here.iter().copied().filter(|&i| name(i) == most))
+        } else if mine == 0 && !matches!(room, Room::Known | Room::New) {
+            // One each, as many senders as places: the oldest has been handed on longest.
+            here.first().copied()
+        } else {
+            least(&mut here.iter().copied()).filter(|&i| p.items[i].work < work)
+        };
         let Some(out) = out else { return false };
         let gone = p.items.remove(out);
         p.keys.remove(&key(&gone.bytes));
@@ -408,7 +425,7 @@ impl Judge {
 
 /// Peers' items kept aside: (sender, item, since).
 static LATER: Mutex<Vec<(Sender, Item, Instant)>> = Mutex::new(Vec::new());
-/// Per sender: items that failed in the minute that began then.
+/// Per link: items that failed in the minute that began then.
 static FAILS: Mutex<BTreeMap<String, (Instant, usize)>> = Mutex::new(BTreeMap::new());
 
 /// Count `n` failed items of `peer`; whether it is over its share for this minute.
@@ -452,7 +469,7 @@ pub fn on_items(sender: &Sender, blob: &[u8], mut fate: impl FnMut(&Item) -> Fat
     let mut r = Reader::new(blob);
     let mut n = 0;
     while !r.is_empty() {
-        if failed(&sender.name, 0) {
+        if failed(&sender.link, 0) {
             break;
         }
         let Ok(item) = Item::decode(&mut r) else { break };
@@ -462,11 +479,11 @@ pub fn on_items(sender: &Sender, blob: &[u8], mut fate: impl FnMut(&Item) -> Fat
         match fate(&item) {
             f @ (Fate::Keep | Fate::New(_) | Fate::Unsure) => n += add_from(sender, item, f) as usize,
             Fate::Later => {
-                failed(&sender.name, 1);
+                failed(&sender.link, 1);
                 keep_aside(sender, item, Instant::now(), PEER_LATER);
             }
             Fate::Drop => {
-                failed(&sender.name, 1);
+                failed(&sender.link, 1);
             }
         }
     }
@@ -475,7 +492,7 @@ pub fn on_items(sender: &Sender, blob: &[u8], mut fate: impl FnMut(&Item) -> Fat
 
 /// Items of blocks the chain left: they wait again, when the branch it moved to can take them.
 pub fn back(items: Vec<Item>) {
-    let left = Sender { name: "(a block left behind)".into(), known: true };
+    let left = Sender { name: "(a block left behind)".into(), known: true, link: String::new() };
     for i in items {
         keep_aside(&left, i, Instant::now(), LATER_ITEMS / 2);
     }
@@ -1899,6 +1916,15 @@ static CANDIDATES: Mutex<BTreeMap<Hash, std::time::Instant>> = Mutex::new(BTreeM
 const QUIET: std::time::Duration = std::time::Duration::from_secs(60);
 const QUIET_MAX: std::time::Duration = std::time::Duration::from_secs(1_800);
 
+/// Registrations of this arcade in a row that no block took while they could be.
+static UNTAKEN: AtomicU32 = AtomicU32::new(0);
+
+/// The work a registration's stamp is made with, after `untaken` of them: where there are more than blocks and pools
+/// have room for, those with the most work go first.
+fn stamp_bits(untaken: u32) -> u32 {
+    registry::STAMP_BITS + 2 * untaken.min(3)
+}
+
 /// Registration (§4, §14.19 1): this arcade's sealed replicas that aren't registered go in
 /// one batch: a commit (anchored to the tip, its work stamp mined here), then, once the block
 /// `CHALLENGE_DELAY` after the commit's is in, its proof. At most one batch an audit period.
@@ -1913,11 +1939,18 @@ pub fn register(node: &Node, net: &Net, p: &ChainParams, reg: &Registry, tip: u6
     let me = node.identity.verifying_key().to_bytes();
     let Some(payout) = payout_of(node, net, p) else { return };
     let live = reg.commit_of(&me).filter(|(_, hc)| tip <= hc + CHALLENGE_DELAY + ANSWER_WINDOW);
+    let past = |c: &RegCommit| tip > c.anchor + registry::ANCHOR_AGE;
+    // One no block took while it could: the next is made with more work, as others' may have been.
+    if live.is_some() {
+        UNTAKEN.store(0, Ordering::Relaxed);
+    } else if own().iter().any(|i| matches!(i, Item::RegCommit(c) if c.owner == me && past(c) && !c.replica_ids(net).iter().all(|id| reg.registered(id)))) {
+        UNTAKEN.fetch_add(1, Ordering::Relaxed);
+    }
     // Registration items the chain is past go.
     let stale: Vec<Item> = waiting()
         .into_iter()
         .filter(|i| match i {
-            Item::RegCommit(c) => c.owner == me && (live.is_some() || c.replica_ids(net).iter().all(|id| reg.registered(id)) || tip > c.anchor + registry::ANCHOR_AGE),
+            Item::RegCommit(c) => c.owner == me && (live.is_some() || c.replica_ids(net).iter().all(|id| reg.registered(id)) || past(c)),
             Item::RegProof(pr) => pr.owner == me && live.is_none(),
             _ => false,
         })
@@ -1973,7 +2006,7 @@ pub fn register(node: &Node, net: &Net, p: &ChainParams, reg: &Registry, tip: u6
     }
     let Some((anchor_id, _)) = reg.block_at(tip) else { return };
     let mut c = RegCommit { owner: me, payout, replicas: todo.iter().map(|r| (r.segment, r.replica_root)).collect(), anchor: tip, nonce: 0, sig: [0; 64] };
-    c.finish(net, &anchor_id, registry::STAMP_BITS, &node.identity);
+    c.finish(net, &anchor_id, stamp_bits(UNTAKEN.load(Ordering::Relaxed)), &node.identity);
     eprintln!("arc: registering a batch of {} replicas", c.replicas.len());
     add(Item::RegCommit(c));
 }
@@ -2216,7 +2249,7 @@ mod tests {
             Item::AuditCommit(AuditCommit { replica: id, pick: 7, root: [root; 32], sig: [0; 64] })
         };
         let from = |peer: &str| POOL.lock().unwrap().items.iter().filter(|h| h.from.as_ref().is_some_and(|f| f.0 == peer)).count();
-        let on = |peer: &str, items: &[Item], f: Fate| on_items(&Sender { name: peer.into(), known: false }, &blob_of(items), |_| f);
+        let on = |peer: &str, items: &[Item], f: Fate| on_items(&Sender { name: peer.into(), known: false, link: peer.into() }, &blob_of(items), |_| f);
         // What the next block can't take isn't kept (it waits aside), and so stands in nobody's way.
         let junk = commit(1, 1);
         assert_eq!(on("junk", &[junk.clone()], Fate::Later), 0);
@@ -2243,7 +2276,7 @@ mod tests {
         for n in 0..2 * others as u64 {
             on(&format!("made up {n}"), &[commit(10_000 + n, 1)], Fate::Keep);
         }
-        let known = Sender { name: "known".into(), known: true };
+        let known = Sender { name: "known".into(), known: true, link: "known".into() };
         assert_eq!(on_items(&known, &blob_of(&many(6_000..6_050)), |_| Fate::Keep), 50);
         // New owners' registrations wait in a room of their own; when it's full, the ones with the most work stay.
         let new = Room::New.size();
@@ -2261,6 +2294,13 @@ mod tests {
         assert_eq!(from("greedy") + from("second"), 0);
         // What can't be judged here waits apart.
         let run = || Run::of_bytes(&[1]);
+        // As many senders as places, one item each: a new one still gets in, for the oldest.
+        for n in 0..=Room::Unsure.size() as u8 {
+            let i = Item::BadHeader(Box::new(BadHeader { segment: [n; 32], height: 2, row: run(), header: run() }));
+            assert_eq!(on(&format!("one each {n}"), &[i], Fate::Unsure), 1);
+        }
+        assert_eq!((from("one each 0"), from("one each 1")), (0, 1));
+        judge_again(|_| Fate::Drop);
         let unsure: Vec<Item> = (0..20).map(|n| Item::BadHeader(Box::new(BadHeader { segment: [n; 32], height: 1, row: run(), header: run() }))).collect();
         assert_eq!(on("unsure", &unsure, Fate::Unsure), unsure.len());
         // This arcade's own proof stays through blocks that can't take it yet.
@@ -2271,8 +2311,17 @@ mod tests {
         forget(&[proof]);
         // Judging costs work: a peer whose items keep failing is left unread for the rest of the minute.
         let mut judged = 0;
-        on_items(&Sender { name: "flood".into(), known: false }, &blob_of(&many(5_000..6_000)), |_| { judged += 1; Fate::Drop });
+        let flood = |link: &str| Sender { name: "one block of addresses".into(), known: false, link: link.into() };
+        on_items(&flood("flood"), &blob_of(&many(5_000..6_000)), |_| { judged += 1; Fate::Drop });
         assert_eq!(judged, PEER_FAILS);
+        // That one alone: its neighbour is still read.
+        assert_eq!(on_items(&flood("neighbour"), &blob_of(&many(7_000..7_005)), |_| Fate::Keep), 5);
+        judge_again(|_| Fate::Drop);
+    }
+
+    #[test]
+    fn a_registration_left_out_is_made_again_with_more_work() {
+        assert_eq!([0, 1, 2, 3, 40].map(stamp_bits), [20, 22, 24, 26, 26]);
     }
 
     #[test]

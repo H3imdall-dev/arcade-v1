@@ -826,9 +826,9 @@ fn start_end(node: &Node, relay: &str, ch: u64, peer: &str, ip: &str, dialer: bo
     let _ = std::thread::Builder::new().name(format!("mesh relayed {}", short(peer))).spawn(move || run_end(n, e, ip, dialer));
 }
 
-/// Whether the link with `peer` goes through a relay (its address is the relay's word then).
-pub fn is_up(peer: &str) -> bool {
-    g().lock().unwrap().up.contains_key(peer)
+/// The relay the link with `peer` goes through, when it does. Its address in the list of links is that relay's word.
+pub fn relay_of(peer: &str) -> Option<String> {
+    g().lock().unwrap().up.get(peer).cloned()
 }
 
 fn run_end(node: Arc<Node>, e: Arc<End>, ip: String, dialer: bool) {

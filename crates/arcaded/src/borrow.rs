@@ -640,8 +640,8 @@ fn host_part(addr: &str) -> &str {
     h.trim_start_matches('[').trim_end_matches(']')
 }
 
-/// Lenders are counted by IPv4 /24 and IPv6 /64: machines one operator runs side by side in one
-/// block of addresses count once.
+/// Lenders are counted by IPv4 /24 and IPv6 /48: machines one operator runs side by side in one
+/// block of addresses count once (a home or a rented server gets a /64 up to a whole /48).
 pub(crate) fn ip_bucket(ip: std::net::IpAddr) -> String {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -650,14 +650,14 @@ pub(crate) fn ip_bucket(ip: std::net::IpAddr) -> String {
         }
         std::net::IpAddr::V6(v6) => {
             let s = v6.segments();
-            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
         }
     }
 }
 
 /// An address's bucket (`ip_bucket`). A name is looked up first (kept RESOLVE_KEEP seconds), so
 /// several names for one machine count once. None when it has no address.
-fn bucket(addr: &str) -> Option<String> {
+pub(crate) fn bucket(addr: &str) -> Option<String> {
     let h = host_part(addr);
     if h.is_empty() {
         return None;
@@ -4060,13 +4060,14 @@ mod tests {
         assert_eq!(host_part("203.0.113.5:8421"), "203.0.113.5");
         assert_eq!(host_part("[2001:db8:1:2::5]:8421"), "2001:db8:1:2::5");
         assert_eq!(host_part("2001:db8:1:2:ffff::9"), "2001:db8:1:2:ffff::9");
-        // Any port, and any address in one IPv4 /24 or IPv6 /64, is one host.
+        // Any port, and any address in one IPv4 /24 or IPv6 /48, is one host.
         assert_eq!(bucket("203.0.113.5:9000"), bucket("203.0.113.77:8421"));
         assert_eq!(bucket("203.0.113.5:8421").as_deref(), Some("203.0.113.0/24"));
         assert_ne!(bucket("203.0.114.5:8421"), bucket("203.0.113.5:8421"));
-        assert_eq!(bucket("[2001:db8:1:2::5]:8421").as_deref(), Some("2001:db8:1:2::/64"));
+        assert_eq!(bucket("[2001:db8:1:2::5]:8421").as_deref(), Some("2001:db8:1::/48"));
         assert_eq!(bucket("2001:db8:1:2:ffff::9"), bucket("[2001:db8:1:2::5]:8421"));
-        assert_ne!(bucket("[2001:db8:1:3::5]:8421"), bucket("[2001:db8:1:2::5]:8421"));
+        assert_eq!(bucket("[2001:db8:1:3::5]:8421"), bucket("[2001:db8:1:2::5]:8421"));
+        assert_ne!(bucket("[2001:db8:2:2::5]:8421"), bucket("[2001:db8:1:2::5]:8421"));
         // No address: not counted.
         assert_eq!(bucket(""), None);
         assert_eq!(bucket(":8421"), None);
