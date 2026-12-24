@@ -2190,7 +2190,8 @@ $("w-review").addEventListener("click", async () => {
     const pick = typeof ccPicked === "function" ? ccPicked() : null;
     if (pick) args.coins = pick;
     const r = await api("wallet.send", { ...args, send: false });
-    pendingSend = { cmd: "wallet.send", args };
+    // Sent only as shown: to this address, for this fee (a twentieth more at most, as a rebuilt one's size may differ a little).
+    pendingSend = { cmd: "wallet.send", args: { ...args, expect_to: r.to, max_fee: Math.ceil(r.fee * 1.05) } };
     const spent = r.kinds_spent || [];
     $("w-confirm-text").replaceChildren(
       h("div", {}, `Pay ${coins(r.amount, ch.key)} to ${r.to}`),
@@ -2227,9 +2228,13 @@ $("w-sendnow").addEventListener("click", async () => {
     $("w-confirm").hidden = true; pendingSend = null; $("w-to").value = ""; $("w-amt").value = "";
     if (r.inscription) W.ordPick = W.linsPick = null;
     if (typeof CC === "object") { CC.picked.clear(); CC.key = ""; }
-    msg($("w-send-msg"), r.id ? `Transfer note inscribed (${r.note_tx}); the tokens go once a block holds it.` : `Sent: ${r.txid}`, "ok");
+    msg($("w-send-msg"), r.id ? `Transfer note inscribed (${r.note_tx}); the tokens go once a block holds it.` : `Sent: ${r.txid}${r.fee != null && r.chain ? ` (fee ${coins(r.fee, r.chain)})` : ""}`, "ok");
     W.viewAt = 0; W.ddAt = 0; refreshWallet();
-  } catch (e) { msg($("w-send-msg"), e.message, "bad"); }
+  } catch (e) {
+    // Not as shown any more: what was shown goes, so Send makes a new one to look at.
+    if (/nothing was sent\. Look at it again/.test(e.message)) { pendingSend = null; $("w-confirm").hidden = true; }
+    msg($("w-send-msg"), e.message, "bad");
+  }
   finally { b.disabled = false; }
 });
 

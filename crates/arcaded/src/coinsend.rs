@@ -495,6 +495,7 @@ pub fn send_picked(node: &Node, key: Option<&str>, to: &str, parts: &[u64], from
         })?;
     let ins: u64 = tx.inputs.iter().filter_map(|i| coins.iter().find(|c| c.outpoint == i.prevout).map(|c| c.value)).sum();
     let fee = ins.saturating_sub(tx.outputs.iter().map(|o| o.value).sum());
+    as_quoted(p, to, fee)?;
     let vsize = (tx.encode_legacy().len() * 3 + tx.raw.len()).div_ceil(4);
     let mut out = json!({"chain": p.key, "txid": tx.txid.to_hex(), "from": change.0, "to": to, "amount": amount, "fee": fee,
                          "size": tx.raw.len(), "vsize": vsize, "sent": false, "warning": warn, "hex": hex::encode(&tx.raw),
@@ -897,6 +898,24 @@ mod tests {
 thread_local! {
     /// The send being made says it knows an @tag changed owner (its request's `owner_changed_ok`).
     pub(crate) static OWNER_CHANGE_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the send being made was shown as before (its request's `expect_to` and `max_fee`).
+    pub(crate) static QUOTED: std::cell::RefCell<(Option<String>, Option<u64>)> = const { std::cell::RefCell::new((None, None)) };
+}
+
+/// Whether a payment built now is still the one that was shown: the address it pays (an @tag is looked up again) and
+/// at most the fee named (its rate is asked again). Before anything goes out.
+pub(crate) fn as_quoted(p: &ChainParams, to: &str, fee: u64) -> Result<(), String> {
+    QUOTED.with(|q| {
+        let (want, most) = &*q.borrow();
+        if want.as_deref().is_some_and(|w| w != to) {
+            return Err(format!("this would now pay {to}, not the address shown before ({}): nothing was sent. Look at it again before you send.", want.as_deref().unwrap_or("")));
+        }
+        if most.is_some_and(|m| fee > m) {
+            let coins = arcade_ledger::amount::trimmed8;
+            return Err(format!("the fee on {} is now {}, more than the {} shown before: nothing was sent. Look at it again before you send.", p.name, coins(fee), coins(most.unwrap_or(0))));
+        }
+        Ok(())
+    })
 }
 
 /// Where an inscription sent "to" `to` on chain `p` lands: an address of `p` as given, else the holder of an @tag there

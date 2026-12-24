@@ -2709,6 +2709,7 @@ pub fn send_picked(node: &Node, key: &str, to: &str, amount: u64, from: Option<&
     let tx = arcade_wallet::tx::build_send_controlled(p, &[(to_script.as_slice(), amount)], &keys, &coins, &cc, &change.1, fee_rate(node, p), fp.dust, arcade_app::now() as u32)?;
     let ins: u64 = tx.inputs.iter().filter_map(|i| coins.iter().find(|c| c.outpoint == i.prevout).map(|c| c.value)).sum();
     let fee = ins.saturating_sub(tx.outputs.iter().map(|o| o.value).sum());
+    crate::coinsend::as_quoted(p, to, fee)?;
     let vsize = (tx.encode_legacy().len() * 3 + tx.raw.len()).div_ceil(4);
     let mut out = json!({"txid": tx.txid.to_hex(), "from": change.0, "to": to, "amount": amount, "fee": fee, "size": tx.raw.len(), "vsize": vsize, "sent": false,
                          "kind": kd.map(arcade_wallet::keys::AddrKind::id), "kind_label": kd.map(arcade_wallet::keys::AddrKind::label),

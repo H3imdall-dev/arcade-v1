@@ -398,6 +398,14 @@ mod tests {
         let r = send(json!([id(2), id(1)])).unwrap();
         assert_eq!(inputs(&r), [op(2), op(1)]);
         assert_eq!((r["picked"].as_bool(), r["inputs"].as_u64()), (Some(true), Some(2)));
+        // As shown before: the same address and at most that fee, or not at all.
+        let shown = send(Value::Null).unwrap();
+        let fee = shown["fee"].as_u64().unwrap();
+        let again = |to2: &str, most: u64| call(json!({"cmd": "wallet.send", "to": to, "amount": 50_000_000, "expect_to": to2, "max_fee": most}));
+        assert_eq!(again(&to, fee).unwrap()["fee"], fee);
+        assert!(again(&to, fee - 1).unwrap_err().contains("nothing was sent"));
+        assert!(again(&me, fee).unwrap_err().contains("not the address shown before"));
+        assert!(send(Value::Null).is_ok(), "the next send is held to nothing");
         // The inscription's coin can't be picked, alone or beside others.
         for pick in [json!([id(3)]), json!([id(2), id(3)])] {
             let e = send(pick).unwrap_err();

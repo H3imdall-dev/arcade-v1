@@ -688,10 +688,13 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "dd.redeem" => crate::ddmint::redeem(node, s("chain").as_deref(), &s("vault").ok_or("vault required (its txid, from dd.vaults)")?, req["send"] == true, req["max_burn"].as_i64()),
         "wallet.send" => {
             let amount = req["amount"].as_u64().ok_or("amount required (satoshis)")?;
+            // What can be missing is asked for first: the two below are this request's alone, taken back after it.
+            let (picked, to) = (crate::coinctl::parse_coins(&req["coins"])?, s("to").ok_or("to required")?);
             crate::coinsend::OWNER_CHANGE_OK.with(|c| c.set(req["owner_changed_ok"] == true));
-            let picked = crate::coinctl::parse_coins(&req["coins"])?;
-            let r = crate::coinsend::send(node, s("chain").as_deref(), &s("to").ok_or("to required")?, amount, s("from").as_deref(), s("kind").as_deref(), req["all_kinds"] == true, req["send"] == true, &picked);
+            crate::coinsend::QUOTED.with(|q| *q.borrow_mut() = (s("expect_to").filter(|a| !a.is_empty()), req["max_fee"].as_u64()));
+            let r = crate::coinsend::send(node, s("chain").as_deref(), &to, amount, s("from").as_deref(), s("kind").as_deref(), req["all_kinds"] == true, req["send"] == true, &picked);
             crate::coinsend::OWNER_CHANGE_OK.with(|c| c.set(false));
+            crate::coinsend::QUOTED.with(|q| *q.borrow_mut() = (None, None));
             // "Not enough" from a wallet whose coins aren't all known here: can't tell, not "you have too little".
             r.map_err(|e| crate::balknown::not_enough_note(node, s("chain").as_deref(), e))
         }
