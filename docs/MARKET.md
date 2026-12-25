@@ -42,12 +42,19 @@ double-spend risk up to that line). A leg that is not plain coin always waits fo
     transactions.
 - **Spends:** claim `<sig> <secret> OP_1 <redeem>`; refund `<sig> OP_0 <redeem>` with nLockTime at or past
   the lock time and a non-final sequence. Both SIGHASH_ALL.
-- **Steps:** the taker makes the secret and locks first for 8 h. The lister checks that lock on the chain
-  and locks for 4 h. The taker claims the lister's lock (only while more than 2 h 20 min remain on it),
+- **Steps:** the taker makes the secret and locks first for 8 to 11 h (below). The lister checks that lock on
+  the chain (there as agreed, and not spent) and locks for 4 h. The taker claims the lister's lock (only while 2 h
+  remain on it, 2 h 30 min where a miner sets the time a refund opens by, and while it isn't spent),
   which puts the secret on that chain. The lister reads it and claims the taker's lock. If either side
   stops, each refunds after its own time.
-- **Why 8 h / 4 h:** a block may be stamped up to 2 h ahead on these chains, so shorter locks would let one
-  early block open both refunds. Don't shorten without redoing that arithmetic.
+- **How far apart the locks end:** the taker's refund opens at least 2 h after the lister's; 2 h more where a block's
+  own time decides (it may be stamped 2 h ahead: the Dogecoin family, not chains with median time past), and 1 h more
+  where the lister's chain goes by median time past (its refund opens about an hour late, and until then the taker can
+  still show the secret). A lister told of a shorter taker's lock ends its own sooner, and doesn't lock under 2 h 30 min.
+  Don't shorten without redoing that arithmetic.
+- **An inscribed coin in a lock** holds at least what the chain passes on in an ordinary output (546 sats on Bitcoin,
+  0.001 coin on the Dogecoin family, 5,460 units elsewhere): its claim pays it out whole. A smaller one is made up to
+  that when it is locked.
 - **Tokens in a lock:** a token send whose last output is the lock's address credits the lock. The claim or
   refund spends the lock's coin as input 0 (which makes the lock the sender) with a send payload and the
   receiver last. The other side counts a token lock only when its own ledger shows the amount at that
@@ -408,6 +415,8 @@ stay in the daemon. The original's `/r/book/<id>` keeps its exact shape so pages
      (the taker's claim won over the refund) reads the secret off that claim and claims the taker's lock,
      which lasts longer. Check: a maker's refund sent, the taker's claim mined in its place, the maker
      ends at `claimed`.
+     A maker at `refunded` is looked at until the taker's lock ends: when the block that held its refund gives
+     way to one with the taker's claim, it is answered the same way.
    - One lock pair per fill: the lister's daemon accepts any amount from `min` to what is left, at the
      order's price or better, and keeps what is left across running fills, refunds and restarts.
 6. **Mesh market rooms (M).** `arcade-book`, presence, inbox and talk rooms in the original's form;
@@ -523,6 +532,11 @@ On test chains only, between two test arcades in a private network, from test ac
   and ord legs. Live: PEP for DGB, DD for PEP, SWPT (a test PRC-20) for DGB, an inscription for PEP; refunds
   of each side after its time, a token lock and a ledger-token lock each returned to their owner.
 - **One taker at a time:** an order is held for the taker who asked for its terms; a second is refused.
+- **A copy that is behind (2026-12-24).** Locks end by the clock, but claims are seen on this arcade's copy of the chain.
+  So no swap starts on a chain whose copy here is more than 6 blocks short of its headers, or whose newest block is over
+  3 hours (or 30 blocks) old. A running swap says so (`behind` in swap.list, and once in the event log), and while the
+  maker's lock looks unspent on such a copy, other arcades are asked what spends it: a secret is taken from their answer
+  only when the lock's own hash shows it is right.
 - **Swap fees per chain (2026-12-04; the claim's fee per chain since v0.1.208).** A coin lock holds the amount
   and the fee of its claim or refund, and the other side checks that amount, so one side alone can't make it
   smaller. Where 0.01 coin is the chain's own rate for a kB or less (the Dogecoin family, Kotia, DigiByte) and
