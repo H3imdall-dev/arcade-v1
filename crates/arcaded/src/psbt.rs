@@ -81,11 +81,13 @@ impl Psbt {
 
     pub fn input(&self, i: usize) -> InputView {
         let prevout = self.tx.inputs[i].prevout;
-        let coin = get(&self.inputs[i], &[IN_NON_WITNESS_UTXO])
-            .and_then(|raw| Tx::parse(raw).ok())
-            .filter(|prev| prev.txid == prevout.txid)
-            .and_then(|prev| prev.outputs.get(prevout.vout as usize).map(|o| (o.value, o.script_pubkey.clone())));
+        let coin = self.previous(i).and_then(|prev| prev.outputs.get(prevout.vout as usize).map(|o| (o.value, o.script_pubkey.clone())));
         InputView { prevout, coin, finalized: get(&self.inputs[i], &[IN_FINAL_SCRIPTSIG]).is_some() }
+    }
+
+    /// The transaction input `i` carries as its previous one (it hashes to the id it spends).
+    pub fn previous(&self, i: usize) -> Option<Tx> {
+        get(&self.inputs[i], &[IN_NON_WITNESS_UTXO]).and_then(|raw| Tx::parse(raw).ok()).filter(|t| t.txid == self.tx.inputs[i].prevout.txid)
     }
 
     /// The hash type input `i` asks for (ALL when it says none).
