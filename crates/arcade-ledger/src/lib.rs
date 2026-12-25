@@ -11,6 +11,7 @@ pub mod cards;
 pub mod content;
 pub mod digidollar;
 pub mod hdplay;
+pub mod dnssites;
 pub mod dproto;
 pub mod dunes;
 pub mod engine;

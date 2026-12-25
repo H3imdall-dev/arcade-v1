@@ -187,6 +187,11 @@ impl OrdHook for NamesHook {
     }
 }
 
+/// Whether inscription `iid` is a name claim (winning or not).
+pub fn is_claim(db: &ChainDb, c: u16, iid: &[u8]) -> bool {
+    db.store(c).read(|r| r.get(CLAIM, &KeyBuf::new().u16(c).bytes(iid).done())).is_ok_and(|v| v.is_some())
+}
+
 /// Winners of a name under each reading: [(rule, number, iid)].
 pub fn lookup(db: &ChainDb, c: u16, name: &str) -> Vec<(String, u64, String)> {
     let q = py_strip(name).to_lowercase();

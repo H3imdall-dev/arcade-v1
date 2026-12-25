@@ -178,7 +178,7 @@ pub fn answers(a: &Arcade, tip: u32) -> Vec<String> {
     }
     for (lo, hi) in [(0, 3), (0, count + 10), (5, 50), (100, 400), (count.saturating_sub(5), count + 5), (7, 7)] {
         out.push(format!("types {lo}..{hi}: {:?}", ord::content_types(db, c, lo, hi)));
-        out.push(format!("sites {lo}..{hi}: {:?}", sites::records(db, c, lo, hi)));
+        out.push(format!("sites {lo}..{hi}: {:?}", sites::records(db, p, lo, hi)));
     }
     for n in 0..=tip / 100 + 1 {
         out.push(format!("chunk {n}: {:?}", ord::chunk(db, p, n)));

@@ -273,6 +273,20 @@ A name that changes hands has no site until its new holder deploys; blocks and m
 same chain, whoever holds them. An arcade's `ord.inscribe` signs the reveal with the wallet's own key, so a deploy sent
 from the wallet holding the name is made by its holder.
 
+## Sites in dns records
+
+A name is a `{"p":"dns"}` inscription, and the same protocol has records for it (https://github.com/jonheaven/dns, spec
+§5.8, §7.1 and §7.3). A site saved that way opens in every reader of dns, and here too (`arcade_ledger::dnssites`):
+
+- `{"p":"dns","op":"config","name","map":{path: id}}`: this inscription is the site;
+- `{"p":"dns","op":"config","name","site":"<id>"}`: the site is that inscription: a page, a map, or a deploy v2;
+- `"site":""` clears it. A JSON claim may carry the same fields.
+
+One counts when it is a single reveal that went to the name's holder and was signed by that address's key, with a commit at
+most 30 blocks older. The lock may be the one a deploy uses or the one that checks each push (`committed-envelope.md` there).
+**Of the records, deploys and dns records that count, the newest is the site**, so every site made before this keeps opening
+until its holder saves a newer one. `mount`, `sha256` and deploy keys are a deploy's only. `url` and `cname` aren't followed.
+
 ## Libraries: inscribe once, used by id (2026-12-07)
 
 A library is a block set: its files as inscriptions and one deploy that maps their paths, marked

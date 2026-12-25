@@ -56,8 +56,9 @@ pub fn init(node: &std::sync::Arc<Node>) {
 }
 
 fn file(node: &Node, p: &ChainParams) -> std::path::PathBuf {
-    // "sites2": records, deploys and deploy keys (2026-12-07); the old list held records only and is listed again.
-    node.home.join("cache").join(format!("sites2-{}.json", p.key))
+    // "sites3": records, deploys, deploy keys and dns records that name a site; an older list lacks the last and is
+    // listed again ("sites2" held the first three).
+    node.home.join("cache").join(format!("sites3-{}.json", p.key))
 }
 
 fn load(node: &Node, p: &ChainParams, settled: u64) -> Scan {
@@ -124,7 +125,7 @@ pub fn ensure(node: &Node, p: &'static ChainParams) {
             } else {
                 break;
             };
-            let found = sites::records(&node.chain, p.chain_no, from, to);
+            let found = sites::records(&node.chain, p, from, to);
             with_scan(node, p, settled, |s| {
                 // Unless the list moved meanwhile (a reorg cut it back).
                 if up && s.hi == from && to <= settled {
@@ -157,7 +158,7 @@ fn newest(node: &Node, p: &'static ChainParams) -> (Vec<(u64, String)>, bool) {
         (s.lo, s.hi, s.recs[from..].to_vec())
     });
     let live_from = hi.max(total.saturating_sub(TAIL + LIVE_MAX));
-    recs.extend(sites::records(&node.chain, p.chain_no, live_from, total));
+    recs.extend(sites::records(&node.chain, p, live_from, total));
     recs.reverse();
     recs.truncate(sites::SCAN);
     (recs, lo > 0 || live_from > hi)
@@ -296,6 +297,20 @@ fn deploy_json_at(node: &Node, p: &ChainParams, id: &str, mesh: bool) -> Option<
     (v["p"] == "deploy" && v["v"] == 2).then_some(v)
 }
 
+/// A name's site by its id: a deploy v2, else a dns site map (dnssites::map_of).
+fn site_json_at(node: &Node, p: &ChainParams, id: &str, mesh: bool) -> Option<Value> {
+    let (_, bytes) = block_at(node, p, id, mesh)?;
+    if bytes.len() > DEPLOY_MOST {
+        eprintln!("site {id}: {} bytes, more than the {DEPLOY_MOST} a deploy may be: not served", bytes.len());
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    if v["p"] == "deploy" && v["v"] == 2 {
+        return Some(v);
+    }
+    arcade_ledger::dnssites::map_of(&v)
+}
+
 /// An ord id as the ord index takes it ("<txid>i0").
 fn ord_id(id: &str) -> String {
     let id = id.trim().to_ascii_lowercase();
@@ -363,6 +378,10 @@ fn under_mount<'a>(want: &'a str, prefix: &str) -> Option<&'a str> {
 /// The block `path` means in deploy `d` (and its mounts; `fetch`: a mounted deploy by its id). `seen`: every deploy
 /// read for this request so far (see MOUNT_MOST).
 fn deploy_lookup(fetch: &dyn Fn(&str) -> Option<Value>, d: &Value, path: &str, seen: &mut Vec<String>) -> Option<Found> {
+    // A dns site map has its own order for "/" and no mounts.
+    if d["p"] == arcade_ledger::dnssites::PROTO {
+        return arcade_ledger::dnssites::lookup(d, path).map(|(entry, id)| Found { id, entry, sha256: None });
+    }
     let map = d["map"].as_object();
     let want = if path.is_empty() || path == "/" { d["entry"].as_str().unwrap_or("/index.html").to_string() } else { path.to_string() };
     let tries = if want.ends_with('/') { vec![format!("{want}index.html")] } else { vec![want.clone(), format!("{want}.html"), format!("{want}/index.html")] };
@@ -566,7 +585,7 @@ fn lib_reply(node: &Node, chain: &str, address: &str) -> Reply {
 fn serve_deploy(node: &Node, p: &'static ChainParams, site_id: &str, label: &str, path: &str, mesh: bool) -> Option<Reply> {
     let name = label.to_string();
     let path = path.to_string();
-    let Some(d) = deploy_json_at(node, p, site_id, mesh) else {
+    let Some(d) = site_json_at(node, p, site_id, mesh) else {
         return Some(reply_html(503, format!("<!doctype html><meta charset=utf-8><p>{}'s deploy can't be read here yet.</p>", esc(&name))));
     };
     let mut seen = vec![arcade_ledger::inscnames::norm(site_id)];
@@ -2471,6 +2490,18 @@ mod tests {
         let r = browse(&t.node, "explorer.part_of", &json!({"id": "9a".repeat(32)})).unwrap();
         assert_eq!(r["id"], json!(id));
         assert!(r["sites"].as_array().is_some_and(|s| s.is_empty()), "{r}");
+    }
+
+    /// A dns site map is looked up by its own order: "/" itself first, and no hash or mount of a deploy's.
+    #[test]
+    fn a_dns_map_has_its_own_order() {
+        let (a, b) = (format!("{}i0", "aa".repeat(32)), format!("{}i0", "bb".repeat(32)));
+        let d = arcade_ledger::dnssites::map_of(&json!({"p": "dns", "op": "config", "name": "x.doge", "map": {"/": a, "/index.html": b, "/about.html": b}, "sha256": {"/": "00"}})).unwrap();
+        let get = |path: &str| lookup(&[], &d, path).0;
+        assert_eq!(get("/"), Some(Found { id: a.clone(), entry: "/".into(), sha256: None }));
+        assert_eq!(get(""), Some(Found { id: a, entry: "/".into(), sha256: None }));
+        assert_eq!(get("/about/"), Some(Found { id: b, entry: "/about.html".into(), sha256: None }));
+        assert_eq!(get("/nope"), None);
     }
 
     /// Deploys by id, as deploy_lookup fetches a mounted one. Ids are 64 hex, as inscnames::norm keeps them.

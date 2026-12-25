@@ -115,11 +115,19 @@ impl Chain {
     /// `maker` inscribes `body` to `to`'s address, as a Doginal is made: a commit paying the P2SH of `maker`'s lock,
     /// then the reveal spending it by the envelope, the signature and the lock (its maker: ordlaunch::maker_of).
     fn inscribe_to(&mut self, body: &str, maker: u8, to: u8) -> String {
-        let lock = arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(&redeem(maker)));
+        self.inscribe_locked(body, &redeem(maker), to, 0)
+    }
+    /// The same with any lock, and `wait` empty blocks between the commit and the reveal.
+    fn inscribe_locked(&mut self, body: &str, redeem: &[u8], to: u8, wait: u32) -> String {
+        let lock = arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(redeem));
         let commit = tx_to(Some((self.coin, push(&[0x30; 71]))), 4500, &lock, 0);
         self.mine(&commit);
+        for _ in 0..wait {
+            let coin = self.coin;
+            self.mine(&tx(Some((coin, push(&[0x30; 71]))), 4500, 200, 0));
+        }
         let sig = [vec![0x30; 70], vec![0x01]].concat();
-        let script = [push(b"ord"), vec![0x51], push(b"application/json"), vec![0], push(body.as_bytes()), push(&sig), push(&redeem(maker))].concat();
+        let script = [push(b"ord"), vec![0x51], push(b"application/json"), vec![0], push(body.as_bytes()), push(&sig), push(redeem)].concat();
         let t = tx(Some((commit.txid, script)), 4000, to, 0);
         self.mine(&t);
         format!("{}i0", t.txid.to_hex())
@@ -134,7 +142,7 @@ impl Chain {
         arcade_ledger::address::address_of(&p2pkh(owner), self.p).unwrap()
     }
     fn newest(&self) -> Vec<(u64, String)> {
-        let mut r = sites::records(&self.db, self.p.chain_no, 0, ord::count(&self.db, self.p.chain_no));
+        let mut r = sites::records(&self.db, self.p, 0, ord::count(&self.db, self.p.chain_no));
         r.reverse();
         r
     }
@@ -207,8 +215,8 @@ fn a_site_follows_its_name() {
     // Part of the range only.
     let all = c.newest();
     let cut = all[2].0;
-    assert_eq!(sites::records(&c.db, c.p.chain_no, cut, cut + 1), vec![all[2].clone()]);
-    assert!(sites::records(&c.db, c.p.chain_no, cut + 1, cut + 1).is_empty());
+    assert_eq!(sites::records(&c.db, c.p, cut, cut + 1), vec![all[2].clone()]);
+    assert!(sites::records(&c.db, c.p, cut + 1, cut + 1).is_empty());
 }
 
 /// The rules against the existing arcades' own answers (tests/data/sites_vectors.json).
@@ -369,6 +377,78 @@ fn a_gifted_deploy_or_key_never_counts() {
     assert_eq!(site(&c)["site"]["id"], mine2.as_str());
     c.inscribe(&dep(7), bob);
     assert_eq!(site(&c)["site"]["id"], mine2.as_str(), "the old key's holder deploys: doesn't count");
+}
+
+/// A site kept in the name's own dns records counts like a deploy: written by the holder's key, the newest of all wins.
+#[test]
+fn a_dns_record_is_a_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path());
+    let (ann, bob, eve) = (7u8, 9u8, 13u8);
+    let page = |n: u8| format!("{}i0", format!("{n:02x}").repeat(32));
+    let map = |n: u8| format!(r#"{{"p":"dns","op":"config","name":"frog.dgb","map":{{"/":"{}"}}}}"#, page(n));
+    let points = |id: &str| format!(r#"{{"p":"dns","op":"config","name":"frog.dgb","site":"{id}"}}"#);
+    let site = |c: &Chain| sites::site(&c.db, c.p, "frog.dgb", &c.newest());
+    let listed = |c: &Chain| sites::directory(&c.db, c.p, &c.newest(), false).into_iter().find(|n| n["name"] == "frog.dgb");
+
+    let claim = c.inscribe(r#"{"p":"dns","op":"reg","name":"frog.dgb"}"#, ann);
+    c.inscribe(r#"{"p":"dns","op":"config","name":"frog.dgb","content":"hello"}"#, ann);
+    assert!(c.newest().is_empty(), "claims and other records aren't listed");
+    let deploy = c.inscribe(&format!(r#"{{"p":"deploy","v":2,"name":"frog.dgb","map":{{"/index.html":"{}"}}}}"#, page(1)), ann);
+    assert_eq!(site(&c)["site"]["id"], deploy.as_str());
+
+    // ann's own config is newer than her deploy.
+    let mine = c.inscribe(&map(2), ann);
+    let s = site(&c);
+    assert_eq!((s["site"]["kind"].as_str(), s["site"]["id"].as_str(), s["site"]["record"].as_str()), (Some("deploy"), Some(mine.as_str()), Some(mine.as_str())), "{s}");
+    assert_eq!(listed(&c).unwrap()["page"], mine.as_str());
+    // eve's config, and the one she inscribes to ann, change nothing.
+    c.inscribe(&map(3), eve);
+    let gift = c.inscribe_to(&map(4), eve, ann);
+    assert_eq!(c.owner(&gift), c.addr(ann));
+    assert_eq!(site(&c)["site"]["id"], mine.as_str());
+    // Nor does ann's when its commit is more than 30 blocks old.
+    c.inscribe_locked(&map(5), &redeem(ann), ann, 31);
+    assert_eq!(site(&c)["site"]["id"], mine.as_str());
+    // A lock that checks each push instead of dropping it is ann's key too.
+    let checks = [vec![33], key(ann), vec![0xad, 0xa9, 20], vec![1; 20], vec![0x88, 0x51]].concat();
+    let checked = c.inscribe_locked(&map(6), &checks, ann, 0);
+    assert_eq!(site(&c)["site"]["id"], checked.as_str(), "{}", site(&c));
+    // Moving the config away doesn't take the site with it.
+    c.send(&checked[..64], eve);
+    assert_eq!(site(&c)["site"]["id"], checked.as_str());
+
+    // `site` may name a deploy already on chain, or one inscription.
+    let to_deploy = c.inscribe(&points(&deploy), ann);
+    let s = site(&c);
+    assert_eq!((s["site"]["id"].as_str(), s["site"]["record"].as_str()), (Some(deploy.as_str()), Some(to_deploy.as_str())), "{s}");
+    let to_page = c.inscribe(&points(&page(7)), ann);
+    let s = site(&c);
+    assert!(s["site"].is_null(), "{s}");
+    assert_eq!((s["page"]["id"].as_str(), s["page"]["pages"]["/"]["id"].as_str()), (Some(to_page.as_str()), Some(page(7).as_str())));
+    // Cleared: no dns site, older ones included; ann's deploy is the site again.
+    c.inscribe(&points(""), ann);
+    let s = site(&c);
+    assert_eq!((s["site"]["id"].as_str(), s["site"]["record"].as_str()), (Some(deploy.as_str()), None), "{s}");
+    assert_eq!(listed(&c).unwrap()["page"], deploy.as_str());
+    // A newer deploy is the site over an older config, as before.
+    c.inscribe(&map(8), ann);
+    let newer = c.inscribe(&format!(r#"{{"p":"deploy","v":2,"name":"frog.dgb","map":{{"/index.html":"{}"}}}}"#, page(9)), ann);
+    assert_eq!(site(&c)["site"]["id"], newer.as_str());
+
+    // The name goes to bob: none of ann's count, his does.
+    c.send(&claim[..64], bob);
+    let s = site(&c);
+    assert!(s["site"].is_null() && s["page"].is_null(), "{s}");
+    let bobs = c.inscribe(&map(10), bob);
+    assert_eq!(site(&c)["site"]["id"], bobs.as_str());
+
+    // A claim that carries a site: the winning one's counts, a later one's doesn't.
+    let toad = |n: u8| format!(r#"{{"p":"dns","op":"reg","name":"toad.dgb","site":"{}"}}"#, page(n));
+    let first = c.inscribe(&toad(11), ann);
+    c.inscribe(&toad(12), ann);
+    let s = sites::site(&c.db, c.p, "toad.dgb", &c.newest());
+    assert_eq!((s["claim"].as_str(), s["page"]["id"].as_str()), (Some(first.as_str()), Some(first.as_str())), "{s}");
 }
 
 /// The maker is the key that signs the reveal: on a scriptSig chain its Legacy address, matched against the holder's

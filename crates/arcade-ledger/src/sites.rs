@@ -27,9 +27,12 @@
 //! come back when the name does, as on ARCADE). Of the records and deploys that count, the newest is the site. Blocks
 //! and mounted deploys are read by id, whoever holds them. (Records, `{"p":"mesh"}`, still count by where they are held,
 //! the existing arcades' rule: one can be gifted to a holder.)
+//!
+//! **dns records** (dnssites.rs): a site kept in the name's own protocol, `{"p":"dns","op":"config","name","map"|"site"}`,
+//! made by the name's holder. The newest of all three is the site.
 
 use crate::names::{self, py_space, py_strip};
-use crate::{address, ord, ordlaunch};
+use crate::{address, dnssites, ord, ordlaunch};
 use arcade_chain::params::ChainParams;
 use arcade_chaindb::ChainDb;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -509,12 +512,20 @@ pub fn pictures_of(text: &str) -> Vec<String> {
 
 // ---------------- reading the chain ----------------
 
-/// (number, id) of the inscriptions numbered lo..hi whose JSON "p" is "mesh", "deploy" or "deploy-key", oldest first.
-pub fn records(db: &ChainDb, c: u16, lo: u64, hi: u64) -> Vec<(u64, String)> {
+/// A dns claim this small has no room for an inscription id, so its body isn't read ([`records`]): Dogecoin holds over a
+/// million claims.
+const BARE_CLAIM: u64 = 100;
+
+/// (number, id) of the inscriptions numbered lo..hi whose JSON "p" is "mesh", "deploy" or "deploy-key", or "dns" when its
+/// body says something about a site (never a plain name claim), oldest first.
+pub fn records(db: &ChainDb, p: &ChainParams, lo: u64, hi: u64) -> Vec<(u64, String)> {
     if hi <= lo {
         return Vec::new();
     }
+    let c = p.chain_no;
     let mut out = Vec::new();
+    // (number, id, size) of the dns ones: their bodies are read after the rows are.
+    let mut dns = Vec::new();
     db.ord_read(c, |r| {
         for (n, iid) in r.nums_after((lo > 0).then(|| lo - 1), (hi - lo) as usize)? {
             if n >= hi {
@@ -525,12 +536,29 @@ pub fn records(db: &ChainDb, c: u16, lo: u64, hi: u64) -> Vec<(u64, String)> {
                 if (v.windows(6).any(|w| w == b"\"mesh\"") || v.windows(7).any(|w| w == b"\"deploy"))
                     && serde_json::from_slice::<Value>(&v).is_ok_and(|v| v["proto"] == PROTO || v["proto"] == DEPLOY || v["proto"] == DEPLOY_KEY) {
                     out.push((n, ord::iid_str(&iid)));
+                } else if v.windows(5).any(|w| w == b"\"dns\"") {
+                    if let Some(row) = serde_json::from_slice::<Value>(&v).ok().filter(|v| v["proto"] == dnssites::PROTO) {
+                        dns.push((n, iid, row["size"].as_u64().unwrap_or(0)));
+                    }
                 }
             }
         }
         Ok(())
     })
     .ok();
+    let told = out.len();
+    for (n, iid, size) in dns {
+        if size < BARE_CLAIM && names::is_claim(db, c, &iid) {
+            continue;
+        }
+        let id = ord::iid_str(&iid);
+        if ord::content(db, p, &id).is_ok_and(|(_, body)| dnssites::parse(&body).is_some()) {
+            out.push((n, id));
+        }
+    }
+    if out.len() > told {
+        out.sort_unstable_by_key(|r| r.0);
+    }
     out
 }
 
@@ -671,7 +699,8 @@ pub fn deploy(db: &ChainDb, p: &ChainParams, id: &str, name: &str, who: &str, ke
 /// A name's site: {name, claim, holder, page, site}. `page` is the newest record its holder holds (null
 /// when there is none); `holder` is null when nobody holds the name. `site` is {kind: "deploy", id, …} when the
 /// newest that counts is a deploy (then `page` is null). `error`: a deploy or key that may count can't be checked here
-/// (its maker's transactions aren't kept), so nothing older is answered as the site. `newest`: the chain's records,
+/// (its maker's transactions aren't kept), so nothing older is answered as the site. A dns record (dnssites) is answered
+/// as either: its map as a deploy, a single inscription as a page. `newest`: the chain's records,
 /// newest first (`records`, at most SCAN are read).
 pub fn site(db: &ChainDb, p: &ChainParams, name: &str, newest: &[(u64, String)]) -> Value {
     let made = site_name(name);
@@ -682,7 +711,30 @@ pub fn site(db: &ChainDb, p: &ChainParams, name: &str, newest: &[(u64, String)])
     out["holder"] = json!(who);
     if let (Some(who), Some(claim)) = (who, claim) {
         let mut keys: Option<Result<Vec<String>, String>> = None;
+        // The newest dns record that says anything about the site ends the older dns ones.
+        let mut cleared = false;
         for (_, id) in newest.iter().take(SCAN) {
+            if !cleared {
+                match dnssites::read(db, p, id, &made, &who, &claim) {
+                    Ok(Some(dnssites::Found::Page(page))) => {
+                        out["page"] = page;
+                        break;
+                    }
+                    Ok(Some(dnssites::Found::Deploy(d))) => {
+                        out["site"] = d;
+                        break;
+                    }
+                    Ok(Some(dnssites::Found::Cleared)) => {
+                        cleared = true;
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        out["error"] = json!(e);
+                        break;
+                    }
+                }
+            }
             if let Some(page) = record(db, p, id, Some(&made), Some(&who)) {
                 out["page"] = page;
                 break;
@@ -716,8 +768,38 @@ pub fn directory(db: &ChainDb, p: &ChainParams, newest: &[(u64, String)], mesh_o
     let mut holders: std::collections::HashMap<String, Option<String>> = Default::default();
     let mut claims: std::collections::HashMap<String, (Option<String>, Option<String>)> = Default::default();
     let mut done: std::collections::HashSet<String> = Default::default();
+    let mut cleared: std::collections::HashSet<String> = Default::default();
     let mut out = Vec::new();
     for (_, id) in newest.iter().take(SCAN) {
+        // A dns record that counts: the name with it as the page.
+        if let Some(rec) = json_of(db, p, id, dnssites::PROTO, RECORD_MAX).and_then(|v| dnssites::parse(v.to_string().as_bytes())) {
+            let name = rec.name;
+            if mesh_only || done.contains(&name) || cleared.contains(&name) {
+                continue;
+            }
+            let (Some(claim), Some(who)) = claims.entry(name.clone()).or_insert_with(|| holder(db, p, &name)).clone() else { continue };
+            let (found, kind) = match dnssites::read(db, p, id, &name, &who, &claim) {
+                Ok(Some(dnssites::Found::Page(page))) => (page, Value::Null),
+                Ok(Some(dnssites::Found::Deploy(d))) => (d, json!("deploy")),
+                Ok(Some(dnssites::Found::Cleared)) => {
+                    cleared.insert(name);
+                    continue;
+                }
+                Ok(None) => continue,
+                // It can't be checked here: the name isn't listed (never with an older site).
+                Err(_) => {
+                    done.insert(name);
+                    continue;
+                }
+            };
+            let mut row = json!({"name": name, "page": found["id"], "number": found["number"], "height": found["height"], "title": name});
+            if !kind.is_null() {
+                row["kind"] = kind;
+            }
+            done.insert(name);
+            out.push(row);
+            continue;
+        }
         // A deploy that counts: the name with its deploy as the page.
         if let Some(d) = json_of(db, p, id, DEPLOY, DEPLOY_MAX) {
             let Some(name) = site_name(d["name"].as_str().unwrap_or("")) else { continue };

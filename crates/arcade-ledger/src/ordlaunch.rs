@@ -266,6 +266,55 @@ pub fn maker_of(db: &ChainDb, p: &ChainParams, id: &str) -> Result<Option<String
     }
 }
 
+/// Blocks a dns record's commit may be older than its reveal (dns spec §5.8).
+const DNS_COMMIT_AGE: u32 = 30;
+
+/// Whether the key of address `who` wrote dns inscription `id` (dns spec §5.8): the whole inscription is one reveal, it
+/// went to `who`, and its input 0 spends an inscription lock of `who`'s key at most DNS_COMMIT_AGE blocks old.
+///
+/// The lock is any Doginal one that begins `<key> OP_CHECKSIGVERIFY`. [`reveal_key`] takes only the one whose other steps
+/// are drops; dns wallets use the one that checks each push instead (dns committed-envelope.md), so nobody can swap a
+/// record's bytes on its way to a block. The key's signature is checked first in both. Launches and deploys keep
+/// [`reveal_key`]'s rule. Err when a transaction isn't kept here.
+pub fn wrote(db: &ChainDb, p: &ChainParams, id: &str, who: &str) -> Result<bool, String> {
+    let get = |txid: &Hash256| -> Result<(Tx, u32), String> {
+        let (raw, h) = db.tx_raw(p, txid).map_err(|e| e.to_string())?.ok_or_else(|| format!("this arcade doesn't keep transaction {}", txid.to_hex()))?;
+        Ok((Tx::parse_with(&raw, &p.format).map_err(|e| format!("transaction {} doesn't parse: {e}", txid.to_hex()))?, h))
+    };
+    let Some(row) = ord_row(db, p, id) else { return Ok(false) };
+    if row["txs"].as_array().is_none_or(|t| t.len() != 1) {
+        return Ok(false);
+    }
+    let Some(txid) = txid_at(&row, true) else { return Ok(false) };
+    let (reveal, revealed) = get(&txid)?;
+    if reveal.outputs.first().and_then(|o| address::address_of(&o.script_pubkey, p)).as_deref() != Some(who) {
+        return Ok(false);
+    }
+    let Some(spends) = reveal.inputs.first().map(|i| i.prevout) else { return Ok(false) };
+    let (commit, committed) = get(&spends.txid)?;
+    if revealed.saturating_sub(committed) > DNS_COMMIT_AGE {
+        return Ok(false);
+    }
+    let Some(spent) = commit.outputs.get(spends.vout as usize) else { return Ok(false) };
+    let key = if ord::dialect(p) == ord::Dialect::Ord { reveal_key(p, &reveal, &spent.script_pubkey) } else { lock_key(p, &reveal, &spent.script_pubkey) };
+    Ok(key.is_some_and(|k| crate::sites::made_by(p, &k, who)))
+}
+
+/// The Legacy address of the key that begins the Doginal lock `tx`'s input 0 opens, when `spent` is really that lock.
+fn lock_key(p: &ChainParams, tx: &Tx, spent: &[u8]) -> Option<String> {
+    let pushes = ord::push_datas(&tx.inputs.first()?.script_sig, ord::Dialect::Pepecoin)?;
+    let r = pushes.last()?;
+    let n = match *r.first()? {
+        n @ (33 | 65) => n as usize,
+        _ => return None,
+    };
+    let key = r.get(1..n + 1)?;
+    if r.get(n + 1) != Some(&0xad) || spent != address::p2sh_script(&address::hash160(r)).as_slice() {
+        return None;
+    }
+    Some(address::base58check(p.p2pkh_version, &address::hash160(key)))
+}
+
 fn place(row: &Value) -> Option<(u32, u64)> {
     Some((row["h"].as_u64()? as u32, row["p"].as_u64()?))
 }
