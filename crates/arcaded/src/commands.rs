@@ -471,6 +471,7 @@ cmds! {
     "share.make" Admin "key, fam" "Make a V1.0 copy of one part of an installed chain now, from one frozen view of the database (in the background; see share.held).";
     // Borrowed coins
     "borrow.status" Read "" "Borrowed coins: the switches, and per chain its lenders, tip, floor, tip mismatch and your balance and spendable (null when not known, never a 0: known false, unknown_code, unknown_why; as_of, behind_by).";
+    "borrow.trust" Admin "chain, node, on" "Let the arcade node (its whole key) vouch alone for a borrowed chain's payments in swaps, or take that back (on: false). Nobody may until you say so; lenders that disagree stop a swap either way.";
     "borrow.set" Admin "on, chain?" "Turn borrowing on or off: for every coin (no chain) or for one chain (off removes its borrowed data).";
     "borrow.coins" Read "chain" "Your coins on a borrowed chain (from blocks read since the floor, and the lender's coin scan); balance null when not known (known false, unknown_code, unknown_why).";
     "borrow.send" Local "chain, to, amount, from?, kind?, all_kinds?, send?, client_ref?" "Pay amount (satoshis) on a borrowed chain, signed here (kind, all_kinds: as wallet.send); send: true broadcasts to every lender, otherwise only built and shown.";
@@ -627,7 +628,7 @@ cmds! {
     "inscribe.resume" Wallet "id?" "Send more of an inscription that stopped because too many transactions were waiting in a row. With no id, every unfinished one. Pieces already broadcast are not signed again.";
     "wallet.requests" Read "page?" "Requests from pages to send, waiting for your answer.";
     "wallet.preview" Read "id" "A request's transaction as it would be built now: outputs and fee.";
-    "wallet.approve" Local "id" "Approve a request: sign and send it.";
+    "wallet.approve" Local "id, trust_alone?" "Approve a request: sign and send it. trust_alone [{chain, node}]: for a swap, the arcades you let vouch alone for its chains (wallet.preview only_holder).";
     "wallet.deny" Local "id" "Refuse a request.";
     "apps.owner" Read "page" "arcade.owner.identity: whether this wallet created the page and still holds it.";
     "apps.owner_send" Local "page, request" "arcade.owner.send (v1: always asks): files a send request like /r/send; the same approval card on every network.";
@@ -760,6 +761,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("change", "boolean", "The change branch of a multisig vault (false: receive)."),
     ("reason", "string", "Why, in a few words."),
     ("replaced_by", "string", "What replaces it: chain:txid, or a name."),
+    ("trust_alone", "array", "For a swap: [{chain, node}], the arcades you let vouch alone for its chains (their whole keys, from wallet.preview only_holder)."),
     ("versions", "array", "Card txids (64 hex)."),
     ("withdrawn", "boolean", "Only the apps their publishers withdrew."),
     ("files", "array|object", "Files: [{hex | path, type, class?, gzip?}] for blobs; {name: path} for a release."),

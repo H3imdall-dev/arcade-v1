@@ -1215,7 +1215,7 @@ fn accept(node: Arc<Node>, l: std::net::TcpListener) {
             if link.peer_lane.is_some() {
                 return; // a kind of lane this version doesn't know
             }
-            let addr = format!("{peer_ip}:{}", link.peer_listen.unwrap_or(0));
+            let addr = crate::node::host_port(&peer_ip, link.peer_listen);
             note_direct(&link.peer_id, ip);
             let key = crate::node::link_add(&node.links, &addr, &link.peer_id, now());
             if let Err(e) = serve(&node, &mut link, &addr) {
@@ -1256,7 +1256,7 @@ pub fn accept_ws(node: Arc<Node>, s: std::net::TcpStream, ip: std::net::IpAddr, 
             over_cap(ip, &link.peer_id);
             return;
         };
-        let addr = format!("{ip}:{}", link.peer_listen.unwrap_or(0));
+        let addr = crate::node::host_port(&ip.to_string(), link.peer_listen);
         let k = crate::node::link_add(&node.links, &addr, &link.peer_id, now());
         if let Err(e) = serve(&node, &mut link, &addr) {
             eprintln!("mesh: inbound link from {addr} ({}) ended: {e}", &link.peer_id[..link.peer_id.len().min(16)]);

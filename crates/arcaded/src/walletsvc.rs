@@ -1160,6 +1160,12 @@ pub fn preview(node: &Node, id: &str) -> Result<Value, String> {
     let fee_chain = paid["chain"].as_str().or(paid["network"].as_str()).or(r["give"]["chain"].as_str()).or(r["give"]["network"].as_str()).or(r["chain"].as_str()).and_then(crate::chains::find).unwrap_or(node.params);
     v["fee_unit"] = json!(crate::explorer::unit(fee_chain));
     v["page_card"] = page_card(node, r["page"].as_str().unwrap_or(""));
+    // A swap on a chain only one arcade holds: said before the person agrees, with that arcade's key to trust or not.
+    if matches!(m["op"].as_str(), Some("swap_place" | "swap_take")) {
+        let mut seen = std::collections::BTreeSet::new();
+        v["only_holder"] = [&m["give"], &m["get"]].into_iter().filter_map(|l| crate::chains::find(l["chain"].as_str()?)).filter(|p| seen.insert(p.key))
+            .filter_map(|p| crate::borrow::only_holder(node, p)).collect();
+    }
     if r["kind"] == "fog" {
         // Its card as things stand now (copies, room and pay move while it waits).
         v["fog"]["card"] = crate::fogkeep::card(node, r["op"].as_str().unwrap_or(""), &r["args"])?;
@@ -1186,7 +1192,19 @@ fn page_card(node: &Node, page: &str) -> Value {
 /// looks, so a request approved twice at once (two windows, a double click) is sent once.
 static APPROVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub fn approve(node: &Node, id: &str) -> Result<Value, String> {
+pub fn approve(node: &Node, id: &str, trust: &Value) -> Result<Value, String> {
+    // The arcades the person let vouch alone on this card ({chain, node} each, as the preview named them): only for a
+    // swap's own chains, and only the one that holds that chain alone now.
+    for t in trust.as_array().into_iter().flatten() {
+        let r = get_req(node, id).filter(|r| r["status"] == "pending").ok_or("no such request")?;
+        let chain = t["chain"].as_str().unwrap_or("");
+        let p = [&r["market"]["give"], &r["market"]["get"]].into_iter().find(|l| l["chain"] == chain).and_then(|_| crate::chains::find(chain)).ok_or("that chain isn't in this swap")?;
+        match crate::borrow::only_holder(node, p) {
+            Some(one) if one["node"].is_string() && one["node"] == t["node"] => crate::borrow::trust_alone(node, p.key, one["node"].as_str().unwrap_or(""), true)?,
+            Some(_) => return Err(format!("another arcade holds {} now than the card named: look again", p.name)),
+            None => continue,
+        };
+    }
     // Coin, token and inscription cards are signed by arcade-signer, and only when that exact
     // card was approved (the desktop program, or the browser session). Storage, market and
     // repository cards are not those transactions.

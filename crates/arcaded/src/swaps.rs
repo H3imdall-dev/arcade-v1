@@ -234,11 +234,11 @@ pub(crate) fn depth(node: &Node, p: &ChainParams, txid: &Hash256) -> u32 {
 /// the transaction counts (arcade_chaindb::proven). The other side's lock is read with this; this side's own steps
 /// use the plain depth.
 pub(crate) fn money_depth(node: &Node, p: &ChainParams, txid: &Hash256) -> u32 {
-    // Borrowed: in a block a lender names, fetched and checked (its work, its parent) against the headers followed
-    // here, every one of them checked by the chain's rules as it came (crate::borrow). Not a staked chain: a staked
-    // block's stake can't be checked without the chain in full (confirmable_on).
+    // Borrowed: in a block of the chain followed here, counted as that chain's colour and checked work allow
+    // (crate::borrow::money_depth). Not a staked chain: a staked block's stake can't be checked without the chain in
+    // full (confirmable_on).
     if lent(p) {
-        return if p.staked_from().is_some() { 0 } else { crate::borrow::depth(node, p, txid) };
+        return if p.staked_from().is_some() { 0 } else { crate::borrow::money_depth(node, p, txid) };
     }
     let Ok(Some((b, _))) = node.chain.tx_location(p, txid) else { return 0 };
     let Some((_, h, _)) = node.chain.block_at(p, b).ok().flatten() else { return 0 };
@@ -274,6 +274,12 @@ fn read_here(p: &ChainParams, kind: &str, lent: bool) -> Result<(), String> {
     Ok(())
 }
 fn confirmable_on(node: &Node, p: &ChainParams) -> Result<(), String> {
+    // A chain only one arcade lends: this person decides first whether that arcade may vouch alone (borrow::trust_alone).
+    if lent(p) {
+        if let Some(one) = crate::borrow::only_holder(node, p) {
+            return Err(format!("{} Or trust that arcade for {}, and try again.", one["note"].as_str().unwrap_or(""), p.name));
+        }
+    }
     // A staked chain: each block's stake is checked here as it connects (arcade_chaindb::stake), which needs the chain
     // in full (its coins and stake modifiers); a borrower can't check one.
     if let Some(from) = p.staked_from() {
@@ -285,6 +291,9 @@ fn confirmable_on(node: &Node, p: &ChainParams) -> Result<(), String> {
             let why = st.why.unwrap_or_default();
             return Err(format!("{} can't be a swap leg here yet: this arcade is still checking its staked blocks ({why})", p.name));
         }
+    }
+    if lent(p) {
+        return crate::borrow::confirms(node, p);
     }
     let Ok(m) = node.chain.money_depth(p) else { return Ok(()) };
     if p.confirms_by_proven_work() && m.tip() > 0 && !m.confirms() {
@@ -3065,6 +3074,7 @@ mod fee_tests {
     fn a_swap_names_the_claim_fee_where_it_is_not_fixed() {
         let t = crate::sitesvc::tests::setup();
         crate::borrow::mark_for_test("ltc", true);
+        crate::borrow::put_state_for_test(&t.node, "ltc", &json!({"floor": 2_900_000, "tip": 2_900_200}));
         let ltc = json!({"chain": "ltc", "kind": "coin", "asset": null, "amount": "100000"});
         let home = json!({"chain": t.p.key, "kind": "coin", "asset": null, "amount": "100000000"});
         let run = || -> Result<(), String> {

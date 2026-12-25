@@ -18,9 +18,16 @@
 //! follows when they were last compared (AGREE_FRESH), yellow with one lender host or before
 //! lenders are compared (everything still works on one lender's word), grey with none, red on
 //! a problem (hosts naming different blocks, or another block than ours, or a block far easier
-//! than the chain's recent difficulty, `too_cheap`). Red is shown only: the chain keeps
-//! following its own blocks, and a real reorganisation comes in block by block (MAX_REORG).
-//! Nothing waits for a second lender.
+//! than the chain's recent difficulty, `too_cheap`). The chain keeps following its own blocks
+//! while red, and a real reorganisation comes in block by block (MAX_REORG), once the other
+//! branch shows more checked work than ours. Nothing waits for a second lender.
+//!
+//! What counts for money (`depth`, `money_depth`): a transaction in a block of the chain
+//! followed here, never one a lender only names (`stand_all`). Where a chain's colour is red,
+//! blocks from the trouble on confirm nothing, and where headers' work isn't tied to the
+//! chain's difficulty (DigiByte) confirmations count checked work, as on an installed chain.
+//! In a swap, a chain only one arcade lends counts nothing until this person lets that arcade
+//! vouch alone for it (`only_holder`, `trust_alone`: asked on the swap's card).
 //!
 //! An installed chain (Chains & Coins) takes over once it is ready (caught up, its address
 //! rows built); until then its borrowed copy keeps running and answers balances and sends.
@@ -32,7 +39,7 @@
 use crate::node::Node;
 use crate::chains::{find as by_key, find_net as by_net};
 use arcade_chain::params::{check_block_work, check_context, check_header, ChainParams, PowCheck, MEDIAN_TIME_SPAN};
-use arcade_chain::pow::{bits_from_target, target_from_bits};
+use arcade_chain::pow::{bits_from_target, target_from_bits, U256};
 use arcade_chain::{Block, Hash256, Header, OutPoint, Tx};
 use arcade_ledger::address::script_for_address;
 use arcade_mesh::link::{Frame, Link};
@@ -119,6 +126,93 @@ pub fn set(node: &Node, chain: Option<&str>, on: bool) -> R {
     let _ = node.app.event("borrow", &format!("borrowing {} for {what}", if on { "on" } else { "off" }));
     manage(node);
     Ok(status_all(node))
+}
+
+// ---------------- who may vouch alone ----------------
+
+/// The arcade behind a lender: the node key its link proved (None until it was dialled once).
+fn lender_key(addr: &str) -> Option<String> {
+    crate::crvia::peer_of(addr).map(String::from).or_else(|| ST.proved.lock().unwrap().get(addr).cloned())
+}
+
+/// The arcades this person lets vouch alone for a chain. Nobody until they say so.
+pub fn trusted_alone(node: &Node, key: &str) -> Vec<String> {
+    cfg(node)["alone"][key].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+/// Let the arcade `id` (its whole node key) vouch alone for a chain's payments, or take that back.
+pub fn trust_alone(node: &Node, key: &str, id: &str, on: bool) -> R {
+    let p = by_key(key).ok_or_else(|| format!("unknown chain {key}"))?;
+    if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("node: the arcade's whole key, 64 hex characters".into());
+    }
+    let id = id.to_ascii_lowercase();
+    let mut list = trusted_alone(node, p.key);
+    list.retain(|x| *x != id);
+    if on {
+        list.push(id.clone());
+    }
+    let mut c = cfg(node);
+    if !c["alone"].is_object() {
+        c["alone"] = json!({});
+    }
+    c["alone"][p.key] = json!(list);
+    node.app.store.write(|w| w.put(arcade_app::META, b"borrow.cfg", c.to_string().as_bytes())).map_err(e)?;
+    let _ = node.app.event("borrow", &format!("{}: arcade {} {} vouch alone for its payments", p.name, &id[..16], if on { "may" } else { "may no longer" }));
+    Ok(json!({"chain": p.key, "alone": trusted_alone(node, p.key)}))
+}
+
+/// Whether money may rest on the lender hosts there are now (one lender on each: [`answering`]): two or more, whose
+/// words are compared ([`backed`]), or one arcade that this person lets vouch alone.
+fn may_rest(hosts: &[(String, String)], may_alone: impl Fn(&str) -> bool) -> bool {
+    match hosts {
+        [] => false,
+        [(l, _)] => may_alone(l),
+        _ => true,
+    }
+}
+
+/// Who a borrowed chain rests on, for a card: `who` speaks for its host, which `n` arcades count as.
+fn held_by(name: &str, who: &str, n: usize) -> String {
+    match n {
+        0 | 1 => format!("Only one arcade ({who}) holds {name} right now."),
+        n => format!("{n} arcades hold {name} right now, but they may all be one person's: they share an address, or are reached only through other arcades. This rests on one of them ({who})."),
+    }
+}
+
+/// The one arcade a borrowed chain rests on, when nobody else lends it and this person hasn't let it vouch alone:
+/// {chain, name, node, tag, note}. What a card shows before a swap there. None: nothing to warn about.
+pub fn only_holder(node: &Node, p: &ChainParams) -> Option<Value> {
+    if !is_borrowed(p.key) || crate::arcborrow::is(p) {
+        return None;
+    }
+    let listed = one_per_host(node, p);
+    if answering(node, p).len() < AGREE {
+        // Those not dialled yet: whether they are there, and their keys, is known once they answered.
+        std::thread::scope(|s| {
+            for (l, _) in listed.iter().filter(|x| lender_key(&x.0).is_none()) {
+                s.spawn(move || call(node, l, p, json!([["getblockcount", []]])));
+            }
+        });
+    }
+    let there = answering(node, p);
+    let (l, host) = match &there[..] {
+        [] => listed.first()?,
+        [one] => one,
+        _ => return None,
+    };
+    let id = lender_key(l);
+    if id.as_ref().is_some_and(|k| trusted_alone(node, p.key).contains(k)) {
+        return None;
+    }
+    let tag = id.as_deref().and_then(crate::handlegate::proven);
+    let who = tag.as_ref().map(|t| format!("@{t}")).or(id.as_ref().map(|k| format!("arcade {}", &k[..16]))).unwrap_or("one arcade".into());
+    // Others that count as no second host (reached through relays, or beside one another): they may be one person's.
+    let ids = dial_ids(node, p);
+    let beside: BTreeSet<String> = lender_host_list(node, p, &all_lenders(node, p)).into_iter().filter(|x| (x.1 == *host || x.1 == RELAYED) && lender_key(&x.0).is_some())
+        .map(|(l, _)| crate::crvia::peer_of(&l).map(String::from).or_else(|| ids.get(&l).cloned()).unwrap_or(l)).collect();
+    Some(json!({"chain": p.key, "name": p.name, "node": id, "tag": tag, "arcades": beside.len(),
+        "note": format!("{} If it is wrong about a payment, you could lose what you put into this swap. For the most security, install {} on this computer first.", held_by(p.name, &who, beside.len()), p.name)}))
 }
 
 // ---------------- the wallet's scripts ----------------
@@ -270,6 +364,8 @@ struct State {
     watch: Mutex<BTreeMap<String, HashSet<Vec<u8>>>>,
     /// chain key -> unconfirmed transactions touching this wallet: txid -> (raw, seen)
     pool: Mutex<BTreeMap<String, BTreeMap<Hash256, (Vec<u8>, u64)>>>,
+    /// lender address dialled -> the node key the link's handshake proved
+    proved: Mutex<BTreeMap<String, String>>,
     /// lender -> when we last asked its arcade_coinscan
     scan_at: Mutex<BTreeMap<String, u64>>,
     /// (lender, chain key) -> skip its coin scan until (it doesn't answer it)
@@ -304,7 +400,7 @@ pub fn lenders(node: &Node, p: &ChainParams) -> Vec<String> {
     let all = all_lenders(node, p);
     let hosts: BTreeMap<String, String> = lender_host_list(node, p, &all).into_iter().collect();
     let named = ST.named.lock().unwrap().get(p.key).cloned().unwrap_or_default();
-    let said = |a: &str| hosts.get(a).and_then(|h| named.get(h)).map(|x| x.0);
+    let said = |a: &str| hosts.get(a).and_then(|h| named_same(&named, a, h));
     let tips = lender_tips(node, p);
     let ours = state(node, p.key).and_then(|st| st["tip"].as_u64()).unwrap_or(0);
     let reference = tips_reference(&tips.values().copied().collect::<Vec<_>>(), ours);
@@ -331,13 +427,31 @@ fn lender_tips(node: &Node, p: &ChainParams) -> BTreeMap<String, u64> {
 }
 
 /// Keep which hosts named `hash` (the block most hosts named, or this arcade's) at a comparison
-/// and which named another; hosts that didn't answer keep what they said before.
+/// and which named another; hosts that didn't answer keep what they said before. Relayed lenders are kept each by itself:
+/// one that lies says nothing of the others. They are marked as naming another block only where a host reached directly
+/// names this one; among themselves nobody's word settles which of them is wrong.
 fn note_named(key: &str, ag: &Agreement, hash: Hash256) {
     let mut m = ST.named.lock().unwrap();
     let e = m.entry(key.to_string()).or_default();
-    for (host, h) in &ag.answers {
-        e.insert(host.clone(), (*h == hash, ag.at));
+    // (Where several answers stand for one host, one that names another block is what is kept.)
+    for same in [true, false] {
+        for (host, _) in ag.answers.iter().filter(|x| x.0 != RELAYED && (x.1 == hash) == same) {
+            e.insert(host.clone(), (same, ag.at));
+        }
     }
+    let settled = ag.answers.iter().any(|x| x.0 != RELAYED && x.1 == hash);
+    for (lender, h) in &ag.relayed {
+        if *h == hash || settled {
+            e.insert(lender.clone(), (*h == hash, ag.at));
+        } else {
+            e.remove(lender);
+        }
+    }
+}
+
+/// What a lender on `host` said when lenders were last compared ([`note_named`]): the agreed block, or another.
+fn named_same(named: &BTreeMap<String, (bool, u64)>, lender: &str, host: &str) -> Option<bool> {
+    named.get(if host == RELAYED { lender } else { host }).map(|x| x.0)
 }
 
 /// Arcades lending a chain's Core node: fewest recent failures first, then quickest; a lender
@@ -491,7 +605,8 @@ fn call(node: &Node, addr: &str, p: &ChainParams, calls: Value) -> Result<Vec<Va
     let t0 = Instant::now();
     let r = (|| {
         if c.link.is_none() {
-            c.link = Some(Link::dial_asking(addr, crate::meshsvc::NET, &borrower_key(node), None, Duration::from_secs(30))?);
+            let link = Link::dial_asking(addr, crate::meshsvc::NET, &borrower_key(node), None, Duration::from_secs(30))?;
+            c.link = Some(link);
             c.subbed.clear();
         }
         // Mempool pushes for every net we borrow from this lender.
@@ -506,8 +621,15 @@ fn call(node: &Node, addr: &str, p: &ChainParams, calls: Value) -> Result<Vec<Va
         let a = addr.to_string();
         crate::crsource::ask(c.link.as_mut().unwrap(), addr, p.net, id, &calls, &mut |f| on_push(&a, f))
     })();
-    if r.is_err() {
-        c.link = None;
+    // Who answers there, for as long as it does: an address that failed is no lender's until it answers again.
+    match (&r, &c.link) {
+        (Ok(_), Some(link)) => {
+            ST.proved.lock().unwrap().insert(addr.to_string(), link.peer_id.clone());
+        }
+        _ => {
+            ST.proved.lock().unwrap().remove(addr);
+            c.link = None;
+        }
     }
     paced(addr, t0, &r);
     r
@@ -699,41 +821,110 @@ pub(crate) fn bucket(addr: &str) -> Option<String> {
     ip.map(ip_bucket)
 }
 
+/// The arcade behind each address offered for a chain: the key it proved when dialled; until then, one that offers it
+/// (rather one linked directly: through a relay, the address is only what the relay said).
+fn dial_ids(node: &Node, p: &ChainParams) -> BTreeMap<String, String> {
+    let mut ids: BTreeMap<String, String> = BTreeMap::new();
+    for (id, addr, _, _) in node.offers_for(p.key) {
+        if !ids.contains_key(&addr) || crate::relaysvc::relay_of(&id).is_none() {
+            ids.insert(addr, id);
+        }
+    }
+    let proved = ST.proved.lock().unwrap();
+    for (addr, id) in ids.iter_mut() {
+        if let Some(k) = proved.get(addr) {
+            *id = k.clone();
+        }
+    }
+    ids
+}
+
 /// Lenders with the host each counts as: one over its mesh link by the remote address of that
 /// link, one dialled directly by the address it is dialled at. An arcade offered both ways
-/// counts as one host (the first listed); a lender with no address is left out.
+/// counts as one host (where it is reached directly, else the first listed); a lender with no address is left out.
+/// Those reached only through relays are all one host ([`RELAYED`]): any relay links whoever asks it to, so they may
+/// all be one person's, whatever relays they come through.
 fn lender_host_list(node: &Node, p: &ChainParams, ls: &[String]) -> Vec<(String, String)> {
-    let ids: BTreeMap<String, String> = node.offers_for(p.key).into_iter().map(|(id, addr, _, _)| (addr, id)).collect();
+    let ids = dial_ids(node, p);
+    let proved = |l: &str| ST.proved.lock().unwrap().contains_key(l);
     let links: Vec<(String, String)> = node.links.lock().unwrap().values().map(|x| (x.node_id.clone(), x.addr.clone())).collect();
+    // Where a link ends: for one over UDP, where it sends now.
+    let far = |id: &str| links.iter().find(|x| x.0 == id).map(|x| crate::udpsvc::far_end(id).map_or_else(|| x.1.clone(), |a| a.to_string()));
     let mut of_node: BTreeMap<String, String> = BTreeMap::new();
-    let mut out = Vec::new();
+    let mut found: Vec<(String, Option<String>, String)> = Vec::new();
     for l in ls {
         let (id, addr) = match crate::crvia::peer_of(l) {
-            Some(id) => match links.iter().find(|x| x.0 == id) {
-                Some(x) => (Some(id.to_string()), x.1.clone()),
+            Some(id) => match far(id) {
+                Some(a) => (Some(id.to_string()), a),
                 None => continue,
             },
             None => (ids.get(l).cloned(), l.clone()),
         };
-        let Some(host) = bucket(&addr) else { continue };
-        let host = match id {
-            Some(id) => of_node.entry(id).or_insert(host).clone(),
-            None => host,
+        // (An address that answered when dialled is reached without a relay.)
+        let host = match id.as_deref().filter(|_| !proved(l)).and_then(crate::relaysvc::relay_of) {
+            Some(_) => RELAYED.to_string(),
+            None => match bucket(&addr) {
+                Some(host) => host,
+                None => continue,
+            },
         };
-        out.push((l.clone(), host));
+        if let Some(id) = &id {
+            let known = of_node.entry(id.clone()).or_insert_with(|| host.clone());
+            if known == RELAYED {
+                *known = host.clone();
+            }
+        }
+        found.push((l.clone(), id, host));
     }
-    out
+    found.into_iter().map(|(l, id, host)| (l, id.and_then(|i| of_node.get(&i).cloned()).unwrap_or(host))).collect()
+}
+
+/// The host of every lender reached only through a relay.
+const RELAYED: &str = "relayed";
+
+/// Relayed lenders asked when blocks are compared.
+const RELAYED_ASK: usize = 3;
+
+/// How many hosts a set of them counts as. Relayed ones count (as one) only where nobody is reached directly: beside a
+/// direct lender they may be that one's own, so they add nothing to what it says. What they say against it is heard.
+fn voices<'a>(hosts: impl Iterator<Item = &'a str>) -> usize {
+    let hosts: BTreeSet<&str> = hosts.collect();
+    hosts.len() - usize::from(hosts.len() > 1 && hosts.contains(RELAYED))
+}
+
+/// The first lender on each host that counts ([`voices`]), in the order given.
+fn one_each(list: Vec<(String, String)>) -> Vec<(String, String)> {
+    let direct = list.iter().any(|x| x.1 != RELAYED);
+    let mut seen = BTreeSet::new();
+    list.into_iter().filter(|x| !(direct && x.1 == RELAYED) && seen.insert(x.1.clone())).collect()
 }
 
 /// Lenders of a chain on different hosts.
 fn lender_hosts(node: &Node, p: &ChainParams) -> usize {
-    lender_host_list(node, p, &all_lenders(node, p)).into_iter().map(|x| x.1).collect::<BTreeSet<_>>().len()
+    one_each(lender_host_list(node, p, &all_lenders(node, p))).len()
 }
 
-/// One lender on each host, up to AGREE_ASK hosts: (lender, host).
+/// The lenders asked when blocks are compared: one on each host reached directly, up to AGREE_ASK hosts, and up to
+/// RELAYED_ASK of those reached through relays: (lender, host). How many they count as: [`voices`].
 fn one_per_host(node: &Node, p: &ChainParams) -> Vec<(String, String)> {
-    let mut seen = BTreeSet::new();
-    lender_host_list(node, p, &all_lenders(node, p)).into_iter().filter(|x| seen.insert(x.1.clone())).take(AGREE_ASK).collect()
+    to_compare(lender_host_list(node, p, &all_lenders(node, p)))
+}
+
+fn to_compare(list: Vec<(String, String)>) -> Vec<(String, String)> {
+    let (relayed, direct): (Vec<_>, Vec<_>) = list.into_iter().partition(|x| x.1 == RELAYED);
+    let mut v = one_each(direct);
+    v.truncate(AGREE_ASK);
+    v.extend(relayed.into_iter().take(RELAYED_ASK));
+    v
+}
+
+/// One on each host that counts ([`one_each`]), of the lenders known to be there: linked now, or answered where they are dialled. An offer is only
+/// a claim: one arcade could put up a second that never says anything.
+fn answering(node: &Node, p: &ChainParams) -> Vec<(String, String)> {
+    let ls: Vec<String> = all_lenders(node, p).into_iter().filter(|l| lender_key(l).is_some()).collect();
+    let mut v = one_each(lender_host_list(node, p, &ls));
+    v.truncate(AGREE_ASK);
+    v
 }
 
 /// What lenders named as the block at `height` (asked at `at`): (host, hash) per lender that
@@ -742,7 +933,11 @@ fn one_per_host(node: &Node, p: &ChainParams) -> Vec<(String, String)> {
 struct Agreement {
     height: u32,
     at: u64,
+    /// Hosts that answered anything: how far they are, or the block.
+    asked: usize,
     answers: Vec<(String, Hash256)>,
+    /// The relayed ones among them, each by itself (in `answers` they are one host): (lender, hash).
+    relayed: Vec<(String, Hash256)>,
 }
 
 /// The block lenders' answers settle on (`Agreement::pick`).
@@ -750,10 +945,12 @@ struct Agreement {
 struct Pick {
     height: u32,
     hash: Hash256,
-    /// Hosts that named it.
+    /// Hosts that named it, as [`voices`] counts them.
     hosts: usize,
     /// Some host named another block.
     split: bool,
+    /// How many hosts named another, as [`voices`] counts them.
+    others: usize,
 }
 
 impl Agreement {
@@ -769,33 +966,36 @@ impl Agreement {
                 None => by.push((*h, BTreeSet::from([host.as_str()]))),
             }
         }
-        let top = by.iter().map(|x| x.1.len()).max()?;
-        let tied: Vec<Hash256> = by.iter().filter(|x| x.1.len() == top).map(|x| x.0).collect();
+        // Beside hosts reached directly, a block only relayed lenders name isn't picked; that they name another shows.
+        let direct = self.answers.iter().any(|x| x.0 != RELAYED);
+        let count = |hosts: &BTreeSet<&str>| hosts.iter().filter(|h| !direct || **h != RELAYED).count();
+        let top = by.iter().map(|x| count(&x.1)).max()?;
+        let tied: Vec<Hash256> = by.iter().filter(|x| count(&x.1) == top).map(|x| x.0).collect();
         let hash = current.filter(|c| tied.contains(c)).unwrap_or(tied[0]);
-        Some(Pick { height: self.height, hash, hosts: top, split: by.len() > 1 })
+        Some(Pick { height: self.height, hash, hosts: top, split: by.len() > 1, others: voices(by.iter().filter(|x| x.0 != hash).flat_map(|x| x.1.iter().copied())) })
     }
 }
 
 /// The height to look for agreement at, from the tips lenders told (host, tip): FLOOR_DEPTH
-/// under the second-highest host's tip, so that at least two hosts claim to have it (one host
-/// claiming a far higher tip does not move it); with one host, under its tip.
+/// under the highest tip more than half of the hosts say they have, so a few hosts claiming a far
+/// higher one don't move it to where the others can't answer.
 fn agree_height(tips: &[(String, u32)]) -> Option<u32> {
     let mut best: BTreeMap<&str, u32> = BTreeMap::new();
-    for (host, t) in tips {
+    let direct = tips.iter().any(|x| x.0 != RELAYED);
+    for (host, t) in tips.iter().filter(|x| !direct || x.0 != RELAYED) {
         let e = best.entry(host).or_insert(*t);
         *e = (*e).max(*t);
     }
     let mut v: Vec<u32> = best.into_values().collect();
     v.sort_unstable_by(|a, b| b.cmp(a));
-    let t = if v.len() >= AGREE { v[AGREE - 1] } else { *v.first()? };
-    Some(t.saturating_sub(FLOOR_DEPTH))
+    Some(v.get(v.len() / 2)?.saturating_sub(FLOOR_DEPTH))
 }
 
 /// What each of `ls` (one lender per host) names as the blocks at `heights`, AGREE_BATCH hashes a
 /// call.
 fn named_at(node: &Node, p: &ChainParams, ls: &[(String, String)], heights: &[u32]) -> BTreeMap<u32, Agreement> {
     let now = arcade_app::now();
-    let mut out: BTreeMap<u32, Agreement> = heights.iter().map(|h| (*h, Agreement { height: *h, at: now, answers: Vec::new() })).collect();
+    let mut out: BTreeMap<u32, Agreement> = heights.iter().map(|h| (*h, Agreement { height: *h, at: now, asked: ls.len(), answers: Vec::new(), relayed: Vec::new() })).collect();
     for (l, host) in ls {
         for chunk in heights.chunks(AGREE_BATCH.min(crate::coreshare::MAX_CALLS)) {
             let calls: Vec<Value> = chunk.iter().map(|h| json!(["getblockhash", [h]])).collect();
@@ -804,12 +1004,21 @@ fn named_at(node: &Node, p: &ChainParams, ls: &[(String, String)], heights: &[u3
                 if let Some(hash) = r(v).ok().and_then(|v| v.as_str().and_then(|s| Hash256::from_hex(s).ok())) {
                     if let Some(x) = out.get_mut(h) {
                         x.answers.push((host.clone(), hash));
+                        if host == RELAYED {
+                            x.relayed.push((l.clone(), hash));
+                        }
                     }
                 }
             }
         }
     }
     out
+}
+
+/// Hosts that told their tip or named a block. (One that names a block but keeps its tip to itself counts too: else a
+/// few of those lower what a majority is.)
+fn answered(tips: &[(String, u32)], named: &[(String, Hash256)]) -> usize {
+    voices(tips.iter().map(|x| x.0.as_str()).chain(named.iter().map(|x| x.0.as_str())))
 }
 
 /// Ask one lender on each host (up to AGREE_ASK hosts) for the block at `height`, or, with None,
@@ -819,6 +1028,7 @@ fn agree(node: &Node, p: &ChainParams, height: Option<u32>) -> Result<Agreement,
     if ls.is_empty() {
         return Err(format!("no arcade on the mesh lends {} right now", p.name));
     }
+    let mut told = None;
     let height = match height {
         Some(h) => h,
         None => {
@@ -829,10 +1039,13 @@ fn agree(node: &Node, p: &ChainParams, height: Option<u32>) -> Result<Agreement,
                     tips.push((host.clone(), t as u32));
                 }
             }
-            agree_height(&tips).ok_or_else(|| format!("no lender of {} told its tip", p.name))?
+            let h = agree_height(&tips).ok_or_else(|| format!("no lender of {} told its tip", p.name))?;
+            told = Some(tips);
+            h
         }
     };
-    named_at(node, p, &ls, &[height]).remove(&height).ok_or_else(|| "no answer".to_string())
+    let a = named_at(node, p, &ls, &[height]).remove(&height).ok_or_else(|| "no answer".to_string())?;
+    Ok(Agreement { asked: told.map_or(voices(ls.iter().map(|x| x.1.as_str())), |t| answered(&t, &a.answers)), ..a })
 }
 
 /// What lenders named a few blocks under their tips (`agree`), asked at most once per
@@ -844,7 +1057,7 @@ fn agree_now(node: &Node, p: &ChainParams) -> Result<Agreement, String> {
         return Ok(a);
     }
     let a = agree(node, p, None);
-    let keep = a.clone().unwrap_or(Agreement { height: 0, at: now, answers: Vec::new() });
+    let keep = a.clone().unwrap_or(Agreement { height: 0, at: now, asked: 0, answers: Vec::new(), relayed: Vec::new() });
     ST.agreed.lock().unwrap().insert(p.key.to_string(), keep);
     a
 }
@@ -858,6 +1071,7 @@ fn agree_now(node: &Node, p: &ChainParams) -> Result<Agreement, String> {
 //   cheap_from, ok_run        the first block far easier than the reference, and the blocks in
 //                             a row since that met it
 //   split_seen, split_note    when hosts last named different blocks, and where
+//   split_money               when that last left no clear answer for the block kept here (money waits)
 //   tips_seen, tips_note      when lenders' tips were last far apart
 
 fn trust_rec(node: &Node, key: &str) -> Value {
@@ -899,6 +1113,11 @@ fn trust_block(rec: &mut Value, height: u32, cheap: bool) -> bool {
 fn trust_compared(rec: &mut Value, pk: &Pick, ours: Option<Hash256>, name: &str, at: u64) -> bool {
     if pk.split || ours.is_some_and(|o| o != pk.hash) {
         rec["split_seen"] = json!(at);
+        // Money waits too, unless two hosts or more, and more than say otherwise, name one block, which is the one kept
+        // here if any is: one lender that says something else turns the light red but can't stop payments.
+        if ours.is_some_and(|o| o != pk.hash) || pk.hosts < AGREE || pk.hosts <= pk.others {
+            rec["split_money"] = json!(at);
+        }
         rec["split_note"] = json!(if pk.split {
             format!("Lenders of {name} name different blocks at height {}.", pk.height)
         } else {
@@ -1122,9 +1341,26 @@ fn header_from_hex(s: &str) -> Result<Header, String> {
     Ok(Header::parse(&a))
 }
 
-/// Fetch a block by hash from a lender and check it, its parent header from the lender too
-/// (or ours, when we have that height). Returns (block, height, lender).
+/// Fetch a block by hash from a lender and check it. Where a header is kept here for its height, it must be the block
+/// that header names. Returns (block, height, lender). Where none is kept, the height is the lender's word, and so is
+/// that the block is on the chain at all: `stand` says whether it is.
 fn fetch_checked(node: &Node, p: &ChainParams, hash: &Hash256) -> Result<(Block, u32, String), String> {
+    let got = fetch_lent(node, p, hash)?;
+    not_another(node, p, got.1, hash)?;
+    Ok(got)
+}
+
+/// Refused: a block at a height where the headers followed here name another one.
+fn not_another(node: &Node, p: &ChainParams, h: u32, hash: &Hash256) -> Result<(), String> {
+    if !crate::arcborrow::is(p) && header_id(node, p, h).is_some_and(|ours| ours != *hash) {
+        return Err(format!("block {hash} isn't on the {} chain followed here", p.name));
+    }
+    Ok(())
+}
+
+/// The same with only the block itself checked, its parent header the lender's where none is kept here: for starting
+/// again at a block (its place on the chain is what the lenders' agreement says).
+fn fetch_lent(node: &Node, p: &ChainParams, hash: &Hash256) -> Result<(Block, u32, String), String> {
     if crate::arcborrow::is(p) {
         return crate::arcborrow::fetch(node, p, hash, &|calls| call_any(node, p, calls));
     }
@@ -1149,6 +1385,220 @@ fn fetch_checked(node: &Node, p: &ChainParams, hash: &Hash256) -> Result<(Block,
         return Ok((b0, 0, addr));
     }
     Ok((check_block(p, &raw, hash, &parent, height, &below)?, height, addr))
+}
+
+// ---------------- which blocks count ----------------
+
+/// How a block a lender named stands on the chain followed here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stand {
+    /// It is the block at its height on the chain followed here, or one the floor's header goes back to.
+    Followed,
+    /// Deep under the floor: lenders on AGREE or more hosts name it there, more than name any other.
+    Named,
+    /// Deep under the floor, and one lender host's word is all there is (the chain shows yellow).
+    OneHost,
+    /// Not on the chain followed here, or above its tip.
+    No,
+}
+
+/// Blocks under the floor whose ids are read down from the floor's header, each its child's `prev`; what lies deeper
+/// rests on what lenders name.
+const WALK: u32 = 2_000;
+
+/// How `id` at `height` stands by the headers kept (`floor`..=`tip`); None when it lies under them.
+fn stand_kept(node: &Node, p: &ChainParams, floor: u32, tip: u32, height: u32, id: &Hash256) -> Option<Stand> {
+    if height < floor {
+        return None;
+    }
+    let ours = height <= tip && header_id(node, p, height) == Some(*id);
+    Some(if ours { Stand::Followed } else { Stand::No })
+}
+
+/// How lenders' answers at a height settle `id` there: named by AGREE hosts it stands; one named against it, by anyone
+/// asked, and it doesn't. Else it has at most one host's word.
+fn stand_named(ag: Option<&Agreement>, id: &Hash256) -> Stand {
+    match ag.and_then(|a| a.pick(Some(*id))) {
+        Some(pk) if pk.hash == *id && pk.hosts >= AGREE => Stand::Named,
+        Some(pk) if pk.hash != *id || pk.split => Stand::No,
+        _ => Stand::OneHost,
+    }
+}
+
+/// What an older coin's row keeps of that: "hosts" when AGREE of them name its block, "split" when one reached directly
+/// names another. (Relayed lenders cost nothing to make: what they say against it shows on the chain, not on the coin.)
+fn named_backing(ag: Option<&Agreement>, id: &Hash256) -> Option<&'static str> {
+    match stand_named(ag, id) {
+        Stand::Named => Some("hosts"),
+        Stand::No => ag?.answers.iter().any(|x| x.0 != RELAYED && x.1 != *id).then_some("split"),
+        _ => None,
+    }
+}
+
+/// How each (height, id) stands: every place that takes a block on a lender's word for its height asks this. A lender
+/// can make a block with work of its own choosing on a parent it makes up (2026-12-24: such a block counted as mined,
+/// with as many confirmations as the lender cared to say).
+fn stand_all(node: &Node, p: &ChainParams, blocks: &[(u32, Hash256)]) -> Vec<Stand> {
+    // The ARCADE chain: `arcborrow` gives and takes only blocks its checked headers name.
+    if crate::arcborrow::is(p) {
+        return vec![Stand::Followed; blocks.len()];
+    }
+    let st = state(node, p.key);
+    let at = |k: &str| st.as_ref().and_then(|s| s[k].as_u64()).map(|x| x as u32);
+    let kept = at("floor").zip(at("tip"));
+    let mut out: Vec<Option<Stand>> = blocks.iter().map(|(h, id)| kept.and_then(|(floor, tip)| stand_kept(node, p, floor, tip, *h, id))).collect();
+    if let Some((floor, _)) = kept {
+        let near = |h: u32| floor.saturating_sub(h) <= WALK;
+        if let Some(lo) = blocks.iter().zip(&out).filter(|((h, _), o)| o.is_none() && near(*h)).map(|(b, _)| b.0).min() {
+            // (Lenders not answering: nothing is known, and nothing counts.)
+            let ids = ids_below(node, p, floor, lo).unwrap_or_default();
+            for ((h, id), o) in blocks.iter().zip(out.iter_mut()).filter(|((h, _), o)| o.is_none() && near(*h)) {
+                *o = Some(if ids.get((floor - 1 - h) as usize) == Some(id) { Stand::Followed } else { Stand::No });
+            }
+        }
+    }
+    let deep: Vec<u32> = blocks.iter().zip(&out).filter(|(_, o)| o.is_none()).map(|(b, _)| b.0).collect::<BTreeSet<_>>().into_iter().collect();
+    if !deep.is_empty() {
+        let hosts = one_per_host(node, p);
+        let named = if hosts.len() >= 2 { named_at(node, p, &hosts, &deep) } else { BTreeMap::new() };
+        for ((h, id), o) in blocks.iter().zip(out.iter_mut()).filter(|(_, o)| o.is_none()) {
+            *o = Some(stand_named(named.get(h), id));
+        }
+    }
+    out.into_iter().map(|o| o.unwrap_or(Stand::No)).collect()
+}
+
+fn stand(node: &Node, p: &ChainParams, height: u32, id: &Hash256) -> Stand {
+    stand_all(node, p, &[(height, *id)])[0]
+}
+
+/// The ids of the blocks from `floor` - 1 down to `lo`, in that order: headers read from lenders, each the one its
+/// child names, down from the floor's own header. Kept once read.
+fn ids_below(node: &Node, p: &ChainParams, floor: u32, lo: u32) -> Result<Vec<Hash256>, String> {
+    /// By chain: the floor's id, the ids read under it, and the id the next one down must have.
+    type Kept = HashMap<String, (Hash256, Vec<Hash256>, Hash256)>;
+    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+    let (top_id, top) = stored_header(node, p, floor).ok_or("the floor's header isn't kept")?;
+    let (mut ids, mut want) = match KEPT.lock().unwrap().as_ref().and_then(|k| k.get(p.key)) {
+        Some((f, ids, want)) if *f == top_id => (ids.clone(), *want),
+        _ => (Vec::new(), top.prev),
+    };
+    while floor - (ids.len() as u32) > lo {
+        let at = floor - ids.len() as u32; // the lowest block known; the ones under it next
+        let heights: Vec<u32> = (at.saturating_sub(AGREE_BATCH as u32).max(lo)..at).rev().collect();
+        let (lender, a) = call_any(node, p, Value::Array(heights.iter().map(|h| json!(["getblockhash", [h]])).collect()))?;
+        let named = a.iter().map(|v| r(v).map(|v| v.clone())).collect::<Result<Vec<_>, _>>()?;
+        let a = call(node, &lender, p, Value::Array(named.iter().map(|id| json!(["getblockheader", [id, false]])).collect()))?;
+        if a.len() != heights.len() {
+            return Err("a lender left headers out".into());
+        }
+        for (h, v) in heights.iter().zip(&a) {
+            let hdr = header_from_hex(r(v)?.as_str().ok_or("bad header")?)?;
+            if p.block_id(&hdr) != want {
+                fail(&lender, "a header that isn't the one the chain down from the floor names");
+                return Err(format!("{} block {h}: {lender} sent another header than the one under the floor", p.name));
+            }
+            ids.push(want);
+            want = hdr.prev;
+        }
+    }
+    KEPT.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.key.to_string(), (top_id, ids.clone(), want));
+    Ok(ids)
+}
+
+/// The work of a header kept here (its proof was checked when its block came), as far as it was checked: a header
+/// whose algorithm isn't implemented here counts the minimum ([`ChainParams::header_work`]).
+fn checked_work(p: &ChainParams, h: &Header, height: u32) -> U256 {
+    let check = match p.pow.algo(h.version, height) {
+        _ if p.format.has_auxpow(h) => PowCheck::AuxPow,
+        Some(Some(a)) if a.checkable() => PowCheck::Verified,
+        _ => PowCheck::NotCheckable,
+    };
+    p.header_work(h.bits, check)
+}
+
+/// Fewest blocks to measure a chain's usual checked work by, and most ([`proven_blocks`]).
+const PROVEN_LEAST: usize = 100;
+const PROVEN_MOST: u32 = 1_000;
+
+/// arcade_chaindb::proven's count for a borrowed chain: `above`, the checked work of each block from the payment's up,
+/// measured against `usual`, that of the blocks under it (each less the minimum any block counts). 0 while too few
+/// blocks under it are kept here to know what is usual.
+fn proven_blocks(min: U256, usual: &[U256], above: &[U256]) -> u32 {
+    let sum = |v: &[U256]| v.iter().fold(U256::ZERO, |a, w| a.checked_add(w.checked_sub(min).unwrap_or(U256::ZERO)).unwrap_or(U256::MAX));
+    let base = sum(usual);
+    if usual.len() < PROVEN_LEAST || base.is_zero() {
+        return 0;
+    }
+    let n = sum(above).mul_u64(arcade_chaindb::proven::PROVEN_SHARE * usual.len() as u64).unwrap_or(U256::MAX).div(base);
+    if n >= U256([above.len() as u64, 0, 0, 0]) { above.len() as u32 } else { n.0[0] as u32 }
+}
+
+/// The highest block that counts for money by the chain's colour record: none while lenders name different blocks, and
+/// none from a far easier block on.
+fn counts_to(rec: &Value, tip: u32, now: u64) -> Option<u32> {
+    if rec["split_money"].as_u64().is_some_and(|t| now < t + RED_HOLD) {
+        return None;
+    }
+    match rec["cheap_from"].as_u64() {
+        Some(c) => (c as u32).checked_sub(1).map(|top| top.min(tip)),
+        None => Some(tip),
+    }
+}
+
+/// Confirmations for money of the followed chain's block at `height` (0 above the tip): the blocks from it to the tip
+/// that count (`counts_to`); on a chain whose headers' bits aren't tied to its difficulty, the checked work in them.
+fn counted(node: &Node, p: &ChainParams, height: u32) -> u32 {
+    let Some(st) = state(node, p.key) else { return 0 };
+    let (Some(floor), Some(tip)) = (st["floor"].as_u64(), st["tip"].as_u64()) else { return 0 };
+    let (floor, tip) = (floor as u32, tip as u32);
+    let Some(top) = counts_to(&trust_rec(node, p.key), tip, arcade_app::now()).filter(|t| *t >= height) else { return 0 };
+    if !p.confirms_by_proven_work() {
+        return top - height + 1;
+    }
+    // Up to the floor: where borrowing started, the chain as lenders named it.
+    if height <= floor {
+        return floor.min(top) - height + 1;
+    }
+    let works = |from: u32, to: u32| -> Vec<U256> { (from..=to).filter_map(|h| stored_header(node, p, h).map(|x| checked_work(p, &x.1, h))).collect() };
+    let usual = works(height.saturating_sub(PROVEN_MOST).max(floor + 1), height - 1);
+    proven_blocks(p.min_work(), &usual, &works(height, top))
+}
+
+/// Why nothing would confirm on a borrowed chain now, if so: asked before a swap puts anything on it.
+pub fn confirms(node: &Node, p: &ChainParams) -> Result<(), String> {
+    if crate::arcborrow::is(p) {
+        return Ok(());
+    }
+    let Some(tip) = tip(node, p.key) else { return Err(format!("{} isn't followed here yet: try again in a minute", p.name)) };
+    let rec = trust_rec(node, p.key);
+    if counts_to(&rec, tip, arcade_app::now()) != Some(tip) {
+        let why = rec["note"].as_str().filter(|_| rec["trust"] == "red").unwrap_or("its lenders don't agree on its blocks");
+        return Err(format!("payments on {} can't be confirmed here now: {why}", p.name));
+    }
+    if p.confirms_by_proven_work() {
+        let floor = state(node, p.key).and_then(|s| s["floor"].as_u64()).unwrap_or(0) as u32;
+        if ((tip - floor.min(tip)) as usize) < PROVEN_LEAST {
+            return Err(format!("this arcade has read {} of the {PROVEN_LEAST} {} blocks it needs to tell a real confirmation: try again later", tip - floor.min(tip), p.name));
+        }
+        if counted(node, p, tip.saturating_sub(24).max(floor + 1)) == 0 {
+            return Err(format!("{}'s newest blocks here carry no work this arcade can check: a payment on it can't be confirmed", p.name));
+        }
+    }
+    Ok(())
+}
+
+/// Blocks more that a payment waits for when another lender host is there but doesn't say what its block at that height is.
+const ALONE_EXTRA: u32 = 3;
+
+/// Whether the block at `height` counts with the lenders there are now: with one lender host its word stands (the chain
+/// shows yellow); with more, one of the others must name the same block, or stay silent while ALONE_EXTRA more blocks come.
+fn backed(ag: Option<&Agreement>, hosts: usize, id: &Hash256, n: u32) -> bool {
+    match stand_named(ag, id) {
+        Stand::Named => true,
+        Stand::OneHost => hosts < AGREE || n > ALONE_EXTRA,
+        _ => false,
+    }
 }
 
 /// The id of the block at `height` on a borrowed chain, as the headers followed here say (None below their floor).
@@ -1412,6 +1862,31 @@ pub fn unspent_coin(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<(Vec<
     Some((hex::decode(c["s"].as_str()?).ok()?, c["v"].as_u64()?))
 }
 
+/// What stands behind the block of a coin here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backing {
+    /// Read from a block followed here, tied to the headers followed here, or named by lenders on AGREE or more hosts.
+    Settled,
+    /// One lender host's word: read from a coin scan, in a block too deep under those headers to be tied to them, that no
+    /// second host named. (One kept before this was written down: so too.)
+    OneWord,
+    /// Lenders name different blocks there, or the one they name doesn't have this coin.
+    Disputed,
+}
+
+/// What stands behind the coin `op` here (None: no such coin).
+pub fn backing(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<Backing> {
+    coin(node, p, op).map(|c| backing_of(&c))
+}
+
+fn backing_of(row: &Value) -> Backing {
+    match row["w"].as_str() {
+        Some("split") => Backing::Disputed,
+        None if row["src"] == "scan" => Backing::OneWord,
+        _ => Backing::Settled,
+    }
+}
+
 /// Whether a transaction waits in the borrowed pool here.
 pub fn pooled(p: &ChainParams, txid: &Hash256) -> bool {
     ST.pool.lock().unwrap().get(p.key).is_some_and(|m| m.contains_key(txid))
@@ -1463,7 +1938,8 @@ pub fn checked_mined(node: &Node, p: &ChainParams, txid: &Hash256) -> bool {
         }
         asked.insert(k, now);
     }
-    if depth(node, p, txid) > 0 {
+    // (One lender's word is enough for an old block here: all that hangs on it is that the transaction waits no longer.)
+    if mined_at(node, p, txid).is_some() {
         note_mined(p, txid);
         return true;
     }
@@ -1991,10 +2467,19 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
     // lenders named it, goes into the chain's level.
     let floor_at = |why: &str, height: u32, hash: Hash256, pk: Option<(Pick, u64)>| -> Result<bool, String> {
         set(format!("Borrowed · starting at block {height} ({why})"));
-        let (b, h, _) = fetch_checked(node, p, &hash)?;
+        // The lender asked for it goes to the back when it can't give it: else the same one is asked every round.
+        let first = lenders(node, p).into_iter().next();
+        let blame = |x: &String| {
+            if let Some(a) = first.as_ref().filter(|_| !arc) {
+                fail(a, x);
+            }
+        };
+        let (b, h, _) = fetch_lent(node, p, &hash).inspect_err(blame)?;
         if h != height {
             return Err("the lender's block heights disagree".into());
         }
+        // How hard the chain was where it was followed until now.
+        let was = state(node, key).and_then(|s| s["ref_bits"].as_u64()).map(|x| x as u32);
         clear_chain_rows(node, key);
         connect(node, p, h, &b, watch, Add::Floor)?;
         if let Some((pk, at)) = pk {
@@ -2002,6 +2487,14 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
             rec["cheap_from"] = Value::Null;
             rec["ok_run"] = json!(0);
             trust_compared(&mut rec, &pk, Some(pk.hash), p.name, at);
+            // One host's word for a start far easier than the chain was: red until it is as hard again, or hosts agree.
+            if let Some(was) = was.filter(|w| pk.hosts < AGREE && too_cheap(p, b.header.bits, *w)) {
+                trust_block(&mut rec, h, true);
+                if let Some(mut s) = state(node, key) {
+                    s["ref_bits"] = json!(was);
+                    node.app.store.write(|w| w.put(arcade_app::META, &k(key, "st"), s.to_string().as_bytes())).map_err(e)?;
+                }
+            }
             put_trust(node, key, &rec);
         }
         let _ = node.app.event("borrow", &format!("{}: borrowing from block {h} on (older coins come from the lender's coin scan)", p.name));
@@ -2025,7 +2518,7 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
     // block, it goes into the chain's level only: a different one shows red, and the chain keeps
     // following its own blocks. Far behind it, borrowing starts again there; one lender claiming a
     // tip the others don't have moves nothing (it reads on from our tip).
-    let looked = if !arc && (lender_hosts(node, p) >= AGREE || their.saturating_sub(tip) > MAX_GAP) { agree_now(node, p).ok() } else { None };
+    let looked = if !arc && (one_per_host(node, p).len() >= 2 || their.saturating_sub(tip) > MAX_GAP) { agree_now(node, p).ok() } else { None };
     let mut compared = false;
     if let Some(ag) = looked {
         let ours = stored_header(node, p, ag.height).map(|x| x.0);
@@ -2045,7 +2538,8 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
                 if rec != before {
                     put_trust(node, key, &rec);
                 }
-            } else if pk.height > tip + MAX_GAP {
+            } else if pk.height > tip + MAX_GAP && pk.hosts * 2 > ag.asked && pk.hosts > pk.others {
+                // (Named by fewer: it reads on from our tip.)
                 return floor_at(&format!("{} blocks behind", pk.height - tip), pk.height, pk.hash, Some((pk, ag.at)));
             }
         }
@@ -2070,10 +2564,9 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
         return Ok(false);
     }
     // Far behind with nothing to compare (the ARCADE chain, or lenders that named no block):
-    // start again at the tip told, on that lender's word.
+    // start again where lenders say the chain is.
     if their - tip > MAX_GAP && !compared {
-        let why = format!("{} blocks behind", their - tip);
-        return if arc { start_floor(&why) } else { floor_at(&why, their, hash_at(node, p, None, their)?, None) };
+        return start_floor(&format!("{} blocks behind", their - tip));
     }
     let n = (their - tip).min(match p.key { "btc" | "btctest" | "ltc" => 3, _ => 20 });
     let hashes: Vec<Hash256> = if arc {
@@ -2092,21 +2585,28 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
         let (ph, phdr) = stored_header(node, p, h).ok_or("our tip header is missing")?;
         let b0 = parse_block(p, &raw)?;
         if b0.header.prev != ph {
-            // A reorg: take our tip back and look again.
-            let mut undone = 0;
-            while undone < MAX_REORG {
-                let at = state(node, key).and_then(|s| s["tip"].as_u64()).unwrap_or(0) as u32;
-                let theirs = hash_at(node, p, None, at)?;
-                if stored_header(node, p, at).map(|x| x.0) == Some(theirs) {
-                    break;
+            // Another branch: taken when its blocks, checked, hold more work than ours; then our blocks that aren't on
+            // it go, and it is read from there.
+            let Some(at) = fork_of(node, p, &addr, h)? else {
+                // Asked last from now on: else the same lender leads back here every round, and nothing new comes in.
+                if !arc {
+                    fail(&addr, "another branch that leaves ours below the floor, or far back");
                 }
-                if !disconnect(node, p)? {
-                    return start_floor("a reorg below the floor");
-                }
-                undone += 1;
+                return start_floor("a reorg below the floor, or a deep one");
+            };
+            if at == h {
+                let why = format!("{addr} has our block {h}, but its next one isn't on top of it");
+                fail(&addr, &why);
+                return Err(why);
             }
-            if undone >= MAX_REORG {
-                return start_floor("a deep reorg");
+            if !arc && !heavier(node, p, &addr, at, h, their)? {
+                fail(&addr, "another branch, with no more work than ours");
+                set(format!("Borrowed · at block {h}: {addr} is on a branch with less work"));
+                return Ok(false);
+            }
+            let mut undone = 0;
+            while tip_of(node, key) > at && disconnect(node, p)? {
+                undone += 1;
             }
             if undone > 0 { let _ = node.app.event("borrow", &format!("{}: reorg, {undone} block{} taken back", p.name, if undone == 1 { "" } else { "s" })); }
             return Ok(true);
@@ -2133,6 +2633,40 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
     }
     set(format!("Borrowed · block {h} of {their}"));
     Ok(h < their)
+}
+
+/// The highest block, from `tip` down, that `lender` has as we do. None: not within MAX_REORG blocks, or under the floor.
+fn fork_of(node: &Node, p: &ChainParams, lender: &str, tip: u32) -> Result<Option<u32>, String> {
+    for at in (tip.saturating_sub(MAX_REORG)..=tip).rev() {
+        let Some((ours, _)) = stored_header(node, p, at) else { return Ok(None) };
+        if hash_at(node, p, Some(lender), at)? == ours {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the branch `lender` has from `at` + 1 to `their` holds more checked work than ours from there to `tip`: its
+/// blocks are read and checked, each on the one before, until it does.
+fn heavier(node: &Node, p: &ChainParams, lender: &str, at: u32, tip: u32, their: u32) -> Result<bool, String> {
+    let add = |a: U256, b: U256| a.checked_add(b).unwrap_or(U256::MAX);
+    let ours = (at + 1..=tip).filter_map(|h| stored_header(node, p, h).map(|x| checked_work(p, &x.1, h))).fold(U256::ZERO, add);
+    let mut below = stored_below(node, p, at + 1);
+    let mut work = U256::ZERO;
+    for h in at + 1..=their.min(at + MAX_REORG + MAX_GAP) {
+        let id = hash_at(node, p, Some(lender), h)?;
+        let a = call(node, lender, p, json!([["getblock", [id.to_hex(), 0]]]))?;
+        let raw = hex::decode(r(a.first().ok_or("no answer")?)?.as_str().ok_or("bad block")?).map_err(e)?;
+        let parent = *below.first().ok_or("the header where the branches part isn't kept")?;
+        let b = check_block(p, &raw, &id, &parent, h, &below)?;
+        work = add(work, checked_work(p, &b.header, h));
+        if work > ours {
+            return Ok(true);
+        }
+        below.insert(0, b.header);
+        below.truncate(MEDIAN_TIME_SPAN);
+    }
+    Ok(false)
 }
 
 /// Headers, coins and undo rows (a new floor starts clean but keeps checked scan coins that
@@ -2342,20 +2876,36 @@ fn coinscan(node: &Node, p: &'static ChainParams, w: &[Watched]) -> Result<Scan,
     };
     let floor = state(node, p.key).and_then(|s| s["floor"].as_u64()).unwrap_or(0) as u32;
     // From the floor on, the blocks we read ourselves are what counts.
-    let todo: Vec<Found> = found.into_iter().filter(|c| c.height > 0 && c.height < floor && coin(node, p, &c.op).is_none()).take(SCAN_MAX_COINS).collect();
+    // One already here is looked at again while its block isn't settled and a second host could settle it; new ones first.
+    let hosts = if crate::arcborrow::is(p) { Vec::new() } else { one_per_host(node, p) };
+    let unsettled = |c: &Value| c["sp"].is_null() && backing_of(c) != Backing::Settled;
+    let mut todo: Vec<Found> = found.into_iter().filter(|c| c.height > 0 && c.height < floor && coin(node, p, &c.op).is_none_or(|k| hosts.len() >= 2 && unsettled(&k))).collect();
+    todo.sort_by_key(|c| coin(node, p, &c.op).is_some());
+    todo.truncate(SCAN_MAX_COINS);
     if todo.is_empty() {
         return Ok(Scan::Done(0));
     }
     // With lenders on several hosts, an older coin's block is the one most of them name there:
     // one lender per host is asked for every height at once (AGREE_BATCH hashes a call).
-    let named: BTreeMap<u32, Agreement> = if !crate::arcborrow::is(p) && lender_hosts(node, p) >= AGREE {
+    let named: BTreeMap<u32, Agreement> = if hosts.len() >= 2 {
         let heights: Vec<u32> = todo.iter().map(|c| c.height).collect::<BTreeSet<_>>().into_iter().collect();
-        named_at(node, p, &one_per_host(node, p), &heights)
+        named_at(node, p, &hosts, &heights)
     } else {
         BTreeMap::new()
     };
+    // The block that stands at its height doesn't have it: one kept here at that height is disputed, a new one isn't
+    // kept. (Another height than the one kept here is only the scanning lender's word, and says nothing of it.)
+    let dispute = |f: &Found| -> Result<(), String> {
+        let op = &f.op;
+        let Some(mut row) = coin(node, p, op).filter(|c| unsettled(c) && c["h"].as_u64() == Some(f.height as u64)) else { return Ok(()) };
+        row["w"] = json!("split");
+        node.app.store.write(|wr| wr.put(arcade_app::META, &k_c(p.key, op), row.to_string().as_bytes())).map_err(e)
+    };
     let mut checked: Vec<(&Found, Value)> = Vec::new();
     let mut blocks: HashMap<u32, Block> = HashMap::new();
+    // What the block at a height rests on, where that is more than one host's word: "headers" (tied to those followed
+    // here), "hosts" (named by AGREE of them); "split": they name different ones.
+    let mut backed_by: BTreeMap<u32, &str> = BTreeMap::new();
     for c in &todo {
         let Some(wt) = addrs.iter().find(|x| x.address == c.address) else { continue };
         if !blocks.contains_key(&c.height) {
@@ -2376,19 +2926,31 @@ fn coinscan(node: &Node, p: &'static ChainParams, w: &[Watched]) -> Result<Scan,
                 None => hash_at(node, p, Some(&lender), c.height)?,
             };
             let (b, h, _) = fetch_checked(node, p, &bh)?;
-            if h != c.height {
+            // Near the floor, the block must be the one its header goes back to.
+            if h != c.height || (floor - h <= WALK && stand(node, p, h, &bh) == Stand::No) {
+                dispute(c)?;
                 continue;
+            }
+            if floor - h <= WALK && stand(node, p, h, &bh) == Stand::Followed {
+                backed_by.insert(h, "headers");
+            } else {
+                if let Some(w) = named_backing(ag, &bh) {
+                    backed_by.insert(h, w);
+                }
             }
             blocks.insert(c.height, b);
         }
         let b = &blocks[&c.height];
-        let Some(tx) = b.txs.iter().find(|t| t.txid == c.op.txid) else { continue };
+        let Some(tx) = b.txs.iter().find(|t| t.txid == c.op.txid) else {
+            dispute(c)?;
+            continue;
+        };
         let Some(out) = tx.outputs.get(c.op.vout as usize) else { continue };
         if out.script_pubkey != wt.script || out.value != c.value {
             let _ = node.app.event("borrow", &format!("{}: a coin the lender named does not match its block {}", p.name, c.height));
             continue;
         }
-        checked.push((c, json!({"v": out.value, "s": hex::encode(&out.script_pubkey), "a": wt.address, "h": c.height, "cb": tx.is_coinbase(), "sp": null, "sh": null, "src": "scan"})));
+        checked.push((c, json!({"v": out.value, "s": hex::encode(&out.script_pubkey), "a": wt.address, "h": c.height, "cb": tx.is_coinbase(), "sp": null, "sh": null, "src": "scan", "w": backed_by.get(&c.height)})));
     }
     if checked.is_empty() {
         return Ok(Scan::Done(0));
@@ -2401,8 +2963,13 @@ fn coinscan(node: &Node, p: &'static ChainParams, w: &[Watched]) -> Result<Scan,
         if r(o).map(|v| v.is_null()).unwrap_or(true) {
             continue;
         }
+        // One already here may have been spent, or settled, meanwhile.
+        let had = coin(node, p, &c.op);
+        if had.as_ref().is_some_and(|h| !unsettled(h)) {
+            continue;
+        }
         node.app.store.write(|wr| wr.put(arcade_app::META, &k_c(p.key, &c.op), row.to_string().as_bytes())).map_err(e)?;
-        kept += 1;
+        kept += had.is_none() as usize;
     }
     Ok(Scan::Done(kept))
 }
@@ -2970,7 +3537,7 @@ pub fn status(node: &Node, key: &str) -> Option<Value> {
         if l["tip"].as_u64().is_some_and(|t| stalled(p.key, t, reference)) {
             l["behind"] = json!(true);
         }
-        if hosts.get(a).and_then(|h| named.get(h)).is_some_and(|x| !x.0) {
+        if hosts.get(a).and_then(|h| named_same(&named, a, h)) == Some(false) {
             l["disagreed"] = json!(true);
         }
         l["used"] = json!(used.contains(a));
@@ -3046,6 +3613,7 @@ pub fn status_all(node: &Node) -> Value {
             v["on"] = json!(chain_on(&c, p.key));
             v["installed"] = json!(installed.contains(p.key) || crate::arcsvc::runs(p) || (home && crate::homeinst::installed()));
             v["home"] = json!(home);
+            v["alone"] = json!(trusted_alone(node, p.key));
             v["lendable"] = json!(!node.cr_offerers(p.key).is_empty());
             v
         })
@@ -3104,18 +3672,19 @@ fn x_block(node: &Node, p: &'static ChainParams, id: &str) -> R {
             None => hash_at(node, p, None, h)?,
         }
     };
-    let (b, height, addr) = fetch_checked(node, p, &hash)?;
-    let ours = stored_header(node, p, height).map(|x| x.0);
+    // (A block that isn't on the chain followed here is shown too, as such.)
+    let (b, height, addr) = fetch_lent(node, p, &hash)?;
     let tip = tip_of(node, p.key);
     let next = call(node, &addr, p, json!([["getblockhash", [height + 1]]])).ok().and_then(|a| r(&a[0]).ok().and_then(|v| v.as_str().map(String::from)));
     let txs: Vec<Value> = b.txs.iter().take(500).map(|tx| json!({"txid": tx.txid.to_hex(), "coinbase": tx.is_coinbase(), "inputs": tx.inputs.len(), "outputs": tx.outputs.len(),
         "out": tx.outputs.iter().map(|o| o.value).sum::<u64>(), "size": tx.raw.len(), "inscription": false})).collect();
-    let best = ours.map(|x| x == hash).unwrap_or(true);
+    let stands = stand(node, p, height, &hash);
+    let best = stands != Stand::No;
     Ok(json!({"height": height, "hash": hash.to_hex(), "prev": b.header.prev.to_hex(), "next": next, "time": b.header.time, "bits": format!("{:08x}", b.header.bits),
               "nonce": b.header.nonce, "version": b.header.version, "merkle_root": b.header.merkle_root.to_hex(), "best": best,
               "confirmations": if best { tip.max(height).saturating_sub(height) + 1 } else { 0 }, "tx_count": b.txs.len(), "size": b.encode().len(),
               "txs": txs, "inscriptions": null, "unit": crate::explorer::unit(p), "borrowed_from": addr,
-              "checked": if crate::arcborrow::is(p) { "checked against the headers this arcade followed from block 0" } else if ours.is_some() { "hash, merkle root and work checked; matches our headers" } else { "hash, merkle root and work checked (older than our headers: in the best chain on the lender's word)" }}))
+              "checked": if crate::arcborrow::is(p) { "checked against the headers this arcade followed from block 0" } else if stands == Stand::Followed { "hash, merkle root and work checked; matches our headers" } else if !best { "hash, merkle root and work checked; not on the chain this arcade follows" } else { "hash, merkle root and work checked (older than our headers: in the best chain on the lender's word)" }}))
 }
 
 /// A transaction by txid from a lender: its txid recomputed, its block checked when confirmed.
@@ -3130,11 +3699,12 @@ fn x_tx(node: &Node, p: &'static ChainParams, id: &str) -> R {
     }
     let mut height = None;
     if let Some(bh) = v["blockhash"].as_str().and_then(|s| Hash256::from_hex(s).ok()) {
-        let (b, h, _) = fetch_checked(node, p, &bh)?;
+        let (b, h, _) = fetch_lent(node, p, &bh)?;
         if !b.txs.iter().any(|x| x.txid == txid) {
             return Err("the lender's block does not hold that transaction".into());
         }
-        height = Some(h);
+        // In a block that isn't on the chain followed here (or not yet): it waits.
+        height = (stand(node, p, h, &bh) != Stand::No).then_some(h);
     }
     // Inputs: previous transactions (txids checked), outputs: gettxout for spent or not.
     let mut calls: Vec<Value> = Vec::new();
@@ -3169,7 +3739,7 @@ fn x_tx(node: &Node, p: &'static ChainParams, id: &str) -> R {
     }).collect();
     let out: u64 = t.outputs.iter().map(|o| o.value).sum();
     let tip = tip_of(node, p.key);
-    Ok(json!({"txid": txid.to_hex(), "height": height, "confirmations": height.map(|h| tip.max(h).saturating_sub(h) + 1).or(v["confirmations"].as_u64().map(|c| c as u32)).unwrap_or(0),
+    Ok(json!({"txid": txid.to_hex(), "height": height, "confirmations": height.map(|h| tip.max(h).saturating_sub(h) + 1).unwrap_or(0),
               "coinbase": t.is_coinbase(), "size": t.raw.len(), "rbf": t.inputs.iter().any(|i| i.sequence < 0xffff_fffe),
               "fee": if t.is_coinbase() || inputs.iter().any(|i| i["value"].is_null()) { None } else { Some(total_in.saturating_sub(out)) }, "in": total_in, "out": out,
               "inputs": inputs, "outputs": outputs, "genesis": null, "unit": crate::explorer::unit(p), "borrowed_from": addr}))
@@ -3264,7 +3834,9 @@ pub fn state_text(key: &str) -> Option<String> {
 // mempool included), as borrowing does for this wallet's own older coins.
 
 /// Coins already checked against their blocks: (chain, coin) -> (value, script, height).
-static CHECKED: LazyLock<Mutex<HashMap<(String, OutPoint), (u64, Vec<u8>, u32)>>> = LazyLock::new(Default::default);
+static CHECKED: LazyLock<Mutex<HashMap<(String, OutPoint), CheckedCoin>>> = LazyLock::new(Default::default);
+/// (value, script, height, the id of the block it was found in)
+type CheckedCoin = (u64, Vec<u8>, u32, Hash256);
 const CHECKED_MAX: usize = 20_000;
 /// New coins one listunspent answer checks at most (each block height fetched and checked once).
 const RPC_MAX_COINS: usize = 500;
@@ -3407,7 +3979,7 @@ pub struct LentCoin {
     pub height: u32,
     pub address: String,
     pub script: Vec<u8>,
-    /// A coinbase output, and how many confirmations the lender counts for it (0 when it doesn't say).
+    /// A coinbase output (as the lender says), and its confirmations by the chain followed here.
     pub coinbase: bool,
     pub confirmations: u32,
 }
@@ -3441,17 +4013,22 @@ fn lender_coins_of(node: &Node, p: &'static ChainParams, addrs: &[String], keep_
     }
     let (lender, found) = scan_any(node, p, addrs, keep_zero)?;
     // Check the coins not checked before against their blocks (the largest first, when there are many).
-    let known = |c: &Found| CHECKED.lock().unwrap().contains_key(&(p.key.to_string(), c.op));
+    let known = |c: &Found| checked_here(node, p, &c.op).is_some();
     let mut fresh: Vec<&Found> = found.iter().filter(|c| c.height > 0 && !known(c)).collect();
     fresh.sort_by_key(|c| std::cmp::Reverse(c.value));
     fresh.truncate(RPC_MAX_COINS);
+    // The blocks this lender names for them, and which of those are on the chain followed here: a coin in another block
+    // is left out (one in a block that only just came is there a moment later).
+    let heights: Vec<u32> = fresh.iter().map(|c| c.height).collect::<BTreeSet<_>>().into_iter().collect();
+    let ids: Vec<(u32, Hash256)> = heights.iter().map(|h| hash_at(node, p, Some(&lender), *h).map(|id| (*h, id))).collect::<Result<_, _>>()?;
+    let ids: HashMap<u32, Hash256> = ids.iter().zip(stand_all(node, p, &ids)).filter(|(_, s)| *s != Stand::No).map(|(x, _)| *x).collect();
     let mut blocks: HashMap<u32, Block> = HashMap::new();
     for c in fresh {
+        let Some(bh) = ids.get(&c.height).copied() else { continue };
         if !blocks.contains_key(&c.height) {
             if blocks.len() >= 50 {
                 blocks.clear();
             }
-            let bh = hash_at(node, p, Some(&lender), c.height)?;
             let (b, h, _) = fetch_checked(node, p, &bh)?;
             if h != c.height {
                 continue;
@@ -3468,15 +4045,16 @@ fn lender_coins_of(node: &Node, p: &'static ChainParams, addrs: &[String], keep_
         if m.len() >= CHECKED_MAX {
             m.clear();
         }
-        m.insert((p.key.to_string(), c.op), (o.value, o.script_pubkey.clone(), c.height));
+        m.insert((p.key.to_string(), c.op), (o.value, o.script_pubkey.clone(), c.height, ids[&c.height]));
     }
     let spent = pool_spent(p.key);
     let checked: Vec<(&Found, u32)> = found
         .iter()
         .filter(|c| !spent.contains(&c.op))
-        .filter_map(|c| CHECKED.lock().unwrap().get(&(p.key.to_string(), c.op)).map(|x| (c, x.2)))
+        .filter_map(|c| checked_here(node, p, &c.op).map(|x| (c, x.2)))
         .collect();
     let mut out = Vec::new();
+    let tip = tip_of(node, p.key);
     // Unspent now (the lender's mempool included), in batches.
     for part in checked.chunks(200) {
         let calls: Vec<Value> = part.iter().map(|(c, _)| json!(["gettxout", [c.op.txid.to_hex(), c.op.vout, true]])).collect();
@@ -3485,7 +4063,8 @@ fn lender_coins_of(node: &Node, p: &'static ChainParams, addrs: &[String], keep_
             if r(o).map(|v| v.is_null()).unwrap_or(true) {
                 continue;
             }
-            let (coinbase, confirmations) = r(o).map(|v| (v["coinbase"] == true, v["confirmations"].as_u64().unwrap_or(0) as u32)).unwrap_or((false, 0));
+            let coinbase = r(o).map(|v| v["coinbase"] == true).unwrap_or(false);
+            let confirmations = (tip + 1).saturating_sub(*h);
             out.push(LentCoin { op: c.op, value: c.value, height: *h, address: c.address.clone(), script: scripts[&c.address].clone(), coinbase, confirmations });
         }
     }
@@ -3533,6 +4112,23 @@ pub fn own_coins(node: &Node, p: &'static ChainParams, script: &[u8]) -> Vec<Utx
     out
 }
 
+/// A coin found in its block before, while that block is still on the chain followed here.
+fn checked_here(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<CheckedCoin> {
+    CHECKED.lock().unwrap().get(&(p.key.to_string(), *op)).cloned().filter(|c| still_there(node, p, c.2, &c.3))
+}
+
+/// Whether a block that stood on the chain followed here does so still: another one at its height, or none any more
+/// (taken back in a reorg), says no.
+fn still_there(node: &Node, p: &ChainParams, height: u32, id: &Hash256) -> bool {
+    if crate::arcborrow::is(p) {
+        return crate::arcborrow::id_at(node, p, height as u64).is_none_or(|x| x == *id);
+    }
+    match header_id(node, p, height) {
+        Some(x) => x == *id,
+        None => height <= tip_of(node, p.key),
+    }
+}
+
 /// Lender coins into `out` (the coins followed here): each once, and a coinbase only once it is mature.
 fn merge_lent(out: &mut Vec<Utxo>, lent: Vec<LentCoin>, maturity: u32) {
     for c in lent {
@@ -3556,9 +4152,8 @@ pub fn checked_coin(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<(Vec<
     if let Some(o) = pool_txs(p).into_iter().find(|t| t.txid == op.txid).and_then(|t| t.outputs.get(op.vout as usize).cloned()) {
         return Some((o.script_pubkey, o.value, 0));
     }
-    let known = CHECKED.lock().unwrap().get(&(p.key.to_string(), *op)).cloned();
-    let (lender, script, value, height) = match known {
-        Some((value, script, height)) => (None, script, value, height),
+    let (lender, script, value, height) = match checked_here(node, p, op) {
+        Some((value, script, height, _)) => (None, script, value, height),
         None => {
             let (addr, a) = call_any(node, p, json!([["getrawtransaction", [op.txid.to_hex(), 1]]])).ok()?;
             let v = r(&a[0]).ok()?.clone();
@@ -3570,14 +4165,14 @@ pub fn checked_coin(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<(Vec<
             let height = match v["blockhash"].as_str().and_then(|s| Hash256::from_hex(s).ok()) {
                 Some(bh) => {
                     let (b, h, _) = fetch_checked(node, p, &bh).ok()?;
-                    if !b.txs.iter().any(|t| t.txid == op.txid) {
+                    if !b.txs.iter().any(|t| t.txid == op.txid) || stand(node, p, h, &bh) == Stand::No {
                         return None;
                     }
                     let mut m = CHECKED.lock().unwrap();
                     if m.len() >= CHECKED_MAX {
                         m.clear();
                     }
-                    m.insert((p.key.to_string(), *op), (o.value, o.script_pubkey.clone(), h));
+                    m.insert((p.key.to_string(), *op), (o.value, o.script_pubkey.clone(), h, bh));
                     h
                 }
                 None => 0,
@@ -3621,33 +4216,101 @@ pub fn unspent_of(node: &Node, p: &ChainParams, ops: &[OutPoint]) -> Result<Hash
     Ok(out)
 }
 
-/// Txids found in a checked block, by chain: (height).
-static MINED: LazyLock<Mutex<HashMap<(String, Hash256), u32>>> = LazyLock::new(Default::default);
+/// Txids found in a checked block, by chain: (height, the block's id).
+static MINED: LazyLock<Mutex<HashMap<(String, Hash256), (u32, Hash256)>>> = LazyLock::new(Default::default);
 
-/// How deep a transaction is on a borrowed chain, counted to the tip followed here: 0 while it waits or nobody knows
-/// it. The block a lender names is fetched and checked against our headers, and the transaction must be in it (one
-/// lender's word alone is not taken).
+/// The block a transaction is in, and how that block stands on the chain followed here (never `Stand::No`). A lender
+/// names the block; it is fetched and checked, the transaction must be in it, and the block must be ours.
+fn mined_at(node: &Node, p: &ChainParams, txid: &Hash256) -> Option<(u32, Hash256, Stand)> {
+    let k = (p.key.to_string(), *txid);
+    let known = MINED.lock().unwrap().get(&k).copied();
+    if let Some((h, id)) = known {
+        if still_there(node, p, h, &id) {
+            return Some((h, id, Stand::Followed));
+        }
+        MINED.lock().unwrap().remove(&k);
+    }
+    let (_, a) = call_any(node, p, json!([["getrawtransaction", [txid.to_hex(), 1]]])).ok()?;
+    let bh = r(&a[0]).ok().and_then(|v| v["blockhash"].as_str()).and_then(|s| Hash256::from_hex(s).ok())?;
+    let (b, h, _) = fetch_checked(node, p, &bh).ok()?;
+    if !b.txs.iter().any(|t| t.txid == *txid) {
+        return None;
+    }
+    let st = stand(node, p, h, &bh);
+    if matches!(st, Stand::Followed | Stand::Named) {
+        let mut m = MINED.lock().unwrap();
+        if m.len() >= 10_000 {
+            m.clear();
+        }
+        m.insert(k, (h, bh));
+    }
+    (st != Stand::No).then_some((h, bh, st))
+}
+
+/// How deep a transaction is on a borrowed chain, counted to the tip followed here: 0 while it waits, nobody knows it,
+/// or the block a lender names for it isn't on the chain followed here (one lender's word alone is not taken).
 pub fn depth(node: &Node, p: &ChainParams, txid: &Hash256) -> u32 {
-    let known = MINED.lock().unwrap().get(&(p.key.to_string(), *txid)).copied();
-    let h = match known {
-        Some(h) => h,
-        None => {
-            let Ok((_, a)) = call_any(node, p, json!([["getrawtransaction", [txid.to_hex(), 1]]])) else { return 0 };
-            let Some(bh) = r(&a[0]).ok().and_then(|v| v["blockhash"].as_str()).and_then(|s| Hash256::from_hex(s).ok()) else { return 0 };
-            match fetch_checked(node, p, &bh) {
-                Ok((b, h, _)) if b.txs.iter().any(|t| t.txid == *txid) => {
-                    let mut m = MINED.lock().unwrap();
-                    if m.len() >= 10_000 {
-                        m.clear();
-                    }
-                    m.insert((p.key.to_string(), *txid), h);
-                    h
-                }
-                _ => return 0,
+    match mined_at(node, p, txid) {
+        Some((h, _, Stand::Followed | Stand::Named)) => tip_of(node, p.key).max(h) - h + 1,
+        _ => 0,
+    }
+}
+
+/// [`depth`] as it counts for the other side's lock in a swap: [`money_depths`], and a lone lender only when let.
+pub fn money_depth(node: &Node, p: &ChainParams, txid: &Hash256) -> u32 {
+    match mined_at(node, p, txid) {
+        Some((h, _, Stand::Followed | Stand::Named)) => {
+            // One arcade's word alone counts only with this person's say (its card: `only_holder`), also when it was not
+            // the only one as the swap began.
+            let trusted = trusted_alone(node, p.key);
+            if !crate::arcborrow::is(p) && !may_rest(&answering(node, p), |l| lender_key(l).is_some_and(|k| trusted.contains(&k))) {
+                say_alone(node, p);
+                return 0;
+            }
+            money_depths(node, p, &[h]).get(&h).copied().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// Said at most once an hour a chain: why a swap's payment there isn't counted.
+fn say_alone(node: &Node, p: &ChainParams) {
+    static SAID: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+    let now = arcade_app::now();
+    let mut m = SAID.lock().unwrap();
+    if m.get(p.key).is_none_or(|t| now >= t + 3600) {
+        m.insert(p.key.to_string(), now);
+        drop(m);
+        let _ = node.app.event("borrow", &format!("{}: fewer than two arcades hold it now, so a swap's payment on it waits: for another arcade, for you to let the one there vouch alone (borrow.trust), or for {} installed here", p.name, p.name));
+    }
+}
+
+/// Blocks this deep or deeper aren't asked about one by one: lenders' answers a few blocks under their tips cover them.
+const ASK_BACKED: u32 = 12;
+
+/// Confirmations for money of the followed chain's blocks at these heights: only blocks that count ([`counted`]), and
+/// for a recent one above the floor, only when another lender host, where there is one, has it too ([`backed`]).
+pub fn money_depths(node: &Node, p: &ChainParams, heights: &[u32]) -> HashMap<u32, u32> {
+    let all: BTreeSet<u32> = heights.iter().copied().collect();
+    if crate::arcborrow::is(p) {
+        let tip = tip_of(node, p.key);
+        return all.into_iter().map(|h| (h, tip.max(h) - h + 1)).collect();
+    }
+    let mut out: HashMap<u32, u32> = all.into_iter().map(|h| (h, counted(node, p, h))).collect();
+    let floor = state(node, p.key).and_then(|s| s["floor"].as_u64()).unwrap_or(u64::MAX) as u32;
+    let ask: Vec<u32> = out.iter().filter(|(h, n)| **h > floor && **n > 0 && **n < ASK_BACKED).map(|(h, _)| *h).collect();
+    if !ask.is_empty() {
+        let hosts = one_per_host(node, p);
+        let named = if hosts.len() >= 2 { named_at(node, p, &hosts, &ask) } else { BTreeMap::new() };
+        let count = voices(hosts.iter().map(|x| x.1.as_str()));
+        for h in ask {
+            let n = out[&h];
+            if !header_id(node, p, h).is_some_and(|id| backed(named.get(&h), count, &id, n)) {
+                out.insert(h, 0);
             }
         }
-    };
-    tip_of(node, p.key).max(h).saturating_sub(h) + 1
+    }
+    out
 }
 
 /// The transaction sent from here, still waiting, that spends `op` on a borrowed chain.
@@ -3730,7 +4393,7 @@ pub fn prevout(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<(Vec<u8>, 
             return Some((s, v));
         }
     }
-    if let Some((v, s, _)) = CHECKED.lock().unwrap().get(&(p.key.to_string(), *op)).cloned() {
+    if let Some((v, s, ..)) = CHECKED.lock().unwrap().get(&(p.key.to_string(), *op)).cloned() {
         return Some((s, v));
     }
     let t = pool_txs(p).into_iter().find(|t| t.txid == op.txid).or_else(|| raw_tx(node, p, &op.txid).ok())?;
@@ -3774,8 +4437,10 @@ fn unspent(node: &Node, p: &'static ChainParams, tip: u32, minconf: &Value, maxc
     };
     if maxconf >= 1 && !addrs.is_empty() {
         let floor = state(node, p.key).and_then(|s| s["floor"].as_u64()).unwrap_or(u64::MAX) as u32;
-        for c in lender_coins(node, p, &addrs).map_err(|x| rpc_err(-1, x))? {
-            let conf = (tip.max(c.height) - c.height + 1) as u64;
+        let coins = lender_coins(node, p, &addrs).map_err(|x| rpc_err(-1, x))?;
+        let depths = money_depths(node, p, &coins.iter().map(|c| c.height).collect::<Vec<_>>());
+        for c in coins {
+            let conf = depths.get(&c.height).copied().unwrap_or(0) as u64;
             if conf >= minconf && conf <= maxconf {
                 // Every coin was found in its block; a block from the floor on is also on our own
                 // checked header chain (below it, that the block is in the best chain is the lender's word).
@@ -3867,6 +4532,63 @@ fn scan_any(node: &Node, p: &'static ChainParams, addrs: &[String], keep_zero: b
 #[cfg(test)]
 mod tests {
     use super::ready_top;
+
+    #[test]
+    fn money_rests_on_one_lender_only_when_let() {
+        let hosts = |v: &[&str]| v.iter().map(|l| (l.to_string(), format!("host of {l}"))).collect::<Vec<_>>();
+        let x_only = |l: &str| l == "x";
+        assert!(!super::may_rest(&hosts(&[]), |_| true), "nobody lends it now");
+        assert!(!super::may_rest(&hosts(&["x"]), |_| false), "nobody is trusted by default");
+        assert!(super::may_rest(&hosts(&["x"]), x_only));
+        assert!(!super::may_rest(&hosts(&["y"]), x_only), "that arcade only");
+        assert!(super::may_rest(&hosts(&["x", "y"]), |_| false), "two are compared instead");
+    }
+
+    #[test]
+    fn who_may_vouch_alone_is_this_persons_choice() {
+        let t = crate::sitesvc::tests::setup();
+        let k = "ab".repeat(32);
+        assert!(super::trusted_alone(&t.node, "doge").is_empty());
+        assert!(super::trust_alone(&t.node, "doge", "abab", true).is_err(), "a whole key only");
+        super::trust_alone(&t.node, "doge", &k, true).unwrap();
+        super::trust_alone(&t.node, "doge", &k.to_uppercase(), true).unwrap();
+        assert_eq!(super::trusted_alone(&t.node, "doge"), vec![k.clone()], "once");
+        assert!(super::trusted_alone(&t.node, "ltc").is_empty(), "for that chain only");
+        super::set(&t.node, Some("ltc"), false).unwrap();
+        assert_eq!(super::trusted_alone(&t.node, "doge").len(), 1, "the borrow switches leave it");
+        super::trust_alone(&t.node, "doge", &k, false).unwrap();
+        assert!(super::trusted_alone(&t.node, "doge").is_empty());
+    }
+
+    /// A block a lender names counts only on the headers followed here, and stops counting when they leave it.
+    #[test]
+    fn a_confirmation_is_on_the_headers_followed_here() {
+        use arcade_chain::{Block, Hash256, Header};
+        let t = crate::sitesvc::tests::setup();
+        let p = t.node.params;
+        let watch = std::collections::HashSet::new();
+        let block = |id: u8| Block { id: Hash256([id; 32]), header: Header::parse(&[0u8; 80]), auxpow: None, txs: vec![], sig: None, extra: vec![] };
+        super::clear(&t.node, p.key);
+        super::connect(&t.node, p, 10, &block(10), &watch, super::Add::Floor).unwrap();
+        super::connect(&t.node, p, 11, &block(11), &watch, super::Add::Next).unwrap();
+        super::connect(&t.node, p, 12, &block(12), &watch, super::Add::Next).unwrap();
+        assert!(super::not_another(&t.node, p, 11, &Hash256([11; 32])).is_ok());
+        assert!(super::not_another(&t.node, p, 11, &Hash256([99; 32])).is_err(), "a coin's block must be the one kept here");
+        assert!(super::not_another(&t.node, p, 13, &Hash256([99; 32])).is_ok(), "nothing kept there yet");
+        let tx = Hash256([77; 32]);
+        let named = |h: u32, id: u8| { super::MINED.lock().unwrap().insert((p.key.to_string(), tx), (h, Hash256([id; 32]))); };
+        named(11, 11);
+        assert_eq!(super::depth(&t.node, p, &tx), 2);
+        assert_eq!(super::money_depth(&t.node, p, &tx), 0, "no lender there now, so nobody vouches for a swap's payment");
+        named(11, 99);
+        assert_eq!(super::depth(&t.node, p, &tx), 0, "another block at that height");
+        named(5_000, 11);
+        assert_eq!(super::depth(&t.node, p, &tx), 0, "above the tip followed here");
+        named(12, 12);
+        assert_eq!(super::depth(&t.node, p, &tx), 1);
+        assert!(super::disconnect(&t.node, p).unwrap());
+        assert_eq!(super::depth(&t.node, p, &tx), 0, "a reorg takes the confirmation away");
+    }
 
     #[test]
     fn a_word_counts_only_while_the_headers_are_long_old() {
@@ -4028,7 +4750,7 @@ mod tests {
     fn a_host_naming_another_block_is_marked_until_it_agrees_again() {
         use super::{note_named, Agreement, ST};
         let (a, b) = (arcade_chain::Hash256::from_hex(&"11".repeat(32)).unwrap(), arcade_chain::Hash256::from_hex(&"22".repeat(32)).unwrap());
-        let ag = |x, y| Agreement { height: 5, at: 1, answers: vec![("h1".into(), a), ("h2".into(), x), ("h3".into(), y)] };
+        let ag = |x, y| Agreement { height: 5, at: 1, asked: 3, answers: vec![("h1".into(), a), ("h2".into(), x), ("h3".into(), y)], relayed: Vec::new() };
         note_named("test-named", &ag(a, b), a);
         let m = || ST.named.lock().unwrap().get("test-named").cloned().unwrap();
         assert_eq!(m()["h3"].0, false);
@@ -4036,6 +4758,25 @@ mod tests {
         // h3 names the agreed block again: used again.
         note_named("test-named", &ag(a, a), a);
         assert_eq!(m()["h3"].0, true);
+    }
+
+    #[test]
+    fn a_relayed_lender_that_lies_is_marked_alone() {
+        use super::{named_same, note_named, Agreement, RELAYED, ST};
+        let (a, b) = (arcade_chain::Hash256([1; 32]), arcade_chain::Hash256([2; 32]));
+        let said = |direct: Option<arcade_chain::Hash256>| {
+            let relayed = vec![("honest".to_string(), a), ("liar".to_string(), b)];
+            let answers = direct.map(|h| ("h1".to_string(), h)).into_iter().chain(relayed.iter().map(|x| (RELAYED.to_string(), x.1))).collect();
+            Agreement { height: 5, at: 1, asked: 1, answers, relayed }
+        };
+        let of = |key: &str, l: &str| named_same(ST.named.lock().unwrap().get(key).unwrap(), l, RELAYED);
+        note_named("test-relayed", &said(Some(a)), a);
+        assert_eq!((of("test-relayed", "honest"), of("test-relayed", "liar")), (Some(true), Some(false)));
+        // Nobody reached directly: neither is left out, whichever was picked.
+        for picked in [a, b] {
+            note_named("test-relayed-only", &said(None), picked);
+            assert!(of("test-relayed-only", "honest") != Some(false) && of("test-relayed-only", "liar") != Some(false));
+        }
     }
 
     #[test]
@@ -4087,7 +4828,7 @@ mod tests {
     }
 
     fn ag(height: u32, answers: &[(&str, u8)]) -> Agreement {
-        Agreement { height, at: 0, answers: answers.iter().map(|(h, n)| (bucket(h).unwrap(), hash(*n))).collect() }
+        Agreement { height, at: 0, asked: answers.len(), answers: answers.iter().map(|(h, n)| (bucket(h).unwrap(), hash(*n))).collect(), relayed: Vec::new() }
     }
 
     #[test]
@@ -4103,6 +4844,11 @@ mod tests {
         assert_eq!(bucket("2001:db8:1:2:ffff::9"), bucket("[2001:db8:1:2::5]:8421"));
         assert_eq!(bucket("[2001:db8:1:3::5]:8421"), bucket("[2001:db8:1:2::5]:8421"));
         assert_ne!(bucket("[2001:db8:2:2::5]:8421"), bucket("[2001:db8:1:2::5]:8421"));
+        // An address as a link has it, however long it is and whatever its port.
+        for ip in ["2001:db8:1:2:3:4:5:6", "2001:db8:1::4", "[2001:db8:1:9::1]"] {
+            assert_eq!(bucket(&crate::node::host_port(ip, Some(58_421))).as_deref(), Some("2001:db8:1::/48"), "{ip}");
+        }
+        assert_eq!(crate::node::host_port("::ffff:203.0.113.5", None), "203.0.113.5:0");
         // No address: not counted.
         assert_eq!(bucket(""), None);
         assert_eq!(bucket(":8421"), None);
@@ -4161,11 +4907,64 @@ mod tests {
     }
 
     #[test]
+    fn a_card_says_how_many_hold_a_chain() {
+        assert!(super::held_by("Dogecoin", "@leek", 1).starts_with("Only one arcade (@leek) holds Dogecoin"));
+        assert!(super::held_by("Dogecoin", "@leek", 3).starts_with("3 arcades hold Dogecoin right now, but they may all"));
+    }
+
+    #[test]
+    fn relayed_lenders_are_no_second_host() {
+        let t = crate::sitesvc::tests::setup();
+        let id = |n: u8| hex::encode([n; 32]);
+        let link = |n: u8, addr: &str| {
+            crate::node::link_add(&t.node.links, addr, &id(n), 1);
+        };
+        link(0xe0, "203.0.113.5:8421");
+        for (n, said) in [(0xe1, "198.51.100.7:0"), (0xe2, "192.0.2.9:0")] {
+            link(n, said);
+            crate::relaysvc::relayed_for_test(&id(n), &id(0xe0));
+        }
+        link(0xe3, "198.51.100.8:0");
+        let ls: Vec<String> = [0xe1, 0xe2, 0xe3].map(|n| crate::crvia::name(&id(n))).to_vec();
+        let hosts: Vec<String> = super::lender_host_list(&t.node, t.node.params, &ls).into_iter().map(|x| x.1).collect();
+        assert_eq!(hosts, [super::RELAYED, super::RELAYED, "198.51.100.0/24"], "whatever addresses the relay gave them");
+        // Beside a direct lender they add no host; with none reached directly they are one together.
+        let each = |ls: &[String]| super::one_each(super::lender_host_list(&t.node, t.node.params, ls));
+        assert_eq!(each(&ls), [(ls[2].clone(), "198.51.100.0/24".to_string())]);
+        assert_eq!(each(&ls[..2]), [(ls[0].clone(), super::RELAYED.to_string())]);
+        // An address counts where it is, also when one behind the relay says it is its own.
+        let p = t.node.params;
+        let offer = |n: u8, addr: &str, tip: u64| {
+            t.node.offers.lock().unwrap().insert(id(n), crate::node::Offer { addr: addr.into(), at: arcade_app::now(), cr: [(p.net.to_string(), tip)].into(), ..Default::default() });
+        };
+        offer(0xe4, "192.0.2.77:8421", 500);
+        offer(0xe1, "192.0.2.77:8421", 400);
+        offer(0xe2, "192.0.2.200:8421", 400);
+        let at = |a: &str| super::lender_host_list(&t.node, p, &[a.to_string()]).remove(0).1;
+        assert_eq!(at("192.0.2.77:8421"), "192.0.2.0/24", "a direct one offers it too");
+        assert_eq!(at("192.0.2.200:8421"), super::RELAYED, "only the relay's word so far");
+        super::ST.proved.lock().unwrap().insert("192.0.2.200:8421".into(), id(0xe2));
+        assert_eq!(at("192.0.2.200:8421"), "192.0.2.0/24", "it answered there");
+        let both = super::lender_host_list(&t.node, p, &[ls[1].clone(), "192.0.2.200:8421".to_string()]);
+        assert!(both.iter().all(|x| x.1 == "192.0.2.0/24"), "reached both ways: where it answered");
+        // What never answered is no second arcade for money.
+        let there = |a: &str| super::answering(&t.node, p).iter().any(|x| x.0 == a);
+        assert!(there("192.0.2.200:8421") && !there("192.0.2.77:8421"));
+        super::ST.proved.lock().unwrap().remove("192.0.2.200:8421");
+    }
+
+    #[test]
     fn a_far_ahead_tip_does_not_pick_the_height() {
-        // The second host's tip picks it, so one host claiming a far higher tip doesn't.
+        // More than half of the hosts must say they have it, so a few claiming a far higher tip don't move it.
         let tips = vec![("198.51.100.7".to_string(), 1_000_361), ("203.0.113.5".to_string(), 1_000_000), ("192.0.2.9".to_string(), 1_000_001)];
         assert_eq!(agree_height(&tips), Some(1_000_001 - FLOOR_DEPTH));
+        let far = |n: usize| (0..n).map(|i| (format!("far {i}"), 1_009_000)).chain((0..3).map(|i| (format!("here {i}"), 1_000_000))).collect::<Vec<_>>();
+        assert_eq!(agree_height(&far(2)), Some(1_000_000 - FLOOR_DEPTH), "two far ones beside three");
+        assert_eq!(agree_height(&far(3)), Some(1_000_000 - FLOOR_DEPTH), "nor as many as the others");
         assert_eq!(agree_height(&[]), None);
+        // Nor do some that name a block without a tip: two of four hosts are no majority.
+        let named: Vec<(String, Hash256)> = ["quiet 1", "quiet 2", "here 0", "here 1"].map(|h| (h.to_string(), hash(1))).to_vec();
+        assert_eq!(super::answered(&far(0)[..2], &named), 4);
         assert_eq!(agree_height(&[("203.0.113.5".to_string(), 3)]), Some(0));
     }
 
@@ -4308,6 +5107,165 @@ mod tests {
         }
         // Gaps up to MAX_GAP are still read block by block from our tip (no agreement asked).
         assert!(MAX_GAP >= 360 && FLOOR_DEPTH < MAX_GAP);
+    }
+
+    /// A block a lender names counts only as the block at its height on the chain followed here.
+    #[test]
+    fn a_block_counts_only_on_the_chain_followed_here() {
+        use arcade_chain::{Block, Hash256, Header, OutPoint};
+        let t = crate::sitesvc::tests::setup();
+        let p = super::by_key("doge").unwrap();
+        let block = |id: u8| Block { id: Hash256([id; 32]), header: Header::parse(&[0u8; 80]), auxpow: None, txs: vec![], sig: None, extra: vec![] };
+        let none = std::collections::HashSet::new();
+        assert_eq!(super::stand(&t.node, p, 100, &Hash256([1; 32])), Stand::OneHost, "nothing followed yet");
+        super::clear(&t.node, p.key);
+        super::connect(&t.node, p, 100, &block(1), &none, super::Add::Floor).unwrap();
+        super::connect(&t.node, p, 101, &block(2), &none, super::Add::Next).unwrap();
+        super::connect(&t.node, p, 102, &block(3), &none, super::Add::Next).unwrap();
+        let at = |h: u32, id: u8| super::stand(&t.node, p, h, &Hash256([id; 32]));
+        assert_eq!(at(101, 2), Stand::Followed);
+        assert_eq!(at(100, 1), Stand::Followed);
+        assert_eq!(at(101, 9), Stand::No, "another block at that height");
+        assert_eq!(at(102, 2), Stand::No, "our block, at a height that isn't its own");
+        assert_eq!(at(103, 9), Stand::No, "above the tip");
+        assert_eq!(at(99, 9), Stand::No, "under the floor, and no lender to read its header from");
+        // Counted to the tip, and to nothing while the chain shows red.
+        assert_eq!(super::counted(&t.node, p, 101), 2);
+        assert_eq!(super::counted(&t.node, p, 103), 0);
+        assert!(super::confirms(&t.node, p).is_ok());
+        let mut rec = super::trust_rec(&t.node, p.key);
+        trust_block(&mut rec, 102, true);
+        super::put_trust(&t.node, p.key, &rec);
+        assert_eq!(super::counted(&t.node, p, 101), 1, "the far easier block on top confirms nothing");
+        assert_eq!(super::counted(&t.node, p, 102), 0);
+        assert!(super::confirms(&t.node, p).is_err());
+        // A coin found in a block is known only while that block is ours.
+        let op = OutPoint { txid: Hash256([7; 32]), vout: 0 };
+        let k = (p.key.to_string(), op);
+        super::CHECKED.lock().unwrap().insert(k.clone(), (5, vec![1], 102, Hash256([3; 32])));
+        assert!(super::checked_here(&t.node, p, &op).is_some());
+        assert!(super::disconnect(&t.node, p).unwrap());
+        assert!(super::checked_here(&t.node, p, &op).is_none(), "its block was taken back");
+        super::connect(&t.node, p, 102, &block(4), &none, super::Add::Next).unwrap();
+        assert!(super::checked_here(&t.node, p, &op).is_none(), "another block is there now");
+        super::CHECKED.lock().unwrap().remove(&k);
+        super::clear(&t.node, p.key);
+    }
+
+    #[test]
+    fn deep_blocks_need_two_hosts() {
+        use arcade_chain::Hash256;
+        let id = Hash256([1; 32]);
+        let two = ag(60, &[("203.0.113.5:1", 1), ("192.0.2.9:1", 1)]);
+        let apart = ag(60, &[("203.0.113.5:1", 1), ("192.0.2.9:1", 2)]);
+        let other = ag(60, &[("203.0.113.5:1", 2), ("192.0.2.9:1", 2)]);
+        let alone = ag(60, &[("203.0.113.5:1", 1)]);
+        assert_eq!(super::stand_named(Some(&two), &two.answers[0].1), Stand::Named);
+        assert_eq!(super::stand_named(Some(&other), &two.answers[0].1), Stand::No);
+        assert_eq!(super::stand_named(Some(&apart), &two.answers[0].1), Stand::No);
+        assert_eq!(super::stand_named(Some(&alone), &two.answers[0].1), Stand::OneHost, "the other said nothing");
+        assert_eq!(super::stand_named(None, &id), Stand::OneHost);
+        // A new block: one lender host alone is enough where it is the only one.
+        let mine = two.answers[0].1;
+        assert!(super::backed(None, 1, &mine, 1));
+        assert!(super::backed(Some(&two), 2, &mine, 1));
+        assert!(!super::backed(Some(&alone), 2, &mine, 1));
+        assert!(super::backed(Some(&alone), 2, &mine, super::ALONE_EXTRA + 1));
+        assert!(!super::backed(Some(&other), 2, &mine, 50));
+    }
+
+    #[test]
+    fn an_old_coin_says_whose_word_it_rests_on() {
+        use super::Backing::{Disputed, OneWord, Settled};
+        let of = |w: Value| super::backing_of(&json!({"src": "scan", "w": w}));
+        assert_eq!((of(json!(null)), super::backing_of(&json!({"src": "scan"}))), (OneWord, OneWord));
+        assert_eq!((of(json!("headers")), of(json!("hosts")), of(json!("split"))), (Settled, Settled, Disputed));
+        assert_eq!(super::backing_of(&json!({"src": "block"})), Settled);
+    }
+
+    /// Lenders behind relays add nothing to what a direct one says, but what they say against it is heard.
+    #[test]
+    fn relayed_lenders_can_object_but_not_vouch() {
+        let r = super::RELAYED;
+        let list = |hosts: &[&str]| hosts.iter().enumerate().map(|(i, h)| (format!("l{i}"), h.to_string())).collect::<Vec<_>>();
+        let asked = |hosts: &[&str]| super::to_compare(list(hosts)).into_iter().map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(asked(&[r, "a", "a", r, "b", r, r]), ["a", "b", r, r, r]);
+        assert_eq!(asked(&[r, r]), [r, r], "all of them when nobody is reached directly");
+        for (hosts, n) in [(&["a", r][..], 1), (&["a", "b", r, r], 2), (&[r, r], 1), (&["a"], 1), (&[], 0)] {
+            assert_eq!(super::voices(hosts.iter().copied()), n, "{hosts:?}");
+        }
+        let said = |v: &[(&str, u8)]| super::Agreement { height: 60, at: 0, asked: v.len(), answers: v.iter().map(|(h, b)| (h.to_string(), arcade_chain::Hash256([*b; 32]))).collect(), relayed: Vec::new() };
+        let (mine, theirs) = (arcade_chain::Hash256([1; 32]), arcade_chain::Hash256([2; 32]));
+        let pk = said(&[("a", 1), (r, 1), (r, 1)]).pick(Some(mine)).unwrap();
+        assert_eq!((pk.hash, pk.hosts, pk.split), (mine, 1, false), "one host's word still");
+        let ag = said(&[("a", 1), (r, 2), (r, 2)]);
+        let pk = ag.pick(Some(theirs)).unwrap();
+        assert_eq!((pk.hash, pk.hosts, pk.split, pk.others), (mine, 1, true, 1), "never the relayed ones' block over a direct one's");
+        assert_eq!(super::stand_named(Some(&ag), &mine), Stand::No);
+        assert!(!super::backed(Some(&ag), 1, &mine, 50), "money waits");
+        let mut rec = json!({});
+        super::trust_compared(&mut rec, &pk, Some(mine), "Dogecoin", 1_000);
+        assert_eq!((rec["split_seen"].as_u64(), rec["split_money"].as_u64()), (Some(1_000), Some(1_000)));
+        assert_eq!(super::named_backing(Some(&ag), &mine), None, "an older coin there: one lender's word");
+        assert_eq!(super::named_backing(Some(&said(&[("a", 1), ("b", 2)])), &mine), Some("split"));
+        assert_eq!(super::named_backing(Some(&said(&[("a", 1), ("b", 1), (r, 2)])), &mine), Some("hosts"));
+        // Two direct ones outweigh them; the light still shows it.
+        let ag = said(&[("a", 1), ("b", 1), (r, 2)]);
+        assert!(super::backed(Some(&ag), 2, &mine, 1));
+        let mut rec = json!({});
+        super::trust_compared(&mut rec, &ag.pick(Some(mine)).unwrap(), Some(mine), "Dogecoin", 1_000);
+        assert_eq!((rec["split_seen"].as_u64(), rec["split_money"].as_u64()), (Some(1_000), None));
+        // Only relayed ones: any that differ are heard, not just the quickest.
+        assert_eq!(super::stand_named(Some(&said(&[(r, 1), (r, 2)])), &mine), Stand::No);
+        assert!(super::backed(Some(&said(&[(r, 1), (r, 1)])), 1, &mine, 1));
+        assert_eq!(super::agree_height(&[("a".into(), 1_000_000), (r.into(), 5)]), Some(1_000_000 - super::FLOOR_DEPTH), "nor do they move where it looks");
+    }
+
+    #[test]
+    fn unchecked_work_confirms_nothing() {
+        use arcade_chain::pow::U256;
+        let w = |n: u64| U256([n, 0, 0, 0]);
+        let min = w(1);
+        // As DigiByte: two blocks in five carry work checked here.
+        let usual: Vec<U256> = (0..200).map(|i| if i % 5 < 2 { w(1001) } else { min }).collect();
+        assert_eq!(super::proven_blocks(min, &usual, &[min; 50]), 0, "blocks of no checked work");
+        assert_eq!(super::proven_blocks(min, &usual, &[w(1001)]), 1);
+        assert_eq!(super::proven_blocks(min, &usual, &usual[..10]), 10, "never more than the blocks there are");
+        assert_eq!(super::proven_blocks(min, &usual[..50], &[w(1001)]), 0, "too few blocks to measure by");
+        assert_eq!(super::proven_blocks(min, &[min; 200], &[w(1001)]), 0, "nothing checked to measure by");
+    }
+
+    #[test]
+    fn a_red_chain_counts_less() {
+        let now = 10_000;
+        assert_eq!(super::counts_to(&json!({}), 50, now), Some(50));
+        assert_eq!(super::counts_to(&json!({"cheap_from": 40}), 50, now), Some(39));
+        assert_eq!(super::counts_to(&json!({"split_money": now - 1}), 50, now), None);
+        assert_eq!(super::counts_to(&json!({"split_money": now - RED_HOLD}), 50, now), Some(50));
+        // One lender that names another block doesn't stop payments the others confirm; a tie, a lone lender against
+        // another, or most hosts against the block kept here do.
+        let ask = |a: &[(&str, u8)], ours: Option<u8>| {
+            let ag = super::Agreement { height: 9, at: now, asked: a.len(), answers: a.iter().map(|(h, x)| (h.to_string(), Hash256([*x; 32]))).collect(), relayed: Vec::new() };
+            let ours = ours.map(|x| Hash256([x; 32]));
+            let mut rec = json!({});
+            super::trust_compared(&mut rec, &ag.pick(ours).unwrap(), ours, "Dogecoin", now);
+            assert_eq!(rec["split_seen"].as_u64(), Some(now), "shown in every case");
+            super::counts_to(&rec, 50, now)
+        };
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2)], Some(1)), Some(50));
+        assert_eq!(ask(&[("a", 1), ("x", 2)], Some(1)), None);
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2), ("y", 2)], Some(1)), None);
+        assert_eq!(ask(&[("a", 2), ("b", 2), ("x", 1)], Some(1)), None);
+        // Relayed lenders against it are one voice however many blocks they name, and none beside a host that says so too;
+        // two hosts are two, on one block or on two.
+        let r = super::RELAYED;
+        assert_eq!(ask(&[("a", 1), ("b", 1), (r, 2), (r, 3)], Some(1)), Some(50));
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2), (r, 2)], Some(1)), Some(50));
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2), (r, 3)], Some(1)), Some(50));
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2), ("y", 3)], Some(1)), None);
+        // An older coin's block, with none kept here: the same.
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2)], None), Some(50));
+        assert_eq!(ask(&[("a", 1), ("x", 2)], None), None);
     }
 
     #[test]

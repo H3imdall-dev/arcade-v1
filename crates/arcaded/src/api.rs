@@ -1009,7 +1009,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "inscribe.resume" => crate::inscqueue::resume_req(node, req),
         "wallet.requests" => Ok(crate::walletsvc::requests(node, s("page").as_deref())),
         "wallet.preview" => crate::walletsvc::preview(node, &s("id").ok_or("id required")?),
-        "wallet.approve" => crate::walletsvc::approve(node, &s("id").ok_or("id required")?),
+        "wallet.approve" => crate::walletsvc::approve(node, &s("id").ok_or("id required")?, &req["trust_alone"]),
         "wallet.deny" => crate::walletsvc::deny(node, &s("id").ok_or("id required")?),
         "apps.owner" => Ok(crate::walletsvc::owner_identity(node, &s("page").ok_or("page required")?)),
         "apps.owner_send" => crate::walletsvc::owner_send(node, &s("page").ok_or("page required")?, &req["request"]),
@@ -1848,6 +1848,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "share.make" => crate::v1copy::start_make(node.self_arc(), &s("key").ok_or("key required")?, &s("fam").ok_or("fam required (blocks, coins, ord, ...)")?),
         // Borrowed coins (crate::borrow)
         "borrow.status" => Ok(crate::borrow::status_all(node)),
+        "borrow.trust" => crate::borrow::trust_alone(node, &s("chain").ok_or("chain required")?, &s("node").ok_or("node required")?, req["on"].as_bool().ok_or("on required (true or false)")?),
         "borrow.set" => {
             let on = req["on"].as_bool().ok_or("on required (true or false)")?;
             crate::borrow::set(node, s("chain").as_deref(), on)

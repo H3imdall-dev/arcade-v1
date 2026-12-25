@@ -88,6 +88,30 @@
       box.focus();
     });
   }
+  // Only one arcade holds a swap's chain: install it (the safest), trust that arcade for it, or don't swap.
+  function holderCard(from, o) {
+    const title = o.arcades > 1 ? `${o.name} rests on one arcade's word` : `Only one arcade holds ${o.name}`;
+    cardState(title);
+    return new Promise((resolve) => {
+      const ov = document.createElement("div"); ov.className = "ov";
+      const box = document.createElement("div"); box.className = "box"; box.setAttribute("role", "alertdialog");
+      const h = document.createElement("h3"); h.textContent = title; box.append(h);
+      const say = (t, cls) => { const p = document.createElement("p"); p.textContent = t; if (cls) p.className = cls; box.append(p); return p; };
+      say(`${from} asks for a swap that uses ${o.name}.`);
+      say(o.note, "caution yellow");
+      if (o.node) say(`That arcade's key: ${o.node.slice(0, 16)}…${o.node.slice(-8)}. If you trust it, it may vouch alone for ${o.name} payments in your swaps until you take that back. Swaps still stop if another arcade disagrees with it.`);
+      else say("That arcade hasn't answered yet, so it can't be trusted now. Try again in a minute.");
+      const how = say(`To install it: open Chains in your arcade and pick ${o.name}. Then ask for this swap again.`); how.hidden = true;
+      const row = document.createElement("div"); row.className = "btns";
+      const done = (v) => { ov.remove(); cardState(null); resolve(v); };
+      const button = (t, fn, cls) => { const b = document.createElement("button"); b.textContent = t; if (cls) b.className = cls; b.onclick = fn; row.append(b); return b; };
+      const no = button("Don't swap", () => done("no"));
+      const tr = button("Trust this arcade", () => done("trust")); tr.disabled = !o.node;
+      button(`Install ${o.name}`, () => { how.hidden = false; tr.remove(); no.textContent = "Close"; no.focus(); }, "yes");
+      box.append(row); ov.append(box); document.body.append(ov);
+      no.focus();
+    });
+  }
   async function oneCard(fn) {
     if (busy) throw new Error("busy: this page already has a question open; ask again once it is answered");
     busy = true;
@@ -1311,12 +1335,20 @@
         const c = document.createElement("div"); c.className = "caution " + pv.caution.level; c.setAttribute("role", "alert"); c.textContent = pv.caution.note;
         lines.push(c);
       }
+      // A swap on a chain only one arcade holds: the person decides, before the swap's own card. Nothing is trusted
+      // unless they press Trust; Refuse is what the keyboard finds first.
+      const trust = [];
+      for (const o of pv.only_holder || []) {
+        const said = await holderCard(from, o);
+        if (said !== "trust") { await api("wallet.deny", { id: r.id }); return; }
+        trust.push({ chain: o.chain, node: o.node });
+      }
         const yes = await card("Approve this send?", lines, "Approve and send", "Refuse");
         // kind, to, units, fee and the outputs are the card the user just saw. The desktop
         // approves that exact transaction on the signer; a different one is refused. In a
         // browser the signer window has to approve it (the service cannot), so wait for that.
         if (!yes) { await api("wallet.deny", { id: r.id }); return; }
-        await approveSeen({ id: r.id, kind: pv.kind, to: pv.to, units: pv.units, fee: pv.fee, outputs: pv.outputs });
+        await approveSeen({ id: r.id, kind: pv.kind, to: pv.to, units: pv.units, fee: pv.fee, outputs: pv.outputs, ...(trust.length ? { trust_alone: trust } : {}) });
     } catch (_) { /* answered elsewhere */ }
     finally { showing = null; }
   }, 1500);
