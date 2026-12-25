@@ -306,7 +306,7 @@ fn vet(node: &Node, st: &mut St, origin: &str, member: &str, cred: Option<&Value
         && now < x
         && x <= now + 86400 + 3600
         && canonical(c).len() <= 400
-        && arcade_wallet::keys::verifymessage(a, s, arcade_wallet::keys::PEPECOIN_MAGIC, &cert_words(origin, a, x));
+        && arcade_wallet::keys::verifymessage(a, s, crate::siteid::ARCADE_MAGIC, &cert_words(origin, a, x));
     let _ = node;
     st.vetted.insert(key, (ok, now + if ok { 600 } else { 60 }));
     ok
@@ -396,7 +396,7 @@ fn my_player(node: &Node, st: &mut St) -> (String, Option<Value>) {
                     return (m.clone(), Some(c.clone()));
                 }
             }
-            let s = arcade_wallet::keys::signmessage(&sk, arcade_wallet::keys::PEPECOIN_MAGIC, &cert_words(&me, &address, x));
+            let s = arcade_wallet::keys::signmessage(&sk, crate::siteid::ARCADE_MAGIC, &cert_words(&me, &address, x));
             let c = json!({"a": address, "x": x, "s": s});
             st.my_cert = Some((address.clone(), c.clone()));
             (address, Some(c))
@@ -1265,12 +1265,20 @@ fn token() -> String {
 /// What a website user's browser signs to play through this arcade (Core signmessage with the
 /// address's key): the words, the expiry to send back in the cred, and this arcade's node id.
 pub fn cert(node: &Node, address: &str) -> Result<Value, String> {
-    if arcade_ledger::address::script_for_address(node.params, address).is_none() {
-        return Err(format!("{address} is not a {} address", node.params.name));
+    if !player_address_ok(address) {
+        return Err(format!("{address} is not a wallet address"));
     }
     let x = cert_expiry();
     let me = my_id(node);
     Ok(json!({"words": cert_words(&me, address, x), "expires": x, "node": me, "address": address}))
+}
+
+/// A player plays as their key: a p2pkh address in any chain's form, as @tags read it
+/// (hometag::key_hash). The home chain moved to ARCADE (HOMECHAIN.md phase 3) and wallets
+/// write it in their own form, so checking one chain's prefix refused them; the cert's
+/// signature is what proves the key (keys::verifymessage checks the key hash).
+fn player_address_ok(address: &str) -> bool {
+    arcade_ledger::address::decode_base58check(address.trim()).is_some_and(|(_, h)| h.len() == 20)
 }
 
 /// GET /realtime/hello: what a program signs to join as its address (the original's door).
@@ -1512,4 +1520,28 @@ pub fn status(node: &Node) -> Value {
         .collect();
     let known: usize = st.routes.values().map(|r| r.len()).sum();
     json!({"node": my_id(node), "rooms": rooms, "routes": known, "windows": st.sessions.len()})
+}
+
+#[cfg(test)]
+#[test]
+fn players_join_as_their_home_identity() {
+    use arcade_chain::params::{DOGECOIN_MAIN, PEPECOIN_TEST};
+    use arcade_wallet::keys::{p2pkh_address, signmessage, verifymessage};
+    let sk = secp256k1::SecretKey::from_slice(&[9u8; 32]).unwrap();
+    let pk = sk.public_key(secp256k1::SECP256K1);
+    let pep = p2pkh_address(&pk, PEPECOIN_TEST.p2pkh_version);
+    let doge = p2pkh_address(&pk, DOGECOIN_MAIN.p2pkh_version);
+    // Any chain's form of a key is a player: the coin chain's, another chain's, an ARCADE wallet's (version 23).
+    assert!(player_address_ok(&pep));
+    assert!(player_address_ok(&doge));
+    assert!(player_address_ok(&p2pkh_address(&pk, 23)));
+    assert!(!player_address_ok("not-an-address"));
+    assert!(!player_address_ok(&pep[..pep.len() - 1]));
+    // The cert signature checks the key, whatever chain's address carries it (an ARCADE address starts with A, version 23).
+    let arc = p2pkh_address(&pk, 23);
+    assert!(arc.starts_with('A'));
+    let words = cert_words("node", &arc, 1);
+    let sig = signmessage(&sk, crate::siteid::ARCADE_MAGIC, &words);
+    assert!(verifymessage(&arc, &sig, crate::siteid::ARCADE_MAGIC, &words));
+    assert!(!verifymessage(&arc, &sig, crate::siteid::ARCADE_MAGIC, &cert_words("other", &arc, 1)));
 }
