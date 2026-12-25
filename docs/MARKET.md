@@ -42,12 +42,19 @@ double-spend risk up to that line). A leg that is not plain coin always waits fo
     transactions.
 - **Spends:** claim `<sig> <secret> OP_1 <redeem>`; refund `<sig> OP_0 <redeem>` with nLockTime at or past
   the lock time and a non-final sequence. Both SIGHASH_ALL.
-- **Steps:** the taker makes the secret and locks first for 8 h. The lister checks that lock on the chain
-  and locks for 4 h. The taker claims the lister's lock (only while more than 2 h 20 min remain on it),
+- **Steps:** the taker makes the secret and locks first for 8 to 11 h (below). The lister checks that lock on
+  the chain (there as agreed, and not spent) and locks for 4 h. The taker claims the lister's lock (only while 2 h
+  remain on it, 2 h 30 min where a miner sets the time a refund opens by, and while it isn't spent),
   which puts the secret on that chain. The lister reads it and claims the taker's lock. If either side
   stops, each refunds after its own time.
-- **Why 8 h / 4 h:** a block may be stamped up to 2 h ahead on these chains, so shorter locks would let one
-  early block open both refunds. Don't shorten without redoing that arithmetic.
+- **How far apart the locks end:** the taker's refund opens at least 2 h after the lister's; 2 h more where a block's
+  own time decides (it may be stamped 2 h ahead: the Dogecoin family, not chains with median time past), and 1 h more
+  where the lister's chain goes by median time past (its refund opens about an hour late, and until then the taker can
+  still show the secret). A lister told of a shorter taker's lock ends its own sooner, and doesn't lock under 2 h 30 min.
+  Don't shorten without redoing that arithmetic.
+- **An inscribed coin in a lock** holds at least what the chain passes on in an ordinary output (546 sats on Bitcoin,
+  0.001 coin on the Dogecoin family, 5,460 units elsewhere): its claim pays it out whole. A smaller one is made up to
+  that when it is locked.
 - **Tokens in a lock:** a token send whose last output is the lock's address credits the lock. The claim or
   refund spends the lock's coin as input 0 (which makes the lock the sender) with a send payload and the
   receiver last. The other side counts a token lock only when its own ledger shows the amount at that

@@ -249,9 +249,21 @@ pub(crate) fn money_depth(node: &Node, p: &ChainParams, txid: &Hash256) -> u32 {
 /// never be seen as confirmed.
 fn confirmable(node: &Node, leg: &Value) -> Result<(), String> {
     match crate::chains::find(leg["chain"].as_str().unwrap_or("")) {
-        Some(p) => confirmable_on(node, p),
+        Some(p) => {
+            read_here(p, leg["kind"].as_str().unwrap_or(""), lent(p))?;
+            confirmable_on(node, p)
+        }
         None => Ok(()),
     }
+}
+/// A token leg needs its chain installed here (docs/MARKET.md): on a borrowed one, that a lock holds the tokens would rest
+/// on what another arcade says of its index, which nothing in the lock's own transaction shows. Asked where a swap
+/// starts; one already locked still claims and refunds.
+fn read_here(p: &ChainParams, kind: &str, lent: bool) -> Result<(), String> {
+    if lent && matches!(kind, "token" | "token20") {
+        return Err(format!("{} is borrowed here: a token swap needs it installed, so this arcade reads the tokens in a lock itself. Nothing was locked", p.name));
+    }
+    Ok(())
 }
 fn confirmable_on(node: &Node, p: &ChainParams) -> Result<(), String> {
     // A staked chain: each block's stake is checked here as it connects (arcade_chaindb::stake), which needs the chain
@@ -324,6 +336,54 @@ fn h256(v: &Value) -> Result<Hash256, String> {
 fn by_height(p: &ChainParams) -> bool {
     arcade_chain::params::ARCADE_CHAINS.iter().any(|(_, k)| *k == p.key)
 }
+/// Whether `p` holds a lock's refund back until its time (CHECKLOCKTIMEVERIFY). Where it doesn't, or this arcade can't say
+/// it does (Wojakcoin never does; Kotia's scripts aren't checked here), a refund can be mined at once: no swap starts.
+fn time_locks(p: &ChainParams) -> bool {
+    by_height(p) || p.block_rules.is_some_and(|r| (r.script_flags)(u32::MAX) & arcade_chain::params::SCRIPT_CHECKLOCKTIMEVERIFY != 0)
+}
+
+/// Whether `p` judges a lock's clock time by the median of the last blocks' times (BIP113), which runs about an hour
+/// behind. Elsewhere it is the block's own time, which its miner may set up to 2 hours ahead.
+fn median_time(node: &Node, p: &ChainParams) -> bool {
+    p.block_rules.is_some_and(|r| (r.script_flags)(tip_height(node, p)) & arcade_chain::params::SCRIPT_CHECKSEQUENCEVERIFY != 0)
+}
+
+/// An hour of a swap whose maker's lock runs 4 (less with a short test lock).
+fn hour() -> u32 {
+    maker_secs() / 4
+}
+
+/// How much longer the taker's lock must last than the maker's when both end by the clock: 2 hours to claim it in, 2 more
+/// where a miner can open the taker's refund that much early, and one where the maker's own refund opens late (until
+/// then the taker may still show the secret).
+fn lock_gap(get_median: bool, give_median: bool) -> u32 {
+    hour() * (2 + if get_median { 0 } else { 2 } + u32::from(give_median))
+}
+
+/// When the maker's lock ends: its usual time, or sooner to keep `gap` under the taker's (one from an arcade that locks
+/// for 8 hours whatever the chain). None when that would leave the taker too little time to claim it.
+fn maker_end(at: u32, taker_time: u32, gap: u32) -> Option<u32> {
+    let end = (at + maker_secs()).min(taker_time.saturating_sub(gap));
+    (end >= at + hour() * 5 / 2).then_some(end)
+}
+
+/// How long a taker locks for when both locks end by the clock: twice the maker's time, or more where the gap asks it,
+/// with 2 hours for its lock to be mined and told of.
+fn taker_secs(secs: u32, gap: u32) -> u32 {
+    (2 * secs).max(secs + gap + 2 * hour())
+}
+
+/// The least an inscribed coin in a lock may hold: under it the claim, which pays that coin out whole, is dust the
+/// network doesn't pass on, and only the refund's side could wait it out.
+fn least_inscribed(p: &ChainParams) -> u64 {
+    match p.key {
+        "btc" | "btctest" => 546,
+        _ if soft_dust(p) => POSTAGE,
+        // (A dust relay fee of 30,000 sat/kB: DigiByte, Litecoin, Junkcoin.)
+        _ => crate::coinsend::fee_policy(p).dust.max(5_460),
+    }
+}
+
 /// How many times the order's time a taker's lock lasts: 4 when a leg is on the ARCADE chain (see above), else 2.
 fn taker_factor(o: &Value) -> u32 {
     let h = |l: &Value| crate::chains::find(l["chain"].as_str().unwrap_or("")).is_some_and(by_height);
@@ -362,11 +422,14 @@ fn height_for(node: &Node, p: &ChainParams, secs: u32) -> u32 {
 /// sees it within a few blocks, so half of it is a wide margin that an honest swap always has; `secs` is this
 /// arcade's own lock time (the taker's constant, not the maker's word). Not claimed, nothing is lost: the taker's own
 /// lock refunds after its time.
-fn claim_time_left(by_height: bool, end: u32, at: u32, secs: u32, block_secs: u32) -> bool {
+///
+/// `early`: that chain's miners may open a refund up to 2 hours early ([`median_time`]), which half of 4 hours only just
+/// covers: an eighth more.
+fn claim_time_left(by_height: bool, early: bool, end: u32, at: u32, secs: u32, block_secs: u32) -> bool {
     if by_height {
         end > at + (secs / 2).div_ceil(block_secs.max(1)).max(3)
     } else {
-        end >= at + (secs / 2).max(120)
+        end >= at + (secs / 2 + if early { secs / 8 } else { 0 }).max(120)
     }
 }
 
@@ -690,12 +753,20 @@ fn spend_term(node: &Node, o: &Value, named: Option<&Value>) -> Result<Value, St
     Ok(Value::Object(out))
 }
 
+fn time_lock_ok(p: &ChainParams) -> Result<(), String> {
+    if time_locks(p) {
+        return Ok(());
+    }
+    Err(format!("{} can't be swapped: its rules don't hold a lock's refund back until its time, so one side could take both. Nothing was locked", p.name))
+}
+
 /// Whether a swap of `leg` may start. A coin or inscription lock holds the fee its swap names, on any chain. A token
 /// lock (a transfer note, a ledger token, DigiDollars) is still built around the fixed 0.01 coin, so it starts only
 /// where that is the chain's own size of fee ([`fixed_spend`]). Asked only where a swap starts (place, quote, take):
 /// a swap already locked still claims and refunds.
 pub(crate) fn fee_rule_ok(leg: &Value) -> Result<(), String> {
     let Some(p) = leg["chain"].as_str().and_then(crate::chains::find) else { return Ok(()) };
+    time_lock_ok(p)?;
     if fixed_spend(p) || matches!(leg["kind"].as_str(), Some("coin" | "ord")) {
         return Ok(());
     }
@@ -829,11 +900,28 @@ fn units(leg: &Value) -> u64 {
 /// lender, checked against its block; every keeper that answers must agree, crate::ordsend::locate).
 fn own_ord_coin(node: &Node, p: &'static ChainParams, pk: &PublicKey, id: &str) -> Result<Utxo, String> {
     let scripts: Vec<Vec<u8>> = crate::coinsend::key_scripts(p, pk).into_iter().map(|(_, s)| s).chain(std::iter::once(p2pkh_of(pk))).collect();
-    ord_coin_on(node, p, &scripts, id)
+    ord_coin_on(node, p, &scripts, id).map(|(coin, _)| coin)
 }
 
-/// Inscription `id`'s coin when it sits on one of `scripts` (this side's addresses, of any kind), at its first unit.
-fn ord_coin_on(node: &Node, p: &'static ChainParams, scripts: &[Vec<u8>], id: &str) -> Result<Utxo, String> {
+/// Whether the inscription `leg` gives is alone on its coin, asked before anybody locks: a lock takes the coin whole, and
+/// the other side would get every inscription on it. One not found here (yet) is left to the lock step, which refuses too.
+fn ord_alone(node: &Node, leg: &Value, o: Option<&Value>, account: &str) -> Result<(), String> {
+    if leg["kind"] != "ord" {
+        return Ok(());
+    }
+    let p = leg_ok(node, leg)?;
+    let Ok(key) = key_of(node, p, o, account) else { return Ok(()) };
+    let mut scripts: Vec<Vec<u8>> = pay_with(node, p, o, Some(account), &key).scripts.into_iter().map(|(_, s)| s).collect();
+    scripts.push(p2pkh_of(&key.1));
+    match ord_coin_on(node, p, &scripts, leg["asset"].as_str().unwrap_or("")) {
+        Ok((_, Some(why))) => Err(why),
+        _ => Ok(()),
+    }
+}
+
+/// Inscription `id`'s coin when it sits on one of `scripts` (this side's addresses, of any kind), at its first unit, and
+/// why it may not be given on its own (another inscription on the same coin: crate::ordsend::refused).
+fn ord_coin_on(node: &Node, p: &'static ChainParams, scripts: &[Vec<u8>], id: &str) -> Result<(Utxo, Option<String>), String> {
     if lent(p) {
         let mut held: Vec<Utxo> = Vec::new();
         for s in scripts {
@@ -849,11 +937,12 @@ fn ord_coin_on(node: &Node, p: &'static ChainParams, scripts: &[Vec<u8>], id: &s
         if answers.is_empty() {
             return Err(format!("no arcade keeping {}'s ord index answered: nothing is locked", p.name));
         }
-        let (op, _, off, _, _) = crate::ordsend::locate(&answers, id.trim().trim_start_matches('#'))?;
+        let (op, iid, off, on, _) = crate::ordsend::locate(&answers, id.trim().trim_start_matches('#'))?;
         if off != 0 {
             return Err("that inscription isn't at its coin's first unit".into());
         }
-        return held.into_iter().find(|u| u.outpoint == op).ok_or_else(|| "that inscription is not this wallet's".into());
+        let coin = held.into_iter().find(|u| u.outpoint == op).ok_or("that inscription is not this wallet's")?;
+        return Ok((coin, crate::ordsend::refused(&iid, off, &on)));
     }
     let (at, off) = arcade_ledger::ord::location(&node.chain, p, id).ok_or("no such inscription here")?;
     if off != 0 {
@@ -863,7 +952,9 @@ fn ord_coin_on(node: &Node, p: &'static ChainParams, scripts: &[Vec<u8>], id: &s
     if !scripts.contains(&coin.script) {
         return Err("that inscription is not this wallet's".into());
     }
-    Ok(Utxo { outpoint: at, value: coin.value, script: coin.script })
+    let iid = arcade_ledger::ord::resolve(&node.chain, p.chain_no, id.trim().trim_start_matches('#')).map(|b| arcade_ledger::ord::iid_str(&b)).unwrap_or_else(|| id.to_string());
+    let why = crate::ordsend::refused(&iid, off, &arcade_ledger::ord::on_coin(&node.chain, p, &at));
+    Ok((Utxo { outpoint: at, value: coin.value, script: coin.script }, why))
 }
 
 /// Where inscription `id` sits (its coin and offset) when it should be on `on`: this arcade's ord index, or, borrowed,
@@ -972,11 +1063,16 @@ fn lock_step(node: &Node, leg: &Value, spec: &Spec, st: &mut Value, o: Option<&V
             let w = pay();
             let mut scripts: Vec<Vec<u8>> = w.scripts.iter().map(|(_, s)| s.clone()).collect();
             scripts.push(p2pkh_of(&pk));
-            let coin = ord_coin_on(node, p, &scripts, leg["asset"].as_str().unwrap_or(""))?;
+            let (coin, shared) = ord_coin_on(node, p, &scripts, leg["asset"].as_str().unwrap_or(""))?;
+            if let Some(why) = shared {
+                return Err(why);
+            }
             // A coin that also holds dunes (Dogecoin): the lock, and then the other side, would take them with the
             // inscription, unsaid (review of PR 105, 2026-12-07; crate::ordsend::dunes_check). Not locked.
             crate::ordsend::dunes_check(node, p, &coin, false).map_err(|e| e.replace("; to send the inscription and its dunes together, give with_dunes: true", ": it is not locked for a swap"))?;
-            let value = coin.value;
+            // (A coin too small for its claim to be passed on is made up to the least that is: the inscription is at its
+            // first unit still.)
+            let value = coin.value.max(least_inscribed(p));
             let fee_coins: Vec<Utxo> = w.coins.into_iter().filter(|u| u.outpoint != coin.outpoint).collect();
             let tx = build_keys(node, p, &w.keys, vec![coin], fee_coins, vec![TxOutSpec { value, script: script.clone() }, TxOutSpec { value: spec.reserve, script: script.clone() }], &own)?;
             st["txid"] = json!(send(node, p, &tx)?);
@@ -1036,9 +1132,12 @@ fn dd_reserve(tx: &Tx, script: &[u8], dollars: usize) -> Option<(u32, u64)> {
 
 /// Whether a lock's transaction holds what taking the leg out of it needs: the lock at the output a claim spends, and
 /// beside the leg enough of the chain's coin to pay for that claim (an arcade's own lock always does: lock_step).
-fn lock_pays(kind: &str, units: u64, spec: &Spec, tx: &Tx, vout: usize, script: &[u8]) -> Result<(), String> {
+fn lock_pays(kind: &str, units: u64, least: u64, spec: &Spec, tx: &Tx, vout: usize, script: &[u8]) -> Result<(), String> {
     let at = |i: usize| tx.outputs.get(i).filter(|o| o.script_pubkey == script).map(|o| o.value);
     let here = at(vout).ok_or("that transaction doesn't pay the lock computed here")?;
+    if matches!(kind, "ord" | "token20") && here < least {
+        return Err(format!("the inscribed coin in the lock holds {here} units: under {least} its claim is never passed on"));
+    }
     let short = || Err("the lock doesn't hold enough to pay for taking it".to_string());
     match kind {
         "coin" if here < units.saturating_add(spec.fee) => Err("the lock holds less than agreed".into()),
@@ -1067,7 +1166,7 @@ fn seen(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Result<bool, Strin
     }
     let script = spec.script(kind)?;
     let vout = st["vout"].as_u64().unwrap_or(0) as usize;
-    lock_pays(kind, units(leg), spec, &tx, vout, &script)?;
+    lock_pays(kind, units(leg), least_inscribed(p), spec, &tx, vout, &script)?;
     match kind {
         "dd" => {
             let rec = arcade_ledger::digidollar::read(&tx).ok_or("not a DigiDollar transaction")?;
@@ -1260,6 +1359,7 @@ pub fn place(node: &Node, give: &Value, get_leg: &Value, opts: &Value) -> Result
     coin_leg_ok(give)?;
     coin_leg_ok(get_leg)?;
     pair_ok(node, give, get_leg)?;
+    ord_alone(node, give, opts["key"].is_object().then(|| json!({"own": {"keys": opts["key"]}})).as_ref(), &node.app.active_account())?;
     let id = arcade_mesh::random::hex(8);
     // The account placing it: its keys and coins run the order whichever account is active later.
     let mut o = json!({"id": id, "give": give, "get": get_leg, "status": "open", "created": arcade_app::now(), "node": node.id_hex(),
@@ -1562,6 +1662,10 @@ pub fn answer(node: &Node, peer: &str, q: &Value) -> Result<Value, String> {
             if spend.as_object().is_some_and(|m| !m.is_empty()) && q["spend"] != true {
                 return Err("this order locks on a chain where each lock holds the chain's own fee for its claim, which takes an arcade on v0.1.208 or later. Nothing was locked".into());
             }
+            // (Borrowed: asked when it was placed and again at the lock; a quote doesn't wait for other arcades.)
+            if !o["give"]["chain"].as_str().and_then(crate::chains::find).is_some_and(lent) {
+                ord_alone(node, &o["give"], Some(&o), &order_account(node, &o))?;
+            }
             hold(node, &mut o, peer, q["taker"].as_str().unwrap_or(""))?;
             put(node, "sorder", &o);
             pair_ok(node, &o["give"], &o["get"])?;
@@ -1647,6 +1751,8 @@ fn maker_begin(node: &Node, q: &Value) -> Result<Value, String> {
         return Err("that order is held for somebody else".into());
     }
     pair_ok(node, &o["give"], &o["get"])?;
+    fee_rule_ok(&o["give"])?;
+    fee_rule_ok(&o["get"])?;
     let sized = maker_form(node, &o["give"], &o["get"], q["sized"].as_bool())?;
     let taker_time = q["taker_time"].as_u64().ok_or("give the lock time")? as u32;
     if taker_time < now() + maker_secs() * 3 / 2 {
@@ -1684,12 +1790,20 @@ fn maker_begin(node: &Node, q: &Value) -> Result<Value, String> {
             return Err("that lock ends too soon".into());
         }
         s["maker_height"] = json!(height_for(node, gv, maker_secs()));
+    } else if !by_height(gp) {
+        // Both by the clock: the taker's refund must open well after this side's, however its chain's miners set their
+        // blocks' times.
+        let gap = lock_gap(median_time(node, gp), median_time(node, gv));
+        s["maker_time"] = json!(maker_end(now(), taker_time, gap).ok_or("that lock ends too soon")?);
     }
     let (tspec, _) = specs(&s)?;
     match seen(node, &o["get"], &tspec, &s["taker_lock"]) {
         Ok(true) => {}
         Ok(false) => return Err("wait: the taker's lock is not mined (or read) here yet".into()),
         Err(e) => return Err(e),
+    }
+    if lock_spend(node, &o["get"], &tspec, &s["taker_lock"])?.is_some() {
+        return Err("the taker's lock is spent already: nothing is locked against it".into());
     }
     o["status"] = json!("taken");
     put(node, "sorder", &o);
@@ -1755,6 +1869,7 @@ fn take_quoted(node: &Node, maker: &str, shown: Option<&Value>, quote: &Value) -
     if quote["sized"] == true && !sizes(gv, tip_height(node, gv) as u64 + 1) {
         return Err("the maker's ARCADE lock needs ARCADE rules version 7 (OP_SIZE), which this arcade doesn't see started yet: nothing was locked".into());
     }
+    ord_alone(node, &o["get"], None, &node.app.active_account())?;
     let secret: [u8; 32] = arcade_mesh::random::bytes();
     let id = hex::encode(Sha256::digest(secret));
     let secs = quote_secs(quote, 1)?;
@@ -1767,6 +1882,8 @@ fn take_quoted(node: &Node, maker: &str, shown: Option<&Value>, quote: &Value) -
     let gp = leg_ok(node, &o["get"])?;
     if by_height(gp) {
         s["taker_height"] = json!(height_for(node, gp, f * secs));
+    } else if !by_height(gv) {
+        s["taker_time"] = json!(now() + taker_secs(secs, lock_gap(median_time(node, gp), median_time(node, gv))));
     }
     put(node, "swap", &s);
     Ok(public(&s))
@@ -2072,11 +2189,15 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
                 mspec.time = a["maker_lock"]["time"].as_u64().unwrap_or(0) as u32;
                 let gv = leg_ok(node, &give)?;
                 s[if by_height(gv) { "maker_height" } else { "maker_time" }] = json!(mspec.time);
-                if !claim_time_left(by_height(gv), mspec.time, if by_height(gv) { tip_height(node, gv) } else { t }, maker_secs(), block_secs(node, gv)) {
+                if !claim_time_left(by_height(gv), !median_time(node, gv), mspec.time, if by_height(gv) { tip_height(node, gv) } else { t }, maker_secs(), block_secs(node, gv)) {
                     s["last"] = json!("the maker's lock ends too soon to claim safely: not claimed (this side's own lock refunds after its time)");
                     return Ok(());
                 }
                 match seen(node, &give, &mspec, &s["maker_lock"]) {
+                    // Spent already (its refund): the secret stays here, and this side's own lock refunds after its time.
+                    Ok(true) if matches!(lock_spend(node, &give, &mspec, &s["maker_lock"])?, Some((_, None))) => {
+                        s["last"] = json!("the maker took its lock back: not claimed (this side's own lock refunds after its time)");
+                    }
                     Ok(true) => {
                         let secret = hex::decode(s["secret"].as_str().unwrap_or("")).map_err(|_| "no secret")?;
                         send_claim(node, s, &give, &mspec, "maker_lock", &secret, None, mspec.fee)?;
@@ -2564,17 +2685,56 @@ mod account_tests {
     #[test]
     fn a_taker_claims_only_with_time_to_spare() {
         let (secs, at) = (4 * 3600, 1_000_000);
-        assert!(claim_time_left(false, at + 7200, at, secs, 150));
-        assert!(!claim_time_left(false, at + 7199, at, secs, 150));
-        assert!(!claim_time_left(false, at + 121, at, secs, 150), "2 minutes was enough before; not now");
-        assert!(claim_time_left(false, at + 120, at, 60, 150), "a short test lock: 120 s still the floor");
-        assert!(!claim_time_left(false, at + 119, at, 60, 150));
+        assert!(claim_time_left(false, false, at + 7200, at, secs, 150));
+        assert!(!claim_time_left(false, false, at + 7199, at, secs, 150));
+        assert!(!claim_time_left(false, false, at + 121, at, secs, 150), "2 minutes was enough before; not now");
+        assert!(claim_time_left(false, false, at + 120, at, 60, 150), "a short test lock: 120 s still the floor");
+        assert!(!claim_time_left(false, false, at + 119, at, 60, 150));
         // The ARCADE chain: 48 blocks of 150 s for 4 hours' half; 3 blocks at least.
-        assert!(claim_time_left(true, 1000 + 49, 1000, secs, 150));
-        assert!(!claim_time_left(true, 1000 + 48, 1000, secs, 150));
-        assert!(!claim_time_left(true, 1000 + 4, 1000, secs, 150), "3 blocks was enough before; not now");
-        assert!(claim_time_left(true, 1000 + 4, 1000, 300, 150));
-        assert!(!claim_time_left(true, 1000 + 3, 1000, 300, 150));
+        assert!(claim_time_left(true, false, 1000 + 49, 1000, secs, 150));
+        assert!(!claim_time_left(true, false, 1000 + 48, 1000, secs, 150));
+        assert!(!claim_time_left(true, false, 1000 + 4, 1000, secs, 150), "3 blocks was enough before; not now");
+        assert!(claim_time_left(true, false, 1000 + 4, 1000, 300, 150));
+        assert!(!claim_time_left(true, false, 1000 + 3, 1000, 300, 150));
+    }
+
+    /// On a chain whose miners set the time a refund opens by, 2 hours aren't enough: they may be 2 hours early.
+    #[test]
+    fn locks_leave_time_for_a_clock_set_ahead() {
+        let (h, at) = (3_600, 1_000_000);
+        assert!(claim_time_left(false, true, at + 9_000, at, 4 * h, 150) && !claim_time_left(false, true, at + 8_999, at, 4 * h, 150));
+        assert_eq!([lock_gap(false, false), lock_gap(false, true), lock_gap(true, true), lock_gap(true, false)], [4 * h, 5 * h, 3 * h, 2 * h]);
+        // A taker's own lock leaves the maker its whole time and the gap, with 2 hours to be mined and told of.
+        for gap in [2 * h, 3 * h, 4 * h, 5 * h] {
+            let t = at + taker_secs(4 * h, gap);
+            assert!(t >= at + 8 * h);
+            assert_eq!(maker_end(at + 2 * h, t, gap), Some(at + 6 * h));
+        }
+        // An older arcade's 8 hours, told of half an hour later: the maker's lock ends sooner instead.
+        assert_eq!(maker_end(at + h / 2, at + 8 * h, 4 * h), Some(at + 4 * h));
+        // What was taken before (6 hours left): the maker's refund would open as the taker's could.
+        assert_eq!(maker_end(at, at + 6 * h, 4 * h), None);
+        assert_eq!(taker_secs(24 * h, 5 * h), 48 * h, "a maker's longer time: twice that, as before");
+    }
+
+    #[test]
+    fn a_token_leg_needs_its_chain_installed() {
+        let p = crate::chains::find("doge").unwrap();
+        for kind in ["token", "token20"] {
+            assert!(read_here(p, kind, true).unwrap_err().contains("installed") && read_here(p, kind, false).is_ok());
+        }
+        assert!(read_here(p, "coin", true).is_ok() && read_here(p, "ord", true).is_ok());
+    }
+
+    #[test]
+    fn a_chain_without_time_locks_is_not_swapped() {
+        let of = |key: &str| fee_rule_ok(&json!({"chain": key, "kind": "coin"}));
+        for key in ["wjk", "kot"] {
+            assert!(of(key).unwrap_err().contains("can't be swapped"), "{key}");
+        }
+        for key in ["doge", "dogetest", "pep", "peptest", "flop", "shic", "lky", "bel", "jkc", "dgb", "dgbtest", "btc", "btctest", "ltc", "ltctest", "arctest"] {
+            assert!(of(key).is_ok(), "{key}: {:?}", of(key));
+        }
     }
 
     /// Holds belong to the asking arcade: never for a taker name of another, never stretched by asking again, a few per
@@ -3249,7 +3409,7 @@ mod address_kind_tests {
         let (lock, other) = (p2pkh(8), p2pkh(9));
         let spec = |reserve: u64| Spec { hash: [1; 32], claimer: vec![2; 33], refunder: vec![3; 33], time: 0, sized: false, fee: htlc::SPEND_FEE, dust: htlc::DUST, reserve };
         let t = |outs: &[(u64, &Vec<u8>)]| tx(&[(Hash256([7; 32]), 0)], &outs.iter().map(|(v, s)| (*v, (*s).clone())).collect::<Vec<_>>(), 0);
-        let ok = |kind: &str, vout: usize, outs: &[(u64, &Vec<u8>)]| lock_pays(kind, 1_000, &spec(RESERVE), &t(outs), vout, &lock).is_ok();
+        let ok = |kind: &str, vout: usize, outs: &[(u64, &Vec<u8>)]| lock_pays(kind, 1_000, 546, &spec(RESERVE), &t(outs), vout, &lock).is_ok();
         // Dollars: the reserve an arcade locks, whichever output it is; the largest is what a claim spends.
         assert!(ok("dd", 0, &[(0, &lock), (ddlock::RESERVE, &lock)]));
         assert!(!ok("dd", 0, &[(0, &lock), (21_000_000, &lock)]));
@@ -3268,8 +3428,14 @@ mod address_kind_tests {
             assert!(!ok(kind, 1, &[(POSTAGE, &lock), (RESERVE, &lock)]), "{kind}: another output named as the lock");
         }
         // A chain whose fee isn't fixed: an inscription lock holds the swap's own reserve.
-        assert!(lock_pays("ord", 1, &spec(4_000), &t(&[(546, &lock), (4_000, &lock)]), 0, &lock).is_ok());
-        assert!(lock_pays("ord", 1, &spec(4_000), &t(&[(546, &lock), (3_999, &lock)]), 0, &lock).is_err());
+        assert!(lock_pays("ord", 1, 546, &spec(4_000), &t(&[(546, &lock), (4_000, &lock)]), 0, &lock).is_ok());
+        assert!(lock_pays("ord", 1, 546, &spec(4_000), &t(&[(546, &lock), (3_999, &lock)]), 0, &lock).is_err());
+        // An inscribed coin whose claim the network wouldn't pass on.
+        for kind in ["ord", "token20"] {
+            assert!(lock_pays(kind, 1, 546, &spec(4_000), &t(&[(545, &lock), (RESERVE, &lock)]), 0, &lock).unwrap_err().contains("never passed on"));
+        }
+        let least = |k: &str| least_inscribed(crate::chains::find(k).unwrap());
+        assert_eq!([least("btc"), least("dgb"), least("jkc"), least("ltc"), least("doge"), least("pep")], [546, 5_460, 5_460, 5_460, 100_000, 100_000]);
         // A ledger token's coin, and a coin leg's fee.
         assert!(ok("token", 0, &[(LEDGER_COIN, &lock)]) && !ok("token", 0, &[(LEDGER_COIN - 1, &lock)]));
         assert!(ok("coin", 0, &[(1_000 + htlc::SPEND_FEE, &lock)]) && !ok("coin", 0, &[(1_000, &lock)]));
