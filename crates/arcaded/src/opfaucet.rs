@@ -366,6 +366,11 @@ pub fn answer(node: &Node, peer: &str, p: &'static ChainParams, addr: &str) -> R
     }
     // Built first, not sent: the fee is known, and the coins left must still cover what the operator keeps.
     let built = crate::coinsend::send(node, Some(p.key), addr, c.amount, None, None, true, false, &[])?;
+    // Nobody reads this payment's warning before it goes: one that says a coin couldn't be checked for an inscription, or
+    // that arcades disagree about it, isn't sent.
+    if unchecked(&built["caution"]) {
+        return Err(format!("this {} faucet can't pay right now: it couldn't check that its coins carry no inscription", p.name));
+    }
     let fee = built["fee"].as_u64().unwrap_or(0);
     let have = spendable_cached(node, p, true);
     if have < c.amount + fee + c.keep {
@@ -387,6 +392,11 @@ pub fn answer(node: &Node, peer: &str, p: &'static ChainParams, addr: &str) -> R
     let _ = write_log(node, p.key, &log);
     let _ = node.app.event("faucet", &format!("{} faucet: paid @{tag} {} {} at {addr} in {txid}", p.name, coins(c.amount), unit(p)));
     Ok(json!({"txid": txid, "amount": c.amount, "chain": p.key, "next": now + c.every, "tag": tag}))
+}
+
+/// Whether a send's caution is one its owner should read first (grey: not checked; red: arcades disagree).
+fn unchecked(caution: &Value) -> bool {
+    matches!(caution["level"].as_str(), Some("grey" | "red"))
 }
 
 fn next_text(at: u64, now: u64) -> String {
@@ -590,6 +600,14 @@ mod tests {
 
     fn cfg_hourly() -> Cfg {
         Cfg::of(&json!({"on": true, "amount": 100}))
+    }
+
+    #[test]
+    fn a_payment_nobody_could_check_is_not_sent() {
+        for (level, stop) in [("grey", true), ("red", true), ("yellow", false)] {
+            assert_eq!(unchecked(&json!({"level": level, "note": ""})), stop);
+        }
+        assert!(!unchecked(&Value::Null));
     }
 
     #[test]
