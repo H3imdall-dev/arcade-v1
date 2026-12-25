@@ -244,6 +244,10 @@ pub(crate) fn money_depth(node: &Node, p: &ChainParams, txid: &Hash256) -> u32 {
     let Some((_, h, _)) = node.chain.block_at(p, b).ok().flatten() else { return 0 };
     node.chain.money_depth(p).map(|m| m.at(h)).unwrap_or(0)
 }
+/// Whether a block that counts for money holds `txid`: what a refund needs before the swap says "refunded".
+fn held(node: &Node, p: &ChainParams, txid: &Hash256) -> bool {
+    money_depth(node, p, txid) >= p.lock_confirms()
+}
 /// A leg on a chain where nothing can confirm a lock (no checked work at its tip; a staked chain not installed in full
 /// here, or whose stake checks are not on yet) is refused before anything is locked: the other side's lock there could
 /// never be seen as confirmed.
@@ -251,7 +255,11 @@ fn confirmable(node: &Node, leg: &Value) -> Result<(), String> {
     match crate::chains::find(leg["chain"].as_str().unwrap_or("")) {
         Some(p) => {
             read_here(p, leg["kind"].as_str().unwrap_or(""), lent(p))?;
-            confirmable_on(node, p)
+            confirmable_on(node, p)?;
+            match behind(node, p) {
+                Some(why) => Err(format!("{why}: a swap there would be watched too late, so none starts until it has caught up. Nothing was locked")),
+                None => Ok(()),
+            }
         }
         None => Ok(()),
     }
@@ -284,6 +292,40 @@ fn confirmable_on(node: &Node, p: &ChainParams) -> Result<(), String> {
         return Err(format!("{}'s blocks here carry no work this arcade can check{why}: a lock on it can't be confirmed, so it can't be a swap leg", p.name));
     }
     Ok(())
+}
+/// How long after its newest block a chain's copy still counts as up to date for a swap (or 30 of its blocks, if those
+/// take longer).
+const FRESH_SECS: u64 = 3 * 3600;
+/// Blocks a copy may be short of its own best header for the same.
+const FRESH_BLOCKS: u32 = 6;
+
+/// The most a chain's newest block counts as old in a test (its made-up blocks have fixed times).
+#[cfg(test)]
+thread_local!(static TEST_AGE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// Why this arcade's copy of a chain (its own or a borrowed one) is behind, if it is. A swap's locks end by the clock,
+/// while its claims and refunds are seen on the copy: one that is behind may miss the other side's claim, and the secret
+/// in it, until the time to answer it is over.
+fn behind(node: &Node, p: &ChainParams) -> Option<String> {
+    let tip = tip_height(node, p);
+    let (best, time) = if lent(p) {
+        (tip, crate::borrow::header_time(node, p, tip))
+    } else {
+        let at = |id: Option<Hash256>| id.and_then(|id| node.chain.header(p.chain_no, &id).ok().flatten());
+        (at(node.chain.best_header(p.chain_no).ok().flatten()).map_or(tip, |r| r.height), at(node.chain.hash_at(p.chain_no, tip).ok().flatten()).map(|r| r.header.time))
+    };
+    let age = arcade_app::now().saturating_sub(time? as u64);
+    // The tests' chains were made long ago.
+    #[cfg(test)]
+    let age = age.min(TEST_AGE.get());
+    behind_by(p.name, tip, best, age, FRESH_SECS.max(30 * block_secs(node, p) as u64))
+}
+/// [`behind`] by the numbers: the copy's height and best header, how old its newest block is, and how old it may be.
+fn behind_by(name: &str, tip: u32, best: u32, age: u64, fresh: u64) -> Option<String> {
+    if best.saturating_sub(tip) > FRESH_BLOCKS {
+        return Some(format!("this arcade's copy of {name} is {} blocks behind", best - tip));
+    }
+    (age > fresh).then(|| format!("the newest {name} block here is {} hours old", age / 3600))
 }
 fn tx_of(node: &Node, p: &ChainParams, txid: &Hash256) -> Option<Tx> {
     // Borrowed: one sent from here and still waiting, else the lender's, checked against its txid.
@@ -1279,6 +1321,53 @@ fn spend(node: &Node, leg: &Value, spec: &Spec, st: &Value, secret: Option<&[u8]
 
 /// What spent the lock, in a block or waiting in the pool: its txid, and the secret if it is a claim (none: a
 /// refund). None while the lock is unspent.
+/// The secret in what other arcades name as spending a lock, when this arcade's copy of its chain is behind and shows
+/// the lock unspent. Only one with the lock's own hash is taken, so a wrong answer changes nothing, and the right one
+/// can only help: with it the other lock is claimed. Asked once a minute for each lock.
+fn told_secret(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Option<Vec<u8>> {
+    static ASKED: std::sync::Mutex<std::collections::BTreeMap<Hash256, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let p = leg_ok(node, leg).ok()?;
+    if lent(p) {
+        return None; // read from its lenders as it is (borrow::spender_of)
+    }
+    behind(node, p)?;
+    let op = OutPoint { txid: h256(&st["txid"]).ok()?, vout: st["vout"].as_u64().unwrap_or(0) as u32 };
+    {
+        let (mut asked, t) = (ASKED.lock().unwrap(), arcade_app::now());
+        asked.retain(|_, at| *at + 60 > t);
+        if asked.contains_key(&op.txid) {
+            return None;
+        }
+        asked.insert(op.txid, t);
+    }
+    crate::borrow::told_spenders(node, p, &op).iter().find_map(|t| secret_in(leg, spec, t, &op))
+}
+/// The secret a transaction spending the lock `op` shows, if it is the one the lock's hash is of.
+fn secret_in(leg: &Value, spec: &Spec, t: &Tx, op: &OutPoint) -> Option<Vec<u8>> {
+    t.inputs.iter().filter(|i| i.prevout == *op).find_map(|i| {
+        let items: Vec<Vec<u8>> = if leg["kind"] == "dd" { i.witness.clone() } else { htlc::secret_from_script_sig(&i.script_sig, &spec.htlc().redeem()).into_iter().collect() };
+        items.into_iter().find(|w| <[u8; 32]>::from(Sha256::digest(w)) == spec.hash)
+    })
+}
+
+/// The chains of a running swap whose copy here is [`behind`], while one of its locks is out: what its owner is told.
+fn behind_on(node: &Node, s: &Value) -> Vec<String> {
+    if settled(s) || !(s["maker_lock"]["txid"].is_string() || s["taker_lock"]["txid"].is_string()) {
+        return Vec::new();
+    }
+    [&s["order"]["give"], &s["order"]["get"]].into_iter().filter_map(|leg| behind(node, crate::chains::find(leg["chain"].as_str()?)?)).collect()
+}
+/// Told once for each swap while it lasts, in the arcade's event log (kind "swaps").
+fn behind_event(node: &Node, s: &Value) {
+    static TOLD: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let (id, why) = (s["id"].as_str().unwrap_or("").to_string(), behind_on(node, s));
+    if why.is_empty() {
+        TOLD.lock().unwrap().remove(&id);
+    } else if TOLD.lock().unwrap().insert(id) {
+        let _ = node.app.event("swaps", &format!("a running swap may need you: {}. Keep this arcade on and connected so it can claim or refund in time", why.join("; ")));
+    }
+}
+
 fn lock_spend(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Result<Option<(Hash256, Option<Vec<u8>>)>, String> {
     let p = leg_ok(node, leg)?;
     let txid = h256(&st["txid"])?;
@@ -1958,6 +2047,10 @@ pub fn swaps(node: &Node) -> Vec<Value> {
             let mut v = public(s);
             if !settled(s) {
                 v["progress"] = progress(node, s);
+                let why = behind_on(node, s);
+                if !why.is_empty() {
+                    v["behind"] = json!(why);
+                }
             }
             v
         })
@@ -1996,6 +2089,17 @@ pub(crate) fn open_for(node: &Node, account: &str) -> (usize, usize) {
 /// is in a block) or failed. "claiming" and "refunding" (sent, no block holds it yet) are not: the lock is still watched.
 fn settled(s: &Value) -> bool {
     matches!(s["step"].as_str(), Some("claimed" | "refunded" | "failed"))
+}
+
+/// A maker's "refunded" swap whose taker's lock has not ended yet. The block that holds the refund can still give way to
+/// one that holds the taker's claim; the secret that claim shows takes the taker's lock for as long as it stands. So the
+/// maker's lock is looked at until then (`step`: back to "refunding" when nothing spends it, a claim answered).
+fn still_watched(node: &Node, s: &Value) -> bool {
+    if s["role"] != "maker" || s["step"] != "refunded" || s["at"].as_u64().unwrap_or(0) + REWATCH_SECS < arcade_app::now() {
+        return false;
+    }
+    let (Ok((tspec, _)), Ok(p)) = (specs(s), leg_ok(node, &s["order"]["get"])) else { return false };
+    !ended(node, p, tspec.time)
 }
 
 /// How long a claim waits for a block before it is sent again paying more, where a payment can be replaced.
@@ -2062,7 +2166,14 @@ fn watch_claim(node: &Node, s: &mut Value, leg: &Value, spec: &Spec, lock: &str,
             false
         }
         Some((txid, None)) => {
-            if depth(node, p, txid) >= 1 {
+            // (The maker has nothing else to look after, so it waits until the block counts: one that gives way leaves the
+            // lock open to its claim again. The taker turns to its own lock at once.)
+            let mined = depth(node, p, txid) >= 1;
+            if mined && s["role"] == "maker" && !held(node, p, txid) {
+                s["last"] = json!("a block holds the other side's refund of its lock: watched until that block counts");
+                return Ok(());
+            }
+            if mined {
                 s["claim_lost"] = json!(true);
                 s["last"] = json!("the other side took its lock back before this side's claim got into a block");
                 s["step"] = json!(lost);
@@ -2135,7 +2246,7 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
                     s["refund_at"] = json!(arcade_app::now());
                     s["step"] = json!("refunding");
                 }
-                Some((txid, None)) if depth(node, gp, &txid) >= 1 => s["step"] = json!("refunded"),
+                Some((txid, None)) if held(node, gp, &txid) => s["step"] = json!("refunded"),
                 // The maker's claim got in ahead of the refund this side sent: the record says so, not "refunded".
                 Some((_, Some(_))) if s["step"] == "refunding" || s["claim_lost"] == true => {
                     s["step"] = json!("failed");
@@ -2236,7 +2347,8 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
         // yet, or mined by the taker); that claim shows the secret, and the taker's lock, which lasts longer, is still
         // there to claim with it. Until 2026-12 a swap was "refunded" the moment its refund was sent and never looked
         // at again: a taker whose late claim won kept both sides.
-        "locked" | "refunding" => match lock_spend(node, &give, &mspec, &s["maker_lock"])? {
+        // "refunded" is looked at too until the taker's lock ends (`still_watched`).
+        "locked" | "refunding" | "refunded" => match lock_spend(node, &give, &mspec, &s["maker_lock"])?.or_else(|| Some((Hash256::ZERO, Some(told_secret(node, &give, &mspec, &s["maker_lock"])?)))) {
             // The taker's lock is gone (its refund is in a block): nothing to claim with the secret any more.
             Some((txid, Some(_))) if s["claim_lost"] == true => {
                 if depth(node, leg_ok(node, &give)?, &txid) >= 1 {
@@ -2245,7 +2357,7 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
             }
             Some((_, Some(secret))) => send_claim(node, s, &get_leg, &tspec, "taker_lock", &secret, o, tspec.fee)?,
             // Spent without the secret: this side's refund. Waiting in the pool, it is sent again by relay().
-            Some((txid, None)) => s["step"] = json!(if depth(node, leg_ok(node, &give)?, &txid) >= 1 { "refunded" } else { "refunding" }),
+            Some((txid, None)) => s["step"] = json!(if held(node, leg_ok(node, &give)?, &txid) { "refunded" } else { "refunding" }),
             // Its time is up and nothing spends it (a refund that dropped out of the pool too): sent, or sent again.
             None if ended(node, leg_ok(node, &give)?, mspec.time) && resend_due(s) => {
                 let k = signer(node, leg_ok(node, &give)?, s, o)?;
@@ -2253,6 +2365,8 @@ fn step(node: &Node, s: &mut Value) -> Result<(), String> {
                 s["refund_at"] = json!(arcade_app::now());
                 s["step"] = json!("refunding");
             }
+            // The block that held its refund gave way.
+            None if s["step"] == "refunded" => s["step"] = json!("refunding"),
             None => {}
         },
         "claiming" => {
@@ -2278,16 +2392,17 @@ fn own_order(node: &Node, s: &Value) -> Option<Value> {
 /// One round: every swap still running takes its next step.
 fn tick(node: &Node) {
     for mut s in list(node, "swap") {
-        if settled(&s) {
+        if settled(&s) && !still_watched(node, &s) {
             continue;
         }
         let before = s.clone();
+        behind_event(node, &s);
         if let Err(e) = step(node, &mut s) {
             s["last"] = json!(e);
         }
         if s != before {
             put(node, "swap", &s);
-            if settled(&s) {
+            if settled(&s) && s["step"] != before["step"] {
                 done_event(node, &s);
             }
         }
@@ -2336,7 +2451,7 @@ fn rewatch(node: &Node) {
         // A refund spends this side's own lock, a claim the other side's.
         let leg = &s["order"][if (s["role"] == "taker") != claimed { "get" } else { "give" }];
         let (Ok(p), Ok(txid)) = (leg_ok(node, leg), h256(&s[if claimed { "claim_tx" } else { "refund_tx" }])) else { continue };
-        if depth(node, p, &txid) == 0 {
+        if if claimed { depth(node, p, &txid) == 0 } else { !held(node, p, &txid) } {
             s["step"] = json!(if claimed { "claiming" } else { "refunding" });
             put(node, "swap", &s);
         }
@@ -2510,6 +2625,52 @@ fn a_take_goes_ahead_only_on_the_terms_shown() {
 #[cfg(test)]
 mod own_key_tests {
     use super::*;
+
+    /// The secret is taken from a transaction another arcade names only when it is the one the lock's hash is of.
+    #[test]
+    fn a_told_secret_must_be_the_locks() {
+        use arcade_wallet::htlc;
+        let t = crate::sitesvc::tests::setup();
+        let (a, b) = (arcade_wallet::SecretKey::from_slice(&[1; 32]).unwrap(), arcade_wallet::SecretKey::from_slice(&[2; 32]).unwrap());
+        let pk = |k: &arcade_wallet::SecretKey| PublicKey::from_secret_key(SECP256K1, k).serialize().to_vec();
+        let secret = vec![9u8; 32];
+        let spec = Spec { hash: Sha256::digest(&secret).into(), claimer: pk(&a), refunder: pk(&b), time: 1_700_000_000, sized: true, fee: htlc::SPEND_FEE, dust: htlc::DUST, reserve: htlc::SPEND_FEE };
+        let lock = spec.htlc();
+        let op = OutPoint { txid: Hash256([7; 32]), vout: 1 };
+        let coin = [(op, 500_000_000u64)];
+        let outs = htlc::pay_out(&coin, &p2pkh_of(&PublicKey::from_secret_key(SECP256K1, &a)), htlc::SPEND_FEE).unwrap();
+        let claim = Tx::parse_with(&htlc::claim(t.p, &lock, &coin, outs.clone(), &secret, &a).unwrap(), &t.p.format).unwrap();
+        let leg = json!({"chain": t.p.key, "kind": "coin"});
+        assert_eq!(secret_in(&leg, &spec, &claim, &op), Some(secret));
+        let other = Spec { hash: [3; 32], claimer: pk(&a), refunder: pk(&b), ..spec };
+        assert_eq!(secret_in(&leg, &other, &claim, &op), None, "another lock's");
+        assert_eq!(secret_in(&leg, &other, &claim, &OutPoint { txid: op.txid, vout: 0 }), None, "another coin");
+        let refund = Tx::parse_with(&htlc::refund(t.p, &lock, &coin, outs, &b).unwrap(), &t.p.format).unwrap();
+        assert_eq!(secret_in(&leg, &other, &refund, &op), None, "a refund shows none");
+    }
+
+    /// A chain whose copy here is behind starts no swap; the copy that is up to date does.
+    #[test]
+    fn a_copy_that_is_behind_starts_no_swap() {
+        assert_eq!(behind_by("Dogecoin", 100, 106, 60, 10_800), None);
+        assert_eq!(behind_by("Dogecoin", 100, 107, 60, 10_800).unwrap(), "this arcade's copy of Dogecoin is 7 blocks behind");
+        assert_eq!(behind_by("Dogecoin", 100, 100, 10_800, 10_800), None);
+        assert_eq!(behind_by("Dogecoin", 100, 100, 18_000, 10_800).unwrap(), "the newest Dogecoin block here is 5 hours old");
+        let t = crate::sitesvc::tests::setup();
+        let (give, get_leg) = legs(&t);
+        TEST_AGE.set(u64::MAX);
+        let why = place(&t.node, &give, &get_leg, &Value::Null).unwrap_err();
+        assert!(why.contains("hours old") && why.contains("Nothing was locked"), "{why}");
+        // A running swap with a lock out says so; one with nothing out, or over, doesn't.
+        let mut s = json!({"id": "b1", "step": "locked", "role": "maker", "order": {"give": give, "get": get_leg}, "maker_lock": {"txid": "11"}, "taker_lock": {}});
+        assert_eq!(behind_on(&t.node, &s).len(), 2);
+        s["maker_lock"] = json!({});
+        assert!(behind_on(&t.node, &s).is_empty());
+        TEST_AGE.set(0);
+        s["maker_lock"] = json!({"txid": "11"});
+        assert!(behind_on(&t.node, &s).is_empty());
+        assert!(place(&t.node, &give, &get_leg, &Value::Null).is_ok());
+    }
 
     fn legs(t: &crate::sitesvc::tests::T) -> (Value, Value) {
         let k = t.p.key;
@@ -3095,6 +3256,40 @@ mod refund_watch_tests {
         step(&t.node, &mut s).unwrap();
         assert_eq!(s["step"], "refunded");
         assert!(settled(&s) && s["claim_tx"].is_null());
+    }
+
+    /// The block that held the maker's refund gives way to one that holds the taker's claim: answered, as long as the
+    /// taker's lock stands, without a restart; and said once in the event log.
+    #[test]
+    fn a_refund_whose_block_gives_way_is_watched_again() {
+        let t = setup();
+        let (mut s, b3, tsk) = ended_swap(&t);
+        s["at"] = json!(arcade_app::now());
+        put(&t.node, "swap", &s);
+        let id = s["id"].as_str().unwrap().to_string();
+        let kept = || get(&t.node, "swap", &id).unwrap();
+        tick(&t.node);
+        let refund = tx_of(&t.node, t.p, &h256(&kept()["refund_tx"]).unwrap()).unwrap();
+        mine(&t, &b3, vec![refund]);
+        tick(&t.node);
+        assert_eq!(kept()["step"], "refunded");
+        assert!(still_watched(&t.node, &kept()));
+        let said = || t.node.app.events_after(None, 2000).unwrap().iter().filter(|(_, e)| e.kind == "swaps").count();
+        tick(&t.node);
+        assert_eq!((kept()["step"].clone(), said()), (json!("refunded"), 1), "said once");
+        // Watched no longer once the taker's lock has ended, or a week on; a taker's own refund isn't.
+        for (k, v) in [("taker_time", json!(now() - 700)), ("at", json!(1)), ("role", json!("taker"))] {
+            let mut x = kept();
+            x[k] = v;
+            assert!(!still_watched(&t.node, &x), "{k}");
+        }
+        t.node.chain.disconnect_tip(t.p.chain_no).unwrap();
+        mine(&t, &b3, vec![taker_claim(&t, &s, &tsk)]);
+        tick(&t.node);
+        assert_eq!(kept()["step"], "claiming", "{}", kept());
+        mine_claim(&t, &kept());
+        tick(&t.node);
+        assert_eq!(kept()["step"], "claimed");
     }
 
     /// The loop's round takes a "refunding" swap on (it is not skipped as over), from the stored record.

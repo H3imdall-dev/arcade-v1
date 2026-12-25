@@ -415,6 +415,8 @@ stay in the daemon. The original's `/r/book/<id>` keeps its exact shape so pages
      (the taker's claim won over the refund) reads the secret off that claim and claims the taker's lock,
      which lasts longer. Check: a maker's refund sent, the taker's claim mined in its place, the maker
      ends at `claimed`.
+     A maker at `refunded` is looked at until the taker's lock ends: when the block that held its refund gives
+     way to one with the taker's claim, it is answered the same way.
    - One lock pair per fill: the lister's daemon accepts any amount from `min` to what is left, at the
      order's price or better, and keeps what is left across running fills, refunds and restarts.
 6. **Mesh market rooms (M).** `arcade-book`, presence, inbox and talk rooms in the original's form;
@@ -530,6 +532,11 @@ On test chains only, between two test arcades in a private network, from test ac
   and ord legs. Live: PEP for DGB, DD for PEP, SWPT (a test PRC-20) for DGB, an inscription for PEP; refunds
   of each side after its time, a token lock and a ledger-token lock each returned to their owner.
 - **One taker at a time:** an order is held for the taker who asked for its terms; a second is refused.
+- **A copy that is behind (2026-12-24).** Locks end by the clock, but claims are seen on this arcade's copy of the chain.
+  So no swap starts on a chain whose copy here is more than 6 blocks short of its headers, or whose newest block is over
+  3 hours (or 30 blocks) old. A running swap says so (`behind` in swap.list, and once in the event log), and while the
+  maker's lock looks unspent on such a copy, other arcades are asked what spends it: a secret is taken from their answer
+  only when the lock's own hash shows it is right.
 - **Swap fees per chain (2026-12-04; the claim's fee per chain since v0.1.208).** A coin lock holds the amount
   and the fee of its claim or refund, and the other side checks that amount, so one side alone can't make it
   smaller. Where 0.01 coin is the chain's own rate for a kB or less (the Dogecoin family, Kotia, DigiByte) and

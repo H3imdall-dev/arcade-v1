@@ -3673,6 +3673,15 @@ pub fn spender_of(node: &Node, p: &'static ChainParams, op: &OutPoint) -> Result
     Err(format!("{}:{} is spent at the lenders, but no arcade keeping {} shows its spender in a block yet", op.txid.to_hex(), op.vout, p.name))
 }
 
+/// Transactions other arcades name as spending `op`, each one read and really spending it, on any chain somebody lends:
+/// for a swap whose own copy of the chain is behind (crate::swaps). Not proof of anything in a block: only a secret that
+/// its hash shows to be right is taken from one.
+pub fn told_spenders(node: &Node, p: &'static ChainParams, op: &OutPoint) -> Vec<Tx> {
+    let q = json!({"chain": p.key, "txid": op.txid.to_hex(), "local": true});
+    let answers = crate::shares::ask_explorer_each(node, p, "", "explorer.tx", &q, 3, 6000);
+    spenders_named(&answers, op.vout).into_iter().take(3).filter_map(|id| raw_tx(node, p, &id).ok()).filter(|t| t.inputs.iter().any(|i| i.prevout == *op)).collect()
+}
+
 /// The spenders of output `vout` that explorer.tx answers name (`outputs[vout].spent_by.txid`), each once.
 fn spenders_named(answers: &[(Value, String)], vout: u32) -> Vec<Hash256> {
     let mut out: Vec<Hash256> = Vec::new();
