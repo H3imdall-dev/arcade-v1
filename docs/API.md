@@ -237,7 +237,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 
 | method | route | needs | params | what |
 |---|---|---|---|---|
-| `account.signin` | `/api/v1/account/signin` | local | tag, password, from?, paths? | Sign in with an existing Dogecoin Arcade account (@tag + password): its words come from the arcade that holds it (from, or any we know), sealed under the password, then its imported wallets and mailbox. The account becomes the active one. Its path scheme: paths when given, else found from the chains; paths_unknown when they can't tell yet. |
+| `account.signin` | `/api/v1/account/signin` | local | tag, password, paths? | Sign in with an account made on DogecoinArcade.com (@tag + password): its words come from app.dogecoinarcade.com, which hands them out sealed only for the right password (GET /signin/<tag>/salt, POST /signin/<tag>), then its imported wallets and mailbox. No other website is ever asked: an account made elsewhere comes with its 12 words (account.add). The account becomes the active one. Its path scheme: paths when given, else found from the chains; paths_unknown when they can't tell yet. |
 | `account.list` | `/api/v1/account/list` | read | — | Accounts on this arcade: its own wallet first, then signed-in accounts; which one is active. |
 | `account.switch` | `/api/v1/account/switch` | local | id | Use another account ("" = this arcade's own wallet): wallet, messages, groups and rooms follow it. |
 | `account.signout` | `/api/v1/account/signout` | local | id | Sign an account out of this arcade: its words, keys, messages and groups here are forgotten. |

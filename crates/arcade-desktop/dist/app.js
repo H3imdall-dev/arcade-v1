@@ -2033,7 +2033,7 @@ $("w-signin").addEventListener("click", async () => {
   const b = $("w-signin");
   b.disabled = true; msg($("w-msg"), "Finding the arcade that holds your account and opening it (this takes a few seconds)…");
   const run = async (paths) => {
-    const r = await api("account.signin", { tag: $("w-stag").value, password: $("w-spw").value, from: $("w-sfrom").value, paths });
+    const r = await api("account.signin", { tag: $("w-stag").value, password: $("w-spw").value, paths });
     $("w-spw").value = "";
     const im = r.imports || {}, mb = r.mailbox || {};
     const bits = [`signed in as @${r.account.tag} from ${r.account.from}`];

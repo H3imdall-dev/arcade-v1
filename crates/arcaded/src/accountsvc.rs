@@ -212,7 +212,8 @@ fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).user_agent("arcade/1.0").build()
 }
 
-/// Where a password account is asked for when the sign-in names no website: the one most were made on.
+/// The one website a password sign-in goes to. A password only opens accounts on the site they were made on (Martin
+/// 2026-12-09), so a password sign-in never goes to another address (Martin 2026-12-24). An account made elsewhere comes with its 12 words.
 const DEFAULT_HOST: &str = "app.dogecoinarcade.com";
 
 /// "https://host/" -> "host".
@@ -262,6 +263,14 @@ fn fetch_vault(node: &Node, tag: &str, password: &str, host: &str) -> Result<Val
 
 // ---------------- sign in ----------------
 
+/// Where a password sign-in goes: DEFAULT_HOST, whatever is named, or nowhere.
+fn password_host(from: Option<&str>) -> Result<String, String> {
+    match from.map(bare_host).filter(|h| !h.is_empty()) {
+        Some(h) if h != DEFAULT_HOST => Err(format!("a password signs in here only for accounts made on DogecoinArcade.com. For an account made on {h}, use its 12 words. Nothing was sent.")),
+        _ => Ok(DEFAULT_HOST.to_string()),
+    }
+}
+
 /// The path scheme and first home address of words opened by a password sign-in. The @tag's address must come from
 /// these words (m/44'/<coin>'/0'/0/0 on the account chain); both schemes are tried. On the account chain they give the
 /// same address (ARCADE, the test chains), so a match says the words are right but not which scheme the account uses:
@@ -291,14 +300,14 @@ fn signin_scheme(node: &Node, phrase: &str, tag: &str, said_address: &Value, pat
     Ok((scheme, addr0))
 }
 
-/// Sign in with @tag + password: bring the account here and make it the active one. `from`
-/// names the arcade that holds it (a host), or None to ask the arcades we know.
+/// Sign in with @tag + password: bring an account made on DEFAULT_HOST here and make it the active one. `from`: what an
+/// older window or a script may still name; any other website is refused before anything is sent.
 pub fn sign_in(node: &Node, tag: &str, password: &str, from: Option<&str>, paths: Option<arcade_app::Paths>) -> Result<Value, String> {
     let tag = tag.trim().trim_start_matches('@').to_lowercase();
     if tag.is_empty() || password.is_empty() {
         return Err("give the @tag and the password".into());
     }
-    let host = bare_host(from.unwrap_or(DEFAULT_HOST));
+    let host = password_host(from)?;
     let said = fetch_vault(node, &tag, password, &host)?;
     let phrase = String::from_utf8(open_sealed(&said["blob"], password)?).map_err(|_| "the vault did not hold words")?;
     let phrase = arcade_wallet::keys::check_phrase(&phrase).map_err(|e| format!("the vault's words don't check: {e}"))?;
@@ -434,6 +443,16 @@ mod tests {
     /// Password sign-in: the vault's words must give the @tag's address; which scheme the account uses comes from the
     /// chains or the caller, never the first match (both schemes give the same home address): nothing on the chains
     /// is paths_unknown, an @tag with no proofs is Shared, a stated scheme is taken.
+    #[test]
+    fn a_password_goes_to_no_other_website() {
+        for ok in [None, Some(""), Some(" "), Some("app.dogecoinarcade.com"), Some("https://App.DogecoinArcade.com/")] {
+            assert_eq!(super::password_host(ok).unwrap(), "app.dogecoinarcade.com", "{ok:?}");
+        }
+        for bad in ["arcade.example", "app.dogecoinarcade.com.b.example", "app.dogecoinarcade.com@b.example", "app.dogecoinarcade.com:444", "app.dogecoinarcade.com/x", "dogecoinarcade.com", "http://app.dogecoinarcade.com"] {
+            assert!(super::password_host(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn sign_in_finds_the_scheme_or_asks() {
         let t = crate::sitesvc::tests::setup();
