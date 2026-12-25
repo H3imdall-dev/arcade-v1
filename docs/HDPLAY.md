@@ -30,6 +30,7 @@ Ignored inscriptions change nothing.
 
 Every Doginal's reveal transaction carries a lock script that starts with a public key and `OP_CHECKSIGVERIFY`.
 Only that key's owner could have made the inscription. HDPlay calls its address (P2PKH) the **signer**.
+After it the script has only drops and `OP_TRUE`: any other script doesn't prove that the key signed, and has no signer.
 
 - Creator operations (deploy, series, update, offer, minters, owner, close) count only when the signer is the game's
   owner (or, where stated, one of its minters).

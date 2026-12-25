@@ -1327,6 +1327,17 @@ pub fn join_as(node: &Node, page: &str, game: &str, room: &str, who_as: Option<(
     Ok(json!({"token": tok, "online": true, "me": me, "members": members, "fast": false, "media": false}))
 }
 
+/// The sessions here that play as `member`, however their address is written ([`player_of`]).
+pub(crate) fn sessions_of(member: &str) -> Vec<String> {
+    let who = player_of(member);
+    rt().st.lock().unwrap().sessions.iter().filter(|(_, s)| player_of(&s.member) == who).map(|(t, _)| t.clone()).collect()
+}
+
+/// Whether `member` is this arcade's own player.
+pub(crate) fn is_own_player(node: &Node, member: &str) -> bool {
+    crate::msgsvc::sender_key(node).is_ok_and(|(a, _, _)| player_of(&a) == player_of(member))
+}
+
 /// Seat `member` in the room `full` for a new session; the token that session polls with.
 fn sit(node: &Node, st: &mut St, full: &str, member: &str, cred: Option<Value>) -> String {
     let l = st.locals.entry(full.to_string()).or_default();

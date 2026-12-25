@@ -5,6 +5,9 @@
 //! browser's own (the one that asked): so a browser can't name somebody else's address. `lc q {do: "relays"}` lists the
 //! relays checked here in the last RELAY_FOR, newest first, for browsers that can't reach an arcade themselves.
 //!
+//! A relay's address, its browser's own IP address, is given to every browser that asks for relays: say so before somebody
+//! turns relaying on.
+//!
 //! The relay never sees what passes: the browser behind it runs its own link handshake with the arcade inside the pipe
 //! (arcade-mesh Link::handshake_over), and the relay passes only to arcades whose operator has a registered @name.
 
@@ -31,6 +34,20 @@ struct Relay {
     ok: bool,
 }
 
+impl Relay {
+    /// One that answered is kept while it is listed; one that didn't only until it may ask again.
+    fn kept(&self) -> bool {
+        self.checked.elapsed() < if self.ok { RELAY_FOR } else { CHECK_EVERY }
+    }
+}
+
+/// Whether there is no place for another relay than those kept. One that couldn't be reached takes no relay's place
+/// (they have their own bound, for memory).
+fn full(r: &HashMap<String, Relay>, peer: &str) -> bool {
+    let ok = r.iter().filter(|(k, x)| x.ok && *k != peer).count();
+    ok >= MOST || (!r.contains_key(peer) && r.len() - ok >= 16 * MOST)
+}
+
 fn relays() -> std::sync::MutexGuard<'static, HashMap<String, Relay>> {
     static R: OnceLock<Mutex<HashMap<String, Relay>>> = OnceLock::new();
     R.get_or_init(Default::default).lock().unwrap()
@@ -49,20 +66,21 @@ pub fn offer(_node: &Node, peer: &str, ip: Option<IpAddr>, port: u64) -> Result<
         return Ok(json!({"reachable": false, "why": "your address isn't a public one, so other browsers can't reach it"}));
     }
     {
-        let r = relays();
+        let mut r = relays();
+        r.retain(|_, x| x.kept());
         if let Some(x) = r.get(peer) {
             if x.checked.elapsed() < CHECK_EVERY {
                 return Ok(json!({"reachable": x.ok, "addr": x.addr.to_string(), "again_in_s": (CHECK_EVERY - x.checked.elapsed()).as_secs()}));
             }
         }
-        if r.len() >= MOST && !r.contains_key(peer) {
+        if full(&r, peer) {
             return Err("this arcade keeps as many relays as it can right now".into());
         }
     }
     let addr = SocketAddr::new(ip, port);
     let ok = check(&addr, peer);
     let mut r = relays();
-    r.retain(|_, x| x.checked.elapsed() < RELAY_FOR);
+    r.retain(|_, x| x.kept());
     r.insert(peer.to_string(), Relay { addr, checked: Instant::now(), ok });
     Ok(if ok {
         json!({"reachable": true, "addr": addr.to_string(), "listed_for_s": RELAY_FOR.as_secs()})
@@ -103,6 +121,17 @@ mod tests {
         let mine = list("aa");
         assert!(!mine["relays"].as_array().unwrap().iter().any(|x| x["key"] == "aa"));
         relays().clear();
+    }
+
+    #[test]
+    fn failed_and_old_checks_take_no_relays_place() {
+        let now = Instant::now();
+        let r = |ok: bool, ago: Duration| Relay { addr: "203.0.113.5:8471".parse().unwrap(), checked: now.checked_sub(ago).unwrap_or(now), ok };
+        let mut m: HashMap<String, Relay> = (0..MOST * 2).map(|i| (format!("f{i}"), r(false, Duration::ZERO))).collect();
+        assert!(!full(&m, "new"));
+        m.extend((0..MOST).map(|i| (format!("k{i}"), r(true, Duration::ZERO))));
+        assert!(full(&m, "new") && !full(&m, "k1"), "one kept here may be checked again");
+        assert!(r(true, CHECK_EVERY * 2).kept() && !r(false, CHECK_EVERY * 2).kept() && !r(true, RELAY_FOR * 2).kept());
     }
 
     #[test]

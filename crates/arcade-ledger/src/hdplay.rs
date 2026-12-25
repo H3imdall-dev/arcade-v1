@@ -1879,29 +1879,32 @@ pub fn slot_saves(db: &ChainDb, p: &ChainParams, tag: &str, q: &Value, offset: u
 
 // ---------------------------------------------------------------- what came before this index
 
-/// Whether what came before this arcade kept this index is all in (the background [`fill`] is done).
+/// Whether this arcade has all there is of HDPlay here: the background [`fill`] is done and found no operation of a game from
+/// before this index ran. With one, openings, listings, offers, sales and fees of that time are missing here.
 pub fn filled(db: &ChainDb, c: u16) -> bool {
     db.store(c).read(|r| r.get(STATE, &state_key(c, b"fill"))).ok().flatten().as_deref() == Some(&b"done"[..])
 }
 
 /// Adds up to `most` inscriptions' worth of what came before this index ran (from the chain's first HDPlay block):
 /// candidate items still at their maker's address, and the ops that don't hang on moves (deploys, series, owner ops,
-/// saves), in number order. Not undo-logged: these blocks are long settled. Says whether it is done.
+/// saves), in number order. Not undo-logged: these blocks are long settled. Says whether it is done; [`filled`] says
+/// whether that is everything.
 pub fn fill(db: &ChainDb, p: &ChainParams, most: usize) -> Result<bool> {
     let c = p.chain_no;
     let Some(start) = from(p) else { return Ok(true) };
     let store = db.wstore(c)?;
     let fk = state_key(c, b"fill");
     let at = store.read(|r| r.get(STATE, &fk))?;
-    if at.as_deref() == Some(&b"done"[..]) {
+    if matches!(at.as_deref(), Some(b"done" | b"part")) {
         return Ok(true);
     }
-    // The place: (next number, end number). The end: the numbers there were when the fill began.
-    let (mut next, end) = match at.as_deref() {
-        Some(v) if v.len() == 16 => (u64::from_be_bytes(v[..8].try_into().unwrap()), u64::from_be_bytes(v[8..].try_into().unwrap())),
+    // The place: (next number, end number, whether an operation was found). The end: the numbers there were when the
+    // fill began.
+    let (mut next, end, mut ops) = match at.as_deref() {
+        Some(v) if v.len() == 17 => (u64::from_be_bytes(v[..8].try_into().unwrap()), u64::from_be_bytes(v[8..16].try_into().unwrap()), v[16] == 1),
         _ => {
             let end = crate::ord::count(db, c);
-            (first_number_at(db, c, start, end), end)
+            (first_number_at(db, c, start, end), end, false)
         }
     };
     let mut olds: Vec<Old> = Vec::new();
@@ -1911,6 +1914,7 @@ pub fn fill(db: &ChainDb, p: &ChainParams, most: usize) -> Result<bool> {
         next += 1;
     }
     let done = next >= end;
+    ops |= olds.iter().any(|o| matches!(o, Old::Op { body, .. } if serde_json::from_slice::<Value>(body).is_ok_and(|v| v["p"] == P)));
     store.write(|w| {
         let l = Logged::new(w);
         for o in &olds {
@@ -1928,9 +1932,9 @@ pub fn fill(db: &ChainDb, p: &ChainParams, most: usize) -> Result<bool> {
             }
         }
         if done {
-            w.put(STATE, &fk, b"done")
+            w.put(STATE, &fk, if ops { b"part" } else { b"done" })
         } else {
-            w.put(STATE, &fk, &[next.to_be_bytes(), end.to_be_bytes()].concat())
+            w.put(STATE, &fk, &[&next.to_be_bytes()[..], &end.to_be_bytes(), &[ops as u8]].concat())
         }
     })?;
     Ok(done)
@@ -2013,13 +2017,13 @@ mod tests {
         assert_eq!(doge(&json!(3)), Some(300_000_000));
         assert_eq!(doge(&json!("1.123456789")), None);
         assert_eq!(doge(&json!("x")), None);
-        assert!(tag_ok("dogecraft") && tag_ok("doge-craft2") && tag_ok("a"));
-        assert!(!tag_ok("-x") && !tag_ok("DogeCraft") && !tag_ok("") && !tag_ok(&"a".repeat(33)) && !tag_ok("doge craft"));
+        assert!(tag_ok("demogame") && tag_ok("demo-game2") && tag_ok("a"));
+        assert!(!tag_ok("-x") && !tag_ok("DemoGame") && !tag_ok("") && !tag_ok(&"a".repeat(33)) && !tag_ok("demo game"));
         assert_eq!(map_n("6505258.dogemap"), Some(6_505_258));
         assert_eq!(map_n("065.dogemap"), None);
     }
 
-    /// The same draw as the first Dogecraft index's character roll, and the game's CrateTables (these were drawn by
+    /// The same draw as the first DemoGame index's character roll, and the game's CrateTables (these were drawn by
     /// the game's own code, Sha256.js).
     #[test]
     fn the_roll_is_the_games() {

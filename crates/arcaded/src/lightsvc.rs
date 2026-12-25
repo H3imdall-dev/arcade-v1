@@ -313,7 +313,7 @@ fn question(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError> {
     let peer = link.peer_id.clone();
     let id = f.head["id"].clone();
     // (A room message has its own limit, realtime.rs's, per player.)
-    let free = f.head["ask"]["do"] == "rt.send";
+    let free = free_send(&f.head, f.blob.len(), LINK_NO.with(|c| c.get()));
     if !free && !take_turn(&peer) {
         if let Some(me) = lights().get_mut(&peer) {
             me.partial = None;
@@ -357,6 +357,13 @@ fn question(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError> {
         Ok(Answer::Bytes { ctype, bytes, more }) => answer_bytes(link, &peer, &id, &ctype, &bytes, more),
         Err(e) => answer(link, &id, Err(e)),
     }
+}
+
+/// Whether a question isn't counted against its link's allowance: a room message sent whole, with no bytes beside it,
+/// from a seat link `n` holds (that player's own limit counts it).
+fn free_send(head: &Value, blob: usize, n: u64) -> bool {
+    head["ask"]["do"] == "rt.send" && head["seq"].is_null() && blob == 0 && n != 0
+        && head["ask"]["token"].as_str().is_some_and(|t| seats().get(t).is_some_and(|s| s.0 == n))
 }
 
 /// Counts a question against its link's allowance: false when it is used up.
@@ -447,7 +454,7 @@ pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Ans
     }
     match ask["do"].as_str().unwrap_or("") {
         "chains" => Ok(Answer::Json(chains(node))),
-        d if d.starts_with("rt.") => rt(node, ask).map(Answer::Json),
+        d if d.starts_with("rt.") => rt(node, peer, ask).map(Answer::Json),
         "x" => {
             let cmd = ask["cmd"].as_str().unwrap_or("");
             if !crate::explorer::FORWARDABLE.contains(&cmd) {
@@ -604,18 +611,18 @@ thread_local! {
     static LINK_NO: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The seats of light links: token -> the link that took it.
-fn seats() -> std::sync::MutexGuard<'static, HashMap<String, u64>> {
-    static S: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// The seats of light links: token -> the link that took it, and the client at its end.
+fn seats() -> std::sync::MutexGuard<'static, HashMap<String, (u64, String)>> {
+    static S: OnceLock<Mutex<HashMap<String, (u64, String)>>> = OnceLock::new();
     S.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn seats_of(n: u64) -> Vec<String> {
-    seats().iter().filter(|(_, l)| **l == n).map(|(t, _)| t.clone()).collect()
+    seats().iter().filter(|(_, l)| l.0 == n).map(|(t, _)| t.clone()).collect()
 }
 
 fn has_seats(n: u64) -> bool {
-    seats().values().any(|l| *l == n)
+    seats().values().any(|l| l.0 == n)
 }
 
 /// A light link's seats, let go when it ends (the room hears them leave).
@@ -635,13 +642,13 @@ impl Drop for Seats<'_> {
 }
 
 /// A room question from the light link this thread serves.
-fn rt(node: &Node, ask: &Value) -> Result<Value, String> {
+fn rt(node: &Node, peer: &str, ask: &Value) -> Result<Value, String> {
     let n = LINK_NO.with(|c| c.get());
     if n == 0 {
         return Err("rooms are only over a light link".into());
     }
     let s = |k: &str| ask[k].as_str().unwrap_or("").to_string();
-    let mine = |tok: &str| seats().get(tok) == Some(&n);
+    let mine = |tok: &str| seats().get(tok).is_some_and(|s| s.0 == n);
     match ask["do"].as_str().unwrap_or("") {
         "rt.cert" => crate::realtime::cert(node, &s("address")),
         "rt.join" => {
@@ -656,6 +663,15 @@ fn rt(node: &Node, ask: &Value) -> Result<Value, String> {
             if member.is_empty() {
                 return Err("member required: an address with its cred, or a guest (\"guest-\" + 8 hex)".into());
             }
+            // A cert says who a player is, not which client is theirs: a player here already is only their own client's
+            // (another link of it may take over), and this arcade's own player is nobody's.
+            if crate::realtime::is_own_player(node, &member) {
+                return Err("that is this arcade's own player".into());
+            }
+            let held = crate::realtime::sessions_of(&member);
+            if held.iter().any(|t| seats().get(t).is_none_or(|s| s.1 != peer)) {
+                return Err("that player is in a room here already, from somewhere else".into());
+            }
             let cred = Some(ask["cred"].clone()).filter(|c| !c.is_null());
             let mut j = crate::realtime::join_as(node, &page, &s("game"), &s("room"), Some((member, cred)))?;
             let tok = j["token"].as_str().unwrap_or("").to_string();
@@ -663,7 +679,7 @@ fn rt(node: &Node, ask: &Value) -> Result<Value, String> {
                 crate::realtime::fast::want_fast(&tok);
                 j["fast"] = json!(true);
             }
-            seats().insert(tok, n);
+            seats().insert(tok, (n, peer.to_string()));
             Ok(j)
         }
         "rt.send" => {
@@ -727,7 +743,7 @@ fn fast_frame(node: &Node, h: &Value, n: u64, turns: &mut (f64, Instant)) {
     }
     turns.0 -= 1.0;
     let tok = h["token"].as_str().unwrap_or("");
-    if seats().get(tok) != Some(&n) {
+    if seats().get(tok).is_none_or(|s| s.0 != n) {
         return;
     }
     let to: Vec<String> = h["to"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).take(64).collect()).unwrap_or_default();
@@ -845,13 +861,23 @@ mod tests {
         // A member that isn't a guest needs a cred that vouches for it.
         assert!(as_link(node, na, pa, json!({"do": "rt.join", "page": "pg", "room": "r", "member": "notaguest"})).is_err());
         // Two links, two guests, one room: each sees the other.
-        let a = as_link(node, na, pa, json!({"do": "rt.join", "page": "pg", "game": "doge.craft", "room": "world-1", "member": "guest-0000000a", "fast": true})).unwrap();
+        let a = as_link(node, na, pa, json!({"do": "rt.join", "page": "pg", "game": "demo.game", "room": "world-1", "member": "guest-0000000a", "fast": true})).unwrap();
         let ta = a["token"].as_str().unwrap().to_string();
         assert_eq!((a["fast"].clone(), a["me"]["id"].clone(), a["me"]["guest"].clone()), (json!(true), json!("guest-0000000a"), json!(true)));
-        let b = as_link(node, nb, pb, json!({"do": "rt.join", "page": "pg", "game": "doge.craft", "room": "world-1", "member": "guest-0000000b", "fast": true})).unwrap();
+        let b = as_link(node, nb, pb, json!({"do": "rt.join", "page": "pg", "game": "demo.game", "room": "world-1", "member": "guest-0000000b", "fast": true})).unwrap();
         let tb = b["token"].as_str().unwrap().to_string();
         assert_eq!(b["members"].as_array().unwrap().len(), 2, "{}", b);
         assert!(events_of(na, &ta).iter().any(|e| e["type"] == "join" && e["member"]["id"] == "guest-0000000b"), "a hears b arrive");
+        // A seat somebody else's client holds isn't taken by naming its player; another link of the same client is let.
+        assert!(as_link(node, nb, pb, json!({"do": "rt.join", "page": "pg", "room": "elsewhere", "member": "guest-0000000a"})).unwrap_err().contains("from somewhere else"));
+        let again = as_link(node, 900_003, pa, json!({"do": "rt.join", "page": "pg", "room": "elsewhere", "member": "guest-0000000a"})).unwrap();
+        as_link(node, 900_003, pa, json!({"do": "rt.leave", "token": again["token"]})).unwrap();
+        // Only a whole message from a seat of this link is free of the link's allowance.
+        let say = |tok: &str| json!({"ask": {"do": "rt.send", "token": tok, "data": "x"}});
+        let mut sliced = say(&ta);
+        sliced["seq"] = json!(0);
+        assert!(free_send(&say(&ta), 0, na) && !free_send(&say(&ta), 1, na) && !free_send(&sliced, 0, na));
+        assert!(!free_send(&say(&tb), 0, na) && !free_send(&say("made-up"), 0, na) && !free_send(&json!({"ask": {"do": "x"}}), 0, na));
         // A token works only on the link that took it.
         assert_eq!(as_link(node, na, pa, json!({"do": "rt.send", "token": tb, "data": "x"})).unwrap_err(), "join the room first");
         assert_eq!(as_link(node, na, pa, json!({"do": "rt.lanes", "token": tb})).unwrap_err(), "join the room first");

@@ -272,46 +272,46 @@ fn a_game_deploys_tests_goes_live_and_trades() {
 
     // ---- deploys that don't count
     let deploy = |list: Vec<Value>, test: bool| {
-        json!({"p": "hdplay", "op": "deploy", "tag": "dogecraft", "v": 1, "name": "DogeCraft", "fee_bps": 100, "fee_min": "0.01",
+        json!({"p": "hdplay", "op": "deploy", "tag": "demogame", "v": 1, "name": "DemoGame", "fee_bps": 100, "fee_min": "0.01",
                "saves": {"on": "dogemap", "from": 0, "max": 102400}, "test": test, "series": {"kinds": kinds(), "items": list}})
     };
     let mut nine = entries(&items[..9], "supply", 1);
     nine.push(json!({"id": gift, "kind": "supply"}));
     nine.push(json!({"id": theirs, "kind": "supply"}));
     ch.json(deploy(nine, true), &creator);
-    assert!(ch.game("dogecraft").is_null(), "nine items of its own: ignored, the tag stays free");
+    assert!(ch.game("demogame").is_null(), "nine items of its own: ignored, the tag stays free");
     ch.json(deploy(entries(&items[..10], "supply", 1), true), &stranger);
-    assert!(ch.game("dogecraft").is_null(), "someone else's items: ignored");
+    assert!(ch.game("demogame").is_null(), "someone else's items: ignored");
     let mut bad = deploy(entries(&items[..10], "supply", 1), true);
     bad["v"] = json!(2);
     ch.json(bad, &creator);
-    assert!(ch.game("dogecraft").is_null(), "an unknown version: ignored");
+    assert!(ch.game("demogame").is_null(), "an unknown version: ignored");
     for name in [Value::Null, json!(""), json!("   "), json!("x".repeat(65)), json!(7)] {
         let mut bad = deploy(entries(&items[..10], "supply", 1), true);
         bad["name"] = name.clone();
         ch.json(bad, &creator);
-        assert!(ch.game("dogecraft").is_null(), "no name ({name}): ignored");
+        assert!(ch.game("demogame").is_null(), "no name ({name}): ignored");
     }
 
     // ---- the test deploy: ten supply crates
     let (deploy_id, _) = ch.json(deploy(entries(&items[..10], "supply", 1), true), &creator);
-    let g = ch.game("dogecraft");
+    let g = ch.game("demogame");
     assert_eq!((g["id"].as_str(), g["owner"].as_str(), g["test"].as_bool(), g["live"].as_bool()), (Some(deploy_id.as_str()), Some(c_addr.as_str()), Some(true), Some(true)), "{g}");
     assert_eq!((g["fee_bps"].as_u64(), g["fee_min"].as_u64(), g["pay_to"].as_str(), g["saves"]["max"].as_u64()), (Some(100), Some(1_000_000), Some(c_addr.as_str()), Some(102_400)));
     assert!(g["lapses_at"].is_u64());
     assert_eq!(hd::games(&ch.db, p).len(), 1);
     // A later deploy of the tag counts for nothing.
     let others = ch.pictures(&stranger, 10, 1);
-    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "dogecraft", "v": 1, "name": "Not DogeCraft", "series": {"items": entries(&others, "supply", 1)}}), &stranger);
-    assert_eq!(ch.game("dogecraft")["owner"], c_addr.as_str());
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "demogame", "v": 1, "name": "Not DemoGame", "series": {"items": entries(&others, "supply", 1)}}), &stranger);
+    assert_eq!(ch.game("demogame")["owner"], c_addr.as_str());
     let t0 = ch.info(&items[0].0);
     assert_eq!((t0["test"].as_bool(), t0["counts"].as_bool(), t0["holder"].as_str(), t0["kind"].as_str()), (Some(true), Some(true), Some(c_addr.as_str()), Some("supply")), "{t0}");
     assert!(ch.info(&gift).is_null() && ch.info(&items[10].0).is_null());
 
     // ---- a test crate opened into a map
     let t_coin = ch.send(items[0].1, &player.script());
-    assert_eq!(hd::items_of(&ch.db, p, &pl_addr, Some("dogecraft")).len(), 1);
-    let open = |id: &str, map: Option<&str>| json!({"p": "hdplay", "op": "open", "tag": "dogecraft", "item": id, "map": map});
+    assert_eq!(hd::items_of(&ch.db, p, &pl_addr, Some("demogame")).len(), 1);
+    let open = |id: &str, map: Option<&str>| json!({"p": "hdplay", "op": "open", "tag": "demogame", "item": id, "map": map});
     // Inscribed by someone else to the player's address: not the player's opening.
     ch.inscribe_by("application/json", open(&items[0].0, Some("1.dogemap")).to_string().as_bytes(), Some(&stranger), &player.script());
     // No key in its lock: no signer.
@@ -325,17 +325,17 @@ fn a_game_deploys_tests_goes_live_and_trades() {
     assert_eq!((t0["opened"].as_bool(), t0["open"]["receipt"].as_str(), t0["open"]["mapOk"].as_bool()), (Some(true), Some(receipt.as_str()), Some(true)), "{t0}");
     assert_eq!(t0["open"]["seed"].as_str().map(|s| s.len()), Some(64));
     assert!(t0["roll"].is_null(), "a supply crate has no roll table");
-    assert!(ch.game("dogecraft")["built"].is_null(), "test actions don't build");
+    assert!(ch.game("demogame")["built"].is_null(), "test actions don't build");
     let _ = t_coin;
 
     // ---- while only test series are in, fees may go up as well as down
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "fee_bps": 200, "fee_min": "0.5"}), &creator);
-    let g = ch.game("dogecraft");
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "demogame", "fee_bps": 200, "fee_min": "0.5"}), &creator);
+    let g = ch.game("demogame");
     assert_eq!((g["fee_bps"].as_u64(), g["fee_min"].as_u64()), (Some(200), Some(50_000_000)), "raised before going live");
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "fee_bps": 9000}), &creator);
-    assert_eq!(ch.game("dogecraft")["fee_bps"], 200, "never above 5000");
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "fee_bps": 100, "fee_min": "0.01"}), &creator);
-    let g = ch.game("dogecraft");
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "demogame", "fee_bps": 9000}), &creator);
+    assert_eq!(ch.game("demogame")["fee_bps"], 200, "never above 5000");
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "demogame", "fee_bps": 100, "fee_min": "0.01"}), &creator);
+    let g = ch.game("demogame");
     assert_eq!((g["fee_bps"].as_u64(), g["fee_min"].as_u64()), (Some(100), Some(1_000_000)));
 
     // ---- going live: the real series 1 (two unmoved test crates again, and two new character crates)
@@ -344,8 +344,8 @@ fn a_game_deploys_tests_goes_live_and_trades() {
     real.extend(entries(&new, "character", 3));
     // The opened test crate (it left the creator) can't come along.
     real.push(json!({"id": items[0].0, "kind": "supply"}));
-    ch.json(json!({"p": "hdplay", "op": "series", "tag": "dogecraft", "n": 1, "kinds": kinds(), "items": real}), &creator);
-    let g = ch.game("dogecraft");
+    ch.json(json!({"p": "hdplay", "op": "series", "tag": "demogame", "n": 1, "kinds": kinds(), "items": real}), &creator);
+    let g = ch.game("demogame");
     assert_eq!(g["test"], false, "{g}");
     assert!(g["series"].as_array().unwrap().iter().any(|s| s["test"] == true && s["replaced"] == true));
     assert_eq!((ch.info(&items[0].0)["counts"].as_bool(), ch.info(&items[3].0)["counts"].as_bool()), (Some(false), Some(false)), "test crates stop counting");
@@ -353,26 +353,26 @@ fn a_game_deploys_tests_goes_live_and_trades() {
     assert_eq!((r1["counts"].as_bool(), r1["test"].as_bool()), (Some(true), Some(false)), "{r1}");
     // A test series 1 after the real one counts for nothing; a second real series 1 neither.
     let late = ch.pictures(&creator, 1, 3);
-    ch.json(json!({"p": "hdplay", "op": "series", "tag": "dogecraft", "n": 1, "test": true, "items": entries(&late, "supply", 9)}), &creator);
-    ch.json(json!({"p": "hdplay", "op": "series", "tag": "dogecraft", "n": 1, "items": entries(&late, "supply", 9)}), &creator);
+    ch.json(json!({"p": "hdplay", "op": "series", "tag": "demogame", "n": 1, "test": true, "items": entries(&late, "supply", 9)}), &creator);
+    ch.json(json!({"p": "hdplay", "op": "series", "tag": "demogame", "n": 1, "items": entries(&late, "supply", 9)}), &creator);
     assert!(ch.info(&late[0].0).is_null());
     // Not the owner: no series.
-    ch.json(json!({"p": "hdplay", "op": "series", "tag": "dogecraft", "n": 2, "items": entries(&others, "supply", 1)}), &stranger);
+    ch.json(json!({"p": "hdplay", "op": "series", "tag": "demogame", "n": 2, "items": entries(&others, "supply", 1)}), &stranger);
     assert!(ch.info(&others[0].0).is_null());
 
     // ---- update: with a real series in, fees only go down; pay_to moves
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "fee_bps": 500, "fee_min": "1"}), &creator);
-    let g = ch.game("dogecraft");
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "demogame", "fee_bps": 500, "fee_min": "1"}), &creator);
+    let g = ch.game("demogame");
     assert_eq!((g["fee_bps"].as_u64(), g["fee_min"].as_u64()), (Some(100), Some(1_000_000)), "a higher fee is ignored once live");
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "fee_bps": 100, "pay_to": s_addr}), &stranger);
-    assert_eq!(ch.game("dogecraft")["pay_to"], c_addr.as_str(), "not the owner");
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "demogame", "fee_bps": 100, "pay_to": s_addr}), &stranger);
+    assert_eq!(ch.game("demogame")["pay_to"], c_addr.as_str(), "not the owner");
     let treasury = Key::new(9);
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "pay_to": treasury.addr(p)}), &creator);
-    assert_eq!(ch.game("dogecraft")["pay_to"], treasury.addr(p).as_str());
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "demogame", "pay_to": treasury.addr(p)}), &creator);
+    assert_eq!(ch.game("demogame")["pay_to"], treasury.addr(p).as_str());
     // (deploy, the raise to 2%, back to 1%, the new pay_to)
-    assert_eq!(ch.game("dogecraft")["history"].as_array().map(|h| h.len()), Some(4));
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "name": ""}), &creator);
-    assert_eq!(ch.game("dogecraft")["name"], "DogeCraft", "a name can't be emptied");
+    assert_eq!(ch.game("demogame")["history"].as_array().map(|h| h.len()), Some(4));
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "demogame", "name": ""}), &creator);
+    assert_eq!(ch.game("demogame")["name"], "DemoGame", "a name can't be emptied");
 
     // ---- a listing and a sale without its fee, then the fee paid
     let a_coin = ch.send(items[1].1, &seller.script());
@@ -380,7 +380,7 @@ fn a_game_deploys_tests_goes_live_and_trades() {
     let a_prev = Tx::parse_with(&ch.db.tx_raw(p, &a_coin.0).unwrap().unwrap().0, &p.format).unwrap();
     let (price, fee) = (2_500_000_000u64, 25_000_000u64);
     let (psbt, sig) = offer(&seller, a_coin, Some(&a_prev), price - fee);
-    let list = |id: &str, price: u64, fee: u64, psbt: &str| json!({"p": "hdplay", "op": "list", "tag": "dogecraft", "item": id, "price": price, "fee": fee, "psbt": psbt});
+    let list = |id: &str, price: u64, fee: u64, psbt: &str| json!({"p": "hdplay", "op": "list", "tag": "demogame", "item": id, "price": price, "fee": fee, "psbt": psbt});
     ch.json(list(&items[1].0, price, fee - 1, &psbt), &seller);
     let (forged, _) = offer(&stranger, a_coin, Some(&a_prev), price - fee);
     ch.json(list(&items[1].0, price, fee, &forged), &seller);
@@ -391,19 +391,19 @@ fn a_game_deploys_tests_goes_live_and_trades() {
     let (listing, _) = ch.json(list(&items[1].0, price, fee, &psbt), &seller);
     let a = ch.info(&items[1].0);
     assert_eq!((a["listing"]["listingId"].as_str(), a["listing"]["to"].as_str()), (Some(listing.as_str()), Some(treasury.addr(p).as_str())), "{a}");
-    assert_eq!(hd::listings(&ch.db, p, "dogecraft", &json!({"kind": "supply"}))["total"], 1);
+    assert_eq!(hd::listings(&ch.db, p, "demogame", &json!({"kind": "supply"}))["total"], 1);
     assert_eq!(hd::listings(&ch.db, p, "other", &json!({}))["total"], 0);
     assert_eq!((a["status"].as_str(), a["canOpen"].as_bool(), a["canList"].as_bool()), (Some("for_sale"), Some(false), Some(true)), "{a}");
     let bought = buy(&mut ch, &buyer, &seller, a_coin, &sig, price - fee, &[]);
     let a = ch.info(&items[1].0);
     assert_eq!((a["holder"].as_str(), a["feeUnpaid"].as_bool(), a["feeOwed"].as_u64()), (Some(b_addr.as_str()), Some(true), Some(fee)), "{a}");
     assert!(a["listing"].is_null());
-    assert_eq!(ch.game("dogecraft")["built"].as_u64().is_some(), true, "a real sale builds the game");
+    assert_eq!(ch.game("demogame")["built"].as_u64().is_some(), true, "a real sale builds the game");
     assert_eq!((a["status"].as_str(), a["canOpen"].as_bool(), a["canList"].as_bool()), (Some("owes_fee"), Some(false), Some(false)), "{a}");
-    let owing = hd::unpaid(&ch.db, p, "dogecraft", 0, 20);
+    let owing = hd::unpaid(&ch.db, p, "demogame", 0, 20);
     assert_eq!((owing["total"].as_u64(), owing["items"][0]["id"].as_str()), (Some(1), Some(items[1].0.as_str())), "{owing}");
     assert_eq!(hd::unpaid(&ch.db, p, "other", 0, 20)["total"], 0);
-    let unpaid_sales = hd::sales(&ch.db, p, Some("dogecraft"), None, None, Some(false));
+    let unpaid_sales = hd::sales(&ch.db, p, Some("demogame"), None, None, Some(false));
     assert_eq!((unpaid_sales.len(), unpaid_sales[0]["item"].as_str()), (1, Some(items[1].0.as_str())));
     // Owing its fee, it doesn't open; paid to the listing's pay_to, it does.
     ch.json(open(&items[1].0, Some("2.dogemap")), &buyer);
@@ -416,12 +416,12 @@ fn a_game_deploys_tests_goes_live_and_trades() {
     ch.mine(vec![settle]);
     assert_eq!(ch.info(&items[1].0)["feeUnpaid"], false);
     assert_eq!(ch.info(&items[1].0)["status"], "sealed", "paid off");
-    assert_eq!(hd::unpaid(&ch.db, p, "dogecraft", 0, 20)["total"], 0);
+    assert_eq!(hd::unpaid(&ch.db, p, "demogame", 0, 20)["total"], 0);
     ch.json(open(&items[1].0, Some("2.dogemap")), &buyer);
     assert_eq!(ch.info(&items[1].0)["opened"], true);
     let a = ch.info(&items[1].0);
     assert_eq!((a["status"].as_str(), a["canOpen"].as_bool(), a["canList"].as_bool()), (Some("opened"), Some(false), Some(false)), "{a}");
-    assert_eq!(hd::sales(&ch.db, p, Some("dogecraft"), None, Some(&s_addr), None).len(), 1);
+    assert_eq!(hd::sales(&ch.db, p, Some("demogame"), None, Some(&s_addr), None).len(), 1);
 
     // ---- a character crate sold with its fee, opened, rolled, and listed again after
     let b_prev = Tx::parse_with(&ch.db.tx_raw(p, &b_coin.0).unwrap().unwrap().0, &p.format).unwrap();
@@ -430,7 +430,7 @@ fn a_game_deploys_tests_goes_live_and_trades() {
     ch.json(list(&new[0].0, price2, fee2, &psbt2), &seller);
     let bought2 = buy(&mut ch, &buyer, &seller, b_coin, &sig2, price2 - fee2, &[(fee2, treasury.script())]);
     assert_eq!(ch.info(&new[0].0)["feeUnpaid"], false);
-    let paid_sales = hd::sales(&ch.db, p, Some("dogecraft"), None, None, Some(true));
+    let paid_sales = hd::sales(&ch.db, p, Some("demogame"), None, None, Some(true));
     assert!(paid_sales.iter().any(|x| x["item"] == new[0].0.as_str()) && paid_sales.iter().all(|x| x["paid"] == true));
     ch.json(open(&new[0].0, None), &buyer);
     let b = ch.info(&new[0].0);
@@ -445,7 +445,7 @@ fn a_game_deploys_tests_goes_live_and_trades() {
     let (psbt3, _) = offer(&buyer, b_now, Some(&b_prev2), price2 - fee2);
     ch.json(list(&new[0].0, price2, fee2, &psbt3), &buyer);
     assert!(ch.info(&new[0].0)["listing"].is_object(), "an opened character can be sold");
-    assert_eq!(hd::listings(&ch.db, p, "dogecraft", &json!({"roll": who}))["total"], 1);
+    assert_eq!(hd::listings(&ch.db, p, "demogame", &json!({"roll": who}))["total"], 1);
 
     // ---- a reorg takes the listing back
     ch.undo();
@@ -567,27 +567,27 @@ fn saves_and_what_came_before_the_index() {
     let c = p.chain_no;
     let (_, map) = ch.inscribe("text/plain;charset=utf-8", b"3.dogemap", &player);
     let items = ch.pictures(&creator, 10, 0);
-    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "dogecraft", "v": 1, "name": "DogeCraft", "saves": {"on": "dogemap", "max": 2000},
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "demogame", "v": 1, "name": "DemoGame", "saves": {"on": "dogemap", "max": 2000},
                    "series": {"items": entries(&items, "supply", 1)}}), &creator);
-    let save = |rev: u64, d: &str| json!({"p": "hdplay", "op": "save", "tag": "dogecraft", "map": "3.dogemap", "rev": rev, "v": 1, "d": d});
+    let save = |rev: u64, d: &str| json!({"p": "hdplay", "op": "save", "tag": "demogame", "map": "3.dogemap", "rev": rev, "v": 1, "d": d});
     ch.json(save(1, "a"), &player);
     let (s2, _) = ch.json(save(2, "b"), &player);
     ch.json(save(9, "x"), &stranger);
     ch.json(save(8, &"z".repeat(2500)), &player);
     ch.json(json!({"p": "hdplay", "op": "save", "tag": "nogame", "map": "3.dogemap", "rev": 5}), &player);
-    let s = hd::saves(&ch.db, p, "dogecraft", None, 0, 50);
+    let s = hd::saves(&ch.db, p, "demogame", None, 0, 50);
     assert_eq!((s["total"].as_u64(), s["items"][0]["save_id"].as_str(), s["items"][0]["rev"].as_u64()), (Some(1), Some(s2.as_str()), Some(2)), "too big, or someone else's: {s}");
     assert_eq!(hd::saves(&ch.db, p, "nogame", None, 0, 50)["total"], 0);
     // The save max raised by update.
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "saves": {"max": 4000}}), &creator);
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "demogame", "saves": {"max": 4000}}), &creator);
     let (s8, _) = ch.json(save(8, &"z".repeat(2500)), &player);
-    assert_eq!(hd::saves(&ch.db, p, "dogecraft", Some(3), 0, 50)["items"][0]["save_id"], s8.as_str());
+    assert_eq!(hd::saves(&ch.db, p, "demogame", Some(3), 0, 50)["items"][0]["save_id"], s8.as_str());
     // The map sold: its new holder starts afresh.
     ch.send(map, &stranger.script());
-    assert_eq!(hd::saves(&ch.db, p, "dogecraft", Some(3), 0, 50)["total"], 0);
+    assert_eq!(hd::saves(&ch.db, p, "demogame", Some(3), 0, 50)["total"], 0);
 
     // ---- as an arcade from before this index: nothing kept, then filled in
-    let before = (ch.game("dogecraft"), ch.info(&items[4].0));
+    let before = (ch.game("demogame"), ch.info(&items[4].0));
     let pre = arcade_store::KeyBuf::new().u16(c).done();
     ch.db.wstore(c).unwrap().write(|w| {
         for t in hd::TABLES {
@@ -597,13 +597,14 @@ fn saves_and_what_came_before_the_index() {
         }
         Ok(())
     }).unwrap();
-    assert!(ch.game("dogecraft").is_null() && !hd::filled(&ch.db, c));
+    assert!(ch.game("demogame").is_null() && !hd::filled(&ch.db, c));
     let mut rounds = 0;
     while !hd::fill(&ch.db, p, 4).unwrap() {
         rounds += 1;
         assert!(rounds < 100);
     }
-    let after = (ch.game("dogecraft"), ch.info(&items[4].0));
+    assert!(!hd::filled(&ch.db, c), "a game from before this index: its openings and sales aren't here");
+    let after = (ch.game("demogame"), ch.info(&items[4].0));
     assert_eq!(after.0["id"], before.0["id"], "{}", after.0);
     assert_eq!(after.0["saves"]["max"], 4000);
     assert_eq!((after.1["kind"].as_str(), after.1["holder"].as_str(), after.1["counts"].as_bool()), (Some("supply"), Some(creator.addr(p).as_str()), Some(true)), "{}", after.1);
