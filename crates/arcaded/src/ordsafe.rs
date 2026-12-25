@@ -195,9 +195,15 @@ fn here_at(node: &Node, p: &ChainParams, start: u32, read_to: Option<u32>, op: &
     v
 }
 
+/// Whether a transaction makes an inscription: written in its first input (the Dogecoin family's way) or in any input's
+/// witness (Bitcoin's and Litecoin's). Both are looked for on every chain: a coin kept back a while costs nothing.
+fn makes_one(p: &ChainParams, tx: &Tx) -> bool {
+    tx.inputs.first().is_some_and(|i| ord::genesis_ctype(&i.script_sig, ord::dialect(p)).is_some()) || !arcade_ledger::ordwit::envelopes(tx).is_empty()
+}
+
 /// Whether a waiting transaction's coins carry an inscription: it makes one, or spends one.
 fn pooled(node: &Node, p: &ChainParams, start: u32, read_to: Option<u32>, tx: &Tx, depth: u32, w: &mut Walk) -> Held {
-    if tx.inputs.first().is_some_and(|i| ord::genesis_ctype(&i.script_sig, ord::dialect(p)).is_some()) {
+    if makes_one(p, tx) {
         return Held::Yes;
     }
     let mut all = Held::No;
@@ -305,8 +311,32 @@ fn both(a: Held, b: Held) -> Held {
 
 /// Answers heard from the mesh, per (chain, coin): (carries one, how well backed), kept while
 /// the coin may still be spent here.
-static HEARD: Mutex<Option<HashMap<(u16, OutPoint), (bool, Trust)>>> = Mutex::new(None);
+static HEARD: Mutex<Option<HashMap<(u16, OutPoint), Said>>> = Mutex::new(None);
 const HEARD_MOST: usize = 20_000;
+
+/// What was said of a coin, when that was first said and when last. A coin still waiting may be read differently once it
+/// is in a block, and an answer doesn't say which it was: it stands for [`SAID_SECS`], and for good once the same is
+/// said [`SETTLED_SECS`] or more after the first time, green both times (two independent arcades, or this one's own
+/// reading). One arcade's word always runs out, however often it is given.
+#[derive(Clone, Copy)]
+struct Said {
+    yes: bool,
+    trust: Trust,
+    first: std::time::Instant,
+    at: std::time::Instant,
+}
+impl Said {
+    fn stands(&self) -> bool {
+        self.at.elapsed().as_secs() < SAID_SECS || (self.trust == Trust::Green && self.at.duration_since(self.first).as_secs() >= SETTLED_SECS)
+    }
+}
+const SAID_SECS: u64 = 600;
+const SETTLED_SECS: u64 = 3600;
+
+fn note(m: &mut HashMap<(u16, OutPoint), Said>, k: (u16, OutPoint), yes: bool, trust: Trust, at: std::time::Instant) {
+    let first = m.get(&k).filter(|s| s.yes == yes && s.trust == trust).map_or(at, |s| s.first);
+    m.insert(k, Said { yes, trust, first, at });
+}
 
 /// How long a send waits for the arcades keeping the ord index.
 const ASK_MS: u64 = 6000;
@@ -316,7 +346,9 @@ const ASK_MS: u64 = 6000;
 const ASK_MOST: usize = 3;
 
 fn heard(c: u16, op: &OutPoint) -> Option<(bool, Trust)> {
-    HEARD.lock().unwrap().as_ref().and_then(|m| m.get(&(c, *op)).copied())
+    let g = HEARD.lock().unwrap();
+    let s = g.as_ref()?.get(&(c, *op))?;
+    s.stands().then_some((s.yes, s.trust))
 }
 
 /// What the arcades asked say of one coin, from how many independent ones called it held and
@@ -386,7 +418,7 @@ fn ask_mesh(node: &Node, p: &'static ChainParams, ops: &[OutPoint]) {
         if trust == Trust::Red {
             let _ = node.app.event("wallet", &format!("arcades disagree whether coin {}:{} on {} carries an inscription ({held} say yes, {free} no); it stays out of sends", op.txid.to_hex(), op.vout, p.name));
         }
-        m.insert((p.chain_no, op), (v == Held::Yes, trust));
+        note(m, (p.chain_no, op), v == Held::Yes, trust, std::time::Instant::now());
     }
 }
 
@@ -801,7 +833,7 @@ pub(crate) fn ord_verdicts(node: &Node, p: &'static ChainParams, coins: &[Utxo])
         for (v, u) in verdicts.iter().zip(coins) {
             // (Confirmed coins this arcade reads itself are read again: cheap, and always current.)
             if *v != Held::Unknown && node.chain.coin(p, &u.outpoint).ok().flatten().is_none() {
-                m.insert((p.chain_no, u.outpoint), (*v == Held::Yes, Trust::Green));
+                note(m, (p.chain_no, u.outpoint), *v == Held::Yes, Trust::Green, std::time::Instant::now());
             }
         }
     }
@@ -998,7 +1030,7 @@ mod tests {
         assert_eq!(caution(&t.node, p, &[big.outpoint]).unwrap()["level"], "grey");
 
         // What the mesh said, as ask_mesh keeps it. One arcade said free: spent, with a yellow caution.
-        let say = |held: bool, t: Trust| HEARD.lock().unwrap().get_or_insert_with(HashMap::new).insert((c, change.outpoint), (held, t));
+        let say = |held: bool, t: Trust| note(HEARD.lock().unwrap().get_or_insert_with(HashMap::new), (c, change.outpoint), held, t, std::time::Instant::now());
         say(false, Trust::Yellow);
         assert_eq!(ops(&keep_free(&t.node, p, vec![change.clone()])), vec![change.outpoint]);
         let warn = caution(&t.node, p, &[change.outpoint]).expect("a caution on one source");
@@ -1021,7 +1053,7 @@ mod tests {
         t.node.chain.set_indexed_to(c, "ord.v1", Some(3)).unwrap();
         assert_eq!(ops(&keep_free(&t.node, p, vec![change.clone()])), vec![change.outpoint]);
         // This arcade's own index: green, no caution, whatever the mesh said before.
-        HEARD.lock().unwrap().get_or_insert_with(HashMap::new).insert((c, change.outpoint), (false, Trust::Yellow));
+        note(HEARD.lock().unwrap().get_or_insert_with(HashMap::new), (c, change.outpoint), false, Trust::Yellow, std::time::Instant::now());
         assert!(caution(&t.node, p, &[change.outpoint]).is_none());
         HEARD.lock().unwrap().take();
         // Not yet read that far: unknown again.
@@ -1048,6 +1080,42 @@ mod tests {
         assert_eq!(v["free"], json!([format!("{}:0", t.spend.txid.to_hex())]));
         // And which inscriptions sit on the held coin, where: what a borrowing arcade sends one by (crate::ordsend).
         assert_eq!(v["on"], json!({format!("{}:1", t.spend.txid.to_hex()): [{"id": ord::iid_str(&[7u8; 36]), "offset": 0, "number": null}]}));
+    }
+
+    /// A waiting inscription written in a witness (Bitcoin, Litecoin) is seen as one, as the Dogecoin family's is.
+    #[test]
+    fn a_waiting_witness_inscription_is_seen() {
+        use crate::sitesvc::tests::{p2pkh, tx};
+        let p = crate::chains::find("ltc").unwrap();
+        let mut t = tx(&[(arcade_chain::Hash256([7; 32]), 0)], &[(10_000, p2pkh(1))], 0);
+        assert!(!makes_one(p, &t));
+        t.inputs[0].witness = vec![b"\x00\x63\x03ord\x68".to_vec(), vec![0xc0; 33]];
+        assert!(makes_one(p, &t));
+    }
+
+    /// What was said of a coin runs out, unless the same is said again an hour later.
+    #[test]
+    fn what_was_heard_runs_out() {
+        let (c, op) = (u16::MAX, OutPoint { txid: arcade_chain::Hash256([9; 32]), vout: 0 });
+        let now = std::time::Instant::now();
+        let Some(old) = now.checked_sub(std::time::Duration::from_secs(SETTLED_SECS + SAID_SECS + 1)) else { return };
+        let later = old + std::time::Duration::from_secs(SETTLED_SECS);
+        // (Another test empties the list while it runs: each look is under one lock.)
+        let said = |all: &[(bool, Trust, std::time::Instant)]| {
+            let mut g = HEARD.lock().unwrap();
+            let m = g.get_or_insert_with(HashMap::new);
+            m.remove(&(c, op));
+            for (yes, trust, at) in all {
+                note(m, (c, op), *yes, *trust, *at);
+            }
+            m[&(c, op)].stands()
+        };
+        let (g, y) = (Trust::Green, Trust::Yellow);
+        assert!(said(&[(false, g, now)]) && !said(&[(false, g, old)]));
+        assert!(said(&[(false, g, old), (false, g, later)]), "the same an hour on: settled");
+        assert!(!said(&[(false, g, old), (true, g, later)]), "another answer starts over");
+        assert!(!said(&[(false, y, old), (false, y, later)]), "one arcade's word is never settled");
+        assert!(!said(&[(false, y, old), (false, g, later)]) && !said(&[(false, g, old), (false, y, later)]));
     }
 
     /// docs/DUNES.md: explorer.dune_outpoints answers only where the dunes index is kept; off Dogecoin
