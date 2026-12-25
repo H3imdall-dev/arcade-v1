@@ -63,11 +63,12 @@ pub fn round(node: &Node, net: &Net, reg: &Registry, tip: u64) {
     // Answers the chain can no longer take go, and leaves no pick needs any more.
     crate::arcseg::forget(&stale_answers(reg, &crate::arcseg::waiting(), tip));
     LEAVES.lock().unwrap().retain(|k, _| picks.iter().any(|p| (p.replica, p.at) == *k && !p.passed));
-    let waiting = crate::arcseg::waiting();
+    // What this arcade itself posted.
+    let waiting = crate::arcseg::own();
     let mine = crate::arcseal::replicas(node, net);
     // A replica of ours that missed an audit and is still here asks for a new one at once (§5.3): it counts again as
     // soon as that passes. Requests the chain can't take any more go.
-    let stale_asks: Vec<Item> = waiting.iter().filter(|i| matches!(i, Item::Reaudit(q) if reg.reaudit_due(&q.replica, tip + 1).is_err() || tip > q.missed + registry::ANCHOR_AGE)).cloned().collect();
+    let stale_asks: Vec<Item> = crate::arcseg::waiting().iter().filter(|i| matches!(i, Item::Reaudit(q) if reg.reaudit_due(&q.replica, tip + 1).is_err() || tip > q.missed + registry::ANCHOR_AGE)).cloned().collect();
     crate::arcseg::forget(&stale_asks);
     if let Some((anchor, _)) = reg.block_at(tip) {
         for r in &mine {

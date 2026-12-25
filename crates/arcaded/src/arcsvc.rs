@@ -799,6 +799,8 @@ fn take(node: &Node, svc: &Svc, block: Block) -> Result<Accepted, ChainError> {
 fn new_tip(node: &Node, svc: &Svc, st: &mut State, undone: &[Hash256]) {
     st.since = Instant::now();
     TIP_HEIGHT.store(st.chain.tip().height, Ordering::Relaxed);
+    // Their storage items likewise, where the new branch can still take them.
+    crate::arcseg::back(undone.iter().rev().filter_map(|id| st.chain.block(id)).flat_map(|b| b.items.iter().cloned()).collect());
     let back: Vec<Tx> = undone.iter().rev().filter_map(|id| st.chain.block(id)).flat_map(|b| b.txs.iter().skip(1).cloned()).collect();
     // Against the chain's blobs now: after a reorg a blob it held may be new again (counted in the next block's blob budget).
     let (pool, chain) = (&mut st.pool, &st.chain);
@@ -1133,6 +1135,26 @@ fn warm_seed(chain: &LocalChain, home: &std::path::Path) {
 /// then the fees of the waiting transactions the block takes to `pay`.
 fn write_block(chain: &LocalChain, pool: &Pool, secret: &[u8; 32], ticket: &Ticket, pot: TimeProof, seed: Option<TimeProof>, now: u64) -> Block {
     seal_template(chain.net(), secret, ticket, template(chain, pool, secret, ticket), pot, seed, now)
+}
+
+/// [`write_block`], checked as the chain will check it before it is given out: a block that wouldn't join is made again
+/// without storage items, then without the waiting transactions either. A writer has one block on a parent (§5.1), so
+/// one bad item in it cost the turn, and when every writer's pool held that item, the height.
+fn checked_block(st: &mut State, secret: &[u8; 32], ticket: &Ticket, pot: TimeProof, seed: Option<TimeProof>, now: u64) -> Block {
+    let b = write_block(&st.chain, &st.pool, secret, ticket, pot.clone(), seed.clone(), now);
+    // (Any clock: one ahead of it is offered again a little later.)
+    let Err(e) = st.chain.would_join(&b, u64::MAX) else { return b };
+    eprintln!("arc: our block at height {} wouldn't be taken ({e}): made again without its storage items", ticket.height);
+    let bare = |st: &State| {
+        let mut t = template(&st.chain, &st.pool, secret, ticket);
+        t.items.clear();
+        seal_template(st.chain.net(), secret, ticket, t, pot.clone(), seed.clone(), now)
+    };
+    let b = bare(st);
+    let Err(e) = st.chain.would_join(&b, u64::MAX) else { return b };
+    eprintln!("arc: still not ({e}): made again without the waiting transactions");
+    st.pool.clear();
+    bare(st)
 }
 
 /// What a block on the tip carries, made while its parent is the tip: the rules (§14.18) and the storage state it
@@ -1611,7 +1633,7 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
             return;
         }
         if written.is_none() {
-            let st = svc.st.lock().unwrap();
+            let mut st = svc.st.lock().unwrap();
             let tip = st.chain.tip().id;
             // Only once this copy is as far as the arcades it is linked to: while it catches up after a start the tip
             // runs through the last blocks of one old epoch after another, and each began a seed's proof nobody
@@ -1834,7 +1856,7 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
                 ticket = None;
                 continue;
             }
-            let b = write_block(&st.chain, &st.pool, &secret, t, pot, seed.clone(), arcade_app::now());
+            let b = checked_block(&mut st, &secret, t, pot, seed.clone(), arcade_app::now());
             // The block first, then its parent: a parent is never remembered without the block that was written on it.
             save_written(&wrote_blocks_dir(&node, &svc), &tip, &b);
             written = Some(b);
@@ -2054,6 +2076,8 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
     let mut held = 0;
     // Our own stored blocks: their proofs of time were checked when they came (see TrustStored).
     let trust = TrustStored::hold();
+    // And what their fraud items say of the source chains was judged when they came.
+    chain.trust(true);
     if node.chain.hash_at(p.chain_no, 0).ok().flatten() == Some(genesis) {
         let tip = node.chain.tip(p.chain_no).map_err(db_err)?.map_or(0, |t| t.height);
         let mut batch = Vec::new();
@@ -2071,6 +2095,7 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
         held += batch.len();
         refused += log::replay(&mut chain, batch);
     }
+    chain.trust(false);
     drop(trust);
     // A block log from before is read once more, then goes (one copy). The store's copy from
     // then holds only the transactions: it is made again, whole.
@@ -2270,6 +2295,8 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
     {
         // Serving checks (crate::arcserve): every 5 seconds, so no block's draw is missed.
         let (n, s2) = (node.clone(), svc.clone());
+        // The tip the waiting items were last judged at.
+        let mut judged_at = None;
         std::thread::Builder::new()
             .name("arc serving".into())
             .spawn(move || loop {
@@ -2282,6 +2309,11 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
                 };
                 retry_waiting(&n, &s2);
                 crate::arcserve::forget_stale(&reg, tip);
+                let now = s2.st.lock().unwrap().chain.tip().id;
+                if judged_at != Some(now) {
+                    judged_at = Some(now);
+                    crate::arcseg::judge_again(|i| crate::arcseg::with_judge(&s2, |j| j.fate(&s2.net, i)));
+                }
                 // Work stamps no next block can take (rules 8, crate::stamping).
                 crate::stamping::forget_stale();
                 crate::arcserve::round(&n, &s2.net, &reg, tip);
@@ -2713,7 +2745,8 @@ pub fn on_frame(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError
         // A blob piece asked of this arcade (a viewer's arcade fetching it, crate::arcblob::view).
         "bq" => crate::arcblob::serve_piece(link, &f.head)?,
         "it" => {
-            crate::arcseg::on_items(&svc.net, &f.blob);
+            let from = crate::arcseg::sender(node, svc, &link.peer_id);
+            crate::arcseg::on_items(&from, &f.blob, |i| crate::arcseg::with_judge(svc, |j| j.fate(&svc.net, i)));
         }
         // Fraud proofs (crate::arcfraud): a segment's leaf hashes or a run of its leaves, asked of its holders.
         "lq" => crate::arcfraud::serve(node, &svc.net, link, &f.head, |op, head| frame(svc, op, head))?,

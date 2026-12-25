@@ -153,7 +153,8 @@ pub fn forget_stale() {
 /// Hand a stamp found here to the waiting items (and so to the mesh). Whether it was taken.
 fn found(s: Stamp) -> bool {
     let lane = s.lane;
-    let waiting = crate::arcseg::waiting().iter().filter(|i| matches!(i, Item::Stamp(x) if x.lane == lane)).count();
+    // (This arcade's own: other arcades' stamps don't keep its finds out.)
+    let waiting = crate::arcseg::own().iter().filter(|i| matches!(i, Item::Stamp(x) if x.lane == lane)).count();
     if waiting >= OWN_WAITING || !usable(&s) {
         return false;
     }
