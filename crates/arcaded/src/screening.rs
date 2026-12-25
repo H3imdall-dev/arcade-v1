@@ -284,7 +284,23 @@ pub fn load(node: &Node) {
 
 // ---------------------------------------------------------------- what is checked
 
+/// The picture type bytes start as. A browser draws a picture in an <img> whatever type it is served with, so one is
+/// checked as a picture even when its record names another type.
+fn picture_type(b: &[u8]) -> Option<&'static str> {
+    Some(match b {
+        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => "image/png",
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
+        [_, _, _, _, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f' | b's', ..] => "image/avif",
+        _ => return None,
+    })
+}
+
 fn kind_of(ctype: &str, bytes: &[u8]) -> Option<Kind> {
+    if picture_type(bytes).is_some() {
+        return Some(Kind::Picture);
+    }
     let t = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     if t == "image/svg+xml" {
         return Some(Kind::Text);
@@ -317,7 +333,7 @@ fn content_for(kind: Kind, ctype: &str, bytes: &[u8]) -> Value {
             json!(t)
         }
         Kind::Picture => {
-            let ct = ctype.split(';').next().unwrap_or("image/png").trim().to_ascii_lowercase();
+            let ct = picture_type(bytes).map(String::from).unwrap_or_else(|| ctype.split(';').next().unwrap_or("image/png").trim().to_ascii_lowercase());
             let url = format!("data:{ct};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
             json!([{"type": "text", "text": "A picture posted on the site."}, {"type": "image_url", "image_url": {"url": url}}])
         }
@@ -399,6 +415,8 @@ pub enum Preview {
     Unchecked,
     /// Never sent: "illegal".
     Refuse,
+    /// Screening is off here: only what another arcade said of it counts, and only for other computers.
+    Off,
 }
 
 /// Whether anything is screened or marked here at all (off, and nothing marked: every preview is as it always was).
@@ -1332,6 +1350,11 @@ mod tests {
         assert_eq!(st().0.lock().unwrap().queue.len(), 1, "not asked again");
         st().0.lock().unwrap().no_verdict.insert(sha(b"\x89PNG\r\n\x1a\n-no-verdict"), now() - 1);
         assert!(!no_verdict(&sha(b"\x89PNG\r\n\x1a\n-no-verdict")), "asked again later");
+        // A picture under another type is a picture.
+        for ct in ["application/octet-stream", "text/html", "application/json"] {
+            assert_eq!(why(gate_with(false, false, ct, pic, &look, &none)), "checking", "{ct}");
+        }
+        assert!(content_for(Kind::Picture, "application/json", pic).to_string().contains("data:image/png;base64,"));
         // Previews inside answers: the same verdicts, and nothing waits.
         assert_eq!(preview_with("text/plain", b"a kind note", &look, &none), Preview::Show);
         assert_eq!(preview_with("text/plain", b"adult words", &look, &none), Preview::Cover("sensitive"));

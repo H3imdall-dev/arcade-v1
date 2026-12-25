@@ -543,7 +543,13 @@ pub enum To {
 /// [`handle`] for another computer.
 pub fn handle_for(node: &Node, cmd: &str, req: &Value, to: To) -> R {
     if !crate::screening::on() {
-        return read(node, cmd, req, false);
+        // Off is the operator's choice for this computer. What an arcade that answered marked sensitive is still not
+        // passed on uncovered to a light client.
+        let mut out = read(node, cmd, req, false)?;
+        if to == To::Client {
+            screen_previews(&mut out, false, to, &|_, _| crate::screening::Preview::Off);
+        }
+        return Ok(out);
     }
     // A light client gets pictures as links (docs/LIGHT.md), and asks `content` for each: screened there.
     let links = to == To::Client;
@@ -992,6 +998,8 @@ fn screen_one(c: &mut serde_json::Map<String, Value>, link: Option<&str>, to: To
     use base64::Engine as _;
     let ct = c.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string();
     let picture = c["kind"] == "image";
+    // What the arcade that answered said of it: counts until this arcade has a verdict of its own.
+    let theirs = c.remove("screening").and_then(|w| ["sensitive", "marked"].into_iter().find(|k| w == *k));
     let said = if picture {
         // A picture that is only a link is screened where it is loaded.
         let Some(d) = c.get("data").and_then(|d| d.as_str()) else { return };
@@ -1012,8 +1020,12 @@ fn screen_one(c: &mut serde_json::Map<String, Value>, link: Option<&str>, to: To
         let Some(t) = c.get("text").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) else { return };
         judge(if ct.is_empty() { "text/plain" } else { &ct }, t.as_bytes())
     };
+    let said = match (said, theirs) {
+        (Preview::Off | Preview::Unchecked | Preview::Cover("checking" | "unchecked"), Some(w)) => Preview::Cover(w),
+        (s, _) => s,
+    };
     let why = match said {
-        Preview::Show => return,
+        Preview::Show | Preview::Off => return,
         // As /content on this computer: the operator sees it, unless the choice is to cover everything not checked.
         Preview::Unchecked if to == To::Here && crate::screening::shows_unchecked_here() => return,
         Preview::Unchecked => "unchecked",
@@ -3457,6 +3469,27 @@ mod screen_tests {
         screen_previews(&mut v, false, To::Arcade, &judge);
         assert_eq!(v["items"][1]["content"]["screening"], "sensitive");
         assert!(v["items"][1]["content"]["data"].is_string() && v["items"][6]["content"]["text"] == "new");
+    }
+
+    /// Another arcade's word stands while this one has no verdict of its own, and no longer.
+    #[test]
+    fn a_lenders_word_counts_until_there_is_a_verdict_here() {
+        let mut v = json!([
+            {"content": {"type": "text/plain", "kind": "text", "text": "new", "screening": "sensitive"}},
+            {"content": {"type": "text/plain", "kind": "text", "text": "yes", "screening": "sensitive"}},
+            {"content": {"type": "text/plain", "kind": "text", "text": "new", "screening": "anything else"}},
+        ]);
+        screen_previews(&mut v, false, To::Here, &judge);
+        assert!(v[0]["content"]["text"] != "new" && v[0]["content"]["screening"] == "sensitive");
+        assert!(v[1]["content"]["text"] == "yes" && v[1]["content"]["screening"].is_null());
+        assert!(v[2]["content"]["text"] == "new" && v[2]["content"]["screening"].is_null());
+        // Screening off: a light client still gets no more than the label allows, and the rest as it is.
+        let mut v = json!([
+            {"content": {"type": "image/png", "kind": "image", "data": "data:image/png;base64,eWVz", "screening": "marked"}},
+            {"content": {"type": "image/png", "kind": "image", "data": "data:image/png;base64,eWVz"}},
+        ]);
+        screen_previews(&mut v, false, To::Client, &|_, _| Preview::Off);
+        assert!(v[0]["content"]["data"].is_null() && v[0]["content"]["kind"] == "other" && v[1]["content"]["data"].is_string());
     }
 
     /// A picture is judged as the type it would be drawn as; one that doesn't read is not sent.

@@ -350,7 +350,8 @@ fn not_shown(s: &mut TcpStream, r: &Req, gate: crate::screening::Gate, head: &[(
 /// gzipped, and as any content not checked when it is too big to be checked at once.
 fn blob_gate(node: &Node, r: &Req, is_local: bool, kind: &str, gzip: bool, size: u64, bytes: impl FnOnce() -> Option<Vec<u8>>) -> crate::screening::Gate {
     use crate::screening::{checks, gate, gate_unread, on, Gate, CHECK_MAX};
-    if !on() || !checks(kind) {
+    // One of another type is looked at too when it is small enough: it may be a picture all the same.
+    if !on() || (!checks(kind) && size > CHECK_MAX as u64) {
         return Gate::Show;
     }
     let reveal = r.query.split('&').any(|kv| kv == "show=1");
