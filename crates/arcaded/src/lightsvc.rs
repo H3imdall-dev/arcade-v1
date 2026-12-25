@@ -23,9 +23,24 @@
 //!   blobs   {ids}                       many small blobs of them at once (a repository's pack indexes), those held here
 //!   faucet  {address}                   a browser user's first ARCADE (arcfaucet::light_ask): asked of the mesh once
 //!                                       for an ARCADE address that never had any; answers where it stands
+//!   rt.cert {address}                   the words a player's address signs to play through this arcade (realtime::cert)
+//!   rt.join {page, game?, room, member, cred?, fast?}
+//!                                       a seat in a room for a page of the client's (realtime::join_as): member is
+//!                                       an address with its cred, or a guest ("guest-" + 8 hex); never this arcade's
+//!                                       own player. A token, me and the members
+//!   rt.send {token, data | b64}         a room message (realtime::send: 512 bytes, about 5 a second a player)
+//!   rt.lanes {token}                    which players the arcades' fast lane reaches (realtime::fast::lanes)
+//!   rt.leave {token}                    the seat let go
 //!   send    {chain, hex | blob}         broadcast a signed transaction (sitesvc::broadcast: checked, then relayed); hex
 //!                                       *and* a blob: an ARCADE transaction and the bytes of the blob it brings (a
 //!                                       profile's picture), MAX_ASK_BLOB at most (send_bringing)
+//!
+//! Rooms (rt.*, 2026-12-24): a light link holds seats in rooms as an app window does (realtime.rs), at most
+//! MAX_SEATS_PER_LINK, each only its own: a token works only on the link that took it. Room events are pushed down the
+//! link as they come, `lc rt {token, events, gone?}` (not polled), and fast-lane sends come up unanswered,
+//! `lc fast {token, to, data | b64, reliable}` (realtime::fast::send), FAST_PER_SEC at most. A room message (rt.send)
+//! isn't counted against ASKS_PER_WINDOW: realtime.rs holds each player to its own rate. The seats go when the link
+//! ends, and the room hears them leave.
 //!
 //! Only a client whose user has a registered @handle is answered (handlegate.rs: it sends the same `op me` proof as
 //! arcades do), but for what it takes to get one: `chains`, `coins`, `fee`, `faucet`, `send` and the explorer.tag read.
@@ -59,7 +74,9 @@ pub const MAX_LIGHT: usize = 128;
 pub const MAX_LIGHT_PER_IP: usize = 16;
 /// Links of one light client at once (one ending, the next begun). Its own links aren't counted against MAX_LIGHT or
 /// MAX_LIGHT_PER_IP (one entry each), so without this one key could hold any number of links, each a thread here.
-const MAX_LINKS_PER_LIGHT: u32 = 2;
+/// (Three: a browser keeps a link of its own for rooms beside its main one, and either can be begun again while the
+/// other is up.)
+const MAX_LINKS_PER_LIGHT: u32 = 3;
 /// Frames of questions one light link may send per WINDOW (each slice of a sliced question counts).
 pub const ASKS_PER_WINDOW: u32 = 60;
 pub const WINDOW: Duration = Duration::from_secs(10);
@@ -252,14 +269,22 @@ pub fn on_hi(node: &Node, link: &mut Link, f: &Frame, ip: Option<IpAddr>) -> Res
 pub fn serve(node: &Node, link: &mut Link) -> Result<(), LinkError> {
     let peer = link.peer_id.clone();
     let _up = Up(peer.clone());
+    // (This link's seats, by its own number: let go however it ends.)
+    let n = NEXT_LINK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LINK_NO.with(|c| c.set(n));
+    let _seats = Seats { node, n };
+    let mut fast_turns = (FAST_PER_SEC * 2.0, Instant::now());
     let mut heard = Instant::now();
     let mut pinged = Instant::now();
     loop {
+        push_rooms(link, n)?;
         if pinged.elapsed() > Duration::from_secs(15) {
             link.send(&Frame::new(json!({"t": "ping", "n": "lc"})))?;
             pinged = Instant::now();
         }
-        if !link.ready(Duration::from_millis(500))? {
+        // (Quick while it holds seats: their events go down as they come.)
+        let wait = Duration::from_millis(if has_seats(n) { 20 } else { 500 });
+        if !link.ready(wait)? {
             if heard.elapsed() > SILENT {
                 return Err(LinkError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("nothing heard for {} s", SILENT.as_secs()))));
             }
@@ -275,6 +300,7 @@ pub fn serve(node: &Node, link: &mut Link) -> Result<(), LinkError> {
             "ping" => link.send(&Frame::pong(&f))?,
             "op" if f.head["op"] == "me" => crate::handlegate::on_op_me(node, &peer, &f.head),
             "lc" if f.head["op"] == "q" => question(node, link, &f)?,
+            "lc" if f.head["op"] == "fast" => fast_frame(node, &f.head, n, &mut fast_turns),
             _ => {}
         }
     }
@@ -284,7 +310,9 @@ pub fn serve(node: &Node, link: &mut Link) -> Result<(), LinkError> {
 fn question(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError> {
     let peer = link.peer_id.clone();
     let id = f.head["id"].clone();
-    if !take_turn(&peer) {
+    // (A room message has its own limit, realtime.rs's, per player.)
+    let free = f.head["ask"]["do"] == "rt.send";
+    if !free && !take_turn(&peer) {
         if let Some(me) = lights().get_mut(&peer) {
             me.partial = None;
         }
@@ -417,6 +445,7 @@ pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Ans
     }
     match ask["do"].as_str().unwrap_or("") {
         "chains" => Ok(Answer::Json(chains(node))),
+        d if d.starts_with("rt.") => rt(node, ask).map(Answer::Json),
         "x" => {
             let cmd = ask["cmd"].as_str().unwrap_or("");
             if !crate::explorer::FORWARDABLE.contains(&cmd) {
@@ -553,6 +582,149 @@ fn screen(node: &Node, ctype: &str, bytes: Vec<u8>, mut more: Value) -> Result<A
     }
 }
 
+// ---------------- rooms (rt.*) ----------------
+
+/// Seats one light link holds at once.
+pub const MAX_SEATS_PER_LINK: usize = 8;
+/// Fast-lane sends a light link may make a second (twice that at once).
+const FAST_PER_SEC: f64 = 40.0;
+
+static NEXT_LINK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+thread_local! {
+    /// The light link this thread serves (0: none): `serve` runs a link's questions on its own thread.
+    static LINK_NO: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The seats of light links: token -> the link that took it.
+fn seats() -> std::sync::MutexGuard<'static, HashMap<String, u64>> {
+    static S: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn seats_of(n: u64) -> Vec<String> {
+    seats().iter().filter(|(_, l)| **l == n).map(|(t, _)| t.clone()).collect()
+}
+
+fn has_seats(n: u64) -> bool {
+    seats().values().any(|l| *l == n)
+}
+
+/// A light link's seats, let go when it ends (the room hears them leave).
+struct Seats<'a> {
+    node: &'a Node,
+    n: u64,
+}
+
+impl Drop for Seats<'_> {
+    fn drop(&mut self) {
+        for tok in seats_of(self.n) {
+            seats().remove(&tok);
+            let _ = crate::realtime::leave(self.node, &tok);
+        }
+        LINK_NO.with(|c| c.set(0));
+    }
+}
+
+/// A room question from the light link this thread serves.
+fn rt(node: &Node, ask: &Value) -> Result<Value, String> {
+    let n = LINK_NO.with(|c| c.get());
+    if n == 0 {
+        return Err("rooms are only over a light link".into());
+    }
+    let s = |k: &str| ask[k].as_str().unwrap_or("").to_string();
+    let mine = |tok: &str| seats().get(tok) == Some(&n);
+    match ask["do"].as_str().unwrap_or("") {
+        "rt.cert" => crate::realtime::cert(node, &s("address")),
+        "rt.join" => {
+            if seats_of(n).len() >= MAX_SEATS_PER_LINK {
+                return Err(format!("at most {MAX_SEATS_PER_LINK} rooms at once over one link"));
+            }
+            let (page, member) = (s("page"), s("member"));
+            if page.is_empty() {
+                return Err("page required".into());
+            }
+            // (Never this arcade's own player: a client plays as itself.)
+            if member.is_empty() {
+                return Err("member required: an address with its cred, or a guest (\"guest-\" + 8 hex)".into());
+            }
+            let cred = Some(ask["cred"].clone()).filter(|c| !c.is_null());
+            let mut j = crate::realtime::join_as(node, &page, &s("game"), &s("room"), Some((member, cred)))?;
+            let tok = j["token"].as_str().unwrap_or("").to_string();
+            if ask["fast"] == true {
+                crate::realtime::fast::want_fast(&tok);
+                j["fast"] = json!(true);
+            }
+            seats().insert(tok, n);
+            Ok(j)
+        }
+        "rt.send" => {
+            let tok = s("token");
+            if !mine(&tok) {
+                return Err("join the room first".into());
+            }
+            crate::realtime::send(node, &tok, ask["data"].as_str(), ask["b64"].as_str())
+        }
+        "rt.lanes" => {
+            let tok = s("token");
+            if !mine(&tok) {
+                return Err("join the room first".into());
+            }
+            crate::realtime::fast::lanes(node, &tok)
+        }
+        "rt.leave" => {
+            let tok = s("token");
+            if mine(&tok) {
+                seats().remove(&tok);
+                crate::realtime::leave(node, &tok)?;
+            }
+            Ok(json!({}))
+        }
+        _ => Err("room questions are rt.cert, rt.join, rt.send, rt.lanes and rt.leave".into()),
+    }
+}
+
+/// The events waiting for link `n`'s seats, one frame a seat; a seat the room let go says `gone` (and is forgotten).
+fn room_pushes(n: u64) -> Vec<Value> {
+    let mut out = Vec::new();
+    for tok in seats_of(n) {
+        let Ok(v) = crate::realtime::poll(&tok, 0) else { continue };
+        let gone = v["gone"] == true;
+        if gone {
+            seats().remove(&tok);
+        }
+        let events = v["events"].as_array().cloned().unwrap_or_default();
+        if events.is_empty() && !gone {
+            continue;
+        }
+        out.push(json!({"t": "lc", "op": "rt", "token": tok, "events": events, "gone": gone}));
+    }
+    out
+}
+
+fn push_rooms(link: &mut Link, n: u64) -> Result<(), LinkError> {
+    for f in room_pushes(n) {
+        link.send(&Frame::new(f))?;
+    }
+    Ok(())
+}
+
+/// A fast-lane send from link `n` (unanswered: many a second), within its FAST_PER_SEC.
+fn fast_frame(node: &Node, h: &Value, n: u64, turns: &mut (f64, Instant)) {
+    let now = Instant::now();
+    turns.0 = (turns.0 + now.duration_since(turns.1).as_secs_f64() * FAST_PER_SEC).min(FAST_PER_SEC * 2.0);
+    turns.1 = now;
+    if turns.0 < 1.0 {
+        return;
+    }
+    turns.0 -= 1.0;
+    let tok = h["token"].as_str().unwrap_or("");
+    if seats().get(tok) != Some(&n) {
+        return;
+    }
+    let to: Vec<String> = h["to"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).take(64).collect()).unwrap_or_default();
+    let _ = crate::realtime::fast::send(node, tok, h["data"].as_str(), h["b64"].as_str(), &to, h["reliable"] == true);
+}
+
 /// An error answer (or a short one: no byte budget is counted for an error).
 fn answer(link: &mut Link, id: &Value, r: Result<Value, String>) -> Result<(), LinkError> {
     match r {
@@ -631,6 +803,82 @@ mod tests {
     use super::*;
     use arcade_mesh::link::Link;
     use ed25519_dalek::SigningKey;
+
+    /// Questions as light link `n` asks them (its thread's number set, as `serve` does).
+    fn as_link(node: &Node, n: u64, peer: &str, ask: Value) -> Result<Value, String> {
+        LINK_NO.with(|c| c.set(n));
+        let r = match ask_once(node, peer, &ask, &[]) {
+            Ok(Answer::Json(v)) => Ok(v),
+            Ok(_) => Err("bytes".into()),
+            Err(e) => Err(e),
+        };
+        LINK_NO.with(|c| c.set(0));
+        r
+    }
+
+    fn events_of(n: u64, tok: &str) -> Vec<Value> {
+        room_pushes(n).into_iter().filter(|f| f["token"] == tok).flat_map(|f| f["events"].as_array().cloned().unwrap_or_default()).collect()
+    }
+
+    #[test]
+    fn rooms_over_light_links() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        let (pa, pb) = ("test-rooms-light-a", "test-rooms-light-b");
+        let (na, nb) = (900_001, 900_002);
+        // An @handle first, as for every read past getting one.
+        assert_eq!(as_link(node, na, pa, json!({"do": "rt.join", "page": "pg", "room": "r", "member": "guest-0000000a"})).unwrap_err(), crate::handlegate::NEED);
+        crate::handlegate::set_proven(pa, "tester-a");
+        crate::handlegate::set_proven(pb, "tester-b");
+        // Only over a light link, and never as this arcade's own player.
+        assert_eq!(as_link(node, 0, pa, json!({"do": "rt.join", "page": "pg", "room": "r", "member": "guest-0000000a"})).unwrap_err(), "rooms are only over a light link");
+        assert!(as_link(node, na, pa, json!({"do": "rt.join", "page": "pg", "room": "r"})).unwrap_err().starts_with("member required"));
+        // A member that isn't a guest needs a cred that vouches for it.
+        assert!(as_link(node, na, pa, json!({"do": "rt.join", "page": "pg", "room": "r", "member": "notaguest"})).is_err());
+        // Two links, two guests, one room: each sees the other.
+        let a = as_link(node, na, pa, json!({"do": "rt.join", "page": "pg", "game": "doge.craft", "room": "world-1", "member": "guest-0000000a", "fast": true})).unwrap();
+        let ta = a["token"].as_str().unwrap().to_string();
+        assert_eq!((a["fast"].clone(), a["me"]["id"].clone(), a["me"]["guest"].clone()), (json!(true), json!("guest-0000000a"), json!(true)));
+        let b = as_link(node, nb, pb, json!({"do": "rt.join", "page": "pg", "game": "doge.craft", "room": "world-1", "member": "guest-0000000b", "fast": true})).unwrap();
+        let tb = b["token"].as_str().unwrap().to_string();
+        assert_eq!(b["members"].as_array().unwrap().len(), 2, "{}", b);
+        assert!(events_of(na, &ta).iter().any(|e| e["type"] == "join" && e["member"]["id"] == "guest-0000000b"), "a hears b arrive");
+        // A token works only on the link that took it.
+        assert_eq!(as_link(node, na, pa, json!({"do": "rt.send", "token": tb, "data": "x"})).unwrap_err(), "join the room first");
+        assert_eq!(as_link(node, na, pa, json!({"do": "rt.lanes", "token": tb})).unwrap_err(), "join the room first");
+        as_link(node, na, pa, json!({"do": "rt.leave", "token": tb})).unwrap();
+        // A message: pushed to the other, not back to the sender.
+        as_link(node, nb, pb, json!({"do": "rt.send", "token": tb, "data": "{\"hi\":1}"})).unwrap();
+        let got = events_of(na, &ta);
+        assert!(got.iter().any(|e| e["type"] == "message" && e["data"] == "{\"hi\":1}" && e["member"]["id"] == "guest-0000000b"), "{got:?}");
+        assert!(events_of(nb, &tb).iter().all(|e| e["type"] != "message"));
+        // A fast send from b reaches a, who plays through the same arcade.
+        let mut turns = (FAST_PER_SEC * 2.0, Instant::now());
+        fast_frame(node, &json!({"token": tb, "to": ["guest-0000000a"], "data": "p1"}), nb, &mut turns);
+        let got = events_of(na, &ta);
+        assert!(got.iter().any(|e| e["type"] == "fast" && e["member"]["id"] == "guest-0000000b"), "{got:?}");
+        // Not from a link that doesn't hold the seat, and not past its rate.
+        fast_frame(node, &json!({"token": tb, "to": ["guest-0000000a"], "data": "p2"}), na, &mut turns);
+        assert!(events_of(na, &ta).iter().all(|e| e["type"] != "fast"));
+        let mut none = (0.0, Instant::now());
+        fast_frame(node, &json!({"token": tb, "to": ["guest-0000000a"], "data": "p3"}), nb, &mut none);
+        assert!(events_of(na, &ta).iter().all(|e| e["type"] != "fast"));
+        // The lanes, for the page's peer states.
+        assert!(as_link(node, na, pa, json!({"do": "rt.lanes", "token": ta})).is_ok());
+        // b's link ends: its seat goes, and a hears b leave.
+        drop(Seats { node, n: nb });
+        assert!(!has_seats(nb));
+        assert!(events_of(na, &ta).iter().any(|e| e["type"] == "leave" && e["member"]["id"] == "guest-0000000b"), "a hears b leave");
+        // At most MAX_SEATS_PER_LINK seats a link.
+        for i in 1..MAX_SEATS_PER_LINK {
+            as_link(node, na, pa, json!({"do": "rt.join", "page": "pg", "room": format!("more-{i}"), "member": "guest-0000000a"})).unwrap();
+        }
+        assert!(as_link(node, na, pa, json!({"do": "rt.join", "page": "pg", "room": "one-too-many", "member": "guest-0000000a"})).unwrap_err().starts_with("at most"));
+        // The cert's words, for an address of this arcade's chain.
+        assert!(as_link(node, na, pa, json!({"do": "rt.cert", "address": "nope"})).is_err());
+        drop(Seats { node, n: na });
+        assert!(!has_seats(na));
+    }
 
     fn fresh(peer: &str, ip: &str) -> Light {
         let _ = peer;
