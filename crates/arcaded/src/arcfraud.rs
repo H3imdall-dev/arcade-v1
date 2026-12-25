@@ -206,7 +206,7 @@ fn watch(node: &Node) -> Result<(), String> {
                 CHECKED.lock().unwrap().insert(l.id);
                 continue;
             }
-            if demand_oversized(node, &net, p, &l.entry, &l.id, bytes) {
+            if oversized(p, &l.entry, &l.id, bytes) {
                 continue;
             }
             if crate::sealflow::mismatch(&format!("{} coins {first}", p.key)) {
@@ -238,7 +238,7 @@ fn watch(node: &Node) -> Result<(), String> {
             if (bytes, root) == (l.entry.bytes, l.entry.root) {
                 continue;
             }
-            if demand_oversized(node, &net, p, &l.entry, &l.id, bytes) {
+            if oversized(p, &l.entry, &l.id, bytes) {
                 continue;
             }
             if crate::sealflow::mismatch(&format!("{} ord {first}", p.key)) {
@@ -288,7 +288,7 @@ fn watch(node: &Node) -> Result<(), String> {
                 CHECKED.lock().unwrap().insert(l.id);
                 continue;
             }
-            if demand_oversized(node, &net, p, &l.entry, &l.id, bytes) {
+            if oversized(p, &l.entry, &l.id, bytes) {
                 continue;
             }
             if crate::sealflow::mismatch(&format!("{} blocks {first}", p.key)) {
@@ -330,9 +330,12 @@ fn watch(node: &Node) -> Result<(), String> {
                 }
                 continue;
             }
+            if !reachable && !reg.demands_next(&l.id, &node.identity.verifying_key().to_bytes()) {
+                continue; // another arcade's turn: looked at again next round
+            }
             if !reachable {
                 eprintln!("arc: no holder of the listed {} segment {first}..={last} hands out its leaves: demanding them on the chain", p.name);
-                let _ = demand(node, &net, &l.id, 0, DEMAND_LEAVES);
+                let _ = demand(node, &net, &l.id, 0, 16);
                 CHECKED.lock().unwrap().insert(l.id);
                 continue;
             }
@@ -399,25 +402,17 @@ fn their_hashes(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::C
     Some(theirs)
 }
 
-/// A listing far bigger than the segment made here (`ours` bytes) isn't fetched to be compared: some of its leaves are
-/// demanded on the chain instead, at a place its poster can't know before. Whether it was such a one.
-fn demand_oversized(node: &Node, net: &Net, p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, ours: u64) -> bool {
+/// Whether a listing is far bigger than the segment made here (`ours` bytes): not fetched to be compared, and never
+/// attested here (its root isn't ours). Its leaves aren't demanded on the chain either: its poster can answer, and an
+/// answered demand costs the arcade that asked its draw weight, which would be every arcade that looked.
+fn oversized(p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, ours: u64) -> bool {
     if near_size(e.bytes, ours) {
         return false;
     }
-    let first = demand_place(e.leaves(), rand_core::RngCore::next_u64(&mut rand_core::OsRng));
-    eprintln!("arc: the listed {} segment {}..={} says {} bytes where ours has {ours}: demanding leaves {first}..{} on the chain", p.name, e.first, e.last, e.bytes, first + DEMAND_LEAVES);
-    let _ = demand(node, net, seg, first, DEMAND_LEAVES);
-    CHECKED.lock().unwrap().insert(*seg);
+    if CHECKED.lock().unwrap().insert(*seg) {
+        eprintln!("arc: the listed {} segment {}..={} says {} bytes where ours has {ours}: not the one this arcade makes, and too big to compare", p.name, e.first, e.last, e.bytes);
+    }
     true
-}
-
-/// Leaves demanded of a segment nobody could compare.
-const DEMAND_LEAVES: u64 = 16;
-
-/// Where among `leaves` a demand starts, for the random `at`.
-fn demand_place(leaves: u64, at: u64) -> u64 {
-    at % (leaves.saturating_sub(DEMAND_LEAVES) + 1)
 }
 
 /// Whether a listed size is one worth comparing with ours: at most twice as much, and some.
@@ -930,9 +925,6 @@ mod tests {
     fn claimed_sizes_are_bounded() {
         assert!(near_size(1_000, 1_000) && near_size(3 << 30, 2 << 30));
         assert!(!near_size(1 << 60, 2 << 30) && !near_size(u64::MAX, 2 << 30) && !near_size(1 << 40, 0));
-        for (leaves, at) in [(17u64, 5u64), (1 << 53, u64::MAX), (1_000, 984), (1_000, 985)] {
-            assert!(demand_place(leaves, at) + DEMAND_LEAVES <= leaves);
-        }
         assert_eq!(unit_span(100, 400, 1_000, 80), Some(300));
         assert_eq!(unit_span(100, 100 + (1 << 62), u64::MAX, 80), None);
         assert_eq!(unit_span(100, 1_001, 1_000, 80), None, "past the units");

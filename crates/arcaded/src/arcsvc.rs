@@ -408,7 +408,7 @@ struct Peer {
     undelivered: Option<Hash256>,
     /// When it named blocks it then brought nothing of, within the hour and since it last brought one we took.
     empty_names: VecDeque<Instant>,
-    /// Since when it owes what we asked it for: from the first ask until it brings a block we take.
+    /// Since when it owes a block it named that we lack: until it brings one we take, or has been given OWED.
     owes: Option<Instant>,
 }
 
@@ -420,6 +420,15 @@ const OWED: Duration = Duration::from_secs(30);
 const TIP_RECENT_SECS: u64 = 3_600;
 
 impl Peer {
+    /// It named its tip (`wants`: one we lack). A new one is owed from now on, also while an answer to an earlier ask is
+    /// still coming in: that answer need never end.
+    fn name_block(&mut self, wants: Option<Hash256>, now: Instant) {
+        if wants.is_some() && wants != self.undelivered {
+            self.owes.get_or_insert(now);
+        }
+        self.wants = wants;
+    }
+
     /// Our ask of it ran out and brought nothing: remembered once for each block it names.
     fn brought_nothing(&mut self, now: Instant) {
         if self.wants.is_none() || self.undelivered == self.wants {
@@ -2643,7 +2652,7 @@ pub fn on_frame(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError
                     p.said = None;
                 }
                 p.heard = true;
-                p.wants = (!have).then_some(id);
+                p.name_block((!have).then_some(id), Instant::now());
                 if let Some(h) = ours.or(f.head["h"].as_u64()) {
                     p.told_height = Some((h, Instant::now()));
                 }
@@ -4974,6 +4983,19 @@ mod tests {
         let mut turned = Peer { owes: ago(31), ..Default::default() };
         turned.look_over(now);
         assert_eq!((turned.empty_names.len(), turned.owes), (1, None), "named one we have in between");
+        // One answer that never ends, and a new name after each: every name runs out by itself.
+        let mut p = Peer { parts: Some((900, Vec::new())), ..Default::default() };
+        let mut t = now;
+        for n in 1..=EMPTY_NAMES as u8 {
+            p.name_block(Some(Hash256([n; 32])), t);
+            assert!(p.leads(t), "a new name counts at first");
+            t += OWED + Duration::from_secs(1);
+            (p.asked, p.answer_at) = (Some(t), Some(t));
+            p.look_over(t);
+            assert!(!p.leads(t));
+        }
+        p.name_block(Some(Hash256([99; 32])), t);
+        assert!(!p.leads(t), "and then none counts");
     }
 
     #[test]

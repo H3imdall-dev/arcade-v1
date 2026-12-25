@@ -518,7 +518,14 @@ pub fn check_auxpow_proof(params: &ChainParams, h: &Header, id: Hash256, a: &cra
 /// breaks the rules.
 pub fn check_copy_auxpow(params: &ChainParams, b: &crate::block::Block, height: u32) -> Result<(), String> {
     match &b.auxpow {
-        Some(a) if params.block_rules.is_some_and(|r| r.enforced) => check_auxpow_proof(params, &b.header, b.hash(), a, height),
+        Some(a) if params.block_rules.is_some_and(|r| r.enforced) => {
+            // A coinbase's witness is one 32-byte value; the proof doesn't cover it, so more is something added to the copy.
+            let added = |i: &crate::tx::TxIn| i.witness.len() > 1 || i.witness.iter().any(|w| w.len() != 32);
+            if a.coinbase.inputs.iter().any(added) {
+                return Err("its merged-mining proof carries bytes that are no part of it".into());
+            }
+            check_auxpow_proof(params, &b.header, b.hash(), a, height)
+        }
         _ => Ok(()),
     }
 }
@@ -2084,6 +2091,12 @@ mod tests {
         assert!(ruled.block_rules.is_some_and(|r| r.enforced));
         let mut b = crate::block::Block { id: e.header.hash(), header: e.header, auxpow: e.auxpow.clone(), txs: Vec::new(), sig: None, extra: Vec::new() };
         check_copy_auxpow(&ruled, &b, 7_856_101).unwrap();
+        // A witness of any size leaves the parent coinbase's id, and so the proof, as it was.
+        for (witness, fine) in [(vec![vec![0; 32]], true), (vec![vec![0; 4_000_000]], false), (vec![vec![0; 32]; 2], false)] {
+            b.auxpow.as_mut().unwrap().coinbase.inputs[0].witness = witness;
+            assert_eq!(check_copy_auxpow(&ruled, &b, 7_856_101).is_ok(), fine);
+        }
+        b.auxpow.as_mut().unwrap().coinbase.inputs[0].witness.clear();
         // Another parent coinbase under the same block id.
         let a = b.auxpow.as_mut().unwrap();
         a.coinbase.txid = Hash256([5; 32]);
