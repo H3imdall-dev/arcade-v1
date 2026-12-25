@@ -11,7 +11,7 @@ arcade-chaindb = { version = "0.1.0", path = "../arcade-chaindb" }
 arcade-ledger = { version = "0.1.0", path = "../arcade-ledger" }
 arcade-store = { version = "0.1.0", path = "../arcade-store" }
 hex = "0.4.3"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 
