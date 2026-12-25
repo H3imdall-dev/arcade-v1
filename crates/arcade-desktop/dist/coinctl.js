@@ -138,6 +138,8 @@ function ccSplitBox() {
     h("div", {}, sp.ids.length > 1 ? `Join ${sp.ids.length} coins (${coins(sp.value, ch.key)}) and split them into ` : `Split ${coins(sp.value, ch.key)} into `, label, " coins"),
     sp.ids.length > 1 ? null : h("div", { class: "muted" }, "Tick other coins on this address first to join them in."),
     range, line,
+    // How sure the arcade is that these coins carry no inscription, as Send says it.
+    sp.plan ? cautionLine(sp.plan.caution) : null,
     sp.err ? h("div", { class: "bad" }, sp.err) : null,
     h("div", { class: "row" }, review, go, h("button", { class: "small", onclick: () => { CC.split = null; ccDraw(); } }, "Cancel")));
 }

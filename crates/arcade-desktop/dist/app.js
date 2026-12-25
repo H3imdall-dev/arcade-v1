@@ -819,18 +819,23 @@ async function refreshWallet() {
     const links = window.arcadeExplorer?.links ? await window.arcadeExplorer.links() : {};
     const addrs = [w.address, ...(w.own ? w.kinds.filter((k) => k.address !== w.address).map((k) => k.address) : [])];
     // Block maps (4200000.dogemap and the like) the wallet's addresses hold: read beside the address (explorer.maps_held,
-    // the maps index). Their claims look like names, so the NFTs and Other lists leave them out, and Names lists names only.
+    // the maps index), and never waited for: the rest of the wallet shows first. Their claims look like names, so the NFTs and Other lists leave them out, and Names lists names only.
     const mapsOf = Promise.all(addrs.map((a) => api("explorer.maps_held", { chain: ch.key, address: a, n: 500 }).catch((e) => ({ error: e.message }))));
     const [view, ...others] = await Promise.all(addrs
       .map((a) => api("explorer.address", { chain: ch.key, address: a, ...links, split: true, ins_limit: W.insN }).catch((e) => ({ error: e.message }))));
-    {
-      const got = await mapsOf, ok = got.filter((m) => m && !m.error);
-      if (view && !view.error) {
+    if (view && !view.error) {
+      // Until they're read: the maps shown before (the same wallet's), or a note.
+      const was = W.view;
+      if (was && was.maps) { view.maps = was.maps; view.maps_total = was.maps_total; view.maps_filling = was.maps_filling; } else view.maps_wait = true;
+      mapsOf.then((got) => {
+        const ok = got.filter((m) => m && !m.error);
+        view.maps_wait = false;
         view.maps = ok.length ? ok.flatMap((m) => m.items || []) : null;
         view.maps_total = ok.reduce((t, m) => t + (m.total || 0), 0);
         view.maps_filling = ok.some((m) => m.complete === false);
         view.maps_error = ok.length ? "" : (got.find((m) => m && m.error) || {}).error || "";
-      }
+        if (W.view === view && W.viewKey === key && W.tab === "maps") drawPane(ch);
+      });
     }
     // Activity and NFTs of every address type of this wallet, in one list (tokens: the address shown).
     for (const o of others) {
@@ -1265,7 +1270,7 @@ function drawPane(ch) {
     // Block maps this wallet holds, each the first claim of its block (explorer.maps_held), with its picture (its
     // block's transactions as squares: explorer.map_picture, drawn by the arcade from the block, read as they're shown).
     const list = (v.maps || []).slice().sort((a, b) => (b.n || 0) - (a.n || 0));
-    const note = v.maps == null ? `Maps aren't shown: no arcade keeping ${ch.name}'s maps index answered (add it in Chains & Coins).${v.maps_error ? ` (${v.maps_error})` : ""}`
+    const note = v.maps_wait ? "Looking for block maps…" : v.maps == null ? `Maps aren't shown: no arcade keeping ${ch.name}'s maps index answered (add it in Chains & Coins).${v.maps_error ? ` (${v.maps_error})` : ""}`
       : v.maps_filling ? `${ch.name}'s maps index is still filling in: maps you hold may not all show yet.` : "";
     const shown = list.slice(0, 500);
     pane.replaceChildren(note && v.maps != null ? h("p", { class: "note" }, note) : "",
@@ -1356,16 +1361,16 @@ function drawPane(ch) {
 }
 
 // A block map's picture (explorer.map_picture: an SVG of its block's transactions), kept for this run; null when the
-// arcade can't draw it. One at a time, newest asked first, so a wallet of many maps doesn't flood the arcade.
+// arcade can't draw it (then it is asked again the next time it shows). One at a time, newest asked first, so a wallet of many maps doesn't flood the arcade.
 const MAP_PICS = new Map();
 let mapPicLine = Promise.resolve();
 function mapPicture(chain, claim) {
   const k = chain + "|" + claim;
   if (!MAP_PICS.has(k)) {
     const p = mapPicLine.then(() => api("explorer.map_picture", { chain, map: claim })).then((r) => (r && r.svg) || null, () => null);
-    mapPicLine = p.then(() => {});
     if (MAP_PICS.size > 2000) MAP_PICS.clear();
     MAP_PICS.set(k, p);
+    mapPicLine = p.then((svg) => { if (!svg && MAP_PICS.get(k) === p) MAP_PICS.delete(k); });
   }
   return MAP_PICS.get(k);
 }
