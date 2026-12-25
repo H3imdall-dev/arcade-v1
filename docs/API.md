@@ -467,6 +467,7 @@ from the arcade's own lookups, never from the page's words:
 |---|---|---|---|---|
 | `apps.store` | `/api/v1/apps/store` | public | sort?, q?, flagged? | The App Store: app cards from every chain with the arcade ledger (popular or new; starred first). Each card's `trust` {level, holders, checked, note}: green = this arcade's ledger or 2+ arcades alike, yellow = one arcade's word. |
 | `apps.installed` | `/api/v1/apps/installed` | read | — | Apps installed on this arcade, each at its newest version. |
+| `apps.page` | `/api/v1/apps/page` | read | chain, txid | An app version's page as text (a theme is read from it), checked against its inscription's first transaction when another arcade sends it. HTML up to 256 KB. Returns `{type, sha256, text}`. |
 | `apps.install` | `/api/v1/apps/install` | admin | chain, txid | Install an app (it follows its author's updates). |
 | `apps.uninstall` | `/api/v1/apps/uninstall` | admin | id | Uninstall an app. |
 | `apps.star` | `/api/v1/apps/star` | admin | chain, txid, on? | Star or unstar an app (starred show first). |

@@ -1143,6 +1143,30 @@ pub fn store_with(node: &Node, sort: &str, q: &str, show_flagged: bool, category
     }))
 }
 
+/// The longest page apps.page gives as text.
+const PAGE_TEXT_MOST: usize = 256 << 10;
+
+/// An app version's page as text: the bytes /app/ serves for it, checked the same way when another arcade sent them.
+pub fn page(node: &Node, chain: &str, txid: &str) -> Result<Value, String> {
+    let p = arcade_chain::params::by_key(chain).ok_or("unknown chain")?;
+    let txid = txid.trim().to_lowercase();
+    if txid.len() != 64 || !txid.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("txid: 64 hex digits".into());
+    }
+    let c = crate::pagechain::content(node, p, &txid)?;
+    page_text(&c.0, &c.2).map(|text| json!({"type": c.0, "sha256": c.1, "text": text}))
+}
+
+fn page_text(ctype: &str, bytes: &[u8]) -> Result<String, String> {
+    if ctype.split(';').next().unwrap_or("").trim().to_lowercase() != "text/html" {
+        return Err(format!("this app's page isn't HTML ({ctype})"));
+    }
+    if bytes.len() > PAGE_TEXT_MOST {
+        return Err(format!("this app's page is over {} KB", PAGE_TEXT_MOST >> 10));
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| "this app's page isn't UTF-8 text".into())
+}
+
 /// The apps installed here, each at its newest version.
 pub fn installed(node: &Node) -> Value {
     add_defaults(node);
@@ -1802,6 +1826,14 @@ mod trust_tests {
         assert_eq!((owner.as_str(), vs.len()), ("P", 1), "P's app stays P's, as it was");
         let (_, owner, vs) = of_p(json!(true));
         assert_eq!((owner.as_str(), vs.iter().any(|v| v.txid == "cc")), ("M", true), "a checked one still counts");
+    }
+
+    #[test]
+    fn an_app_page_is_given_as_text_only_when_it_is_html() {
+        assert_eq!(page_text("text/html; charset=utf-8", b"<p>hi").unwrap(), "<p>hi");
+        assert!(page_text("image/svg+xml", b"<svg/>").is_err());
+        assert!(page_text("text/html", &vec![b'a'; PAGE_TEXT_MOST + 1]).is_err());
+        assert!(page_text("text/html", &[0xff, 0xfe]).is_err());
     }
 
     /// Nor put a version of its own into it: an unchecked one stands alone, and not beside a checked one.

@@ -548,6 +548,7 @@ cmds! {
     "apps.chain_default" Admin "chain" "Keep the App Store's default chain choice: \"\" every chain, \"multi\" multichain apps, or a chain key." => "{chain_default}";
     "apps.categories" Public "" "The App Store's known categories (games, apps, social, node modules); a card may name any other.";
     "apps.installed" Read "" "Apps installed on this arcade, each at its newest version.";
+    "apps.page" Read "chain, txid" "An app version's page as text (a theme is read from it), checked against its inscription's first transaction when another arcade sends it. HTML up to 256 KB." => "{type, sha256, text}";
     "apps.install" Admin "chain, txid" "Install an app (it follows its author's updates).";
     "apps.uninstall" Admin "id" "Uninstall an app.";
     "apps.star" Admin "chain, txid, on?" "Star or unstar an app (starred show first).";

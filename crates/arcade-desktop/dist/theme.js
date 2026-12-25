@@ -98,10 +98,14 @@ const THEME = (() => {
     return out;
   }
 
-  // Every length a theme writes, in an allowed unit and under a cap in pixels (an em counted as 16 px).
+  // Every length a theme writes, in an allowed unit and under a cap in pixels (an em counted as 24 px).
   // Any other unit (cm, pt, in, vh, dvh, vw, ...) is refused, so no shadow, bar or margin can grow over a
   // screen. Percentages only where they can't: background positions and sizes, gradient stops, corners.
-  const UNITS = { "": 0, px: 1, em: 16, rem: 16, "%": 0, deg: 0, s: 0, ms: 0 };
+  // No font size is over 24 px, and none is given but in px, so an em is never more than that.
+  const UNITS = { "": 0, px: 1, em: 24, rem: 24, "%": 0, deg: 0, s: 0, ms: 0 };
+  // The only functions a value may use. None adds up or picks lengths (calc, min, max, clamp, var, env ...): each
+  // length is capped by itself, so a sum of small ones would be a large one.
+  const FUNCS = /^(rgba?|hsla?|(repeating-)?(linear|radial|conic)-gradient|blur|saturate|cubic-bezier|steps|url)$/i;
   function lengthsOk(prop, value) {
     // Colours aren't lengths: #rrggbb, rgb()/hsl() and their alpha forms are taken out first.
     const v = value.replace(/#[0-9a-fA-F]{3,8}\b/g, " ").replace(/\b(rgba?|hsla?)\([^)]*\)/gi, " ");
@@ -160,6 +164,10 @@ const THEME = (() => {
       const prop = d.slice(0, at).trim().toLowerCase(); const value = d.slice(at + 1).trim();
       if (!PROPS.has(prop)) throw new Error(`frame CSS: ${prop} isn't one a theme may set`);
       if (/!important|expression|url\(|attr\(|image-set|element\(|@/i.test(value.replace(WALL_IN, ""))) throw new Error(`frame CSS: ${prop}: ${value.slice(0, 40)} isn't allowed`);
+      const fn = [...value.replace(WALL_IN, "").matchAll(/([a-z-][a-z0-9-]*)\(/gi)].map((m) => m[1]).find((f) => !FUNCS.test(f));
+      if (fn) throw new Error(`frame CSS: ${prop}: ${fn}() isn't allowed`);
+      if (prop === "font-size" && !/^\d+(\.\d+)?px$/.test(value)) throw new Error("frame CSS: font-size is a number of px");
+      if (prop === "outline-offset" && /-/.test(value) && !lastParts(sel).every((ps) => ps.some((p) => SMALL.has(p)))) throw new Error("frame CSS: an outline inside only on the frame's bars, buttons and icons");
       if (/url\(/i.test(value) && !(prop === "background-image" || prop === "background")) throw new Error(`frame CSS: pictures only as a background`);
       if (SIZES.has(prop) && !lastParts(sel).every((ps) => ps.some((p) => SMALL.has(p)))) throw new Error(`frame CSS: ${prop} only on the frame's bars, buttons and icons`);
       if (prop === "backdrop-filter" && !/^(none|blur\(\s*\d{1,2}(\.\d+)?px\s*\)(\s+saturate\(\s*\d{1,3}%\s*\))?)$/.test(value)) throw new Error("frame CSS: backdrop-filter is blur(...) only");
@@ -300,7 +308,12 @@ body[data-themed] select:focus-visible,body[data-themed] input[type=file]:focus-
 [hidden]{display:none!important}
 button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:default}
 .frame{position:fixed;inset:0;display:flex;flex-direction:column;overflow:hidden;font-size:13px;line-height:1.3}
-.menubar,.topbar{display:flex;align-items:center;flex:none;user-select:none;position:relative;z-index:40}
+/* What holds the screens lies over every bar, so nothing a bar draws outside itself (a shadow, an outline, a clock's
+   padding) covers a screen; a bar is over them only while a menu of it is open. */
+.wmain,.middle{position:relative;z-index:10}
+.wmain>.wbody,.desk{z-index:10}
+.menus-open{z-index:40!important}
+.menubar,.topbar{display:flex;align-items:center;flex:none;user-select:none;position:relative;z-index:0}
 .mbitem{position:relative}
 .mbitem>button{padding:4px 10px}
 .menu{position:absolute;left:0;top:100%;min-width:200px;display:flex;flex-direction:column;z-index:60;padding:3px 0}
@@ -332,13 +345,13 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
 .tbtns{display:flex;gap:2px;flex:none}
 .tbtn{display:inline-flex;align-items:center;justify-content:center;width:18px;height:16px;line-height:1}
 .win>.wbody{flex:1}
-.bar{display:flex;align-items:center;gap:4px;flex:none;position:relative;z-index:40}
+.bar{display:flex;align-items:center;gap:4px;flex:none;position:relative;z-index:0}
 .start{display:flex;align-items:center;gap:4px;white-space:nowrap}
 .tasks{flex:1;display:flex;gap:3px;overflow:hidden;min-width:0}
 .task{display:flex;align-items:center;gap:4px;min-width:0;max-width:170px;flex:0 1 170px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .tray{display:flex;align-items:center;gap:8px;flex:none;white-space:nowrap}
 .clock{white-space:nowrap}
-.dock{display:flex;gap:6px;flex:none;align-items:center;z-index:45}
+.dock{display:flex;gap:6px;flex:none;align-items:center;z-index:0}
 .dock-left{flex-direction:column;justify-content:flex-start}
 .dock-bottom{justify-content:center}
 .ditem{width:40px;height:40px;display:flex;align-items:center;justify-content:center}
@@ -349,6 +362,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
 .menubar{flex-wrap:wrap}
 .statusbar{flex-wrap:wrap;min-width:0}
 .tray{min-width:0;overflow:hidden}
+.menus-open .tray{overflow:visible}
 .dock-left{overflow-y:auto;overflow-x:hidden}
 .dock-bottom{overflow-x:auto;max-width:100%}
 /* a narrow window frame (layout "window"): the toolbar shows its icons only */
@@ -400,8 +414,9 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
           list.append(i);
         }
       };
-      b.onclick = async (e) => { e.stopPropagation(); const was = !list.hidden; closeMenus(); if (!was) { await fill(); list.hidden = false; m.classList.add("on"); } };
-      b.onmouseenter = async () => { if (root.querySelector(".mbitem.on") && list.hidden) { closeMenus(); await fill(); list.hidden = false; m.classList.add("on"); } };
+      const show = async () => { await fill(); list.hidden = false; m.classList.add("on"); m.closest(".menubar,.topbar")?.classList.add("menus-open"); };
+      b.onclick = async (e) => { e.stopPropagation(); const was = !list.hidden; closeMenus(); if (!was) await show(); };
+      b.onmouseenter = async () => { if (root.querySelector(".mbitem.on") && list.hidden) { closeMenus(); await show(); } };
       m.append(b, list);
       return m;
     });
@@ -420,7 +435,17 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
   function closeMenus() {
     root?.querySelectorAll(".menu,.startmenu").forEach((x) => { x.hidden = true; });
     root?.querySelectorAll(".mbitem.on,.start.on").forEach((x) => x.classList.remove("on"));
+    root?.querySelectorAll(".menus-open").forEach((x) => x.classList.remove("menus-open"));
+    liftChain();
   }
+  // The chain picker's own menu (explorer.js) opens from the bar that holds it: that bar is above the screens meanwhile.
+  function liftChain() {
+    const m = document.getElementById("cs-menu");
+    const bar = root?.querySelector('slot[name="chain"]')?.closest(".menubar,.topbar,.bar");
+    bar?.classList.toggle("menus-open", !!(m && !m.hidden) || !!bar.querySelector(".mbitem.on"));
+  }
+  const csMenu = document.getElementById("cs-menu");
+  if (csMenu) new MutationObserver(liftChain).observe(csMenu, { attributes: true, attributeFilter: ["hidden"] });
 
   function statusParts() {
     const sync = el("span", "sync"); const s = document.createElement("slot"); s.name = "conn"; sync.append(s);
@@ -731,13 +756,14 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
   const write = (k, v) => { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch {} };
 
   async function installedThemes() {
-    const list = await api("apps.installed");
+    return themesIn(await api("apps.installed"));
+  }
+  function themesIn(list) {
     return (list || []).filter((a) => !a.missing && !a.removed && a.card?.category === "themes");
   }
   async function manifestOf(a) {
-    // An app page is an arcade ledger inscription (INSC): its text, up to 64 KB, as the Explorer reads it.
-    const r = await api("explorer.ledger_inscription", { chain: a.chain, id: a.txid });
-    const text = r?.content?.text;
+    // An app page is an arcade ledger inscription (INSC): its text, checked as the page of an app that is opened is.
+    const text = (await api("apps.page", { chain: a.chain, txid: a.txid }))?.text;
     if (typeof text !== "string") throw new Error("this theme's page couldn't be read here (is its chain kept or borrowed?)");
     return fromPage(text);
   }
@@ -762,7 +788,10 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
     if (th) draw(th, ref.id);
     // then the newest version of it, in the background: a publisher's update is worn at the next start
     try {
-      const a = (await installedThemes()).find((x) => x.id === ref.id);
+      const list = await api("apps.installed");
+      const a = themesIn(list).find((x) => x.id === ref.id);
+      // Still installed, but its card can't be checked just now: the theme as it was checked last stays.
+      if (!a && (list || []).some((x) => x.id === ref.id && x.unchecked)) return;
       if (!a) { write(KEY, null); write(CACHE, null); if (th) location.reload(); return; }
       if (a.txid !== cached?.txid) {
         const fresh = await manifestOf(a);
