@@ -211,9 +211,42 @@ fn sort_dir(path: &Path) -> std::path::PathBuf {
     path.parent().unwrap_or(Path::new(".")).join(format!(".arcade-sort-{}", std::process::id()))
 }
 
+/// Open a snapshot to read. It may be another arcade's, so nothing in it is trusted: SQLite is set not to act on what
+/// the file's own schema says, and only a file of plain tables (and their indexes) is read. A view, a trigger, a virtual
+/// table or a generated column is code the file brings along, and no snapshot has one.
 fn open(path: &Path) -> Result<Connection> {
-    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .map_err(|x| format!("{}: {x}", path.display()))?;
+    let bad = |x: rusqlite::Error| format!("{}: {x}", path.display());
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(bad)?;
+    use rusqlite::config::DbConfig;
+    c.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(bad)?;
+    c.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false).map_err(bad)?;
+    // (Settings of the connection, before anything of the file is read.)
+    c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA cell_size_check=ON;").map_err(bad)?;
+    let refuse = |what: String| Err(format!("{}: not a snapshot: it has {what}", path.display()));
+    let mut tables = Vec::new();
+    {
+        let mut st = c.prepare("SELECT type, name, rootpage, sql FROM sqlite_master").map_err(bad)?;
+        let mut rows = st.query([]).map_err(bad)?;
+        while let Some(r) = rows.next().map_err(bad)? {
+            let (kind, name): (String, String) = (r.get(0).map_err(bad)?, r.get(1).map_err(bad)?);
+            let (page, sql): (Option<i64>, Option<String>) = (r.get(2).map_err(bad)?, r.get(3).map_err(bad)?);
+            // A virtual table is a "table" with no page of its own.
+            let made = sql.unwrap_or_default().trim_start().to_ascii_uppercase();
+            if !matches!(kind.as_str(), "table" | "index") || page.is_none_or(|n| n <= 0) || made.starts_with("CREATE VIRTUAL") {
+                return refuse(format!("a {kind} {name:?} that isn't a plain table"));
+            }
+            if kind == "table" {
+                tables.push(name);
+            }
+        }
+    }
+    for t in tables {
+        let mut st = c.prepare(&format!("PRAGMA table_xinfo(\"{}\")", t.replace('"', "\"\""))).map_err(bad)?;
+        let hidden = st.query_map([], |r| r.get::<_, i64>("hidden")).map_err(bad)?.collect::<std::result::Result<Vec<_>, _>>().map_err(bad)?;
+        if hidden.iter().any(|h| *h != 0) {
+            return refuse(format!("a computed column in {t:?}"));
+        }
+    }
     Ok(c)
 }
 
@@ -1039,4 +1072,40 @@ pub fn ord_moves(path: &Path, base: u32, chunks: &[u32]) -> Result<BTreeMap<u32,
         out.insert(c, (whole && n == 100).then(|| hex::encode(sha2::Sha256::digest(cat.as_bytes()))));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+
+    /// Only a file of plain tables is read: whatever else a snapshot from another arcade brings along would run as SQL.
+    #[test]
+    fn only_plain_tables_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let try_with = |extra: &str| {
+            let f = dir.path().join("s.sqlite");
+            let _ = std::fs::remove_file(&f);
+            let c = Connection::open(&f).unwrap();
+            c.execute_batch("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; CREATE TABLE \"odd \"\"name\" (a INTEGER, b TEXT UNIQUE);
+                             CREATE INDEX i ON meta (v); INSERT INTO meta VALUES ('rules', '7');").unwrap();
+            c.execute_batch(extra).unwrap();
+            drop(c);
+            open(&f).map(|c| meta(&c, "SELECT v FROM meta WHERE k=?", "rules").unwrap())
+        };
+        assert_eq!(try_with("").unwrap().as_deref(), Some("7"));
+        for extra in [
+            "CREATE VIEW block AS WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x) SELECT n AS height FROM x;",
+            "CREATE TABLE block (height INTEGER, line TEXT AS (hex(zeroblob(10))) VIRTUAL);",
+            "CREATE TABLE block (height INTEGER, line TEXT AS (height + 1) STORED);",
+            "CREATE TRIGGER t AFTER INSERT ON meta BEGIN DELETE FROM meta; END;",
+            "CREATE VIRTUAL TABLE block USING fts5 (line);",
+        ] {
+            let e = try_with(extra).unwrap_err();
+            assert!(e.contains("not a snapshot"), "{extra}: {e}");
+        }
+        // The file is only ever read.
+        let f = dir.path().join("s.sqlite");
+        try_with("").unwrap();
+        assert!(open(&f).unwrap().execute("DELETE FROM meta", []).is_err());
+    }
 }
