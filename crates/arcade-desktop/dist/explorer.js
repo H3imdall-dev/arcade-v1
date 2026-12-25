@@ -170,7 +170,7 @@
     else if (c.kind === "text" || c.kind === "html" || c.kind === "svg") t.append(h("pre", {}, (c.text || "").slice(0, big ? 20000 : 400)));
     else if (c.kind === "missing") t.append(h("div", { class: "x-ph" }, "content not stored"));
     // PDF, 3D models and other binaries: the type and size (↗ opens the content on its own).
-    else t.append(placeholder(type || "binary", c));
+    else t.append(placeholder(screenedWhy(c) || type || "binary", c));
     if (!big) t.append(h("span", { class: "tag" }, (i.ct || "").split(";")[0] || "no type"));
     return t;
   }

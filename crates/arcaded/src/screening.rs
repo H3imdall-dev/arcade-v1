@@ -389,6 +389,87 @@ pub fn gate(node: &Node, local: bool, reveal: bool, ctype: &str, bytes: &[u8]) -
     gate_with(local, reveal, ctype, bytes, &|sha| stored(node, sha), &marks)
 }
 
+/// What a preview inside an answer (JSON, not a route's own bytes) may hold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Preview {
+    Show,
+    /// Covered for the reason said: "sensitive", "marked", "checking" (queued), or "unchecked" (a screener could not say).
+    Cover(&'static str),
+    /// No screener works, or it is too big to send: shown to the operator when the setting says so ([`shows_unchecked_here`]).
+    Unchecked,
+    /// Never sent: "illegal".
+    Refuse,
+}
+
+/// Whether anything is screened or marked here at all (off, and nothing marked: every preview is as it always was).
+pub fn on() -> bool {
+    let mode = st().0.lock().unwrap().cfg.mode;
+    mode != Mode::Off || crate::screenmarks::has_own()
+}
+
+/// Whether the operator sees content not checked while no screener works (the setting).
+pub fn shows_unchecked_here() -> bool {
+    st().0.lock().unwrap().cfg.show_here
+}
+
+/// [`gate`] for a preview: the same verdicts and marks, without waiting. One with no verdict yet is queued behind what
+/// pages wait for.
+pub fn preview(node: &Node, ctype: &str, bytes: &[u8]) -> Preview {
+    let marks = Marks { any_own: crate::screenmarks::has_own(), own: &crate::screenmarks::own_word, others: &crate::screenmarks::others };
+    let v = preview_with(ctype, bytes, &|sha| stored(node, sha), &marks);
+    if v == Preview::Cover("checking") {
+        ahead(node, ctype, bytes);
+    }
+    v
+}
+
+fn preview_with(ctype: &str, bytes: &[u8], lookup: &dyn Fn(&str) -> Option<(String, String)>, marks: &Marks) -> Preview {
+    let (mode, count_others) = {
+        let s = st().0.lock().unwrap();
+        (s.cfg.mode, s.cfg.others_marks)
+    };
+    if mode == Mode::Off && !marks.any_own || bytes.is_empty() {
+        return Preview::Show;
+    }
+    let Some(kind) = kind_of(ctype, bytes) else { return Preview::Show };
+    let sha = hex::encode(Sha256::digest(bytes));
+    let own = (marks.own)(&sha);
+    if own == Some(true) {
+        return Preview::Cover("sensitive");
+    }
+    if mode == Mode::Off {
+        return Preview::Show;
+    }
+    match lookup(&sha) {
+        Some(v) if !matches!(v.0.as_str(), "ok" | "sensitive") => Preview::Refuse,
+        _ if own == Some(false) => Preview::Show,
+        Some(v) if v.0 == "sensitive" => Preview::Cover("sensitive"),
+        Some(_) if count_others && (marks.others)(&sha).strong => Preview::Cover("marked"),
+        Some(_) => Preview::Show,
+        None if kind == Kind::Picture && bytes.len() > PICTURE_MAX || !working() => Preview::Unchecked,
+        None if no_verdict(&sha) => Preview::Cover("unchecked"),
+        None => Preview::Cover("checking"),
+    }
+}
+
+/// The gate for a picture or text too big to be read whole for a check: as any content not checked.
+pub fn gate_unread(local: bool, ctype: &str) -> Gate {
+    let (mode, show_here) = {
+        let s = st().0.lock().unwrap();
+        (s.cfg.mode, s.cfg.show_here)
+    };
+    match kind_of(ctype, b"text") {
+        Some(kind) if mode != Mode::Off && !(local && show_here) => cover(kind, "unchecked"),
+        _ => Gate::Show,
+    }
+}
+
+/// Whether content of this type is ever checked, and the most of it one check takes in.
+pub fn checks(ctype: &str) -> bool {
+    kind_of(ctype, b"text").is_some()
+}
+pub const CHECK_MAX: usize = PICTURE_MAX;
+
 /// Check content ahead of a page asking for it (a list's pictures, crate::explorer): queued when this arcade's
 /// screener answers and nothing decided it yet, behind everything a page is waiting for; never waits. The operator's
 /// own marks need no check.
@@ -1001,6 +1082,10 @@ pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
         if !u.is_empty() && !(u.starts_with("http://") || u.starts_with("https://")) {
             return Err("url: your model server's OpenAI address, e.g. http://127.0.0.1:8080/v1".into());
         }
+        // The key was given for the server it was set with: another address starts without one.
+        if cfg.url != u {
+            cfg.key.clear();
+        }
         cfg.url = u.to_string();
     }
     if let Some(m) = req["model"].as_str() {
@@ -1247,6 +1332,15 @@ mod tests {
         assert_eq!(st().0.lock().unwrap().queue.len(), 1, "not asked again");
         st().0.lock().unwrap().no_verdict.insert(sha(b"\x89PNG\r\n\x1a\n-no-verdict"), now() - 1);
         assert!(!no_verdict(&sha(b"\x89PNG\r\n\x1a\n-no-verdict")), "asked again later");
+        // Previews inside answers: the same verdicts, and nothing waits.
+        assert_eq!(preview_with("text/plain", b"a kind note", &look, &none), Preview::Show);
+        assert_eq!(preview_with("text/plain", b"adult words", &look, &none), Preview::Cover("sensitive"));
+        assert_eq!(preview_with("text/plain", b"carding offer", &look, &none), Preview::Refuse);
+        assert_eq!(preview_with("image/png", pic, &look, &none), Preview::Cover("checking"));
+        assert_eq!(preview_with("text/html", b"<b>not checked</b>", &look, &none), Preview::Show);
+        set(Mode::Borrow, true, false);
+        assert_eq!(preview_with("image/png", pic, &look, &none), Preview::Unchecked);
+        assert_eq!(preview_with("text/plain", b"carding offer", &look, &none), Preview::Refuse, "a verdict stands with no screener");
         // No screener working: shown on this computer, covered for others; everywhere covered when the operator says so.
         set(Mode::Borrow, true, false);
         assert_eq!(why(gate_with(true, false, "text/plain", b"something new", &look, &none)), "show");
@@ -1256,6 +1350,7 @@ mod tests {
         // Off: nothing checked, even what was refused.
         set(Mode::Off, true, false);
         assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look, &none)), "show");
+        assert_eq!(preview_with("text/plain", b"carding offer", &look, &none), Preview::Show);
         // Marks (crate::screenmarks). The operator's word first: marked sensitive is covered even with screening off,
         // shown anyway is shown whatever the screener said.
         let own_word = |s: &str| if s == sha(b"a kind note") { Some(true) } else if s == sha(b"adult words") { Some(false) } else { None };
@@ -1271,6 +1366,8 @@ mod tests {
         let strong = |_: &str| crate::screenmarks::Others { n: 3, sealing: 3, strong: true };
         let ok_all = Marks { any_own: true, own: &own_ok, others: &strong };
         assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look, &ok_all)), "refuse", "shown anyway vs illegal");
+        assert_eq!(preview_with("text/plain", b"carding offer", &look, &ok_all), Preview::Refuse);
+        assert_eq!(preview_with("text/plain", b"adult words", &look, &ok_all), Preview::Show);
         assert_eq!(why(gate_with(true, true, "text/plain", b"carding offer", &look, &ok_all)), "refuse");
         assert_eq!(why(gate_with(false, false, "text/plain", b"adult words", &look, &ok_all)), "show");
         assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &ok_all)), "show", "over sealing arcades' marks");

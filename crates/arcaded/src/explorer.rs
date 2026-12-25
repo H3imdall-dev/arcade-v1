@@ -522,14 +522,56 @@ fn missing_index(e: &str) -> Option<String> {
 /// by an arcade on the mesh that does (Martin: any index stored by any participant of the
 /// mesh should be available in the explorer). Such answers carry "_mesh": {node, tag}; they
 /// are that arcade's word, not checked here.
+///
+/// As it is, for this arcade's own work: whatever leaves the arcade goes through [`handle_with`] or [`handle_for`], which
+/// screen the previews in it.
 pub fn handle(node: &Node, cmd: &str, req: &Value) -> R {
-    handle_with(node, cmd, req, false)
+    read(node, cmd, req, false)
+}
+
+/// Whom an answer is for: what screening (crate::screening) lets its previews hold depends on it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum To {
+    /// This computer's own windows.
+    Here,
+    /// Another arcade: it screens what it shows itself, so only what is refused here is left out.
+    Arcade,
+    /// A light client: another computer, as one asking for /content.
+    Client,
+}
+
+/// [`handle`] for another computer.
+pub fn handle_for(node: &Node, cmd: &str, req: &Value, to: To) -> R {
+    if !crate::screening::on() {
+        return read(node, cmd, req, false);
+    }
+    // A light client gets pictures as links (docs/LIGHT.md), and asks `content` for each: screened there.
+    let links = to == To::Client;
+    let mut out = read(node, cmd, req, links)?;
+    whole_file(node, cmd, &out, to)?;
+    screen_previews(&mut out, links, to, &|ct, b| crate::screening::preview(node, ct, b));
+    if links {
+        content_links(&mut out);
+    }
+    Ok(out)
 }
 
 /// [`handle`], for this computer's own UI: with `img_links`, inscription lists made here give
 /// images as links (`content.src`) the UI loads one by one, so the list comes back at once.
 /// Answers from other arcades keep the bytes (their links would point at them).
+/// Previews are held to this arcade's screening, as /content is.
 pub fn handle_with(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
+    let mut out = read(node, cmd, req, img_links)?;
+    if crate::screening::on() {
+        screen_previews(&mut out, img_links, To::Here, &|ct, b| crate::screening::preview(node, ct, b));
+    }
+    if img_links {
+        check_ahead(node, &out);
+    }
+    Ok(out)
+}
+
+fn read(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     // A height given as a number is taken as its text (ARCADE #25: {"id": 2483} failed).
     let fixed;
     let req = if req["id"].is_u64() && cmd == "explorer.block" {
@@ -571,7 +613,6 @@ pub fn handle_with(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
         if let Ok(v) = out.as_mut() {
             let p = req["chain"].as_str().and_then(crate::chains::find).unwrap_or(node.params);
             link_previews(v, link_max(p));
-            check_ahead(node, v);
         }
     }
     if let Ok(v) = out.as_mut() {
@@ -901,6 +942,130 @@ fn link_previews(v: &mut Value, most: u64) {
         }
         _ => {}
     }
+}
+
+/// The previews of an answer, held to a verdict each (crate::screening::preview): one refused goes without its bytes to
+/// anyone. One covered goes to this computer's windows and to light clients as a link to /content/<id> (`links`), where
+/// the cover, the check and the click to show are, or as its type alone; to another arcade it goes as it is, with the
+/// reason, since that arcade screens what it shows. `screening` says why something is left out.
+fn screen_previews(v: &mut Value, links: bool, to: To, judge: &dyn Fn(&str, &[u8]) -> crate::screening::Preview) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(|x| screen_previews(x, links, to, judge)),
+        Value::Object(o) => {
+            // An ord inscription by its id, an arcade ledger's by its transaction.
+            let id = o.get("id").and_then(|i| i.as_str()).filter(|i| arcade_ledger::sites::is_inscription_id(&i.to_lowercase()))
+                .or_else(|| o.get("txid").and_then(|i| i.as_str()).filter(|i| i.len() == 64 && i.bytes().all(|b| b.is_ascii_hexdigit())))
+                .map(String::from);
+            for (k, x) in o.iter_mut() {
+                match x {
+                    Value::Object(c) if c.get("kind").is_some_and(|k| k == "image" || k == "text") => {
+                        screen_one(c, id.as_deref().filter(|_| links && k == "content"), to, judge)
+                    }
+                    x => screen_previews(x, links, to, judge),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Links to /ord/<chain>/<id> as /content/<id>, the one a light client can ask for.
+fn content_links(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(content_links),
+        Value::Object(o) => {
+            if o.contains_key("kind") {
+                if let Some(s) = o.get_mut("src") {
+                    if let Some(id) = s.as_str().filter(|s| s.starts_with("/ord/")).and_then(linked_id).map(String::from) {
+                        *s = json!(format!("/content/{id}"));
+                    }
+                }
+            }
+            o.values_mut().for_each(content_links);
+        }
+        _ => {}
+    }
+}
+
+fn screen_one(c: &mut serde_json::Map<String, Value>, link: Option<&str>, to: To, judge: &dyn Fn(&str, &[u8]) -> crate::screening::Preview) {
+    use crate::screening::Preview;
+    use base64::Engine as _;
+    let ct = c.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    let picture = c["kind"] == "image";
+    let said = if picture {
+        // A picture that is only a link is screened where it is loaded.
+        let Some(d) = c.get("data").and_then(|d| d.as_str()) else { return };
+        // The type it is drawn as is the data link's own: another arcade may name another beside it.
+        let (head, body) = d.split_once(',').unwrap_or(("", d));
+        let shown = head.strip_prefix("data:").and_then(|h| h.strip_suffix(";base64"));
+        match (shown, base64::engine::general_purpose::STANDARD.decode(body)) {
+            (Some(t), Ok(b)) if t.starts_with("image/") => judge(t, &b),
+            // Not a picture's bytes: nothing to check, nothing to draw.
+            _ => {
+                c.remove("data");
+                c.insert("kind".into(), json!("other"));
+                return;
+            }
+        }
+    } else {
+        // Text cut short is judged as what is shown of it.
+        let Some(t) = c.get("text").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) else { return };
+        judge(if ct.is_empty() { "text/plain" } else { &ct }, t.as_bytes())
+    };
+    let why = match said {
+        Preview::Show => return,
+        // As /content on this computer: the operator sees it, unless the choice is to cover everything not checked.
+        Preview::Unchecked if to == To::Here && crate::screening::shows_unchecked_here() => return,
+        Preview::Unchecked => "unchecked",
+        Preview::Cover(w) => w,
+        Preview::Refuse => "illegal",
+    };
+    if said != Preview::Refuse {
+        if to == To::Arcade {
+            c.insert("screening".into(), json!(why));
+            return;
+        }
+        // The operator reads text while its check waits, unless the choice is to cover everything not checked.
+        if to == To::Here && why == "checking" && !picture && crate::screening::shows_unchecked_here() {
+            return;
+        }
+    }
+    c.insert("screening".into(), json!(why));
+    if !picture {
+        c.insert("text".into(), json!(match why {
+            "illegal" => "(this arcade's screening refused to show this text)",
+            "sensitive" | "marked" => "(sensitive text, hidden by this arcade's screening: open its content to view it)",
+            _ => "(text not checked yet by this arcade's screening)",
+        }));
+        return;
+    }
+    c.remove("data");
+    match link.filter(|_| said != Preview::Refuse) {
+        Some(id) => {
+            c.insert("src".into(), json!(format!("/content/{id}")));
+        }
+        None => {
+            c.insert("kind".into(), json!("other"));
+        }
+    }
+}
+
+/// The reads that hand out a whole file (base64): one refused here isn't handed to anyone, and a light client gets one
+/// only when /content would show it to it.
+fn whole_file(node: &Node, cmd: &str, v: &Value, to: To) -> Result<(), String> {
+    use base64::Engine as _;
+    let (ct, data) = match cmd {
+        "explorer.ledger_bytes" => (&v["content_type"], &v["b64"]),
+        "explorer.msg_file" => (&v["type"], &v["data"]),
+        _ => return Ok(()),
+    };
+    let ct = ct.as_str().unwrap_or("");
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_str().unwrap_or("")).map_err(|_| "that file doesn't read".to_string())?;
+    let ok = match to {
+        To::Client => matches!(crate::screening::gate(node, false, false, ct, &bytes), crate::screening::Gate::Show),
+        _ => crate::screening::preview(node, ct, &bytes) != crate::screening::Preview::Refuse,
+    };
+    if ok { Ok(()) } else { Err("this arcade's screening does not show this content".into()) }
 }
 
 fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
@@ -3224,6 +3389,93 @@ fn search(x: &Ctx, q: &str) -> R {
         return Ok(json!({"kind": items[0]["kind"], "id": items[0]["id"]}));
     }
     Ok(json!({"kind": "results", "id": q, "items": items}))
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::{screen_previews, To};
+    use crate::screening::Preview;
+    use serde_json::{json, Value};
+
+    /// One of each: a picture and a text refused, sensitive, not checked yet, and fine.
+    fn list() -> Value {
+        let id = format!("{}i0", "ab".repeat(32));
+        let pic = |b: &str| json!({"id": id, "content": {"type": "image/png", "kind": "image", "data": format!("data:image/png;base64,{b}"), "size": 3}});
+        let text = |t: &str| json!({"txid": "cd".repeat(32), "content": {"type": "text/plain", "kind": "text", "text": t, "size": t.len()}});
+        // "bad", "sex", "new", "yes" in base64.
+        json!({"items": [pic("YmFk"), pic("c2V4"), pic("bmV3"), pic("eWVz"), text("bad"), text("sex"), text("new"), text("yes")],
+               "cover": {"cover_content": {"type": "image/png", "kind": "image", "data": "data:image/png;base64,YmFk"}},
+               "page": {"content": {"type": "text/html", "kind": "html", "text": "bad", "src": "/content/x"}}})
+    }
+
+    fn judge(_: &str, b: &[u8]) -> Preview {
+        match b {
+            b"bad" => Preview::Refuse,
+            b"sex" => Preview::Cover("sensitive"),
+            b"new" => Preview::Cover("checking"),
+            _ => Preview::Show,
+        }
+    }
+
+    /// Whoever asks, what is refused leaves without its bytes, in every place an answer carries them.
+    #[test]
+    fn refused_content_is_in_no_answer() {
+        for (links, to) in [(true, To::Here), (false, To::Here), (false, To::Arcade), (true, To::Client)] {
+            let mut v = list();
+            screen_previews(&mut v, links, to, &judge);
+            for c in [&v["items"][0]["content"], &v["cover"]["cover_content"]] {
+                assert!(c["data"].is_null() && c["src"].is_null() && c["kind"] == "other" && c["screening"] == "illegal", "{to:?}: {c}");
+            }
+            assert_eq!(v["items"][4]["content"]["screening"], "illegal");
+            assert_ne!(v["items"][4]["content"]["text"], "bad");
+            let was = list();
+            for i in [3, 7] {
+                assert_eq!(v["items"][i], was["items"][i], "what is fine is as it was");
+            }
+            assert_eq!(v["page"], was["page"], "pages are not checked");
+        }
+    }
+
+    /// Covered content: a link to where the cover is (or its type alone) for a window or a light client; another arcade
+    /// gets it as it is, with the reason.
+    #[test]
+    fn covered_content_goes_as_a_link() {
+        let mut v = list();
+        screen_previews(&mut v, true, To::Client, &judge);
+        for i in [1, 2] {
+            let c = &v["items"][i]["content"];
+            assert!(c["data"].is_null() && c["kind"] == "image", "{c}");
+            assert_eq!(c["src"], format!("/content/{}i0", "ab".repeat(32)));
+        }
+        assert!(v["items"][5]["content"]["text"] != "sex" && v["items"][6]["content"]["text"] != "new");
+        let mut v = list();
+        screen_previews(&mut v, false, To::Here, &judge);
+        assert!(v["items"][1]["content"]["kind"] == "other" && v["items"][1]["content"]["data"].is_null());
+        assert_ne!(v["items"][5]["content"]["text"], "sex");
+        assert_eq!(v["items"][6]["content"]["text"], "new", "the operator reads text while its check waits");
+        let mut v = list();
+        screen_previews(&mut v, false, To::Arcade, &judge);
+        assert_eq!(v["items"][1]["content"]["screening"], "sensitive");
+        assert!(v["items"][1]["content"]["data"].is_string() && v["items"][6]["content"]["text"] == "new");
+    }
+
+    /// A picture is judged as the type it would be drawn as; one that doesn't read is not sent.
+    #[test]
+    fn a_picture_is_judged_as_it_is_drawn() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut v = json!([{"content": {"type": "text/html", "kind": "image", "data": "data:image/png;base64,eWVz"}},
+                           {"content": {"type": "image/png", "kind": "image", "data": "data:image/png,raw"}},
+                           {"content": {"type": "image/png", "kind": "image", "data": "https://elsewhere.example/a.png"}}]);
+        screen_previews(&mut v, true, To::Here, &|ct, _| {
+            seen.borrow_mut().push(ct.to_string());
+            Preview::Show
+        });
+        assert_eq!(*seen.borrow(), vec!["image/png".to_string()]);
+        let mut l = json!({"items": [{"content": {"kind": "image", "src": "/ord/doge/x1i0"}}, {"src": "/ord/doge/x1i0"}]});
+        super::content_links(&mut l);
+        assert_eq!(l, json!({"items": [{"content": {"kind": "image", "src": "/content/x1i0"}}, {"src": "/ord/doge/x1i0"}]}));
+        assert!(v[0]["content"]["data"].is_string() && v[1]["content"]["data"].is_null() && v[2]["content"]["data"].is_null());
+    }
 }
 
 #[cfg(test)]

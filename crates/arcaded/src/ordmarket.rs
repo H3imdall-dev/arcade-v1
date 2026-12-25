@@ -35,7 +35,7 @@ fn for_piece<'a>(all: &'a [Value], id: &str) -> (Vec<&'a Value>, Vec<&'a Value>)
 }
 
 fn explorer(node: &Node, cmd: &str, req: Value) -> Result<Value, String> {
-    crate::explorer::handle(node, cmd, &req).map_err(|e| e.to_string())
+    crate::explorer::handle_with(node, cmd, &req, false).map_err(|e| e.to_string())
 }
 
 pub fn read(node: &Node, seg: &[&str], q: &Map<String, Value>) -> Result<Value, String> {

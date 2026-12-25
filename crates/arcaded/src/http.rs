@@ -316,8 +316,16 @@ fn screened(node: &Node, s: &mut TcpStream, r: &Req, is_local: bool, ctype: &str
             }
             None => respond(s, "200 OK", ctype, head, if r.method == "HEAD" { &[] } else { bytes }),
         },
+        gate => not_shown(s, r, gate, head),
+    }
+}
+
+/// A cover or a refusal in place of content (`head`: the headers the content would have had).
+fn not_shown(s: &mut TcpStream, r: &Req, gate: crate::screening::Gate, head: &[(&str, String)]) {
+    match gate {
+        crate::screening::Gate::Show => {}
         crate::screening::Gate::Cover { ctype, body, why } => {
-            let mut h: Vec<(&str, String)> = head.iter().filter(|(k, _)| !matches!(*k, "ETag" | "Cache-Control")).cloned().collect();
+            let mut h: Vec<(&str, String)> = head.iter().filter(|(k, _)| !matches!(*k, "ETag" | "Cache-Control" | "Content-Encoding")).cloned().collect();
             h.push(("Cache-Control", "no-store".into()));
             h.push(("X-Arcade-Screening", why.into()));
             // The Explorer (another origin in the desktop app) reads it to load a "checking" cover again.
@@ -335,6 +343,21 @@ fn screened(node: &Node, s: &mut TcpStream, r: &Req, is_local: bool, ctype: &str
             &[("Cache-Control", "no-store".into()), ("X-Arcade-Screening", "illegal".into())],
             b"this arcade's screening refused to show this content\n",
         ),
+    }
+}
+
+/// Screening's word on a blob served by its id (`bytes` reads it, as it is stored): checked undone when it is stored
+/// gzipped, and as any content not checked when it is too big to be checked at once.
+fn blob_gate(node: &Node, r: &Req, is_local: bool, kind: &str, gzip: bool, size: u64, bytes: impl FnOnce() -> Option<Vec<u8>>) -> crate::screening::Gate {
+    use crate::screening::{checks, gate, gate_unread, on, Gate, CHECK_MAX};
+    if !on() || !checks(kind) {
+        return Gate::Show;
+    }
+    let reveal = r.query.split('&').any(|kv| kv == "show=1");
+    let plain = (size <= CHECK_MAX as u64).then(bytes).flatten().and_then(|b| if gzip { crate::namesites::gunzip_capped(&b, CHECK_MAX) } else { Some(b) });
+    match plain {
+        Some(b) => gate(node, is_local, reveal, kind, &b),
+        None => gate_unread(is_local, kind),
     }
 }
 
@@ -1046,11 +1069,24 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
         if let Some(bid) = (id.len() == 64).then(|| hex::decode(id).ok()).flatten().and_then(|b| <[u8; 32]>::try_from(b).ok()).filter(crate::arcsvc::holds_blob) {
             // A file of many blobs (a film): played as one file, with byte ranges so a video seeks; `?raw` shows its
             // manifest.
+            let file = crate::arcblob::file_manifest(&bid);
+            let manifest = file.is_some();
             if r.query != "raw" {
-                if let Some(f) = crate::arcblob::file_manifest(&bid) {
+                if let Some(f) = file {
                     // A large blob whose parts (all here) don't make the root it names is no file.
                     if crate::largeblob::whole_ok(&bid, &f) == Some(false) {
                         return respond(&mut s, "502 Bad Gateway", "text/plain", &[], b"that large blob's parts don't make the root its manifest names\n");
+                    }
+                    let gate = blob_gate(node, &r, is_local, &f.kind, f.gzip(), f.size, || {
+                        let mut all = Vec::new();
+                        crate::arcblob::file_range(&f, 0, f.size.checked_sub(1)?, |b| {
+                            all.extend_from_slice(b);
+                            true
+                        })
+                        .then_some(all)
+                    });
+                    if !matches!(gate, crate::screening::Gate::Show) {
+                        return not_shown(&mut s, &r, gate, &[("Access-Control-Allow-Origin", "*".into())]);
                     }
                     serve_file(&mut s, &r, &bid, id, &f, ord_csp(node));
                     return;
@@ -1067,10 +1103,18 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
                         ("X-Content-Type-Options", "nosniff".into()),
                     ];
                     // A gzipped blob (its record says so): the browser undoes it.
-                    if crate::arcblob::gzipped(&bid) {
+                    let gzip = crate::arcblob::gzipped(&bid);
+                    if gzip {
                         head.push(("Content-Encoding", "gzip".into()));
                     }
                     let kind = crate::arcblob::kind_of(&bid).filter(|k| !k.is_empty()).unwrap_or_else(|| "application/octet-stream".into());
+                    // A manifest asked for raw is a list of parts, whatever its file is.
+                    if !manifest {
+                        let gate = blob_gate(node, &r, is_local, &kind, gzip, bytes.len() as u64, || Some(bytes.clone()));
+                        if !matches!(gate, crate::screening::Gate::Show) {
+                            return not_shown(&mut s, &r, gate, &head);
+                        }
+                    }
                     respond(&mut s, "200 OK", &kind, &head, if r.method == "HEAD" { &[] } else { &bytes })
                 }
                 None => respond(&mut s, "404 Not Found", "text/plain", &[], b"that blob is on the ARCADE chain, but no arcade linked to this one has it\n"),
