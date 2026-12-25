@@ -336,7 +336,7 @@ fn behind_by(name: &str, tip: u32, best: u32, age: u64, fresh: u64) -> Option<St
     }
     (age > fresh).then(|| format!("the newest {name} block here is {} hours old", age / 3600))
 }
-fn tx_of(node: &Node, p: &ChainParams, txid: &Hash256) -> Option<Tx> {
+pub(crate) fn tx_of(node: &Node, p: &ChainParams, txid: &Hash256) -> Option<Tx> {
     // Borrowed: one sent from here and still waiting, else the lender's, checked against its txid.
     if lent(p) {
         return crate::borrow::pool_txs(p).into_iter().find(|t| &t.txid == txid).or_else(|| crate::borrow::raw_tx(node, p, txid).ok());

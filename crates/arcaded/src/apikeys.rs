@@ -116,6 +116,11 @@ pub fn allow(node: &Node, key: Option<&str>, req: &Value) -> Result<(), (u16, St
     if matches!(cmd, "mweb.send" | "mweb.pegin" | "apps.transfer") && req["send"] == true {
         need = Perm::Local;
     }
+    // A faucet of main-network coins pays anyone who asks from this wallet: a key may turn one off (or change its note);
+    // offering one, and what it pays, is said on this computer, where the window asks first. Test coins stay "admin".
+    if cmd == "faucet.op_set" && !crate::opfaucet::key_may_set(node, req) {
+        need = Perm::Local;
+    }
     // A file named by path is read from this computer's disk: only its own programs may name one (the socket or
     // the cookie RPC). Over a key, send the bytes as hex.
     if cmd.starts_with("arc.blob_publish") && (req["path"].is_string() || req["files"].as_array().is_some_and(|f| f.iter().any(|x| x["path"].is_string()))) {
@@ -196,6 +201,26 @@ mod tests {
         let k = create(&t.node, "ops", &["admin".into()], 0).unwrap();
         let r = allow(&t.node, k["key"].as_str(), &json!({"cmd": "apps.folder_set", "id": "x", "path": "/home/x/work"}));
         assert_eq!(r.unwrap_err().0, 403);
+    }
+
+    /// A faucet pays anyone who asks: over a key it is offered, and its terms set, only for coins without a price.
+    #[test]
+    fn a_key_never_offers_main_network_coins() {
+        let (_one, t) = crate::http::tests::node();
+        let k = create(&t.node, "ops", &["admin".into()], 0).unwrap();
+        let key = k["key"].as_str().unwrap();
+        let set = |chain: &str, v: Value| {
+            let mut r = json!({"cmd": "faucet.op_set", "chain": chain});
+            r.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            allow(&t.node, Some(key), &r).map_err(|e| e.0)
+        };
+        assert!(crate::opfaucet::is_test(t.node.params));
+        assert_eq!(set(t.node.params.key, json!({"on": true, "amount": 100, "keep": 0})), Ok(()));
+        for v in [json!({"on": true}), json!({"on": "true"}), json!({"amount": 1}), json!({"keep": "0"}), json!({"on": false, "day_cap": 5000}), json!({"every": 60}), json!({"per_day": 0})] {
+            assert_eq!(set("doge", v.clone()), Err(403), "{v}");
+        }
+        assert_eq!(set("doge", json!({"on": false, "amount": null})), Ok(()));
+        assert_eq!(set("doge", json!({"note": "back soon"})), Ok(()));
     }
 
     /// D:// writes that send spend mainnet DOGE: a "wallet" key alone can't send them, and a "tip" key's sends
