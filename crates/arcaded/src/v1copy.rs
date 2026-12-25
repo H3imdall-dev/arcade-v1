@@ -85,6 +85,37 @@ impl Pieces {
     }
 }
 
+/// Whether `id` is a copy's id as every arcade writes it: a SHA-256, 64 lower-case hex digits. An offer with another one
+/// is left out where it is read: ids become folder names here.
+pub fn is_copy_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The start of an id, for messages (any text from another arcade: cut between characters).
+pub fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+/// Whether `dir` lies under `base` as written: `base` and then plain names only, one or more.
+fn lies_under(base: &Path, dir: &Path) -> bool {
+    dir.strip_prefix(base).is_ok_and(|rest| {
+        let mut n = 0;
+        rest.components().all(|c| {
+            n += 1;
+            matches!(c, std::path::Component::Normal(_))
+        }) && n > 0
+    })
+}
+
+/// Remove a copy's folder, only when it lies under one of the arcade's own copy folders (`copies`, `import`).
+pub fn remove_copy(home: &Path, dir: &Path) {
+    if ["copies", "import"].iter().any(|x| lies_under(&home.join(x), dir)) {
+        let _ = std::fs::remove_dir_all(dir);
+    } else {
+        eprintln!("copies: {} is not a copy folder of this arcade; left alone", dir.display());
+    }
+}
+
 pub fn copies_dir(node: &Node, net: &str, fam: &str) -> PathBuf {
     node.home.join("copies").join(net).join(fam)
 }
@@ -496,6 +527,29 @@ pub fn manifest(dir: &Path) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_ids_and_folders() {
+        assert!(is_copy_id(&"0a".repeat(32)));
+        for bad in ["", "..", &"0A".repeat(32), &"0a".repeat(31), &"0a".repeat(33), &format!("x/{}", "../".repeat(20)), &format!("{}/..", "a".repeat(61)), &format!("aaaaaaa\u{e9}{}", "a".repeat(55))] {
+            assert!(!is_copy_id(bad), "{bad}");
+            assert!(short_id(bad).chars().count() <= 8);
+        }
+        assert_eq!(short_id(&"0a".repeat(32)), "0a0a0a0a");
+        // Only folders under this arcade's own copy folders are removed.
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let kept = home.join("kept");
+        let copy = home.join("copies/net/blocks/.fetch-x");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        for dir in [copy.join("../../../.."), home.clone(), home.join("copies"), home.join("import/x/../.."), d.path().to_path_buf(), PathBuf::new()] {
+            remove_copy(&home, &dir);
+            assert!(kept.exists() && copy.exists(), "{}", dir.display());
+        }
+        remove_copy(&home, &copy);
+        assert!(kept.exists() && !copy.exists());
+    }
 
     #[test]
     fn canonical_json_sorts_keys() {

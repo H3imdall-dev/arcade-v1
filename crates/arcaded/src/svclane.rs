@@ -280,7 +280,7 @@ fn send_on(c: Class, peer: &str, f: &Frame) -> Sent {
 }
 
 fn short(id: &str) -> &str {
-    &id[..id.len().min(16)]
+    id.char_indices().nth(16).map_or(id, |(i, _)| &id[..i])
 }
 
 fn dial_lane(c: Class, node: &Node, peer: &str, addr: &str) {

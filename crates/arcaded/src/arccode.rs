@@ -399,7 +399,7 @@ fn finish(s: &mut State, job: &Job, r: &Result<(), String>, now: Instant) {
 }
 
 fn short(id: &str) -> &str {
-    &id[..12.min(id.len())]
+    id.char_indices().nth(12).map_or(id, |(i, _)| &id[..i])
 }
 
 /// A release version's order: "v1.2.3" (a "-windows" or other suffix after the numbers ignored) as numbers, so v0.1.10

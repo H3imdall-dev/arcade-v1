@@ -360,7 +360,7 @@ fn slot(w: What) -> (usize, u64) {
 }
 
 pub fn short(id: &str) -> String {
-    id[..id.len().min(8)].to_string()
+    crate::v1copy::short_id(id)
 }
 
 /// Who a coin set came from, for messages: an arcade, or this computer's Core folder.
@@ -528,7 +528,7 @@ pub fn best_offer(key: &str) -> Option<(Value, Vec<String>)> {
         if n["gen"].as_str() != Some(p.genesis) {
             continue;
         }
-        let Some(id) = n["sn"]["id"].as_str() else { continue };
+        let Some(id) = n["sn"]["id"].as_str().filter(|id| crate::v1copy::is_copy_id(id)) else { continue };
         let e = by_id.entry(id.to_string()).or_insert((n["sn"].clone(), Vec::new()));
         e.1.push(peer.clone());
     }
@@ -637,6 +637,10 @@ fn restore(node: &Arc<Node>) {
         }
         let what = jv["what"].as_str().unwrap_or("coins").to_string();
         let sn = jv["sn"].clone();
+        // (A folder import's id is this arcade's own.)
+        if !jv["src"].is_string() && !sn["id"].as_str().is_some_and(crate::v1copy::is_copy_id) {
+            continue;
+        }
         let mut j = new_job(node, &key, sn, &what);
         j.started = jv["started"].as_u64().unwrap_or(0);
         if let Some(src) = jv["src"].as_str() {

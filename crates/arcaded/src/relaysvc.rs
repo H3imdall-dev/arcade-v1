@@ -70,7 +70,7 @@ fn now_s() -> u64 {
 }
 
 fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    id.char_indices().nth(8).map_or(id, |(i, _)| &id[..i])
 }
 
 // ---------------------------------------------------------------- settings and the meter
