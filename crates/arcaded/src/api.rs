@@ -893,6 +893,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "apps.transfer" => crate::apppub::transfer_req(node, req),
         "apps.categories" => Ok(crate::appsvc::categories()),
         "apps.installed" => Ok(crate::appsvc::installed(node)),
+        "apps.page" => crate::appsvc::page(node, &s("chain").ok_or("chain required")?, &s("txid").ok_or("txid required")?),
         "apps.install" => crate::appsvc::install(node, &s("chain").ok_or("chain required")?, &s("txid").ok_or("txid required")?),
         "apps.uninstall" => crate::appsvc::uninstall(node, &s("id").ok_or("id required")?),
         "apps.star" => crate::appsvc::star(node, &s("chain").ok_or("chain required")?, &s("txid").ok_or("txid required")?, req["on"] != false),
