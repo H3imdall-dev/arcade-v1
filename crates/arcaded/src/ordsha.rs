@@ -126,6 +126,23 @@ pub fn run(node: Arc<Node>) {
                 std::thread::sleep(PAUSE);
             }
         }
+        // What came before this arcade kept HDPlay (arcade_ledger::hdplay::fill), with the maps.
+        for p in ord_chains(&node).into_iter().filter(|p| arcade_ledger::hdplay::from(p).is_some() && crate::chains::indexes_of(&node, p).iter().any(|i| i == "maps")) {
+            loop {
+                if crate::chains::installing_now(&node).is_some() {
+                    break;
+                }
+                match arcade_ledger::hdplay::fill(&node.chain, p, BATCH as usize) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("hdplay {}: {e} (tries again later)", p.key);
+                        break;
+                    }
+                }
+                std::thread::sleep(PAUSE);
+            }
+        }
         std::thread::sleep(Duration::from_secs(120));
     }
 }

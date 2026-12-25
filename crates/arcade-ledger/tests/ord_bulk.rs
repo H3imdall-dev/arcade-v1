@@ -308,7 +308,8 @@ fn journals(db: &ChainDb) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
     for c in chains {
         let tip = db.tip(c).unwrap().map(|t| t.height).unwrap_or(0);
-        for f in 1..=12u8 {
+        // (Every family: 15 is HDPlay's, ridden with the maps.)
+        for f in 1..=32u8 {
             for h in 0..=tip {
                 if let Some(v) = db.journal(c, f, h).unwrap() {
                     let mut k = c.to_be_bytes().to_vec();

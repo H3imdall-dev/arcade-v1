@@ -364,6 +364,18 @@ from the arcade's own lookups, never from the page's words:
 | `explorer.maps` | `/api/v1/explorer/maps` | public | chain? | Maps. |
 | `explorer.map` | `/api/v1/explorer/map` | public | chain?, map | One map. |
 | `explorer.maps_held` | `/api/v1/explorer/maps_held` | public | chain?, address, namespace?, q?, offset?, n? | The map claims an address holds now. |
+| `explorer.hdplay` | `/api/v1/explorer/hdplay` | public | chain?, tag? | HDPlay games (docs/HDPLAY.md): without a tag every game on this chain; with one its id, owner, minters, settings now and their history, series, and whether it is test, built, lapsed or closed. |
+| `explorer.hdplay_saves` | `/api/v1/explorer/hdplay_saves` | public | chain?, tag, map?, address?, slot?, item?, offset?, n? | An HDPlay game's saves that count, newest first: on Dogemaps each map's (or one map's), on players' slots each slot's (address, slot to narrow it), on items each item's (or one item's). |
+| `explorer.hdplay_items` | `/api/v1/explorer/hdplay_items` | public | chain?, address, tag? | The HDPlay items an address holds now (of one game, or all). |
+| `explorer.hdplay_item` | `/api/v1/explorer/hdplay_item` | public | chain?, id | One HDPlay item: its game, series, kind, tier, holder, whether it counts, its opening (seed and roll), live listing, a market fee it owes, its mint offer. |
+| `explorer.hdplay_opened` | `/api/v1/explorer/hdplay_opened` | public | chain?, address, tag? | The HDPlay items an address opened. |
+| `explorer.hdplay_listings` | `/api/v1/explorer/hdplay_listings` | public | chain?, tag, kind?, tier?, opened?, roll?, seller?, sort?, offset?, n? | One page of an HDPlay game's live listings. |
+| `explorer.hdplay_mint` | `/api/v1/explorer/hdplay_mint` | public | chain?, tag | An HDPlay game's mint: whether it is open, its owner, and each kind and tier's price, how many are left and how many there were. |
+| `explorer.hdplay_pick` | `/api/v1/explorer/hdplay_pick` | public | chain?, tag, kind, tier? | An HDPlay item of that kind and tier that can be minted now, picked at random, with its signed offer (SOLD_OUT when none is left). |
+| `explorer.hdplay_sales` | `/api/v1/explorer/hdplay_sales` | public | chain?, tag?, item?, address?, paid? | Past HDPlay sales and mints of a game, an item, or by or to an address; paid false: only sales that didn't pay the market fee. |
+| `explorer.hdplay_map` | `/api/v1/explorer/hdplay_map` | public | chain?, tag, map | A Dogemap as an HDPlay game sees it: its holder, the world (save) that counts on it, its listing with that world if it is for sale, whether it may be listed, and a market fee it owes. |
+| `explorer.hdplay_map_listings` | `/api/v1/explorer/hdplay_map_listings` | public | chain?, tag, seller?, sort?, offset?, n? | One page of an HDPlay game's Dogemaps listed for sale with their worlds. |
+| `explorer.hdplay_unpaid` | `/api/v1/explorer/hdplay_unpaid` | public | chain?, tag, offset?, n? | One page of an HDPlay game's items that owe a market fee, each with its status, what it owes and to whom. |
 | `explorer.map_picture` | `/api/v1/explorer/map_picture` | public | chain?, map | A block map's picture (dogemap-mondrian/1, SVG): map is a claim (4200000.dogemap) or a block height. |
 | `explorer.mempool` | `/api/v1/explorer/mempool` | public | chain? | Waiting transactions. |
 | `explorer.ledger` | `/api/v1/explorer/ledger` | public | chain? | Arcade ledger summary. |

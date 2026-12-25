@@ -732,7 +732,7 @@ impl<'a> Units<'a> {
 /// The index families, with the indexer each comes from (the riders come with ord's).
 const JOURNALED: &[(u8, &str)] = {
     use arcade_chaindb::journal::*;
-    &[(ORD, "ord.v1"), (LEDGER, "ledger.v1"), (PROFILES, "profiles.v1"), (MESSAGES, "messages.v1"), (NAMES, "ord.v1"), (TOKENS, "ord.v1"), (MAPS, "ord.v1"), (TAGS, "tags.v1"), (DOGEFEED, "dproto.v1"), (DUNES, "dune.v2")]
+    &[(ORD, "ord.v1"), (LEDGER, "ledger.v1"), (PROFILES, "profiles.v1"), (MESSAGES, "messages.v1"), (NAMES, "ord.v1"), (TOKENS, "ord.v1"), (MAPS, "ord.v1"), (TAGS, "tags.v1"), (DOGEFEED, "dproto.v1"), (DUNES, "dune.v2"), (HDPLAY, "ord.v1")]
 };
 
 /// Every journaled family with the indexer it comes from (crate::sealflow moves their settled records into files).
@@ -763,7 +763,12 @@ pub fn index_family(index: &str) -> Option<u8> {
 /// the heights before; its family isn't offered or sealed).
 pub(crate) fn journal_span(node: &Node, p: &ChainParams, family: u8) -> Option<(u32, u32)> {
     let (_, name) = JOURNALED.iter().find(|(f, _)| *f == family)?;
-    let start = node.chain.indexer_start(p, name)?;
+    let mut start = node.chain.indexer_start(p, name)?;
+    // HDPlay's family runs from its own start block (docs/HDPLAY.md): before it every arcade's record is empty. Only an
+    // arcade whose journal runs from there (it read that block itself) has the same bytes as the rest.
+    if family == arcade_chaindb::journal::HDPLAY {
+        start = start.max(arcade_ledger::hdplay::from(p)?);
+    }
     let from = node.chain.journal_from(p.chain_no, family).ok()??;
     if from > start {
         return None;
@@ -806,13 +811,14 @@ pub fn families(node: &Node, p: &ChainParams, net: &Net, at: u64) -> Vec<u8> {
 }
 
 /// The families sealed here: [`families`], and the index families the catalog doesn't take yet whose journals run
-/// here from the index's start (dunes before rules version 10, docs/DUNES.md). Those are sealed and kept like
+/// here from the index's start (dunes before rules version 10, docs/DUNES.md; HDPlay before rules version 14,
+/// docs/HDPLAY.md). Those are sealed and kept like
 /// any other (their plain rows dropped); they are neither measured, offered nor registered until the catalog takes
 /// them ([`families`] is what those use).
 pub fn families_sealed(node: &Node, p: &ChainParams, net: &Net, at: u64) -> Vec<u8> {
     let mut v = families(node, p, net, at);
     if !crate::arcsvc::runs(p) {
-        for f in [arcade_chaindb::journal::DUNES] {
+        for f in [arcade_chaindb::journal::DUNES, arcade_chaindb::journal::HDPLAY] {
             if !v.contains(&f) && !segment::family_at(net, f, at) && journal_span(node, p, f).is_some() {
                 v.push(f);
             }
@@ -836,6 +842,7 @@ pub fn family_name(family: u8) -> &'static str {
         TAGS => "tags",
         DOGEFEED => "dogefeed",
         DUNES => "dunes",
+        HDPLAY => "hdplay",
         segment::FAMILY_COINS => "coins",
         segment::FAMILY_BLOBS => "blobs",
         segment::FAMILY_BLOBS_TEMP => "temporary blobs",
@@ -2184,7 +2191,23 @@ mod tests {
         for (ix, f) in [("ord", 1), ("ledger", 2), ("profiles", 3), ("names", 5), ("tokens", 6), ("maps", 7)] {
             assert_eq!(index_family(ix), Some(f));
         }
-        assert_eq!(JOURNALED.iter().map(|j| j.0).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6, 7, 8, 12, 14]);
+        assert_eq!(JOURNALED.iter().map(|j| j.0).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6, 7, 8, 12, 14, 15]);
+    }
+
+    #[test]
+    fn hdplay_is_family_15_ridden_with_ord_and_listed_from_rules_version_14() {
+        use arcade_chaindb::journal::{rider_family, HDPLAY};
+        assert_eq!((HDPLAY, segment::FAMILY_HDPLAY, rider_family("hdplay")), (15, 15, Some(15)));
+        assert_eq!(family_name(HDPLAY), "hdplay");
+        assert!(JOURNALED.contains(&(HDPLAY, "ord.v1")) && segment::FAMILIES.contains(&HDPLAY));
+        // Kept with maps: no index of its own in Chains & Coins.
+        assert_eq!(index_family("hdplay"), None);
+        use arcade_arc::params::{Net, MAINNET, RULES_HDPLAY, TESTNET};
+        assert_eq!(RULES_HDPLAY, 14);
+        // No network schedules version 14 yet: sealed and kept, never listed.
+        assert!(!segment::family_at(&MAINNET, HDPLAY, 0) && !segment::family_at(&TESTNET, HDPLAY, 10_000_000));
+        const V14: Net = Net { rules: &[(3, 0), (10, 50), (14, 100)], ..TESTNET };
+        assert!(!segment::family_at(&V14, HDPLAY, 99) && segment::family_at(&V14, HDPLAY, 100));
     }
 
     #[test]

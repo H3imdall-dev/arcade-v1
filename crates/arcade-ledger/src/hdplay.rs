@@ -1,0 +1,2065 @@
+//! HDPlay (Heimy's Doge Play protocol): games inscribed on Dogecoin, each claiming a tag with one signed deploy. Their
+//! items, openings and rolls, market, mint offers and saves, riding on the ord index with the maps index (an arcade
+//! keeping maps keeps this too). No game's name, address, fee or table is written here: all of it comes from the
+//! games' own inscriptions. The rules are docs/HDPLAY.md.
+//!
+//! Inscriptions read: JSON (`application/json`) objects with `"p": "hdplay"`, a `tag` and an `op`; and, as candidate
+//! items, every other inscription (not text, not JSON) inscribed by a key to that key's own address, followed only
+//! while it stays there (or wherever it goes once it is an item).
+//!
+//! The signer of an inscription ([`Born::signer`]) is the address of the key its reveal's lock script starts with.
+//! Creator ops count from a game's owner (series and offers: also its minters); player ops (save, open, list) count
+//! only when the signer is the address the inscription was first sent to.
+//!
+//! Tables (riding on ord.v1 with maps, undo-logged with each block; C = chain number, g = the deploy's number):
+//!   maps.hdplay.v1.cand     C|iid                      -> {s signer, h holder, t txid (internal hex), v vout, o offset, at}
+//!   maps.hdplay.v1.game     C|tag (var)                -> {id, g, h, owner, deployer, minters, name, hist [{from, bps, min, pay, smax, name}],
+//!                                                         saves {on, from} | null, closed, built}
+//!   maps.hdplay.v1.series   C|tag|g u64|n u32|test u8  -> {h, id, count}
+//!   maps.hdplay.v1.def      C|number u64               -> {kinds} (a deploy's or series' kinds)
+//!   maps.hdplay.v1.item     C|iid                      -> {tag, g, s series, test, kind, tier, n, name, info, h, def}
+//!   maps.hdplay.v1.held     C|holder (var)|iid         -> ()
+//!   maps.hdplay.v1.save     C|tag|map n u64|number u64 -> {i id, r rev, m maker, h height}       (saves on Dogemaps)
+//!   maps.hdplay.v1.slot     C|tag|"p"|player (var)|slot u64|number u64, or C|tag|"i"|iid|number u64 -> {i, r, m, h}
+//!                                                         (saves on a player's slots, or on an item)
+//!   maps.hdplay.v1.carry    C|tag|map n u64            -> {to, at, save}: the save a Dogemap carried at its last move
+//!   maps.hdplay.v1.mlist    C|tag|map n u64            -> {id, number, h, price, fee, to, seller, claim, t, v, sig, pk, pay, psbt, save, rev}
+//!                                                         (a Dogemap listed with its world, in a game that carries saves on)
+//!   maps.hdplay.v1.open     C|iid                      -> {receipt, by, map, h, number, tag}
+//!   maps.hdplay.v1.opened   C|by (var)|iid             -> ()
+//!   maps.hdplay.v1.listing  C|iid                      -> {id, number, h, price, fee, to, seller, t, v, sig, pk, pay, psbt}
+//!   maps.hdplay.v1.sale     C|iid|h u32|txid           -> {tag, buyer, seller, price, fee, paid, h, txid, listing | mint, test}
+//!   maps.hdplay.v1.sale_by  C|address (var)|iid|h u32|txid -> ()
+//!   maps.hdplay.v1.fee      C|iid                      -> {owed, sold_for, to, h}
+//!   maps.hdplay.v1.mint     C|iid                      -> {price, pay, to, sig, pk, t, v, psbt, by, h; sold txid, buyer, sh once minted}
+//!   maps.hdplay.v1.state    C|"fill"                   -> the fill's place (not undo-logged; [`fill`])
+
+use crate::ord::{iid_str, parse_iid, Born, Moved, OrdHook};
+use arcade_chain::encode::write_varint;
+use arcade_chain::params::ChainParams;
+use arcade_chain::{Hash256, Tx};
+use arcade_chaindb::undo::Logged;
+use arcade_chaindb::ChainDb;
+use arcade_store::{KeyBuf, Result, TableDef};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+pub const P: &str = "hdplay";
+pub const CAND: &str = "maps.hdplay.v1.cand";
+pub const GAME: &str = "maps.hdplay.v1.game";
+pub const SERIES: &str = "maps.hdplay.v1.series";
+pub const DEF: &str = "maps.hdplay.v1.def";
+pub const ITEM: &str = "maps.hdplay.v1.item";
+pub const HELD: &str = "maps.hdplay.v1.held";
+pub const SAVE: &str = "maps.hdplay.v1.save";
+pub const SLOT: &str = "maps.hdplay.v1.slot";
+pub const CARRY: &str = "maps.hdplay.v1.carry";
+pub const MLIST: &str = "maps.hdplay.v1.mlist";
+pub const OPEN: &str = "maps.hdplay.v1.open";
+pub const OPENED: &str = "maps.hdplay.v1.opened";
+pub const LISTING: &str = "maps.hdplay.v1.listing";
+pub const SALE: &str = "maps.hdplay.v1.sale";
+pub const SALE_BY: &str = "maps.hdplay.v1.sale_by";
+pub const FEE: &str = "maps.hdplay.v1.fee";
+pub const MINT: &str = "maps.hdplay.v1.mint";
+pub const STATE: &str = "maps.hdplay.v1.state";
+pub const TABLES: &[&str] = &[CAND, GAME, SERIES, DEF, ITEM, HELD, SAVE, SLOT, CARRY, MLIST, OPEN, OPENED, LISTING, SALE, SALE_BY, FEE, MINT, STATE];
+
+/// The format version a deploy must give.
+pub const V: u64 = 1;
+/// Dogecoin: the first block read.
+/// CONSENSUS: set ahead of the tip in the release that ships it (as rules heights are), so every arcade that updates in
+/// time reads HDPlay live from this block and its journal (family 15) runs from here; a placeholder until then.
+pub const DOGE_FROM: u32 = 6_520_000;
+/// A game nothing is built on lapses this many blocks after its deploy (about 6 months of Dogecoin blocks).
+pub const HOLD: u32 = 262_800;
+/// On a regtest chain (tests).
+pub const REG_HOLD: u32 = 300;
+/// Items a deploy's series 1 must have; items a series may have.
+pub const LEAST_ITEMS: usize = 10;
+pub const MOST_ITEMS: usize = 10_000;
+/// Largest deploy, series and save; largest opening; largest listing, offer and owner op.
+pub const BODY_MOST: usize = 524_288;
+/// A game's saves when its deploy names no max: 100 KB.
+pub const SAVE_DEFAULT: u64 = 102_400;
+/// The highest save slot a player may use: a game that names no `slots` gives each player all of them (unlimited),
+/// and one that names a number gives 1 to that number.
+pub const MOST_SLOTS: u64 = u32::MAX as u64;
+pub const OPEN_MOST: usize = 1024;
+pub const SMALL_MOST: usize = 4096;
+/// Smallest market fee when a game takes one: 0.01 DOGE (never dust). Largest fee rate: 50%.
+pub const LEAST_FEE: u64 = 1_000_000;
+pub const MOST_BPS: u64 = 5000;
+pub const MOST_MINTERS: usize = 32;
+/// Largest `info` an item keeps.
+pub const INFO_MOST: usize = 512;
+
+/// The first block HDPlay is read from on a chain (None: not read there).
+pub fn from(p: &ChainParams) -> Option<u32> {
+    match p.key {
+        "doge" => Some(DOGE_FROM),
+        _ if p.net.ends_with("reg") => Some(0),
+        _ => None,
+    }
+}
+
+/// How long an unbuilt game holds its tag on a chain.
+pub fn hold(p: &ChainParams) -> u32 {
+    if p.net.ends_with("reg") {
+        REG_HOLD
+    } else {
+        HOLD
+    }
+}
+
+/// A tag: 1 to 32 of a-z, 0-9 and '-', not starting with '-'.
+pub fn tag_ok(t: &str) -> bool {
+    (1..=32).contains(&t.len()) && !t.starts_with('-') && t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn kind_ok(k: &str) -> bool {
+    (1..=32).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// The smallest fee a listing at `price` may carry under settings `s` ({bps, min}): none when the rate is 0, else the
+/// rate rounded up and at least `min`.
+pub fn least_fee(s: &Value, price: u64) -> u64 {
+    let bps = s["bps"].as_u64().unwrap_or(0);
+    if bps == 0 {
+        return 0;
+    }
+    ((price as u128 * bps as u128).div_ceil(10_000) as u64).max(s["min"].as_u64().unwrap_or(LEAST_FEE))
+}
+
+/// DOGE as a decimal string ("0.01") or a whole number: koinu.
+pub fn doge(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return n.checked_mul(100_000_000);
+    }
+    let s = v.as_str()?.trim();
+    let (i, f) = s.split_once('.').unwrap_or((s, ""));
+    if i.is_empty() && f.is_empty() || i.len() > 11 || f.len() > 8 || !i.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole: u64 = if i.is_empty() { 0 } else { i.parse().ok()? };
+    let frac: u64 = if f.is_empty() { 0 } else { format!("{f:0<8}").parse().ok()? };
+    whole.checked_mul(100_000_000)?.checked_add(frac)
+}
+
+fn k(c: u16, iid: &[u8]) -> Vec<u8> {
+    KeyBuf::new().u16(c).bytes(iid).done()
+}
+
+fn kv(c: u16, who: &str, iid: &[u8]) -> Vec<u8> {
+    KeyBuf::new().u16(c).var(who.as_bytes()).bytes(iid).done()
+}
+
+fn tag_key(c: u16, tag: &str) -> Vec<u8> {
+    KeyBuf::new().u16(c).var(tag.as_bytes()).done()
+}
+
+fn series_key(c: u16, tag: &str, g: u64, n: u32, test: bool) -> Vec<u8> {
+    KeyBuf::new().u16(c).var(tag.as_bytes()).u64(g).u32(n).bytes(&[test as u8]).done()
+}
+
+fn state_key(c: u16, what: &[u8]) -> Vec<u8> {
+    KeyBuf::new().u16(c).bytes(what).done()
+}
+
+/// Rows read the same way inside a block (through its undo log) and outside (the store).
+trait Get {
+    fn raw(&self, t: &str, key: &[u8]) -> Result<Option<Vec<u8>>>;
+    fn j(&self, t: &str, key: &[u8]) -> Result<Option<Value>> {
+        Ok(self.raw(t, key)?.and_then(|v| serde_json::from_slice(&v).ok()))
+    }
+}
+
+impl Get for Logged<'_, '_> {
+    fn raw(&self, t: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get(t, key)
+    }
+}
+
+struct Rd<'a>(&'a ChainDb, u16);
+
+impl Get for Rd<'_> {
+    fn raw(&self, t: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.0.store(self.1).read(|r| r.get(t, key))
+    }
+}
+
+fn jput(l: &Logged, t: &str, key: &[u8], v: &Value) -> Result<()> {
+    l.put(t, key, v.to_string().as_bytes())
+}
+
+fn is_json(ct: &str) -> bool {
+    ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json")
+}
+
+/// Plain text or JSON: never an item.
+fn is_text(ct: &str) -> bool {
+    let t = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    t == "text/plain" || t == "application/json" || t.is_empty()
+}
+
+/// "<n>.dogemap": n.
+pub fn map_n(s: &str) -> Option<u64> {
+    let n = s.strip_suffix(".dogemap")?;
+    let ok = !n.is_empty() && n.len() <= 10 && (n.len() == 1 || !n.starts_with('0')) && n.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| n.parse().ok()).flatten()
+}
+
+fn num(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str().filter(|s| s.len() <= 20).and_then(|s| s.parse().ok()))
+}
+
+fn addr_ok(p: &ChainParams, a: &str) -> bool {
+    crate::address::script_for_address(p, a).is_some()
+}
+
+// ---------------------------------------------------------------- who signed
+
+/// A scriptSig's items, small-number ops as their number's byte (None: an op that pushes nothing).
+fn script_items(s: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let op = s[i];
+        i += 1;
+        let n = match op {
+            0 => 0,
+            1..=0x4b => op as usize,
+            0x4c => {
+                let n = *s.get(i)? as usize;
+                i += 1;
+                n
+            }
+            0x4d => {
+                let n = u16::from_le_bytes(s.get(i..i + 2)?.try_into().ok()?) as usize;
+                i += 2;
+                n
+            }
+            0x4e => {
+                let n = u32::from_le_bytes(s.get(i..i + 4)?.try_into().ok()?) as usize;
+                i += 4;
+                n
+            }
+            0x4f | 0x51..=0x60 => {
+                out.push(vec![op]);
+                continue;
+            }
+            _ => return None,
+        };
+        out.push(s.get(i..i + n)?.to_vec());
+        i += n;
+    }
+    Some(out)
+}
+
+/// The address of the key a scriptSig inscription's reveal was signed with: its redeem script (the last item)
+/// starts with a public key and OP_CHECKSIGVERIFY (or OP_CHECKSIG), as the Doginals inscribers write it.
+pub fn signer_of(p: &ChainParams, script_sig: &[u8]) -> Option<String> {
+    let items = script_items(script_sig)?;
+    let r = items.last()?;
+    let pk = match *r.first()? {
+        33 if r.len() > 34 && matches!(r[34], 0xac | 0xad) => &r[1..34],
+        65 if r.len() > 66 && matches!(r[66], 0xac | 0xad) => &r[1..66],
+        _ => return None,
+    };
+    secp256k1::PublicKey::from_slice(pk).ok()?;
+    Some(crate::address::base58check(p.p2pkh_version, &arcade_chain::hash::hash160(pk)))
+}
+
+// ---------------------------------------------------------------- rolls
+
+/// An opening's seed: sha256 of the item, the opening and the opening's block hash (lowercase hex, joined by ':').
+pub fn seed(item: &str, opening: &str, block_hash: &str) -> String {
+    hex::encode(Sha256::digest(format!("{}:{}:{}", item.to_lowercase(), opening.to_lowercase(), block_hash.to_lowercase()).as_bytes()))
+}
+
+/// Draw `k` from a seed over a weighted table [[name, weight], …]: the game's CrateTables draw.
+pub fn draw(seed: &str, k: u32, table: &[(String, u64)]) -> Option<String> {
+    let total: u64 = table.iter().map(|t| t.1).sum();
+    if total == 0 {
+        return None;
+    }
+    let d = hex::encode(Sha256::digest(format!("{seed}:{k}").as_bytes()));
+    let u = u32::from_str_radix(&d[..8], 16).unwrap_or(0) as f64 / 4294967296.0;
+    let mut at = u * total as f64;
+    for (key, w) in table {
+        if at < *w as f64 {
+            return Some(key.clone());
+        }
+        at -= *w as f64;
+    }
+    table.last().map(|t| t.0.clone())
+}
+
+fn table_of(v: &Value) -> Vec<(String, u64)> {
+    v.as_array().map(|a| a.iter().filter_map(|e| Some((e[0].as_str()?.to_string(), e[1].as_u64()?))).collect()).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- games
+
+/// Whether a game counts at block `h`: something is built on it, or it is still inside its hold.
+fn live(p: &ChainParams, g: &Value, h: u32) -> bool {
+    !g["built"].is_null() || (h as u64) < g["h"].as_u64().unwrap_or(0) + hold(p) as u64
+}
+
+/// The settings in force at block `h`.
+fn snap_at(g: &Value, h: u32) -> Value {
+    let hist = g["hist"].as_array().cloned().unwrap_or_default();
+    let mut at = hist.first().cloned().unwrap_or(Value::Null);
+    for s in hist {
+        if s["from"].as_u64().unwrap_or(0) <= h as u64 {
+            at = s;
+        }
+    }
+    at
+}
+
+/// The owner or a minter.
+fn maker(g: &Value, who: &str) -> bool {
+    g["owner"] == who || g["minters"].as_array().is_some_and(|m| m.iter().any(|x| x == who))
+}
+
+/// An item's game, when the item belongs to it still (the tag's game is the one it was listed in, and counts at `h`).
+fn game_of(r: &dyn Get, p: &ChainParams, c: u16, it: &Value, h: u32) -> Result<Option<Value>> {
+    let Some(g) = r.j(GAME, &tag_key(c, it["tag"].as_str().unwrap_or("")))? else { return Ok(None) };
+    Ok((g["g"] == it["g"] && live(p, &g, h)).then_some(g))
+}
+
+/// Whether an item counts at block `h`: its game counts, and it isn't in a test series a real one replaced.
+fn counts(r: &dyn Get, p: &ChainParams, c: u16, it: &Value, h: u32) -> Result<bool> {
+    if game_of(r, p, c, it, h)?.is_none() {
+        return Ok(false);
+    }
+    if it["test"] == true {
+        let (tag, g, n) = (it["tag"].as_str().unwrap_or(""), it["g"].as_u64().unwrap_or(0), it["s"].as_u64().unwrap_or(0) as u32);
+        if r.raw(SERIES, &series_key(c, tag, g, n, false))?.is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// An item's kind's rules: {roll, on, open, sell_opened}.
+fn kind_of(r: &dyn Get, c: u16, it: &Value) -> Result<Value> {
+    let def = r.j(DEF, &KeyBuf::new().u16(c).u64(it["def"].as_u64().unwrap_or(0)).done())?.unwrap_or(Value::Null);
+    let kc = &def["kinds"][it["kind"].as_str().unwrap_or("")];
+    Ok(if kc.is_object() { kc.clone() } else { json!({"open": true, "sell_opened": false}) })
+}
+
+/// A series' kinds, checked (None: not valid, and the series counts for nothing).
+fn kinds_of(v: &Value) -> Option<Value> {
+    if v.is_null() {
+        return Some(json!({}));
+    }
+    let m = v.as_object()?;
+    if m.len() > 64 {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for (kind, kc) in m {
+        if !kind_ok(kind) || !kc.is_object() {
+            return None;
+        }
+        let mut o = json!({"open": true, "sell_opened": false});
+        if !kc["roll"].is_null() {
+            let t = kc["roll"].as_array()?;
+            if t.is_empty() || t.len() > 256 {
+                return None;
+            }
+            for e in t {
+                let name = e.get(0)?.as_str()?;
+                let w = e.get(1)?.as_u64()?;
+                if name.is_empty() || name.len() > 32 || !(1..=1_000_000).contains(&w) || e.as_array()?.len() != 2 {
+                    return None;
+                }
+            }
+            o["roll"] = kc["roll"].clone();
+        }
+        match kc["on"].as_str() {
+            Some("dogemap") => o["on"] = json!("dogemap"),
+            Some(_) => return None,
+            None if !kc["on"].is_null() => return None,
+            None => {}
+        }
+        for f in ["open", "sell_opened", "saves"] {
+            if !kc[f].is_null() {
+                o[f] = json!(kc[f].as_bool()?);
+            }
+        }
+        out.insert(kind.clone(), o);
+    }
+    Some(Value::Object(out))
+}
+
+/// One item entry, checked: {kind, tier, n, name, info} (None: left out).
+fn entry_of(e: &Value) -> Option<Value> {
+    let kind = e["kind"].as_str().filter(|k| kind_ok(k))?;
+    let tier = match &e["tier"] {
+        Value::Null => 1,
+        t => t.as_u64().filter(|t| (1..=1000).contains(t))?,
+    };
+    let n = match &e["n"] {
+        Value::Null => Value::Null,
+        Value::String(s) if !s.is_empty() && s.len() <= 32 => json!(s),
+        x if x.as_u64().is_some() => x.clone(),
+        _ => return None,
+    };
+    let name = match &e["name"] {
+        Value::Null => Value::Null,
+        Value::String(s) if s.chars().count() <= 64 => json!(s),
+        _ => return None,
+    };
+    let info = match &e["info"] {
+        Value::Null => Value::Null,
+        x if x.to_string().len() <= INFO_MOST => x.clone(),
+        _ => return None,
+    };
+    Some(json!({"kind": kind, "tier": tier, "n": n, "name": name, "info": info}))
+}
+
+/// The game's settings from a deploy: {bps, min, pay, name} (None: not valid).
+fn settings_of(p: &ChainParams, v: &Value, signer: &str) -> Option<Value> {
+    let bps = match &v["fee_bps"] {
+        Value::Null => 0,
+        x => x.as_u64().filter(|b| *b <= MOST_BPS)?,
+    };
+    let min = match &v["fee_min"] {
+        Value::Null => LEAST_FEE,
+        x => doge(x)?.max(LEAST_FEE),
+    };
+    let pay = match &v["pay_to"] {
+        Value::Null => signer.to_string(),
+        x => x.as_str().filter(|a| addr_ok(p, a))?.to_string(),
+    };
+    // Every game has a name to show: 1 to 64 characters.
+    let name = v["name"].as_str().map(str::trim).filter(|s| (1..=64).contains(&s.chars().count()))?.to_string();
+    Some(json!({"bps": bps, "min": min, "pay": pay, "name": name}))
+}
+// ---------------------------------------------------------------- signed offers
+
+/// The pushes of a scriptSig (None: anything but pushes).
+pub fn pushes(s: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let op = s[i];
+        i += 1;
+        let n = match op {
+            0 => 0,
+            1..=0x4b => op as usize,
+            0x4c => {
+                let n = *s.get(i)? as usize;
+                i += 1;
+                n
+            }
+            0x4d => {
+                let n = u16::from_le_bytes(s.get(i..i + 2)?.try_into().ok()?) as usize;
+                i += 2;
+                n
+            }
+            _ => return None,
+        };
+        out.push(s.get(i..i + n)?.to_vec());
+        i += n;
+    }
+    Some(out)
+}
+
+/// Legacy SIGHASH_SINGLE|ANYONECANPAY digest of input `i` spending `script_code`.
+pub fn sighash_single_acp(tx: &Tx, i: usize, script_code: &[u8], hash_type: u32) -> Option<[u8; 32]> {
+    let inp = tx.inputs.get(i)?;
+    let out = tx.outputs.get(i)?;
+    let mut o = tx.version.to_le_bytes().to_vec();
+    if let Some(t) = tx.time {
+        o.extend_from_slice(&t.to_le_bytes());
+    }
+    write_varint(&mut o, 1);
+    o.extend_from_slice(&inp.prevout.txid.0);
+    o.extend_from_slice(&inp.prevout.vout.to_le_bytes());
+    write_varint(&mut o, script_code.len() as u64);
+    o.extend_from_slice(script_code);
+    o.extend_from_slice(&inp.sequence.to_le_bytes());
+    write_varint(&mut o, i as u64 + 1);
+    for _ in 0..i {
+        o.extend_from_slice(&u64::MAX.to_le_bytes());
+        write_varint(&mut o, 0);
+    }
+    o.extend_from_slice(&out.value.to_le_bytes());
+    write_varint(&mut o, out.script_pubkey.len() as u64);
+    o.extend_from_slice(&out.script_pubkey);
+    o.extend_from_slice(&tx.lock_time.to_le_bytes());
+    o.extend_from_slice(&hash_type.to_le_bytes());
+    Some(arcade_chain::hash::sha256d(&o).0)
+}
+
+fn read_varint(b: &[u8], i: &mut usize) -> Option<u64> {
+    let f = *b.get(*i)?;
+    *i += 1;
+    let n = match f {
+        0xfd => 2,
+        0xfe => 4,
+        0xff => 8,
+        x => return Some(x as u64),
+    };
+    let s = b.get(*i..*i + n)?;
+    *i += n;
+    let mut v = [0u8; 8];
+    v[..n].copy_from_slice(s);
+    Some(u64::from_le_bytes(v))
+}
+
+/// One PSBT key-value map: (key, value) pairs until its 0x00.
+fn read_map(b: &[u8], i: &mut usize) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut out = Vec::new();
+    loop {
+        let kl = read_varint(b, i)? as usize;
+        if kl == 0 {
+            return Some(out);
+        }
+        let key = b.get(*i..*i + kl)?.to_vec();
+        *i += kl;
+        let vl = read_varint(b, i)? as usize;
+        let val = b.get(*i..*i + vl)?.to_vec();
+        *i += vl;
+        out.push((key, val));
+        if out.len() > 1000 {
+            return None;
+        }
+    }
+}
+
+/// A listing's (or a mint's) signed offer, checked: it spends coin (`txid` internal bytes, `vout`) as input 1, signed with
+/// SIGHASH_SINGLE|ANYONECANPAY by the key of `seller_script` (P2PKH), and its output 1 pays `seller_script`.
+/// (signature with its hash type, public key, output 1's value).
+pub fn offer(p: &ChainParams, psbt_b64: &str, txid: &[u8; 32], vout: u32, seller_script: &[u8]) -> std::result::Result<(Vec<u8>, Vec<u8>, u64), String> {
+    use base64::Engine as _;
+    let b = base64::engine::general_purpose::STANDARD.decode(psbt_b64.trim()).map_err(|_| "psbt: not base64")?;
+    if b.get(..5) != Some(&b"psbt\xff"[..]) {
+        return Err("psbt: not a PSBT".into());
+    }
+    let mut i = 5;
+    let global = read_map(&b, &mut i).ok_or("psbt: bad global map")?;
+    let raw = global.iter().find(|(k, _)| k.as_slice() == [0u8]).map(|x| x.1.clone()).ok_or("psbt: no unsigned transaction")?;
+    let tx = Tx::parse_with(&raw, &p.format).map_err(|_| "psbt: bad unsigned transaction")?;
+    if tx.inputs.len() < 2 || tx.outputs.len() < 2 {
+        return Err("the offer must have the crate as input 1 and the seller's payment as output 1".into());
+    }
+    let mut maps = Vec::new();
+    for _ in 0..tx.inputs.len() {
+        maps.push(read_map(&b, &mut i).ok_or("psbt: bad input map")?);
+    }
+    let inp = &tx.inputs[1];
+    if inp.prevout.txid.0 != *txid || inp.prevout.vout != vout {
+        return Err("the offer's input 1 isn't the crate's coin".into());
+    }
+    let m = &maps[1];
+    // (Its previous transaction may be left out: a legacy signature doesn't cover the coin's value, and the callers
+    // know the coin is the seller's. When it is there, it must be the coin's.)
+    if let Some((_, prev_raw)) = m.iter().find(|(k, _)| k.as_slice() == [0u8]) {
+        let prev = Tx::parse_with(prev_raw, &p.format).map_err(|_| "psbt: bad previous transaction")?;
+        if prev.txid != inp.prevout.txid || prev.outputs.get(vout as usize).map(|o| o.script_pubkey.as_slice()) != Some(seller_script) {
+            return Err("the crate's coin isn't the seller's".into());
+        }
+    }
+    let (key, sig) = m.iter().find(|(k, _)| k.first() == Some(&2)).ok_or("the offer isn't signed")?;
+    let pk = key[1..].to_vec();
+    if sig.last() != Some(&0x83) {
+        return Err("the offer must be signed SIGHASH_SINGLE|ANYONECANPAY".into());
+    }
+    if seller_script.len() != 25 || seller_script[..3] != [0x76, 0xa9, 0x14] || arcade_chain::hash::hash160(&pk)[..] != seller_script[3..23] {
+        return Err("the offer isn't signed by the seller's key".into());
+    }
+    let digest = sighash_single_acp(&tx, 1, seller_script, 0x83).ok_or("psbt: no output 1")?;
+    let mut s = secp256k1::ecdsa::Signature::from_der_lax(&sig[..sig.len() - 1]).map_err(|_| "the offer's signature isn't DER")?;
+    s.normalize_s();
+    let key = secp256k1::PublicKey::from_slice(&pk).map_err(|_| "the offer's public key isn't valid")?;
+    secp256k1::SECP256K1.verify_ecdsa(&secp256k1::Message::from_digest(digest), &s, &key).map_err(|_| "the offer's signature doesn't verify")?;
+    let out = &tx.outputs[1];
+    if out.script_pubkey != seller_script {
+        return Err("the offer's output 1 doesn't pay the seller".into());
+    }
+    Ok((sig.clone(), pk, out.value))
+}
+
+
+// ---------------------------------------------------------------- the index
+
+pub struct HdplayHook;
+
+impl OrdHook for HdplayHook {
+    fn name(&self) -> &'static str {
+        "hdplay"
+    }
+    fn tables(&self) -> Vec<TableDef> {
+        TABLES.iter().map(|t| TableDef::plain(t)).collect()
+    }
+    fn born(&self, l: &Logged, c: u16, b: &Born) -> Result<()> {
+        let Some(start) = from(b.params) else { return Ok(()) };
+        if b.height < start {
+            return Ok(());
+        }
+        // A candidate item: inscribed by a key to its own address.
+        if let (Some(s), Some((v, o))) = (b.signer.as_deref(), b.at) {
+            if b.landed.as_deref() == Some(s) && !is_text(b.ctype) {
+                jput(l, CAND, &k(c, b.iid), &json!({"s": s, "h": s, "t": hex::encode(b.txid.0), "v": v, "o": o, "at": b.height}))?;
+            }
+        }
+        op_born(l, c, b, false)
+    }
+    fn moved(&self, l: &Logged, c: u16, m: &Moved) -> Result<()> {
+        moved(l, c, m)
+    }
+}
+
+/// An HDPlay op (`replay`: the fill's, from before this index: only the ops that don't hang on moves).
+fn op_born(l: &Logged, c: u16, b: &Born, replay: bool) -> Result<()> {
+    if !is_json(b.ctype) || b.body.len() > BODY_MOST {
+        return Ok(());
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(b.body) else { return Ok(()) };
+    if v["p"] != P {
+        return Ok(());
+    }
+    let (Some(tag), Some(op), Some(signer)) = (v["tag"].as_str().filter(|t| tag_ok(t)), v["op"].as_str(), b.signer.as_deref()) else { return Ok(()) };
+    let small = b.body.len() <= SMALL_MOST;
+    match op {
+        "deploy" => deploy(l, c, b, tag, &v, signer),
+        "series" => series(l, c, b, tag, &v, signer),
+        "update" if small => update(l, c, b, tag, &v, signer),
+        "minters" if small => minters(l, c, b, tag, &v, signer),
+        "owner" if small => owner(l, c, b, tag, &v, signer),
+        "close" if small => close(l, c, b, tag, signer),
+        // Player ops: inscribed by the player to their own address.
+        _ if b.landed.as_deref() != Some(signer) => Ok(()),
+        "save" => save_born(l, c, b, tag, &v, signer),
+        "offer" if small && !replay => offer_born(l, c, b, tag, &v, signer),
+        "open" if b.body.len() <= OPEN_MOST && !replay => open_born(l, c, b, tag, &v, signer),
+        "list" if small && !replay => list_born(l, c, b, tag, &v, signer),
+        _ => Ok(()),
+    }
+}
+
+/// The tag's game, when it counts at `h`.
+fn live_game(l: &Logged, p: &ChainParams, c: u16, tag: &str, h: u32) -> Result<Option<Value>> {
+    Ok(l.j(GAME, &tag_key(c, tag))?.filter(|g| live(p, g, h)))
+}
+
+/// Something is built on a game: a real item opened, sold or minted.
+fn built(l: &Logged, c: u16, tag: &str, h: u32) -> Result<()> {
+    let key = tag_key(c, tag);
+    if let Some(mut g) = l.j(GAME, &key)? {
+        if g["built"].is_null() {
+            g["built"] = json!(h);
+            jput(l, GAME, &key, &g)?;
+        }
+    }
+    Ok(())
+}
+
+fn deploy(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> Result<()> {
+    if v["v"].as_u64() != Some(V) || live_game(l, b.params, c, tag, b.height)?.is_some() {
+        return Ok(());
+    }
+    let Some(set) = settings_of(b.params, v, signer) else { return Ok(()) };
+    let saves = match &v["saves"] {
+        Value::Null => None,
+        s => match saves_of(s, b.height) {
+            Some(x) => Some(x),
+            None => return Ok(()),
+        },
+    };
+    if !v["series"].is_object() || !(v["test"].is_null() || v["test"].is_boolean()) {
+        return Ok(());
+    }
+    let test = v["test"] == true;
+    if !take_series(l, c, b, tag, b.number, 1, test, &v["series"], signer, LEAST_ITEMS)? {
+        return Ok(());
+    }
+    let snap = json!({"from": b.height, "bps": set["bps"], "min": set["min"], "pay": set["pay"], "smax": saves.as_ref().map(|s| s.1).unwrap_or(0), "name": set["name"]});
+    jput(l, GAME, &tag_key(c, tag), &json!({
+        "id": iid_str(b.iid), "g": b.number, "h": b.height, "owner": signer, "deployer": signer, "minters": [], "name": set["name"],
+        "hist": [snap], "saves": saves.map(|s| s.0), "closed": null, "built": null,
+    }))
+}
+
+/// A deploy's `saves`, checked: ({on, from, slots (player saves), carry_from}, max bytes). None: not valid, and the
+/// deploy counts for nothing. `on` is "dogemap" (a claimed Dogemap's holder), "player" (a player's own slots) or "item"
+/// (the holder of one of the game's items whose kind has `saves`). `carry` (not for player saves): a save goes on
+/// with its map or item to the next holder.
+fn saves_of(s: &Value, h: u32) -> Option<(Value, u64)> {
+    let max = match &s["max"] {
+        Value::Null => SAVE_DEFAULT,
+        m => m.as_u64().filter(|m| (1..=BODY_MOST as u64).contains(m))?,
+    };
+    let from = match &s["from"] {
+        Value::Null => 0,
+        f => f.as_u64()?,
+    };
+    let on = s["on"].as_str().filter(|o| matches!(*o, "dogemap" | "player" | "item"))?;
+    let carry = match &s["carry"] {
+        Value::Null => false,
+        x => x.as_bool()?,
+    };
+    let mut o = json!({"on": on, "from": from, "carry_from": if carry && on != "player" { json!(h) } else { Value::Null }});
+    if on == "player" {
+        // (Left out: unlimited, kept as null.)
+        o["slots"] = match &s["slots"] {
+            Value::Null => Value::Null,
+            x => json!(x.as_u64().filter(|n| (1..=MOST_SLOTS).contains(n))?),
+        };
+    }
+    Some((o, max))
+}
+
+fn series(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> Result<()> {
+    let Some(g) = live_game(l, b.params, c, tag, b.height)? else { return Ok(()) };
+    if !g["closed"].is_null() || !maker(&g, signer) {
+        return Ok(());
+    }
+    let Some(n) = v["n"].as_u64().filter(|n| (1..=1_000_000).contains(n)) else { return Ok(()) };
+    if !(v["test"].is_null() || v["test"].is_boolean()) {
+        return Ok(());
+    }
+    let test = v["test"] == true;
+    let gn = g["g"].as_u64().unwrap_or(0);
+    // A real series is fixed once inscribed; a test series after it counts for nothing.
+    if l.get(SERIES, &series_key(c, tag, gn, n as u32, false))?.is_some() {
+        return Ok(());
+    }
+    take_series(l, c, b, tag, gn, n as u32, test, v, signer, 1).map(|_| ())
+}
+
+/// A series' items (`s`: {kinds, items}) for game `g` of `tag`, signed by `signer`: kept when at least `least` pass.
+#[allow(clippy::too_many_arguments)]
+fn take_series(l: &Logged, c: u16, b: &Born, tag: &str, g: u64, n: u32, test: bool, s: &Value, signer: &str, least: usize) -> Result<bool> {
+    let p = b.params;
+    let Some(kinds) = kinds_of(&s["kinds"]) else { return Ok(false) };
+    let Some(list) = s["items"].as_array().filter(|a| a.len() <= MOST_ITEMS) else { return Ok(false) };
+    let mut seen = std::collections::HashSet::new();
+    let mut ok: Vec<([u8; 36], Value, Value, Option<Value>, &Value)> = Vec::new();
+    for e in list {
+        let (Some(iid), Some(ent)) = (e["id"].as_str().and_then(parse_iid), entry_of(e)) else { continue };
+        if !seen.insert(iid) {
+            continue;
+        }
+        let ck = k(c, &iid);
+        let Some(cand) = l.j(CAND, &ck)? else { continue };
+        if cand["s"] != signer || cand["h"] != signer {
+            continue;
+        }
+        let was = l.j(ITEM, &ck)?;
+        if let Some(x) = &was {
+            let gone = game_of(l, p, c, x, b.height)?.is_none();
+            let from_test = x["tag"] == tag && x["g"] == g && x["test"] == true && !test;
+            if !gone && !from_test {
+                continue;
+            }
+        }
+        ok.push((iid, ent, cand, was, e));
+    }
+    if ok.len() < least.max(1) {
+        return Ok(false);
+    }
+    jput(l, DEF, &KeyBuf::new().u16(c).u64(b.number).done(), &json!({"kinds": kinds}))?;
+    for (iid, ent, cand, was, e) in &ok {
+        let ck = k(c, iid);
+        if was.is_some() {
+            // A new life: what the old one left counts for nothing.
+            if let Some(o) = l.j(OPEN, &ck)? {
+                l.del(OPENED, &kv(c, o["by"].as_str().unwrap_or(""), iid))?;
+                l.del(OPEN, &ck)?;
+            }
+            for t in [LISTING, FEE, MINT] {
+                if l.get(t, &ck)?.is_some() {
+                    l.del(t, &ck)?;
+                }
+            }
+        }
+        let mut it = ent.clone();
+        for (f, x) in [("tag", json!(tag)), ("g", json!(g)), ("s", json!(n)), ("test", json!(test)), ("h", json!(b.height)), ("def", json!(b.number))] {
+            it[f] = x;
+        }
+        jput(l, ITEM, &ck, &it)?;
+        l.put(HELD, &kv(c, cand["h"].as_str().unwrap_or(""), iid), &[])?;
+        if e.get("psbt").is_some() {
+            mint_offer(l, &ck, cand, e, p, signer, b.number, b.height)?;
+        }
+    }
+    let sk = series_key(c, tag, g, n, test);
+    let count = l.j(SERIES, &sk)?.and_then(|x| x["count"].as_u64()).unwrap_or(0) + ok.len() as u64;
+    jput(l, SERIES, &sk, &json!({"h": b.height, "id": iid_str(b.iid), "count": count}))?;
+    Ok(true)
+}
+
+/// A mint offer for one item (`e`: {price, psbt}) from `holder`: kept when the item is on the holder's address, alone at
+/// its coin's start, and the offer spends that coin signed by the holder and pays the holder at least `price`.
+#[allow(clippy::too_many_arguments)]
+fn mint_offer(l: &Logged, ck: &[u8], cand: &Value, e: &Value, p: &ChainParams, holder: &str, number: u64, height: u32) -> Result<()> {
+    let Some(price) = e["price"].as_u64().filter(|x| *x > 0) else { return Ok(()) };
+    if cand["h"].as_str() != Some(holder) || cand["o"] != 0 {
+        return Ok(());
+    }
+    let Some(script) = crate::address::script_for_address(p, holder) else { return Ok(()) };
+    let Some(t) = cand["t"].as_str().and_then(|t| hex::decode(t).ok()).and_then(|t| <[u8; 32]>::try_from(t).ok()) else { return Ok(()) };
+    let vout = cand["v"].as_u64().unwrap_or(0) as u32;
+    let Ok((sig, pk, pay)) = offer(p, e["psbt"].as_str().unwrap_or(""), &t, vout, &script) else { return Ok(()) };
+    if pay < price {
+        return Ok(());
+    }
+    jput(l, MINT, ck, &json!({"price": price, "pay": pay, "to": holder, "sig": hex::encode(sig), "pk": hex::encode(pk), "t": cand["t"], "v": vout,
+                              "psbt": e["psbt"], "by": number, "h": height}))
+}
+
+/// The owner's op on a live, open game: the game, to change.
+fn owners_game(l: &Logged, c: u16, b: &Born, tag: &str, signer: &str) -> Result<Option<Value>> {
+    Ok(live_game(l, b.params, c, tag, b.height)?.filter(|g| g["closed"].is_null() && g["owner"] == signer))
+}
+
+fn update(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> Result<()> {
+    let Some(mut g) = owners_game(l, c, b, tag, signer)? else { return Ok(()) };
+    let hist = g["hist"].as_array().cloned().unwrap_or_default();
+    let Some(last) = hist.last().cloned() else { return Ok(()) };
+    let at = num(&v["from"]).unwrap_or(0).max(b.height as u64).max(last["from"].as_u64().unwrap_or(0));
+    let mut s = last.clone();
+    s["from"] = json!(at);
+    // Fees only go down, once the game has a real series; while it has only test ones (or none), they may go up too.
+    let raise = !has_real(l, c, tag, g["g"].as_u64().unwrap_or(0))?;
+    if let Some(bps) = v["fee_bps"].as_u64().filter(|x| *x <= MOST_BPS && (raise || *x <= last["bps"].as_u64().unwrap_or(0))) {
+        s["bps"] = json!(bps);
+    }
+    if let Some(min) = doge(&v["fee_min"]).map(|m| m.max(LEAST_FEE)).filter(|m| raise || *m <= last["min"].as_u64().unwrap_or(0)) {
+        s["min"] = json!(min);
+    }
+    if let Some(a) = v["pay_to"].as_str().filter(|a| addr_ok(b.params, a)) {
+        s["pay"] = json!(a);
+    }
+    if let Some(m) = v["saves"]["max"].as_u64().filter(|m| (1..=BODY_MOST as u64).contains(m) && !g["saves"].is_null()) {
+        s["smax"] = json!(m);
+    }
+    if let Some(name) = v["name"].as_str().map(str::trim).filter(|n| (1..=64).contains(&n.chars().count())) {
+        s["name"] = json!(name);
+        if at <= b.height as u64 {
+            g["name"] = json!(name);
+        }
+    }
+    // Carrying saves on to the next holder may be turned on (from `from`), never off again.
+    let carry_on = v["saves"]["carry"] == true && g["saves"].is_object() && g["saves"]["on"] != "player" && g["saves"]["carry_from"].is_null();
+    if carry_on {
+        g["saves"]["carry_from"] = json!(at);
+    }
+    // Nothing it may change changed: no new settings.
+    let same = ["bps", "min", "pay", "smax", "name"].iter().all(|f| s[*f] == last[*f]);
+    if same {
+        return if carry_on { jput(l, GAME, &tag_key(c, tag), &g) } else { Ok(()) };
+    }
+    let mut hist = hist;
+    hist.push(s);
+    g["hist"] = json!(hist);
+    jput(l, GAME, &tag_key(c, tag), &g)
+}
+
+/// Whether game `g` of `tag` has a real (not test) series inscribed.
+fn has_real(l: &Logged, c: u16, tag: &str, g: u64) -> Result<bool> {
+    let pre = KeyBuf::new().u16(c).var(tag.as_bytes()).u64(g).done();
+    Ok(l.scan(SERIES, &pre)?.iter().any(|(key, _)| key.len() == pre.len() + 5 && key.last() == Some(&0)))
+}
+
+fn minters(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> Result<()> {
+    let Some(mut g) = owners_game(l, c, b, tag, signer)? else { return Ok(()) };
+    let mut m: Vec<String> = g["minters"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    for a in v["remove"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+        m.retain(|x| x != a);
+    }
+    for a in v["add"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+        if addr_ok(b.params, a) && !m.iter().any(|x| x == a) && m.len() < MOST_MINTERS {
+            m.push(a.to_string());
+        }
+    }
+    g["minters"] = json!(m);
+    jput(l, GAME, &tag_key(c, tag), &g)
+}
+
+fn owner(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> Result<()> {
+    let Some(mut g) = owners_game(l, c, b, tag, signer)? else { return Ok(()) };
+    let Some(to) = v["to"].as_str().filter(|a| addr_ok(b.params, a)) else { return Ok(()) };
+    g["owner"] = json!(to);
+    jput(l, GAME, &tag_key(c, tag), &g)
+}
+
+fn close(l: &Logged, c: u16, b: &Born, tag: &str, signer: &str) -> Result<()> {
+    let Some(mut g) = owners_game(l, c, b, tag, signer)? else { return Ok(()) };
+    g["closed"] = json!(b.height);
+    jput(l, GAME, &tag_key(c, tag), &g)
+}
+
+fn save_born(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, maker: &str) -> Result<()> {
+    let Some(g) = live_game(l, b.params, c, tag, b.height)? else { return Ok(()) };
+    if g["saves"].is_null() || (b.height as u64) < g["saves"]["from"].as_u64().unwrap_or(0) {
+        return Ok(());
+    }
+    if b.body.len() as u64 > snap_at(&g, b.height)["smax"].as_u64().unwrap_or(0) {
+        return Ok(());
+    }
+    let rev = num(&v["rev"]).unwrap_or(0);
+    let row = json!({"i": iid_str(b.iid), "r": rev, "m": maker, "h": b.height});
+    match g["saves"]["on"].as_str().unwrap_or("dogemap") {
+        "player" => {
+            let slots = g["saves"]["slots"].as_u64().unwrap_or(MOST_SLOTS);
+            let Some(slot) = (match &v["slot"] {
+                Value::Null => Some(1),
+                x => num(x),
+            })
+            .filter(|s| (1..=slots).contains(s)) else {
+                return Ok(());
+            };
+            let key = KeyBuf::new().u16(c).var(tag.as_bytes()).var(b"p").var(maker.as_bytes()).u64(slot).u64(b.number).done();
+            jput(l, SLOT, &key, &row)
+        }
+        "item" => {
+            // On an item of this game whose kind keeps saves, by its holder at this block.
+            let Some(id) = v["item"].as_str().and_then(parse_iid) else { return Ok(()) };
+            let ck = k(c, &id);
+            let (Some(it), Some(cand)) = (l.j(ITEM, &ck)?, l.j(CAND, &ck)?) else { return Ok(()) };
+            if it["tag"] != tag || cand["h"] != maker || !counts(l, b.params, c, &it, b.height)? || kind_of(l, c, &it)?["saves"] != true {
+                return Ok(());
+            }
+            let key = KeyBuf::new().u16(c).var(tag.as_bytes()).var(b"i").bytes(&id).u64(b.number).done();
+            jput(l, SLOT, &key, &row)
+        }
+        _ => {
+            let Some(n) = v["map"].as_str().and_then(map_n) else { return Ok(()) };
+            let key = KeyBuf::new().u16(c).var(tag.as_bytes()).u64(n).u64(b.number).done();
+            jput(l, SAVE, &key, &row)?;
+            // The seller saved again: the world they listed isn't the one they'd sell now.
+            let mk = KeyBuf::new().u16(c).var(tag.as_bytes()).u64(n).done();
+            if l.j(MLIST, &mk)?.is_some_and(|x| x["seller"].as_str() == Some(maker)) {
+                l.del(MLIST, &mk)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Whether a PSBT carries input 1's previous transaction (a map's offer must: it shows the coin is the seller's).
+fn has_prev(psbt_b64: &str, p: &ChainParams) -> bool {
+    use base64::Engine as _;
+    let Ok(b) = base64::engine::general_purpose::STANDARD.decode(psbt_b64.trim()) else { return false };
+    if b.get(..5) != Some(&b"psbt\xff"[..]) {
+        return false;
+    }
+    let mut i = 5;
+    let Some(global) = read_map(&b, &mut i) else { return false };
+    let Some(raw) = global.iter().find(|(k, _)| k.as_slice() == [0u8]).map(|x| x.1.clone()) else { return false };
+    let Ok(tx) = Tx::parse_with(&raw, &p.format) else { return false };
+    let mut maps = Vec::new();
+    for _ in 0..tx.inputs.len() {
+        let Some(m) = read_map(&b, &mut i) else { return false };
+        maps.push(m);
+    }
+    maps.get(1).is_some_and(|m| m.iter().any(|(k, _)| k.as_slice() == [0u8]))
+}
+
+/// A Dogemap's claim inscription, when "<n>.dogemap" is claimed: (n, its inscription id).
+fn claim_of(l: &Logged, c: u16, map: &str) -> Result<Option<(u64, [u8; 36])>> {
+    let Some(n) = map_n(map) else { return Ok(None) };
+    let Some(v) = l.get(crate::maps::MAP, &crate::maps::claim_key(c, "dogemap", n))? else { return Ok(None) };
+    Ok((v.len() == 44).then(|| (n, v[8..44].try_into().unwrap())))
+}
+
+/// A Dogemap listed with its world, in a game whose saves are on Dogemaps and carried on. The seller holds the map,
+/// alone at the start of its coin, and owes no fee on it; `save` names their newest save on it (the world the buyer is
+/// shown); the offer carries the coin's previous transaction. A later save by the seller ends the listing.
+fn map_list_born(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, seller: &str) -> Result<()> {
+    let Some(g) = live_game(l, b.params, c, tag, b.height)? else { return Ok(()) };
+    let carry_from = g["saves"]["carry_from"].as_u64();
+    if g["saves"]["on"] != "dogemap" || carry_from.is_none_or(|f| (b.height as u64) < f) {
+        return Ok(());
+    }
+    let Some((n, claim)) = claim_of(l, c, v["map"].as_str().unwrap_or(""))? else { return Ok(()) };
+    if l.get(FEE, &k(c, &claim))?.is_some() {
+        return Ok(());
+    }
+    let Some((op, off)) = crate::ord::place_in(l, c, &claim)? else { return Ok(()) };
+    if off != 0 {
+        return Ok(());
+    }
+    let (Some(price), Some(fee)) = (v["price"].as_u64(), v["fee"].as_u64().or(Some(0))) else { return Ok(()) };
+    let s = snap_at(&g, b.height);
+    if fee < least_fee(&s, price) || fee >= price {
+        return Ok(());
+    }
+    // The world it is sold with: the seller's newest save on this map.
+    let Some(save) = v["save"].as_str().and_then(parse_iid) else { return Ok(()) };
+    let mk = KeyBuf::new().u16(c).var(tag.as_bytes()).u64(n).done();
+    let mut best: Option<((u64, u64), Value)> = None;
+    for (sk, sv) in l.scan(SAVE, &mk)? {
+        let Ok(mut row) = serde_json::from_slice::<Value>(&sv) else { continue };
+        if row["m"].as_str() != Some(seller) || sk.len() < 8 {
+            continue;
+        }
+        let number = u64::from_be_bytes(sk[sk.len() - 8..].try_into().unwrap());
+        row["number"] = json!(number);
+        let r = (row["r"].as_u64().unwrap_or(0), number);
+        if best.as_ref().is_none_or(|(x, _)| r > *x) {
+            best = Some((r, row));
+        }
+    }
+    let Some((_, world)) = best.filter(|(_, w)| w["i"].as_str() == Some(iid_str(&save).as_str())) else { return Ok(()) };
+    let Some(seller_script) = crate::address::script_for_address(b.params, seller) else { return Ok(()) };
+    let psbt = v["psbt"].as_str().unwrap_or("");
+    if !has_prev(psbt, b.params) {
+        return Ok(());
+    }
+    let Ok((sig, pk, paid)) = offer(b.params, psbt, &op.txid.0, op.vout, &seller_script) else { return Ok(()) };
+    if paid < price - fee {
+        return Ok(());
+    }
+    jput(l, MLIST, &mk, &json!({"id": iid_str(b.iid), "number": b.number, "h": b.height, "price": price, "fee": fee, "to": s["pay"],
+                                "seller": seller, "claim": iid_str(&claim), "map": format!("{n}.dogemap"), "t": hex::encode(op.txid.0), "v": op.vout,
+                                "sig": hex::encode(sig), "pk": hex::encode(pk), "pay": paid, "psbt": psbt, "save": world}))
+}
+
+/// A Dogemap moved: for each game that carries Dogemap saves on, the save it takes to its next holder. That is the
+/// newest save (highest rev, then newest) its last holder made while they held it, else what it carried to them.
+/// The last holder is the key that spent it (its input's own public key).
+fn map_moved(l: &Logged, c: u16, m: &Moved) -> Result<()> {
+    let Some(v) = l.get(crate::maps::BY_IID, &KeyBuf::new().u16(c).bytes(m.iid).done())? else { return Ok(()) };
+    let ns = KeyBuf::new().var(b"dogemap").done();
+    if v.len() != ns.len() + 8 || v[..ns.len()] != ns[..] {
+        return Ok(());
+    }
+    let n = u64::from_be_bytes(v[ns.len()..].try_into().unwrap());
+    let to = m.to.clone().filter(|_| m.at.is_some());
+    let last = m
+        .tx
+        .and_then(|tx| tx.inputs.iter().find(|i| i.prevout.txid == *m.from_txid))
+        .and_then(|i| pushes(&i.script_sig))
+        .and_then(|p| p.last().cloned())
+        .filter(|pk| (pk.len() == 33 || pk.len() == 65) && secp256k1::PublicKey::from_slice(pk).is_ok())
+        .map(|pk| crate::address::base58check(m.params.p2pkh_version, &arcade_chain::hash::hash160(&pk)));
+    let fk = k(c, m.iid);
+    let fee_row = l.j(FEE, &fk)?;
+    let mut owed = fee_row.as_ref().and_then(|f| f["owed"].as_u64()).unwrap_or(0);
+    let mut owed_to = fee_row.as_ref().and_then(|f| f["to"].as_str().map(String::from)).unwrap_or_default();
+    let (mut sold_for, mut owed_tag) = (
+        fee_row.as_ref().and_then(|f| f["sold_for"].as_u64()).unwrap_or(0),
+        fee_row.as_ref().and_then(|f| f["tag"].as_str().map(String::from)).unwrap_or_default(),
+    );
+    let paid_to = |addr: &str, skip_one: bool| -> u64 {
+        let Some(tx) = m.tx else { return 0 };
+        let s = crate::address::script_for_address(m.params, addr).unwrap_or_default();
+        tx.outputs.iter().enumerate().filter(|(j, o)| !(skip_one && *j == 1) && !s.is_empty() && o.script_pubkey == s).map(|(_, o)| o.value).sum()
+    };
+    let mut sold = false;
+    let pre = KeyBuf::new().u16(c).done();
+    for (key, gv) in l.scan(GAME, &pre)? {
+        let Ok(g) = serde_json::from_slice::<Value>(&gv) else { continue };
+        let Some(tag) = g_tag(&key[pre.len()..]) else { continue };
+        if g["saves"]["on"] != "dogemap" {
+            continue;
+        }
+        let ck = KeyBuf::new().u16(c).var(tag.as_bytes()).u64(n).done();
+        // Listed with its world: taken by the listing's own signature (input 1), or ended by any other move.
+        if let Some(x) = l.j(MLIST, &ck)? {
+            l.del(MLIST, &ck)?;
+            let taken = m.tx.is_some_and(|tx| {
+                tx.inputs.get(1).is_some_and(|i| {
+                    hex::encode(i.prevout.txid.0) == x["t"].as_str().unwrap_or("")
+                        && Some(i.prevout.vout as u64) == x["v"].as_u64()
+                        && pushes(&i.script_sig).is_some_and(|p| p.len() == 2 && hex::encode(&p[0]) == x["sig"].as_str().unwrap_or("") && hex::encode(&p[1]) == x["pk"].as_str().unwrap_or(""))
+                })
+            });
+            if let (true, Some(t)) = (taken, to.as_ref()) {
+                let (price, fee) = (x["price"].as_u64().unwrap_or(0), x["fee"].as_u64().unwrap_or(0));
+                let fee_to = x["to"].as_str().unwrap_or("").to_string();
+                let paid = if fee == 0 { 0 } else { paid_to(&fee_to, true) };
+                let row = json!({"tag": tag, "buyer": t, "seller": x["seller"], "price": price, "fee": fee, "paid": paid >= fee, "h": m.height,
+                                 "txid": m.txid.to_hex(), "listing": x["id"], "map": x["map"], "save": x["save"]["i"]});
+                sale_row(l, c, m, &tag, row, [t.as_str(), x["seller"].as_str().unwrap_or("")])?;
+                owed = (owed + fee).saturating_sub(paid);
+                (sold_for, owed_to, owed_tag) = (price, fee_to, tag.clone());
+                sold = true;
+                // The buyer gets the world they were shown.
+                jput(l, CARRY, &ck, &json!({"to": t, "at": m.height, "save": x["save"]}))?;
+                continue;
+            }
+        }
+        let carry_from = g["saves"]["carry_from"].as_u64();
+        if carry_from.is_none_or(|f| (m.height as u64) < f) {
+            continue;
+        }
+        let old = l.j(CARRY, &ck)?;
+        let with_last = old.as_ref().filter(|o| last.is_some() && o["to"].as_str() == last.as_deref());
+        let since = with_last.and_then(|o| o["at"].as_u64()).unwrap_or(0);
+        let mut best: Option<Value> = with_last.map(|o| o["save"].clone()).filter(|s| !s.is_null());
+        let rank = |x: &Value| (x["r"].as_u64().unwrap_or(0), x["number"].as_u64().unwrap_or(0));
+        if let Some(a) = &last {
+            for (sk, sv) in l.scan(SAVE, &ck)? {
+                let Ok(mut row) = serde_json::from_slice::<Value>(&sv) else { continue };
+                let h = row["h"].as_u64().unwrap_or(0);
+                if row["m"].as_str() != Some(a.as_str()) || h < since || h > m.height as u64 || sk.len() < 8 {
+                    continue;
+                }
+                row["number"] = json!(u64::from_be_bytes(sk[sk.len() - 8..].try_into().unwrap()));
+                if best.as_ref().is_none_or(|b| rank(&row) > rank(b)) {
+                    best = Some(row);
+                }
+            }
+        }
+        match &to {
+            Some(t) => jput(l, CARRY, &ck, &json!({"to": t, "at": m.height, "save": best.unwrap_or(Value::Null)}))?,
+            None if old.is_some() => l.del(CARRY, &ck)?,
+            None => {}
+        }
+    }
+    // A fee a map's market sale owes: paid by sending the map to its holder's own address with the fee to the game's
+    // pay_to in the same transaction.
+    if !sold && owed > 0 && to.is_some() && to == last {
+        owed = owed.saturating_sub(paid_to(&owed_to, false));
+    }
+    if owed > 0 {
+        jput(l, FEE, &fk, &json!({"owed": owed, "sold_for": sold_for, "to": owed_to, "h": m.height, "tag": owed_tag, "map": format!("{n}.dogemap")}))?;
+    } else if fee_row.is_some() {
+        l.del(FEE, &fk)?;
+    }
+    Ok(())
+}
+
+/// The item an op names (`item`), of `tag`, when it counts at the op's block and `n` (if given) matches: (key, item,
+/// its place now, its game).
+fn named(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value) -> Result<Option<(Vec<u8>, Value, Value, Value)>> {
+    let Some(id) = v["item"].as_str().and_then(parse_iid) else { return Ok(None) };
+    let ck = k(c, &id);
+    let (Some(it), Some(cand)) = (l.j(ITEM, &ck)?, l.j(CAND, &ck)?) else { return Ok(None) };
+    if it["tag"] != tag || (!v["n"].is_null() && v["n"] != it["n"]) || !counts(l, b.params, c, &it, b.height)? {
+        return Ok(None);
+    }
+    let Some(g) = game_of(l, b.params, c, &it, b.height)? else { return Ok(None) };
+    Ok(Some((ck, it, cand, g)))
+}
+
+fn live_listing(l: &Logged, ck: &[u8], cand: &Value) -> Result<bool> {
+    Ok(l.j(LISTING, ck)?.is_some_and(|x| x["t"] == cand["t"] && x["v"] == cand["v"]))
+}
+
+fn offer_born(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> Result<()> {
+    let Some((ck, _, cand, g)) = named(l, c, b, tag, v)? else { return Ok(()) };
+    if !g["closed"].is_null() || !maker(&g, signer) || cand["h"] != signer {
+        return Ok(());
+    }
+    if v["psbt"].is_null() {
+        if l.get(MINT, &ck)?.is_some() {
+            l.del(MINT, &ck)?;
+        }
+        return Ok(());
+    }
+    mint_offer(l, &ck, &cand, v, b.params, signer, b.number, b.height)
+}
+
+fn open_born(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, by: &str) -> Result<()> {
+    let Some((ck, it, cand, g)) = named(l, c, b, tag, v)? else { return Ok(()) };
+    if maker(&g, by) || cand["h"] != by {
+        return Ok(());
+    }
+    if l.get(OPEN, &ck)?.is_some() || l.get(FEE, &ck)?.is_some() || live_listing(l, &ck, &cand)? {
+        return Ok(());
+    }
+    let kc = kind_of(l, c, &it)?;
+    if kc["open"] == false {
+        return Ok(());
+    }
+    let map = if kc["on"] == "dogemap" {
+        let Some(m) = v["map"].as_str() else { return Ok(()) };
+        let Some(n) = map_n(m) else { return Ok(()) };
+        if l.get(crate::maps::MAP, &crate::maps::claim_key(c, "dogemap", n))?.is_none() {
+            return Ok(());
+        }
+        json!(m)
+    } else {
+        Value::Null
+    };
+    jput(l, OPEN, &ck, &json!({"receipt": iid_str(b.iid), "by": by, "map": map, "h": b.height, "number": b.number, "tag": tag}))?;
+    l.put(OPENED, &kv(c, by, &ck[2..]), &[])?;
+    if it["test"] != true {
+        built(l, c, tag, b.height)?;
+    }
+    Ok(())
+}
+
+fn list_born(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, seller: &str) -> Result<()> {
+    if v["item"].is_null() && !v["map"].is_null() {
+        return map_list_born(l, c, b, tag, v, seller);
+    }
+    let Some((ck, it, cand, g)) = named(l, c, b, tag, v)? else { return Ok(()) };
+    if maker(&g, seller) || cand["h"] != seller || cand["o"] != 0 || l.get(FEE, &ck)?.is_some() {
+        return Ok(());
+    }
+    if l.get(OPEN, &ck)?.is_some() && kind_of(l, c, &it)?["sell_opened"] != true {
+        return Ok(());
+    }
+    let (Some(price), Some(fee)) = (v["price"].as_u64(), v["fee"].as_u64().or(Some(0))) else { return Ok(()) };
+    let s = snap_at(&g, b.height);
+    if fee < least_fee(&s, price) || fee >= price {
+        return Ok(());
+    }
+    let Some(seller_script) = crate::address::script_for_address(b.params, seller) else { return Ok(()) };
+    let Some(t) = cand["t"].as_str().and_then(|t| hex::decode(t).ok()).and_then(|t| <[u8; 32]>::try_from(t).ok()) else { return Ok(()) };
+    let vout = cand["v"].as_u64().unwrap_or(0) as u32;
+    let Ok((sig, pk, paid)) = offer(b.params, v["psbt"].as_str().unwrap_or(""), &t, vout, &seller_script) else { return Ok(()) };
+    if paid < price - fee {
+        return Ok(());
+    }
+    jput(l, LISTING, &ck, &json!({"id": iid_str(b.iid), "number": b.number, "h": b.height, "price": price, "fee": fee, "to": s["pay"],
+                                  "seller": seller, "t": cand["t"], "v": vout, "sig": hex::encode(sig), "pk": hex::encode(pk), "pay": paid,
+                                  "psbt": v["psbt"]}))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sale_row(l: &Logged, c: u16, m: &Moved, tag: &str, row: Value, who: [&str; 2]) -> Result<()> {
+    let txid = m.txid.0;
+    jput(l, SALE, &KeyBuf::new().u16(c).bytes(m.iid).u32(m.height).bytes(&txid).done(), &row)?;
+    for w in who {
+        if !w.is_empty() {
+            l.put(SALE_BY, &KeyBuf::new().u16(c).var(w.as_bytes()).bytes(m.iid).u32(m.height).bytes(&txid).done(), &[])?;
+        }
+    }
+    let _ = tag;
+    Ok(())
+}
+
+fn moved(l: &Logged, c: u16, m: &Moved) -> Result<()> {
+    map_moved(l, c, m)?;
+    let ck = k(c, m.iid);
+    let Some(cand) = l.j(CAND, &ck)? else { return Ok(()) };
+    let to = m.to.clone().filter(|_| m.at.is_some()).unwrap_or_default();
+    let was = cand["h"].as_str().unwrap_or("").to_string();
+    let Some(it) = l.j(ITEM, &ck)? else {
+        // Not an item: followed only while it stays at its maker's address.
+        if to != cand["s"].as_str().unwrap_or("") {
+            return l.del(CAND, &ck);
+        }
+        let (v, o) = m.at.unwrap_or((0, 0));
+        let mut cand = cand;
+        for (f, x) in [("h", json!(to)), ("t", json!(hex::encode(m.txid.0))), ("v", json!(v)), ("o", json!(o)), ("at", json!(m.height))] {
+            cand[f] = x;
+        }
+        return jput(l, CAND, &ck, &cand);
+    };
+    let tag = it["tag"].as_str().unwrap_or("").to_string();
+    let game = game_of(l, m.params, c, &it, m.height)?;
+    let counted = counts(l, m.params, c, &it, m.height)?;
+    let test = it["test"] == true;
+    let listing = l.j(LISTING, &ck)?.filter(|x| x["t"] == cand["t"] && x["v"] == cand["v"]);
+    let mint = l.j(MINT, &ck)?.filter(|x| x["sold"].is_null() && x["t"] == cand["t"] && x["v"] == cand["v"]);
+    let mut minted = false;
+    if let (Some(tx), true) = (m.tx, counted) {
+        let fee_row = l.j(FEE, &ck)?;
+        let mut owed = fee_row.as_ref().and_then(|f| f["owed"].as_u64()).unwrap_or(0);
+        let mut sold_for = fee_row.as_ref().and_then(|f| f["sold_for"].as_u64()).unwrap_or(0);
+        let mut owed_to = fee_row.as_ref().and_then(|f| f["to"].as_str().map(String::from)).unwrap_or_default();
+        // Spent as input 1 with an offer's own signature.
+        let by_offer = |x: &Value| {
+            tx.inputs.get(1).is_some_and(|i| {
+                hex::encode(i.prevout.txid.0) == x["t"].as_str().unwrap_or("")
+                    && Some(i.prevout.vout as u64) == x["v"].as_u64()
+                    && pushes(&i.script_sig).is_some_and(|p| p.len() == 2 && hex::encode(&p[0]) == x["sig"].as_str().unwrap_or("") && hex::encode(&p[1]) == x["pk"].as_str().unwrap_or(""))
+            })
+        };
+        let open_game = game.as_ref().is_some_and(|g| g["closed"].is_null());
+        let sale = listing.as_ref().filter(|x| by_offer(x));
+        let mint_sale = mint.as_ref().filter(|x| open_game && by_offer(x));
+        let paid_to = |addr: &str, skip_one: bool| -> u64 {
+            let s = crate::address::script_for_address(m.params, addr).unwrap_or_default();
+            tx.outputs.iter().enumerate().filter(|(j, o)| !(skip_one && *j == 1) && !s.is_empty() && o.script_pubkey == s).map(|(_, o)| o.value).sum()
+        };
+        if let Some(x) = mint_sale {
+            // A mint: a sale from the game's makers, paid in full (no market fee).
+            let price = x["price"].as_u64().unwrap_or(0);
+            let row = json!({"tag": tag, "buyer": to, "seller": x["to"], "price": price, "fee": 0, "paid": true, "h": m.height,
+                             "txid": m.txid.to_hex(), "mint": true, "test": test});
+            sale_row(l, c, m, &tag, row, [to.as_str(), x["to"].as_str().unwrap_or("")])?;
+            let mut sold = x.clone();
+            sold["sold"] = json!(m.txid.to_hex());
+            sold["buyer"] = json!(to);
+            sold["sh"] = json!(m.height);
+            jput(l, MINT, &ck, &sold)?;
+            minted = true;
+            if !test {
+                built(l, c, &tag, m.height)?;
+            }
+        } else if let Some(x) = sale {
+            let (price, fee) = (x["price"].as_u64().unwrap_or(0), x["fee"].as_u64().unwrap_or(0));
+            let fee_to = x["to"].as_str().unwrap_or("").to_string();
+            let paid = if fee == 0 { 0 } else { paid_to(&fee_to, true) };
+            let row = json!({"tag": tag, "buyer": to, "seller": x["seller"], "price": price, "fee": fee, "paid": paid >= fee, "h": m.height,
+                             "txid": m.txid.to_hex(), "listing": x["id"], "test": test});
+            sale_row(l, c, m, &tag, row, [to.as_str(), x["seller"].as_str().unwrap_or("")])?;
+            owed = (owed + fee).saturating_sub(paid);
+            sold_for = price;
+            owed_to = fee_to;
+            if !test {
+                built(l, c, &tag, m.height)?;
+            }
+        } else if owed > 0 && !to.is_empty() && to == was {
+            owed = owed.saturating_sub(paid_to(&owed_to, false));
+        }
+        if owed > 0 {
+            jput(l, FEE, &ck, &json!({"owed": owed, "sold_for": sold_for, "to": owed_to, "h": m.height}))?;
+        } else if fee_row.is_some() {
+            l.del(FEE, &ck)?;
+        }
+    }
+    if l.get(LISTING, &ck)?.is_some() {
+        l.del(LISTING, &ck)?;
+    }
+    // Moved any other way: its mint offer is dead.
+    if mint.is_some() && !minted {
+        l.del(MINT, &ck)?;
+    }
+    if !was.is_empty() {
+        l.del(HELD, &kv(c, &was, m.iid))?;
+    }
+    if !to.is_empty() {
+        l.put(HELD, &kv(c, &to, m.iid), &[])?;
+    }
+    let (v, o) = m.at.unwrap_or((0, 0));
+    let t = if m.at.is_some() { hex::encode(m.txid.0) } else { String::new() };
+    jput(l, CAND, &ck, &json!({"s": cand["s"], "h": to, "t": t, "v": v, "o": o, "at": m.height}))
+}
+
+// ---------------------------------------------------------------- reads
+
+fn rscan(db: &ChainDb, c: u16, t: &str, pre: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    db.store(c).read(|r| r.scan_prefix(t, pre)).unwrap_or_default()
+}
+
+fn tip(db: &ChainDb, c: u16) -> u32 {
+    db.tip(c).ok().flatten().map(|t| t.height).unwrap_or(0)
+}
+
+/// Since which block `who` has held map `claim` without it moving (None: they don't hold it).
+pub fn map_held_since(db: &ChainDb, p: &ChainParams, claim: &str, who: &str) -> Option<u32> {
+    let (_, id) = crate::maps::lookup(db, p.chain_no, claim)?;
+    let (op, _) = crate::ord::location(db, p, &id)?;
+    let coin = db.coin(p, &op).ok()??;
+    (crate::address::address_of(&coin.script, p).as_deref() == Some(who)).then_some(coin.height)
+}
+
+fn block_of(db: &ChainDb, c: u16, h: u32) -> (String, Option<u32>) {
+    match db.hash_at(c, h).ok().flatten() {
+        Some(hash) => {
+            let time = db.header(c, &hash).ok().flatten().map(|r| r.header.time);
+            (hash.to_hex(), time)
+        }
+        None => (String::new(), None),
+    }
+}
+
+fn game_view(db: &ChainDb, p: &ChainParams, tag: &str, g: &Value) -> Value {
+    let c = p.chain_no;
+    let now = tip(db, c);
+    let gn = g["g"].as_u64().unwrap_or(0);
+    let pre = KeyBuf::new().u16(c).var(tag.as_bytes()).u64(gn).done();
+    let rows = rscan(db, c, SERIES, &pre);
+    let reals: std::collections::HashSet<u32> =
+        rows.iter().filter(|(key, _)| key.last() == Some(&0)).filter_map(|(key, _)| key.get(key.len() - 5..key.len() - 1)).map(|b| u32::from_be_bytes(b.try_into().unwrap())).collect();
+    let series: Vec<Value> = rows
+        .iter()
+        .filter_map(|(key, v)| {
+            let n = u32::from_be_bytes(key.get(key.len() - 5..key.len() - 1)?.try_into().ok()?);
+            let test = key.last() == Some(&1);
+            let row: Value = serde_json::from_slice(v).ok()?;
+            Some(json!({"n": n, "test": test, "replaced": test && reals.contains(&n), "id": row["id"], "height": row["h"], "items": row["count"]}))
+        })
+        .collect();
+    let s = snap_at(g, now);
+    let is_live = live(p, g, now);
+    json!({
+        "tag": tag, "id": g["id"], "name": s["name"], "owner": g["owner"], "deployer": g["deployer"], "minters": g["minters"],
+        "height": g["h"], "live": is_live, "lapsed": !is_live, "lapses_at": if g["built"].is_null() { json!(g["h"].as_u64().unwrap_or(0) + hold(p) as u64) } else { Value::Null },
+        "built": g["built"], "closed": g["closed"], "test": reals.is_empty(),
+        "fee_bps": s["bps"], "fee_min": s["min"], "pay_to": s["pay"],
+        "saves": if g["saves"].is_null() {
+            Value::Null
+        } else {
+            json!({"on": g["saves"]["on"], "from": g["saves"]["from"], "max": s["smax"], "slots": g["saves"]["slots"],
+                   "carry": !g["saves"]["carry_from"].is_null(), "carryFrom": g["saves"]["carry_from"]})
+        },
+        "history": g["hist"], "series": series,
+    })
+}
+
+/// Every game on this chain.
+pub fn games(db: &ChainDb, p: &ChainParams) -> Vec<Value> {
+    let c = p.chain_no;
+    let pre = KeyBuf::new().u16(c).done();
+    rscan(db, c, GAME, &pre)
+        .iter()
+        .filter_map(|(key, v)| {
+            let g: Value = serde_json::from_slice(v).ok()?;
+            let tag = g_tag(&key[pre.len()..])?;
+            Some(game_view(db, p, &tag, &g))
+        })
+        .collect()
+}
+
+/// A var-encoded tag key's tag.
+fn g_tag(rest: &[u8]) -> Option<String> {
+    let want = tag_key(0, "");
+    let head = want.len() - 2; // the var's own length bytes for an empty tag
+    let _ = head;
+    // The tag is whatever var() wrote: find it by trying lengths (tags are at most 32 bytes).
+    (1..=32usize).find_map(|n| {
+        let s = std::str::from_utf8(rest.get(rest.len().checked_sub(n)?..)?).ok()?;
+        (tag_ok(s) && KeyBuf::new().u16(0).var(s.as_bytes()).done()[2..] == *rest).then(|| s.to_string())
+    })
+}
+
+/// One game (None: no game holds that tag).
+pub fn game(db: &ChainDb, p: &ChainParams, tag: &str) -> Option<Value> {
+    let g = Rd(db, p.chain_no).j(GAME, &tag_key(p.chain_no, tag)).ok()??;
+    Some(game_view(db, p, tag, &g))
+}
+
+/// One item, as a game reads it (None: not an item of any game).
+pub fn item_info(db: &ChainDb, p: &ChainParams, id: &str) -> Option<Value> {
+    let c = p.chain_no;
+    let r = Rd(db, c);
+    let iid = parse_iid(id)?;
+    let ck = k(c, &iid);
+    let it = r.j(ITEM, &ck).ok()??;
+    let cand = r.j(CAND, &ck).ok().flatten().unwrap_or(Value::Null);
+    let now = tip(db, c);
+    let counted = counts(&r, p, c, &it, now).unwrap_or(false);
+    let g = game_of(&r, p, c, &it, now).ok().flatten();
+    let kc = kind_of(&r, c, &it).unwrap_or(Value::Null);
+    let id = iid_str(&iid);
+    let open = r.j(OPEN, &ck).ok().flatten().map(|o| {
+        let h = o["h"].as_u64().unwrap_or(0) as u32;
+        let (hash, time) = block_of(db, c, h);
+        let by = o["by"].as_str().unwrap_or("").to_string();
+        let map_ok = o["map"].as_str().and_then(|m| map_held_since(db, p, m, &by)).is_some_and(|since| since <= h);
+        let sd = if hash.is_empty() { String::new() } else { seed(&id, o["receipt"].as_str().unwrap_or(""), &hash) };
+        let roll = (!sd.is_empty()).then(|| draw(&sd, 0, &table_of(&kc["roll"]))).flatten();
+        json!({"receipt": o["receipt"], "by": by, "map": o["map"], "height": h, "hash": hash, "time": time, "mapOk": map_ok, "seed": sd, "roll": roll})
+    });
+    let opened = open.is_some();
+    let roll = open.as_ref().map(|o| o["roll"].clone()).unwrap_or(Value::Null);
+    let listing = r
+        .j(LISTING, &ck)
+        .ok()
+        .flatten()
+        .filter(|x| x["t"] == cand["t"] && x["v"] == cand["v"] && counted && (!opened || kc["sell_opened"] == true))
+        .map(|x| json!({"listingId": x["id"], "price": x["price"], "fee": x["fee"], "to": x["to"], "seller": x["seller"], "height": x["h"], "pay": x["pay"], "psbt": x["psbt"]}));
+    let fee = r.j(FEE, &ck).ok().flatten();
+    let mint_row = r.j(MINT, &ck).ok().flatten();
+    let open_game = g.as_ref().is_some_and(|g| g["closed"].is_null());
+    let mint = mint_row
+        .as_ref()
+        .filter(|x| counted && open_game && x["sold"].is_null() && x["t"] == cand["t"] && x["v"] == cand["v"])
+        .map(|x| json!({"price": x["price"], "psbt": x["psbt"], "to": x["to"]}));
+    let minted = mint_row.as_ref().is_some_and(|x| !x["sold"].is_null());
+    // What a game shows and which buttons it offers: the same rules the index applies to an open or a list.
+    let owes = fee.is_some();
+    let holder = cand["h"].as_str().unwrap_or("");
+    let by_player = !holder.is_empty() && g.as_ref().is_some_and(|g| !maker(g, holder)) && cand["o"] == 0;
+    let opens = kc["open"] != false;
+    let can_open = counted && by_player && opens && !opened && !owes && listing.is_none();
+    let can_list = counted && by_player && !owes && (!opened || kc["sell_opened"] == true);
+    let status = if !counted {
+        "inactive"
+    } else if owes {
+        "owes_fee"
+    } else if listing.is_some() {
+        "for_sale"
+    } else if mint.is_some() {
+        "mint_offer"
+    } else if opened {
+        "opened"
+    } else {
+        "sealed"
+    };
+    Some(json!({
+        "status": status, "canOpen": can_open, "canList": can_list,
+        "id": id, "tag": it["tag"], "series": it["s"], "test": it["test"], "counts": counted,
+        "kind": it["kind"], "tier": it["tier"], "n": it["n"], "name": it["name"], "info": it["info"],
+        "opens": kc["open"] != false, "on": kc["on"], "sellOpened": kc["sell_opened"] == true,
+        "holder": cand["h"], "opened": opened, "open": open, "roll": roll, "listing": listing,
+        "feeUnpaid": fee.is_some(), "feeOwed": fee.as_ref().map(|f| f["owed"].clone()).unwrap_or(json!(0)),
+        "feeTo": fee.as_ref().map(|f| f["to"].clone()).unwrap_or(Value::Null),
+        "soldFor": fee.as_ref().map(|f| f["sold_for"].clone()).unwrap_or(json!(0)),
+        "mint": mint, "minted": minted,
+    }))
+}
+
+/// A game's items with a mint offer that counts, each with whether it can still be minted (`spent`: whether a waiting
+/// transaction spends a coin already, as the arcade's mempool has it): (item, its offer, free).
+fn mint_rows(db: &ChainDb, p: &ChainParams, tag: &str, spent: &dyn Fn(&arcade_chain::OutPoint) -> bool) -> Vec<(Value, Value, bool)> {
+    let c = p.chain_no;
+    rscan(db, c, MINT, &KeyBuf::new().u16(c).done())
+        .into_iter()
+        .filter_map(|(key, v)| {
+            let row: Value = serde_json::from_slice(&v).ok()?;
+            let info = item_info(db, p, &iid_str(&key[2..]))?;
+            if info["tag"] != tag || info["counts"] != true {
+                return None;
+            }
+            let op = mint_coin(&row)?;
+            let free = row["sold"].is_null() && info["mint"].is_object() && !spent(&op);
+            Some((info, row, free))
+        })
+        .collect()
+}
+
+fn mint_coin(row: &Value) -> Option<arcade_chain::OutPoint> {
+    let t = <[u8; 32]>::try_from(hex::decode(row["t"].as_str()?).ok()?).ok()?;
+    Some(arcade_chain::OutPoint { txid: Hash256(t), vout: row["v"].as_u64()? as u32 })
+}
+
+/// A game's mint: {tag, open, test, to, tiers: [{kind, tier, price, left, total}]}.
+pub fn mint_state(db: &ChainDb, p: &ChainParams, tag: &str, spent: &dyn Fn(&arcade_chain::OutPoint) -> bool) -> Value {
+    let Some(g) = game(db, p, tag) else { return json!({"tag": tag, "open": false, "tiers": []}) };
+    let mut tiers: std::collections::BTreeMap<(String, u64), (u64, u64, u64, u64)> = std::collections::BTreeMap::new();
+    let mut all_test = true;
+    for (info, row, free) in mint_rows(db, p, tag, spent) {
+        let key = (info["kind"].as_str().unwrap_or("").to_string(), info["tier"].as_u64().unwrap_or(0));
+        let price = row["price"].as_u64().unwrap_or(0);
+        let e = tiers.entry(key).or_insert((u64::MAX, u64::MAX, 0, 0));
+        e.0 = e.0.min(price);
+        if free {
+            e.1 = e.1.min(price);
+            e.2 += 1;
+        }
+        e.3 += 1;
+        all_test &= info["test"] == true;
+    }
+    let list: Vec<Value> = tiers
+        .into_iter()
+        .map(|((kind, tier), (least, least_free, left, total))| json!({"kind": kind, "tier": tier, "price": if left > 0 { least_free } else { least }, "left": left, "total": total}))
+        .collect();
+    let open = !list.is_empty() && g["live"] == true && g["closed"].is_null();
+    json!({"tag": tag, "open": open, "test": all_test, "to": g["owner"], "tiers": list})
+}
+
+/// An item of `kind` and `tier` that can be minted now, picked at random (`seed`): {id, n, kind, tier, price, psbt, coin}.
+#[allow(clippy::too_many_arguments)]
+pub fn mint_pick(db: &ChainDb, p: &ChainParams, tag: &str, kind: &str, tier: u64, seed: u64, spent: &dyn Fn(&arcade_chain::OutPoint) -> bool) -> Option<Value> {
+    let free: Vec<(Value, Value)> = mint_rows(db, p, tag, spent).into_iter().filter(|(i, _, f)| *f && i["kind"] == kind && i["tier"] == tier).map(|(i, r, _)| (i, r)).collect();
+    if free.is_empty() {
+        return None;
+    }
+    let (info, row) = &free[(seed % free.len() as u64) as usize];
+    let op = mint_coin(row)?;
+    Some(json!({"id": info["id"], "tag": tag, "n": info["n"], "name": info["name"], "kind": info["kind"], "tier": info["tier"], "price": row["price"],
+                "psbt": row["psbt"], "coin": format!("{}:{}", op.txid.to_hex(), op.vout)}))
+}
+
+/// The items `address` holds now (of one game, or all).
+pub fn items_of(db: &ChainDb, p: &ChainParams, address: &str, tag: Option<&str>) -> Vec<Value> {
+    let c = p.chain_no;
+    let pre = KeyBuf::new().u16(c).var(address.as_bytes()).done();
+    rscan(db, c, HELD, &pre).iter().filter_map(|(key, _)| item_info(db, p, &iid_str(&key[pre.len()..]))).filter(|x| tag.is_none_or(|t| x["tag"] == t)).collect()
+}
+
+/// The items `address` opened (wherever they are now).
+pub fn opened_by(db: &ChainDb, p: &ChainParams, address: &str, tag: Option<&str>) -> Vec<Value> {
+    let c = p.chain_no;
+    let pre = KeyBuf::new().u16(c).var(address.as_bytes()).done();
+    rscan(db, c, OPENED, &pre).iter().filter_map(|(key, _)| item_info(db, p, &iid_str(&key[pre.len()..]))).filter(|x| tag.is_none_or(|t| x["tag"] == t)).collect()
+}
+
+/// One page of a game's live listings: {total, items}. q: kind, tier, opened (false: unopened only), roll, seller,
+/// sort ("low" default, "high", "new"), offset, n (1 to 100).
+pub fn listings(db: &ChainDb, p: &ChainParams, tag: &str, q: &Value) -> Value {
+    let c = p.chain_no;
+    let mut all: Vec<Value> = rscan(db, c, LISTING, &KeyBuf::new().u16(c).done())
+        .iter()
+        .filter_map(|(key, _)| item_info(db, p, &iid_str(&key[2..])))
+        .filter(|x| x["tag"] == tag && x["listing"].is_object())
+        .filter(|x| q["kind"].as_str().is_none_or(|k| x["kind"] == k))
+        .filter(|x| q["tier"].as_u64().is_none_or(|t| x["tier"] == t))
+        .filter(|x| q["opened"].as_bool().is_none_or(|o| x["opened"] == o))
+        .filter(|x| q["roll"].as_str().is_none_or(|r| x["roll"] == r))
+        .filter(|x| q["seller"].as_str().is_none_or(|s| x["listing"]["seller"] == s))
+        .map(|mut x| {
+            let l = x["listing"].clone();
+            x["price"] = l["price"].clone();
+            x["seller"] = l["seller"].clone();
+            x["listingId"] = l["listingId"].clone();
+            x["fee"] = l["fee"].clone();
+            x
+        })
+        .collect();
+    let price = |x: &Value| x["price"].as_u64().unwrap_or(0);
+    let when = |x: &Value| x["listing"]["height"].as_u64().unwrap_or(0);
+    match q["sort"].as_str().unwrap_or("low") {
+        "high" => all.sort_by(|a, b| price(b).cmp(&price(a)).then(when(b).cmp(&when(a)))),
+        "new" => all.sort_by(|a, b| when(b).cmp(&when(a)).then(price(a).cmp(&price(b)))),
+        _ => all.sort_by(|a, b| price(a).cmp(&price(b)).then(when(b).cmp(&when(a)))),
+    }
+    let n = q["n"].as_u64().unwrap_or(20).clamp(1, 100) as usize;
+    let offset = q["offset"].as_u64().unwrap_or(0) as usize;
+    let total = all.len();
+    let items: Vec<Value> = all.into_iter().skip(offset).take(n).collect();
+    json!({"tag": tag, "total": total, "offset": offset, "n": n, "items": items})
+}
+
+/// One page of a game's items that owe a market fee (each as item_info has it), in item order: {tag, total, offset, n, items}.
+pub fn unpaid(db: &ChainDb, p: &ChainParams, tag: &str, offset: usize, n: usize) -> Value {
+    let c = p.chain_no;
+    let all: Vec<Value> = rscan(db, c, FEE, &KeyBuf::new().u16(c).done())
+        .iter()
+        .filter(|(key, _)| key.len() >= 38)
+        .filter_map(|(key, v)| {
+            let row: Value = serde_json::from_slice(v).ok()?;
+            match row["map"].as_str() {
+                Some(map) if row["tag"] == tag => map_info(db, p, tag, map),
+                Some(_) => None,
+                None => item_info(db, p, &iid_str(&key[2..38])),
+            }
+        })
+        .filter(|x| x["tag"] == tag && x["feeUnpaid"] == true)
+        .collect();
+    let total = all.len();
+    let n = n.clamp(1, 100);
+    let items: Vec<Value> = all.into_iter().skip(offset).take(n).collect();
+    json!({"tag": tag, "total": total, "offset": offset, "n": n, "items": items})
+}
+
+/// Past sales and mints of an item, or by or to an address (of one game, or all), newest first.
+pub fn sales(db: &ChainDb, p: &ChainParams, tag: Option<&str>, item: Option<&str>, address: Option<&str>, paid: Option<bool>) -> Vec<Value> {
+    let c = p.chain_no;
+    let mut out: Vec<Value> = Vec::new();
+    if item.is_none() && address.is_none() {
+        // A whole game's (the caller asks with a tag).
+        for (key, v) in rscan(db, c, SALE, &KeyBuf::new().u16(c).done()) {
+            if let Ok(mut row) = serde_json::from_slice::<Value>(&v) {
+                if key.len() >= 38 && tag.is_some_and(|t| row["tag"] == t) {
+                    row["item"] = json!(iid_str(&key[2..38]));
+                    out.push(row);
+                }
+            }
+        }
+    } else if let Some(iid) = item.and_then(parse_iid) {
+        for (_, v) in rscan(db, c, SALE, &k(c, &iid)) {
+            if let Ok(mut row) = serde_json::from_slice::<Value>(&v) {
+                row["item"] = json!(iid_str(&iid));
+                out.push(row);
+            }
+        }
+    } else if let Some(a) = address {
+        let pre = KeyBuf::new().u16(c).var(a.as_bytes()).done();
+        for (key, _) in rscan(db, c, SALE_BY, &pre) {
+            let rest = &key[pre.len()..];
+            let sk = [&k(c, &rest[..36])[..], &rest[36..]].concat();
+            if let Some(mut row) = Rd(db, c).j(SALE, &sk).ok().flatten() {
+                row["item"] = json!(iid_str(&rest[..36]));
+                out.push(row);
+            }
+        }
+    }
+    out.retain(|r| tag.is_none_or(|t| r["tag"] == t) && paid.is_none_or(|pd| r["paid"] == pd));
+    out.sort_by(|a, b| b["h"].as_u64().cmp(&a["h"].as_u64()));
+    out
+}
+
+/// A game's maps, each with the save that counts (or one map's): made by the map's holder, held by them still, made
+/// since the map last moved to them; the highest rev, then the newest. Newest first: {total, items}.
+pub fn saves(db: &ChainDb, p: &ChainParams, tag: &str, map: Option<u64>, offset: usize, n: usize) -> Value {
+    let c = p.chain_no;
+    let base = KeyBuf::new().u16(c).var(tag.as_bytes()).done();
+    let pre = match map {
+        Some(m) => KeyBuf::new().u16(c).var(tag.as_bytes()).u64(m).done(),
+        None => base.clone(),
+    };
+    let mut by_map: std::collections::BTreeMap<u64, Vec<(u64, Value)>> = std::collections::BTreeMap::new();
+    for (key, v) in rscan(db, c, SAVE, &pre) {
+        let rest = &key[base.len()..];
+        if rest.len() != 16 {
+            continue;
+        }
+        let (m, number) = (u64::from_be_bytes(rest[..8].try_into().unwrap()), u64::from_be_bytes(rest[8..].try_into().unwrap()));
+        if let Ok(row) = serde_json::from_slice::<Value>(&v) {
+            by_map.entry(m).or_default().push((number, row));
+        }
+    }
+    let carries = Rd(db, c).j(GAME, &tag_key(c, tag)).ok().flatten().is_some_and(|g| !g["saves"]["carry_from"].is_null());
+    let mut found: Vec<Value> = Vec::new();
+    for (m, rows) in by_map {
+        let claim = format!("{m}.dogemap");
+        // Who holds the map now, and since when.
+        let Some(holder) = crate::maps::lookup(db, c, &claim).and_then(|(_, id)| crate::ord::inscription(db, p, &id)).and_then(|v| v["owner"].as_str().map(String::from)) else { continue };
+        let Some(since) = map_held_since(db, p, &claim, &holder) else { continue };
+        let mut best: Option<(u64, u64, &Value)> = None;
+        for (number, row) in &rows {
+            if row["m"].as_str() != Some(holder.as_str()) || row["h"].as_u64().unwrap_or(0) < since as u64 {
+                continue;
+            }
+            let id = row["i"].as_str().unwrap_or("");
+            // Still there (a row a reorg left is not), and still held by its maker.
+            let held = crate::ord::inscription(db, p, id).and_then(|v| v["owner"].as_str().map(String::from));
+            if held.as_deref() != Some(holder.as_str()) {
+                continue;
+            }
+            let rev = row["r"].as_u64().unwrap_or(0);
+            if best.is_none_or(|(r, nn, _)| (rev, *number) > (r, nn)) {
+                best = Some((rev, *number, row));
+            }
+        }
+        if let Some((rev, number, row)) = best {
+            found.push(json!({"tag": tag, "map": claim, "n": m, "owner": holder, "madeBy": row["m"], "save_id": row["i"], "rev": rev, "height": row["h"], "number": number, "carried": false}));
+            continue;
+        }
+        // Nothing of their own yet: the save the map carried to them, if this game carries saves on.
+        if carries {
+            let carried = Rd(db, c).j(CARRY, &KeyBuf::new().u16(c).var(tag.as_bytes()).u64(m).done()).ok().flatten();
+            if let Some(x) = carried.filter(|x| x["to"].as_str() == Some(holder.as_str()) && x["at"].as_u64() == Some(since as u64) && x["save"].is_object()) {
+                let r = &x["save"];
+                found.push(json!({"tag": tag, "map": claim, "n": m, "owner": holder, "madeBy": r["m"], "save_id": r["i"], "rev": r["r"], "height": r["h"], "number": r["number"], "carried": true}));
+            }
+        }
+    }
+    found.sort_by(|a, b| b["number"].as_u64().cmp(&a["number"].as_u64()));
+    let total = found.len();
+    let items: Vec<Value> = found.into_iter().skip(offset).take(n.clamp(1, 500)).collect();
+    json!({"tag": tag, "total": total, "offset": offset, "complete": filled(db, c), "items": items})
+}
+
+/// A Dogemap as game `tag` sees it: its claim id, holder, the world that counts on it, its listing with its world (if
+/// it is for sale) and any market fee it owes: {map, n, id, holder, world, listing, canList, feeUnpaid, feeOwed, feeTo,
+/// soldFor}. None: not a claimed Dogemap.
+pub fn map_info(db: &ChainDb, p: &ChainParams, tag: &str, map: &str) -> Option<Value> {
+    let c = p.chain_no;
+    let n = map_n(map)?;
+    let claim = format!("{n}.dogemap");
+    let (_, id) = crate::maps::lookup(db, c, &claim)?;
+    let iid = parse_iid(&id)?;
+    let holder = crate::ord::inscription(db, p, &id).and_then(|v| v["owner"].as_str().map(String::from));
+    let world = saves(db, p, tag, Some(n), 0, 1)["items"].get(0).cloned().unwrap_or(Value::Null);
+    let r = Rd(db, c);
+    let g = r.j(GAME, &tag_key(c, tag)).ok().flatten().unwrap_or(Value::Null);
+    let at = crate::ord::location(db, p, &id);
+    let listing = r
+        .j(MLIST, &KeyBuf::new().u16(c).var(tag.as_bytes()).u64(n).done())
+        .ok()
+        .flatten()
+        .filter(|x| at.as_ref().is_some_and(|(op, off)| *off == 0 && hex::encode(op.txid.0) == x["t"].as_str().unwrap_or("") && Some(op.vout as u64) == x["v"].as_u64()))
+        .map(|x| json!({"listingId": x["id"], "price": x["price"], "fee": x["fee"], "to": x["to"], "seller": x["seller"], "height": x["h"], "pay": x["pay"],
+                        "psbt": x["psbt"], "save_id": x["save"]["i"], "rev": x["save"]["r"], "builtBy": x["save"]["m"], "saveHeight": x["save"]["h"]}));
+    let fee = r.j(FEE, &k(c, &iid)).ok().flatten();
+    let carries = g["saves"]["on"] == "dogemap" && !g["saves"]["carry_from"].is_null();
+    let can_list = carries && fee.is_none() && holder.is_some() && world.is_object() && world["owner"] == holder.clone().map(Value::from).unwrap_or(Value::Null) && world["carried"] == false;
+    Some(json!({
+        "tag": tag, "map": claim, "n": n, "id": id, "holder": holder, "world": world, "listing": listing, "canList": can_list,
+        "feeUnpaid": fee.is_some(), "feeOwed": fee.as_ref().map(|f| f["owed"].clone()).unwrap_or(json!(0)),
+        "feeTo": fee.as_ref().map(|f| f["to"].clone()).unwrap_or(Value::Null), "soldFor": fee.as_ref().map(|f| f["sold_for"].clone()).unwrap_or(json!(0)),
+    }))
+}
+
+/// One page of a game's Dogemaps listed with their worlds: {tag, total, offset, n, items: [map_info]}. q: seller, sort
+/// ("low" default, "high", "new"), offset, n (1 to 100).
+pub fn map_listings(db: &ChainDb, p: &ChainParams, tag: &str, q: &Value) -> Value {
+    let c = p.chain_no;
+    let pre = KeyBuf::new().u16(c).var(tag.as_bytes()).done();
+    let mut all: Vec<Value> = rscan(db, c, MLIST, &pre)
+        .iter()
+        .filter_map(|(key, _)| (key.len() == pre.len() + 8).then(|| u64::from_be_bytes(key[pre.len()..].try_into().unwrap())))
+        .filter_map(|n| map_info(db, p, tag, &format!("{n}.dogemap")))
+        .filter(|x| x["listing"].is_object())
+        .filter(|x| q["seller"].as_str().is_none_or(|s| x["listing"]["seller"] == s))
+        .collect();
+    let price = |x: &Value| x["listing"]["price"].as_u64().unwrap_or(0);
+    let when = |x: &Value| x["listing"]["height"].as_u64().unwrap_or(0);
+    match q["sort"].as_str().unwrap_or("low") {
+        "high" => all.sort_by(|a, b| price(b).cmp(&price(a)).then(when(b).cmp(&when(a)))),
+        "new" => all.sort_by(|a, b| when(b).cmp(&when(a)).then(price(a).cmp(&price(b)))),
+        _ => all.sort_by(|a, b| price(a).cmp(&price(b)).then(when(b).cmp(&when(a)))),
+    }
+    let n = q["n"].as_u64().unwrap_or(20).clamp(1, 100) as usize;
+    let offset = q["offset"].as_u64().unwrap_or(0) as usize;
+    let total = all.len();
+    let items: Vec<Value> = all.into_iter().skip(offset).take(n).collect();
+    json!({"tag": tag, "total": total, "offset": offset, "n": n, "items": items})
+}
+
+/// A game's saves on players' slots (`address`, `slot` to narrow it) or on its items (`item`): each slot's or item's
+/// save that counts, newest first: {tag, on, total, offset, complete, items}.
+///
+/// - A player's slot: the highest rev (then the newest) of the saves they made in it and still hold.
+/// - An item: the highest rev (then the newest) of its holder's own saves since it came to them, still held by them;
+///   if they have none and the game carries saves on, the best save any holder made on it from `carry_from` on.
+pub fn slot_saves(db: &ChainDb, p: &ChainParams, tag: &str, q: &Value, offset: usize, n: usize) -> Value {
+    let c = p.chain_no;
+    let g = Rd(db, c).j(GAME, &tag_key(c, tag)).ok().flatten().unwrap_or(Value::Null);
+    let on = g["saves"]["on"].as_str().unwrap_or("").to_string();
+    let base = KeyBuf::new().u16(c).var(tag.as_bytes()).done();
+    let held_by = |id: &str| crate::ord::inscription(db, p, id).and_then(|v| v["owner"].as_str().map(String::from));
+    let rank = |r: &Value, number: u64| (r["r"].as_u64().unwrap_or(0), number);
+    let mut found: Vec<Value> = Vec::new();
+    if on == "player" {
+        let mut pre = KeyBuf::new().u16(c).var(tag.as_bytes()).var(b"p");
+        if let Some(a) = q["address"].as_str() {
+            pre = pre.var(a.as_bytes());
+        }
+        let pre = pre.done();
+        // (player, slot) -> best (rank, row)
+        let mut best: std::collections::BTreeMap<(String, u64), ((u64, u64), Value)> = std::collections::BTreeMap::new();
+        let head = KeyBuf::new().u16(c).var(tag.as_bytes()).var(b"p").done().len();
+        for (key, v) in rscan(db, c, SLOT, &pre) {
+            let Ok(row) = serde_json::from_slice::<Value>(&v) else { continue };
+            let Some(maker) = row["m"].as_str().map(String::from) else { continue };
+            if key.len() < head + 16 {
+                continue;
+            }
+            let slot = u64::from_be_bytes(key[key.len() - 16..key.len() - 8].try_into().unwrap());
+            let number = u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
+            if q["slot"].as_u64().is_some_and(|s| s != slot) || held_by(row["i"].as_str().unwrap_or("")).as_deref() != Some(maker.as_str()) {
+                continue;
+            }
+            let r = rank(&row, number);
+            let e = best.entry((maker, slot)).or_insert((r, row.clone()));
+            if r > e.0 {
+                *e = (r, row);
+            }
+        }
+        for ((maker, slot), ((rev, number), row)) in best {
+            found.push(json!({"tag": tag, "address": maker, "slot": slot, "save_id": row["i"], "rev": rev, "height": row["h"], "number": number}));
+        }
+    } else if on == "item" {
+        let mut pre = KeyBuf::new().u16(c).var(tag.as_bytes()).var(b"i");
+        if let Some(iid) = q["item"].as_str().and_then(parse_iid) {
+            pre = pre.bytes(&iid);
+        }
+        let pre = pre.done();
+        let head = KeyBuf::new().u16(c).var(tag.as_bytes()).var(b"i").done().len();
+        let mut rows: std::collections::BTreeMap<Vec<u8>, Vec<(u64, Value)>> = std::collections::BTreeMap::new();
+        for (key, v) in rscan(db, c, SLOT, &pre) {
+            if key.len() != head + 36 + 8 {
+                continue;
+            }
+            let Ok(row) = serde_json::from_slice::<Value>(&v) else { continue };
+            rows.entry(key[head..head + 36].to_vec()).or_default().push((u64::from_be_bytes(key[head + 36..].try_into().unwrap()), row));
+        }
+        let carry_from = g["saves"]["carry_from"].as_u64();
+        for (iid, list) in rows {
+            let Some(cand) = Rd(db, c).j(CAND, &k(c, &iid)).ok().flatten() else { continue };
+            let holder = cand["h"].as_str().unwrap_or("").to_string();
+            let since = cand["at"].as_u64().unwrap_or(0);
+            let own = list
+                .iter()
+                .filter(|(_, r)| r["m"].as_str() == Some(holder.as_str()) && r["h"].as_u64().unwrap_or(0) >= since && held_by(r["i"].as_str().unwrap_or("")).as_deref() == Some(holder.as_str()))
+                .max_by_key(|(nn, r)| rank(r, *nn));
+            let carried = carry_from.and_then(|f| list.iter().filter(|(_, r)| r["h"].as_u64().unwrap_or(0) >= f).max_by_key(|(nn, r)| rank(r, *nn)));
+            let (pick, was_carried) = match (own, carried) {
+                (Some(x), _) => (x, false),
+                (None, Some(x)) => (x, true),
+                (None, None) => continue,
+            };
+            let (number, row) = pick;
+            found.push(json!({"tag": tag, "item": iid_str(&iid), "owner": holder, "madeBy": row["m"], "save_id": row["i"], "rev": row["r"], "height": row["h"],
+                              "number": number, "carried": was_carried}));
+        }
+    }
+    let _ = base;
+    found.sort_by(|a, b| b["number"].as_u64().cmp(&a["number"].as_u64()));
+    let total = found.len();
+    let items: Vec<Value> = found.into_iter().skip(offset).take(n.clamp(1, 500)).collect();
+    json!({"tag": tag, "on": on, "total": total, "offset": offset, "complete": filled(db, c), "items": items})
+}
+
+// ---------------------------------------------------------------- what came before this index
+
+/// Whether what came before this arcade kept this index is all in (the background [`fill`] is done).
+pub fn filled(db: &ChainDb, c: u16) -> bool {
+    db.store(c).read(|r| r.get(STATE, &state_key(c, b"fill"))).ok().flatten().as_deref() == Some(&b"done"[..])
+}
+
+/// Adds up to `most` inscriptions' worth of what came before this index ran (from the chain's first HDPlay block):
+/// candidate items still at their maker's address, and the ops that don't hang on moves (deploys, series, owner ops,
+/// saves), in number order. Not undo-logged: these blocks are long settled. Says whether it is done.
+pub fn fill(db: &ChainDb, p: &ChainParams, most: usize) -> Result<bool> {
+    let c = p.chain_no;
+    let Some(start) = from(p) else { return Ok(true) };
+    let store = db.wstore(c)?;
+    let fk = state_key(c, b"fill");
+    let at = store.read(|r| r.get(STATE, &fk))?;
+    if at.as_deref() == Some(&b"done"[..]) {
+        return Ok(true);
+    }
+    // The place: (next number, end number). The end: the numbers there were when the fill began.
+    let (mut next, end) = match at.as_deref() {
+        Some(v) if v.len() == 16 => (u64::from_be_bytes(v[..8].try_into().unwrap()), u64::from_be_bytes(v[8..].try_into().unwrap())),
+        _ => {
+            let end = crate::ord::count(db, c);
+            (first_number_at(db, c, start, end), end)
+        }
+    };
+    let mut olds: Vec<Old> = Vec::new();
+    let stop = (next + most.max(1) as u64).min(end);
+    while next < stop {
+        olds.extend(old_of_number(db, p, start, next));
+        next += 1;
+    }
+    let done = next >= end;
+    store.write(|w| {
+        let l = Logged::new(w);
+        for o in &olds {
+            match o {
+                Old::Cand(key, v) => {
+                    if l.get(CAND, key)?.is_none() {
+                        jput(&l, CAND, key, v)?;
+                    }
+                }
+                Old::Op { number, height, iid, ct, body, txid, landed, signer } => {
+                    let b = Born { params: p, iid, number: *number, height: *height, ctype: ct, body, pieces: 1, txid, landed: landed.clone(), at: None,
+                                   reinscription: false, signer: signer.clone() };
+                    op_born(&l, c, &b, true)?;
+                }
+            }
+        }
+        if done {
+            w.put(STATE, &fk, b"done")
+        } else {
+            w.put(STATE, &fk, &[next.to_be_bytes(), end.to_be_bytes()].concat())
+        }
+    })?;
+    Ok(done)
+}
+
+/// What the fill finds of one inscription from before this index ran.
+enum Old {
+    /// A candidate item: where it is now.
+    Cand(Vec<u8>, Value),
+    /// An HDPlay op.
+    Op { number: u64, height: u32, iid: [u8; 36], ct: String, body: Vec<u8>, txid: Hash256, landed: Option<String>, signer: Option<String> },
+}
+
+fn old_of_number(db: &ChainDb, p: &ChainParams, start: u32, n: u64) -> Option<Old> {
+    let c = p.chain_no;
+    let (id, row) = row_of(db, c, n)?;
+    let h = row["h"].as_u64()? as u32;
+    if h < start {
+        return None;
+    }
+    let iid = parse_iid(&id)?;
+    let ct = row["ct"].as_str().unwrap_or("").to_string();
+    let size = row["size"].as_u64().unwrap_or(u64::MAX);
+    let json_op = is_json(&ct) && size <= BODY_MOST as u64 && (row["proto"] == P || (row["proto"].is_null() && size > 65_536));
+    if is_text(&ct) && !json_op {
+        return None;
+    }
+    let txid = Hash256::from_hex(row["txs"].as_array()?.last()?.as_str()?).ok()?;
+    let (raw, _) = db.tx_raw(p, &txid).ok()??;
+    let tx = Tx::parse_with(&raw, &p.format).ok()?;
+    let signer = tx.inputs.first().and_then(|i| signer_of(p, &i.script_sig));
+    let landed = tx.outputs.iter().find(|o| o.value > 0).and_then(|o| crate::address::address_of(&o.script_pubkey, p));
+    if json_op {
+        let (_, body) = crate::ord::content(db, p, &id).ok()?;
+        return Some(Old::Op { number: n, height: h, iid, ct, body, txid, landed, signer });
+    }
+    let s = signer.filter(|s| landed.as_deref() == Some(s))?;
+    let (op, off) = crate::ord::location(db, p, &id)?;
+    let coin = db.coin(p, &op).ok()??;
+    let holder = crate::address::address_of(&coin.script, p)?;
+    (holder == s).then(|| Old::Cand(k(c, &iid), json!({"s": s, "h": holder, "t": hex::encode(op.txid.0), "v": op.vout, "o": off, "at": coin.height})))
+}
+
+/// The inscription row of number `n`.
+fn row_of(db: &ChainDb, c: u16, n: u64) -> Option<(String, Value)> {
+    let iid = db.store(c).read(|r| r.get(crate::ord::NUM, &KeyBuf::new().u16(c).u64(n).done())).ok().flatten()?;
+    let row: Value = db.store(c).read(|r| r.get(crate::ord::INSC, &k(c, &iid))).ok().flatten().and_then(|v| serde_json::from_slice(&v).ok())?;
+    Some((iid_str(&iid), row))
+}
+
+/// The first inscription number at or after block `h` (numbers grow with blocks).
+fn first_number_at(db: &ChainDb, c: u16, h: u32, end: u64) -> u64 {
+    let (mut lo, mut hi) = (0u64, end);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mh = row_of(db, c, mid).and_then(|(_, r)| r["h"].as_u64());
+        match mh {
+            Some(x) if x < h as u64 => lo = mid + 1,
+            // (A number whose row isn't kept here: look later.)
+            None => lo = mid + 1,
+            _ => hi = mid,
+        }
+    }
+    lo
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fees_tags_and_doge() {
+        let s = json!({"bps": 100, "min": LEAST_FEE});
+        assert_eq!(least_fee(&s, 2_500_000_000), 25_000_000);
+        assert_eq!(least_fee(&s, 10_000_000), LEAST_FEE);
+        assert_eq!(least_fee(&s, 150_000_001), 1_500_001);
+        assert_eq!(least_fee(&json!({"bps": 0, "min": LEAST_FEE}), 5_000_000_000), 0, "no fee");
+        assert_eq!(doge(&json!("0.01")), Some(1_000_000));
+        assert_eq!(doge(&json!("12.5")), Some(1_250_000_000));
+        assert_eq!(doge(&json!(3)), Some(300_000_000));
+        assert_eq!(doge(&json!("1.123456789")), None);
+        assert_eq!(doge(&json!("x")), None);
+        assert!(tag_ok("dogecraft") && tag_ok("doge-craft2") && tag_ok("a"));
+        assert!(!tag_ok("-x") && !tag_ok("DogeCraft") && !tag_ok("") && !tag_ok(&"a".repeat(33)) && !tag_ok("doge craft"));
+        assert_eq!(map_n("6505258.dogemap"), Some(6_505_258));
+        assert_eq!(map_n("065.dogemap"), None);
+    }
+
+    /// The same draw as the first Dogecraft index's character roll, and the game's CrateTables (these were drawn by
+    /// the game's own code, Sha256.js).
+    #[test]
+    fn the_roll_is_the_games() {
+        let table: Vec<(String, u64)> = [("billy", 25), ("dead", 25), ("briggimus", 18), ("punk", 18), ("minidoge", 10), ("heimdall", 4)].iter().map(|(n, w)| (n.to_string(), *w)).collect();
+        let h = |n: u64| format!("{n:064x}");
+        let game = [(0u64, "billy"), (1, "dead"), (2, "punk"), (3, "billy"), (7, "briggimus"), (42, "punk"), (99, "punk"), (1234, "punk")];
+        for (i, want) in game {
+            let s = seed(&format!("{}i0", h(i)), &format!("{}i0", h(i + 1000)), &h(i * 7 + 3));
+            assert_eq!(draw(&s, 0, &table).as_deref(), Some(want), "draw {i}");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..400 {
+            seen.insert(draw(&seed(&format!("{}i0", h(i)), &format!("{}i0", h(i + 1000)), &h(i * 7)), 0, &table).unwrap());
+        }
+        assert_eq!(seen.len(), 6, "every name comes up");
+        assert_eq!(draw("ab", 0, &[]), None);
+    }
+
+    #[test]
+    fn kinds_are_checked() {
+        let k = kinds_of(&json!({"character": {"roll": [["billy", 25], ["dead", 75]], "sell_opened": true}, "supply": {"on": "dogemap"}})).unwrap();
+        assert_eq!(k["supply"]["on"], "dogemap");
+        assert_eq!(k["character"]["open"], true);
+        assert!(kinds_of(&json!({"x": {"on": "pepemap"}})).is_none());
+        assert!(kinds_of(&json!({"x": {"roll": [["a", 0]]}})).is_none());
+        assert!(kinds_of(&json!({"Bad": {}})).is_none());
+        assert_eq!(kinds_of(&Value::Null), Some(json!({})));
+    }
+
+    #[test]
+    fn the_signer_is_the_redeem_scripts_key() {
+        let p = &arcade_chain::params::DOGECOIN_MAIN;
+        let sk = secp256k1::SecretKey::from_slice(&[9; 32]).unwrap();
+        let pk = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &sk).serialize();
+        let redeem = [vec![33u8], pk.to_vec(), vec![0xad, 0x75, 0x75, 0x51]].concat();
+        let mut s = vec![3, b'o', b'r', b'd', 0x51, 10];
+        s.extend_from_slice(b"text/plain");
+        s.extend_from_slice(&[0, 2, b'h', b'i', 71]);
+        s.extend_from_slice(&[0x30; 71]);
+        s.push(redeem.len() as u8);
+        s.extend_from_slice(&redeem);
+        let want = crate::address::base58check(p.p2pkh_version, &arcade_chain::hash::hash160(&pk));
+        assert_eq!(signer_of(p, &s), Some(want));
+        // No key first: no signer.
+        let mut bare = s[..s.len() - redeem.len() - 1].to_vec();
+        bare.extend_from_slice(&[1, 0x51]);
+        assert_eq!(signer_of(p, &bare), None);
+    }
+}

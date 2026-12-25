@@ -37,6 +37,8 @@ pub const GATED_READS: &[&str] = &[
     "explorer.ledger_token", "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.ledger_bytes",
     "explorer.search", "explorer.collections", "explorer.collection", "explorer.collection_of",
     "explorer.held", "explorer.token_note", "explorer.prize_rows",
+    // HDPlay games' items, market and saves (arcade_ledger::hdplay), read over the maps index.
+    "explorer.hdplay", "explorer.hdplay_saves", "explorer.hdplay_items", "explorer.hdplay_item", "explorer.hdplay_opened", "explorer.hdplay_listings", "explorer.hdplay_sales", "explorer.hdplay_unpaid", "explorer.hdplay_map", "explorer.hdplay_map_listings", "explorer.hdplay_mint", "explorer.hdplay_pick",
     // Posts, acts, message candidates and profiles, read by an arcade whose own copy is borrowed or catching up.
     "explorer.msg_rows", "explorer.msg_file",
     // DogeFeed's D:// records (the dogefeed index), as the other indexes; its registrar keys are public setup, not
