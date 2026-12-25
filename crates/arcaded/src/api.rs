@@ -570,6 +570,8 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "mesh.upload" => Ok(crate::upload::status()),
         "mesh.upload_set" => crate::upload::set(&req),
         "mesh.traffic" => Ok(crate::upload::traffic(node, &req)),
+        "hdplay.status" => Ok(crate::hdplayset::status(node)),
+        "hdplay.set" => crate::hdplayset::set(node, req),
         "mesh.udp_set" => {
             if let Some(p) = req["drop"].as_str().filter(|p| !p.is_empty()) {
                 return Ok(json!({"dropped": crate::udpsvc::drop_path(p)}));

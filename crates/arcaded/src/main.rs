@@ -166,6 +166,7 @@ mod lightsvc;
 mod relays;
 mod browsers;
 mod udpsvc;
+mod hdplayset;
 mod relaysvc;
 mod samerouter;
 mod svclane;

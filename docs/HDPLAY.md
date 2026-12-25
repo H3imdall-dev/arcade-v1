@@ -22,6 +22,7 @@ A HDPlay inscription is a JSON object, content type `application/json`, with:
 | `p` | always `"hdplay"` |
 | `op` | what it does: `deploy`, `series`, `update`, `offer`, `minters`, `owner`, `close`, `save`, `open`, `list` |
 | `tag` | the game it belongs to |
+| `sig` | the signer's signature of the rest, always the **last** member (section 1.3) |
 
 Anything that isn't valid JSON, has a different `p`, names an unknown `op`, or breaks a rule below is ignored.
 Ignored inscriptions change nothing.
@@ -41,36 +42,78 @@ After it the script has only drops and `OP_TRUE`: any other script doesn't prove
 The Arcade wallet, the Arcade Browser and the common Doginals tools all sign with the paying wallet's own key, so this
 works with no extra steps.
 
-### 1.3 Tags
+### 1.3 Signed ops: `sig`
+
+The reveal's signature covers the transaction, but not the pushes in its scriptSig that hold the inscription's
+text. Whoever relays or mines a reveal could swap that text for another and keep the signer. So every operation also
+carries the signer's own signature of its text:
+
+1. Write the operation as JSON without `sig`, exactly as it will be inscribed: `T`, ending in `}`.
+2. Sign `T` as a **Dogecoin signed message** with the signer's key (the wallet's `signmessage`: the
+   `"Dogecoin Signed Message:\n"` prefix, a 65-byte compact recoverable signature, base64). It's the same message
+   format on every chain HDPlay reads.
+3. Inscribe `T` with its final `}` replaced by `,"sig":"<base64>"}`. Nothing may follow it, not even a space or a line
+   break.
+
+An arcade checks it by cutting `,"sig":"…"}` off the end and putting `}` back. That gives the exact bytes that were
+signed, so there is no reformatting and no canonical JSON. The key the signature recovers must be the signer's
+(section 1.2). An operation with no `sig`, a `sig` that isn't last, or one by another key is ignored.
+
+In JavaScript:
+
+```js
+const t = JSON.stringify(op);                   // op without sig
+const sig = await wallet.signMessage(t);        // Dogecoin signed message, base64
+const body = t.slice(0, -1) + ',"sig":"' + sig + '"}';
+```
+
+**Each signed op is read once.** An inscription whose bytes are the same as an earlier one's is ignored, so a signed op
+can't be inscribed again (or put into another reveal) to count twice. Wallets sign deterministically, so the same
+operation signed twice gives the same bytes. A game that sends the same operation again on purpose (a save retried,
+an opening after paying a fee) should put a field of its own in it, such as `"nonce"`, that changes each time.
+Unknown fields are ignored.
+
+### 1.4 Tags
 
 - 1 to 32 characters: lowercase `a-z`, digits `0-9` and `-`, not starting with `-`.
 - The **first valid deploy** of a tag owns it. A later deploy of the same tag is ignored while the first is live.
 - A tag is released again when its game lapses (section 3).
 
-### 1.4 Units
+### 1.5 Units
 
 - Prices and fees in the market are in **koinu** (1 DOGE = 100,000,000 koinu), as integers.
 - `fee_min` is written in DOGE as a decimal string (`"0.01"`), the way people think about it.
 - Heights are Dogecoin block heights.
 
-### 1.5 Where it starts
+### 1.6 Where it starts
 
 | Chain | First block read | An unbuilt game's hold |
 |---|---|---|
 | Dogecoin | 6,520,000 (a placeholder: set ahead of the tip in the release that ships it) | 262,800 blocks (about 6 months) |
 | regtest | 0 (tests) | 300 blocks (tests) |
 
-### 1.6 Indexed with the maps, sealed and paid
+### 1.7 Indexed with the maps, sealed and paid
 
-- **Who keeps it:** every arcade that keeps the **maps** index keeps HDPlay as well. It's on by default and has no
-  switch of its own.
+- **Who keeps it:** every arcade that keeps the **maps** index keeps HDPlay as well. It's on by default.
+- **Switching it off:** an operator can turn HDPlay off (`hdplay.set {"on": false}`, or `ARCADE_HDPLAY=0`). The change
+  takes effect at the next start. Then the ord index runs without it, and HDPlay's rows, journals and sealed segments
+  on that arcade are removed. Its reads go to an arcade that keeps it, and it is neither sealed nor paid there.
+  Switched on again, it is taken up the way a late start takes it up (below). `hdplay.status` shows the setting.
 - **Sealed like any other index:** each block's changes to HDPlay's tables are recorded in the same layout as the other
   indexes (index family 15, `hdplay`, beside the maps family). Arcades seal those records, keep them, and are paid for
   keeping them, just as for the maps, names and tokens.
 - **From the rules version that lists it** (14, a proposal: 12 and 13 are taken by other proposals, #209 and #215): until a network schedules it, arcades seal and keep
   HDPlay but aren't paid for it yet. Earn ARCADE says so.
-- **Every keeper has the same bytes:** the records start at HDPlay's first block (section 1.5). Before it, they are
+- **Every keeper has the same bytes:** the records start at HDPlay's first block (section 1.6). Before it, they are
   empty for everyone. An arcade that takes HDPlay up after that block still keeps and serves it, but doesn't seal it.
+- **A late start:** an arcade that takes HDPlay up after its first block reads it live from there. It fills in what
+  came before in the background, in number order (block order): candidate items, deploys, series, owner operations
+  and saves. Openings, listings, offers, sales and fees from before that time hang on moves it didn't see, so if any
+  game's operation came before it, it stays **in part** (`"complete": false` in `explorer.hdplay`). Building the ord
+  index again from its start makes it whole and sealable.
+- **Who answers:** an arcade that has HDPlay whole announces `hdplay` among its indexes on the mesh. One that is in
+  part, or switched off, sends `explorer.hdplay*` questions to such an arcade. With none on the mesh, it answers as
+  far as it has read and says `"complete": false`.
 
 ---
 
@@ -170,9 +213,13 @@ same clock. Testing doesn't stop the clock; going live does.
       {"id": "5c7f09aa…i0", "kind": "supply", "tier": 2, "n": "2", "name": "Supply Crate #2"},
       "… 8 more"
     ]
-  }
+  },
+  "sig": "IFq3…="
 }
 ```
+
+(Shown spread out to read. As inscribed it is one line: the exact text that was signed, with `"sig"` added last,
+section 1.3. The other examples below leave `sig` out.)
 
 ---
 
@@ -456,6 +503,9 @@ Changes settings **from a block on**. Saves and listings made before it keep the
 - `pay_to`, `saves.max` and `name` may change (a name to 1 to 64 characters: it can't be emptied).
 - `"saves": {"carry": true}` turns carry on, from `from` (section 8.4); it can't be turned off. `saves.on`,
   `saves.from` and `saves.slots` can't change, and a game without saves can't gain them by update in v1.
+- A game's history keeps the settings in effect and every later change already scheduled, **at most 64**. Older ones
+  are dropped once a later one is in effect. An update that would leave more than 64 (all of them still to come) is
+  ignored.
 
 ### 9.2 minters
 
@@ -546,6 +596,7 @@ All public, with `chain` (default `doge`):
 | save | the game's `saves.max` (default 102,400), at most 524,288 |
 | save slots per player | unlimited (slots 1 to 4,294,967,295), or the game's `saves.slots` if it names one |
 | minters per game | 32 |
+| settings history per game | 64 changes (section 9.1) |
 
 ---
 
@@ -555,6 +606,7 @@ All public, with `chain` (default `doge`):
 - Crates are items, listed by id in a signed deploy or series, and must have been inscribed by that key. Sending an
   inscription to a creator no longer makes it a candidate.
 - Player operations must be signed by the player.
+- Every operation carries its own `sig` (section 1.3), and each signed op is read once.
 - `p: "dogecraft"` inscriptions are no longer read; DogeCraft uses `p: "hdplay"`, `tag: "dogecraft"`.
 - Reads are `explorer.hdplay*` with a tag.
 - Rolls are unchanged: the same three hashes and the same draw.

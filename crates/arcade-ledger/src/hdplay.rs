@@ -9,7 +9,9 @@
 //!
 //! The signer of an inscription ([`Born::signer`]) is the address of the key its reveal's lock script starts with.
 //! Creator ops count from a game's owner (series and offers: also its minters); player ops (save, open, list) count
-//! only when the signer is the address the inscription was first sent to.
+//! only when the signer is the address the inscription was first sent to. Every op also carries its own signature by
+//! that key, its last member `"sig"` ([`signed`]): the reveal's signature doesn't cover the pushes that hold the
+//! op's text, so without it anyone relaying or mining the reveal could change the text and keep the signer.
 //!
 //! Tables (riding on ord.v1 with maps, undo-logged with each block; C = chain number, g = the deploy's number):
 //!   maps.hdplay.v1.cand     C|iid                      -> {s signer, h holder, t txid (internal hex), v vout, o offset, at}
@@ -33,6 +35,11 @@
 //!   maps.hdplay.v1.fee      C|iid                      -> {owed, sold_for, to, h}
 //!   maps.hdplay.v1.mint     C|iid                      -> {price, pay, to, sig, pk, t, v, psbt, by, h; sold txid, buyer, sh once minted}
 //!   maps.hdplay.v1.state    C|"fill"                   -> the fill's place (not undo-logged; [`fill`])
+//!   maps.hdplay.v1.seen     C|sha256(body)             -> number u64: a signed op's bytes, read once ([`signed`])
+//!   maps.hdplay.v1.list_tag C|tag (var)|iid            -> (): a game's listings
+//!   maps.hdplay.v1.fee_tag  C|tag (var)|iid            -> (): a game's unpaid fees
+//!   maps.hdplay.v1.sale_tag C|tag (var)|iid|h u32|txid -> (): a game's sales
+//!   maps.hdplay.v1.map_game C|tag (var)                -> (): the games whose saves are on Dogemaps
 
 use crate::ord::{iid_str, parse_iid, Born, Moved, OrdHook};
 use arcade_chain::encode::write_varint;
@@ -63,7 +70,20 @@ pub const SALE_BY: &str = "maps.hdplay.v1.sale_by";
 pub const FEE: &str = "maps.hdplay.v1.fee";
 pub const MINT: &str = "maps.hdplay.v1.mint";
 pub const STATE: &str = "maps.hdplay.v1.state";
-pub const TABLES: &[&str] = &[CAND, GAME, SERIES, DEF, ITEM, HELD, SAVE, SLOT, CARRY, MLIST, OPEN, OPENED, LISTING, SALE, SALE_BY, FEE, MINT, STATE];
+pub const SEEN: &str = "maps.hdplay.v1.seen";
+pub const LIST_TAG: &str = "maps.hdplay.v1.list_tag";
+pub const FEE_TAG: &str = "maps.hdplay.v1.fee_tag";
+pub const SALE_TAG: &str = "maps.hdplay.v1.sale_tag";
+pub const MAP_GAME: &str = "maps.hdplay.v1.map_game";
+pub const TABLES: &[&str] = &[
+    CAND, GAME, SERIES, DEF, ITEM, HELD, SAVE, SLOT, CARRY, MLIST, OPEN, OPENED, LISTING, SALE, SALE_BY, FEE, MINT, STATE, SEEN, LIST_TAG, FEE_TAG,
+    SALE_TAG, MAP_GAME,
+];
+
+/// What an op's `sig` is signed as: a Dogecoin signed message (the wallet's signmessage), on every chain HDPlay reads.
+pub const MAGIC: &str = "Dogecoin Signed Message:\n";
+/// The settings changes a game's history keeps: the one in effect and those after it, at most this many.
+pub const HIST_MOST: usize = 64;
 
 /// The format version a deploy must give.
 pub const V: u64 = 1;
@@ -631,6 +651,16 @@ fn op_born(l: &Logged, c: u16, b: &Born, replay: bool) -> Result<()> {
         return Ok(());
     }
     let (Some(tag), Some(op), Some(signer)) = (v["tag"].as_str().filter(|t| tag_ok(t)), v["op"].as_str(), b.signer.as_deref()) else { return Ok(()) };
+    // Signed by the signer's own key, and not read before: the same signed op inscribed again (or put in place of another
+    // in a reveal) counts once.
+    if signed(b.body, signer).is_none() {
+        return Ok(());
+    }
+    let seen = KeyBuf::new().u16(c).bytes(&Sha256::digest(b.body)).done();
+    if l.get(SEEN, &seen)?.is_some() {
+        return Ok(());
+    }
+    l.put(SEEN, &seen, &b.number.to_be_bytes())?;
     let small = b.body.len() <= SMALL_MOST;
     match op {
         "deploy" => deploy(l, c, b, tag, &v, signer),
@@ -649,9 +679,100 @@ fn op_born(l: &Logged, c: u16, b: &Born, replay: bool) -> Result<()> {
     }
 }
 
+/// An op's signature (docs/HDPLAY.md "Signed ops"): the body's last member is `"sig"`, written last as
+/// `,"sig":"<base64>"}` with nothing after it, and is a Dogecoin signed message ([`MAGIC`]) by `signer`'s key over the
+/// body with that cut to `}`: the exact bytes inscribed, less the signature. The text signed, when it checks.
+pub fn signed(body: &[u8], signer: &str) -> Option<String> {
+    use base64::Engine as _;
+    const MARK: &str = ",\"sig\":\"";
+    let s = std::str::from_utf8(body).ok()?;
+    let head = s.strip_suffix("\"}")?;
+    let at = head.rfind(MARK)?;
+    let sig = &head[at + MARK.len()..];
+    if sig.is_empty() || !sig.bytes().all(|x| x.is_ascii_alphanumeric() || matches!(x, b'+' | b'/' | b'=')) {
+        return None;
+    }
+    let text = format!("{}}}", &head[..at]);
+    let raw = base64::engine::general_purpose::STANDARD.decode(sig).ok()?;
+    if raw.len() != 65 || !(27..=34).contains(&raw[0]) {
+        return None;
+    }
+    let rec = secp256k1::ecdsa::RecoveryId::from_i32(((raw[0] - 27) & 3) as i32).ok()?;
+    let rs = secp256k1::ecdsa::RecoverableSignature::from_compact(&raw[1..], rec).ok()?;
+    let pk = secp256k1::SECP256K1.recover_ecdsa(&secp256k1::Message::from_digest(message_digest(&text)), &rs).ok()?;
+    let ser = if raw[0] >= 31 { pk.serialize().to_vec() } else { pk.serialize_uncompressed().to_vec() };
+    let (_, h) = crate::address::decode_base58check(signer)?;
+    (h[..] == arcade_chain::hash::hash160(&ser)[..]).then_some(text)
+}
+
+/// The digest a Dogecoin signed message of `text` signs: sha256d(varstr(MAGIC) ++ varstr(text)).
+pub fn message_digest(text: &str) -> [u8; 32] {
+    let mut m = Vec::new();
+    for b in [MAGIC.as_bytes(), text.as_bytes()] {
+        write_varint(&mut m, b.len() as u64);
+        m.extend_from_slice(b);
+    }
+    arcade_chain::hash::sha256d(&m).0
+}
+
 /// The tag's game, when it counts at `h`.
 fn live_game(l: &Logged, p: &ChainParams, c: u16, tag: &str, h: u32) -> Result<Option<Value>> {
     Ok(l.j(GAME, &tag_key(c, tag))?.filter(|g| live(p, g, h)))
+}
+
+/// A game's row, kept in the list of games whose saves are on Dogemaps when they are (what a map's move looks at).
+fn game_put(l: &Logged, c: u16, tag: &str, g: &Value) -> Result<()> {
+    let key = tag_key(c, tag);
+    let on_maps = g["saves"]["on"] == "dogemap";
+    if on_maps != l.get(MAP_GAME, &key)?.is_some() {
+        if on_maps {
+            l.put(MAP_GAME, &key, &[])?;
+        } else {
+            l.del(MAP_GAME, &key)?;
+        }
+    }
+    jput(l, GAME, &key, g)
+}
+
+/// A key under a game's tag: C|tag|rest.
+fn tagged(c: u16, tag: &str, rest: &[u8]) -> Vec<u8> {
+    KeyBuf::new().u16(c).var(tag.as_bytes()).bytes(rest).done()
+}
+
+/// An item's (or map's) listing row, kept under its game's tag too.
+fn listing_put(l: &Logged, ck: &[u8], tag: &str, mut row: Value) -> Result<()> {
+    listing_del(l, ck)?;
+    let c = u16::from_be_bytes([ck[0], ck[1]]);
+    row["tag"] = json!(tag);
+    l.put(LIST_TAG, &tagged(c, tag, &ck[2..]), &[])?;
+    jput(l, LISTING, ck, &row)
+}
+
+fn listing_del(l: &Logged, ck: &[u8]) -> Result<()> {
+    let Some(old) = l.j(LISTING, ck)? else { return Ok(()) };
+    let c = u16::from_be_bytes([ck[0], ck[1]]);
+    if let Some(t) = old["tag"].as_str() {
+        l.del(LIST_TAG, &tagged(c, t, &ck[2..]))?;
+    }
+    l.del(LISTING, ck)
+}
+
+/// A market fee still owed on an item or map, kept under its game's tag too.
+fn fee_put(l: &Logged, ck: &[u8], tag: &str, mut row: Value) -> Result<()> {
+    fee_del(l, ck)?;
+    let c = u16::from_be_bytes([ck[0], ck[1]]);
+    row["tag"] = json!(tag);
+    l.put(FEE_TAG, &tagged(c, tag, &ck[2..]), &[])?;
+    jput(l, FEE, ck, &row)
+}
+
+fn fee_del(l: &Logged, ck: &[u8]) -> Result<()> {
+    let Some(old) = l.j(FEE, ck)? else { return Ok(()) };
+    let c = u16::from_be_bytes([ck[0], ck[1]]);
+    if let Some(t) = old["tag"].as_str() {
+        l.del(FEE_TAG, &tagged(c, t, &ck[2..]))?;
+    }
+    l.del(FEE, ck)
 }
 
 /// Something is built on a game: a real item opened, sold or minted.
@@ -660,7 +781,7 @@ fn built(l: &Logged, c: u16, tag: &str, h: u32) -> Result<()> {
     if let Some(mut g) = l.j(GAME, &key)? {
         if g["built"].is_null() {
             g["built"] = json!(h);
-            jput(l, GAME, &key, &g)?;
+            game_put(l, c, tag, &g)?;
         }
     }
     Ok(())
@@ -686,7 +807,7 @@ fn deploy(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> R
         return Ok(());
     }
     let snap = json!({"from": b.height, "bps": set["bps"], "min": set["min"], "pay": set["pay"], "smax": saves.as_ref().map(|s| s.1).unwrap_or(0), "name": set["name"]});
-    jput(l, GAME, &tag_key(c, tag), &json!({
+    game_put(l, c, tag, &json!({
         "id": iid_str(b.iid), "g": b.number, "h": b.height, "owner": signer, "deployer": signer, "minters": [], "name": set["name"],
         "hist": [snap], "saves": saves.map(|s| s.0), "closed": null, "built": null,
     }))
@@ -779,10 +900,10 @@ fn take_series(l: &Logged, c: u16, b: &Born, tag: &str, g: u64, n: u32, test: bo
                 l.del(OPENED, &kv(c, o["by"].as_str().unwrap_or(""), iid))?;
                 l.del(OPEN, &ck)?;
             }
-            for t in [LISTING, FEE, MINT] {
-                if l.get(t, &ck)?.is_some() {
-                    l.del(t, &ck)?;
-                }
+            listing_del(l, &ck)?;
+            fee_del(l, &ck)?;
+            if l.get(MINT, &ck)?.is_some() {
+                l.del(MINT, &ck)?;
             }
         }
         let mut it = ent.clone();
@@ -860,12 +981,21 @@ fn update(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> R
     // Nothing it may change changed: no new settings.
     let same = ["bps", "min", "pay", "smax", "name"].iter().all(|f| s[*f] == last[*f]);
     if same {
-        return if carry_on { jput(l, GAME, &tag_key(c, tag), &g) } else { Ok(()) };
+        return if carry_on { game_put(l, c, tag, &g) } else { Ok(()) };
     }
     let mut hist = hist;
     hist.push(s);
+    // At most HIST_MOST kept: the oldest go once a later one is in effect. One that would leave more (all of them still
+    // to come) counts for nothing.
+    let in_effect = |x: &Value| x["from"].as_u64().unwrap_or(0) <= b.height as u64;
+    while hist.len() > HIST_MOST && in_effect(&hist[1]) {
+        hist.remove(0);
+    }
+    if hist.len() > HIST_MOST {
+        return if carry_on { game_put(l, c, tag, &g) } else { Ok(()) };
+    }
     g["hist"] = json!(hist);
-    jput(l, GAME, &tag_key(c, tag), &g)
+    game_put(l, c, tag, &g)
 }
 
 /// Whether game `g` of `tag` has a real (not test) series inscribed.
@@ -886,20 +1016,20 @@ fn minters(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> 
         }
     }
     g["minters"] = json!(m);
-    jput(l, GAME, &tag_key(c, tag), &g)
+    game_put(l, c, tag, &g)
 }
 
 fn owner(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> Result<()> {
     let Some(mut g) = owners_game(l, c, b, tag, signer)? else { return Ok(()) };
     let Some(to) = v["to"].as_str().filter(|a| addr_ok(b.params, a)) else { return Ok(()) };
     g["owner"] = json!(to);
-    jput(l, GAME, &tag_key(c, tag), &g)
+    game_put(l, c, tag, &g)
 }
 
 fn close(l: &Logged, c: u16, b: &Born, tag: &str, signer: &str) -> Result<()> {
     let Some(mut g) = owners_game(l, c, b, tag, signer)? else { return Ok(()) };
     g["closed"] = json!(b.height);
-    jput(l, GAME, &tag_key(c, tag), &g)
+    game_put(l, c, tag, &g)
 }
 
 fn save_born(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, maker: &str) -> Result<()> {
@@ -1062,8 +1192,9 @@ fn map_moved(l: &Logged, c: u16, m: &Moved) -> Result<()> {
     };
     let mut sold = false;
     let pre = KeyBuf::new().u16(c).done();
-    for (key, gv) in l.scan(GAME, &pre)? {
-        let Ok(g) = serde_json::from_slice::<Value>(&gv) else { continue };
+    // Only the games whose saves are on Dogemaps (MAP_GAME), not every game.
+    for (key, _) in l.scan(MAP_GAME, &pre)? {
+        let Some(g) = l.j(GAME, &key)? else { continue };
         let Some(tag) = g_tag(&key[pre.len()..]) else { continue };
         if g["saves"]["on"] != "dogemap" {
             continue;
@@ -1128,9 +1259,9 @@ fn map_moved(l: &Logged, c: u16, m: &Moved) -> Result<()> {
         owed = owed.saturating_sub(paid_to(&owed_to, false));
     }
     if owed > 0 {
-        jput(l, FEE, &fk, &json!({"owed": owed, "sold_for": sold_for, "to": owed_to, "h": m.height, "tag": owed_tag, "map": format!("{n}.dogemap")}))?;
+        fee_put(l, &fk, &owed_tag, json!({"owed": owed, "sold_for": sold_for, "to": owed_to, "h": m.height, "map": format!("{n}.dogemap")}))?;
     } else if fee_row.is_some() {
-        l.del(FEE, &fk)?;
+        fee_del(l, &fk)?;
     }
     Ok(())
 }
@@ -1219,9 +1350,9 @@ fn list_born(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, seller: &str) -
     if paid < price - fee {
         return Ok(());
     }
-    jput(l, LISTING, &ck, &json!({"id": iid_str(b.iid), "number": b.number, "h": b.height, "price": price, "fee": fee, "to": s["pay"],
-                                  "seller": seller, "t": cand["t"], "v": vout, "sig": hex::encode(sig), "pk": hex::encode(pk), "pay": paid,
-                                  "psbt": v["psbt"]}))
+    listing_put(l, &ck, tag, json!({"id": iid_str(b.iid), "number": b.number, "h": b.height, "price": price, "fee": fee, "to": s["pay"],
+                                     "seller": seller, "t": cand["t"], "v": vout, "sig": hex::encode(sig), "pk": hex::encode(pk), "pay": paid,
+                                     "psbt": v["psbt"]}))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1233,8 +1364,7 @@ fn sale_row(l: &Logged, c: u16, m: &Moved, tag: &str, row: Value, who: [&str; 2]
             l.put(SALE_BY, &KeyBuf::new().u16(c).var(w.as_bytes()).bytes(m.iid).u32(m.height).bytes(&txid).done(), &[])?;
         }
     }
-    let _ = tag;
-    Ok(())
+    l.put(SALE_TAG, &KeyBuf::new().u16(c).var(tag.as_bytes()).bytes(m.iid).u32(m.height).bytes(&txid).done(), &[])
 }
 
 fn moved(l: &Logged, c: u16, m: &Moved) -> Result<()> {
@@ -1314,14 +1444,12 @@ fn moved(l: &Logged, c: u16, m: &Moved) -> Result<()> {
             owed = owed.saturating_sub(paid_to(&owed_to, false));
         }
         if owed > 0 {
-            jput(l, FEE, &ck, &json!({"owed": owed, "sold_for": sold_for, "to": owed_to, "h": m.height}))?;
+            fee_put(l, &ck, &tag, json!({"owed": owed, "sold_for": sold_for, "to": owed_to, "h": m.height}))?;
         } else if fee_row.is_some() {
-            l.del(FEE, &ck)?;
+            fee_del(l, &ck)?;
         }
     }
-    if l.get(LISTING, &ck)?.is_some() {
-        l.del(LISTING, &ck)?;
-    }
+    listing_del(l, &ck)?;
     // Moved any other way: its mint offer is dead.
     if mint.is_some() && !minted {
         l.del(MINT, &ck)?;
@@ -1582,9 +1710,11 @@ pub fn opened_by(db: &ChainDb, p: &ChainParams, address: &str, tag: Option<&str>
 /// sort ("low" default, "high", "new"), offset, n (1 to 100).
 pub fn listings(db: &ChainDb, p: &ChainParams, tag: &str, q: &Value) -> Value {
     let c = p.chain_no;
-    let mut all: Vec<Value> = rscan(db, c, LISTING, &KeyBuf::new().u16(c).done())
+    let pre = tag_key(c, tag);
+    let mut all: Vec<Value> = rscan(db, c, LIST_TAG, &pre)
         .iter()
-        .filter_map(|(key, _)| item_info(db, p, &iid_str(&key[2..])))
+        .filter(|(key, _)| key.len() == pre.len() + 36)
+        .filter_map(|(key, _)| item_info(db, p, &iid_str(&key[pre.len()..])))
         .filter(|x| x["tag"] == tag && x["listing"].is_object())
         .filter(|x| q["kind"].as_str().is_none_or(|k| x["kind"] == k))
         .filter(|x| q["tier"].as_u64().is_none_or(|t| x["tier"] == t))
@@ -1617,15 +1747,17 @@ pub fn listings(db: &ChainDb, p: &ChainParams, tag: &str, q: &Value) -> Value {
 /// One page of a game's items that owe a market fee (each as item_info has it), in item order: {tag, total, offset, n, items}.
 pub fn unpaid(db: &ChainDb, p: &ChainParams, tag: &str, offset: usize, n: usize) -> Value {
     let c = p.chain_no;
-    let all: Vec<Value> = rscan(db, c, FEE, &KeyBuf::new().u16(c).done())
+    let pre = tag_key(c, tag);
+    let all: Vec<Value> = rscan(db, c, FEE_TAG, &pre)
         .iter()
-        .filter(|(key, _)| key.len() >= 38)
-        .filter_map(|(key, v)| {
-            let row: Value = serde_json::from_slice(v).ok()?;
+        .filter(|(key, _)| key.len() == pre.len() + 36)
+        .filter_map(|(key, _)| {
+            let iid = &key[pre.len()..];
+            let row: Value = Rd(db, c).j(FEE, &k(c, iid)).ok()??;
             match row["map"].as_str() {
                 Some(map) if row["tag"] == tag => map_info(db, p, tag, map),
                 Some(_) => None,
-                None => item_info(db, p, &iid_str(&key[2..38])),
+                None => item_info(db, p, &iid_str(iid)),
             }
         })
         .filter(|x| x["tag"] == tag && x["feeUnpaid"] == true)
@@ -1642,10 +1774,15 @@ pub fn sales(db: &ChainDb, p: &ChainParams, tag: Option<&str>, item: Option<&str
     let mut out: Vec<Value> = Vec::new();
     if item.is_none() && address.is_none() {
         // A whole game's (the caller asks with a tag).
-        for (key, v) in rscan(db, c, SALE, &KeyBuf::new().u16(c).done()) {
-            if let Ok(mut row) = serde_json::from_slice::<Value>(&v) {
-                if key.len() >= 38 && tag.is_some_and(|t| row["tag"] == t) {
-                    row["item"] = json!(iid_str(&key[2..38]));
+        if let Some(t) = tag {
+            let pre = tag_key(c, t);
+            for (key, _) in rscan(db, c, SALE_TAG, &pre) {
+                let rest = &key[pre.len()..];
+                if rest.len() < 36 {
+                    continue;
+                }
+                if let Some(mut row) = Rd(db, c).j(SALE, &[&k(c, &rest[..36])[..], &rest[36..]].concat()).ok().flatten() {
+                    row["item"] = json!(iid_str(&rest[..36]));
                     out.push(row);
                 }
             }
@@ -1914,7 +2051,10 @@ pub fn fill(db: &ChainDb, p: &ChainParams, most: usize) -> Result<bool> {
         next += 1;
     }
     let done = next >= end;
-    ops |= olds.iter().any(|o| matches!(o, Old::Op { body, .. } if serde_json::from_slice::<Value>(body).is_ok_and(|v| v["p"] == P)));
+    // (Only an op that counts can be missing here: one signed by its signer's key.)
+    ops |= olds.iter().any(|o| {
+        matches!(o, Old::Op { body, signer: Some(s), .. } if serde_json::from_slice::<Value>(body).is_ok_and(|v| v["p"] == P) && signed(body, s).is_some())
+    });
     store.write(|w| {
         let l = Logged::new(w);
         for o in &olds {

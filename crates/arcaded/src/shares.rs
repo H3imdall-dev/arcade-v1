@@ -411,6 +411,8 @@ pub fn hold_frame(node: &Node) -> Frame {
         };
         // A copy with no blocks yet keeps none (even the indexes with no height of their own).
         let ix: Vec<String> = if h == 0 { Vec::new() } else { ix.into_iter().filter(|i| crate::chains::index_building(node, p, i).is_none()).collect() };
+        // ("hdplay" too, where HDPlay is kept here whole: crate::hdplayset.)
+        let ix = crate::hdplayset::announce(node, p, ix);
         let mode = node.mode_of(p.key).unwrap_or_default();
         let v = if mode == "shared" {
             let gone = pruned(node, p.net);

@@ -4025,6 +4025,14 @@ fn hdplay_read(x: &Ctx, cmd: &str, req: &Value) -> Result<Value, String> {
     x.need("ord")?;
     hdplay::from(x.p).ok_or_else(|| format!("HDPlay isn't read on {}", x.p.name))?;
     let (db, p, c) = (&x.node.chain, x.p, x.c());
+    // Switched off here (crate::hdplayset), or taken up late and not whole while an arcade keeping it whole answers
+    // (it announces "hdplay"): asked of that arcade. With none, as far as this arcade has it ("complete": false).
+    if !crate::hdplayset::running(x.node) {
+        return Err(format!("the hdplay index is not on {}: HDPlay is switched off here", p.name));
+    }
+    if !hdplay::filled(db, c) && !AS_FAR_AS_READ.get() && !crate::shares::index_holders(x.node, p.net, "hdplay").is_empty() {
+        return Err(format!("the hdplay index is not on {} yet: {BEING_BUILT} (taken up after its start block, it is only in part here); an arcade keeping it whole answers", p.name));
+    }
     let s = |k: &str| req[k].as_str().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let address = || -> Result<String, String> {
         let a = s("address").ok_or("give an address")?;
