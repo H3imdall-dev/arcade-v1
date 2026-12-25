@@ -928,7 +928,7 @@ struct Pick {
     hosts: usize,
     /// Some host named another block.
     split: bool,
-    /// How many hosts named another.
+    /// How many hosts named another, as [`voices`] counts them.
     others: usize,
 }
 
@@ -951,7 +951,7 @@ impl Agreement {
         let top = by.iter().map(|x| count(&x.1)).max()?;
         let tied: Vec<Hash256> = by.iter().filter(|x| count(&x.1) == top).map(|x| x.0).collect();
         let hash = current.filter(|c| tied.contains(c)).unwrap_or(tied[0]);
-        Some(Pick { height: self.height, hash, hosts: top, split: by.len() > 1, others: by.iter().filter(|x| x.0 != hash).map(|x| x.1.len()).sum() })
+        Some(Pick { height: self.height, hash, hosts: top, split: by.len() > 1, others: voices(by.iter().filter(|x| x.0 != hash).flat_map(|x| x.1.iter().copied())) })
     }
 }
 
@@ -5221,6 +5221,13 @@ mod tests {
         assert_eq!(ask(&[("a", 1), ("x", 2)], Some(1)), None);
         assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2), ("y", 2)], Some(1)), None);
         assert_eq!(ask(&[("a", 2), ("b", 2), ("x", 1)], Some(1)), None);
+        // Relayed lenders against it are one voice however many blocks they name, and none beside a host that says so too;
+        // two hosts are two, on one block or on two.
+        let r = super::RELAYED;
+        assert_eq!(ask(&[("a", 1), ("b", 1), (r, 2), (r, 3)], Some(1)), Some(50));
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2), (r, 2)], Some(1)), Some(50));
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2), (r, 3)], Some(1)), Some(50));
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2), ("y", 3)], Some(1)), None);
         // An older coin's block, with none kept here: the same.
         assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2)], None), Some(50));
         assert_eq!(ask(&[("a", 1), ("x", 2)], None), None);
