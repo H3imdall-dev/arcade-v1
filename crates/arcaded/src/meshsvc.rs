@@ -1653,6 +1653,33 @@ fn refresh_bk(node: &Node, addr: &str, height: u64) {
     }
 }
 
+/// Arcades whose home-chain address and height are kept at most.
+const BK_MAX: usize = 128;
+
+/// The address `peer` says it is dialed at, and its home chain's height, for mesh_bootstrap: one address for each arcade
+/// (a new one takes the place of the last), of [`BK_MAX`] arcades. Past that, one not linked now makes room; none: left out.
+fn note_bk(node: &Node, peer: &str, dial: &str, height: u64) {
+    let linked = crate::shares::linked_ids(node);
+    let mut from = node.bk_from.lock().unwrap();
+    let mut bk = node.bk_peers.lock().unwrap();
+    let mut drop_of = |from: &mut std::collections::BTreeMap<String, String>, id: &str| {
+        if let Some(old) = from.remove(id) {
+            if !from.values().any(|d| *d == old) {
+                bk.remove(&old);
+            }
+        }
+    };
+    if !from.contains_key(peer) && from.len() >= BK_MAX {
+        let Some(gone) = from.keys().find(|id| !linked.contains(*id)).cloned() else { return };
+        drop_of(&mut from, &gone);
+    }
+    if from.get(peer).is_some_and(|d| d != dial) {
+        drop_of(&mut from, peer);
+    }
+    from.insert(peer.to_string(), dial.to_string());
+    bk.insert(dial.to_string(), height);
+}
+
 /// Arcades' offers kept at most. Each comes over a link of the arcade's own, but node ids cost
 /// nothing to make: past it, offers older than OFFER_AGE (no longer used) go, then the oldest of
 /// an arcade not linked now.
@@ -1708,11 +1735,11 @@ fn serve_bk(node: &Node, link: &mut Link, addr: &str, h: &Value) -> Result<(), L
     let id = h["id"].as_u64().unwrap_or(0);
     match h["op"].as_str().unwrap_or("") {
         "hi" => {
-            if let Some(port) = h["port"].as_u64() {
+            if let Some(port) = h["port"].as_u64().filter(|p| *p <= u16::MAX as u64) {
                 let host = addr.rsplit_once(':').map(|x| x.0).unwrap_or(addr);
                 let dial = if addr.starts_with("wss://") { addr.to_string() } else { format!("{host}:{port}") };
                 if let Some(t) = h["nets"][node.params.net]["h"].as_u64() {
-                    node.bk_peers.lock().unwrap().insert(dial.clone(), t);
+                    note_bk(node, &link.peer_id, &dial, t);
                 }
                 note_offer(node, &link.peer_id, &dial, "bk", &h["nets"]);
             }
@@ -2055,6 +2082,25 @@ mod bk_tests {
         assert_eq!(bk["203.0.113.5:8421"], 25, "the same host, its own announced port");
         assert_eq!(bk["wss://relay.example/mesh"], 30);
         assert_eq!(bk["198.51.100.7:8421"], 10, "another arcade's untouched");
+    }
+
+    /// One address for each arcade, of so many arcades.
+    #[test]
+    fn one_home_address_for_each_arcade() {
+        let t = setup();
+        let bk = || t.node.bk_peers.lock().unwrap().clone();
+        for port in 1..=500 {
+            note_bk(&t.node, "a", &format!("203.0.113.5:{port}"), port);
+        }
+        assert_eq!(bk().into_iter().collect::<Vec<_>>(), vec![("203.0.113.5:500".to_string(), 500)]);
+        // Two arcades at one address: it stays while one of them names it.
+        note_bk(&t.node, "b", "203.0.113.5:500", 501);
+        note_bk(&t.node, "a", "203.0.113.5:7", 502);
+        assert_eq!(bk().len(), 2);
+        for i in 0..BK_MAX * 2 {
+            note_bk(&t.node, &format!("c{i}"), &format!("198.51.100.1:{}", i + 1), 9);
+        }
+        assert!(bk().len() <= BK_MAX && t.node.bk_from.lock().unwrap().len() == BK_MAX);
     }
 
     /// The addresses an ask or a dropped link dials an arcade by: never port 0, a private address only when we saw it
