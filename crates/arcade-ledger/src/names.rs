@@ -166,8 +166,12 @@ impl OrdHook for NamesHook {
         let mut any = false;
         for (i, rule) in RULES.iter().enumerate() {
             if let Some(n) = normalise(rule, kind, &raw) {
-                any = true;
                 let key = win_key(c, i, &n);
+                // A name too long for a row is nobody's: no claim, on any arcade.
+                if key.len() > arcade_store::MAX_KEY {
+                    continue;
+                }
+                any = true;
                 if l.get(WIN, &key)?.is_none() {
                     let mut v = b.number.to_be_bytes().to_vec();
                     v.extend_from_slice(b.iid);

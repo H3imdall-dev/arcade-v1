@@ -487,6 +487,18 @@ fn install(node: &Node, c: &Candidate, force: bool) -> Result<(), String> {
                     let _ = node.app.event("update", &format!("{tag}: still sending after 30 minutes ({}); restarting anyway", left.join(", ")));
                 }
             }
+            // A block that couldn't be saved meanwhile: the new program is in place, and is started at a later look.
+            if let Err(why) = unsaved(force, crate::arcsvc::not_saved()) {
+                let line = format!("{tag} is in place, but not started: {why}");
+                let mut s = st().lock().unwrap();
+                s.holding.clear();
+                s.restart_by = None;
+                s.doing = "idle";
+                s.error = Some(line.clone());
+                drop(s);
+                let _ = node.app.event("update", &line);
+                return Err(line);
+            }
             let mut s = st().lock().unwrap();
             s.holding.clear();
             s.restart_by = None;
@@ -661,6 +673,15 @@ pub fn check() -> Result<(), String> {
     look().map(|_| ())
 }
 
+/// Why an update must not restart this arcade now: ARCADE blocks it holds only in memory would be lost. `force` goes
+/// ahead all the same (the update may be what puts it right).
+fn unsaved(force: bool, not_saved: Option<String>) -> Result<(), String> {
+    match not_saved {
+        Some(e) if !force => Err(format!("new ARCADE blocks can't be saved to this arcade's disk ({e}), and a restart would lose them. It is tried again once they are saved; update.now with force=true updates all the same")),
+        _ => Ok(()),
+    }
+}
+
 /// "Update now": install the newest release if it is newer (in the background).
 ///
 /// `force`: restart as soon as it is in place, without waiting for this arcade's sends and uploads to finish.
@@ -674,6 +695,7 @@ pub fn update_now(node: Arc<Node>, force: bool) -> Result<Value, String> {
     let Some(c) = look()? else {
         return Err(format!("{} is the newest release", version().unwrap_or("this")));
     };
+    unsaved(force, crate::arcsvc::not_saved())?;
     let n = node.clone();
     std::thread::Builder::new().name("update".into()).spawn(move || {
         let _ = install(&n, &c, force);
@@ -702,6 +724,10 @@ pub fn start(node: Arc<Node>) {
                 continue;
             }
             if let Ok(Some(c)) = look() {
+                if let Err(why) = unsaved(false, crate::arcsvc::not_saved()) {
+                    st().lock().unwrap().error = Some(format!("{} waits: {why}", c.tag));
+                    continue;
+                }
                 if install(&node, &c, false).is_ok() {
                     return;
                 }
@@ -799,6 +825,14 @@ mod tests {
     }
 
     use super::*;
+
+    /// Blocks held only in memory keep an update from restarting the arcade, unless its owner says so.
+    #[test]
+    fn an_update_waits_while_blocks_cant_be_saved() {
+        assert!(unsaved(false, None).is_ok() && unsaved(true, None).is_ok());
+        assert!(unsaved(false, Some("the disk is full".into())).unwrap_err().contains("the disk is full"));
+        assert!(unsaved(true, Some("the disk is full".into())).is_ok());
+    }
 
     /// ARCADE #26: a restart waits for this arcade's own sends and uploads, and never for ever.
     #[test]

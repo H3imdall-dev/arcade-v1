@@ -305,7 +305,12 @@ fn a_deploy_counts_from_the_holder_or_a_deploy_key_and_keys_go_for_good_when_the
     // A deploy key: only the holder adds one; with it `key` deploys; removed, it doesn't.
     let not_holder = c.json(eve, json!({"p": "deploy-key", "name": "frog.arcade", "key": c.addr(eve), "op": "add"}));
     let add = c.json(ann, json!({"p": "deploy-key", "name": "frog.arcade", "key": c.addr(key), "op": "add"}));
-    c.mine(&[not_holder, add]);
+    // A "key" far longer than any address adds nothing, and its block is kept like any other.
+    let long = c.json(ann, json!({"p": "deploy-key", "name": "frog.arcade", "key": "k".repeat(5000), "op": "add"}));
+    let long_rm = c.json(ann, json!({"p": "deploy-key", "name": "frog.arcade", "key": "k".repeat(5000), "op": "remove"}));
+    let at = c.height();
+    c.mine(&[not_holder, long, long_rm, add]);
+    assert_eq!(c.height(), at + 1);
     assert!(ins::may_deploy(&c.db, ch, "frog.arcade", &c.addr(key)) && !ins::may_deploy(&c.db, ch, "frog.arcade", &c.addr(eve)));
     let d2 = c.json(key, deploy(3));
     c.mine(&[d2.clone()]);

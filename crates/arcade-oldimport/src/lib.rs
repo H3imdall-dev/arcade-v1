@@ -502,9 +502,9 @@ pub fn import_ord_from(db: &ChainDb, blocks: &ChainDb, p: &ChainParams, path: &P
         let mut st = conn.prepare("SELECT owner, tick, overall, transferable FROM bal").map_err(e)?;
         let mut rows = st.query([]).map_err(e)?;
         while let Some(r) = rows.next().map_err(e)? {
-            let owner: String = r.get(0).map_err(e)?;
+            let owner: String = tokens::owner_name(&r.get::<_, String>(0).map_err(e)?).into_owned();
             let tick = r.get::<_, String>(1).map_err(e)?.to_lowercase();
-            if owner.len() > 255 || tick.len() > 255 {
+            if tick.len() > 255 {
                 continue; // as tokens.rs set_bal
             }
             let v = json!({"o": r.get::<_, String>(2).map_err(e)?, "t": r.get::<_, String>(3).map_err(e)?}).to_string().into_bytes();

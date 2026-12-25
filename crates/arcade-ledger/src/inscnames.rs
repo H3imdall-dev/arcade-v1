@@ -85,6 +85,8 @@ const TABLES: [&str; 10] = [CLAIM, NAME_OF, OWN, BORN, SITE, KEY, SUBS, LAUNCH, 
 pub const OLD: (&str, [&str; 7]) = ("inscnames.v1", ["sites.in1.claim", "sites.in1.own", "sites.in1.born", "sites.in1.site", "sites.in1.key", "sites.in1.launch", "sites.in1.mint"]);
 /// The most one piece of an INSC inscription holds (engine: capacity 7,646 − 18).
 pub const ONE_PIECE: u64 = 7_628;
+/// The longest text taken as an address (the longest forms are under 100 characters).
+const MAX_ADDRESS: usize = 128;
 
 /// The ARCADE chains (testnet while tried).
 pub fn runs_on(p: &ChainParams) -> bool {
@@ -391,7 +393,12 @@ fn born(l: &Logged, c: u16, h: u32, pos: usize, id: &str, creator: &str, ct: &st
             if !holds(&n)? {
                 return Ok(());
             }
-            let kk = k(c).bytes(n.as_bytes()).u8(0).bytes(key.trim().as_bytes()).done();
+            // A deploy key is an address: anything longer can never be a sender's, so it adds nothing.
+            let key = key.trim();
+            if key.len() > MAX_ADDRESS {
+                return Ok(());
+            }
+            let kk = k(c).bytes(n.as_bytes()).u8(0).bytes(key.as_bytes()).done();
             // A subname's key is dropped when its parent moves: the parent knows its subname from here on.
             if let Some(parent) = arcnames::parent_name(&n) {
                 l.put(SUBS, &k(c).bytes(parent.as_bytes()).u8(0).bytes(n[..n.len() - parent.len() - 1].as_bytes()).done(), b"")?;
