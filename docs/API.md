@@ -20,7 +20,8 @@ web port listens on 127.0.0.1. A non-loopback `--http-bind` is refused unless `-
 is also given, and startup then prints a warning. With that flag the operator can serve a website
 (`--site DIR`): visitors get the site's pages and inscription content (`/content/<id>`,
 `/inscription/<id>`), never the API, which still requires a loopback `Host`. A public website calls
-the API from its own server code.
+the API from its own server code. The site folder is public: even with the port on 127.0.0.1 only,
+a web page open on this computer may be able to read it, so keep drafts and private files out of it.
 
 **The other ports stay open, and they are not this API.** Mesh (TCP 8421) carries blocks and signed
 records between arcades: welcome records, code releases, ledger items. STUN (UDP 3478) answers binding

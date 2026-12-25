@@ -1292,16 +1292,33 @@ fn ord_content(node: &Node, id: &str) -> Option<(String, Vec<u8>)> {
     chains.into_iter().find_map(|p| arcade_ledger::ord::content(&node.chain, p, id).ok())
 }
 
-fn site_file(s: &mut TcpStream, dir: &PathBuf, path: &str, head: bool) {
-    let rel = path.trim_start_matches('/');
-    if rel.split('/').any(|p| p == ".." || p.starts_with('.')) {
-        return respond(s, "404 Not Found", "text/plain", &[], b"not found\n");
+/// The file of the site folder a request path names, None when it names none. Each part is a plain name: no dot names, and
+/// nothing Windows reads as another place (a drive, a share, a backslash, a stream) or another name (one that ends in a
+/// dot or a space), on any system. `inside` (Windows): the file found must also lie in the folder, under no dot name (a
+/// short name, GIT~1, is another name for one); elsewhere a link the operator put in the folder is followed.
+fn site_path(dir: &std::path::Path, path: &str, inside: bool) -> Option<PathBuf> {
+    let mut f = dir.to_path_buf();
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        if part.starts_with('.') || part.ends_with(['.', ' ']) || part.contains(['\\', ':']) || part.chars().any(char::is_control) {
+            return None;
+        }
+        f.push(part);
     }
-    let mut f = dir.join(if rel.is_empty() { "index.html" } else { rel });
     if f.is_dir() {
-        f = f.join("index.html");
+        f.push("index.html");
     }
-    let Ok(b) = std::fs::read(&f) else { return respond(s, "404 Not Found", "text/plain", &[], b"not found\n") };
+    if inside {
+        let (real, root) = (f.canonicalize().ok()?, dir.canonicalize().ok()?);
+        if real.strip_prefix(root).ok()?.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+            return None;
+        }
+    }
+    f.is_file().then_some(f)
+}
+
+fn site_file(s: &mut TcpStream, dir: &PathBuf, path: &str, head: bool) {
+    let found = site_path(dir, path, cfg!(windows)).and_then(|f| std::fs::read(&f).ok().map(|b| (f, b)));
+    let Some((f, b)) = found else { return respond(s, "404 Not Found", "text/plain", &[], b"not found\n") };
     let ct = match f.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "html" | "htm" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript",
@@ -2273,6 +2290,36 @@ pub(crate) mod tests {
         drop((held, other, here, net, net2));
         assert_eq!(slots.open.load(Ordering::SeqCst), 0);
         assert!(slots.per_ip.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_site_serves_its_own_folder_only() {
+        let base = std::env::temp_dir().join(format!("arcade-site-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let dir = base.join("site");
+        std::fs::create_dir_all(dir.join("css")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        for (f, b) in [("site/index.html", "home"), ("site/css/index.html", "css"), ("site/a b.txt", "ab"), ("site/.git/config", "no"), ("site/C:x.key", "no"), ("site/a~b.js", "js"),
+                       ("site/a\\b", "no"), ("secret.key", "no")] {
+            std::fs::write(base.join(f), b).unwrap();
+        }
+        let get = |p: &str, inside: bool| site_path(&dir, p, inside).and_then(|f| std::fs::read_to_string(f).ok());
+        for inside in [false, true] {
+            for (p, b) in [("/", "home"), ("", "home"), ("/index.html", "home"), ("//index.html", "home"), ("/css", "css"), ("/css/", "css"), ("/a b.txt", "ab"), ("/a~b.js", "js")] {
+                assert_eq!(get(p, inside).as_deref(), Some(b), "{p}");
+            }
+            for p in ["/C:x.key", "/C:/Windows/win.ini", "/c:.cookie", "/\\\\host\\share\\x", "/a\\b", "/x\\..\\..\\secret.key", "/../secret.key", "/css/../../secret.key", "/.git/config",
+                      "/index.html.", "/index.html ", "/index.html::$DATA", "/none", "/\\\\.\\pipe\\x"] {
+                assert_eq!(get(p, inside), None, "{p}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("secret.key"), dir.join("link")).unwrap();
+            std::os::unix::fs::symlink(dir.join(".git"), dir.join("GIT~1")).unwrap();
+            assert_eq!(get("/GIT~1/config", true), None, "another name for a dot folder");
+            assert_eq!((get("/link", false).as_deref(), get("/link", true)), (Some("no"), None), "the operator's own link; never where the file must lie inside");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
