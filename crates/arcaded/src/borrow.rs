@@ -1674,7 +1674,7 @@ fn disconnect(node: &Node, p: &ChainParams) -> Result<bool, String> {
 // ---------------- following a borrowed chain ----------------
 
 /// An installed chain ready to take over from its borrowed copy: caught up to within 10 blocks
-/// of the best height anyone tells us (headers, peers, lenders), and its address rows built.
+/// of the best height known ([`ready_top`]), and its address rows built.
 pub fn installed_ready(node: &Node, p: &ChainParams) -> bool {
     let run = node.extra.lock().unwrap().get(p.key).cloned();
     let Some(run) = run else { return false };
@@ -1683,24 +1683,28 @@ pub fn installed_ready(node: &Node, p: &ChainParams) -> bool {
     let best = node.chain.best_header(c).ok().flatten().and_then(|h| node.chain.header(c, &h).ok().flatten()).map(|r| r.height).unwrap_or(0);
     let told = run.peer_tip.load(Ordering::Relaxed);
     let lent = node.offers_for(p.key).iter().map(|o| o.3 as u32).max().unwrap_or(0);
-    let top = ready_top(best, told, lent);
+    let top = ready_top(best, told, lent, node.headers_old(c, OWN_COPY_DAYS));
     let addresses_ready = !node.chain.addresses_on(c).unwrap_or(true) || !node.chain.addresses_pending(c).unwrap_or(true);
     tip > 0 && tip + 10 >= top && addresses_ready
 }
 
+/// Days old an installed chain's best header may be with its own copy still standing whatever others say of the
+/// chain's height: an arcade that was off for a week, or a test chain that rested, catches up by headers it checks. A
+/// first install's headers are years old, and its chain is borrowed meanwhile.
+const OWN_COPY_DAYS: u64 = 14;
+
 /// The height an installed chain must be near to count as caught up: its best header (checked by
-/// proof of work), a lender's offer, and what P2P peers say in their version message. A peer's
-/// word costs nothing and `peer_tip` keeps the highest one until a restart, so once there are
-/// headers it counts only as far as the best header: one peer claiming a height 6,000 blocks past
-/// the real tip (seen on Bitcoin 2026-11-23) kept the chain "installing" for good, which held the
-/// install queue and made the chain's own copy look unready. Before any header, the word stands.
-fn ready_top(best: u32, told: u32, lent: u32) -> u32 {
-    let told = if best > 0 { told.min(best) } else { told };
-    best.max(told).max(lent)
+/// proof of work); what P2P peers say in their version message and what arcades offer only while that
+/// header is more than [`OWN_COPY_DAYS`] old, or missing. A word costs nothing and `peer_tip` keeps the highest one
+/// until a restart: one peer claiming a height 6,000 blocks past the real tip (seen on Bitcoin 2026-11-23)
+/// kept the chain "installing" for good, and one arcade's offer would have the chain borrowed, its own
+/// checked copy set aside for a lender's.
+fn ready_top(best: u32, told: u32, lent: u32, old: bool) -> u32 {
+    arcade_chaindb::sync::top_of(best, told.max(lent), old)
 }
 
-/// How far the home chain is behind the best height anyone tells us (headers, arcades on the
-/// mesh, lenders), and whether its address rows are built.
+/// How far the home chain is behind the best height known ([`ready_top`]: headers; arcades on the
+/// mesh and lenders while those are old), and whether its address rows are built.
 pub(crate) fn home_lag(node: &Node) -> (u32, bool) {
     let p = node.params;
     let c = p.chain_no;
@@ -1709,7 +1713,7 @@ pub(crate) fn home_lag(node: &Node) -> (u32, bool) {
     let mesh = node.mesh_tips.lock().unwrap().values().map(|t| t.height as u32).max().unwrap_or(0);
     let bk = node.bk_peers.lock().unwrap().values().map(|h| *h as u32).max().unwrap_or(0);
     let lent = node.offers_for(p.key).iter().map(|o| o.3 as u32).max().unwrap_or(0);
-    let top = best.max(mesh).max(bk).max(lent);
+    let top = ready_top(best, mesh.max(bk), lent, node.headers_old(c, OWN_COPY_DAYS));
     let addresses_ready = !node.chain.addresses_on(c).unwrap_or(true) || !node.chain.addresses_pending(c).unwrap_or(true);
     (top.saturating_sub(tip), addresses_ready)
 }
@@ -3836,15 +3840,16 @@ mod tests {
     use super::ready_top;
 
     #[test]
-    fn a_peers_word_counts_only_as_far_as_the_headers() {
-        // A lying peer (983,224) with headers to 977,200: the headers decide.
-        assert_eq!(ready_top(977_200, 983_224, 0), 977_200);
-        // A lender's offer still counts in full.
-        assert_eq!(ready_top(977_200, 983_224, 977_205), 977_205);
-        // A peer behind the headers changes nothing.
-        assert_eq!(ready_top(977_200, 977_100, 0), 977_200);
-        // No headers yet: the peer's word is all there is.
-        assert_eq!(ready_top(0, 500_000, 0), 500_000);
+    fn a_word_counts_only_while_the_headers_are_long_old() {
+        // Headers of these days to 977,200: neither a lying peer nor an arcade's offer moves the line.
+        assert_eq!(ready_top(977_200, 983_224, 0, false), 977_200);
+        assert_eq!(ready_top(977_200, 0, 4_000_000_000, false), 977_200);
+        assert_eq!(ready_top(977_200, 977_100, 977_205, false), 977_200);
+        // Headers of last month: the copy may be behind, and the highest word says how far.
+        assert_eq!(ready_top(977_200, 978_300, 978_301, true), 978_301);
+        assert_eq!(ready_top(977_200, 900_000, 0, true), 977_200);
+        // No headers yet: a word is all there is.
+        assert_eq!(ready_top(0, 500_000, 0, false), 500_000);
     }
 
     /// Borrowed = installed, batch 7: the spender of one output, as explorer.tx answers name it (each once; another
