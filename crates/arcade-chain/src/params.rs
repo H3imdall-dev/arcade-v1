@@ -513,6 +513,23 @@ pub fn check_auxpow_proof(params: &ChainParams, h: &Header, id: Hash256, a: &cra
     Ok(())
 }
 
+/// The merged-mining proof a block's copy carries, on a chain whose block rules count its bytes: the block's id doesn't
+/// cover it, so a copy may come with another than the header had. One that fails is a damaged copy, not a block that
+/// breaks the rules.
+pub fn check_copy_auxpow(params: &ChainParams, b: &crate::block::Block, height: u32) -> Result<(), String> {
+    match &b.auxpow {
+        Some(a) if params.block_rules.is_some_and(|r| r.enforced) => {
+            // A coinbase's witness is one 32-byte value; the proof doesn't cover it, so more is something added to the copy.
+            let added = |i: &crate::tx::TxIn| i.witness.len() > 1 || i.witness.iter().any(|w| w.len() != 32);
+            if a.coinbase.inputs.iter().any(added) {
+                return Err("its merged-mining proof carries bytes that are no part of it".into());
+            }
+            check_auxpow_proof(params, &b.header, b.hash(), a, height)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Settle a [`PowCheck::NeedsBlock`] header with its block: a proof-of-stake block (second
 /// transaction is a coinstake) passes as not checkable; anything else must meet its PoW.
 pub fn check_block_work(params: &ChainParams, b: &crate::block::Block, height: u32)
@@ -2063,6 +2080,28 @@ mod tests {
         assert!(aux.check(id, 98, false).is_err(), "under 98 the index doesn't match");
         assert!(aux.check(id, 1, false).is_ok());
         check_auxpow_proof(p, &e.header, id, aux, 7_856_101).unwrap();
+    }
+
+    #[test]
+    fn a_copy_s_own_auxpow_is_checked_where_its_size_counts() {
+        let p = by_key("dogetest").unwrap();
+        let raw = hex::decode(include_str!("../testdata/dogetest-7856101.hex").trim()).unwrap();
+        let e = crate::p2p::parse_headers(&[&[1u8][..], &raw].concat(), &p.format).unwrap().remove(0);
+        let ruled = ChainParams { block_rules: by_key("pep").unwrap().block_rules, ..p.clone() };
+        assert!(ruled.block_rules.is_some_and(|r| r.enforced));
+        let mut b = crate::block::Block { id: e.header.hash(), header: e.header, auxpow: e.auxpow.clone(), txs: Vec::new(), sig: None, extra: Vec::new() };
+        check_copy_auxpow(&ruled, &b, 7_856_101).unwrap();
+        // A witness of any size leaves the parent coinbase's id, and so the proof, as it was.
+        for (witness, fine) in [(vec![vec![0; 32]], true), (vec![vec![0; 4_000_000]], false), (vec![vec![0; 32]; 2], false)] {
+            b.auxpow.as_mut().unwrap().coinbase.inputs[0].witness = witness;
+            assert_eq!(check_copy_auxpow(&ruled, &b, 7_856_101).is_ok(), fine);
+        }
+        b.auxpow.as_mut().unwrap().coinbase.inputs[0].witness.clear();
+        // Another parent coinbase under the same block id.
+        let a = b.auxpow.as_mut().unwrap();
+        a.coinbase.txid = Hash256([5; 32]);
+        assert!(check_copy_auxpow(&ruled, &b, 7_856_101).is_err());
+        assert!(check_copy_auxpow(p, &b, 7_856_101).is_ok(), "its size counts for nothing there");
     }
 
     #[test]

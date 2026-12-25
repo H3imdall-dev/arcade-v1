@@ -19,8 +19,7 @@ use arcade_arc::sloth::DATA_LEAF;
 use arcade_chain::Hash256;
 use arcade_mesh::link::{Frame, Link, LinkError};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -30,18 +29,39 @@ pub const HASHES_PER_PAGE: u64 = 1_900;
 pub const LEAVES_PER_RUN: u64 = 500;
 /// How long an ask waits for its answer.
 const WAIT: Duration = Duration::from_secs(30);
+/// How long an ask waits for its peer's link to take it: after that the peer isn't linked here now.
+const TAKE: Duration = Duration::from_secs(10);
+/// How long a listing nobody hands out waits before its holders are asked again.
+const ASK_AGAIN: Duration = Duration::from_secs(3600);
 
-static NEXT: AtomicU64 = AtomicU64::new(1);
 /// Asks waiting to go out on each peer's link.
 static OUTBOX: Mutex<Option<HashMap<String, VecDeque<Value>>>> = Mutex::new(None);
-/// Answers come in: ask id -> (head, blob).
-static INBOX: Mutex<Option<HashMap<u64, (Value, Vec<u8>)>>> = Mutex::new(None);
+/// The asks waited for now: (the peer asked, ask id) -> its answer (head, blob) once it came. Nothing else is taken in.
+static PENDING: Mutex<BTreeMap<(String, u64), Option<(Value, Vec<u8>)>>> = Mutex::new(BTreeMap::new());
 /// Segments checked against our own root: right, or dealt with.
 static CHECKED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
 /// Challenges this arcade couldn't answer (said once).
 static UNANSWERED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
-/// Merge-mined segments left undemanded (logged once each).
-static NOT_DEMANDED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
+/// Listed segments of blocks that aren't the ones made here and that no holder hands out: this arcade can't tell more.
+static UNSERVED: Mutex<BTreeMap<Hash, Unserved>> = Mutex::new(BTreeMap::new());
+
+struct Unserved {
+    chain: &'static str,
+    first: u64,
+    last: u64,
+    poster: block::Key,
+    merge_mined: bool,
+    /// When its holders were last asked.
+    asked: Instant,
+}
+
+/// arc.unserved: the listings of [`UNSERVED`] that still stand.
+pub fn unserved(listed: impl Fn(&Hash) -> bool) -> serde_json::Value {
+    let mut g = UNSERVED.lock().unwrap();
+    g.retain(|id, _| listed(id));
+    json!({"segments": g.iter().map(|(id, u)| json!({"segment": hex::encode(id), "chain": u.chain, "first": u.first, "last": u.last,
+                                                      "poster": hex::encode(u.poster), "merge_mined": u.merge_mined})).collect::<Vec<_>>()})
+}
 
 // ---------------- the mesh ----------------
 
@@ -54,14 +74,11 @@ pub fn tick(link: &mut Link, frame: impl Fn(&str, Value) -> Frame) -> Result<(),
     Ok(())
 }
 
-/// An answer to one of our asks.
-pub fn on_answer(head: &Value, blob: &[u8]) {
-    if let Some(id) = head["id"].as_u64() {
-        let mut inbox = INBOX.lock().unwrap();
-        let m = inbox.get_or_insert_with(HashMap::new);
-        if m.len() < 64 {
-            m.insert(id, (head.clone(), blob.to_vec()));
-        }
+/// An answer from `peer`: kept when it is the first to an ask of that peer still waited for.
+pub fn on_answer(peer: &str, head: &Value, blob: &[u8]) {
+    let Some(id) = head["id"].as_u64() else { return };
+    if let Some(a) = PENDING.lock().unwrap().get_mut(&(peer.to_string(), id)).filter(|a| a.is_none()) {
+        *a = Some((head.clone(), blob.to_vec()));
     }
 }
 
@@ -102,19 +119,35 @@ pub fn serve(node: &Node, net: &Net, link: &mut Link, head: &Value, frame: impl 
     }
 }
 
-/// Ask `peer` and wait for the answer.
-fn ask(peer: &str, mut req: Value) -> Option<(Value, Vec<u8>)> {
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+/// Ask `peer` and wait for the answer. An ask given up on leaves nothing behind: not in the peer's queue, and an answer
+/// that comes later isn't taken in.
+fn ask(peer: &str, req: Value) -> Option<(Value, Vec<u8>)> {
+    ask_within(peer, req, TAKE, WAIT)
+}
+
+fn ask_within(peer: &str, mut req: Value, take: Duration, wait: Duration) -> Option<(Value, Vec<u8>)> {
+    let id = u64::from_le_bytes(arcade_mesh::random::bytes());
     req["id"] = json!(id);
+    let key = (peer.to_string(), id);
+    PENDING.lock().unwrap().insert(key.clone(), None);
     OUTBOX.lock().unwrap().get_or_insert_with(HashMap::new).entry(peer.to_string()).or_default().push_back(req);
+    let queued = || OUTBOX.lock().unwrap().as_ref().and_then(|o| o.get(peer)).is_some_and(|q| q.iter().any(|r| r["id"] == id));
     let t0 = Instant::now();
-    while t0.elapsed() < WAIT {
-        std::thread::sleep(Duration::from_millis(200));
-        if let Some(a) = INBOX.lock().unwrap().get_or_insert_with(HashMap::new).remove(&id) {
-            return Some(a);
+    while t0.elapsed() < wait {
+        std::thread::sleep(Duration::from_millis(200).min(wait));
+        if PENDING.lock().unwrap().get(&key).is_some_and(|a| a.is_some()) || (t0.elapsed() >= take && queued()) {
+            break;
         }
     }
-    None
+    if let Some(o) = OUTBOX.lock().unwrap().as_mut() {
+        if let Some(q) = o.get_mut(peer) {
+            q.retain(|r| r["id"] != id);
+            if q.is_empty() {
+                o.remove(peer);
+            }
+        }
+    }
+    PENDING.lock().unwrap().remove(&key).flatten()
 }
 
 /// A run of `count` leaves from `first` of segment `seg`, from `peer`, checked against the segment's root.
@@ -191,6 +224,7 @@ fn watch(node: &Node) -> Result<(), String> {
     let Some(svc) = crate::arcsvc::svc() else { return Ok(()) };
     let net = svc.net();
     let reg = svc.registry();
+    let _ = unserved(|id| reg.catalog().get(id).is_some()); // the ones gone since are forgotten
     for p in crate::arcseg::kept(node, &net, svc.next_height()) {
         if crate::arcsvc::runs(p) || crate::borrow::is_borrowed(p.key) {
             continue;
@@ -204,6 +238,9 @@ fn watch(node: &Node) -> Result<(), String> {
             let Some((bytes, root)) = crate::arcseg::root_of(node, p, segment::FAMILY_COINS, first, last) else { continue };
             if (bytes, root) == (l.entry.bytes, l.entry.root) {
                 CHECKED.lock().unwrap().insert(l.id);
+                continue;
+            }
+            if oversized(p, &l.entry, &l.id, bytes) {
                 continue;
             }
             if crate::sealflow::mismatch(&format!("{} coins {first}", p.key)) {
@@ -235,6 +272,9 @@ fn watch(node: &Node) -> Result<(), String> {
             if (bytes, root) == (l.entry.bytes, l.entry.root) {
                 continue;
             }
+            if oversized(p, &l.entry, &l.id, bytes) {
+                continue;
+            }
             if crate::sealflow::mismatch(&format!("{} ord {first}", p.key)) {
                 eprintln!("arc: the listed {} ord segment {first}..={last} isn't the one this arcade makes: looking for the proof", p.name);
             }
@@ -253,7 +293,7 @@ fn watch(node: &Node) -> Result<(), String> {
         }
         for (first, last, l) in reg.catalog().spans(p.key, segment::FAMILY_BLOCKS) {
             let Some(l) = l else { continue };
-            if CHECKED.lock().unwrap().contains(&l.id) {
+            if CHECKED.lock().unwrap().contains(&l.id) || UNSERVED.lock().unwrap().get(&l.id).is_some_and(|u| u.asked.elapsed() < ASK_AGAIN) {
                 continue;
             }
             // Each listing judged in its own form: a merge-mined chain's blocks listed from rules version 10 are
@@ -280,6 +320,9 @@ fn watch(node: &Node) -> Result<(), String> {
                     }
                 }
                 CHECKED.lock().unwrap().insert(l.id);
+                continue;
+            }
+            if oversized(p, &l.entry, &l.id, bytes) {
                 continue;
             }
             if crate::sealflow::mismatch(&format!("{} blocks {first}", p.key)) {
@@ -311,22 +354,19 @@ fn watch(node: &Node) -> Result<(), String> {
                     Err(why) => eprintln!("arc: {} blocks {first}..={last}: the listed form not taken: {why}", p.name),
                 }
             }
-            // On a merge-mined chain one block can carry different, equally valid AuxPoW (its hash is the same), so a
-            // root that differs from ours isn't a sign of a bad segment until the leaves show it; and an answered
-            // demand silences this arcade for an audit period (ARCADE #11: the JB20B, for Flopcoin 539930). Ask the
-            // holders again next round instead of demanding.
-            if !reachable && p.format.auxpow {
-                if NOT_DEMANDED.lock().unwrap().insert(l.id) {
-                    eprintln!("arc: no holder of the listed {} segment {first}..={last} hands out its leaves; merge-mined, so not demanding them (AuxPoW may differ): asking again later", p.name);
+            // Nobody hands it out, so nothing shows whether it is bad. Its leaves aren't demanded on the chain by itself:
+            // whoever holds the data can answer, which leaves the listing as it was and costs the arcade that asked its
+            // draw weight for an audit period, and every arcade here would ask. It is listed for the operator
+            // (arc.unserved), who can (arc.reveal), and asked for again after ASK_AGAIN. (On a merge-mined chain a root that
+            // differs from ours may also be other, equally valid AuxPoW: ARCADE #11, the JB20B, for Flopcoin 539930.)
+            if !reachable {
+                let new = UNSERVED.lock().unwrap().insert(l.id, Unserved { chain: p.key, first, last, poster: l.entry.poster, merge_mined: p.format.auxpow, asked: Instant::now() }).is_none();
+                if new {
+                    eprintln!("arc: no holder of the listed {} segment {first}..={last} hands out its leaves: asking again later (arc.unserved lists such ones)", p.name);
                 }
                 continue;
             }
-            if !reachable {
-                eprintln!("arc: no holder of the listed {} segment {first}..={last} hands out its leaves: demanding them on the chain", p.name);
-                let _ = demand(node, &net, &l.id, 0, 16);
-                CHECKED.lock().unwrap().insert(l.id);
-                continue;
-            }
+            UNSERVED.lock().unwrap().remove(&l.id);
             for peer in holders {
                 match investigate(node, p, &l.entry, &l.id, &peer, kind) {
                     Some(proof) => {
@@ -370,9 +410,16 @@ struct Differing {
     ours: Vec<u8>,
 }
 
-fn differing_record(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, peer: &str, family: u8) -> Option<Differing> {
+/// The leaf hashes of a listed segment from `peer`, page by page: only of one near the size ours has here (`kind`: the
+/// form its units are made in), since the size it was listed with is its poster's word.
+fn their_hashes(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, peer: &str, kind: u8) -> Option<Vec<Hash>> {
+    let (ours, _) = crate::arcseg::root_of(node, p, kind, e.first, e.last)?;
+    if !near_size(e.bytes, ours) {
+        eprintln!("arc: the listed {} segment {}..={} says {} bytes where ours has {ours}: not fetched", p.name, e.first, e.last, e.bytes);
+        return None;
+    }
     let n = e.bytes.div_ceil(DATA_LEAF as u64);
-    let mut theirs: Vec<Hash> = Vec::with_capacity(n as usize);
+    let mut theirs: Vec<Hash> = Vec::new();
     while (theirs.len() as u64) < n {
         let (_, blob) = ask(peer, json!({"seg": hex::encode(seg), "kind": "h", "first": theirs.len(), "count": HASHES_PER_PAGE}))?;
         if blob.is_empty() || blob.len() % 32 != 0 {
@@ -380,6 +427,38 @@ fn differing_record(node: &Node, p: &arcade_chain::params::ChainParams, e: &bloc
         }
         theirs.extend(blob.chunks_exact(32).map(|c| <Hash>::try_from(c).expect("32 bytes")));
     }
+    Some(theirs)
+}
+
+/// Whether a listing is far bigger than the segment made here (`ours` bytes): not fetched to be compared, and never
+/// attested here (its root isn't ours). Its leaves aren't demanded on the chain either (see [`watch`]).
+fn oversized(p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, ours: u64) -> bool {
+    if near_size(e.bytes, ours) {
+        return false;
+    }
+    if CHECKED.lock().unwrap().insert(*seg) {
+        eprintln!("arc: the listed {} segment {}..={} says {} bytes where ours has {ours}: not the one this arcade makes, and too big to compare", p.name, e.first, e.last, e.bytes);
+    }
+    true
+}
+
+/// Whether a listed size is one worth comparing with ours: at most twice as much, and some.
+fn near_size(listed: u64, ours: u64) -> bool {
+    listed <= ours.saturating_mul(2).saturating_add(MAX_BODY)
+}
+
+/// The most bytes one block of a segment is fetched for.
+const MAX_BODY: u64 = 64 << 20;
+
+/// The bytes of a unit from `start` to `end` of a segment whose units end at `units_end`, as its own table says: None
+/// when they can't be a unit's (that table is its poster's word, too).
+fn unit_span(start: u64, end: u64, units_end: u64, least: u64) -> Option<u64> {
+    let n = end.checked_sub(start)?;
+    (end <= units_end && (least..=MAX_BODY).contains(&n)).then_some(n)
+}
+
+fn differing_record(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, peer: &str, family: u8) -> Option<Differing> {
+    let theirs = their_hashes(node, p, e, seg, peer, family)?;
     if merkle::root(&theirs).ok()? != e.root {
         return None;
     }
@@ -402,7 +481,7 @@ fn differing_record(node: &Node, p: &arcade_chain::params::ChainParams, e: &bloc
     let start = row_run.row(rows_at)?;
     let end = if height == e.last { data_bytes } else { row_run.row(rows_at + segment::ROW)? };
     let most = (block::MAX_COINS_PROOF_LEAVES as u64 - 2) * DATA_LEAF as u64;
-    let take = (end - start).min(most);
+    let take = unit_span(start, end, data_bytes, 1)?.min(most);
     let rec_run = bytes_from(peer, seg, &e.root, e.bytes, start, take)?;
     let theirs_rec = rec_run.bytes(start, take)?;
     Some(Differing { height, row_run, start, theirs: theirs_rec, ours: ours_by_h[(height - e.first) as usize].clone() })
@@ -592,6 +671,9 @@ fn adopt_listed(node: &Node, net: &arcade_arc::params::Net, p: &'static arcade_c
     if crate::arcseal::sealing().is_some() {
         return Err("a segment is being sealed: next round".into());
     }
+    if !near_size(e.bytes, ours.leaves.saturating_mul(DATA_LEAF as u64)) {
+        return Err(format!("it is listed as {} bytes, far more than ours", e.bytes));
+    }
     let data = listed_bytes(e, seg, holders)?;
     let count = e.last - e.first + 1;
     let block_bytes = e.bytes.checked_sub(segment::table_bytes(count)).ok_or("a listed segment smaller than its table")?;
@@ -679,15 +761,7 @@ fn reseal_canonical(node: &Node, net: &arcade_arc::params::Net, reg: &arcade_arc
 
 fn investigate(node: &Node, p: &arcade_chain::params::ChainParams, e: &arcade_arc::block::CatalogEntry, seg: &Hash, peer: &str, kind: u8) -> Option<BadHeader> {
     // Their leaf hashes, page by page, and ours: where they first differ.
-    let n = e.bytes.div_ceil(DATA_LEAF as u64);
-    let mut theirs: Vec<Hash> = Vec::with_capacity(n as usize);
-    while (theirs.len() as u64) < n {
-        let (_, blob) = ask(peer, json!({"seg": hex::encode(seg), "kind": "h", "first": theirs.len(), "count": HASHES_PER_PAGE}))?;
-        if blob.is_empty() || blob.len() % 32 != 0 {
-            return None;
-        }
-        theirs.extend(blob.chunks_exact(32).map(|c| <Hash>::try_from(c).expect("32 bytes")));
-    }
+    let theirs = their_hashes(node, p, e, seg, peer, kind)?;
     if merkle::root(&theirs).ok()? != e.root {
         return None; // not this segment's leaves
     }
@@ -727,7 +801,11 @@ fn challenge(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::Cata
     let start = row.row(rows_at)?;
     let end = if height == e.last { block_bytes } else { row.row(rows_at + segment::ROW)? };
     // Their block, fetched a run at a time.
-    let mut body = Vec::with_capacity((end - start) as usize);
+    if unit_span(start, end, block_bytes, 80).is_none() {
+        eprintln!("arc: {} block {height} in the listed segment is said to be at {start}..{end} of {block_bytes}: not fetched", p.name);
+        return None;
+    }
+    let mut body = Vec::new();
     let mut at = start;
     while at < end {
         let len = (end - at).min(LEAVES_PER_RUN * DATA_LEAF as u64 - DATA_LEAF as u64);
@@ -868,6 +946,62 @@ pub fn merkle_path(ids: &[Hash256], mut i: usize) -> Vec<Hash> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sizes and places a listing claims are held against ours before anything is fetched for them.
+    #[test]
+    fn claimed_sizes_are_bounded() {
+        assert!(near_size(1_000, 1_000) && near_size(3 << 30, 2 << 30));
+        assert!(!near_size(1 << 60, 2 << 30) && !near_size(u64::MAX, 2 << 30) && !near_size(1 << 40, 0));
+        assert_eq!(unit_span(100, 400, 1_000, 80), Some(300));
+        assert_eq!(unit_span(100, 100 + (1 << 62), u64::MAX, 80), None);
+        assert_eq!(unit_span(100, 1_001, 1_000, 80), None, "past the units");
+        assert_eq!(unit_span(400, 100, 1_000, 80), None, "backwards");
+        assert_eq!(unit_span(100, 150, 1_000, 80), None, "no room for a header");
+    }
+
+    /// A listing nobody hands out is kept for the operator until it goes from the catalog.
+    #[test]
+    fn unserved_listings_are_shown_while_they_stand() {
+        let of = |n: u8| Unserved { chain: "doge", first: n as u64, last: n as u64 + 9, poster: [3; 32], merge_mined: true, asked: Instant::now() };
+        for n in [201u8, 202] {
+            UNSERVED.lock().unwrap().insert([n; 32], of(n));
+        }
+        let ids = |v: serde_json::Value| v["segments"].as_array().unwrap().iter().map(|x| x["first"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(ids(unserved(|_| true)), vec![201, 202]);
+        assert_eq!(ids(unserved(|id| id[0] == 202)), vec![202]);
+        assert_eq!(ids(unserved(|_| false)), Vec::<u64>::new());
+    }
+
+    /// Only the peer asked answers an ask, once, and only while it is waited for: anything else is left out, however
+    /// much of it comes, and an ask given up on leaves nothing behind.
+    #[test]
+    fn only_asked_for_answers_are_taken_in() {
+        let ms = Duration::from_millis;
+        let mine = || PENDING.lock().unwrap().keys().filter(|k| k.0.starts_with("fraud-test-")).count();
+        for id in 0..500u64 {
+            on_answer("fraud-test-a", &json!({"id": id}), b"junk");
+        }
+        assert_eq!(mine(), 0);
+        let asked = std::thread::spawn(move || ask_within("fraud-test-a", json!({"kind": "h"}), ms(5_000), ms(5_000)));
+        let id = loop {
+            let id = OUTBOX.lock().unwrap().as_ref().and_then(|o| o.get("fraud-test-a")).and_then(|q| q.front()).and_then(|r| r["id"].as_u64());
+            match id {
+                Some(id) => break id,
+                None => std::thread::sleep(ms(5)),
+            }
+        };
+        on_answer("fraud-test-b", &json!({"id": id}), b"another peer's");
+        on_answer("fraud-test-a", &json!({"id": id ^ 1}), b"another ask's");
+        on_answer("fraud-test-a", &json!({"id": id}), b"the answer");
+        on_answer("fraud-test-a", &json!({"id": id}), b"a second one");
+        assert_eq!(asked.join().unwrap().map(|a| a.1), Some(b"the answer".to_vec()));
+        // Nobody's link takes it: given up early, and gone from the queue.
+        let t0 = Instant::now();
+        assert!(ask_within("fraud-test-c", json!({"kind": "h"}), ms(50), ms(60_000)).is_none());
+        assert!(t0.elapsed() < ms(30_000));
+        assert_eq!(mine(), 0);
+        assert!(!OUTBOX.lock().unwrap().as_ref().unwrap().keys().any(|k| k.starts_with("fraud-test-")));
+    }
 
     #[test]
     fn the_block_holding_a_byte_is_found_by_the_table() {

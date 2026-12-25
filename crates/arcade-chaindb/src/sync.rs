@@ -462,6 +462,11 @@ impl<'a> Syncer<'a> {
                 // What follows is about the copy, not the block: a copy that fails is damaged
                 // (BadBlock, fetched again from another source), never marked invalid. Its bytes
                 // are stored once and never replaced, so a wrong copy kept here would stay.
+                // Its merged-mining proof isn't covered by the block's id, and counts for the block's size.
+                if b.auxpow.is_some() {
+                    let height = db.header(params.chain_no, &b.hash()).ok().flatten().map_or(u32::MAX, |r| r.height);
+                    arcade_chain::params::check_copy_auxpow(params, &b, height).map_err(|why| SyncError::BadBlock { hash: b.hash(), why })?;
+                }
                 // Bytes the merkle root doesn't cover: only Litecoin's MWEB block may follow.
                 if !b.extra.is_empty() && !format.mweb {
                     return Err(SyncError::BadBlock { hash: b.hash(), why: format!("{} bytes after its transactions", b.extra.len()) });

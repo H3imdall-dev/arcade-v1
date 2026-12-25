@@ -794,8 +794,10 @@ be challenged or answered (the mesh's frame).
 time): up to 64 kB of a listed segment's leaves, any family. Any holder answers within `REVEAL_WINDOW` = 100 blocks with
 `Item::RevealAnswer` (tag 0x12): those leaves with their path to the root. Unanswered, the segment leaves the catalog
 with its replicas; answered, the demander has no draw weight for an audit period. Holders answer from their sealed
-copy by themselves; an arcade demands by itself when no holder of a segment whose root isn't its own hands out its
-leaves, and by hand with `arc.reveal {segment, first?, count?}`.
+copy by themselves. An arcade demands only by hand, with `arc.reveal {segment, first?, count?}`: `arc.unserved` lists the
+segments whose root isn't its own and whose leaves no holder hands out. (Until 2026-12-24 it demanded those by itself.
+Whoever holds the data can answer, which leaves the listing as it was and takes the draw weight of each arcade that
+asked; and nothing here compares the leaves an answer shows with this arcade's own yet.)
 
 **Serving checks that can reach the owner (2026-11-14):** on the restarted testnet every check ever made said "not
 served": the checker only dialed the address the owner offers its chain at, and most owners sit behind a NAT (one offers its

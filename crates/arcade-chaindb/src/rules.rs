@@ -119,7 +119,9 @@ pub fn check_info(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<S
     if let Some(br) = &br {
         // Litecoin's MWEB part (after the transactions) counts toward neither size nor weight.
         let extra = if params.format.mweb { 0 } else { blk.extra.len() };
-        let around = 80 + blk.auxpow.as_ref().map_or(0, |a| a.raw.len()) + varint_len(blk.txs.len() as u64)
+        // The merged-mining proof's own coinbase counts without its witness: that is no part of the block's id nor of the
+        // proof, so what a copy brings there can't make the block one that breaks the rules.
+        let around = 80 + blk.auxpow.as_ref().map_or(0, |a| a.raw.len() - a.coinbase.raw.len() + stripped(&a.coinbase)) + varint_len(blk.txs.len() as u64)
             + blk.sig.as_ref().map_or(0, |g| varint_len(g.len() as u64) + g.len()) + extra;
         let size = around + blk.txs.iter().map(stripped).sum::<usize>();
         if blk.txs.len() > br.max_block_size || size > br.max_block_size {

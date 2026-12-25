@@ -45,6 +45,8 @@ struct State {
     proofs: HashMap<u64, TimeProof>,
     /// Frames already taken in (by what they say), so each is passed on once.
     seen: HashSet<Vec<u8>>,
+    /// Arcades that sent a proof for the tip that didn't hold: no more of theirs are checked for it.
+    bad: HashSet<String>,
     /// Frames to pass on, numbered; each link is sent the ones after the last it got.
     out: VecDeque<(u64, Frame)>,
     next: u64,
@@ -131,6 +133,7 @@ fn reset_for(st: &mut State, tip: Hash256) {
         st.likely_heard = false;
         st.proofs.clear();
         st.seen.clear();
+        st.bad.clear();
         st.out.clear();
     }
 }
@@ -299,7 +302,7 @@ pub fn on_cand(f: &Frame) {
 }
 
 /// A `tp` frame: a proof for a candidate's count on the tip, checked, kept, passed on.
-pub fn on_tp(f: &Frame) {
+pub fn on_tp(peer: &str, f: &Frame) {
     let Some(svc) = arcsvc::svc() else { return };
     let (Some(tip), Some(steps), Some(ol)) = (block_id(&f.head["prev"]), f.head["steps"].as_u64(), f.head["ol"].as_u64()) else { return };
     let ol = ol as usize;
@@ -310,16 +313,23 @@ pub fn on_tp(f: &Frame) {
     {
         // Only for a count some candidate needs, once: a proof costs its maker real time, its check costs ours.
         let st = ST.lock().unwrap();
-        if st.tip != Some(tip) || st.seen.contains(&key) || !st.cands.iter().any(|c| c.steps == steps) {
+        if st.tip != Some(tip) || st.bad.contains(peer) || st.seen.contains(&key) || !st.cands.iter().any(|c| c.steps == steps) {
             return;
         }
     }
     let proof = TimeProof { output: f.blob[..ol].to_vec(), proof: f.blob[ol..].to_vec() };
-    let good = svc.with_chain(|c| {
+    let Some((clock, challenge, most)) = svc.with_chain(|c| {
         let t = c.tip();
-        t.id == tip && c.proofs().verify_pot(&time::block_challenge(c.net(), &tip), steps, &proof, params::pot_runs(c.net(), t.height + 1))
-    });
-    if !good {
+        (t.id == tip).then(|| (*c.proofs(), time::block_challenge(c.net(), &tip), params::pot_runs(c.net(), t.height + 1)))
+    }) else {
+        return;
+    };
+    // Checked without the chain's lock, and one failure is the last heard from that arcade for this tip.
+    if !clock.verify_pot(&challenge, steps, &proof, most) {
+        let mut st = ST.lock().unwrap();
+        if st.tip == Some(tip) {
+            st.bad.insert(peer.to_string());
+        }
         return;
     }
     let mut st = ST.lock().unwrap();

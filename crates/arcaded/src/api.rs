@@ -1569,6 +1569,11 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "arc.segment_root" => crate::arcsvc::segment_root(node, req),
         "arc.seal" => crate::arcsvc::seal(&node.self_arc(), req),
         "arc.replicas" => crate::arcsvc::replicas(node),
+        "arc.unserved" => {
+            let svc = crate::arcsvc::svc().ok_or("the ARCADE chain isn't running here")?;
+            let reg = svc.registry();
+            Ok(crate::arcfraud::unserved(|id| reg.catalog().get(id).is_some()))
+        }
         // A reveal demand by hand (§2.4): the holders of a listed segment must show its leaves on the chain.
         "arc.reveal" => {
             let svc = crate::arcsvc::svc().ok_or("the ARCADE chain isn't running here")?;
