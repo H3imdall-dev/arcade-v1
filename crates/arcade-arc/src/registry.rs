@@ -155,8 +155,6 @@ pub fn coins_entry(run: &crate::segment::Run, start: u64, k: u32) -> Option<Coin
 
 /// How deep a source block must be before a fraud proof about it is judged.
 pub const FRAUD_DEPTH: u64 = 100;
-/// Blocks an arcade's turn to demand a segment's leaves by itself lasts ([`Registry::demands_next`]).
-const DEMAND_TURN: u64 = 10;
 
 /// The sources a registry judges fraud proofs with (none: every proof waits).
 #[derive(Clone, Default)]
@@ -1811,70 +1809,6 @@ impl Registry {
         self.demands.iter().filter(|(_, d)| d.segment == *segment).map(|(id, d)| (*id, d.first, d.count)).collect()
     }
 
-    /// A key's draw weight but for a silence, which passes (0 when punished, which doesn't).
-    fn lasting_weight(&self, key: &Key) -> u64 {
-        if self.punished.contains(key) {
-            return 0;
-        }
-        self.genesis.get(key).map_or(0, |x| x.0) + self.owner_draw_weight(key)
-    }
-
-    /// The arcades whose turn it is, at a height, to demand leaves of a segment of `chain` by themselves: one of those
-    /// with a replica of that chain registered, which keep it, and one of all (a lister may hold most replicas of a
-    /// small chain itself). See [`Registry::demand_turn_of`].
-    fn demand_turns(&self, chain: &str, height: u64) -> Vec<Key> {
-        let keeps = |k: &Key| self.owners.get(k).is_some_and(|o| {
-            o.replicas.iter().filter_map(|id| self.replicas.get(id)).any(|r| self.catalog.get(&r.segment).is_some_and(|l| l.entry.chain == chain))
-        });
-        [self.demand_turn_of(height, keeps), self.demand_turn_of(height, |_| true)].into_iter().flatten().collect()
-    }
-
-    /// One of the arcades that are `able`: drawn by weight for each DEMAND_TURN blocks from the last block before them,
-    /// so nobody knows it long before. Only arcades with a tenth of all the weight or less are drawn (the lightest one
-    /// when all have more): an answered demand costs its demander the draw for a while.
-    fn demand_turn_of(&self, height: u64, able: impl Fn(&Key) -> bool) -> Option<Key> {
-        let before = (height / DEMAND_TURN * DEMAND_TURN).max(1) - 1;
-        let from = if before == 0 { [0; 32] } else { self.blocks.get(before as usize - 1)?.0 .0 };
-        let keys: BTreeSet<&Key> = self.genesis.keys().chain(self.owners.keys()).collect();
-        let all: Vec<(&Key, u128)> = keys.into_iter().map(|k| (k, self.lasting_weight(k) as u128)).filter(|x| x.1 > 0).collect();
-        let total: u128 = all.iter().map(|x| x.1).sum();
-        let all: Vec<(&Key, u128)> = all.into_iter().filter(|x| able(x.0)).collect();
-        let light: Vec<&(&Key, u128)> = all.iter().filter(|x| x.1 * 10 <= total).collect();
-        let sum: u128 = light.iter().map(|x| x.1).sum();
-        if sum == 0 {
-            return all.iter().min_by_key(|x| x.1).map(|x| *x.0);
-        }
-        let h = tagged::hash(&self.net, "demand turn", &[&(height / DEMAND_TURN).to_le_bytes(), &from]);
-        let mut at = u128::from_le_bytes(h[..16].try_into().unwrap()) % sum;
-        for (k, w) in light {
-            if at < *w {
-                return Some(**k);
-            }
-            at -= w;
-        }
-        None
-    }
-
-    /// Whether `key` is the arcade to demand a segment's leaves by itself now. Arcades that all find the same listing
-    /// don't all demand: only those whose turn it is ([`Registry::demand_turns`]), not while one whose turn it was has
-    /// demanded them (anyone else's demand may be the lister's own, so it puts off nothing), and not while a tenth of
-    /// the draw weight has a demand open or is lost to an answer. (Local policy only: no rule changes with it.)
-    pub fn demands_next(&self, segment: &Hash, key: &Key) -> bool {
-        let next = self.blocks.len() as u64 + 1;
-        let Some(chain) = self.catalog.get(segment).map(|l| l.entry.chain.clone()) else { return false };
-        if self.weight(key) == 0 || !self.demand_turns(&chain, next).contains(key) {
-            return false;
-        }
-        let in_turn = |d: &Demand| self.demand_turns(&chain, d.due.saturating_sub(params::REVEAL_WINDOW)).contains(&d.demander);
-        if self.demands.values().any(|d| d.demander == *key || (d.segment == *segment && in_turn(d))) {
-            return false;
-        }
-        let out: BTreeSet<&Key> = self.silenced.iter().filter(|(_, &until)| next < until).map(|(k, _)| k).chain(self.demands.values().map(|d| &d.demander)).collect();
-        let lost: u128 = out.into_iter().map(|k| self.lasting_weight(k) as u128).sum();
-        let total: u128 = self.genesis.keys().chain(self.owners.keys()).collect::<BTreeSet<_>>().into_iter().map(|k| self.lasting_weight(k) as u128).sum();
-        lost * 10 < total
-    }
-
     /// Whether a reveal demand is open.
     pub fn demand_open(&self, id: &Hash) -> bool {
         self.demands.contains_key(id)
@@ -1929,10 +1863,10 @@ impl Storage for Registry {
     type Undo = Undo;
 
     fn weight(&self, key: &Key) -> u64 {
-        if self.silenced.get(key).is_some_and(|&until| self.blocks.len() as u64 + 1 < until) {
+        if self.punished.contains(key) || self.silenced.get(key).is_some_and(|&until| self.blocks.len() as u64 + 1 < until) {
             return 0;
         }
-        self.lasting_weight(key)
+        self.genesis.get(key).map_or(0, |x| x.0) + self.owner_draw_weight(key)
     }
 
     /// Weight can be gained at any block while replicas count from their proof, so the bound
@@ -3323,58 +3257,6 @@ mod tests {
         grow(&mut r, 16);
         r.items(&[Item::RegProof(proof(&r, 2, &[(&segs[0], &x0)], 16))], 17).unwrap();
         assert!(r.commit_of(&k2).is_none() && r.owners().is_empty() && r.last_batch(&k2) == 0);
-    }
-
-    /// Arcades that find the same listing demand it one at a time, and not while one has lost its draw to an answer.
-    #[test]
-    fn one_arcade_at_a_time_demands_by_itself() {
-        let (listed, segs) = listed_on(&NET10, 2);
-        let (seg, other_seg) = (segs[0].e.segment(&NET10), segs[1].e.segment(&NET10));
-        // Twenty holders of one weight, and one with as much as they have together.
-        let keys: Vec<(SigningKey, Key)> = (1..=21u8).map(key).collect();
-        let holders: Vec<(Key, u64, Payout)> = keys.iter().enumerate().map(|(n, k)| (k.1, if n == 20 { 20 << 30 } else { 1 << 30 }, pay(1))).collect();
-        let mut r = Registry::new(&NET10, &holders, 1).unwrap();
-        r.catalog = listed.catalog.clone();
-        let turn = |r: &Registry, h: u64| r.demand_turn_of(h, |_| true).unwrap();
-        let mut turns = BTreeSet::new();
-        for n in 0..400u16 {
-            let mut id = [7; 32];
-            id[..2].copy_from_slice(&n.to_le_bytes());
-            r.blocks.push((Hash256(id), [11; 32]));
-            let next = r.blocks.len() as u64 + 1;
-            let mine: Vec<Key> = keys.iter().map(|k| k.1).filter(|k| r.demands_next(&seg, k)).collect();
-            assert_eq!(mine, vec![turn(&r, next)], "one at a time");
-            assert_ne!(mine[0], keys[20].1, "never the heavy one");
-            turns.insert(mine[0]);
-        }
-        assert!(turns.len() > 8, "{} had a turn", turns.len());
-        assert!(!r.demands_next(&seg, &[0xee; 32]), "none without draw weight");
-        // The turn's block isn't known before: another last block, another draw.
-        let next = r.blocks.len() as u64 + 1;
-        let (now, start) = (turn(&r, next), (next / DEMAND_TURN * DEMAND_TURN) as usize - 2);
-        let mut other = r.clone();
-        assert!((0..40u8).any(|b| { other.blocks[start].0 = Hash256([b; 32]); turn(&other, next) != now }));
-        // One that keeps the chain has a turn too, however few they are: with one of them, always.
-        let not = keys[..20].iter().map(|k| k.1).find(|k| *k != now).unwrap();
-        assert_eq!(r.demand_turn_of(next, |k| *k == not), Some(not));
-        assert_eq!(r.demand_turn_of(next, |_| false), None);
-        // Someone else's demand on the segment puts nothing off; one made in its turn does, for that segment.
-        let open = |demander: Key, segment: Hash, made: u64| Demand { segment, first: 0, count: 1, demander, due: made + params::REVEAL_WINDOW };
-        r.demands.insert([1; 32], open(not, seg, next));
-        assert!(r.demands_next(&seg, &now));
-        let made = (2..next).rev().find(|h| turn(&r, *h) != now).unwrap();
-        r.demands.insert([1; 32], open(turn(&r, made), seg, made));
-        assert!(!r.demands_next(&seg, &now) && r.demands_next(&other_seg, &now));
-        r.demands.clear();
-        // A tenth of the weight lost to answers: nobody demands by itself.
-        for (n, k) in keys[..20].iter().map(|k| k.1).filter(|k| *k != now).enumerate().take(4) {
-            assert!(r.demands_next(&seg, &now), "{n} silenced");
-            r.silenced.insert(k, 10_000);
-        }
-        assert!(!r.demands_next(&seg, &now));
-        // All heavy: the lightest one, never the others.
-        let few: Vec<(Key, u64, Payout)> = keys[..4].iter().enumerate().map(|(n, k)| (k.1, (n as u64 + 1) << 30, pay(1))).collect();
-        assert_eq!(turn(&Registry::new(&NET10, &few, 1).unwrap(), 1), keys[0].1);
     }
 
     /// Rules version 10: a reveal demand open on a listing that is superseded closes with it (nothing taken out, no one

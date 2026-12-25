@@ -19,7 +19,7 @@ use arcade_arc::sloth::DATA_LEAF;
 use arcade_chain::Hash256;
 use arcade_mesh::link::{Frame, Link, LinkError};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -40,8 +40,24 @@ static INBOX: Mutex<Option<HashMap<u64, (Value, Vec<u8>)>>> = Mutex::new(None);
 static CHECKED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
 /// Challenges this arcade couldn't answer (said once).
 static UNANSWERED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
-/// Merge-mined segments left undemanded (logged once each).
-static NOT_DEMANDED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
+/// Listed segments of blocks that aren't the ones made here and that no holder hands out: this arcade can't tell more.
+static UNSERVED: Mutex<BTreeMap<Hash, Unserved>> = Mutex::new(BTreeMap::new());
+
+struct Unserved {
+    chain: &'static str,
+    first: u64,
+    last: u64,
+    poster: block::Key,
+    merge_mined: bool,
+}
+
+/// arc.unserved: the listings of [`UNSERVED`] that still stand.
+pub fn unserved(listed: impl Fn(&Hash) -> bool) -> serde_json::Value {
+    let mut g = UNSERVED.lock().unwrap();
+    g.retain(|id, _| listed(id));
+    json!({"segments": g.iter().map(|(id, u)| json!({"segment": hex::encode(id), "chain": u.chain, "first": u.first, "last": u.last,
+                                                      "poster": hex::encode(u.poster), "merge_mined": u.merge_mined})).collect::<Vec<_>>()})
+}
 
 // ---------------- the mesh ----------------
 
@@ -191,6 +207,7 @@ fn watch(node: &Node) -> Result<(), String> {
     let Some(svc) = crate::arcsvc::svc() else { return Ok(()) };
     let net = svc.net();
     let reg = svc.registry();
+    let _ = unserved(|id| reg.catalog().get(id).is_some()); // the ones gone since are forgotten
     for p in crate::arcseg::kept(node, &net, svc.next_height()) {
         if crate::arcsvc::runs(p) || crate::borrow::is_borrowed(p.key) {
             continue;
@@ -320,25 +337,19 @@ fn watch(node: &Node) -> Result<(), String> {
                     Err(why) => eprintln!("arc: {} blocks {first}..={last}: the listed form not taken: {why}", p.name),
                 }
             }
-            // On a merge-mined chain one block can carry different, equally valid AuxPoW (its hash is the same), so a
-            // root that differs from ours isn't a sign of a bad segment until the leaves show it; and an answered
-            // demand silences this arcade for an audit period (ARCADE #11: the JB20B, for Flopcoin 539930). Ask the
-            // holders again next round instead of demanding.
-            if !reachable && p.format.auxpow {
-                if NOT_DEMANDED.lock().unwrap().insert(l.id) {
-                    eprintln!("arc: no holder of the listed {} segment {first}..={last} hands out its leaves; merge-mined, so not demanding them (AuxPoW may differ): asking again later", p.name);
+            // Nobody hands it out, so nothing shows whether it is bad. Its leaves aren't demanded on the chain by itself:
+            // whoever holds the data can answer, which leaves the listing as it was and costs the arcade that asked its
+            // draw weight for an audit period, and every arcade here would ask. It is listed for the operator
+            // (arc.unserved), who can (arc.reveal), and asked for again next round. (On a merge-mined chain a root that
+            // differs from ours may also be other, equally valid AuxPoW: ARCADE #11, the JB20B, for Flopcoin 539930.)
+            if !reachable {
+                let new = UNSERVED.lock().unwrap().insert(l.id, Unserved { chain: p.key, first, last, poster: l.entry.poster, merge_mined: p.format.auxpow }).is_none();
+                if new {
+                    eprintln!("arc: no holder of the listed {} segment {first}..={last} hands out its leaves: asking again later (arc.unserved lists such ones)", p.name);
                 }
                 continue;
             }
-            if !reachable && !reg.demands_next(&l.id, &node.identity.verifying_key().to_bytes()) {
-                continue; // another arcade's turn: looked at again next round
-            }
-            if !reachable {
-                eprintln!("arc: no holder of the listed {} segment {first}..={last} hands out its leaves: demanding them on the chain", p.name);
-                let _ = demand(node, &net, &l.id, 0, 16);
-                CHECKED.lock().unwrap().insert(l.id);
-                continue;
-            }
+            UNSERVED.lock().unwrap().remove(&l.id);
             for peer in holders {
                 match investigate(node, p, &l.entry, &l.id, &peer, kind) {
                     Some(proof) => {
@@ -403,8 +414,7 @@ fn their_hashes(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::C
 }
 
 /// Whether a listing is far bigger than the segment made here (`ours` bytes): not fetched to be compared, and never
-/// attested here (its root isn't ours). Its leaves aren't demanded on the chain either: its poster can answer, and an
-/// answered demand costs the arcade that asked its draw weight, which would be every arcade that looked.
+/// attested here (its root isn't ours). Its leaves aren't demanded on the chain either (see [`watch`]).
 fn oversized(p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, seg: &Hash, ours: u64) -> bool {
     if near_size(e.bytes, ours) {
         return false;
@@ -930,6 +940,19 @@ mod tests {
         assert_eq!(unit_span(100, 1_001, 1_000, 80), None, "past the units");
         assert_eq!(unit_span(400, 100, 1_000, 80), None, "backwards");
         assert_eq!(unit_span(100, 150, 1_000, 80), None, "no room for a header");
+    }
+
+    /// A listing nobody hands out is kept for the operator until it goes from the catalog.
+    #[test]
+    fn unserved_listings_are_shown_while_they_stand() {
+        let of = |n: u8| Unserved { chain: "doge", first: n as u64, last: n as u64 + 9, poster: [3; 32], merge_mined: true };
+        for n in [201u8, 202] {
+            UNSERVED.lock().unwrap().insert([n; 32], of(n));
+        }
+        let ids = |v: serde_json::Value| v["segments"].as_array().unwrap().iter().map(|x| x["first"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(ids(unserved(|_| true)), vec![201, 202]);
+        assert_eq!(ids(unserved(|id| id[0] == 202)), vec![202]);
+        assert_eq!(ids(unserved(|_| false)), Vec::<u64>::new());
     }
 
     #[test]

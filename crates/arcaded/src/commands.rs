@@ -495,7 +495,8 @@ cmds! {
     "arc.sealing" Read "chain" "The segments of a chain as this arcade holds them for the ARCADE chain: waiting, queued, sealing, registering, earning; this arcade's weight and the chain's total; why sealing waits.";
     "arc.open" Read "segment, leaves" "Leaves of one of this arcade's replicas, opened (segment: its id; leaves: indexes).";
     "arc.seal" Admin "segment?" "Seal a confirmed segment (its id; else the first listed one of a chain kept here not sealed yet) under this arcade's key, in the background.";
-    "arc.reveal" Admin "segment, first?, count?" "A reveal demand by hand: the holders of a listed segment must show these leaves on the ARCADE chain.";
+    "arc.unserved" Read "" "Listed segments of blocks that aren't the ones this arcade makes and that no holder hands out: nothing shows whether they are bad. arc.reveal demands their leaves on the chain.";
+    "arc.reveal" Admin "segment, first?, count?" "A reveal demand by hand: the holders of a listed segment must show these leaves on the ARCADE chain, or it goes. Answered, this arcade writes no blocks for an audit period.";
     "arc.serve_check" Admin "owner, chain, first? | hashes?, count?" "A serving check by hand, no verdict posted: does the arcade `owner` (64 hex) hand out these blocks of chain?";
     "arc.keeper" Admin "on?" "This arcade's time keeper: on: true or false turns it on or off (it starts or stops within a block); its state.";
     "arc.parent" Admin "tag?, address?" "Pay this arcade's storage pay to a parent arcade (docs/EARN.md \"Paying a parent arcade\"): tag = the parent's @tag on the ARCADE chain, looked up once and its address kept (or address = an ARCADE address); tag \"\" pays this arcade's own wallet again. It takes effect at the next registration of new sealed copies (at most one an audit period). Without tag: where the pay goes now.";
