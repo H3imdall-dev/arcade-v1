@@ -400,7 +400,7 @@ pub fn lenders(node: &Node, p: &ChainParams) -> Vec<String> {
     let all = all_lenders(node, p);
     let hosts: BTreeMap<String, String> = lender_host_list(node, p, &all).into_iter().collect();
     let named = ST.named.lock().unwrap().get(p.key).cloned().unwrap_or_default();
-    let said = |a: &str| hosts.get(a).and_then(|h| named.get(h)).map(|x| x.0);
+    let said = |a: &str| hosts.get(a).and_then(|h| named_same(&named, a, h));
     let tips = lender_tips(node, p);
     let ours = state(node, p.key).and_then(|st| st["tip"].as_u64()).unwrap_or(0);
     let reference = tips_reference(&tips.values().copied().collect::<Vec<_>>(), ours);
@@ -427,16 +427,31 @@ fn lender_tips(node: &Node, p: &ChainParams) -> BTreeMap<String, u64> {
 }
 
 /// Keep which hosts named `hash` (the block most hosts named, or this arcade's) at a comparison
-/// and which named another; hosts that didn't answer keep what they said before.
+/// and which named another; hosts that didn't answer keep what they said before. Relayed lenders are kept each by itself:
+/// one that lies says nothing of the others. They are marked as naming another block only where a host reached directly
+/// names this one; among themselves nobody's word settles which of them is wrong.
 fn note_named(key: &str, ag: &Agreement, hash: Hash256) {
     let mut m = ST.named.lock().unwrap();
     let e = m.entry(key.to_string()).or_default();
     // (Where several answers stand for one host, one that names another block is what is kept.)
     for same in [true, false] {
-        for (host, _) in ag.answers.iter().filter(|x| (x.1 == hash) == same) {
+        for (host, _) in ag.answers.iter().filter(|x| x.0 != RELAYED && (x.1 == hash) == same) {
             e.insert(host.clone(), (same, ag.at));
         }
     }
+    let settled = ag.answers.iter().any(|x| x.0 != RELAYED && x.1 == hash);
+    for (lender, h) in &ag.relayed {
+        if *h == hash || settled {
+            e.insert(lender.clone(), (*h == hash, ag.at));
+        } else {
+            e.remove(lender);
+        }
+    }
+}
+
+/// What a lender on `host` said when lenders were last compared ([`note_named`]): the agreed block, or another.
+fn named_same(named: &BTreeMap<String, (bool, u64)>, lender: &str, host: &str) -> Option<bool> {
+    named.get(if host == RELAYED { lender } else { host }).map(|x| x.0)
 }
 
 /// Arcades lending a chain's Core node: fewest recent failures first, then quickest; a lender
@@ -900,6 +915,8 @@ struct Agreement {
     /// Hosts that answered anything: how far they are, or the block.
     asked: usize,
     answers: Vec<(String, Hash256)>,
+    /// The relayed ones among them, each by itself (in `answers` they are one host): (lender, hash).
+    relayed: Vec<(String, Hash256)>,
 }
 
 /// The block lenders' answers settle on (`Agreement::pick`).
@@ -957,7 +974,7 @@ fn agree_height(tips: &[(String, u32)]) -> Option<u32> {
 /// call.
 fn named_at(node: &Node, p: &ChainParams, ls: &[(String, String)], heights: &[u32]) -> BTreeMap<u32, Agreement> {
     let now = arcade_app::now();
-    let mut out: BTreeMap<u32, Agreement> = heights.iter().map(|h| (*h, Agreement { height: *h, at: now, asked: ls.len(), answers: Vec::new() })).collect();
+    let mut out: BTreeMap<u32, Agreement> = heights.iter().map(|h| (*h, Agreement { height: *h, at: now, asked: ls.len(), answers: Vec::new(), relayed: Vec::new() })).collect();
     for (l, host) in ls {
         for chunk in heights.chunks(AGREE_BATCH.min(crate::coreshare::MAX_CALLS)) {
             let calls: Vec<Value> = chunk.iter().map(|h| json!(["getblockhash", [h]])).collect();
@@ -966,6 +983,9 @@ fn named_at(node: &Node, p: &ChainParams, ls: &[(String, String)], heights: &[u3
                 if let Some(hash) = r(v).ok().and_then(|v| v.as_str().and_then(|s| Hash256::from_hex(s).ok())) {
                     if let Some(x) = out.get_mut(h) {
                         x.answers.push((host.clone(), hash));
+                        if host == RELAYED {
+                            x.relayed.push((l.clone(), hash));
+                        }
                     }
                 }
             }
@@ -1016,7 +1036,7 @@ fn agree_now(node: &Node, p: &ChainParams) -> Result<Agreement, String> {
         return Ok(a);
     }
     let a = agree(node, p, None);
-    let keep = a.clone().unwrap_or(Agreement { height: 0, at: now, asked: 0, answers: Vec::new() });
+    let keep = a.clone().unwrap_or(Agreement { height: 0, at: now, asked: 0, answers: Vec::new(), relayed: Vec::new() });
     ST.agreed.lock().unwrap().insert(p.key.to_string(), keep);
     a
 }
@@ -1072,9 +1092,9 @@ fn trust_block(rec: &mut Value, height: u32, cheap: bool) -> bool {
 fn trust_compared(rec: &mut Value, pk: &Pick, ours: Option<Hash256>, name: &str, at: u64) -> bool {
     if pk.split || ours.is_some_and(|o| o != pk.hash) {
         rec["split_seen"] = json!(at);
-        // Money waits too, unless two hosts or more, and more than say otherwise, name the block kept here: one lender
-        // that says something else turns the light red but can't stop payments.
-        if ours != Some(pk.hash) || pk.hosts < AGREE || pk.hosts <= pk.others {
+        // Money waits too, unless two hosts or more, and more than say otherwise, name one block, which is the one kept
+        // here if any is: one lender that says something else turns the light red but can't stop payments.
+        if ours.is_some_and(|o| o != pk.hash) || pk.hosts < AGREE || pk.hosts <= pk.others {
             rec["split_money"] = json!(at);
         }
         rec["split_note"] = json!(if pk.split {
@@ -1381,6 +1401,16 @@ fn stand_named(ag: Option<&Agreement>, id: &Hash256) -> Stand {
         Some(pk) if pk.hash == *id && pk.hosts >= AGREE => Stand::Named,
         Some(pk) if pk.hash != *id || pk.split => Stand::No,
         _ => Stand::OneHost,
+    }
+}
+
+/// What an older coin's row keeps of that: "hosts" when AGREE of them name its block, "split" when one reached directly
+/// names another. (Relayed lenders cost nothing to make: what they say against it shows on the chain, not on the coin.)
+fn named_backing(ag: Option<&Agreement>, id: &Hash256) -> Option<&'static str> {
+    match stand_named(ag, id) {
+        Stand::Named => Some("hosts"),
+        Stand::No => ag?.answers.iter().any(|x| x.0 != RELAYED && x.1 != *id).then_some("split"),
+        _ => None,
     }
 }
 
@@ -2838,9 +2868,11 @@ fn coinscan(node: &Node, p: &'static ChainParams, w: &[Watched]) -> Result<Scan,
     } else {
         BTreeMap::new()
     };
-    // The block that stands at its height doesn't have it: one already here is disputed, a new one isn't kept.
-    let dispute = |op: &OutPoint| -> Result<(), String> {
-        let Some(mut row) = coin(node, p, op).filter(|c| unsettled(c)) else { return Ok(()) };
+    // The block that stands at its height doesn't have it: one kept here at that height is disputed, a new one isn't
+    // kept. (Another height than the one kept here is only the scanning lender's word, and says nothing of it.)
+    let dispute = |f: &Found| -> Result<(), String> {
+        let op = &f.op;
+        let Some(mut row) = coin(node, p, op).filter(|c| unsettled(c) && c["h"].as_u64() == Some(f.height as u64)) else { return Ok(()) };
         row["w"] = json!("split");
         node.app.store.write(|wr| wr.put(arcade_app::META, &k_c(p.key, op), row.to_string().as_bytes())).map_err(e)
     };
@@ -2871,23 +2903,21 @@ fn coinscan(node: &Node, p: &'static ChainParams, w: &[Watched]) -> Result<Scan,
             let (b, h, _) = fetch_checked(node, p, &bh)?;
             // Near the floor, the block must be the one its header goes back to.
             if h != c.height || (floor - h <= WALK && stand(node, p, h, &bh) == Stand::No) {
-                dispute(&c.op)?;
+                dispute(c)?;
                 continue;
             }
             if floor - h <= WALK && stand(node, p, h, &bh) == Stand::Followed {
                 backed_by.insert(h, "headers");
             } else {
-                match stand_named(ag, &bh) {
-                    Stand::Named => backed_by.insert(h, "hosts"),
-                    Stand::No => backed_by.insert(h, "split"),
-                    _ => None,
-                };
+                if let Some(w) = named_backing(ag, &bh) {
+                    backed_by.insert(h, w);
+                }
             }
             blocks.insert(c.height, b);
         }
         let b = &blocks[&c.height];
         let Some(tx) = b.txs.iter().find(|t| t.txid == c.op.txid) else {
-            dispute(&c.op)?;
+            dispute(c)?;
             continue;
         };
         let Some(out) = tx.outputs.get(c.op.vout as usize) else { continue };
@@ -3482,7 +3512,7 @@ pub fn status(node: &Node, key: &str) -> Option<Value> {
         if l["tip"].as_u64().is_some_and(|t| stalled(p.key, t, reference)) {
             l["behind"] = json!(true);
         }
-        if hosts.get(a).and_then(|h| named.get(h)).is_some_and(|x| !x.0) {
+        if hosts.get(a).and_then(|h| named_same(&named, a, h)) == Some(false) {
             l["disagreed"] = json!(true);
         }
         l["used"] = json!(used.contains(a));
@@ -4685,7 +4715,7 @@ mod tests {
     fn a_host_naming_another_block_is_marked_until_it_agrees_again() {
         use super::{note_named, Agreement, ST};
         let (a, b) = (arcade_chain::Hash256::from_hex(&"11".repeat(32)).unwrap(), arcade_chain::Hash256::from_hex(&"22".repeat(32)).unwrap());
-        let ag = |x, y| Agreement { height: 5, at: 1, asked: 3, answers: vec![("h1".into(), a), ("h2".into(), x), ("h3".into(), y)] };
+        let ag = |x, y| Agreement { height: 5, at: 1, asked: 3, answers: vec![("h1".into(), a), ("h2".into(), x), ("h3".into(), y)], relayed: Vec::new() };
         note_named("test-named", &ag(a, b), a);
         let m = || ST.named.lock().unwrap().get("test-named").cloned().unwrap();
         assert_eq!(m()["h3"].0, false);
@@ -4693,6 +4723,25 @@ mod tests {
         // h3 names the agreed block again: used again.
         note_named("test-named", &ag(a, a), a);
         assert_eq!(m()["h3"].0, true);
+    }
+
+    #[test]
+    fn a_relayed_lender_that_lies_is_marked_alone() {
+        use super::{named_same, note_named, Agreement, RELAYED, ST};
+        let (a, b) = (arcade_chain::Hash256([1; 32]), arcade_chain::Hash256([2; 32]));
+        let said = |direct: Option<arcade_chain::Hash256>| {
+            let relayed = vec![("honest".to_string(), a), ("liar".to_string(), b)];
+            let answers = direct.map(|h| ("h1".to_string(), h)).into_iter().chain(relayed.iter().map(|x| (RELAYED.to_string(), x.1))).collect();
+            Agreement { height: 5, at: 1, asked: 1, answers, relayed }
+        };
+        let of = |key: &str, l: &str| named_same(ST.named.lock().unwrap().get(key).unwrap(), l, RELAYED);
+        note_named("test-relayed", &said(Some(a)), a);
+        assert_eq!((of("test-relayed", "honest"), of("test-relayed", "liar")), (Some(true), Some(false)));
+        // Nobody reached directly: neither is left out, whichever was picked.
+        for picked in [a, b] {
+            note_named("test-relayed-only", &said(None), picked);
+            assert!(of("test-relayed-only", "honest") != Some(false) && of("test-relayed-only", "liar") != Some(false));
+        }
     }
 
     #[test]
@@ -4744,7 +4793,7 @@ mod tests {
     }
 
     fn ag(height: u32, answers: &[(&str, u8)]) -> Agreement {
-        Agreement { height, at: 0, asked: answers.len(), answers: answers.iter().map(|(h, n)| (bucket(h).unwrap(), hash(*n))).collect() }
+        Agreement { height, at: 0, asked: answers.len(), answers: answers.iter().map(|(h, n)| (bucket(h).unwrap(), hash(*n))).collect(), relayed: Vec::new() }
     }
 
     #[test]
@@ -5110,7 +5159,7 @@ mod tests {
         for (hosts, n) in [(&["a", r][..], 1), (&["a", "b", r, r], 2), (&[r, r], 1), (&["a"], 1), (&[], 0)] {
             assert_eq!(super::voices(hosts.iter().copied()), n, "{hosts:?}");
         }
-        let said = |v: &[(&str, u8)]| super::Agreement { height: 60, at: 0, asked: v.len(), answers: v.iter().map(|(h, b)| (h.to_string(), arcade_chain::Hash256([*b; 32]))).collect() };
+        let said = |v: &[(&str, u8)]| super::Agreement { height: 60, at: 0, asked: v.len(), answers: v.iter().map(|(h, b)| (h.to_string(), arcade_chain::Hash256([*b; 32]))).collect(), relayed: Vec::new() };
         let (mine, theirs) = (arcade_chain::Hash256([1; 32]), arcade_chain::Hash256([2; 32]));
         let pk = said(&[("a", 1), (r, 1), (r, 1)]).pick(Some(mine)).unwrap();
         assert_eq!((pk.hash, pk.hosts, pk.split), (mine, 1, false), "one host's word still");
@@ -5122,6 +5171,9 @@ mod tests {
         let mut rec = json!({});
         super::trust_compared(&mut rec, &pk, Some(mine), "Dogecoin", 1_000);
         assert_eq!((rec["split_seen"].as_u64(), rec["split_money"].as_u64()), (Some(1_000), Some(1_000)));
+        assert_eq!(super::named_backing(Some(&ag), &mine), None, "an older coin there: one lender's word");
+        assert_eq!(super::named_backing(Some(&said(&[("a", 1), ("b", 2)])), &mine), Some("split"));
+        assert_eq!(super::named_backing(Some(&said(&[("a", 1), ("b", 1), (r, 2)])), &mine), Some("hosts"));
         // Two direct ones outweigh them; the light still shows it.
         let ag = said(&[("a", 1), ("b", 1), (r, 2)]);
         assert!(super::backed(Some(&ag), 2, &mine, 1));
@@ -5158,7 +5210,7 @@ mod tests {
         // One lender that names another block doesn't stop payments the others confirm; a tie, a lone lender against
         // another, or most hosts against the block kept here do.
         let ask = |a: &[(&str, u8)], ours: Option<u8>| {
-            let ag = super::Agreement { height: 9, at: now, asked: a.len(), answers: a.iter().map(|(h, x)| (h.to_string(), Hash256([*x; 32]))).collect() };
+            let ag = super::Agreement { height: 9, at: now, asked: a.len(), answers: a.iter().map(|(h, x)| (h.to_string(), Hash256([*x; 32]))).collect(), relayed: Vec::new() };
             let ours = ours.map(|x| Hash256([x; 32]));
             let mut rec = json!({});
             super::trust_compared(&mut rec, &ag.pick(ours).unwrap(), ours, "Dogecoin", now);
@@ -5169,7 +5221,9 @@ mod tests {
         assert_eq!(ask(&[("a", 1), ("x", 2)], Some(1)), None);
         assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2), ("y", 2)], Some(1)), None);
         assert_eq!(ask(&[("a", 2), ("b", 2), ("x", 1)], Some(1)), None);
-        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2)], None), None, "nothing kept here at that block to compare");
+        // An older coin's block, with none kept here: the same.
+        assert_eq!(ask(&[("a", 1), ("b", 1), ("x", 2)], None), Some(50));
+        assert_eq!(ask(&[("a", 1), ("x", 2)], None), None);
     }
 
     #[test]
