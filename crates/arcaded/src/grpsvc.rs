@@ -66,8 +66,8 @@ fn is_admin(g: &Value, key: &str) -> bool {
 
 /// Whether a line's writer is an admin: the member whose own address paid for it holds an admin's key. The sender key
 /// inside alone says nothing, as every member can write another's there.
-fn admin_wrote(g: &Value, from_address: &str, sender: &str) -> bool {
-    is_admin(g, sender) && g["members"].as_array().is_some_and(|m| m.iter().any(|x| same_person(x["address"].as_str().unwrap_or(""), from_address) && x["key"] == sender))
+fn admin_wrote(g: &Value, from_address: &str, read: bool, sender: &str) -> bool {
+    is_admin(g, sender) && g["members"].as_array().is_some_and(|m| m.iter().any(|x| wrote(x, from_address, read) && x["key"] == sender))
 }
 
 /// Every newer key of group `id` among `gs` (someone was removed), and of those.
@@ -147,6 +147,13 @@ fn same_person(a: &str, b: &str) -> bool {
     matches!((hash(a), hash(b)), (Some(x), Some(y)) if x == y)
 }
 
+/// Whether member `x` wrote a line from `from`. Across chains only for one this arcade `read` on its own copy: the address
+/// on a borrowed chain is one arcade's word, and counts only as the very address the group names.
+fn wrote(x: &Value, from: &str, read: bool) -> bool {
+    let a = x["address"].as_str().unwrap_or("");
+    a == from || (read && same_person(a, from))
+}
+
 #[cfg(test)]
 #[test]
 fn a_member_is_one_person_on_every_chain() {
@@ -154,12 +161,17 @@ fn a_member_is_one_person_on_every_chain() {
     assert!(same_person(arc, pep) && same_person(pep, arc) && same_person(arc, arc));
     assert!(!same_person(arc, "njxt8TyzxjHkfGEq4wMQp7vTuLaKievh9Y") && !same_person("", "") && !same_person("x", "y"));
     assert!(!same_person("ngqtCMKMFHQGqEdQJ1sXYF7uHkouup59cR", pep), "a wrong checksum is nobody's");
+    let m = json!({"address": arc, "key": "aa"});
+    assert!(wrote(&m, pep, true) && !wrote(&m, pep, false) && wrote(&m, arc, false), "another chain's address only as read here");
+    let g = json!({"creator": "aa", "members": [m]});
+    assert!(admin_wrote(&g, pep, true, "aa") && !admin_wrote(&g, pep, false, "aa") && !admin_wrote(&g, pep, true, "bb"));
 }
 
-/// A line opened with a group's key, written at `at`: what kind of row it makes.
-pub fn line_kind(node: &Node, id: &str, from_address: &str, sender: &str, text: &str, extra: &Value, at: u64) -> &'static str {
+/// A line opened with a group's key, written at `at`: what kind of row it makes. `from_address` is who wrote it, and
+/// whether this arcade read that on its own copy of the chain ([`wrote`]).
+pub fn line_kind(node: &Node, id: &str, (from_address, read): (&str, bool), sender: &str, text: &str, extra: &Value, at: u64) -> &'static str {
     let Some(mut g) = get(node, id) else { return "group" };
-    let in_it = |g: &Value| g["members"].as_array().is_some_and(|m| m.iter().any(|x| same_person(x["address"].as_str().unwrap_or(""), from_address)));
+    let in_it = |g: &Value| g["members"].as_array().is_some_and(|m| m.iter().any(|x| wrote(x, from_address, read)));
     // Under a key the group has replaced since: only who is still a member (whoever was removed holds it for ever).
     let member = in_it(&g) && newer(&all(node), id).iter().all(|n| n["invited"].as_u64().is_some_and(|t| at < t) || in_it(n));
     // A member added people: the line names them (the invite went to them alone).
@@ -189,7 +201,7 @@ pub fn line_kind(node: &Node, id: &str, from_address: &str, sender: &str, text: 
         return "group_left";
     }
     if let Some(u) = text.strip_prefix(UPDATE) {
-        if member && admin_wrote(&g, from_address, sender) {
+        if member && admin_wrote(&g, from_address, read, sender) {
             if let Ok(v) = serde_json::from_str::<Value>(u) {
                 for k in ["admins", "description", "picture", "pinned"] {
                     if !v[k].is_null() {
@@ -459,7 +471,7 @@ fn only_admins_change_a_group_and_removed_members_are_out() {
     let (g0, text) = group(1, Value::Null, json!([who(&ann, "A"), who(&bob, "B"), who(&cat, "C")]), &ann, 100);
     assert_eq!(on_invite(node, &ann, &text), Some(g0.clone()));
     let admins = || get(node, &g0).unwrap()["v1"]["admins"].clone();
-    let line = |id: &str, from: &str, key: &str, text: &str, extra: Value, at: u64| line_kind(node, id, from, key, text, &extra, at);
+    let line = |id: &str, from: &str, key: &str, text: &str, extra: Value, at: u64| line_kind(node, id, (from, true), key, text, &extra, at);
     // Bob writes Ann's key into a line of his own: nothing changes. Ann's own line does.
     let up = |a: &[&str]| format!("{UPDATE}{}", json!({"admins": a}));
     line(&g0, "B", &ann, &up(&[&bob]), json!({}), 110);

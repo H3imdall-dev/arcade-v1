@@ -122,6 +122,9 @@ fn open_any(me: &crypto_box::SecretKey, groups: &[(crypto_box::SecretKey, String
     groups.iter().find_map(|(s, id)| open(s).ok().map(|o| (o, Some(id.clone()))))
 }
 
+/// Set on a candidate this arcade read on its own copy of the chain; never taken from a lender's row.
+const READ_HERE: &str = "_here";
+
 /// Keep what opened (a message, an invite, or a group line). True when it was new.
 fn take(node: &Node, me: &[u8; 32], o: &env::Opened, group: Option<String>, cand: &Value, height: u32, at: u64) -> Result<bool, String> {
     let (mut row, file) = row_of(me, o, cand, height, at);
@@ -134,7 +137,7 @@ fn take(node: &Node, me: &[u8; 32], o: &env::Opened, group: Option<String>, cand
             let sender = hex::encode(o.sender);
             let mine_addr = sender_key(node).map(|(a, _, _)| a).unwrap_or_default();
             let text = row["text"].as_str().unwrap_or("").to_string();
-            row["kind"] = json!(crate::grpsvc::line_kind(node, &gid, from, &sender, &text, &row["extra"], at));
+            row["kind"] = json!(crate::grpsvc::line_kind(node, &gid, (from, cand[READ_HERE] == true), &sender, &text, &row["extra"], at));
             row["group"] = json!(gid);
             row["peer"] = json!(gid);
             row["sender"] = json!(sender);
@@ -284,13 +287,17 @@ pub fn scan(node: &Node) -> Result<usize, String> {
     // Waiting in the mempool: shown at once. A long message's pieces too, once every one of them waits there (or is
     // in a block already: a piece mined first is in MAIL_PARTS); the block scan later finds it under the same id
     // (the first piece's txid) and only adds its height.
-    let mut pieces: BTreeMap<(String, [u8; 8]), Vec<(u16, String, Vec<u8>)>> = BTreeMap::new();
-    for (tx, atx) in crate::claims::pending_arcade(node) {
+    let mut pieces: BTreeMap<(String, bool, [u8; 8]), Vec<(u16, String, Vec<u8>)>> = BTreeMap::new();
+    let waiting = node.ledger_chains().into_iter().flat_map(|p| {
+        let here = node.chain.indexers_for(p.chain_no).contains(&"messages.v1") && !crate::lentrows::lent(node, p);
+        crate::claims::pending_arcade_on(node, p).into_iter().map(move |(tx, atx)| (here, tx, atx))
+    });
+    for (here, tx, atx) in waiting {
         let Some(a) = arcade_ledger::messages::arcm_of(&atx.payload) else { continue };
         match a.get(5) {
             Some(&env::SINGLE) | Some(&env::API) => {
                 if let Some((o, g)) = open_any(&k.secret, &groups, |s| env::open_single(s, a)) {
-                    let cand = json!({"txid": tx.txid.to_hex(), "from": atx.sender});
+                    let cand = json!({"txid": tx.txid.to_hex(), "from": atx.sender, READ_HERE: here});
                     if take(node, &me, &o, g, &cand, 0, arcade_app::now())? {
                         opened += 1;
                     }
@@ -298,13 +305,13 @@ pub fn scan(node: &Node) -> Result<usize, String> {
             }
             Some(&env::CHUNK) => {
                 if let Some((id, cd, piece)) = env::chunk_parts(a) {
-                    pieces.entry((atx.sender.clone(), id)).or_default().push((cd, tx.txid.to_hex(), piece));
+                    pieces.entry((atx.sender.clone(), here, id)).or_default().push((cd, tx.txid.to_hex(), piece));
                 }
             }
             _ => {}
         }
     }
-    for ((from, id), mut got) in pieces {
+    for ((from, here, id), mut got) in pieces {
         // Pieces of this message already mined (kept by the block scan until the rest come).
         let base = KeyBuf::new().bytes(from.as_bytes()).u8(0).bytes(&id).done();
         for (key, v) in node.app.store.read(|r| r.scan_prefix(arcade_app::MAIL_PARTS, &base)).map_err(|e| e.to_string())? {
@@ -317,7 +324,7 @@ pub fn scan(node: &Node) -> Result<usize, String> {
         let Some(first) = whole_message(&mut got) else { continue };
         let parts: Vec<(u16, Vec<u8>)> = got.iter().map(|g| (g.0, g.2.clone())).collect();
         if let Some((o, g)) = open_any(&k.secret, &groups, |s| env::open_chunks(s, id, &mut parts.clone())) {
-            let cand = json!({"txid": first, "txids": got.iter().map(|g| g.1.clone()).collect::<Vec<_>>(), "from": from});
+            let cand = json!({"txid": first, "txids": got.iter().map(|g| g.1.clone()).collect::<Vec<_>>(), "from": from, READ_HERE: here});
             if take(node, &me, &o, g, &cand, 0, arcade_app::now())? {
                 opened += 1;
             }
@@ -346,7 +353,9 @@ fn candidates_on(node: &Node, p: &'static arcade_chain::params::ChainParams, aft
     // lenders' rows) has none: reading it answered MDBX_NOTFOUND and stopped the whole scan before the ARCADE chain's
     // messages (Kiko 2026-11-26: love, and the GX10 too, got no group invites or messages).
     let own = if node.chain.indexers_for(p.chain_no).contains(&"messages.v1") {
-        arcade_ledger::messages::candidates(&node.chain, p.chain_no, after, limit).map_err(|e| e.to_string())?
+        let mut own = arcade_ledger::messages::candidates(&node.chain, p.chain_no, after, limit).map_err(|e| e.to_string())?;
+        own.iter_mut().for_each(|c| c.2[READ_HERE] = json!(true));
+        own
     } else {
         Vec::new()
     };
@@ -354,7 +363,12 @@ fn candidates_on(node: &Node, p: &'static arcade_chain::params::ChainParams, aft
         return Ok(own);
     }
     // Both in (height, position) order, one row per place, this arcade's own first.
-    let mut all: std::collections::BTreeMap<(u32, u32), Value> = crate::lentrows::candidates(node, p, after, limit).into_iter().map(|(h, q, v)| ((h, q), v)).collect();
+    let mut all: std::collections::BTreeMap<(u32, u32), Value> = crate::lentrows::candidates(node, p, after, limit).into_iter().map(|(h, q, mut v)| {
+        if let Some(o) = v.as_object_mut() {
+            o.remove(READ_HERE);
+        }
+        ((h, q), v)
+    }).collect();
     for (h, q, v) in own {
         all.insert((h, q), v);
     }
