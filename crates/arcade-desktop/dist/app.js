@@ -817,8 +817,21 @@ async function refreshWallet() {
     if (key !== W.viewKey) { W.view = null; W.insN = 60; drawPane(ch); }
     W.viewKey = key; W.viewAt = Date.now();
     const links = window.arcadeExplorer?.links ? await window.arcadeExplorer.links() : {};
-    const [view, ...others] = await Promise.all([w.address, ...(w.own ? w.kinds.filter((k) => k.address !== w.address).map((k) => k.address) : [])]
+    const addrs = [w.address, ...(w.own ? w.kinds.filter((k) => k.address !== w.address).map((k) => k.address) : [])];
+    // Block maps (4200000.dogemap and the like) the wallet's addresses hold: read beside the address (explorer.maps_held,
+    // the maps index). Their claims look like names, so the NFTs and Other lists leave them out, and Names lists names only.
+    const mapsOf = Promise.all(addrs.map((a) => api("explorer.maps_held", { chain: ch.key, address: a, n: 500 }).catch((e) => ({ error: e.message }))));
+    const [view, ...others] = await Promise.all(addrs
       .map((a) => api("explorer.address", { chain: ch.key, address: a, ...links, split: true, ins_limit: W.insN }).catch((e) => ({ error: e.message }))));
+    {
+      const got = await mapsOf, ok = got.filter((m) => m && !m.error);
+      if (view && !view.error) {
+        view.maps = ok.length ? ok.flatMap((m) => m.items || []) : null;
+        view.maps_total = ok.reduce((t, m) => t + (m.total || 0), 0);
+        view.maps_filling = ok.some((m) => m.complete === false);
+        view.maps_error = ok.length ? "" : (got.find((m) => m && m.error) || {}).error || "";
+      }
+    }
     // Activity and NFTs of every address type of this wallet, in one list (tokens: the address shown).
     for (const o of others) {
       if (!o || o.error) continue;
@@ -1248,6 +1261,24 @@ function drawPane(ch) {
         // Send: the inscription that holds the name, through the Send box (an address, an @tag or the address book).
         w && w.own ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickOrd({ id: n.id, n: n.number, label: `Name ${n.name}` }); } }, "Send") : "")))
       : h("div", { class: "x-empty" }, !v.names ? note : "No names in this wallet. Claim one under Inscribe → Names."));
+  } else if (W.tab === "maps") {
+    // Block maps this wallet holds, each the first claim of its block (explorer.maps_held), with its picture (its
+    // block's transactions as squares: explorer.map_picture, drawn by the arcade from the block, read as they're shown).
+    const list = (v.maps || []).slice().sort((a, b) => (b.n || 0) - (a.n || 0));
+    const note = v.maps == null ? `Maps aren't shown: no arcade keeping ${ch.name}'s maps index answered (add it in Chains & Coins).${v.maps_error ? ` (${v.maps_error})` : ""}`
+      : v.maps_filling ? `${ch.name}'s maps index is still filling in: maps you hold may not all show yet.` : "";
+    const shown = list.slice(0, 500);
+    pane.replaceChildren(note && v.maps != null ? h("p", { class: "note" }, note) : "",
+      v.maps_total > shown.length ? h("p", { class: "note" }, `Showing ${shown.length} of ${num(v.maps_total)}.`) : "",
+      shown.length ? h("div", { class: "x-grid" }, shown.map((m) => {
+        const pic = h("div", { class: "x-thumb wl-mappic" }, h("div", { class: "x-ph" }, m.claim));
+        mapPicture(ch.key, m.claim).then((svg) => { if (svg) pic.replaceChildren(h("img", { src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg), alt: `The picture of block ${m.n}`, loading: "lazy" })); });
+        // Send: the inscription that holds the map, through the Send box (an address, an @tag or the address book).
+        const send = w && w.own ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickOrd({ id: m.id, n: m.number, label: `Map ${m.claim}` }); } }, "Send") : "";
+        return h("div", { class: "x-ins", title: `${m.claim}: yours, the first claim of block ${num(m.n)}`, onclick: () => openExplorer("map", m.claim) },
+          pic, h("div", { class: "cap" }, h("b", {}, m.claim), " ", h("span", { class: "faint" }, `#${num(m.number)}`), " ", send));
+      }))
+      : h("div", { class: "x-empty" }, v.maps == null ? note : "No block maps in this wallet."));
   } else {
     // Token operations (DRC-20 and the other -20 formats) are left out: their balances are under Tokens.
     // Name claims too: they are under Names, with their own Send.
@@ -1322,6 +1353,21 @@ function drawPane(ch) {
             thumb(i.content || { type: i.content_type }, i.number), h("div", { class: "cap" }, h("b", {}, `#${num(i.number)}`), " ", h("span", { class: "faint" }, "arcade"), " ", send));
         }))) : "");
   }
+}
+
+// A block map's picture (explorer.map_picture: an SVG of its block's transactions), kept for this run; null when the
+// arcade can't draw it. One at a time, newest asked first, so a wallet of many maps doesn't flood the arcade.
+const MAP_PICS = new Map();
+let mapPicLine = Promise.resolve();
+function mapPicture(chain, claim) {
+  const k = chain + "|" + claim;
+  if (!MAP_PICS.has(k)) {
+    const p = mapPicLine.then(() => api("explorer.map_picture", { chain, map: claim })).then((r) => (r && r.svg) || null, () => null);
+    mapPicLine = p.then(() => {});
+    if (MAP_PICS.size > 2000) MAP_PICS.clear();
+    MAP_PICS.set(k, p);
+  }
+  return MAP_PICS.get(k);
 }
 
 // How far behind the ord index that answered (inscriptions and chain tokens) is, when more than a few blocks: an empty
