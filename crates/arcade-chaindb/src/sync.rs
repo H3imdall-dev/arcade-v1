@@ -155,6 +155,19 @@ pub(crate) fn warm_blocks(db: &ChainDb, params: &ChainParams, blocks: &[(u32, &B
 }
 
 pub const DEFER_BEHIND: u32 = 20_000;
+
+/// Whether a block time is more than `days` before now: a copy whose best header has it may well be behind.
+pub fn days_old(time: u32, days: u64) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    now.saturating_sub(time as u64) > days * 24 * 3600
+}
+
+/// The height a chain is taken to have: its best header's (checked by proof of work), and what others say of it
+/// (`told`) only while that header is `old` or there is none. Their word costs nothing, and a chain whose own headers
+/// are of today is not behind because someone names a height past them.
+pub fn top_of(best: u32, told: u32, old: bool) -> u32 {
+    if best == 0 || old { best.max(told) } else { best }
+}
 // Deferred blocks keep no undo record: they must lie beyond the reorg window.
 const _: () = assert!(crate::db::UNDO_DEPTH < DEFER_BEHIND);
 
@@ -416,7 +429,10 @@ impl<'a> Syncer<'a> {
         }
         // Far behind the best header, address rows go to a log and are built afterwards in key
         // order (addrbuild): written in place they are what limits a long catch-up.
-        let best_h = (fork + path.len() as u32).max(self.known_top.get());
+        // Blocks connected that way keep no undo record, so a height someone only names must not bring it about.
+        let head = path.last().copied().unwrap_or(tip.hash);
+        let old = self.db.header(c, &head)?.is_none_or(|r| days_old(r.header.time, 14));
+        let best_h = top_of(fork + path.len() as u32, self.known_top.get(), old);
         let defer = self.defer_addresses && best_h.saturating_sub(tip.height) > DEFER_BEHIND;
         let addresses_live = !defer && self.db.addresses_on(c)?;
         let path: Vec<_> = path.into_iter().take(max as usize).collect();
@@ -810,6 +826,36 @@ mod tests {
             s.sync_blocks(&mut bad, 100, 50).unwrap();
             assert_eq!(db.tip(p.chain_no).unwrap().unwrap().hash, top, "{}: no reorg", p.name);
         }
+    }
+
+    /// Someone names a height far past the chain's: blocks of today still keep their undo record, so an ordinary
+    /// orphan is taken back. While the headers are old the word counts, and a long catch-up is put off as before.
+    #[test]
+    fn a_named_height_does_not_cost_todays_blocks_their_undo() {
+        assert_eq!((top_of(100, 90_000, false), top_of(100, 90_000, true), top_of(0, 90_000, false), top_of(100, 50, true)), (100, 90_000, 90_000, 100));
+        let g = genesis();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+        assert!(days_old(T0, 14) && !days_old(now, 1) && !days_old(now + 600, 1));
+        assert!(days_old(now - 3 * 24 * 3600, 1) && !days_old(now - 3 * 24 * 3600, 14));
+        let p = params(&KOTIA_MAIN, &g, |p| p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 0 });
+        let (_d, db) = open();
+        let s = Syncer::new(&db, p);
+        s.known_top.set(4_000_000);
+        let run = |from: &Block, n: u32, start: u32, seed: u32| {
+            let mut v: Vec<Block> = Vec::new();
+            for i in 0..n {
+                let prev = v.last().unwrap_or(from).hash();
+                v.push(block(prev, 1, start + i * 10, EASY, seed + i, None));
+            }
+            v
+        };
+        let honest = run(&g, 5, now - 3_000, 1);
+        sync(&s, &mut Src::new(&[&[g.clone()], &honest])).unwrap();
+        assert_eq!(db.tip(p.chain_no).unwrap().unwrap().hash, honest[4].hash());
+        // The last block orphaned: two others on the one before it.
+        let other = run(&honest[3], 2, now - 2_000, 50);
+        sync(&s, &mut Src::new(&[&other])).unwrap();
+        assert_eq!(db.tip(p.chain_no).unwrap().unwrap().hash, other[1].hash());
     }
 
     /// Between unchecked branches the longest wins (each block counts the same), but not past

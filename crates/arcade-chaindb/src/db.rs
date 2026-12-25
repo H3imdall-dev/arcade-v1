@@ -1758,12 +1758,13 @@ impl ChainDb {
                 l.put(STATE, &ix_key(c, name), &h.to_be_bytes())?;
                 let ops = l.into_ops();
                 if h + UNDO_DEPTH > tip.height && h > 0 {
-                    let mut all = match w.get(UNDO, &k_block(c, b))? {
-                        Some(v) => undo::decode(&v)?,
-                        None => Vec::new(),
-                    };
-                    all.extend(ops);
-                    w.put(UNDO, &k_block(c, b), &undo::encode(&all))?;
+                    // Added to the block's own record. A block connected without one gets none here: undoing the
+                    // index rows alone would leave the block in place and its rows gone.
+                    if let Some(v) = w.get(UNDO, &k_block(c, b))? {
+                        let mut all = undo::decode(&v)?;
+                        all.extend(ops);
+                        w.put(UNDO, &k_block(c, b), &undo::encode(&all))?;
+                    }
                 }
                 done += 1;
             }
@@ -1826,12 +1827,13 @@ impl ChainDb {
                     ops.extend(l.into_ops());
                 }
                 if h + UNDO_DEPTH > tip.height && h > 0 {
-                    let mut all = match w.get(UNDO, &k_block(c, b))? {
-                        Some(v) => undo::decode(&v)?,
-                        None => Vec::new(),
-                    };
-                    all.extend(ops);
-                    w.put(UNDO, &k_block(c, b), &undo::encode(&all))?;
+                    // Added to the block's own record. A block connected without one gets none here: undoing the
+                    // index rows alone would leave the block in place and its rows gone.
+                    if let Some(v) = w.get(UNDO, &k_block(c, b))? {
+                        let mut all = undo::decode(&v)?;
+                        all.extend(ops);
+                        w.put(UNDO, &k_block(c, b), &undo::encode(&all))?;
+                    }
                 }
                 done += 1;
             }
@@ -3032,6 +3034,9 @@ impl ChainDb {
             undo::apply_undo(w, &undo::decode(&rec)?)?;
             w.del(UNDO, &k_block(c, tip.b))?;
             let new = w.get(STATE, &k_state(c, "tip"))?.map(|v| decode_tip(&v)).ok_or_else(|| other("undo left no tip"))?;
+            if new.height + 1 != tip.height {
+                return Err(other(format!("the undo record of height {} doesn't take its block back", tip.height)));
+            }
             // Rolled back blocks always had their coins written (undo exists only near the tip).
             w.put(STATE, &k_state(c, "coins_at"), &encode_tip(&new))?;
             // An index still past the new tip had no undo record for that block: it was taken in as a copy, and holds

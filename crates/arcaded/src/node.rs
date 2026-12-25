@@ -443,7 +443,14 @@ impl Node {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             tip_old(tip_time, now)
         };
-        unknown_and_old || best.max(told.unwrap_or(0)).saturating_sub(tip) > arcade_chaindb::sync::DEFER_BEHIND
+        unknown_and_old || arcade_chaindb::sync::top_of(best, told.unwrap_or(0), self.headers_old(c, 1)).saturating_sub(tip) > arcade_chaindb::sync::DEFER_BEHIND
+    }
+
+    /// Whether a chain's best header is more than `days` old, or there is none: only then does what others say of its
+    /// height count ([`arcade_chaindb::sync::top_of`]).
+    pub fn headers_old(&self, c: u16, days: u64) -> bool {
+        let best = self.chain.best_header(c).ok().flatten().and_then(|h| self.chain.header(c, &h).ok().flatten());
+        best.is_none_or(|r| arcade_chaindb::sync::days_old(r.header.time, days))
     }
 
     /// Coin peers to try, best first: the address book's (worked before, then newly heard of),
