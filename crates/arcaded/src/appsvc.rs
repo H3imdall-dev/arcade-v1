@@ -52,6 +52,26 @@ struct App {
     withdrawn: Option<Value>,
 }
 
+impl App {
+    /// What its install, permissions, folder and allowance go by: the chain, who first published it and its name. A
+    /// version that couldn't be checked against its transaction names its publisher itself, so it has an id of its own
+    /// and none of what the person gave that publisher's app.
+    fn id(&self) -> String {
+        let v = &self.versions[0];
+        if v.checked { self.claimed_id() } else { app_id(self.chain.key, &self.root, &unchecked_key(&v.txid, &v.card.key())) }
+    }
+
+    /// The id it would have, were it what it says it is.
+    fn claimed_id(&self) -> String {
+        app_id(self.chain.key, &self.root, &self.versions[0].card.key())
+    }
+}
+
+/// The key an unchecked version stands alone under: none a card can have (those are in lower case).
+fn unchecked_key(txid: &str, key: &str) -> String {
+    format!("UNCHECKED {txid} {key}")
+}
+
 /// One creator's cards of one app (newest first) as the store offers them (2026-11-21, Martin): withdrawal cards are
 /// never versions; the versions any of them lists are hidden; and when the newest card withdraws the whole app, the app
 /// is withdrawn (kept findable, not listed). None when no version is left to offer. Cards here are all the same
@@ -624,7 +644,21 @@ fn by_creator(node: &Node, p: &'static ChainParams, rows: Vec<Value>) -> BTreeMa
             checked,
         });
     }
-    by
+    // A version that couldn't be checked against its transaction may not be its publisher's: it never joins an app. Beside
+    // a checked card of the same app it isn't offered; with none it stands alone, under a key no card has (a card's is in
+    // lower case), so no transfer leads to it either.
+    let mut out = BTreeMap::new();
+    for ((creator, key), vs) in by {
+        let (sure, unsure): (Vec<Ver>, Vec<Ver>) = vs.into_iter().partition(|v| v.checked);
+        if !sure.is_empty() {
+            out.insert((creator, key), sure);
+            continue;
+        }
+        for v in unsure {
+            out.insert((creator.clone(), unchecked_key(&v.txid, &key)), vec![v]);
+        }
+    }
+    out
 }
 
 /// Whether a card is not a version but a change to the app: a transfer to another owner, or a withdrawal.
@@ -886,7 +920,7 @@ pub fn add_defaults(node: &Node) {
     let mut done = done;
     let mut ids = installed_ids(node);
     for (id, feed) in todo {
-        let Some(a) = apps.iter().find(|a| !a.removed && a.withdrawn.is_none() && app_id(a.chain.key, &a.root, &a.versions[0].card.key()) == *id) else { continue };
+        let Some(a) = apps.iter().find(|a| !a.removed && a.withdrawn.is_none() && a.id() == *id) else { continue };
         if !ids.iter().any(|x| x["id"] == *id) {
             ids.push(json!({"id": id, "at": arcade_app::now(), "card": a.versions[0].card.to_json(), "default": true}));
             let _ = node.app.event("apps", &format!("installed {} (one of the apps every arcade starts with)", a.versions[0].card.name));
@@ -911,7 +945,7 @@ fn starred_ids(node: &Node) -> BTreeSet<String> {
 fn entry(node: &Node, a: &App, acts: &[Value], fx: &Fixes, me: &str, flag: Option<&String>, installed: &BTreeSet<String>, starred: &BTreeSet<String>) -> Value {
     let n = &a.versions[0];
     let c = a.chain.chain_no;
-    let id = app_id(a.chain.key, &a.root, &n.card.key());
+    let id = a.id();
     // Open `play` only when that page has the same creator.
     let opens = if !n.card.play.is_empty()
         && arcade_ledger::content::inscription(&node.chain, c, &n.card.play).is_some_and(|p| p["creator"] == n.creator.as_str())
@@ -1124,13 +1158,14 @@ pub fn installed(node: &Node) -> Value {
     let mut out = Vec::new();
     for i in &ids {
         let id = i["id"].as_str().unwrap_or("");
-        match apps.iter().find(|a| app_id(a.chain.key, &a.root, &a.versions[0].card.key()) == id) {
+        match apps.iter().find(|a| a.id() == id) {
             Some(a) => {
                 let mut e = entry(node, a, &acts, &fx, &me, fl.get(&a.versions[0].txid), &set, &starred);
                 e["installed_at"] = i["at"].clone();
                 out.push(e);
             }
-            None => out.push(json!({"id": id, "missing": true, "card": i["card"], "installed_at": i["at"]})),
+            // unchecked: a card that says it is this app is here, but can't be checked just now.
+            None => out.push(json!({"id": id, "missing": true, "unchecked": apps.iter().any(|a| !a.versions[0].checked && a.claimed_id() == id), "card": i["card"], "installed_at": i["at"]})),
         }
     }
     json!(out)
@@ -1143,7 +1178,7 @@ fn find<'a>(snap: &'a Snap, chain: &str, txid: &str) -> Result<(&'a App, String)
         .iter()
         .find(|a| a.chain.chain_no == p.chain_no && a.versions.iter().any(|v| v.txid == txid))
         .ok_or("no app card with that txid here")?;
-    let id = app_id(a.chain.key, &a.root, &a.versions[0].card.key());
+    let id = a.id();
     Ok((a, id))
 }
 
@@ -1331,7 +1366,7 @@ pub fn of_page(node: &Node, txid: &str) -> Option<Value> {
     let first = &a.versions[0];
     // The page's own version: one arcade's word for it is said where the app asks for money (walletsvc::page_card).
     let this = a.versions.iter().find(|v| v.txid == txid).unwrap_or(first);
-    Some(json!({"id": app_id(a.chain.key, &a.root, &first.card.key()), "name": first.card.name, "chain": a.chain.key, "txid": first.txid,
+    Some(json!({"id": a.id(), "name": first.card.name, "chain": a.chain.key, "txid": first.txid,
                 "creator": this.creator, "trust": trust_json(this)}))
 }
 
@@ -1419,7 +1454,7 @@ fn page_rows_of(apps: &[App], fl: &BTreeMap<String, String>, tag: impl Fn(&App) 
             let n = &a.versions[0];
             let c = &n.card;
             json!({
-                "id": app_id(a.chain.key, &a.root, &c.key()), "chain": a.chain.key, "chain_name": a.chain.name, "txid": n.txid,
+                "id": a.id(), "chain": a.chain.key, "chain_name": a.chain.name, "txid": n.txid,
                 "name": c.name, "version": c.version, "category": c.category, "about": c.description,
                 "by": tag(a), "creator": n.creator, "owner": a.owner,
                 "icon": (!c.cover.is_empty()).then(|| format!("/app/{}/{}", a.chain.key, c.cover)),
@@ -1767,6 +1802,38 @@ mod trust_tests {
         assert_eq!((owner.as_str(), vs.len()), ("P", 1), "P's app stays P's, as it was");
         let (_, owner, vs) = of_p(json!(true));
         assert_eq!((owner.as_str(), vs.iter().any(|v| v.txid == "cc")), ("M", true), "a checked one still counts");
+    }
+
+    /// Nor put a version of its own into it: an unchecked one stands alone, and not beside a checked one.
+    #[test]
+    fn an_unchecked_version_joins_no_app() {
+        let t = crate::sitesvc::tests::setup();
+        let card = |txid: &str, by: &str, h: u64, json: &str, checked: Value| {
+            json!({"txid": txid, "number": h, "creator": by, "json": json, "block_height": h, "position": 0, "holders": 2, "checked": checked})
+        };
+        let (app, to_m) = (r#"{"app":{"name":"Frogger"}}"#, r#"{"app":{"name":"Frogger","transfer_to":"M"}}"#);
+        let of = |rows: Vec<Value>| {
+            let mut v: Vec<(String, Vec<String>)> = follow_transfers(by_creator(&t.node, t.p, rows)).into_iter().map(|(root, _, vs)| (root, vs.into_iter().map(|v| v.txid).collect())).collect();
+            v.sort();
+            v
+        };
+        let p = |ids: &[&str]| ("P".to_string(), ids.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(of(vec![card("aa", "P", 10, app, json!(true)), card("ff", "P", 20, app, Value::Null)]), vec![p(&["aa"])]);
+        assert_eq!(of(vec![card("aa", "P", 10, app, Value::Null), card("ff", "P", 20, app, Value::Null)]), vec![p(&["aa"]), p(&["ff"])], "listed, each alone");
+        assert_eq!(of(vec![card("aa", "P", 10, app, json!(true)), card("cc", "P", 20, app, json!(true))]), vec![p(&["aa", "cc"])]);
+        // P handed it to M: a version said to be M's, unchecked, doesn't follow on.
+        let got = of(vec![card("aa", "P", 10, app, json!(true)), card("bb", "P", 20, to_m, json!(true)), card("ff", "M", 30, app, Value::Null)]);
+        assert_eq!(got, vec![("M".to_string(), vec!["ff".to_string()]), p(&["aa", "bb"])]);
+        // What P's app was given goes by its id, which an unchecked version saying it is P's hasn't.
+        let id = |checked: Value| {
+            let (root, owner, versions) = follow_transfers(by_creator(&t.node, t.p, vec![card("ff", "P", 20, app, checked)])).remove(0);
+            let a = App { chain: t.p, root, owner, versions, removed: false, withdrawn: None };
+            (a.id(), a.claimed_id())
+        };
+        let (real, claimed) = id(json!(true));
+        assert_eq!(real, claimed);
+        let (own, claims) = id(Value::Null);
+        assert!(claims == real && own != real && own.contains("ff"));
     }
 
     #[test]
