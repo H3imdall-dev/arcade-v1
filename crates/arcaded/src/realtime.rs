@@ -312,9 +312,17 @@ fn vet(node: &Node, st: &mut St, origin: &str, member: &str, cred: Option<&Value
     ok
 }
 
-/// The players other arcades than `origin` have in a room, with those arcades.
+/// Who a member is, however their address is written: an address in any chain's form is its key; a guest is their name.
+fn player_of(member: &str) -> String {
+    match arcade_ledger::address::decode_base58check(member) {
+        Some((_, h)) if !is_guest(member) && h.len() == 20 => format!("key:{}", hex::encode(h)),
+        _ => member.to_string(),
+    }
+}
+
+/// The players ([`player_of`]) other arcades than `origin` have in a room: those arcades, and the member each has.
 struct Others {
-    by: HashMap<String, Vec<String>>,
+    by: HashMap<String, Vec<(String, String)>>,
     guests: usize,
 }
 
@@ -322,7 +330,7 @@ fn players_elsewhere(st: &St, room: &str, origin: &str) -> Others {
     let mut others = Others { by: HashMap::new(), guests: 0 };
     for (o, ms) in st.remote.get(room).into_iter().flatten().filter(|(o, _)| *o != origin) {
         for (m, r) in ms {
-            others.by.entry(m.clone()).or_default().push(o.clone());
+            others.by.entry(player_of(m)).or_default().push((o.clone(), m.clone()));
             others.guests += usize::from(r.cred.is_none());
         }
     }
@@ -330,7 +338,8 @@ fn players_elsewhere(st: &St, room: &str, origin: &str) -> Others {
 }
 
 fn seated_here(st: &St, room: &str, member: &str) -> bool {
-    st.locals.get(room).is_some_and(|l| l.members.contains_key(member))
+    let who = player_of(member);
+    st.locals.get(room).is_some_and(|l| l.members.contains_key(member) || l.members.keys().any(|m| player_of(m) == who))
 }
 
 /// What to keep of `member`, whom `origin` (heard on link `from`) says plays through it in a room of ours: only a player
@@ -341,9 +350,9 @@ fn admit(node: &Node, st: &mut St, room: &str, origin: &str, from: &str, member:
     let now = now_s();
     let had = st.remote.get(room).and_then(|r| r.get(origin)).and_then(|ms| ms.get(member)).cloned();
     let contest = |st: &mut St| {
-        let claims = others.by.get(member).map_or(&[][..], |v| v);
-        for o in claims {
-            if let Some(r) = st.remote.get_mut(room).and_then(|r| r.get_mut(o)).and_then(|ms| ms.get_mut(member)) {
+        let claims = others.by.get(&player_of(member)).map_or(&[][..], |v| v);
+        for (o, m) in claims {
+            if let Some(r) = st.remote.get_mut(room).and_then(|r| r.get_mut(o)).and_then(|ms| ms.get_mut(m)) {
                 r.claimed = now;
             }
         }
@@ -1108,6 +1117,23 @@ fn only_players_vouched_for_are_kept_and_carried_to() {
     st.locals.get_mut("g/one").unwrap().members.remove(&a);
     assert!(lanes(&st).is_empty(), "nor just after they leave");
     liar.here(node, &mut st, json!([]));
+    // The same key written as another chain's address (a seat here is an ARCADE one, a website's cert isn't) is the same
+    // player, seated here or elsewhere.
+    let a2 = arcade_wallet::keys::p2pkh_address(&pk, 23);
+    assert!(a2 != a && player_of(&a2) == player_of(&a) && player_of("guest-00000001") == "guest-00000001");
+    let s3 = arcade_wallet::keys::signmessage(&sk, arcade_wallet::keys::PEPECOIN_MAGIC, &cert_words(&liar.id(), &a2, x));
+    let cert3 = json!({"a": a2, "x": x, "s": s3});
+    real.here(node, &mut st, json!([[a, cert]]));
+    assert_eq!(lanes(&st), [real.id()]);
+    liar.here(node, &mut st, json!([[a2, cert3]]));
+    assert_eq!((kept(&st, &real), kept(&st, &liar), lanes(&st).len()), (1, 1, 0));
+    real.here(node, &mut st, json!([]));
+    liar.here(node, &mut st, json!([]));
+    st.locals.get_mut("g/one").unwrap().members.insert(a2.clone(), Seat { cred: None, sessions: 1 });
+    real.here(node, &mut st, json!([[a, cert]]));
+    assert_eq!((kept(&st, &real), lanes(&st).len()), (1, 0));
+    st.locals.get_mut("g/one").unwrap().members.remove(&a2);
+    real.here(node, &mut st, json!([]));
     // Many certs at once from one arcade: only so many are checked.
     let many: Vec<Value> = (0..250).map(|i| json!([format!("P{i}"), {"a": format!("P{i}"), "x": x, "s": "junk"}])).collect();
     let more: Vec<Value> = (250..500).map(|i| json!([format!("P{i}"), {"a": format!("P{i}"), "x": x, "s": "junk"}])).collect();
