@@ -281,7 +281,8 @@ impl Indexer for DprotoIndexer {
             for (kind, t) in &targets {
                 ctx.l.put(BY_TARGET, &KeyBuf::new().u16(c).u8(*kind).bytes(t).bytes(&at).done(), b"")?;
             }
-            if let Some(a) = &author {
+            // An author is free text in the record: listed under it only when it can be an address.
+            if let Some(a) = author.as_ref().filter(|a| a.len() <= 255) {
                 ctx.l.put(BY_AUTHOR, &KeyBuf::new().u16(c).var(a.as_bytes()).bytes(&at).done(), b"")?;
             }
             let mut paid: Vec<&str> = rec["outs"].as_array().into_iter().flatten()

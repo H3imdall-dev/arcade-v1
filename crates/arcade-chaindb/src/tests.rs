@@ -278,6 +278,36 @@ impl crate::Indexer for CountTx {
     }
 }
 
+/// A toy indexer whose row's key is far too long for a table, between two ordinary ones.
+struct LongKey;
+impl crate::Indexer for LongKey {
+    fn name(&self) -> &'static str { "longkey" }
+    fn tables(&self) -> Vec<arcade_store::TableDef> { vec![arcade_store::TableDef::plain("addon.v1.long")] }
+    fn start_height(&self, _p: &ChainParams) -> u32 { 1 }
+    fn connect(&self, ctx: &crate::BlockCtx) -> arcade_store::Result<()> {
+        let h = ctx.height.to_be_bytes();
+        ctx.l.put("addon.v1.long", &[&b"a"[..], &h].concat(), b"1")?;
+        ctx.l.put("addon.v1.long", &[&vec![b'b'; 5000][..], &h].concat(), b"2")?;
+        assert_eq!(ctx.l.get("addon.v1.long", &[&vec![b'b'; 5000][..], &h].concat())?, None);
+        ctx.l.del("addon.v1.long", &[&vec![b'b'; 5000][..], &h].concat())?;
+        ctx.l.put("addon.v1.long", &[&b"c"[..], &h].concat(), b"3")
+    }
+}
+
+/// A row whose key no table takes is left out; its block connects, and is taken back, like any other.
+#[test]
+fn a_key_too_long_for_a_table_never_stops_the_chain() {
+    let f = fixture();
+    f.db.add_indexer(f.p.chain_no, std::sync::Arc::new(LongKey)).unwrap();
+    let b1 = block(f.g.hash(), vec![tx(&[], &[(5000, p2pkh(1))], 1)], 2);
+    let b2 = block(b1.hash(), vec![tx(&[], &[(5000, p2pkh(1))], 2)], 3);
+    f.db.connect_blocks(f.p, &[b1, b2]).unwrap();
+    assert_eq!(f.db.tip(f.p.chain_no).unwrap().unwrap().height, 2);
+    assert_eq!(f.db.scan_all("addon.v1.long").unwrap().len(), 4);
+    f.db.disconnect_tip(f.p.chain_no).unwrap();
+    assert_eq!(f.db.scan_all("addon.v1.long").unwrap().len(), 2);
+}
+
 #[test]
 fn indexer_in_commit_undo_and_backfill_agree() {
     // A: indexer present from the start.

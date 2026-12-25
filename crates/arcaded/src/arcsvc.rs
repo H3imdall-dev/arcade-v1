@@ -740,9 +740,29 @@ fn new_tip(node: &Node, svc: &Svc, st: &mut State, undone: &[Hash256]) {
     // Waiting blobs no waiting transaction brings any more go (the store keeps what blocks brought).
     let named: std::collections::HashSet<arcade_arc::merkle::Hash> = st.pool.iter().flat_map(|w| w.blobs.iter().map(|b| b.0)).collect();
     crate::arcblob::forget_except(&named);
-    if let Err(e) = reconcile(&node.chain, svc.params, &st.chain) {
-        eprintln!("arc: {e}");
+    let kept = caught(|| reconcile(&node.chain, svc.params, &st.chain));
+    if let Err(e) = &kept {
+        // Said at every block until it is saved again: this copy is the chain's only one on this arcade's disk.
+        eprintln!("arc: ARCADE block {} is NOT saved to this arcade's disk (tried again at the next block): {e}", st.chain.tip().height);
     }
+    *NOT_SAVED.lock().unwrap_or_else(|p| p.into_inner()) = kept.err();
+}
+
+/// Why the newest ARCADE blocks aren't on this arcade's disk, while they aren't (new_tip): the chain goes on from
+/// memory, and a restart then goes back to the last block saved.
+static NOT_SAVED: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn not_saved() -> Option<String> {
+    NOT_SAVED.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// `f`, with a panic in it as its error: it runs under the ARCADE service's own lock, and one that got out would leave
+/// that lock broken for everything the service does.
+fn caught(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let why = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("no reason given");
+        Err(format!("the program stopped part way: {why}"))
+    })
 }
 
 /// A better branch that waited for this arcade's source headers (a fraud proof about a block they didn't reach yet):
@@ -2997,6 +3017,8 @@ pub fn status(node: &Node) -> Result<Value, String> {
         "waiting": st.pool.len(),
         "waiting_bytes": st.pool.bytes(),
         "stored": node.chain.tip(svc.params.chain_no).map_err(db_err)?.map(|s| s.height),
+        // Why `stored` is behind, when saving a block failed.
+        "not_saved": not_saved(),
         "serving_checks": crate::arcserve::status(),
         "keeper": crate::arckeep::status(node),
         "race": crate::arcrace::status(node),
@@ -3028,6 +3050,8 @@ pub fn status(node: &Node) -> Result<Value, String> {
 /// What decides this arcade's earning light (`arc.earning`).
 #[derive(Debug, Clone, Default)]
 struct EarnFacts {
+    /// Why new ARCADE blocks aren't saved to this arcade's disk, while they aren't.
+    not_saved: Option<String>,
     /// Replicas registered on the chain under this arcade's key.
     registered: usize,
     /// Its key signed two blocks on one parent: it never earns again.
@@ -3047,6 +3071,9 @@ struct EarnFacts {
 /// The earning light, as the trust dots: green = earning and paid, yellow = earning but nothing paid yet (or a
 /// note that doesn't cost pay), grey = not earning, red = a problem that costs pay. With the reason, in plain words.
 fn earn_light(f: &EarnFacts) -> (&'static str, String) {
+    if let Some(e) = &f.not_saved {
+        return ("red", format!("New ARCADE blocks can't be saved to this arcade's disk ({e}). Don't restart it before that is put right: it would go back to the last block saved. Updates wait too."));
+    }
     if f.punished {
         return ("red", "This arcade's key was proved to have signed two blocks at one height: it earns nothing from now on.".into());
     }
@@ -3121,6 +3148,7 @@ pub fn earning(node: &Node) -> Result<Value, String> {
     let (held, held_times) = reg.held_of(&me);
     let silenced = reg.silenced_until(&me).filter(|&u| height + 1 < u);
     let facts = EarnFacts {
+        not_saved: not_saved(),
         registered: reps.len(),
         punished: reg.punished(&me),
         missed: reps.iter().map(|r| r.1).max().unwrap_or(0),
@@ -5005,7 +5033,19 @@ mod tests {
 
 #[cfg(test)]
 mod earn_light_tests {
-    use super::{earn_light, EarnFacts};
+    use super::{caught, earn_light, EarnFacts, Mutex};
+
+    /// A panic while a block is saved is that save's error, and the lock it ran under still works.
+    #[test]
+    fn a_panic_while_saving_is_an_error() {
+        let m = Mutex::new(1);
+        {
+            let _st = m.lock().unwrap();
+            assert!(caught(|| panic!("row {}", 7)).unwrap_err().contains("row 7"));
+            assert!(caught(|| Ok(())).is_ok() && caught(|| Err("full".into())).unwrap_err() == "full");
+        }
+        assert!(m.lock().is_ok());
+    }
 
     #[test]
     fn the_earning_light_follows_the_trust_colours() {
@@ -5019,6 +5059,7 @@ mod earn_light_tests {
             EarnFacts { failed_pick: true, ..ok.clone() },
             EarnFacts { held_times: 2, paid: true, ..ok.clone() },
             EarnFacts { punished: true, ..ok.clone() },
+            EarnFacts { not_saved: Some("the disk is full".into()), paid: true, ..ok.clone() },
         ] {
             assert_eq!(earn_light(&bad).0, "red", "{bad:?}");
         }

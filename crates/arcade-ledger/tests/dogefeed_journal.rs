@@ -11,7 +11,11 @@ use arcade_store::TableDef;
 use std::sync::Arc;
 
 fn push(v: &[u8]) -> Vec<u8> {
-    let mut s = if v.len() <= 75 { vec![v.len() as u8] } else { vec![0x4c, v.len() as u8] };
+    let mut s = match v.len() {
+        0..=75 => vec![v.len() as u8],
+        76..=255 => vec![0x4c, v.len() as u8],
+        n => [vec![0x4d], (n as u16).to_le_bytes().to_vec()].concat(),
+    };
     s.extend_from_slice(v);
     s
 }
@@ -90,20 +94,28 @@ fn the_dogefeed_index_journals_from_its_start() {
     let p: &'static ChainParams = Box::leak(Box::new(p));
     let c = p.chain_no;
     db.add_indexer(c, Arc::new(FromOne)).unwrap();
-    // Block 1: nothing for the index. Block 2: an inscribed D:// post. Block 3: nothing again.
+    // Block 1: nothing for the index. Block 2: an inscribed D:// post.
     let cb1 = tx(None, 5000, 200, 1);
     let b1 = block(g.hash(), vec![cb1.clone()], 2);
     let body = br#"{"p":"D://","v":1,"b":{"text":"hello"},"map":{"app":"dogefeed","type":"post","ts":1},"aip":{"alg":"DOGE_ECDSA","addr":"D","sig":"s"}}"#;
     let script = [push(b"ord"), vec![0x51], push(b"application/json"), vec![0], push(body), push(&[0x30; 71])].concat();
     let post = tx(Some((cb1.txid, script)), 4000, 7, 0);
     let b2 = block(b1.hash(), vec![tx(None, 5000, 200, 2), post], 3);
-    let b3 = block(b2.hash(), vec![tx(None, 5000, 200, 3)], 4);
+    // Block 3: a record whose author is far longer than an address: kept, listed under no author.
+    let cb2 = b2.txs[0].clone();
+    let long = format!(r#"{{"p":"D://","v":1,"b":{{"text":"long"}},"map":{{"app":"dogefeed","type":"post","ts":1}},"aip":{{"alg":"DOGE_ECDSA","addr":"{}","sig":"s"}}}}"#, "x".repeat(3000));
+    // As a wallet writes it: 240-byte pieces, the last one shorter.
+    assert_ne!(long.len() % 240, 0);
+    let chunks: Vec<u8> = long.as_bytes().chunks(240).flat_map(push).collect();
+    let script = [push(b"ord"), vec![0x51], push(b"application/json"), vec![0], chunks, push(&[0x30; 71])].concat();
+    let b3 = block(b2.hash(), vec![tx(None, 5000, 200, 3), tx(Some((cb2.txid, script)), 4000, 7, 0)], 4);
     db.connect_blocks(p, &[g.clone(), b1.clone(), b2.clone(), b3.clone()]).unwrap();
 
     assert_eq!(db.journal_from(c, DOGEFEED).unwrap(), Some(1), "journals run from the index's start");
     assert_eq!(db.journal(c, DOGEFEED, 0).unwrap(), None, "before the index starts");
     assert_eq!(db.journal(c, DOGEFEED, 1).unwrap(), Some(journal::EMPTY.to_vec()));
-    assert_eq!(db.journal(c, DOGEFEED, 3).unwrap(), Some(journal::EMPTY.to_vec()));
+    let third = journal::decode(&db.journal(c, DOGEFEED, 3).unwrap().unwrap()).unwrap();
+    assert!(third.iter().any(|r| r.0 == dproto::REC) && third.iter().all(|r| r.0 != dproto::BY_AUTHOR));
     let rows = journal::decode(&db.journal(c, DOGEFEED, 2).unwrap().unwrap()).unwrap();
     let tables: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
     assert!(tables.contains(&dproto::REC) && tables.contains(&dproto::BY_TX) && tables.contains(&dproto::BY_AUTHOR), "{tables:?}");

@@ -2,7 +2,7 @@
 //! disconnected exactly, in one transaction, on a reorg. Tables are recorded by name, so
 //! add-on indexes (tags, profiles, ord, ...) are undone the same way as core tables.
 
-use arcade_store::{ReadTxn, Result, StoreError, WriteTxn};
+use arcade_store::{ReadTxn, Result, StoreError, WriteTxn, MAX_KEY};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
@@ -680,6 +680,9 @@ impl<'a, 'db> Logged<'a, 'db> {
     }
 
     pub fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if key.len() > MAX_KEY {
+            return Ok(None);
+        }
         let v = match self.under {
             Under::Store(w) => w.get(table, key)?,
             Under::Over(r, o) => match o.get(table, key) {
@@ -778,7 +781,13 @@ impl<'a, 'db> Logged<'a, 'db> {
         }
     }
 
+    /// Write a row. One whose key no table takes ([`MAX_KEY`]: a key made of text from the chain can be longer) is
+    /// left out, the same on every arcade: the index's rules never decide on it, and the block it came in is kept
+    /// (before, the store refused the whole block, again at every try).
     pub fn put(&self, table: &str, key: &[u8], val: &[u8]) -> Result<()> {
+        if too_long(table, key) {
+            return Ok(());
+        }
         let old = self.get(table, key)?;
         if old.as_deref() == Some(val) {
             return Ok(());
@@ -806,6 +815,9 @@ impl<'a, 'db> Logged<'a, 'db> {
 
     /// Add a value to a dup table. The caller guarantees it was not already present.
     pub fn dup_add(&self, table: &str, key: &[u8], val: &[u8]) -> Result<()> {
+        if too_long(table, key) {
+            return Ok(());
+        }
         self.w().put(table, key, val)?;
         self.ops.borrow_mut().push(UndoOp::DupAdded { table: table.into(), key: key.to_vec(), val: val.to_vec() });
         Ok(())
@@ -843,6 +855,15 @@ impl<'a, 'db> Logged<'a, 'db> {
     pub fn into_ops(self) -> Vec<UndoOp> {
         self.ops.into_inner()
     }
+}
+
+/// Whether a row's key is longer than a table takes: said in the log, the row left out.
+fn too_long(table: &str, key: &[u8]) -> bool {
+    if key.len() <= MAX_KEY {
+        return false;
+    }
+    eprintln!("chaindb: a row of {table} left out: its key is {} bytes (the most is {MAX_KEY})", key.len());
+    true
 }
 
 /// Replay a block's undo record backwards.

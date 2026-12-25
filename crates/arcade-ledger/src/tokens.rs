@@ -197,13 +197,24 @@ fn big(v: &Value) -> u128 {
     v.as_str().and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
+/// An owner as the balance rows name it: its address, or the hex of a script that has none. A script whose hex is
+/// over 255 bytes (a bare multisig of long keys) is named by its hash, so what it holds is still counted.
+pub fn owner_name(owner: &str) -> std::borrow::Cow<'_, str> {
+    use sha2::Digest;
+    if owner.len() <= 255 {
+        return owner.into();
+    }
+    format!("script:{}", hex::encode(sha2::Sha256::digest(owner.as_bytes()))).into()
+}
+
 fn bal(l: &Logged, c: u16, owner: &str, tick: &str) -> Result<(u128, u128)> {
-    let key = KeyBuf::new().u16(c).var(owner.as_bytes()).bytes(tick.as_bytes()).done();
+    let key = KeyBuf::new().u16(c).var(owner_name(owner).as_bytes()).bytes(tick.as_bytes()).done();
     Ok(get_json(l, BAL, &key)?.map(|v| (big(&v["o"]), big(&v["t"]))).unwrap_or((0, 0)))
 }
 
 fn set_bal(l: &Logged, c: u16, owner: &str, tick: &str, o: u128, t: u128) -> Result<()> {
-    if owner.len() > 255 || tick.len() > 255 {
+    let owner = owner_name(owner);
+    if tick.len() > 255 {
         return Ok(());
     }
     let v = json!({"o": o.to_string(), "t": t.to_string()}).to_string();
@@ -352,7 +363,7 @@ pub fn tick(db: &ChainDb, c: u16, t: &str) -> Option<Value> {
 
 /// Balances of an owner: [(tick, overall, transferable)] in base units.
 pub fn balances(db: &ChainDb, c: u16, owner: &str) -> Vec<(String, String, String)> {
-    let pre = KeyBuf::new().u16(c).var(owner.as_bytes()).done();
+    let pre = KeyBuf::new().u16(c).var(owner_name(owner).as_bytes()).done();
     db.store(c)
         .read(|r| r.scan_prefix(BAL, &pre))
         .unwrap_or_default()

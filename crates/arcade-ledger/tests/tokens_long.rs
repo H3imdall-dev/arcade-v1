@@ -12,12 +12,22 @@ use std::sync::Arc;
 
 fn push(v: &[u8]) -> Vec<u8> {
     // OP_PUSHDATA1 past 75 bytes (a deploy's JSON is longer).
-    let mut s = if v.len() <= 75 { vec![v.len() as u8] } else { vec![0x4c, v.len() as u8] };
+    let mut s = match v.len() {
+        0..=75 => vec![v.len() as u8],
+        76..=255 => vec![0x4c, v.len() as u8],
+        n => [vec![0x4d], (n as u16).to_le_bytes().to_vec()].concat(),
+    };
     s.extend_from_slice(v);
     s
 }
 
+/// Who holds with a bare 1-of-2 multisig of uncompressed keys: 135 bytes, no address, 270 characters as hex.
+const MULTISIG: u8 = 77;
+
 fn script(who: u8) -> Vec<u8> {
+    if who == MULTISIG {
+        return [vec![0x51, 65], vec![4; 65], vec![65], vec![5; 65], vec![0x52, 0xae]].concat();
+    }
     [vec![0x76, 0xa9, 0x14], vec![who; 20], vec![0x88, 0xac]].concat()
 }
 
@@ -114,7 +124,18 @@ impl Chain {
             self.nonce += 1;
             match s {
                 Step::Inscribe(text, who) => {
-                    let sig = [push(b"ord"), vec![0x51], push(b"text/plain;charset=utf-8"), vec![0], push(text.as_bytes()), push(&[0x30; 71])].concat();
+                    // Long text as a wallet writes it, in 240-byte pieces counted down (one piece over 255 bytes isn't read
+                    // on Dogecoin: Dialect::Dogecoin's length quirk).
+                    let parts: Vec<&[u8]> = text.as_bytes().chunks(240).collect();
+                    let n = parts.len() as u8;
+                    assert!((1..=16).contains(&n));
+                    let mut sig = [push(b"ord"), vec![0x50 + n], push(b"text/plain;charset=utf-8")].concat();
+                    for (i, part) in parts.iter().enumerate() {
+                        let left = n - 1 - i as u8;
+                        sig.push(if left == 0 { 0 } else { 0x50 + left });
+                        sig.extend(push(part));
+                    }
+                    sig.extend(push(&[0x30; 71]));
                     let t = tx(Some((cb.txid, sig)), 4000, *who, self.nonce);
                     self.reveals.push(t.clone());
                     txs.push(t);
@@ -220,6 +241,50 @@ fn an_index_that_reached_the_height_with_the_rule_is_never_read_again() {
     ch.db.remove_indexer(c, "ord.v1");
     assert_eq!(tokens::catch_up_long_ticks(&ch.db, ch.p, None).unwrap(), None);
     assert_eq!(ch.kabosu().1, vec![(1, 1000, 0)]);
+}
+
+/// A holder whose script has no address and is long: its mint, and a note sent to it, are counted like anyone's, and
+/// the chain goes on. (Before, the balance row's key ended the chain's thread, at this block at every start.)
+#[test]
+fn a_holder_with_a_long_script_is_counted() {
+    let mut ch = Chain::new(&["tokens"]);
+    let c = ch.p.chain_no;
+    ch.steps(&[]);
+    ch.steps(&[]);
+    ch.steps(&[Step::Inscribe(DEPLOY, 9), Step::Inscribe(MINT, 1), Step::Inscribe(MINT, MULTISIG)]);
+    ch.steps(&[Step::Inscribe(XFER, 1)]);
+    let note = ch.reveals.len() - 1;
+    ch.steps(&[Step::Move(note, MULTISIG)]);
+    assert_eq!(ch.height(), 10);
+    let who = ch.holder(MULTISIG);
+    assert_eq!(who.len(), 270);
+    let one = 10u128.pow(18);
+    assert_eq!(tokens::balances(&ch.db, c, &who), vec![("kabosu".to_string(), (1400 * one).to_string(), "0".to_string())]);
+    assert_eq!(ch.kabosu().1, vec![(1, 600, 0)]);
+    assert!(tokens::owner_name(&who).starts_with("script:") && tokens::owner_name("D9x") == "D9x");
+    // The mint's block taken back takes the balance back.
+    for _ in 0..5 {
+        ch.db.disconnect_tip(c).unwrap();
+    }
+    assert!(tokens::balances(&ch.db, c, &who).is_empty());
+}
+
+/// A name too long for a row is no claim; the next name in the same block is, and the chain goes on.
+#[test]
+fn a_name_too_long_for_a_row_is_no_claim() {
+    let mut ch = Chain::new(&["names"]);
+    let c = ch.p.chain_no;
+    let reg = |n: &str| -> &'static str { Box::leak(format!(r#"{{"p":"dns","op":"reg","name":"{n}"}}"#).into_boxed_str()) };
+    let (long, fits) = (format!("{}.doge", "a".repeat(3000)), format!("{}.doge", "b".repeat(1000)));
+    ch.steps(&[Step::Inscribe(reg(&long), 1), Step::Inscribe(reg(&fits), 1), Step::Inscribe(reg("frog.doge"), 1)]);
+    assert_eq!(ch.height(), 2);
+    assert!(arcade_ledger::names::lookup(&ch.db, c, &long).is_empty());
+    // Too long a label for the "spec" reading, claimed under the other two; the short one under all three.
+    let rules = |n: &str| arcade_ledger::names::lookup(&ch.db, c, n).into_iter().map(|r| r.0).collect::<Vec<_>>();
+    assert_eq!(rules(&fits), ["json", "doge2023"]);
+    assert_eq!(rules("frog.doge"), ["spec", "json", "doge2023"]);
+    // The long one was read as an inscription like the others: only its claim is left out.
+    assert_eq!(arcade_ledger::ord::count(&ch.db, c), 3);
 }
 
 #[test]

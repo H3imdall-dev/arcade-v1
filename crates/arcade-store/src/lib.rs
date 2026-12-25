@@ -20,7 +20,7 @@ use libmdbx::{
 };
 use std::path::Path;
 
-pub use key::KeyBuf;
+pub use key::{KeyBuf, MAX_KEY};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -794,6 +794,27 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s.count("t.v1.a").unwrap(), 11);
+    }
+
+    /// [`MAX_KEY`] is what a table really takes on 4 KiB pages; a longer key is found nowhere and is no error to read.
+    #[test]
+    fn the_longest_key_a_table_takes() {
+        let (_d, p) = tmp();
+        let s = Store::open(&p, &SCHEMA_V1).unwrap();
+        s.write(|w| w.put("t.v1.a", &[1; MAX_KEY], b"v")).unwrap();
+        // SAFETY: sysconf reads a system setting.
+        if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } == 4096 {
+            assert!(s.write(|w| w.put("t.v1.a", &[1; MAX_KEY + 1], b"v")).is_err());
+        }
+        s.read(|r| {
+            assert_eq!(r.get("t.v1.a", &[1; MAX_KEY])?, Some(b"v".to_vec()));
+            for long in [vec![1; MAX_KEY + 1], vec![1; 9000], KeyBuf::new().var(&[1; 256]).done()] {
+                assert_eq!(r.get("t.v1.a", &long)?, None);
+                assert!(r.scan_prefix("t.v1.a", &long)?.is_empty());
+            }
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
