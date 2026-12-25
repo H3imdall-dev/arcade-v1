@@ -1009,7 +1009,7 @@ impl Pair {
 }
 
 fn short(id: &str) -> &str {
-    &id[..id.len().min(12)]
+    id.char_indices().nth(12).map_or(id, |(i, _)| &id[..i])
 }
 
 // ---------------------------------------------------------------- pieces (media.js's wire)

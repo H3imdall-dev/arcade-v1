@@ -304,7 +304,7 @@ fn offers(net: &str, fam: &str) -> Offers {
             continue;
         }
         let c = &nets[net][fam];
-        let Some(id) = c["id"].as_str() else { continue };
+        let Some(id) = c["id"].as_str().filter(|id| v1copy::is_copy_id(id)) else { continue };
         let e = out.entry(id.to_string()).or_default();
         e.1.insert(peer.clone());
         if c["made"] == true {
@@ -352,6 +352,7 @@ pub fn start_job(node: &Node, key: &str, fam: &str, id: Option<String>, keep: bo
     let o = offers(p.net, fam);
     let est = established(node);
     let id = match id {
+        Some(id) if !v1copy::is_copy_id(&id) => return Err("a copy's id is 64 lower-case hex digits".into()),
         Some(id) => id,
         None => pick(&o, &est, min_makers()).map(|x| x.0).ok_or_else(|| format!("no {fam} copy of {} made by {} or more established arcades is offered yet", p.name, min_makers()))?,
     };
@@ -389,8 +390,7 @@ pub fn start_job(node: &Node, key: &str, fam: &str, id: Option<String>, keep: bo
 pub fn cancel(node: &Node, key: &str, fam: &str) -> Result<Value, String> {
     let p = arcade_chain::params::by_key(key).ok_or_else(|| format!("unknown chain {key}"))?;
     let j = st().jobs.remove(&format!("{}/{fam}", p.net)).ok_or("no such fetch")?;
-    let _ = std::fs::remove_dir_all(&j.dir);
-    let _ = node;
+    v1copy::remove_copy(&node.home, &j.dir);
     Ok(json!({"cancelled": true}))
 }
 
@@ -630,10 +630,10 @@ pub fn offered(jk: &str) -> bool {
 }
 
 /// An import is done with its fetch: the job and its folder go.
-pub fn finish(jk: &str) {
+pub fn finish(node: &Node, jk: &str) {
     if let Some(j) = st().jobs.remove(jk) {
         if !j.keep {
-            let _ = std::fs::remove_dir_all(&j.dir);
+            v1copy::remove_copy(&node.home, &j.dir);
         }
     }
 }

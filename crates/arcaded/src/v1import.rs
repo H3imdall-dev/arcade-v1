@@ -123,7 +123,7 @@ fn start_with(node: Arc<Node>, key: &str, wait_secs: u64) -> Result<Value, Strin
             let r = wait_for_copies(&node, p, &cancel, wait_secs).and_then(|(bid, cid, cp)| run(&node, p, &bid, &cid, cp, &cancel));
             crate::coreboot::hold(p.key, false);
             for f in ["blocks", "coins"] {
-                vxshare::finish(&vxshare::job_key(p.net, f));
+                vxshare::finish(&node, &vxshare::job_key(p.net, f));
             }
             match r {
                 Ok(note) => {

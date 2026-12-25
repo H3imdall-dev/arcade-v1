@@ -101,7 +101,7 @@ fn now() -> u64 {
 }
 
 fn short(id: &str) -> String {
-    id[..id.len().min(8)].to_string()
+    crate::v1copy::short_id(id)
 }
 
 // ---------------- frames ----------------
@@ -172,7 +172,7 @@ pub fn tick(link: &mut Link) -> Result<(), LinkError> {
 
 fn offer_of(h: &Heard, net: &str) -> Option<(String, u64, bool)> {
     let sn = &h.nets[net]["sn"];
-    Some((sn["id"].as_str()?.to_string(), sn["h"].as_u64()?, sn["have"] == "all"))
+    Some((sn["id"].as_str().filter(|id| crate::v1copy::is_copy_id(id))?.to_string(), sn["h"].as_u64()?, sn["have"] == "all"))
 }
 
 fn schedule(s: &mut State, peer: &str) {
@@ -525,7 +525,7 @@ fn step(node: &Arc<Node>, p: &'static ChainParams) {
         let dir = j.dir.clone();
         s.jobs.remove(p.net);
         drop(s);
-        let _ = std::fs::remove_dir_all(dir);
+        crate::v1copy::remove_copy(&node.home, &dir);
         return;
     }
     let Some(m) = j.manifest.clone() else { return };
@@ -666,7 +666,7 @@ fn convert(node: &Node, p: &'static ChainParams, dir: &std::path::Path, m: &Valu
     mark["taken"] = json!(now());
     arcade_oldimport::set_copy_state(&node.chain, c, INDEXER, &mark)?;
     let _ = node.app.event("chains", &format!("{}: ledger copy taken in at block {} ({agreed} of {voters} other arcades agree)", p.key, m["height"]));
-    let _ = std::fs::remove_dir_all(dir);
+    crate::v1copy::remove_copy(&node.home, &dir);
     Ok(())
 }
 
@@ -758,7 +758,7 @@ pub fn cancel(node: &Node, key: &str) -> Result<Value, String> {
             s.refused.insert(id.clone());
             drop(s);
             crate::dxfetch::add_cancelled(&node.home, "ledger", &id);
-            let _ = std::fs::remove_dir_all(dir);
+            crate::v1copy::remove_copy(&node.home, &dir);
             let _ = node.app.event("chains", &format!("{}: ledger copy fetch cancelled; copy {} won't be fetched again by itself", p.key, short(&id)));
             Ok(json!({"cancelled": true}))
         }
@@ -812,18 +812,24 @@ mod tests {
     fn best_whole_offer_at_or_below_our_tip() {
         let mut s = State::default();
         let t = now();
-        let hi = |id: &str, h: u64, have: Value| Heard { at: t, nets: json!({"test": {"h": h, "sn": {"id": id, "h": h, "n": 3, "have": have}}}) };
+        let hi = |id: &str, h: u64, have: Value| Heard { at: t, nets: json!({"test": {"h": h, "sn": {"id": id.repeat(32), "h": h, "n": 3, "have": have}}}) };
         s.heard.insert("a".into(), hi("aa", 100, json!("all")));
         s.heard.insert("b".into(), hi("bb", 300, json!([0, 1]))); // still fetching it: not whole
         s.heard.insert("c".into(), hi("cc", 200, json!("all")));
         s.heard.insert("d".into(), hi("cc", 200, json!("all")));
         s.heard.insert("e".into(), hi("ee", 900, json!("all"))); // past our tip
         let (id, h, peers) = best_offer(&s, "test", 500, None).unwrap();
-        assert_eq!((id.as_str(), h, peers), ("cc", 200, vec!["c".to_string(), "d".to_string()]));
-        s.refused.insert("cc".into());
-        assert_eq!(best_offer(&s, "test", 500, None).unwrap().0, "aa");
-        assert_eq!(best_offer(&s, "test", 500, Some("a")).unwrap().0, "aa");
+        assert_eq!((id.as_str(), h, peers), ("cc".repeat(32).as_str(), 200, vec!["c".to_string(), "d".to_string()]));
+        s.refused.insert("cc".repeat(32));
+        assert_eq!(best_offer(&s, "test", 500, None).unwrap().0, "aa".repeat(32));
+        assert_eq!(best_offer(&s, "test", 500, Some("a")).unwrap().0, "aa".repeat(32));
         assert!(best_offer(&s, "test", 50, None).is_none());
+        // An id that isn't one is no offer.
+        for bad in ["../../..", "aa", &"AA".repeat(32), &format!("aaaaaaa\u{e9}{}", "a".repeat(55))] {
+            let mut s = State::default();
+            s.heard.insert("a".into(), Heard { at: t, nets: json!({"test": {"h": 100, "sn": {"id": bad, "h": 100, "n": 3, "have": "all"}}}) });
+            assert!(best_offer(&s, "test", 500, None).is_none(), "{bad}");
+        }
     }
 
     #[test]

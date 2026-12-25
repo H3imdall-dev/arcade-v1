@@ -58,7 +58,7 @@ fn now_s() -> u64 {
 }
 
 fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    id.char_indices().nth(8).map_or(id, |(i, _)| &id[..i])
 }
 
 fn b64() -> &'static base64::engine::GeneralPurpose {

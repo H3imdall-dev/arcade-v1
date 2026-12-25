@@ -114,7 +114,7 @@ fn now() -> u64 {
 }
 
 fn short(id: &str) -> String {
-    id[..id.len().min(8)].to_string()
+    crate::v1copy::short_id(id)
 }
 
 fn rules(p: &ChainParams) -> Option<i64> {
@@ -204,7 +204,7 @@ pub fn tick(link: &mut Link) -> Result<(), LinkError> {
 
 fn offer_of(hi: &Value) -> Option<(String, u64, bool)> {
     let sn = &hi["sn3"];
-    Some((sn["id"].as_str()?.to_string(), sn["h"].as_u64()?, sn["have"] == "all"))
+    Some((sn["id"].as_str().filter(|id| crate::v1copy::is_copy_id(id))?.to_string(), sn["h"].as_u64()?, sn["have"] == "all"))
 }
 
 fn schedule(s: &mut State, peer: &str) {
@@ -591,7 +591,7 @@ fn step(node: &Arc<Node>, p: &'static ChainParams) {
         let dir = j.dir.clone();
         s.jobs.remove(p.net);
         drop(s);
-        let _ = std::fs::remove_dir_all(dir);
+        crate::v1copy::remove_copy(&node.home, &dir);
         return;
     }
     let Some(m) = j.manifest.clone() else {
@@ -603,7 +603,7 @@ fn step(node: &Arc<Node>, p: &'static ChainParams) {
             s.jobs.remove(p.net);
             s.asked.remove(p.net);
             drop(s);
-            let _ = std::fs::remove_dir_all(dir);
+            crate::v1copy::remove_copy(&node.home, &dir);
         }
         return;
     };
@@ -834,7 +834,7 @@ fn convert_job(node: Arc<Node>, p: &'static ChainParams, dir: PathBuf, m: Value,
             let _ = node.app.event("chains", &format!("{}: ord snapshot taken in, walked to {} ({} inscriptions)", p.key, m["height"], rep["inscriptions"]));
             j.phase = "done".into();
             j.detail = format!("trusted: {}", j.detail);
-            let _ = std::fs::remove_dir_all(&dir);
+            crate::v1copy::remove_copy(&node.home, &dir);
         }
         Err(e) => {
             let _ = node.app.event("chains", &format!("{}: ord snapshot refused: {e}", p.key));
@@ -974,7 +974,7 @@ pub fn cancel(node: &Node, key: &str) -> Result<Value, String> {
             s.refused.insert(id.clone());
             drop(s);
             add_cancelled(&node.home, "ord", &id);
-            let _ = std::fs::remove_dir_all(dir);
+            crate::v1copy::remove_copy(&node.home, &dir);
             let _ = node.app.event("chains", &format!("{}: ord snapshot fetch cancelled; snapshot {} won't be fetched again by itself", p.key, short(&id)));
             Ok(json!({"cancelled": true}))
         }

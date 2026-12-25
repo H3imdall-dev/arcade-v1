@@ -205,7 +205,7 @@ fn me(node: &Node) -> String {
 }
 
 fn short(id: &str) -> &str {
-    &id[..id.len().min(16)]
+    id.char_indices().nth(16).map_or(id, |(i, _)| &id[..i])
 }
 
 use arcade_app::now as now_s;
