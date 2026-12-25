@@ -609,9 +609,15 @@ pub fn ask_lender(node: &Node, p: &ChainParams, method: &str, params: Value) -> 
     r(&a[0]).cloned()
 }
 
-/// The same batch on the best lender that answers (up to three tried). An answer with an error in it is held while the
-/// next is asked: one lender's "no such transaction" doesn't speak for them all. The one with the fewest errors counts.
+/// The same batch on the best lender that answers ([`call_any_that`], any answer).
 fn call_any(node: &Node, p: &ChainParams, calls: Value) -> Result<(String, Vec<Value>), String> {
+    call_any_that(node, p, calls, |_, _| true)
+}
+
+/// The same batch on the best lender that answers (up to three tried). One whose answer to a call isn't what was asked
+/// for (`fits`: the call's place, its result) is passed over. An answer with an error in it is held while the
+/// next is asked: one lender's "no such transaction" doesn't speak for them all. The one with the fewest errors counts.
+fn call_any_that(node: &Node, p: &ChainParams, calls: Value, fits: impl Fn(usize, &Value) -> bool) -> Result<(String, Vec<Value>), String> {
     let ls = lenders(node, p);
     if ls.is_empty() {
         return Err(format!("no arcade on the mesh lends {} right now", p.name));
@@ -621,6 +627,11 @@ fn call_any(node: &Node, p: &ChainParams, calls: Value) -> Result<(String, Vec<V
     for a in ls.iter().take(3) {
         match call(node, a, p, calls.clone()) {
             Ok(v) if v.len() == calls.as_array().map(|x| x.len()).unwrap_or(0) => {
+                if v.iter().enumerate().any(|(i, x)| r(x).is_ok_and(|x| !fits(i, x))) {
+                    fail(a, "not what was asked for");
+                    last = format!("{a}: its answer isn't what was asked for");
+                    continue;
+                }
                 let errors = v.iter().filter(|x| r(x).is_err()).count();
                 if errors == 0 {
                     return Ok((a.clone(), v));
@@ -2872,20 +2883,25 @@ fn later(node: &Node, p: &'static ChainParams, lenders: Vec<String>, hx: String,
     }
 }
 
+/// The transaction in a lender's answer, if it is `txid`.
+fn tx_named(p: &ChainParams, got: &Value, txid: &arcade_chain::Hash256) -> Result<Tx, String> {
+    let raw = hex::decode(got.as_str().ok_or("not hex")?).map_err(|e| e.to_string())?;
+    let tx = Tx::parse_with(&raw, &p.format).map_err(|e| e.to_string())?;
+    if tx.txid != *txid {
+        return Err("the lender's transaction has another txid".into());
+    }
+    Ok(tx)
+}
+
 /// Transactions of a borrowed chain, from a lender's Core in as few asks as the batch limit allows (each checked
 /// against its txid).
 pub fn raw_txs(node: &Node, p: &ChainParams, txids: &[arcade_chain::Hash256]) -> Result<HashMap<arcade_chain::Hash256, Tx>, String> {
     let mut out = HashMap::new();
     for part in txids.chunks(crate::coreshare::MAX_CALLS) {
         let calls: Vec<Value> = part.iter().map(|t| json!(["getrawtransaction", [t.to_hex(), 0]])).collect();
-        let (_, a) = call_any(node, p, Value::Array(calls))?;
+        let (_, a) = call_any_that(node, p, Value::Array(calls), |i, x| tx_named(p, x, &part[i]).is_ok())?;
         for (want, got) in part.iter().zip(a.iter()) {
-            let raw = hex::decode(r(got)?.as_str().ok_or("not hex")?).map_err(|e| e.to_string())?;
-            let tx = Tx::parse_with(&raw, &p.format).map_err(|e| e.to_string())?;
-            if tx.txid != *want {
-                return Err("the lender's transaction has another txid".into());
-            }
-            out.insert(*want, tx);
+            out.insert(*want, tx_named(p, r(got)?, want)?);
         }
     }
     Ok(out)
@@ -2893,14 +2909,8 @@ pub fn raw_txs(node: &Node, p: &ChainParams, txids: &[arcade_chain::Hash256]) ->
 
 /// A transaction of a borrowed chain, from a lender's Core (checked against its txid).
 pub fn raw_tx(node: &Node, p: &ChainParams, txid: &arcade_chain::Hash256) -> Result<Tx, String> {
-    let (_, a) = call_any(node, p, json!([["getrawtransaction", [txid.to_hex(), 0]]]))?;
-    let hx = r(&a[0])?;
-    let raw = hex::decode(hx.as_str().ok_or("not hex")?).map_err(|e| e.to_string())?;
-    let tx = Tx::parse_with(&raw, &p.format).map_err(|e| e.to_string())?;
-    if tx.txid != *txid {
-        return Err("the lender's transaction has another txid".into());
-    }
-    Ok(tx)
+    let (_, a) = call_any_that(node, p, json!([["getrawtransaction", [txid.to_hex(), 0]]]), |_, x| tx_named(p, x, txid).is_ok())?;
+    tx_named(p, r(&a[0])?, txid)
 }
 
 // ---------------- status ----------------
