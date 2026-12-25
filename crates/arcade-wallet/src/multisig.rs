@@ -182,13 +182,13 @@ impl Multi {
         if !self.keys.contains(&pk) {
             return Err("the key is not one of this multisig's".into());
         }
-        Ok(crate::legacy::sign_for(p, key, &self.digest(tx, i, coin.value, wrap)?, SIGHASH_ALL))
+        Ok(crate::legacy::sign_for(p, key, &self.digest(p, tx, i, coin.value, wrap)?, SIGHASH_ALL))
     }
 
     /// The SIGHASH_ALL digest a signature for input `i` (a coin of `value`) signs.
-    pub(crate) fn digest(&self, tx: &Tx, i: usize, value: u64, wrap: Wrap) -> Result<[u8; 32], String> {
+    pub(crate) fn digest(&self, p: &ChainParams, tx: &Tx, i: usize, value: u64, wrap: Wrap) -> Result<[u8; 32], String> {
         Ok(match wrap {
-            Wrap::Sh => crate::legacy::sighash(&crate::verify::shape(tx), i, &self.script(), SIGHASH_ALL)?,
+            Wrap::Sh => crate::legacy::sighash(&crate::verify::shape(p, tx), i, &self.script(), SIGHASH_ALL)?,
             Wrap::Wsh | Wrap::ShWsh => crate::verify::bip143(tx, i, &self.script(), value, SIGHASH_ALL),
         })
     }
@@ -354,6 +354,7 @@ mod tests {
             let shape = Shape {
                 version: 2,
                 time: None,
+                prefix: None,
                 inputs: coins.iter().map(|c| In { prevout: c.outpoint, sequence: u32::MAX }).collect(),
                 outputs: vec![(2_900_000, arcade_ledger::address::p2pkh_script(&[7; 20]))],
                 lock_time: 0,

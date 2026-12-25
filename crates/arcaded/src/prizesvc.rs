@@ -525,6 +525,7 @@ fn lot_leg(node: &Node, p: &Value, n: i64) -> Result<Lot, String> {
     let shape = Shape {
         version: 1,
         time: None,
+        prefix: None,
         inputs: vec![In { prevout: piece, sequence: u32::MAX }, In { prevout: coin, sequence: u32::MAX }],
         outputs: vec![(0, opret), (paid, pool_script.clone())],
         lock_time: 0,

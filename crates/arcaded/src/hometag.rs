@@ -128,9 +128,13 @@ pub(crate) fn chains(node: &Node) -> Vec<&'static ChainParams> {
     out
 }
 
-/// An address's key hash (any chain's p2pkh form).
+/// An address's key hash (any chain's p2pkh form). A script address isn't a key's: its hash is of a script, and the
+/// same 20 bytes as a key's name nobody. (One whose version is another chain's plain one reads as that chain's.)
 fn key_hash(address: &str) -> Option<Vec<u8>> {
-    decode_base58check(address).filter(|(_, h)| h.len() == 20).map(|(_, h)| h)
+    let plain = |v: u8| {
+        arcade_chain::params::ALL_CHAINS.iter().any(|p| p.p2pkh_version == v) || [arcade_arc::params::MAINNET.p2pkh_version, arcade_arc::params::TESTNET.p2pkh_version].contains(&v)
+    };
+    decode_base58check(address).filter(|(v, h)| h.len() == 20 && plain(*v)).map(|(_, h)| h)
 }
 
 /// Whether two addresses (any chain's p2pkh form) are the same key.
@@ -212,7 +216,7 @@ pub enum Found {
 fn one_of(rows: Vec<(&'static ChainParams, String)>) -> Found {
     match rows.first() {
         None => Found::None,
-        Some(first) if rows.iter().all(|r| key_hash(&r.1) == key_hash(&first.1)) => Found::One(first.0, first.1.clone()),
+        Some(first) if rows.iter().all(|r| same_key(&r.1, &first.1)) => Found::One(first.0, first.1.clone()),
         Some(_) => Found::Many(rows),
     }
 }
@@ -991,5 +995,15 @@ pub(crate) mod tests {
         assert_eq!(key_hash(&a), key_hash(&b));
         assert_eq!(address_on(home, &b).as_deref(), Some(a.as_str()));
         assert!(address_on(home, "not an address").is_none());
+        // A script address with the same 20 bytes is not that key, and has no address elsewhere.
+        let ltc = &arcade_chain::params::LITECOIN_MAIN;
+        let nested = base58check(ltc.p2sh_version, &[7; 20]);
+        assert!(!same_key(&nested, &a) && address_on(home, &nested).is_none() && same_key(&nested, &nested));
+        // ARCADE's own addresses are keys' on both its networks.
+        for net in ["arc", "arctest"] {
+            if let Some(p) = crate::arcsvc::params_for(net) {
+                assert!(same_key(&base58check(p.p2pkh_version, &[7; 20]), &a), "{net}");
+            }
+        }
     }
 }

@@ -417,7 +417,7 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         }
     }
     let pay_to = match &x.pay {
-        Some((a, v)) => Some((*v, arcade_ledger::address::script_for_address(p, a).ok_or_else(|| format!("the payee {a} is not a {} address", p.name))?)),
+        Some((a, v)) => Some((*v, crate::coinsend::pay_script(p, a).map_err(|e| format!("the payee: {e}"))?)),
         None => None,
     };
     let to = to.map(str::trim).filter(|t| !t.is_empty());
@@ -425,7 +425,7 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         let (sk, pk) = crate::swaps::wallet_key(node, p)?;
         let own = crate::swaps::p2pkh_of(&pk);
         let to_script = match to {
-            Some(a) => arcade_ledger::address::script_for_address(p, a).ok_or_else(|| format!("that is not a {} address", p.name))?,
+            Some(a) => crate::coinsend::pay_script(p, a)?,
             None => own.clone(),
         };
         let to_text = to.map(str::to_string).unwrap_or_else(|| arcade_ledger::address::base58check(p.p2pkh_version, &arcade_ledger::address::hash160(&pk.serialize())));

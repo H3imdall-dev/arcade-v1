@@ -197,7 +197,7 @@ fn pay_to(node: &Node, p: &'static ChainParams, to: &str) -> Result<Vec<u8>, Str
     } else {
         to.to_string()
     };
-    arcade_ledger::address::script_for_address(p, &address).ok_or_else(|| format!("{address} isn't a {} address", p.name))
+    crate::coinsend::pay_script(p, &address)
 }
 
 /// psbt.send: `amount` (smallest units) to `to`, change back.
@@ -286,6 +286,7 @@ fn feed_act(node: &Node, w: &Who, req: &Value) -> R {
 fn finalize(node: &Node, req: &Value) -> R {
     let p = chain_of(node, req)?;
     let mut ps = Psbt::parse(&crate::psbt::decode_text(req["psbt"].as_str().ok_or("psbt: the signed PSBT (base64 or hex)")?)?)?;
+    ps.prefix = arcade_wallet::legacy::prefix(p);
     let raw = ps.finalize_p2pkh()?;
     let tx = Tx::parse_with(&raw, &p.format).map_err(|e| format!("not a {} transaction: {e}", p.name))?;
     let ins: Option<u64> = (0..ps.inputs.len()).map(|i| ps.input(i).coin.map(|c| c.0)).sum();
@@ -331,6 +332,7 @@ mod tests {
         let shape = arcade_wallet::legacy::Shape {
             version: 1,
             time: None,
+            prefix: None,
             inputs: vec![arcade_wallet::legacy::In { prevout: OutPoint { txid: Hash256([n; 32]), vout: 0 }, sequence: u32::MAX }],
             outputs: vec![(value, script.to_vec())],
             lock_time: 0,
@@ -406,7 +408,7 @@ mod tests {
         let mut wrong = back.clone();
         let mut k = vec![0x02];
         k.extend_from_slice(&opk.serialize());
-        let digest = arcade_wallet::legacy::sighash(&arcade_wallet::legacy::Shape { version: 1, time: None, inputs: vec![arcade_wallet::legacy::In { prevout: chosen[0].outpoint, sequence: u32::MAX }], outputs: outputs.clone(), lock_time: 0 }, 0, &mine, 1).unwrap();
+        let digest = arcade_wallet::legacy::sighash(&arcade_wallet::legacy::Shape { version: 1, time: None, prefix: None, inputs: vec![arcade_wallet::legacy::In { prevout: chosen[0].outpoint, sequence: u32::MAX }], outputs: outputs.clone(), lock_time: 0 }, 0, &mine, 1).unwrap();
         wrong.inputs[0].push((k, arcade_wallet::legacy::sign(&other, &digest, 1)));
         assert!(wrong.finalize_p2pkh().is_err());
         let mut bad = signed.clone();

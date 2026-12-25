@@ -85,6 +85,15 @@ pub(crate) fn serialize(p: &ChainParams, version: i32, time: u32, ins: &[(OutPoi
     o
 }
 
+/// The hash a legacy signature on `p` signs, over `pre` (the transaction as it is signed, its hash type last): the
+/// chain's own prefix first ([`crate::legacy::prefix`]).
+fn message(p: &ChainParams, pre: &[u8]) -> arcade_chain::Hash256 {
+    match crate::legacy::prefix(p) {
+        Some(x) => sha256d(&[&x[..], pre].concat()),
+        None => sha256d(pre),
+    }
+}
+
 /// Sign every input (all P2PKH, all spendable by `key`) with SIGHASH_ALL.
 pub fn sign_p2pkh(p: &ChainParams, utxos: &[Utxo], outs: &[TxOutSpec], key: &SecretKey, time: u32) -> Tx {
     let pk: PublicKey = PublicKey::from_secret_key(SECP256K1, key);
@@ -97,7 +106,7 @@ pub fn sign_p2pkh(p: &ChainParams, utxos: &[Utxo], outs: &[TxOutSpec], key: &Sec
             .collect();
         let mut pre = serialize(p, 1, time, &ins, outs);
         pre.extend_from_slice(&SIGHASH_ALL.to_le_bytes());
-        let digest = sha256d(&pre);
+        let digest = message(p, &pre);
         let sig = crate::oldtables::sign_for(p, key, &digest.0);
         let mut der = sig.serialize_der().to_vec();
         der.push(SIGHASH_ALL as u8);
@@ -130,7 +139,7 @@ pub fn verify_p2pkh_input(p: &ChainParams, tx: &Tx, utxos: &[Utxo], i: usize) ->
         tx.outputs.iter().map(|o| TxOutSpec { value: o.value, script: o.script_pubkey.clone() }).collect();
     let mut pre = serialize(p, tx.version, tx.time.unwrap_or(0), &ins, &outs);
     pre.extend_from_slice(&SIGHASH_ALL.to_le_bytes());
-    let digest = sha256d(&pre);
+    let digest = message(p, &pre);
     let Some((&ht, der)) = sig.split_last() else { return false };
     if ht as u32 != SIGHASH_ALL {
         return false;
@@ -263,7 +272,7 @@ pub fn sign_keys(p: &ChainParams, version: i32, utxos: &[Utxo], outs: &[TxOutSpe
             let mut pre = serialize(p, version, time, &ins, outs);
             pre.extend_from_slice(&SIGHASH_ALL.to_le_bytes());
             let mut ss = Vec::new();
-            push(&mut ss, &ecdsa(sha256d(&pre).0, s.key));
+            push(&mut ss, &ecdsa(message(p, &pre).0, s.key));
             push(&mut ss, &s.pk.serialize());
             script_sigs.push(ss);
             witnesses.push(Vec::new());

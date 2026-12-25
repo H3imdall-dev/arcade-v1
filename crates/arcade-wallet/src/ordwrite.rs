@@ -53,7 +53,7 @@ pub fn reveal(p: &ChainParams, key: &SecretKey, commit: OutPoint, ctype: &str, b
     let pk = PublicKey::from_secret_key(SECP256K1, key);
     let env = envelope(ctype.as_bytes(), body);
     let r = redeem(&pk, env.len());
-    let shape = Shape { version: 1, time: p.format.tx_time.then_some(time), inputs: vec![In { prevout: commit, sequence: 0xffff_ffff }], outputs, lock_time: 0 };
+    let shape = Shape { version: 1, time: p.format.tx_time.then_some(time), prefix: legacy::prefix(p), inputs: vec![In { prevout: commit, sequence: 0xffff_ffff }], outputs, lock_time: 0 };
     let d = legacy::sighash(&shape, 0, &r, ALL)?;
     let mut ss = Vec::new();
     for item in &env {
@@ -85,6 +85,7 @@ pub fn inscribe(p: &ChainParams, key: &SecretKey, coins: &[Utxo], ctype: &str, b
     let shape = Shape {
         version: 1,
         time: p.format.tx_time.then_some(time),
+        prefix: legacy::prefix(p),
         inputs: vec![In { prevout: OutPoint { txid: commit.txid, vout }, sequence: 0xffff_ffff }],
         outputs: vec![(value, to.to_vec())],
         lock_time: 0,
@@ -123,7 +124,7 @@ pub fn reveal_chunked(p: &ChainParams, key: &SecretKey, commit: OutPoint, ctype:
     let pk = PublicKey::from_secret_key(SECP256K1, key);
     let env = chunked(ctype.as_bytes(), body);
     let r = redeem(&pk, env.len());
-    let shape = Shape { version: 1, time: p.format.tx_time.then_some(time), inputs: vec![In { prevout: commit, sequence: 0xffff_ffff }], outputs, lock_time: 0 };
+    let shape = Shape { version: 1, time: p.format.tx_time.then_some(time), prefix: legacy::prefix(p), inputs: vec![In { prevout: commit, sequence: 0xffff_ffff }], outputs, lock_time: 0 };
     let d = legacy::sighash(&shape, 0, &r, ALL)?;
     let mut ss = Vec::new();
     for item in &env {
@@ -242,7 +243,7 @@ pub fn partials(ctype: &[u8], body: &[u8]) -> Result<Vec<Vec<Vec<u8>>>, String> 
 
 /// A reveal: `pushes`, the key's signature and the redeem script `r`, spending `prev`, paying `outputs`.
 fn sign_partial(p: &ChainParams, key: &SecretKey, prev: OutPoint, pushes: &[Vec<u8>], r: &[u8], outputs: Vec<(u64, Vec<u8>)>, time: u32) -> Result<Vec<u8>, String> {
-    let shape = Shape { version: 1, time: p.format.tx_time.then_some(time), inputs: vec![In { prevout: prev, sequence: 0xffff_ffff }], outputs, lock_time: 0 };
+    let shape = Shape { version: 1, time: p.format.tx_time.then_some(time), prefix: legacy::prefix(p), inputs: vec![In { prevout: prev, sequence: 0xffff_ffff }], outputs, lock_time: 0 };
     let d = legacy::sighash(&shape, 0, r, ALL)?;
     let mut ss = Vec::new();
     for item in pushes {
@@ -726,7 +727,7 @@ mod maker_tests {
             }
             push(&mut ss, sig);
             push(&mut ss, r);
-            let shape = Shape { version: 1, time: None, inputs: vec![In { prevout: OutPoint { txid: arcade_chain::Hash256([6; 32]), vout: 0 }, sequence: 0xffff_ffff }], outputs: vec![(100_000, own.clone())], lock_time: 0 };
+            let shape = Shape { version: 1, time: None, prefix: None, inputs: vec![In { prevout: OutPoint { txid: arcade_chain::Hash256([6; 32]), vout: 0 }, sequence: 0xffff_ffff }], outputs: vec![(100_000, own.clone())], lock_time: 0 };
             Tx::parse_with(&legacy::serialize(&shape, &[ss]), &p.format).unwrap()
         };
         let dropped = named(0x75);
