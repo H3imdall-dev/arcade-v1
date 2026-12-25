@@ -526,10 +526,10 @@ fn read_map(b: &[u8], i: &mut usize) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
         if kl == 0 {
             return Some(out);
         }
-        let key = b.get(*i..*i + kl)?.to_vec();
+        let key = b.get(*i..i.checked_add(kl)?)?.to_vec();
         *i += kl;
         let vl = read_varint(b, i)? as usize;
-        let val = b.get(*i..*i + vl)?.to_vec();
+        let val = b.get(*i..i.checked_add(vl)?)?.to_vec();
         *i += vl;
         out.push((key, val));
         if out.len() > 1000 {
