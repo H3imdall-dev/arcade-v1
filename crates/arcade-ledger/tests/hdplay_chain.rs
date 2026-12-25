@@ -1,0 +1,788 @@
+//! HDPlay (arcade_ledger::hdplay) through a real chain store with the ord and maps indexes. Every inscription here is
+//! signed (its reveal's lock script starts with its maker's key, as the Doginals inscribers write it), every item is a
+//! real inscription moved by real transactions, and every offer is signed with a real key and checked as the index
+//! checks it.
+use arcade_chain::encode::write_varint;
+use arcade_chain::hash::{hash160, merkle_root};
+use arcade_chain::params::{ChainParams, DIGIBYTE_MAIN};
+use arcade_chain::{Block, Hash256, Header, Tx};
+use arcade_chaindb::ChainDb;
+use arcade_ledger::hdplay as hd;
+use secp256k1::{PublicKey, SecretKey, SECP256K1};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+fn push(v: &[u8]) -> Vec<u8> {
+    let mut s = Vec::new();
+    match v.len() {
+        n if n < 0x4c => s.push(n as u8),
+        n if n <= 0xff => {
+            s.push(0x4c);
+            s.push(n as u8);
+        }
+        n => {
+            s.push(0x4d);
+            s.extend_from_slice(&(n as u16).to_le_bytes());
+        }
+    }
+    s.extend_from_slice(v);
+    s
+}
+
+/// A small number as a script number push (OP_0, OP_1..OP_16).
+fn small(n: usize) -> Vec<u8> {
+    vec![if n == 0 { 0 } else { 0x50 + n as u8 }]
+}
+
+struct Key {
+    sk: SecretKey,
+    pk: Vec<u8>,
+}
+
+impl Key {
+    fn new(n: u8) -> Key {
+        let sk = SecretKey::from_slice(&[n; 32]).unwrap();
+        let pk = PublicKey::from_secret_key(SECP256K1, &sk).serialize().to_vec();
+        Key { sk, pk }
+    }
+    fn script(&self) -> Vec<u8> {
+        [vec![0x76, 0xa9, 0x14], hash160(&self.pk).to_vec(), vec![0x88, 0xac]].concat()
+    }
+    fn addr(&self, p: &ChainParams) -> String {
+        arcade_ledger::address::base58check(p.p2pkh_version, &hash160(&self.pk))
+    }
+    /// A Doginal's lock: the key, OP_CHECKSIGVERIFY, drops, OP_TRUE.
+    fn redeem(&self) -> Vec<u8> {
+        [vec![33u8], self.pk.clone(), vec![0xad, 0x75, 0x75, 0x51]].concat()
+    }
+}
+
+/// A transaction: inputs (txid, vout, scriptSig), outputs (value, script); `nonce` its lock time (unique).
+fn txn(inputs: &[(Hash256, u32, Vec<u8>)], outs: &[(u64, Vec<u8>)], nonce: u32) -> Tx {
+    let mut o = 1i32.to_le_bytes().to_vec();
+    if inputs.is_empty() {
+        write_varint(&mut o, 1);
+        o.extend_from_slice(&[0; 32]);
+        o.extend_from_slice(&u32::MAX.to_le_bytes());
+        write_varint(&mut o, 4);
+        o.extend_from_slice(&nonce.to_le_bytes());
+        o.extend_from_slice(&u32::MAX.to_le_bytes());
+    } else {
+        write_varint(&mut o, inputs.len() as u64);
+        for (prev, vout, sig) in inputs {
+            o.extend_from_slice(&prev.0);
+            o.extend_from_slice(&vout.to_le_bytes());
+            write_varint(&mut o, sig.len() as u64);
+            o.extend_from_slice(sig);
+            o.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+    }
+    write_varint(&mut o, outs.len() as u64);
+    for (v, s) in outs {
+        o.extend_from_slice(&v.to_le_bytes());
+        write_varint(&mut o, s.len() as u64);
+        o.extend_from_slice(s);
+    }
+    o.extend_from_slice(&nonce.to_le_bytes());
+    Tx::parse(&o).unwrap()
+}
+
+fn block(prev: Hash256, txs: Vec<Tx>, time: u32) -> Block {
+    let ids: Vec<_> = txs.iter().map(|t| t.txid).collect();
+    let header = Header { version: 1, prev, merkle_root: merkle_root(&ids), time, bits: 0x207fffff, nonce: 0 };
+    let mut raw = header.encode().to_vec();
+    write_varint(&mut raw, txs.len() as u64);
+    for t in &txs {
+        raw.extend_from_slice(&t.raw);
+    }
+    Block::parse(&raw).unwrap()
+}
+
+/// A coin: (txid, vout, value).
+type Coin = (Hash256, u32, u64);
+
+struct Chain {
+    db: ChainDb,
+    p: &'static ChainParams,
+    tip: Hash256,
+    nonce: u32,
+    _dir: tempfile::TempDir,
+}
+
+impl Chain {
+    fn new() -> Chain {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+        let g = block(Hash256::ZERO, vec![txn(&[], &[(50, vec![0x51])], 0)], 1);
+        let mut p: ChainParams = DIGIBYTE_MAIN.clone();
+        p.net = "dgbreg";
+        p.genesis = Box::leak(g.hash().to_hex().into_boxed_str());
+        p.genesis_header = "";
+        p.format = arcade_chain::params::PEPECOIN_TEST.format.clone();
+        let p: &'static ChainParams = Box::leak(Box::new(p));
+        db.add_indexer(p.chain_no, Arc::new(arcade_ledger::ord::OrdIndexer::new(&["maps"]))).unwrap();
+        db.connect_blocks(p, &[g.clone()]).unwrap();
+        let mut ch = Chain { db, p, tip: g.hash(), nonce: 1, _dir: dir };
+        for _ in 0..8 {
+            ch.mine(vec![]);
+        }
+        ch
+    }
+    fn mine(&mut self, mut txs: Vec<Tx>) -> Hash256 {
+        self.nonce += 1;
+        txs.insert(0, txn(&[], &[(5000, vec![0x51])], self.nonce));
+        let b = block(self.tip, txs, self.nonce);
+        self.db.connect_blocks_checked(self.p, &[b.clone()], false).unwrap();
+        self.tip = b.hash();
+        b.hash()
+    }
+    fn undo(&mut self) {
+        self.tip = self.db.disconnect_tip(self.p.chain_no).unwrap().hash;
+    }
+    fn height(&self) -> u32 {
+        self.db.tip(self.p.chain_no).unwrap().unwrap().height
+    }
+    /// A new coin of `value` to `script` (made up: a null input), in its own block.
+    fn coin(&mut self, value: u64, script: &[u8]) -> Coin {
+        self.nonce += 1;
+        let t = txn(&[], &[(value, script.to_vec())], self.nonce);
+        let id = t.txid;
+        self.mine(vec![t]);
+        (id, 0, value)
+    }
+    /// An inscription of `body` (type `ct`), its reveal signed by `by` (None: a lock with no key), first sent to `to`.
+    fn inscribe_by(&mut self, ct: &str, body: &[u8], by: Option<&Key>, to: &[u8]) -> (String, Coin) {
+        let fund = self.coin(200_000, &[0x51]);
+        // Pieces of 240 bytes, as Doginals inscribers write them.
+        let chunks: Vec<&[u8]> = body.chunks(240).collect();
+        let mut s = [push(b"ord"), small(chunks.len()), push(ct.as_bytes())].concat();
+        for (i, ch) in chunks.iter().enumerate() {
+            s.extend(small(chunks.len() - 1 - i));
+            s.extend(push(ch));
+        }
+        s.extend(push(&[0x30; 71]));
+        s.extend(push(&by.map(|k| k.redeem()).unwrap_or_else(|| vec![0x51])));
+        self.nonce += 1;
+        let t = txn(&[(fund.0, 0, s)], &[(100_000, to.to_vec())], self.nonce);
+        let id = t.txid;
+        self.mine(vec![t]);
+        (format!("{}i0", id.to_hex()), (id, 0, 100_000))
+    }
+    /// Inscribed by `k` to its own address.
+    fn inscribe(&mut self, ct: &str, body: &[u8], k: &Key) -> (String, Coin) {
+        self.inscribe_by(ct, body, Some(k), &k.script())
+    }
+    fn json(&mut self, v: Value, k: &Key) -> (String, Coin) {
+        self.inscribe("application/json", v.to_string().as_bytes(), k)
+    }
+    /// The inscription on `coin` sent whole to `to`.
+    fn send(&mut self, coin: Coin, to: &[u8]) -> Coin {
+        self.nonce += 1;
+        let t = txn(&[(coin.0, coin.1, push(&[0x30; 71]))], &[(coin.2, to.to_vec())], self.nonce);
+        let id = t.txid;
+        self.mine(vec![t]);
+        (id, 0, coin.2)
+    }
+    /// The inscription on `coin` sent whole to `to`, spent by `k` (its scriptSig ends in k's public key).
+    fn send_by(&mut self, coin: Coin, to: &[u8], k: &Key) -> Coin {
+        self.nonce += 1;
+        let t = txn(&[(coin.0, coin.1, [push(&[0x30; 71]), push(&k.pk)].concat())], &[(coin.2, to.to_vec())], self.nonce);
+        let id = t.txid;
+        self.mine(vec![t]);
+        (id, 0, coin.2)
+    }
+    fn info(&self, id: &str) -> Value {
+        hd::item_info(&self.db, self.p, id).unwrap_or(Value::Null)
+    }
+    fn game(&self, tag: &str) -> Value {
+        hd::game(&self.db, self.p, tag).unwrap_or(Value::Null)
+    }
+    /// `n` pictures inscribed by `k` to itself: (id, coin) each.
+    fn pictures(&mut self, k: &Key, n: u8, mark: u8) -> Vec<(String, Coin)> {
+        (0..n).map(|i| self.inscribe("image/png", &[b"\x89PNG item ".as_slice(), &[mark, i]].concat(), k)).collect()
+    }
+}
+
+/// The seller's offer for the item on `coin` (prev tx `prev`, or none): input 1 the item, output 1 the seller's
+/// payment, signed SIGHASH_SINGLE|ANYONECANPAY. Input 0 and output 0 are the buyer's to fill. Base64 PSBT.
+fn offer(seller: &Key, coin: Coin, prev: Option<&Tx>, pay: u64) -> (String, Vec<u8>) {
+    let unsigned = txn(&[(Hash256::ZERO, 0, vec![]), (coin.0, coin.1, vec![])], &[(0, vec![]), (pay, seller.script())], 0);
+    let digest = hd::sighash_single_acp(&unsigned, 1, &seller.script(), 0x83).unwrap();
+    let mut sig = SECP256K1.sign_ecdsa(&secp256k1::Message::from_digest(digest), &seller.sk).serialize_der().to_vec();
+    sig.push(0x83);
+    let mut b = b"psbt\xff".to_vec();
+    let kv = |b: &mut Vec<u8>, k: &[u8], v: &[u8]| {
+        write_varint(b, k.len() as u64);
+        b.extend_from_slice(k);
+        write_varint(b, v.len() as u64);
+        b.extend_from_slice(v);
+    };
+    kv(&mut b, &[0], &unsigned.encode_legacy());
+    b.push(0);
+    b.push(0); // input 0: the buyer's
+    if let Some(prev) = prev {
+        kv(&mut b, &[0], &prev.raw);
+    }
+    kv(&mut b, &[[2u8].as_slice(), &seller.pk].concat(), &sig);
+    b.push(0);
+    b.push(0);
+    b.push(0);
+    use base64::Engine as _;
+    (base64::engine::general_purpose::STANDARD.encode(&b), sig)
+}
+
+fn kinds() -> Value {
+    json!({
+        "character": {"roll": [["billy",25],["dead",25],["briggimus",18],["punk",18],["minidoge",10],["heimdall",4]], "sell_opened": true},
+        "supply": {"on": "dogemap"},
+    })
+}
+
+fn entries(items: &[(String, Coin)], kind: &str, from_n: u64) -> Vec<Value> {
+    items.iter().enumerate().map(|(i, (id, _))| json!({"id": id, "kind": kind, "tier": 1, "n": format!("{}", from_n + i as u64)})).collect()
+}
+
+/// A buy in the one-coin layout: the buyer's coin, the item (with the offer's signature) and a small coin in; the
+/// buyer's change, the seller's payment, the item to the buyer and `extra` outputs out.
+fn buy(ch: &mut Chain, buyer: &Key, seller: &Key, item: Coin, sig: &[u8], pay: u64, extra: &[(u64, Vec<u8>)]) -> Tx {
+    let fund = ch.coin(pay + 1_000_000_000, &buyer.script());
+    let more = ch.coin(50_000_000, &buyer.script());
+    ch.nonce += 1;
+    let mut outs = vec![(fund.2 - pay, buyer.script()), (pay, seller.script()), (item.2, buyer.script())];
+    outs.extend_from_slice(extra);
+    let t = txn(&[(fund.0, fund.1, push(&[0x30; 71])), (item.0, item.1, [push(sig), push(&seller.pk)].concat()), (more.0, more.1, push(&[0x30; 71]))], &outs, ch.nonce);
+    ch.mine(vec![t.clone()]);
+    t
+}
+
+#[test]
+fn a_game_deploys_tests_goes_live_and_trades() {
+    let creator = Key::new(1);
+    let (player, seller, buyer, stranger) = (Key::new(2), Key::new(3), Key::new(4), Key::new(5));
+    let mut ch = Chain::new();
+    let p = ch.p;
+    let (c_addr, pl_addr, s_addr, b_addr) = (creator.addr(p), player.addr(p), seller.addr(p), buyer.addr(p));
+
+    ch.inscribe("text/plain;charset=utf-8", b"1.dogemap", &player);
+    ch.inscribe("text/plain;charset=utf-8", b"2.dogemap", &buyer);
+    let items = ch.pictures(&creator, 12, 0);
+    // Sent to the creator by someone else, or inscribed by the creator to someone else: never items.
+    let (gift, _) = ch.inscribe_by("image/png", b"\x89PNG a gift", Some(&stranger), &creator.script());
+    let (theirs, _) = ch.inscribe_by("image/png", b"\x89PNG sent away", Some(&creator), &player.script());
+
+    // ---- deploys that don't count
+    let deploy = |list: Vec<Value>, test: bool| {
+        json!({"p": "hdplay", "op": "deploy", "tag": "dogecraft", "v": 1, "name": "DogeCraft", "fee_bps": 100, "fee_min": "0.01",
+               "saves": {"on": "dogemap", "from": 0, "max": 102400}, "test": test, "series": {"kinds": kinds(), "items": list}})
+    };
+    let mut nine = entries(&items[..9], "supply", 1);
+    nine.push(json!({"id": gift, "kind": "supply"}));
+    nine.push(json!({"id": theirs, "kind": "supply"}));
+    ch.json(deploy(nine, true), &creator);
+    assert!(ch.game("dogecraft").is_null(), "nine items of its own: ignored, the tag stays free");
+    ch.json(deploy(entries(&items[..10], "supply", 1), true), &stranger);
+    assert!(ch.game("dogecraft").is_null(), "someone else's items: ignored");
+    let mut bad = deploy(entries(&items[..10], "supply", 1), true);
+    bad["v"] = json!(2);
+    ch.json(bad, &creator);
+    assert!(ch.game("dogecraft").is_null(), "an unknown version: ignored");
+    for name in [Value::Null, json!(""), json!("   "), json!("x".repeat(65)), json!(7)] {
+        let mut bad = deploy(entries(&items[..10], "supply", 1), true);
+        bad["name"] = name.clone();
+        ch.json(bad, &creator);
+        assert!(ch.game("dogecraft").is_null(), "no name ({name}): ignored");
+    }
+
+    // ---- the test deploy: ten supply crates
+    let (deploy_id, _) = ch.json(deploy(entries(&items[..10], "supply", 1), true), &creator);
+    let g = ch.game("dogecraft");
+    assert_eq!((g["id"].as_str(), g["owner"].as_str(), g["test"].as_bool(), g["live"].as_bool()), (Some(deploy_id.as_str()), Some(c_addr.as_str()), Some(true), Some(true)), "{g}");
+    assert_eq!((g["fee_bps"].as_u64(), g["fee_min"].as_u64(), g["pay_to"].as_str(), g["saves"]["max"].as_u64()), (Some(100), Some(1_000_000), Some(c_addr.as_str()), Some(102_400)));
+    assert!(g["lapses_at"].is_u64());
+    assert_eq!(hd::games(&ch.db, p).len(), 1);
+    // A later deploy of the tag counts for nothing.
+    let others = ch.pictures(&stranger, 10, 1);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "dogecraft", "v": 1, "name": "Not DogeCraft", "series": {"items": entries(&others, "supply", 1)}}), &stranger);
+    assert_eq!(ch.game("dogecraft")["owner"], c_addr.as_str());
+    let t0 = ch.info(&items[0].0);
+    assert_eq!((t0["test"].as_bool(), t0["counts"].as_bool(), t0["holder"].as_str(), t0["kind"].as_str()), (Some(true), Some(true), Some(c_addr.as_str()), Some("supply")), "{t0}");
+    assert!(ch.info(&gift).is_null() && ch.info(&items[10].0).is_null());
+
+    // ---- a test crate opened into a map
+    let t_coin = ch.send(items[0].1, &player.script());
+    assert_eq!(hd::items_of(&ch.db, p, &pl_addr, Some("dogecraft")).len(), 1);
+    let open = |id: &str, map: Option<&str>| json!({"p": "hdplay", "op": "open", "tag": "dogecraft", "item": id, "map": map});
+    // Inscribed by someone else to the player's address: not the player's opening.
+    ch.inscribe_by("application/json", open(&items[0].0, Some("1.dogemap")).to_string().as_bytes(), Some(&stranger), &player.script());
+    // No key in its lock: no signer.
+    ch.inscribe_by("application/json", open(&items[0].0, Some("1.dogemap")).to_string().as_bytes(), None, &player.script());
+    // A supply crate needs a claimed map.
+    ch.json(open(&items[0].0, Some("77.dogemap")), &player);
+    ch.json(open(&items[0].0, None), &player);
+    assert_eq!(ch.info(&items[0].0)["opened"], false);
+    let (receipt, _) = ch.json(open(&items[0].0, Some("1.dogemap")), &player);
+    let t0 = ch.info(&items[0].0);
+    assert_eq!((t0["opened"].as_bool(), t0["open"]["receipt"].as_str(), t0["open"]["mapOk"].as_bool()), (Some(true), Some(receipt.as_str()), Some(true)), "{t0}");
+    assert_eq!(t0["open"]["seed"].as_str().map(|s| s.len()), Some(64));
+    assert!(t0["roll"].is_null(), "a supply crate has no roll table");
+    assert!(ch.game("dogecraft")["built"].is_null(), "test actions don't build");
+    let _ = t_coin;
+
+    // ---- while only test series are in, fees may go up as well as down
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "fee_bps": 200, "fee_min": "0.5"}), &creator);
+    let g = ch.game("dogecraft");
+    assert_eq!((g["fee_bps"].as_u64(), g["fee_min"].as_u64()), (Some(200), Some(50_000_000)), "raised before going live");
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "fee_bps": 9000}), &creator);
+    assert_eq!(ch.game("dogecraft")["fee_bps"], 200, "never above 5000");
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "fee_bps": 100, "fee_min": "0.01"}), &creator);
+    let g = ch.game("dogecraft");
+    assert_eq!((g["fee_bps"].as_u64(), g["fee_min"].as_u64()), (Some(100), Some(1_000_000)));
+
+    // ---- going live: the real series 1 (two unmoved test crates again, and two new character crates)
+    let new = ch.pictures(&creator, 2, 2);
+    let mut real = entries(&items[1..3], "supply", 1);
+    real.extend(entries(&new, "character", 3));
+    // The opened test crate (it left the creator) can't come along.
+    real.push(json!({"id": items[0].0, "kind": "supply"}));
+    ch.json(json!({"p": "hdplay", "op": "series", "tag": "dogecraft", "n": 1, "kinds": kinds(), "items": real}), &creator);
+    let g = ch.game("dogecraft");
+    assert_eq!(g["test"], false, "{g}");
+    assert!(g["series"].as_array().unwrap().iter().any(|s| s["test"] == true && s["replaced"] == true));
+    assert_eq!((ch.info(&items[0].0)["counts"].as_bool(), ch.info(&items[3].0)["counts"].as_bool()), (Some(false), Some(false)), "test crates stop counting");
+    let r1 = ch.info(&items[1].0);
+    assert_eq!((r1["counts"].as_bool(), r1["test"].as_bool()), (Some(true), Some(false)), "{r1}");
+    // A test series 1 after the real one counts for nothing; a second real series 1 neither.
+    let late = ch.pictures(&creator, 1, 3);
+    ch.json(json!({"p": "hdplay", "op": "series", "tag": "dogecraft", "n": 1, "test": true, "items": entries(&late, "supply", 9)}), &creator);
+    ch.json(json!({"p": "hdplay", "op": "series", "tag": "dogecraft", "n": 1, "items": entries(&late, "supply", 9)}), &creator);
+    assert!(ch.info(&late[0].0).is_null());
+    // Not the owner: no series.
+    ch.json(json!({"p": "hdplay", "op": "series", "tag": "dogecraft", "n": 2, "items": entries(&others, "supply", 1)}), &stranger);
+    assert!(ch.info(&others[0].0).is_null());
+
+    // ---- update: with a real series in, fees only go down; pay_to moves
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "fee_bps": 500, "fee_min": "1"}), &creator);
+    let g = ch.game("dogecraft");
+    assert_eq!((g["fee_bps"].as_u64(), g["fee_min"].as_u64()), (Some(100), Some(1_000_000)), "a higher fee is ignored once live");
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "fee_bps": 100, "pay_to": s_addr}), &stranger);
+    assert_eq!(ch.game("dogecraft")["pay_to"], c_addr.as_str(), "not the owner");
+    let treasury = Key::new(9);
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "pay_to": treasury.addr(p)}), &creator);
+    assert_eq!(ch.game("dogecraft")["pay_to"], treasury.addr(p).as_str());
+    // (deploy, the raise to 2%, back to 1%, the new pay_to)
+    assert_eq!(ch.game("dogecraft")["history"].as_array().map(|h| h.len()), Some(4));
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "name": ""}), &creator);
+    assert_eq!(ch.game("dogecraft")["name"], "DogeCraft", "a name can't be emptied");
+
+    // ---- a listing and a sale without its fee, then the fee paid
+    let a_coin = ch.send(items[1].1, &seller.script());
+    let b_coin = ch.send(new[0].1, &seller.script());
+    let a_prev = Tx::parse_with(&ch.db.tx_raw(p, &a_coin.0).unwrap().unwrap().0, &p.format).unwrap();
+    let (price, fee) = (2_500_000_000u64, 25_000_000u64);
+    let (psbt, sig) = offer(&seller, a_coin, Some(&a_prev), price - fee);
+    let list = |id: &str, price: u64, fee: u64, psbt: &str| json!({"p": "hdplay", "op": "list", "tag": "dogecraft", "item": id, "price": price, "fee": fee, "psbt": psbt});
+    ch.json(list(&items[1].0, price, fee - 1, &psbt), &seller);
+    let (forged, _) = offer(&stranger, a_coin, Some(&a_prev), price - fee);
+    ch.json(list(&items[1].0, price, fee, &forged), &seller);
+    ch.json(list(&items[1].0, price, fee, &psbt), &stranger);
+    assert!(ch.info(&items[1].0)["listing"].is_null());
+    let a = ch.info(&items[1].0);
+    assert_eq!((a["status"].as_str(), a["canOpen"].as_bool(), a["canList"].as_bool()), (Some("sealed"), Some(true), Some(true)), "{a}");
+    let (listing, _) = ch.json(list(&items[1].0, price, fee, &psbt), &seller);
+    let a = ch.info(&items[1].0);
+    assert_eq!((a["listing"]["listingId"].as_str(), a["listing"]["to"].as_str()), (Some(listing.as_str()), Some(treasury.addr(p).as_str())), "{a}");
+    assert_eq!(hd::listings(&ch.db, p, "dogecraft", &json!({"kind": "supply"}))["total"], 1);
+    assert_eq!(hd::listings(&ch.db, p, "other", &json!({}))["total"], 0);
+    assert_eq!((a["status"].as_str(), a["canOpen"].as_bool(), a["canList"].as_bool()), (Some("for_sale"), Some(false), Some(true)), "{a}");
+    let bought = buy(&mut ch, &buyer, &seller, a_coin, &sig, price - fee, &[]);
+    let a = ch.info(&items[1].0);
+    assert_eq!((a["holder"].as_str(), a["feeUnpaid"].as_bool(), a["feeOwed"].as_u64()), (Some(b_addr.as_str()), Some(true), Some(fee)), "{a}");
+    assert!(a["listing"].is_null());
+    assert_eq!(ch.game("dogecraft")["built"].as_u64().is_some(), true, "a real sale builds the game");
+    assert_eq!((a["status"].as_str(), a["canOpen"].as_bool(), a["canList"].as_bool()), (Some("owes_fee"), Some(false), Some(false)), "{a}");
+    let owing = hd::unpaid(&ch.db, p, "dogecraft", 0, 20);
+    assert_eq!((owing["total"].as_u64(), owing["items"][0]["id"].as_str()), (Some(1), Some(items[1].0.as_str())), "{owing}");
+    assert_eq!(hd::unpaid(&ch.db, p, "other", 0, 20)["total"], 0);
+    let unpaid_sales = hd::sales(&ch.db, p, Some("dogecraft"), None, None, Some(false));
+    assert_eq!((unpaid_sales.len(), unpaid_sales[0]["item"].as_str()), (1, Some(items[1].0.as_str())));
+    // Owing its fee, it doesn't open; paid to the listing's pay_to, it does.
+    ch.json(open(&items[1].0, Some("2.dogemap")), &buyer);
+    assert_eq!(ch.info(&items[1].0)["opened"], false);
+    let fees = ch.coin(50_000_000, &buyer.script());
+    ch.nonce += 1;
+    let a_now: Coin = (bought.txid, 2, a_coin.2);
+    let settle = txn(&[(a_now.0, a_now.1, push(&[0x30; 71])), (fees.0, fees.1, push(&[0x30; 71]))],
+                     &[(a_now.2, buyer.script()), (fee, treasury.script()), (20_000_000, buyer.script())], ch.nonce);
+    ch.mine(vec![settle]);
+    assert_eq!(ch.info(&items[1].0)["feeUnpaid"], false);
+    assert_eq!(ch.info(&items[1].0)["status"], "sealed", "paid off");
+    assert_eq!(hd::unpaid(&ch.db, p, "dogecraft", 0, 20)["total"], 0);
+    ch.json(open(&items[1].0, Some("2.dogemap")), &buyer);
+    assert_eq!(ch.info(&items[1].0)["opened"], true);
+    let a = ch.info(&items[1].0);
+    assert_eq!((a["status"].as_str(), a["canOpen"].as_bool(), a["canList"].as_bool()), (Some("opened"), Some(false), Some(false)), "{a}");
+    assert_eq!(hd::sales(&ch.db, p, Some("dogecraft"), None, Some(&s_addr), None).len(), 1);
+
+    // ---- a character crate sold with its fee, opened, rolled, and listed again after
+    let b_prev = Tx::parse_with(&ch.db.tx_raw(p, &b_coin.0).unwrap().unwrap().0, &p.format).unwrap();
+    let (price2, fee2) = (50_000_000u64, 1_000_000u64);
+    let (psbt2, sig2) = offer(&seller, b_coin, Some(&b_prev), price2 - fee2);
+    ch.json(list(&new[0].0, price2, fee2, &psbt2), &seller);
+    let bought2 = buy(&mut ch, &buyer, &seller, b_coin, &sig2, price2 - fee2, &[(fee2, treasury.script())]);
+    assert_eq!(ch.info(&new[0].0)["feeUnpaid"], false);
+    let paid_sales = hd::sales(&ch.db, p, Some("dogecraft"), None, None, Some(true));
+    assert!(paid_sales.iter().any(|x| x["item"] == new[0].0.as_str()) && paid_sales.iter().all(|x| x["paid"] == true));
+    ch.json(open(&new[0].0, None), &buyer);
+    let b = ch.info(&new[0].0);
+    let who = b["roll"].as_str().unwrap_or("").to_string();
+    let seed = hd::seed(&new[0].0, b["open"]["receipt"].as_str().unwrap(), b["open"]["hash"].as_str().unwrap());
+    assert_eq!(b["open"]["seed"], seed.as_str());
+    let table: Vec<(String, u64)> = kinds()["character"]["roll"].as_array().unwrap().iter().map(|e| (e[0].as_str().unwrap().to_string(), e[1].as_u64().unwrap())).collect();
+    assert_eq!(Some(who.clone()), hd::draw(&seed, 0, &table), "{b}");
+    assert_eq!(hd::opened_by(&ch.db, p, &b_addr, None).len(), 2);
+    let b_now: Coin = (bought2.txid, 2, b_coin.2);
+    let b_prev2 = Tx::parse_with(&ch.db.tx_raw(p, &b_now.0).unwrap().unwrap().0, &p.format).unwrap();
+    let (psbt3, _) = offer(&buyer, b_now, Some(&b_prev2), price2 - fee2);
+    ch.json(list(&new[0].0, price2, fee2, &psbt3), &buyer);
+    assert!(ch.info(&new[0].0)["listing"].is_object(), "an opened character can be sold");
+    assert_eq!(hd::listings(&ch.db, p, "dogecraft", &json!({"roll": who}))["total"], 1);
+
+    // ---- a reorg takes the listing back
+    ch.undo();
+    assert!(ch.info(&new[0].0)["listing"].is_null());
+    let _ = (deploy_id, c_addr);
+}
+
+#[test]
+fn the_mint_minters_owner_and_close() {
+    let creator = Key::new(1);
+    let (buyer, minter, heir, stranger) = (Key::new(6), Key::new(7), Key::new(8), Key::new(5));
+    let mut ch = Chain::new();
+    let p = ch.p;
+    let none = |_: &arcade_chain::OutPoint| false;
+    let items = ch.pictures(&creator, 10, 0);
+    let p1 = 500_000_000u64;
+    let (o0, sig0) = offer(&creator, items[0].1, None, p1);
+    let (bad, _) = offer(&stranger, items[1].1, None, p1);
+    let (cheap, _) = offer(&creator, items[2].1, None, p1 - 1);
+    let mut list = entries(&items, "crate", 1);
+    list[0]["price"] = json!(p1);
+    list[0]["psbt"] = json!(o0);
+    list[1]["price"] = json!(p1);
+    list[1]["psbt"] = json!(bad);
+    list[2]["price"] = json!(p1);
+    list[2]["psbt"] = json!(cheap);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "packs", "v": 1, "name": "Packs", "series": {"items": list}}), &creator);
+    let st = hd::mint_state(&ch.db, p, "packs", &none);
+    assert_eq!((st["open"].as_bool(), st["tiers"][0]["left"].as_u64()), (Some(true), Some(1)), "forged and cheap offers don't count: {st}");
+    assert_eq!(ch.game("packs")["fee_bps"], 0, "no fee by default");
+    // In the mempool already: not handed out.
+    let busy = |op: &arcade_chain::OutPoint| op.txid == items[0].1 .0;
+    assert!(hd::mint_pick(&ch.db, p, "packs", "crate", 1, 3, &busy).is_none());
+    let pick = hd::mint_pick(&ch.db, p, "packs", "crate", 1, 3, &none).unwrap();
+    assert_eq!(pick["psbt"], o0.as_str());
+    // An offer by its own op.
+    let (o3, _) = offer(&creator, items[3].1, None, p1 * 2);
+    ch.json(json!({"p": "hdplay", "op": "offer", "tag": "packs", "item": items[3].0, "price": p1 * 2, "psbt": o3}), &creator);
+    assert_eq!(ch.info(&items[3].0)["mint"]["price"], p1 * 2);
+    ch.json(json!({"p": "hdplay", "op": "offer", "tag": "packs", "item": items[3].0}), &creator);
+    assert!(ch.info(&items[3].0)["mint"].is_null(), "an offer without a psbt takes it down");
+
+    // ---- minted: a sale with no fee; the game is built
+    buy(&mut ch, &buyer, &creator, items[0].1, &sig0, p1, &[]);
+    let m = ch.info(&items[0].0);
+    assert_eq!((m["holder"].as_str(), m["minted"].as_bool(), m["feeUnpaid"].as_bool()), (Some(buyer.addr(p).as_str()), Some(true), Some(false)), "{m}");
+    let sold = hd::sales(&ch.db, p, None, Some(&items[0].0), None, None);
+    assert_eq!((sold.len(), sold[0]["mint"].as_bool(), sold[0]["tag"].as_str()), (1, Some(true), Some("packs")));
+    assert!(ch.game("packs")["built"].is_u64());
+    assert!(hd::mint_pick(&ch.db, p, "packs", "crate", 1, 3, &none).is_none(), "SOLD_OUT");
+
+    // ---- a minter adds series 2 with its own items and offers
+    ch.json(json!({"p": "hdplay", "op": "minters", "tag": "packs", "add": [minter.addr(p)]}), &creator);
+    assert_eq!(ch.game("packs")["minters"][0], minter.addr(p).as_str());
+    let mine = ch.pictures(&minter, 2, 1);
+    let (om, _) = offer(&minter, mine[0].1, None, p1);
+    let mut l2 = entries(&mine, "crate", 11);
+    l2[0]["price"] = json!(p1);
+    l2[0]["psbt"] = json!(om);
+    ch.json(json!({"p": "hdplay", "op": "series", "tag": "packs", "n": 2, "items": l2}), &minter);
+    assert_eq!(ch.info(&mine[0].0)["series"], 2);
+    assert_eq!(ch.info(&mine[0].0)["mint"]["to"], minter.addr(p).as_str());
+    // A minter can't open.
+    ch.json(json!({"p": "hdplay", "op": "open", "tag": "packs", "item": mine[1].0}), &minter);
+    assert_eq!(ch.info(&mine[1].0)["opened"], false);
+
+    // ---- handed over: only the heir changes things now
+    ch.json(json!({"p": "hdplay", "op": "owner", "tag": "packs", "to": heir.addr(p)}), &creator);
+    assert_eq!(ch.game("packs")["owner"], heir.addr(p).as_str());
+    ch.json(json!({"p": "hdplay", "op": "close", "tag": "packs"}), &creator);
+    assert!(ch.game("packs")["closed"].is_null(), "the old owner can't close it");
+    ch.json(json!({"p": "hdplay", "op": "close", "tag": "packs"}), &heir);
+    assert!(ch.game("packs")["closed"].is_u64());
+    // Closed: no offers, no series; players keep and open what they have.
+    assert!(ch.info(&mine[0].0)["mint"].is_null());
+    assert_eq!(hd::mint_state(&ch.db, p, "packs", &none)["open"], false);
+    let more = ch.pictures(&minter, 1, 2);
+    ch.json(json!({"p": "hdplay", "op": "series", "tag": "packs", "n": 3, "items": entries(&more, "crate", 20)}), &minter);
+    assert!(ch.info(&more[0].0).is_null());
+    ch.json(json!({"p": "hdplay", "op": "open", "tag": "packs", "item": items[0].0}), &buyer);
+    assert_eq!(ch.info(&items[0].0)["opened"], true);
+}
+
+#[test]
+fn an_unbuilt_game_lapses_and_its_tag_is_free_again() {
+    let (squatter, maker) = (Key::new(1), Key::new(2));
+    let mut ch = Chain::new();
+    let p = ch.p;
+    let junk = ch.pictures(&squatter, 10, 0);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "pokedoge", "v": 1, "name": "PokeDoge", "test": true, "series": {"items": entries(&junk, "card", 1)}}), &squatter);
+    let g = ch.game("pokedoge");
+    let lapses = g["lapses_at"].as_u64().unwrap();
+    assert_eq!(lapses, g["height"].as_u64().unwrap() + hd::REG_HOLD as u64);
+    let real = ch.pictures(&maker, 10, 1);
+    // (An inscription here takes two blocks: its coin, then itself.)
+    while (ch.height() as u64) + 2 < lapses - 1 {
+        ch.mine(vec![]);
+    }
+    // In the last block of the hold: still held.
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "pokedoge", "v": 1, "name": "PokeDoge", "series": {"items": entries(&real, "card", 1)}}), &maker);
+    assert_eq!(ch.height() as u64, lapses - 1);
+    assert_eq!(ch.game("pokedoge")["owner"], squatter.addr(p).as_str());
+    assert_eq!(ch.game("pokedoge")["live"], true);
+    ch.mine(vec![]);
+    assert!(ch.game("pokedoge")["lapsed"] == true, "lapsed by now: {}", ch.game("pokedoge"));
+    assert_eq!(ch.info(&junk[0].0)["counts"], false);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "pokedoge", "v": 1, "name": "PokeDoge", "series": {"items": entries(&real, "card", 1)}}), &maker);
+    let g = ch.game("pokedoge");
+    assert_eq!((g["owner"].as_str(), g["live"].as_bool()), (Some(maker.addr(p).as_str()), Some(true)), "{g}");
+    assert_eq!(ch.info(&real[0].0)["counts"], true);
+    assert_eq!(ch.info(&junk[0].0)["counts"], false, "the lapsed game's items stay dead");
+}
+
+#[test]
+fn saves_and_what_came_before_the_index() {
+    let (creator, player, stranger) = (Key::new(1), Key::new(2), Key::new(5));
+    let mut ch = Chain::new();
+    let p = ch.p;
+    let c = p.chain_no;
+    let (_, map) = ch.inscribe("text/plain;charset=utf-8", b"3.dogemap", &player);
+    let items = ch.pictures(&creator, 10, 0);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "dogecraft", "v": 1, "name": "DogeCraft", "saves": {"on": "dogemap", "max": 2000},
+                   "series": {"items": entries(&items, "supply", 1)}}), &creator);
+    let save = |rev: u64, d: &str| json!({"p": "hdplay", "op": "save", "tag": "dogecraft", "map": "3.dogemap", "rev": rev, "v": 1, "d": d});
+    ch.json(save(1, "a"), &player);
+    let (s2, _) = ch.json(save(2, "b"), &player);
+    ch.json(save(9, "x"), &stranger);
+    ch.json(save(8, &"z".repeat(2500)), &player);
+    ch.json(json!({"p": "hdplay", "op": "save", "tag": "nogame", "map": "3.dogemap", "rev": 5}), &player);
+    let s = hd::saves(&ch.db, p, "dogecraft", None, 0, 50);
+    assert_eq!((s["total"].as_u64(), s["items"][0]["save_id"].as_str(), s["items"][0]["rev"].as_u64()), (Some(1), Some(s2.as_str()), Some(2)), "too big, or someone else's: {s}");
+    assert_eq!(hd::saves(&ch.db, p, "nogame", None, 0, 50)["total"], 0);
+    // The save max raised by update.
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "dogecraft", "saves": {"max": 4000}}), &creator);
+    let (s8, _) = ch.json(save(8, &"z".repeat(2500)), &player);
+    assert_eq!(hd::saves(&ch.db, p, "dogecraft", Some(3), 0, 50)["items"][0]["save_id"], s8.as_str());
+    // The map sold: its new holder starts afresh.
+    ch.send(map, &stranger.script());
+    assert_eq!(hd::saves(&ch.db, p, "dogecraft", Some(3), 0, 50)["total"], 0);
+
+    // ---- as an arcade from before this index: nothing kept, then filled in
+    let before = (ch.game("dogecraft"), ch.info(&items[4].0));
+    let pre = arcade_store::KeyBuf::new().u16(c).done();
+    ch.db.wstore(c).unwrap().write(|w| {
+        for t in hd::TABLES {
+            for (k, _) in w.scan_prefix(t, &pre)? {
+                w.del(t, &k)?;
+            }
+        }
+        Ok(())
+    }).unwrap();
+    assert!(ch.game("dogecraft").is_null() && !hd::filled(&ch.db, c));
+    let mut rounds = 0;
+    while !hd::fill(&ch.db, p, 4).unwrap() {
+        rounds += 1;
+        assert!(rounds < 100);
+    }
+    let after = (ch.game("dogecraft"), ch.info(&items[4].0));
+    assert_eq!(after.0["id"], before.0["id"], "{}", after.0);
+    assert_eq!(after.0["saves"]["max"], 4000);
+    assert_eq!((after.1["kind"].as_str(), after.1["holder"].as_str(), after.1["counts"].as_bool()), (Some("supply"), Some(creator.addr(p).as_str()), Some(true)), "{}", after.1);
+}
+
+#[test]
+fn saves_on_players_items_and_carried_maps() {
+    let (creator, player, buyer, third, fourth) = (Key::new(1), Key::new(2), Key::new(3), Key::new(4), Key::new(6));
+    let mut ch = Chain::new();
+    let p = ch.p;
+    let addr = |k: &Key| k.addr(p);
+
+    // ---- a player's own slots
+    let items = ch.pictures(&creator, 10, 0);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "slots", "v": 1, "name": "Slots", "saves": {"on": "player", "slots": 3, "max": 2000, "carry": true},
+                   "series": {"items": entries(&items, "card", 1)}}), &creator);
+    let g = ch.game("slots");
+    assert_eq!((g["saves"]["on"].as_str(), g["saves"]["slots"].as_u64(), g["saves"]["carry"].as_bool(), g["saves"]["max"].as_u64()), (Some("player"), Some(3), Some(false), Some(2000)), "{g}");
+    let save = |slot: Value, rev: u64| json!({"p": "hdplay", "op": "save", "tag": "slots", "slot": slot, "rev": rev, "d": "x"});
+    ch.json(save(json!(1), 1), &player);
+    let (a2, _) = ch.json(save(json!(1), 2), &player);
+    let (b5, _) = ch.json(save(json!(2), 5), &player);
+    ch.json(save(json!(2), 3), &player);
+    ch.json(save(json!(4), 9), &player);
+    ch.json(save(json!(0), 9), &player);
+    ch.json(json!({"p": "hdplay", "op": "save", "tag": "slots", "slot": 1, "rev": 1, "d": "z".repeat(2500)}), &player);
+    let (st, _) = ch.json(json!({"p": "hdplay", "op": "save", "tag": "slots", "rev": 7}), &third);
+    let mine = hd::slot_saves(&ch.db, p, "slots", &json!({"address": addr(&player)}), 0, 50);
+    assert_eq!(mine["total"], 2, "{mine}");
+    let slot = |n: u64| mine["items"].as_array().unwrap().iter().find(|x| x["slot"] == n).cloned().unwrap_or(Value::Null);
+    assert_eq!((slot(1)["save_id"].as_str(), slot(1)["rev"].as_u64()), (Some(a2.as_str()), Some(2)), "the highest rev in slot 1");
+    assert_eq!((slot(2)["save_id"].as_str(), slot(2)["rev"].as_u64()), (Some(b5.as_str()), Some(5)), "a lower rev doesn't wind slot 2 back");
+    let all = hd::slot_saves(&ch.db, p, "slots", &json!({}), 0, 50);
+    assert_eq!(all["total"], 3, "{all}");
+    assert!(all["items"].as_array().unwrap().iter().any(|x| x["save_id"] == st.as_str() && x["slot"] == 1), "no slot named: slot 1");
+    assert_eq!(hd::slot_saves(&ch.db, p, "slots", &json!({"address": addr(&player), "slot": 2}), 0, 50)["total"], 1);
+    // No slots named: unlimited. Any slot from 1 to 4,294,967,295 counts, each its own.
+    let free = ch.pictures(&creator, 10, 2);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "freeslots", "v": 1, "name": "Free slots", "saves": {"on": "player"},
+                   "series": {"items": entries(&free, "card", 1)}}), &creator);
+    let g = ch.game("freeslots");
+    assert!(g["saves"]["slots"].is_null(), "unlimited: {g}");
+    let fsave = |slot: Value| json!({"p": "hdplay", "op": "save", "tag": "freeslots", "slot": slot, "rev": 1, "d": "x"});
+    for s in [json!(1), json!(11), json!(500), json!(4_294_967_295u64), json!(0), json!(4_294_967_296u64)] {
+        ch.json(fsave(s), &player);
+    }
+    let mine = hd::slot_saves(&ch.db, p, "freeslots", &json!({"address": addr(&player)}), 0, 50);
+    let got: Vec<u64> = mine["items"].as_array().unwrap().iter().filter_map(|x| x["slot"].as_u64()).collect();
+    assert_eq!(mine["total"], 4, "slots 1, 11, 500 and the highest; 0 and past the highest are ignored: {mine}");
+    assert!([1, 11, 500, 4_294_967_295].iter().all(|s| got.contains(s)), "{got:?}");
+    // Slots named but not a number from 1 up, or an unknown kind of save: the deploy counts for nothing.
+    let more = ch.pictures(&creator, 10, 1);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "toomany", "v": 1, "name": "Too many", "saves": {"on": "player", "slots": 0},
+                   "series": {"items": entries(&more, "card", 1)}}), &creator);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "cloud", "v": 1, "name": "Cloud", "saves": {"on": "cloud"},
+                   "series": {"items": entries(&more, "card", 1)}}), &creator);
+    assert!(ch.game("toomany").is_null() && ch.game("cloud").is_null());
+
+    // ---- saves on the game's own items
+    let worlds = ch.pictures(&creator, 10, 2);
+    let world_items = [entries(&worlds[..9], "world", 1), entries(&worlds[9..], "card", 10)].concat();
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "worlds", "v": 1, "name": "Worlds", "saves": {"on": "item"},
+                   "series": {"kinds": {"world": {"open": false, "saves": true}, "card": {}},
+                              "items": world_items}}), &creator);
+    assert_eq!(ch.game("worlds")["saves"]["on"], "item");
+    let w = worlds[0].clone();
+    let w_at_player = ch.send(w.1, &player.script());
+    let wsave = |item: &str, rev: u64| json!({"p": "hdplay", "op": "save", "tag": "worlds", "item": item, "rev": rev, "d": "w"});
+    ch.json(wsave(&w.0, 1), &player);
+    let (w2, _) = ch.json(wsave(&w.0, 2), &player);
+    ch.json(wsave(&w.0, 9), &third);
+    ch.json(wsave(&worlds[9].0, 1), &creator);
+    let one = |ch: &Chain| hd::slot_saves(&ch.db, p, "worlds", &json!({"item": w.0}), 0, 50);
+    let r = one(&ch);
+    assert_eq!((r["total"].as_u64(), r["items"][0]["save_id"].as_str(), r["items"][0]["carried"].as_bool()), (Some(1), Some(w2.as_str()), Some(false)), "the holder's own, not a stranger's: {r}");
+    assert_eq!(hd::slot_saves(&ch.db, p, "worlds", &json!({}), 0, 50)["total"], 1, "a card's kind keeps no saves");
+    // Sold without carry: the new holder starts empty.
+    let w_at_buyer = ch.send(w_at_player, &buyer.script());
+    assert_eq!(one(&ch)["total"], 0);
+    // Carry turned on; it can't be turned off again.
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "worlds", "saves": {"carry": true}}), &creator);
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "worlds", "saves": {"carry": false}}), &creator);
+    assert_eq!(ch.game("worlds")["saves"]["carry"], true);
+    assert_eq!(one(&ch)["total"], 0, "saves from before carry was on stay behind");
+    let (w3, _) = ch.json(wsave(&w.0, 3), &buyer);
+    ch.send(w_at_buyer, &third.script());
+    let r = one(&ch);
+    assert_eq!((r["items"][0]["save_id"].as_str(), r["items"][0]["owner"].as_str(), r["items"][0]["madeBy"].as_str(), r["items"][0]["carried"].as_bool()),
+               (Some(w3.as_str()), Some(addr(&third).as_str()), Some(addr(&buyer).as_str()), Some(true)), "the world went with it: {r}");
+    let (w4, _) = ch.json(wsave(&w.0, 1), &third);
+    assert_eq!(one(&ch)["items"][0]["save_id"], w4.as_str(), "the holder's own save comes first");
+
+    // ---- saves on Dogemaps, carried on
+    let (_, map) = ch.inscribe("text/plain;charset=utf-8", b"7.dogemap", &player);
+    let land = ch.pictures(&creator, 10, 3);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "mapgame", "v": 1, "name": "Map game", "saves": {"on": "dogemap", "carry": true},
+                   "series": {"items": entries(&land, "supply", 1)}}), &creator);
+    assert_eq!((ch.game("mapgame")["saves"]["carry"].as_bool(), ch.game("mapgame")["saves"]["max"].as_u64()), (Some(true), Some(102_400)), "100 KB when no max is named");
+    let msave = |rev: u64| json!({"p": "hdplay", "op": "save", "tag": "mapgame", "map": "7.dogemap", "rev": rev, "d": "m"});
+    ch.json(msave(1), &player);
+    let (m4, _) = ch.json(msave(4), &player);
+    let maps = |ch: &Chain| hd::saves(&ch.db, p, "mapgame", Some(7), 0, 50);
+    assert_eq!((maps(&ch)["items"][0]["save_id"].as_str(), maps(&ch)["items"][0]["carried"].as_bool()), (Some(m4.as_str()), Some(false)));
+    let map_at_buyer = ch.send_by(map, &buyer.script(), &player);
+    let r = maps(&ch);
+    assert_eq!((r["items"][0]["save_id"].as_str(), r["items"][0]["owner"].as_str(), r["items"][0]["madeBy"].as_str(), r["items"][0]["carried"].as_bool()),
+               (Some(m4.as_str()), Some(addr(&buyer).as_str()), Some(addr(&player).as_str()), Some(true)), "the world came with the map: {r}");
+    ch.json(msave(9), &player);
+    assert_eq!(maps(&ch)["items"][0]["save_id"], m4.as_str(), "the old holder can't save on it any more");
+    let (m5, _) = ch.json(msave(5), &buyer);
+    assert_eq!((maps(&ch)["items"][0]["save_id"].as_str(), maps(&ch)["items"][0]["carried"].as_bool()), (Some(m5.as_str()), Some(false)));
+    let map_at_third = ch.send_by(map_at_buyer, &third.script(), &buyer);
+    assert_eq!((maps(&ch)["items"][0]["save_id"].as_str(), maps(&ch)["items"][0]["carried"].as_bool()), (Some(m5.as_str()), Some(true)), "carried on again");
+    // Spent by no key the index can read: nothing carried.
+    ch.send(map_at_third, &fourth.script());
+    assert_eq!(maps(&ch)["total"], 0);
+}
+
+#[test]
+fn a_world_is_sold_with_its_map() {
+    let (creator, player, buyer, stranger) = (Key::new(1), Key::new(2), Key::new(3), Key::new(5));
+    let mut ch = Chain::new();
+    let p = ch.p;
+    let tag = "worldmart";
+    let (_, map) = ch.inscribe("text/plain;charset=utf-8", b"8.dogemap", &player);
+    let land = ch.pictures(&creator, 10, 4);
+    let deploy = |carry: bool| json!({"p": "hdplay", "op": "deploy", "tag": tag, "v": 1, "name": "World mart", "fee_bps": 100,
+                                      "saves": {"on": "dogemap", "carry": carry}, "series": {"items": entries(&land, "supply", 1)}});
+    ch.json(deploy(false), &creator);
+    let save = |rev: u64| json!({"p": "hdplay", "op": "save", "tag": tag, "map": "8.dogemap", "rev": rev, "d": "world"});
+    let (s1, _) = ch.json(save(1), &player);
+    let (s2, _) = ch.json(save(2), &player);
+    let prev = Tx::parse_with(&ch.db.tx_raw(p, &map.0).unwrap().unwrap().0, &p.format).unwrap();
+    let (price, fee) = (1_000_000_000u64, 10_000_000u64);
+    let (psbt, sig) = offer(&player, map, Some(&prev), price - fee);
+    let list = |save: &str, psbt: &str| json!({"p": "hdplay", "op": "list", "tag": tag, "map": "8.dogemap", "save": save, "price": price, "fee": fee, "psbt": psbt});
+    let info = |ch: &Chain| hd::map_info(&ch.db, p, tag, "8.dogemap").unwrap();
+    // Not while the game doesn't carry saves on.
+    ch.json(list(&s2, &psbt), &player);
+    assert!(info(&ch)["listing"].is_null());
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": tag, "saves": {"carry": true}}), &creator);
+    assert_eq!(info(&ch)["canList"], true, "{}", info(&ch));
+    // Not an older save, not without the coin's transaction, not by someone else, not under the fee.
+    ch.json(list(&s1, &psbt), &player);
+    let (bare, _) = offer(&player, map, None, price - fee);
+    ch.json(list(&s2, &bare), &player);
+    let (forged, _) = offer(&stranger, map, Some(&prev), price - fee);
+    ch.json(list(&s2, &forged), &stranger);
+    ch.json(json!({"p": "hdplay", "op": "list", "tag": tag, "map": "8.dogemap", "save": s2, "price": price, "fee": fee - 1, "psbt": psbt}), &player);
+    assert!(info(&ch)["listing"].is_null(), "{}", info(&ch));
+    let (l2, _) = ch.json(list(&s2, &psbt), &player);
+    let i = info(&ch);
+    assert_eq!((i["listing"]["listingId"].as_str(), i["listing"]["save_id"].as_str(), i["listing"]["builtBy"].as_str()), (Some(l2.as_str()), Some(s2.as_str()), Some(player.addr(p).as_str())), "{i}");
+    // Saving again ends it; listed again with the new world.
+    let (s3, _) = ch.json(save(3), &player);
+    assert!(info(&ch)["listing"].is_null(), "a new save ends the listing");
+    ch.json(list(&s3, &psbt), &player);
+    assert_eq!(hd::map_listings(&ch.db, p, tag, &json!({}))["total"], 1);
+    assert_eq!(hd::map_listings(&ch.db, p, tag, &json!({}))["items"][0]["listing"]["save_id"], s3.as_str());
+    // Bought without the fee: the world goes to the buyer, and the map owes the fee.
+    let bought = buy(&mut ch, &buyer, &player, map, &sig, price - fee, &[]);
+    let i = info(&ch);
+    assert_eq!((i["holder"].as_str(), i["world"]["save_id"].as_str(), i["world"]["carried"].as_bool(), i["world"]["madeBy"].as_str()),
+               (Some(buyer.addr(p).as_str()), Some(s3.as_str()), Some(true), Some(player.addr(p).as_str())), "{i}");
+    assert_eq!((i["feeUnpaid"].as_bool(), i["feeOwed"].as_u64(), i["canList"].as_bool(), i["listing"].is_null()), (Some(true), Some(fee), Some(false), true), "{i}");
+    assert_eq!(hd::unpaid(&ch.db, p, tag, 0, 20)["total"], 1);
+    let unpaid = hd::sales(&ch.db, p, Some(tag), None, None, Some(false));
+    assert_eq!((unpaid.len(), unpaid[0]["map"].as_str(), unpaid[0]["save"].as_str()), (1, Some("8.dogemap"), Some(s3.as_str())));
+    // Paid: the map to the buyer's own address with the fee to pay_to; the world stays.
+    let fees = ch.coin(50_000_000, &buyer.script());
+    ch.nonce += 1;
+    let settle = txn(&[((bought.txid), 2, [push(&[0x30; 71]), push(&buyer.pk)].concat()), (fees.0, fees.1, push(&[0x30; 71]))],
+                     &[(map.2, buyer.script()), (fee, creator.script()), (30_000_000, buyer.script())], ch.nonce);
+    ch.mine(vec![settle]);
+    let i = info(&ch);
+    assert_eq!((i["feeUnpaid"].as_bool(), i["world"]["save_id"].as_str(), i["world"]["carried"].as_bool()), (Some(false), Some(s3.as_str()), Some(true)), "{i}");
+    assert_eq!(hd::unpaid(&ch.db, p, tag, 0, 20)["total"], 0);
+    // The buyer builds on: their own save counts and they may list it.
+    let (b4, _) = ch.json(save(4), &buyer);
+    let i = info(&ch);
+    assert_eq!((i["world"]["save_id"].as_str(), i["world"]["carried"].as_bool(), i["canList"].as_bool()), (Some(b4.as_str()), Some(false), Some(true)), "{i}");
+}

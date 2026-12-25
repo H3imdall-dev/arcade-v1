@@ -421,7 +421,11 @@ fn pass(node: &Arc<Node>) {
         // An index taken in as a copy (its journals don't run from its start) can't be sealed here.
         for &(fam, _) in crate::arcseg::journaled() {
             if node.chain.journal_from(c, fam).ok().flatten().is_some() && crate::arcseg::journal_span(node, p, fam).is_none() {
-                v.notes.push(format!("the {} index came from a copy: rebuild it to seal and earn it", crate::arcseg::family_name(fam)));
+                v.notes.push(if fam == arcade_chaindb::journal::HDPLAY {
+                    "HDPlay was taken up here after its start block (docs/HDPLAY.md): it is kept and served, not sealed".to_string()
+                } else {
+                    format!("the {} index came from a copy: rebuild it to seal and earn it", crate::arcseg::family_name(fam))
+                });
             }
         }
         if let Ok((blocks, rows, files)) = node.chain.waiting_bytes(c) {

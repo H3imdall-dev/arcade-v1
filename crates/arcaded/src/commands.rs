@@ -401,6 +401,18 @@ cmds! {
     "explorer.maps" Public "chain?" "Maps.";
     "explorer.map" Public "chain?, map" "One map.";
     "explorer.maps_held" Public "chain?, address, namespace?, q?, offset?, n?" "The map claims an address holds now.";
+    "explorer.hdplay" Public "chain?, tag?" "HDPlay games (docs/HDPLAY.md): without a tag every game on this chain; with one its id, owner, minters, settings now and their history, series, and whether it is test, built, lapsed or closed.";
+    "explorer.hdplay_saves" Public "chain?, tag, map?, address?, slot?, item?, offset?, n?" "An HDPlay game's saves that count, newest first: on Dogemaps each map's (or one map's), on players' slots each slot's (address, slot to narrow it), on items each item's (or one item's).";
+    "explorer.hdplay_items" Public "chain?, address, tag?" "The HDPlay items an address holds now (of one game, or all).";
+    "explorer.hdplay_item" Public "chain?, id" "One HDPlay item: its status (sealed, for_sale, mint_offer, opened, owes_fee, inactive), canOpen, canList, its game, series, kind, tier, holder, whether it counts, its opening (seed and roll), live listing, a market fee it owes, its mint offer.";
+    "explorer.hdplay_opened" Public "chain?, address, tag?" "The HDPlay items an address opened.";
+    "explorer.hdplay_listings" Public "chain?, tag, kind?, tier?, opened?, roll?, seller?, sort?, offset?, n?" "One page of an HDPlay game's live listings.";
+    "explorer.hdplay_mint" Public "chain?, tag" "An HDPlay game's mint: whether it is open, its owner, and each kind and tier's price, how many are left and how many there were.";
+    "explorer.hdplay_pick" Public "chain?, tag, kind, tier?" "An HDPlay item of that kind and tier that can be minted now, picked at random, with its signed offer (SOLD_OUT when none is left).";
+    "explorer.hdplay_sales" Public "chain?, tag?, item?, address?, paid?" "Past HDPlay sales and mints of a game, an item, or by or to an address; paid false: only sales that didn't pay the market fee.";
+    "explorer.hdplay_map" Public "chain?, tag, map" "A Dogemap as an HDPlay game sees it: its holder, the world (save) that counts on it, its listing with that world if it is for sale, whether it may be listed, and a market fee it owes.";
+    "explorer.hdplay_map_listings" Public "chain?, tag, seller?, sort?, offset?, n?" "One page of an HDPlay game's Dogemaps listed for sale with their worlds.";
+    "explorer.hdplay_unpaid" Public "chain?, tag, offset?, n?" "One page of an HDPlay game's items that owe a market fee, each with its status, what it owes and to whom.";
     "explorer.map_picture" Public "chain?, map" "A block map's picture (dogemap-mondrian/1, SVG): map is a claim (4200000.dogemap) or a block height.";
     "explorer.mempool" Public "chain?" "Waiting transactions.";
     "explorer.ledger" Public "chain?" "Arcade ledger summary.";
@@ -798,6 +810,13 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("keys", "array", "Chain keys."),
     ("kid", "string", "A registrar key id."),
     ("kind", "string", "A kind: what it is depends on the command (see its allowed values)."),
+    ("opened", "boolean", "HDPlay listings: true opened items only, false unopened only."),
+    ("paid", "boolean", "HDPlay sales: true only sales that paid the market fee, false only those that didn't."),
+    ("roll", "string", "What an HDPlay item's opening rolled (a name from its kind's roll table)."),
+    ("slot", "integer", "An HDPlay game's save slot: 1 up, unlimited unless the game names its slots."),
+    ("tag", "string", "An HDPlay game's tag (1 to 32 of a-z, 0-9 and -)."),
+    ("seller", "string", "The address that listed it."),
+    ("item", "string", "An HDPlay item's inscription id."),
     ("kinds", "array|string", "Kinds to keep (an array, or a comma list)."),
     ("login", "string", "A password login key: PBKDF2-SHA512 of the password under vault.salt's salt (32 bytes, hex)."),
     ("salt", "string", "A login key's salt (16 bytes, hex), as vault.salt gave it."),
@@ -1190,7 +1209,7 @@ pub fn route_of(name: &str) -> String {
 pub const AREAS: &[(&str, &[&str])] = &[
     ("Wallet & sends", &["wallet", "tx", "psbt", "faucet", "mweb", "market.holdings", "start"]),
     ("Inscriptions & tokens", &["ord", "inscribe", "token", "tokens", "token20", "linsc", "dunes", "collections", "map", "name"]),
-    ("Swaps & trade", &["swap", "trade", "market"]),
+    ("Swaps & trade", &["swap", "trade", "market", "hdplay"]),
     ("Multisig", &["multisig"]),
     ("Borrow & DigiDollar", &["borrow", "dd"]),
     ("Chains & indexes", &["chains", "share", "seal", "omni", "fog"]),

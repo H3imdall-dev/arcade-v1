@@ -400,7 +400,12 @@ pub struct Born<'a> {
     pub txid: &'a Hash256,
     /// Holder of the output it landed in; None when it went to the fee.
     pub landed: Option<String>,
+    /// The output and offset it landed at (None: the fee, or a dialect that doesn't say).
+    pub at: Option<(u32, u64)>,
     pub reinscription: bool,
+    /// The address of the key its reveal was signed with (crate::hdplay::signer_of), when its lock script starts with
+    /// one; None on the dialects that don't say.
+    pub signer: Option<String>,
 }
 
 /// An existing inscription moving in a transaction.
@@ -412,6 +417,13 @@ pub struct Moved<'a> {
     pub txid: &'a Hash256,
     /// Holder of the output it moved to; None when it went to the fee.
     pub to: Option<String>,
+    /// The block it moved in.
+    pub height: u32,
+    /// The transaction it moved in, when the dialect hands it over (the scriptSig chains do; riders that judge the
+    /// whole transaction, such as crate::hdplay's sales, need it).
+    pub tx: Option<&'a Tx>,
+    /// The output and offset it moved to (None: the fee).
+    pub at: Option<(u32, u64)>,
 }
 
 /// Rides on the ord index, in the same commit: births in number order, moves as they happen.
@@ -444,7 +456,11 @@ impl OrdIndexer {
         for r in riders {
             match *r {
                 "names" => hooks.push(Box::new(crate::names::NamesHook)),
-                "maps" => hooks.push(Box::new(crate::maps::MapsHook)),
+                "maps" => {
+                    hooks.push(Box::new(crate::maps::MapsHook));
+                    // HDPlay games (crate::hdplay) ride with the maps: their saves are on Dogemaps.
+                    hooks.push(Box::new(crate::hdplay::HdplayHook));
+                }
                 "tokens" => hooks.push(Box::new(crate::tokens::TokensHook { groups: None })),
                 _ => {}
             }
@@ -817,7 +833,7 @@ impl OrdIndexer {
                     if let (false, Some(ft)) = (self.hooks.is_empty(), f.from) {
                         let who = (!f.fee).then(|| holder(p, script));
                         for h in &self.hooks {
-                            h.moved(l, c, &Moved { params: p, iid: &iid, from_txid: &ft, txid, to: who.clone() })?;
+                            h.moved(l, c, &Moved { params: p, iid: &iid, from_txid: &ft, txid, to: who.clone(), height, tx: None, at: Some((vout, off)) })?;
                         }
                     }
                 }
@@ -830,7 +846,7 @@ impl OrdIndexer {
                     }
                     if let Some(ft) = f.from {
                         for h in &self.hooks {
-                            h.moved(l, c, &Moved { params: p, iid: &iid, from_txid: &ft, txid: &ft, to: None })?;
+                            h.moved(l, c, &Moved { params: p, iid: &iid, from_txid: &ft, txid: &ft, to: None, height, tx: None, at: None })?;
                         }
                     }
                 }
@@ -912,7 +928,7 @@ impl OrdIndexer {
         if number > 0 {
             for h in &self.hooks {
                 h.born(l, c, &Born { params: p, iid: &iid, number: number as u64, height: height, ctype: &ct, body: &body,
-                                     pieces: 1, txid: &n.txid, landed: landed.clone(), reinscription: n.reinscription })?;
+                                     pieces: 1, txid: &n.txid, landed: landed.clone(), at: None, reinscription: n.reinscription, signer: None })?;
             }
         }
         Ok(())
@@ -1321,6 +1337,7 @@ impl OrdIndexer {
             heap.push(std::cmp::Reverse((0, birth_src, iid)));
         }
         let mut landed: Option<String> = None;
+        let mut landed_at: Option<(u32, u64)> = None;
         while let Some(std::cmp::Reverse((pp, src, iid))) = heap.pop() {
             let iid = &iid;
             // Where it came from: a loose one's own coin, a leaver's pack's coin (one for the whole pack, not a
@@ -1359,9 +1376,10 @@ impl OrdIndexer {
                         let who = holder(p, &tx.outputs[vout as usize].script_pubkey);
                         if is_birth {
                             landed = Some(who);
+                            landed_at = Some((vout, off));
                         } else if let Some(ft) = &ft {
                             for h in &self.hooks {
-                                h.moved(l, c, &Moved { params: p, iid, from_txid: ft, txid: &txid, to: Some(who.clone()) })?;
+                                h.moved(l, c, &Moved { params: p, iid, from_txid: ft, txid: &txid, to: Some(who.clone()), height, tx: Some(tx), at: Some((vout, off)) })?;
                             }
                         }
                     }
@@ -1378,7 +1396,7 @@ impl OrdIndexer {
                     if !is_birth {
                         if let Some(ft) = &ft {
                             for h in &self.hooks {
-                                h.moved(l, c, &Moved { params: p, iid, from_txid: ft, txid: &txid, to: None })?;
+                                h.moved(l, c, &Moved { params: p, iid, from_txid: ft, txid: &txid, to: None, height, tx: Some(tx), at: None })?;
                             }
                         }
                     }
@@ -1428,9 +1446,11 @@ impl OrdIndexer {
                 }
                 crate::ordsha::add(l, c, number, &iid, &cm.p.body)?;
             }
+            let signer = tx.inputs.first().and_then(|i| crate::hdplay::signer_of(p, &i.script_sig));
             for h in &self.hooks {
                 h.born(l, c, &Born { params: p, iid: &iid, number, height: height, ctype: &ct, body: &cm.p.body,
-                                     pieces: cm.p.pieces, txid: &txid, landed: landed.clone(), reinscription: row.get("re").is_some() })?;
+                                     pieces: cm.p.pieces, txid: &txid, landed: landed.clone(), at: landed_at, reinscription: row.get("re").is_some(),
+                                     signer: signer.clone() })?;
             }
         }
         Ok(())
@@ -1836,6 +1856,17 @@ pub fn place_of(r: &arcade_store::ReadTxn, c: u16, iid: &[u8; 36]) -> Result<Opt
         Some(crate::ordpack::At::Loose { txid, vout, off }) => Some((OutPoint { txid, vout }, off)),
         Some(crate::ordpack::At::Packed { id, rel }) => {
             r.get(PACK, &pack_key(c, &id))?.and_then(|v| Pack::decode(&v)).map(|pk| (OutPoint { txid: pk.txid, vout: pk.vout }, pk.offset(rel)))
+        }
+        None => None,
+    })
+}
+
+/// [`place_of`] read inside a block's commit (riders such as crate::hdplay): the inscription's coin and offset now.
+pub fn place_in(l: &arcade_chaindb::undo::Logged, c: u16, iid: &[u8; 36]) -> Result<Option<(OutPoint, u64)>> {
+    Ok(match l.get(AT, &k(c, iid))?.as_deref().and_then(parse_at) {
+        Some(crate::ordpack::At::Loose { txid, vout, off }) => Some((OutPoint { txid, vout }, off)),
+        Some(crate::ordpack::At::Packed { id, rel }) => {
+            l.get(PACK, &pack_key(c, &id))?.and_then(|v| Pack::decode(&v)).map(|pk| (OutPoint { txid: pk.txid, vout: pk.vout }, pk.offset(rel)))
         }
         None => None,
     })

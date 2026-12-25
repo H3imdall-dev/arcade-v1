@@ -50,6 +50,11 @@ fn key(c: u16, ns: &str, n: u64) -> Vec<u8> {
     KeyBuf::new().u16(c).var(ns.as_bytes()).u64(n).done()
 }
 
+/// The maps.v1.map key of "<n>.<ns>".
+pub fn claim_key(c: u16, ns: &str, n: u64) -> Vec<u8> {
+    key(c, ns, n)
+}
+
 fn iid_key(c: u16, iid: &[u8]) -> Vec<u8> {
     KeyBuf::new().u16(c).bytes(iid).done()
 }

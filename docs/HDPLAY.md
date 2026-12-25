@@ -1,0 +1,559 @@
+# HDPlay: Heimy's Doge Play protocol (v1)
+
+HDPlay is an open protocol for games inscribed on Dogecoin. A game claims a name (its **tag**) with one signed
+**deploy** inscription. Every arcade then reads the game's items, openings, rolls, market and saves the same way,
+with no game's name or address written into arcade code. DogeCraft is the first game.
+
+Arcades keep the HDPlay index with the maps index: an arcade that keeps maps keeps HDPlay too, and its index list
+shows it.
+
+Status: proposal, built and tested on a local node only.
+
+---
+
+## 1. Basics
+
+### 1.1 Inscriptions
+
+A HDPlay inscription is a JSON object, content type `application/json`, with:
+
+| Field | Meaning |
+|---|---|
+| `p` | always `"hdplay"` |
+| `op` | what it does: `deploy`, `series`, `update`, `offer`, `minters`, `owner`, `close`, `save`, `open`, `list` |
+| `tag` | the game it belongs to |
+
+Anything that isn't valid JSON, has a different `p`, names an unknown `op`, or breaks a rule below is ignored.
+Ignored inscriptions change nothing.
+
+### 1.2 Who made an inscription: the signer
+
+Every Doginal's reveal transaction carries a lock script that starts with a public key and `OP_CHECKSIGVERIFY`.
+Only that key's owner could have made the inscription. HDPlay calls its address (P2PKH) the **signer**.
+
+- Creator operations (deploy, series, update, offer, minters, owner, close) count only when the signer is the game's
+  owner (or, where stated, one of its minters).
+- Player operations (save, open, list) count only when the signer is also the address the inscription was first
+  sent to. A player inscribes them to their own address, so nobody can open, list or save for someone else.
+- An inscription whose lock script doesn't start with a key has no signer, and no HDPlay operation counts from it.
+
+The Arcade wallet, the Arcade Browser and the common Doginals tools all sign with the paying wallet's own key, so this
+works with no extra steps.
+
+### 1.3 Tags
+
+- 1 to 32 characters: lowercase `a-z`, digits `0-9` and `-`, not starting with `-`.
+- The **first valid deploy** of a tag owns it. A later deploy of the same tag is ignored while the first is live.
+- A tag is released again when its game lapses (section 3).
+
+### 1.4 Units
+
+- Prices and fees in the market are in **koinu** (1 DOGE = 100,000,000 koinu), as integers.
+- `fee_min` is written in DOGE as a decimal string (`"0.01"`), the way people think about it.
+- Heights are Dogecoin block heights.
+
+### 1.5 Where it starts
+
+| Chain | First block read | An unbuilt game's hold |
+|---|---|---|
+| Dogecoin | 6,520,000 (a placeholder: set ahead of the tip in the release that ships it) | 262,800 blocks (about 6 months) |
+| regtest | 0 (tests) | 300 blocks (tests) |
+
+### 1.6 Indexed with the maps, sealed and paid
+
+- **Who keeps it:** every arcade that keeps the **maps** index keeps HDPlay as well. It's on by default and has no
+  switch of its own.
+- **Sealed like any other index:** each block's changes to HDPlay's tables are recorded in the same layout as the other
+  indexes (index family 15, `hdplay`, beside the maps family). Arcades seal those records, keep them, and are paid for
+  keeping them, just as for the maps, names and tokens.
+- **From the rules version that lists it** (14, a proposal: 12 and 13 are taken by other proposals, #209 and #215): until a network schedules it, arcades seal and keep
+  HDPlay but aren't paid for it yet. Earn ARCADE says so.
+- **Every keeper has the same bytes:** the records start at HDPlay's first block (section 1.5). Before it, they are
+  empty for everyone. An arcade that takes HDPlay up after that block still keeps and serves it, but doesn't seal it.
+
+---
+
+## 2. Items
+
+An **item** is anything a game hands out: a crate, a loot box, a card pack, a character. On chain it is an ordinary
+inscription (a picture, a page, anything but plain text or JSON).
+
+An inscription can become an item of a game when, at the block of the deploy or series that lists it:
+
+1. its reveal was signed by the key that signs the deploy or series;
+2. it was first sent to that key's own address;
+3. it is still there, and has never left that address since it was inscribed;
+4. it isn't an item of another live game, or of a real series of this one (an item of this game's **test** series
+   may be listed again in a real series, see section 5).
+
+This is the check Martin asked for: sending something to a creator's address doesn't make it theirs, and nobody can
+list a creator's items in their own game.
+
+Once an item is in a game it is followed wherever it goes: openings, sales and gifts.
+
+### 2.1 An item's entry
+
+| Field | Required | Meaning |
+|---|---|---|
+| `id` | yes | the inscription id (`<txid>i0`) |
+| `kind` | yes | what it is in the game: `a-z 0-9 _ -`, up to 32 characters (`crate`, `character`, `supply`, `pack`…) |
+| `tier` | no | a number from 1 to 1000 (default 1) |
+| `n` | no | the game's own number for it (`"7"`, `7`) |
+| `name` | no | up to 64 characters |
+| `info` | no | anything the game wants to keep with it, up to 512 bytes of JSON |
+| `price`, `psbt` | no | a signed mint offer (section 6) |
+
+### 2.2 Kinds
+
+Each series says how each kind behaves:
+
+| Field | Meaning |
+|---|---|
+| `roll` | a weighted table, drawn when the item is opened: `[["billy",25],["dead",25],…]` |
+| `on` | the opening must name something the item is used on. In v1 only `"dogemap"`: a claimed Dogemap |
+| `open` | `false`: this kind can't be opened (default `true`) |
+| `sell_opened` | `true`: an opened item can still be listed and sold (for example a character) |
+| `saves` | `true`: in a game whose saves are `on: "item"`, an item of this kind keeps saves (a world, a ship, a character) |
+
+A kind with no entry opens with no roll and nothing named.
+
+---
+
+## 3. Deploy
+
+Claims a tag and launches the game with its series 1. Signed by the creator, whose address becomes the game's
+**owner**. The deploy's inscription id is the game's id.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `v` | yes | the HDPlay format version: `1` |
+| `name` | yes | the game's name as shown: 1 to 64 characters (spaces at either end don't count) |
+| `fee_bps` | no | the market fee in hundredths of a percent: `100` = 1%. 0 to 5000. Default `0` (no fee) |
+| `fee_min` | no | the smallest market fee, in DOGE. At least `"0.01"` (a smaller value counts as 0.01) |
+| `pay_to` | no | the address market fees are paid to. Default: the owner's address |
+| `saves` | no | `{"on": "dogemap" \| "player" \| "item", "from": <height>, "max": <bytes>, "slots": <n>, "carry": <bool>}`: the game keeps saves (section 8) |
+| `test` | no | `true`: series 1 is a test series (section 5) |
+| `series` | yes | series 1: `{"kinds": {…}, "items": [ … ]}` |
+
+**A deploy counts only if:**
+
+- the tag is free (never deployed, or its game lapsed);
+- it has a `name`;
+- series 1 has **at least 10 items** that pass section 2. Entries that fail are left out; if fewer than 10 are left,
+  the whole deploy is ignored and the tag stays free.
+
+**The 6-month rule.** A game lapses if nothing has been **built** on it within 262,800 blocks (about 6 months) of its
+deploy. Built means at least one player action on an item of a **real** series: an opening, a sale or a mint. A
+lapsed game is ignored from that block on, for good, and its tag is free for a new deploy. A test deploy starts the
+same clock. Testing doesn't stop the clock; going live does.
+
+### Example: DogeCraft's deploy (a test series 1 of 10 crates)
+
+```json
+{
+  "p": "hdplay", "op": "deploy", "tag": "dogecraft", "v": 1,
+  "name": "DogeCraft",
+  "fee_bps": 100, "fee_min": "0.01",
+  "pay_to": "DFfG4T1xqjPFh6rNc3wdJhjp4BTTw8rsDN",
+  "saves": {"on": "dogemap", "from": 6520000, "max": 102400},
+  "test": true,
+  "series": {
+    "kinds": {
+      "character": {"roll": [["billy",25],["dead",25],["briggimus",18],["punk",18],["minidoge",10],["heimdall",4]],
+                    "sell_opened": true},
+      "supply": {"on": "dogemap"}
+    },
+    "items": [
+      {"id": "0a1e41b2…i0", "kind": "character", "tier": 1, "n": "1", "name": "Character Crate #1",
+       "price": 5000000000, "psbt": "cHNidP8BAH…"},
+      {"id": "5c7f09aa…i0", "kind": "supply", "tier": 2, "n": "2", "name": "Supply Crate #2"},
+      "… 8 more"
+    ]
+  }
+}
+```
+
+---
+
+## 4. Rolls
+
+When an item whose kind has a `roll` table is opened, its result is drawn from three hashes. Nobody knows the result
+until the opening is in a block, so nobody can steer it.
+
+```
+seed = hex(sha256(item id + ":" + opening id + ":" + hash of the block the opening is in))   (all lowercase hex)
+d    = hex(sha256(seed + ":0"))
+u    = (first 8 hex digits of d, as a number) / 4294967296
+pick: walk the table in order, keep subtracting each weight from u × (sum of weights) until it falls inside one
+```
+
+Every opening also shows its `seed`, so a game can draw more from it (`seed + ":1"`, `":2"`…) with the same rule.
+This is the draw DogeCraft's own code uses (`CrateTables`).
+
+Example (one of the index's test draws, checked against DogeCraft's own code): item `000…0007i0`, opening
+`000…03efi0`, block hash `000…0034` (64 hex digits each). The seed starts `a971d016…`; `d` starts `9186266a`, so
+u = 0x9186266a ÷ 4294967296 = 0.5685. The weights sum to 100: 56.85 falls past billy (0 to 25) and dead (25 to 50)
+and inside briggimus (50 to 68), so the crate gave **briggimus**.
+
+---
+
+## 5. Series and testing
+
+A **series** is a batch of items with the rules for their kinds. Series 1 comes with the deploy. Later series come
+with their own inscription, signed by the owner or a minter:
+
+```json
+{"p": "hdplay", "op": "series", "tag": "dogecraft", "n": 2,
+ "kinds": {"character": {"roll": [["billy",20],["heimdall",10],["shibe",70]], "sell_opened": true}},
+ "items": [ {"id": "…i0", "kind": "character", "tier": 1, "n": "41"}, "…" ]}
+```
+
+- `n` is the series number, 1 or more. At least 1 item must pass section 2.
+- A real series is fixed once inscribed: a second real series with the same `n` is ignored, so players know a
+  series can never grow.
+- After `close`, no series counts.
+
+**Testing.** `"test": true` on a deploy (for its series 1) or on a `series` makes it a **test series**. Its items work
+fully: they can be opened, rolled, listed, sold, minted and saved with, and arcades mark them TEST.
+
+When the **real** series with the same `n` is inscribed (no `test`), from that block on:
+
+- the test series' items count for nothing;
+- the tag, settings, owner and `pay_to` carry on, so there's no second deploy;
+- an item of the test series that is back at (or never left) the owner's address may be listed again in the real
+  series.
+
+A test series after the real one with the same `n` is ignored. Test actions don't count as built (section 3).
+
+### Example: going live
+
+```json
+{"p": "hdplay", "op": "series", "tag": "dogecraft", "n": 1,
+ "kinds": { "…": "the real tables" },
+ "items": [ "… 5,000 crates" ]}
+```
+
+---
+
+## 6. Mint offers
+
+The owner (or a minter) sells new items with **signed offers**: a PSBT the holder signs once, that anyone can
+complete by paying the price. An offer goes in the item's entry (`price`, `psbt`) or in its own inscription:
+
+```json
+{"p": "hdplay", "op": "offer", "tag": "dogecraft", "item": "0a1e41b2…i0", "price": 4000000000, "psbt": "cHNidP8BAH…"}
+```
+
+The offer must:
+
+- spend the item's coin as input 1, with the item alone at the start of that coin;
+- be signed `SIGHASH_SINGLE|ANYONECANPAY` by the holder's key, the holder being the owner or a minter;
+- pay the holder at least `price` in output 1.
+
+The newest offer for an item counts. An `offer` without `psbt` takes the item's offer down. An offer dies once the
+item's coin moves any other way. A **mint** is a sale from the game's makers: no market fee is owed. After `close`,
+no offer counts.
+
+---
+
+## 7. Market
+
+### 7.1 Listing
+
+A player lists an item they hold, inscribed to their own address:
+
+```json
+{"p": "hdplay", "op": "list", "tag": "dogecraft", "item": "5c7f09aa…i0",
+ "price": 2500000000, "fee": 25000000, "psbt": "cHNidP8BAH…"}
+```
+
+- The signer holds the item, alone at the start of its coin, and isn't the owner or a minter (they use offers).
+- The item isn't opened, unless its kind has `sell_opened`.
+- `fee` is at least the game's fee at that block: `max(price × fee_bps ÷ 10,000 rounded up, fee_min)`, and less
+  than `price`. A game with `fee_bps` 0 takes no fee (`fee` 0).
+- The signed offer spends the item's coin as input 1, signed `SIGHASH_SINGLE|ANYONECANPAY` by the seller, paying the
+  seller at least `price − fee` in output 1.
+- The listing keeps the `pay_to` in force at its block.
+- The newest listing counts. It dies once the item's coin moves.
+
+### 7.2 A sale
+
+A transaction that spends the item's coin as input 1 with the live listing's own signature. No op is needed.
+
+The fee is paid when outputs other than output 1 pay the listing's `pay_to` at least `fee`. If they don't, the item
+**owes** the fee: it can't be opened or listed again until its holder pays it, by sending the item to their own
+address with the fee to `pay_to` in the same transaction.
+
+Every sale is kept with `"paid": true` or `false`. A mint never owes a fee (`paid` true, `fee` 0).
+
+**Only market sales carry a fee.** The index knows a sale only when a live listing is taken. If two players trade
+outside the market (the buyer pays the seller in one transaction, the seller sends the item in another), the chain
+shows a payment and a plain move, the same as a gift or a move between a player's own wallets. No fee is owed and the
+item is `sealed` for its new holder. No index can tell these apart, so games and players shouldn't expect a fee on
+them. A fee left out of a market sale is always caught (`owes_fee`).
+
+Example: a crate listed at 25 DOGE with a 0.25 DOGE fee is bought by a transaction that pays the seller but not
+`pay_to`. The sale is kept with `"paid": false`, and the crate now shows `"status": "owes_fee"`, `"feeOwed": 25000000`,
+`"feeTo": "<pay_to>"`, `"canOpen": false` and `"canList": false`. Its holder sends it to their own address with 0.25 DOGE
+to `pay_to` in the same transaction; from that block it is `"sealed"` again and can be opened or listed.
+
+### 7.3 An item's status
+
+Every item read (`explorer.hdplay_item`, and each item in the other reads) carries one `status` and what its holder
+can do now. They follow the same rules the index applies to an op, so a game can show its buttons from them:
+
+| `status` | Meaning |
+|---|---|
+| `sealed` | held by a player, not opened, not for sale, owes nothing |
+| `for_sale` | has a live listing (`listing`) |
+| `mint_offer` | still with the game's makers, with a mint offer that can be taken (`mint`) |
+| `opened` | opened (`open` has its seed and roll) and not for sale |
+| `owes_fee` | its last sale didn't pay the market fee: `feeOwed` (koinu) is owed to `feeTo` |
+| `inactive` | doesn't count now: its game lapsed or closed, or its test series was replaced |
+
+When more than one applies, the first of these wins: `inactive`, `owes_fee`, `for_sale`, `mint_offer`, `opened`,
+`sealed`. (An opened character crate that is for sale shows `for_sale`.)
+
+| Field | `true` when |
+|---|---|
+| `canOpen` | it counts, its holder is a player (not the owner or a minter), its kind opens, it isn't opened or for sale, and it owes no fee |
+| `canList` | it counts, its holder is a player, it owes no fee, and it isn't opened (or its kind has `sell_opened`). A listed item can be listed again at a new price |
+
+Example item read (shortened):
+
+```json
+{"id": "6c4a1ae8…c147i0", "tag": "dogecraft", "kind": "supply", "tier": 2, "n": "00014",
+ "status": "owes_fee", "canOpen": false, "canList": false,
+ "holder": "DBuyer…", "opened": false, "listing": null,
+ "feeUnpaid": true, "feeOwed": 25000000, "feeTo": "DFfG4T…rsDN", "soldFor": 2500000000}
+```
+
+---
+
+## 8. Saves
+
+A game that keeps saves says how in its deploy's `saves`. A game uses one kind of save; maps, items and the market
+work the same whichever it chooses, and a game with no `saves` keeps none.
+
+| Field | Meaning |
+|---|---|
+| `on` | what a save belongs to: `"dogemap"` (a claimed Dogemap), `"player"` (the player's own wallet) or `"item"` (one of the game's own items) |
+| `from` | the first block a save counts from (default 0) |
+| `max` | the most a save may be, in bytes, the whole inscription: 1 to 524,288 (512 KB). Default **102,400** (100 KB) |
+| `slots` | `on: "player"` only: how many save slots each player has. Left out: **unlimited** (any slot from 1 to 4,294,967,295). A number: slots 1 to that number |
+| `carry` | `on: "dogemap"` or `"item"` only: `true` means a save goes on with its map or item to the next holder (default `false`) |
+
+**Rules for every save:**
+
+- It is inscribed by the player to their own address (section 1.2). Saves count from `from`, and each one may be at
+  most the `max` in force at its block.
+- When a map, item or slot has several saves, the one that counts is the **highest `rev`**, then the newest. A game
+  raises `rev` each time it saves; an old save inscribed again can't wind it back.
+- Everything else in a save (`v`, `d` and so on) belongs to the game.
+
+### 8.1 On Dogemaps (`"on": "dogemap"`)
+
+```json
+{"p": "hdplay", "op": "save", "tag": "dogecraft", "map": "6509891.dogemap", "rev": 3, "v": 1, "d": "…the game's data…"}
+```
+
+- The save that counts for a map is its **current holder's own**: made by them since the map came to them, and
+  still held by them.
+- **Without `carry`:** a new holder starts with an empty map, and the old holder's saves stop counting.
+- **With `carry`:** when a map moves, the save that counted goes with it. That is the newest one its last holder
+  made while they held it, or what came with the map to them. The new holder sees it (`"carried": true`) until they
+  save their own; from then on, their own counts. This is how a built world is sold with its map: it goes with the
+  map however the map is sold or sent.
+  - The index reads the last holder from the key that spent the map, the public key in the spending input. A map
+    moved by a spend that shows no public key carries nothing.
+
+### 8.2 On the player (`"on": "player"`)
+
+```json
+"saves": {"on": "player", "from": 6600000, "max": 51200}
+{"p": "hdplay", "op": "save", "tag": "spacegame", "slot": 2, "rev": 12, "v": 1, "d": "…"}
+```
+
+- Each player has their own save slots in each game: as many as they like when the game names no `slots` (slot 1 to
+  4,294,967,295), or slots 1 to `slots` when it names a number. A save with no `slot` goes in slot 1. A save naming
+  a slot the game doesn't have (0, or past its last) is ignored.
+- There is no limit on how many saves a player inscribes, or on how many games they save in.
+- The save that counts in a slot is the highest `rev` (then the newest) of the saves the player made in it and still
+  holds. A new save with a higher `rev` replaces the game in that slot.
+- Player saves never change hands: they stay with the wallet that made them, so `carry` doesn't apply.
+
+### 8.3 On items (`"on": "item"`)
+
+```json
+"saves": {"on": "item", "max": 204800, "carry": true}
+"kinds": {"world": {"open": false, "saves": true}}
+{"p": "hdplay", "op": "save", "tag": "spacegame", "item": "9b1c…i0", "rev": 4, "v": 1, "d": "…"}
+```
+
+- A save names an item of this game whose kind has `saves: true`, and counts only if the saver holds that item at
+  the save's block.
+- The save that counts is its **current holder's own** (made since it came to them, still held by them).
+- **Without `carry`:** a new holder starts empty.
+- **With `carry`:** if the holder has no save of their own on it yet, the best save any holder made on it (from the
+  block carry was turned on) counts. The progress goes with the item: sell a levelled-up character, and its buyer
+  gets the character as it was.
+
+### 8.4 Changing saves later
+
+- `update` may change `max` (up to 524,288) and may turn `carry` **on**, from its block on, but never off, so a world
+  someone bought can't be emptied afterwards.
+- `on`, `from` and `slots` can't change, and a game without saves can't gain them by update in v1.
+
+### 8.5 Selling a world: a Dogemap on the market
+
+In a game whose saves are on Dogemaps with `carry` on, a player can list a map they hold with its world. It sells
+like an item (section 7), with the same market fee to `pay_to`.
+
+```json
+{"p": "hdplay", "op": "list", "tag": "dogecraft", "map": "6509891.dogemap", "save": "<save id>i0", "price": 5000000000, "fee": 50000000, "psbt": "…"}
+```
+
+**A map listing counts only if:**
+- the lister holds the map, alone at the start of its coin, and the map owes no market fee;
+- `save` is the lister's own newest save on that map: the world the buyer is shown;
+- `fee` is at least the game's least for `price`, and less than `price`;
+- the `psbt` is the lister's signed offer (as in 7.1), and also carries the map coin's previous transaction.
+
+**The listing ends** when:
+- the map moves any other way (that is how it is delisted);
+- the lister saves on the map again, so the world on sale can't be swapped after a buyer has looked at it.
+
+**When it sells** through its signed offer:
+- the buyer gets **the listed save** as the map's world (`carried: true`, made by the seller) until they save
+  their own;
+- the sale is recorded like an item's, with `map` and `save`;
+- **if the fee to `pay_to` wasn't paid in full**, the map owes it: it can't be listed again until it is paid (the map
+  sent to its holder's own address with the fee to `pay_to`, in one transaction). The world still goes with the
+  map; what else a game does with a map that owes is the game's choice.
+
+A map that moves outside the market still carries its world under 8.1, with no fee.
+
+---
+
+## 9. The owner's other operations
+
+All signed by the owner.
+
+### 9.1 update
+
+Changes settings **from a block on**. Saves and listings made before it keep the rules they were made under.
+
+```json
+{"p": "hdplay", "op": "update", "tag": "dogecraft", "from": 6600000,
+ "fee_bps": 50, "pay_to": "D8x…", "saves": {"max": 204800}, "name": "DogeCraft"}
+```
+
+- `from`: the first block it applies to (its own block if earlier or left out).
+- While the game has only **test** series (or none), `fee_bps` and `fee_min` may go up as well as down (`fee_bps` at
+  most 5000), so the real fee can be set when the game goes live. Once its first **real** series is in, they may only
+  go **down**; a higher value is ignored.
+- `pay_to`, `saves.max` and `name` may change (a name to 1 to 64 characters: it can't be emptied).
+- `"saves": {"carry": true}` turns carry on, from `from` (section 8.4); it can't be turned off. `saves.on`,
+  `saves.from` and `saves.slots` can't change, and a game without saves can't gain them by update in v1.
+
+### 9.2 minters
+
+Other keys that may add series and sign mint offers, so the owner's key can stay offline:
+
+```json
+{"p": "hdplay", "op": "minters", "tag": "dogecraft", "add": ["DMint…"], "remove": ["DOld…"]}
+```
+
+### 9.3 owner
+
+Hands the game to a new owner from that block on:
+
+```json
+{"p": "hdplay", "op": "owner", "tag": "dogecraft", "to": "DNew…"}
+```
+
+### 9.4 close
+
+Ends the game's making for good: no series, offers, updates, minters or owner changes count after it. Players keep
+their items and can still open, list, sell and save. The tag stays taken.
+
+```json
+{"p": "hdplay", "op": "close", "tag": "dogecraft"}
+```
+
+---
+
+## 10. Opening
+
+A player opens an item they hold, inscribed to their own address:
+
+```json
+{"p": "hdplay", "op": "open", "tag": "dogecraft", "item": "0a1e41b2…i0"}
+{"p": "hdplay", "op": "open", "tag": "dogecraft", "item": "5c7f09aa…i0", "map": "6509891.dogemap"}
+```
+
+It counts when:
+
+- the signer holds the item and isn't the owner or a minter;
+- the item counts (its game is live, its series isn't a replaced test series) and its kind can be opened;
+- it isn't opened already, isn't listed, and owes no fee;
+- for a kind `on: "dogemap"`, `map` is a claimed Dogemap. The opening's `mapOk` says whether the opener held that map
+  at the opening's block. It is worked out when asked, as "the opener still holds the map, unmoved since the opening's
+  block", so it reads false once the map has moved;
+- `n`, if given, matches the item's `n`.
+
+The first opening that counts is the only one. A roll (section 4) is drawn from it.
+
+What an opening gives inside a game is the game's to decide; the index only records the opening. DogeCraft gives a
+supply crate's supplies **once, at opening**, to the opener, on the map named in it, if `mapOk` is true when the
+opening is in a block. After that they are ordinary blocks in that map's save. Sending the opened crate away later
+doesn't take them back, and whoever receives it gets nothing, because they didn't open it and it can't be opened
+again. If the map changes hands, the supplies go with the map's save under the save rules (section 8.1): with
+`carry`, the world goes to the new holder with them; without it, the new holder starts with an empty map.
+
+---
+
+## 11. Reads (Arcade explorer)
+
+All public, with `chain` (default `doge`):
+
+| Read | Arguments | Answer |
+|---|---|---|
+| `explorer.hdplay` | `tag?` | without tag: every game. With tag: its id, owner, minters, settings now and their history, series, test, built, lapsed, closed |
+| `explorer.hdplay_item` | `id` | one item: `status`, `canOpen`, `canList` (7.3), tag, series, kind, tier, n, name, holder, test, counts, opened (`open` with `seed`, `roll`, `mapOk`), listing, `feeUnpaid`, `feeOwed`, `feeTo`, `soldFor`, mint offer |
+| `explorer.hdplay_items` | `address`, `tag?` | the items an address holds |
+| `explorer.hdplay_opened` | `address`, `tag?` | the items an address opened |
+| `explorer.hdplay_listings` | `tag`, `kind?`, `tier?`, `opened?`, `roll?`, `seller?`, `sort?`, `offset?`, `n?` | one page of live listings |
+| `explorer.hdplay_mint` | `tag` | whether minting is open, and each kind and tier's price, how many are left and how many there were |
+| `explorer.hdplay_pick` | `tag`, `kind`, `tier` | an item that can be minted now, picked at random, with its offer |
+| `explorer.hdplay_sales` | `tag?`, `item?`, `address?`, `paid?` | past sales and mints of a game (`tag` alone), an item, or by or to an address, newest first; `paid: false` gives only the sales that didn't pay the fee |
+| `explorer.hdplay_unpaid` | `tag`, `offset?`, `n?` | one page of the game's items and maps that owe a market fee (each a full item or map read): `{tag, total, offset, n, items}` |
+| `explorer.hdplay_map` | `tag`, `map` | a Dogemap as the game sees it: `{map, n, id, holder, world, listing, canList, feeUnpaid, feeOwed, feeTo, soldFor}`; `world` is the save that counts, `listing` (or null) has `save_id`, `rev` and `builtBy` |
+| `explorer.hdplay_map_listings` | `tag`, `seller?`, `sort?`, `offset?`, `n?` | one page of the game's Dogemaps listed with their worlds (each a map read) |
+| `explorer.hdplay_saves` | `tag`, `map?`, `address?`, `slot?`, `item?`, `offset?`, `n?` | the saves that count, newest first: each map's (`map` for one), each player slot's (`address`, `slot` to narrow it) or each item's (`item` for one); each with `save_id`, `rev`, `owner`, `madeBy` and `carried` |
+
+---
+
+## 12. Limits
+
+| What | Most |
+|---|---|
+| deploy, series | 524,288 bytes; 10,000 items |
+| open | 1,024 bytes |
+| list, offer | 4,096 bytes |
+| update, minters, owner, close | 4,096 bytes |
+| save | the game's `saves.max` (default 102,400), at most 524,288 |
+| save slots per player | unlimited (slots 1 to 4,294,967,295), or the game's `saves.slots` if it names one |
+| minters per game | 32 |
+
+---
+
+## 13. What changed from the first DogeCraft index (#203)
+
+- No creator address, fee, start block or table in arcade code: all of it is in the game's deploy.
+- Crates are items, listed by id in a signed deploy or series, and must have been inscribed by that key. Sending an
+  inscription to a creator no longer makes it a candidate.
+- Player operations must be signed by the player.
+- `p: "dogecraft"` inscriptions are no longer read; DogeCraft uses `p: "hdplay"`, `tag: "dogecraft"`.
+- Reads are `explorer.hdplay*` with a tag.
+- Rolls are unchanged: the same three hashes and the same draw.

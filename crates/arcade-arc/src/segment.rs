@@ -31,7 +31,7 @@ pub const FAMILY_ORD: u8 = 1;
 /// The families (2 to 8: the other indexes in the same layout, arcade_chaindb::journal: ledger,
 /// profiles, messages, names, tokens, maps, tags; 12 dogefeed from rules version 4) the catalog
 /// lists. Which of them it takes at a height: [`family_at`].
-pub const FAMILIES: &[u8] = &[FAMILY_BLOCKS, FAMILY_ORD, 2, 3, 4, 5, 6, 7, 8, FAMILY_COINS, FAMILY_BLOBS, FAMILY_DOGEFEED, FAMILY_BLOBS_TEMP, FAMILY_DUNES];
+pub const FAMILIES: &[u8] = &[FAMILY_BLOCKS, FAMILY_ORD, 2, 3, 4, 5, 6, 7, 8, FAMILY_COINS, FAMILY_BLOBS, FAMILY_DOGEFEED, FAMILY_BLOBS_TEMP, FAMILY_DUNES, FAMILY_HDPLAY];
 /// The coins each block spends (Martin 2026-11-12): with the blocks, everything the coin tables and the address index
 /// are rebuilt from. Per height: u32 count, then per input of every transaction but the coinbase, in block order: the
 /// coin's txid (32), vout (u32), value (u64), the height it was made at (u32), 1 if a coinbase made it else 0, its
@@ -56,6 +56,11 @@ pub const FAMILY_BLOBS_TEMP: u8 = 13;
 /// from rules version [`params::RULES_DUNES`] (10, with arc roots: [`params::dunes_listed`]); before that an
 /// arcade seals and keeps them, and the catalog refuses them as an unknown family.
 pub const FAMILY_DUNES: u8 = 14;
+/// HDPlay's journals (arcade_chaindb::journal::HDPLAY, docs/HDPLAY.md): the ord rider kept with the maps index, in the
+/// same layout as ord's, from HDPlay's own start block (empty records before it). Listed from rules version
+/// [`params::RULES_HDPLAY`] ([`params::hdplay_listed`]); before that an arcade seals and keeps them, and the catalog
+/// refuses them as an unknown family, as dunes before version 10.
+pub const FAMILY_HDPLAY: u8 = 15;
 
 /// Whether the catalog takes entries of `family` in the ARCADE block at `height`: one of [`FAMILIES`], and dogefeed
 /// only from rules version 4 ([`params::rules_v4`]), Temporary blobs only from rules version 5 ([`params::rules_v5`]);
@@ -63,6 +68,7 @@ pub const FAMILY_DUNES: u8 = 14;
 pub fn family_at(net: &params::Net, family: u8, height: u64) -> bool {
     FAMILIES.contains(&family) && (family != FAMILY_DOGEFEED || params::rules_v4(net, height)) && (family != FAMILY_BLOBS_TEMP || params::rules_v5(net, height))
         && (family != FAMILY_DUNES || params::dunes_listed(net, height))
+        && (family != FAMILY_HDPLAY || params::hdplay_listed(net, height))
 }
 
 /// Is `chain` (V1.0's key) merge-mined: may its blocks carry AuxPoW (`Format::auxpow`)? Only these have a canonical

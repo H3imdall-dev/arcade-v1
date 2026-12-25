@@ -268,6 +268,16 @@ pub fn dunes_listed(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= RULES_DUNES
 }
 
+/// The rules version from which the catalog takes HDPlay's journals (docs/HDPLAY.md, segment::FAMILY_HDPLAY): a
+/// proposal, the first version no other proposal takes (12 is ord packs on every chain, #209; 13 is #215's); no network
+/// schedules it yet, so they are sealed and kept, not paid.
+pub const RULES_HDPLAY: u32 = 14;
+
+/// Whether the catalog takes HDPlay segments at `height` ([`RULES_HDPLAY`]): only where a network schedules it.
+pub fn hdplay_listed(net: &Net, height: u64) -> bool {
+    net.rules_at(height) >= RULES_HDPLAY
+}
+
 /// The mainnet height rules version 8 starts at (CONSENSUS): ten years of 150-second blocks after genesis (10 ×
 /// 210,384, rounded down to an epoch's start), so about 2037-01-01. Mining and its 5 ARCADE a block switch on there for
 /// everyone at once; it is told to the mesh with the rest of the schedule, so every arcade knows it from the start.

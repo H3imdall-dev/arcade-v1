@@ -11,8 +11,8 @@
 //! record (four zero bytes).
 //!
 //! Families: 1 ord, 2 ledger, 3 profiles, 4 messages, 5 names, 6 tokens, 7 maps, 8 tags, 12
-//! dogefeed (0 is the blocks; 11 is kept for collections, which has no journal yet). The riders on
-//! the ord index (names, tokens, maps) journal apart from it. Dogefeed's journals are written on
+//! dogefeed, 14 dunes, 15 hdplay (0 is the blocks; 11 is kept for collections, which has no journal yet). The riders on
+//! the ord index (names, tokens, maps, hdplay) journal apart from it. Dogefeed's journals are written on
 //! every network; the ARCADE catalog lists them from rules version 4 (arcade_arc::segment::family_at).
 
 use crate::schema::{k_journal, k_state, JOURNAL, STATE};
@@ -34,6 +34,9 @@ pub const DOGEFEED: u8 = 12;
 /// The dunes index (arcade_ledger::dunes, docs/DUNES.md): journaled from its start like the others; listed from
 /// the rules version that takes it (arcade_arc::segment::family_at).
 pub const DUNES: u8 = 14;
+/// HDPlay (arcade_ledger::hdplay, docs/HDPLAY.md): the ord rider kept with the maps index, journaled apart from it from
+/// its own start block; listed from the rules version that takes it (arcade_arc::segment::family_at).
+pub const HDPLAY: u8 = 15;
 /// The coins each block spends (not a journal of tables: made from the blocks themselves, arcaded::arcseg::coins_record).
 pub const COINS: u8 = 9;
 
@@ -43,6 +46,7 @@ pub fn rider_family(name: &str) -> Option<u8> {
         "names" => Some(NAMES),
         "tokens" => Some(TOKENS),
         "maps" => Some(MAPS),
+        "hdplay" => Some(HDPLAY),
         _ => None,
     }
 }

@@ -148,6 +148,7 @@ pub const FORWARDABLE: &[&str] = &[
     "explorer.summary", "explorer.blocks", "explorer.block", "explorer.tx", "explorer.address", "explorer.inscriptions",
     "explorer.inscription", "explorer.tokens", "explorer.token", "explorer.names", "explorer.name", "explorer.maps",
     "explorer.map", "explorer.maps_held", "explorer.map_picture", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens", "explorer.ledger_token",
+    "explorer.hdplay", "explorer.hdplay_saves", "explorer.hdplay_items", "explorer.hdplay_item", "explorer.hdplay_opened", "explorer.hdplay_listings", "explorer.hdplay_sales", "explorer.hdplay_unpaid", "explorer.hdplay_map", "explorer.hdplay_map_listings", "explorer.hdplay_mint", "explorer.hdplay_pick",
     "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag", "explorer.search",
     "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription", "explorer.dogefeed_address",
     "explorer.inscription_types", "explorer.site", "explorer.sites", "explorer.ledger_bytes", "explorer.page", "explorer.app_cards",
@@ -167,6 +168,7 @@ pub const PAGE_READS: &[&str] = &[
     "explorer.inscriptions", "explorer.inscription", "explorer.inscription_types", "explorer.tokens", "explorer.token",
     "explorer.collections", "explorer.collection", "explorer.collection_of", "explorer.held", "explorer.names",
     "explorer.name", "explorer.maps", "explorer.map", "explorer.maps_held", "explorer.map_picture", "explorer.mempool", "explorer.ledger", "explorer.ledger_tokens",
+    "explorer.hdplay", "explorer.hdplay_saves", "explorer.hdplay_items", "explorer.hdplay_item", "explorer.hdplay_opened", "explorer.hdplay_listings", "explorer.hdplay_sales", "explorer.hdplay_unpaid", "explorer.hdplay_map", "explorer.hdplay_map_listings", "explorer.hdplay_mint", "explorer.hdplay_pick",
     "explorer.ledger_token", "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag",
     "explorer.search", "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription",
     "explorer.dogefeed_address", "explorer.dogefeed_keys", "explorer.earn", "explorer.a_reactions", "explorer.a_replies", "explorer.a_records",
@@ -363,6 +365,7 @@ fn needed_index(cmd: &str, req: &Value) -> Option<&'static str> {
         "explorer.tokens" | "explorer.token" | "explorer.token_note" => "tokens",
         "explorer.names" | "explorer.name" | "explorer.site" | "explorer.sites" => "names",
         "explorer.maps" | "explorer.map" | "explorer.maps_held" => "maps",
+        c if c.starts_with("explorer.hdplay") => "maps",
         "explorer.collections" | "explorer.collection" | "explorer.collection_of" => "collections",
         "explorer.dogefeed" | "explorer.dogefeed_tx" | "explorer.dogefeed_inscription" | "explorer.dogefeed_address" => "dogefeed",
         "explorer.msg_file" => "messages",
@@ -1569,6 +1572,8 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             let owner = ord::inscription(&x.node.chain, x.p, &id).and_then(|v| v["owner"].as_str().map(String::from));
             Ok(json!({"claim": q, "number": num, "id": id, "owner": owner, "owner_tag": owner.as_deref().and_then(|o| tag_of(&x, o))}))
         }
+        // HDPlay games (arcade_ledger::hdplay): their items, market and saves, read over the maps index on Dogecoin.
+        c if c.starts_with("explorer.hdplay") => hdplay_read(&x, c, req),
         "explorer.mempool" => mempool(&x),
         // tx.activity's history of up to 500 addresses, from an arcade keeping the chain's Addresses index: what an
         // arcade that only borrows the chain reads instead (crate::sitesvc::activity).
@@ -3643,5 +3648,100 @@ mod op_return_tests {
         assert_eq!(op_return_view(&script(&other)).1["record"], "arcade");
         // Not an OP_RETURN script at all.
         assert_eq!(op_return_view(&[0x76, 0xa9]).0, None);
+    }
+}
+
+/// `explorer.hdplay*`: HDPlay games' items, market and saves (arcade_ledger::hdplay; docs/HDPLAY.md).
+fn hdplay_read(x: &Ctx, cmd: &str, req: &Value) -> Result<Value, String> {
+    use std::hash::BuildHasher;
+    use arcade_ledger::hdplay;
+    x.need("maps")?;
+    x.need("ord")?;
+    hdplay::from(x.p).ok_or_else(|| format!("HDPlay isn't read on {}", x.p.name))?;
+    let (db, p, c) = (&x.node.chain, x.p, x.c());
+    let s = |k: &str| req[k].as_str().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let address = || -> Result<String, String> {
+        let a = s("address").ok_or("give an address")?;
+        crate::ddsvc::lookup_script(p, &a).ok_or_else(|| format!("{a} is not a {} address", p.name))?;
+        Ok(a)
+    };
+    let tag = || -> Result<String, String> {
+        let t = s("tag").ok_or("give a game's tag")?;
+        if !hdplay::tag_ok(&t) {
+            return Err(format!("{t} isn't a tag (1 to 32 of a-z, 0-9 and -)"));
+        }
+        Ok(t)
+    };
+    let spent = |op: &arcade_chain::OutPoint| crate::swaps::pool_spender(x.node, p, op).is_some();
+    match cmd {
+        "explorer.hdplay" => match s("tag") {
+            Some(_) => {
+                let t = tag()?;
+                hdplay::game(db, p, &t).ok_or_else(|| format!("no HDPlay game holds the tag {t}"))
+            }
+            None => Ok(json!({"chain": p.key, "from": hdplay::from(p), "complete": hdplay::filled(db, c), "games": hdplay::games(db, p)})),
+        },
+        "explorer.hdplay_saves" => {
+            let t = tag()?;
+            let n = req["n"].as_u64().unwrap_or(20).clamp(1, 500) as usize;
+            let offset = req["offset"].as_u64().unwrap_or(0) as usize;
+            let on = hdplay::game(db, p, &t).map(|g| g["saves"]["on"].clone()).unwrap_or(Value::Null);
+            if on == "player" || on == "item" {
+                return Ok(hdplay::slot_saves(db, p, &t, req, offset, n));
+            }
+            let map = match s("map") {
+                Some(m) => Some(hdplay::map_n(&m).ok_or("map: a claim such as 6505258.dogemap")?),
+                None => None,
+            };
+            Ok(hdplay::saves(db, p, &t, map, offset, n))
+        }
+        "explorer.hdplay_items" => {
+            let a = address()?;
+            Ok(json!({"address": a, "items": hdplay::items_of(db, p, &a, s("tag").as_deref())}))
+        }
+        "explorer.hdplay_opened" => {
+            let a = address()?;
+            Ok(json!({"address": a, "items": hdplay::opened_by(db, p, &a, s("tag").as_deref())}))
+        }
+        "explorer.hdplay_item" => {
+            let id = s("id").or_else(|| s("item")).ok_or("give an item's inscription id")?;
+            hdplay::item_info(db, p, &id).ok_or_else(|| format!("{id} is not an item of an HDPlay game"))
+        }
+        "explorer.hdplay_listings" => Ok(hdplay::listings(db, p, &tag()?, req)),
+        "explorer.hdplay_mint" => Ok(hdplay::mint_state(db, p, &tag()?, &spent)),
+        "explorer.hdplay_pick" => {
+            let t = tag()?;
+            let kind = s("kind").ok_or("give a kind")?;
+            let tier = req["tier"].as_u64().unwrap_or(1);
+            // Random enough to spread buyers over the free items (who gets one is whoever's mint reaches the mempool first).
+            let seed = std::collections::hash_map::RandomState::new().hash_one(std::time::SystemTime::now());
+            hdplay::mint_pick(db, p, &t, &kind, tier, seed, &spent).ok_or_else(|| "SOLD_OUT: nothing of that kind and tier can be minted now".to_string())
+        }
+        "explorer.hdplay_sales" => {
+            let (it, a) = (s("item"), s("address"));
+            let t = match s("tag") {
+                Some(_) => Some(tag()?),
+                None => None,
+            };
+            if it.is_none() && a.is_none() && t.is_none() {
+                return Err("give a tag, an item or an address".into());
+            }
+            let paid = match &req["paid"] {
+                Value::Null => None,
+                Value::Bool(b) => Some(*b),
+                _ => return Err("paid: true or false".into()),
+            };
+            Ok(json!({"items": hdplay::sales(db, p, t.as_deref(), it.as_deref(), a.as_deref(), paid)}))
+        }
+        "explorer.hdplay_map" => {
+            let map = s("map").ok_or("map: a claim such as 6505258.dogemap")?;
+            hdplay::map_info(db, p, &tag()?, &map).ok_or_else(|| format!("{map} isn't a claimed Dogemap"))
+        }
+        "explorer.hdplay_map_listings" => Ok(hdplay::map_listings(db, p, &tag()?, req)),
+        "explorer.hdplay_unpaid" => {
+            let n = req["n"].as_u64().unwrap_or(20) as usize;
+            Ok(hdplay::unpaid(db, p, &tag()?, req["offset"].as_u64().unwrap_or(0) as usize, n))
+        }
+        _ => Err(format!("unknown command {cmd}")),
     }
 }

@@ -486,12 +486,12 @@ pub fn catch_up_long_ticks(db: &ChainDb, p: &ChainParams, groups: Option<Vec<u8>
         for (_, ev) in &evs {
             match ev {
                 Ev::Born { iid, number, height, ctype, body, txid, landed } => {
-                    let b = Born { params: p, iid, number: *number, height: *height, ctype, body, pieces: 1, txid, landed: landed.clone(), reinscription: false };
+                    let b = Born { params: p, iid, number: *number, height: *height, ctype, body, pieces: 1, txid, landed: landed.clone(), at: None, reinscription: false, signer: None };
                     hook.born(&l, c, &b)?;
                     out.ops += 1;
                 }
                 Ev::Moved { iid, from, txid, to } => {
-                    hook.moved(&l, c, &Moved { params: p, iid, from_txid: from, txid, to: to.clone() })?;
+                    hook.moved(&l, c, &Moved { params: p, iid, from_txid: from, txid, to: to.clone(), height: 0, tx: None, at: None })?;
                     out.moved += 1;
                 }
             }

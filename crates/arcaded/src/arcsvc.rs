@@ -3987,6 +3987,20 @@ pub fn earn_read(node: &Node, req: &Value) -> Result<Value, String> {
               "registration": crate::arcearn::unregistered(&svc.net, reg, &me, tip, &sealed, None)}))
 }
 
+/// HDPlay (docs/HDPLAY.md), kept with the maps index in its own family: why it isn't paid here, if it isn't.
+fn hdplay_unpaid(node: &Node, p: &'static ChainParams, listing: Option<(arcade_arc::params::Net, u64)>, fams: &[u8]) -> Option<Value> {
+    let f = arcade_chaindb::journal::HDPLAY;
+    if arcade_ledger::hdplay::from(p).is_none() || !crate::chains::indexes_of(node, p).iter().any(|i| i == "maps") {
+        return None;
+    }
+    let (net, at) = listing?;
+    if !arcade_arc::segment::family_at(&net, f, at) {
+        let kept = crate::arcseg::journal_span(node, p, f).is_some();
+        return Some(json!({"index": "hdplay", "why": if kept { "sealed and kept here with the maps, not paid on this network yet: the catalog takes the HDPlay family from rules version 12" } else { "kept here with the maps, not sealed: HDPlay was taken up here after its start block" }}));
+    }
+    (!fams.contains(&f)).then(|| json!({"index": "hdplay", "why": "kept here with the maps, not sealed: HDPlay was taken up here after its start block"}))
+}
+
 /// Where Earn ARCADE stands for a coin kept here: sealing, the catalog, registration and pay.
 fn earn_view(node: &Node, p: &'static ChainParams) -> Result<Value, String> {
     let key = p.key;
@@ -4009,6 +4023,7 @@ fn earn_view(node: &Node, p: &'static ChainParams) -> Result<Value, String> {
             Some(f) if paid && !fams.contains(&f) => Some(json!({"index": ix, "why": "not sealed: its journals don't run here from the index's start (an index taken in as a copy)"})),
             _ => None,
         })
+        .chain(hdplay_unpaid(node, p, listing, &fams))
         .collect();
     let not_paid = (!paid).then(|| format!("not paid on this network: the ARCADE chain doesn't list {}", p.name));
     let Some(svc) = svc().filter(|_| paid) else {
