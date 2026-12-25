@@ -735,6 +735,16 @@ pub(crate) fn ix_key(c: u16, name: &str) -> Vec<u8> {
     k_state(c, &format!("ix:{name}"))
 }
 
+/// Set while an index's rows here are from blocks no longer on the chain and can't be undone (a copy taken in near the
+/// tip has no undo records of its own, and the chain then went another way below its height). Its progress is
+/// forgotten, so nothing reads it as answering, and the walk clears its rows and builds it again from the blocks.
+fn redo_key(c: u16, name: &str) -> Vec<u8> {
+    k_state(c, &format!("redo:{name}"))
+}
+
+/// Rows cleared in one write for an index to be built again.
+const REDO_BATCH: usize = 20_000;
+
 /// Set when the arcade is stopping: no more blocks are connected, so the coin caches it then
 /// writes are the last word (a block connected after its chain's flush would land in a new
 /// cache that is lost, winding the tip back again at the next start).
@@ -1471,6 +1481,7 @@ impl ChainDb {
             }
             if n == 0 {
                 w.del(STATE, &ix_key(chain_no, name))?;
+                w.del(STATE, &redo_key(chain_no, name))?;
             }
             Ok(n)
         })?;
@@ -1560,9 +1571,31 @@ impl ChainDb {
     /// whose rows were written another way: a copy taken in (docs/INDEXBOOT.md §4.2).
     pub fn set_indexed_to(&self, c: u16, name: &str, h: Option<u32>) -> Result<()> {
         self.wstore(c)?.write(|w| match h {
-            Some(h) => w.put(STATE, &ix_key(c, name), &h.to_be_bytes()),
+            Some(h) => {
+                w.del(STATE, &redo_key(c, name))?;
+                w.put(STATE, &ix_key(c, name), &h.to_be_bytes())
+            }
             None => w.del(STATE, &ix_key(c, name)).map(|_| ()),
         })
+    }
+
+    /// Whether an index's rows wait to be cleared and built again (a reorg went below a copy taken in).
+    pub fn index_redo(&self, c: u16, name: &str) -> Result<bool> {
+        self.store(c).read(|r| Ok(r.get(STATE, &redo_key(c, name))?.is_some()))
+    }
+
+    /// Clear a batch of an index's rows when it has to be built again. Whether it did anything (the walk starts once
+    /// this returns false).
+    fn redo_batch(&self, c: u16, ix: &Arc<dyn Indexer>) -> Result<bool> {
+        if !self.index_redo(c, ix.name())? {
+            return Ok(false);
+        }
+        let tables: Vec<String> = ix.tables().iter().map(|t| t.name.to_string()).collect();
+        if self.clear_rows_batch(c, &tables, REDO_BATCH)? == 0 {
+            self.wstore(c)?.write(|w| w.del(STATE, &redo_key(c, ix.name())).map(|_| ()))?;
+            eprintln!("chain {c}: the {} index is cleared, and built again from the blocks", ix.name());
+        }
+        Ok(true)
     }
 
     /// A stored block (its HEIGHT row `hv`) with every input's spent output, as the index walk
@@ -1677,6 +1710,9 @@ impl ChainDb {
         if self.ixbulk.is_active(c, name) {
             return Ok(0);
         }
+        if self.redo_batch(c, &ix)? {
+            return Ok(1);
+        }
         // A direct build's rows are still in its run files (crate::ixdirect: its pass was cut
         // short and will not go on): they go to the index files and the tables first.
         if self.ord_direct_pending(c, name)? {
@@ -1752,6 +1788,9 @@ impl ChainDb {
                 continue;
             }
             let Some(ix) = self.indexers.read().unwrap().iter().find(|(ch, i)| *ch == c && i.name() == *name).map(|(_, i)| i.clone()) else { continue };
+            if self.redo_batch(c, &ix)? {
+                return Ok(1);
+            }
             let next = match self.indexed_to(c, name)? {
                 Some(h) => h + 1,
                 None => ix.start_height(params),
@@ -2995,6 +3034,17 @@ impl ChainDb {
             let new = w.get(STATE, &k_state(c, "tip"))?.map(|v| decode_tip(&v)).ok_or_else(|| other("undo left no tip"))?;
             // Rolled back blocks always had their coins written (undo exists only near the tip).
             w.put(STATE, &k_state(c, "coins_at"), &encode_tip(&new))?;
+            // An index still past the new tip had no undo record for that block: it was taken in as a copy, and holds
+            // rows of a block that is no longer on the chain. Built again, never carried on from.
+            let pre = k_state(c, "ix:");
+            for (k, v) in w.scan_prefix_limit(STATE, &pre, usize::MAX)? {
+                if v.len() == 4 && be_u32(&v, 0) > new.height {
+                    let name = String::from_utf8_lossy(&k[pre.len()..]).into_owned();
+                    eprintln!("chain {c}: the {name} index was taken in as a copy above block {}, which the chain has left: it will be built again", new.height);
+                    w.del(STATE, &k)?;
+                    w.put(STATE, &redo_key(c, &name), &[1])?;
+                }
+            }
             Ok(new)
         })
     }
@@ -3347,7 +3397,7 @@ fn connect_one(
         let start = ix.start_height(params);
         let due = match at {
             Some(h) => h + 1 == height,
-            None => height == start,
+            None => height == start && l.get(STATE, &redo_key(c, ix.name()))?.is_none(),
         };
         if due {
             let from = l.len();

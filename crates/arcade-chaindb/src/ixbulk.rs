@@ -1138,6 +1138,9 @@ impl ChainDb {
             return Ok(Err("the bulk build gave way to the walk".into()));
         }
         let Some(tip) = self.tip(c)? else { return Ok(Err("no blocks yet".into())) };
+        if self.index_redo(c, name)? {
+            return Ok(Err("its rows are cleared first".into()));
+        }
         let next = match self.indexed_to(c, name)? {
             Some(h) => h + 1,
             None => ix.start_height(params),
@@ -1239,6 +1242,9 @@ impl ChainDb {
         let names = tap_order(self.indexers.read().unwrap().iter().filter(|(ch, i)| *ch == c && i.bulk().is_some()).map(|(_, i)| i.name()).collect());
         for name in names {
             if self.ixbulk.is_active(c, name) || self.ixbulk.gave_up.lock().unwrap().contains(&(c, name.to_string())) {
+                continue;
+            }
+            if self.index_redo(c, name).unwrap_or(true) {
                 continue;
             }
             let Some(ix) = self.bulk_indexer(c, name) else { continue };

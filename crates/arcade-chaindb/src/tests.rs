@@ -338,6 +338,59 @@ fn a_held_walk_still_has_blocks_left() {
     assert!(!a.db.walk_left(a.p, "count").unwrap(), "caught up");
 }
 
+/// A running total of transactions, under the chain's own prefix: a block counted twice shows.
+struct Total;
+impl crate::Indexer for Total {
+    fn name(&self) -> &'static str { "total" }
+    fn tables(&self) -> Vec<arcade_store::TableDef> { vec![arcade_store::TableDef::plain("addon.v1.total")] }
+    fn start_height(&self, _p: &ChainParams) -> u32 { 1 }
+    fn connect(&self, ctx: &crate::BlockCtx) -> arcade_store::Result<()> {
+        let k = k_chain(ctx.params.chain_no);
+        let was = ctx.l.get("addon.v1.total", &k)?.map_or(0, |v| u32::from_be_bytes(v[..4].try_into().unwrap()));
+        ctx.l.put("addon.v1.total", &k, &(was + ctx.block.txs.len() as u32).to_be_bytes())
+    }
+}
+
+/// An index taken in as a copy has no undo records. When the chain then goes another way below the copy's height, its
+/// rows are never carried on from: its progress is forgotten at once, and the walk clears them and reads the blocks.
+#[test]
+fn a_copy_the_chain_went_below_is_built_again() {
+    for group in [false, true] {
+        let f = fixture();
+        let c = f.p.chain_no;
+        let total = |db: &ChainDb| db.scan_all("addon.v1.total").unwrap().first().map(|(_, v)| u32::from_be_bytes(v[..4].try_into().unwrap()));
+        let cb1 = tx(&[], &[(5000, p2pkh(1))], 1);
+        let b1 = block(f.g.hash(), vec![cb1.clone()], 2);
+        let spend = tx(&[(cb1.txid, 0)], &[(4000, p2pkh(2))], 0);
+        let b2 = block(b1.hash(), vec![tx(&[], &[(1, p2pkh(9))], 2), spend.clone()], 3);
+        let b3 = block(b2.hash(), vec![tx(&[], &[(1, p2pkh(9))], 3)], 4);
+        f.db.connect_blocks(f.p, &[b1.clone(), b2, b3]).unwrap();
+        f.db.add_indexer(c, std::sync::Arc::new(Total)).unwrap();
+        // The copy: rows of blocks 1 to 2 (three transactions), then block 3 walked here.
+        f.db.wstore(c).unwrap().write(|w| w.put("addon.v1.total", &k_chain(c), &3u32.to_be_bytes())).unwrap();
+        f.db.set_indexed_to(c, "total", Some(2)).unwrap();
+        assert_eq!(f.db.backfill(f.p, "total", 500).unwrap(), 1);
+        assert_eq!(total(&f.db), Some(4));
+        // Block 3 has its undo record: nothing to build again.
+        f.db.disconnect_tip(c).unwrap();
+        assert_eq!((total(&f.db), f.db.indexed_to(c, "total").unwrap(), f.db.index_redo(c, "total").unwrap()), (Some(3), Some(2), false));
+        // Below the copy: not read as answering any more.
+        f.db.disconnect_tip(c).unwrap();
+        assert_eq!((f.db.indexed_to(c, "total").unwrap(), f.db.index_redo(c, "total").unwrap()), (None, true));
+        // The other branch, with the same spend mined again: counted once.
+        let n2 = block(b1.hash(), vec![tx(&[], &[(7, p2pkh(8))], 12), spend], 13);
+        f.db.connect_blocks(f.p, &[n2]).unwrap();
+        assert_eq!(f.db.indexed_to(c, "total").unwrap(), None, "a new block doesn't go on from the old rows");
+        assert!(f.db.walk_left(f.p, "total").unwrap());
+        let mut calls = 0;
+        while (if group { f.db.backfill_group(f.p, &["total"], 500, std::time::Duration::from_secs(5)) } else { f.db.backfill(f.p, "total", 500) }).unwrap() > 0 {
+            calls += 1;
+            assert!(calls < 10);
+        }
+        assert_eq!((total(&f.db), f.db.indexed_to(c, "total").unwrap(), f.db.index_redo(c, "total").unwrap()), (Some(3), Some(2), false));
+    }
+}
+
 /// CountTx with a journal: its table is family 7's.
 struct JournaledCount;
 impl crate::Indexer for JournaledCount {
