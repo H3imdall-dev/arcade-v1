@@ -803,7 +803,12 @@ mod tests {
         let s = Store::open(&p, &SCHEMA_V1).unwrap();
         s.write(|w| w.put("t.v1.a", &[1; MAX_KEY], b"v")).unwrap();
         // SAFETY: sysconf reads a system setting.
-        if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } == 4096 {
+        #[cfg(unix)]
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        // Windows on x86_64 has 4 KiB pages; its libc has no sysconf.
+        #[cfg(not(unix))]
+        let page = 4096;
+        if page == 4096 {
             assert!(s.write(|w| w.put("t.v1.a", &[1; MAX_KEY + 1], b"v")).is_err());
         }
         s.read(|r| {
