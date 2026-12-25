@@ -371,6 +371,7 @@ pub fn answer(node: &Node, peer: &str, p: &'static ChainParams, addr: &str) -> R
     if unchecked(&built["caution"]) {
         return Err(format!("this {} faucet can't pay right now: it couldn't check that its coins carry no inscription", p.name));
     }
+    let coins_checked = spends(p, &built).ok_or("the payment couldn't be read back")?;
     let fee = built["fee"].as_u64().unwrap_or(0);
     let have = spendable_cached(node, p, true);
     if have < c.amount + fee + c.keep {
@@ -379,7 +380,8 @@ pub fn answer(node: &Node, peer: &str, p: &'static ChainParams, addr: &str) -> R
     // Written down before it is paid: a claim that can't be written down isn't paid (the limits would forget it).
     log.push(Paid { at: now, tag: tag.clone(), node: peer.to_string(), addr: addr.to_string(), amount: c.amount, txid: String::new() });
     write_log(node, p.key, &log)?;
-    let sent = crate::coinsend::send(node, Some(p.key), addr, c.amount, None, None, true, true, &[]);
+    // Exactly the coins checked above: a coin that came in since isn't spent in their place.
+    let sent = crate::coinsend::send(node, Some(p.key), addr, c.amount, None, None, true, true, &coins_checked);
     let txid = sent.as_ref().ok().and_then(|s| s["txid"].as_str()).unwrap_or("").to_string();
     if txid.is_empty() {
         log.pop();
@@ -397,6 +399,13 @@ pub fn answer(node: &Node, peer: &str, p: &'static ChainParams, addr: &str) -> R
 /// Whether a send's caution is one its owner should read first (grey: not checked; red: arcades disagree).
 fn unchecked(caution: &Value) -> bool {
     matches!(caution["level"].as_str(), Some("grey" | "red"))
+}
+
+/// The coins a built payment spends (None: it can't be read, or spends none).
+fn spends(p: &ChainParams, built: &Value) -> Option<Vec<arcade_chain::OutPoint>> {
+    let raw = hex::decode(built["hex"].as_str()?).ok()?;
+    let tx = arcade_chain::Tx::parse_with(&raw, &p.format).ok()?;
+    Some(tx.inputs.iter().map(|i| i.prevout).collect::<Vec<_>>()).filter(|v| !v.is_empty())
 }
 
 fn next_text(at: u64, now: u64) -> String {
@@ -608,6 +617,17 @@ mod tests {
             assert_eq!(unchecked(&json!({"level": level, "note": ""})), stop);
         }
         assert!(!unchecked(&Value::Null));
+    }
+
+    /// The payment sent is held to the coins of the one that was checked.
+    #[test]
+    fn the_checked_coins_are_read_back() {
+        let p = crate::chains::find("doge").unwrap();
+        // Version, one input (coin 1111..:2, no script), one output (5 to OP_TRUE), lock time.
+        let raw = format!("0100000001{}0200000000ffffffff0105000000000000000151{}", "11".repeat(32), "00000000");
+        let got = spends(p, &json!({"hex": raw})).unwrap();
+        assert_eq!(got, vec![arcade_chain::OutPoint { txid: arcade_chain::Hash256([0x11; 32]), vout: 2 }]);
+        assert!(spends(p, &json!({"hex": "00"})).is_none() && spends(p, &json!({})).is_none());
     }
 
     #[test]
