@@ -256,16 +256,22 @@ fn script_items(s: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(out)
 }
 
-/// The address of the key a scriptSig inscription's reveal was signed with: its redeem script (the last item)
-/// starts with a public key and OP_CHECKSIGVERIFY (or OP_CHECKSIG), as the Doginals inscribers write it.
+/// The address of the key a scriptSig inscription's reveal was signed with: its redeem script (the last item) is a
+/// public key and OP_CHECKSIGVERIFY, then only drops and OP_TRUE, as the Doginals inscribers write it. Any other script
+/// proves nothing: OP_CHECKSIG alone goes on when the signature is wrong, and other steps could end the script well
+/// whatever was signed.
 pub fn signer_of(p: &ChainParams, script_sig: &[u8]) -> Option<String> {
     let items = script_items(script_sig)?;
     let r = items.last()?;
-    let pk = match *r.first()? {
-        33 if r.len() > 34 && matches!(r[34], 0xac | 0xad) => &r[1..34],
-        65 if r.len() > 66 && matches!(r[66], 0xac | 0xad) => &r[1..66],
+    let n = match *r.first()? {
+        n @ (33 | 65) => n as usize,
         _ => return None,
     };
+    let (pk, rest) = (r.get(1..n + 1)?, r.get(n + 1..)?);
+    let [0xad, drops @ .., 0x51] = rest else { return None };
+    if !drops.iter().all(|op| matches!(op, 0x6d | 0x75)) {
+        return None;
+    }
     secp256k1::PublicKey::from_slice(pk).ok()?;
     Some(crate::address::base58check(p.p2pkh_version, &arcade_chain::hash::hash160(pk)))
 }
@@ -2053,7 +2059,8 @@ mod tests {
         s.extend_from_slice(b"text/plain");
         s.extend_from_slice(&[0, 2, b'h', b'i', 71]);
         s.extend_from_slice(&[0x30; 71]);
-        s.push(redeem.len() as u8);
+        let redeem_len = redeem.len();
+        s.push(redeem_len as u8);
         s.extend_from_slice(&redeem);
         let want = crate::address::base58check(p.p2pkh_version, &arcade_chain::hash::hash160(&pk));
         assert_eq!(signer_of(p, &s), Some(want));
@@ -2061,5 +2068,12 @@ mod tests {
         let mut bare = s[..s.len() - redeem.len() - 1].to_vec();
         bare.extend_from_slice(&[1, 0x51]);
         assert_eq!(signer_of(p, &bare), None);
+        // A script that goes on without a right signature proves nothing.
+        let with = |redeem: Vec<u8>| signer_of(p, &[&s[..s.len() - redeem_len - 1], &[redeem.len() as u8][..], &redeem[..]].concat());
+        let lock = |tail: &[u8]| with([&[33u8][..], &pk[..], tail].concat());
+        assert!(lock(&[0xad, 0x75, 0x75, 0x51]).is_some() && lock(&[0xad, 0x51]).is_some() && lock(&[0xad, 0x6d, 0x51]).is_some());
+        for tail in [&[0xac, 0x75, 0x75, 0x51][..], &[0xac], &[0xad], &[0xad, 0x75], &[0x75, 0xad, 0x51], &[0x63, 0xad, 0x68, 0x51], &[0xad, 0x51, 0x51]] {
+            assert_eq!(lock(tail), None, "{tail:02x?}");
+        }
     }
 }
