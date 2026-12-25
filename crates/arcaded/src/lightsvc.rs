@@ -23,6 +23,8 @@
 //!   blobs   {ids}                       many small blobs of them at once (a repository's pack indexes), those held here
 //!   faucet  {address}                   a browser user's first ARCADE (arcfaucet::light_ask): asked of the mesh once
 //!                                       for an ARCADE address that never had any; answers where it stands
+//!   relay   {port}                      offer to relay for other browsers: dialed back from here (relays.rs)
+//!   relays  {}                          the browser relays checked here lately
 //!   send    {chain, hex | blob}         broadcast a signed transaction (sitesvc::broadcast: checked, then relayed); hex
 //!                                       *and* a blob: an ARCADE transaction and the bytes of the blob it brings (a
 //!                                       profile's picture), MAX_ASK_BLOB at most (send_bringing)
@@ -522,6 +524,12 @@ pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Ans
             let chain = ask["chain"].as_str().ok_or("chain required")?;
             crate::sitesvc::fee(node, &json!({"chain": chain})).map(Answer::Json)
         }
+        // Browser relays (relays.rs): offer to pass other browsers' links on; the relays checked here.
+        "relay" => {
+            let ip = lights().get(peer).and_then(|l| l.ip);
+            crate::relays::offer(node, peer, ip, ask["port"].as_u64().ok_or("port required")?).map(Answer::Json)
+        }
+        "relays" => Ok(Answer::Json(crate::relays::list(peer))),
         "faucet" => crate::arcfaucet::light_ask(node, ask["address"].as_str().ok_or("address required (the ARCADE address)")?).map(Answer::Json),
         "send" => {
             let chain = ask["chain"].as_str().ok_or("chain required")?;

@@ -163,6 +163,7 @@ mod mwebsend;
 mod mwebwallet;
 mod linkrtt;
 mod lightsvc;
+mod relays;
 mod browsers;
 mod udpsvc;
 mod relaysvc;
