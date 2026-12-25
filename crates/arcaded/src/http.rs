@@ -2351,6 +2351,10 @@ pub(crate) mod tests {
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         for (f, b) in [("site/index.html", "home"), ("site/css/index.html", "css"), ("site/a b.txt", "ab"), ("site/.git/config", "no"), ("site/C:x.key", "no"), ("site/a~b.js", "js"),
                        ("site/a\\b", "no"), ("secret.key", "no")] {
+            // Names no Windows file can have: only the asking for them is tried there.
+            if cfg!(windows) && f.contains([':', '\\']) {
+                continue;
+            }
             std::fs::write(base.join(f), b).unwrap();
         }
         let get = |p: &str, inside: bool| site_path(&dir, p, inside).and_then(|f| std::fs::read_to_string(f).ok());
