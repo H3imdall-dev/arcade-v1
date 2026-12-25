@@ -388,9 +388,13 @@ pub fn run(node: std::sync::Arc<Node>) {
 
 // ---------------- people ----------------
 
-/// Published profiles on the home chain by messaging key (hex).
-fn profiles_by_key(node: &Node) -> BTreeMap<String, Value> {
-    let mut out: BTreeMap<String, Value> = BTreeMap::new();
+/// The published profiles that name one messaging key, one for each address.
+type Profiles = BTreeMap<String, Vec<Value>>;
+
+/// Published profiles on the home chain by messaging key (hex). An announcement doesn't prove its key, so anyone can
+/// name someone else's: whose it is, is for [`profile_for`] to say.
+fn profiles_by_key(node: &Node) -> Profiles {
+    let mut out = Profiles::new();
     // Oldest chain first, so the home chain's profile of a key wins; addresses shown in the home chain's form.
     for chain in node.ledger_chains() {
         let c = chain.chain_no;
@@ -403,11 +407,38 @@ fn profiles_by_key(node: &Node) -> BTreeMap<String, Value> {
                 v["address"] = json!(a);
             }
             if let Some(k) = v["pubkey"].as_str() {
-                out.insert(k.to_string(), v);
+                let of = out.entry(k.to_string()).or_default();
+                of.retain(|p| p["address"] != v["address"]);
+                of.push(v);
             }
         }
     }
+    // One stated by its sender goes before one that isn't.
+    for of in out.values_mut().filter(|of| of.iter().any(|p| p["stated"] == true)) {
+        of.retain(|p| p["stated"] == true);
+    }
     out
+}
+
+/// More than one address says `key` is its own.
+fn contested(profiles: &Profiles, key: &str) -> bool {
+    profiles.get(key).is_some_and(|of| of.len() > 1)
+}
+
+/// The profile of `key`: the only one that names it, else that of `address`, where it is known to be from.
+fn profile_for<'a>(profiles: &'a Profiles, key: &str, address: &str) -> Option<&'a Value> {
+    match profiles.get(key)?.as_slice() {
+        [one] => Some(one),
+        of => of.iter().find(|p| p["address"] == address),
+    }
+}
+
+/// The address the messages `ms` (oldest first) say `key` has: the newest, or the first while others claim the key (a
+/// message copied into another transaction comes from that one's address).
+fn address_in(ms: &[Value], profiles: &Profiles, key: &str) -> String {
+    let mut all = ms.iter().filter_map(|m| m["peer_address"].as_str().filter(|a| !a.is_empty()));
+    let a = if contested(profiles, key) { all.next() } else { all.next_back() };
+    a.unwrap_or("").to_string()
 }
 
 fn contacts(node: &Node) -> BTreeMap<String, Value> {
@@ -434,8 +465,11 @@ pub fn mutes(node: &Node) -> BTreeMap<String, u64> {
 }
 
 /// Who a messaging key is: contact name, published name, @tag, address.
-fn person(node: &Node, key: &str, fallback_address: &str, profiles: &BTreeMap<String, Value>, contacts: &BTreeMap<String, Value>) -> Value {
-    let prof = profiles.get(key);
+fn person(node: &Node, key: &str, fallback_address: &str, profiles: &Profiles, contacts: &BTreeMap<String, Value>) -> Value {
+    // While others claim the key, the address saved for them comes before the one given.
+    let saved = contacts.get(key).and_then(|c| c["address"].as_str()).filter(|a| !a.is_empty() && contested(profiles, key));
+    let fallback_address = saved.unwrap_or(fallback_address);
+    let prof = profile_for(profiles, key, fallback_address);
     let address = prof.and_then(|p| p["address"].as_str()).filter(|_| prof.is_some_and(|p| p["stated"] == true)).unwrap_or(fallback_address).to_string();
     let tag = if address.is_empty() { None } else { crate::hometag::of_address(node, &address) };
     let contact = contacts.get(key);
@@ -477,8 +511,10 @@ pub fn me(node: &Node) -> Result<Value, String> {
     let k = keys(node)?;
     let key = hex::encode(k.public_bytes());
     let profs = profiles_by_key(node);
-    let announced = profs.get(&key).is_some_and(|p| p["stated"] == true);
-    Ok(json!({"key": key, "fingerprint": k.fingerprint(), "announced": announced, "profile": profs.get(&key)}))
+    let own = sender_key(node).map(|x| x.0).unwrap_or_default();
+    let mine = profile_for(&profs, &key, &own);
+    let announced = mine.is_some_and(|p| p["stated"] == true);
+    Ok(json!({"key": key, "fingerprint": k.fingerprint(), "announced": announced, "profile": mine}))
 }
 
 /// Conversations: one per person (or group), newest first. Muted people are left out; people
@@ -494,7 +530,7 @@ pub fn conversations(node: &Node, requests: bool) -> Result<Value, String> {
     for (peer, mut ms) in by {
         ms.sort_by_key(|m| m["at"].as_u64().unwrap_or(0));
         let last = ms.last().cloned().unwrap_or(Value::Null);
-        let addr = ms.iter().rev().find_map(|m| m["peer_address"].as_str().filter(|a| !a.is_empty())).unwrap_or("").to_string();
+        let addr = address_in(&ms, &profs, &peer);
         let who = person(node, &peer, &addr, &profs, &cons);
         let is_muted = muted.contains_key(who["address"].as_str().unwrap_or(""));
         let wrote = ms.iter().any(|m| m["dir"] == "out");
@@ -512,8 +548,9 @@ pub fn conversations(node: &Node, requests: bool) -> Result<Value, String> {
 pub fn thread(node: &Node, peer: &str) -> Result<Value, String> {
     let mut ms: Vec<Value> = all(node).into_iter().filter(|m| m["peer"] == peer && (m["kind"] == "dm" || m["kind"] == "api")).collect();
     ms.sort_by_key(|m| (m["at"].as_u64().unwrap_or(0), m["height"].as_u64().unwrap_or(0)));
-    let addr = ms.iter().rev().find_map(|m| m["peer_address"].as_str().filter(|a| !a.is_empty())).unwrap_or("").to_string();
-    Ok(json!({"who": person(node, peer, &addr, &profiles_by_key(node), &contacts(node)), "messages": ms}))
+    let profs = profiles_by_key(node);
+    let addr = address_in(&ms, &profs, peer);
+    Ok(json!({"who": person(node, peer, &addr, &profs, &contacts(node)), "messages": ms}))
 }
 
 pub fn mark_read(node: &Node, peer: &str) -> Result<Value, String> {
@@ -1448,4 +1485,27 @@ mod tests {
         assert_eq!(a.chains, vec![("ltc".to_string(), [3; 20])]);
         assert!(a.other.is_none() && a.doge.is_none() && a.bio.is_none() && a.pfp.is_none());
     }
+}
+
+/// Anyone can announce anyone's messaging key: who has it is told by where their messages come from.
+#[cfg(test)]
+#[test]
+fn a_key_two_addresses_announce_stays_with_the_one_known() {
+    let t = crate::sitesvc::tests::setup();
+    let key = "ab".repeat(32);
+    let row = |a: &str, name: &str| json!({"address": a, "stated": true, "pubkey": key, "name": name});
+    let one: Profiles = [(key.clone(), vec![row("PAlice", "Alice")])].into();
+    let two: Profiles = [(key.clone(), vec![row("PAlice", "Alice"), row("PMallory", "Alice!")])].into();
+    let none = BTreeMap::new();
+    let p = person(&t.node, &key, "POld", &one, &none);
+    assert_eq!((p["address"].as_str(), p["name"].as_str()), (Some("PAlice"), Some("Alice")), "nobody else says so");
+    let p = person(&t.node, &key, "PAlice", &two, &none);
+    assert_eq!((p["address"].as_str(), p["name"].as_str()), (Some("PAlice"), Some("Alice")));
+    let p = person(&t.node, &key, "", &two, &none);
+    assert_eq!((p["address"].as_str(), p["name"].as_str()), (Some(""), Some("")), "not known whose");
+    // A contact stays at the address saved; a message copied from another address doesn't move the first.
+    let saved: BTreeMap<String, Value> = [(key.clone(), json!({"name": "Al", "address": "PAlice"}))].into();
+    assert_eq!(person(&t.node, &key, "PMallory", &two, &saved)["address"], "PAlice");
+    let ms = [json!({"peer_address": ""}), json!({"peer_address": "PAlice"}), json!({"peer_address": "PMallory"})];
+    assert_eq!((address_in(&ms, &two, &key), address_in(&ms, &one, &key)), ("PAlice".to_string(), "PMallory".to_string()));
 }

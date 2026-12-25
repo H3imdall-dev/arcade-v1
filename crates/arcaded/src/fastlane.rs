@@ -51,6 +51,11 @@ const MEDIA_BACKLOG: usize = 600;
 const MEDIA_HOPS: u64 = 2;
 /// What one arcade passes on of another's media: bytes a second (20 Mbit/s), and the burst.
 const MEDIA_RELAY_BYTES: f64 = 2_500_000.0;
+/// What one link brings in all, whoever its frames say they are from: frames a second and at once, and of those for other
+/// arcades, bytes a second and at once.
+const FX_LINK: f64 = 4000.0;
+const FX_LINK_BURST: f64 = 8000.0;
+const FX_RELAY_BYTES: f64 = 5_000_000.0;
 /// A lane is up while its arcade was heard within this many seconds.
 const LANE_LIFE: u64 = 10;
 /// How often a lane is asked about: while down, and while up.
@@ -85,11 +90,18 @@ fn lane_up(st: &St, origin: &str, now: u64) -> bool {
     st.lanes.get(origin).is_some_and(|l| now.saturating_sub(l.heard) <= LANE_LIFE)
 }
 
+/// The arcades with players of `room` the lane may carry to, each with those players: they are vouched for (admit), no
+/// other arcade claims the same one, and they aren't seated here.
+pub(crate) fn players<'a>(st: &'a St, room: &'a str, now: u64) -> impl Iterator<Item = (&'a String, &'a String)> {
+    let by = st.remote.get(room).into_iter().flatten();
+    by.flat_map(move |(o, ms)| ms.iter().filter(move |(m, r)| r.clear(now) && !seated_here(st, room, m)).map(move |(m, _)| (o, m)))
+}
+
 /// The link toward arcade `to`: our own link to it, else the way its room traffic comes.
 fn hop_to(node: &Node, st: &St, to: &str, room: Option<&str>, not: Option<&str>) -> Option<String> {
     let live: HashSet<String> = link_ids(node).into_iter().collect();
     if live.contains(to) {
-        return Some(to.to_string());
+        return (Some(to) != not).then(|| to.to_string());
     }
     let now = now_s();
     let ok = |hop: &String| live.contains(hop) && Some(hop.as_str()) != not;
@@ -118,10 +130,12 @@ fn fx_queue(st: &mut St, hop: &str, f: Frame) {
             return;
         }
     }
-    if q.len() >= OUTQ_MAX {
-        q.pop_front();
-    }
-    q.push_back(f);
+    queue(st, hop, f);
+}
+
+/// A link with this much waiting is behind: media for it is dropped.
+fn behind(st: &St, hop: &str) -> bool {
+    st.outq.get(hop).is_some_and(|q| q.len() > MEDIA_BACKLOG || q.iter().map(|f| f.blob.len() + FRAME_COST).sum::<usize>() > OUTQ_BYTES / 2)
 }
 
 fn fx_frame(node: &Node, st: &mut St, kind: &str, to: &str, extra: Value, blob: &[u8]) -> Frame {
@@ -148,12 +162,8 @@ pub(super) fn beat(node: &Node, st: &mut St) {
     let mut want: BTreeMap<String, String> = BTreeMap::new(); // origin -> a room it is in
     let rooms: HashSet<String> = st.sessions.values().filter(|s| s.fast).map(|s| s.room.clone()).collect();
     for room in &rooms {
-        if let Some(by) = st.remote.get(room) {
-            for (o, ms) in by {
-                if !ms.is_empty() {
-                    want.entry(o.clone()).or_insert_with(|| room.clone());
-                }
-            }
+        for (o, _) in players(st, room, now) {
+            want.entry(o.clone()).or_insert_with(|| room.clone());
         }
     }
     let links: HashSet<String> = link_ids(node).into_iter().collect();
@@ -250,14 +260,8 @@ fn carry(node: &Node, tok: &str, bytes: &[u8], bin: bool, to: &[String], reliabl
     }
     // Players elsewhere: one frame per arcade, naming its players.
     let mut by_origin: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if let Some(by) = st.remote.get(&room) {
-        for (o, ms) in by {
-            for m in ms.keys() {
-                if want.contains(m.as_str()) {
-                    by_origin.entry(o.clone()).or_default().push(m.clone());
-                }
-            }
-        }
+    for (o, m) in players(&st, &room, now).filter(|(_, m)| want.contains(m.as_str())) {
+        by_origin.entry(o.clone()).or_default().push(m.clone());
     }
     let mut dropped = 0;
     for (o, x) in by_origin {
@@ -268,7 +272,7 @@ fn carry(node: &Node, tok: &str, bytes: &[u8], bin: bool, to: &[String], reliabl
         let f = if is_media {
             // Over the direct link, else through the room's route (on_fx: relaying arcades);
             // never into a link that is already behind.
-            if st.outq.get(&hop).is_some_and(|q| q.len() > MEDIA_BACKLOG) {
+            if behind(&st, &hop) {
                 dropped += x.len();
                 continue;
             }
@@ -308,30 +312,14 @@ pub fn lanes(node: &Node, tok: &str) -> Result<Value, String> {
     let (room, member) = (s.room.clone(), s.member.clone());
     let now = now_s();
     let mut up: BTreeSet<String> = st.sessions.values().filter(|o| o.fast && o.room == room && o.member != member).map(|o| o.member.clone()).collect();
-    if let Some(by) = st.remote.get(&room) {
-        for (o, ms) in by {
-            if lane_up(&st, o, now) {
-                up.extend(ms.keys().cloned());
-            }
-        }
-    }
     let direct: BTreeSet<String> = link_ids(node).into_iter().collect();
-    let routes: serde_json::Map<String, Value> = st
-        .remote
-        .get(&room)
-        .map(|by| {
-            by.iter()
-                .filter(|(o, _)| lane_up(&st, o, now))
-                .flat_map(|(o, ms)| {
-                    let how = if direct.contains(o) { "direct" } else { "relay" };
-                    ms.keys().map(move |m| (m.clone(), json!(how)))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut routes = serde_json::Map::new();
+    for (o, m) in players(&st, &room, now).filter(|(o, _)| lane_up(&st, o, now)) {
+        up.insert(m.clone());
+        routes.insert(m.clone(), json!(if direct.contains(o) { "direct" } else { "relay" }));
+    }
     // A player on a WebRTC link is up while it is (its route the link's), and not on the lane
     // while it is being made: a viewer that hears a piece takes the player for one without WebRTC.
-    let mut routes = routes;
     let mut links = serde_json::Map::new();
     for (id, (state, route)) in &rtc {
         match *state {
@@ -350,6 +338,12 @@ pub fn lanes(node: &Node, tok: &str) -> Result<Value, String> {
     Ok(json!({"up": up, "routes": routes, "rtc": links}))
 }
 
+/// The host the link to `from` comes from (node ids cost nothing to make).
+fn host_of_link(node: &Node, from: &str) -> String {
+    let addr = node.links.lock().unwrap().values().find(|l| l.node_id == from).map(|l| l.addr.clone());
+    addr.map_or_else(|| from.to_string(), |a| crate::refill::host_group(&a))
+}
+
 /// An fx frame from the link to arcade `from`.
 pub(super) fn on_fx(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]) {
     let hops = h["hops"].as_u64().unwrap_or(99);
@@ -358,12 +352,16 @@ pub(super) fn on_fx(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]
         return;
     }
     let me = my_id(node);
-    if origin == me {
+    if origin == me || !allow(st, format!("fxl|{from}"), FX_LINK, FX_LINK_BURST) {
         return;
     }
     if to != me {
-        // For another arcade: pass it on, toward it, never back.
-        if hops + 1 >= MAX_HOPS || !allow(st, format!("fxr|{origin}"), FX_RELAY, FX_RELAY_BURST) {
+        // For another arcade: pass it on, toward it, never back; only what its origin signed, within what one link and
+        // one origin may use of this arcade.
+        if hops + 1 >= MAX_HOPS
+            || !allow_cost(st, format!("fxlb|{from}"), FX_RELAY_BYTES, 2.0 * FX_RELAY_BYTES, (blob.len() + FRAME_COST) as f64)
+            || !verify(h, blob)
+            || !allow(st, format!("fxr|{origin}"), FX_RELAY, FX_RELAY_BURST) {
             return;
         }
         let Some(hop) = hop_to(node, st, to, h["r"].as_str(), Some(from)) else { return };
@@ -371,9 +369,9 @@ pub(super) fn on_fx(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]
         // into a link that is already behind.
         if kind == "m"
             && (hops >= MEDIA_HOPS
-                || st.outq.get(&hop).is_some_and(|q| q.len() > MEDIA_BACKLOG)
+                || behind(st, &hop)
                 || !allow_cost(st, format!("fmr|{origin}"), MEDIA_RELAY_BYTES, MEDIA_RELAY_BYTES, blob.len() as f64)
-                || !crate::turnsvc::charge(blob.len()))
+                || !crate::turnsvc::charge(blob.len(), &host_of_link(node, from)))
         {
             return;
         }
@@ -385,9 +383,10 @@ pub(super) fn on_fx(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]
     }
     // Each frame is taken once (frames can come out of order: two routes, or newer data put in
     // the place of older), and only while fresh.
+    // From an arcade with players in a room of ours, that is: nobody else has a lane here.
     let Some(q) = h["q"].as_u64() else { return };
     let key = format!("{origin}:{q}");
-    if q.abs_diff(now_us()) > FX_SKEW_US || st.fx_seen.contains_key(&key) || !verify(h, blob) {
+    if !st.remote.values().any(|by| by.contains_key(origin)) || q.abs_diff(now_us()) > FX_SKEW_US || st.fx_seen.contains_key(&key) || !verify(h, blob) {
         return;
     }
     let now = now_s();
@@ -404,7 +403,8 @@ pub(super) fn on_fx(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]
             let Some(x) = h["x"].as_array() else { return };
             let x: HashSet<&str> = x.iter().filter_map(|v| v.as_str()).collect();
             let Some(known) = st.remote.get(room).and_then(|r| r.get(origin)).and_then(|ms| ms.get(member)).cloned() else { return };
-            if !vet(node, st, origin, member, known.cred.as_ref()) {
+            // Nor is anything taken from one two arcades claim: it may be the other's voice.
+            if !known.clear(now_s()) || seated_here(st, room, member) {
                 return;
             }
             let p = who(node, origin, member, known.cred.as_ref());
