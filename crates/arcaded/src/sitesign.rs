@@ -857,11 +857,11 @@ pub fn decide(node: &Node, id: &str, ok: bool) -> R {
         }
         "psbts" => batch_signer(&x.req, home).and_then(|c| {
             let key = k.on(c)?;
-            x.req["psbts"].as_array().cloned().unwrap_or_default().iter().map(|r| sign_one(r, &key.0, &key.1)).collect::<Result<Vec<_>, _>>().map(|s| json!({"id": x.asked, "ok": true, "chain": c.key, "results": s}))
+            x.req["psbts"].as_array().cloned().unwrap_or_default().iter().map(|r| sign_one(c, r, &key.0, &key.1)).collect::<Result<Vec<_>, _>>().map(|s| json!({"id": x.asked, "ok": true, "chain": c.key, "results": s}))
         }),
         _ => signer_of(&x.req, home).and_then(|c| {
             let key = k.on(c)?;
-            sign_one(&x.req, &key.0, &key.1).map(|mut o| {
+            sign_one(c, &x.req, &key.0, &key.1).map(|mut o| {
                 o["id"] = json!(x.asked);
                 o["ok"] = json!(true);
                 o["chain"] = json!(c.key);
@@ -890,9 +890,10 @@ pub fn decide(node: &Node, id: &str, ok: bool) -> R {
     Ok(json!({"ok": true, "signed": true, "site": p["host"]}))
 }
 
-/// Sign one PSBT request: {psbtHex, txHex when it is complete}.
-fn sign_one(req: &Value, key: &arcade_wallet::secp256k1::SecretKey, pubkey: &[u8; 33]) -> R {
+/// Sign one PSBT request, over coins of `chain`: {psbtHex, txHex when it is complete}.
+fn sign_one(chain: &ChainParams, req: &Value, key: &arcade_wallet::secp256k1::SecretKey, pubkey: &[u8; 33]) -> R {
     let mut ps = Psbt::parse(&psbt::decode_text(req["psbt"].as_str().unwrap_or(""))?)?;
+    ps.prefix = arcade_wallet::legacy::prefix(chain);
     let mine = psbt::p2pkh(pubkey);
     let finalize = req["finalize"] == true || req["autoFinalize"] == true;
     for (i, h, reveal) in plan(&ps, req, &mine)? {
@@ -1138,7 +1139,7 @@ mod tests {
         b.push(0);
         let pairing = json!({"host": "shop.example", "v": 2, "address": k.doge.2, "chains": {"dgbtest": {"address": key.2}}, "home": {"chain": t.p.key, "address": k.home.2}});
         // The key itself would sign it (the same key holds coins on every test chain)...
-        assert!(sign_one(&req(&b, None), &key.0, &key.1).is_ok());
+        assert!(sign_one(&DOGECOIN_MAIN, &req(&b, None), &key.0, &key.1).is_ok());
         // ...so a chain not kept or borrowed here is refused before a card is made, in words a person can act on.
         let e = psbt_preview(&t.node, &pairing, &req(&b, None), &DIGIBYTE_TEST).unwrap_err();
         assert!(e.contains("doesn't keep or borrow DigiByte testnet") && e.contains("Chains tab"), "{e}");
@@ -1225,10 +1226,10 @@ mod tests {
         b.push(0);
         // Named: the Dogecoin key's coin is refused for the home key, and the other way round.
         let named = |i: u64| req(&b, Some(json!([{"inputIndex": i, "sighashType": 1}])));
-        assert!(sign_one(&named(0), &k.home.0, &k.home.1).unwrap_err().contains("isn't this wallet's coin"));
-        assert!(sign_one(&named(1), &k.doge.0, &k.doge.1).is_err());
+        assert!(sign_one(&DOGECOIN_MAIN, &named(0), &k.home.0, &k.home.1).unwrap_err().contains("isn't this wallet's coin"));
+        assert!(sign_one(&DOGECOIN_MAIN, &named(1), &k.doge.0, &k.doge.1).is_err());
         // Not named: each key signs its own coin only.
-        let out = sign_one(&req(&b, None), &k.home.0, &k.home.1).unwrap();
+        let out = sign_one(&DOGECOIN_MAIN, &req(&b, None), &k.home.0, &k.home.1).unwrap();
         let signed = Psbt::parse(&hex::decode(out["psbtHex"].as_str().unwrap()).unwrap()).unwrap();
         assert!(signed.input(1).finalized && !signed.input(0).finalized);
         assert!(out.get("txHex").is_none());
@@ -1342,7 +1343,7 @@ mod tests {
         let ps = Psbt::parse(&b).unwrap();
         assert_eq!(ps.serialize(), b, "the redeem script is kept, read and written back unchanged");
         assert_eq!(plan(&ps, &req(&b, Some(both(1))), &mine).unwrap(), vec![(0, 1, true), (1, 1, false)]);
-        let out = sign_one(&req(&b, Some(both(1))), &key, &pubkey).unwrap();
+        let out = sign_one(&DOGECOIN_MAIN, &req(&b, Some(both(1))), &key, &pubkey).unwrap();
         assert!(out.get("txHex").is_none(), "the reveal isn't finished by the wallet");
         let signed = Psbt::parse(&hex::decode(out["psbtHex"].as_str().unwrap()).unwrap()).unwrap();
         // The reveal: a partial signature, its redeem script still there, never a final scriptSig (finalize was true).
@@ -1365,12 +1366,12 @@ mod tests {
         // Without finalize the P2PKH coin is a partial signature too, as before.
         let mut r = req(&b, Some(both(1)));
         r["finalize"] = json!(false);
-        let o = Psbt::parse(&hex::decode(sign_one(&r, &key, &pubkey).unwrap()["psbtHex"].as_str().unwrap()).unwrap()).unwrap();
+        let o = Psbt::parse(&hex::decode(sign_one(&DOGECOIN_MAIN, &r, &key, &pubkey).unwrap()["psbtHex"].as_str().unwrap()).unwrap()).unwrap();
         assert!(partial(&o, 0, &pubkey).is_some() && partial(&o, 1, &pubkey).is_some());
         // Longest lock allowed.
         let l200 = lock(psbt::REVEAL_MOST_DROPS, &mine);
         let (b200, _) = reveal_psbt(&l200, Some(&l200), Some(1));
-        assert!(sign_one(&req(&b200, Some(both(1))), &key, &pubkey).is_ok());
+        assert!(sign_one(&DOGECOIN_MAIN, &req(&b200, Some(both(1))), &key, &pubkey).is_ok());
     }
 
     #[test]
@@ -1381,7 +1382,7 @@ mod tests {
         let refused = |b: &[u8], named: Value| {
             let ps = Psbt::parse(b).unwrap();
             assert!(plan(&ps, &req(b, Some(named.clone())), &mine).is_err());
-            assert!(sign_one(&req(b, Some(named)), &key, &pubkey).is_err());
+            assert!(sign_one(&DOGECOIN_MAIN, &req(b, Some(named)), &key, &pubkey).is_err());
         };
         // Another key's hash in the tail.
         let theirs = lock(2, &psbt::p2pkh(&[2u8; 33]));
@@ -1415,11 +1416,11 @@ mod tests {
         ps.inputs[0][0].1 = tx_bytes(&[([9u8; 32], 0, &[])], &[(100_000_000, p2sh_of(&good))]);
         refused(&ps.serialize(), both(1));
         // Not named: never signed, only the wallet's own coin is.
-        let out = sign_one(&req(&b, None), &key, &pubkey).unwrap();
+        let out = sign_one(&DOGECOIN_MAIN, &req(&b, None), &key, &pubkey).unwrap();
         let signed = Psbt::parse(&hex::decode(out["psbtHex"].as_str().unwrap()).unwrap()).unwrap();
         assert!(partial(&signed, 0, &pubkey).is_none() && !signed.input(0).finalized);
         assert!(signed.input(1).finalized);
-        let only1 = sign_one(&req(&b, Some(json!([{"inputIndex": 1, "sighashType": 1}]))), &key, &pubkey).unwrap();
+        let only1 = sign_one(&DOGECOIN_MAIN, &req(&b, Some(json!([{"inputIndex": 1, "sighashType": 1}]))), &key, &pubkey).unwrap();
         let signed = Psbt::parse(&hex::decode(only1["psbtHex"].as_str().unwrap()).unwrap()).unwrap();
         assert!(partial(&signed, 0, &pubkey).is_none() && signed.input(1).finalized);
         // And the psbt-level signer refuses on its own too.

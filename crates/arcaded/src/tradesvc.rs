@@ -178,6 +178,7 @@ fn split(node: &Node, sk: &arcade_wallet::SecretKey, script: &[u8], from: &Coin)
     let shape = Shape {
         version: 1,
         time: None,
+        prefix: None,
         inputs: vec![legacy::In { prevout: from.outpoint, sequence: u32::MAX }],
         outputs: vec![(first, script.to_vec()), (rest, script.to_vec())],
         lock_time: 0,
@@ -258,6 +259,7 @@ fn shape_of(tx: &Tx) -> Shape {
     Shape {
         version: tx.version,
         time: tx.time,
+        prefix: None,
         inputs: tx.inputs.iter().map(|i| legacy::In { prevout: i.prevout, sequence: i.sequence }).collect(),
         outputs: tx.outputs.iter().map(|o| (o.value, o.script_pubkey.clone())).collect(),
         lock_time: tx.lock_time,

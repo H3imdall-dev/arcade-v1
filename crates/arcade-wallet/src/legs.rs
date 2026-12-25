@@ -183,6 +183,8 @@ pub fn build(f: &Fees, piece: &Coin, coin: &Coin, price: u64, opret: &[u8], sell
     let shape = Shape {
         version: 1,
         time: None,
+        // (Trades run on the page chain alone, which has no prefix.)
+        prefix: None,
         inputs: vec![In { prevout: piece.outpoint, sequence: u32::MAX }, In { prevout: coin.outpoint, sequence: u32::MAX }],
         outputs: vec![(0, opret.to_vec()), (paid, seller.to_vec())],
         lock_time: 0,
@@ -250,7 +252,7 @@ pub fn complete(f: &Fees, leg: &Shape, reserve: u64, price: u64, buyer_coins: &[
     }
     let mut inputs = leg.inputs.clone();
     inputs.extend(chosen.iter().map(|c| In { prevout: c.outpoint, sequence: u32::MAX }));
-    Ok(Completion { shape: Shape { version: leg.version, time: leg.time, inputs, outputs, lock_time: leg.lock_time }, fee, change })
+    Ok(Completion { shape: Shape { version: leg.version, time: leg.time, prefix: leg.prefix, inputs, outputs, lock_time: leg.lock_time }, fee, change })
 }
 
 fn price_of(f: &Fees, inputs: usize, outputs: &[(u64, Vec<u8>)], change: bool) -> u64 {

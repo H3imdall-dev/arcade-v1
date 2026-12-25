@@ -446,7 +446,7 @@ impl Psbt {
                 continue;
             };
             let m = &self.inputs[i];
-            let digest = ms.digest(&self.tx, i, coins[i].value, d.wrap)?;
+            let digest = ms.digest(p, &self.tx, i, coins[i].value, d.wrap)?;
             let sigs: Vec<([u8; 33], Vec<u8>)> = m
                 .iter()
                 .filter(|(k, _)| k.len() == 34 && k[0] == I_PARTIAL_SIG)
@@ -539,6 +539,7 @@ mod tests {
         let shape = Shape {
             version: 2,
             time: None,
+            prefix: None,
             inputs: ins.iter().map(|&prevout| In { prevout, sequence: u32::MAX - 1 }).collect(),
             outputs: outs.to_vec(),
             lock_time: 0,

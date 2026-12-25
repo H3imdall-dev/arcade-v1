@@ -580,7 +580,7 @@ fn mint_pass(node: &Node, p: &'static ChainParams, j: &mut Value) {
                 continue;
             }
             let to = j["slots"][i]["to"].as_str().unwrap_or("").to_string();
-            let Some(script) = arcade_ledger::address::script_for_address(p, &to) else {
+            let Ok(script) = crate::coinsend::pay_script(p, &to) else {
                 j["slots"][i]["skipped"] = json!(true);
                 j["slots"][i]["why"] = json!("not an address");
                 let_go.push(op);

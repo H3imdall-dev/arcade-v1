@@ -36,9 +36,17 @@ pub struct Shape {
     pub version: i32,
     /// The transaction time, on a chain whose transactions carry one.
     pub time: Option<u32>,
+    /// What the chain hashes ahead of every signature's message ([`prefix`]); never part of the transaction itself.
+    pub prefix: Option<&'static [u8; 32]>,
     pub inputs: Vec<In>,
     pub outputs: Vec<(u64, Vec<u8>)>,
     pub lock_time: u32,
+}
+
+/// The 32 bytes `p` hashes ahead of every signature's message in its next blocks (Luckycoin; None elsewhere). A signature
+/// made without them is refused by that chain's nodes, and by this arcade when a block or a waiting transaction carries it.
+pub fn prefix(p: &ChainParams) -> Option<&'static [u8; 32]> {
+    p.block_rules.and_then(|r| (r.sighash_prefix)(u32::MAX))
 }
 
 /// The 32 bytes input `index` signs, spending a coin whose script code is `script`.
@@ -60,7 +68,7 @@ pub fn sighash(tx: &Shape, index: usize, script: &[u8], hash_type: u32) -> Resul
         }
         t => return Err(format!("signing is offered for ALL, ALL|ANYONECANPAY and SINGLE|ANYONECANPAY, not {t:#04x}")),
     };
-    let mut raw = Vec::new();
+    let mut raw = tx.prefix.map_or(Vec::new(), |x| x.to_vec());
     raw.extend_from_slice(&tx.version.to_le_bytes());
     if let Some(t) = tx.time {
         raw.extend_from_slice(&t.to_le_bytes());
@@ -157,7 +165,7 @@ mod tests {
             })
             .collect();
         let outputs = c["outputs"].as_array().unwrap().iter().map(|o| (o[0].as_u64().unwrap(), hex::decode(o[1].as_str().unwrap()).unwrap())).collect();
-        Shape { version: c["version"].as_i64().unwrap() as i32, time: c["ntime"].as_u64().map(|t| t as u32), inputs, outputs, lock_time: c["locktime"].as_u64().unwrap() as u32 }
+        Shape { version: c["version"].as_i64().unwrap() as i32, time: c["ntime"].as_u64().map(|t| t as u32), prefix: None, inputs, outputs, lock_time: c["locktime"].as_u64().unwrap() as u32 }
     }
 
     #[test]
@@ -175,7 +183,7 @@ mod tests {
     #[test]
     fn single_past_the_outputs_and_other_types_are_refused() {
         let i = In { prevout: OutPoint { txid: Hash256([0; 32]), vout: 0 }, sequence: u32::MAX };
-        let tx = Shape { version: 1, time: None, inputs: vec![i, i], outputs: vec![(1, vec![0x51])], lock_time: 0 };
+        let tx = Shape { version: 1, time: None, prefix: None, inputs: vec![i, i], outputs: vec![(1, vec![0x51])], lock_time: 0 };
         assert!(sighash(&tx, 1, &[0x51], SINGLE_ANYONECANPAY).is_err());
         assert!(sighash(&tx, 0, &[0x51], SINGLE_ANYONECANPAY).is_ok());
         for t in [0x02, 0x03, 0x82] {

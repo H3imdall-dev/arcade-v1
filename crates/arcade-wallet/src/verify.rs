@@ -99,10 +99,11 @@ fn data_pushes(s: &[u8]) -> Option<Vec<&[u8]>> {
     }).collect()
 }
 
-pub(crate) fn shape(tx: &Tx) -> Shape {
+pub(crate) fn shape(p: &ChainParams, tx: &Tx) -> Shape {
     Shape {
         version: tx.version,
         time: tx.time,
+        prefix: legacy::prefix(p),
         inputs: tx.inputs.iter().map(|i| In { prevout: i.prevout, sequence: i.sequence }).collect(),
         outputs: tx.outputs.iter().map(|o| (o.value, o.script_pubkey.clone())).collect(),
         lock_time: tx.lock_time,
@@ -110,9 +111,9 @@ pub(crate) fn shape(tx: &Tx) -> Shape {
 }
 
 /// A legacy (non-SegWit) signature by `pubkey` for input `i`, over `code`.
-fn legacy_sig(tx: &Tx, i: usize, code: &[u8], sig: &[u8], pubkey: &[u8]) -> Result<(), Refused> {
+fn legacy_sig(p: &ChainParams, tx: &Tx, i: usize, code: &[u8], sig: &[u8], pubkey: &[u8]) -> Result<(), Refused> {
     let Some(&ht) = sig.last() else { return bad("empty signature") };
-    let d = match legacy::sighash(&shape(tx), i, code, ht as u32) {
+    let d = match legacy::sighash(&shape(p, tx), i, code, ht as u32) {
         Ok(d) => d,
         Err(e) => return unknown(&e),
     };
@@ -308,11 +309,11 @@ pub fn input(p: &ChainParams, tx: &Tx, spent: &[Utxo], i: usize) -> Result<(), R
         if hash160(pushes[1]) != h {
             return bad("the key is not the coin's");
         }
-        return legacy_sig(tx, i, s, pushes[0], pushes[1]);
+        return legacy_sig(p, tx, i, s, pushes[0], pushes[1]);
     }
     if let Some(k) = p2pk_key(s) {
         let Some(pushes) = data_pushes(&x.script_sig).filter(|v| v.len() == 1) else { return bad("a key coin's scriptSig is one signature") };
-        return legacy_sig(tx, i, s, pushes[0], k);
+        return legacy_sig(p, tx, i, s, pushes[0], k);
     }
     if !p.format.segwit && (segwit_spend || !x.witness.is_empty()) {
         return unknown("SegWit coin on a chain without SegWit");
@@ -383,10 +384,10 @@ pub fn input(p: &ChainParams, tx: &Tx, spent: &[Utxo], i: usize) -> Result<(), R
         if let Some((pool, referee, creator)) = refereed_keys(redeem) {
             return match &o[..] {
                 [Op::Push(rs), Op::Push(ps), Op::Code(0x51) | Op::Push([1]), Op::Push(_)] => {
-                    legacy_sig(tx, i, redeem, ps, pool)?;
-                    legacy_sig(tx, i, redeem, rs, referee)
+                    legacy_sig(p, tx, i, redeem, ps, pool)?;
+                    legacy_sig(p, tx, i, redeem, rs, referee)
                 }
-                [Op::Push(cs), Op::Push([]), Op::Push(_)] => legacy_sig(tx, i, redeem, cs, creator),
+                [Op::Push(cs), Op::Push([]), Op::Push(_)] => legacy_sig(p, tx, i, redeem, cs, creator),
                 _ => bad("not a spend of the pool's script"),
             };
         }
@@ -397,7 +398,7 @@ pub fn input(p: &ChainParams, tx: &Tx, spent: &[Utxo], i: usize) -> Result<(), R
                 pushed.push(*d);
             }
             let Some((dummy, sigs)) = pushed.split_first() else { return bad("a multisig spend has its extra item and signatures") };
-            return multisig_sigs(m, &keys, dummy, sigs, |sig, key| legacy_sig(tx, i, redeem, sig, key));
+            return multisig_sigs(m, &keys, dummy, sigs, |sig, key| legacy_sig(p, tx, i, redeem, sig, key));
         }
         return unknown("a P2SH script other than wrapped SegWit, multisig or a prize pool");
     }
@@ -508,6 +509,72 @@ mod tests {
         assert!(matches!(input(p, &w, &c, 0), Err(Refused::Bad(_))));
     }
 
+    /// Luckycoin hashes 32 bytes ahead of every signature's message. A real spend (block 277,183) checks here, and what
+    /// this wallet signs there passes the checker blocks are connected with: a send, a multisig, a swap's claim and
+    /// refund, an inscription's two transactions. None of it passes hashed the plain way, and no other chain changes.
+    #[test]
+    fn luckycoin_signatures_hash_its_prefix() {
+        let p = &arcade_chain::params::LUCKYCOIN_MAIN;
+        let pre = legacy::prefix(p);
+        assert_eq!(pre, Some(&arcade_chain::luckycoin::CHAIN_ID));
+        for k in ["doge", "pep", "dgb", "ltc", "btc", "shic", "flop", "bel", "jkc", "wjk", "kot"] {
+            assert!(legacy::prefix(arcade_chain::params::by_key(k).unwrap()).is_none(), "{k}");
+        }
+        let real = Tx::parse_with(&hex::decode("0100000001311e348956d0df7c0b9fbeaa9b0c7b352f5382f6a9d31839475acdfc4b08b267010000006b483045022100c166f400d8bcf8390bd7723a5c3b746a7f3f3c7fe102503b7f1ad74efcf606600220238965a438e895f495dc1d3a0109b86de38bd41466661c553bd34864022713eb012102492e72af081d094531669200bdee2645732d89f777a8ad4f635f82c9c2c5eaf3feffffff02439bed08000000001976a914de809a4f6437ccb90a54688fd572d058958d01d488acad600803000000001976a9148c35ba800b58a0da61198fa873fe72fbfc6a6a2588acbd3a0400").unwrap(), &p.format).unwrap();
+        let spent = |x: &Tx, value: u64, script: Vec<u8>| vec![Utxo { outpoint: x.inputs[0].prevout, value, script }];
+        let c = spent(&real, 1, hex::decode("76a914242503a312dbc8cc3b6d10fc4cd242c1a8d11b9c88ac").unwrap());
+        assert_eq!(all(p, &real, &c), Ok(()));
+        assert!(all(&PEPECOIN_TEST, &real, &c).is_err());
+
+        let flags = arcade_chain::params::SCRIPT_P2SH | arcade_chain::params::SCRIPT_DERSIG | arcade_chain::params::SCRIPT_CHECKLOCKTIMEVERIFY;
+        let chain = |tx: &Tx, coins: &[Utxo]| {
+            for (i, c) in coins.iter().enumerate() {
+                let raw = tx.encode_legacy();
+                bitcoinconsensus::verify_with_flags_and_sighash_prefix(&c.script, c.value, &raw, None, i, flags, pre).unwrap_or_else(|e| panic!("input {i}: {e:?}"));
+                assert!(bitcoinconsensus::verify_with_flags(&c.script, c.value, &raw, None, i, flags).is_err());
+            }
+        };
+        let k = key(6);
+        let me = arcade_ledger::address::p2pkh_script(&pkh(&k));
+        let mine = vec![coin(1, 10_000_000, me.clone()), coin(2, 20_000_000, me.clone())];
+        let outs = vec![TxOutSpec { value: 25_000_000, script: me.clone() }];
+        for t in [crate::tx::sign_p2pkh(p, &mine, &outs, &k, 0), sign_keyhash(p, 2, &mine, &outs, &k, 0).unwrap()] {
+            chain(&t, &mine);
+            assert_eq!(all(p, &t, &mine), Ok(()));
+            assert!(crate::tx::verify_p2pkh_input(p, &t, &mine, 1));
+        }
+
+        let pk = |k: &SecretKey| secp256k1::PublicKey::from_secret_key(SECP256K1, k);
+        let ms = crate::multisig::Multi::sorted(2, &[pk(&key(7)), pk(&key(8))]).unwrap();
+        let held = vec![coin(3, 10_000_000, ms.output_script(crate::multisig::Wrap::Sh))];
+        let mut t = crate::tx::sign_p2pkh(p, &held, &outs, &k, 0);
+        let sigs: Vec<_> = [key(7), key(8)].iter().map(|k| (pk(k).serialize(), ms.sign(p, &t, &held, 0, crate::multisig::Wrap::Sh, k).unwrap())).collect();
+        t.inputs[0].script_sig = ms.unlock(crate::multisig::Wrap::Sh, &sigs).unwrap().0;
+        chain(&t, &held);
+        assert_eq!(all(p, &t, &held), Ok(()));
+
+        let secret = [9u8; 32];
+        let lock = crate::htlc::Htlc { hash: crate::htlc::hash_of(&secret), time: 1_700_000_000, claimer: pk(&key(7)).serialize().to_vec(), refunder: pk(&key(8)).serialize().to_vec(), sized: true };
+        let locked = vec![coin(4, 10_000_000, lock.script())];
+        let (at, to) = ([(locked[0].outpoint, locked[0].value)], vec![(9_000_000, me.clone())]);
+        for raw in [crate::htlc::claim(p, &lock, &at, to.clone(), &secret, &key(7)).unwrap(), crate::htlc::refund(p, &lock, &at, to.clone(), &key(8)).unwrap()] {
+            chain(&Tx::parse_with(&raw, &p.format).unwrap(), &locked);
+        }
+
+        let d = crate::ordwrite::doginal(p, &k, &mine, "text/plain", &[b'a'; 3_000], &me, 1_000_000, 1_000_000, 1_000_000, 0).unwrap();
+        let mut made: Vec<Tx> = Vec::new();
+        let reveals = d.reveals.iter().map(|r| Tx::parse_with(r, &p.format).unwrap());
+        for t in std::iter::once(d.commit.clone()).chain(reveals) {
+            let of = |o: &arcade_chain::tx::OutPoint| mine.iter().find(|c| c.outpoint == *o).cloned().unwrap_or_else(|| {
+                let out = &made.iter().find(|m| m.txid == o.txid).unwrap().outputs[o.vout as usize];
+                Utxo { outpoint: *o, value: out.value, script: out.script_pubkey.clone() }
+            });
+            chain(&t, &t.inputs.iter().map(|i| of(&i.prevout)).collect::<Vec<_>>());
+            made.push(t);
+        }
+        assert!(made.len() >= 2);
+    }
+
     #[test]
     fn unknown_kinds_are_not_passed() {
         let p = &PEPECOIN_TEST;
@@ -554,7 +621,7 @@ mod tests {
         redeem.extend_from_slice(&[0xac, 0x68]);
         assert!(refereed_keys(&redeem).is_some());
         let c = vec![coin(1, 10_000, arcade_ledger::address::p2sh_script(&hash160(&redeem)))];
-        let shape = Shape { version: 1, time: None, inputs: vec![In { prevout: c[0].outpoint, sequence: u32::MAX }], outputs: vec![(9_000, arcade_ledger::address::p2pkh_script(&[1; 20]))], lock_time: 0 };
+        let shape = Shape { version: 1, time: None, prefix: None, inputs: vec![In { prevout: c[0].outpoint, sequence: u32::MAX }], outputs: vec![(9_000, arcade_ledger::address::p2pkh_script(&[1; 20]))], lock_time: 0 };
         let d = legacy::sighash(&shape, 0, &redeem, legacy::ALL).unwrap();
         let sig = |k: &SecretKey| legacy::sign(k, &d, legacy::ALL);
         let with = |ss: Vec<u8>| Tx::parse(&legacy::serialize(&shape, &[ss])).unwrap();

@@ -229,7 +229,7 @@ pub fn send_on(node: &Node, p: &'static ChainParams, dune: &str, to: &[(String, 
     let own = p2pkh_of(&pk);
     let mut scripts = Vec::new();
     for (addr, _) in to {
-        let script = arcade_ledger::address::script_for_address(p, addr).ok_or_else(|| format!("{addr} is not a {} address", p.name))?;
+        let script = crate::coinsend::pay_script(p, addr)?;
         if script == own {
             return Err("that is this wallet's own address".into());
         }

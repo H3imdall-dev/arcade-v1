@@ -371,11 +371,29 @@ pub fn kinds_spent(tx: &arcade_chain::Tx, coins: &[Utxo], kinds: &[(Vec<u8>, Add
     v.into_iter().map(AddrKind::label).collect()
 }
 
+/// The script a payment on `p` to the address `to` pays. A SegWit address is refused on a chain that never took SegWit
+/// (Wojakcoin): there anyone could take the coins.
+pub fn pay_script(p: &ChainParams, to: &str) -> Result<Vec<u8>, String> {
+    let script = script_for_address(p, to).ok_or_else(|| format!("{to} is not a {} address", p.name))?;
+    let segwit = p.block_rules.is_none_or(|r| (r.script_flags)(u32::MAX) & arcade_chain::params::SCRIPT_WITNESS != 0);
+    if !segwit && arcade_ledger::address::segwit_of(&script).is_some() {
+        return Err(format!("{} has no SegWit, so coins sent to {to} could be taken by anyone: ask for an address that starts with {}", p.name, arcade_ledger::address::base58check(p.p2pkh_version, &[0; 20]).chars().next().unwrap_or('?')));
+    }
+    Ok(script)
+}
+
 /// A word of caution about where a payment goes, when the address could be meant for another
-/// chain: a DigiByte "D..." address is also a Dogecoin address.
+/// chain: a DigiByte "D..." address is also a Dogecoin address; and a chain's script address can read as another chain's
+/// plain one (Bellscoin's D..., DigiByte's S...), whose owner couldn't spend coins sent to it here.
 pub fn warning(p: &ChainParams, to: &str) -> Option<String> {
     if matches!(p.key, "dgb") && decode_base58check(to).is_some_and(|(v, _)| v == p.p2pkh_version) {
         return Some("D... addresses look the same on DigiByte and Dogecoin. Make sure whoever you're paying uses DigiByte at this address; dgb1... addresses can't be mixed up.".into());
+    }
+    if let Some((v, _)) = decode_base58check(to).filter(|(v, _)| *v == p.p2sh_version && *v != p.p2pkh_version) {
+        let others: Vec<&str> = arcade_chain::params::ALL_CHAINS.iter().filter(|c| c.p2pkh_version == v && !c.key.ends_with("test")).map(|c| c.name).collect();
+        if !others.is_empty() {
+            return Some(format!("This address also reads as a {} address. Coins sent to one of those here are lost for good: make sure whoever you're paying gave it to you for {}.", others.join(" or "), p.name));
+        }
     }
     None
 }
@@ -446,7 +464,7 @@ pub fn send_picked(node: &Node, key: Option<&str>, to: &str, parts: &[u64], from
     // An @name instead of an address: its key's address on this chain, where that is sure to be theirs.
     let named = to_of_tag(node, p, to)?;
     let to = named.as_deref().unwrap_or(to);
-    let to_script = script_for_address(p, to).ok_or_else(|| format!("{to} is not a {} address", p.name))?;
+    let to_script = pay_script(p, to)?;
     let tip = node.chain.tip(p.chain_no).map_err(|e| e.to_string())?.map(|t| t.height).unwrap_or(0);
     // A script's coins: not spent by a waiting transaction, and not an immature coinbase.
     let coins_of = |sc: &[u8]| -> Result<Vec<Utxo>, String> {
@@ -805,6 +823,26 @@ mod tests {
         assert!(warning(&DIGIBYTE_MAIN, &dgb[1].0).is_some());
         assert!(warning(&DIGIBYTE_MAIN, &dgb[0].0).is_none());
         assert!(warning(&DOGECOIN_MAIN, &doge[0].0).is_none());
+        // A Dogecoin address read as a Bellscoin script address, a Shibacoin one as a DigiByte script address: said.
+        let by = |k: &str| arcade_chain::params::by_key(k).unwrap();
+        let (bel, shic, wjk) = (by("bel"), by("shic"), by("wjk"));
+        let other = arcade_ledger::address::base58check(shic.p2pkh_version, &[7; 20]);
+        assert!(warning(bel, &doge[0].0).is_some_and(|w| w.contains("Dogecoin") && w.contains("lost")));
+        assert!(warning(&DIGIBYTE_MAIN, &other).is_some_and(|w| w.contains("Shibacoin")));
+        assert!(warning(shic, &other).is_none() && warning(wjk, &arcade_ledger::address::base58check(wjk.p2sh_version, &[7; 20])).is_none());
+        // Wojakcoin takes no SegWit address; the chains with SegWit still do.
+        let w = arcade_ledger::address::bech32::encode_segwit("wj", 0, &[7; 20]);
+        assert!(script_for_address(wjk, &w).is_some() && pay_script(wjk, &w).unwrap_err().contains("no SegWit"));
+        assert!(pay_script(wjk, &arcade_ledger::address::base58check(wjk.p2pkh_version, &[7; 20])).is_ok());
+        // Every chain with SegWit addresses takes both kinds, but Wojakcoin.
+        for p in arcade_chain::params::ALL_CHAINS {
+            let Some(hrp) = p.bech32_hrp else { continue };
+            for (v, prog) in [(0, vec![7; 20]), (1, vec![7; 32])] {
+                let a = arcade_ledger::address::bech32::encode_segwit(hrp, v, &prog);
+                assert!(script_for_address(p, &a).is_some(), "{} {a}", p.key);
+                assert_eq!(pay_script(p, &a).is_ok(), p.key != "wjk", "{} {a}", p.key);
+            }
+        }
         assert_eq!(key_scripts(&PEPECOIN_TEST, &pk).len(), 1);
     }
 
@@ -925,7 +963,7 @@ pub fn inscribe_to(node: &Node, p: &'static ChainParams, to: &str) -> Result<Str
     let to = to.trim();
     match to_of_tag(node, p, to)? {
         Some(a) => Ok(a),
-        None if script_for_address(p, to).is_some() => Ok(to.to_string()),
+        None if script_for_address(p, to).is_some() => pay_script(p, to).map(|_| to.to_string()),
         None => Err(format!("that is not a {} address or an @tag", p.name)),
     }
 }

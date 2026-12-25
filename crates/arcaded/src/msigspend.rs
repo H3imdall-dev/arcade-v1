@@ -43,6 +43,7 @@ fn unsigned(p: &ChainParams, ins: &[OutPoint], outs: &[(u64, Vec<u8>)]) -> Resul
     let shape = Shape {
         version: 2,
         time: p.format.tx_time.then(|| arcade_app::now() as u32),
+        prefix: arcade_wallet::legacy::prefix(p),
         inputs: ins.iter().map(|&prevout| In { prevout, sequence: 0xffff_fffe }).collect(),
         outputs: outs.to_vec(),
         lock_time: 0,
@@ -128,7 +129,7 @@ pub(crate) fn proposal(v: &Value, pid: &str) -> Option<String> {
 /// picks which coins (coin control); otherwise the largest first. Change goes to the vault's next change address.
 pub fn propose(node: &Node, id: &str, to: &str, amount: u64, all: bool, pick: &[String]) -> Result<Value, String> {
     let (v, p, d) = find(node, id)?;
-    let to_script = arcade_ledger::address::script_for_address(p, to).ok_or_else(|| format!("{to} is not a {} address", p.name))?;
+    let to_script = crate::coinsend::pay_script(p, to)?;
     let have = coins_with(node, id, true)?;
     let mut coins: Vec<(OutPoint, u64)> = have["coins"]
         .as_array()

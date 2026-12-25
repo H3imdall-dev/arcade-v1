@@ -357,7 +357,7 @@ fn mint_coin(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, c
 fn pay(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, checks: &mut Vec<Value>) -> Result<Built, String> {
     let to = req["to"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or("to required (an address)")?;
     let amount = req["amount"].as_u64().or_else(|| req["amount"].as_str().and_then(|a| a.trim().parse().ok())).filter(|a| *a > 0).ok_or("amount required (a whole number of the smallest unit)")?;
-    let to_script = arcade_ledger::address::script_for_address(p, to).ok_or_else(|| format!("{to} isn't a {} address", p.name))?;
+    let to_script = crate::coinsend::pay_script(p, to)?;
     // Is the payee one the site names? Its holder (on the same chain), or the payee of the launch its record names.
     let site = v["site"].clone();
     let holder = site["holder"].as_str().filter(|_| site["chain"].as_str() == Some(p.key));

@@ -96,7 +96,7 @@ pub fn send(node: &Node, chain: Option<&str>, inscription: &str, to: &str, go: b
     }
     // An address of the chain, or an @tag: its holder's address there (crate::coinsend::inscribe_to, as a payment).
     let to = &crate::coinsend::inscribe_to(node, p, to)?;
-    let script = arcade_ledger::address::script_for_address(p, to).ok_or_else(|| format!("{to} is not a {} address", p.name))?;
+    let script = crate::coinsend::pay_script(p, to)?;
     if crate::coinsend::own_scripts(node, p)?.iter().any(|(_, s)| *s == script) {
         return Err("that is this wallet's own address".into());
     }
@@ -208,7 +208,7 @@ fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wan
     }
     // An address of the chain, or an @tag: its holder's address there (crate::coinsend::inscribe_to, as a payment).
     let to = &crate::coinsend::inscribe_to(node, p, to)?;
-    let script = arcade_ledger::address::script_for_address(p, to).ok_or_else(|| format!("{to} is not a {} address", p.name))?;
+    let script = crate::coinsend::pay_script(p, to)?;
     let mine = crate::coinsend::own_scripts(node, p)?;
     if mine.iter().any(|(_, s)| *s == script) {
         return Err("that is this wallet's own address".into());
@@ -322,6 +322,8 @@ mod tests {
             p.format.segwit = true;
             p.bech32_hrp = Some("rltc");
             p.p2sh_version = 58;
+            // The made-up chain has SegWit, as the one it is named for (coinsend::pay_script reads the chain's rules).
+            p.block_rules = arcade_chain::params::LITECOIN_REGTEST.block_rules.map(|r| arcade_chain::params::BlockRules { enforced: false, ..r });
         });
         let (node, p) = (&t.node, t.p);
         node.app.create_wallet(Some("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about")).unwrap();

@@ -736,6 +736,7 @@ pub(crate) mod tests {
         let shape = legacy::Shape {
             version: t.version,
             time: None,
+            prefix: None,
             inputs: t.inputs.iter().map(|i| legacy::In { prevout: i.prevout, sequence: i.sequence }).collect(),
             outputs: t.outputs.iter().map(|o| (o.value, o.script_pubkey.clone())).collect(),
             lock_time: t.lock_time,

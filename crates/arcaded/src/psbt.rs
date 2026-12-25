@@ -33,6 +33,9 @@ pub struct Psbt {
     pub global: Map,
     pub inputs: Vec<Map>,
     pub outputs: Vec<Map>,
+    /// What the coin's chain hashes ahead of a signature's message ([`legacy::prefix`]); a PSBT doesn't say, so whoever
+    /// signs or checks one sets it.
+    pub prefix: Option<&'static [u8; 32]>,
 }
 
 /// One input as the wallet sees it.
@@ -67,7 +70,7 @@ impl Psbt {
         if at != b.len() {
             return Err("the PSBT has bytes after its end".into());
         }
-        Ok(Psbt { tx, global, inputs, outputs })
+        Ok(Psbt { tx, global, inputs, outputs, prefix: None })
     }
 
     pub fn serialize(&self) -> Vec<u8> {
@@ -97,6 +100,7 @@ impl Psbt {
         legacy::Shape {
             version: self.tx.version,
             time: self.tx.time,
+            prefix: self.prefix,
             inputs: self.tx.inputs.iter().map(|i| legacy::In { prevout: i.prevout, sequence: i.sequence }).collect(),
             outputs: self.tx.outputs.iter().map(|o| (o.value, o.script_pubkey.clone())).collect(),
             lock_time: self.tx.lock_time,
@@ -184,6 +188,7 @@ impl Psbt {
         let shape = legacy::Shape {
             version: 1,
             time: None,
+            prefix: None,
             inputs: coins.iter().map(|(op, _)| legacy::In { prevout: *op, sequence: u32::MAX }).collect(),
             outputs: outputs.to_vec(),
             lock_time: 0,
@@ -191,7 +196,7 @@ impl Psbt {
         let raw = legacy::serialize(&shape, &[]);
         let tx = Tx::parse(&raw).map_err(|e| format!("the transaction: {e:?}"))?;
         let inputs = coins.iter().map(|(_, prev)| vec![(vec![IN_NON_WITNESS_UTXO], prev.clone())]).collect();
-        Ok(Psbt { tx, global: vec![(vec![0x00], raw)], inputs, outputs: vec![Map::new(); outputs.len()] })
+        Ok(Psbt { tx, global: vec![(vec![0x00], raw)], inputs, outputs: vec![Map::new(); outputs.len()], prefix: None })
     }
 
     /// Finish what a wallet signed: an input not final yet whose P2PKH coin's key left a partial signature gets its

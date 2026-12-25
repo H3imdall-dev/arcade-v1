@@ -147,6 +147,7 @@ fn spend(p: &ChainParams, lock: &Htlc, coins: &[(OutPoint, u64)], outputs: Vec<(
     let shape = Shape {
         version: 1,
         time: p.format.tx_time.then_some(time),
+        prefix: legacy::prefix(p),
         inputs: coins.iter().map(|c| In { prevout: c.0, sequence }).collect(),
         outputs,
         lock_time,
@@ -318,6 +319,7 @@ mod tests {
             let shape = |time: u32| Shape {
                 version: 1,
                 time: Some(time),
+                prefix: None,
                 inputs: vec![In { prevout: coins[0].0, sequence: if is_claim { 0xffff_ffff } else { NOT_FINAL } }],
                 outputs: outs.clone(),
                 lock_time: tx.lock_time,

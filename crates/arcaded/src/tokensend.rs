@@ -137,7 +137,7 @@ fn t20(node: &Node, chain: &str, tick: &str, amount: &str, to: &str, key: Option
     if base > free {
         return Err(format!("this wallet has {} {tick} free to send (its address {addr})", plain(free, dec)));
     }
-    arcade_ledger::address::script_for_address(p, to.trim()).ok_or_else(|| format!("that is not a {} address", p.name))?;
+    crate::coinsend::pay_script(p, to.trim())?;
     Ok(T20 { p, proto, sk, pk, tick: info["tick"].as_str().unwrap_or(tick).to_string(), amount, dec, from: addr, from_script })
 }
 

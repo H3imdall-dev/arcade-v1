@@ -38,7 +38,7 @@ pub fn sign_slot(p: &ChainParams, sk: &SecretKey, slot: OutPoint, pay_value: u64
     let pk = PublicKey::from_secret_key(SECP256K1, sk);
     let shape = Shape {
         version: 1,
-        time: time(p),
+        time: time(p), prefix: legacy::prefix(p),
         inputs: vec![placeholder(), In { prevout: slot, sequence: u32::MAX }],
         outputs: vec![(0, Vec::new()), (pay_value, pay_script.to_vec())],
         lock_time: 0,
@@ -54,7 +54,7 @@ pub fn sign_slot(p: &ChainParams, sk: &SecretKey, slot: OutPoint, pay_value: u64
 pub fn slot_sig_holds(p: &ChainParams, maker_pk: &[u8], script_sig: &[u8], slot: OutPoint, pay_value: u64, pay_script: &[u8]) -> bool {
     let Some(sig) = script_sig.get(1..).filter(|s| script_sig.first().is_some_and(|n| *n as usize == s.len())) else { return false };
     let Ok(pk) = PublicKey::from_slice(maker_pk) else { return false };
-    let shape = Shape { version: 1, time: time(p), inputs: vec![placeholder(), In { prevout: slot, sequence: u32::MAX }], outputs: vec![(0, Vec::new()), (pay_value, pay_script.to_vec())], lock_time: 0 };
+    let shape = Shape { version: 1, time: time(p), prefix: legacy::prefix(p), inputs: vec![placeholder(), In { prevout: slot, sequence: u32::MAX }], outputs: vec![(0, Vec::new()), (pay_value, pay_script.to_vec())], lock_time: 0 };
     legacy::sighash(&shape, 1, &slot_script(&pk), legacy::SINGLE_ANYONECANPAY).is_ok_and(|d| legacy::verify(maker_pk, sig, &d, legacy::SINGLE_ANYONECANPAY))
 }
 
@@ -96,7 +96,7 @@ pub fn complete(p: &ChainParams, f: &Fees, slot: OutPoint, slot_value: u64, slot
     }
     let mut inputs = vec![In { prevout: chosen[0].outpoint, sequence: u32::MAX }, In { prevout: slot, sequence: u32::MAX }];
     inputs.extend(chosen[1..].iter().map(|c| In { prevout: c.outpoint, sequence: u32::MAX }));
-    let shape = Shape { version: 1, time: time(p), inputs, outputs, lock_time: 0 };
+    let shape = Shape { version: 1, time: time(p), prefix: legacy::prefix(p), inputs, outputs, lock_time: 0 };
     let pk = PublicKey::from_secret_key(SECP256K1, sk).serialize();
     let mut sigs = vec![Vec::new(); shape.inputs.len()];
     for (i, s) in sigs.iter_mut().enumerate() {
@@ -135,7 +135,7 @@ mod tests {
         // The maker's digest over the finished transaction is the one signed.
         let shape = Shape {
             version: 1,
-            time: time(p),
+            time: time(p), prefix: legacy::prefix(p),
             inputs: tx.inputs.iter().map(|i| In { prevout: i.prevout, sequence: i.sequence }).collect(),
             outputs: tx.outputs.iter().map(|o| (o.value, o.script_pubkey.clone())).collect(),
             lock_time: 0,

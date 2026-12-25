@@ -2684,7 +2684,7 @@ pub fn send_picked(node: &Node, key: &str, to: &str, amount: u64, from: Option<&
     if !is_borrowed(p.key) {
         return Err(format!("{} is not borrowed here (installed chains send from the Wallet tab)", p.name));
     }
-    let to_script = script_for_address(p, to).ok_or_else(|| format!("{to} is not a {} address", p.name))?;
+    let to_script = crate::coinsend::pay_script(p, to)?;
     // This wallet's own addresses, any kind (picked by `from`, else the slot with the most).
     let own = crate::coinsend::own_spend(node, p, from, kind, all_kinds, |sc| Ok(spendable(node, p, sc)))?;
     let (keys, change, coins, kd, kinds) = match own {

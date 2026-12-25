@@ -1272,7 +1272,7 @@ pub fn place(node: &Node, give: &Value, get_leg: &Value, opts: &Value) -> Result
             let b = hex::decode(k).map_err(|_| "an order's key is 32 bytes of hex")?;
             arcade_wallet::SecretKey::from_slice(&b).map_err(|_| "an order's key is not a key")?;
             let a = opts["payout"][p.key].as_str().ok_or_else(|| format!("an order with its own key names where its {} goes", p.name))?;
-            arcade_ledger::address::script_for_address(p, a).ok_or_else(|| format!("{a} is not a {} address", p.name))?;
+            crate::coinsend::pay_script(p, a)?;
         }
         // DigiDollars come out to a DigiDollar address: `payout_dd` {chain: DD... / TD...} for a DD leg's chain.
         for (leg, p) in [(give, gp), (get_leg, wp)] {
@@ -1293,7 +1293,7 @@ pub fn place(node: &Node, give: &Value, get_leg: &Value, opts: &Value) -> Result
         let a = opts["maker_fee"]["to"][fp.key].as_str().ok_or_else(|| format!("a maker fee names its address on {}", fp.name))?;
         // A DigiDollar fee goes to a DigiDollar address, which the DD send checks; any other to a coin address.
         if give["kind"] != "dd" {
-            arcade_ledger::address::script_for_address(fp, a).ok_or_else(|| format!("{a} is not a {} address", fp.name))?;
+            crate::coinsend::pay_script(fp, a)?;
         }
         o["maker_fee"] = json!({"bps": bps, "to": opts["maker_fee"]["to"]});
     }
