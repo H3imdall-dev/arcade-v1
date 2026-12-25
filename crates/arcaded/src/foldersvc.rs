@@ -134,7 +134,34 @@ pub fn grant(node: &Node, id: &str, path: &str, roots: &[PathBuf]) -> Result<Val
     if p.strip_prefix(root).unwrap().components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
         return Err("path: a hidden folder can't be given to an app".into());
     }
+    if starts_programs(&p) || p.strip_prefix(root).unwrap().components().next().is_some_and(|c| SYSTEM_IN_HOME.contains(&lower(c).as_str())) {
+        return Err("path: this computer starts programs from that folder, so it can't be given to an app".into());
+    }
     grant_unchecked(node, id, &p)
+}
+
+/// Folders of the home folder that hold programs and what starts them, not a person's files (lower case).
+const SYSTEM_IN_HOME: &[&str] = if cfg!(target_os = "macos") {
+    &["library", "applications", "bin", "sbin"]
+} else if cfg!(windows) {
+    &["appdata", "application data", "local settings", "start menu", "bin"]
+} else {
+    &["bin", "sbin"]
+};
+/// Folders whose files the desktop starts at login, wherever they are.
+const STARTS_AT_LOGIN: &[&str] = &["launchagents", "launchdaemons", "startupitems", "autostart", "start menu"];
+
+fn lower(c: std::path::Component) -> String {
+    c.as_os_str().to_string_lossy().to_lowercase()
+}
+
+/// `p` is, or is inside, a folder this computer starts programs from: at login, or by name (the PATH).
+fn starts_programs(p: &Path) -> bool {
+    p.components().any(|c| STARTS_AT_LOGIN.contains(&lower(c).as_str())) || on_path(p, std::env::var_os("PATH").unwrap_or_default().as_os_str())
+}
+
+fn on_path(p: &Path, path: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(path).filter(|d| d.is_absolute()).filter_map(|d| std::fs::canonicalize(d).ok()).any(|d| p.starts_with(d))
 }
 
 /// The grant itself, for a folder already checked (and for the tests, whose folders are in the temp dir).
@@ -228,27 +255,42 @@ const RUN_BY_NAME: &[&str] = &[
     "makefile", "gnumakefile", "justfile", "cmakelists.txt", "build.rs", "cargo.toml", "package.json", "gruntfile.js", "gulpfile.js", "conftest.py", "setup.py",
     "pyproject.toml", "sitecustomize.py", "usercustomize.py", "rakefile", "gemfile", "composer.json", "vagrantfile", "dockerfile", "docker-compose.yml", "docker-compose.yaml",
     "compose.yml", "compose.yaml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "pom.xml", "directory.build.props", "directory.build.targets",
-    "autorun.inf", "desktop.ini",
+    "autorun.inf", "desktop.ini", "activate", "activate_this.py",
 ];
 /// Kinds of files that start as programs when opened.
-const RUN_BY_KIND: &[&str] = &["exe", "com", "scr", "msi", "bat", "cmd", "ps1", "vbs", "lnk", "reg", "sh", "bash", "zsh", "command", "desktop"];
+const RUN_BY_KIND: &[&str] = &["exe", "com", "scr", "msi", "bat", "cmd", "ps1", "vbs", "lnk", "reg", "sh", "bash", "zsh", "command", "desktop",
+    "plist", "psm1", "psd1", "vbe", "jse", "wsf", "wsh", "hta", "pif", "cpl", "msc", "jar", "url", "fish", "ksh", "csh", "scpt", "applescript", "workflow", "service", "timer",
+    "dll", "ocx", "xll", "so", "dylib", "node", "asar", "pth", "msix", "appx", "appinstaller", "appref-ms", "application", "gadget", "inf", "scf", "sct", "wsc",
+];
+
+/// A name as the systems that ignore case compare it: without the dots and spaces Windows drops at its end or the marks
+/// that don't show, and with letters that share a capital (\u{17f} and s, \u{131} and i) made one.
+fn same_name(n: &str) -> String {
+    let shown: String = n.chars().filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{ad}')).collect();
+    shown.trim_end_matches(['.', ' ']).to_uppercase().to_lowercase()
+}
 
 /// Whether an app may change what this path names (`full`, from [`resolve`]). Not anything under a name that starts with
 /// a dot (`.git/config`, `.vscode`, `.envrc`: programs on this computer run what those say), nor a file run by name or
 /// by kind. Reading them stays allowed. Judged on the real path too, so a link or a Windows short name inside the
 /// folder can't stand for one.
 fn may_change(root: &Path, rel: &str, full: &Path) -> Result<(), String> {
+    if starts_programs(full) {
+        return Err("path: this computer starts programs from that folder, so an app can't change it".into());
+    }
     let mut names = parts(rel)?;
     names.extend(full.strip_prefix(root).ok().into_iter().flat_map(|p| p.components()).map(|c| c.as_os_str().to_string_lossy().into_owned()));
     for n in &names {
         // (Windows drops dots and spaces at a name's end, and has a short name, GIT~1, for some.)
-        let n = n.trim_end_matches(['.', ' ']).to_lowercase();
+        let n = same_name(n);
         if n.starts_with('.') || (cfg!(windows) && n.contains('~')) {
             return Err("path: an app can't change hidden files or folders here".into());
         }
     }
-    let last = names.last().map(|n| n.trim_end_matches(['.', ' ']).to_lowercase()).unwrap_or_default();
-    if RUN_BY_NAME.contains(&last.as_str()) || last.rsplit_once('.').is_some_and(|(_, k)| RUN_BY_KIND.contains(&k)) {
+    let last = names.last().map(|n| same_name(n)).unwrap_or_default();
+    // (Windows runs a plain .js file too, when it is opened.)
+    let kind = |k: &str| RUN_BY_KIND.contains(&k) || (cfg!(windows) && k == "js");
+    if RUN_BY_NAME.contains(&last.as_str()) || last.rsplit_once('.').is_some_and(|(_, k)| kind(k)) {
         return Err("path: an app can't change files that build or start programs here".into());
     }
     Ok(())
@@ -410,6 +452,11 @@ pub fn op(node: &Node, id: &str, op: &str, args: &Value) -> Result<Value, String
             may_change(&root, &rel, &p)?;
             let old = match std::fs::metadata(&p) {
                 Ok(m) if m.is_dir() => return Err("that is a folder".into()),
+                // It would keep the mark that lets it run.
+                #[cfg(unix)]
+                Ok(m) if std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0 => {
+                    return Err("path: an app can't change a program here".into());
+                }
                 Ok(m) => m.len(),
                 Err(_) => 0,
             };
@@ -469,32 +516,35 @@ pub fn op(node: &Node, id: &str, op: &str, args: &Value) -> Result<Value, String
     }
 }
 
-/// Write a file without following a symlink at its last part (one swapped in after resolve() looked).
+/// Write a file: made beside the old one, then put in its place, so nothing else changes by it: not what a link at its
+/// last part leads to (one is refused), nor a file that shares its bytes under another name (a hard link).
 fn write_file(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut o = std::fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW);
-    }
-    // Windows: FILE_FLAG_OPEN_REPARSE_POINT opens a link itself, not what it points to; one found
-    // is refused before anything is cut or written.
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        o.write(true).create(true).truncate(false).custom_flags(0x0020_0000);
-    }
-    let mut f = o.open(p)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if f.metadata()?.file_attributes() & 0x400 != 0 {
-            return Err(std::io::Error::other("the file is a link"));
+    let no = |why: &str| Err(std::io::Error::other(why.to_string()));
+    let old = std::fs::symlink_metadata(p).ok();
+    if let Some(m) = &old {
+        if !m.is_file() {
+            return no("the file is a link");
         }
-        f.set_len(0)?;
+        if m.permissions().readonly() {
+            return no("the file is read-only");
+        }
     }
-    f.write_all(bytes)
+    let Some(dir) = p.parent() else { return no("it has no folder") };
+    let new = dir.join(format!(".arcade-write-{:016x}", rand_core::RngCore::next_u64(&mut rand_core::OsRng)));
+    let made = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&new)?;
+        f.write_all(bytes)?;
+        if let Some(m) = &old {
+            f.set_permissions(m.permissions())?;
+        }
+        drop(f);
+        std::fs::rename(&new, p)
+    })();
+    if made.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    made
 }
 
 #[cfg(test)]
@@ -506,6 +556,43 @@ mod tests {
         let root = std::fs::canonicalize(d.path()).unwrap().join("work");
         std::fs::create_dir(&root).unwrap();
         (d, std::fs::canonicalize(root).unwrap())
+    }
+
+    #[test]
+    fn a_name_is_judged_as_the_system_reads_it() {
+        let (_d, root) = tmp();
+        for bad in ["\u{17f}etup.py", "makef\u{131}le", "run.\u{17f}h", "Setup.py. ", ".g\u{200c}it", "\u{200b}.git", "x.DLL", "lib.asar", "venv/bin/activate"] {
+            assert!(may_change(&root, bad, &root.join(bad)).is_err(), "{bad}");
+        }
+        for ok in ["notes.txt", "stra\u{df}e.txt", "save 1.json", "activate.txt", "makefile.txt"] {
+            assert!(may_change(&root, ok, &root.join(ok)).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn a_write_changes_only_the_file_it_names() {
+        let (d, root) = tmp();
+        let (outside, shared) = (d.path().join("outside.txt"), root.join("shared.txt"));
+        std::fs::write(&outside, "theirs").unwrap();
+        std::fs::hard_link(&outside, &shared).unwrap();
+        write_file(&shared, b"mine").unwrap();
+        assert_eq!((std::fs::read_to_string(&shared).unwrap(), std::fs::read_to_string(&outside).unwrap()), ("mine".into(), "theirs".into()));
+        write_file(&root.join("new.txt"), b"a").unwrap();
+        write_file(&root.join("new.txt"), b"b").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("new.txt")).unwrap(), "b");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+            assert!(write_file(&root.join("link"), b"x").is_err());
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o640)).unwrap();
+            write_file(&shared, b"again").unwrap();
+            assert_eq!(std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777, 0o640);
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o440)).unwrap();
+            assert!(write_file(&shared, b"x").is_err(), "read-only stays as it is");
+        }
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "theirs");
+        assert!(std::fs::read_dir(&root).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".arcade-write")), "nothing left behind");
     }
 
     #[test]
@@ -595,7 +682,7 @@ mod tests {
         // Nothing this computer's own programs run: a repository's settings and hooks, an editor's tasks, build files.
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::write(root.join(".git/config"), b"[core]").unwrap();
-        for bad in [".git/config", ".git/hooks/pre-commit", ".envrc", "Makefile", "notes/build.rs", "run.SH", "Makefile.", "x.desktop"] {
+        for bad in [".git/config", ".git/hooks/pre-commit", ".envrc", "Makefile", "notes/build.rs", "run.SH", "Makefile.", "x.desktop", "x.plist", "x.hta"] {
             assert!(op(n, id, "write", &json!({"path": bad, "data": "x"})).unwrap_err().contains("an app can't change"), "{bad}");
         }
         assert!(op(n, id, "mkdir", &json!({"path": ".vscode"})).is_err() && op(n, id, "mkdir", &json!({"path": "a/.b/c"})).is_err());
@@ -639,6 +726,28 @@ mod tests {
         assert_eq!(crate::appsvc::perms(n, id)["folder"]["granted"], false);
         assert!(op(n, id, "read", &json!({"path": "c"})).is_err());
         assert!(root.join("c").exists());
+        // Nor is one this computer starts programs from; a person's own folders are.
+        let home = root.join("home");
+        for (dir, given) in [("bin", false), ("work/LaunchAgents", false), ("work/autostart/x", false), ("work/bin", true), ("notes", true)] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+            assert_eq!(grant(n, id, &home.join(dir).to_string_lossy(), &[home.clone()]).is_ok(), given, "{dir}");
+        }
+        for bad in ["LaunchAgents", "a/Autostart"] {
+            assert!(op(n, id, "mkdir", &json!({"path": bad})).is_err(), "{bad}");
+        }
+        let dirs = std::env::join_paths([home.join("work/bin"), PathBuf::from("rel")]).unwrap();
+        assert!(on_path(&home.join("work/bin/x"), &dirs) && !on_path(&home.join("work"), &dirs));
+        // A program already there isn't written over; a plain file is.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let f = home.join("notes/tool");
+            std::fs::write(&f, b"old").unwrap();
+            assert!(op(n, id, "write", &json!({"path": "tool", "data": "x"})).is_ok());
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(op(n, id, "write", &json!({"path": "tool", "data": "new"})).is_err());
+            assert_eq!(std::fs::read(&f).unwrap(), b"x");
+        }
         // The arcade's own folder is never given.
         assert!(grant_unchecked(n, id, &n.home).is_err());
     }

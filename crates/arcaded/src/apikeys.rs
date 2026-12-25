@@ -121,6 +121,10 @@ pub fn allow(node: &Node, key: Option<&str>, req: &Value) -> Result<(), (u16, St
     if cmd.starts_with("arc.blob_publish") && (req["path"].is_string() || req["files"].as_array().is_some_and(|f| f.iter().any(|x| x["path"].is_string()))) {
         return Err((403, format!("{cmd} with a file path is only available on this computer's own socket or the cookie RPC; send the bytes as hex")));
     }
+    // So does giving an app a folder of it: the person picks that on the app window's card.
+    if cmd == "apps.folder_set" {
+        need = Perm::Local;
+    }
     if cmd == "feed.settings" && req["set"].is_object() {
         need = Perm::Post;
     }
@@ -184,6 +188,14 @@ mod tests {
         assert!(known(&t.node, key));
         assert!(!known(&t.node, &format!("{key}x")));
         assert!(!known(&t.node, "ak_nope_nope"));
+    }
+
+    #[test]
+    fn a_key_never_gives_an_app_a_folder() {
+        let (_one, t) = crate::http::tests::node();
+        let k = create(&t.node, "ops", &["admin".into()], 0).unwrap();
+        let r = allow(&t.node, k["key"].as_str(), &json!({"cmd": "apps.folder_set", "id": "x", "path": "/home/x/work"}));
+        assert_eq!(r.unwrap_err().0, 403);
     }
 
     /// D:// writes that send spend mainnet DOGE: a "wallet" key alone can't send them, and a "tip" key's sends
