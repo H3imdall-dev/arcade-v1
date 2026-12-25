@@ -131,8 +131,9 @@ struct Session {
 struct Remote {
     cred: Option<Value>,
     at: u64,
-    /// When another arcade last said this guest was its own (0: none has). A guest's name proves nothing, so while two
-    /// arcades claim one, neither has a lane to it.
+    /// When another arcade last said this player was its own, or they were seated here (0: never). A guest's name proves
+    /// nothing, and a cert is good in any room for whoever the player gave one to, so while two arcades claim a player
+    /// neither has a lane to them.
     claimed: u64,
 }
 
@@ -311,32 +312,50 @@ fn vet(node: &Node, st: &mut St, origin: &str, member: &str, cred: Option<&Value
     ok
 }
 
-/// The guests other arcades than `origin` have in `room`, with their arcades.
-fn guests_elsewhere(st: &St, room: &str, origin: &str) -> HashMap<String, String> {
-    let by = st.remote.get(room).into_iter().flatten().filter(|(o, _)| *o != origin);
-    by.flat_map(|(o, ms)| ms.iter().filter(|(_, r)| r.cred.is_none()).map(move |(m, _)| (m.clone(), o.clone()))).collect()
+/// The players other arcades than `origin` have in a room, with those arcades.
+struct Others {
+    by: HashMap<String, Vec<String>>,
+    guests: usize,
+}
+
+fn players_elsewhere(st: &St, room: &str, origin: &str) -> Others {
+    let mut others = Others { by: HashMap::new(), guests: 0 };
+    for (o, ms) in st.remote.get(room).into_iter().flatten().filter(|(o, _)| *o != origin) {
+        for (m, r) in ms {
+            others.by.entry(m.clone()).or_default().push(o.clone());
+            others.guests += usize::from(r.cred.is_none());
+        }
+    }
+    others
+}
+
+fn seated_here(st: &St, room: &str, member: &str) -> bool {
+    st.locals.get(room).is_some_and(|l| l.members.contains_key(member))
 }
 
 /// What to keep of `member`, whom `origin` (heard on link `from`) says plays through it in a room of ours: only a player
 /// whose cert is for that arcade, or a guest no other arcade has. Everything a player elsewhere is sent, told or shown
 /// as rests on this.
 #[allow(clippy::too_many_arguments)]
-fn admit(node: &Node, st: &mut St, room: &str, origin: &str, from: &str, member: &str, cred: Option<Value>, others: &HashMap<String, String>) -> Option<Remote> {
+fn admit(node: &Node, st: &mut St, room: &str, origin: &str, from: &str, member: &str, cred: Option<Value>, others: &Others) -> Option<Remote> {
     let now = now_s();
     let had = st.remote.get(room).and_then(|r| r.get(origin)).and_then(|ms| ms.get(member)).cloned();
-    let Some(c) = cred else {
-        if !is_guest(member) || st.locals.get(room).is_some_and(|l| l.members.contains_key(member)) {
-            return None;
-        }
-        if let Some(o) = others.get(member) {
+    let contest = |st: &mut St| {
+        let claims = others.by.get(member).map_or(&[][..], |v| v);
+        for o in claims {
             if let Some(r) = st.remote.get_mut(room).and_then(|r| r.get_mut(o)).and_then(|ms| ms.get_mut(member)) {
                 r.claimed = now;
             }
+        }
+        !claims.is_empty()
+    };
+    let Some(c) = cred else {
+        if !is_guest(member) || seated_here(st, room, member) || contest(st) {
             return None;
         }
-        return (had.is_some() || others.len() < MAX_ROOM_GUESTS).then(|| Remote { cred: None, at: now, claimed: had.map_or(0, |r| r.claimed) });
+        return (had.is_some() || others.guests < MAX_ROOM_GUESTS).then(|| Remote { cred: None, at: now, claimed: had.map_or(0, |r| r.claimed) });
     };
-    let same = had.is_some_and(|r| r.cred.as_ref() == Some(&c)) && c["x"].as_u64().is_some_and(|x| x > now);
+    let same = had.as_ref().is_some_and(|r| r.cred.as_ref() == Some(&c)) && c["x"].as_u64().is_some_and(|x| x > now);
     if !same {
         let known = st.vetted.get(&vet_key(origin, member, &c)).is_some_and(|(_, until)| *until > now);
         let room_for = known || allow(st, format!("vet|{origin}"), VET_RATE, MAX_MEMBERS as f64) && allow(st, format!("vetlink|{from}"), VET_LINK_RATE, VET_LINK_BURST);
@@ -344,7 +363,9 @@ fn admit(node: &Node, st: &mut St, room: &str, origin: &str, from: &str, member:
             return None;
         }
     }
-    Some(Remote { cred: Some(c), at: now, claimed: 0 })
+    // (One player may play in two places: both are kept, and may chat.)
+    let contested = contest(st) || seated_here(st, room, member);
+    Some(Remote { cred: Some(c), at: now, claimed: if contested { now } else { had.map_or(0, |r| r.claimed) } })
 }
 
 fn who(node: &Node, origin: &str, member: &str, cred: Option<&Value>) -> Value {
@@ -718,7 +739,7 @@ fn on_pub(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]) {
                 l.due = true;
             }
             let cred = h.get("c").filter(|c| !c.is_null()).cloned();
-            let others = guests_elsewhere(st, room, &origin);
+            let others = players_elsewhere(st, room, &origin);
             let (has, new) = st.remote.get(room).and_then(|r| r.get(&origin)).map_or((0, true), |ms| (ms.len(), !ms.contains_key(member)));
             if has < MAX_MEMBERS || !new {
                 if let Some(r) = admit(node, st, room, &origin, from, member, cred, &others) {
@@ -743,7 +764,7 @@ fn on_pub(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]) {
             let Ok(Value::Array(list)) = serde_json::from_slice::<Value>(blob) else { return };
             let before: BTreeMap<String, Remote> = st.remote.get(room).and_then(|r| r.get(&origin)).cloned().unwrap_or_default();
             let mut after: BTreeMap<String, Remote> = BTreeMap::new();
-            let others = guests_elsewhere(st, room, &origin);
+            let others = players_elsewhere(st, room, &origin);
             for e in list.iter().take(MAX_MEMBERS) {
                 let Some(m) = e.get(0).and_then(|m| m.as_str()).filter(|m| !m.is_empty() && m.len() <= MAX_MEMBER) else { continue };
                 let cred = match e.get(1) {
@@ -1068,6 +1089,25 @@ fn only_players_vouched_for_are_kept_and_carried_to() {
     assert_eq!((kept(&st, &real), kept(&st, &liar), lanes(&st).len()), (1, 0, 0));
     real.here(node, &mut st, json!([["guest-00000001", null]]));
     assert!(lanes(&st).is_empty(), "its own next word doesn't settle it");
+    // The player signed in through the other arcade too: its cert is as good, but neither has a lane while both say so.
+    let s2 = arcade_wallet::keys::signmessage(&sk, arcade_wallet::keys::PEPECOIN_MAGIC, &cert_words(&liar.id(), &a, x));
+    let cert2 = json!({"a": a, "x": x, "s": s2});
+    real.here(node, &mut st, json!([[a, cert]]));
+    assert_eq!(lanes(&st), [real.id()]);
+    liar.here(node, &mut st, json!([[a, cert2]]));
+    assert_eq!((kept(&st, &real), kept(&st, &liar), lanes(&st).len()), (1, 1, 0));
+    real.here(node, &mut st, json!([[a]]));
+    assert!(lanes(&st).is_empty());
+    // Nor has either once the player sits here, from that moment.
+    real.here(node, &mut st, json!([]));
+    st.remote.get_mut("g/one").unwrap().get_mut(&liar.id()).unwrap().get_mut(&a).unwrap().claimed = 0;
+    assert_eq!(lanes(&st), [liar.id()]);
+    st.locals.get_mut("g/one").unwrap().members.insert(a.clone(), Seat { cred: None, sessions: 1 });
+    assert!(lanes(&st).is_empty());
+    liar.here(node, &mut st, json!([[a, cert2]]));
+    st.locals.get_mut("g/one").unwrap().members.remove(&a);
+    assert!(lanes(&st).is_empty(), "nor just after they leave");
+    liar.here(node, &mut st, json!([]));
     // Many certs at once from one arcade: only so many are checked.
     let many: Vec<Value> = (0..250).map(|i| json!([format!("P{i}"), {"a": format!("P{i}"), "x": x, "s": "junk"}])).collect();
     let more: Vec<Value> = (250..500).map(|i| json!([format!("P{i}"), {"a": format!("P{i}"), "x": x, "s": "junk"}])).collect();
@@ -1389,7 +1429,7 @@ pub(crate) fn rtc_seat(node: &Node, tok: &str, peer: &str) -> Result<(String, St
         return Err("that is this seat's own player".into());
     }
     let now = now_s();
-    let found = st.remote.get(&room).and_then(|by| by.iter().find_map(|(o, ms)| ms.get(peer).filter(|r| r.clear(now)).map(|r| (o.clone(), r.cred.clone()))));
+    let found = fast::players(&st, &room, now).find(|x| x.1 == peer).map(|(o, _)| (o.clone(), st.remote[&room][o][peer].cred.clone()));
     let (origin, cred) = found.ok_or("no such player in the room (on another arcade)")?;
     Ok((short_room(&room), member, who(node, &origin, peer, cred.as_ref())))
 }

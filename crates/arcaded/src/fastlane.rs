@@ -90,11 +90,11 @@ fn lane_up(st: &St, origin: &str, now: u64) -> bool {
     st.lanes.get(origin).is_some_and(|l| now.saturating_sub(l.heard) <= LANE_LIFE)
 }
 
-/// The arcades with players of `room` the lane may carry to, each with those players: they are vouched for (admit), and
-/// no other arcade claims the same guest.
-pub(crate) fn players<'a>(st: &'a St, room: &str, now: u64) -> impl Iterator<Item = (&'a String, &'a String)> {
+/// The arcades with players of `room` the lane may carry to, each with those players: they are vouched for (admit), no
+/// other arcade claims the same one, and they aren't seated here.
+pub(crate) fn players<'a>(st: &'a St, room: &'a str, now: u64) -> impl Iterator<Item = (&'a String, &'a String)> {
     let by = st.remote.get(room).into_iter().flatten();
-    by.flat_map(move |(o, ms)| ms.iter().filter(move |(_, r)| r.clear(now)).map(move |(m, _)| (o, m)))
+    by.flat_map(move |(o, ms)| ms.iter().filter(move |(m, r)| r.clear(now) && !seated_here(st, room, m)).map(move |(m, _)| (o, m)))
 }
 
 /// The link toward arcade `to`: our own link to it, else the way its room traffic comes.
@@ -403,6 +403,10 @@ pub(super) fn on_fx(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]
             let Some(x) = h["x"].as_array() else { return };
             let x: HashSet<&str> = x.iter().filter_map(|v| v.as_str()).collect();
             let Some(known) = st.remote.get(room).and_then(|r| r.get(origin)).and_then(|ms| ms.get(member)).cloned() else { return };
+            // Nor is anything taken from one two arcades claim: it may be the other's voice.
+            if !known.clear(now_s()) || seated_here(st, room, member) {
+                return;
+            }
             let p = who(node, origin, member, known.cred.as_ref());
             let ev = if kind == "m" { media_event(room, p, blob) } else { fast_event(room, p, blob, h["b"] == true) };
             let mut told = false;
