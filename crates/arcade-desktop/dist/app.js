@@ -1267,7 +1267,7 @@ function drawPane(ch) {
       if (c.kind === "image") t.append(h("img", { src: c.data, alt: `inscription ${n}`, loading: "lazy" }));
       // A name claim or a token operation: its card face (common.js textCard); other text as it is.
       else if (c.kind === "text") t.append(textCard(c.text) || h("pre", {}, c.text.slice(0, 400)));
-      else t.append(h("div", { class: "x-ph" }, c.kind === "html" ? "HTML" : c.kind === "missing" ? "content not stored" : (c.type || "binary")));
+      else t.append(h("div", { class: "x-ph" }, c.kind === "html" ? "HTML" : c.kind === "missing" ? "content not stored" : screenedWhy(c) || (c.type || "binary")));
       return t;
     };
     // Categories the viewer hides (the Explorer's: window.arcadeExplorer.kindOf / hideRow), over everything listed here.

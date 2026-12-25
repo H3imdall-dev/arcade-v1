@@ -54,8 +54,10 @@ const WAIT: Duration = Duration::from_millis(2500);
 /// Waiting checks, at most, and their bytes.
 const QUEUE_MAX: usize = 256;
 const QUEUE_BYTES: usize = 64 << 20;
-/// Checks at once.
-const WORKERS: usize = 2;
+/// Checks at once (the screening models on offer answer two to four at once: more in flight keeps them busy).
+const WORKERS: usize = 4;
+/// A list's pictures checked ahead of the page asking for them (crate::explorer): at most this many a list.
+pub const AHEAD_MAX: usize = 48;
 /// Verdicts kept in memory (the rest are read from the store).
 const MEM_MAX: usize = 20_000;
 /// Offers looked at, the one in use tested again, a passed test trusted for.
@@ -65,6 +67,10 @@ const RETEST_EVERY: u64 = 6 * 3600;
 const RETRY_EVERY: u64 = 600;
 /// Candidates tested in one look at the offers, at most (each test is a few paid checks).
 const TESTS_PER_SCAN: usize = 3;
+/// Content a screener answered about, but without a verdict (a picture in a format its model can't open, say), is not
+/// asked about again for this long: a page asking again by itself must not pay for it again, nor count one picture as
+/// [`DROP_AFTER`] failures and take the screener out of use.
+const NO_VERDICT_FOR: u64 = 600;
 /// Failures in a row that make the screener in use count as dropped.
 const DROP_AFTER: u32 = 3;
 /// The default daily budget for borrowed checks: 1 ARCADE.
@@ -240,9 +246,13 @@ struct St {
     spent: (u64, u64),
     counts: [u64; 3],
     queue: VecDeque<Job>,
+    /// The newest list's pictures, looked at ahead of being asked for ([`ahead`]): only when nothing in `queue` waits.
+    ahead: VecDeque<Job>,
     queued: HashSet<String>,
     queued_bytes: usize,
     mem: HashMap<String, (String, String)>,
+    /// Content answered without a verdict, and until when it is not asked about again ([`NO_VERDICT_FOR`]).
+    no_verdict: HashMap<String, u64>,
     /// Asked to look again now (settings changed, a test asked for).
     rescan: bool,
 }
@@ -274,7 +284,23 @@ pub fn load(node: &Node) {
 
 // ---------------------------------------------------------------- what is checked
 
+/// The picture type bytes start as. A browser draws a picture in an <img> whatever type it is served with, so one is
+/// checked as a picture even when its record names another type.
+fn picture_type(b: &[u8]) -> Option<&'static str> {
+    Some(match b {
+        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => "image/png",
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
+        [_, _, _, _, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f' | b's', ..] => "image/avif",
+        _ => return None,
+    })
+}
+
 fn kind_of(ctype: &str, bytes: &[u8]) -> Option<Kind> {
+    if picture_type(bytes).is_some() {
+        return Some(Kind::Picture);
+    }
     let t = ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     if t == "image/svg+xml" {
         return Some(Kind::Text);
@@ -307,12 +333,15 @@ fn content_for(kind: Kind, ctype: &str, bytes: &[u8]) -> Value {
             json!(t)
         }
         Kind::Picture => {
-            let ct = ctype.split(';').next().unwrap_or("image/png").trim().to_ascii_lowercase();
+            let ct = picture_type(bytes).map(String::from).unwrap_or_else(|| ctype.split(';').next().unwrap_or("image/png").trim().to_ascii_lowercase());
             let url = format!("data:{ct};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
             json!([{"type": "text", "text": "A picture posted on the site."}, {"type": "image_url", "image_url": {"url": url}}])
         }
     }
 }
+
+/// In the error when a model answered, but gave no verdict.
+const ODD: &str = "answered oddly";
 
 /// {"verdict", "reason"} out of what a model said.
 fn parse_verdict(said: &str) -> Option<(String, String)> {
@@ -376,6 +405,142 @@ pub fn gate(node: &Node, local: bool, reveal: bool, ctype: &str, bytes: &[u8]) -
     gate_with(local, reveal, ctype, bytes, &|sha| stored(node, sha), &marks)
 }
 
+/// What a preview inside an answer (JSON, not a route's own bytes) may hold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Preview {
+    Show,
+    /// Covered for the reason said: "sensitive", "marked", "checking" (queued), or "unchecked" (a screener could not say).
+    Cover(&'static str),
+    /// No screener works, or it is too big to send: shown to the operator when the setting says so ([`shows_unchecked_here`]).
+    Unchecked,
+    /// Never sent: "illegal".
+    Refuse,
+    /// Screening is off here: only what another arcade said of it counts, and only for other computers.
+    Off,
+}
+
+/// Whether anything is screened or marked here at all (off, and nothing marked: every preview is as it always was).
+pub fn on() -> bool {
+    let mode = st().0.lock().unwrap().cfg.mode;
+    mode != Mode::Off || crate::screenmarks::has_own()
+}
+
+/// Whether the operator sees content not checked while no screener works (the setting).
+pub fn shows_unchecked_here() -> bool {
+    st().0.lock().unwrap().cfg.show_here
+}
+
+/// [`gate`] for a preview: the same verdicts and marks, without waiting. One with no verdict yet is queued behind what
+/// pages wait for.
+pub fn preview(node: &Node, ctype: &str, bytes: &[u8]) -> Preview {
+    let marks = Marks { any_own: crate::screenmarks::has_own(), own: &crate::screenmarks::own_word, others: &crate::screenmarks::others };
+    let v = preview_with(ctype, bytes, &|sha| stored(node, sha), &marks);
+    if v == Preview::Cover("checking") {
+        ahead(node, ctype, bytes);
+    }
+    v
+}
+
+fn preview_with(ctype: &str, bytes: &[u8], lookup: &dyn Fn(&str) -> Option<(String, String)>, marks: &Marks) -> Preview {
+    let (mode, count_others) = {
+        let s = st().0.lock().unwrap();
+        (s.cfg.mode, s.cfg.others_marks)
+    };
+    if mode == Mode::Off && !marks.any_own || bytes.is_empty() {
+        return Preview::Show;
+    }
+    let Some(kind) = kind_of(ctype, bytes) else { return Preview::Show };
+    let sha = hex::encode(Sha256::digest(bytes));
+    let own = (marks.own)(&sha);
+    if own == Some(true) {
+        return Preview::Cover("sensitive");
+    }
+    if mode == Mode::Off {
+        return Preview::Show;
+    }
+    match lookup(&sha) {
+        Some(v) if !matches!(v.0.as_str(), "ok" | "sensitive") => Preview::Refuse,
+        _ if own == Some(false) => Preview::Show,
+        Some(v) if v.0 == "sensitive" => Preview::Cover("sensitive"),
+        Some(_) if count_others && (marks.others)(&sha).strong => Preview::Cover("marked"),
+        Some(_) => Preview::Show,
+        None if kind == Kind::Picture && bytes.len() > PICTURE_MAX || !working() => Preview::Unchecked,
+        None if no_verdict(&sha) => Preview::Cover("unchecked"),
+        None => Preview::Cover("checking"),
+    }
+}
+
+/// The gate for a picture or text too big to be read whole for a check: as any content not checked.
+pub fn gate_unread(local: bool, ctype: &str) -> Gate {
+    let (mode, show_here) = {
+        let s = st().0.lock().unwrap();
+        (s.cfg.mode, s.cfg.show_here)
+    };
+    match kind_of(ctype, b"text") {
+        Some(kind) if mode != Mode::Off && !(local && show_here) => cover(kind, "unchecked"),
+        _ => Gate::Show,
+    }
+}
+
+/// Whether content of this type is ever checked, and the most of it one check takes in.
+pub fn checks(ctype: &str) -> bool {
+    kind_of(ctype, b"text").is_some()
+}
+pub const CHECK_MAX: usize = PICTURE_MAX;
+
+/// Check content ahead of a page asking for it (a list's pictures, crate::explorer): queued when this arcade's
+/// screener answers and nothing decided it yet, behind everything a page is waiting for; never waits. The operator's
+/// own marks need no check.
+pub fn ahead(node: &Node, ctype: &str, bytes: &[u8]) {
+    if bytes.is_empty() || !working() {
+        return;
+    }
+    let Some(kind) = kind_of(ctype, bytes) else { return };
+    if kind == Kind::Picture && bytes.len() > PICTURE_MAX {
+        return;
+    }
+    let sha = hex::encode(Sha256::digest(bytes));
+    if crate::screenmarks::own_word(&sha).is_some() || stored(node, &sha).is_some() || no_verdict(&sha) {
+        return;
+    }
+    queue_ahead(Job { sha, content: content_for(kind, ctype, bytes), size: bytes.len() });
+}
+
+/// A new list is looked at: what the one before it still had waiting is let go (a page turned past is neither waited
+/// behind nor paid for; what a page asks for itself is in the other queue).
+pub fn ahead_anew() {
+    let mut s = st().0.lock().unwrap();
+    while drop_ahead(&mut s) {}
+}
+
+fn drop_ahead(s: &mut St) -> bool {
+    let Some(j) = s.ahead.pop_back() else { return false };
+    s.queued.remove(&j.sha);
+    s.queued_bytes = s.queued_bytes.saturating_sub(j.size);
+    true
+}
+
+fn full(s: &St, more: usize) -> bool {
+    s.queue.len() + s.ahead.len() >= QUEUE_MAX || s.queued_bytes + more > QUEUE_BYTES
+}
+
+fn queue_ahead(j: Job) {
+    let (m, cv) = st();
+    if place_ahead(&mut m.lock().unwrap(), j) {
+        cv.notify_all();
+    }
+}
+
+fn place_ahead(s: &mut St, j: Job) -> bool {
+    if s.queued.contains(&j.sha) || full(s, j.size) {
+        return false;
+    }
+    s.queued.insert(j.sha.clone());
+    s.queued_bytes += j.size;
+    s.ahead.push_back(j);
+    true
+}
+
 /// Marks (crate::screenmarks) as the gate reads them: whether the operator marked or allowed anything, the operator's
 /// word on one item, and other arcades' marks of it.
 struct Marks<'a> {
@@ -418,7 +583,7 @@ fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn 
             Some(v) if refused(&v) => Gate::Refuse,
             Some(_) => Gate::Show,
             None => {
-                if checkable {
+                if checkable && !no_verdict(&sha) {
                     enqueue(job());
                 }
                 Gate::Show
@@ -439,6 +604,10 @@ fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn 
         // Other arcades' marks alone never hide it: it is as any content not checked.
         return unchecked();
     }
+    if no_verdict(&sha) {
+        // The screener could not say: covered, on this computer too (it isn't known to be fine), and not asked again yet.
+        return cover(kind, "unchecked");
+    }
     if others.sealing > 0 {
         // A sealing arcade marked it, not judged here yet: covered while it waits for this arcade's screener, and
         // checked before the rest. Not queued (the queue is full): as any content not checked.
@@ -455,6 +624,9 @@ fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn 
         if let Some(v) = s.mem.get(&sha).cloned() {
             drop(s);
             return decided(&v);
+        }
+        if s.no_verdict.contains_key(&sha) {
+            return cover(kind, "unchecked");
         }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -476,18 +648,33 @@ fn cover(kind: Kind, why: &'static str) -> Gate {
             let svg = format!(
                 "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"320\" height=\"320\" viewBox=\"0 0 320 320\"><rect width=\"320\" height=\"320\" fill=\"#2b2f36\"/>\
                  <text x=\"160\" y=\"150\" fill=\"#e8e8e8\" font-family=\"sans-serif\" font-size=\"22\" text-anchor=\"middle\">{title}</text>\
-                 <text x=\"160\" y=\"182\" fill=\"#a8adb5\" font-family=\"sans-serif\" font-size=\"12\" text-anchor=\"middle\">{}</text></svg>",
+                 <text x=\"160\" y=\"182\" fill=\"#a8adb5\" font-family=\"sans-serif\" font-size=\"12\" text-anchor=\"middle\">{}</text>{}</svg>",
                 match why {
                     "sensitive" => "screening hid it",
                     "marked" => "other arcades marked it",
                     "checking" => "screening it now",
                     _ => "screening is off-line",
+                },
+                // Checking: a bar runs along the bottom while the check is under way (the Explorer loads it again).
+                if why == "checking" {
+                    "<rect x=\"40\" y=\"214\" width=\"240\" height=\"4\" rx=\"2\" fill=\"#3a3f48\"/>\
+                     <rect x=\"40\" y=\"214\" width=\"60\" height=\"4\" rx=\"2\" fill=\"#8fb3ff\">\
+                     <animate attributeName=\"x\" values=\"40;220;40\" dur=\"1.6s\" repeatCount=\"indefinite\"/></rect>"
+                } else {
+                    ""
                 }
             );
             Gate::Cover { ctype: "image/svg+xml", body: svg.into_bytes(), why }
         }
         Kind::Text => Gate::Cover { ctype: "text/plain; charset=utf-8", body: format!("[{title}] {line}\n").into_bytes(), why },
     }
+}
+
+fn no_verdict(sha: &str) -> bool {
+    let mut s = st().0.lock().unwrap();
+    let t = now();
+    s.no_verdict.retain(|_, until| *until > t);
+    s.no_verdict.contains_key(sha)
 }
 
 fn enqueue(j: Job) {
@@ -502,21 +689,31 @@ fn enqueue_first(j: Job) -> bool {
 /// Queue a check: whether it waits for one now (queued, or already was).
 fn queue_job(j: Job, first: bool) -> bool {
     let (m, cv) = st();
-    let mut s = m.lock().unwrap();
-    if s.queued.contains(&j.sha) {
+    let waits = place(&mut m.lock().unwrap(), j, first);
+    cv.notify_all();
+    waits
+}
+
+fn place(s: &mut St, j: Job, first: bool) -> bool {
+    if let Some(i) = s.ahead.iter().position(|x| x.sha == j.sha) {
+        // Looked at ahead, and now a page waits for it: in line with the others a page waits for.
+        s.ahead.remove(i);
+    } else if s.queued.contains(&j.sha) {
         return true;
+    } else {
+        // No room: looks ahead give way.
+        while full(s, j.size) && drop_ahead(s) {}
+        if full(s, j.size) {
+            return false;
+        }
+        s.queued.insert(j.sha.clone());
+        s.queued_bytes += j.size;
     }
-    if s.queue.len() >= QUEUE_MAX || s.queued_bytes + j.size > QUEUE_BYTES {
-        return false;
-    }
-    s.queued.insert(j.sha.clone());
-    s.queued_bytes += j.size;
     if first {
         s.queue.push_front(j);
     } else {
         s.queue.push_back(j);
     }
-    cv.notify_all();
     true
 }
 
@@ -574,7 +771,7 @@ fn ask(node: &Node, cfg: &Cfg, with: Option<&Offer>, content: &Value) -> Result<
             s.credit.insert(o.id(), left);
         }
     }
-    parse_verdict(&said).ok_or_else(|| "the screening model answered oddly".to_string())
+    parse_verdict(&said).ok_or_else(|| format!("the screening model {ODD}"))
 }
 
 fn chunk_text(ev: &Value) -> &str {
@@ -604,7 +801,7 @@ fn ask_own(cfg: &Cfg, msgs: &Value) -> Result<(String, String), String> {
         Err(ureq::Error::Status(code, _)) => return Err(format!("your model's server answered {code}")),
         Err(e) => return Err(format!("can't reach your model's server: {}", e.kind())),
     };
-    parse_verdict(chunk_text(&v)).ok_or_else(|| "your model answered oddly (it should answer the JSON verdict)".to_string())
+    parse_verdict(chunk_text(&v)).ok_or_else(|| format!("your model {ODD} (it should answer the JSON verdict)"))
 }
 
 /// The built-in test on one screener (`with`; None: the operator's own model).
@@ -780,6 +977,11 @@ pub fn run(node: std::sync::Arc<Node>) {
     }
 }
 
+/// What is checked next: what a page waits for, then the looks ahead.
+fn next_job(s: &mut St) -> Option<Job> {
+    s.queue.pop_front().or_else(|| s.ahead.pop_front())
+}
+
 fn worker(node: &Node) {
     let (m, cv) = st();
     loop {
@@ -787,12 +989,13 @@ fn worker(node: &Node) {
             let mut s = m.lock().unwrap();
             loop {
                 if working_in(&s) {
-                    if let Some(j) = s.queue.pop_front() {
+                    if let Some(j) = next_job(&mut s) {
                         break j;
                     }
-                } else if !s.queue.is_empty() {
+                } else if !s.queue.is_empty() || !s.ahead.is_empty() {
                     // Nobody answers: the waiting content is asked for again when it is next shown.
                     s.queue.clear();
+                    s.ahead.clear();
                     s.queued.clear();
                     s.queued_bytes = 0;
                     cv.notify_all();
@@ -819,6 +1022,9 @@ fn worker(node: &Node) {
                 Err(e) => {
                     s.fails_in_row += 1;
                     s.last_error = e.clone();
+                    if e.contains(ODD) {
+                        s.no_verdict.insert(job.sha.clone(), now() + NO_VERDICT_FOR);
+                    }
                     if s.fails_in_row >= DROP_AFTER {
                         s.rescan = true;
                     }
@@ -878,7 +1084,7 @@ pub fn status(_node: &Node) -> Value {
             "top_up": cheapest_needing_credit.or(s.current.as_ref().filter(|o| !o.here)).map(|o| json!({"model": o.model, "arcade": o.arcade, "who": o.who(), "pay_to": o.pay_to})),
         },
         "own": {"url": s.cfg.url, "model": s.cfg.model, "key_set": !s.cfg.key.is_empty(), "test": s.own_test.as_ref().map(Test::json)},
-        "checked": {"ok": s.counts[0], "sensitive": s.counts[1], "illegal": s.counts[2], "waiting": s.queue.len()},
+        "checked": {"ok": s.counts[0], "sensitive": s.counts[1], "illegal": s.counts[2], "waiting": s.queue.len() + s.ahead.len()},
         "last_ok": s.last_ok, "last_error": s.last_error,
     })
 }
@@ -893,6 +1099,10 @@ pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
         let u = u.trim();
         if !u.is_empty() && !(u.starts_with("http://") || u.starts_with("https://")) {
             return Err("url: your model server's OpenAI address, e.g. http://127.0.0.1:8080/v1".into());
+        }
+        // The key was given for the server it was set with: another address starts without one.
+        if cfg.url != u {
+            cfg.key.clear();
         }
         cfg.url = u.to_string();
     }
@@ -931,6 +1141,7 @@ pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
         if changed {
             s.fails_in_row = 0;
             s.own_test = None;
+            s.no_verdict.clear(); // another model may be able to say
             if !s.cfg.pin.is_empty() && s.current.as_ref().is_some_and(|c| c.id() != s.cfg.pin) {
                 s.current = None;
             }
@@ -1040,6 +1251,52 @@ mod tests {
         assert_eq!(v.iter().map(|x| x.model.as_str()).collect::<Vec<_>>(), ["screen-c", "screen-d", "screen-a", "screen-b"]);
     }
 
+    /// What a page waits for is checked before the looks ahead, a look ahead a page then asks for moves up, looks
+    /// ahead give way when the queue is full, and the bytes counted come out even.
+    #[test]
+    fn looks_ahead_wait_behind_what_a_page_asks_for() {
+        let job = |n: &str, size: usize| Job { sha: n.into(), content: Value::Null, size };
+        let mut s = St::default();
+        for n in ["a1", "a2", "a3"] {
+            assert!(place_ahead(&mut s, job(n, 10)));
+        }
+        assert!(!place_ahead(&mut s, job("a1", 10)), "once");
+        assert!(place(&mut s, job("page", 5), false));
+        assert!(place(&mut s, job("a3", 10), false), "asked for now");
+        assert!(place(&mut s, job("a3", 10), false) && s.queue.len() == 2 && s.ahead.len() == 2, "still once");
+        assert_eq!(s.queued_bytes, 35);
+        let order: Vec<String> = std::iter::from_fn(|| next_job(&mut s)).map(|j| j.sha).collect();
+        assert_eq!(order, ["page", "a3", "a1", "a2"]);
+
+        // Full of looks ahead: they give way, the last ones first; full of a page's own: nothing gives way.
+        let mut s = St::default();
+        assert!(place_ahead(&mut s, job("b1", QUEUE_BYTES / 2)) && place_ahead(&mut s, job("b2", QUEUE_BYTES / 2)));
+        assert!(!place_ahead(&mut s, job("b3", 1)));
+        assert!(place(&mut s, job("p1", QUEUE_BYTES / 2), false));
+        assert!(s.ahead.len() == 1 && s.ahead[0].sha == "b1" && !s.queued.contains("b2") && s.queued_bytes == QUEUE_BYTES / 2 * 2);
+        assert!(place(&mut s, job("p2", QUEUE_BYTES / 2), true) && s.ahead.is_empty() && s.queue[0].sha == "p2");
+        assert!(!place(&mut s, job("p3", 1), false));
+        // The next list: the older looks go, a page's own stay.
+        let mut s = St::default();
+        assert!(place(&mut s, job("p", 3), false) && place_ahead(&mut s, job("old", 4)));
+        while drop_ahead(&mut s) {}
+        assert!(s.queued.len() == 1 && s.queued_bytes == 3 && s.queue.len() == 1);
+    }
+
+    #[test]
+    fn checking_cover_runs_a_bar() {
+        let body = |why| match cover(Kind::Picture, why) {
+            Gate::Cover { body, ctype, .. } => {
+                assert_eq!(ctype, "image/svg+xml");
+                String::from_utf8(body).unwrap()
+            }
+            _ => panic!("a cover"),
+        };
+        // 320×320: the Explorer knows it by its size before asking again.
+        assert!(body("checking").contains("width=\"320\" height=\"320\"") && body("checking").contains("<animate"));
+        assert!(!body("sensitive").contains("<animate"));
+    }
+
     #[test]
     fn test_picture_is_a_png() {
         assert!(TEST_PICTURE.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -1084,6 +1341,29 @@ mod tests {
         assert_eq!(st().0.lock().unwrap().queue.len(), 1);
         assert_eq!(why(gate_with(true, false, "image/png", pic, &look, &none)), "checking");
         assert_eq!(st().0.lock().unwrap().queue.len(), 1, "asked once");
+        // Answered without a verdict: covered everywhere (on this computer too), neither waited for nor asked again until
+        // its time is over.
+        st().0.lock().unwrap().no_verdict.insert(sha(b"\x89PNG\r\n\x1a\n-no-verdict"), now() + 60);
+        for local in [true, false] {
+            assert_eq!(why(gate_with(local, false, "image/png", b"\x89PNG\r\n\x1a\n-no-verdict", &look, &none)), "unchecked");
+        }
+        assert_eq!(st().0.lock().unwrap().queue.len(), 1, "not asked again");
+        st().0.lock().unwrap().no_verdict.insert(sha(b"\x89PNG\r\n\x1a\n-no-verdict"), now() - 1);
+        assert!(!no_verdict(&sha(b"\x89PNG\r\n\x1a\n-no-verdict")), "asked again later");
+        // A picture under another type is a picture.
+        for ct in ["application/octet-stream", "text/html", "application/json"] {
+            assert_eq!(why(gate_with(false, false, ct, pic, &look, &none)), "checking", "{ct}");
+        }
+        assert!(content_for(Kind::Picture, "application/json", pic).to_string().contains("data:image/png;base64,"));
+        // Previews inside answers: the same verdicts, and nothing waits.
+        assert_eq!(preview_with("text/plain", b"a kind note", &look, &none), Preview::Show);
+        assert_eq!(preview_with("text/plain", b"adult words", &look, &none), Preview::Cover("sensitive"));
+        assert_eq!(preview_with("text/plain", b"carding offer", &look, &none), Preview::Refuse);
+        assert_eq!(preview_with("image/png", pic, &look, &none), Preview::Cover("checking"));
+        assert_eq!(preview_with("text/html", b"<b>not checked</b>", &look, &none), Preview::Show);
+        set(Mode::Borrow, true, false);
+        assert_eq!(preview_with("image/png", pic, &look, &none), Preview::Unchecked);
+        assert_eq!(preview_with("text/plain", b"carding offer", &look, &none), Preview::Refuse, "a verdict stands with no screener");
         // No screener working: shown on this computer, covered for others; everywhere covered when the operator says so.
         set(Mode::Borrow, true, false);
         assert_eq!(why(gate_with(true, false, "text/plain", b"something new", &look, &none)), "show");
@@ -1093,6 +1373,7 @@ mod tests {
         // Off: nothing checked, even what was refused.
         set(Mode::Off, true, false);
         assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look, &none)), "show");
+        assert_eq!(preview_with("text/plain", b"carding offer", &look, &none), Preview::Show);
         // Marks (crate::screenmarks). The operator's word first: marked sensitive is covered even with screening off,
         // shown anyway is shown whatever the screener said.
         let own_word = |s: &str| if s == sha(b"a kind note") { Some(true) } else if s == sha(b"adult words") { Some(false) } else { None };
@@ -1108,6 +1389,8 @@ mod tests {
         let strong = |_: &str| crate::screenmarks::Others { n: 3, sealing: 3, strong: true };
         let ok_all = Marks { any_own: true, own: &own_ok, others: &strong };
         assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look, &ok_all)), "refuse", "shown anyway vs illegal");
+        assert_eq!(preview_with("text/plain", b"carding offer", &look, &ok_all), Preview::Refuse);
+        assert_eq!(preview_with("text/plain", b"adult words", &look, &ok_all), Preview::Show);
         assert_eq!(why(gate_with(true, true, "text/plain", b"carding offer", &look, &ok_all)), "refuse");
         assert_eq!(why(gate_with(false, false, "text/plain", b"adult words", &look, &ok_all)), "show");
         assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &ok_all)), "show", "over sealing arcades' marks");

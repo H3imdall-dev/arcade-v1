@@ -431,10 +431,11 @@ pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Ans
             // Answered from what this arcade holds, as arcades' own forwarded reads are (shares.rs `x`); asked on of
             // other arcades only when that fails, within the budget all light clients share.
             req["local"] = json!(true);
-            match crate::explorer::handle(node, cmd, &req) {
+            let read = |req: &Value| crate::explorer::handle_for(node, cmd, req, crate::explorer::To::Client);
+            match read(&req) {
                 Err(e) if mesh_turn() => {
                     req["local"] = json!(false);
-                    crate::explorer::handle(node, cmd, &req).map_err(|_| e)
+                    read(&req).map_err(|_| e)
                 }
                 r => r,
             }

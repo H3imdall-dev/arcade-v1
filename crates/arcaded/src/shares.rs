@@ -843,7 +843,7 @@ pub fn answer(node: &Node, link: &mut Link, h: &Value) -> Result<(), LinkError> 
                 let mut req = q["req"].clone();
                 req["chain"] = json!(p.key);
                 req["local"] = json!(true);
-                crate::explorer::handle(node, cmd, &req)
+                crate::explorer::handle_for(node, cmd, &req, crate::explorer::To::Arcade)
             }
             // A DigiDollar market question (ddmarket.rs): this arcade's own orders and fills.
             "mk" => crate::ddmarket::answer(node, &link.peer_id, arg),

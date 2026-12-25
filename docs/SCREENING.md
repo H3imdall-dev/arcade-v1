@@ -11,11 +11,24 @@ app), `/ord/<chain>/<id>` (the Explorer's previews) and `/app/<chain>/<id>` when
 
 - Checked: `image/*` (pictures) and `text/*` (text; `image/svg+xml` as text). Not checked: HTML pages and scripts (apps
   are code), audio, video, fonts, token operations (`{"p": ..., "op": ...}` JSON, thousands of them) and text with
-  nothing to read. ARCADE blobs (apps' parts, films) aren't screened yet.
+  nothing to read.
+- ARCADE blobs at `/content/<blob id>` (apps' parts, posts' pictures) are checked the same way, unzipped first. One
+  over 5 MB isn't checked: it counts as not checked.
+- A picture is checked as one whatever type its record names.
+- **Pictures and text inside answers** (an Explorer list, a wallet's NFTs, a market page) get the same verdicts:
+  - refused: sent to nobody, not even another arcade;
+  - covered: a link to `/content/<id>`, where the cover is, or only its type;
+  - to another arcade: as it is, with `screening` saying why it is covered here, since that arcade screens what it shows.
 - Verdicts: `ok` is shown; `sensitive` (nudity, sex, gore, threats) gets a cover, opened with `?show=1`; `illegal` is
   never served (451). Each verdict is kept per content (its sha256) with the prompt it answered, so each picture is
   checked once.
 - Content not checked yet: the request waits up to 2.5 s for its check, then gets a "checking" cover (never cached).
+  The Explorer asks for it again by itself until the check is done.
+- The pictures of a list open on this computer are checked ahead (up to 48, the newest list only), four checks at once.
+  What a page is waiting for always goes first, and a page turned past is dropped. Borrowed checks made ahead are paid
+  and count towards the day's budget like any other.
+- Content the model answers about without a verdict (a picture format it can't open, say) stays covered as not checked,
+  on this computer too, and is asked about again after 10 minutes at the earliest.
 - When no screener works: content not checked yet is covered for other computers and shown on this one (`unchecked:
   show_here`, the default), or covered everywhere (`unchecked: cover`).
 

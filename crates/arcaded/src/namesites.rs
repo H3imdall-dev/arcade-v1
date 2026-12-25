@@ -601,7 +601,7 @@ fn serve_deploy(node: &Node, p: &'static ChainParams, site_id: &str, label: &str
 const GUNZIP_MOST: usize = 64 << 20;
 
 /// `gz` undone, or None when it isn't gzip or undoes to more than `most` bytes.
-fn gunzip_capped(gz: &[u8], most: usize) -> Option<Vec<u8>> {
+pub(crate) fn gunzip_capped(gz: &[u8], most: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(flate2::read::GzDecoder::new(gz), most as u64 + 1), &mut out).ok()?;
     (out.len() <= most).then_some(out)
