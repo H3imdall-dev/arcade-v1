@@ -454,6 +454,9 @@
       const now = Date.now(), live = (k) => rx.last[k] && now - rx.last[k] < GONE_AFTER;
       const video = live("cam") || live("scr"), audioOn = live("mic"), clear = !!(live("cam") && live("mask"));
       const was = rx.said, is = video || audioOn ? (video ? "v" : "") + (audioOn ? "a" : "") + (clear ? "t" : "") : "";
+      // A screen beside a camera changes nothing the page is told, but it has a tile of its own to show (or to take away).
+      const scr = !!live("scr");
+      if (scr !== !!rx.scrOn) { rx.scrOn = scr; drawAll(s); }
       if (was === is) return;
       // A player who starts sending: their sound often comes a moment before their first key
       // frame. Wait for the other kind a little, so the page hears both at once (as on the original).
