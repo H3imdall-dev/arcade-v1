@@ -20,7 +20,6 @@ use arcade_chain::Hash256;
 use arcade_mesh::link::{Frame, Link, LinkError};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -30,12 +29,15 @@ pub const HASHES_PER_PAGE: u64 = 1_900;
 pub const LEAVES_PER_RUN: u64 = 500;
 /// How long an ask waits for its answer.
 const WAIT: Duration = Duration::from_secs(30);
+/// How long an ask waits for its peer's link to take it: after that the peer isn't linked here now.
+const TAKE: Duration = Duration::from_secs(10);
+/// How long a listing nobody hands out waits before its holders are asked again.
+const ASK_AGAIN: Duration = Duration::from_secs(3600);
 
-static NEXT: AtomicU64 = AtomicU64::new(1);
 /// Asks waiting to go out on each peer's link.
 static OUTBOX: Mutex<Option<HashMap<String, VecDeque<Value>>>> = Mutex::new(None);
-/// Answers come in: ask id -> (head, blob).
-static INBOX: Mutex<Option<HashMap<u64, (Value, Vec<u8>)>>> = Mutex::new(None);
+/// The asks waited for now: (the peer asked, ask id) -> its answer (head, blob) once it came. Nothing else is taken in.
+static PENDING: Mutex<BTreeMap<(String, u64), Option<(Value, Vec<u8>)>>> = Mutex::new(BTreeMap::new());
 /// Segments checked against our own root: right, or dealt with.
 static CHECKED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
 /// Challenges this arcade couldn't answer (said once).
@@ -49,6 +51,8 @@ struct Unserved {
     last: u64,
     poster: block::Key,
     merge_mined: bool,
+    /// When its holders were last asked.
+    asked: Instant,
 }
 
 /// arc.unserved: the listings of [`UNSERVED`] that still stand.
@@ -70,14 +74,11 @@ pub fn tick(link: &mut Link, frame: impl Fn(&str, Value) -> Frame) -> Result<(),
     Ok(())
 }
 
-/// An answer to one of our asks.
-pub fn on_answer(head: &Value, blob: &[u8]) {
-    if let Some(id) = head["id"].as_u64() {
-        let mut inbox = INBOX.lock().unwrap();
-        let m = inbox.get_or_insert_with(HashMap::new);
-        if m.len() < 64 {
-            m.insert(id, (head.clone(), blob.to_vec()));
-        }
+/// An answer from `peer`: kept when it is the first to an ask of that peer still waited for.
+pub fn on_answer(peer: &str, head: &Value, blob: &[u8]) {
+    let Some(id) = head["id"].as_u64() else { return };
+    if let Some(a) = PENDING.lock().unwrap().get_mut(&(peer.to_string(), id)).filter(|a| a.is_none()) {
+        *a = Some((head.clone(), blob.to_vec()));
     }
 }
 
@@ -118,19 +119,35 @@ pub fn serve(node: &Node, net: &Net, link: &mut Link, head: &Value, frame: impl 
     }
 }
 
-/// Ask `peer` and wait for the answer.
-fn ask(peer: &str, mut req: Value) -> Option<(Value, Vec<u8>)> {
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+/// Ask `peer` and wait for the answer. An ask given up on leaves nothing behind: not in the peer's queue, and an answer
+/// that comes later isn't taken in.
+fn ask(peer: &str, req: Value) -> Option<(Value, Vec<u8>)> {
+    ask_within(peer, req, TAKE, WAIT)
+}
+
+fn ask_within(peer: &str, mut req: Value, take: Duration, wait: Duration) -> Option<(Value, Vec<u8>)> {
+    let id = u64::from_le_bytes(arcade_mesh::random::bytes());
     req["id"] = json!(id);
+    let key = (peer.to_string(), id);
+    PENDING.lock().unwrap().insert(key.clone(), None);
     OUTBOX.lock().unwrap().get_or_insert_with(HashMap::new).entry(peer.to_string()).or_default().push_back(req);
+    let queued = || OUTBOX.lock().unwrap().as_ref().and_then(|o| o.get(peer)).is_some_and(|q| q.iter().any(|r| r["id"] == id));
     let t0 = Instant::now();
-    while t0.elapsed() < WAIT {
-        std::thread::sleep(Duration::from_millis(200));
-        if let Some(a) = INBOX.lock().unwrap().get_or_insert_with(HashMap::new).remove(&id) {
-            return Some(a);
+    while t0.elapsed() < wait {
+        std::thread::sleep(Duration::from_millis(200).min(wait));
+        if PENDING.lock().unwrap().get(&key).is_some_and(|a| a.is_some()) || (t0.elapsed() >= take && queued()) {
+            break;
         }
     }
-    None
+    if let Some(o) = OUTBOX.lock().unwrap().as_mut() {
+        if let Some(q) = o.get_mut(peer) {
+            q.retain(|r| r["id"] != id);
+            if q.is_empty() {
+                o.remove(peer);
+            }
+        }
+    }
+    PENDING.lock().unwrap().remove(&key).flatten()
 }
 
 /// A run of `count` leaves from `first` of segment `seg`, from `peer`, checked against the segment's root.
@@ -276,7 +293,7 @@ fn watch(node: &Node) -> Result<(), String> {
         }
         for (first, last, l) in reg.catalog().spans(p.key, segment::FAMILY_BLOCKS) {
             let Some(l) = l else { continue };
-            if CHECKED.lock().unwrap().contains(&l.id) {
+            if CHECKED.lock().unwrap().contains(&l.id) || UNSERVED.lock().unwrap().get(&l.id).is_some_and(|u| u.asked.elapsed() < ASK_AGAIN) {
                 continue;
             }
             // Each listing judged in its own form: a merge-mined chain's blocks listed from rules version 10 are
@@ -340,10 +357,10 @@ fn watch(node: &Node) -> Result<(), String> {
             // Nobody hands it out, so nothing shows whether it is bad. Its leaves aren't demanded on the chain by itself:
             // whoever holds the data can answer, which leaves the listing as it was and costs the arcade that asked its
             // draw weight for an audit period, and every arcade here would ask. It is listed for the operator
-            // (arc.unserved), who can (arc.reveal), and asked for again next round. (On a merge-mined chain a root that
+            // (arc.unserved), who can (arc.reveal), and asked for again after ASK_AGAIN. (On a merge-mined chain a root that
             // differs from ours may also be other, equally valid AuxPoW: ARCADE #11, the JB20B, for Flopcoin 539930.)
             if !reachable {
-                let new = UNSERVED.lock().unwrap().insert(l.id, Unserved { chain: p.key, first, last, poster: l.entry.poster, merge_mined: p.format.auxpow }).is_none();
+                let new = UNSERVED.lock().unwrap().insert(l.id, Unserved { chain: p.key, first, last, poster: l.entry.poster, merge_mined: p.format.auxpow, asked: Instant::now() }).is_none();
                 if new {
                     eprintln!("arc: no holder of the listed {} segment {first}..={last} hands out its leaves: asking again later (arc.unserved lists such ones)", p.name);
                 }
@@ -945,7 +962,7 @@ mod tests {
     /// A listing nobody hands out is kept for the operator until it goes from the catalog.
     #[test]
     fn unserved_listings_are_shown_while_they_stand() {
-        let of = |n: u8| Unserved { chain: "doge", first: n as u64, last: n as u64 + 9, poster: [3; 32], merge_mined: true };
+        let of = |n: u8| Unserved { chain: "doge", first: n as u64, last: n as u64 + 9, poster: [3; 32], merge_mined: true, asked: Instant::now() };
         for n in [201u8, 202] {
             UNSERVED.lock().unwrap().insert([n; 32], of(n));
         }
@@ -953,6 +970,37 @@ mod tests {
         assert_eq!(ids(unserved(|_| true)), vec![201, 202]);
         assert_eq!(ids(unserved(|id| id[0] == 202)), vec![202]);
         assert_eq!(ids(unserved(|_| false)), Vec::<u64>::new());
+    }
+
+    /// Only the peer asked answers an ask, once, and only while it is waited for: anything else is left out, however
+    /// much of it comes, and an ask given up on leaves nothing behind.
+    #[test]
+    fn only_asked_for_answers_are_taken_in() {
+        let ms = Duration::from_millis;
+        let mine = || PENDING.lock().unwrap().keys().filter(|k| k.0.starts_with("fraud-test-")).count();
+        for id in 0..500u64 {
+            on_answer("fraud-test-a", &json!({"id": id}), b"junk");
+        }
+        assert_eq!(mine(), 0);
+        let asked = std::thread::spawn(move || ask_within("fraud-test-a", json!({"kind": "h"}), ms(5_000), ms(5_000)));
+        let id = loop {
+            let id = OUTBOX.lock().unwrap().as_ref().and_then(|o| o.get("fraud-test-a")).and_then(|q| q.front()).and_then(|r| r["id"].as_u64());
+            match id {
+                Some(id) => break id,
+                None => std::thread::sleep(ms(5)),
+            }
+        };
+        on_answer("fraud-test-b", &json!({"id": id}), b"another peer's");
+        on_answer("fraud-test-a", &json!({"id": id ^ 1}), b"another ask's");
+        on_answer("fraud-test-a", &json!({"id": id}), b"the answer");
+        on_answer("fraud-test-a", &json!({"id": id}), b"a second one");
+        assert_eq!(asked.join().unwrap().map(|a| a.1), Some(b"the answer".to_vec()));
+        // Nobody's link takes it: given up early, and gone from the queue.
+        let t0 = Instant::now();
+        assert!(ask_within("fraud-test-c", json!({"kind": "h"}), ms(50), ms(60_000)).is_none());
+        assert!(t0.elapsed() < ms(30_000));
+        assert_eq!(mine(), 0);
+        assert!(!OUTBOX.lock().unwrap().as_ref().unwrap().keys().any(|k| k.starts_with("fraud-test-")));
     }
 
     #[test]

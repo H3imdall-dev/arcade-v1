@@ -2697,7 +2697,7 @@ pub fn on_frame(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError
         }
         // Fraud proofs (crate::arcfraud): a segment's leaf hashes or a run of its leaves, asked of its holders.
         "lq" => crate::arcfraud::serve(node, &svc.net, link, &f.head, |op, head| frame(svc, op, head))?,
-        "la" => crate::arcfraud::on_answer(&f.head, &f.blob),
+        "la" => crate::arcfraud::on_answer(&link.peer_id, &f.head, &f.blob),
         // Time keepers (crate::arckeep): a writer's draw, and a proof of time for one.
         "cand" => crate::arckeep::on_cand(f),
         "tp" => crate::arckeep::on_tp(&link.peer_id, f),
