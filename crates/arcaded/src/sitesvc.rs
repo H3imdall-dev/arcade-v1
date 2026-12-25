@@ -690,6 +690,7 @@ pub(crate) mod tests {
             mesh_tips: Mutex::new(Default::default()),
             sync_state: Mutex::new("test".into()),
             bk_peers: Mutex::new(Default::default()),
+            bk_from: Mutex::new(Default::default()),
             mesh_port: None,
             mesh_bootstrap: false,
             home_share_note: Mutex::new(String::new()),

@@ -239,6 +239,8 @@ pub struct Node {
     pub sync_state: Mutex<String>,
     /// V1.0 arcades that serve blocks: dial address -> their tip height.
     pub bk_peers: Mutex<BTreeMap<String, u64>>,
+    /// The address in `bk_peers` each arcade named: one for each (crate::meshsvc::note_bk).
+    pub bk_from: Mutex<BTreeMap<String, String>>,
     /// Port we accept mesh links on (None = dial out only).
     pub mesh_port: Option<u16>,
     /// Set false to skip mesh bootstrap (P2P only).

@@ -669,6 +669,7 @@ fn main() {
         mesh_tips: Mutex::new(Default::default()),
         sync_state: Mutex::new("starting".into()),
         bk_peers: Mutex::new(Default::default()),
+        bk_from: Mutex::new(Default::default()),
         mesh_port,
         mesh_bootstrap: !args.iter().any(|a| a == "--p2p-only"),
         home_share_note: Mutex::new(String::new()),

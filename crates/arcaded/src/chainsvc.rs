@@ -66,11 +66,24 @@ fn follow_offers(node: &Node, syncer: &Syncer) {
     }
 }
 
-/// Mesh first: sync from V1.0 arcades that are ahead of us, until none has more.
-fn mesh_bootstrap(node: &Node, syncer: &Syncer) {
+/// Of the arcades that say they are ahead, how many may fail in one round, and how long they may take over it together:
+/// the coin's own peers come after, on this same thread.
+const BOOT_FAILS: usize = 8;
+const BOOT_FAIL_TIME: Duration = Duration::from_secs(60);
+/// How long after a round given up on the next one waits, while a coin peer is there to sync from.
+const BOOT_REST: Duration = Duration::from_secs(600);
+
+/// Mesh first: sync from V1.0 arcades that are ahead of us, until none has more, in no set order. Whether the round was given up on.
+fn mesh_bootstrap(node: &Node, syncer: &Syncer) -> bool {
     let p = node.params;
-    let peers: Vec<(String, u64)> = node.bk_peers.lock().unwrap().iter().map(|(a, h)| (a.clone(), *h)).collect();
+    let mut peers: Vec<(String, u64)> = node.bk_peers.lock().unwrap().iter().filter(|(a, _)| !a.ends_with(":0")).map(|(a, h)| (a.clone(), *h)).collect();
+    peers.sort_by_cached_key(|_| arcade_mesh::random::bytes::<8>());
+    let (mut fails, mut lost) = (0usize, Duration::ZERO);
     for (addr, their) in peers {
+        if fails >= BOOT_FAILS || lost >= BOOT_FAIL_TIME {
+            return true;
+        }
+        let began = std::time::Instant::now();
         let ours = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64).unwrap_or(0);
         if their <= ours {
             continue;
@@ -79,24 +92,30 @@ fn mesh_bootstrap(node: &Node, syncer: &Syncer) {
             Ok(s) => s,
             Err(e) => {
                 let _ = node.app.event("bootstrap", &format!("mesh peer {addr}: {e}"));
+                fails += 1;
+                lost += began.elapsed();
                 continue;
             }
         };
         let _ = node.app.event("bootstrap", &format!("bootstrapping from mesh peer {addr} (their tip {their}, ours {ours})"));
         if let Err(e) = syncer.ensure_genesis(&mut src) {
             let _ = node.app.event("bootstrap", &format!("mesh peer {addr}: {e}"));
+            fails += 1;
+            lost += began.elapsed();
             continue;
         }
+        let mut last = std::time::Instant::now();
         loop {
             // A copy is being taken in (docs/V1SHARE.md): leave the chain to it.
             if crate::coreboot::held(p.key) || !crate::homeinst::installed() {
-                return;
+                return false;
             }
             let h = syncer.sync_headers_once(&mut src);
             let b = syncer.sync_blocks(&mut src, 5000, 250);
             match (h, b) {
                 (Ok(hn), Ok(pr)) => {
                     let tip = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height).unwrap_or(0);
+                    last = std::time::Instant::now();
                     set_state(node, format!("bootstrapping from mesh {addr}: {tip}"));
                     if hn == 0 && pr.blocks == 0 {
                         break;
@@ -104,6 +123,8 @@ fn mesh_bootstrap(node: &Node, syncer: &Syncer) {
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     let _ = node.app.event("bootstrap", &format!("mesh peer {addr} stopped: {e}"));
+                    fails += 1;
+                    lost += last.elapsed();
                     break;
                 }
             }
@@ -111,6 +132,7 @@ fn mesh_bootstrap(node: &Node, syncer: &Syncer) {
         let tip = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height).unwrap_or(0);
         let _ = node.app.event("bootstrap", &format!("mesh bootstrap from {addr} reached {tip}"));
     }
+    fails >= BOOT_FAILS || lost >= BOOT_FAIL_TIME
 }
 
 /// While the home chain isn't installed here (crate::homeinst): no coin peers, no blocks; borrowed meanwhile.
@@ -125,10 +147,11 @@ pub fn run(node: Arc<Node>) {
     let p = node.params;
     let syncer = Syncer::new(&node.chain, p);
     wait_installed(&node);
+    let mut gave_up: Option<std::time::Instant> = None;
     if node.mesh_bootstrap {
         // Give mesh links a moment to announce themselves.
         std::thread::sleep(Duration::from_secs(8));
-        mesh_bootstrap(&node, &syncer);
+        gave_up = mesh_bootstrap(&node, &syncer).then(std::time::Instant::now);
     }
     loop {
         wait_installed(&node);
@@ -222,8 +245,8 @@ pub fn run(node: Arc<Node>) {
                 let ix: Vec<String> = ["ledger", "profiles", "messages", "ord", "tokens", "names", "maps"].iter().map(|s| s.to_string()).collect();
                 crate::v1copy::checkpoint(&node, p, th, crate::v1copy::families_of(&node.home_mode, &ix));
             }
-            if node.mesh_bootstrap && th + 100 < bh {
-                mesh_bootstrap(&node, &syncer);
+            if node.mesh_bootstrap && th + 100 < bh && gave_up.is_none_or(|t| t.elapsed() >= BOOT_REST) {
+                gave_up = mesh_bootstrap(&node, &syncer).then(std::time::Instant::now);
             }
             if new == 0 {
                 // Caught up: listen for announced transactions (mempool) and blocks.
