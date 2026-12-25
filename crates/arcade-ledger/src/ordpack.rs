@@ -1,5 +1,5 @@
-//! Packs: a coin's move recorded once, not once per inscription on it (scriptSig ord: Doginals,
-//! Pepinals and the other "wonky ord" chains).
+//! Packs: a coin's move recorded once, not once per inscription on it, on every ord chain: scriptSig ord (Doginals,
+//! Pepinals and the other "wonky ord" chains) and Bitcoin-kind ord (Taproot envelopes: Litecoin, Bitcoin, Junkcoin).
 //!
 //! Some coins carry millions of inscriptions (on Dogecoin, the change output of one address carries
 //! about 3.3 million). Before packs, every move of such a coin rewrote three rows per
@@ -44,6 +44,13 @@
 //! from carried inscriptions, never from births). An inscription that leaves a pack is a loose move
 //! again and goes to the riders as before.
 //!
+//! Bitcoin-kind ord (`crate::ord`'s `connect_ord`) keeps every rule of the per-inscription walk: a pack that goes to the
+//! fee whole goes on to the coinbase's value space as one (and lands there as one when its span fits a coinbase output);
+//! a pack that lands whole in a burn output (OP_RETURN) is split instead, so each member is marked burned as before; a
+//! new inscription's curse and reinscription mark ask what a pack holds at its place (by that place's `rel`: two member
+//! rows at most), and the first one there is the one that came first, as ord's `inscribed_offsets` has it; packs form
+//! in the coinbase's outputs too.
+//!
 //! Packs are consensus: they change the rows (and so the journals and sealed segments) from the
 //! height they start at. [`PACKS_FROM`] lists those heights; a chain that isn't listed keeps the
 //! old per-inscription rows.
@@ -76,7 +83,8 @@ pub const PACK_MIN: usize = 1_000;
 pub const PACKS_FROM: &[(&str, u32)] = arcade_chain::params::ORD_PACKS_FROM;
 
 /// The `ord.v1.state` row that says this index recorded packs from the chain's height (its value: that height,
-/// u32 BE). It is written by the block at that height, so an index an older release carried past the height
+/// u32 BE). It is written by the block at that height (by the index's first block where packs start below it:
+/// Litecoin, Bitcoin, Junkcoin), so an index an older release carried past the height
 /// (per-inscription rows there) has none: [`crate::ord::packed_rows_ok`] tells, and such an arcade seals no ord
 /// segment from the height until it rebuilds its ord index from there (review of #91, point 5).
 pub const MARKER: &[u8] = b"packs";
@@ -196,13 +204,21 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_on_dogecoin_only() {
+    fn scheduled_on_every_ord_chain() {
         let at = |k: &str| packs_from(arcade_chain::params::by_key(k).expect(k));
         assert_eq!(at("doge"), Some(5_780_000));
-        // A whole ord segment (10,000 blocks) is either per-inscription or packed.
-        assert_eq!(5_780_000 % 10_000, 0);
-        for k in ["pep", "peptest", "dgb", "ltc", "btc", "shic", "wjk", "flop"] {
-            assert_eq!(at(k), None, "{k}");
+        assert_eq!(at("ltc"), Some(2_420_000));
+        // Every chain with an ord index has a pack height, a whole ord segment's first (10,000 blocks: a segment is
+        // either per-inscription or packed); Bitcoin-kind ones from at or before their first inscription, but Litecoin's
+        // testnet, whose ord segments were listed to 2,739,999 when its packs were scheduled.
+        for p in arcade_chain::params::ALL_CHAINS.iter().filter(|p| crate::ord::ord_start(p).is_some() && !p.net.ends_with("reg") && p.net != "regtest") {
+            let h = at(p.key).unwrap_or_else(|| panic!("{} has no pack height", p.key));
+            assert_eq!(h % 10_000, 0, "{}", p.key);
+            if crate::ord::dialect(p) == crate::ord::Dialect::Ord && p.key != "ltctest" {
+                assert!(h <= crate::ord::ord_start(p).unwrap(), "{}", p.key);
+            }
         }
+        // A chain without an ord index has none.
+        assert_eq!(at("kot"), None);
     }
 }

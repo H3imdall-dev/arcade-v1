@@ -2697,7 +2697,9 @@ mod one_follower_tests {
         assert_eq!(told["todo"], "remove and add the Dogecoin inscription index to keep and seal its rows from block 5,780,000");
         assert!(told["note"].as_str().unwrap().starts_with("made before ord packs: its rows from block 5,780,000 "), "{told}");
         assert!(before_packs(&db, p, 6_000_000).is_some());
-        assert_eq!(before_packs(&db, &PEPECOIN_MAIN, 6_000_000), None, "a chain without packs");
+        // Pepecoin's packs start at its own height (rules version 12): below it nothing is said.
+        assert_eq!(before_packs(&db, &PEPECOIN_MAIN, 1_369_999), None, "Pepecoin below its pack height");
+        assert_eq!(before_packs(&db, &PEPECOIN_MAIN, 1_370_000).map(|v| v["from"].clone()), Some(serde_json::json!(1_370_000)));
         // The index that recorded packs from the height has the marker (the block at that height writes it).
         let key = [&c.to_be_bytes()[..], arcade_ledger::ordpack::MARKER].concat();
         db.store(c).write(|w| w.put(arcade_ledger::ord::STATE, &key, &(from as u32).to_be_bytes())).unwrap();

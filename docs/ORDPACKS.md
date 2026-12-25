@@ -1,7 +1,9 @@
 # Ord packs: a coin's move recorded once
 
-Status: in arcade-ledger `ordpack.rs`, **scheduled on Dogecoin from block 5,780,000**
-(`ordpack::PACKS_FROM`); no other chain yet. Scheduling it is a consensus change: see "Rollout".
+Status: in arcade-ledger `ordpack.rs`, **scheduled on Dogecoin from block 5,780,000** (ARCADE rules
+version 9) and **on every other ord chain** (ARCADE rules version 12, testnet block 25,000), Taproot ord
+(Litecoin, Bitcoin, Junkcoin) included (`ordpack::PACKS_FROM`). Scheduling it is a consensus change:
+see "Rollout" and "Every chain (rules version 12)".
 
 ## The problem
 
@@ -122,7 +124,8 @@ Rows before that height are unchanged, so segments already sealed stay valid.
   5,780,000; every arcade that had the index when packs were released) still answers right after it
   updates: its loose rows form packs the next time their coin moves. But its rows and journals from
   5,780,000 to its update are one per inscription where every packed index has packs, so:
-  - The block at the pack height writes a marker (`ord.v1.state` `packs`); an index carried past the
+  - The block at the pack height (the index's first block where packs start below it: Litecoin, Bitcoin,
+    Junkcoin) writes a marker (`ord.v1.state` `packs`); an index carried past the
     height by an older release has none (`ord::packed_rows_ok`).
   - Without the marker the arcade makes no root of an ord segment from the height
     (`arcseg::root_of`): it neither seals, offers nor checks those segments.
@@ -130,8 +133,9 @@ Rows before that height are unchanged, so segments already sealed stay valid.
     field; the Chains page shows it): "remove and add the Dogecoin inscription index to keep and
     seal its rows from block 5,780,000". Nothing is rebuilt by itself.
   - A fresh install builds packed from the start.
-- **Where it applies:** scriptSig ord only (Doginals, Pepinals and the rest). Bitcoin-kind ord
-  (Bitcoin, Litecoin) keeps per-inscription rows.
+- **Where it applies:** every ord chain: scriptSig ord (Doginals, Pepinals and the rest) and, from
+  rules version 12, Bitcoin-kind ord (Taproot envelopes: Litecoin, Bitcoin, Junkcoin). See "Every
+  chain (rules version 12)" below.
 - **The ARCADE chain lists packed rows from rules version 9** (`arcade_arc::params::rules_v9`,
   `RULES_KNOWN = 9`). A catalog entry for the ord family of a pack-scheduled chain whose range reaches
   the pack height is refused, as a rule of block validity, wherever version 9 is not in force
@@ -146,3 +150,79 @@ Rows before that height are unchanged, so segments already sealed stay valid.
     height there.
   - **Work stamps (version 8) are not switched on by it.** The testnet's schedule goes from 7 to 9;
     `rules_v8` holds only where a network schedules 8 itself.
+
+## Every chain (rules version 12)
+
+Packs on Dogecoin alone left the worst case where it was: Litecoin's ord journals ran to about
+12.5 MB a block past block 2,930,000 (an unsealed install on a test arcade: 768 GB of journals for
+blocks 2,606,554 to 2,968,250), nearly all of it moves of a few coins carrying tens of thousands of
+inscriptions each, written down one row per inscription.
+
+**Bitcoin-kind ord** (`ord.rs` `connect_ord`) packs the same way, with ord's own rules kept:
+
+- A pack whose span lands in one output (not a burn) moves as one row, as on scriptSig ord.
+- A pack wholly past the outputs goes to the fee as one: on to the coinbase's value space (ord's
+  flotsam), where it lands as one when its span fits a coinbase output, or splits there.
+- A split pack: the output (not a burn) that gets the most members keeps it, narrowed to them; every
+  other member leaves as a loose inscription and lands exactly as before: in another output, a burn
+  output (OP_RETURN, marked burned, each), the fee and the coinbase, or nowhere (lost).
+- A pack that would land whole in a burn output splits instead, so each member is marked burned.
+- A new inscription's curse and reinscription mark ask what sits at its place, packed members
+  included: by that place's `rel`, two member rows at most (`ord::seen_at`). The first one there is
+  the one that came first (ord's `inscribed_offsets`): the earlier input; from one input, the carried
+  before the revealed; among the carried at one place, the lowest id.
+- Packs form when at least 1,000 carried inscriptions land in one output, the coinbase's outputs
+  included. Riders see members only while loose, as on scriptSig ord (LTC-20 transfers act on a
+  transfer inscription's first move, and a member has always moved at least once).
+- The block's move lines (`P`, `F`, `M`, `B`, `X`, `U`) are hashed as they come; the hash is the same
+  as of them all as one string, so per-inscription blocks keep their `ord.v1.block` rows.
+
+**Heights** (`arcade_chain::params::ORD_PACKS_FROM`, placed 2026-12-21 so that nothing the ARCADE
+testnet lists or waits on changes form):
+
+| Chain | From | Why there |
+|---|---|---|
+| Litecoin | 2,420,000 | its ord index's first segment (first inscription 2,424,429); no ord segment listed |
+| Litecoin testnet | 2,740,000 | first segment past what is listed (to 2,739,999) |
+| Bitcoin | 760,000 | its ord index's first segment (inscription #0 at 767,430) |
+| Bitcoin testnet4 | 160,000 | its ord index's first segment |
+| Junkcoin | 1,150,000 | its ord index's first segment (Taproot from 1,155,000) |
+| Dogecoin testnet | 68,100,000 | its ord index's first segment; nothing listed |
+| Pepecoin | 1,370,000 | ahead of the tip (1,344,603) by about two weeks |
+| Pepecoin testnet | 1,630,000 | ahead of the tip (1,601,119) |
+| DigiByte | 24,860,000 | ahead of the tip (24,777,730; 15-second blocks) |
+| DigiByte testnet | 920,000 | ahead of the tip (833,860) |
+| Flopcoin | 1,010,000 | ahead of the tip (979,888) |
+| Shibacoin | 1,030,000 | ahead of the tip (1,007,874) |
+| Wojak | 290,000 | ahead of the tip (266,168) |
+| Luckycoin | 1,260,000 | ahead of the tip (1,234,921 on 2026-12-23) |
+| Bellscoin | 1,400,000 | ahead of its tip as last seen (about 1,370,000) |
+| Dogecoin | 5,780,000 | unchanged (rules version 9) |
+
+The Bitcoin-kind chains (and Dogecoin's testnet) start packed from the beginning of their ord index,
+so the piles already inscribed are packed too. An arcade that built one of those ord indexes with an
+older release gets the operator's note above ("remove and add the inscription index") and seals none of
+its ord segments from the height until it does. The chains whose ord indexes are listed and widely
+built start ahead of their tips, so nobody rebuilds anything.
+
+**The ARCADE chain lists them from rules version 12** (`params::rules_v12`,
+`arcade_chain::params::ord_packs_rules`; `RULES_KNOWN = 12`). Releases before this one know 11 at most
+and stop at version 12's first block. Until then they and this release share one chain, and they take an
+ord entry of these chains at any height, so this one takes it too (a refusal would split the chain
+between releases). What changes is what an arcade with packs does and what holds from version 12:
+
+- **Before version 12** it neither offers nor attests an ord segment that reaches a chain's pack height
+  (`segment::ord_rows_wait`).
+- **From version 12** an entry offered before it that reaches the pack height can't be confirmed any
+  more, and a listing of one gives way to an entry of the same heights offered since, whether or not
+  someone holds it: its rows may be one for each inscription, which no arcade with packs can make or
+  check. The same bytes may be offered again from then on. The line goes on from where its listed
+  segments end.
+
+Dogecoin's entries stay refused below version 9, as in every release.
+
+- **Testnet:** from ARCADE block **25,000** (`params::RULES_V12_HEIGHT`; the tip was 22,028 on
+  2026-12-23, about five days ahead).
+- **Mainnet:** not scheduled here. A mainnet that starts at a later rules version (the launch
+  branches start it at 11 from block 0) should start at 12, so every chain's packed ord segments
+  can be listed there from the start.
