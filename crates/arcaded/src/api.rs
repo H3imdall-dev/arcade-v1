@@ -698,6 +698,12 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             // "Not enough" from a wallet whose coins aren't all known here: can't tell, not "you have too little".
             r.map_err(|e| crate::balknown::not_enough_note(node, s("chain").as_deref(), e))
         }
+        "wallet.split" => {
+            // One coin (coin) or several joined (coins).
+            let picked = if req["coins"].is_null() { crate::coinctl::parse_coins(&json!([req["coin"].clone()]))? } else { crate::coinctl::parse_coins(&req["coins"])? };
+            let n = req["n"].as_u64().ok_or(format!("n required: how many coins, 2 to {}", crate::coinsend::SPLIT_MOST))?;
+            crate::coinsend::split(node, s("chain").as_deref(), &picked, n, req["send"] == true)
+        }
         "wallet.coins" => crate::coinctl::coins(node, s("chain").as_deref(), s("from").as_deref(), s("kind").as_deref(), req["all_kinds"] == true),
         "wallet.freeze" => crate::coinctl::freeze(node, &s("chain").ok_or("chain required")?, &crate::coinctl::parse_coins(&req["coins"])?, req["frozen"] != false),
         "wallet.coin_prefs" => crate::coinctl::set_prefs(node, req["chain"].as_str().filter(|c| !c.is_empty()), req["coin_control"].as_bool(), req["tip"].as_bool()),
