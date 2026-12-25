@@ -1091,7 +1091,8 @@ mod tests {
             t.node.chain.disconnect_tip(c).unwrap();
         }
         assert_eq!(ix(&t.node), json!([]), "only its first block: none kept");
-        assert_eq!(crate::chains::index_building(&t.node, p, "ledger"), Some((Some(tip), 0)));
+        // (Its rows had no undo records, as a copy's: they are dropped, not kept for blocks the chain has left.)
+        assert_eq!(crate::chains::index_building(&t.node, p, "ledger"), Some((None, 0)));
         assert_eq!(crate::chains::index_building(&t.node, p, "addresses"), None, "no height of its own");
     }
 

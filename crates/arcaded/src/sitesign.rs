@@ -1206,9 +1206,16 @@ mod tests {
     fn a_listing_card_counts_only_what_its_signature_holds() {
         let t = crate::sitesvc::tests::setup();
         let k = keys_of(WORDS, t.p, arcade_app::Paths::Shared).unwrap();
-        let mine = psbt::p2pkh(&k.doge.1);
+        // On the arcade's own chain, with the coins in a block: a coin it can't look up is refused before any of this.
+        let mine = psbt::p2pkh(&k.home.1);
         let site = psbt::p2pkh(&[2u8; 33]);
-        let prev = tx_bytes(&[([1u8; 32], 0, &[])], &[(100_000_000_000, mine.clone()), (200_000_000_000, site.clone())]);
+        let prev = {
+            use crate::sitesvc::tests::{block, p2pkh, tx};
+            let fund = tx(&[(t.spend.txid, 0)], &[(100_000_000_000, mine.clone()), (200_000_000_000, site.clone())], 0);
+            let tip = t.node.chain.tip(t.p.chain_no).unwrap().unwrap();
+            t.node.chain.connect_blocks(t.p, &[block(tip.hash, vec![tx(&[], &[(5000, p2pkh(3))], 4), fund.clone()], 4)]).unwrap();
+            fund.raw.to_vec()
+        };
         let ptxid = arcade_chain::Tx::parse(&prev).unwrap().txid.0;
         let psbt = |outs: &[(u64, Vec<u8>)]| {
             let mut b = b"psbt\xff".to_vec();
@@ -1224,7 +1231,7 @@ mod tests {
             b
         };
         let pairing = json!({"host": "shop.example", "v": 2, "address": k.doge.2, "home": {"chain": t.p.key, "address": k.home.2}});
-        let card = |b: &[u8], h: u32| psbt_preview(&t.node, &pairing, &req(b, Some(json!([{"inputIndex": 0, "sighashType": h}]))), &DOGECOIN_MAIN);
+        let card = |b: &[u8], h: u32| psbt_preview(&t.node, &pairing, &req(b, Some(json!([{"inputIndex": 0, "sighashType": h}]))), t.p);
         // The site's own output beside the coin, a large one to this wallet further down.
         let b = psbt(&[(99_900_000_000, site.clone()), (199_900_000_000, mine.clone())]);
         let v = card(&b, 0x83).unwrap();
@@ -1238,7 +1245,7 @@ mod tests {
         let b = psbt(&[(150_000_000_000, mine.clone()), (1_000, site.clone())]);
         let v = card(&b, 0x83).unwrap();
         assert_eq!((&v["to_you"], &v["caution"]["level"]), (&json!(150_000_000_000u64), &json!("yellow")), "{v}");
-        assert!(v["caution"]["note"].as_str().unwrap().contains("you are sure of 1500 DOGE"), "{v}");
+        assert!(v["caution"]["note"].as_str().unwrap().contains(&format!("you are sure of 1500 {}", crate::explorer::unit(t.p))), "{v}");
         // Not together with another kind of signature, not twice, and not without an output beside it.
         let b = psbt(&[(1_000, mine.clone())]);
         let ps = Psbt::parse(&b).unwrap();
@@ -1250,7 +1257,7 @@ mod tests {
         let cost = psbt(&[(99_900_000_000, site.clone())]);
         let gain = psbt(&[(299_000_000_000, mine.clone())]);
         let one = |b: &[u8]| req(b, Some(json!([{"inputIndex": 0, "sighashType": 1}])));
-        let v = preview(&t.node, &pairing, &json!({"type": "psbts", "psbts": [one(&cost), one(&gain)]})).unwrap();
+        let v = preview(&t.node, &pairing, &json!({"type": "psbts", "key": "home", "psbts": [one(&cost), one(&gain)]})).unwrap();
         assert_eq!((&v["to_you"], &v["alone"]), (&json!(299_000_000_000u64), &json!(100_000_000_000u64)), "{v}");
     }
 
