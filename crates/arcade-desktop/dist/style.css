@@ -846,7 +846,8 @@ details.adv > summary small { font-weight: 400; margin-left: 6px; }
 .insc-view { border-radius: 999px; padding: 6px 14px; }
 .insc-view.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .insc-pad { margin-bottom: 12px; }
-.insc-drop { border: 2px dashed var(--line); border-radius: 12px; padding: 26px 14px; text-align: center; cursor: pointer; }
+.insc-drop { border: 2px dashed var(--line); border-radius: 12px; padding: 26px 14px; text-align: center; cursor: pointer; position: relative; }
+.insc-drop > input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .insc-drop.over { border-color: var(--accent); }
 .insc-hint { color: var(--muted); font-size: 13px; }
 .insc-files { display: grid; gap: 8px; margin-top: 10px; }

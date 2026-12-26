@@ -643,14 +643,19 @@ const INSC = (() => {
       h("button", { class: "insc-x", title: "Remove", onclick: () => { hs.files = hs.files.filter((x) => x !== f); drawHelper(); } }, "×"));
   }
 
+  // WebKitGTK (the Linux window) gives a page's own drop handler no files, but a file input takes them: there the input
+  // lies over the drop place, unseen, and takes the drop and the click itself.
+  const INPUT_DROPS = /AppleWebKit/.test(navigator.userAgent) && /Linux/.test(navigator.userAgent) && !/Chrome|Android/.test(navigator.userAgent);
+  const dropPlace = (input, take) => ({ class: "insc-drop", onclick: (e) => { if (e.target !== input) input.click(); },
+    ondragover: (e) => { if (!INPUT_DROPS) e.preventDefault(); e.currentTarget.classList.add("over"); }, ondragleave: (e) => e.currentTarget.classList.remove("over"),
+    ondrop: (e) => { e.currentTarget.classList.remove("over"); if (INPUT_DROPS) return; e.preventDefault(); take(e.dataTransfer); } });
+
   function fileFlow() {
-    const fileIn = h("input", { type: "file", multiple: true, hidden: true, onchange: (e) => helpAdd(e.target.files) });
-    const drop = h("div", { class: "insc-drop", tabindex: "0", role: "button", onclick: () => fileIn.click(),
-      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileIn.click(); } },
-      ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); }, ondragleave: () => drop.classList.remove("over"),
-      ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); helpAdd(e.dataTransfer.files); } },
+    const fileIn = h("input", { type: "file", multiple: true, hidden: !INPUT_DROPS, tabindex: "-1", onchange: (e) => helpAdd(e.target.files) });
+    const drop = h("div", { ...dropPlace(fileIn, (d) => helpAdd(d.files)), tabindex: "0", role: "button",
+      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileIn.click(); } } },
       h("strong", {}, "1. Drop your files here"), " or click to choose them", h("br"),
-      h("span", { class: "insc-hint" }, `Up to ${maxFor(st.chain).toLocaleString()} bytes a file. Each is looked up on ${pickedName()} by its bytes before anything is paid.`));
+      h("span", { class: "insc-hint" }, `Up to ${maxFor(st.chain).toLocaleString()} bytes a file. Each is looked up on ${pickedName()} by its bytes before anything is paid.`), fileIn);
     hs.files = byFive(hs.files);
     const gaps = numberGaps(hs.files.filter((f) => !f.dup));
     const done = hs.files.filter((f) => f.state === "done" && !f.dup);
@@ -658,7 +663,7 @@ const INSC = (() => {
     const saved = reused.reduce((a, f) => a + f.bytes.length, 0);
     const sizes = hs.files.filter((f) => f.dims).map((f) => f.dims.join("x"));
     const sameSize = sizes.length >= 4 && sizes.every((s) => s === sizes[0]);
-    const parts = [h("div", { class: "card insc-pad" }, drop, fileIn,
+    const parts = [h("div", { class: "card insc-pad" }, drop,
       gaps ? h("p", { class: gaps.ok ? "insc-hint" : "note warn" }, gaps.ok ? `Numbered files go out in number order, ${gaps.range}; any others after them, in the order shown (↑ ↓ to move them).` : gaps.why) : "",
       h("div", { class: "insc-files" }, ...hs.files.map(fileRow)))];
     if (sameSize) parts.push(h("p", { class: "note" }, h("strong", {}, `These ${sizes.length} pictures are all ${sizes[0]}: `),
@@ -1209,16 +1214,14 @@ const INSC = (() => {
         field("Name (optional)", nrow, "Without a name it is used by its deploy id; with one, people find it by name.")) : field("Name", nrow),
       nsay));
     // 2. Files.
-    const dirIn = h("input", { type: "file", multiple: true, hidden: true, webkitdirectory: true, onchange: (e) => addSiteFiles(Array.from(e.target.files).map((f) => ({ f, path: f.webkitRelativePath || f.name }))) });
-    const drop = h("div", { class: "insc-drop", tabindex: "0", role: "button", onclick: () => dirIn.click(),
-      ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); }, ondragleave: () => drop.classList.remove("over"),
-      ondrop: async (e) => {
-        e.preventDefault(); drop.classList.remove("over");
-        const out = [];
-        for (const it of Array.from(e.dataTransfer.items || [])) { const en = it.webkitGetAsEntry && it.webkitGetAsEntry(); if (en) await readEntry(en, "", out); }
+    const dirIn = h("input", { type: "file", multiple: true, hidden: !INPUT_DROPS, tabindex: "-1", webkitdirectory: true, onchange: (e) => addSiteFiles(Array.from(e.target.files).map((f) => ({ f, path: f.webkitRelativePath || f.name }))) });
+    const drop = h("div", { ...dropPlace(dirIn, async (d) => {
+        // (All of them before waiting: a drop's list is the event's.)
+        const out = [], all = Array.from(d.items || []).map((it) => it.webkitGetAsEntry && it.webkitGetAsEntry());
+        for (const en of all) if (en) await readEntry(en, "", out);
         addSiteFiles(out);
-      } }, h("strong", {}, "2. Drop the folder here"), " or click to choose it", h("br"),
-      h("span", { class: "insc-hint" }, "Pages link to each other by relative paths. Every file is looked up by its bytes: what's already on chain is used, not inscribed again."));
+      }), tabindex: "0", role: "button" }, h("strong", {}, "2. Drop the folder here"), " or click to choose it", h("br"),
+      h("span", { class: "insc-hint" }, "Pages link to each other by relative paths. Every file is looked up by its bytes: what's already on chain is used, not inscribed again."), dirIn);
     const done = site.files.filter((x) => x.state === "done");
     const fresh = done.filter((x) => !x.found), reused = done.filter((x) => x.found);
     // 2. The files: a folder dropped, or (a website) one already on chain, linked by its id.
@@ -1235,7 +1238,7 @@ const INSC = (() => {
       ls?.checking ? h("p", { class: "insc-hint" }, "Looking it up…") : "",
       ls?.bad ? h("p", { class: "red" }, ls.bad) : "",
       ls?.ok ? h("p", { class: "green" }, `Inscription #${ls.n} · HTML · ${kb(ls.size)} · held by ${ls.mine ? "this wallet" : (ls.tag ? "@" + ls.tag : ls.owner)}. The name opens it at /index.html.`) : ""));
-    else parts.push(h("div", { class: "card insc-pad" }, head2, drop, dirIn,
+    else parts.push(h("div", { class: "card insc-pad" }, head2, drop,
       site.files.length ? h("table", { class: "insc-cost insc-map" }, ...site.files.sort((a, b) => a.path.localeCompare(b.path)).map((x) => h("tr", {},
         h("td", {}, h("code", {}, (lib && site.version ? `/${site.version}` : "") + x.path)),
         h("td", {}, x.state !== "done" ? "looking it up…" : x.found ? h("span", { class: "green" }, "on chain, used by id (the cost check can inscribe it again)") : `new · ${kb(x.bytes.length)}`),

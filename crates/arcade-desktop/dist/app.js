@@ -22,10 +22,12 @@ document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click
   refresh();
 }));
 
-// A file dropped beside a place that takes files does nothing: the webview would open it in place of this page.
-for (const ev of ["dragover", "drop"]) window.addEventListener(ev, (e) => {
-  if (e.defaultPrevented || !e.dataTransfer?.types.includes("Files") || e.target.closest?.("input[type=file]")) return;
-  e.preventDefault(); e.dataTransfer.dropEffect = "none";
+// A file or a link dropped beside a place that takes it does nothing: the webview would open it in place of this page.
+// (WebKitGTK lists a file only as "text/uri-list", as it does a link.)
+for (const ev of ["dragenter", "dragover", "drop"]) window.addEventListener(ev, (e) => {
+  const has = (t) => !!e.dataTransfer?.types.includes(t), on = (q) => !!e.target.closest?.(q);
+  if (e.defaultPrevented || !(has("Files") || has("text/uri-list")) || on("input[type=file]") || (!has("Files") && on("input, textarea"))) return;
+  e.preventDefault();   // (no dropEffect "none": WebKit then takes the drop as not handled here, and opens it)
 });
 
 let state = { wallet: false, keys: [], claims: [] };
