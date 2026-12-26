@@ -396,6 +396,10 @@ struct Peer {
     /// `ignored_until` (as coin nodes ban a peer that sends bad blocks).
     strikes: VecDeque<Instant>,
     ignored_until: Option<Instant>,
+    /// Its last frame's rules schedule lacked this arcade's newest version (an older release). The blocks it writes
+    /// past that height break the rules here, and it is ignored for them; once its schedule has the version (it was
+    /// updated), that is over at once ([`rules_caught_up`]): it must be heard to leave its own branch for this chain.
+    old_rules: bool,
     /// The height its last tip frame named, and when (its word only: what `chains.status` and `status chain=` show
     /// as the best height peers know of, never used to judge a block).
     told_height: Option<(u64, Instant)>,
@@ -2439,6 +2443,15 @@ pub fn update_needed() -> Option<String> {
     UPDATE.lock().unwrap().map(|(v, h)| format!("arcades on the mesh follow ARCADE rules version {v} from block {h}; this arcade knows up to version {}: update it before block {h}, or it stops there", params::RULES_KNOWN))
 }
 
+/// Whether the arcade that sent a frame with the schedule `told` has just caught up with this arcade's rules: `old`
+/// (kept for it) says its last frame lacked our newest version, and this one has it, at our height.
+fn rules_caught_up(old: &mut bool, ours: &[(u32, u64)], told: &Value) -> bool {
+    let Some(newest) = ours.iter().max_by_key(|(v, _)| *v) else { return false };
+    let has = told.as_array().is_some_and(|a| a.iter().any(|r| r[0].as_u64() == Some(newest.0 as u64) && r[1].as_u64() == Some(newest.1)));
+    let was = std::mem::replace(old, !has);
+    was && has
+}
+
 /// The protocol and rules schedule a frame carries: false when its sender is too old to take ARCADE frames from.
 fn speaks(peer: &str, head: &Value) -> bool {
     let pv = head["pv"].as_u64().unwrap_or(0) as u32;
@@ -2688,8 +2701,17 @@ pub fn on_frame(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError
     if f.head["g"] != svc.genesis_hex.as_str() || !speaks(&link.peer_id, &f.head) {
         return Ok(());
     }
-    if svc.peers.lock().unwrap().get(&link.peer_id).and_then(|p| p.ignored_until).is_some_and(|t| Instant::now() < t) {
-        return Ok(());
+    {
+        let mut peers = svc.peers.lock().unwrap();
+        let p = peers.entry(link.peer_id.clone()).or_default();
+        if rules_caught_up(&mut p.old_rules, svc.net.rules, &f.head["rules"]) && (p.ignored_until.take().is_some() || !p.strikes.is_empty()) {
+            p.strikes.clear();
+            p.refused = None;
+            eprintln!("arc: {} follows this arcade's rules now (it was updated): heard again", &link.peer_id[..link.peer_id.len().min(12)]);
+        }
+        if p.ignored_until.is_some_and(|t| Instant::now() < t) {
+            return Ok(());
+        }
     }
     match f.head["op"].as_str().unwrap_or("") {
         "tip" => {
@@ -4783,6 +4805,22 @@ mod tests {
         for e in [ChainError::Draw, ChainError::Weight, ChainError::TimeProof, ChainError::RulesVersion, ChainError::Difficulty] {
             assert!(broke_rules(&e), "{e}");
         }
+    }
+
+    /// An arcade ignored for the blocks it wrote under older rules is heard again the moment its schedule has this
+    /// arcade's newest version; one that had it all along gets nothing lifted.
+    #[test]
+    fn an_updated_arcade_is_heard_again() {
+        let ours = [(3u32, 0u64), (12, 100), (14, 200)];
+        let (old, new) = (json!([[3, 0], [12, 100]]), json!([[3, 0], [14, 200]]));
+        let mut was = false;
+        assert!(!rules_caught_up(&mut was, &ours, &old) && was, "an older release: marked");
+        assert!(!rules_caught_up(&mut was, &ours, &old) && was);
+        assert!(rules_caught_up(&mut was, &ours, &new) && !was, "updated: once");
+        assert!(!rules_caught_up(&mut was, &ours, &new) && !was, "nothing more to lift");
+        let mut other = false;
+        assert!(!rules_caught_up(&mut other, &ours, &json!([[3, 0], [14, 300]])) && other, "the version at another height is not ours");
+        assert!(!rules_caught_up(&mut other, &ours, &Value::Null) && other);
     }
 
     #[test]
