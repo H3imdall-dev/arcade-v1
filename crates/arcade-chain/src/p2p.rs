@@ -11,7 +11,7 @@ use crate::header::Header;
 use crate::params::ChainParams;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 pub const MSG_TX: u32 = 1;
@@ -79,6 +79,46 @@ pub fn read_message_capped(r: &mut impl Read, magic: [u8; 4], block_max: usize) 
         return Err(P2pError::BadChecksum(command));
     }
     Ok(Message { command, payload })
+}
+
+/// A message may take this long from its first byte, and more for its size: a second for each SLOWEST bytes, up to
+/// MESSAGE_MOST in all. SLOWEST is 64 kbit/s, under any link a chain can be followed over; at it, 9 MB come in within
+/// MESSAGE_MOST, over twice the 4 MB a block of the largest chains may have.
+const MESSAGE_GRACE: Duration = Duration::from_secs(60);
+const SLOWEST: u64 = 8 * 1024;
+const MESSAGE_MOST: Duration = Duration::from_secs(1200);
+/// The handshake as a whole, from the peer's first byte.
+const HANDSHAKE_MOST: Duration = Duration::from_secs(60);
+/// A peer from which only pings come is quiet: said as a read timeout after this long.
+const ONLY_PINGS: Duration = Duration::from_secs(120);
+
+/// Reads one message, given up on when it comes in too slowly (each read's own timeout only sees a peer that sends
+/// nothing at all).
+struct Paced<R> {
+    r: R,
+    began: Option<Instant>,
+    got: u64,
+    grace: Duration,
+    most: Duration,
+}
+
+impl<R: Read> Paced<R> {
+    fn new(r: R, grace: Duration, most: Duration) -> Self {
+        Paced { r, began: None, got: 0, grace, most }
+    }
+}
+
+impl<R: Read> Read for Paced<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.r.read(buf)?;
+        self.got += n as u64;
+        let began = *self.began.get_or_insert_with(Instant::now);
+        if began.elapsed() > (self.grace + Duration::from_secs(self.got / SLOWEST)).min(self.most) {
+            // (Not a timeout: the stream is in the middle of a message, so the peer is of no further use.)
+            return Err(std::io::Error::other("the peer sends too slowly"));
+        }
+        Ok(n)
+    }
 }
 
 fn net_addr(out: &mut Vec<u8>, addr: Option<SocketAddr>) {
@@ -249,8 +289,9 @@ impl Peer {
 
         let mut version = None;
         let mut got_verack = false;
+        let mut from = Paced::new(stream.try_clone()?, HANDSHAKE_MOST, HANDSHAKE_MOST);
         while version.is_none() || !got_verack {
-            let m = read_message(&mut stream, magic)?;
+            let m = read_message(&mut from, magic)?;
             match m.command.as_str() {
                 "version" => {
                     version = Some(parse_version(&m.payload)?);
@@ -275,8 +316,9 @@ impl Peer {
 
     /// Next message, answering pings transparently.
     pub fn recv(&mut self) -> Result<Message> {
+        let began = Instant::now();
         loop {
-            let m = match read_message_capped(&mut self.stream, self.magic, self.block_max) {
+            let m = match read_message_capped(&mut Paced::new(&mut self.stream, MESSAGE_GRACE, MESSAGE_MOST), self.magic, self.block_max) {
                 Ok(m) => m,
                 Err(e) => {
                     // Whatever went wrong, the stream is out of step now (or gone).
@@ -292,6 +334,9 @@ impl Peer {
             }
             if m.command == "ping" {
                 self.send("pong", &m.payload)?;
+                if began.elapsed() > ONLY_PINGS {
+                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+                }
                 continue;
             }
             return Ok(m);
@@ -471,6 +516,45 @@ mod tests {
         assert!(matches!(read_message_capped(&mut &head[..], BITCOIN_MAIN.magic, max), Err(P2pError::Io(_))));
         // Chains whose limits aren't exact keep the message limit.
         assert_eq!(crate::params::LITECOIN_MAIN.max_block_bytes(), MAX_MESSAGE);
+    }
+
+    /// Hands out `step` bytes at a time, each after `wait`.
+    struct Drip {
+        left: Vec<u8>,
+        step: usize,
+        wait: Duration,
+    }
+
+    impl Read for Drip {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.wait);
+            let n = self.step.min(buf.len()).min(self.left.len());
+            buf[..n].copy_from_slice(&self.left[..n]);
+            self.left.drain(..n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_message_that_comes_in_too_slowly_is_given_up_on() {
+        let magic = PEPECOIN_TEST.magic;
+        let ms = Duration::from_millis;
+        let read = |size: usize, step: usize, wait: Duration, grace: Duration, most: Duration| {
+            let left = encode_message(magic, "block", &vec![7; size]);
+            read_message(&mut Paced::new(Drip { left, step, wait }, grace, most), magic)
+        };
+        // A few bytes at a time: ended soon after the grace, and not as a timeout.
+        let t = Instant::now();
+        let e = read(1000, 1, ms(10), ms(100), Duration::from_secs(60)).unwrap_err();
+        assert!(matches!(&e, P2pError::Io(x) if x.kind() == std::io::ErrorKind::Other), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // Past the grace, but at a pace a slow line has: taken whole.
+        assert_eq!(read(40_000, 4096, ms(100), ms(200), Duration::from_secs(60)).unwrap().payload.len(), 40_000);
+        // Over the most a message may take in all.
+        assert!(read(40_000, 4096, ms(100), ms(200), ms(500)).is_err());
+        // The largest blocks fit at the slowest pace taken.
+        let at_slowest = MESSAGE_GRACE + Duration::from_secs(crate::params::BITCOIN_MAIN.max_block_bytes() as u64 / SLOWEST);
+        assert!(at_slowest < MESSAGE_MOST, "{at_slowest:?}");
     }
 
     /// A peer on loopback that answers the handshake, then sends `blocks` after the first

@@ -649,6 +649,10 @@ fn on_sub(node: &Node, st: &mut St, from: &str, h: &Value) {
     if rooms.len() > MAX_ROOMS || rooms.iter().any(|r| r.as_str().is_none_or(|s| s.len() != 16)) {
         return;
     }
+    // (Passed on whole, as signed: beside its rooms it has under 400 bytes.)
+    if h.to_string().len() > rooms.len() * 19 + 1024 {
+        return;
+    }
     let origin = h["o"].as_str().unwrap_or("").to_string();
     if origin == my_id(node) || !verify(h, b"") {
         return;

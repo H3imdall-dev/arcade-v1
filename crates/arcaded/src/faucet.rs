@@ -42,7 +42,7 @@ const SENT_KEPT: usize = 8;
 /// neither kept nor passed on (records are signed, but node keys cost nothing to make). An ask
 /// is kept only while fresh and only up to ASK_BYTES (a real one is a few hundred bytes).
 const MAX_ASKERS: usize = 5_000;
-const ASK_BYTES: usize = 1024;
+pub(crate) const ASK_BYTES: usize = 1024;
 
 /// Still within ASK_DAYS of `now`.
 fn ask_fresh(at: u64, now: u64) -> bool {
@@ -144,7 +144,7 @@ pub fn on_welcome(node: &Node, head: &Value) {
     let me = node.id_hex();
     let Some(recs) = head["recs"].as_array() else { return };
     for r in recs {
-        if !arcade_mesh::welcome::verify(r) {
+        if r.to_string().len() > ASK_BYTES || !arcade_mesh::welcome::verify(r) {
             continue;
         }
         match r["k"].as_str() {
@@ -152,7 +152,7 @@ pub fn on_welcome(node: &Node, head: &Value) {
                 if let Some(a) = r["a"].as_str() {
                     let now = arcade_app::now();
                     let fresh = r["at"].as_u64().is_some_and(|t| ask_fresh(t, now));
-                    if !fresh || r.to_string().len() > ASK_BYTES {
+                    if !fresh {
                         continue;
                     }
                     let newer = {

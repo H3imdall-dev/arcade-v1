@@ -276,7 +276,7 @@ pub fn checkpoint(node: &std::sync::Arc<Node>, p: &'static ChainParams, tip: u32
         }
     };
     let Some(want) = asked else { return };
-    let fams: Vec<String> = fams.into_iter().filter(|f| want.is_empty() || want.contains(f)).collect();
+    let fams: Vec<String> = fams.into_iter().filter(|f| want.contains(f)).collect();
     {
         let mut last = LAST.get_or_init(Default::default).lock().unwrap();
         if last.get(p.net) == Some(&tip) {
@@ -345,6 +345,10 @@ pub fn set_serve(node: &Node, key: &str, on: bool) -> Result<Value, String> {
 /// Another arcade asks for copies of `net` at height `h` (a few blocks ahead of the tip):
 /// they are made when this arcade's follower reaches it (checkpoint()).
 pub fn request(node: &Node, net: &str, h: u32, fams: std::collections::BTreeSet<String>) -> bool {
+    // No part named (or none this asker may have): nothing is asked for.
+    if fams.is_empty() {
+        return false;
+    }
     let Some(p) = arcade_chain::params::by_net(net) else { return false };
     if node.chain_params(p.key).is_none() || !serve_on(node, net) {
         return false;
@@ -549,6 +553,14 @@ mod tests {
         }
         remove_copy(&home, &copy);
         assert!(kept.exists() && !copy.exists());
+    }
+
+    #[test]
+    fn a_request_naming_no_part_asks_for_nothing() {
+        let t = crate::sitesvc::tests::setup();
+        let next = t.node.chain.tip(t.p.chain_no).unwrap().unwrap().height + 1;
+        assert!(!request(&t.node, t.p.net, next, Default::default()));
+        assert!(!requests().contains_key(t.p.net));
     }
 
     #[test]

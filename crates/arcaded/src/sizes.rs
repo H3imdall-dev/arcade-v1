@@ -160,8 +160,42 @@ pub fn on_sz(node: &Node, from: &str, h: &Value) {
             .unwrap_or_default();
         clean.insert(k.clone(), json!({"h": v["h"].as_u64().unwrap_or(0), "at": v["at"].as_u64().unwrap_or(0), "groups": groups}));
     }
-    node.mesh_sizes.lock().unwrap().insert(from.to_string(), (arcade_app::now(), Value::Object(clean)));
-    save(node);
+    let linked = crate::shares::linked_ids(node);
+    keep(&mut node.mesh_sizes.lock().unwrap(), from, Value::Object(clean), &linked, arcade_app::now());
+    // Written now and then only: every linked arcade says its sizes again at each link-up and every hour.
+    static WRITTEN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let due = write_due(&mut WRITTEN.lock().unwrap(), std::time::Instant::now());
+    if due {
+        save(node);
+    }
+}
+
+/// Other arcades' reports kept at most, and for how long after the last one ([`for_chain`] counts none older).
+const REPORTS_MAX: usize = 512;
+const REPORT_KEEP: u64 = 30 * 86400;
+/// The kept reports are written at most this often.
+const WRITE_EVERY: Duration = Duration::from_secs(600);
+
+fn write_due(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    let due = last.is_none_or(|t| now.duration_since(t) >= WRITE_EVERY);
+    if due {
+        *last = Some(now);
+    }
+    due
+}
+
+/// Keep `from`'s report. Past REPORTS_MAX the oldest of an arcade not linked now goes, then the oldest.
+fn keep(all: &mut BTreeMap<String, (u64, Value)>, from: &str, report: Value, linked: &[String], now: u64) {
+    all.insert(from.to_string(), (now, report));
+    trim(all, linked, now);
+}
+
+fn trim(all: &mut BTreeMap<String, (u64, Value)>, linked: &[String], now: u64) {
+    all.retain(|_, (t, _)| t.saturating_add(REPORT_KEEP) >= now);
+    while all.len() > REPORTS_MAX {
+        let Some(k) = all.iter().min_by_key(|(id, (t, _))| (linked.contains(id), *t)).map(|(id, _)| id.clone()) else { break };
+        all.remove(&k);
+    }
 }
 
 /// The groups that are the chain itself (what `modes.full` adds up): the rest are its indexes.
@@ -214,6 +248,7 @@ pub fn load(node: &Node) {
         for (k, x) in m {
             ms.insert(k.clone(), (x[0].as_u64().unwrap_or(0), x[1].clone()));
         }
+        trim(&mut ms, &[], arcade_app::now());
     }
 }
 
@@ -230,7 +265,7 @@ fn median(mut v: Vec<u64>) -> Option<u64> {
 pub fn for_chain(node: &Node, key: &str) -> Value {
     // Sizes travel under the mesh name.
     let key = arcade_chain::params::by_key(key).map(|p| p.net).unwrap_or(key);
-    let cutoff = arcade_app::now().saturating_sub(30 * 86400);
+    let cutoff = arcade_app::now().saturating_sub(REPORT_KEEP);
     let mut reports: Vec<(String, Value)> = Vec::new();
     let mine = node.my_sizes.lock().unwrap().get(key).cloned();
     let counting = mine.is_none() && crate::chains::find_net(key).is_some_and(|p| crate::chains::kept(node, p));
@@ -293,4 +328,51 @@ fn catching_up(node: &Node) -> bool {
     // (2026-12-01) a measure of Dogecoin's 310 GB file, started 15 minutes after a restart, kept
     // the spinning disk 98% busy with ~220 small reads a second under the ord pass.
     chains.iter().any(|p| node.far_behind(p) || node.chain.addresses_pending(p.chain_no).unwrap_or(false) || crate::drivepace::bulk_on_drive(node, p.chain_no).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_are_capped_and_expire() {
+        let now = 100 * 86400;
+        let linked = vec!["linked".to_string()];
+        let mut all = BTreeMap::new();
+        keep(&mut all, "linked", json!({}), &linked, now);
+        keep(&mut all, "gone", json!({}), &linked, now - REPORT_KEEP - 1);
+        for i in 0..REPORTS_MAX as u64 + 10 {
+            keep(&mut all, &format!("a{i:04}"), json!({}), &linked, now + i);
+        }
+        assert_eq!(all.len(), REPORTS_MAX);
+        assert!(all.contains_key("linked"), "an arcade linked now stays, though its report is the oldest");
+        assert!(!all.contains_key("a0000") && all.contains_key(&format!("a{:04}", REPORTS_MAX + 9)));
+        // Said again: its place is taken anew, nobody else goes.
+        keep(&mut all, "a0100", json!({"x": 1}), &linked, now + 9999);
+        assert_eq!((all.len(), all["a0100"].0), (REPORTS_MAX, now + 9999));
+        trim(&mut all, &linked, now + 9999 + REPORT_KEEP);
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["a0100"]);
+    }
+
+    #[test]
+    fn reports_are_written_now_and_then() {
+        let t = std::time::Instant::now();
+        let mut last = None;
+        assert!(write_due(&mut last, t));
+        assert!(!write_due(&mut last, t + Duration::from_secs(1)));
+        assert!(!write_due(&mut last, t + WRITE_EVERY - Duration::from_secs(1)));
+        assert!(write_due(&mut last, t + WRITE_EVERY));
+        assert!(!write_due(&mut last, t + WRITE_EVERY + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_report_is_kept_in_memory_at_once() {
+        let t = crate::sitesvc::tests::setup();
+        let h = json!({"t": "sz", "v": 1, "chains": {t.p.net: {"h": 7, "at": 1, "groups": {"headers": 11, "other": 5}}}});
+        on_sz(&t.node, "x", &h);
+        on_sz(&t.node, "y", &h);
+        let all = t.node.mesh_sizes.lock().unwrap().clone();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all["y"].1[t.p.net]["groups"], json!({"headers": 11}));
+    }
 }
