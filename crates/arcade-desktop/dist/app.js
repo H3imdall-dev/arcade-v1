@@ -22,6 +22,12 @@ document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click
   refresh();
 }));
 
+// A file dropped beside a place that takes files does nothing: the webview would open it in place of this page.
+for (const ev of ["dragover", "drop"]) window.addEventListener(ev, (e) => {
+  if (e.defaultPrevented || !e.dataTransfer?.types.includes("Files") || e.target.closest?.("input[type=file]")) return;
+  e.preventDefault(); e.dataTransfer.dropEffect = "none";
+});
+
 let state = { wallet: false, keys: [], claims: [] };
 
 async function refreshHome() {
@@ -2060,9 +2066,9 @@ async function aidSites() {
 // which name their keys themselves; it is never put in this picker.
 function aidOpen() {
   $("aid-slot").append($("aid-panel"));
-  $("aid-modal").hidden = false; aidSites();
+  $("aid-modal").hidden = false; document.documentElement.classList.add("aid-up"); aidSites();
 }
-function aidClose() { aidCamStop(); aidScreenStop(); $("aid-home").append($("aid-panel")); $("aid-modal").hidden = true; }
+function aidClose() { aidCamStop(); aidScreenStop(); $("aid-home").append($("aid-panel")); $("aid-modal").hidden = true; document.documentElement.classList.remove("aid-up"); }
 $("w-aid-open").addEventListener("click", () => { askNotePermission(); aidOpen(); });
 $("aid-close").addEventListener("click", aidClose);
 $("aid-modal").addEventListener("click", (e) => { if (e.target === $("aid-modal")) aidClose(); });

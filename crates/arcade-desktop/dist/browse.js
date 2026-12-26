@@ -155,7 +155,8 @@
   function keys(e) {
     // (In the browser layout rs.js has these keys, for every tab of the window: never both.)
     if (e.defaultPrevented || !root.classList.contains("on") || document.documentElement.classList.contains("rs")) return;
-    const k = e.key.toLowerCase(), c = e.ctrlKey || e.metaKey;
+    // (e.code: Linux gives Shift+Tab the key "Unidentified".)
+    const k = e.code === "Tab" ? "tab" : e.key.toLowerCase(), c = e.ctrlKey || e.metaKey;
     const stop = (fn) => { e.preventDefault(); fn(); };
     if (c && e.shiftKey && k === "n") return stop(() => newTab(true));
     if (c && !e.shiftKey && k === "t") return stop(() => newTab(false));

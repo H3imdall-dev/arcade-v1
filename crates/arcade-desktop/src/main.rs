@@ -484,6 +484,15 @@ mod tests {
     }
 
     #[test]
+    fn the_main_window_takes_drops_itself() {
+        // Tabs are reordered and files dropped on Inscribe by the page's own drag and drop, which tauri's handler would
+        // take on Windows and Mac.
+        let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let main = conf["app"]["windows"].as_array().unwrap().iter().find(|w| w["label"] == "main").unwrap();
+        assert_eq!(main["dragDropEnabled"], false);
+    }
+
+    #[test]
     fn app_windows_ask_only_their_doors() {
         // Every command the app window's scripts send is one of its doors.
         let scripts = [include_str!("../dist/appwindow.js"), include_str!("../dist/trade.js"), include_str!("../dist/media.js")];

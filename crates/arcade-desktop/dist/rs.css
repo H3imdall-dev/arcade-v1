@@ -25,11 +25,11 @@ html.rs ::-webkit-scrollbar-track { background: transparent; }
 
 /* ---- the frame: tab strip, toolbar, bookmarks bar ---- */
 #rs-frame { display: none; }
-html.rs #rs-frame { display: block; position: fixed; left: 0; right: 0; top: 0; z-index: 30; background: var(--panel); border-bottom: 1px solid var(--line); user-select: none; }
+html.rs #rs-frame { display: block; position: fixed; left: 0; right: 0; top: 0; z-index: 30; background: var(--panel); border-bottom: 1px solid var(--line); -webkit-user-select: none; user-select: none; }
 #rs-strip { display: flex; align-items: flex-end; height: 40px; padding: 6px 8px 0; gap: 3px; background: var(--bg); }
 #rs-logo { width: 28px; height: 28px; flex: none; align-self: center; margin: 0 8px 0 2px; -webkit-user-drag: none; filter: drop-shadow(0 0 8px #ffc42e33); }
 #rs-tabs { display: flex; gap: 3px; min-width: 0; flex: 0 1 auto; overflow: hidden; }
-.rs-tab { position: relative; display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 6px 0 11px; min-width: 56px; max-width: 210px; flex: 1 1 210px;
+.rs-tab { position: relative; display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 6px 0 11px; width: 210px; min-width: 56px; flex: 0 1 auto;
   border-radius: 9px 9px 0 0; color: var(--muted); cursor: default; font-size: 13px; }
 .rs-tab:hover { background: var(--panel-2); color: var(--ink); }
 .rs-tab.on { background: var(--panel); color: var(--ink); }
@@ -77,7 +77,7 @@ html.rs.w3 #rs-addr:focus-within { border-color: #ffc42e; }
 #rs-lock.arc { color: var(--accent); }
 #rs-lock .tr { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--trust-grey); }
 #rs-lock .tr.green { background: var(--trust-green); } #rs-lock .tr.yellow { background: var(--trust-yellow); } #rs-lock .tr.red { background: var(--trust-red); }
-#rs-url { flex: 1; background: none; border: 0; outline: none; min-width: 0; color: var(--ink); font: inherit; font-size: 14px; user-select: text; }
+#rs-url { flex: 1; background: none; border: 0; outline: none; min-width: 0; color: var(--ink); font: inherit; font-size: 14px; -webkit-user-select: text; user-select: text; }
 #rs-url::placeholder { color: var(--faint); }
 #rs-conn { font-size: 11px; padding: 4px 10px 4px 22px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); position: relative; white-space: nowrap; flex: none; }
 #rs-conn::before { content: ""; position: absolute; left: 9px; top: 50%; width: 8px; height: 8px; margin-top: -4px; border-radius: 50%; background: var(--muted); animation: rs-pulse 1s infinite alternate; }
@@ -140,7 +140,7 @@ html.rs main > section#wallet.rs-drawer.rs-shown { padding-top: 72px; }
 /* Pane heads, in split view. */
 .rs-ph { display: none; }
 html.rs.split .rs-ph { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 6px 0 12px; background: var(--panel); border-radius: 10px 10px 0 0;
-  border-top: 2px solid transparent; font-size: 12.5px; color: var(--muted); min-width: 0; user-select: none; }
+  border-top: 2px solid transparent; font-size: 12.5px; color: var(--muted); min-width: 0; -webkit-user-select: none; user-select: none; }
 html.rs.split .rs-ph.on { border-top-color: var(--accent); color: var(--ink); }
 .rs-ph .rs-ic { color: var(--accent); font-weight: 700; font-size: 11px; }
 .rs-ph .rs-t { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -240,8 +240,9 @@ html.rs .toast.ok { border-left-color: var(--rs-green); }
 html.rs section#wallet.rs-drawer .wl-tabs { flex-wrap: wrap; gap: 2px 0; }
 html.rs section#wallet.rs-drawer .wl-tabs button { padding: 8px 10px; white-space: nowrap; }
 
-/* The ARCADE ID window (a sign request) covers the frame and the wallet panel's bar, as it covers V1's header. */
-html.rs:has(#aid-modal:not([hidden])) body > main { z-index: 60; }
+/* The ARCADE ID window (a sign request) covers the frame and the wallet panel's bar, as it covers V1's header. (A class, set by app.js:
+   an older Mac's webview has no :has().) */
+html.rs.aid-up body > main { z-index: 60; }
 /* A mark on ≡ (something new on a screen with no tab open) and on the Wallet button (a sign request waits). */
 #rs-menubtn, #rs-wallet { position: relative; }
 #rs-menubtn.mark::after, #rs-wallet.mark::after { content: ""; position: absolute; top: 3px; right: 3px; width: 8px; height: 8px; border-radius: 50%; background: var(--rs-red); }
