@@ -1298,3 +1298,13 @@ body[data-termdock] #theme-frame { position: fixed; top: 0; left: 0; right: 0; h
 .insc-jfiles > summary { cursor: pointer; color: var(--muted, #9aa); font-size: 13px; }
 .insc-jfiles .insc-frow { gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
 .insc-jfiles .insc-frow code { font-size: 11px; overflow-wrap: anywhere; }
+
+/* Browse: the box while an address opens (as the Arcade Browser draws it): the logo in a turning ring. */
+.b-load { min-height: 60vh; display: grid; place-content: center; justify-items: center; text-align: center; padding: 20px; color: var(--ink); }
+.b-load-ring { position: relative; width: 104px; height: 104px; margin-bottom: 22px; }
+.b-load-ring::before { content: ""; position: absolute; inset: 0; border-radius: 50%; border: 4px solid var(--line); border-top-color: var(--accent); animation: b-load-turn 1s linear infinite; }
+.b-load-ring img { position: absolute; inset: 18px; width: 68px; height: 68px; }
+.b-load b { font-size: 18px; overflow-wrap: anywhere; max-width: 360px; }
+.b-load p { margin: 6px 0 0; color: var(--muted); }
+@keyframes b-load-turn { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .b-load-ring::before { animation-duration: 4s; } }

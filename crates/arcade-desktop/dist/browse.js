@@ -1,6 +1,8 @@
 // Browse tab: on-chain sites by name, as a web browser shows websites. The address bar takes
 //   a name            frog.doge, yours.mesh, x.pepe/about (a page of its site); doge:frog.doge asks one chain only
-//   an inscription    <txid>i<n>, or chain:number (doge:12345)
+//   an inscription    <txid>i<n>, or chain/number (doge/12345)
+// One chain is written before a name or number as the Arcade Browser writes it: doge/frog.doge, doge/12345. (Kept
+// inside, in History and Bookmarks, as chain:name, chain:number; typed either way, and web3://doge/frog.doge too.)
 //   @tag              the Explorer's page for it
 // A name's site is a "mesh" record its holder inscribed (docs/APPCOMPAT.md gap 8, namesites.rs): each page is text,
 // HTML, or an inscription. An inscription page is usually an app: HTML that loads its other parts from /content/<id>
@@ -53,6 +55,15 @@
     return httpBase;
   };
   const IID = /^[0-9a-f]{64}i\d+$/i;
+  // An address as shown: a chain before a name or a number is written with "/" (doge/frog.doge, doge/12345, all/frog.doge).
+  const shown = (a) => (typeof a === "string" ? a.replace(/^([a-z0-9]+):(?=[^/:\s]*\.|\d+$)/i, "$1/") : a);
+  // An address as typed, to the form kept inside: "web3://" dropped; "doge/frog.doge", "doge/12345" to doge:frog.doge, doge:12345.
+  // (A first part with a dot is a name, so frog.doge/about stays a page of frog.doge.)
+  const typed = (a) => {
+    a = String(a || "").trim().replace(/^(arcade|web3):\/\//i, "");
+    const m = a.match(/^([a-z0-9]+)\/(?=[^/\s]*\.|\d+$)(.*)$/i);
+    return m ? `${m[1]}:${m[2]}` : a;
+  };
   const fmtN = (n) => n == null ? "" : Number(n).toLocaleString();
   const shortId = (s) => s && s.length > 20 ? s.slice(0, 10) + "…" + s.slice(-8) : s || "";
   const explorerAt = (page, id, chainKey) => () => openExplorer(page, id, chainKey);
@@ -70,7 +81,7 @@
           // Which chain a name is looked up on: any (the one that has it), all of them (every chain's version), or one.
           h("select", { id: "b-chain", class: "b-chain", title: "Which chain to look the name up on", "aria-label": "Chain" },
             h("option", { value: "" }, "Any chain"), h("option", { value: "all" }, "All chains")),
-          h("input", { id: "b-q", placeholder: "a name (frog.doge), an inscription id, chain:number…", autocomplete: "off", spellcheck: "false", "aria-label": "Address" }),
+          h("input", { id: "b-q", placeholder: "a name (frog.doge, doge/frog.doge), an inscription id, chain/number…", autocomplete: "off", spellcheck: "false", "aria-label": "Address" }),
           h("button", { class: "primary", type: "submit" }, "Go")),
         h("span", { id: "b-trust", class: "b-trust", title: "" }),
         btn("b-mark", "☆", "Bookmark this"), btn("b-win", "↗", "Open the page in its own window"), btn("b-side", "ⓘ", "Show or hide the details"),
@@ -84,9 +95,9 @@
     $("b-chain").addEventListener("change", () => {
       // Drop every chain prefix already there ("dgbtest:wjk:" too), so a pick replaces the old one, never adds to it.
       let rest = $("b-q").value.trim(), m;
-      while ((m = rest.match(/^([a-z0-9]+):/i)) && (m[1].toLowerCase() === "all" || chainNames[m[1].toLowerCase()])) rest = rest.slice(m[0].length);
+      while ((m = rest.match(/^([a-z0-9]+)[:/]/i)) && (m[1].toLowerCase() === "all" || chainNames[m[1].toLowerCase()])) rest = rest.slice(m[0].length);
       const pick = $("b-chain").value;
-      $("b-q").value = (pick ? pick + ":" : "") + rest;
+      $("b-q").value = (pick ? pick + "/" : "") + rest;
       if (rest.includes(".") && !IID.test(rest)) go($("b-q").value); else $("b-q").focus();
     });
     chainList();
@@ -124,7 +135,7 @@
   let lastWin = null;
   function paintBar(winPath) {
     lastWin = winPath;
-    $("b-q").value = cur || "";
+    $("b-q").value = shown(cur) || "";
     syncChain();
     $("b-back").disabled = !back.length; $("b-fwd").disabled = !fwd.length;
     $("b-mark").disabled = !cur; $("b-mark").textContent = cur && marks.includes(cur) ? "★" : "☆";
@@ -136,13 +147,13 @@
   }
 
   // ---------- tabs ----------
-  const tabLabel = (a) => !a || a === "home" ? "Home" : a.length > 22 ? a.slice(0, 20) + "…" : a;
+  const tabLabel = (a) => { a = shown(a); return !a || a === "home" ? "Home" : a.length > 22 ? a.slice(0, 20) + "…" : a; };
   function paintTabs() {
     const bar = $("b-tabs");
     if (!bar) return;
     tabs[act].cur = cur;
     bar.replaceChildren(...tabs.map((t, i) => h("span", { class: "b-tab" + (i === act ? " on" : "") + (t.priv ? " priv" : "") },
-      h("button", { class: "b-tab-go", title: (t.priv ? "Private: " : "") + (t.cur || "Home"), onclick: () => useTab(i) }, (t.priv ? "🕶 " : "") + tabLabel(t.cur)),
+      h("button", { class: "b-tab-go", title: (t.priv ? "Private: " : "") + (shown(t.cur) || "Home"), onclick: () => useTab(i) }, (t.priv ? "🕶 " : "") + tabLabel(t.cur)),
       h("button", { class: "b-tab-x", title: "Close the tab", "aria-label": "Close the tab", onclick: () => closeTab(i) }, "×"))),
       h("button", { class: "b-tab-new", title: "New tab", "aria-label": "New tab", onclick: () => newTab(false) }, "+"));
   }
@@ -227,7 +238,7 @@
         h("button", { onclick: () => { if (confirm("Clear all of the history?")) clear(() => false); } }, "Clear all")),
       seen.length ? h("div", { class: "b-hist" }, ...seen.map((x) => h("div", { class: "b-hist-row" },
         h("span", { class: "faint" }, x.at ? new Date(x.at).toLocaleString() : ""),
-        h("span", { class: "link mono", onclick: () => go(x.a) }, x.a), x.t ? h("span", { class: "faint" }, x.t) : "",
+        h("span", { class: "link mono", onclick: () => go(x.a) }, shown(x.a)), x.t ? h("span", { class: "faint" }, x.t) : "",
         h("button", { class: "small", title: "Forget every visit to this site", onclick: () => clear((y) => siteOf(y.a) !== siteOf(x.a)) }, "Forget this site"))))
         : note("Nothing visited yet.")));
   }
@@ -240,7 +251,7 @@
     const groups = ["", ...folders];
     const folderSel = (a) => h("select", { "aria-label": "Folder", onchange: (e) => { setFolder(a, e.target.value); redraw(); } },
       ...groups.map((f) => h("option", { value: f, selected: (meta(a).folder || "") === f }, f || "No folder")));
-    const rowOf = (a) => h("div", { class: "b-hist-row" }, h("span", { class: "link mono", onclick: () => go(a) }, a), folderSel(a),
+    const rowOf = (a) => h("div", { class: "b-hist-row" }, h("span", { class: "link mono", onclick: () => go(a) }, shown(a)), folderSel(a),
       h("button", { class: "small", onclick: () => { marks = marks.filter((m) => m !== a); delete markMeta[a]; keep(); redraw(); } }, "Remove"));
     const sections = groups.map((f) => {
       const list = marks.filter((a) => (meta(a).folder || "") === f);
@@ -423,11 +434,21 @@
 
   // ---------- going somewhere ----------
   function go(addr) {
-    addr = String(addr || "").trim().replace(/^arcade:\/\//i, "");
+    addr = typed(addr);
     if (addr === cur && addr) return show(addr);
     if (cur !== null) back.push(cur);
     fwd.length = 0;
     return show(addr);
+  }
+  // The box shown while an address opens, as the Arcade Browser shows it: the logo in a turning ring, the address, and
+  // what is being done (a name with no chain is looked for on every chain; with one, only that chain's site is loaded).
+  function loader(addr) {
+    const chainOf = (addr || "").match(/^([a-z0-9]+):/i)?.[1]?.toLowerCase();
+    const name = addr && !IID.test(addr) && addr.includes(".");
+    const say = !addr || chainOf === "all" || (name && !chainOf) ? "Searching all chains…" : name ? "Loading site…" : "Loading…";
+    return h("div", { class: "b-load", role: "status" },
+      h("div", { class: "b-load-ring" }, h("img", { src: "rs-logo.png", alt: "" })),
+      h("b", {}, addr ? shown(addr) : "Every site"), h("p", {}, say));
   }
   async function show(addr, quiet) {
     build();
@@ -444,7 +465,7 @@
     const stale = () => my !== seq;
     await closeSite(view);
     if (stale()) return;
-    view.replaceChildren(h("div", { class: "x-empty x-loading" }, addr ? `Opening ${addr}…` : "Loading every site…"));
+    view.replaceChildren(loader(addr));
     info.replaceChildren();
     try {
       let m;
@@ -467,7 +488,7 @@
       }
       else if ((m = addr.match(/^([a-z0-9]+):(.+)$/i)) && m[2].includes(".")) await site(m[2], m[1].toLowerCase(), view, info, stale);
       else if (addr.includes(".")) await site(addr, "", view, info, stale);
-      else view.replaceChildren(note(`"${addr}" isn't an address here. Type a name like frog.doge (or frog.doge/about), an inscription id (…i0), chain:number like doge:12345, or an @tag.`));
+      else view.replaceChildren(note(`"${addr}" isn't an address here. Type a name like frog.doge (or frog.doge/about), an inscription id (…i0), chain/number like doge/12345, or an @tag.`));
     } catch (e) {
       if (!stale()) view.replaceChildren(note(e.message || String(e), "bad"));
     }
