@@ -179,14 +179,14 @@ pub const RULES_V10_HEIGHT: u64 = 15_000;
 pub const RULES_V11_HEIGHT: u64 = 16_700;
 
 /// The testnet height rules version 12 (ord packs on every chain, [`rules_v12`]) starts at (CONSENSUS): set ahead of
-/// the tip, which was 22,028 on 2026-12-23 (about five days of blocks ahead). The release that ships it must be out well
+/// the tip: first 25,000, moved to 24,000 on 2026-12-26 (Martin; the tip was 23,686), in v0.1.246. The release that ships it must be out well
 /// before this height: an arcade that doesn't know version 12 stops at this block. Not next to an epoch's end.
 /// [`TESTNET`]'s schedule reads it; nothing else names the number. Mainnet: not scheduled here (a mainnet that starts
 /// at a later version starts at 12).
-pub const RULES_V12_HEIGHT: u64 = 25_000;
+pub const RULES_V12_HEIGHT: u64 = 24_000;
 
 /// The testnet height rules version 14 (HDPlay's journals listed, [`RULES_HDPLAY`]) starts at (CONSENSUS): with version 12
-/// (Martin 2026-12-25), so a block from here says version 14. An arcade that knows only version 12 (v0.1.244, v0.1.245)
+/// (Martin 2026-12-26), so a block from here says version 14. An arcade that knows only version 12 (v0.1.244, v0.1.245)
 /// stops at this block as an older one does. HDPlay itself starts on Dogecoin about then (arcade_ledger::hdplay::DOGE_FROM).
 pub const RULES_V14_HEIGHT: u64 = RULES_V12_HEIGHT;
 

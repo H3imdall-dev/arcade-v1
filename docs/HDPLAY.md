@@ -89,7 +89,7 @@ Unknown fields are ignored.
 
 | Chain | First block read | An unbuilt game's hold |
 |---|---|---|
-| Dogecoin | 6,518,000 (about 2026-12-28, when ARCADE rules version 14 starts) | 262,800 blocks (about 6 months) |
+| Dogecoin | 6,515,550 (about 2026-12-27, when ARCADE rules version 14 starts) | 262,800 blocks (about 6 months) |
 | regtest | 0 (tests) | 300 blocks (tests) |
 
 ### 1.7 Indexed with the maps, sealed and paid
@@ -102,7 +102,7 @@ Unknown fields are ignored.
 - **Sealed like any other index:** each block's changes to HDPlay's tables are recorded in the same layout as the other
   indexes (index family 15, `hdplay`, beside the maps family). Arcades seal those records, keep them, and are paid for
   keeping them, just as for the maps, names and tokens.
-- **From the rules version that lists it** (14: the testnet from ARCADE block 25,000): before it, arcades seal and keep
+- **From the rules version that lists it** (14: the testnet from ARCADE block 24,000): before it, arcades seal and keep
   HDPlay but aren't paid for it yet. Earn ARCADE says so.
 - **Every keeper has the same bytes:** the records start at HDPlay's first block (section 1.6). Before it, they are
   empty for everyone. An arcade that takes HDPlay up after that block still keeps and serves it, but doesn't seal it.
@@ -199,7 +199,7 @@ same clock. Testing doesn't stop the clock; going live does.
   "name": "DogeCraft",
   "fee_bps": 100, "fee_min": "0.01",
   "pay_to": "DFfG4T1xqjPFh6rNc3wdJhjp4BTTw8rsDN",
-  "saves": {"on": "dogemap", "from": 6518000, "max": 102400},
+  "saves": {"on": "dogemap", "from": 6515550, "max": 102400},
   "test": true,
   "series": {
     "kinds": {

@@ -88,11 +88,11 @@ pub const HIST_MOST: usize = 64;
 /// The format version a deploy must give.
 pub const V: u64 = 1;
 /// Dogecoin: the first block read.
-/// CONSENSUS: about when ARCADE rules version 14 starts (block 25,000, 2026-12-28; Martin 2026-12-25), and ahead of the tip
-/// (6,514,062) in the release that ships it, so every arcade that updates in time reads HDPlay live from this block and its
+/// CONSENSUS: about when ARCADE rules version 14 starts (block 24,000, 2026-12-27; Martin 2026-12-26), and ahead of the tip
+/// (6,514,809) in the release that ships it, so every arcade that updates in time reads HDPlay live from this block and its
 /// journal (family 15) runs from here. (v0.1.244 and v0.1.245 named 6,520,000 and read ops unsigned: their rows were
 /// maps.hdplay.v1, not read any more.)
-pub const DOGE_FROM: u32 = 6_518_000;
+pub const DOGE_FROM: u32 = 6_515_550;
 /// A game nothing is built on lapses this many blocks after its deploy (about 6 months of Dogecoin blocks).
 pub const HOLD: u32 = 262_800;
 /// On a regtest chain (tests).

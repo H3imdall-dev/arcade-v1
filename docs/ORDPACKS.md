@@ -1,7 +1,7 @@
 # Ord packs: a coin's move recorded once
 
 Status: in arcade-ledger `ordpack.rs`, **scheduled on Dogecoin from block 5,780,000** (ARCADE rules
-version 9) and **on every other ord chain** (ARCADE rules version 12, testnet block 25,000), Taproot ord
+version 9) and **on every other ord chain** (ARCADE rules version 12, testnet block 24,000), Taproot ord
 (Litecoin, Bitcoin, Junkcoin) included (`ordpack::PACKS_FROM`). Scheduling it is a consensus change:
 see "Rollout" and "Every chain (rules version 12)".
 
@@ -221,8 +221,8 @@ between releases). What changes is what an arcade with packs does and what holds
 
 Dogecoin's entries stay refused below version 9, as in every release.
 
-- **Testnet:** from ARCADE block **25,000** (`params::RULES_V12_HEIGHT`; the tip was 22,028 on
-  2026-12-23, about five days ahead).
+- **Testnet:** from ARCADE block **24,000** (`params::RULES_V12_HEIGHT`; first set at 25,000, moved
+  to 24,000 in v0.1.246 on 2026-12-26).
 - **Mainnet:** not scheduled here. A mainnet that starts at a later rules version (the launch
   branches start it at 11 from block 0) should start at 12, so every chain's packed ord segments
   can be listed there from the start.
