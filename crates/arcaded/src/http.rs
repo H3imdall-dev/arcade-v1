@@ -921,6 +921,13 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
                 return respond(&mut s, status_line(a.code), a.ctype, &extra, if r.method == "HEAD" { &[] } else { &a.body });
             }
         }
+        // An inscription's children (crate::ordkids), as ord answers them: public chain data, with or without a pass.
+        if matches!(r.method.as_str(), "GET" | "HEAD") {
+            if let Some((code, v)) = crate::ordkids::page_read(node, &path) {
+                let body = v.to_string();
+                return respond(&mut s, status_line(code), "application/json", &cors, if r.method == "HEAD" { &[] } else { body.as_bytes() });
+            }
+        }
         // The explorer's public reads (/r/explorer/<name>, explorer::page_read): what Arcade V1.0's own
         // Explorer shows, for an app that shows it too. Public data, with or without a pass.
         if matches!(r.method.as_str(), "GET" | "HEAD") {
@@ -1336,7 +1343,9 @@ fn ins_csp(port: u16, host: Option<&str>) -> String {
             c.push_str(&format!(" http://{h}/content/"));
         }
     }
-    format!("sandbox allow-scripts allow-pointer-lock; default-src {c} data: blob:; script-src {c} 'unsafe-inline' 'unsafe-eval' data: blob:; style-src {c} 'unsafe-inline' data:; img-src {c} data: blob:; media-src {c} data: blob:; font-src {c} data:; connect-src {c} data: blob:; frame-src {c}; object-src 'none'; base-uri 'none'; form-action 'none'")
+    // Fetched only (never a script, picture or frame): the lists of an inscription's children (crate::ordkids).
+    let kids = c.replace("/content/", "/r/children/");
+    format!("sandbox allow-scripts allow-pointer-lock; default-src {c} data: blob:; script-src {c} 'unsafe-inline' 'unsafe-eval' data: blob:; style-src {c} 'unsafe-inline' data:; img-src {c} data: blob:; media-src {c} data: blob:; font-src {c} data:; connect-src {c} {kids} data: blob:; frame-src {c}; object-src 'none'; base-uri 'none'; form-action 'none'")
 }
 
 /// How a name's page (/site/) and a library's files (/lib/) are served: as an ord inscription is (ins_csp), plus 'self'
@@ -1760,6 +1769,9 @@ pub(crate) mod tests {
             assert!(!v.contains("'self'") && !v.contains('*'), "{v}");
         }
         assert!(c.contains("object-src 'none'") && c.contains("form-action 'none'"));
+        // Children's lists: fetched, from both hosts, and nothing but fetched; no other read of the page API.
+        assert_eq!((c.matches("/r/children/").count(), c.matches("/r/").count()), (2, 2), "{c}");
+        assert!(c.split(';').find(|x| x.trim().starts_with("connect-src")).unwrap().matches("/r/children/").count() == 2);
         assert_eq!(ins_csp(8420, Some("127.0.0.1:8420")).matches("/content/").count(), 8);
         for bad in ["x.lan; script-src *", "a b", "x/y", ""] {
             assert_eq!(ins_csp(8420, Some(bad)), ins_csp(8420, None), "{bad}");
@@ -1801,6 +1813,76 @@ pub(crate) mod tests {
 
     fn status(answer: &str) -> &str {
         answer.split(' ').nth(1).unwrap_or("")
+    }
+
+    /// A test arcade whose home chain is Litecoin-shaped with an ord index holding `rows` (ord rows with their `id`).
+    fn with_ords(rows: &[serde_json::Value]) -> crate::sitesvc::tests::T {
+        use arcade_ledger::ord;
+        let t = crate::sitesvc::tests::setup_with(|p| p.net = "ltcreg");
+        t.node.app.store.write(|w| w.put(arcade_app::META, b"home_indexes", br#"["ord"]"#)).unwrap();
+        t.node.chain.add_indexer(t.p.chain_no, std::sync::Arc::new(ord::OrdIndexer::new(&[]))).unwrap();
+        let c = t.p.chain_no.to_be_bytes();
+        let next = rows.iter().filter_map(|r| r["n"].as_i64()).max().unwrap_or(-1) + 1;
+        t.node.chain.wstore(t.p.chain_no).unwrap().write(|w| {
+            for r in rows {
+                let (iid, n) = (ord::parse_iid(r["id"].as_str().unwrap()).unwrap(), r["n"].as_i64().unwrap() as u64);
+                w.put(ord::INSC, &[&c[..], &iid].concat(), r.to_string().as_bytes())?;
+                w.put(ord::IDS, &[&c[..], &iid].concat(), &n.to_be_bytes())?;
+                if (n as i64) >= 0 {
+                    w.put(ord::NUM, &[&c[..], &n.to_be_bytes()].concat(), &iid)?;
+                }
+            }
+            w.put(ord::STATE, &[&c[..], b"next"].concat(), &(next as u64).to_be_bytes())
+        }).unwrap();
+        t
+    }
+
+    /// `/r/children` as a sandboxed inscription's page reads it, in the shapes ord answers; an error, never a short
+    /// list, while the older inscriptions are still being listed; other websites and other computers' pages: nothing.
+    #[test]
+    fn childrens_lists_answer_an_inscriptions_page() {
+        use serde_json::{json, Value};
+        let id = |b: u8| format!("{}i0", hex::encode([b; 32]));
+        let mut rows = vec![json!({"id": id(1), "n": 0, "h": 1, "ct": "text/html"})];
+        for i in 0..101u8 {
+            rows.push(json!({"id": id(10 + i), "n": 1 + i as u32, "h": 2, "ct": "application/json", "parent": id(1)}));
+        }
+        rows[3]["vindicated"] = json!(true);
+        rows.push(json!({"id": id(200), "n": -1, "h": 1, "ct": "text/plain", "cursed": true, "parent": id(1)}));
+        let t = with_ords(&rows);
+        let page = |path: &str, extra: &str| {
+            let a = ask(&t.node, &conf(), &get(path, extra));
+            let v: Value = serde_json::from_str(a.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or(Value::Null);
+            (status(&a).to_string(), a.contains("Access-Control-Allow-Origin: null"), v)
+        };
+        let list = format!("/r/children/{}/inscriptions", id(1));
+        let (code, _, v) = page(&list, "Origin: null\r\n");
+        assert!(code == "503" && v["error"].as_str().unwrap().contains("still listing"), "{v}");
+        while { let (upto, end) = arcade_ledger::ordkids::backfill(&t.node.chain, t.p, 40).unwrap(); upto < end } {}
+
+        let (code, cors, v) = page(&format!("{list}?cb=123"), "Origin: null\r\n");
+        assert_eq!((code.as_str(), cors, v["more"].as_bool(), v["page"].as_u64()), ("200", true, Some(true), Some(0)), "{v}");
+        let kids = v["children"].as_array().unwrap();
+        assert_eq!((kids.len(), kids[0]["id"].as_str(), kids[0]["number"].as_u64(), kids[0]["height"].as_u64()), (100, Some(id(10).as_str()), Some(1), Some(2)));
+        assert!(kids[0]["timestamp"].is_u64() && kids[0]["charms"] == json!([]) && kids[2]["charms"] == json!(["vindicated"]), "{}", kids[0]);
+        let (_, _, v) = page(&format!("{list}/1"), "Origin: null\r\n");
+        assert_eq!((v["children"].as_array().unwrap().len(), v["children"][0]["id"].as_str(), v["more"].as_bool(), v["page"].as_u64()), (1, Some(id(110).as_str()), Some(false), Some(1)));
+        assert_eq!(page(&format!("{list}/7"), "").2, json!({"children": [], "more": false, "page": 7}));
+        let (_, _, v) = page(&format!("/r/children/{}/1", id(1)), "");
+        assert_eq!(v, json!({"ids": [id(110)], "more": false, "page": 1}));
+        assert_eq!(page(&format!("/r/children/{}", id(11)), "").2, json!({"ids": [], "more": false, "page": 0}));
+
+        for (path, extra, want) in [
+            (format!("/r/children/{}", id(99 + 100)), "", "404"),
+            ("/r/children/frog".to_string(), "", "400"),
+            (format!("{list}/x"), "", "400"),
+            (format!("{list}/4294967295"), "", "503"),
+            (list.clone(), "Origin: https://example.com\r\n", "403"),
+            // Nothing else of the page API opens with it.
+            (format!("/r/inscription/{}", id(1)), "Origin: null\r\n", "403"),
+        ] {
+            assert_eq!(page(&path, extra).0, want, "{path}");
+        }
     }
 
     #[test]

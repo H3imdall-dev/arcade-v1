@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const BATCH: u64 = 2_000;
+const KIDS_BATCH: u64 = 20_000;
 const PAUSE: Duration = Duration::from_millis(150);
 
 fn sha_of(req: &Value) -> Result<[u8; 32], String> {
@@ -122,6 +123,25 @@ pub fn run(node: Arc<Node>) {
         fill_maps(&node);
         let mut chains = ord_chains(&node);
         chains.sort_by_key(|p| arcade_ledger::ordsha::state(&node.chain, p.chain_no).map(|s| s.1).unwrap_or(0));
+        // First the lists by parent and by name (arcade_ledger::ordkids): sites are read from them, and it is quick (each
+        // inscription's row, not its bytes).
+        for p in &chains {
+            while !arcade_ledger::ordkids::done(&node.chain, p.chain_no) && crate::chains::installing_now(&node).is_none() {
+                match arcade_ledger::ordkids::backfill(&node.chain, p, KIDS_BATCH) {
+                    Ok((upto, end)) if upto >= end => break,
+                    Ok((upto, end)) => {
+                        if upto % 2_000_000 < KIDS_BATCH {
+                            eprintln!("ord children {}: listed {upto} of {end} older inscriptions", p.key);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("ord children {}: {e} (tries again later)", p.key);
+                        break;
+                    }
+                }
+                std::thread::sleep(PAUSE);
+            }
+        }
         for p in chains {
             loop {
                 if crate::chains::installing_now(&node).is_some() {

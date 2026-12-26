@@ -152,7 +152,7 @@ pub const FORWARDABLE: &[&str] = &[
     "explorer.ledger_inscriptions", "explorer.ledger_inscription", "explorer.tag", "explorer.search",
     "explorer.dogefeed", "explorer.dogefeed_tx", "explorer.dogefeed_inscription", "explorer.dogefeed_address",
     "explorer.inscription_types", "explorer.site", "explorer.sites", "explorer.ledger_bytes", "explorer.page", "explorer.app_cards",
-    "explorer.ord_outpoints", "explorer.find_sha", "explorer.libraries", "explorer.collections", "explorer.collection", "explorer.collection_of", "explorer.held",
+    "explorer.ord_outpoints", "explorer.children", "explorer.find_sha", "explorer.libraries", "explorer.collections", "explorer.collection", "explorer.collection_of", "explorer.held",
     "explorer.msg_rows", "explorer.msg_file", "explorer.a_reactions", "explorer.a_replies", "explorer.a_records", "explorer.activity",
     "explorer.arc_storage_summary", "explorer.arc_segments", "explorer.arc_holders", "explorer.arc_payouts",
     "explorer.arc_ledger", "explorer.token_note", "explorer.prize_rows", "explorer.arc_blobs", "explorer.arc_fog_nodes",
@@ -359,7 +359,7 @@ fn mesh_from(id: &str) -> Value {
 /// explorer.summary, explorer.tag).
 fn needed_index(cmd: &str, req: &Value) -> Option<&'static str> {
     Some(match cmd {
-        "explorer.ord_outpoints" | "explorer.inscriptions" | "explorer.inscription" | "explorer.inscription_types" | "explorer.held" => "ord",
+        "explorer.ord_outpoints" | "explorer.inscriptions" | "explorer.inscription" | "explorer.inscription_types" | "explorer.held" | "explorer.children" => "ord",
         // A coin chain's launches and mints (crate::arcnamesvc::coin_launch_here) are read over its inscription index.
         "explorer.launch" | "explorer.mint_of" => "ord",
         "explorer.tokens" | "explorer.token" | "explorer.token_note" => "tokens",
@@ -1335,6 +1335,10 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
         "explorer.mint_of" => crate::arcnamesvc::coin_launch_here(node, "arcade.mint_of", req),
         "explorer.ord_outpoints" => crate::ordsafe::answer(node, x.p, req),
         "explorer.find_sha" => crate::ordsha::answer(node, x.p, req),
+        "explorer.children" => {
+            x.need("ord")?;
+            crate::ordkids::answer(node, x.p, req)
+        }
         "explorer.libraries" => crate::namesites::libraries(node, x.p),
         "explorer.dune_outpoints" => crate::ordsafe::dune_answer(node, x.p, req),
         "explorer.collections" => {

@@ -65,6 +65,27 @@ pub(crate) fn dunes_verdict(view: crate::ordsafe::DuneView, names: Vec<String>, 
     }
 }
 
+/// This wallet's coin holding `id`, alone and at its start, and the keys that sign for it: what a child's reveal spends
+/// to name `id` its parent (crate::doginals; arcade_wallet::ordtap::inscribe_under). Read from this arcade's own copy
+/// and ord index. (Bitcoin's runes aren't read here: none that sit on the coin are looked for, as in [`send`].)
+pub(crate) fn parent_coin(node: &Node, p: &'static arcade_chain::params::ChainParams, id: &str) -> Result<(Utxo, Vec<arcade_wallet::SecretKey>), String> {
+    if crate::borrow::is_borrowed(p.key) || !crate::chains::kept(node, p) {
+        return Err(format!("{} isn't installed here: a parent's coin is read from this arcade's own ord index", p.name));
+    }
+    let (op, offset) = arcade_ledger::ord::location(&node.chain, p, id).ok_or("this arcade's ord index doesn't know that inscription yet")?;
+    if let Some(why) = refused(id, offset, &arcade_ledger::ord::on_coin(&node.chain, p, &op)) {
+        return Err(why);
+    }
+    let coin = node.chain.coin(p, &op).map_err(|e| e.to_string())?.ok_or("its coin is already spent")?;
+    if let Some(by) = pool_spender(node, p, &op) {
+        return Err(format!("a waiting transaction already spends its coin ({}): try again after the next block", by.to_hex()));
+    }
+    let (_, pk0) = wallet_key(node, p)?;
+    let legacy0 = p2pkh_of(&pk0);
+    let (_, own) = crate::coinsend::holder(node, p, &coin.script, |sc| Ok(script_coins(node, p, sc, &legacy0)))?.ok_or("this wallet doesn't hold it")?;
+    Ok((Utxo { outpoint: op, value: coin.value, script: coin.script }, own.keys))
+}
+
 /// `inscription` (an id, or a number) on `chain` (default: home) to `to`. Built and shown with its fee; sent when `go`.
 /// `with_dunes`: send it although its coin also holds dunes ([`dunes_check`]).
 pub fn send(node: &Node, chain: Option<&str>, inscription: &str, to: &str, go: bool, with_dunes: bool) -> Result<Value, String> {

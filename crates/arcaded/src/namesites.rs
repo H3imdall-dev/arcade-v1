@@ -165,7 +165,7 @@ fn newest(node: &Node, p: &'static ChainParams) -> (Vec<(u64, String)>, bool) {
 
 /// Shared storage keeping only part of the chain's inscriptions: a record may be in a part
 /// this arcade doesn't hold, so it doesn't answer for sites.
-fn whole(node: &Node, p: &ChainParams) -> Result<(), String> {
+pub(crate) fn whole(node: &Node, p: &ChainParams) -> Result<(), String> {
     match crate::shares::groups_of(&node.share_of(p.key)["ord"]) {
         Some(_) => Err(format!("this arcade keeps only a part of {}'s inscriptions; an arcade keeping all of them answers for sites", p.name)),
         None => Ok(()),
@@ -178,9 +178,18 @@ static DIRS: std::sync::OnceLock<Kept> = std::sync::OnceLock::new();
 /// "explorer.site": {name, claim, holder, page, scanning} from this arcade's own index.
 pub fn site_here(node: &Node, p: &'static ChainParams, name: &str) -> Result<Value, String> {
     whole(node, p)?;
-    let (recs, scanning) = newest(node, p);
+    // Every record of this name once they are listed by name (arcade_ledger::ordkids); until then, the chain's newest.
+    let named = arcade_ledger::ordkids::named(&node.chain, p.chain_no, name);
+    let (recs, scanning) = match &named {
+        Some(r) => (r.clone(), false),
+        None => newest(node, p),
+    };
     let mut v = sites::site(&node.chain, p, name, &recs);
     v["scanning"] = json!(scanning);
+    // The deploy its next ones are children of, only when every record was looked at.
+    if let (Some(all), Some(name), Some(who), Some(id)) = (&named, v["name"].as_str(), v["holder"].as_str(), v["site"]["id"].as_str()) {
+        v["root"] = json!(sites::root(&node.chain, p, name, who, id, all));
+    }
     Ok(v)
 }
 
@@ -203,7 +212,7 @@ pub fn directory_here(node: &Node, p: &'static ChainParams, all: bool) -> Result
 
 // ---------------- asking: here, else the mesh ----------------
 
-fn keeps(node: &Node, ix: &str) -> Vec<&'static ChainParams> {
+pub(crate) fn keeps(node: &Node, ix: &str) -> Vec<&'static ChainParams> {
     let mut out = Vec::new();
     if crate::chains::home_indexes(node).iter().any(|i| i == ix) {
         out.push(node.params);
@@ -1646,6 +1655,12 @@ fn used(id: &str, from: Option<&'static ChainParams>) {
 }
 
 /// The chains /content served from since `since` (ms), oldest first.
+/// The chain /content last found `id` on, when it was a borrowed one.
+pub(crate) fn seen_on(id: &str) -> Option<&'static ChainParams> {
+    let key = ID_CHAIN.lock().unwrap().as_ref().and_then(|m| m.get(id).copied()).or_else(|| SEEN.lock().unwrap().as_ref().and_then(|m| m.get(id).map(|p| p.key)))?;
+    crate::chains::find(key)
+}
+
 fn used_since(since: u64) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     for (_, k) in USED.lock().unwrap().iter().filter(|(t, _)| *t >= since) {

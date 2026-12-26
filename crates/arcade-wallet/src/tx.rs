@@ -253,6 +253,12 @@ pub fn sign_keyhash(p: &ChainParams, version: i32, utxos: &[Utxo], outs: &[TxOut
 /// address kinds (Legacy, nested and native SegWit, Taproot) each have their own key, and one
 /// send may spend coins of several.
 pub fn sign_keys(p: &ChainParams, version: i32, utxos: &[Utxo], outs: &[TxOutSpec], keys: &[SecretKey], time: u32) -> Result<Tx, String> {
+    sign_keys_leaf(p, version, utxos, outs, keys, None, time)
+}
+
+/// As [`sign_keys`], input 0 spent by its Taproot leaf when `leaf` gives one (an inscription's lock and the key it
+/// names, crate::ordtap): a reveal that spends other coins of the wallet beside it.
+pub(crate) fn sign_keys_leaf(p: &ChainParams, version: i32, utxos: &[Utxo], outs: &[TxOutSpec], keys: &[SecretKey], leaf: Option<(&SecretKey, &crate::ordtap::Lock)>, time: u32) -> Result<Tx, String> {
     let signers: Vec<Signer> = keys.iter().map(Signer::of).collect();
     let outs_tr: Vec<(u64, Vec<u8>)> = outs.iter().map(|o| (o.value, o.script.clone())).collect();
     let spent: Vec<crate::taproot::SpentInput> =
@@ -265,6 +271,18 @@ pub fn sign_keys(p: &ChainParams, version: i32, utxos: &[Utxo], outs: &[TxOutSpe
         der
     };
     for (i, u) in utxos.iter().enumerate() {
+        if let (0, Some((key, l))) = (i, leaf) {
+            if !p.format.segwit || u.script != l.output {
+                return Err("input 0 isn't the inscription's lock".into());
+            }
+            let sh = crate::taproot::sighash_script(0x00, version, 0, &spent, &outs_tr, 0, &l.leaf, u32::MAX);
+            let mut aux = [0u8; 32];
+            getrandom::getrandom(&mut aux).map_err(|e| format!("no randomness: {e}"))?;
+            let sig = crate::taproot::sign(&secp256k1::Keypair::from_secret_key(SECP256K1, key), &sh, &aux);
+            script_sigs.push(Vec::new());
+            witnesses.push(vec![sig.to_vec(), l.script.clone(), l.control.clone()]);
+            continue;
+        }
         let s = signers.iter().find(|s| s.signs(&u.script)).ok_or("a coin this key can't sign for")?;
         if u.script == s.p2pkh {
             let ins: Vec<(OutPoint, Vec<u8>)> =

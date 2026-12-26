@@ -15,6 +15,7 @@
 //!     chunk hash = sha256(the 100 line hex strings concatenated), chunks of 100 from ord_start
 //!   ord.v1.state    C|"next"          -> next number u64
 //!   ord.v1.types    by content type (ordtypes.rs; derived, not in index copies)
+//!   ord.v1.kids     children by parent, site records by name (ordkids.rs; derived too)
 //! iid = genesis txid (internal byte order) | n u32 (always 0 here); shown as "<txid>i0".
 
 use arcade_chain::params::ChainParams;
@@ -48,7 +49,7 @@ pub const PENDING_BODY: &str = "ord.v1.pending_body";
 pub const PENDING_TXS: &str = "ord.v1.pending_txs";
 pub const TABLES: &[&str] = &[INSC, NUM, PENDING, AT, LOC, BLOCK, STATE, IDS, PENDING_BODY, PENDING_TXS, PACK, MEMBER];
 /// Tables each arcade derives from the others itself (index copies leave them out).
-pub const DERIVED: &[&str] = &[crate::ordtypes::TYPES, crate::ordsha::SHA, crate::maps::BY_IID];
+pub const DERIVED: &[&str] = &[crate::ordtypes::TYPES, crate::ordsha::SHA, crate::ordkids::KIDS, crate::maps::BY_IID];
 pub const GROUPS: u64 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1042,6 +1043,7 @@ impl OrdIndexer {
                     *typed = true;
                 }
                 crate::ordsha::add(l, c, number as u64, &iid, &body)?;
+                crate::ordkids::add(l, c, number as u64, &iid, &row, &body)?;
             }
         }
         // The riders (tokens, names) count blessed inscriptions after #0 only, as ord20-indexer does (`number > 0`).
@@ -1673,6 +1675,7 @@ impl OrdIndexer {
                     f.typed = true;
                 }
                 crate::ordsha::add(l, c, number, &iid, &cm.p.body)?;
+                crate::ordkids::add(l, c, number, &iid, &row, &cm.p.body)?;
             }
             let signer = tx.inputs.first().and_then(|i| crate::hdplay::signer_of(p, &i.script_sig));
             for h in &self.hooks {

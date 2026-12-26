@@ -45,6 +45,11 @@ Litecoin ords live in a Taproot witness, as ord-litecoin reads them (`arcade_led
 - **Postage:** chikun.market's 3,000 litoshis (`INSCRIPTION_POSTAGE`), raised to Litecoin's dust limit for the
   output it pays (30,000 litoshis/kB, GetDustThreshold): 5,460 to a Legacy address (this wallet's), 3,300 to Taproot.
   A live reveal paying 3,000 to a Legacy address was refused as dust. Fees follow chikun.market and ord-litecoin.
+- **A parent** (ord tag 3): `ord.inscribe` takes `parent`, an inscription this wallet holds alone at the start of its
+  coin, on an installed chain. The reveal then has three inputs and two outputs: the lock (worth exactly the postage) to
+  the new inscription, the parent's coin back whole to its own address, and a coin of the commit that is the fee. No sat
+  of the parent's coin shifts. A child goes to this wallet's own address. Refused with `parent: …` before anything is
+  paid. (Runes on the parent's coin, on Bitcoin, are not looked for.)
 - **Metadata and metaprotocol:** `ord.inscribe` takes `metadata` (any JSON, written as CBOR, ord tag 5) and
   `metaprotocol` (text, tag 7), on Litecoin only. They change the inscription, so they're part of what makes a
   request "the same" again. Metadata over 520 bytes takes several tag-5 pushes, which ord counts as a repeated

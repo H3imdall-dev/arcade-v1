@@ -273,6 +273,29 @@ A name that changes hands has no site until its new holder deploys; blocks and m
 same chain, whoever holds them. An arcade's `ord.inscribe` signs the reveal with the wallet's own key, so a deploy sent
 from the wallet holding the name is made by its holder.
 
+### A site's root and its history (2026-12-26)
+
+On a chain whose inscriptions have parents (Litecoin, Bitcoin, Junkcoin and their testnets: ord tag 3), a site's
+deploys are children of its **root**:
+
+- The root is the first deploy the name's holder made and still holds. `explorer.site` answers it as `root` (null where
+  there are no parents, and only once this arcade has listed every record by name).
+- Each later deploy names the root as its parent and spends its coin in the reveal, which gives it back unmoved (the
+  Inscribe tab does; `ord.inscribe` takes `parent`). So `GET /r/children/<root>/inscriptions[/<page>]`
+  (`explorer.children`) is the site's history, oldest first, in the shape ord answers.
+- **Which deploy is the site does not change**: the maker and holder rules above decide, for a child as for any other. An
+  arcade that knows nothing of roots finds the same site. A child is not taken as proof of its maker: whoever held the
+  root at the time could make one and gift it to the holder.
+- The lock is input 0 of the reveal and the parent input 1. `maker_of` reads input 0, so a deploy made with the parent
+  first, as ord's own wallet writes a child, has no maker here and does not count.
+- The claim is never the parent: spending it would be a new holding of the name and drop its deploy keys. A deploy key
+  that doesn't hold the root deploys without a parent; it counts the same and isn't in the root's list.
+
+Records, deploys and keys are also listed by name (`arcade_ledger::ordkids`, on every chain with an ord index), so a site
+is found however many other names were updated since: `sites::SCAN` (400) is then a limit per name, not per chain. An
+arcade fills these lists in the background after it updates, and reads the chain's newest 400 until then. Listed:
+blessed inscriptions, under the one parent the ord index keeps.
+
 ## Libraries: inscribe once, used by id (2026-12-07)
 
 A library is a block set: its files as inscriptions and one deploy that maps their paths, marked

@@ -1,12 +1,23 @@
 //! Writing an ord inscription the Litecoin way (ord-litecoin, as chikun.market's inscriber does), as the ord index
 //! (arcade-ledger ordwit.rs) reads it: a commit pays a Taproot output whose one leaf is
 //!
-//!   <x-only key> OP_CHECKSIG OP_FALSE OP_IF "ord" 1 <content type> [7 <metaprotocol>] [5 <metadata> ...] 0 <body> ... OP_ENDIF
+//!   <x-only key> OP_CHECKSIG OP_FALSE OP_IF "ord" 1 <content type> [3 <parent>] [7 <metaprotocol>] [5 <metadata> ...] 0 <body> ... OP_ENDIF
 //!
 //! (tags and the body as plain pushes, never OP_1: a push number curses it before the jubilee; the body and the
 //! metadata in pushes of up to 520 bytes), and one reveal spends it by that leaf (witness: the Schnorr signature,
 //! the leaf script, its control block), paying the postage to where the inscription goes. Its id is the reveal's
 //! txid + "i0". A commit whose reveal never went out comes back by the key path (no leaf shown, nothing inscribed).
+//!
+//! With a parent (ord tag 3; [`inscribe_under`]) the reveal spends the parent's coin too, which only its holder can:
+//!
+//!   in  0 the lock, worth exactly the postage     out 0 the new inscription, the postage
+//!   in  1 the parent's coin                       out 1 the same value to the same address: the parent, unmoved in it
+//!   in  2 the reveal's fee, a coin of the commit  (nothing: all of it is the fee)
+//!
+//! The lock stays input 0 (ord's own wallet puts the parent first): an envelope in another input is cursed before the
+//! jubilee, and a site's deploy counts by the key that signs input 0 (arcade_ledger::ordlaunch::reveal_key), so arcades
+//! that know nothing of parents still see who made it. The fee has a coin of its own so that no sat of the parent's
+//! coin shifts: paid from the lock, each child would push the parent further into its coin.
 
 use crate::taproot::{self, SpentInput};
 use crate::tx::{push, Utxo};
@@ -83,6 +94,19 @@ pub struct Fields<'a> {
     pub content_type: &'a [u8],
     pub metadata: Option<&'a [u8]>,
     pub metaprotocol: Option<&'a [u8]>,
+    /// The parent's id as the envelope carries it ([`id_field`]). It counts only when the reveal spends the parent's
+    /// coin: [`inscribe_under`].
+    pub parent: Option<&'a [u8]>,
+}
+
+/// An inscription id ("<txid>i<n>") as an envelope's field carries it (arcade_ledger::ordwit::id_value reads it): the
+/// txid's bytes as the chain has them, then the index little-endian without its trailing zeros.
+pub fn id_field(id: &str) -> Option<Vec<u8>> {
+    let (t, n) = id.trim().split_once('i')?;
+    let mut v = Hash256::from_hex(t).ok()?.0.to_vec();
+    let n = n.parse::<u32>().ok()?.to_le_bytes();
+    v.extend_from_slice(&n[..4 - n.iter().rev().take_while(|b| **b == 0).count()]);
+    Some(v)
 }
 
 /// The leaf script: the key's signature check, then the envelope.
@@ -95,6 +119,10 @@ pub fn leaf_script(x: &XOnlyPublicKey, f: &Fields, body: &[u8]) -> Vec<u8> {
     push(&mut s, b"ord");
     push(&mut s, &[1]);
     push(&mut s, f.content_type);
+    if let Some(id) = f.parent {
+        push(&mut s, &[3]);
+        push(&mut s, id);
+    }
     if let Some(m) = f.metaprotocol {
         push(&mut s, &[7]);
         push(&mut s, m);
@@ -125,6 +153,9 @@ pub struct Lock {
 pub fn lock(key: &SecretKey, f: &Fields, body: &[u8]) -> Result<Lock, String> {
     if f.content_type.len() > MAX_CTYPE {
         return Err(format!("a content type of at most {MAX_CTYPE} bytes"));
+    }
+    if f.parent.is_some_and(|v| arcade_ledger::ordwit::id_value(v).is_none()) {
+        return Err("the parent isn't an inscription id".into());
     }
     if f.metaprotocol.is_some_and(|m| m.len() > PUSH) {
         return Err(format!("a metaprotocol of at most {PUSH} bytes"));
@@ -269,6 +300,60 @@ pub fn holds(p: &ChainParams, key: &SecretKey, commit: &[u8], reveal: &[u8]) -> 
     c.outputs.iter().any(|o| o.script_pubkey == output)
 }
 
+/// What a reveal under a parent costs, and its weight: [`reveal_fee`]'s plus the parent's coin in and out and the fee's
+/// own coin (scripts `parent` and `change`). An upper bound by a few bytes (an ECDSA signature's length varies).
+pub fn reveal_fee_under(p: &ChainParams, f: &Fields, body: &[u8], to_len: usize, parent: &[u8], change: &[u8], per_kb: u64) -> Result<(u64, u64), String> {
+    let (_, alone) = reveal_fee(p, f, body, to_len, per_kb)?;
+    let extra = crate::tx::input_vsize(parent) + crate::tx::input_vsize(change) + 9 + parent.len() + 2;
+    let weight = alone + 4 * extra as u64;
+    if weight > MAX_WEIGHT {
+        return Err(format!("with its parent the reveal would weigh {weight} units; at most {MAX_WEIGHT} are relayed on {}", p.name));
+    }
+    Ok((crate::tx::fee_for_size(p, vsize(weight), per_kb.max(MIN_PER_KB)), weight))
+}
+
+/// [`inscribe`] as a child of the inscription alone at the start of `parent` (a coin one of `keys` signs for, not among
+/// `coins`); `f.parent` is its id. The reveal's shape is the module's: the parent stays where it is, on a new coin of
+/// the same value at the same address. The commit's output 1 is the reveal's fee, to `change` (a coin of the wallet
+/// again if the reveal never goes out); `reveal_fee` is all of it, at least the dust limit of that output.
+#[allow(clippy::too_many_arguments)]
+pub fn inscribe_under(
+    p: &ChainParams,
+    key: &SecretKey,
+    keys: &[SecretKey],
+    coins: &[Utxo],
+    change: &[u8],
+    f: &Fields,
+    body: &[u8],
+    to: &[u8],
+    postage: u64,
+    parent: &Utxo,
+    per_kb: u64,
+    dust: u64,
+    time: u32,
+) -> Result<OrdTap, String> {
+    if f.parent.is_none() {
+        return Err("no parent id for the parent's coin".into());
+    }
+    if coins.iter().any(|c| c.outpoint == parent.outpoint) {
+        return Err("the parent's coin can't pay for its child".into());
+    }
+    let per_kb = per_kb.max(MIN_PER_KB);
+    let (fee, weight) = reveal_fee_under(p, f, body, to.len(), &parent.script, change, per_kb)?;
+    let fee = fee.max(dust_on(p, change)).max(dust);
+    let l = lock(key, f, body)?;
+    let commit = crate::tx::build_send_outputs(p, &[(&l.output, postage), (change, fee)], keys, coins, change, per_kb, dust, time)?;
+    let paid = |i: usize, script: &[u8], v: u64| commit.outputs.get(i).is_some_and(|o| o.script_pubkey == script && o.value == v);
+    if !paid(0, &l.output, postage) || !paid(1, change, fee) {
+        return Err("the commit doesn't pay the lock and the reveal's fee".into());
+    }
+    let of = |vout: u32, value: u64, script: &[u8]| Utxo { outpoint: OutPoint { txid: commit.txid, vout }, value, script: script.to_vec() };
+    let ins = [of(0, postage, &l.output), parent.clone(), of(1, fee, change)];
+    let outs = [crate::tx::TxOutSpec { value: postage, script: to.to_vec() }, crate::tx::TxOutSpec { value: parent.value, script: parent.script.clone() }];
+    let r = crate::tx::sign_keys_leaf(p, VERSION, &ins, &outs, keys, Some((key, &l)), time)?;
+    Ok(OrdTap { commit, txid: r.txid, reveal: r.raw, reveal_fee: fee, weight })
+}
+
 /// A stopped inscription's commit coin back to `to` by the key path (the leaf is never shown, so nothing is
 /// inscribed): the commit and the unsent reveal (its leaf script) as signed; (raw, fee).
 pub fn sweep(p: &ChainParams, key: &SecretKey, commit: &[u8], reveal: &[u8], to: &[u8], per_kb: u64) -> Result<(Vec<u8>, u64), String> {
@@ -331,7 +416,7 @@ mod tests {
             let (own, coins) = wallet(&key, 50_000_000);
             let body: Vec<u8> = (0..5_000u32).map(|i| (i * 13 % 251) as u8).collect();
             let meta = vec![0xa1, 0x64, b'n', b'a', b'm', b'e', 0x63, b'f', b'o', b'x'];
-            let f = Fields { content_type: b"image/png", metadata: Some(&meta), metaprotocol: Some(b"brc-20") };
+            let f = Fields { content_type: b"image/png", metadata: Some(&meta), metaprotocol: Some(b"brc-20"), parent: None };
             let g = inscribe(p, &key, std::slice::from_ref(&key), &coins, &own, &f, &body, &own, POSTAGE, 20_000, 1_000, 0).unwrap();
             let r = Tx::parse_with(&g.reveal, &p.format).unwrap();
             assert_eq!(r.txid, g.txid);
@@ -379,7 +464,7 @@ mod tests {
         let p = by_key("ltc").unwrap();
         let key = SecretKey::from_slice(&[11; 32]).unwrap();
         let (own, coins) = wallet(&key, 10_000_000);
-        let f = Fields { content_type: b"text/plain;charset=utf-8", metadata: None, metaprotocol: None };
+        let f = Fields { content_type: b"text/plain;charset=utf-8", metadata: None, metaprotocol: None, parent: None };
         let body = vec![b'a'; 1_300];
         let g = inscribe(p, &key, std::slice::from_ref(&key), &coins, &own, &f, &body, &own, POSTAGE, 1_000, 1_000, 0).unwrap();
         let l = lock(&key, &f, &body).unwrap();
@@ -402,12 +487,72 @@ mod tests {
         bitcoinconsensus::verify_with_flags(&l.output, value, &raw, Some(&spent), 0, flags).unwrap();
     }
 
+    /// A child: its parent's coin is spent beside the lock and comes back whole at the same address, whatever kind of
+    /// address holds it; no sat of either inscription shifts; the lock is input 0, so ord blesses it and its maker is
+    /// read; and Bitcoin Core's script checker passes every input.
+    #[test]
+    fn a_child_spends_its_parents_coin_and_gives_it_back() {
+        use arcade_chain::params::{SCRIPT_CHECKLOCKTIMEVERIFY, SCRIPT_CHECKSEQUENCEVERIFY, SCRIPT_DERSIG, SCRIPT_NULLDUMMY, SCRIPT_P2SH, SCRIPT_TAPROOT, SCRIPT_WITNESS};
+        let flags = SCRIPT_P2SH | SCRIPT_DERSIG | SCRIPT_NULLDUMMY | SCRIPT_CHECKLOCKTIMEVERIFY | SCRIPT_CHECKSEQUENCEVERIFY | SCRIPT_WITNESS | SCRIPT_TAPROOT;
+        let p = by_key("ltc").unwrap();
+        let key = SecretKey::from_slice(&[9; 32]).unwrap();
+        let other = SecretKey::from_slice(&[10; 32]).unwrap();
+        let pk = PublicKey::from_secret_key(SECP256K1, &other);
+        let h = arcade_ledger::address::hash160(&pk.serialize());
+        let (own, coins) = wallet(&key, 50_000_000);
+        let id = format!("{}i300", "ab".repeat(32));
+        let field = id_field(&id).unwrap();
+        assert_eq!(field.len(), 34, "the index without its trailing zeros");
+        assert_eq!(id_field(&format!("{}i0", "ab".repeat(32))).unwrap().len(), 32);
+        assert!(id_field("frog").is_none() && id_field(&"ab".repeat(32)).is_none());
+        let f = Fields { content_type: b"application/json", metadata: None, metaprotocol: None, parent: Some(&field) };
+        for script in [arcade_ledger::address::p2pkh_script(&h), arcade_ledger::address::p2wpkh_script(&h), taproot::p2tr_script(&taproot::output_key(&pk).unwrap())] {
+            let parent = Utxo { outpoint: OutPoint { txid: Hash256([7; 32]), vout: 3 }, value: 5_460, script };
+            for per_kb in [1_000, 20_000] {
+                let g = inscribe_under(p, &key, &[key, other], &coins, &own, &f, br#"{"p":"deploy"}"#, &own, 5_460, &parent, per_kb, 1_000, 0).unwrap();
+                let r = Tx::parse_with(&g.reveal, &p.format).unwrap();
+                assert_eq!(r.txid, g.txid);
+                let ins: Vec<OutPoint> = r.inputs.iter().map(|i| i.prevout).collect();
+                assert_eq!(ins, [OutPoint { txid: g.commit.txid, vout: 0 }, parent.outpoint, OutPoint { txid: g.commit.txid, vout: 1 }]);
+                assert_eq!(g.commit.outputs[0].value, 5_460, "the lock holds the postage and nothing more");
+                let outs: Vec<(u64, Vec<u8>)> = r.outputs.iter().map(|o| (o.value, o.script_pubkey.clone())).collect();
+                assert_eq!(outs, [(5_460, own.clone()), (parent.value, parent.script.clone())]);
+                // One envelope, in input 0, naming the parent.
+                let e = arcade_ledger::ordwit::envelopes(&r);
+                assert_eq!((e.len(), e[0].input, e[0].offset), (1, 0, 0));
+                assert_eq!(e[0].parents.iter().filter_map(|v| arcade_ledger::ordwit::id_value(v)).map(|(t, i)| format!("{}i{i}", t.to_hex())).collect::<Vec<_>>(), [id.clone()]);
+                assert!(!e[0].pushnum && !e[0].duplicate_field && !e[0].incomplete_field && !e[0].unrecognized_even_field);
+                // Its maker, as every arcade reads it: the lock's key.
+                let x = Keypair::from_secret_key(SECP256K1, &key).x_only_public_key().0;
+                assert_eq!(arcade_ledger::ordlaunch::reveal_key(p, &r, &g.commit.outputs[0].script_pubkey), Some(hex::encode(x.serialize())));
+                // The fee covers the real size at the rate, and the estimate isn't far over it.
+                let wit: usize = r.inputs.iter().map(|i| 1 + i.witness.iter().map(|w| w.len() + if w.len() < 253 { 1 } else { 3 }).sum::<usize>()).sum::<usize>() + 2;
+                let real = (g.reveal.len() - wit) as u64 * 4 + wit as u64;
+                assert!(g.weight >= real && g.weight - real <= 40, "{} for {real}", g.weight);
+                assert!(g.reveal_fee >= (vsize(real) * per_kb).div_ceil(1000));
+                assert_eq!(g.commit.outputs[1].value, g.reveal_fee);
+                // Every input, by consensus.
+                let spent: Vec<(u64, &[u8])> = vec![(5_460, &g.commit.outputs[0].script_pubkey), (parent.value, &parent.script), (g.reveal_fee, &own)];
+                let utxos: Vec<bitcoinconsensus::Utxo> = spent.iter().map(|(v, s)| bitcoinconsensus::Utxo { script_pubkey: s.as_ptr(), script_pubkey_len: s.len() as u32, value: *v as i64 }).collect();
+                for (i, (v, s)) in spent.iter().enumerate() {
+                    bitcoinconsensus::verify_with_flags(s, *v, &g.reveal, Some(&utxos), i, flags).unwrap_or_else(|e| panic!("input {i}: {e:?}"));
+                }
+                // Stopped before the reveal: the lock comes back; the fee's coin is the wallet's already.
+                let (raw, _) = sweep(p, &key, &g.commit.raw, &g.reveal, &own, 1_000).unwrap();
+                assert_eq!(Tx::parse_with(&raw, &p.format).unwrap().inputs[0].prevout.vout, 0);
+            }
+            // Never its own parent's coin as payment, nor a coin no key here signs for.
+            assert!(inscribe_under(p, &key, &[key, other], std::slice::from_ref(&parent), &own, &f, b"{}", &own, 5_460, &parent, 1_000, 1_000, 0).is_err());
+            assert!(inscribe_under(p, &key, &[key], &coins, &own, &f, b"{}", &own, 5_460, &parent, 1_000, 1_000, 0).is_err());
+        }
+    }
+
     /// Litecoin's 400,000 weight: the largest body [`max_body`] names fits in one reveal, a little more is refused
     /// with the reason; empty bodies and long content types.
     #[test]
     fn the_weight_limit_holds() {
         let p = by_key("ltc").unwrap();
-        let f = Fields { content_type: b"image/webp", metadata: None, metaprotocol: None };
+        let f = Fields { content_type: b"image/webp", metadata: None, metaprotocol: None, parent: None };
         let most = max_body(p, &f);
         assert!((390_000..400_000).contains(&most), "{most}");
         let (_, w) = reveal_fee(p, &f, &vec![0; most], 34, 1_000).unwrap();

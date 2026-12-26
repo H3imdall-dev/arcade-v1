@@ -407,3 +407,27 @@ fn a_maker_matches_the_addresses_of_its_key() {
     assert!(!sites::made_by(ltc, &maker, &address::bech32::encode_segwit(hrp, 1, &x.serialize())));
     assert!(!sites::made_by(ltc, &maker, &address::bech32::segwit_v0(hrp, &address::hash160(&key(6)))));
 }
+
+/// A site whose last update is older than the chain's newest 400 records is still found by its name
+/// (arcade_ledger::ordkids), on a Doginals chain too; reading only the newest 400, as before, it was not.
+#[test]
+fn an_old_site_is_found_by_name() {
+    use arcade_ledger::ordkids;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path());
+    c.inscribe(r#"{"x":0}"#, 9);
+    c.inscribe(r#"{"p":"dns","op":"reg","name":"frog.dgb"}"#, 7);
+    let d = c.inscribe(&format!(r#"{{"p":"deploy","v":2,"name":"Frog.dgb","entry":"/a","map":{{"/a":"{}i0"}}}}"#, "ab".repeat(32)), 7);
+    // Half are there when the pass begins, half come after: both ways of listing.
+    let other = |c: &mut Chain, i: usize| { c.inscribe(&format!(r##"{{"p":"mesh","name":"n{i}.dgb","pages":{{"/":"# {i}"}}}}"##), 9); };
+    for i in 0..sites::SCAN / 2 { other(&mut c, i); }
+    while { let (upto, end) = ordkids::backfill(&c.db, c.p, 64).unwrap(); upto < end } {}
+    for i in 0..sites::SCAN / 2 + 1 { other(&mut c, 1_000 + i); }
+    assert!(sites::site(&c.db, c.p, "frog.dgb", &c.newest())["site"].is_null());
+    let named = ordkids::named(&c.db, c.p.chain_no, "FROG.dgb").unwrap();
+    assert_eq!(named.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), [d.as_str()]);
+    let s = sites::site(&c.db, c.p, "frog.dgb", &named);
+    assert_eq!(s["site"]["id"], d.as_str(), "{s}");
+    // No parents on such a chain, so no root.
+    assert_eq!(sites::root(&c.db, c.p, "frog.dgb", s["holder"].as_str().unwrap(), &d, &named), None);
+}

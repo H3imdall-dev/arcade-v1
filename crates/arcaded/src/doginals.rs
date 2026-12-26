@@ -180,6 +180,8 @@ fn rates_at(node: &Node, p: &ChainParams) -> (u64, u64) {
 pub struct Extra {
     pub metadata: Option<Vec<u8>>,
     pub metaprotocol: Option<String>,
+    /// The parent's id (tag 3): an inscription this wallet holds, whose coin the reveal spends and gives back.
+    pub parent: Option<String>,
     /// A payment the last reveal makes too, in its output 1: (address, amount). A launch's priced mint on a coin
     /// chain pays the price in the transaction that finishes it (arcade_ledger::ordlaunch). Doginals chains only.
     pub pay: Option<(String, u64)>,
@@ -200,6 +202,7 @@ impl Extra {
         Extra {
             metadata: Some(&req["metadata"]).filter(|v| !v.is_null()).map(cbor),
             metaprotocol: req["metaprotocol"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(String::from),
+            parent: req["parent"].as_str().map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()),
             pay: None,
             nonce: req["nonce"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(String::from),
             coins: None,
@@ -214,11 +217,17 @@ impl Extra {
     }
 
     fn is_empty(&self) -> bool {
-        self.metadata.is_none() && self.metaprotocol.is_none()
+        self.metadata.is_none() && self.metaprotocol.is_none() && self.parent.is_none()
     }
 
-    fn fields<'a>(&'a self, ctype: &'a str) -> arcade_wallet::ordtap::Fields<'a> {
-        arcade_wallet::ordtap::Fields { content_type: ctype.as_bytes(), metadata: self.metadata.as_deref(), metaprotocol: self.metaprotocol.as_deref().map(str::as_bytes) }
+    /// The envelope's fields; `parent` is [`Extra::parent_field`]'s.
+    fn fields<'a>(&'a self, ctype: &'a str, parent: Option<&'a [u8]>) -> arcade_wallet::ordtap::Fields<'a> {
+        arcade_wallet::ordtap::Fields { content_type: ctype.as_bytes(), metadata: self.metadata.as_deref(), metaprotocol: self.metaprotocol.as_deref().map(str::as_bytes), parent }
+    }
+
+    fn parent_field(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(id) = &self.parent else { return Ok(None) };
+        arcade_ledger::sites::is_inscription_id(id).then(|| arcade_wallet::ordtap::id_field(id)).flatten().map(Some).ok_or_else(|| "parent: give an inscription id (<txid>i<n>)".into())
     }
 }
 
@@ -293,7 +302,7 @@ fn quote_at(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) -
         return quote_tap(p, ctype, body, x, per_kb);
     }
     if !x.is_empty() {
-        return Err("metadata and a metaprotocol are written on Litecoin only: a Doginal carries its content type alone".into());
+        return Err("metadata, a metaprotocol and a parent are written on Litecoin, Bitcoin and Junkcoin only: a Doginal carries its content type alone".into());
     }
     let postage = crate::swaps::POSTAGE;
     let fees = arcade_wallet::ordwrite::doginal_fees(p, ctype, body, postage, per_kb)?;
@@ -324,18 +333,26 @@ fn quote_at(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) -
     }))
 }
 
+/// A Legacy (P2PKH) address's output script, for sizes.
+const LEGACY: [u8; 25] = [0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac];
+
 /// A Litecoin quote: one commit and one reveal, the reveal's fee by its vsize (to a P2TR address, the longest usual
 /// output), the commit's for two inputs; the most one reveal takes (`max_bytes`, Litecoin's 400,000 weight units).
 fn quote_tap(p: &ChainParams, ctype: &str, body: &[u8], x: &Extra, per_kb: u64) -> Result<Value, String> {
     use arcade_wallet::ordtap;
-    let f = x.fields(ctype);
-    let (reveal, weight) = ordtap::reveal_fee(p, &f, body, 34, per_kb)?;
+    let parent = x.parent_field()?;
+    let f = x.fields(ctype, parent.as_deref());
+    // Under a parent: its coin's and the fee coin's scripts at their largest (Legacy).
+    let (reveal, weight) = match parent {
+        Some(_) => ordtap::reveal_fee_under(p, &f, body, 34, &[0; 25], &[0; 25], per_kb).map(|(fee, w)| (fee.max(ordtap::dust_on(p, &LEGACY)), w))?,
+        None => ordtap::reveal_fee(p, &f, body, 34, per_kb)?,
+    };
     // The commit: two coins in (Legacy at their largest), the lock (P2TR) and the change out.
     let commit = arcade_wallet::tx::fee_for_size(p, 10 + 2 * 148 + 43 + 34, per_kb);
     let fee = commit + reveal;
     // To this wallet's Legacy address unless asked otherwise: the chain's postage there (ord's 10,000 sats on Bitcoin; on
     // Litecoin and Junkcoin their dust limit, 5,460).
-    let postage = ordtap::postage_on(p, &[0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac]);
+    let postage = ordtap::postage_on(p, &LEGACY);
     Ok(json!({
         "chain": p.key,
         "unit": crate::explorer::unit(p),
@@ -389,6 +406,9 @@ fn journal_key(sha: &str, chain: &str, ctype: &str, to: &str, x: &Extra) -> Stri
     if !x.is_empty() {
         m.push_str(&format!("\n{}\n{}", hex::encode(x.metadata.as_deref().unwrap_or_default()), x.metaprotocol.as_deref().unwrap_or("")));
     }
+    if let Some(id) = &x.parent {
+        m.push_str(&format!("\nparent {id}"));
+    }
     if let Some((a, v)) = &x.pay {
         m.push_str(&format!("\npay {a} {v}"));
     }
@@ -405,7 +425,7 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
     let p = chain(node, chain_key)?;
     size_ok(p, body)?;
     if !taproot(p) && !x.is_empty() {
-        return Err("metadata and a metaprotocol are written on Litecoin only: a Doginal carries its content type alone".into());
+        return Err("metadata, a metaprotocol and a parent are written on Litecoin, Bitcoin and Junkcoin only: a Doginal carries its content type alone".into());
     }
     if taproot(p) && x.pay.is_some() {
         return Err(format!("a priced mint isn't built for {} here yet (Doginals chains only)", p.name));
@@ -446,6 +466,17 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
             }
         }
         let (per_kb, dust) = rates_at(node, p);
+        // The parent's coin, before anything is built: "parent: ..." says nothing was sent or paid.
+        let parent_id = x.parent_field()?;
+        let parent = match &x.parent {
+            Some(id) => {
+                if !crate::coinsend::own_scripts(node, p)?.iter().any(|(_, s)| *s == to_script) {
+                    return Err("parent: a child is inscribed to this wallet's own address (send it on afterwards)".into());
+                }
+                Some(crate::ordsend::parent_coin(node, p, id).map_err(|e| format!("parent: {e}"))?)
+            }
+            None => None,
+        };
         let (keys, change, coins) = match (&x.utxos, &x.coins) {
             // A mint job's coin: its own key's address, change back there for the job's next mint.
             (Some(u), _) => (vec![sk], own.clone(), u.clone()),
@@ -482,7 +513,14 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
         // (commit, reveals, their txids, what the reveals pay, postage, format)
         let (commit, reveals, rtxids, rfees, postage, format) = if taproot(p) {
             let postage = arcade_wallet::ordtap::postage_on(p, &to_script);
-            let g = arcade_wallet::ordtap::inscribe(p, &sk, &keys, &coins, &change, &x.fields(ctype), body, &to_script, postage, per_kb, dust, now)?;
+            let f = x.fields(ctype, parent_id.as_deref());
+            let g = match &parent {
+                Some((coin, held_by)) => {
+                    let keys: Vec<_> = keys.iter().chain(held_by).copied().collect();
+                    arcade_wallet::ordtap::inscribe_under(p, &sk, &keys, &coins, &change, &f, body, &to_script, postage, coin, per_kb, dust, now)?
+                }
+                None => arcade_wallet::ordtap::inscribe(p, &sk, &keys, &coins, &change, &f, body, &to_script, postage, per_kb, dust, now)?,
+            };
             (g.commit, vec![g.reveal], vec![g.txid], g.reveal_fee, postage, "ord")
         } else {
             let pay = pay_to.as_ref().map(|(v, s)| (*v, s.as_slice()));
@@ -507,12 +545,13 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
             "id": format!("{}i0", rtxids[0].to_hex()), "txids": txids, "total": raws.len(), "sent": 0, "waiting": 0,
             "fee": commit_fee + rfees, "postage": postage, "done": false, "error": Value::Null,
             "at": arcade_app::now(), "name": name.map(|n| n.chars().take(120).collect::<String>()), "format": format,
-            "metaprotocol": x.metaprotocol, "metadata_bytes": x.metadata.as_ref().map(Vec::len),
+            "metaprotocol": x.metaprotocol, "parent": x.parent, "metadata_bytes": x.metadata.as_ref().map(Vec::len),
             // Whose key locks and signs it: a Stop's refund is that account's, whichever is in use by then.
             "account": node.app.active_account(),
         });
-        // The commit's change (what a mint job spends next, crate::mintjob): its output to the change address.
-        if let Some(v) = commit.outputs.iter().enumerate().skip(1).find(|(_, o)| o.script_pubkey == change).map(|(i, _)| i) {
+        // The commit's change (what a mint job spends next, crate::mintjob): its output to the change address, after the
+        // lock and, under a parent, the coin that is the reveal's fee.
+        if let Some(v) = commit.outputs.iter().enumerate().skip(if parent.is_some() { 2 } else { 1 }).find(|(_, o)| o.script_pubkey == change).map(|(i, _)| i) {
             j["change"] = json!(format!("{}:{v}", commit.txid.to_hex()));
             j["change_value"] = json!(commit.outputs[v].value);
         }
@@ -1507,7 +1546,7 @@ mod tests {
             assert_eq!((q["transactions"].as_u64(), q["reveals"].as_u64(), q["postage"].as_u64(), q["format"].as_str()), (Some(2), Some(1), Some(5_460), Some("ord")));
             let (per_kb, _) = rates(p);
             assert!(per_kb >= 1_000);
-            let (reveal, w) = arcade_wallet::ordtap::reveal_fee(p, &x.fields("image/png"), &body, 34, per_kb).unwrap();
+            let (reveal, w) = arcade_wallet::ordtap::reveal_fee(p, &x.fields("image/png", None), &body, 34, per_kb).unwrap();
             assert_eq!(q["weight"].as_u64(), Some(w));
             assert_eq!(q["fee"].as_u64().unwrap(), reveal + arcade_wallet::tx::fee_for_size(p, 10 + 2 * 148 + 43 + 34, per_kb));
             assert_eq!(q["total"].as_u64().unwrap(), q["fee"].as_u64().unwrap() + 5_460);
@@ -2079,7 +2118,7 @@ mod tests {
             let (per_kb, dust) = rates(p);
             let ord = chain == "ltc";
             let raws = if ord {
-                let f = arcade_wallet::ordtap::Fields { content_type: ctype.as_bytes(), metadata: None, metaprotocol: None };
+                let f = arcade_wallet::ordtap::Fields { content_type: ctype.as_bytes(), metadata: None, metaprotocol: None, parent: None };
                 let o = arcade_wallet::ordtap::inscribe(p, &sk, &[sk], &[coin.clone()], &own, &f, body.as_bytes(), &own, 10_000, per_kb, dust, 1_700_000_000).unwrap();
                 vec![o.commit.raw.clone(), o.reveal]
             } else {

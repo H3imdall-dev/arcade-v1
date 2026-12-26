@@ -745,6 +745,24 @@ pub fn site(db: &ChainDb, p: &ChainParams, name: &str, newest: &[(u64, String)])
     out
 }
 
+/// The deploy that is the root of `name`'s site: the one its next deploys name as their parent, so `/r/children/<root>`
+/// is the site's history (crate::ordkids). None where inscriptions have no parents (Doginals chains) or before the
+/// holder's first deploy. It is the parent of the deploy that is the site now, when that is a deploy its holder `who`
+/// made and still holds, else the oldest of those. `named`: all of the name's records, newest first (ordkids::named).
+///
+/// A root changes nothing about which deploy counts: a child of it counts by its maker, as any deploy does ([`deploy`]),
+/// so arcades that know no roots read the same site. (Being its child proves less than that: whoever held the root then
+/// could make one, and gift it to a later holder.) And never the claim: spending that would be a new holding of the name
+/// ([`held_since`]), and drop its deploy keys.
+pub fn root(db: &ChainDb, p: &ChainParams, name: &str, who: &str, site: &str, named: &[(u64, String)]) -> Option<String> {
+    if ord::dialect(p) != ord::Dialect::Ord {
+        return None;
+    }
+    let ours = |id: &str| matches!(deploy(db, p, id, name, who, &[]), Ok(Some(_)));
+    let parent = ord::inscription(db, p, site).and_then(|v| v["parent"].as_str().map(String::from));
+    parent.filter(|id| ours(id)).or_else(|| named.iter().rev().map(|(_, id)| id).find(|id| ours(id)).cloned())
+}
+
 /// Every name with a record that counts, newest record first: [{name, page, number, height,
 /// title}]. `mesh_only`: .mesh names only.
 pub fn directory(db: &ChainDb, p: &ChainParams, newest: &[(u64, String)], mesh_only: bool) -> Vec<Value> {

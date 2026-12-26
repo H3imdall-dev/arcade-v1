@@ -752,7 +752,7 @@ const INSC = (() => {
     for (const s of job.steps) {
       if (s.id) continue;
       const b = stepBytes(job, s, true);
-      const q = await api("ord.inscribe_estimate", { chain: job.chain, data: b64(b), encoding: "base64", contenttype: s.type, to: s.to || undefined });
+      const q = await api("ord.inscribe_estimate", { chain: job.chain, data: b64(b), encoding: "base64", contenttype: s.type, to: s.to || undefined, parent: s.parent || undefined });
       total += Number(q.total || 0); fee += Number(q.fee || 0); bytes += b.length; n++;
     }
     return { total, fee, bytes, n };
@@ -799,7 +799,12 @@ const INSC = (() => {
         let r;
         try { r = await api("explorer.site", { chain: job.chain, name: s.holdName }); } catch (e) { return `${s.holdName}'s holder couldn't be read here (${e.message || e}): stopped before paying for the deploy.`; }
         const mine = await myAddresses(job.chain);
-        if (r.holder && mine.includes(r.holder)) return null;
+        if (r.holder && mine.includes(r.holder)) {
+          // A new version is a child of the site's first deploy, so its versions are listed under that (chains whose
+          // inscriptions have parents). Decided once: the same step asked again is the same inscription.
+          if (s.parent === undefined) { s.parent = r.root || null; keepJob(job); }
+          return null;
+        }
         if (r.holder || !claim || tries >= 15) return `${s.holdName} is ${r.holder ? "held by " + r.holder : "not held by anyone yet"}, not by this wallet: stopped before paying for the deploy.`;
         s.wait = true; s.note = `waiting for ${s.holdName}'s claim to be read`; draw();
         await pause(20000);
@@ -826,7 +831,14 @@ const INSC = (() => {
         s.err = null; s.busy = true; draw();
         try {
           const b = stepBytes(job, s, false);
-          const r = await api("ord.inscribe", { chain: job.chain, data: b64(b), encoding: "base64", contenttype: s.type, to: s.to || undefined, name: s.label });
+          const send = () => api("ord.inscribe", { chain: job.chain, data: b64(b), encoding: "base64", contenttype: s.type, to: s.to || undefined, name: s.label, parent: s.parent || undefined });
+          let r;
+          try { r = await send(); } catch (e) {
+            // Refused for its parent, before anything was paid: the deploy counts the same without one.
+            if (!s.parent || !/^parent: /.test(e.message || String(e))) throw e;
+            s.parent = null; keepJob(job);
+            r = await send();
+          }
           s.id = r.id; s.sent = true; s.busy = false;
           keepJob(job); draw();
           i--; // wait for its commit before the next
@@ -1182,10 +1194,11 @@ const INSC = (() => {
     else if (!s.taken) site.state = { free: true };
     else {
       const mine = await myAddresses(chain);
-      let holder = null, prev = null;
-      try { const r = await api("explorer.site", { chain, name: n }); holder = r.holder || null; prev = r.site?.id || null; } catch { /* sites not read here */ }
+      let holder = null, prev = null, root = null;
+      try { const r = await api("explorer.site", { chain, name: n }); holder = r.holder || null; prev = r.site?.id || null; root = r.root || null; } catch { /* sites not read here */ }
       if (site.state !== asked || st.chain !== chain) return;
       site.prev = prev;
+      site.root = root;
       site.state = holder && mine.includes(holder) ? { mine: true, holder } : { bad: `${n} is held by ${s.owner || holder || "someone else"}.` };
     }
     drawHelper();
@@ -1305,7 +1318,7 @@ const INSC = (() => {
       if (site.prev && ns?.mine) d.prev = site.prev;
       if (lib) d.lib = { title: site.title.trim(), version: site.version || undefined, license: site.license.trim() || undefined };
       // A deploy counts from the name's holder: it goes out once this wallet holds the name (its claim wholly in a block).
-      const dep = { label: "Deploy", type: "application/json", ...tplOf(d), to, holdName: name || undefined };
+      const dep = { label: "Deploy", type: "application/json", ...tplOf(d), to, holdName: name || undefined, parent: (ns?.mine && site.root) || undefined };
       if (dep.size > DEPLOY_MOST) {
         say("insc-help-msg", `This deploy is ${dep.size.toLocaleString()} bytes: a deploy on ${CHAINS[chain]} is read only up to ${DEPLOY_MOST.toLocaleString()} bytes (64 KiB), so it would be paid for and never count. Put part of the files in a library and mount it by its id, or use fewer files.`, true);
         return;

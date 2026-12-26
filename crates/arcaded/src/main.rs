@@ -125,6 +125,7 @@ mod doginals;
 mod msgsvc;
 mod namesites;
 mod ordtypes;
+mod ordkids;
 mod ordsha;
 mod staker;
 mod sitesvc;

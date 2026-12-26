@@ -27,6 +27,7 @@ pub mod ord;
 pub mod ordlaunch;
 pub mod ordpack;
 pub mod ordtypes;
+pub mod ordkids;
 pub mod ordsha;
 pub mod ordwit;
 pub mod tokens;

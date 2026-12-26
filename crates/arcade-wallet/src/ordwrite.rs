@@ -702,7 +702,7 @@ mod maker_tests {
     fn a_taproot_reveals_maker_is_its_leafs_key() {
         let p = &arcade_chain::params::LITECOIN_TEST;
         let (key, eve) = (SecretKey::from_slice(&[8; 32]).unwrap(), SecretKey::from_slice(&[9; 32]).unwrap());
-        let f = crate::ordtap::Fields { content_type: b"application/json", metadata: None, metaprotocol: None };
+        let f = crate::ordtap::Fields { content_type: b"application/json", metadata: None, metaprotocol: None, parent: None };
         let own = coin(&key, false, 0).script;
         let x = |k: &SecretKey| hex::encode(PublicKey::from_secret_key(SECP256K1, k).x_only_public_key().0.serialize());
         let by = |signer: &SecretKey, payer: &SecretKey, segwit: bool| {
