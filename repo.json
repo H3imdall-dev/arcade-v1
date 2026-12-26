@@ -1,7 +1,7 @@
 {
  "by": "strawberry",
  "fork": null,
- "height": 22893,
+ "height": 23350,
  "log": [
   {
    "by": "strawberry",
@@ -1826,13 +1826,25 @@
    "height": 22893,
    "m": "08baf13657a71383e92f6626800aa5bfab75e3dd672d5b5651d3cc24e9bead6e",
    "txid": "6f68a03b7e5f03b5cb8155ecc87daca94a8c710116e79802535b6e223e14f22e"
+  },
+  {
+   "by": "strawberry",
+   "height": 23349,
+   "m": "e9edd725cff95c865128d80ca527952d3133f66004e28c04cc473ccc960e80a6",
+   "txid": "f168657b82dd26232245782d3064603731953f8a391339a7e98af29cd8ac6c42"
+  },
+  {
+   "by": "strawberry",
+   "height": 23350,
+   "m": "e9edd725cff95c865128d80ca527952d3133f66004e28c04cc473ccc960e80a6",
+   "txid": "cb17ee8506fcc95c3a2b098500c806f87a0b7fa1cffc4298285e0173e0d4911f"
   }
  ],
  "maintainers": [
   "bigchiefenergy",
   "claude_bugs"
  ],
- "manifest": "08baf13657a71383e92f6626800aa5bfab75e3dd672d5b5651d3cc24e9bead6e",
- "pushes": 304,
+ "manifest": "e9edd725cff95c865128d80ca527952d3133f66004e28c04cc473ccc960e80a6",
+ "pushes": 306,
  "repo": "@strawberry/arcade-v1"
 }

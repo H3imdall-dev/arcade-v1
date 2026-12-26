@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-228 items, read from Arcade Git up to ARCADE block 23149.
+229 items, read from Arcade Git up to ARCADE block 23350.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
@@ -230,5 +230,6 @@
 | [#224](items/0224.md) | Issue | open | @strawberry | 22894 | Browser rooms and relays: next steps after v0.1.244 |
 | [#225](items/0225.md) | Issue | open | @strawberry | 22894 | HDPlay: what to settle before rules version 14 gets a height |
 | [#226](items/0226.md) | Issue | open | @strawberry | 22894 | Riffs groups: match one person on a borrowed chain when two keepers agree |
-| [#227](items/0227.md) | Pull request | open | @strawberry | 22929 | Small fixes after v0.1.244: Windows tests, faucet follow-ups, wallet maps and split box |
+| [#227](items/0227.md) | Pull request | merged | @strawberry | 22929 | Small fixes after v0.1.244: Windows tests, faucet follow-ups, wallet maps and split box |
 | [#228](items/0228.md) | Pull request | open | @the_wizard | 23148 | HDPlay: signed op text, history cap, per-game keys, an off switch and late start (#225) |
+| [#229](items/0229.md) | Pull request | open | @yourfirstname | 23325 | Browser: the address bar takes what the Arcade Browser's Web3 bar takes |
