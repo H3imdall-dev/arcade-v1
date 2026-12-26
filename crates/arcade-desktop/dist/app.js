@@ -361,7 +361,7 @@ function chainChips(c) {
   if (x) out.push(x.same === true ? chip(`ledger matches ours to ${num(x.at)}`, "on") : x.same === false ? chip(`ledger differs from ours at ${num(x.at)}`, "bad") : chip(`ledger at ${num(x.h)}`));
   return out;
 }
-const IX_NAMES = { addresses: "addresses", ord: "inscriptions", tokens: "tokens", names: "names", maps: "maps", hdplay: "games", ledger: "arcade ledger", profiles: "profiles", messages: "messages" };
+const IX_NAMES = { addresses: "addresses", ord: "inscriptions", tokens: "tokens", names: "names", maps: "maps", hdplay: "HDPlay games", ledger: "arcade ledger", profiles: "profiles", messages: "messages" };
 // An arcade's round trip (mesh.overview ping_ms, the least of its link's last pings): "—" when not linked or not
 // timed yet; marked when the link goes through a relay.
 function pingPill(a) {
