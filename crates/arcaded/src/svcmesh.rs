@@ -27,6 +27,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -55,6 +56,8 @@ const OFFERS_ROOM: usize = 64 << 20;
 /// The memory one request may take once read (crate::jsonroom): a request of the largest size made of text, or of a
 /// million numbers, stays well within it.
 const REQUEST_ROOM: usize = 128 << 20;
+/// The memory requests a helper hasn't taken yet may hold together: past it, more are refused until it has.
+const WAITING_ROOM: usize = 2 * REQUEST_ROOM;
 /// A grant lasts this long.
 const GRANT_SECS: u64 = 365 * 86400;
 const MAGIC: &str = arcade_wallet::keys::PEPECOIN_MAGIC;
@@ -95,6 +98,8 @@ struct Helper {
     /// Its attachment (a newer one replaces it only once it is gone).
     gen: u64,
     tx: Sender<Value>,
+    /// The memory of the requests it hasn't taken yet (crate::jsonroom::cost).
+    waiting: Arc<AtomicUsize>,
     open: HashMap<u64, Open>,
     offer: Option<Value>,
     said: Option<Instant>,
@@ -125,6 +130,7 @@ pub fn attach(node: Arc<Node>, lines: &mut dyn Iterator<Item = std::io::Result<S
         return;
     }
     let (tx, rx) = mpsc::channel::<Value>();
+    let waiting = Arc::new(AtomicUsize::new(0));
     let gen = {
         let mut s = st().lock().unwrap();
         if s.helpers.contains_key(&service) {
@@ -134,7 +140,7 @@ pub fn attach(node: Arc<Node>, lines: &mut dyn Iterator<Item = std::io::Result<S
         }
         s.next += 1;
         let gen = s.next;
-        s.helpers.insert(service.clone(), Helper { gen, tx: tx.clone(), open: HashMap::new(), offer: None, said: None });
+        s.helpers.insert(service.clone(), Helper { gen, tx: tx.clone(), waiting: waiting.clone(), open: HashMap::new(), offer: None, said: None });
         gen
     };
     let _ = node.app.event("svc", &format!("a helper attached for {service}"));
@@ -153,6 +159,9 @@ pub fn attach(node: Arc<Node>, lines: &mut dyn Iterator<Item = std::io::Result<S
         for v in rx {
             if writeln!(ww, "{v}").is_err() {
                 break;
+            }
+            if let Some(b) = v["in"].get("body") {
+                waiting.fetch_sub(crate::jsonroom::cost(b), Relaxed);
             }
             // A stream's bytes the helper took (crate::svcstream: its flow control counts what was written).
             if let (Some(id), Some(b)) = (v["data"]["id"].as_u64(), v["data"]["b64"].as_str()) {
@@ -334,6 +343,12 @@ fn deliver(node: &Node, service: &str, from: &str, who: Option<String>, body: Va
         drop(s);
         return finish_err(target, "that service is taking too many requests");
     }
+    let (cost, held) = (crate::jsonroom::cost(&body), h.waiting.load(Relaxed));
+    if held > 0 && held + cost > WAITING_ROOM {
+        drop(s);
+        return finish_err(target, "that service is taking too many requests");
+    }
+    h.waiting.fetch_add(cost, Relaxed);
     let tx = h.tx.clone();
     s.next += 1;
     let id = s.next;
@@ -359,7 +374,7 @@ pub(crate) fn test_attach(service: &str, tx: Sender<Value>) -> u64 {
     let mut s = st().lock().unwrap();
     s.next += 1;
     let gen = s.next;
-    s.helpers.insert(service.to_string(), Helper { gen, tx, open: HashMap::new(), offer: None, said: None });
+    s.helpers.insert(service.to_string(), Helper { gen, tx, waiting: Default::default(), open: HashMap::new(), offer: None, said: None });
     gen
 }
 
@@ -1077,6 +1092,29 @@ mod tests {
         test_detach("readtest", gen);
     }
 
+    /// Requests the helper hasn't taken yet share one room; one is always taken, however large.
+    #[test]
+    fn requests_waiting_for_a_helper_share_one_room() {
+        let t = crate::sitesvc::tests::setup();
+        let (tx, rx) = mpsc::channel();
+        let gen = test_attach("waittest", tx);
+        let waiting = st().lock().unwrap().helpers["waittest"].waiting.clone();
+        let body = json!({"x": "y".repeat(1000)});
+        let ask = || {
+            let (a, answer) = mpsc::channel();
+            deliver(&t.node, "waittest", "peer", None, body.clone(), Target::Local(a));
+            answer.try_recv().ok().and_then(|f| f.head["err"].as_str().map(String::from))
+        };
+        waiting.store(WAITING_ROOM, Relaxed);
+        assert!(ask().unwrap().contains("too many requests"));
+        assert!(rx.try_recv().is_err());
+        waiting.store(0, Relaxed);
+        assert_eq!(ask(), None);
+        assert_eq!(rx.try_recv().unwrap()["in"]["body"], body);
+        assert_eq!(waiting.load(Relaxed), crate::jsonroom::cost(&body));
+        test_detach("waittest", gen);
+    }
+
     #[test]
     fn service_names() {
         assert!(name_ok("models"));
@@ -1145,7 +1183,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         st().lock().unwrap().helpers.insert(
             "linkdowntest".into(),
-            Helper { gen: 1, tx, open: HashMap::from([(7, Open { target: Target::Mesh { peer: peer.clone(), rid: 1, seq: 0 }, at: Instant::now() })]), offer: None, said: None },
+            Helper { gen: 1, tx, waiting: Default::default(), open: HashMap::from([(7, Open { target: Target::Mesh { peer: peer.clone(), rid: 1, seq: 0 }, at: Instant::now() })]), offer: None, said: None },
         );
         let open = || st().lock().unwrap().helpers["linkdowntest"].open.contains_key(&7);
         // Two links to the asker; one ends: the request stays and the helper hears nothing.

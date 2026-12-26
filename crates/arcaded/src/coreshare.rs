@@ -22,6 +22,9 @@ pub const MAX_CALLS: usize = 500;
 pub const MAX_ASKED: usize = 8 << 20;
 /// The most an answer to our own batch may hold, compressed or inflated.
 pub const MAX_ANSWER: usize = 256 << 20;
+/// The memory an answer to us may take once read (crate::jsonroom): arcades give at most MAX_REPLY of text, which takes
+/// some ten times its length when made of small parts.
+pub const MAX_ANSWER_ROOM: usize = 1 << 30;
 /// Queries one link may have part-sent at once, and the most their parts may hold together.
 pub const MAX_OPEN: usize = 4;
 pub const MAX_BUFFERED: usize = 2 * MAX_ASKED;

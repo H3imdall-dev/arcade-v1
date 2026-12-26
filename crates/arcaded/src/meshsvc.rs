@@ -312,7 +312,7 @@ fn at_chosen(node: &Node, id: &str) -> bool {
 /// Whether the address of the link with `peer` may be relied on for a home address. Through a relay (`relayed`) it is
 /// only that relay's word, taken from a seed or one the operator named, no other.
 fn address_known(node: &Node, peer: &str, relayed: bool) -> bool {
-    !relayed || crate::relaysvc::relay_of(peer).is_some_and(|r| at_chosen(node, &r))
+    !relayed || crate::relaysvc::only_relay_of(peer).is_some_and(|r| at_chosen(node, &r))
 }
 
 /// Where a linked arcade says it is dialed (`dial`), as kept: "" when it is a private address on the word of a relay

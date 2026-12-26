@@ -56,6 +56,9 @@ const MEDIA_RELAY_BYTES: f64 = 2_500_000.0;
 const FX_LINK: f64 = 4000.0;
 const FX_LINK_BURST: f64 = 8000.0;
 const FX_RELAY_BYTES: f64 = 5_000_000.0;
+/// The most the head of a frame passed on may take in memory (crate::jsonroom::cost): one naming 1,500 players, as many
+/// addresses as a frame has room for, takes under 200 KB.
+const FX_HEAD_MOST: usize = 256 * 1024;
 /// A lane is up while its arcade was heard within this many seconds.
 const LANE_LIFE: u64 = 10;
 /// How often a lane is asked about: while down, and while up.
@@ -359,6 +362,7 @@ pub(super) fn on_fx(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]
         // For another arcade: pass it on, toward it, never back; only what its origin signed, within what one link and
         // one origin may use of this arcade.
         if hops + 1 >= MAX_HOPS
+            || crate::jsonroom::cost(h) > FX_HEAD_MOST
             || !allow_cost(st, format!("fxlb|{from}"), FX_RELAY_BYTES, 2.0 * FX_RELAY_BYTES, (blob.len() + FRAME_COST) as f64)
             || !verify(h, blob)
             || !allow(st, format!("fxr|{origin}"), FX_RELAY, FX_RELAY_BURST) {

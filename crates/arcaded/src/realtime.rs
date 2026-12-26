@@ -58,6 +58,8 @@ const OUTQ_MAX: usize = 4000;
 /// And in bytes (a frame counts FRAME_COST beside its payload): a link that reads slowly holds no more than this here.
 const OUTQ_BYTES: usize = 8 << 20;
 const FRAME_COST: usize = 512;
+/// The most a room frame's head may take in memory (`head_cost`): the largest an arcade makes takes under 5 KB.
+const HEAD_MOST: usize = 16 * 1024;
 /// Room frames taken from one link, in bytes: 1 MB a second, 6 MB at once.
 const PUB_LINK_RATE: f64 = 1e6;
 const PUB_LINK_BURST: f64 = 6e6;
@@ -704,6 +706,11 @@ fn on_sub(node: &Node, st: &mut St, from: &str, h: &Value) {
     }
 }
 
+/// The memory a room frame's head takes (crate::jsonroom::cost), beside its "d".
+fn head_cost(h: &Value) -> usize {
+    crate::jsonroom::cost(h) - h.get("d").map_or(0, crate::jsonroom::cost)
+}
+
 fn on_pub(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]) {
     let (Some(room), Some(member), Some(kind)) = (h["r"].as_str(), h["m"].as_str(), h["k"].as_str()) else { return };
     if room.is_empty() || room.len() > MAX_ROOM || member.is_empty() || member.len() > MAX_MEMBER {
@@ -714,6 +721,10 @@ fn on_pub(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]) {
         return;
     }
     if blob.len() > if kind == "here" { MAX_HERE } else { MAX_PAYLOAD } {
+        return;
+    }
+    // (Its head is queued and passed on whole, as signed, but for "d", which each arcade writes anew.)
+    if head_cost(h) > HEAD_MOST {
         return;
     }
     let Some(key) = fresh(h) else { return };
@@ -1035,6 +1046,33 @@ fn copies_are_passed_on_as_signed_and_once() {
     // One link's share of room frames.
     let took = (0..400).filter(|_| allow_cost(&mut st, "publink|x".into(), PUB_LINK_RATE, PUB_LINK_BURST, MAX_HERE as f64)).count();
     assert!((97..250).contains(&took), "{took}");
+}
+
+#[cfg(test)]
+#[test]
+fn a_room_frames_head_is_measured() {
+    // The largest an arcade makes: the longest room and member, a full cred; "d" doesn't count.
+    let cred = json!({"a": "a".repeat(64), "x": u32::MAX, "s": "s".repeat(300)});
+    let mut h = json!({"t": "pub", "r": "r".repeat(MAX_ROOM), "o": "0".repeat(64), "q": u64::MAX, "m": "m".repeat(MAX_MEMBER), "k": "leave", "hops": 15, "c": cred, "sig": "0".repeat(128)});
+    assert!(head_cost(&h) * 3 < HEAD_MOST, "{}", head_cost(&h));
+    h["d"] = json!(vec!["12345678"; 4000]);
+    assert!(head_cost(&h) * 3 < HEAD_MOST);
+    h["more"] = json!(vec![0; 1000]);
+    assert!(head_cost(&h) > HEAD_MOST);
+    // Such a one isn't passed on, though its origin signed it.
+    let t = crate::sitesvc::tests::setup();
+    let far = "fb".repeat(32);
+    crate::node::link_add(&t.node.links, "127.0.0.1:1", &far, 0);
+    let mut st = St::default();
+    st.routes.entry(room_id("g/one")).or_default().insert(far.clone(), (far.clone(), now_s() + ROUTE_LIFE));
+    let e = Elsewhere::new(0x71);
+    let mut send = |more: usize| {
+        std::thread::sleep(Duration::from_millis(1));
+        let f = e.frame(json!({"t": "pub", "r": "g/one", "m": "-", "k": "here", "hops": 0, "more": vec![0; more]}), b"[]");
+        on_pub(&t.node, &mut st, "link-a", &f, b"[]");
+        st.outq.get(&far).map_or(0, |q| q.len())
+    };
+    assert_eq!((send(1000), send(5)), (0, 1));
 }
 
 /// Another arcade's key for tests, and frames it signs.
