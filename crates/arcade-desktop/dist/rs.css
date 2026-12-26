@@ -1,0 +1,231 @@
+/* The browser layout (rs.js): Arcade V1's window laid out like the Arcade Browser. A tab strip, a toolbar with the
+   address bar, a bookmarks bar, the wallet in a side panel, and up to four screens side by side. Only how the window
+   looks: every screen is V1's own, unchanged, and works as it always has. Off (html without class "rs"): V1's classic
+   layout. A V1 theme (body[data-themed]) lays the window out itself, so rs.js turns this off while one is on. */
+
+html.rs:root {
+  --bg: #0f0e1a; --panel: #181628; --panel-2: #201d34; --ink: #ecebf5; --muted: #9a97b5; --faint: #6e6a8e; --line: #2c2946;
+  --accent: #ffc42e; --accent-ink: #1a1400; --accent-soft: rgb(255 196 46 / .13); --gold: #ffc42e; --gold-soft: rgb(255 196 46 / .12);
+  --warn-bg: #2a2210; --warn-line: #7a6427; --note-bg: #1c1a2e; --note-line: #2f2b4a; --bad: #ff7a85;
+  --trust-green: #3ddc84; --trust-yellow: #f2b01e; --trust-grey: #6e6a8e; --trust-red: #ff5d6c; --trust-ink: #0b0a14; --trust-ink-yellow: #0b0a14;
+  --rs-blue: #408cff; --rs-green: #3ddc84; --rs-red: #ff5d6c; --rs-w3bg: #17140a; --rs-w3line: #4a3c12;
+  --rs-top: 116px; --rs-drawer: 430px;
+  color-scheme: dark;
+}
+/* Real coins: the accent stays V1's mainnet colour, so a mainnet arcade never looks like a testnet one. */
+html.rs:root[data-net="main"] { --accent: #e04bb8; --accent-ink: #fff; --accent-soft: rgb(224 75 184 / .14); }
+
+html.rs, html.rs body { height: 100%; overflow: hidden; }
+html.rs body { background: var(--bg); color: var(--ink); }
+html.rs body > header, html.rs body > nav { display: none; }
+html.rs ::-webkit-scrollbar { width: 10px; height: 10px; }
+html.rs ::-webkit-scrollbar-thumb { background: #2e2a4a; border-radius: 10px; border: 2px solid transparent; background-clip: padding-box; }
+html.rs ::-webkit-scrollbar-thumb:hover { background-color: #3d3862; }
+html.rs ::-webkit-scrollbar-track { background: transparent; }
+
+/* ---- the frame: tab strip, toolbar, bookmarks bar ---- */
+#rs-frame { display: none; }
+html.rs #rs-frame { display: block; position: fixed; left: 0; right: 0; top: 0; z-index: 30; background: var(--panel); border-bottom: 1px solid var(--line); user-select: none; }
+#rs-strip { display: flex; align-items: flex-end; height: 40px; padding: 6px 8px 0; gap: 3px; background: var(--bg); }
+#rs-logo { width: 28px; height: 28px; flex: none; align-self: center; margin: 0 8px 0 2px; -webkit-user-drag: none; filter: drop-shadow(0 0 8px #ffc42e33); }
+#rs-tabs { display: flex; gap: 3px; min-width: 0; flex: 0 1 auto; overflow: hidden; }
+.rs-tab { position: relative; display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 6px 0 11px; min-width: 56px; max-width: 210px; flex: 1 1 210px;
+  border-radius: 9px 9px 0 0; color: var(--muted); cursor: default; font-size: 13px; }
+.rs-tab:hover { background: var(--panel-2); color: var(--ink); }
+.rs-tab.on { background: var(--panel); color: var(--ink); }
+.rs-tab.on::before, .rs-tab.on::after { content: ""; position: absolute; bottom: 0; width: 9px; height: 9px; background: transparent; }
+.rs-tab.on::before { left: -9px; border-bottom-right-radius: 9px; box-shadow: 4px 4px 0 4px var(--panel); }
+.rs-tab.on::after { right: -9px; border-bottom-left-radius: 9px; box-shadow: -4px 4px 0 4px var(--panel); }
+.rs-tab.insplit:not(.on) { box-shadow: inset 0 -2px 0 var(--line); }
+.rs-tab.insplit .rs-ic { outline: 1px solid var(--accent); outline-offset: 1px; }
+.rs-tab .rs-ic { width: 18px; height: 18px; flex: none; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center; font-size: 11px;
+  background: var(--panel-2); color: var(--accent); font-weight: 700; }
+.rs-tab.w3 .rs-ic { background: #3a2e08; color: #ffc42e; }
+.rs-tab.w3.priv .rs-ic { background: #2a1f45; color: #b18cff; }
+.rs-tab.rs-newpage .rs-ic { background: transparent; color: var(--muted); }
+.rs-tab .rs-t { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rs-tab .rs-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--rs-red); flex: none; }
+.rs-tab .rs-x { width: 20px; height: 20px; padding: 0; line-height: 1; display: inline-flex; align-items: center; justify-content: center; border-radius: 5px; color: var(--muted); font-size: 12px; flex: none; background: none; border: 0; cursor: pointer; }
+.rs-tab .rs-x:hover { background: var(--line); color: var(--ink); }
+.rs-tab.drag { opacity: .6; }
+#rs-newtab { align-self: center; }
+#rs-dragspace { flex: 1; min-width: 30px; align-self: stretch; }
+#rs-net { align-self: center; font-size: 10px; font-weight: 800; letter-spacing: .08em; padding: 3px 8px; border-radius: 6px; background: #3a2e08; color: #ffc42e; border: 1px solid #5a4710; }
+#rs-net.main { background: #3a0f30; color: #ff8ad8; border-color: #6a1d58; }
+
+.rs-icon { width: 32px; height: 32px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; font-size: 16px; color: var(--muted);
+  flex: none; background: none; border: 0; cursor: pointer; font-family: inherit; padding: 0; }
+.rs-icon:hover { background: var(--panel-2); color: var(--ink); }
+.rs-icon:disabled { opacity: .35; cursor: default; background: none; }
+.rs-icon.on { color: var(--accent); }
+
+#rs-bar { display: flex; align-items: center; gap: 4px; height: 46px; padding: 0 8px; }
+#rs-bar .chainsel { margin: 0 2px 0 6px; }
+#rs-bar .chainsel > button { height: 32px; padding: 0 10px 0 4px; border-radius: 16px; border: 1px solid var(--accent); background: transparent; color: var(--accent); font-weight: 600; }
+#rs-bar .chainsel .sub { display: none; }
+#rs-bar .chainsel .menu { top: 38px; z-index: 60; }
+#rs-addr { flex: 1; display: flex; align-items: center; height: 34px; border-radius: 17px; background: var(--bg); border: 1px solid var(--line); padding: 0 6px 0 12px; min-width: 140px; position: relative; }
+#rs-addr:focus-within { border-color: var(--accent); }
+html.rs.w3 #rs-addr { background: var(--rs-w3bg); border-color: var(--rs-w3line); }
+html.rs.w3 #rs-addr:focus-within { border-color: #ffc42e; }
+#rs-lock { font-size: 12px; margin-right: 8px; color: var(--muted); white-space: nowrap; display: flex; align-items: center; gap: 5px; }
+#rs-lock.w3 { color: #ffc42e; }
+#rs-lock.arc { color: var(--accent); }
+#rs-lock .tr { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--trust-grey); }
+#rs-lock .tr.green { background: var(--trust-green); } #rs-lock .tr.yellow { background: var(--trust-yellow); } #rs-lock .tr.red { background: var(--trust-red); }
+#rs-url { flex: 1; background: none; border: 0; outline: none; min-width: 0; color: var(--ink); font: inherit; font-size: 14px; user-select: text; }
+#rs-url::placeholder { color: var(--faint); }
+#rs-conn { font-size: 11px; padding: 4px 10px 4px 22px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); position: relative; white-space: nowrap; flex: none; }
+#rs-conn::before { content: ""; position: absolute; left: 9px; top: 50%; width: 8px; height: 8px; margin-top: -4px; border-radius: 50%; background: var(--muted); animation: rs-pulse 1s infinite alternate; }
+#rs-conn.ok { color: var(--ink); } #rs-conn.ok::before { background: var(--rs-green); animation: none; box-shadow: 0 0 8px var(--rs-green); }
+#rs-conn.bad { color: var(--rs-red); border-color: #5a1f2a; } #rs-conn.bad::before { background: var(--rs-red); animation: none; }
+@keyframes rs-pulse { to { opacity: .3; } }
+#rs-wallet { height: 32px; padding: 0 14px; border-radius: 16px; background: var(--panel-2); border: 1px solid var(--line); color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; flex: none; display: flex; align-items: center; gap: 7px; }
+#rs-wallet:hover { border-color: var(--accent); }
+#rs-wallet.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+#rs-wallet .wi { font-size: 15px; }
+
+#rs-fav { display: flex; gap: 2px; height: 30px; padding: 0 10px; align-items: center; overflow: hidden; border-top: 1px solid var(--line); }
+#rs-fav button { display: flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 6px; color: var(--muted); max-width: 190px; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; background: none; border: 0; font: inherit; font-size: 12.5px; cursor: pointer; }
+#rs-fav button:hover { background: var(--panel-2); color: var(--ink); }
+#rs-fav button.w3 { color: #ffc42e; }
+#rs-fav button .rs-ic { font-size: 11px; color: var(--accent); }
+#rs-fav .sep { width: 1px; height: 16px; background: var(--line); margin: 0 6px; flex: none; }
+#rs-fav .empty { color: var(--faint); font-size: 12px; padding: 0 6px; }
+html.rs.nofav { --rs-top: 86px; } html.rs.nofav #rs-fav { display: none; }
+
+/* ---- the stage: one screen, or up to four side by side ---- */
+html.rs body > main { position: fixed; top: var(--rs-top); left: 0; right: 0; bottom: 0; max-width: none !important; margin: 0; padding: 0 !important;
+  display: grid; gap: 0; overflow: hidden; background: #0a0913; }
+html.rs.drawer body > main { right: var(--rs-drawer); }
+html.rs body[data-termdock] > main { bottom: var(--term-h, 38vh); }
+html.rs.split body > main { gap: 5px; padding: 5px !important; }
+html.rs main > section.tab { display: none; }
+html.rs main > section.tab.rs-shown { display: block; min-width: 0; min-height: 0; overflow: auto; background: var(--bg); max-width: none;
+  padding: 26px max(22px, calc((100% - 980px) / 2)) 48px; }
+html.rs main > section.tab.wide.rs-shown { padding-left: max(22px, calc((100% - 1260px) / 2)); padding-right: max(22px, calc((100% - 1260px) / 2)); }
+html.rs.split main > section.tab.rs-shown { padding: 16px 18px 36px; border-radius: 0 0 10px 10px; }
+html.rs main > section#explorer.rs-shown, html.rs main > section#terminal.rs-shown { padding: 16px 20px; }
+
+/* Web3 (V1's Browser screen): its own bar is the toolbar above, so only the page and its details show, full size. */
+html.rs main > section#browse.rs-shown { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+html.rs #browse .b-tabs, html.rs #browse .b-bar { display: none; }
+html.rs #browse .b-body { flex: 1; min-height: 0; align-items: stretch; gap: 0; grid-template-columns: minmax(0, 1fr) 320px; }
+html.rs #browse .b-body.noinfo { grid-template-columns: minmax(0, 1fr); }
+html.rs #browse .b-view { min-height: 0; height: 100%; border: 0; border-radius: 0; overflow: auto; background: var(--bg); }
+html.rs #browse .b-view:not(:has(> .b-frame)) { padding: 22px max(22px, calc((100% - 1100px) / 2)); }
+html.rs #browse .b-frame { height: 100%; }
+html.rs #browse .b-info { position: static; max-height: none; height: 100%; border: 0; border-left: 1px solid var(--line); border-radius: 0; }
+html.rs #browse .b-menu { position: fixed; top: calc(var(--rs-top) - 4px); right: 12px; }
+
+/* The wallet: V1's own Wallet screen, in a panel on the right, as the browser's wallet. */
+html.rs main > section#wallet.rs-drawer.rs-shown { position: fixed; top: var(--rs-top); right: 0; bottom: 0; width: var(--rs-drawer); z-index: 25;
+  padding: 18px 18px 40px; background: var(--panel); border-left: 1px solid var(--line); box-shadow: -18px 0 40px #0008; border-radius: 0; }
+html.rs body[data-termdock] main > section#wallet.rs-drawer.rs-shown { bottom: var(--term-h, 38vh); }
+/* The wallet panel's bar: the chain picker (moved here while the panel is open) and Close. */
+#rs-wbar { display: none; }
+html.rs.drawer #rs-wbar { display: flex; align-items: center; gap: 8px; position: fixed; top: var(--rs-top); right: 0; width: var(--rs-drawer); height: 56px; z-index: 27;
+  padding: 0 12px 0 16px; background: var(--panel); border-left: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+#rs-wbar .grow { flex: 1; }
+#rs-wbar .chainsel > button { height: 36px; padding: 0 12px 0 5px; border-radius: 18px; border: 1px solid var(--accent); background: var(--bg); color: var(--accent); font-weight: 600; }
+#rs-wbar .chainsel .sub { display: none; }
+#rs-wbar .chainsel .menu { top: 42px; left: 0; z-index: 60; max-height: calc(100vh - var(--rs-top) - 70px); overflow: auto; }
+html.rs main > section#wallet.rs-drawer.rs-shown { padding-top: 72px; }
+
+/* Pane heads, in split view. */
+.rs-ph { display: none; }
+html.rs.split .rs-ph { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 6px 0 12px; background: var(--panel); border-radius: 10px 10px 0 0;
+  border-top: 2px solid transparent; font-size: 12.5px; color: var(--muted); min-width: 0; user-select: none; }
+html.rs.split .rs-ph.on { border-top-color: var(--accent); color: var(--ink); }
+.rs-ph .rs-ic { color: var(--accent); font-weight: 700; font-size: 11px; }
+.rs-ph .rs-t { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rs-ph .rs-icon { width: 24px; height: 24px; font-size: 12px; }
+.rs-split-h { position: absolute; z-index: 5; }
+.rs-split-h.col { top: 0; bottom: 0; width: 9px; margin-left: -4.5px; cursor: col-resize; }
+.rs-split-h.row { left: 0; right: 0; height: 9px; margin-top: -4.5px; cursor: row-resize; }
+.rs-split-h:hover, .rs-split-h.drag { background: var(--accent-soft); }
+html.rs.resizing main iframe { pointer-events: none; }
+
+/* A Web3 page pinned beside the others: the page itself, as V1's "open in its own window" shows it. */
+.rs-framepane { display: none; }
+html.rs .rs-framepane.rs-shown { display: block; background: #fff; min-width: 0; min-height: 0; border-radius: 0 0 10px 10px; overflow: hidden; }
+.rs-framepane iframe { width: 100%; height: 100%; border: 0; display: block; }
+
+/* ---- the new tab page ---- */
+#rs-start { display: none; }
+html.rs #rs-start.rs-shown { display: block; overflow: auto; min-width: 0; min-height: 0; background:
+  radial-gradient(1200px 500px at 50% -120px, #2a1f4f 0%, transparent 70%), radial-gradient(700px 300px at 85% 10%, #3a2a0a55, transparent 70%), var(--bg); }
+.rs-start-in { max-width: 980px; margin: 0 auto; padding: 44px 28px 60px; text-align: center; }
+.rs-hero { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; font-size: 44px; font-weight: 300; letter-spacing: -.01em; line-height: 1.1; }
+.rs-hero b { font-weight: 800; background: linear-gradient(90deg, #ffc42e, #ff8a45 60%, #b18cff); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.rs-hero .rs-big { width: 128px; height: 128px; -webkit-user-drag: none; filter: drop-shadow(0 0 30px #ffc42e48); }
+.rs-sub { color: var(--muted); margin: 10px 0 0; font-size: 14px; }
+.rs-sub .k { color: var(--ink); }
+#rs-q { width: 100%; margin-top: 30px; padding: 16px 24px; border-radius: 30px; border: 1px solid var(--line); background: var(--panel); outline: none; font: inherit; font-size: 15px;
+  color: var(--ink); box-shadow: 0 10px 40px #0006; }
+#rs-q:focus { border-color: #ffc42e; box-shadow: 0 0 0 4px #ffc42e1f, 0 10px 40px #0006; }
+.rs-h3 { text-align: left; color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .09em; margin: 38px 0 12px; display: flex; align-items: center; gap: 10px; }
+.rs-h3::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.rs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; text-align: left; }
+.rs-tile { display: flex; gap: 12px; align-items: flex-start; padding: 14px; border-radius: 14px; background: var(--panel); border: 1px solid var(--line); cursor: pointer; color: var(--ink);
+  font: inherit; text-align: left; transition: border-color .12s, transform .12s, box-shadow .12s; position: relative; }
+.rs-tile:hover { border-color: var(--accent); transform: translateY(-2px); box-shadow: 0 10px 30px #0007; }
+.rs-tile .ti { width: 40px; height: 40px; border-radius: 11px; flex: none; display: flex; align-items: center; justify-content: center; font-size: 17px; font-weight: 800;
+  background: var(--panel-2); color: var(--accent); }
+.rs-tile.w3 .ti { background: #3a2e08; color: #ffc42e; }
+.rs-tile .tn { font-weight: 700; font-size: 14px; }
+.rs-tile .td { color: var(--muted); font-size: 12px; margin-top: 2px; line-height: 1.35; }
+.rs-tile .rs-dot { position: absolute; top: 10px; right: 10px; width: 8px; height: 8px; border-radius: 50%; background: var(--rs-red); }
+.rs-tile.dev .ti { background: #12233f; color: #7fb0ff; }
+.rs-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.rs-chip { padding: 7px 13px; border-radius: 18px; border: 1px solid var(--rs-w3line); background: var(--rs-w3bg); color: #ffc42e; font: inherit; font-size: 13px; cursor: pointer; max-width: 260px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rs-chip:hover { border-color: #ffc42e; }
+.rs-empty { color: var(--faint); font-size: 13px; text-align: left; }
+
+/* ---- menus, suggestions, toast ---- */
+.rs-pop { position: fixed; z-index: 80; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 14px 44px #000b; padding: 6px; min-width: 250px; max-height: 76vh; overflow: auto; }
+.rs-pop button { display: flex; width: 100%; text-align: left; padding: 8px 12px; border-radius: 8px; gap: 10px; align-items: center; background: none; border: 0; color: var(--ink); font: inherit; font-size: 13px; cursor: pointer; }
+.rs-pop button:hover, .rs-pop button.sel { background: var(--panel-2); }
+.rs-pop button:disabled { opacity: .4; cursor: default; background: none; }
+.rs-pop button .rs-ic { width: 20px; text-align: center; color: var(--accent); font-weight: 700; font-size: 12px; flex: none; }
+.rs-pop button kbd { margin-left: auto; color: var(--faint); font: 11px Consolas, ui-monospace, monospace; }
+.rs-pop button .ck { margin-left: auto; color: var(--accent); }
+.rs-pop hr { border: 0; border-top: 1px solid var(--line); margin: 5px 0; }
+.rs-pop .lab { color: var(--faint); font-size: 10.5px; padding: 7px 12px 3px; text-transform: uppercase; letter-spacing: .08em; }
+.rs-pop .w3 { color: #ffc42e; }
+#rs-sug { min-width: 0; }
+#rs-sug button small { color: var(--faint); margin-left: auto; font-size: 11px; }
+#rs-toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 90; background: var(--panel-2); border: 1px solid var(--accent); padding: 10px 18px;
+  border-radius: 20px; box-shadow: 0 6px 30px #000a; max-width: 80vw; font-size: 13px; }
+
+/* ---- the classic layout's way back ---- */
+#rs-back-to { display: none; }
+html:not(.rs) #rs-back-to { display: inline-block; margin-left: 10px; }
+
+/* A narrow Web3 pane (split view, a small window): the page gets the width, its details step aside (ⓘ in a wide pane). */
+html.rs #browse.rs-shown { container-type: inline-size; container-name: rsw3; }
+@container rsw3 (max-width: 860px) {
+  html.rs #browse .b-body { grid-template-columns: minmax(0, 1fr); }
+  html.rs #browse .b-info { display: none; }
+}
+html.rs .rs-framepane.rs-shown { display: flex; flex-direction: column; background: var(--bg); }
+.rs-framepane iframe { flex: 1; height: auto; min-height: 0; background: #fff; }
+/* V1's unread count on a screen (Messages), on its tab and tile. */
+.rs-dot.n { width: auto; height: 16px; min-width: 16px; padding: 0 5px; border-radius: 9px; color: #fff; font-size: 10.5px; font-weight: 700; line-height: 16px; text-align: center; }
+.rs-tile .rs-dot.n { top: 10px; right: 10px; }
+
+/* V1's accent also means "fine" (an arcade that answers, OK messages, progress): that stays green here, so gold only
+   ever means "selected" and a slow or idle arcade (yellow, grey) still stands out. */
+html.rs .mt-dot:not(.slow):not(.off), html.rs .dot { background: var(--rs-green); }
+html.rs .pill.ok { color: var(--rs-green); border-color: var(--rs-green); }
+html.rs .msg.ok, html.rs .chain .state.on { color: var(--rs-green); }
+html.rs .chain .bar > i, html.rs .stages .bar > i { background: var(--rs-green); }
+html.rs .toast.ok { border-left-color: var(--rs-green); }
+/* The wallet button's picture: the account's profile picture, round, where the ◈ was. */
+#rs-wallet .wi.pfp { width: 22px; height: 22px; margin-left: -6px; border-radius: 50%; overflow: hidden; flex: none; box-shadow: 0 0 0 1.5px var(--accent); display: inline-flex; }
+#rs-wallet .wi.pfp img { width: 100%; height: 100%; object-fit: cover; display: block; }
+/* In the wallet panel every wallet tab stays on the panel: the row wraps onto a second line instead of running off. */
+html.rs section#wallet.rs-drawer .wl-tabs { flex-wrap: wrap; gap: 2px 0; }
+html.rs section#wallet.rs-drawer .wl-tabs button { padding: 8px 10px; white-space: nowrap; }
