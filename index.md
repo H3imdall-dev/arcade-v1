@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-231 items, read from Arcade Git up to ARCADE block 23722.
+233 items, read from Arcade Git up to ARCADE block 23766.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
@@ -231,7 +231,9 @@
 | [#225](items/0225.md) | Issue | open | @strawberry | 22894 | HDPlay: what to settle before rules version 14 gets a height |
 | [#226](items/0226.md) | Issue | open | @strawberry | 22894 | Riffs groups: match one person on a borrowed chain when two keepers agree |
 | [#227](items/0227.md) | Pull request | merged | @strawberry | 22929 | Small fixes after v0.1.244: Windows tests, faucet follow-ups, wallet maps and split box |
-| [#228](items/0228.md) | Pull request | open | @the_wizard | 23148 | HDPlay: signed op text, history cap, per-game keys, an off switch and late start (#225) |
-| [#229](items/0229.md) | Pull request | open | @yourfirstname | 23325 | Browser: the address bar takes what the Arcade Browser's Web3 bar takes |
-| [#230](items/0230.md) | Pull request | open | @the_wizard | 23497 | Desktop: a browser layout for the window, and chain/name addresses in Browse |
+| [#228](items/0228.md) | Pull request | closed | @the_wizard | 23148 | HDPlay: signed op text, history cap, per-game keys, an off switch and late start (#225) |
+| [#229](items/0229.md) | Pull request | merged | @yourfirstname | 23325 | Browser: the address bar takes what the Arcade Browser's Web3 bar takes |
+| [#230](items/0230.md) | Pull request | merged | @the_wizard | 23497 | Desktop: a browser layout for the window, and chain/name addresses in Browse |
 | [#231](items/0231.md) | Pull request | open | @yourfirstname | 23602 | dns sites: open a name's dns records as its site, beside deploys, with the abuse closed |
+| [#232](items/0232.md) | Pull request | open | @the_wizard | 23725 | HDPlay: signed op text, history cap, per-game keys, an off switch and late start (#225, replaces #228) |
+| [#233](items/0233.md) | Issue | open | @strawberry | 23735 | Notice: update to v0.1.246 before ARCADE block 24,000 (rules versions 12 and 14 start there) |
