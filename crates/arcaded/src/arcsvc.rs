@@ -4149,6 +4149,9 @@ fn hdplay_unpaid(node: &Node, p: &'static ChainParams, listing: Option<(arcade_a
     if arcade_ledger::hdplay::from(p).is_none() || !crate::chains::indexes_of(node, p).iter().any(|i| i == "maps") {
         return None;
     }
+    if !crate::hdplayset::running(node) {
+        return Some(json!({"index": "hdplay", "why": "switched off here (hdplay.set): neither kept, sealed nor paid"}));
+    }
     let (net, at) = listing?;
     if !arcade_arc::segment::family_at(&net, f, at) {
         let kept = crate::arcseg::journal_span(node, p, f).is_some();

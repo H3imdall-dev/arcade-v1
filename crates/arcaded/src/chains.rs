@@ -211,7 +211,13 @@ fn register_shared(node: &Node, p: &'static ChainParams, indexes: &[String], sha
                 if riders.contains(&"tokens") {
                     long_ticks_catch_up(node, p, crate::shares::groups_of(&share["tok"]));
                 }
-                node.chain.add_indexer(c, Arc::new(OrdIndexer::shared(&riders, crate::shares::groups_of(&share["ord"]), crate::shares::groups_of(&share["tok"]))))
+                let mut ord = OrdIndexer::shared(&riders, crate::shares::groups_of(&share["ord"]), crate::shares::groups_of(&share["tok"]));
+                // HDPlay rides with the maps unless it is switched off here (crate::hdplayset).
+                if !crate::hdplayset::running(node) {
+                    ord = ord.without("hdplay");
+                    crate::hdplayset::clear_when_off(node, p);
+                }
+                node.chain.add_indexer(c, Arc::new(ord))
             }
             _ => Ok(()),
         };

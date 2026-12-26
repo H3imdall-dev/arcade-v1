@@ -543,6 +543,20 @@ mod tests {
         assert!(!verifymessage(&a, &s, PEPECOIN_MAGIC, "arcade-realtime\ny"));
     }
 
+    /// An HDPlay op signed with the wallet's signmessage (docs/HDPLAY.md "Signed ops") is one the index reads.
+    #[test]
+    fn hdplay_ops_sign_with_signmessage() {
+        let k = SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let a = p2pkh_address(&k.public_key(SECP256K1), 0x1e);
+        let text = r#"{"p":"hdplay","op":"save","tag":"demogame","map":"3.dogemap","rev":1,"nonce":"a1"}"#;
+        let sig = signmessage(&k, arcade_ledger::hdplay::MAGIC, text);
+        let body = format!("{},\"sig\":\"{sig}\"}}", &text[..text.len() - 1]);
+        assert_eq!(arcade_ledger::hdplay::signed(body.as_bytes(), &a).as_deref(), Some(text));
+        assert!(verifymessage(&a, &sig, "Dogecoin Signed Message:\n", text));
+        let other = p2pkh_address(&SecretKey::from_slice(&[8u8; 32]).unwrap().public_key(SECP256K1), 0x1e);
+        assert!(arcade_ledger::hdplay::signed(body.as_bytes(), &other).is_none());
+    }
+
     #[test]
     fn wif_and_messages() {
         let k = SecretKey::from_slice(&[7u8; 32]).unwrap();

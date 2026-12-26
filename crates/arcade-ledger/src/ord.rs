@@ -468,6 +468,12 @@ impl OrdIndexer {
         OrdIndexer { hooks, groups: None, packs_from: None, member_page: MEMBER_PAGE }
     }
 
+    /// Without one rider (HDPlay switched off: arcaded's hdplayset).
+    pub fn without(mut self, name: &str) -> OrdIndexer {
+        self.hooks.retain(|h| h.name() != name);
+        self
+    }
+
     /// Shared storage: ord records for `ord_groups` and token ticks in `tok_groups` only
     /// (None = all). The location map is always whole.
     pub fn shared(riders: &[&str], ord_groups: Option<Vec<u8>>, tok_groups: Option<Vec<u8>>) -> OrdIndexer {

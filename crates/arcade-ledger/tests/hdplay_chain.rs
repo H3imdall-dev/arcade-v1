@@ -101,6 +101,23 @@ fn block(prev: Hash256, txs: Vec<Tx>, time: u32) -> Block {
 /// A coin: (txid, vout, value).
 type Coin = (Hash256, u32, u64);
 
+/// A Dogecoin signed message of `text` by `k` (the wallet's signmessage: compact, recoverable, compressed key), base64.
+fn sign_text(text: &str, k: &Key) -> String {
+    use base64::Engine as _;
+    let rs = SECP256K1.sign_ecdsa_recoverable(&secp256k1::Message::from_digest(hd::message_digest(text)), &k.sk);
+    let (rec, sig) = rs.serialize_compact();
+    let mut raw = vec![31 + rec.to_i32() as u8];
+    raw.extend_from_slice(&sig);
+    base64::engine::general_purpose::STANDARD.encode(raw)
+}
+
+/// An op as a game writes it (docs/HDPLAY.md "Signed ops"): its JSON text, then that text's signature as its last
+/// member: `{...,"sig":"<base64>"}`.
+fn signed_op(v: &Value, k: &Key) -> Vec<u8> {
+    let s = v.to_string();
+    format!("{},\"sig\":\"{}\"}}", &s[..s.len() - 1], sign_text(&s, k)).into_bytes()
+}
+
 struct Chain {
     db: ChainDb,
     p: &'static ChainParams,
@@ -172,8 +189,9 @@ impl Chain {
     fn inscribe(&mut self, ct: &str, body: &[u8], k: &Key) -> (String, Coin) {
         self.inscribe_by(ct, body, Some(k), &k.script())
     }
+    /// An op inscribed by `k`, signed by `k` as a game signs it ([`signed_op`]).
     fn json(&mut self, v: Value, k: &Key) -> (String, Coin) {
-        self.inscribe("application/json", v.to_string().as_bytes(), k)
+        self.inscribe("application/json", &signed_op(&v, k), k)
     }
     /// The inscription on `coin` sent whole to `to`.
     fn send(&mut self, coin: Coin, to: &[u8]) -> Coin {
@@ -313,9 +331,9 @@ fn a_game_deploys_tests_goes_live_and_trades() {
     assert_eq!(hd::items_of(&ch.db, p, &pl_addr, Some("demogame")).len(), 1);
     let open = |id: &str, map: Option<&str>| json!({"p": "hdplay", "op": "open", "tag": "demogame", "item": id, "map": map});
     // Inscribed by someone else to the player's address: not the player's opening.
-    ch.inscribe_by("application/json", open(&items[0].0, Some("1.dogemap")).to_string().as_bytes(), Some(&stranger), &player.script());
+    ch.inscribe_by("application/json", &signed_op(&open(&items[0].0, Some("1.dogemap")), &stranger), Some(&stranger), &player.script());
     // No key in its lock: no signer.
-    ch.inscribe_by("application/json", open(&items[0].0, Some("1.dogemap")).to_string().as_bytes(), None, &player.script());
+    ch.inscribe_by("application/json", &signed_op(&open(&items[0].0, Some("1.dogemap")), &player), None, &player.script());
     // A supply crate needs a claimed map.
     ch.json(open(&items[0].0, Some("77.dogemap")), &player);
     ch.json(open(&items[0].0, None), &player);
@@ -417,7 +435,12 @@ fn a_game_deploys_tests_goes_live_and_trades() {
     assert_eq!(ch.info(&items[1].0)["feeUnpaid"], false);
     assert_eq!(ch.info(&items[1].0)["status"], "sealed", "paid off");
     assert_eq!(hd::unpaid(&ch.db, p, "demogame", 0, 20)["total"], 0);
+    // The same signed op again counts for nothing (a signed op is read once); with a nonce of its own it is a new op.
     ch.json(open(&items[1].0, Some("2.dogemap")), &buyer);
+    assert_eq!(ch.info(&items[1].0)["opened"], false, "read once");
+    let mut again = open(&items[1].0, Some("2.dogemap"));
+    again["nonce"] = json!(2);
+    ch.json(again, &buyer);
     assert_eq!(ch.info(&items[1].0)["opened"], true);
     let a = ch.info(&items[1].0);
     assert_eq!((a["status"].as_str(), a["canOpen"].as_bool(), a["canList"].as_bool()), (Some("opened"), Some(false), Some(false)), "{a}");
@@ -552,11 +575,50 @@ fn an_unbuilt_game_lapses_and_its_tag_is_free_again() {
     ch.mine(vec![]);
     assert!(ch.game("pokedoge")["lapsed"] == true, "lapsed by now: {}", ch.game("pokedoge"));
     assert_eq!(ch.info(&junk[0].0)["counts"], false);
-    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "pokedoge", "v": 1, "name": "PokeDoge", "series": {"items": entries(&real, "card", 1)}}), &maker);
+    // (Its own nonce: the same deploy signed again is the op already read.)
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "pokedoge", "v": 1, "name": "PokeDoge", "nonce": 2, "series": {"items": entries(&real, "card", 1)}}), &maker);
     let g = ch.game("pokedoge");
     assert_eq!((g["owner"].as_str(), g["live"].as_bool()), (Some(maker.addr(p).as_str()), Some(true)), "{g}");
     assert_eq!(ch.info(&real[0].0)["counts"], true);
     assert_eq!(ch.info(&junk[0].0)["counts"], false, "the lapsed game's items stay dead");
+}
+
+#[test]
+fn every_op_is_signed_by_its_signer_and_read_once() {
+    let (maker, other) = (Key::new(1), Key::new(2));
+    let mut ch = Chain::new();
+    let p = ch.p;
+    let items = ch.pictures(&maker, 10, 0);
+    let deploy = json!({"p": "hdplay", "op": "deploy", "tag": "signed", "v": 1, "name": "Signed", "test": true, "series": {"items": entries(&items, "card", 1)}});
+    let text = deploy.to_string();
+    let with_sig = |s: &str, sig: &str| format!("{},\"sig\":\"{}\"}}", &s[..s.len() - 1], sig).into_bytes();
+    // No sig; signed by another key; the text changed after signing; sig not the last member; not base64: none count.
+    ch.inscribe("application/json", text.as_bytes(), &maker);
+    ch.inscribe("application/json", &with_sig(&text, &sign_text(&text, &other)), &maker);
+    let changed = text.replace("\"Signed\"", "\"Swapped\"");
+    ch.inscribe("application/json", &with_sig(&changed, &sign_text(&text, &maker)), &maker);
+    let mut late = deploy.clone();
+    late["sig"] = json!(sign_text(&text, &maker));
+    late["x"] = json!(1);
+    ch.inscribe("application/json", late.to_string().as_bytes(), &maker);
+    ch.inscribe("application/json", &with_sig(&text, "not base64!"), &maker);
+    assert!(ch.game("signed").is_null(), "{}", ch.game("signed"));
+    // Signed as a game signs it: counts.
+    let (id, _) = ch.json(deploy.clone(), &maker);
+    let g = ch.game("signed");
+    assert_eq!((g["id"].as_str(), g["owner"].as_str()), (Some(id.as_str()), Some(maker.addr(p).as_str())), "{g}");
+    // The same signed update inscribed twice is read once.
+    let rename = json!({"p": "hdplay", "op": "update", "tag": "signed", "name": "Renamed"});
+    ch.json(rename.clone(), &maker);
+    ch.json(rename, &maker);
+    assert_eq!(ch.game("signed")["history"].as_array().map(|h| h.len()), Some(2));
+    // The history keeps the one in effect and what follows it: at most HIST_MOST.
+    for i in 0..(hd::HIST_MOST + 6) {
+        ch.json(json!({"p": "hdplay", "op": "update", "tag": "signed", "name": format!("Name {i}")}), &maker);
+    }
+    let g = ch.game("signed");
+    assert_eq!(g["history"].as_array().map(|h| h.len()), Some(hd::HIST_MOST), "{g}");
+    assert_eq!(g["name"], format!("Name {}", hd::HIST_MOST + 5));
 }
 
 #[test]
@@ -580,7 +642,9 @@ fn saves_and_what_came_before_the_index() {
     assert_eq!(hd::saves(&ch.db, p, "nogame", None, 0, 50)["total"], 0);
     // The save max raised by update.
     ch.json(json!({"p": "hdplay", "op": "update", "tag": "demogame", "saves": {"max": 4000}}), &creator);
-    let (s8, _) = ch.json(save(8, &"z".repeat(2500)), &player);
+    let mut big = save(8, &"z".repeat(2500));
+    big["nonce"] = json!(2);
+    let (s8, _) = ch.json(big, &player);
     assert_eq!(hd::saves(&ch.db, p, "demogame", Some(3), 0, 50)["items"][0]["save_id"], s8.as_str());
     // The map sold: its new holder starts afresh.
     ch.send(map, &stranger.script());
@@ -755,7 +819,9 @@ fn a_world_is_sold_with_its_map() {
     ch.json(list(&s2, &forged), &stranger);
     ch.json(json!({"p": "hdplay", "op": "list", "tag": tag, "map": "8.dogemap", "save": s2, "price": price, "fee": fee - 1, "psbt": psbt}), &player);
     assert!(info(&ch)["listing"].is_null(), "{}", info(&ch));
-    let (l2, _) = ch.json(list(&s2, &psbt), &player);
+    let mut l = list(&s2, &psbt);
+    l["nonce"] = json!(2);
+    let (l2, _) = ch.json(l, &player);
     let i = info(&ch);
     assert_eq!((i["listing"]["listingId"].as_str(), i["listing"]["save_id"].as_str(), i["listing"]["builtBy"].as_str()), (Some(l2.as_str()), Some(s2.as_str()), Some(player.addr(p).as_str())), "{i}");
     // Saving again ends it; listed again with the new world.
