@@ -14,32 +14,32 @@
 //! op's text, so without it anyone relaying or mining the reveal could change the text and keep the signer.
 //!
 //! Tables (riding on ord.v1 with maps, undo-logged with each block; C = chain number, g = the deploy's number):
-//!   maps.hdplay.v1.cand     C|iid                      -> {s signer, h holder, t txid (internal hex), v vout, o offset, at}
-//!   maps.hdplay.v1.game     C|tag (var)                -> {id, g, h, owner, deployer, minters, name, hist [{from, bps, min, pay, smax, name}],
+//!   maps.hdplay.v2.cand     C|iid                      -> {s signer, h holder, t txid (internal hex), v vout, o offset, at}
+//!   maps.hdplay.v2.game     C|tag (var)                -> {id, g, h, owner, deployer, minters, name, hist [{from, bps, min, pay, smax, name}],
 //!                                                         saves {on, from} | null, closed, built}
-//!   maps.hdplay.v1.series   C|tag|g u64|n u32|test u8  -> {h, id, count}
-//!   maps.hdplay.v1.def      C|number u64               -> {kinds} (a deploy's or series' kinds)
-//!   maps.hdplay.v1.item     C|iid                      -> {tag, g, s series, test, kind, tier, n, name, info, h, def}
-//!   maps.hdplay.v1.held     C|holder (var)|iid         -> ()
-//!   maps.hdplay.v1.save     C|tag|map n u64|number u64 -> {i id, r rev, m maker, h height}       (saves on Dogemaps)
-//!   maps.hdplay.v1.slot     C|tag|"p"|player (var)|slot u64|number u64, or C|tag|"i"|iid|number u64 -> {i, r, m, h}
+//!   maps.hdplay.v2.series   C|tag|g u64|n u32|test u8  -> {h, id, count}
+//!   maps.hdplay.v2.def      C|number u64               -> {kinds} (a deploy's or series' kinds)
+//!   maps.hdplay.v2.item     C|iid                      -> {tag, g, s series, test, kind, tier, n, name, info, h, def}
+//!   maps.hdplay.v2.held     C|holder (var)|iid         -> ()
+//!   maps.hdplay.v2.save     C|tag|map n u64|number u64 -> {i id, r rev, m maker, h height}       (saves on Dogemaps)
+//!   maps.hdplay.v2.slot     C|tag|"p"|player (var)|slot u64|number u64, or C|tag|"i"|iid|number u64 -> {i, r, m, h}
 //!                                                         (saves on a player's slots, or on an item)
-//!   maps.hdplay.v1.carry    C|tag|map n u64            -> {to, at, save}: the save a Dogemap carried at its last move
-//!   maps.hdplay.v1.mlist    C|tag|map n u64            -> {id, number, h, price, fee, to, seller, claim, t, v, sig, pk, pay, psbt, save, rev}
+//!   maps.hdplay.v2.carry    C|tag|map n u64            -> {to, at, save}: the save a Dogemap carried at its last move
+//!   maps.hdplay.v2.mlist    C|tag|map n u64            -> {id, number, h, price, fee, to, seller, claim, t, v, sig, pk, pay, psbt, save, rev}
 //!                                                         (a Dogemap listed with its world, in a game that carries saves on)
-//!   maps.hdplay.v1.open     C|iid                      -> {receipt, by, map, h, number, tag}
-//!   maps.hdplay.v1.opened   C|by (var)|iid             -> ()
-//!   maps.hdplay.v1.listing  C|iid                      -> {id, number, h, price, fee, to, seller, t, v, sig, pk, pay, psbt}
-//!   maps.hdplay.v1.sale     C|iid|h u32|txid           -> {tag, buyer, seller, price, fee, paid, h, txid, listing | mint, test}
-//!   maps.hdplay.v1.sale_by  C|address (var)|iid|h u32|txid -> ()
-//!   maps.hdplay.v1.fee      C|iid                      -> {owed, sold_for, to, h}
-//!   maps.hdplay.v1.mint     C|iid                      -> {price, pay, to, sig, pk, t, v, psbt, by, h; sold txid, buyer, sh once minted}
-//!   maps.hdplay.v1.state    C|"fill"                   -> the fill's place (not undo-logged; [`fill`])
-//!   maps.hdplay.v1.seen     C|sha256(body)             -> number u64: a signed op's bytes, read once ([`signed`])
-//!   maps.hdplay.v1.list_tag C|tag (var)|iid            -> (): a game's listings
-//!   maps.hdplay.v1.fee_tag  C|tag (var)|iid            -> (): a game's unpaid fees
-//!   maps.hdplay.v1.sale_tag C|tag (var)|iid|h u32|txid -> (): a game's sales
-//!   maps.hdplay.v1.map_game C|tag (var)                -> (): the games whose saves are on Dogemaps
+//!   maps.hdplay.v2.open     C|iid                      -> {receipt, by, map, h, number, tag}
+//!   maps.hdplay.v2.opened   C|by (var)|iid             -> ()
+//!   maps.hdplay.v2.listing  C|iid                      -> {id, number, h, price, fee, to, seller, t, v, sig, pk, pay, psbt}
+//!   maps.hdplay.v2.sale     C|iid|h u32|txid           -> {tag, buyer, seller, price, fee, paid, h, txid, listing | mint, test}
+//!   maps.hdplay.v2.sale_by  C|address (var)|iid|h u32|txid -> ()
+//!   maps.hdplay.v2.fee      C|iid                      -> {owed, sold_for, to, h}
+//!   maps.hdplay.v2.mint     C|iid                      -> {price, pay, to, sig, pk, t, v, psbt, by, h; sold txid, buyer, sh once minted}
+//!   maps.hdplay.v2.state    C|"fill"                   -> the fill's place (not undo-logged; [`fill`])
+//!   maps.hdplay.v2.seen     C|sha256(signer \n text)   -> number u64: a signed op, read once ([`signed`])
+//!   maps.hdplay.v2.list_tag C|tag (var)|iid            -> (): a game's listings
+//!   maps.hdplay.v2.fee_tag  C|tag (var)|iid            -> (): a game's unpaid fees
+//!   maps.hdplay.v2.sale_tag C|tag (var)|iid|h u32|txid -> (): a game's sales
+//!   maps.hdplay.v2.map_game C|tag (var)                -> (): the games whose saves are on Dogemaps
 
 use crate::ord::{iid_str, parse_iid, Born, Moved, OrdHook};
 use arcade_chain::encode::write_varint;
@@ -52,29 +52,29 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub const P: &str = "hdplay";
-pub const CAND: &str = "maps.hdplay.v1.cand";
-pub const GAME: &str = "maps.hdplay.v1.game";
-pub const SERIES: &str = "maps.hdplay.v1.series";
-pub const DEF: &str = "maps.hdplay.v1.def";
-pub const ITEM: &str = "maps.hdplay.v1.item";
-pub const HELD: &str = "maps.hdplay.v1.held";
-pub const SAVE: &str = "maps.hdplay.v1.save";
-pub const SLOT: &str = "maps.hdplay.v1.slot";
-pub const CARRY: &str = "maps.hdplay.v1.carry";
-pub const MLIST: &str = "maps.hdplay.v1.mlist";
-pub const OPEN: &str = "maps.hdplay.v1.open";
-pub const OPENED: &str = "maps.hdplay.v1.opened";
-pub const LISTING: &str = "maps.hdplay.v1.listing";
-pub const SALE: &str = "maps.hdplay.v1.sale";
-pub const SALE_BY: &str = "maps.hdplay.v1.sale_by";
-pub const FEE: &str = "maps.hdplay.v1.fee";
-pub const MINT: &str = "maps.hdplay.v1.mint";
-pub const STATE: &str = "maps.hdplay.v1.state";
-pub const SEEN: &str = "maps.hdplay.v1.seen";
-pub const LIST_TAG: &str = "maps.hdplay.v1.list_tag";
-pub const FEE_TAG: &str = "maps.hdplay.v1.fee_tag";
-pub const SALE_TAG: &str = "maps.hdplay.v1.sale_tag";
-pub const MAP_GAME: &str = "maps.hdplay.v1.map_game";
+pub const CAND: &str = "maps.hdplay.v2.cand";
+pub const GAME: &str = "maps.hdplay.v2.game";
+pub const SERIES: &str = "maps.hdplay.v2.series";
+pub const DEF: &str = "maps.hdplay.v2.def";
+pub const ITEM: &str = "maps.hdplay.v2.item";
+pub const HELD: &str = "maps.hdplay.v2.held";
+pub const SAVE: &str = "maps.hdplay.v2.save";
+pub const SLOT: &str = "maps.hdplay.v2.slot";
+pub const CARRY: &str = "maps.hdplay.v2.carry";
+pub const MLIST: &str = "maps.hdplay.v2.mlist";
+pub const OPEN: &str = "maps.hdplay.v2.open";
+pub const OPENED: &str = "maps.hdplay.v2.opened";
+pub const LISTING: &str = "maps.hdplay.v2.listing";
+pub const SALE: &str = "maps.hdplay.v2.sale";
+pub const SALE_BY: &str = "maps.hdplay.v2.sale_by";
+pub const FEE: &str = "maps.hdplay.v2.fee";
+pub const MINT: &str = "maps.hdplay.v2.mint";
+pub const STATE: &str = "maps.hdplay.v2.state";
+pub const SEEN: &str = "maps.hdplay.v2.seen";
+pub const LIST_TAG: &str = "maps.hdplay.v2.list_tag";
+pub const FEE_TAG: &str = "maps.hdplay.v2.fee_tag";
+pub const SALE_TAG: &str = "maps.hdplay.v2.sale_tag";
+pub const MAP_GAME: &str = "maps.hdplay.v2.map_game";
 pub const TABLES: &[&str] = &[
     CAND, GAME, SERIES, DEF, ITEM, HELD, SAVE, SLOT, CARRY, MLIST, OPEN, OPENED, LISTING, SALE, SALE_BY, FEE, MINT, STATE, SEEN, LIST_TAG, FEE_TAG,
     SALE_TAG, MAP_GAME,
@@ -88,9 +88,11 @@ pub const HIST_MOST: usize = 64;
 /// The format version a deploy must give.
 pub const V: u64 = 1;
 /// Dogecoin: the first block read.
-/// CONSENSUS: set ahead of the tip in the release that ships it (as rules heights are), so every arcade that updates in
-/// time reads HDPlay live from this block and its journal (family 15) runs from here; a placeholder until then.
-pub const DOGE_FROM: u32 = 6_520_000;
+/// CONSENSUS: about when ARCADE rules version 14 starts (block 25,000, 2026-12-28; Martin 2026-12-25), and ahead of the tip
+/// (6,514,062) in the release that ships it, so every arcade that updates in time reads HDPlay live from this block and its
+/// journal (family 15) runs from here. (v0.1.244 and v0.1.245 named 6,520,000 and read ops unsigned: their rows were
+/// maps.hdplay.v1, not read any more.)
+pub const DOGE_FROM: u32 = 6_518_000;
 /// A game nothing is built on lapses this many blocks after its deploy (about 6 months of Dogecoin blocks).
 pub const HOLD: u32 = 262_800;
 /// On a regtest chain (tests).
@@ -653,10 +655,9 @@ fn op_born(l: &Logged, c: u16, b: &Born, replay: bool) -> Result<()> {
     let (Some(tag), Some(op), Some(signer)) = (v["tag"].as_str().filter(|t| tag_ok(t)), v["op"].as_str(), b.signer.as_deref()) else { return Ok(()) };
     // Signed by the signer's own key, and not read before: the same signed op inscribed again (or put in place of another
     // in a reveal) counts once.
-    if signed(b.body, signer).is_none() {
-        return Ok(());
-    }
-    let seen = KeyBuf::new().u16(c).bytes(&Sha256::digest(b.body)).done();
+    let Some(text) = signed(b.body, signer) else { return Ok(()) };
+    // (By what was signed and by whom, never by the inscribed bytes: one signature can be written in two valid forms.)
+    let seen = KeyBuf::new().u16(c).bytes(&Sha256::digest(format!("{signer}\n{text}"))).done();
     if l.get(SEEN, &seen)?.is_some() {
         return Ok(());
     }
@@ -1869,7 +1870,7 @@ pub fn saves(db: &ChainDb, p: &ChainParams, tag: &str, map: Option<u64>, offset:
     found.sort_by(|a, b| b["number"].as_u64().cmp(&a["number"].as_u64()));
     let total = found.len();
     let items: Vec<Value> = found.into_iter().skip(offset).take(n.clamp(1, 500)).collect();
-    json!({"tag": tag, "total": total, "offset": offset, "complete": filled(db, c), "items": items})
+    json!({"tag": tag, "total": total, "offset": offset, "complete": filled(db, p), "items": items})
 }
 
 /// A Dogemap as game `tag` sees it: its claim id, holder, the world that counts on it, its listing with its world (if
@@ -2011,15 +2012,37 @@ pub fn slot_saves(db: &ChainDb, p: &ChainParams, tag: &str, q: &Value, offset: u
     found.sort_by(|a, b| b["number"].as_u64().cmp(&a["number"].as_u64()));
     let total = found.len();
     let items: Vec<Value> = found.into_iter().skip(offset).take(n.clamp(1, 500)).collect();
-    json!({"tag": tag, "on": on, "total": total, "offset": offset, "complete": filled(db, c), "items": items})
+    json!({"tag": tag, "on": on, "total": total, "offset": offset, "complete": filled(db, p), "items": items})
 }
 
 // ---------------------------------------------------------------- what came before this index
 
 /// Whether this arcade has all there is of HDPlay here: the background [`fill`] is done and found no operation of a game from
 /// before this index ran. With one, openings, listings, offers, sales and fees of that time are missing here.
-pub fn filled(db: &ChainDb, c: u16) -> bool {
-    db.store(c).read(|r| r.get(STATE, &state_key(c, b"fill"))).ok().flatten().as_deref() == Some(&b"done"[..])
+///
+/// Past the chain's first HDPlay block that takes having read that block itself ([`started`]): an arcade that went over it
+/// on an older version finds nothing in the fill that says what moved meanwhile.
+pub fn filled(db: &ChainDb, p: &ChainParams) -> bool {
+    let c = p.chain_no;
+    let past = || {
+        let to = db.indexed_to(c, "ord.v1").ok().flatten();
+        from(p).is_some_and(|f| to.is_some_and(|t| t >= f))
+    };
+    db.store(c).read(|r| r.get(STATE, &state_key(c, b"fill"))).ok().flatten().as_deref() == Some(&b"done"[..]) && (started(db, p) || !past())
+}
+
+/// Whether HDPlay ran here when the chain's first HDPlay block was read ([`mark_start`]). Only then is its journal here
+/// the same as every other such arcade's: it is sealed, offered and earned with only then.
+pub fn started(db: &ChainDb, p: &ChainParams) -> bool {
+    db.store(p.chain_no).read(|r| r.get(STATE, &state_key(p.chain_no, b"start"))).ok().flatten().as_deref() == from(p).map(u32::to_be_bytes).as_ref().map(|b| &b[..])
+}
+
+/// The block at `height` is read with HDPlay running: the chain's first HDPlay block is marked, in its own journal.
+pub(crate) fn mark_start(l: &Logged, p: &ChainParams, height: u32) -> Result<()> {
+    if from(p).is_some_and(|f| height == f.max(crate::ord::ord_start(p).unwrap_or(0))) {
+        l.put(STATE, &state_key(p.chain_no, b"start"), &from(p).unwrap_or(0).to_be_bytes())?;
+    }
+    Ok(())
 }
 
 /// Adds up to `most` inscriptions' worth of what came before this index ran (from the chain's first HDPlay block):

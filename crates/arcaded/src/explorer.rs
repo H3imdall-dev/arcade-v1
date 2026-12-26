@@ -4030,7 +4030,7 @@ fn hdplay_read(x: &Ctx, cmd: &str, req: &Value) -> Result<Value, String> {
     if !crate::hdplayset::running(x.node) {
         return Err(format!("the hdplay index is not on {}: HDPlay is switched off here", p.name));
     }
-    if !hdplay::filled(db, c) && !AS_FAR_AS_READ.get() && !crate::shares::index_holders(x.node, p.net, "hdplay").is_empty() {
+    if !hdplay::filled(db, p) && !AS_FAR_AS_READ.get() && !crate::shares::index_holders(x.node, p.net, "hdplay").is_empty() {
         return Err(format!("the hdplay index is not on {} yet: {BEING_BUILT} (taken up after its start block, it is only in part here); an arcade keeping it whole answers", p.name));
     }
     let s = |k: &str| req[k].as_str().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
@@ -4053,7 +4053,7 @@ fn hdplay_read(x: &Ctx, cmd: &str, req: &Value) -> Result<Value, String> {
                 let t = tag()?;
                 hdplay::game(db, p, &t).ok_or_else(|| format!("no HDPlay game holds the tag {t}"))
             }
-            None => Ok(json!({"chain": p.key, "from": hdplay::from(p), "complete": hdplay::filled(db, c), "games": hdplay::games(db, p)})),
+            None => Ok(json!({"chain": p.key, "from": hdplay::from(p), "complete": hdplay::filled(db, p), "games": hdplay::games(db, p)})),
         },
         "explorer.hdplay_saves" => {
             let t = tag()?;

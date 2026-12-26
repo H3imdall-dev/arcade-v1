@@ -50,7 +50,7 @@ pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
 /// maps, and nothing of a game from before this arcade kept it is missing (arcade_ledger::hdplay::filled). Arcades that
 /// take it up late send hdplay questions to those.
 pub fn announce(node: &Node, p: &ChainParams, mut ix: Vec<String>) -> Vec<String> {
-    if ix.iter().any(|i| i == "maps") && arcade_ledger::hdplay::from(p).is_some() && running(node) && arcade_ledger::hdplay::filled(&node.chain, p.chain_no) {
+    if ix.iter().any(|i| i == "maps") && arcade_ledger::hdplay::from(p).is_some() && running(node) && arcade_ledger::hdplay::filled(&node.chain, p) {
         ix.push("hdplay".to_string());
     }
     ix

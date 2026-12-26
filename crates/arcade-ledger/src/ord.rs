@@ -493,6 +493,10 @@ impl OrdIndexer {
     /// pack height), in its own journal: scriptSig ord and Bitcoin-kind ord alike. That is the pack height, or the
     /// index's first block on a chain whose packs start below it (Litecoin, Bitcoin, Junkcoin).
     fn mark_packs(&self, l: &Logged, p: &ChainParams, height: u32) -> Result<()> {
+        // (HDPlay marks its own first block the same way.)
+        if self.hooks.iter().any(|h| h.name() == "hdplay") {
+            crate::hdplay::mark_start(l, p, height)?;
+        }
         let Some(from) = self.packs_from.or_else(|| crate::ordpack::packs_from(p)) else { return Ok(()) };
         if height == from.max(ord_start(p).unwrap_or(0)) {
             l.put(STATE, &k(p.chain_no, crate::ordpack::MARKER), &from.to_be_bytes())?;

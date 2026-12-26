@@ -111,6 +111,25 @@ fn sign_text(text: &str, k: &Key) -> String {
     base64::engine::general_purpose::STANDARD.encode(raw)
 }
 
+/// The other valid form of a recoverable signature: n - s and the other recovery bit.
+fn other_form(sig: &str) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut raw = b64.decode(sig).unwrap();
+    const N: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36,
+        0x41, 0x41,
+    ];
+    let mut borrow = 0i16;
+    for i in (0..32).rev() {
+        let d = N[i] as i16 - raw[33 + i] as i16 - borrow;
+        borrow = (d < 0) as i16;
+        raw[33 + i] = d.rem_euclid(256) as u8;
+    }
+    raw[0] = 31 + ((raw[0] - 31) ^ 1);
+    b64.encode(raw)
+}
+
 /// An op as a game writes it (docs/HDPLAY.md "Signed ops"): its JSON text, then that text's signature as its last
 /// member: `{...,"sig":"<base64>"}`.
 fn signed_op(v: &Value, k: &Key) -> Vec<u8> {
@@ -612,6 +631,16 @@ fn every_op_is_signed_by_its_signer_and_read_once() {
     ch.json(rename.clone(), &maker);
     ch.json(rename, &maker);
     assert_eq!(ch.game("signed")["history"].as_array().map(|h| h.len()), Some(2));
+    // Nor does it count again with its signature written the other valid way (n - s, the other recovery bit).
+    let first = json!({"p": "hdplay", "op": "update", "tag": "signed", "name": "First"}).to_string();
+    let sig = sign_text(&first, &maker);
+    ch.inscribe("application/json", &with_sig(&first, &sig), &maker);
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "signed", "name": "Second"}), &maker);
+    let again = other_form(&sig);
+    assert!(again != sig && hd::signed(&with_sig(&first, &again), &maker.addr(p)).is_some(), "the same signer signed it");
+    ch.inscribe("application/json", &with_sig(&first, &again), &maker);
+    let g = ch.game("signed");
+    assert_eq!((g["name"].as_str(), g["history"].as_array().map(|h| h.len())), (Some("Second"), Some(4)), "{g}");
     // The history keeps the one in effect and what follows it: at most HIST_MOST.
     for i in 0..(hd::HIST_MOST + 6) {
         ch.json(json!({"p": "hdplay", "op": "update", "tag": "signed", "name": format!("Name {i}")}), &maker);
@@ -661,13 +690,13 @@ fn saves_and_what_came_before_the_index() {
         }
         Ok(())
     }).unwrap();
-    assert!(ch.game("demogame").is_null() && !hd::filled(&ch.db, c));
+    assert!(ch.game("demogame").is_null() && !hd::filled(&ch.db, p));
     let mut rounds = 0;
     while !hd::fill(&ch.db, p, 4).unwrap() {
         rounds += 1;
         assert!(rounds < 100);
     }
-    assert!(!hd::filled(&ch.db, c), "a game from before this index: its openings and sales aren't here");
+    assert!(!hd::filled(&ch.db, p), "a game from before this index: its openings and sales aren't here");
     let after = (ch.game("demogame"), ch.info(&items[4].0));
     assert_eq!(after.0["id"], before.0["id"], "{}", after.0);
     assert_eq!(after.0["saves"]["max"], 4000);

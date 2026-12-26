@@ -768,6 +768,9 @@ pub(crate) fn journal_span(node: &Node, p: &ChainParams, family: u8) -> Option<(
     // arcade whose journal runs from there (it read that block itself) has the same bytes as the rest.
     if family == arcade_chaindb::journal::HDPLAY {
         start = start.max(arcade_ledger::hdplay::from(p)?);
+        if node.chain.indexed_to(p.chain_no, name).ok().flatten().is_some_and(|t| t >= start) && !arcade_ledger::hdplay::started(&node.chain, p) {
+            return None; // it went over that block on an older version, or without HDPlay
+        }
     }
     let from = node.chain.journal_from(p.chain_no, family).ok()??;
     if from > start {
@@ -2204,8 +2207,9 @@ mod tests {
         assert_eq!(index_family("hdplay"), None);
         use arcade_arc::params::{Net, MAINNET, RULES_HDPLAY, TESTNET};
         assert_eq!(RULES_HDPLAY, 14);
-        // No network schedules version 14 yet: sealed and kept, never listed.
-        assert!(!segment::family_at(&MAINNET, HDPLAY, 0) && !segment::family_at(&TESTNET, HDPLAY, 10_000_000));
+        // The testnet from version 14's block; mainnet not scheduled.
+        let h = arcade_arc::params::RULES_V14_HEIGHT;
+        assert!(!segment::family_at(&MAINNET, HDPLAY, 0) && !segment::family_at(&TESTNET, HDPLAY, h - 1) && segment::family_at(&TESTNET, HDPLAY, h));
         const V14: Net = Net { rules: &[(3, 0), (10, 50), (14, 100)], ..TESTNET };
         assert!(!segment::family_at(&V14, HDPLAY, 99) && segment::family_at(&V14, HDPLAY, 100));
     }
