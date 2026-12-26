@@ -67,8 +67,9 @@ const sig = await wallet.signMessage(t);        // Dogecoin signed message, base
 const body = t.slice(0, -1) + ',"sig":"' + sig + '"}';
 ```
 
-**Each signed op is read once.** An inscription whose bytes are the same as an earlier one's is ignored, so a signed op
-can't be inscribed again (or put into another reveal) to count twice. Wallets sign deterministically, so the same
+**Each signed op is read once.** An op whose signer and signed text are the same as an earlier one's is ignored, so a
+signed op can't be inscribed again (or put into another reveal, or its signature written in its other valid form) to
+count twice. Wallets sign deterministically, so the same
 operation signed twice gives the same bytes. A game that sends the same operation again on purpose (a save retried,
 an opening after paying a fee) should put a field of its own in it, such as `"nonce"`, that changes each time.
 Unknown fields are ignored.

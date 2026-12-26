@@ -111,6 +111,22 @@ fn sign_text(text: &str, k: &Key) -> String {
     base64::engine::general_purpose::STANDARD.encode(raw)
 }
 
+/// The same signature in its other valid form: s as n - s, the recovery bit flipped. It recovers the same key.
+fn other_form(sig: &str) -> String {
+    use base64::Engine as _;
+    const N: [u8; 32] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+                         0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41];
+    let mut raw = base64::engine::general_purpose::STANDARD.decode(sig).unwrap();
+    let mut borrow = 0i16;
+    for i in (0..32).rev() {
+        let d = N[i] as i16 - raw[33 + i] as i16 - borrow;
+        raw[33 + i] = d.rem_euclid(256) as u8;
+        borrow = (d < 0) as i16;
+    }
+    raw[0] = 31 + ((raw[0] - 31) ^ 1);
+    base64::engine::general_purpose::STANDARD.encode(raw)
+}
+
 /// An op as a game writes it (docs/HDPLAY.md "Signed ops"): its JSON text, then that text's signature as its last
 /// member: `{...,"sig":"<base64>"}`.
 fn signed_op(v: &Value, k: &Key) -> Vec<u8> {
@@ -612,6 +628,17 @@ fn every_op_is_signed_by_its_signer_and_read_once() {
     ch.json(rename.clone(), &maker);
     ch.json(rename, &maker);
     assert_eq!(ch.game("signed")["history"].as_array().map(|h| h.len()), Some(2));
+    // The same signed op with its signature in the other valid form is still the same op: an old update written that way
+    // after a newer one isn't applied again over it.
+    let old = json!({"p": "hdplay", "op": "update", "tag": "signed", "name": "Old"}).to_string();
+    let old_sig = sign_text(&old, &maker);
+    ch.inscribe("application/json", &with_sig(&old, &old_sig), &maker);
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "signed", "name": "New"}), &maker);
+    let flipped = other_form(&old_sig);
+    assert_ne!(flipped, old_sig);
+    assert_eq!(hd::signed(&with_sig(&old, &flipped), &maker.addr(p)).as_deref(), Some(old.as_str()), "the other form checks");
+    ch.inscribe("application/json", &with_sig(&old, &flipped), &maker);
+    assert_eq!(ch.game("signed")["name"], "New", "{}", ch.game("signed"));
     // The history keeps the one in effect and what follows it: at most HIST_MOST.
     for i in 0..(hd::HIST_MOST + 6) {
         ch.json(json!({"p": "hdplay", "op": "update", "tag": "signed", "name": format!("Name {i}")}), &maker);

@@ -652,11 +652,10 @@ fn op_born(l: &Logged, c: u16, b: &Born, replay: bool) -> Result<()> {
     }
     let (Some(tag), Some(op), Some(signer)) = (v["tag"].as_str().filter(|t| tag_ok(t)), v["op"].as_str(), b.signer.as_deref()) else { return Ok(()) };
     // Signed by the signer's own key, and not read before: the same signed op inscribed again (or put in place of another
-    // in a reveal) counts once.
-    if signed(b.body, signer).is_none() {
-        return Ok(());
-    }
-    let seen = KeyBuf::new().u16(c).bytes(&Sha256::digest(b.body)).done();
+    // in a reveal) counts once. Read once by who signed and what they signed, not by the bytes inscribed: one signature
+    // can be written in two valid forms (s, or n - s with the recovery bit flipped), and both recover the same key.
+    let Some(text) = signed(b.body, signer) else { return Ok(()) };
+    let seen = KeyBuf::new().u16(c).bytes(&Sha256::digest(format!("{signer}\n{text}"))).done();
     if l.get(SEEN, &seen)?.is_some() {
         return Ok(());
     }
