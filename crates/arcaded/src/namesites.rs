@@ -39,12 +39,14 @@ const CONTENT_KEEP: usize = 32 << 20;
 
 // ---------------- the record list of a chain ----------------
 
-/// Records among the inscriptions numbered lo..hi, oldest first.
+/// Records among the inscriptions numbered lo..hi, oldest first: the records, deploys and deploy keys in `recs`, the dns
+/// records that may be a site in `dns` (sites::records_split), so each has its own window.
 #[derive(Default, Clone)]
 struct Scan {
     lo: u64,
     hi: u64,
     recs: Vec<(u64, String)>,
+    dns: Vec<(u64, String)>,
 }
 
 static SCANS: Mutex<Option<HashMap<u16, Scan>>> = Mutex::new(None);
@@ -56,21 +58,18 @@ pub fn init(node: &std::sync::Arc<Node>) {
 }
 
 fn file(node: &Node, p: &ChainParams) -> std::path::PathBuf {
-    // "sites3": records, deploys, deploy keys and dns records that name a site; an older list lacks the last and is
-    // listed again ("sites2" held the first three).
-    node.home.join("cache").join(format!("sites3-{}.json", p.key))
+    // "sites4": records, deploys and deploy keys, and apart from them the dns records that may be a site; an older list
+    // lacks the last and is listed again ("sites2" held the first three, "sites3" had dns records among them).
+    node.home.join("cache").join(format!("sites4-{}.json", p.key))
 }
 
 fn load(node: &Node, p: &ChainParams, settled: u64) -> Scan {
     let v: Value = std::fs::read(file(node, p)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-    match (v["lo"].as_u64(), v["hi"].as_u64(), v["recs"].as_array()) {
-        (Some(lo), Some(hi), Some(recs)) if lo <= hi => Scan {
-            lo,
-            hi,
-            recs: recs.iter().filter_map(|r| Some((r[0].as_u64()?, r[1].as_str()?.to_string()))).collect(),
-        },
+    let rows = |a: &Vec<Value>| a.iter().filter_map(|r| Some((r[0].as_u64()?, r[1].as_str()?.to_string()))).collect();
+    match (v["lo"].as_u64(), v["hi"].as_u64(), v["recs"].as_array(), v["dns"].as_array()) {
+        (Some(lo), Some(hi), Some(recs), Some(dns)) if lo <= hi => Scan { lo, hi, recs: rows(recs), dns: rows(dns) },
         // Nothing listed yet: start at the newest settled inscription and work down.
-        _ => Scan { lo: settled, hi: settled, recs: Vec::new() },
+        _ => Scan { lo: settled, hi: settled, recs: Vec::new(), dns: Vec::new() },
     }
 }
 
@@ -78,7 +77,7 @@ fn save(node: &Node, p: &ChainParams, s: &Scan) {
     let f = file(node, p);
     let _ = std::fs::create_dir_all(f.parent().unwrap());
     let tmp = f.with_extension("tmp");
-    if std::fs::write(&tmp, json!({"lo": s.lo, "hi": s.hi, "recs": s.recs}).to_string()).is_ok() {
+    if std::fs::write(&tmp, json!({"lo": s.lo, "hi": s.hi, "recs": s.recs, "dns": s.dns}).to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, &f);
     }
 }
@@ -89,6 +88,7 @@ fn with_scan<T>(node: &Node, p: &ChainParams, settled: u64, f: impl FnOnce(&mut 
     if s.hi > settled {
         // The chain shrank (reorg): what was above is read live again.
         s.recs.retain(|r| r.0 < settled);
+        s.dns.retain(|r| r.0 < settled);
         s.hi = settled;
         s.lo = s.lo.min(settled);
     }
@@ -125,14 +125,16 @@ pub fn ensure(node: &Node, p: &'static ChainParams) {
             } else {
                 break;
             };
-            let found = sites::records(&node.chain, p, from, to);
+            let (found, dns) = sites::records_split(&node.chain, p, from, to);
             with_scan(node, p, settled, |s| {
                 // Unless the list moved meanwhile (a reorg cut it back).
                 if up && s.hi == from && to <= settled {
                     s.recs.extend(found);
+                    s.dns.extend(dns);
                     s.hi = to;
                 } else if !up && s.lo == to {
                     s.recs.splice(0..0, found);
+                    s.dns.splice(0..0, dns);
                     s.lo = from;
                 }
             });
@@ -147,20 +149,28 @@ pub fn ensure(node: &Node, p: &'static ChainParams) {
     });
 }
 
-/// The chain's newest records, newest first (at most sites::SCAN), and whether older ones are
-/// still being listed.
+/// The chain's newest records, newest first: at most sites::SCAN records, deploys and deploy keys and, in a window of
+/// their own, at most sites::DNS_SCAN dns records, so no number of dns records pushes the others out. And whether older
+/// ones are still being listed.
 fn newest(node: &Node, p: &'static ChainParams) -> (Vec<(u64, String)>, bool) {
     ensure(node, p);
     let total = ord::count(&node.chain, p.chain_no);
     let settled = total.saturating_sub(TAIL);
-    let (lo, hi, mut recs) = with_scan(node, p, settled, |s| {
+    let (lo, hi, mut recs, mut dns) = with_scan(node, p, settled, |s| {
         let from = s.recs.len().saturating_sub(sites::SCAN);
-        (s.lo, s.hi, s.recs[from..].to_vec())
+        let dns_from = s.dns.len().saturating_sub(sites::DNS_SCAN);
+        (s.lo, s.hi, s.recs[from..].to_vec(), s.dns[dns_from..].to_vec())
     });
     let live_from = hi.max(total.saturating_sub(TAIL + LIVE_MAX));
-    recs.extend(sites::records(&node.chain, p, live_from, total));
+    let (live, live_dns) = sites::records_split(&node.chain, p, live_from, total);
+    recs.extend(live);
+    dns.extend(live_dns);
     recs.reverse();
     recs.truncate(sites::SCAN);
+    dns.reverse();
+    dns.truncate(sites::DNS_SCAN);
+    recs.extend(dns);
+    recs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     (recs, lo > 0 || live_from > hi)
 }
 

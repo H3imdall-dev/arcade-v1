@@ -282,10 +282,27 @@ A name is a `{"p":"dns"}` inscription, and the same protocol has records for it 
 - `{"p":"dns","op":"config","name","site":"<id>"}`: the site is that inscription: a page, a map, or a deploy v2;
 - `"site":""` clears it. A JSON claim may carry the same fields.
 
-One counts when it is a single reveal that went to the name's holder and was signed by that address's key, with a commit at
-most 30 blocks older. The lock may be the one a deploy uses or the one that checks each push (`committed-envelope.md` there).
+One counts when it is a single reveal that went to the name's holder and was signed by that address's key with
+SIGHASH_ALL, with a commit at most 30 blocks older (spec §5.8). The lock may be the one a deploy uses or the one that
+checks each push (`committed-envelope.md` there); **on Dogecoin from block 6,550,000 only the committed one counts**, byte
+for byte (rule 4, v1.9), so nobody who relays or mines a reveal can swap a record's bytes. **Records belong to a
+holding** (§5.3): one counts only if it was inscribed since its holder came to hold the claim (the block of the coin the
+claim sits on now, as for deploy keys), so after a sale none of the old holding's count again, also when the name comes
+back. (A self-send of the claim starts a new holding here; dns keeps records through a move to the same address.)
 **Of the records, deploys and dns records that count, the newest is the site**, so every site made before this keeps opening
 until its holder saves a newer one. `mount`, `sha256` and deploy keys are a deploy's only. `url` and `cname` aren't followed.
+
+What keeps it safe to read both:
+
+- **Listed only when the holder made it.** A dns record naming a site is listed (`sites::records_split`) only when its name
+  exists and the holder's key signed it, and dns records have a window of their own (`DNS_SCAN`, 400) beside the 400 of
+  records, deploys and deploy keys. Nobody's dns inscriptions, however many, push a deploy or a key out of view.
+- **One that can't be checked here never hides a site.** It is passed over: `explorer.site` lists it in `unchecked`,
+  with `trust: "yellow"`, and an older site that counts is the site (deploys keep their own rule).
+- **When dns readers would show something else**, because the site here is a deploy or a record and the holder's dns
+  records say otherwise: `dns_readers: {site, note}` (its id, or null for no site), trust yellow.
+- Open: the race between two claims of a name. Here the lowest inscription number wins; dns gives it to the earliest
+  commit within 30 blocks (§5.7), so the two can name different holders.
 
 ## Libraries: inscribe once, used by id (2026-12-07)
 

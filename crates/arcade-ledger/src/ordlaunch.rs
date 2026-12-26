@@ -272,10 +272,11 @@ const DNS_COMMIT_AGE: u32 = 30;
 /// Whether the key of address `who` wrote dns inscription `id` (dns spec §5.8): the whole inscription is one reveal, it
 /// went to `who`, and its input 0 spends an inscription lock of `who`'s key at most DNS_COMMIT_AGE blocks old.
 ///
-/// The lock is any Doginal one that begins `<key> OP_CHECKSIGVERIFY`. [`reveal_key`] takes only the one whose other steps
-/// are drops; dns wallets use the one that checks each push instead (dns committed-envelope.md), so nobody can swap a
-/// record's bytes on its way to a block. The key's signature is checked first in both. Launches and deploys keep
-/// [`reveal_key`]'s rule. Err when a transaction isn't kept here.
+/// The lock is any Doginal one that begins `<key> OP_CHECKSIGVERIFY` with a SIGHASH_ALL signature. [`reveal_key`] takes
+/// only the one whose other steps are drops; dns wallets use the one that checks each push instead (dns
+/// committed-envelope.md), so nobody can swap a record's bytes on its way to a block, and from [`bound_from`] only that
+/// one counts. The key's signature is checked first in both. Launches and deploys keep [`reveal_key`]'s rule. Err when
+/// a transaction isn't kept here.
 pub fn wrote(db: &ChainDb, p: &ChainParams, id: &str, who: &str) -> Result<bool, String> {
     let get = |txid: &Hash256| -> Result<(Tx, u32), String> {
         let (raw, h) = db.tx_raw(p, txid).map_err(|e| e.to_string())?.ok_or_else(|| format!("this arcade doesn't keep transaction {}", txid.to_hex()))?;
@@ -296,20 +297,106 @@ pub fn wrote(db: &ChainDb, p: &ChainParams, id: &str, who: &str) -> Result<bool,
         return Ok(false);
     }
     let Some(spent) = commit.outputs.get(spends.vout as usize) else { return Ok(false) };
-    let key = if ord::dialect(p) == ord::Dialect::Ord { reveal_key(p, &reveal, &spent.script_pubkey) } else { lock_key(p, &reveal, &spent.script_pubkey) };
+    let key = if ord::dialect(p) == ord::Dialect::Ord {
+        reveal_key(p, &reveal, &spent.script_pubkey)
+    } else {
+        lock_key(p, &reveal, &spent.script_pubkey, revealed >= bound_from(p))
+    };
     Ok(key.is_some_and(|k| crate::sites::made_by(p, &k, who)))
 }
 
-/// The Legacy address of the key that begins the Doginal lock `tx`'s input 0 opens, when `spent` is really that lock.
-fn lock_key(p: &ChainParams, tx: &Tx, spent: &[u8]) -> Option<String> {
-    let pushes = ord::push_datas(&tx.inputs.first()?.script_sig, ord::Dialect::Pepecoin)?;
-    let r = pushes.last()?;
+/// The height from which a dns record on `p` counts only with the committed lock (dns spec §5.8 rule 4, v1.9):
+/// Dogecoin's block 6,550,000. The spec names no other chain, so elsewhere the older lock still counts.
+pub fn bound_from(p: &ChainParams) -> u32 {
+    match p.key {
+        "doge" => 6_550_000,
+        _ => u32::MAX,
+    }
+}
+
+/// The values a push-only script leaves on the stack, as a node reads them (OP_0, OP_1NEGATE, OP_1..OP_16 and the
+/// direct pushes); None for any other opcode.
+fn stack_pushes(s: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let op = s[i];
+        i += 1;
+        let n = match op {
+            0 => {
+                out.push(Vec::new());
+                continue;
+            }
+            0x4f => {
+                out.push(vec![0x81]);
+                continue;
+            }
+            0x51..=0x60 => {
+                out.push(vec![op - 0x50]);
+                continue;
+            }
+            1..=75 => op as usize,
+            76 => {
+                let n = *s.get(i)? as usize;
+                i += 1;
+                n
+            }
+            77 => {
+                let b = s.get(i..i + 2)?;
+                i += 2;
+                u16::from_le_bytes([b[0], b[1]]) as usize
+            }
+            _ => return None,
+        };
+        out.push(s.get(i..i.checked_add(n)?)?.to_vec());
+        i += n;
+    }
+    Some(out)
+}
+
+/// The committed lock (dns committed-envelope.md §2) for key push `key` (33 or 65 bytes) and the data pushes before
+/// the signature, in scriptSig order: `<key> OP_CHECKSIGVERIFY`, then for each push, last pushed first, its minimal
+/// literal and OP_EQUALVERIFY (0 to 20 bytes) or OP_HASH160 <HASH160> OP_EQUALVERIFY (longer), then OP_TRUE.
+pub fn committed_lock(key: &[u8], data: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![key.len() as u8];
+    out.extend_from_slice(key);
+    out.push(0xad);
+    for d in data.iter().rev() {
+        match d.as_slice() {
+            [] => out.push(0x00),
+            [v @ 1..=16] => out.push(0x50 + v),
+            [0x81] => out.push(0x4f),
+            _ if d.len() <= 20 => {
+                out.push(d.len() as u8);
+                out.extend_from_slice(d);
+            }
+            _ => {
+                out.extend_from_slice(&[0xa9, 20]);
+                out.extend_from_slice(&address::hash160(d));
+            }
+        }
+        out.push(0x88);
+    }
+    out.push(0x51);
+    out
+}
+
+/// The Legacy address of the key that begins the Doginal lock `tx`'s input 0 opens, when `spent` is really that lock
+/// (dns spec §5.8): the redeem starts `<key> OP_CHECKSIGVERIFY`, the signature before it is SIGHASH_ALL (any other kind
+/// leaves part of the transaction open to somebody else), and `spent` pays that redeem's P2SH. `bound`: also the
+/// committed lock byte for byte, built from the key and the pushes (rule 4), so nobody could have swapped them.
+fn lock_key(p: &ChainParams, tx: &Tx, spent: &[u8], bound: bool) -> Option<String> {
+    let pushes = stack_pushes(&tx.inputs.first()?.script_sig)?;
+    let [data @ .., sig, r] = pushes.as_slice() else { return None };
     let n = match *r.first()? {
         n @ (33 | 65) => n as usize,
         _ => return None,
     };
     let key = r.get(1..n + 1)?;
-    if r.get(n + 1) != Some(&0xad) || spent != address::p2sh_script(&address::hash160(r)).as_slice() {
+    if r.get(n + 1) != Some(&0xad) || sig.last() != Some(&0x01) || spent != address::p2sh_script(&address::hash160(r)).as_slice() {
+        return None;
+    }
+    if bound && committed_lock(key, data) != *r {
         return None;
     }
     Some(address::base58check(p.p2pkh_version, &address::hash160(key)))
@@ -481,5 +568,79 @@ mod tests {
         assert_eq!(leaf_key(&leaf(&[0x00, 0x63, 0x4c, 200, 1, 0x68])), None, "a push longer than the script");
         assert_eq!(leaf_key(&leaf(&[0x00, 0x63, 1, 2])), None, "no OP_ENDIF");
         assert_eq!(leaf_key(&[&[33u8][..], &[2; 33], &[0xac]].concat()), None, "not a 32-byte key");
+    }
+
+    /// The dns spec's own vectors (vectors/committed-envelope.json): the committed lock for a key and its pushes.
+    #[test]
+    fn the_committed_lock_is_the_specs() {
+        let h = |s: &str| hex::decode(s).unwrap();
+        let key = h("021111111111111111111111111111111111111111111111111111111111111111");
+        let plain = ["6f7264", "01", "746578742f706c61696e3b636861727365743d7574662d38", "", "7361746f7368692e646f6765"].map(h).to_vec();
+        assert_eq!(hex::encode(committed_lock(&key, &plain)),
+            "21021111111111111111111111111111111111111111111111111111111111111111ad0c7361746f7368692e646f6765880088a91453703d3bf50b7cf48fe30e0d3c641ef2cfd5e369885188036f72648851");
+        let reg = ["6f7264", "01", "6170706c69636174696f6e2f6a736f6e", "",
+            "7b2270223a22646e73222c226f70223a22726567222c226e616d65223a227361746f7368692e646f6765222c22626974776f726b63223a2230303030227d"].map(h).to_vec();
+        let r = committed_lock(&key, &reg);
+        assert_eq!(hex::encode(&r),
+            "21021111111111111111111111111111111111111111111111111111111111111111ada91411bf4ae1a4fe0de25a1278592534e879400bc435880088106170706c69636174696f6e2f6a736f6e885188036f72648851");
+        assert_eq!(hex::encode(address::hash160(&r)), "ffd9a58605b3019886116c14e02d656bbb891d24");
+        assert_eq!(committed_lock(&key, &[vec![0x81], vec![16], vec![17]]).as_slice(), &[&[33u8][..], &key, &[0xad, 1, 17, 0x88, 0x60, 0x88, 0x4f, 0x88, 0x51]].concat()[..]);
+    }
+
+    /// Who wrote a dns record (§5.8): the key's lock, a SIGHASH_ALL signature, and from block 6,550,000 on Dogecoin the
+    /// committed lock only, so a reveal whose pushes were swapped on the way never counts.
+    #[test]
+    fn a_dns_record_needs_the_holders_whole_signature_and_from_6_550_000_the_committed_lock() {
+        let doge = arcade_chain::params::by_key("doge").unwrap();
+        let h = |s: &str| hex::decode(s).unwrap();
+        let key = h("021111111111111111111111111111111111111111111111111111111111111111");
+        let holder = address::base58check(doge.p2pkh_version, &address::hash160(&key));
+        let push = |d: &[u8]| -> Vec<u8> {
+            match d {
+                [] => vec![0],
+                [v @ 1..=16] => vec![0x50 + v],
+                _ if d.len() < 76 => [&[d.len() as u8][..], d].concat(),
+                _ => [&[76u8, d.len() as u8][..], d].concat(),
+            }
+        };
+        let body = br#"{"p":"dns","op":"config","name":"satoshi.doge","site":"aa"}"#.to_vec();
+        let data = vec![b"ord".to_vec(), vec![1], b"application/json".to_vec(), Vec::new(), body.clone()];
+        let classic = [&[33u8][..], &key, &[0xad, 0x6d, 0x6d, 0x75, 0x51]].concat();
+        let committed = committed_lock(&key, &data);
+        let reveal = |data: &[Vec<u8>], sighash: u8, redeem: &[u8]| -> Tx {
+            let mut sig = vec![0x30; 71];
+            sig.push(sighash);
+            let script: Vec<u8> = data.iter().chain([&sig, &redeem.to_vec()]).flat_map(|d| push(d)).collect();
+            Tx {
+                version: 1,
+                time: None,
+                inputs: vec![arcade_chain::TxIn { prevout: arcade_chain::OutPoint { txid: Hash256([9; 32]), vout: 0 }, script_sig: script, sequence: u32::MAX, witness: vec![] }],
+                outputs: vec![],
+                lock_time: 0,
+                txid: Hash256([8; 32]),
+                raw: vec![],
+                hogex: false,
+            }
+        };
+        let p2sh = |r: &[u8]| address::p2sh_script(&address::hash160(r));
+        // The older lock: counts before the height, never after it.
+        assert_eq!(lock_key(doge, &reveal(&data, 1, &classic), &p2sh(&classic), false), Some(holder.clone()));
+        assert_eq!(lock_key(doge, &reveal(&data, 1, &classic), &p2sh(&classic), true), None);
+        // The committed lock counts both before and after.
+        assert_eq!(lock_key(doge, &reveal(&data, 1, &committed), &p2sh(&committed), true), Some(holder.clone()));
+        assert_eq!(lock_key(doge, &reveal(&data, 1, &committed), &p2sh(&committed), false), Some(holder.clone()));
+        // A body swapped after the commit: the committed lock no longer matches (the chain itself would refuse it too).
+        let mut swapped = data.clone();
+        swapped[4] = br#"{"p":"dns","op":"config","name":"satoshi.doge","site":"bb"}"#.to_vec();
+        assert_eq!(lock_key(doge, &reveal(&swapped, 1, &committed), &p2sh(&committed), true), None);
+        // Not SIGHASH_ALL (NONE, SINGLE, ANYONECANPAY): never, with either lock.
+        for t in [2u8, 3, 0x81, 0x83] {
+            assert_eq!(lock_key(doge, &reveal(&data, t, &classic), &p2sh(&classic), false), None, "{t:#x}");
+            assert_eq!(lock_key(doge, &reveal(&data, t, &committed), &p2sh(&committed), true), None, "{t:#x}");
+        }
+        // A lock the commit didn't pay.
+        assert_eq!(lock_key(doge, &reveal(&data, 1, &committed), &p2sh(&classic), true), None);
+        assert_eq!(bound_from(doge), 6_550_000);
+        assert_eq!(bound_from(arcade_chain::params::by_key("pep").unwrap()), u32::MAX);
     }
 }

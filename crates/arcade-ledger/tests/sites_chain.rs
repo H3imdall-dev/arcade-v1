@@ -487,3 +487,86 @@ fn a_maker_matches_the_addresses_of_its_key() {
     assert!(!sites::made_by(ltc, &maker, &address::bech32::encode_segwit(hrp, 1, &x.serialize())));
     assert!(!sites::made_by(ltc, &maker, &address::bech32::segwit_v0(hrp, &address::hash160(&key(6)))));
 }
+
+/// Nobody's dns inscriptions are listed for a name they don't hold, however many: not their own, not ones given to the
+/// holder. So they can't push the holder's deploy or records out of view (and the dns ones have their own window).
+#[test]
+fn dns_spam_is_never_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path());
+    let (ann, eve) = (7u8, 13u8);
+    let page = |n: u8| format!("{}i0", format!("{n:02x}").repeat(32));
+    let map = |n: u8| format!(r#"{{"p":"dns","op":"config","name":"frog.dgb","map":{{"/":"{}"}}}}"#, page(n));
+    c.inscribe(r#"{"p":"dns","op":"reg","name":"frog.dgb"}"#, ann);
+    let deploy = c.inscribe(&format!(r#"{{"p":"deploy","v":2,"name":"frog.dgb","map":{{"/index.html":"{}"}}}}"#, page(1)), ann);
+    for n in 0..30u8 {
+        if n % 2 == 0 { c.inscribe(&map(n), eve) } else { c.inscribe_to(&map(n), eve, ann) };
+    }
+    // A name nobody holds isn't listed either.
+    c.inscribe(r#"{"p":"dns","op":"config","name":"nobody.dgb","map":{"/":"aa"}}"#, eve);
+    let (recs, dns) = sites::records_split(&c.db, c.p, 0, ord::count(&c.db, c.p.chain_no));
+    assert_eq!((recs.len(), dns.len()), (1, 0), "{recs:?} {dns:?}");
+    assert_eq!(recs[0].1, deploy);
+    let s = sites::site(&c.db, c.p, "frog.dgb", &c.newest());
+    assert_eq!(s["site"]["id"], deploy.as_str(), "{s}");
+    assert!(s["trust"].is_null(), "{s}");
+    // The holder's own config is listed, in the dns list.
+    let mine = c.inscribe(&map(99), ann);
+    let (_, dns) = sites::records_split(&c.db, c.p, 0, ord::count(&c.db, c.p.chain_no));
+    assert_eq!(dns.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), vec![mine.as_str()]);
+}
+
+/// Records belong to a holding (dns spec §5.3): when the name moves, none of the old holding's dns records count again,
+/// also when the name comes back to the same holder. Deploys keep their own rule.
+#[test]
+fn a_dns_record_counts_only_for_the_holding_that_wrote_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path());
+    let (ann, bob) = (7u8, 9u8);
+    let page = |n: u8| format!("{}i0", format!("{n:02x}").repeat(32));
+    let map = |n: u8| format!(r#"{{"p":"dns","op":"config","name":"frog.dgb","map":{{"/":"{}"}}}}"#, page(n));
+    let claim = c.inscribe(r#"{"p":"dns","op":"reg","name":"frog.dgb"}"#, ann);
+    let old = c.inscribe(&map(1), ann);
+    assert_eq!(sites::site(&c.db, c.p, "frog.dgb", &c.newest())["site"]["id"], old.as_str());
+    let to_bob = c.send(&claim[..64], bob);
+    c.send(&to_bob, ann);
+    let s = sites::site(&c.db, c.p, "frog.dgb", &c.newest());
+    assert!(s["site"].is_null() && s["page"].is_null(), "ann's config of her first holding: {s}");
+    let new = c.inscribe(&map(2), ann);
+    assert_eq!(sites::site(&c.db, c.p, "frog.dgb", &c.newest())["site"]["id"], new.as_str());
+}
+
+/// When the site is a deploy but the holder's dns records say something else, other dns readers show another site:
+/// the answer says which, in yellow.
+#[test]
+fn a_site_says_when_dns_readers_show_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::new(dir.path());
+    let ann = 7u8;
+    let page = |n: u8| format!("{}i0", format!("{n:02x}").repeat(32));
+    let site = |c: &Chain| sites::site(&c.db, c.p, "frog.dgb", &c.newest());
+    let deploy = |c: &mut Chain, n: u8| c.inscribe(&format!(r#"{{"p":"deploy","v":2,"name":"frog.dgb","map":{{"/index.html":"{}"}}}}"#, page(n)), ann);
+    c.inscribe(r#"{"p":"dns","op":"reg","name":"frog.dgb"}"#, ann);
+    // A deploy alone: nothing to say.
+    let d1 = deploy(&mut c, 1);
+    let s = site(&c);
+    assert!(s["dns_readers"].is_null() && s["trust"].is_null(), "{s}");
+    // A dns config, then a newer deploy: dns readers open the config's map.
+    let cfg = c.inscribe(&format!(r#"{{"p":"dns","op":"config","name":"frog.dgb","map":{{"/":"{}"}}}}"#, page(2)), ann);
+    assert!(site(&c)["dns_readers"].is_null(), "the config is the site");
+    let d2 = deploy(&mut c, 3);
+    let s = site(&c);
+    assert_eq!((s["site"]["id"].as_str(), s["dns_readers"]["site"].as_str(), s["trust"].as_str()), (Some(d2.as_str()), Some(cfg.as_str()), Some("yellow")), "{s}");
+    // One pointing at a page: they open that page.
+    let pointed = c.inscribe(&format!(r#"{{"p":"dns","op":"config","name":"frog.dgb","site":"{}"}}"#, page(4)), ann);
+    let d3 = deploy(&mut c, 5);
+    let s = site(&c);
+    assert_eq!((s["site"]["id"].as_str(), s["dns_readers"]["site"].as_str()), (Some(d3.as_str()), Some(page(4).as_str())), "{pointed} {s}");
+    // Cleared after the deploy: they show none; ours is still the deploy.
+    c.inscribe(r#"{"p":"dns","op":"config","name":"frog.dgb","site":""}"#, ann);
+    let s = site(&c);
+    assert_eq!(s["site"]["id"], d3.as_str());
+    assert!(s["dns_readers"]["site"].is_null() && s["dns_readers"].is_object(), "{s}");
+    assert_eq!(s["trust"], "yellow");
+    let _ = d1;
+}

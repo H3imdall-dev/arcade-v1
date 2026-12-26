@@ -14,8 +14,16 @@
 //! went to that address (ordlaunch::wrote). Anybody can inscribe to the holder, so where it lands is not enough.
 //!
 //! One is a site like any other: of the records, deploys and dns records that count, the newest is the name's site
-//! (sites::site). A dns record that clears `site` ends the older dns records and leaves the others as they are. Like a
-//! deploy, one its maker wrote counts again when the name comes back to them.
+//! (sites::site). A dns record that clears `site` ends the older dns records and leaves the others as they are. Unlike
+//! a deploy, a record counts only for the holding that wrote it (spec §5.3): once the name moves, the old ones never
+//! count again, also when it comes back to the same holder.
+//!
+//! **Listed only when its holder made it** (sites::records_split): a dns record naming a site is listed for a name that
+//! exists when that name's holder signed it, and the dns ones have a window of their own (sites::DNS_SCAN), so no
+//! number of anybody's dns inscriptions can push a deploy, a deploy key or a record out of view.
+//!
+//! **One that can't be checked here never hides a site** (sites::site): it is passed over, and the answer says so
+//! (`unchecked`, trust yellow); an older site that counts is still the site.
 //!
 //! Not read here: `url` and `cname` (spec §7.3), and any dns record of a .mesh name, whose site is MeshText only.
 
@@ -154,10 +162,15 @@ fn is_map(db: &ChainDb, p: &ChainParams, id: &str) -> bool {
     serde_json::from_slice::<Value>(&body).is_ok_and(|v| (v["p"] == sites::DEPLOY && v["v"] == 2) || map_of(&v).is_some())
 }
 
-/// Inscription `id` as a dns record of `name`, when it counts: `who` holds the name, `claim` is its winning claim. Err
-/// when its transactions aren't kept here, so it can't be told whether it counts.
-pub fn read(db: &ChainDb, p: &ChainParams, id: &str, name: &str, who: &str, claim: &str) -> Result<Option<Found>, String> {
+/// Inscription `id` as a dns record of `name`, when it counts: `who` holds the name, `claim` is its winning claim, and
+/// the record was inscribed at or after `since`, the block from which `who` has held the claim (sites::held_since).
+/// Records belong to a holding, not to the name (dns spec §5.3): after a sale none of the old holding's count, also
+/// when the name comes back. Err when its transactions aren't kept here, so it can't be told whether it counts.
+pub fn read(db: &ChainDb, p: &ChainParams, id: &str, name: &str, who: &str, claim: &str, since: u32) -> Result<Option<Found>, String> {
     let Some(meta) = ord::inscription(db, p, id).filter(|m| m["proto"] == PROTO) else { return Ok(None) };
+    if meta["h"].as_u64().is_none_or(|h| h < since as u64) {
+        return Ok(None);
+    }
     let Ok((_, body)) = ord::content(db, p, id) else { return Ok(None) };
     let Some(rec) = parse(&body).filter(|r| r.name == name && (!r.claim || id == claim)) else { return Ok(None) };
     if !ordlaunch::wrote(db, p, id, who).map_err(|e| format!("dns record {id} of {name}: {e}"))? {
