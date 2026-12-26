@@ -1,8 +1,6 @@
 // Browse tab: on-chain sites by name, as a web browser shows websites. The address bar takes
 //   a name            frog.doge, yours.mesh, x.pepe/about (a page of its site); doge:frog.doge asks one chain only
-//   an inscription    <txid>i<n>, or chain/number (doge/12345)
-// One chain is written before a name or number as the Arcade Browser writes it: doge/frog.doge, doge/12345. (Kept
-// inside, in History and Bookmarks, as chain:name, chain:number; typed either way, and web3://doge/frog.doge too.)
+//   an inscription    <txid>i<n>, or chain/#number (doge/#12345)
 //   @tag              the Explorer's page for it
 // A name's site is a "mesh" record its holder inscribed (docs/APPCOMPAT.md gap 8, namesites.rs): each page is text,
 // HTML, or an inscription. An inscription page is usually an app: HTML that loads its other parts from /content/<id>
@@ -13,6 +11,16 @@
 // Tabs (each its own Back/Forward; a private tab keeps no history), a homepage of your choice, History (clear the last
 // hour, day, one site, or all) and Bookmarks (folders, export and import) in ☰, kept in this browser only. Saved games and
 // sites there too: what a site's localStorage holds, kept by the arcade when the operator turned it on.
+// The bar also takes what the Arcade Browser's Web3 bar takes (2026-12-25), so the same typing works in both:
+//   chain/what        doge/frog.doge, pep/@name, ltc/123 (a block), doge/#123 (an inscription), doge/ (that chain's Home)
+//   $tick             a token; a number, a block; #123, an inscription; 64 hex, a transaction; an address, its page
+// A plain number is always a block and #number an inscription, as there. Inside (History, Bookmarks, Back) a name and an
+// inscription number on one chain are kept as before, chain:name and chain:number; typed() and shown() go between the two.
+//   web3://…          the same with web3:// in front; web3://store (Apps), web3://inscribe, arcade://welcome (the guide)
+// With a chain picked, those are looked up on it; with none, every chain this arcade reads is asked at once and the one
+// that has it opens (several: a choice). Blocks, transactions, addresses and tokens open in the Explorer, Back there
+// returns here. Keys while this tab is shown (in the browser layout rs.js has them, for the whole window): Ctrl+T, Ctrl+Shift+N, Ctrl+W, Ctrl+Tab, Ctrl+L, Ctrl+D, Ctrl+H, F5,
+// Alt+←/→; a middle click closes a tab.
 "use strict";
 (() => {
   const root = $("browse");
@@ -30,7 +38,7 @@
   // Tabs: each its own address, Back and Forward; a private tab adds nothing to History.
   const tabs = [{ cur: null, back: [], fwd: [], priv: false }];
   let act = 0;
-  const PAGES = new Set(["history", "bookmarks", "permissions", "curator", "saves"]);
+  const PAGES = new Set(["history", "bookmarks", "permissions", "curator", "saves", "guide"]);
   // Per-site wallet permissions (the builder library's wallet.connect): which sites may see this wallet's address, on
   // which chain. Kept in this browser; each payment or mint is still its own review card.
   const PERMS = "arcade.browse.perms";
@@ -43,7 +51,8 @@
   // needed) takes the place of the address it was opened at: nothing is added to Back or to Visited, so a page can't
   // trap Back or fill Visited by redirecting. `quietSeq`: the show() that came about that way; `loadedAt`: when the
   // frame shown now finished loading (0: not yet).
-  let quietSeq = 0, loadedAt = 0;
+  // `restSeq`: the show() that only brings a tab back.
+  let quietSeq = 0, restSeq = 0, loadedAt = 0;
   // The site whose page is shown now ({name, chain}; null for a bare inscription), and the one open proposal.
   let pageSite = null, prop = null, propQuiet = 0;
   const EARLY_MS = 1000;
@@ -55,14 +64,22 @@
     return httpBase;
   };
   const IID = /^[0-9a-f]{64}i\d+$/i;
-  // An address as shown: a chain before a name or a number is written with "/" (doge/frog.doge, doge/12345, all/frog.doge).
-  const shown = (a) => (typeof a === "string" ? a.replace(/^([a-z0-9]+):(?=[^/:\s]*\.|\d+$)/i, "$1/") : a);
-  // An address as typed, to the form kept inside: "web3://" dropped; "doge/frog.doge", "doge/12345" to doge:frog.doge, doge:12345.
-  // (A first part with a dot is a name, so frog.doge/about stays a page of frog.doge.)
+  // An address as shown: doge:frog.doge as doge/frog.doge, doge:12345 (an inscription's number) as doge/#12345.
+  const shown = (a) => (typeof a === "string" ? a.replace(/^([a-z0-9]+):(?=[^/:\s]*\.)/i, "$1/").replace(/^([a-z0-9]+):(?=\d+$)/i, "$1/#") : a);
+  // An address as typed, to the form kept inside: "web3://" and "arcade://" dropped, doge/frog.doge to doge:frog.doge,
+  // doge/#12345 to doge:12345, and a chain by its name or with a dash (Dogecoin/, dgb-testnet/) to its key. (A first part
+  // with a dot is a name, so frog.doge/about stays a page of frog.doge; doge/12345 stays as typed: a block.)
   const typed = (a) => {
-    a = String(a || "").trim().replace(/^(arcade|web3):\/\//i, "");
-    const m = a.match(/^([a-z0-9]+)\/(?=[^/\s]*\.|\d+$)(.*)$/i);
-    return m ? `${m[1]}:${m[2]}` : a;
+    a = String(a || "").trim().replace(/^(arcade|web3):\/\/?/i, "");
+    if (/^(welcome|help)\/?$/i.test(a)) return "guide";
+    const m = a.match(/^([a-z][a-z0-9_-]{0,20})([/:])(.*)$/i);
+    if (!m) return a;
+    const k = m[1].toLowerCase() === "all" ? "all" : chainKey(m[1]), what = m[3].trim();
+    if (!k && !/^[a-z0-9]+$/i.test(m[1])) return a;   // not a chain this arcade reads
+    const key = k || m[1].toLowerCase();
+    if (/^[^/:\s$@#]*\./.test(what)) return `${key}:${what}`;
+    if (m[2] === "/" && /^#\d+$/.test(what)) return `${key}:${what.slice(1)}`;
+    return k ? `${key}${m[2]}${what}` : a;
   };
   const fmtN = (n) => n == null ? "" : Number(n).toLocaleString();
   const shortId = (s) => s && s.length > 20 ? s.slice(0, 10) + "…" + s.slice(-8) : s || "";
@@ -81,7 +98,8 @@
           // Which chain a name is looked up on: any (the one that has it), all of them (every chain's version), or one.
           h("select", { id: "b-chain", class: "b-chain", title: "Which chain to look the name up on", "aria-label": "Chain" },
             h("option", { value: "" }, "Any chain"), h("option", { value: "all" }, "All chains")),
-          h("input", { id: "b-q", placeholder: "a name (frog.doge, doge/frog.doge), an inscription id, chain/number…", autocomplete: "off", spellcheck: "false", "aria-label": "Address" }),
+          h("input", { id: "b-q", list: "b-sug", placeholder: "frog.doge, doge/frog.doge, @name, $tick, a block, #number, a txid, an address…", autocomplete: "off", spellcheck: "false", "aria-label": "Address" }),
+          h("datalist", { id: "b-sug" }),
           h("button", { class: "primary", type: "submit" }, "Go")),
         h("span", { id: "b-trust", class: "b-trust", title: "" }),
         btn("b-mark", "☆", "Bookmark this"), btn("b-win", "↗", "Open the page in its own window"), btn("b-side", "ⓘ", "Show or hide the details"),
@@ -95,10 +113,12 @@
     $("b-chain").addEventListener("change", () => {
       // Drop every chain prefix already there ("dgbtest:wjk:" too), so a pick replaces the old one, never adds to it.
       let rest = $("b-q").value.trim(), m;
-      while ((m = rest.match(/^([a-z0-9]+)[:/]/i)) && (m[1].toLowerCase() === "all" || chainNames[m[1].toLowerCase()])) rest = rest.slice(m[0].length);
+      while ((m = rest.match(/^([a-z][a-z0-9_-]*)[:/]/i)) && (m[1].toLowerCase() === "all" || chainKey(m[1]))) rest = rest.slice(m[0].length);
       const pick = $("b-chain").value;
-      $("b-q").value = (pick ? pick + "/" : "") + rest;
-      if (rest.includes(".") && !IID.test(rest)) go($("b-q").value); else $("b-q").focus();
+      // A name, a #number, a block or a $tick shown is looked up again on the chain picked; anything else waits for Go.
+      const again = !IID.test(rest) && (rest.includes(".") || (pick !== "all" && /^(#?\d+|\$\S+)$/.test(rest)));
+      $("b-q").value = (pick && (rest || pick !== "all") ? pick + "/" : "") + rest;
+      if (again) go($("b-q").value); else $("b-q").focus();
     });
     chainList();
     $("b-back").onclick = () => { if (back.length) { fwd.push(cur); show(back.pop()); } };
@@ -112,6 +132,37 @@
       save(MARKS, marks); paintBar();
     };
     $("b-side").onclick = () => $("b-body").classList.toggle("noinfo");
+    // Suggestions as you type: bookmarks first, then the places visited (this browser's own lists, nothing asked).
+    $("b-q").addEventListener("focus", () => {
+      const all = [...marks, ...seen.map((x) => x.a)].filter((a, i, l) => a && !PAGES.has(a) && l.indexOf(a) === i).slice(0, 60);
+      $("b-sug").replaceChildren(...all.map((a) => h("option", { value: shown(a) })));
+    });
+    // A middle click on a tab closes it.
+    $("b-tabs").addEventListener("auxclick", (e) => {
+      if (e.button !== 1) return;
+      const el = e.target.closest(".b-tab");
+      const i = [...$("b-tabs").querySelectorAll(".b-tab")].indexOf(el);
+      if (i >= 0) { e.preventDefault(); closeTab(i); }
+    });
+    document.addEventListener("keydown", keys);
+  }
+  // The Arcade Browser's keys, while this tab is shown. (A web browser keeps Ctrl+T, Ctrl+W and Ctrl+Shift+N for
+  // itself: in /ui/ those three are its own, the rest work.)
+  function keys(e) {
+    // (In the browser layout rs.js has these keys, for every tab of the window: never both.)
+    if (e.defaultPrevented || !root.classList.contains("on") || document.documentElement.classList.contains("rs")) return;
+    const k = e.key.toLowerCase(), c = e.ctrlKey || e.metaKey;
+    const stop = (fn) => { e.preventDefault(); fn(); };
+    if (c && e.shiftKey && k === "n") return stop(() => newTab(true));
+    if (c && !e.shiftKey && k === "t") return stop(() => newTab(false));
+    if (c && !e.shiftKey && k === "w") return stop(() => closeTab(act));
+    if (c && k === "tab") return stop(() => { if (tabs.length > 1) { saveTab(); loadTab((act + (e.shiftKey ? -1 : 1) + tabs.length) % tabs.length); } });
+    if (c && k === "l") return stop(() => { $("b-q").focus(); $("b-q").select(); });
+    if (c && k === "d") return stop(() => $("b-mark").click());
+    if (c && k === "h") return stop(() => go("history"));
+    if (k === "f5" || (c && !e.shiftKey && k === "r")) return stop(() => $("b-reload").click());
+    if (e.altKey && k === "arrowleft") return stop(() => $("b-back").click());
+    if (e.altKey && k === "arrowright") return stop(() => $("b-fwd").click());
   }
   // The drop-down's chains: those a name can be looked up on (explorer.browse_sites "chains").
   let chainsShown = false;
@@ -128,8 +179,8 @@
   }
   // The drop-down follows the shown address's chain prefix ("dgbtest:x.dgb" → dgbtest).
   function syncChain() {
-    const pre = (cur || "").match(/^([a-z0-9]+):(?=\S*\.)/i), sel = $("b-chain");
-    const want = pre ? pre[1].toLowerCase() : "";
+    const pre = (cur || "").match(/^([a-z0-9_-]+)[:/]/i), sel = $("b-chain");
+    const want = pre ? (pre[1].toLowerCase() === "all" ? "all" : chainKey(pre[1]) || "") : "";
     sel.value = [...sel.options].some((o) => o.value === want) ? want : "";
   }
   let lastWin = null;
@@ -162,7 +213,7 @@
     act = i;
     const t = tabs[i];
     back.length = 0; back.push(...t.back); fwd.length = 0; fwd.push(...t.fwd);
-    return show(t.cur == null ? (t.priv ? "" : homepage()) : t.cur);
+    return show(t.cur == null ? (t.priv ? "" : homepage()) : t.cur, false, true);
   }
   function useTab(i) { if (i !== act && tabs[i]) { saveTab(); loadTab(i); } }
   function newTab(priv) { saveTab(); tabs.push({ cur: null, back: [], fwd: [], priv: !!priv }); loadTab(tabs.length - 1); }
@@ -182,6 +233,7 @@
     const here = cur && !PAGES.has(cur) && cur !== "home";
     const hp = homepage();
     m.replaceChildren(
+      item("What you can type (the guide)", () => go("guide")),
       item("History", () => go("history")),
       item("Bookmarks", () => go("bookmarks")),
       item("Site permissions", () => go("permissions")),
@@ -217,7 +269,7 @@
   // Share: the address as typed in the Browser's bar (no arcade:// link: nothing opens that scheme).
   function share() {
     if (!cur || PAGES.has(cur)) return;
-    const link = cur;
+    const link = shown(cur);
     const q = typeof qrImg === "function" ? qrImg(link) : null;
     $("b-body")?.classList.remove("noinfo");
     $("b-info").prepend(h("div", { class: "b-share" }, h("h4", {}, "Share this page"), h("div", { class: "mono b-share-link" }, link),
@@ -340,7 +392,7 @@
     const keys = Object.keys(perms);
     view.replaceChildren(h("div", { class: "b-home" }, h("h2", { class: "x-h2" }, "Site permissions"),
       keys.length ? h("div", { class: "b-hist" }, ...keys.map((k) => h("div", { class: "b-hist-row" },
-        h("span", { class: "link mono", onclick: () => go(k) }, k),
+        h("span", { class: "link mono", onclick: () => go(k) }, shown(k)),
         h("span", { class: "faint" }, `sees your address on ${Object.keys(perms[k].chains || {}).join(", ") || "—"}`),
         h("button", { class: "small", onclick: () => { delete perms[k]; save(PERMS, perms); permsPage(view, info); } }, "Remove"))))
         : note("No site has asked yet.")));
@@ -433,6 +485,130 @@
   }
 
   // ---------- going somewhere ----------
+  // ---------- what the Arcade Browser's Web3 bar takes ----------
+  // Every chain this arcade keeps or borrows (chains.list), for chain/what and for asking each chain at once.
+  // Read again after a minute (a chain may have been installed), waited on for 4 s at most; a failed read isn't kept.
+  let here = null, hereAt = 0, hereAsk = null;
+  async function chainsHere() {
+    if (here && Date.now() - hereAt < 60_000) return here;
+    hereAsk = hereAsk || api("chains.list").then((l) => { here = (l.chains || l || []).filter((c) => c.installed || c.borrowed); hereAt = Date.now(); }).catch(() => {}).finally(() => { hereAsk = null; });
+    await Promise.race([hereAsk, new Promise((ok) => setTimeout(ok, 4000))]);
+    return here || [];
+  }
+  // "doge", "Dogecoin", "dgb-testnet" → its key, when this arcade reads that chain (the Browse list's chains too).
+  function chainKey(s) {
+    const t = String(s || "").toLowerCase(), flat = t.replace(/[\s_-]/g, "");
+    if (chainNames[t]) return t;
+    const c = (here || []).find((x) => x.key === t || x.key === flat || String(x.name || "").toLowerCase().replace(/[\s_-]/g, "") === flat);
+    return c ? c.key : null;
+  }
+  const chainName = (k) => chainNames[k] || ((here || []).find((x) => x.key === k) || {}).name || k;
+  // (The browser layout hides this drop-down: a chain nobody can see picked is never used there.)
+  const pickedChain = () => { if (document.documentElement.classList.contains("rs")) return null; const v = $("b-chain").value; return v && v !== "all" ? v : null; };
+  // "doge/…": the Arcade Browser's form, the chain first. Its meanings are the Arcade Browser's (doge/123 is a block),
+  // while v1's own doge:123 stays an inscription number.
+  async function onChain(k, rest, view, info, stale) {
+    const sel = $("b-chain");
+    if ([...sel.options].some((o) => o.value === k)) sel.value = k;
+    if (!rest) return home(view, info, stale);
+    if (rest.startsWith("@")) return explorerHop("tag", rest.slice(1), k, `${k}/${rest}`, view);
+    if (IID.test(rest)) return inscription(rest.toLowerCase(), k, view, info, stale);
+    if (rest.includes(".") && !rest.startsWith("$")) return site(rest, k, view, info, stale);
+    return lookup(rest, k, `${k}/${rest}`, view, info, stale);
+  }
+  // A page of the Explorer: it opens there (its Back comes back here), and this tab says so with a way back to it.
+  function explorerHop(kind, id, k, addr, view) {
+    const back = restSeq === seq;   // a Web3 tab brought back: it says what it holds, and the Explorer isn't opened again
+    if (!back) remember(addr, "");
+    view.replaceChildren(h("div", { class: "x-empty" }, `${addr} ${back ? "is a page of the Explorer" : "opened in the Explorer"}${k ? " on " + chainName(k) : ""}. `,
+      h("span", { class: "link", onclick: () => openExplorer(kind, id, k) }, back ? "Open it" : "Open it again")));
+    if (!back) openExplorer(kind, id, k);
+  }
+  // Ask every chain here at once (each up to 6 s): the keys of those that answer.
+  async function chainsWith(cmd, req) {
+    const list = await chainsHere();
+    const within = (p) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error("slow")), 6000))]);
+    const r = await Promise.allSettled(list.map((c) => within(api(cmd, Object.assign({ chain: c.key }, req))).then(() => c.key)));
+    return r.filter((x) => x.status === "fulfilled").map((x) => x.value);
+  }
+  // One chain has it: opened. Several: a choice, as the Arcade Browser's menu under its bar. None: said.
+  function pickChain(keys, question, none, open, view) {
+    if (!keys.length) { view.replaceChildren(note(none)); return; }
+    if (keys.length === 1) return open(keys[0]);
+    view.replaceChildren(h("div", { class: "b-home" }, h("h3", {}, question),
+      h("div", { class: "b-grid" }, ...keys.map((k) => h("button", { class: "b-choice", onclick: () => open(k) }, h("b", {}, chainName(k)), h("span", { class: "mono faint" }, k))))));
+  }
+  // What isn't a name: a $tick, a block number, an #inscription number, a txid or an address, on chain `k` (or found).
+  async function lookup(q, k, addr, view, info, stale) {
+    let m;
+    if ((m = q.match(/^\$([^\s/]{1,64})$/))) {
+      const tick = m[1].toLowerCase();
+      if (k) { await api("explorer.token", { chain: k, tick, n: 1 }); if (!stale()) explorerHop("token", tick, k, addr, view); return; }
+      view.replaceChildren(loader(addr, `Searching all chains…`));
+      const keys = await chainsWith("explorer.token", { tick, n: 1 });
+      if (!stale()) pickChain(keys, `$${tick} is on these chains: which one?`, `No chain here has the ticker $${tick}.`, (c) => explorerHop("token", tick, c, `${c}/$${tick}`, view), view);
+      return;
+    }
+    if ((m = q.match(/^#(\d{1,12})$/))) {
+      const n = m[1];
+      if (k) { const i = await api("explorer.inscription", { chain: k, id: n }); if (!stale()) await inscription(i.id, k, view, info, stale, i); return; }
+      view.replaceChildren(loader(addr, `Searching all chains…`));
+      const keys = await chainsWith("explorer.inscription", { id: n });
+      if (!stale()) pickChain(keys, `Inscription #${fmtN(n)}: which chain's?`, `No chain here has inscription #${fmtN(n)}.`, (c) => go(`${c}:${n}`), view);
+      return;
+    }
+    if (/^\d{1,10}$/.test(q.replace(/,/g, ""))) {
+      const n = q.replace(/,/g, "");
+      if (k) return explorerHop("block", n, k, addr, view);
+      view.replaceChildren(loader(addr, `Searching all chains…`));
+      const keys = await chainsWith("explorer.block", { id: n });
+      if (!stale()) pickChain(keys, `Block ${fmtN(n)}: which chain's?`, `No chain here has reached block ${fmtN(n)} yet.`, (c) => explorerHop("block", n, c, `${c}/${n}`, view), view);
+      return;
+    }
+    // A txid, an address or anything else: the Explorer's own search, which looks on the other chains too.
+    view.replaceChildren(loader(addr, `Looking it up…`));
+    let r;
+    try { r = await api("explorer.search", Object.assign({ q }, k ? { chain: k } : {})); }
+    catch (e) { if (!stale()) view.replaceChildren(note(`"${q}" isn't something this arcade can find: ${e.message || e}. The guide in ☰ lists what you can type.`)); return; }
+    if (stale()) return;
+    // One answer is shown in place (no second step in Back); a pick from several is a step of its own.
+    const open = (kind, id, c) => kind === "inscription" ? go(IID.test(id) ? id : `${c || k || ""}:${id}`.replace(/^:/, ""))
+      : kind === "name" ? go(`${c || k ? (c || k) + ":" : ""}${id}`)
+      : explorerHop(kind, id, c || k, addr, view);
+    if (r.kind === "inscription" && IID.test(r.id)) return inscription(r.id.toLowerCase(), r.chain || k, view, info, stale);
+    if (r.kind === "name") return site(r.id, r.chain || k || "", view, info, stale);
+    if (r.kind !== "results") return open(r.kind, r.id, r.chain);
+    const items = r.items || [];
+    if (!items.length) { view.replaceChildren(note(`Nothing found for "${q}".`)); return; }
+    view.replaceChildren(h("div", { class: "b-home" }, h("h3", {}, `"${q}" could be any of these: which one?`),
+      h("div", { class: "b-grid" }, ...items.map((it) => h("button", { class: "b-choice", onclick: () => open(it.kind, it.id, it.chain) },
+        h("b", {}, it.label || it.id), h("span", { class: "faint" }, it.what || it.kind))))));
+  }
+  // The guide: what the bar takes (arcade://welcome in the Arcade Browser).
+  function guidePage(view, info) {
+    const rows = [
+      ["frog.doge, frog.doge/about", "a name's site (or a page of it), on the chain that has the name"],
+      ["doge/frog.doge", "that name on Dogecoin only (any chain's key or name first)"],
+      ["all/frog.doge", "every chain's version of the name"],
+      ["@name", "an ARCADE member's page"],
+      ["$tick", "a token (on the chain picked, or each that has it)"],
+      ["123456, doge/123456", "a block"],
+      ["#1000, doge/#1000", "an inscription by its number"],
+      ["<txid>i0", "an inscription by its id"],
+      ["64 hex characters", "a transaction (or a block, by its hash)"],
+      ["an address", "its balance, inscriptions, tokens and history"],
+      ["doge/", "Home, with Dogecoin picked"],
+      ["web3://store, web3://inscribe", "the App Store (Apps), the Inscribe tab"],
+      ["arcade://welcome", "this guide"]];
+    info.replaceChildren(h("div", { class: "b-places" }, h("h3", {}, "Keys"),
+      ...[["Ctrl+T", "new tab"], ["Ctrl+Shift+N", "new private tab"], ["Ctrl+W", "close the tab"], ["Ctrl+Tab", "next tab"], ["Ctrl+L", "the address bar"],
+        ["Ctrl+D", "bookmark"], ["Ctrl+H", "history"], ["F5", "reload"], ["Alt+← / →", "back, forward"]].map(([a, b]) => h("div", { class: "b-place" }, h("b", { class: "mono" }, a), " ", b))));
+    view.replaceChildren(h("div", { class: "b-home" },
+      h("h2", { class: "x-h2" }, "What you can type"),
+      h("p", { class: "faint" }, "The same as the Arcade Browser's Web3 bar, so one habit works in both. A web3:// in front is fine. With a chain picked beside the bar, numbers, $ticks and addresses are looked up on it; with Any chain, every chain this arcade reads is asked."),
+      h("div", { class: "x-tbl" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Type"), h("th", {}, "To open"))), h("tbody", {}, ...rows.map(([a, b]) => h("tr", {}, h("td", { class: "mono" }, h("span", { class: "link", onclick: () => { $("b-q").value = a.split(",")[0].replace("<txid>i0", "").trim(); $("b-q").focus(); } }, a)), h("td", {}, b))))))));
+  }
+
   function go(addr) {
     addr = typed(addr);
     if (addr === cur && addr) return show(addr);
@@ -442,27 +618,30 @@
   }
   // The box shown while an address opens, as the Arcade Browser shows it: the logo in a turning ring, the address, and
   // what is being done (a name with no chain is looked for on every chain; with one, only that chain's site is loaded).
-  function loader(addr) {
+  function loader(addr, what) {
     const chainOf = (addr || "").match(/^([a-z0-9]+):/i)?.[1]?.toLowerCase();
     const name = addr && !IID.test(addr) && addr.includes(".");
-    const say = !addr || chainOf === "all" || (name && !chainOf) ? "Searching all chains…" : name ? "Loading site…" : "Loading…";
+    const say = what ? what : !addr || chainOf === "all" || (name && !chainOf) ? "Searching all chains…" : name ? "Loading site…" : "Loading…";
     return h("div", { class: "b-load", role: "status" },
       h("div", { class: "b-load-ring" }, h("img", { src: "rs-logo.png", alt: "" })),
       h("b", {}, addr ? shown(addr) : "Every site"), h("p", {}, say));
   }
-  async function show(addr, quiet) {
+  async function show(addr, quiet, rest) {
     build();
     const my = ++seq;
-    quietSeq = quiet ? my : 0;
+    quietSeq = quiet ? my : 0; restSeq = rest ? my : 0;
     loadedAt = 0;
     pageSite = null;
     dropProposal();
     if (askCard) { askCard.remove(); askCard = null; }
     cur = addr;
+    const stale = () => my !== seq;
     await base();
+    // A chain named first by a name of its own ("Dogecoin/frog.doge"): known once the chains are read.
+    if (/^[a-z][a-z0-9_-]*[:/]/i.test(addr || "")) { await chainsHere(); if (stale()) return; addr = cur = typed(addr); }
+    if (stale()) return;
     paintBar(null);
     const view = $("b-view"), info = $("b-info");
-    const stale = () => my !== seq;
     await closeSite(view);
     if (stale()) return;
     view.replaceChildren(loader(addr));
@@ -478,7 +657,12 @@
       else if (addr === "permissions") permsPage(view, info);
       else if (addr === "saves") await savesPage(view, info, stale);
       else if (addr === "curator") curatorPage(view, info);
-      else if (addr.startsWith("@")) { openExplorer("tag", addr.slice(1)); view.replaceChildren(note(`${addr} opened in the Explorer.`)); }
+      else if (addr === "guide") guidePage(view, info);
+      else if (addr === "store") { view.replaceChildren(note("The App Store is in Apps.")); if (restSeq !== my) { goTab("apps"); document.querySelector('#ap2-views button[data-v="store"]')?.click(); } }
+      else if (/^inscribe(\/.*)?$/i.test(addr)) { view.replaceChildren(note("Inscribe is a screen of its own.")); if (restSeq !== my) goTab("inscribe"); }
+      else if ((m = addr.match(/^(?:inscription|content)\/([0-9a-f]{64}i\d+)$/i))) await inscription(m[1].toLowerCase(), null, view, info, stale);
+      else if ((m = addr.match(/^([a-z][a-z0-9_-]{1,20})\/(.*)$/i)) && (await chainsHere(), chainKey(m[1]))) await onChain(chainKey(m[1]), m[2].trim(), view, info, stale);
+      else if (addr.startsWith("@")) explorerHop("tag", addr.slice(1), null, addr, view);
       else if (IID.test(addr)) await inscription(addr.toLowerCase(), null, view, info, stale);
       else if ((m = addr.match(/^all:(.+)$/i))) await everyChain(m[1].trim(), view, info, stale);
       else if ((m = addr.match(/^([a-z0-9]+):(\d+)$/i))) {
@@ -486,9 +670,10 @@
         if (stale()) return;
         await inscription(i.id, m[1].toLowerCase(), view, info, stale, i);
       }
-      else if ((m = addr.match(/^([a-z0-9]+):(.+)$/i)) && m[2].includes(".")) await site(m[2], m[1].toLowerCase(), view, info, stale);
-      else if (addr.includes(".")) await site(addr, "", view, info, stale);
-      else view.replaceChildren(note(`"${addr}" isn't an address here. Type a name like frog.doge (or frog.doge/about), an inscription id (…i0), chain/number like doge/12345, or an @tag.`));
+      else if ((m = addr.match(/^([a-z0-9]+):(.+)$/i)) && m[2].includes(".") && !/^\$/.test(m[2])) await site(m[2], m[1].toLowerCase(), view, info, stale);
+      else if ((m = addr.match(/^([a-z0-9]+):(.+)$/i)) && (await chainsHere(), chainKey(m[1]))) await lookup(m[2].trim(), chainKey(m[1]), addr, view, info, stale);
+      else if (addr.includes(".") && !/^\$/.test(addr)) await site(addr, "", view, info, stale);
+      else await lookup(addr, pickedChain(), addr, view, info, stale);
     } catch (e) {
       if (!stale()) view.replaceChildren(note(e.message || String(e), "bad"));
     }
@@ -501,8 +686,9 @@
     save(SEEN, seen);
   }
   // The page itself: sandboxed as the Explorer runs an inscription (scripts only, an opaque origin, only /content/).
+  const SANDBOX = "allow-scripts allow-pointer-lock";
   function frame(path, title) {
-    const f = h("iframe", { class: "b-frame", src: httpBase + path, sandbox: "allow-scripts allow-pointer-lock", referrerpolicy: "no-referrer", title });
+    const f = h("iframe", { class: "b-frame", src: httpBase + path, sandbox: SANDBOX, referrerpolicy: "no-referrer", title });
     // A sandboxed page can take its own frame elsewhere (a plain link to /site/<chain>/other.arcade/, a script
     // setting location): the window stays the same, so its messages are still taken, but it is no longer the site
     // this Browser opened. From the second load on, whose page it is isn't known: an open proposal is dropped, and a
@@ -935,7 +1121,7 @@
   ];
   async function home(view, info, stale) {
     const placeList = (title, list, empty) => h("div", { class: "b-places" }, h("h3", {}, title),
-      list.length ? h("div", {}, ...list.map((a) => h("div", { class: "b-place" }, h("span", { class: "link mono", onclick: () => go(a) }, a)))) : h("div", { class: "faint" }, empty));
+      list.length ? h("div", {}, ...list.map((a) => h("div", { class: "b-place" }, h("span", { class: "link mono", onclick: () => go(a) }, shown(a))))) : h("div", { class: "faint" }, empty));
     // The newest 30 of each (History and Bookmarks in ☰ keep up to 500 and show them all).
     info.replaceChildren(placeList("Bookmarks", marks.slice(0, 30), "None yet: ☆ keeps a page here."), placeList("Visited", seen.slice(0, 30).map((s) => s.a), "Nothing yet."));
     // A page of the directory at a time, filtered by the arcade (never the whole list here: there may be thousands).
@@ -1286,5 +1472,16 @@
   // Opening the tab: the homepage the first time (the built-in Home unless one is set), else where it was. Others open
   // it at an address with window.arcadeBrowse.go.
   document.querySelector('nav button[data-tab="browse"]')?.addEventListener("click", () => { if (cur === null) go(homepage()); });
-  window.arcadeBrowse = { drawItem, go: (addr) => { document.querySelector('nav button[data-tab="browse"]')?.click(); return go(addr); } };
+  // rs.js (the browser layout) also asks for a new tab, and for the page shown, to pin it beside others: its address on
+  // this arcade without the site's saves pass (a pass is for one frame), and the one sandbox every page here gets.
+  const pinned = () => {
+    const f = root.querySelector("iframe.b-frame");
+    if (!f || !httpBase) return null;
+    const u = new URL(f.src);
+    if (u.origin !== new URL(httpBase, location.href).origin) return null;
+    u.searchParams.delete("saves");
+    return { src: u.href, label: shown(cur) || "Web3 page", sandbox: SANDBOX };
+  };
+  window.arcadeBrowse = { drawItem, shown, pinned, newTab: (priv) => { build(); document.querySelector('nav button[data-tab="browse"]')?.click(); newTab(priv); },
+    go: (addr) => { document.querySelector('nav button[data-tab="browse"]')?.click(); return go(addr); } };
 })();
