@@ -64,6 +64,10 @@ const MIN_PAY: u64 = 1_000_000;
 const BILL_SLACK: f64 = 1.1;
 /// A payment not seen in a block within this is forgotten.
 const CLAIM_WAIT: u64 = 6 * 3600;
+/// The payer's side: a payment no look has found in a block for this long doesn't count as paid.
+const GONE_AFTER: u64 = 24 * 3600;
+/// Less carried than this is not paid for yet (well inside a relay's GRACE_BYTES).
+const LEAST_BYTES: u64 = GRACE_BYTES / 4;
 
 fn now_s() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -293,9 +297,16 @@ struct Paid {
     #[serde(default)]
     sent: BTreeMap<String, u64>,
     /// This arcade's own account with each relay: what it carried, charged as the relay charges it ([`charge`]), and what
-    /// was paid it (`credit`); `claims` are the payments its bill doesn't show yet.
+    /// was paid it (`credit`).
     #[serde(default)]
     own: Fees,
+    /// The payments made, until one is in a block and the relay's bill shows it.
+    #[serde(default)]
+    out: Vec<Out>,
+    /// Bytes sent through each relay in an earlier month, from before `own` was kept: charged at its first bill, so a
+    /// debt left from then can still be paid.
+    #[serde(default)]
+    before: BTreeMap<String, u64>,
     #[serde(skip)]
     loaded: bool,
     #[serde(skip)]
@@ -303,6 +314,58 @@ struct Paid {
     /// When "not paying" was last logged, per relay (once an hour, not every round).
     #[serde(skip)]
     warned: HashMap<String, Instant>,
+}
+
+/// One payment to a relay: when it was made, when the relay was last told, and whether it was seen in a block.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Out {
+    relay: String,
+    txid: String,
+    units: u64,
+    at: u64,
+    told: u64,
+    seen: bool,
+}
+
+/// What a look for payment `txid` found: one never in a block for GONE_AFTER is taken off what the relay was paid (it
+/// has nothing to credit), so it is paid again.
+fn looked(paid: &mut Paid, txid: &str, in_block: bool, now: u64) {
+    let Some(i) = paid.out.iter().position(|o| o.txid == txid) else { return };
+    if in_block {
+        paid.out[i].seen = true;
+    } else if !paid.out[i].seen && paid.out[i].at + GONE_AFTER <= now {
+        let o = paid.out.remove(i);
+        let a = account(&mut paid.own, &o.relay);
+        a.credit = a.credit.saturating_sub(o.units);
+    }
+}
+
+/// Payments not settled yet, an hour apart each: the relay is told again (a restart may have lost the word of one), and
+/// the payment is looked for in a block.
+fn recheck(node: &Node, st: &mut G) {
+    let now = now_s();
+    let mut look = Vec::new();
+    let G { paid, relays, ctl, .. } = &mut *st;
+    for o in paid.out.iter_mut().filter(|o| o.told + 3600 <= now) {
+        o.told = now;
+        if relays.contains_key(&o.relay) {
+            ctl.entry(o.relay.clone()).or_default().push_back(rl(json!({"op": "paid", "txid": o.txid})));
+        }
+        look.push(o.txid.clone());
+    }
+    if look.is_empty() {
+        return;
+    }
+    let n = node.self_arc();
+    let _ = std::thread::Builder::new().name("relay paid".into()).spawn(move || {
+        for txid in look {
+            let Ok(id) = arcade_chain::hash::Hash256::from_hex(&txid) else { continue };
+            let found = confirmed_tx(&n, &id).is_some();
+            let mut st = g().lock().unwrap();
+            looked(&mut st.paid, &txid, found, now_s());
+            save_paid(&n, &mut st.paid);
+        }
+    });
 }
 
 /// This month's bytes sent per relay after a start: what was saved before it plus what was counted since (the file is
@@ -1038,6 +1101,7 @@ pub fn round(node: &Node) {
             st.under_way.remove(&relay);
         }
     }
+    recheck(node, &mut st);
     let me = node.id_hex();
     let mut room = MAX_OWN.saturating_sub(st.ends.len() + st.asking.len());
     // Arcades we need first (lenders), through the relay `pick_relay` chooses.
@@ -1226,6 +1290,10 @@ fn due_by_own(own: &Account, under_way: u64, price: u64, free_mb: u64, (charged,
     let paid = own.credit.saturating_add(under_way);
     let used = if charged > credit { (own.charged as f64 * BILL_SLACK) as u64 } else { own.charged };
     let ahead = if own.used >= free_mb.saturating_mul(1_000_000) / 2 { worth(own.used, price).min(one) } else { 0 };
+    // (A few bytes, a handshake say, aren't worth the smallest payment.)
+    if own.used < LEAST_BYTES && used <= paid.saturating_add(worth(LEAST_BYTES, price)) {
+        return None;
+    }
     if paid >= used.saturating_add(ahead / 2) {
         return None;
     }
@@ -1244,6 +1312,8 @@ fn pay_due(node: &Node, st: &mut G) -> Vec<(String, String, u64)> {
         if st.paid.month == this_month() {
             let G { sent_via, paid, .. } = &mut *st;
             carry_sent(sent_via, &paid.sent, &paid.month);
+        } else if st.paid.own.accounts.is_empty() {
+            st.paid.before = std::mem::take(&mut st.paid.sent);
         }
     }
     let m = this_month();
@@ -1262,10 +1332,14 @@ fn pay_due(node: &Node, st: &mut G) -> Vec<(String, String, u64)> {
             if one_payment(price) > cap {
                 continue;
             }
+            let free_mb = b["free_mb"].as_u64().unwrap_or(0);
+            if let Some(n) = paid.before.remove(relay) {
+                account(&mut paid.own, relay).charged += worth(n.saturating_sub(free_mb.saturating_mul(1_000_000)), price);
+            }
             let sent = sent_via.get(relay).filter(|v| v.0 == m).map_or(0, |v| v.1);
             let new = sent.saturating_sub(account(&mut paid.own, relay).used);
             if new > 0 {
-                charge(&mut paid.own, relay, new, price, b["free_mb"].as_u64().unwrap_or(0));
+                charge(&mut paid.own, relay, new, price, free_mb);
             }
         }
     }
@@ -1279,7 +1353,7 @@ fn pay_due(node: &Node, st: &mut G) -> Vec<(String, String, u64)> {
         return Vec::new();
     }
     let mut due = Vec::new();
-    let G { bills, sent_via, paid, paying, under_way, ends, ctl, .. } = &mut *st;
+    let G { bills, sent_via, paid, paying, under_way, ends, .. } = &mut *st;
     for (relay, b) in bills.iter() {
         let price = b["price"].as_u64().unwrap_or(0);
         // Paid while we have links through it, and also while we owe it (2026-11-21): a relay ends an unpaid arcade's
@@ -1293,12 +1367,8 @@ fn pay_due(node: &Node, st: &mut G) -> Vec<(String, String, u64)> {
             continue;
         }
         let own = account(&mut paid.own, relay).clone();
-        // Payments its bill doesn't show are told again, an hour apart (a restart may have lost the word of one).
-        paid.own.claims.retain(|c| c.0 != *relay || credit < own.credit);
-        for c in paid.own.claims.iter_mut().filter(|c| c.0 == *relay && c.2 + 3600 <= now_s()) {
-            c.2 = now_s();
-            ctl.entry(relay.clone()).or_default().push_back(rl(json!({"op": "paid", "txid": c.1})));
-        }
+        // Settled: in a block, and on its bill.
+        paid.out.retain(|o| o.relay != *relay || !o.seen || credit < own.credit);
         let free_mb = b["free_mb"].as_u64().unwrap_or(0);
         let Some(amount) = due_by_own(&own, under_way.get(relay).copied().unwrap_or(0), price, free_mb, (charged, credit)) else { continue };
         // The bill against our own count: what we sent this month past the free allowance, at its price.
@@ -1333,10 +1403,12 @@ fn pay(node: &Node, relay: &str, to: &str, amount: u64) {
         Ok((txid, fee)) => {
             st.paid.units += amount;
             account(&mut st.paid.own, relay).credit += amount;
-            if st.paid.own.claims.len() >= 100 {
-                st.paid.own.claims.remove(0);
+            if st.paid.out.len() >= 100 {
+                st.paid.out.remove(0);
             }
-            st.paid.own.claims.push((relay.to_string(), txid.clone(), now_s()));
+            st.paid.out.push(Out { relay: relay.to_string(), txid: txid.clone(), units: amount, at: now_s(), told: now_s(), seen: false });
+            // Counted on our own account now: more may be due at the next look, without waiting for its bill.
+            st.paying.remove(relay);
             let m = this_month();
             st.paid.sent = sent_of(&st.sent_via, &m);
             save_paid(node, &mut st.paid);
@@ -1658,6 +1730,9 @@ mod tests {
         assert_eq!(due(&mut f, 0, (5_000_000, 0)), None, "billed, nothing carried");
         charge(&mut f, "r", 20_000_000, price, free);
         assert_eq!(due(&mut f, 0, (0, 0)), None, "well inside the free allowance");
+        // A handshake's worth, where nothing is free: not paid for yet.
+        let few = Account { used: 5_000, charged: worth(5_000, price), ..Default::default() };
+        assert_eq!(due_by_own(&few, 0, price, 0, (MIN_PAY, 0)), None);
         // Half of it used: paid ahead, so its links go on once the rest is.
         charge(&mut f, "r", 40_000_000, price, free);
         assert_eq!(due(&mut f, 0, (0, 0)), Some(60 * price / 1000));
@@ -1681,6 +1756,35 @@ mod tests {
         account(&mut f, "r").credit = credit;
         assert_eq!(due(&mut f, 0, (a.charged, credit)), None);
         assert!(due(&mut f, 0, (a.charged + a.charged / 20, credit)).is_some());
+    }
+
+    /// A payment that never got into a block is no payment: it comes off the relay's account and is due again.
+    #[test]
+    fn a_payment_never_in_a_block_is_due_again() {
+        let mut p = Paid::default();
+        account(&mut p.own, "r").credit = 7 * MIN_PAY;
+        let out = |txid: &str, n: u64| Out { relay: "r".into(), txid: txid.into(), units: n * MIN_PAY, at: 1_000, told: 1_000, seen: false };
+        p.out = vec![out("a", 2), out("b", 5)];
+        looked(&mut p, "a", false, 1_000 + GONE_AFTER - 1);
+        looked(&mut p, "b", true, 5_000);
+        assert_eq!((p.out.len(), p.own.accounts["r"].credit), (2, 7 * MIN_PAY), "still waiting");
+        looked(&mut p, "a", false, 1_000 + GONE_AFTER);
+        looked(&mut p, "a", false, 1_000 + GONE_AFTER);
+        looked(&mut p, "b", false, 1_000 + 2 * GONE_AFTER);
+        assert_eq!((p.out.len(), p.own.accounts["r"].credit), (1, 5 * MIN_PAY), "once, and never one that was in a block");
+    }
+
+    /// A debt from an earlier month, left when this arcade kept no account of its own yet, is still paid.
+    #[test]
+    fn a_debt_from_before_the_own_account_is_paid() {
+        const COIN: u64 = arcade_arc::params::COIN;
+        let t = crate::sitesvc::tests::setup();
+        std::fs::write(paid_file(&t.node), r#"{"month":"2020-01","units":0,"sent":{"r":600000000}}"#).unwrap();
+        let mut st = G::default();
+        st.bills.insert("r".into(), json!({"op": "bill", "price": COIN / 5, "free_mb": 100, "pay_to": "aPay", "month_charged": 0, "charged": COIN / 10, "credit": 0}));
+        assert_eq!(pay_due(&t.node, &mut st).iter().map(|d| d.2).collect::<Vec<_>>(), [COIN / 20]);
+        assert_eq!(st.paid.own.accounts["r"].charged, COIN / 10, "what it carried then, past the free allowance");
+        assert!(st.paid.before.is_empty());
     }
 
     #[test]

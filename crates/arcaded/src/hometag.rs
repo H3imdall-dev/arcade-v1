@@ -203,17 +203,16 @@ pub(crate) fn key_agreed(node: &Node, p: &'static ChainParams, address: &str, ke
     if borrowed_arcade().is_none_or(|a| a.chain_no != p.chain_no) || arcade_ledger::index::profile(&node.chain, p.chain_no, address).ok().flatten().is_some_and(|v| v["pubkey"] == key) {
         return Ok(());
     }
-    // The one row after the address's own beginning: its profile.
-    let q = serde_json::json!({"chain": p.key, "table": "profile", "after": hex::encode(&address[..address.len().saturating_sub(1)]), "limit": 1});
-    let said = crate::shares::ask_direct_each(node, p, "", "explorer.msg_rows", &q, AGREE_ASK, AGREE_MS, |r| r.ok().map(|v| has_key(&v, address, key)));
+    // (Not explorer.msg_rows: a keeper answers that only for an arcade whose @handle it has seen proven.)
+    let q = serde_json::json!({"chain": p.key, "op": "profile", "args": {"address": address}, "local": true});
+    let said = crate::shares::ask_direct_each(node, p, "", "explorer.arc_ledger", &q, AGREE_ASK, AGREE_MS, |r| r.ok().map(|v| has_key(&v, address, key)));
     let same = said.iter().filter(|x| **x).count();
     if same < AGREE { Err(few("their messaging key", p, same, "")) } else { Ok(()) }
 }
 
-/// Whether a keeper's page of profile rows begins with `address`'s, naming `key`.
+/// Whether a keeper's profile answer is `address`'s, naming `key`.
 fn has_key(v: &serde_json::Value, address: &str, key: &str) -> bool {
-    let r = &v["rows"][0];
-    r["k"] == hex::encode(address).as_str() && r["v"]["pubkey"] == key
+    v["address"] == address && v["profile"]["pubkey"] == key
 }
 
 /// Whether a keeper's wallet_state answer lists a proof of `at` on `coin`.
@@ -903,8 +902,8 @@ pub(crate) mod tests {
         assert_eq!(holder_said("arctest", Err("@alice is not claimed on ARCADE testnet".into())), Some(None));
         assert_eq!(holder_said("arctest", Err("no answer within 30 s".into())), None);
         let v = json!({"proven": [["doge", "DOne", 5], ["ltc", "LOne", 6]]});
-        let rows = json!({"rows": [{"k": hex::encode("aAlice"), "v": {"pubkey": "ab"}}]});
-        assert!(has_key(&rows, "aAlice", "ab") && !has_key(&rows, "aAlice", "cd") && !has_key(&rows, "aBob", "ab") && !has_key(&json!({"rows": []}), "aAlice", "ab"));
+        let prof = json!({"address": "aAlice", "profile": {"pubkey": "ab"}});
+        assert!(has_key(&prof, "aAlice", "ab") && !has_key(&prof, "aAlice", "cd") && !has_key(&prof, "aBob", "ab") && !has_key(&json!({"address": "aAlice", "profile": null}), "aAlice", "ab"));
         assert!(has_proof(&v, "doge", "DOne") && !has_proof(&v, "ltc", "DOne") && !has_proof(&json!({}), "doge", "DOne"));
     }
 
