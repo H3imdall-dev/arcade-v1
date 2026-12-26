@@ -829,12 +829,15 @@ async function refreshWallet() {
       if (was && was.maps) { view.maps = was.maps; view.maps_total = was.maps_total; view.maps_filling = was.maps_filling; } else view.maps_wait = true;
       mapsOf.then((got) => {
         const ok = got.filter((m) => m && !m.error);
-        view.maps_wait = false;
-        view.maps = ok.length ? ok.flatMap((m) => m.items || []) : null;
-        view.maps_total = ok.reduce((t, m) => t + (m.total || 0), 0);
-        view.maps_filling = ok.some((m) => m.complete === false);
-        view.maps_error = ok.length ? "" : (got.find((m) => m && m.error) || {}).error || "";
-        if (W.view === view && W.viewKey === key && W.tab === "maps") drawPane(ch);
+        // Onto the view shown now too: an answer slower than the next look (30 s) is still this wallet's.
+        for (const v of new Set([view, W.viewKey === key && W.view ? W.view : view])) {
+          v.maps_wait = false;
+          v.maps = ok.length ? ok.flatMap((m) => m.items || []) : null;
+          v.maps_total = ok.reduce((t, m) => t + (m.total || 0), 0);
+          v.maps_filling = ok.some((m) => m.complete === false);
+          v.maps_error = ok.length ? "" : (got.find((m) => m && m.error) || {}).error || "";
+        }
+        if (W.view && W.viewKey === key && W.tab === "maps") drawPane(ch);
       });
     }
     // Activity and NFTs of every address type of this wallet, in one list (tokens: the address shown).
@@ -866,8 +869,8 @@ async function refreshWallet() {
       }
     }
     if (view && view.history && others.length) view.history.sort((a, b) => (b.height || 1e12) - (a.height || 1e12));
-    W.view = view;
-    if (W.viewKey === key) { drawPane(ch); drawCard(ch); }
+    // (Another wallet or chain picked meanwhile: its own view is on its way.)
+    if (W.viewKey === key) { W.view = view; drawPane(ch); drawCard(ch); }
   }
   drawTokenSends(ch);
 }
