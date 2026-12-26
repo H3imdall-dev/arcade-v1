@@ -213,9 +213,11 @@ html.rs #browse.rs-shown { container-type: inline-size; container-name: rsw3; }
 @container rsw3 (max-width: 860px) {
   html.rs #browse .b-body { grid-template-columns: minmax(0, 1fr); }
   html.rs #browse .b-info { display: none; }
-  /* A card that asks something, a warning, or the details asked for with ⓘ: over the page's right side, never out of sight. */
+  /* A card that asks something, a warning, or the details asked for with ⓘ: over the page's right side, never out of
+     sight. (ⓘ puts all but a card that asks away.) */
   html.rs #browse .b-body { position: relative; }
-  html.rs #browse .b-body.rs-info .b-info, html.rs #browse .b-body:has(.b-info :is(.b-prop, .b-share, .b-mint-warn.red)) .b-info, html.rs #browse .b-body:not(.noinfo):has(.b-info > .note) .b-info {
+  html.rs #browse .b-body.rs-info .b-info, html.rs #browse .b-body:has(.b-info .b-prop) .b-info,
+  html.rs #browse .b-body:not(.rs-hide):has(.b-info > :is(.b-share, .b-mint-warn.red, .note)) .b-info {
     display: block; position: absolute; top: 0; right: 0; bottom: 0; height: auto; width: min(320px, 100%); overflow: auto; z-index: 5; box-shadow: -14px 0 30px #0008; }
 }
 html.rs .rs-framepane.rs-shown { display: flex; flex-direction: column; background: var(--bg); }

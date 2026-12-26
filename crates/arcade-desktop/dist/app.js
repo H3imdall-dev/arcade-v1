@@ -744,7 +744,9 @@ function openExplorer(page, id, chain) {
   const b = document.querySelector('nav button[data-tab="explorer"]');
   if (!b || !window.arcadeExplorer) return;
   const tab = document.querySelector("nav button[data-tab].on")?.dataset.tab;
-  const from = tab && tab !== "explorer" ? { tab, y: scroller(tab).scrollTop } : null;
+  // (From the browser layout's wallet panel with the Explorer already beside it: Back is to the Explorer's own page.)
+  const beside = tab === "wallet" && document.documentElement.classList.contains("rs") && document.documentElement.dataset.rsUse === "explorer";
+  const from = tab && tab !== "explorer" && !beside ? { tab, y: scroller(tab).scrollTop } : null;
   b.click();
   if (window.arcadeExplorer.open) window.arcadeExplorer.open(chain || null, page, id, from);
   else window.arcadeExplorer.go(page, id);

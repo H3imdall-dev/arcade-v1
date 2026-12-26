@@ -221,9 +221,9 @@
     return show(t.cur == null ? (t.priv ? "" : homepage()) : t.cur, false, true);
   }
   function useTab(i) { if (i !== act && tabs[i]) { saveTab(); loadTab(i); } }
-  function newTab(priv, addr) {
+  function newTab(priv, addr, sole) {
     saveTab();
-    if (tabs.length === 1 && cur === null) tabs.pop();   // the first one, never opened
+    if (tabs.length === 1 && (cur === null || sole)) tabs.pop();   // the first one, never opened (`sole`: or left when the last was closed)
     tabs.push({ cur: null, back: [], fwd: [], priv: !!priv });
     if (!addr) return loadTab(tabs.length - 1);
     act = tabs.length - 1; back.length = fwd.length = 0; cur = null;
@@ -267,7 +267,7 @@
     if (!path || !site) return;
     if (!confirm(`Mark ${cur} as sensitive? It is covered behind click-to-show here, and other arcades are told.`)) return;
     const say = (t, cls) => $("b-info").prepend(h("p", { class: "note" + (cls ? " " + cls : "") }, t));
-    $("b-body")?.classList.remove("noinfo");
+    $("b-body")?.classList.remove("noinfo", "rs-hide");
     try {
       const res = await fetch(httpBase + path);
       if (!res.ok) throw new Error(`the page isn't served here now (${res.status})`);
@@ -283,7 +283,7 @@
     if (!cur || PAGES.has(cur)) return;
     const link = shown(cur);
     const q = typeof qrImg === "function" ? qrImg(link) : null;
-    $("b-body")?.classList.remove("noinfo");
+    $("b-body")?.classList.remove("noinfo", "rs-hide");
     $("b-info").prepend(h("div", { class: "b-share" }, h("h4", {}, "Share this page"), h("div", { class: "mono b-share-link" }, link),
       h("button", { class: "small", onclick: () => navigator.clipboard?.writeText(link).catch(() => {}) }, "Copy the address"), q || "",
       h("p", { class: "faint" }, "Anyone with an arcade types it in the Browser's address bar: the name is looked up on the chains their arcade reads.")));
@@ -498,6 +498,11 @@
   }
 
   // ---------- going somewhere ----------
+  // Looks like something that must stay secret: three words or more (recovery words), or a private key (a long run of its
+  // letters, in quotes or behind a label too; an id, a hash and a bech32 address are none). Never looked up anywhere.
+  const secret = (q) => /\S[\s,;]+\S+[\s,;]+\S/.test(q) || /0x[0-9a-f]{64}/i.test(q)
+    || (/[1-9A-HJ-NP-Za-km-z]{51,}/.test(q) && !/^([a-z0-9_-]+[:/])?([0-9a-f]{64}(i\d+)?|[a-z]{2,10}1[a-z0-9]{38,90})$/.test(q) && !/^[0-9a-f]{64}(i\d+)?$/i.test(q) && !/\.[a-z]/i.test(q));
+  const unasked = (view) => view.replaceChildren(note("That isn't an address here, and nobody was asked about it. The guide in ☰ lists what you can type; the Explorer searches by words."));
   // ---------- what the Arcade Browser's Web3 bar takes ----------
   // Every chain this arcade keeps or borrows (chains.list), for chain/what and for asking each chain at once.
   // Read again after a minute (a chain may have been installed), waited on for 4 s at most; a failed read isn't kept.
@@ -529,7 +534,9 @@
   }
   // A page of the Explorer: it opens there (its Back comes back here), and this tab says so with a way back to it.
   function explorerHop(kind, id, k, addr, view) {
-    const back = restSeq === seq;   // a Web3 tab brought back: it says what it holds, and the Explorer isn't opened again
+    // A Web3 tab brought back, or an answer that came after the user went to another screen: it says what it holds, and the
+    // Explorer isn't opened.
+    const back = restSeq === seq || !root.classList.contains("on");
     if (!back) remember(addr, "");
     view.replaceChildren(h("div", { class: "x-empty" }, `${addr} ${back ? "is a page of the Explorer" : "opened in the Explorer"}${k ? " on " + chainName(k) : ""}. `,
       h("span", { class: "link", onclick: () => openExplorer(kind, id, k) }, back ? "Open it" : "Open it again")));
@@ -579,11 +586,8 @@
       if (!stale()) pickChain(keys, `Block ${fmtN(n)}: which chain's?`, `No chain here has reached block ${fmtN(n)} yet.`, (c) => explorerHop("block", n, c, `${c}/${n}`, view), view);
       return;
     }
-    // The search below asks other arcades too. Words (a wallet's recovery words above all) and private keys pasted here by
-    // mistake never leave this computer: no name, ticker, transaction or address looks like them.
-    if (/[\s,;]/.test(q) || q.length > 100 || /^[1-9A-HJ-NP-Za-km-z]{51,52}$/.test(q)) {
-      view.replaceChildren(note("That isn't an address here, and nobody was asked about it. The guide in ☰ lists what you can type; the Explorer searches by words.")); return;
-    }
+    // (The search below asks other arcades too: no name, ticker, transaction or address has a space.)
+    if (/[\s,;]/.test(q) || q.length > 100) return unasked(view);
     // A txid, an address or anything else: the Explorer's own search, which looks on the other chains too.
     view.replaceChildren(loader(addr, `Looking it up…`));
     let r;
@@ -665,13 +669,14 @@
     await closeSite(view);
     if (stale()) return;
     view.replaceChildren(loader(addr));
-    info.replaceChildren();
+    info.replaceChildren(); $("b-body").classList.remove("rs-hide", "rs-info");
     try {
       let m;
       const tr = $("b-trust");
       if (tr) { tr.className = "b-trust"; tr.title = ""; }
       shownPath = null;
-      if (!addr || addr === "home") await home(view, info, stale);
+      if (secret(addr || "")) unasked(view);
+      else if (!addr || addr === "home") await home(view, info, stale);
       else if (addr === "history") historyPage(view, info);
       else if (addr === "bookmarks") marksPage(view, info);
       else if (addr === "permissions") permsPage(view, info);
@@ -679,6 +684,7 @@
       else if (addr === "curator") curatorPage(view, info);
       else if (addr === "guide") guidePage(view, info);
       else if (addr === "store") { view.replaceChildren(note("The App Store is in Apps.")); if (restSeq !== my) { goTab("apps"); document.querySelector('#ap2-views button[data-v="store"]')?.click(); } }
+      else if (/^inscribe(\/.*)?$/i.test(addr) && !tabShown("inscribe")) view.replaceChildren(note("Inscribe isn't there for the chain picked."));
       else if (/^inscribe(\/.*)?$/i.test(addr)) { view.replaceChildren(note("Inscribe is a screen of its own.")); if (restSeq !== my) goTab("inscribe"); }
       else if ((m = addr.match(/^(?:inscription|content)\/([0-9a-f]{64}i\d+)$/i))) await inscription(m[1].toLowerCase(), null, view, info, stale);
       else if ((m = addr.match(/^([a-z][a-z0-9_-]{1,20})\/(.*)$/i)) && (await chainsHere(), chainKey(m[1]))) await onChain(chainKey(m[1]), m[2].trim(), view, info, stale);
@@ -1194,15 +1200,22 @@
   // page hears back only {ok, txid} or {ok: false, error}, never an address or a balance.
   // Send, Post and Allow wake once their card has been in sight for a second without a break, so no click aimed at the
   // page lands on them, and a card that comes up out of sight (a narrow pane, scrolled away) isn't ready before it is seen.
+  // (In sight: what is on top at its middle is the button itself, so not under a menu or another window either.)
   function wake(btn, ok) {
-    let t = 0;
-    const io = new IntersectionObserver((es) => {
-      clearTimeout(t);
-      if (!ok()) { io.disconnect(); return; }
-      if (es[es.length - 1].isIntersecting) t = setTimeout(() => { if (ok()) btn.disabled = false; }, PROP_SEND_DELAY); else btn.disabled = true;
-    }, { threshold: 0.5 });
-    io.observe(btn);
-    btn.addEventListener("click", () => { clearTimeout(t); io.disconnect(); });
+    let since = 0;
+    const seen = () => {
+      const r = btn.getBoundingClientRect();
+      if (!r.width || document.visibilityState !== "visible") return false;
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return !!top && btn.contains(top);
+    };
+    const t = setInterval(() => {
+      if (!ok()) { clearInterval(t); return; }
+      if (!seen()) { since = 0; btn.disabled = true; return; }
+      since = since || Date.now();
+      if (Date.now() - since >= PROP_SEND_DELAY) btn.disabled = false;
+    }, 100);
+    btn.addEventListener("click", () => clearInterval(t));
   }
   const PROP_SEND_DELAY = 1000, PROP_QUIET = 5000;
   const coinStr = /^\d{1,10}(\.\d{1,8})?$/;
@@ -1249,8 +1262,8 @@
     if (q.kind === "mint") req.launch = q.launch; else { req.to = q.to; req.amount = q.sats; }
     if (pageSite) { req.site = pageSite.name; if (pageSite.chain) req.site_chain = pageSite.chain; }
     const info = $("b-info");
-    info.prepend(card);
-    $("b-body")?.classList.remove("noinfo");
+    info.prepend(card); info.scrollTop = 0;
+    $("b-body")?.classList.remove("noinfo", "rs-hide");
     (async () => {
       let r;
       try { r = await api("proposal.review", req); } catch (e) {
@@ -1320,8 +1333,8 @@
     const done = (ok, what) => { if (prop !== me) return; replyTo(src, q.seq, ok, what); dropProposal(); };
     const req = { chain: q.chain, type: q.reply ? "comment" : "post", text: q.text };
     if (q.reply) req.reply = q.reply;
-    $("b-info").prepend(card);
-    $("b-body")?.classList.remove("noinfo");
+    $("b-info").prepend(card); $("b-info").scrollTop = 0;
+    $("b-body")?.classList.remove("noinfo", "rs-hide");
     (async () => {
       let r;
       try { r = await api("dogefeed.post", req); } catch (e) {
@@ -1472,8 +1485,8 @@
     card.append(h("div", { class: "b-mint-row" }, yes, no));
     askCard = card;
     wake(yes, () => askCard === card);
-    $("b-info").prepend(card);
-    $("b-body")?.classList.remove("noinfo");
+    $("b-info").prepend(card); $("b-info").scrollTop = 0;
+    $("b-body")?.classList.remove("noinfo", "rs-hide");
   }
   window.addEventListener("message", (ev) => {
     const f = root.querySelector("iframe.b-frame");
@@ -1503,7 +1516,7 @@
 
   // Opening the tab: the homepage the first time (the built-in Home unless one is set), else where it was. Others open
   // it at an address with window.arcadeBrowse.go.
-  document.querySelector('nav button[data-tab="browse"]')?.addEventListener("click", () => { if (cur === null) go(homepage()); });
+  document.querySelector('nav button[data-tab="browse"]')?.addEventListener("click", () => { if (cur === null) show(homepage(), false, true); });
   // rs.js (the browser layout) also asks for a new tab, and for the page shown, to pin it beside others: its address on
   // this arcade without the site's saves pass (a pass is for one frame), and the one sandbox every page here gets.
   const pinned = () => {
@@ -1514,6 +1527,6 @@
     u.searchParams.delete("saves");
     return { src: u.href, label: shown(cur) || "Web3 page", sandbox: SANDBOX };
   };
-  window.arcadeBrowse = { drawItem, shown, pinned, newTab: (priv, addr) => { build(); newTab(priv, addr); document.querySelector('nav button[data-tab="browse"]')?.click(); },
+  window.arcadeBrowse = { drawItem, shown, pinned, newTab: (priv, addr, sole) => { build(); newTab(priv, addr, sole); document.querySelector('nav button[data-tab="browse"]')?.click(); },
     go: (addr) => { document.querySelector('nav button[data-tab="browse"]')?.click(); return go(addr); } };
 })();
