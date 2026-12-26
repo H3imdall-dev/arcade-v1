@@ -14,7 +14,7 @@
 // whose card says "category": "themes" and whose page carries its theme as
 //   <script type="application/arcade-theme+json">{ "arcade_theme": 1, ... }</script>
 // (docs/THEMES.md). The choice is kept in this window (localStorage): the desktop app and each browser choose
-// for themselves. A theme follows its publisher's updates, as an installed app does.
+// for themselves. A publisher's new version is worn once the person says so.
 "use strict";
 
 const THEME = (() => {
@@ -166,6 +166,7 @@ const THEME = (() => {
       if (/!important|expression|url\(|attr\(|image-set|element\(|@/i.test(value.replace(WALL_IN, ""))) throw new Error(`frame CSS: ${prop}: ${value.slice(0, 40)} isn't allowed`);
       const fn = [...value.replace(WALL_IN, "").matchAll(/([a-z-][a-z0-9-]*)\(/gi)].map((m) => m[1]).find((f) => !FUNCS.test(f));
       if (fn) throw new Error(`frame CSS: ${prop}: ${fn}() isn't allowed`);
+      if (!plainOk(prop, value)) throw new Error(`frame CSS: ${prop}: ${value.slice(0, 40)} has a character, a quote or a bracket that isn't allowed there`);
       if (prop === "font-size" && !/^\d+(\.\d+)?px$/.test(value)) throw new Error("frame CSS: font-size is a number of px");
       if (prop === "outline-offset" && /-/.test(value) && !lastParts(sel).every((ps) => ps.some((p) => SMALL.has(p)))) throw new Error("frame CSS: an outline inside only on the frame's bars, buttons and icons");
       if (/url\(/i.test(value) && !(prop === "background-image" || prop === "background")) throw new Error(`frame CSS: pictures only as a background`);
@@ -178,7 +179,17 @@ const THEME = (() => {
     }
     return out.join(";");
   }
-  const WALL_IN = /url\(\s*["']?data:image\/(png|gif|webp|jpeg|svg\+xml);base64,[A-Za-z0-9+/=]+["']?\s*\)/g;
+  const WALL_IN = /url\(\s*(["']?)data:image\/(png|gif|webp|jpeg|svg\+xml);base64,[A-Za-z0-9+/=]+\1\s*\)/g;
+  // Only what this checker and every browser read the same way: plain characters, brackets that close in their own
+  // value, and quotes around a font's name alone, closed on the line they open on.
+  function plainOk(prop, value) {
+    let v = value.replace(WALL_IN, " ");
+    if (prop === "font-family") v = v.replace(/"[A-Za-z0-9 _-]*"|'[A-Za-z0-9 _-]*'/g, " ");
+    if (!/^[A-Za-z0-9#.,%()\s+\/-]*$/.test(v)) return false;
+    let depth = 0;
+    for (const ch of v) { if (ch === "(") depth++; else if (ch === ")" && --depth < 0) return false; }
+    return depth === 0;
+  }
 
   function chromeCss(css) {
     if (typeof css !== "string") return "";
@@ -786,7 +797,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
     let th = null;
     try { if (cached?.manifest) th = check({ arcade_theme: 1, ...unparse(cached.manifest) }); } catch { th = null; }
     if (th) draw(th, ref.id);
-    // then the newest version of it, in the background: a publisher's update is worn at the next start
+    // then the newest version of it, in the background: worn once the person says so, never by itself
     try {
       const list = await api("apps.installed");
       const a = themesIn(list).find((x) => x.id === ref.id);
@@ -794,9 +805,14 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:defa
       if (!a && (list || []).some((x) => x.id === ref.id && x.unchecked)) return;
       if (!a) { write(KEY, null); write(CACHE, null); if (th) location.reload(); return; }
       if (a.txid !== cached?.txid) {
+        if (a.txid === ref.skip) return;
         const fresh = await manifestOf(a);
-        write(CACHE, { txid: a.txid, manifest: fresh }); write(KEY, { ...ref, txid: a.txid });
-        if (!th) draw(fresh, ref.id);
+        const wear = () => { write(CACHE, { txid: a.txid, manifest: fresh }); write(KEY, { id: ref.id, chain: a.chain, txid: a.txid, name: a.card?.name || ref.name }); };
+        // The version the person chose, its copy here lost: drawn again, nothing to ask.
+        if (a.txid === ref.txid) { wear(); if (!th) draw(fresh, ref.id); return; }
+        toast(`There is a new version of the theme ${ref.name || fresh.name}. It changes how this window looks.`, { stay: true, actions: [
+          ["Use the new version", () => { wear(); location.reload(); }],
+          ["Keep the one I have", () => write(KEY, { ...ref, skip: a.txid })]] });
       }
     } catch (e) { console.warn("theme:", e.message); }
   }

@@ -364,14 +364,46 @@ pub fn route(node: &Node, seg: &[&str]) -> Option<(u16, Value)> {
 
 static KEYS: Mutex<Vec<(String, String, std::time::Instant)>> = Mutex::new(Vec::new());
 
+/// Most bytes read of a referee's answer.
+const ANSWER_MAX: u64 = 1 << 20;
+
+/// The referee the operator named (referee.set), "" when none.
+fn own_referee(node: &Node) -> String {
+    crate::refereesvc::setting(node)["url"].as_str().unwrap_or("").to_string()
+}
+
+/// The address of a referee a page or a pool's record names, when this arcade may ask it: the operator's `own`, or a
+/// public https one (as a site's live mirror: arcade_ledger::sites::mirror_url).
+fn named(own: &str, url: &str) -> Result<String, String> {
+    if url == own {
+        return Ok(url.to_string());
+    }
+    arcade_ledger::sites::mirror_url(url).ok_or_else(|| "a referee is named by a public https:// address".into())
+}
+
+/// How a referee is asked: the operator's `own` as it was set; any other at public addresses only, checked as the
+/// connection is made, and without redirects.
+fn agent(own: &str, url: &str) -> ureq::Agent {
+    let b = ureq::AgentBuilder::new();
+    if url == own { b } else { b.redirects(0).resolver(crate::namesites::mirror_resolve) }.build()
+}
+
+fn answer(r: ureq::Response) -> Option<Value> {
+    use std::io::Read;
+    serde_json::from_reader(r.into_reader().take(ANSWER_MAX)).ok()
+}
+
 /// The key a referee arcade answers /r/referee with (kept 10 minutes).
-fn key_at(url: &str) -> Result<String, String> {
+fn key_at(own: &str, url: &str) -> Result<String, String> {
     if let Some(k) = KEYS.lock().unwrap().iter().find(|(u, _, at)| u == url && at.elapsed().as_secs() < 600).map(|x| x.1.clone()) {
         return Ok(k);
     }
-    let said: Value = ureq::get(&format!("{url}/r/referee")).timeout(std::time::Duration::from_secs(15)).call().map_err(|e| format!("the referee did not answer: {e}"))?.into_json().map_err(|_| "that is no referee".to_string())?;
+    let r = agent(own, url).get(&format!("{url}/r/referee")).timeout(std::time::Duration::from_secs(15)).call().map_err(|_| "the referee did not answer")?;
+    let said = answer(r).ok_or("that is no referee")?;
     let k = said["pubkey"].as_str().ok_or("that is no referee")?.to_lowercase();
-    KEYS.lock().unwrap().push((url.to_string(), k.clone(), std::time::Instant::now()));
+    let mut keys = KEYS.lock().unwrap();
+    keys.retain(|(u, _, at)| u != url && at.elapsed().as_secs() < 600);
+    keys.push((url.to_string(), k.clone(), std::time::Instant::now()));
     Ok(k)
 }
 
@@ -381,12 +413,14 @@ fn key_at(url: &str) -> Result<String, String> {
 fn referee_url(node: &Node, p: &Value) -> Result<String, String> {
     let r = &p["referee"];
     let want = r["pubkey"].as_str().unwrap_or("");
-    let named = r["node"].as_str().unwrap_or("").trim_end_matches('/').to_string();
-    if !named.is_empty() {
-        if key_at(&named)? != want {
+    let at = r["node"].as_str().unwrap_or("").trim_end_matches('/');
+    if !at.is_empty() {
+        let own = own_referee(node);
+        let url = named(&own, at)?;
+        if key_at(&own, &url)? != want {
             return Err("the arcade this prize names as its referee answers with another key".into());
         }
-        return Ok(named);
+        return Ok(url);
     }
     let s = crate::refereesvc::setting(node);
     match (s["url"].as_str(), s["pubkey"].as_str()) {
@@ -395,15 +429,16 @@ fn referee_url(node: &Node, p: &Value) -> Result<String, String> {
     }
 }
 
-/// POST JSON to a referee arcade; its answer, or the reason it gave.
-fn post(url: &str, path: &str, body: &Value) -> Result<Value, String> {
-    match ureq::post(&format!("{url}{path}")).timeout(std::time::Duration::from_secs(30)).send_json(body.clone()) {
-        Ok(r) => r.into_json::<Value>().map_err(|_| "the referee's answer is not readable".to_string()),
+/// POST JSON to a referee arcade; its answer, or the reason it gave (a referee's own words, one short line; never what
+/// the connection itself said).
+fn post(own: &str, url: &str, path: &str, body: &Value) -> Result<Value, String> {
+    match agent(own, url).post(&format!("{url}{path}")).timeout(std::time::Duration::from_secs(30)).send_json(body.clone()) {
+        Ok(r) => answer(r).ok_or_else(|| "the referee's answer is not readable".to_string()),
         Err(ureq::Error::Status(_, r)) => {
-            let v: Value = r.into_json().unwrap_or(Value::Null);
-            Err(v["detail"].as_str().or(v["error"].as_str()).unwrap_or("the referee refused").to_string())
+            let v = answer(r).unwrap_or(Value::Null);
+            Err(v["detail"].as_str().or(v["error"].as_str()).unwrap_or("the referee refused").chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect())
         }
-        Err(e) => Err(format!("the referee did not answer; try again later ({e})")),
+        Err(_) => Err("the referee did not answer; try again later".into()),
     }
 }
 
@@ -421,9 +456,10 @@ fn page_pool(node: &Node, page: &str) -> Option<Value> {
 pub fn seed(node: &Node, page: &str, m: &Value) -> Result<Value, String> {
     let (address, _, _) = crate::msgsvc::sender_key(node)?;
     let chain = crate::pagechain::params(node).net;
+    let own = own_referee(node);
     let (url, body) = if let Some(judge) = m["judge"].as_str().filter(|j| !j.is_empty()) {
-        let named = m["referee"].as_str().unwrap_or("").trim_end_matches('/').to_string();
-        let url = if named.is_empty() { crate::refereesvc::setting(node)["url"].as_str().unwrap_or("").to_string() } else { named };
+        let at = m["referee"].as_str().unwrap_or("").trim_end_matches('/');
+        let url = if at.is_empty() { own.clone() } else { named(&own, at)? };
         if url.is_empty() {
             return Err("name the referee to score this run: this arcade is no referee, and its operator has named none".into());
         }
@@ -445,7 +481,7 @@ pub fn seed(node: &Node, page: &str, m: &Value) -> Result<Value, String> {
         }
         (referee_url(node, &p)?, json!({"chain": chain, "pool": p["txid"], "address": address}))
     };
-    let got = post(&url, "/r/referee/seed", &body)?;
+    let got = post(&own, &url, "/r/referee/seed", &body)?;
     let seed = got["seed"].as_str().filter(|s| s.len() == 64).ok_or("the referee gave no seed")?;
     let mut out = json!({"seed": seed, "expires": got["expires"]});
     if got.get("pools").is_some() {
@@ -533,9 +569,19 @@ fn lot_leg(node: &Node, p: &Value, n: i64) -> Result<Lot, String> {
     Ok(Lot { shape, code, pool_script, reserve, pays })
 }
 
+/// A claim against what the person agreed to (the window sends back what it showed: `price`, `max_fee`, `pool_pays`):
+/// anything else is refused. A field that isn't sent isn't checked.
+fn as_agreed(m: &Value, price: u64, fee: u64, pool_pays: bool) -> Result<(), String> {
+    let same = (m["price"].is_null() || m["price"].as_u64() == Some(price))
+        && (m["max_fee"].is_null() || m["max_fee"].as_u64().is_some_and(|most| fee <= most))
+        && (m["pool_pays"].is_null() || m["pool_pays"].as_bool() == Some(pool_pays));
+    same.then_some(()).ok_or_else(|| "what this claim costs has changed: claim again to see it".into())
+}
+
 /// The prize claim door: one free lot of a pool (the page's own token pool unless it names
 /// one), with its phrase; for a refereed pool, the run (replay) its referee checks. Without
-/// `send`: what it would cost; with it: signed and sent, {txid, piece}.
+/// `send`: what it would cost; with it: signed and sent, {txid, piece}, at no other price or fee than agreed
+/// ([`as_agreed`]).
 pub fn claim(node: &Node, page: &str, m: &Value, send: bool) -> Result<Value, String> {
     let (me, _, sk) = crate::msgsvc::sender_key(node)?;
     let pk = PublicKey::from_secret_key(SECP256K1, &sk);
@@ -627,17 +673,18 @@ pub fn claim(node: &Node, page: &str, m: &Value, send: bool) -> Result<Value, St
         (fee, chosen.len())
     };
     let what = what(node, &p);
-    let preview = json!({"pool": p["txid"], "lot": n, "piece": what, "price": p["price"], "fee": fee, "fee_text": arcade_ledger::amount::fixed8(fee),
+    let preview = json!({"pool": p["txid"], "lot": n, "piece": what, "price": p["price"].as_u64().unwrap_or(0), "fee": fee, "fee_text": arcade_ledger::amount::fixed8(fee),
                          "pool_pays": lot.pays > 0, "refereed": refereed, "seller": p["creator"], "seller_tag": arcade_ledger::index::tag_of(&node.chain, crate::pagechain::params(node).chain_no, p["creator"].as_str().unwrap_or("")).ok().flatten()});
     if !send {
         return Ok(preview);
     }
+    as_agreed(m, p["price"].as_u64().unwrap_or(0), fee, lot.pays > 0)?;
     // The pool's two inputs: its signatures (and the referee's, over the whole claim).
     let mut script_sigs: Vec<Vec<u8>> = vec![Vec::new(); shape.inputs.len()];
     if refereed {
         let url = referee_url(node, &p)?;
         let raw = hex::encode(legacy::serialize(&shape, &[]));
-        let got = post(&url, "/r/referee/sign", &json!({"chain": crate::pagechain::params(node).net, "pool": p["txid"], "lot": n, "raw": raw, "replay": replay}))?;
+        let got = post(&own_referee(node), &url, "/r/referee/sign", &json!({"chain": crate::pagechain::params(node).net, "pool": p["txid"], "lot": n, "raw": raw, "replay": replay}))?;
         let refs: Vec<Vec<u8>> = got["signatures"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().and_then(|h| hex::decode(h).ok())).collect()).unwrap_or_default();
         let ref_pub = hex::decode(p["referee"]["pubkey"].as_str().unwrap_or("")).unwrap_or_default();
         if refs.len() != 2 {
@@ -699,6 +746,43 @@ mod tests {
         assert_eq!((r.txid.as_str(), r.number, r.creator.as_str(), r.ctype.as_str(), r.height), (t.as_str(), 7, "P1", POOL_TYPE, 12));
         assert!(r.json.contains("prizepool"));
         assert!(lent_rows(&json!({"error": "no"})).is_empty());
+    }
+
+    #[test]
+    fn a_claim_costs_what_was_agreed() {
+        let shown = json!({"price": 500, "max_fee": 30, "pool_pays": false});
+        assert!(as_agreed(&shown, 500, 30, false).is_ok() && as_agreed(&shown, 500, 20, false).is_ok());
+        assert!(as_agreed(&shown, 501, 30, false).is_err() && as_agreed(&shown, 499, 30, false).is_err());
+        assert!(as_agreed(&shown, 500, 31, false).is_err() && as_agreed(&shown, 500, 30, true).is_err());
+        assert!(as_agreed(&json!({"price": "500"}), 500, 30, false).is_err(), "a field that doesn't read is no agreement");
+        assert!(as_agreed(&json!({}), 500, 30, false).is_ok());
+    }
+
+    #[test]
+    fn a_referee_is_asked_at_public_addresses_or_where_the_operator_says() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let here = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        assert_eq!(named("", "https://arcade.example").as_deref(), Ok("https://arcade.example"));
+        for bad in [here.as_str(), "http://arcade.example", "https://127.0.0.1", "https://localhost:8420", "https://192.168.1.1", "https://nas.local", "https://[::1]", "file:///x", "x", ""] {
+            assert!(named("https://own.example", bad).is_err(), "{bad}");
+        }
+        // Asked anyway, an address on this computer isn't connected to, and the reason says nothing of it.
+        assert_eq!(post("", &here, "/r/referee/seed", &json!({})).unwrap_err(), "the referee did not answer; try again later");
+        assert_eq!(key_at("", &here).unwrap_err(), "the referee did not answer");
+        assert!(l.accept().is_err(), "no connection was made");
+        // The operator's own referee may be anywhere; its reason is passed on.
+        assert_eq!(named(&here, &here).as_deref(), Ok(here.as_str()));
+        l.set_nonblocking(false).unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0u8; 4096]);
+            let said = r#"{"detail":"that run\ndoes not win"}"#;
+            write!(s, "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}", said.len()).unwrap();
+        });
+        assert_eq!(post(&here, &here, "/r/referee/sign", &json!({})).unwrap_err(), "that run does not win");
+        t.join().unwrap();
     }
 
     #[test]

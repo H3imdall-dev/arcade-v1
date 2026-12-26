@@ -61,7 +61,7 @@ pub fn name_claim(ctype: &str, body: &[u8]) -> Option<(&'static str, String)> {
 }
 
 /// re.sub(r",\s*}\s*$", "}", s): one trailing comma before the final "}" tolerated.
-fn strip_trailing_comma(s: &str) -> String {
+pub(crate) fn strip_trailing_comma(s: &str) -> String {
     let t = s.trim_end_matches(py_space);
     if let Some(body) = t.strip_suffix('}') {
         let b = body.trim_end_matches(py_space);

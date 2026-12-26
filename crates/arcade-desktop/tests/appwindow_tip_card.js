@@ -20,7 +20,7 @@ async function run(msg, tipTo) {
     body: { append(ov) { const box = ov.children[0]; cards.push(text(box)); const btns = box.children[box.children.length - 1]; 
       // Yes at once (a key or click meant for the app) is no answer; after a quiet second it is.
       setTimeout(() => { const y = btns.children[1]; y.onclick(); early.push(!!ov.removed); clock += 1001; y.onclick(); }, 0); } },
-    addEventListener() {} };
+    head: mkEl("head"), addEventListener() {} };
   const api = async (cmd, body) => {
     calls.push([cmd, body]);
     if (cmd === "apps.perms") return { feed: true, wallet: true };

@@ -1709,7 +1709,7 @@ fn browse_live(node: &Node, req: &Value) -> Result<Value, String> {
 /// is made, so what is checked is what is connected to. A name that resolves to this computer, the home network or
 /// any other set-aside range (one address of several is enough) is refused: a record must not make arcades knock on
 /// the networks they sit in (review of PR 98).
-fn mirror_resolve(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+pub(crate) fn mirror_resolve(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
     let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(netloc)?.collect();
     public_only(netloc, addrs)
 }

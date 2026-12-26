@@ -509,6 +509,41 @@ pub fn pictures_of(text: &str) -> Vec<String> {
 
 // ---------------- reading the chain ----------------
 
+/// The records that act for what their maker holds: a name's site and who may publish it, a name, a launch.
+const RIGHTS: [&str; 5] = [PROTO, DEPLOY, DEPLOY_KEY, "dns", "launch"];
+
+/// Which of [`RIGHTS`] an inscription's body is, by its "p" alone, whatever its content type says (some readers don't
+/// ask). Any "p" of a body that writes several counts: readers differ in which one they take.
+pub fn acts_for_holder(body: &[u8]) -> Option<&'static str> {
+    struct P(Option<&'static str>);
+    impl<'de> serde::Deserialize<'de> for P {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<P, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = P;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<P, A::Error> {
+                    let mut found = None;
+                    while let Some(key) = m.next_key::<String>()? {
+                        if key == "p" {
+                            let v = m.next_value::<Value>()?;
+                            found = found.or(v.as_str().and_then(|p| RIGHTS.into_iter().find(|r| p.trim().eq_ignore_ascii_case(r))));
+                        } else {
+                            m.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(P(found))
+                }
+            }
+            d.deserialize_map(V)
+        }
+    }
+    let text = String::from_utf8_lossy(body);
+    serde_json::from_str::<P>(&names::strip_trailing_comma(names::py_strip(&text))).ok()?.0
+}
+
 /// (number, id) of the inscriptions numbered lo..hi whose JSON "p" is "mesh", "deploy" or "deploy-key", oldest first.
 pub fn records(db: &ChainDb, c: u16, lo: u64, hi: u64) -> Vec<(u64, String)> {
     if hi <= lo {
@@ -782,6 +817,28 @@ mod tests {
 
     /// A mirror's host is one on the public internet: no address of this computer or the home network, written any
     /// way, and no name kept for local use (review of PR 98).
+    #[test]
+    fn records_that_act_for_their_holder_are_known_by_their_p() {
+        for (body, p) in [
+            (r#"{"p":"deploy-key","name":"a.arcade","key":"x","op":"add"}"#, "deploy-key"),
+            (r#"{"p":"deploy","v":2,"name":"a.arcade","map":{}}"#, "deploy"),
+            (r#"{"p":"mesh","name":"a.mesh","pages":{"/":"hi"}}"#, "mesh"),
+            (r#"{"p":"dns","op":"reg","name":"a.mesh"}"#, "dns"),
+            (r#"{"p":"launch","v":1}"#, "launch"),
+            ("\n {\"p\":\"dns\",\"op\":\"reg\",\"name\":\"a.mesh\",}\n", "dns"),
+            (r#"{"\u0070":"mes\u0068"}"#, "mesh"),
+            (r#"{"p":"note","p":"deploy"}"#, "deploy"),
+            (r#"{"p":"deploy","p":"note"}"#, "deploy"),
+        ] {
+            assert_eq!(acts_for_holder(body.as_bytes()), Some(p), "{body}");
+        }
+        for body in ["hello", "", "[1]", "3.14 is pi", r#"{"score":12}"#, r#"{"p":"drc-20","op":"deploy","tick":"abcd"}"#, r#"{"p":"drc-20","op":"mint"}"#, r#"{"x":{"p":"deploy"}}"#,
+                     r#""{\"p\":\"deploy\"}""#, r#"{"p":7}"#, "<p>deploy</p>"] {
+            assert_eq!(acts_for_holder(body.as_bytes()), None, "{body}");
+        }
+        assert_eq!(acts_for_holder(&[0xff, 0xd8, 0xff]), None);
+    }
+
     #[test]
     fn a_mirror_names_only_public_hosts() {
         let ip = |s: &str| public_ip(s.parse().unwrap());

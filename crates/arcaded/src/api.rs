@@ -487,6 +487,15 @@ fn events_since(node: &Node, req: &Value) -> Result<Value, String> {
     }
 }
 
+/// What an app asks to inscribe (`by_app`, set by its window) isn't a record that acts for this wallet's names or
+/// launches: the person makes those in the arcade's own screens.
+fn by_app_ok(req: &Value, body: &[u8]) -> Result<(), String> {
+    match (req["by_app"] == true).then(|| arcade_ledger::sites::acts_for_holder(body)).flatten() {
+        Some(p) => Err(format!("a \"{p}\" record acts for your names or launches: make it in the arcade's own Inscribe screen, not from an app")),
+        None => Ok(()),
+    }
+}
+
 fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
     let s = |k: &str| req[k].as_str().map(String::from);
     let p = node.params;
@@ -943,6 +952,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             use base64::Engine;
             let data = req["data"].as_str().unwrap_or("");
             let bytes = if req["encoding"] == "base64" { base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("data: {e}"))? } else { data.as_bytes().to_vec() };
+            by_app_ok(req, &bytes)?;
             let ctype = s("contenttype").unwrap_or_else(|| "text/plain".into());
             let json = match &req["json"] { Value::Null => None, Value::String(j) => Some(j.clone()), other => Some(other.to_string()) };
             let chain = s("chain").filter(|c| !c.is_empty());
@@ -957,6 +967,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             use base64::Engine;
             let data = req["data"].as_str().unwrap_or("");
             let bytes = if req["encoding"] == "base64" { base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("data: {e}"))? } else { data.as_bytes().to_vec() };
+            by_app_ok(req, &bytes)?;
             let ctype = s("contenttype").filter(|c| !c.is_empty()).unwrap_or_else(|| "text/plain;charset=utf-8".into());
             let chain = s("chain").filter(|c| !c.is_empty()).ok_or("chain required (doge, dogetest, pep, peptest, dgb, dgbtest, flop, wjk, shic, bel, lky, ltc, ltctest, btc, btctest, jkc)")?;
             // Litecoin only: metadata (any JSON, written as CBOR) and a metaprotocol.
@@ -2035,5 +2046,19 @@ mod agent_tests {
         assert_eq!(feed["order"], "asc");
         assert!(feed["next_from"].is_u64() && feed["source"].is_string());
         assert_eq!(error_code(&dispatch(&t.node, &json!({"cmd": "explorer.blocks", "order": "sideways"})).unwrap_err()), "bad_args");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_app_inscribes_content_not_records_for_the_wallets_names() {
+        let key = br#"{"p":"deploy-key","name":"a.arcade","key":"x","op":"add"}"#;
+        assert!(by_app_ok(&json!({"by_app": true}), key).unwrap_err().contains("deploy-key"));
+        assert!(by_app_ok(&json!({}), key).is_ok(), "the arcade's own screens and programs as before");
+        assert!(by_app_ok(&json!({"by_app": true}), br#"{"score":12}"#).is_ok());
+        assert!(by_app_ok(&json!({"by_app": true}), &[0x89, b'P', b'N', b'G']).is_ok());
     }
 }

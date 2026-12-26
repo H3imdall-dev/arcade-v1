@@ -438,6 +438,8 @@ in `appwindow.js`). A V1.0 arcade runs no judges; it is a client of the referee 
   a refereed pool asks the referee (`/r/referee/sign`, the run as `replay`) for its signatures over the whole claim;
   the claim door says `heard` at once, as the original;
 - the seed door asks the pool's referee (`/r/referee/seed`) for a seed issued to this arcade's player;
+- a referee named by a pool or a page is asked at a public `https://` address only, without redirects; one on this
+  computer or a home network only when the operator set it (`referee.set`);
 - a pool naming no referee address (the arcade it was made on) is reached through the operator's `referee.set`
   when that arcade's key is the pool's. The space shooter's live pool names none; its referee is the original arcade
   at app.dogecoinarcade.com.
@@ -466,6 +468,11 @@ their Referer. So:
   this arcade's ledger, or answered by such an arcade (`explorer.page`, public reads only, never the
   asking arcade's wallet or send requests); `/r/wallet` is this wallet on that chain (its addresses there,
   its coins there);
+- **its window holds that page only**: the frame may reload itself, but a link or script that takes it to another
+  address is refused by the browser (`frame-src` in `appwindow.js`), so no other page is answered as this app;
+- **what it inscribes** is shown on the card, and a record that acts for the wallet's names or launches (JSON whose
+  `p` is `mesh`, `deploy`, `deploy-key`, `dns` or `launch`) is refused: those are made in the Inscribe screen
+  (`by_app`, `arcade_ledger::sites::acts_for_holder`);
 - **writes stay on the home chain**: a payment (`/r/send`) or a door that writes with the wallet
   (inscribe, trades, seeds, claims, owner send) from an app on another chain is refused, saying so;
 - **the App Store** lists the apps of chains this arcade only borrows, from an arcade that keeps their
