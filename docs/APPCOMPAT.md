@@ -469,7 +469,8 @@ their Referer. So:
   asking arcade's wallet or send requests); `/r/wallet` is this wallet on that chain (its addresses there,
   its coins there);
 - **its window holds that page only**: the frame may reload itself, but a link or script that takes it to another
-  address is refused by the browser (`frame-src` in `appwindow.js`), so no other page is answered as this app;
+  address is refused by the browser (`frame-src` in `appwindow.js`), so no other page is answered as this app
+  (a browser that opened the arcade at `http://[::1]` allows any page of this arcade: the rule can't name an IPv6 address);
 - **what it inscribes** is shown on the card, and a record that acts for the wallet's names or launches (JSON whose
   `p` is `mesh`, `deploy`, `deploy-key`, `dns` or `launch`) is refused: those are made in the Inscribe screen
   (`by_app`, `arcade_ledger::sites::acts_for_holder`);

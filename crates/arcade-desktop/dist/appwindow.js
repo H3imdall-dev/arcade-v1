@@ -184,14 +184,16 @@
       if (/^image\/(png|jpeg|gif|webp)$/.test(kind)) {
         const i = document.createElement("img"); i.src = `data:${kind};base64,${data.trim()}`; i.alt = "The picture";
         i.style.cssText = "display:block;max-width:100%;max-height:160px";
+        i.onerror = () => { box.textContent = "These bytes don't open as a picture, so they can't be shown here."; };
         box.append(i);
         return ["The picture:", box];
       }
       try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(atob(data.trim()), (c) => c.charCodeAt(0))); } catch { text = null; }
     }
     if (text === null || text.includes("\0")) return ["Its content isn't text, so it can't be shown here."];
+    text = text.replace(/\r\n?/g, "\n");
     const more = text.length - SHOWN_CHARS;
-    box.textContent = text.slice(0, SHOWN_CHARS).replace(/[\u0001-\u0008\u000b-\u001f\u007f-\u009f\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, "\ufffd");
+    box.textContent = text.slice(0, SHOWN_CHARS).replace(/[\u0001-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, "\ufffd");
     return [more > 0 ? `The content (its first ${SHOWN_CHARS.toLocaleString()} characters; ${more.toLocaleString()} more aren't shown):` : "The content:", box];
   }
 
@@ -1392,17 +1394,18 @@
     finally { showing = null; }
   }, 1500);
 
-  // The page with its pass for the page API (asked for with its key; "?pass=" also makes a new address, so a copy
-  // cached before passes isn't used), and the place
-  // to open it at when the window was asked for one (`at`: a plain #/ route, as Arcade Git's #/@owner/name).
   // The frame holds this app's page only: the browser refuses to load any other address in it (a link, a script setting
-  // location), so nothing else is ever answered as this app. The app may still reload itself.
+  // location), so nothing else is ever answered as this app. The app may still reload itself. (In a browser on
+  // http://[::1] it is held to this arcade's own pages: such a rule can't name an IPv6 address.)
   const only = document.createElement("meta");
-  only.httpEquiv = "Content-Security-Policy"; only.content = `frame-src ${frame}`;
+  only.httpEquiv = "Content-Security-Policy"; only.content = `frame-src ${new URL(frame).hostname.startsWith("[") ? "'self'" : frame}`;
   document.head.append(only);
   document.addEventListener("securitypolicyviolation", (e) => {
     if (e.effectiveDirective === "frame-src") toast(`${appName} tried to open another page in its window. Close the window and open the app again.`);
-  });
+  }, { once: true });
+  // The page with its pass for the page API (asked for with its key; "?pass=" also makes a new address, so a copy
+  // cached before passes isn't used), and the place
+  // to open it at when the window was asked for one (`at`: a plain #/ route, as Arcade Git's #/@owner/name).
   const at = q.get("at") || "";
   el.src = frame + "?pass=" + (passKey || "1") + (/^#\/[A-Za-z0-9@._\/-]{0,200}$/.test(at) ? at : "");
   window.arcadeApp = { id, frame, el };

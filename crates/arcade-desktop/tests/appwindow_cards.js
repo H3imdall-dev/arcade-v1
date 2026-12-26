@@ -7,7 +7,7 @@ const src = fs.readFileSync(path.join(__dirname, "..", "dist", "appwindow.js"), 
 const FRAME = "http://127.0.0.1:8421/app/arctest/" + "cd".repeat(32);
 const tick = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
 
-function open(answers) {
+function open(answers, { inBrowser = false, origin = "http://127.0.0.1:8421" } = {}) {
   const calls = [], replies = [], shown = [], handlers = {}, every = [];
   const w = { calls, replies, shown, clock: 5000 };
   const mkEl = (tag) => ({ tag, children: [], style: {}, textContent: "", className: "",
@@ -28,8 +28,8 @@ function open(answers) {
   };
   const any = () => new Proxy(function () {}, { get: (t, k) => (k === "then" ? undefined : any()), apply: () => any() });
   const window = new Proxy({ addEventListener: (k, f) => { handlers[k] = f; }, open() {} }, { get: (t, k) => (k in t ? t[k] : any()), set: (t, k, v) => ((t[k] = v), true) });
-  const ctx = { window, document, api, IN_BROWSER: false, homeCoins: (v) => v + " coins", URLSearchParams, console, performance: { now: () => w.clock }, setTimeout: (f, ms) => { const h = setTimeout(f, ms); h.unref(); return h; }, clearTimeout,
-    TextEncoder, TextDecoder, Uint8Array, ArrayBuffer, atob, setInterval: (f) => { every.push(f); return 0; }, location: { search: "?id=x&title=SomeApp&frame=" + encodeURIComponent(FRAME), origin: "http://127.0.0.1:8421" } };
+  const ctx = { window, document, api, IN_BROWSER: inBrowser, homeCoins: (v) => v + " coins", URLSearchParams, URL, console, performance: { now: () => w.clock }, setTimeout: (f, ms) => { const h = setTimeout(f, ms); h.unref(); return h; }, clearTimeout,
+    TextEncoder, TextDecoder, Uint8Array, ArrayBuffer, atob, setInterval: (f) => { every.push(f); return 0; }, location: { search: "?id=x&title=SomeApp&frame=" + encodeURIComponent(origin + FRAME.slice(21)), origin } };
   vm.createContext(ctx); vm.runInContext(src, ctx);
   let seq = 0;
   w.ask = (m) => handlers.message({ source: frameWin, data: { seq: ++seq, ...m } });
@@ -87,6 +87,9 @@ const find = (w, cmd) => w.calls.filter((c) => c[0] === cmd);
     w.ask({ arcade: "inscribe", encoding: "base64", data: Buffer.from([1, 0, 255]).toString("base64"), ...ask }); await tick();
     assert.ok(/can't be shown/.test(w.words()), w.words());
   }
+  w = open(est);
+  w.ask({ arcade: "inscribe", data: "one\r\ntwo" }); await tick();
+  assert.ok(w.words().includes("one\ntwo"), "a line's end is no odd character");
   // Refused by the arcade's quote: no card, nothing written.
   w = open({ "inscribe.estimate": (b) => { assert.strictEqual(b.by_app, true); throw new Error("make it in the arcade's own Inscribe screen"); } });
   w.ask({ arcade: "inscribe", data: "{}" }); await tick();
@@ -104,6 +107,10 @@ const find = (w, cmd) => w.calls.filter((c) => c[0] === cmd);
   assert.strictEqual(w.head.children[0].content, "frame-src " + FRAME);
   assert.ok(w.app.src.startsWith(FRAME + "?pass="));
   assert.ok(src.indexOf("document.head.append(only)") < src.indexOf("el.src = frame"));
+
+  // (A rule can't name an IPv6 address: there, this arcade's own pages.)
+  w = open({}, { inBrowser: true, origin: "http://[::1]:8421" });
+  assert.strictEqual(w.head.children[0].content, "frame-src 'self'");
 
   console.log("appwindow cards: ok");
 })().catch((e) => { console.error("FAILED:", e.stack); process.exit(1); });
