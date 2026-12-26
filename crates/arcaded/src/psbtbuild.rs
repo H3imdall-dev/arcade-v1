@@ -193,6 +193,8 @@ fn pay_to(node: &Node, p: &'static ChainParams, to: &str) -> Result<Vec<u8>, Str
     let to = to.trim();
     let address = if to.starts_with('@') {
         let (on, holder) = crate::hometag::owner_or_err(node, to)?;
+        let (name, named) = crate::hometag::parse(node, to)?;
+        crate::hometag::agreed(node, on, &name, named.is_none(), &holder)?;
         crate::hometag::pay_address(node, p, on, to.trim_start_matches('@'), &holder)?
     } else {
         to.to_string()

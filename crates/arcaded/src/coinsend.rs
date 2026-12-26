@@ -1062,7 +1062,7 @@ fn to_of_tag(node: &Node, p: &'static ChainParams, to: &str) -> Result<Option<St
     if !(2..=24).contains(&name.len()) || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
         return Ok(None);
     }
-    let (name, _) = crate::hometag::parse(node, &s)?;
+    let (name, named) = crate::hometag::parse(node, &s)?;
     // Who holds it, on the chain named or the one chain that has it (lenders' tag tables when those are borrowed here).
     let (on, holder) = crate::hometag::owner_checked(node, &s)?.ok_or_else(|| format!("@{s} is not claimed"))?;
     // An ARCADE tag kept here: one released and claimed again lately warns (§15 step 7), and the send is refused
@@ -1074,5 +1074,6 @@ fn to_of_tag(node: &Node, p: &'static ChainParams, to: &str) -> Result<Option<St
             }
         }
     }
+    crate::hometag::agreed(node, on, &name, named.is_none(), &holder)?;
     crate::hometag::pay_address(node, p, on, &name, &holder).map(Some)
 }

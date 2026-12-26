@@ -264,12 +264,15 @@ fn confirmable(node: &Node, leg: &Value) -> Result<(), String> {
         None => Ok(()),
     }
 }
-/// A token leg needs its chain installed here (docs/MARKET.md): on a borrowed one, that a lock holds the tokens would rest
-/// on what another arcade says of its index, which nothing in the lock's own transaction shows. Asked where a swap
-/// starts; one already locked still claims and refunds.
+/// A token or inscription leg needs its chain installed here (docs/MARKET.md): on a borrowed one, that a lock holds the
+/// tokens or the inscription would rest on what another arcade says of its index, which nothing in the lock's own
+/// transaction shows. Asked where a swap starts; one already locked still claims and refunds.
 fn read_here(p: &ChainParams, kind: &str, lent: bool) -> Result<(), String> {
     if lent && matches!(kind, "token" | "token20") {
         return Err(format!("{} is borrowed here: a token swap needs it installed, so this arcade reads the tokens in a lock itself. Nothing was locked", p.name));
+    }
+    if lent && kind == "ord" {
+        return Err(format!("{} is borrowed here: swapping an inscription needs it installed (Chains & Coins), so this arcade sees for itself which coin holds the inscription. Nothing was locked", p.name));
     }
     Ok(())
 }
@@ -2951,12 +2954,12 @@ mod account_tests {
     }
 
     #[test]
-    fn a_token_leg_needs_its_chain_installed() {
+    fn a_token_or_inscription_leg_needs_its_chain_installed() {
         let p = crate::chains::find("doge").unwrap();
-        for kind in ["token", "token20"] {
+        for kind in ["token", "token20", "ord"] {
             assert!(read_here(p, kind, true).unwrap_err().contains("installed") && read_here(p, kind, false).is_ok());
         }
-        assert!(read_here(p, "coin", true).is_ok() && read_here(p, "ord", true).is_ok());
+        assert!(read_here(p, "coin", true).is_ok() && read_here(p, "dd", true).is_ok());
     }
 
     #[test]

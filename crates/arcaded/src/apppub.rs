@@ -748,7 +748,9 @@ pub fn transfer_req(node: &Node, req: &Value) -> Result<Value, String> {
         if !is_arcade(p) {
             return Err(format!("an @tag names an owner on the ARCADE chain; on {} give the new owner's address", p.name));
         }
-        crate::arcledger::tag_owner(node, tag).map(|(a, _)| a).ok_or_else(|| format!("@{tag} has no owner on the ARCADE chain"))?
+        let a = crate::arcledger::tag_owner(node, tag).map(|(a, _)| a).ok_or_else(|| format!("@{tag} has no owner on the ARCADE chain"))?;
+        crate::hometag::agreed(node, p, tag, false, &a)?;
+        a
     } else {
         if arcade_ledger::address::script_for_address(p, to_raw).is_none() {
             return Err(format!("{to_raw} is not an address on {}", p.name));

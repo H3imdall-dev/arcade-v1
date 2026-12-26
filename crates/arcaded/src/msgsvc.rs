@@ -542,19 +542,28 @@ pub fn who(node: &Node, name: &str) -> Result<Value, String> {
         // The holder's address on the home chain (proven, or the same key where the rule allows), where their messaging
         // key is published.
         Some(t) => crate::hometag::owner_or_err(node, t).and_then(|(on, a)| {
-            crate::hometag::person_on(node, on, &a, node.ledger_home()).ok_or_else(|| format!("@{t} has no address known on {} (no wallet proof for it), so their messaging key can't be found", node.ledger_home().name))
+            let (name, named) = crate::hometag::parse(node, t)?;
+            crate::hometag::agreed(node, on, &name, named.is_none(), &a)?;
+            let at = crate::hometag::person_on(node, on, &a, node.ledger_home()).ok_or_else(|| format!("@{t} has no address known on {} (no wallet proof for it), so their messaging key can't be found", node.ledger_home().name))?;
+            crate::hometag::proof_agreed(node, on, &a, node.ledger_home(), &at)?;
+            Ok(at)
         })?,
         // An address: its person's home address (another chain's by wallet proofs).
         None => node.home_address(n),
     };
     // The home chain's profile first, then the older chains' (a key announced there before the switch), each at the
     // person's own address on that chain.
-    let prof = profile_of(node, &address, |_, here, p| p["stated"] == true || p["address"] == here).map(|(_, _, p)| p);
-    let Some(prof) = prof else {
+    let prof = profile_of(node, &address, |_, here, p| p["stated"] == true || p["address"] == here);
+    let Some((on, here, prof)) = prof else {
         return Err(format!("{n} has not published a messaging key yet, so messages can't be sealed to them"));
     };
     let key = prof["pubkey"].as_str().unwrap_or("").to_string();
-    Ok(person(node, &key, &address, &profiles_by_key(node), &contacts(node)))
+    // (One in the address book was put there by this wallet's owner.)
+    let cons = contacts(node);
+    if !cons.contains_key(&key) {
+        crate::hometag::key_agreed(node, on, &here, &key)?;
+    }
+    Ok(person(node, &key, &address, &profiles_by_key(node), &cons))
 }
 
 // ---------------- reads for the Messages tab ----------------
