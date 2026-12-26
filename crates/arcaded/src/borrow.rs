@@ -364,6 +364,9 @@ struct State {
     watch: Mutex<BTreeMap<String, HashSet<Vec<u8>>>>,
     /// chain key -> unconfirmed transactions touching this wallet: txid -> (raw, seen)
     pool: Mutex<BTreeMap<String, BTreeMap<Hash256, (Vec<u8>, u64)>>>,
+    /// chain key -> transactions of `pool` a lender pushed, not sent from here: txid -> the coins of ours it was seen to
+    /// spend with a signature that checks out. What else it says it spends counts for nothing here ([`waiting_spends`]).
+    pushed: Mutex<BTreeMap<String, HashMap<Hash256, HashSet<OutPoint>>>>,
     /// lender address dialled -> the node key the link's handshake proved
     proved: Mutex<BTreeMap<String, String>>,
     /// lender -> when we last asked its arcade_coinscan
@@ -527,8 +530,18 @@ fn on_push(addr: &str, f: &Frame) {
                 tx.outputs.iter().any(|o| set.contains(&o.script_pubkey))
             };
             // (When first seen stays: a lender pushing it again doesn't keep it from the day's limit.)
-            if (ours || spends_ours(p, &tx)) && !known_mined(p, &tx.txid) {
-                ST.pool.lock().unwrap().entry(p.key.to_string()).or_default().entry(tx.txid).or_insert_with(|| (f.blob.clone(), arcade_app::now()));
+            // (A coin of ours spent with a signature that fails: not a transaction anybody will take.)
+            let Some(spent) = spends_ours(p, &tx) else { return };
+            if (ours || !spent.is_empty()) && !known_mined(p, &tx.txid) {
+                let mut pool = ST.pool.lock().unwrap();
+                let pool = pool.entry(p.key.to_string()).or_default();
+                let mut pushed = ST.pushed.lock().unwrap();
+                let pushed = pushed.entry(p.key.to_string()).or_default();
+                pushed.retain(|t, _| pool.contains_key(t));
+                if pushed.len() < PUSHED_MOST && !pool.contains_key(&tx.txid) {
+                    pool.insert(tx.txid, (f.blob.clone(), arcade_app::now()));
+                    pushed.insert(tx.txid, spent);
+                }
             }
         }
         "gone" => {
@@ -553,9 +566,61 @@ pub(crate) fn node_handle() -> Option<Arc<Node>> {
     NODE.get().and_then(|w| w.upgrade())
 }
 
-fn spends_ours(p: &ChainParams, tx: &Tx) -> bool {
-    let Some(node) = NODE.get().and_then(|w| w.upgrade()) else { return false };
-    tx.inputs.iter().any(|i| coin(&node, p, &i.prevout).is_some())
+/// Pushed transactions kept per chain, at most.
+const PUSHED_MOST: usize = 2_000;
+
+/// The coins of ours a pushed transaction spends with a signature that checks out; None when one of its signatures on
+/// our coins fails.
+fn spends_ours(p: &ChainParams, tx: &Tx) -> Option<HashSet<OutPoint>> {
+    let mut out = HashSet::new();
+    let Some(node) = NODE.get().and_then(|w| w.upgrade()) else { return Some(out) };
+    let known: Vec<Option<Utxo>> = tx
+        .inputs
+        .iter()
+        .map(|i| {
+            let c = coin(&node, p, &i.prevout)?;
+            Some(Utxo { outpoint: i.prevout, value: c["v"].as_u64()?, script: hex::decode(c["s"].as_str()?).ok()? })
+        })
+        .collect();
+    let whole = known.iter().all(Option::is_some);
+    let coins: Vec<Utxo> = known.iter().zip(&tx.inputs).map(|(k, i)| k.clone().unwrap_or(Utxo { outpoint: i.prevout, value: 0, script: Vec::new() })).collect();
+    for (n, k) in known.iter().enumerate() {
+        let Some(k) = k else { continue };
+        // A Taproot signature covers every coin spent: it can be checked only when all of them are known here.
+        if !whole && k.script.len() == 34 && k.script[..2] == [0x51, 0x20] {
+            continue;
+        }
+        match arcade_wallet::verify::input(p, tx, &coins, n) {
+            Ok(()) => {
+                out.insert(k.outpoint);
+            }
+            Err(arcade_wallet::verify::Refused::Bad(_)) => return None,
+            Err(_) => {}
+        }
+    }
+    Some(out)
+}
+
+/// The coins the transactions waiting on a borrowed chain spend, by transaction: all of one sent from here; of one a
+/// lender pushed only our coins it was seen to spend (`State::pushed`).
+fn waiting_spends(p: &ChainParams) -> Vec<(Tx, Vec<OutPoint>)> {
+    let txs = pool_txs(p);
+    let pushed = ST.pushed.lock().unwrap();
+    let pushed = pushed.get(p.key);
+    txs.into_iter()
+        .map(|t| {
+            let seen = pushed.and_then(|m| m.get(&t.txid));
+            let ops = t.inputs.iter().map(|i| i.prevout).filter(|o| seen.is_none_or(|s| s.contains(o))).collect();
+            (t, ops)
+        })
+        .collect()
+}
+
+/// A transaction sent from here (or known to be this arcade's): no longer only what a lender pushed.
+fn not_only_pushed(p: &ChainParams, txid: &Hash256) {
+    if let Some(m) = ST.pushed.lock().unwrap().get_mut(p.key) {
+        m.remove(txid);
+    }
 }
 
 /// Mempool pushes and offers a lender sends on its mesh link (to the batches we send there).
@@ -1907,6 +1972,7 @@ pub fn keep_waiting(p: &ChainParams, tx: &Tx) {
         return;
     }
     ST.pool.lock().unwrap().entry(p.key.to_string()).or_default().entry(tx.txid).or_insert_with(|| (tx.raw.clone(), arcade_app::now()));
+    not_only_pushed(p, &tx.txid);
 }
 
 /// Whether lenders answered a send that the transaction is in a block already (Core: "transaction already in block
@@ -2320,6 +2386,15 @@ pub fn start(node: Arc<Node>) {
             }
         })
         .unwrap();
+}
+
+/// Tests: a transaction a lender pushes for a chain whose watched script is `script`.
+#[cfg(test)]
+pub(crate) fn push_for_test(p: &ChainParams, script: &[u8], raw: &[u8]) {
+    ST.watch.lock().unwrap().entry(p.key.to_string()).or_default().insert(script.to_vec());
+    let mut f = Frame::new(json!({"t": "cr", "op": "tx", "net": p.net}));
+    f.blob = raw.to_vec();
+    on_push("test", &f);
 }
 
 #[cfg(test)]
@@ -3090,16 +3165,7 @@ pub fn coin_heights(node: &Node, key: &str) -> (std::collections::HashMap<OutPoi
 }
 
 fn pool_spent(key: &str) -> HashSet<OutPoint> {
-    let pool = ST.pool.lock().unwrap();
-    let mut out = HashSet::new();
-    for (raw, _) in pool.get(key).map(|m| m.values().cloned().collect::<Vec<_>>()).unwrap_or_default() {
-        if let Some(p) = by_key(key) {
-            if let Ok(t) = Tx::parse_with(&raw, &p.format) {
-                out.extend(t.inputs.iter().map(|i| i.prevout));
-            }
-        }
-    }
-    out
+    by_key(key).map(|p| waiting_spends(p).into_iter().flat_map(|x| x.1).collect()).unwrap_or_default()
 }
 
 /// Confirmed balance of a script on a borrowed chain (None when the chain isn't borrowed).
@@ -3409,6 +3475,7 @@ fn broadcast(node: &Node, p: &'static ChainParams, tx: &Tx, first: bool) -> Resu
         return Err((format!("no lender took the transaction: {}", json!(answers)), json!(answers)));
     }
     ST.pool.lock().unwrap().entry(p.key.to_string()).or_default().insert(tx.txid, (tx.raw.clone(), arcade_app::now()));
+    not_only_pushed(p, &tx.txid);
     crate::ownwait::note(node, p, tx);
     Ok(json!(answers))
 }
@@ -4315,7 +4382,7 @@ pub fn money_depths(node: &Node, p: &ChainParams, heights: &[u32]) -> HashMap<u3
 
 /// The transaction sent from here, still waiting, that spends `op` on a borrowed chain.
 pub fn pool_spender(p: &ChainParams, op: &OutPoint) -> Option<Hash256> {
-    pool_txs(p).into_iter().find(|t| t.inputs.iter().any(|i| i.prevout == *op)).map(|t| t.txid)
+    waiting_spends(p).into_iter().find(|(_, ops)| ops.contains(op)).map(|(t, _)| t.txid)
 }
 
 // ---------------- swaps on a borrowed chain (borrowed = installed, batch 7) ----------------
@@ -4336,7 +4403,9 @@ pub fn spender_of(node: &Node, p: &'static ChainParams, op: &OutPoint) -> Result
     // This arcade's own waiting spender is the answer only while no block holds another: a transaction sent through
     // the lenders stays in this pool after it lost (a swap's refund that the other side's claim beat), and the claim
     // in a block is what the swap must read. So the lenders are asked for a mined spender first.
-    let own = pool_txs(p).into_iter().find(|t| t.inputs.iter().any(|i| i.prevout == *op));
+    // (One a lender only pushed is not: anybody can lend a chain, and a made-up spend of a swap's lock kept that lock's
+    // refund from being sent.)
+    let own = waiting_spends(p).into_iter().find(|(_, ops)| ops.contains(op)).map(|(t, _)| t);
     let unspent = match unspent_of(node, p, &[*op]) {
         Ok(u) => u.contains(op),
         Err(_) if own.is_some() => return Ok(own),

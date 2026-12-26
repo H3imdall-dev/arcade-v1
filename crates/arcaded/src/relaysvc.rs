@@ -800,11 +800,12 @@ fn incoming(node: &Node, relay: &str, h: &Value) {
         return;
     }
     let mine = st.ends.len();
-    let why = if from.len() != 64 || from == node.id_hex() {
+    let why = if from.len() != 64 || !from.bytes().all(|b| b.is_ascii_hexdigit()) || from == node.id_hex() {
         Some("not an arcade")
     } else if linked(node, &from) || st.up.contains_key(&from) {
         Some("already linked")
-    } else if mine >= MAX_OWN {
+    } else if mine >= MAX_OWN || st.ends.contains_key(&(relay.to_string(), ch)) {
+        // (A number in use: its link still runs, and a second one under it wouldn't be counted.)
         Some("too many relayed links here")
     } else {
         None
@@ -821,9 +822,17 @@ fn incoming(node: &Node, relay: &str, h: &Value) {
 /// Our side of a relayed link: the ordinary handshake over the pipe, then the link runs as any other.
 fn start_end(node: &Node, relay: &str, ch: u64, peer: &str, ip: &str, dialer: bool) {
     let e = Arc::new(End { relay: relay.to_string(), ch, peer: peer.to_string(), p: Mutex::new(EndState::default()), cv: Condvar::new() });
-    g().lock().unwrap().ends.insert((relay.to_string(), ch), e.clone());
+    {
+        let mut st = g().lock().unwrap();
+        if st.ends.contains_key(&(relay.to_string(), ch)) {
+            return;
+        }
+        st.ends.insert((relay.to_string(), ch), e.clone());
+    }
     let (n, ip) = (node.self_arc(), ip.chars().filter(|c| c.is_ascii_hexdigit() || *c == '.' || *c == ':' || *c == '[' || *c == ']').take(64).collect::<String>());
-    let _ = std::thread::Builder::new().name(format!("mesh relayed {}", short(peer))).spawn(move || run_end(n, e, ip, dialer));
+    if std::thread::Builder::new().name("mesh relayed".into()).spawn(move || run_end(n, e, ip, dialer)).is_err() {
+        g().lock().unwrap().ends.remove(&(relay.to_string(), ch));
+    }
 }
 
 /// The relay the link with `peer` goes through, when it does. Its address in the list of links is that relay's word.

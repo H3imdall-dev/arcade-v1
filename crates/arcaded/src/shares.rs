@@ -845,6 +845,9 @@ pub fn answer(node: &Node, link: &mut Link, h: &Value) -> Result<(), LinkError> 
                     return Err("not an explorer question".to_string());
                 }
                 let mut req = q["req"].clone();
+                if !(req.is_object() || req.is_null()) {
+                    return Err("bad question".to_string());
+                }
                 req["chain"] = json!(p.key);
                 req["local"] = json!(true);
                 crate::explorer::handle_for(node, cmd, &req, crate::explorer::To::Arcade)

@@ -79,7 +79,9 @@ pub fn public_ip(ip: &std::net::IpAddr) -> bool {
 /// entry), or None if it may not be dialed: an IP must be public, a host name is checked
 /// once it resolves (Link::dial_checked), and wss:// takes the same rules for its host.
 pub fn heard_addr(host: &str, port: u64) -> Option<String> {
-    if port == 0 || port > 65535 || host.is_empty() || host.len() > 255 {
+    // Plain printable text only: a path with a line break, a NUL or a space in it is no address (it would reach a log, a
+    // request line and other arcades as it is).
+    if port == 0 || port > 65535 || host.is_empty() || host.len() > 255 || !host.bytes().all(|b| b.is_ascii_graphic()) {
         return None;
     }
     let name_ok = |h: &str| {
@@ -300,8 +302,10 @@ pub fn dial(node: &Arc<Node>, addr: String) {
         }
         d.insert(addr.clone());
     }
-    let n = node.clone();
-    std::thread::Builder::new().name(format!("mesh {addr}")).spawn(move || run(n, addr, None)).unwrap();
+    let (n, a) = (node.clone(), addr.clone());
+    if std::thread::Builder::new().name("mesh dial".into()).spawn(move || run(n, addr, None)).is_err() {
+        node.dialing.lock().unwrap().remove(&a);
+    }
 }
 
 /// Dial an address we heard of (`src`: "gossip" from another arcade, "chain" from an
@@ -328,8 +332,12 @@ fn dial_heard_as(node: &Arc<Node>, addr: String, src: &'static str, redial: bool
         d.insert(addr.clone());
         h.insert(addr.clone());
     }
-    let n = node.clone();
-    std::thread::Builder::new().name(format!("mesh {addr}")).spawn(move || run_as(n, addr, Some(src), redial)).unwrap();
+    let (n, a) = (node.clone(), addr.clone());
+    if std::thread::Builder::new().name("mesh dial".into()).spawn(move || run_as(n, addr, Some(src), redial)).is_err() {
+        // No thread to be had now: tried again with the next round.
+        node.dialing.lock().unwrap().remove(&a);
+        heard_dials().remove(&a);
+    }
 }
 
 /// Dial the home address of an arcade behind our router (samerouter checked it): a heard dial under the LAN source.
@@ -599,9 +607,18 @@ fn on_addrs(node: &Node, from: &str, h: &Value) {
 }
 
 /// Keep the arcades we know of only by hearing ("gossip") to MAX_GOSSIP_PEERS, forgetting
-/// those not linked within GOSSIP_KEEP (older entries never linked go first).
+/// those not linked within GOSSIP_KEEP (older entries never linked go first). A name or address
+/// that isn't plain text (kept by a version that checked less) goes too.
 pub fn prune_peers(node: &Node) {
     let t = now();
+    for mut p in node.app.peers().unwrap_or_default() {
+        if p.host.bytes().any(|b| !b.is_ascii_graphic()) || p.host.len() > 255 {
+            let _ = node.app.del_peer(&p.id);
+        } else if p.name.as_deref().is_some_and(|n| n.bytes().any(|b| !b.is_ascii_graphic())) {
+            p.name = None;
+            let _ = node.app.put_peer(&p);
+        }
+    }
     let mut heard: Vec<arcade_app::Peer> = node.app.peers().unwrap_or_default().into_iter().filter(|p| p.source == "gossip").collect();
     heard.sort_by_key(|p| std::cmp::Reverse(p.last_seen));
     for (i, p) in heard.iter().enumerate() {
@@ -1060,6 +1077,64 @@ fn handshakes() -> std::sync::MutexGuard<'static, Handshakes> {
     H.get_or_init(Default::default).lock().unwrap()
 }
 
+/// Connections in their handshake, each with when it is closed unless the handshake is done by then. One thread looks
+/// after them all, and a connection that ends leaves the list at once: before, each one had a thread of its own that
+/// held a second copy of its socket for the whole of HANDSHAKE_FOR, however short the connection was.
+#[derive(Default)]
+struct Watched {
+    next: u64,
+    conns: std::collections::HashMap<u64, (Instant, std::net::TcpStream)>,
+}
+
+fn watched() -> std::sync::MutexGuard<'static, Watched> {
+    static W: std::sync::OnceLock<std::sync::Mutex<Watched>> = std::sync::OnceLock::new();
+    W.get_or_init(Default::default).lock().unwrap()
+}
+
+/// A connection's place among [`Watched`], left when dropped.
+struct HandshakeWatch(u64);
+
+impl HandshakeWatch {
+    /// None: it can't be watched now (no file or no thread left), so it isn't served.
+    fn of(s: &std::net::TcpStream, limit: Duration) -> Option<HandshakeWatch> {
+        static RUNS: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        {
+            let mut runs = RUNS.lock().unwrap();
+            if !*runs {
+                *runs = std::thread::Builder::new()
+                    .name("mesh handshakes".into())
+                    .spawn(|| loop {
+                        std::thread::sleep(Duration::from_millis(500));
+                        let t = Instant::now();
+                        watched().conns.retain(|_, (until, s)| {
+                            let late = *until <= t;
+                            if late {
+                                let _ = s.shutdown(std::net::Shutdown::Both);
+                            }
+                            !late
+                        });
+                    })
+                    .is_ok();
+            }
+            if !*runs {
+                return None;
+            }
+        }
+        let copy = s.try_clone().ok()?;
+        let mut w = watched();
+        w.next += 1;
+        let id = w.next;
+        w.conns.insert(id, (Instant::now() + limit, copy));
+        Some(HandshakeWatch(id))
+    }
+}
+
+impl Drop for HandshakeWatch {
+    fn drop(&mut self) {
+        watched().conns.remove(&self.0);
+    }
+}
+
 /// A handshake slot for `ip`, given back when dropped.
 struct Slot(std::net::IpAddr);
 
@@ -1185,20 +1260,11 @@ fn accept(node: Arc<Node>, l: std::net::TcpListener) {
         // Too many handshakes under way (from this IP or in all): close it unread.
         let Some(slot) = Slot::take(ip) else { continue };
         let node = node.clone();
-        std::thread::spawn(move || {
+        let started = std::thread::Builder::new().name("mesh in".into()).spawn(move || {
             let peer_ip = ip.to_string();
-            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            if let Ok(w) = s.try_clone() {
-                let done = done.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(HANDSHAKE_FOR);
-                    if !done.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ = w.shutdown(std::net::Shutdown::Both);
-                    }
-                });
-            }
+            let Some(watch) = HandshakeWatch::of(&s, HANDSHAKE_FOR) else { return };
             let r = Link::handshake(s, NET, &node.identity, false, node.mesh_port);
-            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            drop(watch);
             drop(slot);
             let Ok(mut link) = r else { return };
             let Some(_held) = LinkSlot::take(ip, &link.peer_id) else {
@@ -1223,6 +1289,10 @@ fn accept(node: Arc<Node>, l: std::net::TcpListener) {
             }
             crate::node::link_remove(&node.links, &key);
         });
+        // No thread to be had: this connection is closed, and the next one is waited for as before.
+        if started.is_err() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 
@@ -1235,21 +1305,12 @@ pub fn accept_ws(node: Arc<Node>, s: std::net::TcpStream, ip: std::net::IpAddr, 
     }
     let Some(slot) = Slot::take(ip) else { return };
     let key = key.to_string();
-    std::thread::spawn(move || {
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if let Ok(w) = s.try_clone() {
-            let done = done.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(HANDSHAKE_FOR);
-                if !done.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = w.shutdown(std::net::Shutdown::Both);
-                }
-            });
-        }
+    let _ = std::thread::Builder::new().name("mesh in ws".into()).spawn(move || {
+        let Some(watch) = HandshakeWatch::of(&s, HANDSHAKE_FOR) else { return };
         let r = arcade_mesh::transport::WsServer::accept(s, &key, pre, format!("wss {ip}"))
             .map_err(LinkError::from)
             .and_then(|t| Link::handshake_over(Box::new(t), NET, &node.identity, false, node.mesh_port));
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(watch);
         drop(slot);
         let Ok(mut link) = r else { return };
         let Some(_held) = LinkSlot::take(ip, &link.peer_id) else {
@@ -1287,6 +1348,11 @@ fn direct_links() -> std::sync::MutexGuard<'static, std::collections::HashMap<St
 /// Whether a link of its own to arcade `id` is up (not only one through a relay or over UDP).
 pub fn direct_up(id: &str) -> bool {
     direct_links().get(id).is_some_and(|n| *n > 0)
+}
+
+/// `f`, a panic in it as the link's error (the panic's own words are on stderr already).
+fn unbroken(f: impl FnOnce() -> Result<(), LinkError>) -> Result<(), LinkError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(LinkError::Io(std::io::Error::other("a message on it could not be handled"))))
 }
 
 pub fn serve(node: &Node, link: &mut Link, addr: &str) -> Result<(), LinkError> {
@@ -1363,8 +1429,11 @@ pub fn serve(node: &Node, link: &mut Link, addr: &str) -> Result<(), LinkError> 
     let mut last_offer = crate::coreshare::offer(node).map(|o| o.head["nets"].clone()).unwrap_or(Value::Null);
     // Core-style calls over this link (coreshare) are answered for this peer: the addresses
     // it watches are its own (and counted with those of other node ids on its host).
-    let r = crate::rpc::as_caller(&peer, &crate::refill::host_group(addr), || {
-        serve_loop(node, link, addr, &peer, conn, &mut cr_reqs, &mut last_ping, &mut sent_outbox, &mut last_sz, &mut last_hold, &mut last_me, &mut last_offer)
+    // A frame that breaks a handler ends its link like any other end: everything below is let go of.
+    let r = unbroken(|| {
+        crate::rpc::as_caller(&peer, &crate::refill::host_group(addr), || {
+            serve_loop(node, link, addr, &peer, conn, &mut cr_reqs, &mut last_ping, &mut sent_outbox, &mut last_sz, &mut last_hold, &mut last_me, &mut last_offer)
+        })
     });
     crate::crvia::down(&peer);
     crate::svclane::link_down(&peer);
@@ -1858,6 +1927,10 @@ mod tests {
         assert_eq!(name_entry("wss://localhost/mesh"), None);
         assert_eq!(name_entry("box.lan:8421"), None);
         assert_eq!(name_entry("example.org"), None);
+        // Anything that isn't plain text in the path (a line break, a NUL, a space) is no name to keep or dial.
+        for bad in ["wss://a.example.org/\0", "wss://a.example.org/x\r\nHost: b", "wss://a.example.org/a b", "wss://a.example.org/\u{202e}x"] {
+            assert_eq!((name_entry(bad), heard_dial_ok(bad)), (None, false), "{bad:?}");
+        }
     }
 
     /// Bare IPs refused in a millisecond while names connect: the dial note says the network gates them (ARCADE #12).
@@ -2016,11 +2089,39 @@ mod tests {
         node.app.put_peer(&peer("old".into(), "gossip", 0)).unwrap();
         node.app.put_peer(&peer("seed".into(), "seed", 0)).unwrap();
         node.app.put_peer(&peer("chain".into(), "chain", 0)).unwrap();
+        node.app.put_peer(&arcade_app::Peer { host: "wss://a.example.org/\0".into(), ..peer("nul".into(), "named", t) }).unwrap();
+        node.app.put_peer(&arcade_app::Peer { name: Some("wss://a.example.org/\0".into()), ..peer("nulname".into(), "seed", t) }).unwrap();
         prune_peers(&node);
         let left = node.app.peers().unwrap();
         assert_eq!(left.iter().filter(|p| p.source == "gossip").count(), MAX_GOSSIP_PEERS);
-        assert!(!left.iter().any(|p| p.id == "old" || p.id == "g0270"));
+        assert!(!left.iter().any(|p| p.id == "old" || p.id == "g0270" || p.id == "nul"));
+        assert!(left.iter().any(|p| p.id == "nulname" && p.name.is_none()), "the arcade stays, its bad name goes");
         assert!(left.iter().any(|p| p.id == "seed") && left.iter().any(|p| p.id == "chain") && left.iter().any(|p| p.id == "g0000"));
+    }
+
+    /// A connection leaves the watch the moment it ends, its copy of the socket with it; one that takes too long is shut.
+    #[test]
+    fn a_handshake_is_watched_only_while_it_lasts() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pair = || (std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap(), l.accept().unwrap().0);
+        let (mut far, near) = pair();
+        let w = HandshakeWatch::of(&near, Duration::from_secs(60)).unwrap();
+        let id = w.0;
+        assert!(watched().conns.contains_key(&id));
+        drop((w, near));
+        assert!(!watched().conns.contains_key(&id));
+        far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(std::io::Read::read(&mut far, &mut [0u8; 1]).unwrap(), 0, "closed at once: nothing else holds it");
+        let (mut far, near) = pair();
+        let _w = HandshakeWatch::of(&near, Duration::from_millis(100)).unwrap();
+        far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(std::io::Read::read(&mut far, &mut [0u8; 1]).unwrap(), 0, "shut when its time is up");
+    }
+
+    #[test]
+    fn a_broken_handler_ends_its_link_only() {
+        assert!(unbroken(|| Ok(())).is_ok());
+        assert!(unbroken(|| panic!("made up by this test")).unwrap_err().to_string().contains("could not be handled"));
     }
 
     #[test]

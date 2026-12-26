@@ -391,6 +391,9 @@ pub fn input(p: &ChainParams, tx: &Tx, spent: &[Utxo], i: usize) -> Result<(), R
                 _ => bad("not a spend of the pool's script"),
             };
         }
+        if let Some(lock) = crate::htlc::Htlc::parse(redeem) {
+            return htlc_spend(p, tx, i, &lock, redeem, &o);
+        }
         if let Some((m, keys)) = crate::multisig::parse(redeem) {
             let mut pushed = Vec::with_capacity(o.len());
             for op in &o[..o.len() - 1] {
@@ -403,6 +406,28 @@ pub fn input(p: &ChainParams, tx: &Tx, spent: &[Utxo], i: usize) -> Result<(), R
         return unknown("a P2SH script other than wrapped SegWit, multisig or a prize pool");
     }
     unknown("a kind of coin other than P2PKH, P2PK, P2WPKH, P2SH-P2WPKH, multisig in P2SH or P2WSH, or Taproot")
+}
+
+/// A spend of a swap's hash-and-time lock (htlc.rs): the claimer's signature and the secret, or the refunder's
+/// signature with the lock's time come as the transaction's own lock time says it (whether that time is past is the
+/// chain's to say, not checked here).
+fn htlc_spend(p: &ChainParams, tx: &Tx, i: usize, lock: &crate::htlc::Htlc, redeem: &[u8], o: &[Op<'_>]) -> Result<(), Refused> {
+    match o {
+        [Op::Push(sig), Op::Push(secret), Op::Code(0x51) | Op::Push([1]), Op::Push(_)] => {
+            if (lock.sized && secret.len() != 32) || crate::htlc::hash_of(secret) != lock.hash {
+                return bad("not the lock's secret");
+            }
+            legacy_sig(p, tx, i, redeem, sig, &lock.claimer)
+        }
+        [Op::Push(sig), Op::Push([]), Op::Push(_)] => {
+            let by_time = |t: u32| t >= 500_000_000;
+            if tx.inputs[i].sequence == u32::MAX || by_time(tx.lock_time) != by_time(lock.time) || tx.lock_time < lock.time {
+                return bad("a refund before the lock's time");
+            }
+            legacy_sig(p, tx, i, redeem, sig, &lock.refunder)
+        }
+        _ => unknown("another form of a hash-and-time lock's spend"),
+    }
 }
 
 /// Check every input (see `input`).
@@ -558,7 +583,16 @@ mod tests {
         let locked = vec![coin(4, 10_000_000, lock.script())];
         let (at, to) = ([(locked[0].outpoint, locked[0].value)], vec![(9_000_000, me.clone())]);
         for raw in [crate::htlc::claim(p, &lock, &at, to.clone(), &secret, &key(7)).unwrap(), crate::htlc::refund(p, &lock, &at, to.clone(), &key(8)).unwrap()] {
-            chain(&Tx::parse_with(&raw, &p.format).unwrap(), &locked);
+            let t = Tx::parse_with(&raw, &p.format).unwrap();
+            chain(&t, &locked);
+            assert_eq!(all(p, &t, &locked), Ok(()), "a swap lock's spend is checked here");
+            // Another key's signature, a refund that says an earlier time, a claim with another secret: refused.
+            let mut early = t.clone();
+            early.lock_time = lock.time - 1;
+            assert!(matches!(input(p, &early, &locked, 0), Err(Refused::Bad(_))));
+        }
+        for raw in [crate::htlc::claim(p, &lock, &at, to.clone(), &secret, &key(8)).unwrap(), crate::htlc::refund(p, &lock, &at, to.clone(), &key(7)).unwrap()] {
+            assert!(matches!(input(p, &Tx::parse_with(&raw, &p.format).unwrap(), &locked, 0), Err(Refused::Bad(_))), "signed by the other side's key");
         }
 
         let d = crate::ordwrite::doginal(p, &k, &mine, "text/plain", &[b'a'; 3_000], &me, 1_000_000, 1_000_000, 1_000_000, 0).unwrap();

@@ -192,15 +192,22 @@ pub fn refund(p: &ChainParams, lock: &Htlc, coins: &[(OutPoint, u64)], outputs: 
 /// maker that found no secret would take the spend for its own refund and never claim the taker's lock (2026-12-03
 /// review, wallet-3).
 pub fn secret_from_script_sig(script_sig: &[u8], redeem: &[u8]) -> Option<Vec<u8>> {
-    let lock = Htlc::parse(redeem)?;
-    if let Some(items) = pushes(script_sig) {
-        if items.last().map(Vec::as_slice) == Some(redeem) {
-            if let Some(s) = items[..items.len() - 1].iter().find(|i| hash_of(i) == lock.hash) {
-                return Some(s.clone());
-            }
-        }
+    secret_opening(script_sig, &Htlc::parse(redeem)?.hash)
+}
+
+/// The secret of `hash` in an input script. The hash is all it takes: nothing about the lock's own form (a key of
+/// another length in it, say) may keep a revealed secret from being seen.
+pub fn secret_opening(script_sig: &[u8], hash: &[u8; 32]) -> Option<Vec<u8>> {
+    if let Some(s) = pushes(script_sig).and_then(|items| items.into_iter().find(|i| hash_of(i) == *hash)) {
+        return Some(s);
     }
-    script_sig.windows(32).find(|w| hash_of(w) == lock.hash).map(<[u8]>::to_vec)
+    script_sig.windows(32).find(|w| hash_of(w) == *hash).map(<[u8]>::to_vec)
+}
+
+/// Whether `key` may be named in a lock: a compressed public key (33 bytes) that is a point, the only form
+/// [`Htlc::parse`] and every arcade's own keys have.
+pub fn key_ok(key: &[u8]) -> bool {
+    key.len() == 33 && secp256k1::PublicKey::from_slice(key).is_ok()
 }
 
 /// The stack an input script leaves (pushes only).

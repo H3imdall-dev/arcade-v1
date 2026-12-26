@@ -204,6 +204,11 @@ fn me(node: &Node) -> String {
     node.id_hex()
 }
 
+/// The first 8 characters of a try's number, as the other arcade sent it.
+fn first8(n: &str) -> &str {
+    n.char_indices().nth(8).map_or(n, |(i, _)| &n[..i])
+}
+
 fn short(id: &str) -> &str {
     id.char_indices().nth(16).map_or(id, |(i, _)| &id[..i])
 }
@@ -804,7 +809,7 @@ pub fn tick(node: &Node, link: &mut Link) -> Result<(), LinkError> {
         // Waiting for "ready".
         if let Some((n, at)) = &s.asked {
             if at.elapsed() > READY_WAIT {
-                say(&peer, "no-answer", format!("no answer to \"ud\" try n={} within {} s (its arcade may not take UDP paths)", &n[..8.min(n.len())], READY_WAIT.as_secs()));
+                say(&peer, "no-answer", format!("no answer to \"ud\" try n={} within {} s (its arcade may not take UDP paths)", first8(&n), READY_WAIT.as_secs()));
                 s.asked = None;
                 s.fails += 1;
                 s.next_try = now + backoff(s.fails);
@@ -872,10 +877,10 @@ pub fn tick(node: &Node, link: &mut Link) -> Result<(), LinkError> {
                 send.push(Frame::new(json!({"t": "ud", "op": "try", "n": n, "a": offer_json(&offer)})));
                 s.note = if offer.is_empty() {
                     // Still worth asking: the peer's own address may be reachable from here.
-                    say(&peer, "try", format!("\"ud\" try n={} with no address of ours (no STUN mapping: NAT {nat_kind})", &n[..8]));
+                    say(&peer, "try", format!("\"ud\" try n={} with no address of ours (no STUN mapping: NAT {nat_kind})", first8(&n)));
                     "asked without an address of ours (no STUN mapping)".into()
                 } else {
-                    say(&peer, "try", format!("\"ud\" try n={} with {} address(es)", &n[..8], offer.len()));
+                    say(&peer, "try", format!("\"ud\" try n={} with {} address(es)", first8(&n), offer.len()));
                     "asked".into()
                 };
                 s.asked = Some((n, now));
@@ -935,18 +940,18 @@ fn on_ud(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError> {
                     if offer.is_empty() && theirs.is_empty() {
                         // Neither side has an address to knock at: say so instead of a path that can only fail.
                         s.note = "refused a try: no address on either side (no STUN mapping)".into();
-                        say(&link.peer_id, "answer", format!("\"ud\" try n={}: no address on either side, answered no", &n[..8]));
+                        say(&link.peer_id, "answer", format!("\"ud\" try n={}: no address on either side, answered no", first8(&n)));
                         reply = Some(json!({"t": "ud", "op": "no", "n": n, "why": "no address"}));
                     } else {
                         new_path(&mut s, &n, theirs.clone(), hb);
                         s.note = "answered".into();
-                        say(&link.peer_id, "answer", format!("\"ud\" try n={} ({} address(es) of theirs, {} of ours): ready", &n[..8], theirs.len(), offer.len()));
+                        say(&link.peer_id, "answer", format!("\"ud\" try n={} ({} address(es) of theirs, {} of ours): ready", first8(&n), theirs.len(), offer.len()));
                         reply = Some(json!({"t": "ud", "op": "ready", "n": n, "a": offer_json(&offer)}));
                     }
                 }
                 (why, _) => {
                     let why = why.unwrap_or("no socket");
-                    say(&link.peer_id, "answer", format!("\"ud\" try n={}: answered no ({why})", &n[..8.min(n.len())]));
+                    say(&link.peer_id, "answer", format!("\"ud\" try n={}: answered no ({why})", first8(&n)));
                     reply = Some(json!({"t": "ud", "op": "no", "n": n, "why": why}));
                 }
             }
@@ -955,10 +960,10 @@ fn on_ud(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError> {
             let mut s = sh.lock().unwrap();
             if !s.asked.as_ref().is_some_and(|(x, _)| *x == n) || s.path.is_some() {
                 // An answer after READY_WAIT, or to a try of a link that has gone: not used.
-                say(&link.peer_id, "late", format!("\"ud\" ready n={} not used (late, or not ours)", &n[..8.min(n.len())]));
+                say(&link.peer_id, "late", format!("\"ud\" ready n={} not used (late, or not ours)", first8(&n)));
             }
             if s.asked.as_ref().is_some_and(|(x, _)| *x == n) && s.path.is_none() {
-                say(&link.peer_id, "ready", format!("\"ud\" ready n={}: knocking at {} address(es)", &n[..8.min(n.len())], parse_addrs(&h["a"]).len()));
+                say(&link.peer_id, "ready", format!("\"ud\" ready n={}: knocking at {} address(es)", first8(&n), parse_addrs(&h["a"]).len()));
                 s.asked = None;
                 let theirs = parse_addrs(&h["a"]);
                 let publics: BTreeSet<IpAddr> = g().lock().unwrap().nat.mapped.iter().map(|a| a.ip()).collect();
@@ -976,7 +981,7 @@ fn on_ud(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError> {
         }
         "no" => {
             let mut s = sh.lock().unwrap();
-            say(&link.peer_id, "no", format!("\"ud\" no n={}: {}", &n[..8.min(n.len())], h["why"].as_str().unwrap_or("")));
+            say(&link.peer_id, "no", format!("\"ud\" no n={}: {}", first8(&n), h["why"].as_str().unwrap_or("")));
             if s.asked.as_ref().is_some_and(|(x, _)| *x == n) {
                 s.asked = None;
                 s.fails += 1;
@@ -1069,13 +1074,37 @@ fn st_link_up(node: &Node, peer: &str) {
     }
 }
 
+/// A STUN look for another arcade under way: one for each arcade at a time, and at most PROBES in all (each takes a few
+/// threads for some seconds). Given back when dropped.
+struct Probe(String);
+const PROBES: usize = 16;
+
+impl Probe {
+    fn under_way() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+        static P: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        P.lock().unwrap()
+    }
+    fn take(peer: &str) -> Option<Probe> {
+        let mut p = Probe::under_way();
+        (p.len() < PROBES && p.insert(peer.to_string())).then(|| Probe(peer.to_string()))
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        Probe::under_way().remove(&self.0);
+    }
+}
+
 fn on_st(node: &Node, peer: &str, h: &Value) {
     match h["op"].as_str().unwrap_or("") {
         "probe" => {
             let n: String = h["n"].as_str().unwrap_or("").chars().take(24).collect();
             let list = parse_addrs(&h["a"]);
             let peer = peer.to_string();
-            std::thread::spawn(move || {
+            let Some(place) = Probe::take(&peer) else { return };
+            let _ = std::thread::Builder::new().name("stun probe".into()).spawn(move || {
+                let _place = place;
                 let ok: Vec<SocketAddr> = std::thread::scope(|sc| {
                     let hs: Vec<_> = list.iter().map(|a| (a, sc.spawn(|| stun_answers(*a)))).collect();
                     hs.into_iter().filter_map(|(a, j)| j.join().ok().filter(|x| *x).map(|_| *a)).collect()
@@ -1646,6 +1675,16 @@ mod tests {
 
     /// Two links to one arcade (one dialed, one accepted): the one that closes takes only its own share. It used to
     /// take the other's too, and the link left up then ignored every "ud" frame and never asked again.
+    #[test]
+    fn one_look_for_each_arcade_and_a_few_in_all() {
+        assert_eq!((first8("0011223344"), first8("001"), first8("ééééééééé")), ("00112233", "001", "éééééééé"));
+        let a = Probe::take("probe-test-a").unwrap();
+        assert!(Probe::take("probe-test-a").is_none(), "one at a time");
+        drop(a);
+        let all: Vec<Probe> = (0..PROBES * 2).filter_map(|i| Probe::take(&format!("probe-test-{i}"))).collect();
+        assert!(all.len() <= PROBES && Probe::take("probe-test-z").is_none());
+    }
+
     #[test]
     fn a_closed_duplicate_link_leaves_the_other_links_share() {
         let peer = "f0".repeat(32);

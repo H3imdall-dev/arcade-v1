@@ -143,9 +143,20 @@ pub fn passed_spender_of(p: &ChainParams, op: &OutPoint) -> Option<arcade_chain:
     passed(|m| m.spent.get(&(p.chain_no, *op)).copied())
 }
 
-/// Whether a passed-on transaction other than `me` already spends this coin.
-fn passed_spender(p: &ChainParams, op: &OutPoint, me: &arcade_chain::Hash256) -> bool {
-    passed(|m| m.spent.get(&(p.chain_no, *op)).is_some_and(|t| t != me))
+/// Before this arcade sends a transaction of its own that must not wait (a swap's claim or refund): what was passed on
+/// unchecked and spends the same coins is forgotten, and a pooled one that no longer checks out goes. One that does
+/// check out stays: the other side got there first.
+pub fn make_way(node: &Node, p: &ChainParams, tx: &Tx) {
+    for i in &tx.inputs {
+        if let Some(t) = passed_spender_of(p, &i.prevout).filter(|t| *t != tx.txid) {
+            forget_passed(p, &t);
+        }
+        let Some(id) = node.chain.mempool_spender(p.chain_no, &i.prevout).ok().flatten().filter(|t| *t != tx.txid) else { continue };
+        let there = node.chain.mempool_tx(p.chain_no, &id).ok().flatten().and_then(|raw| Tx::parse_with(&raw, &p.format).ok());
+        if there.is_none_or(|t| sort_as(node, p, &t, true).is_err()) {
+            let _ = node.chain.mempool_remove(p, &id);
+        }
+    }
 }
 
 /// A transaction's virtual size: witness bytes count a quarter.
@@ -462,6 +473,15 @@ fn sort_as(node: &Node, p: &ChainParams, tx: &Tx, pooled: bool) -> Result<Option
     if (!pooled && node.chain.mempool_tx(c, &tx.txid).map_err(|e| e.to_string())?.is_some()) || node.chain.tx_raw_tables(p, &tx.txid).map_err(|e| e.to_string())?.is_some() {
         return Err("known".into());
     }
+    // One whose lock time is far off (a swap's refund signed early) must not hold a coin here meanwhile. (One a block or
+    // two away is let in: this arcade may be that far behind the coin's own peers.)
+    if tx.lock_time > 0 && (tx.lock_time >= 500_000_000 || tx.lock_time > tip_of(node, p) + 3) {
+        if let Some(why) = crate::sitesvc::not_final(node, p, tx) {
+            return Err(why);
+        }
+    }
+    // Passed-on transactions that spend one of its coins too: never checked here, so they give way to one that is.
+    let mut rivals: Vec<arcade_chain::Hash256> = Vec::new();
     let mut utxos = Vec::with_capacity(tx.inputs.len());
     let mut parents = Vec::new();
     // The first input that spends a passed-on transaction's output: the whole transaction is then
@@ -469,9 +489,10 @@ fn sort_as(node: &Node, p: &ChainParams, tx: &Tx, pooled: bool) -> Result<Option
     let mut unchecked_parent: Option<usize> = None;
     for (n, i) in tx.inputs.iter().enumerate() {
         let other = node.chain.mempool_spender(c, &i.prevout).map_err(|e| e.to_string())?.is_some_and(|by| !(pooled && by == tx.txid));
-        if other || passed_spender(p, &i.prevout, &tx.txid) {
+        if other {
             return Err("spends a pooled coin twice".into());
         }
+        rivals.extend(passed_spender_of(p, &i.prevout).filter(|t| *t != tx.txid));
         let (value, script) = match node.chain.coin(p, &i.prevout).map_err(|e| e.to_string())? {
             // A mining reward can't be spent until it is mature: the coin's network refuses
             // such a spend (bad-txns-premature-spend-of-coinbase), so it must not wait here.
@@ -520,7 +541,16 @@ fn sort_as(node: &Node, p: &ChainParams, tx: &Tx, pooled: bool) -> Result<Option
     // pending payment and makes a tag claim look taken, so an unchecked one must not get in. Such
     // transactions still reach every arcade once a block confirms them, or through the coin's
     // own peers (whose nodes check every script, `pass_on`), just not from other arcades.
-    match arcade_wallet::verify::each(p, tx, &utxos).map_err(|(n, e)| format!("input {n}: {e}"))? {
+    let unchecked = arcade_wallet::verify::each(p, tx, &utxos).map_err(|(n, e)| format!("input {n}: {e}"))?;
+    if !rivals.is_empty() {
+        if unchecked.is_some() || unchecked_parent.is_some() {
+            return Err("spends a pooled coin twice".into());
+        }
+        for t in &rivals {
+            forget_passed(p, t);
+        }
+    }
+    match unchecked {
         None => Ok(unchecked_parent.map(|n| (n, arcade_wallet::verify::Refused::Unknown("its coin comes from a transaction passed on unchecked".into())))),
         some => Ok(some),
     }

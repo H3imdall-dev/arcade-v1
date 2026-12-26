@@ -192,10 +192,14 @@ pub fn serve(node: Arc<Node>, o: Opts) {
             continue;
         };
         let (node, conf) = (node.clone(), conf.clone());
-        std::thread::spawn(move || {
+        let started = std::thread::Builder::new().name("http in".into()).spawn(move || {
             let _served = served;
             handle(&node, s, &conf)
         });
+        // No thread to be had: this connection is closed, and the next one is waited for as before.
+        if started.is_err() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 

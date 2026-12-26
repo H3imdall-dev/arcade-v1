@@ -120,7 +120,7 @@ fn median_time_past(node: &Node, p: &ChainParams, height: u32) -> Option<u32> {
 
 /// Why a transaction can't go in the next block yet, as nodes judge it (IsFinalTx with BIP-113),
 /// or None when it can.
-fn not_final(node: &Node, p: &ChainParams, tx: &Tx) -> Option<String> {
+pub(crate) fn not_final(node: &Node, p: &ChainParams, tx: &Tx) -> Option<String> {
     if tx.lock_time == 0 || tx.inputs.iter().all(|i| i.sequence == u32::MAX) {
         return None;
     }
