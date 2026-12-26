@@ -1247,7 +1247,8 @@ pub static KOTIA_MAIN: ChainParams = ChainParams {
     p2sh_version: 45,
     wif_version: 173,
     bip44_coin_type: 3,
-    slip44_coin_type: 3,
+    // Kotia wallets derive at m/44'/10'/0'/0/0 (Martin 2026-12-25); 3 here until v0.1.246 (keys::tells_scheme).
+    slip44_coin_type: 10,
     protocol_version: 70013,
     // Kotia Core v2.4 (eleonoraandrea/kotiacash) lists node1, node2 and secondnode.kotia.cash;
     // node2 resolves to Cloudflare proxy addresses that carry no P2P, and node1 and secondnode
@@ -2160,7 +2161,7 @@ mod tests {
     #[test]
     fn coin_types_of_both_path_schemes() {
         let want: &[(&str, u32, u32)] = &[
-            ("peptest", 1, 1), ("pep", 3, 3434), ("doge", 3, 3), ("dogetest", 1, 1), ("dgb", 3, 20), ("dgbtest", 1, 1), ("kot", 3, 3),
+            ("peptest", 1, 1), ("pep", 3, 3434), ("doge", 3, 3), ("dogetest", 1, 1), ("dgb", 3, 20), ("dgbtest", 1, 1), ("kot", 3, 10),
             ("flop", 3, 3), ("ltc", 3, 2), ("ltctest", 1, 1), ("btc", 0, 0), ("btctest", 1, 1), ("wjk", 3, 20760), ("shic", 3, 4474),
             ("bel", 3, 762), ("lky", 3, 790), ("jkc", 3, 2013),
         ];

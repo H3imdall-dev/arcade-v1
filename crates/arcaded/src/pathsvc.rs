@@ -121,8 +121,8 @@ fn by_proofs_read(node: &Node, seed: &[u8], home: &'static ChainParams) -> Optio
     for owner in owners {
         for (coin, address, _) in crate::walletproofs::proofs_of(node, arc, &owner)? {
             let Some(p) = arcade_chain::params::by_key(&coin) else { continue };
-            if p.bip44_coin_type == p.slip44_coin_type {
-                continue; // both schemes give this coin the same keys: it tells nothing
+            if !arcade_wallet::keys::tells_scheme(p) {
+                continue; // both schemes give this coin the same keys (or did): it tells nothing
             }
             for (i, s) in [Paths::Shared, Paths::Standard].into_iter().enumerate() {
                 let hit = (0..4u32).any(|idx| {
@@ -208,7 +208,7 @@ pub fn detect(node: &Node, phrase: &str) -> Result<(Option<Paths>, Value), Strin
     // for at most DETECT_WAIT (the words are saved only after this, and a restore must answer quickly).
     let mut jobs: Vec<(usize, &'static ChainParams, String, Vec<u8>)> = Vec::new();
     let chains = std::iter::once(home).chain(arcade_chain::params::ALL_CHAINS.iter().copied().filter(|p| p.chain_no != home.chain_no));
-    for p in chains.filter(|p| coin_type(p, Paths::Shared) != coin_type(p, Paths::Standard)) {
+    for p in chains.filter(|p| arcade_wallet::keys::tells_scheme(p)) {
         if p.chain_no != home.chain_no && !readable(node, p) {
             continue;
         }

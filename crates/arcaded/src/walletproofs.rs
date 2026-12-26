@@ -98,7 +98,7 @@ fn other_scheme_proofs(node: &Node, have: &BTreeSet<(String, String)>) -> Option
         .iter()
         .filter(|(coin, address)| {
             let Some(p) = arcade_chain::params::by_key(coin) else { return false };
-            p.bip44_coin_type != p.slip44_coin_type
+            arcade_wallet::keys::tells_scheme(p)
                 && (0..4u32).any(|i| {
                     arcade_wallet::keys::tag_key(&seed[..], arcade_wallet::keys::coin_type(p, other), i)
                         .is_ok_and(|x| crate::coinsend::key_scripts(p, &x.public()).iter().any(|(a, _)| a == address))

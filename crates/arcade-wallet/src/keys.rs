@@ -290,6 +290,13 @@ pub fn coin_type(p: &ChainParams, paths: Paths) -> u32 {
     }
 }
 
+/// Whether an address used on `p` tells which scheme its account is on: the two give different keys there, and always
+/// did. Kotia's standard coin type was 3 here before v0.1.246, the shared one's, so standard accounts have coins and
+/// wallet proofs there too.
+pub fn tells_scheme(p: &ChainParams) -> bool {
+    p.bip44_coin_type != p.slip44_coin_type && p.key != "kot"
+}
+
 /// What a Standard account's stored words start with. Builds from before the standard scheme read the stored text as
 /// the words themselves; with this in front they are not 12 words, so such a build refuses the account (no keys at
 /// all) instead of deriving shared-path keys for it. Shared words are stored as they are, readable by every build.
@@ -569,7 +576,7 @@ mod tests {
         use arcade_chain::params::*;
         let seed = seed_from_phrase("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap();
         let addr = |p: &ChainParams, paths: Paths| p2pkh_address(&tag_key(&seed[..], coin_type(p, paths), 0).unwrap().public(), p.p2pkh_version);
-        for p in [&BITCOIN_MAIN, &DOGECOIN_MAIN, &PEPECOIN_TEST, &LITECOIN_TEST, &DIGIBYTE_TEST, &KOTIA_MAIN, &FLOPCOIN_MAIN] {
+        for p in [&BITCOIN_MAIN, &DOGECOIN_MAIN, &PEPECOIN_TEST, &LITECOIN_TEST, &DIGIBYTE_TEST, &FLOPCOIN_MAIN] {
             assert_eq!(addr(p, Paths::Shared), addr(p, Paths::Standard), "{}", p.key);
         }
         for p in [&LITECOIN_MAIN, &DIGIBYTE_MAIN, &PEPECOIN_MAIN, &BELLSCOIN_MAIN, &JUNKCOIN_MAIN] {
@@ -578,6 +585,11 @@ mod tests {
         assert_eq!((coin_type(&LITECOIN_MAIN, Paths::Shared), coin_type(&LITECOIN_MAIN, Paths::Standard)), (3, 2));
         // Litecoin's standard first address is the one BIP44 wallets show for these words (m/44'/2'/0'/0/0).
         assert_eq!(addr(&LITECOIN_MAIN, Paths::Standard), "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez");
+        // Kotia at m/44'/10'/0'/0/0 since v0.1.246; an address used there never says which scheme it was.
+        let kot = arcade_chain::params::by_key("kot").unwrap();
+        assert_eq!((coin_type(kot, Paths::Shared), coin_type(kot, Paths::Standard), tells_scheme(kot)), (3, 10, false));
+        assert_ne!(addr(kot, Paths::Shared), addr(kot, Paths::Standard));
+        assert!(tells_scheme(&LITECOIN_MAIN) && !tells_scheme(&DOGECOIN_MAIN));
         assert_eq!(Paths::default(), Paths::Shared);
         assert_eq!(Paths::from_id("Standard"), Some(Paths::Standard));
         assert_eq!(Paths::Shared.other(), Paths::Standard);

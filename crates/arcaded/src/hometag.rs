@@ -753,7 +753,7 @@ pub(crate) mod tests {
         // (b) proofs, none on Litecoin: refused (Litecoin's standard key isn't Dogecoin's) ...
         assert!(pay_rule(ltc, doge, "@bob", &holder, set(&[("dgb", "DGB", 3)])).unwrap_err().contains("paste their address"));
         // ... while Dogecoin and Bitcoin-like pairs sharing keys under both schemes still pay the same key.
-        assert_eq!(pay_rule(doge, &KOTIA_MAIN, "@bob", &holder, set(&[("dgb", "DGB", 3)])).unwrap(), holder);
+        assert_eq!(pay_rule(doge, &FLOPCOIN_MAIN, "@bob", &holder, set(&[("dgb", "DGB", 3)])).unwrap(), holder);
         // (c) no proofs at all: the shared scheme's same-key rule, as before.
         assert_eq!(pay_rule(ltc, doge, "@bob", &holder, Proofs::None).unwrap(), address_on(ltc, &holder).unwrap());
         assert_eq!(pay_rule(pep, doge, "@bob", &holder, Proofs::None).unwrap(), address_on(pep, &holder).unwrap());
@@ -763,10 +763,10 @@ pub(crate) mod tests {
         assert_eq!(pay_rule(peptest, &LITECOIN_TEST, "@bob", &holder, Proofs::Unreadable("no".into())).unwrap(), address_on(peptest, &holder).unwrap());
         // The owner's own choice counts even where the chains share keys (test chains: #193 review M1), but only when
         // the set proves the chosen address.
-        let chose = |pay: &str| Proofs::Set { arc_chain: 999, owner: "aOwner".into(), set: vec![("kot".into(), "KSeg".into(), 4)], pay: vec![("kot".into(), pay.into())] };
-        assert_eq!(pay_rule(&KOTIA_MAIN, doge, "@bob", &holder, chose("KSeg")).unwrap(), "KSeg");
-        assert_eq!(identity_on(&KOTIA_MAIN, doge, &holder, &chose("KSeg")), Some(("KSeg".to_string(), true)));
-        assert_eq!(pay_rule(&KOTIA_MAIN, doge, "@bob", &holder, chose("KNotProven")).unwrap(), address_on(&KOTIA_MAIN, &holder).unwrap());
+        let chose = |pay: &str| Proofs::Set { arc_chain: 999, owner: "aOwner".into(), set: vec![("flop".into(), "KSeg".into(), 4)], pay: vec![("flop".into(), pay.into())] };
+        assert_eq!(pay_rule(&FLOPCOIN_MAIN, doge, "@bob", &holder, chose("KSeg")).unwrap(), "KSeg");
+        assert_eq!(identity_on(&FLOPCOIN_MAIN, doge, &holder, &chose("KSeg")), Some(("KSeg".to_string(), true)));
+        assert_eq!(pay_rule(&FLOPCOIN_MAIN, doge, "@bob", &holder, chose("KNotProven")).unwrap(), address_on(&FLOPCOIN_MAIN, &holder).unwrap());
         // ARCADE itself: the proofs' owner.
         let on_arc = Proofs::Set { arc_chain: peptest.chain_no, owner: "aOwner".into(), set: vec![("ltc".into(), "L".into(), 1)], pay: vec![] };
         assert_eq!(pay_rule(peptest, doge, "@bob", &holder, on_arc).unwrap(), "aOwner");
@@ -896,8 +896,8 @@ pub(crate) mod tests {
         use arcade_chain::params::*;
         let (t, [ltc, _, _, doge]) = people();
         let (node, p) = (&t.node, t.p);
-        let (ltct, dgbt, kot) = (&LITECOIN_TEST, &DIGIBYTE_TEST, &KOTIA_MAIN);
-        assert!(same_keys(p, ltct) && same_keys(p, dgbt) && same_keys(doge, kot) && !same_keys(doge, ltc));
+        let (ltct, dgbt, flop) = (&LITECOIN_TEST, &DIGIBYTE_TEST, &FLOPCOIN_MAIN);
+        assert!(same_keys(p, ltct) && same_keys(p, dgbt) && same_keys(doge, flop) && !same_keys(doge, &KOTIA_MAIN) && !same_keys(doge, ltc));
         // The holder: @old on the home chain, proofs published with their profile. The set names an imported
         // Litecoin-testnet wallet (another key, proven later than everything else) beside their own addresses.
         let me = base58check(p.p2pkh_version, &[7; 20]);
@@ -917,14 +917,14 @@ pub(crate) mod tests {
         }
         // The imported wallet is still theirs (whoever proved an address is its person); it just isn't where they're paid.
         assert_eq!(person_home(node, ltct, &imported).as_deref(), Some(me.as_str()));
-        // The rule itself, between mainnet chains sharing keys under both schemes (Dogecoin beside Kotia), and when the
+        // The rule itself, between mainnet chains sharing keys under both schemes (Dogecoin beside Flopcoin), and when the
         // coin is the chain the proofs are on: the same key, never the proofs' pick.
         let holder = base58check(doge.p2pkh_version, &[5; 20]);
-        let set = |v: &[(&str, String, u64)]| Proofs::Set { arc_chain: kot.chain_no, owner: "aOwner".into(), set: v.iter().map(|(c, a, h)| (c.to_string(), a.clone(), *h)).collect(), pay: vec![] };
-        let other = base58check(kot.p2pkh_version, &[33; 20]);
-        let same = address_on(kot, &holder).unwrap();
-        assert_eq!(pay_rule(kot, doge, "@bob", &holder, set(&[("kot", other.clone(), 9)])).unwrap(), same);
-        assert_eq!(identity_on(kot, doge, &holder, &set(&[("kot", other.clone(), 9)])), Some((same, false)));
+        let set = |v: &[(&str, String, u64)]| Proofs::Set { arc_chain: flop.chain_no, owner: "aOwner".into(), set: v.iter().map(|(c, a, h)| (c.to_string(), a.clone(), *h)).collect(), pay: vec![] };
+        let other = base58check(flop.p2pkh_version, &[33; 20]);
+        let same = address_on(flop, &holder).unwrap();
+        assert_eq!(pay_rule(flop, doge, "@bob", &holder, set(&[("flop", other.clone(), 9)])).unwrap(), same);
+        assert_eq!(identity_on(flop, doge, &holder, &set(&[("flop", other.clone(), 9)])), Some((same, false)));
         // Where v0.1.212 paid the same key and the keys can now differ (Dogecoin's holder paid in Litecoin: one coin type
         // under the shared scheme, two under the standard one), the proofs decide, and a shared holder's set names
         // that same key: still paid there, though an imported Litecoin wallet was proven later.

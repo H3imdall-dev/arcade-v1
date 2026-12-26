@@ -27,10 +27,14 @@ SegWit) and `m/86'` (Taproot); multisig vaults `m/48'/<coin>'/<vault>'/<type>'` 
 | Junkcoin (jkc) | 3 | 2013 |
 | Shibacoin (shic) | 3 | 4474 |
 | Wojakcoin (wjk) | 3 | 20760 |
-| Kotia (kot) | 3 | 3 |
+| Kotia (kot) | 3 | 10 |
 | Flopcoin (flop) | 3 | 3 |
 | ARCADE | 3 | 3 |
 | every test chain and regtest | 1 | 1 |
+
+Kotia's standard coin type is 10 since v0.1.246 (it was 3 here before, which other Kotia wallets don't use). Coins a
+standard account has at the old address are found by `wallet.other_paths` and moved with `wallet.other_paths_move`; an
+address used on Kotia never tells which scheme an account is on.
 
 Both numbers are in `ChainParams` (`bip44_coin_type` shared, `slip44_coin_type` standard).
 
