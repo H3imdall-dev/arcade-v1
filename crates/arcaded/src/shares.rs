@@ -753,7 +753,7 @@ fn ask_with(node: &Node, addr: &str, q: Value, dial: Duration) -> Result<(Value,
                 }
                 let mut raw = Vec::new();
                 std::io::Read::read_to_end(&mut std::io::Read::take(flate2::read::ZlibDecoder::new(&big[..]), 64 << 20), &mut raw).map_err(|e| e.to_string())?;
-                return Ok((serde_json::from_slice(&raw).map_err(|e| e.to_string())?, Vec::new()));
+                return Ok((crate::jsonroom::read(&raw, ANSWER_ROOM)?, Vec::new()));
             }
             return Ok((f.head["result"].clone(), f.blob));
         }
@@ -1785,6 +1785,9 @@ pub fn tick(link: &mut Link) -> Result<(), LinkError> {
     Ok(())
 }
 
+/// The memory an answer from another arcade may take once read (crate::jsonroom): its text may be 64 MB.
+const ANSWER_ROOM: usize = 512 << 20;
+
 /// An answer (sh a) on a link: hand it to whoever waits for it.
 pub fn on_answer(peer: &str, f: &Frame) {
     let Some(id) = f.head["id"].as_u64() else { return };
@@ -1805,7 +1808,7 @@ pub fn on_answer(peer: &str, f: &Frame) {
                 let mut raw = Vec::new();
                 std::io::Read::read_to_end(&mut std::io::Read::take(flate2::read::ZlibDecoder::new(&w.3[..]), 64 << 20), &mut raw)
                     .map_err(|e| e.to_string())
-                    .and_then(|_| serde_json::from_slice(&raw).map_err(|e| e.to_string()))
+                    .and_then(|_| crate::jsonroom::read(&raw, ANSWER_ROOM))
             })
         }
     } else {
