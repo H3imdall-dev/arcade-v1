@@ -1291,14 +1291,14 @@
   // The page of each list you were last on (per chain): going up to a list from a detail page
   // (its section button or its crumb) opens that page, not the first one.
   const LAST = {};
-  const here = () => ({ chain: chain?.key, page, arg, insType, y: window.scrollY });
+  const here = () => ({ chain: chain?.key, page, arg, insType, y: scroller("explorer").scrollTop });
   function remember() { if (chain) { HIST.push(here()); if (HIST.length > 200) HIST.shift(); } }
   function go(p, a = null, keep = true) {
     if (a === null && DETAIL_PARENT[page] && chain && LAST[`${chain.key}|${p}`] != null) a = LAST[`${chain.key}|${p}`];
     if (keep) remember();
     page = p; arg = a;
     if (chain && !DETAIL_PARENT[p]) LAST[`${chain.key}|${p}`] = a;
-    render(); window.scrollTo({ top: 0 });
+    render(); scroller("explorer").scrollTop = 0;
   }
   async function back() {
     const s = HIST.pop();
@@ -1306,7 +1306,9 @@
     // Opened from another tab: back to that tab.
     if (s.tab) {
       const b = document.querySelector(`nav button[data-tab="${s.tab}"]`);
-      if (b) { b.click(); window.scrollTo({ top: s.y || 0 }); }
+      if (b) { b.click(); scroller(s.tab).scrollTop = s.y || 0; }
+      // The browser layout's wallet is a panel beside this page: the page before this one comes back as well.
+      if (s.tab === "wallet" && document.documentElement.classList.contains("rs")) window.arcadeLayout?.back();
       return;
     }
     if (s.chain && chain && s.chain !== chain.key) {
@@ -1315,12 +1317,14 @@
     }
     page = s.page; arg = s.arg; insType = s.insType; oldKey = "";
     await render();
-    window.scrollTo({ top: s.y || 0 });
+    scroller("explorer").scrollTop = s.y || 0;
   }
   const backBar = () => HIST.length ? h("div", { class: "x-back" }, h("button", { class: "pg", onclick: back, title: "Back to the page you were on (Alt+←)" }, "← Back")) : "";
   // Alt+Left and the mouse's back button go back too, while the Explorer is open.
-  document.addEventListener("keydown", (ev) => { if (ev.altKey && ev.key === "ArrowLeft" && $("explorer").classList.contains("on")) { ev.preventDefault(); back(); } });
-  document.addEventListener("mouseup", (ev) => { if (ev.button === 3 && $("explorer").classList.contains("on")) { ev.preventDefault(); back(); } });
+  // (In the browser layout: only when it is the tab in use, and there is somewhere to go back to.)
+  const inUse = () => { const r = document.documentElement; return $("explorer").classList.contains("on") && (!r.classList.contains("rs") || (HIST.length > 0 && r.dataset.rsUse === "explorer")); };
+  document.addEventListener("keydown", (ev) => { if (ev.altKey && ev.key === "ArrowLeft" && inUse()) { ev.preventDefault(); back(); } });
+  document.addEventListener("mouseup", (ev) => { if (ev.button === 3 && inUse()) { ev.preventDefault(); back(); } });
 
   $("x-q").addEventListener("keydown", async (ev) => {
     if (ev.key !== "Enter") return;

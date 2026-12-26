@@ -52,7 +52,7 @@
     { id: "browse", ic: "⛓", name: "Web3", d: "Sites and apps on every chain, by name", w3: true },
     { id: "inscribe", ic: "✎", name: "Inscribe", d: "Inscribe files, text, collections and mints" },
     { id: "chains", ic: "⛁", name: "Chains & Coins", d: "Install chains, indexes and coins; what's synced" },
-    { id: "explorer", ic: "⌕", name: "Explorer", d: "Blocks, transactions, inscriptions, names, @tags" },
+    { id: "explorer", ic: "◎", name: "Explorer", d: "Blocks, transactions, inscriptions, names, @tags" },
     { id: "messages", ic: "✉", name: "Messages", d: "Private messages on the home chain" },
     { id: "people", ic: "☺", name: "People", d: "Your profile, who you follow, A://" },
     { id: "apps", ic: "▦", name: "Apps", d: "Installed apps and the App Store" },
@@ -68,14 +68,16 @@
   // What V1 marks on a screen's button: an unread count (.badge), or a dot (.nav-dot); null when nothing.
   const dotOf = (id) => { const b = navBtn(id); const n = b?.querySelector(".badge")?.textContent; return n ? n : b?.querySelector(".nav-dot") ? "" : null; };
   let dev = ls.get("dev", false);
-  const shownScreens = () => SCREENS.filter((s) => !s.drawer && (dev || !s.dev));
+  const can = (id) => typeof tabShown !== "function" || tabShown(id);   // (Inscribe isn't offered on a chain that can't take it)
+  const shownScreens = () => SCREENS.filter((s) => !s.drawer && (dev || !s.dev) && can(s.id));
 
   // ---------- state ----------
   // tabs: {k:"start", u} (a new tab page), {k:"scr", id} (a V1 screen), {k:"w3g"} (where the Web3 tabs sit).
   // focus: the tab in use ({k:"start", u}, {k:"scr", id} or {k:"w3"}). split: up to four panes, each a ref like focus
   // or {k:"frame", src, label}; pf is the pane in use, cols/rows their sizes.
+  // The first time it is Home: a new arcade's first steps and notices are there.
   let st = ls.get("state", null);
-  if (!st || !Array.isArray(st.tabs)) st = { tabs: [{ k: "start", u: 1 }], focus: { k: "start", u: 1 }, split: null, pf: 0, cols: [1, 1], rows: [1, 1] };
+  if (!st || !Array.isArray(st.tabs)) st = { tabs: [{ k: "scr", id: "home" }], focus: { k: "scr", id: "home" }, split: null, pf: 0, cols: [1, 1], rows: [1, 1] };
   st.tabs = st.tabs.filter((t) => t && (t.k === "start" || t.k === "w3g" || (t.k === "scr" && SC[t.id] && !SC[t.id].drawer)));
   if (!st.tabs.length) st.tabs = [{ k: "start", u: 1 }];
   if (Array.isArray(st.split)) { st.split = st.split.filter((r) => r && r.k !== "frame"); if (st.split.length < 2) st.split = null; } else st.split = null;
@@ -96,14 +98,15 @@
   // ---------- the frame ----------
   const chainsel = document.querySelector("body > header .chainsel");
   const conn = byId("conn");
-  const netTest = R.dataset.net !== "main";
+  const title0 = document.title;
   const frame = el("div", { id: "rs-frame" },
     el("div", { id: "rs-strip" },
       el("img", { id: "rs-logo", src: "rs-logo.png", alt: "", title: "Arcade V1", draggable: "false" }),
       el("div", { id: "rs-tabs", role: "tablist" }),
       el("button", { id: "rs-newtab", class: "rs-icon", title: "New tab (Ctrl+T)", onclick: () => newStart() }, "＋"),
       el("div", { id: "rs-dragspace" }),
-      el("span", { id: "rs-net", class: netTest ? "" : "main", title: netTest ? "This arcade runs the ARCADE testnet: its coins are test coins" : "Mainnet: real coins" }, netTest ? "TESTNET" : "MAINNET")),
+      el("span", { class: "rs-net test", title: "This arcade runs the ARCADE testnet: its coins are test coins" }, "TESTNET"),
+      el("span", { class: "rs-net main", title: "Mainnet: real coins" }, "MAINNET")),
     el("div", { id: "rs-bar" },
       el("button", { id: "rs-back", class: "rs-icon", title: "Back (Alt+Left)", onclick: () => nav("back") }, "←"),
       el("button", { id: "rs-fwd", class: "rs-icon", title: "Forward (Alt+Right)", onclick: () => nav("fwd") }, "→"),
@@ -112,8 +115,8 @@
       el("span", { id: "rs-chainslot" }),
       el("form", { id: "rs-addr", onsubmit: (e) => { e.preventDefault(); hideSug(); goAddr(byId("rs-url").value); } },
         el("span", { id: "rs-lock" }),
-        el("input", { id: "rs-url", spellcheck: "false", autocomplete: "off", placeholder: "Type a name (frog.doge, doge/frog.doge), an inscription, doge/#12345, a block, $tick, @tag, or a screen" })),
-      el("button", { id: "rs-info", class: "rs-icon", title: "The page's details", onclick: () => byId("b-side")?.click() }, "ⓘ"),
+        el("input", { id: "rs-url", translate: "no", spellcheck: "false", autocomplete: "off", placeholder: "Type a name (frog.doge, doge/frog.doge), an inscription, doge/#12345, a block, $tick, @tag, or a screen" })),
+      el("button", { id: "rs-info", class: "rs-icon", title: "The page's details", onclick: () => { const b = byId("b-body"); if (b && b.clientWidth <= 860) b.classList.toggle("rs-info"); else byId("b-side")?.click(); } }, "ⓘ"),
       el("button", { id: "rs-pop", class: "rs-icon", title: "Open the page in its own window", onclick: () => byId("b-win")?.click() }, "↗"),
       el("button", { id: "rs-star", class: "rs-icon", title: "Bookmark (Ctrl+D)", onclick: () => star() }, "☆"),
       el("button", { id: "rs-splitbtn", class: "rs-icon", title: "Split view: screens side by side (Ctrl+\\)", onclick: (e) => splitMenu(e.currentTarget) }, "◫"),
@@ -155,14 +158,25 @@
   const w3tabs = () => [...document.querySelectorAll("#b-tabs .b-tab")];
   const w3label = (t) => (t.querySelector(".b-tab-go")?.textContent || "Home").trim();
   const w3built = () => !!byId("b-tabs");
+  // An address opened from a new tab page gets a Web3 tab of its own, in that page's place; so does one with `inNew`. A
+  // Web3 tab still at Home is used first, unless it is private.
   function openWeb3(addr, inNew) {
     if (!window.arcadeBrowse) return toast("The Web3 screen isn't ready yet");
-    placeW3();
-    const cur = byId("b-q")?.value || "";
-    if (inNew && w3built() && cur && cur !== "home") document.querySelector("#b-tabs .b-tab-new")?.click();
-    if (addr) window.arcadeBrowse.go(addr); else navBtn("browse").click();
+    const on = w3tabs().find((w) => w.classList.contains("on")), at = byId("b-q")?.value || "";
+    const empty = !on || (!on.classList.contains("priv") && (!at || at === "home"));
+    const fresh = addr && !empty && (inNew || st.focus.k === "start");
+    takeStart();
+    if (fresh) window.arcadeBrowse.newTab(false, addr); else if (addr) window.arcadeBrowse.go(addr); else navBtn("browse").click();
   }
-  function newPrivate() { if (!window.arcadeBrowse?.newTab) return; placeW3(); window.arcadeBrowse.newTab(true); }
+  // Web3 comes up from a new tab page: it takes that page's place, in the strip and in its pane.
+  function takeStart() {
+    const f = st.focus, i = f.k === "start" ? st.tabs.findIndex((t) => same(t, f)) : -1;
+    if (i < 0 || !st.tabs.some((t) => t.k === "w3g")) return placeW3();
+    const p = st.split ? st.split.findIndex((r) => same(r, f)) : -1;
+    if (p >= 0 && !st.split.some((r) => r.k === "w3")) st.split[p] = { k: "w3" };
+    closeTab(i, true);
+  }
+  function newPrivate() { if (!window.arcadeBrowse?.newTab) return; takeStart(); window.arcadeBrowse.newTab(true); }
   // The Web3 tabs' place in the strip: where the new tab page was, else after the tab in use.
   function placeW3() {
     if (st.tabs.some((t) => t.k === "w3g")) return;
@@ -175,6 +189,7 @@
   function openScreen(id, opts = {}) {
     const s = SC[id];
     if (!s) return;
+    if (!can(id)) return toast(nameOf(id) + " isn't there for the chain picked");
     if (s.drawer) return toggleDrawer(true);
     if (s.w3) return openWeb3("", false);
     if (!st.tabs.some((t) => t.k === "scr" && t.id === id)) {
@@ -199,6 +214,20 @@
     }
     save();
     render();
+    settle();
+  }
+  // V1 always has one screen on, and that one acts (Messages marks what it shows as read, the Explorer takes Alt+Left).
+  // When a new tab page or a pinned page is in use and that screen isn't in sight, V1 is put on Home, unseen.
+  function settle() {
+    if (st.focus.k === "start" || st.focus.k === "frame") {
+      const id = onNow();
+      if (id !== "home" && !byId(id)?.classList.contains("rs-shown")) { quiet = true; navBtn("home")?.click(); quiet = false; }
+    }
+    // The screen in use takes PageDown and the arrows, as V1's page did.
+    setTimeout(() => {
+      const e = st.focus.k === "scr" ? byId(st.focus.id) : st.focus.k === "start" ? start : null;
+      if (e && document.activeElement === document.body) { e.tabIndex = -1; e.focus({ preventScroll: true }); }
+    }, 0);
   }
   function useRef(ref) {
     if (ref.k === "start") setFocus(ref);
@@ -236,11 +265,11 @@
     if (!t) return;
     const wasFocus = same(refOfTab(t), st.focus);
     st.tabs.splice(i, 1);
+    if (!st.tabs.length) st.tabs.push({ k: "start", u: Date.now() });
     if (st.split) {
       st.split = st.split.filter((r) => !same(r, refOfTab(t)));
       if (st.split.length < 2) unsplit();
     }
-    if (!st.tabs.length) st.tabs.push({ k: "start", u: Date.now() });
     if (quiet) { save(); return; }
     if (wasFocus) useRef(refOfTab(st.tabs[Math.min(i, st.tabs.length - 1)]));
     else { save(); render(); }
@@ -251,6 +280,12 @@
     // The last Web3 tab: V1 keeps one (back at Home); here the Web3 tabs leave the strip.
     t.querySelector(".b-tab-x")?.click();
     closeTab(st.tabs.findIndex((x) => x.k === "w3g"));
+  }
+
+  // Every Web3 tab closed for good (a private one too), all but `keep`.
+  function closeWeb3(keep) {
+    const k = keep ? w3tabs().indexOf(keep) : -1;
+    for (let i = w3tabs().length - 1; i >= 0; i--) if (i !== k) w3tabs()[i]?.querySelector(".b-tab-x")?.click();
   }
 
   function nav(what) {
@@ -264,7 +299,7 @@
       const open = r.k === "w3" ? st.tabs.some((t) => t.k === "w3g") : r.k === "frame" ? !!st.split?.some((x) => same(x, r)) : st.tabs.some((t) => same(t, r));
       if (!open) continue;
       to.push(st.focus);
-      st.focus = r; save();
+      hist.lock = true; setFocus(r); hist.lock = false;
       if (r.k === "scr") { const b = navBtn(r.id); if (b.classList.contains("on")) render(); else { hist.lock = true; b.click(); hist.lock = false; } }
       else if (r.k === "w3") { const b = navBtn("browse"); if (b.classList.contains("on")) render(); else { hist.lock = true; b.click(); hist.lock = false; } }
       else render();
@@ -276,7 +311,7 @@
   function screenFor(q) {
     const s = q.trim().toLowerCase().replace(/^(arcade|web3):\/\/?/, "").replace(/\/$/, "");
     if (!s) return null;
-    return SCREENS.find((x) => x.id === s || nameOf(x.id).toLowerCase() === s || x.name.toLowerCase() === s) || null;
+    return SCREENS.find((x) => can(x.id) && (x.id === s || nameOf(x.id).toLowerCase() === s || x.name.toLowerCase() === s)) || null;
   }
   function goAddr(q) {
     q = (q || "").trim();
@@ -293,19 +328,20 @@
   document.body.append(sug);
   let sugSel = -1;
   function hideSug() { sug.hidden = true; sugSel = -1; }
+  const pick = (fn) => (e) => { e.preventDefault(); const typed = url.value.trim(); hideSug(); url.blur(); fn(typed); };
   function showSug() {
     const q = byId("rs-url").value.trim().toLowerCase().replace(/^(arcade|web3):\/\/?/, "");
     const items = [];
     const marks = webMarks();
     if (q) {
-      for (const s of SCREENS) if (s.id.includes(q) || nameOf(s.id).toLowerCase().includes(q) || s.name.toLowerCase().includes(q))
-        items.push(el("button", { "data-go": "arcade://" + s.id, onmousedown: (e) => { e.preventDefault(); hideSug(); openScreen(s.id); } }, el("span", { class: "rs-ic" }, s.ic), nameOf(s.id), el("small", {}, "arcade://" + s.id)));
+      for (const s of SCREENS) if (can(s.id) && (s.id.includes(q) || nameOf(s.id).toLowerCase().includes(q) || s.name.toLowerCase().includes(q)))
+        items.push(el("button", { "data-go": "arcade://" + s.id, onmousedown: pick(() => openScreen(s.id)) }, el("span", { class: "rs-ic" }, s.ic), nameOf(s.id), el("small", {}, "arcade://" + s.id)));
       for (const m of marks.filter((m) => shownAddr(m).toLowerCase().includes(q) || m.toLowerCase().includes(q)).slice(0, 6))
-        items.push(el("button", { class: "w3", onmousedown: (e) => { e.preventDefault(); hideSug(); openWeb3(m); } }, el("span", { class: "rs-ic" }, "⛓"), shownAddr(m), el("small", {}, "bookmark")));
+        items.push(el("button", { class: "w3", onmousedown: pick(() => openWeb3(m)) }, el("span", { class: "rs-ic" }, "⛓"), shownAddr(m), el("small", {}, "bookmark")));
       for (const m of webSeen().filter((m) => !marks.includes(m) && shownAddr(m).toLowerCase().includes(q)).slice(0, 5))
-        items.push(el("button", { class: "w3", onmousedown: (e) => { e.preventDefault(); hideSug(); openWeb3(m); } }, el("span", { class: "rs-ic" }, "⛓"), shownAddr(m), el("small", {}, "visited")));
+        items.push(el("button", { class: "w3", onmousedown: pick(() => openWeb3(m)) }, el("span", { class: "rs-ic" }, "⛓"), shownAddr(m), el("small", {}, "visited")));
       if (/[.:/]/.test(q) || /^[@$#]./.test(q) || /^\d+$/.test(q) || /^[0-9a-z]{25,}$/i.test(q))
-        items.unshift(el("button", { class: "w3", onmousedown: (e) => { e.preventDefault(); hideSug(); openWeb3(byId("rs-url").value.trim()); } }, el("span", { class: "rs-ic" }, "⛓"), "Open " + byId("rs-url").value.trim(), el("small", {}, "Web3")));
+        items.unshift(el("button", { class: "w3", onmousedown: pick((q) => openWeb3(q)) }, el("span", { class: "rs-ic" }, "⛓"), "Open " + byId("rs-url").value.trim(), el("small", {}, "Web3")));
     }
     if (!items.length) return hideSug();
     const r = byId("rs-addr").getBoundingClientRect();
@@ -319,7 +355,7 @@
   url.addEventListener("blur", () => setTimeout(hideSug, 120));
   url.addEventListener("keydown", (e) => {
     const bs = [...sug.querySelectorAll("button")];
-    if (e.key === "Escape") { hideSug(); paintAddr(); url.blur(); return; }
+    if (e.key === "Escape") { hideSug(); url.blur(); paintAddr(); return; }
     if (sug.hidden || !bs.length) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
@@ -336,19 +372,19 @@
   let pins = ls.get("pins", ["inscribe", "chains", "explorer"]).filter((p) => SC[p]);
   function star() {
     const f = st.focus;
-    startFor = null;
     if (f.k === "w3") { byId("b-mark")?.click(); setTimeout(render, 50); return; }
-    if (f.k === "scr") {
-      pins = pins.includes(f.id) ? pins.filter((p) => p !== f.id) : [...pins, f.id];
-      ls.set("pins", pins);
-      toast(pins.includes(f.id) ? nameOf(f.id) + " pinned to the bookmarks bar" : nameOf(f.id) + " unpinned");
-      render();
-    }
+    if (f.k === "scr") togglePin(f.id);
+  }
+  function togglePin(id) {
+    pins = pins.includes(id) ? pins.filter((p) => p !== id) : [...pins, id];
+    ls.set("pins", pins);
+    toast(pins.includes(id) ? nameOf(id) + " pinned to the bookmarks bar" : nameOf(id) + " unpinned");
+    render();
   }
   function paintFav() {
     const fav = byId("rs-fav");
     const marks = webMarks();
-    const kids = pins.map((p) => el("button", { title: SC[p].d, onclick: () => openScreen(p, { replaceStart: false }) }, el("span", { class: "rs-ic" }, SC[p].ic), nameOf(p)));
+    const kids = pins.filter(can).map((p) => el("button", { title: SC[p].d, onclick: () => openScreen(p, { replaceStart: false }) }, el("span", { class: "rs-ic" }, SC[p].ic), nameOf(p)));
     if (pins.length && marks.length) kids.push(el("span", { class: "sep" }));
     for (const m of marks.slice(0, 30)) kids.push(el("button", { class: "w3", title: m, onclick: () => openWeb3(m, true) }, el("span", { class: "rs-ic" }, "⛓"), shownAddr(m)));
     if (!kids.length) kids.push(el("span", { class: "empty" }, "Pin a screen or bookmark a Web3 site with ☆ and it shows here"));
@@ -406,16 +442,19 @@
     st.rows = [1, 1];
     st.pf = st.split.length - 1;
     if (ref.k === "scr" && !st.tabs.some((t) => same(t, ref))) st.tabs.push(ref);
-    if (ref.k === "w3") placeW3();
+    if (ref.k === "w3" && !st.tabs.some((t) => t.k === "w3g")) st.tabs.push({ k: "w3g" });
     useRef(ref);
   }
   function unsplit(keep) {
     if (!st.split) return;
-    const k = keep || st.split[st.pf] || st.focus;
+    // (A pinned page is only ever beside others: alone, its Web3 tab is used, or the first tab.)
+    const alone = () => (st.tabs.some((t) => t.k === "w3g") ? { k: "w3" } : refOfTab(st.tabs[0]));
+    const k = keep && keep.k === "frame" ? alone() : keep;
     st.split = null; st.pf = 0;
+    if (!k && st.focus.k === "frame") st.focus = alone();
     R.classList.remove("split");
     save();
-    if (keep) useRef(k);
+    if (k) useRef(k);
   }
   function closePane(i) {
     if (!st.split) return;
@@ -462,13 +501,14 @@
   function mainMenu(a) {
     pop(a, [
       mi("＋", "New tab", () => newStart(), { kbd: "Ctrl+T" }),
-      mi("⛓", "New Web3 tab", () => openWeb3("", true)),
-      mi("🕶", "New private Web3 tab", () => newPrivate(), { kbd: "Ctrl+Shift+N" }),
-      mi("☰", "Web3: history, bookmarks, what you can type…", () => { if (!w3built()) openWeb3(""); setTimeout(() => byId("b-menu")?.click(), 60); }),
+      mi("⛓", "New Web3 tab", () => { takeStart(); window.arcadeBrowse?.newTab(false); }),
+      mi("◑", "New private Web3 tab", () => newPrivate(), { kbd: "Ctrl+Shift+N" }),
+      mi("☰", "Web3: history, bookmarks, what you can type…", () => { if (!w3built()) openWeb3(""); else if (st.focus.k !== "w3") useRef({ k: "w3" }); setTimeout(() => { const m = byId("b-menu-box"); if (m) m.hidden = true; byId("b-menu")?.click(); }, 60); }),
+      ...(innerWidth <= 830 ? [mi("☆", "Bookmark this one", () => star()), mi("→", "Forward", () => nav("fwd")), st.focus.k === "w3" ? mi("↗", "Open the page in its own window", () => byId("b-win")?.click()) : null] : []),
       el("hr"),
       el("div", { class: "lab" }, "Screens"),
       ...shownScreens().filter((s) => !s.w3).map((s) => mi(s.ic, nameOf(s.id) + (dotOf(s.id) != null ? " (" + (dotOf(s.id) || "new") + ")" : ""), () => openScreen(s.id, { replaceStart: false }))),
-      mi("◈", nameOf("wallet"), () => toggleDrawer(true)),
+      mi("◈", nameOf("wallet") + (dotOf("wallet") != null ? " (" + (dotOf("wallet") || "new") + ")" : ""), () => toggleDrawer(true)),
       el("hr"),
       mi("◫", "Split view…", () => splitMenu(a), { kbd: "Ctrl+\\" }),
       mi("★", "Bookmarks bar", () => { ls.set("favbar", !ls.get("favbar", true)); render(); }, { ck: ls.get("favbar", true) }),
@@ -490,15 +530,15 @@
     if (st.split) items.push(mi("▭", "One screen again", () => unsplit(st.split[st.pf])));
     pop(a, items);
   }
-  function tabMenu(e, t, i) {
+  function tabMenu(e, t, i, w) {
     e.preventDefault();
     const ref = refOfTab(t);
     const a = { getBoundingClientRect: () => ({ right: e.clientX + 250, bottom: e.clientY, left: e.clientX }) };
     pop(a, [
       ref.k !== "start" ? mi("◫", "Show beside the others", () => splitAdd(ref), { disabled: !!st.split?.some((x) => same(x, ref)) }) : null,
-      ref.k === "scr" ? mi("★", pins.includes(ref.id) ? "Unpin from the bookmarks bar" : "Pin to the bookmarks bar", () => { st.focus = ref; star(); }) : null,
-      mi("✕", "Close", () => (t.k === "w3g" ? closeTab(i) : closeTab(i))),
-      mi("✕", "Close the others", () => { st.tabs = st.tabs.filter((x) => x === t); if (st.split) unsplit(); useRef(ref); }),
+      ref.k === "scr" ? mi("★", pins.includes(ref.id) ? "Unpin from the bookmarks bar" : "Pin to the bookmarks bar", () => togglePin(ref.id)) : null,
+      mi("✕", "Close", () => (w ? closeW3(w) : closeTab(i))),
+      mi("✕", "Close the others", () => { closeWeb3(w); st.tabs = st.tabs.filter((x) => x === t); if (st.split) unsplit(); useRef(ref); }),
     ]);
   }
 
@@ -515,10 +555,10 @@
         }
         for (const w of ws) {
           const on = st.focus.k === "w3" && w.classList.contains("on");
-          kids.push(tabEl({ cls: "w3" + (w.classList.contains("priv") ? " priv" : ""), ic: w.classList.contains("priv") ? "🕶" : "⛓", label: w3label(w).replace(/^🕶\s*/, ""),
+          kids.push(tabEl({ cls: "w3" + (w.classList.contains("priv") ? " priv" : ""), ic: w.classList.contains("priv") ? "◑" : "⛓", label: w3label(w).replace(/^🕶\s*/, ""),
             title: w.querySelector(".b-tab-go")?.title, on, split: inSplit({ k: "w3" }) && w.classList.contains("on"),
             go: () => { useRef({ k: "w3" }); if (!w.classList.contains("on")) w.querySelector(".b-tab-go")?.click(); },
-            x: () => closeW3(w), menu: (e) => tabMenu(e, t, i) }));
+            x: () => closeW3(w), menu: (e) => tabMenu(e, t, i, w) }));
         }
         return;
       }
@@ -548,9 +588,9 @@
     R.classList.toggle("w3", w3);
     if (document.activeElement !== url) url.value = f.k === "w3" ? (byId("b-q")?.value || "") : f.k === "scr" ? "arcade://" + f.id : f.k === "frame" ? f.label : "";
     if (w3) {
-      const tr = byId("b-trust");
+      const tr = f.k === "w3" ? byId("b-trust") : null;   // (the light is the page's in Web3, not a pinned one's)
       const cls = tr ? (tr.className.match(/\b(green|yellow|red|grey)\b/) || [])[1] || "" : "";
-      lock.className = "w3"; lock.title = tr?.title || "";
+      lock.className = "w3"; lock.title = f.k === "frame" ? "A pinned page: what was checked of it is said in its Web3 tab" : tr?.title || "";
       lock.replaceChildren(...[tr && (tr.textContent || cls) ? el("span", { class: "tr " + cls }) : null, document.createTextNode(f.k === "frame" ? "⛓ pinned" : "⛓ web3")].filter(Boolean));
     } else if (f.k === "scr") { lock.className = "arc"; lock.title = "One of this arcade's own screens"; lock.replaceChildren(document.createTextNode(SC[f.id].ic + " arcade")); }
     else { lock.className = ""; lock.title = ""; lock.replaceChildren(document.createTextNode("✦")); }
@@ -563,6 +603,8 @@
     else if (f.k === "scr") { s.disabled = false; const on = pins.includes(f.id); s.textContent = on ? "★" : "☆"; s.classList.toggle("on", on); s.title = on ? "Unpin from the bookmarks bar" : "Pin to the bookmarks bar"; }
     else { s.disabled = true; s.textContent = "☆"; s.classList.remove("on"); }
     byId("rs-wallet").classList.toggle("on", drawer);
+    byId("rs-wallet").classList.toggle("mark", dotOf("wallet") != null);
+    byId("rs-menubtn").classList.toggle("mark", shownScreens().some((x) => dotOf(x.id) != null && !st.tabs.some((t) => t.k === "scr" && t.id === x.id)));
     byId("rs-splitbtn").classList.toggle("on", !!st.split);
   }
   function paintStart() {
@@ -573,9 +615,9 @@
       el("div", { class: "rs-hero" }, el("img", { class: "rs-big", src: "rs-logo.png", alt: "", draggable: "false" }), el("span", {}, "Arcade ", el("b", {}, "V1"))),
       el("p", { class: "rs-sub" }, "Your arcade, its chains and Web3, in one window. ", el("span", { class: "k" }, "Ctrl+T"), " new tab · ", el("span", { class: "k" }, "Ctrl+\\"), " split · ", el("span", { class: "k" }, "Ctrl+L"), " address"),
       el("form", { onsubmit: (e) => { e.preventDefault(); goAddr(byId("rs-q").value); } },
-        el("input", { id: "rs-q", spellcheck: "false", autocomplete: "off", placeholder: "A name (frog.doge, doge/frog.doge), an inscription, doge/#12345, a block, $tick, @tag, or a screen like inscribe" })),
+        el("input", { id: "rs-q", translate: "no", spellcheck: "false", autocomplete: "off", placeholder: "A name (frog.doge, doge/frog.doge), an inscription, doge/#12345, a block, $tick, @tag, or a screen like inscribe" })),
       el("div", { class: "rs-h3" }, "Your arcade"),
-      el("div", { class: "rs-grid" }, ...SCREENS.filter((s) => dev || !s.dev).map(tile)),
+      el("div", { class: "rs-grid" }, ...SCREENS.filter((s) => (dev || !s.dev) && can(s.id)).map(tile)),
       el("div", { class: "rs-h3" }, "Web3 bookmarks"),
       marks.length ? el("div", { class: "rs-chips" }, ...marks.slice(0, 40).map((m) => el("button", { class: "rs-chip", title: m, onclick: () => openWeb3(m) }, "⛓ " + shownAddr(m))))
         : el("p", { class: "rs-empty" }, "Open a site in Web3 and press ☆ to keep it here."),
@@ -583,8 +625,26 @@
       seen.length ? el("div", { class: "rs-chips" }, ...seen.map((m) => el("button", { class: "rs-chip", title: m, onclick: () => openWeb3(m) }, shownAddr(m)))) : null));
   }
 
-  let startFor = null;
+  // Drawn again when what it lists has changed (a visit, a bookmark, History cleared, a mark), but not over what is typed.
+  let startFor = null, startU = null;
+  const startKey = (u) => [u, localStorage.getItem("arcade.browse.seen"), localStorage.getItem("arcade.browse.marks"), dev, ...SCREENS.map((s) => [nameOf(s.id), dotOf(s.id), can(s.id)])].join("|");
+  function drawStart(u) {
+    const key = startKey(u), q = byId("rs-q");
+    if (startFor === key || (startU === u && q && q.value)) return;
+    const had = startU === u && document.activeElement === q;
+    paintStart(); startFor = key; startU = u;
+    if (had) byId("rs-q").focus();
+  }
   function layout() {
+    // The sizes and the pane in use, right whatever changed the panes; pinned pages no longer shown stop running.
+    if (st.split) {
+      const c = st.split.length === 4 ? 2 : st.split.length, p = st.split.findIndex((r) => same(r, st.focus));
+      if (!Array.isArray(st.cols) || st.cols.length !== c) st.cols = Array(c).fill(1);
+      if (!Array.isArray(st.rows) || st.rows.length !== 2) st.rows = [1, 1];
+      st.pf = p >= 0 ? p : Math.min(st.pf || 0, st.split.length - 1);
+    }
+    for (const [src, p] of framePanes) if (!st.split?.some((r) => r.k === "frame" && r.src === src)) { p.remove(); framePanes.delete(src); }
+    if (st.focus.k === "scr") R.dataset.rsUse = st.focus.id; else R.dataset.rsUse = st.focus.k;
     const panes = st.split ? st.split : [st.focus];
     R.classList.toggle("split", !!st.split);
     // What each pane shows.
@@ -598,7 +658,7 @@
       let box = null;
       if (r.k === "scr") box = byId(r.id);
       else if (r.k === "w3") box = byId("browse");
-      else if (r.k === "start") { box = start; if (startFor !== r.u) { paintStart(); startFor = r.u; } }
+      else if (r.k === "start") { box = start; drawStart(r.u); }
       else if (r.k === "frame") box = framePane(r);
       if (!box) return;
       want.set(box, ["p" + i, false]);
@@ -653,7 +713,8 @@
   function dragger(hd, i, ax) {
     hd.addEventListener("pointerdown", (e) => {
       e.preventDefault();
-      hd.setPointerCapture(e.pointerId); hd.classList.add("drag"); R.classList.add("resizing");
+      // (On `main`, which stays: the handles are made anew each time the panes are laid out.)
+      main.setPointerCapture(e.pointerId); R.classList.add("resizing");
       const r = main.getBoundingClientRect();
       const arr = ax === "x" ? st.cols : st.rows;
       const cols = ax === "x" ? (st.split.length === 4 ? 2 : st.split.length) : 2;
@@ -665,8 +726,8 @@
         arr[i] = a; arr[i + 1] = pair - a;
         layout();
       };
-      const up = () => { hd.removeEventListener("pointermove", mv); hd.removeEventListener("pointerup", up); R.classList.remove("resizing"); save(); render(); };
-      hd.addEventListener("pointermove", mv); hd.addEventListener("pointerup", up);
+      const up = () => { main.removeEventListener("pointermove", mv); R.classList.remove("resizing"); save(); render(); };
+      main.addEventListener("pointermove", mv); main.addEventListener("lostpointercapture", up, { once: true });
     });
   }
   function render() {
@@ -732,9 +793,12 @@
   function themed() {
     const on = !!document.body.dataset.themed;
     if (on && R.classList.contains("rs")) {
+      if (drawer) toggleDrawer(false);
       R.classList.remove("rs", "split", "drawer", "w3");
       const hd = document.querySelector("body > header");
-      if (chainsel && hd) hd.insertBefore(chainsel, conn || null);
+      // (Unless the theme has taken it into its own frame.)
+      if (chainsel && hd && !chainsel.closest("#theme-frame")) hd.insertBefore(chainsel, conn && conn.parentElement === hd ? conn : null);
+      document.title = title0;
     } else if (!on && !R.classList.contains("rs")) {
       R.classList.add("rs");
       const slot = byId("rs-addr");
@@ -744,11 +808,19 @@
   }
   new MutationObserver(themed).observe(document.body, { attributes: true, attributeFilter: ["data-themed"] });
 
+  window.addEventListener("arcade:lang", () => { startFor = null; startU = null; render(); });
+  // A chain Inscribe can't write to was picked: its tab goes (V1 leaves that screen by itself).
+  window.addEventListener("arcade:chain", () => setTimeout(() => {
+    const i = st.tabs.findIndex((t) => t.k === "scr" && !can(t.id));
+    if (i >= 0) closeTab(i); else render();
+  }, 0));
+  window.arcadeLayout = { back: () => nav("back") };
+
   // ---------- start ----------
   // Back where it was: the tab in use, its screen pressed as V1 would.
   const f0 = st.focus;
   if (f0.k === "scr" && SC[f0.id]) pressScreen(f0.id);
   else if (f0.k === "w3") { placeW3(); pressScreen("browse"); }
-  else { if (f0.k === "frame" && !st.split) st.focus = { k: "start", u: 1 }; render(); }
+  else { if (f0.k === "frame" && !st.split) st.focus = { k: "start", u: 1 }; render(); settle(); }
   themed();
 })();

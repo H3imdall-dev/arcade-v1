@@ -744,7 +744,7 @@ function openExplorer(page, id, chain) {
   const b = document.querySelector('nav button[data-tab="explorer"]');
   if (!b || !window.arcadeExplorer) return;
   const tab = document.querySelector("nav button[data-tab].on")?.dataset.tab;
-  const from = tab && tab !== "explorer" ? { tab, y: window.scrollY } : null;
+  const from = tab && tab !== "explorer" ? { tab, y: scroller(tab).scrollTop } : null;
   b.click();
   if (window.arcadeExplorer.open) window.arcadeExplorer.open(chain || null, page, id, from);
   else window.arcadeExplorer.go(page, id);
@@ -1518,7 +1518,7 @@ async function refreshOnce() {
   try {
     await refreshHome();
     const tab = document.querySelector(".tab.on").id;
-    if (tab === "wallet") await refreshWallet();
+    if (tab === "wallet" || $("wallet").classList.contains("rs-shown")) await refreshWallet();   // (or in the browser layout's side panel)
     if (tab === "inscribe") await refreshInscribe();
     if (tab === "activity") await refreshActivity();
     if (tab === "options") { refreshWebUi(); refreshMine().catch(() => {}); await refreshOptions(); drawAccounts($("o-accs"), $("o-acc-msg"), false); }

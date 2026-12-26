@@ -386,7 +386,8 @@
     }
     if (sub === "scroll") {
       const s = screen(); const q = rest[0] || "top";
-      if (q === "top") window.scrollTo({ top: 0 }); else if (q === "bottom") window.scrollTo({ top: document.body.scrollHeight });
+      const box = scroller(onTab());
+      if (q === "top") box.scrollTop = 0; else if (q === "bottom") box.scrollTop = box.scrollHeight;
       else { const e = (s || document).querySelector(q); if (!e) throw new Error(`nothing ${q}`); flash(e); }
       return;
     }

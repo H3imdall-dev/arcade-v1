@@ -1,6 +1,8 @@
 // Shared by the main window (index.html) and app windows (appwindow.html); loaded first.
 // Each tab's script is an IIFE and uses these globals; app.js is a plain script beside them.
 const $ = (id) => document.getElementById(id);
+// What scrolls when tab `id` is read: the page, or in the browser layout (rs.js) the tab itself.
+const scroller = (id) => (document.documentElement.classList.contains("rs") && $(id)) || document.scrollingElement;
 // In the desktop app the window's calls go to the app; in a browser (arcaded serves these same
 // files at /ui/, docs/WEBUI.md) the same four calls go to arcaded over HTTP.
 const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : webInvoke;

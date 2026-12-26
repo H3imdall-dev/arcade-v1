@@ -50,8 +50,11 @@ html.rs #rs-frame { display: block; position: fixed; left: 0; right: 0; top: 0; 
 .rs-tab.drag { opacity: .6; }
 #rs-newtab { align-self: center; }
 #rs-dragspace { flex: 1; min-width: 30px; align-self: stretch; }
-#rs-net { align-self: center; font-size: 10px; font-weight: 800; letter-spacing: .08em; padding: 3px 8px; border-radius: 6px; background: #3a2e08; color: #ffc42e; border: 1px solid #5a4710; }
-#rs-net.main { background: #3a0f30; color: #ff8ad8; border-color: #6a1d58; }
+.rs-net { align-self: center; font-size: 10px; font-weight: 800; letter-spacing: .08em; padding: 3px 8px; border-radius: 6px; background: #3a2e08; color: #ffc42e; border: 1px solid #5a4710; }
+.rs-net.main { background: #3a0f30; color: #ff8ad8; border-color: #6a1d58; }
+/* Which network: by html[data-net], as V1's own badge; nothing is said until it is known. */
+.rs-net { display: none; }
+:root[data-net="test"] .rs-net.test, :root[data-net="main"] .rs-net.main { display: inline-block; }
 
 .rs-icon { width: 32px; height: 32px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; font-size: 16px; color: var(--muted);
   flex: none; background: none; border: 0; cursor: pointer; font-family: inherit; padding: 0; }
@@ -63,7 +66,8 @@ html.rs #rs-frame { display: block; position: fixed; left: 0; right: 0; top: 0; 
 #rs-bar .chainsel { margin: 0 2px 0 6px; }
 #rs-bar .chainsel > button { height: 32px; padding: 0 10px 0 4px; border-radius: 16px; border: 1px solid var(--accent); background: transparent; color: var(--accent); font-weight: 600; }
 #rs-bar .chainsel .sub { display: none; }
-#rs-bar .chainsel .menu { top: 38px; z-index: 60; }
+#rs-bar .chainsel .menu { top: 38px; z-index: 60; max-height: calc(100vh - 100px); overflow: auto; }
+body[data-termdock] #rs-bar .chainsel .menu { max-height: calc(100vh - 100px - var(--term-h, 38vh)); }
 #rs-addr { flex: 1; display: flex; align-items: center; height: 34px; border-radius: 17px; background: var(--bg); border: 1px solid var(--line); padding: 0 6px 0 12px; min-width: 140px; position: relative; }
 #rs-addr:focus-within { border-color: var(--accent); }
 html.rs.w3 #rs-addr { background: var(--rs-w3bg); border-color: var(--rs-w3line); }
@@ -209,6 +213,10 @@ html.rs #browse.rs-shown { container-type: inline-size; container-name: rsw3; }
 @container rsw3 (max-width: 860px) {
   html.rs #browse .b-body { grid-template-columns: minmax(0, 1fr); }
   html.rs #browse .b-info { display: none; }
+  /* A card that asks something, a warning, or the details asked for with ⓘ: over the page's right side, never out of sight. */
+  html.rs #browse .b-body { position: relative; }
+  html.rs #browse .b-body.rs-info .b-info, html.rs #browse .b-body:has(.b-info :is(.b-prop, .b-share, .b-mint-warn.red)) .b-info, html.rs #browse .b-body:not(.noinfo):has(.b-info > .note) .b-info {
+    display: block; position: absolute; top: 0; right: 0; bottom: 0; height: auto; width: min(320px, 100%); overflow: auto; z-index: 5; box-shadow: -14px 0 30px #0008; }
 }
 html.rs .rs-framepane.rs-shown { display: flex; flex-direction: column; background: var(--bg); }
 .rs-framepane iframe { flex: 1; height: auto; min-height: 0; background: #fff; }
@@ -229,3 +237,17 @@ html.rs .toast.ok { border-left-color: var(--rs-green); }
 /* In the wallet panel every wallet tab stays on the panel: the row wraps onto a second line instead of running off. */
 html.rs section#wallet.rs-drawer .wl-tabs { flex-wrap: wrap; gap: 2px 0; }
 html.rs section#wallet.rs-drawer .wl-tabs button { padding: 8px 10px; white-space: nowrap; }
+
+/* The ARCADE ID window (a sign request) covers the frame and the wallet panel's bar, as it covers V1's header. */
+html.rs:has(#aid-modal:not([hidden])) body > main { z-index: 60; }
+/* A mark on ≡ (something new on a screen with no tab open) and on the Wallet button (a sign request waits). */
+#rs-menubtn, #rs-wallet { position: relative; }
+#rs-menubtn.mark::after, #rs-wallet.mark::after { content: ""; position: absolute; top: 3px; right: 3px; width: 8px; height: 8px; border-radius: 50%; background: var(--rs-red); }
+html.rs main > section.tab:focus, #rs-start:focus { outline: none; }
+/* A small window, or /ui/ on a phone: the address, the wallet and ≡ stay in reach; the rest is in ≡. */
+@media (max-width: 830px) {
+  html.rs:root { --rs-drawer: min(430px, 100vw); }
+  #rs-conn, #rs-home, #rs-fwd, #rs-pop, #rs-star, #rs-splitbtn, #rs-wallet > span:last-child, #rs-bar #cs-name { display: none; }
+  #rs-addr { min-width: 60px; }
+  .rs-start-in { padding: 28px 16px 40px; }
+}

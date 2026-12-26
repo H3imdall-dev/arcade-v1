@@ -1308,3 +1308,5 @@ body[data-termdock] #theme-frame { position: fixed; top: 0; left: 0; right: 0; h
 .b-load p { margin: 6px 0 0; color: var(--muted); }
 @keyframes b-load-turn { to { transform: rotate(1turn); } }
 @media (prefers-reduced-motion: reduce) { .b-load-ring::before { animation-duration: 4s; } }
+/* A ringing call stays above the docked Terminal. */
+body[data-termdock] #rings { bottom: calc(var(--term-h, 38vh) + 16px); }
