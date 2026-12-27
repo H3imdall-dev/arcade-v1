@@ -777,9 +777,20 @@ mod tests {
         l.set_nonblocking(false).unwrap();
         let t = std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
-            let _ = s.read(&mut [0u8; 4096]);
+            // The whole request read, and the socket kept until the asker is done: Windows drops an answer still on its
+            // way when a socket closes with something unread.
+            let mut got = Vec::new();
+            while !got.ends_with(b"\r\n\r\n{}") {
+                let mut b = [0u8; 4096];
+                match s.read(&mut b).unwrap() {
+                    0 => break,
+                    n => got.extend_from_slice(&b[..n]),
+                }
+            }
             let said = r#"{"detail":"that run\ndoes not win"}"#;
-            write!(s, "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}", said.len()).unwrap();
+            s.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}", said.len()).as_bytes()).unwrap();
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let _ = s.read_to_end(&mut got);
         });
         assert_eq!(post(&here, &here, "/r/referee/sign", &json!({})).unwrap_err(), "that run does not win");
         t.join().unwrap();
