@@ -2652,6 +2652,10 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                     set(format!("blocks: {e}"));
                     if crate::localcore::only(&node, p.net) {
                         crate::localcore::wait(&node, p.net, core_turn, 5, &idle);
+                    } else if p.asert.is_some() {
+                        // The same peer may be first again. Where the branch to leave is too deep, no peer changes that.
+                        let deep = matches!(e, SyncError::UnverifiedReorg(_) | SyncError::ReorgTooDeep(_) | SyncError::BelowCheckpoint(_));
+                        crate::localcore::wait(&node, p.net, core_turn, if deep { 10 } else { 1 }, &idle);
                     }
                     continue 'outer;
                 }

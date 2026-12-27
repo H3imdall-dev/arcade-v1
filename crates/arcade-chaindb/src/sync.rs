@@ -435,7 +435,9 @@ impl<'a> Syncer<'a> {
             }
             // A staked chain with its stake checks on: every block of the branch is checked as it connects (an invalid
             // one sends the sync back to the chain it had), so its depth is bounded by the undo window alone.
-            if depth > UNVERIFIED_REORG_DEPTH && !self.db.stake_on(self.params)? && !self.has_checked_work(fork, &path)? {
+            // Back to a block under a branch that breaks the ASERT rule (asert_recheck): no other branch is taken on.
+            let only_back = self.params.asert.is_some() && path.is_empty();
+            if depth > UNVERIFIED_REORG_DEPTH && !only_back && !self.db.stake_on(self.params)? && !self.has_checked_work(fork, &path)? {
                 return Err(SyncError::UnverifiedReorg(depth));
             }
             self.pre_reorg_tip.set(Some(tip.hash));
@@ -1177,22 +1179,25 @@ mod tests {
             let last = right.last().unwrap_or(a);
             right.push(block(last.hash(), 1, last.header.time + 2_000, p.asert.unwrap().next_bits(p.pow_limit_bits, anchor, h, last.header.time), h, sha));
         }
-        let wrong = extend(a, 9, 20, 1, ANCHOR, 2, sha);
+        // More of them than an unchecked branch may take back.
+        let mut wrong = extend(a, 9, 20, 1, ANCHOR, 2, sha);
+        wrong.extend(extend(&wrong[19], 29, UNVERIFIED_REORG_DEPTH, 1, EASY, 2, sha));
+        let (n, last) = (wrong.len(), wrong.last().unwrap().clone());
         let (_d, db) = open();
         sync(&Syncer::new(&db, before), &mut Src::new(&[&[g.clone()], &shared, &wrong])).unwrap();
-        assert_eq!(db.tip(c).unwrap().unwrap().hash, wrong[19].hash());
+        assert_eq!(db.tip(c).unwrap().unwrap().hash, last.hash());
 
         // The update. Nothing new from the peer yet: back to the last block both have.
         let s = Syncer::new(&db, p);
         assert_eq!(s.sync_headers_once(&mut Src::new(&[&shared])).unwrap(), 0);
         assert_eq!(db.best_header(c).unwrap(), Some(a.hash()));
-        assert_eq!(db.header(c, &wrong[19].hash()).unwrap().unwrap().status, STATUS_INVALID);
-        assert_eq!(s.sync_blocks(&mut Src::new(&[]), 100, 50).unwrap().disconnected, 20);
+        assert_eq!(db.header(c, &last.hash()).unwrap().unwrap().status, STATUS_INVALID);
+        assert_eq!(s.sync_blocks(&mut Src::new(&[]), 100, 50).unwrap().disconnected as usize, n);
         assert_eq!(db.tip(c).unwrap().unwrap().hash, a.hash());
         // Then the right branch; a peer still on the wrong one changes nothing.
         sync(&s, &mut Src::new(&[&[g.clone()], &shared, &right])).unwrap();
         assert_eq!(db.tip(c).unwrap().unwrap().hash, right[4].hash());
-        let more = extend(&wrong[19], 29, 1, 1, EASY, 3, sha);
+        let more = extend(&last, 9 + n as u32, 1, 1, EASY, 3, sha);
         let r = s.sync_headers_once(&mut Src::new(&[&more]));
         assert!(matches!(r, Err(SyncError::BuildsOnInvalid { .. })), "{r:?}");
         assert_eq!(db.best_header(c).unwrap(), Some(right[4].hash()));

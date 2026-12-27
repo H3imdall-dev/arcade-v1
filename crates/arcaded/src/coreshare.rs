@@ -43,12 +43,26 @@ pub fn lent(node: &Node) -> Vec<&'static ChainParams> {
     // every mesh link).
     let runs: Vec<_> = node.extra.lock().unwrap().values().cloned().collect();
     for r in runs {
-        if r.mode == "full" && !node.chain.init_active(r.params.chain_no) && !node.far_behind(r.params) && r.peer_tip.load(std::sync::atomic::Ordering::Relaxed) <= node.chain.tip(r.params.chain_no).ok().flatten().map(|t| t.height + 10).unwrap_or(0) {
+        if r.mode == "full" && !node.chain.init_active(r.params.chain_no) && !node.far_behind(r.params) && at_top(node, r.params, r.peer_tip.load(std::sync::atomic::Ordering::Relaxed)) {
             v.push(r.params);
         }
     }
     v.extend(crate::arcsvc::lends());
     v
+}
+
+/// Whether a chain kept here is within 10 blocks of its top; `told`: the height its peers said, the highest one kept.
+/// On a chain with a new difficulty rule that may be a branch without it, longer than the right one: there the checked
+/// headers say the height, unless they are old.
+fn at_top(node: &Node, p: &ChainParams, told: u32) -> bool {
+    let Some(tip) = node.chain.tip(p.chain_no).ok().flatten() else { return told == 0 };
+    let top = if p.asert.is_some() {
+        let best = node.chain.best_header(p.chain_no).ok().flatten().and_then(|h| node.chain.header(p.chain_no, &h).ok().flatten()).map_or(0, |r| r.height);
+        arcade_chaindb::sync::top_of(best, told, node.headers_old(p.chain_no, 1))
+    } else {
+        told
+    };
+    top <= tip.height + 10
 }
 
 pub fn offer(node: &Node) -> Option<Frame> {
@@ -258,6 +272,27 @@ mod tests {
         assert_eq!(inflate(&bomb), Err("request too large".to_string()));
         assert_eq!(inflate_max(&bomb, MAX_ANSWER).unwrap().len(), MAX_ASKED + 1);
         assert_eq!(inflate(&deflate(b"[]")).unwrap(), b"[]");
+    }
+
+    /// A peer on a longer branch without the chain's new difficulty rule doesn't stop the lending; elsewhere, and while
+    /// the headers here are old, a height peers say counts as before.
+    #[test]
+    fn a_height_only_said_doesnt_stop_lending_past_a_new_rule() {
+        use crate::sitesvc::tests::{block, tx};
+        let t = crate::sitesvc::tests::setup();
+        let ruled = ChainParams { asert: arcade_chain::params::WOJAKCOIN_MAIN.asert, ..t.p.clone() };
+        let tip = t.node.chain.tip(t.p.chain_no).unwrap().unwrap();
+        for p in [t.p, &ruled] {
+            assert!(at_top(&t.node, p, tip.height + 10));
+            assert!(!at_top(&t.node, p, tip.height + 11), "old headers");
+        }
+        let now = arcade_app::now() as u32;
+        let b = block(tip.hash, vec![tx(&[], &[(5000, vec![0x51])], now)], now);
+        let rec = arcade_chaindb::HeaderRec { b: 0, height: tip.height + 1, status: 0, work: arcade_chain::pow::U256::MAX, header: b.header, auxpow: vec![] };
+        t.node.chain.put_headers(t.p.chain_no, &[(b.hash(), rec)]).unwrap();
+        t.node.chain.connect_blocks(t.p, &[b]).unwrap();
+        assert!(!at_top(&t.node, t.p, tip.height + 60));
+        assert!(at_top(&t.node, &ruled, tip.height + 60));
     }
 
     #[test]
