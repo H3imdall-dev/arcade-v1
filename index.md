@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-233 items, read from Arcade Git up to ARCADE block 23766.
+237 items, read from Arcade Git up to ARCADE block 23927.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
@@ -237,3 +237,7 @@
 | [#231](items/0231.md) | Pull request | open | @yourfirstname | 23602 | dns sites: open a name's dns records as its site, beside deploys, with the abuse closed |
 | [#232](items/0232.md) | Pull request | open | @the_wizard | 23725 | HDPlay: signed op text, history cap, per-game keys, an off switch and late start (#225, replaces #228) |
 | [#233](items/0233.md) | Issue | open | @strawberry | 23735 | Notice: update to v0.1.246 before ARCADE block 24,000 (rules versions 12 and 14 start there) |
+| [#234](items/0234.md) | Pull request | open | @jon | 23890 | Windows: git push and clone work through git-remote-arcade |
+| [#235](items/0235.md) | Pull request | open | @jon | 23890 | Windows installer: download and build from arcade-nodes.com |
+| [#236](items/0236.md) | Issue | open | @the_wizard | 23922 | Question: making the Dogemaps lookup (explorer.maps_held) faster |
+| [#237](items/0237.md) | Pull request | open | @yourfirstname | 23927 | Inscribe: chain names are called DNS names, and their icon is no longer an @ |
