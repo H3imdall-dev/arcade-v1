@@ -237,7 +237,8 @@ pub fn check_info(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<S
                     coinbase_out = out;
                 } else if pos && i == 1 {
                     (stake_in, stake_out) = (value_in, out);
-                } else if !tx.is_coinstake() {
+                } else {
+                    // Every other transaction, whatever its shape: a coinstake is only a staked block's second one.
                     // Litecoin's HogEx too: MWEB fees leave the extension block through it (what
                     // it spends, the pool and the peg-ins, less what it pays, the new pool and the
                     // peg-outs), and the coinbase may claim them.
@@ -780,6 +781,37 @@ mod tests {
             tx(&mut b, &ins);
         }
         Block::parse(&b).unwrap()
+    }
+
+    /// A transaction whose first output is empty is an ordinary one, except as a staked block's second: its fee is the
+    /// miner's, and it pays out no more than it spends.
+    #[test]
+    fn an_empty_first_output_is_no_coinstake_where_nothing_is_staked() {
+        use arcade_chain::params::{KOTIA_MAIN, LUCKYCOIN_MAIN, PEPECOIN_MAIN, PEPECOIN_TEST};
+        use arcade_chain::tx::TxOut;
+        let out = |value: u64, script: &[u8]| TxOut { value, script_pubkey: script.to_vec() };
+        let check = |p: &arcade_chain::params::ChainParams, coinbase: u64, pays: &[u64]| {
+            let mut p = p.clone();
+            p.block_rules = None;
+            let mut b = block_of(pays.len(), 1);
+            b.txs[0].outputs = vec![out(coinbase, &[0x51])];
+            for (t, v) in b.txs[1..].iter_mut().zip(pays) {
+                t.outputs = vec![out(0, &[]), out(*v, &[0x51])];
+                assert!(t.is_coinstake());
+            }
+            let mut spent: Vec<Vec<Spent>> = vec![vec![]];
+            spent.extend(pays.iter().map(|_| vec![Spent { value: 100, script: &[0x51], height: 1, coinbase: false, pegout: false }]));
+            super::check(&p, &b, 10, &spent, None, &|_| None).map_err(|e| e.why)
+        };
+        for p in [&PEPECOIN_MAIN, &PEPECOIN_TEST, &LUCKYCOIN_MAIN] {
+            let subsidy = (p.value_rules.unwrap().subsidy)(10, &Hash256::ZERO);
+            assert_eq!(check(p, subsidy + 50, &[60, 90]), Ok(()), "{}: both fees are the miner's", p.key);
+            assert!(check(p, subsidy + 51, &[60, 90]).unwrap_err().contains("bad-cb-amount"), "{}", p.key);
+            assert!(check(p, subsidy, &[101]).unwrap_err().contains("bad-txns-in-belowout"), "{}", p.key);
+        }
+        // A staked block: its second transaction takes the reward, any other is ordinary.
+        assert_eq!(check(&KOTIA_MAIN, 0, &[150, 100]), Ok(()));
+        assert!(check(&KOTIA_MAIN, 0, &[150, 101]).unwrap_err().contains("bad-txns-in-belowout"));
     }
 
     fn jobs_for(spent: &[Vec<Spent>]) -> Vec<ScriptJob> {

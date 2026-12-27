@@ -85,6 +85,7 @@ pub fn api(node: &Node, req: &Value) -> Result<Value, String> {
             let name = name.split('.').next().unwrap_or(name).to_lowercase();
             let (address, _) = crate::hometag::owner_on_checked(node, svc.params, &name)?
                 .ok_or_else(|| format!("@{name} isn't held on the ARCADE chain ({}): nothing was changed", svc.params.key))?;
+            crate::hometag::agreed(node, svc.params, &name, false, &address)?;
             crate::stamping::payout_of(&svc.net(), &address)?;
             if account_addresses(node, &svc).iter().any(|(a, _)| *a == address) {
                 return Err(format!("@{name} is an account of this arcade: its pay already comes here (to clear a parent, give tag \"\")"));

@@ -1288,6 +1288,19 @@ mod tests {
     }
 
     #[test]
+    fn holders_asked_for_money_are_direct_and_one_per_host() {
+        let ids: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
+        let host = |id: &str| match id {
+            "a" | "b" => Some("198.51.100.7".to_string()),
+            "c" => Some("192.0.2.44".to_string()),
+            "d" => Some("203.0.113.9".to_string()),
+            _ => None,
+        };
+        let v = direct_hosts(&ids, |id| id == "d", host);
+        assert_eq!(crate::refill::independent(&v), ["a", "c"], "one per host, none through a relay, none unknown");
+    }
+
+    #[test]
     fn holds_are_bounded_per_link_in_all_and_by_age() {
         let mut h = std::collections::BTreeMap::new();
         let now = 1_000_000;
@@ -1687,6 +1700,47 @@ pub fn ask_explorer_each(node: &Node, p: &'static ChainParams, ix: &str, cmd: &s
         }
     }
     out
+}
+
+/// Ask an Explorer question of up to `most` holders reached without a relay, one per host, at once: for an answer money
+/// or a sealed message rests on, where "no" (an error's words) counts as much as "yes". `read` turns each reply into what
+/// it says (None: it says nothing). Done once `enough` said something, or after `ms`. Holders reached through a relay
+/// aren't asked: they may all be one person's.
+pub(crate) fn ask_direct_each<T>(node: &Node, p: &'static ChainParams, ix: &str, cmd: &str, req: &Value, (most, enough): (usize, usize), ms: u64, read: impl Fn(Result<Value, String>) -> Option<T>) -> Vec<T> {
+    let mut holders: Vec<String> = index_holders(node, p.net, ix).into_iter().map(|x| x.0).collect();
+    holders.sort_by_key(|id| (!is_linked(node, id), slow_lately(id)));
+    let who = direct_hosts(&holders, |id| is_linked(node, id) && crate::relaysvc::relay_of(id).is_some(), |id| holder_host(node, id));
+    let picked: Vec<String> = crate::refill::independent(&who).into_iter().take(most).collect();
+    let q = json!({"cmd": cmd, "req": req}).to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for id in &picked {
+        let (tx, n, q, id) = (tx.clone(), node.self_arc(), q.clone(), id.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(ask_holder(&n, p, &id, &q));
+        });
+    }
+    drop(tx);
+    let until = Instant::now() + Duration::from_millis(ms);
+    let mut out = Vec::new();
+    while out.len() < enough {
+        let Some(left) = until.checked_duration_since(Instant::now()) else { break };
+        match rx.recv_timeout(left) {
+            Ok(r) => out.extend(r.and_then(&read)),
+            Err(_) => break,
+        }
+    }
+    // Too few: links asked for to the ones not linked, so the next ask has more to go to.
+    if out.len() < enough {
+        for id in holders.iter().filter(|id| !is_linked(node, id)).take(3) {
+            crate::udpsvc::want(id);
+        }
+    }
+    out
+}
+
+/// `ids` with their hosts, without those reached through a relay or with no known host.
+fn direct_hosts(ids: &[String], relayed: impl Fn(&str) -> bool, host: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    ids.iter().filter(|id| !relayed(id)).filter_map(|id| host(id).map(|h| (id.clone(), h))).collect()
 }
 
 /// The host an arcade answers from: its link's address when linked, else where it is dialed.

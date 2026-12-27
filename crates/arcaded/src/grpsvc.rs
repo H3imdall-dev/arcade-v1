@@ -92,7 +92,8 @@ fn newcomer(node: &Node, g: &Value, members: &[Value], m: &Value) -> Option<Valu
     if key.len() != 64 || hex::decode(key).is_err() || is_admin(g, key) || members.iter().any(|x| x["key"] == key || same_person(x["address"].as_str().unwrap_or(""), address)) {
         return None;
     }
-    let tag = match crate::msgsvc::who(node, address) {
+    // (As looked up: the key is the one the line gives, so nothing is sealed on this answer's word.)
+    let tag = match crate::msgsvc::look_up(node, address, false) {
         Ok(w) if w["key"] == key => w["tag"].clone(),
         Ok(_) => return None,
         // Nothing published there that this arcade can read (yet): by the address alone.

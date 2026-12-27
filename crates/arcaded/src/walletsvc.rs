@@ -535,7 +535,9 @@ fn send_chain(node: &Node) -> &'static arcade_chain::params::ChainParams {
 fn resolve_to(node: &Node, to: &str) -> Result<String, String> {
     let to = to.trim();
     if let Some(t) = to.strip_prefix('@') {
-        return tag_address(node, &t.to_lowercase()).ok_or_else(|| format!("nobody holds @{t}"));
+        let a = tag_address(node, &t.to_lowercase()).ok_or_else(|| format!("nobody holds @{t}"))?;
+        crate::hometag::agreed(node, crate::pagechain::params(node), t, false, &a)?;
+        return Ok(a);
     }
     match arcade_ledger::address::decode_base58check(to) {
         // A key's address or a script's (a refereed prize pool lives at one).
