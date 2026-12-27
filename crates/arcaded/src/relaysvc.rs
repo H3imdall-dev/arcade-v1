@@ -909,6 +909,18 @@ pub fn relay_of(peer: &str) -> Option<String> {
     g().lock().unwrap().up.get(peer).cloned()
 }
 
+/// [`relay_of`], but None while links to `peer` go (or are being opened) through more than one relay: then a frame's
+/// link doesn't say whose word its address is.
+pub fn only_relay_of(peer: &str) -> Option<String> {
+    let st = g().lock().unwrap();
+    let r = st.up.get(peer)?;
+    one_relay(st.ends.values().filter(|e| e.peer == peer).map(|e| e.relay.as_str()), r).then(|| r.clone())
+}
+
+fn one_relay<'a>(mut ends: impl Iterator<Item = &'a str>, relay: &str) -> bool {
+    ends.all(|e| e == relay)
+}
+
 #[cfg(test)]
 pub fn relayed_for_test(peer: &str, relay: &str) {
     g().lock().unwrap().up.insert(peer.into(), relay.into());
@@ -1632,6 +1644,12 @@ mod tests {
 
     /// What was sent through a relay this month outlives a restart (the bill is checked against it), and last month's
     /// count doesn't carry into this one.
+    #[test]
+    fn one_relay_for_all_links_to_an_arcade() {
+        assert!(one_relay([].into_iter(), "r1") && one_relay(["r1", "r1"].into_iter(), "r1"));
+        assert!(!one_relay(["r1", "r2"].into_iter(), "r1"));
+    }
+
     #[test]
     fn bytes_sent_through_relays_survive_a_restart() {
         let m = this_month();

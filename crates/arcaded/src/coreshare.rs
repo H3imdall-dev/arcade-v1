@@ -22,9 +22,15 @@ pub const MAX_CALLS: usize = 500;
 pub const MAX_ASKED: usize = 8 << 20;
 /// The most an answer to our own batch may hold, compressed or inflated.
 pub const MAX_ANSWER: usize = 256 << 20;
+/// The memory an answer to us may take once read (crate::jsonroom): arcades give at most MAX_REPLY of text, which takes
+/// some ten times its length when made of small parts.
+pub const MAX_ANSWER_ROOM: usize = 1 << 30;
 /// Queries one link may have part-sent at once, and the most their parts may hold together.
 pub const MAX_OPEN: usize = 4;
 pub const MAX_BUFFERED: usize = 2 * MAX_ASKED;
+/// The memory one batch may take once read (crate::jsonroom). The largest of ours, 500 calls of a few short arguments
+/// each, takes under 1 MB; one long raw transaction takes its own length.
+pub const MAX_BATCH_ROOM: usize = 2 * MAX_ASKED;
 /// The most an answer we give may hold (before compression).
 pub const MAX_REPLY: usize = 32 << 20;
 
@@ -156,7 +162,7 @@ pub fn answer_on(node: &Node, p: &'static ChainParams, calls: &[Value], max: usi
 /// A whole query's body (zlib when `z`): its answers.
 fn query(node: &Node, p: &'static ChainParams, raw: Vec<u8>, z: bool) -> Result<Vec<u8>, String> {
     let b = if z { inflate(&raw)? } else { raw };
-    let calls: Vec<Value> = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
+    let Value::Array(calls) = crate::jsonroom::read(&b, MAX_BATCH_ROOM)? else { return Err("a batch is a list of calls".into()) };
     if calls.len() > MAX_CALLS {
         return Err(format!("at most {MAX_CALLS} calls"));
     }
@@ -252,6 +258,25 @@ mod tests {
         assert_eq!(inflate(&bomb), Err("request too large".to_string()));
         assert_eq!(inflate_max(&bomb, MAX_ANSWER).unwrap().len(), MAX_ASKED + 1);
         assert_eq!(inflate(&deflate(b"[]")).unwrap(), b"[]");
+    }
+
+    #[test]
+    fn a_batch_is_read_within_its_room() {
+        let t = crate::sitesvc::tests::setup();
+        // The largest batches arcades send: 500 calls of three arguments, and 500 addresses to scan.
+        let id = "ab".repeat(32);
+        let calls = json!((0..MAX_CALLS).map(|n| json!(["gettxout", [id, n, false]])).collect::<Vec<_>>());
+        assert!(crate::jsonroom::cost(&calls) * 8 < MAX_BATCH_ROOM);
+        let scan = json!((0..5).map(|_| json!(["arcade_coinscan", [{"addresses": vec!["P".repeat(64); 100]}]])).collect::<Vec<_>>());
+        assert!(crate::jsonroom::cost(&scan) * 8 < MAX_BATCH_ROOM);
+        assert!(query(&t.node, t.p, deflate(calls.to_string().as_bytes()), true).is_ok());
+        // One raw transaction as long as a request may be.
+        let raw = json!([["sendrawtransaction", ["0".repeat(MAX_ASKED - 64)]]]);
+        assert!(crate::jsonroom::read(raw.to_string().as_bytes(), MAX_BATCH_ROOM).is_ok());
+        // Far more values than any batch has: refused while it is read.
+        let many = format!("[{}]", vec!["[]"; 200_000].join(","));
+        assert!(query(&t.node, t.p, many.into_bytes(), false).unwrap_err().contains("too many parts"));
+        assert!(query(&t.node, t.p, b"{}".to_vec(), false).is_err());
     }
 
     #[test]

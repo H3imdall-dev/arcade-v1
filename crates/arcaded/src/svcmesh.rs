@@ -27,6 +27,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -47,6 +48,16 @@ const OFFER_EVERY: Duration = Duration::from_secs(600);
 const OFFER_KEEP: u64 = 1800;
 /// The largest offer body.
 const MAX_OFFER: usize = 16 * 1024;
+/// The largest offer head taken from another arcade: its body, and all else an arcade puts beside it (ids, @tag, public
+/// name, address, relays, signature: about 2 KB at most).
+const MAX_OFFER_HEAD: usize = MAX_OFFER + 8 * 1024;
+/// The memory other arcades' offers may take together (crate::jsonroom::cost).
+const OFFERS_ROOM: usize = 64 << 20;
+/// The memory one request may take once read (crate::jsonroom): a request of the largest size made of text, or of a
+/// million numbers, stays well within it.
+const REQUEST_ROOM: usize = 128 << 20;
+/// The memory requests a helper hasn't taken yet may hold together: past it, more are refused until it has.
+const WAITING_ROOM: usize = 2 * REQUEST_ROOM;
 /// A grant lasts this long.
 const GRANT_SECS: u64 = 365 * 86400;
 const MAGIC: &str = arcade_wallet::keys::PEPECOIN_MAGIC;
@@ -87,6 +98,8 @@ struct Helper {
     /// Its attachment (a newer one replaces it only once it is gone).
     gen: u64,
     tx: Sender<Value>,
+    /// The memory of the requests it hasn't taken yet (crate::jsonroom::cost).
+    waiting: Arc<AtomicUsize>,
     open: HashMap<u64, Open>,
     offer: Option<Value>,
     said: Option<Instant>,
@@ -97,6 +110,8 @@ struct St {
     helpers: HashMap<String, Helper>,
     /// (service, arcade) -> its signed offer frame head.
     offers: HashMap<(String, String), Value>,
+    /// What they take (crate::jsonroom::cost), counted afresh by the offers' clock.
+    offers_used: usize,
     next: u64,
 }
 
@@ -115,6 +130,7 @@ pub fn attach(node: Arc<Node>, lines: &mut dyn Iterator<Item = std::io::Result<S
         return;
     }
     let (tx, rx) = mpsc::channel::<Value>();
+    let waiting = Arc::new(AtomicUsize::new(0));
     let gen = {
         let mut s = st().lock().unwrap();
         if s.helpers.contains_key(&service) {
@@ -124,7 +140,7 @@ pub fn attach(node: Arc<Node>, lines: &mut dyn Iterator<Item = std::io::Result<S
         }
         s.next += 1;
         let gen = s.next;
-        s.helpers.insert(service.clone(), Helper { gen, tx: tx.clone(), open: HashMap::new(), offer: None, said: None });
+        s.helpers.insert(service.clone(), Helper { gen, tx: tx.clone(), waiting: waiting.clone(), open: HashMap::new(), offer: None, said: None });
         gen
     };
     let _ = node.app.event("svc", &format!("a helper attached for {service}"));
@@ -143,6 +159,9 @@ pub fn attach(node: Arc<Node>, lines: &mut dyn Iterator<Item = std::io::Result<S
         for v in rx {
             if writeln!(ww, "{v}").is_err() {
                 break;
+            }
+            if let Some(b) = v["in"].get("body") {
+                waiting.fetch_sub(crate::jsonroom::cost(b), Relaxed);
             }
             // A stream's bytes the helper took (crate::svcstream: its flow control counts what was written).
             if let (Some(id), Some(b)) = (v["data"]["id"].as_u64(), v["data"]["b64"].as_str()) {
@@ -324,6 +343,12 @@ fn deliver(node: &Node, service: &str, from: &str, who: Option<String>, body: Va
         drop(s);
         return finish_err(target, "that service is taking too many requests");
     }
+    let (cost, held) = (crate::jsonroom::cost(&body), h.waiting.load(Relaxed));
+    if held > 0 && held + cost > WAITING_ROOM {
+        drop(s);
+        return finish_err(target, "that service is taking too many requests");
+    }
+    h.waiting.fetch_add(cost, Relaxed);
     let tx = h.tx.clone();
     s.next += 1;
     let id = s.next;
@@ -349,7 +374,7 @@ pub(crate) fn test_attach(service: &str, tx: Sender<Value>) -> u64 {
     let mut s = st().lock().unwrap();
     s.next += 1;
     let gen = s.next;
-    s.helpers.insert(service.to_string(), Helper { gen, tx, open: HashMap::new(), offer: None, said: None });
+    s.helpers.insert(service.to_string(), Helper { gen, tx, waiting: Default::default(), open: HashMap::new(), offer: None, said: None });
     gen
 }
 
@@ -405,10 +430,35 @@ fn set_offer(node: &Node, service: &str, gen: u64, body: &Value) -> Result<(), S
     Ok(())
 }
 
+/// What the offers take; past `room`, those run out go, then the costliest (never `me`'s own) until a quarter is free:
+/// of those only the time stays, so the same offer coming round again isn't passed on again.
+fn trim_offers(offers: &mut HashMap<(String, String), Value>, room: usize, me: &str, now: u64) -> usize {
+    let mut used: usize = offers.values().map(crate::jsonroom::cost).sum();
+    if used <= room {
+        return used;
+    }
+    offers.retain(|_, x| x["at"].as_u64().unwrap_or(0) + OFFER_KEEP >= now);
+    let mut by_cost: Vec<_> = offers.iter().filter(|((_, o), _)| o != me).map(|(k, v)| (crate::jsonroom::cost(v), k.clone())).collect();
+    by_cost.sort();
+    used = offers.values().map(crate::jsonroom::cost).sum();
+    while used > room / 4 * 3 {
+        let Some((n, k)) = by_cost.pop() else { break };
+        let stub = json!({"at": offers[&k]["at"]});
+        let left = crate::jsonroom::cost(&stub);
+        if n <= left {
+            break;
+        }
+        offers.insert(k, stub);
+        used -= n - left;
+    }
+    used
+}
+
 /// Another arcade's offer: kept and passed on when signed and newer.
 fn on_offer(node: &Node, from: &str, h: &Value) {
     let (Some(s), Some(o)) = (h["s"].as_str().filter(|s| name_ok(s)), h["o"].as_str().filter(|o| crate::udpsvc::is_hex(o, 64))) else { return };
-    if o == node.id_hex() || h["body"].to_string().len() > MAX_OFFER || !arcade_mesh::canon::verify_json(h, &["sig"], "o", b"") {
+    // (The whole head is measured: every field in it is kept and passed on as it was signed.)
+    if o == node.id_hex() || h["body"].to_string().len() > MAX_OFFER || h.to_string().len() > MAX_OFFER_HEAD || !arcade_mesh::canon::verify_json(h, &["sig"], "o", b"") {
         return;
     }
     let at = h["at"].as_u64().unwrap_or(0);
@@ -427,7 +477,14 @@ fn on_offer(node: &Node, from: &str, h: &Value) {
             return;
         }
     }
-    st.offers.insert(k, h.clone());
+    let had = st.offers.insert(k.clone(), h.clone()).map_or(0, |x| crate::jsonroom::cost(&x));
+    st.offers_used = (st.offers_used + crate::jsonroom::cost(h)).saturating_sub(had);
+    if st.offers_used > OFFERS_ROOM {
+        st.offers_used = trim_offers(&mut st.offers, OFFERS_ROOM, &node.id_hex(), now);
+        if st.offers.get(&k).is_none_or(|x| x["sig"].is_null()) {
+            return;
+        }
+    }
     drop(st);
     node.mesh_outbox.lock().unwrap().push_from(h.clone(), Some(from));
 }
@@ -496,6 +553,20 @@ pub fn on_frame(node: &Node, peer: &str, f: &Frame) {
     }
 }
 
+/// A request without its body.
+#[derive(serde::Deserialize)]
+struct Asked {
+    service: Option<String>,
+    grant: Option<Grant>,
+}
+
+#[derive(serde::Deserialize)]
+struct Grant {
+    address: Option<String>,
+    expires: Option<u64>,
+    sig: Option<String>,
+}
+
 fn mesh_err(peer: &str, rid: u64, e: &str) {
     finish_err(Target::Mesh { peer: peer.to_string(), rid, seq: 0 }, e);
 }
@@ -540,20 +611,26 @@ fn on_piece(node: &Node, peer: &str, f: &Frame) {
     if flate2::read::ZlibDecoder::new(&whole[..]).take(MAX_REQUEST as u64 + 1).read_to_end(&mut raw).is_err() || raw.len() > MAX_REQUEST {
         return mesh_err(peer, id, "the request does not inflate");
     }
-    let Ok(req) = serde_json::from_slice::<Value>(&raw) else { return mesh_err(peer, id, "the request isn't JSON") };
-    let service = req["service"].as_str().unwrap_or("").to_string();
+    // What it asks for and who asks first (the rest is passed over, not kept), then the request itself.
+    let Ok(head) = serde_json::from_slice::<Asked>(&raw) else { return mesh_err(peer, id, "the request isn't JSON") };
+    let service = head.service.unwrap_or_default();
     if !name_ok(&service) {
         return mesh_err(peer, id, "no service named");
     }
-    let who = if req["grant"].is_null() {
-        None
-    } else {
-        match grant_ok(&req["grant"], &service, &node.id_hex()) {
-            Ok(a) => Some(a),
-            Err(e) => return mesh_err(peer, id, &e),
-        }
+    if service != crate::msigmesh::SERVICE && helper_of(&service).is_none() {
+        return mesh_err(peer, id, &format!("no {service} service on that arcade now"));
+    }
+    let who = match head.grant.map(|g| grant_ok(&json!({"address": g.address, "expires": g.expires, "sig": g.sig}), &service, &node.id_hex())) {
+        None => None,
+        Some(Ok(a)) => Some(a),
+        Some(Err(e)) => return mesh_err(peer, id, &e),
     };
-    deliver(node, &service, peer, who, req["body"].clone(), Target::Mesh { peer: peer.to_string(), rid: id, seq: 0 });
+    let mut req = match crate::jsonroom::read(&raw, REQUEST_ROOM) {
+        Ok(v) => v,
+        Err(e) => return mesh_err(peer, id, &format!("the request can't be read: {e}")),
+    };
+    drop(raw);
+    deliver(node, &service, peer, who, req["body"].take(), Target::Mesh { peer: peer.to_string(), rid: id, seq: 0 });
 }
 
 // ---------------------------------------------------------------- grants
@@ -861,6 +938,7 @@ pub fn run(node: Arc<Node>) {
             }
             let now = now_s();
             s.offers.retain(|_, x| x["at"].as_u64().unwrap_or(0) + OFFER_KEEP >= now);
+            s.offers_used = s.offers.values().map(crate::jsonroom::cost).sum();
             v
         };
         for (k, o) in due {
@@ -931,6 +1009,112 @@ mod tests {
         assert!(!out_of_reach(&seller), "a failure long ago is forgotten");
     }
 
+    /// The largest offer an arcade makes is taken and passed on; one with more beside its body than any arcade puts
+    /// there is not.
+    #[test]
+    fn an_offer_is_measured_whole() {
+        let t = crate::sitesvc::tests::setup();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
+        let id = hex::encode(key.verifying_key().to_bytes());
+        let offer = |at: u64, extra: usize| {
+            let mut o = json!({
+                "t": "sv", "op": "offer", "s": "offertest", "o": id, "at": at, "tag": "t".repeat(64), "name": "n".repeat(255),
+                "pay_to": "a".repeat(64), "body": {"x": "b".repeat(MAX_OFFER - 8)},
+                "via": (0..crate::relaysvc::MAX_HINTS).map(|_| json!({"id": id, "at": "h".repeat(255)})).collect::<Vec<_>>(),
+            });
+            if extra > 0 {
+                o["more"] = json!("m".repeat(extra));
+            }
+            arcade_mesh::canon::sign_json(&key, &mut o, &["sig"], b"");
+            o
+        };
+        let kept = || st().lock().unwrap().offers.get(&("offertest".to_string(), id.clone())).and_then(|o| o["at"].as_u64());
+        let now = now_s();
+        let big = offer(now - 2, 0);
+        assert_eq!(big["body"].to_string().len(), MAX_OFFER);
+        assert!(big.to_string().len() + 5 * 1024 < MAX_OFFER_HEAD, "{}", big.to_string().len());
+        on_offer(&t.node, "from", &big);
+        assert_eq!((kept(), t.node.mesh_outbox.lock().unwrap().len()), (Some(now - 2), 1));
+        on_offer(&t.node, "from", &offer(now - 1, 16 * 1024));
+        assert_eq!((kept(), t.node.mesh_outbox.lock().unwrap().len()), (Some(now - 2), 1));
+        // A field of a later version, of a sensible size, is no reason to refuse.
+        on_offer(&t.node, "from", &offer(now, 1024));
+        assert_eq!(kept(), Some(now));
+        st().lock().unwrap().offers.remove(&("offertest".to_string(), id.clone()));
+    }
+
+    #[test]
+    fn offers_share_one_room() {
+        let k = |o: &str| ("s".to_string(), o.to_string());
+        let o = |at: u64, n: usize| json!({"at": at, "body": "b".repeat(n)});
+        let small = crate::jsonroom::cost(&o(1, 1000));
+        let all: HashMap<_, _> = [("a", 1000), ("b", 1000), ("big", 9000), ("me", 9000)].map(|(id, n)| (k(id), o(10_000, n))).into();
+        let left = |room: usize, now: u64| {
+            let mut x = all.clone();
+            let used = trim_offers(&mut x, room, "me", now);
+            assert_eq!(used, x.values().map(crate::jsonroom::cost).sum::<usize>());
+            assert!(x.values().all(|o| o["at"] == 10_000), "the times stay");
+            let mut ids: Vec<String> = x.into_iter().filter(|(_, o)| !o["body"].is_null()).map(|(k, _)| k.1).collect();
+            ids.sort();
+            ids
+        };
+        let used: usize = all.values().map(crate::jsonroom::cost).sum();
+        assert_eq!(left(used, 10_000).len(), 4, "within the room: all stay");
+        assert_eq!(left(used - 1, 10_000), ["a", "b", "me"], "the costliest goes, not our own");
+        assert!(left(small, 10_000).contains(&"me".to_string()));
+        assert!(left(used - 1, 10_001 + OFFER_KEEP).is_empty(), "those run out go first");
+    }
+
+    /// A request reaches its helper as it was sent; one for a service not here is refused before its body is read.
+    #[test]
+    fn a_request_is_read_for_a_service_that_is_here() {
+        let t = crate::sitesvc::tests::setup();
+        let peer = "9d".repeat(32);
+        let send = |id: u64, req: &str| {
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+            z.write_all(req.as_bytes()).unwrap();
+            let mut f = Frame::new(json!({"t": "sv", "op": "q", "id": id, "seq": 0, "end": true}));
+            f.blob = z.finish().unwrap();
+            on_piece(&t.node, &peer, &f);
+        };
+        let (tx, rx) = mpsc::channel();
+        let gen = test_attach("readtest", tx);
+        let body = json!({"messages": [{"role": "user", "content": "hi"}], "n": 1.5, "input": (0..50_000).collect::<Vec<u32>>()});
+        send(1, &json!({"service": "readtest", "body": body, "grant": null}).to_string());
+        let got = rx.try_recv().unwrap();
+        assert_eq!((&got["in"]["body"], &got["in"]["who"], got["in"]["from"].as_str()), (&body, &Value::Null, Some(peer.as_str())));
+        send(2, &json!({"service": "readtest-gone", "body": {}, "grant": null}).to_string());
+        send(3, &json!({"service": "readtest", "body": {}, "grant": {"address": "x", "expires": 1, "sig": ""}}).to_string());
+        // More small values than the room for one request.
+        send(4, &format!("{{\"service\":\"readtest\",\"body\":[{}]}}", vec!["{}"; 400_000].join(",")));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(st().lock().unwrap().helpers["readtest"].open.len(), 1);
+        test_detach("readtest", gen);
+    }
+
+    /// Requests the helper hasn't taken yet share one room; one is always taken, however large.
+    #[test]
+    fn requests_waiting_for_a_helper_share_one_room() {
+        let t = crate::sitesvc::tests::setup();
+        let (tx, rx) = mpsc::channel();
+        let gen = test_attach("waittest", tx);
+        let waiting = st().lock().unwrap().helpers["waittest"].waiting.clone();
+        let body = json!({"x": "y".repeat(1000)});
+        let ask = || {
+            let (a, answer) = mpsc::channel();
+            deliver(&t.node, "waittest", "peer", None, body.clone(), Target::Local(a));
+            answer.try_recv().ok().and_then(|f| f.head["err"].as_str().map(String::from))
+        };
+        waiting.store(WAITING_ROOM, Relaxed);
+        assert!(ask().unwrap().contains("too many requests"));
+        assert!(rx.try_recv().is_err());
+        waiting.store(0, Relaxed);
+        assert_eq!(ask(), None);
+        assert_eq!(rx.try_recv().unwrap()["in"]["body"], body);
+        assert_eq!(waiting.load(Relaxed), crate::jsonroom::cost(&body));
+        test_detach("waittest", gen);
+    }
+
     #[test]
     fn service_names() {
         assert!(name_ok("models"));
@@ -999,7 +1183,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         st().lock().unwrap().helpers.insert(
             "linkdowntest".into(),
-            Helper { gen: 1, tx, open: HashMap::from([(7, Open { target: Target::Mesh { peer: peer.clone(), rid: 1, seq: 0 }, at: Instant::now() })]), offer: None, said: None },
+            Helper { gen: 1, tx, waiting: Default::default(), open: HashMap::from([(7, Open { target: Target::Mesh { peer: peer.clone(), rid: 1, seq: 0 }, at: Instant::now() })]), offer: None, said: None },
         );
         let open = || st().lock().unwrap().helpers["linkdowntest"].open.contains_key(&7);
         // Two links to the asker; one ends: the request stays and the helper hears nothing.

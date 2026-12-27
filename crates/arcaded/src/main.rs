@@ -153,6 +153,7 @@ mod ringsvc;
 mod rtcsvc;
 mod rpc;
 mod sizes;
+mod jsonroom;
 mod sealflow;
 mod screening;
 mod stamping;
@@ -1055,7 +1056,7 @@ fn main() {
             }
         }
         for a in seeds.into_iter().chain(extra_peers) {
-            meshsvc::dial(&node, a);
+            meshsvc::dial_chosen(&node, a);
         }
         for (a, src) in heard {
             meshsvc::dial_heard(&node, a, src);

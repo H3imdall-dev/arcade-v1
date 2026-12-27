@@ -102,9 +102,14 @@ pub struct Outbox {
     /// Beside each frame, the arcade it was passed on from (None: our own): not sent back to that arcade, which has
     /// it (2026-12-09: every passed-on frame went back over the link it came on, about doubling flood traffic).
     from: std::collections::VecDeque<Option<std::sync::Arc<str>>>,
+    /// Beside each frame, the memory it takes (crate::jsonroom::cost), and all of it.
+    costs: std::collections::VecDeque<usize>,
+    used: usize,
 }
 
 pub const OUTBOX_RING: usize = 2000;
+/// The memory the frames kept may take together: past it the oldest go too. A ring of everyday frames takes a few MB.
+const OUTBOX_ROOM: usize = 128 << 20;
 
 impl Outbox {
     /// Queue `f` for every link. One too big to send on a link (measured as it is sent, see
@@ -121,11 +126,15 @@ impl Outbox {
             eprintln!("mesh: not passing on a {:?} frame too big to send", f.kind());
             return false;
         }
+        let cost = crate::jsonroom::cost(&f.head);
         self.frames.push_back(f.head);
         self.from.push_back(from.map(std::sync::Arc::from));
-        while self.frames.len() > OUTBOX_RING {
+        self.costs.push_back(cost);
+        self.used += cost;
+        while self.frames.len() > OUTBOX_RING || self.used > OUTBOX_ROOM {
             self.frames.pop_front();
             self.from.pop_front();
+            self.used -= self.costs.pop_front().unwrap_or(0);
             self.start += 1;
         }
         true
@@ -184,6 +193,22 @@ impl Outbox {
     pub fn has_since(&self, from: usize) -> bool {
         from < self.start + self.frames.len()
     }
+}
+
+#[test]
+fn outbox_keeps_within_its_room() {
+    let many = |n: usize| serde_json::json!({"t": "x", "n": n, "v": vec![serde_json::json!({"": 0}); 5_000]});
+    let cost = crate::jsonroom::cost(&many(0));
+    let fit = OUTBOX_ROOM / cost;
+    assert!(fit < OUTBOX_RING);
+    let mut o = Outbox::default();
+    for n in 0..fit + 10 {
+        assert!(o.push(many(n)));
+    }
+    let (kept, next) = o.since(0);
+    assert_eq!((kept.len(), next), (fit, fit + 10));
+    assert_eq!(kept[0]["n"], 10, "the oldest go, the numbers go on");
+    assert_eq!(o.used, o.frames.iter().map(crate::jsonroom::cost).sum::<usize>());
 }
 
 #[test]

@@ -292,6 +292,35 @@ fn seed_addrs() -> std::sync::MutexGuard<'static, std::collections::HashSet<Stri
     S.get_or_init(Default::default).lock().unwrap()
 }
 
+/// Dial a seed or an address the operator gave (--peer): one this arcade was told to trust, not one it heard of.
+pub fn dial_chosen(node: &Arc<Node>, addr: String) {
+    chosen().insert(addr.clone());
+    dial(node, addr);
+}
+
+fn chosen() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default).lock().unwrap()
+}
+
+/// Whether arcade `id` is linked at a chosen address (`dial_chosen`) by a link of its own.
+fn at_chosen(node: &Node, id: &str) -> bool {
+    let at: Vec<String> = node.links.lock().unwrap().values().filter(|l| l.node_id == id).map(|l| l.addr.clone()).collect();
+    direct_up(id) && crate::relaysvc::relay_of(id).is_none() && at.iter().any(|a| chosen().contains(a))
+}
+
+/// Whether the address of the link with `peer` may be relied on for a home address. Through a relay (`relayed`) it is
+/// only that relay's word, taken from a seed or one the operator named, no other.
+fn address_known(node: &Node, peer: &str, relayed: bool) -> bool {
+    !relayed || crate::relaysvc::only_relay_of(peer).is_some_and(|r| at_chosen(node, &r))
+}
+
+/// Where a linked arcade says it is dialed (`dial`), as kept: "" when it is a private address on the word of a relay
+/// alone (`address_known`).
+fn dial_kept(node: &Node, peer: &str, relayed: bool, dial: &str) -> String {
+    if heard_dial_ok(dial) || address_known(node, peer, relayed) { dial.to_string() } else { String::new() }
+}
+
 /// Start a dialing thread for a mesh address unless one exists (seeds, --peer).
 pub fn dial(node: &Arc<Node>, addr: String) {
     seed_addrs().insert(addr.clone());
@@ -1667,6 +1696,7 @@ fn serve_loop(
             "ud" | "st" | "ui" => crate::udpsvc::on_frame(node, link, &f)?,
             "ka" => {} // TCP keepalive while frames go over UDP
             // Its home address: dialed when it is behind our router (crate::samerouter).
+            "lan" if !address_known(node, peer, crate::relaysvc::is_relayed(link)) => {}
             "lan" => crate::samerouter::on_frame(node, peer, addr, &f.head),
             // Relayed links (crate::relaysvc): as the relay, or as one side.
             "rl" => crate::relaysvc::on_frame(node, link, &f)?,
@@ -1689,7 +1719,8 @@ fn serve_loop(
             "dx" => crate::dxfetch::on_frame(node, link, &f)?,
             "cr" => {
                 if f.head["op"] == "offer" {
-                    note_offer(node, &link.peer_id, addr, "cr", &f.head["nets"]);
+                    let at = dial_kept(node, &link.peer_id, crate::relaysvc::is_relayed(link), addr);
+                    note_offer(node, &link.peer_id, &at, "cr", &f.head["nets"]);
                 }
                 // An answer to a batch we sent over this link, as a borrower (crvia).
                 if !crate::crvia::on_answer(peer, &f) {
@@ -1775,7 +1806,7 @@ fn note_offer(node: &Node, id: &str, addr: &str, kind: &str, nets: &Value) {
     }
     let o = all.entry(id.to_string()).or_default();
     o.at = now();
-    if !addr.ends_with(":0") {
+    if !addr.is_empty() && !addr.ends_with(":0") {
         o.addr = addr.to_string();
     }
     let m = if kind == "bk" { &mut o.bk } else { &mut o.cr };
@@ -1807,7 +1838,8 @@ fn serve_bk(node: &Node, link: &mut Link, addr: &str, h: &Value) -> Result<(), L
             if let Some(port) = h["port"].as_u64().filter(|p| *p <= u16::MAX as u64) {
                 let host = addr.rsplit_once(':').map(|x| x.0).unwrap_or(addr);
                 let dial = if addr.starts_with("wss://") { addr.to_string() } else { format!("{host}:{port}") };
-                if let Some(t) = h["nets"][node.params.net]["h"].as_u64() {
+                let dial = dial_kept(node, &link.peer_id, crate::relaysvc::is_relayed(link), &dial);
+                if let Some(t) = h["nets"][node.params.net]["h"].as_u64().filter(|_| !dial.is_empty()) {
                     note_bk(node, &link.peer_id, &dial, t);
                 }
                 note_offer(node, &link.peer_id, &dial, "bk", &h["nets"]);
@@ -2183,6 +2215,36 @@ mod bk_tests {
         assert_eq!(bk["203.0.113.5:8421"], 25, "the same host, its own announced port");
         assert_eq!(bk["wss://relay.example/mesh"], 30);
         assert_eq!(bk["198.51.100.7:8421"], 10, "another arcade's untouched");
+    }
+
+    /// A private address on a relay's word is kept only when that relay is a seed or the operator's own.
+    #[test]
+    fn a_relayed_links_private_address_needs_a_chosen_relay() {
+        let t = setup();
+        let (peer, relay) = ("d1".repeat(32), "d2".repeat(32));
+        let home = "192.168.1.20:8421";
+        let kept = |relayed: bool, dial: &str| dial_kept(&t.node, &peer, relayed, dial);
+        assert_eq!(kept(false, home), home, "a link of its own: where it comes from is known");
+        crate::relaysvc::relayed_for_test(&peer, &relay);
+        assert_eq!(kept(true, "9.9.9.9:8421"), "9.9.9.9:8421");
+        assert_eq!((kept(true, home), kept(true, "127.0.0.1:8421")), (String::new(), String::new()));
+        // The relay is linked at an address this arcade was given.
+        let at = "relay-chosen.example:8421";
+        crate::node::link_add(&t.node.links, at, &relay, now());
+        assert!(!address_known(&t.node, &peer, true), "not chosen");
+        chosen().insert(at.into());
+        assert!(!address_known(&t.node, &peer, true), "no link of its own up");
+        *direct_links().entry(relay.clone()).or_default() += 1;
+        assert!(address_known(&t.node, &peer, true));
+        assert_eq!(kept(true, home), home);
+        crate::relaysvc::relayed_for_test(&relay, &"d3".repeat(32));
+        assert!(!address_known(&t.node, &peer, true), "itself linked through a relay");
+        direct_links().remove(&relay);
+        chosen().remove(at);
+        // An offer with no address kept leaves the last one.
+        note_offer(&t.node, &peer, home, "bk", &json!({}));
+        note_offer(&t.node, &peer, "", "bk", &json!({}));
+        assert_eq!(t.node.offers.lock().unwrap()[&peer].addr, home);
     }
 
     /// One address for each arcade, of so many arcades.

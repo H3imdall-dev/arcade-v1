@@ -433,7 +433,8 @@ pub fn on_frame(node: &Node, head: &Value) {
     let now = arcade_app::now();
     let Some(recs) = head["recs"].as_array() else { return };
     for r in recs {
-        if !arcade_mesh::welcome::verify(r) {
+        // (Kept and passed on whole, as signed: a real one is under 500 bytes.)
+        if r.to_string().len() > crate::faucet::ASK_BYTES || !arcade_mesh::welcome::verify(r) {
             continue;
         }
         let (Some(addr), Some(at)) = (r["addr"].as_str(), r["at"].as_u64()) else { continue };

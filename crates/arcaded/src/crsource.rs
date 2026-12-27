@@ -160,7 +160,10 @@ pub fn ask(link: &mut dyn Pipe, addr: &str, net: &str, id: u64, calls: &Value, o
     } else {
         buf
     };
-    serde_json::from_slice(&body).map_err(|e| format!("bad answer: {e}"))
+    match crate::jsonroom::read(&body, crate::coreshare::MAX_ANSWER_ROOM).map_err(|e| format!("bad answer: {e}"))? {
+        Value::Array(v) => Ok(v),
+        _ => Err("bad answer: not a list".into()),
+    }
 }
 
 impl BlockSource for CoreShareSource<'_> {

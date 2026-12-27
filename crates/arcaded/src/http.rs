@@ -454,6 +454,22 @@ fn local(node: &Node, s: &TcpStream, r: &Req, behind_proxy: bool) -> bool {
     ip_local && loopback_host(r.headers.get("host").and_then(|v| v.as_str()), port(node)) && !proxied(r)
 }
 
+/// Asked from this computer, straight at this port, by a page that isn't this arcade's own. (A browser names the page in
+/// Origin, a program sends none. A proxy adds its headers, or passes on a Host without this port.)
+fn foreign_page(node: &Node, s: &TcpStream, r: &Req) -> bool {
+    let Some(origin) = r.headers.get("origin").and_then(|v| v.as_str()) else { return false };
+    let ours = own_origins(node).iter().any(|o| o == origin)
+        || ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"].contains(&origin)
+        || UI_ORIGINS.get().is_some_and(|v| v.iter().any(|o| o == origin));
+    let here = match (s.peer_addr(), s.local_addr()) {
+        (Ok(a), Ok(b)) => a.ip().to_canonical().is_loopback() || a.ip() == b.ip(),
+        _ => false,
+    };
+    let host = r.headers.get("host").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+    let at_port = host.ends_with(&format!(":{}", port(node))) || loopback_host(Some(&host), port(node));
+    !ours && here && at_port && !proxied(r)
+}
+
 /// A request a proxy, tunnel or CDN passed on: one of the headers they add to say whom they carry it for (any
 /// case, with - or _). A browser or a program on this computer sends none of them. (A proxy that adds none can't
 /// be told apart: that one needs --behind-proxy.)
@@ -672,6 +688,10 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
     // A mesh link over WebSocket (wss://<host>/mesh; a proxy in front holds the TLS): handed to the mesh, which treats
     // it as an inbound link from the client's address (the proxy's X-Forwarded-For, believed only from this computer).
     if r.method == "GET" && r.path == "/mesh" && r.headers.get("upgrade").and_then(|v| v.as_str()).is_some_and(|u| u.eq_ignore_ascii_case("websocket")) {
+        // Not for a web page of another site: it would link from inside this computer.
+        if !conf.behind_proxy && foreign_page(node, &s, &r) {
+            return respond(&mut s, status_line(403), "text/plain", &[], b"this page may not link to this arcade\n");
+        }
         let key = r.headers.get("sec-websocket-key").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let pre = rd.buffer().to_vec();
         let Ok(peer) = s.peer_addr().map(|a| a.ip()) else { return };
@@ -1911,6 +1931,33 @@ pub(crate) mod tests {
         }
         assert!(!loopback_host(None, 8420));
         assert!(loopback_host(Some("localhost"), 80));
+    }
+
+    #[test]
+    fn a_page_of_another_site_does_not_link_to_the_mesh() {
+        let t = crate::sitesvc::tests::shared();
+        // (The test node has no mesh port: a link let through ends with no answer, a page refused hears 403.)
+        let link = |host: &str, extra: &str| {
+            let raw = format!("GET /mesh HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n");
+            (ask(&t.node, &conf(), raw.as_bytes()), ask(&t.node, &Conf { site: None, behind_proxy: true }, raw.as_bytes()))
+        };
+        let own = "127.0.0.1:8420";
+        for (host, extra) in [
+            // Arcades and the Arcade Browser: programs, no Origin.
+            (own, ""), ("arcade.example", "X-Forwarded-For: 203.0.113.9\r\n"),
+            // This arcade's own window.
+            (own, "Origin: http://127.0.0.1:8420\r\n"), (own, "Origin: http://localhost:8420\r\n"), (own, "Origin: tauri://localhost\r\n"), (own, "Origin: http://tauri.localhost\r\n"),
+            // A site's page through a proxy or a tunnel: with its headers, or with the site's Host.
+            (own, "Origin: https://site.example\r\nX-Forwarded-For: 203.0.113.9\r\n"), (own, "Origin: https://site.example\r\nCf-Connecting-Ip: 203.0.113.9\r\n"),
+            ("arcade.example", "Origin: https://site.example\r\n"), ("arcade.example", "Origin: https://arcade.example\r\n"),
+        ] {
+            assert_eq!(link(host, extra).0, "", "{host} {extra}");
+        }
+        for (host, extra) in [(own, "Origin: https://site.example\r\n"), ("localhost:8420", "Origin: null\r\n"), ("[::1]:8420", "Origin: http://127.0.0.1:9000\r\n"), ("site.example:8420", "Origin: http://site.example:8420\r\n")] {
+            let (direct, proxied) = link(host, extra);
+            assert_eq!(status(&direct), "403", "{host} {extra}");
+            assert_eq!(proxied, "", "--behind-proxy: {host} {extra}");
+        }
     }
 
     #[test]
