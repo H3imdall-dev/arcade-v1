@@ -1273,12 +1273,12 @@ function drawPane(ch) {
       : v.mesh_parts && v.mesh_parts.names ? `Your ${ch.name} names are shown via the mesh, from an arcade keeping the names index.` : "";
     pane.replaceChildren(note && v.names ? h("p", { class: "note" }, note) : "",
       list.length ? h("div", { class: "wl-rows" }, list.map((n) => h("div", { class: "wl-row click", onclick: () => openExplorer("inscription", n.id) },
-        h("span", { class: "ic" }, "@"),
+        h("span", { class: "ic" }, "🌐"),
         h("div", { class: "mid" }, h("div", {}, n.name), h("div", { class: "s" }, n.first ? `Yours: the first claim of ${n.name}` : `Claimed earlier by someone else${n.held_by ? ` (${n.held_by.slice(0, 12)}…)` : ""}: this claim doesn't count`)),
         h("span", { class: "pill" + (n.first ? " ok" : " bad") }, n.first ? "Yours" : "Not first"),
         // Send: the inscription that holds the name, through the Send box (an address, an @tag or the address book).
         w && w.own ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickOrd({ id: n.id, n: n.number, label: `Name ${n.name}` }); } }, "Send") : "")))
-      : h("div", { class: "x-empty" }, !v.names ? note : "No names in this wallet. Claim one under Inscribe → Names."));
+      : h("div", { class: "x-empty" }, !v.names ? note : "No names in this wallet. Claim one under Inscribe → DNS names."));
   } else if (W.tab === "maps") {
     // Block maps this wallet holds, each the first claim of its block (explorer.maps_held), with its picture (its
     // block's transactions as squares: explorer.map_picture, drawn by the arcade from the block, read as they're shown).

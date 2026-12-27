@@ -498,6 +498,7 @@ I18N.add("fr", {
 "Name (required, up to 60)": "Nom (obligatoire, jusqu'à 60)",
 "Name (the website or app it is for)": "Nom (le site web ou l'app concerné)",
 "Name, e.g. Anti Doginal Dogs": "Nom, p. ex. Anti Doginal Dogs",
+"DNS names": "Noms DNS",
 "Names": "Noms",
 "Names · {0}": "Noms · {0}",
 "Needs {0} kept in full: its whole database is sealed.": "Nécessite {0} conservé en entier : toute sa base de données est scellée.",

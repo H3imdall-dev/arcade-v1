@@ -498,6 +498,7 @@ I18N.add("ru", {
 "Name (required, up to 60)": "Название (обязательно, до 60)",
 "Name (the website or app it is for)": "Название (сайт или приложение, для которого он)",
 "Name, e.g. Anti Doginal Dogs": "Название, например Anti Doginal Dogs",
+"DNS names": "DNS-имена",
 "Names": "Имена",
 "Names · {0}": "Имена · {0}",
 "Needs {0} kept in full: its whole database is sealed.": "Нужно, чтобы {0} хранилась полностью: запечатывается вся её база данных.",
