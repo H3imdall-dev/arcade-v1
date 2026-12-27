@@ -498,6 +498,7 @@ I18N.add("zh-Hans", {
 "Name (required, up to 60)": "名称（必填，最多 60 字）",
 "Name (the website or app it is for)": "名称（用于哪个网站或应用）",
 "Name, e.g. Anti Doginal Dogs": "名称，例如 Anti Doginal Dogs",
+"DNS names": "DNS 名称",
 "Names": "名称",
 "Names · {0}": "名称 · {0}",
 "Needs {0} kept in full: its whole database is sealed.": "需要完整保存 {0}：它的整个数据库都会被封存。",

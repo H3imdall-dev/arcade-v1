@@ -511,6 +511,7 @@ I18N.add("de", {
 "Name (required, up to 60)": "Name (erforderlich, bis zu 60)",
 "Name (the website or app it is for)": "Name (die Website oder App, für die er gilt)",
 "Name, e.g. Anti Doginal Dogs": "Name, z. B. Anti Doginal Dogs",
+"DNS names": "DNS-Namen",
 "Names": "Namen",
 "Names · {0}": "Namen · {0}",
 "Needs {0} kept in full: its whole database is sealed.": "Braucht {0} vollständig behalten: Seine gesamte Datenbank wird versiegelt.",

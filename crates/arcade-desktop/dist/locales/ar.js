@@ -498,6 +498,7 @@ I18N.add("ar", {
 "Name (required, up to 60)": "الاسم (مطلوب، حتى 60)",
 "Name (the website or app it is for)": "الاسم (الموقع أو التطبيق المخصص له)",
 "Name, e.g. Anti Doginal Dogs": "الاسم، مثلًا Anti Doginal Dogs",
+"DNS names": "أسماء DNS",
 "Names": "الأسماء",
 "Names · {0}": "الأسماء · {0}",
 "Needs {0} kept in full: its whole database is sealed.": "يحتاج {0} محفوظة بالكامل: قاعدة بياناتها كلها مختومة.",
