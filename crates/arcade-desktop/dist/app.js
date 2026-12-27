@@ -22,6 +22,14 @@ document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click
   refresh();
 }));
 
+// A file or a link dropped beside a place that takes it does nothing: the webview would open it in place of this page.
+// (WebKitGTK lists a file only as "text/uri-list", as it does a link.)
+for (const ev of ["dragenter", "dragover", "drop"]) window.addEventListener(ev, (e) => {
+  const has = (t) => !!e.dataTransfer?.types.includes(t), on = (q) => !!e.target.closest?.(q);
+  if (e.defaultPrevented || !(has("Files") || has("text/uri-list")) || on("input[type=file]") || (!has("Files") && on("input, textarea"))) return;
+  e.preventDefault();   // (no dropEffect "none": WebKit then takes the drop as not handled here, and opens it)
+});
+
 let state = { wallet: false, keys: [], claims: [] };
 
 async function refreshHome() {
@@ -355,7 +363,7 @@ function chainChips(c) {
   if (x) out.push(x.same === true ? chip(`ledger matches ours to ${num(x.at)}`, "on") : x.same === false ? chip(`ledger differs from ours at ${num(x.at)}`, "bad") : chip(`ledger at ${num(x.h)}`));
   return out;
 }
-const IX_NAMES = { addresses: "addresses", ord: "inscriptions", tokens: "tokens", names: "names", maps: "maps", hdplay: "games", ledger: "arcade ledger", profiles: "profiles", messages: "messages" };
+const IX_NAMES = { addresses: "addresses", ord: "inscriptions", tokens: "tokens", names: "names", maps: "maps", hdplay: "HDPlay games", ledger: "arcade ledger", profiles: "profiles", messages: "messages" };
 // An arcade's round trip (mesh.overview ping_ms, the least of its link's last pings): "—" when not linked or not
 // timed yet; marked when the link goes through a relay.
 function pingPill(a) {
@@ -2060,9 +2068,9 @@ async function aidSites() {
 // which name their keys themselves; it is never put in this picker.
 function aidOpen() {
   $("aid-slot").append($("aid-panel"));
-  $("aid-modal").hidden = false; aidSites();
+  $("aid-modal").hidden = false; document.documentElement.classList.add("aid-up"); aidSites();
 }
-function aidClose() { aidCamStop(); aidScreenStop(); $("aid-home").append($("aid-panel")); $("aid-modal").hidden = true; }
+function aidClose() { aidCamStop(); aidScreenStop(); $("aid-home").append($("aid-panel")); $("aid-modal").hidden = true; document.documentElement.classList.remove("aid-up"); }
 $("w-aid-open").addEventListener("click", () => { askNotePermission(); aidOpen(); });
 $("aid-close").addEventListener("click", aidClose);
 $("aid-modal").addEventListener("click", (e) => { if (e.target === $("aid-modal")) aidClose(); });

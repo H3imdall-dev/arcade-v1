@@ -584,8 +584,9 @@
     el("span", { class: "rs-ic" }, o.ic), el("span", { class: "rs-t" }, o.label), o.dot != null ? el("span", { class: "rs-dot" + (o.dot ? " n" : ""), title: o.dot ? o.dot + " new" : "Something new" }, o.dot || "") : null,
     el("button", { class: "rs-x", title: "Close", onclick: (e) => { e.stopPropagation(); o.x(); } }, "✕"));
     if (o.drag != null) {
-      t.addEventListener("dragstart", () => { dragFrom = o.drag; t.classList.add("drag"); });
-      t.addEventListener("dragend", () => t.classList.remove("drag"));
+      // (Some webviews drop nothing when the drag carries nothing.)
+      t.addEventListener("dragstart", (e) => { dragFrom = o.drag; e.dataTransfer.setData("application/x-arcade-tab", "1"); t.classList.add("drag"); });
+      t.addEventListener("dragend", () => { dragFrom = -1; t.classList.remove("drag"); });
       t.addEventListener("dragover", (e) => e.preventDefault());
       t.addEventListener("drop", (e) => { e.preventDefault(); if (dragFrom < 0 || dragFrom === o.drag) return; const [m] = st.tabs.splice(dragFrom, 1); st.tabs.splice(o.drag, 0, m); dragFrom = -1; save(); render(); });
     }
@@ -773,7 +774,8 @@
     // (defaultPrevented: a screen took the key itself, as the Terminal does Ctrl+L.)
     if (!R.classList.contains("rs") || e.defaultPrevented) return;
     const c = e.ctrlKey || e.metaKey;
-    const k = e.key.toLowerCase();
+    // (e.code: Linux gives Shift+Tab the key "Unidentified".)
+    const k = e.code === "Tab" ? "tab" : e.key.toLowerCase();
     const all = () => { const out = []; st.tabs.forEach((t) => { if (t.k === "w3g") { const ws = w3tabs(); if (ws.length) ws.forEach((w) => out.push({ w })); else out.push({ r: { k: "w3" } }); } else out.push({ r: t }); }); return out; };
     const cur = () => all().findIndex((x) => (x.w ? st.focus.k === "w3" && x.w.classList.contains("on") : same(refOfTab(x.r), st.focus)));
     const use = (x) => { if (x.w) { useRef({ k: "w3" }); x.w.querySelector(".b-tab-go")?.click(); } else useRef(refOfTab(x.r)); };
@@ -790,7 +792,7 @@
     }
     else if (c && k === "d") { e.preventDefault(); star(); }
     else if (c && e.key === "\\") { e.preventDefault(); if (st.split) unsplit(st.split[st.pf]); else splitMenu(byId("rs-splitbtn")); }
-    else if (c && e.key === "Tab") { e.preventDefault(); const a = all(), i = cur(); if (a.length) use(a[(i + (e.shiftKey ? a.length - 1 : 1) + a.length) % a.length]); }
+    else if (c && k === "tab") { e.preventDefault(); const a = all(), i = cur(); if (a.length) use(a[(i + (e.shiftKey ? a.length - 1 : 1) + a.length) % a.length]); }
     else if (c && /^[1-9]$/.test(e.key)) { const a = all(); const x = e.key === "9" ? a[a.length - 1] : a[+e.key - 1]; if (x) { e.preventDefault(); use(x); } }
     else if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); nav("back"); }
     else if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); nav("fwd"); }
