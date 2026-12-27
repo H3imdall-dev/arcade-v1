@@ -24,7 +24,7 @@ fn set_state(node: &Node, s: String) {
 fn follow_offers(node: &Node, syncer: &Syncer) {
     let p = node.params;
     let ours = || node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64).unwrap_or(0);
-    for (id, addr, kind, their) in node.offers_for(p.key) {
+    for (id, addr, kind, their) in node.block_offers(p.key) {
         if their <= ours() {
             continue;
         }
@@ -160,8 +160,12 @@ pub fn run(node: Arc<Node>) {
         let Some(mut peer) = Node::dial_first(p, &candidates[..candidates.len().min(DIAL_ROUND)], true)
         else {
             // No coin peer answers (an address book gone stale, a network that drops the coin's port):
-            // the blocks from V1.0 arcades on the mesh meanwhile, then the coin peers again.
-            if node.mesh_bootstrap {
+            // the blocks from V1.0 arcades on the mesh meanwhile, then the coin peers again. Taking blocks from the
+            // operator's own Core only (crate::localcore): it's that Core that doesn't answer, and nobody else is asked.
+            if let Some(l) = crate::localcore::get(&node, p.net).filter(|l| l.only) {
+                let th = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height).unwrap_or(0);
+                set_state(&node, format!("at {th}, waiting for your {} Core at {}: it doesn't answer (start it, or chains.local_core only false to use the network too)", p.name, l.addr));
+            } else if node.mesh_bootstrap {
                 set_state(&node, "no coin peer reachable; syncing from the mesh".into());
                 mesh_bootstrap(&node, &syncer);
                 follow_offers(&node, &syncer);

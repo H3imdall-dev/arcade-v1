@@ -741,7 +741,7 @@ pub fn run(node: &Node, p: &'static ChainParams, syncer: &Syncer, top: u32, on_p
     if top <= tip + 10 {
         return Ok(0);
     }
-    let offers = node.offers_for(p.key);
+    let offers = node.block_offers(p.key);
     let cr: Vec<&(String, String, &'static str, u64)> = offers.iter().filter(|o| o.2 == "cr").collect();
     // Hashes ahead: a P2P peer if one answers (fast), else an arcade's Core node.
     let tip_hash = node.chain.tip(c).map_err(|e| e.to_string())?.map(|t| t.hash).ok_or("no tip")?;
@@ -836,7 +836,7 @@ pub fn run_store(node: &Node, p: &'static ChainParams, hashes: &[Hash256], min_h
     if hashes.is_empty() {
         return Round::default();
     }
-    let offers = node.offers_for(p.key);
+    let offers = node.block_offers(p.key);
     let arcades = dial_offers(node, p, &offers, min_h);
     store_round(&node.chain, p, hashes, arcades, Some((node, min_h)), Duration::from_secs(360), on_progress, room, stop)
 }

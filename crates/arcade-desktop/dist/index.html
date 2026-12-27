@@ -466,7 +466,7 @@
           <p class="opt" id="c-core-q">Do you already run this coin's Core node on this computer?</p>
           <div class="modes" id="c-core-pick">
             <label class="mode sel"><input type="radio" name="c-core" value="no" checked><b>No</b><small id="c-core-no">Download it: headers first, then the blocks from many sources at once, built in bulk.</small></label>
-            <label class="mode"><input type="radio" name="c-core" value="yes"><b>Yes, use its data</b><small>Its folder is read in place and never changed. Stop that Core before the install starts.</small></label>
+            <label class="mode"><input type="radio" name="c-core" value="yes"><b>Yes, use its data</b><small>Its folder is read in place and never changed. Stopped, its blocks are copied in at once. Still running, the arcade takes every block from it and downloads nothing.</small></label>
           </div>
           <input id="c-core-dir" type="text" spellcheck="false" autocomplete="off" placeholder="Its data folder, e.g. /home/you/.dogecoin or C:\Users\you\AppData\Roaming\Dogecoin" hidden>
         </div>
@@ -772,7 +772,7 @@
     <p class="opt">Do you already run a Core node for any of these coins on this computer?</p>
     <div class="modes" id="cp-core-pick">
       <label class="mode sel"><input type="radio" name="cp-core" value="no" checked><b>No</b><small>Download them: where a chain allows it, headers first, then the blocks from many sources at once, built in bulk.</small></label>
-      <label class="mode"><input type="radio" name="cp-core" value="yes"><b>Yes</b><small>Give its data folder below: it is read in place and never changed. Stop that Core before its chain's turn.</small></label>
+      <label class="mode"><input type="radio" name="cp-core" value="yes"><b>Yes</b><small>Give its data folder below: it is read in place and never changed. Stopped, it is copied in at its chain's turn. Still running, the arcade takes every block from it and downloads nothing.</small></label>
     </div>
     <div id="cp-core-dirs" hidden></div>
     <h3>Earn ARCADE</h3>

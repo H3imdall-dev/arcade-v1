@@ -1075,14 +1075,51 @@ fn add_now(node: &Arc<Node>, key: &str, mode: &str, indexes: Vec<String>) -> Res
     launch(node, key, mode, indexes, arcade_app::now(), false, share)?;
     save(node);
     let _ = node.app.event("chains", &format!("installing {} ({mode}{})", p.name, if init { ", init: headers, then blocks stored only, then built in bulk" } else { "" }));
-    // The operator's own Core folder (chains.add core_dir): read in place now. When that fails
-    // (Core still running, folder gone), the install carries on from the network and says why.
+    // The operator's own Core folder (chains.add core_dir). Stopped: read in place now, and that Core comes first
+    // among the chain's peers afterwards. Still running: the chain follows it as its only peer (crate::localcore),
+    // so nothing is downloaded. When neither works (folder gone), the install carries on from the network and says why.
     if let Some(dir) = crate::coreboot::take_dir(node, key).filter(|_| !init) {
-        if let Err(e) = crate::coreboot::start_from_dir(node, key, &dir) {
-            let _ = node.app.event("chains", &format!("{}: not read from the Core folder {dir} ({e}); syncing from the network instead (arcade chain copy start {key} --from-dir <path> to try again)", p.name));
+        if let Some(e) = from_own_core(node, p, &dir) {
+            let _ = node.app.event("chains", &format!("{}: not taken from your Core ({dir}: {e}); syncing from the network instead (arcade chain copy start {key} --from-dir <path>, or chains.local_core, to try again)", p.name));
         }
     }
     status(node, key)
+}
+
+/// The install's start from the operator's own Core (its data folder `dir`): None when it is under way, else why not.
+/// A running Core is followed as the chain's only peer; a stopped one is read in place, then kept first among peers.
+fn from_own_core(node: &Arc<Node>, p: &'static ChainParams, dir: &str) -> Option<String> {
+    let path = crate::localcopy::normalize(dir);
+    let local = |only: bool| -> Result<(), String> {
+        let addr = crate::localcore::addr_from_dir(p, &path)?;
+        let l = crate::localcore::Local { addr, only, dir: Some(path.display().to_string()), since: arcade_app::now() };
+        crate::localcore::set(node, p, Some(l));
+        Ok(())
+    };
+    match crate::coreboot::start_from_dir(node, p.key, dir) {
+        Ok(_) => {
+            // Its folder is being read; afterwards its Core (when started again) is the first peer, not the only one.
+            if let Err(e) = local(false) {
+                let _ = node.app.event("chains", &format!("{}: read from your Core's folder; it isn't kept as a peer afterwards ({e})", p.name));
+            }
+            None
+        }
+        Err(e) if e.starts_with("a Core node is running") => {
+            let addr = match crate::localcore::addr_from_dir(p, &path) {
+                Ok(a) => a,
+                Err(why) => return Some(why),
+            };
+            if let Err(why) = crate::localcore::probe(p, &addr) {
+                return Some(format!("it runs, but {why}"));
+            }
+            if let Err(why) = local(true) {
+                return Some(why);
+            }
+            let _ = node.app.event("chains", &format!("{}: following your running Core at {addr}: every block comes from it, nothing from the internet (each one checked here)", p.name));
+            None
+        }
+        Err(e) => Some(e),
+    }
 }
 
 /// A mode and index set for a chain not installed yet, checked: the indexes it asks for, riders bringing ord.
@@ -1510,6 +1547,12 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
     let best = node.chain.best_header(c).ok().flatten().and_then(|h| node.chain.header(c, &h).ok().flatten()).map(|r| r.height as u64).unwrap_or(0);
     let peer = run.as_ref().map(|r| r.peer_tip.load(Ordering::Relaxed) as u64).unwrap_or(best).max(best);
     let src = run.as_ref().map(|r| r.source.lock().unwrap().clone()).unwrap_or_default();
+    // Blocks from the operator's own Core on this computer (crate::localcore): said on the Source row.
+    let local_core = crate::localcore::status(node, p);
+    let src = match local_core["about"].as_str() {
+        Some(about) if !src.starts_with("asking") && !src.contains("copy") => if src.is_empty() { about.to_string() } else { format!("{about} · {src}") },
+        _ => src,
+    };
     let mut stages = vec![
         json!({"name": "Source", "detail": if src.is_empty() { "this arcade's own chain".to_string() } else { src.clone() },
                "pct": if src.starts_with("asking") { 0.0 } else { 100.0 }, "info": true}),
@@ -1768,7 +1811,7 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
     Ok(json!({"key": key, "name": p.name, "installed": true, "home": home, "mode": mode, "indexes": indexes, "init": init.map(|x| x.as_str()),
               "init_timing": if init.is_some() { json!(node.chain.init_timing(c)) } else { Value::Null },
               "drive_pace": if init.is_some() { crate::drivepace::note(c) } else { None },
-              "state": state, "overall": overall, "eta_secs": eta, "stages": stages, "tip": tip, "copy": copy, "borrowed": borrowed, "watch": crate::watchdog::status(key),
+              "state": state, "overall": overall, "eta_secs": eta, "stages": stages, "tip": tip, "copy": copy, "local_core": local_core, "borrowed": borrowed, "watch": crate::watchdog::status(key),
               "borrow_state": if borrowed { crate::borrow::state_text(p.key) } else { None }}))
 }
 
@@ -1975,21 +2018,22 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
         return;
     }
     let set = |s: String| *run.state.lock().unwrap() = s;
-    // Bootstrapping from a copy instead (crate::coreboot).
-    if crate::coreboot::held(p.key) {
+    // Bootstrapping from a copy instead (crate::coreboot), or taking blocks from the operator's own Core only
+    // (crate::localcore): no arcade is asked, so don't wait for their offers.
+    if crate::coreboot::held(p.key) || crate::localcore::only(node, p.key) {
         return;
     }
     let ours = || node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64).unwrap_or(0);
     let fresh = ours() == 0;
     // Already hearing offers (the usual case once installed): no need to wait for more.
-    let wait_max = Duration::from_secs(if fresh { 90 } else if node.offers_for(p.key).is_empty() { 20 } else { 0 });
+    let wait_max = Duration::from_secs(if fresh { 90 } else if node.block_offers(p.key).is_empty() { 20 } else { 0 });
     let t0 = std::time::Instant::now();
     let mut first: Option<std::time::Instant> = None;
     loop {
         if run.stop.load(Ordering::Relaxed) || run.paused.load(Ordering::Relaxed) {
             return;
         }
-        let n = node.offers_for(p.key).len();
+        let n = node.block_offers(p.key).len();
         if n > 0 && first.is_none() {
             first = Some(std::time::Instant::now());
         }
@@ -2001,7 +2045,7 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
         *run.source.lock().unwrap() = format!("asking the arcade mesh ({}s, {} offer{} so far)", t0.elapsed().as_secs(), n, if n == 1 { "" } else { "s" });
         std::thread::sleep(Duration::from_secs(2));
     }
-    let offers = node.offers_for(p.key);
+    let offers = node.block_offers(p.key);
     if offers.is_empty() {
         *run.source.lock().unwrap() = format!("{} P2P network (no arcade on the mesh offers it)", p.name);
         let _ = node.app.event("chains", &format!("no arcade on the mesh offers {}; using its P2P network", p.name));
@@ -2461,14 +2505,18 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
             // (When the coin's P2P network is failing too, any arcade that is ahead serves new blocks.)
             let p2p_failing = run.state.lock().unwrap().starts_with("headers:") || run.state.lock().unwrap().starts_with("no ");
             let gap = if p2p_failing { 0 } else { 1000 };
-            if ahead_by(&node.offers_for(p.key), ours, gap) && last_mesh.elapsed() > Duration::from_secs(if p2p_failing { 20 } else { 60 }) {
+            if ahead_by(&node.block_offers(p.key), ours, gap) && last_mesh.elapsed() > Duration::from_secs(if p2p_failing { 20 } else { 60 }) {
                 mesh_first(&node, &run, &syncer);
                 last_mesh = std::time::Instant::now();
             }
         }
         // Relay on: the peer announces its unconfirmed transactions, pooled while synced (below).
         let Some(mut peer) = Node::dial_first(p, &node.coin_candidates(p), true) else {
-            set(format!("no {} peer reachable; retrying", p.name));
+            match crate::localcore::get(&node, p.net).filter(|l| l.only) {
+                // Only the operator's own Core is used (crate::localcore): say it's that one that doesn't answer.
+                Some(l) => set(format!("waiting for your {} Core at {}: it doesn't answer (start it, or chains.local_core only false to use the network too)", p.name, l.addr)),
+                None => set(format!("no {} peer reachable; retrying", p.name)),
+            }
             // New blocks come from the arcade mesh then: the indexes still walk what is stored.
             walk_indexes(&node, &run, 40);
             std::thread::sleep(Duration::from_secs(20));
@@ -2542,7 +2590,7 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                 Err(e) => {
                     // When the coin's P2P peers fail, new blocks come from the arcade mesh.
                     let tip = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height).unwrap_or(0);
-                    if node.offers_for(p.key).is_empty() {
+                    if node.block_offers(p.key).is_empty() {
                         set(format!("headers: {e}"));
                     } else {
                         set(format!("synced at {tip} · new blocks from the arcade mesh ({} P2P doesn't answer)", p.name));
@@ -2621,7 +2669,7 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
 /// over a minute ago)? The same rule as the top of `follow`'s loop when P2P is working.
 fn far_ahead_on_mesh(node: &Node, p: &ChainParams, since_mesh: Duration) -> bool {
     let ours = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64).unwrap_or(0);
-    since_mesh > Duration::from_secs(60) && ahead_by(&node.offers_for(p.key), ours, 1000)
+    since_mesh > Duration::from_secs(60) && ahead_by(&node.block_offers(p.key), ours, 1000)
 }
 
 /// Does any offer's tip exceed `ours + gap`?
