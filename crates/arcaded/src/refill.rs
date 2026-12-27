@@ -169,7 +169,7 @@ pub fn spread(v: Vec<Source>) -> Vec<Source> {
 /// Where the blocks around height `h0` can be asked for.
 pub fn sources(node: &Node, p: &'static ChainParams, h0: u32) -> Vec<Source> {
     let mut v = Vec::new();
-    for (id, addr, kind, _) in node.offers_for(p.key) {
+    for (id, addr, kind, _) in node.block_offers(p.key) {
         if !crate::shares::may_hold_blocks(node, p, &id, h0) {
             continue;
         }

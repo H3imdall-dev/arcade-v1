@@ -84,7 +84,7 @@ fn sources<'a>(node: &'a Node, p: &'static ChainParams, max: usize) -> Vec<Box<d
             out.push(Box::new(peer));
         }
     }
-    for (_, addr, kind, _) in node.offers_for(p.key) {
+    for (_, addr, kind, _) in node.block_offers(p.key) {
         if out.len() >= max {
             break;
         }

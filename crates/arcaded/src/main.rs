@@ -87,6 +87,7 @@ mod coreboot;
 mod coreshare;
 mod leveldb;
 mod localcopy;
+mod localcore;
 mod crsource;
 mod crvia;
 mod explorer;

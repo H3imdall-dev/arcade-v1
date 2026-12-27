@@ -747,7 +747,7 @@ fn headers_round(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer, round: u32) 
     // Arcades offering the chain over bk answer headers from their own checked chain. (Those
     // answering through a Core node send headers only with their blocks: no use here.)
     let mut mesh: Vec<(String, crate::meshsource::MeshSource)> = node
-        .offers_for(p.key)
+        .block_offers(p.key)
         .into_iter()
         .filter(|o| o.2 == "bk")
         .take(HEADER_PEERS)

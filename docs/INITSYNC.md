@@ -78,8 +78,10 @@ gets init. Example of `init_auto`:
 run Dogecoin Core on this computer?"). Yes, with its data folder: `chains.add` gets `core_dir`
 (CLI `--core <datadir>`), the folder is checked at once (a Core datadir of this chain, not pruned)
 and read in place when the install starts (`chains.copy_from_dir`, crate::localcopy), which is
-faster than any download. That Core must be stopped by then; if it isn't, the install carries on
-from the network and the event log says why. `chains.list` says per chain whether a new install
+faster than any download. If that Core is still running then, the chain follows it instead, as its
+only coin peer (`chains.local_core`, docs/CORE-BACKED.md): every block comes from it over P2P on this
+computer and nothing is downloaded. Only when neither works (the folder gone, a Core that takes no
+connections) does the install carry on from the network, and the event log says why. `chains.list` says per chain whether a new install
 on this arcade's own drive would be an init install (`init_install`, with `init_why_not` and
 `init_auto` as in chains.add's answer), for the installer's wording. A chain added on another
 drive is decided for that drive when it is added.

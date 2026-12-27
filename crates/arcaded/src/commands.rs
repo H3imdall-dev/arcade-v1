@@ -462,6 +462,7 @@ cmds! {
     "chains.copy_status" Public "key?" "Core-data copies (cb) linked arcades offer for installed chains, the fetch and import in progress, and whether a chain's coin set is trusted from a copy or verified.";
     "chains.copy_start" Admin "key, what?" "Bootstrap a chain from the best copy offered: what = coins (the coin set; missing blocks are fetched from the network and stored, default) or all (the copy's blocks too).";
     "chains.copy_from_dir" Admin "key, dir" "Bootstrap a chain once from a Core datadir on this computer (dir: the folder holding blocks/ and chainstate/, e.g. an old arcade's Dogecoin Core), instead of a copy fetched over the mesh. Read in place and never written; refused while that Core runs (stop it first), if pruned, or of another chain. Taken in as an all copy (headers checked by proof of work, every coin against our blocks), trusted until re-checked from the blocks in the background. This arcade keeps its own database afterwards: the folder can be removed later.";
+    "chains.local_core" Admin "key, addr?, dir?, only?, off?" "Take a chain's blocks from its Core already running on this computer, as a P2P peer (no download, no RPC password, any Core version): addr host:port of its P2P listener, or dir its data folder (its conf's port= and bind=), else 127.0.0.1 and the chain's P2P port. Checked by a handshake first. only (default true): that Core is the chain's only coin peer and no arcade on the mesh is asked for blocks, so nothing comes from the internet; false: it comes first, then the usual peers. off: true forgets it. Every block is checked as from any peer. chains.status shows it as local_core.";
     "chains.copy_cancel" Admin "key" "Stop fetching a copy (its pieces are deleted) or decline the offer: the chain syncs the usual way.";
     "chains.refill" Admin "key, from?, to?, sources?" "Fetch back block bodies lost here (pruned, and no sealed copy answers for them) between from and to (default: the whole chain), 50 at a time: a batch is taken only when at least sources (default 2, at most 5) independent sources (different node ids and IP addresses: arcades holding the blocks, arcades lending their Core, coin P2P peers) sent the same bytes, each block matching our header, merkle root and stored txids. Runs in the background; see chains.refill_status.";
     "chains.refill_status" Public "key?" "Block refills (chains.refill): state, heights from/to/at, lost bodies found, restored, batches that couldn't be agreed, and the sources that agreed last.";
@@ -758,6 +759,9 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("data", "string", "Data: text, or base64 with encoding base64."),
     ("description", "string", "Free text."),
     ("dir", "string", "A folder on this computer."),
+    ("addr", "string", "host:port of a node on this computer (its P2P listener)."),
+    ("only", "boolean", "Use only this source (true) or it first, then the others (false)."),
+    ("off", "boolean", "true: forget it."),
     ("direction", "string", "in, out or both."),
     ("dismiss", "boolean", "Hide the keep prompt for good (sets nothing)."),
     ("drive", "string", "A drive from chains.drives (home = this arcade's own)."),
