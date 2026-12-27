@@ -4,12 +4,17 @@ C never installs ARCADE (it borrows it from A, so its tag tables are borrowed to
 @alice, the feed's tag filter, follow @alice, follows @alice and a wallet.send to @alice all find alice's address, and a
 vault.put for @alice from another address is refused (the tag isn't taken for free).
 
+A payment to @alice rests on two independent arcades naming the same holder: with A alone the send is refused and nothing
+leaves C; once B, on another address, keeps ARCADE too, the same send goes through.
+
 Run inside: unshare -Urn sh -c "ip link set lo up; python3 borrowtags.py ARCADED WORKDIR"
 """
 import hashlib, json, os, shutil, socket, subprocess, sys, time
 
 EXE, WORK = sys.argv[1], sys.argv[2]
-PORTS = {"A": (18641, 18651), "C": (18642, 18652)}
+PORTS = {"A": (18641, 18651), "C": (18642, 18652), "B": (18643, 18653)}
+# B is dialed at another address, so C counts A and B as two hosts.
+HOSTS = {"A": "127.0.0.1", "B": "127.77.0.1"}
 procs = {}
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
@@ -52,8 +57,8 @@ def call(n, cmd, **p):
 def start(n, peer=None, settings=None, env=None):
     http, mesh = PORTS[n]
     args = ["nice", "-n", "19", EXE, "--home", home(n), "--http-port", str(http), "--mesh-port", str(mesh), "--stun-port", "0", "--no-seeds"]
-    if peer:
-        args += ["--mesh-peer", f"127.0.0.1:{PORTS[peer][1]}"]
+    for x in peer or "":
+        args += ["--mesh-peer", f"{HOSTS[x]}:{PORTS[x][1]}"]
     if settings:
         args += ["--arc-local", settings]
     log = open(os.path.join(WORK, f"{n}.log"), "a")
@@ -113,6 +118,18 @@ def tag_status(n, tag):
     return None
 
 
+def claim(n, tag):
+    """Claims @tag; a new wallet's proofs must be in a block first, so `proofs_wait` is asked again."""
+    t = time.time()
+    while True:
+        try:
+            return call(n, "tag.claim", tag=tag, chain="arctest")
+        except RuntimeError as e:
+            if "proofs_wait" not in str(e) or time.time() - t > 300:
+                raise
+        time.sleep(3)
+
+
 def main():
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK)
@@ -138,7 +155,7 @@ def main():
     print("1. A writes until it has ARCADE to spare, then claims @alice on ARCADE")
     if not wait("A has 3 ARCADE", lambda: call("A", "wallet.send", chain="arctest", to=a_arc, amount=300_000_000) is not None, 1500, show=lambda: f"height A {h('A')}"):
         return 1
-    call("A", "tag.claim", tag="alice", chain="arctest")
+    claim("A", "alice")
     if not wait("@alice confirmed on A", lambda: tag_status("A", "alice") == "confirmed", 600, show=lambda: f"A height {h('A')} claim {tag_status('A', 'alice')}"):
         fails.append("A's claim of @alice didn't confirm")
         return 1
@@ -153,7 +170,7 @@ def main():
     print("2. A posts on the feed")
     post = call("A", "feed.post", text="hello from alice", channel="borrowtags")
     post_tx = post.get("txid")
-    start("C", peer="A", settings=sp)
+    start("C", peer="AB", settings=sp)
     call("C", "wallet.create")
     print("3. C (ARCADE not installed) borrows it")
     if not wait("C borrows arctest", lambda: borrowed("C")[0] and (borrowed("C")[1].get("tip") or 0) > 0, 300, show=lambda: json.dumps(borrowed("C")[1])[:200]):
@@ -166,13 +183,17 @@ def main():
         return 1
     # Other arcades' index rows (posts, profiles, the tag table) are shown only to an arcade with its own @handle
     # (crate::handlegate): C claims @carol first, as a new operator does.
-    call("C", "tag.claim", tag="carol", chain="arctest")
+    claim("C", "carol")
     if not wait("@carol confirmed on C", lambda: tag_status("C", "carol") == "confirmed", 600, show=lambda: f"C claim {tag_status('C', 'carol')}"):
         fails.append("C's claim of @carol didn't confirm")
     same = lambda a: a and b58decode(a) == b58decode(alice_addr)
-    print("4. On C: msg.who @alice")
-    if not wait("msg.who @alice on C", lambda: same(call("C", "msg.who", name="@alice").get("address")), 120, show=lambda: json.dumps(call("C", "ledger.lent"))[:300]):
-        fails.append("msg.who @alice doesn't find alice on C")
+    print("4. On C: msg.who @alice, with A the only other arcade, is refused")
+    try:
+        call("C", "msg.who", name="@alice")
+        fails.append("msg.who @alice was answered on one arcade's word")
+    except RuntimeError as e:
+        if "only one other arcade could confirm" not in str(e):
+            fails.append(f"msg.who was refused for the wrong reason: {e}")
     lent_tags = lambda: ((call("C", "ledger.lent").get("arctest") or {}).get("tables", {}).get("tag") or {}).get("rows", 0)
     if not wait("C holds A's tag table (lent rows)", lambda: lent_tags() >= 2, 300, show=lambda: f"lent tag rows {lent_tags()}"):
         fails.append("C's lent tag table stays empty")
@@ -190,7 +211,34 @@ def main():
         return [p.get("txid") for p in call("C", "feed", tag="alice", order="new", channel="borrowtags").get("posts", [])]
     if not wait("C's feed for @alice lists A's post", lambda: post_tx in feed_alice(), 180, show=lambda: feed_alice()):
         fails.append("feed tag=alice on C doesn't list alice's post")
-    print("7. On C: wallet.send to @alice")
+    print("7. On C: wallet.send to @alice, with A the only other arcade")
+    before = arc_balance("C")
+    try:
+        call("C", "wallet.send", chain="arctest", to="@alice", amount=10_000_000, send=True)
+        fails.append("a send to @alice went out on one arcade's word")
+    except RuntimeError as e:
+        print("   refused:", e)
+        if "only one other arcade could confirm" not in str(e) or "Nothing was sent" not in str(e):
+            fails.append(f"the send was refused for the wrong reason: {e}")
+    if arc_balance("C") != before:
+        fails.append("C's balance changed after a refused send")
+    print("   B keeps ARCADE too")
+    start("B", peer="A", settings=sp)
+    call("B", "chains.add", key="arctest")
+    idb = call("B", "status")["node_id"]
+    if not wait("B follows A", lambda: h("B") >= h("A") - 2 and h("B") > 0, 300, show=lambda: f"heights A {h('A')} B {h('B')}"):
+        fails.append("B doesn't follow")
+    if not wait("C is linked to B", lambda: any(x["node"] == idb and x["linked"] for x in call("C", "mesh.overview")["arcades"]), 300):
+        fails.append("C doesn't link to B")
+    t = time.time()
+    def preview():
+        call("C", "wallet.send", chain="arctest", to="@alice", amount=10_000_000)
+        return True
+    if not wait("C can pay @alice", preview, 300):
+        fails.append("two arcades up, and the send to @alice is still refused")
+    print(f"   two arcades agree after {time.time() - t:.0f} s")
+    if not wait("msg.who @alice on C", lambda: same(call("C", "msg.who", name="@alice").get("address")), 120):
+        fails.append("msg.who @alice doesn't find alice on C")
     try:
         r = call("C", "wallet.send", chain="arctest", to="@alice", amount=10_000_000, send=True)
         tx = r.get("txid") or (r.get("broadcast") or {}).get("txid")
