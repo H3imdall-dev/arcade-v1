@@ -74,6 +74,8 @@ const AGREE_ASK: usize = 8;
 const AGREE_AGAIN: u64 = 60;
 /// Green needs lenders on AGREE+ hosts to have named our block at least this recently.
 const AGREE_FRESH: u64 = 900;
+/// A lender whose blocks didn't pass on a chain with a new difficulty rule rests this long, for that chain alone.
+const REFUSED_REST: u64 = 3600;
 /// A lender's host name, looked up for counting lenders by address, is kept this long.
 const RESOLVE_KEEP: u64 = 600;
 /// Most block hashes asked of a lender in one call when comparing (coin scans).
@@ -384,6 +386,8 @@ struct State {
     resolved: Mutex<BTreeMap<String, (u64, Option<std::net::IpAddr>)>>,
     /// chain key -> lender host -> (named the agreed block when last compared, when)
     named: Mutex<BTreeMap<String, BTreeMap<String, (bool, u64)>>>,
+    /// (chain key, lender addr) -> when a block of its branch last didn't pass ([`refuse`])
+    refused: Mutex<BTreeMap<(String, String), u64>>,
     /// chain key -> the wallet's coins as a lender reads them above the followed tip (the ARCADE chain, behind its headers)
     ahead: Mutex<BTreeMap<String, Ahead>>,
 }
@@ -393,6 +397,24 @@ static ST: LazyLock<State> = LazyLock::new(State::default);
 fn recent_fails(addr: &str) -> usize {
     let cut = arcade_app::now().saturating_sub(600);
     ST.health.lock().unwrap().get(addr).map(|h| h.fails.iter().filter(|t| **t >= cut).count()).unwrap_or(0)
+}
+
+/// A lender whose blocks don't pass on a chain with a new difficulty rule may never have taken it: left out for that
+/// chain while another lends it (its other chains are as good as before), and the lenders are compared again without it.
+fn refuse(p: &ChainParams, addr: &str) {
+    if p.asert.is_none() {
+        return;
+    }
+    let known = refused(p.key, addr);
+    ST.refused.lock().unwrap().insert((p.key.to_string(), addr.to_string()), arcade_app::now());
+    if !known {
+        ST.named.lock().unwrap().remove(p.key);
+        ST.agreed.lock().unwrap().remove(p.key);
+    }
+}
+
+fn refused(key: &str, addr: &str) -> bool {
+    ST.refused.lock().unwrap().get(&(key.to_string(), addr.to_string())).is_some_and(|at| arcade_app::now() < at + REFUSED_REST)
 }
 
 /// The lenders answers are taken from: `all_lenders` without those that can't be trusted to
@@ -461,8 +483,9 @@ fn named_same(named: &BTreeMap<String, (bool, u64)>, lender: &str, host: &str) -
 }
 
 /// Arcades lending a chain's Core node: fewest recent failures first, then quickest; a lender
-/// with 3 failures in the last 10 minutes is skipped. Every one, also those `lenders` leaves
-/// out: lenders are compared from this list, so one that disagreed can be found agreeing again.
+/// with 3 failures in the last 10 minutes is skipped, and one `refused` on this chain. Every
+/// other one, also those `lenders` leaves out: lenders are compared from this list, so one that
+/// disagreed can be found agreeing again.
 ///
 /// A lender whose mesh link is up is also offered over that link (crvia), after the ones we
 /// can dial: the way to one we can't (behind a NAT, linked over UDP only).
@@ -478,6 +501,9 @@ fn all_lenders(node: &Node, p: &ChainParams) -> Vec<String> {
         if crate::crvia::linked(&id) && !v.contains(&via) {
             v.push(via);
         }
+    }
+    if v.iter().any(|a| !refused(p.key, a)) {
+        v.retain(|a| !refused(p.key, a));
     }
     let rtts: HashMap<String, u64> = ST.health.lock().unwrap().iter().map(|(a, x)| (a.clone(), if x.rtt_ms == 0 { 5_000 } else { x.rtt_ms })).collect();
     let rtt = |a: &str| rtts.get(a).copied().unwrap_or(5_000);
@@ -1407,13 +1433,61 @@ fn stored_below(node: &Node, p: &ChainParams, height: u32) -> Vec<Header> {
 }
 
 /// The ASERT anchor on the chain followed here ([`ChainParams::asert`]). None on a chain without the rule, and where
-/// borrowing started above the block before the anchor: only a lender could name the anchor then, and a wrong one
-/// would refuse good blocks.
+/// borrowing started above the block before the anchor: each lender's branch is then held to its own ([`lent_anchor`]).
 fn stored_anchor(node: &Node, p: &ChainParams) -> Option<Anchor> {
     let at = p.asert?.anchor_height();
     let (_, anchor) = stored_header(node, p, at)?;
     let (id, parent) = stored_header(node, p, at - 1)?;
     (anchor.prev == id).then_some(Anchor { bits: anchor.bits, parent_time: parent.time })
+}
+
+/// Headers by id as `lender` has them, each the one its id names. (Asked in words: a lender that installed the chain
+/// from a snapshot has old headers without their blocks.) One that answers without them is refused.
+fn lent_headers(node: &Node, p: &ChainParams, lender: &str, ids: &[Hash256]) -> Result<Vec<Header>, String> {
+    let a = call(node, lender, p, Value::Array(ids.iter().map(|id| json!(["getblockheader", [id.to_hex(), true]])).collect()))?;
+    let read = |id: &Hash256, v: &Value| -> Option<Header> {
+        let hash = |k: &str| Hash256::from_hex(v[k].as_str()?).ok();
+        let num = |k: &str| u32::try_from(v[k].as_u64()?).ok();
+        let h = Header {
+            version: v["version"].as_i64()? as i32,
+            prev: hash("previousblockhash")?,
+            merkle_root: hash("merkleroot")?,
+            time: num("time")?,
+            bits: u32::from_str_radix(v["bits"].as_str()?, 16).ok()?,
+            nonce: num("nonce")?,
+        };
+        (p.block_id(&h) == *id).then_some(h)
+    };
+    ids.iter().enumerate().map(|(i, id)| read(id, r(a.get(i).ok_or("short answer")?)?).ok_or_else(|| format!("bad header {id}"))).collect::<Result<_, _>>().inspect_err(|_| refuse(p, lender))
+}
+
+/// The ASERT anchor on the branch `lender` follows, from its own headers. It says nothing of the anchor on another
+/// lender's branch: a wrong one only fails the lender that named it.
+fn lent_anchor(node: &Node, p: &ChainParams, lender: &str) -> Result<Option<Anchor>, String> {
+    let Some(rule) = p.asert else { return Ok(None) };
+    let at = rule.anchor_height();
+    let a = call(node, lender, p, json!([["getblockhash", [at - 1]], ["getblockhash", [at]]]))?;
+    let ids: Vec<Hash256> = a.iter().map(|x| r(x).and_then(|v| Hash256::from_hex(v.as_str().unwrap_or("")).map_err(e))).collect::<Result<_, _>>().inspect_err(|_| refuse(p, lender))?;
+    let hdrs = lent_headers(node, p, lender, &ids)?;
+    if hdrs.len() != 2 || hdrs[1].prev != ids[0] {
+        refuse(p, lender);
+        return Err(format!("{lender}: its blocks {} and {at} don't link", at - 1));
+    }
+    Ok(Some(Anchor { bits: hdrs[1].bits, parent_time: hdrs[0].time }))
+}
+
+/// Whether the block `hdr` at `height`, which doesn't join the blocks kept here, keeps the chain's ASERT rule on the
+/// branch of the `lender` that gave it. Asked before our blocks, and the anchor among them, go for that branch.
+fn branch_keeps_asert(node: &Node, p: &ChainParams, lender: &str, hdr: &Header, height: u32) -> Result<(), String> {
+    if p.asert.is_none_or(|r| height < r.from) {
+        return Ok(());
+    }
+    let anchor = lent_anchor(node, p, lender)?;
+    let parent = lent_headers(node, p, lender, &[hdr.prev])?[0];
+    check_asert(p, hdr, height, &parent, anchor).map_err(|x| {
+        refuse(p, lender);
+        format!("{lender}: its block {height}: {x}")
+    })
 }
 
 /// The first block kept here that breaks the chain's ASERT rule, where its anchor is kept too.
@@ -1480,7 +1554,8 @@ fn fetch_lent(node: &Node, p: &ChainParams, hash: &Hash256) -> Result<(Block, u3
         }
         return Ok((b0, 0, addr));
     }
-    Ok((check_block(p, &raw, hash, &parent, height, &below, anchor)?, height, addr))
+    let b = check_block(p, &raw, hash, &parent, height, &below, anchor).inspect_err(|_| refuse(p, &addr))?;
+    Ok((b, height, addr))
 }
 
 // ---------------- which blocks count ----------------
@@ -2576,14 +2651,15 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
         // The lender asked for it goes to the back when it can't give it: else the same one is asked every round.
         let first = lenders(node, p).into_iter().next();
         let blame = |x: &String| {
-            if let Some(a) = first.as_ref().filter(|_| !arc) {
+            if let Some(a) = first.as_ref().filter(|a| !arc && !refused(key, a)) {
                 fail(a, x);
             }
         };
-        let (b, h, _) = fetch_lent(node, p, &hash).inspect_err(blame)?;
+        let (b, h, from) = fetch_lent(node, p, &hash).inspect_err(blame)?;
         if h != height {
             return Err("the lender's block heights disagree".into());
         }
+        branch_keeps_asert(node, p, &from, &b.header, h)?;
         // How hard the chain was where it was followed until now.
         let was = state(node, key).and_then(|s| s["ref_bits"].as_u64()).map(|x| x as u32);
         clear_chain_rows(node, key);
@@ -2622,6 +2698,12 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
     // Blocks followed by a release that didn't know the chain's new difficulty rule yet: checked once.
     if p.asert.is_some() && !run.asert_checked.load(Ordering::Relaxed) {
         if let Some(h) = breaks_asert(node, p, tip) {
+            // Taken back as in a reorg, the anchor kept; a new floor only where that doesn't reach.
+            while tip_of(node, key) >= h && disconnect(node, p) == Ok(true) {}
+            if tip_of(node, key) < h {
+                let _ = node.app.event("borrow", &format!("{}: blocks from {h} on break the chain's difficulty rule: taken back", p.name));
+                return Ok(true);
+            }
             return start_floor(&format!("block {h} followed until now breaks the chain's difficulty rule"));
         }
         run.asert_checked.store(true, Ordering::Relaxed);
@@ -2691,8 +2773,11 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
     };
     let calls: Vec<Value> = hashes.iter().map(|h| json!(["getblock", [h.to_hex(), 0]])).collect();
     let blocks = call(node, &addr, p, json!(calls))?;
-    // A lender whose blocks don't pass on a chain with a new difficulty rule may never have taken it: asked last.
-    let blame = |why: &String| if p.asert.is_some() { fail(&addr, why) };
+    // Borrowed from above the ASERT anchor: this lender's blocks are held to the anchor it has.
+    let lent = match p.asert {
+        Some(rule) if tip >= rule.anchor_height() && stored_anchor(node, p).is_none() => lent_anchor(node, p, &addr)?,
+        _ => None,
+    };
     let mut h = tip;
     for (hash, x) in hashes.iter().zip(blocks.iter()) {
         // A lender that lacks a block of the branch the headers give: try the others first.
@@ -2703,6 +2788,7 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
             // Another branch: taken when its blocks, checked, hold more work than ours; then our blocks that aren't on
             // it go, and it is read from there.
             let Some(at) = fork_of(node, p, &addr, h)? else {
+                branch_keeps_asert(node, p, &addr, &b0.header, h + 1)?;
                 // Asked last from now on: else the same lender leads back here every round, and nothing new comes in.
                 if !arc {
                     fail(&addr, "another branch that leaves ours below the floor, or far back");
@@ -2714,7 +2800,7 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
                 fail(&addr, &why);
                 return Err(why);
             }
-            if !arc && !heavier(node, p, &addr, at, h, their).inspect_err(blame)? {
+            if !arc && !heavier(node, p, &addr, at, h, their)? {
                 fail(&addr, "another branch, with no more work than ours");
                 set(format!("Borrowed · at block {h}: {addr} is on a branch with less work"));
                 return Ok(false);
@@ -2729,7 +2815,7 @@ fn step(node: &Node, p: &'static ChainParams, watch: &HashSet<Vec<u8>>, run: &Ru
         let b = if arc {
             crate::arcborrow::check(node, p, &raw, hash, h + 1).inspect_err(|why| fail(&addr, why))?
         } else {
-            let b = check_block(p, &raw, hash, &phdr, h + 1, &stored_below(node, p, h + 1), stored_anchor(node, p)).inspect_err(blame)?;
+            let b = check_block(p, &raw, hash, &phdr, h + 1, &stored_below(node, p, h + 1), stored_anchor(node, p).or(lent)).inspect_err(|_| refuse(p, &addr))?;
             // Far easier than the chain has been: taken (borrowing goes on), and the chain shows
             // red from this block until the reference recovers or lenders agree above it.
             let ref_bits = state(node, key).and_then(|s| s["ref_bits"].as_u64()).map(|x| x as u32).unwrap_or(phdr.bits);
@@ -2769,14 +2855,18 @@ fn heavier(node: &Node, p: &ChainParams, lender: &str, at: u32, tip: u32, their:
     let mut below = stored_below(node, p, at + 1);
     // The branch's own ASERT anchor: ours where the branches part at it or above, else the branch's block.
     let anchor_at = p.asert.map(|r| r.anchor_height());
-    let mut anchor = if anchor_at.is_some_and(|a| at >= a) { stored_anchor(node, p) } else { None };
+    let mut anchor = match stored_anchor(node, p) {
+        _ if anchor_at.is_none_or(|a| at < a) => None,
+        None => lent_anchor(node, p, lender)?,
+        ours => ours,
+    };
     let mut work = U256::ZERO;
     for h in at + 1..=their.min(at + MAX_REORG + MAX_GAP) {
         let id = hash_at(node, p, Some(lender), h)?;
         let a = call(node, lender, p, json!([["getblock", [id.to_hex(), 0]]]))?;
         let raw = hex::decode(r(a.first().ok_or("no answer")?)?.as_str().ok_or("bad block")?).map_err(e)?;
         let parent = *below.first().ok_or("the header where the branches part isn't kept")?;
-        let b = check_block(p, &raw, &id, &parent, h, &below, anchor)?;
+        let b = check_block(p, &raw, &id, &parent, h, &below, anchor).inspect_err(|_| refuse(p, lender))?;
         if anchor_at == Some(h) {
             anchor = Some(Anchor { bits: b.header.bits, parent_time: parent.time });
         }
@@ -3650,7 +3740,7 @@ pub fn status(node: &Node, key: &str) -> Option<Value> {
         if l["tip"].as_u64().is_some_and(|t| stalled(p.key, t, reference)) {
             l["behind"] = json!(true);
         }
-        if hosts.get(a).and_then(|h| named_same(&named, a, h)) == Some(false) {
+        if hosts.get(a).and_then(|h| named_same(&named, a, h)) == Some(false) || refused(p.key, a) {
             l["disagreed"] = json!(true);
         }
         l["used"] = json!(used.contains(a));
@@ -4749,6 +4839,137 @@ mod tests {
         clear(&t.node, p.key);
         connect(&t.node, &p, 271_000, &bad, &watch, Add::Floor).unwrap();
         assert_eq!((stored_anchor(&t.node, &p), breaks_asert(&t.node, &p, 271_000)), (None, None));
+    }
+
+    /// An arcade lending `blocks`, the first at height `from`: the address it answers at.
+    fn lend(blocks: Vec<super::Block>, from: u32) -> String {
+        use super::{json, Frame, Hash256, Link, Value};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let key = ed25519_dalek::SigningKey::from_bytes(&[blocks.len() as u8; 32]);
+                let Ok(mut link) = Link::handshake(s.unwrap(), crate::meshsvc::NET, &key, false, None) else { continue };
+                while let Ok(f) = link.recv() {
+                    if f.head["op"] != "q" {
+                        continue;
+                    }
+                    let one = |c: &Value| -> Option<Value> {
+                        let by_id = || blocks.iter().position(|b| Hash256::from_hex(c[1][0].as_str().unwrap()).unwrap() == b.id);
+                        Some(match c[0].as_str()? {
+                            "getblockcount" => json!(from as usize + blocks.len() - 1),
+                            "getblockhash" => json!(blocks.get(c[1][0].as_u64()?.checked_sub(from as u64)? as usize)?.id.to_hex()),
+                            "getblock" => json!(hex::encode(blocks[by_id()?].encode())),
+                            _ => {
+                                let (at, h) = by_id().map(|i| (i, blocks[i].header))?;
+                                if c[1][1] == false {
+                                    json!(hex::encode(h.encode()))
+                                } else {
+                                    json!({"height": from as usize + at, "version": h.version, "previousblockhash": h.prev.to_hex(), "merkleroot": h.merkle_root.to_hex(), "time": h.time, "bits": format!("{:08x}", h.bits), "nonce": h.nonce})
+                                }
+                            }
+                        })
+                    };
+                    let calls: Value = serde_json::from_slice(&f.blob).unwrap();
+                    let a: Vec<Value> = calls.as_array().unwrap().iter().map(|c| one(c).map_or(json!({"e": {"code": -5, "message": "not found"}}), |v| json!({"r": v}))).collect();
+                    let mut out = Frame::new(json!({"t": "cr", "op": "a", "id": f.head["id"], "end": true, "z": 0}));
+                    out.blob = Value::Array(a).to_string().into_bytes();
+                    link.send(&out).unwrap();
+                }
+            }
+        });
+        addr
+    }
+
+    /// A split longer than MAX_REORG at a new difficulty rule: a lender that never took the rule moves nothing here,
+    /// whether the anchor is kept or not, and rests for this chain alone.
+    #[test]
+    fn a_long_split_at_the_asert_rule_is_not_followed() {
+        use super::*;
+        let t = crate::sitesvc::tests::setup();
+        let mut p = arcade_chain::params::WOJAKCOIN_MAIN.clone();
+        (p.key, p.net, p.pow_limit_bits) = ("wjk-split", "wjk-split", 0x207f_ffff);
+        let p: &'static ChainParams = Box::leak(Box::new(p));
+        let (first, bits) = (270_998u32, 0x1f00_ffffu32);
+        // On schedule all along: the rule keeps the anchor's bits, the old branch takes easier ones.
+        let grow = |chain: &mut Vec<Block>, n: u32, bits: u32| {
+            for _ in 0..n {
+                let time = 1_700_000_000 + 120 * chain.len() as u32;
+                let prev = chain.last().map_or(Hash256([7; 32]), |b| b.id);
+                let mut b = crate::sitesvc::tests::block(prev, vec![crate::sitesvc::tests::tx(&[], &[(5000, vec![0x51])], time)], time);
+                b.header.bits = bits;
+                while !arcade_chain::pow::meets_target(&b.header.hash(), bits) {
+                    b.header.nonce += 1;
+                }
+                chain.push(Block::parse(&b.encode()).unwrap());
+            }
+        };
+        let mut good = Vec::new();
+        grow(&mut good, 2, bits);
+        let mut old = good.clone();
+        grow(&mut good, MAX_REORG + 20, bits);
+        grow(&mut old, MAX_REORG + 30, 0x207f_ffff);
+        let (good_at, old_at) = (lend(good.clone(), first), lend(old.clone(), first));
+        let offer = |id: &str, addr: &str| {
+            let cr = [(p.key.to_string(), 271_100), (by_key("doge").unwrap().net.to_string(), 1)].into();
+            t.node.offers.lock().unwrap().insert(id.into(), crate::node::Offer { at: arcade_app::now(), addr: addr.into(), bk: Default::default(), cr });
+        };
+        let (run, watch) = (Run::default(), HashSet::new());
+        let go = || step(&t.node, p, &watch, &run);
+        let rested = || {
+            assert!(refused(p.key, &old_at));
+            assert_eq!(recent_fails(&old_at), 0);
+            assert!(all_lenders(&t.node, by_key("doge").unwrap()).contains(&old_at), "its other chains go on");
+        };
+        // Its rest over, and it the quickest.
+        let again = || {
+            ST.refused.lock().unwrap().retain(|k, _| k.0 != p.key);
+            for (a, ms) in [(&old_at, 1), (&good_at, 1000)] {
+                ST.health.lock().unwrap().entry(a.clone()).or_default().rtt_ms = ms;
+            }
+        };
+        clear(&t.node, p.key);
+
+        // A first start from it alone: refused.
+        offer("old", &old_at);
+        assert!(go().unwrap_err().contains("difficulty"));
+        assert!(state(&t.node, p.key).is_none());
+        rested();
+        // Beside one on the rule: that one is started from, above the anchor, and followed.
+        offer("good", &good_at);
+        assert_eq!(all_lenders(&t.node, p), [good_at.clone()]);
+        assert_eq!(go(), Ok(true));
+        assert_eq!(stored_anchor(&t.node, p), None);
+        let top = first + good.len() as u32 - 1;
+        assert_eq!((go(), tip_of(&t.node, p.key)), (Ok(false), top));
+        again();
+        assert!(go().unwrap_err().contains("difficulty"), "no anchor kept, and the old branch is still not taken");
+        assert_eq!(header_id(&t.node, p, top), Some(good.last().unwrap().id));
+        rested();
+
+        // The anchor kept, our tip more than MAX_REORG above the split.
+        clear(&t.node, p.key);
+        for (i, b) in good[..good.len() - 2].iter().enumerate() {
+            connect(&t.node, p, first + i as u32, b, &watch, if i == 0 { Add::Floor } else { Add::Next }).unwrap();
+        }
+        again();
+        assert!(go().unwrap_err().contains("difficulty"));
+        assert_eq!(tip_of(&t.node, p.key), top - 2);
+        assert!(stored_anchor(&t.node, p).is_some());
+        rested();
+        // The next round follows the other one.
+        assert_eq!((go(), tip_of(&t.node, p.key)), (Ok(false), top));
+        assert!(stored_anchor(&t.node, p).is_some());
+
+        // Blocks of the old branch followed by a release without the rule: taken back, the anchor kept.
+        clear(&t.node, p.key);
+        for (i, b) in old[..52].iter().enumerate() {
+            connect(&t.node, p, first + i as u32, b, &watch, if i == 0 { Add::Floor } else { Add::Next }).unwrap();
+        }
+        run.asert_checked.store(false, Ordering::Relaxed);
+        assert_eq!((go(), tip_of(&t.node, p.key)), (Ok(true), 270_999));
+        while go().unwrap() {}
+        assert_eq!(header_id(&t.node, p, top), Some(good.last().unwrap().id));
     }
 
     #[test]
