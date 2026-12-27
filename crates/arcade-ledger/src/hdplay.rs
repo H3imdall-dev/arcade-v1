@@ -40,6 +40,8 @@
 //!   maps.hdplay.v2.fee_tag  C|tag (var)|iid            -> (): a game's unpaid fees
 //!   maps.hdplay.v2.sale_tag C|tag (var)|iid|h u32|txid -> (): a game's sales
 //!   maps.hdplay.v2.map_game C|tag (var)                -> (): the games whose saves are on Dogemaps
+//!   maps.hdplay.v2.file     C|iid                      -> {s signer, tag, n, h, number, items}: a listings file, kept until
+//!                                                         a deploy or series names it ([`items_file`])
 
 use crate::ord::{iid_str, parse_iid, Born, Moved, OrdHook};
 use arcade_chain::encode::write_varint;
@@ -75,9 +77,10 @@ pub const LIST_TAG: &str = "maps.hdplay.v2.list_tag";
 pub const FEE_TAG: &str = "maps.hdplay.v2.fee_tag";
 pub const SALE_TAG: &str = "maps.hdplay.v2.sale_tag";
 pub const MAP_GAME: &str = "maps.hdplay.v2.map_game";
+pub const FILE: &str = "maps.hdplay.v2.file";
 pub const TABLES: &[&str] = &[
     CAND, GAME, SERIES, DEF, ITEM, HELD, SAVE, SLOT, CARRY, MLIST, OPEN, OPENED, LISTING, SALE, SALE_BY, FEE, MINT, STATE, SEEN, LIST_TAG, FEE_TAG,
-    SALE_TAG, MAP_GAME,
+    SALE_TAG, MAP_GAME, FILE,
 ];
 
 /// What an op's `sig` is signed as: a Dogecoin signed message (the wallet's signmessage), on every chain HDPlay reads.
@@ -115,6 +118,8 @@ pub const MOST_BPS: u64 = 5000;
 pub const MOST_MINTERS: usize = 32;
 /// Largest `info` an item keeps.
 pub const INFO_MOST: usize = 512;
+/// Largest listings file (docs/HDPLAY.md 5.1): 8 MB. It holds at most [`MOST_ITEMS`] items, like any series.
+pub const FILE_MOST: usize = 8 * 1024 * 1024;
 
 /// The first block HDPlay is read from on a chain (None: not read there).
 pub fn from(p: &ChainParams) -> Option<u32> {
@@ -645,7 +650,7 @@ impl OrdHook for HdplayHook {
 
 /// An HDPlay op (`replay`: the fill's, from before this index: only the ops that don't hang on moves).
 fn op_born(l: &Logged, c: u16, b: &Born, replay: bool) -> Result<()> {
-    if !is_json(b.ctype) || b.body.len() > BODY_MOST {
+    if !is_json(b.ctype) || b.body.len() > FILE_MOST {
         return Ok(());
     }
     let Ok(v) = serde_json::from_slice::<Value>(b.body) else { return Ok(()) };
@@ -653,6 +658,10 @@ fn op_born(l: &Logged, c: u16, b: &Born, replay: bool) -> Result<()> {
         return Ok(());
     }
     let (Some(tag), Some(op), Some(signer)) = (v["tag"].as_str().filter(|t| tag_ok(t)), v["op"].as_str(), b.signer.as_deref()) else { return Ok(()) };
+    // (Only a listings file may be bigger than a deploy.)
+    if b.body.len() > BODY_MOST && op != "items" {
+        return Ok(());
+    }
     // Signed by the signer's own key, and not read before: the same signed op inscribed again (or put in place of another
     // in a reveal) counts once.
     let Some(text) = signed(b.body, signer) else { return Ok(()) };
@@ -673,6 +682,7 @@ fn op_born(l: &Logged, c: u16, b: &Born, replay: bool) -> Result<()> {
         // Player ops: inscribed by the player to their own address.
         _ if b.landed.as_deref() != Some(signer) => Ok(()),
         "save" => save_born(l, c, b, tag, &v, signer),
+        "items" => items_file(l, c, b, tag, &v, signer),
         "offer" if small && !replay => offer_born(l, c, b, tag, &v, signer),
         "open" if b.body.len() <= OPEN_MOST && !replay => open_born(l, c, b, tag, &v, signer),
         "list" if small && !replay => list_born(l, c, b, tag, &v, signer),
@@ -866,7 +876,16 @@ fn series(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> R
 fn take_series(l: &Logged, c: u16, b: &Born, tag: &str, g: u64, n: u32, test: bool, s: &Value, signer: &str, least: usize) -> Result<bool> {
     let p = b.params;
     let Some(kinds) = kinds_of(&s["kinds"]) else { return Ok(false) };
-    let Some(list) = s["items"].as_array().filter(|a| a.len() <= MOST_ITEMS) else { return Ok(false) };
+    // The items: a list, or the id of a listings file by the same signer for this tag and series ([`file_items`]).
+    let file = match &s["items"] {
+        Value::String(id) => match file_items(l, c, b, tag, n, id, signer)? {
+            Some(x) => Some((id.clone(), x)),
+            None => return Ok(false),
+        },
+        _ => None,
+    };
+    let items = file.as_ref().map(|f| &f.1).unwrap_or(&s["items"]);
+    let Some(list) = items.as_array().filter(|a| a.len() <= MOST_ITEMS) else { return Ok(false) };
     let mut seen = std::collections::HashSet::new();
     let mut ok: Vec<([u8; 36], Value, Value, Option<Value>, &Value)> = Vec::new();
     for e in list {
@@ -919,8 +938,45 @@ fn take_series(l: &Logged, c: u16, b: &Born, tag: &str, g: u64, n: u32, test: bo
     }
     let sk = series_key(c, tag, g, n, test);
     let count = l.j(SERIES, &sk)?.and_then(|x| x["count"].as_u64()).unwrap_or(0) + ok.len() as u64;
-    jput(l, SERIES, &sk, &json!({"h": b.height, "id": iid_str(b.iid), "count": count}))?;
+    let mut row = json!({"h": b.height, "id": iid_str(b.iid), "count": count});
+    if let Some((id, _)) = &file {
+        row["file"] = json!(id);
+    }
+    jput(l, SERIES, &sk, &row)?;
     Ok(true)
+}
+
+/// A listings file (docs/HDPLAY.md 5.1): a series' item entries (with their mint offers) inscribed on their own, for a
+/// series too big to fit in its deploy or series. Inscribed by its signer to its own address, signed like every op;
+/// `n` the series it is for, `items` up to [`MOST_ITEMS`] entries. Only the entries for the signer's own candidate
+/// items are kept (what could pass when a deploy or series names it), so what is kept is bounded by what the signer
+/// inscribed. It counts for nothing on its own. (Read from HDPlay's first block, like every op: no listings file was
+/// inscribed before this, so every arcade agrees on the blocks already read.)
+fn items_file(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> Result<()> {
+    let Some(n) = v["n"].as_u64().filter(|n| (1..=1_000_000).contains(n)) else { return Ok(()) };
+    let Some(list) = v["items"].as_array().filter(|a| !a.is_empty() && a.len() <= MOST_ITEMS) else { return Ok(()) };
+    let mut keep = Vec::new();
+    for e in list {
+        let Some(iid) = e["id"].as_str().and_then(parse_iid) else { continue };
+        if l.j(CAND, &k(c, &iid))?.is_some_and(|x| x["s"] == signer) {
+            keep.push(e.clone());
+        }
+    }
+    if keep.is_empty() {
+        return Ok(());
+    }
+    jput(l, FILE, &k(c, b.iid), &json!({"s": signer, "tag": tag, "n": n, "h": b.height, "number": b.number, "items": keep}))
+}
+
+/// The entries of listings file `id`, when a deploy or series by `signer` for series `n` of `tag` may use it: the file
+/// was kept ([`items_file`]), from the same signer, for the same tag and series, and inscribed before it. None: it may
+/// not, and the deploy or series counts for nothing.
+#[allow(clippy::too_many_arguments)]
+fn file_items(l: &Logged, c: u16, b: &Born, tag: &str, n: u32, id: &str, signer: &str) -> Result<Option<Value>> {
+    let Some(iid) = parse_iid(id) else { return Ok(None) };
+    let Some(f) = l.j(FILE, &k(c, &iid))? else { return Ok(None) };
+    let ok = f["s"] == signer && f["tag"] == tag && f["n"].as_u64() == Some(n as u64) && f["number"].as_u64().is_some_and(|x| x < b.number);
+    Ok(ok.then(|| f["items"].clone()))
 }
 
 /// A mint offer for one item (`e`: {price, psbt}) from `holder`: kept when the item is on the holder's address, alone at
@@ -1508,7 +1564,7 @@ fn game_view(db: &ChainDb, p: &ChainParams, tag: &str, g: &Value) -> Value {
             let n = u32::from_be_bytes(key.get(key.len() - 5..key.len() - 1)?.try_into().ok()?);
             let test = key.last() == Some(&1);
             let row: Value = serde_json::from_slice(v).ok()?;
-            Some(json!({"n": n, "test": test, "replaced": test && reals.contains(&n), "id": row["id"], "height": row["h"], "items": row["count"]}))
+            Some(json!({"n": n, "test": test, "replaced": test && reals.contains(&n), "id": row["id"], "height": row["h"], "items": row["count"], "file": row["file"]}))
         })
         .collect();
     let s = snap_at(g, now);
@@ -2121,7 +2177,7 @@ fn old_of_number(db: &ChainDb, p: &ChainParams, start: u32, n: u64) -> Option<Ol
     let iid = parse_iid(&id)?;
     let ct = row["ct"].as_str().unwrap_or("").to_string();
     let size = row["size"].as_u64().unwrap_or(u64::MAX);
-    let json_op = is_json(&ct) && size <= BODY_MOST as u64 && (row["proto"] == P || (row["proto"].is_null() && size > 65_536));
+    let json_op = is_json(&ct) && size <= FILE_MOST as u64 && (row["proto"] == P || (row["proto"].is_null() && size > 65_536));
     if is_text(&ct) && !json_op {
         return None;
     }

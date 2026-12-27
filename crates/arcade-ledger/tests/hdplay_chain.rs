@@ -29,9 +29,21 @@ fn push(v: &[u8]) -> Vec<u8> {
     s
 }
 
-/// A small number as a script number push (OP_0, OP_1..OP_16).
+/// A number as a script number push (OP_0, OP_1..OP_16, or its little-endian bytes for a big body's countdown).
 fn small(n: usize) -> Vec<u8> {
-    vec![if n == 0 { 0 } else { 0x50 + n as u8 }]
+    if n <= 16 {
+        return vec![if n == 0 { 0 } else { 0x50 + n as u8 }];
+    }
+    let mut b = Vec::new();
+    let mut x = n;
+    while x > 0 {
+        b.push((x & 0xff) as u8);
+        x >>= 8;
+    }
+    if b.last().is_some_and(|l| l & 0x80 != 0) {
+        b.push(0);
+    }
+    push(&b)
 }
 
 struct Key {
@@ -881,4 +893,106 @@ fn a_world_is_sold_with_its_map() {
     let (b4, _) = ch.json(save(4), &buyer);
     let i = info(&ch);
     assert_eq!((i["world"]["save_id"].as_str(), i["world"]["carried"].as_bool(), i["canList"].as_bool()), (Some(b4.as_str()), Some(false), Some(true)), "{i}");
+}
+
+#[test]
+fn a_series_too_big_for_its_deploy_names_a_listings_file() {
+    let creator = Key::new(1);
+    let (buyer, minter, stranger) = (Key::new(6), Key::new(7), Key::new(5));
+    let mut ch = Chain::new();
+    let p = ch.p;
+    let none = |_: &arcade_chain::OutPoint| false;
+    let items = ch.pictures(&creator, 12, 0);
+    let p1 = 500_000_000u64;
+    let (o0, sig0) = offer(&creator, items[0].1, None, p1);
+    let (o1, _) = offer(&creator, items[1].1, None, p1);
+    let mut list = entries(&items, "crate", 1);
+    list[0]["price"] = json!(p1);
+    list[0]["psbt"] = json!(o0);
+    list[1]["price"] = json!(p1);
+    list[1]["psbt"] = json!(o1);
+    // Bigger than a deploy may be: entries for inscriptions that aren't the creator's are left out when it is kept.
+    let mut big = list.clone();
+    for i in 0..4000u32 {
+        big.push(json!({"id": format!("{:064x}i0", i + 1), "kind": "crate", "n": format!("{}", 100 + i), "name": "a crate that was never inscribed here"}));
+    }
+    let file = |n: u64, items: &Vec<Value>| json!({"p": "hdplay", "op": "items", "tag": "bigdrop", "n": n, "items": items});
+    let deploy = |items: Value, nonce: u64| {
+        json!({"p": "hdplay", "op": "deploy", "tag": "bigdrop", "v": 1, "name": "Big drop", "nonce": nonce, "series": {"kinds": kinds(), "items": items}})
+    };
+
+    // ---- files that can't be used
+    let (theirs, _) = ch.json(file(1, &list), &stranger);
+    ch.json(deploy(json!(theirs), 1), &creator);
+    assert!(ch.game("bigdrop").is_null(), "someone else's file: the deploy counts for nothing");
+    let (wrong_n, _) = ch.json(file(2, &list), &creator);
+    ch.json(deploy(json!(wrong_n), 2), &creator);
+    assert!(ch.game("bigdrop").is_null(), "a file for another series: the deploy counts for nothing");
+    let mut other_tag = file(1, &list);
+    other_tag["tag"] = json!("othergame");
+    let (other_tag, _) = ch.json(other_tag, &creator);
+    ch.json(deploy(json!(other_tag), 3), &creator);
+    assert!(ch.game("bigdrop").is_null(), "a file for another game: the deploy counts for nothing");
+    ch.json(deploy(json!(format!("{:064x}i0", 77)), 4), &creator);
+    assert!(ch.game("bigdrop").is_null(), "no such file: the deploy counts for nothing");
+    let (unsigned, _) = ch.inscribe("application/json", file(1, &list).to_string().as_bytes(), &creator);
+    ch.json(deploy(json!(unsigned), 5), &creator);
+    assert!(ch.game("bigdrop").is_null(), "a file without its own sig: the deploy counts for nothing");
+    let (sent_away, _) = ch.inscribe_by("application/json", &signed_op(&file(1, &list), &creator), Some(&creator), &stranger.script());
+    ch.json(deploy(json!(sent_away), 6), &creator);
+    assert!(ch.game("bigdrop").is_null(), "a file first sent to someone else: the deploy counts for nothing");
+
+    // ---- the file, then the deploy that names it
+    let body = signed_op(&file(1, &big), &creator);
+    assert!(body.len() > hd::BODY_MOST && body.len() <= hd::FILE_MOST, "{}", body.len());
+    let (file_id, _) = ch.inscribe("application/json", &body, &creator);
+    let (deploy_id, _) = ch.json(deploy(json!(file_id), 7), &creator);
+    let g = ch.game("bigdrop");
+    assert_eq!((g["id"].as_str(), g["series"][0]["items"].as_u64(), g["series"][0]["file"].as_str()), (Some(deploy_id.as_str()), Some(12), Some(file_id.as_str())), "{g}");
+    let i0 = ch.info(&items[0].0);
+    assert_eq!((i0["tag"].as_str(), i0["kind"].as_str(), i0["n"].as_str(), i0["mint"]["price"].as_u64()), (Some("bigdrop"), Some("crate"), Some("1"), Some(p1)), "{i0}");
+    assert_eq!(hd::mint_state(&ch.db, p, "bigdrop", &none)["tiers"][0]["left"].as_u64(), Some(2), "both offers in the file count");
+    // The same deploy over a list (the old way) is just as good: covered by every other test here.
+
+    // ---- it trades like any item
+    buy(&mut ch, &buyer, &creator, items[0].1, &sig0, p1, &[]);
+    assert_eq!(ch.info(&items[0].0)["holder"], buyer.addr(p).as_str());
+
+    // ---- a minter's series 2 from its own file; a file is for its own signer's series only
+    ch.json(json!({"p": "hdplay", "op": "minters", "tag": "bigdrop", "add": [minter.addr(p)]}), &creator);
+    let mine = ch.pictures(&minter, 3, 1);
+    let (creators_file, _) = ch.json(file(2, &entries(&mine, "crate", 20)), &creator);
+    ch.json(json!({"p": "hdplay", "op": "series", "tag": "bigdrop", "n": 2, "items": creators_file}), &minter);
+    assert!(ch.info(&mine[0].0).is_null(), "the creator's file, the minter's series: not used");
+    let (f2, _) = ch.json(file(2, &entries(&mine, "crate", 20)), &minter);
+    ch.json(json!({"p": "hdplay", "op": "series", "tag": "bigdrop", "n": 2, "items": f2}), &minter);
+    assert_eq!(ch.info(&mine[0].0)["series"], 2);
+
+    // ---- undone with its block
+    ch.undo();
+    assert!(ch.info(&mine[0].0).is_null());
+    assert_eq!(ch.game("bigdrop")["id"].as_str(), Some(deploy_id.as_str()));
+
+    // ---- as an arcade from before this index: the file and its deploy are filled in too
+    let c = p.chain_no;
+    let pre = arcade_store::KeyBuf::new().u16(c).done();
+    ch.db.wstore(c).unwrap().write(|w| {
+        for t in hd::TABLES {
+            for (k, _) in w.scan_prefix(t, &pre)? {
+                w.del(t, &k)?;
+            }
+        }
+        Ok(())
+    }).unwrap();
+    assert!(ch.game("bigdrop").is_null());
+    let mut rounds = 0;
+    while !hd::fill(&ch.db, p, 8).unwrap() {
+        rounds += 1;
+        assert!(rounds < 100);
+    }
+    let g = ch.game("bigdrop");
+    assert_eq!((g["id"].as_str(), g["series"][0]["file"].as_str()), (Some(deploy_id.as_str()), Some(file_id.as_str())), "{g}");
+    // (The crate sold before the index isn't at the creator's any more: the fill leaves it out, as for any series.)
+    assert_eq!(g["series"][0]["items"].as_u64(), Some(11), "{g}");
+    assert_eq!(ch.info(&items[1].0)["mint"]["price"].as_u64(), Some(p1));
 }
