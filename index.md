@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-237 items, read from Arcade Git up to ARCADE block 23927.
+240 items, read from Arcade Git up to ARCADE block 24316.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
@@ -235,9 +235,12 @@
 | [#229](items/0229.md) | Pull request | merged | @yourfirstname | 23325 | Browser: the address bar takes what the Arcade Browser's Web3 bar takes |
 | [#230](items/0230.md) | Pull request | merged | @the_wizard | 23497 | Desktop: a browser layout for the window, and chain/name addresses in Browse |
 | [#231](items/0231.md) | Pull request | open | @yourfirstname | 23602 | dns sites: open a name's dns records as its site, beside deploys, with the abuse closed |
-| [#232](items/0232.md) | Pull request | open | @the_wizard | 23725 | HDPlay: signed op text, history cap, per-game keys, an off switch and late start (#225, replaces #228) |
-| [#233](items/0233.md) | Issue | open | @strawberry | 23735 | Notice: update to v0.1.246 before ARCADE block 24,000 (rules versions 12 and 14 start there) |
-| [#234](items/0234.md) | Pull request | open | @jon | 23890 | Windows: git push and clone work through git-remote-arcade |
-| [#235](items/0235.md) | Pull request | open | @jon | 23890 | Windows installer: download and build from arcade-nodes.com |
+| [#232](items/0232.md) | Pull request | merged | @the_wizard | 23725 | HDPlay: signed op text, history cap, per-game keys, an off switch and late start (#225, replaces #228) |
+| [#233](items/0233.md) | Issue | closed | @strawberry | 23735 | Notice: update to v0.1.246 before ARCADE block 24,000 (rules versions 12 and 14 start there) |
+| [#234](items/0234.md) | Pull request | merged | @jon | 23890 | Windows: git push and clone work through git-remote-arcade |
+| [#235](items/0235.md) | Pull request | merged | @jon | 23890 | Windows installer: download and build from arcade-nodes.com |
 | [#236](items/0236.md) | Issue | open | @the_wizard | 23922 | Question: making the Dogemaps lookup (explorer.maps_held) faster |
-| [#237](items/0237.md) | Pull request | open | @yourfirstname | 23927 | Inscribe: chain names are called DNS names, and their icon is no longer an @ |
+| [#237](items/0237.md) | Pull request | merged | @yourfirstname | 23927 | Inscribe: chain names are called DNS names, and their icon is no longer an @ |
+| [#238](items/0238.md) | Issue | open | @yourfirstname | 24185 | Core-backed chains: use the Core an operator already runs, with no second download or plain copy |
+| [#239](items/0239.md) | Pull request | merged | @yourfirstname | 24230 | Core-backed chains, part 1: follow the Core an operator already runs, so nothing is downloaded twice |
+| [#240](items/0240.md) | Pull request | open | @the_wizard | 24316 | HDPlay: listings files, for a series too big for its deploy |
