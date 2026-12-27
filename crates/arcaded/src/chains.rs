@@ -998,6 +998,7 @@ fn install_home(node: &Arc<Node>) -> Result<Value, String> {
         return Err(format!("{}'s blocks are still being deleted; try again in a minute", p.name));
     }
     if crate::homeinst::set(node, true)? {
+        crate::localcore::set(node, p, None);
         let _ = node.app.event("chains", &format!("installing {}: its own copy syncs, borrowed meanwhile", p.name));
     }
     crate::borrow::manage(node);
@@ -1030,6 +1031,7 @@ fn remove_home(node: &Arc<Node>) -> Result<Value, String> {
         return Err(format!("{} is being installed from copies; try again once that is done", p.name));
     }
     crate::homeinst::set(node, false)?;
+    crate::localcore::set(node, p, None);
     crate::homeinst::set_removing(true);
     crate::borrow::manage(node);
     let n = node.clone();
@@ -1072,13 +1074,15 @@ fn add_now(node: &Arc<Node>, key: &str, mode: &str, indexes: Vec<String>) -> Res
     if init {
         node.chain.init_start(p.chain_no).map_err(|e| e.to_string())?;
     }
+    let core_dir = install_core_dir(node, p);
     launch(node, key, mode, indexes, arcade_app::now(), false, share)?;
     save(node);
     let _ = node.app.event("chains", &format!("installing {} ({mode}{})", p.name, if init { ", init: headers, then blocks stored only, then built in bulk" } else { "" }));
     // The operator's own Core folder (chains.add core_dir). Stopped: read in place now, and that Core comes first
     // among the chain's peers afterwards. Still running: the chain follows it as its only peer (crate::localcore),
-    // so nothing is downloaded. When neither works (folder gone), the install carries on from the network and says why.
-    if let Some(dir) = crate::coreboot::take_dir(node, key).filter(|_| !init) {
+    // so nothing is downloaded. When neither works (the folder gone, a Core that is pruned or still in its first sync),
+    // the install carries on from the network and says why.
+    if let Some(dir) = core_dir.filter(|_| !init) {
         if let Some(e) = from_own_core(node, p, &dir) {
             let _ = node.app.event("chains", &format!("{}: not taken from your Core ({dir}: {e}); syncing from the network instead (arcade chain copy start {key} --from-dir <path>, or chains.local_core, to try again)", p.name));
         }
@@ -1086,35 +1090,38 @@ fn add_now(node: &Arc<Node>, key: &str, mode: &str, indexes: Vec<String>) -> Res
     status(node, key)
 }
 
+/// The Core folder given for this install, if any. The local Core an earlier install of the chain followed is forgotten:
+/// it may be gone, and this install says anew where its blocks come from.
+fn install_core_dir(node: &Node, p: &ChainParams) -> Option<String> {
+    crate::localcore::set(node, p, None);
+    crate::coreboot::take_dir(node, p.key)
+}
+
 /// The install's start from the operator's own Core (its data folder `dir`): None when it is under way, else why not.
 /// A running Core is followed as the chain's only peer; a stopped one is read in place, then kept first among peers.
 fn from_own_core(node: &Arc<Node>, p: &'static ChainParams, dir: &str) -> Option<String> {
     let path = crate::localcopy::normalize(dir);
-    let local = |only: bool| -> Result<(), String> {
-        let addr = crate::localcore::addr_from_dir(p, &path)?;
-        let l = crate::localcore::Local { addr, only, dir: Some(path.display().to_string()), since: arcade_app::now() };
-        crate::localcore::set(node, p, Some(l));
-        Ok(())
+    let keep = |addr: String, only: bool| {
+        crate::localcore::set(node, p, Some(crate::localcore::Local { addr, only, dir: Some(path.display().to_string()), since: arcade_app::now() }));
     };
     match crate::coreboot::start_from_dir(node, p.key, dir) {
         Ok(_) => {
             // Its folder is being read; afterwards its Core (when started again) is the first peer, not the only one.
-            if let Err(e) = local(false) {
-                let _ = node.app.event("chains", &format!("{}: read from your Core's folder; it isn't kept as a peer afterwards ({e})", p.name));
+            match crate::localcore::addr_from_dir(p, &path).and_then(|a| crate::localcore::near(&a)) {
+                Ok(addr) => keep(addr, false),
+                Err(e) => {
+                    let _ = node.app.event("chains", &format!("{}: read from your Core's folder; it isn't kept as a peer afterwards ({e})", p.name));
+                }
             }
             None
         }
         Err(e) if e.starts_with("a Core node is running") => {
-            let addr = match crate::localcore::addr_from_dir(p, &path) {
-                Ok(a) => a,
-                Err(why) => return Some(why),
+            // It must show that it can serve the whole chain before it becomes the only source.
+            let addr = match crate::localcore::find(p, &path) {
+                Ok(seen) => seen["addr"].as_str().unwrap_or("").to_string(),
+                Err(why) => return Some(format!("it runs, but {why}")),
             };
-            if let Err(why) = crate::localcore::probe(p, &addr) {
-                return Some(format!("it runs, but {why}"));
-            }
-            if let Err(why) = local(true) {
-                return Some(why);
-            }
+            keep(addr.clone(), true);
             let _ = node.app.event("chains", &format!("{}: following your running Core at {addr}: every block comes from it, nothing from the internet (each one checked here)", p.name));
             None
         }
@@ -1421,6 +1428,7 @@ pub fn remove(node: &Arc<Node>, key: &str) -> Result<Value, String> {
     crate::chaindrive::not_moving(key)?;
     let r = node.extra.lock().unwrap().remove(key).ok_or_else(|| format!("{key} is not installed"))?;
     r.stop.store(true, Ordering::Relaxed);
+    crate::localcore::set(node, r.params, None);
     crate::addrsvc::stop(r.params.chain_no);
     crate::ixinitsvc::stop(r.params.chain_no);
     for ix in node.chain.indexers_for(r.params.chain_no) {
@@ -2023,6 +2031,7 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
     if crate::coreboot::held(p.key) || crate::localcore::only(node, p.key) {
         return;
     }
+    let core_turn = crate::localcore::taken(node, p.net);
     let ours = || node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64).unwrap_or(0);
     let fresh = ours() == 0;
     // Already hearing offers (the usual case once installed): no need to wait for more.
@@ -2031,6 +2040,11 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
     let mut first: Option<std::time::Instant> = None;
     loop {
         if run.stop.load(Ordering::Relaxed) || run.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        // Set to the operator's own Core meanwhile (an install finds it just after its thread starts).
+        if crate::localcore::only(node, p.key) {
+            run.source.lock().unwrap().clear();
             return;
         }
         let n = node.block_offers(p.key).len();
@@ -2072,6 +2086,9 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
         if run.stop.load(Ordering::Relaxed) || their <= ours() {
             continue;
         }
+        if crate::localcore::changed(node, p.net, core_turn) {
+            return;
+        }
         let short = &id[..id.len().min(12)];
         let mut src: Box<dyn arcade_chaindb::sync::BlockSource + '_> = match kind {
             "bk" => match crate::meshsource::MeshSource::dial_chain(node, &addr, p) {
@@ -2098,7 +2115,7 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
             continue;
         }
         loop {
-            if run.stop.load(Ordering::Relaxed) || run.paused.load(Ordering::Relaxed) || crate::coreboot::held(p.key) {
+            if run.stop.load(Ordering::Relaxed) || run.paused.load(Ordering::Relaxed) || crate::coreboot::held(p.key) || crate::localcore::changed(node, p.net, core_turn) {
                 return;
             }
             // Waiting for sealing to catch up, or a nearly full drive (crate::sealflow): the chain thread waits.
@@ -2380,6 +2397,7 @@ fn follow_headers(node: &Node, run: &ChainRun, syncer: &Syncer) {
             std::thread::sleep(Duration::from_secs(2));
             continue;
         }
+        let core_turn = crate::localcore::taken(node, p.net);
         let Some(mut peer) = Node::dial_first(p, &node.coin_candidates(p), false) else {
             set(format!("headers only · {}; no {} peer reachable, retrying", height(), p.name));
             std::thread::sleep(Duration::from_secs(20));
@@ -2394,7 +2412,7 @@ fn follow_headers(node: &Node, run: &ChainRun, syncer: &Syncer) {
             continue;
         }
         loop {
-            if run.stop.load(Ordering::Relaxed) || run.paused.load(Ordering::Relaxed) {
+            if run.stop.load(Ordering::Relaxed) || run.paused.load(Ordering::Relaxed) || crate::localcore::changed(node, p.net, core_turn) {
                 continue 'outer;
             }
             match syncer.sync_headers_once(&mut peer) {
@@ -2510,16 +2528,18 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                 last_mesh = std::time::Instant::now();
             }
         }
+        let core_turn = crate::localcore::taken(&node, p.net);
+        let idle = || run.stop.load(Ordering::Relaxed) || run.paused.load(Ordering::Relaxed);
         // Relay on: the peer announces its unconfirmed transactions, pooled while synced (below).
         let Some(mut peer) = Node::dial_first(p, &node.coin_candidates(p), true) else {
             match crate::localcore::get(&node, p.net).filter(|l| l.only) {
                 // Only the operator's own Core is used (crate::localcore): say it's that one that doesn't answer.
-                Some(l) => set(format!("waiting for your {} Core at {}: it doesn't answer (start it, or chains.local_core only false to use the network too)", p.name, l.addr)),
+                Some(l) => set(crate::localcore::no_answer(p, &l)),
                 None => set(format!("no {} peer reachable; retrying", p.name)),
             }
             // New blocks come from the arcade mesh then: the indexes still walk what is stored.
             walk_indexes(&node, &run, 40);
-            std::thread::sleep(Duration::from_secs(20));
+            crate::localcore::wait(&node, p.net, core_turn, 20, &|| false);
             continue;
         };
         run.peer_tip.fetch_max(peer.version.start_height.max(0) as u32, Ordering::Relaxed);
@@ -2543,6 +2563,14 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
         {
             let ours = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64).unwrap_or(0);
             let theirs = peer.version.start_height.max(0) as u64;
+            // (The operator's own Core as the only source: nobody else is asked, so it is waited for.)
+            if let Some(l) = crate::localcore::is_peer(&node, p.net, &peer.addr).filter(|l| l.only && peer_far_behind(theirs, ours)) {
+                drop(peer);
+                set(crate::localcore::catching_up(p, &l, theirs, ours));
+                walk_indexes(&node, &run, 40);
+                crate::localcore::wait(&node, p.net, core_turn, crate::localcore::CATCH_UP_WAIT, &idle);
+                continue 'outer;
+            }
             if peer_far_behind(theirs, ours) {
                 crate::peerbook::stalled(&node, p.net, &peer.addr.to_string(), true);
                 set(format!("dialing another {} peer ({} is at {theirs}, {} blocks behind this arcade)", p.name, peer.addr, ours - theirs));
@@ -2565,7 +2593,7 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
             }
         }
         loop {
-            if run.stop.load(Ordering::Relaxed) || run.paused.load(Ordering::Relaxed) || crate::coreboot::held(p.key) {
+            if idle() || crate::coreboot::held(p.key) || crate::localcore::changed(&node, p.net, core_turn) {
                 continue 'outer;
             }
             // The watchdog saw no new blocks from this peer for a stall period: another one.
@@ -2597,6 +2625,9 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                         *run.source.lock().unwrap() = format!("arcade mesh ({} P2P doesn't answer)", p.name);
                     }
                     walk_indexes(&node, &run, 40);
+                    if crate::localcore::only(&node, p.net) {
+                        crate::localcore::wait(&node, p.net, core_turn, 5, &idle); // the same one is dialed again
+                    }
                     continue 'outer;
                 }
             };
@@ -2612,6 +2643,9 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                 Ok(pr) => pr.blocks,
                 Err(e) => {
                     set(format!("blocks: {e}"));
+                    if crate::localcore::only(&node, p.net) {
+                        crate::localcore::wait(&node, p.net, core_turn, 5, &idle);
+                    }
                     continue 'outer;
                 }
             };
@@ -2653,7 +2687,7 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                 // At the tip: the network's waiting transactions into this chain's mempool until a block is
                 // announced (or 15 s), as the home chain does.
                 let stop = &run.stop;
-                let r = crate::chainsvc::listen_chain(&node, p, &mut peer, Duration::from_secs(15), || stop.load(Ordering::Relaxed));
+                let r = crate::chainsvc::listen_chain(&node, p, &mut peer, Duration::from_secs(15), || stop.load(Ordering::Relaxed) || crate::localcore::changed(&node, p.net, core_turn));
                 let _ = peer.set_read_timeout(Duration::from_secs(20));
                 if let Err(e) = r {
                     set(format!("listen: {e}"));
@@ -2688,7 +2722,7 @@ fn stall_is_this_peers(connected: Duration, stall_secs: u64) -> bool {
 const PEER_BEHIND_GAP: u64 = 1000;
 
 /// Whether a coin peer that starts at `theirs` is too far behind this arcade's tip `ours` to follow.
-fn peer_far_behind(theirs: u64, ours: u64) -> bool {
+pub(crate) fn peer_far_behind(theirs: u64, ours: u64) -> bool {
     ours > theirs.saturating_add(PEER_BEHIND_GAP)
 }
 
@@ -2782,6 +2816,78 @@ mod one_follower_tests {
         let c = 60_002;
         let _first = take_chain(c, &AtomicBool::new(false), || {}).unwrap();
         assert!(take_chain(c, &AtomicBool::new(true), || {}).is_none());
+    }
+}
+
+#[cfg(test)]
+mod own_core_tests {
+    use super::*;
+    use crate::localcore::tests::{header_after, FakeCore};
+
+    /// A Core still running on its folder: `.lock` held, and a conf naming its port.
+    fn running_folder(p: &ChainParams, addr: &str) -> (tempfile::TempDir, std::fs::File) {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["blocks", "chainstate"] {
+            std::fs::create_dir_all(d.path().join(f)).unwrap();
+        }
+        let conf = format!("{}.conf", p.name.to_lowercase());
+        std::fs::write(d.path().join(conf), format!("port={}\n", addr.rsplit_once(':').unwrap().1)).unwrap();
+        let lock = std::fs::File::create(d.path().join(".lock")).unwrap();
+        lock.lock().unwrap();
+        (d, lock)
+    }
+
+    /// Installing from a running Core: one that can serve becomes the only source, one that can't leaves the install to
+    /// the network with the reason. Removing the chain, or adding it again without a folder, forgets the Core.
+    #[test]
+    fn a_running_core_is_followed_when_it_can_serve_and_forgotten_with_the_chain() {
+        let t = crate::sitesvc::tests::setup();
+        let node = Arc::new(t.node);
+        let p = by_key("wjk").unwrap();
+        let run = Arc::new(ChainRun {
+            params: p,
+            mode: "full".into(),
+            indexes: vec![],
+            state: Mutex::new(String::new()),
+            peer_tip: AtomicU32::new(0),
+            paused: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            added: 0,
+            share: Value::Null,
+            share_note: Mutex::new(String::new()),
+            source: Mutex::new(String::new()),
+            index_notes: Mutex::new(Default::default()),
+        });
+        node.extra.lock().unwrap().insert(p.key.into(), run);
+        let first = p.genesis_hash();
+        let core = |services: u64| FakeCore {
+            services,
+            height: 10,
+            blocks: vec![(first, [&p.genesis_header().unwrap().encode()[..], &[0]].concat())],
+            headers: Some(vec![header_after(first)]),
+        };
+
+        let (addr, _) = core(0).run(p);
+        let (d, _lock) = running_folder(p, &addr);
+        let why = from_own_core(&node, p, &d.path().display().to_string()).expect("a pruned Core is not followed");
+        assert!(why.starts_with("it runs, but ") && why.contains("pruned"), "{why}");
+        assert!(crate::localcore::get(&node, p.net).is_none(), "the install goes on from the network");
+
+        let (addr, _) = core(1).run(p);
+        let (d, _lock) = running_folder(p, &addr);
+        assert_eq!(from_own_core(&node, p, &d.path().display().to_string()), None);
+        let l = crate::localcore::get(&node, p.net).unwrap();
+        assert_eq!((l.addr, l.only), (addr.clone(), true));
+
+        remove(&node, p.key).unwrap();
+        assert!(crate::localcore::get(&node, p.net).is_none(), "gone with the chain");
+
+        // One left from before is forgotten by a new install, which has its own folder or none.
+        crate::localcore::set(&node, p, Some(crate::localcore::Local { addr, only: true, dir: None, since: 0 }));
+        crate::coreboot::remember_dir(&node, p.key, Some("/some/folder".into()));
+        assert_eq!(install_core_dir(&node, p).as_deref(), Some("/some/folder"));
+        assert!(crate::localcore::get(&node, p.net).is_none());
+        assert_eq!(install_core_dir(&node, p), None);
     }
 }
 
@@ -2899,7 +3005,7 @@ pub(crate) fn watch_obs(node: &Node, run: &ChainRun) -> Vec<crate::watchdog::Obs
     let held = run.paused.load(Ordering::Relaxed) || run.stop.load(Ordering::Relaxed) || crate::coreboot::held(p.key) || node.chain.init_active(c);
     let tip = node.chain.tip(c).ok().flatten().map(|t| t.height as u64).unwrap_or(0);
     let best = node.chain.best_header(c).ok().flatten().and_then(|h| node.chain.header(c, &h).ok().flatten()).map(|r| r.height as u64).unwrap_or(0);
-    let offered = node.offers_for(p.key).iter().map(|o| o.3).max().unwrap_or(0);
+    let offered = node.block_offers(p.key).iter().map(|o| o.3).max().unwrap_or(0);
     let top = (run.peer_tip.load(Ordering::Relaxed) as u64).max(best).max(offered);
     let state = run.state.lock().unwrap().clone();
     let busy = crate::watchdog::busy_now(p.key).map(|b| b.0);
@@ -2913,7 +3019,9 @@ pub(crate) fn watch_obs(node: &Node, run: &ChainRun) -> Vec<crate::watchdog::Obs
         // index walk's 30 s slices (WALK_SLICE).
         None
     };
-    v.push(Obs { stage: "blocks".into(), at: tip, working: !held && top > tip, waiting_on: blocks_wait });
+    // Waiting for the operator's own Core (crate::localcore), the only source: no other peer to dial, so no stall.
+    let core_wait = state.starts_with("waiting for your ");
+    v.push(Obs { stage: "blocks".into(), at: tip, working: !held && !core_wait && top > tip, waiting_on: blocks_wait });
     let far = node.far_behind(p);
     let running = node.chain.indexers_for(c);
     let txs_pending = node.chain.txs_pending(c).unwrap_or(false);

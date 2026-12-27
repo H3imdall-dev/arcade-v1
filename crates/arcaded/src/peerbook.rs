@@ -243,8 +243,14 @@ pub fn candidates(node: &Node, net: &str) -> Vec<String> {
     if !first.is_empty() {
         return first;
     }
-    // The operator's own Core on this computer (chains.local_core): alone, or first.
-    crate::localcore::order(crate::localcore::get(node, net).as_ref(), with(node, net, |b| (rank(b, now()), false)))
+    // The operator's own Core on this computer (chains.local_core): alone, or first unless it rests or stalled.
+    let local = crate::localcore::get(node, net);
+    let (fit, ranked) = with(node, net, |b| {
+        let t = now();
+        let fit = local.as_ref().and_then(|l| b.get(&l.addr)).is_none_or(|e| !resting(e, t) && !demoted(e));
+        ((fit, rank(b, t)), false)
+    });
+    crate::localcore::order(local.as_ref(), fit, ranked)
 }
 
 fn rank(b: &Book, t: u64) -> Vec<String> {

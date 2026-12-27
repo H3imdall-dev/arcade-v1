@@ -564,16 +564,29 @@ fn share(node: &Node, link: &mut Link) -> Result<(), LinkError> {
     if !a.is_empty() {
         link.send(&Frame::new(json!({"t": "addrs", "a": a})))?;
     }
+    let nets = coin_peers_to_share(node);
+    if !nets.is_empty() {
+        link.send(&Frame::new(json!({"t": "pp", "nets": nets})))?;
+    }
+    Ok(())
+}
+
+/// Coin peers that work, by chain, at most 30 each: public addresses only. One on this computer or its private network
+/// (the operator's own Core) is of no use to another arcade, which leaves such addresses out anyway.
+fn coin_peers_to_share(node: &Node) -> serde_json::Map<String, Value> {
+    let public = |a: &String| a.parse::<std::net::SocketAddr>().is_ok_and(|sa| arcade_chain::p2p::public_ip(&sa.ip()));
     let mut nets: serde_json::Map<String, Value> = node
         .coin_peers
         .lock()
         .unwrap()
         .iter()
-        .map(|(k, v)| (k.clone(), json!(v.iter().take(30).collect::<Vec<_>>())))
+        .map(|(k, v)| (k.clone(), v.iter().filter(|a| public(a)).take(30).collect::<Vec<_>>()))
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| (k, json!(v)))
         .collect();
     // Peers that worked for us in the last day come first.
     for p in arcade_chain::params::ALL_CHAINS.iter() {
-        let good = crate::peerbook::good(node, p.net, 30);
+        let good: Vec<String> = crate::peerbook::good(node, p.net, 40).into_iter().filter(public).take(30).collect();
         if good.is_empty() {
             continue;
         }
@@ -585,10 +598,7 @@ fn share(node: &Node, link: &mut Link) -> Result<(), LinkError> {
         }
         nets.insert(p.net.to_string(), Value::Array(v));
     }
-    if !nets.is_empty() {
-        link.send(&Frame::new(json!({"t": "pp", "nets": nets})))?;
-    }
-    Ok(())
+    nets
 }
 
 /// New addresses taken from each link lately: link -> (window start, count).
@@ -1949,6 +1959,24 @@ fn operator_me(node: &Node) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Coin peers told to other arcades: public addresses only, never the operator's own Core.
+    #[test]
+    fn coin_peers_on_this_network_are_not_shared() {
+        let t = crate::sitesvc::tests::setup();
+        for a in ["127.0.0.1:22556", "192.168.1.5:22556", "[::1]:22556", "9.8.7.6:22556"] {
+            t.node.note_coin_peer("main-share-test", a);
+        }
+        t.node.note_coin_peer("own-share-test", "10.0.0.2:22556");
+        t.node.note_coin_peer(t.p.net, "192.168.1.7:44874");
+        t.node.note_coin_peer(t.p.net, "9.8.7.7:44874");
+        let nets = coin_peers_to_share(&t.node);
+        assert_eq!(nets["main-share-test"], json!(["9.8.7.6:22556"]));
+        assert!(!nets.contains_key("own-share-test"));
+        let told = nets[t.p.net].to_string();
+        assert!(told.contains("9.8.7.7:44874") && !told.contains("192.168.1.7") && !told.contains("127.0.0.1"), "{told}");
+    }
+
 
     /// A public name is a host name (wss:// URL or host:port), never a bare IP or a local name.
     #[test]

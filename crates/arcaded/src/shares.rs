@@ -521,29 +521,44 @@ fn fetch_checked(node: &Node, p: &'static ChainParams, hashes: &[Hash256]) -> Re
         Ok(out)
     };
     use arcade_chaindb::sync::BlockSource;
-    let mut last_err = String::from("no source");
-    for (id, addr, kind, _) in node.offers_for(p.net) {
-        // Only arcades that announce holding these blocks (any arcade not sharing holds all).
-        let h0 = node.chain.header(p.chain_no, &hashes[0]).ok().flatten().map(|r| r.height).unwrap_or(0);
-        if !may_hold_blocks(node, p, &id, h0) {
-            continue;
-        }
-        let got = match kind {
-            "bk" => crate::meshsource::MeshSource::dial_chain(node, &addr, p).and_then(|mut s| s.get_blocks(hashes)),
-            _ => crate::crsource::CoreShareSource::dial(node, &addr, p).and_then(|mut s| s.get_blocks(hashes)),
-        };
-        match got.and_then(check) {
-            Ok(b) => return Ok(b),
-            Err(e) => last_err = e,
-        }
-    }
-    for a in node.coin_candidates(p).iter().take(6) {
-        if let Ok(mut peer) = arcade_chain::p2p::Peer::connect(p, a, Duration::from_secs(15)) {
-            match peer.get_blocks(hashes).map_err(|e| e.to_string()).and_then(check) {
-                Ok(b) => return Ok(b),
-                Err(e) => last_err = e,
+    let from_arcades = |last_err: &mut String| -> Option<Vec<(Vec<u8>, Block)>> {
+        for (id, addr, kind, _) in node.offers_for(p.net) {
+            // Only arcades that announce holding these blocks (any arcade not sharing holds all).
+            let h0 = node.chain.header(p.chain_no, &hashes[0]).ok().flatten().map(|r| r.height).unwrap_or(0);
+            if !may_hold_blocks(node, p, &id, h0) {
+                continue;
+            }
+            let got = match kind {
+                "bk" => crate::meshsource::MeshSource::dial_chain(node, &addr, p).and_then(|mut s| s.get_blocks(hashes)),
+                _ => crate::crsource::CoreShareSource::dial(node, &addr, p).and_then(|mut s| s.get_blocks(hashes)),
+            };
+            match got.and_then(check) {
+                Ok(b) => return Some(b),
+                Err(e) => *last_err = e,
             }
         }
+        None
+    };
+    let from_peers = |last_err: &mut String| -> Option<Vec<(Vec<u8>, Block)>> {
+        for a in node.coin_candidates(p).iter().take(6) {
+            if let Ok(mut peer) = arcade_chain::p2p::Peer::connect(p, a, Duration::from_secs(15)) {
+                match peer.get_blocks(hashes).map_err(|e| e.to_string()).and_then(check) {
+                    Ok(b) => return Some(b),
+                    Err(e) => *last_err = e,
+                }
+            }
+        }
+        None
+    };
+    let mut last_err = String::from("no source");
+    // A chain on the operator's own Core only (crate::localcore): that Core (its one coin peer) first.
+    let got = if crate::localcore::only(node, p.net) {
+        from_peers(&mut last_err).or_else(|| from_arcades(&mut last_err))
+    } else {
+        from_arcades(&mut last_err).or_else(|| from_peers(&mut last_err))
+    };
+    if let Some(b) = got {
+        return Ok(b);
     }
     Err(format!("could not fetch blocks for {}: {last_err}", p.name))
 }
@@ -1036,6 +1051,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// A lost block body on a chain that takes its blocks from the operator's own Core only: that Core is asked first,
+    /// and no arcade when it sends it.
+    #[test]
+    fn a_lost_block_comes_from_the_own_core_first() {
+        let t = crate::sitesvc::tests::setup();
+        let (n, p) = (&t.node, t.p);
+        let core = crate::localcore::tests::core_of(n, p);
+        let (id, raw) = core.blocks[1].clone();
+        let (addr, dials) = core.run(p);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let offer = crate::node::Offer { at: arcade_app::now(), addr: l.local_addr().unwrap().to_string(), bk: [(p.net.to_string(), 9)].into(), cr: Default::default() };
+        n.offers.lock().unwrap().insert("ab".repeat(16), offer);
+        assert_eq!(n.offers_for(p.net).len(), 1);
+        crate::localcore::set(n, p, Some(crate::localcore::Local { addr, only: true, dir: None, since: 0 }));
+        assert_eq!(fetch_raw_blocks(n, p, &[id]).unwrap(), vec![raw]);
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(l.accept().is_err(), "the arcade was not dialed");
+    }
+
 
     /// An index still being built is not announced as kept here, and its questions go to an arcade keeping it whole;
     /// once it follows the tip it is announced and answers here again.

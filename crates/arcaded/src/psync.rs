@@ -741,6 +741,7 @@ pub fn run(node: &Node, p: &'static ChainParams, syncer: &Syncer, top: u32, on_p
     if top <= tip + 10 {
         return Ok(0);
     }
+    let core_turn = crate::localcore::taken(node, p.net);
     let offers = node.block_offers(p.key);
     let cr: Vec<&(String, String, &'static str, u64)> = offers.iter().filter(|o| o.2 == "cr").collect();
     // Hashes ahead: a P2P peer if one answers (fast), else an arcade's Core node.
@@ -768,7 +769,7 @@ pub fn run(node: &Node, p: &'static ChainParams, syncer: &Syncer, top: u32, on_p
         on_progress(format!("block {} of {top} · {} · starting", node.chain.tip(c).ok().flatten().map(|t| t.height).unwrap_or(0), pool.summary()));
         let res: Result<(), String> = loop {
             // A copy is being taken in (crate::coreboot): stand still.
-            if stop.load(Ordering::Relaxed) || crate::coreboot::held(p.key) {
+            if stop.load(Ordering::Relaxed) || crate::coreboot::held(p.key) || crate::localcore::changed(node, p.net, core_turn) {
                 break Ok(());
             }
             // Blocks waiting to be sealed at their limit, or the drive nearly full (crate::sealflow): this round ends,
@@ -836,6 +837,7 @@ pub fn run_store(node: &Node, p: &'static ChainParams, hashes: &[Hash256], min_h
     if hashes.is_empty() {
         return Round::default();
     }
+    let _ = crate::localcore::taken(node, p.net);
     let offers = node.block_offers(p.key);
     let arcades = dial_offers(node, p, &offers, min_h);
     store_round(&node.chain, p, hashes, arcades, Some((node, min_h)), Duration::from_secs(360), on_progress, room, stop)

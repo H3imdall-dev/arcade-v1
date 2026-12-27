@@ -688,6 +688,7 @@ fn main() {
         me: Default::default(),
         extra: Mutex::new(Default::default()),
         coin_peers: Mutex::new(Default::default()),
+        core_turns: Mutex::new(Default::default()),
         dialing: Mutex::new(Default::default()),
         offers: Mutex::new(Default::default()),
         holds: Mutex::new(Default::default()),

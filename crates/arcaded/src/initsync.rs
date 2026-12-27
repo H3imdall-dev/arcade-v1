@@ -694,6 +694,7 @@ pub fn addr_group(addr: &str) -> String {
 
 /// Up to `want` P2P peers, one per network group, dialed several at a time.
 fn dial_peers(node: &Node, p: &'static arcade_chain::params::ChainParams, want: usize) -> Vec<arcade_chain::p2p::Peer> {
+    let _ = crate::localcore::taken(node, p.net);
     let cands: Vec<String> = node.coin_candidates(p).into_iter().take(want * 4).collect();
     let (tx, rx) = std::sync::mpsc::channel();
     for a in cands {

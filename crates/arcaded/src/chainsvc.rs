@@ -28,7 +28,7 @@ fn follow_offers(node: &Node, syncer: &Syncer) {
         if their <= ours() {
             continue;
         }
-        if crate::coreboot::held(p.key) || !crate::homeinst::installed() {
+        if crate::coreboot::held(p.key) || !crate::homeinst::installed() || crate::localcore::only(node, p.net) {
             return;
         }
         let short = &id[..id.len().min(12)];
@@ -47,7 +47,7 @@ fn follow_offers(node: &Node, syncer: &Syncer) {
             continue;
         }
         loop {
-            if crate::coreboot::held(p.key) || !crate::homeinst::installed() {
+            if crate::coreboot::held(p.key) || !crate::homeinst::installed() || crate::localcore::only(node, p.net) {
                 return;
             }
             set_state(node, format!("no coin peer reachable; following via arcade {short} ({how}): block {} of {their}", ours()));
@@ -74,12 +74,16 @@ const BOOT_FAIL_TIME: Duration = Duration::from_secs(60);
 const BOOT_REST: Duration = Duration::from_secs(600);
 
 /// Mesh first: sync from V1.0 arcades that are ahead of us, until none has more, in no set order. Whether the round was given up on.
+/// None is asked while the chain takes its blocks from the operator's own Core only (crate::localcore).
 fn mesh_bootstrap(node: &Node, syncer: &Syncer) -> bool {
     let p = node.params;
     let mut peers: Vec<(String, u64)> = node.bk_peers.lock().unwrap().iter().filter(|(a, _)| !a.ends_with(":0")).map(|(a, h)| (a.clone(), *h)).collect();
     peers.sort_by_cached_key(|_| arcade_mesh::random::bytes::<8>());
     let (mut fails, mut lost) = (0usize, Duration::ZERO);
     for (addr, their) in peers {
+        if crate::localcore::only(node, p.net) {
+            return false;
+        }
         if fails >= BOOT_FAILS || lost >= BOOT_FAIL_TIME {
             return true;
         }
@@ -107,7 +111,7 @@ fn mesh_bootstrap(node: &Node, syncer: &Syncer) -> bool {
         let mut last = std::time::Instant::now();
         loop {
             // A copy is being taken in (docs/V1SHARE.md): leave the chain to it.
-            if crate::coreboot::held(p.key) || !crate::homeinst::installed() {
+            if crate::coreboot::held(p.key) || !crate::homeinst::installed() || crate::localcore::only(node, p.net) {
                 return false;
             }
             let h = syncer.sync_headers_once(&mut src);
@@ -156,6 +160,7 @@ pub fn run(node: Arc<Node>) {
     loop {
         wait_installed(&node);
         set_state(&node, "finding a coin peer".into());
+        let core_turn = crate::localcore::taken(&node, p.net);
         let candidates = node.coin_candidates(p);
         let Some(mut peer) = Node::dial_first(p, &candidates[..candidates.len().min(DIAL_ROUND)], true)
         else {
@@ -164,7 +169,7 @@ pub fn run(node: Arc<Node>) {
             // operator's own Core only (crate::localcore): it's that Core that doesn't answer, and nobody else is asked.
             if let Some(l) = crate::localcore::get(&node, p.net).filter(|l| l.only) {
                 let th = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height).unwrap_or(0);
-                set_state(&node, format!("at {th}, waiting for your {} Core at {}: it doesn't answer (start it, or chains.local_core only false to use the network too)", p.name, l.addr));
+                set_state(&node, format!("at {th}, {}", crate::localcore::no_answer(p, &l)));
             } else if node.mesh_bootstrap {
                 set_state(&node, "no coin peer reachable; syncing from the mesh".into());
                 mesh_bootstrap(&node, &syncer);
@@ -177,7 +182,7 @@ pub fn run(node: Arc<Node>) {
             } else {
                 set_state(&node, "no coin peer reachable; retrying".into());
             }
-            std::thread::sleep(Duration::from_secs(15));
+            crate::localcore::wait(&node, p.net, core_turn, 15, &|| false);
             continue;
         };
         node.note_coin_peer(p.net, &peer.addr.to_string());
@@ -186,9 +191,27 @@ pub fn run(node: Arc<Node>) {
             set_state(&node, format!("genesis: {e}"));
             continue;
         }
+        // The operator's own Core, far behind this arcade: it has no new blocks to give. Waited for when it is the only
+        // source, else it rests and another peer is dialed.
+        let (ours, theirs) = (node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64).unwrap_or(0), peer.version.start_height.max(0) as u64);
+        if let Some(l) = crate::localcore::is_peer(&node, p.net, &peer.addr).filter(|_| crate::chains::peer_far_behind(theirs, ours)) {
+            if l.only {
+                drop(peer);
+                set_state(&node, format!("at {ours}, {}", crate::localcore::catching_up(p, &l, theirs, ours)));
+                crate::localcore::wait(&node, p.net, core_turn, crate::localcore::CATCH_UP_WAIT, &|| !crate::homeinst::installed());
+            } else {
+                crate::peerbook::stalled(&node, p.net, &l.addr, true);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            continue;
+        }
         loop {
             // Removed (chains.remove): this peer goes, and the chain waits to be installed again.
             if !crate::homeinst::installed() {
+                break;
+            }
+            // Another local Core, or none any more (chains.local_core): the peers are searched again.
+            if crate::localcore::changed(&node, p.net, core_turn) {
                 break;
             }
             // A copy is being taken in (docs/V1SHARE.md): stand still until it is.
@@ -254,7 +277,7 @@ pub fn run(node: Arc<Node>) {
             }
             if new == 0 {
                 // Caught up: listen for announced transactions (mempool) and blocks.
-                if let Err(e) = listen(&node, &mut peer, Duration::from_secs(10)) {
+                if let Err(e) = listen(&node, &mut peer, Duration::from_secs(10), core_turn) {
                     set_state(&node, format!("listen: {e}"));
                     break;
                 }
@@ -266,9 +289,9 @@ pub fn run(node: Arc<Node>) {
 
 /// Read announcements for up to `dur`: fetch announced transactions into the mempool;
 /// return early when a new block is announced (the caller then syncs it).
-fn listen(node: &Node, peer: &mut Peer, dur: Duration) -> Result<(), String> {
+fn listen(node: &Node, peer: &mut Peer, dur: Duration, core_turn: u64) -> Result<(), String> {
     listen_chain(node, node.params, peer, dur, || {
-        !node.block_outbox.lock().unwrap().is_empty() || !node.tx_outbox.lock().unwrap().is_empty()
+        !node.block_outbox.lock().unwrap().is_empty() || !node.tx_outbox.lock().unwrap().is_empty() || crate::localcore::changed(node, node.params.net, core_turn)
     })
 }
 
@@ -405,5 +428,32 @@ mod tests {
         assert_eq!(pool.len(), 1, "the one that checks out, neither of the others");
         assert_eq!(pool[0].1, good.raw);
         assert!(t.node.chain.mempool_spender(p.chain_no, &coins[1].outpoint).unwrap().is_none(), "nobody else's word hides a coin");
+    }
+
+    /// The home chain set to the operator's own Core only: no arcade on the mesh is asked for its blocks, also not one
+    /// that is ahead.
+    #[test]
+    fn the_home_chain_on_its_own_core_only_asks_no_arcade() {
+        let t = crate::sitesvc::tests::setup();
+        let (n, p) = (&t.node, t.p);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d = dials.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                d.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(s);
+            }
+        });
+        n.bk_peers.lock().unwrap().insert(addr, 1_000);
+        let syncer = Syncer::new(&n.chain, p);
+        crate::localcore::set(n, p, Some(crate::localcore::Local { addr: "127.0.0.1:1".into(), only: true, dir: None, since: 0 }));
+        assert!(!mesh_bootstrap(n, &syncer));
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Not only: the arcade ahead is asked, as before.
+        crate::localcore::set(n, p, Some(crate::localcore::Local { addr: "127.0.0.1:1".into(), only: false, dir: None, since: 0 }));
+        mesh_bootstrap(n, &syncer);
+        assert!(dials.load(std::sync::atomic::Ordering::SeqCst) > 0);
     }
 }

@@ -290,6 +290,8 @@ pub struct Node {
     pub miner: crate::miner::MinerState,
     /// Working coin P2P peers per chain key (ours and those other arcades shared).
     pub coin_peers: Mutex<BTreeMap<String, std::collections::BTreeSet<String>>>,
+    /// Changes of a chain's local Core setting since the start, by mesh name (crate::localcore).
+    pub core_turns: Mutex<BTreeMap<String, crate::localcore::Turns>>,
     /// Mesh addresses we have a dialing thread for.
     pub dialing: Mutex<std::collections::BTreeSet<String>>,
     /// Chains other arcades offer, by node id: V1.0 "bk" hi (blocks) and existing arcades'

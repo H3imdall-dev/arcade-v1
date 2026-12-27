@@ -821,8 +821,8 @@ fn save_core_dirs(node: &Node, m: &BTreeMap<String, String>) {
 }
 
 /// Checks the folder now (a typo or the wrong chain fails at once, not at its turn) and remembers
-/// it; None forgets an earlier one. The Core may still run now: it must be stopped by the time
-/// the install starts, and start_from_dir checks again then.
+/// it; None forgets an earlier one. The Core may still run: running when the install starts, it is
+/// followed instead of read (crate::localcore), and start_from_dir checks again then.
 pub fn request_dir(node: &Node, key: &str, dir: Option<&str>) -> Result<(), String> {
     let p = arcade_chain::params::by_key(key).ok_or_else(|| format!("unknown chain {key}"))?;
     let dir = match dir {
@@ -834,7 +834,7 @@ pub fn request_dir(node: &Node, key: &str, dir: Option<&str>) -> Result<(), Stri
 }
 
 /// A Core folder for `p`, normalized and checked: a datadir of this chain with every block. A
-/// Core still running on it passes here (it must be stopped by the time its install starts).
+/// Core still running on it passes here (it is followed then, crate::localcore).
 pub fn check_dir(p: &arcade_chain::params::ChainParams, dir: &str) -> Result<String, String> {
     let nd = crate::localcopy::normalize(dir);
     match crate::localcopy::check_datadir(&nd, p) {

@@ -276,18 +276,29 @@ pub fn cancel(key: &str) -> Result<Value, String> {
     Ok(json!({"key": key, "stopping": true}))
 }
 
+/// How many independent sources a batch needs: `asked`, else 2; 1 on a chain that takes its blocks from the operator's
+/// own Core only (crate::localcore), where there is no second one to ask. Each block is checked against what is stored
+/// here either way.
+fn sources_needed(own_core_only: bool, asked: Option<u64>) -> Result<usize, String> {
+    let need = asked.unwrap_or(if own_core_only { 1 } else { 2 }) as usize;
+    if need == 0 || need > MAX_SOURCES {
+        return Err(format!("sources: 1 to {MAX_SOURCES}"));
+    }
+    if own_core_only && need > 1 {
+        return Err("this chain takes its blocks from your own Core only, so there is 1 source: leave sources out, or let it use the network too (chains.local_core only: false)".into());
+    }
+    Ok(need)
+}
+
 /// Start a refill of `key`'s lost block bodies in `from..=to` (default: the whole chain), each batch agreed by
-/// `sources` (default 2) independent sources.
+/// `sources` (see [`sources_needed`]) independent sources.
 pub fn start(node: Arc<Node>, key: &str, from: Option<u64>, to: Option<u64>, sources: Option<u64>) -> Result<Value, String> {
     let p = node.chain_params(key).ok_or_else(|| format!("{key} isn't installed here"))?;
     crate::chaindrive::not_moving(p.key)?;
     if crate::arcsvc::runs(p) {
         return Err("the ARCADE chain keeps its blocks its own way: nothing to refill".into());
     }
-    let need = sources.unwrap_or(2) as usize;
-    if need == 0 || need > MAX_SOURCES {
-        return Err(format!("sources: 1 to {MAX_SOURCES}"));
-    }
+    let need = sources_needed(crate::localcore::only(&node, p.net), sources)?;
     let tip = node.chain.tip(p.chain_no).map_err(|e| e.to_string())?.map(|t| t.height).ok_or("no blocks here yet")?;
     let from = from.unwrap_or(0).min(tip as u64) as u32;
     let to = to.map(|t| t.min(tip as u64) as u32).unwrap_or(tip);
@@ -388,6 +399,16 @@ fn run(node: &Node, p: &'static ChainParams, from: u32, to: u32, need: usize, st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chain_on_its_own_core_only_needs_one_source() {
+        assert_eq!(sources_needed(false, None), Ok(2));
+        assert_eq!(sources_needed(false, Some(1)), Ok(1));
+        assert_eq!(sources_needed(true, None), Ok(1));
+        assert!(sources_needed(true, Some(2)).unwrap_err().contains("chains.local_core"));
+        assert!(sources_needed(false, Some(0)).is_err() && sources_needed(false, Some(6)).is_err());
+    }
+
     use arcade_chain::encode::write_varint;
     use arcade_chain::hash::merkle_root;
     use arcade_chain::params::PEPECOIN_MAIN as PEPECOIN;
