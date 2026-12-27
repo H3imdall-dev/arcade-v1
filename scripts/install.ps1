@@ -381,11 +381,11 @@ function Try-Download {
             Say "No prebuilt download for this PC yet."
             return $false
         }
-        Stop-Install "Could not reach $Site to look up the newest download ($($_.Exception.Message)). Try again later, or build from source with --build."
+        Stop-Install "Could not reach $Site to look up the newest download ($($_.Exception.Message)). Try again later, or build from source (--build, or set ARCADE_BUILD=1)."
     }
     # Exactly 64 hex characters and one plain file name; the name becomes part of the address below.
     if ($latest -cnotmatch '\A([0-9a-fA-F]{64})[ \t]+\*?(arcade-v1-(v[0-9]+\.[0-9]+\.[0-9]+)-windows-x86_64\.zip)\s*\z') {
-        Stop-Install "$Site did not answer with the name of a download. Try again later, or build from source with --build."
+        Stop-Install "$Site did not answer with the name of a download. Try again later, or build from source (--build, or set ARCADE_BUILD=1)."
     }
     $sum = $Matches[1]
     $url = "$Site/code/$($Matches[2])"
@@ -398,7 +398,7 @@ function Try-Download {
     try {
         Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
     } catch {
-        Stop-Install "The download did not finish ($($_.Exception.Message)). Try again later, or build from source with --build."
+        Stop-Install "The download did not finish ($($_.Exception.Message)). Try again later, or build from source (--build, or set ARCADE_BUILD=1)."
     }
     # A download that fails its checksum installs nothing: it stops here, never falling back to a build from source
     # (a damaged or changed download is a reason to stop, not to try something else).
