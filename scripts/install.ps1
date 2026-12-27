@@ -25,15 +25,19 @@
 #
 # Options: --no-desktop  --build  --prebuilt DIR  --home DIR
 #          --http-port N  --mesh-port N  --stun-port N
-# Environment: ARCADE_BUILD=1, ARCADE_HOME, ARCADE_GITHUB, ARCADE_BRANCH, ARCADE_NO_OPEN=1,
+# Environment: ARCADE_BUILD=1, ARCADE_HOME, ARCADE_NO_OPEN=1,
+#              ARCADE_REPO, ARCADE_SITE (another copy of the source, or of the downloads),
+#              ARCADE_BRANCH (a branch or tag to build; default the newest release tag),
 #              ARCADE_NICE (default 10: below normal; 0 = normal priority, 11-19 = idle)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 
-$OwnerRepo = if ($env:ARCADE_GITHUB) { $env:ARCADE_GITHUB } else { 'martinseeger2002/arcade-v1' }
-$Branch = if ($env:ARCADE_BRANCH) { $env:ARCADE_BRANCH } else { 'main' }
+# The same places as arcade-nodes.com/install.sh: its copy of Arcade Git, and its copies of the release downloads.
+$Repo = if ($env:ARCADE_REPO) { $env:ARCADE_REPO } else { 'https://arcade-nodes.com/arcade-v1.git' }
+$Site = if ($env:ARCADE_SITE) { $env:ARCADE_SITE.TrimEnd('/') } else { 'https://arcade-nodes.com' }
+$Branch = $env:ARCADE_BRANCH
 $TaskName = 'Arcade V1.0'
 $NoOpen = ($env:ARCADE_NO_OPEN -eq '1')
 # arcaded's priority (crates/arcaded/src/main.rs be_polite): 10 = below normal, so a chain catching up
@@ -266,42 +270,27 @@ function Ensure-Toolchain {
 }
 
 function Sync-Source([string]$Dest) {
-    $git = Get-Command git -ErrorAction SilentlyContinue
-    if ($git) {
-        if (Test-Path (Join-Path $Dest '.git')) {
-            & git -C $Dest fetch origin $Branch
-            if ($LASTEXITCODE -ne 0) { throw 'git fetch failed' }
-            & git -C $Dest checkout $Branch
-            if ($LASTEXITCODE -ne 0) { throw 'git checkout failed' }
-            & git -C $Dest reset --hard "origin/$Branch"
-            if ($LASTEXITCODE -ne 0) { throw 'git reset failed' }
-        } else {
-            if (Test-Path $Dest) { Remove-Item -LiteralPath $Dest -Recurse -Force }
-            & git clone --branch $Branch "https://github.com/$OwnerRepo.git" $Dest
-            if ($LASTEXITCODE -ne 0) { throw 'git clone failed' }
-        }
-        return
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        throw 'Building from source needs Git. Install it from https://git-scm.com/download/win and run this again.'
     }
-    $zipUrl = "https://codeload.github.com/$OwnerRepo/zip/refs/heads/$Branch"
-    $tmp = Join-Path $env:TEMP ("arcade-src-" + [guid]::NewGuid().ToString('n'))
-    New-Item -ItemType Directory -Path $tmp | Out-Null
-    try {
-        $zip = Join-Path $tmp 'src.zip'
-        Invoke-WebRequest -Uri $zipUrl -OutFile $zip -UseBasicParsing
-        Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
-        $unpacked = Get-ChildItem -LiteralPath $tmp -Directory | Where-Object { $_.Name -like "*-$Branch" } | Select-Object -First 1
-        if (-not $unpacked) { throw 'The source download had no folder.' }
-        $kept = Join-Path $Dest 'target'
-        if (Test-Path $kept) {
-            $destTarget = Join-Path $unpacked.FullName 'target'
-            if (Test-Path $destTarget) { Remove-Item -LiteralPath $destTarget -Recurse -Force }
-            Move-Item -LiteralPath $kept -Destination $destTarget
-        }
+    if (Test-Path (Join-Path $Dest '.git')) {
+        & git -C $Dest remote set-url origin $Repo
+        if ($LASTEXITCODE -ne 0) { throw 'git remote set-url failed' }
+    } else {
         if (Test-Path $Dest) { Remove-Item -LiteralPath $Dest -Recurse -Force }
-        Move-Item -LiteralPath $unpacked.FullName -Destination $Dest
-    } finally {
-        if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+        & git clone -q --no-checkout $Repo $Dest
+        if ($LASTEXITCODE -ne 0) { throw 'git clone failed' }
     }
+    & git -C $Dest fetch -q --tags origin
+    if ($LASTEXITCODE -ne 0) { throw 'git fetch failed' }
+    $ref = $Branch
+    if (-not $ref) { $ref = & git -C $Dest tag -l 'v*' --sort=-v:refname | Select-Object -First 1 }
+    if (-not $ref) { $ref = 'main' }
+    & git -C $Dest fetch -q origin $ref
+    if ($LASTEXITCODE -ne 0) { throw "git fetch of $ref failed" }
+    & git -C $Dest checkout -q -f --detach FETCH_HEAD
+    if ($LASTEXITCODE -ne 0) { throw 'git checkout failed' }
+    Say "Building $ref."
 }
 
 function Build-Source([string]$Root) {
@@ -344,45 +333,31 @@ function Build-Source([string]$Root) {
 
 function Try-Download {
     $name = 'arcade-v1-windows-x86_64'
-    # /releases/latest skips pre-releases. Walk the release list (newest first, drafts
-    # excluded, pre-releases included) and take the first one that has the Windows zip.
+    # latest-windows-x86_64.sha256 names the newest Windows zip and its SHA-256, as sha256sum writes it.
     $url = $null
-    $sumUrl = $null
     $tag = $null
     try {
-        $headers = @{ 'User-Agent' = 'arcade-v1-install'; 'Accept' = 'application/vnd.github+json' }
-        $rels = @(Invoke-RestMethod -Uri "https://api.github.com/repos/$OwnerRepo/releases?per_page=30" -Headers $headers)
-        foreach ($rel in $rels) {
-            if (-not $rel -or $rel.draft) { continue }
-            $z = $null
-            $s = $null
-            foreach ($asset in @($rel.assets)) {
-                if (-not $asset) { continue }
-                if ($asset.name -eq "$name.zip") { $z = [string]$asset.browser_download_url }
-                if ($asset.name -eq "$name.zip.sha256") { $s = [string]$asset.browser_download_url }
-            }
-            if ($z -and $s) {
-                $url = $z
-                $sumUrl = $s
-                $tag = [string]$rel.tag_name
-                break
-            }
+        $stamp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $latest = (New-Object Net.WebClient).DownloadString("$Site/code/latest-windows-x86_64.sha256?t=$stamp")
+        if ($latest -match '^[0-9a-fA-F]{64}\s+\*?(arcade-v1-(v[0-9.]+)-windows-x86_64\.zip)\s*$') {
+            $url = "$Site/code/$($Matches[1])"
+            $tag = $Matches[2]
         }
     } catch {
-        Say "Could not list releases ($($_.Exception.Message))."
+        Say "Could not look up the newest Windows download ($($_.Exception.Message))."
     }
     if (-not $url) {
-        $url = "https://github.com/$OwnerRepo/releases/latest/download/$name.zip"
-        $sumUrl = "$url.sha256"
+        Say "No prebuilt download for this PC yet."
+        return $false
     }
     $cache = Join-Path (LocalAppData) 'arcade-v1-cache'
     if (Test-Path $cache) { Remove-Item -LiteralPath $cache -Recurse -Force }
     New-Item -ItemType Directory -Path $cache | Out-Null
     $zip = Join-Path $cache "$name.zip"
-    if ($tag) { Say "Downloading Arcade V1.0 for Windows x64 ($tag)..." } else { Say "Downloading Arcade V1.0 for Windows x64..." }
+    Say "Downloading Arcade V1.0 for Windows x64 ($tag)..."
     try {
         Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-        Invoke-WebRequest -Uri $sumUrl -OutFile "$zip.sha256" -UseBasicParsing
+        Set-Content -LiteralPath "$zip.sha256" -Value $latest -Encoding ASCII
     } catch {
         Say "No prebuilt download for this PC yet."
         return $false
