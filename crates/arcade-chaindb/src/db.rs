@@ -3282,7 +3282,8 @@ fn connect_one(
                         None => w.get(BLOCK_TX, &k_block_tx(c, pb, pp))?.is_some_and(|raw| Tx::raw_is_hogex(&raw, &params.format)),
                     }
                 };
-                meta.push((coin.height, coin.coinbase, pegout));
+                // (The row marks any coinstake-shaped transaction; on a chain without staking only a block's first one waits.)
+                meta.push((coin.height, coin.coinbase && (pp == 0 || crate::rules::stakes(params)), pegout));
                 if p == 1 && vin == 0 {
                     staked = Some((pb, pp, coin.value, coin.height));
                 }

@@ -1930,6 +1930,30 @@ fn txs_pending_cleared_when_addresses_removed() {
     assert!(!f.db.txs_pending(c).unwrap());
 }
 
+/// On a chain nobody can stake on, only a block's first transaction waits to mature: one with an empty first output, as a
+/// coinstake has, is spent in the next block like any other. The coinbase itself still waits.
+#[test]
+fn an_empty_first_output_is_spent_at_once_where_nothing_is_staked() {
+    let f = fixture();
+    let mut p = f.p.clone();
+    p.value_rules = Some(arcade_chain::params::ValueRules { max_money: 1_000_000, subsidy: |_, _| 50, maturity: |_| 2, pegout_maturity: 0, coinbase_rule: None, stake_reward: None, enforced: true });
+    let p: &'static ChainParams = Box::leak(Box::new(p));
+    let cb = tx(&[], &[(50, p2pkh(1))], 1);
+    let b1 = block(f.g.hash(), vec![cb.clone()], 1);
+    let b2 = block(b1.hash(), vec![tx(&[], &[(50, p2pkh(2))], 2)], 2);
+    let shaped = tx(&[(cb.txid, 0)], &[(0, vec![]), (50, p2pkh(3))], 3);
+    assert!(shaped.is_coinstake());
+    let b3 = block(b2.hash(), vec![tx(&[], &[(50, p2pkh(4))], 4), shaped.clone()], 3);
+    f.db.connect_blocks(p, &[b1, b2, b3.clone()]).unwrap();
+    let b4 = block(b3.hash(), vec![tx(&[], &[(50, p2pkh(5))], 5), tx(&[(shaped.txid, 1)], &[(50, p2pkh(6))], 6)], 4);
+    f.db.connect_blocks(p, &[b4.clone()]).unwrap();
+    let early = tx(&[(b4.txs[0].txid, 0)], &[(50, p2pkh(7))], 7);
+    match f.db.connect_blocks(p, &[block(b4.hash(), vec![tx(&[], &[(50, p2pkh(8))], 8), early], 5)]) {
+        Err(arcade_store::StoreError::InvalidBlock { why, .. }) => assert!(why.contains("premature-spend"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The coin rules, where a chain has them: maturity, a transaction paying out no more than it
 /// spends, and the coinbase paying at most the subsidy plus the fees. A block breaking one is
 /// an InvalidBlock (never connected), and nothing of it is kept.

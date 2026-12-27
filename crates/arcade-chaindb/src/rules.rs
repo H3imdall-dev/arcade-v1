@@ -68,6 +68,11 @@ pub fn check(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<Spent>
     check_info(params, blk, height, spent, scripts, mtp).map(|_| ())
 }
 
+/// Whether the chain's blocks can be staked: only there does a coinstake's shape mean anything.
+pub(crate) fn stakes(params: &ChainParams) -> bool {
+    params.value_rules.as_ref().is_some_and(|v| v.stake_reward.is_some())
+}
+
 /// The bytes a transaction is checked from: as on the wire, except Litecoin's HogEx, whose MWEB
 /// flag libbitcoinconsensus can't read (its inputs carry no witness, so it is the same check).
 fn script_bytes(tx: &Tx) -> std::borrow::Cow<'_, [u8]> {
@@ -691,7 +696,7 @@ pub fn replay(db: &crate::ChainDb, params: &ChainParams, from: u32, to: u32, thr
                                             x
                                         }
                                     };
-                                    v.push((o.value, o.script_pubkey.clone(), ph, ptx.is_coinbase() || ptx.is_coinstake(), ptx.hogex && inp.prevout.vout > 0));
+                                    v.push((o.value, o.script_pubkey.clone(), ph, ptx.is_coinbase() || (ptx.is_coinstake() && stakes(params)), ptx.hogex && inp.prevout.vout > 0));
                                 }
                             }
                             coins.push(v);
