@@ -103,7 +103,7 @@ no proof of stake. `chains.add` with init refuses the others with the reason (by
 | ltctest | yes | 5,000,000 | litecoind testnet's block files on node 2; litecoinspace.org/testnet (2026-11-29) | |
 | jkc | yes | 1,220,000 | the ARCADE network's block (borrowed on node 2); explorer.junk-coin.com, jkc-explorer.dedoo.xyz (2026-11-29) | |
 | kot | no | — | proof of stake after 1,000,000 (below) | |
-| wjk | yes | 240,000 | an ARCADE network arcade's block (borrowed on node 2); explorer.wojakcoin.cash, explorer.wojakcoin2017.xyz (2026-11-29) | |
+| wjk | yes | 240,000 | an ARCADE network arcade's block (borrowed on node 2); explorer.wojakcoin.cash, explorer.wojakcoin2017.xyz (2026-11-29) | WojakCore 1.21.4.0 (268,000) |
 | shic | yes | 950,000 | an ARCADE network arcade's block (borrowed on node 2); explorer.shibacoinshic.org (2026-11-29) | |
 | bel | no | — | bells.quark.blue and nintondo.io agree (1,320,000 = 05f8640f…), but no arcade of ours or on the network serves Bells now (its node on node 2 is stopped) | |
 

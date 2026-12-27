@@ -46,6 +46,7 @@ pub fn chain_params(net: &Net, genesis: &Hash256) -> &'static ChainParams {
         pow_limit_bits: NO_WORK_BITS,
         min_difficulty_blocks: true,
         digishield_from: None,
+        asert: None,
         auxpow_chain_id: None,
         auxpow_strict_chain_id: false,
         auxpow_rules: None,

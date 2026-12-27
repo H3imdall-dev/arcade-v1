@@ -3031,7 +3031,14 @@ impl ChainDb {
             let rec = w.get(UNDO, &k_block(c, tip.b))?.ok_or_else(|| {
                 other(format!("no undo record for height {} (reorg deeper than {UNDO_DEPTH})", tip.height))
             })?;
+            // The undo puts the block's header row back as it was before the block connected: a mark set since stays.
+            let hk = k_header(c, &tip.hash.0);
+            let marked = w.get(HEADERS, &hk)?.is_some_and(|v| v[8] == STATUS_INVALID);
             undo::apply_undo(w, &undo::decode(&rec)?)?;
+            if let Some(mut v) = w.get(HEADERS, &hk)?.filter(|_| marked) {
+                v[8] = STATUS_INVALID;
+                w.put(HEADERS, &hk, &v)?;
+            }
             w.del(UNDO, &k_block(c, tip.b))?;
             let new = w.get(STATE, &k_state(c, "tip"))?.map(|v| decode_tip(&v)).ok_or_else(|| other("undo left no tip"))?;
             if new.height + 1 != tip.height {
@@ -3113,14 +3120,6 @@ fn pick_best(w: &WriteTxn, params: &ChainParams, floor: u32, spread: bool, prefe
     let c = params.chain_no;
     let mut invalid: std::collections::HashSet<Hash256> = std::collections::HashSet::new();
     let mut best: Option<(U256, Hash256)> = None;
-    let tip = w.get(STATE, &k_state(c, "tip"))?.map(|v| decode_tip(&v).hash);
-    for h in [prefer, tip].into_iter().flatten() {
-        if let Some(r) = header_rec(w, c, &h)? {
-            if r.status != STATUS_INVALID && best.map(|(bw, _)| r.work > bw).unwrap_or(true) {
-                best = Some((r.work, h));
-            }
-        }
-    }
     let mut height = floor;
     loop {
         let rows = w.scan(HDR, &k_height(c, height))?;
@@ -3146,6 +3145,15 @@ fn pick_best(w: &WriteTxn, params: &ChainParams, floor: u32, spread: bool, prefe
             }
         }
         height += 1;
+    }
+    // After the walk: the tip itself may have been marked with what it is built on.
+    let tip = w.get(STATE, &k_state(c, "tip"))?.map(|v| decode_tip(&v).hash);
+    for h in [tip, prefer].into_iter().flatten() {
+        if let Some(r) = header_rec(w, c, &h)? {
+            if r.status != STATUS_INVALID && best.map(|(bw, _)| r.work >= bw).unwrap_or(true) {
+                best = Some((r.work, h));
+            }
+        }
     }
     if let Some((wk, h)) = best {
         let mut v = h.0.to_vec();

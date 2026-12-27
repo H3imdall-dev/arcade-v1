@@ -9,7 +9,8 @@
 //! checks the Digishield bits from that height even where the chain's params have it off.
 //! The time rule against the clock uses the node's own time of each header (no header is in
 //! the future of a node that accepted it); the median rule starts 11 blocks after `from`.
-use arcade_chain::params::{by_key, check_context, check_header, ChainParams, PowCheck, MEDIAN_TIME_SPAN};
+use arcade_chain::params::{by_key, check_asert, check_context, check_header, ChainParams, PowCheck, MEDIAN_TIME_SPAN};
+use arcade_chain::asert::Anchor;
 use arcade_chain::{Hash256, Header};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -32,6 +33,8 @@ fn main() {
     // The 11 headers below `from` (or as many as there are) start the window.
     let start = from.saturating_sub(MEDIAN_TIME_SPAN as u32);
     let mut below: Vec<Header> = Vec::new(); // parent first
+    // The ASERT anchor, once passed (start at least two blocks below it to have those bits checked).
+    let mut anchor = None;
     let mut counts = [0u64; 4];
     let mut h = start;
     let mut note = start + 10_000;
@@ -51,8 +54,14 @@ fn main() {
                     if let Err(e) = check_context(&p, &hdr, height, &below, hdr.time as u64) {
                         fail(&p, height, &hdr, &e.to_string());
                     }
+                    if let Err(e) = check_asert(&p, &hdr, height, &parent, anchor) {
+                        fail(&p, height, &hdr, &e.to_string());
+                    }
                 } else if hdr.prev != p.block_id(&parent) {
                     fail(&p, height, &hdr, "does not link to the header below");
+                }
+                if p.asert.is_some_and(|r| r.anchor_height() == height) {
+                    anchor = Some(Anchor { bits: hdr.bits, parent_time: parent.time });
                 }
             }
             below.insert(0, hdr);

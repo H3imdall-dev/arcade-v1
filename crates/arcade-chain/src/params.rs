@@ -5,6 +5,7 @@
 //! DigiByte Core v9.26.7; Kotia upstream (eleonoraandrea/kotiacash); the Python
 //! arcade's config.py / rawchain.py. Live peers checked from this PC.
 
+use crate::asert::{Anchor, Asert};
 use crate::format::Format;
 use crate::hash::Hash256;
 use crate::header::Header;
@@ -164,6 +165,10 @@ pub struct ChainParams {
     /// MAX_EASIER step is checked. Set only where the rule was compared with every real header
     /// (arcade-chaindb examples/checkbits, or arcade-chain examples/rpcheaders against a node).
     pub digishield_from: Option<u32>,
+    /// From its height on, a header's bits must be exactly the absolute ASERT target, counted from
+    /// an anchor block on the header's own branch ([`crate::asert`], [`check_asert`]). None = no
+    /// such rule.
+    pub asert: Option<Asert>,
     /// AuxPoW chain id to check in merge-mined headers; None = not checked.
     pub auxpow_chain_id: Option<u32>,
     pub auxpow_strict_chain_id: bool,
@@ -574,6 +579,17 @@ pub fn check_context(params: &ChainParams, h: &Header, height: u32, below: &[Hea
     Ok(())
 }
 
+/// The absolute ASERT rule ([`ChainParams::asert`]) for a header at `height` on `parent`: its bits
+/// must be exactly the target counted from `anchor`, the anchor block on the header's own branch.
+/// Without the anchor (a borrowed chain followed from above it) the bits are not compared: a good
+/// block is never refused for it. Whoever holds the whole branch must pass the anchor.
+pub fn check_asert(params: &ChainParams, h: &Header, height: u32, parent: &Header, anchor: Option<Anchor>) -> Result<(), HeaderError> {
+    match (params.asert.filter(|r| height >= r.from), anchor) {
+        (Some(rule), Some(a)) if h.bits != rule.next_bits(params.pow_limit_bits, a, height, parent.time) => Err(HeaderError::BadDifficulty),
+        _ => Ok(()),
+    }
+}
+
 /// Pepecoin's coin rules (Pepecoin Core 4fb5a0cd9: GetPepecoinBlockSubsidy with
 /// fSimplifiedRewards, nCoinbaseMaturity 30 then 240 from Digishield, MAX_MONEY 10 billion).
 pub const PEPECOIN_VALUE_RULES: ValueRules = ValueRules {
@@ -799,7 +815,7 @@ pub const BITCOIN_BLOCK_RULES: BlockRules = BlockRules {
     enforced: false,
 };
 
-/// Wojakcoin 1.21.3.0 (github.com/WojakCoinProj/wojakcore, Bitcoin Core 0.21): 100 WJK halving
+/// WojakCore 1.21.4.0 (github.com/WojakCoinProj/wojakcore, Bitcoin Core 0.21): 100 WJK halving
 /// every 210,000, maturity 20, MAX_MONEY 21 million (per value; the supply is larger), a
 /// development fund in blocks 180,001 to 1,500,000. P2SH at every height and nothing else: no
 /// DERSIG, CHECKLOCKTIMEVERIFY, CSV or SegWit ever; BIP34 and version 2 from block 1.
@@ -1033,6 +1049,7 @@ pub static PEPECOIN_TEST: ChainParams = ChainParams {
     min_difficulty_blocks: true,
     // examples/checkbits: the rule gives the bits of every testnet block from 2 to 1,561,558.
     digishield_from: Some(2),
+    asert: None,
     auxpow_chain_id: None,
     auxpow_strict_chain_id: false,
     // Pepecoin Core chainparams.cpp: auxpowConsensus from 42,000; testnet fStrictChainId false.
@@ -1088,6 +1105,7 @@ pub static PEPECOIN_MAIN: ChainParams = ChainParams {
     // Same rule as the testnet. examples/rpcheaders against a Pepecoin Core node: the rule
     // gives the bits of every mainnet header from 1 to 1,288,000.
     digishield_from: Some(2),
+    asert: None,
     auxpow_chain_id: Some(0x3f),
     auxpow_strict_chain_id: true,
     // Pepecoin Core chainparams.cpp: auxpowConsensus from 42,000; mainnet fStrictChainId true (chain id 63).
@@ -1146,6 +1164,7 @@ pub static DIGIBYTE_MAIN: ChainParams = ChainParams {
     pow_limit_bits: 0x1e0fffff,
     min_difficulty_blocks: false,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: None,
     auxpow_strict_chain_id: false,
     auxpow_rules: None,
@@ -1195,6 +1214,7 @@ pub static DIGIBYTE_TEST: ChainParams = ChainParams {
     pow_limit_bits: 0x1e0fffff,
     min_difficulty_blocks: true,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: None,
     auxpow_strict_chain_id: false,
     auxpow_rules: None,
@@ -1237,6 +1257,7 @@ pub static KOTIA_MAIN: ChainParams = ChainParams {
     pow_limit_bits: 0x1e0fffff,
     min_difficulty_blocks: false,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: None,
     auxpow_strict_chain_id: false,
     auxpow_rules: None,
@@ -1280,6 +1301,7 @@ pub static FLOPCOIN_MAIN: ChainParams = ChainParams {
     pow_limit_bits: 0x1e0fffff,
     min_difficulty_blocks: false,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: Some(0xa3),
     auxpow_strict_chain_id: true,
     // Flopcoin Core chainparams.cpp: auxpowConsensus from AUXPOWHeight 110,000; fStrictChainId true (chain id 163).
@@ -1321,6 +1343,7 @@ pub static LITECOIN_MAIN: ChainParams = ChainParams {
     pow_limit_bits: 0x1e0fffff,
     min_difficulty_blocks: false,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: None,
     auxpow_strict_chain_id: false,
     auxpow_rules: None,
@@ -1362,6 +1385,7 @@ pub static LITECOIN_TEST: ChainParams = ChainParams {
     pow_limit_bits: 0x1e0fffff,
     min_difficulty_blocks: true,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: None,
     auxpow_strict_chain_id: false,
     auxpow_rules: None,
@@ -1407,6 +1431,7 @@ pub static DOGECOIN_MAIN: ChainParams = ChainParams {
     // 145,000); before that a different retarget. Not yet compared with the real headers:
     // Some(145_001) once examples/rpcheaders has walked from there clean.
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: Some(0x62),
     auxpow_strict_chain_id: true,
     // Dogecoin Core chainparams.cpp: auxpowConsensus from 371,337; fStrictChainId true (chain id 98).
@@ -1463,6 +1488,7 @@ pub static DOGECOIN_TEST: ChainParams = ChainParams {
     // The Digishield rule (with the testnet min-difficulty step) holds from 157,500, but it isn't set until it has been
     // compared with every real header there (examples/checkbits), as on mainnet: only the MAX_EASIER step is checked.
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: Some(0x62),
     auxpow_strict_chain_id: false,
     // Dogecoin Core testnet: auxpowConsensus from 158,100; fStrictChainId false.
@@ -1517,6 +1543,7 @@ pub static BITCOIN_MAIN: ChainParams = ChainParams {
     pow_limit_bits: 0x1d00ffff,
     min_difficulty_blocks: false,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: None,
     auxpow_strict_chain_id: false,
     auxpow_rules: None,
@@ -1566,6 +1593,7 @@ pub static BITCOIN_TEST: ChainParams = ChainParams {
     pow_limit_bits: 0x1d00ffff,
     min_difficulty_blocks: true,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: None,
     auxpow_strict_chain_id: false,
     auxpow_rules: None,
@@ -1597,7 +1625,8 @@ pub static BITCOIN_TEST: ChainParams = ChainParams {
 /// Wojakcoin: a Bitcoin Core 0.21 fork with sha256d, 120 s blocks, no AuxPoW and no active
 /// SegWit. Difficulty: 3-block retarget below 1,000, then a 24-block averaging window
 /// (pow.cpp GetNextWorkRequiredV2) that can ease far more than 4x per block, so the easier-than-
-/// parent limit is off (proof of work is still checked against each header's bits).
+/// parent limit is off (proof of work is still checked against each header's bits). From 271,000
+/// (WojakCore 1.21.4.0) absolute ASERT with a 3-hour half-life, whose bits are checked exactly.
 pub static WOJAKCOIN_MAIN: ChainParams = ChainParams {
     key: "wjk",
     net: "wjk",
@@ -1613,6 +1642,7 @@ pub static WOJAKCOIN_MAIN: ChainParams = ChainParams {
     pow_limit_bits: 0x1d00ffff,
     min_difficulty_blocks: false,
     digishield_from: None,
+    asert: Some(Asert { from: 271_000, spacing: 120, half_life: 3 * 60 * 60 }),
     auxpow_chain_id: None,
     auxpow_strict_chain_id: false,
     auxpow_rules: None,
@@ -1634,11 +1664,20 @@ pub static WOJAKCOIN_MAIN: ChainParams = ChainParams {
     checkpoints: &[
         (500, "000000000000000e9e48539d842e3bc080a8e9821335665883957cb47903a87f"),
         (600, "0000000000000010394cccce3cfd3379c10a2b27a360c52890cbbd02f1a27110"),
+        // From WojakCore 1.21.4.0, each the same on explorer.wojakcoin.cash and
+        // explorer.wojakcoin2017.xyz (2026-12-27). 268,000 is also its defaultAssumeValid.
+        (100_000, "0000000000000027a13109a1701440b5701a8ca12740ed005b91841b4394d995"),
+        (180_000, "0000000000000026ac4d12936bd0277b1cb54bd3d455e0f10cf6c33e4f7dfdd1"),
+        (210_000, "000000000000000a23c431f3b50c48791ae70589bff9dae47591da24adbe5964"),
+        (250_000, "0000000000000036eb4cb826b48ee3c2fc2b6febf38289f6220498c6fb6f203f"),
+        (268_000, "000000000000003d09e8f7a592b08364a911049ae87b131361dab410a65a09b3"),
     ],
     coinbase_maturity: 20,
     coinbase_script_max: 100,
     index_start: 228_000,
-    min_chain_work: "",
+    // WojakCore 1.21.4.0's nMinimumChainWork: the work up to block 268,000, the same summed here from the
+    // network's headers (2026-12-27).
+    min_chain_work: "0000000000000000000000000000000000000000000013a9248ecfd0af671e1c",
     // Block 240,000 (checked 2026-11-29): the ARCADE network's Wojakcoin block, and the explorers
     // explorer.wojakcoin.cash and explorer.wojakcoin2017.xyz.
     init_checkpoint: Some((240_000, "0000000000000042128b183fa385bde9207574ce87dba038dd1026c54fd3f53c")),
@@ -1662,6 +1701,7 @@ pub static SHIBACOIN_MAIN: ChainParams = ChainParams {
     pow_limit_bits: 0x1e0fffff,
     min_difficulty_blocks: false,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: Some(0x4a),
     auxpow_strict_chain_id: true,
     // Shibacoin Core chainparams.cpp: auxpowConsensus from 24,000; fStrictChainId true (chain id 74).
@@ -1720,6 +1760,7 @@ pub static BELLSCOIN_MAIN: ChainParams = ChainParams {
     pow_limit_bits: 0x1e0fffff,
     min_difficulty_blocks: false,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: Some(16),
     auxpow_strict_chain_id: true,
     auxpow_rules: None,
@@ -1776,6 +1817,7 @@ pub static LUCKYCOIN_MAIN: ChainParams = ChainParams {
     pow_limit_bits: 0x1e0fffff,
     min_difficulty_blocks: false,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: Some(0x2013),
     auxpow_strict_chain_id: true,
     // Luckycoin Core chainparams.cpp: auxpowConsensus from 176,000; fStrictChainId true (chain id 0x2013).
@@ -1830,6 +1872,7 @@ pub static JUNKCOIN_MAIN: ChainParams = ChainParams {
     pow_limit_bits: 0x1e0fffff,
     min_difficulty_blocks: false,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: Some(0x2020),
     auxpow_strict_chain_id: true,
     auxpow_rules: None,
@@ -1887,6 +1930,7 @@ pub static PEPECOIN_REGTEST: ChainParams = ChainParams {
     min_difficulty_blocks: true,
     // fPowNoRetargeting: every block keeps powLimit; not the Digishield rule.
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: Some(0x3f),
     auxpow_strict_chain_id: true,
     auxpow_rules: Some(AuxpowRules { start: 20, strict_chain_id: true }),
@@ -1929,6 +1973,7 @@ pub static LITECOIN_REGTEST: ChainParams = ChainParams {
     pow_limit_bits: 0x207fffff,
     min_difficulty_blocks: true,
     digishield_from: None,
+    asert: None,
     auxpow_chain_id: None,
     auxpow_strict_chain_id: false,
     auxpow_rules: None,
@@ -2425,6 +2470,26 @@ mod tests {
         assert_eq!(check_context(&PEPECOIN_MAIN, &child(&PEPECOIN_MAIN, &parent, 1_000_120, 0x1c00ffff), h, &below, now), Err(HeaderError::BadDifficulty));
         // Before digishield_from, or without a grandparent, nothing to compare.
         assert_eq!(check_context(p, &child(p, &g, g.time + 1, 0x1c00ffff), 1, &[g], now), Ok(()));
+    }
+
+    /// Wojakcoin from 271,000: the ASERT bits and no others; before it, or without the anchor, nothing compared.
+    #[test]
+    fn wojakcoin_bits_follow_asert_from_271_000() {
+        let p = &WOJAKCOIN_MAIN;
+        assert!(ALL_CHAINS.iter().all(|c| c.asert.is_some() == (c.key == "wjk")));
+        let anchor = Anchor { bits: 0x1a008c2a, parent_time: 1_798_400_000 };
+        let parent = Header { version: 0x2000_0000, prev: Hash256::ZERO, merkle_root: Hash256::ZERO, time: anchor.parent_time + 900, bits: anchor.bits, nonce: 0 };
+        // 780 s behind schedule (WojakCore's CalculateASERT for 900 s and 0 blocks).
+        let want = 0x1a00935f;
+        let check = |bits: u32, height: u32, a: Option<Anchor>| check_asert(p, &child(p, &parent, parent.time + 60, bits), height, &parent, a);
+        assert_eq!(check(want, 271_000, Some(anchor)), Ok(()));
+        for bits in [want - 1, want + 1, anchor.bits, 0x1d00ffff] {
+            assert_eq!(check(bits, 271_000, Some(anchor)), Err(HeaderError::BadDifficulty));
+            assert_eq!(check(bits, 270_999, Some(anchor)), Ok(()));
+            assert_eq!(check(bits, 271_000, None), Ok(()));
+        }
+        assert_eq!(p.last_checkpoint(228_000), Some(210_000));
+        assert_eq!(p.assume_valid(), Some(268_000));
     }
 
     #[test]

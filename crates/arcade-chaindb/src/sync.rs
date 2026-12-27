@@ -8,7 +8,7 @@
 //!    batches, each batch one commit.
 
 use crate::db::{ChainDb, HeaderRec, Tip, STATUS_HEADER, STATUS_INVALID};
-use arcade_chain::params::{check_block_work, check_context, check_header, ChainParams, PowCheck, MEDIAN_TIME_SPAN};
+use arcade_chain::params::{check_asert, check_block_work, check_context, check_header, ChainParams, PowCheck, MEDIAN_TIME_SPAN};
 use arcade_chain::p2p::{HeaderEntry, Peer};
 use arcade_chain::pow::{work_from_bits, U256};
 use arcade_chain::{Block, Hash256, Header};
@@ -100,6 +100,10 @@ pub struct Syncer<'a> {
     /// to go back to when another valid branch has the same work (Core keeps the chain it
     /// had: the first seen wins a tie).
     pre_reorg_tip: std::cell::Cell<Option<Hash256>>,
+    /// The ASERT rule's anchor as last looked up, and whether the stored headers were checked
+    /// against the rule since the start (crate::asert).
+    asert_last: crate::asert::LastAnchor,
+    asert_checked: std::cell::Cell<bool>,
 }
 
 /// The deepest reorg taken onto a branch none of whose headers has a checked proof of work
@@ -180,7 +184,7 @@ pub struct Progress {
 
 impl<'a> Syncer<'a> {
     pub fn new(db: &'a ChainDb, params: &'static ChainParams) -> Self {
-        Syncer { db, params, path: Default::default(), defer_addresses: true, known_top: Default::default(), pre_reorg_tip: Default::default() }
+        Syncer { db, params, path: Default::default(), defer_addresses: true, known_top: Default::default(), pre_reorg_tip: Default::default(), asert_last: Default::default(), asert_checked: Default::default() }
     }
 
     fn c(&self) -> u16 {
@@ -243,6 +247,11 @@ impl<'a> Syncer<'a> {
     /// One round of getheaders. Returns how many new headers were stored (0 = caught up).
     pub fn sync_headers_once(&self, peer: &mut dyn BlockSource) -> Result<u32> {
         let c = self.c();
+        // Headers stored by a release that didn't know the chain's ASERT rule yet: once, before new ones.
+        if self.params.asert.is_some() && !self.asert_checked.get() {
+            self.db.asert_recheck(self.params)?;
+            self.asert_checked.set(true);
+        }
         let t0 = std::time::Instant::now();
         let entries = peer.get_headers(&self.locator()?).map_err(SyncError::Source)?;
         let t1 = std::time::Instant::now();
@@ -286,6 +295,14 @@ impl<'a> Syncer<'a> {
                 below = (e.header.prev, self.headers_below(&pending, e.header.prev)?);
             }
             check_context(self.params, &e.header, height, &below.1, now).map_err(|x| bad(x.to_string()))?;
+            if self.params.asert.is_some_and(|r| height >= r.from) {
+                let anchor = self.db.asert_anchor(self.params, &pending, e.header.prev, &self.asert_last)?;
+                if let Err(x) = check_asert(self.params, &e.header, height, &parent.header, anchor) {
+                    // A peer that doesn't know the rule sends good headers up to here: those are kept.
+                    refused = Some(bad(x.to_string()));
+                    break;
+                }
+            }
             match check {
                 PowCheck::AuxPow => {
                     let a = e.auxpow.as_ref().ok_or_else(|| bad("AuxPoW flag without data".into()))?;
@@ -629,6 +646,7 @@ mod tests {
     use super::*;
     use arcade_chain::encode::write_varint;
     use arcade_chain::hash::merkle_root;
+    use arcade_chain::asert::Anchor;
     use arcade_chain::params::{DIGIBYTE_MAIN, KOTIA_MAIN, LITECOIN_MAIN, PEPECOIN_TEST, WOJAKCOIN_MAIN};
     use arcade_chain::pow::{meets_target, try_pow_hash, PowAlgo, PowRule};
     use arcade_chain::{Format, Header, Tx};
@@ -1064,6 +1082,125 @@ mod tests {
         assert!(matches!(&r, Err(SyncError::BadHeader { height: 6, why }) if why.contains("difficulty")), "{r:?}");
         let right = block(tip.hash(), 1, tip.header.time + 60, want, 51, sha);
         assert_eq!(s.sync_headers_once(&mut Src::new(&[&[right]])).unwrap(), 1);
+    }
+
+    /// An anchor's bits: about 2^17 hashes a block, the easiest whose ASERT product stays within 256 bits.
+    const ANCHOR: u32 = 0x1e7fffff;
+
+    /// Headers at Wojakcoin's real heights, on an easy powLimit: `n` on top of `parent` (at `height`), each with the
+    /// bits the rule asks (easy ones under it, `bits` on the anchor), `step` seconds apart give or take.
+    fn asert_headers(p: &ChainParams, parent: Header, height: u32, n: u32, bits: u32, step: u32, mut anchor: Option<Anchor>) -> Vec<Header> {
+        let rule = p.asert.unwrap();
+        let (mut v, mut last) = (Vec::new(), parent);
+        for h in height + 1..=height + n {
+            let bits = if h >= rule.from { rule.next_bits(p.pow_limit_bits, anchor.unwrap(), h, last.time) } else if h == rule.anchor_height() { bits } else { EASY };
+            let b = block(last.hash(), 1, last.time + step + h * 37 % 50, bits, h, Some(PowAlgo::Sha256d)).header;
+            if h == rule.anchor_height() {
+                anchor = Some(Anchor { bits: b.bits, parent_time: last.time });
+            }
+            v.push(b);
+            last = b;
+        }
+        v
+    }
+
+    /// Wojakcoin across block 271,000: blocks with the ASERT bits are taken, the old rule's bits are not, and a branch
+    /// that leaves below the anchor is judged by its own anchor.
+    #[test]
+    fn wojakcoin_bits_are_checked_in_sync_from_271_000() {
+        let g = genesis();
+        let p = params(&WOJAKCOIN_MAIN, &g, |_| {});
+        let c = p.chain_no;
+        let (_d, db) = open();
+        let s = Syncer::new(&db, p);
+        s.ensure_genesis(&mut Src::new(&[&[g.clone()]])).unwrap();
+        // Stored up to 270,990, as if synced (what is below 270,980 is left out).
+        let first = block(Hash256([5; 32]), 1, T0, EASY, 1, Some(PowAlgo::Sha256d)).header;
+        let mut stored = vec![first];
+        stored.extend(asert_headers(p, first, 270_980, 10, EASY, 90, None));
+        let mut work = U256::ZERO;
+        let recs: Vec<_> = stored.iter().zip(270_980..).map(|(h, height)| {
+            work = work.checked_add(work_from_bits(h.bits)).unwrap();
+            (h.hash(), HeaderRec { b: 0, height, status: STATUS_HEADER, work, header: *h, auxpow: vec![] })
+        }).collect();
+        db.put_headers(c, &recs).unwrap();
+        let at = |h: u32, v: &[Header], from: u32| v[(h - from) as usize];
+        let src = |h: &[Header]| Src { headers: h.to_vec(), blocks: HashMap::new() };
+
+        let base = stored[10]; // 270,990
+        let main = asert_headers(p, base, 270_990, 60, ANCHOR, 2_000, None); // to 271,050
+        // A chain that goes on with the old bits: kept up to 270,999, refused at 271,000.
+        let mut old = main[..9].to_vec();
+        old.push(block(at(270_999, &main, 270_991).hash(), 1, at(270_999, &main, 270_991).time + 60, ANCHOR, 7, Some(PowAlgo::Sha256d)).header);
+        assert_ne!(at(271_000, &main, 270_991).bits, ANCHOR);
+        let r = s.sync_headers_once(&mut src(&old));
+        assert!(matches!(&r, Err(SyncError::BadHeader { height: 271_000, why }) if why.contains("difficulty")), "{r:?}");
+        assert_eq!(db.best_header(c).unwrap(), Some(at(270_999, &main, 270_991).hash()));
+        // The upgraded chain, in one batch and over a restart.
+        assert_eq!(s.sync_headers_once(&mut src(&main[..30])).unwrap(), 21);
+        let s = Syncer::new(&db, p);
+        assert_eq!(s.sync_headers_once(&mut src(&main)).unwrap(), 30);
+        assert_eq!(db.best_header(c).unwrap(), Some(main[59].hash()));
+
+        // A branch from 270,990 with its own times and bits, so its own anchor.
+        let fork = asert_headers(p, base, 270_990, 60, 0x1e6fffff, 2_500, None);
+        let bits = |v: &[Header]| at(271_000, v, 270_991).bits;
+        assert_ne!(bits(&fork), bits(&main));
+        // With the other branch's bits it is refused; with its own, taken.
+        let mut wrong = fork[..9].to_vec();
+        wrong.push(block(fork[8].hash(), 1, fork[8].time + 60, bits(&main), 8, Some(PowAlgo::Sha256d)).header);
+        let r = s.sync_headers_once(&mut src(&wrong));
+        assert!(matches!(&r, Err(SyncError::BadHeader { height: 271_000, .. })), "{r:?}");
+        assert_eq!(s.sync_headers_once(&mut src(&fork)).unwrap(), 51);
+        assert_eq!(db.header(c, &fork[59].hash()).unwrap().unwrap().height, 271_050);
+        // Nothing stored breaks the rule.
+        assert!(db.asert_recheck(p).unwrap().is_empty());
+        assert_eq!(db.state_text(c, "asert_checked").unwrap().as_deref(), Some("271050"));
+    }
+
+    /// An arcade updated after the rule's height, on a branch that breaks it with more work than the right one: at
+    /// the first sync the branch is marked and its blocks are taken back, in favor of the right one.
+    #[test]
+    fn a_stored_branch_that_breaks_asert_is_left_at_the_update() {
+        use arcade_chain::asert::Asert;
+        let g = genesis();
+        let sha = Some(PowAlgo::Sha256d);
+        let before = params(&WOJAKCOIN_MAIN, &g, |p| p.asert = None);
+        let p = params(&WOJAKCOIN_MAIN, &g, |p| p.asert = Some(Asert { from: 10, spacing: 120, half_life: 10_800 }));
+        let c = p.chain_no;
+        let mut shared = extend(&g, 0, 8, 1, EASY, 1, sha);
+        shared.extend(extend(&shared[7], 8, 1, 1, ANCHOR, 1, sha));
+        let (a, parent_time) = (&shared[8], shared[7].header.time);
+        let anchor = Anchor { bits: ANCHOR, parent_time };
+        let mut right: Vec<Block> = Vec::new();
+        for h in 10..=14 {
+            let last = right.last().unwrap_or(a);
+            right.push(block(last.hash(), 1, last.header.time + 2_000, p.asert.unwrap().next_bits(p.pow_limit_bits, anchor, h, last.header.time), h, sha));
+        }
+        let wrong = extend(a, 9, 20, 1, ANCHOR, 2, sha);
+        let (_d, db) = open();
+        sync(&Syncer::new(&db, before), &mut Src::new(&[&[g.clone()], &shared, &wrong])).unwrap();
+        assert_eq!(db.tip(c).unwrap().unwrap().hash, wrong[19].hash());
+
+        // The update. Nothing new from the peer yet: back to the last block both have.
+        let s = Syncer::new(&db, p);
+        assert_eq!(s.sync_headers_once(&mut Src::new(&[&shared])).unwrap(), 0);
+        assert_eq!(db.best_header(c).unwrap(), Some(a.hash()));
+        assert_eq!(db.header(c, &wrong[19].hash()).unwrap().unwrap().status, STATUS_INVALID);
+        assert_eq!(s.sync_blocks(&mut Src::new(&[]), 100, 50).unwrap().disconnected, 20);
+        assert_eq!(db.tip(c).unwrap().unwrap().hash, a.hash());
+        // Then the right branch; a peer still on the wrong one changes nothing.
+        sync(&s, &mut Src::new(&[&[g.clone()], &shared, &right])).unwrap();
+        assert_eq!(db.tip(c).unwrap().unwrap().hash, right[4].hash());
+        let more = extend(&wrong[19], 29, 1, 1, EASY, 3, sha);
+        let r = s.sync_headers_once(&mut Src::new(&[&more]));
+        assert!(matches!(r, Err(SyncError::BuildsOnInvalid { .. })), "{r:?}");
+        assert_eq!(db.best_header(c).unwrap(), Some(right[4].hash()));
+        // The same as an arcade that never saw the wrong branch.
+        let (_d2, fresh) = open();
+        sync(&Syncer::new(&fresh, p), &mut Src::new(&[&[g.clone()], &shared, &right])).unwrap();
+        assert_eq!(fresh.tip(c).unwrap().unwrap().hash, right[4].hash());
+        assert_eq!(db.money_depth(p).unwrap().tip(), fresh.money_depth(p).unwrap().tip());
     }
 
     /// A header whose id shares its first 4 bytes with the tip's (the HDR key) is kept beside

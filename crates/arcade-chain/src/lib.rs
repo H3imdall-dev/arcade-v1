@@ -4,6 +4,7 @@
 //! Nothing here touches storage or the network; it is pure and testable.
 
 pub mod altcoins;
+pub mod asert;
 pub mod auxpow;
 pub mod bitcoin;
 pub mod block;

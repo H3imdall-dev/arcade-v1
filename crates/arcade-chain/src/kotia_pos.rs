@@ -54,7 +54,7 @@ pub fn kernel_hash(modifier: &Hash256, tx_prev_time: u32, prevout_txid: &Hash256
 }
 
 /// arith_uint256 *= u64: modulo 2^256.
-fn wrapping_mul_u64(a: U256, m: u64) -> U256 {
+pub(crate) fn wrapping_mul_u64(a: U256, m: u64) -> U256 {
     let mut r = [0u64; 4];
     let mut carry: u128 = 0;
     for i in 0..4 {

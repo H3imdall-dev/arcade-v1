@@ -13,7 +13,7 @@
 use crate::node::Node;
 
 use arcade_chain::params::{by_key, ChainParams, ALL_CHAINS};
-use arcade_chaindb::sync::Syncer;
+use arcade_chaindb::sync::{SyncError, Syncer};
 use arcade_ledger::ord::{ord_start, OrdIndexer, RIDERS};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -2624,6 +2624,12 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                     } else {
                         set(format!("synced at {tip} · new blocks from the arcade mesh ({} P2P doesn't answer)", p.name));
                         *run.source.lock().unwrap() = format!("arcade mesh ({} P2P doesn't answer)", p.name);
+                    }
+                    // Peers that never took the chain's new difficulty rule keep sending their own branch: such a
+                    // peer rests and ranks last, or it would be dialed again at once.
+                    if p.asert.is_some() && matches!(e, SyncError::BadHeader { .. } | SyncError::BuildsOnInvalid { .. }) {
+                        crate::peerbook::stalled(&node, p.net, &peer.addr.to_string(), true);
+                        std::thread::sleep(Duration::from_secs(1));
                     }
                     walk_indexes(&node, &run, 40);
                     if crate::localcore::only(&node, p.net) {

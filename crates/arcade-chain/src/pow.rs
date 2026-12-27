@@ -119,7 +119,7 @@ impl U256 {
         self.0 == [0; 4]
     }
 
-    fn shl(self, s: u32) -> U256 {
+    pub(crate) fn shl(self, s: u32) -> U256 {
         if s >= 256 {
             return U256::ZERO;
         }
@@ -129,6 +129,21 @@ impl U256 {
             r[i] = self.0[i - w] << b;
             if b > 0 && i > w {
                 r[i] |= self.0[i - w - 1] >> (64 - b);
+            }
+        }
+        U256(r)
+    }
+
+    pub(crate) fn shr(self, s: u32) -> U256 {
+        if s >= 256 {
+            return U256::ZERO;
+        }
+        let (w, b) = ((s / 64) as usize, s % 64);
+        let mut r = [0u64; 4];
+        for i in 0..4 - w {
+            r[i] = self.0[i + w] >> b;
+            if b > 0 && i + w < 3 {
+                r[i] |= self.0[i + w + 1] << (64 - b);
             }
         }
         U256(r)

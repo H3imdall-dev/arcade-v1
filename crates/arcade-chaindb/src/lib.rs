@@ -3,6 +3,7 @@
 //! as the block. See docs/PLAN.md §4-5.
 
 pub mod addrbuild;
+mod asert;
 pub(crate) mod coinset;
 pub mod coinwatch;
 pub mod coreimport;
