@@ -5,7 +5,7 @@
   const coinEl = (c) => coinLogo(c.key, c.name, "span", "coin");
   const SECTIONS = [
     ["home", "Overview"], ["blocks", "Blocks"], ["mempool", "Mempool"], ["rich", "Rich list", "addresses"], ["inscriptions", "Inscriptions", "ord"],
-    ["collections", "Collections", "collections"], ["tokens", "Tokens", "tokens|dunes"], ["names", "Names", "names"], ["maps", "Maps", "maps"], ["dogefeed", "DogeFeed", "dogefeed"], ["ledger", "Arcade ledger", "ledger"],
+    ["collections", "Collections", "collections"], ["tokens", "Tokens", "tokens|dunes"], ["names", "DNS names", "names"], ["maps", "Maps", "maps"], ["dogefeed", "DogeFeed", "dogefeed"], ["ledger", "Arcade ledger", "ledger"],
     // Omni Layer (Litecoin testnet), from the operator's OmniLite sidecar when one is named (explorer.omni*).
     ["omni", "Omni", "omni"],
     // Runes join here (with its index key) when that index exists. Dunes (Dogecoin) are under Tokens: DRC-20 | Dunes.
@@ -361,14 +361,14 @@
       ["Mempool", `${fmt(sum.mempool.count)} tx`, sum.mempool.bytes ? `${fmt(sum.mempool.bytes)} bytes` : "waiting for a block"],
       has("ord") && ["Inscriptions", fmt(sum.inscriptions), "ord index"],
       has("tokens") && [`${tok} tokens`.trim(), fmt(sum.ticks), "deployed ticks"],
-      has("names") && ["Names", fmt(sum.names?.[0] ?? 0), sum.names ? `json ${fmt(sum.names[1])} · doge2023 ${fmt(sum.names[2])}` : ""],
+      has("names") && ["DNS names", fmt(sum.names?.[0] ?? 0), sum.names ? `json ${fmt(sum.names[1])} · doge2023 ${fmt(sum.names[2])}` : ""],
       has("maps") && ["Maps", fmt(sum.maps), "first claim wins"],
       has("dunes") && ["Dunes", fmt(sum.dunes), "etched"],
     ].filter(Boolean);
     const lower = [
       has("tokens") && sect(`${tok} tokens`.trim(), "tokens", tokTable(sum.tokens || [])),
       has("dunes") && sect("Dunes", "dunes", duneTable(sum.dune_rows || [])),
-      has("names") && sect("Names", "names", (sum.name_rows || []).length ? table([["Name"], ["Inscription", 1]], sum.name_rows.map((r) => ({ go: () => go("name", r.name), cells: [[h("span", { class: "mono" }, r.name)], [`#${fmt(r.number)}`, 1]] }))) : h("div", { class: "x-empty" }, "No names claimed yet.")),
+      has("names") && sect("DNS names", "names", (sum.name_rows || []).length ? table([["Name"], ["Inscription", 1]], sum.name_rows.map((r) => ({ go: () => go("name", r.name), cells: [[h("span", { class: "mono" }, r.name)], [`#${fmt(r.number)}`, 1]] }))) : h("div", { class: "x-empty" }, "No DNS names claimed yet.")),
       has("maps") && sect("Maps", "maps", (sum.map_rows || []).length ? table([["Claim"], ["Inscription", 1]], sum.map_rows.map((r) => ({ go: () => go("map", r.claim), cells: [[h("span", { class: "mono" }, r.claim)], [`#${fmt(r.number)}`, 1]] }))) : h("div", { class: "x-empty" }, "No block maps claimed yet.")),
     ].filter(Boolean);
     return h("div", {},
@@ -605,9 +605,9 @@
     const size = 50, page = pageOf();
     const r = await xapi("explorer.names", { chain: chain.key, offset: (page - 1) * size, n: size });
     const total = r.total ?? r.counts[0];
-    return sect(`Names · ${fmt(total)}`, null, h("div", {}, pager(total, size, page, "names"),
+    return sect(`DNS names · ${fmt(total)}`, null, h("div", {}, pager(total, size, page, "names"),
       r.items.length ? table([["Name"], ["Winning inscription", 1]], r.items.map((x) => ({ go: () => go("name", x.name), cells: [[h("span", { class: "mono" }, x.name)], [`#${fmt(x.number)}`, 1]] })))
-        : h("div", { class: "x-empty" }, "No names claimed yet."), pager(total, size, page, "names")));
+        : h("div", { class: "x-empty" }, "No DNS names claimed yet."), pager(total, size, page, "names")));
   }
   async function vMaps() {
     const size = 50, page = pageOf();
@@ -1020,12 +1020,12 @@
   async function vName() {
     const n = await xapi("explorer.name", { chain: chain.key, name: arg });
     if (n.arcade) return vArcadeName(n);
-    return h("div", {}, crumbs(link("Names", "names"), n.name), head(n.name, window.arcadeBrowse ? h("button", { class: "small", title: "Open this name's site in the Browse tab", onclick: () => window.arcadeBrowse.go(`${chain.key}:${n.name}`) }, "Open in Browse") : ""),
+    return h("div", {}, crumbs(link("DNS names", "names"), n.name), head(n.name, window.arcadeBrowse ? h("button", { class: "small", title: "Open this name's site in the Browse tab", onclick: () => window.arcadeBrowse.go(`${chain.key}:${n.name}`) }, "Open in Browse") : ""),
       table([["Reading"], ["Winning inscription"], ["Holder"]], n.readings.map((r) => ({ cells: [[r.rule], [link(`#${fmt(r.number)}`, "inscription", r.id)], [r.owner ? addrLink(r.owner, r.owner_tag) : "—"]] }))),
       h("p", { class: "x-note" }, "Each reading has its own winner: the lowest inscription number with that name. The holder is whoever holds the claim inscription now."));
   }
   // A .arcade name (ARCADE testnet): its claim, who holds it and the site record that counts. Not an ord name: the
-  // chain keeps no ord names index, so "Names" (ord names) would list none of them; the Browse tab lists their sites.
+  // chain keeps no ord names index, so "DNS names" (ord names) would list none of them; the Browse tab lists their sites.
   function vArcadeName(n) {
     const r = n.readings[0], txid = (id) => String(id || "").replace(/i\d+$/, "");
     const browse = window.arcadeBrowse ? h("button", { class: "small", title: "Open this name's site in the Browse tab", onclick: () => window.arcadeBrowse.go(`${chain.key}:${n.name}`) }, "Open in Browse") : "";

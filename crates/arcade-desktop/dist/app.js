@@ -363,7 +363,7 @@ function chainChips(c) {
   if (x) out.push(x.same === true ? chip(`ledger matches ours to ${num(x.at)}`, "on") : x.same === false ? chip(`ledger differs from ours at ${num(x.at)}`, "bad") : chip(`ledger at ${num(x.h)}`));
   return out;
 }
-const IX_NAMES = { addresses: "addresses", ord: "inscriptions", tokens: "tokens", names: "names", maps: "maps", hdplay: "HDPlay games", ledger: "arcade ledger", profiles: "profiles", messages: "messages" };
+const IX_NAMES = { addresses: "addresses", ord: "inscriptions", tokens: "tokens", names: "DNS names", maps: "maps", hdplay: "HDPlay games", ledger: "arcade ledger", profiles: "profiles", messages: "messages" };
 // An arcade's round trip (mesh.overview ping_ms, the least of its link's last pings): "—" when not linked or not
 // timed yet; marked when the link goes through a relay.
 function pingPill(a) {
@@ -829,7 +829,7 @@ async function refreshWallet() {
     const links = window.arcadeExplorer?.links ? await window.arcadeExplorer.links() : {};
     const addrs = [w.address, ...(w.own ? w.kinds.filter((k) => k.address !== w.address).map((k) => k.address) : [])];
     // Block maps (4200000.dogemap and the like) the wallet's addresses hold: read beside the address (explorer.maps_held,
-    // the maps index), and never waited for: the rest of the wallet shows first. Their claims look like names, so the NFTs and Other lists leave them out, and Names lists names only.
+    // the maps index), and never waited for: the rest of the wallet shows first. Their claims look like names, so the NFTs and Other lists leave them out, and DNS names lists names only.
     const mapsOf = Promise.all(addrs.map((a) => api("explorer.maps_held", { chain: ch.key, address: a, n: 500 }).catch((e) => ({ error: e.message }))));
     const [view, ...others] = await Promise.all(addrs
       .map((a) => api("explorer.address", { chain: ch.key, address: a, ...links, split: true, ins_limit: W.insN }).catch((e) => ({ error: e.message }))));
@@ -1269,8 +1269,8 @@ function drawPane(ch) {
     // Names (name.doge and the like) whose claim inscription this wallet holds: "Yours" when it is the first claim of
     // the name (the one that counts), else who claimed it first.
     const list = (v.names || []).slice().sort((a, b) => (b.first === true) - (a.first === true) || String(a.name).localeCompare(String(b.name)));
-    const note = !v.names ? `Names aren't shown: no arcade keeping ${ch.name}'s names index answered (add it in Chains & Coins).`
-      : v.mesh_parts && v.mesh_parts.names ? `Your ${ch.name} names are shown via the mesh, from an arcade keeping the names index.` : "";
+    const note = !v.names ? `DNS names aren't shown: no arcade keeping ${ch.name}'s DNS names index answered (add it in Chains & Coins).`
+      : v.mesh_parts && v.mesh_parts.names ? `Your ${ch.name} DNS names are shown via the mesh, from an arcade keeping the DNS names index.` : "";
     pane.replaceChildren(note && v.names ? h("p", { class: "note" }, note) : "",
       list.length ? h("div", { class: "wl-rows" }, list.map((n) => h("div", { class: "wl-row click", onclick: () => openExplorer("inscription", n.id) },
         h("span", { class: "ic" }, "🌐"),
@@ -1278,7 +1278,7 @@ function drawPane(ch) {
         h("span", { class: "pill" + (n.first ? " ok" : " bad") }, n.first ? "Yours" : "Not first"),
         // Send: the inscription that holds the name, through the Send box (an address, an @tag or the address book).
         w && w.own ? h("button", { class: "small", onclick: (e) => { e.stopPropagation(); pickOrd({ id: n.id, n: n.number, label: `Name ${n.name}` }); } }, "Send") : "")))
-      : h("div", { class: "x-empty" }, !v.names ? note : "No names in this wallet. Claim one under Inscribe → DNS names."));
+      : h("div", { class: "x-empty" }, !v.names ? note : "No DNS names in this wallet. Claim one under Inscribe → DNS names."));
   } else if (W.tab === "maps") {
     // Block maps this wallet holds, each the first claim of its block (explorer.maps_held), with its picture (its
     // block's transactions as squares: explorer.map_picture, drawn by the arcade from the block, read as they're shown).
@@ -1299,7 +1299,7 @@ function drawPane(ch) {
       : h("div", { class: "x-empty" }, v.maps == null ? note : "No block maps in this wallet."));
   } else {
     // Token operations (DRC-20 and the other -20 formats) are left out: their balances are under Tokens.
-    // Name claims too: they are under Names, with their own Send.
+    // Name claims too: they are under DNS names, with their own Send.
     // NFTs are pictures and HTML pages; everything else (JSON, code, text, media) is under Other inscriptions
     // (2026-12-13). The arcade sorts them (split); an older arcade's mixed list is sorted here by its content.
     const otherTab = W.tab === "other";
@@ -1312,7 +1312,7 @@ function drawPane(ch) {
     const lag = ins ? ordLag(v) : null;
     const lagNote = !lag && v.mesh_parts && v.mesh_parts.ord ? `Your ${ch.name} NFTs are shown via the mesh, from an arcade keeping the whole NFT index.`
       : lag ? `${ch.name}'s NFT index is still catching up (block ${num(lag.to)} of ${num(lag.tip)}), so NFTs you hold may not show yet.` : "";
-    if (!(ins || []).length && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, lagNote || (otherTab ? "No other inscriptions in this wallet: pictures and HTML pages are under NFTs, token operations under Tokens, names under Names." : "No NFTs in this wallet."))); return; }
+    if (!(ins || []).length && !lins.length && !its.length) { pane.replaceChildren(h("div", { class: "x-empty" }, lagNote || (otherTab ? "No other inscriptions in this wallet: pictures and HTML pages are under NFTs, token operations under Tokens, names under DNS names." : "No NFTs in this wallet."))); return; }
     const thumb = (c, n) => {
       const t = h("div", { class: "x-thumb" });
       if (c.kind === "image") t.append(h("img", { src: c.data, alt: `inscription ${n}`, loading: "lazy" }));

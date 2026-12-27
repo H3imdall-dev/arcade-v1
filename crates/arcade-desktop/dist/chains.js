@@ -14,7 +14,7 @@
     ["ledger", "Arcade ledger", "arcade tokens, exchange, arcade NFTs, @tags", true],
     ["profiles", "Profiles", "published keys, names and linked wallets", true],
     ["ord", "Ord index", "inscriptions (Pepinals, Doginals, ...), content served from the chain", true, "ord"],
-    ["names", "Names", ".pepe / .doge names and \"p\":\"dns\" claims (needs ord)", true, "ord"],
+    ["names", "DNS names", ".pepe / .doge names and \"p\":\"dns\" claims (needs ord)", true, "ord"],
     ["maps", "Maps", "block maps: <block>.pepemap, .dogemap, .bitmap (needs ord)", true, "ord"],
     ["tokens", "Tokens", "PRC-20 on Pepecoin, DRC-20 on Dogecoin: deploys, mints, transfers, balances (needs ord)", true, "ord"],
     ["collections", "Collections", "NFT collections published on the chain, and Sub 1K (needs ord; read from it, no rebuild)", true, "ord"],
@@ -738,9 +738,10 @@
       const state = s.state || (p >= 100 ? "done" : p > 0 ? "running" : "waiting");
       li.className = (state === "done" ? "done" : state === "running" ? "run" : "wait") + (s.current ? " now" : "") + (s.info ? " info" : "");
       li.innerHTML = `<div class="sh"><span class="sn"></span><span class="sd"></span></div><div class="bar"><i></i></div>`;
-      li.querySelector(".sn").textContent = s.name;
+      const name = s.index === "names" ? "DNS names" : s.name;   // the service calls this index Names
+      li.querySelector(".sn").textContent = name;
       li.querySelector(".sd").textContent = s.info ? s.detail : stageText(s, state, p);
-      if (s.current) li.querySelector(".sn").textContent = `${s.name} (now)`;
+      if (s.current) li.querySelector(".sn").textContent = `${name} (now)`;
       li.querySelector(".bar > i").style.width = p + "%";
       // An ord index made before ord packs (chains.status: before_packs on its row): what that means and what to do.
       // Nothing is rebuilt by itself; the "Remove index" button is on this row, "Add" in the list above.
@@ -751,7 +752,7 @@
       const ix = s.index;
       if (ix && !(st.home && (ix === "ledger" || ix === "addresses"))) {
         const b = document.createElement("button"); b.textContent = "Remove index"; b.className = "small";
-        b.onclick = async () => { try { await api("chains.index_remove", { key: st.key, index: ix }); msg(`Removing the ${s.name} index…`); refresh(); } catch (e) { msg(e.message, true); } };
+        b.onclick = async () => { try { await api("chains.index_remove", { key: st.key, index: ix }); msg(`Removing the ${name} index…`); refresh(); } catch (e) { msg(e.message, true); } };
         li.querySelector(".sh").append(b);
       }
       return li;

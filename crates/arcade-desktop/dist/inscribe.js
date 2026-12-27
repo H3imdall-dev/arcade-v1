@@ -2,7 +2,7 @@
 // ord.inscribe_estimate answers each chain's max_file_bytes) from this arcade's wallet: the Doginals way on a
 // chain the ord index reads by scriptSig, the Taproot way on Litecoin (docs/DOGINALS.md). The views:
 //   Start here        what to put on chain: each kind opens its page in the Inscribe view;
-//   Inscribe          its pages: Files (looked up by their bytes, then the cost and a yes), Names (several at once,
+//   Inscribe          its pages: Files (looked up by their bytes, then the cost and a yes), DNS names (several at once,
 //                     each checked), DRC-20 (deploy, mint, transfer) and Dunes (etch, mint) on Dogecoin, Token on the
 //                     other chains, Collection, Website or app, Library, Post;
 //   Jobs              inscriptions still going out (or retrying, or refused) or not all in blocks yet, with Stop;
@@ -282,6 +282,8 @@ const INSC = (() => {
   // the {"p":"mesh"} record (JSON) from the name's holder. Each one asks inscribe.estimate first (the fee, and the
   // coins kept in the inscription), and sends only on the second click, with a client_ref so a retry never signs twice.
   const arcSt = { mode: "file", file: null, name: "", site: "", pages: "", chains: "arctest", quote: null, done: null, busy: false, err: "" };
+  // Said wherever a DNS name is claimed.
+  const NAME_NOTE = "These names open in Arcade and other apps that read this chain, and are not internet domains you buy from a registrar.";
   const arcAmt = (u) => `${(Number(u || 0) / 1e8).toFixed(8).replace(/\.?0+$/, "")} ARCADE`;
   // One label of a-z, 0-9 and "-", then .arcade (ASCII only: arcade_ledger::names::normalise("spec")).
   const arcName = (raw) => {
@@ -352,7 +354,8 @@ const INSC = (() => {
         h("p", { class: "insc-hint" }, "The id is <txid>i<n>, as on the coin chains: /content/<id> and recursion work the same.")];
     } else if (a.mode === "name") {
       body = [field("DNS name", h("input", { type: "text", placeholder: "frog.arcade", value: a.name, oninput: (e) => { a.name = e.target.value; reset(); } })),
-        h("p", { class: "insc-hint" }, "Written like a website's name (frog.arcade), not an @handle: one label, then .arcade, ASCII only. The first claim in chain order wins, for good; the name is held by the coin its claim sits on.")];
+        h("p", { class: "insc-hint" }, "Written like a website's name (frog.arcade), not an @handle: one label, then .arcade, ASCII only. The first claim in chain order wins, for good; the name is held by the coin its claim sits on."),
+        h("p", { class: "insc-hint" }, NAME_NOTE)];
     } else {
       body = [field("Name (held by this wallet)", h("input", { type: "text", placeholder: "frog.arcade", value: a.site, oninput: (e) => { a.site = e.target.value; reset(); } })),
         field("Pages (JSON: path → {id} | {html} | text)", h("textarea", { rows: 5, placeholder: '{"/": {"id": "<txid>i0"}}', oninput: (e) => { a.pages = e.target.value; reset(); } }, a.pages)),
@@ -474,7 +477,7 @@ const INSC = (() => {
     { k: "file", icon: "🖼", t: "A picture or file", d: "One inscription per file. Checked against the chain first: a file already there is used, not paid for again." },
     { k: "collection", icon: "▦", t: "A collection", d: "Many items from a few parts: one sheet of pictures per trait, a small manifest and an items table. Each item is drawn from the parts, never inscribed as its own picture." },
     { k: "site", icon: "⌂", t: "A website or app", d: "A name, the files as blocks, and one deploy that maps paths to blocks. Blocks already on chain and shared libraries are reused." },
-    { k: "name", icon: "🌐", t: "A DNS name", d: "Claim names written like a website's, such as yourname.doge, several at once if you like. The first claim wins. (Your @handle is something else: it's your name on ARCADE.)" },
+    { k: "name", icon: "🌐", t: "A DNS name", d: "Claim names written like a website's, such as yourname.doge, several at once if you like. The first claim wins. They open in Arcade and other apps that read this chain, and are not internet domains you buy from a registrar. (Your @handle is something else: it's your name on ARCADE.)" },
     { k: "library", icon: "⧉", t: "A library", d: "Code or art many people reuse: inscribed once as a block set (a deploy), mounted by its id by any site. Never inscribed twice." },
     { k: "token", icon: "◎", t: "A token", d: "Deploy, mint or send a token: on Dogecoin a DRC-20 or a Dune, elsewhere the chain's -20 format (prc-20, dgb-20, ltc-20 …)." },
     { k: "post", icon: "✎", t: "A post", d: "A D:// post on the coin's feed (DogeFeed, DigiFeed, PepeFeed, FlopFeed, WojakFeed, ShibaFeed): write, reply, like, tip." },
@@ -1169,7 +1172,7 @@ const INSC = (() => {
     const n = site.name.trim().toLowerCase(), chain = st.chain;
     site.state = null;
     if (!n) return drawHelper();
-    if (!nameOk(n)) { site.state = { bad: `${n} isn't a name the names index takes.` }; return drawHelper(); }
+    if (!nameOk(n)) { site.state = { bad: `${n} isn't a name the DNS names index takes.` }; return drawHelper(); }
     const asked = site.state = { checking: true };
     drawHelper();
     const s = await nameState(chain, n);
@@ -2037,7 +2040,8 @@ const INSC = (() => {
     draw();
     return [h("div", { class: "card insc-pad" },
       h("div", { class: "k" }, `DNS names on ${CHAINS[k]}`),
-      h("p", { class: "insc-hint" }, `These are written like a website's name (yourname.${ends[0]}) and live on this coin's chain; they aren't @handles. Type the name you want: anything.ending, one dot. The first claim of a name wins, so it's checked as you type (here, or on the mesh when this arcade doesn't keep the names index) and again just before it is sent. Click an ending to use it.`),
+      h("p", { class: "insc-hint" }, `These are written like a website's name (yourname.${ends[0]}) and live on this coin's chain; they aren't @handles. Type the name you want: anything.ending, one dot. The first claim of a name wins, so it's checked as you type (here, or on the mesh when this arcade doesn't keep the DNS names index) and again just before it is sent. Click an ending to use it.`),
+      h("p", { class: "insc-hint" }, NAME_NOTE),
       rowsBox, chips,
       h("label", { class: "insc-check" }, other, " Inscribe to another wallet"),
       h("label", { class: "insc-check" }, many, " Send to several wallets (a name for each)"), countRow,
@@ -2383,7 +2387,7 @@ const INSC = (() => {
   // same name but for its five-digit number, sent within six hours of each other). Plain files only: no tokens, names
   // or map claims (small texts).
   const stemOf = (n) => String(n || "").replace(/\.[a-z0-9]{1,6}$/i, "").replace(/[-_ .]*\d{5}$|^\d{5}[-_ .]*/, "").trim() || String(n || "");
-  // What a job is, for its card: "Files", "DRC-20 mint" (the chain's own format), "Names", "Maps".
+  // What a job is, for its card: "Files", "DRC-20 mint" (the chain's own format), "DNS names", "Maps".
   function jobKind(j) {
     const t = typeof j.text === "string" ? j.text : null;
     if (t) {
@@ -2434,7 +2438,7 @@ const INSC = (() => {
     return d;
   }
 
-  // My inscriptions, sorted as the Wallet sorts what it holds (NFTs, Tokens, Names, Other inscriptions), each tab with its
+  // My inscriptions, sorted as the Wallet sorts what it holds (NFTs, Tokens, DNS names, Other inscriptions), each tab with its
   // count. Tokens are totals, a row a ticker (how many mints, how much), never a card for every mint.
   const MINE_TABS = [["nfts", "NFTs"], ["tokens", "Tokens"], ["names", "DNS names"], ["other", "Other inscriptions"]];
   const MINE_EMPTY = { nfts: "No pictures or pages inscribed from here yet.", tokens: "No token deploys, mints or transfers inscribed from here yet.",
