@@ -66,12 +66,20 @@ SOCK = None
 AS = {}
 
 
-def connect(path):
+def connect(path, t):
     """A connection to the arcade's Unix socket. Windows has these sockets too (10 1803 and later), but Python there
     doesn't offer them: Winsock makes and connects the socket, and Python takes it over."""
     if hasattr(socket, "AF_UNIX"):
-        s = socket.socket(socket.AF_UNIX); s.connect(path)
-        return s
+        s = socket.socket(socket.AF_UNIX); s.settimeout(t)
+        end = time.monotonic() + t
+        while True:
+            try:
+                s.connect(path)
+                return s
+            except BlockingIOError:  # Linux: too many connections are waiting for the arcade
+                if time.monotonic() >= end:
+                    raise TimeoutError("the arcade is not answering") from None
+                time.sleep(0.1)
     import ctypes
     af_unix, name = 1, path.encode()
     if len(name) > 107:
@@ -88,13 +96,14 @@ def connect(path):
         err = ctypes.WinError(ctypes.get_last_error())
         ws2.closesocket(h)
         raise err
-    return socket.socket(af_unix, socket.SOCK_STREAM, 0, fileno=h)
+    s = socket.socket(af_unix, socket.SOCK_STREAM, 0, fileno=h); s.settimeout(t)
+    return s
 
 
 def call(req, t=300):
-    s = connect(SOCK); s.settimeout(t)
+    s = connect(SOCK, t)
     s.sendall((json.dumps({**req, **AS}) + "\n").encode())
-    r = json.loads(s.makefile().readline())
+    r = json.loads(s.makefile(encoding="utf-8").readline())
     if not r.get("ok"):
         raise RuntimeError(r.get("error"))
     return r["result"]

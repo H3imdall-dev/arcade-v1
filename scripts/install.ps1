@@ -81,11 +81,11 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
             $i++; $StunPort = [int]$argv[$i]
         }
         '--help' {
-            Get-Content -LiteralPath $PSCommandPath -TotalCount 29
+            Get-Content -LiteralPath $PSCommandPath -TotalCount 31
             exit 0
         }
         '-h' {
-            Get-Content -LiteralPath $PSCommandPath -TotalCount 29
+            Get-Content -LiteralPath $PSCommandPath -TotalCount 31
             exit 0
         }
         default { throw "unknown option: $a" }
@@ -171,9 +171,8 @@ function Get-FreeTcp([int]$Port) {
     return $Port
 }
 
-function Assert-Sha256([string]$File, [string]$SumFile) {
-    $line = (Get-Content -Raw -LiteralPath $SumFile).Trim()
-    $expected = (($line -split '\s+')[0]).ToLower()
+function Assert-Sha256([string]$File, [string]$Sum) {
+    $expected = $Sum.ToLower()
     $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash.ToLower()
     if ($actual -ne $expected) { throw "The download is damaged (checksum). Expected $expected, got $actual." }
 }
@@ -229,6 +228,7 @@ function Stop-Arcade([string]$Dir) {
     Start-Sleep -Milliseconds 400
 }
 
+# What the programs here print goes to the screen (Out-Host); otherwise it would join what Build-Source returns.
 function Ensure-Toolchain {
     $cargoHome = Join-Path $env:USERPROFILE '.cargo\bin'
     if (Test-Path (Join-Path $cargoHome 'cargo.exe')) {
@@ -238,7 +238,7 @@ function Ensure-Toolchain {
         Say "Installing Rust for this user (rustup)..."
         $init = Join-Path $env:TEMP 'rustup-init.exe'
         Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $init -UseBasicParsing
-        & $init -y --profile minimal --default-toolchain stable --default-host x86_64-pc-windows-msvc
+        & $init -y --profile minimal --default-toolchain stable --default-host x86_64-pc-windows-msvc | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "rustup-init failed ($LASTEXITCODE)" }
         $env:Path = "$cargoHome;$env:Path"
     }
@@ -246,7 +246,7 @@ function Ensure-Toolchain {
     $script:CargoTarget = @()
     if ($hostLine -notmatch 'windows-msvc') {
         Say "Adding the x86_64-pc-windows-msvc Rust target..."
-        & rustup target add x86_64-pc-windows-msvc
+        & rustup target add x86_64-pc-windows-msvc | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "rustup target add failed" }
         $script:CargoTarget = @('--target', 'x86_64-pc-windows-msvc')
     }
@@ -256,7 +256,7 @@ function Ensure-Toolchain {
         $winget = Get-Command winget -ErrorAction SilentlyContinue
         if ($winget) {
             Say "Installing LLVM (libclang), needed to compile the database..."
-            & winget install --id LLVM.LLVM -e --accept-source-agreements --accept-package-agreements
+            & winget install --id LLVM.LLVM -e --accept-source-agreements --accept-package-agreements | Out-Host
         }
     }
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -269,28 +269,52 @@ function Ensure-Toolchain {
     }
 }
 
+# Points an earlier clone of this source at $Repo and fetches its tags. False (and nothing changed in the folder's
+# files) when the folder is no clone, a clone of something else, or a damaged one. --git-dir keeps git from looking
+# for a repository in the folders above.
+function Update-Clone([string]$Dir) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Dir '.git'))) { return $false }
+    & git -C $Dir '--git-dir=.git' cat-file -e 'HEAD:crates/arcaded/Cargo.toml' | Out-Host
+    if ($LASTEXITCODE -ne 0) { return $false }
+    & git -C $Dir '--git-dir=.git' config remote.origin.url $Repo | Out-Host
+    if ($LASTEXITCODE -ne 0) { return $false }
+    # --force: a clone from the earlier address can hold the same tags as other objects, which git won't replace.
+    & git -C $Dir '--git-dir=.git' fetch -q --tags --force origin | Out-Host
+    return ($LASTEXITCODE -eq 0)
+}
+
+# The source of the release (or $Branch) to build. Returns its folder: $Dest, or $Dest-2 and so on.
 function Sync-Source([string]$Dest) {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         throw 'Building from source needs Git. Install it from https://git-scm.com/download/win and run this again.'
     }
-    if (Test-Path (Join-Path $Dest '.git')) {
-        & git -C $Dest remote set-url origin $Repo
-        if ($LASTEXITCODE -ne 0) { throw 'git remote set-url failed' }
-    } else {
-        if (Test-Path $Dest) { Remove-Item -LiteralPath $Dest -Recurse -Force }
-        & git clone -q --no-checkout $Repo $Dest
+    # The newest release is read from $Repo itself: an older clone can hold tags that aren't there.
+    $list = & git ls-remote --tags --refs $Repo
+    if ($LASTEXITCODE -ne 0) { throw "Could not reach the source at $Repo. Check the internet connection and try again later." }
+    $ref = $Branch
+    if (-not $ref) {
+        $ref = $list | ForEach-Object { if ($_ -match 'refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$') { $Matches[1] } } |
+            Sort-Object { [version]$_.Substring(1) } -Descending | Select-Object -First 1
+    }
+    if (-not $ref) { $ref = 'main' }
+    # A folder that can't be brought up to date is left as it is, and the next free name is used instead.
+    $dir = $Dest
+    $n = 1
+    while ((Test-Path -LiteralPath $dir) -and -not (Update-Clone $dir)) {
+        Say "$dir can't be used for the build. It is left as it is."
+        $n++
+        $dir = "$Dest-$n"
+    }
+    if (-not (Test-Path -LiteralPath $dir)) {
+        & git clone -q --no-checkout $Repo $dir | Out-Host
         if ($LASTEXITCODE -ne 0) { throw 'git clone failed' }
     }
-    & git -C $Dest fetch -q --tags origin
-    if ($LASTEXITCODE -ne 0) { throw 'git fetch failed' }
-    $ref = $Branch
-    if (-not $ref) { $ref = & git -C $Dest tag -l 'v*' --sort=-v:refname | Select-Object -First 1 }
-    if (-not $ref) { $ref = 'main' }
-    & git -C $Dest fetch -q origin $ref
+    & git -C $dir '--git-dir=.git' fetch -q origin $ref | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "git fetch of $ref failed" }
-    & git -C $Dest checkout -q -f --detach FETCH_HEAD
-    if ($LASTEXITCODE -ne 0) { throw 'git checkout failed' }
+    & git -C $dir '--git-dir=.git' checkout -q -f --detach FETCH_HEAD | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "git checkout failed. Rename or remove $dir and run this again." }
     Say "Building $ref."
+    return $dir
 }
 
 function Build-Source([string]$Root) {
@@ -309,14 +333,14 @@ function Build-Source([string]$Root) {
     Push-Location $Root
     try {
         if ($desktop) {
-            & cargo @($pkgs + @('-p', 'arcade-desktop'))
+            & cargo @($pkgs + @('-p', 'arcade-desktop')) | Out-Host
             if ($LASTEXITCODE -ne 0) {
                 Say "The desktop app did not build. Installing the service and the command line. The window needs the MSVC toolchain and the WebView2 crate to compile; run with --no-desktop to skip this attempt."
                 $desktop = $false
-                & cargo @pkgs
+                & cargo @pkgs | Out-Host
             }
         } else {
-            & cargo @pkgs
+            & cargo @pkgs | Out-Host
         }
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
     } finally {
@@ -331,25 +355,41 @@ function Build-Source([string]$Root) {
     return $out
 }
 
+# Ends the install with nothing changed. Not a throw: the caller answers those by building from source.
+function Stop-Install([string]$Msg) {
+    Say "Nothing was installed. $Msg"
+    exit 1
+}
+
+# Whether a failed web request was answered with "there is no such file" (and not a network or server problem).
+function Test-NotFound($Err) {
+    while ($Err) {
+        if ($Err.Response) { return ([int]$Err.Response.StatusCode -eq 404) }
+        $Err = $Err.InnerException
+    }
+    return $false
+}
+
 function Try-Download {
     $name = 'arcade-v1-windows-x86_64'
     # latest-windows-x86_64.sha256 names the newest Windows zip and its SHA-256, as sha256sum writes it.
-    $url = $null
-    $tag = $null
     try {
         $stamp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         $latest = (New-Object Net.WebClient).DownloadString("$Site/code/latest-windows-x86_64.sha256?t=$stamp")
-        if ($latest -match '^[0-9a-fA-F]{64}\s+\*?(arcade-v1-(v[0-9.]+)-windows-x86_64\.zip)\s*$') {
-            $url = "$Site/code/$($Matches[1])"
-            $tag = $Matches[2]
-        }
     } catch {
-        Say "Could not look up the newest Windows download ($($_.Exception.Message))."
+        if (Test-NotFound $_.Exception) {
+            Say "No prebuilt download for this PC yet."
+            return $false
+        }
+        Stop-Install "Could not reach $Site to look up the newest download ($($_.Exception.Message)). Try again later, or build from source with --build."
     }
-    if (-not $url) {
-        Say "No prebuilt download for this PC yet."
-        return $false
+    # Exactly 64 hex characters and one plain file name; the name becomes part of the address below.
+    if ($latest -cnotmatch '\A([0-9a-fA-F]{64})[ \t]+\*?(arcade-v1-(v[0-9]+\.[0-9]+\.[0-9]+)-windows-x86_64\.zip)\s*\z') {
+        Stop-Install "$Site did not answer with the name of a download. Try again later, or build from source with --build."
     }
+    $sum = $Matches[1]
+    $url = "$Site/code/$($Matches[2])"
+    $tag = $Matches[3]
     $cache = Join-Path (LocalAppData) 'arcade-v1-cache'
     if (Test-Path $cache) { Remove-Item -LiteralPath $cache -Recurse -Force }
     New-Item -ItemType Directory -Path $cache | Out-Null
@@ -357,16 +397,14 @@ function Try-Download {
     Say "Downloading Arcade V1.0 for Windows x64 ($tag)..."
     try {
         Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-        Set-Content -LiteralPath "$zip.sha256" -Value $latest -Encoding ASCII
     } catch {
-        Say "No prebuilt download for this PC yet."
-        return $false
+        Stop-Install "The download did not finish ($($_.Exception.Message)). Try again later, or build from source with --build."
     }
     # A download that fails its checksum installs nothing: it stops here, never falling back to a build from source
     # (a damaged or changed download is a reason to stop, not to try something else).
-    try { Assert-Sha256 $zip "$zip.sha256" } catch {
-        Remove-Item -LiteralPath $zip, "$zip.sha256" -Force -ErrorAction SilentlyContinue
-        throw ("Nothing was installed: " + $_.Exception.Message + " Try again later, or download the release by hand and check it.")
+    try { Assert-Sha256 $zip $sum } catch {
+        Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+        Stop-Install ($_.Exception.Message + " Try again later, or download the release by hand and check it.")
     }
     Expand-Archive -LiteralPath $zip -DestinationPath $cache -Force
     $dir = Join-Path $cache $name
@@ -386,7 +424,7 @@ function Try-Download {
     if ($null -ne $HttpPort) { $forward += @('--http-port', "$HttpPort") }
     if ($null -ne $MeshPort) { $forward += @('--mesh-port', "$MeshPort") }
     if ($null -ne $StunPort) { $forward += @('--stun-port', "$StunPort") }
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $inner @forward
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $inner @forward | Out-Host
     exit $LASTEXITCODE
 }
 
@@ -566,6 +604,10 @@ if ($beside -and (Test-Path -LiteralPath $beside) -and -not $Build) {
     exit 0
 }
 
+if ($env:ARCADE_GITHUB -and -not $env:ARCADE_REPO -and -not $env:ARCADE_SITE) {
+    Say "ARCADE_GITHUB is not used here any more. Set ARCADE_REPO (the source) or ARCADE_SITE (the downloads) instead."
+}
+
 if (-not $Build) {
     try {
         if (Try-Download) { exit 0 }
@@ -580,8 +622,7 @@ if ($ScriptDir -and (Test-Path (Join-Path $ScriptDir '..\Cargo.toml'))) {
     $repoRoot = (Resolve-Path (Join-Path $ScriptDir '..')).Path
 } else {
     Say "Building Arcade V1.0 from source (the first build takes a while)..."
-    $repoRoot = Join-Path (LocalAppData) 'arcade-v1-src'
-    Sync-Source $repoRoot
+    $repoRoot = Sync-Source (Join-Path (LocalAppData) 'arcade-v1-src')
 }
 $built = Build-Source $repoRoot
 $iconPng = Join-Path $repoRoot 'crates\arcade-desktop\icons\icon.png'

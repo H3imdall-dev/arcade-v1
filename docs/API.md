@@ -854,6 +854,9 @@ parts joined by a file manifest blob, `{"arcade": "file", ...}`, which the arcad
 manifest and the push record; a push that isn't a fast-forward needs `--force`, and the first push to a name under
 your own tag creates it. The record names the manifest the push read first, so (rules version 4) a push that another
 one beat to the chain is refused instead of rolling it back: fetch and push again, or force. Settings: `ARCADE_SOCK`/`git config arcade.sock`, `ARCADE_AS`/`arcade.as` (sign as a tag).
+On Windows (10 version 1803 or later, with Git for Windows and Python 3) put the file, under the same name with no
+ending, in a folder on PATH. Git starts it as `python3`, so `python3 --version` must work in Git Bash; if only `python`
+does, copy `python.exe` to `python3.exe` beside it.
 
 **Arcades that borrow the ARCADE chain** (it isn't installed, so no ledger or blobs are kept) answer `/r/git/*` and
 `/git/*` by asking an arcade that lends the chain (core RPC method `arcade_git [path, query]` →
