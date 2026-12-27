@@ -1003,7 +1003,7 @@ function drawCard(ch) {
     ddAddr && W.dd.note ? h("p", { class: "note warn" }, `DigiDollar can be received at this address, but its balance can't be shown yet: ${W.dd.note}.`) : null,
     ddOn && !W.dd.whole ? h("p", { class: "note" }, "DigiByte is borrowed here, so DigiDollar coins received before this arcade began following it aren't seen. Installing DigiByte finds them all.") : null].filter(Boolean));
   // Faucets for this coin (other arcades offering it), under the address; paid to the address shown here.
-  W.recvAddr = w.own ? w.address : null; refreshFaucets();
+  W.recvAddr = w.own ? w.address : null; W.recvCoin = ch.name; refreshFaucets();
 }
 
 /* Receive's QR code: the address alone (what every wallet's scanner reads), drawn here as a picture (qrcode.js, MIT,
@@ -2323,15 +2323,21 @@ setInterval(refresh, 4000);
 
 // Faucets for the coin shown (faucet.offers / faucet.claim, crate::opfaucet): other arcades' operators offering it, each
 // with its amount, how often one user may claim, and a Claim button that pays to the address shown above. Asked again at
-// most every 30 s (the wallet redraws more often).
+// most every 30 s (the wallet redraws more often). The section is always there under Receive, and says so when no one
+// offers this coin, when it can't be claimed into the wallet shown, or when the list can't be had.
 async function refreshFaucets(force) {
   const box = $("w-fc");
-  if (!box || $("w-recv-panel").hidden || !W.recvAddr) { if (box && !W.recvAddr) box.replaceChildren(); return; }
-  const chain = W.chain;
+  if (!box || $("w-recv-panel").hidden) return;
+  const chain = W.chain, name = W.recvCoin || "this coin";
+  const say = (text, cls) => box.replaceChildren(h("h3", {}, `Faucets for ${name}`), h("p", { class: cls || "note" }, text));
+  if (!W.recvAddr) { W.fcChain = null; return say("Faucets pay to this arcade's own wallet: pick it in the wallet list above to claim."); }
   if (!force && W.fcChain === chain && Date.now() - (W.fcAt || 0) < 30000) return;
+  if (W.fcChain !== chain) say("Looking for arcades offering a faucet…");
   W.fcChain = chain; W.fcAt = Date.now();
-  const r = await api("faucet.offers", { chain }).catch(() => null);
-  if (!r || chain !== W.chain) return;
+  let r = null, err = "";
+  try { r = await api("faucet.offers", { chain }); } catch (e) { err = e.message || String(e); }
+  if (chain !== W.chain) return;
+  if (!r) { W.fcAt = 0; return say(`Faucets can't be listed right now: ${err || "no answer"}.`, "note warn"); }
   const rows = (r.offers || []).filter((o) => !o.own);
   const coin = (o, sat) => `${(sat / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${o.unit}`;
   const wait = (s) => s % 86400 === 0 ? `${s / 86400} day${s === 86400 ? "" : "s"}` : s % 3600 === 0 ? `${s / 3600} hour${s === 3600 ? "" : "s"}` : `${Math.ceil(s / 60)} minutes`;
@@ -2356,10 +2362,10 @@ async function refreshFaucets(force) {
     return h("div", { class: "wl-recv" }, h("span", { class: o.proven ? "lbl" : "lbl note", title: o.proven ? "" : "This arcade's operator has no @handle proven here" }, `${o.by}'s faucet`),
       h("div", {}, limits, o.note ? h("div", { class: "note" }, o.note) : null, h("div", {}, btn, " ", out)));
   };
-  box.replaceChildren(...[h("h3", {}, `Faucets for ${rows[0] ? rows[0].name : "this coin"}`),
+  box.replaceChildren(...[h("h3", {}, `Faucets for ${rows[0] ? rows[0].name : name}`),
     !r.have_handle && rows.length ? h("p", { class: "note warn" }, "Faucets pay arcade users: claim your @handle (Wallet → Functions) to claim from them.") : null,
     rows.length && r.have_handle ? h("p", { class: "note" }, `A claim is paid to the address above. The faucet's arcade learns your @handle, your internet address and that address. Never send coins to a faucet.`) : null,
-    rows.length ? null : h("p", { class: "note" }, "No arcade offers a faucet for this coin right now. Operators turn one on in Options → Faucets."),
+    rows.length ? null : h("p", { class: "note" }, `No one is offering claims for ${name} right now. Operators turn a faucet on in Options → Faucets.`),
     ...rows.map(row)].filter(Boolean));
 }
 $("w-btn-recv").addEventListener("click", () => setTimeout(() => refreshFaucets(true), 0));
