@@ -20,7 +20,7 @@ async function run(msg, tipTo) {
     body: { append(ov) { const box = ov.children[0]; cards.push(text(box)); const btns = box.children[box.children.length - 1]; 
       // Yes at once (a key or click meant for the app) is no answer; after a quiet second it is.
       setTimeout(() => { const y = btns.children[1]; y.onclick(); early.push(!!ov.removed); clock += 1001; y.onclick(); }, 0); } },
-    addEventListener() {} };
+    head: mkEl("head"), addEventListener() {} };
   const api = async (cmd, body) => {
     calls.push([cmd, body]);
     if (cmd === "apps.perms") return { feed: true, wallet: true };
@@ -32,7 +32,7 @@ async function run(msg, tipTo) {
   };
   const any = () => new Proxy(function () {}, { get: (t, k) => (k === "then" ? undefined : any()), apply: () => any() });
   const window = new Proxy({ addEventListener: (k, f) => { handlers[k] = f; }, open() {} }, { get: (t, k) => (k in t ? t[k] : any()), set: (t, k, v) => ((t[k] = v), true) });
-  const ctx = { window, document, api, IN_BROWSER: false, homeCoins: (v) => v, URLSearchParams, console, performance: { now: () => clock }, setTimeout: (f, ms) => { const h = setTimeout(f, ms); if (ms >= 500) h.unref(); return h; }, clearTimeout, TextEncoder, setInterval: () => 0, Date, Promise, Math, Number, String, JSON, Object, Array, Error,
+  const ctx = { window, document, api, IN_BROWSER: false, homeCoins: (v) => v, URLSearchParams, URL, console, performance: { now: () => clock }, setTimeout: (f, ms) => { const h = setTimeout(f, ms); if (ms >= 500) h.unref(); return h; }, clearTimeout, TextEncoder, setInterval: () => 0, Date, Promise, Math, Number, String, JSON, Object, Array, Error,
     location: { search: "?id=x&title=SomeApp&frame=" + encodeURIComponent("http://127.0.0.1:8421/app/arctest/" + "cd".repeat(32)), origin: "http://127.0.0.1:8421" } };
   vm.createContext(ctx); vm.runInContext(src, ctx);
   await handlers.message({ source: frameWin, data: { arcade: "feed", seq: 1, ...msg } });

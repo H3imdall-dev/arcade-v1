@@ -12,8 +12,8 @@ about themes is built into a release except the small piece that wears one (`cra
 - In a theme with menus: **View** lists the looks; on a desktop, the **start menu** does.
 
 The choice is kept by the window itself (localStorage): the desktop app and each browser choose for
-themselves. A theme follows its publisher's updates the way an installed app does: the newest version
-is worn from the next start. A theme is worn at every window size and either orientation: on a small
+themselves. When its publisher releases a new version, the window asks at the next start: the new
+version is worn only after a yes, and a no is kept for that version. A theme is worn at every window size and either orientation: on a small
 screen (a desk under 640 × 420 px: a phone, a window that isn't full screen) a desktop theme goes compact,
 every window filling the desk with the taskbar showing icons; when the window grows again, the windows
 go back to their places, kept on the desk. In *Your apps* a theme's tile wears it.
@@ -89,6 +89,9 @@ worn**, and a theme that fails isn't worn at all (the reason is shown):
   `outline-offset`) is for bars, buttons and icons.
 - **Layers**: the screens lie over the frame's bars, so what a bar draws outside itself is seen only where
   no screen is.
+- **Plain values**: letters, digits, spaces and `# . , % ( ) + - /` only, every bracket closed in the value it
+  opens in. Quotation marks only around a font's name in `font-family`, or around a picture's `data:` address, each
+  closed on its own line.
 - **Nothing from outside**: pictures only as base64 `data:` images in a background; no `@import`,
   `@font-face`, `@keyframes` or escapes. `@media (prefers-color-scheme: …)` is the only at-rule.
 - The screens set their own text colour, font, size, spacing and line height, so nothing the frame

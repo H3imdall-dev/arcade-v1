@@ -67,7 +67,17 @@
     wait();
     return () => { if (settled()) return true; wait(); return false; };
   }
-  function card(title, lines, yes, no = "No") {
+  // One card at a time, whoever asks (the app, a send it filed, a trade): the next is drawn once the one before it is
+  // answered, so its quiet second starts when it is seen and nothing waits underneath another.
+  let turn = Promise.resolve(), cardsOpen = 0;
+  function inTurn(draw) {
+    cardsOpen++;
+    const mine = turn.then(draw).finally(() => { cardsOpen--; });
+    turn = mine.catch(() => {});
+    return mine;
+  }
+  const card = (title, lines, yes, no = "No") => inTurn(() => drawCard(title, lines, yes, no));
+  function drawCard(title, lines, yes, no) {
     cardState(title);
     return new Promise((resolve) => {
       const ov = document.createElement("div"); ov.className = "ov";
@@ -89,7 +99,8 @@
     });
   }
   // Only one arcade holds a swap's chain: install it (the safest), trust that arcade for it, or don't swap.
-  function holderCard(from, o) {
+  const holderCard = (from, o) => inTurn(() => drawHolderCard(from, o));
+  function drawHolderCard(from, o) {
     const title = o.arcades > 1 ? `${o.name} rests on one arcade's word` : `Only one arcade holds ${o.name}`;
     cardState(title);
     return new Promise((resolve) => {
@@ -106,7 +117,8 @@
       const done = (v) => { ov.remove(); cardState(null); resolve(v); };
       const button = (t, fn, cls) => { const b = document.createElement("button"); b.textContent = t; if (cls) b.className = cls; b.onclick = fn; row.append(b); return b; };
       const no = button("Don't swap", () => done("no"));
-      const tr = button("Trust this arcade", () => done("trust")); tr.disabled = !o.node;
+      const tr = button("Trust this arcade", () => { if (meant()) done("trust"); }); tr.disabled = !o.node;
+      const meant = guardYes(box, tr);
       button(`Install ${o.name}`, () => { how.hidden = false; tr.remove(); no.textContent = "Close"; no.focus(); }, "yes");
       box.append(row); ov.append(box); document.body.append(ov);
       no.focus();
@@ -160,6 +172,31 @@
     return s;
   }
 
+  // What an app asks to inscribe, for its card: text as it is (invisible and direction-changing characters marked), a
+  // picture as a picture; anything else is said to be something this card can't show.
+  const SHOWN_CHARS = 20000;
+  function contentShown(data, encoding, ctype) {
+    const box = document.createElement("div"); box.className = "caution grey";
+    box.style.cssText = "max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:monospace;font-size:12px";
+    const kind = ctype.split(";")[0].trim().toLowerCase();
+    let text = data;
+    if (encoding) {
+      if (/^image\/(png|jpeg|gif|webp)$/.test(kind)) {
+        const i = document.createElement("img"); i.src = `data:${kind};base64,${data.trim()}`; i.alt = "The picture";
+        i.style.cssText = "display:block;max-width:100%;max-height:160px";
+        i.onerror = () => { box.textContent = "These bytes don't open as a picture, so they can't be shown here."; };
+        box.append(i);
+        return ["The picture:", box];
+      }
+      try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(atob(data.trim()), (c) => c.charCodeAt(0))); } catch { text = null; }
+    }
+    if (text === null || text.includes("\0")) return ["Its content isn't text, so it can't be shown here."];
+    text = text.replace(/\r\n?/g, "\n");
+    const more = text.length - SHOWN_CHARS;
+    box.textContent = text.slice(0, SHOWN_CHARS).replace(/[\u0001-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, "\ufffd");
+    return [more > 0 ? `The content (its first ${SHOWN_CHARS.toLocaleString()} characters; ${more.toLocaleString()} more aren't shown):` : "The content:", box];
+  }
+
   // An ord inscription (Doginals, or Litecoin's Taproot kind; any size up to 400 kB, 5 MB on Dogecoin and its testnet:
   // the chain's max_file_bytes, as ord.inscribe_estimate answers it) on a chain the page names: the cost
   // first, on a card. Litecoin also takes `metadata` (JSON, written as CBOR) and `metaprotocol`.
@@ -177,9 +214,10 @@
     if (size > max) throw new Error(`too large: an ord inscription on ${chain} here is at most ${max.toLocaleString()} bytes`);
     const to = m.to ? String(m.to).trim() : "";
     const extra = ordExtra(m);
-    const est = await api("ord.inscribe_estimate", { chain, data, encoding, contenttype: ctype, ...extra });
+    // by_app: the arcade refuses a record that acts for the wallet's names or launches (made in Inscribe, not by an app).
+    const est = await api("ord.inscribe_estimate", { chain, data, encoding, contenttype: ctype, by_app: true, ...extra });
     const amt = (v) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${est.unit}`;
-    const lines = [`${appName} asks to inscribe ${size.toLocaleString()} bytes of ${ctype} as an ordinal (${est.format === "ord" ? "ord, Taproot" : "Doginals"}) on ${est.chain}, for good.`];
+    const lines = [`${appName} asks to inscribe ${size.toLocaleString()} bytes of ${ctype} as an ordinal (${est.format === "ord" ? "ord, Taproot" : "Doginals"}) on ${est.chain}, for good.`, ...contentShown(data, encoding, ctype)];
     if (extra.metaprotocol) lines.push(`Metaprotocol: ${extra.metaprotocol}.`);
     if (extra.metadata !== undefined) lines.push(`With metadata: ${JSON.stringify(extra.metadata).slice(0, 160)}`);
     if (m.note) lines.push(`“${String(m.note).slice(0, 200)}”`);
@@ -187,7 +225,7 @@
     if (est.rounds > 1) lines.push(`They go out 25 at a time, so it takes about ${est.rounds} blocks; this arcade sends the rest on its own, after a restart too.`);
     const yes = await oneCard(() => card("Inscribe this?", lines, "Inscribe"));
     if (!yes) throw new Error("Cancelled.");
-    const r = await api("ord.inscribe", { chain, data, encoding, contenttype: ctype, to: to || undefined, name: m.name ? String(m.name).slice(0, 120) : undefined, ...extra });
+    const r = await api("ord.inscribe", { chain, data, encoding, contenttype: ctype, by_app: true, to: to || undefined, name: m.name ? String(m.name).slice(0, 120) : undefined, ...extra });
     keepJob(r.id);
     return { id: r.id, txids: r.txids, sent: r.sent, total: r.total, state: r.state, note: r.note };
   }
@@ -409,8 +447,8 @@
       }
       const size = encoding ? Math.floor(data.length * 3 / 4) : new TextEncoder().encode(data).length;
       if (size > 7000) throw new Error("too large: a page may inscribe up to 7,000 bytes (one transaction)");
-      const est = await api("inscribe.estimate", { data, encoding, contenttype: ctype, json });
-      const lines = [`${appName} asks to inscribe ${size.toLocaleString()} bytes of ${ctype} as yours, on the chain for good.`];
+      const est = await api("inscribe.estimate", { data, encoding, contenttype: ctype, json, by_app: true });
+      const lines = [`${appName} asks to inscribe ${size.toLocaleString()} bytes of ${ctype} as yours, on the chain for good.`, ...contentShown(data, encoding, ctype)];
       if (json !== undefined) {
         lines.push("With this JSON beside it:");
         const j = document.createElement("div"); j.className = "caution grey"; j.textContent = json;
@@ -421,7 +459,7 @@
       lines.push(`Network fee about ${pep(est.fee)}, and ${pep(est.locked)} kept in its data outputs (yours, spendable later).`);
       const yes = await oneCard(() => card("Inscribe this?", lines, "Inscribe"));
       if (!yes) throw new Error("Cancelled.");
-      const r = await api("inscribe", { data, encoding, contenttype: ctype, json });
+      const r = await api("inscribe", { data, encoding, contenttype: ctype, json, by_app: true });
       return { txid: r.txid };
     },
     async access(m) {
@@ -730,7 +768,8 @@
   };
   // The folder card: a breadcrumb, the subfolders of where it is, "Use this folder" and Cancel. Resolves the chosen
   // folder's path, or null.
-  function pickFolder(why) {
+  const pickFolder = (why) => inTurn(() => drawFolderCard(why));
+  function drawFolderCard(why) {
     return new Promise((resolve) => {
       const ov = document.createElement("div"); ov.className = "ov";
       const box = document.createElement("div"); box.className = "box";
@@ -750,7 +789,8 @@
       let at = null;
       const done = (v) => { ov.remove(); resolve(v); };
       no.onclick = () => done(null);
-      yes.onclick = () => { if (at && !at.is_root) done(at.path); };
+      const meant = guardYes(box, yes);
+      yes.onclick = () => { if (at && !at.is_root && meant()) done(at.path); };
       const link = (text, go) => {
         const b = document.createElement("button");
         b.textContent = text;
@@ -876,7 +916,8 @@
         "Claim it"));
       if (!yes) throw new Error("Cancelled.");
     }
-    const done = await api("prize.claim", { ...ask, lot: pre.lot, send: true });
+    // The pool and what it costs, as looked up (and shown) above: the arcade refuses a claim that differs.
+    const done = await api("prize.claim", { ...ask, pool: pre.pool, lot: pre.lot, price: pre.price, max_fee: pre.fee, pool_pays: !!pre.pool_pays, send: true });
     return { txid: done.txid, piece: done.piece };
   };
   const push = (event) => el.contentWindow?.postMessage({ arcade: "realtime", event }, "*");
@@ -1277,11 +1318,11 @@
   // Requests this page filed with POST /r/send: shown over it, one at a time, outside its reach.
   let showing = null;
   setInterval(async () => {
-    if (showing) return;
+    if (showing || cardsOpen) return;
     let list = [];
     try { list = await api("wallet.requests", { page: here }); } catch (_) { return; }
     const r = list[0];
-    if (!r) return;
+    if (!r || showing || cardsOpen) return;
     showing = r.id;
     try {
       let pv;
@@ -1353,6 +1394,15 @@
     finally { showing = null; }
   }, 1500);
 
+  // The frame holds this app's page only: the browser refuses to load any other address in it (a link, a script setting
+  // location), so nothing else is ever answered as this app. The app may still reload itself. (In a browser on
+  // http://[::1] it is held to this arcade's own pages: such a rule can't name an IPv6 address.)
+  const only = document.createElement("meta");
+  only.httpEquiv = "Content-Security-Policy"; only.content = `frame-src ${new URL(frame).hostname.startsWith("[") ? "'self'" : frame}`;
+  document.head.append(only);
+  document.addEventListener("securitypolicyviolation", (e) => {
+    if (e.effectiveDirective === "frame-src") toast(`${appName} tried to open another page in its window. Close the window and open the app again.`);
+  }, { once: true });
   // The page with its pass for the page API (asked for with its key; "?pass=" also makes a new address, so a copy
   // cached before passes isn't used), and the place
   // to open it at when the window was asked for one (`at`: a plain #/ route, as Arcade Git's #/@owner/name).

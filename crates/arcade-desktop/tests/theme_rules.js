@@ -15,4 +15,8 @@ for (const css of [".clock{padding:2px 8px}", ".clock{padding:2em}", ".bar{box-s
 for (const css of [".clock{padding:calc(64px + 64px)}", ".clock{padding:max(1px,2px)}", ".bar{box-shadow:0 clamp(1px,2px,3px) #000}", ".bar{margin:var(--x)}", ".bar{padding:env(x)}",
   ".clock{font-size:1.5em}", ".clock{font-size:xxx-large}", ".clock{font-size:larger}", ".clock{padding:4em}", ".win{outline:9px solid #000;outline-offset:-9px}",
   ".clock{padding:CALC(64px + 64px)}", ".bar{background:image(#000)}"]) assert(!ok(css), css);
+// Quotes, brackets and comments the checker and a browser could read differently are refused; a font's quoted name isn't.
+for (const css of ['.bar{font-family:"Segoe UI",\'Noto Sans\',sans-serif}', '.bar{background:url("data:image/png;base64,AAAA") #fff}', ".bar{background:linear-gradient(rgba(0,0,0,.5),\n#fff)}"]) assert(ok(css), css);
+for (const css of ['.clock{color:"red}', '.clock{font-family:"a\n;b"}', ".clock{font-family:'a}", '.clock{color:"red"}', '.clock{background:url("data:image/png;base64,AAAA)}', ".clock{background:url(data:image/png;base64,AAAA')}",
+  ".clock{color:rgb(0,0,0}", ".clock{color:red)}", ".clock{color:[red}", ".clock{color:red //**/*}", ".clock{padding:1px */ 2px}"]) assert(!ok(css), css);
 console.log(`ok: ${files.length} shipped themes`);
