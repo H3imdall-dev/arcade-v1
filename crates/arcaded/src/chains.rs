@@ -719,7 +719,7 @@ pub fn queue_first(node: &Node, key: &str) -> Result<Value, String> {
 /// chain is catching up: other chains wait for those.
 pub fn start_now(node: &Arc<Node>, key: &str) -> Result<Value, String> {
     let key = queued_key(key);
-    let _g = QLOCK.lock().unwrap();
+    let held = QLOCK.lock().unwrap();
     let mut q = queue(node);
     if !q.iter().any(|e| e["key"] == key.as_str()) {
         return Err(format!("{key} isn't waiting in the queue"));
@@ -743,6 +743,7 @@ pub fn start_now(node: &Arc<Node>, key: &str) -> Result<Value, String> {
     let paused: Vec<&str> = busy.iter().map(|p| p.key).collect();
     let e = take_for_now(&mut q, &key, &paused, arcade_app::now())?;
     save_queue(node, &q);
+    drop(held); // starting may ask a Core on this computer, which takes a while
     for p in &busy {
         let _ = node.app.event("chains", &format!("paused {} to start {key} now; it continues after it", p.name));
     }

@@ -229,7 +229,12 @@ pub fn run(node: Arc<Node>) {
                 }
             }
             match syncer.sync_blocks(&mut peer, 2000, 250) {
-                Ok(pr) => new += pr.blocks,
+                Ok(pr) => {
+                    new += pr.blocks;
+                    if pr.blocks > 0 {
+                        crate::peerbook::delivered(&node, p.net, &peer.addr.to_string());
+                    }
+                }
                 Err(e) => {
                     set_state(&node, format!("blocks: {e}"));
                     break;
