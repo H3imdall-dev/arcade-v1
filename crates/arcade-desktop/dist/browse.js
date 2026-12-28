@@ -240,24 +240,29 @@
   }
 
   // ---------- the menu: history, bookmarks, homepage, share, new tabs ----------
-  function paintMenu() {
-    const m = $("b-menu-box");
-    const item = (label, fn, disabled) => h("button", { class: "b-menu-item", disabled: !!disabled, onclick: () => { m.hidden = true; fn(); } }, label);
+  // The menu's items, as [label, run, disabled, kind]: kind "page" (one of the browser's own pages), "new" (a new tab) or
+  // "here" (about the page shown). The browser layout (rs.js) lists the pages and the "here" ones in its own ≡ menu.
+  function menuList() {
     const here = cur && !PAGES.has(cur) && cur !== "home";
     const hp = homepage();
-    m.replaceChildren(
-      item("What you can type (the guide)", () => go("guide")),
-      item("History", () => go("history")),
-      item("Bookmarks", () => go("bookmarks")),
-      item("Site permissions", () => go("permissions")),
-      item("Saved games and sites", () => go("saves")),
-      item(`Home curator: ${curator() || "none"}`, () => go("curator")),
-      item("New tab", () => newTab(false)),
-      item("New private tab (no history)", () => newTab(true)),
-      item("Share this page", share, !here),
-      item("Report this page (mark it sensitive)", report, !here || !shownPath || !pageSite),
-      item(hp && hp === cur ? "This page is the homepage" : "Make this page the homepage", () => { try { localStorage.setItem(HOMEPAGE, cur); } catch { /* private */ } }, !here || hp === cur),
-      item("Use the built-in Home as homepage", () => { try { localStorage.removeItem(HOMEPAGE); } catch { /* private */ } }, !hp));
+    return [
+      ["What you can type (the guide)", () => go("guide"), false, "page", "guide"],
+      ["History", () => go("history"), false, "page", "history"],
+      ["Bookmarks", () => go("bookmarks"), false, "page", "bookmarks"],
+      ["Site permissions", () => go("permissions"), false, "page", "permissions"],
+      ["Saved games and sites", () => go("saves"), false, "page", "saves"],
+      [`Home curator: ${curator() || "none"}`, () => go("curator"), false, "page", "curator"],
+      ["New tab", () => newTab(false), false, "new"],
+      ["New private tab (no history)", () => newTab(true), false, "new"],
+      ["Share this page", share, !here, "here"],
+      ["Report this page (mark it sensitive)", report, !here || !shownPath || !pageSite, "here"],
+      [hp && hp === cur ? "This page is the homepage" : "Make this page the homepage", () => { try { localStorage.setItem(HOMEPAGE, cur); } catch { /* private */ } }, !here || hp === cur, "here"],
+      ["Use the built-in Home as homepage", () => { try { localStorage.removeItem(HOMEPAGE); } catch { /* private */ } }, !hp, "here"],
+    ];
+  }
+  function paintMenu() {
+    const m = $("b-menu-box");
+    m.replaceChildren(...menuList().map(([label, fn, disabled]) => h("button", { class: "b-menu-item", disabled: !!disabled, onclick: () => { m.hidden = true; fn(); } }, label)));
   }
   // Report: this arcade marks the page shown sensitive (screening.mark by its sha256: covered behind click-to-show here,
   // and other arcades are told), the same as the Explorer's screening mark. Nothing is blocked. What is marked is the
@@ -1529,5 +1534,6 @@
     return { src: u.href, label: shown(cur) || "Web3 page", sandbox: SANDBOX };
   };
   window.arcadeBrowse = { drawItem, shown, pinned, newTab: (priv, addr, sole) => { build(); newTab(priv, addr, sole); document.querySelector('nav button[data-tab="browse"]')?.click(); },
-    go: (addr) => { document.querySelector('nav button[data-tab="browse"]')?.click(); return go(addr); } };
+    go: (addr) => { document.querySelector('nav button[data-tab="browse"]')?.click(); return go(addr); },
+    menuList: () => ($("b-menu-box") ? menuList() : []) };
 })();

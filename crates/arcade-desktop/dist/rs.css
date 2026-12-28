@@ -27,7 +27,12 @@ html.rs ::-webkit-scrollbar-track { background: transparent; }
 #rs-frame { display: none; }
 html.rs #rs-frame { display: block; position: fixed; left: 0; right: 0; top: 0; z-index: 30; background: var(--panel); border-bottom: 1px solid var(--line); -webkit-user-select: none; user-select: none; }
 #rs-strip { display: flex; align-items: flex-end; height: 40px; padding: 6px 8px 0; gap: 3px; background: var(--bg); }
-#rs-logo { width: 28px; height: 28px; flex: none; align-self: center; margin: 0 8px 0 2px; -webkit-user-drag: none; filter: drop-shadow(0 0 8px #ffc42e33); }
+/* The Arcade icon is the Screens menu (rs.js screensMenu): a start button, the screens open in tabs to its right. */
+#rs-logobtn { display: flex; align-items: center; gap: 1px; flex: none; align-self: center; height: 34px; margin: 0 6px 0 0; padding: 0 4px 0 2px;
+  border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; box-shadow: none; }
+#rs-logobtn:hover, #rs-logobtn:focus-visible { background: var(--panel-2); color: var(--ink); }
+#rs-logo { width: 28px; height: 28px; flex: none; -webkit-user-drag: none; filter: drop-shadow(0 0 8px #ffc42e33); }
+.rs-caret { font-size: 10px; line-height: 1; }
 #rs-tabs { display: flex; gap: 3px; min-width: 0; flex: 0 1 auto; overflow: hidden; }
 .rs-tab { position: relative; display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 6px 0 11px; width: 210px; min-width: 56px; flex: 0 1 auto;
   border-radius: 9px 9px 0 0; color: var(--muted); cursor: default; font-size: 13px; }
@@ -189,7 +194,7 @@ html.rs #rs-start.rs-shown { display: block; overflow: auto; min-width: 0; min-h
 .rs-empty { color: var(--faint); font-size: 13px; text-align: left; }
 
 /* ---- menus, suggestions, toast ---- */
-.rs-pop { position: fixed; z-index: 80; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 14px 44px #000b; padding: 6px; min-width: 250px; max-height: 76vh; overflow: auto; }
+.rs-pop { position: fixed; z-index: 80; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 14px 44px #000b; padding: 6px; min-width: 250px; max-height: calc(100vh - 110px); overflow: auto; }
 .rs-pop button { display: flex; width: 100%; text-align: left; padding: 8px 12px; border-radius: 8px; gap: 10px; align-items: center; background: none; border: 0; color: var(--ink); font: inherit; font-size: 13px; cursor: pointer; }
 .rs-pop button:hover, .rs-pop button.sel { background: var(--panel-2); }
 .rs-pop button:disabled { opacity: .4; cursor: default; background: none; }
@@ -244,8 +249,8 @@ html.rs section#wallet.rs-drawer .wl-tabs button { padding: 8px 10px; white-spac
    an older Mac's webview has no :has().) */
 html.rs.aid-up body > main { z-index: 60; }
 /* A mark on ≡ (something new on a screen with no tab open) and on the Wallet button (a sign request waits). */
-#rs-menubtn, #rs-wallet { position: relative; }
-#rs-menubtn.mark::after, #rs-wallet.mark::after { content: ""; position: absolute; top: 3px; right: 3px; width: 8px; height: 8px; border-radius: 50%; background: var(--rs-red); }
+#rs-menubtn, #rs-wallet, #rs-logobtn { position: relative; }
+#rs-logobtn.mark::after, #rs-wallet.mark::after { content: ""; position: absolute; top: 3px; right: 3px; width: 8px; height: 8px; border-radius: 50%; background: var(--rs-red); }
 html.rs main > section.tab:focus, #rs-start:focus { outline: none; }
 /* A small window, or /ui/ on a phone: the address, the wallet and ≡ stay in reach; the rest is in ≡. */
 @media (max-width: 830px) {
