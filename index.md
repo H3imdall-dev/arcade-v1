@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-240 items, read from Arcade Git up to ARCADE block 24316.
+242 items, read from Arcade Git up to ARCADE block 24474.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
@@ -244,3 +244,5 @@
 | [#238](items/0238.md) | Issue | open | @yourfirstname | 24185 | Core-backed chains: use the Core an operator already runs, with no second download or plain copy |
 | [#239](items/0239.md) | Pull request | merged | @yourfirstname | 24230 | Core-backed chains, part 1: follow the Core an operator already runs, so nothing is downloaded twice |
 | [#240](items/0240.md) | Pull request | open | @the_wizard | 24316 | HDPlay: listings files, for a series too big for its deploy |
+| [#241](items/0241.md) | Pull request | open | @yourfirstname | 24373 | Receive: the faucet section is always there |
+| [#242](items/0242.md) | Pull request | open | @the_wizard | 24418 | Browser layout: ARCADE ID opens inside the wallet panel |
