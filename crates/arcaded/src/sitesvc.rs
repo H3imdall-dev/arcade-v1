@@ -540,11 +540,14 @@ fn send_raw(node: &Node, req: &Value, checked: bool) -> R {
     for i in &tx.inputs {
         let value = match node.chain.coin(p, &i.prevout).map_err(|e| e.to_string())? {
             Some(c) => c.value,
+            // (A waiting reveal passed on unchecked counts too, as in mempoolshare::sort: a chain of reveals from a
+            // browser is taken at once, not one per block.)
             None => pooled
                 .iter()
                 .find(|(_, t)| t.txid == i.prevout.txid)
                 .and_then(|(_, t)| t.outputs.get(i.prevout.vout as usize))
                 .map(|o| o.value)
+                .or_else(|| crate::mempoolshare::passed_tx(node, p, &i.prevout.txid).and_then(|t| t.outputs.get(i.prevout.vout as usize).map(|o| o.value)))
                 .ok_or_else(|| format!("input {}:{} spends a coin this arcade doesn't know (spent, or never existed)", i.prevout.txid.to_hex(), i.prevout.vout))?,
         };
         ins += value;
@@ -1072,5 +1075,24 @@ pub(crate) mod tests {
         assert!(crate::realtime::join_as(&t.node, "page1", "", "lobby", Some(("guest-0a1b2c3d".into(), None))).is_ok());
         assert!(crate::realtime::join_as(&t.node, "page1", "", "lobby", Some((a.clone(), None))).is_err());
         assert!(crate::realtime::cert(&t.node, "nope").is_err());
+    }
+
+    /// A browser sends a commit's reveals one after another, each spending the one before, before any is mined
+    /// (light "send" -> broadcast). Each was refused with "spends a coin this arcade doesn't know" until its
+    /// parent's block, because a reveal is passed on unchecked, not pooled; now the whole chain is taken at once.
+    #[test]
+    fn broadcast_takes_a_chain_of_waiting_reveals() {
+        use crate::mempoolshare::tests::{p2sh_funded, raw_spend};
+        let (t, fund, sh, sig) = p2sh_funded(23);
+        let mut prev = fund;
+        let mut value = 100_023u64;
+        for n in 0..20 {
+            value -= 100;
+            let raw = raw_spend(&prev, &sig, value, &sh, 0);
+            let r = broadcast(&t.node, &json!({"chain": t.p.key, "hex": hex::encode(&raw)}));
+            let tx = Tx::parse_with(&raw, &t.p.format).unwrap();
+            assert_eq!(r.as_ref().map(|v| v["txid"].clone()), Ok(json!(tx.txid.to_hex())), "reveal {n}: {r:?}");
+            prev = tx.txid;
+        }
     }
 }
