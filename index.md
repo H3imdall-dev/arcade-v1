@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-242 items, read from Arcade Git up to ARCADE block 24474.
+243 items, read from Arcade Git up to ARCADE block 24946.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
@@ -246,3 +246,4 @@
 | [#240](items/0240.md) | Pull request | open | @the_wizard | 24316 | HDPlay: listings files, for a series too big for its deploy |
 | [#241](items/0241.md) | Pull request | open | @yourfirstname | 24373 | Receive: the faucet section is always there |
 | [#242](items/0242.md) | Pull request | open | @the_wizard | 24418 | Browser layout: ARCADE ID opens inside the wallet panel |
+| [#243](items/0243.md) | Pull request | open | @yourfirstname | 24847 | Browser layout: the Arcade icon opens the screens, ≡ has no menu inside it |
