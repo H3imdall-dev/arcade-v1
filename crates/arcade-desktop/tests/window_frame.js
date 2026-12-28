@@ -3,7 +3,7 @@
 const fs = require("fs"), path = require("path"), vm = require("vm"), assert = require("assert");
 const read = (f) => fs.readFileSync(path.join(__dirname, "..", "dist", f), "utf8");
 const cut = (s, from, to) => { const a = s.indexOf(from), b = s.indexOf(to, a); assert(a >= 0 && b > a, from); return s.slice(a, b + to.length); };
-const classes = (...on) => { const s = new Set(on); return { contains: (c) => s.has(c), add: (c) => s.add(c), remove: (c) => s.delete(c) }; };
+const classes = (...on) => { const s = new Set(on); return { contains: (c) => s.has(c), add: (c) => s.add(c), remove: (c) => s.delete(c), toggle: (c, on = !s.has(c)) => (on ? s.add(c) : s.delete(c), on) }; };
 const press = (over) => { const e = { key: "Tab", code: "Tab", ctrlKey: true, shiftKey: false, defaultPrevented: false, preventDefault() { e.defaultPrevented = true; }, ...over }; return e; };
 // What each engine sends for Shift+Tab, by its key or only by its code.
 const BACK = [{ shiftKey: true }, { shiftKey: true, key: "Unidentified" }];
@@ -27,14 +27,29 @@ const BACK = [{ shiftKey: true }, { shiftKey: true, key: "Unidentified" }];
   for (const b of BACK) { to = null; box.keys(press(b)); assert.strictEqual(to, 0, "the tab before: " + (b.key || "Tab")); }
   box.keys(press()); assert.strictEqual(to, 2, "the tab after");
 }
-// The ARCADE ID window marks the page while it is open, and the layout goes by that mark.
+// The ARCADE ID window marks the page while it is open, and the layout goes by that mark. In the browser layout it is
+// put on the page itself (a window inside the wallet panel is cut off at the panel's edge in WebKitGTK); clicking
+// ARCADE ID there opens it inside the panel, and a sign request always opens the window.
 {
-  const els = {}, $ = (id) => (els[id] ||= { hidden: true, append() {} }), root = { classList: classes() };
-  const box = { $, document: { documentElement: root }, aidSites() {}, aidCamStop() {}, aidScreenStop() {} };
-  vm.runInNewContext(cut(read("app.js"), "function aidOpen() {", "\n}") + "\n" + cut(read("app.js"), "function aidClose() {", "\n") + ";this.o = aidOpen; this.c = aidClose;", box);
-  box.o(); assert(!$("aid-modal").hidden && root.classList.contains("aid-up"));
-  box.c(); assert($("aid-modal").hidden && !root.classList.contains("aid-up"));
+  const fn = (name, end = "\n}") => cut(read("app.js"), name, end);
+  const code = [fn("const aidRs = ", ";\n"), fn("function aidInPane() {", "\n"), fn("function aidOpen(asWindow) {"), fn("function aidClose() {", "\n"),
+    fn("const aidAsWindow = ", ";\n")].join("\n") + ";this.o = aidOpen; this.c = aidClose; this.w = aidAsWindow;";
+  for (const [layout, asWindow, where, up] of [["classic", false, "wallet", true], ["rs", false, "panel", false], ["rs", true, "body", true]]) {
+    const at = [];
+    const el = (id) => ({ id, hidden: true, classList: classes(...(id === "wallet" && layout === "rs" ? ["rs-drawer"] : [])), append() {}, prepend: () => at.push(id), after: () => at.push("panel"), scrollIntoView() {} });
+    const els = {}, $ = (id) => (els[id] ||= el(id)), root = { classList: classes(...(layout === "rs" ? ["rs"] : [])) };
+    $("w-main").hidden = false;
+    const box = { $, document: { documentElement: root, body: { append: () => at.push("body") }, querySelector: () => ({ after: () => at.push("panel") }) },
+      aidSites() {}, aidCamStop() {}, aidScreenStop() {} };
+    vm.runInNewContext(code, box);
+    box.o(asWindow);
+    assert.deepStrictEqual([at, !$("aid-modal").hidden, root.classList.contains("aid-up"), $("aid-home-h").hidden], [[where], true, up, true], layout + " " + asWindow);
+    assert.strictEqual($("aid-modal").classList.contains("aid-inpane"), where === "panel");
+    assert.strictEqual(box.w(), where === "panel", "a sign request takes it out of the panel");
+    box.c(); assert($("aid-modal").hidden && !root.classList.contains("aid-up") && !$("aid-home-h").hidden);
+  }
   assert(/html\.rs\.aid-up body > main \{ z-index: 60; \}/.test(read("rs.css")));
+  assert(/aid-inpane"\) && typeof aidClose === "function"\) aidClose\(\)/.test(read("rs.js")), "closing the wallet panel closes ARCADE ID in it");
 }
 // A file or a link dropped beside a place that takes it opens nothing; such a place is left alone.
 {
