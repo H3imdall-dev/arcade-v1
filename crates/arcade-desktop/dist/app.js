@@ -2066,12 +2066,20 @@ async function aidSites() {
 // A digiid:// code is answered with the DigiByte key unless the person picks another (Digi-ID sites check a DigiByte
 // signature: id.answer's default). The default coin is for this arcade's own codes (arcadesign://, arcadelink://),
 // which name their keys themselves; it is never put in this picker.
+// In the browser layout (rs.js) the wallet is a narrow panel on the right, and a window over the page from inside it
+// is cut off at the panel's edge. There ARCADE ID opens inside the panel instead, under the balance, at the panel's
+// width, and scrolls with the panel.
+function aidInPane() { return $("wallet").classList.contains("rs-drawer") && !$("w-main").hidden; }
 function aidOpen() {
+  const m = $("aid-modal"), pane = aidInPane();
   $("aid-slot").append($("aid-panel"));
-  $("aid-modal").hidden = false; document.documentElement.classList.add("aid-up"); aidSites();
+  m.classList.toggle("aid-inpane", pane);
+  if (pane) document.querySelector("#w-main .wl-hero").after(m); else $("wallet").prepend(m);
+  m.hidden = false; if (!pane) document.documentElement.classList.add("aid-up"); aidSites();
+  if (pane) m.scrollIntoView({ block: "nearest" });
 }
 function aidClose() { aidCamStop(); aidScreenStop(); $("aid-home").append($("aid-panel")); $("aid-modal").hidden = true; document.documentElement.classList.remove("aid-up"); }
-$("w-aid-open").addEventListener("click", () => { askNotePermission(); aidOpen(); });
+$("w-aid-open").addEventListener("click", () => { askNotePermission(); if (!$("aid-modal").hidden) aidClose(); else aidOpen(); });
 $("aid-close").addEventListener("click", aidClose);
 $("aid-modal").addEventListener("click", (e) => { if (e.target === $("aid-modal")) aidClose(); });
 setInterval(aidPending, 3000);
