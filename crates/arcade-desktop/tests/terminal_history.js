@@ -53,4 +53,14 @@ assert.deepStrictEqual(old.hist(), ["status", "walet.import " + hex, "tx.status 
 old.table(CMDS);
 assert.deepStrictEqual(old.hist(), ["status", "tx.status txid=" + hex]);
 assert(/\n  cleanHist\(\);\n/.test(js) && /BY = new Map\(CMDS\.map[^\n]+\n    cleanHist\(\);/.test(js), "at both times");
+// One secretLine, secretline.js's: another of that name in the Terminal would hide it, and phrases would be kept.
+assert(!/(function|const|let|var)\s+secretLine\b/.test(js), "the Terminal has no secretLine of its own");
+
+// The docked box is private while the line holds a phrase or a key, whatever it was typed after; not at ordinary words.
+{
+  const box = { CMDS };
+  vm.runInNewContext(words + "\nconst BY = new Map(CMDS.map((c) => [c.method, c]));\n" + cut(js, "  const SECRET_WORDS = ", "\n") + cut(js, "  function takesSecret(l) {", "\n  }\n") + "this.takes = takesSecret;", box);
+  for (const l of [p12.join(" "), "walet.import " + p12.join(" "), wif, "wallet.import ", "view fill #x hello"]) assert(box.takes(l), "private: " + l.slice(0, 12));
+  for (const l of ["", "status", "view", "wallet.send to=@frog", list[900], "tx.status txid=" + hex]) assert(!box.takes(l), "not private: " + l);
+}
 console.log("terminal history: ok");

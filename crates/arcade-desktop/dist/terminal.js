@@ -548,13 +548,13 @@
     showHint();
   }
   // The Terminal's box is a private one (common.js puts other pages away): any line may take recovery words or a key.
-  // Docked, it is marked by the line typed: private while that is one that does.
-  function secretLine(l) {
+  // Docked, it is marked by the line typed: private while that is one that does, or holds them already.
+  function takesSecret(l) {
     const w = l.trim().split(/\s+/), c = BY.get(w[0]);
-    return SECRET_WORDS.test(l) || !!(c && (c.schema || []).some((p) => p.secret)) || (/^(view|open)$/.test(w[0]) && w[1] === "fill");
+    return SECRET_WORDS.test(l) || !!(c && (c.schema || []).some((p) => p.secret)) || (/^(view|open)$/.test(w[0]) && w[1] === "fill") || secretLine(l, true);
   }
   function showHint() {
-    inp.toggleAttribute("data-private", !pane || secretLine(inp.value));
+    inp.toggleAttribute("data-private", !pane || takesSecret(inp.value));
     if (asking) { hint.textContent = "yes runs it; anything else stops"; return; }
     let w; try { w = tokenize(inp.value); } catch { w = []; }
     const c = w[0] && BY.get(w[0]);

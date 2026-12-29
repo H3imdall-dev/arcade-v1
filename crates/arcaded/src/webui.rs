@@ -159,6 +159,7 @@ mod tests {
         assert!(js.contains("(c.confirm === \"secret\" || (c.schema || []).some((p) => p.secret))) || SECRET_WORDS.test(line)) return false;"), "secrets never kept in the history");
         // Recovery words and private keys neither, whatever they were typed after (tests/terminal_history.js).
         assert!(js.contains("return !secretLine(line,") && js.contains("if (!mayKeep(line)) return;"));
+        assert!(!js.contains("function secretLine"), "the Terminal has none of its own, which would hide secretline.js's");
         let (words, term) = (html.find("<script src=\"secretline.js\">").expect("secretline.js is loaded"), html.find("<script src=\"terminal.js\">").unwrap());
         assert!(words < term && file("secretline.js").is_some(), "before the Terminal");
         assert!(js.contains("for (const p of schema) if (p.coin &&"), "coin amounts only where the schema says the chain's coin");
