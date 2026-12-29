@@ -22,6 +22,14 @@
 //! proof-of-work height, until its stake checks are on): there the answer is 0, and money paths
 //! refuse the chain.
 //!
+//! On the chains of [`ChainParams::confirms_by_usual_work`] (Dogecoin, Litecoin, Bitcoin, Bellscoin,
+//! Luckycoin, Junkcoin, Shibacoin, Flopcoin) confirmations are counted by work: the work from the payment's
+//! block to the tip, in blocks of the chain's usual work. That is the average of the [`NEAR`] blocks right
+//! under the payment's, or of the reference stretch where that is more, a block with [`USUAL`] of it counting
+//! as whole (difficulties drift). Never more than the depth, and the plain depth once [`SETTLED`] usual
+//! blocks' work lies on it. In the chain's ordinary blocks that is the depth; after a sharp fall in
+//! difficulty a payment waits for a few more.
+//!
 //! A staked chain past its last proof-of-work height ([`ChainParams::staked_from`]: Kotia)
 //! counts staked blocks whose stake was checked here as they connected (crate::stake) instead:
 //! the plain depth when every block from the payment's up to the tip was checked, 0 if any one
@@ -39,6 +47,14 @@ pub const REFERENCE_DEPTH: u32 = UNDO_DEPTH;
 pub const REFERENCE_SPAN: u32 = 1000;
 /// A block confirms with 1/PROVEN_SHARE of the reference's average proven work per block.
 pub const PROVEN_SHARE: u64 = 2;
+/// Blocks right under a payment's own whose work says what a block costs then.
+pub const NEAR: u32 = 100;
+/// The part of the usual work that is a whole block still (numerator, denominator). On a chain that sets its difficulty
+/// anew every block, ordinary blocks are often a quarter easier than the usual one; one of half its work is not whole.
+pub const USUAL: (u64, u64) = (3, 5);
+/// This many usual blocks' work on a payment settles it: the plain depth from there on (a chain that lost most of its
+/// miners for good still shows its old payments as deep as they are).
+pub const SETTLED: u64 = 100;
 /// On a staked chain: checked blocks from the tip down that settle every payment under them.
 pub const STAKE_RUN: u32 = UNDO_DEPTH;
 
@@ -54,6 +70,9 @@ pub struct MoneyDepth<'a> {
     /// many blocks from the tip down were found checked so far (Err: that many, then one that
     /// wasn't).
     stake: Option<(bool, std::cell::Cell<std::result::Result<u32, u32>>)>,
+    /// Counted in blocks of the chain's usual work: the reference stretch's work and its length in blocks (none on a
+    /// chain no longer than that is deep: the blocks near a payment say it alone).
+    usual: Option<Option<(U256, u32)>>,
 }
 
 impl ChainDb {
@@ -66,12 +85,18 @@ impl ChainDb {
     /// under the tip (all of a chain no higher than `depth`).
     pub fn money_depth_with<'a>(&'a self, params: &'a ChainParams, depth: u32, span: u32) -> Result<MoneyDepth<'a>> {
         let c = params.chain_no;
-        let mut m = MoneyDepth { db: self, params, tip: None, reference: None, stake: None };
+        let mut m = MoneyDepth { db: self, params, tip: None, reference: None, stake: None, usual: None };
         let Some(tip) = self.tip(c)? else { return Ok(m) };
         let Some(tip_work) = self.work_at(c, tip.height)? else { return Ok(m) };
         m.tip = Some((tip.height, tip_work));
         if params.staked_from().is_some_and(|f| tip.height >= f) {
             m.stake = Some((self.stake_on(params)?, std::cell::Cell::new(Ok(0))));
+            return Ok(m);
+        }
+        if params.confirms_by_usual_work() {
+            let top = tip.height.saturating_sub(depth);
+            let from = (top + 1).saturating_sub(span.max(1)).max(1);
+            m.usual = Some(if top >= from { self.work_in(c, from, top)?.map(|w| (w, top - from + 1)) } else { None });
             return Ok(m);
         }
         if !params.confirms_by_proven_work() {
@@ -86,6 +111,12 @@ impl ChainDb {
             }
         }
         Ok(m)
+    }
+
+    /// Work of the connected blocks `from` to `to`.
+    fn work_in(&self, c: u16, from: u32, to: u32) -> Result<Option<U256>> {
+        let low = if from == 0 { Some(U256::ZERO) } else { self.work_at(c, from - 1)? };
+        Ok(low.zip(self.work_at(c, to)?).and_then(|(l, h)| h.checked_sub(l)))
     }
 
     /// Total work up to the connected block at `height`.
@@ -160,6 +191,9 @@ impl MoneyDepth<'_> {
             let run = self.checked_run(plain);
             return if run >= plain || run >= STAKE_RUN { plain } else { 0 };
         }
+        if let Some(old) = self.usual {
+            return self.by_usual_work(height, plain, tip_work, old).unwrap_or(0);
+        }
         let Some((ref_work, ref_n)) = self.reference else { return plain };
         if ref_work.is_zero() {
             return 0;
@@ -177,5 +211,22 @@ impl MoneyDepth<'_> {
         } else {
             n.0[0] as u32
         }
+    }
+
+    /// [`MoneyDepth::at`] in blocks of the chain's usual work; None when the headers can't be read.
+    fn by_usual_work(&self, height: u32, plain: u32, tip_work: U256, old: Option<(U256, u32)>) -> Option<u32> {
+        let c = self.params.chain_no;
+        let work = |from: u32, to: u32| self.db.work_in(c, from, to).ok().flatten();
+        let low = if height == 0 { U256::ZERO } else { self.db.work_at(c, height - 1).ok().flatten()? };
+        let above = tip_work.checked_sub(low)?;
+        let first = height.saturating_sub(NEAR).max(1);
+        let near = if first < height { Some((work(first, height - 1)?, height - first)) } else { None };
+        let mut blocks = U256([plain as u64, 0, 0, 0]);
+        for (usual, n) in [near, old].into_iter().flatten().filter(|(w, _)| !w.is_zero()) {
+            // above / (usual / n * USUAL), in whole blocks.
+            let share = usual.mul_u64(USUAL.0).unwrap_or(U256::MAX);
+            blocks = blocks.min(above.mul_u64(USUAL.1 * n as u64).unwrap_or(U256::MAX).div(share));
+        }
+        Some(if blocks >= U256([SETTLED, 0, 0, 0]) { plain } else { blocks.0[0] as u32 })
     }
 }

@@ -177,6 +177,26 @@ fn with_time(v: &Value, t: u64) -> Value {
     v
 }
 
+/// The row of the transaction `txid` in `table` ("post" or "act") held for chain `p`, and its key (its place on the chain:
+/// height, then place in the block). The last one, where it is held at two (its block was replaced).
+pub fn find(node: &Node, p: &'static ChainParams, table: &'static str, txid: &str) -> Option<(Vec<u8>, Value)> {
+    refresh(node, p, table);
+    let s = st().lock().unwrap();
+    s.get(&(p.chain_no, table))?.rows.iter().rev().find(|(_, (v, _))| v["txid"] == txid).map(|(k, (v, t))| (k.clone(), with_time(v, *t)))
+}
+
+/// Whether a lender's row is where its key says: a post, act or candidate is keyed by its height (never 0) and its place
+/// in the block, and a post carries both, which must be the same. Another row is left out: nobody could be asked about it.
+fn placed(table: &str, key: &[u8], v: &Value) -> bool {
+    if !matches!(table, "post" | "act" | "cand") {
+        return true;
+    }
+    let Ok(at) = <[u8; 8]>::try_from(key) else { return false };
+    let at = u64::from_be_bytes(at);
+    let says = |k: &str, n: u64| v[k].as_u64() == Some(n) || table != "post" && v[k].is_null();
+    at >> 32 > 0 && says("h", at >> 32) && says("p", at & 0xffff_ffff)
+}
+
 /// Ask lenders for what's new in `table` of `p`, unless held rows are fresh or another read is at it.
 fn refresh(node: &Node, p: &'static ChainParams, table: &'static str) {
     let whole;
@@ -211,7 +231,7 @@ fn refresh(node: &Node, p: &'static ChainParams, table: &'static str) {
         };
         let rows = v["rows"].as_array().cloned().unwrap_or_default();
         for r in &rows {
-            let Some(k) = r["k"].as_str().and_then(|k| hex::decode(k).ok()) else { continue };
+            let Some(k) = r["k"].as_str().and_then(|k| hex::decode(k).ok()).filter(|k| placed(table, k, &r["v"])) else { continue };
             got.push((k, r["v"].clone(), r["t"].as_u64().unwrap_or(0)));
         }
         after = got.last().map(|g| g.0.clone()).or(after);
@@ -242,6 +262,24 @@ fn refresh(node: &Node, p: &'static ChainParams, table: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lender's post is held only where it says it is, by its key: at no height, at height 0 or at another one it
+    /// isn't, as no other arcade could be asked about it.
+    #[test]
+    fn a_lent_row_is_held_only_at_its_own_place() {
+        let key = |h: u32, p: u32| [h.to_be_bytes(), p.to_be_bytes()].concat();
+        assert!(placed("post", &key(7, 2), &json!({"txid": "aa", "h": 7, "p": 2})));
+        assert!(placed("post", &key(7, 0), &json!({"txid": "aa", "h": 7, "p": 0})));
+        for v in [json!({"h": 0, "p": 0}), json!({"txid": "aa"}), json!({"h": "7", "p": 2}), json!({"h": 7}), json!({"h": 8, "p": 2}), json!({"h": 7, "p": 3})] {
+            assert!(!placed("post", &key(7, 2), &v), "{v}");
+        }
+        assert!(!placed("post", &key(0, 0), &json!({"h": 0, "p": 0})));
+        assert!(!placed("post", &key(0, 1), &json!({"h": 0, "p": 1})));
+        assert!(!placed("post", b"short", &json!({"h": 7, "p": 2})));
+        // An act carries no place of its own: its key is it.
+        assert!(placed("act", &key(7, 2), &json!({"txid": "aa", "kind": 1})) && !placed("act", &key(0, 2), &json!({"txid": "aa"})));
+        assert!(placed("tag", b"alice", &json!({"a": "x"})));
+    }
 
     #[test]
     fn lent_tags_by_name_and_by_key_on_their_own_chain() {

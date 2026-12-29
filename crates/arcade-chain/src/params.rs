@@ -269,6 +269,13 @@ impl ChainParams {
         !arcade && ((!self.max_easier && self.digishield_from.is_none()) || !matches!(self.pow, PowRule::Single(_)))
     }
 
+    /// Whether confirmations for money are counted here in blocks of the chain's usual work
+    /// (arcade_chaindb::proven). Not on a test chain that has blocks of the least difficulty by its
+    /// own rules, nor where [`Self::confirms_by_proven_work`] holds.
+    pub fn confirms_by_usual_work(&self) -> bool {
+        self.max_easier && self.digishield_from.is_none() && !self.min_difficulty_blocks && !self.confirms_by_proven_work()
+    }
+
     /// The height from which every block is staked, not mined (Kotia after its last
     /// proof-of-work height). There a block's stake is checked as it connects
     /// (arcade_chaindb::stake: kernel, retarget, block signature, times), and confirmations

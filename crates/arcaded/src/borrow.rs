@@ -981,15 +981,28 @@ fn lender_host_list(node: &Node, p: &ChainParams, ls: &[String]) -> Vec<(String,
     found.into_iter().map(|(l, id, host)| (l, id.and_then(|i| of_node.get(&i).cloned()).unwrap_or(host))).collect()
 }
 
+/// The host arcade `id` counts as when several are asked the same thing, by the rule lenders are counted by
+/// ([`lender_host_list`]): where its link comes from, or where it is dialled, as a [`bucket`]; one linked through a relay
+/// is [`RELAYED`]. None when it has no address (or a name nobody can look up).
+pub(crate) fn arcade_host(node: &Node, id: &str) -> Option<String> {
+    if crate::relaysvc::relay_of(id).is_some() {
+        return Some(RELAYED.into());
+    }
+    let link = node.links.lock().unwrap().values().find(|l| l.node_id == id).map(|l| l.addr.clone()).filter(|a| !a.is_empty());
+    let link = link.map(|a| crate::udpsvc::far_end(id).map_or(a, |x| x.to_string()));
+    let at = link.or_else(|| node.offers.lock().unwrap().get(id).map(|o| o.addr.clone()))?;
+    bucket(&at)
+}
+
 /// The host of every lender reached only through a relay.
-const RELAYED: &str = "relayed";
+pub(crate) const RELAYED: &str = "relayed";
 
 /// Relayed lenders asked when blocks are compared.
 const RELAYED_ASK: usize = 3;
 
 /// How many hosts a set of them counts as. Relayed ones count (as one) only where nobody is reached directly: beside a
 /// direct lender they may be that one's own, so they add nothing to what it says. What they say against it is heard.
-fn voices<'a>(hosts: impl Iterator<Item = &'a str>) -> usize {
+pub(crate) fn voices<'a>(hosts: impl Iterator<Item = &'a str>) -> usize {
     let hosts: BTreeSet<&str> = hosts.collect();
     hosts.len() - usize::from(hosts.len() > 1 && hosts.contains(RELAYED))
 }
@@ -2059,9 +2072,48 @@ pub enum Backing {
     Disputed,
 }
 
-/// What stands behind the coin `op` here (None: no such coin).
+/// What stands behind the coin `op` here (None: no such coin): the wallet's own coin as kept, else one read from a
+/// lender's address index.
 pub fn backing(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<Backing> {
-    coin(node, p, op).map(|c| backing_of(&c))
+    match coin(node, p, op) {
+        Some(c) => Some(backing_of(&c)),
+        None => checked_here(node, p, op).map(|c| if c.4 { Backing::OneWord } else { Backing::Settled }),
+    }
+}
+
+/// [`backing`] as lists of coins say it: "one_word" (one arcade alone says its block is on the chain), "disputed", or null.
+pub(crate) fn backing_name(node: &Node, p: &ChainParams, op: &OutPoint) -> Value {
+    json!(match backing(node, p, op) {
+        Some(Backing::OneWord) => Some("one_word"),
+        Some(Backing::Disputed) => Some("disputed"),
+        Some(Backing::Settled) | None => None,
+    })
+}
+
+/// Whether lenders name different blocks for the coin `op`: it isn't spent, listed for a site or signed for on its own
+/// until enough of them agree (a person may still pick it).
+pub fn disputed(node: &Node, p: &ChainParams, op: &OutPoint) -> bool {
+    backing(node, p, op) == Some(Backing::Disputed)
+}
+
+/// The caution of a send for how its coins are backed: yellow where one arcade's word is all there is, red for a coin
+/// lenders disagree about (picked by hand). A coin that isn't there makes the send fail; it costs nothing.
+fn backing_word(node: &Node, p: &ChainParams, spent: &[OutPoint]) -> Option<Value> {
+    use crate::shares::{caution, Trust};
+    let has = |b: Backing| spent.iter().any(|op| backing(node, p, op) == Some(b));
+    if has(Backing::Disputed) {
+        return Some(caution(Trust::Red, "The arcades this chain is borrowed from disagree about a coin this spends. If it isn't there, the send isn't taken and nothing is lost."));
+    }
+    has(Backing::OneWord).then(|| caution(Trust::Yellow, "Only one arcade vouches for an old coin this spends. If it isn't there, the send isn't taken and nothing is lost."))
+}
+
+/// [`spendable`] without the coins lenders disagree about, and how many those are.
+fn undisputed(node: &Node, p: &ChainParams, script: &[u8]) -> (Vec<Utxo>, usize) {
+    let mut coins = spendable(node, p, script);
+    let all = coins.len();
+    coins.retain(|u| !disputed(node, p, &u.outpoint));
+    let left_out = all - coins.len();
+    (coins, left_out)
 }
 
 fn backing_of(row: &Value) -> Backing {
@@ -2515,6 +2567,12 @@ pub(crate) fn push_for_test(p: &ChainParams, script: &[u8], raw: &[u8]) {
     let mut f = Frame::new(json!({"t": "cr", "op": "tx", "net": p.net}));
     f.blob = raw.to_vec();
     on_push("test", &f);
+}
+
+/// Tests: a coin of this wallet's as kept here (its row).
+#[cfg(test)]
+pub(crate) fn put_row_for_test(node: &Node, key: &str, op: &OutPoint, row: &Value) {
+    node.app.store.write(|w| w.put(arcade_app::META, &k_c(key, op), row.to_string().as_bytes())).unwrap();
 }
 
 #[cfg(test)]
@@ -3486,7 +3544,9 @@ pub fn coins(node: &Node, key: &str) -> R {
                                // Rows kept before SegWit outputs had a name: name them from the script.
                                "address": if c["a"].is_null() { json!(c["s"].as_str().and_then(|s| hex::decode(s).ok()).and_then(|s| arcade_ledger::address::wallet_address_of(&s, p))) } else { c["a"].clone() },
                                "height": c["h"], "coinbase": c["cb"],
-                               "spent_by": c["sp"], "spent_at": c["sh"], "from": c["src"], "spending": spent.contains(&op)}))
+                               "spent_by": c["sp"], "spent_at": c["sh"], "from": c["src"], "spending": spent.contains(&op),
+                               // How the block it is in is backed: "one_word" (one arcade alone), "disputed", or null.
+                               "backing": match backing_of(&c) { Backing::Settled => None, Backing::OneWord => Some("one_word"), Backing::Disputed => Some("disputed") }}))
         .collect();
     let unconfirmed: Vec<Value> = ST.pool.lock().unwrap().get(p.key).map(|m| m.iter().map(|(id, v)| json!({"txid": id.to_hex(), "seen": v.1, "size": v.0.len()})).collect()).unwrap_or_default();
     let w = watched(node, p);
@@ -3531,7 +3591,17 @@ pub fn send_picked(node: &Node, key: &str, to: &str, amount: u64, from: Option<&
     }
     let to_script = crate::coinsend::pay_script(p, to)?;
     // This wallet's own addresses, any kind (picked by `from`, else the slot with the most).
-    let own = crate::coinsend::own_spend(node, p, from, kind, all_kinds, |sc| Ok(spendable(node, p, sc)))?;
+    // (Coins lenders disagree about are left out, unless picked by hand.)
+    let left_out = std::cell::Cell::new(0);
+    let usable = |sc: &[u8]| {
+        if !picked.is_empty() {
+            return spendable(node, p, sc);
+        }
+        let (coins, n) = undisputed(node, p, sc);
+        left_out.set(left_out.get() + n);
+        coins
+    };
+    let own = crate::coinsend::own_spend(node, p, from, kind, all_kinds, |sc| Ok(usable(sc)))?;
     let (keys, change, coins, kd, kinds) = match own {
         Some(o) => (o.keys, o.change, o.coins, Some(o.kind), o.kinds),
         None => {
@@ -3544,22 +3614,26 @@ pub fn send_picked(node: &Node, key: &str, to: &str, amount: u64, from: Option<&
             if !["legacy", "p2sh-p2wpkh", "p2wpkh"].iter().any(|k| crate::importsvc::script_for(k, &pk) == pick.script) {
                 return Err("that address is a kind that can't be spent here yet".into());
             }
-            (vec![sk], (pick.address.clone(), pick.script.clone()), spendable(node, p, &pick.script), None, Vec::new())
+            (vec![sk], (pick.address.clone(), pick.script.clone()), usable(&pick.script), None, Vec::new())
         }
     };
     // Coins carrying an inscription stay out (crate::ordsafe), as on a chain kept here.
     let coins = crate::ordsafe::keep_free(node, p, coins);
     let fp = crate::coinsend::fee_policy(p);
     let cc = arcade_wallet::tx::CoinControl { picked: picked.to_vec(), frozen: crate::coinctl::frozen(node, p) };
-    let tx = arcade_wallet::tx::build_send_controlled(p, &[(to_script.as_slice(), amount)], &keys, &coins, &cc, &change.1, fee_rate(node, p), fp.dust, arcade_app::now() as u32)?;
+    let tx = arcade_wallet::tx::build_send_controlled(p, &[(to_script.as_slice(), amount)], &keys, &coins, &cc, &change.1, fee_rate(node, p), fp.dust, arcade_app::now() as u32).map_err(|e| match left_out.get() {
+        0 => e,
+        n => format!("{e} ({n} of this wallet's coins left out: the arcades {} is borrowed from disagree about them for now)", p.name),
+    })?;
     let ins: u64 = tx.inputs.iter().filter_map(|i| coins.iter().find(|c| c.outpoint == i.prevout).map(|c| c.value)).sum();
     let fee = ins.saturating_sub(tx.outputs.iter().map(|o| o.value).sum());
     crate::coinsend::as_quoted(p, to, fee)?;
     let vsize = (tx.encode_legacy().len() * 3 + tx.raw.len()).div_ceil(4);
+    let spends: Vec<OutPoint> = tx.inputs.iter().map(|i| i.prevout).collect();
     let mut out = json!({"txid": tx.txid.to_hex(), "from": change.0, "to": to, "amount": amount, "fee": fee, "size": tx.raw.len(), "vsize": vsize, "sent": false,
                          "kind": kd.map(arcade_wallet::keys::AddrKind::id), "kind_label": kd.map(arcade_wallet::keys::AddrKind::label),
                          "kinds_spent": crate::coinsend::kinds_spent(&tx, &coins, &kinds),
-                         "caution": crate::ordsafe::caution(node, p, &tx.inputs.iter().map(|i| i.prevout).collect::<Vec<arcade_chain::OutPoint>>())});
+                         "caution": crate::shares::worse_caution(crate::ordsafe::caution(node, p, &spends), backing_word(node, p, &spends))});
     if !broadcast {
         return Ok(out);
     }
@@ -4089,8 +4163,8 @@ pub fn state_text(key: &str) -> Option<String> {
 
 /// Coins already checked against their blocks: (chain, coin) -> (value, script, height).
 static CHECKED: LazyLock<Mutex<HashMap<(String, OutPoint), CheckedCoin>>> = LazyLock::new(Default::default);
-/// (value, script, height, the id of the block it was found in)
-type CheckedCoin = (u64, Vec<u8>, u32, Hash256);
+/// (value, script, height, the id of the block it was found in, whether one lender host's word is all that block has)
+type CheckedCoin = (u64, Vec<u8>, u32, Hash256, bool);
 const CHECKED_MAX: usize = 20_000;
 /// New coins one listunspent answer checks at most (each block height fetched and checked once).
 const RPC_MAX_COINS: usize = 500;
@@ -4275,7 +4349,9 @@ fn lender_coins_of(node: &Node, p: &'static ChainParams, addrs: &[String], keep_
     // is left out (one in a block that only just came is there a moment later).
     let heights: Vec<u32> = fresh.iter().map(|c| c.height).collect::<BTreeSet<_>>().into_iter().collect();
     let ids: Vec<(u32, Hash256)> = heights.iter().map(|h| hash_at(node, p, Some(&lender), *h).map(|id| (*h, id))).collect::<Result<_, _>>()?;
-    let ids: HashMap<u32, Hash256> = ids.iter().zip(stand_all(node, p, &ids)).filter(|(_, s)| *s != Stand::No).map(|(x, _)| *x).collect();
+    let stands = stand_all(node, p, &ids);
+    let one_host: HashSet<u32> = ids.iter().zip(&stands).filter(|(_, s)| **s == Stand::OneHost).map(|(x, _)| x.0).collect();
+    let ids: HashMap<u32, Hash256> = ids.iter().zip(stands).filter(|(_, s)| *s != Stand::No).map(|(x, _)| *x).collect();
     let mut blocks: HashMap<u32, Block> = HashMap::new();
     for c in fresh {
         let Some(bh) = ids.get(&c.height).copied() else { continue };
@@ -4299,7 +4375,7 @@ fn lender_coins_of(node: &Node, p: &'static ChainParams, addrs: &[String], keep_
         if m.len() >= CHECKED_MAX {
             m.clear();
         }
-        m.insert((p.key.to_string(), c.op), (o.value, o.script_pubkey.clone(), c.height, ids[&c.height]));
+        m.insert((p.key.to_string(), c.op), (o.value, o.script_pubkey.clone(), c.height, ids[&c.height], one_host.contains(&c.height)));
     }
     let spent = pool_spent(p.key);
     let checked: Vec<(&Found, u32)> = found
@@ -4407,7 +4483,7 @@ pub fn checked_coin(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<(Vec<
         return Some((o.script_pubkey, o.value, 0));
     }
     let (lender, script, value, height) = match checked_here(node, p, op) {
-        Some((value, script, height, _)) => (None, script, value, height),
+        Some((value, script, height, ..)) => (None, script, value, height),
         None => {
             let (addr, a) = call_any(node, p, json!([["getrawtransaction", [op.txid.to_hex(), 1]]])).ok()?;
             let v = r(&a[0]).ok()?.clone();
@@ -4419,14 +4495,15 @@ pub fn checked_coin(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<(Vec<
             let height = match v["blockhash"].as_str().and_then(|s| Hash256::from_hex(s).ok()) {
                 Some(bh) => {
                     let (b, h, _) = fetch_checked(node, p, &bh).ok()?;
-                    if !b.txs.iter().any(|t| t.txid == op.txid) || stand(node, p, h, &bh) == Stand::No {
+                    let st = stand(node, p, h, &bh);
+                    if !b.txs.iter().any(|t| t.txid == op.txid) || st == Stand::No {
                         return None;
                     }
                     let mut m = CHECKED.lock().unwrap();
                     if m.len() >= CHECKED_MAX {
                         m.clear();
                     }
-                    m.insert((p.key.to_string(), *op), (o.value, o.script_pubkey.clone(), h, bh));
+                    m.insert((p.key.to_string(), *op), (o.value, o.script_pubkey.clone(), h, bh, st == Stand::OneHost));
                     h
                 }
                 None => 0,
@@ -4677,6 +4754,29 @@ pub fn tip(node: &Node, key: &str) -> Option<u32> {
     state(node, key).and_then(|s| s["tip"].as_u64()).map(|h| h as u32)
 }
 
+/// [`tip`] of a borrowed chain while it is followed closely: its newest block is under an hour old, or under twenty blocks'
+/// time on a slow chain. None where nothing is followed yet, and where following has stopped or this arcade was away: the
+/// chain is further on by then, and arcades that say so are right.
+pub fn fresh_tip(node: &Node, key: &str) -> Option<u64> {
+    if !is_borrowed(key) {
+        return None;
+    }
+    let st = state(node, key)?;
+    let old = arcade_app::now().saturating_sub(st["tip_time"].as_u64()?);
+    st["tip"].as_u64().filter(|t| *t > 0 && old < (20 * nominal_block_secs(key)).max(3600))
+}
+
+/// What a coin of [`unspent`] in a block rests on. One lenders name different blocks for isn't `safe`.
+fn stands_on(node: &Node, p: &ChainParams, v: &mut Value, op: &OutPoint, height: u32, on_ours: bool) {
+    v["height"] = json!(height);
+    v["checked"] = json!(on_ours);
+    v["from"] = json!(if on_ours { "borrowed (checked blocks)" } else { "lender" });
+    v["backing"] = backing_name(node, p, op);
+    if v["backing"] == "disputed" {
+        v["safe"] = json!(false);
+    }
+}
+
 /// listunspent on a borrowed chain, for the addresses named (a lender's address index answers
 /// for any; nothing is watched, so no addresses means none).
 fn unspent(node: &Node, p: &'static ChainParams, tip: u32, minconf: &Value, maxconf: &Value, addrs: &Value) -> crate::rpc::RpcResult {
@@ -4702,10 +4802,7 @@ fn unspent(node: &Node, p: &'static ChainParams, tip: u32, minconf: &Value, maxc
                 // checked header chain (below it, that the block is in the best chain is the lender's word).
                 // Unspent status is the lender's word either way.
                 let mut v = row(&c.op, &c.address, &c.script, c.value, conf, true);
-                let on_ours = c.height >= floor && c.height <= tip;
-                v["height"] = json!(c.height);
-                v["checked"] = json!(on_ours);
-                v["from"] = json!(if on_ours { "borrowed (checked blocks)" } else { "lender" });
+                stands_on(node, p, &mut v, &c.op, c.height, c.height >= floor && c.height <= tip);
                 out.push(v);
             }
         }
@@ -5655,7 +5752,7 @@ mod tests {
         // A coin found in a block is known only while that block is ours.
         let op = OutPoint { txid: Hash256([7; 32]), vout: 0 };
         let k = (p.key.to_string(), op);
-        super::CHECKED.lock().unwrap().insert(k.clone(), (5, vec![1], 102, Hash256([3; 32])));
+        super::CHECKED.lock().unwrap().insert(k.clone(), (5, vec![1], 102, Hash256([3; 32]), false));
         assert!(super::checked_here(&t.node, p, &op).is_some());
         assert!(super::disconnect(&t.node, p).unwrap());
         assert!(super::checked_here(&t.node, p, &op).is_none(), "its block was taken back");
@@ -5694,6 +5791,44 @@ mod tests {
         assert_eq!((of(json!(null)), super::backing_of(&json!({"src": "scan"}))), (OneWord, OneWord));
         assert_eq!((of(json!("headers")), of(json!("hosts")), of(json!("split"))), (Settled, Settled, Disputed));
         assert_eq!(super::backing_of(&json!({"src": "block"})), Settled);
+    }
+
+    /// A coin lenders disagree about stays out of a send (unless picked), and one arcade's word alone is said.
+    #[test]
+    fn a_send_minds_how_its_coins_are_backed() {
+        use arcade_chain::{Hash256, OutPoint};
+        let t = crate::sitesvc::tests::setup();
+        let p = super::by_key("bel").unwrap();
+        let script = arcade_ledger::address::p2pkh_script(&[7; 20]);
+        super::put_state_for_test(&t.node, p.key, &json!({"floor": 5_000_000, "tip": 5_000_100}));
+        let put = |n: u8, w: Value| {
+            let op = OutPoint { txid: Hash256([n; 32]), vout: 0 };
+            super::put_row_for_test(&t.node, p.key, &op, &json!({"v": 1_000u64 * n as u64, "s": hex::encode(&script), "h": 1_000, "cb": false, "sp": null, "src": "scan", "w": w}));
+            op
+        };
+        let (two, one, split) = (put(1, json!("hosts")), put(2, json!(null)), put(3, json!("split")));
+        let (coins, left_out) = super::undisputed(&t.node, p, &script);
+        let mut ops: Vec<OutPoint> = coins.iter().map(|u| u.outpoint).collect();
+        ops.sort_by_key(|o| o.txid.0);
+        assert_eq!((ops, left_out), (vec![two, one], 1));
+        assert_eq!(super::spendable(&t.node, p, &script).len(), 3, "it can still be picked");
+        let word = |ops: &[OutPoint]| super::backing_word(&t.node, p, ops).map(|c| c["level"].clone());
+        assert_eq!((word(&[two]), word(&[two, one]), word(&[one, split])), (None, Some(json!("yellow")), Some(json!("red"))));
+        // What a website's list and an RPC program's rows say of them.
+        for (op, name, safe) in [(&two, None, true), (&one, Some("one_word"), true), (&split, Some("disputed"), false)] {
+            let listed = crate::sitesvc::lent_row(&t.node, p, op, 1, 1_000, 7);
+            assert_eq!((listed["backing"].as_str(), listed["confirmations"].as_u64()), (name, Some(7)));
+            let mut row = json!({"safe": true});
+            super::stands_on(&t.node, p, &mut row, op, 1_000, false);
+            assert_eq!((row["backing"].as_str(), row["safe"].as_bool(), row["from"].as_str()), (name, Some(safe), Some("lender")));
+        }
+        // One read from a lender's address index, not kept: as that lender's block stood.
+        let lent = OutPoint { txid: Hash256([4; 32]), vout: 0 };
+        for (one_host, level) in [(true, Some(json!("yellow"))), (false, None)] {
+            super::CHECKED.lock().unwrap().insert((p.key.to_string(), lent), (5, vec![1], 1_000, Hash256([3; 32]), one_host));
+            assert_eq!(word(&[lent]), level);
+        }
+        super::CHECKED.lock().unwrap().remove(&(p.key.to_string(), lent));
     }
 
     /// Lenders behind relays add nothing to what a direct one says, but what they say against it is heard.

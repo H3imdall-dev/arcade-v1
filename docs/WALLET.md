@@ -125,6 +125,18 @@ in `crate::hometag::pay_address`:
 5. no proofs at all: the same key's address where the coin shares the tag chain's coin type under the shared scheme
    (accounts made before the standard scheme); otherwise refused.
 
+Who holds the tag and what they proved are other arcades' answers while the chain they are written on is only borrowed
+here, so more are asked before a payment (`hometag::agreed`, `proof_agreed`): up to five that answer directly, one per
+network (an IPv4 /24 or IPv6 /48), and one that names somebody else stops it ("use their address instead").
+- On a borrowed ARCADE two must say the same, else nothing is sent.
+- On the other borrowed chains tags live on (`hometag::agreed_word`), and for who wrote a tipped post
+  (`feedsvc::author_word`), two that say the same say nothing; fewer let it go with a yellow `caution` on the card.
+- For a bare `@alice` the same is asked of every other borrowed chain tags live on: a holder there makes it "say which".
+- Paid at the same key's address because no proofs are known (5): one that has proofs of theirs, and none of that
+  address, stops it.
+
+An arcade that keeps the chain itself asks nobody.
+
 A standard account has a different key on each coin, so it publishes its wallet-proof set as soon as it can pay for
 it (no profile needed), and payments to its @tag find its real addresses.
 

@@ -1273,6 +1273,83 @@ mod tests {
         assert_eq!(t.node.mesh_outbox.lock().unwrap().len(), 1);
     }
 
+    /// Arcades asked side by side are on different hosts: many ids in one network of addresses are one, and one reached
+    /// through a relay is asked beside them and backs nothing on its own.
+    #[test]
+    fn arcades_asked_side_by_side_are_on_different_hosts() {
+        let t = crate::sitesvc::tests::setup();
+        let (net, now) = (t.p.net, arcade_app::now());
+        let add = |n: u8, addr: &str| {
+            let id = "a5".repeat(31) + &hex::encode([n]); // (Marks of relays are shared: ids no other test uses.)
+            t.node.offers.lock().unwrap().insert(id.clone(), crate::node::Offer { at: now, addr: addr.into(), ..Default::default() });
+            t.node.holds.lock().unwrap().insert(id.clone(), (now, json!({net: {"mode": "full", "h": 100, "ix": ["ledger"]}})));
+            id
+        };
+        for n in 1..=9u8 {
+            add(n, &format!("[2001:db8:5:6::{n}]:8421"));
+        }
+        for n in 11..=19u8 {
+            add(n, &format!("203.0.113.{n}:8421"));
+        }
+        let who = who_to_ask(&t.node, net, "ledger", 3, 0);
+        let mut hosts: Vec<&str> = who.iter().map(|w| w.1.as_str()).collect();
+        hosts.sort();
+        assert_eq!(hosts, ["2001:db8:5::/48", "203.0.113.0/24"]);
+        // By chance: not the same ones every time.
+        let asked: BTreeSet<String> = (0..40).flat_map(|_| who_to_ask(&t.node, net, "ledger", 3, 0)).map(|w| w.0).collect();
+        assert!(asked.len() > 4, "{}", asked.len());
+        let far = add(21, "192.0.2.9:8421");
+        crate::relaysvc::relayed_for_test(&far, &hex::encode([1; 32]));
+        let who = who_to_ask(&t.node, net, "ledger", 3, 0);
+        assert_eq!((who.len(), who[2].1.as_str()), (3, crate::borrow::RELAYED));
+        assert_eq!(who_to_ask(&t.node, net, "ledger", 2, 0).len(), 2);
+        // One far behind what is asked about isn't asked; a height past them all leaves the highest ones.
+        let holders = || vec![("a".to_string(), 5_000), ("b".to_string(), 4_980), ("c".to_string(), 3_500)];
+        assert_eq!(read_as_far(holders(), 0).len(), 3);
+        assert_eq!(read_as_far(holders(), 3_400).len(), 3);
+        assert_eq!(read_as_far(holders(), 4_000), ["a", "b"]);
+        assert_eq!(read_as_far(holders(), u64::MAX), ["a", "b"]);
+    }
+
+    /// On a borrowed chain followed closely, holders are believed up to the tip followed here, and those near it are all
+    /// asked, also about something said to be far above it. Where nothing is followed yet, or following has stopped, they
+    /// are taken as before.
+    #[test]
+    fn holders_of_a_borrowed_chain_are_measured_by_the_tip_followed_here() {
+        // (A chain no other test marks as borrowed.)
+        let (t, p) = (crate::sitesvc::tests::setup(), crate::chains::find("wjk").unwrap());
+        let now = arcade_app::now();
+        let add = |n: u8, h: u64| {
+            let id = hex::encode([n; 32]);
+            t.node.offers.lock().unwrap().insert(id.clone(), crate::node::Offer { at: now, addr: format!("203.0.{n}.9:8421"), ..Default::default() });
+            t.node.holds.lock().unwrap().insert(id.clone(), (now, json!({p.net: {"mode": "full", "h": h, "ix": ["ledger"]}})));
+            id
+        };
+        let asked = |least: u64| who_to_ask(&t.node, p.net, "ledger", 9, least).into_iter().map(|w| w.0).collect::<BTreeSet<_>>();
+        let followed = |tip: u64, age: u64| crate::borrow::put_state_for_test(&t.node, p.key, &json!({"floor": 900, "tip": tip, "tip_time": now - age}));
+        crate::borrow::mark_for_test(p.key, true);
+        // One lender, a block or two ahead of what is followed here: asked, about its newest block too.
+        let one = add(1, 5_002);
+        followed(5_000, 60);
+        assert_eq!((asked(0), asked(5_002)), ([one.clone()].into(), [one.clone()].into()));
+        // Holders further on are counted at that tip.
+        let near: BTreeSet<String> = [one, add(2, 5_000), add(3, 4_999)].into();
+        let all: BTreeSet<String> = near.iter().cloned().chain([add(4, 90_000), add(5, 90_000)]).collect();
+        assert_eq!((asked(0), asked(90_000)), (all.clone(), all));
+        // Nothing followed yet, and a copy that stopped long ago: what the holders say, and a claim newer than the copy is
+        // asked of those that have read it.
+        crate::borrow::put_state_for_test(&t.node, p.key, &json!({}));
+        assert_eq!(asked(90_000).len(), 2);
+        followed(1_000, 5 * 3600);
+        assert_eq!(asked(90_000).len(), 2);
+        t.node.holds.lock().unwrap().retain(|id, _| near.contains(id));
+        let behind = add(6, 3_500);
+        assert_eq!((asked(4_990), asked(0).contains(&behind)), (near.clone(), true));
+        crate::borrow::put_state_for_test(&t.node, p.key, &json!({}));
+        assert_eq!(asked(4_990), near);
+        crate::borrow::mark_for_test(p.key, false);
+    }
+
     #[test]
     fn holders_count_once_per_host() {
         let t = crate::sitesvc::tests::setup();
@@ -1325,15 +1402,19 @@ mod tests {
 
     #[test]
     fn holders_asked_for_money_are_direct_and_one_per_host() {
-        let ids: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
-        let host = |id: &str| match id {
-            "a" | "b" => Some("198.51.100.7".to_string()),
-            "c" => Some("192.0.2.44".to_string()),
-            "d" => Some("203.0.113.9".to_string()),
-            _ => None,
-        };
-        let v = direct_hosts(&ids, |id| id == "d", host);
-        assert_eq!(crate::refill::independent(&v), ["a", "c"], "one per host, none through a relay, none unknown");
+        let t = crate::sitesvc::tests::setup();
+        let (net, now) = (t.p.net, arcade_app::now());
+        let id = |n: u8| "a6".repeat(31) + &hex::encode([n]);
+        for (n, addr) in [(1, "198.51.100.7:8421"), (2, "198.51.100.7:9000"), (3, "192.0.2.44:8421"), (4, "203.0.113.9:8421"), (5, "")] {
+            if !addr.is_empty() {
+                t.node.offers.lock().unwrap().insert(id(n), crate::node::Offer { at: now, addr: addr.into(), ..Default::default() });
+            }
+            t.node.holds.lock().unwrap().insert(id(n), (now, json!({net: {"mode": "full", "h": 100, "ix": ["ledger"]}})));
+        }
+        crate::relaysvc::relayed_for_test(&id(4), &id(1));
+        let mut v = direct(who_to_ask(&t.node, net, "ledger", 5, 0));
+        v.sort();
+        assert!(v == [id(1), id(3)] || v == [id(2), id(3)], "one per host, none through a relay, none unknown: {v:?}");
     }
 
     #[test]
@@ -1536,7 +1617,8 @@ pub fn index_holders(node: &Node, net: &str, ix: &str) -> Vec<(String, u64)> {
         })
         .collect();
     v.sort_by(|a, b| b.1.cmp(&a.1));
-    let own = arcade_chain::params::by_net(net).and_then(|p| node.chain.tip(p.chain_no).ok().flatten()).map(|t| t.height as u64);
+    // (A borrowed chain's headers are followed and checked here: that tip says as much as an own copy's.)
+    let own = arcade_chain::params::by_net(net).and_then(|p| crate::borrow::fresh_tip(node, p.key).or_else(|| node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64)));
     spread_hosts(caught_up(v, own), |id| holder_host(node, id))
 }
 
@@ -1559,7 +1641,7 @@ const TIP_SLACK: u64 = 10;
 /// tokens or inscriptions from them would be wrong. They are asked only when nobody is caught up.
 ///
 /// A height is only what a holder says, so no one holder's word sets the bar: each is capped at
-/// this arcade's own tip of the chain (`own`, plus a little) when it has one, else at the highest
+/// this arcade's own tip of the chain (`own`, plus a little; on a borrowed chain the one followed) when it has one, else at the highest
 /// height a second holder backs. A holder claiming a height far ahead can't push the others out
 /// and be the only one asked (and its claim doesn't put it first either).
 fn caught_up(mut v: Vec<(String, u64)>, own: Option<u64>) -> Vec<(String, u64)> {
@@ -1701,27 +1783,81 @@ pub fn worse_caution(a: Option<Value>, b: Option<Value>) -> Option<Value> {
 }
 
 /// Ask an Explorer question of several holders at once, for an answer one arcade alone
-/// shouldn't decide (which coins carry inscriptions, who wrote a post): up to `most` holders,
-/// no two with the same node id or the same host (crate::refill::independent, as for blocks).
+/// shouldn't decide (which coins carry inscriptions, who wrote a post): up to `most` holders, no two with the same node id
+/// or on one host ([`crate::borrow::arcade_host`]: one network of addresses is one).
 /// Every answer in within `ms`: (answer, node id). The caller compares them.
 pub fn ask_explorer_each(node: &Node, p: &'static ChainParams, ix: &str, cmd: &str, req: &Value, most: usize, ms: u64) -> Vec<(Value, String)> {
+    let said = ask_hosts(node, p, ix, cmd, req, most, ms);
+    // (One reached through a relay counts only where nobody is reached directly: crate::borrow::voices.)
+    let direct = said.iter().any(|x| x.2 != crate::borrow::RELAYED);
+    said.into_iter().filter(|x| !direct || x.2 != crate::borrow::RELAYED).filter_map(|(r, id, _)| r.ok().map(|v| (v, id))).collect()
+}
+
+/// How far behind what is asked about a holder's height may be: heights are announced every few minutes.
+const ASK_LAG: u64 = 30;
+
+/// Of holders (node id, height), those that aren't far behind `least`: never more than the highest of them has, as a
+/// height past them all would leave nobody to ask.
+fn read_as_far(holders: Vec<(String, u64)>, least: u64) -> Vec<String> {
+    let least = least.min(holders.iter().map(|h| h.1).max().unwrap_or(0));
+    holders.into_iter().filter(|h| h.1 + ASK_LAG >= least).map(|h| h.0).collect()
+}
+
+/// Most addresses given as names looked up for one question: each can take a while.
+const NAMES_MOST: usize = 6;
+
+/// The arcades asked one question side by side, of the holders of `ix`: up to `most` on hosts reached directly, linked ones
+/// first and otherwise by chance (an arcade that links here isn't asked every time), and one of those reached through
+/// relays where there are too few. None far behind `least`, a height of the chain. (node id, host).
+fn who_to_ask(node: &Node, net: &str, ix: &str, most: usize, least: u64) -> Vec<(String, String)> {
+    use std::hash::BuildHasher;
+    let chance = std::collections::hash_map::RandomState::new();
+    let mut ids = read_as_far(index_holders(node, net, ix), least);
+    ids.sort_by_cached_key(|id| (!is_linked(node, id), slow_lately(id), chance.hash_one(id)));
+    let (mut picked, mut relayed): (Vec<(String, String)>, Option<(String, String)>) = (Vec::new(), None);
+    let mut names = 0;
+    for id in ids {
+        if picked.len() >= most {
+            break;
+        }
+        if !is_linked(node, &id) && addr_of(node, &id).is_some_and(|a| crate::refill::host_of(&a).parse::<std::net::IpAddr>().is_err()) {
+            names += 1;
+            if names > NAMES_MOST {
+                continue;
+            }
+        }
+        match crate::borrow::arcade_host(node, &id) {
+            Some(h) if h == crate::borrow::RELAYED => relayed = relayed.or(Some((id, h))),
+            Some(h) if !picked.iter().any(|x| x.1 == h) => picked.push((id, h)),
+            _ => {}
+        }
+    }
+    if picked.len() < most {
+        picked.extend(relayed);
+    }
+    picked
+}
+
+/// The question put to [`who_to_ask`]: (what each says, its node id, its host), of those that answer within `ms`.
+fn ask_hosts(node: &Node, p: &'static ChainParams, ix: &str, cmd: &str, req: &Value, most: usize, ms: u64) -> Vec<(Result<Value, String>, String, String)> {
+    #[cfg(test)]
+    if let Some(said) = said_in_test(cmd, req) {
+        return said.into_iter().take(most).collect();
+    }
     if crate::handlegate::is_gated_read(cmd) && crate::handlegate::check_local(node).is_err() {
         return Vec::new();
     }
-    let mut holders = index_holders(node, p.net, ix);
-    holders.sort_by_key(|(id, _)| !is_linked(node, id));
-    let who: Vec<(String, String)> = holders.into_iter().filter_map(|(id, _)| host_of_holder(node, &id).map(|h| (id, h))).collect();
-    let picked: Vec<String> = crate::refill::independent(&who).into_iter().take(most).collect();
+    let picked = who_to_ask(node, p.net, ix, most, 0);
     if picked.is_empty() {
         return Vec::new();
     }
     let q = json!({"cmd": cmd, "req": req}).to_string();
     let (tx, rx) = std::sync::mpsc::channel();
-    for id in &picked {
-        let (tx, n, q, id) = (tx.clone(), node.self_arc(), q.clone(), id.clone());
+    for (id, host) in &picked {
+        let (tx, n, q, id, host) = (tx.clone(), node.self_arc(), q.clone(), id.clone(), host.clone());
         std::thread::spawn(move || {
             let r = ask_holder(&n, p, &id, &q);
-            let _ = tx.send((id, r));
+            let _ = tx.send((id, host, r));
         });
     }
     drop(tx);
@@ -1730,7 +1866,7 @@ pub fn ask_explorer_each(node: &Node, p: &'static ChainParams, ix: &str, cmd: &s
     for _ in 0..picked.len() {
         let Some(left) = until.checked_duration_since(Instant::now()) else { break };
         match rx.recv_timeout(left) {
-            Ok((id, Some(Ok(v)))) => out.push((v, id)),
+            Ok((id, host, Some(r))) => out.push((r, id, host)),
             Ok(_) => {}
             Err(_) => break,
         }
@@ -1738,15 +1874,37 @@ pub fn ask_explorer_each(node: &Node, p: &'static ChainParams, ix: &str, cmd: &s
     out
 }
 
+#[cfg(test)]
+static TOLD: std::sync::Mutex<Vec<(String, Vec<Result<Value, String>>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests: arcades on as many hosts answer `said` to any question naming `about` (something no other test asks about).
+#[cfg(test)]
+pub(crate) fn arcades_say(about: &str, said: Vec<Result<Value, String>>) {
+    TOLD.lock().unwrap().push((about.into(), said));
+}
+
+#[cfg(test)]
+fn said_in_test(cmd: &str, req: &Value) -> Option<Vec<(Result<Value, String>, String, String)>> {
+    let q = json!({"cmd": cmd, "req": req}).to_string();
+    TOLD.lock().unwrap().iter().rev().find(|(about, _)| q.contains(about.as_str())).map(|(_, said)| said.iter().cloned().enumerate().map(|(n, r)| (r, format!("id{n}"), format!("n{n}"))).collect())
+}
+
 /// Ask an Explorer question of up to `most` holders reached without a relay, one per host, at once: for an answer money
 /// or a sealed message rests on, where "no" (an error's words) counts as much as "yes". `read` turns each reply into what
 /// it says (None: it says nothing). Done once `enough` said something, or after `ms`. Holders reached through a relay
 /// aren't asked: they may all be one person's.
-pub(crate) fn ask_direct_each<T>(node: &Node, p: &'static ChainParams, ix: &str, cmd: &str, req: &Value, (most, enough): (usize, usize), ms: u64, read: impl Fn(Result<Value, String>) -> Option<T>) -> Vec<T> {
-    let mut holders: Vec<String> = index_holders(node, p.net, ix).into_iter().map(|x| x.0).collect();
-    holders.sort_by_key(|id| (!is_linked(node, id), slow_lately(id)));
-    let who = direct_hosts(&holders, |id| is_linked(node, id) && crate::relaysvc::relay_of(id).is_some(), |id| holder_host(node, id));
-    let picked: Vec<String> = crate::refill::independent(&who).into_iter().take(most).collect();
+pub(crate) fn ask_direct_each<T>(node: &Node, p: &'static ChainParams, ix: &str, cmd: &str, req: &Value, asked: (usize, usize), ms: u64, read: impl Fn(Result<Value, String>) -> Option<T>) -> Vec<T> {
+    ask_direct_at(node, p, ix, cmd, req, 0, asked, ms, read)
+}
+
+/// [`ask_direct_each`], of holders that have read the chain about as far as `least`, the height of what is asked about.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ask_direct_at<T>(node: &Node, p: &'static ChainParams, ix: &str, cmd: &str, req: &Value, least: u64, (most, enough): (usize, usize), ms: u64, read: impl Fn(Result<Value, String>) -> Option<T>) -> Vec<T> {
+    #[cfg(test)]
+    if let Some(said) = said_in_test(cmd, req) {
+        return said.into_iter().take(most).filter_map(|x| read(x.0)).collect();
+    }
+    let picked = direct(who_to_ask(node, p.net, ix, most, least));
     let q = json!({"cmd": cmd, "req": req}).to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     for id in &picked {
@@ -1767,22 +1925,16 @@ pub(crate) fn ask_direct_each<T>(node: &Node, p: &'static ChainParams, ix: &str,
     }
     // Too few: links asked for to the ones not linked, so the next ask has more to go to.
     if out.len() < enough {
-        for id in holders.iter().filter(|id| !is_linked(node, id)).take(3) {
+        for (id, _) in index_holders(node, p.net, ix).iter().filter(|x| !is_linked(node, &x.0)).take(3) {
             crate::udpsvc::want(id);
         }
     }
     out
 }
 
-/// `ids` with their hosts, without those reached through a relay or with no known host.
-fn direct_hosts(ids: &[String], relayed: impl Fn(&str) -> bool, host: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
-    ids.iter().filter(|id| !relayed(id)).filter_map(|id| host(id).map(|h| (id.clone(), h))).collect()
-}
-
-/// The host an arcade answers from: its link's address when linked, else where it is dialed.
-fn host_of_holder(node: &Node, id: &str) -> Option<String> {
-    let linked = node.links.lock().unwrap().values().find(|l| l.node_id == id).map(|l| l.addr.clone()).filter(|a| !a.is_empty());
-    linked.or_else(|| addr_of(node, id)).map(|a| crate::refill::host_of(&a))
+/// Of the holders to ask, those reached without a relay.
+fn direct(who: Vec<(String, String)>) -> Vec<String> {
+    who.into_iter().filter(|x| x.1 != crate::borrow::RELAYED).map(|x| x.0).collect()
 }
 
 // ---------------- questions over the links already open ----------------

@@ -2293,7 +2293,9 @@ $("w-review").addEventListener("click", async () => {
     const text = !m ? e.message
       : unk ? `Can't tell whether you have enough ${TICKERS[ch.key] || "coins"}: this arcade reads only ${coins(+m[1], ch.key)} of yours now, and this needs ${coins(+m[2], ch.key)} (the amount and its fee). ${balWhy(w, ch.name)}`
       : `Not enough ${TICKERS[ch.key] || "coins"}: you have ${coins(+m[1], ch.key)}, this needs ${coins(+m[2], ch.key)} (the amount and its fee).`;
-    msg(sm, text + (dogeLike ? " Also: D... addresses look the same on DigiByte and Dogecoin, so make sure whoever you're paying uses DigiByte." : ""), "bad");
+    // (Coins the arcades lending the chain disagree about are left out: said beside the figure.)
+    const left = m && (e.message.match(/\d+ of this wallet's coins left out:[^)]*/) || [])[0];
+    msg(sm, text + (left ? ` ${left}.` : "") + (dogeLike ? " Also: D... addresses look the same on DigiByte and Dogecoin, so make sure whoever you're paying uses DigiByte." : ""), "bad");
   }
 });
 // How well what a send relies on is backed, said before Send (crate ordsafe / shares::Trust): yellow when one

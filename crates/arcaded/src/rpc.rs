@@ -61,7 +61,8 @@ pub fn call_on(node: &Node, p: &'static arcade_chain::params::ChainParams, metho
     }
     let param = |i: usize| params.get(i).cloned().unwrap_or(Value::Null);
     // A transaction's or coin's confirmations as they count for money (arcade_chaindb::proven: on DigiByte, Kotia
-    // and Wojakcoin only the checked work above it counts), for a program that pays out on them.
+    // and Wojakcoin only the checked work above it counts; on Dogecoin, Litecoin, Bitcoin and their like whole blocks of
+    // the usual work), for a program that pays out on them.
     let money = std::cell::OnceCell::new();
     let money_conf = |h: u32| -> u32 { money.get_or_init(|| db.money_depth(p).ok()).as_ref().map(|m| m.at(h)).unwrap_or(0) };
     let arc = crate::arcsvc::runs(p);
