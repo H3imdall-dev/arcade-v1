@@ -116,6 +116,11 @@ pub fn allow(node: &Node, key: Option<&str>, req: &Value) -> Result<(), (u16, St
     if matches!(cmd, "mweb.send" | "mweb.pegin" | "apps.transfer") && req["send"] == true {
         need = Perm::Local;
     }
+    // An inscription whose card hands an app on, or whose content adds a deploy key to one of this wallet's names, is made
+    // on this computer too, like apps.transfer.
+    if gives_rights(cmd, req) {
+        need = Perm::Local;
+    }
     // A faucet of main-network coins pays anyone who asks from this wallet: a key may turn one off (or change its note);
     // offering one, and what it pays, is said on this computer, where the window asks first. Test coins stay "admin".
     if cmd == "faucet.op_set" && !crate::opfaucet::key_may_set(node, req) {
@@ -173,6 +178,24 @@ pub fn allow(node: &Node, key: Option<&str>, req: &Value) -> Result<(), (u16, St
     rec["last_used"] = json!(arcade_app::now());
     let _ = node.app.store.write(|w| w.put(arcade_app::META, &key_of(id), rec.to_string().as_bytes()));
     Ok(())
+}
+
+/// Whether this inscribes something that gives rights away for good (arcade_ledger::says), read as the command itself reads
+/// the request. One that doesn't read is refused by the command.
+fn gives_rights(cmd: &str, req: &Value) -> bool {
+    use base64::Engine;
+    let (ctype, bytes, json) = match cmd {
+        "inscribe" => match crate::api::inscribed(req) {
+            Ok((b, c, j)) => (c, b, j.unwrap_or_default()),
+            Err(_) => return false,
+        },
+        "apps.publish" if req["send"] == true => {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(req["content_b64"].as_str().unwrap_or("").trim()).unwrap_or_default();
+            (req["type"].as_str().unwrap_or("").to_string(), bytes, crate::apppub::card_text(&req["card"]).unwrap_or_default())
+        }
+        _ => return false,
+    };
+    arcade_ledger::says::gives_rights(&ctype, &bytes, &json)
 }
 
 #[cfg(test)]
@@ -286,8 +309,23 @@ mod tests {
             json!({"cmd": "a.tip", "chain": "arc", "txid": "ab", "amount": 10_000_000_000u64, "to": "x"}),
             json!({"cmd": "faucet.welcome", "node": "n", "amount": 10_000_000_000u64}),
             json!({"cmd": "ledger.send", "hex": "00"}),
+            // An app handed on by its card alone, as an object or as text, and a deploy key added to a name.
+            json!({"cmd": "inscribe", "data": "x", "json": {"app": {"name": "Pond", "transfer_to": "PStranger"}}}),
+            json!({"cmd": "inscribe", "data": "x", "json": "{\"game\": {\"name\": \"Pond\", \"transfer_to\": \"PStranger\"}}"}),
+            json!({"cmd": "apps.publish", "content_b64": "eA==", "name": "x.html", "card": {"app": {"name": "Pond", "transfer_to": "PStranger"}}, "send": true}),
+            json!({"cmd": "inscribe", "data": "{\"p\":\"deploy-key\",\"name\":\"frog.arcade\",\"key\":\"AStranger\",\"op\":\"add\"}"}),
+            json!({"cmd": "inscribe", "encoding": "base64", "data": "eyJwIjoiZGVwbG95LWtleSIsIm5hbWUiOiJmcm9nLmFyY2FkZSIsImtleSI6IkEiLCJvcCI6ImFkZCJ9"}),
         ] {
             assert_eq!(act(v.clone()).unwrap_err().0, 403, "{v}");
+        }
+        // Publishing, a site's record and anything else stay "wallet".
+        for v in [
+            json!({"cmd": "inscribe", "data": "gm"}),
+            json!({"cmd": "inscribe", "data": "x", "json": {"app": {"name": "Pond"}}}),
+            json!({"cmd": "inscribe", "data": "{\"p\":\"deploy\",\"v\":2,\"name\":\"frog.arcade\"}"}),
+            json!({"cmd": "apps.publish", "content_b64": "eA==", "name": "x.html", "card": {"app": {"name": "Pond"}}, "send": true}),
+        ] {
+            assert!(act(v.clone()).is_ok(), "{v}");
         }
         // Building one to see its fee still works with "wallet".
         assert!(act(json!({"cmd": "mweb.send", "chain": "ltc", "to": "ltc1qx", "amount": 1000})).is_ok());

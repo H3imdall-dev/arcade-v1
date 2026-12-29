@@ -654,6 +654,10 @@ fn preview(node: &Node, p: &Value, req: &Value) -> Result<Value, String> {
             if let Some(w) = items.iter().map(|i| i["caution"].clone()).max_by_key(|c| rank(c["level"].as_str().unwrap_or(""))) {
                 v["caution"] = w;
             }
+            // What any of them says that is worth a look, on the batch's own card: the items are folded away under it.
+            v["says"] = json!(items.iter().enumerate().flat_map(|(n, i)| {
+                i["says"].as_array().into_iter().flatten().filter(|s| s["level"] != "note").map(move |s| json!({"level": s["level"], "text": format!("Transaction {}: {}", n + 1, s["text"].as_str().unwrap_or(""))}))
+            }).collect::<Vec<_>>());
             v["items"] = json!(items);
             Ok(v)
         }
@@ -770,6 +774,15 @@ fn psbt_preview(node: &Node, p: &Value, req: &Value, chain: &'static ChainParams
     let caution = if listing { listing_caution(caution, &ps, &signed, &mine, crate::explorer::unit(chain)) } else { caution };
     // Signed coins that carry an inscription (this arcade's ord index, else the mesh's).
     let coins: Vec<arcade_wallet::tx::Utxo> = signed.iter().filter_map(|i| ps.input(*i).coin.map(|(value, script)| arcade_wallet::tx::Utxo { outpoint: ps.input(*i).prevout, value, script })).collect();
+    // What it says besides its payments (a ledger message, say): refused when that is this wallet's and can't be read.
+    let mut says = crate::txsays::read(node, chain, &ps, &mine, list.iter().any(|(_, h, _)| *h != arcade_wallet::legacy::ALL))?;
+    if listing {
+        says.extend(crate::txsays::listing(node, chain, &mine));
+    } else {
+        // Every signature must leave the inputs open for the site to change them.
+        let open = list.iter().all(|(_, h, _)| *h == arcade_wallet::legacy::ALL_ANYONECANPAY);
+        says.extend(crate::txsays::landing(node, chain, &ps, &signed, &mine, open));
+    }
     let free: Vec<arcade_chain::OutPoint> = crate::ordsafe::ord_free(node, chain, coins.clone()).into_iter().map(|u| u.outpoint).collect();
     let inputs: Vec<Value> = (0..ps.inputs.len())
         .map(|i| {
@@ -806,6 +819,7 @@ fn psbt_preview(node: &Node, p: &Value, req: &Value, chain: &'static ChainParams
     v["reveals"] = json!(inputs.iter().filter(|x| x["reveal"] == true).count());
     v["finalize"] = json!(req["finalize"] == true || req["autoFinalize"] == true);
     v["caution"] = caution;
+    v["says"] = json!(says);
     Ok(v)
 }
 
@@ -1259,6 +1273,246 @@ mod tests {
         let one = |b: &[u8]| req(b, Some(json!([{"inputIndex": 0, "sighashType": 1}])));
         let v = preview(&t.node, &pairing, &json!({"type": "psbts", "key": "home", "psbts": [one(&cost), one(&gain)]})).unwrap();
         assert_eq!((&v["to_you"], &v["alone"]), (&json!(299_000_000_000u64), &json!(100_000_000_000u64)), "{v}");
+    }
+
+    /// This wallet with one coin of 1000 on the arcade's own chain: its keys, its pairing and that coin's transaction.
+    fn with_a_coin(t: &crate::sitesvc::tests::T) -> (Vec<u8>, Value, Vec<u8>) {
+        use crate::sitesvc::tests::{block, p2pkh, tx};
+        let k = keys_of(WORDS, t.p, arcade_app::Paths::Shared).unwrap();
+        let mine = psbt::p2pkh(&k.home.1);
+        let fund = tx(&[(t.spend.txid, 0)], &[(100_000_000_000, mine.clone())], 0);
+        let tip = t.node.chain.tip(t.p.chain_no).unwrap().unwrap();
+        t.node.chain.connect_blocks(t.p, &[block(tip.hash, vec![tx(&[], &[(5000, p2pkh(3))], 4), fund.clone()], 4)]).unwrap();
+        (mine, json!({"host": "shop.example", "v": 2, "address": k.doge.2, "home": {"chain": t.p.key, "address": k.home.2}}), fund.raw.to_vec())
+    }
+
+    /// An unsigned transaction spending output 0 of `prev` to `outs`.
+    fn spending(prev: &[u8], outs: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let mut b = b"psbt\xff".to_vec();
+        kv(&mut b, &[0x00], &tx_bytes(&[(arcade_chain::Tx::parse(prev).unwrap().txid.0, 0, &[])], outs));
+        b.push(0);
+        kv(&mut b, &[0x00], prev);
+        b.push(0);
+        b.extend(outs.iter().map(|_| 0));
+        b
+    }
+
+    /// An OP_RETURN output holding `data`.
+    fn data(data: &[u8]) -> (u64, Vec<u8>) {
+        let mut s = vec![0x6a];
+        if data.len() > 75 {
+            s.push(0x4c);
+        }
+        s.push(data.len() as u8);
+        s.extend_from_slice(data);
+        (0, s)
+    }
+
+    /// An Arcade ledger message in a transaction a site asks to sign is read out on the card: what it does, in red when it
+    /// gives something away. One that can't be read isn't signed.
+    #[test]
+    fn a_ledger_message_is_read_out() {
+        let t = crate::sitesvc::tests::setup();
+        let (mine, pairing, prev) = with_a_coin(&t);
+        let stranger = psbt::p2pkh(&[2u8; 33]);
+        let to = arcade_ledger::address::address_of(&stranger, t.p).unwrap();
+        let sign = |msg: Option<Vec<u8>>, h: u32| {
+            let mut outs = vec![(99_000_000_000, mine.clone()), (1_000_000, stranger.clone())];
+            outs.extend(msg.map(|m| data(&[&b"arcd"[..], &m].concat())));
+            let named = json!([{"inputIndex": 0, "sighashType": h}]);
+            preview(&t.node, &pairing, &json!({"type": "psbt", "key": "home", "psbt": hex::encode(spending(&prev, &outs)), "inputToSign": named}))
+        };
+        let words = |v: &Value, level: &str| v["says"].as_array().unwrap().iter().filter(|s| s["level"] == level).map(|s| s["text"].as_str().unwrap().to_string()).collect::<Vec<_>>().join(" | ");
+        // An ordinary payment says nothing more.
+        assert_eq!(sign(None, 1).unwrap()["says"], json!([]));
+        // A name given away: to whom, in red; with the inputs left open too.
+        let mut give = arcade_ledger::tags::claim_payload("alice");
+        give[9] = arcade_ledger::tags::KIND_TRANSFER;
+        for h in [1, 0x81] {
+            let v = sign(Some(give.clone()), h).unwrap();
+            let red = words(&v, "red");
+            assert!(red.contains("Gives the name @alice away") && red.contains(&to), "{v}");
+        }
+        // The ledger's other form: a payment to its marker, and the message in a multisig output's keys.
+        let me = arcade_ledger::address::address_of(&mine, t.p).unwrap();
+        let mut outs = vec![(99_000_000_000, mine.clone()), (1_000_000, arcade_ledger::address::script_for_address(t.p, &arcade_ledger::extract::class_b_marker(t.p)).unwrap()), (1_000_000, stranger.clone())];
+        for key in arcade_ledger::extract::class_b_keys(&give, &me) {
+            outs.push((1_000_000, [&[0x51, 33][..], &[2; 33], &[33], &key, &[0x52, 0xae]].concat()));
+        }
+        for h in [1, 0x81] {
+            let v = preview(&t.node, &pairing, &json!({"type": "psbt", "key": "home", "psbt": hex::encode(spending(&prev, &outs)), "inputToSign": [{"inputIndex": 0, "sighashType": h}]})).unwrap();
+            let red = words(&v, "red");
+            assert!(red.contains("Gives the name @alice away") && red.contains(&to), "{v}");
+        }
+        // Tokens: one kind, and all of them.
+        let send = [&[0, 0, 0, 0][..], &7u32.to_be_bytes(), &500u64.to_be_bytes()].concat();
+        let red = words(&sign(Some(send), 1).unwrap(), "red");
+        assert!(red.contains("500 base units of token #7") && red.contains(&to), "{red}");
+        assert!(words(&sign(Some(vec![0, 0, 0, 4, 1]), 1).unwrap(), "red").contains("ALL the tokens"));
+        // A ledger inscription, and a name's deploy key inside a new one.
+        let insc = arcade_wallet::tx::any_data(&[&b"INSC\x01\x02"[..], &[0xab; 32]].concat());
+        assert!(words(&sign(Some(insc), 1).unwrap(), "red").contains(&"ab".repeat(32)));
+        let body = br#"{"p":"deploy-key","name":"frog.arcade","key":"DStranger","op":"add"}"#;
+        let stream = [&(body.len() as u32).to_be_bytes()[..], &[0; 32], &[10], b"text/plain", &[0, 0], body].concat();
+        let chunk = arcade_wallet::tx::any_data(&[&b"INSC\x01\x01"[..], &[5; 8], &[0, 0], &(stream.len() as u16).to_be_bytes(), &stream].concat());
+        let red = words(&sign(Some(chunk), 1).unwrap(), "red");
+        assert!(red.contains("frog.arcade") && red.contains("DStranger"), "{red}");
+        // A swap, from both sides when the inputs are left open.
+        let swap = arcade_wallet::tx::any_data(&[&b"INSC\x01\x05\x01"[..], &[0xcd; 32], &[3], &5_000u64.to_be_bytes()].concat());
+        assert_eq!(words(&sign(Some(swap.clone()), 1).unwrap(), "red").matches("you give").count(), 1);
+        assert_eq!(words(&sign(Some(swap), 0x81).unwrap(), "red").matches("you give").count(), 2);
+        // Social records are named without alarm.
+        let post = arcade_msg::public::Post { channel: "main".into(), text: "gm".into(), ..Default::default() };
+        let v = sign(Some(arcade_wallet::tx::any_data(&post.encode())), 1).unwrap();
+        assert!(words(&v, "note").contains("Posts in your name in main: “gm”") && words(&v, "red").is_empty() && words(&v, "yellow").is_empty(), "{v}");
+        // Not readable: not signed.
+        for bad in [vec![0u8, 0, 0, 0, 1], vec![0, 0, 0, 2], vec![0, 0, 0, 200, b'I', b'N', b'S', b'C', 1, 99], vec![0]] {
+            assert!(sign(Some(bad.clone()), 1).unwrap_err().contains("can't read"), "{bad:?}");
+        }
+        // In a batch, on its own card.
+        let item = |m: Vec<u8>| json!({"psbt": hex::encode(spending(&prev, &[(99_000_000_000, mine.clone()), (1_000_000, stranger.clone()), data(&[&b"arcd"[..], &m].concat())]))});
+        let v = preview(&t.node, &pairing, &json!({"type": "psbts", "key": "home", "psbts": [item(arcade_wallet::tx::any_data(&post.encode())), item(give)]})).unwrap();
+        assert_eq!(v["says"].as_array().unwrap().len(), 1, "{v}");
+        assert!(words(&v, "red").starts_with("Transaction 2: Gives the name @alice"), "{v}");
+    }
+
+    /// Which output a signed inscription goes to, and that it isn't settled while the site can add coins of its own.
+    #[test]
+    fn an_inscriptions_landing_is_said() {
+        let t = crate::sitesvc::tests::setup();
+        let (mine, _, prev) = with_a_coin(&t);
+        let stranger = psbt::p2pkh(&[2u8; 33]);
+        let coin = arcade_chain::Tx::parse(&prev).unwrap().txid.0;
+        t.node.chain.add_indexer(t.p.chain_no, std::sync::Arc::new(arcade_ledger::ord::OrdIndexer::new(&[]))).unwrap();
+        let key = arcade_store::KeyBuf::new().u16(t.p.chain_no).bytes(&coin).u32(0).u64(5_000).bytes(&[7u8; 36]).done();
+        t.node.chain.store(t.p.chain_no).write(|w| w.put(arcade_ledger::ord::LOC, &key, &[])).unwrap();
+        let land = |outs: &[(u64, Vec<u8>)], open: bool| crate::txsays::landing(&t.node, t.p, &Psbt::parse(&spending(&prev, outs)).unwrap(), &[0], &mine, open);
+        // It sits 5,000 into the coin: in the second output here.
+        let v = land(&[(5_000, stranger.clone()), (90_000_000_000, mine.clone())], false);
+        assert!(v.len() == 1 && v[0]["level"] == "note" && v[0]["text"].as_str().unwrap().contains("output #1, your own"), "{v:?}");
+        let v = land(&[(5_001, stranger.clone()), (90_000_000_000, mine.clone())], false);
+        assert!(v[0]["level"] == "red" && v[0]["text"].as_str().unwrap().contains("output #0"), "{v:?}");
+        let v = land(&[(4_000, mine.clone())], false);
+        assert!(v[0]["level"] == "red" && v[0]["text"].as_str().unwrap().contains("the fee takes it"), "{v:?}");
+        let v = land(&[(5_000, stranger), (90_000_000_000, mine.clone())], true);
+        assert!(v[0]["level"] == "yellow" && v[0]["text"].as_str().unwrap().contains("isn't settled"), "{v:?}");
+        assert!(v[1]["text"].as_str().unwrap().contains("the fee can change"), "{v:?}");
+    }
+
+    /// The same, of the other protocols that go by address or live in an output: Omni on Litecoin, data in an OP_RETURN.
+    #[test]
+    fn omni_and_other_data_are_read_out() {
+        let t = crate::sitesvc::tests::setup();
+        let ltc = arcade_chain::params::by_key("ltc").unwrap();
+        let (_, _, prev) = with_a_coin(&t);
+        let mine = arcade_chain::Tx::parse(&prev).unwrap().outputs[0].script_pubkey.clone();
+        let stranger = psbt::p2pkh(&[2u8; 33]);
+        let to = arcade_ledger::address::address_of(&stranger, ltc).unwrap();
+        let read = |p: &'static ChainParams, extra: (u64, Vec<u8>)| {
+            let b = spending(&prev, &[(1_000_000, stranger.clone()), (99_000_000_000, mine.clone()), extra]);
+            crate::txsays::read(&t.node, p, &Psbt::parse(&b).unwrap(), &mine, false).map(|v| json!(v))
+        };
+        let omni = |b: &[u8]| data(&[&b"omni"[..], b].concat());
+        let v = read(ltc, omni(&[&[0, 0, 0, 0][..], &31u32.to_be_bytes(), &700u64.to_be_bytes()].concat())).unwrap();
+        assert_eq!(v[1]["level"], "red", "{v}");
+        assert!(v[1]["text"].as_str().unwrap().contains("700 base units of Omni token #31") && v[1]["text"].as_str().unwrap().contains(&to), "{v}");
+        assert!(read(ltc, omni(&[0, 0, 0, 4, 1])).unwrap()[1]["text"].as_str().unwrap().contains("ALL the Omni tokens"));
+        assert!(read(ltc, omni(&[0, 0, 0, 99, 1])).unwrap_err().contains("not signed"));
+        assert!(read(ltc, omni(&[0, 0, 0, 0, 1])).unwrap_err().contains("cut short"));
+        // Elsewhere "omni" is only text; text is shown, and bytes nobody here reads are said to be that.
+        assert_eq!(read(t.p, data(b"omni hello")).unwrap()[0], json!({"level": "note", "text": "Output #2 holds the text “omni hello”."}));
+        assert_eq!(read(ltc, data(&[0xff, 0, 1])).unwrap()[0]["level"], "yellow");
+        assert_eq!(read(ltc, (5, mine.clone())).unwrap(), json!([]));
+    }
+
+    /// A message of the first input's, when the site only names that coin (`witness_utxo`): the other side's, in yellow. One
+    /// that goes by the largest payer stays this wallet's.
+    #[test]
+    fn a_message_of_the_other_sides_is_said_to_be_theirs() {
+        let t = crate::sitesvc::tests::setup();
+        let ltc = arcade_chain::params::by_key("ltc").unwrap();
+        let (mine, _, prev) = with_a_coin(&t);
+        let stranger = psbt::p2pkh(&[2u8; 33]);
+        // Two inputs: theirs, its coin named as `named`, then this wallet's.
+        let read = |p: &'static ChainParams, named: Option<&[u8]>, extra: &[(u64, Vec<u8>)]| {
+            let outs = [&[(1_000_000, stranger.clone()), (99_000_000_000, mine.clone())][..], extra].concat();
+            let mut b = b"psbt\xff".to_vec();
+            kv(&mut b, &[0x00], &tx_bytes(&[([9; 32], 0, &[]), (arcade_chain::Tx::parse(&prev).unwrap().txid.0, 0, &[])], &outs));
+            b.push(0);
+            if let Some(s) = named {
+                kv(&mut b, &[0x01], &[&900_000_000_000u64.to_le_bytes()[..], &[s.len() as u8], s].concat());
+            }
+            b.push(0);
+            kv(&mut b, &[0x00], &prev);
+            b.push(0);
+            b.extend(outs.iter().map(|_| 0));
+            json!(crate::txsays::read(&t.node, p, &Psbt::parse(&b).unwrap(), &mine, false).unwrap())
+        };
+        let mut give = arcade_ledger::tags::claim_payload("alice");
+        give[9] = arcade_ledger::tags::KIND_TRANSFER;
+        let ledger = [data(&[&b"arcd"[..], &give].concat())];
+        let omni = [data(&[&b"omni\0\0\0\0"[..], &31u32.to_be_bytes(), &700u64.to_be_bytes()].concat())];
+        for (p, msg) in [(t.p, &ledger), (ltc, &omni)] {
+            let v = read(p, Some(&stranger), msg);
+            assert!(v.as_array().unwrap().len() == 1 && v[0]["level"] == "yellow" && v[0]["text"].as_str().unwrap().contains("the other side's"), "{v}");
+            // Not named, or named as this wallet's: read as its own.
+            assert_eq!(read(p, None, msg)[1]["level"], "red");
+            assert_eq!(read(p, Some(&mine), msg)[1]["level"], "red");
+        }
+        let me = arcade_ledger::address::address_of(&mine, t.p).unwrap();
+        let mut b = vec![(1_000_000, arcade_ledger::address::script_for_address(t.p, &arcade_ledger::extract::class_b_marker(t.p)).unwrap())];
+        b.extend(arcade_ledger::extract::class_b_keys(&give, &me).iter().map(|key| (1_000_000, [&[0x51, 33][..], &[2; 33], &[33], key, &[0x52, 0xae]].concat())));
+        let v = read(t.p, Some(&stranger), &b);
+        assert!(v[1]["level"] == "red" && v[1]["text"].as_str().unwrap().contains("@alice"), "{v}");
+        // Data nobody here reads: a broken Dunes message, and a bare multisig without the ledger's marker.
+        let doge = arcade_chain::params::by_key("doge").unwrap();
+        for (extra, says) in [((0, vec![0x6a, 0x01, 0x44, 0x05, 0x01]), "looks like a Dunes message"), (b[1].clone(), "bare multisig")] {
+            let v = read(doge, Some(&stranger), &[extra]);
+            assert!(v.as_array().unwrap().len() == 1 && v[0]["level"] == "yellow" && v[0]["text"].as_str().unwrap().contains(says), "{v}");
+        }
+    }
+
+    /// A listing's card says what else its address holds.
+    #[test]
+    fn a_listing_says_what_else_the_address_holds() {
+        let t = crate::sitesvc::tests::setup();
+        let (mine, _, _) = with_a_coin(&t);
+        let v = crate::txsays::listing(&t.node, t.p, &mine).unwrap();
+        assert!(v["level"] == "yellow" && v["text"].as_str().unwrap().contains("can't tell"), "no ledger to read yet: {v}");
+        let _ = t.node.chain.add_indexer(t.p.chain_no, std::sync::Arc::new(arcade_ledger::engine::LedgerIndexer));
+        // Built from nothing, or a block behind: finding nothing there proves nothing. Only at the tip does it.
+        let tip = t.node.chain.tip(t.p.chain_no).unwrap().unwrap().height;
+        for at in [None, Some(tip - 1)] {
+            t.node.chain.set_indexed_to(t.p.chain_no, "ledger.v1", at).unwrap();
+            assert_eq!(crate::txsays::listing(&t.node, t.p, &mine).map(|v| v["level"].clone()), Some(json!("yellow")), "ledger read to {at:?}, chain at {tip}");
+        }
+        // Read to the tip, but the last block is from long ago: the chain itself may be behind.
+        t.node.chain.set_indexed_to(t.p.chain_no, "ledger.v1", Some(tip)).unwrap();
+        assert_eq!(crate::txsays::listing(&t.node, t.p, &mine).map(|v| v["level"].clone()), Some(json!("yellow")), "an old tip");
+        // A chain whose blocks come whole (ARCADE's), then one whose headers come first.
+        for (n, headers) in [(1, false), (2, true)] {
+            use crate::sitesvc::tests::{block, p2pkh, tx};
+            use arcade_chaindb::ChainDb;
+            let c = t.p.chain_no;
+            let last = t.node.chain.tip(c).unwrap().unwrap();
+            let b = block(last.hash, vec![tx(&[], &[(5000, p2pkh(3))], 5 + n)], arcade_app::now() as u32);
+            if headers {
+                let work = ChainDb::child_work(&t.node.chain.header(c, &last.hash).unwrap().unwrap(), b.header.bits);
+                let rec = arcade_chaindb::HeaderRec { b: 0, height: tip + n, status: 0, work, header: b.header, auxpow: Vec::new() };
+                t.node.chain.put_headers(c, &[(b.hash(), rec)]).unwrap();
+                assert_eq!(crate::txsays::listing(&t.node, t.p, &mine).map(|v| v["level"].clone()), Some(json!("yellow")), "its block isn't here yet");
+            }
+            t.node.chain.connect_blocks(t.p, &[b]).unwrap();
+            t.node.chain.set_indexed_to(c, "ledger.v1", Some(tip + n)).unwrap();
+            assert_eq!(crate::txsays::listing(&t.node, t.p, &mine), None, "nothing held on the arcade's own ledger ({n})");
+            let read = |ready| crate::txsays::ledger_read_as(&t.node, t.p, ready);
+            assert!(read(Some(true)) && !read(Some(false)), "the ARCADE chain at its tip, and behind the others ({n})");
+        }
+        let me = arcade_ledger::address::address_of(&mine, t.p).unwrap();
+        let key = arcade_store::KeyBuf::new().u16(t.p.chain_no).bytes(me.as_bytes()).done();
+        t.node.chain.store(t.p.chain_no).write(|w| w.put(arcade_ledger::index::TAG_BY_ADDRESS, &key, b"alice")).unwrap();
+        let v = crate::txsays::listing(&t.node, t.p, &mine).unwrap();
+        assert!(v["level"] == "red" && v["text"].as_str().unwrap().contains("@alice"), "{v}");
     }
 
     #[test]

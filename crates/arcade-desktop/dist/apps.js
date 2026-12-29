@@ -207,6 +207,7 @@
       allowRows.push(h("div", { class: "ap-perm" }, `${what}: up to `, per, " ARCADE a day ", save,
         st ? h("div", { class: "s" }, `Spent today ${st.spent_today} ARCADE, ${st.left} left.`) : ""));
     }
+    if (allowRows.length) allowRows.push(h("div", { class: "ap-perm s" }, "With an allowance, the app also uses that service in your name and spends credit you already bought there without asking. 0 takes both away."));
     // The folder the person gave this app (arcade.folder, 2026-11-21): its name, the last few changes the app made in
     // it, and Revoke (the folder and its files stay).
     let folderBox = "";

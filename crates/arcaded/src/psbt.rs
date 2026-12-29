@@ -18,6 +18,7 @@ use arcade_wallet::psbt::{get, read_map as map, write_map as put, MAGIC};
 pub use arcade_wallet::psbt::{decode_text, Map};
 
 const IN_NON_WITNESS_UTXO: u8 = 0x00;
+const IN_WITNESS_UTXO: u8 = 0x01;
 const IN_PARTIAL_SIG: u8 = 0x02;
 const IN_SIGHASH: u8 = 0x03;
 const IN_REDEEM_SCRIPT: u8 = 0x04;
@@ -91,6 +92,14 @@ impl Psbt {
     /// The transaction input `i` carries as its previous one (it hashes to the id it spends).
     pub fn previous(&self, i: usize) -> Option<Tx> {
         get(&self.inputs[i], &[IN_NON_WITNESS_UTXO]).and_then(|raw| Tx::parse(raw).ok()).filter(|t| t.txid == self.tx.inputs[i].prevout.txid)
+    }
+
+    /// The value and script the site names for input `i`'s coin with nothing to check them by (`witness_utxo`, as SegWit
+    /// inputs carry): only for words on a card, never for what is signed.
+    pub fn named_coin(&self, i: usize) -> Option<(u64, Vec<u8>)> {
+        let v = get(&self.inputs[i], &[IN_WITNESS_UTXO])?;
+        let (value, script) = (v.get(..8)?, v.get(9..)?);
+        (v[8] < 0xfd && v[8] as usize == script.len()).then(|| (u64::from_le_bytes(value.try_into().unwrap()), script.to_vec()))
     }
 
     /// The hash type input `i` asks for (ALL when it says none).

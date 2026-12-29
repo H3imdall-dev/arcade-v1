@@ -104,6 +104,11 @@ pub fn gates(p: &ChainParams) -> Gates {
     }
 }
 
+/// Whether the ledger reads chain `p`: no arcade transactions on Kotia / Litecoin (class_b off).
+pub fn runs_on(p: &ChainParams) -> bool {
+    !(p.format.tx_time || p.net.starts_with("ltc"))
+}
+
 fn on(g: Option<u32>, h: u32) -> bool {
     g.map(|x| h >= x).unwrap_or(false)
 }
@@ -140,15 +145,16 @@ fn name_key(name: &str) -> String {
 
 type Inv = std::result::Result<(), String>;
 
+/// One side of a swap, an offer or an ask: an inscription (kind 1), a token's units (2) or coins (3).
 #[derive(Clone, Debug)]
-struct Leg {
-    kind: u8,
-    txid: String,
-    pid: u32,
-    amount: u64,
+pub struct Leg {
+    pub kind: u8,
+    pub txid: String,
+    pub pid: u32,
+    pub amount: u64,
 }
 
-fn decode_leg(raw: &[u8], at: usize) -> std::result::Result<(Leg, usize), String> {
+pub fn decode_leg(raw: &[u8], at: usize) -> std::result::Result<(Leg, usize), String> {
     let kind = *raw.get(at).ok_or("truncated swap")?;
     match kind {
         1 => {
@@ -165,6 +171,47 @@ fn decode_leg(raw: &[u8], at: usize) -> std::result::Result<(Leg, usize), String
         }
         _ => Err(format!("unknown swap leg {kind}")),
     }
+}
+
+/// A swap record's legs (the seller gives, the seller takes) and the order it fills.
+pub fn decode_swap(d: &[u8]) -> std::result::Result<(Leg, Leg, Option<String>), String> {
+    let (give, at) = decode_leg(d, 6)?;
+    let (take, at) = decode_leg(d, at)?;
+    match d.len() - at {
+        0 => Ok((give, take, None)),
+        32 => Ok((give, take, Some(hex::encode(&d[at..])))),
+        _ => Err("a swap has nothing after its two legs but the order it fills".into()),
+    }
+}
+
+/// A bundle record: its two parties, what the first gives and what it takes.
+pub fn decode_bundle(d: &[u8]) -> std::result::Result<(String, String, Vec<Leg>, Vec<Leg>), String> {
+    if d.len() < 50 {
+        return Err("truncated bundle".into());
+    }
+    let a = base58check(d[6], &d[7..27]);
+    let b = base58check(d[27], &d[28..48]);
+    let mut at = 48;
+    let legs = |at: &mut usize| -> std::result::Result<Vec<Leg>, String> {
+        let n = *d.get(*at).ok_or("truncated bundle")? as usize;
+        *at += 1;
+        if !(1..=64).contains(&n) {
+            return Err("a bundle has 1 to 64 legs each way".into());
+        }
+        let mut v = Vec::new();
+        for _ in 0..n {
+            let (l, nx) = decode_leg(d, *at)?;
+            v.push(l);
+            *at = nx;
+        }
+        Ok(v)
+    };
+    let give = legs(&mut at)?;
+    let take = legs(&mut at)?;
+    if d[at..].iter().any(|&x| x != 0) {
+        return Err("a bundle has nothing after its legs".into());
+    }
+    Ok((a, b, give, take))
 }
 
 fn frac_cmp(a_num: u64, a_den: u64, b_num: u64, b_den: u64) -> Ordering {
@@ -1258,16 +1305,7 @@ impl Engine<'_, '_, '_> {
     }
 
     fn swap(&self, r: &Rtx, d: &[u8]) -> Result<Inv> {
-        let parsed = (|| -> std::result::Result<(Leg, Leg, Option<String>), String> {
-            let (give, at) = decode_leg(d, 6)?;
-            let (take, at) = decode_leg(d, at)?;
-            match d.len() - at {
-                0 => Ok((give, take, None)),
-                32 => Ok((give, take, Some(hex::encode(&d[at..])))),
-                _ => Err("a swap has nothing after its two legs but the order it fills".into()),
-            }
-        })();
-        let (give, take, named) = match parsed {
+        let (give, take, named) = match decode_swap(d) {
             Ok(x) => x,
             Err(e) => return Ok(Err(format!("malformed inscription: {e}"))),
         };
@@ -1388,35 +1426,7 @@ impl Engine<'_, '_, '_> {
     }
 
     fn bundle(&self, r: &Rtx, d: &[u8]) -> Result<Inv> {
-        let parsed = (|| -> std::result::Result<(String, String, Vec<Leg>, Vec<Leg>), String> {
-            if d.len() < 50 {
-                return Err("truncated bundle".into());
-            }
-            let a = base58check(d[6], &d[7..27]);
-            let b = base58check(d[27], &d[28..48]);
-            let mut at = 48;
-            let legs = |at: &mut usize| -> std::result::Result<Vec<Leg>, String> {
-                let n = *d.get(*at).ok_or("truncated bundle")? as usize;
-                *at += 1;
-                if !(1..=64).contains(&n) {
-                    return Err("a bundle has 1 to 64 legs each way".into());
-                }
-                let mut v = Vec::new();
-                for _ in 0..n {
-                    let (l, nx) = decode_leg(d, *at)?;
-                    v.push(l);
-                    *at = nx;
-                }
-                Ok(v)
-            };
-            let give = legs(&mut at)?;
-            let take = legs(&mut at)?;
-            if d[at..].iter().any(|&x| x != 0) {
-                return Err("a bundle has nothing after its legs".into());
-            }
-            Ok((a, b, give, take))
-        })();
-        let (a, b, give, take) = match parsed {
+        let (a, b, give, take) = match decode_bundle(d) {
             Ok(x) => x,
             Err(e) => return Ok(Err(format!("malformed inscription: {e}"))),
         };
@@ -1709,8 +1719,8 @@ impl Indexer for LedgerIndexer {
     }
     fn connect(&self, ctx: &BlockCtx) -> Result<()> {
         let p = ctx.params;
-        if p.format.tx_time || p.net.starts_with("ltc") {
-            return Ok(()); // no arcade transactions on Kotia / Litecoin (class_b off)
+        if !runs_on(p) {
+            return Ok(());
         }
         let e = Engine {
             l: ctx.l,
