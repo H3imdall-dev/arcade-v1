@@ -76,6 +76,17 @@ pub struct MoneyDepth<'a> {
 }
 
 impl ChainDb {
+    /// While `on`, nothing on the chain counts for money ([`ChainDb::money_depth`]: no confirmations): its copy here is
+    /// a branch the network isn't on (the ARCADE chain on an arcade left behind by its rules, arcaded's arcbehind).
+    pub fn hold_money(&self, chain_no: u16, on: bool) {
+        let mut held = self.money_held.write().unwrap_or_else(|e| e.into_inner());
+        if on {
+            held.insert(chain_no);
+        } else {
+            held.remove(&chain_no);
+        }
+    }
+
     /// Confirmations for money on `params`'s chain (see the module doc).
     pub fn money_depth<'a>(&'a self, params: &'a ChainParams) -> Result<MoneyDepth<'a>> {
         self.money_depth_with(params, REFERENCE_DEPTH, REFERENCE_SPAN)
@@ -88,6 +99,9 @@ impl ChainDb {
         let mut m = MoneyDepth { db: self, params, tip: None, reference: None, stake: None, usual: None };
         let Some(tip) = self.tip(c)? else { return Ok(m) };
         let Some(tip_work) = self.work_at(c, tip.height)? else { return Ok(m) };
+        if self.money_held.read().unwrap_or_else(|e| e.into_inner()).contains(&c) {
+            return Ok(m);
+        }
         m.tip = Some((tip.height, tip_work));
         if params.staked_from().is_some_and(|f| tip.height >= f) {
             m.stake = Some((self.stake_on(params)?, std::cell::Cell::new(Ok(0))));

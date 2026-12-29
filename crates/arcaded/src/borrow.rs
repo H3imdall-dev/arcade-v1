@@ -2492,9 +2492,11 @@ pub fn manage(node: &Node) {
         let home = p.chain_no == node.params.chain_no;
         let running = ST.runs.lock().unwrap().get(p.key).cloned();
         // The ARCADE chain installed here: its own copy takes over once it has caught up
-        // and its store holds what the borrowed copy does.
-        let own = crate::arcsvc::lends().is_some_and(|l| l.chain_no == p.chain_no)
-            && node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64 + 3).unwrap_or(0) >= state(node, p.key).and_then(|s| s["tip"].as_u64()).unwrap_or(0);
+        // and its store holds what the borrowed copy does. Left behind by newer rules (crate::arcbehind), a borrowed copy
+        // couldn't read the network's blocks either: its own stays the one shown, counting nothing.
+        let own = crate::arcsvc::left_behind().is_some()
+            || crate::arcsvc::lends().is_some_and(|l| l.chain_no == p.chain_no)
+                && node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64 + 3).unwrap_or(0) >= state(node, p.key).and_then(|s| s["tip"].as_u64()).unwrap_or(0);
         let on = if crate::arcsvc::runs(p) {
             // Installed, still catching up: borrowed meanwhile once it is ARC_START_BEHIND blocks behind its lenders
             // (Martin 2026-11-18: an arcade syncing ARCADE spends and claims at once), until its own copy catches up.

@@ -648,6 +648,8 @@ pub struct ChainDb {
     /// (crate::initjoin) instead of a tx index lookup per input: on unless ARCADE_INIT_JOIN=0,
     /// or set_init_join.
     init_join: std::sync::atomic::AtomicBool,
+    /// Chains whose copy here is known not to be the network's ([`ChainDb::hold_money`]).
+    pub(crate) money_held: std::sync::RwLock<std::collections::BTreeSet<u16>>,
     /// Where a pruned block's bytes are read back when this arcade holds them sealed (the ARCADE
     /// chain's sealed copies, arcaded's arcseal): (chain, block hash) -> raw block. One copy on
     /// disk: a sealed block's plain body is pruned and read through this.
@@ -869,6 +871,7 @@ impl ChainDb {
             stream_reads: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_STREAM_READS").map(|v| v != "0").unwrap_or(true)),
             init_one_pass: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_ONE_PASS").map(|v| v != "0").unwrap_or(true)),
             init_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_JOIN").map(|v| v != "0").unwrap_or(true)),
+            money_held: Default::default(),
             sealed: Default::default(),
             fetcher: Default::default(),
             fetched: Default::default(),
@@ -908,6 +911,7 @@ impl ChainDb {
             stream_reads: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_STREAM_READS").map(|v| v != "0").unwrap_or(true)),
             init_one_pass: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_ONE_PASS").map(|v| v != "0").unwrap_or(true)),
             init_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_INIT_JOIN").map(|v| v != "0").unwrap_or(true)),
+            money_held: Default::default(),
             sealed: Default::default(),
             fetcher: Default::default(),
             fetched: Default::default(),

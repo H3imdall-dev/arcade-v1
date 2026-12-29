@@ -331,6 +331,8 @@ fn chain_status_short(node: &Node, key: &str) -> Result<Value, String> {
             Some(_) => "syncing",
         }
     };
+    // The ARCADE chain gone on without this arcade (crate::arcbehind): never "synced", whatever the heights say.
+    let sync = if st["left_behind"] == true { "left_behind" } else { sync };
     let arc = crate::arcsvc::defined().is_some_and(|d| d.chain_no == p.chain_no);
     let mut v = json!({
         "chain": p.key, "name": p.name, "phase": phase(), "installed": installed, "mode": st["mode"], "source": crate::explorer::source_of(node, p), "source_detail": st["source"],

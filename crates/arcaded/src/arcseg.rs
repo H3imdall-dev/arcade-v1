@@ -1283,26 +1283,58 @@ pub fn round(node: &Node, net: &Net, reg: &Registry, weight: u64, height: u64, m
         // Rules version 10: a listing that another entry of its heights may take the place of (a raw merge-mined one no
         // one holds), offered as this arcade makes it.
         offer_replacements(node, net, reg, p, family, unit, &me, height);
-        // Offer the next segment when nobody has.
-        if catalog.all_waiting().any(|(_, o)| o.entry.chain == p.key && o.entry.family == family && o.entry.first == next && !catalog.stale(o, height)) {
-            continue;
-        }
-        // An ord line with packs is cut on from its listed segments too: one listed before its packed rows were (rules
-        // version 12) keeps its heights when it is replaced, and those needn't be where a cut from block 0 ends.
-        let on = unit == UNIT_CANON || family == segment::FAMILY_ORD && arcade_chain::params::ord_packs_from(p.key).is_some();
-        let cut = if on { spans_from(p.chain_no, unit, catalog.segment_bytes(), next) } else { spans(p.chain_no, family, catalog.segment_bytes()) };
-        let Some(span) = cut.into_iter().find(|s| s.first == next) else { continue };
-        // Packed rows wait for the rules version they are listed from.
-        if segment::ord_rows_wait(net, p.key, family, span.last, height) {
-            continue;
-        }
-        let Some((bytes, root)) = root_of(node, p, unit, span.first, span.last) else { continue };
-        let mut e = CatalogEntry { chain: p.key.to_string(), family, first: span.first, last: span.last, bytes, manifest: [0; 32], root, poster: me, sig: [0; 64] };
-        e.sig = block::sign(&node.identity, &e.message(net));
-        add(Item::CatalogEntry(e));
+        offer_next(node, net, catalog, p, family, unit, &me, height);
     }
     BUSY.store(more, std::sync::atomic::Ordering::Relaxed);
     STATE.lock().unwrap().measuring = measuring;
+}
+
+/// Blocks another arcade's entry may wait for its attestations before this arcade offers its own beside it when the
+/// roots differ (about an hour). An entry the others agree with is confirmed long before that, also when it is
+/// this arcade's own copy that differs.
+const RIVAL_WAIT: u64 = 24;
+
+/// Whether the entries waiting for the heights from `first` of this line leave nothing to offer here: this arcade stands
+/// behind one of them, or another's was offered only lately ([`RIVAL_WAIT`]).
+fn left_to_others(catalog: &Catalog, chain: &str, family: u8, first: u64, me: &block::Key, height: u64) -> bool {
+    let of_line = |e: &CatalogEntry| e.chain == chain && e.family == family && e.first == first;
+    let waiting: Vec<_> = catalog.all_waiting().map(|x| x.1).filter(|o| of_line(&o.entry) && !catalog.stale(o, height)).collect();
+    waiting.iter().any(|o| o.behind.contains(me)) || waiting.iter().map(|o| o.at[0]).min().is_some_and(|at| height < at.saturating_add(RIVAL_WAIT))
+}
+
+/// Whether an entry with this very segment (its heights, bytes and root) waits already.
+fn waits_with(catalog: &Catalog, chain: &str, family: u8, (first, last): (u64, u64), made: (u64, Hash), height: u64) -> bool {
+    catalog.all_waiting().any(|(_, o)| {
+        let e = &o.entry;
+        e.chain == chain && e.family == family && (e.first, e.last) == (first, last) && (e.bytes, e.root) == made && !catalog.stale(o, height)
+    })
+}
+
+/// Offer the next segment of `family` of `p` as this arcade makes it, unless it stands behind an entry for those heights
+/// or one with the same root waits. Beside one with another root this arcade's own goes after [`RIVAL_WAIT`] blocks (the
+/// chain takes one entry a key).
+#[allow(clippy::too_many_arguments)]
+fn offer_next(node: &Node, net: &Net, catalog: &Catalog, p: &ChainParams, family: u8, unit: u8, me: &block::Key, height: u64) {
+    let next = catalog.next(p.key, family);
+    if left_to_others(catalog, p.key, family, next, me, height) {
+        return;
+    }
+    // An ord line with packs is cut on from its listed segments too: one listed before its packed rows were (rules
+    // version 12) keeps its heights when it is replaced, and those needn't be where a cut from block 0 ends.
+    let on = unit == UNIT_CANON || family == segment::FAMILY_ORD && arcade_chain::params::ord_packs_from(p.key).is_some();
+    let cut = if on { spans_from(p.chain_no, unit, catalog.segment_bytes(), next) } else { spans(p.chain_no, family, catalog.segment_bytes()) };
+    let Some(span) = cut.into_iter().find(|s| s.first == next) else { return };
+    // Packed rows wait for the rules version they are listed from.
+    if segment::ord_rows_wait(net, p.key, family, span.last, height) {
+        return;
+    }
+    let Some((bytes, root)) = root_of(node, p, unit, span.first, span.last) else { return };
+    if waits_with(catalog, p.key, family, (span.first, span.last), (bytes, root), height) {
+        return;
+    }
+    let mut e = CatalogEntry { chain: p.key.to_string(), family, first: span.first, last: span.last, bytes, manifest: [0; 32], root, poster: *me, sig: [0; 64] };
+    e.sig = block::sign(&node.identity, &e.message(net));
+    add(Item::CatalogEntry(e));
 }
 
 /// Listings a replacement is offered for in one round, at most (each may be a root made from 16 MiB of units; the rest
@@ -1312,8 +1344,8 @@ const REPLACEMENTS_PER_ROUND: usize = 2;
 /// Rules version 10 (docs/ARC-ROOTS.md): for each listing of `family` of `p` that another entry of its heights may take
 /// the place of now (registry::Registry::may_supersede: a raw merge-mined one no one holds; from rules version 12 an ord
 /// one from before its chain's packed rows were listed), the root of its heights
-/// as this arcade makes it (in `unit`s: canonical for a merge-mined chain's blocks), offered when it differs and no
-/// entry for those heights waits (one that does is attested above when it is ours). Listings whose root comes out the
+/// as this arcade makes it (in `unit`s: canonical for a merge-mined chain's blocks), offered when it differs and the
+/// entries that wait for those heights leave room for it, as in [`offer_next`]. Listings whose root comes out the
 /// same are remembered and not made again.
 #[allow(clippy::too_many_arguments)]
 fn offer_replacements(node: &Node, net: &Net, reg: &Registry, p: &ChainParams, family: u8, unit: u8, me: &block::Key, height: u64) {
@@ -1328,7 +1360,7 @@ fn offer_replacements(node: &Node, net: &Net, reg: &Registry, p: &ChainParams, f
         if !reg.may_supersede(&l.id, height) || SAME.lock().unwrap().contains(&l.id) {
             continue;
         }
-        if catalog.all_waiting().any(|(_, o)| o.entry.chain == p.key && o.entry.family == family && o.entry.first == first && !catalog.stale(o, height)) {
+        if left_to_others(catalog, p.key, family, first, me, height) {
             continue;
         }
         // Ours waits for a block already.
@@ -1338,6 +1370,9 @@ fn offer_replacements(node: &Node, net: &Net, reg: &Registry, p: &ChainParams, f
         let Some((bytes, root)) = root_of(node, p, unit, first, last) else { continue };
         if (bytes, root) == (l.entry.bytes, l.entry.root) {
             SAME.lock().unwrap().insert(l.id);
+            continue;
+        }
+        if waits_with(catalog, p.key, family, (first, last), (bytes, root), height) {
             continue;
         }
         let mut e = CatalogEntry { chain: p.key.to_string(), family, first, last, bytes, manifest: [0; 32], root, poster: *me, sig: [0; 64] };
@@ -2180,6 +2215,56 @@ mod tests {
         assert!(c.auxpow.is_none() && b.auxpow.is_some());
         assert_eq!((c.id, c.txs.iter().map(|t| t.txid).collect::<Vec<_>>()), (b.id, b.txs.iter().map(|t| t.txid).collect::<Vec<_>>()));
         assert_eq!(segment::with_auxpow(&canon, &b.auxpow.unwrap().raw), raw.to_vec());
+    }
+
+    /// Beside another arcade's entry whose root isn't the one made here, this arcade's own goes once that one has waited
+    /// [`RIVAL_WAIT`] blocks; never beside one it stands behind or one with the same root.
+    #[test]
+    fn its_own_entry_goes_beside_an_unconfirmed_one() {
+        struct Twenty;
+        impl arcade_arc::catalog::Weights for Twenty {
+            fn weight(&self, _: &block::Key) -> u64 {
+                5
+            }
+            fn total(&self) -> u128 {
+                100
+            }
+        }
+        let t = crate::sitesvc::tests::setup();
+        let me = t.node.identity.verifying_key().to_bytes();
+        // Luckycoin's ord line past the switch, its first segment measured and its root made here.
+        let (net, p, family, at) = (params::TESTNET, arcade_chain::params::by_key("lky").unwrap(), segment::FAMILY_ORD, params::RULES_V12_HEIGHT + 1);
+        let (bytes, root) = (segment::table_bytes(RANGE) + 500, [77u8; 32]);
+        CUTS.lock().unwrap().insert((p.chain_no, family), Cut { ranges: vec![500], part: None, roots: BTreeMap::from([(0, (RANGE - 1, bytes, root))]) });
+        let theirs = |who: u8, root: Hash| {
+            let sk = ed25519_dalek::SigningKey::from_bytes(&[who; 32]);
+            let mut e = CatalogEntry { chain: p.key.into(), family, first: 0, last: RANGE - 1, bytes, manifest: [0; 32], root, poster: sk.verifying_key().to_bytes(), sig: [0; 64] };
+            e.sig = block::sign(&sk, &e.message(&net));
+            Item::CatalogEntry(e)
+        };
+        let ours = || waiting().into_iter().find(|i| matches!(i, Item::CatalogEntry(e) if e.poster == me && e.chain == p.key));
+        let offered = |c: &Catalog, height: u64| {
+            offer_next(&t.node, &net, c, p, family, family, &me, height);
+            let got = ours();
+            forget(&got.iter().cloned().collect::<Vec<_>>());
+            got
+        };
+        let mut c = Catalog::new(net, 1);
+        assert!(offered(&c, at).is_some(), "nobody has offered it");
+        c.apply(&[theirs(71, [1; 32])], at, &Twenty).unwrap();
+        assert!(offered(&c, at + RIVAL_WAIT - 1).is_none(), "offered lately: the others may still confirm it");
+        // One more a while later doesn't put it off again.
+        c.apply(&[theirs(72, [2; 32])], at + RIVAL_WAIT - 1, &Twenty).unwrap();
+        let own = offered(&c, at + RIVAL_WAIT).expect("theirs has waited: ours goes beside it");
+        assert!(matches!(&own, Item::CatalogEntry(e) if (e.first, e.last, e.bytes, e.root) == (0, RANGE - 1, bytes, root)));
+        // One with the root made here waits: it is attested (`round`), not offered again.
+        let mut same = c.clone();
+        same.apply(&[theirs(73, root)], at + RIVAL_WAIT, &Twenty).unwrap();
+        assert!(offered(&same, at + 5 * RIVAL_WAIT).is_none());
+        // The chain takes ours beside theirs, and then it is ours that waits.
+        c.apply(&[own], at + RIVAL_WAIT, &Twenty).unwrap();
+        assert!(offered(&c, at + 5 * RIVAL_WAIT).is_none(), "ours waits already");
+        CUTS.lock().unwrap().remove(&(p.chain_no, family));
     }
 
     #[test]

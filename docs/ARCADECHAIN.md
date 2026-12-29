@@ -722,10 +722,21 @@ never touch the coin. So the rules themselves are versioned, as Bitcoin and Doge
   block 0 on both). A block's header carries the version its height calls for (`Net::rules_at`); any other is refused.
   A header of a version this arcade doesn't know is refused with "update this arcade".
 - **A rule change** ships in a release with its version and a height some days ahead. Arcades that updated switch at
-  that height together; one that didn't stops there instead of following a branch of its own.
+  that height together; one that didn't can take no block from there on, and what it writes and takes instead is a
+  branch of its own.
+- **Left behind** (`arcaded::arcbehind`): an arcade sees that from the blocks themselves. One that follows on a block
+  it has, says a newer version than its own schedule gives that height, isn't dated ahead of the clock, and is signed by
+  a writer with draw weight shows that this writer went on. Once such writers hold more than half of all the draw weight
+  (each as it stands then), the arcade says it is left behind (`arc.status`: `rules.left_behind`, `chains.status`, the
+  event log, the Earn card). It is not caught up then: it doesn't lend the chain, starts no swap on it, and payments and
+  swap locks on it have no confirmations (`ChainDb::hold_money`). That holds over a restart, and ends with an update that
+  changes the rules there or when those writers write on its branch again. A writer that came back counts again only for
+  blocks made after an hour in which it wrote none here. The warning before the height ("The mesh", below) comes first.
+  The arcade goes on writing.
 - **The mesh:** every ARCADE frame carries the protocol (`PROTOCOL` 1) and the sender's rules schedule. Frames of a
   protocol under `MIN_PROTOCOL` aren't taken (arc.status counts such peers). An arcade on the mesh that schedules a
-  version this one doesn't know makes it say, in arc.status and on the Earn ARCADE card, "update before block N".
+  version this one doesn't know, or has at a later height, makes it say, in arc.status and on the Earn ARCADE card,
+  "update before block N".
 - **The versions so far** (testnet `arctest`): 3 from block 0 (blobs), 4 from 1,000 (ARCADE issues #6, #10, #11, #14,
   #20), 5 from 2,150 (fog storage: blocks valid without blob bytes, blob fees by class, a Temporary blob family;
   docs/FOGSTORE.md), 6 from `params::RULES_V6_HEIGHT` (Martin 2026-11-19: Permanent copy floor 3 with prices unchanged,
@@ -744,7 +755,14 @@ mesh protocol (§14.21), and, from the miner's Pepecoin testnet ban (arcade-v1 #
 height got the GX10 banned by the coin's nodes):
 - **The writer never signs two blocks on one parent** (`arcsvc::run_writer`), even after its chain went to another
   branch and back, or after a restart: the parents it wrote on are kept in `<home>/arc/<net>/wrote`. Two such blocks
-  are proof of cheating (§5.1), and with item 2 below they cost the writer everything it holds.
+  are proof of cheating (§5.1), and with item 2 below they cost the writer everything it holds. So the file is on the
+  disk before a block leaves (one that can't be saved stays here), it outlives the chain's removal, and a block of its
+  own key that another arcade shows uses the turn too. It can still be older than what the key did (a folder put back
+  from a backup): an arcade whose folder wasn't in use in the last 10 minutes (`writer-seen`) writes nothing until a
+  block newer than its start comes, or until 10 minutes have passed and it is as far as the arcades it hears and as
+  any height they told (`arcaded::arcturns`). So does one whose copy was taken off and is fetched again. The turn is
+  saved with the chain's lock free, since a busy disk can take seconds; the tip is looked at again before the block
+  leaves. Never run one key on two arcades at once.
 - **A peer that sends blocks that break the rules is ignored, as coin nodes ban one:** 5 such blocks in an hour and
   its ARCADE frames are ignored for an hour. Blocks only out of order, from too far back or early don't count.
 

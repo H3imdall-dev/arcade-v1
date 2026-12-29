@@ -226,6 +226,19 @@ impl Header {
         if version > params::RULES_KNOWN {
             return Err(DecodeError::Invalid("a block made under newer rules than this arcade knows: update this arcade"));
         }
+        Header::rest(version, r)
+    }
+
+    /// The header a block's bytes start with, whatever rules version it says, read in the form of the versions known
+    /// here. Only to see who signed it and what it says (an arcade left behind by the rules, arcaded's arcbehind): a
+    /// block is taken by [`Block::decode`] alone.
+    pub fn peek(block: &[u8]) -> Option<Header> {
+        let r = &mut Reader::new(block);
+        let version = r.u32().ok()?;
+        Header::rest(version, r).ok()
+    }
+
+    fn rest(version: u32, r: &mut Reader) -> Result<Header, DecodeError> {
         let height = r.u64()?;
         let prev = r.hash()?;
         let time = r.u64()?;
