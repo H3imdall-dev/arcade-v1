@@ -512,8 +512,8 @@
     popEl.style.left = Math.max(8, Math.min(innerWidth - w - 8, left ? r.left : r.right - w)) + "px";
     popEl.style.top = r.bottom + 6 + "px";
   }
-  // ARCADE ID's window opened (app.js aidOpen): no menu stays over what is to be signed.
-  document.addEventListener("arcade-id-window", closePop);
+  // ARCADE ID's window opened (app.js aidOpen): no menu or address suggestions stay over what is to be signed.
+  document.addEventListener("arcade-id-window", () => { closePop(); hideSug(); url.blur(); });
   document.addEventListener("pointerdown", (e) => { if (popEl && !popEl.contains(e.target) && !e.target.closest?.("#rs-menubtn,#rs-splitbtn,#rs-logobtn,.rs-tab")) closePop(); }, true);
   const mi = (ic, label, fn, extra = {}) => el("button", { disabled: extra.disabled, class: extra.cls, onclick: () => { closePop(); fn(); } }, el("span", { class: "rs-ic" }, ic), label, extra.kbd ? el("kbd", {}, extra.kbd) : null, extra.ck ? el("span", { class: "ck" }, "✓") : null);
   // The Arcade icon (top left) lists the screens: each opens in a tab to its right, like a start menu.
@@ -817,7 +817,7 @@
       else closeTab(st.tabs.findIndex((t) => same(t, st.focus)));
     }
     else if (c && k === "d") { e.preventDefault(); star(); }
-    else if (c && e.key === "\\") { e.preventDefault(); if (st.split) unsplit(st.split[st.pf]); else splitMenu(byId("rs-splitbtn")); }
+    else if (c && e.key === "\\") { e.preventDefault(); if (document.documentElement.classList.contains("aid-up")) return; if (st.split) unsplit(st.split[st.pf]); else splitMenu(byId("rs-splitbtn")); }
     else if (c && k === "tab") { e.preventDefault(); const a = all(), i = cur(); if (a.length) use(a[(i + (e.shiftKey ? a.length - 1 : 1) + a.length) % a.length]); }
     else if (c && /^[1-9]$/.test(e.key)) { const a = all(); const x = e.key === "9" ? a[a.length - 1] : a[+e.key - 1]; if (x) { e.preventDefault(); use(x); } }
     else if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); nav("back"); }
