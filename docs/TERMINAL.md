@@ -34,12 +34,14 @@ API (`rpc.help`): a command added to arcaded is in the Terminal at once.
 | confirm | commands | what happens |
 | --- | --- | --- |
 | `quote` | it takes `send` (wallet.send, ord.send, dunes.send, dd.mint, …) | built and shown first (`send: false`), signed only after you type `yes`, with one `client_ref` so a retry never pays twice |
-| `sign` | it signs or pays at once (a.tip, svc.pay, inscribe, tag.claim, faucet.welcome, …) | its arguments shown, then `yes` |
+| `sign` | it signs or pays at once (a.tip, svc.pay, inscribe, tag.claim, group.say, a.pay_to, faucet.welcome, …) | its arguments shown, then `yes` |
 | `danger` | it drops or changes something not easily undone (chains.remove, apps.uninstall, account.switch, update.now, …) | `yes` first |
 | `secret` | its arguments or answer hold secrets (wallet.phrase, wallet.create, wallet.link, …) | `yes` first; the line is never kept in the history |
 
 A line is also kept out of the history when its command takes a parameter `rpc.help` marks `secret` (a phrase, key,
-login, pin, …), when it names one (`phrase=`, `wif=`, `pass=`, …), and for every `view fill`.
+login, pin, …), when it names one (`phrase=`, `wif=`, `pass=`, …), and for every `view fill`. So is any line that looks
+like recovery words or a private key, typed after any command or none (`dist/secretline.js`); such lines are taken out
+of a history saved before this rule when the window opens.
 
 Before a send or a signing command goes, its `client_ref` is shown. If no answer comes (a timeout), `tx.status
 client_ref=…` says whether it went, and running it again with that same `client_ref` never pays twice.
