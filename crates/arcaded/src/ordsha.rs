@@ -2,7 +2,8 @@
 //! "already on chain?" step, and the background pass that hashes the inscriptions from before the table.
 //!
 //! The same thread fills each chain's maps.v1.iid from its maps.v1.map once (arcade_ledger::maps::fill: the map claims
-//! by inscription, for `explorer.maps_held`); the maps index adds new claims to it with each block.
+//! by inscription, for `explorer.maps_held`), before it hashes anything; the maps index adds new claims to it with each
+//! block.
 //!
 //! The pass waits while any chain installs or the ARCADE chain catches up, and goes a few thousand inscriptions at a
 //! time with a pause between, so it never competes with syncing; the ord index hashes new inscriptions itself.
@@ -76,10 +77,49 @@ fn ord_chains(node: &Node) -> Vec<&'static ChainParams> {
     out
 }
 
-/// The background pass, for each chain with an ord index here, smallest first.
+/// The chains here whose map index is whole: one still being read or taken in is left for a later round, so its table
+/// isn't marked done with claims missing.
+fn maps_chains(node: &Node) -> Vec<&'static ChainParams> {
+    ord_chains(node)
+        .into_iter()
+        .filter(|p| crate::chains::indexes_of(node, p).iter().any(|i| i == "maps"))
+        .filter(|p| crate::chains::index_building(node, p, "maps").is_none())
+        .collect()
+}
+
+/// What `explorer.maps_held` needs from before its table: the map claims by inscription. It doesn't use the hashes.
+fn fill_maps(node: &Node) {
+    for p in maps_chains(node) {
+        let mut added = 0u64;
+        loop {
+            if crate::chains::installing_now(node).is_some() {
+                return;
+            }
+            match arcade_ledger::maps::fill(&node.chain, p.chain_no, BATCH as usize) {
+                Ok(true) => {
+                    if added > 0 {
+                        eprintln!("maps {}: claims by inscription filled in ({added} more)", p.key);
+                    }
+                    break;
+                }
+                Ok(false) => added += BATCH,
+                Err(e) => {
+                    eprintln!("maps {}: {e} (tries again later)", p.key);
+                    break;
+                }
+            }
+            std::thread::sleep(PAUSE);
+        }
+    }
+}
+
+/// The background pass, for each chain with an ord index here, smallest first. The map claims go first, and again
+/// after each chain: hashing a long chain's older inscriptions takes hours, and an arcade that is new or just updated
+/// would say `complete: false` to every `explorer.maps_held` until then.
 pub fn run(node: Arc<Node>) {
     std::thread::sleep(Duration::from_secs(90));
     loop {
+        fill_maps(&node);
         let mut chains = ord_chains(&node);
         chains.sort_by_key(|p| arcade_ledger::ordsha::state(&node.chain, p.chain_no).map(|s| s.1).unwrap_or(0));
         for p in chains {
@@ -103,28 +143,7 @@ pub fn run(node: Arc<Node>) {
                 }
                 std::thread::sleep(PAUSE);
             }
-        }
-        for p in ord_chains(&node).into_iter().filter(|p| crate::chains::indexes_of(&node, p).iter().any(|i| i == "maps")) {
-            let mut added = 0u64;
-            loop {
-                if crate::chains::installing_now(&node).is_some() {
-                    break;
-                }
-                match arcade_ledger::maps::fill(&node.chain, p.chain_no, BATCH as usize) {
-                    Ok(true) => {
-                        if added > 0 {
-                            eprintln!("maps {}: claims by inscription filled in ({added} more)", p.key);
-                        }
-                        break;
-                    }
-                    Ok(false) => added += BATCH,
-                    Err(e) => {
-                        eprintln!("maps {}: {e} (tries again later)", p.key);
-                        break;
-                    }
-                }
-                std::thread::sleep(PAUSE);
-            }
+            fill_maps(&node);
         }
         // What came before this arcade kept HDPlay (arcade_ledger::hdplay::fill), with the maps.
         let hdplay_on = crate::hdplayset::running(&node);
@@ -145,5 +164,40 @@ pub fn run(node: Arc<Node>) {
             }
         }
         std::thread::sleep(Duration::from_secs(120));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcade_ledger::{maps, ord};
+    use arcade_store::KeyBuf;
+
+    /// An arcade new to the table of claims by inscription answers `explorer.maps_held` completely before any of the
+    /// older inscriptions is hashed.
+    #[test]
+    fn the_map_claims_are_filled_in_before_anything_is_hashed() {
+        let t = crate::sitesvc::tests::setup();
+        let c = t.p.chain_no;
+        t.node.app.store.write(|w| w.put(arcade_app::META, b"home_indexes", br#"["addresses","messages","ord","names","maps"]"#)).unwrap();
+        t.node.chain.add_indexer(c, Arc::new(ord::OrdIndexer::new(&["names", "maps"]))).unwrap();
+        t.node.chain.store(c).write(|w| {
+            for block in [5u64, 9, 1] {
+                let v = [block.to_be_bytes().as_slice(), &[block as u8; 36]].concat();
+                w.put(maps::MAP, &KeyBuf::new().u16(c).u8(7).bytes(b"dogemap").u64(block).done(), &v)?;
+            }
+            Ok(())
+        }).unwrap();
+        fill_maps(&t.node);
+        assert!(!maps::filled(&t.node.chain, c), "the index is still being built: not marked done");
+        t.node.chain.set_indexed_to(c, crate::chains::indexer_name("maps"), Some(2)).unwrap();
+        assert_eq!(crate::chains::installing_now(&t.node).map(|p| p.key), None);
+        fill_maps(&t.node);
+        assert!(maps::filled(&t.node.chain, c));
+        for block in [1u8, 5, 9] {
+            let row = t.node.chain.store(c).read(|r| r.get(maps::BY_IID, &KeyBuf::new().u16(c).bytes(&[block; 36]).done())).unwrap();
+            assert!(row.is_some_and(|v| v.ends_with(&(block as u64).to_be_bytes())), "block {block}");
+        }
+        assert!(arcade_ledger::ordsha::state(&t.node.chain, c).is_none(), "nothing hashed yet");
     }
 }
