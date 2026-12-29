@@ -111,6 +111,13 @@ Files are `{"name": "...", "type": "image/png", "data": "<base64>"}`. Amounts ar
 | `explorer.arc_machines` | `/api/v1/explorer/arc_machines` | public | — | The same as `mesh.sysinfo`, for apps (also `/r/explorer/arc_machines`). A record's `node` is the key an earner has in `explorer.arc_holders`. |
 | `explorer.arc_nodes` | `/api/v1/explorer/arc_nodes` | public | — | The Storage app's Nodes and Coins (also `/r/explorer/arc_nodes`): per arcade on the mesh and this one, its chains (mode, indexes, bytes with `size` measured / estimated / unknown), sealed, ready-to-seal-now (cut into segments) and listed-not-cut-yet bytes, `beta` for old arcades (they can't seal), its machine line when shared; `offmesh` owners of sealed copies not heard lately; per chain keepers, size, listed, segments, replicas, unheld; `totals`. Matched by node id only. Cached 10 s, at most 500 arcades. |
 
+### Hdplay
+
+| method | route | needs | params | what |
+|---|---|---|---|---|
+| `hdplay.status` | `/api/v1/hdplay/status` | read | — | HDPlay here (docs/HDPLAY.md): on (the setting), running (as this arcade started), env_off (ARCADE_HDPLAY=0), restart_needed. |
+| `hdplay.set` | `/api/v1/hdplay/set` | admin | on | Switch HDPlay off or on, from the next start (on by default; ARCADE_HDPLAY=0 overrides). Off: the ord index runs without it, its rows, journals and sealed segments here go, its questions go to an arcade keeping it, and it is neither sealed nor earned here. On again: taken up as a late start (kept and served, not sealed, until the ord index is built again). |
+
 ### Tx
 
 | method | route | needs | params | what |
@@ -367,7 +374,7 @@ from the arcade's own lookups, never from the page's words:
 | `explorer.hdplay` | `/api/v1/explorer/hdplay` | public | chain?, tag? | HDPlay games (docs/HDPLAY.md): without a tag every game on this chain; with one its id, owner, minters, settings now and their history, series (each with the listings file it was read from, `file`, or null), and whether it is test, built, lapsed or closed. |
 | `explorer.hdplay_saves` | `/api/v1/explorer/hdplay_saves` | public | chain?, tag, map?, address?, slot?, item?, offset?, n? | An HDPlay game's saves that count, newest first: on Dogemaps each map's (or one map's), on players' slots each slot's (address, slot to narrow it), on items each item's (or one item's). |
 | `explorer.hdplay_items` | `/api/v1/explorer/hdplay_items` | public | chain?, address, tag? | The HDPlay items an address holds now (of one game, or all). |
-| `explorer.hdplay_item` | `/api/v1/explorer/hdplay_item` | public | chain?, id | One HDPlay item: its game, series, kind, tier, holder, whether it counts, its opening (seed and roll), live listing, a market fee it owes, its mint offer. |
+| `explorer.hdplay_item` | `/api/v1/explorer/hdplay_item` | public | chain?, id | One HDPlay item: its status (sealed, for_sale, mint_offer, opened, owes_fee, inactive), canOpen, canList, its game, series, kind, tier, holder, whether it counts, its opening (seed and roll), live listing, a market fee it owes, its mint offer. |
 | `explorer.hdplay_opened` | `/api/v1/explorer/hdplay_opened` | public | chain?, address, tag? | The HDPlay items an address opened. |
 | `explorer.hdplay_listings` | `/api/v1/explorer/hdplay_listings` | public | chain?, tag, kind?, tier?, opened?, roll?, seller?, sort?, offset?, n? | One page of an HDPlay game's live listings. |
 | `explorer.hdplay_mint` | `/api/v1/explorer/hdplay_mint` | public | chain?, tag | An HDPlay game's mint: whether it is open, its owner, and each kind and tier's price, how many are left and how many there were. |

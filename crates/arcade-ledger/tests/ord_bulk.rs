@@ -412,6 +412,11 @@ fn build_equals_walk(ch: &Chain, what: &str) {
     walk_rest(&db, ch);
     assert_eq!(db.scan_all("core.v1.journal").unwrap().iter().map(|(k, _)| u32::from_be_bytes(k[3..7].try_into().unwrap())).min(), Some(settled + 1));
     same(&index_rows(&db), &want, what);
+    // (HDPlay's marks of the blocks it starts at are the build's as they are the walk's, where it is read.)
+    let hdplay = arcade_ledger::hdplay::from(ch.p).is_some();
+    assert_eq!(arcade_ledger::hdplay::started(&db, ch.p), hdplay, "{what}");
+    let marks = want.iter().find(|(t, _)| t == arcade_ledger::hdplay::STATE).unwrap().1.len();
+    assert_eq!(marks, if hdplay { 2 } else { 0 }, "{what}: the first block's, and listings files'");
     drop(db);
 
     // Cut short in the read (nothing kept), then after every few writes of the pass, each time by a fresh start.

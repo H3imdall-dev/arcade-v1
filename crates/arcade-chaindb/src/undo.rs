@@ -800,6 +800,18 @@ impl<'a, 'db> Logged<'a, 'db> {
         Ok(())
     }
 
+    /// Write a row that says something of this arcade only, in the block's own write: it is neither taken back with the
+    /// block nor in its journal record (crate::journal), so arcades with and without it have the same records.
+    pub fn put_unlogged(&self, table: &str, key: &[u8], val: &[u8]) -> Result<()> {
+        match self.under {
+            Under::Store(w) => w.put(table, key, val),
+            Under::Over(_, o) => {
+                o.set(table, key, Some(val));
+                Ok(())
+            }
+        }
+    }
+
     pub fn del(&self, table: &str, key: &[u8]) -> Result<()> {
         if let Some(old) = self.get(table, key)? {
             match self.under {

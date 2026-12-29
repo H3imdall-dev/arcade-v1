@@ -4177,9 +4177,9 @@ fn hdplay_unpaid(node: &Node, p: &'static ChainParams, listing: Option<(arcade_a
     let (net, at) = listing?;
     if !arcade_arc::segment::family_at(&net, f, at) {
         let kept = crate::arcseg::journal_span(node, p, f).is_some();
-        return Some(json!({"index": "hdplay", "why": if kept { "sealed and kept here with the maps, not paid on this network yet: the catalog takes the HDPlay family from rules version 14" } else { "kept here with the maps, not sealed: HDPlay was taken up here after its start block" }}));
+        return Some(json!({"index": "hdplay", "why": if kept { "sealed and kept here with the maps, not paid on this network yet: the catalog takes the HDPlay family from rules version 14" } else { "kept here with the maps, not sealed: HDPlay was taken up here after its start block, or this arcade was updated after the block listings files count from (docs/HDPLAY.md 1.7)" }}));
     }
-    (!fams.contains(&f)).then(|| json!({"index": "hdplay", "why": "kept here with the maps, not sealed: HDPlay was taken up here after its start block"}))
+    (!fams.contains(&f)).then(|| json!({"index": "hdplay", "why": "kept here with the maps, not sealed: HDPlay was taken up here after its start block, or this arcade was updated after the block listings files count from (docs/HDPLAY.md 1.7)"}))
 }
 
 /// Where Earn ARCADE stands for a coin kept here: sealing, the catalog, registration and pay.

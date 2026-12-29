@@ -100,7 +100,7 @@ Unknown fields are ignored.
 be bigger than 524,288 bytes: exactly as in the releases before listings files, so every arcade's sealed records agree
 on the blocks before it. A file inscribed before the height never counts, even when it is named after it. No new ARCADE
 rules version is needed: HDPlay's records are the same rows from the same blocks on every arcade that updates before
-the height.
+the height. One that updates after it keeps and serves HDPlay, but no longer seals it (section 1.7).
 
 ### 1.7 Indexed with the maps, sealed and paid
 
@@ -121,6 +121,12 @@ the height.
   owner operations and saves. Openings, listings, offers, sales and fees from before that time hang on moves it didn't see, so if any
   game's operation came before it, it stays **in part** (`"complete": false` in `explorer.hdplay`). Building the ord
   index again from its start makes it whole and sealable.
+- **A late update:** an arcade marks the block listings files count from (section 1.6) when it reads it with a version
+  that knows them. The mark is the arcade's own: it isn't in the sealed records, which stay the same with or without
+  it. An arcade that went past that block on an older version has no mark. It may have missed a file, or a deploy or
+  series naming one, so from its update on it says `"complete": false`, doesn't announce `hdplay`, and doesn't seal it.
+  Building the ord index again from its start makes it whole and sealable. An arcade updated before that block goes on
+  sealing with no gap.
 - **Who answers:** an arcade that has HDPlay whole announces `hdplay` among its indexes on the mesh. One that is in
   part, or switched off, sends `explorer.hdplay*` questions to such an arcade. With none on the mesh, it answers as
   far as it has read and says `"complete": false`.
@@ -321,7 +327,9 @@ must both be inscribed at or after it.
 
 **What an arcade keeps of a file.** Every arcade keeps a file in its sealed records for good, so it keeps only what
 HDPlay reads, and nothing a padded or careless file adds:
-- each item **once**: an `id` that appears again later in the file is left out (the first entry for it counts);
+- each item **once**: an `id` that appears again later in the file is left out (the first entry for it counts). Two
+  ways of writing one id are the same id, and it is kept in its standard form (64 lowercase hex digits, `i`, and a
+  number with no zeros in front);
 - only the fields HDPlay reads: `id`, `kind`, `tier`, `n`, `name`, `info`, `price` and `psbt`. Any other field is
   skipped as the file is read and not kept;
 - an offer only as a whole-koinu `price` with a `psbt` of at most **4,096 characters** (as an `offer` op allows at
@@ -367,7 +375,12 @@ ignored, as if it had no items. Anything naming the file that isn't by its signe
 a use (and counts for nothing itself). The file stays in the sealed records for good either way: nothing in them is
 ever deleted.
 
-The series shows the file's id (`"file"` in `explorer.hdplay`; null for a list).
+**After 4 uses, inscribe the file again with a new `nonce`** (section 1.3): that is a new file, with an id and 4 uses of
+its own. To spend none for nothing, wait until the file and every item in it are confirmed before you inscribe the
+deploy or series: a deploy sent while fewer than 10 of its items are in a block doesn't count and still uses the file
+once, and a series listed before some of its items are confirmed is fixed without them.
+
+The series shows the file's id in its standard form (`"file"` in `explorer.hdplay`; null for a list).
 
 A game bigger than 10,000 items uses more series: `n` has no end, and each series has its own file. A small deploy or
 series (a test of 50 crates, say) can still list its items directly, as before.

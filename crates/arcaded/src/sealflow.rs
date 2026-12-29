@@ -422,7 +422,7 @@ fn pass(node: &Arc<Node>) {
         for &(fam, _) in crate::arcseg::journaled() {
             if node.chain.journal_from(c, fam).ok().flatten().is_some() && crate::arcseg::journal_span(node, p, fam).is_none() {
                 v.notes.push(if fam == arcade_chaindb::journal::HDPLAY {
-                    "HDPlay was taken up here after its start block (docs/HDPLAY.md): it is kept and served, not sealed".to_string()
+                    "HDPlay was taken up here after its start block, or this arcade was updated after the block listings files count from (docs/HDPLAY.md 1.7): it is kept and served, not sealed".to_string()
                 } else {
                     format!("the {} index came from a copy: rebuild it to seal and earn it", crate::arcseg::family_name(fam))
                 });

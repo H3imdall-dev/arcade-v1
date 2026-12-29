@@ -34,7 +34,8 @@
 //!   maps.hdplay.v2.sale_by  C|address (var)|iid|h u32|txid -> ()
 //!   maps.hdplay.v2.fee      C|iid                      -> {owed, sold_for, to, h}
 //!   maps.hdplay.v2.mint     C|iid                      -> {price, pay, to, sig, pk, t, v, psbt, by, h; sold txid, buyer, sh once minted}
-//!   maps.hdplay.v2.state    C|"fill"                   -> the fill's place (not undo-logged; [`fill`])
+//!   maps.hdplay.v2.state    C|"fill"                   -> the fill's place (not undo-logged; [`fill`]); C|"start", C|"files": the
+//!                                                         blocks read here with HDPlay running ([`mark_start`])
 //!   maps.hdplay.v2.seen     C|sha256(signer \n text)   -> number u64: a signed op, read once ([`signed`])
 //!   maps.hdplay.v2.list_tag C|tag (var)|iid            -> (): a game's listings
 //!   maps.hdplay.v2.fee_tag  C|tag (var)|iid            -> (): a game's unpaid fees
@@ -746,9 +747,10 @@ impl<'de> serde::Deserialize<'de> for Head {
                 // (A member written twice: the last, as serde_json's own maps. Not a string: as if it weren't there.)
                 while let Some(k) = m.next_key::<String>()? {
                     match k.as_str() {
-                        "p" => h.p = m.next_value::<Value>()?.as_str().map(str::to_string),
-                        "op" => h.op = m.next_value::<Value>()?.as_str().map(str::to_string),
-                        "tag" => h.tag = m.next_value::<Value>()?.as_str().map(str::to_string),
+                        // (Longer than INFO_MOST is no p, op or tag of HDPlay's either.)
+                        "p" => h.p = m.next_value_seed(Within(INFO_MOST))?.and_then(text_of),
+                        "op" => h.op = m.next_value_seed(Within(INFO_MOST))?.and_then(text_of),
+                        "tag" => h.tag = m.next_value_seed(Within(INFO_MOST))?.and_then(text_of),
                         _ => {
                             m.next_value::<IgnoredAny>()?;
                         }
@@ -761,10 +763,140 @@ impl<'de> serde::Deserialize<'de> for Head {
     }
 }
 
-/// Whether `body` is an HDPlay op, read without building it ([`Head`]) when it is bigger than any op but a file.
+fn text_of(v: Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// Reads one JSON value as serde_json reads a [`Value`] (what one refuses, the other refuses), building it only while
+/// it can still be written in this many bytes: a value of any size and shape takes little memory. A string is kept up
+/// to that many bytes, a list or an object up to [`INFO_MOST`] at most. None: bigger. (What is counted is the least it
+/// takes, so a value a little over may still be kept: who keeps it checks its exact size, as [`entry_of`] does.)
+struct Within(usize);
+
+impl<'de> serde::de::DeserializeSeed<'de> for Within {
+    type Value = Option<Value>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<Option<Value>, D::Error> {
+        Ok(d.deserialize_any(self)?.map(|x| x.0))
+    }
+}
+
+/// A value inside another: with the least bytes it takes.
+struct Inside(Within);
+
+impl<'de> serde::de::DeserializeSeed<'de> for Inside {
+    type Value = Option<(Value, usize)>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_any(self.0)
+    }
+}
+
+/// serde_json's name for a raw value (its `raw_value` feature, on in every build: Cargo.toml): an object whose first key
+/// it is stands for the JSON text in that key's string.
+const RAW_VALUE: &str = "$serde_json::private::RawValue";
+
+impl Within {
+    fn scalar(self, v: Value) -> Option<(Value, usize)> {
+        (self.0 > 0).then_some((v, 1))
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Within {
+    type Value = Option<(Value, usize)>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(self.scalar(Value::Null))
+    }
+    fn visit_bool<E>(self, x: bool) -> std::result::Result<Self::Value, E> {
+        Ok(self.scalar(json!(x)))
+    }
+    fn visit_i64<E>(self, x: i64) -> std::result::Result<Self::Value, E> {
+        Ok(self.scalar(json!(x)))
+    }
+    fn visit_u64<E>(self, x: u64) -> std::result::Result<Self::Value, E> {
+        Ok(self.scalar(json!(x)))
+    }
+    fn visit_f64<E>(self, x: f64) -> std::result::Result<Self::Value, E> {
+        Ok(self.scalar(json!(x)))
+    }
+    fn visit_str<E>(self, x: &str) -> std::result::Result<Self::Value, E> {
+        Ok((x.len() <= self.0).then(|| (json!(x), x.len() + 2)))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut q: A) -> std::result::Result<Self::Value, A::Error> {
+        let most = self.0.min(INFO_MOST);
+        let mut out = Vec::new();
+        // (An opening bracket, then each element with the comma or bracket after it: never more than it takes.)
+        let mut size = 1;
+        let mut fits = size <= most;
+        while let Some(e) = q.next_element_seed(Inside(Within(if fits { most } else { 0 })))? {
+            match e {
+                Some((v, n)) if fits && size + n < most => {
+                    size += n + 1;
+                    out.push(v);
+                }
+                _ => {
+                    fits = false;
+                    out = Vec::new();
+                }
+            }
+        }
+        Ok(fits.then_some((Value::Array(out), size.max(2))))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> std::result::Result<Self::Value, A::Error> {
+        use serde::de::Error;
+        let most = self.0.min(INFO_MOST);
+        // Each member's last value, as serde_json's own maps keep it: one too big may still be written again, smaller.
+        // Only the names can't get smaller: once they alone are too much, nothing more is kept.
+        let mut out: std::collections::BTreeMap<String, Option<(Value, usize)>> = std::collections::BTreeMap::new();
+        let mut names = 1;
+        let mut fits = names <= most;
+        let mut first = true;
+        while let Some(k) = m.next_key::<String>()? {
+            if std::mem::take(&mut first) && k == RAW_VALUE {
+                let text = m.next_value::<String>()?;
+                let mut d = serde_json::Deserializer::from_str(&text);
+                let v = serde::Deserializer::deserialize_any(&mut d, self).map_err(A::Error::custom)?;
+                d.end().map_err(A::Error::custom)?;
+                return Ok(v);
+            }
+            let v = m.next_value_seed(Inside(Within(if fits { most } else { 0 })))?;
+            if !fits {
+                continue;
+            }
+            if !out.contains_key(&k) {
+                // (The name's quotes, colon, comma and a value of one byte.)
+                names += k.len() + 5;
+                fits = names <= most;
+            }
+            if fits {
+                out.insert(k, v);
+            } else {
+                out.clear();
+            }
+        }
+        if !fits {
+            return Ok(None);
+        }
+        let mut size = names;
+        let mut o = serde_json::Map::new();
+        for (k, v) in out {
+            let Some((v, n)) = v else { return Ok(None) };
+            size += n - 1;
+            o.insert(k, v);
+        }
+        Ok((size <= most).then_some((Value::Object(o), size.max(2))))
+    }
+}
+
+/// Whether `body` is an HDPlay op, read without building it ([`Head`]) when it is bigger than any op but a file (and so
+/// one only if it is a file).
 fn is_op(body: &[u8]) -> bool {
     if body.len() > BODY_MOST {
-        serde_json::from_slice::<Head>(body).is_ok_and(|h| h.p.as_deref() == Some(P))
+        serde_json::from_slice::<Head>(body).is_ok_and(|h| h.p.as_deref() == Some(P) && h.op.as_deref() == Some("items"))
     } else {
         serde_json::from_slice::<Value>(body).is_ok_and(|v| v["p"] == P)
     }
@@ -984,7 +1116,8 @@ fn take_series(l: &Logged, c: u16, b: &Born, tag: &str, g: u64, n: u32, test: bo
         // (Before listings files' height a string is no list, as in the releases before them.)
         Value::String(_) if !files_on(b) => return Ok(false),
         Value::String(id) => match file_items(l, c, b, tag, n, id, signer)? {
-            Some(x) => Some((id.clone(), x)),
+            // (Its id in the standard form, however the op writes it.)
+            Some(x) => Some((parse_iid(id).map_or_else(|| id.clone(), |i| iid_str(&i)), x)),
             None => return Ok(false),
         },
         _ => None,
@@ -1053,7 +1186,7 @@ fn take_series(l: &Logged, c: u16, b: &Born, tag: &str, g: u64, n: u32, test: bo
 
 /// One entry of a listings file as read ([`items_file`]): only the fields HDPlay reads ([`FILE_FIELDS`]); any other
 /// member is skipped as it is read, never built. (A member written twice: the last, as serde_json's own maps.) Not an
-/// object: None, left out.
+/// object, or a field but the offer's too big for any item to keep ([`Within`]): None, left out.
 struct Slot(Option<serde_json::Map<String, Value>>);
 
 impl<'de> serde::Deserialize<'de> for Slot {
@@ -1066,15 +1199,25 @@ impl<'de> serde::Deserialize<'de> for Slot {
                 f.write_str("an item entry")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> std::result::Result<Slot, A::Error> {
-                let mut e = serde_json::Map::new();
+                // (None: a field whose last value is too big.)
+                let mut e: std::collections::BTreeMap<String, Option<Value>> = std::collections::BTreeMap::new();
                 while let Some(k) = m.next_key::<String>()? {
                     if FILE_FIELDS.contains(&k.as_str()) {
-                        e.insert(k, m.next_value::<Value>()?);
+                        // (An id is kept in its standard form, so it may be written longer here.)
+                        let most = match k.as_str() {
+                            "id" => usize::MAX,
+                            "psbt" => PSBT_MOST,
+                            _ => INFO_MOST,
+                        };
+                        let v = m.next_value_seed(Within(most))?;
+                        e.insert(k, v);
                     } else {
                         m.next_value::<IgnoredAny>()?;
                     }
                 }
-                Ok(Slot(Some(e)))
+                // (A price or psbt too big is none: the entry is kept without its offer.)
+                e.retain(|k, v| v.is_some() || !matches!(k.as_str(), "price" | "psbt"));
+                Ok(Slot(e.into_iter().map(|(k, v)| Some((k, v?))).collect()))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut q: A) -> std::result::Result<Slot, A::Error> {
                 while q.next_element::<IgnoredAny>()?.is_some() {}
@@ -1122,7 +1265,7 @@ impl<'de> serde::Deserialize<'de> for FileBody {
                 let mut f = FileBody { n: None, items: None };
                 while let Some(k) = m.next_key::<String>()? {
                     match k.as_str() {
-                        "n" => f.n = m.next_value::<Value>()?.as_u64(),
+                        "n" => f.n = m.next_value_seed(Within(INFO_MOST))?.and_then(|n| n.as_u64()),
                         // (Not a list: no entries, and the file counts for nothing.)
                         "items" => f.items = m.next_value::<ItemsOf>()?.0,
                         _ => {
@@ -1193,7 +1336,7 @@ impl<'de> serde::Deserialize<'de> for ItemsOf {
 /// series too big to fit in its deploy or series. Inscribed by its signer to its own address, signed like every op,
 /// from [`FILES_FROM`]; `n` the series it is for, `items` 1 to [`MOST_ITEMS`] entries in at most [`FILE_MOST`] bytes.
 /// What is kept is only what HDPlay reads: each item once (the first entry for an id), the valid entries only
-/// ([`entry_of`]), their [`FILE_FIELDS`], and an offer only as a whole-koinu `price` with a `psbt` of at most
+/// ([`entry_of`]), their [`FILE_FIELDS`] with the id in its standard form ([`iid_str`]), and an offer only as a whole-koinu `price` with a `psbt` of at most
 /// [`PSBT_MOST`] characters. Its head (signer, tag, `n`, number, count, uses) is a row of its own, read first. Which
 /// entries are the signer's items is checked when a deploy or series takes it ([`take_series`]), as for a list, so an
 /// arcade that fills in the file before its items keeps it whole. It counts for nothing on its own.
@@ -1204,19 +1347,10 @@ fn items_file(l: &Logged, c: u16, b: &Born, tag: &str, signer: &str) -> Result<(
     let mut seen = std::collections::HashSet::new();
     let mut keep = Vec::new();
     for Slot(e) in list {
-        let Some(mut e) = e.map(Value::Object) else { continue };
-        let Some(iid) = e["id"].as_str().and_then(parse_iid) else { continue };
-        if entry_of(&e).is_none() || !seen.insert(iid) {
-            continue;
+        let Some((iid, e)) = e.and_then(kept_entry) else { continue };
+        if seen.insert(iid) {
+            keep.push(e);
         }
-        let offer = e["price"].as_u64().is_some_and(|x| x > 0) && e["psbt"].as_str().is_some_and(|x| x.len() <= PSBT_MOST);
-        if !offer {
-            if let Some(m) = e.as_object_mut() {
-                m.remove("price");
-                m.remove("psbt");
-            }
-        }
-        keep.push(e);
     }
     if keep.is_empty() {
         return Ok(());
@@ -1224,6 +1358,22 @@ fn items_file(l: &Logged, c: u16, b: &Born, tag: &str, signer: &str) -> Result<(
     let key = k(c, b.iid);
     jput(l, FILE, &key, &json!({"s": signer, "tag": tag, "n": n, "h": b.height, "number": b.number, "count": keep.len(), "uses": 0}))?;
     jput(l, FILE_ITEMS, &key, &json!({"items": keep}))
+}
+
+/// One entry of a listings file as it is kept, with its item (None: not valid, left out).
+fn kept_entry(e: serde_json::Map<String, Value>) -> Option<([u8; 36], Value)> {
+    let mut e = Value::Object(e);
+    let iid = e["id"].as_str().and_then(parse_iid)?;
+    entry_of(&e)?;
+    e["id"] = json!(iid_str(&iid));
+    let offer = e["price"].as_u64().is_some_and(|x| x > 0) && e["psbt"].as_str().is_some_and(|x| x.len() <= PSBT_MOST);
+    if !offer {
+        if let Some(m) = e.as_object_mut() {
+            m.remove("price");
+            m.remove("psbt");
+        }
+    }
+    Some((iid, e))
 }
 
 /// The entries of listings file `id`, when a deploy or series by `signer` for series `n` of `tag` may use it: the file
@@ -2343,7 +2493,8 @@ pub fn slot_saves(db: &ChainDb, p: &ChainParams, tag: &str, q: &Value, offset: u
 /// before this index ran. With one, openings, listings, offers, sales and fees of that time are missing here.
 ///
 /// Past the chain's first HDPlay block that takes having read that block itself ([`started`]): an arcade that went over it
-/// on an older version finds nothing in the fill that says what moved meanwhile.
+/// on an older version finds nothing in the fill that says what moved meanwhile. The same from the first block listings
+/// files count from.
 pub fn filled(db: &ChainDb, p: &ChainParams) -> bool {
     let c = p.chain_no;
     let past = || {
@@ -2355,14 +2506,35 @@ pub fn filled(db: &ChainDb, p: &ChainParams) -> bool {
 
 /// Whether HDPlay ran here when the chain's first HDPlay block was read ([`mark_start`]). Only then is its journal here
 /// the same as every other such arcade's: it is sealed, offered and earned with only then.
+///
+/// Once the index has read the block listings files count from ([`files_from`]), it must have read that one with this
+/// version too: an arcade that went over it on an older one kept no file from there on, and wrote other rows for a
+/// deploy or series naming one. Building the ord index again makes it whole.
 pub fn started(db: &ChainDb, p: &ChainParams) -> bool {
-    db.store(p.chain_no).read(|r| r.get(STATE, &state_key(p.chain_no, b"start"))).ok().flatten().as_deref() == from(p).map(u32::to_be_bytes).as_ref().map(|b| &b[..])
+    let c = p.chain_no;
+    // (How far it has read first: the mark is written with the block, so it is there for any height seen here.)
+    let to = db.indexed_to(c, "ord.v1").ok().flatten();
+    let mark = |what: &[u8]| db.store(c).read(|r| r.get(STATE, &state_key(c, what))).ok().flatten();
+    let has = |what: &[u8], h: Option<u32>| h.is_some_and(|h| mark(what).as_deref() == Some(&h.to_be_bytes()[..]));
+    let past_files = first_read(p, files_from(p)).is_some_and(|f| to.is_some_and(|t| t >= f));
+    has(b"start", from(p)) && (!past_files || has(b"files", files_from(p)))
 }
 
-/// The block at `height` is read with HDPlay running: the chain's first HDPlay block is marked, in its own journal.
+/// The first block the ord index reads at or after `h`.
+fn first_read(p: &ChainParams, h: Option<u32>) -> Option<u32> {
+    h.map(|h| h.max(crate::ord::ord_start(p).unwrap_or(0)))
+}
+
+/// The block at `height` is read with HDPlay running: the chain's first HDPlay block is marked, in its own journal. The
+/// first block listings files count from is marked too, outside the journal and the undo log: older versions wrote no
+/// such mark, and every arcade's records stay the same whatever it says. (Undone, that block is marked again when it is
+/// read again; until then the index is below it and the mark isn't asked for.)
 pub(crate) fn mark_start(l: &Logged, p: &ChainParams, height: u32) -> Result<()> {
-    if from(p).is_some_and(|f| height == f.max(crate::ord::ord_start(p).unwrap_or(0))) {
+    if first_read(p, from(p)) == Some(height) {
         l.put(STATE, &state_key(p.chain_no, b"start"), &from(p).unwrap_or(0).to_be_bytes())?;
+    }
+    if first_read(p, files_from(p)) == Some(height) {
+        l.put_unlogged(STATE, &state_key(p.chain_no, b"files"), &files_from(p).unwrap_or(0).to_be_bytes())?;
     }
     Ok(())
 }
@@ -2370,7 +2542,8 @@ pub(crate) fn mark_start(l: &Logged, p: &ChainParams, height: u32) -> Result<()>
 /// Adds up to `most` inscriptions' worth of what came before this index ran (from the chain's first HDPlay block):
 /// candidate items still at their maker's address, and the ops that don't hang on moves (deploys, series, owner ops,
 /// saves), in number order. Not undo-logged: these blocks are long settled. Says whether it is done; [`filled`] says
-/// whether that is everything.
+/// whether that is everything. An index that read HDPlay from its first block on ([`started`]) has all of it already:
+/// done, with nothing read again (its rows are its journal's, and none may be put beside it).
 pub fn fill(db: &ChainDb, p: &ChainParams, most: usize) -> Result<bool> {
     let c = p.chain_no;
     let Some(start) = from(p) else { return Ok(true) };
@@ -2378,6 +2551,10 @@ pub fn fill(db: &ChainDb, p: &ChainParams, most: usize) -> Result<bool> {
     let fk = state_key(c, b"fill");
     let at = store.read(|r| r.get(STATE, &fk))?;
     if matches!(at.as_deref(), Some(b"done" | b"part")) {
+        return Ok(true);
+    }
+    if started(db, p) {
+        store.write(|w| w.put(STATE, &fk, b"done"))?;
         return Ok(true);
     }
     // The place: (next number, end number, whether an operation was found). The end: the numbers there were when the
@@ -2534,6 +2711,187 @@ mod tests {
         }
         assert_eq!(seen.len(), 6, "every name comes up");
         assert_eq!(draw("ab", 0, &[]), None);
+    }
+
+    /// How a listings file was read before [`Within`]: the fields HDPlay reads, each built whole.
+    fn built_whole(json: &str) -> std::result::Result<Option<serde_json::Map<String, Value>>, String> {
+        struct Old(Option<serde_json::Map<String, Value>>);
+        impl<'de> serde::Deserialize<'de> for Old {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = Old;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("an object")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> std::result::Result<Old, A::Error> {
+                        let mut e = serde_json::Map::new();
+                        while let Some(k) = m.next_key::<String>()? {
+                            if FILE_FIELDS.contains(&k.as_str()) || matches!(k.as_str(), "p" | "op" | "tag") {
+                                e.insert(k, m.next_value::<Value>()?);
+                            } else {
+                                m.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                        Ok(Old(Some(e)))
+                    }
+                }
+                d.deserialize_map(V)
+            }
+        }
+        serde_json::from_str::<Old>(json).map(|o| o.0).map_err(|e| e.to_string())
+    }
+
+    /// Values of every kind and many sizes, as JSON text.
+    fn shapes() -> Vec<String> {
+        let mut v: Vec<String> = [
+            "null", "true", "false", "0", "1", "-1", "7", "1000", "1001", "18446744073709551615", "18446744073709551616", "-9223372036854775809", "1.0", "1.5", "1e8", "-0", "-0.0",
+            "1e999", "-1e999", "1e-999", "01", "1.", "NaN", "tru", "", "\"\"", "\"crate\"", "\"items\"", "\"hdplay\"", "\"\\u0068dplay\"", "\"\\ud800\"", "\"\\ud83d\\ude00\"", "\"a\nb\"",
+            "[]", "{}", "[1,]", "{\"a\":1,}", "[1 2]", "{\"a\" 1}", "{1:2}", "[", "{", "[1e999]", "{\"a\":[1e999]}", "[\"\\udc00\"]", "{\"\\ud800\":1}", "[1.50,1E2,100000000000000000000000]",
+            "{\"a\":1,\"a\":2}", "{\"b\":1,\"a\":2,\"b\":null}", " [ 1 , { \"x\" : [ ] } ] ",
+        ].iter().map(|s| s.to_string()).collect();
+        // serde_json's raw value name, first and not, whole and broken, one inside another.
+        for x in ["\"5\"", "5", "\"[1,2]\"", "\"[1,\"", "\"\"", "\"1 2\"", "null", "\"\\\"crate\\\"\"", "\"1\",\"b\":2", "\"[1e999]\""] {
+            v.push(format!("{{\"{RAW_VALUE}\":{x}}}"));
+            v.push(format!("{{\"a\":0,\"{RAW_VALUE}\":{x}}}"));
+            v.push(format!("[{{\"{RAW_VALUE}\":{x}}}]"));
+            v.push(json!({ RAW_VALUE: format!("{{\"{RAW_VALUE}\":{x}}}") }).to_string());
+        }
+        // A depth serde_json refuses, and just under it.
+        for d in [5, 60, 100, 120, 124, 125, 126, 127, 128, 129, 5000] {
+            v.push(format!("{}{}", "[".repeat(d), "]".repeat(d)));
+            v.push(format!("{}1{}", "{\"a\":".repeat(d), "}".repeat(d)));
+        }
+        // Around every limit: strings (plain and escaped), lists, members, names, a name written many times.
+        for n in [1usize, 31, 32, 33, 63, 64, 65, 126, 127, 128, 169, 170, 171, 254, 255, 256, 257, 505, 508, 509, 510, 511, 512, 513, 600, 4095, 4096, 4097, 20_000] {
+            v.push(json!("x".repeat(n)).to_string());
+            v.push(json!("\u{1}".repeat(n)).to_string());
+            v.push(json!("\u{e9}".repeat(n)).to_string());
+            v.push(json!("\"".repeat(n)).to_string());
+            v.push(json!(["x".repeat(n)]).to_string());
+            v.push(json!({"a": "x".repeat(n)}).to_string());
+            v.push(json!({"x".repeat(n): 1}).to_string());
+            v.push(json!({"\n".repeat(n): {}}).to_string());
+            v.push(json!(vec![0; n]).to_string());
+            v.push(json!(vec![Value::Null; n]).to_string());
+            v.push(json!(vec![json!({}); n]).to_string());
+            v.push(json!(vec![json!([]); n]).to_string());
+            v.push(json!(vec![123_456_789; n / 8 + 1]).to_string());
+            v.push(json!((0..n / 6 + 1).map(|i| (format!("{i:02}"), json!(1))).collect::<serde_json::Map<_, _>>()).to_string());
+            v.push(format!("{{{}}}", vec!["\"a\":1"; n].join(",")));
+            v.push(format!("{{\"a\":{},\"a\":1}}", json!("x".repeat(n))));
+            v.push(format!("{{\"a\":1,\"a\":{}}}", json!(vec![1; n])));
+            v.push(format!("{{\"a\":{},\"b\":{{\"a\":{},\"a\":[]}}}}", json!("x".repeat(n / 2)), json!(vec![1; n])));
+        }
+        // And made up at random, from the same seed each time.
+        let mut s = 7u64;
+        fn next(s: &mut u64) -> u64 {
+            *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            *s >> 33
+        }
+        fn make(s: &mut u64, deep: u32) -> String {
+            match next(s) % if deep == 0 { 6 } else { 10 } {
+                0 => "null".into(),
+                1 => next(s).to_string(),
+                2 => format!("{}.{}e{}", next(s) % 100, next(s) % 1000, next(s) % 20),
+                3 => format!("-{}", next(s) % 1000),
+                4 => json!("\u{7}y".repeat(next(s) as usize % 12)).to_string(),
+                5 => json!("z".repeat(next(s) as usize % 90)).to_string(),
+                6 | 7 => format!("[{}]", (0..next(s) % 9).map(|_| make(s, deep - 1)).collect::<Vec<_>>().join(",")),
+                _ => format!("{{{}}}", (0..next(s) % 9).map(|_| format!("\"{}\":{}", "k".repeat(next(s) as usize % 5), make(s, deep - 1))).collect::<Vec<_>>().join(",")),
+            }
+        }
+        v.extend((0..3000).map(|_| make(&mut s, 4)));
+        v
+    }
+
+    /// Every field of an entry, and a file's `p`, `op`, `tag` and `n`, read with little memory ([`Within`]) comes to what
+    /// building it whole came to: the same bodies refused, the same entries left out, the same bytes kept.
+    #[test]
+    fn a_file_is_read_as_if_built_whole() {
+        let id = format!("{:064x}i0", 7);
+        let base = [("id", json!(id).to_string()), ("kind", "\"crate\"".into()), ("price", "5".into()), ("psbt", "\"cHNidP8B\"".into())];
+        let entry = |more: &str| format!("{{{},{more}}}", base.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect::<Vec<_>>().join(","));
+        let kept = |m: Option<serde_json::Map<String, Value>>| m.and_then(kept_entry).map(|(i, e)| (i, e.to_string()));
+        let shapes = shapes();
+        let (mut refused, mut out, mut stay) = (0, 0, 0);
+        for x in &shapes {
+            for f in FILE_FIELDS {
+                // Its last value, one written again after it, and alone in its entry.
+                for text in [entry(&format!("\"{f}\":{x}")), entry(&format!("\"{f}\":{x},\"{f}\":2")), entry(&format!("\"{f}\":{x},\"{f}\":null")), format!("{{\"{f}\":{x}}}")] {
+                    let old = built_whole(&text);
+                    let new = serde_json::from_str::<Slot>(&text).map_err(|e| e.to_string());
+                    assert_eq!(old.is_err(), new.is_err(), "{text}");
+                    let (Ok(old), Ok(new)) = (old, new) else {
+                        refused += 1;
+                        continue;
+                    };
+                    let (old, new) = (kept(old), kept(new.0));
+                    assert_eq!(old, new, "{text}");
+                    *(if new.is_some() { &mut stay } else { &mut out }) += 1;
+                }
+            }
+            // The members before the entries.
+            for f in ["p", "op", "tag", "n"] {
+                for text in [format!("{{\"{f}\":{x}}}"), format!("{{\"{f}\":{x},\"{f}\":\"items\"}}"), format!("{{\"{f}\":7,\"{f}\":{x}}}")] {
+                    let old = built_whole(&text).map(Option::unwrap_or_default);
+                    if f == "n" {
+                        let new = serde_json::from_str::<FileBody>(&text);
+                        assert_eq!(old.is_err(), new.is_err(), "{text}");
+                        if let (Ok(old), Ok(new)) = (old, new) {
+                            assert_eq!(old["n"].as_u64(), new.n, "{text}");
+                        }
+                        continue;
+                    }
+                    let new = serde_json::from_str::<Head>(&text);
+                    assert_eq!(old.is_err(), new.is_err(), "{text}");
+                    if let (Ok(old), Ok(new)) = (old, new) {
+                        let (o, n) = (old[f].as_str(), match f {
+                            "p" => new.p.as_deref(),
+                            "op" => new.op.as_deref(),
+                            _ => new.tag.as_deref(),
+                        });
+                        assert_eq!((o == Some(P), o == Some("items"), o.filter(|t| tag_ok(t))), (n == Some(P), n == Some("items"), n.filter(|t| tag_ok(t))), "{text}");
+                    }
+                }
+            }
+        }
+        assert!(refused > 100 && out > 1000 && stay > 1000, "{refused} {out} {stay}");
+    }
+
+    /// What is built of one value stays small, whatever its size: past the limit it is read to its end and dropped.
+    #[test]
+    fn a_value_too_big_is_not_built() {
+        let read = |s: &str, most: usize| serde::de::DeserializeSeed::deserialize(Within(most), &mut serde_json::Deserializer::from_str(s)).unwrap();
+        for x in [json!(vec![json!({"a": 0}); 1000]), json!("x".repeat(513)), json!({"a": vec![0; 300]}), json!({"x".repeat(520): 0})] {
+            assert_eq!(read(&x.to_string(), INFO_MOST), None);
+        }
+        // Whatever fits is kept as it is, and what is a little over is for the exact rule.
+        for n in 500..=INFO_MOST {
+            let x = json!("x".repeat(n));
+            assert_eq!(read(&x.to_string(), INFO_MOST), Some(x));
+        }
+        let long = json!("x".repeat(4096));
+        assert_eq!((read(&long.to_string(), PSBT_MOST), read(&json!([long]).to_string(), PSBT_MOST)), (Some(long), None));
+    }
+
+    /// Over the size of every other op, only an `items` op counts (what the fill takes as an op it can have missed).
+    #[test]
+    fn a_big_body_is_an_op_only_when_it_is_a_file() {
+        let body = |op: &str, pad: usize| json!({"p": P, "op": op, "tag": "a", "pad": "x".repeat(pad)}).to_string().into_bytes();
+        for op in ["save", "deploy", "items"] {
+            assert!(is_op(&body(op, 10)));
+            assert_eq!(is_op(&body(op, BODY_MOST)), op == "items", "{op}");
+        }
+        assert!(!is_op(json!({"p": "other", "op": "items", "pad": "x".repeat(BODY_MOST)}).to_string().as_bytes()));
+    }
+
+    /// serde_json reads its own raw value name alike in every build (Cargo.toml): the JSON in its string, or refused.
+    #[test]
+    fn the_raw_value_name_reads_alike_in_every_build() {
+        let v: Value = serde_json::from_str(&json!({"a": {RAW_VALUE: "[1,2]"}}).to_string()).unwrap();
+        assert_eq!(v, json!({"a": [1, 2]}));
+        assert!(serde_json::from_str::<Value>(&json!({ RAW_VALUE: 5 }).to_string()).is_err());
     }
 
     #[test]

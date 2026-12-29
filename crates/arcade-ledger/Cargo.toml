@@ -15,7 +15,10 @@ hex = "0.4.3"
 regex = "1.13.1"
 secp256k1 = { version = "0.29", features = ["global-context", "recovery"] }
 serde = "1.0.229"
-serde_json = "1.0.154"
+# raw_value: the desktop app's crates turn it on, and it changes how a `Value` reads an object whose first key is
+# serde_json's own raw value name. Asked for here so an arcade built without the desktop app reads every inscription,
+# and so writes every sealed record, as the released ones do.
+serde_json = { version = "1.0.154", features = ["raw_value"] }
 sha2 = "0.11.1"
 thiserror = "1"
 unicode-general-category = "1.1.0"

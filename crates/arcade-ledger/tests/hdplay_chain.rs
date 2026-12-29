@@ -1032,6 +1032,157 @@ fn a_series_too_big_for_its_deploy_names_a_listings_file() {
     assert_eq!(ch.info(&items[1].0)["mint"]["price"].as_u64(), Some(p1));
 }
 
+/// The rows of this arcade's own that HDPlay keeps: a mark or the fill's place.
+fn state(ch: &Chain, what: &[u8]) -> Option<Vec<u8>> {
+    let key = arcade_store::KeyBuf::new().u16(ch.p.chain_no).bytes(what).done();
+    ch.db.wstore(ch.p.chain_no).unwrap().read(|r| r.get(hd::STATE, &key)).unwrap()
+}
+
+fn set_state(ch: &Chain, what: &[u8], v: Option<&[u8]>) {
+    let key = arcade_store::KeyBuf::new().u16(ch.p.chain_no).bytes(what).done();
+    ch.db.wstore(ch.p.chain_no).unwrap().write(|w| match v {
+        Some(v) => w.put(hd::STATE, &key, v),
+        None => w.del(hd::STATE, &key).map(|_| ()),
+    }).unwrap();
+}
+
+/// Every HDPlay row but the arcade's own state rows, and HDPlay's journal records, block by block.
+#[allow(clippy::type_complexity)]
+fn rows(ch: &Chain) -> (Vec<(String, Vec<(Vec<u8>, Vec<u8>)>)>, Vec<Option<Vec<u8>>>) {
+    let t = hd::TABLES.iter().filter(|t| **t != hd::STATE).map(|t| (t.to_string(), ch.db.scan_all(t).unwrap())).collect();
+    (t, (0..=ch.height()).map(|h| ch.db.journal(ch.p.chain_no, arcade_chaindb::journal::HDPLAY, h).unwrap()).collect())
+}
+
+/// HDPlay's rows gone, as an arcade that never kept it has them.
+fn clear(ch: &Chain) {
+    let pre = arcade_store::KeyBuf::new().u16(ch.p.chain_no).done();
+    ch.db.wstore(ch.p.chain_no).unwrap().write(|w| {
+        for t in hd::TABLES {
+            for (k, _) in w.scan_prefix(t, &pre)? {
+                w.del(t, &k)?;
+            }
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn an_arcade_that_missed_the_listings_files_height_is_not_whole() {
+    let creator = Key::new(1);
+    let mut ch = Chain::new();
+    let p = ch.p;
+    let items = ch.pictures(&creator, 12, 0);
+    let whole = |ch: &Chain| (hd::started(&ch.db, p), hd::filled(&ch.db, p));
+
+    // ---- read from the first block: the fill has nothing to do, and reads nothing
+    // (With one candidate's row taken out: a fill that read back would put it there again.)
+    let gone = arcade_store::KeyBuf::new().u16(p.chain_no).bytes(&arcade_ledger::ord::parse_iid(&items[11].0).unwrap()).done();
+    ch.db.wstore(p.chain_no).unwrap().write(|w| w.del(hd::CAND, &gone).map(|_| ())).unwrap();
+    let before = rows(&ch);
+    assert_eq!(whole(&ch), (true, false), "not looked at yet");
+    assert!(hd::fill(&ch.db, p, 1).unwrap(), "done at once");
+    assert_eq!((state(&ch, b"fill").as_deref(), rows(&ch) == before), (Some(&b"done"[..]), true), "nothing put beside the journal's rows");
+    assert_eq!(whole(&ch), (true, true));
+
+    // ---- over the height with this version: whole at every block, and the mark is in no record
+    ch.to_files_height();
+    assert_eq!((ch.height(), whole(&ch), state(&ch, b"files")), (hd::REG_FILES_FROM - 1, (true, true), None));
+    ch.mine(vec![]);
+    let mark = Some(hd::REG_FILES_FROM.to_be_bytes().to_vec());
+    assert_eq!((ch.height(), whole(&ch), state(&ch, b"files")), (hd::REG_FILES_FROM, (true, true), mark.clone()));
+    let record = |ch: &Chain, h: u32| ch.db.journal(p.chain_no, arcade_chaindb::journal::HDPLAY, h).unwrap();
+    assert_eq!(record(&ch, hd::REG_FILES_FROM), Some(arcade_chaindb::journal::EMPTY.to_vec()), "a block with nothing of HDPlay in it: the empty record");
+    ch.mine(vec![]);
+    assert_eq!(whole(&ch), (true, true));
+
+    // ---- undone below it and read again
+    ch.undo();
+    ch.undo();
+    assert_eq!((ch.height(), whole(&ch)), (hd::REG_FILES_FROM - 1, (true, true)));
+    ch.mine(vec![]);
+    assert_eq!((whole(&ch), state(&ch, b"files"), record(&ch, hd::REG_FILES_FROM)), ((true, true), mark.clone(), Some(arcade_chaindb::journal::EMPTY.to_vec())));
+
+    // ---- an older version read that block: no mark, and the arcade isn't whole from there on, whatever it reads next
+    set_state(&ch, b"files", None);
+    assert_eq!(whole(&ch), (false, false));
+    let (file, _) = ch.json(json!({"p": "hdplay", "op": "items", "tag": "late", "n": 1, "items": entries(&items[..10], "crate", 1)}), &creator);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "late", "v": 1, "name": "Late", "series": {"items": file}}), &creator);
+    assert!(!ch.game("late").is_null());
+    assert_eq!((whole(&ch), state(&ch, b"files")), ((false, false), None));
+    // Its fill, if it wasn't done: looks as a late start's does, and never makes it whole.
+    set_state(&ch, b"fill", None);
+    while !hd::fill(&ch.db, p, 5).unwrap() {}
+    assert_eq!((state(&ch, b"fill").as_deref(), whole(&ch)), (Some(&b"part"[..]), (false, false)));
+    // A mark of another height says nothing.
+    set_state(&ch, b"files", Some(&7u32.to_be_bytes()));
+    assert_eq!(whole(&ch), (false, false));
+
+    // ---- the ord index built again from its start: whole, with the same records
+    let c = p.chain_no;
+    let ix = Arc::new(arcade_ledger::ord::OrdIndexer::new(&["maps"]));
+    let want = rows(&ch).1;
+    ch.db.remove_indexer(c, "ord.v1");
+    let tables = ix.tables_named();
+    while ch.db.remove_index_batch(c, "ord.v1", &tables, 1000).unwrap() > 0 {}
+    assert_eq!((state(&ch, b"files"), state(&ch, b"start"), state(&ch, b"fill")), (None, None, None), "a rebuild starts clean");
+    ch.db.add_indexer(c, ix).unwrap();
+    while ch.db.backfill(p, "ord.v1", 7).unwrap() > 0 {}
+    assert_eq!((hd::started(&ch.db, p), state(&ch, b"files")), (true, mark));
+    assert!(hd::fill(&ch.db, p, 1).unwrap());
+    assert_eq!(whole(&ch), (true, true));
+    assert!(rows(&ch).1 == want, "the same records");
+    assert!(!ch.game("late").is_null());
+
+    // ---- a late start: read back, in part
+    clear(&ch);
+    assert_eq!(whole(&ch), (false, false));
+    while !hd::fill(&ch.db, p, 5).unwrap() {}
+    ch.mine(vec![]);
+    assert_eq!((state(&ch, b"fill").as_deref(), whole(&ch)), (Some(&b"part"[..]), (false, false)));
+}
+
+#[test]
+fn ids_are_kept_in_their_standard_form() {
+    let creator = Key::new(1);
+    let mut ch = Chain::new();
+    ch.to_files_height();
+    let items = ch.pictures(&creator, 11, 0);
+    let mut list = entries(&items, "crate", 1);
+    // One id written three ways: one item, by its first entry.
+    let long = |id: &str| id.replace('i', "i000");
+    list[0]["id"] = json!(long(&items[0].0));
+    list[1]["id"] = json!(items[1].0.to_uppercase().replace('I', "i"));
+    let mut again = list[0].clone();
+    again["id"] = json!(items[0].0);
+    again["n"] = json!("90");
+    list.push(again.clone());
+    again["id"] = json!(items[0].0.replace('i', "i+"));
+    list.push(again);
+    // The body over a deploy's size too, and serde_json's raw value name in an `info`: read as in a small one.
+    let raw = "$serde_json::private::RawValue";
+    list[2]["info"] = json!({ raw: "{\"b\":1, \"a\":[2]}" });
+    let file = |pad: usize, nonce: u32, list: &Vec<Value>| json!({"p": "hdplay", "op": "items", "tag": "forms", "n": 1, "nonce": nonce, "items": list, "pad": "x".repeat(pad)});
+    let (small, _) = ch.json(file(0, 1, &list), &creator);
+    let (big, _) = ch.json(file(hd::BODY_MOST, 2, &list), &creator);
+    for id in [&small, &big] {
+        let (head, kept) = ch.kept(id).unwrap();
+        assert_eq!(head["count"], 11, "{head}");
+        let ids: Vec<&str> = kept.as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, items.iter().map(|i| i.0.as_str()).collect::<Vec<_>>());
+        assert_eq!((kept[0]["n"].as_str(), kept[2]["info"].to_string().as_str()), (Some("1"), "{\"a\":[2],\"b\":1}"), "{kept}");
+    }
+    // A raw value that isn't one: the whole file can't be read, at either size.
+    list[2]["info"] = json!({ raw: 5 });
+    let (small_bad, _) = ch.json(file(0, 3, &list), &creator);
+    let (big_bad, _) = ch.json(file(hd::BODY_MOST, 4, &list), &creator);
+    assert!(ch.kept(&small_bad).is_none() && ch.kept(&big_bad).is_none());
+    // The file named another way: found, and shown (and kept) in its standard form.
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "forms", "v": 1, "name": "Forms", "series": {"kinds": kinds(), "items": long(&big)}}), &creator);
+    let g = ch.game("forms");
+    assert_eq!((g["series"][0]["file"].as_str(), g["series"][0]["items"].as_u64()), (Some(big.as_str()), Some(11)), "{g}");
+    assert_eq!(ch.kept(&big).unwrap().0["uses"], 1);
+}
+
 #[test]
 fn listings_files_count_from_their_height_and_only_within_their_limits() {
     let creator = Key::new(1);
@@ -1187,10 +1338,15 @@ fn listings_files_count_from_their_height_and_only_within_their_limits() {
     let (f_big, _) = ch.inscribe("application/json", &body, &creator);
     assert!(ch.kept(&f_big).is_none(), "over 8 MB: not kept");
     // A body over the deploy limit that isn't a listings file: not read.
-    let mut big_deploy = deploy(json!(list), 9);
+    let free = ch.pictures(&creator, 10, 9);
+    let mut big_deploy = deploy(json!(entries(&free, "crate", 1)), 9);
+    big_deploy["tag"] = json!("toobig");
+    let fits = big_deploy.clone();
     big_deploy["pad"] = json!("x".repeat(hd::BODY_MOST));
     let (bd, _) = ch.json(big_deploy, &creator);
-    assert!(ch.kept(&bd).is_none() && ch.game(tag)["id"] == deploy_id.as_str());
+    assert!(ch.kept(&bd).is_none() && ch.game("toobig").is_null(), "a deploy over 512 KB counts for nothing");
+    let (fd, _) = ch.json(fits, &creator);
+    assert_eq!(ch.game("toobig")["id"].as_str(), Some(fd.as_str()), "the same deploy without the padding counts");
 
     // ---- as an arcade that starts late: the fill agrees, file by file and use by use
     let before: Vec<_> = [&early, &early_big, &file_id, &f2, &f3, &f5, &f_most, &f_over, &f_near, &f_big].iter().map(|id| ch.kept(id)).collect();
@@ -1213,4 +1369,5 @@ fn listings_files_count_from_their_height_and_only_within_their_limits() {
     let after: Vec<_> = [&early, &early_big, &file_id, &f2, &f3, &f5, &f_most, &f_over, &f_near, &f_big].iter().map(|id| ch.kept(id)).collect();
     assert_eq!(before, after);
     assert_eq!(game_before, ch.game(tag));
+    assert_eq!((state(&ch, b"fill").as_deref(), hd::filled(&ch.db, p)), (Some(&b"part"[..]), false), "a late start is in part");
 }

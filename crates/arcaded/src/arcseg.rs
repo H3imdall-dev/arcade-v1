@@ -765,11 +765,12 @@ pub(crate) fn journal_span(node: &Node, p: &ChainParams, family: u8) -> Option<(
     let (_, name) = JOURNALED.iter().find(|(f, _)| *f == family)?;
     let mut start = node.chain.indexer_start(p, name)?;
     // HDPlay's family runs from its own start block (docs/HDPLAY.md): before it every arcade's record is empty. Only an
-    // arcade whose journal runs from there (it read that block itself) has the same bytes as the rest.
+    // arcade whose journal runs from there (it read that block itself, and the one listings files count from) has the
+    // same bytes as the rest.
     if family == arcade_chaindb::journal::HDPLAY {
         start = start.max(arcade_ledger::hdplay::from(p)?);
         if node.chain.indexed_to(p.chain_no, name).ok().flatten().is_some_and(|t| t >= start) && !arcade_ledger::hdplay::started(&node.chain, p) {
-            return None; // it went over that block on an older version, or without HDPlay
+            return None; // it went over one of those blocks on an older version, or without HDPlay
         }
     }
     let from = node.chain.journal_from(p.chain_no, family).ok()??;
@@ -2212,6 +2213,38 @@ mod tests {
         assert!(!segment::family_at(&MAINNET, HDPLAY, 0) && !segment::family_at(&TESTNET, HDPLAY, h - 1) && segment::family_at(&TESTNET, HDPLAY, h));
         const V14: Net = Net { rules: &[(3, 0), (10, 50), (14, 100)], ..TESTNET };
         assert!(!segment::family_at(&V14, HDPLAY, 99) && segment::family_at(&V14, HDPLAY, 100));
+    }
+
+    /// On Dogecoin, HDPlay's records are offered with no gap by an arcade that read both of its start blocks with a
+    /// version that knows them, and not from the listings files' block on by one that went over that on an older one.
+    #[test]
+    fn hdplay_is_offered_only_when_both_its_start_blocks_were_read() {
+        use arcade_chaindb::journal::{from_key, HDPLAY};
+        use arcade_ledger::hdplay::{filled, DOGE_FROM, FILES_FROM, STATE};
+        let t = crate::sitesvc::tests::setup();
+        let p = arcade_chain::params::by_key("doge").unwrap();
+        let c = p.chain_no;
+        let node = &t.node;
+        node.chain.add_indexer(c, std::sync::Arc::new(arcade_ledger::ord::OrdIndexer::new(&["maps"]))).unwrap();
+        let mark = |what: &[u8], v: &[u8]| node.chain.store(c).write(|w| w.put(STATE, &arcade_store::KeyBuf::new().u16(c).bytes(what).done(), v)).unwrap();
+        node.chain.store(c).write(|w| w.put(arcade_chaindb::schema::STATE, &from_key(c, HDPLAY), &DOGE_FROM.to_be_bytes())).unwrap();
+        let at = |h: u32| {
+            node.chain.set_indexed_to(c, "ord.v1", Some(h)).unwrap();
+            (journal_span(node, p, HDPLAY), filled(&node.chain, p))
+        };
+        mark(b"fill", b"done");
+        assert_eq!(at(DOGE_FROM), (None, false), "taken up after its first block");
+        mark(b"start", &DOGE_FROM.to_be_bytes());
+        for h in [DOGE_FROM, FILES_FROM - 1] {
+            assert_eq!(at(h), (Some((DOGE_FROM, h)), true), "before the listings files' block nothing more is asked");
+        }
+        for h in [FILES_FROM, FILES_FROM + 1000] {
+            assert_eq!(at(h), (None, false), "gone over on an older version");
+        }
+        mark(b"files", &FILES_FROM.to_be_bytes());
+        for h in [FILES_FROM, FILES_FROM + 1000] {
+            assert_eq!(at(h), (Some((DOGE_FROM, h)), true));
+        }
     }
 
     #[test]
