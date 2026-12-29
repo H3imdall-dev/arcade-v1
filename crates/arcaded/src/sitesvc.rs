@@ -238,9 +238,9 @@ pub(crate) fn wallet_figures(node: &Node, p: &'static ChainParams, scripts: &[Ve
 pub(crate) fn free_coins(node: &Node, p: &'static ChainParams, scripts: &[Vec<u8>]) -> Vec<Utxo> {
     let mut coins = Vec::new();
     if crate::borrow::is_borrowed(p.key) {
-        // (spendable() adds waiting outputs: only the confirmed ones here.)
+        // (spendable() adds waiting outputs: only the confirmed ones here, and none its lenders disagree about.)
         for s in scripts {
-            coins.extend(crate::borrow::spendable(node, p, s).into_iter().filter(|u| crate::borrow::unspent_coin(node, p, &u.outpoint).is_some()));
+            coins.extend(crate::borrow::spendable(node, p, s).into_iter().filter(|u| crate::borrow::unspent_coin(node, p, &u.outpoint).is_some() && !crate::borrow::disputed(node, p, &u.outpoint)));
         }
     } else {
         let spent_in_pool: HashSet<OutPoint> = pool(node, p).iter().flat_map(|(_, t)| t.inputs.iter().map(|i| i.prevout)).collect();
@@ -268,7 +268,7 @@ pub fn coins(node: &Node, req: &Value) -> R {
     let spent_in_pool: HashSet<OutPoint> = pooled.iter().flat_map(|(_, t)| t.inputs.iter().map(|i| i.prevout)).collect();
     let tip = tip_height(node, p);
     // Confirmations as they count for money (arcade_chaindb::proven: on DigiByte, Kotia and Wojakcoin only checked
-    // work above a coin counts).
+    // work above a coin counts, on Dogecoin, Litecoin, Bitcoin and their like whole blocks of the usual work).
     let money = node.chain.money_depth(p).ok();
     let mut out = serde_json::Map::new();
     for (a, script) in &want {
@@ -319,6 +319,12 @@ pub fn coins(node: &Node, req: &Value) -> R {
     Ok(json!({"chain": p.key, "height": tip, "addresses": out}))
 }
 
+/// A confirmed coin of [`borrowed_coins`]. `backing` "one_word": one arcade alone says its block is on the chain, so a
+/// program that gives something for a payment waits, or asks elsewhere; null: more is behind it.
+pub(crate) fn lent_row(node: &Node, p: &ChainParams, op: &OutPoint, value: u64, height: u32, confirmations: u32) -> Value {
+    json!({"txid": op.txid.to_hex(), "vout": op.vout, "value": value, "height": height, "confirmations": confirmations, "backing": crate::borrow::backing_name(node, p, op)})
+}
+
 /// tx.coins on a borrowed chain: the coins a lender's address index names (each checked against
 /// its block and unspent at the lender), and outputs of transactions sent from here still waiting.
 fn borrowed_coins(node: &Node, p: &'static ChainParams, req: &Value) -> R {
@@ -332,9 +338,10 @@ fn borrowed_coins(node: &Node, p: &'static ChainParams, req: &Value) -> R {
     for (a, script) in &want {
         let mut total = 0u64;
         let mut confirmed = Vec::new();
-        for c in lent.iter().filter(|c| &c.address == a) {
+        // (Not one its lenders disagree about: it wouldn't be signed for, crate::sitesign.)
+        for c in lent.iter().filter(|c| &c.address == a && !crate::borrow::disputed(node, p, &c.op)) {
             total += c.value;
-            confirmed.push(json!({"txid": c.op.txid.to_hex(), "vout": c.op.vout, "value": c.value, "height": c.height, "confirmations": depths.get(&c.height).copied().unwrap_or(0)}));
+            confirmed.push(lent_row(node, p, &c.op, c.value, c.height, depths.get(&c.height).copied().unwrap_or(0)));
         }
         let mut unconfirmed = Vec::new();
         for (op, value, rbf) in crate::borrow::waiting_to(p, script) {
@@ -638,8 +645,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn block(prev: Hash256, txs: Vec<Tx>, time: u32) -> Block {
+        block_at(prev, txs, time, 0x207fffff)
+    }
+
+    /// [`block`] whose header says it is as hard as `bits` (its work isn't done: connecting it directly doesn't ask).
+    pub(crate) fn block_at(prev: Hash256, txs: Vec<Tx>, time: u32, bits: u32) -> Block {
         let ids: Vec<_> = txs.iter().map(|t| t.txid).collect();
-        let header = Header { version: 1, prev, merkle_root: merkle_root(&ids), time, bits: 0x207fffff, nonce: 0 };
+        let header = Header { version: 1, prev, merkle_root: merkle_root(&ids), time, bits, nonce: 0 };
         let mut raw = header.encode().to_vec();
         write_varint(&mut raw, txs.len() as u64);
         for t in &txs {

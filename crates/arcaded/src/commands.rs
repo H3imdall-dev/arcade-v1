@@ -264,7 +264,7 @@ cmds! {
     "feed.settings" Read "set?" "Feed settings (hide muted, contacts only); set = {hide_muted, contacts_only} needs post.";
     "feed.post" Post "text?, channel?, file?, client_ref?" "Post publicly (needs a @tag).";
     "feed.act" Post "kind, target, text?, amount?, client_ref?" "Like, unlike, dislike, undislike, reply, share, edit, delete; tip (needs tip; amount in satoshis).";
-    "feed.tip_to" Read "target, chain?" "What a tip on a post or reply would pay with and whom, as feed.act would send it now: {to, tag, chain, name, unit, test}. The window shows it on the tip's card before it asks.";
+    "feed.tip_to" Read "target, chain?" "What a tip on a post or reply would pay with and whom, as feed.act would send it now: {to, tag, chain, name, unit, test, caution (when one arcade alone says so)}. The window shows it on the tip's card before it asks.";
     "follows" Public "who" "An account's followers and the accounts it follows (who = @tag or address), with @tags and counts.";
     "follow" Post "who, on?, client_ref?" "Follow an account (on: false unfollows): a feed act from this wallet (on ARCADE, or Pepecoin testnet while ARCADE is stalled); the newest between two accounts counts.";
     "feed.file" Public "txid" "A post's file (base64).";

@@ -83,6 +83,9 @@ lender's word (a swap checking a lock):
   A transaction only in a mempool is `checked: false`, 0 confirmations. `gettxout` on a borrowed chain
   is always `"lender"` (whether a coin is still unspent is the lender's word).
 - `height` (and `blockhash` for a transaction): the block it is in.
+- `backing` (`listunspent` rows on a borrowed chain): `"one_word"` when one arcade alone says the coin's block is
+  on the chain, `"disputed"` when lenders name different blocks there (then `safe` is `false` too), else `null`. The
+  other fields mean what they did: a program that gives something for a payment should wait for `null`.
 
 ## Checked (2026-11-10, a copy of a live testnet chain, with the original's own client code)
 

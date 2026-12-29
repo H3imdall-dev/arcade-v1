@@ -394,27 +394,87 @@ pub(crate) fn act_kind(kind: &str) -> Result<Act, String> {
     })
 }
 
+/// A post or reply a tip is for, in a block.
+struct Tipped {
+    p: &'static arcade_chain::params::ChainParams,
+    /// Its row, [`norm`]ed.
+    row: Value,
+    /// Read from a lender (crate::lentrows): its table there and its key.
+    lent: Option<(&'static str, Vec<u8>)>,
+}
+
+/// The post or reply `target`: this arcade's own row on any ledger chain first, else a lender's.
+fn tipped(node: &Node, target: &str) -> Option<Tipped> {
+    let mut times = BTreeMap::new();
+    let chains: Vec<_> = node.ledger_chains().into_iter().rev().collect();
+    for &p in &chains {
+        let own = m::post(&node.chain, p.chain_no, target).or_else(|| m::rows(&node.chain, m::ACT, p.chain_no).unwrap_or_default().into_iter().find(|a| a["txid"] == target));
+        if let Some(v) = own {
+            return Some(Tipped { p, row: norm(node, v, p, &mut times), lent: None });
+        }
+    }
+    chains.into_iter().filter(|p| crate::lentrows::lent(node, p)).find_map(|p| {
+        ["post", "act"].into_iter().find_map(|t| crate::lentrows::find(node, p, t, target).map(|(k, v)| Tipped { p, row: norm(node, v, p, &mut times), lent: Some((t, k)) }))
+    })
+}
+
+/// Whether arcades asked now back that `t` (the post or reply `target`, read from a lender) is by `author`: the row at its
+/// place on the chain, from several. Err when one has another author or something else there; the caution when one alone
+/// could be heard. A row of this arcade's own asks nobody.
+fn author_word(node: &Node, t: &Tipped, target: &str, author: &str) -> Result<Option<Value>, String> {
+    let Some((table, key)) = &t.lent else { return Ok(None) };
+    let at = <[u8; 8]>::try_from(key.as_slice()).map(u64::from_be_bytes).ok().filter(|k| k >> 32 > 0).ok_or("where this post is on the chain can't be told, so nothing is paid: tip them by address")?;
+    let ix = crate::lentrows::index_of(t.p, table);
+    // A place past every arcade's own height, or past the chain as it is followed here, can't be checked.
+    if crate::shares::index_holders(node, t.p.net, ix).iter().map(|h| h.1).max().is_some_and(|top| at >> 32 > top + 10) {
+        return Err("this post says it is past the newest block known here, so nothing is paid: try again in a few minutes, or tip them by address".into());
+    }
+    let q = json!({"chain": t.p.key, "table": table, "after": format!("{:016x}", at - 1), "limit": 1, "local": true});
+    let read = |r: Result<Value, String>| r.ok().and_then(|v| author_said(node, t.p, target, at >> 32, &v));
+    let said = crate::shares::ask_direct_at(node, t.p, ix, "explorer.msg_rows", &q, at >> 32, (5, 3), 6000, read);
+    if said.iter().any(|a| a != author) {
+        return Err("the arcades asked don't agree on who wrote this post, so nothing is paid: tip them by address".into());
+    }
+    if said.len() < 2 {
+        return Ok(Some(crate::shares::caution(crate::shares::Trust::Yellow, "Fewer than two arcades could confirm who wrote this post. Make sure it is theirs before you tip.")));
+    }
+    Ok(None)
+}
+
+/// Who an arcade's `explorer.msg_rows` answer for the row at `target`'s place says wrote it ("": it has something else, or
+/// nothing, there). None: it says nothing, or hasn't read that far.
+fn author_said(node: &Node, p: &'static arcade_chain::params::ChainParams, target: &str, height: u64, v: &Value) -> Option<String> {
+    let row = v["rows"].as_array()?.first().map(|r| r["v"].clone()).unwrap_or_default();
+    if row["txid"] == target {
+        return norm(node, row.clone(), p, &mut BTreeMap::new())["from"].as_str().map(String::from);
+    }
+    (v["indexed"].as_u64().is_none_or(|h| h >= height)).then(String::new)
+}
+
 /// Who a tip on `target` pays: the post's sender, or a reply's (the home chain's form).
-pub(crate) fn tip_author(node: &Node, target: &str) -> Result<String, String> {
-    let a = find_post(node, target).and_then(|(_, p)| p["from"].as_str().map(String::from))
-        .or_else(|| ledger_rows(node, m::ACT).into_iter().find(|a| a["txid"] == target).and_then(|a| a["from"].as_str().map(String::from)))
-        .ok_or_else(|| "that post isn't in a block yet; tip it once it is".to_string())?;
+fn tip_author(node: &Node, target: &str) -> Result<(String, Tipped), String> {
+    let t = tipped(node, target).ok_or("that post isn't in a block yet; tip it once it is")?;
+    let a = t.row["from"].as_str().ok_or("the post's author can't be read")?.to_string();
     // An author no person is known for (another chain's address whose holder's wallet proofs don't name it): never paid
     // by a guess.
     if crate::hometag::address_on(node.ledger_home(), &a).as_deref() != Some(a.as_str()) {
         return Err(format!("the post's author ({a}) isn't known on {}: tip them by address", node.ledger_home().name));
     }
-    Ok(a)
+    Ok((a, t))
 }
 
 /// The output script a tip on chain `coin` to the author of post `target` pays (crate::hometag::pay_address: the
-/// author's own address there, proven or by the same-key rule; refused otherwise).
-pub(crate) fn tip_script(node: &Node, coin: &'static arcade_chain::params::ChainParams, target: &str) -> Result<Vec<u8>, String> {
-    let author = tip_author(node, target)?;
+/// author's own address there, proven or by the same-key rule; refused otherwise), and a caution where one arcade's word
+/// alone says who that is.
+pub(crate) fn tip_script(node: &Node, coin: &'static arcade_chain::params::ChainParams, target: &str) -> Result<(Vec<u8>, Option<Value>), String> {
+    let (author, t) = tip_author(node, target)?;
     let home = node.ledger_home();
     let tag = crate::hometag::of_address(node, &author).unwrap_or_default();
     let at = crate::hometag::pay_address(node, coin, home, &tag, &author)?;
-    arcade_ledger::address::script_for_address(coin, &at).ok_or_else(|| format!("the author's address {at} doesn't read"))
+    // (The author is an address, not a name: only who wrote the post, and which address they proved, rest on others.)
+    let word = author_word(node, &t, target, &author)?;
+    let script = arcade_ledger::address::script_for_address(coin, &at).ok_or_else(|| format!("the author's address {at} doesn't read"))?;
+    Ok((script, word))
 }
 
 /// `feed.tip_to`: what a tip on `target` would pay with and whom, as feed.act would do it right now (the same author
@@ -424,15 +484,16 @@ pub fn tip_to(node: &Node, target: &str) -> Result<Value, String> {
     if hex::decode(target).map(|b| b.len()) != Ok(32) {
         return Err("target is a post's txid".into());
     }
-    let author = tip_author(node, target)?;
+    let (author, _) = tip_author(node, target)?;
     let p = crate::msgsvc::active_write_chain(node);
     let unit = crate::explorer::unit(p);
     if unit.is_empty() {
         return Err(format!("{}'s coin has no name here: a tip there can't be shown, so it isn't sent", p.name));
     }
-    // The author's key in the paying chain's own address form (the coins go to that key there).
-    let to = crate::hometag::address_on(p, &author).unwrap_or_else(|| author.clone());
-    Ok(json!({"to": to, "tag": crate::hometag::of_address(node, &author), "chain": p.key, "name": p.name, "unit": unit, "test": p.key.ends_with("test")}))
+    // Where the tip goes, by the lookup feed.act makes; what can't be paid is said now, not after the card.
+    let (script, word) = tip_script(node, p, target)?;
+    let to = arcade_ledger::address::wallet_address_of(&script, p).ok_or("the author's address there can't be shown")?;
+    Ok(json!({"caution": word, "to": to, "tag": crate::hometag::of_address(node, &author), "chain": p.key, "name": p.name, "unit": unit, "test": p.key.ends_with("test")}))
 }
 
 /// A feed act on a post or reply. Tips pay `amount` (satoshis) to the post's author in the same transaction.
@@ -447,7 +508,7 @@ pub fn act(node: &Node, kind: &str, target: &str, text: &str, amount: u64) -> Re
             return Err("a tip needs an amount".into());
         }
         // Paid on the chain the act is written on, to the author's own address there.
-        let script = tip_script(node, crate::msgsvc::active_write_chain(node), target)?;
+        let (script, _) = tip_script(node, crate::msgsvc::active_write_chain(node), target)?;
         extra.push(arcade_wallet::tx::TxOutSpec { value: amount, script });
     }
     let fa = FeedAct { act, target: target.to_string(), text: text.to_string() };
@@ -501,6 +562,63 @@ mod tip_to_tests {
     use super::*;
     use crate::sitesvc::tests::{addr, setup};
     use arcade_store::KeyBuf;
+
+    /// A lender's post is paid only when other arcades don't say otherwise: one that has something else (or nothing) at its
+    /// place counts against it, and a place nobody could be asked about is refused, not passed.
+    #[test]
+    fn a_lent_post_is_asked_about_at_its_place() {
+        let t = setup();
+        let (author, other) = (addr(&t, 2), addr(&t, 3));
+        let lent = |txid: &str, h: u32| Tipped { p: t.p, row: json!({"txid": txid, "from": author}), lent: Some(("post", [h.to_be_bytes(), 4u32.to_be_bytes()].concat())) };
+        let row = |txid: &str, from: &str| Ok(json!({"rows": [{"v": {"txid": txid, "from": from, "h": 5, "p": 4}}], "indexed": 900}));
+        let ask = |n: u8, h: u32, said: Vec<Result<Value, String>>| {
+            // (Each case at its own place: what the question is known by here.)
+            let txid = hex::encode([n; 32]);
+            let place = format!("{:016x}", ((h as u64) << 32 | 4) - 1);
+            crate::shares::arcades_say(&place, said);
+            author_word(&t.node, &lent(&txid, h), &txid, &author)
+        };
+        let id = |n: u8| hex::encode([n; 32]);
+        assert_eq!(ask(1, 1001, vec![row(&id(1), &author), row(&id(1), &author)]), Ok(None));
+        assert_eq!(ask(2, 1002, vec![row(&id(2), &author)]).unwrap().unwrap()["level"], "yellow");
+        assert!(ask(3, 1003, vec![row(&id(3), &author), row(&id(3), &other)]).is_err());
+        // Arcades with another post there, or none, say no.
+        assert!(ask(4, 900, vec![row(&id(9), &other)]).is_err());
+        assert!(ask(5, 899, vec![row(&id(5), &author), Ok(json!({"rows": [], "indexed": 900}))]).is_err());
+        // One that hasn't read so far says nothing.
+        assert_eq!(ask(6, 1006, vec![row(&id(6), &author), row(&id(6), &author), Ok(json!({"rows": [], "indexed": 900}))]), Ok(None));
+        // No place, or height 0: refused.
+        assert!(author_word(&t.node, &lent(&id(7), 0), &id(7), &author).is_err());
+        assert!(author_word(&t.node, &Tipped { lent: Some(("post", vec![])), ..lent(&id(7), 1) }, &id(7), &author).is_err());
+    }
+
+    /// A post said to be past the newest block of a borrowed chain, as it is followed here, isn't paid; once following has
+    /// stopped for long, the arcades asked decide again.
+    #[test]
+    fn a_lent_post_is_no_newer_than_the_chain_followed_here() {
+        // (A chain no other test marks as borrowed.)
+        let (t, p) = (setup(), crate::chains::find("kot").unwrap());
+        let (author, now, txid) = (addr(&t, 2), arcade_app::now(), "c7".repeat(32));
+        let ix = crate::lentrows::index_of(p, "post");
+        for (n, h) in [(1u8, 5_000), (2, 90_000), (3, 90_000)] {
+            t.node.holds.lock().unwrap().insert(hex::encode([n; 32]), (now, json!({p.net: {"mode": "full", "h": h, "ix": [ix]}})));
+        }
+        let word = |h: u32| {
+            let row = Ok(json!({"rows": [{"v": {"txid": txid, "from": author, "h": h, "p": 4}}], "indexed": h}));
+            crate::shares::arcades_say(&format!("{:016x}", ((h as u64) << 32 | 4) - 1), vec![row.clone(), row]);
+            let lent = Tipped { p, row: json!({"txid": txid, "from": author}), lent: Some(("post", [h.to_be_bytes(), 4u32.to_be_bytes()].concat())) };
+            author_word(&t.node, &lent, &txid, &author)
+        };
+        let followed = |age: u64| crate::borrow::put_state_for_test(&t.node, p.key, &json!({"floor": 900, "tip": 5_000, "tip_time": now - age}));
+        crate::borrow::mark_for_test(p.key, true);
+        followed(60);
+        assert!(word(89_999).unwrap_err().contains("newest block known here"));
+        // One in a block just come, that this arcade doesn't follow yet.
+        assert_eq!(word(5_002), Ok(None));
+        followed(5 * 3600);
+        assert_eq!(word(89_998), Ok(None));
+        crate::borrow::mark_for_test(p.key, false);
+    }
 
     /// What the tip card is built from: the coin of the chain the tip is written on and the post's author. No post, or
     /// a chain this arcade can't write to: an error, so the window shows no card and sends nothing.

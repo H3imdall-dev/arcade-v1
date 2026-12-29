@@ -532,17 +532,19 @@ fn send_chain(node: &Node) -> &'static arcade_chain::params::ChainParams {
     if pc.chain_no != node.params.chain_no && crate::arcsvc::defines(pc.key) { pc } else { node.params }
 }
 
-fn resolve_to(node: &Node, to: &str) -> Result<String, String> {
+/// The address a page's request pays, and the caution its card shows (crate::hometag::agreed_word).
+fn resolve_to(node: &Node, to: &str) -> Result<(String, Option<Value>), String> {
     let to = to.trim();
     if let Some(t) = to.strip_prefix('@') {
-        let a = tag_address(node, &t.to_lowercase()).ok_or_else(|| format!("nobody holds @{t}"))?;
-        crate::hometag::agreed(node, crate::pagechain::params(node), t, false, &a)?;
-        return Ok(a);
+        let (p, t) = (crate::pagechain::params(node), t.to_lowercase());
+        let a = tag_address(node, &t).ok_or_else(|| format!("nobody holds @{t}"))?;
+        let word = crate::hometag::agreed_word(node, p, &t, false, &a)?;
+        return Ok((a, word));
     }
     match arcade_ledger::address::decode_base58check(to) {
         // A key's address or a script's (a refereed prize pool lives at one).
         // (The ARCADE chain's addresses for a page there, whose sends are on that chain.)
-        Some(_) if arcade_ledger::address::script_for_address(send_chain(node), to).is_some() => Ok(to.to_string()),
+        Some(_) if arcade_ledger::address::script_for_address(send_chain(node), to).is_some() => Ok((to.to_string(), None)),
         Some(_) => Err("that is an address on another chain".into()),
         None => Err("not an address: give an address or an @tag".into()),
     }
@@ -617,7 +619,7 @@ pub fn file(node: &Node, page: &str, body: &Value) -> (u16, Value) {
             }
         }
     }
-    let to = match resolve_to(node, body["to"].as_str().unwrap_or("")) {
+    let (to, to_word) = match resolve_to(node, body["to"].as_str().unwrap_or("")) {
         Ok(t) => t,
         Err(e) => return refuse(e),
     };
@@ -651,7 +653,7 @@ pub fn file(node: &Node, page: &str, body: &Value) -> (u16, Value) {
         return refuse("this page already has five requests waiting for an answer".into());
     }
     let id = arcade_mesh::random::hex(8);
-    let r = json!({"id": id, "page": page, "kind": kind, "to": to, "to_tag": tag_of(node, &to), "units": units, "what": what,
+    let r = json!({"id": id, "page": page, "kind": kind, "to": to, "to_tag": tag_of(node, &to), "to_word": to_word, "units": units, "what": what,
                    "propertyid": body["propertyid"], "inscription": body["inscription"], "from": body["from"],
                    "label": body["label"].as_str().map(|s| s.chars().take(60).collect::<String>()),
                    "note": body["note"].as_str().map(|s| s.chars().take(200).collect::<String>()),
@@ -1154,6 +1156,7 @@ pub fn preview(node: &Node, id: &str) -> Result<Value, String> {
     v["fee"] = json!(fee);
     v["outputs"] = json!(outs);
     v["caution"] = json!(caution);
+    crate::coinsend::with_word(&mut v, Some(r["to_word"].clone()).filter(Value::is_object));
     // The coin the fee is in (2026-11-21: a swap order giving ARCADE said "Network fee: 0 PEPtest"): the chain the
     // request is built on, a market order's the chain of what it gives.
     // A market request keeps its legs under "market"; a swap's taker locks (and pays its fees on) what the order gets.

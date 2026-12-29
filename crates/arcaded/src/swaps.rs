@@ -32,7 +32,8 @@ use arcade_wallet::secp256k1::{PublicKey, XOnlyPublicKey, SECP256K1};
 use arcade_wallet::tx::{TxOutSpec, Utxo};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// The most a maker fee may be: 5% (the website's Marketplace tab allows 0-5%).
 const MAX_FEE_BPS: u64 = 500;
@@ -231,8 +232,8 @@ pub(crate) fn depth(node: &Node, p: &ChainParams, txid: &Hash256) -> u32 {
 }
 /// [`depth`] as it counts for money: where a block's height proves little (DigiByte, Kotia, Wojakcoin: headers
 /// whose work isn't checked here, or whose bits aren't tied to the chain's difficulty), only the checked work above
-/// the transaction counts (arcade_chaindb::proven). The other side's lock is read with this; this side's own steps
-/// use the plain depth.
+/// the transaction counts (arcade_chaindb::proven); so too, in usual blocks, on the chains of confirms_by_usual_work.
+/// The other side's lock is read with this; this side's own steps use the plain depth.
 pub(crate) fn money_depth(node: &Node, p: &ChainParams, txid: &Hash256) -> u32 {
     // Borrowed: in a block of the chain followed here, counted as that chain's colour and checked work allow
     // (crate::borrow::money_depth). Not a staked chain: a staked block's stake can't be checked without the chain in
@@ -244,6 +245,7 @@ pub(crate) fn money_depth(node: &Node, p: &ChainParams, txid: &Hash256) -> u32 {
     let Some((_, h, _)) = node.chain.block_at(p, b).ok().flatten() else { return 0 };
     node.chain.money_depth(p).map(|m| m.at(h)).unwrap_or(0)
 }
+
 /// Whether a block that counts for money holds `txid`: what a refund needs before the swap says "refunded".
 fn held(node: &Node, p: &ChainParams, txid: &Hash256) -> bool {
     money_depth(node, p, txid) >= p.lock_confirms()
@@ -302,6 +304,11 @@ fn confirmable_on(node: &Node, p: &ChainParams) -> Result<(), String> {
     if p.confirms_by_proven_work() && m.tip() > 0 && !m.confirms() {
         let why = if p.staked_from().is_some_and(|f| m.tip() >= f) { " (its newest block's stake isn't checked here)" } else { "" };
         return Err(format!("{}'s blocks here carry no work this arcade can check{why}: a lock on it can't be confirmed, so it can't be a swap leg", p.name));
+    }
+    // Its difficulty fell so far that the last 25 blocks together aren't one of what they were: a lock there would wait too
+    // long to count, so none is made.
+    if p.confirms_by_usual_work() && m.tip() > 0 && m.at(m.tip().saturating_sub(24)) == 0 {
+        return Err(format!("{}'s newest blocks are far easier than its blocks were a while ago: a lock on it can't be confirmed for now, so it can't be a swap leg. Try again later", p.name));
     }
     Ok(())
 }
@@ -1217,6 +1224,71 @@ fn lock_pays(kind: &str, units: u64, least: u64, spec: &Spec, tx: &Tx, vout: usi
     }
 }
 
+/// Whether a lock's transaction, in a block here, is one its chain's own nodes would take: every input signed for (any kind
+/// of coin, any hash type) and no more paid out than goes in (arcade_chaindb::txcheck; see BlockRules::enforced).
+/// Ok(false): it can't be told here, so the lock doesn't count.
+fn signed(node: &Node, p: &ChainParams, tx: &Tx) -> Result<bool, String> {
+    use arcade_chaindb::txcheck::TxCheck;
+    if lent(p) || by_height(p) || p.block_rules.is_some_and(|r| r.scripts && r.enforced) && p.value_rules.is_none_or(|v| v.enforced) {
+        return Ok(true);
+    }
+    /// What was found of the transactions looked at, by chain, block and txid: asked every few seconds while a lock waits.
+    type Known = HashMap<(u16, u32, Hash256), TxCheck>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    let Ok(Some((b, _))) = node.chain.tx_location(p, &tx.txid) else { return Ok(false) };
+    let Some((_, h, _)) = node.chain.block_at(p, b).ok().flatten() else { return Ok(false) };
+    let key = (p.chain_no, b, tx.txid);
+    // (Test chains share numbers, and each its own store.)
+    let known = if cfg!(test) { None } else { KNOWN.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()) };
+    let found = match known {
+        Some(k) => k,
+        None => {
+            let k = match p.block_rules.is_some_and(|r| r.scripts) {
+                true => node.chain.check_tx(p, tx, b, h).map_err(|e| e.to_string())?,
+                false => signatures(node, p, tx, b)?,
+            };
+            let mut m = KNOWN.lock().unwrap();
+            let m = m.get_or_insert_with(HashMap::new);
+            // (What can't be told now may be later: not kept.)
+            if !matches!(k, TxCheck::Unknown(_)) {
+                if m.len() >= 1_000 {
+                    m.clear();
+                }
+                m.insert(key, k.clone());
+            }
+            k
+        }
+    };
+    match found {
+        TxCheck::Good => Ok(true),
+        TxCheck::Unknown(_) => Ok(false),
+        TxCheck::Bad(e) => Err(format!("the lock's transaction isn't one its chain would take: {e}")),
+    }
+}
+
+/// The same where the chain's scripts can't be run (Kotia's transactions carry a time its signatures hash): each input by
+/// arcade_wallet::verify, which knows the usual kinds of coin; one it doesn't know can't be told.
+fn signatures(node: &Node, p: &ChainParams, tx: &Tx, b: u32) -> Result<arcade_chaindb::txcheck::TxCheck, String> {
+    use arcade_chaindb::txcheck::TxCheck;
+    use arcade_wallet::verify::Refused;
+    let coins = node.chain.spent_coins(p, tx, b).map_err(|e| e.to_string())?;
+    let read: Option<Vec<Utxo>> = coins.into_iter().zip(&tx.inputs).map(|(c, i)| c.map(|c| Utxo { outpoint: i.prevout, value: c.value, script: c.script })).collect();
+    let Some(spent) = read else { return Ok(TxCheck::Unknown("a coin it spends can't be read here".into())) };
+    let mut unknown = None;
+    for i in 0..spent.len() {
+        match arcade_wallet::verify::input(p, tx, &spent, i) {
+            Ok(()) => {}
+            Err(Refused::Bad(e)) => return Ok(TxCheck::Bad(format!("input {i} isn't signed for: {e}"))),
+            Err(Refused::Unknown(e)) => unknown = Some(format!("input {i}: {e}")),
+        }
+    }
+    if let Some(why) = unknown {
+        return Ok(TxCheck::Unknown(why));
+    }
+    let paid: u128 = tx.outputs.iter().map(|o| o.value as u128).sum();
+    Ok(if spent.iter().map(|u| u.value as u128).sum::<u128>() < paid { TxCheck::Bad("it pays out more than it spends".into()) } else { TxCheck::Good })
+}
+
 /// Whether the other side's lock of `leg` under `spec` is there as agreed, read on this arcade's own copy of the
 /// chain: Ok(true) good and mined, Ok(false) not yet, Err wrong (never claimed against).
 fn seen(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Result<bool, String> {
@@ -1232,6 +1304,9 @@ fn seen(node: &Node, leg: &Value, spec: &Spec, st: &Value) -> Result<bool, Strin
     let script = spec.script(kind)?;
     let vout = st["vout"].as_u64().unwrap_or(0) as usize;
     lock_pays(kind, units(leg), least_inscribed(p), spec, &tx, vout, &script)?;
+    if !signed(node, p, &tx)? {
+        return Ok(false);
+    }
     match kind {
         "dd" => {
             let rec = arcade_ledger::digidollar::read(&tx).ok_or("not a DigiDollar transaction")?;
@@ -2679,6 +2754,225 @@ fn a_lock_counts_only_under_checked_work() {
     // A lock there would need 6 checked staked blocks on top; 1 elsewhere.
     assert_eq!(t.p.lock_confirms(), 6);
     assert_eq!(setup().p.lock_confirms(), 1);
+}
+
+#[cfg(test)]
+mod usual_work_tests {
+    use super::*;
+    use crate::sitesvc::tests::{block_at, p2pkh, setup_with, tx, T};
+    use arcade_chain::pow::{bits_from_target, target_from_bits};
+
+    /// What a block of the test chain is hard as.
+    const HARD: u32 = 0x1d00ffff;
+
+    /// Dogecoin's own rules on a made-up chain: `blocks` blocks as hard as each other, on two easy ones.
+    fn doge(blocks: u32) -> T {
+        let t = setup_with(|p| {
+            let g = p.genesis;
+            *p = arcade_chain::params::ALL_CHAINS.iter().find(|c| c.key == "doge").map(|c| (*c).clone()).unwrap();
+            (p.genesis, p.genesis_header, p.value_rules) = (g, "", None);
+        });
+        for _ in 0..blocks {
+            mine(&t, HARD, vec![]);
+        }
+        t
+    }
+
+    /// One more block on the tip, at `bits`.
+    fn mine(t: &T, bits: u32, txs: Vec<Tx>) {
+        let tip = t.node.chain.tip(t.p.chain_no).unwrap().unwrap();
+        let mut all = vec![tx(&[], &[(5000, p2pkh(3))], 100 + tip.height)];
+        all.extend(txs);
+        t.node.chain.connect_blocks(t.p, &[block_at(tip.hash, all, now(), bits)]).unwrap();
+    }
+
+    /// The block of `txid`: its number and height.
+    fn node_place(t: &T, txid: &Hash256) -> (u32, u32) {
+        let (b, _) = t.node.chain.tx_location(t.p, txid).unwrap().unwrap();
+        (b, t.node.chain.block_at(t.p, b).unwrap().unwrap().1)
+    }
+
+    /// The bits of a block of a quarter of the work.
+    fn easier(bits: u32) -> u32 {
+        let t = target_from_bits(bits).unwrap();
+        let b = bits_from_target(t.mul_u64(4).unwrap());
+        assert!(!arcade_chain::params::too_easy(arcade_chain::params::ALL_CHAINS.iter().find(|c| c.key == "doge").unwrap(), b, bits));
+        b
+    }
+
+    /// A coin of a key in a block, and a lock of 1 coin paid from it, signed or not; its leg, terms and record.
+    fn lock(t: &T, good: bool) -> (Tx, Value, Spec, Value) {
+        let sk = arcade_wallet::SecretKey::from_slice(&[5u8; 32]).unwrap();
+        let pk = PublicKey::from_secret_key(SECP256K1, &sk);
+        let own = p2pkh_of(&pk);
+        let fund = tx(&[(t.spend.txid, 0)], &[(900_000_000, own.clone())], 5);
+        mine(t, HARD, vec![fund.clone()]);
+        let spec = Spec { hash: [1; 32], claimer: pk.serialize().to_vec(), refunder: vec![3; 33], time: now() + 9_000, sized: true, fee: htlc::SPEND_FEE, dust: htlc::DUST, reserve: RESERVE };
+        let outs = vec![TxOutSpec { value: 100_000_000 + htlc::SPEND_FEE, script: spec.script("coin").unwrap() }];
+        let coin = Utxo { outpoint: OutPoint { txid: fund.txid, vout: 0 }, value: 900_000_000, script: own.clone() };
+        let l = match good {
+            true => build_keys(&t.node, t.p, &[sk], vec![], vec![coin], outs, &own).unwrap(),
+            false => tx(&[(fund.txid, 0)], &[(outs[0].value, outs[0].script.clone())], 6),
+        };
+        let st = json!({"step": "locked", "txid": l.txid.to_hex(), "vout": 0});
+        (l, json!({"chain": "doge", "kind": "coin", "amount": "100000000"}), spec, st)
+    }
+
+    /// A lock counts by the work a block of its chain usually has; in a block as hard as the others it counts at one, as it
+    /// always did.
+    #[test]
+    fn a_lock_counts_by_usual_work() {
+        let t = doge(110);
+        assert!(t.p.confirms_by_usual_work());
+        let (l, leg, spec, st) = lock(&t, true);
+        let mut bits = easier(HARD);
+        mine(&t, bits, vec![l.clone()]);
+        assert_eq!((depth(&t.node, t.p, &l.txid), money_depth(&t.node, t.p, &l.txid)), (1, 0));
+        assert_eq!(seen(&t.node, &leg, &spec, &st), Ok(false));
+        // A website's own taker and an RPC user are told the same.
+        let told = || {
+            let conf = |m: &str, q: Value| crate::rpc::call_on(&t.node, t.p, m, q.as_array().unwrap()).unwrap()["confirmations"].clone();
+            let (_, h) = node_place(&t, &l.txid);
+            // (tx.coins and a send's status read this one.)
+            let c = json!(t.node.chain.money_depth(t.p).unwrap().at(h));
+            [conf("getrawtransaction", json!([l.txid.to_hex(), true])), conf("gettxout", json!([l.txid.to_hex(), 0])), c]
+        };
+        assert_eq!(told(), [json!(0), json!(0), json!(0)]);
+        for _ in 0..9 {
+            bits = easier(bits);
+            mine(&t, bits, vec![]);
+        }
+        assert_eq!((depth(&t.node, t.p, &l.txid), money_depth(&t.node, t.p, &l.txid)), (10, 0), "too little work yet");
+        assert_eq!(seen(&t.node, &leg, &spec, &st), Ok(false));
+        // A usual block on top: enough.
+        mine(&t, HARD, vec![]);
+        assert_eq!(seen(&t.node, &leg, &spec, &st), Ok(true));
+        // (A block and a third by now: twice three fifths of one.)
+        assert_eq!(told(), [json!(2), json!(2), json!(2)]);
+        for _ in 0..11 {
+            t.node.chain.disconnect_tip(t.p.chain_no).unwrap();
+        }
+        // In an ordinary block: one confirmation, at once. One of five eighths of the usual work too (difficulties
+        // drift), but not one of half of it.
+        mine(&t, HARD, vec![l.clone()]);
+        assert_eq!((money_depth(&t.node, t.p, &l.txid), seen(&t.node, &leg, &spec, &st)), (1, Ok(true)));
+        t.node.chain.disconnect_tip(t.p.chain_no).unwrap();
+        mine(&t, bits_from_target(target_from_bits(HARD).unwrap().mul_u64(8).unwrap().div_u64(5)), vec![l.clone()]);
+        assert_eq!(money_depth(&t.node, t.p, &l.txid), 1);
+        t.node.chain.disconnect_tip(t.p.chain_no).unwrap();
+        for n in 0..2 {
+            // One 1.99 times easier, then a second one.
+            mine(&t, bits_from_target(target_from_bits(HARD).unwrap().mul_u64(199).unwrap().div_u64(100)), if n == 0 { vec![l.clone()] } else { vec![] });
+            assert_eq!(money_depth(&t.node, t.p, &l.txid), n);
+        }
+    }
+
+    /// A lock in a block whose undo record is kept in parts is checked like any other: its coins are read from them.
+    #[test]
+    fn a_lock_in_a_block_with_undo_in_parts_counts() {
+        let t = doge(20);
+        let (l, leg, spec, st) = lock(&t, true);
+        t.node.chain.set_undo_part(1);
+        mine(&t, HARD, vec![l.clone()]);
+        let (b, h) = node_place(&t, &l.txid);
+        let spent = t.node.chain.spent_coins(t.p, &l, b).unwrap();
+        assert_eq!(spent[0].as_ref().map(|c| (c.value, c.height)), Some((900_000_000, h - 1)), "from the undo record");
+        assert_eq!(seen(&t.node, &leg, &spec, &st), Ok(true));
+    }
+
+    /// A chain that got four times easier for good: a lock waits for a few blocks there, not for ever, and swaps go on. One
+    /// whose blocks are next to nothing beside what they were starts none.
+    #[test]
+    fn a_fall_in_difficulty_only_makes_a_lock_wait() {
+        let t = doge(110);
+        assert!(confirmable_on(&t.node, t.p).is_ok());
+        let (l, ..) = lock(&t, true);
+        let bits = easier(HARD);
+        mine(&t, bits, vec![l.clone()]);
+        assert_eq!(money_depth(&t.node, t.p, &l.txid), 0);
+        // (Two are half a block of before; three are three quarters.)
+        mine(&t, bits, vec![]);
+        assert_eq!(money_depth(&t.node, t.p, &l.txid), 0);
+        mine(&t, bits, vec![]);
+        assert_eq!(money_depth(&t.node, t.p, &l.txid), 1);
+        for _ in 0..30 {
+            mine(&t, bits, vec![]);
+        }
+        assert!(confirmable_on(&t.node, t.p).is_ok());
+        let least = (0..6).fold(bits, |b, _| easier(b));
+        for _ in 0..25 {
+            mine(&t, least, vec![]);
+        }
+        let why = confirmable_on(&t.node, t.p).unwrap_err();
+        assert!(why.contains("far easier"), "{why}");
+        // A chain whose exact difficulty is checked here, and a test chain, count blocks as before.
+        for k in ["pep", "peptest", "ltctest", "dgb", "kot"] {
+            assert!(!crate::chains::find(k).unwrap().confirms_by_usual_work(), "{k}");
+        }
+        for k in ["ltc", "btc", "doge", "bel", "lky", "jkc", "shic", "flop"] {
+            assert!(crate::chains::find(k).unwrap().confirms_by_usual_work(), "{k}");
+        }
+    }
+
+    /// A lock's transaction is checked input by input, and what it pays against what it spends. One whose coins can't be
+    /// read doesn't count, but another input that is wrong still refuses it.
+    #[test]
+    fn a_locks_transaction_is_checked() {
+        use arcade_chaindb::txcheck::{check, TxCheck};
+        use arcade_wallet::legacy;
+        let t = doge(20);
+        let owner = PublicKey::from_secret_key(SECP256K1, &arcade_wallet::SecretKey::from_slice(&[6u8; 32]).unwrap());
+        let other = arcade_wallet::SecretKey::from_slice(&[5u8; 32]).unwrap();
+        let custom = [0x51u8, 0x52, 0x87]; // 1 2 EQUAL: never true
+        let fund = tx(&[(t.spend.txid, 0)], &[(900_000_000, p2pkh_of(&owner)), (900_000_000, arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(&custom))), (900_000_000, p2pkh_of(&PublicKey::from_secret_key(SECP256K1, &other)))], 5);
+        mine(&t, HARD, vec![fund.clone()]);
+        let spec = Spec { hash: [1; 32], claimer: vec![2; 33], refunder: vec![3; 33], time: now() + 9_000, sized: true, fee: htlc::SPEND_FEE, dust: htlc::DUST, reserve: RESERVE };
+        let leg = json!({"chain": "doge", "kind": "coin", "amount": "100000000"});
+        let to = spec.script("coin").unwrap();
+        let push = |v: &[u8]| [&[v.len() as u8][..], v].concat();
+        let lock_of = |vout: u32, value: u64, script_sig: Vec<u8>| {
+            let shape = legacy::Shape { version: 1, time: None, prefix: None, inputs: vec![legacy::In { prevout: OutPoint { txid: fund.txid, vout }, sequence: u32::MAX }], outputs: vec![(value, to.clone())], lock_time: 0 };
+            Tx::parse(&legacy::serialize(&shape, &[script_sig])).unwrap()
+        };
+        let refused = |l: Tx, why: &str| {
+            mine(&t, HARD, vec![l.clone()]);
+            let e = seen(&t.node, &leg, &spec, &json!({"txid": l.txid.to_hex(), "vout": 0})).unwrap_err();
+            assert!(e.contains(why), "{e}");
+            t.node.chain.disconnect_tip(t.p.chain_no).unwrap();
+        };
+        let least = 100_000_000 + htlc::SPEND_FEE;
+        for ht in [0x01u32, 0x02, 0x03, 0x81, 0x82, 0x83] {
+            let wrong_sig = legacy::sign(&other, &[9; 32], ht);
+            refused(lock_of(0, least, [push(&wrong_sig), push(&owner.serialize())].concat()), "isn't signed for");
+        }
+        refused(lock_of(1, least, push(&custom)), "isn't signed for");
+        // Signed as it should be, with the coin's own key, and paying out more than the coin holds.
+        let own = |value: u64| {
+            let shape = legacy::Shape { version: 1, time: None, prefix: None, inputs: vec![legacy::In { prevout: OutPoint { txid: fund.txid, vout: 2 }, sequence: u32::MAX }], outputs: vec![(value, to.clone())], lock_time: 0 };
+            let pk = PublicKey::from_secret_key(SECP256K1, &other);
+            let d = legacy::sighash(&shape, 0, &p2pkh_of(&pk), legacy::ALL).unwrap();
+            Tx::parse(&legacy::serialize(&shape, &[[push(&legacy::sign(&other, &d, legacy::ALL)), push(&pk.serialize())].concat()])).unwrap()
+        };
+        refused(own(900_000_001), "pays out");
+        let good = own(least);
+        mine(&t, HARD, vec![good.clone()]);
+        assert_eq!(seen(&t.node, &leg, &spec, &json!({"txid": good.txid.to_hex(), "vout": 0})), Ok(true));
+        // A coin that can't be read is not a good one, and hides nothing of the others.
+        let coin = |vout: usize| Some(arcade_chaindb::Coin { value: 900_000_000, height: 23, coinbase: false, script: fund.outputs[vout].script_pubkey.clone() });
+        let two = tx(&[(fund.txid, 1), (Hash256([8; 32]), 0)], &[(least, to.clone())], 7);
+        assert!(matches!(check(t.p, &good, 30, &[None]), TxCheck::Unknown(_)));
+        assert!(matches!(check(t.p, &two, 30, &[coin(1), None]), TxCheck::Bad(_)));
+    }
+
+    /// A lock whose transaction isn't signed is refused.
+    #[test]
+    fn an_unsigned_lock_is_refused() {
+        let t = doge(20);
+        let (l, leg, spec, st) = lock(&t, false);
+        mine(&t, HARD, vec![l.clone()]);
+        let why = seen(&t.node, &leg, &spec, &st).unwrap_err();
+        assert!(why.contains("isn't signed for"), "{why}");
+    }
 }
 
 #[cfg(test)]

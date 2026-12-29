@@ -706,6 +706,23 @@ fn coin_of(node: &Node, p: &'static ChainParams, op: &arcade_chain::OutPoint) ->
     node.chain.coin(p, op).ok().flatten().map(|c| (c.script, c.value))
 }
 
+/// How a coin of the chain a signature is asked for is backed, where that chain is borrowed (None: its own copy here, or
+/// a coin not in a block).
+fn backed(node: &Node, p: &ChainParams, op: &arcade_chain::OutPoint) -> Option<crate::borrow::Backing> {
+    if crate::borrow::is_borrowed(p.key) { crate::borrow::backing(node, p, op) } else { None }
+}
+
+/// [`coin_level`]'s green for a coin only one arcade vouches for: yellow. One lenders disagree about: refused until they
+/// agree.
+fn level_backed(i: usize, name: &str, level: &'static str, by: Option<crate::borrow::Backing>) -> Result<&'static str, String> {
+    use crate::borrow::Backing::{Disputed, OneWord};
+    match by {
+        Some(Disputed) => Err(format!("the arcades {name} is borrowed from disagree about the coin of input {i}: not signed. Try again once they agree")),
+        Some(OneWord) if level == "green" => Ok("yellow"),
+        _ => Ok(level),
+    }
+}
+
 /// Whether this arcade can say which coins of `p` are unspent: its home chain, one it keeps, or one it borrows.
 fn reads(node: &Node, p: &ChainParams) -> bool {
     p.key == node.ledger_home().key || crate::chains::kept(node, p) || crate::borrow::is_borrowed(p.key) || crate::arcsvc::own(p)
@@ -750,15 +767,29 @@ fn psbt_preview(node: &Node, p: &Value, req: &Value, chain: &'static ChainParams
     }
     let others: Vec<&'static ChainParams> = arcade_chain::params::ALL_CHAINS.iter().copied().filter(|c| c.key != chain.key && reads(node, c)).collect();
     let mut checks: Vec<(usize, &'static str)> = Vec::new();
+    // Whether one arcade's word is all there is for a coin signed here, or for one a transaction still to be sent spends.
+    let one_word = std::cell::Cell::new(false);
+    let mut unsent = false;
+    let hear = |by: Option<crate::borrow::Backing>| one_word.set(one_word.get() || by == Some(crate::borrow::Backing::OneWord));
     for (i, _, _) in &list {
         let v = ps.input(*i);
         let (value, script) = v.coin.clone().ok_or(format!("input {i} doesn't carry its previous transaction"))?;
         let elsewhere = others.iter().find(|c| in_blocks(node, c, &v.prevout, &script, value)).map(|c| c.name);
         let there = on_chain(node, chain, &v.prevout, &script, value);
-        checks.push((*i, coin_level(*i, chain.name, elsewhere, there, ps.previous(*i).as_ref(), &mine, |op| coin_of(node, chain, op).filter(|(s, v)| !others.iter().any(|c| in_blocks(node, c, op, s, *v))))?));
+        let level = coin_level(*i, chain.name, elsewhere, there, ps.previous(*i).as_ref(), &mine, |op| {
+            let by = backed(node, chain, op);
+            hear(by);
+            coin_of(node, chain, op).filter(|(s, v)| by != Some(crate::borrow::Backing::Disputed) && !others.iter().any(|c| in_blocks(node, c, op, s, *v)))
+        })?;
+        unsent |= level == "yellow";
+        let by = backed(node, chain, &v.prevout);
+        hear(by);
+        checks.push((*i, level_backed(*i, chain.name, level, by)?));
     }
-    let caution = if checks.iter().any(|(_, l)| *l == "yellow") {
-        json!({"level": "yellow", "note": "This spends a transaction of yours that isn't on the network yet: it counts only once that one is sent."})
+    let caution = if unsent || one_word.get() {
+        let unsent = unsent.then_some("This spends a transaction of yours that isn't on the network yet: it counts only once that one is sent.");
+        let word = one_word.get().then(|| format!("Only one arcade vouches that every coin here is a {0} coin. If it is wrong, your signature could move a coin of another chain. Sign only if you trust this site.", chain.name));
+        json!({"level": "yellow", "note": unsent.map(String::from).into_iter().chain(word).collect::<Vec<_>>().join(" ")})
     } else {
         json!({"level": "green", "note": format!("Every coin you sign is an unspent {} coin here.", chain.name)})
     };
@@ -1283,6 +1314,31 @@ mod tests {
         assert!(level(None, false, Some(&tx(&[(own.txid, 0), (Hash256([9; 32]), 0)], &out, 0))).is_err(), "one it doesn't know");
         assert!(level(None, false, Some(&tx(&[(Hash256([8; 32]), 0)], &out, 0))).is_err(), "someone else's");
         assert!(level(None, false, Some(&tx(&[], &out, 0))).is_err(), "a coinbase");
+    }
+
+    /// A coin of a borrowed chain that one arcade alone vouches for is signed with a yellow word; one lenders disagree
+    /// about isn't signed.
+    #[test]
+    fn a_borrowed_coin_is_signed_as_it_is_backed() {
+        use crate::borrow::Backing::{Disputed, OneWord, Settled};
+        use arcade_chain::{Hash256, OutPoint};
+        let t = crate::sitesvc::tests::setup();
+        let p = arcade_chain::params::by_key("shic").unwrap();
+        crate::borrow::put_state_for_test(&t.node, p.key, &json!({"floor": 5_000_000, "tip": 5_000_100}));
+        let level = |n: u8, w: Value| {
+            let op = OutPoint { txid: Hash256([n; 32]), vout: 0 };
+            crate::borrow::put_row_for_test(&t.node, p.key, &op, &json!({"v": 900, "s": "51", "h": 1_000, "cb": false, "sp": null, "src": "scan", "w": w}));
+            assert_eq!(backed(&t.node, p, &op), None, "its own copy, not borrowed: nothing to ask");
+            crate::borrow::mark_for_test(p.key, true);
+            let by = backed(&t.node, p, &op);
+            crate::borrow::mark_for_test(p.key, false);
+            (by, level_backed(0, p.name, "green", by))
+        };
+        assert_eq!(level(1, json!("hosts")), (Some(Settled), Ok("green")));
+        assert_eq!(level(2, json!(null)), (Some(OneWord), Ok("yellow")));
+        let (by, refused) = level(3, json!("split"));
+        assert_eq!(by, Some(Disputed));
+        assert!(refused.unwrap_err().contains("disagree"));
     }
 
     #[test]

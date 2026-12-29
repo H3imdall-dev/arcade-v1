@@ -1947,6 +1947,12 @@ fn an_empty_first_output_is_spent_at_once_where_nothing_is_staked() {
     f.db.connect_blocks(p, &[b1, b2, b3.clone()]).unwrap();
     let b4 = block(b3.hash(), vec![tx(&[], &[(50, p2pkh(5))], 5), tx(&[(shaped.txid, 1)], &[(50, p2pkh(6))], 6)], 4);
     f.db.connect_blocks(p, &[b4.clone()]).unwrap();
+    // The same when one transaction is looked at alone: neither coin waits, while a coinbase's does.
+    let waits = |t: &Tx| {
+        let (b, _) = f.db.tx_location(p, &t.txid).unwrap().unwrap();
+        f.db.spent_coins(p, t, b).unwrap()[0].as_ref().unwrap().coinbase
+    };
+    assert!(!waits(&b4.txs[1]) && waits(&shaped));
     let early = tx(&[(b4.txs[0].txid, 0)], &[(50, p2pkh(7))], 7);
     match f.db.connect_blocks(p, &[block(b4.hash(), vec![tx(&[], &[(50, p2pkh(8))], 8), early], 5)]) {
         Err(arcade_store::StoreError::InvalidBlock { why, .. }) => assert!(why.contains("premature-spend"), "{why}"),

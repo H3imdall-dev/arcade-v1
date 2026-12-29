@@ -537,6 +537,15 @@ On test chains only, between two test arcades in a private network, from test ac
   3 hours (or 30 blocks) old. A running swap says so (`behind` in swap.list, and once in the event log), and while the
   maker's lock looks unspent on such a copy, other arcades are asked what spends it: a secret is taken from their answer
   only when the lock's own hash shows it is right.
+- **What a lock's confirmation is (2026-12-27).** The other side's lock counts at 1 confirmation (6 on a staked chain).
+  On an installed chain other than Pepecoin, DigiByte, Wojakcoin and Kotia (which have their own rule), confirmations
+  are counted in work: a whole usual block's (three fifths of it, as difficulties drift) is a confirmation
+  (`arcade_chaindb::proven`; `getrawtransaction`, `gettxout`, `listunspent` and `tx.coins` say the same count, so a
+  website's own taker waits as long). In an ordinary block a lock counts at once, as before; after a sharp fall in
+  difficulty it waits for a few more blocks, and no swap starts while the last 25 blocks together aren't one of the
+  usual. The lock's transaction is checked as the chain's own nodes would (`arcade_chaindb::txcheck`): every input's
+  script run, no more paid out than spent; where that can't be told here, the lock doesn't count and both sides refund
+  after their times. Nothing on the wire changed: either side may wait a little longer for the other.
 - **Swap fees per chain (2026-12-04; the claim's fee per chain since v0.1.208).** A coin lock holds the amount
   and the fee of its claim or refund, and the other side checks that amount, so one side alone can't make it
   smaller. Where 0.01 coin is the chain's own rate for a kB or less (the Dogecoin family, Kotia, DigiByte) and

@@ -33,6 +33,7 @@ pub mod split;
 pub mod stake;
 pub mod mwebpass;
 pub mod sync;
+pub mod txcheck;
 pub mod txruns;
 pub mod undo;
 

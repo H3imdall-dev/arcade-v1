@@ -436,7 +436,7 @@ pub fn send_picked(node: &Node, key: Option<&str>, to: &str, parts: &[u64], from
     }
     if crate::borrow::is_borrowed(p.key) {
         // An @name: its holder's address on this chain (read from lenders when the tag tables are borrowed too).
-        let named = to_of_tag(node, p, to)?;
+        let (named, word) = to_of_tag(node, p, to)?.unzip();
         let to = named.as_deref().unwrap_or(to);
         if parts.len() != 1 {
             return Err(format!("{} is borrowed here: a send in several coins needs the chain kept here", p.name));
@@ -444,6 +444,7 @@ pub fn send_picked(node: &Node, key: Option<&str>, to: &str, parts: &[u64], from
         let mut v = crate::borrow::send_picked(node, p.key, to, amount, from, kind, all_kinds, broadcast, picked)?;
         v["chain"] = json!(p.key);
         v["warning"] = json!(warn);
+        with_word(&mut v, word.flatten());
         return Ok(v);
     }
     // The ARCADE chain's waiting transactions are in its own pool, not the store's.
@@ -462,7 +463,7 @@ pub fn send_picked(node: &Node, key: Option<&str>, to: &str, parts: &[u64], from
         return Err(format!("{} keeps no address index here, so its coins can't be found to send", p.name));
     }
     // An @name instead of an address: its key's address on this chain, where that is sure to be theirs.
-    let named = to_of_tag(node, p, to)?;
+    let (named, word) = to_of_tag(node, p, to)?.unzip();
     let to = named.as_deref().unwrap_or(to);
     let to_script = pay_script(p, to)?;
     let tip = node.chain.tip(p.chain_no).map_err(|e| e.to_string())?.map(|t| t.height).unwrap_or(0);
@@ -522,6 +523,7 @@ pub fn send_picked(node: &Node, key: Option<&str>, to: &str, parts: &[u64], from
     // How well the coins it spends are known to carry no inscription: shown before Send.
     let spent: Vec<arcade_chain::OutPoint> = tx.inputs.iter().map(|i| i.prevout).collect();
     out["caution"] = json!(crate::ordsafe::caution(node, p, &spent));
+    with_word(&mut out, word.flatten());
     if broadcast {
         // Signed: its receipt is written before it goes out (crate::receipts, ARCADE #25 part 2).
         crate::receipts::signed(node, p.key, &tx.txid);
@@ -1039,19 +1041,32 @@ pub(crate) fn as_quoted(p: &ChainParams, to: &str, fee: u64) -> Result<(), Strin
 /// by the same rule as a payment ([`to_of_tag`]: their address on the tag's chain, the same key, or a proven address;
 /// never guessed). Err when it is neither.
 pub fn inscribe_to(node: &Node, p: &'static ChainParams, to: &str) -> Result<String, String> {
+    inscribe_to_word(node, p, to).map(|(a, _)| a)
+}
+
+/// [`inscribe_to`], with the caution for the card where one arcade's word alone says where the @tag is paid.
+pub fn inscribe_to_word(node: &Node, p: &'static ChainParams, to: &str) -> Result<(String, Option<Value>), String> {
     let to = to.trim();
     match to_of_tag(node, p, to)? {
         Some(a) => Ok(a),
-        None if script_for_address(p, to).is_some() => pay_script(p, to).map(|_| to.to_string()),
+        None if script_for_address(p, to).is_some() => pay_script(p, to).map(|_| (to.to_string(), None)),
         None => Err(format!("that is not a {} address or an @tag", p.name)),
+    }
+}
+
+/// Add to a send's caution what stands behind the name it pays ([`crate::hometag::owner_to_pay`]).
+pub(crate) fn with_word(v: &mut Value, word: Option<Value>) {
+    if word.is_some() {
+        let was = Some(v["caution"].take()).filter(Value::is_object);
+        v["caution"] = json!(crate::shares::worse_caution(word, was));
     }
 }
 
 /// `to` as an @name (`@alice.doge`, or a plain `@alice` held on one chain; with or without the @, when it isn't an
 /// address of `p`): where a payment on `p` to that tag's holder goes (crate::hometag::pay_address: their address on the
 /// tag's own chain, the same key where `p` derives keys alike, else an address they proved; otherwise refused, never
-/// guessed). None when `to` isn't a name.
-fn to_of_tag(node: &Node, p: &'static ChainParams, to: &str) -> Result<Option<String>, String> {
+/// guessed), and a caution where one arcade's word alone says so ([`crate::hometag::owner_to_pay`]). None when `to` isn't a name.
+fn to_of_tag(node: &Node, p: &'static ChainParams, to: &str) -> Result<Option<(String, Option<Value>)>, String> {
     if script_for_address(p, to).is_some() {
         return Ok(None);
     }
@@ -1062,9 +1077,8 @@ fn to_of_tag(node: &Node, p: &'static ChainParams, to: &str) -> Result<Option<St
     if !(2..=24).contains(&name.len()) || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
         return Ok(None);
     }
-    let (name, named) = crate::hometag::parse(node, &s)?;
     // Who holds it, on the chain named or the one chain that has it (lenders' tag tables when those are borrowed here).
-    let (on, holder) = crate::hometag::owner_checked(node, &s)?.ok_or_else(|| format!("@{s} is not claimed"))?;
+    let (on, holder, name, said) = crate::hometag::owner_to_pay(node, &s)?;
     // An ARCADE tag kept here: one released and claimed again lately warns (§15 step 7), and the send is refused
     // unless it says it knows (`owner_changed_ok`).
     if crate::arcborrow::is(on) && crate::arcsvc::runs(on) {
@@ -1074,6 +1088,5 @@ fn to_of_tag(node: &Node, p: &'static ChainParams, to: &str) -> Result<Option<St
             }
         }
     }
-    crate::hometag::agreed(node, on, &name, named.is_none(), &holder)?;
-    crate::hometag::pay_address(node, p, on, &name, &holder).map(Some)
+    crate::hometag::pay_address(node, p, on, &name, &holder).map(|at| Some((at, said)))
 }

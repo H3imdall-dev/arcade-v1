@@ -55,13 +55,20 @@ fn norm(tag: &str) -> String {
     tag.trim().trim_start_matches('@').to_lowercase()
 }
 
+/// What keepers answered of a name on a borrowed chain ([`asked`]), and when.
+type Answers = std::collections::HashMap<(u16, String), (Result<Option<(String, u32)>, String>, u64)>;
+static ASKED: std::sync::Mutex<Option<Answers>> = std::sync::Mutex::new(None);
+
+/// Tests: the keeper asked for `tag` on `p` just said `r`.
+#[cfg(test)]
+pub(crate) fn answered_for_test(p: &ChainParams, tag: &str, r: Option<(String, u32)>) {
+    ASKED.lock().unwrap().get_or_insert_with(Default::default).insert((p.chain_no, tag.into()), (Ok(r), arcade_app::now()));
+}
+
 /// Who holds `tag` on borrowed chain `p` by a keeper's explorer.tag, for a claim newer than the lent rows: asked at
 /// most once a minute per (chain, tag). Err: no keeper answered.
 fn asked(node: &Node, p: &'static ChainParams, tag: &str) -> Result<Option<(String, u32)>, String> {
     use std::collections::HashMap;
-    use std::sync::Mutex;
-    type Answers = HashMap<(u16, String), (Result<Option<(String, u32)>, String>, u64)>;
-    static ASKED: Mutex<Option<Answers>> = Mutex::new(None);
     let now = arcade_app::now();
     let key = (p.chain_no, tag.to_string());
     if let Some((r, at)) = ASKED.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
@@ -126,7 +133,7 @@ fn keepers_say(node: &Node, arc: &'static ChainParams, name: &str) -> Vec<Option
         }
     }
     let q = serde_json::json!({"chain": arc.key, "tag": name, "local": true, "own_chain": true});
-    let v = crate::shares::ask_direct_each(node, arc, "", "explorer.tag", &q, AGREE_ASK, AGREE_MS, |r| holder_said(arc.key, r));
+    let v = crate::shares::ask_direct_each(node, arc, crate::lentrows::index_of(arc, "tag"), "explorer.tag", &q, AGREE_ASK, AGREE_MS, |r| holder_said(arc.key, r));
     let mut g = SAID.lock().unwrap();
     let m = g.get_or_insert_with(Default::default);
     if m.len() > 10_000 {
@@ -149,6 +156,15 @@ fn holder_said(key: &str, r: Result<serde_json::Value, String>) -> Option<Option
 /// [`agreed`]'s rule, given what the keepers said. One that hasn't read a new claim yet ("nobody") says nothing against
 /// the holder others name; another holder named does.
 fn agree_on(arc: &ChainParams, name: &str, want: Option<&str>, said: &[Option<String>]) -> Result<(), String> {
+    let same = how_many_agree(arc, name, want, said)?;
+    if same >= AGREE {
+        return Ok(());
+    }
+    Err(few(&format!("who holds @{}", qualified(arc, name)), arc, same, "use their address instead, "))
+}
+
+/// How many of the keepers say what was looked up here. Err when one names somebody else.
+fn how_many_agree(arc: &ChainParams, name: &str, want: Option<&str>, said: &[Option<String>]) -> Result<usize, String> {
     let full = qualified(arc, name);
     if said.iter().flatten().any(|a| want.is_none_or(|w| !same_key(a, w))) {
         return Err(match want {
@@ -156,11 +172,41 @@ fn agree_on(arc: &ChainParams, name: &str, want: Option<&str>, said: &[Option<St
             None => format!("@{name} is also claimed on {} (@{full}): say which one, with the chain after the name", arc.name),
         });
     }
-    let same = said.iter().filter(|a| a.is_some() == want.is_some()).count();
-    if same >= AGREE {
-        return Ok(());
+    Ok(said.iter().filter(|a| a.is_some() == want.is_some()).count())
+}
+
+/// [`agreed`], and the same asked for the other chains whose tags are borrowed here: who holds the name on `on`, and for a
+/// `bare` name that nobody else does on each chain no holder is known on. A keeper naming somebody else refuses there
+/// too. Fewer than [`AGREE`] that could say is a yellow word: many of these chains are borrowed at once, some kept by one
+/// arcade alone. None: confirmed, or read from this arcade's own tables.
+pub(crate) fn agreed_word(node: &Node, on: &'static ChainParams, name: &str, bare: bool, holder: &str) -> Result<Option<serde_json::Value>, String> {
+    agreed(node, on, name, bare, holder)?;
+    let name = norm(name);
+    let lent = |p: &ChainParams| !crate::arcborrow::is(p) && borrowed_tags(node, p);
+    let own = || tag_row(&node.chain, on.chain_no, &name).ok().flatten().is_some_and(|r| same_key(&r.address, holder));
+    let mut ask = Vec::new();
+    if lent(on) && !own() {
+        ask.push((on, Some(holder)));
     }
-    Err(few(&format!("who holds @{full}"), arc, same, "use their address instead, "))
+    if bare {
+        // (One with a holder known here was counted as it was looked up, as the same person.)
+        ask.extend(tag_chains(node).into_iter().filter(|p| p.chain_no != on.chain_no && lent(p) && owner_on(node, p, &name).is_none()).map(|p| (p, None)));
+    }
+    let said: Vec<Vec<Option<String>>> = std::thread::scope(|s| {
+        let asks: Vec<_> = ask.iter().map(|&(p, _)| s.spawn(|| keepers_say(node, p, &name))).collect();
+        asks.into_iter().map(|a| a.join().unwrap_or_default()).collect()
+    });
+    let mut unsure = Vec::new();
+    for ((p, want), mut said) in ask.into_iter().zip(said) {
+        if want.is_none() {
+            // (The same person on both chains is one holder: nobody else.)
+            said.iter_mut().for_each(|s| *s = s.take().filter(|a| matches!(one_of_people(node, vec![(on, holder.to_string()), (p, a.clone())]), Found::Many(_))));
+        }
+        if how_many_agree(p, &name, want, &said)? < AGREE {
+            unsure.push(if want.is_some() { format!("who holds @{}", qualified(p, &name)) } else { format!("that nobody else holds @{name} on {}", p.name) });
+        }
+    }
+    Ok((!unsure.is_empty()).then(|| crate::shares::caution(crate::shares::Trust::Yellow, &format!("Fewer than two arcades could confirm {}. Check the address with them before you send.", unsure.join(", nor ")))))
 }
 
 /// The words when fewer than [`AGREE`] independent arcades confirmed `what`.
@@ -174,8 +220,11 @@ fn few(what: &str, arc: &ChainParams, n: usize, instead: &str) -> String {
 /// another chain needs none.
 pub(crate) fn proof_agreed(node: &Node, on: &ChainParams, holder: &str, coin: &ChainParams, at: &str) -> Result<(), String> {
     let Some(arc) = borrowed_arcade().filter(|a| a.chain_no != coin.chain_no) else { return Ok(()) };
-    if coin.chain_no == on.chain_no || same_key(at, holder) {
+    if coin.chain_no == on.chain_no {
         return Ok(());
+    }
+    if same_key(at, holder) {
+        return no_proof_missed(node, arc, on, holder, coin, at);
     }
     let Proofs::Set { owner, .. } = proofs_for(node, on, holder) else { return Ok(()) };
     type Known = std::collections::HashMap<(String, String), std::time::Instant>;
@@ -195,6 +244,27 @@ pub(crate) fn proof_agreed(node: &Node, on: &ChainParams, holder: &str, coin: &C
     m.retain(|_, t| t.elapsed().as_secs() < 60);
     m.insert(key, std::time::Instant::now());
     Ok(())
+}
+
+/// The holder's own key is paid on a coin that derives other keys under the standard scheme only because no proofs of
+/// theirs are known ([`pay_address`] (c)). While that is one arcade's word, others are asked: one that has their proofs,
+/// and none of that address, stops it. With nobody to ask, the payment goes on.
+fn no_proof_missed(node: &Node, arc: &'static ChainParams, on: &ChainParams, holder: &str, coin: &ChainParams, at: &str) -> Result<(), String> {
+    if same_keys(coin, on) || !same_keys(on, arc) || !matches!(proofs_for(node, on, holder), Proofs::None) {
+        return Ok(());
+    }
+    let Some(owner) = address_on(arc, holder) else { return Ok(()) };
+    let q = serde_json::json!({"chain": arc.key, "op": "wallet_state", "args": {"address": owner}, "local": true});
+    let said = crate::shares::ask_direct_each(node, arc, "", "explorer.arc_ledger", &q, AGREE_ASK, AGREE_MS, |r| r.ok().map(|v| proves_others(&v, coin.key, at)));
+    if said.contains(&true) {
+        return Err(format!("the arcades keeping {} don't agree on which address of theirs is paid on {}, so nothing is sent: use their address instead", arc.name, coin.name));
+    }
+    Ok(())
+}
+
+/// Whether a keeper's wallet_state answer lists proofs, but none of `at` on `coin`.
+fn proves_others(v: &serde_json::Value, coin: &str, at: &str) -> bool {
+    v["proven"].as_array().is_some_and(|a| !a.is_empty()) && !has_proof(v, coin, at)
 }
 
 /// As [`agreed`], for the messaging key `key` the holder of `address` published on `p`: while that is a borrowed ARCADE,
@@ -239,6 +309,15 @@ pub fn owner_checked(node: &Node, tag: &str) -> Result<Option<(&'static ChainPar
         Found::Many(rows) => Err(which_text(&name, &rows)),
         Found::None => Ok(None),
     }
+}
+
+/// Who a payment to the name `tag` is for: (the chain it is held on, its holder there, the bare name), and a caution
+/// ([`agreed_word`]). `@alice.doge` names its chain; a plain @alice is asked about on the others too.
+pub(crate) fn owner_to_pay(node: &Node, tag: &str) -> Result<(&'static ChainParams, String, String, Option<serde_json::Value>), String> {
+    let (name, chain) = parse(node, tag)?;
+    let (on, holder) = owner_checked(node, tag)?.ok_or_else(|| format!("@{} is not claimed", norm(tag)))?;
+    let word = agreed_word(node, on, &name, chain.is_none(), &holder)?;
+    Ok((on, holder, name, word))
 }
 
 /// Whether chain `p`'s tag tables are borrowed here (ARCADE borrowed; another ledger chain not kept with its ledger).
@@ -814,6 +893,101 @@ pub(crate) mod tests {
         assert_eq!(crate::coinsend::inscribe_to(node, p, &format!("@alice.{}", p.key)).unwrap(), alice);
         assert!(crate::coinsend::inscribe_to(node, p, "@bob").unwrap_err().contains("not claimed"));
         assert!(crate::coinsend::inscribe_to(node, p, "not an address!").unwrap_err().contains("address or an @tag"));
+    }
+
+    /// A name on a borrowed chain other than ARCADE: two arcades that say the same confirm it, fewer are a word, and one
+    /// that names somebody else stops it.
+    #[test]
+    fn a_name_on_a_borrowed_chain_is_confirmed_by_two_and_stopped_by_one_that_disagrees() {
+        let t = crate::sitesvc::tests::setup();
+        let (node, lent) = (&t.node, arcade_chain::params::by_key("pep").unwrap());
+        let key = |n: u8| base58check(lent.p2pkh_version, &[n; 20]);
+        let (alice, other) = (key(8), key(7));
+        let says = |a: &str| Ok(json!({"chain": "pep", "home_address": a}));
+        let nobody = || Err("arcade: not claimed on Pepecoin".to_string());
+        let doge = arcade_chain::params::by_key("doge").unwrap();
+        let cases = [
+            ("borrowedtwo", vec![says(&alice), says(&alice)], Ok(false)),
+            ("borrowedform", vec![says(&base58check(doge.p2pkh_version, &[8; 20])), says(&alice)], Ok(false)),
+            // One that hasn't read the claim yet says nothing against it.
+            ("borrowedlate", vec![says(&alice), nobody(), says(&alice)], Ok(false)),
+            ("borrowedone", vec![says(&alice)], Ok(true)),
+            ("borrowednone", vec![], Ok(true)),
+            ("borrowedmute", vec![says(&alice), Err("no answer".into()), Ok(json!({"chain": "doge", "home_address": other}))], Ok(true)),
+            ("borrowedother", vec![says(&alice), says(&alice), says(&other)], Err(())),
+        ];
+        crate::borrow::mark_for_test("pep", true);
+        let got: Vec<_> = cases.iter().map(|(n, said, _)| {
+            crate::shares::arcades_say(n, said.clone());
+            agreed_word(node, lent, n, false, &alice)
+        }).collect();
+        crate::borrow::mark_for_test("pep", false);
+        for ((n, _, want), got) in cases.iter().zip(got) {
+            assert_eq!(got.as_ref().map(|w| w.as_ref().is_some_and(|w| w["level"] == "yellow")).map_err(|_| ()), *want, "{n}: {got:?}");
+            assert!(got.is_ok() || got.unwrap_err().contains("different owners"));
+        }
+    }
+
+    /// Someone paid at their own key because no proofs of theirs are known here: a keeper that has proofs, and none of that
+    /// address, says otherwise.
+    #[test]
+    fn a_keeper_with_proofs_of_other_addresses_says_otherwise() {
+        let v = json!({"proven": [["doge", "DOne", 5], ["ltc", "LOne", 6]]});
+        assert!(proves_others(&v, "ltc", "LTwo") && proves_others(&v, "dgb", "DTwo"));
+        assert!(!proves_others(&v, "ltc", "LOne") && !proves_others(&json!({"proven": []}), "ltc", "LTwo") && !proves_others(&json!({}), "ltc", "LTwo"));
+    }
+
+    /// A bare name held here on one chain, and on another whose tags are borrowed: the lender this arcade reads saying
+    /// nobody has it there doesn't settle it, another arcade that knows a holder does. The name with its chain is paid.
+    #[test]
+    fn a_bare_name_someone_else_holds_on_a_borrowed_chain_is_not_paid() {
+        let t = crate::sitesvc::tests::setup();
+        let (node, p) = (&t.node, t.p);
+        let _ = node.chain.add_indexer(p.chain_no, std::sync::Arc::new(arcade_ledger::engine::LedgerIndexer));
+        let dgb = arcade_chain::params::by_key("dgb").unwrap();
+        let (mine, other) = (base58check(p.p2pkh_version, &[9; 20]), base58check(dgb.p2pkh_version, &[8; 20]));
+        let nobody = || Err("arcade: @x is not claimed on DigiByte".to_string());
+        let holds = |a: &str| Ok(json!({"chain": "dgb", "home_address": a}));
+        let names = ["payeeone", "payeetwo", "payeesix"];
+        for n in names {
+            put_tag(node, p.chain_no, n, &mine);
+            // What the one lender read first said, kept for a minute. (Of every such chain: another test may have one
+            // borrowed just now.)
+            for on in crate::chains::MESSAGE_CHAINS {
+                answered_for_test(arcade_chain::params::by_key(on).unwrap(), n, None);
+            }
+        }
+        crate::shares::arcades_say("payeeone", vec![nobody(), holds(&other)]);
+        crate::shares::arcades_say("payeetwo", vec![nobody(), nobody()]);
+        crate::shares::arcades_say("payeesix", vec![nobody(), Err("no answer".into())]);
+        crate::borrow::mark_for_test("dgb", true);
+        let pay = |n: &str| (owner_to_pay(node, n), crate::psbtbuild::pay_to(node, p, &format!("@{n}")));
+        let (one, two, six, named) = (pay("payeeone"), pay("payeetwo"), pay("payeesix"), owner_to_pay(node, &format!("payeeone.{}", p.key)));
+        crate::borrow::mark_for_test("dgb", false);
+        assert!(one.0.unwrap_err().contains("say which") && one.1.unwrap_err().contains("say which"));
+        assert!(two.0.as_ref().is_ok_and(|x| x.1 == mine && x.3.is_none()), "{:?}", two.0.map(|x| (x.1, x.3)));
+        assert_eq!(two.1.unwrap().1, None);
+        assert_eq!(six.0.unwrap().3.unwrap()["level"], "yellow");
+        assert_eq!(six.1.unwrap().1.unwrap()["level"], "yellow");
+        assert!(named.is_ok_and(|x| x.1 == mine && x.3.is_none()));
+    }
+
+    /// This arcade's own copy of a chain's tags asks nobody and says nothing.
+    #[test]
+    fn a_payee_read_here_has_no_caution() {
+        let t = crate::sitesvc::tests::setup();
+        let (node, p) = (&t.node, t.p);
+        let _ = node.chain.add_indexer(p.chain_no, std::sync::Arc::new(arcade_ledger::engine::LedgerIndexer));
+        let alice = base58check(p.p2pkh_version, &[9; 20]);
+        put_tag(node, p.chain_no, "alice", &alice);
+        assert_eq!(agreed_word(node, p, "alice", true, &alice), Ok(None));
+        // Borrowed, with nobody there to ask: it goes, with the word.
+        let lent = arcade_chain::params::by_key("flop").unwrap();
+        crate::borrow::mark_for_test("flop", true);
+        let bob = base58check(lent.p2pkh_version, &[8; 20]);
+        let word = agreed_word(node, lent, "bob", false, &bob).unwrap();
+        crate::borrow::mark_for_test("flop", false);
+        assert_eq!(word.unwrap()["level"], "yellow");
     }
 
     /// Two people, one name: @alice held by one key on the home chain and by another on Dogecoin (its ledger kept

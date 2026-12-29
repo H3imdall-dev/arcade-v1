@@ -95,7 +95,7 @@ pub fn send(node: &Node, chain: Option<&str>, inscription: &str, to: &str, go: b
         return Err(format!("a waiting transaction already spends that inscription's coin ({})", by.to_hex()));
     }
     // An address of the chain, or an @tag: its holder's address there (crate::coinsend::inscribe_to, as a payment).
-    let to = &crate::coinsend::inscribe_to(node, p, to)?;
+    let (to, word) = &crate::coinsend::inscribe_to_word(node, p, to)?;
     let script = crate::coinsend::pay_script(p, to)?;
     if crate::coinsend::own_scripts(node, p)?.iter().any(|(_, s)| *s == script) {
         return Err("that is this wallet's own address".into());
@@ -116,6 +116,7 @@ pub fn send(node: &Node, chain: Option<&str>, inscription: &str, to: &str, go: b
         v["dunes"] = json!(dunes);
         v["caution"] = json!(dunes_caution);
     }
+    crate::coinsend::with_word(&mut v, word.clone());
     if go {
         // Signed: its receipt is written before it goes out (crate::receipts).
         crate::receipts::signed(node, p.key, &tx.txid);
@@ -207,7 +208,7 @@ fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wan
         return Err(format!("{} has no ord inscriptions", p.name));
     }
     // An address of the chain, or an @tag: its holder's address there (crate::coinsend::inscribe_to, as a payment).
-    let to = &crate::coinsend::inscribe_to(node, p, to)?;
+    let (to, word) = &crate::coinsend::inscribe_to_word(node, p, to)?;
     let script = crate::coinsend::pay_script(p, to)?;
     let mine = crate::coinsend::own_scripts(node, p)?;
     if mine.iter().any(|(_, s)| *s == script) {
@@ -262,6 +263,7 @@ fn send_borrowed(node: &Node, p: &'static arcade_chain::params::ChainParams, wan
                        "from": from, "kind": own.kind.id(), "kind_label": own.kind.label(),
                        "to": to, "fee": fee, "txid": tx.txid.to_hex(), "size": tx.raw.len(), "borrowed": true,
                        "caution": crate::shares::worse_caution(crate::shares::worse_caution(located, dunes_caution), crate::ordsafe::caution(node, p, &spent))});
+    crate::coinsend::with_word(&mut v, word.clone());
     if p.net == "doge" {
         v["dunes"] = json!(dunes);
     }

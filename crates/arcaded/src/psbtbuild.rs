@@ -188,18 +188,16 @@ fn built<T>(r: Result<T, arcade_wallet::tx::BuildError>) -> Result<T, String> {
     r.map_err(|e| format!("couldn't build it: {e}"))
 }
 
-/// Where a payment to `to` (an address of the chain, or a @tag) goes.
-fn pay_to(node: &Node, p: &'static ChainParams, to: &str) -> Result<Vec<u8>, String> {
+/// Where a payment to `to` (an address of the chain, or a @tag) goes, and a caution where one arcade's word alone says so.
+pub(crate) fn pay_to(node: &Node, p: &'static ChainParams, to: &str) -> Result<(Vec<u8>, Option<Value>), String> {
     let to = to.trim();
-    let address = if to.starts_with('@') {
-        let (on, holder) = crate::hometag::owner_or_err(node, to)?;
-        let (name, named) = crate::hometag::parse(node, to)?;
-        crate::hometag::agreed(node, on, &name, named.is_none(), &holder)?;
-        crate::hometag::pay_address(node, p, on, to.trim_start_matches('@'), &holder)?
+    let (address, word) = if to.starts_with('@') {
+        let (on, holder, name, word) = crate::hometag::owner_to_pay(node, to)?;
+        (crate::hometag::pay_address(node, p, on, &name, &holder)?, word)
     } else {
-        to.to_string()
+        (to.to_string(), None)
     };
-    crate::coinsend::pay_script(p, &address)
+    Ok((crate::coinsend::pay_script(p, &address)?, word))
 }
 
 /// psbt.send: `amount` (smallest units) to `to`, change back.
@@ -209,10 +207,12 @@ fn send(node: &Node, w: &Who, req: &Value) -> R {
     if amount < dust {
         return Err(format!("an amount under {dust} is dust on {}", w.p.name));
     }
-    let script = pay_to(node, w.p, req["to"].as_str().ok_or("to: an address or a @tag")?)?;
+    let (script, word) = pay_to(node, w.p, req["to"].as_str().ok_or("to: an address or a @tag")?)?;
     let coins = coins(node, w)?;
     let (chosen, outs) = built(arcade_wallet::tx::plan_spend(w.p, vec![TxOutSpec { value: amount, script }], &w.pk, &coins, fee, dust))?;
-    answer(node, w, &chosen, &outs, "a payment")
+    let mut v = answer(node, w, &chosen, &outs, "a payment")?;
+    crate::coinsend::with_word(&mut v, word);
+    Ok(v)
 }
 
 /// Most bytes of an OP_RETURN record (Class C) on `p`, as this arcade's own wallet writes them (crate::msgsvc).
@@ -266,7 +266,7 @@ fn feed_act(node: &Node, w: &Who, req: &Value) -> R {
     if hex::decode(&target).map(|b| b.len()) != Ok(32) {
         return Err("target is a post's txid".into());
     }
-    let mut extra = Vec::new();
+    let (mut extra, mut word) = (Vec::new(), None);
     if act == arcade_msg::public::Act::Tip {
         let (_, dust) = fees(w.p);
         let amount = req["amount"].as_u64().unwrap_or(0);
@@ -276,11 +276,14 @@ fn feed_act(node: &Node, w: &Who, req: &Value) -> R {
         if amount < dust {
             return Err("a tip that small is dust".into());
         }
-        let script = crate::feedsvc::tip_script(node, w.p, &target)?;
+        let (script, said) = crate::feedsvc::tip_script(node, w.p, &target)?;
         extra.push(TxOutSpec { value: amount, script });
+        word = said;
     }
     let fa = arcade_msg::public::FeedAct { act, target, text: req["text"].as_str().unwrap_or("").to_string() };
-    record(node, w, &fa.encode(), extra, kind)
+    let mut v = record(node, w, &fa.encode(), extra, kind)?;
+    crate::coinsend::with_word(&mut v, word);
+    Ok(v)
 }
 
 /// psbt.finalize: a signed PSBT in, every P2PKH signature checked and any partial one finished; the raw

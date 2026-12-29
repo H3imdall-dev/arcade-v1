@@ -632,6 +632,8 @@
             const who = w.tag ? `@${w.tag} (${w.to})` : w.to;
             const lines = [`Send a tip of ${coins} ${w.unit} (${w.name}) to ${who}?`];
             if (!w.test) { const real = document.createElement("span"); real.className = "caution"; real.textContent = "⚠ These are real coins, not test coins."; lines.push(real); }
+            // One arcade's word alone says who that is.
+            if (w.caution && w.caution.note) { const word = document.createElement("span"); word.className = "caution"; word.textContent = `⚠ ${w.caution.note}`; lines.push(word); }
             // A tip moves coins: shown on its own card first, outside the app's reach.
             const yes = await oneCard(() => card(`Tip from ${appName}?`, lines, "Send tip"));
             if (!yes) throw new Error("declined");
