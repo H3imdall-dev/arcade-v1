@@ -101,7 +101,8 @@
   const title0 = document.title;
   const frame = el("div", { id: "rs-frame" },
     el("div", { id: "rs-strip" },
-      el("img", { id: "rs-logo", src: "rs-logo.png", alt: "", title: "Arcade V1", draggable: "false" }),
+      el("button", { id: "rs-logobtn", title: "Screens: Home, Inscribe, Explorer, Wallet…", "aria-haspopup": "menu", onclick: (e) => screensMenu(e.currentTarget) },
+        el("img", { id: "rs-logo", src: "rs-logo.png", alt: "Arcade V1", draggable: "false" }), el("span", { class: "rs-caret" }, "▾")),
       el("div", { id: "rs-tabs", role: "tablist" }),
       el("button", { id: "rs-newtab", class: "rs-icon", title: "New tab (Ctrl+T)", onclick: () => newStart() }, "＋"),
       el("div", { id: "rs-dragspace" }),
@@ -499,28 +500,45 @@
   // ---------- menus ----------
   let popEl = null;
   function closePop() { popEl?.remove(); popEl = null; }
-  function pop(anchor, items) {
+  function pop(anchor, items, left) {
     closePop();
     popEl = el("div", { class: "rs-pop" }, items);
     document.body.append(popEl);
     const r = anchor.getBoundingClientRect();
     const w = Math.max(popEl.offsetWidth, 250);
-    popEl.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.right - w)) + "px";
+    popEl.style.left = Math.max(8, Math.min(innerWidth - w - 8, left ? r.left : r.right - w)) + "px";
     popEl.style.top = r.bottom + 6 + "px";
   }
-  document.addEventListener("pointerdown", (e) => { if (popEl && !popEl.contains(e.target) && !e.target.closest?.("#rs-menubtn,#rs-splitbtn,.rs-tab")) closePop(); }, true);
+  document.addEventListener("pointerdown", (e) => { if (popEl && !popEl.contains(e.target) && !e.target.closest?.("#rs-menubtn,#rs-splitbtn,#rs-logobtn,.rs-tab")) closePop(); }, true);
   const mi = (ic, label, fn, extra = {}) => el("button", { disabled: extra.disabled, class: extra.cls, onclick: () => { closePop(); fn(); } }, el("span", { class: "rs-ic" }, ic), label, extra.kbd ? el("kbd", {}, extra.kbd) : null, extra.ck ? el("span", { class: "ck" }, "✓") : null);
+  // The Arcade icon (top left) lists the screens: each opens in a tab to its right, like a start menu.
+  const dotLabel = (id) => nameOf(id) + (dotOf(id) != null ? " (" + (dotOf(id) || "new") + ")" : "");
+  function screensMenu(a) {
+    pop(a, [
+      el("div", { class: "lab" }, "Screens"),
+      ...shownScreens().filter((s) => !s.w3).map((s) => mi(s.ic, dotLabel(s.id), () => openScreen(s.id, { replaceStart: false }))),
+      mi("◈", dotLabel("wallet"), () => toggleDrawer(true)),
+      dev ? mi(">_", "Terminal, docked below", () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "`", code: "Backquote", ctrlKey: true, bubbles: true })), { kbd: "Ctrl+`" }) : null,
+    ], true);
+  }
+  // ≡: new tabs, the Web3 browser's own pages and, on a Web3 page, what can be done with it (one click each, no menu
+  // inside the menu), then the layout's settings.
   function mainMenu(a) {
+    const w3 = window.arcadeBrowse?.menuList?.() || [];
+    const pages = [["?", "What you can type (the guide)", "guide"], ["↺", "History", "history"], ["☆", "Bookmarks", "bookmarks"], ["🔒", "Site permissions", "permissions"], ["▣", "Saved games and sites", "saves"]];
+    const hereIc = ["⇪", "⚑", "⌂", "↩"];
+    const cur = w3.find((x) => x[4] === "curator");
+    const here = st.focus.k === "w3" ? w3.filter((x) => x[3] === "here") : [];
     pop(a, [
       mi("＋", "New tab", () => newStart(), { kbd: "Ctrl+T" }),
       mi("⛓", "New Web3 tab", () => newWeb3(false)),
-      mi("P", "New private Web3 tab", () => newPrivate(), { kbd: "Ctrl+Shift+N" }),
-      mi("☰", "Web3: history, bookmarks, what you can type…", () => { if (!w3built()) openWeb3(""); else if (st.focus.k !== "w3") useRef({ k: "w3" }); setTimeout(() => { const m = byId("b-menu-box"); if (m) m.hidden = true; byId("b-menu")?.click(); }, 60); }),
+      mi("P", "New private Web3 tab (no history)", () => newPrivate(), { kbd: "Ctrl+Shift+N" }),
       ...(innerWidth <= 830 ? [mi("☆", "Bookmark this one", () => star()), mi("→", "Forward", () => nav("fwd")), st.focus.k === "w3" ? mi("↗", "Open the page in its own window", () => byId("b-win")?.click()) : null] : []),
       el("hr"),
-      el("div", { class: "lab" }, "Screens"),
-      ...shownScreens().filter((s) => !s.w3).map((s) => mi(s.ic, nameOf(s.id) + (dotOf(s.id) != null ? " (" + (dotOf(s.id) || "new") + ")" : ""), () => openScreen(s.id, { replaceStart: false }))),
-      mi("◈", nameOf("wallet") + (dotOf("wallet") != null ? " (" + (dotOf("wallet") || "new") + ")" : ""), () => toggleDrawer(true)),
+      el("div", { class: "lab" }, "Web3"),
+      ...pages.map(([ic, label, page]) => mi(ic, label, () => openWeb3(page))),
+      mi("♛", cur ? cur[0] : "Home curator", () => openWeb3("curator")),
+      ...(here.length ? [el("hr"), el("div", { class: "lab" }, "This page"), ...here.map(([label, fn, off], i) => mi(hereIc[i] || "·", label, fn, { disabled: off }))] : []),
       el("hr"),
       mi("◫", "Split view…", () => splitMenu(a), { kbd: "Ctrl+\\" }),
       mi("★", "Bookmarks bar", () => { ls.set("favbar", !ls.get("favbar", true)); render(); }, { ck: ls.get("favbar", true) }),
@@ -617,7 +635,7 @@
     else { s.disabled = true; s.textContent = "☆"; s.classList.remove("on"); }
     byId("rs-wallet").classList.toggle("on", drawer);
     byId("rs-wallet").classList.toggle("mark", dotOf("wallet") != null);
-    byId("rs-menubtn").classList.toggle("mark", shownScreens().some((x) => dotOf(x.id) != null && !st.tabs.some((t) => t.k === "scr" && t.id === x.id)));
+    byId("rs-logobtn").classList.toggle("mark", shownScreens().some((x) => dotOf(x.id) != null && !st.tabs.some((t) => t.k === "scr" && t.id === x.id)));
     byId("rs-splitbtn").classList.toggle("on", !!st.split);
   }
   function paintStart() {
