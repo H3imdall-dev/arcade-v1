@@ -319,6 +319,10 @@ thread_local!(static TEST_AGE: std::cell::Cell<u64> = const { std::cell::Cell::n
 /// while its claims and refunds are seen on the copy: one that is behind may miss the other side's claim, and the secret
 /// in it, until the time to answer it is over.
 fn behind(node: &Node, p: &ChainParams) -> Option<String> {
+    // The ARCADE chain gone on without this arcade: its copy grows on, but it isn't the network's (crate::arcbehind).
+    if crate::arcsvc::runs(p) && crate::arcsvc::left_behind().is_some() {
+        return Some(format!("this arcade is left behind on {} until it is updated", p.name));
+    }
     let tip = tip_height(node, p);
     let (best, time) = if lent(p) {
         (tip, crate::borrow::header_time(node, p, tip))
@@ -2656,6 +2660,12 @@ fn a_lock_counts_only_under_checked_work() {
     assert!(why.contains("no work this arcade can check") && !why.contains("stake"), "{why}");
 
     let t = setup();
+    assert_eq!(money_depth(&t.node, t.p, &t.spend.txid), 1);
+    // A copy known not to be the network's (crate::arcbehind) counts nothing, until it is again.
+    t.node.chain.hold_money(t.p.chain_no, true);
+    assert_eq!((money_depth(&t.node, t.p, &t.spend.txid), depth(&t.node, t.p, &t.spend.txid)), (0, 1));
+    assert!(!held(&t.node, t.p, &t.spend.txid));
+    t.node.chain.hold_money(t.p.chain_no, false);
     assert_eq!(money_depth(&t.node, t.p, &t.spend.txid), 1);
     assert!(confirmable_on(&t.node, t.p).is_ok());
     assert!(confirmable(&t.node, &json!({"chain": "peptest"})).is_ok());

@@ -77,7 +77,7 @@ Files are `{"name": "...", "type": "image/png", "data": "<base64>"}`. Amounts ar
 
 | method | route | needs | params | what |
 |---|---|---|---|---|
-| `status` | `/api/v1/status` | public | chain? | Pepecoin testnet: sync state, tip, best_known (the best height anyone tells us of), tags, profiles, mesh links, node id, phase (starting, ready, stopping) and rules.update_needed. With chain (a key, e.g. arctest): that chain alone: tip {height, hash}, best_known (from linked peers, null when none told), best_known_from, behind, sync (synced, syncing, unknown, not_kept), mode and source (own or borrowed), and for the ARCADE chain its rules. |
+| `status` | `/api/v1/status` | public | chain? | Pepecoin testnet: sync state, tip, best_known (the best height anyone tells us of), tags, profiles, mesh links, node id, phase (starting, ready, stopping) and rules.update_needed. With chain (a key, e.g. arctest): that chain alone: tip {height, hash}, best_known (from linked peers, null when none told), best_known_from, behind, sync (synced, syncing, unknown, not_kept; left_behind: the ARCADE chain went on under rules this arcade lacks), mode and source (own or borrowed), and for the ARCADE chain its rules. |
 | `peers` | `/api/v1/peers` | read | — | Arcades linked over the mesh right now. |
 | `events` | `/api/v1/events` | read | n?, kind? | Recent activity (newest first), optionally of one kind. events.since follows the log with a cursor. |
 | `mempool` | `/api/v1/mempool` | public | — | Pepecoin testnet transactions waiting for a block. |
@@ -542,7 +542,7 @@ from the arcade's own lookups, never from the page's words:
 | method | route | needs | params | what |
 |---|---|---|---|---|
 | `rpc.help` | `/api/v1/rpc/help` | public | method?, prefix? | Every command, its parameters and what it needs. method (one exact command name) or prefix (the start of command names, e.g. tx. or ledger.item) answers only the matching ones. Each also says its area (how help groups commands: the Terminal, arcade help) and confirm (what the Terminal and arcade call ask before running it: quote, sign, danger, secret, or empty for nothing) |
-| `arc.status` | `/api/v1/arc/status` | public | — | The ARCADE chain run here: height, tip, rules {now, known, protocol, update_needed, outdated_peers}, the pool, storage weights, owners, genesis earners and this arcade's pay (all from the chain). {on: false} when it doesn't run here. |
+| `arc.status` | `/api/v1/arc/status` | public | — | The ARCADE chain run here: height, tip, rules {now, known, protocol, update_needed, left_behind, outdated_peers}, the pool, storage weights, owners, genesis earners and this arcade's pay (all from the chain). {on: false} when it doesn't run here. |
 | `rpc.info` | `/api/v1/rpc/info` | local | — | Where the RPC and the web API are, and the cookie file. |
 | `rpc.openapi` | `/api/v1/rpc/openapi` | public | prefix? | The OpenAPI 3.1 document of the web API (also GET /api/v1/openapi.json): every command, its typed parameters and result shape. prefix (the start of command names, e.g. tx. or ledger.item) keeps only those commands' paths; components stay whole. |
 | `rpc.guide` | `/api/v1/rpc/guide` | public | — | The short guide for AI agents and scripts (also GET /api/v1/agents.md), as Markdown text. |
@@ -679,8 +679,9 @@ from the arcade's own lookups, never from the page's words:
   - `tip {height, hash}`;
   - `best_known`, the best height linked peers tell of, with `best_known_from` and `best_known_age_s` (null while
     none has told one);
-  - `behind`, `sync` (synced, syncing, unknown, not_kept), `mode` and `source` (own or borrowed);
-  - for the ARCADE chain, `rules` with `update_needed`.
+  - `behind`, `sync` (synced, syncing, unknown, not_kept; `left_behind`: the ARCADE chain has gone on under rules this
+    arcade's version doesn't have, so its copy isn't the network's), `mode` and `source` (own or borrowed);
+  - for the ARCADE chain, `rules` with `update_needed` and `left_behind`.
 
   `status` alone has `rules.update_needed` too, and the log repeats that warning every 10 minutes while it holds.
   `arc.status` is public.

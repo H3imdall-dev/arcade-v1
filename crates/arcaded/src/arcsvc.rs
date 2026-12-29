@@ -30,8 +30,10 @@
 //! Transactions wait in the pool (arcade-arc `pool.rs`); the writer fills its block from it
 //! and takes the fees.
 
+use crate::arcbehind::Behind;
+use crate::arcturns::Turns;
 use crate::node::Node;
-use arcade_arc::block::{Block, Key, Payout, TimeProof, TX_FORMAT};
+use arcade_arc::block::{Block, Header, Key, Payout, TimeProof, TX_FORMAT};
 use arcade_arc::chain::{Accepted, Chain, ChainError, Entry, Genesis, Storage, Ticket};
 use arcade_arc::registry::Registry;
 use arcade_arc::light::Headers;
@@ -518,6 +520,10 @@ pub struct Svc {
     started: Instant,
     /// When this copy was last seen caught up.
     last_up: Mutex<Option<Instant>>,
+    /// Whether the chain has gone on under rules this arcade's version doesn't have (crate::arcbehind).
+    behind: Mutex<Behind>,
+    /// Blocks this arcade's own key signed that others showed it and it couldn't take ([`look_ahead`]), by their parent.
+    own_turns: Mutex<HashMap<Hash256, Hash256>>,
 }
 
 impl Svc {
@@ -528,8 +534,12 @@ impl Svc {
     }
 
     /// Whether this copy is as far as the arcades it is linked to: none of them has named a
-    /// block it lacks, and one has spoken (or none did for a good while: it may be alone).
+    /// block it lacks, and one has spoken (or none did for a good while: it may be alone). Never while the network has
+    /// gone on without it (crate::arcbehind).
     fn caught_up(&self) -> bool {
+        if self.left_behind() {
+            return false;
+        }
         let peers = self.peers.lock().unwrap();
         // A linked arcade named a block we lack, or told a height well past ours lately (a copy far behind whose links
         // tick slowly under load still isn't caught up: it neither lends nor stops borrowing; Kiko 2026-11-25, love at
@@ -545,7 +555,11 @@ impl Svc {
 
     /// Whether borrowers are answered: caught up, or was a moment ago ([`ANSWERS_AFTER`]).
     fn answers(&self) -> bool {
-        self.caught_up() || still_answers(*self.last_up.lock().unwrap(), Instant::now())
+        self.caught_up() || !self.left_behind() && still_answers(*self.last_up.lock().unwrap(), Instant::now())
+    }
+
+    fn left_behind(&self) -> bool {
+        self.behind.lock().unwrap().left()
     }
 
     /// Whether this copy holds installs and sealing back (crate::chains::install_hold): [`holds_back`].
@@ -564,6 +578,12 @@ fn peers_say_behind(peers: &HashMap<String, Peer>, ours: u64, now: Instant) -> b
     // rules 9 at 15,016 kept every v0.1.223 arcade "catching up", none began the draw seed, block 15,300 waited).
     peers.values().any(|p| p.leads(now) && p.seen.is_some_and(|t| now.saturating_duration_since(t) < LINKED) && tells_past(p.told_height, ours, now))
         || told_past(told_by_linked(peers, now), ours, now)
+}
+
+/// Whether an arcade told a higher block than ours lately: more is to come, also when its blocks don't get here (such
+/// an arcade no longer says we are behind, [`Peer::leads`]). For a writer that isn't sure of its turns.
+fn told_higher(peers: &HashMap<String, Peer>, ours: u64, now: Instant) -> bool {
+    peers.values().any(|p| p.told_height.is_some() && tells_past(p.told_height, ours, now))
 }
 
 /// The heights told by arcades whose links were alive within TOLD_LINKED: one that left says nothing any more.
@@ -795,8 +815,63 @@ fn take(node: &Node, svc: &Svc, block: Block) -> Result<Accepted, ChainError> {
     if let Accepted::Tip { undone, .. } = &got {
         crate::arcseg::forget(&block.items);
         new_tip(node, svc, &mut st, undone);
+        drop(st);
+        // A writer that had gone on under newer rules writes here again (crate::arcbehind).
+        note_behind(node, svc, |b| b.back(&block.header.writer, block.header.time));
     }
     Ok(got)
+}
+
+/// Change what is known of the network having gone on without this arcade; when that begins or ends, it is kept for the
+/// next start, the chain's payments stop or start counting, and the operator is told.
+fn note_behind(node: &Node, svc: &Svc, change: impl FnOnce(&mut Behind)) {
+    let mut b = svc.behind.lock().unwrap();
+    let was = b.clone();
+    change(&mut b);
+    if *b == was || !(was.left() || b.left()) {
+        return;
+    }
+    b.save(&node.home.join("arc").join(svc.net.key));
+    if b.left() != was.left() {
+        node.chain.hold_money(svc.params.chain_no, b.left());
+        let said = b.notice().unwrap_or_else(|| "this arcade is no longer left behind on ARCADE: the arcades that had gone on under newer rules write on its branch again".into());
+        eprintln!("arc: {said}");
+        let _ = node.app.event("chains", &said);
+    }
+}
+
+/// Blocks of an answer from the first one this arcade couldn't take on: whether they show that the network has gone on
+/// under newer rules (crate::arcbehind), and whether its own key wrote one of them (a turn used, crate::arcturns). Read
+/// no further than they follow one another from a block it has.
+fn look_ahead(node: &Node, svc: &Svc, raws: &[Vec<u8>]) {
+    let me = node.identity.verifying_key().to_bytes();
+    let mut seen: Vec<Header> = Vec::new();
+    let mut keys = svc.behind.lock().unwrap().writers();
+    let (weights, total) = svc.with_chain(|c| {
+        for h in raws.iter().map_while(|raw| Header::peek(raw)) {
+            let follows = match seen.last() {
+                Some(last) => last.id() == h.prev && last.height + 1 == h.height,
+                None => c.entry(&h.prev).is_some_and(|e| e.height + 1 == h.height),
+            };
+            if !follows || !h.signature_ok(&svc.net) {
+                break;
+            }
+            if h.writer == me {
+                svc.own_turns.lock().unwrap().insert(h.prev, h.id());
+            }
+            seen.push(h);
+        }
+        // (One dated ahead of the clock isn't a block yet: it counts when it comes again.)
+        let latest = arcade_app::now().saturating_add(params::MAX_FUTURE_SECONDS);
+        seen.retain(|h| h.writer != me && h.time <= latest && crate::arcbehind::newer(&svc.net, h));
+        keys.extend(seen.iter().map(|h| h.writer));
+        let weights: std::collections::BTreeMap<Key, u64> = keys.iter().map(|k| (*k, c.storage().weight(k))).collect();
+        // (All of it: a key that can't write for a while still counts.)
+        (weights, c.storage().total_weight().min(u64::MAX as u128) as u64)
+    });
+    if !seen.is_empty() {
+        note_behind(node, svc, |b| seen.iter().for_each(|h| b.saw(&svc.net, h, &weights, total)));
+    }
 }
 
 /// After the tip moved: the transactions of blocks the chain left wait again (oldest first), and the store follows.
@@ -1279,30 +1354,12 @@ fn order_and_cap(mut items: Vec<arcade_arc::block::Item>, work: impl Fn(&arcade_
 ///
 /// Never two blocks on one parent, even after the chain went to another branch and came back, or after a restart:
 /// two signed blocks of one writer on one parent are proof of cheating (§5.1). The parents written on are kept in
-/// `<home>/arc/<net>/wrote` (the last WROTE_KEEP).
+/// `<home>/arc/<net>/wrote` (crate::arcturns, which also has the writer wait after a start it can't be sure about).
 fn run_writer(node: Arc<Node>, svc: Arc<Svc>) {
-    let file = node.home.join("arc").join(svc.net.key).join("wrote");
-    let mut wrote: VecDeque<Hash256> = std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(|l| Hash256::from_hex(l.trim()).ok()).collect();
-    let blocks = wrote_blocks_dir(&node, &svc);
-    let mut remember = |wrote: &mut VecDeque<Hash256>, parent: Hash256| {
-        wrote.push_back(parent);
-        while wrote.len() > WROTE_KEEP {
-            if let Some(old) = wrote.pop_front() {
-                let _ = std::fs::remove_file(blocks.join(old.to_hex()));
-            }
-        }
-        let text: String = wrote.iter().map(|h| h.to_hex() + "\n").collect();
-        let _ = std::fs::create_dir_all(file.parent().expect("a folder"));
-        let tmp = file.with_extension("new");
-        if std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &file)).is_err() {
-            eprintln!("arc: couldn't keep the parents this arcade wrote on");
-        }
-    };
-    run_writer_on(node, svc, &mut wrote, &mut remember)
+    let tip_time = svc.with_chain(|c| (c.tip().height > 0).then_some(c.tip().time));
+    let mut turns = Turns::open(&node.home.join("arc").join(svc.net.key), arcade_app::now(), tip_time);
+    run_writer_on(node, svc, &mut turns)
 }
-
-/// Parents the writer remembers having written on.
-const WROTE_KEEP: usize = 1_000;
 
 /// Where the writer keeps the block it wrote on each parent (`<home>/arc/<net>/wrote-blocks/<parent>`): after a
 /// restart, a parent it wrote on gets that same block offered again (never a second one), so a block lost before it
@@ -1585,7 +1642,7 @@ fn prove_in_pieces_until(dir: &std::path::Path, challenge: &arcade_arc::merkle::
 }
 
 fn wrote_blocks_dir(node: &Node, svc: &Svc) -> std::path::PathBuf {
-    node.home.join("arc").join(svc.net.key).join("wrote-blocks")
+    node.home.join("arc").join(svc.net.key).join(crate::arcturns::BLOCKS)
 }
 
 fn save_written(dir: &std::path::Path, parent: &Hash256, b: &Block) {
@@ -1598,8 +1655,51 @@ fn save_written(dir: &std::path::Path, parent: &Hash256, b: &Block) {
 /// Rule-breaking blocks from one peer in an hour before its ARCADE frames are ignored for an hour.
 const STRIKES: usize = 5;
 
-fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, remember: &mut impl FnMut(&mut VecDeque<Hash256>, Hash256)) {
+/// Our block of the draw `t`, just sealed: kept with its turn, then given back if it is to be offered. Never called with
+/// the chain's lock held: a flush can take seconds on a busy disk.
+fn save_own(node: &Node, svc: &Svc, turns: &mut Turns, my_key: &Key, t: &Ticket, b: Block) -> Option<Block> {
+    // The block first, then its parent: a parent is never remembered without the block that was written on it. A turn
+    // that couldn't be saved is given up: the block stays here.
+    save_written(&wrote_blocks_dir(node, svc), &t.prev, &b);
+    if !turns.remember(t.prev) {
+        return None;
+    }
+    match after_saving(svc, my_key, t) {
+        Saved::Offer => return Some(b),
+        Saved::Later => eprintln!("arc: the chain went on past height {} while this arcade's block was saved: offered only if it comes back", t.height),
+        Saved::Never => {
+            eprintln!("arc: another arcade has a block of this arcade's key on {}: the one made here stays here", &t.prev.to_hex()[..16]);
+            turns.drop_block(&t.prev);
+        }
+    }
+    None
+}
+
+/// What becomes of this arcade's own block once its turn is on disk.
+#[derive(Debug, PartialEq, Eq)]
+enum Saved {
+    Offer,
+    /// The chain went on meanwhile. The block is kept, and offered if its parent is the tip again.
+    Later,
+    /// The key has another block on that parent.
+    Never,
+}
+
+/// The chain's lock was free while the turn was saved: whether the block of `t` still goes on the tip, or still beats the
+/// one that came on its parent meanwhile (§6.3), and whether no other block of this key was shown on that parent.
+fn after_saving(svc: &Svc, my_key: &Key, t: &Ticket) -> Saved {
+    let st = svc.st.lock().unwrap();
+    if svc.own_turns.lock().unwrap().contains_key(&t.prev) || st.chain.wrote_on(my_key, &t.prev) {
+        return Saved::Never;
+    }
+    let tip = st.chain.tip();
+    if tip.id == t.prev || st.chain.entry(&t.prev).is_some_and(|p| keeps_racing(p, t, tip, false)) { Saved::Offer } else { Saved::Later }
+}
+
+fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, turns: &mut Turns) {
     let secret = node.identity.to_bytes();
+    let my_key = node.identity.verifying_key().to_bytes();
+    let mut held_said = false;
     // The tip drawn on, and what came of it.
     let mut on: Option<Hash256> = None;
     // The draw for the tip, its draw seed's proof, whether it could be the height's best (crate::arckeep), and when
@@ -1633,12 +1733,49 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
     };
     loop {
         std::thread::sleep(Duration::from_millis(100));
+        // Turns that others showed below, now that the chain's lock is free: nothing here is flushed to disk under it.
+        turns.keep();
         if svc.stop.load(Ordering::Relaxed) {
             return;
         }
         if written.is_none() {
             let mut st = svc.st.lock().unwrap();
+            // (Taken off while this waited for the lock: the folder is being cleared.)
+            if svc.stop.load(Ordering::Relaxed) {
+                return;
+            }
             let tip = st.chain.tip().id;
+            // Blocks of this arcade's key that others showed it and that weren't taken here (written under other rules, or
+            // by a copy of this folder): their turns are used all the same.
+            let shown = std::mem::take(&mut *svc.own_turns.lock().unwrap());
+            for (parent, id) in shown {
+                if !turns.used(&parent) {
+                    eprintln!("arc: another arcade has a block of this arcade's key on {} that isn't known here: its turn there is used", &parent.to_hex()[..16]);
+                    turns.mark(parent);
+                }
+                // One kept here for that parent goes, unless it is the block shown.
+                if turns.block_on(&parent).is_some_and(|raw| Block::decode(&raw).map_or(true, |b| b.id() != id)) {
+                    turns.drop_block(&parent);
+                }
+            }
+            let used = |turns: &Turns, chain: &LocalChain, parent: &Hash256| turns.used(parent) || chain.wrote_on(&my_key, parent);
+            // Started on a folder that wasn't in use lately (put back from a backup, or switched off a while): whether the
+            // key wrote on this tip meanwhile isn't known yet (crate::arcturns). A proof of time is made all the same.
+            let held = {
+                let (t, reg, waited) = (st.chain.tip(), st.chain.storage(), st.since.elapsed());
+                turns.holds(arcade_app::now(), (t.height, t.time), || {
+                    let (heard, ahead) = {
+                        let peers = svc.peers.lock().unwrap();
+                        (peers.values().any(|p| p.heard), told_higher(&peers, t.height, Instant::now()))
+                    };
+                    // What others tell only delays it.
+                    heard && (svc.caught_up() && !ahead || waited >= Duration::from_secs(3_600)) || !heard && alone_is_likely(reg.weight(&my_key), reg.drawing_weight())
+                })
+            };
+            if held && !held_said {
+                held_said = true;
+                eprintln!("arc: this arcade's folder wasn't in use for a while: it writes once a new block comes, or in 10 minutes if it is as far as the arcades it is linked to (its key may have written on this tip already)");
+            }
             // Only once this copy is as far as the arcades it is linked to: while it catches up after a start the tip
             // runs through the last blocks of one old epoch after another, and each began a seed's proof nobody
             // needs (2026-11-29: ten of them after every restart of a laptop, 20 to 100 minutes each).
@@ -1651,13 +1788,13 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
             }
             // A new tip, or an epoch's first block still waiting for its draw seed's proof: draw (again).
             let first_of_epoch = (st.chain.tip().height + 1) % params::EPOCH_BLOCKS == 0;
-            if on != Some(tip) || (ticket.is_none() && first_of_epoch && !wrote.contains(&tip)) {
+            if on != Some(tip) || (ticket.is_none() && first_of_epoch && !used(turns, &st.chain, &tip)) {
                 on = Some(tip);
                 // A rival block on the parent we drew on came first: ours goes on when it would beat it (§6.3: the
                 // lower score wins, not the faster time calculator). We draw on the new tip as well.
                 let tpl = made.take().filter(|m| ticket.as_ref().is_some_and(|t| t.0.prev == m.0)).map(|m| m.1);
                 if let (Some((t, seed, _, since)), Some(tpl)) = (ticket.take(), tpl) {
-                    if st.chain.entry(&t.prev).is_some_and(|p| keeps_racing(p, &t, st.chain.tip(), wrote.contains(&t.prev))) {
+                    if st.chain.entry(&t.prev).is_some_and(|p| keeps_racing(p, &t, st.chain.tip(), used(turns, &st.chain, &t.prev))) {
                         eprintln!("arc: a rival block came first at height {}, but our draw scores lower: our proof of time goes on", t.height);
                         *RACE_PROOF.lock().unwrap() = Some(t.prev);
                         race = Some((t, seed, tpl, since));
@@ -1666,14 +1803,14 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
                 let seed = seed_proof(&st.chain);
                 // Written on before: never a second block on it.
                 // Written on before: our own block for it, offered again if the chain lacks it (lost before it went out).
-                if wrote.contains(&tip) && written.is_none() {
-                    let saved = std::fs::read(wrote_blocks_dir(&node, &svc).join(tip.to_hex())).ok().and_then(|raw| Block::decode(&raw).ok());
+                if written.is_none() && !st.chain.wrote_on(&my_key, &tip) {
+                    let saved = turns.block_on(&tip).and_then(|raw| Block::decode(&raw).ok());
                     if let Some(b) = saved.filter(|b| st.chain.entry(&b.id()).is_none()) {
                         eprintln!("arc: offering again the block this arcade wrote on {} (it never reached the chain)", &tip.to_hex()[..16]);
                         written = Some(b);
                     }
                 }
-                ticket = if wrote.contains(&tip) { None } else { st.chain.ticket(&secret, seed.as_ref()).map(|t| (t, seed)) }.map(|(t, seed)| {
+                ticket = if used(turns, &st.chain, &tip) { None } else { st.chain.ticket(&secret, seed.as_ref()).map(|t| (t, seed)) }.map(|(t, seed)| {
                     let likely = crate::arckeep::plausible(t.score, st.chain.storage().total_weight());
                     // A draw that could win the height: the keepers hear of it (one serving every candidate, §6.2).
                     if likely && *st.chain.proofs() == Clock::Vdf {
@@ -1696,7 +1833,7 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
                 // The alone-streak guard as below, counted back from the parent our block goes on.
                 let alone = !alone_is_likely(t.weight, st.chain.storage().drawing_weight())
                     && parent.is_some_and(|p| alone_streak_from(&st.chain, &me, params::REORG_LIMIT / 2, p.height) >= params::REORG_LIMIT / 2);
-                if alone || !parent.is_some_and(|p| keeps_racing(p, t, st.chain.tip(), wrote.contains(&t.prev))) {
+                if alone || !parent.is_some_and(|p| keeps_racing(p, t, st.chain.tip(), used(turns, &st.chain, &t.prev))) {
                     if t.prev != tip {
                         eprintln!("arc: our block at height {} no longer races the tip: given up", t.height);
                         proving.lock().unwrap().remove(&t.prev);
@@ -1709,13 +1846,12 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
                         Clock::StandIn => (since.elapsed().as_secs_f64() >= t.steps as f64 / svc.steps_per_second as f64).then(|| StandIn.prove(&t.challenge, t.steps)),
                         Clock::Vdf => proving.lock().unwrap().get(&t.prev).cloned().flatten(),
                     };
-                    if let Some(pot) = pot.filter(|_| std::env::var("ARCADE_ARC_TEST_WITHHOLD").is_err()) {
+                    if let Some(pot) = pot.filter(|_| !held && std::env::var("ARCADE_ARC_TEST_WITHHOLD").is_err()) {
                         let b = seal_template(st.chain.net(), &secret, t, tpl.clone(), pot, seed.clone(), arcade_app::now());
                         eprintln!("arc: our block at height {} scores lower than the rival that came first: offered", t.height);
-                        // The block first, then its parent (as below).
-                        save_written(&wrote_blocks_dir(&node, &svc), &t.prev, &b);
-                        remember(wrote, t.prev);
-                        written = Some(b);
+                        let t = t.clone();
+                        drop(st);
+                        written = save_own(&node, &svc, turns, &my_key, &t, b);
                         *RACE_PROOF.lock().unwrap() = None;
                         race = None;
                         continue;
@@ -1860,12 +1996,22 @@ fn run_writer_on(node: Arc<Node>, svc: Arc<Svc>, wrote: &mut VecDeque<Hash256>, 
                 ticket = None;
                 continue;
             }
+            if held {
+                continue;
+            }
+            // Used since the draw: another arcade showed a block of this key on this tip.
+            if used(turns, &st.chain, &tip) {
+                ticket = None;
+                continue;
+            }
             let b = checked_block(&mut st, &secret, t, pot, seed.clone(), arcade_app::now());
-            // The block first, then its parent: a parent is never remembered without the block that was written on it.
-            save_written(&wrote_blocks_dir(&node, &svc), &tip, &b);
-            written = Some(b);
+            let t = t.clone();
             ticket = None;
-            remember(wrote, tip);
+            drop(st);
+            written = save_own(&node, &svc, turns, &my_key, &t, b);
+            if written.is_none() {
+                on = None;
+            }
         }
         let Some(b) = written.clone() else { continue };
         match take(&node, &svc, b) {
@@ -2037,11 +2183,13 @@ pub fn remove(node: &Arc<Node>) -> Result<(), String> {
     let (n, c, name, dir) = (node.clone(), def.params.chain_no, def.params.name, node.home.join("arc").join(def.net.key));
     std::thread::spawn(move || {
         drop(svc);
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
+        // But for the turns its key has used (crate::arcturns).
+        if let Err(e) = crate::arcturns::clear_folder(&dir) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 eprintln!("arc: {}: {e}", dir.display());
             }
         }
+        n.chain.hold_money(c, false);
         while n.chain.remove_chain_batch(c, 20_000).map(|x| x > 0).unwrap_or(false) {}
         REMOVING.store(false, Ordering::Relaxed);
         let _ = n.app.event("chains", &format!("removed {name} and its data"));
@@ -2066,6 +2214,9 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
 
     let dir = node.home.join("arc").join(net.key);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Left behind by newer rules at the last run: nothing on this copy counts for money from the start.
+    let behind = Behind::load(&dir, &net);
+    node.chain.hold_money(p.chain_no, behind.left());
     blob_store(node, &net);
     crate::arcblob::set_boost_secs(s.blob_temporary);
     {
@@ -2265,6 +2416,8 @@ fn run(node: &Arc<Node>, def: &Def) -> Result<(), String> {
         stop: AtomicBool::new(false),
         started: Instant::now(),
         last_up: Mutex::new(None),
+        behind: Mutex::new(behind),
+        own_turns: Mutex::default(),
     });
     *SVC.write().unwrap() = Some(svc.clone());
     // The fraud watch (crate::arcfraud): once, for as long as the arcade runs.
@@ -2438,9 +2591,18 @@ static UPDATE: Mutex<Option<(u32, u64)>> = Mutex::new(None);
 /// Arcades heard speaking an older ARCADE protocol (their frames aren't taken).
 static OUTDATED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-/// What this arcade has to tell its operator about the ARCADE rules, if anything: an update before a height.
+/// What this arcade has to tell its operator about the ARCADE rules, if anything: that the network has gone on without
+/// it ([`left_behind`]), or an update to make before a height.
 pub fn update_needed() -> Option<String> {
-    UPDATE.lock().unwrap().map(|(v, h)| format!("arcades on the mesh follow ARCADE rules version {v} from block {h}; this arcade knows up to version {}: update it before block {h}, or it stops there", params::RULES_KNOWN))
+    left_behind().or_else(|| UPDATE.lock().unwrap().map(|(v, h)| {
+        let has = if v > params::RULES_KNOWN { format!("knows up to version {}", params::RULES_KNOWN) } else { "doesn't have that version there".to_string() };
+        format!("arcades on the mesh follow ARCADE rules version {v} from block {h}; this arcade {has}: update it before block {h}, or it is left behind there on a branch of its own")
+    }))
+}
+
+/// Why this arcade's own copy of the ARCADE chain isn't the network's, while that is so (crate::arcbehind).
+pub fn left_behind() -> Option<String> {
+    svc()?.behind.lock().unwrap().notice()
 }
 
 /// Whether the arcade that sent a frame with the schedule `told` has just caught up with this arcade's rules: `old`
@@ -2453,18 +2615,19 @@ fn rules_caught_up(old: &mut bool, ours: &[(u32, u64)], told: &Value) -> bool {
 }
 
 /// The protocol and rules schedule a frame carries: false when its sender is too old to take ARCADE frames from.
-fn speaks(peer: &str, head: &Value) -> bool {
+fn speaks(peer: &str, head: &Value, net: &Net) -> bool {
     let pv = head["pv"].as_u64().unwrap_or(0) as u32;
     if pv < params::MIN_PROTOCOL {
         OUTDATED.lock().unwrap().insert(peer.to_string());
         return false;
     }
     OUTDATED.lock().unwrap().remove(peer);
-    let newer = head["rules"].as_array().into_iter().flatten().filter_map(|r| Some((r[0].as_u64()? as u32, r[1].as_u64()?))).filter(|(v, _)| *v > params::RULES_KNOWN).min_by_key(|(_, h)| *h);
+    // A version this arcade doesn't know, or knows and has at a later height.
+    let newer = head["rules"].as_array().into_iter().flatten().filter_map(|r| Some((r[0].as_u64()? as u32, r[1].as_u64()?))).filter(|(v, h)| *v > net.rules_at(*h)).min_by_key(|(_, h)| *h);
     if let Some(n) = newer {
         let mut u = UPDATE.lock().unwrap();
         if u.is_none_or(|c| n.1 < c.1) {
-            eprintln!("arc: an arcade on the mesh schedules ARCADE rules version {} from block {}: this arcade knows up to {}; update it", n.0, n.1, params::RULES_KNOWN);
+            eprintln!("arc: an arcade on the mesh schedules ARCADE rules version {} from block {}: this arcade has {} there and knows up to {}; update it", n.0, n.1, net.rules_at(n.1), params::RULES_KNOWN);
             *u = Some(n);
         }
     }
@@ -2622,8 +2785,12 @@ fn on_answer(node: &Node, svc: &Svc, link: &mut Link, f: &Frame) -> Result<(), L
         p.parts.take().expect("just used").1
     };
     let (mut gained, mut reached) = (false, None);
-    for raw in split_blocks(&data).unwrap_or_default() {
-        let Ok(block) = Block::decode(&raw) else { break };
+    let raws = split_blocks(&data).unwrap_or_default();
+    for (i, raw) in raws.iter().enumerate() {
+        let Ok(block) = Block::decode(raw) else {
+            look_ahead(node, svc, &raws[i..]);
+            break;
+        };
         let (bh, nblobs, missing) = (block.header.height, block.blob_ids.len().max(block.blobs.len()), block.blobs.iter().filter(|b| b.is_empty()).count());
         let id = block.header.id();
         match take(node, svc, block) {
@@ -2645,6 +2812,7 @@ fn on_answer(node: &Node, svc: &Svc, link: &mut Link, f: &Frame) -> Result<(), L
                     }
                     strike(svc, &link.peer_id);
                 }
+                look_ahead(node, svc, &raws[i..]);
                 break;
             }
         }
@@ -2692,13 +2860,13 @@ pub fn on_frame(node: &Node, link: &mut Link, f: &Frame) -> Result<(), LinkError
         // Not running here (borrowed, or not installed at all): blob pieces this arcade holds (viewed, so cached)
         // are still served, so a blob one arcade fetched spreads to the next (Martin 2026-11-18: "then they would
         // both have the blob to serve").
-        if f.head["op"] == "bq" && DEF.get().is_some_and(|d| f.head["g"] == d.genesis.to_hex().as_str()) && speaks(&link.peer_id, &f.head) {
+        if f.head["op"] == "bq" && DEF.get().is_some_and(|d| f.head["g"] == d.genesis.to_hex().as_str() && speaks(&link.peer_id, &f.head, &d.net)) {
             crate::arcblob::serve_piece(link, &f.head)?;
         }
         return Ok(());
     };
     let svc = &*svc;
-    if f.head["g"] != svc.genesis_hex.as_str() || !speaks(&link.peer_id, &f.head) {
+    if f.head["g"] != svc.genesis_hex.as_str() || !speaks(&link.peer_id, &f.head, &svc.net) {
         return Ok(());
     }
     {
@@ -3176,7 +3344,7 @@ pub fn status(node: &Node) -> Result<Value, String> {
         "audits": crate::arcaudit::status(node, st.chain.storage()),
         // The rules (§14.21): the version now, what this arcade knows, and an update the mesh says is needed.
         "rules": {"now": svc.net.rules_at(t.height + 1), "known": params::RULES_KNOWN, "protocol": params::PROTOCOL,
-                  "update_needed": update_needed(), "outdated_peers": OUTDATED.lock().unwrap().len()},
+                  "update_needed": update_needed(), "left_behind": left_behind().is_some(), "outdated_peers": OUTDATED.lock().unwrap().len()},
         // Every owner with replicas: the weight of its own replicas (a missed audit takes one out; genesis bytes
         // are paid to the genesis earners below, not here) and the pay accrued for its next turn.
         "owners": st.chain.storage().owners().iter().map(|o| json!({"owner": hex::encode(o), "weight": st.chain.storage().owner_pay_weight(o), "draw_weight": st.chain.storage().weight(o),
@@ -3855,12 +4023,14 @@ pub fn chain_status(node: &Node) -> Option<Value> {
         Some(0) => format!("block {height}"),
         Some(n) => format!("block {height}, {n} behind"),
     };
+    let left = svc.left_behind();
+    let state = if left { format!("{state}, LEFT BEHIND by the network: update this arcade") } else { state };
     Some(json!({
         "key": p.key, "name": p.name, "installed": true, "home": false, "arcade": true, "local": true,
         "mode": if borrowed { "borrowed" } else { "full" }, "source": if borrowed { "borrowed" } else { "own" },
         "own_copy": {"mode": "full", "tip": height},
         "indexes": if addresses { vec!["addresses"] } else { vec![] },
-        "overall": overall, "state": state, "tip": height, "tip_hash": tip_id, "waiting": waiting,
+        "overall": overall, "state": state, "left_behind": left, "tip": height, "tip_hash": tip_id, "waiting": waiting,
         "best_known": best, "best_known_from": told.len(), "best_known_age_s": told.iter().map(|t| t.2).min(), "behind": behind,
         "peer_tips": told.iter().map(|t| json!({"node": &t.0[..t.0.len().min(16)], "height": t.1, "age_s": t.2})).collect::<Vec<_>>(),
         "stages": [{
@@ -4562,6 +4732,110 @@ mod tests {
     const START: u64 = 1_797_000_000;
     const LATE: u64 = START + 10_000_000;
 
+    /// The writer signs nothing on a parent its key may have written on already: on a folder that wasn't in use lately
+    /// it waits for a new block, and a block of its own that another arcade shows uses the turn, also one written under
+    /// older rules, which this arcade can't take. On a folder in use it writes at once, as always.
+    #[test]
+    fn a_writer_leaves_a_turn_its_key_may_have_used() {
+        const SWITCH: Net = Net { rules: &[(1, 0), (12, 6)], ..NET };
+        let node = crate::sitesvc::tests::shared().node.clone();
+        let (key, secret_key) = (node.identity.verifying_key().to_bytes(), node.identity.to_bytes());
+        // Holder 2 is this arcade: two thirds of the weight.
+        let holders = settings().replace(&hex::encode(vrf::public_key(&secret(2))), &hex::encode(key));
+        let on = |net: Net| {
+            let s = Settings::parse(&net, &holders).unwrap();
+            let mut c = Chain::new(net, &s.genesis, Clock::StandIn, Registry::new(&net, &s.holders, arcade_arc::params::SEGMENT_BYTES).unwrap(), &[]);
+            grow(&mut c, 1, 5);
+            c
+        };
+        let dir = node.home.join("arc").join(NET.key);
+        let seen = dir.join("writer-seen");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The writer over the first five blocks, for a while: the height it came to. `meanwhile` runs as it goes.
+        let run = |meanwhile: &dyn Fn(&Svc)| {
+            let svc = Arc::new(svc_on(on(SWITCH)));
+            let (n, s) = (node.clone(), svc.clone());
+            let writer = std::thread::spawn(move || run_writer(n, s));
+            meanwhile(&svc);
+            std::thread::sleep(Duration::from_secs(3));
+            svc.stop.store(true, Ordering::Relaxed);
+            writer.join().unwrap();
+            svc.with_chain(|c| c.tip().height)
+        };
+        // Put back from a backup (or switched off a while): nothing on the old tip, and no longer once a block comes.
+        std::fs::write(&seen, "5").unwrap();
+        assert_eq!(run(&|_| ()), 5);
+        let new_block = |svc: &Svc| {
+            std::thread::sleep(Duration::from_millis(500));
+            let b = svc.with_chain(|c| {
+                let t = c.ticket(&secret(1), None).unwrap();
+                write_block(c, &Pool::default(), &secret(1), &t, StandIn.prove(&t.challenge, t.steps), None, arcade_app::now() + 1)
+            });
+            svc.st.lock().unwrap().chain.accept(b, u64::MAX).unwrap();
+        };
+        assert!(run(&new_block) > 6);
+        let forget = || {
+            let _ = std::fs::remove_file(dir.join("wrote"));
+            let _ = std::fs::remove_dir_all(dir.join(crate::arcturns::BLOCKS));
+        };
+        forget();
+        // In use a moment ago, but another arcade has the block this key wrote there before the update.
+        let before = {
+            let c = on(NET);
+            let t = c.ticket(&secret_key, None).unwrap();
+            write_block(&c, &Pool::default(), &secret_key, &t, StandIn.prove(&t.challenge, t.steps), None, LATE)
+        };
+        std::fs::write(&seen, arcade_app::now().to_string()).unwrap();
+        let shown = |svc: &Svc| look_ahead(&node, svc, &[before.encode()]);
+        {
+            let svc = svc_on(on(SWITCH));
+            assert_eq!(svc.st.lock().unwrap().chain.accept(before.clone(), u64::MAX), Err(ChainError::RulesVersion));
+            shown(&svc);
+            assert_eq!(*svc.own_turns.lock().unwrap(), HashMap::from([(before.header.prev, before.id())]));
+            assert!(!svc.left_behind());
+            let mut turns = Turns::open(&dir, arcade_app::now(), None);
+            assert!(turns.remember(before.header.prev));
+        }
+        assert_eq!(run(&|_| ()), 5, "its turn there is used");
+        // The same folder without that block: it writes at once.
+        forget();
+        assert!(run(&|_| ()) > 5);
+        // Nowhere to keep the turn: nothing goes out.
+        forget();
+        std::fs::create_dir_all(dir.join("wrote/in the way")).unwrap();
+        assert_eq!(run(&|_| ()), 5);
+        std::fs::remove_dir_all(dir.join("wrote")).unwrap();
+        // What came while the turn was saved: nothing, a block of this key elsewhere, or blocks that went on.
+        let svc = svc_on(on(SWITCH));
+        let t = svc.with_chain(|c| c.ticket(&secret_key, None).unwrap());
+        let me = node.identity.verifying_key().to_bytes();
+        assert_eq!(after_saving(&svc, &me, &t), Saved::Offer);
+        svc.own_turns.lock().unwrap().insert(t.prev, Hash256([9; 32]));
+        assert_eq!(after_saving(&svc, &me, &t), Saved::Never);
+        svc.own_turns.lock().unwrap().clear();
+        for later in 1..=2 {
+            let b = svc.with_chain(|c| {
+                let t = c.ticket(&secret(1), None).unwrap();
+                write_block(c, &Pool::default(), &secret(1), &t, StandIn.prove(&t.challenge, t.steps), None, arcade_app::now() + later)
+            });
+            svc.st.lock().unwrap().chain.accept(b, u64::MAX).unwrap();
+        }
+        assert_eq!(after_saving(&svc, &me, &t), Saved::Later);
+    }
+
+    /// An arcade that tells a higher block than ours is heard by a writer that isn't sure of its turns also when its
+    /// blocks never came, for as long as what it told is new.
+    #[test]
+    fn a_higher_block_told_counts_when_its_blocks_dont_come() {
+        let now = Instant::now();
+        let named = Some(Hash256([7; 32]));
+        let p = Peer { heard: true, seen: Some(now), wants: named, undelivered: named, told_height: Some((90, now)), ..Default::default() };
+        let peers = HashMap::from([("a".to_string(), p)]);
+        assert!(!peers_say_behind(&peers, 50, now) && told_higher(&peers, 50, now));
+        assert!(!told_higher(&peers, 90, now) && !told_higher(&peers, 50, now + TOLD_FOR));
+        assert!(!told_higher(&HashMap::from([("b".to_string(), Peer { heard: true, ..Default::default() })]), 50, now), "one that told none");
+    }
+
     /// A lender answers its borrowers through a moment's lag, and no longer.
     #[test]
     fn a_lender_a_moment_behind_still_answers() {
@@ -4603,8 +4877,90 @@ mod tests {
     }
 
     fn chain() -> LocalChain {
-        let s = Settings::parse(&NET, &settings()).unwrap();
-        Chain::new(NET, &s.genesis, Clock::StandIn, Registry::new(&NET, &s.holders, arcade_arc::params::SEGMENT_BYTES).unwrap(), &[])
+        chain_on(NET)
+    }
+
+    fn chain_on(net: Net) -> LocalChain {
+        let s = Settings::parse(&net, &settings()).unwrap();
+        Chain::new(net, &s.genesis, Clock::StandIn, Registry::new(&net, &s.holders, arcade_arc::params::SEGMENT_BYTES).unwrap(), &[])
+    }
+
+    /// The service over `c`, as after a start, heard from by one linked arcade that is no further.
+    fn svc_on(c: LocalChain) -> Svc {
+        let zero = c.id_at(0).unwrap();
+        Svc {
+            net: *c.net(),
+            params: store::chain_params(c.net(), &zero),
+            genesis_hex: zero.to_hex(),
+            steps_per_second: u64::MAX,
+            st: crate::heldlock::HeldLock::new("arcade chain", State { chain: c, since: Instant::now(), pool: Pool::default(), refused: HashSet::new() }),
+            peers: crate::heldlock::HeldLock::new("arcade peers", HashMap::from([("a".to_string(), Peer { heard: true, seen: Some(Instant::now()), ..Default::default() })])),
+            stop: AtomicBool::new(false),
+            started: Instant::now(),
+            last_up: Mutex::new(None),
+            behind: Mutex::default(),
+            own_turns: Mutex::default(),
+        }
+    }
+
+    /// The chain goes on under rules this arcade's version doesn't have (a version it doesn't know, or one it has at a
+    /// later height): the blocks themselves tell it, once those who signed them hold more than half of the
+    /// weight. It then isn't caught up, lends nothing and counts no payment, until it is updated or they come back.
+    #[test]
+    fn an_arcade_the_rules_left_behind_says_so_and_lends_nothing() {
+        const LATE_12: Net = Net { rules: &[(1, 0), (12, 60)], ..NET };
+        const EARLY_12: Net = Net { rules: &[(1, 0), (12, 6)], ..NET };
+        const NEXT: Net = Net { rules: &[(1, 0), (params::RULES_KNOWN + 1, 6)], ..NET };
+        let node = &crate::sitesvc::tests::shared().node;
+        for (ours, theirs) in [(NET, NEXT), (LATE_12, EARLY_12)] {
+            let (mut old, mut new) = (chain_on(ours), chain_on(theirs));
+            grow(&mut old, 1, 5);
+            for h in 1..=5 {
+                new.accept(old.block(&old.id_at(h).unwrap()).unwrap().clone(), LATE).unwrap();
+            }
+            grow(&mut new, 1, 3);
+            grow(&mut new, 2, 1);
+            grow(&mut old, 1, 1);
+            let raws = answer(&new, &locator(&old, None), |b| Some(b.encode())).0;
+            assert_eq!(raws.len(), 4);
+            let first = Block::decode(&raws[0]);
+            assert!(first.map_or(true, |b| old.accept(b, LATE) == Err(ChainError::RulesVersion)));
+
+            let svc = svc_on(old);
+            let c = svc.params.chain_no;
+            assert!(svc.caught_up() && svc.answers());
+            // Its own branch, or blocks that don't follow on ours, or whose signature is wrong: nothing.
+            look_ahead(node, &svc, &svc.with_chain(|o| answer(o, &[], |b| Some(b.encode())).0));
+            look_ahead(node, &svc, &raws[1..]);
+            let mut altered = raws.clone();
+            let end = Header::peek(&raws[0]).map(|h| h.unsigned_bytes().len()).unwrap();
+            altered[0][end] ^= 1;
+            look_ahead(node, &svc, &altered);
+            assert_eq!(*svc.behind.lock().unwrap(), Behind::default());
+            // A block dated ahead of the clock isn't one yet.
+            let mut early = chain_on(theirs);
+            for h in 1..=5 {
+                early.accept(new.block(&new.id_at(h).unwrap()).unwrap().clone(), LATE).unwrap();
+            }
+            let t = early.ticket(&secret(2), None).unwrap();
+            let b = write_block(&early, &Pool::default(), &secret(2), &t, StandIn.prove(&t.challenge, t.steps), None, arcade_app::now() + 86_400);
+            look_ahead(node, &svc, &[b.encode()]);
+            assert_eq!(*svc.behind.lock().unwrap(), Behind::default());
+            // One writer with a third of the weight: not the network yet.
+            look_ahead(node, &svc, &raws[..3]);
+            assert!(svc.caught_up() && svc.answers());
+            look_ahead(node, &svc, &raws);
+            assert!(!svc.caught_up() && !svc.answers(), "not even as one that was caught up a moment ago");
+            let said = svc.behind.lock().unwrap().notice().unwrap();
+            assert!(said.contains(&format!("from block 6 on, the chain follows rules version {}", theirs.rules_at(6))), "{said}");
+            let dir = node.home.join("arc").join(svc.net.key);
+            assert!(Behind::load(&dir, &svc.net).left() && !Behind::load(&dir, &theirs).left());
+            // They write on this branch again.
+            let b = svc.with_chain(|o| { let mut b = block_by(o, 2); b.header.time = LATE; b });
+            note_behind(node, &svc, |x| x.back(&b.header.writer, b.header.time));
+            assert!(svc.caught_up() && !Behind::load(&dir, &svc.net).left());
+            node.chain.hold_money(c, false);
+        }
     }
 
     /// `who`'s block on the tip, 150 seconds after it, with what waits in `pool`.
@@ -4826,18 +5182,24 @@ mod tests {
     #[test]
     fn old_arcades_are_not_heard_and_newer_rules_ask_for_an_update() {
         // An arcade speaking no protocol number (an older release): its ARCADE frames aren't taken.
-        assert!(!speaks("old-peer", &json!({"op": "tip"})));
+        assert!(!speaks("old-peer", &json!({"op": "tip"}), &NET));
         assert!(OUTDATED.lock().unwrap().contains("old-peer"));
         // One with the same rules: taken, nothing to update.
-        assert!(speaks("same-peer", &json!({"pv": params::PROTOCOL, "rules": [[1, 0]]})));
+        assert!(speaks("same-peer", &json!({"pv": params::PROTOCOL, "rules": [[1, 0]]}), &NET));
         assert!(update_needed().is_none());
         // One that schedules a version this arcade doesn't know: taken until then, and the operator is told.
         let next = params::RULES_KNOWN + 1;
-        assert!(speaks("new-peer", &json!({"pv": params::PROTOCOL, "rules": [[1, 0], [next, 50_000]]})));
+        assert!(speaks("new-peer", &json!({"pv": params::PROTOCOL, "rules": [[1, 0], [next, 50_000]]}), &NET));
         let said = update_needed().unwrap();
         assert!(said.contains(&format!("version {next} from block 50000")), "{said}");
+        // One it knows, at an earlier height than here.
+        *UPDATE.lock().unwrap() = None;
+        let late = Net { rules: &[(1, 0), (2, 1_065), (14, 60_000)], ..NET };
+        assert!(speaks("same-peer", &json!({"pv": params::PROTOCOL, "rules": [[1, 0], [14, 60_000]]}), &late) && update_needed().is_none());
+        assert!(speaks("early-peer", &json!({"pv": params::PROTOCOL, "rules": [[1, 0], [14, 50_000]]}), &late));
+        assert!(update_needed().unwrap().contains("version 14 from block 50000"));
         // The earliest such height is the one said.
-        speaks("newer-peer", &json!({"pv": params::PROTOCOL, "rules": [[1, 0], [next, 40_000]]}));
+        speaks("newer-peer", &json!({"pv": params::PROTOCOL, "rules": [[1, 0], [next, 40_000]]}), &NET);
         assert!(update_needed().unwrap().contains("block 40000"));
         *UPDATE.lock().unwrap() = None;
     }

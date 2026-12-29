@@ -592,6 +592,11 @@ impl<T: TimeProofs, S: Storage> Chain<T, S> {
         std::mem::take(&mut self.evidence)
     }
 
+    /// Whether a block of `writer` on `parent` was taken in here, on any branch: its turn there is used.
+    pub fn wrote_on(&self, writer: &Key, parent: &Hash256) -> bool {
+        self.written.contains_key(&(*writer, *parent))
+    }
+
     fn on_best(&self, e: &Entry) -> bool {
         self.id_at(e.height) == Some(e.id)
     }
