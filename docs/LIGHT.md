@@ -10,7 +10,9 @@ The code is in `crates/arcaded/src/lightsvc.rs`.
 
 A light client links exactly as an arcade does:
 - over TCP to the mesh port (`host:8421`), or
-- over `wss://<host>/mesh`.
+- over `wss://<host>/mesh`. A website's page can't link to the arcade on its visitor's own computer
+  (`ws://127.0.0.1:8420/mesh` is refused with an `Origin` that isn't this computer's). An arcade published under its own
+  name takes links from web pages: that is how light clients reach it.
 
 It uses the same handshake and its own ed25519 identity, and gives **no listen port**, so nobody dials it back. Then it
 says what it is:

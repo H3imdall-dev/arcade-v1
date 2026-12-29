@@ -816,6 +816,9 @@ copy by themselves. An arcade demands only by hand, with `arc.reveal {segment, f
 segments whose root isn't its own and whose leaves no holder hands out. (Until 2026-12-24 it demanded those by itself.
 Whoever holds the data can answer, which leaves the listing as it was and takes the draw weight of each arcade that
 asked; and nothing here compares the leaves an answer shows with this arcade's own yet.)
+The watch gives each holder a time limit for all its answers about one listing (2 minutes, and 3 s for each page of leaf
+hashes), and takes whole pages only; a holder past it is left out of the watch for an hour, twice as long each time
+after, a day at most.
 
 **Serving checks that can reach the owner (2026-11-14):** on the restarted testnet every check ever made said "not
 served": the checker only dialed the address the owner offers its chain at, and most owners sit behind a NAT (one offers its
@@ -940,7 +943,9 @@ history, the vendored dependencies so it rebuilds with no internet, and the preb
 - **Over the mesh** ("co" frames): `r` a release record (once per link), `h` the files held, `g {id, f, at}` 48 kB of a
   file asked over the link one already has (`crvia`, so arcades behind a NAT are reached), answered `a`; 16 pieces are
   asked at once (58.6 MB in about 2 s between two arcades on one machine; one at a time took 86 s). A file fetch
-  resumes where it stopped.
+  resumes where it stopped. A holder that sends less than 256 KB/s after two minutes gives way while another linked one
+  is free (half of that on its next try, and so on down to 8 KB/s), and the holders that sent a whole right file are
+  remembered in `<home>/code/holders.json` and asked first.
 - **API:** `code.status`, `code.add {record, sig, files}` (what code-publish writes as `release.json`), `code.export {id, dir}`.
 - **The publisher scans the whole history** up to the commit for what must never be published (private keys,
   WIF-shaped strings, extended private keys, home paths, private network addresses) and stops on any hit unless told

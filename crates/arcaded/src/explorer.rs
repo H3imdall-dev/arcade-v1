@@ -558,7 +558,7 @@ pub fn handle_for(node: &Node, cmd: &str, req: &Value, to: To) -> R {
     let links = to == To::Client;
     let mut out = read(node, cmd, req, links)?;
     whole_file(node, cmd, &out, to)?;
-    screen_previews(&mut out, links, to, &|ct, b| crate::screening::preview(node, ct, b));
+    screen_previews(&mut out, links, to, &|ct, b| crate::screening::preview(node, to, ct, b));
     if links {
         content_links(&mut out);
     }
@@ -572,7 +572,7 @@ pub fn handle_for(node: &Node, cmd: &str, req: &Value, to: To) -> R {
 pub fn handle_with(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     let mut out = read(node, cmd, req, img_links)?;
     if crate::screening::on() {
-        screen_previews(&mut out, img_links, To::Here, &|ct, b| crate::screening::preview(node, ct, b));
+        screen_previews(&mut out, img_links, To::Here, &|ct, b| crate::screening::preview(node, To::Here, ct, b));
     }
     if img_links {
         check_ahead(node, &out);
@@ -1078,7 +1078,7 @@ fn whole_file(node: &Node, cmd: &str, v: &Value, to: To) -> Result<(), String> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_str().unwrap_or("")).map_err(|_| "that file doesn't read".to_string())?;
     let ok = match to {
         To::Client => matches!(crate::screening::gate(node, false, false, ct, &bytes), crate::screening::Gate::Show),
-        _ => crate::screening::preview(node, ct, &bytes) != crate::screening::Preview::Refuse,
+        _ => crate::screening::preview(node, to, ct, &bytes) != crate::screening::Preview::Refuse,
     };
     if ok { Ok(()) } else { Err("this arcade's screening does not show this content".into()) }
 }

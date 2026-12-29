@@ -34,6 +34,26 @@ const TAKE: Duration = Duration::from_secs(10);
 /// How long a listing nobody hands out waits before its holders are asked again.
 const ASK_AGAIN: Duration = Duration::from_secs(3600);
 
+/// How long one holder may keep the watch waiting for one listing, all its answers together: this, and as much again
+/// for each page of leaf hashes the listing has (an answer is there in under a second as a rule). One that used over half
+/// of it and still didn't show the listing whole is left out of the watch for REST, twice as long each time it happens
+/// again, REST_MOST at most.
+const LOOK: Duration = Duration::from_secs(120);
+const LOOK_PAGE: Duration = Duration::from_secs(3);
+const REST: Duration = Duration::from_secs(3600);
+const REST_MOST: u32 = 4;
+
+/// What the watch waited for a holder is kept this long (about a listing's challenge window), over all listings: past
+/// WAITED_MOST it gets no new look, and the ones waited for least are asked first.
+const WAITED_FOR: Duration = Duration::from_secs(4 * 3600);
+const WAITED_MOST: Duration = Duration::from_secs(30 * 60);
+/// Waiting this much for a holder makes it a slow one: all the slow ones together have ROUND_SLOW of a round of the watch,
+/// so the listings after theirs are looked at in the same round.
+const SLOWISH: Duration = Duration::from_secs(60);
+const ROUND_SLOW: Duration = Duration::from_secs(20 * 60);
+/// An answer may take this long before it counts as waiting (a segment has hundreds of pages, asked one after the other).
+const PROMPT: Duration = Duration::from_secs(1);
+
 /// Asks waiting to go out on each peer's link.
 static OUTBOX: Mutex<Option<HashMap<String, VecDeque<Value>>>> = Mutex::new(None);
 /// The asks waited for now: (the peer asked, ask id) -> its answer (head, blob) once it came. Nothing else is taken in.
@@ -42,11 +62,144 @@ static PENDING: Mutex<BTreeMap<(String, u64), Option<(Value, Vec<u8>)>>> = Mutex
 static CHECKED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
 /// Ord segments that aren't ours, with no proof found yet: when each was last looked into, and how often that is.
 static ORD_LOOKED: Mutex<BTreeMap<Hash, Instant>> = Mutex::new(BTreeMap::new());
+/// The same for segments of coins and blocks (how often: [`look_again`]).
+static LOOKED: Mutex<BTreeMap<Hash, Instant>> = Mutex::new(BTreeMap::new());
 const ORD_AGAIN: Duration = Duration::from_secs(3600);
 /// Challenges this arcade couldn't answer (said once).
 static UNANSWERED: Mutex<BTreeSet<Hash>> = Mutex::new(BTreeSet::new());
 /// Listed segments of blocks that aren't the ones made here and that no holder hands out: this arcade can't tell more.
 static UNSERVED: Mutex<BTreeMap<Hash, Unserved>> = Mutex::new(BTreeMap::new());
+
+/// Holders that took too long: when last, and how often in a row.
+static SLOW: Mutex<BTreeMap<String, (Instant, u32)>> = Mutex::new(BTreeMap::new());
+/// How long the watch waited for each holder, and when.
+static WAITED: Mutex<BTreeMap<String, Vec<(Instant, Duration)>>> = Mutex::new(BTreeMap::new());
+
+/// A look at a listing through one holder, while it runs.
+#[derive(Clone, Copy)]
+struct Look {
+    /// What is left of the time its answers may take.
+    left: Duration,
+    /// The part of the time used that isn't in WAITED (answers that came promptly).
+    prompt: Duration,
+    /// It showed the listing's leaves, and everything asked for since.
+    whole: bool,
+}
+
+thread_local! {
+    /// The look of this thread ([`in_time`]); None outside one.
+    static NOW: std::cell::Cell<Option<Look>> = const { std::cell::Cell::new(None) };
+    /// What is left of ROUND_SLOW.
+    static ROUND: std::cell::Cell<Duration> = const { std::cell::Cell::new(ROUND_SLOW) };
+}
+
+fn note_slow(peer: &str) {
+    let mut m = SLOW.lock().unwrap();
+    let n = m.get(peer).map_or(0, |x| x.1).saturating_add(1);
+    m.insert(peer.to_string(), (Instant::now(), n));
+}
+
+/// How long the watch waited for `peer` in the last WAITED_FOR.
+fn waited(peer: &str) -> Duration {
+    WAITED.lock().unwrap().get(peer).map_or(Duration::ZERO, |v| v.iter().filter(|(at, _)| at.elapsed() < WAITED_FOR).map(|x| x.1).sum())
+}
+
+fn note_waited(peer: &str, took: Duration) {
+    if took.is_zero() {
+        return;
+    }
+    if waited(peer) >= SLOWISH {
+        ROUND.set(ROUND.get().saturating_sub(took));
+    }
+    let mut m = WAITED.lock().unwrap();
+    m.retain(|_, v| {
+        v.retain(|(at, _)| at.elapsed() < WAITED_FOR);
+        !v.is_empty()
+    });
+    m.entry(peer.to_string()).or_default().push((Instant::now(), took));
+}
+
+/// `holders`, the ones the watch waited for least first.
+fn in_turn(mut holders: Vec<String>) -> Vec<String> {
+    holders.sort_by_cached_key(|p| waited(p));
+    holders
+}
+
+#[derive(Debug, PartialEq)]
+enum Turn {
+    Now,
+    /// The slow holders used up this round.
+    NextRound,
+    /// It rests, for having been too slow.
+    Rests,
+}
+
+fn turn(peer: &str) -> Turn {
+    let rests = SLOW.lock().unwrap().get(peer).is_some_and(|(at, n)| at.elapsed() < REST * 2u32.saturating_pow(n.saturating_sub(1)).min(REST_MOST));
+    let w = waited(peer);
+    if rests || w >= WAITED_MOST {
+        Turn::Rests
+    } else if w >= SLOWISH && ROUND.get().is_zero() {
+        Turn::NextRound
+    } else {
+        Turn::Now
+    }
+}
+
+/// Note for the look of this thread whether its holder shows the listing whole, as far as it was asked.
+fn showed(whole: bool) {
+    NOW.set(NOW.get().map(|l| Look { whole, ..l }));
+}
+
+/// How long one holder of a listing of `bytes` may take in all.
+fn look_time(bytes: u64) -> Duration {
+    LOOK + LOOK_PAGE * bytes.div_ceil(DATA_LEAF as u64 * HASHES_PER_PAGE).min(100_000) as u32
+}
+
+/// How long a listing that isn't ours, with no proof found, waits for its next look: a few looks in its challenge window.
+fn look_again(net: &Net) -> Duration {
+    Duration::from_secs((net.block_seconds * 25).min(3600))
+}
+
+/// `f`, a look at a listing through its holder `peer`, whose answers may take `most` in all: after that every ask of it
+/// ends at once.
+fn in_time<T>(peer: &str, most: Duration, f: impl FnOnce() -> Option<T>) -> Option<T> {
+    NOW.set(Some(Look { left: most, prompt: Duration::ZERO, whole: false }));
+    let r = f();
+    let Some(l) = NOW.take() else { return r };
+    if r.is_some() || l.whole {
+        SLOW.lock().unwrap().remove(peer);
+        return r;
+    }
+    note_waited(peer, l.prompt);
+    let used = most.saturating_sub(l.left);
+    if used * 2 > most {
+        eprintln!("arc: a holder ({}) took {} s and didn't show a listed segment whole: left out for a while", &peer[..peer.len().min(12)], used.as_secs());
+        note_slow(peer);
+    }
+    r
+}
+
+/// Each of `holders` in turn: `f`, its look at a listing of `bytes`, until one finds something. Whether one was put off
+/// to the next round is said beside it.
+fn look<T>(holders: Vec<String>, bytes: u64, mut f: impl FnMut(&str) -> Option<T>) -> (Option<T>, bool) {
+    let mut put_off = false;
+    for peer in in_turn(holders) {
+        match turn(&peer) {
+            Turn::Now => {}
+            Turn::NextRound => {
+                put_off = true;
+                continue;
+            }
+            Turn::Rests => continue,
+        }
+        let r = in_time(&peer, look_time(bytes), || f(&peer));
+        if r.is_some() {
+            return (r, false);
+        }
+    }
+    (None, put_off)
+}
 
 struct Unserved {
     chain: &'static str,
@@ -123,9 +276,20 @@ pub fn serve(node: &Node, net: &Net, link: &mut Link, head: &Value, frame: impl 
 }
 
 /// Ask `peer` and wait for the answer. An ask given up on leaves nothing behind: not in the peer's queue, and an answer
-/// that comes later isn't taken in.
+/// that comes later isn't taken in. A peer with no link now can't answer: nothing is waited for, and nothing counted
+/// against it for when it is back.
 fn ask(peer: &str, req: Value) -> Option<(Value, Vec<u8>)> {
-    ask_within(peer, req, TAKE, WAIT)
+    let wait = NOW.get().map_or(WAIT, |l| l.left.min(WAIT));
+    if wait.is_zero() || !crate::crvia::linked(peer) {
+        showed(false);
+        return None;
+    }
+    let t0 = Instant::now();
+    let a = ask_within(peer, req, TAKE, wait);
+    let took = t0.elapsed();
+    NOW.set(NOW.get().map(|l| Look { left: l.left.saturating_sub(took), prompt: l.prompt + took.min(PROMPT), whole: l.whole && a.is_some() }));
+    note_waited(peer, took.saturating_sub(PROMPT));
+    a
 }
 
 fn ask_within(peer: &str, mut req: Value, take: Duration, wait: Duration) -> Option<(Value, Vec<u8>)> {
@@ -155,6 +319,14 @@ fn ask_within(peer: &str, mut req: Value, take: Duration, wait: Duration) -> Opt
 
 /// A run of `count` leaves from `first` of segment `seg`, from `peer`, checked against the segment's root.
 fn run_from(peer: &str, seg: &Hash, root: &Hash, bytes: u64, first: u64, count: u64) -> Option<Run> {
+    let run = asked_run(peer, seg, root, bytes, first, count);
+    if run.is_none() {
+        showed(false);
+    }
+    run
+}
+
+fn asked_run(peer: &str, seg: &Hash, root: &Hash, bytes: u64, first: u64, count: u64) -> Option<Run> {
     let (h, blob) = ask(peer, json!({"seg": hex::encode(seg), "kind": "r", "first": first, "count": count}))?;
     if blob.len() != count as usize * DATA_LEAF {
         return None;
@@ -228,6 +400,9 @@ fn watch(node: &Node) -> Result<(), String> {
     let net = svc.net();
     let reg = svc.registry();
     let _ = unserved(|id| reg.catalog().get(id).is_some()); // the ones gone since are forgotten
+    LOOKED.lock().unwrap().retain(|id, t| t.elapsed() < look_again(&net) && reg.catalog().get(id).is_some());
+    let looked = |id: &Hash| LOOKED.lock().unwrap().contains_key(id);
+    ROUND.set(ROUND_SLOW);
     for p in crate::arcseg::kept(node, &net, svc.next_height()) {
         if crate::arcsvc::runs(p) || crate::borrow::is_borrowed(p.key) {
             continue;
@@ -235,7 +410,7 @@ fn watch(node: &Node) -> Result<(), String> {
         // The coins family (§15 step 12): a listed record that isn't ours, proved wrong by its own making transaction.
         for (first, last, l) in reg.catalog().spans(p.key, segment::FAMILY_COINS) {
             let Some(l) = l else { continue };
-            if CHECKED.lock().unwrap().contains(&l.id) {
+            if CHECKED.lock().unwrap().contains(&l.id) || looked(&l.id) {
                 continue;
             }
             let Some((bytes, root)) = crate::arcseg::root_of(node, p, segment::FAMILY_COINS, first, last) else { continue };
@@ -254,14 +429,18 @@ fn watch(node: &Node) -> Result<(), String> {
             if !holders.contains(&poster) {
                 holders.push(poster);
             }
-            for peer in holders {
-                if let Some(proof) = investigate_coins(node, p, &l.entry, &l.id, &peer) {
+            match look(holders, l.entry.bytes, |peer| investigate_coins(node, p, &l.entry, &l.id, peer)) {
+                (Some(proof), _) => {
                     eprintln!("arc: {} coins record of block {} is wrong (entry {}): fraud proof posted", p.name, proof.height, proof.entry);
                     if crate::arcseg::post(Item::BadCoins(Box::new(proof))) {
                         CHECKED.lock().unwrap().insert(l.id);
                     }
-                    break;
                 }
+                // (Its holders may have been away.)
+                (None, false) => {
+                    LOOKED.lock().unwrap().insert(l.id, Instant::now());
+                }
+                (None, true) => {}
             }
         }
         // The ord journal (§15 step 13): a listed record that isn't ours, proved wrong where its row is a one-piece
@@ -281,7 +460,6 @@ fn watch(node: &Node) -> Result<(), String> {
             if oversized(p, &l.entry, &l.id, bytes) {
                 continue;
             }
-            ORD_LOOKED.lock().unwrap().insert(l.id, Instant::now());
             if crate::sealflow::mismatch(&format!("{} ord {first}", p.key)) {
                 eprintln!("arc: the listed {} ord segment {first}..={last} isn't the one this arcade makes: looking for the proof", p.name);
             }
@@ -290,19 +468,23 @@ fn watch(node: &Node) -> Result<(), String> {
             if !holders.contains(&poster) {
                 holders.push(poster);
             }
-            for peer in holders {
-                if let Some(proof) = investigate_ord(node, p, &l.entry, &l.id, &peer) {
+            match look(holders, l.entry.bytes, |peer| investigate_ord(node, p, &l.entry, &l.id, peer)) {
+                (Some(proof), _) => {
                     eprintln!("arc: {} ord record of block {} is wrong (row {}): fraud proof posted", p.name, proof.height, proof.entry);
                     if crate::arcseg::post(Item::BadOrd(Box::new(proof))) {
                         CHECKED.lock().unwrap().insert(l.id);
                     }
-                    break;
+                    ORD_LOOKED.lock().unwrap().insert(l.id, Instant::now());
                 }
+                (None, false) => {
+                    ORD_LOOKED.lock().unwrap().insert(l.id, Instant::now());
+                }
+                (None, true) => {}
             }
         }
         for (first, last, l) in reg.catalog().spans(p.key, segment::FAMILY_BLOCKS) {
             let Some(l) = l else { continue };
-            if CHECKED.lock().unwrap().contains(&l.id) || UNSERVED.lock().unwrap().get(&l.id).is_some_and(|u| u.asked.elapsed() < ASK_AGAIN) {
+            if CHECKED.lock().unwrap().contains(&l.id) || looked(&l.id) || UNSERVED.lock().unwrap().get(&l.id).is_some_and(|u| u.asked.elapsed() < ASK_AGAIN) {
                 continue;
             }
             // Each listing judged in its own form: a merge-mined chain's blocks listed from rules version 10 are
@@ -344,8 +526,14 @@ fn watch(node: &Node) -> Result<(), String> {
             if !holders.contains(&poster) {
                 holders.push(poster);
             }
+            let mut holders = in_turn(holders);
+            holders.retain(|p| turn(p) != Turn::Rests);
+            let now: Vec<&String> = holders.iter().filter(|p| turn(p) == Turn::Now).collect();
+            if now.is_empty() && !holders.is_empty() {
+                continue; // the next round
+            }
             // A holder that hands out nothing can't be checked against: its leaves are demanded on the chain (§2.4).
-            let reachable = holders.iter().any(|peer| ask(peer, json!({"seg": hex::encode(l.id), "kind": "h", "first": 0, "count": 1})).is_some_and(|a| !a.1.is_empty()));
+            let reachable = now.iter().any(|peer| ask(peer, json!({"seg": hex::encode(l.id), "kind": "h", "first": 0, "count": 1})).is_some_and(|a| !a.1.is_empty()));
             // On a merge-mined chain the same block can carry other, equally valid AuxPoW: the coin's own nodes don't
             // agree byte for byte (Flopcoin 2026-12-06: blocks in 330000..=349999, 360000..=379999 and
             // 580000..=599999 differed between its P2P peers). The listed form is taken over when every differing
@@ -376,21 +564,33 @@ fn watch(node: &Node) -> Result<(), String> {
                 continue;
             }
             UNSERVED.lock().unwrap().remove(&l.id);
-            for peer in holders {
-                match investigate(node, p, &l.entry, &l.id, &peer, kind) {
-                    Some(proof) => {
-                        eprintln!("arc: {} block {} in the listed segment isn't the source chain's: fraud proof posted", p.name, proof.height);
-                        if crate::arcseg::post(Item::BadHeader(Box::new(proof))) {
-                            CHECKED.lock().unwrap().insert(l.id);
-                        }
-                        break;
-                    }
-                    None => continue,
+            match look(holders, l.entry.bytes, |peer| investigate(node, p, &l.entry, &l.id, peer, kind)) {
+                (Some(proof), _) if !proof_made(p, &l.entry, &proof) => {
+                    // Shown as the listings nobody hands out are: the operator's to judge.
+                    eprintln!("arc: {} block {} in the listed segment isn't the source chain's: arc.unserved lists it", p.name, proof.height);
+                    UNSERVED.lock().unwrap().insert(l.id, Unserved { chain: p.key, first, last, poster: l.entry.poster, merge_mined: p.format.auxpow, asked: Instant::now() });
                 }
+                (Some(proof), _) => {
+                    eprintln!("arc: {} block {} in the listed segment isn't the source chain's: fraud proof posted", p.name, proof.height);
+                    if crate::arcseg::post(Item::BadHeader(Box::new(proof))) {
+                        CHECKED.lock().unwrap().insert(l.id);
+                    }
+                }
+                (None, false) => {
+                    LOOKED.lock().unwrap().insert(l.id, Instant::now());
+                }
+                (None, true) => {}
             }
         }
     }
     Ok(())
+}
+
+/// Whether arcades make a proof of this header: its block id is the usual one (Format::block_id).
+fn proof_made(p: &arcade_chain::params::ChainParams, e: &block::CatalogEntry, f: &BadHeader) -> bool {
+    let Some(units) = e.bytes.checked_sub(segment::table_bytes(e.last - e.first + 1)) else { return false };
+    let version = f.row.row(segment::row_at(units, e.first, f.height)).and_then(|at| f.header.bytes(at, 4)).and_then(|b| b.try_into().ok()).map(i32::from_le_bytes);
+    !p.format.carried_id && version.is_some_and(|v| v >= p.format.scrypt_id_below_version)
 }
 
 /// The entries of a coins record, each with its end (from the record's start): (entry, bytes from the start to its end).
@@ -429,10 +629,17 @@ fn their_hashes(node: &Node, p: &arcade_chain::params::ChainParams, e: &block::C
         return None;
     }
     let n = e.bytes.div_ceil(DATA_LEAF as u64);
+    hash_pages(n, |first| ask(peer, json!({"seg": hex::encode(seg), "kind": "h", "first": first, "count": HASHES_PER_PAGE})).map(|a| a.1))
+}
+
+/// `n` leaf hashes, page by page (`page(first)` asks for one), each page whole as [`serve`] sends it: an answer of fewer
+/// hashes ends it.
+fn hash_pages(n: u64, mut page: impl FnMut(u64) -> Option<Vec<u8>>) -> Option<Vec<Hash>> {
     let mut theirs: Vec<Hash> = Vec::new();
     while (theirs.len() as u64) < n {
-        let (_, blob) = ask(peer, json!({"seg": hex::encode(seg), "kind": "h", "first": theirs.len(), "count": HASHES_PER_PAGE}))?;
-        if blob.is_empty() || blob.len() % 32 != 0 {
+        let first = theirs.len() as u64;
+        let blob = page(first)?;
+        if blob.len() as u64 != 32 * HASHES_PER_PAGE.min(n - first) {
             return None;
         }
         theirs.extend(blob.chunks_exact(32).map(|c| <Hash>::try_from(c).expect("32 bytes")));
@@ -472,6 +679,7 @@ fn differing_record(node: &Node, p: &arcade_chain::params::ChainParams, e: &bloc
     if merkle::root(&theirs).ok()? != e.root {
         return None;
     }
+    showed(true);
     let mut data = Vec::new();
     let mut sizes = Vec::new();
     let mut ours_by_h = Vec::new();
@@ -633,10 +841,16 @@ fn listed_bytes(e: &block::CatalogEntry, seg: &Hash, holders: &[String]) -> Resu
     let mut data = Vec::new();
     let mut first = 0u64;
     let mut asked: Vec<&String> = holders.iter().collect();
-    let began = Instant::now();
+    // (Each run is checked by itself, so the next holder goes on where a slow one is left.)
+    let each = (ADOPT_FETCH_MOST / holders.len().max(1) as u32).max(Duration::from_secs(300));
+    let (began, mut since) = (Instant::now(), Instant::now());
     while first < leaves {
         let n = LEAVES_PER_RUN.min(leaves - first);
         if began.elapsed() > ADOPT_FETCH_MOST {
+            // The one asked last rests, so another is asked first the next time.
+            if let Some(peer) = asked.first() {
+                note_slow(peer);
+            }
             return Err(format!("the holders took too long (leaves {first} of {leaves} in {} s)", began.elapsed().as_secs()));
         }
         let Some(peer) = asked.first().copied() else { return Err(format!("no holder handed out leaves {first}..{}", first + n)) };
@@ -646,9 +860,14 @@ fn listed_bytes(e: &block::CatalogEntry, seg: &Hash, holders: &[String]) -> Resu
                     data.extend_from_slice(l);
                 }
                 first += n;
+                if since.elapsed() > each && asked.len() > 1 {
+                    asked.remove(0);
+                    since = Instant::now();
+                }
             }
             None => {
                 asked.remove(0);
+                since = Instant::now();
             }
         }
     }
@@ -775,6 +994,7 @@ fn investigate(node: &Node, p: &arcade_chain::params::ChainParams, e: &arcade_ar
     if merkle::root(&theirs).ok()? != e.root {
         return None; // not this segment's leaves
     }
+    showed(true);
     let mut data = Vec::new();
     let mut sizes = Vec::new();
     for h in e.first..=e.last {
@@ -1014,6 +1234,124 @@ mod tests {
         assert!(t0.elapsed() < ms(30_000));
         assert_eq!(mine(), 0);
         assert!(!OUTBOX.lock().unwrap().as_ref().unwrap().keys().any(|k| k.starts_with("fraud-test-")));
+    }
+
+    /// Leaf hashes come in whole pages: an answer of fewer ends the look at once.
+    #[test]
+    fn leaf_hashes_come_in_whole_pages() {
+        let n = 2 * HASHES_PER_PAGE + 7;
+        let mut asked = Vec::new();
+        let all = hash_pages(n, |first| {
+            asked.push(first);
+            Some(vec![1; 32 * HASHES_PER_PAGE.min(n - first) as usize])
+        });
+        assert_eq!((all.map(|h| h.len() as u64), asked), (Some(n), vec![0, HASHES_PER_PAGE, 2 * HASHES_PER_PAGE]));
+        for short in [0usize, 31, 32, 32 * (HASHES_PER_PAGE as usize - 1), 32 * (HASHES_PER_PAGE as usize + 1)] {
+            let mut asks = 0;
+            assert!(hash_pages(n, |_| { asks += 1; Some(vec![1; short]) }).is_none());
+            assert_eq!(asks, 1, "{short} bytes");
+        }
+    }
+
+    /// A holder whose answers all come, but slowly, ends at its time limit, and the watch then leaves it out; one that
+    /// is in time isn't.
+    #[test]
+    fn a_slow_holder_ends_at_its_limit_and_rests() {
+        let peer = "fraud-slow-a";
+        crate::crvia::up(peer);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = done.clone();
+        // The peer: a whole page for every ask (each takes the 200 ms `ask` looks at its answer in).
+        let far = std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let asks: Vec<Value> = OUTBOX.lock().unwrap().as_mut().and_then(|o| o.get_mut(peer)).map(|q| q.drain(..).collect()).unwrap_or_default();
+                for a in asks {
+                    on_answer(peer, &json!({"id": a["id"]}), &vec![1; 32 * HASHES_PER_PAGE as usize]);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let show = |pages: u64, most: Duration| in_time(peer, most, || hash_pages(pages * HASHES_PER_PAGE, |first| ask(peer, json!({"kind": "h", "first": first})).map(|a| a.1)));
+        assert!(show(2, Duration::from_secs(60)).is_some() && turn(peer) == Turn::Now);
+        let t0 = Instant::now();
+        assert!(show(100, Duration::from_millis(700)).is_none());
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        assert_eq!((turn(peer), turn("fraud-slow-b")), (Turn::Rests, Turn::Now));
+        // One that shows a listing whole is out of its rest, proof or none.
+        assert!(in_time(peer, Duration::from_secs(1), || { showed(true); None::<()> }).is_none());
+        assert_eq!(turn(peer), Turn::Now);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        far.join().unwrap();
+        crate::crvia::down(peer);
+        assert!(NOW.get().is_none(), "no limit outside a look");
+        // A usual segment (16 MiB and its table) has some minutes, the largest compared under half an hour.
+        assert!(look_time(17 << 20) >= Duration::from_secs(300) && look_time(100 << 20) < Duration::from_secs(1_800));
+    }
+
+    /// A holder whose arcade is off for a while: nobody waits for it, and it is asked as before once it is back.
+    #[test]
+    fn a_holder_with_no_link_is_not_waited_for() {
+        let peer = "fraud-away";
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            assert!(ask(peer, json!({"kind": "h", "first": 0})).is_none());
+            assert_eq!(look(vec![peer.into()], 1, |p| ask(p, json!({"kind": "h", "first": 0}))), (None, false));
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        assert_eq!((waited(peer), turn(peer)), (Duration::ZERO, Turn::Now));
+        assert!(!OUTBOX.lock().unwrap().as_ref().is_some_and(|o| o.contains_key(peer)), "nothing left to send");
+    }
+
+    /// What a holder is waited for counts over all listings; the holders waited for least come first, and the slow ones
+    /// together have only a part of a round.
+    #[test]
+    fn a_holders_waits_add_up_and_the_prompt_ones_come_first() {
+        // A look that ended by itself, over half its time gone.
+        let early = |peer: &str, used: u64, most: u64| {
+            in_time(peer, Duration::from_secs(most), || {
+                NOW.set(NOW.get().map(|l| Look { left: Duration::from_secs(most - used), ..l }));
+                note_waited(peer, Duration::from_secs(used));
+                None::<()>
+            })
+        };
+        early("fraud-ends-a", 300, 420);
+        assert_eq!(turn("fraud-ends-a"), Turn::Rests);
+        // One that only doesn't answer (it may not hold the segment yet) doesn't rest: what it costs adds up.
+        for n in 0..WAITED_MOST.as_secs() / 30 {
+            assert_eq!(turn("fraud-quiet"), Turn::Now, "{n}");
+            early("fraud-quiet", 30, 420);
+            ROUND.set(ROUND_SLOW);
+        }
+        assert_eq!(turn("fraud-quiet"), Turn::Rests);
+        // A slow one waits for the next round once the slow ones had their part of this one; the others don't.
+        early("fraud-slowish", 90, 420);
+        assert_eq!(in_turn(vec!["fraud-slowish".into(), "fraud-prompt".into()]), ["fraud-prompt", "fraud-slowish"]);
+        ROUND.set(Duration::from_secs(20));
+        assert_eq!(turn("fraud-slowish"), Turn::Now);
+        early("fraud-slowish", 30, 420);
+        assert_eq!((turn("fraud-slowish"), turn("fraud-prompt")), (Turn::NextRound, Turn::Now));
+        let mut asked = Vec::new();
+        let r = look(vec!["fraud-slowish".into(), "fraud-prompt".into()], 1, |p| { asked.push(p.to_string()); None::<()> });
+        assert_eq!((r, asked), ((None, true), vec!["fraud-prompt".to_string()]));
+        ROUND.set(ROUND_SLOW);
+        assert_eq!(turn("fraud-slowish"), Turn::Now);
+    }
+
+    /// Proofs are made of headers with the usual block id; other listings are shown to the operator.
+    #[test]
+    fn a_wrong_header_is_listed_or_proved() {
+        let kot = arcade_chain::params::by_key("kot").unwrap();
+        let e = |version: i32| {
+            let mut data = [&version.to_le_bytes()[..], &[7; 86]].concat();
+            data.extend(segment::table(&[90]));
+            let e = block::CatalogEntry { chain: "kot".into(), family: segment::FAMILY_BLOCKS, first: 5, last: 5, bytes: data.len() as u64, manifest: [0; 32], root: [0; 32], poster: [0; 32], sig: [0; 64] };
+            let run = Run::of_bytes(&data);
+            (e, BadHeader { segment: [0; 32], height: 5, row: run.clone(), header: run })
+        };
+        for (p, version, made) in [(kot, 6, false), (kot, 7, true), (arcade_chain::params::by_key("doge").unwrap(), 2, true)] {
+            let (e, f) = e(version);
+            assert_eq!(proof_made(p, &e, &f), made, "{} {version}", p.key);
+        }
     }
 
     #[test]
