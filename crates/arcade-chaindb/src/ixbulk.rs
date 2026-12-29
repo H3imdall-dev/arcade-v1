@@ -1987,7 +1987,7 @@ impl ChainDb {
                             }
                             // From the whole block the index reads anyway (when it is the one the stream
                             // was read from: the same coins spent); from the stream, cut down to what
-                            // the index reads; else from its block.
+                            // the index reads, while that is enough for it; else from its block.
                             let from_body = if whole_values {
                                 load_body()?;
                                 body.borrow().as_ref().and_then(|blk| blk.txs.get(st.pos as usize)).filter(|t| t.inputs.len() * st.width == st.ins.len() && t.inputs.iter().zip(st.fps()).all(|(i, f)| fp(&i.prevout.txid.0, i.prevout.vout) == f)).cloned()
@@ -1996,7 +1996,7 @@ impl ChainDb {
                             };
                             let tx = if let Some(t) = from_body {
                                 t
-                            } else if st.slim && !reread {
+                            } else if st.slim && !reread && bulk.whole_from(params).is_none_or(|f| height < f) {
                                 st.tx()?
                             } else {
                                 let raw = r.get(BLOCK_TX, &k_block_tx(c, b, st.pos))?.ok_or_else(|| err(format!("block {height}: a transaction the index build read is gone")))?;

@@ -1828,8 +1828,16 @@ impl Bulk for OrdIndexer {
     /// scriptSig ord reads a transaction's id, the coins it spends, its outputs and input 0's script (`connect_tx`),
     /// and a transaction that is no candidate has no envelope piece there (`start`, `more` and `genesis_ctype` say no
     /// to an empty script as they do to its real one). Bitcoin-kind ord reads whole blocks with their prevouts.
+    /// (HDPlay reads more: [`Bulk::whole_from`].)
     fn slim(&self, p: &ChainParams) -> bool {
         dialect(p) != Dialect::Ord
+    }
+    /// HDPlay reads input 1's script too (the seller's or the makers' signature on what is bought) and, when a Dogemap
+    /// moves, that of the input that spends it. So they are taken whole from HDPlay's first block on, and a bulk build
+    /// writes the rows and records of an arcade that read the blocks as they came. (v0.1.246 to v0.1.250 left those
+    /// sales, mints and carried worlds out of a bulk build: docs/HDPLAY.md 1.7.)
+    fn whole_from(&self, p: &ChainParams) -> Option<u32> {
+        crate::hdplay::from(p).filter(|_| self.hooks.iter().any(|h| h.name() == "hdplay"))
     }
     /// Bitcoin-kind ord places inscriptions by every input's value (`connect_ord` reads nothing else of a prevout).
     fn whole_values(&self, p: &ChainParams) -> bool {

@@ -200,11 +200,17 @@ struct Chain {
     p: &'static ChainParams,
     tip: Hash256,
     nonce: u32,
+    /// Every block, when a test asks for them (put in before its first one is mined).
+    log: Option<Vec<Block>>,
     _dir: tempfile::TempDir,
 }
 
 impl Chain {
     fn new() -> Chain {
+        Chain::kept_blocks(false)
+    }
+    /// (`log`: every block is kept beside the store, to read the chain again another way.)
+    fn kept_blocks(log: bool) -> Chain {
         let dir = tempfile::tempdir().unwrap();
         let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
         let g = block(Hash256::ZERO, vec![txn(&[], &[(50, vec![0x51])], 0)], 1);
@@ -216,7 +222,7 @@ impl Chain {
         let p: &'static ChainParams = Box::leak(Box::new(p));
         db.add_indexer(p.chain_no, Arc::new(arcade_ledger::ord::OrdIndexer::new(&["maps"]))).unwrap();
         db.connect_blocks(p, &[g.clone()]).unwrap();
-        let mut ch = Chain { db, p, tip: g.hash(), nonce: 1, _dir: dir };
+        let mut ch = Chain { db, p, tip: g.hash(), nonce: 1, log: log.then(|| vec![g]), _dir: dir };
         for _ in 0..8 {
             ch.mine(vec![]);
         }
@@ -228,7 +234,10 @@ impl Chain {
         let b = block(self.tip, txs, self.nonce);
         self.db.connect_blocks_checked(self.p, &[b.clone()], false).unwrap();
         self.tip = b.hash();
-        b.hash()
+        if let Some(l) = &mut self.log {
+            l.push(b);
+        }
+        self.tip
     }
     fn undo(&mut self) {
         self.tip = self.db.disconnect_tip(self.p.chain_no).unwrap().hash;
@@ -1153,14 +1162,164 @@ fn a_big_listings_file_takes_little_memory() {
     let deep = (0..110).fold("0".to_string(), |x, _| many(&x));
     let (_, nested, nested_took) = read(&mut ch, format!("{{\"p\":{deep}}}").as_bytes());
 
+    // ---- raw values inside raw values around a long plain text: each one's text is held while the next is read
+    let raw = |x: String| json!({"$serde_json::private::RawValue": x}).to_string();
+    let within = |deep: usize, plain: usize| (0..deep).fold(format!("{}0", " ".repeat(plain)), |x, _| raw(x));
+    let long = within(17, 7_000_000);
+    assert!(long.len() < hd::FILE_MOST - 100, "{}", long.len());
+    let (_, raws, raws_took) = read(&mut ch, format!("{{\"p\":{long}}}").as_bytes());
+    // As long as they are read at all, in a body as big.
+    let most = within(15, hd::BODY_MOST - within(14, 0).len());
+    let (_, raws_most, raws_most_took) = read(&mut ch, format!("{{\"p\":{most},\"pad\":\"{}\"}}", "x".repeat(7_000_000)).as_bytes());
+
+    // ---- a file whose entries carry offers that count: each is kept again in a row of its own
+    let coin = (Hash256([0; 32]), 0, 100_000);
+    let price = 500_000_000u64;
+    let (psbt, _) = offer(&creator, coin, None, price);
+    let sold: Vec<Value> = (0..hd::MOST_ITEMS).map(|i| json!({"id": iid(20_000 + i), "kind": "crate", "n": i, "price": price, "psbt": psbt})).collect();
+    ch.db.wstore(p.chain_no).unwrap().write(|w| {
+        for i in 0..hd::MOST_ITEMS {
+            let k = arcade_store::KeyBuf::new().u16(p.chain_no).bytes(&arcade_ledger::ord::parse_iid(&iid(20_000 + i)).unwrap()).done();
+            w.put(hd::CAND, &k, json!({"s": me, "h": me, "t": "00".repeat(32), "v": 0, "o": 0, "at": 1}).to_string().as_bytes())?;
+        }
+        Ok(())
+    }).unwrap();
+    let text = json!({"p": "hdplay", "op": "items", "tag": "heavy", "n": 2, "items": sold}).to_string();
+    let body2 = sign(&text);
+    assert!(body2.len() <= hd::FILE_MOST, "{}", body2.len());
+    let (id2, offers, offers_took) = read(&mut ch, &body2);
+    let series = json!({"p": "hdplay", "op": "series", "tag": "heavy", "n": 2, "items": id2});
+    let (_, offers_use, offers_use_took) = read(&mut ch, &signed_op(&series, &creator));
+    for i in [0, hd::MOST_ITEMS - 1] {
+        assert_eq!(ch.info(&iid(20_000 + i))["mint"]["price"], price, "entry {i}'s offer counts");
+    }
+
     let mb = |n: usize| n as f64 / 1e6;
+    println!("{:.1} MB of raw values inside raw values {:.1} MB {raws_took:?}, and of the longest read {:.1} MB {raws_most_took:?}; a file of {:.1} MB with offers {:.1} MB {offers_took:?}, used {:.1} MB {offers_use_took:?}",
+             mb(long.len()), mb(raws), mb(raws_most), mb(body2.len()), mb(offers), mb(offers_use));
     println!("a file of {:.1} MB, its row {:.1} MB: not signed {:.1} MB {plain_took:?}, inscribed {:.1} MB {birth_took:?}, used {:.1} MB {use_took:?}; {:.1} MB of objects inside objects {:.1} MB {nested_took:?}",
              mb(body.len()), mb(row.len()), mb(plain), mb(birth), mb(usage), mb(deep.len()), mb(nested));
-    // (Built all at once: about 1 GB for the file and again for its use; 480 MB for the last.)
+    // (Built all at once: about 1 GB for the file and again for its use; 480 MB for the objects. The raw values, every
+    // text held whatever its length: 370 MB.)
     assert!(plain > body.len(), "the block is read on this thread");
     assert!(birth < plain + 60_000_000, "{birth} {plain}");
     assert!(usage < 60_000_000, "{usage}");
     assert!(nested < plain + 10_000_000, "{nested} {plain}");
+    assert!(raws < plain + 10_000_000 && raws_most < plain + 10_000_000, "{raws} {raws_most} {plain}");
+    assert!(offers < plain + 10_000_000 && offers_use < 60_000_000, "{offers} {offers_use} {plain}");
+}
+
+/// The bulk build of the ord index (arcade_chaindb::ixbulk) against blocks read one by one, on a chain with all that
+/// hangs on more than input 0 of a transaction: an item sold with its fee paid and one with it owed, a mint, a map
+/// carried on and a map sold with its world, before the block listings files count from and after it. Every HDPlay row
+/// and record is the same, however the build is cut short.
+#[test]
+fn a_bulk_build_has_the_same_sales_mints_and_carried_worlds() {
+    use arcade_chaindb::ixbulk::Ran;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    let (creator, player, buyer, third) = (Key::new(1), Key::new(2), Key::new(3), Key::new(4));
+    let mut ch = Chain::kept_blocks(true);
+    let p = ch.p;
+    let mut items = ch.pictures(&creator, 20, 0);
+    let early = items.split_off(10);
+    let (_, map) = ch.inscribe("text/plain;charset=utf-8", b"7.dogemap", &player);
+    let (_, map2) = ch.inscribe("text/plain;charset=utf-8", b"8.dogemap", &player);
+    let (_, map3) = ch.inscribe("text/plain;charset=utf-8", b"9.dogemap", &player);
+    let (price, fee) = (1_000_000_000u64, 10_000_000u64);
+    // Before the files height: a mint, a sale with its fee owed, and a carried map that moves on after the height.
+    let (mint, mint_sig) = offer(&creator, early[0].1, None, price);
+    let mut list = entries(&early, "crate", 1);
+    list[0]["price"] = json!(price);
+    list[0]["psbt"] = json!(mint);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "early", "v": 1, "name": "Early", "fee_bps": 100, "saves": {"on": "dogemap", "carry": true},
+                   "series": {"items": list}}), &creator);
+    buy(&mut ch, &buyer, &creator, early[0].1, &mint_sig, price, &[]);
+    let at = ch.send(early[1].1, &player.script());
+    let (psbt, sig) = offer(&player, at, None, price - fee);
+    ch.json(json!({"p": "hdplay", "op": "list", "tag": "early", "item": early[1].0, "price": price, "fee": fee, "psbt": psbt}), &player);
+    buy(&mut ch, &buyer, &player, at, &sig, price - fee, &[]);
+    ch.json(json!({"p": "hdplay", "op": "save", "tag": "early", "map": "9.dogemap", "rev": 1, "d": "w"}), &player);
+    let map3 = ch.send_by(map3, &third.script(), &player);
+    assert_eq!((hd::sales(&ch.db, p, Some("early"), None, None, None).len(), hd::unpaid(&ch.db, p, "early", 0, 20)["total"].as_u64()), (2, Some(1)));
+    assert_eq!(hd::saves(&ch.db, p, "early", Some(9), 0, 50)["items"][0]["carried"], true);
+    assert!(ch.height() < hd::REG_FILES_FROM - 1);
+    ch.to_files_height();
+    ch.send_by(map3, &buyer.script(), &third);
+    // The deploy names a file whose first entry is on offer.
+    let (mint, mint_sig) = offer(&creator, items[0].1, None, price);
+    let mut list = entries(&items, "crate", 1);
+    list[0]["price"] = json!(price);
+    list[0]["psbt"] = json!(mint);
+    let (file, _) = ch.json(json!({"p": "hdplay", "op": "items", "tag": "bulk", "n": 1, "items": list}), &creator);
+    ch.json(json!({"p": "hdplay", "op": "deploy", "tag": "bulk", "v": 1, "name": "Bulk", "fee_bps": 100, "saves": {"on": "dogemap", "carry": true},
+                   "series": {"items": file}}), &creator);
+    buy(&mut ch, &buyer, &creator, items[0].1, &mint_sig, price, &[]);
+    // Two items sold on the market: one with its fee, one without.
+    for (i, paid) in [(1, true), (2, false)] {
+        let at = ch.send(items[i].1, &player.script());
+        let (psbt, sig) = offer(&player, at, None, price - fee);
+        ch.json(json!({"p": "hdplay", "op": "list", "tag": "bulk", "item": items[i].0, "price": price, "fee": fee, "psbt": psbt}), &player);
+        buy(&mut ch, &buyer, &player, at, &sig, price - fee, &[(fee, creator.script())][..paid as usize]);
+    }
+    // A map carried on, and one sold with its world.
+    let save = |m: &str, rev: u64| json!({"p": "hdplay", "op": "save", "tag": "bulk", "map": m, "rev": rev, "d": "w"});
+    ch.json(save("7.dogemap", 1), &player);
+    ch.send_by(map, &third.script(), &player);
+    let (world, _) = ch.json(save("8.dogemap", 1), &player);
+    let prev = Tx::parse_with(&ch.db.tx_raw(p, &map2.0).unwrap().unwrap().0, &p.format).unwrap();
+    let (psbt, sig) = offer(&player, map2, Some(&prev), price - fee);
+    ch.json(json!({"p": "hdplay", "op": "list", "tag": "bulk", "map": "8.dogemap", "save": world, "price": price, "fee": fee, "psbt": psbt}), &player);
+    buy(&mut ch, &buyer, &player, map2, &sig, price - fee, &[]);
+    let sales = hd::sales(&ch.db, p, Some("bulk"), None, None, None);
+    assert_eq!((sales.len(), hd::unpaid(&ch.db, p, "bulk", 0, 20)["total"].as_u64()), (4, Some(2)), "{sales:?}");
+    assert_eq!(hd::saves(&ch.db, p, "bulk", Some(7), 0, 50)["items"][0]["carried"], true);
+    assert!(ch.game("bulk")["built"].is_u64());
+    // (A bulk build stops 1,000 blocks below the tip.)
+    for _ in 0..1000 {
+        ch.mine(vec![]);
+    }
+    let want = rows(&ch);
+    let blocks = ch.log.take().unwrap();
+    assert_eq!(blocks.len() as u32, ch.height() + 1);
+
+    // (What the pass reads by, stop after every n stretches: 0 never, memory.)
+    for (reread, every, mem) in [(false, 0u32, None), (false, 1, None), (false, 3, None), (false, 0, Some(0u64)), (true, 0, None)] {
+        let what = format!("reread {reread}, stopped every {every}, memory {mem:?}");
+        let dir = tempfile::tempdir().unwrap();
+        ChainDb::open(dir.path().join("chain.mdbx")).unwrap().connect_blocks_checked(p, &blocks, false).unwrap();
+        let (mut again, mut ran, mut stops) = (0, 0, 0);
+        let db = loop {
+            let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+            db.add_indexer(p.chain_no, Arc::new(arcade_ledger::ord::OrdIndexer::new(&["maps"]))).unwrap();
+            db.set_index_init_dir(p.chain_no, Some(dir.path().join("indexinit")));
+            db.set_index_init_min(1);
+            db.set_index_init_reread(Some(reread));
+            if let Some(mb) = mem {
+                db.set_index_init_mem_mb(mb);
+            }
+            db.index_init_stop_after(every, false);
+            let r = db.index_init_run(p, "ord.v1", false, false, Duration::ZERO, &AtomicBool::new(false), &mut |_| {}).unwrap();
+            again += db.index_init_reread_count();
+            ran += db.index_init_counts().0;
+            match r {
+                Ran::Stopped => stops += 1,
+                Ran::Done { .. } => break db,
+                other => panic!("{what}: {other:?}"),
+            }
+        };
+        assert_eq!(stops > 0, every > 0, "{what}");
+        while db.backfill(p, "ord.v1", 500).unwrap() > 0 {}
+        assert!(hd::started(&db, p), "{what}");
+        for (t, w) in &want.0 {
+            assert_eq!(&db.scan_all(t).unwrap(), w, "{what}: {t}");
+        }
+        for (h, w) in want.1.iter().enumerate() {
+            assert_eq!(&db.journal(p.chain_no, arcade_chaindb::journal::HDPLAY, h as u32).unwrap(), w, "{what}: block {h}'s record");
+        }
+        // (HDPlay counts from block 0 on this chain, so all that matters is read whole.)
+        assert_eq!(again, ran, "{what}");
+    }
 }
 
 /// The rows of this arcade's own that HDPlay keeps: a mark or the fill's place.
@@ -1214,6 +1373,10 @@ fn an_arcade_that_missed_the_listings_files_height_is_not_whole() {
     assert!(hd::fill(&ch.db, p, 1).unwrap(), "done at once");
     assert_eq!((state(&ch, b"fill").as_deref(), rows(&ch) == before), (Some(&b"done"[..]), true), "nothing put beside the journal's rows");
     assert_eq!(whole(&ch), (true, true));
+    // (v0.1.250's fill looked through such an index, and ended in part over an operation the index had read itself.)
+    set_state(&ch, b"fill", Some(b"part"));
+    assert_eq!(whole(&ch), (true, true));
+    set_state(&ch, b"fill", Some(b"done"));
 
     // ---- over the height with this version: whole at every block, and the mark is in no record
     ch.to_files_height();

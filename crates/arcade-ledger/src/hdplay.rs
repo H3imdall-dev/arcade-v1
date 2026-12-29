@@ -130,7 +130,7 @@ pub const FILE_MOST: usize = 8 * 1024 * 1024;
 /// CONSENSUS: set with the release that ships listings files.
 pub const FILES_FROM: u32 = 6_520_880;
 /// On a regtest chain (tests).
-pub const REG_FILES_FROM: u32 = 40;
+pub const REG_FILES_FROM: u32 = 120;
 /// How many deploys or series by a file's own signer, for its tag and `n`, may read it (a test series, the real one,
 /// and retries). Others naming it read only its head and count for nothing.
 pub const FILE_USES: u64 = 4;
@@ -775,6 +775,7 @@ fn text_of(v: Value) -> Option<String> {
 /// to that many bytes, a list or an object up to [`INFO_MOST`] at most. None: bigger. (What is counted is the least it
 /// takes, so a value a little over may still be kept: who keeps it checks its exact size, as [`entry_of`] does.) A value
 /// inside another gets only the room the ones around it leave: lists and objects share one limit, however deep they go.
+/// One thing is refused that serde_json reads: a raw value whose text is longer than [`BODY_MOST`] ([`RawText`]).
 struct Within(usize);
 
 impl<'de> serde::de::DeserializeSeed<'de> for Within {
@@ -797,6 +798,31 @@ impl<'de> serde::de::DeserializeSeed<'de> for Inside {
 /// serde_json's name for a raw value (its `raw_value` feature, on in every build: Cargo.toml): an object whose first key
 /// it is stands for the JSON text in that key's string.
 const RAW_VALUE: &str = "$serde_json::private::RawValue";
+
+/// A raw value's text. It is held while it is read, and so is each one around it, so one longer than [`BODY_MOST`] is
+/// refused (and with it the whole body). A body up to that size can't hold one: only a bigger listings file is read
+/// otherwise than serde_json reads it.
+struct RawText;
+
+impl<'de> serde::de::DeserializeSeed<'de> for RawText {
+    type Value = String;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<String, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl serde::de::Visitor<'_> for RawText {
+    type Value = String;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "a raw value's text of at most {BODY_MOST} bytes")
+    }
+    fn visit_str<E: serde::de::Error>(self, x: &str) -> std::result::Result<String, E> {
+        if x.len() > BODY_MOST {
+            return Err(E::invalid_length(x.len(), &self));
+        }
+        Ok(x.to_string())
+    }
+}
 
 impl Within {
     fn scalar(self, v: Value) -> Option<(Value, usize)> {
@@ -859,7 +885,7 @@ impl<'de> serde::de::Visitor<'de> for Within {
         let mut first = true;
         while let Some(k) = m.next_key::<String>()? {
             if std::mem::take(&mut first) && k == RAW_VALUE {
-                let text = m.next_value::<String>()?;
+                let text = m.next_value_seed(RawText)?;
                 let mut d = serde_json::Deserializer::from_str(&text);
                 let v = serde::Deserializer::deserialize_any(&mut d, self).map_err(A::Error::custom)?;
                 d.end().map_err(A::Error::custom)?;
@@ -2546,14 +2572,19 @@ pub fn slot_saves(db: &ChainDb, p: &ChainParams, tag: &str, q: &Value, offset: u
 ///
 /// Past the chain's first HDPlay block that takes having read that block itself ([`started`]): an arcade that went over it
 /// on an older version finds nothing in the fill that says what moved meanwhile. The same from the first block listings
-/// files count from.
+/// files count from. One that read them all is whole even when its fill ended in part: v0.1.250 looked through what such
+/// an index already had, and said so of the operations it found there.
 pub fn filled(db: &ChainDb, p: &ChainParams) -> bool {
     let c = p.chain_no;
     let past = || {
         let to = db.indexed_to(c, "ord.v1").ok().flatten();
         from(p).is_some_and(|f| to.is_some_and(|t| t >= f))
     };
-    db.store(c).read(|r| r.get(STATE, &state_key(c, b"fill"))).ok().flatten().as_deref() == Some(&b"done"[..]) && (started(db, p) || !past())
+    match db.store(c).read(|r| r.get(STATE, &state_key(c, b"fill"))).ok().flatten().as_deref() {
+        Some(b"done") => started(db, p) || !past(),
+        Some(b"part") => started(db, p),
+        _ => false,
+    }
 }
 
 /// Whether HDPlay ran here when the chain's first HDPlay block was read ([`mark_start`]). Only then is its journal here
@@ -3018,6 +3049,23 @@ mod tests {
         }
         let long = json!("x".repeat(4096));
         assert_eq!((read(&long.to_string(), PSBT_MOST), read(&json!([long]).to_string(), PSBT_MOST)), (Some(long), None));
+    }
+
+    /// A raw value's text up to the size of every other op is read as serde_json reads it; a longer one makes the body
+    /// unreadable, wherever it is among what is read, and one in a member that isn't read is skipped as any other.
+    #[test]
+    fn a_long_raw_value_is_refused() {
+        let raw = |n: usize| json!({ RAW_VALUE: format!("{}7", " ".repeat(n - 1)) }).to_string();
+        let (fits, long) = (raw(BODY_MOST), raw(BODY_MOST + 1));
+        let id = format!("{:064x}i0", 7);
+        let n = |x: &str| serde_json::from_str::<FileBody>(&format!("{{\"n\":{x}}}")).ok().map(|f| f.n);
+        assert_eq!((n(&fits), n(&long)), (Some(Some(7)), None));
+        let info = |x: &str| serde_json::from_str::<FileBody>(&format!("{{\"items\":[{{\"id\":\"{id}\",\"kind\":\"crate\",\"info\":{x}}}]}}")).ok().and_then(|f| f.items).map(|k| k.row);
+        assert_eq!((info(&fits), info(&format!("[{long}]"))), (Some(json!({"items": [{"id": id, "kind": "crate", "info": 7}]}).to_string()), None));
+        for (x, op) in [(&fits, true), (&long, false)] {
+            assert_eq!(is_op(format!("{{\"tag\":{x},\"p\":\"hdplay\",\"op\":\"items\"}}").as_bytes()), op);
+            assert!(is_op(format!("{{\"pad\":{x},\"p\":\"hdplay\",\"op\":\"items\"}}").as_bytes()));
+        }
     }
 
     /// Over the size of every other op, only an `items` op counts (what the fill takes as an op it can have missed).
