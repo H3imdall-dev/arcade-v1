@@ -27,6 +27,9 @@ pub const MESSAGE_CHAINS: &[&str] = &["pep", "doge", "dgb"];
 pub const INDEXES: &[&str] = &["addresses", "messages", "ledger", "profiles", "ord", "names", "maps", "tokens", "collections", "dogefeed", "runes", "dunes"];
 /// Dunes came off this list with docs/DUNES.md (arcade_ledger::dunes).
 pub const COMING: &[&str] = &["runes"];
+/// The stack of the threads that read blocks into the indexes (and fill them in): JSON from the chain may go far deeper
+/// than most, and a thread's usual 2 MB leaves little to spare for it. Only what is used of it takes memory.
+pub const INDEX_STACK: usize = 16 * 1024 * 1024;
 const HOME_DEFAULT: &[&str] = &["ledger", "profiles"];
 
 pub struct ChainRun {
@@ -348,7 +351,7 @@ fn launch(node: &Arc<Node>, key: &str, mode: &str, mut indexes: Vec<String>, add
     node.extra.lock().unwrap().insert(key.into(), run.clone());
     crate::watchdog::spawn(node.clone(), run.clone());
     let n = node.clone();
-    std::thread::Builder::new().name(format!("chain {key}")).spawn(move || follow(n, run)).unwrap();
+    std::thread::Builder::new().name(format!("chain {key}")).stack_size(INDEX_STACK).spawn(move || follow(n, run)).unwrap();
     Ok(())
 }
 

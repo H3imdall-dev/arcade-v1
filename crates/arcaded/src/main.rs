@@ -862,7 +862,7 @@ fn main() {
     }
     {
         let n = node.clone();
-        std::thread::Builder::new().name("index init".into()).spawn(move || ixinitsvc::run(n)).unwrap();
+        std::thread::Builder::new().name("index init".into()).stack_size(chains::INDEX_STACK).spawn(move || ixinitsvc::run(n)).unwrap();
     }
     {
         let n = node.clone();
@@ -890,7 +890,7 @@ fn main() {
     }
     {
         let n = node.clone();
-        std::thread::Builder::new().name("ord sha".into()).spawn(move || ordsha::run(n)).unwrap();
+        std::thread::Builder::new().name("ord sha".into()).stack_size(chains::INDEX_STACK).spawn(move || ordsha::run(n)).unwrap();
     }
     {
         let n = node.clone();
@@ -1009,13 +1009,14 @@ fn main() {
 
     {
         let n = node.clone();
-        std::thread::Builder::new().name("chain".into()).spawn(move || chainsvc::run(n)).unwrap();
+        std::thread::Builder::new().name("chain".into()).stack_size(chains::INDEX_STACK).spawn(move || chainsvc::run(n)).unwrap();
     }
     {
         // Claims and the tag index also advance on their own clock.
         let n = node.clone();
         std::thread::Builder::new()
             .name("claims".into())
+            .stack_size(chains::INDEX_STACK)
             .spawn(move || {
                 // Claims look every 3 s, so test coins still waiting in the mempool are spent
                 // within seconds (Martin: publish the account within seconds); the tag index

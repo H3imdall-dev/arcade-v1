@@ -10,7 +10,53 @@ use arcade_chaindb::ChainDb;
 use arcade_ledger::hdplay as hd;
 use secp256k1::{PublicKey, SecretKey, SECP256K1};
 use serde_json::{json, Value};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::Arc;
+
+/// Counts what each thread holds and the most it held (a block is read into the indexes on the thread that connects it).
+struct Counting;
+
+thread_local! {
+    static HELD: Cell<isize> = const { Cell::new(0) };
+    static MOST: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(n: isize) {
+    let _ = HELD.try_with(|h| {
+        h.set(h.get() + n);
+        let _ = MOST.try_with(|m| m.set(m.get().max(h.get())));
+    });
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        count(l.size() as isize);
+        System.alloc(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        count(-(l.size() as isize));
+        System.dealloc(p, l)
+    }
+    // (Counted as both at once while it moves, as it may be.)
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        count(new as isize);
+        count(-(l.size() as isize));
+        System.realloc(p, l, new)
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+/// What `f` gives, the most memory this thread held during it beyond what it held before, and how long it took.
+fn measured<T>(f: impl FnOnce() -> T) -> (T, usize, std::time::Duration) {
+    let was = HELD.get();
+    MOST.set(was);
+    let t = std::time::Instant::now();
+    let x = f();
+    (x, (MOST.get() - was) as usize, t.elapsed())
+}
 
 fn push(v: &[u8]) -> Vec<u8> {
     let mut s = Vec::new();
@@ -1030,6 +1076,91 @@ fn a_series_too_big_for_its_deploy_names_a_listings_file() {
     // (The crate sold before the index isn't at the creator's any more: the fill leaves it out, as for any series.)
     assert_eq!(g["series"][0]["items"].as_u64(), Some(11), "{g}");
     assert_eq!(ch.info(&items[1].0)["mint"]["price"].as_u64(), Some(p1));
+}
+
+/// The biggest listings files are read, and used, in little more memory than their own size: 10,000 entries whose `info`
+/// takes about a hundred times its text once it is built, and members of objects inside objects.
+#[test]
+fn a_big_listings_file_takes_little_memory() {
+    let creator = Key::new(1);
+    let mut ch = Chain::new();
+    let p = ch.p;
+    let me = creator.addr(p);
+    ch.to_files_height();
+    let sign = |s: &str| format!("{},\"sig\":\"{}\"}}", &s[..s.len() - 1], sign_text(s, &creator)).into_bytes();
+    // Its reveal, in a block of its own.
+    let reveal = |ch: &mut Chain, body: &[u8]| {
+        let fund = ch.coin(200_000, &[0x51]);
+        let chunks: Vec<&[u8]> = body.chunks(240).collect();
+        let mut s = [push(b"ord"), small(chunks.len()), push(b"application/json")].concat();
+        for (i, c) in chunks.iter().enumerate() {
+            s.extend(small(chunks.len() - 1 - i));
+            s.extend(push(c));
+        }
+        s.extend(push(&[0x30; 71]));
+        s.extend(push(&creator.redeem()));
+        ch.nonce += 1;
+        let t = txn(&[(fund.0, 0, s)], &[(100_000, creator.script())], ch.nonce);
+        (format!("{}i0", t.txid.to_hex()), t)
+    };
+    // What a block of that size takes to read when HDPlay has no use for it: the same body, not signed.
+    let read = |ch: &mut Chain, body: &[u8]| {
+        let (id, t) = reveal(ch, body);
+        let (_, most, took) = measured(|| ch.mine(vec![t]));
+        (id, most, took)
+    };
+
+    // ---- 10,000 entries, 8 MB
+    let info: Vec<Value> = vec![json!({"": 0}); 73];
+    assert!(json!(info).to_string().len() <= hd::INFO_MOST);
+    let iid = |i: usize| format!("{:064x}i0", i + 1);
+    let mut list: Vec<Value> = (0..hd::MOST_ITEMS).map(|i| json!({"id": iid(i), "kind": "crate", "n": i, "name": "\u{1f600}".repeat(35), "info": info})).collect();
+    let file = |list: &[Value]| json!({"p": "hdplay", "op": "items", "tag": "heavy", "n": 1, "items": list}).to_string();
+    let spare = (hd::FILE_MOST - file(&list).len() - 200) / list.len();
+    for e in &mut list {
+        e["pad"] = json!("x".repeat(spare.saturating_sub(9)));
+    }
+    let text = file(&list);
+    let body = sign(&text);
+    assert!(body.len() <= hd::FILE_MOST && body.len() > hd::FILE_MOST - 200_000, "{}", body.len());
+    let (none, plain, plain_took) = read(&mut ch, text.as_bytes());
+    let (id, birth, birth_took) = read(&mut ch, &body);
+    assert!(ch.kept(&none).is_none());
+    let key = arcade_store::KeyBuf::new().u16(p.chain_no).bytes(&arcade_ledger::ord::parse_iid(&id).unwrap()).done();
+    let row = ch.db.wstore(p.chain_no).unwrap().read(|r| r.get(hd::FILE_ITEMS, &key)).unwrap().unwrap();
+    for e in &mut list {
+        e.as_object_mut().unwrap().remove("pad");
+    }
+    assert!(row == json!({"items": list}).to_string().into_bytes(), "the row of all its entries built at once");
+
+    // ---- used by a deploy, every entry an item of its signer's
+    ch.db.wstore(p.chain_no).unwrap().write(|w| {
+        for i in 0..hd::MOST_ITEMS {
+            let k = arcade_store::KeyBuf::new().u16(p.chain_no).bytes(&arcade_ledger::ord::parse_iid(&iid(i)).unwrap()).done();
+            w.put(hd::CAND, &k, json!({"s": me, "h": me, "t": "00".repeat(32), "v": 0, "o": 0, "at": 1}).to_string().as_bytes())?;
+        }
+        Ok(())
+    }).unwrap();
+    let deploy = json!({"p": "hdplay", "op": "deploy", "tag": "heavy", "v": 1, "name": "Heavy", "series": {"kinds": {"crate": {}}, "items": id}});
+    let (_, usage, use_took) = read(&mut ch, &signed_op(&deploy, &creator));
+    let g = ch.game("heavy");
+    assert_eq!((g["series"][0]["items"].as_u64(), g["series"][0]["file"].as_str()), (Some(hd::MOST_ITEMS as u64), Some(id.as_str())), "{g}");
+    let last = ch.info(&iid(hd::MOST_ITEMS - 1));
+    assert_eq!((last["n"].as_u64(), &last["info"]), (Some(hd::MOST_ITEMS as u64 - 1), &json!(info)), "{last}");
+
+    // ---- objects inside objects, each with many members kept until it ends, in a member read before the signature
+    let many = |last: &str| format!("{{{},\"~\":{last}}}", ('#'..='}').filter(|c| *c != '\\').take(84).map(|c| format!("\"{c}\":{}", json!(info))).collect::<Vec<_>>().join(","));
+    let deep = (0..110).fold("0".to_string(), |x, _| many(&x));
+    let (_, nested, nested_took) = read(&mut ch, format!("{{\"p\":{deep}}}").as_bytes());
+
+    let mb = |n: usize| n as f64 / 1e6;
+    println!("a file of {:.1} MB, its row {:.1} MB: not signed {:.1} MB {plain_took:?}, inscribed {:.1} MB {birth_took:?}, used {:.1} MB {use_took:?}; {:.1} MB of objects inside objects {:.1} MB {nested_took:?}",
+             mb(body.len()), mb(row.len()), mb(plain), mb(birth), mb(usage), mb(deep.len()), mb(nested));
+    // (Built all at once: about 1 GB for the file and again for its use; 480 MB for the last.)
+    assert!(plain > body.len(), "the block is read on this thread");
+    assert!(birth < plain + 60_000_000, "{birth} {plain}");
+    assert!(usage < 60_000_000, "{usage}");
+    assert!(nested < plain + 10_000_000, "{nested} {plain}");
 }
 
 /// The rows of this arcade's own that HDPlay keeps: a mark or the fill's place.

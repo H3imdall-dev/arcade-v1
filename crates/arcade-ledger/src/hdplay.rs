@@ -773,7 +773,8 @@ fn text_of(v: Value) -> Option<String> {
 /// Reads one JSON value as serde_json reads a [`Value`] (what one refuses, the other refuses), building it only while
 /// it can still be written in this many bytes: a value of any size and shape takes little memory. A string is kept up
 /// to that many bytes, a list or an object up to [`INFO_MOST`] at most. None: bigger. (What is counted is the least it
-/// takes, so a value a little over may still be kept: who keeps it checks its exact size, as [`entry_of`] does.)
+/// takes, so a value a little over may still be kept: who keeps it checks its exact size, as [`entry_of`] does.) A value
+/// inside another gets only the room the ones around it leave: lists and objects share one limit, however deep they go.
 struct Within(usize);
 
 impl<'de> serde::de::DeserializeSeed<'de> for Within {
@@ -832,7 +833,8 @@ impl<'de> serde::de::Visitor<'de> for Within {
         // (An opening bracket, then each element with the comma or bracket after it: never more than it takes.)
         let mut size = 1;
         let mut fits = size <= most;
-        while let Some(e) = q.next_element_seed(Inside(Within(if fits { most } else { 0 })))? {
+        // (An element gets what is left with its comma or bracket: one that takes more doesn't fit here either.)
+        while let Some(e) = q.next_element_seed(Inside(Within(if fits { most.saturating_sub(size + 1) } else { 0 })))? {
             match e {
                 Some((v, n)) if fits && size + n < most => {
                     size += n + 1;
@@ -863,15 +865,14 @@ impl<'de> serde::de::Visitor<'de> for Within {
                 d.end().map_err(A::Error::custom)?;
                 return Ok(v);
             }
-            let v = m.next_value_seed(Inside(Within(if fits { most } else { 0 })))?;
-            if !fits {
-                continue;
-            }
-            if !out.contains_key(&k) {
+            if fits && !out.contains_key(&k) {
                 // (The name's quotes, colon, comma and a value of one byte.)
                 names += k.len() + 5;
                 fits = names <= most;
             }
+            // (The value gets what the names leave, with the byte counted for it: one that takes more would make this
+            // object too big, unless it is written again.)
+            let v = m.next_value_seed(Inside(Within(if fits { most - names + 1 } else { 0 })))?;
             if fits {
                 out.insert(k, v);
             } else {
@@ -922,6 +923,7 @@ fn big_born(l: &Logged, c: u16, b: &Born) -> Result<()> {
     if b.landed.as_deref() != Some(signer) {
         return Ok(());
     }
+    drop(text);
     items_file(l, c, b, &tag, signer)
 }
 
@@ -1122,12 +1124,19 @@ fn take_series(l: &Logged, c: u16, b: &Born, tag: &str, g: u64, n: u32, test: bo
         },
         _ => None,
     };
-    let items = file.as_ref().map(|f| &f.1).unwrap_or(&s["items"]);
-    let Some(list) = items.as_array().filter(|a| a.len() <= MOST_ITEMS) else { return Ok(false) };
+    let list = match &file {
+        Some((_, row)) => Entries::of_row(row),
+        None => s["items"].as_array().map(|a| Entries::List(a)),
+    };
+    let Some(list) = list.filter(|a| a.len() <= MOST_ITEMS) else { return Ok(false) };
     let mut seen = std::collections::HashSet::new();
-    let mut ok: Vec<([u8; 36], Value, Value, Option<Value>, &Value)> = Vec::new();
-    for e in list {
-        let (Some(iid), Some(ent)) = (e["id"].as_str().and_then(parse_iid), entry_of(e)) else { continue };
+    // The entries that count: (place in the list, item, whether it had a row). Each is read again when it is written, so
+    // a file's are never all built at once.
+    let mut ok: Vec<(usize, [u8; 36], bool)> = Vec::new();
+    for i in 0..list.len() {
+        // (A file's entry that can't be read: none of its entries count.)
+        let Some(e) = list.get(i) else { return Ok(false) };
+        let Some(iid) = e["id"].as_str().and_then(parse_iid).filter(|_| entry_of(&e).is_some()) else { continue };
         if !seen.insert(iid) {
             continue;
         }
@@ -1144,15 +1153,18 @@ fn take_series(l: &Logged, c: u16, b: &Born, tag: &str, g: u64, n: u32, test: bo
                 continue;
             }
         }
-        ok.push((iid, ent, cand, was, e));
+        ok.push((i, iid, was.is_some()));
     }
     if ok.len() < least.max(1) {
         return Ok(false);
     }
     jput(l, DEF, &KeyBuf::new().u16(c).u64(b.number).done(), &json!({"kinds": kinds}))?;
-    for (iid, ent, cand, was, e) in &ok {
+    for (i, iid, was) in &ok {
         let ck = k(c, iid);
-        if was.is_some() {
+        // (Both were there above, and nothing written here changes them.)
+        let Some(e) = list.get(*i) else { continue };
+        let (Some(mut it), Some(cand)) = (entry_of(&e), l.j(CAND, &ck)?) else { continue };
+        if *was {
             // A new life: what the old one left counts for nothing.
             if let Some(o) = l.j(OPEN, &ck)? {
                 l.del(OPENED, &kv(c, o["by"].as_str().unwrap_or(""), iid))?;
@@ -1164,14 +1176,13 @@ fn take_series(l: &Logged, c: u16, b: &Born, tag: &str, g: u64, n: u32, test: bo
                 l.del(MINT, &ck)?;
             }
         }
-        let mut it = ent.clone();
         for (f, x) in [("tag", json!(tag)), ("g", json!(g)), ("s", json!(n)), ("test", json!(test)), ("h", json!(b.height)), ("def", json!(b.number))] {
             it[f] = x;
         }
         jput(l, ITEM, &ck, &it)?;
         l.put(HELD, &kv(c, cand["h"].as_str().unwrap_or(""), iid), &[])?;
         if e.get("psbt").is_some() {
-            mint_offer(l, &ck, cand, e, p, signer, b.number, b.height)?;
+            mint_offer(l, &ck, &cand, &e, p, signer, b.number, b.height)?;
         }
     }
     let sk = series_key(c, tag, g, n, test);
@@ -1182,6 +1193,36 @@ fn take_series(l: &Logged, c: u16, b: &Born, tag: &str, g: u64, n: u32, test: bo
     }
     jput(l, SERIES, &sk, &row)?;
     Ok(true)
+}
+
+/// A series' entries: the list in its op, or a listings file's row ([`FILE_ITEMS`]), whose entries are found in its text
+/// and built one at a time.
+enum Entries<'a> {
+    List(&'a [Value]),
+    File(Vec<&'a serde_json::value::RawValue>),
+}
+
+impl<'a> Entries<'a> {
+    fn of_row(row: &'a [u8]) -> Option<Self> {
+        serde_json::from_slice::<std::collections::BTreeMap<&str, Vec<&serde_json::value::RawValue>>>(row).ok()?.remove("items").map(Entries::File)
+    }
+    fn len(&self) -> usize {
+        match self {
+            Entries::List(a) => a.len(),
+            Entries::File(a) => a.len(),
+        }
+    }
+    /// Entry `i` (None: past the end, or it can't be read). A file's is read as deep in as it is in its row, where
+    /// serde_json's depth limit counts the row's own object and list too.
+    fn get(&self, i: usize) -> Option<std::borrow::Cow<'a, Value>> {
+        match self {
+            Entries::List(a) => a.get(i).map(std::borrow::Cow::Borrowed),
+            Entries::File(a) => {
+                let [[e]] = serde_json::from_str::<[[Value; 1]; 1]>(&format!("[[{}]]", a.get(i)?.get())).ok()?;
+                Some(std::borrow::Cow::Owned(e))
+            }
+        }
+    }
 }
 
 /// One entry of a listings file as read ([`items_file`]): only the fields HDPlay reads ([`FILE_FIELDS`]); any other
@@ -1246,10 +1287,16 @@ impl<'de> serde::Deserialize<'de> for Slot {
     }
 }
 
-/// A listings file's body as read: its `n` and entries; every other member skipped as it is read.
+/// A listings file's body as read: its `n` and the entries kept; every other member skipped as it is read.
 struct FileBody {
     n: Option<u64>,
-    items: Option<Vec<Slot>>,
+    items: Option<Kept>,
+}
+
+/// What is kept of a file's entries: its row ([`FILE_ITEMS`]) as JSON text, and how many entries are in it.
+struct Kept {
+    row: String,
+    count: usize,
 }
 
 impl<'de> serde::Deserialize<'de> for FileBody {
@@ -1267,7 +1314,11 @@ impl<'de> serde::Deserialize<'de> for FileBody {
                     match k.as_str() {
                         "n" => f.n = m.next_value_seed(Within(INFO_MOST))?.and_then(|n| n.as_u64()),
                         // (Not a list: no entries, and the file counts for nothing.)
-                        "items" => f.items = m.next_value::<ItemsOf>()?.0,
+                        "items" => {
+                            // (Written twice: the last. What was kept of the first goes before it is read.)
+                            f.items = None;
+                            f.items = m.next_value::<ItemsOf>()?.0;
+                        }
                         _ => {
                             m.next_value::<IgnoredAny>()?;
                         }
@@ -1280,9 +1331,10 @@ impl<'de> serde::Deserialize<'de> for FileBody {
     }
 }
 
-/// A file's `items`: its entries when it is a list of at most [`MOST_ITEMS`] (None past that, or when it isn't a list:
-/// read no further than the limit).
-struct ItemsOf(Option<Vec<Slot>>);
+/// A file's `items`: what is kept of its entries when it is a list of at most [`MOST_ITEMS`] (None past that, or when it
+/// isn't a list: read no further than the limit). Each entry becomes its kept text as it is read, so only one is ever
+/// built at a time.
+struct ItemsOf(Option<Kept>);
 
 impl<'de> serde::Deserialize<'de> for ItemsOf {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
@@ -1294,16 +1346,27 @@ impl<'de> serde::Deserialize<'de> for ItemsOf {
                 f.write_str("a list of entries")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut q: A) -> std::result::Result<ItemsOf, A::Error> {
-                let mut list = Vec::new();
-                while let Some(e) = q.next_element::<Slot>()? {
-                    if list.len() == MOST_ITEMS {
+                let mut kept = Kept { row: "{\"items\":[".into(), count: 0 };
+                let mut seen = std::collections::HashSet::new();
+                let mut n = 0;
+                while let Some(Slot(e)) = q.next_element::<Slot>()? {
+                    if n == MOST_ITEMS {
                         // (One past the most: not a listings file. The rest is still read through, unbuilt.)
                         while q.next_element::<IgnoredAny>()?.is_some() {}
                         return Ok(ItemsOf(None));
                     }
-                    list.push(e);
+                    n += 1;
+                    let Some((iid, e)) = e.and_then(kept_entry) else { continue };
+                    if seen.insert(iid) {
+                        if kept.count > 0 {
+                            kept.row.push(',');
+                        }
+                        kept.row.push_str(&e.to_string());
+                        kept.count += 1;
+                    }
                 }
-                Ok(ItemsOf(Some(list)))
+                kept.row.push_str("]}");
+                Ok(ItemsOf(Some(kept)))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> std::result::Result<ItemsOf, A::Error> {
                 while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
@@ -1343,21 +1406,10 @@ impl<'de> serde::Deserialize<'de> for ItemsOf {
 fn items_file(l: &Logged, c: u16, b: &Born, tag: &str, signer: &str) -> Result<()> {
     let Ok(f) = serde_json::from_slice::<FileBody>(b.body) else { return Ok(()) };
     let Some(n) = f.n.filter(|n| (1..=1_000_000).contains(n)) else { return Ok(()) };
-    let Some(list) = f.items.filter(|a| !a.is_empty() && a.len() <= MOST_ITEMS) else { return Ok(()) };
-    let mut seen = std::collections::HashSet::new();
-    let mut keep = Vec::new();
-    for Slot(e) in list {
-        let Some((iid, e)) = e.and_then(kept_entry) else { continue };
-        if seen.insert(iid) {
-            keep.push(e);
-        }
-    }
-    if keep.is_empty() {
-        return Ok(());
-    }
+    let Some(kept) = f.items.filter(|x| x.count > 0) else { return Ok(()) };
     let key = k(c, b.iid);
-    jput(l, FILE, &key, &json!({"s": signer, "tag": tag, "n": n, "h": b.height, "number": b.number, "count": keep.len(), "uses": 0}))?;
-    jput(l, FILE_ITEMS, &key, &json!({"items": keep}))
+    jput(l, FILE, &key, &json!({"s": signer, "tag": tag, "n": n, "h": b.height, "number": b.number, "count": kept.count, "uses": 0}))?;
+    l.put(FILE_ITEMS, &key, kept.row.as_bytes())
 }
 
 /// One entry of a listings file as it is kept, with its item (None: not valid, left out).
@@ -1378,10 +1430,10 @@ fn kept_entry(e: serde_json::Map<String, Value>) -> Option<([u8; 36], Value)> {
 
 /// The entries of listings file `id`, when a deploy or series by `signer` for series `n` of `tag` may use it: the file
 /// was kept ([`items_file`]), from the same signer, for the same tag and series, inscribed before it, and used fewer
-/// than [`FILE_USES`] times. Its head is read first; only then its entries, and the use is counted. None: it may not,
-/// and the deploy or series counts for nothing.
+/// than [`FILE_USES`] times. Its head is read first; only then its entries' row (for [`Entries::of_row`]), and the use is
+/// counted. None: it may not, and the deploy or series counts for nothing.
 #[allow(clippy::too_many_arguments)]
-fn file_items(l: &Logged, c: u16, b: &Born, tag: &str, n: u32, id: &str, signer: &str) -> Result<Option<Value>> {
+fn file_items(l: &Logged, c: u16, b: &Born, tag: &str, n: u32, id: &str, signer: &str) -> Result<Option<Vec<u8>>> {
     let Some(iid) = parse_iid(id) else { return Ok(None) };
     let key = k(c, &iid);
     let Some(mut f) = l.j(FILE, &key)? else { return Ok(None) };
@@ -1392,7 +1444,7 @@ fn file_items(l: &Logged, c: u16, b: &Born, tag: &str, n: u32, id: &str, signer:
     }
     f["uses"] = json!(uses + 1);
     jput(l, FILE, &key, &f)?;
-    Ok(l.j(FILE_ITEMS, &key)?.map(|x| x["items"].clone()))
+    l.get(FILE_ITEMS, &key)
 }
 
 /// A mint offer for one item (`e`: {price, psbt}) from `holder`: kept when the item is on the holder's address, alone at
@@ -2783,6 +2835,31 @@ mod tests {
             v.push(format!("{{\"a\":1,\"a\":{}}}", json!(vec![1; n])));
             v.push(format!("{{\"a\":{},\"b\":{{\"a\":{},\"a\":[]}}}}", json!("x".repeat(n / 2)), json!(vec![1; n])));
         }
+        // Values inside values, all in all around the limit: what is left for one is what those before it leave.
+        for n in 60usize..=100 {
+            v.push(format!("{}\"{}\"{}", "{\"a\":".repeat(n), "x".repeat(512 - 5 * n), "}".repeat(n)));
+            v.push(format!("{}\"{}\"{}", "[1,".repeat(n), "x".repeat(512 - 4 * n), "]".repeat(n)));
+        }
+        for n in 150usize..=180 {
+            let x = "x".repeat(n);
+            v.push(json!([x, [x, [x]]]).to_string());
+            v.push(json!({"a": x, "b": {"a": x, "b": {"a": x}}}).to_string());
+            v.push(json!([{"a": [x, {"b": x}]}, x]).to_string());
+            // Too big for what is left at first, then written again smaller (and the other way round).
+            v.push(format!("{{\"a\":\"{x}\",\"b\":[\"{x}\",\"{x}\",\"{x}\"],\"b\":[\"{x}\"]}}"));
+            v.push(format!("{{\"a\":[\"{x}\",\"{x}\"],\"b\":[\"{x}\",\"{x}\"],\"a\":0}}"));
+            v.push(format!("{{\"b\":[\"{x}\"],\"a\":\"{x}\",\"b\":[\"{x}\",\"{x}\",\"{x}\"]}}"));
+        }
+        // An object of many names, each with a list of small objects, and the next such object in its last.
+        let small = format!("[{}]", vec!["{\"\":0}"; 73].join(","));
+        for deep in [1, 2, 5, 20] {
+            let mut x = "0".to_string();
+            for _ in 0..deep {
+                x = format!("{{{},\"~\":{x}}}", ('#'..='}').filter(|c| *c != '\\').take(84).map(|c| format!("\"{c}\":{small}")).collect::<Vec<_>>().join(","));
+            }
+            v.push(x);
+        }
+        v.push(small);
         // And made up at random, from the same seed each time.
         let mut s = 7u64;
         fn next(s: &mut u64) -> u64 {
@@ -2857,6 +2934,74 @@ mod tests {
             }
         }
         assert!(refused > 100 && out > 1000 && stay > 1000, "{refused} {out} {stay}");
+    }
+
+    /// A file's row as it was made from all its entries at once, each built whole: (the row, its entries).
+    fn row_built_whole(body: &str) -> std::result::Result<Option<(String, usize)>, String> {
+        let v: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+        let Some(list) = v["items"].as_array().filter(|a| a.len() <= MOST_ITEMS) else { return Ok(None) };
+        let mut seen = std::collections::HashSet::new();
+        let mut keep = Vec::new();
+        for e in list {
+            let fields = e.as_object().map(|m| m.iter().filter(|(k, _)| FILE_FIELDS.contains(&k.as_str())).map(|(k, x)| (k.clone(), x.clone())).collect());
+            let Some((iid, e)) = fields.and_then(kept_entry) else { continue };
+            if seen.insert(iid) {
+                keep.push(e);
+            }
+        }
+        Ok(Some((json!({"items": keep}).to_string(), keep.len())))
+    }
+
+    /// A file's row, made as its entries are read, is the one made from all of them at once, byte for byte; and its
+    /// entries read one at a time from that row are those of the row read whole, or neither can be read.
+    #[test]
+    fn a_files_row_is_the_same_made_and_read_an_entry_at_a_time() {
+        let id = |n: usize| format!("{n:064x}i0");
+        let same = |body: &str| -> Option<(String, usize)> {
+            let (old, new) = (row_built_whole(body), serde_json::from_str::<FileBody>(body));
+            assert_eq!(old.is_err(), new.is_err(), "{body}");
+            let (old, new) = (old.ok()?, new.ok()?.items.map(|k| (k.row, k.count)));
+            assert_eq!(old, new, "{body}");
+            new
+        };
+        let used = |row: &str| -> bool {
+            let old = serde_json::from_str::<Value>(row).ok().map(|v| v["items"].as_array().unwrap().clone());
+            let new = Entries::of_row(row.as_bytes()).and_then(|a| (0..a.len()).map(|i| a.get(i).map(|e| e.into_owned())).collect::<Option<Vec<_>>>());
+            assert_eq!(old, new, "{row}");
+            new.is_some()
+        };
+        let (mut refused, mut read, mut unread) = (0, 0, 0);
+        let mut all = Vec::new();
+        for (i, x) in shapes().iter().enumerate() {
+            for f in ["info", "name", "n", "id", "psbt"] {
+                let e = format!("{{\"kind\":\"crate\",\"id\":\"{}\",\"price\":7,\"{f}\":{x}}}", id(i + 10));
+                // Among others: one like it after it, one for an item already there, and one that is no entry.
+                let body = format!("{{\"items\":[{{\"id\":\"{0}\",\"kind\":\"a\"}},{e},{x},{{\"id\":\"{0}\",\"kind\":\"b\"}},{e},{{\"id\":\"{1}\",\"kind\":\"c\"}}],\"n\":1}}", id(1), id(2));
+                let Some((row, _)) = same(&body) else {
+                    refused += 1;
+                    continue;
+                };
+                *(if used(&row) { &mut read } else { &mut unread }) += 1;
+                if f == "info" {
+                    all.push(e);
+                }
+            }
+        }
+        // (A row can hold an `info` that can't be read back, as serde_json's own raw value name in an object of more.)
+        assert!(refused > 100 && read > 5000 && unread > 5, "{refused} {read} {unread}");
+        // All of them in one file; none; no list; a list written twice; one too many.
+        all.truncate(MOST_ITEMS);
+        let (_, n) = same(&format!("{{\"items\":[{}]}}", all.join(","))).unwrap();
+        assert!(n > 1000, "{n}");
+        assert_eq!(same("{\"items\":[]}"), Some(("{\"items\":[]}".into(), 0)));
+        for x in ["{\"items\":{\"a\":[1]}}", "{\"items\":\"a\"}", "{\"items\":[{\"id\":1}],\"items\":null}", "{}"] {
+            assert_eq!(same(x), None, "{x}");
+        }
+        let e = |n: usize| format!("{{\"id\":\"{}\",\"kind\":\"crate\"}}", id(n));
+        assert_eq!(same(&format!("{{\"items\":[{},{}],\"items\":[{}]}}", e(1), e(2), e(3))).map(|k| k.1), Some(1));
+        let many = |n: usize| format!("{{\"items\":[{}]}}", (0..n).map(e).collect::<Vec<_>>().join(","));
+        assert_eq!(same(&many(MOST_ITEMS)).map(|k| k.1), Some(MOST_ITEMS));
+        assert_eq!(same(&many(MOST_ITEMS + 1)), None);
     }
 
     /// What is built of one value stays small, whatever its size: past the limit it is read to its end and dropped.
