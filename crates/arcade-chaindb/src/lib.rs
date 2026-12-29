@@ -28,6 +28,7 @@ pub mod pace;
 pub mod jfiles;
 pub mod journal;
 pub mod rules;
+mod powagain;
 pub mod proven;
 pub mod schema;
 pub mod split;

@@ -126,13 +126,15 @@ pub fn agree(params: &ChainParams, want: &[Hash256], answers: &[Answer], need: u
                 // The whole of Block::check: the merkle root, no repeated transactions, the witness
                 // commitment (txids don't cover witness data, so the stored txids alone can't tell
                 // a forged witness) and the rules every block keeps.
-                Ok(b) if arcade_chain::params::check_block_body(params, &b).is_err() => Some(format!("block {w} that fails its checks ({})", b.check().unwrap_err())),
-                Ok(b) => match check(i, &b) {
-                    Err(e) => Some(format!("block {w} that doesn't match what is stored here ({e})")),
-                    Ok(()) => {
-                        blocks.push(b);
-                        None
-                    }
+                Ok(b) => match arcade_chain::params::check_block_body(params, &b) {
+                    Err(e) => Some(format!("block {w} that fails its checks ({e})")),
+                    Ok(()) => match check(i, &b) {
+                        Err(e) => Some(format!("block {w} that doesn't match what is stored here ({e})")),
+                        Ok(()) => {
+                            blocks.push(b);
+                            None
+                        }
+                    },
                 },
             };
             if let Some(why) = why {

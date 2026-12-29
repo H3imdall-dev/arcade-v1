@@ -34,7 +34,8 @@
 //! counts staked blocks whose stake was checked here as they connected (crate::stake) instead:
 //! the plain depth when every block from the payment's up to the tip was checked, 0 if any one
 //! of them wasn't, and 0 while the checks are not on. Deeper than [`STAKE_RUN`] blocks under a
-//! checked run, the plain depth.
+//! checked run, the plain depth. Blocks mined there again (crate::stake's MARK_MINED) don't break the
+//! run, but are not counted: they are cheap beside staked ones.
 
 use crate::db::{ChainDb, UNDO_DEPTH};
 use arcade_chain::params::ChainParams;
@@ -68,8 +69,8 @@ pub struct MoneyDepth<'a> {
     reference: Option<(U256, u32)>,
     /// A staked chain past its last proof-of-work height: whether its checks are on, and how
     /// many blocks from the tip down were found checked so far (Err: that many, then one that
-    /// wasn't).
-    stake: Option<(bool, std::cell::Cell<std::result::Result<u32, u32>>)>,
+    /// wasn't). Of those, the mined ones: how far under the tip each is, in order.
+    stake: Option<(bool, std::cell::Cell<std::result::Result<u32, u32>>, std::cell::RefCell<Vec<u32>>)>,
     /// Counted in blocks of the chain's usual work: the reference stretch's work and its length in blocks (none on a
     /// chain no longer than that is deep: the blocks near a payment say it alone).
     usual: Option<Option<(U256, u32)>>,
@@ -104,7 +105,7 @@ impl ChainDb {
         }
         m.tip = Some((tip.height, tip_work));
         if params.staked_from().is_some_and(|f| tip.height >= f) {
-            m.stake = Some((self.stake_on(params)?, std::cell::Cell::new(Ok(0))));
+            m.stake = Some((self.stake_on(params)?, std::cell::Cell::new(Ok(0)), Default::default()));
             return Ok(m);
         }
         if params.confirms_by_usual_work() {
@@ -157,7 +158,8 @@ impl MoneyDepth<'_> {
     /// Whether this chain confirms anything at all here: false where its reference stretch
     /// holds no proven work (every block staked, or none checked).
     pub fn confirms(&self) -> bool {
-        if let Some((on, _)) = &self.stake {
+        if let Some((on, ..)) = &self.stake {
+            // (A mined tip does: the staked blocks under it count.)
             return *on && self.checked_run(1) >= 1;
         }
         self.tip.is_some() && self.reference.is_none_or(|(w, _)| !w.is_zero())
@@ -166,7 +168,7 @@ impl MoneyDepth<'_> {
     /// Staked chain: checked blocks from the tip down, looked at up to `want` (at most STAKE_RUN).
     /// A run reaching down past the staked stretch counts as STAKE_RUN: what lies under it was mined.
     fn checked_run(&self, want: u32) -> u32 {
-        let (Some((_, run)), Some((tip, _))) = (&self.stake, self.tip) else { return 0 };
+        let (Some((_, run, mined)), Some((tip, _))) = (&self.stake, self.tip) else { return 0 };
         let from = self.params.staked_from().unwrap_or(0);
         let want = want.min(STAKE_RUN).min(tip + 1);
         let mut n = match run.get() {
@@ -180,11 +182,14 @@ impl MoneyDepth<'_> {
                 run.set(Ok(STAKE_RUN));
                 return STAKE_RUN;
             }
-            // A mined block (after the pause) counts like a checked staked one: its work and bits were checked.
-            let ok = matches!(self.db.stake_row_at(c, tip - n), Ok(Some(r)) if r.mark == crate::stake::MARK_OK || r.mark == crate::stake::MARK_MINED);
-            if !ok {
-                run.set(Err(n));
-                return n;
+            match self.db.stake_row_at(c, tip - n) {
+                Ok(Some(r)) if r.mark == crate::stake::MARK_OK => {}
+                // Mined after the pause, its work and bits checked: the run goes on, but it isn't counted (`at`).
+                Ok(Some(r)) if r.mark == crate::stake::MARK_MINED => mined.borrow_mut().push(n),
+                _ => {
+                    run.set(Err(n));
+                    return n;
+                }
             }
             n += 1;
         }
@@ -199,12 +204,16 @@ impl MoneyDepth<'_> {
             return 0;
         }
         let plain = tip - height + 1;
-        if let Some((on, _)) = &self.stake {
+        if let Some((on, _, mined)) = &self.stake {
             if !*on {
                 return 0;
             }
             let run = self.checked_run(plain);
-            return if run >= plain || run >= STAKE_RUN { plain } else { 0 };
+            if run < plain && run < STAKE_RUN {
+                return 0;
+            }
+            // The staked ones from the block up to the tip.
+            return plain - mined.borrow().partition_point(|n| *n < plain) as u32;
         }
         if let Some(old) = self.usual {
             return self.by_usual_work(height, plain, tip_work, old).unwrap_or(0);

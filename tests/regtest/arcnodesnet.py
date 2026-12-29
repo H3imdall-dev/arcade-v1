@@ -109,6 +109,8 @@ def main():
     json.dump(settings, open(sp, "w"))
     start("A", settings=sp)
     call("A", "chains.add", key="arctest")
+    # A new arcade borrows its home chain until it is installed: A keeps peptest too.
+    print("   A chains.add peptest:", json.dumps(call("A", "chains.add", key="peptest", mode="full"))[:200], flush=True)
     start("B", peer="A", settings=sp)
     start("C", peer="B", settings=sp)
     for n in "BC":

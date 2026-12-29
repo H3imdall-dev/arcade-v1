@@ -38,6 +38,8 @@ pub enum BlockError {
     WitnessMismatch,
     #[error("transactions repeated to give the same merkle root (bad-txns-duplicate, CVE-2012-2459)")]
     Mutated,
+    #[error("a mined block with a block signature (bad-block-signature)")]
+    MinedSignature,
     #[error("more than one coinbase (bad-cb-multiple)")]
     MultipleCoinbase,
     #[error("coinbase script is too short or too long (bad-cb-length)")]

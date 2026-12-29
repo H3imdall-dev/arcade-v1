@@ -5,9 +5,11 @@
 use crate::db::ChainDb;
 use crate::schema::*;
 use crate::stake::*;
+use crate::sync::{BlockSource, SyncError, Syncer};
 use arcade_chain::encode::write_varint;
 use arcade_chain::hash::merkle_root;
 use arcade_chain::kotia_pos as pos;
+use arcade_chain::p2p::HeaderEntry;
 use arcade_chain::params::{ChainParams, KOTIA_MAIN};
 use arcade_chain::pow::{bits_from_target, PowAgain, PowAlgo, PowRule, POW_AGAIN_BIT};
 use arcade_chain::{Block, Format, Hash256, Header, Tx};
@@ -472,4 +474,295 @@ fn without_the_rule_a_mined_block_after_the_pause_is_refused() {
         let r = db.connect_blocks(p, std::slice::from_ref(&ch.mined(v, ch.mined_bits(), 60)));
         assert!(matches!(r, Err(StoreError::InvalidBlock { .. })), "version {v:x}: {r:?}");
     }
+}
+
+/// Blocks handed to the syncer as a peer would.
+struct Src(Vec<Block>);
+
+impl BlockSource for Src {
+    fn get_headers(&mut self, locator: &[Hash256]) -> Result<Vec<HeaderEntry>, String> {
+        let from = locator.iter().find_map(|l| self.0.iter().position(|b| b.hash() == *l)).map_or(0, |i| i + 1);
+        Ok(self.0[from..].iter().map(|b| HeaderEntry { header: b.header, auxpow: None }).collect())
+    }
+    fn get_blocks(&mut self, hashes: &[Hash256]) -> Result<Vec<Vec<u8>>, String> {
+        hashes.iter().map(|h| self.0.iter().find(|b| b.hash() == *h).map(|b| b.encode()).ok_or_else(|| format!("no block {h}"))).collect()
+    }
+    fn describe(&self) -> String {
+        "test".into()
+    }
+}
+
+fn sync(db: &ChainDb, p: &'static ChainParams, blocks: &[Block]) -> Result<(), SyncError> {
+    let (s, mut src) = (Syncer::new(db, p), Src(blocks.to_vec()));
+    while s.sync_headers_once(&mut src)? > 0 {}
+    s.sync_blocks(&mut src, 1000, 50).map(|_| ())
+}
+
+const MINED_V: i32 = 0x2000_0000 | POW_AGAIN_BIT;
+const KOT: u64 = 100_000_000;
+
+impl Chain {
+    fn copy(&self) -> Chain {
+        Chain { sk: self.sk, blocks: self.blocks.clone(), mods: self.mods.clone(), coins: self.coins.clone(), next_coin: self.next_coin }
+    }
+
+    /// The next block mined with its work done (sha256d, see [`reopened`]), its coinbase paying `pays`, with `more` transactions.
+    fn worked(&self, pays: u64, more: &[Tx]) -> Block {
+        let prev = self.blocks.last().unwrap();
+        let t = prev.header.time + 120;
+        let mut txs = vec![coinbase(t, self.height() + 2, &[(pays, vec![0x51])])];
+        txs.extend_from_slice(more);
+        let mut b = make_v(MINED_V, prev.hash(), t, self.mined_bits(), txs, None);
+        while !arcade_chain::pow::meets_target(&arcade_chain::pow::try_pow_hash(PowAlgo::Sha256d, &b.header.encode()).unwrap(), b.header.bits) {
+            b.header.nonce += 1;
+        }
+        Block::parse_with(&b.encode(), &FMT).unwrap()
+    }
+
+    /// `kinds` on top: 'm' mined, 's' staked.
+    fn grow(&mut self, kinds: &str) {
+        for k in kinds.chars() {
+            let b = if k == 'm' { self.worked(100 * KOT, &[]) } else { self.staked(|_, _| {}) };
+            self.push(b);
+        }
+    }
+}
+
+/// Twelve staked blocks, mining allowed again on top of the eighth; the chain's rules, and those of a release that
+/// didn't know mined blocks come again. (Their work is sha256d here: scrypt takes too long to do in a test.)
+fn reopened() -> (Chain, &'static ChainParams, &'static ChainParams) {
+    let mut ch = Chain::new();
+    ch.grow("ssssssss");
+    let at = ch.mtp();
+    ch.grow("ssss");
+    let mut new = params_again(&ch, at).clone();
+    new.value_rules = KOTIA_MAIN.value_rules;
+    let PowRule::PowThenStake { algo, .. } = &mut new.pow else { unreachable!() };
+    *algo = PowAlgo::Sha256d;
+    let mut old = new.clone();
+    let PowRule::PowThenStake { pow_again, .. } = &mut old.pow else { unreachable!() };
+    *pow_again = None;
+    (ch, Box::leak(Box::new(new)), Box::leak(Box::new(old)))
+}
+
+/// A store holding `blocks`, connected one at a time.
+fn holding(p: &ChainParams, blocks: &[Block], on: bool) -> (tempfile::TempDir, ChainDb) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+    for b in blocks {
+        db.connect_blocks(p, std::slice::from_ref(b)).unwrap();
+    }
+    if on {
+        turn_on(&db, p.chain_no);
+    }
+    (dir, db)
+}
+
+fn tip(db: &ChainDb, p: &ChainParams) -> Hash256 {
+    db.tip(p.chain_no).unwrap().unwrap().hash
+}
+
+fn forget_done(db: &ChainDb, c: u16) {
+    db.set_state_text(c, "pow_again_checked", None).unwrap();
+}
+
+/// The branch with more staked blocks wins, however many mined ones the other has; mined blocks decide between
+/// branches with as many. And confirmations count the staked ones alone.
+#[test]
+fn staked_blocks_outweigh_mined_ones() {
+    let (ch, p, _) = reopened();
+    let c = p.chain_no;
+    let (_d, db) = holding(p, &ch.blocks, true);
+    let (mut mined, mut staked) = (ch.copy(), ch.copy());
+    mined.grow("mmmmm");
+    staked.grow("ss");
+    sync(&db, p, &mined.blocks).unwrap();
+    assert_eq!(tip(&db, p), mined.blocks.last().unwrap().hash());
+    let m = db.money_depth(p).unwrap();
+    assert!(m.confirms(), "a mined tip doesn't stop money on the chain");
+    assert_eq!((m.at(mined.height()), m.at(mined.height() - 4)), (0, 0), "under mined blocks alone");
+    assert_eq!((m.at(ch.height()), m.at(ch.height() - 5)), (1, 6));
+    assert_eq!(m.at(3), ch.height() - 2);
+    // Two staked blocks against five mined ones.
+    sync(&db, p, &staked.blocks).unwrap();
+    assert_eq!(tip(&db, p), staked.blocks.last().unwrap().hash(), "the shorter, staked branch");
+    mined.grow("mm");
+    sync(&db, p, &mined.blocks).unwrap();
+    assert_eq!(tip(&db, p), staked.blocks.last().unwrap().hash());
+    // Mined and staked blocks in turn: the run holds, the staked ones count.
+    staked.grow("msm");
+    sync(&db, p, &staked.blocks).unwrap();
+    assert_eq!(tip(&db, p), staked.blocks.last().unwrap().hash());
+    let m = db.money_depth(p).unwrap();
+    let top = staked.height();
+    assert!(m.confirms());
+    assert_eq!([0, 1, 2, 3, 4].map(|n| m.at(top - n)), [0, 1, 1, 2, 3]);
+    assert_eq!(m.at(top - 1), 1, "asked again after a deeper look");
+    // A block that broke a rule still ends the run.
+    let bn = db.header(c, &staked.blocks[top as usize - 2].hash()).unwrap().unwrap().b;
+    let row = db.stake_row(c, bn).unwrap().unwrap();
+    db.store(c).write(|w| w.put(STAKE, &k_block(c, bn), &encode(&Row { mark: MARK_BAD, ..row }))).unwrap();
+    let m = db.money_depth(p).unwrap();
+    assert_eq!([1, 2, 3].map(|n| m.at(top - n)), [1, 0, 0]);
+}
+
+/// Up to the set time nothing changes: the same total work, stake rows and best header with the rule and without,
+/// also for a staked block that happens to have the mark.
+#[test]
+fn before_the_set_time_nothing_changes() {
+    let mut ch = Chain::new();
+    ch.grow("ss");
+    let base = ch.blocks.len();
+    for i in 0..6 {
+        let b = ch.staked(|_, _| {});
+        ch.push(if i % 2 == 0 { make_v(b.header.version | POW_AGAIN_BIT, b.header.prev, b.header.time, b.header.bits, b.txs.clone(), Some(&ch.sk)) } else { b });
+    }
+    let (old, new) = (params(&ch.blocks[0]), params_again(&ch, ch.blocks.last().unwrap().header.time + 1));
+    let got: Vec<_> = [old, new]
+        .iter()
+        .map(|p| {
+            let (_d, db) = holding(p, &ch.blocks[..base], true);
+            sync(&db, p, &ch.blocks).unwrap();
+            assert_eq!(tip(&db, p), ch.blocks.last().unwrap().hash());
+            let m = db.money_depth(p).unwrap();
+            ch.blocks.iter().map(|b| {
+                let r = db.header(p.chain_no, &b.hash()).unwrap().unwrap();
+                (r.clone(), db.stake_row(p.chain_no, r.b).unwrap(), m.at(r.height))
+            }).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(got[0], got[1]);
+    for h in base..ch.blocks.len() {
+        let step = got[1][h].0.work.checked_sub(got[1][h - 1].0.work).unwrap();
+        assert_eq!(step, old.min_work(), "each staked block the minimum, at {h}");
+    }
+}
+
+/// Everything stored for `blocks`: headers (their status and total work) and stake rows.
+fn stored(db: &ChainDb, p: &ChainParams, blocks: &[Block]) -> Vec<(u8, arcade_chain::pow::U256, Option<Row>)> {
+    blocks.iter().map(|b| {
+        let r = db.header(p.chain_no, &b.hash()).unwrap().unwrap();
+        (r.status, r.work, db.stake_row(p.chain_no, r.b).unwrap())
+    }).collect()
+}
+
+/// An arcade updated after the first mined block, its stake checks on: the older release marked that block invalid
+/// with all built on it, and stopped. The new one goes on, as an arcade that had the rule all along.
+#[test]
+fn a_mined_block_an_older_release_refused_is_taken_after_the_update() {
+    let (mut ch, new, old) = reopened();
+    let c = new.chain_no;
+    let (_d, db) = holding(old, &ch.blocks, true);
+    let (_d2, fresh) = holding(new, &ch.blocks, true);
+    let before = ch.blocks.last().unwrap().hash();
+    ch.grow("msmsm");
+    let r = sync(&db, old, &ch.blocks);
+    assert!(matches!(r, Err(SyncError::InvalidBlock { .. })), "{r:?}");
+    assert_eq!((tip(&db, old), db.best_header(c).unwrap()), (before, Some(before)), "stopped");
+    sync(&fresh, new, &ch.blocks).unwrap();
+    // The update.
+    sync(&db, new, &ch.blocks).unwrap();
+    assert_eq!(tip(&db, new), ch.blocks.last().unwrap().hash());
+    assert_eq!(stored(&db, new, &ch.blocks), stored(&fresh, new, &ch.blocks));
+    assert_eq!(db.stake_row_at(c, ch.height()).unwrap().unwrap().mark, MARK_MINED);
+    // Run again (it was stopped before it was noted as done): nothing changes.
+    forget_done(&db, c);
+    db.pow_again_recheck(new).unwrap();
+    assert_eq!(stored(&db, new, &ch.blocks), stored(&fresh, new, &ch.blocks));
+    assert_eq!(db.best_header(c).unwrap(), Some(ch.blocks.last().unwrap().hash()));
+    // Done is done: a mark made by this release stays.
+    db.mark_invalid(new, &ch.blocks.last().unwrap().hash(), None).unwrap();
+    db.pow_again_recheck(new).unwrap();
+    assert_eq!(db.header(c, &ch.blocks.last().unwrap().hash()).unwrap().unwrap().status, crate::db::STATUS_INVALID);
+}
+
+/// The same with its checks not on: it followed the chain, with the mined blocks' rows marked bad and their headers
+/// weighed like staked ones. A block that is bad under the new rule too stays so, before the set time and after.
+#[test]
+fn rows_and_weights_of_an_older_release_are_put_right() {
+    let (mut ch, new, old) = reopened();
+    let c = new.chain_no;
+    let (_d, db) = holding(old, &ch.blocks, false);
+    let (_d2, fresh) = holding(new, &ch.blocks, false);
+    ch.grow("mmsms");
+    sync(&db, old, &ch.blocks).unwrap();
+    sync(&fresh, new, &ch.blocks).unwrap();
+    let (s, _) = run_pass(&db, old, 1000);
+    assert!(!s.on && s.bad >= 3, "{s:?}");
+    assert_ne!(stored(&db, new, &ch.blocks), stored(&fresh, new, &ch.blocks));
+    db.pow_again_recheck(new).unwrap();
+    assert_eq!(stored(&db, new, &ch.blocks), stored(&fresh, new, &ch.blocks));
+    let s = db.stake_status(new).unwrap();
+    assert_eq!((s.bad, s.last_bad), (0, None));
+    // Stopped halfway through the rows: the rest is done the next time.
+    let h = ch.height() - 4;
+    let bn = db.header(c, &ch.blocks[h as usize].hash()).unwrap().unwrap().b;
+    let row = db.stake_row(c, bn).unwrap().unwrap();
+    db.store(c).write(|w| w.put(STAKE, &k_block(c, bn), &encode(&Row { mark: MARK_BAD, ..row }))).unwrap();
+    forget_done(&db, c);
+    db.pow_again_recheck(new).unwrap();
+    assert_eq!(stored(&db, new, &ch.blocks), stored(&fresh, new, &ch.blocks));
+    assert!(run_pass(&db, new, 1000).0.on, "the checks go on");
+
+    // One that pays out too much, taken by the older release: it stays marked.
+    let (mut ch, new, old) = reopened();
+    let (_d, db) = holding(old, &ch.blocks, false);
+    let b = ch.worked(100 * KOT + 1, &[]);
+    ch.push(b);
+    ch.grow("s");
+    sync(&db, old, &ch.blocks).unwrap();
+    run_pass(&db, old, 1000);
+    db.pow_again_recheck(new).unwrap();
+    let marks = [1, 0].map(|n| db.stake_row_at(c, ch.height() - n).unwrap().unwrap().mark);
+    assert_eq!(marks, [MARK_BAD, MARK_OK]);
+    let s = db.stake_status(new).unwrap();
+    assert_eq!((s.bad, s.last_bad), (1, Some(ch.height() - 1)));
+}
+
+/// A mined block pays at most 100 KOT and its fees, and none of its transactions more than it spends; and it
+/// has no block signature: a copy with one is damaged, and the block itself still good.
+#[test]
+fn a_mined_block_pays_no_more_than_the_network_lets_it() {
+    let (ch, p, _) = reopened();
+    let c = p.chain_no;
+    let coin = ch.coins[20].0;
+    let t = ch.blocks.last().unwrap().header.time;
+    let spend = |out: u64| tx(t, &[(coin, 0, vec![])], &[(out, vec![0x51])]);
+    let full = 100 * KOT;
+    let cases = [
+        (full + 1, vec![], false),
+        (full + 11, vec![spend(VALUE - 10)], false),
+        (full, vec![spend(VALUE + 1)], false),
+        (full + 10, vec![spend(VALUE - 10)], true),
+    ];
+    for on in [true, false] {
+        for (pays, more, good) in &cases {
+            let (_d, db) = holding(p, &ch.blocks, on);
+            let r = db.connect_blocks(p, &[ch.worked(*pays, more)]);
+            match (on, good) {
+                (true, false) => assert!(matches!(r, Err(StoreError::InvalidBlock { .. })), "{pays}: {r:?}"),
+                _ => {
+                    r.unwrap();
+                    let row = || db.stake_row_at(c, ch.height() + 1).unwrap().unwrap().mark;
+                    assert_eq!(row(), if *good { MARK_MINED } else { MARK_BAD }, "{pays}");
+                    let as_connected = row();
+                    clear_rows(&db, c);
+                    run_pass(&db, p, 1000);
+                    assert_eq!(row(), as_connected, "the pass says the same");
+                }
+            }
+        }
+    }
+    let (_d, db) = holding(p, &ch.blocks, true);
+    let good = ch.worked(full, &[]);
+    let mut raw = good.encode();
+    assert_eq!(raw.pop(), Some(0));
+    raw.extend_from_slice(&[3, 1, 2, 3]);
+    let signed = Block::parse_with(&raw, &FMT).unwrap();
+    assert_eq!(signed.hash(), good.hash());
+    let r = sync(&db, p, &[&ch.blocks[..], &[signed]].concat());
+    assert!(matches!(r, Err(SyncError::BadBlock { .. })), "{r:?}");
+    assert_eq!(db.header(c, &good.hash()).unwrap().unwrap().status, crate::db::STATUS_HEADER);
+    sync(&db, p, &[&ch.blocks[..], &[good.clone()]].concat()).unwrap();
+    assert_eq!(tip(&db, p), good.hash());
 }

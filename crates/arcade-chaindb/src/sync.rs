@@ -106,6 +106,8 @@ pub struct Syncer<'a> {
     /// against the rule since the start (crate::asert).
     asert_last: crate::asert::LastAnchor,
     asert_checked: std::cell::Cell<bool>,
+    /// The headers and stake rows stored by an older release were gone over (crate::powagain).
+    pow_again_checked: std::cell::Cell<bool>,
 }
 
 /// The deepest reorg taken onto a branch none of whose headers has a checked proof of work
@@ -199,6 +201,7 @@ impl<'a> Syncer<'a> {
             pre_reorg_tip: Default::default(),
             asert_last: Default::default(),
             asert_checked: Default::default(),
+            pow_again_checked: Default::default(),
         }
     }
 
@@ -267,6 +270,11 @@ impl<'a> Syncer<'a> {
             self.db.asert_recheck(self.params)?;
             self.asert_checked.set(true);
         }
+        // The same for a chain with mined blocks again after a pause.
+        if self.params.pow_again().is_some() && !self.pow_again_checked.get() {
+            self.db.pow_again_recheck(self.params)?;
+            self.pow_again_checked.set(true);
+        }
         let t0 = std::time::Instant::now();
         let entries = peer.get_headers(&self.locator()?).map_err(SyncError::Source)?;
         let t1 = std::time::Instant::now();
@@ -332,7 +340,7 @@ impl<'a> Syncer<'a> {
                 status: STATUS_HEADER,
                 // Unchecked work (NotCheckable, and NeedsBlock even if its block later turns
                 // out to be proof of work) counts the minimum: never more than was checked.
-                work: parent.work.checked_add(self.params.header_work(e.header.bits, check, height)).unwrap_or(U256::MAX),
+                work: parent.work.checked_add(self.params.header_work(e.header.bits, check, height, self.params.mined_again(&e.header, height, &below.1))).unwrap_or(U256::MAX),
                 header: e.header,
                 // Checked above; the proof is kept once, with the block (block_meta).
                 auxpow: Vec::new(),
@@ -377,9 +385,13 @@ impl<'a> Syncer<'a> {
     }
 
     /// Does any header on `path` (above the block at height `fork`) have a checked proof of work?
+    /// Not one from the staked blocks' height on: a block mined again there proves nothing of its branch.
     fn has_checked_work(&self, fork: u32, path: &[Hash256]) -> Result<bool> {
         let c = self.c();
         for (i, h) in path.iter().enumerate() {
+            if self.params.staked_from().is_some_and(|f| fork + 1 + i as u32 >= f) {
+                break;
+            }
             let rec = self.db.header(c, h)?.expect("best chain headers are stored");
             let parent = self.db.header(c, &rec.header.prev)?.expect("parent stored");
             if let Ok(PowCheck::Verified | PowCheck::AuxPow) = check_header(self.params, &rec.header, &parent.header, fork + 1 + i as u32) {
@@ -947,6 +959,29 @@ mod tests {
         let sha = extend(&g, 0, n + 1, 0x0202, EASY, 2, Some(PowAlgo::Sha256d));
         sync(&s, &mut Src::new(&[&sha])).unwrap();
         assert_eq!(db.tip(p.chain_no).unwrap().unwrap().hash, sha.last().unwrap().hash());
+    }
+
+    /// A header marked as mined again on a branch of staked blocks doesn't lift that limit.
+    #[test]
+    fn a_marked_header_does_not_let_a_branch_go_deeper() {
+        use arcade_chain::pow::{PowAgain, POW_AGAIN_BIT};
+        let g = genesis();
+        for mtp in [T0 + 1_000, u32::MAX] {
+            let again = Some(PowAgain { mtp, last_mined: (EASY, T0), mined_before_time: T0 });
+            let p = params(&KOTIA_MAIN, &g, |p| p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 0, pow_again: again });
+            let (_d, db) = open();
+            let s = Syncer::new(&db, p);
+            let n = UNVERIFIED_REORG_DEPTH + 5;
+            let honest = extend(&g, 0, n, 1, EASY, 1, None);
+            sync(&s, &mut Src::new(&[&[g.clone()], &honest])).unwrap();
+            let tip = db.tip(p.chain_no).unwrap().unwrap();
+            let mut deep = extend(&g, 0, 40, 1, EASY, 3, None);
+            deep.extend(extend(&deep[39].clone(), 40, 1, 1 | POW_AGAIN_BIT, EASY, 4, Some(PowAlgo::Scrypt)));
+            deep.extend(extend(&deep[40].clone(), 41, n, 1, EASY, 5, None));
+            let r = sync(&s, &mut Src::new(&[&deep]));
+            assert!(matches!(r, Err(SyncError::UnverifiedReorg(d)) if d == tip.height), "{r:?}");
+            assert_eq!(db.tip(p.chain_no).unwrap().unwrap(), tip);
+        }
     }
 
     /// `n` blocks a minute apart on `parent`, the last at `end`.

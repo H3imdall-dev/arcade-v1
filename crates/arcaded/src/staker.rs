@@ -208,8 +208,7 @@ fn build_block(node: &Node, p: &ChainParams, f: &Found, sk: &arcade_wallet::Secr
         return Err("coinstake self-check failed".into());
     }
     let header = arcade_chain::header::Header {
-        // A staked block must not carry the mined mark, whatever the tip has.
-        version: trec.header.version & !arcade_chain::pow::POW_AGAIN_BIT,
+        version: staked_version(trec.header.version),
         prev: tip.hash,
         merkle_root: arcade_chain::hash::merkle_root(&[cb.txid, cs.txid]),
         time: f.time,
@@ -231,6 +230,15 @@ fn build_block(node: &Node, p: &ChainParams, f: &Found, sk: &arcade_wallet::Secr
         return Err("staked block self-check failed".into());
     }
     Ok((raw, id, height))
+}
+
+/// The version of a staked block on a tip with version `tip`: the same without the mined mark, which a staked block
+/// must not carry. Kotia takes none under 7: where a mined block had little but the mark, the usual version.
+fn staked_version(tip: i32) -> i32 {
+    match tip & !arcade_chain::pow::POW_AGAIN_BIT {
+        v if v >= 7 => v,
+        _ => 0x2000_0000,
+    }
 }
 
 fn send_block(node: &Node, p: &'static ChainParams, raw: Vec<u8>) {
@@ -466,6 +474,16 @@ mod tests {
 
     fn cp(a: u32) -> (u32, Hash256, Hash256) {
         (a, Hash256::ZERO, Hash256::ZERO)
+    }
+
+    #[test]
+    fn a_staked_block_has_a_version_the_network_takes() {
+        assert_eq!(staked_version(0x2000_0000), 0x2000_0000);
+        assert_eq!(staked_version(7), 7);
+        assert_eq!(staked_version(0x2800_0000), 0x2000_0000);
+        assert_eq!(staked_version(0x0800_0000), 0x2000_0000, "nothing left but the mark");
+        assert_eq!(staked_version(0x0800_0006), 0x2000_0000);
+        assert_eq!(staked_version(0x0800_0007), 7);
     }
 
     #[test]

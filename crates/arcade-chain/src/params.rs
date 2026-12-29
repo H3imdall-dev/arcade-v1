@@ -9,7 +9,7 @@ use crate::asert::{Anchor, Asert};
 use crate::format::Format;
 use crate::hash::Hash256;
 use crate::header::Header;
-use crate::pow::{meets_target, target_from_bits, try_pow_hash, work_from_bits, PowAgain, PowAlgo, PowRule, U256};
+use crate::pow::{meets_target, target_from_bits, try_pow_hash, work_from_bits, PowAgain, PowAlgo, PowRule, POW_AGAIN_BIT, U256};
 
 /// Dogecoin 1.14's AuxPoW header rules, as Dogecoin, Pepecoin, Shibacoin, Luckycoin and Flopcoin
 /// Core apply them (CheckAuxPowProofOfWork and ContextualCheckBlockHeader):
@@ -61,6 +61,12 @@ pub fn check_block_body(params: &ChainParams, b: &crate::block::Block) -> Result
     b.check_with(params.coinbase_script_max)?;
     if params.format.mweb {
         crate::mweb::check_block(b)?;
+    }
+    // Kotia: a mined block's signature is empty (main.cpp CheckBlockSignature). The block's id doesn't
+    // cover it, so one that carries a signature is a damaged copy, not a bad block. Asked of the
+    // blocks mined again alone (none is as old as the set time); the ones before are left as they were.
+    if params.pow_again().is_some_and(|a| b.header.time > a.mtp) && !b.is_proof_of_stake() && b.sig.as_ref().is_some_and(|s| !s.is_empty()) {
+        return Err(crate::block::BlockError::MinedSignature);
     }
     Ok(())
 }
@@ -215,6 +221,10 @@ pub struct ChainParams {
     pub init_checkpoint: Option<(u32, &'static str)>,
 }
 
+/// The part of an unchecked block's work that a block mined again after the pause counts
+/// ([`ChainParams::header_work`]): about what Kotia's mined blocks weigh beside its staked ones.
+pub const MINED_AGAIN_SHARE: u64 = 100_000;
+
 impl ChainParams {
     pub fn genesis_hash(&self) -> Hash256 {
         Hash256::from_hex(self.genesis).expect("valid genesis hex")
@@ -250,20 +260,32 @@ impl ChainParams {
     /// same and the longest chain wins; see sync's UNVERIFIED_REORG_DEPTH for the limit on how
     /// deep such a chain may take the tip back.
     ///
-    /// That holds for the blocks mined there again ([`PowAgain`]) too: they count the minimum,
-    /// though their work is checked. Kotia weighs a block by its bits, and its staked blocks' bits
-    /// are some 100,000 times harder than its mined ones', so there a staked block outweighs
-    /// many mined ones. Counted by their bits here and staked ones at the minimum, one mined
-    /// block would outweigh 100,000 staked ones and hold this arcade on a branch the network
-    /// left; counted the same, a branch with fewer staked blocks wins here only while it is
-    /// longer, and the network's next blocks bring the tip back.
-    pub fn header_work(&self, bits: u32, check: PowCheck, height: u32) -> U256 {
+    /// A block mined there again (`mined_again`, from [`Self::mined_again`]) counts 1/[`MINED_AGAIN_SHARE`]
+    /// of that, at least 1, though its work is checked. Kotia weighs a block by its bits, and its
+    /// staked blocks' bits are some 100,000 times harder than its mined ones'. So here as there
+    /// the branch with more staked blocks wins, and mined ones only decide between equals.
+    pub fn header_work(&self, bits: u32, check: PowCheck, height: u32, mined_again: bool) -> U256 {
         let claimed = work_from_bits(bits);
+        if mined_again {
+            return claimed.min(self.min_work().div_u64(MINED_AGAIN_SHARE)).max(U256([1, 0, 0, 0]));
+        }
         let after_pause = self.staked_from().is_some_and(|f| height >= f);
         match check {
             PowCheck::Verified | PowCheck::AuxPow if !after_pause => claimed,
             _ => claimed.min(self.min_work()),
         }
+    }
+
+    /// Whether a header at `height` is of a block mined again after the pause ([`PowAgain`]): it has the mark, and
+    /// mining was allowed again on its parent. `below` is the chain under it, parent first. Before
+    /// that the mark means nothing. Headers are only stored on top of stored ones, back to block 0, so a sync of
+    /// headers alone knows the median time too. Should fewer than it needs be there, the header's own time stands
+    /// in: a block is always later than its parent's median time.
+    pub fn mined_again(&self, h: &Header, height: u32, below: &[Header]) -> bool {
+        let Some(again) = self.pow_again() else { return false };
+        h.version & POW_AGAIN_BIT != 0
+            && self.staked_from().is_some_and(|f| height >= f)
+            && median_time_below(height, below).unwrap_or(h.time) >= again.mtp
     }
 
     /// Mined blocks again after the last proof-of-work height (Kotia from 2027-01-01): their rule,
@@ -576,19 +598,26 @@ pub fn check_block_work(params: &ChainParams, b: &crate::block::Block, height: u
     }
 }
 
+/// The median time of the last [`MEDIAN_TIME_SPAN`] blocks under a header at `height` (`below`, parent first).
+/// None when they aren't all there (min(11, height) of them).
+pub fn median_time_below(height: u32, below: &[Header]) -> Option<u32> {
+    let need = MEDIAN_TIME_SPAN.min(height as usize);
+    if need == 0 || below.len() < need {
+        return None;
+    }
+    let mut times: Vec<u32> = below[..need].iter().map(|x| x.time).collect();
+    times.sort_unstable();
+    Some(times[need / 2])
+}
+
 /// The rules that look past the parent, or at the clock: the header's time must be after the
 /// median of the last [`MEDIAN_TIME_SPAN`] blocks' times and at most [`MAX_FUTURE_BLOCK_TIME`]
 /// ahead of `now` (unix seconds), and from `digishield_from` its bits must be exactly the next
 /// difficulty. `below` is the chain under the header, parent first; a rule whose blocks aren't
 /// all there is skipped (the median needs min(11, height) of them, the difficulty two).
 pub fn check_context(params: &ChainParams, h: &Header, height: u32, below: &[Header], now: u64) -> Result<(), HeaderError> {
-    let need = MEDIAN_TIME_SPAN.min(height as usize);
-    if need > 0 && below.len() >= need {
-        let mut times: Vec<u32> = below[..need].iter().map(|x| x.time).collect();
-        times.sort_unstable();
-        if h.time <= times[need / 2] {
-            return Err(HeaderError::TimeTooOld);
-        }
+    if median_time_below(height, below).is_some_and(|t| h.time <= t) {
+        return Err(HeaderError::TimeTooOld);
     }
     if h.time as u64 > now + MAX_FUTURE_BLOCK_TIME as u64 {
         return Err(HeaderError::TimeTooNew);
@@ -2398,6 +2427,7 @@ mod tests {
     #[test]
     fn kotia_mined_again_after_the_pause() {
         use crate::pow::{work_from_bits, POW_AGAIN_BIT};
+        let one = U256([1, 0, 0, 0]);
         let p = &KOTIA_MAIN;
         let a = p.pow_again().unwrap();
         assert_eq!(a.mtp, 1_798_761_660);
@@ -2409,11 +2439,33 @@ mod tests {
         let mut v24 = p.clone();
         v24.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 1_000_000, pow_again: None };
         assert_eq!(v24.pow.algo(0x2000_0000 | POW_AGAIN_BIT, 1_000_001), Some(None), "without the rule the bit means nothing");
-        // Weights: by the bits up to the pause, the minimum after it, checked or not.
+        // Weights: by the bits up to the pause, the minimum after it, checked or not; a block mined
+        // again a 100,000th of that.
         let bits = 0x1c04_4523;
-        assert_eq!(p.header_work(bits, PowCheck::Verified, 1_000_000), work_from_bits(bits));
-        assert_eq!(p.header_work(bits, PowCheck::Verified, 1_000_001), p.min_work());
-        assert_eq!(p.header_work(bits, PowCheck::NotCheckable, 1_000_001), p.min_work());
+        assert_eq!(p.header_work(bits, PowCheck::Verified, 1_000_000, false), work_from_bits(bits));
+        assert_eq!(p.header_work(bits, PowCheck::Verified, 1_000_001, false), p.min_work());
+        assert_eq!(p.header_work(bits, PowCheck::NotCheckable, 1_000_001, false), p.min_work());
+        for check in [PowCheck::Verified, PowCheck::NeedsBlock] {
+            let w = p.header_work(bits, check, 1_000_001, true);
+            assert_eq!(w, p.min_work().div_u64(MINED_AGAIN_SHARE));
+            assert!(w > one && w.mul_u64(90_000).unwrap() < p.min_work(), "tens of thousands of them weigh less than a staked block");
+        }
+        let easy = ChainParams { pow_limit_bits: 0x207fffff, ..p.clone() };
+        assert_eq!(easy.header_work(bits, PowCheck::Verified, 1_000_001, true), one, "never nothing");
+        // Which blocks those are: marked, after the pause, and only once the median time is there.
+        let h = |version, time| Header { version, prev: Hash256::ZERO, merkle_root: Hash256::ZERO, time, bits, nonce: 0 };
+        let (marked, plain) = (0x2000_0000 | POW_AGAIN_BIT, 0x2000_0000);
+        let at = [h(plain, a.mtp); 11];
+        let mut before = at;
+        before[5..].fill(h(plain, a.mtp - 1));
+        assert!(p.mined_again(&h(marked, a.mtp + 60), 1_000_001, &at));
+        assert!(!p.mined_again(&h(plain, a.mtp + 60), 1_000_001, &at), "staked");
+        assert!(!p.mined_again(&h(marked, a.mtp + 60), 1_000_000, &at), "up to the pause");
+        assert!(!p.mined_again(&h(marked, a.mtp + 60), 1_000_001, &before), "the median time is not there: the mark means nothing");
+        assert!(!v24.mined_again(&h(marked, a.mtp + 60), 1_000_001, &at));
+        // Too few headers under it: its own time.
+        assert!(p.mined_again(&h(marked, a.mtp), 1_000_001, &at[..3]));
+        assert!(!p.mined_again(&h(marked, a.mtp - 1), 1_000_001, &at[..3]));
     }
 
     /// A header whose work isn't checked counts a powLimit block's work, whatever its bits
@@ -2423,16 +2475,16 @@ mod tests {
         use crate::pow::work_from_bits;
         let p = &DIGIBYTE_MAIN;
         let tiny = 0x0300_0001; // target 1: claims nearly 2^256 work
-        assert_eq!(p.header_work(tiny, PowCheck::NotCheckable, 0), p.min_work());
-        assert_eq!(p.header_work(tiny, PowCheck::NeedsBlock, 0), p.min_work());
-        assert_eq!(p.header_work(tiny, PowCheck::Verified, 0), work_from_bits(tiny));
+        assert_eq!(p.header_work(tiny, PowCheck::NotCheckable, 0, false), p.min_work());
+        assert_eq!(p.header_work(tiny, PowCheck::NeedsBlock, 0, false), p.min_work());
+        assert_eq!(p.header_work(tiny, PowCheck::Verified, 0, false), work_from_bits(tiny));
         // Never more than the header claims.
-        assert_eq!(p.header_work(0x207fffff, PowCheck::NotCheckable, 0), work_from_bits(0x207fffff));
+        assert_eq!(p.header_work(0x207fffff, PowCheck::NotCheckable, 0, false), work_from_bits(0x207fffff));
         let raw: [u8; 80] = hex::decode("02a2f925994a1c8add99de9e8c12e798e70a2fab949b5d7a171f45b8cfd859c686ef944bec972620b6fcd7d2ab8c9fce88664ba4f5dc0c0c157249c95e5dca0f3e04c3788cd1de6ac73704199684e683").unwrap().try_into().unwrap();
         let h = Header::parse(&raw);
         assert!(meets_target(&pow_hash(PowAlgo::Sha256d, &raw), h.bits));
-        assert_eq!(p.header_work(h.bits, PowCheck::Verified, 0), work_from_bits(h.bits));
-        assert!(p.header_work(h.bits, PowCheck::Verified, 0) > p.min_work());
+        assert_eq!(p.header_work(h.bits, PowCheck::Verified, 0, false), work_from_bits(h.bits));
+        assert!(p.header_work(h.bits, PowCheck::Verified, 0, false) > p.min_work());
         // A groestl header (not checked here) with the tiny bits passes as NotCheckable.
         let g = p.genesis_header().unwrap();
         let forged = Header { version: 0x0400 | 2, prev: p.block_id(&g), merkle_root: Hash256::ZERO, time: g.time + 15, bits: tiny, nonce: 0 };

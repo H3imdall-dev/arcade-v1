@@ -60,7 +60,7 @@ impl HeaderRec {
         v.push(self.status);
         v
     }
-    fn data_value(&self) -> Vec<u8> {
+    pub(crate) fn data_value(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(112);
         v.extend_from_slice(&self.header.encode());
         v.extend_from_slice(&self.work.to_be_bytes());
@@ -3116,7 +3116,7 @@ enum Addr {
 /// heights run without gaps). With `spread`, a header whose parent is invalid is marked invalid
 /// too. The valid header with the most work becomes the best header; on a tie, `prefer` (when
 /// valid), else the tip, else the first found.
-fn pick_best(w: &WriteTxn, params: &ChainParams, floor: u32, spread: bool, prefer: Option<Hash256>) -> Result<Option<Hash256>> {
+pub(crate) fn pick_best(w: &WriteTxn, params: &ChainParams, floor: u32, spread: bool, prefer: Option<Hash256>) -> Result<Option<Hash256>> {
     let c = params.chain_no;
     let mut invalid: std::collections::HashSet<Hash256> = std::collections::HashSet::new();
     let mut best: Option<(U256, Hash256)> = None;
@@ -3401,7 +3401,7 @@ fn connect_one(
 
     // A staked chain's stake row (crate::stake): checked as it connects; broken, and the checks are on, the block is invalid.
     if params.staked_from().is_some() {
-        if let Some(row) = crate::stake::on_connect(w, params, blk, height, tip, staked)? {
+        if let Some(row) = crate::stake::on_connect(w, params, blk, height, tip, staked, &prevouts)? {
             crate::stake::put_row(&l, c, b, &row)?;
         }
     }

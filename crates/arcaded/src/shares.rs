@@ -225,6 +225,15 @@ fn holds_unit(v: &Value, kind: &str, unit: u64) -> bool {
     }
 }
 
+/// Whether an arcade announcing `v` for a chain keeps all of block range `r`: it names the range, and its copy reaches past
+/// its end. An arcade says "all" while its copy is still coming in, and one that borrows a chain or keeps its headers only
+/// (light) holds no blocks, whatever it says.
+fn holds_range(v: &Value, r: u64) -> bool {
+    holds_unit(v, "blocks", r)
+        && !matches!(v["mode"].as_str(), Some("borrowed" | "light"))
+        && v["h"].as_u64().is_some_and(|h| h.saturating_add(1) >= r.saturating_add(1).saturating_mul(RANGE as u64))
+}
+
 /// Whether a kept hold came signed by its arcade (see on_hold); only those decide what we drop.
 fn signed(c: &Value) -> bool {
     c["_unsigned"] != true
@@ -252,14 +261,14 @@ fn counted_holders(node: &Node, chain: &str, r: u32, owners: &[String]) -> usize
     ids.iter().filter_map(|id| holder_host(node, id)).collect::<BTreeSet<String>>().len()
 }
 
-/// Other arcades announcing they hold `unit` of `kind` on a chain: their node ids.
+/// Other arcades announcing they hold `unit` of `kind` on a chain: their node ids. (A range of blocks: see [`holds_range`].)
 pub fn holders(node: &Node, chain: &str, kind: &str, unit: u64) -> Vec<String> {
     let cutoff = arcade_app::now().saturating_sub(3600);
     node.holds
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, (t, c))| *t >= cutoff && holds_unit(&c[chain], kind, unit))
+        .filter(|(_, (t, c))| *t >= cutoff && if kind == "blocks" { holds_range(&c[chain], unit) } else { holds_unit(&c[chain], kind, unit) })
         .map(|(id, _)| id.clone())
         .collect()
 }
@@ -407,12 +416,11 @@ fn hold_frame_as(node: &Node, home_installed: bool) -> Frame {
     // Borrowed (a new arcade, Martin 2026-11-18): none of its blocks are here, so it isn't announced as held. Before
     // this, every new arcade said `{"mode": "full", "h": 0, "blocks": "all"}` for it: counted as a Full holder of every
     // range (counted_holders, so a Shared arcade could drop blocks no one keeps), asked for its blocks, and shown on the
-    // mesh map as keeping the chain. Only its operator's faucet on it is told, as "borrowed" (no blocks, no indexes).
+    // mesh map as keeping the chain. Nor its operator's faucet on it: that pays only from a copy of its own
+    // (crate::opfaucet::hold_part).
     let mut all: Vec<&'static ChainParams> = Vec::new();
     if home_installed {
         all.push(home);
-    } else if let Some(fc) = crate::opfaucet::hold_part(node, home) {
-        chains.insert(home.net.into(), json!({"mode": "borrowed", "h": 0, "ix": [], "fc": fc}));
     }
     all.extend(node.extra.lock().unwrap().values().map(|r| r.params));
     for p in all {
@@ -1168,10 +1176,35 @@ mod tests {
         let f = hold_frame_as(&t.node, false).head;
         assert!(f["chains"][net].is_null(), "borrowed: not announced: {}", f["chains"]);
         assert!(arcade_mesh::canon::verify_json(&f, &["sig"], "o", b""), "still signed");
-        // The faucet-only entry, as kept on receipt (on_hold: no blocks, ord or tok): no range or group held.
-        let mut left = HOLD_RUNS_ALL;
-        let kept = json!({"mode": "borrowed", "h": 0, "blocks": clean_runs(&Value::Null, &mut left), "ord": clean_groups(&Value::Null)});
-        assert!(!holds_unit(&kept, "blocks", 0) && !holds_unit(&kept, "ord", 0), "{kept}");
+    }
+
+    /// A range of blocks counts as kept elsewhere only by arcades whose copy covers it: not one still syncing,
+    /// borrowing the chain or keeping its headers only, though it says "all".
+    #[test]
+    fn a_range_is_held_only_by_copies_that_reach_past_it() {
+        let t = crate::sitesvc::tests::setup();
+        let net = t.p.net;
+        let hold = |seed: u8, c: Value| {
+            let k = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+            let id = hex::encode(k.verifying_key().to_bytes());
+            let now = arcade_app::now();
+            t.node.offers.lock().unwrap().insert(id.clone(), crate::node::Offer { at: now, addr: format!("198.51.100.{seed}:8421"), ..Default::default() });
+            let mut h = json!({"t": "sh", "op": "hold", "o": id, "at": now, "chains": {net: c}});
+            arcade_mesh::canon::sign_json(&k, &mut h, &["sig"], b"");
+            on_hold(&t.node, &"ab".repeat(32), &h);
+        };
+        let r = RANGE as u64;
+        for (i, h) in [0, 0, 0, r - 2].into_iter().enumerate() {
+            hold(10 + i as u8, json!({"mode": "full", "h": h, "blocks": "all"}));
+        }
+        hold(20, json!({"mode": "light", "h": 5 * r, "blocks": "all"}));
+        hold(21, json!({"mode": "borrowed", "h": 5 * r, "blocks": "all"}));
+        hold(22, json!({"mode": "full", "blocks": "all"}));
+        assert_eq!(counted_holders(&t.node, net, 0, &[]), 0);
+        hold(30, json!({"mode": "full", "h": r - 1, "blocks": "all"}));
+        assert_eq!((counted_holders(&t.node, net, 0, &[]), counted_holders(&t.node, net, 1, &[])), (1, 0));
+        hold(31, json!({"mode": "full", "h": 2 * r + 5, "blocks": "all"}));
+        assert_eq!([0, 1, 2].map(|x| counted_holders(&t.node, net, x, &[])), [2, 1, 0]);
     }
 
     #[test]
@@ -1212,7 +1245,7 @@ mod tests {
         let now = arcade_app::now();
         // It was linked here once, from its own host.
         t.node.offers.lock().unwrap().insert(kid.clone(), crate::node::Offer { at: now, addr: "203.0.113.5:8421".into(), ..Default::default() });
-        let full = json!({net: {"mode": "full", "h": 100, "blocks": "all", "ord": "all", "tok": "all"}});
+        let full = json!({net: {"mode": "full", "h": RANGE, "blocks": "all", "ord": "all", "tok": "all"}});
         // Another arcade's hold, unsigned, from a link: dropped, not passed on.
         let forged = json!({"t": "sh", "op": "hold", "chains": full, "o": kid, "at": now});
         on_hold(&t.node, &link, &forged);
@@ -1234,7 +1267,7 @@ mod tests {
         // The linked arcade's own, unsigned (an older V1.0 arcade): kept to show, never passed
         // on, never counted towards dropping blocks, and not given a place in the lanes.
         on_hold(&t.node, &link, &json!({"t": "sh", "op": "hold", "chains": full, "o": link, "at": now}));
-        let shared = json!({net: {"mode": "shared", "h": 100, "blocks": [[0, 0]], "lane": 0, "pos": 0.5}});
+        let shared = json!({net: {"mode": "shared", "h": RANGE, "blocks": [[0, 0]], "lane": 0, "pos": 0.5}});
         let link2 = "cd".repeat(32);
         on_hold(&t.node, &link2, &json!({"t": "sh", "op": "hold", "chains": shared}));
         assert!(t.node.holds.lock().unwrap().contains_key(&link));
@@ -1383,7 +1416,7 @@ mod tests {
         let t = crate::sitesvc::tests::setup();
         let net = t.p.net;
         let now = arcade_app::now();
-        let full = json!({net: {"mode": "full", "h": 100, "blocks": "all", "ord": "all", "tok": "all"}});
+        let full = json!({net: {"mode": "full", "h": RANGE, "blocks": "all", "ord": "all", "tok": "all"}});
         // A signed hold from a new node id, which was linked here from `addr` ("": never linked).
         let hold = |seed: u8, addr: &str| {
             let k = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);

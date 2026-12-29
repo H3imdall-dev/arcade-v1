@@ -1712,7 +1712,8 @@ fn checked_work(p: &ChainParams, h: &Header, height: u32) -> U256 {
         Some(Some(a)) if a.checkable() => PowCheck::Verified,
         _ => PowCheck::NotCheckable,
     };
-    p.header_work(h.bits, check, height)
+    // (Not told the blocks mined again after a pause apart: borrowed, a staked chain counts for no money at all.)
+    p.header_work(h.bits, check, height, false)
 }
 
 /// Fewest blocks to measure a chain's usual checked work by, and most ([`proven_blocks`]).

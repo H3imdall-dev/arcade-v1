@@ -31,9 +31,11 @@
 //!   mined blocks under it and a staked block's from the last two staked ones (GetLastBlockIndex
 //!   walks past the other kind), as Kotia 2.0.27's main.cpp and pow.cpp. A mined block's work
 //!   itself is checked with its header (arcade_chain::params::check_header, check_block_work);
-//!   its row gets [`MARK_MINED`].
+//!   its row gets [`MARK_MINED`]. What it pays out is checked too ([`overpaid`]): making one takes no
+//!   coins.
 
 use crate::db::{decode_tip, header_rec, mtp_at, ChainDb, Rd, Tip, STOPPING};
+use crate::indexer::Prevout;
 use crate::schema::*;
 use arcade_chain::kotia_pos as pos;
 use arcade_chain::params::ChainParams;
@@ -98,6 +100,25 @@ pub enum Verdict {
     Bad(String),
     /// Not checkable here (what's missing).
     Unknown(String),
+}
+
+/// Why a mined block pays out more than Kotia lets it (main.cpp ConnectBlock and CheckTxInputs), if it does:
+/// a transaction more than it spends (bad-txns-in-belowout), or the coinbase more than the subsidy
+/// and the fees (bad-cb-amount). `spent`: the values each transaction's inputs spend. A transaction shaped like a
+/// coinstake is passed over, as there.
+fn overpaid(params: &ChainParams, b: &Block, height: u32, spent: &[Vec<u64>]) -> Option<String> {
+    let rules = params.value_rules?;
+    let sum = |v: &mut dyn Iterator<Item = u64>| v.map(u128::from).sum::<u128>();
+    let mut most = (rules.subsidy)(height, &b.header.prev) as u128;
+    for (tx, ins) in b.txs.iter().zip(spent).skip(1).filter(|(tx, _)| !tx.is_coinstake()) {
+        let (i, o) = (sum(&mut ins.iter().copied()), sum(&mut tx.outputs.iter().map(|x| x.value)));
+        if o > i {
+            return Some(format!("mined, and its transaction {} pays out {o} but spends {i}", tx.txid));
+        }
+        most += i - o;
+    }
+    let pays = sum(&mut b.txs[0].outputs.iter().map(|x| x.value));
+    (pays > most).then(|| format!("mined, and its coinbase pays {pays}, more than the subsidy and fees ({most})"))
 }
 
 /// The kernel a block adds to the modifier: its coinstake's first input txid when staked, else
@@ -268,9 +289,9 @@ fn is_on<R: Rd>(r: &R, c: u16) -> Result<bool> {
 
 /// Connecting `b` (local number `bn`) at `height` on `tip`: the block's stake row, or None when
 /// the parent has none yet (the pass fills it in). `staked`: the block number, position, value
-/// and height of the coin its coinstake's first input spends. Err(InvalidBlock) when it breaks
-/// a stake rule and the checks are enforced.
-pub(crate) fn on_connect(w: &WriteTxn, params: &ChainParams, b: &Block, height: u32, tip: Option<Tip>, staked: Option<(u32, u32, u64, u32)>) -> Result<Option<Row>> {
+/// and height of the coin its coinstake's first input spends; `spent`: the coins each transaction spends.
+/// Err(InvalidBlock) when it breaks a stake rule and the checks are enforced.
+pub(crate) fn on_connect(w: &WriteTxn, params: &ChainParams, b: &Block, height: u32, tip: Option<Tip>, staked: Option<(u32, u32, u64, u32)>, spent: &[Vec<Prevout>]) -> Result<Option<Row>> {
     let c = params.chain_no;
     let Some(from) = params.staked_from() else { return Ok(None) };
     let Some(t) = tip else { return Ok(Some(Row { modifier: Hash256::ZERO, mark: MARK_NONE })) };
@@ -285,7 +306,12 @@ pub(crate) fn on_connect(w: &WriteTxn, params: &ChainParams, b: &Block, height: 
         Some((pb, pp, value, coin_height)) => w.get(BLOCK_TX, &k_block_tx(c, pb, pp))?.and_then(|raw| tx_time_of(&raw, params)).map(|tx_time| Staked { value, height: coin_height, tx_time }),
         None => None,
     };
-    let mark = match check(b, height, &prow.modifier, &prev.header, &ctx, staked) {
+    let mut verdict = check(b, height, &prow.modifier, &prev.header, &ctx, staked);
+    if verdict == Verdict::Mined {
+        let spent: Vec<Vec<u64>> = spent.iter().map(|t| t.iter().map(|c| c.value).collect()).collect();
+        verdict = overpaid(params, b, height, &spent).map_or(verdict, Verdict::Bad);
+    }
+    let mark = match verdict {
         Verdict::Ok => MARK_OK,
         Verdict::Mined => MARK_MINED,
         Verdict::Unknown(_) => MARK_NONE,
@@ -460,6 +486,7 @@ impl ChainDb {
         let rec = self.header(c, &at_hash)?.ok_or_else(|| StoreError::Other("pass block missing".into()))?;
         let mut prev_row = self.stake_row(c, rec.b)?.ok_or_else(|| StoreError::Other("pass block has no stake row".into()))?;
         let mut prev_hdr = rec.header;
+        let began = (at, at_hash, bad, last_bad);
         let mut rows: Vec<(u32, Row)> = Vec::new();
         let t0 = std::time::Instant::now();
         let mut stuck = None;
@@ -494,6 +521,10 @@ impl ChainDb {
             let wrote = self.store(c).write(|w| {
                 // Only if the stretch is still the main chain (its top is: so is everything under it).
                 if w.get(HEIGHT, &k_height(c, at))?.is_none_or(|v| v[..32] != at_hash.0) {
+                    return Ok(false);
+                }
+                // And nothing else moved the pass meanwhile (stake_redo_bad): next step.
+                if read_pass(w, c)? != Some(began) {
                     return Ok(false);
                 }
                 for (bn, r) in &rows {
@@ -534,13 +565,82 @@ impl ChainDb {
         let modifier = pos::next_modifier(&prev.modifier, &kernel_of(&b));
         let staked = if b.is_proof_of_stake() { self.staked_coin(params, &b)? } else { None };
         let ctx = self.store(c).read(|r| ctx_at(r, params, height, !b.is_proof_of_stake()))?;
-        let mark = match check(&b, height, &prev.modifier, prev_hdr, &ctx, staked) {
+        let mut verdict = check(&b, height, &prev.modifier, prev_hdr, &ctx, staked);
+        if verdict == Verdict::Mined {
+            if let Some(spent) = self.spent_values(params, &b)? {
+                verdict = overpaid(params, &b, height, &spent).map_or(verdict, Verdict::Bad);
+            }
+        }
+        let mark = match verdict {
             Verdict::Ok => MARK_OK,
             Verdict::Mined => MARK_MINED,
             Verdict::Unknown(_) => MARK_NONE,
             Verdict::Bad(_) => MARK_BAD,
         };
         Ok(Row { modifier, mark })
+    }
+
+    /// The values each of a stored block's transactions spends; None when one of the coins' transactions isn't held here.
+    fn spent_values(&self, params: &ChainParams, b: &Block) -> Result<Option<Vec<Vec<u64>>>> {
+        let mut all = Vec::with_capacity(b.txs.len());
+        for tx in &b.txs {
+            let mut v = Vec::new();
+            for i in tx.inputs.iter().filter(|_| !tx.is_coinbase()) {
+                let Some((raw, _)) = self.tx_raw(params, &i.prevout.txid)? else { return Ok(None) };
+                let Some(value) = Tx::parse_with(&raw, &params.format).ok().and_then(|t| t.outputs.get(i.prevout.vout as usize).map(|o| o.value)) else { return Ok(None) };
+                v.push(value);
+            }
+            all.push(v);
+        }
+        Ok(Some(all))
+    }
+
+    /// Work out again the rows marked bad from the main chain's block at `first` up: an older release marked mined
+    /// blocks allowed there, and the staked ones retargeted past them. Every row's modifier is right as it is. A block
+    /// whose body isn't held here keeps its mark. In short writes, each complete in itself: it can stop anywhere.
+    pub(crate) fn stake_redo_bad(&self, params: &ChainParams, first: u32) -> Result<()> {
+        const AT_ONCE: usize = 500;
+        let c = params.chain_no;
+        let (Some(from), Some(tip)) = (params.staked_from(), self.tip(c)?) else { return Ok(()) };
+        let mut good: Vec<(u32, Hash256, Row)> = Vec::new();
+        let mut last_bad = 0; // the newest that stays bad: its height + 1
+        for h in first.max(from)..=tip.height {
+            if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StoreError::Other("the arcade is stopping".into()));
+            }
+            if self.stake_row_at(c, h)?.is_some_and(|r| r.mark == MARK_BAD) {
+                let under = self.hash_at(c, h - 1)?.map(|x| self.header(c, &x)).transpose()?.flatten();
+                let here = self.hash_at(c, h)?.map(|x| self.header(c, &x).map(|r| (x, r))).transpose()?;
+                let row = match (under, self.stake_row_at(c, h - 1)?, here) {
+                    (Some(under), Some(prev), Some((hash, Some(rec)))) => self.stake_row_for(params, h, rec.b, &hash, &prev, &under.header, from).ok().map(|r| (h, hash, r)),
+                    _ => None,
+                };
+                match row.filter(|r| r.2.mark != MARK_BAD) {
+                    Some(r) => good.push(r),
+                    None => last_bad = h + 1,
+                }
+            }
+            if good.len() >= AT_ONCE || (h == tip.height && !good.is_empty()) {
+                let rows = std::mem::take(&mut good);
+                self.store(c).write(|w| {
+                    let mut n = 0;
+                    for (h, hash, row) in &rows {
+                        let Some(v) = w.get(HEIGHT, &k_height(c, *h))?.filter(|v| v[..32] == hash.0) else { continue };
+                        w.put(STAKE, &k_block(c, be_u32(&v, 32)), &encode(row))?;
+                        n += 1;
+                    }
+                    // What the pass counted (for the status).
+                    if let Some((a, hh, bad, lb)) = read_pass(w, c)? {
+                        w.put(STATE, &k_state(c, PASS), &pass_value(a, &hh, bad.saturating_sub(n), lb))?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        self.store(c).write(|w| match read_pass(w, c)? {
+            Some((a, hh, bad, lb)) if lb > first && lb != last_bad => w.put(STATE, &k_state(c, PASS), &pass_value(a, &hh, bad, last_bad)),
+            _ => Ok(()),
+        })
     }
 
     /// The coin a stored staked block's coinstake stakes, read from the block holding it.
