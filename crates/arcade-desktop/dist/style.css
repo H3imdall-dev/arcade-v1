@@ -195,6 +195,8 @@ main:has(#browse.on) { max-width: none; padding-bottom: 16px; }
 .x-thumb img, .x-big img { width: 100%; height: 100%; object-fit: contain; image-rendering: pixelated; }
 .x-thumb pre, .x-big pre { margin: 0; padding: 10px; font: 11px/1.35 var(--mono); white-space: pre-wrap; word-break: break-all; max-height: 100%; overflow: hidden; align-self: start; justify-self: stretch; }
 .x-big pre { font-size: 14px; padding: 20px; overflow: auto; }
+.frame-away { color: var(--faint); font-size: 13px; padding: 24px; text-align: center; overflow: hidden; }   /* common.js putFramesAway */
+.x-thumb .frame-away { font-size: 11px; padding: 6px; }
 .x-ph { color: var(--faint); font-size: 12px; padding: 10px; text-align: center; }
 .x-thumb .tag { position: absolute; left: 6px; bottom: 6px; font-size: 10.5px; padding: 1px 6px; border-radius: 6px; background: var(--panel); color: var(--muted); border: 1px solid var(--line); }
 .x-ins .cap { padding: 7px 9px; display: flex; justify-content: space-between; gap: 6px; font-size: 12px; }

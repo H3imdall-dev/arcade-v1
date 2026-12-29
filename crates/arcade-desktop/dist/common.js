@@ -654,6 +654,69 @@ new MutationObserver((ms) => {
 }).observe(document.documentElement, { childList: true, subtree: true });
 window.addEventListener("DOMContentLoaded", () => scanBoxes(document.body));
 
+// Boxes for something private, and the frames (2026-12-27). Every frame in these windows is somebody else's page: a site,
+// an inscription, an app. While a box for recovery words, a private key or a password is in sight or in use, no frame is
+// in the document (put away, not only hidden). Each comes back (loaded again) where it was, once none is and its place is
+// in sight.
+// Private: every password box, and whatever is marked data-private (webui.rs checks that such boxes are).
+const PRIVATE_SEL = 'input[type="password"], [data-private]';
+const framesAway = new Map();   // the note in its place -> the frame
+const privateSeen = new Set(), notesSeen = new Set();
+const isPrivate = (e) => !!(e && e.closest && e.closest(PRIVATE_SEL));
+const privateNow = () => isPrivate(document.activeElement) || [...privateSeen].some((e) => e.isConnected && e.matches(PRIVATE_SEL));
+function putFramesAway() {
+  for (const f of document.querySelectorAll("iframe")) {
+    const note = document.createElement("div");
+    note.className = "frame-away";
+    note.textContent = "Put away while this window has a box for something private. The page loads again after.";
+    framesAway.set(note, f);
+    f.replaceWith(note);
+    f.dispatchEvent(new Event("frame:away"));
+    boxSight.observe(note);
+  }
+}
+let framesTimer = 0;
+function framesBack() {
+  clearTimeout(framesTimer);
+  // (Not at once: the eye and the scroll go back and forth over a box.)
+  if (framesAway.size) framesTimer = setTimeout(() => {
+    if (privateNow()) return;
+    for (const [note, f] of framesAway) {
+      if (note.isConnected && !notesSeen.has(note)) continue;
+      framesAway.delete(note); notesSeen.delete(note); boxSight.unobserve(note);
+      if (!note.isConnected) continue;   // its place went to something else meanwhile
+      note.replaceWith(f);
+      f.dispatchEvent(new Event("frame:back"));
+    }
+  }, 700);
+}
+const boxSight = new IntersectionObserver((es) => {
+  for (const e of es) {
+    const seen = framesAway.has(e.target) ? notesSeen : privateSeen;
+    if (e.isIntersecting) seen.add(e.target); else seen.delete(e.target);
+  }
+  if (privateNow()) putFramesAway(); else framesBack();
+});
+function watchPrivate(n) {
+  if (n.nodeType !== 1) return;
+  if (n.matches(PRIVATE_SEL)) boxSight.observe(n);
+  n.querySelectorAll(PRIVATE_SEL).forEach((e) => boxSight.observe(e));
+}
+new MutationObserver((ms) => {
+  for (const m of ms) if (m.type === "attributes") watchPrivate(m.target); else m.addedNodes.forEach(watchPrivate);
+  if (privateNow()) putFramesAway();   // (a frame made meanwhile too)
+  else if (ms.some((m) => m.type === "attributes")) framesBack();
+}).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-private", "type"] });
+watchPrivate(document.documentElement);
+// Before the first key reaches such a box; and nothing is typed or pasted into one beside a frame.
+window.addEventListener("focusin", (e) => { if (isPrivate(e.target)) putFramesAway(); }, true);
+window.addEventListener("focusout", framesBack, true);
+for (const k of ["keydown", "beforeinput", "paste"]) window.addEventListener(k, (e) => {
+  if (!isPrivate(e.target) || !document.querySelector("iframe")) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  putFramesAway();
+}, true);
+
 // What a small text inscription is, for its card (2026-12-10): a -20 token operation ({"p":"drc-20","op":"mint",…},
 // any chain's -20 format) or a name claim (one line, name.ending), else null.
 function tokenOfText(text) {

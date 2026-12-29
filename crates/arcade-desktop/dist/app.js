@@ -267,7 +267,7 @@ async function drawStart() {
   if (START.phrase) {
     const done = h("button", { class: "primary", disabled: !START.saved, onclick: () => { START.phrase = null; START.saved = false; drawStart.sig = null; refresh(); } }, "Done");
     s1 = [h("div", { class: "hint" }, "Write these 12 words down, in order, and keep them somewhere safe. They are shown once, and they're the only way to get your wallet and @handle back."),
-      h("div", { class: "phrase start-phrase" }, START.phrase),
+      h("div", { class: "phrase start-phrase", "data-private": "" }, START.phrase),
       START.pathsNote ? h("div", { class: "hint" }, START.pathsNote) : null,
       h("label", { class: "start-check" }, h("input", { type: "checkbox", checked: START.saved, onchange: (e) => { START.saved = e.target.checked; done.disabled = !START.saved; } }), " I wrote them down"),
       h("div", { class: "row" }, done)];
@@ -322,7 +322,7 @@ async function drawStart() {
 // Restore a wallet from its words right on Home (the same as the Wallet tab's Restore).
 let restoring = false;
 function restoreBox() {
-  const ta = h("textarea", { rows: "2", placeholder: "or: your 12 words, separated by spaces", autocomplete: "off", spellcheck: "false", autocapitalize: "off", autocorrect: "off", class: "start-words" });
+  const ta = h("textarea", { rows: "2", "data-private": "", placeholder: "or: your 12 words, separated by spaces", autocomplete: "off", spellcheck: "false", autocapitalize: "off", autocorrect: "off", class: "start-words" });
   const m = h("p", { class: "msg" });
   const pick = pathsPick();
   const b = h("button", { onclick: async () => {

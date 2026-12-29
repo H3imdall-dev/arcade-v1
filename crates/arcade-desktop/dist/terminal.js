@@ -423,6 +423,7 @@
       store.set(DOCK, false);
       document.querySelector('nav button[data-tab="terminal"]')?.click();
     }
+    showHint();
     setTimeout(() => inp.focus(), 0);
   }
   $("t-dock").onclick = () => dock(!pane);
@@ -531,7 +532,14 @@
     }
     showHint();
   }
+  // The Terminal's box is a private one (common.js puts other pages away): any line may take recovery words or a key.
+  // Docked, it is marked by the line typed: private while that is one that does.
+  function secretLine(l) {
+    const w = l.trim().split(/\s+/), c = BY.get(w[0]);
+    return SECRET_WORDS.test(l) || !!(c && (c.schema || []).some((p) => p.secret)) || (/^(view|open)$/.test(w[0]) && w[1] === "fill");
+  }
   function showHint() {
+    inp.toggleAttribute("data-private", !pane || secretLine(inp.value));
     if (asking) { hint.textContent = "yes runs it; anything else stops"; return; }
     let w; try { w = tokenize(inp.value); } catch { w = []; }
     const c = w[0] && BY.get(w[0]);
@@ -557,7 +565,7 @@
     else if (e.key === "ArrowDown") { e.preventDefault(); if (hIdx < hist.length - 1) { hIdx++; inp.value = hist[hIdx]; } else { hIdx = hist.length; inp.value = draft; } showHint(); }
     else if (e.key === "l" && e.ctrlKey) { e.preventDefault(); out.replaceChildren(); }
     else if ((e.key === "c" && e.ctrlKey && !inp.value.slice(inp.selectionStart, inp.selectionEnd)) || e.key === "Escape") {
-      if (asking) { answer(""); e.preventDefault(); } else if (inp.value) { print("arcade> " + inp.value + " ^C", "dim"); inp.value = ""; e.preventDefault(); }
+      if (asking) { answer(""); e.preventDefault(); } else if (inp.value) { print("arcade> " + inp.value + " ^C", "dim"); inp.value = ""; showHint(); e.preventDefault(); }
     }
   });
   inp.addEventListener("input", showHint);
@@ -566,7 +574,7 @@
     if (!t.includes("\n") || asking) return;
     e.preventDefault();
     if (busy) return print("Still running the last command…", "dim");
-    script((inp.value + t).split(/\r?\n/)); inp.value = "";
+    script((inp.value + t).split(/\r?\n/)); inp.value = ""; showHint();
   });
   out.addEventListener("click", () => { if (!getSelection().toString()) inp.focus(); });
 
