@@ -127,6 +127,12 @@ the height. One that updates after it keeps and serves HDPlay, but no longer sea
   series naming one, so from its update on it says `"complete": false`, doesn't announce `hdplay`, and doesn't seal it.
   Building the ord index again from its start makes it whole and sealable. An arcade updated before that block goes on
   sealing with no gap.
+- **Built in bulk:** an arcade 100,000 blocks or more behind builds its ord index in one go from a cut-down copy of the
+  blocks. In v0.1.246 to v0.1.250 that copy left out what shows a sale, a mint, an unpaid market fee and a world carried
+  with its map, so an index built that way past block 6,515,550 may miss those rows, and nothing in it says so. From
+  Dogecoin block 6,520,880 on, a bulk build reads those transactions whole and keeps those rows. For the blocks before
+  it, it still writes what those releases write. Built again with `ARCADE_INDEX_INIT_REREAD=1` set, the index has all
+  of them, from the first block on, as an arcade that read the blocks as they came.
 - **Who answers:** an arcade that has HDPlay whole announces `hdplay` among its indexes on the mesh. One that is in
   part, or switched off, sends `explorer.hdplay*` questions to such an arcade. With none on the mesh, it answers as
   far as it has read and says `"complete": false`.
@@ -341,6 +347,10 @@ HDPlay reads, and nothing a padded or careless file adds:
 The file's signer, tag, `n`, inscription number, entry count and uses are kept in a small record of their own, which
 an arcade checks before it reads the entries. An inscription bigger than 524,288 bytes is read only as far as its `p`,
 `op` and `tag` first: unless it is an `items` op, it is read no further.
+
+One odd form isn't read in an inscription that big: a member named `$serde_json::private::RawValue`, first in its object,
+stands for the JSON text in its string. When that text is longer than 524,288 bytes, in any member an arcade reads, the
+whole file counts for nothing. No game needs to write one.
 
 **2. The deploy or series**, with the file's inscription id as `items`:
 

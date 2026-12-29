@@ -91,6 +91,11 @@ pub trait Bulk: Send + Sync {
     fn slim(&self, _params: &ChainParams) -> bool {
         false
     }
+    /// The block from which [`Bulk::connect_sparse`] needs the transactions that matter whole (every input's script)
+    /// though its stream is slim: from there on the pass reads each of them from its block. None: slim ones do for all.
+    fn whole_from(&self, _params: &ChainParams) -> Option<u32> {
+        None
+    }
     /// Whether [`Bulk::connect_sparse`] reads, once anything in a block matters, the whole block
     /// with every input's spent value ([`SparseCtx::values`]), and of [`SparseCtx::txs`] only
     /// whether it is empty (Bitcoin-kind ord). The pass then takes the transactions that matter
