@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-253 items, read from Arcade Git up to ARCADE block 25194.
+256 items, read from Arcade Git up to ARCADE block 25508.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
@@ -257,3 +257,6 @@
 | [#251](items/0251.md) | Pull request | merged | @yourfirstname | 25088 | Sync, storage items, rooms and app folders: small fixes |
 | [#252](items/0252.md) | Pull request | merged | @yourfirstname | 25088 | Approval cards say in words what a transaction or an inscription does |
 | [#253](items/0253.md) | Pull request | merged | @yourfirstname | 25093 | Terminal: recovery words and keys never stay in the history; every command that broadcasts asks first |
+| [#254](items/0254.md) | Issue | open | @yourfirstname | 25303 | No arcade relies on Pepecoin testnet: ARCADE does its jobs |
+| [#255](items/0255.md) | Pull request | open | @yourfirstname | 25303 | A borrowed home chain isn't announced as held |
+| [#256](items/0256.md) | Pull request | open | @yourfirstname | 25508 | Kotia: mined blocks again from 2027-01-01 00:01 UTC, as Kotia 2.0.27 |
