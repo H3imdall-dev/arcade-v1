@@ -564,7 +564,7 @@ impl ChainDb {
             // Keys only, a few thousand a write: a record may be megabytes.
             let n = store.write(|w| {
                 let mut keys: Vec<Vec<u8>> = Vec::new();
-                w.for_each_prefix(JOURNAL, prefix, |k, _| {
+                w.for_each_key(JOURNAL, prefix, |k, _| {
                     keys.push(k.to_vec());
                     Ok(keys.len() < 5_000)
                 })?;
@@ -594,6 +594,8 @@ impl ChainDb {
     pub fn move_settled_journals(&self, c: u16, family: u8, below: u32, max_rows: u64) -> Result<(u64, u64)> {
         let prefix = &k_journal(c, family, 0)[..3];
         let mut rows: Vec<(u32, Vec<u8>)> = Vec::new();
+        // The heights whose record is kept in parts, with what their row says of them.
+        let mut in_parts: HashMap<u32, Vec<u8>> = HashMap::new();
         let mut size = 0usize;
         self.store(c).read(|r| {
             r.for_each_prefix(JOURNAL, prefix, |k, v| {
@@ -604,8 +606,14 @@ impl ChainDb {
                 if h >= below || rows.len() as u64 >= max_rows || size >= MOVE_BYTES {
                     return Ok(false);
                 }
-                size += v.len();
-                rows.push((h, v.to_vec()));
+                let rec = if crate::journal::is_in_parts(v) {
+                    in_parts.insert(h, v.to_vec());
+                    crate::journal::read(r, k)?.unwrap_or_default()
+                } else {
+                    v.to_vec()
+                };
+                size += rec.len();
+                rows.push((h, rec));
                 Ok(true)
             })
         })?;
@@ -617,8 +625,8 @@ impl ChainDb {
             let (mut n, mut b) = (0u64, 0u64);
             for (h, v) in &rows {
                 let k = k_journal(c, family, *h);
-                if w.get(JOURNAL, &k)?.as_ref() == Some(v) {
-                    w.del(JOURNAL, &k)?;
+                if w.get(JOURNAL, &k)?.as_ref() == Some(in_parts.get(h).unwrap_or(v)) {
+                    crate::journal::forget(w, &k)?;
                     n += 1;
                     b += v.len() as u64;
                 }

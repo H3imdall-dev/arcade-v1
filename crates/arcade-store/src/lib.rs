@@ -14,7 +14,7 @@ mod stream;
 
 pub use stream::Streaming;
 
-use libmdbx::{
+use libmdbx::{ObjectLength, 
     Database, DatabaseOptions, Mode, NoWriteMap, ReadWriteOptions, SyncMode, TableFlags,
     Transaction, WriteFlags, RO, RW,
 };
@@ -595,6 +595,34 @@ macro_rules! read_methods {
             Ok(())
         }
 
+        /// Every key under `prefix` in key order with its value's length, handed to `f` without reading the values
+        /// (a write transaction copies a value that is read, whatever its size); `f` returns false to stop.
+        pub fn for_each_key(&self, table: &str, prefix: &[u8], mut f: impl FnMut(&[u8], usize) -> Result<bool>) -> Result<()> {
+            check(self.schema, table)?;
+            let t = self.txn.open_table(Some(table))?;
+            let mut c = self.txn.cursor(&t)?;
+            let mut cur: Option<(Vec<u8>, ObjectLength)> = c.set_range(prefix)?;
+            while let Some((k, len)) = cur {
+                if !k.starts_with(prefix) || !f(&k, len.0)? {
+                    break;
+                }
+                cur = c.next()?;
+            }
+            Ok(())
+        }
+
+        /// The last key before `upto`, if any.
+        pub fn last_before(&self, table: &str, upto: &[u8]) -> Result<Option<Vec<u8>>> {
+            check(self.schema, table)?;
+            let t = self.txn.open_table(Some(table))?;
+            let mut c = self.txn.cursor(&t)?;
+            let found = match c.set_range::<Vec<u8>, ()>(upto)? {
+                Some(_) => c.prev::<Vec<u8>, ()>()?,
+                None => c.last::<Vec<u8>, ()>()?,
+            };
+            Ok(found.map(|(k, _)| k))
+        }
+
         /// Last (greatest) entry whose key starts with `prefix`.
         pub fn last_with_prefix(&self, table: &str, prefix: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
             check(self.schema, table)?;
@@ -751,6 +779,31 @@ mod tests {
     // The same version as SCHEMA_V1 with one more table (added without a version bump).
     static TABLES_V1_PLUS: &[TableDef] = &[TableDef::plain("t.v1.a"), TableDef::dup("t.v1.d"), TableDef::plain("t.v1.new")];
     static SCHEMA_V1_PLUS: Schema = Schema { name: "test", version: 1, tables: TABLES_V1_PLUS, migrations: &[], max_size: 1 << 30 };
+
+    #[test]
+    fn keys_are_walked_with_their_values_lengths() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), &SCHEMA_V1).unwrap();
+        s.write(|w| {
+            for (k, n) in [(&b"a1"[..], 3usize), (b"a2", 100_000), (b"b1", 1)] {
+                w.put("t.v1.a", k, &vec![7; n])?;
+            }
+            let mut seen = Vec::new();
+            w.for_each_key("t.v1.a", b"a", |k, n| {
+                seen.push((k.to_vec(), n));
+                Ok(true)
+            })?;
+            assert_eq!(seen, [(b"a1".to_vec(), 3), (b"a2".to_vec(), 100_000)]);
+            let mut first = 0;
+            w.for_each_key("t.v1.a", b"", |_, _| {
+                first += 1;
+                Ok(false)
+            })?;
+            assert_eq!(first, 1);
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn table_added_without_a_version_bump_exists_in_an_older_file() {

@@ -607,14 +607,7 @@ impl ChainDb {
         self.join_main(params, path, tip.height)?;
         let pre = k_chain(c);
         loop {
-            let n = self.wstore(c)?.write(|w| {
-                let mut n = 0;
-                for (k, _) in w.scan_prefix_limit(UNDO, &pre, 20_000)? {
-                    w.del(UNDO, &k)?;
-                    n += 1;
-                }
-                Ok(n)
-            })?;
+            let n = self.wstore(c)?.write(|w| crate::undo::del_under(w, UNDO, &pre, 20_000))?;
             if n == 0 {
                 break;
             }
