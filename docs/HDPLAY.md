@@ -95,6 +95,13 @@ Unknown fields are ignored.
 | Dogecoin | 6,515,550 (about 2026-12-27, when ARCADE rules version 14 starts) | 262,800 blocks (about 6 months) |
 | regtest | 0 (tests) | 300 blocks (tests) |
 
+**Listings files** (section 5.1) start later, at their own height: **Dogecoin 6,520,880** (regtest: 40). Before it, an
+`items` op counts for nothing, a deploy or series whose `items` is a file's id counts for nothing, and no operation may
+be bigger than 524,288 bytes: exactly as in the releases before listings files, so every arcade's sealed records agree
+on the blocks before it. A file inscribed before the height never counts, even when it is named after it. No new ARCADE
+rules version is needed: HDPlay's records are the same rows from the same blocks on every arcade that updates before
+the height.
+
 ### 1.7 Indexed with the maps, sealed and paid
 
 - **Who keeps it:** every arcade that keeps the **maps** index keeps HDPlay as well. It's on by default.
@@ -306,8 +313,26 @@ inscriptions: the listings file, then the deploy or series.
 | Field | Required | Meaning |
 |---|---|---|
 | `tag` | yes | the game it is for |
-| `n` | yes | the series it is for (1 for a deploy's series 1) |
+| `n` | yes | the series it is for (1 for a deploy's series 1), 1 to 1,000,000 |
 | `items` | yes | 1 to 10,000 item entries, each exactly as in a deploy or series (section 2.1), mint offers included |
+
+Listings files count from Dogecoin block **6,520,880** (section 1.6): the file, and the deploy or series naming it,
+must both be inscribed at or after it.
+
+**What an arcade keeps of a file.** Every arcade keeps a file in its sealed records for good, so it keeps only what
+HDPlay reads, and nothing a padded or careless file adds:
+- each item **once**: an `id` that appears again later in the file is left out (the first entry for it counts);
+- only the fields HDPlay reads: `id`, `kind`, `tier`, `n`, `name`, `info`, `price` and `psbt`. Any other field is
+  skipped as the file is read and not kept;
+- an offer only as a whole-koinu `price` with a `psbt` of at most **4,096 characters** (as an `offer` op allows at
+  most 4,096 bytes). An entry with a longer `psbt` is kept with no offer: the item is still listed. Make offers
+  without the previous transaction (the small form);
+- an entry that isn't a valid item entry (section 2.1) is left out, as in a deploy;
+- a file with more than 10,000 entries, or larger than 8,388,608 bytes, isn't a listings file and isn't kept at all.
+
+The file's signer, tag, `n`, inscription number, entry count and uses are kept in a small record of their own, which
+an arcade checks before it reads the entries. An inscription bigger than 524,288 bytes is read only as far as its `p`,
+`op` and `tag` first: unless it is an `items` op, it is read no further.
 
 **2. The deploy or series**, with the file's inscription id as `items`:
 
@@ -322,15 +347,27 @@ inscriptions: the listings file, then the deploy or series.
 - its `tag` and `n` are the deploy's or series' (a deploy's `n` is 1);
 - it was inscribed before the deploy or series (an earlier inscription number: an earlier block, or earlier in the
   same block);
-- it is valid: signed, at most 8 MB, 1 to 10,000 entries.
+- it is valid: signed, at most 8 MB, 1 to 10,000 entries;
+- it, and the deploy or series, were inscribed at or after Dogecoin 6,520,880;
+- it has been used fewer than 4 times (below).
 
 If it can't be used, or doesn't exist, the whole deploy or series is ignored, as if it had no items: every arcade
 agrees, and nothing is half listed. The creator inscribes again (with a `nonce`, section 1.3).
 
 **Then** every entry in the file is read exactly as if it had been in the deploy or series: section 2's checks for
-items (its items must be inscribed before the file, by the same key, and still unmoved at the block of the deploy or
-series), section 6's checks for offers, the at-least-10 rule for a deploy, and the test rules above. A file counts for
-nothing on its own, and a later `offer` for one of its items replaces that item's offer as usual.
+items (candidates of the same key, inscribed before the deploy or series and still unmoved at its block: checked
+then, not when the file is born, so an arcade that fills in the past agrees), section 6's checks for offers, the
+at-least-10 rule for a deploy, and the test rules above. A file counts for nothing on its own, and a later `offer` for
+one of its items replaces that item's offer as usual.
+
+A file isn't used up when it is named. The same file may be named again: by a test series and then by the real series
+with the same `n`, or by a deploy that is retried after it didn't count. **At most 4 uses count**: a deploy or series by
+the file's own signer, for its own tag and `n`, that reads the file (whether or not it then counts). A fifth is
+ignored, as if it had no items. Anything naming the file that isn't by its signer, or is for another tag or `n`, isn't
+a use (and counts for nothing itself). The file stays in the sealed records for good either way: nothing in them is
+ever deleted.
+
+The series shows the file's id (`"file"` in `explorer.hdplay`; null for a list).
 
 A game bigger than 10,000 items uses more series: `n` has no end, and each series has its own file. A small deploy or
 series (a test of 50 crates, say) can still list its items directly, as before.
@@ -644,7 +681,7 @@ All public, with `chain` (default `doge`):
 | What | Most |
 |---|---|
 | deploy, series | 524,288 bytes; 10,000 items |
-| listings file (`items`) | 8,388,608 bytes (8 MB); 10,000 items |
+| listings file (`items`) | 8,388,608 bytes (8 MB); 10,000 items; a `psbt` of 4,096 characters; 4 uses; from Dogecoin 6,520,880 |
 | open | 1,024 bytes |
 | list, offer | 4,096 bytes |
 | update, minters, owner, close | 4,096 bytes |

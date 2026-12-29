@@ -216,6 +216,40 @@ impl Chain {
         self.mine(vec![t]);
         (format!("{}i0", id.to_hex()), (id, 0, 100_000))
     }
+    /// Ops signed and inscribed by their keys to their own addresses, all in one block, in this order: their ids.
+    fn json_one_block(&mut self, ops: &[(Value, &Key)]) -> Vec<String> {
+        let funds: Vec<Coin> = ops.iter().map(|_| self.coin(200_000, &[0x51])).collect();
+        let mut txs = Vec::new();
+        for ((v, k), fund) in ops.iter().zip(funds) {
+            let body = signed_op(v, k);
+            let chunks: Vec<&[u8]> = body.chunks(240).collect();
+            let mut s = [push(b"ord"), small(chunks.len()), push(b"application/json")].concat();
+            for (i, ch) in chunks.iter().enumerate() {
+                s.extend(small(chunks.len() - 1 - i));
+                s.extend(push(ch));
+            }
+            s.extend(push(&[0x30; 71]));
+            s.extend(push(&k.redeem()));
+            self.nonce += 1;
+            txs.push(txn(&[(fund.0, 0, s)], &[(100_000, k.script())], self.nonce));
+        }
+        let ids = txs.iter().map(|t| format!("{}i0", t.txid.to_hex())).collect();
+        self.mine(txs);
+        ids
+    }
+    /// What this arcade keeps of listings file `id`: (its head, its entries), or None.
+    fn kept(&self, id: &str) -> Option<(Value, Value)> {
+        let c = self.p.chain_no;
+        let key = arcade_store::KeyBuf::new().u16(c).bytes(&arcade_ledger::ord::parse_iid(id).unwrap()).done();
+        let get = |t: &str| self.db.wstore(c).unwrap().read(|r| r.get(t, &key)).unwrap().map(|b| serde_json::from_slice::<Value>(&b).unwrap());
+        Some((get(hd::FILE)?, get(hd::FILE_ITEMS)?["items"].clone()))
+    }
+    /// Empty blocks up to listings files' height.
+    fn to_files_height(&mut self) {
+        while self.height() + 1 < hd::REG_FILES_FROM {
+            self.mine(vec![]);
+        }
+    }
     /// Inscribed by `k` to its own address.
     fn inscribe(&mut self, ct: &str, body: &[u8], k: &Key) -> (String, Coin) {
         self.inscribe_by(ct, body, Some(k), &k.script())
@@ -900,6 +934,7 @@ fn a_series_too_big_for_its_deploy_names_a_listings_file() {
     let creator = Key::new(1);
     let (buyer, minter, stranger) = (Key::new(6), Key::new(7), Key::new(5));
     let mut ch = Chain::new();
+    ch.to_files_height();
     let p = ch.p;
     let none = |_: &arcade_chain::OutPoint| false;
     let items = ch.pictures(&creator, 12, 0);
@@ -911,7 +946,7 @@ fn a_series_too_big_for_its_deploy_names_a_listings_file() {
     list[0]["psbt"] = json!(o0);
     list[1]["price"] = json!(p1);
     list[1]["psbt"] = json!(o1);
-    // Bigger than a deploy may be: entries for inscriptions that aren't the creator's are left out when it is kept.
+    // Bigger than a deploy may be: entries for inscriptions that aren't the creator's are left out when a deploy takes it.
     let mut big = list.clone();
     for i in 0..4000u32 {
         big.push(json!({"id": format!("{:064x}i0", i + 1), "kind": "crate", "n": format!("{}", 100 + i), "name": "a crate that was never inscribed here"}));
@@ -995,4 +1030,187 @@ fn a_series_too_big_for_its_deploy_names_a_listings_file() {
     // (The crate sold before the index isn't at the creator's any more: the fill leaves it out, as for any series.)
     assert_eq!(g["series"][0]["items"].as_u64(), Some(11), "{g}");
     assert_eq!(ch.info(&items[1].0)["mint"]["price"].as_u64(), Some(p1));
+}
+
+#[test]
+fn listings_files_count_from_their_height_and_only_within_their_limits() {
+    let creator = Key::new(1);
+    let (minter, stranger) = (Key::new(7), Key::new(5));
+    let mut ch = Chain::new();
+    let p = ch.p;
+    let tag = "limits";
+    let file = |n: u64, items: &Vec<Value>| json!({"p": "hdplay", "op": "items", "tag": tag, "n": n, "items": items});
+    let deploy = |items: Value, nonce: u64| json!({"p": "hdplay", "op": "deploy", "tag": tag, "v": 1, "name": "Limits", "nonce": nonce, "series": {"kinds": kinds(), "items": items}});
+    let series = |n: u64, test: bool, items: Value, nonce: u64| json!({"p": "hdplay", "op": "series", "tag": tag, "n": n, "test": test, "items": items, "nonce": nonce});
+    let items = ch.pictures(&creator, 10, 0);
+    let list = entries(&items, "crate", 1);
+
+    // ---- before the height: a file is never kept, a deploy naming one counts for nothing, a big body isn't read
+    assert!(ch.height() + 6 < hd::REG_FILES_FROM, "{}", ch.height());
+    let (early, _) = ch.json(file(1, &list), &creator);
+    let mut padded = list.clone();
+    padded[0]["pad"] = json!("x".repeat(hd::BODY_MOST));
+    let (early_big, _) = ch.json(file(1, &padded), &creator);
+    ch.json(deploy(json!(early), 1), &creator);
+    assert!(ch.height() < hd::REG_FILES_FROM);
+    assert!(ch.kept(&early).is_none() && ch.kept(&early_big).is_none(), "inscribed before the height: not kept");
+    assert!(ch.game(tag).is_null(), "a deploy naming a file before the height counts for nothing");
+    ch.to_files_height();
+    ch.json(deploy(json!(early), 2), &creator);
+    assert!(ch.game(tag).is_null(), "a file from before the height never counts, even named after it");
+    assert!(ch.height() >= hd::REG_FILES_FROM);
+
+    // ---- the file and its deploy in one block: the file first counts, the deploy first doesn't
+    let mut late = ch.pictures(&creator, 2, 1);
+    let ids = ch.json_one_block(&[(deploy(json!(format!("{:064x}i0", 1)), 3), &creator)]);
+    assert!(ch.game(tag).is_null(), "{ids:?}");
+    // (The same signed text as the early file would be read once only: a nonce makes it a new op.)
+    let mut f_then_d = file(1, &list);
+    f_then_d["nonce"] = json!(1);
+    let first = signed_op(&f_then_d, &creator);
+    // (The deploy names the file by its id, known before both are mined: the file's reveal is the block's next tx.)
+    let fund_f = ch.coin(200_000, &[0x51]);
+    let fund_d = ch.coin(200_000, &[0x51]);
+    let reveal = |ch: &mut Chain, body: &[u8], fund: Coin| {
+        let chunks: Vec<&[u8]> = body.chunks(240).collect();
+        let mut s = [push(b"ord"), small(chunks.len()), push(b"application/json")].concat();
+        for (i, c) in chunks.iter().enumerate() {
+            s.extend(small(chunks.len() - 1 - i));
+            s.extend(push(c));
+        }
+        s.extend(push(&[0x30; 71]));
+        s.extend(push(&creator.redeem()));
+        ch.nonce += 1;
+        txn(&[(fund.0, 0, s)], &[(100_000, creator.script())], ch.nonce)
+    };
+    let tf = reveal(&mut ch, &first, fund_f);
+    let file_id = format!("{}i0", tf.txid.to_hex());
+    let td = reveal(&mut ch, &signed_op(&deploy(json!(file_id), 4), &creator), fund_d);
+    let deploy_id = format!("{}i0", td.txid.to_hex());
+    // The deploy before the file in the block: counts for nothing.
+    ch.mine(vec![td.clone(), tf.clone()]);
+    assert!(ch.game(tag).is_null(), "a deploy before its file in the same block counts for nothing");
+    assert!(ch.kept(&file_id).is_some(), "the file itself is kept");
+    ch.undo();
+    ch.mine(vec![tf, td]);
+    let g = ch.game(tag);
+    assert_eq!((g["id"].as_str(), g["series"][0]["items"].as_u64(), g["series"][0]["file"].as_str()), (Some(deploy_id.as_str()), Some(10), Some(file_id.as_str())), "{g}");
+    assert_eq!(ch.kept(&file_id).unwrap().0["uses"], 1);
+
+    // ---- what is kept: each id once, only HDPlay's fields, invalid entries left out, a long psbt keeps no offer
+    let s2 = ch.pictures(&creator, 4, 2);
+    let (o0, _) = offer(&creator, s2[0].1, None, 700_000_000);
+    let mut l2 = entries(&s2, "crate", 20);
+    l2[0]["price"] = json!(700_000_000u64);
+    l2[0]["psbt"] = json!(o0);
+    l2[0]["extra"] = json!({"big": "x".repeat(2000)});
+    l2[1]["price"] = json!(700_000_000u64);
+    l2[1]["psbt"] = json!("A".repeat(hd::PSBT_MOST + 1));
+    l2[2]["kind"] = json!("not a kind!");
+    let mut dup = l2[3].clone();
+    dup["kind"] = json!("supply");
+    dup["n"] = json!("99");
+    l2.push(dup);
+    l2.push(json!("not an entry"));
+    l2.push(json!({"kind": "crate"}));
+    let (f2, _) = ch.json(file(2, &l2), &creator);
+    let (head, kept) = ch.kept(&f2).unwrap();
+    assert_eq!((head["count"].as_u64(), head["uses"].as_u64(), head["s"].as_str()), (Some(3), Some(0), Some(creator.addr(p).as_str())), "{head}");
+    let kept = kept.as_array().unwrap().clone();
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    assert!(kept[0].get("extra").is_none() && kept[0]["psbt"] == o0.as_str() && kept[0]["price"] == 700_000_000u64, "{:?}", kept[0]);
+    assert!(kept[1].get("psbt").is_none() && kept[1].get("price").is_none(), "a psbt over the limit: the entry kept, no offer");
+    assert_eq!((kept[2]["id"].as_str(), kept[2]["kind"].as_str(), kept[2]["n"].as_str()), (Some(s2[3].0.as_str()), Some("crate"), Some("23")), "the first entry for an id");
+    for e in &kept {
+        assert!(e.as_object().unwrap().keys().all(|k| ["id", "kind", "tier", "n", "name", "info", "price", "psbt"].contains(&k.as_str())), "{e}");
+    }
+
+    // ---- a test series then the real one from the same file
+    ch.json(series(2, true, json!(f2), 1), &creator);
+    let i0 = ch.info(&s2[0].0);
+    assert_eq!((i0["series"].as_u64(), i0["test"].as_bool(), i0["mint"]["price"].as_u64()), (Some(2), Some(true), Some(700_000_000)), "{i0}");
+    assert!(ch.info(&s2[1].0)["mint"].is_null() && !ch.info(&s2[1].0).is_null(), "listed, with no offer");
+    assert!(ch.info(&s2[2].0).is_null(), "an invalid entry: left out");
+    ch.json(series(2, false, json!(f2), 2), &creator);
+    let i0 = ch.info(&s2[0].0);
+    assert_eq!((i0["series"].as_u64(), i0["test"].as_bool()), (Some(2), Some(false)), "{i0}");
+    assert_eq!(ch.kept(&f2).unwrap().0["uses"], 2);
+
+    // ---- the use cap: others' and mismatched names don't count; 4 uses do; a 5th is ignored
+    ch.json(json!({"p": "hdplay", "op": "minters", "tag": tag, "add": [minter.addr(p)]}), &creator);
+    let s3 = ch.pictures(&creator, 2, 3);
+    let (f3, _) = ch.json(file(3, &entries(&s3, "crate", 40)), &creator);
+    ch.json(series(3, false, json!(f3), 1), &minter);
+    ch.json(series(3, false, json!(f3), 2), &stranger);
+    ch.json(series(4, false, json!(f3), 3), &creator);
+    assert_eq!(ch.kept(&f3).unwrap().0["uses"], 0, "a minter's, a stranger's and another series' names don't use it");
+    for nonce in 4..7 {
+        ch.json(series(3, true, json!(f3), nonce), &creator);
+    }
+    assert_eq!(ch.kept(&f3).unwrap().0["uses"], 3);
+    ch.json(series(3, false, json!(f3), 7), &creator);
+    assert_eq!(ch.info(&s3[0].0)["test"], false, "the 4th use counts");
+    let s5 = ch.pictures(&creator, 2, 5);
+    let (f5, _) = ch.json(file(5, &entries(&s5, "crate", 50)), &creator);
+    for nonce in 1..5 {
+        ch.json(series(5, true, json!(f5), nonce), &creator);
+    }
+    ch.json(series(5, false, json!(f5), 5), &creator);
+    assert_eq!(ch.kept(&f5).unwrap().0["uses"], hd::FILE_USES);
+    assert_eq!(ch.info(&s5[0].0)["test"], true, "a 5th use is ignored: the series stays a test");
+    ch.undo();
+    ch.json(series(5, false, json!(f5), 6), &creator);
+    assert_eq!(ch.kept(&f5).unwrap().0["uses"], hd::FILE_USES, "undone with its block, and still at the cap");
+
+    // ---- over 10,000 entries: not kept; 10,000: kept
+    let many = |n: usize| (0..n).map(|i| json!({"id": format!("{:064x}i0", i + 1), "kind": "crate", "n": i})).collect::<Vec<_>>();
+    let (f_most, _) = ch.json(file(6, &many(hd::MOST_ITEMS)), &creator);
+    let (f_over, _) = ch.json(file(6, &many(hd::MOST_ITEMS + 1)), &creator);
+    assert_eq!(ch.kept(&f_most).unwrap().0["count"].as_u64(), Some(hd::MOST_ITEMS as u64));
+    assert!(ch.kept(&f_over).is_none(), "10,001 entries: not a listings file");
+    ch.json(series(6, false, json!(f_over), 1), &creator);
+    assert!(hd::game(&ch.db, p, tag).unwrap()["series"].as_array().unwrap().iter().all(|x| x["n"] != 6), "a series naming it counts for nothing");
+
+    // ---- over 8 MB: not kept; just under, with padding: kept, and the padding isn't
+    late.truncate(1);
+    let mut near = entries(&late, "crate", 60);
+    let base = signed_op(&file(7, &near), &creator).len();
+    near[0]["pad"] = json!("x".repeat(hd::FILE_MOST - base - 200));
+    let body = signed_op(&file(7, &near), &creator);
+    assert!(body.len() <= hd::FILE_MOST && body.len() > hd::FILE_MOST - 400, "{}", body.len());
+    let (f_near, _) = ch.inscribe("application/json", &body, &creator);
+    let (h, e) = ch.kept(&f_near).expect("8 MB less a little: kept");
+    assert!(h["count"] == 1 && e[0].get("pad").is_none() && e.to_string().len() < 300, "{e}");
+    near[0]["pad"] = json!("x".repeat(hd::FILE_MOST - base + 10));
+    let body = signed_op(&file(7, &near), &creator);
+    assert!(body.len() > hd::FILE_MOST);
+    let (f_big, _) = ch.inscribe("application/json", &body, &creator);
+    assert!(ch.kept(&f_big).is_none(), "over 8 MB: not kept");
+    // A body over the deploy limit that isn't a listings file: not read.
+    let mut big_deploy = deploy(json!(list), 9);
+    big_deploy["pad"] = json!("x".repeat(hd::BODY_MOST));
+    let (bd, _) = ch.json(big_deploy, &creator);
+    assert!(ch.kept(&bd).is_none() && ch.game(tag)["id"] == deploy_id.as_str());
+
+    // ---- as an arcade that starts late: the fill agrees, file by file and use by use
+    let before: Vec<_> = [&early, &early_big, &file_id, &f2, &f3, &f5, &f_most, &f_over, &f_near, &f_big].iter().map(|id| ch.kept(id)).collect();
+    let game_before = ch.game(tag);
+    let c = p.chain_no;
+    let pre = arcade_store::KeyBuf::new().u16(c).done();
+    ch.db.wstore(c).unwrap().write(|w| {
+        for t in hd::TABLES {
+            for (k, _) in w.scan_prefix(t, &pre)? {
+                w.del(t, &k)?;
+            }
+        }
+        Ok(())
+    }).unwrap();
+    let mut rounds = 0;
+    while !hd::fill(&ch.db, p, 7).unwrap() {
+        rounds += 1;
+        assert!(rounds < 1000);
+    }
+    let after: Vec<_> = [&early, &early_big, &file_id, &f2, &f3, &f5, &f_most, &f_over, &f_near, &f_big].iter().map(|id| ch.kept(id)).collect();
+    assert_eq!(before, after);
+    assert_eq!(game_before, ch.game(tag));
 }
