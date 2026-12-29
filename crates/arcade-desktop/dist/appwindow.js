@@ -779,6 +779,8 @@
       note.textContent = "It can read, change and remove files in the folder you pick, and nowhere else. You can take it away in Apps, Details.";
       const limits = document.createElement("p"); limits.className = "caution grey";
       limits.textContent = "Hidden files, and files that build or start programs, it can read but not change.";
+      const code = document.createElement("p"); code.className = "caution red"; code.hidden = true;
+      code.textContent = "Programs are built or kept in this folder. The app could change their code, and that runs when you next build or start them. Pick another folder unless this app is for that.";
       const crumbs = document.createElement("div"); crumbs.style.cssText = "display:flex;flex-wrap:wrap;gap:2px;margin:8px 0 4px;font-size:13px";
       const list = document.createElement("div");
       list.style.cssText = "max-height:240px;overflow:auto;border:1px solid #ddd;border-radius:8px;padding:4px";
@@ -788,8 +790,9 @@
       const yes = document.createElement("button"); yes.textContent = "Use this folder"; yes.className = "yes";
       let at = null;
       const done = (v) => { ov.remove(); resolve(v); };
-      no.onclick = () => done(null);
+      // As on every card: a click meant for the app picks no folder.
       const meant = guardYes(box, yes);
+      no.onclick = () => done(null);
       yes.onclick = () => { if (at && !at.is_root && meant()) done(at.path); };
       const link = (text, go) => {
         const b = document.createElement("button");
@@ -804,6 +807,7 @@
         try { b = await api("folder.browse", path ? { path } : {}); }
         catch (e) { err.textContent = String(e && e.message || e); return; }
         at = b;
+        code.hidden = !b.code;
         const parts = [];
         if ((b.roots || []).length > 1) for (const r of b.roots) parts.push(link(`[${r.name}]`, () => go(r.path)));
         (b.crumbs || []).forEach((c, i) => {
@@ -822,7 +826,7 @@
         yes.title = b.is_root ? "Pick a folder inside your home folder" : "";
       }
       row.append(no, yes);
-      box.append(h, p, note, limits, crumbs, list, err, row); ov.append(box); document.body.append(ov);
+      box.append(h, p, note, limits, crumbs, list, code, err, row); ov.append(box); document.body.append(ov);
       go("");
     });
   }

@@ -663,17 +663,13 @@ fn rt(node: &Node, peer: &str, ask: &Value) -> Result<Value, String> {
             if member.is_empty() {
                 return Err("member required: an address with its cred, or a guest (\"guest-\" + 8 hex)".into());
             }
-            // A cert says who a player is, not which client is theirs: a player here already is only their own client's
-            // (another link of it may take over), and this arcade's own player is nobody's.
+            // This arcade's own player is nobody's; a player here already is only their own client's (another link of it
+            // may take over: realtime::join_from).
             if crate::realtime::is_own_player(node, &member) {
                 return Err("that is this arcade's own player".into());
             }
-            let held = crate::realtime::sessions_of(&member);
-            if held.iter().any(|t| seats().get(t).is_none_or(|s| s.1 != peer)) {
-                return Err("that player is in a room here already, from somewhere else".into());
-            }
             let cred = Some(ask["cred"].clone()).filter(|c| !c.is_null());
-            let mut j = crate::realtime::join_as(node, &page, &s("game"), &s("room"), Some((member, cred)))?;
+            let mut j = crate::realtime::join_from(node, &page, &s("game"), &s("room"), Some((member, cred)), Some(peer))?;
             let tok = j["token"].as_str().unwrap_or("").to_string();
             if ask["fast"] == true {
                 crate::realtime::fast::want_fast(&tok);
@@ -872,6 +868,19 @@ mod tests {
         assert!(as_link(node, nb, pb, json!({"do": "rt.join", "page": "pg", "room": "elsewhere", "member": "guest-0000000a"})).unwrap_err().contains("from somewhere else"));
         let again = as_link(node, 900_003, pa, json!({"do": "rt.join", "page": "pg", "room": "elsewhere", "member": "guest-0000000a"})).unwrap();
         as_link(node, 900_003, pa, json!({"do": "rt.leave", "token": again["token"]})).unwrap();
+        // Nor does a window, page or program here share a seat a light link holds (another room is open to it); and the
+        // other way round.
+        let here = |room: &str, who: &str| crate::realtime::join_as(node, "pg", "demo.game", room, Some((who.into(), None)));
+        assert!(here("world-1", "guest-0000000a").unwrap_err().contains("from somewhere else"));
+        let other = here("elsewhere", "guest-0000000a").unwrap();
+        crate::realtime::leave(node, other["token"].as_str().unwrap()).unwrap();
+        let c = here("world-1", "guest-0000000c").unwrap();
+        assert!(as_link(node, na, pa, json!({"do": "rt.join", "page": "pg", "room": "elsewhere", "member": "guest-0000000c"})).unwrap_err().contains("from somewhere else"));
+        let c2 = here("world-1", "guest-0000000c").unwrap();
+        for j in [&c, &c2] {
+            crate::realtime::leave(node, j["token"].as_str().unwrap()).unwrap();
+        }
+        events_of(na, &ta);
         // Only a whole message from a seat of this link is free of the link's allowance.
         let say = |tok: &str| json!({"ask": {"do": "rt.send", "token": tok, "data": "x"}});
         let mut sliced = say(&ta);
@@ -904,6 +913,8 @@ mod tests {
         drop(Seats { node, n: nb });
         assert!(!has_seats(nb));
         assert!(events_of(na, &ta).iter().any(|e| e["type"] == "leave" && e["member"]["id"] == "guest-0000000b"), "a hears b leave");
+        let b = here("world-1", "guest-0000000b").expect("free again");
+        crate::realtime::leave(node, b["token"].as_str().unwrap()).unwrap();
         // At most MAX_SEATS_PER_LINK seats a link.
         for i in 1..MAX_SEATS_PER_LINK {
             as_link(node, na, pa, json!({"do": "rt.join", "page": "pg", "room": format!("more-{i}"), "member": "guest-0000000a"})).unwrap();

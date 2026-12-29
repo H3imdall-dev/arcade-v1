@@ -96,6 +96,8 @@ pub struct Syncer<'a> {
     /// The chain's height as a source told us, when our headers only run a little ahead of
     /// the blocks (sources that send headers with the blocks).
     pub known_top: std::cell::Cell<u32>,
+    /// [`Progress::held`] of the last [`Syncer::sync_blocks`], whoever it was with.
+    pub held: std::cell::Cell<Option<u32>>,
     /// The tip before the last reorg started: if the branch turns out invalid, it is the one
     /// to go back to when another valid branch has the same work (Core keeps the chain it
     /// had: the first seen wins a tie).
@@ -180,11 +182,24 @@ pub struct Progress {
     pub headers: u32,
     pub blocks: u32,
     pub disconnected: u32,
+    /// The blocks past this height carry almost none of the chain's usual work and wait (crate::cheaprun): no fault of
+    /// the source's.
+    pub held: Option<u32>,
 }
 
 impl<'a> Syncer<'a> {
     pub fn new(db: &'a ChainDb, params: &'static ChainParams) -> Self {
-        Syncer { db, params, path: Default::default(), defer_addresses: true, known_top: Default::default(), pre_reorg_tip: Default::default(), asert_last: Default::default(), asert_checked: Default::default() }
+        Syncer {
+            db,
+            params,
+            path: Default::default(),
+            defer_addresses: true,
+            known_top: Default::default(),
+            held: Default::default(),
+            pre_reorg_tip: Default::default(),
+            asert_last: Default::default(),
+            asert_checked: Default::default(),
+        }
     }
 
     fn c(&self) -> u16 {
@@ -425,6 +440,23 @@ impl<'a> Syncer<'a> {
         let mut prog = Progress::default();
         let (fork, path) = self.path_to_best()?;
         let tip = self.db.tip(c)?.expect("genesis connected first");
+        // The blocks this round takes, up to a run with almost none of the chain's usual work: that one waits a while.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let round = &path[..path.len().min(max as usize)];
+        let take = self.db.past_cheap_runs(self.params, fork, &path, round.len(), now)?;
+        self.held.set(None);
+        if take < round.len() {
+            // Nothing to connect, or (a reorganisation) not enough yet to outweigh the chain there is: it stays.
+            let lighter = |h: &Hash256| -> Result<bool> {
+                let (a, b) = (self.db.header(c, h)?, self.db.header(c, &tip.hash)?);
+                Ok(a.zip(b).is_none_or(|(a, b)| a.work <= b.work))
+            };
+            prog.held = Some(fork + take as u32);
+            self.held.set(prog.held);
+            if take == 0 || (fork < tip.height && lighter(&round[take - 1])?) {
+                return Ok(prog);
+            }
+        }
         if fork < tip.height {
             let depth = tip.height - fork;
             if depth > crate::db::UNDO_DEPTH {
@@ -454,7 +486,7 @@ impl<'a> Syncer<'a> {
         let best_h = top_of(fork + path.len() as u32, self.known_top.get(), old);
         let defer = self.defer_addresses && best_h.saturating_sub(tip.height) > DEFER_BEHIND;
         let addresses_live = !defer && self.db.addresses_on(c)?;
-        let path: Vec<_> = path.into_iter().take(max as usize).collect();
+        let path: Vec<_> = path.into_iter().take(take).collect();
         let mut height = fork;
         // Parsing and the per-block checks don't depend on each other: spread over the cores.
         // And the next batch is fetched and checked while this one is written (the database
@@ -915,6 +947,132 @@ mod tests {
         let sha = extend(&g, 0, n + 1, 0x0202, EASY, 2, Some(PowAlgo::Sha256d));
         sync(&s, &mut Src::new(&[&sha])).unwrap();
         assert_eq!(db.tip(p.chain_no).unwrap().unwrap().hash, sha.last().unwrap().hash());
+    }
+
+    /// `n` blocks a minute apart on `parent`, the last at `end`.
+    fn ending(parent: &Block, n: u32, end: u32, version: i32, bits: u32, tag: u32, algo: Option<PowAlgo>) -> Vec<Block> {
+        let mut v: Vec<Block> = Vec::new();
+        for i in 0..n {
+            let prev = v.last().unwrap_or(parent).hash();
+            v.push(block(prev, version, end - 60 * (n - 1 - i), bits, tag * 10_000 + i, algo));
+        }
+        v
+    }
+
+    /// Blocks with almost none of the chain's usual work wait, and a heavier branch is taken meanwhile. They go on once
+    /// one of the chain's usual blocks is on them (its miners were only away), or after a day (it lost its miners).
+    #[test]
+    fn light_blocks_wait_for_heavier_ones_or_a_day() {
+        use crate::cheaprun::{RUN, SPAN, WAIT};
+        let g = genesis();
+        let sha = Some(PowAlgo::Sha256d);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+        let n = SPAN + RUN + 10;
+        for (base, version, algo) in [(&DIGIBYTE_MAIN, 0x0402, None), (&WOJAKCOIN_MAIN, 1, sha)] {
+            let p = params(base, &g, |_| {});
+            let v_sha = if p.key == "dgb" { 0x0202 } else { 1 };
+            let made = 400;
+            let chain = |end: u32| {
+                let usual = ending(&g, n, end - 60 * made, v_sha, HARD, 1, sha);
+                let light = ending(usual.last().unwrap(), made, end, version, EASY, 2, algo);
+                (usual, light)
+            };
+
+            let (_d, db) = open();
+            let s = Syncer::new(&db, p);
+            let (usual, light) = chain(now - 60);
+            sync(&s, &mut Src::new(&[&[g.clone()], &usual])).unwrap();
+            assert_eq!(db.tip(p.chain_no).unwrap().unwrap().height, n, "{}: its own blocks are never held", p.name);
+            let mut src = Src::new(&[&light]);
+            sync(&s, &mut src).unwrap();
+            let tip = db.tip(p.chain_no).unwrap().unwrap().height;
+            assert!(tip > n && tip < n + RUN, "{}: held at {tip}, {} past the usual blocks", p.name, tip - n);
+            sync(&s, &mut src).unwrap();
+            let again = s.sync_blocks(&mut src, 500, 50).unwrap();
+            assert_eq!((again.held, s.held.get(), again.blocks), (Some(tip), Some(tip), 0), "{}", p.name);
+            // A heavier branch from where they began.
+            let heavier = ending(usual.last().unwrap(), 12, now, v_sha, HARD, 3, sha);
+            sync(&s, &mut Src::new(&[&heavier])).unwrap();
+            assert_eq!(db.tip(p.chain_no).unwrap().unwrap().hash, heavier[11].hash(), "{}: the heavier branch", p.name);
+            assert_eq!(s.held.get(), None);
+
+            // With one of the chain's usual blocks on them.
+            let (_d, db) = open();
+            let s = Syncer::new(&db, p);
+            let usual = ending(&g, n, now - 60 * 120, v_sha, HARD, 1, sha);
+            let mut away = ending(usual.last().unwrap(), 110, now - 60 * 5, version, EASY, 2, algo);
+            sync(&s, &mut Src::new(&[&[g.clone()], &usual, &away])).unwrap();
+            assert!(db.tip(p.chain_no).unwrap().unwrap().height < n + 110, "{}: held", p.name);
+            away.extend(ending(away.last().unwrap(), 1, now, v_sha, HARD, 4, sha));
+            sync(&s, &mut Src::new(&[&away])).unwrap();
+            assert_eq!(db.tip(p.chain_no).unwrap().unwrap().height, n + 111, "{}: goes on", p.name);
+
+            // After a day by this arcade's clock, an hour of it asking: all of them, and the next ones as they come.
+            let (_d, db) = open();
+            let s = Syncer::new(&db, p);
+            let (usual, light) = chain(now - 60 * 60);
+            let mut src = Src::new(&[&[g.clone()], &usual, &light]);
+            let height = || db.tip(p.chain_no).unwrap().unwrap().height;
+            sync(&s, &mut src).unwrap();
+            let held = height();
+            assert!(held < n + RUN, "{}", p.name);
+            db.age_held_runs(p.chain_no, WAIT + 1, false);
+            sync(&s, &mut src).unwrap();
+            assert_eq!(height(), held, "{}: just started", p.name);
+            db.age_held_runs(p.chain_no, crate::cheaprun::STEADY + 1, true);
+            sync(&s, &mut src).unwrap();
+            assert_eq!(height(), n + made, "{}: goes on", p.name);
+            sync(&s, &mut Src::new(&[&ending(light.last().unwrap(), 30, now, version, EASY, 5, algo)])).unwrap();
+            assert_eq!(height(), n + made + 30, "{}: and on", p.name);
+        }
+    }
+
+    /// An arcade that was off for two days: it goes by its own clock, not by the times in the blocks, and takes the
+    /// heaviest chain.
+    #[test]
+    fn an_arcade_that_was_off_takes_the_heaviest_chain() {
+        use crate::cheaprun::{RUN, SPAN};
+        let g = genesis();
+        let sha = Some(PowAlgo::Sha256d);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+        for (base, version, algo) in [(&DIGIBYTE_MAIN, 0x0402, None), (&WOJAKCOIN_MAIN, 1, sha)] {
+            let p = params(base, &g, |_| {});
+            let v_sha = if p.key == "dgb" { 0x0202 } else { 1 };
+            let (_d, db) = open();
+            let s = Syncer::new(&db, p);
+            let (n, off) = (SPAN + RUN + 10, now - 50 * 3600);
+            let usual = ending(&g, n, off, v_sha, HARD, 1, sha);
+            sync(&s, &mut Src::new(&[&[g.clone()], &usual])).unwrap();
+            let mut light: Vec<Block> = Vec::new();
+            for i in 0..400 {
+                let prev = light.last().unwrap_or(usual.last().unwrap()).hash();
+                light.push(block(prev, version, off + 1 + i, EASY, 20_000 + i, algo));
+            }
+            sync(&s, &mut Src::new(&[&light])).unwrap();
+            let tip = db.tip(p.chain_no).unwrap().unwrap().height;
+            assert!(tip < n + RUN, "{}: held at {tip}", p.name);
+            let heavier = ending(usual.last().unwrap(), 1500, now, v_sha, HARD, 3, sha);
+            sync(&s, &mut Src::new(&[&heavier])).unwrap();
+            assert_eq!(db.tip(p.chain_no).unwrap().unwrap().hash, heavier.last().unwrap().hash(), "{}: the heaviest", p.name);
+        }
+    }
+
+    /// History under a checkpoint is connected, whatever its blocks weigh.
+    #[test]
+    fn a_run_under_a_checkpoint_is_not_held() {
+        use crate::cheaprun::{RUN, SPAN};
+        let g = genesis();
+        let sha = Some(PowAlgo::Sha256d);
+        let usual = extend(&g, 0, SPAN + RUN + 10, 1, HARD, 1, sha);
+        let lost = extend(usual.last().unwrap(), usual.len() as u32, 400, 1, EASY, 2, sha);
+        let at = usual.len() as u32 + 300;
+        let hash: &'static str = Box::leak(lost[299].hash().to_hex().into_boxed_str());
+        let p = params(&WOJAKCOIN_MAIN, &g, |p| p.checkpoints = Box::leak(Box::new([(at, hash)])));
+        let (_d, db) = open();
+        let s = Syncer::new(&db, p);
+        sync(&s, &mut Src::new(&[&[g.clone()], &usual, &lost])).unwrap();
+        let tip = db.tip(p.chain_no).unwrap().unwrap().height;
+        assert!(tip >= at && tip < at + 100, "{tip}");
     }
 
     /// Harder than the test powLimit (EASY): about 256 hashes a block, work 256 against EASY's 2.

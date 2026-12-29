@@ -207,7 +207,8 @@ One folder on this computer that the person gives an app, to read and write insi
 until the person picks a folder. The page never learns the folder's path, only its name.
 - granted() → {granted, name}. ask(why) → {granted, name}: the app window shows "<app> asks for a folder to work in:
   <why>" with a folder browser (subfolders of the home folder; on Windows other drives too; no hidden folders, not the
-  home folder itself, not the arcade's own data folder), "Use this folder" and Cancel (rejects "Cancelled.").
+  home folder itself, not the arcade's own data folder), "Use this folder" and Cancel (rejects "Cancelled."). A folder
+  programs are built or kept in (a repository, a build file) can be picked, with a red line on the card.
 - list(path) → {path, entries: [{name, kind: file|dir|link, dir, size, modified}], more} (folders first, at most
   5,000). stat(path) → {exists, path, name, kind, dir, size, modified} ({exists: false, path} when missing).
 - read(path, {as: 'text'|'base64'}) → the data (text by default; a file that isn't UTF-8 rejects "not text: read it
@@ -218,7 +219,8 @@ until the person picks a folder. The page never learns the folder's path, only i
 - mkdir(path) → {path, made} (the folders above it too). remove(path) → {path, removed}: a file, or an empty folder.
 - Paths are relative to the folder ("" is the folder itself). Absolute paths, `..`, NUL, `:` and anything whose real
   place (symlinks followed; a new file's folder) is outside the folder are refused (400). No grant: 403 "no folder:
-  ...". Nothing can be run.
+  ...". Nothing can be run. Hidden files, build files (Makefile, package.json, ...) and kinds that start as programs or
+  packages when opened (exe, sh, py, lnk, iso, ...) can be read but not written: "path: an app can't change ...".
 - Routes (with the page's pass): GET /r/folder/granted, /r/folder/list?path=, /r/folder/stat?path=,
   /r/folder/read?path=&as=; POST /r/folder/write {path, data, as?}, /r/folder/mkdir {path}, /r/folder/remove {path}.
   The page's app is the app apps.launch opened it for.

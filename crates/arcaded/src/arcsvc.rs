@@ -433,6 +433,14 @@ impl Peer {
         self.wants = wants;
     }
 
+    /// The block it named is here now, whoever brought it: its height is known (`height_of`).
+    fn named_came(&mut self, height_of: impl Fn(&Hash256) -> Option<u64>, now: Instant) {
+        if let Some(h) = self.wants.and_then(|w| height_of(&w)) {
+            (self.wants, self.owes) = (None, None);
+            self.told_height = Some((h, now));
+        }
+    }
+
     /// Our ask of it ran out and brought nothing: remembered once for each block it names.
     fn brought_nothing(&mut self, now: Instant) {
         if self.wants.is_none() || self.undelivered == self.wants {
@@ -1239,13 +1247,15 @@ fn keeps_racing(parent: &Entry, ticket: &Ticket, tip: &Entry, wrote_on_parent: b
 
 /// What a block carries of `waiting` (§9): in group order; registration commits by their stamp's work, most first
 /// (when more wait than a block's places, filling them with junk gets dearer the longer it is kept up); then each
-/// kind no more than its limit and the whole no more than the storage section.
-fn pack(reg: &Registry, waiting: Vec<arcade_arc::block::Item>, height: u64) -> Vec<arcade_arc::block::Item> {
+/// kind no more than its limit and the whole no more than the storage section. Fraud proofs are written in the form
+/// arcades make them (crate::arcseg::not_as_made).
+fn pack(reg: &Registry, mut waiting: Vec<arcade_arc::block::Item>, height: u64) -> Vec<arcade_arc::block::Item> {
     use arcade_arc::block::{work_bits, Item};
     let work = |i: &Item| match i {
         Item::RegCommit(c) => reg.block_at(c.anchor).map_or(0, |(id, _)| work_bits(&c.stamp(&reg.catalog().net(), &id))),
         _ => 0,
     };
+    waiting.retain(|i| !crate::arcseg::not_as_made(reg.catalog(), i));
     order_and_cap(reg.fitting(&waiting, height), work)
 }
 
@@ -2653,9 +2663,7 @@ fn on_answer(node: &Node, svc: &Svc, link: &mut Link, f: &Frame) -> Result<(), L
         let st = svc.st.lock().unwrap();
         let mut peers = svc.peers.lock().unwrap();
         let p = peers.entry(link.peer_id.clone()).or_default();
-        if p.wants.is_some_and(|w| st.chain.entry(&w).is_some()) {
-            (p.wants, p.owes) = (None, None);
-        }
+        p.named_came(|w| st.chain.entry(w).map(|e| e.height), Instant::now());
         // The next ask goes on from the last block this answer brought, on whatever branch.
         let moved = reached.is_some_and(|r| p.reached != Some(r));
         if reached.is_some() {
@@ -2988,9 +2996,7 @@ pub fn tick(_node: &Node, link: &mut Link) -> Result<(), LinkError> {
         let st = svc.st.lock().unwrap();
         // The block it named may have come from another arcade since.
         if let Some(p) = svc.peers.lock().unwrap().get_mut(&link.peer_id) {
-            if p.wants.is_some_and(|w| st.chain.entry(&w).is_some()) {
-                (p.wants, p.owes) = (None, None);
-            }
+            p.named_came(|w| st.chain.entry(w).map(|e| e.height), Instant::now());
         }
         let t = st.chain.tip();
         (t.id, t.height, t.total_difficulty.to_string(), arcade_app::now().saturating_sub(t.time) < TIP_RECENT_SECS)
@@ -4777,6 +4783,119 @@ mod tests {
         }
     }
 
+    /// Fraud proofs as arcades make them (crate::arcfraud), of a coin told wrong and of a header told wrong: kept, and
+    /// written in this arcade's next block.
+    #[test]
+    fn fraud_proofs_as_arcades_make_them_are_kept_and_written() {
+        use crate::arcseg::{Fate, Judge};
+        use arcade_arc::block::{self, BadCoins, BadHeader, CatalogEntry, Item};
+        use arcade_arc::segment::{leaves_of, row_at, table, Rooter, Run, FAMILY_BLOCKS, FAMILY_COINS};
+        use arcade_chain::hash::{merkle_branch_root, sha256d};
+        // The source chains as this arcade follows them: Pepecoin testnet's block 40 as below; elsewhere other ids.
+        struct Sources(Hash256);
+        impl arcade_arc::registry::Sources for Sources {
+            fn tip(&self, _: &str) -> Option<u64> {
+                Some(100_000)
+            }
+            fn hash_at(&self, chain: &str, height: u64) -> Option<Hash256> {
+                Some(if (chain, height) == ("peptest", 40) { self.0 } else { Hash256([1; 32]) })
+            }
+        }
+        // Block 40 there: a coinbase and another transaction.
+        let coinbase = Tx {
+            version: 1,
+            time: None,
+            inputs: vec![TxIn { prevout: OutPoint { txid: Hash256::ZERO, vout: u32::MAX }, script_sig: vec![1, 40], sequence: u32::MAX, witness: Vec::new() }],
+            outputs: vec![TxOut { value: 5_000, script_pubkey: vec![0x51] }],
+            lock_time: 0,
+            txid: Hash256::ZERO,
+            raw: Vec::new(),
+            hogex: false,
+        };
+        let raw = coinbase.encode_legacy();
+        let txid = Tx::parse_with(&raw, &arcade_chain::params::by_key("peptest").unwrap().format).unwrap().txid;
+        let path = [Hash256([5; 32])];
+        let mut header = vec![0u8; 80];
+        header[36..68].copy_from_slice(&merkle_branch_root(txid, &path, 0).0);
+
+        // Listed segments: coins (block 4,000 spends that coinbase, told right and then with one coin too much), and blocks.
+        let coin = |value: u64| {
+            let mut b = txid.0.to_vec();
+            b.extend(0u32.to_le_bytes());
+            b.extend(value.to_le_bytes());
+            b.extend(40u32.to_le_bytes());
+            b.push(1);
+            b.extend(1u32.to_le_bytes());
+            b.push(0x51);
+            b
+        };
+        let spent = [2u32.to_le_bytes().to_vec(), coin(5_000), coin(5_001)].concat();
+        let coins: Vec<Vec<u8>> = (0..params::RANGE).map(|h| if h == 4_000 { spent.clone() } else { vec![0; 4] }).collect();
+        let blocks: Vec<Vec<u8>> = (0..params::RANGE).map(|h| [&h.to_le_bytes()[..], &[7; 82]].concat()).collect();
+        let signer = ed25519_dalek::SigningKey::from_bytes(&secret(2));
+        let segment = |chain: &str, family: u8, units: &[Vec<u8>]| {
+            let mut data = units.concat();
+            let units_bytes = data.len() as u64;
+            data.extend(table(&units.iter().map(|u| u.len() as u64).collect::<Vec<_>>()));
+            let mut root = Rooter::new();
+            root.push(&data);
+            let (root, bytes) = root.finish().unwrap();
+            let mut e = CatalogEntry { chain: chain.into(), family, first: 0, last: params::RANGE - 1, bytes, manifest: [0; 32], root, poster: vrf::public_key(&secret(2)), sig: [0; 64] };
+            e.sig = block::sign(&signer, &e.message(&NET));
+            // The runs of a proof about block `h`: its table row, and the `len` bytes at its start.
+            let runs = move |h: u64, len: u64| {
+                let run = |at: u64, len: u64| {
+                    let (first, n) = leaves_of(at, len);
+                    Run::of(&data, first, n).unwrap()
+                };
+                let row = run(row_at(units_bytes, 0, h), 8);
+                let start = row.row(row_at(units_bytes, 0, h)).unwrap();
+                (row, run(start, len))
+            };
+            (e, runs)
+        };
+        let (coins_entry, coins_runs) = segment("peptest", FAMILY_COINS, &coins);
+        let coins_seg = coins_entry.segment(&NET);
+        let bad_coins = |entry: u32, index: u64| {
+            let (row, record) = coins_runs(4_000, spent.len() as u64);
+            Item::BadCoins(Box::new(BadCoins { segment: coins_seg, height: 4_000, row, record, entry, at: 40, header: header.clone(), tx: raw.clone(), index, path: path.iter().map(|h| h.0).collect() }))
+        };
+        let mut entries = vec![Item::CatalogEntry(coins_entry)];
+        let mut bad_header = |chain: &str, heights: &[u64]| {
+            let (e, runs) = segment(chain, FAMILY_BLOCKS, &blocks);
+            let proofs: Vec<Item> = heights.iter().map(|&height| {
+                let (row, header) = runs(height, 80);
+                Item::BadHeader(Box::new(BadHeader { segment: e.segment(&NET), height, row, header }))
+            }).collect();
+            entries.push(Item::CatalogEntry(e));
+            proofs
+        };
+        let headers = bad_header("peptest", &[77]);
+
+        let new = || {
+            let s = Settings::parse(&NET, &settings()).unwrap();
+            let mut reg = Registry::new(&NET, &s.holders, 1).unwrap();
+            reg.set_sources(Arc::new(Sources(sha256d(&header))));
+            LocalChain::new(NET, &s.genesis, Clock::StandIn, reg, &[])
+        };
+        // `who`'s block on the tip with just these items, whatever this arcade would have written itself.
+        let block = |c: &LocalChain, who: u8, items: Vec<Item>| {
+            let t = c.ticket(&secret(who), None).unwrap();
+            let tpl = Template { items, ..template(c, &Pool::default(), &secret(who), &t) };
+            seal_template(&NET, &secret(who), &t, tpl, StandIn.prove(&t.challenge, t.steps), None, c.tip().time + params::BLOCK_SECONDS)
+        };
+        let mut ours = new();
+        assert!(matches!(ours.accept(block(&ours, 2, entries), LATE), Ok(Accepted::Tip { .. })));
+        assert!(ours.storage().catalog().get(&coins_seg).is_some(), "listed by two thirds of the weight");
+        let mut judge = Judge::new(ours.tip().id, 2, ours.storage());
+        for item in [bad_coins(1, 0), headers[0].clone()] {
+            assert_eq!(judge.fate(&NET, &item), Fate::Keep);
+            crate::arcseg::add(item.clone());
+            assert!(template(&ours, &Pool::default(), &secret(1), &ours.ticket(&secret(1), None).unwrap()).items.contains(&item));
+            crate::arcseg::forget(std::slice::from_ref(&item));
+        }
+    }
+
     #[test]
     fn a_block_carries_each_kind_up_to_its_limit_and_commits_with_most_work_first() {
         use arcade_arc::block::{Item, RegCommit, Verdict};
@@ -5079,6 +5198,23 @@ mod tests {
         p.undelivered = None;
         p.empty_names.clear();
         assert_eq!(behind(p), (true, true));
+    }
+
+    /// Once the block a peer named is here, its height is known, and this arcade goes by that.
+    #[test]
+    fn a_named_block_that_came_is_at_its_own_height() {
+        let now = Instant::now();
+        let named = Hash256([7; 32]);
+        let mut p = Peer { wants: Some(named), heard: true, seen: Some(now), told_height: Some((4_010, now)), owes: Some(now), ..Default::default() };
+        p.named_came(|_| None, now);
+        assert_eq!((p.wants, p.told_height), (Some(named), Some((4_010, now))), "not here yet");
+        p.named_came(|w| (*w == named).then_some(4_001), now);
+        assert_eq!((p.wants, p.owes, p.told_height), (None, None, Some((4_001, now))));
+        // The next one is judged by the same rule: nothing named, nothing changed.
+        p.named_came(|_| Some(9), now);
+        assert_eq!(p.told_height, Some((4_001, now)));
+        let peers = HashMap::from([("a".to_string(), p)]);
+        assert!(!holds_back(&peers, 4_001, false, now) && !peers_say_behind(&peers, 4_001, now));
     }
 
     /// Answers that never end, or that bring only what we have, don't put it off.
