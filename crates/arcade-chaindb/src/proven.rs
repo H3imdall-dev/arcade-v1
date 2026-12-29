@@ -180,7 +180,8 @@ impl MoneyDepth<'_> {
                 run.set(Ok(STAKE_RUN));
                 return STAKE_RUN;
             }
-            let ok = matches!(self.db.stake_row_at(c, tip - n), Ok(Some(r)) if r.mark == crate::stake::MARK_OK);
+            // A mined block (after the pause) counts like a checked staked one: its work and bits were checked.
+            let ok = matches!(self.db.stake_row_at(c, tip - n), Ok(Some(r)) if r.mark == crate::stake::MARK_OK || r.mark == crate::stake::MARK_MINED);
             if !ok {
                 run.set(Err(n));
                 return n;

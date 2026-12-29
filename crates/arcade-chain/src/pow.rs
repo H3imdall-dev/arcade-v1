@@ -28,9 +28,29 @@ pub enum PowRule {
     Single(PowAlgo),
     /// DigiByte: algorithm in the version's BLOCK_VERSION_ALGO bits (0x0F00).
     DigiByte,
-    /// Proof of work up to and including `last_pow_height`, proof of stake after (Kotia).
-    PowThenStake { algo: PowAlgo, last_pow_height: u32 },
+    /// Proof of work up to and including `last_pow_height`, proof of stake after (Kotia), and,
+    /// with `pow_again`, mined blocks again beside the staked ones from a set time on.
+    PowThenStake { algo: PowAlgo, last_pow_height: u32, pow_again: Option<PowAgain> },
 }
+
+/// Kotia 2.0.27's `nScryptReactivationTime` (pow.cpp IsScryptReactivationEnabled): after the last
+/// proof-of-work height a block may be mined again once the median time of the 11 blocks up to its
+/// parent has reached `mtp`. From then on a mined block has [`POW_AGAIN_BIT`] in its version and a
+/// staked one must not; before, the bit means nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowAgain {
+    /// The median time past a block's parent must have reached (Unix seconds).
+    pub mtp: u32,
+    /// The last mined block at or under the last proof-of-work height: its bits and time, and the
+    /// time of the mined block before it. The first two mined blocks after the pause retarget
+    /// from them (GetLastBlockIndex walks back past the staked stretch), and a node here may not
+    /// hold those blocks' bodies to tell which were mined.
+    pub last_mined: (u32, u32),
+    pub mined_before_time: u32,
+}
+
+/// SCRYPT_POW_VERSION_BIT (pow.h): `1 << 27`.
+pub const POW_AGAIN_BIT: i32 = 1 << 27;
 
 /// DigiByte BLOCK_VERSION_ALGO = 15 << 8 (primitives/block.h).
 pub const DGB_ALGO_MASK: i32 = 0x0F00;
@@ -41,8 +61,14 @@ impl PowRule {
     pub fn algo(self, version: i32, height: u32) -> Option<Option<PowAlgo>> {
         match self {
             PowRule::Single(a) => Some(Some(a)),
-            PowRule::PowThenStake { algo, last_pow_height } => {
-                Some((height <= last_pow_height).then_some(algo))
+            // After the pause only a header marked mined is hashed: a staked one carries no
+            // work. A marked one is only a candidate (the bit means nothing before mining
+            // starts again, and its body says which it is): crate::params::check_header hands
+            // one whose work misses to check_block_work, and the stake checks
+            // (arcade_chaindb::stake) settle the time and kind.
+            PowRule::PowThenStake { algo, last_pow_height, pow_again } => {
+                let mined = height <= last_pow_height || (pow_again.is_some() && version & POW_AGAIN_BIT != 0);
+                Some(mined.then_some(algo))
             }
             PowRule::DigiByte => match version & DGB_ALGO_MASK {
                 0x0000 => Some(Some(PowAlgo::Scrypt)),

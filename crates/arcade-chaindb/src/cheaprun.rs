@@ -297,7 +297,7 @@ mod tests {
     #[test]
     fn the_last_mined_blocks_before_staked_ones_do_not_wait() {
         let from = SPAN + RUN + 400;
-        let p = |last_pow_height| ChainParams { pow: PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height }, ..KOTIA_MAIN.clone() };
+        let p = |last_pow_height| ChainParams { pow: PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height, pow_again: None }, ..KOTIA_MAIN.clone() };
         let (_d, db) = open();
         let works: Vec<u64> = (0..from + 200).map(|i| if i < SPAN + RUN + 10 { 1 << 30 } else { 1 << 20 }).collect();
         let path = headers(&db, &KOTIA_MAIN, 0xb2, &works);

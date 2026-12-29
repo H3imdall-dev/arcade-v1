@@ -9,7 +9,7 @@ use crate::asert::{Anchor, Asert};
 use crate::format::Format;
 use crate::hash::Hash256;
 use crate::header::Header;
-use crate::pow::{meets_target, target_from_bits, try_pow_hash, work_from_bits, PowAlgo, PowRule, U256};
+use crate::pow::{meets_target, target_from_bits, try_pow_hash, work_from_bits, PowAgain, PowAlgo, PowRule, U256};
 
 /// Dogecoin 1.14's AuxPoW header rules, as Dogecoin, Pepecoin, Shibacoin, Luckycoin and Flopcoin
 /// Core apply them (CheckAuxPowProofOfWork and ContextualCheckBlockHeader):
@@ -249,11 +249,29 @@ impl ChainParams {
     /// So on a chain of such blocks (Kotia after its last PoW height) every block weighs the
     /// same and the longest chain wins; see sync's UNVERIFIED_REORG_DEPTH for the limit on how
     /// deep such a chain may take the tip back.
-    pub fn header_work(&self, bits: u32, check: PowCheck) -> U256 {
+    ///
+    /// That holds for the blocks mined there again ([`PowAgain`]) too: they count the minimum,
+    /// though their work is checked. Kotia weighs a block by its bits, and its staked blocks' bits
+    /// are some 100,000 times harder than its mined ones', so there a staked block outweighs
+    /// many mined ones. Counted by their bits here and staked ones at the minimum, one mined
+    /// block would outweigh 100,000 staked ones and hold this arcade on a branch the network
+    /// left; counted the same, a branch with fewer staked blocks wins here only while it is
+    /// longer, and the network's next blocks bring the tip back.
+    pub fn header_work(&self, bits: u32, check: PowCheck, height: u32) -> U256 {
         let claimed = work_from_bits(bits);
+        let after_pause = self.staked_from().is_some_and(|f| height >= f);
         match check {
-            PowCheck::Verified | PowCheck::AuxPow => claimed,
-            PowCheck::NotCheckable | PowCheck::NeedsBlock => claimed.min(self.min_work()),
+            PowCheck::Verified | PowCheck::AuxPow if !after_pause => claimed,
+            _ => claimed.min(self.min_work()),
+        }
+    }
+
+    /// Mined blocks again after the last proof-of-work height (Kotia from 2027-01-01): their rule,
+    /// if the chain has one.
+    pub fn pow_again(&self) -> Option<PowAgain> {
+        match self.pow {
+            PowRule::PowThenStake { pow_again, .. } => pow_again,
+            _ => None,
         }
     }
 
@@ -1259,7 +1277,14 @@ pub static KOTIA_MAIN: ChainParams = ChainParams {
     genesis: "000008e4586479cd9dc5832b262414a60f152381e371cf7940ffe9f5aa4b80a0",
     genesis_header: "01000000000000000000000000000000000000000000000000000000000000000000000013154d160a2cca0221b412d99a34545d9ab4c457c81b8d1c1ca526be311c70f0c0af8261ffff0f1e030f0000",
     format: Format::POS_TIMED,
-    pow: PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 1_000_000 },
+    // Mined blocks again from 2027-01-01 00:01 UTC (Kotia 2.0.27, chainparams.cpp
+    // nScryptReactivationTime). The last mined blocks before the pause: 999,999 (bits 1c044523)
+    // and 999,997 (checked on the chain, 2026-12-29).
+    pow: PowRule::PowThenStake {
+        algo: PowAlgo::Scrypt,
+        last_pow_height: 1_000_000,
+        pow_again: Some(PowAgain { mtp: 1_798_761_660, last_mined: (0x1c04_4523, 1_717_185_620), mined_before_time: 1_717_185_555 }),
+    },
     max_easier: false,
     pow_limit_bits: 0x1e0fffff,
     min_difficulty_blocks: false,
@@ -2242,7 +2267,7 @@ mod tests {
         q.pow = PowRule::Single(PowAlgo::Sha256d);
         assert_eq!(auxpow_parent_algo(&q, &h, 1), Some(PowAlgo::Sha256d));
         // Past Kotia-style proof of work there is no parent work to check.
-        q.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 10 };
+        q.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 10, pow_again: None };
         assert_eq!(auxpow_parent_algo(&q, &h, 10), Some(PowAlgo::Scrypt));
         assert_eq!(auxpow_parent_algo(&q, &h, 11), None);
     }
@@ -2368,6 +2393,29 @@ mod tests {
         assert!(!too_easy(&PEPECOIN_TEST, 0x1e0fffff, 0x1b0fffff), "testnet powLimit is fine");
     }
 
+    /// Kotia: mined again from 2027-01-01 00:01 UTC (2.0.27's nScryptReactivationTime). After the
+    /// pause only a header with the mined mark is hashed, and every block there weighs the same.
+    #[test]
+    fn kotia_mined_again_after_the_pause() {
+        use crate::pow::{work_from_bits, POW_AGAIN_BIT};
+        let p = &KOTIA_MAIN;
+        let a = p.pow_again().unwrap();
+        assert_eq!(a.mtp, 1_798_761_660);
+        assert_eq!(a.last_mined, (0x1c04_4523, 1_717_185_620));
+        assert_eq!(a.mined_before_time, 1_717_185_555);
+        assert_eq!(p.pow.algo(0x2000_0000, 1_000_000), Some(Some(PowAlgo::Scrypt)));
+        assert_eq!(p.pow.algo(0x2000_0000, 1_000_001), Some(None), "staked");
+        assert_eq!(p.pow.algo(0x2000_0000 | POW_AGAIN_BIT, 1_000_001), Some(Some(PowAlgo::Scrypt)), "marked mined: hashed");
+        let mut v24 = p.clone();
+        v24.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 1_000_000, pow_again: None };
+        assert_eq!(v24.pow.algo(0x2000_0000 | POW_AGAIN_BIT, 1_000_001), Some(None), "without the rule the bit means nothing");
+        // Weights: by the bits up to the pause, the minimum after it, checked or not.
+        let bits = 0x1c04_4523;
+        assert_eq!(p.header_work(bits, PowCheck::Verified, 1_000_000), work_from_bits(bits));
+        assert_eq!(p.header_work(bits, PowCheck::Verified, 1_000_001), p.min_work());
+        assert_eq!(p.header_work(bits, PowCheck::NotCheckable, 1_000_001), p.min_work());
+    }
+
     /// A header whose work isn't checked counts a powLimit block's work, whatever its bits
     /// claim; a checked one counts its bits (the real DigiByte sha256d fixture).
     #[test]
@@ -2375,16 +2423,16 @@ mod tests {
         use crate::pow::work_from_bits;
         let p = &DIGIBYTE_MAIN;
         let tiny = 0x0300_0001; // target 1: claims nearly 2^256 work
-        assert_eq!(p.header_work(tiny, PowCheck::NotCheckable), p.min_work());
-        assert_eq!(p.header_work(tiny, PowCheck::NeedsBlock), p.min_work());
-        assert_eq!(p.header_work(tiny, PowCheck::Verified), work_from_bits(tiny));
+        assert_eq!(p.header_work(tiny, PowCheck::NotCheckable, 0), p.min_work());
+        assert_eq!(p.header_work(tiny, PowCheck::NeedsBlock, 0), p.min_work());
+        assert_eq!(p.header_work(tiny, PowCheck::Verified, 0), work_from_bits(tiny));
         // Never more than the header claims.
-        assert_eq!(p.header_work(0x207fffff, PowCheck::NotCheckable), work_from_bits(0x207fffff));
+        assert_eq!(p.header_work(0x207fffff, PowCheck::NotCheckable, 0), work_from_bits(0x207fffff));
         let raw: [u8; 80] = hex::decode("02a2f925994a1c8add99de9e8c12e798e70a2fab949b5d7a171f45b8cfd859c686ef944bec972620b6fcd7d2ab8c9fce88664ba4f5dc0c0c157249c95e5dca0f3e04c3788cd1de6ac73704199684e683").unwrap().try_into().unwrap();
         let h = Header::parse(&raw);
         assert!(meets_target(&pow_hash(PowAlgo::Sha256d, &raw), h.bits));
-        assert_eq!(p.header_work(h.bits, PowCheck::Verified), work_from_bits(h.bits));
-        assert!(p.header_work(h.bits, PowCheck::Verified) > p.min_work());
+        assert_eq!(p.header_work(h.bits, PowCheck::Verified, 0), work_from_bits(h.bits));
+        assert!(p.header_work(h.bits, PowCheck::Verified, 0) > p.min_work());
         // A groestl header (not checked here) with the tiny bits passes as NotCheckable.
         let g = p.genesis_header().unwrap();
         let forged = Header { version: 0x0400 | 2, prev: p.block_id(&g), merkle_root: Hash256::ZERO, time: g.time + 15, bits: tiny, nonce: 0 };
