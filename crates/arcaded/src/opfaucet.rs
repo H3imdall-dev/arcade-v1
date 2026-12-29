@@ -13,6 +13,7 @@
 //!   day_cap   claims paid in all in a UTC day (100 unless set)
 //!   keep      what the wallet keeps for itself on that chain: no claim is paid below it
 //!   note      a short line shown with the offer
+//!   account   (kept by itself) the account in use when it was turned on: claims are paid from that one only
 //!
 //! **The offer** goes out in the arcade's signed hold (crate::shares::hold_frame), per chain: `fc: {a, e, u, l, n}`
 //! (amount, every, per_day, claims left today, note), so every arcade on the mesh can list it. It is only offered
@@ -70,6 +71,8 @@ pub struct Cfg {
     pub day_cap: u64,
     pub keep: u64,
     pub note: String,
+    /// The account that turned it on and pays; None in settings from before faucets named one.
+    pub account: Option<String>,
 }
 
 impl Cfg {
@@ -82,15 +85,31 @@ impl Cfg {
             day_cap: v["day_cap"].as_u64().filter(|n| (1..=DAY_CAP_MAX).contains(n)).unwrap_or(DAY_CAP),
             keep: v["keep"].as_u64().unwrap_or(0),
             note: v["note"].as_str().unwrap_or("").to_string(),
+            account: v["account"].as_str().map(str::to_string),
         }
     }
     fn json(&self) -> Value {
-        json!({"on": self.on, "amount": self.amount, "every": self.every, "per_day": self.per_day, "day_cap": self.day_cap, "keep": self.keep, "note": self.note})
+        json!({"on": self.on, "amount": self.amount, "every": self.every, "per_day": self.per_day, "day_cap": self.day_cap, "keep": self.keep, "note": self.note, "account": self.account})
     }
 }
 
 pub fn cfg(node: &Node, key: &str) -> Cfg {
     Cfg::of(&cfg_all(node).get(key).cloned().unwrap_or(json!({})))
+}
+
+/// Why faucet `c` pays nothing now though it is on: another account than its own is in use (None: it may pay). Settings
+/// from before faucets named their account are the only account's, and with several nobody can tell whose they are.
+fn not_its_account(node: &Node, c: &Cfg) -> Option<String> {
+    let of = match &c.account {
+        Some(id) => id.clone(),
+        None if crate::accountsvc::ids(node).is_empty() => String::new(),
+        None => return Some("it doesn't say which account pays its claims: use the account that should, and turn it on again".into()),
+    };
+    if of == node.app.active_account() {
+        return None;
+    }
+    let who = if of.is_empty() { "this arcade's own wallet".to_string() } else { format!("account {of}") };
+    Some(format!("its claims are paid by {who}, and another account is in use now: switch to that one, or turn the faucet off and on again to pay from this one"))
 }
 
 /// Main-network coins have a price: the window says so before one is offered.
@@ -153,6 +172,16 @@ pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
         c["note"] = json!(n);
     }
     if let Some(on) = req["on"].as_bool() {
+        let was = cfg(node, p.key);
+        if on && was.on && was.account.is_some() {
+            // Saved again from another account: that doesn't change who pays.
+            if let Some(why) = not_its_account(node, &was) {
+                return Err(format!("nothing was changed: {why}"));
+            }
+        }
+        if on {
+            c["account"] = json!(node.app.active_account());
+        }
         c["on"] = json!(on);
     }
     let parsed = Cfg::of(&c);
@@ -307,7 +336,7 @@ fn current(node: &Node, p: &ChainParams) -> Result<(), String> {
 fn spendable_cached(node: &Node, p: &ChainParams, fresh: bool) -> u64 {
     static C: Mutex<Option<std::collections::HashMap<String, (u64, u64)>>> = Mutex::new(None);
     let now = arcade_app::now();
-    let k = format!("{}:{}", node.id_hex(), p.key);
+    let k = format!("{}:{}:{}", node.id_hex(), p.key, node.app.active_account());
     if !fresh {
         if let Some((at, v)) = C.lock().unwrap().get_or_insert_with(Default::default).get(&k) {
             if *at + 30 > now {
@@ -350,12 +379,19 @@ pub fn answer(node: &Node, peer: &str, p: &'static ChainParams, addr: &str) -> R
     if !c.on || c.amount == 0 {
         return Err(format!("this arcade offers no {} faucet", p.name));
     }
+    if not_its_account(node, &c).is_some() {
+        return Err(format!("this arcade's {} faucet is paused", p.name));
+    }
     let tag = crate::handlegate::proven(peer).ok_or("faucet claims are for arcade users: the claiming arcade's operator needs a published @handle (claim yours in the Wallet)")?;
     // An address, not a @name: and one address in one form, whatever way it was written (the limit per address).
     let addr = Some(addr.trim()).filter(|a| a.len() <= 120).and_then(|a| arcade_ledger::address::script_for_address(p, a));
     let addr = &addr.and_then(|s| arcade_ledger::address::wallet_address_of(&s, p)).ok_or_else(|| format!("name the {} address to pay", p.name))?;
     current(node, p)?;
     let _one = PAYING.lock().unwrap_or_else(|e| e.into_inner());
+    // Again: the account in use may have changed while this claim waited for the one before it.
+    if not_its_account(node, &cfg(node, p.key)).is_some() {
+        return Err(format!("this arcade's {} faucet is paused", p.name));
+    }
     let now = arcade_app::now();
     let mut log = read_log(node, p.key);
     if let Err((why, next)) = may_claim(&c, &log, &tag, peer, addr, now) {
@@ -424,7 +460,7 @@ fn next_text(at: u64, now: u64) -> String {
 /// The `fc` part of this arcade's hold for chain `p`: its offer while it can pay one (None: no offer).
 pub fn hold_part(node: &Node, p: &ChainParams) -> Option<Value> {
     let c = cfg(node, p.key);
-    if !c.on || c.amount == 0 || current(node, p).is_err() || !node.app.has_wallet().unwrap_or(false) {
+    if !c.on || c.amount == 0 || not_its_account(node, &c).is_some() || current(node, p).is_err() || !node.app.has_wallet().unwrap_or(false) {
         return None;
     }
     let left = left_today(node, p, &c, arcade_app::now());
@@ -591,7 +627,7 @@ pub fn op(node: &Node, req: &Value) -> Result<Value, String> {
         let recent: Vec<Value> = log.iter().rev().take(20).map(|x| json!({"at": x.at, "tag": x.tag, "address": x.addr, "amount": x.amount, "txid": x.txid})).collect();
         rows.push(json!({
             "chain": p.key, "name": p.name, "unit": unit(p), "test": is_test(p), "settings": c.json(),
-            "ready": current(node, p).err().map_or(json!(true), |e| json!(e)),
+            "ready": not_its_account(node, &c).filter(|_| c.on).or_else(|| current(node, p).err()).map_or(json!(true), |e| json!(e)),
             "spendable": spendable_cached(node, p, false), "left_today": left_today(node, p, &c, now), "paid_today": today, "recent": recent,
             "offered": hold_part(node, p).is_some(),
         }));
@@ -609,6 +645,39 @@ mod tests {
 
     fn cfg_hourly() -> Cfg {
         Cfg::of(&json!({"on": true, "amount": 100}))
+    }
+
+    /// Claims are paid by the account that turned the faucet on: with another in use it pauses, and says why. Settings
+    /// from before that go on when there is one account, and wait to be turned on again when there are several.
+    #[test]
+    fn a_faucet_pays_from_the_account_that_turned_it_on() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        let app = &node.app;
+        app.create_wallet(None).unwrap();
+        let key = t.p.key;
+        let mut all = Map::new();
+        all.insert(key.into(), json!({"on": true, "amount": 100}));
+        save_cfg(node, &all).unwrap();
+        assert_eq!(not_its_account(node, &cfg(node, key)), None, "one account: its own");
+        app.set_active_account("b").unwrap();
+        app.create_wallet(Some("legal winner thank year wave sausage worth useful legal winner thank yellow")).unwrap();
+        app.set_active_account("").unwrap();
+        app.store.write(|w| w.put(arcade_app::META, b"accounts", json!([{"id": "b"}]).to_string().as_bytes())).unwrap();
+        assert!(not_its_account(node, &cfg(node, key)).unwrap().contains("turn it on again"));
+        let on = json!({"chain": key, "on": true, "amount": 100});
+        set(node, &on).unwrap();
+        assert_eq!(cfg(node, key).account.as_deref(), Some(""));
+        assert!(!answer(node, "peer", t.p, "x").unwrap_err().contains("paused"));
+        app.set_active_account("b").unwrap();
+        assert!(answer(node, "peer", t.p, "x").unwrap_err().contains("paused"));
+        assert!(op(node, &json!({"chain": key})).unwrap()["chains"][0]["ready"].as_str().unwrap().contains("this arcade's own wallet"));
+        // Saving it from there changes nothing; off and on again does.
+        assert!(set(node, &on).unwrap_err().contains("nothing was changed"));
+        assert_eq!(cfg(node, key).account.as_deref(), Some(""));
+        set(node, &json!({"chain": key, "on": false})).unwrap();
+        set(node, &on).unwrap();
+        assert_eq!((cfg(node, key).account.as_deref(), not_its_account(node, &cfg(node, key))), (Some("b"), None));
     }
 
     #[test]

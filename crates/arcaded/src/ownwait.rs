@@ -184,7 +184,8 @@ fn send_own_with(node: &Node, p: &'static ChainParams, tx: &Tx, first: bool) -> 
         Way::Arcade => send_arc(node, tx).map(|_| ()),
         Way::Lenders => {
             let sent = if first { crate::borrow::broadcast_tx_first(node, p, tx) } else { crate::borrow::broadcast_tx(node, p, tx) };
-            sent.map_err(|(why, _)| format!("the transaction was refused: {why}"))?;
+            // (Not "refused" when it may be out all the same.)
+            sent.map_err(|(why, _)| if crate::receipts::maybe_out(&why) { why } else { format!("the transaction was refused: {why}") })?;
             if home {
                 // Its coins stay spent here meanwhile; an installed home catching up also sends it to its own peers.
                 crate::claims::mark_spent(node, tx);

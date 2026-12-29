@@ -2308,6 +2308,8 @@ $("w-cancel").addEventListener("click", () => { pendingSend = null; $("w-confirm
 $("w-sendnow").addEventListener("click", async () => {
   if (!pendingSend) return;
   const b = $("w-sendnow"); b.disabled = true;
+  // One press or many: what is shown is signed once, and the first answer comes back again.
+  pendingSend.args.client_ref = pendingSend.args.client_ref || `ui-send-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   try {
     const r = await api(pendingSend.cmd, { ...pendingSend.args, send: true });
     $("w-confirm").hidden = true; pendingSend = null; $("w-to").value = ""; $("w-amt").value = "";
@@ -2316,8 +2318,9 @@ $("w-sendnow").addEventListener("click", async () => {
     msg($("w-send-msg"), r.id ? `Transfer note inscribed (${r.note_tx}); the tokens go once a block holds it.` : `Sent: ${r.txid}${r.fee != null && r.chain ? ` (fee ${coins(r.fee, r.chain)})` : ""}`, "ok");
     W.viewAt = 0; W.ddAt = 0; refreshWallet();
   } catch (e) {
-    // Not as shown any more: what was shown goes, so Send makes a new one to look at.
-    if (/nothing was sent\. Look at it again/.test(e.message)) { pendingSend = null; $("w-confirm").hidden = true; }
+    // Not as shown any more, signed already, or maybe out all the same: what was shown goes, so another press can't
+    // send it twice; Send makes a new one to look at.
+    if (/nothing was sent\. Look at it again|may have gone out|no lender took|already signed/i.test(e.message)) { pendingSend = null; $("w-confirm").hidden = true; W.viewAt = 0; refreshWallet(); }
     msg($("w-send-msg"), e.message, "bad");
   }
   finally { b.disabled = false; }

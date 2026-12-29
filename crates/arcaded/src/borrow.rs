@@ -2060,6 +2060,11 @@ pub fn unspent_coin(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<(Vec<
     Some((hex::decode(c["s"].as_str()?).ok()?, c["v"].as_u64()?))
 }
 
+/// What spent a borrowed coin of this wallet: the txid in the block that did, "ahead" when lenders only say it is gone.
+pub fn spent_by(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<String> {
+    coin_seen(node, p, op)?["sp"].as_str().map(str::to_string)
+}
+
 /// What stands behind the block of a coin here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backing {
@@ -2107,11 +2112,11 @@ fn backing_word(node: &Node, p: &ChainParams, spent: &[OutPoint]) -> Option<Valu
     has(Backing::OneWord).then(|| caution(Trust::Yellow, "Only one arcade vouches for an old coin this spends. If it isn't there, the send isn't taken and nothing is lost."))
 }
 
-/// [`spendable`] without the coins lenders disagree about, and how many those are.
-fn undisputed(node: &Node, p: &ChainParams, script: &[u8]) -> (Vec<Utxo>, usize) {
+/// [`spendable`] without the coins lenders disagree about (but for those to `keep`), and how many were left out.
+fn undisputed(node: &Node, p: &ChainParams, script: &[u8], keep: impl Fn(&OutPoint) -> bool) -> (Vec<Utxo>, usize) {
     let mut coins = spendable(node, p, script);
     let all = coins.len();
-    coins.retain(|u| !disputed(node, p, &u.outpoint));
+    coins.retain(|u| keep(&u.outpoint) || !disputed(node, p, &u.outpoint));
     let left_out = all - coins.len();
     (coins, left_out)
 }
@@ -2567,6 +2572,28 @@ pub(crate) fn push_for_test(p: &ChainParams, script: &[u8], raw: &[u8]) {
     let mut f = Frame::new(json!({"t": "cr", "op": "tx", "net": p.net}));
     f.blob = raw.to_vec();
     on_push("test", &f);
+}
+
+/// Tests: a confirmed coin of `script`, as a block read here leaves it.
+#[cfg(test)]
+pub(crate) fn put_coin_for_test(node: &Node, p: &ChainParams, op: &OutPoint, value: u64, script: &[u8]) {
+    let row = json!({"v": value, "s": hex::encode(script), "a": "", "h": 1, "cb": false, "sp": null});
+    node.app.store.write(|w| w.put(arcade_app::META, &k_c(p.key, op), row.to_string().as_bytes())).unwrap();
+}
+
+/// Tests: a coin of [`put_coin_for_test`] spent in a block by `by`.
+#[cfg(test)]
+pub(crate) fn spend_coin_for_test(node: &Node, p: &ChainParams, op: &OutPoint, by: &Hash256) {
+    let mut row = coin(node, p, op).unwrap();
+    row["sp"] = json!(by.to_hex());
+    node.app.store.write(|w| w.put(arcade_app::META, &k_c(p.key, op), row.to_string().as_bytes())).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn forget_waiting_for_test(p: &ChainParams, txid: &Hash256) {
+    if let Some(m) = ST.pool.lock().unwrap().get_mut(p.key) {
+        m.remove(txid);
+    }
 }
 
 /// Tests: a coin of this wallet's as kept here (its row).
@@ -3590,14 +3617,16 @@ pub fn send_picked(node: &Node, key: &str, to: &str, amount: u64, from: Option<&
         return Err(format!("{} is not borrowed here (installed chains send from the Wallet tab)", p.name));
     }
     let to_script = crate::coinsend::pay_script(p, to)?;
+    // The same payment tried before and maybe out: this one shares its coins, so only one can go through.
+    let tries = crate::payagain::before(node, p, &to_script, amount)?;
     // This wallet's own addresses, any kind (picked by `from`, else the slot with the most).
-    // (Coins lenders disagree about are left out, unless picked by hand.)
+    // (Coins lenders disagree about are left out, unless picked by hand or spent by such a try.)
     let left_out = std::cell::Cell::new(0);
     let usable = |sc: &[u8]| {
         if !picked.is_empty() {
             return spendable(node, p, sc);
         }
-        let (coins, n) = undisputed(node, p, sc);
+        let (coins, n) = undisputed(node, p, sc, |o| tries.spend(o));
         left_out.set(left_out.get() + n);
         coins
     };
@@ -3621,10 +3650,15 @@ pub fn send_picked(node: &Node, key: &str, to: &str, amount: u64, from: Option<&
     let coins = crate::ordsafe::keep_free(node, p, coins);
     let fp = crate::coinsend::fee_policy(p);
     let cc = arcade_wallet::tx::CoinControl { picked: picked.to_vec(), frozen: crate::coinctl::frozen(node, p) };
-    let tx = arcade_wallet::tx::build_send_controlled(p, &[(to_script.as_slice(), amount)], &keys, &coins, &cc, &change.1, fee_rate(node, p), fp.dust, arcade_app::now() as u32).map_err(|e| match left_out.get() {
+    let build = |cc: &arcade_wallet::tx::CoinControl| arcade_wallet::tx::build_send_controlled(p, &[(to_script.as_slice(), amount)], &keys, &coins, cc, &change.1, fee_rate(node, p), fp.dust, arcade_app::now() as u32).map_err(|e| match left_out.get() {
         0 => e,
         n => format!("{e} ({n} of this wallet's coins left out: the arcades {} is borrowed from disagree about them for now)", p.name),
-    })?;
+    });
+    let tx = if tries.is_empty() {
+        build(&cc)?
+    } else {
+        crate::payagain::build(&tries, &coins, &cc, build)?
+    };
     let ins: u64 = tx.inputs.iter().filter_map(|i| coins.iter().find(|c| c.outpoint == i.prevout).map(|c| c.value)).sum();
     let fee = ins.saturating_sub(tx.outputs.iter().map(|o| o.value).sum());
     crate::coinsend::as_quoted(p, to, fee)?;
@@ -3637,13 +3671,19 @@ pub fn send_picked(node: &Node, key: &str, to: &str, amount: u64, from: Option<&
     if !broadcast {
         return Ok(out);
     }
+    // Written down first: this arcade may stop before the answers are in.
+    crate::payagain::note(node, p, &tx, &to_script, amount);
     match broadcast_tx(node, p, &tx) {
         Ok(answers) => out["lenders"] = answers,
+        // In a block already (the same bytes went out before), and that block shows it: sent.
+        Err((_, answers)) if went_in(node, p, &tx.txid, &answers) => out["lenders"] = answers,
         Err((why, answers)) => {
+            crate::payagain::answered(node, p, &to_script, amount, &answers);
             out["lenders"] = answers;
             return Err(why);
         }
     }
+    crate::payagain::settled(node, p, &to_script, amount);
     let _ = node.app.event("borrow", &format!("sent {amount} on {} to {to} ({})", p.name, tx.txid.to_hex()));
     out["sent"] = json!(true);
     Ok(out)
@@ -3651,7 +3691,8 @@ pub fn send_picked(node: &Node, key: &str, to: &str, amount: u64, from: Option<&
 
 /// Send a signed transaction on a borrowed chain: to every lender in turn (sendrawtransaction) and the
 /// coin's P2P peers we know; kept as waiting here once a lender takes it. Ok(lender answers),
-/// or Err(why, lender answers) when no lender took it.
+/// or Err(why, lender answers) when no lender took it: `why` says when it may be out all the same
+/// (crate::receipts::maybe_out).
 pub fn broadcast_tx(node: &Node, p: &'static ChainParams, tx: &Tx) -> Result<Value, (String, Value)> {
     broadcast(node, p, tx, false)
 }
@@ -3664,12 +3705,32 @@ pub fn broadcast_tx_first(node: &Node, p: &'static ChainParams, tx: &Tx) -> Resu
     broadcast(node, p, tx, true)
 }
 
+/// Whether a lender's error says its node has the transaction waiting: as good as taken. (In a block is not waiting:
+/// the callers look at that answer themselves.)
+fn holds_waiting(e: &str) -> bool {
+    crate::receipts::already_held(e) && !says_mined(&json!(e))
+}
+
+/// Whether a send answered with "in a block already" is: the block says so, not the lender alone.
+fn went_in(node: &Node, p: &ChainParams, txid: &Hash256, answers: &Value) -> bool {
+    says_mined(answers) && checked_mined(node, p, txid)
+}
+
+/// What a send no lender took says; `unsure`: somebody was handed it and didn't say no (an answer that never came, the
+/// coin's own peers), so it may turn up all the same.
+fn none_took(answers: &Value, txid: &Hash256, unsure: bool) -> String {
+    let maybe = if unsure { format!(". It {} all the same ({}): look in this wallet's activity before you send it again", crate::receipts::MAYBE_OUT, txid.to_hex()) } else { String::new() };
+    format!("no lender took the transaction: {answers}{maybe}")
+}
+
 fn broadcast(node: &Node, p: &'static ChainParams, tx: &Tx, first: bool) -> Result<Value, (String, Value)> {
     // Signed here (a send of this arcade's own): its receipt before any network step (crate::receipts).
     crate::receipts::signed(node, p.key, &tx.txid);
     let hx = hex::encode(&tx.raw);
     let mut answers = Vec::new();
     let mut ok = false;
+    // Somebody was handed it and didn't say no.
+    let mut unsure = false;
     // Each lender once: dialed, or over its mesh link when its address fails lately or it
     // has none (a dial that times out would hold the send up for half a minute each).
     let mut all: Vec<String> = Vec::new();
@@ -3699,13 +3760,18 @@ fn broadcast(node: &Node, p: &'static ChainParams, tx: &Tx, first: bool) -> Resu
         match call(node, a, p, json!([["sendrawtransaction", [hx]]])) {
             Ok(v) => match r(&v[0]) {
                 Ok(t) => {
-                    ok |= t.as_str() == Some(tx.txid.to_hex().as_str());
+                    let taken = t.as_str() == Some(tx.txid.to_hex().as_str());
+                    ok |= taken;
+                    unsure |= !taken;
                     crate::receipts::outcome(&tx.txid.to_hex(), a, true, "");
                     answers.push(json!({"lender": a, "ok": true}));
                 }
                 Err(x) => {
                     // Already in that node's pool or chain: it holds it.
                     let held = crate::receipts::already_held(&x.to_string());
+                    ok |= holds_waiting(&x.to_string());
+                    // (Said to be in a block: not refused, whether or not that block shows it.)
+                    unsure |= held;
                     crate::receipts::outcome(&tx.txid.to_hex(), a, held, &x.to_string());
                     answers.push(json!({"lender": a, "error": x, "code": crate::receipts::refusal_code(&x.to_string())}));
                 }
@@ -3713,6 +3779,7 @@ fn broadcast(node: &Node, p: &'static ChainParams, tx: &Tx, first: bool) -> Resu
             Err(x) => {
                 crate::receipts::outcome(&tx.txid.to_hex(), a, false, &format!("unreachable: {x}"));
                 answers.push(json!({"lender": a, "error": x, "code": "unreachable"}));
+                unsure = true;
             }
         }
     }
@@ -3721,6 +3788,7 @@ fn broadcast(node: &Node, p: &'static ChainParams, tx: &Tx, first: bool) -> Resu
     }
     // The coin's own P2P peers, when other arcades told us some.
     let peers: Vec<String> = node.coin_peers.lock().unwrap().get(p.net).map(|s| s.iter().take(3).cloned().collect()).unwrap_or_default();
+    unsure |= !peers.is_empty();
     if !peers.is_empty() {
         let raw = tx.raw.clone();
         std::thread::spawn(move || {
@@ -3733,7 +3801,8 @@ fn broadcast(node: &Node, p: &'static ChainParams, tx: &Tx, first: bool) -> Resu
         });
     }
     if !ok {
-        return Err((format!("no lender took the transaction: {}", json!(answers)), json!(answers)));
+        let all = json!(answers);
+        return Err((none_took(&all, &tx.txid, unsure), all));
     }
     ST.pool.lock().unwrap().entry(p.key.to_string()).or_default().insert(tx.txid, (tx.raw.clone(), arcade_app::now()));
     not_only_pushed(p, &tx.txid);
@@ -4693,6 +4762,12 @@ pub fn spender_of(node: &Node, p: &'static ChainParams, op: &OutPoint) -> Result
     Err(format!("{}:{} is spent at the lenders, but no arcade keeping {} shows its spender in a block yet", op.txid.to_hex(), op.vout, p.name))
 }
 
+/// Whether no block spends `op`, as one lender says, what waits in its pool left out (None: no lender answers).
+pub fn unspent_in_blocks(node: &Node, p: &ChainParams, op: &OutPoint) -> Option<bool> {
+    let (_, a) = call_any(node, p, json!([["gettxout", [op.txid.to_hex(), op.vout, false]]])).ok()?;
+    r(a.first()?).ok().map(|v| !v.is_null())
+}
+
 /// Transactions other arcades name as spending `op`, each one read and really spending it, on any chain somebody lends:
 /// for a swap whose own copy of the chain is behind (crate::swaps). Not proof of anything in a block: only a secret that
 /// its hash shows to be right is taken from one.
@@ -4885,6 +4960,26 @@ fn scan_any(node: &Node, p: &'static ChainParams, addrs: &[String], keep_zero: b
 #[cfg(test)]
 mod tests {
     use super::ready_top;
+
+    /// A lender whose node already holds a send has it; one nobody answered for is not told as refused.
+    #[test]
+    fn a_send_somebody_was_handed_is_not_called_refused() {
+        for (e, waiting) in [("txn-already-in-mempool", true), ("already known", true), ("transaction already in block chain", false), ("bad-txns-inputs-missingorspent", false), ("txn-mempool-conflict", false)] {
+            assert_eq!(super::holds_waiting(e), waiting, "{e}");
+        }
+        let id = arcade_chain::Hash256([7; 32]);
+        let answers = serde_json::json!([{"lender": "a", "error": "timed out", "code": "unreachable"}]);
+        let unsure = super::none_took(&answers, &id, true);
+        assert!(crate::receipts::maybe_out(&unsure) && unsure.contains(&id.to_hex()), "{unsure}");
+        assert!(!crate::receipts::maybe_out(&super::none_took(&answers, &id, false)));
+        // "In a block already" is sent once a block shows it, not on a lender's word (nobody lends here).
+        let t = crate::sitesvc::tests::setup();
+        let p = crate::chains::find("shic").unwrap();
+        let said = serde_json::json!([{"lender": "a", "error": "transaction already in block chain", "code": "invalid"}]);
+        assert!(!super::went_in(&t.node, p, &id, &said));
+        super::note_mined(p, &id);
+        assert!(super::went_in(&t.node, p, &id, &said) && !super::went_in(&t.node, p, &id, &answers));
+    }
 
     #[test]
     fn money_rests_on_one_lender_only_when_let() {
@@ -5807,7 +5902,7 @@ mod tests {
             op
         };
         let (two, one, split) = (put(1, json!("hosts")), put(2, json!(null)), put(3, json!("split")));
-        let (coins, left_out) = super::undisputed(&t.node, p, &script);
+        let (coins, left_out) = super::undisputed(&t.node, p, &script, |_| false);
         let mut ops: Vec<OutPoint> = coins.iter().map(|u| u.outpoint).collect();
         ops.sort_by_key(|o| o.txid.0);
         assert_eq!((ops, left_out), (vec![two, one], 1));

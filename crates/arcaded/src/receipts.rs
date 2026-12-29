@@ -155,6 +155,15 @@ pub fn already_held(e: &str) -> bool {
         .any(|k| l.contains(k))
 }
 
+/// What an error says of a transaction nobody took but somebody was handed (an answer that never came, the coin's own
+/// peers): it can still turn up in a block.
+pub const MAYBE_OUT: &str = "may have gone out";
+
+/// Whether a send that ended in error `e` may be out all the same ([`MAYBE_OUT`]): never to be told as failed.
+pub fn maybe_out(e: &str) -> bool {
+    e.contains(MAYBE_OUT)
+}
+
 /// A stable code for why a peer (or this arcade's pool, or a coin node) refused a transaction.
 pub fn refusal_code(e: &str) -> &'static str {
     // A peer's own code first ("txr" frames come as "code: words").
@@ -221,6 +230,9 @@ fn replay(old: &Value, r: &str, running: bool) -> Result<Value, String> {
     let txids = old["txids"].clone();
     let first = txids[0].as_str().unwrap_or("").to_string();
     if let Some(e) = old["error"].as_str() {
+        if maybe_out(e) {
+            return Err(format!("client_ref {r} already signed {first}, and that send answered: {e}. tx.status client_ref={r} tells where it stands: send again, with a new client_ref, only once it is known not to have gone through."));
+        }
         return Err(format!("client_ref {r} already signed {first} (tx.status client_ref={r} tells where it stands), and that send answered: {e}. Use a new client_ref to send again."));
     }
     let mut v = old["answer"].clone();
@@ -445,7 +457,9 @@ pub fn status(node: &Node, req: &Value) -> Result<Value, String> {
         }
         Err(_) => {
             let age = rec.as_ref().and_then(|r| r["signed_at"].as_u64().or(r["at"].as_u64())).map(|t| arcade_app::now().saturating_sub(t));
-            let failed_here = rec.as_ref().is_some_and(|r| r["error"].is_string()) || !hard.is_empty();
+            // One that may be out all the same is not called failed: signed, and dropped once nothing shows it.
+            let maybe = rec.as_ref().is_some_and(|r| r["error"].as_str().is_some_and(maybe_out));
+            let failed_here = !maybe && (rec.as_ref().is_some_and(|r| r["error"].is_string()) || !hard.is_empty());
             out["state"] = json!(match age {
                 None => "unknown",
                 Some(_) if failed_here => "broadcast_failed",
@@ -714,5 +728,19 @@ mod milestone_tests {
         let mut v = json!({"state": "unknown"});
         with_milestones(&mut v);
         assert!(v["milestone"].is_null());
+    }
+
+    /// A send that ended in "may have gone out" is followed as signed, never as failed; a plain refusal is.
+    #[test]
+    fn a_send_maybe_out_is_not_failed() {
+        let t = crate::sitesvc::tests::setup();
+        let chain = t.node.params.key.to_string();
+        for (n, e, state) in [(1u8, format!("no lender took the transaction: []. It {MAYBE_OUT} all the same"), "signed"), (2, "the transaction was refused: dust".to_string(), "broadcast_failed")] {
+            let id = arcade_chain::Hash256([n; 32]).to_hex();
+            let r = format!("ref-{n}");
+            failed(&t.node, "wallet.send", &e, Some(&r), &[(chain.clone(), id.clone())]);
+            assert_eq!(status(&t.node, &json!({"chain": chain, "txid": id})).unwrap()["state"], state);
+            assert!(replay(&by_ref(&t.node, &r).unwrap(), &r, false).unwrap_err().contains("already signed"));
+        }
     }
 }

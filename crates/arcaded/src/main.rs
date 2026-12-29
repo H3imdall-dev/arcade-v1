@@ -97,6 +97,7 @@ mod opfaucet;
 mod http;
 mod importsvc;
 mod pathsvc;
+mod payagain;
 mod ledger;
 mod links;
 #[cfg(feature = "oldimport")]
@@ -117,6 +118,7 @@ mod meshview;
 mod mempoolshare;
 mod chainlimit;
 mod inscqueue;
+mod jobkey;
 mod doginals;
 mod msgsvc;
 mod namesites;
