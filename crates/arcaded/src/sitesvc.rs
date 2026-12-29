@@ -541,13 +541,14 @@ fn send_raw(node: &Node, req: &Value, checked: bool) -> R {
         let value = match node.chain.coin(p, &i.prevout).map_err(|e| e.to_string())? {
             Some(c) => c.value,
             // (A waiting reveal passed on unchecked counts too, as in mempoolshare::sort: a chain of reveals from a
-            // browser is taken at once, not one per block.)
+            // browser is taken at once, not one per block. Only with `checked`: without it nothing runs `sort`, and the
+            // child would be pooled without its parent.)
             None => pooled
                 .iter()
                 .find(|(_, t)| t.txid == i.prevout.txid)
                 .and_then(|(_, t)| t.outputs.get(i.prevout.vout as usize))
                 .map(|o| o.value)
-                .or_else(|| crate::mempoolshare::passed_tx(node, p, &i.prevout.txid).and_then(|t| t.outputs.get(i.prevout.vout as usize).map(|o| o.value)))
+                .or_else(|| checked.then(|| crate::mempoolshare::passed_tx(node, p, &i.prevout.txid)).flatten().and_then(|t| t.outputs.get(i.prevout.vout as usize).map(|o| o.value)))
                 .ok_or_else(|| format!("input {}:{} spends a coin this arcade doesn't know (spent, or never existed)", i.prevout.txid.to_hex(), i.prevout.vout))?,
         };
         ins += value;

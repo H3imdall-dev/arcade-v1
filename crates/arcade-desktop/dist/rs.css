@@ -194,7 +194,7 @@ html.rs #rs-start.rs-shown { display: block; overflow: auto; min-width: 0; min-h
 .rs-empty { color: var(--faint); font-size: 13px; text-align: left; }
 
 /* ---- menus, suggestions, toast ---- */
-.rs-pop { position: fixed; z-index: 80; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 14px 44px #000b; padding: 6px; min-width: 250px; max-height: calc(100vh - 110px); overflow: auto; }
+.rs-pop { position: fixed; z-index: 80; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 14px 44px #000b; padding: 6px; min-width: 250px; max-height: calc(100vh - 110px); max-height: calc(100dvh - 110px); overflow: auto; }
 .rs-pop button { display: flex; width: 100%; text-align: left; padding: 8px 12px; border-radius: 8px; gap: 10px; align-items: center; background: none; border: 0; color: var(--ink); font: inherit; font-size: 13px; cursor: pointer; }
 .rs-pop button:hover, .rs-pop button.sel { background: var(--panel-2); }
 .rs-pop button:disabled { opacity: .4; cursor: default; background: none; }
@@ -248,7 +248,7 @@ html.rs section#wallet.rs-drawer .wl-tabs button { padding: 8px 10px; white-spac
 /* The ARCADE ID window (a sign request) covers the frame and the wallet panel's bar, as it covers V1's header. (A class, set by app.js:
    an older Mac's webview has no :has().) */
 html.rs.aid-up body > main { z-index: 60; }
-/* A mark on ≡ (something new on a screen with no tab open) and on the Wallet button (a sign request waits). */
+/* A mark on the Arcade icon (something new on a screen with no tab open) and on the Wallet button (a sign request waits). */
 #rs-menubtn, #rs-wallet, #rs-logobtn { position: relative; }
 #rs-logobtn.mark::after, #rs-wallet.mark::after { content: ""; position: absolute; top: 3px; right: 3px; width: 8px; height: 8px; border-radius: 50%; background: var(--rs-red); }
 html.rs main > section.tab:focus, #rs-start:focus { outline: none; }

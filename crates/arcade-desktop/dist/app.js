@@ -2069,13 +2069,15 @@ async function aidSites() {
 // In the browser layout (rs.js) the wallet is a panel on the right that scrolls by itself, and WebKitGTK cuts a window
 // opened from inside it off at the panel's edge (in a full-screen window none of it showed, only the panel greyed).
 // There the window goes on the page itself, over everything. Clicking ARCADE ID opens it inside the panel instead,
-// under the balance, at the panel's width; a sign request (`asWindow`) always opens the window, so the site's name,
-// the total and Sign are in view together.
+// under the balance, at the panel's width; a sign request (`asWindow`) opens the window, so the site's name, the
+// total and Sign are in view together. (When ARCADE ID is already open in the panel, the request is added there, and
+// Review in its notice opens the window.)
 const aidRs = () => document.documentElement.classList.contains("rs");
 function aidInPane() { return aidRs() && $("wallet").classList.contains("rs-drawer") && !$("w-main").hidden; }
 function aidOpen(asWindow) {
   const m = $("aid-modal"), pane = !asWindow && aidInPane();
   $("aid-slot").append($("aid-panel")); $("aid-home-h").hidden = true;
+  if (!pane) document.dispatchEvent(new Event("arcade-id-window"));
   m.classList.toggle("aid-inpane", pane);
   if (pane) document.querySelector("#w-main .wl-hero").after(m);
   else if (aidRs()) document.body.append(m);

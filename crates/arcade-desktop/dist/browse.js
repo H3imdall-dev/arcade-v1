@@ -508,7 +508,7 @@
   // letters, in quotes or behind a label too; an id, a hash and a bech32 address are none). Never looked up anywhere.
   const secret = (q) => /\S[\s,;]+\S+[\s,;]+\S/.test(q) || /0x[0-9a-f]{64}/i.test(q)
     || (/[1-9A-HJ-NP-Za-km-z]{51,}/.test(q) && !/^([a-z0-9_-]+[:/])?([0-9a-f]{64}(i\d+)?|[a-z]{2,10}1[a-z0-9]{38,90})$/.test(q) && !/^[0-9a-f]{64}(i\d+)?$/i.test(q) && !/\.[a-z]/i.test(q));
-  const unasked = (view) => view.replaceChildren(note("That isn't an address here, and nobody was asked about it. The guide in ☰ lists what you can type; the Explorer searches by words."));
+  const unasked = (view) => view.replaceChildren(note("That isn't an address here, and nobody was asked about it. The guide in the menu lists what you can type; the Explorer searches by words."));
   // ---------- what the Arcade Browser's Web3 bar takes ----------
   // Every chain this arcade keeps or borrows (chains.list), for chain/what and for asking each chain at once.
   // Read again after a minute (a chain may have been installed), waited on for 4 s at most; a failed read isn't kept.
@@ -598,7 +598,7 @@
     view.replaceChildren(loader(addr, `Looking it up…`));
     let r;
     try { r = await api("explorer.search", Object.assign({ q }, k ? { chain: k } : {})); }
-    catch (e) { if (!stale()) view.replaceChildren(note(`"${q}" isn't something this arcade can find: ${e.message || e}. The guide in ☰ lists what you can type.`)); return; }
+    catch (e) { if (!stale()) view.replaceChildren(note(`"${q}" isn't something this arcade can find: ${e.message || e}. The guide in the menu lists what you can type.`)); return; }
     if (stale()) return;
     // One answer is shown in place (no second step in Back); a pick from several is a step of its own.
     const open = (kind, id, c) => kind === "inscription" ? go(IID.test(id) ? id : `${c || k || ""}:${id}`.replace(/^:/, ""))

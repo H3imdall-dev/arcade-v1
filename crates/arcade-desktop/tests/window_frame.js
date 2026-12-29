@@ -39,12 +39,14 @@ const BACK = [{ shiftKey: true }, { shiftKey: true, key: "Unidentified" }];
     const el = (id) => ({ id, hidden: true, classList: classes(...(id === "wallet" && layout === "rs" ? ["rs-drawer"] : [])), append() {}, prepend: () => at.push(id), after: () => at.push("panel"), scrollIntoView() {} });
     const els = {}, $ = (id) => (els[id] ||= el(id)), root = { classList: classes(...(layout === "rs" ? ["rs"] : [])) };
     $("w-main").hidden = false;
-    const box = { $, document: { documentElement: root, body: { append: () => at.push("body") }, querySelector: () => ({ after: () => at.push("panel") }) },
+    let told = 0;
+    const box = { $, Event: class { constructor(type) { this.type = type; } }, document: { documentElement: root, dispatchEvent: (e) => { told += e.type === "arcade-id-window" ? 1 : 0; }, body: { append: () => at.push("body") }, querySelector: () => ({ after: () => at.push("panel") }) },
       aidSites() {}, aidCamStop() {}, aidScreenStop() {} };
     vm.runInNewContext(code, box);
     box.o(asWindow);
     assert.deepStrictEqual([at, !$("aid-modal").hidden, root.classList.contains("aid-up"), $("aid-home-h").hidden], [[where], true, up, true], layout + " " + asWindow);
     assert.strictEqual($("aid-modal").classList.contains("aid-inpane"), where === "panel");
+    assert.strictEqual(told, where === "panel" ? 0 : 1, "an open menu is closed when the window opens");
     assert.strictEqual(box.w(), where === "panel", "a sign request takes it out of the panel");
     box.c(); assert($("aid-modal").hidden && !root.classList.contains("aid-up") && !$("aid-home-h").hidden);
   }

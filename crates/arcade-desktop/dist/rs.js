@@ -498,10 +498,13 @@
   }
 
   // ---------- menus ----------
-  let popEl = null;
-  function closePop() { popEl?.remove(); popEl = null; }
+  let popEl = null, popAt = null;
+  function closePop() { popEl?.remove(); popEl = null; popAt = null; }
   function pop(anchor, items, left) {
+    // (A second click on the button that opened it closes it.)
+    if (popEl && popAt === anchor) return closePop();
     closePop();
+    popAt = anchor;
     popEl = el("div", { class: "rs-pop" }, items);
     document.body.append(popEl);
     const r = anchor.getBoundingClientRect();
@@ -509,6 +512,8 @@
     popEl.style.left = Math.max(8, Math.min(innerWidth - w - 8, left ? r.left : r.right - w)) + "px";
     popEl.style.top = r.bottom + 6 + "px";
   }
+  // ARCADE ID's window opened (app.js aidOpen): no menu stays over what is to be signed.
+  document.addEventListener("arcade-id-window", closePop);
   document.addEventListener("pointerdown", (e) => { if (popEl && !popEl.contains(e.target) && !e.target.closest?.("#rs-menubtn,#rs-splitbtn,#rs-logobtn,.rs-tab")) closePop(); }, true);
   const mi = (ic, label, fn, extra = {}) => el("button", { disabled: extra.disabled, class: extra.cls, onclick: () => { closePop(); fn(); } }, el("span", { class: "rs-ic" }, ic), label, extra.kbd ? el("kbd", {}, extra.kbd) : null, extra.ck ? el("span", { class: "ck" }, "✓") : null);
   // The Arcade icon (top left) lists the screens: each opens in a tab to its right, like a start menu.
