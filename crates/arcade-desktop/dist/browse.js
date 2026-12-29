@@ -753,7 +753,7 @@
     let loads = 0;
     firstLoad(f);
     f.addEventListener("load", () => {
-      if (!f.isConnected) return;
+      if (!f.isConnected || f.hidden) return;   // (hidden: the blank page it closes with, common.js closeFrame)
       loadedAt = Date.now();
       if (loading === f) { usedYet(); loading = null; }
       if (++loads > 1) unnamed();

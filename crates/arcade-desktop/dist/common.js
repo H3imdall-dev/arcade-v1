@@ -656,7 +656,7 @@ window.addEventListener("DOMContentLoaded", () => scanBoxes(document.body));
 
 // Boxes for something private, and the frames (2026-12-27). Every frame in these windows is somebody else's page: a site,
 // an inscription, an app. While a box for recovery words, a private key or a password is in sight or in use, no frame is
-// in the document (put away, not only hidden). Each comes back (loaded again) where it was, once none is and its place is
+// in the document (put away, not only hidden; one with saves first closes, hidden and inert, see closeFrame). Each comes back (loaded again) where it was, once none is and its place is
 // in sight.
 // Private: every password box, and whatever is marked data-private (webui.rs checks that such boxes are).
 const PRIVATE_SEL = 'input[type="password"], [data-private]';
@@ -664,17 +664,52 @@ const framesAway = new Map();   // the note in its place -> the frame
 const privateSeen = new Set(), notesSeen = new Set();
 const isPrivate = (e) => !!(e && e.closest && e.closest(PRIVATE_SEL));
 const privateNow = () => isPrivate(document.activeElement) || [...privateSeen].some((e) => e.isConnected && e.matches(PRIVATE_SEL));
+const framesClosing = new Set();
 function putFramesAway() {
   for (const f of document.querySelectorAll("iframe")) {
+    if (framesClosing.has(f)) continue;
     const note = document.createElement("div");
     note.className = "frame-away";
     note.textContent = "Put away while this window has a box for something private. The page loads again after.";
+    if (/[?&]saves=/.test(f.getAttribute("src") || "")) { closeFrame(f, note); continue; }
     framesAway.set(note, f);
     f.replaceWith(note);
     f.dispatchEvent(new Event("frame:away"));
     boxSight.observe(note);
   }
 }
+// A page that saves (browse.js) may do so only as it closes, and one taken away isn't heard: it is hidden and takes no
+// input from now on, a blank page takes its place (as closeSite does), and its last words are waited for, 400 ms at most.
+// Nothing can be typed into a private box until it is gone (the last listener below).
+function closeFrame(f, note) {
+  framesClosing.add(f);
+  f.before(note);
+  f.hidden = true; f.inert = true;
+  f.style.setProperty("display", "none", "important");
+  f.blur();
+  f.dispatchEvent(new Event("frame:away"));
+  let done = false;
+  const gone = () => {
+    if (done) return;
+    done = true;
+    f.remove();
+    f.hidden = false; f.inert = false;
+    f.style.removeProperty("display");
+    framesClosing.delete(f);
+    if (!note.isConnected) return;   // its place went to something else meanwhile
+    framesAway.set(note, f);
+    boxSight.observe(note);
+    if (!privateNow()) framesBack();
+  };
+  f.addEventListener("load", () => setTimeout(gone, 80), { once: true });
+  setTimeout(gone, 400);
+  try { f.contentWindow.location.replace("about:blank"); } catch { gone(); }
+}
+// From a page that is closing only what it saves is heard: it asks for nothing any more.
+window.addEventListener("message", (e) => {
+  if (e.data && e.data.arcade === "saves") return;
+  for (const f of framesClosing) if (e.source && e.source === f.contentWindow) { e.stopImmediatePropagation(); return; }
+}, true);
 let framesTimer = 0;
 function framesBack() {
   clearTimeout(framesTimer);

@@ -6,8 +6,8 @@
 //! on with their next block). Its header is kept, and a heavier branch is taken the moment one is there.
 //!
 //! A chain that really lost that much of its miners' work goes on after a day: [`WAIT`] seconds after this arcade first
-//! held the run, by its own clock (kept across restarts, STATE "cheap_runs"), and once it was asking for blocks for
-//! [`STEADY`] seconds of them since it started. Then the run is connected, and from there on its blocks are measured
+//! held the run, by its own clock, and once it was asking for blocks for [`STEADY`] seconds of them, in all the times it
+//! was open (both kept across restarts, STATE "cheap_runs"). Then the run is connected, and from there on its blocks are measured
 //! against its own. History waits only if the chain never came back from such a loss, and not under a checkpoint its
 //! headers reach.
 //!
@@ -27,8 +27,10 @@ use std::sync::Mutex;
 pub const RUN: u32 = crate::sync::UNVERIFIED_REORG_DEPTH - 10;
 /// The blocks before them they are compared with.
 pub const SPAN: u32 = 1000;
-/// A run carrying less than 1/SHARE of what the blocks before it did is held. (On DigiByte, 90 blocks that happen to be
-/// without one of its heaviest algorithm still carry 1/80 and aren't.)
+/// A run carrying less than 1/SHARE of what the blocks before it did is held. (On DigiByte sha256d carries nearly all the
+/// work counted here: over 2,400 blocks of December 2026, 90 in a row without one would have carried between 1/40 and 1/119
+/// of the usual. So a run that long without one, some 22 minutes, may be held, until its next sha256d block. The longest
+/// among those blocks was 38.)
 pub const SHARE: u64 = 100;
 /// How long a run is held (seconds since it was first held here), and how much of that this process was asking for
 /// blocks: the time between two looks at the run, each counted up to LOOK (a computer asleep asks nobody).
@@ -39,40 +41,53 @@ const LOOK: u64 = 300;
 const OWN_SPAN: u32 = 10;
 /// Runs remembered for a chain: past that the one held longest ago goes.
 const RUNS: usize = 16;
-/// STATE: the runs held on a chain: per run the first block held, when that was (u64 BE), and 1 once it was let go.
+/// STATE: the runs held on a chain: per run the first block held, when that was (u64 BE), 1 once it was let
+/// go, and for how many seconds blocks were asked for meanwhile (u32 BE).
 const HELD: &str = "cheap_runs";
 
 const _: () = assert!(RUN < crate::db::UNDO_DEPTH && RUN < crate::sync::UNVERIFIED_REORG_DEPTH);
 
-/// A run held here: its first block, since when, and whether it was let go.
+/// Bytes of one of them.
+const HELD_BYTES: usize = 45;
+
+/// A run held here: its first block, since when, whether it was let go, and the seconds blocks were asked for meanwhile, as
+/// last written ([`SEEN`] has them to the last look).
 #[derive(Clone, Copy, PartialEq)]
 struct Held {
     first: Hash256,
     since: u64,
     gone: bool,
+    asked: u32,
 }
 
-/// The runs held by this process (chain, first block): when each was last looked at, and for how long it was in all.
+/// The runs held by this process (chain, first block): when each was last looked at, and for how long it was in all, the
+/// times before this process included.
 static SEEN: Mutex<BTreeMap<(u16, [u8; 32]), (u64, u64)>> = Mutex::new(BTreeMap::new());
 
 impl ChainDb {
     fn held_runs(&self, c: u16) -> Result<Vec<Held>> {
         let v = self.store(c).read(|r| r.get(STATE, &k_state(c, HELD)))?.unwrap_or_default();
-        Ok(v.chunks_exact(41)
-            .map(|x| Held { first: Hash256(x[..32].try_into().unwrap()), since: u64::from_be_bytes(x[32..40].try_into().unwrap()), gone: x[40] == 1 })
+        Ok(v.chunks_exact(HELD_BYTES)
+            .map(|x| Held {
+                first: Hash256(x[..32].try_into().unwrap()),
+                since: u64::from_be_bytes(x[32..40].try_into().unwrap()),
+                gone: x[40] == 1,
+                asked: u32::from_be_bytes(x[41..].try_into().unwrap()),
+            })
             .collect())
     }
 
     fn put_held_runs(&self, c: u16, runs: &[Held]) -> Result<()> {
-        let v: Vec<u8> = runs.iter().flat_map(|h| [&h.first.0[..], &h.since.to_be_bytes(), &[h.gone as u8]].concat()).collect();
+        let v: Vec<u8> = runs.iter().flat_map(|h| [&h.first.0[..], &h.since.to_be_bytes(), &[h.gone as u8], &h.asked.to_be_bytes()].concat()).collect();
         self.wstore(c)?.write(|w| w.put(STATE, &k_state(c, HELD), &v))
     }
 
     /// Whether the run whose first block is `first` was held long enough at `now`; noted either way.
     fn waited_out(&self, c: u16, runs: &mut Vec<Held>, first: Hash256, now: u64) -> Result<bool> {
+        let asked = runs.iter().find(|h| h.first == first).map_or(0, |h| h.asked as u64);
         let seen = {
             let mut m = SEEN.lock().unwrap();
-            let s = m.entry((c, first.0)).or_insert((now, 0));
+            let s = m.entry((c, first.0)).or_insert((now, asked));
             *s = (now, s.1 + now.saturating_sub(s.0).min(LOOK));
             s.1
         };
@@ -85,7 +100,7 @@ impl ChainDb {
                         if runs.len() >= RUNS {
                             runs.remove(0);
                         }
-                        runs.push(Held { first, since: now, gone: false });
+                        runs.push(Held { first, since: now, gone: false, asked: seen as u32 });
                     }
                 }
                 self.put_held_runs(c, runs)?;
@@ -93,6 +108,11 @@ impl ChainDb {
             }
         };
         if now - runs[at].since < WAIT || seen < STEADY {
+            // (Written every few minutes, not at every look.)
+            if seen >= runs[at].asked as u64 + LOOK {
+                runs[at].asked = seen.min(u32::MAX as u64) as u32;
+                self.put_held_runs(c, runs)?;
+            }
             return Ok(false);
         }
         runs[at].gone = true;
@@ -245,6 +265,32 @@ mod tests {
             assert_eq!(take(woke + 60 * s), first, "{s} minutes after");
         }
         assert_eq!(take(woke + 60 * 45), path.len(), "an hour in all");
+    }
+
+    /// An arcade never open for an hour at a time: the times it asked for blocks add up over its starts.
+    #[test]
+    fn the_hour_of_asking_adds_up_over_restarts() {
+        let p = &WOJAKCOIN_MAIN;
+        let (_d, db) = open();
+        let works: Vec<u64> = (0..SPAN + RUN + 200).map(|i| if i < SPAN + RUN + 10 { 1 << 40 } else { 1 << 14 }).collect();
+        let path = headers(&db, p, 0xc3, &works);
+        let first = db.past_cheap_runs(p, 0, &path, path.len(), NOW).unwrap();
+        assert!(first < path.len());
+        // Open for twenty minutes each evening.
+        let mut evenings = 0;
+        let mut took = first;
+        while took == first {
+            evenings += 1;
+            assert!(evenings < 10, "it never goes on");
+            SEEN.lock().unwrap().remove(&(p.chain_no, path[first].0));
+            for s in 0..=20 {
+                took = db.past_cheap_runs(p, 0, &path, path.len(), NOW + evenings * 86_400 + 60 * s).unwrap();
+                if took != first {
+                    break;
+                }
+            }
+        }
+        assert_eq!((took, evenings), (path.len(), 3));
     }
 
     /// A chain that goes over from mined blocks to staked ones, with few mined ones at the end, doesn't wait there.

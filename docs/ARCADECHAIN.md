@@ -818,7 +818,8 @@ Whoever holds the data can answer, which leaves the listing as it was and takes 
 asked; and nothing here compares the leaves an answer shows with this arcade's own yet.)
 The watch gives each holder a time limit for all its answers about one listing (2 minutes, and 3 s for each page of leaf
 hashes), and takes whole pages only; a holder past it is left out of the watch for an hour, twice as long each time
-after, a day at most.
+after, a day at most. The leaf hashes it sent by then are kept in memory, and the next look at that listing goes on from
+there; meanwhile `arc.unserved` lists it, of any family, as one whose holder is too slow.
 
 **Serving checks that can reach the owner (2026-11-14):** on the restarted testnet every check ever made said "not
 served": the checker only dialed the address the owner offers its chain at, and most owners sit behind a NAT (one offers its

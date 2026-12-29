@@ -1417,6 +1417,29 @@ mod tests {
         assert!(v == [id(1), id(3)] || v == [id(2), id(3)], "one per host, none through a relay, none unknown: {v:?}");
     }
 
+    /// The keepers of a borrowed ARCADE count by address: two in one home network, or side by side at one hosting company,
+    /// are two there, and one network for the other questions. Several on one address, or in one IPv6 /64, are one.
+    #[test]
+    fn keepers_of_a_borrowed_arcade_count_by_address() {
+        let t = crate::sitesvc::tests::setup();
+        let (net, now) = (t.p.net, arcade_app::now());
+        let id = |n: u8| "a7".repeat(31) + &hex::encode([n]);
+        let add = |n: u8, addr: &str| {
+            t.node.offers.lock().unwrap().insert(id(n), crate::node::Offer { at: now, addr: addr.into(), ..Default::default() });
+            t.node.holds.lock().unwrap().insert(id(n), (now, json!({net: {"mode": "full", "h": 100, "ix": []}})));
+        };
+        add(1, "192.168.0.10:8421");
+        add(2, "192.168.0.11:8421");
+        assert_eq!(keepers_by_host(&t.node, net, "", 5).len(), 2);
+        assert_eq!(direct(who_to_ask(&t.node, net, "", 5, 0)).len(), 1);
+        add(3, "192.168.0.11:9000");
+        add(4, "[2001:db8:1:2::5]:8421");
+        add(5, "[2001:db8:1:2::6]:8421");
+        t.node.holds.lock().unwrap().insert(id(6), (now, json!({net: {"mode": "full", "h": 100, "ix": []}})));
+        assert_eq!(keepers_by_host(&t.node, net, "", 5).len(), 3, "one per address, none unknown");
+        assert_eq!(keepers_by_host(&t.node, net, "", 2).len(), 2);
+    }
+
     #[test]
     fn holds_are_bounded_per_link_in_all_and_by_age() {
         let mut h = std::collections::BTreeMap::new();
@@ -1892,19 +1915,37 @@ fn said_in_test(cmd: &str, req: &Value) -> Option<Vec<(Result<Value, String>, St
 /// Ask an Explorer question of up to `most` holders reached without a relay, one per host, at once: for an answer money
 /// or a sealed message rests on, where "no" (an error's words) counts as much as "yes". `read` turns each reply into what
 /// it says (None: it says nothing). Done once `enough` said something, or after `ms`. Holders reached through a relay
-/// aren't asked: they may all be one person's.
+/// aren't asked: they may all be one person's. Of the ARCADE chain [`keepers_by_host`] are asked: there two of them must
+/// agree or nothing is sent. Elsewhere too few is a word of caution, and one network of addresses counts as one.
 pub(crate) fn ask_direct_each<T>(node: &Node, p: &'static ChainParams, ix: &str, cmd: &str, req: &Value, asked: (usize, usize), ms: u64, read: impl Fn(Result<Value, String>) -> Option<T>) -> Vec<T> {
-    ask_direct_at(node, p, ix, cmd, req, 0, asked, ms, read)
+    let who = || if crate::arcborrow::is(p) { keepers_by_host(node, p.net, ix, asked.0) } else { direct(who_to_ask(node, p.net, ix, asked.0, 0)) };
+    ask_picked(node, p, ix, cmd, req, who, asked, ms, read)
+}
+
+/// Up to `most` holders of `ix` reached without a relay, no two on one host ([`holder_host`]: an address, or an IPv6 /64),
+/// linked ones first.
+fn keepers_by_host(node: &Node, net: &str, ix: &str, most: usize) -> Vec<String> {
+    let mut ids: Vec<String> = index_holders(node, net, ix).into_iter().map(|x| x.0).collect();
+    ids.sort_by_cached_key(|id| (!is_linked(node, id), slow_lately(id)));
+    let relayed = |id: &str| is_linked(node, id) && crate::relaysvc::relay_of(id).is_some();
+    let who: Vec<(String, String)> = ids.into_iter().filter(|id| !relayed(id)).filter_map(|id| holder_host(node, &id).map(|h| (id, h))).collect();
+    crate::refill::independent(&who).into_iter().take(most).collect()
 }
 
 /// [`ask_direct_each`], of holders that have read the chain about as far as `least`, the height of what is asked about.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ask_direct_at<T>(node: &Node, p: &'static ChainParams, ix: &str, cmd: &str, req: &Value, least: u64, (most, enough): (usize, usize), ms: u64, read: impl Fn(Result<Value, String>) -> Option<T>) -> Vec<T> {
+pub(crate) fn ask_direct_at<T>(node: &Node, p: &'static ChainParams, ix: &str, cmd: &str, req: &Value, least: u64, asked: (usize, usize), ms: u64, read: impl Fn(Result<Value, String>) -> Option<T>) -> Vec<T> {
+    ask_picked(node, p, ix, cmd, req, || direct(who_to_ask(node, p.net, ix, asked.0, least)), asked, ms, read)
+}
+
+/// The question put to the holders `who` picks (see [`ask_direct_each`]).
+#[allow(clippy::too_many_arguments)]
+fn ask_picked<T>(node: &Node, p: &'static ChainParams, ix: &str, cmd: &str, req: &Value, who: impl FnOnce() -> Vec<String>, asked: (usize, usize), ms: u64, read: impl Fn(Result<Value, String>) -> Option<T>) -> Vec<T> {
     #[cfg(test)]
     if let Some(said) = said_in_test(cmd, req) {
-        return said.into_iter().take(most).filter_map(|x| read(x.0)).collect();
+        return said.into_iter().take(asked.0).filter_map(|x| read(x.0)).collect();
     }
-    let picked = direct(who_to_ask(node, p.net, ix, most, least));
+    let (picked, enough) = (who(), asked.1);
     let q = json!({"cmd": cmd, "req": req}).to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     for id in &picked {
