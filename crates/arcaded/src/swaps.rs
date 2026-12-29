@@ -2752,7 +2752,7 @@ fn a_lock_counts_only_under_checked_work() {
     let t = setup_with(|p| {
         p.max_easier = false;
         p.digishield_from = None;
-        p.pow = arcade_chain::pow::PowRule::PowThenStake { algo: arcade_chain::pow::PowAlgo::Scrypt, last_pow_height: 0 };
+        p.pow = arcade_chain::pow::PowRule::PowThenStake { algo: arcade_chain::pow::PowAlgo::Scrypt, last_pow_height: 0, pow_again: None };
     });
     let why = confirmable_on(&t.node, t.p).unwrap_err();
     assert!(why.contains("still checking its staked blocks"), "{why}");

@@ -9,7 +9,7 @@ use arcade_chain::encode::write_varint;
 use arcade_chain::hash::merkle_root;
 use arcade_chain::kotia_pos as pos;
 use arcade_chain::params::{ChainParams, KOTIA_MAIN};
-use arcade_chain::pow::{bits_from_target, PowAlgo, PowRule};
+use arcade_chain::pow::{bits_from_target, PowAgain, PowAlgo, PowRule, POW_AGAIN_BIT};
 use arcade_chain::{Block, Format, Hash256, Header, Tx};
 use arcade_store::StoreError;
 use secp256k1::{Message, PublicKey, SecretKey, SECP256K1};
@@ -54,7 +54,11 @@ fn p2pk(pk: &PublicKey) -> Vec<u8> {
 }
 
 fn make(prev: Hash256, time: u32, bits: u32, txs: Vec<Tx>, signer: Option<&SecretKey>) -> Block {
-    let header = Header { version: 7, prev, merkle_root: merkle_root(&txs.iter().map(|t| t.txid).collect::<Vec<_>>()), time, bits, nonce: 0 };
+    make_v(7, prev, time, bits, txs, signer)
+}
+
+fn make_v(version: i32, prev: Hash256, time: u32, bits: u32, txs: Vec<Tx>, signer: Option<&SecretKey>) -> Block {
+    let header = Header { version, prev, merkle_root: merkle_root(&txs.iter().map(|t| t.txid).collect::<Vec<_>>()), time, bits, nonce: 0 };
     let id = FMT.block_id(&header);
     let sig = signer.map(|k| SECP256K1.sign_ecdsa(&Message::from_digest(id.0), k).serialize_der().to_vec()).unwrap_or_default();
     let mut raw = header.encode().to_vec();
@@ -112,8 +116,13 @@ impl Chain {
     fn staked(&mut self, spoil: impl FnOnce(&mut u32, &mut u32)) -> Block {
         let h = self.height() + 1;
         let prev = self.blocks.last().unwrap();
-        let (ph, p2) = (prev.header, self.blocks[h as usize - 2].header);
-        let mut bits = if h >= LAST_POW + 3 { pos::next_bits(ph.bits, ph.time, p2.time) } else { bits_from_target(pos::pos_limit()) };
+        let ph = prev.header;
+        // The retarget from the last two staked blocks, past any mined ones between.
+        let last2: Vec<Header> = self.blocks[LAST_POW as usize + 1..].iter().rev().filter(|b| b.is_proof_of_stake()).take(2).map(|b| b.header).collect();
+        let mut bits = match last2.as_slice() {
+            [a, z] => pos::next_bits(a.bits, a.time, z.time),
+            _ => bits_from_target(pos::pos_limit()),
+        };
         let (txid, coin_time) = self.coins[self.next_coin];
         self.next_coin += 1;
         let modifier = *self.mods.last().unwrap();
@@ -129,6 +138,43 @@ impl Chain {
     }
 }
 
+impl Chain {
+    /// The next block mined (no coinstake) `secs` after the tip, with `version` and `bits`.
+    fn mined(&self, version: i32, bits: u32, secs: u32) -> Block {
+        let h = self.height() + 1;
+        let prev = self.blocks.last().unwrap();
+        let t = prev.header.time + secs;
+        let pk = PublicKey::from_secret_key(SECP256K1, &self.sk);
+        make_v(version, prev.hash(), t, bits, vec![coinbase(t, h + 1, &[(VALUE, p2pk(&pk))])], None)
+    }
+
+    /// The median time of the 11 blocks up to the tip.
+    fn mtp(&self) -> u32 {
+        let mut t: Vec<u32> = self.blocks.iter().rev().take(11).map(|b| b.header.time).collect();
+        t.sort_unstable();
+        t[t.len() / 2]
+    }
+
+    /// The retarget a mined block on top gets, from the last two mined blocks (the pause's last
+    /// ones standing in).
+    fn mined_bits(&self) -> u32 {
+        let m: Vec<Header> = self.blocks.iter().rev().filter(|b| !b.is_proof_of_stake()).take(2).map(|b| b.header).collect();
+        pos::next_bits(m[0].bits, m[0].time, m[1].time)
+    }
+}
+
+/// [`params`] with mined blocks allowed again once the median time reaches `mtp`.
+fn params_again(ch: &Chain, mtp: u32) -> &'static ChainParams {
+    let mut p = params(&ch.blocks[0]).clone();
+    let (last, before) = (ch.blocks[LAST_POW as usize].header, ch.blocks[LAST_POW as usize - 1].header);
+    p.pow = PowRule::PowThenStake {
+        algo: PowAlgo::Scrypt,
+        last_pow_height: LAST_POW,
+        pow_again: Some(PowAgain { mtp, last_mined: (last.bits, last.time), mined_before_time: before.time }),
+    };
+    Box::leak(Box::new(p))
+}
+
 fn params(g: &Block) -> &'static ChainParams {
     let mut p = KOTIA_MAIN.clone();
     p.value_rules = None;
@@ -136,7 +182,7 @@ fn params(g: &Block) -> &'static ChainParams {
     p.genesis = Box::leak(g.hash().to_hex().into_boxed_str());
     p.genesis_header = "";
     p.checkpoints = &[];
-    p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: LAST_POW };
+    p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: LAST_POW, pow_again: None };
     Box::leak(Box::new(p))
 }
 
@@ -340,4 +386,90 @@ fn block_signatures() {
     assert!(!block_sig_ok(&nosig));
     // The key in coinstake output 1, here as P2PK.
     assert_eq!(pos::block_signing_key(&b.txs[1].outputs[1].script_pubkey).map(|k| k.len()), Some(33));
+}
+
+/// Kotia 2.0.27 from 2027-01-01: after the pause, mined blocks again once the median time up to
+/// the parent reaches the set time, each kind marked in its version and retargeted from the last
+/// two of its kind; the stakers' retarget passes over mined blocks.
+#[test]
+fn mined_blocks_again_after_the_set_time() {
+    let mut ch = Chain::new();
+    // Twelve staked blocks; mining is allowed again on top of the eighth.
+    let mut at = 0;
+    for i in 0..12 {
+        let b = ch.staked(|_, _| {});
+        ch.push(b);
+        if i == 7 {
+            at = ch.mtp();
+        }
+    }
+    let p = params_again(&ch, at);
+    let c = p.chain_no;
+    let dir = tempfile::tempdir().unwrap();
+    let db = ChainDb::open(dir.path().join("chain.mdbx")).unwrap();
+    // Up to the sixth staked block (the median time not there yet), then the checks on.
+    let six = (LAST_POW + 6) as usize;
+    for b in &ch.blocks[..=six] {
+        db.connect_blocks(p, std::slice::from_ref(b)).unwrap();
+    }
+    turn_on(&db, c);
+    let mined_v = 7 | POW_AGAIN_BIT;
+    let invalid = |db: &ChainDb, b: &Block, what: &str| {
+        let r = db.connect_blocks(p, std::slice::from_ref(b));
+        assert!(matches!(r, Err(StoreError::InvalidBlock { .. })), "{what}: {r:?}");
+    };
+    // Too early: a mined block is refused, marked or not.
+    let early = Chain { sk: ch.sk, blocks: ch.blocks[..=six].to_vec(), mods: ch.mods[..=six].to_vec(), coins: vec![], next_coin: 0 };
+    invalid(&db, &early.mined(mined_v, early.mined_bits(), 60), "mined before the set time");
+    // The rest of the staked blocks (a block with the bit before the set time is still staked).
+    for b in &ch.blocks[six + 1..] {
+        db.connect_blocks(p, std::slice::from_ref(b)).unwrap();
+    }
+    let ctx = db.stake_ctx(p, ch.height() + 1, true).unwrap();
+    assert!(ctx.reactivated);
+    let (last, before) = (ch.blocks[LAST_POW as usize].header, ch.blocks[LAST_POW as usize - 1].header);
+    assert_eq!(ctx.base, Some((last.bits, last.time, before.time)), "the pause's last mined blocks stand in");
+
+    // Now: unmarked, wrongly retargeted, or a staked block with the mark: refused.
+    let bits = ch.mined_bits();
+    invalid(&db, &ch.mined(7, bits, 60), "mined without the mark");
+    invalid(&db, &ch.mined(mined_v, bits ^ 1, 60), "mined with other bits than the retarget's");
+    let st = ch.staked(|_, _| {});
+    let marked = make_v(mined_v, st.header.prev, st.header.time, st.header.bits, st.txs.clone(), Some(&ch.sk));
+    invalid(&db, &marked, "staked with the mined mark");
+
+    // A mined block, then a staked one retargeted past it, then a second mined one.
+    let m1 = ch.mined(mined_v, bits, 60);
+    db.connect_blocks(p, std::slice::from_ref(&m1)).unwrap();
+    ch.push(m1.clone());
+    assert_eq!(db.stake_row_at(c, ch.height()).unwrap().unwrap().mark, MARK_MINED);
+    assert_eq!(db.stake_row_at(c, ch.height()).unwrap().unwrap().modifier, *ch.mods.last().unwrap());
+    let s1 = ch.staked(|_, _| {});
+    db.connect_blocks(p, std::slice::from_ref(&s1)).unwrap();
+    ch.push(s1);
+    assert_eq!(db.stake_row_at(c, ch.height()).unwrap().unwrap().mark, MARK_OK, "the stakers' retarget passes over the mined block");
+    let ctx = db.stake_ctx(p, ch.height() + 1, true).unwrap();
+    assert_eq!(ctx.base, Some((m1.header.bits, m1.header.time, last.time)));
+    let m2 = ch.mined(mined_v, ch.mined_bits(), 30);
+    db.connect_blocks(p, std::slice::from_ref(&m2)).unwrap();
+    ch.push(m2);
+    assert_eq!(db.stake_row_at(c, ch.height()).unwrap().unwrap().mark, MARK_MINED);
+    // The pass over the same chain gives the same rows.
+    let rows: Vec<Row> = (0..=ch.height()).map(|h| db.stake_row_at(c, h).unwrap().unwrap()).collect();
+    clear_rows(&db, c);
+    run_pass(&db, p, 7);
+    for h in 0..=ch.height() {
+        assert_eq!(db.stake_row_at(c, h).unwrap().unwrap(), rows[h as usize], "row at {h}");
+    }
+}
+
+/// Without the rule (Kotia v2.4), a mined block after the pause stays refused, mark or not.
+#[test]
+fn without_the_rule_a_mined_block_after_the_pause_is_refused() {
+    let (_d, db, ch, p) = synced(12);
+    turn_on(&db, p.chain_no);
+    for v in [7, 7 | POW_AGAIN_BIT] {
+        let r = db.connect_blocks(p, std::slice::from_ref(&ch.mined(v, ch.mined_bits(), 60)));
+        assert!(matches!(r, Err(StoreError::InvalidBlock { .. })), "version {v:x}: {r:?}");
+    }
 }

@@ -132,10 +132,10 @@ pub fn self_check(node: &Node, n: u32) -> Value {
             (Some(m), Some(t), Some(v)) => pos::check_kernel(&m, b.header.bits, t, &i0.prevout.txid, i0.prevout.vout, v, b.header.time),
             _ => false,
         };
-        let prev = |d: u32| node.chain.hash_at(c, height - d).ok().flatten().and_then(|hh| node.chain.header(c, &hh).ok().flatten()).map(|r| r.header);
-        let bits_ok = match (prev(1), prev(2)) {
-            (Some(a), Some(z)) => pos::next_bits(a.bits, a.time, z.time) == b.header.bits,
-            _ => false,
+        // From the last two staked blocks under it (mined ones in between are passed over).
+        let bits_ok = match node.chain.stake_ctx(p, height, false).ok().and_then(|x| x.base) {
+            Some((lb, lt, pt)) => pos::next_bits(lb, lt, pt) == b.header.bits,
+            None => false,
         };
         let sig_ok = cs.outputs.get(1).and_then(|o| pos::block_signing_key(&o.script_pubkey)).is_some_and(|k| verify_block_sig(&b.id, b.sig.as_deref().unwrap_or(&[]), k));
         let time_ok = cs.time == Some(b.header.time) && b.header.time & pos::STAKE_TIMESTAMP_MASK == 0;
@@ -208,7 +208,8 @@ fn build_block(node: &Node, p: &ChainParams, f: &Found, sk: &arcade_wallet::Secr
         return Err("coinstake self-check failed".into());
     }
     let header = arcade_chain::header::Header {
-        version: trec.header.version,
+        // A staked block must not carry the mined mark, whatever the tip has.
+        version: trec.header.version & !arcade_chain::pow::POW_AGAIN_BIT,
         prev: tip.hash,
         merkle_root: arcade_chain::hash::merkle_root(&[cb.txid, cs.txid]),
         time: f.time,
@@ -362,7 +363,11 @@ fn try_slot(node: &Node, p: &'static ChainParams) -> Result<(), String> {
     }
     with(|s| s.last_slot = slot);
     let modi = modifier_at(node, tip.height).ok_or("modifier of the tip not worked out")?;
-    let bits = pos::next_bits(trec.header.bits, trec.header.time, prev.header.time);
+    // The retarget from the last two staked blocks (mined ones between them are passed over).
+    let bits = match node.chain.stake_ctx(p, tip.height + 1, false).ok().and_then(|x| x.base) {
+        Some((lb, lt, pt)) => pos::next_bits(lb, lt, pt),
+        None => pos::next_bits(trec.header.bits, trec.header.time, prev.header.time),
+    };
     let (sk, script, addr) = stake_key(node, p)?;
     let coins: Vec<_> = stake_coins(node, p, &script, tip.height).into_iter().filter(|c| c.1 >= pos::COINBASE_MATURITY).collect();
     if coins.is_empty() {

@@ -24,11 +24,20 @@
 //!   the coinbase's shape. Where unsure, the check is a little looser than Kotia Core, never
 //!   stricter (a block Kotia takes must never be refused here): a staked coin needs 19 blocks
 //!   on top here where the network asks 20.
+//! - Mined blocks again ([`arcade_chain::pow::PowAgain`], Kotia from 2027-01-01 00:01 UTC): a
+//!   block after the last proof-of-work height may be mined once the median time up to its
+//!   parent has reached the set time. From then on its version says which it is (mined ones have
+//!   POW_AGAIN_BIT, staked ones not), a mined block's bits are the retarget from the last two
+//!   mined blocks under it and a staked block's from the last two staked ones (GetLastBlockIndex
+//!   walks past the other kind), as Kotia 2.0.27's main.cpp and pow.cpp. A mined block's work
+//!   itself is checked with its header (arcade_chain::params::check_header, check_block_work);
+//!   its row gets [`MARK_MINED`].
 
-use crate::db::{decode_tip, header_rec, ChainDb, Rd, Tip, STOPPING};
+use crate::db::{decode_tip, header_rec, mtp_at, ChainDb, Rd, Tip, STOPPING};
 use crate::schema::*;
 use arcade_chain::kotia_pos as pos;
 use arcade_chain::params::ChainParams;
+use arcade_chain::pow::POW_AGAIN_BIT;
 use arcade_chain::{Block, Hash256, Header, Tx};
 use arcade_store::key::be_u32;
 use arcade_store::{Result, StoreError, WriteTxn};
@@ -40,6 +49,9 @@ pub const MARK_NONE: u8 = 0;
 pub const MARK_OK: u8 = 1;
 /// It broke a stake rule (kept: the checks were not enforced yet).
 pub const MARK_BAD: u8 = 2;
+/// Mined after the last proof-of-work height, once mining was allowed again, and its bits are the
+/// retarget's (its work is checked with its header).
+pub const MARK_MINED: u8 = 3;
 /// Staked blocks under the tip that must all hold before the checks are enforced (about two
 /// weeks of Kotia).
 pub const GATE: u32 = 10_000;
@@ -81,6 +93,8 @@ pub struct Staked {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Ok,
+    /// A mined block where mining is allowed again, its bits the retarget's.
+    Mined,
     Bad(String),
     /// Not checkable here (what's missing).
     Unknown(String),
@@ -101,11 +115,112 @@ pub fn block_sig_ok(b: &Block) -> bool {
     SECP256K1.verify_ecdsa(&Message::from_digest(b.id.0), &s, &pk).is_ok()
 }
 
-/// Check a staked block at `height` on top of `prev` (and `prev2` under it, None when that one
-/// was mined or is missing: the retarget is then not checked) with the modifier after `prev`.
-pub fn check(b: &Block, height: u32, prev_modifier: &Hash256, prev: &Header, prev2: Option<&Header>, staked: Option<Staked>, from: u32) -> Verdict {
-    if !b.is_proof_of_stake() {
-        return Verdict::Bad("a mined block after the chain's last proof-of-work height".into());
+/// What a block after the last proof-of-work height is checked against, from the active chain
+/// under it ([`ctx_at`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ctx {
+    /// Mining is allowed again on top of the parent (IsScryptReactivationEnabled).
+    pub reactivated: bool,
+    /// The retarget's inputs for a block of the kind asked for: the last block of that kind's
+    /// bits and time and the time of the one of that kind before it. None when the retarget is
+    /// not checked: for a staked block when they lie in the mixed stretch at or under the last
+    /// proof-of-work height (the first two staked heights) or more than [`WALK`] blocks down; for
+    /// a mined one before mining is allowed again.
+    pub base: Option<(u32, u32, u32)>,
+}
+
+/// How far down [`ctx_at`] looks for the last two staked blocks: past that the retarget is not
+/// checked (looser, never stricter). Mined blocks are looked for all the way down to the time
+/// mining was allowed again, under which the pause's last mined blocks stand in.
+const WALK: u32 = 20_000;
+
+/// Whether the active chain's block at `height` (`h` its header) was mined after the last
+/// proof-of-work height: marked so, on a parent from which mining was allowed again. None at or
+/// under the last proof-of-work height, where only the body says.
+fn mined_after_pause<R: Rd>(r: &R, params: &ChainParams, height: u32, h: &Header) -> Result<Option<bool>> {
+    let Some(from) = params.staked_from() else { return Ok(Some(false)) };
+    if height < from {
+        return Ok(None);
+    }
+    let Some(again) = params.pow_again() else { return Ok(Some(false)) };
+    // A block's time is after its parent's median time, so one no later than the set time sits
+    // on a parent from which mining was not allowed yet.
+    if h.version & POW_AGAIN_BIT == 0 || h.time <= again.mtp {
+        return Ok(Some(false));
+    }
+    Ok(Some(mtp_at(r, params.chain_no, height - 1)?.is_some_and(|t| t >= again.mtp)))
+}
+
+/// [`Ctx`] for a block at `height` on the active chain's blocks under it, `mined` or staked.
+pub(crate) fn ctx_at<R: Rd>(r: &R, params: &ChainParams, height: u32, mined: bool) -> Result<Ctx> {
+    let c = params.chain_no;
+    let Some(from) = params.staked_from() else { return Ok(Ctx::default()) };
+    if height < from {
+        return Ok(Ctx::default());
+    }
+    let again = params.pow_again();
+    let reactivated = match again {
+        Some(a) => mtp_at(r, c, height - 1)?.is_some_and(|t| t >= a.mtp),
+        None => false,
+    };
+    if mined && !reactivated {
+        return Ok(Ctx { reactivated, base: None });
+    }
+    // The last two blocks of the kind under `height`. For mined ones the pause's last mined
+    // blocks stand in once the walk reaches the stretch before mining was allowed again.
+    let mut found: Vec<Header> = Vec::with_capacity(2);
+    let mut paused = false;
+    let lo = if mined { 0 } else { (height - 1).saturating_sub(WALK) };
+    let mut h = height - 1;
+    while found.len() < 2 {
+        if h < from {
+            paused = true;
+            break;
+        }
+        if h < lo {
+            break;
+        }
+        let Some(v) = r.get(HEIGHT, &k_height(c, h))? else { return Ok(Ctx { reactivated, base: None }) };
+        let Some(hd) = header_rec(r, c, &Hash256(v[..32].try_into().unwrap()))?.map(|x| x.header) else { return Ok(Ctx { reactivated, base: None }) };
+        if mined && again.is_some_and(|a| hd.time <= a.mtp) {
+            paused = true; // a block no later than the set time: under it nothing was mined again
+            break;
+        }
+        if mined_after_pause(r, params, h, &hd)? == Some(mined) {
+            found.push(hd);
+        }
+        h -= 1;
+    }
+    let base = match (found.as_slice(), if mined { again } else { None }) {
+        ([a, z], _) => Some((a.bits, a.time, z.time)),
+        ([a], Some(g)) if paused => Some((a.bits, a.time, g.last_mined.1)),
+        ([], Some(g)) if paused => Some((g.last_mined.0, g.last_mined.1, g.mined_before_time)),
+        _ => None,
+    };
+    Ok(Ctx { reactivated, base })
+}
+
+/// Check a block at `height` (after the last proof-of-work height) on top of `prev` with the
+/// modifier after `prev`; `ctx` from the blocks under it.
+pub fn check(b: &Block, height: u32, prev_modifier: &Hash256, prev: &Header, ctx: &Ctx, staked: Option<Staked>) -> Verdict {
+    let mined = !b.is_proof_of_stake();
+    if ctx.reactivated && (b.header.version & POW_AGAIN_BIT != 0) != mined {
+        return Verdict::Bad(format!("its version says {} but it is {}", if mined { "staked" } else { "mined" }, if mined { "mined" } else { "staked" }));
+    }
+    if mined {
+        if !ctx.reactivated {
+            return Verdict::Bad("a mined block after the chain's last proof-of-work height, before mining is allowed again".into());
+        }
+        if b.header.time <= prev.time {
+            return Verdict::Bad("its time is not after the previous block's".into());
+        }
+        if let Some((lb, lt, pt)) = ctx.base {
+            let want = pos::next_bits(lb, lt, pt);
+            if b.header.bits != want {
+                return Verdict::Bad(format!("mined, bits {:08x}, the retarget gives {want:08x}", b.header.bits));
+            }
+        }
+        return Verdict::Mined;
     }
     let cs = &b.txs[1];
     let t = b.header.time;
@@ -119,8 +234,8 @@ pub fn check(b: &Block, height: u32, prev_modifier: &Hash256, prev: &Header, pre
         return Verdict::Bad("its time is not after the previous block's".into());
     }
     // Retarget from the last two staked blocks (the first two staked heights have mined blocks there).
-    if let Some(z) = prev2.filter(|_| height >= from.saturating_add(2)) {
-        let want = pos::next_bits(prev.bits, prev.time, z.time);
+    if let Some((lb, lt, pt)) = ctx.base {
+        let want = pos::next_bits(lb, lt, pt);
         if b.header.bits != want {
             return Verdict::Bad(format!("bits {:08x}, the retarget gives {want:08x}", b.header.bits));
         }
@@ -165,16 +280,14 @@ pub(crate) fn on_connect(w: &WriteTxn, params: &ChainParams, b: &Block, height: 
         return Ok(Some(Row { modifier, mark: MARK_NONE }));
     }
     let prev = header_rec(w, c, &t.hash)?.ok_or(StoreError::Corrupt { table: HDR, why: "tip header missing" })?;
-    let prev2 = match w.get(HEIGHT, &k_height(c, height.saturating_sub(2)))? {
-        Some(v) if height >= 2 => header_rec(w, c, &Hash256(v[..32].try_into().unwrap()))?.map(|r| r.header),
-        _ => None,
-    };
+    let ctx = ctx_at(w, params, height, !b.is_proof_of_stake())?;
     let staked = match staked {
         Some((pb, pp, value, coin_height)) => w.get(BLOCK_TX, &k_block_tx(c, pb, pp))?.and_then(|raw| tx_time_of(&raw, params)).map(|tx_time| Staked { value, height: coin_height, tx_time }),
         None => None,
     };
-    let mark = match check(b, height, &prow.modifier, &prev.header, prev2.as_ref(), staked, from) {
+    let mark = match check(b, height, &prow.modifier, &prev.header, &ctx, staked) {
         Verdict::Ok => MARK_OK,
+        Verdict::Mined => MARK_MINED,
         Verdict::Unknown(_) => MARK_NONE,
         Verdict::Bad(why) => {
             if is_on(w, c)? {
@@ -222,6 +335,12 @@ impl ChainDb {
     /// The stake row of local block `b`.
     pub fn stake_row(&self, c: u16, b: u32) -> Result<Option<Row>> {
         self.store(c).read(|r| row_of(r, c, b))
+    }
+
+    /// [`Ctx`] for a block at `height` on the active chain, `mined` or staked (a staker's next
+    /// block: the tip's height + 1, staked).
+    pub fn stake_ctx(&self, params: &ChainParams, height: u32, mined: bool) -> Result<Ctx> {
+        self.store(params.chain_no).read(|r| ctx_at(r, params, height, mined))
     }
 
     /// The stake row of the main chain's block at `height`.
@@ -341,7 +460,6 @@ impl ChainDb {
         let rec = self.header(c, &at_hash)?.ok_or_else(|| StoreError::Other("pass block missing".into()))?;
         let mut prev_row = self.stake_row(c, rec.b)?.ok_or_else(|| StoreError::Other("pass block has no stake row".into()))?;
         let mut prev_hdr = rec.header;
-        let mut prev2_hdr: Option<Header> = None;
         let mut rows: Vec<(u32, Row)> = Vec::new();
         let t0 = std::time::Instant::now();
         let mut stuck = None;
@@ -354,7 +472,7 @@ impl ChainDb {
             }
             let row = match self.stake_row(c, hr.b)? {
                 Some(r) => r,
-                None => match self.stake_row_for(params, h, hr.b, &hash, &prev_row, &prev_hdr, prev2_hdr.as_ref(), from) {
+                None => match self.stake_row_for(params, h, hr.b, &hash, &prev_row, &prev_hdr, from) {
                     Ok(r) => r,
                     Err(e) => {
                         stuck = Some(e);
@@ -367,7 +485,6 @@ impl ChainDb {
                 last_bad = h + 1;
             }
             rows.push((hr.b, row));
-            prev2_hdr = Some(prev_hdr);
             prev_hdr = hr.header;
             prev_row = row;
             at = h;
@@ -402,7 +519,7 @@ impl ChainDb {
 
     /// The row of the main chain's block at `height` (local number `bn`) from its parent's.
     #[allow(clippy::too_many_arguments)]
-    fn stake_row_for(&self, params: &ChainParams, height: u32, bn: u32, hash: &Hash256, prev: &Row, prev_hdr: &Header, prev2_hdr: Option<&Header>, from: u32) -> Result<Row> {
+    fn stake_row_for(&self, params: &ChainParams, height: u32, bn: u32, hash: &Hash256, prev: &Row, prev_hdr: &Header, from: u32) -> Result<Row> {
         let c = params.chain_no;
         if height < from {
             // Mined: only the kernel (the coinstake's first input, if the block has one).
@@ -416,8 +533,10 @@ impl ChainDb {
         let b = Block::parse_with(&raw, &params.format).map_err(|e| StoreError::Other(format!("block {height}: {e}")))?;
         let modifier = pos::next_modifier(&prev.modifier, &kernel_of(&b));
         let staked = if b.is_proof_of_stake() { self.staked_coin(params, &b)? } else { None };
-        let mark = match check(&b, height, &prev.modifier, prev_hdr, prev2_hdr, staked, from) {
+        let ctx = self.store(c).read(|r| ctx_at(r, params, height, !b.is_proof_of_stake()))?;
+        let mark = match check(&b, height, &prev.modifier, prev_hdr, &ctx, staked) {
             Verdict::Ok => MARK_OK,
+            Verdict::Mined => MARK_MINED,
             Verdict::Unknown(_) => MARK_NONE,
             Verdict::Bad(_) => MARK_BAD,
         };
@@ -434,8 +553,8 @@ impl ChainDb {
         Ok(Some(Staked { value: out.value, height, tx_time }))
     }
 
-    /// At the tip: turn the checks on when none of the newest GATE staked blocks broke a rule
-    /// and most of them were checked.
+    /// At the tip: turn the checks on when none of the newest GATE blocks broke a rule and most
+    /// of the staked ones among them were checked.
     fn stake_gate(&self, params: &ChainParams, from: u32) -> Result<()> {
         let c = params.chain_no;
         if self.stake_on(params)? {
@@ -446,13 +565,14 @@ impl ChainDb {
             return Ok(()); // nothing staked yet: on once there is something to check
         }
         let lo = from.max(tip.height.saturating_sub(GATE - 1));
-        let (mut ok, mut bad) = (0u32, 0u32);
+        let (mut ok, mut bad, mut mined) = (0u32, 0u32, 0u32);
         let mut last_bad = None;
         self.store(c).read(|r| {
             for h in lo..=tip.height {
                 let Some(v) = r.get(HEIGHT, &k_height(c, h))? else { continue };
                 match row_of(r, c, be_u32(&v, 32))?.map(|x| x.mark) {
                     Some(MARK_OK) => ok += 1,
+                    Some(MARK_MINED) => mined += 1,
                     Some(MARK_BAD) => {
                         bad += 1;
                         last_bad = Some(h);
@@ -462,7 +582,7 @@ impl ChainDb {
             }
             Ok(())
         })?;
-        let n = tip.height - lo + 1;
+        let n = (tip.height - lo + 1).saturating_sub(mined); // the staked blocks among them
         if bad == 0 && ok > 0 && ok * 2 >= n {
             self.store(c).write(|w| {
                 // Still the same tip (else the next step decides again).

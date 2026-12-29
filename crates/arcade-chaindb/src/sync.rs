@@ -332,7 +332,7 @@ impl<'a> Syncer<'a> {
                 status: STATUS_HEADER,
                 // Unchecked work (NotCheckable, and NeedsBlock even if its block later turns
                 // out to be proof of work) counts the minimum: never more than was checked.
-                work: parent.work.checked_add(self.params.header_work(e.header.bits, check)).unwrap_or(U256::MAX),
+                work: parent.work.checked_add(self.params.header_work(e.header.bits, check, height)).unwrap_or(U256::MAX),
                 header: e.header,
                 // Checked above; the proof is kept once, with the block (block_meta).
                 auxpow: Vec::new(),
@@ -864,9 +864,9 @@ mod tests {
             // DigiByte: honest sha256d blocks; the made-up one says groestl.
             (params(&DIGIBYTE_MAIN, &g, |_| {}), 0x0202, Some(PowAlgo::Sha256d), 0x0402),
             // Proof of stake from block 1 on: nothing is checked, honest blocks included.
-            (params(&KOTIA_MAIN, &g, |p| p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 0 }), 1, None, 1),
+            (params(&KOTIA_MAIN, &g, |p| p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 0, pow_again: None }), 1, None, 1),
             // Before the last PoW height: a header missing its target waits for its block.
-            (params(&KOTIA_MAIN, &g, |p| p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 1000 }), 1, Some(PowAlgo::Scrypt), 1),
+            (params(&KOTIA_MAIN, &g, |p| p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 1000, pow_again: None }), 1, Some(PowAlgo::Scrypt), 1),
         ];
         for (p, version, algo, forged_version) in cases {
             let (_d, db) = open();
@@ -894,7 +894,7 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
         assert!(days_old(T0, 14) && !days_old(now, 1) && !days_old(now + 600, 1));
         assert!(days_old(now - 3 * 24 * 3600, 1) && !days_old(now - 3 * 24 * 3600, 14));
-        let p = params(&KOTIA_MAIN, &g, |p| p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 0 });
+        let p = params(&KOTIA_MAIN, &g, |p| p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 0, pow_again: None });
         let (_d, db) = open();
         let s = Syncer::new(&db, p);
         s.known_top.set(4_000_000);
@@ -920,7 +920,7 @@ mod tests {
     #[test]
     fn unchecked_branches_reorg_only_so_deep() {
         let g = genesis();
-        let p = params(&KOTIA_MAIN, &g, |p| p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 0 });
+        let p = params(&KOTIA_MAIN, &g, |p| p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 0, pow_again: None });
         let (_d, db) = open();
         let s = Syncer::new(&db, p);
         let n = UNVERIFIED_REORG_DEPTH + 5;
@@ -1128,7 +1128,7 @@ mod tests {
     #[test]
     fn staked_chain_confirms_nothing() {
         let g = genesis();
-        let p = params(&KOTIA_MAIN, &g, |p| p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 0 });
+        let p = params(&KOTIA_MAIN, &g, |p| p.pow = PowRule::PowThenStake { algo: PowAlgo::Scrypt, last_pow_height: 0, pow_again: None });
         let (_d, db) = open();
         let s = Syncer::new(&db, p);
         let staked = extend(&g, 0, 20, 1, HARD, 1, None);
