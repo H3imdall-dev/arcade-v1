@@ -75,6 +75,25 @@ fn doge_koinu(v: &Value) -> Option<u64> {
     whole.parse::<u64>().ok()?.checked_mul(ONE_DOGE)?.checked_add(frac.parse::<u64>().ok()?)
 }
 
+/// An "admin" setting that has this arcade pay more, or pay or earn to an address the caller names: said on this
+/// computer only. So are any app allowance above 0, any screening top-up and any welcome amount or cap, a lower one too.
+/// Turning such a thing off, and a lower day cap for screening or pay cap for relays, stay with the key.
+fn pays_more(node: &Node, cmd: &str, req: &Value) -> bool {
+    let given = |k: &str| req.get(k).is_some_and(|v| !v.is_null());
+    let named = |k: &str| req[k].as_str().is_some_and(|a| !a.trim().is_empty());
+    match cmd {
+        "arc.parent" => named("address") || named("tag"),
+        "apps.perms" => req["set"]["allowances"].as_object().is_some_and(|m| m.values().any(|n| n.as_f64().is_some_and(|x| x > 0.0))),
+        "screening.topup" => true,
+        "screening.set" => req["day_cap"].as_u64().is_some_and(|c| c > crate::screening::day_cap()),
+        "mesh.relay_set" => named("pay_to") || req["pay_on"] == true || req["pay_cap"].as_f64().is_some_and(|c| c > crate::relaysvc::pay_cap_coins(node)),
+        "stamps.mine" => req["on"] != false && named("address"),
+        "dogefeed.registrar" => named("fee_address"),
+        "faucet.welcome_set" => req["auto"] == true || req["light"] == true || ["amount", "day_cap", "light_cap"].into_iter().any(given),
+        _ => false,
+    }
+}
+
 pub fn allow(node: &Node, key: Option<&str>, req: &Value) -> Result<(), (u16, String)> {
     let cmd = req["cmd"].as_str().unwrap_or("");
     let c = commands::find(cmd).ok_or((404, format!("unknown command {cmd}")))?;
@@ -128,6 +147,13 @@ pub fn allow(node: &Node, key: Option<&str>, req: &Value) -> Result<(), (u16, St
     }
     // So does giving an app a folder of it: the person picks that on the app window's card.
     if cmd == "apps.folder_set" {
+        need = Perm::Local;
+    }
+    // Letting one arcade vouch alone for swap payments is this person's word; a key may only take it back.
+    if cmd == "borrow.trust" && req["on"] != false {
+        need = Perm::Local;
+    }
+    if pays_more(node, cmd, req) {
         need = Perm::Local;
     }
     if cmd == "feed.settings" && req["set"].is_object() {
@@ -221,6 +247,56 @@ mod tests {
         }
         assert_eq!(set("doge", json!({"on": false, "amount": null})), Ok(()));
         assert_eq!(set("doge", json!({"note": "back soon"})), Ok(()));
+    }
+
+    /// Whose word alone counts for swap payments is said on this computer; a key may only take it back.
+    #[test]
+    fn a_key_lets_no_arcade_vouch_alone() {
+        let (_one, t) = crate::http::tests::node();
+        let k = create(&t.node, "ops", &["admin".into()], 0).unwrap();
+        let trust = |on: Value| allow(&t.node, k["key"].as_str(), &json!({"cmd": "borrow.trust", "chain": "doge", "node": "ab".repeat(32), "on": on})).map_err(|e| e.0);
+        assert_eq!(trust(json!(true)), Err(403));
+        assert_eq!(trust(Value::Null), Err(403));
+        assert_eq!(trust(json!(false)), Ok(()));
+    }
+
+    /// What has this arcade pay more, or pay another address, is set on this computer; turning it off, a lower day cap for
+    /// screening or pay cap for relays, and the rest of the same commands stay with an "admin" key.
+    #[test]
+    fn an_admin_key_sets_no_payments() {
+        let (_one, t) = crate::http::tests::node();
+        let k = create(&t.node, "ops", &["admin".into()], 0).unwrap();
+        let ask = |v: &Value| allow(&t.node, k["key"].as_str(), v).map_err(|e| e.0);
+        for v in [
+            json!({"cmd": "arc.parent", "address": "x"}),
+            json!({"cmd": "arc.parent", "tag": "@frog"}),
+            json!({"cmd": "apps.perms", "id": "x", "set": {"allowances": {"models": 1}}}),
+            json!({"cmd": "screening.topup", "amount": 1}),
+            json!({"cmd": "screening.set", "day_cap": u64::MAX}),
+            json!({"cmd": "mesh.relay_set", "pay_on": true}),
+            json!({"cmd": "mesh.relay_set", "pay_cap": 1_000}),
+            json!({"cmd": "mesh.relay_set", "pay_to": "x"}),
+            json!({"cmd": "stamps.mine", "on": true, "address": "x"}),
+            json!({"cmd": "dogefeed.registrar", "fee_address": "x"}),
+            json!({"cmd": "faucet.welcome_set", "auto": true}),
+            json!({"cmd": "faucet.welcome_set", "amount": 1}),
+        ] {
+            assert_eq!(ask(&v), Err(403), "{v}");
+        }
+        for v in [
+            json!({"cmd": "arc.parent"}),
+            json!({"cmd": "arc.parent", "tag": ""}),
+            json!({"cmd": "apps.perms", "id": "x"}),
+            json!({"cmd": "apps.perms", "id": "x", "set": {"wallet": false, "allowances": {"models": 0}}}),
+            json!({"cmd": "screening.set", "mode": "off", "day_cap": 0}),
+            json!({"cmd": "mesh.relay_set", "on": true, "pay_on": false, "pay_cap": 0}),
+            json!({"cmd": "stamps.mine", "on": true}),
+            json!({"cmd": "stamps.mine", "on": false}),
+            json!({"cmd": "dogefeed.registrar"}),
+            json!({"cmd": "faucet.welcome_set", "auto": false, "light": false}),
+        ] {
+            assert_eq!(ask(&v), Ok(()), "{v}");
+        }
     }
 
     /// D:// writes that send spend mainnet DOGE: a "wallet" key alone can't send them, and a "tip" key's sends

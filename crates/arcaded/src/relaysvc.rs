@@ -127,6 +127,11 @@ fn pay_cap(node: &Node) -> u64 {
     cfg(node)["pay_cap"].as_f64().filter(|c| *c >= 0.0).map(|c| (c * arcade_arc::params::COIN as f64).round() as u64).unwrap_or(arcade_arc::params::COIN)
 }
 
+/// The most this arcade pays relays a month now, in ARCADE.
+pub fn pay_cap_coins(node: &Node) -> f64 {
+    coins(pay_cap(node))
+}
+
 fn coins(units: u64) -> f64 {
     units as f64 / arcade_arc::params::COIN as f64
 }

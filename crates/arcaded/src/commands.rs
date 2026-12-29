@@ -20,7 +20,8 @@ pub enum Perm {
     /// key announcement, and building (not sending) MWEB moves. A command that sends coins to an
     /// address the caller names is Tip (with the daily limit) or Local, never Wallet.
     Wallet,
-    /// Running the arcade: chains, indexes, mining.
+    /// Running the arcade: chains, indexes, mining. What has it pay more, or pay another address, is refused over a key
+    /// (crate::apikeys `pays_more`).
     Admin,
     /// Never over the web API (the 12 words, creating a wallet): the socket and cookie RPC only.
     Local,
@@ -490,7 +491,7 @@ cmds! {
     "share.make" Admin "key, fam" "Make a V1.0 copy of one part of an installed chain now, from one frozen view of the database (in the background; see share.held).";
     // Borrowed coins
     "borrow.status" Read "" "Borrowed coins: the switches, and per chain its lenders, tip, floor, tip mismatch and your balance and spendable (null when not known, never a 0: known false, unknown_code, unknown_why; as_of, behind_by).";
-    "borrow.trust" Admin "chain, node, on" "Let the arcade node (its whole key) vouch alone for a borrowed chain's payments in swaps, or take that back (on: false). Nobody may until you say so; lenders that disagree stop a swap either way.";
+    "borrow.trust" Admin "chain, node, on" "Let the arcade node (its whole key) vouch alone for a borrowed chain's payments in swaps, or take that back (on: false). Nobody may until you say so; lenders that disagree stop a swap either way. An API key can only take it back.";
     "borrow.set" Admin "on, chain?" "Turn borrowing on or off: for every coin (no chain) or for one chain (off removes its borrowed data).";
     "borrow.coins" Read "chain" "Your coins on a borrowed chain (from blocks read since the floor, and the lender's coin scan); balance null when not known (known false, unknown_code, unknown_why).";
     "borrow.send" Local "chain, to, amount, from?, kind?, all_kinds?, send?, client_ref?" "Pay amount (satoshis) on a borrowed chain, signed here (kind, all_kinds: as wallet.send); send: true broadcasts to every lender, otherwise only built and shown.";
@@ -516,7 +517,7 @@ cmds! {
     "arc.sealing" Read "chain" "The segments of a chain as this arcade holds them for the ARCADE chain: waiting, queued, sealing, registering, earning; this arcade's weight and the chain's total; why sealing waits.";
     "arc.open" Read "segment, leaves" "Leaves of one of this arcade's replicas, opened (segment: its id; leaves: indexes).";
     "arc.seal" Admin "segment?" "Seal a confirmed segment (its id; else the first listed one of a chain kept here not sealed yet) under this arcade's key, in the background.";
-    "arc.unserved" Read "" "Listed segments of blocks that aren't the ones this arcade makes and that no holder hands out: nothing shows whether they are bad. arc.reveal demands their leaves on the chain.";
+    "arc.unserved" Read "" "Listed segments of blocks that aren't the ones this arcade makes and that no holder hands out (nothing shows whether they are bad), or that hold a block that isn't the source chain's. arc.reveal demands their leaves on the chain.";
     "arc.reveal" Admin "segment, first?, count?" "A reveal demand by hand: the holders of a listed segment must show these leaves on the ARCADE chain, or it goes. Answered, this arcade writes no blocks for an audit period.";
     "arc.serve_check" Admin "owner, chain, first? | hashes?, count?" "A serving check by hand, no verdict posted: does the arcade `owner` (64 hex) hand out these blocks of chain?";
     "arc.keeper" Admin "on?" "This arcade's time keeper: on: true or false turns it on or off (it starts or stops within a block); its state.";

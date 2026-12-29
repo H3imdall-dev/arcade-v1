@@ -29,6 +29,10 @@ app), `/ord/<chain>/<id>` (the Explorer's previews) and `/app/<chain>/<id>` when
   and count towards the day's budget like any other.
 - Content the model answers about without a verdict (a picture format it can't open, say) stays covered as not checked,
   on this computer too, and is asked about again after 10 minutes at the earliest.
+- Checks for other computers (a light client's asks, a visitor of a published web port) wait behind this computer's own,
+  64 at most, and take a quarter of the day's budget at most; past that they get the "not checked" cover until the next
+  day. After three failed ones in a row only theirs rest, for 10 minutes. A list another arcade asks for starts no check
+  here: that arcade checks what it shows.
 - When no screener works: content not checked yet is covered for other computers and shown on this one (`unchecked:
   show_here`, the default), or covered everywhere (`unchecked: cover`).
 
@@ -42,7 +46,7 @@ app), `/ord/<chain>/<id>` (the Explorer's previews) and `/app/<chain>/<id>` when
   model whose id contains `screen`), asked straight from arcaded over the mesh (`svc.ask`, `what: chat`) and paid from
   this wallet's credit at that seller. No Models app or helper is needed on the buying side.
   - The cheapest offer (an arcade's own is free) that passes the built-in test is used.
-  - Offers are looked at every 30 minutes; the one in use is tested again every 6 hours; three failed checks in a row,
+  - Offers are looked at every 30 minutes; the one in use is tested again every 6 hours; three failed checks of this computer's own in a row,
     the offer going away or down, or a failed test, and the next cheapest that passes takes over.
   - At most 3 offers are tested per look (each test is 5 checks).
   - `screening.topup {amount}` pays credit to the seller (memo `arcade-models <address>`); `day_cap` caps the spending

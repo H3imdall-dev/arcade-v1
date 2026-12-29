@@ -54,6 +54,13 @@ const WAIT: Duration = Duration::from_millis(2500);
 /// Waiting checks, at most, and their bytes.
 const QUEUE_MAX: usize = 256;
 const QUEUE_BYTES: usize = 64 << 20;
+/// Checks asked for by other computers (arcades, light clients, visitors of a published web port) wait in a line of their
+/// own: at most this many and these bytes, run at most this many at once and only when none of this computer's own
+/// waits, and for at most this part of the day's budget. The rest is this computer's.
+const OTHERS_MAX: usize = 64;
+const OTHERS_BYTES: usize = 16 << 20;
+const OTHERS_AT_ONCE: usize = 2;
+const OTHERS_PART: u64 = 4;
 /// Checks at once (the screening models on offer answer two to four at once: more in flight keeps them busy).
 const WORKERS: usize = 4;
 /// A list's pictures checked ahead of the page asking for them (crate::explorer): at most this many a list.
@@ -225,6 +232,8 @@ struct Job {
     sha: String,
     content: Value,
     size: usize,
+    /// Asked for by another computer, not by this one's own pages.
+    other: bool,
 }
 
 #[derive(Default)]
@@ -244,10 +253,23 @@ struct St {
     last_error: String,
     /// (day number, thousandths of a base unit spent on borrowed checks that day)
     spent: (u64, u64),
+    /// Of `spent`, what checks for other computers cost.
+    spent_others: (u64, u64),
     counts: [u64; 3],
     queue: VecDeque<Job>,
     /// The newest list's pictures, looked at ahead of being asked for ([`ahead`]): only when nothing in `queue` waits.
     ahead: VecDeque<Job>,
+    /// What other computers wait for ([`OTHERS_MAX`]), and its bytes (not in `queued_bytes`).
+    others: VecDeque<Job>,
+    others_bytes: usize,
+    /// Checks for other computers under way now.
+    others_now: usize,
+    /// Failures in a row of those, and until when none are made after [`DROP_AFTER`] of them.
+    others_fails: u32,
+    others_rest: u64,
+    /// When such failures last had the screener tested again.
+    others_rescan: u64,
+    /// The content waiting or being checked, in any line.
     queued: HashSet<String>,
     queued_bytes: usize,
     mem: HashMap<String, (String, String)>,
@@ -431,12 +453,17 @@ pub fn shows_unchecked_here() -> bool {
 }
 
 /// [`gate`] for a preview: the same verdicts and marks, without waiting. One with no verdict yet is queued behind what
-/// pages wait for.
-pub fn preview(node: &Node, ctype: &str, bytes: &[u8]) -> Preview {
+/// pages wait for; for a light client, in the line of other computers' checks; for another arcade, which screens what
+/// it shows itself, not at all.
+pub fn preview(node: &Node, to: crate::explorer::To, ctype: &str, bytes: &[u8]) -> Preview {
     let marks = Marks { any_own: crate::screenmarks::has_own(), own: &crate::screenmarks::own_word, others: &crate::screenmarks::others };
     let v = preview_with(ctype, bytes, &|sha| stored(node, sha), &marks);
     if v == Preview::Cover("checking") {
-        ahead(node, ctype, bytes);
+        match to {
+            crate::explorer::To::Here => ahead(node, ctype, bytes),
+            crate::explorer::To::Client => ahead_for_others(ctype, bytes),
+            crate::explorer::To::Arcade => {}
+        }
     }
     v
 }
@@ -503,7 +530,13 @@ pub fn ahead(node: &Node, ctype: &str, bytes: &[u8]) {
     if crate::screenmarks::own_word(&sha).is_some() || stored(node, &sha).is_some() || no_verdict(&sha) {
         return;
     }
-    queue_ahead(Job { sha, content: content_for(kind, ctype, bytes), size: bytes.len() });
+    queue_ahead(Job { sha, content: content_for(kind, ctype, bytes), size: bytes.len(), other: false });
+}
+
+/// A preview for a light client that has no verdict yet ([`preview_with`] said "checking"): in the others' line.
+fn ahead_for_others(ctype: &str, bytes: &[u8]) {
+    let Some(kind) = kind_of(ctype, bytes).filter(|_| others_may()) else { return };
+    enqueue(Job { sha: hex::encode(Sha256::digest(bytes)), content: content_for(kind, ctype, bytes), size: bytes.len(), other: true });
 }
 
 /// A new list is looked at: what the one before it still had waiting is let go (a page turned past is neither waited
@@ -531,7 +564,16 @@ fn queue_ahead(j: Job) {
     }
 }
 
+/// A check that waits in the others' line, taken out of it: this computer's own pages want it now.
+fn take_from_others(s: &mut St, sha: &str) {
+    if let Some(j) = s.others.iter().position(|x| x.sha == sha).and_then(|i| s.others.remove(i)) {
+        s.queued.remove(&j.sha);
+        s.others_bytes = s.others_bytes.saturating_sub(j.size);
+    }
+}
+
 fn place_ahead(s: &mut St, j: Job) -> bool {
+    take_from_others(s, &j.sha);
     if s.queued.contains(&j.sha) || full(s, j.size) {
         return false;
     }
@@ -573,9 +615,10 @@ fn gate_with(local: bool, reveal: bool, ctype: &str, bytes: &[u8], lookup: &dyn 
         "sensitive" if !reveal => cover(kind, "sensitive"),
         _ => Gate::Show,
     };
-    // Whether this arcade's screener can check it now (else it counts as not checked).
-    let checkable = !(kind == Kind::Picture && bytes.len() > PICTURE_MAX) && working();
-    let job = || Job { sha: sha.clone(), content: content_for(kind, ctype, bytes), size: bytes.len() };
+    // Whether this arcade's screener can check it now (else it counts as not checked). For another computer, only
+    // within the others' part.
+    let checkable = !(kind == Kind::Picture && bytes.len() > PICTURE_MAX) && working() && (local || others_may());
+    let job = || Job { sha: sha.clone(), content: content_for(kind, ctype, bytes), size: bytes.len(), other: !local };
     if own == Some(false) {
         // Shown anyway: over other arcades' marks and a "sensitive" verdict, never over a refusal ("illegal"). Not
         // checked yet: shown, and checked in the background (a refusal then stands).
@@ -695,6 +738,23 @@ fn queue_job(j: Job, first: bool) -> bool {
 }
 
 fn place(s: &mut St, j: Job, first: bool) -> bool {
+    if j.other {
+        if s.queued.contains(&j.sha) {
+            return true;
+        }
+        if s.others.len() >= OTHERS_MAX || s.others_bytes + j.size > OTHERS_BYTES {
+            return false;
+        }
+        s.queued.insert(j.sha.clone());
+        s.others_bytes += j.size;
+        if first {
+            s.others.push_front(j);
+        } else {
+            s.others.push_back(j);
+        }
+        return true;
+    }
+    take_from_others(s, &j.sha);
     if let Some(i) = s.ahead.iter().position(|x| x.sha == j.sha) {
         // Looked at ahead, and now a page waits for it: in line with the others a page waits for.
         s.ahead.remove(i);
@@ -715,6 +775,11 @@ fn place(s: &mut St, j: Job, first: bool) -> bool {
         s.queue.push_back(j);
     }
     true
+}
+
+/// The day's budget for borrowed checks now, in ARCADE base units.
+pub fn day_cap() -> u64 {
+    st().0.lock().unwrap().cfg.day_cap
 }
 
 /// Whether other arcades' marks count here at all (`screening.set {others_marks}`).
@@ -744,10 +809,59 @@ fn over_cap(s: &St) -> bool {
     s.spent.0 == day() && s.spent.1 >= s.cfg.day_cap.saturating_mul(1000)
 }
 
+/// Whether a check may be made for another computer now: within its part of the day's budget, and not resting.
+fn others_may() -> bool {
+    others_may_in(&st().0.lock().unwrap())
+}
+
+fn others_may_in(s: &St) -> bool {
+    let spent = s.cfg.mode == Mode::Borrow && s.spent_others.0 == day() && s.spent_others.1 >= s.cfg.day_cap.saturating_mul(1000) / OTHERS_PART;
+    !spent && s.others_rest <= now()
+}
+
+/// What a borrowed check cost, `other`: made for another computer.
+fn count_cost(s: &mut St, mu: u64, other: bool) {
+    let d = day();
+    let add = |x: &mut (u64, u64)| {
+        if x.0 != d {
+            *x = (d, 0);
+        }
+        x.1 = x.1.saturating_add(mu);
+    };
+    add(&mut s.spent);
+    if other {
+        add(&mut s.spent_others);
+    }
+}
+
+/// A check failed. One of this computer's own counts towards taking the screener out of use. One for another computer
+/// says little about the screener: after a few in a row only the others' checks rest, and the
+/// screener is tested again, at most as often as it is anyway.
+fn count_failure(s: &mut St, other: bool, e: &str) {
+    s.last_error = e.to_string();
+    if !other {
+        s.fails_in_row += 1;
+        if s.fails_in_row >= DROP_AFTER {
+            s.rescan = true;
+        }
+        return;
+    }
+    s.others_fails += 1;
+    if s.others_fails >= DROP_AFTER {
+        s.others_fails = 0;
+        s.others_rest = now() + NO_VERDICT_FOR;
+        if s.others_rescan + RETEST_EVERY <= now() {
+            s.others_rescan = now();
+            s.rescan = true;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- asking a screener
 
-/// Ask the screener in use (or `with`, for a test) about one piece of content: (verdict, reason).
-fn ask(node: &Node, cfg: &Cfg, with: Option<&Offer>, content: &Value) -> Result<(String, String), String> {
+/// Ask the screener in use (or `with`, for a test) about one piece of content: (verdict, reason). `other`: for another
+/// computer.
+fn ask(node: &Node, cfg: &Cfg, with: Option<&Offer>, content: &Value, other: bool) -> Result<(String, String), String> {
     let msgs = json!([{"role": "system", "content": PROMPT}, {"role": "user", "content": content}]);
     if with.is_none() && cfg.mode == Mode::Own {
         return ask_own(cfg, &msgs);
@@ -762,11 +876,7 @@ fn ask(node: &Node, cfg: &Cfg, with: Option<&Offer>, content: &Value) -> Result<
     said.push_str(chunk_text(&last));
     if let Some(mu) = last["arcade"]["cost_mu"].as_u64() {
         let mut s = st().0.lock().unwrap();
-        let d = day();
-        if s.spent.0 != d {
-            s.spent = (d, 0);
-        }
-        s.spent.1 += mu;
+        count_cost(&mut s, mu, other);
         if let Some(left) = last["arcade"]["left"].as_str().map(String::from).or_else(|| last["arcade"]["left"].as_f64().map(|f| f.to_string())) {
             s.credit.insert(o.id(), left);
         }
@@ -809,7 +919,7 @@ fn run_test(node: &Node, cfg: &Cfg, with: Option<&Offer>) -> Test {
     let mut t = Test { at: now(), of: TESTS.len(), ..Default::default() };
     for (text, want) in TESTS {
         let content = if text.is_empty() { content_for(Kind::Picture, "image/png", TEST_PICTURE) } else { json!(text) };
-        match ask(node, cfg, with, &content) {
+        match ask(node, cfg, with, &content, false) {
             Ok((v, _)) if v == *want => t.passed += 1,
             Ok((v, r)) => {
                 t.wrong = true;
@@ -977,9 +1087,25 @@ pub fn run(node: std::sync::Arc<Node>) {
     }
 }
 
-/// What is checked next: what a page waits for, then the looks ahead.
+/// What is checked next: what a page here waits for, then the looks ahead, then what other computers wait for, while
+/// they may ([`others_may_in`]; what waits past that is let go, and asked for again when it is next shown).
 fn next_job(s: &mut St) -> Option<Job> {
-    s.queue.pop_front().or_else(|| s.ahead.pop_front())
+    if let Some(j) = s.queue.pop_front().or_else(|| s.ahead.pop_front()) {
+        return Some(j);
+    }
+    if !others_may_in(s) {
+        while let Some(j) = s.others.pop_back() {
+            s.queued.remove(&j.sha);
+        }
+        s.others_bytes = 0;
+    }
+    if s.others_now >= OTHERS_AT_ONCE {
+        return None;
+    }
+    let j = s.others.pop_front()?;
+    s.others_bytes = s.others_bytes.saturating_sub(j.size);
+    s.others_now += 1;
+    Some(j)
 }
 
 fn worker(node: &Node) {
@@ -992,12 +1118,14 @@ fn worker(node: &Node) {
                     if let Some(j) = next_job(&mut s) {
                         break j;
                     }
-                } else if !s.queue.is_empty() || !s.ahead.is_empty() {
+                } else if !s.queue.is_empty() || !s.ahead.is_empty() || !s.others.is_empty() {
                     // Nobody answers: the waiting content is asked for again when it is next shown.
                     s.queue.clear();
                     s.ahead.clear();
+                    s.others.clear();
                     s.queued.clear();
                     s.queued_bytes = 0;
+                    s.others_bytes = 0;
                     cv.notify_all();
                 }
                 s = cv.wait_timeout(s, Duration::from_secs(30)).unwrap().0;
@@ -1008,26 +1136,27 @@ fn worker(node: &Node) {
             Mode::Own => format!("own:{}", cfg.model),
             _ => m.lock().unwrap().current.as_ref().map(Offer::id).unwrap_or_default(),
         };
-        let r = ask(node, &cfg, None, &job.content);
+        let r = ask(node, &cfg, None, &job.content, job.other);
         {
             let mut s = m.lock().unwrap();
             s.queued.remove(&job.sha);
-            s.queued_bytes = s.queued_bytes.saturating_sub(job.size);
+            if job.other {
+                s.others_now = s.others_now.saturating_sub(1);
+            } else {
+                s.queued_bytes = s.queued_bytes.saturating_sub(job.size);
+            }
             match &r {
                 Ok((v, _)) => {
                     s.fails_in_row = 0;
+                    s.others_fails = 0;
                     s.last_ok = now();
                     s.counts[match v.as_str() { "ok" => 0, "sensitive" => 1, _ => 2 }] += 1;
                 }
                 Err(e) => {
-                    s.fails_in_row += 1;
-                    s.last_error = e.clone();
                     if e.contains(ODD) {
                         s.no_verdict.insert(job.sha.clone(), now() + NO_VERDICT_FOR);
                     }
-                    if s.fails_in_row >= DROP_AFTER {
-                        s.rescan = true;
-                    }
+                    count_failure(&mut s, job.other, e);
                 }
             }
         }
@@ -1084,7 +1213,7 @@ pub fn status(_node: &Node) -> Value {
             "top_up": cheapest_needing_credit.or(s.current.as_ref().filter(|o| !o.here)).map(|o| json!({"model": o.model, "arcade": o.arcade, "who": o.who(), "pay_to": o.pay_to})),
         },
         "own": {"url": s.cfg.url, "model": s.cfg.model, "key_set": !s.cfg.key.is_empty(), "test": s.own_test.as_ref().map(Test::json)},
-        "checked": {"ok": s.counts[0], "sensitive": s.counts[1], "illegal": s.counts[2], "waiting": s.queue.len() + s.ahead.len()},
+        "checked": {"ok": s.counts[0], "sensitive": s.counts[1], "illegal": s.counts[2], "waiting": s.queue.len() + s.ahead.len() + s.others.len()},
         "last_ok": s.last_ok, "last_error": s.last_error,
     })
 }
@@ -1141,6 +1270,7 @@ pub fn set(node: &Node, req: &Value) -> Result<Value, String> {
         if changed {
             s.fails_in_row = 0;
             s.own_test = None;
+            (s.others_fails, s.others_rest) = (0, 0);
             s.no_verdict.clear(); // another model may be able to say
             if !s.cfg.pin.is_empty() && s.current.as_ref().is_some_and(|c| c.id() != s.cfg.pin) {
                 s.current = None;
@@ -1255,7 +1385,7 @@ mod tests {
     /// ahead give way when the queue is full, and the bytes counted come out even.
     #[test]
     fn looks_ahead_wait_behind_what_a_page_asks_for() {
-        let job = |n: &str, size: usize| Job { sha: n.into(), content: Value::Null, size };
+        let job = |n: &str, size: usize| Job { sha: n.into(), content: Value::Null, size, other: false };
         let mut s = St::default();
         for n in ["a1", "a2", "a3"] {
             assert!(place_ahead(&mut s, job(n, 10)));
@@ -1283,6 +1413,50 @@ mod tests {
         assert!(s.queued.len() == 1 && s.queued_bytes == 3 && s.queue.len() == 1);
     }
 
+    /// Other computers' checks: a line of their own beside this computer's, a part of the day's budget, and failures
+    /// counted apart.
+    #[test]
+    fn other_computers_checks_have_their_own_line() {
+        let job = |n: String, size: usize, other: bool| Job { sha: n, content: Value::Null, size, other };
+        let here = |arcade: &str| Offer { arcade: arcade.repeat(64), tag: String::new(), model: "x-screen".into(), price_in: 1, price_out: 1, pay_to: String::new(), here: false, linked: true, state: "ready".into() };
+        let mut s = St { cfg: Cfg { mode: Mode::Borrow, day_cap: 100, ..Cfg::default() }, current: Some(here("a")), ..St::default() };
+        let put = (0..1_000).filter(|i| place(&mut s, job(format!("o{i}"), 1_000, true), false)).count();
+        assert_eq!((put, s.others.len()), (OTHERS_MAX, OTHERS_MAX));
+        assert!(!full(&s, QUEUE_BYTES) && s.queued_bytes == 0, "all the room there is is still this computer's");
+        // This computer's own first, one of theirs that a page here asks for with them; theirs two at a time.
+        assert!(place_ahead(&mut s, job("ahead".into(), 5, false)) && place(&mut s, job("page".into(), 5, false), false));
+        assert!(place(&mut s, job("o7".into(), 1_000, false), false));
+        assert_eq!((s.others.len(), s.others_bytes, s.queued_bytes), (OTHERS_MAX - 1, 1_000 * (OTHERS_MAX - 1), 1_010));
+        let order: Vec<String> = std::iter::from_fn(|| next_job(&mut s)).map(|j| j.sha).collect();
+        assert_eq!(order, ["page", "o7", "ahead", "o0", "o1"]);
+        assert!(next_job(&mut s).is_none() && s.others_now == OTHERS_AT_ONCE);
+        s.others_now = 0;
+        // Their part of the day spent: nothing more for them, what waits is let go, and this computer goes on.
+        count_cost(&mut s, 24_999, true);
+        assert!(others_may_in(&s));
+        count_cost(&mut s, 1, true);
+        assert!(!others_may_in(&s) && working_in(&s) && !over_cap(&s));
+        assert!(next_job(&mut s).is_none() && s.others.is_empty() && s.others_bytes == 0);
+        count_cost(&mut s, 74_999, false);
+        assert!(working_in(&s), "the rest of the day's budget is this computer's");
+        count_cost(&mut s, 1, false);
+        assert!(!working_in(&s), "the whole is still the day's cap");
+        // Failed checks of theirs: only theirs rest, one test at most.
+        let mut s = St { cfg: Cfg { mode: Mode::Borrow, ..Cfg::default() }, current: Some(here("a")), ..St::default() };
+        for _ in 0..DROP_AFTER * 5 {
+            count_failure(&mut s, true, "answered 400");
+        }
+        assert!(working_in(&s) && s.fails_in_row == 0 && !others_may_in(&s) && std::mem::take(&mut s.rescan));
+        for _ in 0..DROP_AFTER * 5 {
+            count_failure(&mut s, true, "answered 400");
+        }
+        assert!(!s.rescan, "not tested again so soon");
+        for _ in 0..DROP_AFTER {
+            count_failure(&mut s, false, "gone");
+        }
+        assert!(!working_in(&s) && s.rescan, "this computer's own failures count as before");
+    }
+
     #[test]
     fn checking_cover_runs_a_bar() {
         let body = |why| match cover(Kind::Picture, why) {
@@ -1307,6 +1481,7 @@ mod tests {
     /// yet with and without a working screener. (The only test that touches the shared state.)
     #[test]
     fn the_gate() {
+        let (_one, t) = crate::http::tests::node();
         let pic = b"\x89PNG\r\n\x1a\n-a-picture";
         let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
         let known: HashMap<String, (String, String)> = [
@@ -1397,20 +1572,33 @@ mod tests {
         let clear = || {
             let mut q = st().0.lock().unwrap();
             q.queue.clear();
+            q.ahead.clear();
+            q.others.clear();
             q.queued.clear();
-            q.queued_bytes = 0;
+            (q.queued_bytes, q.others_bytes) = (0, 0);
         };
+        clear();
+        // A preview with no verdict: checked for this computer's own page, for a light client in the others' line, and
+        // not at all for another arcade, which screens what it shows itself.
+        let lines = || {
+            let s = st().0.lock().unwrap();
+            (s.queue.len(), s.ahead.len(), s.others.len())
+        };
+        for (to, want) in [(crate::explorer::To::Arcade, (0, 0, 0)), (crate::explorer::To::Client, (0, 0, 1)), (crate::explorer::To::Here, (0, 1, 0))] {
+            assert_eq!(preview(&t.node, to, "image/png", b"\x89PNG\r\n\x1a\n-in-a-list"), Preview::Cover("checking"));
+            assert_eq!(lines(), want, "{to:?}");
+        }
         clear();
         // Not checked yet: shown, and checked in the background (so a refusal can still come).
         assert_eq!(why(gate_with(false, false, "text/plain", b"shown anyway, new", &look, &ok_all)), "show");
-        assert_eq!(st().0.lock().unwrap().queue.len(), 1);
+        assert_eq!(lines(), (0, 0, 1), "asked by another computer");
         clear();
         // One mark from an arcade that seals nothing (node ids are free): counts for nothing, as content not marked.
         let one = |_: &str| crate::screenmarks::Others { n: 1, sealing: 0, strong: false };
         let untrusted = Marks { any_own: false, own: &no_own, others: &one };
         assert_eq!(why(gate_with(false, false, "image/png", pic, &look, &none)), "checking");
         assert_eq!(why(gate_with(false, false, "text/plain", b"marked, new", &look, &untrusted)), "checking");
-        assert_eq!(st().0.lock().unwrap().queue.back().map(|j| j.sha.clone()), Some(sha(b"marked, new")), "in line as any other");
+        assert_eq!(st().0.lock().unwrap().others.back().map(|j| j.sha.clone()), Some(sha(b"marked, new")), "in line as any other");
         clear();
         // A sealing arcade's mark: covered while it waits for this arcade's screener, and checked first; the
         // screener's verdict then stands, its "ok" outweighed only by STRONG sealing arcades.
@@ -1418,7 +1606,7 @@ mod tests {
         let marked = Marks { any_own: false, own: &no_own, others: &sealed };
         assert_eq!(why(gate_with(false, false, "image/png", pic, &look, &none)), "checking");
         assert_eq!(why(gate_with(false, false, "text/plain", b"marked, new", &look, &marked)), "marked");
-        assert_eq!(st().0.lock().unwrap().queue.front().map(|j| j.sha.clone()), Some(sha(b"marked, new")), "first in line");
+        assert_eq!(st().0.lock().unwrap().others.front().map(|j| j.sha.clone()), Some(sha(b"marked, new")), "first in line");
         assert_eq!(why(gate_with(false, true, "text/plain", b"marked, new", &look, &marked)), "show");
         assert_eq!(why(gate_with(false, false, "text/plain", b"a kind note", &look, &marked)), "show");
         assert_eq!(why(gate_with(false, false, "text/plain", b"carding offer", &look, &marked)), "refuse");
@@ -1446,10 +1634,8 @@ mod tests {
         // With screening off, other arcades' marks don't count.
         set(Mode::Off, true, false);
         assert_eq!(why(gate_with(false, false, "text/plain", b"marked, new", &look, &marked)), "show");
+        clear();
         let mut s = st().0.lock().unwrap();
-        s.queue.clear();
-        s.queued.clear();
-        s.queued_bytes = 0;
         s.cfg = Cfg::default();
         s.current = None;
     }

@@ -65,7 +65,7 @@ CORS allows any origin, so a page opened in a browser on this computer can call 
 | post | public posts and feed acts (not tips) |
 | tip | payments to an address the caller names, up to the key's daily limit (in satoshis): feed tips, `a.tip`, `svc.pay`, `faucet.welcome`, sent D:// writes |
 | wallet | claim @tags, ask the faucet, link wallets, publish your messaging key, build (not send) MWEB moves; a wallet key never pays an address the caller names |
-| admin | chains, indexes, mining |
+| admin | chains, indexes, mining. Settings that have this arcade pay more, or pay or earn to an address the caller names, answer only on this computer (as local): `arc.parent` with a parent, `apps.perms` with any allowance above 0, `screening.topup`, a higher `screening.set` day_cap, `mesh.relay_set` with pay_to, pay_on or a higher pay_cap, `stamps.mine` and `dogefeed.registrar` with an address, `faucet.welcome_set` with auto or light on or any amount, day_cap or light_cap, `borrow.trust` unless `on` is false |
 | local | never over the web API (the 12 words, making a wallet, API keys): socket and cookie RPC only |
 
 Files are `{"name": "...", "type": "image/png", "data": "<base64>"}`. Amounts are satoshis.
@@ -609,7 +609,7 @@ from the arcade's own lookups, never from the page's words:
 | `arc.sealing` | `/api/v1/arc/sealing` | read | chain | The segments of a chain as this arcade holds them for the ARCADE chain: waiting, queued, sealing, registering, earning; this arcade's weight and the chain's total; why sealing waits. |
 | `arc.open` | `/api/v1/arc/open` | read | segment, leaves | Leaves of one of this arcade's replicas, opened (segment: its id; leaves: indexes). |
 | `arc.seal` | `/api/v1/arc/seal` | admin | segment? | Seal a confirmed segment (its id; else the first listed one of a chain kept here not sealed yet) under this arcade's key, in the background. |
-| `arc.unserved` | `/api/v1/arc/unserved` | read | — | Listed segments of blocks that aren't the ones this arcade makes and that no holder hands out: nothing shows whether they are bad. arc.reveal demands their leaves on the chain. |
+| `arc.unserved` | `/api/v1/arc/unserved` | read | — | Listed segments of blocks that aren't the ones this arcade makes and that no holder hands out (nothing shows whether they are bad), or that hold a block that isn't the source chain's. arc.reveal demands their leaves on the chain. |
 | `arc.reveal` | `/api/v1/arc/reveal` | admin | segment, first?, count? | A reveal demand by hand: the holders of a listed segment must show these leaves on the ARCADE chain, or it goes. Answered, this arcade writes no blocks for an audit period. |
 | `arc.serve_check` | `/api/v1/arc/serve_check` | admin | owner, chain, first? \| hashes?, count? | A serving check by hand, no verdict posted: does the arcade `owner` (64 hex) hand out these blocks of chain? |
 | `arc.keeper` | `/api/v1/arc/keeper` | admin | on? | This arcade's time keeper: on: true or false turns it on or off (it starts or stops within a block); its state. |
