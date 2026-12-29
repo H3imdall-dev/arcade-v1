@@ -203,7 +203,7 @@ a new version is built beside the old and the old one dropped.
 | `core.v1.outputs` | C + T12 + vout | value, height, coinbase flag, script — unspent only |
 | `core.v1.by_script` | C + script hash + T12 + vout | value, height — every address's coins |
 | `core.v1.script_hist` | C + script hash + height + T12 | received, spent |
-| `core.v1.undo` | C + B | every row the block added/removed, in order |
+| `core.v1.undo` | C + B (a very large block's record in parts: C + B + part) | every row the block changed, as it was before |
 | `core.v1.mempool` | C + T12 | raw tx, first seen, fee, size |
 | `core.v1.mempool_spends` | C + T12 + vout | spending T12 |
 | `ledger.v1.arcade_tx` | C + T12 | height, position, type, version, sender, payload, valid, reason |

@@ -56,15 +56,17 @@ by offset, then by id.
 
 - **A pack whose whole span lands in one output:** its row is rewritten and its anchor moves.
   Journal line: `P <pack> <txid>:<vout>:<base> <lo> <hi>`.
-- **A split pack:** its members are read a page at a time (4,096 rows), twice: once to count where
-  they land, once to place the ones that leave. The output that gets the most of them keeps the
+- **A split pack:** its members are counted by where they land: those of one output (or the fee) are
+  one stretch of rows, and the stretches are read side by side until only one is left, which has the
+  rest of the pack's count. The output that gets the most of them keeps the
   pack, with `lo`/`hi` narrowed to theirs; on a tie, the first such output keeps it. Every other
   member leaves and is placed exactly as a loose inscription, including going to the fee. The rows
-  written grow with the members that leave, not with the pack; the reads grow with the pack.
+  read and written grow with the members that leave, not with the pack.
 - **A pack that goes to the fee whole** is read once. Each member is burned as a loose inscription
   is (its place removed, its record marked, the riders told), so that block's journal record and
-  undo record still hold a few rows for each member: about 360 bytes of journal each, as before packs. Only the
-  members themselves are never in memory together.
+  undo record still hold a few rows for each member: about 360 bytes of journal each, as before packs. The
+  members themselves are never in memory together, and both records are written in parts of about 32 MB
+  (`undo::PART`).
 - **A reinscription** is marked when an inscription is already at the transaction's first unit,
   loose or a pack's member, whichever input carries it (a pack on a later input behind zero-value
   inputs starts at the first unit too).

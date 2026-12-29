@@ -22,7 +22,11 @@ pub const OUTPUTS: &str = "core.v2.outputs"; // C|B|P|vout -> value u64 LE | hei
 pub const SPENDS: &str = "core.v2.spends"; // C|B|P|vout -> B|P|vin of the spender
 pub const BY_SCRIPT: &str = "core.v2.by_script"; // C|SID|B|P|vout -> value u64 LE | height u32 LE
 pub const SCRIPT_HIST: &str = "core.v2.script_hist"; // C|SID|height|T12 -> received u64 | spent u64
-pub const UNDO: &str = "core.v1.undo"; // C|B -> undo record
+/// C|B -> undo record (crate::undo); of a very large block C|B -> how many parts, C|B|part u32 -> each.
+pub const UNDO: &str = "core.v1.undo";
+/// Rows a very large block changed while it is read (crate::undo): table number u8 | key -> last change u64 | was
+/// there u8 | its value before. Empty between writes. Added without a version bump, as [`STAKE`] was.
+pub const TOUCHED: &str = "core.v1.touched";
 pub const STATE: &str = "core.v1.state"; // C|name -> value
 pub const MEMPOOL: &str = "core.v1.mempool"; // C|T12 -> first_seen u64 LE | raw tx
 pub const MEMPOOL_SPENDS: &str = "core.v1.mempool_spends"; // C|T12|vout -> spending txid (32)
@@ -31,8 +35,8 @@ pub const ADDR_LOG: &str = "core.v1.addr_log";
 /// The tx index in sorted runs while catching up (txruns): C|run u32|T12|B|P -> "".
 pub const TXS_RUNS: &str = "core.v1.txs_runs";
 /// Index journals (docs/ARCADECHAIN.md §2.2, §14.17): C|family u8|height u32 -> what that
-/// block changed in the family's tables ([`crate::journal`]). A family's segment is its
-/// journals for a range of heights, sealed like blocks.
+/// block changed in the family's tables ([`crate::journal`]; a very long record is kept in parts,
+/// C|family|height|part u32). A family's segment is its journals for a range of heights, sealed like blocks.
 pub const JOURNAL: &str = "core.v1.journal";
 /// Staked chains (crate::stake): C|B -> stake modifier after the block (32) | mark u8. Added
 /// without a version bump: an older file gets the table when opened, an older build ignores it.
@@ -66,6 +70,7 @@ static TABLES: &[TableDef] = &[
     TableDef::plain(MWEB_UTXO),
     TableDef::plain(MWEB_LEAF),
     TableDef::plain(MWEB_UNDO),
+    TableDef::plain(TOUCHED),
 ];
 
 fn add_addr_log(_w: &arcade_store::WriteTxn) -> arcade_store::Result<()> {

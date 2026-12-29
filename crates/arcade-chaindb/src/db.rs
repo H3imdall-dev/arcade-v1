@@ -627,6 +627,8 @@ pub struct ChainDb {
     caches: std::sync::Mutex<std::collections::HashMap<u16, Arc<std::sync::Mutex<CoinCache>>>>,
     /// Coin cache budget in bytes (0 = no cache): ARCADE_COIN_CACHE_MB, or set_coin_cache_mb.
     cache_bytes: std::sync::atomic::AtomicUsize,
+    /// The size from which a block's undo record and journal records are kept in parts ([`undo::PART`]).
+    undo_part: std::sync::atomic::AtomicUsize,
     /// Address builds running now: per chain, each step's progress (addrbuild).
     pub(crate) addr_progress: std::sync::Mutex<std::collections::HashMap<u16, [crate::addrbuild::StepProgress; 6]>>,
     /// Address builds from the first block join inputs to coins by sorted runs (crate::ixinit)
@@ -860,6 +862,7 @@ impl ChainDb {
             indexers: Default::default(),
             caches: Default::default(),
             cache_bytes: std::sync::atomic::AtomicUsize::new(cache_budget()),
+            undo_part: std::sync::atomic::AtomicUsize::new(undo::PART),
             addr_progress: Default::default(),
             addr_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_ADDR_JOIN").map(|v| v != "0").unwrap_or(true)),
             addr_coin_fast: std::sync::atomic::AtomicU8::new(0),
@@ -898,6 +901,7 @@ impl ChainDb {
             indexers: Default::default(),
             caches: Default::default(),
             cache_bytes: std::sync::atomic::AtomicUsize::new(0),
+            undo_part: std::sync::atomic::AtomicUsize::new(undo::PART),
             addr_progress: Default::default(),
             addr_join: std::sync::atomic::AtomicBool::new(std::env::var("ARCADE_ADDR_JOIN").map(|v| v != "0").unwrap_or(true)),
             addr_coin_fast: std::sync::atomic::AtomicU8::new(0),
@@ -1171,6 +1175,16 @@ impl ChainDb {
         };
         files.insert(c, s.clone());
         Ok(s)
+    }
+
+    /// The size from which a block's undo record and journal records are kept in parts ([`undo::PART`]); a test sets
+    /// it small.
+    pub fn set_undo_part(&self, bytes: usize) {
+        self.undo_part.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn undo_part(&self) -> usize {
+        self.undo_part.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether chain `c` has its own file.
@@ -1750,22 +1764,16 @@ impl ChainDb {
                 let hv = w.get(HEIGHT, &k_height(c, h))?.ok_or(StoreError::Corrupt { table: HEIGHT, why: "gap" })?;
                 let b = be_u32(&hv, 32);
                 let (blk, prevouts) = self.walk_block(w, params, &hv, &mut sealed_blocks)?;
-                let l = Logged::new(w).with_below(below.as_ref().map(|b| b as &dyn undo::Below));
+                // Its changes are added to the block's own undo record. A block connected without one gets none here:
+                // undoing the index rows alone would leave the block in place and its rows gone.
+                let undo = (h + UNDO_DEPTH > tip.height && h > 0 && w.contains(UNDO, &k_block(c, b))?).then_some((c, b));
+                let l = Logged::block(w, undo, self.undo_part()).with_below(below.as_ref().map(|b| b as &dyn undo::Below));
                 ix.connect(&BlockCtx { l: &l, params, block: &blk, height: h, prevouts: &prevouts })?;
                 for (family, tables) in ix.journals() {
                     crate::journal::write(&l, c, family, &tables, h, 0)?;
                 }
                 l.put(STATE, &ix_key(c, name), &h.to_be_bytes())?;
-                let ops = l.into_ops();
-                if h + UNDO_DEPTH > tip.height && h > 0 {
-                    // Added to the block's own record. A block connected without one gets none here: undoing the
-                    // index rows alone would leave the block in place and its rows gone.
-                    if let Some(v) = w.get(UNDO, &k_block(c, b))? {
-                        let mut all = undo::decode(&v)?;
-                        all.extend(ops);
-                        w.put(UNDO, &k_block(c, b), &undo::encode(&all))?;
-                    }
-                }
+                l.finish()?;
                 done += 1;
             }
             Ok(done)
@@ -1816,24 +1824,16 @@ impl ChainDb {
                 let hv = w.get(HEIGHT, &k_height(c, h))?.ok_or(StoreError::Corrupt { table: HEIGHT, why: "gap" })?;
                 let b = be_u32(&hv, 32);
                 let (blk, prevouts) = self.walk_block(w, params, &hv, &mut sealed_blocks)?;
-                let mut ops = Vec::new();
+                // Added to the block's own undo record, when it has one (see `backfill_for`).
+                let undo = (h + UNDO_DEPTH > tip.height && h > 0 && w.contains(UNDO, &k_block(c, b))?).then_some((c, b));
                 for ix in due {
-                    let l = Logged::new(w).with_below(below.as_ref().map(|b| b as &dyn undo::Below));
+                    let l = Logged::block(w, undo, self.undo_part()).with_below(below.as_ref().map(|b| b as &dyn undo::Below));
                     ix.connect(&BlockCtx { l: &l, params, block: &blk, height: h, prevouts: &prevouts })?;
                     for (family, tables) in ix.journals() {
                         crate::journal::write(&l, c, family, &tables, h, 0)?;
                     }
                     l.put(STATE, &ix_key(c, ix.name()), &h.to_be_bytes())?;
-                    ops.extend(l.into_ops());
-                }
-                if h + UNDO_DEPTH > tip.height && h > 0 {
-                    // Added to the block's own record. A block connected without one gets none here: undoing the
-                    // index rows alone would leave the block in place and its rows gone.
-                    if let Some(v) = w.get(UNDO, &k_block(c, b))? {
-                        let mut all = undo::decode(&v)?;
-                        all.extend(ops);
-                        w.put(UNDO, &k_block(c, b), &undo::encode(&all))?;
-                    }
+                    l.finish()?;
                 }
                 done += 1;
             }
@@ -1919,12 +1919,13 @@ impl ChainDb {
     /// Block `height`'s journal record of an index family (crate::journal): the stored row,
     /// else from the journal files (crate::jfiles), or once pruned, from the sealed copy. None when this arcade has no journal for it.
     pub fn journal(&self, c: u16, family: u8, height: u32) -> Result<Option<Vec<u8>>> {
-        if let Some(v) = self.store(c).read(|r| r.get(JOURNAL, &k_journal(c, family, height)))? {
+        if let Some(v) = self.store(c).read(|r| crate::journal::read(r, &k_journal(c, family, height)))? {
             return Ok(Some(v));
         }
         // Settled records moved out of the table (crate::jfiles), before a sealed copy is asked.
+        // (A version that knows no parts moves only the row that names them; the parts are still in the table.)
         if let Some(v) = crate::jfiles::get(&self.journal_dir(c), family, height)? {
-            return Ok(Some(v));
+            return self.store(c).read(|r| crate::journal::whole(r, &k_journal(c, family, height), v)).map(Some);
         }
         let f = self.sealed_journal.read().unwrap().clone();
         Ok(f.and_then(|f| f(c, family, height)))
@@ -1966,10 +1967,7 @@ impl ChainDb {
             let mut freed = 0u64;
             for h in first..=last {
                 let k = k_journal(c, family, h);
-                if let Some(v) = w.get(JOURNAL, &k)? {
-                    freed += v.len() as u64;
-                    w.del(JOURNAL, &k)?;
-                }
+                freed += crate::journal::forget(w, &k)?.unwrap_or(0);
             }
             Ok(freed)
         })?;
@@ -1986,7 +1984,7 @@ impl ChainDb {
             self.wstore(c)?.write(|w| {
                 let mut n = 0u64;
                 for h in rows_from.max(first)..=through {
-                    if w.del(JOURNAL, &k_journal(c, family, h))? {
+                    if crate::journal::forget(w, &k_journal(c, family, h))?.is_some() {
                         n += 1;
                     }
                 }
@@ -2994,7 +2992,7 @@ impl ChainDb {
                     break;
                 }
                 let use_cache = defer && self.cache_bytes.load(std::sync::atomic::Ordering::Relaxed) > 0;
-                tip = Some(connect_one(w, params, b, tip, &ixs, check, addr, !defer, if use_cache { Some(&mut *cc) } else { None }, log_from, below)?);
+                tip = Some(connect_one(w, params, b, tip, &ixs, check, addr, (!defer).then(|| self.undo_part()), if use_cache { Some(&mut *cc) } else { None }, log_from, below)?);
             }
             let t = tip.ok_or_else(|| other("nothing connected"))?;
             if !defer {
@@ -3028,18 +3026,16 @@ impl ChainDb {
             if tip.height == 0 {
                 return Err(other("refusing to disconnect genesis"));
             }
-            let rec = w.get(UNDO, &k_block(c, tip.b))?.ok_or_else(|| {
-                other(format!("no undo record for height {} (reorg deeper than {UNDO_DEPTH})", tip.height))
-            })?;
             // The undo puts the block's header row back as it was before the block connected: a mark set since stays.
             let hk = k_header(c, &tip.hash.0);
             let marked = w.get(HEADERS, &hk)?.is_some_and(|v| v[8] == STATUS_INVALID);
-            undo::apply_undo(w, &undo::decode(&rec)?)?;
+            if !undo::take_back(w, c, tip.b)? {
+                return Err(other(format!("no undo record for height {} (reorg deeper than {UNDO_DEPTH})", tip.height)));
+            }
             if let Some(mut v) = w.get(HEADERS, &hk)?.filter(|_| marked) {
                 v[8] = STATUS_INVALID;
                 w.put(HEADERS, &hk, &v)?;
             }
-            w.del(UNDO, &k_block(c, tip.b))?;
             let new = w.get(STATE, &k_state(c, "tip"))?.map(|v| decode_tip(&v)).ok_or_else(|| other("undo left no tip"))?;
             if new.height + 1 != tip.height {
                 return Err(other(format!("the undo record of height {} doesn't take its block back", tip.height)));
@@ -3108,9 +3104,9 @@ enum Addr {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// `undo`: keep the block's undo record. Far behind (deferring) there is none: those blocks
-/// are more than DEFER_BEHIND (20,000) deep, far past the UNDO_DEPTH (1,000) a reorg may undo,
-/// and their records would only be deleted again later.
+/// `undo`: keep the block's undo record, in parts of about this many bytes when it is longer ([`undo::PART`]). Far
+/// behind (deferring) there is none: those blocks are more than DEFER_BEHIND (20,000) deep, far past the UNDO_DEPTH
+/// (1,000) a reorg may undo, and their records would only be deleted again later.
 #[allow(clippy::too_many_arguments)]
 /// Walk the stored headers from height `floor` up (every stored header's parent is stored, so
 /// heights run without gaps). With `spread`, a header whose parent is invalid is marked invalid
@@ -3171,7 +3167,7 @@ fn connect_one(
     ixs: &[Arc<dyn Indexer>],
     check: bool,
     addr: Addr,
-    undo: bool,
+    undo: Option<usize>,
     mut cache: Option<&mut CoinCache>,
     log_from: Option<u32>,
     below: Option<&dyn undo::Below>,
@@ -3224,7 +3220,10 @@ fn connect_one(
     tadd(3, t_store);
 
     // Index changes, undo-logged.
-    let l = Logged::new(w).with_below(below);
+    if undo.is_some() {
+        undo::forget(w, c, b)?;
+    }
+    let l = Logged::block(w, undo.filter(|_| height > 0).map(|_| (c, b)), undo.unwrap_or(undo::PART)).with_below(below);
     // Deferred address rows: one log row each, keyed by height so they append.
     let seq = std::cell::Cell::new(0u32);
     let log = |tag: u8, key: &[u8], val: &[u8]| -> Result<()> {
@@ -3434,14 +3433,11 @@ fn connect_one(
     l.put(STATE, &k_state(c, "tip"), &encode_tip(&new_tip))?;
 
     let t_undo = std::time::Instant::now();
-    let ops = l.into_ops();
-    if height > 0 && undo {
-        w.put(UNDO, &k_block(c, b), &undo::encode(&ops))?;
-    }
+    l.finish()?;
     // Drop the undo record that just left the window.
     if height > UNDO_DEPTH {
         if let Some(v) = w.get(HEIGHT, &k_height(c, height - UNDO_DEPTH - 1))? {
-            w.del(UNDO, &k_block(c, be_u32(&v, 32)))?;
+            undo::forget(w, c, be_u32(&v, 32))?;
         }
     }
     tadd(6, t_undo);

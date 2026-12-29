@@ -624,7 +624,8 @@ struct Complete {
 struct Flot {
     offset: u64,
     iid: [u8; 36],
-    new: Option<NewIns>,
+    /// (Apart, since most have none: a pack's leavers are millions of these at a time.)
+    new: Option<Box<NewIns>>,
     /// Where an old one came from (for the riders).
     from: Option<Hash256>,
     /// It went to the fee (and lands in the coinbase): for the riders it went nowhere, as ord20-indexer has it (an
@@ -751,7 +752,7 @@ impl OrdIndexer {
                         iid,
                         from: None,
                         fee: false,
-                        new: Some(NewIns {
+                        new: Some(Box::new(NewIns {
                             reinscription,
                             unbound: in_value == 0 || env.unrecognized_even_field,
                             cursed: curse && !jubilant,
@@ -761,18 +762,18 @@ impl OrdIndexer {
                             txid,
                             pos,
                             parents,
-                        }),
+                        })),
                     });
                     inscribed.entry(to).or_insert((iid, 0, (j, 1))).1 += 1;
                     counter += 1;
                 }
             }
             // A parent counts only once, and only when it is in this transaction.
-            let here: Vec<[u8; 36]> = floating.iter().map(|f| f.iid).collect();
-            for f in floating.iter_mut() {
-                if let Some(n) = f.new.as_mut() {
-                    let mut seen = Vec::new();
-                    n.parents.retain(|pid| here.contains(pid) && !seen.contains(pid) && { seen.push(*pid); true });
+            if floating.iter().any(|f| f.new.as_ref().is_some_and(|n| !n.parents.is_empty())) {
+                let here: std::collections::HashSet<[u8; 36]> = floating.iter().map(|f| f.iid).collect();
+                for n in floating.iter_mut().filter_map(|f| f.new.as_mut()) {
+                    let mut seen = std::collections::HashSet::new();
+                    n.parents.retain(|pid| here.contains(pid) && seen.insert(*pid));
                 }
             }
             floating.sort_by_key(|f| f.offset);
@@ -868,59 +869,26 @@ impl OrdIndexer {
     /// A Bitcoin-kind pack whose span is (partly) in a transaction's outputs: where it lands. `shift`: where its `rel`
     /// 0 sits in the transaction's value; `ends`: where each output ends; `burns`: which outputs are burns. When the
     /// whole span lands in one output that isn't a burn, the pack keeps every member there. Otherwise its members are
-    /// counted, a page at a time: the output (not a burn) that gets the most of them keeps the pack, narrowed to them,
+    /// counted ([`shares`]): the output (not a burn) that gets the most of them keeps the pack, narrowed to them,
     /// and every other member leaves it as a loose one (`leavers`, in member order, which is their order in the
     /// transaction), to land as a loose one would: in another output, a burn (marked burned, each), the fee (`fee`:
     /// these come from the coinbase's value space) or nowhere. The output that keeps it, if one does.
     #[allow(clippy::too_many_arguments)]
     fn pack_lands(&self, l: &Logged, c: u16, id: &[u8; 36], pk: &mut Pack, shift: i128, ends: &[u64], burns: &[bool], fee: bool, leavers: &mut Vec<Flot>) -> Result<Option<usize>> {
-        let place = |pos: u64| ends.iter().position(|end| pos < *end);
         let at = |rel: u64| (shift + rel as i128).max(0) as u64;
-        if let (Some(a), Some(b)) = (place(at(pk.lo)), place(at(pk.hi))) {
+        if let (Some(a), Some(b)) = (output_at(ends, at(pk.lo)), output_at(ends, at(pk.hi))) {
             if a == b && !burns[a] {
                 return Ok(Some(a));
             }
         }
-        let pre = member_prefix(c, id);
-        // Output -> (count, lowest rel, highest rel).
-        let mut per: std::collections::BTreeMap<usize, (u64, u64, u64)> = std::collections::BTreeMap::new();
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let (rows, next) = l.scan_page(MEMBER, &pre, after.as_deref(), self.member_page)?;
-            for (key, _) in &rows {
-                if let Some((rel, _)) = member_of(key) {
-                    if let Some(o) = place(at(rel)).filter(|o| !burns[*o]) {
-                        let s = per.entry(o).or_insert((0, u64::MAX, 0));
-                        s.0 += 1;
-                        s.1 = s.1.min(rel);
-                        s.2 = s.2.max(rel);
-                    }
-                }
-            }
-            match next {
-                Some(n) => after = Some(n),
-                None => break,
-            }
-        }
-        // The output with the most members keeps the pack (the first such, by output order).
-        let stay = per.iter().max_by(|a, b| a.1 .0.cmp(&b.1 .0).then(b.0.cmp(a.0))).map(|(o, _)| *o);
-        (pk.lo, pk.hi, pk.count) = stay.and_then(|o| per.get(&o)).map(|(n, lo, hi)| (*lo, *hi, *n)).unwrap_or((u64::MAX, 0, 0));
-        let from = pk.txid;
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let (rows, next) = l.scan_page(MEMBER, &pre, after.as_deref(), self.member_page)?;
-            for (key, _) in &rows {
-                let Some((rel, iid)) = member_of(key) else { continue };
-                let pos = at(rel);
-                if stay.is_none() || place(pos) != stay {
-                    l.del(MEMBER, key)?;
-                    leavers.push(Flot { offset: pos, iid, new: None, from: Some(from), fee });
-                }
-            }
-            match next {
-                Some(n) => after = Some(n),
-                None => break,
-            }
+        let mut per = shares(l, member_prefix(c, id), pk.count, shift, ends, self.member_page)?;
+        per.retain(|s| s.out.is_some_and(|o| !burns[o]));
+        let stay = keeper(&per);
+        (pk.lo, pk.hi, pk.count) = stay.map(|s| (s.first, s.last, s.count)).unwrap_or((u64::MAX, 0, 0));
+        let stay = stay.and_then(|s| s.out);
+        let mut all = Leavers::new(member_prefix(c, id), shift, stay, pk.txid, ends);
+        while let Some((offset, iid)) = all.next(l, self.member_page)? {
+            leavers.push(Flot { offset, iid, new: None, from: Some(all.from), fee });
         }
         Ok(stay)
     }
@@ -961,7 +929,7 @@ impl OrdIndexer {
         let c = p.chain_no;
         let iid = f.iid;
         let s = iid_str(&iid);
-        let Some(n) = f.new else {
+        let Some(n) = f.new.map(|n| *n) else {
             // An old one moves.
             match at {
                 Some((txid, vout, off, script)) => {
@@ -1150,14 +1118,134 @@ impl Moves {
     }
 }
 
+/// The output that takes place `pos` of a transaction's value (None: past them all). `ends`: where each output ends,
+/// so in ascending order: found by halving, since a pack asks it for each of its members.
+fn output_at(ends: &[u64], pos: u64) -> Option<usize> {
+    let o = ends.partition_point(|end| *end <= pos);
+    (o < ends.len()).then_some(o)
+}
+
+/// The first `rel` that lands past output `o`, for a pack whose `rel` 0 sits at `shift` (0: it takes none).
+fn past(ends: &[u64], shift: i128, o: usize) -> u64 {
+    match ends[o] {
+        0 => 0,
+        end => (end as i128 - shift).clamp(0, u64::MAX as i128) as u64,
+    }
+}
+
+/// What a split pack brings one place: an output (or the fee: None), how many members, the first's and last's `rel`.
+#[derive(Clone, Copy, Debug)]
+struct Share {
+    out: Option<usize>,
+    count: u64,
+    first: u64,
+    last: u64,
+}
+
+/// The share that keeps the pack: the output with the most members (the first such, by output order).
+fn keeper(shares: &[Share]) -> Option<Share> {
+    shares.iter().filter(|s| s.out.is_some()).max_by(|a, b| a.count.cmp(&b.count).then(b.out.cmp(&a.out))).copied()
+}
+
+/// How the `count` members under `prefix` fall to a transaction's outputs, in their order. Members of one output are
+/// one stretch of rows, so each stretch is found by its first row, and they are read side by side, a page of each in
+/// turn, until only one isn't read to its end: that one has the members left over. So a split costs what leaves the
+/// pack, not what stays. `page`: the most rows read at a time.
+fn shares(l: &Logged, prefix: Vec<u8>, count: u64, shift: i128, ends: &[u64], page: usize) -> Result<Vec<Share>> {
+    struct Reading {
+        share: Share,
+        /// The first `rel` past it (None: it runs to the last member).
+        end: Option<u64>,
+        after: Vec<u8>,
+        done: bool,
+    }
+    let from = |rel: u64| [&prefix[..], &rel.to_be_bytes()].concat();
+    let mut all: Vec<Reading> = Vec::new();
+    let mut start = 0u64;
+    while let Some((rel, _)) = first_after(l, &prefix, &from(start))? {
+        let out = output_at(ends, (shift + rel as i128).max(0) as u64);
+        let end = out.map(|o| past(ends, shift, o));
+        all.push(Reading { share: Share { out, count: 0, first: rel, last: rel }, end, after: from(rel), done: false });
+        match end {
+            Some(e) => start = e,
+            None => break,
+        }
+    }
+    let mut read = 16.min(page.max(1));
+    let mut open = all.len();
+    // How many stretches may stay unread.
+    let mut unread = 1;
+    loop {
+        while open > unread {
+            for x in all.iter_mut().filter(|x| !x.done) {
+                if open == unread {
+                    break;
+                }
+                let (rows, next) = l.scan_page(MEMBER, &prefix, Some(&x.after), read)?;
+                for (key, _) in &rows {
+                    let Some((rel, _)) = member_of(key) else { continue };
+                    if x.end.is_some_and(|e| rel >= e) {
+                        x.done = true;
+                        break;
+                    }
+                    x.share.count += 1;
+                    x.share.last = rel;
+                }
+                match next {
+                    Some(n) if !x.done => x.after = n,
+                    _ => {
+                        x.done = true;
+                        open -= 1;
+                    }
+                }
+            }
+            read = (read * 2).min(page.max(1));
+        }
+        let others: u64 = all.iter().filter(|x| x.done).map(|x| x.share.count).sum();
+        let Some(x) = all.iter_mut().find(|x| !x.done) else { break };
+        let Some(left) = count.checked_sub(others).filter(|n| *n >= x.share.count.max(1)) else {
+            // The pack's row can't be right about how many it has: they are all counted.
+            unread = 0;
+            continue;
+        };
+        x.share.count = left;
+        let upto = match x.end {
+            Some(e) => from(e),
+            None => [&prefix[..], &[0xff; 45]].concat(),
+        };
+        x.share.last = l.last_before(MEMBER, &upto)?.as_deref().and_then(member_of).map_or(x.share.last, |m| m.0);
+        break;
+    }
+    Ok(all.into_iter().map(|x| x.share).collect())
+}
+
+/// The first member under a pack's `prefix` after the key `after`.
+fn first_after(l: &Logged, prefix: &[u8], after: &[u8]) -> Result<Option<(u64, [u8; 36])>> {
+    let mut after = after.to_vec();
+    // Over an overlay a page may hold only members that left the pack since: the next page is longer.
+    let mut most = 1;
+    loop {
+        let (rows, next) = l.scan_page(MEMBER, prefix, Some(&after), most)?;
+        most = (most * 4).min(4_096);
+        if let Some(m) = rows.first().and_then(|(k, _)| member_of(k)) {
+            return Ok(Some(m));
+        }
+        match next {
+            Some(n) => after = n,
+            None => return Ok(None),
+        }
+    }
+}
+
 /// The members leaving one split pack (all of them when the pack goes to the fee whole), a page at a time in member
-/// order, which is their order in the transaction. Each page's rows are taken out of `ord.v1.member` as it is read.
+/// order, which is their order in the transaction. Each page's rows are taken out of `ord.v1.member` as it is read;
+/// the stretch that stays isn't read.
 struct Leavers {
     prefix: Vec<u8>,
     /// A member's place in the transaction's value is `shift + rel`.
     shift: i128,
-    /// The output that keeps the pack: its members stay.
-    stay: Option<usize>,
+    /// The `rel`s that stay (from, to before): those the output that keeps the pack takes.
+    stay: Option<(u64, u64)>,
     /// The pack's coin before this transaction: where every one of them comes from.
     from: Hash256,
     after: Option<Vec<u8>>,
@@ -1166,22 +1254,26 @@ struct Leavers {
 }
 
 impl Leavers {
-    fn new(prefix: Vec<u8>, shift: i128, stay: Option<usize>, from: Hash256) -> Leavers {
+    /// `stay`: the output that keeps the pack; `ends`: where each output ends.
+    fn new(prefix: Vec<u8>, shift: i128, stay: Option<usize>, from: Hash256, ends: &[u64]) -> Leavers {
+        // What an output takes begins where the ones before it end.
+        let stay = stay.map(|o| (if o == 0 { 0 } else { past(ends, shift, o - 1) }, past(ends, shift, o)));
         Leavers { prefix, shift, stay, from, after: None, more: true, page: std::collections::VecDeque::new() }
     }
 
-    /// The next leaver: (its place in the transaction's value, its id). `ends`: where each output ends.
-    fn next(&mut self, l: &Logged, ends: &[u64], page: usize) -> Result<Option<(u64, [u8; 36])>> {
+    /// The next leaver: (its place in the transaction's value, its id).
+    fn next(&mut self, l: &Logged, page: usize) -> Result<Option<(u64, [u8; 36])>> {
         while self.page.is_empty() && self.more {
-            let (rows, next) = l.scan_page(MEMBER, &self.prefix, self.after.as_deref(), page)?;
+            let (rows, mut next) = l.scan_page(MEMBER, &self.prefix, self.after.as_deref(), page)?;
             for (key, _) in &rows {
                 let Some((rel, iid)) = member_of(key) else { continue };
-                let pos = (self.shift + rel as i128).max(0) as u64;
-                let o = ends.iter().position(|end| pos < *end);
-                if o.is_none() || o != self.stay {
-                    l.del(MEMBER, key)?;
-                    self.page.push_back((pos, iid));
+                if let Some((_, to)) = self.stay.filter(|s| rel >= s.0 && rel < s.1) {
+                    // On from the stretch that stays.
+                    next = Some([&self.prefix[..], &to.to_be_bytes()].concat());
+                    break;
                 }
+                l.del(MEMBER, key)?;
+                self.page.push_back(((self.shift + rel as i128).max(0) as u64, iid));
             }
             match next {
                 Some(n) => self.after = Some(n),
@@ -1324,16 +1416,18 @@ impl OrdIndexer {
         // Parents (pepecoin, single-tx envelopes): indexed and carried here -> output 1, offset 0. A parent in a pack
         // leaves it here (its member row goes) and is placed as a loose one.
         let mut parents: Vec<[u8; 36]> = Vec::new();
+        let mut is_parent: std::collections::HashSet<[u8; 36]> = std::collections::HashSet::new();
         if let Some((_, cm)) = &birth {
             if d == Dialect::Pepecoin && cm.single {
                 for (key, v) in &cm.tags {
                     if key.as_slice() == b"parent" {
                         if let Some(pid) = id_from_tag(v).and_then(|s| parse_iid(&s)) {
-                            if parents.contains(&pid) || l.get(IDS, &k(c, &pid))?.is_none() {
+                            if is_parent.contains(&pid) || l.get(IDS, &k(c, &pid))?.is_none() {
                                 continue;
                             }
-                            if carried.iter().any(|x| x.1 == pid) {
+                            if from.contains_key(&pid) {
                                 parents.push(pid);
+                                is_parent.insert(pid);
                             } else if let Some(crate::ordpack::At::Packed { id, rel }) = l.get(AT, &k(c, &pid))?.as_deref().and_then(parse_at) {
                                 if let Some((j, _, pk)) = packs_in.iter_mut().find(|x| x.1 == id) {
                                     l.del(MEMBER, &member_key(c, &id, rel, &pid))?;
@@ -1341,6 +1435,7 @@ impl OrdIndexer {
                                     carried.push((ib[*j] + pk.offset(rel), pid));
                                     from.insert(pid, pk.txid);
                                     parents.push(pid);
+                                    is_parent.insert(pid);
                                 }
                             }
                         }
@@ -1352,7 +1447,7 @@ impl OrdIndexer {
         let mut at_zero = carried.iter().any(|x| x.0 == 0);
         // The packs: a pack whose span lands in one output moves as one row; a split one gives up the members that
         // don't land with most of them, and those are placed below as loose ones.
-        let place = |pos: u64| ends.iter().position(|end| pos < *end);
+        let place = |pos: u64| output_at(&ends, pos);
         // The members leaving each split pack, read a page at a time when they are placed below: a coin of millions
         // sent to the fee whole never has its members in memory at once (second review of #91, point 3).
         let mut leavers: Vec<Leavers> = Vec::new();
@@ -1379,37 +1474,18 @@ impl OrdIndexer {
                 // The whole span is past the last output: every member goes to the fee, and there is nothing to
                 // count first.
                 (None, None) => {
-                    leavers.push(Leavers::new(pre, shift, None, pk.txid));
+                    leavers.push(Leavers::new(pre, shift, None, pk.txid, &ends));
                     None
                 }
                 _ => {
-                    // Read a page of members at a time (review of #91, point 6). Here they are counted: how many
-                    // land in each output, and the first and last of them (members are read in `rel` order, which
-                    // is their order in the transaction). The ones that leave are read again when they are placed.
-                    // Output -> (count, lowest rel, highest rel).
-                    let mut per: std::collections::BTreeMap<usize, (u64, u64, u64)> = std::collections::BTreeMap::new();
-                    let mut after: Option<Vec<u8>> = None;
-                    loop {
-                        let (rows, next) = l.scan_page(MEMBER, &pre, after.as_deref(), self.member_page)?;
-                        for (key, _) in &rows {
-                            if let Some((rel, _)) = member_of(key) {
-                                if let Some(o) = place((shift + rel as i128).max(0) as u64) {
-                                    let s = per.entry(o).or_insert((0, u64::MAX, 0));
-                                    s.0 += 1;
-                                    s.1 = s.1.min(rel);
-                                    s.2 = s.2.max(rel);
-                                }
-                            }
-                        }
-                        match next {
-                            Some(n) => after = Some(n),
-                            None => break,
-                        }
-                    }
-                    // The output with the most members keeps the pack (the first such, by output order).
-                    let stay = per.iter().max_by(|a, b| a.1 .0.cmp(&b.1 .0).then(b.0.cmp(a.0))).map(|(o, _)| *o);
+                    // Here they are only counted ([`shares`]): how many land in each output, and the first and last
+                    // of them. The ones that leave are read a page at a time when they are placed (review of #91,
+                    // point 6).
+                    let per = shares(l, pre.clone(), pk.count, shift, &ends, self.member_page)?;
+                    let stay = keeper(&per).and_then(|s| s.out);
                     (pk.lo, pk.hi, pk.count) = (u64::MAX, 0, 0);
-                    for (o, (count, first, last)) in per {
+                    for Share { out, count, first, last } in per {
+                        let Some(o) = out else { continue };
                         if Some(o) == stay {
                             (pk.lo, pk.hi, pk.count) = (first, last, count);
                             continue;
@@ -1421,7 +1497,7 @@ impl OrdIndexer {
                         s.1 = s.1.max(off(last));
                         s.2 += count;
                     }
-                    leavers.push(Leavers::new(pre, shift, stay, pk.txid));
+                    leavers.push(Leavers::new(pre, shift, stay, pk.txid, &ends));
                     stay
                 }
             };
@@ -1445,10 +1521,10 @@ impl OrdIndexer {
         carried.sort_by_key(|x| x.0); // stable: input order kept
         let bid = birth.as_ref().map(|b| b.0);
         let dest_of = |pp: u64, iid: &[u8; 36]| -> Option<(u32, u64)> {
-            if parents.contains(iid) && tx.outputs.len() > 1 {
+            if is_parent.contains(iid) && tx.outputs.len() > 1 {
                 Some((1u32, 0u64))
             } else {
-                ends.iter().position(|end| pp < *end).map(|kk| (kk as u32, pp - if kk == 0 { 0 } else { ends[kk - 1] }))
+                output_at(&ends, pp).map(|kk| (kk as u32, pp - if kk == 0 { 0 } else { ends[kk - 1] }))
             }
         };
         // New packs: an output that gets at least PACK_MIN carried inscriptions (not the birth, not a parent) packs
@@ -1457,7 +1533,7 @@ impl OrdIndexer {
         let mut forming: std::collections::BTreeMap<u32, (u64, u64, u64)> = std::collections::BTreeMap::new();
         if packing {
             for (pp, iid) in &carried {
-                if let (Some((vout, off)), false) = (dest_of(*pp, iid), parents.contains(iid)) {
+                if let (Some((vout, off)), false) = (dest_of(*pp, iid), is_parent.contains(iid)) {
                     let s = forming.entry(vout).or_insert((u64::MAX, 0, 0));
                     s.0 = s.0.min(off);
                     s.1 = s.1.max(off);
@@ -1481,7 +1557,7 @@ impl OrdIndexer {
             heap.push(std::cmp::Reverse((*pp, 0, *iid)));
         }
         for (n, lv) in leavers.iter_mut().enumerate() {
-            if let Some((pp, iid)) = lv.next(l, &ends, self.member_page)? {
+            if let Some((pp, iid)) = lv.next(l, self.member_page)? {
                 heap.push(std::cmp::Reverse((pp, n + 1, iid)));
             }
         }
@@ -1501,7 +1577,7 @@ impl OrdIndexer {
                 }
                 from.get(iid).copied()
             } else if src < birth_src {
-                if let Some((pp, iid)) = leavers[src - 1].next(l, &ends, self.member_page)? {
+                if let Some((pp, iid)) = leavers[src - 1].next(l, self.member_page)? {
                     heap.push(std::cmp::Reverse((pp, src, iid)));
                 }
                 Some(leavers[src - 1].from)
@@ -1512,7 +1588,7 @@ impl OrdIndexer {
             let s = iid_str(iid);
             match dest_of(pp, iid) {
                 Some((vout, off)) => {
-                    match forming.get(&vout).filter(|_| !is_birth && !parents.contains(iid)) {
+                    match forming.get(&vout).filter(|_| !is_birth && !is_parent.contains(iid)) {
                         Some((base, _, _)) => {
                             let id = iid_bytes(&txid, vout);
                             l.put(MEMBER, &member_key(c, &id, off - base, iid), &[])?;
@@ -1692,7 +1768,7 @@ fn first_rows(l: &Logged, table: &str, prefix: &[u8], n: usize) -> Result<Vec<Ve
 fn forming(flots: &[Flot], ends: &[u64]) -> std::collections::BTreeMap<u32, (u64, u64, u64)> {
     let mut m: std::collections::BTreeMap<u32, (u64, u64, u64)> = std::collections::BTreeMap::new();
     for f in flots.iter().filter(|f| f.new.is_none()) {
-        if let Some(o) = ends.iter().position(|end| f.offset < *end) {
+        if let Some(o) = output_at(ends, f.offset) {
             let off = f.offset - if o == 0 { 0 } else { ends[o - 1] };
             let s = m.entry(o as u32).or_insert((u64::MAX, 0, 0));
             s.0 = s.0.min(off);

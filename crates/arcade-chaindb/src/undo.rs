@@ -1,7 +1,17 @@
 //! Undo logging: every index change a block makes is recorded so the block can be
 //! disconnected exactly, in one transaction, on a reorg. Tables are recorded by name, so
 //! add-on indexes (tags, profiles, ord, ...) are undone the same way as core tables.
+//!
+//! What is kept of a row is its value before the block, once, however often the block changed it;
+//! a row that ends as it began leaves nothing. A block of ordinary size has its record in one row
+//! of `core.v1.undo` (C|B), in the form every version writes. One past the part size ([`PART`]) is
+//! kept in parts: C|B says how many, C|B|i holds the i-th, each in that same form; they are undone
+//! from the last to the first, so more can be added at the end (an index caught up later). While
+//! such a block is read, the rows it changed go to a scratch table (`core.v1.touched`, empty again
+//! before the write ends) each time they pass the part size, so memory stays bounded.
 
+use crate::db::Rd;
+use crate::schema::{k_block, TOUCHED, UNDO};
 use arcade_store::{ReadTxn, Result, StoreError, WriteTxn, MAX_KEY};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -483,6 +493,19 @@ impl Overlay {
         m.into_iter().take(limit).collect()
     }
 
+    /// The overlay's last row of `table` before `upto`: its key, and whether it is there (or deleted).
+    fn last_before(&self, table: &str, upto: &[u8]) -> Option<(Vec<u8>, bool)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let last = |t: &BTreeMap<Vec<u8>, Option<Vec<u8>>>| t.range::<[u8], _>((Unbounded, Excluded(upto))).next_back().map(|(k, v)| (k.clone(), v.is_some()));
+        let own = self.tables.borrow().get(table).and_then(last);
+        let frozen = self.frozen.borrow().as_ref().and_then(|f| f.get(table)).and_then(last);
+        // The overlay's own rows are newer than the frozen ones.
+        match (own, frozen) {
+            (Some(o), Some(f)) => Some(if f.0 > o.0 { f } else { o }),
+            (o, f) => o.or(f),
+        }
+    }
+
     fn range(&self, table: &str, prefix: &[u8]) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
         let under = |t: &BTreeMap<Vec<u8>, Option<Vec<u8>>>| -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
             t.range(prefix.to_vec()..).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -646,22 +669,100 @@ enum Under<'a, 'db> {
     Over(&'a ReadTxn<'db>, &'a Overlay),
 }
 
+/// The memory a block's changed rows may take before they go to the scratch table, and about the
+/// size of an undo record's (and a journal record's, crate::journal) parts.
+pub const PART: usize = 32 << 20;
+/// What a changed row takes in memory beside its key and old value, about.
+const ROW_COST: usize = 128;
+/// Rows of the scratch table read at a time.
+const PAGE: usize = 1_024;
+
+/// A row the block changed.
+struct Row {
+    /// Its value before the block (kept only for an undo record).
+    old: Option<Vec<u8>>,
+    /// Whether it was there before the block, and is now.
+    was: bool,
+    now: bool,
+    /// It is again what it was before the block (known only with an undo record).
+    same: bool,
+    /// The number of the last change to it.
+    last: u64,
+}
+
+impl Row {
+    /// Its row in the scratch table: the last change's number, whether it was there, its value then.
+    fn encode(&self) -> Vec<u8> {
+        let old = self.old.as_deref().unwrap_or(&[]);
+        let mut v = Vec::with_capacity(9 + old.len());
+        v.extend_from_slice(&self.last.to_be_bytes());
+        v.push(self.was as u8);
+        v.extend_from_slice(old);
+        v
+    }
+}
+
+/// What a block changed so far.
+#[derive(Default)]
+struct Log {
+    /// By table (its place here is its number in the scratch table), in key order.
+    tables: Vec<(String, BTreeMap<Box<[u8]>, Row>)>,
+    /// Values added to dup tables: (table, key, value).
+    added: Vec<(String, Vec<u8>, Vec<u8>)>,
+    /// Changes so far.
+    steps: u64,
+    /// Memory the rows take, about, since they last went to the scratch table.
+    bytes: usize,
+    /// Rows went to the scratch table: it holds them with their first old value.
+    spilled: bool,
+}
+
+impl Log {
+    fn id(&mut self, table: &str) -> usize {
+        match self.tables.iter().position(|(n, _)| n == table) {
+            Some(i) => i,
+            None => {
+                self.tables.push((table.to_string(), BTreeMap::new()));
+                self.tables.len() - 1
+            }
+        }
+    }
+}
+
 /// A write transaction view that records the inverse of every change. Over an [`Overlay`]
 /// (a bulk build) the changes go to the overlay instead and the store is only read.
 pub struct Logged<'a, 'db> {
     under: Under<'a, 'db>,
-    ops: RefCell<Vec<UndoOp>>,
+    log: RefCell<Log>,
+    /// Whether changes are noted at all (for journals and the undo record).
+    noted: bool,
+    /// The block (chain, number) whose undo record the changes go to.
+    undo: Option<(u16, u32)>,
+    part: usize,
     below: Option<&'a dyn Below>,
 }
 
 impl<'a, 'db> Logged<'a, 'db> {
+    /// A view that writes and notes nothing: no undo record and no journal can come of it.
     pub fn new(w: &'a WriteTxn<'db>) -> Self {
-        Logged { under: Under::Store(w), ops: RefCell::new(Vec::new()), below: None }
+        Logged { under: Under::Store(w), log: RefCell::default(), noted: false, undo: None, part: PART, below: None }
+    }
+
+    /// A view for one block's changes: its indexes' journals can be written from them, and with `undo` (chain,
+    /// block number) they are added to that block's undo record by [`finish`](Self::finish), which must be called
+    /// once the block is read, with or without a record. `part`: see [`PART`].
+    pub fn block(w: &'a WriteTxn<'db>, undo: Option<(u16, u32)>, part: usize) -> Self {
+        Logged { under: Under::Store(w), log: RefCell::default(), noted: true, undo, part: part.max(1), below: None }
     }
 
     /// A view that reads `r` through `over` and writes to `over` only.
     pub fn over(r: &'a ReadTxn<'db>, over: &'a Overlay) -> Self {
-        Logged { under: Under::Over(r, over), ops: RefCell::new(Vec::new()), below: None }
+        Logged { under: Under::Over(r, over), log: RefCell::default(), noted: true, undo: None, part: usize::MAX, below: None }
+    }
+
+    /// The size from which a journal record is written in parts (None over an overlay: whole).
+    pub(crate) fn part(&self) -> Option<usize> {
+        matches!(self.under, Under::Store(_)).then_some(self.part)
     }
 
     /// Rows the tables no longer (or do not yet) hold are read from `below`.
@@ -781,6 +882,31 @@ impl<'a, 'db> Logged<'a, 'db> {
         }
     }
 
+    /// The last key of `table` before `upto`, if any.
+    pub fn last_before(&self, table: &str, upto: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.under {
+            Under::Store(w) => w.last_before(table, upto),
+            Under::Over(r, o) => {
+                let mut upto = upto.to_vec();
+                loop {
+                    let stored = r.last_before(table, &upto)?;
+                    let over = o.last_before(table, &upto);
+                    match (stored, over) {
+                        (s, None) => return Ok(s),
+                        // The overlay's row decides, also about the stored one of the same key.
+                        (s, Some((k, there))) if s.as_ref().is_none_or(|s| *s <= k) => {
+                            if there {
+                                return Ok(Some(k));
+                            }
+                            upto = k;
+                        }
+                        (s, _) => return Ok(s),
+                    }
+                }
+            }
+        }
+    }
+
     /// Write a row. One whose key no table takes ([`MAX_KEY`]: a key made of text from the chain can be longer) is
     /// left out, the same on every arcade: the index's rules never decide on it, and the block it came in is kept
     /// (before, the store refused the whole block, again at every try).
@@ -796,8 +922,7 @@ impl<'a, 'db> Logged<'a, 'db> {
             Under::Store(w) => w.put(table, key, val)?,
             Under::Over(_, o) => o.set(table, key, Some(val)),
         }
-        self.ops.borrow_mut().push(UndoOp::Restore { table: table.into(), key: key.to_vec(), old });
-        Ok(())
+        self.note(table, key, old, Some(val))
     }
 
     /// Write a row that says something of this arcade only, in the block's own write: it is neither taken back with the
@@ -820,7 +945,7 @@ impl<'a, 'db> Logged<'a, 'db> {
                 }
                 Under::Over(_, o) => o.set(table, key, None),
             }
-            self.ops.borrow_mut().push(UndoOp::Restore { table: table.into(), key: key.to_vec(), old: Some(old) });
+            self.note(table, key, Some(old), None)?;
         }
         Ok(())
     }
@@ -831,41 +956,175 @@ impl<'a, 'db> Logged<'a, 'db> {
             return Ok(());
         }
         self.w().put(table, key, val)?;
-        self.ops.borrow_mut().push(UndoOp::DupAdded { table: table.into(), key: key.to_vec(), val: val.to_vec() });
+        if self.undo.is_some() {
+            self.log.borrow_mut().added.push((table.into(), key.to_vec(), val.to_vec()));
+        }
+        Ok(())
+    }
+
+    /// Note that a row went from `old` to `val`.
+    fn note(&self, table: &str, key: &[u8], old: Option<Vec<u8>>, val: Option<&[u8]>) -> Result<()> {
+        if !self.noted {
+            return Ok(());
+        }
+        let full = {
+            let mut g = self.log.borrow_mut();
+            let log = &mut *g;
+            let last = log.steps;
+            log.steps += 1;
+            let id = log.id(table);
+            let rows = &mut log.tables[id].1;
+            if let Some(row) = rows.get_mut(key) {
+                row.now = val.is_some();
+                row.same = self.undo.is_some() && row.old.as_deref() == val;
+                row.last = last;
+            } else {
+                let was = old.is_some();
+                let old = old.filter(|_| self.undo.is_some());
+                log.bytes += ROW_COST + key.len() + old.as_ref().map_or(0, |v| v.len());
+                rows.insert(key.into(), Row { old, was, now: val.is_some(), same: false, last });
+            }
+            log.bytes >= self.part
+        };
+        if full {
+            self.spill()?;
+        }
+        Ok(())
+    }
+
+    /// The rows noted in memory go to the scratch table, each with the old value it was first noted with. (One
+    /// whose key leaves no room for the table's number stays: such a key is a couple of KB, and the block paid
+    /// for it.) Nothing over an overlay, which holds its rows in memory anyway.
+    fn spill(&self) -> Result<()> {
+        let Under::Store(w) = self.under else { return Ok(()) };
+        let mut g = self.log.borrow_mut();
+        let log = &mut *g;
+        if !log.spilled {
+            w.clear(TOUCHED)?;
+            log.spilled = true;
+        }
+        for (id, (_, rows)) in log.tables.iter_mut().enumerate() {
+            let id = u8::try_from(id).map_err(|_| StoreError::Other("a block changed rows of more than 256 tables".into()))?;
+            for (key, row) in std::mem::take(rows) {
+                if key.len() >= MAX_KEY {
+                    rows.insert(key, row);
+                    continue;
+                }
+                let k = [&[id], &key[..]].concat();
+                let v = match w.get(TOUCHED, &k)? {
+                    Some(mut v) => {
+                        v[..8].copy_from_slice(&row.last.to_be_bytes());
+                        v
+                    }
+                    None => row.encode(),
+                };
+                w.put(TOUCHED, &k, &v)?;
+            }
+        }
+        log.bytes = 0;
         Ok(())
     }
 
     /// Changes recorded so far.
     pub fn len(&self) -> usize {
-        self.ops.borrow().len()
+        self.log.borrow().steps as usize
     }
 
-    /// The (table, key) pairs of the changes recorded since `from` (a [`Logged::len`]).
-    pub fn touched_since(&self, from: usize) -> Vec<(String, Vec<u8>)> {
-        self.ops
-            .borrow()
-            .get(from..)
-            .unwrap_or(&[])
-            .iter()
-            .map(|op| match op {
-                UndoOp::Restore { table, key, .. } | UndoOp::DupAdded { table, key, .. } => (table.clone(), key.clone()),
-            })
-            .collect()
+    /// The rows of `tables` changed since `from` (a [`Logged::len`]), each once, by table name and key. `f` may
+    /// write other rows.
+    pub fn touched_since(&self, tables: &[&str], from: usize, f: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<()> {
+        if !self.noted {
+            return Err(StoreError::Other("a journal asked of a view that notes no changes".into()));
+        }
+        let mut names: Vec<&str> = tables.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            let (id, spilled, held) = {
+                let g = self.log.borrow();
+                let Some(id) = g.tables.iter().position(|(n, _)| n == name) else { continue };
+                let held: Vec<Box<[u8]>> = g.tables[id].1.iter().filter(|(_, r)| r.last >= from as u64).map(|(k, _)| k.clone()).collect();
+                (id as u8, g.spilled, held)
+            };
+            let mut held = held.into_iter().peekable();
+            if let (true, Under::Store(w)) = (spilled, &self.under) {
+                let mut after: Option<Vec<u8>> = None;
+                loop {
+                    let page = w.scan_after(TOUCHED, &[id], after.as_deref(), PAGE)?;
+                    for (k, v) in &page {
+                        if u64::from_be_bytes(v[..8].try_into().unwrap()) < from as u64 {
+                            continue;
+                        }
+                        let key = &k[1..];
+                        while let Some(h) = held.next_if(|h| h[..] <= *key) {
+                            if h[..] != *key {
+                                f(name, &h)?;
+                            }
+                        }
+                        f(name, key)?;
+                    }
+                    if page.len() < PAGE {
+                        break;
+                    }
+                    after = page.last().map(|x| x.0.clone());
+                }
+            }
+            for h in held {
+                f(name, &h)?;
+            }
+        }
+        Ok(())
     }
 
-    /// Each change recorded since `from` (a [`Logged::len`]), in order: its table, its key and
-    /// whether the row was there before the change.
-    pub fn each_since(&self, from: usize, mut f: impl FnMut(&str, &[u8], bool)) {
-        for op in self.ops.borrow().get(from..).unwrap_or(&[]) {
-            match op {
-                UndoOp::Restore { table, key, old } => f(table, key, old.is_some()),
-                UndoOp::DupAdded { table, key, .. } => f(table, key, false),
+    /// Each row that is there now and wasn't before, or the other way round: its table, its key and whether it was
+    /// there before. For a view over an overlay (one over the store may have put rows on disk).
+    pub fn each_come_or_gone(&self, mut f: impl FnMut(&str, &[u8], bool)) {
+        for (table, rows) in &self.log.borrow().tables {
+            for (key, row) in rows.iter().filter(|(_, r)| r.was != r.now) {
+                f(table, key, row.was);
             }
         }
     }
 
-    pub fn into_ops(self) -> Vec<UndoOp> {
-        self.ops.into_inner()
+    /// The block is read: its changes go to its undo record (when it has one), and the scratch table is emptied.
+    pub fn finish(self) -> Result<()> {
+        let Under::Store(w) = self.under else { return Ok(()) };
+        let spilled = self.log.borrow().spilled;
+        if let Some((c, b)) = self.undo {
+            if spilled {
+                self.spill()?;
+            }
+            let mut log = self.log.take();
+            let mut rec = Record::open(w, c, b, self.part)?;
+            for (table, key, val) in std::mem::take(&mut log.added) {
+                rec.add(&UndoOp::DupAdded { table, key, val })?;
+            }
+            for (id, (table, rows)) in std::mem::take(&mut log.tables).into_iter().enumerate() {
+                let mut after: Option<Vec<u8>> = None;
+                while spilled {
+                    let mut page = w.scan_after(TOUCHED, &[id as u8], after.as_deref(), PAGE)?;
+                    let more = page.len() == PAGE;
+                    after = page.last().map(|x| x.0.clone());
+                    for (k, v) in page.drain(..) {
+                        let old = (v[8] == 1).then(|| v[9..].to_vec());
+                        if self.get(&table, &k[1..])? != old {
+                            rec.add(&UndoOp::Restore { table: table.clone(), key: k[1..].to_vec(), old })?;
+                        }
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+                for (key, row) in rows.into_iter().filter(|(_, r)| !r.same) {
+                    rec.add(&UndoOp::Restore { table: table.clone(), key: key.into_vec(), old: row.old })?;
+                }
+            }
+            rec.close()?;
+        }
+        if spilled {
+            w.clear(TOUCHED)?;
+        }
+        Ok(())
     }
 }
 
@@ -896,6 +1155,123 @@ pub fn apply_undo(w: &WriteTxn, ops: &[UndoOp]) -> Result<()> {
     Ok(())
 }
 
+/// The value of a record kept in parts starts with this, then their number (u32 LE). To a version that knows no
+/// parts it is a record that doesn't read: it refuses to take the block back, and changes nothing.
+const IN_PARTS: [u8; 10] = [1, 0, 0, 0, 3, 0, 0, 0, 0, 0];
+
+/// The number of parts a record's row names (None: the row is the record).
+fn parts_of(v: &[u8]) -> Option<u32> {
+    (v.len() == 14 && v[..10] == IN_PARTS).then(|| u32::from_le_bytes(v[10..].try_into().unwrap()))
+}
+
+fn part_key(c: u16, b: u32, i: u32) -> Vec<u8> {
+    let mut k = k_block(c, b);
+    k.extend_from_slice(&i.to_be_bytes());
+    k
+}
+
+/// A block's undo record being written, or added to.
+struct Record<'a, 'db> {
+    w: &'a WriteTxn<'db>,
+    c: u16,
+    b: u32,
+    part: usize,
+    /// Steps not written yet, encoded as [`encode`] does (their number first).
+    buf: Vec<u8>,
+    n: u32,
+    /// Parts written.
+    parts: u32,
+}
+
+impl<'a, 'db> Record<'a, 'db> {
+    /// The record of block `b`, to add to when there is one.
+    fn open(w: &'a WriteTxn<'db>, c: u16, b: u32, part: usize) -> Result<Self> {
+        let mut r = Record { w, c, b, part, buf: vec![0; 4], n: 0, parts: 0 };
+        if let Some(v) = w.get(UNDO, &k_block(c, b))? {
+            match parts_of(&v) {
+                Some(n) => r.parts = n,
+                None if v.len() >= 4 => {
+                    r.n = u32::from_le_bytes(v[..4].try_into().unwrap());
+                    r.buf = v;
+                }
+                None => return Err(StoreError::Corrupt { table: UNDO, why: "truncated undo record" }),
+            }
+        }
+        Ok(r)
+    }
+
+    fn add(&mut self, op: &UndoOp) -> Result<()> {
+        if self.buf.len() >= self.part {
+            self.write_part()?;
+        }
+        encode_op(&mut self.buf, op);
+        self.n += 1;
+        Ok(())
+    }
+
+    fn write_part(&mut self) -> Result<()> {
+        self.buf[..4].copy_from_slice(&self.n.to_le_bytes());
+        self.w.put(UNDO, &part_key(self.c, self.b, self.parts), &self.buf)?;
+        self.parts += 1;
+        self.n = 0;
+        self.buf.truncate(4);
+        Ok(())
+    }
+
+    fn close(mut self) -> Result<()> {
+        let key = k_block(self.c, self.b);
+        if self.parts == 0 {
+            self.buf[..4].copy_from_slice(&self.n.to_le_bytes());
+            return self.w.put(UNDO, &key, &self.buf);
+        }
+        if self.n > 0 {
+            self.write_part()?;
+        }
+        self.w.put(UNDO, &key, &[&IN_PARTS[..], &self.parts.to_le_bytes()].concat())
+    }
+}
+
+/// Block `b`'s undo record, a part at a time, the last first: `f` gets each part's steps. False: there is none.
+pub fn each_part<R: Rd>(r: &R, c: u16, b: u32, mut f: impl FnMut(Vec<UndoOp>) -> Result<()>) -> Result<bool> {
+    let Some(v) = r.get(UNDO, &k_block(c, b))? else { return Ok(false) };
+    let Some(n) = parts_of(&v) else {
+        f(decode(&v)?)?;
+        return Ok(true);
+    };
+    for i in (0..n).rev() {
+        let v = r.get(UNDO, &part_key(c, b, i))?.ok_or(StoreError::Corrupt { table: UNDO, why: "a part of an undo record is missing" })?;
+        f(decode(&v)?)?;
+    }
+    Ok(true)
+}
+
+/// Take block `b`'s changes back with its undo record, which goes. False: it has none.
+pub fn take_back(w: &WriteTxn, c: u16, b: u32) -> Result<bool> {
+    let there = each_part(w, c, b, |ops| apply_undo(w, &ops))?;
+    if there {
+        forget(w, c, b)?;
+    }
+    Ok(there)
+}
+
+/// Delete block `b`'s undo record, if it has one.
+pub fn forget(w: &WriteTxn, c: u16, b: u32) -> Result<()> {
+    del_under(w, UNDO, &k_block(c, b), usize::MAX).map(|_| ())
+}
+
+/// Delete at most `most` rows whose keys start with `prefix`, without reading their values. Rows deleted.
+pub(crate) fn del_under(w: &WriteTxn, table: &str, prefix: &[u8], most: usize) -> Result<usize> {
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    w.for_each_key(table, prefix, |k, _| {
+        keys.push(k.to_vec());
+        Ok(keys.len() < most)
+    })?;
+    for k in &keys {
+        w.del(table, k)?;
+    }
+    Ok(keys.len())
+}
+
 fn field(o: &mut Vec<u8>, b: &[u8]) {
     o.extend_from_slice(&(b.len() as u32).to_le_bytes());
     o.extend_from_slice(b);
@@ -905,26 +1281,23 @@ pub fn encode(ops: &[UndoOp]) -> Vec<u8> {
     let mut o = Vec::new();
     o.extend_from_slice(&(ops.len() as u32).to_le_bytes());
     for op in ops {
-        match op {
-            UndoOp::Restore { table, key, old } => {
-                o.push(if old.is_some() { 1 } else { 0 });
-                o.push(table.len() as u8);
-                o.extend_from_slice(table.as_bytes());
-                field(&mut o, key);
-                if let Some(v) = old {
-                    field(&mut o, v);
-                }
-            }
-            UndoOp::DupAdded { table, key, val } => {
-                o.push(2);
-                o.push(table.len() as u8);
-                o.extend_from_slice(table.as_bytes());
-                field(&mut o, key);
-                field(&mut o, val);
-            }
-        }
+        encode_op(&mut o, op);
     }
     o
+}
+
+fn encode_op(o: &mut Vec<u8>, op: &UndoOp) {
+    let (kind, table, key, val) = match op {
+        UndoOp::Restore { table, key, old } => (old.is_some() as u8, table, key, old.as_ref()),
+        UndoOp::DupAdded { table, key, val } => (2, table, key, Some(val)),
+    };
+    o.push(kind);
+    o.push(table.len() as u8);
+    o.extend_from_slice(table.as_bytes());
+    field(o, key);
+    if let Some(v) = val {
+        field(o, v);
+    }
 }
 
 pub fn decode(b: &[u8]) -> Result<Vec<UndoOp>> {
@@ -936,7 +1309,7 @@ pub fn decode(b: &[u8]) -> Result<Vec<UndoOp>> {
         Ok(s)
     };
     let n = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
-    let mut ops = Vec::with_capacity(n);
+    let mut ops = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
         let kind = take(1)?[0];
         let tl = take(1)?[0] as usize;
@@ -970,6 +1343,154 @@ mod tests {
         ];
         assert_eq!(decode(&encode(&ops)).unwrap(), ops);
         assert!(decode(&encode(&ops)[..10]).is_err());
+    }
+
+    type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+    const C: u16 = 7;
+
+    fn store() -> (tempfile::TempDir, arcade_store::Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = arcade_store::Store::open(dir.path().join("t.mdbx"), &crate::schema::CHAIN_SCHEMA).unwrap();
+        (dir, s)
+    }
+
+    fn all(s: &arcade_store::Store, table: &str) -> Rows {
+        s.read(|r| r.scan_prefix(table, b"")).unwrap()
+    }
+
+    /// A few thousand changes over 700 keys of three tables: rows made, changed again, put back as they were, deleted,
+    /// a few with a key as long as a table takes, and values added to a dup table.
+    fn change(l: &Logged, seed: u32) {
+        use crate::schema::{OUTPUTS, SPENDS, STATE, TXS};
+        let mut x = seed;
+        for i in 0..6_000u32 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let t = [OUTPUTS, SPENDS, STATE][(x >> 8) as usize % 3];
+            let mut key = [&C.to_be_bytes()[..], &((x >> 12) % 700).to_be_bytes()].concat();
+            if (x >> 12) % 50 == 0 {
+                key.resize(MAX_KEY, 9);
+            }
+            match (x >> 24) % 4 {
+                0 => l.del(t, &key).unwrap(),
+                n => l.put(t, &key, &vec![n as u8; ((x >> 26) % 40) as usize]).unwrap(),
+            }
+            if i % 100 == 0 {
+                l.dup_add(TXS, &[&C.to_be_bytes()[..], &[1; 12]].concat(), &[&seed.to_be_bytes()[..], &i.to_be_bytes()].concat()).unwrap();
+            }
+        }
+    }
+
+    const CHANGED: [&str; 4] = [crate::schema::OUTPUTS, crate::schema::SPENDS, crate::schema::STATE, crate::schema::TXS];
+
+    /// A block's changes past the part size: its record is in parts, none much over the size, its journal too; both
+    /// say what they say whole, the scratch table is empty again, and taking the block back leaves every row as it was,
+    /// also when an index was added to the record later.
+    #[test]
+    fn a_long_record_is_kept_in_parts_and_takes_everything_back() {
+        use crate::schema::JOURNAL;
+        let mut journals = Vec::new();
+        for part in [PART, 3_000] {
+            let (_d, s) = store();
+            // Rows from before the block.
+            s.write(|w| {
+                let l = Logged::block(w, None, part);
+                change(&l, 1);
+                l.finish()
+            })
+            .unwrap();
+            assert!(all(&s, UNDO).is_empty());
+            let before = CHANGED.map(|t| all(&s, t));
+            let jkey = crate::schema::k_journal(C, 1, 5);
+            s.write(|w| {
+                let l = Logged::block(w, Some((C, 5)), part);
+                l.put(crate::schema::STATE, b"\x00\x07before the journal's start", b"1")?;
+                let from = l.len();
+                change(&l, 2);
+                crate::journal::write(&l, C, 1, &[crate::schema::STATE, crate::schema::OUTPUTS], 5, from)?;
+                l.finish()?;
+                // An index caught up later, twice.
+                for seed in 3..5 {
+                    let l = Logged::block(w, Some((C, 5)), part);
+                    change(&l, seed);
+                    l.finish()?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let (rows, jrows) = (all(&s, UNDO), all(&s, JOURNAL));
+            assert!(all(&s, TOUCHED).is_empty());
+            if part == PART {
+                assert_eq!((rows.len(), jrows.len()), (1, 1), "an ordinary record is one row, as before");
+                decode(&rows[0].1).unwrap();
+            } else {
+                assert!(rows.len() > 20 && jrows.len() > 5, "{} and {}", rows.len(), jrows.len());
+                assert!(rows.iter().chain(&jrows).all(|r| r.1.len() < part + 2 * MAX_KEY));
+                assert!(decode(&rows[0].1).is_err(), "a version that knows no parts refuses");
+            }
+            journals.push(s.read(|r| crate::journal::read(r, &jkey)).unwrap().unwrap());
+            s.write(|w| {
+                assert!(take_back(w, C, 5)?);
+                assert!(!take_back(w, C, 5)?);
+                Ok(())
+            })
+            .unwrap();
+            for (t, was) in CHANGED.iter().zip(&before) {
+                assert!(all(&s, t) == *was, "{t}");
+            }
+            assert!(all(&s, UNDO).is_empty() && all(&s, JOURNAL).is_empty());
+            // The record's own row found elsewhere (an earlier version moves it to the files alone) stands for the
+            // parts still in the table, and is no record when one of them is gone. A record's length and all its rows
+            // go with it.
+            s.write(|w| {
+                for (k, v) in &jrows {
+                    w.put(JOURNAL, k, v)?;
+                }
+                let (record, row) = (journals.last().unwrap(), jrows[0].1.clone());
+                assert!(crate::journal::whole(w, &jkey, row.clone())? == *record);
+                if jrows.len() > 1 {
+                    let (k, v) = jrows.last().unwrap();
+                    w.del(JOURNAL, k)?;
+                    assert!(crate::journal::whole(w, &jkey, row).is_err());
+                    w.put(JOURNAL, k, v)?;
+                }
+                assert_eq!(crate::journal::forget(w, &jkey)?, Some(record.len() as u64));
+                assert_eq!(crate::journal::forget(w, &jkey)?, None);
+                Ok(())
+            })
+            .unwrap();
+            assert!(all(&s, JOURNAL).is_empty());
+        }
+        assert!(journals[0] == journals[1], "the same record, whole or in parts");
+        let rows = crate::journal::decode(&journals[0]).unwrap();
+        assert!(rows.len() > 500 && rows.windows(2).all(|w| (&w[0].0, &w[0].1) < (&w[1].0, &w[1].1)));
+        assert!(rows.iter().all(|r| r.1.len() != 28), "what changed before the journal's start isn't in it");
+    }
+
+    /// A record an earlier version wrote (one row, a step for every change) is read, added to and taken back.
+    #[test]
+    fn a_record_of_an_earlier_version_is_read_and_added_to() {
+        for part in [PART, 2_000] {
+            let (_d, s) = store();
+            let key = [&C.to_be_bytes()[..], b"row"].concat();
+            let state = crate::schema::STATE;
+            s.write(|w| {
+                // The row was "a"; the block made it "b", then "c", then added one more.
+                w.put(state, &key, b"c")?;
+                w.put(state, b"\x00\x07new", b"x")?;
+                let step = |old: &[u8]| UndoOp::Restore { table: state.into(), key: key.clone(), old: Some(old.to_vec()) };
+                let ops = [step(b"a"), step(b"b"), UndoOp::Restore { table: state.into(), key: b"\x00\x07new".to_vec(), old: None }];
+                w.put(UNDO, &k_block(C, 9), &encode(&ops))?;
+                let l = Logged::block(w, Some((C, 9)), part);
+                l.put(state, &key, b"d")?;
+                change(&l, 6);
+                l.finish()
+            })
+            .unwrap();
+            assert_eq!(all(&s, UNDO).len() > 1, part != PART);
+            s.write(|w| take_back(w, C, 9)).unwrap();
+            assert_eq!(all(&s, state), vec![(key.clone(), b"a".to_vec())]);
+            assert!(all(&s, crate::schema::OUTPUTS).is_empty() && all(&s, crate::schema::TXS).is_empty());
+        }
     }
 
     /// The filters a pass saves come back as they were: every key known, the same false hits,

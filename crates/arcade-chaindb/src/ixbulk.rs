@@ -2043,7 +2043,7 @@ impl ChainDb {
                         l.put(STATE, &key, &height.to_be_bytes())?;
                         // The live set follows the rows this block added and took away.
                         let table = bulk.live_table();
-                        l.each_since(0, |t, k, was| {
+                        l.each_come_or_gone(|t, k, was| {
                             if t == table && k.len() >= 38 {
                                 let f = fp(&k[2..34], be_u32(k, 34));
                                 if was {

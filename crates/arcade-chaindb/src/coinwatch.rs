@@ -212,14 +212,17 @@ impl<'a> Watch<'a> {
         let mut need: HashMap<[u8; 32], Vec<u32>> = HashMap::new();
         let got = self.db.store(c).read(|r| {
             for (_, b) in blocks {
-                if let Some(rec) = r.get(UNDO, &k_block(c, *b))? {
-                    for op in crate::undo::decode(&rec)? {
+                let there = crate::undo::each_part(r, c, *b, |ops| {
+                    for op in ops {
                         if let UndoOp::Restore { table, key, old: Some(_) } = op {
                             if table == OUTPUTS && key.len() == 14 {
                                 self.keys.insert(key[2..14].try_into().unwrap());
                             }
                         }
                     }
+                    Ok(())
+                })?;
+                if there {
                     self.by_undo += 1;
                     continue;
                 }
