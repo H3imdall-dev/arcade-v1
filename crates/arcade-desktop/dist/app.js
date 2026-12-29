@@ -2049,10 +2049,10 @@ async function aidPending() {
   if (fresh.length) {
     list.forEach((r) => aidShown.add(r.id));
     const what = fresh.length === 1 ? `${fresh[0].site || "A site"} asks you to sign` : `${fresh.length} signatures wait for you`;
-    const review = () => { askNotePermission(); if (wtab && !wtab.classList.contains("on")) wtab.click(); if ($("aid-modal").hidden && W.tab !== "functions") aidOpen(); };
+    const review = () => { askNotePermission(); if (wtab && !wtab.classList.contains("on")) wtab.click(); if (aidAsWindow() && W.tab !== "functions") aidOpen(true); };
     toast(`${what}. Nothing is signed until you approve it.`, { stay: true, actions: [["Review", review]] });
     systemNote(`${what}: open the Arcade to approve or refuse.`);
-    if (wtab && wtab.classList.contains("on") && $("aid-modal").hidden && W.tab !== "functions") aidOpen();
+    if (wtab && wtab.classList.contains("on") && $("aid-modal").hidden && W.tab !== "functions") aidOpen(true);
   }
 }
 async function aidSites() {
@@ -2066,12 +2066,27 @@ async function aidSites() {
 // A digiid:// code is answered with the DigiByte key unless the person picks another (Digi-ID sites check a DigiByte
 // signature: id.answer's default). The default coin is for this arcade's own codes (arcadesign://, arcadelink://),
 // which name their keys themselves; it is never put in this picker.
-function aidOpen() {
-  $("aid-slot").append($("aid-panel"));
-  $("aid-modal").hidden = false; document.documentElement.classList.add("aid-up"); aidSites();
+// In the browser layout (rs.js) the wallet is a panel on the right that scrolls by itself, and WebKitGTK cuts a window
+// opened from inside it off at the panel's edge (in a full-screen window none of it showed, only the panel greyed).
+// There the window goes on the page itself, over everything. Clicking ARCADE ID opens it inside the panel instead,
+// under the balance, at the panel's width; a sign request (`asWindow`) always opens the window, so the site's name,
+// the total and Sign are in view together.
+const aidRs = () => document.documentElement.classList.contains("rs");
+function aidInPane() { return aidRs() && $("wallet").classList.contains("rs-drawer") && !$("w-main").hidden; }
+function aidOpen(asWindow) {
+  const m = $("aid-modal"), pane = !asWindow && aidInPane();
+  $("aid-slot").append($("aid-panel")); $("aid-home-h").hidden = true;
+  m.classList.toggle("aid-inpane", pane);
+  if (pane) document.querySelector("#w-main .wl-hero").after(m);
+  else if (aidRs()) document.body.append(m);
+  else $("wallet").prepend(m);
+  m.hidden = false; document.documentElement.classList.toggle("aid-up", !pane); aidSites();
+  if (pane) m.scrollIntoView({ block: "nearest" });
 }
-function aidClose() { aidCamStop(); aidScreenStop(); $("aid-home").append($("aid-panel")); $("aid-modal").hidden = true; document.documentElement.classList.remove("aid-up"); }
-$("w-aid-open").addEventListener("click", () => { askNotePermission(); aidOpen(); });
+function aidClose() { aidCamStop(); aidScreenStop(); $("aid-home").append($("aid-panel")); $("aid-home-h").hidden = false; $("aid-modal").hidden = true; document.documentElement.classList.remove("aid-up"); }
+// (Shown as the window, or not at all: a sign request is to be seen whole, so it isn't put back in the panel.)
+const aidAsWindow = () => $("aid-modal").hidden || $("aid-modal").classList.contains("aid-inpane");
+$("w-aid-open").addEventListener("click", () => { askNotePermission(); if (!$("aid-modal").hidden) aidClose(); else aidOpen(); });
 $("aid-close").addEventListener("click", aidClose);
 $("aid-modal").addEventListener("click", (e) => { if (e.target === $("aid-modal")) aidClose(); });
 setInterval(aidPending, 3000);

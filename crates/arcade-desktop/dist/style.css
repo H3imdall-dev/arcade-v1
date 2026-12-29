@@ -760,6 +760,12 @@ details.adv > summary small { font-weight: 400; margin-left: 6px; }
 .aid-sheet { background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 14px; width: 100%; max-width: 640px; padding: 16px; box-shadow: 0 12px 40px rgba(0, 0, 0, .35); }
 .aid-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 .aid-head #aid-close { margin-left: auto; }
+/* ARCADE ID inside the browser layout's wallet panel (app.js aidOpen): part of the panel, not a window over it. */
+.aid-modal.aid-inpane { position: static; inset: auto; z-index: auto; display: block; background: none; padding: 0; margin: 0 0 14px; overflow: visible; }
+.aid-inpane .aid-sheet { max-width: none; box-shadow: none; padding: 12px; }
+.aid-inpane #aid-panel .row { flex-wrap: wrap; }
+.aid-inpane #w-aid-code { min-width: 0; flex: 1 1 100%; }
+.aid-inpane .aid-outs td.mono, .aid-inpane .aid-req { overflow-wrap: anywhere; }
 #aid-cam video { width: 100%; max-height: 50vh; border-radius: 10px; background: #000; }
 .aid-req { margin: 0 0 12px; display: grid; gap: 8px; }
 .aid-req-head { font-size: 1.05em; }

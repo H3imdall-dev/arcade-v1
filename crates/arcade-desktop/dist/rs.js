@@ -431,6 +431,9 @@
     const want = on == null ? !drawer : on;
     if (want) { drawer = true; R.classList.add("drawer"); pressScreen("wallet"); return; }
     drawer = false; R.classList.remove("drawer");
+    // ARCADE ID open inside the panel goes with it, and so does a camera or screen share it has on (app.js aidClose).
+    const aid = byId("aid-modal");
+    if (aid && !aid.hidden && aid.classList.contains("aid-inpane") && typeof aidClose === "function") aidClose();
     // Give V1's "on" screen back to the tab in use.
     if (onNow() === "wallet") {
       if (st.focus.k === "w3" || st.focus.k === "scr") useRef(st.focus);
