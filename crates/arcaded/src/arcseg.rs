@@ -360,6 +360,8 @@ pub enum Fate {
     Later,
     /// Never.
     Drop,
+    /// Not kept here, and nothing against the link it came by (`not_as_made`).
+    Pass,
 }
 
 /// The state the next block's items are judged in, made once for a tip: what a peer sends is kept only when that block
@@ -382,6 +384,35 @@ fn soon(next: u64, e: &CatalogEntry) -> bool {
     e.first <= e.last && (e.first <= next || (e.first - next) / (e.last - e.first).saturating_add(1) < ENTRIES_AHEAD)
 }
 
+/// Whether `item` is a fraud proof in another form than the ones arcades make (crate::arcfraud): those name their
+/// transaction's own place, and headers with the usual block id.
+pub fn not_as_made(catalog: &Catalog, item: &Item) -> bool {
+    let listed = |seg: &Hash| catalog.get(seg).map(|l| &l.entry);
+    match item {
+        // The usual block id is the hash of the header's first 80 bytes; on some chains the version says so
+        // (Format::block_id).
+        Item::BadHeader(f) => listed(&f.segment).is_some_and(|e| {
+            let below = arcade_chain::params::by_key(&e.chain).map_or(0, |p| p.format.scrypt_id_below_version);
+            let version = || {
+                let units = e.bytes.checked_sub(arcade_arc::segment::table_bytes(e.last - e.first + 1))?;
+                let height = Some(f.height).filter(|h| (e.first..=e.last).contains(h))?;
+                let at = f.row.row(arcade_arc::segment::row_at(units, e.first, height))?;
+                Some(i32::from_le_bytes(f.header.bytes(at, 4)?.try_into().ok()?))
+            };
+            arcade_chain::params::ARCADE_CHAINS.iter().any(|(_, key)| *key == e.chain) || (below > 0 && version().is_none_or(|v| v < below))
+        }),
+        // The transaction's place in its block: within its path, and the first one for a coinbase.
+        Item::BadCoins(f) => {
+            let outside = f.path.len() < 64 && f.index >> f.path.len() != 0;
+            outside || listed(&f.segment)
+                .and_then(|e| arcade_chain::params::by_key(&e.chain))
+                .and_then(|p| arcade_chain::Tx::parse_with(&f.tx, &p.format).ok())
+                .is_some_and(|tx| tx.is_coinbase() != (f.index == 0))
+        }
+        _ => false,
+    }
+}
+
 impl Judge {
     /// For the block after `tip`, at `height`; `reg` the chain's registry at that tip.
     pub fn new(tip: arcade_chain::Hash256, height: u64, reg: &Registry) -> Judge {
@@ -389,6 +420,9 @@ impl Judge {
     }
 
     pub fn fate(&mut self, net: &Net, item: &Item) -> Fate {
+        if not_as_made(self.reg.catalog(), item) {
+            return Fate::Pass;
+        }
         match item {
             // Its work, on a block of this arcade's branch (crate::stamping): a peer can't fill the pool with junk.
             Item::Stamp(s) => return if crate::stamping::usable(s) { Fate::Keep } else { Fate::Drop },
@@ -485,6 +519,7 @@ pub fn on_items(sender: &Sender, blob: &[u8], mut fate: impl FnMut(&Item) -> Fat
             Fate::Drop => {
                 failed(&sender.link, 1);
             }
+            Fate::Pass => {}
         }
     }
     n
@@ -519,7 +554,7 @@ fn stays(h: &Held) -> bool {
 /// and the ones kept aside are judged again.
 pub fn judge_again(mut fate: impl FnMut(&Item) -> Fate) {
     let check: Vec<Item> = POOL.lock().unwrap().items.iter().filter(|h| !stays(h) && !matches!(h.item, Item::Stamp(_) | Item::CatalogEntry(_) | Item::Attest(_))).map(|h| h.item.clone()).collect();
-    let gone: Vec<Item> = check.into_iter().filter(|i| matches!(fate(i), Fate::Later | Fate::Drop)).collect();
+    let gone: Vec<Item> = check.into_iter().filter(|i| matches!(fate(i), Fate::Later | Fate::Drop | Fate::Pass)).collect();
     forget(&gone);
     let later = std::mem::take(&mut *LATER.lock().unwrap());
     for (sender, item, since) in later {
@@ -2469,6 +2504,10 @@ mod tests {
         let flood = |link: &str| Sender { name: "one block of addresses".into(), known: false, link: link.into() };
         on_items(&flood("flood"), &blob_of(&many(5_000..6_000)), |_| { judged += 1; Fate::Drop });
         assert_eq!(judged, PEER_FAILS);
+        // Ones this arcade just doesn't keep count against nobody: what comes behind them is read.
+        let old = many(8_000..8_000 + 2 * PEER_FAILS as u64 + 1);
+        let last = old.last().unwrap().clone();
+        assert_eq!(on_items(&flood("passed over"), &blob_of(&old), |i| if *i == last { Fate::Keep } else { Fate::Pass }), 1);
         // That one alone: its neighbour is still read.
         assert_eq!(on_items(&flood("neighbour"), &blob_of(&many(7_000..7_005)), |_| Fate::Keep), 5);
         judge_again(|_| Fate::Drop);

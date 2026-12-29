@@ -2024,7 +2024,9 @@ pub fn list(node: &Node) -> Value {
 /// existing arcades can take a minute to send their offers. So wait for them (longest on a
 /// fresh install), then bootstrap from the arcade furthest ahead: a V1.0 arcade's blocks
 /// (bk) or an existing arcade's Core node (coreshare). P2P only takes over after that.
-fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
+/// `held`: the next blocks known here wait for their little work (sync::Progress::held), and the arcades are asked for
+/// heavier ones: each for a minute at most, in no set order, also those a little behind the blocks connected here.
+fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer, held: bool) {
     let p = run.params;
     if !node.mesh_bootstrap {
         return;
@@ -2063,7 +2065,11 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
         *run.source.lock().unwrap() = format!("asking the arcade mesh ({}s, {} offer{} so far)", t0.elapsed().as_secs(), n, if n == 1 { "" } else { "s" });
         std::thread::sleep(Duration::from_secs(2));
     }
-    let offers = node.block_offers(p.key);
+    let mut offers = node.block_offers(p.key);
+    if held {
+        offers.sort_by_cached_key(|_| arcade_mesh::random::bytes::<8>());
+    }
+    let from = || asked_from(ours(), held);
     if offers.is_empty() {
         *run.source.lock().unwrap() = format!("{} P2P network (no arcade on the mesh offers it)", p.name);
         let _ = node.app.event("chains", &format!("no arcade on the mesh offers {}; using its P2P network", p.name));
@@ -2072,7 +2078,7 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
     // Far behind: every source at once (all arcades offering it, plus P2P peers).
     let top = offers.iter().map(|o| o.3).max().unwrap_or(0);
     run.peer_tip.fetch_max(top as u32, Ordering::Relaxed);
-    if top > ours() + 2000 && offers.iter().any(|o| o.2 == "cr") {
+    if !held && top > ours() + 2000 && offers.iter().any(|o| o.2 == "cr") {
         if node.chain.tip(p.chain_no).ok().flatten().is_none() {
             // Genesis first, from the first arcade that answers.
             for o in offers.iter().filter(|o| o.2 == "cr") {
@@ -2087,12 +2093,13 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
         parallel_catch_up(node, run, syncer, top);
     }
     for (id, addr, kind, their) in offers {
-        if run.stop.load(Ordering::Relaxed) || their <= ours() {
+        if run.stop.load(Ordering::Relaxed) || their <= from() || (held && t0.elapsed() > HELD_MESH_TIME) {
             continue;
         }
         if crate::localcore::changed(node, p.net, core_turn) {
             return;
         }
+        let mut waits: Option<std::time::Instant> = None;
         let short = &id[..id.len().min(12)];
         let mut src: Box<dyn arcade_chaindb::sync::BlockSource + '_> = match kind {
             "bk" => match crate::meshsource::MeshSource::dial_chain(node, &addr, p) {
@@ -2137,6 +2144,13 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
                     if hn == 0 && pr.blocks == 0 {
                         break;
                     }
+                    if held && pr.held.is_none() {
+                        return; // a heavier branch is here: the usual sync goes on with it
+                    }
+                    // Its next blocks wait here: another may know heavier ones.
+                    if pr.held.is_some() && waits.get_or_insert_with(std::time::Instant::now).elapsed() > HELD_MESH_EACH {
+                        break;
+                    }
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     let _ = node.app.event("chains", &format!("{}: arcade {addr} stopped: {e}", p.name));
@@ -2147,7 +2161,7 @@ fn mesh_first(node: &Arc<Node>, run: &ChainRun, syncer: &Syncer) {
         if far {
             let _ = node.app.event("chains", &format!("{} bootstrap from arcade {short} reached {}", p.name, ours()));
         }
-        if ours() >= their {
+        if !held && ours() >= their {
             break;
         }
     }
@@ -2491,6 +2505,55 @@ fn parallel_behind() -> u64 {
 /// How long the one-peer path runs before the many-peer download is tried again.
 const P2P_PARALLEL_REST: Duration = Duration::from_secs(600);
 
+/// While blocks wait here (sync::Progress::held): how often the arcades that offer the chain are asked, for how long all
+/// together, and for how long each.
+const HELD_MESH_EVERY: Duration = Duration::from_secs(600);
+const HELD_MESH_TIME: Duration = Duration::from_secs(300);
+const HELD_MESH_EACH: Duration = Duration::from_secs(60);
+/// Coin peers dialed, of those not asked yet, before the ones asked already are asked again.
+const HELD_DIALS: usize = 64;
+
+/// The height an arcade's offer must be above to be asked: ours; while blocks wait here, as far below as the ones
+/// connected before them can go back.
+fn asked_from(ours: u64, held: bool) -> u64 {
+    if held { ours.saturating_sub(arcade_chaindb::cheaprun::RUN as u64) } else { ours }
+}
+
+/// The coin peers asked while blocks wait here for their little work, so that each time another is asked whether it knows
+/// heavier ones. Where there is only one peer, it is asked again.
+#[derive(Default)]
+struct Asked {
+    peers: std::collections::BTreeSet<String>,
+    nets: std::collections::BTreeSet<String>,
+}
+
+impl Asked {
+    /// An address as the socket writes it (one address can be written in more ways than one).
+    fn name(addr: &str) -> String {
+        addr.parse::<std::net::SocketAddr>().map(|a| a.to_string()).unwrap_or_else(|_| addr.to_string())
+    }
+
+    fn note(&mut self, addr: &str) {
+        let addr = Self::name(addr);
+        self.nets.extend(crate::borrow::bucket(&addr));
+        self.peers.insert(addr);
+    }
+
+    /// Those of `all` not asked yet, in their order: first the ones in networks where nobody was asked, then the others.
+    fn others(&self, all: &[String]) -> Vec<String> {
+        let (mut far, mut near) = (Vec::new(), Vec::new());
+        for a in all.iter().filter(|a| !self.peers.contains(&Self::name(a))) {
+            match crate::borrow::bucket(a) {
+                Some(net) if self.nets.contains(&net) => near.push(a.clone()),
+                _ => far.push(a.clone()),
+            }
+        }
+        far.append(&mut near);
+        far.truncate(HELD_DIALS);
+        far
+    }
+}
+
 fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
     let p = run.params;
     let syncer = Syncer::new(&node.chain, p);
@@ -2506,8 +2569,11 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
         set("stopped".into());
         return;
     }
-    mesh_first(&node, &run, &syncer);
+    mesh_first(&node, &run, &syncer, false);
     let mut last_mesh = std::time::Instant::now();
+    // Blocks that wait here for their little work (sync::Progress::held), and the coin peers asked since.
+    let mut held = syncer.held.get();
+    let mut asked = Asked::default();
     let mut last_p2p_parallel: Option<std::time::Instant> = None;
     // The first balancing pass waits until the mesh has told us who holds what.
     let mut last_balance = std::time::Instant::now() - Duration::from_secs(crate::shares::every() * 4 / 5);
@@ -2526,16 +2592,27 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
             let ours = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64).unwrap_or(0);
             // (When the coin's P2P network is failing too, any arcade that is ahead serves new blocks.)
             let p2p_failing = run.state.lock().unwrap().starts_with("headers:") || run.state.lock().unwrap().starts_with("no ");
-            let gap = if p2p_failing { 0 } else { 1000 };
-            if ahead_by(&node.block_offers(p.key), ours, gap) && last_mesh.elapsed() > Duration::from_secs(if p2p_failing { 20 } else { 60 }) {
-                mesh_first(&node, &run, &syncer);
+            let (gap, wait) = match held.is_some() {
+                true => (0, HELD_MESH_EVERY),
+                false if p2p_failing => (0, Duration::from_secs(20)),
+                false => (1000, Duration::from_secs(60)),
+            };
+            if ahead_by(&node.block_offers(p.key), asked_from(ours, held.is_some()), gap) && last_mesh.elapsed() > wait {
+                mesh_first(&node, &run, &syncer, held.is_some());
                 last_mesh = std::time::Instant::now();
+                held = syncer.held.get();
             }
         }
         let core_turn = crate::localcore::taken(&node, p.net);
         let idle = || run.stop.load(Ordering::Relaxed) || run.paused.load(Ordering::Relaxed);
         // Relay on: the peer announces its unconfirmed transactions, pooled while synced (below).
-        let Some(mut peer) = Node::dial_first(p, &node.coin_candidates(p), true) else {
+        // (While blocks wait here, one not asked yet; when none of those answers, all of them again.)
+        let all = node.coin_candidates(p);
+        let other = if held.is_some() { Node::dial_first(p, &asked.others(&all), true) } else { None };
+        if other.is_none() {
+            asked = Asked::default();
+        }
+        let Some(mut peer) = other.or_else(|| Node::dial_first(p, &all, true)) else {
             match crate::localcore::get(&node, p.net).filter(|l| l.only) {
                 // Only the operator's own Core is used (crate::localcore): say it's that one that doesn't answer.
                 Some(l) => set(crate::localcore::no_answer(p, &l)),
@@ -2546,6 +2623,9 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
             crate::localcore::wait(&node, p.net, core_turn, 20, &|| false);
             continue;
         };
+        if held.is_some() {
+            asked.note(&peer.addr.to_string());
+        }
         run.peer_tip.fetch_max(peer.version.start_height.max(0) as u32, Ordering::Relaxed);
         // Far behind the peer's height, address rows are put off and built afterwards, as they
         // are from the mesh. Without this, only the headers fetched so far (a few thousand
@@ -2600,6 +2680,12 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
             if idle() || crate::coreboot::held(p.key) || crate::localcore::changed(&node, p.net, core_turn) {
                 continue 'outer;
             }
+            // Blocks wait here for their little work: no fault of this peer's, but another may know heavier ones.
+            // (With the operator's own Core as the only source there is no other: it stays on the line.)
+            if held.is_some() && !crate::localcore::only(&node, p.net) && dialed.elapsed() >= Duration::from_secs(crate::watchdog::stall_secs()) {
+                set(format!("asking another {} peer for heavier blocks than the next ones", p.name));
+                continue 'outer;
+            }
             // The watchdog saw no new blocks from this peer for a stall period: another one.
             // A flag raised before this peer had a whole stall period (it was set while no peer
             // answered, or during the mesh or many-peer download) is not this peer's stall: it keeps
@@ -2650,7 +2736,13 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                 continue;
             }
             let b = match syncer.sync_blocks(&mut peer, 2000, 250) {
-                Ok(pr) => pr.blocks,
+                Ok(pr) => {
+                    held = pr.held;
+                    if held.is_some() {
+                        asked.note(&peer.addr.to_string());
+                    }
+                    pr.blocks
+                }
                 Err(e) => {
                     set(format!("blocks: {e}"));
                     if crate::localcore::only(&node, p.net) {
@@ -2664,8 +2756,8 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
                 }
             };
             // Blocks, not headers: a peer that hands out headers but no blocks would otherwise
-            // clear its stalls on every visit and be first again.
-            if b > 0 {
+            // clear its stalls on every visit and be first again. (Nor for blocks whose next ones wait.)
+            if b > 0 && held.is_none() {
                 crate::peerbook::delivered(&node, p.net, &peer.addr.to_string());
             }
             let Some(more) = walk_indexes(&node, &run, usize::MAX) else {
@@ -2675,7 +2767,8 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
             // short wait, by way of other arcades): back to the outer loop, which takes the mesh
             // (every source at once) first. Without this, a working P2P peer kept a far-behind
             // chain on that one peer for good (JB20B Litecoin, 2026-11-11: 2 blocks/s instead of 120).
-            if far_ahead_on_mesh(&node, p, last_mesh.elapsed()) {
+            // (While blocks wait here, the arcades have their turn at the top of the loop.)
+            if held.is_none() && far_ahead_on_mesh(&node, p, last_mesh.elapsed()) {
                 continue 'outer;
             }
             if run.mode == "shared" && last_balance.elapsed() > Duration::from_secs(crate::shares::every()) {
@@ -2692,6 +2785,8 @@ fn follow(node: Arc<Node>, run: Arc<ChainRun>) {
             }
             set(if more {
                 format!("following at {tip} · indexes catching up")
+            } else if held.is_some() {
+                format!("at {tip} · the next blocks carry almost none of the chain's usual work: they wait up to a day, or for heavier ones")
             } else if h == 0 && b == 0 {
                 format!("synced at {tip}")
             } else {
@@ -2775,6 +2870,50 @@ fn stage_rate(chain: &str, stage: &str, at: Option<u64>) -> Option<f64> {
     let (t0, h0) = *q.front()?;
     let secs = now.duration_since(t0).as_secs_f64();
     (secs >= 5.0).then(|| at.saturating_sub(h0) as f64 / secs)
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    fn addrs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// While blocks wait, each dial goes to a peer not asked yet, first in a network nobody was asked in.
+    #[test]
+    fn while_blocks_wait_the_other_peers_are_asked() {
+        let all = addrs(&["198.51.100.7:22556", "198.51.100.8:22556", "[2001:db8:1::5]:22556", "203.0.113.9:22556", "[2001:db8:1:2::6]:22556"]);
+        let mut asked = Asked::default();
+        assert_eq!(asked.others(&all), all, "nobody asked: the usual order");
+        asked.note("198.51.100.7:22556");
+        assert_eq!(asked.others(&all), addrs(&["[2001:db8:1::5]:22556", "203.0.113.9:22556", "[2001:db8:1:2::6]:22556", "198.51.100.8:22556"]));
+        asked.note("[2001:db8:1::5]:22556");
+        asked.note("203.0.113.9:22556");
+        assert_eq!(asked.others(&all), addrs(&["198.51.100.8:22556", "[2001:db8:1:2::6]:22556"]));
+        // However the address is written.
+        assert!(asked.others(&addrs(&["[2001:0db8:0001::5]:22556"])).is_empty());
+        let many: Vec<String> = (0..200).map(|i| format!("192.0.{i}.1:22556")).collect();
+        assert_eq!(asked.others(&many).len(), HELD_DIALS);
+    }
+
+    /// A small chain with one node: it was asked, no other is left, and follow() dials the whole list again.
+    #[test]
+    fn a_chain_with_one_peer_asks_it_again() {
+        let mut asked = Asked::default();
+        asked.note("203.0.113.9:22556");
+        assert!(asked.others(&addrs(&["203.0.113.9:22556"])).is_empty());
+    }
+
+    /// While blocks wait, an arcade a little behind the blocks connected here is asked too: its chain can be heavier.
+    #[test]
+    fn while_blocks_wait_arcades_a_little_behind_are_asked() {
+        let offer = |tip| vec![("id".to_string(), "203.0.113.9:1".to_string(), "bk", tip)];
+        assert!(!ahead_by(&offer(5_000), asked_from(5_050, false), 0));
+        assert!(ahead_by(&offer(5_000), asked_from(5_050, true), 0));
+        assert!(!ahead_by(&offer(4_000), asked_from(5_050, true), 0), "too far behind");
+        assert_eq!(asked_from(10, true), 0);
+    }
 }
 
 #[cfg(test)]

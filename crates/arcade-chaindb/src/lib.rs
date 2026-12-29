@@ -5,6 +5,7 @@
 pub mod addrbuild;
 mod asert;
 pub(crate) mod coinset;
+pub mod cheaprun;
 pub mod coinwatch;
 pub mod coreimport;
 pub mod cpushare;

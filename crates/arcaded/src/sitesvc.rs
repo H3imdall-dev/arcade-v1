@@ -1064,6 +1064,53 @@ pub(crate) mod tests {
         assert!(coins(&t.node, &json!({"chain": "doge", "addresses": [addr(&t, 1)]})).unwrap_err().contains("not installed"));
     }
 
+    /// A player who comes back another way signs a newer cert and has their seat; the same cert again takes nothing
+    /// over, except for the client it came from first, and another room is open.
+    #[test]
+    fn a_newer_cert_takes_the_players_seat_over() {
+        use arcade_wallet::secp256k1::{PublicKey, Secp256k1, SecretKey};
+        let t = setup();
+        let sk = SecretKey::from_slice(&[8u8; 32]).unwrap();
+        let a = arcade_wallet::keys::p2pkh_address(&PublicKey::from_secret_key(&Secp256k1::new(), &sk), t.p.p2pkh_version);
+        let c = crate::realtime::cert(&t.node, &a).unwrap();
+        let (x, words) = (c["expires"].as_u64().unwrap(), c["words"].as_str().unwrap().to_string());
+        let cred = |x2: u64| {
+            let s = arcade_wallet::keys::signmessage(&sk, arcade_wallet::keys::PEPECOIN_MAGIC, &words.replace(&x.to_string(), &x2.to_string()));
+            json!({"a": a, "x": x2, "s": s})
+        };
+        let (old, new) = (cred(x - 3600), cred(x));
+        let join = |room: &str, c: &Value, light: Option<&str>| crate::realtime::join_from(&t.node, "page1", "seats", room, Some((a.clone(), Some(c.clone()))), light);
+        let tok = |j: Value| j["token"].as_str().unwrap().to_string();
+        let first = tok(join("one", &old, Some("first")).unwrap());
+        assert!(join("one", &old, None).unwrap_err().contains("from somewhere else"));
+        let two = tok(join("two", &old, None).expect("another room"));
+        crate::realtime::leave(&t.node, &two).unwrap();
+        let own = tok(join("one", &new, None).expect("a newer cert"));
+        let gone = |tok: &str| crate::realtime::poll(tok, 0).unwrap()["gone"] == true;
+        assert!(gone(&first) && !gone(&own), "one seat, the newer cert's");
+        for c in [&old, &new] {
+            for room in ["one", "two"] {
+                assert!(join(room, c, Some("first")).is_err(), "{room}");
+            }
+        }
+        crate::realtime::leave(&t.node, &own).unwrap();
+        // And the other way round.
+        let own = tok(join("one", &old, None).unwrap());
+        assert!(join("one", &new, Some("theirs")).is_err(), "it came another way first");
+        let newer = cred(x + 3600);
+        let light = tok(join("one", &newer, Some("theirs")).expect("a newer cert"));
+        assert!(gone(&own) && !gone(&light));
+        assert!(join("one", &newer, None).is_err() && join("one", &newer, Some("another")).is_err());
+        // Their link ended, and another client was seated meanwhile: the one the cert came from first has the seat.
+        crate::realtime::leave(&t.node, &light).unwrap();
+        for by in [Some("another"), None] {
+            let other = tok(join("one", &newer, by).unwrap());
+            let back = tok(join("one", &newer, Some("theirs")).expect("theirs first"));
+            assert!(gone(&other) && !gone(&back));
+            crate::realtime::leave(&t.node, &back).unwrap();
+        }
+    }
+
     #[test]
     fn realtime_join_for_a_website_user() {
         use arcade_wallet::secp256k1::{PublicKey, Secp256k1, SecretKey};

@@ -106,6 +106,12 @@ fn cert_expiry() -> u64 {
     (now_s() / 3600 + 1) * 3600 + (86400 - 3600)
 }
 
+/// Certs whose first use here is remembered: in all, of one light link's client, and of this arcade's own pages and
+/// programs together.
+const MAX_SHOWN: usize = 20_000;
+const MAX_SHOWN_CLIENT: usize = 32;
+const MAX_SHOWN_HERE: usize = 10_000;
+
 struct Seat {
     cred: Option<Value>,
     /// Sessions (windows) holding this seat.
@@ -127,6 +133,8 @@ struct Session {
     polled: Instant,
     /// The window asked for the fast lane in this room.
     fast: bool,
+    /// The client whose light link took this seat; None for a window, page or program that joined here itself.
+    light: Option<String>,
 }
 
 #[derive(Clone)]
@@ -160,6 +168,9 @@ struct St {
     remote: HashMap<String, HashMap<String, BTreeMap<String, Remote>>>,
     buckets: HashMap<String, (f64, Instant)>,
     vetted: HashMap<String, (bool, u64)>,
+    /// (player, expiry) of a cert -> who joined with it here first: a light link's client, or None for this arcade's own
+    /// pages and programs. Kept until it expires (at most MAX_SHOWN).
+    shown: HashMap<(String, u64), Option<String>>,
     last_sub: Option<Instant>,
     sub_rooms: Vec<String>,
     my_cert: Option<(String, Value)>,
@@ -754,7 +765,6 @@ fn on_pub(node: &Node, st: &mut St, from: &str, h: &Value, blob: &[u8]) {
         return;
     }
     let local = st.locals.contains_key(room);
-    let now = now_s();
     let ev_room = short_room(room);
     match kind {
         // Who plays elsewhere is kept only for rooms of ours: a room joined later is told of afresh.
@@ -1331,6 +1341,15 @@ pub fn hello(node: &Node) -> Value {
 /// Join as `who` = (member, cred) instead of this arcade's own player: a website's user, vouched
 /// by a cert their address signed for this arcade (`cert`), or a guest ("guest-" + 8 hex).
 pub fn join_as(node: &Node, page: &str, game: &str, room: &str, who_as: Option<(String, Option<Value>)>) -> Result<Value, String> {
+    join_from(node, page, game, room, who_as, None)
+}
+
+/// [`join_as`], from the light link of the client `light` (crate::lightsvc) when there is one. A room holds a player by one
+/// client's link, or by this arcade itself, and a light link seats nobody who is in a room here by another. A player who
+/// comes back another way (their link's key is new, another browser) signs a newer cert ([`cert_expiry`]: one an hour) and
+/// goes in, taking the seat over in the same room; the client a cert came from first may also do so with that cert.
+/// (Judged with the seats' lock held, so two joins at once can't both get in.)
+pub(crate) fn join_from(node: &Node, page: &str, game: &str, room: &str, who_as: Option<(String, Option<Value>)>, light: Option<&str>) -> Result<Value, String> {
     let game = if game.is_empty() { page } else { game };
     if !game_ok(game) {
         return Err("game is 1 to 64 letters, digits or . _ : -".into());
@@ -1362,17 +1381,91 @@ pub fn join_as(node: &Node, page: &str, game: &str, room: &str, who_as: Option<(
         }
         None => my_player(node, &mut st),
     };
+    let player = player_of(&member);
+    let signed = |c: Option<&Value>| c.and_then(|c| c["x"].as_u64()).unwrap_or(0);
+    let mine = signed(cred.as_ref());
+    let mut over = Vec::new();
+    for (t, s) in st.sessions.iter().filter(|(_, s)| s.light.as_deref() != light && player_of(&s.member) == player) {
+        let here = s.room == full;
+        if !here && light.is_none() {
+            continue;
+        }
+        let seat = signed(st.locals.get(&s.room).and_then(|l| l.members.get(&s.member)).and_then(|m| m.cred.as_ref()));
+        if !takes_over(&st, &player, (mine, light), (seat, s.light.as_deref())) {
+            return Err("that player is in a room here already, from somewhere else".into());
+        }
+        if here {
+            over.push(t.clone());
+        }
+    }
+    for t in over {
+        drop_session(node, &mut st, &t);
+    }
+    note_shown(&mut st, &player, mine, light);
     let tok = sit(node, &mut st, &full, &member, cred.clone());
+    if let Some(s) = st.sessions.get_mut(&tok) {
+        s.light = light.map(str::to_string);
+    }
     let me = who(node, &my_id(node), &member, cred.as_ref());
     let members = members_of(node, &mut st, &full);
     drop(st);
     Ok(json!({"token": tok, "online": true, "me": me, "members": members, "fast": false, "media": false}))
 }
 
-/// The sessions here that play as `member`, however their address is written ([`player_of`]).
-pub(crate) fn sessions_of(member: &str) -> Vec<String> {
-    let who = player_of(member);
-    rt().st.lock().unwrap().sessions.iter().filter(|(_, s)| player_of(&s.member) == who).map(|(t, _)| t.clone()).collect()
+/// Whether a join as `player` takes over their seat here: each by (its cert's expiry, 0: none; the light link's client it
+/// is from).
+fn takes_over(st: &St, player: &str, (mine, from): (u64, Option<&str>), (seat, by): (u64, Option<&str>)) -> bool {
+    let first = st.shown.get(&(player.to_string(), mine)).map(|f| f.as_deref());
+    // (For a website's players here, who come in as None, only a cert's first use counts.)
+    let own = first.is_none_or(|f| from.is_some() && f == from);
+    mine > 0 && own && (mine > seat || (mine == seat && first.is_some_and(|f| f != by)))
+}
+
+/// `player` went in by a cert with expiry `x` (0: none), from `light`: remembered if it is the first with it. A client
+/// past its share loses its own oldest one.
+fn note_shown(st: &mut St, player: &str, x: u64, light: Option<&str>) {
+    let key = (player.to_string(), x);
+    if x == 0 || st.shown.contains_key(&key) {
+        return;
+    }
+    let now = now_s();
+    st.shown.retain(|(_, x), _| *x > now);
+    let most = if light.is_some() { MAX_SHOWN_CLIENT } else { MAX_SHOWN_HERE };
+    let (n, oldest) = {
+        let own = || st.shown.iter().filter(|(_, f)| f.as_deref() == light).map(|(k, _)| k);
+        (own().count(), own().min_by_key(|k| k.1).cloned())
+    };
+    if let Some(k) = oldest.filter(|_| n >= most) {
+        st.shown.remove(&k);
+    }
+    if st.shown.len() < MAX_SHOWN {
+        st.shown.insert(key, light.map(str::to_string));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn each_client_keeps_its_own_share_of_certs() {
+    let mut st = St::default();
+    let x = now_s() + 3600;
+    note_shown(&mut st, "ann", x, Some("ann's"));
+    for i in 0..200 {
+        note_shown(&mut st, &format!("many-{i}"), x + i, Some("busy"));
+    }
+    assert_eq!(st.shown.len(), 1 + MAX_SHOWN_CLIENT);
+    assert!(st.shown.contains_key(&("many-199".into(), x + 199)) && !st.shown.contains_key(&("many-0".into(), x)), "its own oldest go");
+    let seat = |st: &St, mine: (u64, Option<&str>), held: (u64, Option<&str>)| takes_over(st, "ann", mine, held);
+    assert!(seat(&st, (x, Some("ann's")), (x, Some("other"))), "hers first");
+    assert!(!seat(&st, (x, Some("other")), (x, Some("ann's"))) && !seat(&st, (x, Some("other")), (x - 3600, None)));
+    // A cert that isn't in the list: a newer one takes the seat over, the same one doesn't.
+    for i in 0..(MAX_SHOWN + 10) as u64 {
+        st.shown.entry((format!("p-{i}"), x)).or_insert_with(|| Some(format!("c-{i}")));
+    }
+    let n = st.shown.len();
+    note_shown(&mut st, "ann", x + 3600, Some("ann's"));
+    assert_eq!(st.shown.len(), n);
+    assert!(seat(&st, (x + 3600, Some("ann's new link")), (x, Some("other"))));
+    assert!(!seat(&st, (x + 3600, Some("other")), (x + 3600, Some("ann's"))) && !seat(&st, (0, None), (0, None)));
 }
 
 /// Whether `member` is this arcade's own player.
@@ -1387,7 +1480,7 @@ fn sit(node: &Node, st: &mut St, full: &str, member: &str, cred: Option<Value>) 
     l.members.entry(member.to_string()).or_insert(Seat { cred: cred.clone(), sessions: 0 }).sessions += 1;
     l.due = true;
     let tok = token();
-    st.sessions.insert(tok.clone(), Session { room: full.to_string(), member: member.to_string(), events: VecDeque::new(), polled: Instant::now(), fast: false });
+    st.sessions.insert(tok.clone(), Session { room: full.to_string(), member: member.to_string(), events: VecDeque::new(), polled: Instant::now(), fast: false, light: None });
     if new {
         // The other windows in the room see us arrive; the mesh hears of it at once.
         let me = my_id(node);

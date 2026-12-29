@@ -217,7 +217,10 @@ fn browse_in(path: Option<&str>, roots: &[PathBuf]) -> Result<Value, String> {
         at.push(c);
         crumbs.push(json!({"name": c.as_os_str().to_string_lossy(), "path": at.to_string_lossy()}));
     }
+    // The folder on show, or one it is in (not the root: that can't be given).
+    let code = p.ancestors().take_while(|a| a != root).any(holds_code);
     Ok(json!({
+        "code": code,
         "path": p.to_string_lossy(), "name": p.file_name().map(|n| n.to_string_lossy().into_owned()), "parent": parent,
         "is_root": p == *root, "crumbs": crumbs, "dirs": dirs, "more": more,
         "roots": roots.iter().map(|r| json!({"name": r.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.to_string_lossy().into_owned()), "path": r.to_string_lossy()})).collect::<Vec<_>>(),
@@ -256,12 +259,39 @@ const RUN_BY_NAME: &[&str] = &[
     "pyproject.toml", "sitecustomize.py", "usercustomize.py", "rakefile", "gemfile", "composer.json", "vagrantfile", "dockerfile", "docker-compose.yml", "docker-compose.yaml",
     "compose.yml", "compose.yaml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "pom.xml", "directory.build.props", "directory.build.targets",
     "autorun.inf", "desktop.ini", "activate", "activate_this.py",
+    "go.mod", "go.work", "cmakepresets.json", "cmakeuserpresets.json", "meson.build", "build.xml", "build.sbt", "build.zig", "tox.ini", "deno.json", "deno.jsonc",
+    "bunfig.toml", "flake.nix", "default.nix", "shell.nix", "procfile", "mix.exs", "package.swift", "podfile", "brewfile", "jenkinsfile",
 ];
+/// Kinds of files that say what an editor or a build tool runs in the folder they are in.
+const PROJECT_KIND: &[&str] = &["sln", "slnx", "slnf", "csproj", "vbproj", "fsproj", "vcxproj", "vcproj", "props", "targets", "code-workspace", "sublime-project", "gemspec", "cabal", "nimble", "gradle"];
+
+/// Whether a file of this name (lower case) is read as a program or its settings by what builds, tests or opens the
+/// folder it is in: by its name, by its kind, or as a tool's own settings script (`vite.config.js`).
+fn runs_by_name(n: &str) -> bool {
+    let (stem, kind) = n.rsplit_once('.').unwrap_or((n, ""));
+    RUN_BY_NAME.contains(&n) || PROJECT_KIND.contains(&kind) || (stem.ends_with(".config") && matches!(kind, "js" | "cjs" | "mjs" | "ts" | "cts" | "mts"))
+}
 /// Kinds of files that start as programs when opened.
 const RUN_BY_KIND: &[&str] = &["exe", "com", "scr", "msi", "bat", "cmd", "ps1", "vbs", "lnk", "reg", "sh", "bash", "zsh", "command", "desktop",
     "plist", "psm1", "psd1", "vbe", "jse", "wsf", "wsh", "hta", "pif", "cpl", "msc", "jar", "url", "fish", "ksh", "csh", "scpt", "applescript", "workflow", "service", "timer",
     "dll", "ocx", "xll", "so", "dylib", "node", "asar", "pth", "msix", "appx", "appinstaller", "appref-ms", "application", "gadget", "inf", "scf", "sct", "wsc",
+    // Python.
+    "py", "pyw", "pyc", "pyz",
+    // Help, settings, looks, saved searches, packages and disks.
+    "chm", "theme", "themepack", "deskthemepack", "library-ms", "search-ms", "searchconnector-ms", "settingcontent-ms", "diagcab", "msp", "jnlp",
+    "iso", "img", "vhd", "vhdx", "dmg", "pkg", "mpkg", "deb", "rpm", "appimage", "flatpakref", "run",
+    "terminal", "webloc", "inetloc", "fileloc", "mobileconfig",
+    // Libraries, desktops and sandboxes to connect to, and office files with macros or queries.
+    "pyd", "rdp", "wsb", "xbap", "docm", "dotm", "xlsm", "xltm", "xlam", "xlsb", "pptm", "potm", "ppsm", "ppam", "sldm", "accde", "accda", "mde", "mda", "ade", "adp",
+    "iqy", "oqy", "rqy", "slk", "ps1xml", "psc1", "cdxml", "msh", "mst", "shb", "shs", "ws",
 ];
+
+/// Whether programs are built or kept in `dir` itself: a repository, or a file a build starts from. The folder's card says
+/// so in red.
+fn holds_code(dir: &Path) -> bool {
+    let sign = |n: &str| matches!(n, ".git" | ".hg" | ".svn") || (runs_by_name(n) && !matches!(n, "desktop.ini" | "autorun.inf"));
+    std::fs::read_dir(dir).is_ok_and(|rd| rd.flatten().take(WALK_CAP).any(|e| sign(&same_name(&e.file_name().to_string_lossy()))))
+}
 
 /// A name as the systems that ignore case compare it: without the dots and spaces Windows drops at its end or the marks
 /// that don't show, and with letters that share a capital (\u{17f} and s, \u{131} and i) made one.
@@ -289,8 +319,8 @@ fn may_change(root: &Path, rel: &str, full: &Path) -> Result<(), String> {
     }
     let last = names.last().map(|n| same_name(n)).unwrap_or_default();
     // (Windows runs a plain .js file too, when it is opened.)
-    let kind = |k: &str| RUN_BY_KIND.contains(&k) || (cfg!(windows) && k == "js");
-    if RUN_BY_NAME.contains(&last.as_str()) || last.rsplit_once('.').is_some_and(|(_, k)| kind(k)) {
+    let kind = |k: &str| RUN_BY_KIND.contains(&k) || (cfg!(windows) && matches!(k, "js" | "mjs" | "cjs"));
+    if runs_by_name(&last) || last.rsplit_once('.').is_some_and(|(_, k)| kind(k)) {
         return Err("path: an app can't change files that build or start programs here".into());
     }
     Ok(())
@@ -561,11 +591,33 @@ mod tests {
     #[test]
     fn a_name_is_judged_as_the_system_reads_it() {
         let (_d, root) = tmp();
-        for bad in ["\u{17f}etup.py", "makef\u{131}le", "run.\u{17f}h", "Setup.py. ", ".g\u{200c}it", "\u{200b}.git", "x.DLL", "lib.asar", "venv/bin/activate"] {
+        for bad in ["\u{17f}etup.py", "makef\u{131}le", "run.\u{17f}h", "Setup.py. ", ".g\u{200c}it", "\u{200b}.git", "x.DLL", "lib.asar", "venv/bin/activate", "x.py", "json.PYC", "a.chm", "a.library-ms", "a.theme", "disk.iso", "disk.vhdx", "a.terminal", "a.AppImage",
+            "Game.SLN", "a.csproj", "x.code-workspace", "vite.config.js", "Tail.Config.mts", "go.mod", "a.gemspec", "CMakePresets.json", "b.pyd", "a.rdp", "a.wsb", "budget.xlsm"] {
             assert!(may_change(&root, bad, &root.join(bad)).is_err(), "{bad}");
         }
-        for ok in ["notes.txt", "stra\u{df}e.txt", "save 1.json", "activate.txt", "makefile.txt"] {
+        for ok in ["notes.txt", "stra\u{df}e.txt", "save 1.json", "activate.txt", "makefile.txt", "python.txt", "theme.json", "page.html", "photo.png", "notes.md", "table.csv",
+            "config.json", "site.config", "game.config.json", "main.ts", "letter.docx", "sums.xlsx"] {
             assert!(may_change(&root, ok, &root.join(ok)).is_ok(), "{ok}");
+        }
+    }
+
+    /// The folder card says so in red when the folder on show, or one it is in, holds programs' code.
+    #[test]
+    fn a_folder_with_code_in_it_is_told_from_others() {
+        let (_d, root) = tmp();
+        for d in ["notes", "repo/.git", "repo/src/deep", "built/src", "pictures", "solution", "site", "opened"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ["solution/Game.sln", "site/vite.config.js", "opened/all.code-workspace", "notes/letter.docx"] {
+            std::fs::write(root.join(f), "").unwrap();
+        }
+        std::fs::write(root.join("built/Cargo.toml"), "").unwrap();
+        std::fs::write(root.join("pictures/desktop.ini"), "").unwrap();
+        // (A home folder that is a repository itself, for its settings files, marks nothing.)
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let code = |d: &str| browse_in(Some(&root.join(d).to_string_lossy()), &[root.clone()]).unwrap()["code"].clone();
+        for (d, is) in [("", false), ("notes", false), ("pictures", false), ("repo", true), ("repo/src/deep", true), ("built", true), ("built/src", true), ("solution", true), ("site", true), ("opened", true)] {
+            assert_eq!(code(d), is, "{d}");
         }
     }
 

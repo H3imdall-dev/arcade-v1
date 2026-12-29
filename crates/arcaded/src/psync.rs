@@ -790,8 +790,10 @@ pub fn run(node: &Node, p: &'static ChainParams, syncer: &Syncer, top: u32, on_p
             // 250-block chunks: sync_blocks checks and warms the next chunk while it writes
             // this one. One 1000-block chunk did the checks and the writes one after the other,
             // and its warmed pages had gone cold by the write (Litecoin: 2.8 blk/s against 5–6).
-            if let Err(e) = syncer.sync_blocks(&mut pre, 1000, 250) {
-                break Err(e.to_string());
+            match syncer.sync_blocks(&mut pre, 1000, 250) {
+                Ok(pr) if pr.held.is_some() && pr.blocks == 0 => break Err("the next blocks carry almost none of the chain's usual work: they wait".into()),
+                Ok(_) => {}
+                Err(e) => break Err(e.to_string()),
             }
             waited += t1 - t0;
             stored += t1.elapsed();
