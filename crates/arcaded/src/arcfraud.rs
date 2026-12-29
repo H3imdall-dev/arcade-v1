@@ -547,7 +547,7 @@ fn watch(node: &Node) -> Result<(), String> {
         }
         for (first, last, l) in reg.catalog().spans(p.key, segment::FAMILY_BLOCKS) {
             let Some(l) = l else { continue };
-            if CHECKED.lock().unwrap().contains(&l.id) || looked(&l.id) || UNSERVED.lock().unwrap().get(&l.id).is_some_and(|u| u.asked.elapsed() < ASK_AGAIN) {
+            if CHECKED.lock().unwrap().contains(&l.id) || looked(&l.id) || UNSERVED.lock().unwrap().get(&l.id).is_some_and(|u| u.why != TOO_SLOW && u.asked.elapsed() < ASK_AGAIN) {
                 continue;
             }
             // Each listing judged in its own form: a merge-mined chain's blocks listed from rules version 10 are
@@ -715,6 +715,7 @@ fn go_on(seg: &Hash, peer: &str, n: u64, root: &Hash, page: impl FnMut(u64) -> O
     if theirs.is_empty() || (whole && merkle::root(&theirs).ok()? != *root) {
         return None;
     }
+    theirs.shrink_to_fit(); // KEPT_HASHES counts what is held
     let theirs = Arc::new(theirs);
     let mut m = KEPT.lock().unwrap();
     if whole {
