@@ -170,6 +170,7 @@
     if (CMDS) return CMDS;
     CMDS = await api("rpc.help");
     BY = new Map(CMDS.map((c) => [c.method, c]));
+    cleanHist();
     api("chains.list").then((l) => { CHAINS = l || []; }).catch(() => {});
     return CMDS;
   }
@@ -431,7 +432,25 @@
   $("t-clear").onclick = () => { out.replaceChildren(); inp.focus(); };
 
   // --- one line ----------------------------------------------------------------------------------------------------
+  // Which lines the history keeps: never a secret command, a command that takes a secret (rpc.help schema secret)
+  // however it was typed, anything typed into a field (it may be a password), a line that names a secret, or one that
+  // looks like recovery words or a private key, whatever it was typed after (secretline.js).
   const SECRET_WORDS = /\b(phrase|wif|words|secret|password|pass|pin|login|blob|signature|key|cred|qr|token|seed|mnemonic|priv\w*)=/i;
+  function mayKeep(line) {
+    let words; try { words = tokenize(line).filter((w) => w !== "--json"); } catch { words = line.trim().split(/\s+/); }
+    const [name, sub] = words, c = BY.get(name);
+    if ((c && (c.confirm === "secret" || (c.schema || []).some((p) => p.secret))) || SECRET_WORDS.test(line)) return false;
+    if ((name === "view" || name === "open") && sub === "fill") return false;
+    // Before the command table is here no line is called unknown.
+    return !secretLine(line, !CMDS || !!c || BUILTINS.includes(name) || ["?", "cls", "exit"].includes(name));
+  }
+  // A history saved before these rules: what they don't keep goes from it, on this computer too.
+  function cleanHist() {
+    const kept = hist.filter((l) => typeof l === "string" && mayKeep(l));
+    if (kept.length === hist.length) return;
+    hist = kept; hIdx = hist.length;
+    store.set(HIST, hist);
+  }
   async function run(line) {
     line = line.trim();
     if (!line || line.startsWith("#")) return true;
@@ -443,11 +462,7 @@
     if (words.some((w) => w === "--yes" || w === "-y")) { print("--yes is for the arcade command line; the window always asks.", "bad"); return false; }
     const [name, ...rest] = words;
     const keep = () => {
-      const c = BY.get(name);
-      // Never kept: a secret command, a command that takes a secret (rpc.help schema secret) however it was typed,
-      // anything typed into a field (it may be a password), and any line that names a secret.
-      if ((c && (c.confirm === "secret" || (c.schema || []).some((p) => p.secret))) || SECRET_WORDS.test(line)) return;
-      if ((name === "view" || name === "open") && rest[0] === "fill") return;
+      if (!mayKeep(line)) return;
       if (hist[hist.length - 1] !== line) { hist.push(line); if (hist.length > 500) hist = hist.slice(-500); store.set(HIST, hist); }
     };
     try {
@@ -597,6 +612,7 @@
     }
   });
   $("o-terminal")?.addEventListener("click", open);
+  cleanHist();
   if (store.get(DOCK, false)) { dock(true); greet(); }
 
   window.arcadeTerminal = { open, dock: () => dock(true), undock: () => dock(false), docked, run: (l) => script(String(l).split(/\r?\n/)), parse: { tokenize, coinAmount, valueOf, buildArgs, readable } };

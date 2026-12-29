@@ -1265,7 +1265,7 @@ const DANGER: &[&str] = &[
     "account.switch", "chains.move", "chains.compact", "update.now", "update.set", "folder.write", "swap.place", "swap.take",
     "swap.release", "swap.letgo", "trade.open", "trade.fill", "trade.leg", "apps.publish", "multisig.finalize", "wallet.approve",
     "wallet.paths_set", "wallet.other_paths_move", "id.sign_decide", "id.answer", "fog.keep", "screening.set", "chains.default_set",
-    "multisig.sign", "multisig.share", "swap.quote", "swap.told", "faucet.welcome_set", "faucet.op_set", "mesh.relay_set",
+    "multisig.sign", "multisig.share", "ord.mint_job_stop", "swap.quote", "swap.told", "faucet.welcome_set", "faucet.op_set", "mesh.relay_set",
 ];
 /// Commands whose `amount` is the chain's own coin in satoshis (rpc.help's schema "coin": the Terminal and `arcade` take
 /// it as 1.5PEP too, the ticker matching the chain).
@@ -1275,8 +1275,13 @@ pub const COIN_AMOUNTS: &[&str] =
 const SECRET_PARAMS: &[&str] = &["blob", "cred", "login", "pass", "password", "phrase", "pin", "qr", "secret", "wif", "words", "token"];
 /// And these, only in these commands (`key` is a chain or a setting's key elsewhere).
 const SECRET_PARAM_OF: &[(&str, &str)] = &[("screening.set", "key"), ("swap.place", "key"), ("id.answer", "code"), ("id.link_send", "sealed")];
-/// Commands that pay or broadcast with neither send nor client_ref: asked as a send ("sign").
-const PAYS: &[&str] = &["screening.topup", "ord.mint_job", "inscribe.resume", "tx.broadcast", "arc.submit", "apps.allowance_use", "dogefeed.sign_action"];
+/// Commands that pay or broadcast with neither send nor client_ref: asked as a send ("sign"). apps.node pays for its
+/// `send` op only, but the table asks by command. `what_broadcasts_is_asked` (tests) finds one left out.
+const PAYS: &[&str] = &[
+    "screening.topup", "ord.mint_job", "inscribe.resume", "tx.broadcast", "arc.submit", "apps.allowance_use", "dogefeed.sign_action",
+    "group.create", "group.say", "group.add", "group.update", "group.leave", "a.pay_to", "a.card_address", "apps.node",
+    "ord.inscribe_resume", "ord.inscribe_cancel", "arc.reveal",
+];
 /// Commands whose arguments or answer hold secrets (12 words, private keys, sealed logins): asked before, and the
 /// Terminal never keeps their line in its history.
 const SECRET: &[&str] = &[
@@ -1507,7 +1512,8 @@ mod tests {
         for n in ["wallet.send", "ord.send", "token.send", "dunes.send", "dd.mint", "borrow.send", "mweb.send", "arcade.name_send", "arc.blob_publish"] {
             assert_eq!(conf(n), "quote", "{n}");
         }
-        for n in ["a.tip", "svc.pay", "ledger.send", "tag.claim", "inscribe", "ord.inscribe", "a.post", "proposal.send"] {
+        for n in ["a.tip", "svc.pay", "ledger.send", "tag.claim", "inscribe", "ord.inscribe", "a.post", "proposal.send",
+                  "group.create", "group.say", "group.add", "group.update", "group.leave", "a.pay_to", "a.card_address", "apps.node"] {
             assert_eq!(conf(n), "sign", "{n}");
         }
         for n in ["chains.remove", "apps.uninstall", "apikey.revoke", "account.switch", "update.now", "wallet.unlink", "multisig.drop"] {
@@ -1536,4 +1542,148 @@ mod tests {
         assert_eq!(h[0]["confirm"], "quote");
     }
 
+    /// What puts a transaction or an ARCADE chain item out, as the source writes the call.
+    const BROADCASTS: &[&str] = &[
+        "send_payloads(", "send_payloads_with(", "relay_tx(", "relay_tx_first(", "relay_tx_with(", "net.relay(", "net.send_sweep(",
+        "ownwait::send_arc(", "ownwait::send_own(", "ownwait::send_own_first(", "arcsvc::send_raw(", "arcsvc::submit(", "arcsvc::send_lent(", "arcseg::post(",
+        "mempoolshare::add(", "mempoolshare::to_peers(", "resend::send(", "borrow::broadcast_tx(", "borrow::broadcast_tx_first(",
+    ];
+    /// Not followed: these start or serve a link or a chain, which answers other arcades and passes on their
+    /// transactions by itself.
+    const BACKGROUND: &[&str] = &["meshsvc::", "svclane::run", "arcsvc::run", "chains::launch"];
+    /// Commands whose code reaches a broadcast but which send nothing themselves, and why.
+    const SENDS_NOTHING: &[(&str, &str)] = &[
+        ("inscribe.estimate", "shares its arm with inscribe; it only builds"),
+        ("ord.inscribe_estimate", "shares its arm with ord.inscribe; it only builds"),
+        ("tag.check", "shares its arm with tag.claim; it only looks"),
+        ("wallet.preview", "builds the card with send false"),
+        ("proposal.review", "builds the card with send false"),
+        ("tx.resend", "puts out again a send already agreed to; signs nothing"),
+        ("arcade.names", "a read; shares its handler with the sends"),
+        ("arcade.item", "a read; shares its handler with the sends"),
+        ("arcade.launch_info", "a read; shares its handler with the sends"),
+        ("arcade.mint_of", "a read; shares its handler with the sends"),
+    ];
+
+    /// The calls in `body`: (the module before ::, or "", and the name). Method calls (.name) are left out.
+    fn calls(body: &str) -> Vec<(String, String)> {
+        let ident = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+        let mut out = Vec::new();
+        for (i, _) in body.match_indices('(') {
+            let head = &body[..i];
+            let name = &head[head.trim_end_matches(ident).len()..];
+            let before = &head[..head.len() - name.len()];
+            if name.is_empty() || before.ends_with('.') {
+                continue;
+            }
+            let module = before.strip_suffix("::").map(|b| &b[b.trim_end_matches(ident).len()..]).unwrap_or("");
+            out.push((module.to_string(), name.to_string()));
+        }
+        out
+    }
+
+    /// Every function of arcaded, by (module, name), without comments and test modules.
+    fn functions() -> std::collections::BTreeMap<(String, String), String> {
+        fn walk(dir: &std::path::Path, out: &mut std::collections::BTreeMap<(String, String), String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                    continue;
+                }
+                if path.extension().is_none_or(|x| x != "rs") {
+                    continue;
+                }
+                let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+                let module = if stem == "mod" { dir.file_name().unwrap().to_string_lossy().into_owned() } else { stem };
+                let src = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+                let src = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+                let lines: Vec<&str> = src.lines().map(|l| if l.trim_start().starts_with("//") { "" } else { l }).collect();
+                for (i, l) in lines.iter().enumerate() {
+                    let indent = l.len() - l.trim_start().len();
+                    let t = l.trim_start();
+                    let t = t.strip_prefix("pub(crate) ").or_else(|| t.strip_prefix("pub(super) ")).or_else(|| t.strip_prefix("pub ")).unwrap_or(t);
+                    let Some(name) = t.strip_prefix("fn ").and_then(|t| t.split(['(', '<']).next()) else { continue };
+                    // To its closing brace (the same indent), or this line alone.
+                    let close = format!("{}}}", " ".repeat(indent));
+                    let end = if l.ends_with('}') || l.ends_with(';') { i } else { (i + 1..lines.len()).find(|&k| lines[k] == close).unwrap_or(i) };
+                    // (its body only: "fn send_payloads(" itself is no call)
+                    let head = l.find("fn ").unwrap() + 3 + name.len() + 1;
+                    let body = format!("{}\n{}", &l[head.min(l.len())..], lines[i + 1..=end.max(i)].join("\n"));
+                    out.entry((module.clone(), name.to_string())).or_default().push_str(&body);
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut out);
+        out
+    }
+
+    /// Every command whose code reaches a broadcast is asked about first ([`confirm_of`]), or is in SENDS_NOTHING with
+    /// why. Read from the source: from the command's arm in dispatch_cmd through the functions it calls. 2026-12-28:
+    /// group.say, a.pay_to and eight more paid a fee or broadcast without a question.
+    #[test]
+    fn what_broadcasts_is_asked() {
+        let fns = functions();
+        let sends = |body: &str| BROADCASTS.iter().any(|b| body.contains(b));
+        // From a body to a broadcast: the functions on the way, or None.
+        let reach = |module: &str, body: &str| -> Option<Vec<String>> {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut queue = std::collections::VecDeque::from([(module.to_string(), body.to_string(), Vec::<String>::new())]);
+            while let Some((module, body, way)) = queue.pop_front() {
+                if sends(&body) {
+                    return Some(way);
+                }
+                for (m, n) in calls(&body) {
+                    let k = (if m.is_empty() { module.clone() } else { m }, n);
+                    let label = format!("{}::{}", k.0, k.1);
+                    if BACKGROUND.iter().any(|b| label.starts_with(b)) || !seen.insert(k.clone()) {
+                        continue;
+                    }
+                    if let Some(b) = fns.get(&k) {
+                        queue.push_back((k.0, b.clone(), way.iter().cloned().chain([label]).collect()));
+                    }
+                }
+            }
+            None
+        };
+        // The arms of dispatch_cmd: each one's names and its text up to the next.
+        let api = &fns[&("api".to_string(), "dispatch_cmd".to_string())];
+        let mut arms: Vec<(Vec<String>, String)> = Vec::new();
+        for l in api.lines() {
+            let t = l.strip_prefix("        ").unwrap_or("");
+            let t = t.strip_prefix("c @ (").unwrap_or(t);
+            match t.split_once("=>").filter(|_| t.starts_with('"')) {
+                Some((head, rest)) => {
+                    let names = head.split(" if ").next().unwrap().split('"').skip(1).step_by(2).map(String::from).collect();
+                    arms.push((names, rest.to_string()));
+                }
+                None => {
+                    if let Some(a) = arms.last_mut() {
+                        a.1.push('\n');
+                        a.1.push_str(l);
+                    }
+                }
+            }
+        }
+        let (mut unasked, mut found) = (Vec::new(), std::collections::BTreeSet::new());
+        for (names, body) in &arms {
+            let Some(way) = reach("api", body) else { continue };
+            for n in names {
+                let Some(c) = find(n) else { continue };
+                found.insert(c.name);
+                if confirm_of(c).is_empty() && !SENDS_NOTHING.iter().any(|x| x.0 == c.name) {
+                    unasked.push(format!("{n} ({})", way.join(" > ")));
+                }
+            }
+        }
+        assert!(unasked.is_empty(), "these broadcast without asking: add each to PAYS (or, if it sends nothing itself, to SENDS_NOTHING with why):\n{}", unasked.join("\n"));
+        // The reading still works: sends of each kind are found, and every exception is still one.
+        for n in ["wallet.send", "group.say", "group.leave", "a.pay_to", "a.card_address", "apps.node", "msg.send", "a.tip", "ord.inscribe_resume", "ord.inscribe_cancel", "arc.reveal"] {
+            assert!(found.contains(n), "{n} broadcasts, and the source reading missed it");
+        }
+        for (n, why) in SENDS_NOTHING {
+            assert!(found.contains(n) && confirm_of(find(n).unwrap()).is_empty() && !why.is_empty(), "{n} needs no exception any more");
+        }
+    }
 }

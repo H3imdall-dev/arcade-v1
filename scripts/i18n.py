@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "crates/arcade-desktop/dist"
 I18N = ROOT / "crates/arcade-desktop/i18n"
-SKIP_FILES = {"jsqr.js", "i18n.js", "media-worklet.js"}
+SKIP_FILES = {"jsqr.js", "i18n.js", "media-worklet.js", "secretline.js"}
 
 LETTER = re.compile(r"[A-Za-z]")
 norm = lambda s: re.sub(r"\s+", " ", s).strip()

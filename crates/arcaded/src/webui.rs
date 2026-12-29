@@ -156,7 +156,11 @@ mod tests {
         assert!(quote < asked && asked < sent);
         assert!(js.contains("a.client_ref = clientRef()"), "one client_ref per send: a retry never signs twice");
         assert!(js.contains("c.confirm === \"sign\" || c.confirm === \"danger\" || c.confirm === \"secret\""));
-        assert!(js.contains("(c.confirm === \"secret\" || (c.schema || []).some((p) => p.secret))) || SECRET_WORDS.test(line)) return;"), "secrets never kept in the history");
+        assert!(js.contains("(c.confirm === \"secret\" || (c.schema || []).some((p) => p.secret))) || SECRET_WORDS.test(line)) return false;"), "secrets never kept in the history");
+        // Recovery words and private keys neither, whatever they were typed after (tests/terminal_history.js).
+        assert!(js.contains("return !secretLine(line,") && js.contains("if (!mayKeep(line)) return;"));
+        let (words, term) = (html.find("<script src=\"secretline.js\">").expect("secretline.js is loaded"), html.find("<script src=\"terminal.js\">").unwrap());
+        assert!(words < term && file("secretline.js").is_some(), "before the Terminal");
         assert!(js.contains("for (const p of schema) if (p.coin &&"), "coin amounts only where the schema says the chain's coin");
         assert!(js.contains("// Every click asks"), "view click always asks");
         // what the window's Terminal asks is what the table says
