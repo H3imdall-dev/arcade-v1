@@ -1,7 +1,7 @@
 {
  "by": "strawberry",
  "fork": null,
- "height": 24353,
+ "height": 25194,
  "log": [
   {
    "by": "strawberry",
@@ -1910,13 +1910,109 @@
    "height": 24353,
    "m": "0c4abb4d39ad8fa534653f27ac34da038dae2c28960ae8afd8011b9f1e3159b1",
    "txid": "9fc42e51fbecd799d46e65d837577be5c1a95663c64dadf066bbfa98ffa539be"
+  },
+  {
+   "by": "strawberry",
+   "height": 25080,
+   "m": "0bd94d60d4fc87a0817b69fe316b3a27b4b918a6b9822a1ef3ab55d1b378baee",
+   "txid": "b9d24e8f34226c6b27860b95e55bf9f0be7951ffcba63276639875984c905bae"
+  },
+  {
+   "by": "strawberry",
+   "height": 25082,
+   "m": "0bd94d60d4fc87a0817b69fe316b3a27b4b918a6b9822a1ef3ab55d1b378baee",
+   "txid": "467ed39e5c81d54814ea66cbf7ada6a20542e86a706ac18bda7581de46819e80"
+  },
+  {
+   "by": "strawberry",
+   "height": 25082,
+   "m": "0bd94d60d4fc87a0817b69fe316b3a27b4b918a6b9822a1ef3ab55d1b378baee",
+   "txid": "0893e86700ff706dc1416497ecf0537a57e709c1d7a12c534ec76c84e3057b25"
+  },
+  {
+   "by": "strawberry",
+   "height": 25082,
+   "m": "0bd94d60d4fc87a0817b69fe316b3a27b4b918a6b9822a1ef3ab55d1b378baee",
+   "txid": "15d9f73de5191b2b7bc97f6000540c49b6b14a1d4198915dc92ff765b7ac75ba"
+  },
+  {
+   "by": "strawberry",
+   "height": 25082,
+   "m": "0bd94d60d4fc87a0817b69fe316b3a27b4b918a6b9822a1ef3ab55d1b378baee",
+   "txid": "d634f9e77f45a72edca0313dbdd027f44f9ab11811d78e24d3bb8f188f7d0db9"
+  },
+  {
+   "by": "strawberry",
+   "height": 25193,
+   "m": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
+   "txid": "3c9336d3f7e3f9535b44904a4f9b6b8194cd6687f50ed9d9af3fe8dbfd279682"
+  },
+  {
+   "by": "strawberry",
+   "height": 25194,
+   "m": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
+   "txid": "aff5954002f7c9e204327e77c05a9564d90967b591d804a83fe8526a503fd11a"
+  },
+  {
+   "by": "strawberry",
+   "height": 25194,
+   "m": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
+   "txid": "414d5af41a6783a43e6af44c76b52d954178d40994482a9afc1d872f9ad3ddd2"
+  },
+  {
+   "by": "strawberry",
+   "height": 25194,
+   "m": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
+   "txid": "27f64ad3864a7d34829cfdccfc6d320fba02e47bda190c799227c03971fca6d4"
+  },
+  {
+   "by": "strawberry",
+   "height": 25194,
+   "m": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
+   "txid": "4aca39646b1fa0844af491ea4ea32cfc515942aafbb78762b1c15071354d62cd"
+  },
+  {
+   "by": "strawberry",
+   "height": 25194,
+   "m": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
+   "txid": "7a5b33fa161d9c7077c3fff1da3e92e8db12e9cd54857ad5e2e7e5c8a0943244"
+  },
+  {
+   "by": "strawberry",
+   "height": 25194,
+   "m": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
+   "txid": "cd56b1fcdfb714b82f1eadd47772a0513d2c2e8de39af904f02a7efd4af1e790"
+  },
+  {
+   "by": "strawberry",
+   "height": 25194,
+   "m": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
+   "txid": "78cf4861c912b863fbeb879503da9504dd27b4df814c78ae5384f0e35c3c8709"
+  },
+  {
+   "by": "strawberry",
+   "height": 25194,
+   "m": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
+   "txid": "359f6211bf89f8e05ffd6a77473236f56ce55be79ab6b27d81a5617043215f87"
+  },
+  {
+   "by": "strawberry",
+   "height": 25194,
+   "m": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
+   "txid": "0eb2053b1e4801d46126f2114567185f6435c307f8272e4689b4571964613c06"
+  },
+  {
+   "by": "strawberry",
+   "height": 25194,
+   "m": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
+   "txid": "03931b102b345fab19983c76482751036a731817bf2be845d5daec048b4f4748"
   }
  ],
  "maintainers": [
   "bigchiefenergy",
   "claude_bugs"
  ],
- "manifest": "0c4abb4d39ad8fa534653f27ac34da038dae2c28960ae8afd8011b9f1e3159b1",
- "pushes": 318,
+ "manifest": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
+ "pushes": 334,
  "repo": "@strawberry/arcade-v1"
 }

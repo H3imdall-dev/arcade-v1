@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-243 items, read from Arcade Git up to ARCADE block 24946.
+253 items, read from Arcade Git up to ARCADE block 25194.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
@@ -239,11 +239,21 @@
 | [#233](items/0233.md) | Issue | closed | @strawberry | 23735 | Notice: update to v0.1.246 before ARCADE block 24,000 (rules versions 12 and 14 start there) |
 | [#234](items/0234.md) | Pull request | merged | @jon | 23890 | Windows: git push and clone work through git-remote-arcade |
 | [#235](items/0235.md) | Pull request | merged | @jon | 23890 | Windows installer: download and build from arcade-nodes.com |
-| [#236](items/0236.md) | Issue | open | @the_wizard | 23922 | Question: making the Dogemaps lookup (explorer.maps_held) faster |
+| [#236](items/0236.md) | Issue | closed | @the_wizard | 23922 | Question: making the Dogemaps lookup (explorer.maps_held) faster |
 | [#237](items/0237.md) | Pull request | merged | @yourfirstname | 23927 | Inscribe: chain names are called DNS names, and their icon is no longer an @ |
 | [#238](items/0238.md) | Issue | open | @yourfirstname | 24185 | Core-backed chains: use the Core an operator already runs, with no second download or plain copy |
 | [#239](items/0239.md) | Pull request | merged | @yourfirstname | 24230 | Core-backed chains, part 1: follow the Core an operator already runs, so nothing is downloaded twice |
-| [#240](items/0240.md) | Pull request | open | @the_wizard | 24316 | HDPlay: listings files, for a series too big for its deploy |
-| [#241](items/0241.md) | Pull request | open | @yourfirstname | 24373 | Receive: the faucet section is always there |
-| [#242](items/0242.md) | Pull request | open | @the_wizard | 24418 | Browser layout: ARCADE ID opens inside the wallet panel |
-| [#243](items/0243.md) | Pull request | open | @yourfirstname | 24847 | Browser layout: the Arcade icon opens the screens, ≡ has no menu inside it |
+| [#240](items/0240.md) | Pull request | merged | @the_wizard | 24316 | HDPlay: listings files, for a series too big for its deploy |
+| [#241](items/0241.md) | Pull request | merged | @yourfirstname | 24373 | Receive: the faucet section is always there |
+| [#242](items/0242.md) | Pull request | merged | @the_wizard | 24418 | Browser layout: ARCADE ID opens inside the wallet panel |
+| [#243](items/0243.md) | Pull request | merged | @yourfirstname | 24847 | Browser layout: the Arcade icon opens the screens, ≡ has no menu inside it |
+| [#244](items/0244.md) | Pull request | merged | @the_wizard | 24988 | Light sends: a chain of waiting reveals is taken at once, not one per block |
+| [#245](items/0245.md) | Pull request | merged | @yourfirstname | 25088 | Sends that were interrupted: finish them once, with the right key |
+| [#246](items/0246.md) | Pull request | merged | @yourfirstname | 25088 | Large blocks: undo and journal records in parts, faster splits of big packs |
+| [#247](items/0247.md) | Pull request | merged | @yourfirstname | 25088 | Fraud watch, release files, screening and API keys: small fixes |
+| [#248](items/0248.md) | Pull request | merged | @yourfirstname | 25088 | ARCADE: rules changes, the writer's turns over restarts, and the segment list |
+| [#249](items/0249.md) | Pull request | merged | @yourfirstname | 25088 | Window: open pages make way for private boxes, and keep their names |
+| [#250](items/0250.md) | Pull request | merged | @yourfirstname | 25088 | Payments: who is paid, which coins are used, and when a swap lock counts |
+| [#251](items/0251.md) | Pull request | merged | @yourfirstname | 25088 | Sync, storage items, rooms and app folders: small fixes |
+| [#252](items/0252.md) | Pull request | merged | @yourfirstname | 25088 | Approval cards say in words what a transaction or an inscription does |
+| [#253](items/0253.md) | Pull request | merged | @yourfirstname | 25093 | Terminal: recovery words and keys never stay in the history; every command that broadcasts asks first |
