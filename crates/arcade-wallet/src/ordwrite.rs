@@ -400,11 +400,29 @@ pub fn doginal_paying(
 /// (arcade_ledger::ord::push_number reads at most eight), so a sweep is never read as a piece.
 const SWEEP_PUSH: [u8; 9] = [0; 9];
 
+/// The key (33 bytes) a lock's redeem script `r` asks a signature of.
+pub fn lock_key(r: &[u8]) -> Option<&[u8]> {
+    (r.len() >= 36 && r[0] == 33 && r[34] == 0xad).then(|| &r[1..34])
+}
+
+/// Whether `tx`, which spends one lock (a reveal or a sweep), carries the signature of the key its redeem script names.
+pub fn lock_signed(p: &ChainParams, tx: &Tx) -> bool {
+    let [input] = &tx.inputs[..] else { return false };
+    let Some(pushes) = arcade_ledger::ord::push_datas(&input.script_sig, arcade_ledger::ord::Dialect::Pepecoin) else { return false };
+    let [.., sig, r] = &pushes[..] else { return false };
+    let Some(key) = lock_key(r) else { return false };
+    legacy::sighash(&crate::verify::shape(p, tx), 0, r, ALL).is_ok_and(|d| legacy::verify(key, sig, &d, ALL))
+}
+
 /// Spend a Doginal's lock back to `to`: a stopped inscription's last lock (`prev`, worth `value`), under its redeem
 /// script `r` (which drops `pushes` items), paying `value - fee`. The scriptSig is `pushes` nine-byte dummies, the
-/// signature and the redeem script: never an "ord" start, and no countdown, so no index reads a piece in it.
+/// signature and the redeem script: never an "ord" start, and no countdown, so no index reads a piece in it. Refused
+/// when `key` is not the one the lock names: nobody would take that signature.
 #[allow(clippy::too_many_arguments)]
 pub fn sweep_lock(p: &ChainParams, key: &SecretKey, prev: OutPoint, value: u64, r: &[u8], pushes: usize, to: &[u8], fee_per_kb: u64, time: u32) -> Result<(Vec<u8>, u64), String> {
+    if lock_key(r) != Some(&PublicKey::from_secret_key(SECP256K1, key).serialize()[..]) {
+        return Err("the lock names another key than this one: nothing signed".into());
+    }
     let dummies: Vec<Vec<u8>> = (0..pushes).map(|_| SWEEP_PUSH.to_vec()).collect();
     let draft = sign_partial(p, key, prev, &dummies, r, vec![(value, to.to_vec())], time)?;
     let fee = crate::tx::fee_for_size(p, draft.len() as u64 + 2, fee_per_kb);
@@ -544,6 +562,13 @@ mod doginal_tests {
                 assert!(more(&tx.inputs[0].script_sig, left, d).is_none(), "read as piece {left}");
             }
         }
+        // Signed by the lock's own key; with any other, nothing is signed at all.
+        assert!(lock_signed(p, &tx));
+        let other = SecretKey::from_slice(&[12; 32]).unwrap();
+        assert!(sweep_lock(p, &other, OutPoint { txid: g.txids[1], vout: 0 }, sent.outputs[0].value, &r, drops, &own, 1_000_000, 0).is_err());
+        let dummies: Vec<Vec<u8>> = (0..drops).map(|_| SWEEP_PUSH.to_vec()).collect();
+        let wrong = sign_partial(p, &other, OutPoint { txid: g.txids[1], vout: 0 }, &dummies, &r, vec![(1_000_000, own.clone())], 0).unwrap();
+        assert!(!lock_signed(p, &Tx::parse_with(&wrong, &p.format).unwrap()), "signed with another key");
         // The commit's lock too (nothing revealed yet): its redeem from reveal 0.
         assert!(redeem_of(p, &g.reveals[0]).is_some());
     }

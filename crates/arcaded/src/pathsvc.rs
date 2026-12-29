@@ -609,6 +609,35 @@ fn split(node: &Node, p: &'static ChainParams, coins: Vec<Utxo>) -> Split {
     Split { free, carried, frozen }
 }
 
+/// Coins one move spends at most: those that go whole (an input and an output each, about 182 bytes), and plain ones
+/// (about 148). Both full, that is about 81,000 bytes: a network passes on no transaction over 100,000.
+const MOVE_CARRIED: usize = 200;
+const MOVE_PLAIN: usize = 300;
+
+/// What of `s` one move takes, and how many coins wait for the next one. Coins known to hold something go first, then
+/// the larger ones, so small coins don't hold them back. On Dogecoin at most one coin that may hold dunes goes in a
+/// move, as its first: dunes with no dunestone all go to the first output, which is that coin's.
+fn batch(node: &Node, p: &'static ChainParams, mut s: Split) -> (Split, usize) {
+    let all = s.carried.len() + s.free.len();
+    if s.carried.len() > MOVE_CARRIED {
+        let known = |u: &Utxo| !arcade_ledger::ord::on_coin(&node.chain, p, &u.outpoint).is_empty() || p.net == "doge" && !crate::ordsafe::dunes_on(node, p, u).1.is_empty();
+        s.carried.sort_by_cached_key(|u| (!known(u), std::cmp::Reverse(u.value)));
+    }
+    if p.net == "doge" && s.carried.len() > 1 {
+        let (mut dunes, rest): (Vec<Utxo>, Vec<Utxo>) = s.carried.into_iter().partition(|u| crate::ordsafe::dunes_on(node, p, u).0.held != crate::ordsafe::Held::No);
+        dunes.truncate(1);
+        dunes.extend(rest);
+        s.carried = dunes;
+    }
+    s.carried.truncate(MOVE_CARRIED);
+    if s.free.len() > MOVE_PLAIN {
+        s.free.sort_by_key(|u| std::cmp::Reverse(u.value));
+        s.free.truncate(MOVE_PLAIN);
+    }
+    let left = all - s.carried.len() - s.free.len();
+    (s, left)
+}
+
 /// What is on a find's coins, into `row`: `plain` (the free coins' sum), `carried` (each coin with the inscriptions
 /// this arcade's ord index reads on it and, on Dogecoin, its dunes), `frozen` (how many, and their sum).
 fn contents(node: &Node, p: &'static ChainParams, s: &Split, row: &mut Value) {
@@ -690,7 +719,8 @@ fn reserve(p: &ChainParams) -> u64 {
 ///   inscription anywhere on the coin lands on the new address); then, when the address holds tokens, one small coin
 ///   back to it ([`reserve`]) for their transfers; then the rest to the new address.
 ///
-/// Left where they are, and said: frozen coins, coins still waiting, and the tokens themselves.
+/// Left where they are, and said: frozen coins, coins still waiting, the tokens themselves, and (`left`) the coins over
+/// what one transaction can hold ([`batch`]): the next move takes those.
 pub fn other_paths_move(node: &Node, chain: &str, address: &str, broadcast: bool) -> R {
     let p = arcade_chain::params::by_key(chain).ok_or_else(|| format!("unknown chain {chain}"))?;
     move_on(node, p, address, broadcast)
@@ -707,10 +737,7 @@ fn move_on(node: &Node, p: &'static ChainParams, address: &str, broadcast: bool)
         let why = if s.frozen.is_empty() { "none, or still waiting" } else { "its coins are frozen (coin control) or held by a mint job" };
         return Err(format!("{address} has no coins that can be moved now ({why})"));
     }
-    if p.net == "doge" && s.carried.len() > 1 && s.carried.iter().any(|u| crate::ordsafe::dunes_on(node, p, u).0.held != crate::ordsafe::Held::No) {
-        // Dunes with no dunestone all go to the first output: they would pile onto one coin.
-        return Err(format!("{address} has {} coins carrying something, and dunes are (or may be) among them: moved together the dunes would all land on one coin. Send the dunes first (dunes.send), then move", s.carried.len()));
-    }
+    let (s, left) = batch(node, p, s);
     let (to, to_script) = destination(node, &seed[..], paths, &f)?;
     let kept = if keep { reserve(p) } else { 0 };
     let mut outs: Vec<arcade_wallet::tx::TxOutSpec> = s.carried.iter().map(|u| arcade_wallet::tx::TxOutSpec { value: u.value, script: to_script.clone() }).collect();
@@ -763,6 +790,9 @@ fn move_on(node: &Node, p: &'static ChainParams, address: &str, broadcast: bool)
     let amount: u64 = tx.outputs.iter().filter(|o| o.script_pubkey == to_script).map(|o| o.value).sum();
     let carried: Vec<Value> = s.carried.iter().map(|u| carried_json(node, p, u)).collect();
     let mut stays: Vec<String> = Vec::new();
+    if left > 0 {
+        stays.push(format!("{left} more coin{} for the next move (one transaction takes only so many): Move again after this one", if left == 1 { "" } else { "s" }));
+    }
     if kept > 0 {
         stays.push(if toks.any() {
             format!("its tokens ({}), with a coin of {} kept there to pay for moving them", toks_names(&toks), amt(p, kept))
@@ -774,7 +804,7 @@ fn move_on(node: &Node, p: &'static ChainParams, address: &str, broadcast: bool)
         stays.push(format!("{} frozen coin{} ({} in all)", s.frozen.len(), if s.frozen.len() == 1 { "" } else { "s" }, amt(p, s.frozen.iter().map(|u| u.value).sum())));
     }
     let mut out = json!({"chain": p.key, "from": address, "path": f.path, "to": to, "amount": amount, "plain": free_sum, "fee": fee,
-                         "inputs": tx.inputs.len(), "carried": carried, "kept": kept, "tokens": toks.json(), "stays": stays,
+                         "inputs": tx.inputs.len(), "carried": carried, "kept": kept, "tokens": toks.json(), "stays": stays, "left": left,
                          "fee_from_wallet": from_wallet > 0,
                          "txid": tx.txid.to_hex(), "size": tx.raw.len(), "sent": false, "hex": hex::encode(&tx.raw)});
     if broadcast {
@@ -1011,6 +1041,36 @@ mod tests {
         assert_eq!(m["sent"], false);
         // Not one of its other-path addresses: refused.
         assert!(move_on(node, p, &own, false).is_err());
+    }
+
+    /// Many small coins at an old address don't stop a move: one takes what a transaction can hold, the larger first,
+    /// and says how many are left. On Dogecoin one coin that may hold dunes goes at a time, first.
+    #[test]
+    fn a_move_takes_what_one_transaction_holds() {
+        use crate::sitesvc::tests::{block, p2pkh, setup_with, tx};
+        let t = setup_with(|p| p.slip44_coin_type = 2);
+        let (node, p) = (&t.node, t.p);
+        node.app.create_wallet_with(Some(ABOUT), Paths::Standard).unwrap();
+        let seed = arcade_wallet::keys::seed_from_phrase(ABOUT).unwrap();
+        let old = tag_key(&seed[..], p.bip44_coin_type, 0).unwrap().public();
+        let (old_addr, old_script) = (p2pkh_address(&old, p.p2pkh_version), arcade_wallet::keys::p2pkh_script_for(&old));
+        // 700 coins in one transaction pass 100,000 bytes; the one worth moving is the last.
+        let mut outs = vec![(2_000_000u64, old_script.clone()); 699];
+        outs.push((900_000_000, old_script.clone()));
+        let fund = tx(&[(t.spend.txid, 0)], &outs, 0);
+        let tip = node.chain.tip(p.chain_no).unwrap().unwrap();
+        node.chain.connect_blocks(p, &[block(tip.hash, vec![tx(&[], &[(5000, p2pkh(3))], 4), fund], 4)]).unwrap();
+        let m = move_on(node, p, &old_addr, false).unwrap();
+        assert_eq!((m["inputs"].as_u64(), m["left"].as_u64()), (Some(MOVE_PLAIN as u64), Some(700 - MOVE_PLAIN as u64)));
+        assert!(m["size"].as_u64().unwrap() < 90_000 && m["amount"].as_u64().unwrap() > 900_000_000, "the large one went: {m}");
+        assert!(m["stays"].to_string().contains("Move again"));
+        // Coins that go whole are held to a number too, the larger first.
+        let coins = |n: usize| (0..n).map(|i| Utxo { outpoint: arcade_chain::OutPoint { txid: arcade_chain::Hash256([3; 32]), vout: i as u32 }, value: 1_000 + i as u64, script: old_script.clone() }).collect::<Vec<_>>();
+        let (s, left) = batch(node, p, Split { free: vec![], carried: coins(MOVE_CARRIED + 50), frozen: vec![] });
+        assert_eq!((s.carried.len(), left, s.carried[0].value), (MOVE_CARRIED, 50, 1_000 + MOVE_CARRIED as u64 + 49));
+        let doge = crate::chains::find("doge").unwrap();
+        let (s, left) = batch(node, doge, Split { free: coins(1), carried: coins(3), frozen: vec![] });
+        assert_eq!((s.carried.len(), s.free.len(), left), (1, 1, 2), "nobody can say here whether they hold dunes");
     }
 
     /// Review 2026-12-19 (the user: "is it inscription aware? We want to make sure everything we've built is accounted

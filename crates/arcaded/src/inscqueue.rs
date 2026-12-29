@@ -185,10 +185,14 @@ fn begin(
         {
             return Err("this inscription's journal is for a different file".into());
         }
-        if get_body(node, &key).is_none() && j["done"] != true {
-            put_body(node, &key, content)?;
+        drop_strange_staged(node, p, &mut j);
+        // Pieces of two senders never join: asked for again, it is written anew.
+        if j["done"] == true || senders(p, &j).len() < 2 {
+            if get_body(node, &key).is_none() && j["done"] != true {
+                put_body(node, &key, content)?;
+            }
+            return advance(node, &mut j);
         }
-        return advance(node, &mut j);
     }
     let id8: [u8; 8] = arcade_mesh::random::bytes();
     let chunks = pieces(content, ctype, json_text, id8)?;
@@ -262,12 +266,84 @@ fn commit_staged(j: &mut Value) {
     j["staged"] = Value::Null;
 }
 
+/// The keys (compressed public keys, hex) that signed the pieces of `j` so far, each once, the first piece's first.
+fn senders(p: &ChainParams, j: &Value) -> Vec<String> {
+    let mut all: Vec<&Value> = j["sent"].as_array().into_iter().flatten().collect();
+    all.sort_by_key(|x| x["n"].as_u64().unwrap_or(0));
+    all.push(&j["staged"]);
+    let mut out: Vec<String> = Vec::new();
+    for raw in all.into_iter().filter_map(|x| x["raw"].as_str()).filter_map(|h| hex::decode(h).ok()) {
+        let Ok(tx) = Tx::parse_with(&raw, &p.format) else { continue };
+        // Every piece spends its sender's own key-hash coins: the input is the signature, then the key.
+        let Some(sig) = tx.inputs.first().map(|i| &i.script_sig).filter(|s| s.len() > 34 && s[s.len() - 34] == 33) else { continue };
+        let k = hex::encode(&sig[sig.len() - 33..]);
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// A piece signed with another key than the pieces sent before it, and that isn't out: let go, so the right key signs it.
+fn drop_strange_staged(node: &Node, p: &'static ChainParams, j: &mut Value) {
+    let sent = senders(p, &json!({"sent": j["sent"]}));
+    if sent.len() != 1 || senders(p, j).len() < 2 {
+        return;
+    }
+    let tx = j["staged"]["raw"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|raw| Tx::parse_with(&raw, &p.format).ok());
+    if !tx.is_some_and(|t| known(node, p, &t)) {
+        j["staged"] = Value::Null;
+    }
+}
+
+/// The key every piece of `j` is signed with. A reader joins pieces by their sender, so it is the key of the first
+/// piece whatever account is in use now: written down by the first piece, read off the pieces of an older journal, and
+/// for one with none signed yet the key a send would use now. Err, with nothing signed, when it is not here.
+fn job_key(node: &Node, p: &'static ChainParams, j: &mut Value) -> Result<(String, arcade_wallet::SecretKey), String> {
+    let signed = senders(p, j);
+    if signed.len() > 1 {
+        return Err("its pieces were signed by two accounts, so no reader joins them into one file. No more are sent; inscribe the file again to write it anew".into());
+    }
+    let first = j["account"].as_str().map(str::to_string);
+    if let Some(want) = j["signer"].as_str().map(str::to_string).or_else(|| signed.into_iter().next()) {
+        let want = hex::decode(&want).map_err(|_| "the journal's key is unreadable")?;
+        return crate::jobkey::find_pub(node, p, first.as_deref(), &want).ok_or_else(|| crate::jobkey::missing(first.as_deref()));
+    }
+    let (_, _, sk) = crate::msgsvc::signing_key(node, p)?;
+    let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
+    let id = node.app.active_account();
+    j["signer"] = json!(hex::encode(pk.serialize()));
+    j["account"] = json!(id);
+    Ok((id, sk))
+}
+
 fn known(node: &Node, p: &'static ChainParams, tx: &Tx) -> bool {
     crate::ownwait::where_is(node, p, tx) != crate::ownwait::Where::Neither
 }
 
+/// Whether a refusal means the piece is waiting there already (or in a block): never one that says another transaction
+/// "already spends" its coin.
 fn already(err: &str) -> bool {
-    err.to_ascii_lowercase().contains("already")
+    crate::receipts::already_held(err) || err.to_ascii_lowercase().contains("already waiting")
+}
+
+/// Whether a refusal says a coin of the piece is taken or gone.
+fn coin_taken(err: &str) -> bool {
+    matches!(crate::receipts::refusal_code(err), "conflict" | "missing_coin") || err.contains("spent by another")
+}
+
+/// Whether piece `tx`, refused with `err`, can never go out: a coin it spends is taken or gone, and its sender doesn't
+/// have that coin any more. Then the piece is signed again over other coins (the same piece to a reader).
+fn dead(node: &Node, p: &'static ChainParams, tx: &Tx, err: &str) -> bool {
+    if !coin_taken(err) || known(node, p, tx) {
+        return false;
+    }
+    // Every coin of a piece, and its change, is its sender's (its key is in the input).
+    let Some(pk) = tx.inputs.first().map(|i| &i.script_sig).filter(|s| s.len() > 34 && s[s.len() - 34] == 33).and_then(|s| arcade_wallet::secp256k1::PublicKey::from_slice(&s[s.len() - 33..]).ok()) else {
+        return false;
+    };
+    let have = crate::msgsvc::coins_for(node, p, &arcade_wallet::keys::p2pkh_script_for(&pk));
+    tx.inputs.iter().any(|i| !have.iter().any(|c| c.outpoint == i.prevout))
 }
 
 fn id8_of(j: &Value) -> Result<[u8; 8], String> {
@@ -301,8 +377,11 @@ fn advance(node: &Node, j: &mut Value) -> Result<Value, String> {
     if chunks.len() != j["total"].as_u64().unwrap_or(0) as usize {
         return Err("the inscription's pieces don't match its journal".into());
     }
+    drop_strange_staged(node, p, j);
     let before = sent_idxs(j).len();
     let resumed = before > 0 || staged_idx(j).is_some();
+    j["held"] = Value::Null;
+    let mut anew = false;
     for _ in 0..chunks.len() + 2 {
         match crate::chainlimit::next_piece(chunks.len(), &sent_idxs(j), staged_idx(j)) {
             crate::chainlimit::Next::Done => {
@@ -356,11 +435,40 @@ fn advance(node: &Node, j: &mut Value) -> Result<Value, String> {
                         jput(node, j)?;
                         break;
                     }
+                    // Kept while the row was full, its coin went to another send meanwhile: signed again, once a pass.
+                    Err(e) if !anew && dead(node, p, &tx, &e) => {
+                        anew = true;
+                        // (An older job's only trace of its signer may be this piece.)
+                        if j["signer"].is_null() {
+                            j["signer"] = senders(p, j).first().map_or(Value::Null, |k| json!(k));
+                        }
+                        j["staged"] = Value::Null;
+                        jput(node, j)?;
+                    }
                     Err(e) => return Err(e),
                 }
             }
             crate::chainlimit::Next::Build(n) => {
-                let staged = crate::msgsvc::stage_on(node, p, &chunks[n])?;
+                let (account, sk) = match job_key(node, p, j) {
+                    Ok(k) => k,
+                    // Nothing signed: it stays as it is, and says why.
+                    Err(e) => {
+                        j["held"] = json!(e);
+                        jput(node, j)?;
+                        break;
+                    }
+                };
+                let staged = match crate::msgsvc::stage_on(node, p, &sk, &chunks[n]) {
+                    Ok(s) => s,
+                    // (A borrowed chain follows the coins of the account in use only.)
+                    Err(e) if account != node.app.active_account() => {
+                        let who = if account.is_empty() { "this arcade's own wallet".to_string() } else { format!("account {account}") };
+                        j["held"] = json!(format!("it was started by {who}, which signs and pays for all of it: switch to that account to go on ({e})"));
+                        jput(node, j)?;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
                 if !crate::chainlimit::fits(staged.row) {
                     j["waiting"] = json!(staged.row.saturating_sub(1));
                     jput(node, j)?;
@@ -420,6 +528,8 @@ fn view(node: &Node, j: &Value) -> Value {
         .unwrap_or_default();
     let note = if done {
         "Inscribed. It shows once its transactions are in blocks.".to_string()
+    } else if let Some(why) = j["held"].as_str() {
+        format!("{sent} of {total} pieces sent; waiting: {why}")
     } else {
         crate::chainlimit::note(sent, total, waiting)
     };
@@ -435,6 +545,7 @@ fn view(node: &Node, j: &Value) -> Value {
         "transactions": total,
         "state": if done { "sent" } else { "waiting" },
         "waiting": waiting,
+        "held": j["held"],
         "note": note,
     })
 }
@@ -474,7 +585,12 @@ pub fn resume_req(node: &Node, req: &Value) -> Result<Value, String> {
                     .collect();
                 let mut jobs = Vec::new();
                 for k in keys {
-                    jobs.push(resume_id(node, &k)?);
+                    // One that can't go on now doesn't stop the others.
+                    jobs.push(resume_id(node, &k).unwrap_or_else(|e| {
+                        let mut v = find_journal(node, &k).map(|j| view(node, &j)).unwrap_or_else(|| json!({"id": k}));
+                        v["error"] = json!(e);
+                        v
+                    }));
                 }
                 Ok(json!({"jobs": jobs}))
             }
@@ -518,6 +634,97 @@ pub fn run(node: Arc<Node>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcade_wallet::tx::Utxo;
+
+    const B_WORDS: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+    /// This arcade's own wallet ("") and account "b", the own wallet in use.
+    fn two_accounts(node: &Node) {
+        let app = &node.app;
+        app.create_wallet(None).unwrap();
+        app.set_active_account("b").unwrap();
+        app.create_wallet(Some(B_WORDS)).unwrap();
+        app.set_active_account("").unwrap();
+        app.store.write(|w| w.put(arcade_app::META, b"accounts", json!([{"id": "b"}]).to_string().as_bytes())).unwrap();
+    }
+
+    /// Piece `n` of a file, signed by `sk` over a coin of its own.
+    fn piece(p: &'static ChainParams, sk: &arcade_wallet::SecretKey, n: usize) -> Value {
+        let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, sk);
+        let own = arcade_wallet::keys::p2pkh_script_for(&pk);
+        let coins = [Utxo { outpoint: arcade_chain::OutPoint { txid: arcade_chain::Hash256([n as u8 + 1; 32]), vout: 0 }, value: 100_000_000_000, script: own }];
+        let data = pieces(&[7u8; 30_000], "text/plain", "", [1; 8]).unwrap();
+        let tx = arcade_wallet::tx::build_arcade_with(p, &arcade_wallet::tx::any_data(&data[n]), vec![], sk, &coins, 1_000_000, 1_000_000, 0, 80).unwrap();
+        json!({"n": n, "txid": tx.txid.to_hex(), "raw": hex::encode(&tx.raw), "fee": 1})
+    }
+
+    /// "Already" in a refusal is not always good news: only a node that has the piece counts it as sent.
+    #[test]
+    fn a_taken_coin_is_not_a_sent_piece() {
+        for e in ["already waiting", "txn-already-in-mempool", "transaction already in block chain"] {
+            assert!(already(e) && !coin_taken(e), "{e}");
+        }
+        for e in ["a waiting transaction already spends one of its coins", "the transaction was refused (its coins are spent by another waiting transaction)", "bad-txns-inputs-missingorspent", "txn-mempool-conflict"] {
+            assert!(!already(e) && coin_taken(e), "{e}");
+        }
+        // A piece kept for later whose coin its sender doesn't have any more is signed again; for another reason, not.
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        two_accounts(node);
+        let sk = crate::msgsvc::signing_key(node, t.p).unwrap().2;
+        let raw = hex::decode(piece(t.p, &sk, 0)["raw"].as_str().unwrap()).unwrap();
+        let tx = Tx::parse_with(&raw, &t.p.format).unwrap();
+        assert!(dead(node, t.p, &tx, "a waiting transaction already spends one of its coins"));
+        assert!(!dead(node, t.p, &tx, "min relay fee not met"));
+    }
+
+    /// Every piece is signed by the account that signed the first, whichever is in use: written down by a new job, read
+    /// off the pieces of an older one. When that account isn't here, or two signed already, nothing more is signed and
+    /// the job stays, saying why.
+    #[test]
+    fn a_long_inscription_keeps_its_first_signer() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        two_accounts(node);
+        let p = t.p;
+        let own = crate::msgsvc::signing_key(node, p).unwrap().2;
+        let mut j = json!({"key": "k", "chain": p.key, "sent": [], "staged": null});
+        assert_eq!(job_key(node, p, &mut j).unwrap(), (String::new(), own));
+        node.app.set_active_account("b").unwrap();
+        let other = crate::msgsvc::signing_key(node, p).unwrap().2;
+        assert_ne!(own, other);
+        assert_eq!(job_key(node, p, &mut j).unwrap(), (String::new(), own), "a new job names its signer");
+        let mut old = json!({"key": "k", "chain": p.key, "sent": [piece(p, &own, 1), piece(p, &own, 0)], "staged": null});
+        assert_eq!(job_key(node, p, &mut old).unwrap(), (String::new(), own), "an older one's pieces do");
+        old["staged"] = piece(p, &other, 2);
+        drop_strange_staged(node, p, &mut old);
+        assert_eq!(job_key(node, p, &mut old).unwrap(), (String::new(), own), "one kept from the other account is let go");
+        old["sent"] = json!([piece(p, &own, 1), piece(p, &other, 0)]);
+        assert!(job_key(node, p, &mut old).unwrap_err().contains("two accounts"));
+
+        // The whole way: a job whose first piece an account not here signed.
+        let content = vec![7u8; 30_000];
+        let sha = hex::encode(Sha256::digest(&content));
+        let key = journal_key(&sha, p.key, "text/plain", "");
+        let total = pieces(&content, "text/plain", "", [1; 8]).unwrap().len();
+        assert!(total > 2);
+        let stranger = arcade_wallet::SecretKey::from_slice(&[9; 32]).unwrap();
+        let first = piece(p, &stranger, 0);
+        let j = json!({"key": key, "chain": p.key, "sha256": sha, "content_type": "text/plain", "json": "", "id8": hex::encode([1u8; 8]), "total": total,
+                       "sent": [first], "staged": null, "fee": 0, "waiting": 0, "done": false, "at": 1});
+        put_body(node, &key, &content).unwrap();
+        jput(node, &j).unwrap();
+        let v = resume_req(node, &json!({})).unwrap();
+        assert!(v["jobs"][0]["note"].as_str().unwrap().contains("not on this arcade"), "{v}");
+        let kept = jget(node, &key).unwrap();
+        assert_eq!((&kept["sent"], &kept["staged"], kept["done"] == true), (&j["sent"], &Value::Null, false));
+        // Started by the own wallet, which has no coins here, while "b" is in use: it says whom to switch to.
+        let mut j = j;
+        j["sent"] = json!([piece(p, &own, 0)]);
+        jput(node, &j).unwrap();
+        let v = resume_req(node, &json!({"id": key})).unwrap();
+        assert!(v["held"].as_str().unwrap().contains("this arcade's own wallet"), "{v}");
+    }
 
     /// The quote follows the chain: ARCADE testnet's fee rate is not Pepecoin testnet's, and the
     /// ticker is the chain's. The transaction count is the file's, so only the fee and the unit move.

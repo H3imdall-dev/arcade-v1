@@ -104,8 +104,10 @@ own address of the same kind and slot, in one transaction:
   own plain coins pay;
 - tokens held by the address itself don't move with coins (they move by their own transfers, signed with the old
   key): they stay, and so does one small coin (three token transfers' fees plus dust) to pay for those transfers;
-- frozen coins (coin control, mint jobs) stay. On Dogecoin, several carried coins where dunes may be among them are
-  refused (dunes with no dunestone would all land on one coin): send the dunes first.
+- frozen coins (coin control, mint jobs) stay;
+- one move takes at most 200 coins that go whole and 300 plain ones (what a transaction can hold), those known to hold
+  something first, then the larger ones, and `left` says how many wait for the next: Move again. On Dogecoin a move
+  takes one coin that may hold dunes, as its first (dunes with no dunestone all land on the first output).
 
 The preview (`send: false`) says what moves, what stays and why, before anything is signed for the network.
 

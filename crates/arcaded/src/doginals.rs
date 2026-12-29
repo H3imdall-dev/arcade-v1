@@ -508,6 +508,8 @@ pub fn inscribe(node: &Node, chain_key: &str, ctype: &str, body: &[u8], to: Opti
             "fee": commit_fee + rfees, "postage": postage, "done": false, "error": Value::Null,
             "at": arcade_app::now(), "name": name.map(|n| n.chars().take(120).collect::<String>()), "format": format,
             "metaprotocol": x.metaprotocol, "metadata_bytes": x.metadata.as_ref().map(Vec::len),
+            // Whose key locks and signs it: a Stop's refund is that account's, whichever is in use by then.
+            "account": node.app.active_account(),
         });
         // The commit's change (what a mint job spends next, crate::mintjob): its output to the change address.
         if let Some(v) = commit.outputs.iter().enumerate().skip(1).find(|(_, o)| o.script_pubkey == change).map(|(i, _)| i) {
@@ -690,8 +692,12 @@ trait Net {
     fn row(&self, p: &'static ChainParams, tx: &Tx) -> usize;
     /// Whether commit `tx` can never confirm ([`dead_commit`]).
     fn dead(&self, p: &'static ChainParams, tx: &Tx) -> bool;
-    /// The signed sweep of the coin `raws[sent - 1]` locked for `raws[sent]`, back to this wallet, and its fee.
-    fn sweep(&self, p: &'static ChainParams, ord: bool, raws: &[Vec<u8>], sent: usize) -> Result<(Vec<u8>, u64), String>;
+    /// The signed sweep of the coin `raws[sent - 1]` locked for job `j`'s `raws[sent]`, back to the account whose key
+    /// locked it (crate::jobkey), and its fee. Err, with nothing signed, when that account is not here.
+    fn sweep(&self, p: &'static ChainParams, j: &Value, raws: &[Vec<u8>], sent: usize) -> Result<(Vec<u8>, u64), String>;
+    /// Whether that locked coin is still there: Some(true) no block spends it, Some(false) a block read here shows what
+    /// did, None can't tell now (nobody's word alone ends a refund).
+    fn locked(&self, p: &'static ChainParams, j: &Value, raws: &[Vec<u8>], sent: usize) -> Option<bool>;
     /// A sweep out, as any send of this wallet.
     fn send_sweep(&self, p: &'static ChainParams, tx: &Tx) -> Result<(), String>;
 }
@@ -722,26 +728,99 @@ impl Net for Live<'_> {
         dead_commit(self.0, p, tx)
     }
 
-    fn sweep(&self, p: &'static ChainParams, ord: bool, raws: &[Vec<u8>], sent: usize) -> Result<(Vec<u8>, u64), String> {
+    fn sweep(&self, p: &'static ChainParams, j: &Value, raws: &[Vec<u8>], sent: usize) -> Result<(Vec<u8>, u64), String> {
         let node = self.0;
-        let (sk, pk) = crate::swaps::wallet_key(node, p)?;
         let (per_kb, _) = rates_at(node, p);
-        if ord {
+        // The key the job was started with, whichever account or path scheme is in use now; the coins go to that
+        // account's address of today.
+        let first = j["account"].as_str();
+        if j["format"] == "ord" {
             // Litecoin: the commit is out, the reveal isn't; the commit's coin back by the key path.
-            return arcade_wallet::ordtap::sweep(p, &sk, &raws[sent - 1], &raws[sent], &crate::swaps::p2pkh_of(&pk), per_kb);
+            let (id, sk) = crate::jobkey::find(node, p, first, |k| arcade_wallet::ordtap::holds(p, k, &raws[sent - 1], &raws[sent])).ok_or_else(|| crate::jobkey::missing(first))?;
+            let (_, to) = crate::swaps::account_key(node, p, &id)?;
+            return arcade_wallet::ordtap::sweep(p, &sk, &raws[sent - 1], &raws[sent], &crate::swaps::p2pkh_of(&to), per_kb);
         }
-        // The lock the last sent transaction paid, and its redeem script (in the next, unsent reveal).
-        let last = Tx::parse_with(&raws[sent - 1], &p.format).map_err(|e| e.to_string())?;
-        let (r, drops) = arcade_wallet::ordwrite::redeem_of(p, &raws[sent]).ok_or("the next reveal's redeem script can't be read")?;
-        let lock = arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(&r));
-        let vout = last.outputs.iter().position(|o| o.script_pubkey == lock).ok_or("the last sent transaction doesn't pay that lock")?;
-        let prev = arcade_chain::OutPoint { txid: last.txid, vout: vout as u32 };
-        arcade_wallet::ordwrite::sweep_lock(p, &sk, prev, last.outputs[vout].value, &r, drops, &crate::swaps::p2pkh_of(&pk), per_kb, arcade_app::now() as u32)
+        let l = lock_after(p, raws, sent)?;
+        let want = arcade_wallet::ordwrite::lock_key(&l.redeem).ok_or("the lock's key can't be read")?;
+        let (id, sk) = crate::jobkey::find_pub(node, p, first, want).ok_or_else(|| crate::jobkey::missing(first))?;
+        let (_, to) = crate::swaps::account_key(node, p, &id)?;
+        arcade_wallet::ordwrite::sweep_lock(p, &sk, l.coin, l.value, &l.redeem, l.drops, &crate::swaps::p2pkh_of(&to), per_kb, arcade_app::now() as u32)
+    }
+
+    fn locked(&self, p: &'static ChainParams, j: &Value, raws: &[Vec<u8>], sent: usize) -> Option<bool> {
+        let coin = locked_coin(p, j, raws, sent)?;
+        if crate::borrow::is_borrowed(p.key) {
+            let mined = |t: &arcade_chain::Hash256| crate::borrow::depth(self.0, p, t) > 0;
+            let refund = j["refund"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| Tx::parse_with(&b, &p.format).ok());
+            if refund.is_some_and(|t| mined(&t.txid)) {
+                return Some(false);
+            }
+            let spender = crate::borrow::spender_of(self.0, p, &coin);
+            return lock_state(p, &spender, mined, || crate::borrow::unspent_in_blocks(self.0, p, &coin));
+        }
+        let v = crate::explorer::handle(self.0, "explorer.tx", &json!({"chain": p.key, "txid": coin.txid.to_hex()})).ok()?;
+        v["height"].as_u64().filter(|h| *h > 0)?;
+        let out = v["outputs"].as_array()?.iter().find(|o| o["vout"].as_u64() == Some(coin.vout as u64))?;
+        Some(out["spent_by"].is_null())
     }
 
     fn send_sweep(&self, p: &'static ChainParams, tx: &Tx) -> Result<(), String> {
-        crate::msgsvc::relay_tx(self.0, p, tx).map(|_| ())
+        let node = self.0;
+        if !crate::borrow::is_borrowed(p.key) {
+            // A refund signed with another key than the lock's may wait in this arcade's own pool: it makes way for the
+            // right one.
+            for i in &tx.inputs {
+                let Some(id) = node.chain.mempool_spender(p.chain_no, &i.prevout).ok().flatten().filter(|t| *t != tx.txid) else { continue };
+                let waiting = node.chain.mempool_tx(p.chain_no, &id).ok().flatten().and_then(|raw| Tx::parse_with(&raw, &p.format).ok());
+                if waiting.is_some_and(|t| !arcade_wallet::ordwrite::lock_signed(p, &t)) {
+                    let _ = node.chain.mempool_remove(p, &id);
+                }
+            }
+        }
+        crate::msgsvc::relay_tx(node, p, tx).map(|_| ())
     }
+}
+
+/// [`Net::locked`] on a borrowed chain, from what spends the coin as crate::borrow::spender_of answers. A lender's "spent"
+/// counts what waits in its pool too: only a spender in a block (`mined`) is the end.
+/// Otherwise the refund is tried again while a lender says no block spends the coin (`in_blocks`).
+fn lock_state(p: &ChainParams, spender: &Result<Option<Tx>, String>, mined: impl Fn(&arcade_chain::Hash256) -> bool, in_blocks: impl Fn() -> Option<bool>) -> Option<bool> {
+    match spender {
+        Ok(None) => Some(true),
+        Ok(Some(t)) if mined(&t.txid) => Some(false),
+        // Waiting from here: the right one is let be, one signed with another key is made anew.
+        Ok(Some(t)) => (!arcade_wallet::ordwrite::lock_signed(p, t)).then_some(true),
+        Err(_) => in_blocks().filter(|unspent| *unspent),
+    }
+}
+
+/// The coin a Doginal's last sent transaction locked for the next one, and the redeem script that spends it (in the
+/// next, unsent reveal).
+struct Locked {
+    coin: arcade_chain::OutPoint,
+    value: u64,
+    redeem: Vec<u8>,
+    drops: usize,
+}
+
+fn lock_after(p: &ChainParams, raws: &[Vec<u8>], sent: usize) -> Result<Locked, String> {
+    let (Some(last), Some(next)) = (sent.checked_sub(1).and_then(|i| raws.get(i)), raws.get(sent)) else {
+        return Err("the inscription's signed transactions are no longer kept".into());
+    };
+    let last = Tx::parse_with(last, &p.format).map_err(|e| e.to_string())?;
+    let (redeem, drops) = arcade_wallet::ordwrite::redeem_of(p, next).ok_or("the next reveal's redeem script can't be read")?;
+    let lock = arcade_ledger::address::p2sh_script(&arcade_ledger::address::hash160(&redeem));
+    let vout = last.outputs.iter().position(|o| o.script_pubkey == lock).ok_or("the last sent transaction doesn't pay that lock")?;
+    Ok(Locked { coin: arcade_chain::OutPoint { txid: last.txid, vout: vout as u32 }, value: last.outputs[vout].value, redeem, drops })
+}
+
+/// The coin job `j`'s `raws[sent - 1]` locked for `raws[sent]`: a Doginal's as [`lock_after`] finds it, Litecoin's the one
+/// its reveal spends.
+fn locked_coin(p: &ChainParams, j: &Value, raws: &[Vec<u8>], sent: usize) -> Option<arcade_chain::OutPoint> {
+    if j["format"] != "ord" {
+        return lock_after(p, raws, sent).ok().map(|l| l.coin);
+    }
+    Some(Tx::parse_with(raws.get(sent)?, &p.format).ok()?.inputs.first()?.prevout)
 }
 
 /// A refusal that sending the same bytes again never gets past: consensus and script checks, standardness (dust, a
@@ -999,16 +1078,9 @@ pub fn cancel(node: &Node, id: &str) -> Result<Value, String> {
 fn cancel_with(node: &Node, net: &dyn Net, id: &str) -> Result<Value, String> {
     let mut j = find(node, id).ok_or("no such inscription is being sent from here")?;
     let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("the inscription's chain isn't known here")?;
-    // A stop whose sweep the network didn't take yet: send that sweep again.
-    if let Some(hx) = j["sweep"].as_str().map(str::to_string) {
-        let tx = Tx::parse_with(&hex::decode(&hx).map_err(|e| e.to_string())?, &p.format).map_err(|e| e.to_string())?;
-        net.send_sweep(p, &tx)?;
-        j["sweep"] = Value::Null;
-        save(node, &j)?;
-        return Ok(json!({"id": j["id"], "swept": {"txid": tx.txid.to_hex(), "back": tx.outputs[0].value}, "note": "The locked coins are on their way back to your wallet."}));
-    }
-    if j["stopped"] == true {
-        return Err("it is already stopped: inscribe it again to write it anew".into());
+    // Stopped already: its locked coin's refund once more, while that coin is still there (looked at again each time).
+    if j["sweep"].is_string() || j["stopped"] == true {
+        return refund_again(node, net, p, &mut j)?.ok_or_else(|| "it is already stopped: inscribe it again to write it anew".into());
     }
     let now = arcade_app::now();
     let key = j["key"].as_str().unwrap_or("").to_string();
@@ -1052,12 +1124,15 @@ fn cancel_with(node: &Node, net: &dyn Net, id: &str) -> Result<Value, String> {
     };
     let mut v = json!({"id": j["id"], "chain": p.key, "sent": sent, "total": raws.len()});
     if sent > 0 {
-        let (raw, fee) = net.sweep(p, j["format"] == "ord", &raws, sent)?;
+        let (raw, fee) = net.sweep(p, &j, &raws, sent)?;
         let tx = Tx::parse_with(&raw, &p.format).map_err(|e| e.to_string())?;
         match net.send_sweep(p, &tx) {
-            Ok(()) => v["swept"] = json!({"txid": tx.txid.to_hex(), "back": tx.outputs[0].value, "fee": fee}),
+            Ok(()) => {
+                j["refund"] = json!(hex::encode(&raw));
+                v["swept"] = json!({"txid": tx.txid.to_hex(), "back": tx.outputs[0].value, "fee": fee});
+            }
             Err(e) => {
-                // Kept: the sweep can be sent again (ord.inscribe_cancel) once the network takes it.
+                // Kept: the sweep is sent again ([`refunds`], or ord.inscribe_cancel) once the network takes it.
                 j["sweep"] = json!(hex::encode(&raw));
                 v["sweep_waits"] = json!(e);
             }
@@ -1085,6 +1160,69 @@ fn cancel_with(node: &Node, net: &dyn Net, id: &str) -> Result<Value, String> {
         _ => "Stopped before anything went out.".to_string(),
     });
     Ok(v)
+}
+
+/// The refund of a stopped job's locked coin once more: one the network hasn't taken yet (`sweep`), or one said to be
+/// on its way (`refund`) while the coin is still there. One signed with another key than the lock's (the account in use,
+/// not the one that locked it) is never sent again, but signed anew with the right key. Ok(None): nothing
+/// to refund (the coin is gone from the lock, nothing was out, or the chain can't say now).
+fn refund_again(node: &Node, net: &dyn Net, p: &'static ChainParams, j: &mut Value) -> Result<Option<Value>, String> {
+    let raws = get(node, &format!("{RAWS}{}", j["key"].as_str().unwrap_or(""))).and_then(|b| unpack(&b)).unwrap_or_default();
+    let sent = j["stop_at"].as_u64().or(j["sent"].as_u64()).unwrap_or(0) as usize;
+    let within = sent > 0 && sent < raws.len();
+    if !j["sweep"].is_string() {
+        match if within { net.locked(p, j, &raws, sent) } else { None } {
+            Some(true) => j["refunded"] = Value::Null,
+            Some(false) => {
+                j["refunded"] = json!(true);
+                save(node, j)?;
+                return Ok(None);
+            }
+            None => return Ok(None),
+        }
+    }
+    let kept = j["sweep"].as_str().or(j["refund"].as_str()).and_then(|h| hex::decode(h).ok()).and_then(|b| Tx::parse_with(&b, &p.format).ok());
+    // (Litecoin's is signed only by the key its commit pays: always right.)
+    let tx = match kept.filter(|t| j["format"] == "ord" || arcade_wallet::ordwrite::lock_signed(p, t)) {
+        Some(t) => t,
+        None if within => Tx::parse_with(&net.sweep(p, j, &raws, sent)?.0, &p.format).map_err(|e| e.to_string())?,
+        None => return Err("the inscription's signed transactions are no longer kept".into()),
+    };
+    match net.send_sweep(p, &tx) {
+        Err(e) if !crate::receipts::already_held(&e) => {
+            j["sweep"] = json!(hex::encode(&tx.raw));
+            save(node, j)?;
+            return Err(e);
+        }
+        _ => {}
+    }
+    j["sweep"] = Value::Null;
+    j["refund"] = json!(hex::encode(&tx.raw));
+    save(node, j)?;
+    Ok(Some(json!({"id": j["id"], "swept": {"txid": tx.txid.to_hex(), "back": tx.outputs[0].value}, "note": "The locked coins are on their way back to your wallet."})))
+}
+
+/// Whether a stopped job's refund is looked at now ([`refunds`]): not known to be over, and not waiting out its last
+/// look (10 minutes, doubling up to about two days).
+fn refund_due(j: &Value, now: u64) -> bool {
+    let wait = HEAL_AFTER << j["refund_tries"].as_u64().unwrap_or(0).min(8);
+    j["stopped"] == true
+        && j["refunded"] != true
+        && (j["sweep"].is_string()
+            || if j["format"] == "ord" { j["refund"].is_string() } else { j["void"] != true && j["sent"].as_u64().unwrap_or(0) > 0 })
+        && j["refund_at"].as_u64().unwrap_or(0) + wait <= now
+}
+
+/// Stopped jobs whose locked coin hasn't come back: its refund again, a few jobs a turn.
+fn refunds(node: &Node, net: &dyn Net, now: u64) {
+    for mut j in journals(node).into_iter().filter(|j| refund_due(j, now)).take(5) {
+        let Some(p) = crate::chains::find(j["chain"].as_str().unwrap_or("")) else { continue };
+        j["refund_tries"] = json!(j["refund_tries"].as_u64().unwrap_or(0) + 1);
+        j["refund_at"] = json!(now);
+        if save(node, &j).is_ok() {
+            let _ = refund_again(node, net, p, &mut j);
+        }
+    }
 }
 
 /// Send what fits of one inscription, or of every unfinished one.
@@ -1272,6 +1410,7 @@ pub fn run(node: Arc<Node>) {
                 for mut j in journals(&node).into_iter().filter(|j| j["confirmed"] == true && j["settled"] != true && j["stopped"] != true).take(10) {
                     let _ = recheck(&node, &mut j);
                 }
+                refunds(&node, &Live(&node), now);
             }
             Ok(())
         });
@@ -1468,7 +1607,10 @@ mod tests {
         fn dead(&self, _: &'static ChainParams, _: &Tx) -> bool {
             false
         }
-        fn sweep(&self, _: &'static ChainParams, _: bool, _: &[Vec<u8>], sent: usize) -> Result<(Vec<u8>, u64), String> {
+        fn locked(&self, _: &'static ChainParams, _: &Value, _: &[Vec<u8>], _: usize) -> Option<bool> {
+            None
+        }
+        fn sweep(&self, _: &'static ChainParams, _: &Value, _: &[Vec<u8>], sent: usize) -> Result<(Vec<u8>, u64), String> {
             self.swept.borrow_mut().push(sent);
             let t = crate::sitesvc::tests::tx(&[(arcade_chain::Hash256([0xee; 32]), sent as u32)], &[(1_000, crate::sitesvc::tests::p2pkh(1))], 7);
             Ok((t.raw.clone(), 100))
@@ -1532,6 +1674,164 @@ mod tests {
         assert_eq!((k["sent"].as_u64(), k["stop_at"].as_u64(), k["stopped"].as_bool()), (Some(1), Some(1), Some(true)));
         assert_eq!(get(node, &format!("{RAWS}{}", j["key"].as_str().unwrap())).and_then(|b| unpack(&b)).unwrap().len(), 4, "signed transactions kept");
         assert_eq!(view(node, &k)["state"], "stopped");
+    }
+
+    /// A network that signs refunds as the live one does, and says of the locked coin what the test says.
+    struct Signs<'a> {
+        node: &'a Node,
+        locked: Option<bool>,
+        out: std::cell::RefCell<Vec<Tx>>,
+    }
+
+    impl Net for Signs<'_> {
+        fn known(&self, _: &'static ChainParams, _: &Tx) -> bool {
+            false
+        }
+        fn seen(&self, _: &'static ChainParams, _: &Tx) -> bool {
+            false
+        }
+        fn relay(&self, _: &'static ChainParams, _: &Tx) -> Result<(), String> {
+            Err("not asked in these tests".into())
+        }
+        fn row(&self, _: &'static ChainParams, _: &Tx) -> usize {
+            1
+        }
+        fn dead(&self, _: &'static ChainParams, _: &Tx) -> bool {
+            false
+        }
+        fn sweep(&self, p: &'static ChainParams, j: &Value, raws: &[Vec<u8>], sent: usize) -> Result<(Vec<u8>, u64), String> {
+            Live(self.node).sweep(p, j, raws, sent)
+        }
+        fn locked(&self, _: &'static ChainParams, _: &Value, _: &[Vec<u8>], _: usize) -> Option<bool> {
+            self.locked
+        }
+        fn send_sweep(&self, _: &'static ChainParams, tx: &Tx) -> Result<(), String> {
+            self.out.borrow_mut().push(tx.clone());
+            Ok(())
+        }
+    }
+
+    const B_WORDS: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+    /// This arcade's own wallet ("") and account "b", the own wallet in use; a real Doginal of several reveals signed by
+    /// the own wallet, its journal as an earlier version wrote it (no account), the commit and one reveal out.
+    fn real_job(node: &Node) -> (&'static ChainParams, Value, Vec<Vec<u8>>, Vec<u8>) {
+        let app = &node.app;
+        app.create_wallet(None).unwrap();
+        app.set_active_account("b").unwrap();
+        app.create_wallet(Some(B_WORDS)).unwrap();
+        app.set_active_account("").unwrap();
+        app.store.write(|w| w.put(arcade_app::META, b"accounts", json!([{"id": "b"}]).to_string().as_bytes())).unwrap();
+        let p = crate::chains::find("peptest").unwrap();
+        let (sk, pk) = crate::swaps::wallet_key(node, p).unwrap();
+        let own = crate::swaps::p2pkh_of(&pk);
+        let coins = [Utxo { outpoint: arcade_chain::OutPoint { txid: arcade_chain::Hash256([5; 32]), vout: 0 }, value: 100_000_000_000, script: own.clone() }];
+        let g = arcade_wallet::ordwrite::doginal(p, &sk, &coins, "image/png", &[0x33; 6_000], &own, 100_000, 1_000_000, 1_000_000, 0).unwrap();
+        let mut raws = vec![g.commit.raw.clone()];
+        raws.extend(g.reveals);
+        put(node, &format!("{RAWS}real"), &pack(&raws)).unwrap();
+        let j = json!({"key": "real", "chain": p.key, "id": "real", "total": raws.len(), "sent": 2, "done": false, "error": null, "at": 1, "format": "doginals"});
+        save(node, &j).unwrap();
+        (p, j, raws, own)
+    }
+
+    /// Stop after a switch of account: the refund is signed with the key the lock names and goes to the account that
+    /// started the inscription. With no account here that has the key, nothing is signed and the job stays.
+    #[test]
+    fn a_stop_after_a_switch_signs_with_the_locks_own_key() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        let (p, j, raws, own) = real_job(node);
+        node.app.set_active_account("b").unwrap();
+        let net = Signs { node, locked: None, out: Default::default() };
+        let v = cancel_with(node, &net, "real").unwrap();
+        assert!(v["swept"].is_object(), "{v}");
+        let tx = net.out.borrow()[0].clone();
+        assert!(arcade_wallet::ordwrite::lock_signed(p, &tx), "a signature the network takes");
+        assert_eq!(tx.outputs[0].script_pubkey, own, "back to the account that paid");
+        assert_eq!(kept(node, &j)["refund"], hex::encode(&tx.raw));
+        // A lock of nobody here: refused, and the job as it was.
+        let stranger = arcade_wallet::SecretKey::from_slice(&[9; 32]).unwrap();
+        let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &stranger);
+        let theirs = crate::swaps::p2pkh_of(&pk);
+        let coins = [Utxo { outpoint: arcade_chain::OutPoint { txid: arcade_chain::Hash256([6; 32]), vout: 0 }, value: 100_000_000_000, script: theirs.clone() }];
+        let g = arcade_wallet::ordwrite::doginal(p, &stranger, &coins, "image/png", &[0x33; 6_000], &theirs, 100_000, 1_000_000, 1_000_000, 0).unwrap();
+        put(node, &format!("{RAWS}real"), &pack(&[vec![g.commit.raw.clone()], g.reveals].concat())).unwrap();
+        save(node, &j).unwrap();
+        assert!(cancel_with(node, &net, "real").unwrap_err().contains("not on this arcade"), "said, nothing signed");
+        assert_eq!((net.out.borrow().len(), kept(node, &j)), (1, j), "the job is kept as it was");
+        assert!(raws.len() > 3);
+    }
+
+    /// The same words on the other path scheme: the lock's key is found there, and the refund goes to the address in use.
+    #[test]
+    fn a_stop_after_a_change_of_address_type_finds_the_key() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        node.app.create_wallet(Some(B_WORDS)).unwrap();
+        let p = crate::chains::find("ltc").unwrap();
+        let (_, old) = crate::swaps::wallet_key(node, p).unwrap();
+        node.app.set_paths(arcade_wallet::keys::Paths::Standard).unwrap();
+        let (_, now) = crate::swaps::wallet_key(node, p).unwrap();
+        assert_ne!(old, now);
+        let (id, sk) = crate::jobkey::find_pub(node, p, None, &old.serialize()).unwrap();
+        assert_eq!((id.as_str(), arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk)), ("", old));
+    }
+
+    /// A stopped job whose refund has another account's signature: that refund is never sent again. While the coin is still
+    /// in its lock a right one is made, on Stop or by the background pass, and one that is over is left alone.
+    #[test]
+    fn a_refund_signed_with_another_key_is_made_again() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        let (p, mut j, raws, own) = real_job(node);
+        // One signed with another key: the sweep's shape, another signature.
+        let l = lock_after(p, &raws, 2).unwrap();
+        let mut bad = Tx::parse_with(&Live(node).sweep(p, &j, &raws, 2).unwrap().0, &p.format).unwrap().raw;
+        let sig_at = bad.windows(2).position(|w| w == [0x30, 0x44] || w == [0x30, 0x45]).unwrap();
+        bad[sig_at + 10] ^= 1;
+        let bad = Tx::parse_with(&bad, &p.format).unwrap();
+        assert!(!arcade_wallet::ordwrite::lock_signed(p, &bad));
+        j["stopped"] = json!(true);
+        j["done"] = json!(true);
+        j["stop_at"] = json!(2);
+        // Refused by the lenders and kept: signed anew.
+        j["sweep"] = json!(hex::encode(&bad.raw));
+        save(node, &j).unwrap();
+        let net = Signs { node, locked: Some(true), out: Default::default() };
+        cancel_with(node, &net, "real").unwrap();
+        // Said to be on its way, nothing kept of it: the coin is still in the lock.
+        j.as_object_mut().unwrap().remove("sweep");
+        save(node, &j).unwrap();
+        refunds(node, &net, arcade_app::now());
+        refunds(node, &net, arcade_app::now());
+        assert_eq!(net.out.borrow().len(), 2, "one look, then a wait");
+        for tx in net.out.borrow().iter() {
+            assert!(arcade_wallet::ordwrite::lock_signed(p, tx));
+            assert_eq!((tx.inputs[0].prevout, &tx.outputs[0].script_pubkey), (l.coin, &own));
+        }
+        // The coin has left the lock: over, and Stop says so.
+        save(node, &j).unwrap();
+        let net = Signs { node, locked: Some(false), out: Default::default() };
+        assert!(cancel_with(node, &net, "real").unwrap_err().contains("already stopped"));
+        assert!(net.out.borrow().is_empty() && kept(node, &j)["refunded"] == true);
+        // That block gave way since: Stop looks again and sends it.
+        let net = Signs { node, locked: Some(true), out: Default::default() };
+        cancel_with(node, &net, "real").unwrap();
+        assert!(net.out.borrow().len() == 1 && kept(node, &j)["refunded"].is_null());
+        // On a borrowed chain only a block ends it: not a lender's pool, nor its word that a block somewhere spent it.
+        let good = Tx::parse_with(&Live(node).sweep(p, &j, &raws, 2).unwrap().0, &p.format).unwrap();
+        let state = |s: Result<Option<Tx>, String>, mined: bool, in_blocks: Option<bool>| lock_state(p, &s, |_| mined, || in_blocks);
+        let said_spent = || Err("spent at the lenders".to_string());
+        assert_eq!(state(said_spent(), false, Some(true)), Some(true), "it only waits in a pool: sent again");
+        assert_eq!((state(said_spent(), false, Some(false)), state(said_spent(), false, None)), (None, None), "looked at again later");
+        assert_eq!((state(Ok(Some(good.clone())), true, None), state(Ok(Some(good)), false, None)), (Some(false), None));
+        assert_eq!((state(Ok(Some(bad.clone())), false, None), state(Ok(None), false, None)), (Some(true), Some(true)));
+        // On an installed chain the bad one waits in this arcade's own pool: it makes way.
+        assert!(crate::mempoolshare::add(node, t.p, &bad));
+        let good = Tx::parse_with(&Live(node).sweep(p, &j, &raws, 2).unwrap().0, &p.format).unwrap();
+        Live(node).send_sweep(t.p, &good).unwrap();
+        assert_eq!(node.chain.mempool_spender(t.p.chain_no, &l.coin).unwrap(), Some(good.txid));
     }
 
     /// Stop with some counted out while later ones are out too: every one out is counted before the sweep.
@@ -1662,6 +1962,43 @@ mod tests {
         assert!(v["swept"].is_object());
         let k = kept(node, &j);
         assert_eq!((k["void"].as_bool(), k["void_txids"].as_array().map(Vec::len)), (Some(true), Some(1)));
+    }
+
+    /// A stopped Litecoin inscription's refund is looked after like a Doginal's: the coin its reveal would have spent is the
+    /// one looked at, and while that is still there the same refund goes out again.
+    #[test]
+    fn a_litecoin_refund_is_sent_until_its_coin_is_gone() {
+        struct Left(Option<bool>, std::cell::Cell<usize>);
+        impl Net for Left {
+            fn known(&self, _: &'static ChainParams, _: &Tx) -> bool { false }
+            fn seen(&self, _: &'static ChainParams, _: &Tx) -> bool { false }
+            fn relay(&self, _: &'static ChainParams, _: &Tx) -> Result<(), String> { Ok(()) }
+            fn row(&self, _: &'static ChainParams, _: &Tx) -> usize { 1 }
+            fn dead(&self, _: &'static ChainParams, _: &Tx) -> bool { false }
+            fn sweep(&self, _: &'static ChainParams, _: &Value, _: &[Vec<u8>], _: usize) -> Result<(Vec<u8>, u64), String> { Err("signed already".into()) }
+            fn locked(&self, _: &'static ChainParams, _: &Value, _: &[Vec<u8>], _: usize) -> Option<bool> { self.0 }
+            fn send_sweep(&self, _: &'static ChainParams, _: &Tx) -> Result<(), String> {
+                self.1.set(self.1.get() + 1);
+                Ok(())
+            }
+        }
+        let node = &crate::sitesvc::tests::shared().node;
+        let (mut j, txs) = job(node, "ltc-refund-again", 2, 1, true);
+        let p = crate::chains::find("ltctest").unwrap();
+        let raws: Vec<Vec<u8>> = txs.iter().map(|t| t.raw.clone()).collect();
+        assert_eq!(locked_coin(p, &j, &raws, 1), Some(txs[1].inputs[0].prevout));
+        let now = arcade_app::now();
+        (j["stopped"], j["stop_at"]) = (json!(true), json!(1));
+        assert!(!refund_due(&j, now), "no refund was signed");
+        j["refund"] = json!(hex::encode(&txs[0].raw));
+        assert!(refund_due(&j, now));
+        save(node, &j).unwrap();
+        let still = Left(Some(true), Default::default());
+        assert!(refund_again(node, &still, p, &mut j).unwrap().is_some());
+        assert_eq!((still.1.get(), j["refund"].as_str()), (1, Some(hex::encode(&txs[0].raw).as_str())));
+        let gone = Left(Some(false), Default::default());
+        assert!(refund_again(node, &gone, p, &mut j).unwrap().is_none());
+        assert_eq!((gone.1.get(), refund_due(&j, now + 30 * 86_400)), (0, false));
     }
 
     /// Every content type the Inscribe tab gives a file (inscribe.js TYPES) is taken as given.

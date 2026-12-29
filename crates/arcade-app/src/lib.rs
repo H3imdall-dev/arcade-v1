@@ -672,6 +672,24 @@ impl AppDb {
         Self::kind_keys_of(&phrase, paths, p, kinds, index)
     }
 
+    /// Every key account `id` has for chain `p`, under its own path scheme first and then the other: tag slots 0 to 7 of
+    /// each address kind. For finding which of them signed something earlier, after a switch of account or scheme.
+    /// Read only. NoWallet when that account is not here.
+    pub fn account_every_key(&self, id: &str, p: &arcade_wallet::ChainParams) -> Result<Vec<arcade_wallet::SecretKey>> {
+        let (phrase, paths) = self.stored_words(&Self::phrase_name_of(id))?.ok_or(AppError::NoWallet)?;
+        let mut out = Vec::new();
+        for scheme in [paths, paths.other()] {
+            for index in 0..8 {
+                for k in Self::kind_keys_of(&phrase, scheme, p, arcade_wallet::keys::kinds_for(p), index)? {
+                    if !out.contains(&k) {
+                        out.push(k);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn kind_keys_of(phrase: &str, paths: arcade_wallet::keys::Paths, p: &arcade_wallet::ChainParams, kinds: &[arcade_wallet::keys::AddrKind], index: u32) -> Result<Vec<arcade_wallet::SecretKey>> {
         let seed = arcade_wallet::keys::seed_from_phrase(phrase).map_err(|e| AppError::Other(e.to_string()))?;
         let ct = arcade_wallet::keys::coin_type(p, paths);

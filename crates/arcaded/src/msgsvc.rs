@@ -933,14 +933,13 @@ fn rates_for(node: &Node, p: &arcade_chain::params::ChainParams) -> (u64, u64, u
     }
 }
 
-/// Build the next payload transaction on `p` without broadcasting it.
-pub(crate) fn stage_on(node: &Node, p: &'static arcade_chain::params::ChainParams, payload: &[u8]) -> Result<StagedTx, String> {
-    let (_, _, sk) = signing_key(node, p)?;
-    let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, &sk);
+/// Build the next payload transaction on `p`, signed and paid by `sk`, without broadcasting it.
+pub(crate) fn stage_on(node: &Node, p: &'static arcade_chain::params::ChainParams, sk: &arcade_wallet::SecretKey, payload: &[u8]) -> Result<StagedTx, String> {
+    let pk = arcade_wallet::secp256k1::PublicKey::from_secret_key(arcade_wallet::secp256k1::SECP256K1, sk);
     let script = arcade_wallet::keys::p2pkh_script_for(&pk);
     let coins = coins_for(node, p, &script);
     let (fee_kb, dust, class_c) = rates_for(node, p);
-    let tx = arcade_wallet::tx::build_arcade_with(p, &arcade_wallet::tx::any_data(payload), vec![], &sk, &coins, fee_kb, dust, arcade_app::now() as u32, class_c).map_err(|e| format!("could not build the inscription transaction on {}: {e}", p.name))?;
+    let tx = arcade_wallet::tx::build_arcade_with(p, &arcade_wallet::tx::any_data(payload), vec![], sk, &coins, fee_kb, dust, arcade_app::now() as u32, class_c).map_err(|e| format!("could not build the inscription transaction on {}: {e}", p.name))?;
     let ins: u64 = tx.inputs.iter().filter_map(|i| coins.iter().find(|c| c.outpoint == i.prevout).map(|c| c.value)).sum();
     let outs: u64 = tx.outputs.iter().map(|o| o.value).sum();
     let row = projected_row(node, p, &tx);
@@ -1114,6 +1113,8 @@ fn send_payloads_coin(node: &Node, p: &'static arcade_chain::params::ChainParams
             if let Err(why) = crate::ownwait::send_own(node, p, &tx) {
                 return Err(if crate::chainlimit::is_refusal(&why) {
                     crate::chainlimit::held_note(txids.len(), payloads.len(), crate::chainlimit::LIMIT)
+                } else if txids.is_empty() && crate::receipts::maybe_out(&why) {
+                    why
                 } else if txids.is_empty() {
                     format!("{why}; nothing was sent")
                 } else {

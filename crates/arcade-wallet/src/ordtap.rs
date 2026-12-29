@@ -260,6 +260,15 @@ pub fn inscribe(
     Ok(OrdTap { commit, reveal: raw, txid, reveal_fee: fee, weight })
 }
 
+/// Whether `key` is the one that locked `commit`'s coin for `reveal` (so [`sweep`] can spend it).
+pub fn holds(p: &ChainParams, key: &SecretKey, commit: &[u8], reveal: &[u8]) -> bool {
+    let (Ok(c), Ok(r)) = (Tx::parse_with(commit, &p.format), Tx::parse_with(reveal, &p.format)) else { return false };
+    let Some(script) = r.inputs.first().and_then(|i| i.witness.get(1)) else { return false };
+    let Some(kp) = taproot::tweaked_keypair(key, Some(&taproot::tapleaf_hash(script))) else { return false };
+    let output = taproot::p2tr_script(&kp.x_only_public_key().0);
+    c.outputs.iter().any(|o| o.script_pubkey == output)
+}
+
 /// A stopped inscription's commit coin back to `to` by the key path (the leaf is never shown, so nothing is
 /// inscribed): the commit and the unsent reveal (its leaf script) as signed; (raw, fee).
 pub fn sweep(p: &ChainParams, key: &SecretKey, commit: &[u8], reveal: &[u8], to: &[u8], per_kb: u64) -> Result<(Vec<u8>, u64), String> {
@@ -384,6 +393,7 @@ mod tests {
         let (bad, _) = reveal(p, &key, &Lock { output: l.output.clone(), ..other }, Tx::parse_with(&g.reveal, &p.format).unwrap().inputs[0].prevout, value, &own, POSTAGE).unwrap();
         assert!(bitcoinconsensus::verify_with_flags(&l.output, value, &bad, Some(&spent), 0, flags).is_err());
         // Stopped before the reveal: the key path brings the coin back, showing no leaf.
+        assert!(holds(p, &key, &g.commit.raw, &g.reveal) && !holds(p, &SecretKey::from_slice(&[0x77; 32]).unwrap(), &g.commit.raw, &g.reveal));
         let (raw, fee) = sweep(p, &key, &g.commit.raw, &g.reveal, &own, 20_000).unwrap();
         let s = Tx::parse_with(&raw, &p.format).unwrap();
         assert_eq!(s.inputs[0].witness.len(), 1);
