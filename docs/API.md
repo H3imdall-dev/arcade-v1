@@ -364,7 +364,7 @@ from the arcade's own lookups, never from the page's words:
 | `explorer.maps` | `/api/v1/explorer/maps` | public | chain? | Maps. |
 | `explorer.map` | `/api/v1/explorer/map` | public | chain?, map | One map. |
 | `explorer.maps_held` | `/api/v1/explorer/maps_held` | public | chain?, address, namespace?, q?, offset?, n? | The map claims an address holds now. |
-| `explorer.hdplay` | `/api/v1/explorer/hdplay` | public | chain?, tag? | HDPlay games (docs/HDPLAY.md): without a tag every game on this chain; with one its id, owner, minters, settings now and their history, series, and whether it is test, built, lapsed or closed. |
+| `explorer.hdplay` | `/api/v1/explorer/hdplay` | public | chain?, tag? | HDPlay games (docs/HDPLAY.md): without a tag every game on this chain; with one its id, owner, minters, settings now and their history, series (each with the listings file it was read from, `file`, or null), and whether it is test, built, lapsed or closed. |
 | `explorer.hdplay_saves` | `/api/v1/explorer/hdplay_saves` | public | chain?, tag, map?, address?, slot?, item?, offset?, n? | An HDPlay game's saves that count, newest first: on Dogemaps each map's (or one map's), on players' slots each slot's (address, slot to narrow it), on items each item's (or one item's). |
 | `explorer.hdplay_items` | `/api/v1/explorer/hdplay_items` | public | chain?, address, tag? | The HDPlay items an address holds now (of one game, or all). |
 | `explorer.hdplay_item` | `/api/v1/explorer/hdplay_item` | public | chain?, id | One HDPlay item: its game, series, kind, tier, holder, whether it counts, its opening (seed and roll), live listing, a market fee it owes, its mint offer. |

@@ -40,6 +40,10 @@
 //!   maps.hdplay.v2.fee_tag  C|tag (var)|iid            -> (): a game's unpaid fees
 //!   maps.hdplay.v2.sale_tag C|tag (var)|iid|h u32|txid -> (): a game's sales
 //!   maps.hdplay.v2.map_game C|tag (var)                -> (): the games whose saves are on Dogemaps
+//!   maps.hdplay.v2.file     C|iid                      -> {s signer, tag, n, h, number, count, uses}: a listings file's
+//!                                                         head, read before its entries ([`items_file`], [`file_items`])
+//!   maps.hdplay.v2.file_items C|iid                    -> {items}: its entries, trimmed to what HDPlay reads. Both are kept
+//!                                                         for good, like every sealed record
 
 use crate::ord::{iid_str, parse_iid, Born, Moved, OrdHook};
 use arcade_chain::encode::write_varint;
@@ -75,9 +79,11 @@ pub const LIST_TAG: &str = "maps.hdplay.v2.list_tag";
 pub const FEE_TAG: &str = "maps.hdplay.v2.fee_tag";
 pub const SALE_TAG: &str = "maps.hdplay.v2.sale_tag";
 pub const MAP_GAME: &str = "maps.hdplay.v2.map_game";
+pub const FILE: &str = "maps.hdplay.v2.file";
+pub const FILE_ITEMS: &str = "maps.hdplay.v2.file_items";
 pub const TABLES: &[&str] = &[
     CAND, GAME, SERIES, DEF, ITEM, HELD, SAVE, SLOT, CARRY, MLIST, OPEN, OPENED, LISTING, SALE, SALE_BY, FEE, MINT, STATE, SEEN, LIST_TAG, FEE_TAG,
-    SALE_TAG, MAP_GAME,
+    SALE_TAG, MAP_GAME, FILE, FILE_ITEMS,
 ];
 
 /// What an op's `sig` is signed as: a Dogecoin signed message (the wallet's signmessage), on every chain HDPlay reads.
@@ -115,6 +121,25 @@ pub const MOST_BPS: u64 = 5000;
 pub const MOST_MINTERS: usize = 32;
 /// Largest `info` an item keeps.
 pub const INFO_MOST: usize = 512;
+/// Largest listings file (docs/HDPLAY.md 5.1): 8 MB. It holds at most [`MOST_ITEMS`] items, like any series.
+pub const FILE_MOST: usize = 8 * 1024 * 1024;
+/// Dogecoin: listings files count from this block (docs/HDPLAY.md 1.6, 5.1). Before it an `items` op, and a deploy or
+/// series whose `items` is a string, count for nothing, and the body limit is [`BODY_MOST`] for every op: as in the
+/// releases before listings files, so every arcade's sealed records agree on the blocks before it.
+/// CONSENSUS: set with the release that ships listings files.
+pub const FILES_FROM: u32 = 6_520_880;
+/// On a regtest chain (tests).
+pub const REG_FILES_FROM: u32 = 40;
+/// How many deploys or series by a file's own signer, for its tag and `n`, may read it (a test series, the real one,
+/// and retries). Others naming it read only its head and count for nothing.
+pub const FILE_USES: u64 = 4;
+/// Longest mint offer (`psbt`) a listings file entry keeps, as an `offer` op allows ([`SMALL_MOST`]): longer, the
+/// entry is kept without its offer.
+pub const PSBT_MOST: usize = SMALL_MOST;
+/// The fields of a listings file's entry that are kept: the rest is skipped as it is read ([`Slot`]).
+const FILE_FIELDS: &[&str] = &["id", "kind", "tier", "n", "name", "info", "price", "psbt"];
+/// The fill ends a batch at this many bytes of bodies too, not only at its count (a listings file can be 8 MB).
+const FILL_BYTES: usize = 64 * 1024 * 1024;
 
 /// The first block HDPlay is read from on a chain (None: not read there).
 pub fn from(p: &ChainParams) -> Option<u32> {
@@ -123,6 +148,20 @@ pub fn from(p: &ChainParams) -> Option<u32> {
         _ if p.net.ends_with("reg") => Some(0),
         _ => None,
     }
+}
+
+/// The first block listings files count from on a chain (None: never).
+pub fn files_from(p: &ChainParams) -> Option<u32> {
+    match p.key {
+        "doge" => Some(FILES_FROM),
+        _ if p.net.ends_with("reg") => Some(REG_FILES_FROM),
+        _ => None,
+    }
+}
+
+/// Whether listings files count at `b`'s block.
+fn files_on(b: &Born) -> bool {
+    files_from(b.params).is_some_and(|h| b.height >= h)
 }
 
 /// How long an unbuilt game holds its tag on a chain.
@@ -645,8 +684,12 @@ impl OrdHook for HdplayHook {
 
 /// An HDPlay op (`replay`: the fill's, from before this index: only the ops that don't hang on moves).
 fn op_born(l: &Logged, c: u16, b: &Born, replay: bool) -> Result<()> {
-    if !is_json(b.ctype) || b.body.len() > BODY_MOST {
+    if !is_json(b.ctype) || b.body.len() > FILE_MOST {
         return Ok(());
+    }
+    // (Only a listings file may be bigger than a deploy, and only from its height.)
+    if b.body.len() > BODY_MOST {
+        return big_born(l, c, b);
     }
     let Ok(v) = serde_json::from_slice::<Value>(b.body) else { return Ok(()) };
     if v["p"] != P {
@@ -673,11 +716,81 @@ fn op_born(l: &Logged, c: u16, b: &Born, replay: bool) -> Result<()> {
         // Player ops: inscribed by the player to their own address.
         _ if b.landed.as_deref() != Some(signer) => Ok(()),
         "save" => save_born(l, c, b, tag, &v, signer),
+        "items" if files_on(b) => items_file(l, c, b, tag, signer),
         "offer" if small && !replay => offer_born(l, c, b, tag, &v, signer),
         "open" if b.body.len() <= OPEN_MOST && !replay => open_born(l, c, b, tag, &v, signer),
         "list" if small && !replay => list_born(l, c, b, tag, &v, signer),
         _ => Ok(()),
     }
+}
+
+/// The members of a body read before the rest: an inscription over [`BODY_MOST`] is read this far (one pass, no tree
+/// built of it) before anything else, and only a listings file goes further.
+struct Head {
+    p: Option<String>,
+    op: Option<String>,
+    tag: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for Head {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Head;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> std::result::Result<Head, A::Error> {
+                let mut h = Head { p: None, op: None, tag: None };
+                // (A member written twice: the last, as serde_json's own maps. Not a string: as if it weren't there.)
+                while let Some(k) = m.next_key::<String>()? {
+                    match k.as_str() {
+                        "p" => h.p = m.next_value::<Value>()?.as_str().map(str::to_string),
+                        "op" => h.op = m.next_value::<Value>()?.as_str().map(str::to_string),
+                        "tag" => h.tag = m.next_value::<Value>()?.as_str().map(str::to_string),
+                        _ => {
+                            m.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(h)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// Whether `body` is an HDPlay op, read without building it ([`Head`]) when it is bigger than any op but a file.
+fn is_op(body: &[u8]) -> bool {
+    if body.len() > BODY_MOST {
+        serde_json::from_slice::<Head>(body).is_ok_and(|h| h.p.as_deref() == Some(P))
+    } else {
+        serde_json::from_slice::<Value>(body).is_ok_and(|v| v["p"] == P)
+    }
+}
+
+/// An inscription bigger than [`BODY_MOST`]: a listings file from [`FILES_FROM`], or nothing. Its `p`, `op` and `tag`
+/// are read first ([`Head`]), then its signature, then (read once, as every op) the file itself ([`items_file`]).
+fn big_born(l: &Logged, c: u16, b: &Born) -> Result<()> {
+    if !files_on(b) {
+        return Ok(());
+    }
+    let Ok(h) = serde_json::from_slice::<Head>(b.body) else { return Ok(()) };
+    if h.p.as_deref() != Some(P) || h.op.as_deref() != Some("items") {
+        return Ok(());
+    }
+    let (Some(tag), Some(signer)) = (h.tag.filter(|t| tag_ok(t)), b.signer.as_deref()) else { return Ok(()) };
+    let Some(text) = signed(b.body, signer) else { return Ok(()) };
+    let seen = KeyBuf::new().u16(c).bytes(&Sha256::digest(format!("{signer}\n{text}"))).done();
+    if l.get(SEEN, &seen)?.is_some() {
+        return Ok(());
+    }
+    l.put(SEEN, &seen, &b.number.to_be_bytes())?;
+    if b.landed.as_deref() != Some(signer) {
+        return Ok(());
+    }
+    items_file(l, c, b, &tag, signer)
 }
 
 /// An op's signature (docs/HDPLAY.md "Signed ops"): the body's last member is `"sig"`, written last as
@@ -866,7 +979,18 @@ fn series(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> R
 fn take_series(l: &Logged, c: u16, b: &Born, tag: &str, g: u64, n: u32, test: bool, s: &Value, signer: &str, least: usize) -> Result<bool> {
     let p = b.params;
     let Some(kinds) = kinds_of(&s["kinds"]) else { return Ok(false) };
-    let Some(list) = s["items"].as_array().filter(|a| a.len() <= MOST_ITEMS) else { return Ok(false) };
+    // The items: a list, or the id of a listings file by the same signer for this tag and series ([`file_items`]).
+    let file = match &s["items"] {
+        // (Before listings files' height a string is no list, as in the releases before them.)
+        Value::String(_) if !files_on(b) => return Ok(false),
+        Value::String(id) => match file_items(l, c, b, tag, n, id, signer)? {
+            Some(x) => Some((id.clone(), x)),
+            None => return Ok(false),
+        },
+        _ => None,
+    };
+    let items = file.as_ref().map(|f| &f.1).unwrap_or(&s["items"]);
+    let Some(list) = items.as_array().filter(|a| a.len() <= MOST_ITEMS) else { return Ok(false) };
     let mut seen = std::collections::HashSet::new();
     let mut ok: Vec<([u8; 36], Value, Value, Option<Value>, &Value)> = Vec::new();
     for e in list {
@@ -919,8 +1043,206 @@ fn take_series(l: &Logged, c: u16, b: &Born, tag: &str, g: u64, n: u32, test: bo
     }
     let sk = series_key(c, tag, g, n, test);
     let count = l.j(SERIES, &sk)?.and_then(|x| x["count"].as_u64()).unwrap_or(0) + ok.len() as u64;
-    jput(l, SERIES, &sk, &json!({"h": b.height, "id": iid_str(b.iid), "count": count}))?;
+    let mut row = json!({"h": b.height, "id": iid_str(b.iid), "count": count});
+    if let Some((id, _)) = &file {
+        row["file"] = json!(id);
+    }
+    jput(l, SERIES, &sk, &row)?;
     Ok(true)
+}
+
+/// One entry of a listings file as read ([`items_file`]): only the fields HDPlay reads ([`FILE_FIELDS`]); any other
+/// member is skipped as it is read, never built. (A member written twice: the last, as serde_json's own maps.) Not an
+/// object: None, left out.
+struct Slot(Option<serde_json::Map<String, Value>>);
+
+impl<'de> serde::Deserialize<'de> for Slot {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Slot;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an item entry")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> std::result::Result<Slot, A::Error> {
+                let mut e = serde_json::Map::new();
+                while let Some(k) = m.next_key::<String>()? {
+                    if FILE_FIELDS.contains(&k.as_str()) {
+                        e.insert(k, m.next_value::<Value>()?);
+                    } else {
+                        m.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(Slot(Some(e)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut q: A) -> std::result::Result<Slot, A::Error> {
+                while q.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Slot(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Slot, E> {
+                Ok(Slot(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Slot, E> {
+                Ok(Slot(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Slot, E> {
+                Ok(Slot(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Slot, E> {
+                Ok(Slot(None))
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Slot, E> {
+                Ok(Slot(None))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Slot, E> {
+                Ok(Slot(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// A listings file's body as read: its `n` and entries; every other member skipped as it is read.
+struct FileBody {
+    n: Option<u64>,
+    items: Option<Vec<Slot>>,
+}
+
+impl<'de> serde::Deserialize<'de> for FileBody {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FileBody;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a listings file")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> std::result::Result<FileBody, A::Error> {
+                let mut f = FileBody { n: None, items: None };
+                while let Some(k) = m.next_key::<String>()? {
+                    match k.as_str() {
+                        "n" => f.n = m.next_value::<Value>()?.as_u64(),
+                        // (Not a list: no entries, and the file counts for nothing.)
+                        "items" => f.items = m.next_value::<ItemsOf>()?.0,
+                        _ => {
+                            m.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(f)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// A file's `items`: its entries when it is a list of at most [`MOST_ITEMS`] (None past that, or when it isn't a list:
+/// read no further than the limit).
+struct ItemsOf(Option<Vec<Slot>>);
+
+impl<'de> serde::Deserialize<'de> for ItemsOf {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ItemsOf;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of entries")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut q: A) -> std::result::Result<ItemsOf, A::Error> {
+                let mut list = Vec::new();
+                while let Some(e) = q.next_element::<Slot>()? {
+                    if list.len() == MOST_ITEMS {
+                        // (One past the most: not a listings file. The rest is still read through, unbuilt.)
+                        while q.next_element::<IgnoredAny>()?.is_some() {}
+                        return Ok(ItemsOf(None));
+                    }
+                    list.push(e);
+                }
+                Ok(ItemsOf(Some(list)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> std::result::Result<ItemsOf, A::Error> {
+                while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(ItemsOf(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<ItemsOf, E> {
+                Ok(ItemsOf(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<ItemsOf, E> {
+                Ok(ItemsOf(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<ItemsOf, E> {
+                Ok(ItemsOf(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<ItemsOf, E> {
+                Ok(ItemsOf(None))
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<ItemsOf, E> {
+                Ok(ItemsOf(None))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<ItemsOf, E> {
+                Ok(ItemsOf(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// A listings file (docs/HDPLAY.md 5.1): a series' item entries (with their mint offers) inscribed on their own, for a
+/// series too big to fit in its deploy or series. Inscribed by its signer to its own address, signed like every op,
+/// from [`FILES_FROM`]; `n` the series it is for, `items` 1 to [`MOST_ITEMS`] entries in at most [`FILE_MOST`] bytes.
+/// What is kept is only what HDPlay reads: each item once (the first entry for an id), the valid entries only
+/// ([`entry_of`]), their [`FILE_FIELDS`], and an offer only as a whole-koinu `price` with a `psbt` of at most
+/// [`PSBT_MOST`] characters. Its head (signer, tag, `n`, number, count, uses) is a row of its own, read first. Which
+/// entries are the signer's items is checked when a deploy or series takes it ([`take_series`]), as for a list, so an
+/// arcade that fills in the file before its items keeps it whole. It counts for nothing on its own.
+fn items_file(l: &Logged, c: u16, b: &Born, tag: &str, signer: &str) -> Result<()> {
+    let Ok(f) = serde_json::from_slice::<FileBody>(b.body) else { return Ok(()) };
+    let Some(n) = f.n.filter(|n| (1..=1_000_000).contains(n)) else { return Ok(()) };
+    let Some(list) = f.items.filter(|a| !a.is_empty() && a.len() <= MOST_ITEMS) else { return Ok(()) };
+    let mut seen = std::collections::HashSet::new();
+    let mut keep = Vec::new();
+    for Slot(e) in list {
+        let Some(mut e) = e.map(Value::Object) else { continue };
+        let Some(iid) = e["id"].as_str().and_then(parse_iid) else { continue };
+        if entry_of(&e).is_none() || !seen.insert(iid) {
+            continue;
+        }
+        let offer = e["price"].as_u64().is_some_and(|x| x > 0) && e["psbt"].as_str().is_some_and(|x| x.len() <= PSBT_MOST);
+        if !offer {
+            if let Some(m) = e.as_object_mut() {
+                m.remove("price");
+                m.remove("psbt");
+            }
+        }
+        keep.push(e);
+    }
+    if keep.is_empty() {
+        return Ok(());
+    }
+    let key = k(c, b.iid);
+    jput(l, FILE, &key, &json!({"s": signer, "tag": tag, "n": n, "h": b.height, "number": b.number, "count": keep.len(), "uses": 0}))?;
+    jput(l, FILE_ITEMS, &key, &json!({"items": keep}))
+}
+
+/// The entries of listings file `id`, when a deploy or series by `signer` for series `n` of `tag` may use it: the file
+/// was kept ([`items_file`]), from the same signer, for the same tag and series, inscribed before it, and used fewer
+/// than [`FILE_USES`] times. Its head is read first; only then its entries, and the use is counted. None: it may not,
+/// and the deploy or series counts for nothing.
+#[allow(clippy::too_many_arguments)]
+fn file_items(l: &Logged, c: u16, b: &Born, tag: &str, n: u32, id: &str, signer: &str) -> Result<Option<Value>> {
+    let Some(iid) = parse_iid(id) else { return Ok(None) };
+    let key = k(c, &iid);
+    let Some(mut f) = l.j(FILE, &key)? else { return Ok(None) };
+    let mine = f["s"] == signer && f["tag"] == tag && f["n"].as_u64() == Some(n as u64) && f["number"].as_u64().is_some_and(|x| x < b.number);
+    let uses = f["uses"].as_u64().unwrap_or(0);
+    if !mine || uses >= FILE_USES {
+        return Ok(None);
+    }
+    f["uses"] = json!(uses + 1);
+    jput(l, FILE, &key, &f)?;
+    Ok(l.j(FILE_ITEMS, &key)?.map(|x| x["items"].clone()))
 }
 
 /// A mint offer for one item (`e`: {price, psbt}) from `holder`: kept when the item is on the holder's address, alone at
@@ -1508,7 +1830,7 @@ fn game_view(db: &ChainDb, p: &ChainParams, tag: &str, g: &Value) -> Value {
             let n = u32::from_be_bytes(key.get(key.len() - 5..key.len() - 1)?.try_into().ok()?);
             let test = key.last() == Some(&1);
             let row: Value = serde_json::from_slice(v).ok()?;
-            Some(json!({"n": n, "test": test, "replaced": test && reals.contains(&n), "id": row["id"], "height": row["h"], "items": row["count"]}))
+            Some(json!({"n": n, "test": test, "replaced": test && reals.contains(&n), "id": row["id"], "height": row["h"], "items": row["count"], "file": row["file"]}))
         })
         .collect();
     let s = snap_at(g, now);
@@ -2069,14 +2391,21 @@ pub fn fill(db: &ChainDb, p: &ChainParams, most: usize) -> Result<bool> {
     };
     let mut olds: Vec<Old> = Vec::new();
     let stop = (next + most.max(1) as u64).min(end);
-    while next < stop {
-        olds.extend(old_of_number(db, p, start, next));
+    // (A batch ends at `most` inscriptions or at FILL_BYTES of bodies, whichever comes first.)
+    let mut bytes = 0usize;
+    while next < stop && bytes < FILL_BYTES {
+        if let Some(o) = old_of_number(db, p, start, next) {
+            if let Old::Op { body, .. } = &o {
+                bytes += body.len();
+            }
+            olds.push(o);
+        }
         next += 1;
     }
     let done = next >= end;
     // (Only an op that counts can be missing here: one signed by its signer's key.)
     ops |= olds.iter().any(|o| {
-        matches!(o, Old::Op { body, signer: Some(s), .. } if serde_json::from_slice::<Value>(body).is_ok_and(|v| v["p"] == P) && signed(body, s).is_some())
+        matches!(o, Old::Op { body, signer: Some(s), .. } if is_op(body) && signed(body, s).is_some())
     });
     store.write(|w| {
         let l = Logged::new(w);
@@ -2121,7 +2450,9 @@ fn old_of_number(db: &ChainDb, p: &ChainParams, start: u32, n: u64) -> Option<Ol
     let iid = parse_iid(&id)?;
     let ct = row["ct"].as_str().unwrap_or("").to_string();
     let size = row["size"].as_u64().unwrap_or(u64::MAX);
-    let json_op = is_json(&ct) && size <= BODY_MOST as u64 && (row["proto"] == P || (row["proto"].is_null() && size > 65_536));
+    // (Bodies over BODY_MOST only from listings files' height: before it, as in the releases before them.)
+    let most = if files_from(p).is_some_and(|f| h >= f) { FILE_MOST } else { BODY_MOST };
+    let json_op = is_json(&ct) && size <= most as u64 && (row["proto"] == P || (row["proto"].is_null() && size > 65_536));
     if is_text(&ct) && !json_op {
         return None;
     }

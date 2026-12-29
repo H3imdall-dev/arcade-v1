@@ -20,7 +20,7 @@ A HDPlay inscription is a JSON object, content type `application/json`, with:
 | Field | Meaning |
 |---|---|
 | `p` | always `"hdplay"` |
-| `op` | what it does: `deploy`, `series`, `update`, `offer`, `minters`, `owner`, `close`, `save`, `open`, `list` |
+| `op` | what it does: `deploy`, `series`, `items`, `update`, `offer`, `minters`, `owner`, `close`, `save`, `open`, `list` |
 | `tag` | the game it belongs to |
 | `sig` | the signer's signature of the rest, always the **last** member (section 1.3) |
 
@@ -35,6 +35,8 @@ After it the script has only drops and `OP_TRUE`: any other script doesn't prove
 
 - Creator operations (deploy, series, update, offer, minters, owner, close) count only when the signer is the game's
   owner (or, where stated, one of its minters).
+- A listings file (`items`, section 5.1) counts only for a deploy or series by its own signer, and only when it was
+  first sent to its signer's own address.
 - Player operations (save, open, list) count only when the signer is also the address the inscription was first
   sent to. A player inscribes them to their own address, so nobody can open, list or save for someone else.
 - An inscription whose lock script doesn't start with a key has no signer, and no HDPlay operation counts from it.
@@ -93,6 +95,13 @@ Unknown fields are ignored.
 | Dogecoin | 6,515,550 (about 2026-12-27, when ARCADE rules version 14 starts) | 262,800 blocks (about 6 months) |
 | regtest | 0 (tests) | 300 blocks (tests) |
 
+**Listings files** (section 5.1) start later, at their own height: **Dogecoin 6,520,880** (regtest: 40). Before it, an
+`items` op counts for nothing, a deploy or series whose `items` is a file's id counts for nothing, and no operation may
+be bigger than 524,288 bytes: exactly as in the releases before listings files, so every arcade's sealed records agree
+on the blocks before it. A file inscribed before the height never counts, even when it is named after it. No new ARCADE
+rules version is needed: HDPlay's records are the same rows from the same blocks on every arcade that updates before
+the height.
+
 ### 1.7 Indexed with the maps, sealed and paid
 
 - **Who keeps it:** every arcade that keeps the **maps** index keeps HDPlay as well. It's on by default.
@@ -108,8 +117,8 @@ Unknown fields are ignored.
 - **Every keeper has the same bytes:** the records start at HDPlay's first block (section 1.6). Before it, they are
   empty for everyone. An arcade that takes HDPlay up after that block still keeps and serves it, but doesn't seal it.
 - **A late start:** an arcade that takes HDPlay up after its first block reads it live from there. It fills in what
-  came before in the background, in number order (block order): candidate items, deploys, series, owner operations
-  and saves. Openings, listings, offers, sales and fees from before that time hang on moves it didn't see, so if any
+  came before in the background, in number order (block order): candidate items, listings files, deploys, series,
+  owner operations and saves. Openings, listings, offers, sales and fees from before that time hang on moves it didn't see, so if any
   game's operation came before it, it stays **in part** (`"complete": false` in `explorer.hdplay`). Building the ord
   index again from its start makes it whole and sealable.
 - **Who answers:** an arcade that has HDPlay whole announces `hdplay` among its indexes on the mesh. One that is in
@@ -178,14 +187,15 @@ Claims a tag and launches the game with its series 1. Signed by the creator, who
 | `pay_to` | no | the address market fees are paid to. Default: the owner's address |
 | `saves` | no | `{"on": "dogemap" \| "player" \| "item", "from": <height>, "max": <bytes>, "slots": <n>, "carry": <bool>}`: the game keeps saves (section 8) |
 | `test` | no | `true`: series 1 is a test series (section 5) |
-| `series` | yes | series 1: `{"kinds": {…}, "items": [ … ]}` |
+| `series` | yes | series 1: `{"kinds": {…}, "items": [ … ]}`, or `{"kinds": {…}, "items": "<listings file id>"}` (section 5.1) |
 
 **A deploy counts only if:**
 
 - the tag is free (never deployed, or its game lapsed);
 - it has a `name`;
 - series 1 has **at least 10 items** that pass section 2. Entries that fail are left out; if fewer than 10 are left,
-  the whole deploy is ignored and the tag stays free.
+  the whole deploy is ignored and the tag stays free;
+- if `items` names a listings file, the file can be used (section 5.1). If it can't, the whole deploy is ignored.
 
 **The 6-month rule.** A game lapses if nothing has been **built** on it within 262,800 blocks (about 6 months) of its
 deploy. Built means at least one player action on an item of a **real** series: an opening, a sale or a mint. A
@@ -258,6 +268,7 @@ with their own inscription, signed by the owner or a minter:
 ```
 
 - `n` is the series number, 1 or more. At least 1 item must pass section 2.
+- `items` is a list, or the id of a listings file (section 5.1).
 - A real series is fixed once inscribed: a second real series with the same `n` is ignored, so players know a
   series can never grow.
 - After `close`, no series counts.
@@ -279,8 +290,87 @@ A test series after the real one with the same `n` is ignored. Test actions don'
 ```json
 {"p": "hdplay", "op": "series", "tag": "dogecraft", "n": 1,
  "kinds": { "…": "the real tables" },
- "items": [ "… 5,000 crates" ]}
+ "items": [ "… 1,000 crates" ]}
 ```
+
+### 5.1 Listings files: a series too big for one inscription
+
+A deploy or series is at most 524,288 bytes. An item entry with its signed mint offer is about 480 bytes, so about
+1,000 items with offers fit (about 4,500 without). A bigger series puts its item entries in a **listings file** of
+their own, inscribed first, and the deploy or series names it in place of the list. Each drop is then two
+inscriptions: the listings file, then the deploy or series.
+
+**1. The listings file** (signed like every op, section 1.3):
+
+```json
+{"p": "hdplay", "op": "items", "tag": "dogecraft", "n": 1,
+ "items": [
+   {"id": "0a1e41b2…i0", "kind": "crate", "tier": 1, "n": "1", "name": "Crate #1", "price": 4000000000, "psbt": "cHNidP8BAH…"},
+   "… up to 10,000 entries"
+ ]}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `tag` | yes | the game it is for |
+| `n` | yes | the series it is for (1 for a deploy's series 1), 1 to 1,000,000 |
+| `items` | yes | 1 to 10,000 item entries, each exactly as in a deploy or series (section 2.1), mint offers included |
+
+Listings files count from Dogecoin block **6,520,880** (section 1.6): the file, and the deploy or series naming it,
+must both be inscribed at or after it.
+
+**What an arcade keeps of a file.** Every arcade keeps a file in its sealed records for good, so it keeps only what
+HDPlay reads, and nothing a padded or careless file adds:
+- each item **once**: an `id` that appears again later in the file is left out (the first entry for it counts);
+- only the fields HDPlay reads: `id`, `kind`, `tier`, `n`, `name`, `info`, `price` and `psbt`. Any other field is
+  skipped as the file is read and not kept;
+- an offer only as a whole-koinu `price` with a `psbt` of at most **4,096 characters** (as an `offer` op allows at
+  most 4,096 bytes). An entry with a longer `psbt` is kept with no offer: the item is still listed. Make offers
+  without the previous transaction (the small form);
+- an entry that isn't a valid item entry (section 2.1) is left out, as in a deploy;
+- a file with more than 10,000 entries, or larger than 8,388,608 bytes, isn't a listings file and isn't kept at all.
+
+The file's signer, tag, `n`, inscription number, entry count and uses are kept in a small record of their own, which
+an arcade checks before it reads the entries. An inscription bigger than 524,288 bytes is read only as far as its `p`,
+`op` and `tag` first: unless it is an `items` op, it is read no further.
+
+**2. The deploy or series**, with the file's inscription id as `items`:
+
+```json
+{"p": "hdplay", "op": "series", "tag": "dogecraft", "n": 1, "kinds": { "…": "the real tables" },
+ "items": "9f3c…i0"}
+```
+
+**The file can be used only if:**
+
+- its signer is the deploy's or series' signer, and it was first sent to that signer's own address;
+- its `tag` and `n` are the deploy's or series' (a deploy's `n` is 1);
+- it was inscribed before the deploy or series (an earlier inscription number: an earlier block, or earlier in the
+  same block);
+- it is valid: signed, at most 8 MB, 1 to 10,000 entries;
+- it, and the deploy or series, were inscribed at or after Dogecoin 6,520,880;
+- it has been used fewer than 4 times (below).
+
+If it can't be used, or doesn't exist, the whole deploy or series is ignored, as if it had no items: every arcade
+agrees, and nothing is half listed. The creator inscribes again (with a `nonce`, section 1.3).
+
+**Then** every entry in the file is read exactly as if it had been in the deploy or series: section 2's checks for
+items (candidates of the same key, inscribed before the deploy or series and still unmoved at its block: checked
+then, not when the file is born, so an arcade that fills in the past agrees), section 6's checks for offers, the
+at-least-10 rule for a deploy, and the test rules above. A file counts for nothing on its own, and a later `offer` for
+one of its items replaces that item's offer as usual.
+
+A file isn't used up when it is named. The same file may be named again: by a test series and then by the real series
+with the same `n`, or by a deploy that is retried after it didn't count. **At most 4 uses count**: a deploy or series by
+the file's own signer, for its own tag and `n`, that reads the file (whether or not it then counts). A fifth is
+ignored, as if it had no items. Anything naming the file that isn't by its signer, or is for another tag or `n`, isn't
+a use (and counts for nothing itself). The file stays in the sealed records for good either way: nothing in them is
+ever deleted.
+
+The series shows the file's id (`"file"` in `explorer.hdplay`; null for a list).
+
+A game bigger than 10,000 items uses more series: `n` has no end, and each series has its own file. A small deploy or
+series (a test of 50 crates, say) can still list its items directly, as before.
 
 ---
 
@@ -571,7 +661,7 @@ All public, with `chain` (default `doge`):
 
 | Read | Arguments | Answer |
 |---|---|---|
-| `explorer.hdplay` | `tag?` | without tag: every game. With tag: its id, owner, minters, settings now and their history, series, test, built, lapsed, closed |
+| `explorer.hdplay` | `tag?` | without tag: every game. With tag: its id, owner, minters, settings now and their history, series (each with its listings `file` id, or null), test, built, lapsed, closed |
 | `explorer.hdplay_item` | `id` | one item: `status`, `canOpen`, `canList` (7.3), tag, series, kind, tier, n, name, holder, test, counts, opened (`open` with `seed`, `roll`, `mapOk`), listing, `feeUnpaid`, `feeOwed`, `feeTo`, `soldFor`, mint offer |
 | `explorer.hdplay_items` | `address`, `tag?` | the items an address holds |
 | `explorer.hdplay_opened` | `address`, `tag?` | the items an address opened |
@@ -591,6 +681,7 @@ All public, with `chain` (default `doge`):
 | What | Most |
 |---|---|
 | deploy, series | 524,288 bytes; 10,000 items |
+| listings file (`items`) | 8,388,608 bytes (8 MB); 10,000 items; a `psbt` of 4,096 characters; 4 uses; from Dogecoin 6,520,880 |
 | open | 1,024 bytes |
 | list, offer | 4,096 bytes |
 | update, minters, owner, close | 4,096 bytes |
