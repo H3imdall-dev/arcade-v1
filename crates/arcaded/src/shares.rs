@@ -396,10 +396,24 @@ pub fn hold_for_links(node: &Node) -> Frame {
 }
 
 pub fn hold_frame(node: &Node) -> Frame {
+    hold_frame_as(node, crate::homeinst::installed())
+}
+
+/// [`hold_frame`], told whether the home chain (Pepecoin testnet, `node.params`) is installed here (crate::homeinst).
+fn hold_frame_as(node: &Node, home_installed: bool) -> Frame {
     let mut chains = Map::new();
     let home = node.params;
     let tip = |p: &ChainParams| node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height).unwrap_or(0);
-    let mut all: Vec<&'static ChainParams> = vec![home];
+    // Borrowed (a new arcade, Martin 2026-11-18): none of its blocks are here, so it isn't announced as held. Before
+    // this, every new arcade said `{"mode": "full", "h": 0, "blocks": "all"}` for it: counted as a Full holder of every
+    // range (counted_holders, so a Shared arcade could drop blocks no one keeps), asked for its blocks, and shown on the
+    // mesh map as keeping the chain. Only its operator's faucet on it is told, as "borrowed" (no blocks, no indexes).
+    let mut all: Vec<&'static ChainParams> = Vec::new();
+    if home_installed {
+        all.push(home);
+    } else if let Some(fc) = crate::opfaucet::hold_part(node, home) {
+        chains.insert(home.net.into(), json!({"mode": "borrowed", "h": 0, "ix": [], "fc": fc}));
+    }
     all.extend(node.extra.lock().unwrap().values().map(|r| r.params));
     for p in all {
         let h = tip(p);
@@ -1144,6 +1158,20 @@ mod tests {
         // (Its rows had no undo records, as a copy's: they are dropped, not kept for blocks the chain has left.)
         assert_eq!(crate::chains::index_building(&t.node, p, "ledger"), Some((None, 0)));
         assert_eq!(crate::chains::index_building(&t.node, p, "addresses"), None, "no height of its own");
+    }
+
+    #[test]
+    fn a_borrowed_home_chain_is_not_announced_as_held() {
+        let t = crate::sitesvc::tests::setup();
+        let net = t.node.params.net;
+        assert_eq!(hold_frame_as(&t.node, true).head["chains"][net]["blocks"], json!("all"), "installed: held, every block");
+        let f = hold_frame_as(&t.node, false).head;
+        assert!(f["chains"][net].is_null(), "borrowed: not announced: {}", f["chains"]);
+        assert!(arcade_mesh::canon::verify_json(&f, &["sig"], "o", b""), "still signed");
+        // The faucet-only entry, as kept on receipt (on_hold: no blocks, ord or tok): no range or group held.
+        let mut left = HOLD_RUNS_ALL;
+        let kept = json!({"mode": "borrowed", "h": 0, "blocks": clean_runs(&Value::Null, &mut left), "ord": clean_groups(&Value::Null)});
+        assert!(!holds_unit(&kept, "blocks", 0) && !holds_unit(&kept, "ord", 0), "{kept}");
     }
 
     #[test]
