@@ -165,4 +165,58 @@ mod tests {
         }
     }
 
+    /// No other page (a site, an inscription, an app: every frame) is in the window while it has a box for something
+    /// private: common.js puts them away for password boxes and whatever is marked data-private. So each box whose own
+    /// words ask for recovery words, a private key or a password must be one of the two.
+    #[test]
+    fn every_private_box_puts_other_pages_away() {
+        let text = |n: &str| String::from_utf8_lossy(file(n).unwrap().1).into_owned();
+        let common = text("common.js");
+        assert!(common.contains("const PRIVATE_SEL = 'input[type=\"password\"], [data-private]';"));
+        assert!(common.contains("if (isPrivate(e.target)) putFramesAway();") && common.contains("for (const f of document.querySelectorAll(\"iframe\"))"));
+        let asks = ["words", "private key", "password", "passphrase", "recovery", "mnemonic", "(wif)", "seed phrase"];
+        let marked = |b: &str| b.contains("data-private") || b.contains("type=\"password\"") || b.contains("type: \"password\"");
+        let (mut seen, mut bad) = (0, Vec::new());
+        for (name, bytes) in FILES.iter().filter(|(n, _)| (n.ends_with(".js") || n.ends_with(".html")) && !n.starts_with("locales/")) {
+            let src = String::from_utf8_lossy(bytes);
+            for (open, close) in [("<input", ">"), ("<textarea", ">"), ("(\"input\", {", "})"), ("(\"textarea\", {", "})")] {
+                for b in src.split(open).skip(1).map(|r| r.split(close).next().unwrap_or("")) {
+                    if asks.iter().any(|a| b.to_lowercase().contains(a)) {
+                        seen += 1;
+                        if !marked(b) {
+                            bad.push(format!("{name}: {}", b.chars().take(120).collect::<String>()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "mark these data-private: {bad:?}");
+        assert!(seen >= 6, "the boxes this looks for are found ({seen})");
+        // What shows the words, and the Terminal's line (any command may take them), too.
+        let html = text("index.html");
+        for id in ["id=\"w-phrase\"", "id=\"o-backup\"", "id=\"t-in\""] {
+            assert!(html.contains(&format!("{id} data-private")), "{id}");
+        }
+    }
+
+    /// The key question is the browser's own box: the open page is left alone.
+    #[test]
+    fn the_key_question_leaves_the_open_page_alone() {
+        let common = String::from_utf8_lossy(file("common.js").unwrap().1).into_owned();
+        let ask = common.split("function webKey(ask) {").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(ask.contains("prompt(") && !ask.contains("putFramesAway"));
+    }
+
+    /// A page that only takes the focus as it loads keeps its site's name; one used while it loads, with a new entry in
+    /// the window's history (a link followed), or where that can't be told, doesn't.
+    #[test]
+    fn a_page_that_takes_the_focus_keeps_its_name() {
+        let browse = String::from_utf8_lossy(file("browse.js").unwrap().1).into_owned();
+        let flat = browse.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("if (used && (history.length !== before || before >= FULL)) unnamed();"));
+        assert!(flat.contains("if (loading === f) { usedYet(); loading = null; }"), "asked once more as the load ends");
+        assert!(flat.contains("window.addEventListener(\"popstate\", () => { before = FULL; clean = -1; usedYet(); });"));
+        assert!(flat.contains("if (history.length !== clean) {"), "cleared at the first page, then only after new entries");
+        assert_eq!(browse.matches("firstLoad(f);").count(), 2, "a new page, and one that comes back");
+    }
 }

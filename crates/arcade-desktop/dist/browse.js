@@ -719,6 +719,31 @@
   }
   // The page itself: sandboxed as the Explorer runs an inscription (scripts only, an opaque origin, only /content/).
   const SANDBOX = "allow-scripts allow-pointer-lock";
+  const cardsDown = () => { dropProposal(); if (askCard) { askCard.remove(); askCard = null; } };
+  const unnamed = () => { pageSite = null; shownPath = null; cardsDown(); };
+  // The page still loading for the first time: whose page it is is known only until it is used while loading. A link
+  // followed adds to the window's history; a page that only takes the focus as it starts (a game, for its keys) doesn't.
+  // At a full history (browsers keep 50) the focus alone decides.
+  const FULL = 50;
+  let loading = null, used = false, before = 0, clean = -1;
+  function firstLoad(f) {
+    // Start from a fresh entry, at the first page and once any were made since.
+    if (history.length !== clean) {
+      try { history.pushState(null, ""); } catch { /* not in this window */ }
+      clean = history.length;
+    }
+    loading = f; used = false; before = history.length;
+  }
+  function usedYet() {
+    if (!loading) return;
+    used = used || document.activeElement === loading;
+    if (used && (history.length !== before || before >= FULL)) unnamed();
+  }
+  window.addEventListener("blur", usedYet);
+  // (After going back, the focus alone decides.)
+  window.addEventListener("popstate", () => { before = FULL; clean = -1; usedYet(); });
+  // (Before the listeners below: what a page asks is judged by whose page it is.)
+  window.addEventListener("message", (ev) => { if (loading && ev.source === loading.contentWindow) usedYet(); });
   function frame(path, title) {
     const f = h("iframe", { class: "b-frame", src: httpBase + path, sandbox: SANDBOX, referrerpolicy: "no-referrer", title });
     // A sandboxed page can take its own frame elsewhere (a plain link to /site/<chain>/other.arcade/, a script
@@ -726,11 +751,17 @@
     // this Browser opened. From the second load on, whose page it is isn't known: an open proposal is dropped, and a
     // later one is reviewed with no site named (yellow, "who asks can't be shown"), never under the first site's name.
     let loads = 0;
+    firstLoad(f);
     f.addEventListener("load", () => {
       if (!f.isConnected) return;
       loadedAt = Date.now();
-      if (++loads > 1) { pageSite = null; shownPath = null; dropProposal(); if (askCard) { askCard.remove(); askCard = null; } }
+      if (loading === f) { usedYet(); loading = null; }
+      if (++loads > 1) unnamed();
     });
+    // Put away while the window has a box for something private (common.js), then loaded again from its own address, in a
+    // new window: its cards go with it, and its saves pass is that window's.
+    f.addEventListener("frame:away", cardsDown);
+    f.addEventListener("frame:back", () => { loads = 0; loadedAt = 0; firstLoad(f); hand(f, f.src); });
     return f;
   }
   // Who an answer came from when it wasn't this arcade's own index (looked_up_by {node, tag}): as plain text.
@@ -1450,7 +1481,7 @@
     }
     if (d.op === "connect") {
       const key = siteKey();
-      if (!key) return replyAsk(src, seq, false, "only a site (a name) may connect, not a bare inscription");
+      if (!key) return replyAsk(src, seq, false, "only a site (a name) may connect, not a bare inscription (a site used before it had loaded: reload it)");
       if (!chain) return replyAsk(src, seq, false, "chain required");
       // Remembered for the name while the same address holds it (review of #138): a name that changed hands asks again.
       const holder = pageSite.holder || "";

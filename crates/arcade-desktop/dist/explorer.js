@@ -193,7 +193,7 @@
   }
   function htmlStop(t) {
     if (!htmlLive.delete(t)) return;
-    t.querySelector("iframe.x-html")?.replaceWith(htmlWaiting(t._kind));
+    t.querySelector("iframe.x-html, .frame-away")?.replaceWith(htmlWaiting(t._kind));
   }
   function htmlPump() {
     for (const t of [...htmlLive]) if (!t.isConnected) { htmlLive.delete(t); htmlObs.unobserve(t); }
