@@ -51,7 +51,9 @@ coins on any chain read here) and none at the other's; else an @tag held by a ho
 wallet proofs read and none there (an account made before the standard scheme: a standard account claims its @tag only
 once its proofs are in a block). The answer says which and why. When none of that tells (a fresh install that has read
 no chain yet, say), **nothing is guessed**: the request is refused with code `paths_unknown` and the window asks
-"Words from ARCADE" or "Words from another wallet". Signing in with a password (`account.signin`) checks the words
+"Words from ARCADE" or "Words from another wallet". Only the first address of each kind is read on each coin
+(`m/<purpose>'/<coin>'/0'/0/<slot>`, slot 0 unless the @tag sits on another), no later addresses and no change ones, so
+another wallet's words can show a part of its coins or none: the window says so and to keep that wallet. Signing in with a password (`account.signin`) checks the words
 against the @tag's address and finds the scheme the same way (or takes `paths`).
 
 **Switching.** `wallet.paths_set {paths}` (Wallet → Functions → Standard or shared addresses → Switch to standard addresses…, then Switch now; Wallet offers

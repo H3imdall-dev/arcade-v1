@@ -106,6 +106,8 @@ its own credit topped up while it runs unattended. Any app, any service.
   (UTC) is counted at once (`apps.allowance_use`) and goes without a card; one beyond it asks as before. A payment that
   fails is given back.
 - With an allowance for a service, the app's other uses of it (asks, chats, the helper's reads) need no
-  once-a-window card either. A new key still asks.
+  once-a-window card either, nor does spending credit already bought there, which isn't counted against the N a day. The
+  card says so. A new key still asks.
 - The person sees and changes it in the app's details (Apps → Details → Allowances; 0 takes it away), or with
-  `apps.perms {id, set: {allowances: {<service>: N}}}`.
+  `apps.perms {id, set: {allowances: {<service>: N}}}`. Uninstalling the app takes its allowances away, with its
+  switches and its folder.

@@ -172,6 +172,19 @@
     return s;
   }
 
+  // Text on a card, whole, in a box that scrolls.
+  function boxed(text) {
+    const j = document.createElement("div"); j.className = "caution grey"; j.textContent = text;
+    j.style.cssText = "max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:monospace;font-size:12px";
+    return j;
+  }
+  // What an inscription's content does with a name or an app, as the arcade reads it (inscribe.estimate,
+  // ord.inscribe_estimate); the content itself is contentShown's.
+  const saysLines = (est) => (est.says || []).map((s) => {
+    const d = document.createElement("div"); d.textContent = s.text;
+    if (s.level === "red" || s.level === "yellow") d.className = "caution " + s.level;
+    return d;
+  });
   // What an app asks to inscribe, for its card: text as it is (invisible and direction-changing characters marked), a
   // picture as a picture; anything else is said to be something this card can't show.
   const SHOWN_CHARS = 20000;
@@ -217,9 +230,9 @@
     // by_app: the arcade refuses a record that acts for the wallet's names or launches (made in Inscribe, not by an app).
     const est = await api("ord.inscribe_estimate", { chain, data, encoding, contenttype: ctype, by_app: true, ...extra });
     const amt = (v) => `${(Number(v || 0) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 })} ${est.unit}`;
-    const lines = [`${appName} asks to inscribe ${size.toLocaleString()} bytes of ${ctype} as an ordinal (${est.format === "ord" ? "ord, Taproot" : "Doginals"}) on ${est.chain}, for good.`, ...contentShown(data, encoding, ctype)];
+    const lines = [`${appName} asks to inscribe ${size.toLocaleString()} bytes of ${ctype} as an ordinal (${est.format === "ord" ? "ord, Taproot" : "Doginals"}) on ${est.chain}, for good.`, ...saysLines(est), ...contentShown(data, encoding, ctype)];
     if (extra.metaprotocol) lines.push(`Metaprotocol: ${extra.metaprotocol}.`);
-    if (extra.metadata !== undefined) lines.push(`With metadata: ${JSON.stringify(extra.metadata).slice(0, 160)}`);
+    if (extra.metadata !== undefined) lines.push("With this metadata:", boxed(JSON.stringify(extra.metadata)));
     if (m.note) lines.push(`“${String(m.note).slice(0, 200)}”`);
     lines.push(`${est.transactions} transactions: network fees about ${amt(est.fee)}, and ${amt(est.postage)} on the coin that carries it${to ? ` (sent to ${to})` : " (yours)"}.`);
     if (est.rounds > 1) lines.push(`They go out 25 at a time, so it takes about ${est.rounds} blocks; this arcade sends the rest on its own, after a restart too.`);
@@ -370,7 +383,8 @@
         const reason = String(m.reason || "").slice(0, 200);
         const yes = await oneCard(() => card(`Give ${appName} an allowance?`, [
           `${appName} asks to spend up to ${per} ARCADE a day on ${what}${reason ? ` (${reason})` : ""}.`,
-          "Payments within it go without asking; anything beyond it asks on a card. You can change or take it away in the app's settings."], "Allow"));
+          "Payments within it go without asking; anything beyond it asks on a card. You can change or take it away in the app's settings.",
+          `It also lets ${appName} use ${what} in your name without asking, spend credit you already bought there (that isn't counted in the ${per} a day), and change the settings of this computer's helper for it.`], "Allow"));
         if (!yes) throw new Error("Cancelled.");
         const cur = await api("apps.allowance", { ...who(), service });
         await api("apps.perms", { id: cur.id, set: { allowances: { [service]: per } } });
@@ -448,13 +462,8 @@
       const size = encoding ? Math.floor(data.length * 3 / 4) : new TextEncoder().encode(data).length;
       if (size > 7000) throw new Error("too large: a page may inscribe up to 7,000 bytes (one transaction)");
       const est = await api("inscribe.estimate", { data, encoding, contenttype: ctype, json, by_app: true });
-      const lines = [`${appName} asks to inscribe ${size.toLocaleString()} bytes of ${ctype} as yours, on the chain for good.`, ...contentShown(data, encoding, ctype)];
-      if (json !== undefined) {
-        lines.push("With this JSON beside it:");
-        const j = document.createElement("div"); j.className = "caution grey"; j.textContent = json;
-        j.style.cssText = "max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:monospace;font-size:12px";
-        lines.push(j);
-      }
+      const lines = [`${appName} asks to inscribe ${size.toLocaleString()} bytes of ${ctype} as yours, on the chain for good.`, ...saysLines(est), ...contentShown(data, encoding, ctype)];
+      if (json !== undefined) lines.push("With this JSON beside it:", boxed(json));
       if (m.note) lines.push(`“${String(m.note).slice(0, 200)}”`);
       lines.push(`Network fee about ${pep(est.fee)}, and ${pep(est.locked)} kept in its data outputs (yours, spendable later).`);
       const yes = await oneCard(() => card("Inscribe this?", lines, "Inscribe"));

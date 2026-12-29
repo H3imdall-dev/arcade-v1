@@ -103,6 +103,7 @@
       <p class="wl-hint web-only" hidden>In a browser, your words go through your tunnel to this arcade only. Do it on a computer you trust: browser extensions can read what a page shows.</p>
       <div class="row"><button id="w-restore">Restore</button>
         <select id="w-paths" class="paths-pick" title="Which addresses these words use: found from the chains, or say where they come from"><option value="">Words from: find out</option><option value="shared">Words from ARCADE</option><option value="standard">Words from another wallet</option></select></div>
+      <p class="wl-hint">Words from another wallet: only the first address of each kind is read on each coin, not the later ones or the change. Coins on those don't show here, but they aren't lost: keep the old wallet and its words until you have moved them.</p>
     </div>
     <div id="w-phrase" hidden class="warn">
       <b>Write these 12 words down.</b> They are shown once, and they are the only way to recover your tags.
@@ -498,6 +499,7 @@
     <textarea id="o-words" rows="2" placeholder="an account's 12 words, separated by spaces" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>
     <div class="row"><button class="primary" id="o-add">Bring in this account</button>
       <select id="o-paths" class="paths-pick" title="Which addresses these words use: found from the chains, or say where they come from"><option value="">Words from: find out</option><option value="shared">Words from ARCADE</option><option value="standard">Words from another wallet</option></select></div>
+    <p class="opt">Words from another wallet: only the first address of each kind is read on each coin, not the later ones or the change. Coins on those don't show here, but they aren't lost: keep the old wallet and its words until you have moved them.</p>
     <p class="opt">The 12 words bring the whole account at once: its address on every chain (each chain's own, from the same words), its @handle and its coins, read back from the chains this arcade keeps. With no wallet here yet, they become this arcade's wallet (the same as Restore on Home). Otherwise the account is added beside the ones above and used from now on; <b>Use</b> switches back any time. Wallets imported one by one with their own key stay apart; signing in with an old arcade's @tag and password (Wallet → Accounts) brings those too.<span class="web-only" hidden> In a browser your words go to this arcade only: do it on a computer you trust, since browser extensions can read what a page shows.</span></p>
     <p class="msg" id="o-acc-msg"></p>
     <h2 id="o-chains">Chains</h2>

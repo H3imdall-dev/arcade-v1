@@ -160,15 +160,23 @@ fn class_b_payload(tx: &Tx, sender: &str) -> Result<Vec<u8>, TxError> {
 pub fn extract(tx: &Tx, prev: &[Prevout], p: &ChainParams) -> Option<Result<ArcadeTx, TxError>> {
     let marker = class_b_marker(p);
     let class = detect_class(tx, &marker, p)?;
-    Some((|| {
-        let sender = sender(tx, class, prev, p)?;
-        let payload = match class {
-            Class::C => class_c_payload(tx),
-            Class::B => class_b_payload(tx, &sender)?,
-        };
-        let reference = reference(tx, &sender, &marker, p);
-        Ok(ArcadeTx { class, sender, reference, payload })
-    })())
+    Some(sender(tx, class, prev, p).and_then(|s| read(tx, class, s, &marker, p)))
+}
+
+/// [`extract`] as if `sender` sent it: what a transaction that isn't signed yet will say of that address.
+pub fn extract_as(tx: &Tx, sender: &str, p: &ChainParams) -> Option<Result<ArcadeTx, TxError>> {
+    let marker = class_b_marker(p);
+    let class = detect_class(tx, &marker, p)?;
+    Some(read(tx, class, sender.to_string(), &marker, p))
+}
+
+fn read(tx: &Tx, class: Class, sender: String, marker: &str, p: &ChainParams) -> Result<ArcadeTx, TxError> {
+    let payload = match class {
+        Class::C => class_c_payload(tx),
+        Class::B => class_b_payload(tx, &sender)?,
+    };
+    let reference = reference(tx, &sender, marker, p);
+    Ok(ArcadeTx { class, sender, reference, payload })
 }
 
 /// Encode a class B payload (used by tests and, later, the wallet's tx builder).

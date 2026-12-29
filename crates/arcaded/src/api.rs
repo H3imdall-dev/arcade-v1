@@ -287,6 +287,23 @@ pub fn dispatch(node: &Node, req: &Value) -> Result<Value, String> {
     out
 }
 
+/// What an `inscribe` request writes: its bytes, their type and the JSON beside them.
+pub(crate) fn inscribed(req: &Value) -> Result<(Vec<u8>, String, Option<String>), String> {
+    use base64::Engine;
+    let data = req["data"].as_str().unwrap_or("");
+    let bytes = if req["encoding"] == "base64" { base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("data: {e}"))? } else { data.as_bytes().to_vec() };
+    let json = match &req["json"] { Value::Null => None, Value::String(j) => Some(j.clone()), other => Some(other.to_string()) };
+    Ok((bytes, req["contenttype"].as_str().unwrap_or("text/plain").into(), json))
+}
+
+/// Adds to a quote `says`: what an inscription's content, or the card beside it, does with a name or an app
+/// (arcade_ledger::says), for the card that asks.
+fn say_content(v: &mut Value, ctype: &str, body: &[u8], json: Option<&str>) {
+    use arcade_ledger::says;
+    let said = json.and_then(says::card).into_iter().chain(says::record(ctype, body));
+    v["says"] = json!(said.map(|s| json!({"level": s.level, "text": s.text})).collect::<Vec<_>>());
+}
+
 fn dispatch_inner(node: &Node, req: &Value) -> Result<Value, String> {
     let cmd = req["cmd"].as_str().unwrap_or("");
     // Sends leave a receipt, and a client_ref makes a retry return the first answer (crate::receipts).
@@ -951,15 +968,13 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "apps.review" => crate::appsvc::review(node, &s("chain").ok_or("chain required")?, &s("txid").ok_or("txid required")?, &s("verdict").ok_or("verdict required (clear or confirm)")?),
         "apps.trust" => crate::appsvc::trust(node, &s("address").ok_or("address required")?, req["on"] != false),
         "inscribe" | "inscribe.estimate" => {
-            use base64::Engine;
-            let data = req["data"].as_str().unwrap_or("");
-            let bytes = if req["encoding"] == "base64" { base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("data: {e}"))? } else { data.as_bytes().to_vec() };
+            let (bytes, ctype, json) = inscribed(req)?;
             by_app_ok(req, &bytes)?;
-            let ctype = s("contenttype").unwrap_or_else(|| "text/plain".into());
-            let json = match &req["json"] { Value::Null => None, Value::String(j) => Some(j.clone()), other => Some(other.to_string()) };
             let chain = s("chain").filter(|c| !c.is_empty());
             if req["cmd"] == "inscribe.estimate" {
-                crate::walletsvc::inscribe_estimate(node, chain.as_deref(), bytes.len(), &ctype, json.as_ref().map(|j| j.len()).unwrap_or(0))
+                let mut v = crate::walletsvc::inscribe_estimate(node, chain.as_deref(), bytes.len(), &ctype, json.as_ref().map(|j| j.len()).unwrap_or(0))?;
+                say_content(&mut v, &ctype, &bytes, json.as_deref());
+                Ok(v)
             } else {
                 crate::inscqueue::inscribe(node, &bytes, &ctype, json.as_deref(), chain.as_deref())
             }
@@ -986,6 +1001,9 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                 let mut v = crate::doginals::estimate(node, &chain, &ctype, &bytes, &x)?;
                 if let (Some(a), Some(o)) = (&to, v.as_object_mut()) {
                     o.insert("to".into(), json!(a));
+                }
+                if !bytes.is_empty() {
+                    say_content(&mut v, &ctype, &bytes, None);
                 }
                 Ok(v)
             } else {

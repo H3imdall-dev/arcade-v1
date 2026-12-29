@@ -180,6 +180,7 @@ mod svcmesh;
 mod svcstream;
 mod walletproofs;
 mod turnsvc;
+mod txsays;
 mod v1copy;
 mod vxshare;
 mod drivepace;

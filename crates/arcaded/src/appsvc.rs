@@ -1218,8 +1218,12 @@ pub fn install(node: &Node, chain: &str, txid: &str) -> Result<Value, String> {
     Ok(json!({"installed": id}))
 }
 
+/// Take an app off, and what the person allowed it with it (switches, allowances, folder): installed again, it asks
+/// again. What it spent of today's allowance stays counted.
 pub fn uninstall(node: &Node, id: &str) -> Result<Value, String> {
     let ids: Vec<Value> = installed_ids(node).into_iter().filter(|x| x["id"] != id).collect();
+    crate::foldersvc::revoke(node, id)?;
+    node.app.store.write(|w| w.del(arcade_app::META, format!("appperm:{id}").as_bytes())).map_err(|e| e.to_string())?;
     meta_put(node, "apps_installed", &json!(ids))?;
     Ok(json!({"uninstalled": id}))
 }
@@ -2555,5 +2559,31 @@ mod chain_choice_tests {
         assert_eq!(r["chain_default"], "");
         assert_eq!(chains_of(&r), ["doge", "peptest"]);
         assert!(r["chain_counts"].as_array().unwrap().iter().all(|c| c["key"] != "gonechain"));
+    }
+}
+
+#[cfg(test)]
+mod uninstall_tests {
+    use super::*;
+
+    /// An app taken off keeps nothing it was allowed: installed again, it asks again.
+    #[test]
+    fn an_app_taken_off_loses_what_it_was_allowed() {
+        let t = crate::sitesvc::tests::setup();
+        let id = "doge:DMaker:pond";
+        meta_put(&t.node, "apps_installed", &json!([{"id": id}, {"id": "other"}])).unwrap();
+        for i in [id, "other"] {
+            set_perms(&t.node, i, &json!({"wallet": true, "allowances": {"models": 5}})).unwrap();
+            meta_put(&t.node, &format!("appfolder:{i}"), &json!({"path": "/tmp", "name": "tmp"})).unwrap();
+        }
+        assert_eq!(allowance_use(&t.node, id, "models", 1.0, "", false).unwrap()["within"], true);
+        uninstall(&t.node, id).unwrap();
+        let p = perms(&t.node, id);
+        assert_eq!((&p["wallet"], &p["folder"]["granted"]), (&json!(false), &json!(false)), "{p}");
+        let a = allowance(&t.node, id, "models").unwrap();
+        assert_eq!((&a["per_day"], &a["spent_today"]), (&json!(0.0), &json!(1.0)), "nothing left to spend, and what was spent today still counts: {a}");
+        // Another app's stay.
+        let p = perms(&t.node, "other");
+        assert_eq!((&p["wallet"], &p["folder"]["granted"]), (&json!(true), &json!(true)), "{p}");
     }
 }

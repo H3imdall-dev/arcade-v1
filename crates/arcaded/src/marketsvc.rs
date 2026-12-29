@@ -807,13 +807,16 @@ fn units_of(v: &Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).filter(|n| *n > 0 && *n < (1u64 << 63))
 }
 
+/// An amount for a person: coins with their ticker, a token by its name and its number (its maker chose the name, and
+/// another token may have the same).
 fn words(node: &Node, pid: u32, units: u64) -> String {
     if pid == 0 {
         return format!("{} {}", arcade_ledger::amount::token_plain(true, units), crate::explorer::unit(node.params));
     }
     let p = prop(node, pid);
     let div = p.as_ref().map(led::divisible).unwrap_or(false);
-    format!("{} {}", arcade_ledger::amount::token_plain(div, units), p.as_ref().and_then(|p| p["name"].as_str()).unwrap_or("tokens"))
+    let name = arcade_ledger::says::plain(p.as_ref().and_then(|p| p["name"].as_str()).unwrap_or("tokens"), 60);
+    format!("{} {name} (token #{pid})", arcade_ledger::amount::token_plain(div, units))
 }
 
 /// A side of a write: {asset: property id | "coin", amount: base units}.
@@ -1172,6 +1175,20 @@ pub fn build(node: &Node, m: &Value, send: bool) -> Result<(arcade_chain::Tx, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two tokens of one name read differently on a card: each with its number.
+    #[test]
+    fn an_amount_names_the_token_by_its_number() {
+        let t = crate::sitesvc::tests::setup();
+        t.node.chain.store(t.p.chain_no).add_table(arcade_store::TableDef::plain(led::PROPERTY)).unwrap();
+        for pid in [12u32, 13] {
+            let key = arcade_store::KeyBuf::new().u16(t.p.chain_no).u32(pid).done();
+            t.node.chain.store(t.p.chain_no).write(|w| w.put(led::PROPERTY, &key, json!({"name": "GOLD", "type": 2}).to_string().as_bytes())).unwrap();
+        }
+        assert_eq!(words(&t.node, 12, 10_000_000_000), "100 GOLD (token #12)");
+        assert_eq!(words(&t.node, 13, 10_000_000_000), "100 GOLD (token #13)");
+        assert_eq!(words(&t.node, 0, 100_000_000), format!("1 {}", crate::explorer::unit(t.p)));
+    }
 
     /// Payload bytes equal the original's encoders (payload.py MetaDExTrade, MetaDExCancelPrice, MetaDExTake),
     /// vectors in tests/data/market_payloads.json.

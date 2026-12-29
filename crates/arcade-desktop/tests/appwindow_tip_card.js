@@ -7,7 +7,7 @@ const src = fs.readFileSync(path.join(__dirname, "..", "dist", "appwindow.js"), 
 const TXID = "ab".repeat(32);
 
 // One app window; `tipTo` is what feed.tip_to answers (a function may throw). Returns what happened.
-async function run(msg, tipTo) {
+async function run(msg, tipTo, est) {
   const calls = [], cards = [], replies = [], told = [];
   let clock = 5000;
   const mkEl = (tag) => ({ tag, children: [], style: {}, textContent: "", className: "",
@@ -26,7 +26,10 @@ async function run(msg, tipTo) {
     if (cmd === "apps.perms") return { feed: true, wallet: true };
     if (cmd === "chains.list") return { chains: [{ key: "arctest", home: true }] };
     if (cmd === "feed.tip_to") return tipTo();
-    if (cmd === "inscribe.estimate") return { fee: 1, locked: 1 };
+    if (cmd === "inscribe.estimate") return { fee: 1, locked: 1, ...est };
+    if (cmd === "ord.inscribe_estimate") return { chain: "Dogecoin", unit: "DOGE", format: "doginal", transactions: 2, fee: 1, postage: 1, max_file_bytes: 400000, ...est };
+    if (cmd === "ord.inscribe") return { id: "j1", txids: [], sent: 1, total: 1, state: "sent" };
+    if (cmd === "apps.allowance") return { id: "x", per_day: 0 };
     if (cmd === "feed.act") return { txid: "00".repeat(32), fee: 1 };
     return {};
   };
@@ -94,6 +97,18 @@ const DOGE = { to: "DAuthorAddr1111111111111111111111", tag: "alice", chain: "do
   }
   r = await run({ arcade: "inscribe", data: "x", json: { score: 12 } }, () => DOGE);
   assert.ok(r.cards[0].includes('{"score":12}') && r.names.includes("inscribe"), r.cards[0]);
+
+  // 6b. What the content does with a name, and its text, are on the card of both kinds of inscription; metadata is whole.
+  const key = { says: [{ level: "red", text: "Adds a deploy key to the name frog.doge: DStranger" }] };
+  for (const kind of [{}, { format: "ord", chain: "doge", metadata: { long: "m".repeat(400) + "end" } }]) {
+    r = await run({ arcade: "inscribe", data: '{"p":"deploy-key"}', note: "save your score", ...kind }, () => DOGE, key);
+    const c = r.cards[0];
+    assert.ok(c.includes("frog.doge: DStranger") && c.split('{"p":"deploy-key"}').length === 2, c);
+    assert.ok(!kind.metadata || c.includes("end"), "the metadata's end: " + c);
+  }
+  // 6c. An allowance's card says what else it lets the app do.
+  r = await run({ arcade: "svc", op: "ask_allowance", service: "models", per_day: 0.01 }, () => DOGE);
+  assert.ok(/in your name without asking/.test(r.cards[0]) && /credit you already bought/.test(r.cards[0]), r.cards[0]);
 
   // 7. A delete is asked first, with what it names.
   r = await run({ ...tip, kind: "delete" }, () => DOGE);

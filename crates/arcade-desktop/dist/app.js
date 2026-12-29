@@ -189,12 +189,15 @@ async function claimHandle(tag) {
   START.busy = false; drawStart.sig = null; refresh();
 }
 
+// What a restore of another wallet's words reads: one address of each kind (docs/WALLET.md), so a wallet that used a new
+// address each time shows only a part of its coins here, or none.
+const FIRST_ONLY = "Words from another wallet: only the first address of each kind is read on each coin, not the later ones or the change. Coins on those don't show here, but they aren't lost: keep the old wallet and its words until you have moved them.";
 // Address paths (docs/WALLET.md): which coin types a wallet's words use. The words for a restore's answer.
 function pathsText(r) {
   if (!r || !r.paths) return "";
   const which = r.paths === "shared" ? "ARCADE's shared paths (coin type 3 for every coin but Bitcoin)" : "standard paths (each coin's own coin type, as other wallets use)";
   const why = r.detected && r.detected.why && r.detected.why !== "chosen" ? ` Found: ${r.detected.why}.` : "";
-  return ` Addresses: ${which}.${why}`;
+  return ` Addresses: ${which}.${why}${r.paths === "standard" ? " " + FIRST_ONLY : ""}`;
 }
 // The arcade can't tell yet where restored words come from (code paths_unknown): it never guesses, so ask here, then
 // do the same again with the answer. False when `e` is another error (the caller shows it).
@@ -209,7 +212,7 @@ function askPaths(box, e, again) {
   const row = h("div", { class: "row paths-ask" },
     h("button", { class: "primary", onclick: go("shared") }, "Words from ARCADE"),
     h("button", { onclick: go("standard") }, "Words from another wallet"));
-  msg(box, e.message.replace(/^paths_unknown:\s*/, ""), "bad");
+  msg(box, e.message.replace(/^paths_unknown:\s*/, "") + " " + FIRST_ONLY, "bad");
   box.insertAdjacentElement("afterend", row);
   return true;
 }
@@ -336,7 +339,7 @@ function restoreBox() {
     finally { restoring = false; b.disabled = false; }
   } }, "Restore my wallet");
   const web = IN_BROWSER ? h("p", { class: "hint" }, "In a browser, your words go through your tunnel to this arcade only. Do it on a computer you trust: browser extensions can read what a page shows.") : null;
-  return h("div", { class: "start-restore" }, ta, web, h("div", { class: "row" }, b, pick), m);
+  return h("div", { class: "start-restore" }, ta, web, h("div", { class: "row" }, b, pick), h("p", { class: "hint" }, FIRST_ONLY), m);
 }
 
 // Home: every arcade linked or heard lately, who runs it, and what it offers per chain.
@@ -1983,9 +1986,15 @@ function aidCaution(c) {
   if (!c || !c.note || c.level === "green") return [];
   return [h("div", { class: "msg caution " + c.level + (c.level === "red" ? " bad" : ""), role: "alert" }, (c.level === "red" ? "⚠ " : "") + c.note)];
 }
+// What a transaction says besides its payments (arcaded txsays.rs): a ledger message, a name's record, data. Red gives
+// something away, yellow is worth a look, the rest is information.
+function aidSays(list) {
+  return (list || []).map((s) => s.level === "red" || s.level === "yellow" ? aidCaution({ level: s.level, note: s.text })[0] : h("div", { class: "aid-sub" }, s.text));
+}
 function aidPsbtLines(r, unit, inBatch) {
   const body = [];
   if (!inBatch) body.push(...aidCaution(r.caution));
+  body.push(...aidSays(r.says));
   const amt = (k) => aidAmt(k, r.unit || unit);
   if (r.label) body.push(h("div", { class: "aid-sub" }, `The site calls it: “${r.label}”`));
   const net = Number(r.to_you || 0) - Number(r.from_you || 0);
@@ -2014,7 +2023,7 @@ function aidCard(r) {
     body.push(h("div", { class: "aid-sub" }, "It asks for your address on more chains (each chain's own wallet address; it moves no coins and signs nothing):"));
     body.push(h("ul", {}, (r.chains || []).map((c) => h("li", { class: "mono" }, `${c.name}: ${c.address}`))));
   } else if (r.kind === "psbts") {
-    body.push(...aidCaution(r.caution));
+    body.push(...aidCaution(r.caution), ...aidSays(r.says));
     const net = Number(r.to_you || 0) - Number(r.from_you || 0);
     body.push(h("div", {}, `${r.items.length} transactions, signed together with one yes. In all: spends ${amt(r.from_you)} of your coins; ${amt(r.to_you)} comes back to you; fees ${r.fee == null ? "unknown" : amt(r.fee)}. You ${net < 0 ? "pay " + amt(-net) : "receive " + amt(net)} in all.`));
     if (Number(r.alone || 0) > Math.max(0, -net)) body.push(h("div", { class: "msg caution red bad", role: "alert" }, `⚠ Each of these stands on its own: the site can use some and leave the others out. If it uses only the ones that cost you, you pay ${amt(r.alone)}.`));
