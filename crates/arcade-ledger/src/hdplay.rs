@@ -131,6 +131,11 @@ pub const FILE_MOST: usize = 8 * 1024 * 1024;
 pub const FILES_FROM: u32 = 6_520_880;
 /// On a regtest chain (tests).
 pub const REG_FILES_FROM: u32 = 120;
+/// Dogecoin: a live game holds its name from this block (docs/HDPLAY.md 1.4, 1.6). Before it, names aren't looked at.
+/// CONSENSUS: set with the release that ships it; every arcade that keeps HDPlay needs that release before this block.
+pub const NAMES_FROM: u32 = 6_530_000;
+/// On a regtest chain (tests).
+pub const REG_NAMES_FROM: u32 = 130;
 /// How many deploys or series by a file's own signer, for its tag and `n`, may read it (a test series, the real one,
 /// and retries). Others naming it read only its head and count for nothing.
 pub const FILE_USES: u64 = 4;
@@ -165,10 +170,19 @@ fn files_on(b: &Born) -> bool {
     files_from(b.params).is_some_and(|h| b.height >= h)
 }
 
-/// Whether a game's name is held at `b`'s block (docs/HDPLAY.md 1.4): from the listings-files height, a deploy or an
-/// `update` may not take a name a live game holds. CONSENSUS: the same height as listings files.
+/// The first block a game's name is held from on a chain (None: never).
+pub fn names_from(p: &ChainParams) -> Option<u32> {
+    match p.key {
+        "doge" => Some(NAMES_FROM),
+        _ if p.net.ends_with("reg") => Some(REG_NAMES_FROM),
+        _ => None,
+    }
+}
+
+/// Whether a game's name is held at `b`'s block (docs/HDPLAY.md 1.4): from [`names_from`], a deploy or an `update` may
+/// not take a name a live game holds.
 fn names_on(b: &Born) -> bool {
-    files_on(b)
+    names_from(b.params).is_some_and(|h| b.height >= h)
 }
 
 /// A name as it is compared: capitals ignored, spaces cut off both ends, runs of spaces read as one.
@@ -176,17 +190,19 @@ fn name_key(n: &str) -> String {
     n.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-/// Whether a live game other than the one deployed as `own` (its id) holds the name `n` at block `h`: the name in force,
-/// or one set to come. Read only by a deploy or a name change, so walking the games is cheap.
+/// Whether a live game other than the one deployed as `own` (its id) holds the name `n` at block `h`: the name in force
+/// there, or any set to come. Read only by a deploy or a name change, so walking the games is cheap.
 fn name_held(l: &Logged, p: &ChainParams, c: u16, n: &str, own: Option<&str>, h: u32) -> Result<bool> {
     let want = name_key(n);
+    let is = |s: &Value| s["name"].as_str().is_some_and(|x| name_key(x) == want);
     for (_, v) in l.scan(GAME, &KeyBuf::new().u16(c).done())? {
         let Ok(g) = serde_json::from_slice::<Value>(&v) else { continue };
         if own.is_some_and(|id| g["id"] == id) || !live(p, &g, h) {
             continue;
         }
-        let last = g["hist"].as_array().and_then(|a| a.last()).map(|x| x["name"].clone()).unwrap_or(Value::Null);
-        if [&g["name"], &last].iter().any(|x| x.as_str().is_some_and(|x| name_key(x) == want)) {
+        // (The game's own `name` isn't asked: it isn't written again when a change set for a later block takes effect.)
+        let to_come = |s: &Value| s["from"].as_u64().unwrap_or(0) > h as u64;
+        if is(&snap_at(&g, h)) || g["hist"].as_array().is_some_and(|a| a.iter().any(|s| to_come(s) && is(s))) {
             return Ok(true);
         }
     }
@@ -2609,7 +2625,7 @@ pub fn slot_saves(db: &ChainDb, p: &ChainParams, tag: &str, q: &Value, offset: u
 ///
 /// Past the chain's first HDPlay block that takes having read that block itself ([`started`]): an arcade that went over it
 /// on an older version finds nothing in the fill that says what moved meanwhile. The same from the first block listings
-/// files count from. One that read them all is whole even when its fill ended in part: v0.1.250 looked through what such
+/// files count from, and the first names are held from. One that read them all is whole even when its fill ended in part: v0.1.250 looked through what such
 /// an index already had, and said so of the operations it found there.
 pub fn filled(db: &ChainDb, p: &ChainParams) -> bool {
     let c = p.chain_no;
@@ -2629,15 +2645,21 @@ pub fn filled(db: &ChainDb, p: &ChainParams) -> bool {
 ///
 /// Once the index has read the block listings files count from ([`files_from`]), it must have read that one with this
 /// version too: an arcade that went over it on an older one kept no file from there on, and wrote other rows for a
-/// deploy or series naming one. Building the ord index again makes it whole.
+/// deploy or series naming one. The same for the block names are held from ([`names_from`]): an older version took deploys
+/// and names the others didn't. Building the ord index again makes it whole.
 pub fn started(db: &ChainDb, p: &ChainParams) -> bool {
     let c = p.chain_no;
     // (How far it has read first: the mark is written with the block, so it is there for any height seen here.)
     let to = db.indexed_to(c, "ord.v1").ok().flatten();
     let mark = |what: &[u8]| db.store(c).read(|r| r.get(STATE, &state_key(c, what))).ok().flatten();
     let has = |what: &[u8], h: Option<u32>| h.is_some_and(|h| mark(what).as_deref() == Some(&h.to_be_bytes()[..]));
-    let past_files = first_read(p, files_from(p)).is_some_and(|f| to.is_some_and(|t| t >= f));
-    has(b"start", from(p)) && (!past_files || has(b"files", files_from(p)))
+    let past = |h: Option<u32>| first_read(p, h).is_some_and(|f| to.is_some_and(|t| t >= f));
+    has(b"start", from(p)) && later_starts(p).into_iter().all(|(what, h)| !past(h) || has(what, h))
+}
+
+/// The blocks after the first from which more counts, each with its mark's name.
+fn later_starts(p: &ChainParams) -> [(&'static [u8], Option<u32>); 2] {
+    [(b"files", files_from(p)), (b"names", names_from(p))]
 }
 
 /// The first block the ord index reads at or after `h`.
@@ -2646,15 +2668,17 @@ fn first_read(p: &ChainParams, h: Option<u32>) -> Option<u32> {
 }
 
 /// The block at `height` is read with HDPlay running: the chain's first HDPlay block is marked, in its own journal. The
-/// first block listings files count from is marked too, outside the journal and the undo log: older versions wrote no
+/// first blocks listings files count and names are held from are marked too, outside the journal and the undo log: older versions wrote no
 /// such mark, and every arcade's records stay the same whatever it says. (Undone, that block is marked again when it is
 /// read again; until then the index is below it and the mark isn't asked for.)
 pub(crate) fn mark_start(l: &Logged, p: &ChainParams, height: u32) -> Result<()> {
     if first_read(p, from(p)) == Some(height) {
         l.put(STATE, &state_key(p.chain_no, b"start"), &from(p).unwrap_or(0).to_be_bytes())?;
     }
-    if first_read(p, files_from(p)) == Some(height) {
-        l.put_unlogged(STATE, &state_key(p.chain_no, b"files"), &files_from(p).unwrap_or(0).to_be_bytes())?;
+    for (what, h) in later_starts(p) {
+        if first_read(p, h) == Some(height) {
+            l.put_unlogged(STATE, &state_key(p.chain_no, what), &h.unwrap_or(0).to_be_bytes())?;
+        }
     }
     Ok(())
 }

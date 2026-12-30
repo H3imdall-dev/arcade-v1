@@ -80,11 +80,11 @@ Unknown fields are ignored.
 
 - 1 to 32 characters: lowercase `a-z`, digits `0-9` and `-`, not starting with `-`.
 - The **first valid deploy** of a tag owns it. A later deploy of the same tag is ignored while the first is live.
-- **A game's name is held the same way** (from Dogecoin block 6,520,880, the listings-files height; regtest 120).
+- **A game's name is held the same way** (from Dogecoin block 6,530,000, section 1.6).
   Names are compared with capitals ignored, spaces cut off both ends and runs of spaces read as one. A deploy whose
-  name a live game holds (the name in force, or one set to come) counts for nothing, and its tag stays free; an
-  `update` to a name another live game holds skips the name (the rest still counts). Before the height names aren't
-  checked, so games deployed before it may share one.
+  name a live game holds (the name in force, or any set to come with a later `from`) counts for nothing, and its tag
+  stays free; an `update` to a name another live game holds skips the name (the rest still counts). Before the height
+  names aren't checked, so games deployed before it may share one.
 - A game holds its tag and name for as long as it's live: when it lapses (section 3), both are released. A built game
   never lapses, and a closed one still holds both.
 - Look-alike names (`Sh1ba Cards`) aren't caught: a game should show its tag and deploy id too.
@@ -102,12 +102,16 @@ Unknown fields are ignored.
 | Dogecoin | 6,515,550 (about 2026-12-27, when ARCADE rules version 14 starts) | 262,800 blocks (about 6 months) |
 | regtest | 0 (tests) | 300 blocks (tests) |
 
-**Listings files** (section 5.1) start later, at their own height: **Dogecoin 6,520,880** (regtest: 40). Before it, an
+**Listings files** (section 5.1) start later, at their own height: **Dogecoin 6,520,880** (regtest: 120). Before it, an
 `items` op counts for nothing, a deploy or series whose `items` is a file's id counts for nothing, and no operation may
 be bigger than 524,288 bytes: exactly as in the releases before listings files, so every arcade's sealed records agree
 on the blocks before it. A file inscribed before the height never counts, even when it is named after it. No new ARCADE
 rules version is needed: HDPlay's records are the same rows from the same blocks on every arcade that updates before
 the height. One that updates after it keeps and serves HDPlay, but no longer seals it (section 1.7).
+
+**A game's name is held** (section 1.4) from **Dogecoin 6,530,000** (about 2027-01-06; regtest: 130), and the same goes
+for that height: an arcade that keeps HDPlay needs a version that knows it before that block, and one that updates after
+it no longer seals HDPlay until it has built its Dogecoin index again.
 
 ### 1.7 Indexed with the maps, sealed and paid
 

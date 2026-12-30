@@ -305,6 +305,12 @@ impl Chain {
             self.mine(vec![]);
         }
     }
+    /// Empty blocks up to the height names are held from.
+    fn to_names_height(&mut self) {
+        while self.height() + 1 < hd::REG_NAMES_FROM {
+            self.mine(vec![]);
+        }
+    }
     /// Inscribed by `k` to its own address.
     fn inscribe(&mut self, ct: &str, body: &[u8], k: &Key) -> (String, Coin) {
         self.inscribe_by(ct, body, Some(k), &k.script())
@@ -704,7 +710,7 @@ fn an_unbuilt_game_lapses_and_its_tag_is_free_again() {
 }
 
 #[test]
-fn a_live_game_holds_its_name_from_the_files_height() {
+fn a_live_game_holds_its_name_from_its_height() {
     let (a, b, c, d, e) = (Key::new(31), Key::new(32), Key::new(33), Key::new(34), Key::new(35));
     let mut ch = Chain::new();
     let deploy = |tag: &str, name: &str, nonce: u64, items: &[(String, Coin)]| {
@@ -715,9 +721,9 @@ fn a_live_game_holds_its_name_from_the_files_height() {
     ch.json(deploy("cards-a", "Shiba Cards", 1, &ia), &a);
     let ib = ch.pictures(&b, 10, 1);
     ch.json(deploy("cards-b", "shiba  cards", 1, &ib), &b);
-    assert!(ch.height() < hd::REG_FILES_FROM, "{}", ch.height());
+    assert!(ch.height() < hd::REG_NAMES_FROM, "{}", ch.height());
     assert_eq!((ch.game("cards-a")["live"].as_bool(), ch.game("cards-b")["live"].as_bool()), (Some(true), Some(true)));
-    ch.to_files_height();
+    ch.to_names_height();
     // From it, a deploy whose name a live game holds counts for nothing (capitals and spaces ignored), and its tag stays free.
     let ic = ch.pictures(&c, 10, 2);
     ch.json(deploy("cards-c", "  SHIBA   Cards ", 1, &ic), &c);
@@ -747,6 +753,75 @@ fn a_live_game_holds_its_name_from_the_files_height() {
     // And the lapsed game's tag too.
     ch.json(deploy("cards-a", "Akita Cards", 2, &ia), &a);
     assert_eq!(ch.game("cards-a")["live"], true, "{}", ch.game("cards-a"));
+}
+
+/// A name set for a later block: held from the update on; the name before it until then, and not after. With two set to
+/// come, both are held.
+#[test]
+fn a_name_set_for_later_is_held_and_the_old_one_let_go() {
+    let (a, b) = (Key::new(41), Key::new(42));
+    let mut ch = Chain::new();
+    let deploy = |tag: &str, name: &str, nonce: u64, items: &[(String, Coin)]| {
+        json!({"p": "hdplay", "op": "deploy", "tag": tag, "v": 1, "name": name, "nonce": nonce, "test": true, "series": {"items": entries(items, "card", 1)}})
+    };
+    ch.to_names_height();
+    let ia = ch.pictures(&a, 10, 0);
+    ch.json(deploy("one", "Old Name", 1, &ia), &a);
+    let (mid, late) = (ch.height() + 40, ch.height() + 60);
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": mid, "name": "Mid Name"}), &a);
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": late, "name": "Late Name"}), &a);
+    let ib = ch.pictures(&b, 10, 1);
+    ch.json(deploy("two", "Two", 1, &ib), &b);
+    // Whether game two gets the name now (and its own back after, so the next look starts the same).
+    let gets = |ch: &mut Chain, name: &str| {
+        // (`x`: the same op twice is read once.)
+        ch.json(json!({"p": "hdplay", "op": "update", "tag": "two", "name": name, "x": ch.height()}), &b);
+        let got = ch.game("two")["name"] == name;
+        if got {
+            ch.json(json!({"p": "hdplay", "op": "update", "tag": "two", "name": "Two", "x": ch.height()}), &b);
+            assert_eq!(ch.game("two")["name"], "Two");
+        }
+        got
+    };
+    let look = |ch: &mut Chain| ["old name", "mid name", "late name"].map(|n| gets(ch, n));
+    assert_eq!(look(&mut ch), [false, false, false], "in force, and both to come");
+    while ch.height() < mid {
+        ch.mine(vec![]);
+    }
+    assert_eq!(ch.game("one")["name"], "Mid Name");
+    assert_eq!(look(&mut ch), [true, false, false], "the first is let go, the one in force is held");
+    while ch.height() < late {
+        ch.mine(vec![]);
+    }
+    assert_eq!(ch.game("one")["name"], "Late Name");
+    assert_eq!(look(&mut ch), [true, true, false]);
+}
+
+/// An arcade that read the block names are held from on an older version isn't whole from there on.
+#[test]
+fn an_arcade_that_missed_the_names_height_is_not_whole() {
+    let mut ch = Chain::new();
+    let p = ch.p;
+    assert!(hd::fill(&ch.db, p, 1).unwrap());
+    let whole = |ch: &Chain| (hd::started(&ch.db, p), hd::filled(&ch.db, p));
+    ch.to_names_height();
+    assert_eq!((ch.height(), whole(&ch), state(&ch, b"names")), (hd::REG_NAMES_FROM - 1, (true, true), None));
+    ch.mine(vec![]);
+    let mark = Some(hd::REG_NAMES_FROM.to_be_bytes().to_vec());
+    assert_eq!((ch.height(), whole(&ch), state(&ch, b"names")), (hd::REG_NAMES_FROM, (true, true), mark.clone()));
+    let record = ch.db.journal(p.chain_no, arcade_chaindb::journal::HDPLAY, hd::REG_NAMES_FROM).unwrap();
+    assert_eq!(record, Some(arcade_chaindb::journal::EMPTY.to_vec()), "the mark is in no record");
+    // Undone and read again: marked again.
+    ch.undo();
+    assert_eq!(whole(&ch), (true, true));
+    ch.mine(vec![]);
+    assert_eq!((whole(&ch), state(&ch, b"names")), ((true, true), mark));
+    // Read by an older version: no mark, though it has the one for listings files.
+    set_state(&ch, b"names", None);
+    assert!(state(&ch, b"files").is_some());
+    assert_eq!(whole(&ch), (false, false));
+    ch.mine(vec![]);
+    assert_eq!(whole(&ch), (false, false));
 }
 
 #[test]

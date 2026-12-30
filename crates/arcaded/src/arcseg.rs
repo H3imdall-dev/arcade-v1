@@ -800,7 +800,7 @@ pub(crate) fn journal_span(node: &Node, p: &ChainParams, family: u8) -> Option<(
     let (_, name) = JOURNALED.iter().find(|(f, _)| *f == family)?;
     let mut start = node.chain.indexer_start(p, name)?;
     // HDPlay's family runs from its own start block (docs/HDPLAY.md): before it every arcade's record is empty. Only an
-    // arcade whose journal runs from there (it read that block itself, and the one listings files count from) has the
+    // arcade whose journal runs from there (it read that block itself, and the ones listings files count and names are held from) has the
     // same bytes as the rest.
     if family == arcade_chaindb::journal::HDPLAY {
         start = start.max(arcade_ledger::hdplay::from(p)?);
@@ -2335,12 +2335,12 @@ mod tests {
         assert!(!segment::family_at(&V14, HDPLAY, 99) && segment::family_at(&V14, HDPLAY, 100));
     }
 
-    /// On Dogecoin, HDPlay's records are offered with no gap by an arcade that read both of its start blocks with a
-    /// version that knows them, and not from the listings files' block on by one that went over that on an older one.
+    /// On Dogecoin, HDPlay's records are offered with no gap by an arcade that read all of its start blocks with a
+    /// version that knows them, and not from a later one on (listings files, names) by one that went over it on an older one.
     #[test]
-    fn hdplay_is_offered_only_when_both_its_start_blocks_were_read() {
+    fn hdplay_is_offered_only_when_all_its_start_blocks_were_read() {
         use arcade_chaindb::journal::{from_key, HDPLAY};
-        use arcade_ledger::hdplay::{filled, DOGE_FROM, FILES_FROM, STATE};
+        use arcade_ledger::hdplay::{filled, DOGE_FROM, FILES_FROM, NAMES_FROM, STATE};
         let t = crate::sitesvc::tests::setup();
         let p = arcade_chain::params::by_key("doge").unwrap();
         let c = p.chain_no;
@@ -2362,7 +2362,14 @@ mod tests {
             assert_eq!(at(h), (None, false), "gone over on an older version");
         }
         mark(b"files", &FILES_FROM.to_be_bytes());
-        for h in [FILES_FROM, FILES_FROM + 1000] {
+        for h in [FILES_FROM, FILES_FROM + 1000, NAMES_FROM - 1] {
+            assert_eq!(at(h), (Some((DOGE_FROM, h)), true));
+        }
+        for h in [NAMES_FROM, NAMES_FROM + 1000] {
+            assert_eq!(at(h), (None, false), "gone over on a version that didn't hold names");
+        }
+        mark(b"names", &NAMES_FROM.to_be_bytes());
+        for h in [NAMES_FROM, NAMES_FROM + 1000] {
             assert_eq!(at(h), (Some((DOGE_FROM, h)), true));
         }
     }
