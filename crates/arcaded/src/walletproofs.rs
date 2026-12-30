@@ -391,6 +391,8 @@ pub fn publish(node: &Node, how: How) -> Result<Value, String> {
         fees += fee;
     }
     SENT.lock().unwrap().insert(owner.clone(), (want_set.clone(), Instant::now()));
+    // They were paid for with a coin that came here, even when no window was open to see it (claims::start_status).
+    crate::claims::note_first_coin(node, &owner);
     let _ = node.app.event("profile", &format!("published proofs of your {} wallet addresses on ARCADE ({} records, fee {})", want_set.len(), txids.len(), fees as f64 / 1e8));
     Ok(json!({"sent": true, "proofs": want_set.len(), "txids": txids, "fee": fees}))
 }
