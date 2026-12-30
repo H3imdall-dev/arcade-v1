@@ -835,16 +835,47 @@ pub fn signals_rbf(tx: &arcade_chain::Tx) -> bool {
     tx.inputs.iter().any(|i| i.sequence < 0xffff_fffe)
 }
 
+/// The app store's row saying that a coin was seen at `address` (see [`first_coin_came`]).
+fn first_coin_key(address: &str) -> Vec<u8> {
+    format!("first_coin:{address}").into_bytes()
+}
+
+/// Note that a coin came to `address`, kept across restarts (written once).
+pub(crate) fn note_first_coin(node: &Node, address: &str) {
+    let key = first_coin_key(address);
+    if !matches!(node.app.store.read(|r| r.get(arcade_app::META, &key)), Ok(Some(_))) {
+        let _ = node.app.store.write(|w| w.put(arcade_app::META, &key, b"1"));
+    }
+}
+
+/// Whether a coin ever came to `address`: one is here now (`balance`), one was noted before, or this arcade's own copy
+/// of the chain shows one received. A new wallet spends its first coin at once on its own records (its address proofs),
+/// so its balance is 0 again until the change is in a block (seen 2026-12-29: 84 s): that isn't "never came". A
+/// faucet's word that it paid doesn't count, only a coin.
+fn first_coin_came(node: &Node, p: &ChainParams, address: &str, script: &[u8], balance: u64) -> bool {
+    if matches!(node.app.store.read(|r| r.get(arcade_app::META, &first_coin_key(address))), Ok(Some(_))) {
+        return true;
+    }
+    let came = balance > 0 || node.chain.history_for_script(p.chain_no, script).is_ok_and(|h| h.iter().any(|x| x.2 > 0));
+    if came {
+        note_first_coin(node, address);
+    }
+    came
+}
+
 /// start.status: where this arcade's owner is in getting started (the Home tab's guide):
-/// wallet made, handle claimed or being claimed, test coins asked for or here.
+/// wallet made, handle claimed or being claimed, test coins asked for or here (`balance`), or here before (`arrived`).
 pub fn start_status(node: &Node) -> serde_json::Value {
     use serde_json::json;
     // The chain a new @handle is claimed on (ARCADE when it runs here), and what it is paid in.
     let p = claim_home(node);
     let home = is_home(node, p);
     let wallet = node.app.has_wallet().unwrap_or(false);
+    // Said before there is a wallet too: the guide names the coin it will wait for (without it the window named its
+    // ledger home's, PEPtest, until the wallet was made).
+    let chain = json!({"key": p.key, "name": p.name, "unit": crate::explorer::unit(p)});
     if !wallet {
-        return json!({"wallet": false});
+        return json!({"wallet": false, "chain": chain});
     }
     // A restored wallet's @handle is looked for here too (throttled while catching up, in the
     // background: asking other arcades took ~30 s on a first call), so the Home tab shows it
@@ -858,6 +889,7 @@ pub fn start_status(node: &Node) -> serde_json::Value {
     };
     let script = arcade_wallet::keys::p2pkh_script_for(&arcade_wallet::secp256k1::PublicKey::from_slice(&hex::decode(&key.pubkey).unwrap()).unwrap());
     let balance: u64 = if home { coins(node, &script) } else { arc_coins(node, p, &script) }.iter().map(|u| u.value).sum();
+    let arrived = first_coin_came(node, p, &key.address, &script, balance);
     if !home {
         // ARCADE: its own faucet (#175); the heights are the ARCADE chain's.
         // (Borrowed: the borrowed copy's height, which its lenders keep up to date.)
@@ -865,8 +897,8 @@ pub fn start_status(node: &Node) -> serde_json::Value {
         let tip = if borrowed { crate::borrow::tip(node, p.key) } else { node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height) };
         let waiting = crate::arcsvc::first_reach_pending(p);
         return json!({
-            "wallet": true, "tag": tag, "address": key.address, "balance": balance, "waiting_for_chain": waiting,
-            "chain": {"key": p.key, "name": p.name, "unit": crate::explorer::unit(p)},
+            "wallet": true, "tag": tag, "address": key.address, "balance": balance, "arrived": arrived, "waiting_for_chain": waiting,
+            "chain": chain,
             "claim": claim.map(|c| json!({"tag": c.tag, "status": format!("{:?}", c.status).to_lowercase(), "note": c.note})),
             "faucet": crate::arcfaucet::of_address(&key.address),
             "synced": !waiting && (borrowed || crate::arcsvc::lends().is_some()), "borrowed": borrowed, "height": tip, "best": tip,
@@ -880,8 +912,8 @@ pub fn start_status(node: &Node) -> serde_json::Value {
         ours.max(mesh).max(bk)
     };
     json!({
-        "wallet": true, "tag": tag, "address": key.address, "balance": balance,
-        "chain": {"key": p.key, "name": p.name, "unit": crate::explorer::unit(p)},
+        "wallet": true, "tag": tag, "address": key.address, "balance": balance, "arrived": arrived,
+        "chain": chain,
         "claim": claim.map(|c| json!({"tag": c.tag, "status": format!("{:?}", c.status).to_lowercase(), "note": c.note})),
         "faucet": ask.map(|(s, at)| {
             let paid = node.app.faucet_requests().unwrap_or_default().into_iter().filter(|f| f.address == key.address && f.txid.is_some()).max_by_key(|f| f.created);
@@ -965,6 +997,32 @@ mod tests {
         proofs_read(Ok(true), Ok(Value::Null));
         let c = start_on(node, p, "newname").unwrap();
         assert_eq!((c.tag.as_str(), node.app.claims().unwrap().len()), ("newname", 1));
+    }
+
+    /// The guide's coin before and after the wallet is made is the same, and a first coin stays "arrived" while the
+    /// wallet's own records hold it (balance 0), after a restart too; one that never came is not.
+    #[test]
+    fn a_first_coin_stays_arrived_while_it_is_in_use() {
+        let t = crate::sitesvc::tests::setup();
+        let node = &t.node;
+        let before = super::start_status(node);
+        assert_eq!((&before["wallet"], before["chain"]["key"].as_str()), (&json!(false), Some(super::claim_home(node).key)), "{before}");
+        node.app.create_wallet(None).unwrap();
+        let st = super::start_status(node);
+        assert_eq!(st["chain"], before["chain"]);
+        assert_eq!((&st["balance"], &st["arrived"]), (&json!(0), &json!(false)), "never came: {st}");
+        let addr = st["address"].as_str().unwrap().to_string();
+        let script = arcade_ledger::address::p2pkh_script_for_address(t.p, &addr).unwrap();
+        let came = |balance| super::first_coin_came(node, t.p, &addr, &script, balance);
+        assert!(!came(0));
+        assert!(came(5000), "here now");
+        assert!(came(0), "spent on the wallet's own records: still arrived");
+        assert_eq!(super::start_status(node)["arrived"], true);
+        // Another wallet's address knows nothing of it.
+        assert!(!super::first_coin_came(node, t.p, "other", &crate::sitesvc::tests::p2pkh(9), 0));
+        // Never seen by the window, but in this arcade's own copy: received, then spent.
+        let spent = crate::sitesvc::tests::p2pkh(1);
+        assert!(super::first_coin_came(node, t.p, "from history", &spent, 0));
     }
 
     /// The gate is for standard-path accounts only: an account from before (shared paths) claims as it always did,
