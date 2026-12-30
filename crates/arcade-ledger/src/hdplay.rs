@@ -185,24 +185,29 @@ fn names_on(b: &Born) -> bool {
     names_from(b.params).is_some_and(|h| b.height >= h)
 }
 
-/// A name as it is compared: capitals ignored, spaces cut off both ends, runs of spaces read as one.
+/// A name as it is compared: capitals ignored, spaces cut off both ends, runs of spaces read as one. The letters A to Z
+/// and ASCII spaces only, as for .arcade names (arcnames.rs): other letters' small forms depend on the Unicode tables a
+/// toolchain ships, and every arcade must agree here.
 fn name_key(n: &str) -> String {
-    n.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    n.split_ascii_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
 }
 
 /// Whether a live game other than the one deployed as `own` (its id) holds the name `n` at block `h`: the name in force
-/// there, or any set to come. Read only by a deploy or a name change, so walking the games is cheap.
+/// there, or any set to come (of several from one block, the last: the others never apply).
 fn name_held(l: &Logged, p: &ChainParams, c: u16, n: &str, own: Option<&str>, h: u32) -> Result<bool> {
     let want = name_key(n);
     let is = |s: &Value| s["name"].as_str().is_some_and(|x| name_key(x) == want);
     for (_, v) in l.scan(GAME, &KeyBuf::new().u16(c).done())? {
         let Ok(g) = serde_json::from_slice::<Value>(&v) else { continue };
-        if own.is_some_and(|id| g["id"] == id) || !live(p, &g, h) {
+        // (A game deployed after `h`: only the background fill of a late start sees one, reading an older op.)
+        let later = g["h"].as_u64().unwrap_or(0) > h as u64;
+        if later || own.is_some_and(|id| g["id"] == id) || !live(p, &g, h) {
             continue;
         }
         // (The game's own `name` isn't asked: it isn't written again when a change set for a later block takes effect.)
-        let to_come = |s: &Value| s["from"].as_u64().unwrap_or(0) > h as u64;
-        if is(&snap_at(&g, h)) || g["hist"].as_array().is_some_and(|a| a.iter().any(|s| to_come(s) && is(s))) {
+        let hist = g["hist"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let to_come = |i: usize, s: &Value| s["from"].as_u64().unwrap_or(0) > h as u64 && hist.get(i + 1).is_none_or(|n| n["from"] != s["from"]);
+        if is(&snap_at(&g, h)) || hist.iter().enumerate().any(|(i, s)| to_come(i, s) && is(s)) {
             return Ok(true);
         }
     }
@@ -1110,10 +1115,6 @@ fn deploy(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> R
         return Ok(());
     }
     let Some(set) = settings_of(b.params, v, signer) else { return Ok(()) };
-    // A name a live game holds: the deploy counts for nothing, and the tag stays free.
-    if names_on(b) && name_held(l, b.params, c, set["name"].as_str().unwrap_or(""), None, b.height)? {
-        return Ok(());
-    }
     let saves = match &v["saves"] {
         Value::Null => None,
         s => match saves_of(s, b.height) {
@@ -1122,6 +1123,11 @@ fn deploy(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> R
         },
     };
     if !v["series"].is_object() || !(v["test"].is_null() || v["test"].is_boolean()) {
+        return Ok(());
+    }
+    // A name a live game holds: the deploy counts for nothing, and the tag stays free. (After the checks that read
+    // no other game.)
+    if names_on(b) && name_held(l, b.params, c, set["name"].as_str().unwrap_or(""), None, b.height)? {
         return Ok(());
     }
     let test = v["test"] == true;

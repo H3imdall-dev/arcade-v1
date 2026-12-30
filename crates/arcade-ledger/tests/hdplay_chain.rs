@@ -767,7 +767,7 @@ fn a_name_set_for_later_is_held_and_the_old_one_let_go() {
     ch.to_names_height();
     let ia = ch.pictures(&a, 10, 0);
     ch.json(deploy("one", "Old Name", 1, &ia), &a);
-    let (mid, late) = (ch.height() + 40, ch.height() + 60);
+    let (mid, late) = (ch.height() + 90, ch.height() + 120);
     ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": mid, "name": "Mid Name"}), &a);
     ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": late, "name": "Late Name"}), &a);
     let ib = ch.pictures(&b, 10, 1);
@@ -785,6 +785,15 @@ fn a_name_set_for_later_is_held_and_the_old_one_let_go() {
     };
     let look = |ch: &mut Chain| ["old name", "mid name", "late name"].map(|n| gets(ch, n));
     assert_eq!(look(&mut ch), [false, false, false], "in force, and both to come");
+    // Another name from the same block takes the last one's place: that one is let go.
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": late, "name": "Later Name"}), &a);
+    assert_eq!((look(&mut ch), gets(&mut ch, "later name")), ([false, false, true], false));
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": late, "name": "Late Name", "x": 1}), &a);
+    assert_eq!((look(&mut ch), gets(&mut ch, "later name")), ([false, false, false], true));
+    // Capitals of the letters A to Z only.
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": late, "name": "\u{c9}t\u{e9} CAF\u{c9}"}), &a);
+    assert_eq!((gets(&mut ch, "\u{c9}t\u{e9}  caf\u{c9}"), gets(&mut ch, "\u{e9}t\u{e9} caf\u{e9}")), (false, true));
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": late, "name": "Late Name", "x": 2}), &a);
     while ch.height() < mid {
         ch.mine(vec![]);
     }

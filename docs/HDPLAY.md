@@ -81,9 +81,10 @@ Unknown fields are ignored.
 - 1 to 32 characters: lowercase `a-z`, digits `0-9` and `-`, not starting with `-`.
 - The **first valid deploy** of a tag owns it. A later deploy of the same tag is ignored while the first is live.
 - **A game's name is held the same way** (from Dogecoin block 6,530,000, section 1.6).
-  Names are compared with capitals ignored, spaces cut off both ends and runs of spaces read as one. A deploy whose
-  name a live game holds (the name in force, or any set to come with a later `from`) counts for nothing, and its tag
-  stays free; an `update` to a name another live game holds skips the name (the rest still counts). Before the height
+  Names are compared with capitals ignored (A to Z only), spaces cut off both ends and runs of spaces read as one
+  (ASCII spaces only): any other character must be the same, so that every arcade agrees whatever Unicode tables it was
+  built with. A deploy whose name a live game holds (the name in force, or any set to come with a later `from`; of
+  several with the same `from`, the last) counts for nothing, and its tag stays free; an `update` to a name another live game holds skips the name (the rest still counts). Before the height
   names aren't checked, so games deployed before it may share one.
 - A game holds its tag and name for as long as it's live: when it lapses (section 3), both are released. A built game
   never lapses, and a closed one still holds both.
@@ -136,6 +137,7 @@ it no longer seals HDPlay until it has built its Dogecoin index again.
   that knows them. The mark is the arcade's own: it isn't in the sealed records, which stay the same with or without
   it. An arcade that went past that block on an older version has no mark. It may have missed a file, or a deploy or
   series naming one, so from its update on it says `"complete": false`, doesn't announce `hdplay`, and doesn't seal it.
+  The block names are held from (section 1.6) is marked and asked for the same way.
   Building the ord index again from its start makes it whole and sealable. An arcade updated before that block goes on
   sealing with no gap.
 - **Built in bulk:** an arcade 100,000 blocks or more behind builds its ord index in one go from a cut-down copy of the
