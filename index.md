@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-258 items, read from Arcade Git up to ARCADE block 25720.
+258 items, read from Arcade Git up to ARCADE block 26098.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
