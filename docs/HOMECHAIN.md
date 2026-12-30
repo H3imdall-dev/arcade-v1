@@ -141,6 +141,16 @@ Each phase ships as a release, and each has a pass test like §15.2's.
 - **Pass:** a fresh arcade with no Pepecoin testnet sends test PEP, opens an app inscribed on Pepecoin testnet, and
   shows the right PEP balance.
 
+- **Arcades are announced on ARCADE** (2026-12-30, issue 254; `announce.rs`). Until then every arcade looked for announced
+  arcades on Pepecoin testnet's messages, which a new arcade doesn't keep, so it found none.
+  - **Read:** from this arcade's own copy of ARCADE, or while ARCADE is only borrowed (or still catching up), from an arcade
+    that keeps it: `explorer.announced`, at most 500 rows, asked every 10 minutes, open to an arcade without a @handle.
+  - **Pepecoin testnet's announcements are read for one more release,** only where that chain is kept here.
+  - **Written only when the operator turns it on** (Options → Let other arcades find this one, or `mesh.announce`): the
+    public name, never an IP address, renewed every week. Nothing in arcaded wrote announcements before.
+  - **Whose word counts for copies** (`vxshare::established`) is still read from this arcade's own copies only, a day
+    deep. A lender's list says whom to dial, never whom to believe.
+
 ### 5. The website and the original arcades
 
 - **app.dogecoinarcade.com** (dogecoinarcade-app-v1) moves accounts, @name claims and the faucet to ARCADE. Its

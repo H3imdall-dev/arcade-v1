@@ -157,7 +157,7 @@ pub const FORWARDABLE: &[&str] = &[
     "explorer.arc_storage_summary", "explorer.arc_segments", "explorer.arc_holders", "explorer.arc_payouts",
     "explorer.arc_ledger", "explorer.token_note", "explorer.prize_rows", "explorer.arc_blobs", "explorer.arc_fog_nodes",
     "explorer.richlist", "explorer.dunes", "explorer.dune", "explorer.dune_holders", "explorer.dune_events", "explorer.dune_outpoints",
-    "explorer.launch", "explorer.mint_of", "explorer.raw_txs",
+    "explorer.launch", "explorer.mint_of", "explorer.raw_txs", "explorer.announced",
 ];
 
 /// What apps may read through the page API (GET /r/explorer/<name>?args=<json>, `page_read`): the public
@@ -1881,6 +1881,13 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             }).collect();
             let indexed = x.node.chain.indexed_to(x.c(), crate::chains::indexer_name(ix)).ok().flatten();
             Ok(json!({"rows": items, "more": rows.len() == want, "indexed": indexed}))
+        }
+        // Arcades announced on the chain (crate::announce). (ARCADE keeps its messages with every block.)
+        "explorer.announced" => {
+            if !crate::arcsvc::runs(x.p) {
+                x.need("messages")?;
+            }
+            Ok(crate::announce::serve(x.node, x.p))
         }
         // A:// reacts, replies and tips (crate::asocial): the ARCADE chain's ledger.
         "explorer.a_reactions" => { x.need("ledger")?; crate::asocial::ledger_reactions(x.node, x.c(), req) }

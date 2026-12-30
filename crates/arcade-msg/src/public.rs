@@ -312,6 +312,20 @@ pub enum Machine {
     Broadcast { topic: String, body: Value },
 }
 
+/// The record that announces an arcade on chain: `name` is what other arcades dial, a wss:// URL or host:port, and `key`
+/// its node id. None when [`machine`] wouldn't read it back.
+pub fn mesh_record(name: &str, key: &str) -> Option<Vec<u8>> {
+    let text = if name.starts_with("wss://") {
+        format!("arcade-mesh-ws {name} {key}")
+    } else {
+        let (host, port) = name.rsplit_once(':')?;
+        format!("arcade-mesh {host} {port} {key}")
+    };
+    let mut p = head(envelope::MESH);
+    p.extend_from_slice(text.as_bytes());
+    matches!(machine(&p), Some(Machine::Mesh { .. })).then_some(p)
+}
+
 pub fn machine(p: &[u8]) -> Option<Machine> {
     let (h, at) = envelope::Header::parse(p)?;
     let text = String::from_utf8_lossy(rstrip_nul(&p[at..])).into_owned();
@@ -388,6 +402,12 @@ mod tests {
         let k = "a".repeat(64);
         assert_eq!(m(envelope::MESH, &format!("arcade-mesh 1.2.3.4 8421 {k}")), Some(Machine::Mesh { addr: "1.2.3.4:8421".into(), key: k.clone() }));
         assert_eq!(m(envelope::MESH, &format!("arcade-mesh-ws wss://x.com/mesh {k}")), Some(Machine::Mesh { addr: "wss://x.com/mesh".into(), key: k }));
+        // What an arcade writes about itself reads back; a name with a space or no port isn't written.
+        let k = "b".repeat(64);
+        for name in ["wss://x.com/mesh", "arcade.example.org:8421"] {
+            assert_eq!(machine(&mesh_record(name, &k).unwrap()), Some(Machine::Mesh { addr: name.into(), key: k.clone() }));
+        }
+        assert!(mesh_record("wss://x.com/a b", &k).is_none() && mesh_record("example.org", &k).is_none() && mesh_record("wss://x.com/mesh", "00").is_none());
         assert_eq!(m(envelope::INSTANCE, "arcade-instance App.X.com c69f944e0"), Some(Machine::Instance { domain: "app.x.com".into(), revision: "c69f944e0".into() }));
     }
 }

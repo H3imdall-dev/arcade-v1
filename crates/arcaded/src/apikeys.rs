@@ -88,6 +88,8 @@ fn pays_more(node: &Node, cmd: &str, req: &Value) -> bool {
         "screening.set" => req["day_cap"].as_u64().is_some_and(|c| c > crate::screening::day_cap()),
         "mesh.relay_set" => named("pay_to") || req["pay_on"] == true || req["pay_cap"].as_f64().is_some_and(|c| c > crate::relaysvc::pay_cap_coins(node)),
         "stamps.mine" => req["on"] != false && named("address"),
+        // (What it writes stays on the chain for good, and it pays a fee every week.)
+        "mesh.announce" => req["on"] == true,
         "dogefeed.registrar" => named("fee_address"),
         "faucet.welcome_set" => req["auto"] == true || req["light"] == true || ["amount", "day_cap", "light_cap"].into_iter().any(given),
         _ => false,
@@ -299,6 +301,7 @@ mod tests {
             json!({"cmd": "mesh.relay_set", "pay_on": true}),
             json!({"cmd": "mesh.relay_set", "pay_cap": 1_000}),
             json!({"cmd": "mesh.relay_set", "pay_to": "x"}),
+            json!({"cmd": "mesh.announce", "on": true}),
             json!({"cmd": "stamps.mine", "on": true, "address": "x"}),
             json!({"cmd": "dogefeed.registrar", "fee_address": "x"}),
             json!({"cmd": "faucet.welcome_set", "auto": true}),
@@ -315,6 +318,7 @@ mod tests {
             json!({"cmd": "mesh.relay_set", "on": true, "pay_on": false, "pay_cap": 0}),
             json!({"cmd": "stamps.mine", "on": true}),
             json!({"cmd": "stamps.mine", "on": false}),
+            json!({"cmd": "mesh.announce", "on": false}),
             json!({"cmd": "dogefeed.registrar"}),
             json!({"cmd": "faucet.welcome_set", "auto": false, "light": false}),
         ] {

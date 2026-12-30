@@ -17,7 +17,8 @@
 //! deliver apps and sites, `explorer.ord_outpoints`, which keeps inscribed coins out of a
 //! wallet's sends, and `explorer.tag` (Martin 2026-11-17): whether one @name is taken and by which
 //! address, which a new operator needs to claim a first handle at all (on Pepecoin testnet while
-//! ARCADE is stalled, its own copy still syncing). An operator's own arcade always shows its own indexes.
+//! ARCADE is stalled, its own copy still syncing), and `explorer.announced`: which arcades announced themselves, which a
+//! new arcade needs to find the mesh. An operator's own arcade always shows its own indexes.
 
 use crate::node::Node;
 use serde_json::{json, Value};
@@ -163,7 +164,7 @@ mod tests {
         assert!(!is_index_family("blocks") && !is_index_family("coins"));
         assert!(is_gated_question("insc", "abc") && is_gated_question("tick", "pepe"));
         assert!(is_gated_question("x", r#"{"cmd":"explorer.inscriptions","req":{}}"#));
-        for open in ["explorer.summary", "explorer.block", "explorer.tx", "explorer.site", "explorer.page", "explorer.app_cards", "explorer.ord_outpoints"] {
+        for open in ["explorer.summary", "explorer.block", "explorer.tx", "explorer.site", "explorer.page", "explorer.app_cards", "explorer.ord_outpoints", "explorer.announced"] {
             assert!(!is_gated_question("x", &format!(r#"{{"cmd":"{open}"}}"#)), "{open} stays open");
         }
         assert!(!is_gated_question("mk", "") && !is_gated_question("tu", ""));

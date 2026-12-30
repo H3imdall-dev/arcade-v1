@@ -659,6 +659,14 @@
     </details>
     <p class="msg" id="o-up-msg"></p>
 
+    <h2 id="o-ann">Let other arcades find this one</h2>
+    <p class="opt">Only for an arcade that others can reach from the internet by a name. Most don't need this: they find each other by themselves.</p>
+    <div class="row">Public name <input type="text" id="o-ann-name" maxlength="255" autocomplete="off" spellcheck="false" style="width:30em;max-width:100%" placeholder="arcade.example.org:8421 or wss://example.org/mesh"> <button id="o-ann-set">Set</button></div>
+    <div class="row"><label class="sw"><input type="checkbox" id="o-ann-on"> Announce this arcade on the ARCADE chain</label></div>
+    <p class="opt">Arcades that don't know this one yet read the announcement and link to it. Off by default. What is written is public and stays on the chain for good: the public name, this arcade's ID and the wallet address that pays the small fee (your @handle's, if you have one). Anyone can look up the internet address behind the name. While on, it is written again every week; once off, other arcades stop using it after about 14 days.</p>
+    <p class="opt" id="o-ann-state" hidden></p>
+    <p class="msg" id="o-ann-msg"></p>
+
     <h2 id="o-faucets">Faucets</h2>
     <p class="opt">Offer coins of a chain this arcade keeps to arcade users on other arcades, with your own limits. They see your faucet in their Wallet, under Receive, and claim from it there.</p>
     <div class="row">Coin <select id="o-fc-chain"></select> <span id="o-fc-state" class="opt"></span></div>

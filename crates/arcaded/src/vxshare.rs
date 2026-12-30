@@ -42,15 +42,15 @@ fn min_makers() -> usize {
     std::env::var("ARCADE_COPY_MAKERS").ok().and_then(|v| v.parse().ok()).filter(|n: &usize| *n >= 1).unwrap_or(2)
 }
 
-/// How deep an arcade's mesh announcement on the home chain must be before its word counts for
+/// How deep an arcade's mesh announcement on its chain must be before its word counts for
 /// a copy: about a day of one-minute blocks (crate::announce).
 pub const SETTLED: u32 = 24 * 60;
 
 /// Arcades whose word counts when copies or snapshots are vouched for: those the operator names
-/// (ARCADE_COPY_TRUSTED: node ids, comma-separated) and those announced on the home chain (a
+/// (ARCADE_COPY_TRUSTED: node ids, comma-separated) and those announced on chain (a
 /// mesh message naming their node id, crate::announce) at least SETTLED blocks deep. A node id
 /// is a key anyone makes for nothing, so one only seen on links counts for nothing here. Read
-/// from the home chain at most once a minute.
+/// from this arcade's own copies at most once a minute.
 pub fn established(node: &Node) -> BTreeSet<String> {
     static C: OnceLock<Mutex<Option<(Instant, BTreeSet<String>)>>> = OnceLock::new();
     let mut c = C.get_or_init(Default::default).lock().unwrap();
@@ -59,20 +59,12 @@ pub fn established(node: &Node) -> BTreeSet<String> {
             return v.clone();
         }
     }
-    let hc = node.params.chain_no;
-    let tip = node.chain.tip(hc).ok().flatten().map(|t| t.height).unwrap_or(0);
-    let rows = node.chain.store(hc).read(|r| r.scan_prefix(arcade_ledger::messages::MACHINE, &hc.to_be_bytes())).unwrap_or_default();
-    let announced: Vec<(u32, String)> = rows
-        .iter()
-        .filter(|(k, _)| k.len() >= 6)
-        .filter_map(|(k, v)| {
-            let v: Value = serde_json::from_slice(v).ok()?;
-            v["mesh"].as_str()?;
-            Some((u32::from_be_bytes(k[2..6].try_into().unwrap()), v["key"].as_str()?.to_string()))
-        })
-        .collect();
     let trusted: Vec<String> = std::env::var("ARCADE_COPY_TRUSTED").unwrap_or_default().split(',').map(String::from).collect();
-    let v = settled(&announced, tip, &trusted);
+    // (ARCADE, and Pepecoin testnet where it is kept: each by its own tip.)
+    let mut v = settled(&[], 0, &trusted);
+    for (tip, announced) in crate::announce::own_keys(node) {
+        v.extend(settled(&announced, tip, &[]));
+    }
     *c = Some((Instant::now(), v.clone()));
     v
 }

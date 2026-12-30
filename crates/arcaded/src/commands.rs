@@ -105,6 +105,7 @@ cmds! {
     "mweb.send" Wallet "chain, to, amount, send?" "From the account's MWEB coins on a Litecoin chain whose MWEB is on: to an MWEB address (ltcmweb1…, tmweb1…), or a peg-out to a Litecoin address (it arrives in the block that carries it and can be spent 6 blocks later). amount in litoshis; change goes back to the account's MWEB change address; the fee is Litecoin Core's (100 litoshis per unit of MWEB weight, plus a peg-out's bytes). send: true signs and hands it to the chain's peers (kept and sent again until a block carries it), otherwise it is only built and shown with its fee.";
     "mweb.pegin" Wallet "chain, amount, from?, send?" "Move the wallet's own Litecoin into its MWEB address (a peg-in): amount litoshis from the wallet's addresses on the chain (from: one of them), arriving less the MWEB fee. send: true signs and hands it to the chain's peers, otherwise it is only built and shown with its fees.";
     "mesh.name_set" Admin "name" "Set the public name other arcades may dial this arcade by (wss://host/mesh or host:port, a host name): shared with every link, so networks that reach only names can find it. \"\" clears it.";
+    "mesh.announce" Admin "on?" "How this arcade is announced on the ARCADE chain, so arcades that don't know it can find it. on true writes its public name (mesh.name_set, needed first; a host name, never an IP) and node id on the chain now, for a small fee from this arcade's wallet, and again every week; what is written stays there for everyone to read, beside the wallet address that paid. waiting: why it isn't written yet (tried again every hour). on false stops: it isn't dialed from there after 14 days. Off until turned on; another public name needs on again.";
     "mesh.relay" Read "" "Relayed links: whether this arcade relays links for others, its month's traffic limit and cap on links, what it has passed this month and today, the links it passes now, and this arcade's own links through relays.";
     "mesh.upload" Read "" "The upload cap: megabits a second (default 8; 0 = no cap), what this arcade sent over the last minute to the internet and to the home network (not held to the cap), and how often bulk waited for it. Control traffic (acks, keepalives, pings, ARCADE tips and proofs: any frame up to 4.4 KB) is never held.";
     "mesh.upload_set" Admin "mbit" "Set the upload cap in megabits a second (0 = no cap, else 0.25 to 100000), kept across restarts and in force at once: one cap over every mesh link and UDP path, lending and serving included. Bulk waits for it and UDP paths are paced; control traffic and the home network are never held. ARCADE_UPLOAD_MBIT overrides it.";
@@ -386,6 +387,7 @@ cmds! {
     "explorer.omni_block" Public "chain?, height" "The Omni transactions of one block (omni_listblocktransactions, each with omni_gettransaction).";
     "explorer.omni_address" Public "chain?, address" "An address's Omni balances (omni_getallbalancesforaddress); none: an empty list.";
     "explorer.held" Public "chain?, address, offset?, limit?, order?" "The ord inscriptions an address holds, a page at a time by number (order old or new; limit 100, at most 500), without content: {total, items: [{id, n, h, ct, size, at, p}]}.";
+    "explorer.announced" Public "chain" "Arcades announced on a chain in the last 14 days (mesh.announce), the newest per arcade and kind: {tip, rows: [[height, address, node]]}.";
     "explorer.a_reactions" Public "chain (the ARCADE chain), targets, me?" "The ledger's reacts, replies and tips on up to 100 targets ({chain, txid}; A:// ops 8 to 10, docs/APROTO.md), per recipient; what a.reactions reads, from any arcade keeping the ARCADE chain.";
     "explorer.a_records" Public "chain (the ARCADE chain), app, kind, since?, author?, limit?, next?" "The ledger's app records of one (app, kind) (A:// op 11, docs/APROTO.md), oldest first; author an ARCADE address; what a.records reads, from any arcade keeping the ARCADE chain.";
     "explorer.a_replies" Public "chain (the ARCADE chain), target, offset?, limit?" "The ledger's replies to a target ({chain, txid}), oldest first; what a.replies reads.";
@@ -1280,7 +1282,7 @@ const SECRET_PARAM_OF: &[(&str, &str)] = &[("screening.set", "key"), ("swap.plac
 const PAYS: &[&str] = &[
     "screening.topup", "ord.mint_job", "inscribe.resume", "tx.broadcast", "arc.submit", "apps.allowance_use", "dogefeed.sign_action",
     "group.create", "group.say", "group.add", "group.update", "group.leave", "a.pay_to", "a.card_address", "apps.node",
-    "ord.inscribe_resume", "ord.inscribe_cancel", "arc.reveal",
+    "ord.inscribe_resume", "ord.inscribe_cancel", "arc.reveal", "mesh.announce",
 ];
 /// Commands whose arguments or answer hold secrets (12 words, private keys, sealed logins): asked before, and the
 /// Terminal never keeps their line in its history.

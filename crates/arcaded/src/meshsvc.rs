@@ -667,21 +667,14 @@ pub fn prune_peers(node: &Node) {
     }
 }
 
-/// Arcades that announced themselves on the home chain (MESH records): known peers, dialled.
+/// Arcades that announced themselves on chain (MESH records, crate::announce): known peers, dialled.
 pub fn chain_announced(node: &Arc<Node>) -> usize {
-    let c = node.params.chain_no;
     let me = node.id_hex();
-    // The newest announcement per node key.
-    let mut by_key: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    for r in arcade_ledger::messages::rows(&node.chain, arcade_ledger::messages::MACHINE, c).unwrap_or_default() {
-        if let (Some(addr), Some(key)) = (r["mesh"].as_str(), r["key"].as_str()) {
-            by_key.insert(key.to_string(), addr.to_string());
-        }
-    }
+    let list = crate::announce::announced(node, true);
     let known: std::collections::BTreeSet<String> = node.app.peers().unwrap_or_default().into_iter().map(|p| p.id).collect();
     let linked: std::collections::BTreeSet<String> = node.links.lock().unwrap().values().map(|l| l.node_id.clone()).collect();
     let mut n = 0;
-    for (key, addr) in by_key {
+    for crate::announce::Announced { addr, key, own } in list {
         if key == me || linked.contains(&key) {
             continue;
         }
@@ -697,7 +690,7 @@ pub fn chain_announced(node: &Arc<Node>) -> usize {
                     None => continue,
                 }
             };
-            let _ = node.app.put_peer(&arcade_app::Peer { id: key.clone(), host, port, source: "chain".into(), last_seen: 0, failures: 0, name: None });
+            let _ = node.app.put_peer(&arcade_app::Peer { id: key.clone(), host, port, source: if own { "chain" } else { "gossip" }.into(), last_seen: 0, failures: 0, name: None });
             n += 1;
         }
         dial_heard(node, addr, "chain");

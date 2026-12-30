@@ -392,6 +392,39 @@ async function setUpload(mbit) {
 $("o-up-set").addEventListener("click", () => setUpload(Math.max(0, Number($("o-up-mbit").value) || 0)));
 $("o-up-off").addEventListener("click", () => setUpload(0));
 
+// This arcade's public name (mesh.name_set) and its announcement on the ARCADE chain (mesh.announce): written only after a
+// yes to the very name, as it stays on the chain for good.
+async function refreshAnnounce() {
+  let a;
+  try { a = await api("mesh.announce"); } catch (e) { say("o-ann-msg", e.message, true); return; }
+  if (document.activeElement !== $("o-ann-name")) $("o-ann-name").value = a.name || "";
+  $("o-ann-on").checked = a.on;
+  $("o-ann-on").disabled = !a.name && !a.on;
+  $("o-ann-state").hidden = !a.announced;
+  if (a.announced) $("o-ann-state").textContent = `Last announced as ${a.announced}: ${agoText(a.at)}.`;
+}
+$("o-ann-set").addEventListener("click", async () => {
+  try {
+    const was = $("o-ann-on").checked, r = await api("mesh.name_set", { name: $("o-ann-name").value.trim() });
+    say("o-ann-msg", !r.name ? "No public name." : was ? "Public name set. Switch the announcement on again to announce this name." : "Public name set. Linked arcades are told; nothing is written on a chain.");
+  } catch (e) { say("o-ann-msg", e.message, true); }
+  refreshAnnounce();
+});
+$("o-ann-on").addEventListener("change", async (e) => {
+  const on = e.target.checked, name = $("o-ann-name").value.trim();
+  try {
+    if (on) {
+      const kept = (await api("mesh.announce")).name;
+      if (kept !== name) { e.target.checked = false; say("o-ann-msg", "Press Set to keep the public name first.", true); return; }
+      if (!confirm(`Write ${name} on the ARCADE chain? Everyone can read it there, beside this arcade's ID and your wallet address, and it can't be taken back. It costs a small fee now and every week while this is on.`)) { e.target.checked = false; return; }
+    }
+    const r = await api("mesh.announce", { on });
+    say("o-ann-msg", !on ? "Not announced any more. What was written stays on the chain; other arcades stop using it after about 14 days."
+      : r.waiting ? `Not written yet: ${r.waiting}. It is tried again every hour.` : "Announced: other arcades see it once the next block holds it.");
+  } catch (err) { say("o-ann-msg", err.message, true); }
+  refreshAnnounce();
+});
+
 // Welcoming new arcades (faucet.newcomers / faucet.welcome_set): automatic welcomes and their amount.
 async function refreshWelcomeOpts() {
   try {
@@ -485,6 +518,7 @@ async function refreshOptions() {
   refreshDefaultCoin();
   refreshCpu();
   refreshUpload();
+  refreshAnnounce();
   refreshCompact();
   refreshScreening();
   refreshDisk();
