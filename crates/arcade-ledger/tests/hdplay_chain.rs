@@ -704,6 +704,52 @@ fn an_unbuilt_game_lapses_and_its_tag_is_free_again() {
 }
 
 #[test]
+fn a_live_game_holds_its_name_from_the_files_height() {
+    let (a, b, c, d, e) = (Key::new(31), Key::new(32), Key::new(33), Key::new(34), Key::new(35));
+    let mut ch = Chain::new();
+    let deploy = |tag: &str, name: &str, nonce: u64, items: &[(String, Coin)]| {
+        json!({"p": "hdplay", "op": "deploy", "tag": tag, "v": 1, "name": name, "nonce": nonce, "test": true, "series": {"items": entries(items, "card", 1)}})
+    };
+    // Before the height, names aren't held: two games may share one.
+    let ia = ch.pictures(&a, 10, 0);
+    ch.json(deploy("cards-a", "Shiba Cards", 1, &ia), &a);
+    let ib = ch.pictures(&b, 10, 1);
+    ch.json(deploy("cards-b", "shiba  cards", 1, &ib), &b);
+    assert!(ch.height() < hd::REG_FILES_FROM, "{}", ch.height());
+    assert_eq!((ch.game("cards-a")["live"].as_bool(), ch.game("cards-b")["live"].as_bool()), (Some(true), Some(true)));
+    ch.to_files_height();
+    // From it, a deploy whose name a live game holds counts for nothing (capitals and spaces ignored), and its tag stays free.
+    let ic = ch.pictures(&c, 10, 2);
+    ch.json(deploy("cards-c", "  SHIBA   Cards ", 1, &ic), &c);
+    assert!(ch.game("cards-c").is_null(), "{}", ch.game("cards-c"));
+    let id = ch.pictures(&d, 10, 3);
+    ch.json(deploy("cards-d", "Doge Cards", 1, &id), &d);
+    assert_eq!(ch.game("cards-d")["name"], "Doge Cards");
+    // An update to a name another live game holds skips the name; the rest still counts.
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "cards-d", "name": "Shiba Cards", "fee_bps": 300}), &d);
+    let g = ch.game("cards-d");
+    assert_eq!((g["name"].as_str(), g["fee_bps"].as_u64()), (Some("Doge Cards"), Some(300)), "{g}");
+    // Its own name, written another way, is fine.
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "cards-d", "name": "DOGE cards"}), &d);
+    assert_eq!(ch.game("cards-d")["name"], "DOGE cards");
+    // The tag that wasn't taken can be deployed under a free name.
+    ch.json(deploy("cards-c", "Corgi Cards", 2, &ic), &c);
+    assert_eq!(ch.game("cards-c")["live"], true);
+    // Once the games holding a name lapse, it is free again.
+    let lapses = ch.game("cards-b")["lapses_at"].as_u64().unwrap();
+    while (ch.height() as u64) < lapses {
+        ch.mine(vec![]);
+    }
+    assert_eq!((ch.game("cards-a")["lapsed"].as_bool(), ch.game("cards-b")["lapsed"].as_bool()), (Some(true), Some(true)));
+    let ie = ch.pictures(&e, 10, 4);
+    ch.json(deploy("cards-e", "Shiba Cards", 1, &ie), &e);
+    assert_eq!(ch.game("cards-e")["live"], true, "{}", ch.game("cards-e"));
+    // And the lapsed game's tag too.
+    ch.json(deploy("cards-a", "Akita Cards", 2, &ia), &a);
+    assert_eq!(ch.game("cards-a")["live"], true, "{}", ch.game("cards-a"));
+}
+
+#[test]
 fn every_op_is_signed_by_its_signer_and_read_once() {
     let (maker, other) = (Key::new(1), Key::new(2));
     let mut ch = Chain::new();
@@ -1635,6 +1681,7 @@ fn listings_files_count_from_their_height_and_only_within_their_limits() {
     let free = ch.pictures(&creator, 10, 9);
     let mut big_deploy = deploy(json!(entries(&free, "crate", 1)), 9);
     big_deploy["tag"] = json!("toobig");
+    big_deploy["name"] = json!("Too Big"); // (a name of its own: a live game holds "Limits")
     let fits = big_deploy.clone();
     big_deploy["pad"] = json!("x".repeat(hd::BODY_MOST));
     let (bd, _) = ch.json(big_deploy, &creator);
