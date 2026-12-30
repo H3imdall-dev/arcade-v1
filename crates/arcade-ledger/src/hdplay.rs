@@ -165,6 +165,34 @@ fn files_on(b: &Born) -> bool {
     files_from(b.params).is_some_and(|h| b.height >= h)
 }
 
+/// Whether a game's name is held at `b`'s block (docs/HDPLAY.md 1.4): from the listings-files height, a deploy or an
+/// `update` may not take a name a live game holds. CONSENSUS: the same height as listings files.
+fn names_on(b: &Born) -> bool {
+    files_on(b)
+}
+
+/// A name as it is compared: capitals ignored, spaces cut off both ends, runs of spaces read as one.
+fn name_key(n: &str) -> String {
+    n.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Whether a live game other than the one deployed as `own` (its id) holds the name `n` at block `h`: the name in force,
+/// or one set to come. Read only by a deploy or a name change, so walking the games is cheap.
+fn name_held(l: &Logged, p: &ChainParams, c: u16, n: &str, own: Option<&str>, h: u32) -> Result<bool> {
+    let want = name_key(n);
+    for (_, v) in l.scan(GAME, &KeyBuf::new().u16(c).done())? {
+        let Ok(g) = serde_json::from_slice::<Value>(&v) else { continue };
+        if own.is_some_and(|id| g["id"] == id) || !live(p, &g, h) {
+            continue;
+        }
+        let last = g["hist"].as_array().and_then(|a| a.last()).map(|x| x["name"].clone()).unwrap_or(Value::Null);
+        if [&g["name"], &last].iter().any(|x| x.as_str().is_some_and(|x| name_key(x) == want)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// How long an unbuilt game holds its tag on a chain.
 pub fn hold(p: &ChainParams) -> u32 {
     if p.net.ends_with("reg") {
@@ -1066,6 +1094,10 @@ fn deploy(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> R
         return Ok(());
     }
     let Some(set) = settings_of(b.params, v, signer) else { return Ok(()) };
+    // A name a live game holds: the deploy counts for nothing, and the tag stays free.
+    if names_on(b) && name_held(l, b.params, c, set["name"].as_str().unwrap_or(""), None, b.height)? {
+        return Ok(());
+    }
     let saves = match &v["saves"] {
         Value::Null => None,
         s => match saves_of(s, b.height) {
@@ -1518,10 +1550,15 @@ fn update(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> R
     if let Some(m) = v["saves"]["max"].as_u64().filter(|m| (1..=BODY_MOST as u64).contains(m) && !g["saves"].is_null()) {
         s["smax"] = json!(m);
     }
+    let own = g["id"].as_str().map(str::to_string);
+    let taken = |n: &str| -> Result<bool> { Ok(names_on(b) && name_held(l, b.params, c, n, own.as_deref(), b.height)?) };
+    // A name another live game holds is skipped; the rest of the update still counts.
     if let Some(name) = v["name"].as_str().map(str::trim).filter(|n| (1..=64).contains(&n.chars().count())) {
-        s["name"] = json!(name);
-        if at <= b.height as u64 {
-            g["name"] = json!(name);
+        if !taken(name)? {
+            s["name"] = json!(name);
+            if at <= b.height as u64 {
+                g["name"] = json!(name);
+            }
         }
     }
     // Carrying saves on to the next holder may be turned on (from `from`), never off again.

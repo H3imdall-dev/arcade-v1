@@ -80,7 +80,14 @@ Unknown fields are ignored.
 
 - 1 to 32 characters: lowercase `a-z`, digits `0-9` and `-`, not starting with `-`.
 - The **first valid deploy** of a tag owns it. A later deploy of the same tag is ignored while the first is live.
-- A tag is released again when its game lapses (section 3).
+- **A game's name is held the same way** (from Dogecoin block 6,520,880, the listings-files height; regtest 120).
+  Names are compared with capitals ignored, spaces cut off both ends and runs of spaces read as one. A deploy whose
+  name a live game holds (the name in force, or one set to come) counts for nothing, and its tag stays free; an
+  `update` to a name another live game holds skips the name (the rest still counts). Before the height names aren't
+  checked, so games deployed before it may share one.
+- A game holds its tag and name for as long as it's live: when it lapses (section 3), both are released. A built game
+  never lapses, and a closed one still holds both.
+- Look-alike names (`Sh1ba Cards`) aren't caught: a game should show its tag and deploy id too.
 
 ### 1.5 Units
 
@@ -202,7 +209,7 @@ Claims a tag and launches the game with its series 1. Signed by the creator, who
 
 **A deploy counts only if:**
 
-- the tag is free (never deployed, or its game lapsed);
+- the tag is free (never deployed, or its game lapsed), and no live game holds its `name` (section 1.4);
 - it has a `name`;
 - series 1 has **at least 10 items** that pass section 2. Entries that fail are left out; if fewer than 10 are left,
   the whole deploy is ignored and the tag stays free;
@@ -210,7 +217,7 @@ Claims a tag and launches the game with its series 1. Signed by the creator, who
 
 **The 6-month rule.** A game lapses if nothing has been **built** on it within 262,800 blocks (about 6 months) of its
 deploy. Built means at least one player action on an item of a **real** series: an opening, a sale or a mint. A
-lapsed game is ignored from that block on, for good, and its tag is free for a new deploy. A test deploy starts the
+lapsed game is ignored from that block on, for good, and its tag and name are free for a new deploy. A test deploy starts the
 same clock. Testing doesn't stop the clock; going live does.
 
 ### Example: DogeCraft's deploy (a test series 1 of 10 crates)
@@ -613,7 +620,7 @@ Changes settings **from a block on**. Saves and listings made before it keep the
 - While the game has only **test** series (or none), `fee_bps` and `fee_min` may go up as well as down (`fee_bps` at
   most 5000), so the real fee can be set when the game goes live. Once its first **real** series is in, they may only
   go **down**; a higher value is ignored.
-- `pay_to`, `saves.max` and `name` may change (a name to 1 to 64 characters: it can't be emptied).
+- `pay_to`, `saves.max` and `name` may change (a name to 1 to 64 characters: it can't be emptied, nor take a name another live game holds, section 1.4).
 - `"saves": {"carry": true}` turns carry on, from `from` (section 8.4); it can't be turned off. `saves.on`,
   `saves.from` and `saves.slots` can't change, and a game without saves can't gain them by update in v1.
 - A game's history keeps the settings in effect and every later change already scheduled, **at most 64**. Older ones
