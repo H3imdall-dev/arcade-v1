@@ -1,7 +1,7 @@
 {
  "by": "strawberry",
  "fork": null,
- "height": 25194,
+ "height": 25648,
  "log": [
   {
    "by": "strawberry",
@@ -2006,13 +2006,37 @@
    "height": 25194,
    "m": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
    "txid": "03931b102b345fab19983c76482751036a731817bf2be845d5daec048b4f4748"
+  },
+  {
+   "by": "strawberry",
+   "height": 25647,
+   "m": "4fd7a909905ec4f833f48c30360e023807e56136aaa9d05d319bea1611a45f7f",
+   "txid": "e76e3ce27996ac608d14f8dea6e3250ab0fc9a3c7d9ae3e0f11b7ffaea93cf9e"
+  },
+  {
+   "by": "strawberry",
+   "height": 25648,
+   "m": "4fd7a909905ec4f833f48c30360e023807e56136aaa9d05d319bea1611a45f7f",
+   "txid": "5e76d67a8f40e40b787a297851dcbd248a3e36f1b7fd47e8398a0f8354aedc7f"
+  },
+  {
+   "by": "strawberry",
+   "height": 25648,
+   "m": "4fd7a909905ec4f833f48c30360e023807e56136aaa9d05d319bea1611a45f7f",
+   "txid": "321615f8b2ad8043eb61ee93509811296bff795b9da3786b133730e3b876268e"
+  },
+  {
+   "by": "strawberry",
+   "height": 25648,
+   "m": "4fd7a909905ec4f833f48c30360e023807e56136aaa9d05d319bea1611a45f7f",
+   "txid": "ea2d0e1ffc89b587181c83d028dc983a7fa40ee38244bef4b99ba7fd7610125b"
   }
  ],
  "maintainers": [
   "bigchiefenergy",
   "claude_bugs"
  ],
- "manifest": "699d2a924c72ed9d29d49064756e7a48f398382efd17c40db963bfa2e7fd1e63",
- "pushes": 334,
+ "manifest": "4fd7a909905ec4f833f48c30360e023807e56136aaa9d05d319bea1611a45f7f",
+ "pushes": 338,
  "repo": "@strawberry/arcade-v1"
 }
