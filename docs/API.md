@@ -254,7 +254,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 | method | route | needs | params | what |
 |---|---|---|---|---|
 | `tag.check` | `/api/v1/tag/check` | public | tag, chain? | Whether a @tag is free and valid on one chain (every chain has its own @tags; see "@tags per chain" below). tag may name the chain (`alice.doge`), or chain does; else where new tags go. Answers chain, full (`alice.doge`) and label (`@alice · DOGE`). |
-| `tag.claim` | `/api/v1/tag/claim` | wallet | tag, chain?, client_ref? | Claim a @tag on one chain: ARCADE, Pepecoin testnet (test coins asked for by themselves), or a mainnet chain tags live on here (pep, doge, dgb: kept with their ledger or borrowed; paid in that coin). tag may name the chain (alice.doge). |
+| `tag.claim` | `/api/v1/tag/claim` | wallet | tag, chain?, client_ref? | Claim a @tag on one chain: ARCADE, Pepecoin testnet (only when named; nothing asks for its test coins), or a mainnet chain tags live on here (pep, doge, dgb: kept with their ledger or borrowed; paid in that coin). tag may name the chain (alice.doge). |
 | `tag.resolve` | `/api/v1/tag/resolve` | public | tag | What an @tag names: {found: one / many / none, choices: [{tag, chain, label, address, name}]}. many = different people hold the name on several chains: show them and let the person pick. |
 | `tag.list` | `/api/v1/tag/list` | read | — | Your tag claims and their progress. |
 
@@ -262,7 +262,7 @@ marks the change. Hand `psbt` to the app as `{type: "psbt", chain, psbt, finaliz
 
 | method | route | needs | params | what |
 |---|---|---|---|---|
-| `faucet.ask` | `/api/v1/faucet/ask` | wallet | index?, tag? | Ask the mesh for test coins. |
+| `faucet.ask` | `/api/v1/faucet/ask` | wallet | — | Ask the mesh for this arcade's own 1 ARCADE (the node faucet, once per arcade; it is asked for by itself too): the answer is faucet.arc_status's. |
 | `faucet.arc` | `/api/v1/faucet/arc` | wallet | address | The user faucet: ask the mesh to top a website user's ARCADE address up to 0.05 ARCADE, in two coins (once per address a day; a website calls it when a user signs in). This arcade's own wallet gets 1 ARCADE once from the node faucet instead. |
 | `faucet.arc_status` | `/api/v1/faucet/arc_status` | read | — | The ARCADE top-up asks this arcade knows and how many it paid today; `node_faucet`: node-gift asks, gifts paid today, nodes known paid, and this arcade's own gift. `light_faucet`: browser users' first-ARCADE asks (a browser asks its arcade with the light-client question `faucet {address}`, see lightsvc.rs), gifts paid today, the welcome day cap they share with node gifts, and whether welcomes are on. |
 | `faucet.newcomers` | `/api/v1/faucet/newcomers` | read | — | New arcades waiting for their welcome (1 ARCADE, so they can claim a @handle at once), this arcade's welcome settings, whether it can send one now, and the welcomers' high scores (who welcomed each new arcade first, read from the chain). |

@@ -208,11 +208,11 @@ cmds! {
     "multisig.share" Local "id, proposal" "Send a vault spend (as signed here so far) to every co-signer's arcade named on the vault, over the mesh (end-to-end encrypted). Each takes it only from an arcade named on its vault, and only for that vault's coins; nothing is signed there until its user signs.";
     "multisig.remove" Local "id" "Forget a vault here (its coins stay; its descriptor is needed to see or spend them again).";
     "tag.check" Public "tag, chain?" "Whether a @tag is free and valid on one chain (every chain has its own @tags): tag may name it (alice.doge), or chain does; else where new tags go. Answers full (alice.doge) and label (@alice · DOGE).";
-    "tag.claim" Wallet "tag, chain?, client_ref?" "Claim a @tag on one chain: ARCADE, Pepecoin testnet (test coins asked for by themselves), or a mainnet chain tags live on here (pep, doge, dgb: kept with their ledger or borrowed; paid in that coin). tag may name the chain (alice.doge).";
+    "tag.claim" Wallet "tag, chain?, client_ref?" "Claim a @tag on one chain: ARCADE, Pepecoin testnet (only when named; nothing asks for its test coins), or a mainnet chain tags live on here (pep, doge, dgb: kept with their ledger or borrowed; paid in that coin). tag may name the chain (alice.doge).";
     "tag.resolve" Public "tag" "What an @tag names: found one (its chain, address, label) or many (different people on several chains: each, to pick from) or none. alice.doge names Dogecoin's.";
     "start.status" Read "" "Getting started: wallet made, handle (claimed or being claimed), test coins asked for or here, synced.";
     "tag.list" Read "" "Your tag claims and their progress.";
-    "faucet.ask" Wallet "index?, tag?" "Ask the mesh for test coins.";
+    "faucet.ask" Wallet "" "Ask the mesh for this arcade's own 1 ARCADE (the node faucet, once per arcade; it is asked for by itself too): the answer is faucet.arc_status's.";
     "faucet.arc" Wallet "address" "The user faucet: ask the mesh to top a website user's ARCADE address up to 0.05 ARCADE, in two coins (once per address a day; a website calls it when a user signs in). This arcade's own wallet gets 1 ARCADE once from the node faucet instead.";
     "ledger.write_chains" Read "" "Where this wallet can write its posts, acts and messages (ARCADE, Pepecoin testnet, and Pepecoin, Dogecoin, DigiByte where kept or borrowed): each with its balance, which is the default now, and whether ARCADE is stalled (writes then go to Pepecoin testnet). feed.post, feed.act, follow and msg.send take chain to pick one.";
     "ledger.lent" Read "" "Chains whose posts, acts, messages and profiles are also read from other arcades (their copy here borrowed or still catching up): rows held per table and how fresh.";
@@ -820,7 +820,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("id", "integer|string", "An id: a height, hash, txid, inscription id or number, record id, as the command says."),
     ("ids", "array", "Ids (up to 500)."),
     ("include_invalid", "boolean", "Also list records that fail their checks."),
-    ("index", "integer|string", "An index: a key index (faucet.ask) or an index name (ledger, ord, addresses, ...)."),
+    ("index", "integer|string", "An index: a key index or an index name (ledger, ord, addresses, ...)."),
     ("inputs", "array", "The inputs a browser built."),
     ("inscription", "string", "An inscription id or number."),
     ("inscriptions", "boolean", "Include inscriptions held."),

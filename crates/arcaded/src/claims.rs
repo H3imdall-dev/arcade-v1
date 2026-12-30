@@ -53,12 +53,10 @@ fn coin_chain_coins(node: &Node, p: &'static ChainParams, script: &[u8]) -> Vec<
 
 /// A chain asked for by key (none: the home chain), if claims can be made on it.
 /// Where a new @tag is claimed when no chain is named (docs/HOMECHAIN.md phase 3): the ARCADE chain when it runs
-/// here (installed or borrowed), else the ledger home.
+/// here or is waited for: a claim made while ARCADE can't be reached, or is stalled, waits for it and is never made on
+/// Pepecoin testnet instead (that chain is still there by name). Without an ARCADE chain defined, the coin chain here.
 pub fn claim_home(node: &Node) -> &'static ChainParams {
-    // ARCADE stalled (or its copy still syncing with no borrowed copy standing in): claimed on Pepecoin testnet, a
-    // handle as good on either chain.
-    // Not reached yet (a fresh install): ARCADE all the same; the claim waits for it (step 3 of no home chain).
-    crate::arcsvc::usable_chain().filter(|_| !crate::arcsvc::stalled()).or_else(crate::arcsvc::waiting_first).unwrap_or(node.params)
+    crate::arcsvc::defined().unwrap_or(node.params)
 }
 
 pub fn chain_for(node: &Node, key: Option<&str>) -> Result<&'static ChainParams, String> {
@@ -455,8 +453,7 @@ fn advance_one(node: &Node, mut c: Claim) -> Result<Claim, String> {
                     node.app.event("tag", &format!("claim for @{} sent in {}", c.tag, tx.txid)).ok();
                 }
                 Err(e) => {
-                    // Test coins: asked for by themselves, and again while none came.
-                    crate::faucet::ask_if_needed(node, &key.address, &c.tag)?;
+                    // A claim asked for on Pepecoin testnet by name: nobody gives its test coins away.
                     set(&mut c, ClaimStatus::Funding, &format!("waiting for test coins to {} ({e})", key.address));
                 }
             }
@@ -592,30 +589,6 @@ fn mesh_owner(node: &Node, tag: &str) -> Option<String> {
     v["_mesh"].is_object().then(|| v["home_address"].as_str().map(String::from)).flatten()
 }
 
-/// A wallet with no @handle and no claim yet keeps asking for test coins while it has none
-/// (an ask made when no arcade could pay is asked again after 15 minutes).
-fn ask_for_first_handle(node: &Node) {
-    let p = node.params;
-    if !node.app.has_wallet().unwrap_or(false) {
-        return;
-    }
-    // Only while handles are claimed on Pepecoin testnet (ARCADE stalled): a new wallet's handle goes on ARCADE, paid by
-    // ARCADE's own faucet (step 3 of no home chain, 2026-11-21: a fresh install still asked for PEPtest here).
-    if claim_home(node).chain_no != p.chain_no {
-        return;
-    }
-    if node.app.tag_keys(p.chain_no).unwrap_or_default().iter().any(|k| k.tag.is_some())
-        || node.app.claims().unwrap_or_default().iter().any(|c| c.chain == p.chain_no && c.status != ClaimStatus::Failed)
-    {
-        return;
-    }
-    let Ok((key, _)) = node.app.tag_key(p, 0) else { return };
-    let script = arcade_wallet::keys::p2pkh_script_for(&arcade_wallet::secp256k1::PublicKey::from_slice(&hex::decode(&key.pubkey).unwrap()).unwrap());
-    if coins(node, &script).is_empty() {
-        let _ = crate::faucet::ask_if_needed(node, &key.address, "");
-    }
-}
-
 /// Tag slots a restored wallet's @handle is looked for in (one handle per wallet since
 /// 2026-11-10; a wallet from before may hold it in a later slot).
 const RESTORE_SLOTS: u32 = 5;
@@ -709,7 +682,6 @@ fn tag_by_mesh(node: &Node, address: &str) -> Option<String> {
 /// Called after each sync round.
 pub fn advance_all(node: &Node) {
     find_own_tag(node, false);
-    ask_for_first_handle(node);
     for c in node.app.claims().unwrap_or_default() {
         if !matches!(c.status, ClaimStatus::Confirmed | ClaimStatus::Failed) {
             let _ = advance_one(node, c);
@@ -896,15 +868,16 @@ pub fn start_status(node: &Node) -> serde_json::Value {
         let borrowed = crate::arcsvc::borrowed(p);
         let tip = if borrowed { crate::borrow::tip(node, p.key) } else { node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height) };
         let waiting = crate::arcsvc::first_reach_pending(p);
+        // No new block here for a while (the chain itself, or this copy still catching up): the coin and the claim wait.
+        let stalled = !waiting && crate::arcsvc::stalled();
         return json!({
-            "wallet": true, "tag": tag, "address": key.address, "balance": balance, "arrived": arrived, "waiting_for_chain": waiting,
+            "wallet": true, "tag": tag, "address": key.address, "balance": balance, "arrived": arrived, "waiting_for_chain": waiting, "stalled": stalled,
             "chain": chain,
             "claim": claim.map(|c| json!({"tag": c.tag, "status": format!("{:?}", c.status).to_lowercase(), "note": c.note})),
             "faucet": crate::arcfaucet::of_address(&key.address),
             "synced": !waiting && (borrowed || crate::arcsvc::lends().is_some()), "borrowed": borrowed, "height": tip, "best": tip,
         });
     }
-    let ask = crate::faucet::last_ask(node, &key.address);
     let best = {
         let ours = node.chain.best_header(p.chain_no).ok().flatten().and_then(|h| node.chain.header(p.chain_no, &h).ok().flatten()).map(|r| r.height as u64).unwrap_or(0);
         let mesh = node.mesh_tips.lock().unwrap().values().map(|t| t.height).max().unwrap_or(0);
@@ -915,10 +888,7 @@ pub fn start_status(node: &Node) -> serde_json::Value {
         "wallet": true, "tag": tag, "address": key.address, "balance": balance, "arrived": arrived,
         "chain": chain,
         "claim": claim.map(|c| json!({"tag": c.tag, "status": format!("{:?}", c.status).to_lowercase(), "note": c.note})),
-        "faucet": ask.map(|(s, at)| {
-            let paid = node.app.faucet_requests().unwrap_or_default().into_iter().filter(|f| f.address == key.address && f.txid.is_some()).max_by_key(|f| f.created);
-            json!({"status": format!("{s:?}").to_lowercase(), "at": at, "txid": paid.as_ref().and_then(|f| f.txid.clone()), "by": paid.and_then(|f| f.paid_by)})
-        }),
+        "faucet": null,
         "synced": node.sync_state.lock().unwrap().starts_with("synced"),
         // How far this arcade has read the chain (a fresh install catches up first; a coin
         // paid in a recent block shows only once it gets there).

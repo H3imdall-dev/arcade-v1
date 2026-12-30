@@ -44,6 +44,13 @@ const step2 = async (st) => {
   assert(s.done && !s.all.includes("The coin is asked for"), "after a restart, before the chain is reached again");
   s = await step2({ ...st, arrived: true, claim: claim("sent") });
   assert(s.done && s.all.includes("used to publish your @handle"));
+  // ARCADE stalled: it says the coin and the claim wait, and names no other chain's coin.
+  s = await step2({ ...st, stalled: true, claim: claim("funding") });
+  assert(!s.done && s.title === "Waiting for 0.01 ARCADEtest" && s.all.includes("No new block of the ARCADE testnet chain") && s.all.includes("@zucchini: on hold until"), s.all);
+  s = await step2({ ...st, stalled: true, arrived: true, claim: claim("sent") });
+  assert(s.done && s.all.includes("on hold until") && !s.all.includes("No new block"), s.all);
+  s = await step2({ ...st, claim: claim("funding") });
+  assert(!s.all.includes("on hold"), "it moves again");
   // An older arcade that doesn't say `arrived`: as before.
   s = await step2({ ...st, arrived: undefined, claim: claim("funding") });
   assert(!s.done && s.all.includes("waiting for the test coin"));

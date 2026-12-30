@@ -232,26 +232,15 @@ pub fn create_wallet(node: &Node, phrase: Option<&str>, paths: Option<arcade_app
               "paths": scheme.id(), "paths_note": crate::pathsvc::other_wallets_note(scheme), "detected": detected}))
 }
 
-/// What follows a new or restored wallet, off the caller's clock: its @handle found on chain (restored), else test
-/// coins for the first handle, and this arcade's ARCADE from the node faucet.
+/// What follows a new or restored wallet, off the caller's clock: its @handle found on chain (restored), and this
+/// arcade's ARCADE from the node faucet.
 fn after_create(node: &Node, restored: bool) {
-    let p = node.params;
     // A restored wallet's @handle, found on chain right away (else after a later sync round).
-    let tag = if restored { crate::claims::find_own_tag(node, true) } else { None };
-    // Test coins for the first handle come by themselves: asked for now, so they are
-    // usually here by the time a handle is picked (a restored wallet may have some).
-    // On ARCADE as the home chain (crate::claims::claim_home) the node faucet's ARCADE pays the claim instead.
-    // Only while handles are claimed on Pepecoin testnet (ARCADE stalled): a fresh install still reaching ARCADE waits for
-    // ARCADE's own faucet instead (step 3 of no home chain).
-    if tag.is_none() && crate::claims::claim_home(node).chain_no == node.params.chain_no {
-        if let Ok((k, _)) = node.app.tag_key(p, 0) {
-            let script = arcade_wallet::keys::p2pkh_script_for(&arcade_wallet::secp256k1::PublicKey::from_slice(&hex::decode(&k.pubkey).unwrap()).unwrap());
-            if crate::claims::coins(node, &script).is_empty() {
-                let _ = crate::faucet::ask_if_needed(node, &k.address, "");
-            }
-        }
+    if restored {
+        crate::claims::find_own_tag(node, true);
     }
-    // And this arcade's 1 ARCADE from the node faucet (crate::arcfaucet), asked now rather than at the next round.
+    // This arcade's 1 ARCADE from the node faucet (crate::arcfaucet), which pays for a first handle: asked now rather than
+    // at the next round.
     crate::arcfaucet::node_gift_ask(node);
     // An account on the standard path scheme proves its addresses on every coin as soon as it can pay for it (the
     // wallet proofs thread tries again every 10 minutes): payments to its @tag in other coins go there.
@@ -1252,8 +1241,9 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "tag.list" => Ok(json!(node.app.claims().map_err(|e| e.to_string())?)),
         "start.status" => Ok(crate::claims::start_status(node)),
         "faucet.ask" => {
-            let (k, _) = node.app.tag_key(p, s("index").and_then(|i| i.parse().ok()).unwrap_or(0)).map_err(|e| e.to_string())?;
-            Ok(json!(crate::faucet::ask(node, &k.address, &s("tag").unwrap_or_default())?))
+            // (Once the mesh's test PEP, for a handle on Pepecoin testnet: handles are claimed on ARCADE now.)
+            crate::arcfaucet::node_gift_ask(node);
+            Ok(crate::arcfaucet::status(node))
         }
         "faucet.arc" => {
             // A website signs a user in and names their ARCADE address; without one, this wallet's.

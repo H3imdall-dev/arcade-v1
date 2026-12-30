@@ -100,8 +100,8 @@ Each phase ships as a release, and each has a pass test like §15.2's.
 ### 3. Writes go to ARCADE: the switch
 
 **Step 1 built (2026-11-16): new @handles on ARCADE.**
-- **Where claims go:** with no chain named, `tag.claim` and `tag.check` use ARCADE when it runs here
-  (`claims::claim_home`). Asking for Pepecoin testnet by name still works.
+- **Where claims go:** with no chain named, `tag.claim` and `tag.check` use ARCADE (`claims::claim_home`; since
+  2026-12-30 also while it is stalled or not reached yet, phase 4). Asking for Pepecoin testnet by name still works.
 - **Funding:** a claim waiting for coins asks the ARCADE faucet (#175) for its address.
 - **The start screen:** `start.status` follows the claim's chain (ARCADE balance, faucet state and heights, a `chain`
   field), so the screen says "Waiting for 0.01 ARCADE".
@@ -135,7 +135,15 @@ Each phase ships as a release, and each has a pass test like §15.2's.
 - **New arcades don't install Pepecoin testnet.** They borrow it (on by default) from the arcades that keep it whole:
   the GX10, the JB20B, and anyone else.
 - **Existing installs keep their copy,** and can remove it in Chains & Coins like any coin.
-- **The testnet miner and the welcome faucet run only where Pepecoin testnet is installed whole.**
+- **The testnet miner runs only where Pepecoin testnet is installed whole.**
+- **The test-PEP welcome is gone** (2026-12-30, issue 254; Martin: only the test PEP welcome goes). No arcade asks for
+  test PEP, pays it, or passes such asks (`wl` frames) on. ARCADE's own faucet (`af`) is unchanged: it pays a new
+  arcade's first coin.
+  - **A new @handle is claimed on ARCADE, always** (`claims::claim_home`). While ARCADE can't be reached or is stalled,
+    the claim waits for it and goes on by itself; it is never made on Pepecoin testnet instead. The start card says so.
+  - **By name it still works:** `tag.claim` with `chain: peptest` claims there, with test PEP the wallet already has.
+  - **Posts, follows and messages** still fall back to Pepecoin testnet while ARCADE is stalled (`write_home`). The queue
+    that replaces this is the next step of issue 254.
 - **PEP keeps working through borrowing:** sends, inscriptions, the Doginals and ord views, and apps inscribed on
   Pepecoin testnet.
 - **Pass:** a fresh arcade with no Pepecoin testnet sends test PEP, opens an app inscribed on Pepecoin testnet, and

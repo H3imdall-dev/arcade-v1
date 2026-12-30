@@ -17,7 +17,8 @@ pub const META: &str = "app.v1.meta"; // name -> value
 pub const SECRETS: &str = "app.v1.secrets"; // name -> nonce(24) | ciphertext
 pub const TAG_KEYS: &str = "app.v1.tag_keys"; // chain u16 | index u32 -> TagKey
 pub const CLAIMS: &str = "app.v1.claims"; // id -> Claim
-pub const FAUCET: &str = "app.v1.faucet"; // id -> FaucetRequest
+/// The asks for test PEP made before 2026-12-30 (no longer made or read): the table stays defined so older stores open.
+pub const FAUCET: &str = "app.v1.faucet";
 pub const PEERS: &str = "app.v1.peers"; // node id -> Peer
 pub const EVENTS: &str = "app.v1.events"; // time u64 | seq u32 -> Event
 /// Messaging (version 2): opened and sent messages (sealed), contacts, mutes, chunk parts, groups.
@@ -100,25 +101,6 @@ pub struct Claim {
     pub note: String,
     pub created: u64,
     pub updated: u64,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum FaucetStatus {
-    Asked,
-    Paid,
-    Closed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FaucetRequest {
-    pub id: String,
-    pub chain: u16,
-    pub address: String,
-    pub status: FaucetStatus,
-    pub paid_by: Option<String>,
-    pub txid: Option<String>,
-    pub created: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -732,15 +714,6 @@ impl AppDb {
 
     pub fn claims(&self) -> Result<Vec<Claim>> {
         self.store.read(|r| r.scan_prefix(CLAIMS, b""))?.into_iter().map(|(_, v)| dec(CLAIMS, &v)).collect()
-    }
-
-    pub fn put_faucet(&self, f: &FaucetRequest) -> Result<()> {
-        self.store.write(|w| w.put(FAUCET, f.id.as_bytes(), &enc(f)))?;
-        Ok(())
-    }
-
-    pub fn faucet_requests(&self) -> Result<Vec<FaucetRequest>> {
-        self.store.read(|r| r.scan_prefix(FAUCET, b""))?.into_iter().map(|(_, v)| dec(FAUCET, &v)).collect()
     }
 
     pub fn put_peer(&self, p: &Peer) -> Result<()> {

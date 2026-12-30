@@ -17,8 +17,8 @@
 //! received more than top-ups, within the payer's own browser-gift cap (LIGHT_DAILY_CAP unless set, LIGHT_PER_ASKER of
 //! them for one asking arcade; node gifts have their own cap). Enough for an @handle claim and a profile with its picture.
 //!
-//! Mesh frame `t:"af"`, a kind of its own (not the welcome protocol's `wl`, which old arcades
-//! answer with test PEP). Records are Ed25519-signed by the arcade's node key `a`, as `wl`'s:
+//! Mesh frame `t:"af"`, a kind of its own (not `wl`, the asks for test PEP arcades made
+//! before V1.0, which nothing answers any more). Records are Ed25519-signed by the arcade's node key `a`, as `wl`'s:
 //!   ask  {a, addr, at, k:"ask"}               top `addr` up to TARGET, please (one per address a day)
 //!   node {a, addr, at, k:"node"}              node `a` asks NODE_GIFT for its wallet's `addr`, once
 //!   light {a, addr, at, k:"light"}            arcade `a` asks LIGHT_GIFT for a browser user's `addr`, once
@@ -150,12 +150,6 @@ fn frame(rec: Value) -> Value {
 pub fn ask(node: &Node, addr: &str) -> Result<Value, String> {
     let addr = addr.trim();
     let now = arcade_app::now();
-    // ARCADE stalled: the user's writes go to Pepecoin testnet meanwhile, so the same key's address there gets test PEP.
-    if crate::arcsvc::stalled() {
-        if let Some(pep) = crate::hometag::address_on(node.params, addr) {
-            let _ = crate::faucet::ask_if_needed(node, &pep, "");
-        }
-    }
     // Without the chain here the address is checked by its form only (the payer checks again).
     let p = crate::arcsvc::defined().ok_or("this arcade doesn't know the ARCADE chain")?;
     script_of(p, addr)?;
@@ -283,13 +277,6 @@ pub fn node_gift_ask(node: &Node) {
     if !node.app.has_wallet().unwrap_or(false) || node.links.lock().unwrap().is_empty() {
         state().lock().unwrap().node_asked = 0;
         return;
-    }
-    // ARCADE stalled (or this copy still syncing): writes go to Pepecoin testnet, so test PEP pays for them meanwhile
-    // (the welcome faucet, once per address while needed).
-    if crate::arcsvc::stalled() {
-        if let Ok((k, _)) = node.app.tag_key(node.params, 0) {
-            let _ = crate::faucet::ask_if_needed(node, &k.address, "");
-        }
     }
     let Some(p) = crate::arcsvc::defined() else { return };
     let Ok((k, _)) = node.app.tag_key(p, 0) else { return };
@@ -428,13 +415,16 @@ fn records_going_round_the_mesh_come_to_rest() {
     assert!(n < 500, "{n} frames");
 }
 
+/// The most bytes a record may have (a real one is under 500): records are signed, but node keys cost nothing to make.
+const ASK_BYTES: usize = 1024;
+
 /// An `af` frame arrived: keep asks and payment notices; pass each new one on once.
 pub fn on_frame(node: &Node, head: &Value) {
     let now = arcade_app::now();
     let Some(recs) = head["recs"].as_array() else { return };
     for r in recs {
         // (Kept and passed on whole, as signed: a real one is under 500 bytes.)
-        if r.to_string().len() > crate::faucet::ASK_BYTES || !arcade_mesh::welcome::verify(r) {
+        if r.to_string().len() > ASK_BYTES || !arcade_mesh::welcome::verify(r) {
             continue;
         }
         let (Some(addr), Some(at)) = (r["addr"].as_str(), r["at"].as_u64()) else { continue };

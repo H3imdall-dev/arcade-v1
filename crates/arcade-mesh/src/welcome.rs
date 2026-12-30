@@ -1,15 +1,10 @@
-//! The "welcome" protocol (t:"wl"): how a new arcade asks the mesh for test coins.
-//! Records are Ed25519-signed by the arcade's node key `a` over canonical JSON of the
-//! record without `sig` (welcome.py). Kinds: ask {addr, tag}, sent {ask, txid, tag},
-//! closed {block, height, txids}.
+//! Signed faucet records: Ed25519-signed by the arcade's node key `a` over canonical JSON of the
+//! record without `sig` (welcome.py). The ARCADE faucet's asks and payment notices (`t:"af"`) are signed so.
+//! The "welcome" protocol they come from (`t:"wl"`: asks for test PEP) isn't spoken any more.
 
 use crate::canon::{sign_json, verify_json};
 use ed25519_dalek::SigningKey;
-use serde_json::{json, Value};
-
-pub const AMOUNT_COINS: u64 = 1; // 1 test PEP per ask
-pub const ASK_DAYS: u64 = 14;
-pub const SKEW_SECS: u64 = 600;
+use serde_json::Value;
 
 /// Signed: the canonical record without its sig.
 const STRIP: &[&str] = &["sig"];
@@ -24,21 +19,10 @@ pub fn verify(rec: &Value) -> bool {
     verify_json(rec, STRIP, "a", b"")
 }
 
-/// Our ask: one per arcade, for `addr` (a Pepecoin testnet address), with the tag we want.
-pub fn ask(key: &SigningKey, addr: &str, tag: &str, now: u64) -> Value {
-    sign(
-        json!({"a": hex::encode(key.verifying_key().to_bytes()), "addr": addr, "at": now, "k": "ask", "tag": tag}),
-        key,
-    )
-}
-
-pub fn frame(recs: Vec<Value>) -> crate::link::Frame {
-    crate::link::Frame::new(json!({"t": "wl", "recs": recs}))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// Golden vectors captured from the code before sign/verify moved to canon::sign_json:
     /// the signed bytes and signatures must stay byte-for-byte the same.
@@ -50,7 +34,8 @@ mod tests {
         let s = sign(rec, &k);
         assert_eq!(s["sig"], "691497565707886e2d0ad03b4ed442a5ccfb5104a0c87f67fb30f22eadb853cc1bd844f4774664137d4a93e00f197e1da41eaeb92bbdec721a806e7ea8026408");
         assert!(verify(&s));
-        assert_eq!(ask(&k, "nYW2BPLENpu2nGa7WCExvzxD3hQYueULFa", "bob", 1_793_281_039)["sig"], "10c7cc1ce1dca45645c9b393880e5e4d9be5226f17d5352f1a760832039381d4604fe2e2cb14f452f8e005429cf91f981638f0e24b2db96bdbf3c366023f3605");
+        let ask = json!({"a": hex::encode(k.verifying_key().to_bytes()), "addr": "nYW2BPLENpu2nGa7WCExvzxD3hQYueULFa", "at": 1_793_281_039u64, "k": "ask", "tag": "bob"});
+        assert_eq!(sign(ask, &k)["sig"], "10c7cc1ce1dca45645c9b393880e5e4d9be5226f17d5352f1a760832039381d4604fe2e2cb14f452f8e005429cf91f981638f0e24b2db96bdbf3c366023f3605");
     }
 
     /// A real ask seen on the live mesh, 2026-11-07: proves our canonical JSON matches.
@@ -61,11 +46,5 @@ mod tests {
         let mut bad = rec.clone();
         bad["tag"] = json!("someoneelse");
         assert!(!verify(&bad));
-    }
-
-    #[test]
-    fn our_ask_verifies() {
-        let k = SigningKey::from_bytes(&[9; 32]);
-        assert!(verify(&ask(&k, "nYW2BPLENpu2nGa7WCExvzxD3hQYueULFa", "martin", 1794083702)));
     }
 }

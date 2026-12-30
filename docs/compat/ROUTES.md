@@ -7,7 +7,7 @@ outside). A live old arcade lists them itself at `GET /api/v1/routes`.
 V1.0 today:
 - **HTTP** (127.0.0.1 only): `GET /content/<id>`, `GET /inscription/<id>`.
 - **Local API** (unix socket): `arcade` and the desktop app use it, for status, wallet, tags, faucet, mempool, mining, ledger, profile, ord, names, maps, tokens, the explorer and chains.
-- **Mesh**: HELLO/AUTH, ping/pong, addrs, wl, ix tip (received only), cr offer/q/a/tx, and the V1.0-only bk, pp, sz and sh.
+- **Mesh**: HELLO/AUTH, ping/pong, addrs, ix tip (received only), cr offer/q/a/tx, and the V1.0-only bk, pp, sz and sh.
 
 Legend: **have** = V1.0 does it (maybe under another name), **part** = some of it, **missing**.
 
@@ -31,7 +31,7 @@ Legend: **have** = V1.0 does it (maybe under another name), **part** = some of i
 | cb hi/sq/g/gb | Core datadir copies (direct links) | missing |
 | kc | known collections | missing |
 | iw | imported wallets per account | missing |
-| wl | welcome records (test coins) | have |
+| wl | welcome records (test coins) | gone from arcaded (2026-12-30): ARCADE's own faucet (`af`) pays for a first @handle |
 | fr | operator fruit-name handout | missing |
 | op me | who runs this arcade (tag, name, version, hosts, sites) | missing |
 | lm | shared LLM service | gone from arcaded (2026-11-16): the Models app's helper (arcade-models) uses the general `sv` service frames (svcmesh.rs, docs/SVC.md) |

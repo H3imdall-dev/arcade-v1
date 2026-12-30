@@ -26,9 +26,9 @@ const HELP: &str = "arcade — Arcade V1.0
   arcade wallet phrase           show the recovery phrase
   arcade wallet keys             tag keys, addresses, balances
   arcade tag check <tag>         is @tag free?
-  arcade tag claim <tag>         claim @tag (asks the mesh for test coins if needed)
+  arcade tag claim <tag>         claim @tag on ARCADE (its first coin is asked for by itself)
   arcade tag list                your claims and their status
-  arcade faucet                  ask the mesh for test coins
+  arcade faucet                  ask the mesh for this arcade's 1 ARCADE
   arcade faucet arc <address>    top a website user's ARCADE address up to 0.05 (once a day)
   arcade faucet arc status       ARCADE top-ups and node-faucet gifts: asks and what this arcade paid
   arcade events                  recent activity

@@ -215,7 +215,7 @@ fn outbox_keeps_within_its_room() {
 fn outbox_goes_out_in_turns() {
     let mut o = Outbox::default();
     for n in 0..100 {
-        o.push(serde_json::json!({"t": "wl", "n": n, "pad": "x".repeat(1000)}));
+        o.push(serde_json::json!({"t": "af", "n": n, "pad": "x".repeat(1000)}));
     }
     let (a, next) = o.since_budget(0, 10_000);
     assert!(a.len() >= 1 && a.len() < 100, "a turn is bounded: {}", a.len());
@@ -234,9 +234,9 @@ fn outbox_goes_out_in_turns() {
 fn outbox_keeps_out_frames_too_big_to_send() {
     let mut o = Outbox::default();
     // Small as received, but about 130 KB as sent (every non-ASCII character escaped).
-    assert!(!o.push(serde_json::json!({"t": "wl", "recs": ["\u{e9}".repeat(22_000)]})));
+    assert!(!o.push(serde_json::json!({"t": "af", "recs": ["\u{e9}".repeat(22_000)]})));
     assert!(o.is_empty());
-    assert!(o.push(serde_json::json!({"t": "wl", "recs": ["\u{e9}".repeat(100)]})));
+    assert!(o.push(serde_json::json!({"t": "af", "recs": ["\u{e9}".repeat(100)]})));
     assert_eq!(o.since(0).0.len(), 1);
 }
 
@@ -283,8 +283,6 @@ pub struct Node {
     /// chain with several local arcades; --home-mode shared).
     pub home_mode: String,
     pub home_share_note: Mutex<String>,
-    /// Welcome asks seen on the mesh: asker arcade id -> latest ask record.
-    pub asks: Mutex<BTreeMap<String, Value>>,
     /// Blocks we mined, waiting to be sent to coin peers.
     pub block_outbox: Mutex<Vec<Vec<u8>>>,
     pub miner: crate::miner::MinerState,
@@ -313,19 +311,13 @@ pub struct Node {
     pub me: std::sync::OnceLock<std::sync::Weak<Node>>,
     /// Coins spent by our own transactions that are not in a block yet.
     pub pending_spent: Mutex<std::collections::HashSet<arcade_chain::OutPoint>>,
-    /// Asker ids that are paid: a `closed` record, a `sent` record whose payment was found (in
-    /// the pool or a block), or an ask this arcade paid itself.
-    pub asks_done: Mutex<std::collections::BTreeSet<String>>,
-    /// Payment notices not yet backed by a payment seen here: asker id -> (txid, the notice's
-    /// time). Each keeps its ask closed for a while only (crate::faucet).
-    pub asks_sent: Mutex<BTreeMap<String, Vec<(String, u64)>>>,
 }
 
 
 impl Node {
     /// The ledger's home chain (docs/HOMECHAIN.md): where @tags, profiles, follows, posts, messages, linked wallets and
     /// the operator's handle proof are written, and read first. `params` is a coin chain (Pepecoin testnet's sync,
-    /// miner, mempool and welcome faucet); the two are one chain until HOMECHAIN.md phase 3 moves the ledger to ARCADE.
+    /// miner and mempool); the two are one chain until HOMECHAIN.md phase 3 moves the ledger to ARCADE.
     /// Phase 3: the ARCADE chain when it can be used here, installed or borrowed (Martin 2026-11-18: borrowed until
     /// installed), else `params` (no arcade lends it yet).
     pub fn ledger_home(&self) -> &'static arcade_chain::params::ChainParams {

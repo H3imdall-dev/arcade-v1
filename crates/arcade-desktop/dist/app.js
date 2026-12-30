@@ -243,7 +243,7 @@ async function drawStart() {
   const arrived = coinsHere || st.arrived === true;
   // Redrawn only when something a step shows changes (typing must survive the 4 s refresh);
   // the "asked … ago" line is updated in place.
-  const sig = JSON.stringify([coin, st.waiting_for_chain, st.wallet, !!START.phrase, START.saved, coinsHere, arrived, !!st.faucet, st.faucet && st.faucet.status, c && [c.tag, c.status, c.note], failed && failed.tag, START.checked, START.busy, START.msg]);
+  const sig = JSON.stringify([coin, st.waiting_for_chain, st.stalled, st.wallet, !!START.phrase, START.saved, coinsHere, arrived, !!st.faucet, st.faucet && st.faucet.status, c && [c.tag, c.status, c.note], failed && failed.tag, START.checked, START.busy, START.msg]);
   // A fresh install reads the chain first; a coin paid in a recent block shows once it's there.
   const catchUp = () => st.height != null && st.best != null && st.best > st.height + 2
     ? `Your arcade is still reading the ${chainName} chain (block ${num(st.height)} of ${num(st.best)}, ${Math.floor(st.height * 100 / st.best)}%); the coin shows once it gets there.`
@@ -251,8 +251,12 @@ async function drawStart() {
   const used = !!c && (c.status === "sent" || c.status === "confirmed");
   // A fresh install reaching the ARCADE chain the first time (step 3 of no home chain): it waits, nothing to do.
   const reaching = onArcade && st.waiting_for_chain === true;
+  // No new block here for a while (ARCADE stalled, or this arcade's copy still catching up): the coin and the claim wait
+  // for it; neither goes to another chain.
+  const stuck = onArcade && st.stalled === true;
   const askedText = () => !st.wallet ? `It's asked for by itself as soon as your wallet exists.`
     : reaching && !arrived ? `Finding arcades on the mesh that keep the ${chainName} chain (usually under a minute). The coin is asked for as soon as one is reached.`
+    : stuck && !arrived && !used ? `No new block of the ${chainName} chain has reached this arcade for a while. Your coin waits for the chain to move again and then comes by itself. Nothing to do.`
     : used ? `Received, and used to publish your @handle.`
     : coinsHere ? `Here: ${coinNum(st.balance)} ${coin}. That pays for publishing your @handle.`
     : arrived ? `Received. A new wallet publishes its own records with it first; what is left shows here again after the next block.`
@@ -294,7 +298,7 @@ async function drawStart() {
   // 3. The @handle, claimed here.
   let s3;
   if (c) {
-    const step = c.status === "sent" ? "published; it's yours once the next block confirms it (about a minute)" : c.status === "funding" ? (arrived ? `waiting until your test coin is free again, then it's published by itself` : `waiting for the test coin, then it's published by itself`) : c.note || c.status;
+    const step = stuck && (c.status === "sent" || !arrived) ? `on hold until the ${chainName} chain moves again; then it goes on by itself` : c.status === "sent" ? "published; it's yours once the next block confirms it (about a minute)" : c.status === "funding" ? (arrived ? `waiting until your test coin is free again, then it's published by itself` : `waiting for the test coin, then it's published by itself`) : c.note || c.status;
     s3 = [h("div", { class: "hint" }, `@${c.tag}: ${step}.`)];
   } else if (!st.wallet || START.phrase) {
     s3 = [h("div", { class: "hint" }, "Your name on the arcade (2–24 characters: a–z, 0–9 and _), seen by every arcade. Pick it here once your wallet is made.")];

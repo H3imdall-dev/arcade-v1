@@ -93,7 +93,6 @@ mod localcore;
 mod crsource;
 mod crvia;
 mod explorer;
-mod faucet;
 mod arcfaucet;
 mod opfaucet;
 mod http;
@@ -684,9 +683,6 @@ fn main() {
         mesh_bootstrap: !args.iter().any(|a| a == "--p2p-only"),
         home_share_note: Mutex::new(String::new()),
         home_mode: opt("--home-mode").filter(|m| m == "shared").unwrap_or_else(|| "full".into()),
-        asks: Mutex::new(Default::default()),
-        asks_done: Mutex::new(Default::default()),
-        asks_sent: Mutex::new(Default::default()),
         pending_spent: Mutex::new(Default::default()),
         block_outbox: Mutex::new(Vec::new()),
         miner: Default::default(),
@@ -1033,7 +1029,6 @@ fn main() {
                             let _ = n.app.event("index", &format!("index catch-up stopped: {e}"));
                             *n.sync_state.lock().unwrap() = format!("index stopped: {e}");
                         }
-                        faucet::pay_asks(&n);
                         arcfaucet::pay(&n);
                         arcfaucet::node_gift_ask(&n);
                         last = std::time::Instant::now();

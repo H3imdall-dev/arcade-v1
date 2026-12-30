@@ -101,7 +101,7 @@
       const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = !!bc.on; cb.disabled = !globalOn;
       cb.onchange = () => {
         // The home chain not installed here: borrowing is all this arcade has of it (balances, the test coin, @handles).
-        if (!cb.checked && c.home && !confirm(`${c.name} isn't installed here, and borrowing it is how this arcade reads your balances, gets its test coin and claims @handles. Stop borrowing it anyway?`)) { cb.checked = true; return; }
+        if (!cb.checked && c.home && !confirm(`${c.name} isn't installed here, and borrowing it is how this arcade reads your balances and the older posts and messages on it. Stop borrowing it anyway?`)) { cb.checked = true; return; }
         setBorrow({ chain: c.key, on: cb.checked }, cb.checked ? `Borrowing ${c.name}.` : `Stopped borrowing ${c.name}; its borrowed data is removed.`);
       };
       sw.append(cb, document.createTextNode(" Borrow"));

@@ -1677,7 +1677,7 @@ fn serve_loop(
                     );
                 }
             }
-            "wl" => crate::faucet::on_welcome(node, &f.head),
+            // ("wl", asks for test PEP from arcades before V1.0, is neither answered nor passed on: ARCADE has its own faucet.)
             "af" => crate::arcfaucet::on_frame(node, &f.head),
             "op" if f.head["op"] == "me" => {
                 crate::meshview::on_op_me(&link.peer_id, &f.head);

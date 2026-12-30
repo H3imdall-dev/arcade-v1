@@ -1418,11 +1418,6 @@ pub fn first_reach_pending(p: &ChainParams) -> bool {
     svc().is_none() && crate::borrow::tip_time(p.key).is_none()
 }
 
-/// The ARCADE chain when this arcade is still waiting to reach it the first time (see `first_reach_pending`).
-pub fn waiting_first() -> Option<&'static ChainParams> {
-    defined().filter(|p| first_reach_pending(p))
-}
-
 /// Why a write on the ARCADE chain has to wait a moment here (2026-11-21: sends made during startup were told ARCADE
 /// "is only borrowed: install it", which sent people to Chains & Coins for nothing).
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
