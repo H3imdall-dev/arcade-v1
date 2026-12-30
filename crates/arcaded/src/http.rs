@@ -924,7 +924,13 @@ fn handle(node: &Node, mut s: TcpStream, conf: &Conf) {
         // The explorer's public reads (/r/explorer/<name>, explorer::page_read): what Arcade V1.0's own
         // Explorer shows, for an app that shows it too. Public data, with or without a pass.
         if matches!(r.method.as_str(), "GET" | "HEAD") {
-            if let Some((code, v)) = crate::explorer::page_read(node, &path, &query_fields(&r.query)) {
+            // A read that names no chain is of the page's own chain, as its other reads are; without a pass, ARCADE.
+            let ask = || crate::explorer::page_read(node, &path, &query_fields(&r.query));
+            let got = match page.as_ref() {
+                Some((p, _)) => crate::pagechain::with(*p, ask),
+                None => ask(),
+            };
+            if let Some((code, v)) = got {
                 return respond(&mut s, status_line(code), "application/json", &cors, v.to_string().as_bytes());
             }
         }

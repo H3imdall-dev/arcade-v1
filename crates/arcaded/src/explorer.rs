@@ -106,11 +106,17 @@ fn holder_page(rows: &[(Vec<u8>, Vec<u8>)], pre: usize, off: usize, size: usize)
     (count, hs.into_iter().skip(off).take(size).collect())
 }
 
+/// The chain a read is of: the one it names (an unknown one is an error); else the chain of the app page that asks; else
+/// ARCADE, installed or borrowed (docs/HOMECHAIN.md), and Pepecoin testnet only while ARCADE can't be used here.
+fn asked(node: &Node, req: &Value) -> Result<&'static ChainParams, String> {
+    match req["chain"].as_str() {
+        Some(k) => crate::chains::find(k).ok_or_else(|| format!("unknown chain {k}")),
+        None => Ok(crate::pagechain::set().unwrap_or_else(|| node.ledger_home())),
+    }
+}
+
 fn ctx<'a>(node: &'a Node, req: &Value) -> Result<Ctx<'a>, String> {
-    let p = match req["chain"].as_str() {
-        Some(k) => crate::chains::find(k).ok_or_else(|| format!("unknown chain {k}"))?,
-        None => node.params,
-    };
+    let p = asked(node, req)?;
     // A chain in an init install answers nothing from here until it is built (crate::initsync):
     // its blocks are stored but their rules and coins not checked yet.
     if node.chain.init_active(p.chain_no) {
@@ -620,7 +626,7 @@ fn read(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
     }
     if img_links {
         if let Ok(v) = out.as_mut() {
-            let p = req["chain"].as_str().and_then(crate::chains::find).unwrap_or(node.params);
+            let p = asked(node, req).unwrap_or(node.params);
             link_previews(v, link_max(p));
         }
     }
@@ -640,10 +646,7 @@ pub(crate) fn settle_known(node: &Node, req: &Value, v: &mut Value) {
     if !v.is_object() || v.get("address").is_none() {
         return;
     }
-    let p = match req["chain"].as_str() {
-        Some(k) => crate::chains::find(k),
-        None => Some(node.params),
-    };
+    let p = asked(node, req).ok();
     if v["balance"].is_u64() {
         v["known"] = json!(true);
         if let Some(o) = v.as_object_mut() {
@@ -735,10 +738,7 @@ pub fn chain_wait(node: &Node, req: &Value) -> R {
 /// as_of, source}.
 fn blocks_asc(node: &Node, req: &Value, img_links: bool) -> R {
     let num = |k: &str| req[k].as_u64().or_else(|| req[k].as_str().and_then(|x| x.parse().ok()));
-    let p = match req["chain"].as_str() {
-        Some(k) => crate::chains::find(k).ok_or_else(|| format!("unknown chain {k}"))?,
-        None => node.params,
-    };
+    let p = asked(node, req)?;
     let (as_of, source) = pin_of(node, p);
     let tip = as_of["height"].as_u64();
     let from = num("from").unwrap_or(0);
@@ -773,7 +773,7 @@ fn pin(node: &Node, cmd: &str, req: &Value, v: &mut Value) {
     if !v.is_object() {
         return;
     }
-    let Some(p) = (match req["chain"].as_str() { Some(k) => crate::chains::find(k), None => Some(node.params) }) else { return };
+    let Ok(p) = asked(node, req) else { return };
     // Every object answer says where it came from (ARCADE #25 part 2); the five reads of one chain's data also say
     // the tip they were counted against, the chain and its units.
     if !matches!(cmd, "explorer.tx" | "explorer.block" | "explorer.address" | "explorer.summary" | "explorer.mempool") {
@@ -818,10 +818,7 @@ const BLOCKS_MAX: u64 = 100;
 /// next page, null at block 0), chain, as_of}.
 fn blocks_page(node: &Node, req: &Value, img_links: bool) -> R {
     let num = |k: &str| req[k].as_u64().or_else(|| req[k].as_str().and_then(|x| x.parse().ok()));
-    let p = match req["chain"].as_str() {
-        Some(k) => crate::chains::find(k).ok_or_else(|| format!("unknown chain {k}"))?,
-        None => node.params,
-    };
+    let p = asked(node, req)?;
     let (as_of, source) = pin_of(node, p);
     let tip = as_of["height"].as_u64().unwrap_or(0);
     let offset = num("offset").unwrap_or(0);
@@ -1108,7 +1105,7 @@ fn answer(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
         return local;
     }
     // (The ARCADE chain too: its ledger reads are asked of arcades that keep it.)
-    let Some(p) = (match req["chain"].as_str() { Some(k) => crate::chains::find(k), None => Some(node.params) }) else { return local };
+    let Ok(p) = asked(node, req) else { return local };
     match local {
         Ok(mut v) => {
             if cmd == "explorer.summary" {
@@ -3208,7 +3205,8 @@ fn hex_kind(node: &Node, p: &'static ChainParams, h: &Hash256) -> Option<&'stati
 /// Every chain this arcade keeps or borrows but `x.p`: what `look` finds on each, asked at once and waited on up to
 /// 4 s (a borrowed chain asks a lender). (chain, kind, id) for each hit.
 fn elsewhere(x: &Ctx, look: impl Fn(&Node, &'static ChainParams) -> Option<(&'static str, String)> + Send + Sync + Clone + 'static) -> Vec<(&'static ChainParams, &'static str, String)> {
-    let mut keys: Vec<&'static str> = vec![x.node.params.key];
+    // Pepecoin testnet only where it is installed (or borrowed, below): a search asks no arcade for it.
+    let mut keys: Vec<&'static str> = Some(x.node.params.key).filter(|_| crate::homeinst::installed()).into_iter().collect();
     keys.extend(x.node.extra.lock().unwrap().values().map(|r| r.params.key));
     keys.extend(crate::borrow::borrowed_keys().into_iter().filter_map(|k| crate::chains::find(&k).map(|p| p.key)));
     if let Ok(a) = crate::arcledger::chain() {
@@ -3968,6 +3966,19 @@ fn hits_on_other_chains_say_their_chain() {
     assert_eq!(two["kind"], "results");
     assert_eq!(two["items"][0]["chain"], "dgb");
     assert_eq!(two["items"][1]["label"], "Transaction on Dogecoin");
+}
+
+/// The chain a read is of: the one it names, else the asking page's own, else the ledger's home (ARCADE where it can be used).
+#[test]
+fn a_read_with_no_chain_is_the_pages_or_the_homes() {
+    let t = crate::sitesvc::tests::setup();
+    let doge = crate::chains::find("doge").unwrap();
+    let pep = crate::chains::find("pep").unwrap();
+    let key = |q: Value| asked(&t.node, &q).map(|p| p.key);
+    assert_eq!(key(json!({})).unwrap(), t.node.ledger_home().key);
+    assert_eq!(crate::pagechain::with(doge, || key(json!({}))).unwrap(), "doge", "an app page's own chain");
+    assert_eq!(crate::pagechain::with(doge, || key(json!({"chain": "pep"}))).unwrap(), pep.key, "a named one wins");
+    assert!(key(json!({"chain": "nochain"})).unwrap_err().starts_with("unknown chain"));
 }
 
 #[test]

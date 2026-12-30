@@ -8,7 +8,9 @@
 //!   GET /r/market/candles?base=&quote=&span=&count=
 //!
 //! The socket API answers `ledger.book`, `ledger.trades` and `ledger.pairs` with the same bodies.
-//! The home chain only for now; another chain's ledger comes with the cross-chain steps.
+//! The token order book is Pepecoin testnet's: its ledger rules are on there from set heights (arcade_ledger's `gates`).
+//! ARCADE's ledger has no such heights, so an order there would hold its maker's tokens and nobody could take it. Until
+//! the heights are set, the book stays where it is, open to orders only where that chain is installed ([`book_here`]).
 
 use crate::node::Node;
 use arcade_ledger::engine as led;
@@ -21,6 +23,15 @@ const MAX_DEPTH: usize = 500;
 
 fn c(node: &Node) -> u16 {
     node.params.chain_no
+}
+
+/// Whether the token order book takes orders here: only where its chain is installed. An arcade without Pepecoin testnet
+/// is never asked to get it or its coins; swaps (locks on both chains) and DigiDollar need none of it.
+fn book_here(installed: bool) -> Result<(), String> {
+    if installed {
+        return Ok(());
+    }
+    Err("the token order book is on Pepecoin testnet, which isn't installed here (Coins & chains installs it); coin swaps and DigiDollar trades work without it".into())
 }
 
 fn prop(node: &Node, pid: u32) -> Option<Value> {
@@ -375,12 +386,19 @@ fn coin_icon(key: &str) -> Option<&'static str> {
     })
 }
 
-/// The assets a market can name, matching `q` (a name or an id): the coin, then tokens by id.
+/// The assets a market can name, matching `q` (a name or an id): ARCADE's coin where Pepecoin testnet isn't installed,
+/// else that chain's coin, then tokens by id.
 pub fn assets(node: &Node, q: &str) -> Vec<Value> {
     let q = q.trim().to_lowercase();
     let unit = crate::explorer::unit(node.params);
     let mut out = Vec::new();
-    if q.is_empty() || unit.to_lowercase().contains(&q) || "coin".contains(&q) {
+    if book_here(crate::homeinst::installed()).is_err() {
+        let p = node.ledger_home();
+        let unit = crate::explorer::unit(p);
+        if p.chain_no != c(node) && (q.is_empty() || unit.to_lowercase().contains(&q) || "coin".contains(&q)) {
+            out.push(json!({"network": p.key, "kind": "coin", "asset": unit, "property_id": 0, "name": unit, "divisible": true, "icon": coin_icon(p.key)}));
+        }
+    } else if q.is_empty() || unit.to_lowercase().contains(&q) || "coin".contains(&q) {
         let mut a = asset(node, 0);
         a["icon"] = json!(coin_icon(node.params.key));
         out.push(a);
@@ -436,7 +454,10 @@ pub fn token20_assets(node: &Node, q: &str) -> Vec<Value> {
 fn terms_read(node: &Node, q: &Map<String, Value>) -> Result<Value, String> {
     let (give, get) = (side(node, q.get("give"))?, side(node, q.get("get"))?);
     let fee_one = crate::claims::FEE_PER_KB * 300 / 1000; // a one-input order, about 300 bytes
-    let (supported, why) = if give == get {
+    let here = book_here(crate::homeinst::installed());
+    let (supported, why) = if let Err(e) = &here {
+        (false, e.as_str())
+    } else if give == get {
         (false, "a trade is two different assets")
     } else if give != 0 && get != 0 && led::gates(node.params).token_pairs_from.is_none() {
         (false, "this chain's ledger trades tokens for its coin only")
@@ -875,6 +896,7 @@ fn terms(node: &Node, m: &Value) -> Result<(String, Option<String>), String> {
     }
     match m["op"].as_str().unwrap_or("") {
         "place" => {
+            book_here(crate::homeinst::installed())?;
             let (sale, sa) = write_side(node, &m["give"])?;
             let (want, wa) = write_side(node, &m["get"])?;
             if sale == want {
@@ -899,6 +921,7 @@ fn terms(node: &Node, m: &Value) -> Result<(String, Option<String>), String> {
                         words(node, o.sale_property, o.sale_amount), words(node, o.want_property, o.want_amount)), None))
         }
         "take" => {
+            book_here(crate::homeinst::installed())?;
             let (o, units, need) = take_terms(node, m)?;
             Ok((format!("a take: buy {} for {} from the order book", words(node, o.sale_property, units), words(node, 0, need)), Some(o.address)))
         }
@@ -1188,6 +1211,14 @@ mod tests {
         assert_eq!(words(&t.node, 12, 10_000_000_000), "100 GOLD (token #12)");
         assert_eq!(words(&t.node, 13, 10_000_000_000), "100 GOLD (token #13)");
         assert_eq!(words(&t.node, 0, 100_000_000), format!("1 {}", crate::explorer::unit(t.p)));
+    }
+
+    /// The book takes orders only where its chain is installed, and says so in words that ask for nothing.
+    #[test]
+    fn the_book_needs_its_chain_installed() {
+        assert!(book_here(true).is_ok());
+        let e = book_here(false).unwrap_err();
+        assert!(e.contains("isn't installed here") && e.contains("coin swaps"), "{e}");
     }
 
     /// Payload bytes equal the original's encoders (payload.py MetaDExTrade, MetaDExCancelPrice, MetaDExTake),

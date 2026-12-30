@@ -18,6 +18,11 @@ pub fn params(node: &Node) -> &'static ChainParams {
     CHAIN.with(|c| c.get()).unwrap_or(node.params)
 }
 
+/// The chain set for this request, when it is a page's.
+pub fn set() -> Option<&'static ChainParams> {
+    CHAIN.with(|c| c.get())
+}
+
 /// Run `f` with page reads on chain `p`.
 pub fn with<R>(p: &'static ChainParams, f: impl FnOnce() -> R) -> R {
     let before = CHAIN.with(|c| c.replace(Some(p)));

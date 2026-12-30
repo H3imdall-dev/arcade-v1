@@ -69,9 +69,10 @@ Each phase ships as a release, and each has a pass test like §15.2's.
   - **Market, trades and swaps** (marketsvc, tradesvc, swaps): their tokens and order book are Pepecoin testnet's
     ledger today. **They move to ARCADE in phase 3** (Martin, 2026-11-16: tokens and the market move with the rest).
     The snapshot already carried 121 tokens and 462 balances there, and the Pepecoin testnet book stays readable as
-    history.
+    history. **Not moved yet:** see "The market waits for ledger heights" under phase 3.
   - **Defaults:** the explorer's and site API's chain when none is named (explorer, sitesvc, http, pagechain), and
-    the wallet's send chain (walletsvc).
+    the wallet's send chain (walletsvc). Since 2026-12-30 an explorer read that names no chain is ARCADE's (or, asked by
+    an app page, that page's own chain's); the wallet's send chain is unchanged.
 
 ### 2. Reads ask ARCADE first
 
@@ -123,6 +124,16 @@ Each phase ships as a release, and each has a pass test like §15.2's.
   borrowed again. The A:// ledger (`arcledger`: A:// profiles, follows, repos) and blob publishing still need it
   installed.
 - **New accounts get their first coins from the ARCADE faucet (#175),** not test PEP.
+- **The market waits for ledger heights** (2026-12-30, issue 254). The order book can't be pointed at ARCADE by a
+  default: `arcade_ledger::engine::gates` switches its rules on by height, and only Pepecoin testnet has heights. On
+  ARCADE today an order that sells tokens is accepted and holds them, but a take is refused, so nobody could buy it (its
+  maker can cancel and get them back). Token for token orders are refused.
+  - **Needed first, a rule change for Martin:** ARCADE heights for `take_from`, `cancels_last_from` and
+    `token_pairs_from` (the book), and `swaps_from`, `asks_from`, `fills_from`, `named_fills_from`, `bid_fills_from`
+    and `bundles_from` (signed swaps, asks, fills and bundles). Every arcade must run the release before the heights come.
+  - **Until then:** the book stays Pepecoin testnet's, unchanged where that chain is installed. Where it isn't, new
+    orders and takes are refused with a sentence that says so, and the asset list starts with ARCADE's coin. Coin for
+    coin swaps and DigiDollar trades don't use this book.
 - **Reads stop falling back to Pepecoin testnet** for tags (the decision above). Profiles and posts made there stay
   readable as history.
 - **Pass:**

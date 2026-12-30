@@ -732,7 +732,7 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("max_collateral", "integer", "The most DGB units a mint may lock (what its review showed): more is refused."),
     ("max_fee", "integer", "The most the fee may be, in satoshis (what the payment shown before said): more is refused."),
     ("expect_to", "string", "The address the payment shown before named: another one now is refused."),
-    ("chain", "string", "A chain key (arctest, arc, peptest, pep, doge, dgb, ...). Absent: the command's default, Pepecoin testnet for most (the answer's chain says which)."),
+    ("chain", "string", "A chain key (arctest, arc, peptest, pep, doge, dgb, ...). Absent: ARCADE for explorer reads; for others the command's default, Pepecoin testnet for some (the answer's chain says which). Name it when it matters, on any send most of all."),
     ("changes", "object", "The changes to make."),
     ("meta", "object", "A small JSON object an app says beside the words."),
     ("channel", "string", "A feed channel."),
