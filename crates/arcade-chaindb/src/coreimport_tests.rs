@@ -663,3 +663,43 @@ fn the_tx_index_is_the_same_in_any_reading_order() {
     // One row per transaction, as many as the reference chain has.
     assert_eq!(by_height.1.len(), table(&e.reference, TXS).len());
 }
+
+/// A chain partly synced whose early blocks are pruned here (their bodies kept elsewhere: by other arcades, or by the
+/// person's own Core, which a pruned block is read back from) takes in a coin set. The coins of the pruned blocks
+/// keep their scripts inline (a stub holds no script to point into): every coin reads back, the re-checks (Replay and
+/// the one on disk) agree with what is stored, and a coin of a pruned block whose script has no short form is spent.
+#[test]
+fn coins_of_pruned_blocks_keep_their_scripts_through_an_import() {
+    let e = env(40);
+    let c = e.p.chain_no;
+    let d = tempfile::tempdir().unwrap();
+    let db = partial(&e, d.path(), 17);
+    let bs: Vec<u32> = (1..=17).map(|h| db.header(c, &e.blocks[h].hash()).unwrap().unwrap().b).collect();
+    db.prune_blocks(e.p, &bs).unwrap();
+    let by: std::collections::HashMap<Hash256, Vec<u8>> = e.blocks.iter().map(|b| (b.hash(), b.encode())).collect();
+    db.set_block_fetcher(std::sync::Arc::new(move |_c, h| by.get(h).cloned()));
+    let odd = e.coins.iter().find(|k| k.height >= 1 && k.height <= 17 && k.script.first() == Some(&0x51)).expect("a coin of a pruned block with a script no short form holds").clone();
+    take_in(&e, &db, &d.path().join("tmp"), &e.coins, false);
+    for k in &e.coins {
+        let o = arcade_chain::OutPoint { txid: k.txid, vout: k.vout };
+        assert_eq!(db.coin(e.p, &o).unwrap().map(|x| x.script), Some(k.script.clone()), "coin at height {}", k.height);
+    }
+    let stop = AtomicBool::new(false);
+    let mut r = Replay::default();
+    assert!(r.advance(&db, e.p, 40, usize::MAX, &stop, &mut |_| {}).unwrap());
+    let rows = r.sorted(c);
+    let mut it = rows.into_iter();
+    let diff = db.apply_coin_diff(e.p, &mut || Ok(it.next()), false, &d.path().join("tmp"), &stop, &mut |_| {}).unwrap();
+    assert!(diff.matches(), "the re-check agrees with what is stored: {diff:?}");
+    let mut dr = DiskReplay::new(&d.path().join("dr"), c).unwrap();
+    dr.advance(&db, e.p, 40, &stop, &mut |_| {}).unwrap();
+    let mut got = Vec::new();
+    let mut rows = dr.finish().unwrap();
+    while let Some(kv) = rows.next_kv().unwrap() {
+        got.push(kv);
+    }
+    assert!(got == table(&db, OUTPUTS), "the re-check on disk agrees too");
+    let spend = tx(&[(odd.txid, odd.vout)], &[(odd.value - 1, script(9, 0))], 0);
+    let next = block(e.blocks.last().unwrap().hash(), vec![tx(&[], &[(1, script(3, 0))], 999), spend], 9999);
+    db.connect_blocks(e.p, &[next]).unwrap();
+}

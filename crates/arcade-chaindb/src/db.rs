@@ -190,6 +190,19 @@ pub(crate) fn encode_coin(value: u64, height: u32, coinbase: bool, script: &[u8]
     v
 }
 
+/// A coin with its script inline when it isn't one of the short forms: the row a coin of a pruned block (a stub, no
+/// script to point into) must have, as [`ChainDb::prune_blocks`] rewrites one.
+pub(crate) fn encode_coin_inline(value: u64, height: u32, coinbase: bool, script: &[u8]) -> Vec<u8> {
+    let mut v = encode_coin(value, height, coinbase, script);
+    if v.get(13) == Some(&SCRIPT_IN_TX) {
+        v.truncate(13);
+        v.push(SCRIPT_INLINE);
+        arcade_chain::encode::write_varint(&mut v, script.len() as u64);
+        v.extend_from_slice(script);
+    }
+    v
+}
+
 pub(crate) fn block_meta(b: &Block) -> Vec<u8> {
     let mut v = Vec::new();
     v.extend_from_slice(&b.header.encode());

@@ -959,7 +959,8 @@ impl Anchor {
                 if ours.value != value || ours.script != script || ours.height != height {
                     return Err(bad("its block is pruned here and the coin differs from ours"));
                 }
-                return Ok(encode_coin(value, height, ours.coinbase, script));
+                // Its transaction is a stub here: the script inline, as the coin is stored now.
+                return Ok(encode_coin_inline(value, height, ours.coinbase, script));
             }
             self.last = Some((b, p, Tx::parse_with(&raw, &params.format).map_err(err)?));
         }
@@ -1020,6 +1021,9 @@ impl Replay {
                     let hv = r.get(HEIGHT, &k_height(c, h))?.ok_or_else(|| err(format!("height {h} is not on the main chain")))?;
                     let b = be_u32(&hv, 32);
                     let rows: Vec<(u32, Vec<u8>)> = r.scan_prefix(BLOCK_TX, &k_block(c, b))?.into_iter().map(|(k, raw)| (be_u32(&k, k.len() - 4), raw)).collect();
+                    // A pruned block's coins have their scripts inline (no transaction here to point into).
+                    let pruned = rows.iter().any(|(_, raw)| is_pruned(raw));
+                    let coin_row = |value: u64, coinbase: bool, script: &[u8]| if pruned { encode_coin_inline(value, h, coinbase, script) } else { encode_coin(value, h, coinbase, script) };
                     // A pruned block's from its sealed copy, or fetched and checked against our header.
                     for (p, raw) in db.block_bodies(params, b, rows)? {
                         let tx = Tx::parse_with(&raw, &params.format).map_err(err)?;
@@ -1048,7 +1052,7 @@ impl Replay {
                             key[..4].copy_from_slice(&b.to_be_bytes());
                             key[4..8].copy_from_slice(&p.to_be_bytes());
                             key[8..].copy_from_slice(&(vout as u32).to_be_bytes());
-                            let v = encode_coin(o.value, h, coinbase, &o.script_pubkey);
+                            let v = coin_row(o.value, coinbase, &o.script_pubkey);
                             self.bytes += v.len() + 80;
                             self.coins.insert(key, v);
                         }
@@ -1109,6 +1113,9 @@ impl DiskReplay {
                     let hv = r.get(HEIGHT, &k_height(c, h))?.ok_or_else(|| err(format!("height {h} is not on the main chain")))?;
                     let b = be_u32(&hv, 32);
                     let rows: Vec<(u32, Vec<u8>)> = r.scan_prefix(BLOCK_TX, &k_block(c, b))?.into_iter().map(|(k, raw)| (be_u32(&k, k.len() - 4), raw)).collect();
+                    // A pruned block's coins have their scripts inline (no transaction here to point into).
+                    let pruned = rows.iter().any(|(_, raw)| is_pruned(raw));
+                    let coin_row = |value: u64, coinbase: bool, script: &[u8]| if pruned { encode_coin_inline(value, h, coinbase, script) } else { encode_coin(value, h, coinbase, script) };
                     // A pruned block's from its sealed copy, or fetched and checked against our header.
                     for (p, raw) in db.block_bodies(params, b, rows)? {
                         let tx = Tx::parse_with(&raw, &params.format).map_err(err)?;
@@ -1131,7 +1138,7 @@ impl DiskReplay {
                             }
                             let mut v = h.to_be_bytes().to_vec();
                             v.extend_from_slice(&p.to_be_bytes());
-                            v.extend_from_slice(&encode_coin(o.value, h, coinbase, &o.script_pubkey));
+                            v.extend_from_slice(&coin_row(o.value, coinbase, &o.script_pubkey));
                             self.made.push(&k_pos(c, b, p, vout as u32), &v)?;
                         }
                     }
