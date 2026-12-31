@@ -731,13 +731,15 @@ fn a_live_game_holds_its_name_from_its_height() {
     let id = ch.pictures(&d, 10, 3);
     ch.json(deploy("cards-d", "Doge Cards", 1, &id), &d);
     assert_eq!(ch.game("cards-d")["name"], "Doge Cards");
-    // An update to a name another live game holds skips the name; the rest still counts.
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "cards-d", "name": "Shiba Cards", "fee_bps": 300}), &d);
+    // A name can't change any more, not even to a free one or its own written another way; the rest of the update counts.
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "cards-d", "name": "Free Cards", "fee_bps": 300}), &d);
     let g = ch.game("cards-d");
     assert_eq!((g["name"].as_str(), g["fee_bps"].as_u64()), (Some("Doge Cards"), Some(300)), "{g}");
-    // Its own name, written another way, is fine.
     ch.json(json!({"p": "hdplay", "op": "update", "tag": "cards-d", "name": "DOGE cards"}), &d);
-    assert_eq!(ch.game("cards-d")["name"], "DOGE cards");
+    let from = ch.height() + 5;
+    ch.json(json!({"p": "hdplay", "op": "update", "tag": "cards-d", "from": from, "name": "Later Cards"}), &d);
+    let g = ch.game("cards-d");
+    assert_eq!((g["name"].as_str(), g["history"].as_array().map(|h| h.len())), (Some("Doge Cards"), Some(2)), "nothing changed: {g}");
     // The tag that wasn't taken can be deployed under a free name.
     ch.json(deploy("cards-c", "Corgi Cards", 2, &ic), &c);
     assert_eq!(ch.game("cards-c")["live"], true);
@@ -755,55 +757,90 @@ fn a_live_game_holds_its_name_from_its_height() {
     assert_eq!(ch.game("cards-a")["live"], true, "{}", ch.game("cards-a"));
 }
 
-/// A name set for a later block: held from the update on; the name before it until then, and not after. With two set to
-/// come, both are held.
+/// The rule starts with the height's own block: a rename and a second game of one name count in the block before it, and
+/// not in it.
 #[test]
-fn a_name_set_for_later_is_held_and_the_old_one_let_go() {
+fn the_names_height_is_the_first_block_that_holds_them() {
+    let (a, b) = (Key::new(51), Key::new(52));
+    for born in [hd::REG_NAMES_FROM - 1, hd::REG_NAMES_FROM] {
+        let before = born < hd::REG_NAMES_FROM;
+        let deploy = |tag: &str, items: &[(String, Coin)]| {
+            json!({"p": "hdplay", "op": "deploy", "tag": tag, "v": 1, "name": "Same Name", "test": true, "series": {"items": entries(items, "card", 1)}})
+        };
+        // (An op is inscribed in the second block after: its coin comes first.)
+        let to = |ch: &mut Chain| {
+            while ch.height() + 2 < born {
+                ch.mine(vec![]);
+            }
+        };
+        let mut ch = Chain::new();
+        let (ia, ib) = (ch.pictures(&a, 10, 0), ch.pictures(&b, 10, 1));
+        ch.json(deploy("one", &ia), &a);
+        to(&mut ch);
+        ch.json(deploy("two", &ib), &b);
+        assert_eq!((ch.height(), ch.game("two").is_null()), (born, !before));
+        let mut ch = Chain::new();
+        let ia = ch.pictures(&a, 10, 0);
+        ch.json(deploy("one", &ia), &a);
+        to(&mut ch);
+        ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "name": "New Name", "fee_bps": 300}), &a);
+        let g = ch.game("one");
+        assert_eq!((ch.height(), g["name"].as_str(), g["fee_bps"].as_u64()), (born, Some(if before { "New Name" } else { "Same Name" }), Some(300)), "{g}");
+    }
+}
+
+/// Name changes from before the height stay: one made then is the game's name, and those set for later blocks take effect.
+/// Every one still to come is held, and the name before is let go when the next takes effect.
+#[test]
+fn names_set_before_the_height_stay_and_are_held() {
     let (a, b) = (Key::new(41), Key::new(42));
     let mut ch = Chain::new();
     let deploy = |tag: &str, name: &str, nonce: u64, items: &[(String, Coin)]| {
         json!({"p": "hdplay", "op": "deploy", "tag": tag, "v": 1, "name": name, "nonce": nonce, "test": true, "series": {"items": entries(items, "card", 1)}})
     };
-    ch.to_names_height();
     let ia = ch.pictures(&a, 10, 0);
-    ch.json(deploy("one", "Old Name", 1, &ia), &a);
-    let (mid, late) = (ch.height() + 90, ch.height() + 120);
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": mid, "name": "Mid Name"}), &a);
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": late, "name": "Late Name"}), &a);
+    ch.json(deploy("one", "First Name", 1, &ia), &a);
+    let set = |ch: &mut Chain, name: &str, from: u32| {
+        ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": from, "name": name}), &a);
+    };
+    let (mid, late) = (hd::REG_NAMES_FROM + 60, hd::REG_NAMES_FROM + 90);
+    set(&mut ch, "Old Name", 0);
+    set(&mut ch, "Mid Name", mid);
+    // (Two from one block: the last is the one that applies.)
+    set(&mut ch, "Never Name", late);
+    set(&mut ch, "\u{c9}t\u{e9} CAF\u{c9}", late);
+    assert!(ch.height() < hd::REG_NAMES_FROM, "{}", ch.height());
+    assert_eq!(ch.game("one")["name"], "Old Name");
     let ib = ch.pictures(&b, 10, 1);
-    ch.json(deploy("two", "Two", 1, &ib), &b);
-    // Whether game two gets the name now (and its own back after, so the next look starts the same).
-    let gets = |ch: &mut Chain, name: &str| {
-        // (`x`: the same op twice is read once.)
-        ch.json(json!({"p": "hdplay", "op": "update", "tag": "two", "name": name, "x": ch.height()}), &b);
-        let got = ch.game("two")["name"] == name;
-        if got {
-            ch.json(json!({"p": "hdplay", "op": "update", "tag": "two", "name": "Two", "x": ch.height()}), &b);
-            assert_eq!(ch.game("two")["name"], "Two");
+    ch.to_names_height();
+    // Set from the height on: skipped, and it takes nothing's place.
+    set(&mut ch, "Too Late", late);
+    // Whether a deploy may take the name now. (Asked in blocks that are undone after, so nothing holds it.)
+    let mut n = 0;
+    let mut free = |ch: &mut Chain, name: &str| {
+        n += 1;
+        let at = ch.height();
+        ch.json(deploy("two", name, n, &ib), &b);
+        let got = !ch.game("two").is_null();
+        while ch.height() > at {
+            ch.undo();
         }
+        assert!(ch.game("two").is_null());
         got
     };
-    let look = |ch: &mut Chain| ["old name", "mid name", "late name"].map(|n| gets(ch, n));
-    assert_eq!(look(&mut ch), [false, false, false], "in force, and both to come");
-    // Another name from the same block takes the last one's place: that one is let go.
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": late, "name": "Later Name"}), &a);
-    assert_eq!((look(&mut ch), gets(&mut ch, "later name")), ([false, false, true], false));
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": late, "name": "Late Name", "x": 1}), &a);
-    assert_eq!((look(&mut ch), gets(&mut ch, "later name")), ([false, false, false], true));
-    // Capitals of the letters A to Z only.
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": late, "name": "\u{c9}t\u{e9} CAF\u{c9}"}), &a);
-    assert_eq!((gets(&mut ch, "\u{c9}t\u{e9}  caf\u{c9}"), gets(&mut ch, "\u{e9}t\u{e9} caf\u{e9}")), (false, true));
-    ch.json(json!({"p": "hdplay", "op": "update", "tag": "one", "from": late, "name": "Late Name", "x": 2}), &a);
+    let mut look = |ch: &mut Chain| ["first name", "old name", "mid name", "never name", "too late", "\u{c9}t\u{e9}  caf\u{c9}", "\u{e9}t\u{e9} caf\u{e9}"].map(|n| free(ch, n));
+    // (Capitals of the letters A to Z only: the last one is another name.)
+    assert_eq!(look(&mut ch), [true, false, false, true, true, false, true], "in force, and both to come");
     while ch.height() < mid {
         ch.mine(vec![]);
     }
     assert_eq!(ch.game("one")["name"], "Mid Name");
-    assert_eq!(look(&mut ch), [true, false, false], "the first is let go, the one in force is held");
+    assert_eq!(look(&mut ch), [true, true, false, true, true, false, true], "the first is let go, the one in force is held");
     while ch.height() < late {
         ch.mine(vec![]);
     }
-    assert_eq!(ch.game("one")["name"], "Late Name");
-    assert_eq!(look(&mut ch), [true, true, false]);
+    assert_eq!(ch.game("one")["name"], "\u{c9}t\u{e9} CAF\u{c9}");
+    assert_eq!(look(&mut ch), [true, true, true, true, true, false, true]);
 }
 
 /// An arcade that read the block names are held from on an older version isn't whole from there on.
@@ -874,11 +911,11 @@ fn every_op_is_signed_by_its_signer_and_read_once() {
     assert_eq!((g["name"].as_str(), g["history"].as_array().map(|h| h.len())), (Some("Second"), Some(4)), "{g}");
     // The history keeps the one in effect and what follows it: at most HIST_MOST.
     for i in 0..(hd::HIST_MOST + 6) {
-        ch.json(json!({"p": "hdplay", "op": "update", "tag": "signed", "name": format!("Name {i}")}), &maker);
+        ch.json(json!({"p": "hdplay", "op": "update", "tag": "signed", "fee_bps": 200 + i}), &maker);
     }
     let g = ch.game("signed");
     assert_eq!(g["history"].as_array().map(|h| h.len()), Some(hd::HIST_MOST), "{g}");
-    assert_eq!(g["name"], format!("Name {}", hd::HIST_MOST + 5));
+    assert_eq!(g["fee_bps"], json!(200 + hd::HIST_MOST + 5));
 }
 
 #[test]

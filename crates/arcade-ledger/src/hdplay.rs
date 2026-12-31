@@ -179,8 +179,8 @@ pub fn names_from(p: &ChainParams) -> Option<u32> {
     }
 }
 
-/// Whether a game's name is held at `b`'s block (docs/HDPLAY.md 1.4): from [`names_from`], a deploy or an `update` may
-/// not take a name a live game holds.
+/// Whether a game's name is held at `b`'s block (docs/HDPLAY.md 1.4): from [`names_from`], a deploy may not take a name
+/// a live game holds, and an `update` can't change a name: like its tag, a game keeps it for as long as it's live.
 fn names_on(b: &Born) -> bool {
     names_from(b.params).is_some_and(|h| b.height >= h)
 }
@@ -192,16 +192,16 @@ fn name_key(n: &str) -> String {
     n.split_ascii_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
 }
 
-/// Whether a live game other than the one deployed as `own` (its id) holds the name `n` at block `h`: the name in force
-/// there, or any set to come (of several from one block, the last: the others never apply).
-fn name_held(l: &Logged, p: &ChainParams, c: u16, n: &str, own: Option<&str>, h: u32) -> Result<bool> {
+/// Whether a live game holds the name `n` at block `h`: the name in force there, or any set to come by an update from
+/// before [`names_from`] (of several from one block, the last: the others never apply).
+fn name_held(l: &Logged, p: &ChainParams, c: u16, n: &str, h: u32) -> Result<bool> {
     let want = name_key(n);
     let is = |s: &Value| s["name"].as_str().is_some_and(|x| name_key(x) == want);
     for (_, v) in l.scan(GAME, &KeyBuf::new().u16(c).done())? {
         let Ok(g) = serde_json::from_slice::<Value>(&v) else { continue };
         // (A game deployed after `h`: only the background fill of a late start sees one, reading an older op.)
         let later = g["h"].as_u64().unwrap_or(0) > h as u64;
-        if later || own.is_some_and(|id| g["id"] == id) || !live(p, &g, h) {
+        if later || !live(p, &g, h) {
             continue;
         }
         // (The game's own `name` isn't asked: it isn't written again when a change set for a later block takes effect.)
@@ -1127,7 +1127,7 @@ fn deploy(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> R
     }
     // A name a live game holds: the deploy counts for nothing, and the tag stays free. (After the checks that read
     // no other game.)
-    if names_on(b) && name_held(l, b.params, c, set["name"].as_str().unwrap_or(""), None, b.height)? {
+    if names_on(b) && name_held(l, b.params, c, set["name"].as_str().unwrap_or(""), b.height)? {
         return Ok(());
     }
     let test = v["test"] == true;
@@ -1572,15 +1572,11 @@ fn update(l: &Logged, c: u16, b: &Born, tag: &str, v: &Value, signer: &str) -> R
     if let Some(m) = v["saves"]["max"].as_u64().filter(|m| (1..=BODY_MOST as u64).contains(m) && !g["saves"].is_null()) {
         s["smax"] = json!(m);
     }
-    let own = g["id"].as_str().map(str::to_string);
-    let taken = |n: &str| -> Result<bool> { Ok(names_on(b) && name_held(l, b.params, c, n, own.as_deref(), b.height)?) };
-    // A name another live game holds is skipped; the rest of the update still counts.
-    if let Some(name) = v["name"].as_str().map(str::trim).filter(|n| (1..=64).contains(&n.chars().count())) {
-        if !taken(name)? {
-            s["name"] = json!(name);
-            if at <= b.height as u64 {
-                g["name"] = json!(name);
-            }
+    // From the block names are held from, a name can't change: it is skipped, and the rest of the update still counts.
+    if let Some(name) = v["name"].as_str().map(str::trim).filter(|n| !names_on(b) && (1..=64).contains(&n.chars().count())) {
+        s["name"] = json!(name);
+        if at <= b.height as u64 {
+            g["name"] = json!(name);
         }
     }
     // Carrying saves on to the next holder may be turned on (from `from`), never off again.
@@ -2652,7 +2648,7 @@ pub fn filled(db: &ChainDb, p: &ChainParams) -> bool {
 /// Once the index has read the block listings files count from ([`files_from`]), it must have read that one with this
 /// version too: an arcade that went over it on an older one kept no file from there on, and wrote other rows for a
 /// deploy or series naming one. The same for the block names are held from ([`names_from`]): an older version took deploys
-/// and names the others didn't. Building the ord index again makes it whole.
+/// and name changes the others didn't. Building the ord index again makes it whole.
 pub fn started(db: &ChainDb, p: &ChainParams) -> bool {
     let c = p.chain_no;
     // (How far it has read first: the mark is written with the block, so it is there for any height seen here.)

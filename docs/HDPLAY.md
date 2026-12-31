@@ -80,12 +80,14 @@ Unknown fields are ignored.
 
 - 1 to 32 characters: lowercase `a-z`, digits `0-9` and `-`, not starting with `-`.
 - The **first valid deploy** of a tag owns it. A later deploy of the same tag is ignored while the first is live.
-- **A game's name is held the same way** (from Dogecoin block 6,530,000, section 1.6).
-  Names are compared with capitals ignored (A to Z only), spaces cut off both ends and runs of spaces read as one
-  (ASCII spaces only): any other character must be the same, so that every arcade agrees whatever Unicode tables it was
-  built with. A deploy whose name a live game holds (the name in force, or any set to come with a later `from`; of
-  several with the same `from`, the last) counts for nothing, and its tag stays free; an `update` to a name another live game holds skips the name (the rest still counts). Before the height
-  names aren't checked, so games deployed before it may share one.
+- **A game's name is held the same way** (from Dogecoin block 6,530,000, section 1.6): a deploy whose name a live game
+  holds counts for nothing, and its tag stays free.
+- **From that block a game's name can't change:** it is the one in its deploy. An `update` with a `name` skips the name,
+  and the rest of it still counts. Name changes from before the block stay, and so do ones set then for a later block
+  (`from`): until they take effect, those names are held too (of several with the same `from`, the last).
+- A name is stored with all white space (Unicode's too) cut off both ends. Names are then compared with capitals ignored
+  (A to Z only) and runs of spaces read as one (ASCII spaces only). Any other character must be the same, so that every arcade agrees whatever Unicode tables it was
+  built with. Before the height names aren't checked, so games deployed before it may share one.
 - A game holds its tag and name for as long as it's live: when it lapses (section 3), both are released. A built game
   never lapses, and a closed one still holds both.
 - Look-alike names (`Sh1ba Cards`) aren't caught: a game should show its tag and deploy id too.
@@ -619,14 +621,17 @@ Changes settings **from a block on**. Saves and listings made before it keep the
 
 ```json
 {"p": "hdplay", "op": "update", "tag": "dogecraft", "from": 6600000,
- "fee_bps": 50, "pay_to": "D8x…", "saves": {"max": 204800}, "name": "DogeCraft"}
+ "fee_bps": 50, "pay_to": "D8x…", "saves": {"max": 204800}}
 ```
 
-- `from`: the first block it applies to (its own block if earlier or left out).
+- `from`: the first block it applies to (its own block if earlier or left out). Never earlier than the last change
+  already set to come: an update made while one is still to come applies from that one's block at the earliest.
 - While the game has only **test** series (or none), `fee_bps` and `fee_min` may go up as well as down (`fee_bps` at
   most 5000), so the real fee can be set when the game goes live. Once its first **real** series is in, they may only
   go **down**; a higher value is ignored.
-- `pay_to`, `saves.max` and `name` may change (a name to 1 to 64 characters: it can't be emptied, nor take a name another live game holds, section 1.4).
+- `pay_to` and `saves.max` may change.
+- `name` can't change from Dogecoin block 6,530,000 on: it is skipped (section 1.4). In an update before that block it may
+  (to 1 to 64 characters: it can't be emptied).
 - `"saves": {"carry": true}` turns carry on, from `from` (section 8.4); it can't be turned off. `saves.on`,
   `saves.from` and `saves.slots` can't change, and a game without saves can't gain them by update in v1.
 - A game's history keeps the settings in effect and every later change already scheduled, **at most 64**. Older ones
