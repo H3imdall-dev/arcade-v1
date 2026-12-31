@@ -101,7 +101,7 @@ fn asker(node: &Node, req: &Value) -> (Value, Vec<Value>) {
     match crate::namesites::browse(node, "explorer.browse", &q) {
         Ok(r) if r["holder"].is_string() => {
             let lent = !r["looked_up_by"].is_null();
-            let site = json!({"name": r["name"], "chain": r["chain_key"], "holder": r["holder"], "record": r["page"], "launch": r["launch"], "looked_up_by": r["looked_up_by"]});
+            let site = json!({"name": r["name"], "chain": r["chain_key"], "holder": r["holder"], "record": r["page"], "launch": r["launch"], "collections": r["collections"], "looked_up_by": r["looked_up_by"]});
             (site, if lent { vec![check("yellow", "Who holds this name is another arcade's word: this arcade doesn't read that chain's names.")] } else { vec![] })
         }
         _ => (json!({"name": name}), vec![check("yellow", format!("{name}'s holder can't be read here."))]),
@@ -154,9 +154,15 @@ fn review_of(node: &Node, req: &Value) -> Result<(Value, Built), String> {
     Ok((v, built))
 }
 
-fn launch_named(site: &Value, lid: &str, checks: &mut Vec<Value>) {
+/// Whose launch the page asks for. A record names one launch ("launch") but may list several collections, by their
+/// items tables ("collections"); a launch of one of those is the site's too, so a market with a stall per
+/// collection reads green on every stall. Only a launch that counts gets here (the first of its collection, made by
+/// the collection's maker), so a stranger can't launch a listed collection and borrow the site's green.
+fn launch_named(site: &Value, lid: &str, terms: &Value, checks: &mut Vec<Value>) {
+    let listed = |id: &str| site["collections"].as_array().is_some_and(|cs| cs.iter().any(|c| c.as_str().is_some_and(|c| c.eq_ignore_ascii_case(id))));
     match site["launch"].as_str() {
         Some(l) if l.eq_ignore_ascii_case(lid) => checks.push(check("green", "The site's record names this launch.")),
+        _ if terms["items"].as_str().is_some_and(listed) => checks.push(check("green", "The site's record lists this launch's collection.")),
         _ if site["name"].is_string() => checks.push(check("yellow", "The site's record doesn't name this launch: the page asks for someone else's.")),
         _ => {}
     }
@@ -198,7 +204,7 @@ fn launch_checks(t: &Value, next: u64, waiting: Option<u64>, mine: Option<u64>, 
 fn mint_arc(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, checks: &mut Vec<Value>) -> Result<Built, String> {
     let lid = req["launch"].as_str().ok_or("launch required (a launch id)")?.trim().to_lowercase();
     let t = arcade_ledger::arcnames::launch_info(&node.chain, p.chain_no, &lid).ok_or_else(|| format!("{lid} isn't a launch that counts (in a block yet?)"))?;
-    launch_named(&v["site"], &lid, checks);
+    launch_named(&v["site"], &lid, &t, checks);
     let next = node.chain.tip(p.chain_no).ok().flatten().map(|t| t.height as u64 + 1).unwrap_or(0);
     let waiting = crate::arcnamesvc::waiting_mints(&lid, &t);
     let me = crate::arcledger::sender(node, p).ok().map(|x| x.0);
@@ -298,7 +304,7 @@ fn mint_coin(node: &Node, req: &Value, p: &'static ChainParams, v: &mut Value, c
     let lid = req["launch"].as_str().ok_or("launch required (a launch id)")?.trim().to_lowercase();
     // From this arcade's own copy, or (the chain only borrowed here) from an arcade on the mesh that keeps it.
     let (t, next, mine, by) = crate::arcnamesvc::coin_terms(node, p, &lid)?;
-    launch_named(&v["site"], &lid, checks);
+    launch_named(&v["site"], &lid, &t, checks);
     if !by.is_null() {
         let who = by["tag"].as_str().map(|t| format!("@{t}")).or_else(|| by["node"].as_str().map(|n| format!("arcade {n}"))).unwrap_or_else(|| "another arcade".into());
         checks.push(check("yellow", format!("This arcade doesn't read {}'s launches: its price and payee were checked against the launch inscription, but whether the launch counts and how many are minted are {who}'s word.", p.name)));
@@ -491,6 +497,39 @@ mod tests {
             assert!(e.contains("test chains only") && e.contains("real coins"), "{e}");
             assert_eq!(send(&t.node, &req).unwrap_err(), e);
         }
+    }
+
+    #[test]
+    fn a_launch_of_a_collection_the_record_lists_is_the_sites_own() {
+        let l1 = format!("{}i0", "11".repeat(32));
+        let l2 = format!("{}i0", "22".repeat(32));
+        let items_a = format!("{}i0", "aa".repeat(32));
+        let items_b = format!("{}i0", "bb".repeat(32));
+        let items_x = format!("{}i0", "cc".repeat(32));
+        let site = json!({"name": "nightmarket.dgb", "launch": l1, "collections": [items_a, items_b.to_uppercase()]});
+        let said = |lid: &str, items: &str| {
+            let mut c = vec![];
+            launch_named(&site, lid, &json!({"items": items}), &mut c);
+            c.iter().map(|x| format!("{} {}", x["level"].as_str().unwrap(), x["text"].as_str().unwrap())).collect::<Vec<_>>()
+        };
+        // The one launch the record names: as before.
+        assert_eq!(said(&l1, &items_x), ["green The site's record names this launch."]);
+        // Another launch, of a collection the record lists (case doesn't matter): the site's own too.
+        assert_eq!(said(&l2, &items_a), ["green The site's record lists this launch's collection."]);
+        assert_eq!(said(&l2, &items_b), ["green The site's record lists this launch's collection."]);
+        // A launch of a collection the record doesn't list, or terms with no items table: someone else's.
+        assert_eq!(said(&l2, &items_x), ["yellow The site's record doesn't name this launch: the page asks for someone else's."]);
+        let mut c = vec![];
+        launch_named(&site, &l2, &json!({}), &mut c);
+        assert_eq!(c[0]["level"], "yellow");
+        // A record with no collections (older records) and no launch: someone else's, as before.
+        let mut c = vec![];
+        launch_named(&json!({"name": "digi.dgb", "launch": null, "collections": null}), &l2, &json!({"items": items_a}), &mut c);
+        assert_eq!(c[0]["level"], "yellow");
+        // No site named at all: nothing said here (asker already says it).
+        let mut c = vec![];
+        launch_named(&json!(null), &l2, &json!({"items": items_a}), &mut c);
+        assert!(c.is_empty());
     }
 
     #[test]

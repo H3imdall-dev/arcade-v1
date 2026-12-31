@@ -184,7 +184,10 @@ A site page can't pay or sign. It posts a proposal to the Browser (the site kit'
 - It shows a review card in its own side panel, never in the page. The arcade builds the card from the chain
   (`proposal.review`): who asks (name, chain, holder), each output in plain words, the fee, what you get.
 - Checks are trust colours. Green: checked (pays the launch's price to its payee, items left, under `per`).
-  Yellow: can't check here, or the site's record doesn't name that launch or payee. Red: it would pay but not count
+  A launch is the site's own when the record names it (`launch`) or lists its collection (`collections`, by items
+  table), so a site with a stall per collection reads green on each.
+  Yellow: can't check here, or the site's record neither names that launch nor lists its collection, or doesn't name
+  that payee. Red: it would pay but not count
   (sold out, waiting >= left, window shut, at `per`, underpaid, a coin carrying an item spent).
 - Send wakes 1 second after the card shows. `proposal.review` answers a `digest` over the chain, kind, payee, amount,
   price, every output and the fee; `proposal.send` builds and checks again, refuses red, refuses anything whose digest
