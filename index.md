@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-258 items, read from Arcade Git up to ARCADE block 26098.
+263 items, read from Arcade Git up to ARCADE block 26223.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
@@ -262,3 +262,8 @@
 | [#256](items/0256.md) | Pull request | merged | @yourfirstname | 25508 | Kotia: mined blocks again from 2027-01-01 00:01 UTC, as Kotia 2.0.27 |
 | [#257](items/0257.md) | Pull request | merged | @yourfirstname | 25607 | Getting started: step 2 names ARCADE's coin from the start, and stays ticked once the coin came |
 | [#258](items/0258.md) | Pull request | open | @the_wizard | 25720 | HDPlay: a live game holds its name, as it holds its tag (from the listings-files height) |
+| [#259](items/0259.md) | Pull request | open | @yourfirstname | 26152 | Coins of pruned blocks keep their scripts through a coin-set import |
+| [#260](items/0260.md) | Pull request | open | @yourfirstname | 26152 | The test PEP welcome is gone; new arcades start on ARCADE only |
+| [#261](items/0261.md) | Pull request | open | @yourfirstname | 26152 | Arcades find each other through ARCADE, not Pepecoin testnet |
+| [#262](items/0262.md) | Pull request | open | @yourfirstname | 26152 | Explorer reads default to ARCADE; the token order book asks nobody for Pepecoin testnet |
+| [#263](items/0263.md) | Pull request | open | @yourfirstname | 26223 | In a browser, the window keeps an error's code: a first claim is asked again by itself |
