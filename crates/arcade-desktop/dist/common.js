@@ -34,6 +34,13 @@ function webKey(ask) {
 }
 
 const WEB_WINDOWS = {};
+// An error from /rpc, as the app gets it over the socket (arcaded api.rs error_reply): the text, its code
+// (error.data.code) and `starting`. While arcaded starts or stops, the answer (503) is the socket's own shape instead.
+function webError(j) {
+  const own = typeof j.error === "string";
+  const code = own ? j.code : j.error.data && j.error.data.code;
+  return { ok: false, error: own ? j.error : j.error.message || "failed", code, starting: code === "starting" };
+}
 async function webInvoke(name, args = {}) {
   if (name === "api") {
     // arcaded's JSON-RPC with the cookie: the same commands the app sends over the socket.
@@ -49,7 +56,7 @@ async function webInvoke(name, args = {}) {
       if (r.status === 401) return { ok: false, error: "locked: open the link from `arcade web` (the key changes when the arcade restarts)" };
       let j;
       try { j = await r.json(); } catch { return { ok: false, error: `the arcade answered ${r.status}` }; }
-      return j.error ? { ok: false, error: j.error.message || String(j.error) } : { ok: true, result: j.result };
+      return j.error ? webError(j) : { ok: true, result: j.result };
     }
   }
   if (name === "open_app") {
