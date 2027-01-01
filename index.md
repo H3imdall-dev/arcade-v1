@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-264 items, read from Arcade Git up to ARCADE block 26807.
+266 items, read from Arcade Git up to ARCADE block 27225.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
@@ -268,3 +268,5 @@
 | [#262](items/0262.md) | Pull request | open | @yourfirstname | 26152 | Explorer reads default to ARCADE; the token order book asks nobody for Pepecoin testnet |
 | [#263](items/0263.md) | Pull request | open | @yourfirstname | 26223 | In a browser, the window keeps an error's code: a first claim is asked again by itself |
 | [#264](items/0264.md) | Pull request | open | @yourfirstname | 26807 | Mint review: a launch of a collection the site lists is the site's own |
+| [#265](items/0265.md) | Pull request | open | @yourfirstname | 27208 | Bitcoin Cash and CashTokens (beta): mainnet, testnet4 and chipnet |
+| [#266](items/0266.md) | Pull request | open | @yourfirstname | 27208 | LTC-20 tokens can be sent, and show on SegWit and Taproot addresses |
