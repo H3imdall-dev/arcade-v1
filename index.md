@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-263 items, read from Arcade Git up to ARCADE block 26223.
+264 items, read from Arcade Git up to ARCADE block 26807.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
@@ -267,3 +267,4 @@
 | [#261](items/0261.md) | Pull request | open | @yourfirstname | 26152 | Arcades find each other through ARCADE, not Pepecoin testnet |
 | [#262](items/0262.md) | Pull request | open | @yourfirstname | 26152 | Explorer reads default to ARCADE; the token order book asks nobody for Pepecoin testnet |
 | [#263](items/0263.md) | Pull request | open | @yourfirstname | 26223 | In a browser, the window keeps an error's code: a first claim is asked again by itself |
+| [#264](items/0264.md) | Pull request | open | @yourfirstname | 26807 | Mint review: a launch of a collection the site lists is the site's own |
